@@ -2,194 +2,97 @@ namespace rn.cops.gemspec_deprecated_attribute_assignment
 
 pub const COP_NAME: str = "Gemspec/DeprecatedAttributeAssignment"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.GemspecDeprecatedAttributeAssignment), notes: "0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus), fixtures for Include override, TargetRubyVersion 2.6/3.4 (_1/it blocks, nil first_argument errors), cbase, op-asgn/||=, csend, masgn targets, unless/else order, heredoc, CRLF, non-UTF-8/magic encoding, shadow args, directives" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.GemspecDeprecatedAttributeAssignment), notes: "0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus), fixtures for Include override, TargetRubyVersion 2.6/3.4 (_1/it blocks, nil first_argument errors), cbase, op-asgn/||=, csend, masgn targets, unless/else order, heredoc, CRLF, non-UTF-8/magic encoding, shadow args, directives" }
 
-pub const ATTRIBUTES: [[u8]; 4] = [b"test_files", b"date", b"specification_version", b"rubygems_version"]
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct DeprecatedAttributeAssignment {
-
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.GemspecDeprecatedAttributeAssignment(Box.new(Configured { options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options.from_config(config) })))
 }
 
 @derive(Copy)
-pub struct Cfg {
-    /// Whether Parser (for the target Ruby) makes `_1`/`it` blocks
-    /// `numblock`/`itblock`.
-    numblock: bool
-    itblock: bool
+pub struct Configured {
+    options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options
 }
 
-pub fn DeprecatedAttributeAssignment.name(self_: DeprecatedAttributeAssignment) -> str from {} { COP_NAME }
-
-pub fn DeprecatedAttributeAssignment.configure(self_: DeprecatedAttributeAssignment, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let ruby = config.target_ruby_version()
-    .Ok(rn.cops.ConfiguredCop.GemspecDeprecatedAttributeAssignmentCfg(Box.new(Cfg { numblock: ruby >= 2.7, itblock: config.it_block() })))
-}
-
-pub fn DeprecatedAttributeAssignment.native_autocorrect(self_: DeprecatedAttributeAssignment) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_, file })
-    for (_, node) in file.nodes().calls() {
-        if gem_specification_new(node) && rn.shapes.literal_block(node) is .Some(block) { w.on_block(w_cx, node, block) }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if !rn.cops.gemspec_attribute_assignment.gemspec_help.is_specification_new(call) { continue }
+        if rn.shapes.literal_block(call) is .Some(block) && cop.has_arguments(block) && check(call, block, file) is .Some(offense) {
+            // A gemspec block in another finds the same assignment.
+            if !offenses.any({ other => other.begin == offense.begin && other.end == offense.end }) { offenses.push(move offense) }
+        }
     }
-    w.offenses
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `(send (const (const {cbase nil?} :Gem) :Specification) :new)`.
-pub fn gem_specification_new(call: prism.CallNode) -> bool {
-    if call.is_safe_navigation() || call.name().as_slice() != b"new" || call.arguments().is_some() || (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { return false }
-    let .Some(path) = (match call.receiver() { .Some(r) => r.as_constant_path_node(), .None => Option<prism.ConstantPathNode>.None }) else { return false }
-    (match path.name() { .Some(n) => n.as_slice() == b"Specification", .None => false }) && (match path.parent() { .Some(p) => rn.shapes.is_global_const(p, [b"Gem"]), .None => false })
-}
-
-/// The location of the block's Parser `first_argument`, if it has one.
-pub fn first_argument(block: prism.BlockNode) -> Option<(u64, u64)> {
-    let .Some(node) = block.parameters() else { return .None }
-    let .Some(params) = node.as_block_parameters_node() else { return .None }
-    let first: Option<(u64, u64)> = .None
-    if params.parameters() is .Some(p) {
-        for n in p.requireds().iter() { earlier(n.location().start(), n.location().end(), mut first) }
-        for n in p.optionals().iter() { earlier(n.location().start(), n.location().end(), mut first) }
-        if p.rest() is .Some(n) { earlier(n.location().start(), n.location().end(), mut first) }
-        for n in p.posts().iter() { earlier(n.location().start(), n.location().end(), mut first) }
-        for n in p.keywords().iter() { earlier(n.location().start(), n.location().end(), mut first) }
-        if p.keyword_rest() is .Some(n) { earlier(n.location().start(), n.location().end(), mut first) }
-        if p.block() is .Some(n) { earlier(n.location().start(), n.location().end(), mut first) }
-    }
-    for n in params.locals().iter() { earlier(n.location().start(), n.location().end(), mut first) }
-    first
-}
-
-/// Keeps the first of the non-empty ranges with the smallest start.
-pub fn earlier(start: u64, end: u64, mut best: Option<(u64, u64)>) {
-    if start >= end { return }
-    if best is .Some((b, _)) && b <= start { return }
-    best = .Some((start, end))
-}
-
-pub fn Walker.on_block(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, block: prism.BlockNode) needs { rn.cops.Report } {
+/// Whether it is a `block` in Parser, not a `numblock` or `itblock`.
+priv fn Configured.has_arguments(cop: Configured, block: prism.BlockNode) -> bool {
     match rn.shapes.block_kind(block) {
-        rn.shapes.BlockKind.Numblock if self__cx.cfg.numblock => return
-        rn.shapes.BlockKind.Itblock if self__cx.cfg.itblock => return
-        _ => {}
-    }
-    let src = self__cx.file.source.raw
-    let .Some(arg) = first_argument(block) else {
-        let (line, column) = self__cx.file.source.line_index().line_col(call.location().start())
-        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `source' for nil" })
-        return
-    }
-    let param = src[arg.0..arg.1]
-    let (d, d_cx) = (Detect { found: Option<(u64, u64, [u8])>.None }, DetectCx { src, param })
-    if block.parameters() is .Some(p) { d.visit(d_cx, p) }
-    if block.body() is .Some(b) { d.visit(d_cx, b) }
-    let .Some((begin, end, attribute)) = d.found else { return }
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    let msg = "Do not set `${std.text.from_utf8_lossy(attribute)}` in gemspec."
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move msg, begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.shapes.whole_lines_removal(src, begin, end))])))
-}
-
-/// What [Detect] reads but never changes.
-@derive(Copy)
-pub struct DetectCx {
-    src: [u8]
-    param: [u8]
-}
-
-/// `descendants.detect { use_deprecated_attributes? }` over a block.
-pub struct Detect {
-    /// The first match: its range and attribute.
-    found: Option<(u64, u64, [u8])>
-}
-
-pub fn Detect.receiver_is_param(self_: Detect, self__cx: DetectCx, recv: Option<prism.Node>) -> bool {
-    (match recv { .Some(r) => ({
-        let l = r.location()
-        self__cx.src[l.start()..l.end()] == self__cx.param
-    }), .None => false })
-}
-
-/// A Parser `send` named `<attribute>=` on the block variable.
-pub fn Detect.check_setter(mut self_: Detect, self__cx: DetectCx, name: [u8], recv: Option<prism.Node>, range: (u64, u64)) {
-    let .Some(attr) = rs.bytes.strip_suffix(name, b"=") else { return }
-    let attribute: Option<[u8]> = .None
-    for a in ATTRIBUTES {
-        if a == attr { attribute = .Some(a) }
-    }
-    let .Some(attribute) = attribute else { return }
-    if self_.receiver_is_param(self__cx, recv) { self_.found = Option.Some((range.0, range.1, attribute)) }
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Detect.visit(mut self_: Detect, self__cx: DetectCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn Detect.visit_direct(mut self_: Detect, self__cx: DetectCx, node: prism.Node) {
-    match node.kind() {
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .CallTargetNode => self_.visit_call_target_node(self__cx, rs.opt.unwrap(node.as_call_target_node()))
-        .CallOperatorWriteNode => self_.visit_call_operator_write_node(self__cx, rs.opt.unwrap(node.as_call_operator_write_node()))
-        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
-        _ => self_.visit_below(self__cx, node)
+        .Numblock => !cop.options.numbered_parameters
+        .Itblock => !cop.options.it_parameter
+        .Block => true
     }
 }
 
-pub fn Detect.visit_below(mut self_: Detect, self__cx: DetectCx, node: prism.Node) {
+priv fn check(call: prism.CallNode, block: prism.BlockNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let .Some(parameter) = first_argument(block) else {
+        let (line, column) = file.source.line_index().line_col(call.location().start())
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `source' for nil" })
+        return .None
+    }
+    let send = first_deprecated(block.as_node(), parameter.as_slice())?
+    let attribute = if send.name.ends_with(b"=") { send.name[..send.name.len() - 1] } else { send.name }
+    let message = "Do not set `${std.text.from_utf8_lossy(attribute)}` in gemspec."
+    let edit = rn.shapes.whole_lines_removal(file.source.raw, send.begin, send.end)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, send.begin, send.end).corrected_by([move edit]))
+}
+
+/// The block's `first_argument`, block-local variables included.
+priv fn first_argument(block: prism.BlockNode) -> Option<prism.Location> {
+    let list = block.parameters()?.as_block_parameters_node()?
+    if list.parameters() is .Some(parameters) {
+        let at = parameters.as_node().index() + 1
+        while at < parameters.as_node().end() {
+            let parameter = block.as_node().t.at(at)
+            if !parameter.location().as_slice().is_empty() { return .Some(parameter.location()) }
+            at = parameter.end()
+        }
+    }
+    .Some(list.locals().first()?.location())
+}
+
+/// The first descendant, in Parser's order, for which `use_deprecated_attributes?`
+/// holds of the block parameter named `parameter`.
+priv fn first_deprecated(node: prism.Node, parameter: [u8]) -> Option<rn.cops.gemspec_attribute_assignment.gemspec_help.Send> {
+    if deprecated(node, parameter) is .Some(send) { return .Some(send) }
+    if node.as_unless_node() is .Some(branch) && branch.else_clause() is .Some(clause) {
+        // Parser has `(if condition else_body body)`.
+        if first_deprecated(branch.predicate(), parameter) is .Some(send) { return .Some(send) }
+        if first_deprecated(clause.as_node(), parameter) is .Some(send) { return .Some(send) }
+        return first_deprecated(branch.statements()?.as_node(), parameter)
+    }
     let at = node.index() + 1
-    let end = node.end()
-    while at < end {
+    while at < node.end() {
         let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        if first_deprecated(child, parameter) is .Some(send) { return .Some(send) }
         at = child.end()
     }
+    .None
 }
 
-pub fn Detect.visit_call_node(mut self_: Detect, self__cx: DetectCx, node: prism.CallNode) {
-    if self_.found.is_some() { return }
-    if !node.is_safe_navigation() {
-        self_.check_setter(self__cx, node.name().as_slice(), node.receiver(), rn.shapes.send_range(node))
-        if self_.found.is_some() { return }
-    }
-    self_.visit_below(self__cx, node.as_node())
+/// `parameter.date = ...` and the like, or all of `parameter.test_files += ...`.
+priv fn deprecated(node: prism.Node, parameter: [u8]) -> Option<rn.cops.gemspec_attribute_assignment.gemspec_help.Send> {
+    if !(node.kind() is .CallNode | .CallTargetNode | .CallOperatorWriteNode) { return .None }
+    let send = rn.cops.gemspec_attribute_assignment.gemspec_help.send_of(node)?
+    let operator = node.kind() == .CallOperatorWriteNode
+    if send.safe || !is_deprecated(send.name, operator) || send.receiver.location().as_slice() != parameter { return .None }
+    if operator { send.end = node.location().end() }
+    .Some(send)
 }
 
-pub fn Detect.visit_call_target_node(mut self_: Detect, self__cx: DetectCx, node: prism.CallTargetNode) {
-    if self_.found.is_some() { return }
-    if !node.is_safe_navigation() {
-        let l = node.location()
-        self_.check_setter(self__cx, node.name().as_slice(), Option.Some(node.receiver()), (l.start(), l.end()))
-        if self_.found.is_some() { return }
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Detect.visit_call_operator_write_node(mut self_: Detect, self__cx: DetectCx, node: prism.CallOperatorWriteNode) {
-    if self_.found.is_some() { return }
-    if !node.is_safe_navigation() && node.read_name().as_slice() == b"test_files" && self_.receiver_is_param(self__cx, node.receiver()) {
-        let l = node.location()
-        self_.found = Option.Some((l.start(), l.end(), ATTRIBUTES[0]))
-        return
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Detect.visit_unless_node(mut self_: Detect, self__cx: DetectCx, node: prism.UnlessNode) {
-    if self_.found.is_some() { return }
-    // Parser's `(if cond else_body body)`.
-    self_.visit(self__cx, node.predicate())
-    if node.else_clause() is .Some(e) { self_.visit_direct(self__cx, e.as_node()) }
-    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+priv fn is_deprecated(name: [u8], operator: bool) -> bool {
+    if operator { return name == b"test_files" }
+    name == b"test_files=" || name == b"date=" || name == b"specification_version=" || name == b"rubygems_version="
 }
