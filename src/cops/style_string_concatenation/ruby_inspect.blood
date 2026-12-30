@@ -5,58 +5,71 @@ namespace rn.cops.style_string_concatenation.ruby_inspect
 /// characters are kept; otherwise every non-ASCII character is escaped.
 pub fn utf8(value: [u8], utf8_external: bool, mut out: Vec<u8>) {
     for chunk in rs.bytes.utf8_chunks(value) {
-        let chars = rs.iter(rs.text.chars(chunk.valid))
-        while chars.next() is .Some(c) {
-            match c {
-                '"' => rs.bytes.extend(mut out, b"\\\"")
-                '\\' => rs.bytes.extend(mut out, b"\\\\")
-                '#' if match (chars.peek()) {
-                    .Some('$' | '@' | '{') => true
-                    _ => false
-                } => { rs.bytes.extend(mut out, b"\\#") }
-                '\n' => rs.bytes.extend(mut out, b"\\n")
-                '\r' => rs.bytes.extend(mut out, b"\\r")
-                '\t' => rs.bytes.extend(mut out, b"\\t")
-                '\x0c' => rs.bytes.extend(mut out, b"\\f")
-                '\x0b' => rs.bytes.extend(mut out, b"\\v")
-                '\x08' => rs.bytes.extend(mut out, b"\\b")
-                '\x07' => rs.bytes.extend(mut out, b"\\a")
-                '\x1b' => rs.bytes.extend(mut out, b"\\e")
-                k30_ if (k30_ >= ' ' && k30_ <= '~') => out.push(c.to_u8())
-                c if utf8_external && is_print(c) => {
-                    out.push_str(rs.char.encode_utf8(c))
-                }
-                c if c < 0x10000 => { out.push_str("\\u${rs.fmt(c.to_u64(), "04X")}") }
-                c => { out.push_str("\\u{${rs.fmt(c.to_u64(), "X")}}") }
+        let text = chunk.valid
+        let bytes: [u8] = text
+        let at: u64 = 0
+        while at < bytes.len() {
+            if bytes[at] < 0x80 {
+                if !named_escape(bytes, at, mut out) { code_point(bytes[at].to_u32(), mut out) }
+                at += 1
+                continue
             }
+            let decoded = text.decode_char(at)
+            let c: u32 = decoded.c + 0u32
+            if utf8_external && is_print(c) {
+                for i in at..at + decoded.len { out.push(bytes[i]) }
+            } else {
+                code_point(c, mut out)
+            }
+            at += decoded.len
         }
-        for b in chunk.invalid { out.push_str("\\x${rs.fmt(b.to_u64(), "02X")}") }
+        for b in chunk.invalid { hex(b, mut out) }
     }
 }
 
 /// For an ASCII-8BIT string.
 pub fn binary(value: [u8], mut out: Vec<u8>) {
-    for i in 0..value.len() {
-        let b = value[i]
-        match b {
-            '"' => rs.bytes.extend(mut out, b"\\\"")
-            '\\' => rs.bytes.extend(mut out, b"\\\\")
-            '#' if match (rs.seq.get(value, i + 1)) {
-                .Some('$' | '@' | '{') => true
-                _ => false
-            } => { rs.bytes.extend(mut out, b"\\#") }
-            '\n' => rs.bytes.extend(mut out, b"\\n")
-            '\r' => rs.bytes.extend(mut out, b"\\r")
-            '\t' => rs.bytes.extend(mut out, b"\\t")
-            0x0c => rs.bytes.extend(mut out, b"\\f")
-            0x0b => rs.bytes.extend(mut out, b"\\v")
-            0x08 => rs.bytes.extend(mut out, b"\\b")
-            0x07 => rs.bytes.extend(mut out, b"\\a")
-            0x1b => rs.bytes.extend(mut out, b"\\e")
-            k31_ if (k31_ >= 0x20 && k31_ <= 0x7e) => out.push(b)
-            _ => { out.push_str("\\x${rs.fmt(b.to_u64(), "02X")}") }
+    for at in 0..value.len() {
+        if value[at] >= 0x80 || !named_escape(value, at, mut out) { hex(value[at], mut out) }
+    }
+}
+
+priv fn hex(b: u8, mut out: Vec<u8>) { out.push_str("\\x${rs.fmt(b.to_u64(), "02X")}") }
+
+/// The numbered escape of a character in a UTF-8 string.
+priv fn code_point(c: u32, mut out: Vec<u8>) {
+    if c < 0x10000 {
+        out.push_str("\\u${rs.fmt(c.to_u64(), "04X")}")
+    } else {
+        out.push_str("\\u{${rs.fmt(c.to_u64(), "X")}}")
+    }
+}
+
+/// Writes the ASCII byte at `at` as `inspect` does in either encoding, unless
+/// it is a control character without a name.
+priv fn named_escape(bytes: [u8], at: u64, mut out: Vec<u8>) -> bool {
+    let b = bytes[at]
+    let letter: u8 = match b {
+        '\n' => 'n'
+        '\r' => 'r'
+        '\t' => 't'
+        0x0c => 'f'
+        0x0b => 'v'
+        0x08 => 'b'
+        0x07 => 'a'
+        0x1b => 'e'
+        '"' | '\\' => b
+        // `#` is escaped where it would start an interpolation.
+        '#' if at + 1 < bytes.len() && (bytes[at + 1] == '$' || bytes[at + 1] == '@' || bytes[at + 1] == '{') => b
+        _ => {
+            if b < ' ' || b > '~' { return false }
+            out.push(b)
+            return true
         }
     }
+    out.push('\\')
+    out.push(letter)
+    true
 }
 
 /// Whether `inspect` keeps a non-ASCII character as is in a UTF-8
@@ -64,12 +77,8 @@ pub fn binary(value: [u8], mut out: Vec<u8>) {
 /// minus U+0085). Generated on Ruby 3.3.6 by checking `c.inspect` for
 /// every code point.
 pub fn is_print(c: u32) -> bool {
-    let cp = c
-    let i = rs.seq.partition_point(PRINT, { p34_ =>
-        let (_, hi) = p34_
-        hi < cp
-    })
-    (match rs.seq.get(PRINT, i) { .Some((lo, _)) => lo <= cp, .None => false })
+    let i = std.slice.partition_point(PRINT, { range => range.1 < c })
+    i < PRINT.len() && PRINT[i].0 <= c
 }
 
 const PRINT: [(u32, u32); 708] = [

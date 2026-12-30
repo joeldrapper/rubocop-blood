@@ -2,251 +2,216 @@ namespace rn.cops.style_trailing_method_end_statement
 
 pub const COP_NAME: str = "Style/TrailingMethodEndStatement"
 
-pub const MSG: str = "Place the end statement of a multi-line method on its own line."
+priv const MSG: str = "Place the end statement of a multi-line method on its own line."
 
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleTrailingMethodEndStatement), status: rn.cops.Status.Verified, notes: "0 diffs v1.92.3: copdiff spec+default+src (8), difftest repos+specs (15), -a/-A repos+mini (8); no options; edge file (heredoc, rescue then/;, ensure, &., numblock/itblock, tabs, CRLF/BOM/multibyte) at 2.7/3.4/parser_prism incl. -A" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct TrailingMethodEndStatement {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let whitequark = match config.parser_engine() {
+        "parser_whitequark" => true
+        "parser_prism" | "prism" => false
+        other => return .Err("unsupported ParserEngine ${other}")
+    }
+    .Ok(.StyleTrailingMethodEndStatement(Box.new(Configured { whitequark })))
 }
 
-/// The cop with its configuration read.
 @derive(Copy)
-pub struct Settings {
+pub struct Configured {
     /// `ParserEngine: parser_whitequark` (the Parser gem builds the AST).
     whitequark: bool
 }
 
-pub fn TrailingMethodEndStatement.name(self_: TrailingMethodEndStatement) -> str from {} { COP_NAME }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source.raw, file.source.line_index(), file.nodes(), cop.whitequark)
+}
 
-pub fn TrailingMethodEndStatement.configure(self_: TrailingMethodEndStatement, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let whitequark = match config.parser_engine() {
-        "parser_whitequark" => true
-        "parser_prism" | "prism" => false
-        e => return .Err("unsupported ParserEngine ${e}")
+priv fn check(src: [u8], lines: rn.source.LineIndex, nodes: rn.cops.nodes.NodeIndex, whitequark: bool) -> Vec<rn.offense.Offense> {
+    let checker = Checker { src, lines, nodes, whitequark, heredocs: .None }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        if checker.check_def(def) is .Some(offense) { offenses.push(move offense) }
     }
-    .Ok(rn.cops.ConfiguredCop.StyleTrailingMethodEndStatementSettings(Box.new(Settings { whitequark })))
+    move offenses
 }
 
-pub fn TrailingMethodEndStatement.native_autocorrect(self_: TrailingMethodEndStatement) -> bool { true }
-
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { whitequark: self_.whitequark, offenses: Vec.new(), heredocs: if self_.whitequark { heredoc_bodies(file.nodes()) } else { Vec.new() } }, WalkerCx { src: file.source.raw, idx: file.source.line_index() })
-    w.run(w_cx, file.nodes())
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
+priv struct Checker {
     src: [u8]
-    idx: view rn.source.LineIndex
-}
-
-pub struct Walker {
+    lines: view rn.source.LineIndex
+    nodes: rn.cops.nodes.NodeIndex
     whitequark: bool
-    offenses: Vec<rn.offense.Offense>
     /// Heredoc bodies as (body start, end of the terminator line), for
     /// skipping them while looking for Parser's `then` token.
-    heredocs: Vec<(u64, u64)>
+    heredocs: Option<Vec<(u64, u64)>>
 }
 
-/// Collects heredoc bodies (see [`Walker.heredocs`]).
-@derive(Default)
-pub struct Heredocs {
-    f0: Vec<(u64, u64)>
-}
-
-pub fn Heredocs.add(mut self_: Heredocs, opening: Option<prism.Location>, first: Option<u64>, closing: Option<prism.Location>) {
-    let (.Some(o), .Some(c)) = (opening, closing) else { return }
-    if !o.as_slice().starts_with(b"<<") { return }
-    let close = c.start()
-    self_.f0.push(((match first { .Some(f) => std.num.min(f, close), .None => close }), c.end()))
-}
-
-/// The heredoc bodies of the file.
-pub fn heredoc_bodies(nodes: rn.cops.nodes.NodeIndex) -> Vec<(u64, u64)> {
-    let h = Heredocs.default()
-    for id in nodes.ids_of_any([prism.Kind.StringNode, prism.Kind.XStringNode, prism.Kind.InterpolatedStringNode, prism.Kind.InterpolatedXStringNode]) {
-        let node = nodes.node(id)
-        if node.as_string_node() is .Some(node) {
-            h.add(node.opening_loc(), Option.Some(node.content_loc().start()), node.closing_loc())
-        } else if node.as_x_string_node() is .Some(node) {
-            h.add(Option.Some(node.opening_loc()), Option.Some(node.content_loc().start()), Option.Some(node.closing_loc()))
-        } else if node.as_interpolated_string_node() is .Some(node) {
-            let first = (match node.parts().first() { .Some(p) => Option.Some(p.location().start()), .None => Option<u64>.None })
-            h.add(node.opening_loc(), first, node.closing_loc())
-        } else if node.as_interpolated_x_string_node() is .Some(node) {
-            let first = (match node.parts().first() { .Some(p) => Option.Some(p.location().start()), .None => Option<u64>.None })
-            h.add(Option.Some(node.opening_loc()), first, Option.Some(node.closing_loc()))
-        }
-    }
-    h.f0
-}
-
-/// End offset of a statement list (its last statement).
-pub fn statements_end(s: prism.StatementsNode) -> Option<u64> {
-    (match ({
-        let o1_: Option<prism.Node> = .None
-        for x0_ in s.body().iter() { o1_ = .Some(x0_) }
-        o1_
-    }) { .Some(n) => Option.Some(n.location().end()), .None => Option<u64>.None })
-}
-
-/// Ruby's `\s`.
-pub fn is_space(b: u8) -> bool {
-    match b {
-        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
-        _ => false
-    }
-}
-
-pub fn is_ident(b: u8) -> bool { rs.byte.is_ascii_alphanumeric(b) || b == '_' || b >= 0x80 }
-
-pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, def: prism.DefNode) {
+/// `on_def`.
+priv fn Checker.check_def(mut checker: Checker, def: prism.DefNode) -> Option<rn.offense.Offense> {
     // `node.endless?`
-    let .Some(end) = def.end_keyword_loc() else { return }
-    let .Some(body) = def.body() else { return }
-    let loc = def.location()
+    let end = def.end_keyword_loc()?
+    let body = def.body()?
     // `node.multiline?`
-    if self__cx.idx.line_of(loc.start()) == self__cx.idx.line_of(loc.end()) { return }
-    let .Some(body_end) = self_.body_end(self__cx, body) else { return }
-    let (eb, ee) = (end.start(), end.end())
-    if self__cx.idx.line_of(body_end) != self__cx.idx.line_of(ee) { return }
-    let column = self__cx.idx.line_col(def.def_keyword_loc().start()).1
-    let text: Vec<u8> = ['\n']
-    for _ in 0..column { text.push(' ') }
-    let corrector = rn.corrector.Corrector.new(self__cx.src.len())
-    let correctable = corrector.insert_before(eb, ee, text).is_ok()
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: eb, end: ee, correctable, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+    let range = def.location()
+    let end_line = checker.lines.line_of(end.end())
+    if checker.lines.line_of(range.start()) == checker.lines.line_of(range.end()) { return .None }
+    let body_end = checker.body_end(body)?
+    if checker.lines.line_of(body_end) != end_line { return .None }
+
+    let column = checker.lines.line_col(def.def_keyword_loc().start()).1
+    let line_break = "\n${std.text.repeat(" ", column)}"
+    let corrector = rn.corrector.Corrector.new(checker.src.len())
+    if corrector.insert_before(end.start(), end.end(), line_break).is_err() { return .None }
+    .Some(rn.offense.Offense.new(COP_NAME, MSG.clone(), end.start(), end.end()).corrected_with(move corrector))
 }
 
 /// End offset of the Parser node for a `def` body.
-pub fn Walker.body_end(self_: Walker, self__cx: WalkerCx, body: prism.Node) -> Option<u64> {
-    if body.as_statements_node() is .Some(s) { return statements_end(s) }
-    if body.as_begin_node() is .Some(b) && b.begin_keyword_loc().is_none() { return self_.begin_body_end(self__cx, b) }
+priv fn Checker.body_end(mut checker: Checker, body: prism.Node) -> Option<u64> {
+    if body.as_statements_node() is .Some(statements) { return last_end(.Some(statements)) }
+    if body.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_none() { return checker.begin_body_end(block) }
     .Some(body.location().end())
 }
 
-/// `begin_body` / `eh_keyword_map`: where the `ensure`, `rescue` or
-/// (`else` without `rescue`) `begin` node ends.
-pub fn Walker.begin_body_end(self_: Walker, self__cx: WalkerCx, b: prism.BeginNode) -> Option<u64> {
-    if b.ensure_clause() is .Some(e) {
-        return .Some(((match e.statements() { .Some(s) => statements_end(s), .None => Option<u64>.None }) ?? e.ensure_keyword_loc().end()))
-    }
-    if b.else_clause() is .Some(e) {
-        return .Some(((match e.statements() { .Some(s) => statements_end(s), .None => Option<u64>.None }) ?? e.else_keyword_loc().end()))
-    }
-    if b.rescue_clause() is .Some(r) {
-        let r = r
-        while r.subsequent() is .Some(next) { r = next }
-        return .Some(self_.resbody_end(self__cx, b, r))
-    }
-    (match b.statements() { .Some(s) => statements_end(s), .None => Option<u64>.None })
+priv fn last_end(statements: Option<prism.StatementsNode>) -> Option<u64> {
+    .Some(statements?.body().last()?.location().end())
 }
 
-/// `rescue_body_map`'s end for the last rescue clause (no `else` or
-/// `ensure` follows it).
-pub fn Walker.resbody_end(self_: Walker, self__cx: WalkerCx, b: prism.BeginNode, r: prism.RescueNode) -> u64 {
-    if (match r.statements() { .Some(s) => statements_end(s), .None => Option<u64>.None }) is .Some(e) { return e }
-    let start = ((match (match r.reference() { .Some(n) => Option.Some(n.location().end().to_u32()), .None => Option<u32>.None }) { .Some(x4_) => Option.Some(x4_), .None => (match ({
-        let o3_: Option<prism.Node> = .None
-        for x2_ in r.exceptions().iter() { o3_ = .Some(x2_) }
-        o3_
-    }) { .Some(n) => Option.Some(n.location().end().to_u32()), .None => Option<u32>.None }) }) ?? r.keyword_loc().end().to_u32()).to_u64()
-    let then = if self_.whitequark { self_.whitequark_then(self__cx, start) } else {
-        // `srange_semicolon(find_start_offset, find_end_offset)`: no
-        // statements, subsequent, else or ensure here.
-        let bound = std.num.min(((match b.end_keyword_loc() { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None }) ?? start + 1), self__cx.src.len())
-        let i = start
-        while i < bound && is_space(self__cx.src[i]) { i += 1 }
-        (if (i < bound && self__cx.src[i] == ';') { Option.Some(i + 1) } else { Option<u64>.None })
+/// `begin_body` / `eh_keyword_map`: where the `ensure`, `rescue` or (`else`
+/// without `rescue`) `begin` node ends.
+priv fn Checker.begin_body_end(mut checker: Checker, block: prism.BeginNode) -> Option<u64> {
+    if block.ensure_clause() is .Some(ensure) {
+        return .Some(last_end(ensure.statements()) ?? ensure.ensure_keyword_loc().end())
     }
-    (then ?? start)
+    if block.else_clause() is .Some(other) {
+        return .Some(last_end(other.statements()) ?? other.else_keyword_loc().end())
+    }
+    if block.rescue_clause() is .Some(first) {
+        let clause = first
+        while clause.subsequent() is .Some(next) { clause = next }
+        return .Some(checker.resbody_end(block, clause))
+    }
+    last_end(block.statements())
 }
 
-/// The end of the Parser gem's `then` token after `start`: a `;`, or a
-/// `then` keyword after a `;` or a newline.
-pub fn Walker.whitequark_then(self_: Walker, self__cx: WalkerCx, start: u64) -> Option<u64> {
-    let semi = Option<u64>.None
-    let newline: bool = false
+/// `rescue_body_map`'s end for the last rescue clause (no `else` or `ensure`
+/// follows it).
+priv fn Checker.resbody_end(mut checker: Checker, block: prism.BeginNode, clause: prism.RescueNode) -> u64 {
+    if last_end(clause.statements()) is .Some(end) { return end }
+    let start = if clause.reference() is .Some(reference) {
+        reference.location().end()
+    } else if clause.exceptions().last() is .Some(exception) {
+        exception.location().end()
+    } else {
+        clause.keyword_loc().end()
+    }
+    if checker.whitequark { return checker.whitequark_then(start) ?? start }
+    // `srange_semicolon(find_start_offset, find_end_offset)`: no statements,
+    // subsequent, else or ensure here.
+    let closing: u64 = if block.end_keyword_loc() is .Some(end) { end.start() } else { start + 1 }
+    let bound = std.num.min(closing, checker.src.len())
     let i = start
-    let src = self__cx.src
+    while i < bound && rn.cops.util.is_space(checker.src[i]) { i += 1 }
+    if i < bound && checker.src[i] == ';' { i + 1 } else { start }
+}
+
+/// The end of the Parser gem's `then` token after `start`: a `;`, or a `then`
+/// keyword after a `;` or a newline.
+priv fn Checker.whitequark_then(mut checker: Checker, start: u64) -> Option<u64> {
+    if checker.heredocs.is_none() { checker.heredocs = .Some(heredoc_bodies(checker.nodes)) }
+    let src = checker.src
+    let semicolon: Option<u64> = .None
+    let newline = false
+    let i = start
     while i < src.len() {
-        let c = src[i]
-        match c {
-            ' ' | '\t' | 0x0b | 0x0c | '\r' => { i += 1 }
-            '\\' if rs.seq.get(src, i + 1) == Option.Some('\n') => { i += 2 }
-            '\\' if rs.seq.get(src, i + 1) == Option.Some('\r') && rs.seq.get(src, i + 2) == Option.Some('\n') => { i += 3 }
-            '#' => { while i < src.len() && src[i] != '\n' { i += 1 } }
+        match src[i] {
+            ' ' | '\t' | 0x0b | 0x0c | '\r' => i += 1
+            '\\' if src[i + 1..].starts_with(b"\n") => i += 2
+            '\\' if src[i + 1..].starts_with(b"\r\n") => i += 3
+            '#' => i = line_end(src, i)
             '\n' => {
-                i += 1
-                if semi.is_none() { newline = true }
-                // Pending heredoc bodies start on the next line.
-                while ({
-                    let o6_: Option<(u64, u64)> = .None
-                    for x5_ in self_.heredocs {
-                        let h = x5_
-                        if (h.0 == i) {
-                            o6_ = .Some(x5_)
-                            break
-                        }
-                    }
-                    o6_
-                }) is .Some((_, end)) { i = end }
-                // `=begin` ... `=end` comments start at a line start.
-                if src[i..].starts_with(b"=begin") && (match rs.seq.get(src, i + 6) { .Some(b) => is_space(b), .None => true }) {
-                    let j = i
-                    loop {
-                        let .Some(nl) = ({
-                            let o8_: Option<u64> = .None
-                            let i9_: u64 = 0
-                            for x7_ in src[j..] {
-                                let b = x7_
-                                if (b == '\n') {
-                                    o8_ = .Some(i9_)
-                                    break
-                                }
-                                i9_ += 1
-                            }
-                            o8_
-                        }) else {
-                            j = src.len()
-                            break
-                        }
-                        j += nl + 1
-                        if src[j..].starts_with(b"=end") && (match rs.seq.get(src, j + 4) { .Some(b) => is_space(b), .None => true }) { break }
-                    }
-                    // Skip the `=end` line itself.
-                    i = (match ({
-                        let o11_: Option<u64> = .None
-                        let i12_: u64 = 0
-                        for x10_ in src[j..] {
-                            let b = x10_
-                            if (b == '\n') {
-                                o11_ = .Some(i12_)
-                                break
-                            }
-                            i12_ += 1
-                        }
-                        o11_
-                    }) { .Some(p) => j + p, .None => src.len() })
-                }
+                if semicolon.is_none() { newline = true }
+                i = checker.after_heredocs(i + 1)
+                if marker_at(src, i, b"=begin") { i = comment_end(src, i) }
             }
-            ';' if semi.is_none() && !newline => {
+            ';' if semicolon.is_none() && !newline => {
                 i += 1
-                semi = Option.Some(i)
+                semicolon = .Some(i)
             }
-            't' if src[i..].starts_with(b"then") && (match rs.seq.get(src, i + 4) { .Some(b) => !is_ident(b), .None => true }) => { return .Some(i + 4) }
+            't' if src[i..].starts_with(b"then") && !(i + 4 < src.len() && is_word_byte(src[i + 4])) => return .Some(i + 4)
             _ => break
         }
     }
-    semi
+    semicolon
 }
 
-pub fn Walker.run(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex) {
-    for (_, node) in nodes.of(prism.Kind.DefNode) { self_.on_def(self__cx, rs.opt.unwrap(node.as_def_node())) }
+/// Pending heredoc bodies start on the line at `i`; where code resumes.
+priv fn Checker.after_heredocs(checker: Checker, i: u64) -> u64 {
+    let at = i
+    if checker.heredocs is .Some(bodies) {
+        let moved = true
+        while moved {
+            moved = false
+            for body in bodies {
+                if body.0 == at {
+                    at = body.1
+                    moved = true
+                    break
+                }
+            }
+        }
+    }
+    at
+}
+
+priv fn line_end(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len() && src[i] != '\n' { i += 1 }
+    i
+}
+
+/// Whether `marker` is at `i`, followed by space or the end of the source.
+priv fn marker_at(src: [u8], i: u64, marker: [u8]) -> bool {
+    let after = i + marker.len()
+    after <= src.len() && src[i..after] == marker && (after == src.len() || rn.cops.util.is_space(src[after]))
+}
+
+/// The end of the `=end` line of the `=begin` comment at `from`.
+priv fn comment_end(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len() {
+        i = line_end(src, i)
+        if i == src.len() { break }
+        i += 1
+        if marker_at(src, i, b"=end") { break }
+    }
+    line_end(src, i)
+}
+
+priv fn is_word_byte(b: u8) -> bool { rs.byte.is_ascii_alphanumeric(b) || b == '_' || b >= 0x80 }
+
+priv fn heredoc_bodies(nodes: rn.cops.nodes.NodeIndex) -> Vec<(u64, u64)> {
+    let bodies: Vec<(u64, u64)> = []
+    for id in nodes.ids_of_any([prism.Kind.StringNode, .XStringNode, .InterpolatedStringNode, .InterpolatedXStringNode]) {
+        let node = nodes.node(id)
+        if node.as_string_node() is .Some(s) {
+            add_body(mut bodies, s.opening_loc(), .Some(s.content_loc().start()), s.closing_loc())
+        } else if node.as_x_string_node() is .Some(s) {
+            add_body(mut bodies, .Some(s.opening_loc()), .Some(s.content_loc().start()), .Some(s.closing_loc()))
+        } else if node.as_interpolated_string_node() is .Some(s) {
+            add_body(mut bodies, s.opening_loc(), first_start(s.parts()), s.closing_loc())
+        } else if node.as_interpolated_x_string_node() is .Some(s) {
+            add_body(mut bodies, .Some(s.opening_loc()), first_start(s.parts()), .Some(s.closing_loc()))
+        }
+    }
+    move bodies
+}
+
+priv fn first_start(parts: prism.NodeList) -> Option<u64> { .Some(parts.first()?.location().start()) }
+
+priv fn add_body(mut bodies: Vec<(u64, u64)>, opening: Option<prism.Location>, content: Option<u64>, closing: Option<prism.Location>) {
+    let (.Some(head), .Some(tail)) = (opening, closing) else { return }
+    if !head.as_slice().starts_with(b"<<") { return }
+    let close = tail.start()
+    bodies.push((std.num.min(content ?? close, close), tail.end()))
 }

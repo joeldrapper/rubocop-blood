@@ -1,48 +1,67 @@
+/// Gem declarations as Parser shows them: which string literals are a `str`,
+/// their values, and what RuboCop's `GemDeclaration` and version matchers
+/// make of them.
 namespace rn.cops.bundler_gem_comment.gem_declaration
 
-/// `gem_declaration?(node)`: `(send nil? :gem str ...)`, a receiverless
-/// `gem` call whose first Parser argument is a `str` ([`is_parser_str`]).
+/// `gem_declaration?`: `(send nil? :gem str ...)`.
 pub fn is_gem_declaration(call: prism.CallNode) -> bool {
-    call.receiver().is_none() && call.name().as_slice() == b"gem" && (match rs.seq.first(parser_arguments(call)) { .Some(x0_) => is_parser_str(x0_), .None => false })
+    if call.receiver().is_some() || call.name().as_slice() != b"gem" { return false }
+    call.arguments() is .Some(arguments) && is_parser_str(arguments.arguments().at(0))
 }
 
-/// The call's Parser arguments: Prism's arguments, then a `&blk`
-/// (a `block_pass` argument in Parser).
+/// The call's Parser arguments: Prism's, then a `&block`.
 pub fn parser_arguments(call: prism.CallNode) -> Vec<prism.Node> {
-    let args: Vec<prism.Node> = (match call.arguments() { .Some(a) => ({
-        let o2_: Vec<prism.Node> = []
-        for x1_ in a.arguments().iter() { o2_.push(x1_) }
-        o2_
-    }), .None => [] })
-    if (match call.block() { .Some(x3_) if (match x3_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x3_), _ => Option<prism.Node>.None }) is .Some(b) { args.push(b) }
-    args
+    let given: Vec<prism.Node> = []
+    if call.arguments() is .Some(arguments) { given = arguments.arguments().iter() }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { given.push(block) }
+    move given
 }
 
-/// Whether a Prism node is a Parser `str`: `__FILE__` (a
-/// `SourceFileNode`, which Parser emits as a `str` of the buffer name), or
-/// a `StringNode` that Parser does not make a `dstr` of. Parser splits a literal whose content
-/// spans several physical lines into a `dstr` (a `\`-newline in an
-/// interpolating literal does not split), makes a heredoc with more
-/// than one body line a `dstr`, and an empty heredoc or `%`-literal a
-/// childless `dstr`. Adjacent literals and interpolation are
-/// `InterpolatedStringNode`s (`dstr`).
+/// Whether Parser has a `str` for the node: `__FILE__`, or a string literal it
+/// does not make a `dstr` of. It splits a literal at line breaks (but not at a
+/// `\`-newline where escapes work), and an empty heredoc or `%`-literal is a
+/// childless `dstr`. Adjacent literals and interpolation are an
+/// `InterpolatedStringNode` already.
 pub fn is_parser_str(node: prism.Node) -> bool {
-    if node.as_source_file_node().is_some() { return true }
-    let .Some(s) = node.as_string_node() else { return false }
-    let .Some(open) = s.opening_loc() else { return true }
-    let open = open.as_slice()
-    if open.starts_with(b"?") { return true }
-    let content = s.content_loc().as_slice()
-    let interpolating = if rs.bytes.strip_prefix(open, b"<<") is .Some(id) {
-        let id = ((match rs.bytes.strip_prefix(id, b"~") { .Some(x4_) => Option.Some(x4_), .None => rs.bytes.strip_prefix(id, b"-") }) ?? id)
-        !id.starts_with(b"'")
-    } else { !(open == b"'" || open.starts_with(b"%q")) }
-    let empty_is_dstr = open.starts_with(b"<<") || open.starts_with(b"%")
-    if content.is_empty() { return !empty_is_dstr }
-    rn.cops.style_string_literals.line_chunks(content, 0, content.len(), interpolating).len() == 1
+    if node.kind() == .SourceFileNode { return true }
+    let .Some(string) = node.as_string_node() else { return false }
+    let .Some(opening) = string.opening_loc() else { return true }
+    let opening = opening.as_slice()
+    if opening.starts_with(b"?") { return true }
+    let content = string.content_loc().as_slice()
+    if content.is_empty() { return !opening.starts_with(b"<<") && !opening.starts_with(b"%") }
+    !is_split(content, has_escapes(opening))
 }
 
-/// What [`parser_str_value`] needs from the file.
+/// Whether Parser reads a literal's content as more than one string.
+priv fn is_split(content: [u8], escapes: bool) -> bool {
+    let n = content.len()
+    let at = std.bytes.find_byte(content, 0, n, '\n')
+    while at + 1 < n {
+        if !escapes || !is_escaped_break(content, at) { return true }
+        at = std.bytes.find_byte(content, at + 1, n, '\n')
+    }
+    false
+}
+
+/// Whether an odd number of backslashes precedes the line break at `at`.
+pub fn is_escaped_break(content: [u8], at: u64) -> bool {
+    let end = if at > 0 && content[at - 1] == '\r' { at - 1 } else { at }
+    let start = end
+    while start > 0 && content[start - 1] == '\\' { start -= 1 }
+    (end - start) % 2 == 1
+}
+
+/// Whether escapes like `\x41` work in a literal opened this way.
+priv fn has_escapes(opening: [u8]) -> bool {
+    if opening.starts_with(b"<<") {
+        let indented = opening.len() > 2 && (opening[2] == '~' || opening[2] == '-')
+        return !opening[if indented { 3 } else { 2 }..].starts_with(b"'")
+    }
+    opening != b"'" && !opening.starts_with(b"%q")
+}
+
+/// What [parser_str_value] needs from the file.
 @derive(Copy)
 pub struct StrCtx {
     /// `processed_source.file_path`, the value of `__FILE__`.
@@ -50,127 +69,125 @@ pub struct StrCtx {
     source: view rn.source.SourceFile
 }
 
-/// The value of a Parser `str` ([`is_parser_str`]) as upstream holds it:
-/// for `__FILE__` the buffer name, `ctx.path`; else the `StringNode`'s
-/// unescaped content as UTF-8 ([`utf8_value`]).
+/// The value of a Parser `str`, or `.None` for any other node.
 pub fn parser_str_value(node: prism.Node, ctx: StrCtx) -> Option<Vec<u8>> needs { prism.C } {
-    if node.as_source_file_node().is_some() { return .Some(ctx.path.to_vec()) }
-    .Some(utf8_value(ctx.source, (match node.as_string_node() { .Some(t5_) => t5_, .None => return .None })))
+    if !is_parser_str(node) { return .None }
+    match node.as_string_node() {
+        .Some(string) => .Some(utf8_value(ctx.source, string))
+        .None => .Some(ctx.path.to_vec())
+    }
 }
 
-/// A string literal's value as Parser has it. Parser's buffer re-encodes
-/// a non-UTF-8 source to UTF-8 before lexing, so literal characters are
-/// UTF-8 there, while Prism's `unescaped` keeps them in the source
-/// encoding; a `\u` escape (Prism's forced-UTF-8 flag) is UTF-8 in both.
-///
-/// Parser transcodes the source before it unescapes, so in a non-UTF-8
-/// source the bytes an escape spells (`"\xC3\xA9"`) are kept as they are
-/// rather than transcoded with the literal characters: an interpolating
-/// literal with a backslash is unescaped again from its transcoded text
-/// ([`reunescape`]).
+/// A string literal's value as Parser has it. Parser re-encodes the source to
+/// UTF-8 before it unescapes, so in a source of another encoding the bytes an
+/// escape spells (`"\xC3\xA9"`) stay as they are, while the literal characters,
+/// which Prism leaves in the source's encoding, are UTF-8.
 pub fn utf8_value(source: rn.source.SourceFile, s: prism.StringNode) -> Vec<u8> needs { prism.C } {
-    let open = (match s.opening_loc() { .Some(l) => l.as_slice(), .None => b"" })
-    let close = (match s.closing_loc() { .Some(l) => l.as_slice(), .None => b"" })
+    let opening: [u8] = b""
+    let closing: [u8] = b""
+    if s.opening_loc() is .Some(range) { opening = range.as_slice() }
+    if s.closing_loc() is .Some(range) { closing = range.as_slice() }
     let content = s.content_loc().as_slice()
-    if interpolating_open(open) {
-        let sep: [u8] = if open.starts_with(b"<<") { b"\n" } else { b"" }
-        if reunescape(source, content, [open, sep, content, close]) is .Some(v) { return v }
+    if has_escapes(opening) {
+        let line_break: [u8] = if opening.starts_with(b"<<") { b"\n" } else { b"" }
+        if reunescaped(source, content, [opening, line_break, content, closing]) is .Some(value) { return move value }
     }
     utf8_bytes(source, s.unescaped(), s.is_forced_utf8_encoding())
 }
 
-/// [`utf8_value`] for a symbol (`:"a"`, a `"a":` label, `:a`, `%s(a)`).
+/// [utf8_value] for a symbol (`:"a"`, `"a":`, `:a`, `%s(a)`).
 pub fn utf8_symbol_value(source: rn.source.SourceFile, s: prism.SymbolNode) -> Vec<u8> needs { prism.C } {
-    let open = (match s.opening_loc() { .Some(l) => l.as_slice(), .None => b"" })
-    let content = s.content_loc().as_slice()
-    if (open == b":\"" || open == b"\"") && reunescape(source, content, [b":\"", content, b"\""]) is .Some(v) { return v }
+    if s.opening_loc() is .Some(opening) && (opening.as_slice() == b":\"" || opening.as_slice() == b"\"") {
+        let content = s.content_loc().as_slice()
+        if reunescaped(source, content, [b":\"", content, b"\""]) is .Some(value) { return move value }
+    }
     utf8_bytes(source, s.unescaped(), s.is_forced_utf8_encoding())
 }
 
-/// Whether a string literal's opening makes it interpolating (so that it
-/// unescapes `\x..`, octal, `\M-` and the like).
-pub fn interpolating_open(open: [u8]) -> bool {
-    if rs.bytes.strip_prefix(open, b"<<") is .Some(id) {
-        let id = ((match rs.bytes.strip_prefix(id, b"~") { .Some(x6_) => Option.Some(x6_), .None => rs.bytes.strip_prefix(id, b"-") }) ?? id)
-        return !id.starts_with(b"'")
-    }
-    !(open == b"'" || open.starts_with(b"%q"))
-}
-
-/// In a source that is neither UTF-8 nor binary, the value Parser gives
-/// a literal whose `content` holds a backslash: the literal's source
-/// pieces `lit`, transcoded to UTF-8, unescaped by Prism. `None` when
-/// no re-unescaping is needed or the rebuilt literal does not parse to a
-/// single string or symbol.
-pub fn reunescape(source: rn.source.SourceFile, content: [u8], lit: [[u8]]) -> Option<Vec<u8>> needs { prism.C } {
-    let enc = source.encoding()
-    if enc.is_binary() || rs.text.eq_ignore_ascii_case(enc.name, "UTF-8") || !source.decode_bytes(content).contains("\\") { return .None }
-    let text: str = ({
-        let o8_ = ""
-        for p in lit {
-            let x7_ = source.decode_bytes(p)
-            o8_.push(x7_)
-        }
-        o8_
-    })
-    let parsed = prism.parse_latest(text)
-    if !parsed.errors().is_empty() { return .None }
-    let program = parsed.node()
-    let body = (match program.as_program_node() { .Some(t9_) => t9_, .None => return .None }).statements().body()
-    if body.len() != 1 { return .None }
-    let node = (match body.first() { .Some(t10_) => t10_, .None => return .None })
-    if node.as_string_node() is .Some(s) { .Some(s.unescaped().to_vec()) } else {
-        (match node.as_symbol_node() { .Some(s) => Option<Vec<u8>>.Some(s.unescaped().to_vec()), .None => Option<Vec<u8>>.None })
-    }
-}
-
-/// [`utf8_value`] for any literal's unescaped bytes; `forced_utf8` is
-/// Prism's forced-UTF-8 flag on the node.
+/// [utf8_value] of any literal's unescaped bytes, which are UTF-8 already when
+/// Prism says so (`forced_utf8`).
 pub fn utf8_bytes(source: rn.source.SourceFile, v: [u8], forced_utf8: bool) -> Vec<u8> {
-    let enc = source.encoding()
-    if rs.bytes.is_ascii(v) || forced_utf8 || enc.is_binary() || rs.text.eq_ignore_ascii_case(enc.name, "UTF-8") { return v.to_vec() }
-    std.bytes.of_str(source.decode_bytes(v).clone())
+    if forced_utf8 || std.bytes.is_ascii(v) || !is_reencoded(source) { return v.to_vec() }
+    std.bytes.of_str(source.decode_bytes(v))
 }
 
-/// Whether a Parser `str`'s value (`value`, as [`parser_str_value`] gives
-/// it) is a string broken in its encoding, which a regexp match raises on.
-/// An `ASCII-8BIT` (binary source) string never is; in a UTF-8 source it is
-/// when `value` is invalid UTF-8. Parser transcodes any other source to
-/// UTF-8 before lexing, so its literal characters are valid, but the bytes
-/// of escapes (`"\xFF"`) stay as they are: the value is rebuilt by
-/// unescaping the transcoded content as a double-quoted literal.
-pub fn broken(node: prism.Node, value: [u8], path: StrCtx) -> bool needs { prism.C } {
-    let enc = path.source.encoding()
-    if enc.is_binary() { return false }
-    if rs.text.eq_ignore_ascii_case(enc.name, "UTF-8") { return rs.bytes.utf8(value).is_none() }
-    let .Some(s) = node.as_string_node() else { return false }
-    let content = s.content_loc().as_slice()
-    let open = (match s.opening_loc() { .Some(l) => l.as_slice(), .None => b"" })
-    let plain = open == b"'" || open.starts_with(b"%q") || (match rs.bytes.strip_prefix(open, b"<<") { .Some(id) => ({
-        ((match rs.bytes.strip_prefix(id, b"~") { .Some(x11_) => Option.Some(x11_), .None => rs.bytes.strip_prefix(id, b"-") }) ?? id).starts_with(b"'")
-    }), .None => false })
-    if plain || !rs.seq.contains(content, '\\') { return false }
-    let decoded = path.source.decode_bytes(content)
-    let lit = b"\"".to_vec()
-    let bytes: [u8] = decoded
-    let i: u64 = 0
-    while i < bytes.len() {
-        let b = bytes[i]
-        i += 1
-        match b {
-            '\\' => {
-                lit.push(b)
-                if i < bytes.len() {
-                    lit.push(bytes[i])
-                    i += 1
-                }
-            }
-            '"' => rs.bytes.extend(mut lit, b"\\\"")
-            _ => lit.push(b)
-        }
+/// Whether Parser re-encodes the source to UTF-8.
+priv fn is_reencoded(source: rn.source.SourceFile) -> bool {
+    let encoding = source.encoding()
+    !encoding.is_binary() && !encoding.name.eq_ignore_ascii_case("UTF-8")
+}
+
+/// The value of a literal with a backslash in a re-encoded source: its
+/// `pieces`, in UTF-8, read again by Prism.
+priv fn reunescaped(source: rn.source.SourceFile, content: [u8], pieces: [[u8]]) -> Option<Vec<u8>> needs { prism.C } {
+    if !is_reencoded(source) || !source.decode_bytes(content).contains("\\") { return .None }
+    let literal = ""
+    for piece in pieces { literal.push(source.decode_bytes(piece)) }
+    let tree = prism.parse_latest(literal)
+    if tree.is_failure() { return .None }
+    let statements = tree.node().as_program_node()?.statements().body()
+    if statements.len() != 1 { return .None }
+    let node = statements.at(0)
+    if node.as_string_node() is .Some(string) { return .Some(string.unescaped().to_vec()) }
+    .Some(node.as_symbol_node()?.unescaped().to_vec())
+}
+
+/// Whether a `str`'s value is broken in its encoding, so that matching a regexp
+/// against it raises. A binary string never is.
+pub fn is_broken(source: rn.source.SourceFile, value: [u8]) -> bool {
+    !source.encoding().is_binary() && !std.bytes.is_valid_utf8(value)
+}
+
+/// Reports the `ArgumentError` of matching a broken string in the call at `at`.
+pub fn broken_string_error(file: rn.cops.FileContext, cop: str, at: u64) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(at)
+    file.cop_error(rn.cops.CopError { cop: cop.clone(), line: .Some(line), column: .Some(column), class: "ArgumentError", message: "invalid byte sequence in UTF-8" })
+}
+
+/// The elements of a hash, with or without braces.
+pub fn hash_elements(node: prism.Node) -> Option<prism.NodeList> {
+    if node.as_keyword_hash_node() is .Some(hash) { return .Some(hash.elements()) }
+    .Some(node.as_hash_node()?.elements())
+}
+
+/// `VERSION_SPECIFICATION_REGEX`: `/^\s*[~<>=]*\s*[0-9.]+/`, on any line.
+pub fn is_version_specification(text: [u8]) -> bool {
+    let n = text.len()
+    let line: u64 = 0
+    while line <= n {
+        let i = skip_space(text, line)
+        while i < n && (text[i] == '~' || text[i] == '<' || text[i] == '>' || text[i] == '=') { i += 1 }
+        i = skip_space(text, i)
+        if i < n && (text[i] == '.' || std.text.is_ascii_digit(text[i])) { return true }
+        line = std.bytes.find_byte(text, line, n, '\n') + 1
     }
-    lit.push('"')
-    let parsed = prism.parse_latest(lit)
-    let stmts = (match parsed.node().as_program_node() { .Some(p) => Option.Some(p.statements()), .None => Option<prism.StatementsNode>.None })
-    (match (match (match stmts { .Some(st) => st.body().first(), .None => Option<prism.Node>.None }) { .Some(n) => (match n.as_string_node() { .Some(s) => Option<Vec<u8>>.Some(s.unescaped().to_vec()), .None => Option<Vec<u8>>.None }), .None => Option<Vec<u8>>.None }) { .Some(v) => rs.bytes.utf8(v).is_none(), .None => false })
+    false
+}
+
+/// The first byte at or after `from` that is not Ruby's `\s`.
+pub fn skip_space(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && rn.cops.util.is_space(text[i]) { i += 1 }
+    i
+}
+
+/// `(hash <(pair (sym {:branch :ref :tag}) (str _)) ...>)`.
+pub fn is_commit_reference(node: prism.Node) -> bool {
+    hash_elements(node) is .Some(elements) && elements.any { element => is_commit_pair(element) }
+}
+
+priv fn is_commit_pair(element: prism.Node) -> bool {
+    let .Some(pair) = element.as_assoc_node() else { return false }
+    let .Some(symbol) = pair.key().as_symbol_node() else { return false }
+    let key = symbol.unescaped()
+    (key == b"branch" || key == b"ref" || key == b"tag") && is_parser_str(pair.value())
+}
+
+/// The strings among a configuration parameter's values.
+pub fn string_values(options: rn.config.config.CopConfig, key: str) -> Vec<Vec<u8>> {
+    let strings: Vec<Vec<u8>> = []
+    if options.get(key) is .Some(value) {
+        for entry in value.to_array() { if entry.as_str() is .Some(text) { strings.push(std.bytes.of_str(text)) } }
+    }
+    move strings
 }
