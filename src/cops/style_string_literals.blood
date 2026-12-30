@@ -21,7 +21,7 @@ pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.
     .Ok(.StyleStringLiterals(Box.new(Configured {
         style,
         consistent_in_multiline: options.get("ConsistentQuotesInMultiline") is .Some(setting) && setting.truthy(),
-        utf8_external: utf8_external(),
+        utf8_external: rn.cops.util.ruby_inspect.utf8_external(),
     })))
 }
 
@@ -40,7 +40,7 @@ pub struct Configured {
 }
 
 pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let encoding = ValueEncoding.of(file.source)
+    let encoding = rn.cops.util.ruby_inspect.ValueEncoding.of(file.source)
     if mask_multibyte(file.source) is .Some(masked) { return cop.check(masked, file.nodes(), encoding) }
     cop.check(file.source.raw, file.nodes(), encoding)
 }
@@ -72,7 +72,7 @@ fn mask_multibyte(source: rn.source.SourceFile) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-fn Configured.check(cop: Configured, src: [u8], nodes: rn.cops.nodes.NodeIndex, encoding: ValueEncoding) -> Vec<rn.offense.Offense> {
+fn Configured.check(cop: Configured, src: [u8], nodes: rn.cops.nodes.NodeIndex, encoding: rn.cops.util.ruby_inspect.ValueEncoding) -> Vec<rn.offense.Offense> {
     let offenses: Vec<rn.offense.Offense> = []
     // Where the last node ends that `on_str` skips the strings of: a regexp,
     // an interpolation or a `dstr` whose quotes were checked as a whole.
@@ -115,7 +115,7 @@ priv fn Configured.message(cop: Configured) -> str from {} {
 }
 
 /// A delimited `StringNode`: Parser's `str` (`on_str`), or a multi-line `dstr`.
-priv fn Configured.check_string(cop: Configured, src: [u8], node: prism.StringNode, skipped: bool, encoding: ValueEncoding) -> Option<rn.offense.Offense> {
+priv fn Configured.check_string(cop: Configured, src: [u8], node: prism.StringNode, skipped: bool, encoding: rn.cops.util.ruby_inspect.ValueEncoding) -> Option<rn.offense.Offense> {
     // Heredocs have no `loc.begin`; `?a` and `%q()` never have wrong quotes,
     // nor do the quotes of the style itself.
     let begin = node.opening_loc()?.start()
@@ -291,43 +291,15 @@ pub fn double_quotes_required(s: [u8]) -> bool {
     false
 }
 
-/// Whether Ruby's `Encoding.default_external` (the locale's charmap) is UTF-8;
-/// otherwise it is US-ASCII. Upstream's corrections depend on it:
-/// `String#inspect` escapes every non-ASCII character when its result encoding
-/// is not UTF-8, and `Util#compatible_external_encoding_for?`.
-pub fn utf8_external() -> bool needs { std.sys.Env } {
-    match rn.source.encodings.Encoding.find("external") {
-        .Ok(.Some(encoding)) => encoding.name == "UTF-8"
-        _ => false
-    }
-}
-
-/// What upstream's Ruby string for a `str` value is, given the source's
-/// encoding. RuboCop re-encodes a source to UTF-8 before parsing, except a
-/// binary (ASCII-8BIT) one, whose strings keep their bytes.
-@derive(Copy)
-pub enum ValueEncoding {
-    Utf8
-    Binary
-    /// Another encoding: values are this source's text, decoded.
-    Transcoded(view rn.source.SourceFile)
-}
-
-pub fn ValueEncoding.of(source: rn.source.SourceFile) -> ValueEncoding {
-    let encoding = source.encoding()
-    if encoding.is_binary() { return .Binary }
-    if encoding.name == "UTF-8" { .Utf8 } else { .Transcoded(source) }
-}
-
 /// The replacement `StringLiteralCorrector` makes for an offending `'`/`"`
 /// `StringNode`, as the bytes upstream's corrector holds (UTF-8, or the value's
 /// own bytes in a binary source).
-pub fn node_correction(node: prism.StringNode, encoding: ValueEncoding, style: EnforcedStyle) -> Option<Vec<u8>> needs { std.sys.Env } {
-    replacement_of(node, encoding, style, utf8_external())
+pub fn node_correction(node: prism.StringNode, encoding: rn.cops.util.ruby_inspect.ValueEncoding, style: EnforcedStyle) -> Option<Vec<u8>> needs { std.sys.Env } {
+    replacement_of(node, encoding, style, rn.cops.util.ruby_inspect.utf8_external())
 }
 
 /// [node_correction] with `Encoding.default_external` known.
-priv fn replacement_of(node: prism.StringNode, encoding: ValueEncoding, style: EnforcedStyle, utf8_external: bool) -> Option<Vec<u8>> {
+priv fn replacement_of(node: prism.StringNode, encoding: rn.cops.util.ruby_inspect.ValueEncoding, style: EnforcedStyle, utf8_external: bool) -> Option<Vec<u8>> {
     let value = node.unescaped()
     if is_plain(value) {
         let quote: u8 = if style == .SingleQuotes { '\'' } else { '"' }
@@ -378,7 +350,7 @@ priv fn unescape(text: str, quote: u32) -> str {
 /// UTF-8.
 priv fn correction(value: [u8], style: EnforcedStyle, utf8_external: bool) -> Option<Vec<u8>> {
     let text = (try value.to_str()).ok()?
-    let inspected = inspect(text, utf8_external)
+    let inspected = std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.quoted(value, .Utf8, utf8_external))
     if style == .SingleQuotes {
         // `Util#to_string_literal`: `needs_escaping? && compatible_external_encoding_for?`.
         let escaped = unescape_quotes(inspected[1..inspected.len() - 1].clone())
@@ -398,7 +370,7 @@ priv fn unescape_quotes(s: str) -> str from {} { std.text.replace(s, "\\\"", "\"
 /// bytes unless the inspected form needs escaping and the bytes are valid UTF-8
 /// (`compatible_external_encoding_for?`).
 fn binary_correction(value: [u8], style: EnforcedStyle, utf8_external: bool) -> Vec<u8> {
-    let inspected = binary_inspect(value)
+    let inspected = std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.quoted(value, .Binary, false))
     if style == .DoubleQuotes { return std.bytes.of_str(inspected) }
     let escaped = unescape_quotes(inspected[1..inspected.len() - 1].clone())
     let compatible = if utf8_external { std.bytes.is_valid_utf8(value) } else { std.bytes.is_ascii(value) }
@@ -420,77 +392,4 @@ fn binary_correction(value: [u8], style: EnforcedStyle, utf8_external: bool) -> 
     }
     out.push('\'')
     move out
-}
-
-/// Ruby's `String#inspect` for an ASCII-8BIT string.
-fn binary_inspect(s: [u8]) -> str from {} {
-    let out = std.text.with_capacity(s.len() + 2)
-    out.push_scalar('"')
-    for i in 0..s.len() {
-        let c = s[i].to_u32()
-        if c == '#' && i + 1 < s.len() && (s[i + 1] == '{' || s[i + 1] == '$' || s[i + 1] == '@') {
-            out.push("\\#")
-        } else if !push_escape(mut out, c) {
-            if c >= 0x20 && c <= 0x7e {
-                out.push_scalar(c)
-            } else {
-                out.push("\\x")
-                std.text.push_hex_u64_upper(mut out, c.to_u64(), 2)
-            }
-        }
-    }
-    out.push_scalar('"')
-    out
-}
-
-/// The escapes `String#inspect` names; returns whether `c` has one.
-priv fn push_escape(mut out: str, c: u32) -> bool {
-    match c {
-        '"' => out.push("\\\"")
-        '\\' => out.push("\\\\")
-        '\n' => out.push("\\n")
-        '\t' => out.push("\\t")
-        '\r' => out.push("\\r")
-        0x0c => out.push("\\f")
-        0x0b => out.push("\\v")
-        0x08 => out.push("\\b")
-        0x07 => out.push("\\a")
-        0x1b => out.push("\\e")
-        _ => return false
-    }
-    true
-}
-
-/// Ruby's `String#inspect` for a UTF-8 string: characters that are not
-/// `[[:print:]]` ([`rn.unicode.is_print`]) are escaped as `\uXXXX` (`\u{X}`
-/// above U+FFFF). With a non-UTF-8 result encoding (`utf8_external` false)
-/// every non-ASCII character is escaped.
-fn inspect(s: str, utf8_external: bool) -> str from {} {
-    let out = std.text.with_capacity(s.len() + 2)
-    out.push_scalar('"')
-    // A `#` is escaped only before `{`, `$` or `@`.
-    let hash = false
-    for c in s.chars() {
-        if hash {
-            out.push(if c == '{' || c == '$' || c == '@' { "\\#" } else { "#" })
-            hash = false
-        }
-        if c == '#' {
-            hash = true
-        } else if !push_escape(mut out, c) {
-            if (utf8_external || c < 0x80) && rn.unicode.is_print(c) {
-                out.push_scalar(c)
-            } else if c > 0xffff {
-                out.push("\\u{")
-                std.text.push_hex_u64_upper(mut out, c.to_u64(), 1)
-                out.push("}")
-            } else {
-                out.push("\\u")
-                std.text.push_hex_u64_upper(mut out, c.to_u64(), 4)
-            }
-        }
-    }
-    if hash { out.push("#") }
-    out.push_scalar('"')
-    out
 }

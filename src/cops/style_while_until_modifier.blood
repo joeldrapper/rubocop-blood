@@ -7,13 +7,13 @@ pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, nati
 pub const AUTOCORRECTS: bool = true
 
 pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let settings = rn.cops.style_while_until_modifier.statement_modifier.settings(options, config)?
+    let settings = rn.cops.mixins.statement_modifier.settings(options, config)?
     .Ok(.StyleWhileUntilModifier(Box.new(Configured { settings })))
 }
 
 @derive(Copy)
 pub struct Configured {
-    settings: rn.cops.style_while_until_modifier.statement_modifier.Settings
+    settings: rn.cops.mixins.statement_modifier.Settings
 }
 
 /// A comment that disables this cop. The cache compiles it once per thread.
@@ -26,7 +26,7 @@ pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec
     let nodes = file.nodes()
     let loops = nodes.ids_of_any([prism.Kind.WhileNode, .UntilNode])
     if loops.is_empty() { return move offenses }
-    let comments = rn.cops.style_while_until_modifier.statement_modifier.Comments.new(file.source, file.parse)
+    let comments = rn.cops.mixins.statement_modifier.Comments.new(file.source, file.parse)
     let checker = Checker { cop, source: file.source, nodes, comments: move comments }
     for id in loops {
         // Upstream's walk only reaches loops it enters through a generic field.
@@ -40,7 +40,7 @@ priv struct Checker {
     cop: view Configured
     source: view rn.source.SourceFile
     nodes: rn.cops.nodes.NodeIndex
-    comments: rn.cops.style_while_until_modifier.statement_modifier.Comments
+    comments: rn.cops.mixins.statement_modifier.Comments
 }
 
 /// The parts of a `while` or `until` block the cop reads.
@@ -94,27 +94,27 @@ priv fn Checker.check(checker: Checker, id: u32) -> Option<rn.offense.Offense> n
     let (begin, end) = (range.start(), range.end())
     let body = parts.body.location()
     // `non_eligible_node?` and `non_eligible_body?`.
-    if rn.cops.style_while_until_modifier.statement_modifier.nonempty_lines_over_3(checker.source.raw, (begin, end)) { return .None }
+    if rn.cops.mixins.statement_modifier.nonempty_lines_over_3(checker.source.raw, (begin, end)) { return .None }
     if unfit_body(parts.body) || body.start() == body.end() { return .None }
     if checker.comments.at(checker.line(end)).is_some() { return .None }
     let comment = checker.first_line_comment(begin)
     let after = checker.code_after(parts.end)
     if comment.is_some() && !after.is_empty() { return .None }
     if checker.comments.in_lines(checker.line(body.start()), checker.line(body.end())) { return .None }
-    if rn.cops.style_while_until_modifier.statement_modifier.non_eligible_condition(checker.nodes, parts.predicate) { return .None }
+    if rn.cops.mixins.statement_modifier.non_eligible_condition(checker.nodes, parts.predicate) { return .None }
 
     let parens = checker.parenthesize(id)
     let source = checker.source
     if checker.cop.settings.max is .Some(max) {
         let line = checker.split_line(parts.keyword.start()).0
-        let form = modifier_form(parts, parens, comment, { b, e => std.bytes.of_str(source.text(b, e)) })
+        let form = rn.cops.mixins.statement_modifier.to_modifier_form(parts.keyword, parts.predicate, parts.body, parens, comment, { b, e => std.bytes.of_str(source.text(b, e)) })
         line.push(std.text.from_utf8_lossy(form))
         line.push(after)
-        let length = rn.cops.style_while_until_modifier.statement_modifier.line_length(line, checker.cop.settings.tab_width)
+        let length = rn.cops.mixins.line_length_help.line_length(line, checker.cop.settings.tab_width)
         let added: i64 = if parens && checker.cop.settings.space_inside_parens { 2 } else { 0 }
         if length + added > max { return .None }
     }
-    let replacement = modifier_form(parts, parens, comment, { b, e => buffer_text(source, b, e) })
+    let replacement = rn.cops.mixins.statement_modifier.to_modifier_form(parts.keyword, parts.predicate, parts.body, parens, comment, { b, e => buffer_text(source, b, e) })
     let keyword = std.text.from_utf8_lossy(parts.keyword.as_slice())
     let message = "Favor modifier `${keyword}` usage when having a single-line body."
     let edit = rn.offense.Edit.replace(begin, end, move replacement)
@@ -125,29 +125,6 @@ priv fn Checker.check(checker: Checker, id: u32) -> Option<rn.offense.Offense> n
 priv fn buffer_text(source: rn.source.SourceFile, begin: u64, end: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     source.buffer_bytes(begin, end, mut out)
-    move out
-}
-
-/// `to_modifier_form`, with sources taken through `get`.
-priv fn modifier_form(
-    parts: Loop,
-    parens: bool,
-    comment: Option<rn.directives.comments.Comment>,
-    get: (u64, u64) -> Vec<u8>,
-) -> Vec<u8> {
-    let out: Vec<u8> = []
-    if parens { out.push('(') }
-    out.push_bytes(rn.cops.style_while_until_modifier.statement_modifier.if_body_source(parts.body, get).view_of())
-    out.push(' ')
-    out.push_bytes(parts.keyword.as_slice())
-    out.push(' ')
-    let condition = parts.predicate.location()
-    out.push_bytes(get(condition.start(), condition.end()).view_of())
-    if parens { out.push(')') }
-    if comment is .Some(c) {
-        out.push(' ')
-        out.push_bytes(get(c.begin, c.end).view_of())
-    }
     move out
 }
 
@@ -177,25 +154,11 @@ priv fn Checker.split_line(checker: Checker, pos: u64) -> (str, str) {
     (line[..at].clone(), line[at..].clone())
 }
 
-/// The nodes upstream's walk keeps on its ancestor stack besides those it
-/// enters.
-priv const TYPED: [prism.Kind; 9] = [
-    prism.Kind.StatementsNode,
-    prism.Kind.ArgumentsNode,
-    prism.Kind.ElseNode,
-    prism.Kind.EnsureNode,
-    prism.Kind.RescueNode,
-    prism.Kind.ParametersNode,
-    prism.Kind.BlockArgumentNode,
-    prism.Kind.BlockNode,
-    prism.Kind.CallNode,
-]
-
 /// The nearest ancestor that is on upstream's stack.
 priv fn Checker.visible_parent(checker: Checker, id: u32) -> Option<u32> {
     let at = id
     while checker.nodes.parent(at) is .Some(parent) {
-        if checker.nodes.entered(parent) || std.slice.any(TYPED, { kind => kind == checker.nodes.kind(parent) }) { return .Some(parent) }
+        if rn.cops.mixins.statement_modifier.is_on_stack(checker.nodes.node(parent)) { return .Some(parent) }
         at = parent
     }
     .None
@@ -216,7 +179,7 @@ priv fn Checker.parenthesize(checker: Checker, id: u32) -> bool {
             return false
         } else if kind != .ArgumentsNode && kind != .ElseNode && kind != .ProgramNode {
             if rn.cops.util.blocks.block_of(node).is_some() { return kind == .CallNode || kind == .SuperNode }
-            if node.as_if_node() is .Some(ternary) { return ternary.if_keyword_loc().is_none() && !checker.is_guard(at) }
+            if node.as_if_node() is .Some(ternary) { return ternary.if_keyword_loc().is_none() && !rn.cops.util.conditional.is_guard(checker.nodes, at) }
             if node.as_def_node() is .Some(def) { return def.equal_loc().is_some() }
             return match kind {
                 .CallNode | .ArrayNode | .AssocNode | .AndNode | .OrNode | .YieldNode | .SuperNode => true
@@ -236,13 +199,4 @@ priv fn Checker.is_begin(checker: Checker, id: u32) -> bool {
     if node.kind() == .ParenthesesNode || node.kind() == .EmbeddedStatementsNode { return false }
     let .Some(block) = node.as_begin_node() else { return true }
     !(block.begin_keyword_loc().is_some() && block.rescue_clause().is_none() && block.ensure_clause().is_none())
-}
-
-/// Whether the `if` at `id` is the guard of an `in` pattern.
-priv fn Checker.is_guard(checker: Checker, id: u32) -> bool {
-    let .Some(parent) = checker.visible_parent(id) else { return false }
-    let .Some(branch) = checker.nodes.node(parent).as_in_node() else { return false }
-    let pattern = branch.pattern().location()
-    let guard = checker.nodes.node(id).location()
-    pattern.start() == guard.start() && pattern.end() == guard.end()
 }

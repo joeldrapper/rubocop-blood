@@ -1,5 +1,5 @@
 /// The `StatementModifier` mixin.
-namespace rn.cops.style_while_until_modifier.statement_modifier
+namespace rn.cops.mixins.statement_modifier
 
 /// The configuration `StatementModifier` reads for the modifier form's length.
 @derive(Copy)
@@ -25,8 +25,6 @@ pub fn settings(options: rn.config.config.CopConfig, config: rn.config.config.Co
     }
     .Ok(Settings { max, tab_width, space_inside_parens: parens.enabled().truthy() && spaced })
 }
-
-
 
 /// `processed_source.comment_index`: the last comment starting on each (0-based)
 /// line.
@@ -65,26 +63,6 @@ pub fn Comments.in_lines(comments: Comments, first: u64, last: u64) -> bool {
     i < comments.by_line.len() && comments.by_line[i].0 <= last
 }
 
-/// `line_length`: characters, leading tabs widened.
-pub fn line_length(line: str, tab_width: i64) -> i64 {
-    std.text.char_count(line).to_i64() + indentation_difference(line, tab_width)
-}
-
-priv fn indentation_difference(line: str, tab_width: i64) -> i64 {
-    let bytes: [u8] = line
-    // `line.match?(/^[^\t]/)`: some line of the text starts with anything but a
-    // tab.
-    if !bytes.starts_with(b"\t") { return 0 }
-    for i in 1..bytes.len() {
-        if bytes[i - 1] == '\n' && bytes[i] != '\t' { return 0 }
-    }
-    let tabs: u64 = 0
-    while tabs < bytes.len() && bytes[tabs] == '\t' { tabs += 1 }
-    // A line of nothing but tabs has no index.
-    if tabs == bytes.len() { return 0 }
-    tabs.to_i64() * (tab_width - 1)
-}
-
 /// `node.nonempty_line_count > 3` for the byte range `range`.
 pub fn nonempty_lines_over_3(src: [u8], range: (u64, u64)) -> bool {
     let count: u64 = 0
@@ -119,36 +97,43 @@ pub fn non_eligible_condition(nodes: rn.cops.nodes.NodeIndex, condition: prism.N
 }
 
 /// Whether the node at `id` is part of a pattern inside `root` (where Prism's
-/// local variable targets are Parser `match_var`s). A pinned expression
-/// (`^(x = 1)`) is ordinary code again: its targets are real `lvasgn`s.
+/// local variable targets are Parser `match_var`s).
 priv fn in_pattern(nodes: rn.cops.nodes.NodeIndex, root: u32, id: u32) -> bool {
     let child = id
-    let pinned = false
-    let found = false
-    while child != root && nodes.parent(child) is .Some(parent) {
-        let node = nodes.node(parent)
-        let pattern: Option<prism.Node> = if node.as_in_node() is .Some(n) {
-            .Some(n.pattern())
-        } else if node.as_match_predicate_node() is .Some(n) {
-            .Some(n.pattern())
-        } else if node.as_match_required_node() is .Some(n) {
-            .Some(n.pattern())
-        } else {
-            .None
-        }
-        // The outermost pattern decides.
-        if pattern is .Some(p) {
-            let inner = nodes.node(child).location()
-            if inner.start() == p.location().start() && inner.end() == p.location().end() { found = !pinned }
-        }
-        if node.kind() == .PinnedExpressionNode { pinned = true }
-        child = parent
+    while child != root && nodes.parent_node(child) is .Some(parent) {
+        if rn.cops.util.local_variable.in_pattern(parent, child, false) { return true }
+        if !rn.cops.util.local_variable.in_pattern(parent, child, true) { return false }
+        child = parent.index()
     }
-    found
+    false
+}
+
+/// `to_modifier_form`, with sources taken through `get`.
+pub fn to_modifier_form(
+    keyword: prism.Location,
+    condition: prism.Node,
+    body: prism.Node,
+    parens: bool,
+    comment: Option<rn.directives.comments.Comment>,
+    get: (u64, u64) -> Vec<u8>,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if parens { out.push('(') }
+    out.push_bytes(if_body_source(body, get).view_of())
+    out.push(' ')
+    out.push_bytes(keyword.as_slice())
+    out.push(' ')
+    out.push_bytes(get(condition.location().start(), condition.location().end()).view_of())
+    if parens { out.push(')') }
+    if comment is .Some(c) {
+        out.push(' ')
+        out.push_bytes(get(c.begin, c.end).view_of())
+    }
+    move out
 }
 
 /// `if_body_source(body)`, with sources taken through `get`.
-pub fn if_body_source(body: prism.Node, get: (u64, u64) -> Vec<u8>) -> Vec<u8> {
+priv fn if_body_source(body: prism.Node, get: (u64, u64) -> Vec<u8>) -> Vec<u8> {
     let range = body.location()
     if body.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_none() && unparenthesized_call_with_omitted_value(call) {
         // `method_source`: through the dot of `recv.()`, else the selector.
@@ -183,7 +168,7 @@ pub fn if_body_source(body: prism.Node, get: (u64, u64) -> Vec<u8>) -> Vec<u8> {
 }
 
 /// `unparenthesized_call_with_omitted_value?` for a `send` or `csend`.
-pub fn unparenthesized_call_with_omitted_value(call: prism.CallNode) -> bool {
+priv fn unparenthesized_call_with_omitted_value(call: prism.CallNode) -> bool {
     if call.name().as_slice() == b"[]=" { return false }
     if call.closing_loc() is .Some(closing) && closing.as_slice() == b")" { return false }
     // A block pass is the last argument.
@@ -219,4 +204,14 @@ priv fn wrapped_value(node: prism.Node) -> Option<prism.Node> {
     if node.as_global_variable_write_node() is .Some(n) { return .Some(n.value()) }
     if node.as_constant_write_node() is .Some(n) { return .Some(n.value()) }
     .Some(node.as_constant_path_write_node()?.value())
+}
+
+/// Whether an ancestor counts: one that the visitor enters, or one of the kinds
+/// that count also when they fill a field of one type.
+pub fn is_on_stack(node: prism.Node) -> bool {
+    if node.entered() { return true }
+    match node.kind() {
+        .StatementsNode | .ArgumentsNode | .ElseNode | .EnsureNode | .RescueNode | .ParametersNode | .BlockArgumentNode | .BlockNode | .CallNode => true
+        _ => false
+    }
 }

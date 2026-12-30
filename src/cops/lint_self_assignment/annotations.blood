@@ -14,55 +14,11 @@ pub struct Annotations {
 pub fn none() -> Annotations { Annotations { nodes: Set.new(), targets: Set.new() } }
 
 pub fn of(file: rn.cops.FileContext) -> Annotations {
-    let walk = Walk { comments: annotation_comments(file), next: 0, found: none() }
+    let raw: [u8] = file.source.raw
+    let comments = [comment for comment in rn.cops.mixins.comment_association.associable(file.parse) if comment.text(raw).starts_with(b"#:")]
+    let walk = Walk { comments, next: 0, found: none() }
     if !walk.comments.is_empty() { walk.visit(file, file.parse.node()) }
     move walk.found
-}
-
-/// The `#:` comments, without those that Parser skips as directives: a shebang, a magic
-/// comment and an encoding comment, in that order.
-priv fn annotation_comments(file: rn.cops.FileContext) -> Vec<rn.directives.comments.Comment> {
-    let raw: [u8] = file.source.raw
-    let all = rn.directives.comments.comments(file.parse)
-    let skipped: u64 = 0
-    if skipped < all.len() && all[skipped].text(raw).starts_with(b"#!") { skipped += 1 }
-    if skipped < all.len() && is_magic(all[skipped].text(raw)) { skipped += 1 }
-    if skipped < all.len() && has_encoding(all[skipped].text(raw)) { skipped += 1 }
-    [comment for comment in all[skipped..] if comment.text(raw).starts_with(b"#:")]
-}
-
-/// Parser's `MAGIC_COMMENT_RE`
-priv fn is_magic(text: [u8]) -> bool {
-    if !text.starts_with(b"#") { return false }
-    let i = skip_space(text, 1)
-    let is_emacs = text[i..].starts_with(b"-*-")
-    if is_emacs { i = skip_space(text, i + 3) }
-    let rest = text[i..]
-    let is_known = rest.starts_with(b"frozen_string_literal:") || rest.starts_with(b"warn_indent:") || rest.starts_with(b"warn_past_scope:")
-    is_known && (!is_emacs || text.ends_with(b"-*-"))
-}
-
-/// Parser's `Buffer::ENCODING_RE`: `/[\s#](en)?coding\s*[:=]\s*[A-Za-z0-9_-]/`.
-priv fn has_encoding(text: [u8]) -> bool {
-    let at = std.bytes.find(text, 0, text.len(), b"coding")
-    while at < text.len() {
-        let is_word = is_boundary(text, at) || (at >= 2 && text[at - 2..at] == b"en" && is_boundary(text, at - 2))
-        let i = skip_space(text, at + 6)
-        if is_word && i < text.len() && (text[i] == ':' || text[i] == '=') {
-            i = skip_space(text, i + 1)
-            if i < text.len() && (std.text.is_ascii_alnum(text[i]) || text[i] == '_' || text[i] == '-') { return true }
-        }
-        at = std.bytes.find(text, at + 1, text.len(), b"coding")
-    }
-    false
-}
-
-priv fn is_boundary(text: [u8], at: u64) -> bool { at > 0 && (text[at - 1] == '#' || rn.cops.util.is_space(text[at - 1])) }
-
-priv fn skip_space(text: [u8], from: u64) -> u64 {
-    let at = from
-    while at < text.len() && rn.cops.util.is_space(text[at]) { at += 1 }
-    at
 }
 
 struct Walk {
@@ -106,22 +62,12 @@ priv fn Walk.visit_all(mut walk: Walk, file: rn.cops.FileContext, list: [prism.N
 
 priv fn Walk.visit(mut walk: Walk, file: rn.cops.FileContext, node: prism.Node) {
     if walk.next == walk.comments.len() { return }
-    if is_only_in_prism(node) { return walk.visit_inside(file, node) }
+    if rn.cops.mixins.comment_association.is_wrapper(node) { return walk.visit_inside(file, node) }
     // A `begin` has no leading comments: its first child does.
-    let is_begin = node.kind() is .ParenthesesNode | .EmbeddedStatementsNode
-    let has_leading = !is_begin && walk.take_before(node.location().start())
+    let has_leading = !rn.cops.mixins.comment_association.is_begin(node) && walk.take_before(node.location().start())
     walk.visit_inside(file, node)
     let has_trailing = walk.take_until(file, node.location().end())
     if has_leading || has_trailing { let _ = walk.found.nodes.insert(node.index()) }
-}
-
-priv fn is_only_in_prism(node: prism.Node) -> bool {
-    match node.kind() {
-        .ProgramNode | .StatementsNode | .ArgumentsNode | .BlockNode | .ElseNode | .EnsureNode | .RescueNode | .ParametersNode => true
-        .ImplicitRestNode | .ImplicitNode | .NumberedParametersNode | .ItParametersNode | .EmbeddedVariableNode => true
-        .BeginNode => node.as_begin_node() is .Some(begin) && begin.begin_keyword_loc().is_none()
-        _ => false
-    }
 }
 
 /// The targets of a `MultiWriteNode` or `MultiTargetNode`, in order.

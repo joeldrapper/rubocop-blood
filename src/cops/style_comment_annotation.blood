@@ -22,19 +22,15 @@ pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.
         let .Str(keyword) = item else { return .Err("Keywords item ${item.inspect()}") }
         keywords.push(keyword.clone())
     }
-    let regex = match annotation_regex(keywords) {
-        .Ok(regex) => regex
-        .Err(error) => return .Err("Keywords regexp: ${error}")
-    }
+    let annotation = rn.cops.mixins.annotation_comment.AnnotationComment.new(keywords)?
     let require_colon = options.is_on("RequireColon")
-    .Ok(.StyleCommentAnnotation(Box.new(Configured { require_colon, regex })))
+    .Ok(.StyleCommentAnnotation(Box.new(Configured { require_colon, annotation })))
 }
 
 pub struct Configured {
     /// `cop_config['RequireColon']` (truthiness).
     require_colon: bool
-    /// `AnnotationComment#regex`.
-    regex: rx.Regex
+    annotation: rn.cops.mixins.annotation_comment.AnnotationComment
 }
 
 pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
@@ -62,55 +58,28 @@ pub fn Configured.check(cop: Configured, source: rn.source.SourceFile, parse: pr
 }
 
 priv fn Configured.annotation_offense(cop: Configured, text: str, comment_begin: u64, comment_end: u64, lines: rn.source.LineIndex) -> Option<rn.offense.Offense> needs { rx.Cache } {
-    let captures = cop.regex.captures(text)?
-    // `split_comment`: margin, keyword, colon, space, note.
-    let keyword = group(captures, text, 2)?
-    let margin = group(captures, text, 1)
-    let colon = group(captures, text, 3)
-    let space = group(captures, text, 4)
-    let note = captures.pos(5).is_some()
-    // `annotation?`: `keyword_appearance? && !just_keyword_of_sentence?`
-    if colon.is_none() && space.is_none() { return .None }
-    if colon.is_none() && note && keyword == capitalize(keyword) { return .None }
+    let parts = cop.annotation.split(text)?
+    if !parts.is_annotation() { return .None }
     // `correct?(colon:)`
-    let upcased = rn.cops.util.magic_comment.upcase(keyword)
-    if space.is_some() && note && keyword == upcased && colon.is_some() == cop.require_colon { return .None }
+    let upcased = rn.cops.util.letter_case.upcase(parts.keyword)
+    if parts.space.is_some() && parts.has_note && parts.keyword == upcased && parts.colon.is_some() == cop.require_colon { return .None }
     // `bounds`: character offsets from the comment's start.
-    let start = lines.char_offset(comment_begin) + optional_count(margin)
-    let length = char_count(keyword) + optional_count(colon) + optional_count(space)
+    let start = lines.char_offset(comment_begin) + parts.margin
+    let length = parts.keyword.char_count() + (parts.colon ?? 0) + (parts.space ?? 0)
     let begin = byte_of_char(lines, comment_begin, comment_end, start)
     let end = byte_of_char(lines, comment_begin, comment_end, start + length)
-    let template = if !note {
+    let template = if !parts.has_note {
         MISSING_NOTE
     } else if cop.require_colon {
         MSG_COLON_STYLE
     } else {
         MSG_SPACE_STYLE
     }
-    let message = std.text.replace(template, "%<keyword>s", keyword)
+    let message = std.text.replace(template, "%<keyword>s", parts.keyword)
     let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
-    if !note { return .Some(move offense) }
+    if !parts.has_note { return .Some(move offense) }
     let replacement = if cop.require_colon { "${upcased}: " } else { "${upcased} " }
     .Some(offense.corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))]))
-}
-
-/// The text a capture group matched.
-priv fn group(captures: rx.Captures, text: str, n: u64) -> Option<str> {
-    let (from, to) = captures.pos(n)?
-    .Some(text[from..to].clone())
-}
-
-priv fn char_count(text: str) -> u64 {
-    let count: u64 = 0
-    for _ in text.chars() { count += 1 }
-    count
-}
-
-priv fn optional_count(text: Option<str>) -> u64 {
-    match text {
-        .Some(text) => char_count(text)
-        .None => 0
-    }
 }
 
 /// `Util#comment_line?`: `/^\s*#/` on the comment's source line (one line, so
@@ -132,85 +101,4 @@ priv fn byte_of_char(lines: rn.source.LineIndex, begin: u64, end: u64, char: u64
         if lines.char_offset(middle) < char { low = middle + 1 } else { high = middle }
     }
     low
-}
-
-/// `AnnotationComment#regex`
-pub fn annotation_regex(keywords: [str]) -> Result<rx.Regex, str> needs { rx.Cache } {
-    let sorted = [keyword.clone() for keyword in keywords]
-    sorted.sort_by({ a, b => char_count(b).cmp(char_count(a)) })
-    // `Regexp.union([])` is `/(?!)/`.
-    let union = if sorted.is_empty() { "(?!)" } else { std.text.join([regexp_escape(keyword) for keyword in sorted], "|") }
-    rx.compile("^(# ?)(\\b(?i:${union})\\b)(\\s*:)?(\\s+)?(\\S+)?", 1)
-}
-
-/// Ruby's `Regexp.escape`.
-priv fn regexp_escape(text: str) -> str {
-    let out = ""
-    for c in text.chars() {
-        let scalar = c + 0u32
-        match scalar {
-            '\n' => out.push("\\n")
-            '\t' => out.push("\\t")
-            '\r' => out.push("\\r")
-            '\x0C' => out.push("\\f")
-            '\x0B' => out.push("\\v")
-            ' ' => out.push("\\ ")
-            '[' | ']' | '{' | '}' | '(' | ')' | '|' | '-' | '*' | '.' | '\\' | '?' | '+' | '^' | '$' | '#' => {
-                out.push_scalar('\\')
-                out.push_scalar(scalar)
-            }
-            _ => out.push_scalar(scalar)
-        }
-    }
-    move out
-}
-
-/// `String#capitalize`: the first character titlecased, the rest downcased (per
-/// character: Ruby has no final-sigma rule).
-pub fn capitalize(text: str) -> str {
-    if text.is_empty() { return "" }
-    let first = text.decode_char(0)
-    let out = titlecase(first.c + 0u32)
-    out.push(rn.cops.util.magic_comment.downcase(text[first.len..text.len()].clone()))
-    move out
-}
-
-/// Titlecase mapping (UnicodeData and SpecialCasing) where it differs from the
-/// uppercase one.
-priv fn titlecase(c: u32) -> str {
-    // The digraphs DŽ, LJ, NJ and DZ, in any case.
-    if c >= 0x1C4 && c <= 0x1CC { return one_char(0x1C5 + (c - 0x1C4) / 3 * 3) }
-    if c >= 0x1F1 && c <= 0x1F3 { return one_char(0x1F2) }
-    match c {
-        'ß' => return "Ss"
-        'ŉ' => return "\u{2BC}N"
-        '\u{FB00}' => return "Ff"
-        '\u{FB01}' => return "Fi"
-        '\u{FB02}' => return "Fl"
-        '\u{FB03}' => return "Ffi"
-        '\u{FB04}' => return "Ffl"
-        '\u{FB05}' | '\u{FB06}' => return "St"
-        '\u{587}' => return "\u{535}\u{582}"
-        '\u{FB13}' => return "\u{544}\u{576}"
-        '\u{FB14}' => return "\u{544}\u{565}"
-        '\u{FB15}' => return "\u{544}\u{56B}"
-        '\u{FB16}' => return "\u{54E}\u{576}"
-        '\u{FB17}' => return "\u{544}\u{56D}"
-        0x1FB3 | 0x1FBC => return one_char(0x1FBC)
-        0x1FC3 | 0x1FCC => return one_char(0x1FCC)
-        0x1FF3 | 0x1FFC => return one_char(0x1FFC)
-        _ => {}
-    }
-    // Georgian Mkhedruli letters are their own titlecase.
-    if (c >= 0x10D0 && c <= 0x10FA) || (c >= 0x10FD && c <= 0x10FF) { return one_char(c) }
-    // Greek letters with ypogegrammeni titlecase to the prosgegrammeni forms
-    // (one character).
-    if c >= 0x1F80 && c < 0x1FB0 { return one_char(if c % 16 < 8 { c + 8 } else { c }) }
-    rn.cops.util.magic_comment.upcase(one_char(c))
-}
-
-priv fn one_char(c: u32) -> str {
-    let out = ""
-    out.push_scalar(c)
-    move out
 }
