@@ -38,6 +38,10 @@ priv struct Problems {
 
 pub struct JsonFormatter {
     /// The document so far, as much of it as is held back.
+    /// Finished pieces, then the one being written: in pieces so that a large
+    /// document is never copied to grow.
+    priv held: Vec<std.bytes.Bytes>
+    priv held_len: u64
     priv buf: std.bytes.Bytes
     priv pwd: str
     priv metadata: JsonMetadata
@@ -59,8 +63,13 @@ pub struct JsonFormatter {
 /// start of it.
 const STREAM_AFTER: u64 = 64 << 20
 
+/// The size from which a piece of the held document is finished.
+const PIECE: u64 = 1 << 20
+
 pub fn JsonFormatter.new(opts: rn.formatter.FormatterOptions) -> JsonFormatter {
     JsonFormatter {
+        held: []
+        held_len: 0
         buf: std.bytes.Bytes.new()
         pwd: opts.pwd.clone()
         metadata: opts.metadata.clone()
@@ -79,16 +88,31 @@ pub fn JsonFormatter.new(opts: rn.formatter.FormatterOptions) -> JsonFormatter {
 /// generating it can raise and write nothing); only a formatter with its
 /// output to itself writes a large document as it goes (`STREAM_AFTER`).
 priv fn JsonFormatter.emit(mut self_: JsonFormatter, mut out: rn.formatter.Output) {
-    if out.exclusive && self_.buf.len() >= STREAM_AFTER {
-        out.buf.push_bytes(self_.buf.view_of())
-        self_.buf.clear()
+    if self_.buf.len() >= PIECE {
+        self_.held_len += self_.buf.len()
+        self_.held.push(std.mem.replace(mut self_.buf, std.bytes.Bytes.new()))
     }
+    if out.exclusive && self_.held_len + self_.buf.len() >= STREAM_AFTER { self_.hand_over(mut out) }
+}
+
+/// Gives the output everything held back.
+priv fn JsonFormatter.hand_over(mut self_: JsonFormatter, mut out: rn.formatter.Output) {
+    let held = std.mem.replace(mut self_.held, [])
+    for piece in move held { out.push_piece(move piece) }
+    out.push_piece(std.mem.replace(mut self_.buf, std.bytes.Bytes.new()))
+    self_.held_len = 0
+}
+
+priv fn JsonFormatter.drop_held(mut self_: JsonFormatter) {
+    self_.held.clear()
+    self_.held_len = 0
+    self_.buf.clear()
 }
 
 /// Generating the document raises `e` (in upstream's `finished`).
 priv fn JsonFormatter.give_up(mut self_: JsonFormatter, e: rn.rstring.RubyError) {
     self_.error = .Some(e.clone())
-    self_.buf.clear()
+    self_.drop_held()
 }
 
 /// Makes sure the document has begun (upstream builds the metadata in the
@@ -433,7 +457,7 @@ pub fn JsonFormatter.finished(mut self_: JsonFormatter, mut out: rn.formatter.Ou
     self_.begin_(mut out)
     if std.mem.replace(mut self_.error, .None) is .Some(e) {
         // Upstream generates the document here and raises: it writes nothing.
-        self_.buf.clear()
+        self_.drop_held()
         fail e.clone()
     }
     member(mut self_.buf, "],\"summary\":{\"offense_count\":", self_.offense_count)
@@ -448,6 +472,5 @@ pub fn JsonFormatter.finished(mut self_: JsonFormatter, mut out: rn.formatter.Ou
         member(mut self_.buf, ",\"warning_count\":", self_.warning_count)
     }
     self_.buf.push_str("}}")
-    out.buf.push_bytes(self_.buf.view_of())
-    self_.buf.clear()
+    self_.hand_over(mut out)
 }

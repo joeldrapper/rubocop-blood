@@ -146,12 +146,45 @@ pub fn main_(args: [Vec<u8>]) -> i32 needs { std.sys.Clock, std.sys.Env, std.sys
         .Err(exit) => return print_exit(exit)
     }
     let early_color = rn.formatter.global_color(.None)
-    let status = provide { Colored(early_color), rn.cops.Report.Live() } { run(mut opts, env, early_color) }
+    let status = provide { Colored(early_color), rn.cops.Report.Live() } {
+        run(mut opts, env, early_color)
+    }
     if opts.debug || opts.display_time {
         let secs = ((std.sys.Clock.now() - t0).to_f64() / 1000000000.0 * 100000.0).round() / 100000.0
         print("Finished in ${rn.config.value.ruby_float_to_s(secs)} seconds\n")
     }
     status
+}
+
+/// The `--stdin` name when it is text that could also spell raw bytes
+/// ([rn.rstring.os_text]).
+priv fn text_name(opts: rn.cli.options.Options) -> Option<str> needs { std.sys.Env } {
+    let .Some(name) = opts.stdin else { return .None }
+    if !rs.text.contains_by(name, { c => rn.rstring.is_path_raw_char(c) }) { return .None }
+    for a in std.os.args_bytes() {
+        let bytes = a.view_of()
+        if rs.bytes.utf8(bytes).is_none() && rs.text.find(rn.rstring.os_text(bytes), name).is_some() { return .None }
+    }
+    .Some(name.clone())
+}
+
+/// Lets a `--stdin` name that no file has be looked up, as text and not as
+/// the raw bytes its characters also spell: [rn.rstring.fs_path] asks the
+/// filesystem which of the two a name is.
+layer StdinNamed(name: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        match try std.sys.Fs.stat_os(path) {
+            .Ok(s) => s
+            .Err(e) => if names_part(name, std.path.OsPath.view_of(path)) { std.sys.Fs.stat("/")? } else { fail e }
+        }
+    }
+    ..
+}
+
+/// Whether `asked` is `path` or a directory on the way to it.
+priv fn names_part(path: str, asked: [u8]) -> bool {
+    let bytes: [u8] = path
+    asked.len() > 0 && bytes.starts_with(asked) && (bytes.len() == asked.len() || bytes[asked.len()] == '/')
 }
 
 priv fn not_supported(what: str) -> i32 needs { std.sys.Stdio } {
@@ -766,6 +799,7 @@ priv fn inspect_with(opts: rn.cli.options.Options, store: view rn.config.loader.
 
     let threads = std.num.min(std.num.max(n_workers, 1), std.num.max(plan_of.len(), 1))
     out.threads = threads
+    let text_path = if text_name(opts).is_some() && files.len() > 0 { Option.Some(files[0].clone()) } else { Option<str>.None }
     let emitter = Emitter {
         opts,
         fmt: move fmt,
@@ -793,6 +827,7 @@ priv fn inspect_with(opts: rn.cli.options.Options, store: view rn.config.loader.
             display_suppressed: opts.display_suppressed,
             editor_mode: opts.editor_mode,
             color,
+            prints_edits: emitter.fmt.prints_edits(),
             env: move path_env,
             parallel,
             ruby_files: rn.runner.inspect.RubyFiles.core(),
@@ -820,7 +855,10 @@ priv fn inspect_with(opts: rn.cli.options.Options, store: view rn.config.loader.
                             if !going { continue }
                             pending.insert(at, move report)
                             while going && pending.remove(next_out) is .Some(rep) {
-                                going = emitter.take(mut out, files[next_out], move rep, store)
+                                going = match text_path {
+                                    .None => emitter.take(mut out, files[next_out], move rep, store)
+                                    .Some(p) => provide { StdinNamed(p.clone()) } { emitter.take(mut out, files[next_out], move rep, store) }
+                                }
                                 next_out += 1
                             }
                             if !going { abort.store(1, .Relaxed) }
@@ -843,7 +881,11 @@ priv fn inspect_with(opts: rn.cli.options.Options, store: view rn.config.loader.
     // formatter raised too; an exception there replaces the first one and
     // skips the rest of the `ensure` (closing `-o` files, which Ruby then
     // does at exit, and the elided offenses warning).
-    if emitter.fmt.finished(emitter.inspected) is .Err(e) && rn.rstring.RubyError.from_io(e) is .Some(r) {
+    let finished = match text_path {
+        .None => emitter.fmt.finished(emitter.inspected)
+        .Some(p) => provide { StdinNamed(p.clone()) } { emitter.fmt.finished(emitter.inspected) }
+    }
+    if finished is .Err(e) && rn.rstring.RubyError.from_io(e) is .Some(r) {
         out.formatter_crash = .Some(r.message.clone())
         out.finished_raised = true
     }

@@ -46,6 +46,8 @@ pub struct RunCtx {
     display_suppressed: bool
     editor_mode: bool
     color: bool
+    /// A formatter prints the edits of the offenses (only `json` does).
+    prints_edits: bool
     env: rn.config.pathutil.Env
     /// Upstream's `Runner#run_in_parallel?`: `-P` (given or by default) and
     /// more than one file. Its `Parallel.each` loads `concurrent-ruby` (and
@@ -447,6 +449,19 @@ priv fn add_x(path: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoErro
     match set { .Ok(_) => {}, .Err(e) => fail e }
 }
 
+/// Drops what the report does not need of an offense's correction, which is
+/// otherwise most of the memory a large run holds.
+priv fn slim(mut o: rn.offense.Offense, prints_edits: bool) {
+    o.corrector = .None
+    if !prints_edits {
+        o.edits = []
+    } else if o.edits.len() > 0 {
+        let edits = std.mem.replace(mut o.edits, [])
+        o.edits = Vec.with_capacity(edits.len())
+        for e in move edits { o.edits.push(move e) }
+    }
+}
+
 /// `Offense#corrections` of a corrector.
 priv fn edits_of(c: rn.corrector.Corrector) -> Vec<rn.offense.Edit> {
     [rn.offense.Edit { begin: r.0, end: r.1, replacement: r.2.clone() } for r in c.as_replacements()]
@@ -593,11 +608,12 @@ priv fn run_native(ctx: RunCtx, mut w: Worker, plan: rn.runner.selection.ConfigP
         let warnings: Vec<str> = []
         for given_offense in move found {
             let o = move given_offense
-            if o.edits.is_empty() && o.corrector is .Some(c) { o.edits = edits_of(c) }
+            if ctx.prints_edits && o.edits.is_empty() && o.corrector is .Some(c) { o.edits = edits_of(c) }
             rn.runner.annotate.apply_overrides(mut o, cop_config, ctx.editor_mode, mut warnings)
             annotator.annotate_offense(mut o)
             if !correcting {
                 o.effect = .None
+                slim(mut o, ctx.prints_edits)
                 offenses.push(move o)
                 continue
             }
@@ -613,6 +629,7 @@ priv fn run_native(ctx: RunCtx, mut w: Worker, plan: rn.runner.selection.ConfigP
                 o.correctable = true
                 o.corrected = true
             }
+            slim(mut o, ctx.prints_edits)
             offenses.push(move o)
         }
         for warning in warnings {
