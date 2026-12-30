@@ -1,270 +1,153 @@
 namespace rn.cops.layout_space_around_block_parameters
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutSpaceAroundBlockParameters), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (7 groups), 5 repos src+default, both styles x SpaceInsideParens on/off (rails, mastodon), CRLF/BOM/tabs/multibyte/heredoc/__END__ edge files; autocorrect -a/-A 0 diffs (rubocop specs, sinatra, rubocop-rspec)", ..rn.cops.Cop.BRIDGE }
-
 pub const COP_NAME: str = "Layout/SpaceAroundBlockParameters"
 
-/// The native-cop hook.
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutSpaceAroundBlockParameters), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (7 groups), 5 repos src+default, both styles x SpaceInsideParens on/off (rails, mastodon), CRLF/BOM/tabs/multibyte/heredoc/__END__ edge files; autocorrect -a/-A 0 diffs (rubocop specs, sinatra, rubocop-rspec)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = options.str("EnforcedStyleInsidePipes") ?? ""
+    // `ConfigurableEnforcedStyle#style` raises for a style missing from
+    // `SupportedStylesInsidePipes`; let the bridge reproduce that.
+    let supported = (style == "space" || style == "no_space") && options.strings("SupportedStylesInsidePipes").any({ s => s == style })
+    if !supported { return .Err("unsupported EnforcedStyleInsidePipes ${style}") }
+    let skip_parens = config.cop_enabled_in_config("Layout/SpaceInsideParens")
+    .Ok(.LayoutSpaceAroundBlockParameters(Box.new(Configured { spaced: style == "space", skip_parens })))
+}
+
 @derive(Copy)
-pub struct SpaceAroundBlockParameters {
-
+pub struct Configured {
+    /// `EnforcedStyleInsidePipes: space`.
+    spaced: bool
+    /// `Layout/SpaceInsideParens` checks the parentheses of a lambda.
+    skip_parens: bool
 }
 
-@derive(Copy, Eq)
-pub enum Style {
-    NoSpace
-    Space
-}
-
-@derive(Copy)
-pub struct Cfg {
-    style: Style
-    /// `config.cop_enabled?('Layout/SpaceInsideParens')`.
-    space_inside_parens: bool
-}
-
-pub fn SpaceAroundBlockParameters.name(self_: SpaceAroundBlockParameters) -> str from {} { COP_NAME }
-
-pub fn SpaceAroundBlockParameters.configure(self_: SpaceAroundBlockParameters, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `ConfigurableEnforcedStyle#style`: an unsupported style raises
-    // (lazily, upstream); the bridge reproduces that.
-    let raw = (match rs.opt.ok_or(cop_config.str("EnforcedStyleInsidePipes"), "EnforcedStyleInsidePipes is not a string") { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
-    let supported = cop_config.strings("SupportedStylesInsidePipes")
-    if !supported.any({ s => s == raw }) { return .Err("unsupported EnforcedStyleInsidePipes ${raw}") }
-    let style = match raw {
-        "no_space" => Style.NoSpace
-        "space" => Style.Space
-        other => return .Err("unknown EnforcedStyleInsidePipes ${other}")
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let check = Check { spaced: cop.spaced, skip_parens: cop.skip_parens, raw: file.source.raw, seen: Set.new(), offenses: [] }
+    for id in nodes.ids_of(.BlockNode) {
+        if nodes.node(id).as_block_node() is .Some(block) { check.on_block(block.parameters(), block.body()) }
     }
-    .Ok(rn.cops.ConfiguredCop.LayoutSpaceAroundBlockParametersCfg(Box.new(Cfg { style, space_inside_parens: config.cop_enabled_in_config("Layout/SpaceInsideParens") })))
-}
-
-pub fn SpaceAroundBlockParameters.native_autocorrect(self_: SpaceAroundBlockParameters) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { seen: Set.new(), offenses: [] }, CheckerCx { file, cfg: self_ })
-    for id in file.nodes().ids_of_any([prism.Kind.BlockNode, prism.Kind.LambdaNode]) {
-        let node = file.nodes().node(id)
-        if node.as_block_node() is .Some(b) { v.on_block(v_cx, b.parameters(), b.body()) } else if node.as_lambda_node() is .Some(l) { v.on_block(v_cx, l.parameters(), l.body()) }
+    for id in nodes.ids_of(.LambdaNode) {
+        if nodes.node(id).as_lambda_node() is .Some(lambda) { check.on_block(lambda.parameters(), lambda.body()) }
     }
-    v.offenses
+    move check.offenses
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
-    cfg: view Cfg
-}
-
-pub struct Checker {
+priv struct Check {
+    spaced: bool
+    skip_parens: bool
+    raw: [u8]
+    /// The ranges reported so far. The same space can be extra both before the
+    /// first parameter and before a parameter; the first report wins.
     seen: Set<(u64, u64)>
     offenses: Vec<rn.offense.Offense>
 }
 
-@derive(Copy)
-pub struct Rng {
-    begin: u64
-    end: u64
-}
-
-pub fn rng(loc: prism.Location) -> Rng { Rng { begin: loc.start(), end: loc.end() } }
-
-/// One Parser `args` child: its range, and its own children when it is an
-/// `mlhs`.
-@derive(Copy)
-pub struct Arg {
-    range: Rng
-    mlhs: Option<prism.MultiTargetNode>
-}
-
-pub fn arg_of(node: prism.Node) -> Option<Arg> {
-    if node.as_implicit_rest_node().is_some() { return .None }
-    .Some(Arg { range: rng(node.location()), mlhs: node.as_multi_target_node() })
-}
-
-/// Parser's `args` children of block parameters, in order.
-pub fn parser_args(params: prism.BlockParametersNode) -> Vec<Arg> {
-    let out: Vec<Arg> = []
-    if params.parameters() is .Some(p) {
-        rs.seq.extend(mut out, ({
-            let o3_: Vec<Arg> = []
-            for x5_ in p.requireds().iter() {
-                let .Some(x4_) = arg_of(x5_) else { continue }
-                o3_.push(x4_)
-            }
-            o3_
-        }))
-        rs.seq.extend(mut out, ({
-            let o6_: Vec<Arg> = []
-            for x8_ in p.optionals().iter() {
-                let .Some(x7_) = arg_of(x8_) else { continue }
-                o6_.push(x7_)
-            }
-            o6_
-        }))
-        rs.seq.extend_opt(mut out, (match p.rest() { .Some(x9_) => arg_of(x9_), .None => Option<Arg>.None }))
-        rs.seq.extend(mut out, ({
-            let o10_: Vec<Arg> = []
-            for x12_ in p.posts().iter() {
-                let .Some(x11_) = arg_of(x12_) else { continue }
-                o10_.push(x11_)
-            }
-            o10_
-        }))
-        rs.seq.extend(mut out, ({
-            let o13_: Vec<Arg> = []
-            for x15_ in p.keywords().iter() {
-                let .Some(x14_) = arg_of(x15_) else { continue }
-                o13_.push(x14_)
-            }
-            o13_
-        }))
-        rs.seq.extend_opt(mut out, (match p.keyword_rest() { .Some(x16_) => arg_of(x16_), .None => Option<Arg>.None }))
-        rs.seq.extend_opt(mut out, (match p.block() { .Some(x17_) => arg_of(x17_), .None => Option<Arg>.None }))
+priv fn Check.on_block(mut check: Check, parameters: Option<prism.Node>, body: Option<prism.Node>) {
+    let .Some(parameters) = parameters else { return }
+    let .Some(list) = parameters.as_block_parameters_node() else { return }
+    if list.opening_loc() is .Some(opening) && list.closing_loc() is .Some(closing) && parameter_bounds(list) is .Some((first, last)) {
+        if !check.skip_parens || check.raw[opening.start()] != '(' { check.inside_pipes(opening.end(), first, last, closing.start()) }
+        if body is .Some(body) && body_begin(body) == closing.end() { check.missing(closing, closing.end(), "after closing `|`") }
+        if list.parameters() is .Some(positional) { check.each_parameter(positional.as_node()) }
+        for i in 0..list.locals().len() { check.before_parameter(list.locals().at(i)) }
     }
-    rs.seq.extend(mut out, ({
-        let o18_: Vec<Arg> = []
-        for x20_ in params.locals().iter() {
-            let .Some(x19_) = arg_of(x20_) else { continue }
-            o18_.push(x19_)
-        }
-        o18_
-    }))
-    out
 }
 
-/// The children of an `mlhs`.
-pub fn mlhs_children(m: prism.MultiTargetNode) -> Vec<Arg> {
-    let out: Vec<Arg> = ({
-        let o22_: Vec<Arg> = []
-        for x23_ in m.lefts().iter() {
-            let .Some(x21_) = arg_of(x23_) else { continue }
-            o22_.push(x21_)
-        }
-        o22_
-    })
-    rs.seq.extend_opt(mut out, (match m.rest() { .Some(x24_) => arg_of(x24_), .None => Option<Arg>.None }))
-    rs.seq.extend(mut out, ({
-        let o25_: Vec<Arg> = []
-        for x27_ in m.rights().iter() {
-            let .Some(x26_) = arg_of(x27_) else { continue }
-            o25_.push(x26_)
-        }
-        o25_
-    }))
-    out
-}
-
-/// Parser's `block.body.source_range.begin_pos`.
-pub fn body_begin(body: prism.Node) -> u64 {
-    if body.as_statements_node() is .Some(s) {
-        if s.body().first() is .Some(first) { return first.location().start() }
-    } else if body.as_begin_node() is .Some(b) && b.begin_keyword_loc().is_none() {
-        if (match b.statements() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) is .Some(first) { return first.location().start() }
-        if b.rescue_clause() is .Some(r) { return r.keyword_loc().start() }
-        if b.else_clause() is .Some(e) { return e.else_keyword_loc().start() }
-        if b.ensure_clause() is .Some(e) { return e.ensure_keyword_loc().start() }
-    }
-    body.location().start()
-}
-
-pub fn Checker.on_block(mut self_: Checker, self__cx: CheckerCx, params: Option<prism.Node>, body: Option<prism.Node>) {
-    let .Some(params) = (match params { .Some(p) => p.as_block_parameters_node(), .None => Option<prism.BlockParametersNode>.None }) else { return }
-    let (.Some(open), .Some(close)) = (params.opening_loc(), params.closing_loc()) else { return }
-    let args = parser_args(params)
-    if args.is_empty() { return }
-    let open = rng(open)
-    let close = rng(close)
-    let whole = rng(params.location())
-    let checked_by_parens = self__cx.file.source.raw[open.begin] == '(' && self__cx.cfg.space_inside_parens
-    if !checked_by_parens {
-        self_.check_inside_pipes(self__cx, args, open, close, whole)
-    }
-    if body is .Some(body) {
-        // check_after_closing_pipe
-        self_.check_space(self__cx, close.end, body_begin(body), close, "after closing `|`", Option<Rng>.None)
-    }
-    for a in args { self_.check_arg(self__cx, a) }
-}
-
-pub fn Checker.check_inside_pipes(mut self_: Checker, self__cx: CheckerCx, args: [Arg], open: Rng, close: Rng, whole: Rng) {
-    let first = args[0].range
-    let last = args[args.len() - 1].range
-    let last_end = self_.last_end_pos_inside_pipes(self__cx, whole, last)
-    match self__cx.cfg.style {
-        Style.NoSpace => {
-            self_.check_no_space(self__cx, open.end, first.begin, "Space before first")
-            self_.check_no_space(self__cx, last_end, close.begin, "Space after last")
-        }
-        Style.Space => {
-            self_.check_space(self__cx, open.end, first.begin, first, "before first block parameter", Option.Some(first))
-            self_.check_no_space(self__cx, open.end, first.begin.wrapping_sub(1), "Extra space before first")
-            self_.check_space(self__cx, last_end, close.begin, last, "after last block parameter", Option<Rng>.None)
-            self_.check_no_space(self__cx, last_end + 1, close.begin, "Extra space after last")
+/// The first and last of Parser's `args`: the trailing comma of `|a,|` is a
+/// parameter to Prism only.
+priv fn parameter_bounds(list: prism.BlockParametersNode) -> Option<(prism.Location, prism.Location)> {
+    let first: Option<prism.Location> = .None
+    let last: Option<prism.Location> = .None
+    if list.parameters() is .Some(positional) {
+        let parameters = positional.as_node()
+        let at = parameters.index() + 1
+        while at < parameters.end() {
+            let parameter = parameters.t.at(at)
+            at = parameter.end()
+            if parameter.kind() == .ImplicitRestNode { continue }
+            if first.is_none() { first = .Some(parameter.location()) }
+            last = .Some(parameter.location())
         }
     }
+    if list.locals().last() is .Some(local) {
+        if first.is_none() { first = .Some(list.locals().at(0).location()) }
+        last = .Some(local.location())
+    }
+    .Some((first?, last?))
 }
 
-/// `last_end_pos_inside_pipes`: just past the first `,` after the last
-/// parameter (up to the closing delimiter), else the parameter's end.
-pub fn Checker.last_end_pos_inside_pipes(self_: Checker, self__cx: CheckerCx, whole: Rng, last: Rng) -> u64 {
-    let raw = self__cx.file.source.raw
-    match ({
-        let o29_: Option<u64> = .None
-        let i30_: u64 = 0
-        for x28_ in raw[last.end..whole.end] {
-            let b = x28_
-            if (b == ',') {
-                o29_ = .Some(i30_)
-                break
-            }
-            i30_ += 1
-        }
-        o29_
-    }) {
-        .Some(i) => last.end + i + 1
-        .None => last.end
+/// `check_inside_pipes`.
+priv fn Check.inside_pipes(mut check: Check, open: u64, first: prism.Location, last: prism.Location, close: u64) {
+    // `last_end_pos_inside_pipes`: a comma may follow the last parameter.
+    let end = std.bytes.find_byte(check.raw, last.end(), close, ',') + 1
+    if end > close { end = last.end() }
+    if !check.spaced {
+        check.extra(open, first.start(), "Space before first")
+        check.extra(end, close, "Space after last")
+        return
+    }
+    if first.start() == open { check.missing_before_first(first) }
+    check.extra(open, first.start() - 1, "Extra space before first")
+    if end == close { check.missing(last, end, "after last block parameter") }
+    check.extra(end + 1, close, "Extra space after last")
+}
+
+/// `check_each_arg`, destructured ones' own parameters first.
+priv fn Check.each_parameter(mut check: Check, list: prism.Node) {
+    let at = list.index() + 1
+    while at < list.end() {
+        let parameter = list.t.at(at)
+        at = parameter.end()
+        if parameter.kind() == .ImplicitRestNode { continue }
+        if parameter.kind() == .MultiTargetNode { check.each_parameter(parameter) }
+        check.before_parameter(parameter)
     }
 }
 
-pub fn Checker.check_arg(mut self_: Checker, self__cx: CheckerCx, arg: Arg) {
-    if arg.mlhs is .Some(m) { for a in mlhs_children(m) { self_.check_arg(self__cx, a) } }
-    let expr = arg.range
-    // range_with_surrounding_space(expr, side: :left): spaces and tabs,
-    // then newlines.
-    let raw = self__cx.file.source.raw
-    let pos = expr.begin
-    while pos > 0 && match (raw[pos - 1]) {
-        ' ' | '\t' => true
-        _ => false
-    } { pos -= 1 }
-    while pos > 0 && raw[pos - 1] == '\n' { pos -= 1 }
-    self_.check_no_space(self__cx, pos, expr.begin.wrapping_sub(1), "Extra space before")
+/// `check_arg`: more than one space before a parameter, unless it starts its
+/// line.
+priv fn Check.before_parameter(mut check: Check, parameter: prism.Node) {
+    let begin = parameter.location().start()
+    let space = begin
+    while check.raw[space - 1] == ' ' || check.raw[space - 1] == '\t' { space -= 1 }
+    if check.raw[space - 1] == '\n' { return }
+    check.extra(space, begin - 1, "Extra space before")
 }
 
-pub fn Checker.check_space(mut self_: Checker, self__cx: CheckerCx, space_begin: u64, space_end: u64, range: Rng, msg: str, node: Option<Rng>) {
-    if space_begin != space_end { return }
-    let target = (node ?? range)
-    let c = rn.corrector.Corrector.new(self__cx.file.source.raw.len())
-    let _ = match node {
-        .Some(n) => c.insert_before(n.begin, n.end, " ")
-        .None => c.insert_after(space_begin, space_begin, " ")
-    }
-    self_.add(self__cx, target, "Space ${msg} missing.", move c)
+/// `check_space`: reports `at`, and puts a space at byte `end`.
+priv fn Check.missing(mut check: Check, at: prism.Location, end: u64, place: str) {
+    let corrector = rn.corrector.Corrector.new(check.raw.len())
+    let _ = corrector.insert_after(end, end, " ")
+    check.report(at.start(), at.end(), "Space ${place} missing.", move corrector)
 }
 
-pub fn Checker.check_no_space(mut self_: Checker, self__cx: CheckerCx, space_begin: u64, space_end: u64, msg: str) {
-    // `space_end` may be `begin_pos - 1` of a parameter at offset 0,
-    // which cannot happen inside delimiters; wrapping keeps it huge.
-    if space_begin >= space_end || space_end > self__cx.file.source.raw.len() { return }
-    if rs.seq.contains(self__cx.file.source.raw[space_begin..space_end], '\n') { return }
-    let c = rn.corrector.Corrector.new(self__cx.file.source.raw.len())
-    let _ = c.remove(space_begin, space_end)
-    self_.add(self__cx, Rng { begin: space_begin, end: space_end }, "${msg} block parameter detected.", move c)
+priv fn Check.missing_before_first(mut check: Check, first: prism.Location) {
+    let corrector = rn.corrector.Corrector.new(check.raw.len())
+    let _ = corrector.insert_before(first.start(), first.end(), " ")
+    check.report(first.start(), first.end(), "Space before first block parameter missing.", move corrector)
 }
 
-pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, r: Rng, move message: str, move corrector: rn.corrector.Corrector) {
-    if !self_.seen.insert((r.begin, r.end)) { return }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: r.begin, end: r.end, correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+/// `check_no_space`: reports the space from `begin` to `end`, if any, unless
+/// it breaks the line.
+priv fn Check.extra(mut check: Check, begin: u64, end: u64, what: str) {
+    if begin >= end || std.bytes.find_byte(check.raw, begin, end, '\n') < end { return }
+    let corrector = rn.corrector.Corrector.new(check.raw.len())
+    let _ = corrector.remove(begin, end)
+    check.report(begin, end, "${what} block parameter detected.", move corrector)
+}
+
+priv fn Check.report(mut check: Check, begin: u64, end: u64, move message: str, move corrector: rn.corrector.Corrector) {
+    if !check.seen.insert((begin, end)) { return }
+    check.offenses.push(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_with(move corrector))
+}
+
+/// Where the body starts. Prism starts one with a `rescue` or `ensure` at the
+/// block's opening, Parser at its first part.
+priv fn body_begin(body: prism.Node) -> u64 {
+    let first = if body.kind() == .BeginNode && body.end() > body.index() + 1 { body.t.at(body.index() + 1) } else { body }
+    first.location().start()
 }
