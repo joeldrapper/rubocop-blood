@@ -243,6 +243,57 @@ test "system errors read as upstream's" {
     }
 }
 
+/// `Options#parse` reads stdin, after `--require` and before any configuration.
+@tag("integration")
+test "a directory on stdin comes before other errors" {
+    provide { std.sys.Host } {
+        let project = Project.configured("stdin-directory", "AllCops: [\n")?
+        defer project.drop()
+        std.sys.Fs.create_dir("${project.dir}/d")?
+        project.put("raise.rb", "raise 'boom'\n")?
+        for args in ["a.rb", "a.rb -v", "a.rb --init", "a.rb --config none.yml"] {
+            let run = project.run_on_directory("--stdin ${args}")?
+            std.test.assert_msg(run.err() == "Is a directory @ io_fread - <STDIN>\n" && run.status == 2, "${args}: exit ${run.status}\n${run.err()}")
+        }
+        let run = project.run_on_directory("--require ./raise.rb --stdin a.rb")?
+        std.test.assert_msg(run.err().starts_with("boom\n") && run.status == 2, "exit ${run.status}\n${run.err()}")
+    }
+}
+
+/// Runs the program with the directory `d` on stdin.
+priv fn Project.run_on_directory(project: Project, args: str) -> Run needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    let command: Vec<std.bytes.Bytes> = [word("/bin/sh"), word("-c"), word("exec \"$$0\" \"$$@\" < d"), word(program())]
+    command.append_move(words(args))
+    project.execute(move command, [], [])?
+}
+
+/// The frames of the required file; upstream's own are left out.
+@tag("integration")
+test "exceptions in a required file read as upstream's" {
+    provide { std.sys.Host } {
+        let project = Project.configured("required", "AllCops:\n  NewCops: enable\n")?
+        defer project.drop()
+        project.put("a.rb", "x = 'a'\n")?
+        project.put("raise.rb", "[1].each do\n  raise ArgumentError, 'boom'\nend\n")?
+        for args in ["--require ./raise.rb a.rb", "--require ./raise.rb --init"] {
+            let run = project.run(args, [], [])?
+            std.test.assert_msg(run.status == 2 && run.err().starts_with("boom\n${project.dir}/raise.rb:2:in ") && !run.err().contains("config_helper"), "exit ${run.status}\n${run.err()}")
+        }
+        project.put("exit.rb", "exit 3\n")?
+        project.fails_with("--require ./exit.rb a.rb", [], "", 3)?
+        project.put("abort.rb", "abort 'bye'\n")?
+        project.fails_with("--require ./abort.rb a.rb", [], "bye\n", 1)?
+        project.put("interrupt.rb", "raise Interrupt\n")?
+        project.fails_with("--require ./interrupt.rb a.rb", [], "\nExiting...\n", 130)?
+        project.put("missing.rb", "raise NotImplementedError, 'later'\n")?
+        let run = project.run("--require ./missing.rb a.rb", [], [])?
+        std.test.assert_msg(run.status == 1 && run.err().starts_with("${project.dir}/missing.rb:1:in ") && run.err().contains(": later (NotImplementedError)\n"), "exit ${run.status}\n${run.err()}")
+        project.put(".rubocop.yml", "require: ./raise.rb\n")?
+        let run = project.run("a.rb", [], [])?
+        std.test.assert_msg(run.status == 2 && run.err().starts_with("boom\n${project.dir}/raise.rb:2:in "), "exit ${run.status}\n${run.err()}")
+    }
+}
+
 /// A cop only Ruby runs needs the worker script, which is not in the cache then.
 @tag("integration")
 test "the bridge runs without a cache directory" {
@@ -274,10 +325,58 @@ test "denied files read as upstream's" {
         project.fails_with("--cache false --out b.rb a.rb", [], "Permission denied @ rb_sysopen - b.rb\n", 2)?
         std.sys.Fs.create_dir_mode("${project.dir}/ro", 0o555u32)?
         project.fails_with("--cache-root ro a.rb", [], "Couldn't create cache directory. Continuing without cache.\n  Permission denied @ dir_s_mkdir - ro/rubocop_cache\n", 1)?
+        std.sys.Fs.create_dir("${project.dir}/kept")?
+        std.sys.Fs.create_dir_mode("${project.dir}/kept/rubocop_cache", 0o555u32)?
+        project.fails_with("--cache-root kept a.rb", [], "Couldn't create cache directory. Continuing without cache.\n  Permission denied @ dir_s_mkdir - kept/rubocop_cache\n", 1)?
+        project.fails_with("--cache-root kept --cache false a.rb", [], "", 1)?
+        // Results may be there.
+        std.sys.Fs.create_dir("${project.dir}/used")?
+        std.sys.Fs.create_dir("${project.dir}/used/rubocop_cache")?
+        std.sys.Fs.create_dir("${project.dir}/used/rubocop_cache/${"0".repeat(40)}")?
+        project.forbid("used/rubocop_cache", 0o555u32)?
+        project.fails_with("--cache-root used a.rb", [], "", 1)?
+        project.forbid("used/rubocop_cache", 0o755u32)?
         project.put(".rubocop", "--color\n")?
         project.forbid(".rubocop", 0u32)?
         project.fails_with("a.rb", [], "Permission denied @ rb_sysopen - .rubocop (Errno::EACCES)\n", 1)?
     }
+}
+
+/// `require 'bundler'` reads the lockfile to choose Bundler's version.
+@tag("integration")
+test "an unreadable lockfile ends the run" {
+    if std.os.current_euid() == .Some(0) { return }
+    provide { std.sys.Host } {
+        let project = Project.configured("denied-lockfile", "AllCops:\n  NewCops: enable\n")?
+        defer project.drop()
+        project.put("a.rb", "x = \"a\"\n")?
+        project.put("Gemfile.lock", "")?
+        project.forbid("Gemfile.lock", 0u32)?
+        // Without a Gemfile, RubyGems does not look for it.
+        project.fails_without_bundler("a.rb", [], "", 1)?
+        project.put("Gemfile", "")?
+        for args in ["a.rb", "--nope", "-v"] {
+            project.fails_without_bundler(args, [], "Permission denied @ rb_sysopen - DIR/Gemfile.lock (Errno::EACCES)\n", 1)?
+        }
+        project.fails_without_bundler("a.rb", [("BUNDLE_GEMFILE", "Gemfile")], "Permission denied @ rb_sysopen - Gemfile.lock (Errno::EACCES)\n", 1)?
+        project.fails_without_bundler("a.rb", [("BUNDLE_GEMFILE", "none")], "", 1)?
+        project.fails_without_bundler("a.rb", [("BUNDLER_VERSION", "2.0")], "", 1)?
+        project.put(".rubocop", "'")?
+        project.fails_without_bundler("a.rb", [], "Unmatched quote: \"'\" (ArgumentError)\n", 1)?
+        std.sys.Fs.remove("${project.dir}/.rubocop")?
+        // `gems.rb` is looked for first, and its lockfile under the wrong name.
+        project.put("gems.rb", "")?
+        project.put("gems.locked", "")?
+        project.forbid("gems.locked", 0u32)?
+        project.fails_without_bundler("a.rb", [], "", 1)?
+    }
+}
+
+/// [Project.fails_with] outside of `bundle exec`.
+priv fn Project.fails_without_bundler(project: Project, args: str, set: [(str, str)], stderr: str, status: i64) needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    let run = project.run("--cache false --only Style/StringLiterals --format files ${args}", ["BUNDLE_GEMFILE", "BUNDLER_VERSION"], set)?
+    let got = std.text.replace(run.err(), project.dir, "DIR")
+    std.test.assert_msg(got == stderr && run.status == status, "${args}: exit ${run.status}, wanted ${status}\ngot:    ${got}\nwanted: ${stderr}")
 }
 
 priv fn Project.forbid(project: Project, name: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } { rn.runner.correct.set_mode(project.path(name), .Read, mode)? }

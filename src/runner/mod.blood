@@ -79,20 +79,56 @@ priv fn not_supported(what: str) -> i32 needs { std.sys.Stdio } { print_exit(rn.
 
 priv fn config_failed(error: rn.config.error.ConfigError, color: bool) -> i32 needs { std.sys.Stdio } {
     rn.runner.fatal.Fatal.config(error).print(color)
-    2
+    error.status
 }
 
 priv fn run_options(mut options: rn.cli.options.Options, env: rn.cli.ParseEnv) -> i32 needs { Running } {
     if options.server.command is .Some(command) && command.exits() { return not_supported("the RuboCop server") }
     // Upstream prints these while parsing.
     warn(options.warnings)
-    if options.init { return print_exit(rn.runner.commands.init_dotfile(env.cwd, env.color)) }
+    let stdin: Option<Vec<u8>> = .None
+    if options.stdin.is_some() {
+        match move (try read_stdin()) {
+            .Ok(bytes) => { stdin = .Some(move bytes) }
+            .Err(error) => {
+                if load_extensions(options, env) is .Err(earlier) { return config_failed(earlier, env.color) }
+                rn.runner.fatal.Fatal.raised(error).print(env.color)
+                // `Options#parse` raised, so `CLI#run` has no options to time
+                // the run by.
+                options.debug = false
+                options.display_time = false
+                return 2
+            }
+        }
+    }
+    if options.init {
+        if load_extensions(options, env) is .Err(error) { return config_failed(error, env.color) }
+        return print_exit(rn.runner.commands.init_dotfile(env.cwd, env.color))
+    }
 
     // `act_on_options`: configuration loading.
     match open_store(options, env) {
-        .Ok(store) => run_with(mut options, env, move store)
+        .Ok(store) => run_with(mut options, env, move store, move stdin)
         .Err(error) => config_failed(error, env.color)
     }
+}
+
+/// `$$stdin.binmode.read`; a closed one is empty.
+priv fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { rn.rstring.RubyError } {
+    match move (try std.sys.Stdio.read_all_bytes(std.u64.MAX)) {
+        .Ok(bytes) => std.bytes.Bytes.into_vec(move bytes)
+        .Err(error) => if error.kind == (.Other { code: std.os.EBADF }) { [] } else { fail rn.errno.unreadable(error.kind, "<STDIN>") }
+    }
+}
+
+/// Only what parsing the options loads: `--require` and `--plugin`.
+priv fn load_extensions(options: rn.cli.options.Options, env: rn.cli.ParseEnv) -> Result<(), rn.config.error.ConfigError> needs { Running } {
+    if options.requires_.is_empty() && options.plugins.is_empty() { return .Ok(()) }
+    let bare = options.clone()
+    bare.config = .None
+    bare.force_default_config = false
+    let _ = open_store(bare, env)?
+    .Ok(())
 }
 
 priv fn open_store(options: rn.cli.options.Options, env: rn.cli.ParseEnv) -> Result<rn.config.loader.ConfigStore, rn.config.error.ConfigError> needs { Running } {
@@ -113,7 +149,7 @@ priv fn open_store(options: rn.cli.options.Options, env: rn.cli.ParseEnv) -> Res
     rn.config.loader.ConfigStore.with_cli_loads(move settings, loads)
 }
 
-priv fn run_with(mut options: rn.cli.options.Options, env: rn.cli.ParseEnv, move given: rn.config.loader.ConfigStore) -> i32 needs { Running } {
+priv fn run_with(mut options: rn.cli.options.Options, env: rn.cli.ParseEnv, move given: rn.config.loader.ConfigStore, move stdin: Option<Vec<u8>>) -> i32 needs { Running } {
     let store = given
     if options.exiting_command() == .Some(.Version) && !options.verbose_version && rn.runner.cache.is_placed(options) {
         print(rn.cli.version.command_output(options, ""))
@@ -145,7 +181,7 @@ priv fn run_with(mut options: rn.cli.options.Options, env: rn.cli.ParseEnv, move
 
     // `report_pending_cops`.
     warn(rn.runner.commands.pending_cops_notice(options, config, env.color))
-    rn.runner.execute.execute(options, env, move store, pwd, cache, color)
+    rn.runner.execute.execute(options, env, move store, pwd, cache, color, move stdin)
 }
 
 priv fn run_command(command: rn.cli.options.ExitingCommand, options: rn.cli.options.Options, mut store: rn.config.loader.ConfigStore, pwd: rn.config.loader.ConfigId, color: bool) -> i32 needs { Running } {
