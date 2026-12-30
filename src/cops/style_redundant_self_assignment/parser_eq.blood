@@ -52,6 +52,29 @@ pub fn def_forwarding(params: Option<prism.ParametersNode>) -> u8 {
     flags
 }
 
+/// [Options.forwarding] at the node `id`: the anonymous parameters of the method
+/// whose body holds it, none outside a method or in the body of a class or module
+/// nearer than it.
+pub fn forwarding_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
+    let child = id
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        if node.as_def_node() is .Some(method) {
+            if is_node(method.body(), child) { return def_forwarding(method.parameters()) }
+        } else if node.as_class_node() is .Some(class) {
+            if is_node(class.body(), child) { return 0 }
+        } else if node.as_singleton_class_node() is .Some(class) {
+            if is_node(class.body(), child) { return 0 }
+        } else if node.kind() == .ModuleNode {
+            return 0
+        }
+        child = ancestor
+    }
+    0
+}
+
+priv fn is_node(node: Option<prism.Node>, id: u32) -> bool { node is .Some(node) && node.index() == id }
+
 /// Whether the Parser ASTs of `a` and `b` (`nil` for `None`) are `==`.
 pub fn equal(o: Options, a: Option<prism.Node>, b: Option<prism.Node>) -> bool {
     let cx = lowering(o, false)
@@ -136,15 +159,15 @@ pub fn Int.prism(i: prism.Integer) -> Int {
     Int.new(neg, digits)
 }
 
-pub fn Int.to_f64(self_: Int) -> f64 {
-    let magnitude: f64 = 0.0
-    for i in 0..self_.mag.len() { magnitude = magnitude * 4_294_967_296.0 + self_.mag[self_.mag.len() - 1 - i].to_f64() }
-    if self_.neg { -magnitude } else { magnitude }
+pub fn Int.to_f64(int: Int) -> f64 {
+    let magnitude = 0.0f64
+    for i in 0..int.mag.len() { magnitude = magnitude * 4_294_967_296.0 + int.mag[int.mag.len() - 1 - i].to_f64() }
+    if int.neg { -magnitude } else { magnitude }
 }
 
-pub fn Int.is_one(self_: Int) -> bool { !self_.neg && self_.mag == [1] }
+pub fn Int.is_one(int: Int) -> bool { !int.neg && int.mag == [1] }
 
-pub fn Int.to_str(self_: Int) -> str { rn.cops.util.integer.to_s(self_.neg, self_.mag) }
+pub fn Int.to_str(int: Int) -> str { rn.cops.util.integer.to_s(int.neg, int.mag) }
 
 priv fn trim(mut mag: Vec<u32>) {
     while !mag.is_empty() && mag[mag.len() - 1] == 0 { let _ = mag.try_pop() }
@@ -157,8 +180,8 @@ pub enum Num {
     Rational(Int, Int)
 }
 
-pub fn Num.to_f64(self_: Num) -> f64 {
-    match self_ {
+pub fn Num.to_f64(number: Num) -> f64 {
+    match number {
         .Int(i) => i.to_f64()
         .Float(f) => f
         .Rational(n, d) => n.to_f64() / d.to_f64()
@@ -204,24 +227,24 @@ impl std.Eq for PNode {
     fn eq(a: PNode, b: PNode) -> bool { a.ty == b.ty && a.children == b.children }
 }
 
-pub fn Val.ty(self_: Val) -> Option<view str> from { self_ } {
-    match self_ {
+pub fn Val.ty(value: Val) -> Option<view str> from { value } {
+    match value {
         .Node(node) => .Some(node.ty)
         _ => .None
     }
 }
 
 /// The value of a `str` node.
-pub fn Val.str_value(self_: Val) -> Option<[u8]> {
-    let .Node(node) = self_ else { return .None }
+pub fn Val.str_value(value: Val) -> Option<[u8]> {
+    let .Node(node) = value else { return .None }
     if node.ty != "str" || node.children.len() == 0 { return .None }
-    let .Str(value) = node.children[0] else { return .None }
-    .Some(value)
+    let .Str(text) = node.children[0] else { return .None }
+    .Some(text)
 }
 
 /// A canonical form: `(type child ...)`, `:sym`, `"str"`, floats by bits.
-pub fn Val.show(self_: Val, mut out: str) {
-    match self_ {
+pub fn Val.show(value: Val, mut out: str) {
+    match value {
         .Nil => out.push("nil")
         .Node(node) => {
             out.push("(${node.ty}")
@@ -1659,7 +1682,7 @@ priv fn Lower.untagged(cx: Lower, node: prism.Node) -> Option<Val> {
             n("match_with_lvasgn", [cx.opt(call.receiver()), cx.opt(first_argument(call))])
         }
         .MultiTargetNode => {
-            let target = node.as_multi_target_node()?
+            let target = cx.innermost_group(node.as_multi_target_node()?)
             n("mlhs", cx.multi_elements(target.lefts(), target.rest(), target.rights()))
         }
         .MultiWriteNode => cx.multi_write(node.as_multi_write_node()?)
@@ -1756,11 +1779,24 @@ priv fn Lower.def(cx: Lower, node: prism.DefNode) -> Val {
     n("defs", [target, name, args, body])
 }
 
+/// The group that Parser has for a group of targets. Its gem drops the parentheses
+/// around one that holds nothing but another: `((a, b)), c` is
+/// `(mlhs (mlhs a b) c)`.
+priv fn Lower.innermost_group(cx: Lower, move group: prism.MultiTargetNode) -> prism.MultiTargetNode {
+    let group = group
+    while cx.whitequark() && !cx.destructure && group.lefts().len() == 1 && group.rest().is_none() && group.rights().is_empty() {
+        let .Some(inner) = group.lefts().at(0).as_multi_target_node() else { break }
+        group = inner
+    }
+    group
+}
+
 priv fn Lower.multi_write(cx: Lower, node: prism.MultiWriteNode) -> Val {
     let lefts = node.lefts()
     let elements: Vec<Val> = []
     if lefts.len() == 1 && node.rest().is_none() && node.rights().is_empty() && lefts.at(0).as_multi_target_node() is .Some(group) {
-        // `(a, b), = c`: the group is the whole left side.
+        // `((a, b)) = c`: the group is the whole left side.
+        let group = cx.innermost_group(group)
         elements = cx.multi_elements(group.lefts(), group.rest(), group.rights())
     } else {
         elements = cx.multi_elements(lefts, node.rest(), node.rights())

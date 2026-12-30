@@ -86,7 +86,7 @@ priv fn Finder.find(mut finder: Finder, mut store: rn.config.loader.ConfigStore,
         if !seen_args.insert(arg.clone()) { continue }
         let binary = !utf8
         let found: Vec<str> = []
-        if is_dir(finder.real(arg)) {
+        if !arg.is_empty() && is_dir(finder.real(arg)) {
             // `arg.chomp('/')` drops one trailing slash, so `/` becomes
             // `""`, which expands to the working directory (upstream quirk).
             let base = finder.env.expand(if arg.ends_with("/") { arg[..arg.len() - 1] } else { arg })
@@ -256,7 +256,7 @@ priv fn realpath(path: str) -> Result<str, rn.config.error.ConfigError> needs { 
     let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return .Ok(path.clone()) }
     match try std.sys.Fs.resolve(text) {
         .Ok(found) => .Ok(rn.rstring.os_text(found))
-        .Err(e) => .Err(io_error(e.kind, path))
+        .Err(e) => .Err(.raised(rn.errno.raised(e.kind, "rb_check_realpath_internal", path)))
     }
 }
 
@@ -292,7 +292,7 @@ priv fn Finder.explicit_files(mut finder: Finder, mut store: rn.config.loader.Co
     let kept: Vec<str> = []
     for file in files {
         if recognized && !finder.is_included(mut store, file)? { continue }
-        if !is_dir(finder.real(file)) { kept.push(file.clone()) }
+        if file.is_empty() || !is_dir(finder.real(file)) { kept.push(file.clone()) }
     }
     if !options.force_exclusion { return .Ok(move kept) }
     // `without_excluded`: the working directory's configuration, or each
@@ -351,7 +351,7 @@ priv fn Finder.is_executable(mut finder: Finder, mut store: rn.config.loader.Con
     let line: Vec<u8> = []
     match try read_first_line(path) {
         .Ok(read) => line = read.clone()
-        .Err(e) => return .Err(io_error(e.kind, file))
+        .Err(e) => return .Err(.raised(rn.errno.raised(e.kind, "rb_sysopen", file)))
     }
     if !finder.external.accepts(line) {
         if finder.options.debug {
@@ -454,17 +454,15 @@ priv fn kind_of(path: std.path.OsPath) -> Option<std.sys.FileKind> needs { std.s
 
 /// Ruby's `Encoding.default_external`, from the locale.
 @derive(Copy, Eq)
-enum External {
+pub enum External {
     Utf8
     Ascii
     /// Some other (single-byte, assumed) charset: every byte sequence valid.
     Other
 }
 
-/// Whether Ruby's `Encoding.default_external` is UTF-8 (a UTF-8 locale).
-pub fn locale_is_utf8() -> bool needs { std.sys.Env } { default_external() == .Utf8 }
-
-priv fn default_external() -> External needs { std.sys.Env } {
+/// The one this process has.
+pub fn default_external() -> External needs { std.sys.Env } {
     for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
         let .Some(bytes) = std.sys.Env.var_bytes(name) else { continue }
         // A value that is not UTF-8 counts as unset.
@@ -480,7 +478,7 @@ priv fn external_of(locale: str) -> External {
     if lower.contains("utf-8") || lower.contains("utf8") { .Utf8 } else { .Other }
 }
 
-priv fn External.name(external: External) -> str {
+pub fn External.name(external: External) -> str {
     match external {
         .Utf8 => "UTF-8"
         .Ascii => "US-ASCII"
@@ -489,26 +487,10 @@ priv fn External.name(external: External) -> str {
 }
 
 /// Whether matching `line` would not raise "invalid byte sequence" in Ruby.
-priv fn External.accepts(external: External, line: [u8]) -> bool {
+pub fn External.accepts(external: External, line: [u8]) -> bool {
     match external {
         .Utf8 => (try std.text.from_utf8_slice(line)).is_ok()
         .Ascii => std.bytes.is_ascii(line)
         .Other => true
     }
-}
-
-/// A Ruby `SystemCallError` for an I/O failure upstream does not rescue.
-priv fn io_error(kind: std.sys.IoKind, path: str) -> rn.config.error.ConfigError {
-    // ELOOP is 40 on Linux and 62 on macOS.
-    let too_many_links = if std.os.linux() { 40 } else { 62 }
-    let (class, reason) = match kind {
-        .NotFound => ("Errno::ENOENT", "No such file or directory")
-        .Denied => ("Errno::EACCES", "Permission denied")
-        .NotPermitted => ("Errno::EPERM", "Operation not permitted")
-        .IsDir => ("Errno::EISDIR", "Is a directory")
-        .NotDir => ("SystemCallError", "Not a directory")
-        .Other(code) if code == too_many_links => ("Errno::ELOOP", "Too many levels of symbolic links")
-        _ => ("SystemCallError", "I/O error")
-    }
-    rn.config.error.ConfigError.other(class, "${reason} - ${path}")
 }

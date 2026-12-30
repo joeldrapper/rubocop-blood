@@ -205,6 +205,83 @@ test "investigation end errors come after the walk" {
     }
 }
 
+// System errors: what upstream prints on stderr, less its backtrace, and the
+// exit status. (Recorded from `rubocop _1.92.3_`.)
+
+/// Checks what a run on the project prints on stderr, with the project's
+/// directory as `DIR`, and its status.
+priv fn Project.fails_with(project: Project, args: str, set: [(str, str)], stderr: str, status: i64) needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    let run = project.run("--only Style/StringLiterals --format files ${args}", ["RUBOCOP_CACHE_ROOT", "XDG_CACHE_HOME"], set)?
+    let got = std.text.replace(run.err(), project.dir, "DIR")
+    std.test.assert_msg(got == stderr && run.status == status, "${args}: exit ${run.status}, wanted ${status}\ngot:    ${got}\nwanted: ${stderr}")
+}
+
+@tag("integration")
+test "system errors read as upstream's" {
+    provide { std.sys.Host } {
+        let project = Project.configured("system-errors", "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("a.rb", "x = 'a'\n")?
+        std.sys.Fs.create_dir("${project.dir}/d")?
+        std.sys.Fs.symlink("l.rb", "${project.dir}/l.rb")?
+        project.fails_with("--cache false --color --out a.rb/x/y a.rb", [], "File exists @ dir_s_mkdir - a.rb\n", 2)?
+        project.fails_with("--cache false --out d a.rb", [], "Is a directory @ rb_sysopen - d\n", 2)?
+        project.fails_with("--cache false --color l.rb", [], "Too many levels of symbolic links @ rb_sysopen - DIR/l.rb\n", 2)?
+        project.fails_with("--cache false a.rb/b.rb", [], "Not a directory @ rb_sysopen - DIR/a.rb/b.rb\n", 2)?
+        // An empty argument.
+        project.fails_with("--cache false  ", [], "Is a directory @ io_fread - DIR\n", 2)?
+        project.fails_with("--cache false --config d a.rb", [], "Is a directory @ io_fread - DIR/d\n", 2)?
+        project.fails_with("--cache false --config a.rb/c.yml a.rb", [], "Not a directory @ rb_sysopen - DIR/a.rb/c.yml\n", 2)?
+        project.fails_with("--cache-root a.rb a.rb", [], "File exists @ dir_s_mkdir - a.rb\n", 2)?
+        project.fails_with("a.rb", [("RUBOCOP_CACHE_ROOT", "/dev/null")], "File exists @ dir_s_mkdir - /dev/null\n", 2)?
+        project.fails_with("a.rb", [("HOME", "/nonexistent/home")], "No such file or directory @ rb_check_realpath_internal - /nonexistent/home\n", 2)?
+        project.put("bytes.yml", b"AllCops:\n  NewCops: \xff\n")?
+        project.fails_with("--cache false --config bytes.yml a.rb", [], "(DIR/bytes.yml): invalid leading UTF-8 octet at line 1 column 1\n", 2)?
+        std.sys.Fs.remove("${project.dir}/.rubocop.yml")?
+        std.sys.Fs.symlink(".rubocop.yml", "${project.dir}/.rubocop.yml")?
+        project.fails_with("--init", [], "Too many levels of symbolic links @ rb_sysopen - .rubocop.yml\n", 2)?
+    }
+}
+
+/// A cop only Ruby runs needs the worker script, which is not in the cache then.
+@tag("integration")
+test "the bridge runs without a cache directory" {
+    provide { std.sys.Host } {
+        let project = Project.configured("no-cache-directory", "AllCops:\n  NewCops: disable\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("a.rb", "x = 'a'\n")?
+        let run = project.run("--cache false --only Style/StringLiterals,Layout/LineLength --format files a.rb", ["RUBOCOP_CACHE_ROOT"], [("RUBOCOP_NATIVE_BRIDGE_ONLY", "1"), ("XDG_CACHE_HOME", "/dev/null")])?
+        std.test.assert_msg(run.err().is_empty() && run.status == 0, "exit ${run.status}\n${run.err()}")
+    }
+}
+
+/// Files without permissions, which root reads and writes all the same.
+@tag("integration")
+test "denied files read as upstream's" {
+    if std.os.current_euid() == .Some(0) { return }
+    provide { std.sys.Host } {
+        let project = Project.configured("denied", "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("a.rb", "x = \"a\"\n")?
+        project.put("b.rb", "x = 'a'\n")?
+        project.put("c.yml", "")?
+        project.forbid("a.rb", 0o444u32)?
+        project.fails_with("--cache false -a a.rb", [], "Permission denied @ rb_sysopen - DIR/a.rb\n", 2)?
+        project.forbid("b.rb", 0u32)?
+        project.forbid("c.yml", 0u32)?
+        project.fails_with("--cache false b.rb", [], "Permission denied @ rb_sysopen - DIR/b.rb\n", 2)?
+        project.fails_with("--cache false --config c.yml a.rb", [], "Permission denied @ rb_sysopen - DIR/c.yml\n", 2)?
+        project.fails_with("--cache false --out b.rb a.rb", [], "Permission denied @ rb_sysopen - b.rb\n", 2)?
+        std.sys.Fs.create_dir_mode("${project.dir}/ro", 0o555u32)?
+        project.fails_with("--cache-root ro a.rb", [], "Couldn't create cache directory. Continuing without cache.\n  Permission denied @ dir_s_mkdir - ro/rubocop_cache\n", 1)?
+        project.put(".rubocop", "--color\n")?
+        project.forbid(".rubocop", 0u32)?
+        project.fails_with("a.rb", [], "Permission denied @ rb_sysopen - .rubocop (Errno::EACCES)\n", 1)?
+    }
+}
+
+priv fn Project.forbid(project: Project, name: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } { rn.runner.correct.set_mode(project.path(name), .Read, mode)? }
+
 // Native only: a run whose cops are all native never starts a Ruby worker:
 // with the worker script pointing nowhere, any bridge call would show up as
 // an "An error occurred ... in the Ruby bridge" line and a non-zero

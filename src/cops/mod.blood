@@ -123,67 +123,63 @@ pub layer Report.Live(): Report {
 /// `add_offense`: when the cop autocorrects, `corrector` joins the cop's
 /// corrections in the order given, with no directive check and no offense.
 /// Otherwise it is dropped, as is an empty one (upstream's `corrector.empty?`).
-pub fn FileContext.correct(self_: FileContext, visited_at: u64, move corrector: rn.corrector.Corrector) needs { Report } {
-    if self_.autocorrect && !corrector.is_empty() { Report.correction(CorrectionOnly { visited_at, corrector: move corrector }) }
+pub fn FileContext.correct(file: FileContext, visited_at: u64, move corrector: rn.corrector.Corrector) needs { Report } {
+    if file.autocorrect && !corrector.is_empty() { Report.correction(CorrectionOnly { visited_at, corrector }) }
 }
 
 /// Upstream's `Base#enabled_lines?` for an offense of `cop` at bytes
 /// `begin..end`: whether no directive disables `cop` on any of its lines
 /// (always true with `--ignore-disable-comments`).
-pub fn FileContext.enabled_lines(self_: FileContext, cop: str, begin: u64, end: u64) -> bool {
-    if self_.ignore_disable_comments { return true }
-    match self_.comment_config {
-        .Some(cc) => !cc.offense_disabled(cop, begin, end)
-        .None => true
-    }
+pub fn FileContext.enabled_lines(file: FileContext, cop: str, begin: u64, end: u64) -> bool {
+    if file.ignore_disable_comments { return true }
+    !(file.comment_config is .Some(directives) && directives.offense_disabled(cop, begin, end))
 }
 
 /// [FileContext.enabled_lines], or true when there is no file (a unit test).
 pub fn enabled_in(file: Option<FileContext>, cop: str, begin: u64, end: u64) -> bool {
-    match file {
-        .Some(f) => f.enabled_lines(cop, begin, end)
-        .None => true
-    }
+    !(file is .Some(file) && !file.enabled_lines(cop, begin, end))
 }
 
-pub fn FileContext.cop_error(_self: FileContext, move error: CopError) needs { Report } { Report.error(move error) }
-pub fn FileContext.cop_error_at_end(_self: FileContext, move error: CopError) needs { Report } { Report.error_at_end(move error) }
+pub fn FileContext.cop_error(_file: FileContext, move error: CopError) needs { Report } { Report.error(move error) }
+pub fn FileContext.cop_error_at_end(_file: FileContext, move error: CopError) needs { Report } { Report.error_at_end(move error) }
 
 /// Upstream's `Base#enabled_line?` for `cop` at the 0-based `line0`:
 /// whether no directive disables it there (always true with
 /// `--ignore-disable-comments`).
-pub fn FileContext.enabled_line(self_: FileContext, cop: str, line0: u64) -> bool {
-    self_.ignore_disable_comments || self_.cop_enabled_at_line(cop, line0)
+pub fn FileContext.enabled_line(file: FileContext, cop: str, line0: u64) -> bool {
+    file.ignore_disable_comments || file.cop_enabled_at_line(cop, line0)
 }
 
 /// `processed_source.comment_config.cop_enabled_at_line?` for `cop` at the
 /// 0-based `line0`, which upstream cops call directly about another cop.
 /// Unlike [FileContext.enabled_line] it reads the directives even with
 /// `--ignore-disable-comments`.
-pub fn FileContext.cop_enabled_at_line(self_: FileContext, cop: str, line0: u64) -> bool {
-    match self_.comment_config {
-        .Some(cc) => cc.cop_enabled_at_line(cop, line0)
+pub fn FileContext.cop_enabled_at_line(file: FileContext, cop: str, line0: u64) -> bool {
+    match file.comment_config {
+        .Some(directives) => directives.cop_enabled_at_line(cop, line0)
         .None => true
     }
 }
 
 /// The file's nodes by kind and position.
-pub fn FileContext.nodes(self_: FileContext) -> rn.cops.nodes.NodeIndex { rn.cops.nodes.NodeIndex.of_tree(self_.parse) }
+pub fn FileContext.nodes(file: FileContext) -> rn.cops.nodes.NodeIndex { rn.cops.nodes.NodeIndex.of_tree(file.parse) }
 
 /// The file's tokens as upstream's cops see them (Parser gem types and texts,
 /// upstream's order). See `docs/tokens.md`.
-pub fn FileContext.tokens(self_: FileContext) -> view rn.tokens.Tokens {
-    if !self_.token_list.built { rs.panic<()>("a cop reads the tokens of a file lexed for no cop: its COP needs `tokens: true`") }
-    self_.token_list
+pub fn FileContext.tokens(file: FileContext) -> view rn.tokens.Tokens {
+    // Trapped? The file was lexed for no cop: the cop's `COP` needs `tokens: true`.
+    assert file.token_list.built
+    file.token_list
 }
 
 /// The file's local variables, for the cops in `variable_force.JOINING_COPS`.
 pub fn FileContext.variable_force(file: FileContext) -> view rn.cops.mixins.variable_force.VariableForce {
-    let .Some(force) = file.force_run else {
-        rs.panic<()>("a cop reads the variables of a file walked for no cop: add it to JOINING_COPS")
-        return file.variable_force()
+    // Trapped? The file was walked for no cop: add the cop to `JOINING_COPS`.
+    assert file.force_run.is_some()
+    match file.force_run {
+        .Some(force) => force
+        .None => file.variable_force()
     }
-    force
 }
 
 /// Where a cop's port stands, as `COPS.md` reports it.
@@ -215,17 +211,10 @@ pub struct Cop {
 pub const Cop.BRIDGE: Cop = Cop { status: .Bridge, native: .None, notes: "" }
 
 /// Whether `name` is a native cop that reads the file's tokens.
-pub fn reads_tokens(name: str) -> bool {
-    match rs.seq.binary_search_by(ALL, { c => c.0.cmp(name) }) {
-        .Ok(i) => ALL[i].1.tokens
-        .Err(_) => false
-    }
-}
+pub fn reads_tokens(name: str) -> bool { position(name) is .Some(i) && ALL[i].1.tokens }
 
 /// The native implementation of `name`, if any.
-pub fn find(name: str) -> Option<NativeCop> {
-    match rs.seq.binary_search_by(ALL, { c => c.0.cmp(name) }) {
-        .Ok(i) => ALL[i].1.native
-        .Err(_) => .None
-    }
-}
+pub fn find(name: str) -> Option<NativeCop> { ALL[position(name)?].1.native }
+
+/// Where `name` is in `ALL`, which is sorted.
+priv fn position(name: str) -> Option<u64> { (try std.slice.binary_search_by(ALL, { entry => entry.0.cmp(name) })).ok() }

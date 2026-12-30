@@ -48,8 +48,6 @@ pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec
 struct Comparison {
     cop: Configured
     parser: rn.cops.style_redundant_self_assignment.parser_eq.Options
-    /// The Parser gem: how a `Set` sees `<<~` heredocs, by the hash that a node
-    /// cached before its heredoc was dedented.
     stale: Option<rn.cops.util.parser_eq.ParserEq>
     /// The Parser gem on a binary source: a value made with a Unicode escape is
     /// UTF-8, and not `eql?` to the same bytes made otherwise.
@@ -57,8 +55,8 @@ struct Comparison {
 }
 
 priv fn Configured.comparison(cop: Configured, file: rn.cops.FileContext, text: [u8]) -> Comparison {
-    let stale: Option<rn.cops.util.parser_eq.ParserEq> = .None
-    if cop.whitequark { stale = .Some(rn.cops.util.parser_eq.ParserEq { src: text, stale_heredoc_hash: true, transcoded: false, ..rn.cops.util.parser_eq.ParserEq.for_file(file) }) }
+    let stale = rn.cops.util.eql.stale_hashes(file)
+    if stale is .Some(hashes) { stale = .Some(rn.cops.util.parser_eq.ParserEq { src: text, transcoded: false, ..hashes }) }
     Comparison {
         cop,
         parser: rn.cops.style_redundant_self_assignment.parser_eq.Options { source: text, path: file.path, engine: cop.engine, forwarding: 0 },
@@ -72,7 +70,7 @@ priv fn Comparison.check(comparison: Comparison, nodes: rn.cops.nodes.NodeIndex)
     for id in nodes.ids_of_any([.IfNode, .UnlessNode, .CaseNode, .CaseMatchNode, .BeginNode]) {
         let branches = branches(nodes.node(id))
         if rn.cops.util.quick_compare.all_differ([branch.body for branch in branches]) { continue }
-        for i in comparison.duplicates(branches, forwarding_at(nodes, id)) {
+        for i in comparison.duplicates(branches, rn.cops.style_redundant_self_assignment.parser_eq.forwarding_at(nodes, id)) {
             offenses.push(rn.offense.Offense.new(COP_NAME, MSG.clone(), branches[i].begin, branches[i].end).with_severity(.Warning))
         }
     }
@@ -181,29 +179,6 @@ priv fn body_end(statements: Option<prism.StatementsNode>) -> Option<u64> {
     if statements.body().is_empty() { .None } else { .Some(statements.location().end()) }
 }
 
-/// What the method whose body holds the node `id` forwards by anonymous
-/// parameters: nothing outside a method, or in the body of a class or module
-/// nearer than it.
-priv fn forwarding_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
-    let child = id
-    for ancestor in nodes.ancestors(id) {
-        let node = nodes.node(ancestor)
-        if node.as_def_node() is .Some(method) {
-            if is_node(method.body(), child) { return rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(method.parameters()) }
-        } else if node.as_class_node() is .Some(class) {
-            if is_node(class.body(), child) { return 0 }
-        } else if node.as_singleton_class_node() is .Some(class) {
-            if is_node(class.body(), child) { return 0 }
-        } else if node.kind() == .ModuleNode {
-            return 0
-        }
-        child = ancestor
-    }
-    0
-}
-
-priv fn is_node(node: Option<prism.Node>, id: u32) -> bool { node is .Some(node) && node.index() == id }
-
 /// The indexes of the branches that an earlier one is equal to, as upstream's
 /// `Set` has it, leaving out those it is told to ignore.
 priv fn Comparison.duplicates(comparison: Comparison, branches: [Branch], forwarding: u8) -> Vec<u64> needs { std.sys.Env } {
@@ -216,7 +191,7 @@ priv fn Comparison.duplicates(comparison: Comparison, branches: [Branch], forwar
         asts.push(if comparison.utf8_tags { rn.cops.style_redundant_self_assignment.parser_eq.lower_utf8_tagged(parser, body) } else { rn.cops.style_redundant_self_assignment.parser_eq.lower(parser, body) })
         let is_last_else = branches.len() > 2 && i == branches.len() - 1 && branches[i].has_else
         if comparison.cop.ignore_duplicate_else && is_last_else || comparison.cop.is_ignored(asts[i]) { continue }
-        if previous.any({ p => is_eql(asts[p], asts[i]) && comparison.has_same_hash(branches[p].body, body) }) { duplicates.push(i) } else { previous.push(i) }
+        if previous.any({ p => rn.cops.util.eql.is_eql(asts[p], asts[i]) && rn.cops.util.eql.has_same_hash(branches[p].body, body, comparison.stale) }) { duplicates.push(i) } else { previous.push(i) }
     }
     move duplicates
 }
@@ -254,41 +229,4 @@ priv fn has_literal_descendants(node: rn.cops.style_redundant_self_assignment.pa
         if !has_literal_descendants(child, constants) { return false }
     }
     true
-}
-
-/// `eql?` of two ASTs: `==`, except that the imaginary part of a `complex` also has
-/// to have the same class, or its `hash` is another.
-priv fn is_eql(left: rn.cops.style_redundant_self_assignment.parser_eq.Val, right: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> bool {
-    if left is .Node(x) && right is .Node(y) {
-        if x.ty != y.ty || x.children.len() != y.children.len() { return false }
-        for i in 0..x.children.len() { if !is_eql(x.children[i], y.children[i]) { return false } }
-        return true
-    }
-    if left is .Complex(x) && right is .Complex(y) && number_class(x) != number_class(y) { return false }
-    left == right
-}
-
-priv fn number_class(number: rn.cops.style_redundant_self_assignment.parser_eq.Num) -> u8 {
-    match number {
-        .Int(_) => 0
-        .Float(_) => 1
-        .Rational(_, _) => 2
-    }
-}
-
-/// Whether two equal branches have the same `hash`: the Parser gem caches that of
-/// a `<<~` heredoc before it dedents the lines.
-priv fn Comparison.has_same_hash(comparison: Comparison, left: prism.Node, right: prism.Node) -> bool needs { std.sys.Env } {
-    let .Some(stale) = comparison.stale else { return true }
-    let (first, second) = (rn.cops.util.heredoc.squiggly_heredocs(left), rn.cops.util.heredoc.squiggly_heredocs(right))
-    if !is_dedented(first, stale) && !is_dedented(second, stale) { return true }
-    if first.len() != second.len() { return false }
-    for i in 0..first.len() { if stale.sexp(first[i]) != stale.sexp(second[i]) { return false } }
-    true
-}
-
-priv fn is_dedented(heredocs: [prism.Node], stale: rn.cops.util.parser_eq.ParserEq) -> bool needs { std.sys.Env } {
-    let fresh = rn.cops.util.parser_eq.ParserEq { stale_heredoc_hash: false, ..stale }
-    for heredoc in heredocs { if stale.sexp(heredoc) != fresh.sexp(heredoc) { return true } }
-    false
 }
