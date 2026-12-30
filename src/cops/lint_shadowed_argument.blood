@@ -4,203 +4,84 @@ pub const COP_NAME: str = "Lint/ShadowedArgument"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintShadowedArgument), notes: "0 diffs: spec corpus, 5 repos (own/default config), IgnoreImplicitReferences: true on the default repos, all 30k rubocop spec snippets at Ruby 2.7 and 3.4 (both option values at 3.4), edge files (2.7/3.4, CRLF, Shift_JIS); on the shared VariableForce (mixins/variable_force.blood), stopping with it on Lint/UselessAssignment's HookError" }
 
-pub const MSG: str = "Argument `%s` was shadowed by a local variable before it was used."
-
-@derive(Copy)
-pub struct ShadowedArgument {
-
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintShadowedArgument(Box.new(Configured { ignore_implicit_references: options.get("IgnoreImplicitReferences") is .Some(value) && value.truthy() })))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     ignore_implicit_references: bool
 }
 
-pub fn ShadowedArgument.name(self_: ShadowedArgument) -> str from {} { COP_NAME }
-
-pub fn ShadowedArgument.configure(self_: ShadowedArgument, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintShadowedArgumentCfg(Box.new(Cfg { ignore_implicit_references: (match cop_config.get("IgnoreImplicitReferences") { .Some(v) => v.truthy(), .None => false }) })))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
-    let tree = file.variable_force_tree()
-    let checker = Checker { cx: CheckerCx { file, cfg: self_, tree }, offenses: Vec.new(), locations: Set.new() }
-    let own = rn.cops.mixins.variable_force.ForceRun.own(tree, COP_NAME, file)
-    let run = rn.cops.mixins.variable_force.ForceRun.pick(own, file)
-    let vf = run.vf
-    let vf_cx = rn.cops.mixins.variable_force.VariableForceCx { tree }
-    for scope_ in run.left {
-        for v in vf.scopes[scope_].variables { checker.check_argument(vf, vf_cx, v) }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let force = file.variable_force()
+    let offenses: Vec<rn.offense.Offense> = []
+    // `current_offense_locations`: `/(?<a>.)(?<b>.)/ =~ x` shadows two at once.
+    let flagged: Set<(u64, u64)> = Set.new()
+    for scope_id in force.left_for(COP_NAME, file) {
+        for id in force.scopes[scope_id].variables {
+            let variable = force.variables[id]
+            let .Some(node) = cop.shadowing_node(force, variable) else { continue }
+            if flagged.insert(force.tree.range(node)) { offenses.push(offense(file.source, force.tree, node, variable.name)) }
+        }
     }
-    checker.offenses
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
-    cfg: view Cfg
-    tree: view rn.cops.mixins.variable_force.Tree
+priv fn offense(source: rn.source.SourceFile, tree: rn.cops.mixins.variable_force.Tree, node: u64, name: [u8]) -> rn.offense.Offense {
+    let (begin, end) = tree.range(node)
+    let offense = rn.offense.Offense.new(COP_NAME, "Argument `${source.decode_bytes(name)}` was shadowed by a local variable before it was used.", begin, end)
+    offense.severity = .Warning
+    move offense
 }
 
-pub struct Checker {
-    cx: CheckerCx
-    offenses: Vec<rn.offense.Offense>
-    /// `current_offense_locations`.
-    locations: Set<(u64, u64)>
+/// `shadowing_assignment`: the assignment that shadows an argument before
+/// anything reads it, or the argument itself when which one does is unclear.
+priv fn Configured.shadowing_node(cop: Configured, force: rn.cops.mixins.variable_force.VariableForce, variable: rn.cops.mixins.variable_force.Variable) -> Option<u64> {
+    if !variable.is_referenced() || !(force.is_method_argument(variable) || force.is_block_argument(variable)) { return .None }
+    let tree = force.tree
+    // A block-local variable (`|x; y|`) is no argument.
+    if tree.kind(variable.declaration) == .Shadowarg { return .None }
+    let (assignment, location_known) = assignment_without_argument_usage(force, variable)?
+
+    let assigned_at = tree.range(assignment).0
+    for reference in variable.references {
+        // `argument_references`: less those that read an assignment.
+        let explicit = force.is_explicit(reference)
+        if explicit && reference.reads_assignment { continue }
+        if !explicit && cop.ignore_implicit_references || reference_pos(tree, reference.node) <= assigned_at { return .None }
+    }
+    .Some(if location_known { assignment } else { variable.declaration })
 }
 
-pub fn Checker.check_argument(mut self_: Checker, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, v: u64) {
-    if !(vf.method_argument(vf_cx, v) || vf.block_argument(vf_cx, v)) { return }
-    // Block local variables (after `;` inside `|...|`) aren't arguments.
-    if vf.explicit_block_local_variable(vf_cx, v) { return }
-    let .Some(node) = self_.shadowing_assignment(vf, vf_cx, v) else { return }
-    let t = self_.cx.tree
-    let range = t.range(node)
-    if !self_.locations.insert(range) { return }
-    let name = self_.cx.file.source.decode_bytes(vf.variables[v].name)
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message: rs.text.replace(MSG, "%s", name), begin: range.0, end: range.1, ..rn.offense.Offense.default() })
-}
-
-/// `shadowing_assignment`: the node to flag, if any.
-pub fn Checker.shadowing_assignment(self_: Checker, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, v: u64) -> Option<u64> {
-    let var = vf.variables[v]
-    if var.references.is_empty() { return .None }
-    let (node, location_known) = (match self_.assignment_without_argument_usage(vf, vf_cx, v) { .Some(t0_) => t0_, .None => return .None })
-    let assignment_pos = self_.cx.tree.range(node).0
-    let shadowed_after_use = ({
-        let o2_ = false
-        for x1_ in self_.argument_references(vf, vf_cx, v) {
-            let r = x1_
-            if (rs.run({ () -> bool =>
-                if !vf.reference_explicit(vf_cx, r) && self_.cx.cfg.ignore_implicit_references { return true }
-                self_.reference_pos(r.node) <= assignment_pos
-            })) {
-                o2_ = true
-                break
-            }
-        }
-        o2_
-    })
-    if shadowed_after_use { return .None }
-    .Some(if location_known { node } else { var.declaration_node })
-}
-
-/// `assignment_without_argument_usage`: the first assignment whose
-/// (meta) node does not read the argument, with whether its location
-/// is known.
-pub fn Checker.assignment_without_argument_usage(self_: Checker, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, v: u64) -> Option<(u64, bool)> {
-    let t = self_.cx.tree
-    let var = vf.variables[v]
-    let scope_node = vf.scopes[var.scope_].node
-    let location_known: bool = true
-    for a in var.assignments {
-        let anode = vf.assignments[a].node
-        let assignment_node = (vf.meta_assignment_node(vf_cx, a) ?? anode)
+/// The first assignment that always runs and does not read the argument, and
+/// whether no earlier one might have shadowed it already.
+priv fn assignment_without_argument_usage(force: rn.cops.mixins.variable_force.VariableForce, variable: rn.cops.mixins.variable_force.Variable) -> Option<(u64, bool)> {
+    let tree = force.tree
+    let scope_node = force.scopes[variable.declared_in].node
+    let location_known = true
+    for assignment in variable.assignments {
+        let node = tree.meta_assignment(assignment.node) ?? assignment.node
         // Shorthand assignments always use their arguments.
-        if match (t.ty(assignment_node)) {
-            rn.cops.mixins.variable_force.Type.OpAsgn | rn.cops.mixins.variable_force.Type.OrAsgn | rn.cops.mixins.variable_force.Type.AndAsgn => true
-            _ => false
-        } {
+        if tree.kind(node).is_operator_assignment() {
             location_known = false
-            continue
-        }
-        let .Some(parent) = t.parent(assignment_node) else {
+        } else if !tree.reads(node, variable.name) {
+            if !is_conditional(tree, node, scope_node) { return .Some((assignment.node, location_known)) }
             location_known = false
-            continue
-        }
-        let conditional = self_.conditional_assignment(parent, scope_node)
-        if !self_.uses_var(assignment_node, var.name) {
-            if conditional {
-                location_known = false
-                continue
-            }
-            return .Some((anode, location_known))
         }
     }
     .None
 }
 
-/// `uses_var?`: `(lvar name)` at the node or below.
-pub fn Checker.uses_var(self_: Checker, node: u64, name: [u8]) -> bool {
-    let t = self_.cx.tree
-    ({
-        let o4_ = false
-        for x3_ in ({
-            let o5_: Vec<u64> = []
-            for x6_ in [node] { o5_.push(x6_) }
-            for x6_ in t.descendants(node) { o5_.push(x6_) }
-            o5_
-        }) {
-            let n = x3_
-            if (t.ty(n) == rn.cops.mixins.variable_force.Type.Lvar && t.nodes[n].name == name) {
-                o4_ = true
-                break
-            }
-        }
-        o4_
-    })
+/// `conditional_assignment?`: a conditional, block or `rescue` between the
+/// assignment and the scope.
+priv fn is_conditional(tree: rn.cops.mixins.variable_force.Tree, node: u64, scope_node: u64) -> bool {
+    let nearest = tree.ancestor(node) { n => n == scope_node || tree.kind(n) is .If | .While | .Until | .Case | .CaseMatch | .Block | .Rescue }
+    nearest is .Some(n) && n != scope_node
 }
 
-/// `conditional_assignment?`: a conditional, `block` or `rescue` between
-/// the node (included) and the scope node (excluded).
-pub fn Checker.conditional_assignment(self_: Checker, node: u64, stop: u64) -> bool {
-    let t = self_.cx.tree
-    let cur = Option.Some(node)
-    while cur is .Some(n) {
-        if n == stop { return false }
-        if match (t.ty(n)) {
-            rn.cops.mixins.variable_force.Type.If | rn.cops.mixins.variable_force.Type.While | rn.cops.mixins.variable_force.Type.Until | rn.cops.mixins.variable_force.Type.Case | rn.cops.mixins.variable_force.Type.CaseMatch | rn.cops.mixins.variable_force.Type.Block | rn.cops.mixins.variable_force.Type.Rescue => true
-            _ => false
-        } { return true }
-        cur = t.parent(n)
-    }
-    false
-}
-
-/// `reference_pos`.
-pub fn Checker.reference_pos(self_: Checker, node: u64) -> u64 {
-    let t = self_.cx.tree
-    let node = match t.parent(node) {
-        .Some(p) if t.ty(p) == rn.cops.mixins.variable_force.Type.Masgn => p
-        _ => node
-    }
-    t.range(node).0
-}
-
-/// `argument_references`: the argument's references, less the explicit
-/// ones whose range is that of a reference of one of its assignments.
-pub fn Checker.argument_references(self_: Checker, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, v: u64) -> Vec<rn.cops.mixins.variable_force.Reference> {
-    let t = vf_cx.tree
-    let var = vf.variables[v]
-    let assignment_references: Set<(u64, u64)> = ({
-        let o8_: Set<(u64, u64)> = Set.new()
-        for x7_ in ({
-            let o9_: Vec<(u64, u64)> = []
-            for a in var.assignments {
-                for x10_ in ({
-                let o14_: Vec<(u64, u64)> = []
-                for n in vf.assignments[a].references {
-                    let x15_ = t.range(n)
-                    o14_.push(x15_)
-                }
-                o14_
-            }) { o9_.push(x10_) }
-            }
-            o9_
-        }) { let _ = o8_.insert(x7_) }
-        o8_
-    })
-    ({
-        let o18_: Vec<rn.cops.mixins.variable_force.Reference> = []
-        for q20_ in var.references {
-            let r = q20_
-            if !(({
-                !vf.reference_explicit(vf_cx, r) || !assignment_references.contains(t.range(r.node))
-            })) { continue }
-            let x19_ = q20_
-            o18_.push(x19_)
-        }
-        o18_
-    })
+/// `reference_pos`: a reference on the left of a `masgn` counts from its start.
+priv fn reference_pos(tree: rn.cops.mixins.variable_force.Tree, node: u64) -> u64 {
+    if tree.parent(node) is .Some(parent) && tree.kind(parent) == .Masgn { return tree.range(parent).0 }
+    tree.range(node).0
 }

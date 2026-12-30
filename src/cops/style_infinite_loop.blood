@@ -2,287 +2,174 @@ namespace rn.cops.style_infinite_loop
 
 pub const COP_NAME: str = "Style/InfiniteLoop"
 
-pub const MSG: str = "Use `Kernel#loop` for infinite loops."
-
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleInfiniteLoop), status: rn.cops.Status.Verified, notes: "Joins the shared VariableForce (after_leaving_scope), stopping with it on Lint/UselessAssignment's HookError (and raising upstream's NoMethodError when no scope was left). 0 diffs: spec corpus, real-world corpus (src + default, and with the cop's IndentationWidth), 66 gem/stdlib files with infinite loops at Ruby 2.7 and 3.4, adversarial files (scopes, branches, nested loops/blocks/defs, binding, zsuper, op-assign, masgn, rescue, for, named captures, pattern matching, numbered/it blocks, spaced signed numerics, CRLF, Shift_JIS) at 2.7 and 3.4; -a/-A difftests, -A with Layout/IndentationWidth 4 and IndentationWidth 3, -a with SafeAutoCorrect. Modifier correction in `# encoding: binary` files copies the body with buffer_bytes (raw bytes kept, as upstream); upstream's JSON formatter crashes on such non-UTF-8 replacements (#181 area)" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct InfiniteLoop {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let safe = is_unless_off(options, "Safe") && is_unless_off(options, "SafeAutoCorrect")
+    .Ok(.StyleInfiniteLoop(Box.new(Configured { width: indentation_width(options, config)?, safe })))
+}
+
+priv fn is_unless_off(options: rn.config.config.CopConfig, key: str) -> bool { !(options.get(key) is .Some(value) && !value.truthy()) }
+
+/// `configured_indentation_width`. Anything but a non-negative integer (which
+/// upstream's `' ' * width` would truncate or raise on) goes to the bridge.
+priv fn indentation_width(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<u64, str> {
+    if options.get("IndentationWidth") is .Some(value) && value.truthy() { return width_of(value) }
+    if config.for_cop("Layout/IndentationWidth") is .Some(shared) && shared.get("Width") is .Some(value) && value.truthy() { return width_of(value) }
+    .Ok(2)
+}
+
+priv fn width_of(value: rn.config.value.Value) -> Result<u64, str> {
+    match value {
+        .Int(width) if width >= 0 => .Ok(width.to_u64())
+        _ => .Err("unsupported indentation width ${value.to_s()}")
+    }
 }
 
 @derive(Copy)
 pub struct Configured {
-    /// `Alignment#configured_indentation_width`.
     width: u64
-    /// `safe_autocorrect?` (`Offense#correction_safe`).
+    /// `safe_autocorrect?`.
     safe: bool
 }
 
-pub fn InfiniteLoop.name(self_: InfiniteLoop) -> str from {} { COP_NAME }
-
-pub fn InfiniteLoop.configure(self_: InfiniteLoop, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleInfiniteLoop(Box.new(Configured { width: (match configured_indentation_width(cop_config, config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) }), safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
-}
-
-pub fn InfiniteLoop.native_autocorrect(self_: InfiniteLoop) -> bool { true }
-
-/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
-/// Anything but a non-negative integer (which upstream's `' ' * width`
-/// would truncate or raise on) goes to the bridge.
-pub fn configured_indentation_width(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<u64, str> {
-    let iw = config.for_cop("Layout/IndentationWidth")
-    for v in ({
-        let o1_: Vec<rn.config.value.Value> = []
-        for y3_ in [cop_config.get("IndentationWidth"), (match iw { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })] {
-            if y3_ is .Some(x2_) { o1_.push(x2_.to_owned()) }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    let folds_signs = file.config.parser_engine() != "parser_prism"
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.WhileNode, .UntilNode]) {
+        let .Some(found) = Loop.infinite(nodes.node(id), folds_signs) else { continue }
+        let left = file.variable_force().left_for(COP_NAME, file)
+        if left.is_empty() {
+            // The force stopped before this cop heard of any scope: upstream's
+            // `@variables` is still nil.
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(rn.cops.util.line0(file.source, found.begin) + 1), column: .Some(rn.cops.util.column(file.source, found.begin)), class: "NoMethodError", message: "undefined method `any?' for nil" })
+            continue
         }
-        o1_
-    }) {
-        match v {
-            rn.config.value.Value.Nil | rn.config.value.Value.Bool(false) => {}
-            rn.config.value.Value.Int(i) if i >= 0 => return .Ok(i.to_u64())
-            other => return .Err("unsupported indentation width ${other.to_s()}")
-        }
+        if found.keeps_variable(file.variable_force(), left) { continue }
+        let offense = rn.offense.Offense.new(COP_NAME, "Use `Kernel#loop` for infinite loops.", found.keyword.start(), found.keyword.end())
+        offense = offense.corrected_by(cop.correction(file.source, found))
+        offense.correction_safe = cop.safe
+        offenses.push(move offense)
     }
-    .Ok(2)
+    move offenses
 }
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
-    let fold = file.config.parser_engine() != "parser_prism"
-    let loops = find_loops(file.source, file.nodes(), self_, fold)
-    // The force's tree is only built when there is a loop to judge.
-    let offenses: Vec<rn.offense.Offense> = if loops.is_empty() { Vec.new() } else {
-        let tree = rn.cops.mixins.variable_force.Tree.for_file(file)
-        check(file.source, move loops, tree, Option<view rn.cops.FileContext>.Some(file))
-    }
-    for o in mut offenses { o.correction_safe = self_.safe }
-    offenses
-}
-
-/// The loops with a truthy literal condition.
-pub fn find_loops(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cfg: Configured, fold_signed_numeric: bool) -> Vec<Loop> needs { rn.cops.Report, std.sys.Env } {
-    let (finder, finder_cx) = (LoopFinder { fold_signed_numeric, loops: Vec.new() }, LoopFinderCx { source, cfg })
-    for id in nodes.ids_of_any([prism.Kind.WhileNode, prism.Kind.UntilNode]) { finder.on_node(finder_cx, nodes.node(id)) }
-    std.mem.take(mut finder.loops)
-}
-
-/// Runs the force over `tree` and drops the loops a variable keeps.
-pub fn check(source: rn.source.SourceFile, move loops: Vec<Loop>, tree: rn.cops.mixins.variable_force.Tree, file: Option<view rn.cops.FileContext>) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
-    let collector: Collector = Collector { variables: Vec.new(), leaves: 0 }
-    let vf_cx = rn.cops.mixins.variable_force.VariableForceCx { tree }
-    let vf = match file {
-        .Some(file) => rn.cops.mixins.variable_force.VariableForce.run_joined(tree, mut collector, COP_NAME, file)
-        .None => rn.cops.mixins.variable_force.VariableForce.run(tree, mut collector)
-    }
-    if collector.leaves == 0 && file is .Some(file) {
-        // The shared force stopped (`Lint/UselessAssignment`'s HookError)
-        // before this cop left any scope: `@variables` is still nil, and
-        // `while_or_until` raises at every loop it is called for.
-        for lp in loops {
-            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(source, lp.begin) + 1), column: Option.Some(rn.cops.util.column(source, lp.begin)), class: "NoMethodError", message: "undefined method `any?' for nil" })
-        }
-        return Vec.new()
-    }
-    ({
-        let o5_: Vec<rn.offense.Offense> = []
-        for q16_ in loops {
-            let lp = q16_
-            if !(({
-                // `assigned_inside_loop? && !assigned_before_loop? &&
-                // referenced_after_loop?`
-                !collector.variables.any({ v => ({
-                    let var = vf.variables[v]
-                    ({
-                        let o9_ = false
-                        for x10_ in var.assignments {
-                            let x8_ = check_asgn(tree, vf_cx, vf, x10_)
-                            let (b, e) = x8_
-                            if (b >= lp.begin && e <= lp.end) {
-                                o9_ = true
-                                break
-                            }
-                        }
-                        o9_
-                    }) && !({
-                        let o12_ = false
-                        for x13_ in var.assignments {
-                            let x11_ = check_asgn(tree, vf_cx, vf, x13_)
-                            let (_, e) = x11_
-                            if (e < lp.begin) {
-                                o12_ = true
-                                break
-                            }
-                        }
-                        o12_
-                    }) && var.references.any({ r => tree.range(r.node).0 > lp.end })
-                }) })
-            })) { continue }
-            let lp = q16_
-            let x4_ = rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: lp.kw.0, end: lp.kw.1, correctable: true, edits: lp.edits.clone(), ..rn.offense.Offense.default() }
-            o5_.push(x4_)
-        }
-        o5_
-    })
-}
-
-/// A loop upstream reports unless a variable keeps it.
-pub struct Loop {
+/// A `while` or `until` that never ends by its condition.
+@derive(Copy)
+struct Loop {
     begin: u64
     end: u64
-    kw: (u64, u64)
-    edits: Vec<rn.offense.Edit>
+    keyword: prism.Location
+    /// The end of the condition, with its `do`.
+    head_end: u64
+    /// `begin; ...; end while true`.
+    is_post: bool
+    /// `body while true`.
+    is_modifier: bool
+    body: Option<prism.Node>
 }
 
-/// The parts of a `WhileNode`/`UntilNode` the cop looks at.
-@derive(Copy)
-pub struct LoopParts {
-    node: (u64, u64)
-    kw: (u64, u64)
-    do_kw: Option<(u64, u64)>
-    end_kw: Option<(u64, u64)>
-    predicate: prism.Node
-    statements: Option<prism.StatementsNode>
-    post: bool
+priv fn Loop.infinite(node: prism.Node, folds_signs: bool) -> Option<Loop> {
+    let (begin, end) = (node.location().start(), node.location().end())
+    if node.as_while_node() is .Some(n) {
+        if !is_truthy(n.predicate(), folds_signs) { return .None }
+        let head = n.do_keyword_loc() ?? n.predicate().location()
+        return .Some(Loop { begin, end, keyword: n.while_keyword_loc(), head_end: head.end(), is_post: n.is_begin_modifier(), is_modifier: n.end_keyword_loc().is_none(), body: first_of(n.statements()) })
+    }
+    let n = node.as_until_node()?
+    if !(n.predicate().kind() is .FalseNode | .NilNode) { return .None }
+    let head = n.do_keyword_loc() ?? n.predicate().location()
+    .Some(Loop { begin, end, keyword: n.until_keyword_loc(), head_end: head.end(), is_post: n.is_begin_modifier(), is_modifier: n.end_keyword_loc().is_none(), body: first_of(n.statements()) })
 }
 
-pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+priv fn first_of(statements: Option<prism.StatementsNode>) -> Option<prism.Node> { statements?.body().first() }
 
-/// `truthy_literal?`: `str dstr xstr int float sym dsym array hash regexp
-/// true irange erange complex rational regopt`.
-pub fn truthy_literal(node: prism.Node, fold_signed_numeric: bool) -> bool {
-    if fold_signed_numeric && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return true }
-    match node {
-        k17_ if (k17_.kind() == prism.Kind.StringNode || k17_.kind() == prism.Kind.InterpolatedStringNode || k17_.kind() == prism.Kind.SourceFileNode || k17_.kind() == prism.Kind.XStringNode || k17_.kind() == prism.Kind.InterpolatedXStringNode || k17_.kind() == prism.Kind.IntegerNode || k17_.kind() == prism.Kind.SourceLineNode || k17_.kind() == prism.Kind.FloatNode || k17_.kind() == prism.Kind.SymbolNode || k17_.kind() == prism.Kind.InterpolatedSymbolNode || k17_.kind() == prism.Kind.ArrayNode || k17_.kind() == prism.Kind.HashNode || k17_.kind() == prism.Kind.RegularExpressionNode || k17_.kind() == prism.Kind.InterpolatedRegularExpressionNode || k17_.kind() == prism.Kind.TrueNode || k17_.kind() == prism.Kind.RangeNode || k17_.kind() == prism.Kind.ImaginaryNode || k17_.kind() == prism.Kind.RationalNode) => true
+/// `truthy_literal?`. The Parser gem lexes `- 1` as one literal
+/// (`folds_signs`).
+priv fn is_truthy(node: prism.Node, folds_signs: bool) -> bool {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SymbolNode | .InterpolatedSymbolNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceFileNode | .SourceLineNode | .TrueNode => true
+        .ArrayNode | .HashNode | .RangeNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode => true
+        .CallNode => folds_signs && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some()
         _ => false
     }
 }
 
-/// `falsey_literal?`: `false nil`.
-pub fn falsey_literal(node: prism.Node) -> bool {
-    match node {
-        k18_ if (k18_.kind() == prism.Kind.FalseNode || k18_.kind() == prism.Kind.NilNode) => true
-        _ => false
-    }
-}
-
-/// What [LoopFinder] reads but never changes.
-@derive(Copy)
-pub struct LoopFinderCx {
-    source: view rn.source.SourceFile
-    cfg: view Configured
-}
-
-pub struct LoopFinder {
-    /// parser_whitequark: `- 1` is a numeric literal.
-    fold_signed_numeric: bool
-    loops: Vec<Loop>
-}
-
-pub fn LoopFinder.found(mut self_: LoopFinder, self__cx: LoopFinderCx, move lp: LoopParts) {
-    let edits = self_.autocorrect(self__cx, lp)
-    self_.loops.push(Loop { begin: lp.node.0, end: lp.node.1, kw: lp.kw, edits })
-}
-
-pub fn LoopFinder.autocorrect(self_: LoopFinder, self__cx: LoopFinderCx, lp: LoopParts) -> Vec<rn.offense.Edit> {
-    let body = (match lp.statements { .Some(s) => s.body().first(), .None => Option<prism.Node>.None })
-    if lp.post {
-        // `replace_begin_end_with_modifier`.
-        let .Some(k19_) = body else { return Vec.new() }
-        let begin = rs.opt.unwrap(body)
-        let begin = rs.opt.unwrap(begin.as_begin_node())
-        let (.Some(b), .Some(e)) = (begin.begin_keyword_loc(), begin.end_keyword_loc()) else { return Vec.new() }
-        let b = range(b)
-        let e = range(e)
-        [(autocorrect_edit(b.0, b.1, b"loop do".to_vec())), (autocorrect_edit(e.1, lp.node.1, Vec.new()))]
-    } else if lp.end_kw.is_none() {
-        // Modifier form: `modifier_replacement`.
-        let .Some(body) = body else { return Vec.new() }
-        let src = self__cx.source
-        let (bb, be) = range(body.location())
-        // `body.source` as the buffer holds it: UTF-8 (transcoded from
-        // the magic comment's encoding), raw bytes for a binary source,
-        // CRLF as LF.
-        let body_src: Vec<u8> = Vec.new()
-        src.buffer_bytes(bb, be, mut body_src)
-        let idx = src.line_index()
-        let text = if idx.line_of(lp.node.0) == idx.line_of(lp.node.1) { rs.bytes.concat([b"loop { ", body_src, b" }"]) } else {
-            let line = src.line_text(idx.line_of(bb))
-            let leading: str = ({
-                let o21_ = ""
-                for q22_ in rs.text.chars(line) {
-                    let c = q22_
-                    if !(rs.char.is_ascii(c) && rn.cops.util.is_space(c.to_u8())) { break }
-                    let x20_ = q22_
-                    o21_.push_scalar(x20_)
-                }
-                o21_
-            })
-            let indent = rs.text.repeat(" ", rn.cops.util.column(src, lp.node.0) + self__cx.cfg.width)
-            // `body.source.gsub(/^/, indent)`: before every line but an
-            // empty one after a final newline.
-            let indented = Vec.with_capacity(body_src.len() + indent.len())
-            let at_line_start: bool = true
-            for c in body_src {
-                if at_line_start { rs.bytes.extend(mut indented, indent) }
-                indented.push(c)
-                at_line_start = c == '\n'
-            }
-            if body_src.is_empty() { rs.bytes.extend(mut indented, indent) }
-            let sep = "\n${leading}"
-            let out = b"loop do".to_vec()
-            rs.bytes.extend(mut out, std.bytes.of_str(sep))
-            rs.bytes.extend(mut out, indented)
-            rs.bytes.extend(mut out, std.bytes.of_str(sep))
-            rs.bytes.extend(mut out, b"end")
-            out
-        }
-        [(autocorrect_edit(lp.node.0, lp.node.1, move text))]
-    } else {
-        // `non_modifier_range`.
-        let end = match lp.do_kw {
-            .Some((_, e)) => e
-            .None => lp.predicate.location().end()
-        }
-        [(autocorrect_edit(lp.kw.0, end, b"loop do".to_vec()))]
-    }
-}
-
-pub fn LoopFinder.on_node(mut self_: LoopFinder, self__cx: LoopFinderCx, node: prism.Node) {
-    if node.as_while_node() is .Some(node) {
-        let node = node
-        if truthy_literal(node.predicate(), self_.fold_signed_numeric) {
-            self_.found(self__cx, LoopParts { node: range(node.location()), kw: range(node.while_keyword_loc()), do_kw: (match node.do_keyword_loc() { .Some(l) => Option.Some(range(l)), .None => Option<(u64, u64)>.None }), end_kw: (match node.end_keyword_loc() { .Some(l) => Option.Some(range(l)), .None => Option<(u64, u64)>.None }), predicate: node.predicate(), statements: node.statements(), post: node.is_begin_modifier() })
-        }
-    } else if node.as_until_node() is .Some(node) {
-        let node = node
-        if falsey_literal(node.predicate()) {
-            self_.found(self__cx, LoopParts { node: range(node.location()), kw: range(node.until_keyword_loc()), do_kw: (match node.do_keyword_loc() { .Some(l) => Option.Some(range(l)), .None => Option<(u64, u64)>.None }), end_kw: (match node.end_keyword_loc() { .Some(l) => Option.Some(range(l)), .None => Option<(u64, u64)>.None }), predicate: node.predicate(), statements: node.statements(), post: node.is_begin_modifier() })
+/// Whether a variable first assigned inside the loop is read after it, which
+/// the block of `loop` would hide.
+priv fn Loop.keeps_variable(found: Loop, force: rn.cops.mixins.variable_force.VariableForce, left: [u64]) -> bool {
+    for scope_id in left {
+        for id in force.scopes[scope_id].variables {
+            if found.keeps(force.tree, force.variables[id]) { return true }
         }
     }
+    false
 }
 
-/// `after_leaving_scope`: `@variables.concat(scope.variables.values)`.
-pub struct Collector {
-    variables: Vec<u64>
-    /// `after_leaving_scope` calls (none: `@variables` is nil).
-    leaves: u64
-}
-
-impl rn.cops.mixins.variable_force.Hooks for Collector {
-    fn after_leaving_scope(mut self_: Collector, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, scope_: u64) {
-        self_.leaves += 1
-        rs.seq.extend(mut self_.variables, ({
-            let o23_: Vec<u64> = []
-            for x24_ in vf.scopes[scope_].variables { o23_.push(x24_) }
-            o23_
-        }))
+/// `assigned_inside_loop?`, not `assigned_before_loop?`, and
+/// `referenced_after_loop?`.
+priv fn Loop.keeps(found: Loop, tree: rn.cops.mixins.variable_force.Tree, variable: rn.cops.mixins.variable_force.Variable) -> bool {
+    let is_assigned_inside = false
+    for assignment in variable.assignments {
+        let (begin, end) = tree.range(assignment.node)
+        if end < found.begin { return false }
+        if begin >= found.begin && end <= found.end { is_assigned_inside = true }
     }
+    is_assigned_inside && variable.references.any { r => tree.range(r.node).0 > found.end }
 }
 
-pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+// ---- correction ----
 
-pub fn check_asgn(tree: rn.cops.mixins.variable_force.Tree, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, vf: rn.cops.mixins.variable_force.VariableForce, a: u64) -> (u64, u64) { tree.range(vf.assignments[a].node) }
+priv fn Configured.correction(cop: Configured, source: rn.source.SourceFile, found: Loop) -> Vec<rn.offense.Edit> {
+    if !found.is_post && !found.is_modifier {
+        // `non_modifier_range`
+        return [rn.offense.Edit.replace(found.keyword.start(), found.head_end, b"loop do".to_vec())]
+    }
+    let .Some(body) = found.body else { return [] }
+    if !found.is_post { return [rn.offense.Edit.replace(found.begin, found.end, cop.modifier_replacement(source, found, body.location()))] }
 
-pub fn autocorrect_edit(begin: u64, end: u64, move text: Vec<u8>) -> rn.offense.Edit { rn.offense.Edit { begin, end, replacement: text, replacement_json: Option<rn.offense.ReplacementJson>.None } }
+    // `replace_begin_end_with_modifier`
+    if body.as_begin_node() is .Some(block) && block.begin_keyword_loc() is .Some(open) && block.end_keyword_loc() is .Some(close) {
+        return [
+            rn.offense.Edit.replace(open.start(), open.end(), b"loop do".to_vec()),
+            rn.offense.Edit.remove(close.end(), found.end),
+        ]
+    }
+    []
+}
+
+/// `modifier_replacement`.
+priv fn Configured.modifier_replacement(cop: Configured, source: rn.source.SourceFile, found: Loop, body: prism.Location) -> Vec<u8> {
+    let text: Vec<u8> = []
+    if rn.cops.util.line0(source, found.begin) == rn.cops.util.line0(source, found.end) {
+        text.push_bytes(b"loop { ")
+        source.buffer_bytes(body.start(), body.end(), mut text)
+        text.push_bytes(b" }")
+        return move text
+    }
+
+    let line = rn.cops.util.line_start_of(source, body.start())
+    let code = line
+    while rn.cops.util.is_space(source.raw[code]) { code += 1 }
+    let margin = source.raw[line..code]
+    text.push_bytes(b"loop do\n")
+    text.push_bytes(margin)
+    // `body.source.gsub(/^/, indentation)`
+    let lines: Vec<u8> = []
+    source.buffer_bytes(body.start(), body.end(), mut lines)
+    let width = rn.cops.util.column(source, found.begin) + cop.width
+    let starts_line = true
+    for byte in lines {
+        if starts_line { for _ in 0..width { text.push(' ') } }
+        text.push(byte)
+        starts_line = byte == '\n'
+    }
+    text.push('\n')
+    text.push_bytes(margin)
+    text.push_bytes(b"end")
+    move text
+}

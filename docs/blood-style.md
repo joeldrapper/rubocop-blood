@@ -56,6 +56,20 @@ model for a cop.
   first node needs it.
 - Compile a regexp once, in `configure`, and prefer a byte test to a regexp.
 
+## Worth knowing
+
+- `match` takes no byte strings, and `test` is a keyword.
+- `let xs: Vec<T> = [x]` needs its type, or it is a fixed array.
+- After an arm that ends in an expression, spell out the next arm's enum: a
+  leading `.name` would read as a field.
+- A view bound by `if .. is` cannot leave its branch. Pass it to a helper.
+- Read a view field of a struct again after changing the struct, or pass the
+  view separately.
+- `blood build` reports some ownership errors that `blood check` misses.
+- Look in `src/shapes.blood`, `src/cops/util` and `src/cops/mixins` before
+  writing a helper: comments in a range (`comments_help`), skipping spaces
+  (`range_help`), attribute writes, local variables and parameter names are there.
+
 ## Comments
 
 - Name the RuboCop method a function answers for (``/// `receiver_allowed?```)

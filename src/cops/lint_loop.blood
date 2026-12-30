@@ -4,117 +4,87 @@ pub const COP_NAME: str = "Lint/Loop"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintLoop), notes: "0 diffs: spec corpus, 5 repos (own + default config), `IndentationWidth`/`Layout/IndentationWidth: Width` variants; difftest -a/-A (repos) and -A (specs). A non-integer or negative width goes to the bridge." }
 
-pub const MSG: str = "Use `Kernel#loop` with `break` rather than `begin/end/until`(or `while`)."
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct Loop {
-
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let width = configured_width(options, "IndentationWidth")?
+    if width.is_none() && config.for_cop("Layout/IndentationWidth") is .Some(layout) { width = configured_width(layout, "Width")? }
+    .Ok(.LintLoop(Box.new(Configured { indentation_width: width ?? 2 })))
 }
 
-@derive(Copy)
-pub struct Cfg {
-    width: u64
-}
-
-/// A non-negative integer setting; `None` for unset/`nil`/`false` (Ruby's
-/// `||` falls through).
-pub fn width_param(v: Option<view rn.config.value.Value>) -> Result<Option<u64>, str> {
-    match v {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => .Ok(Option<u64>.None)
-        .Some(rn.config.value.Value.Int(i)) if i >= 0 => .Ok(Option.Some(i.to_u64()))
+/// `None` when Ruby's `||` would move on to the next setting.
+priv fn configured_width(options: rn.config.config.CopConfig, key: str) -> Result<Option<u64>, str> {
+    match options.get(key) {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => .Ok(.None)
+        .Some(.Int(width)) if width >= 0 => .Ok(.Some(width.to_u64()))
         .Some(other) => .Err("unsupported IndentationWidth ${other.to_s()}")
     }
 }
 
-pub fn Loop.name(self_: Loop) -> str from {} { COP_NAME }
-
-pub fn Loop.configure(self_: Loop, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let width = match (match width_param(cop_config.get("IndentationWidth")) { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) }) {
-        .Some(w) => w
-        .None => {
-            let iw = config.for_cop("Layout/IndentationWidth")
-            ((match width_param((match iw { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) }) ?? 2)
-        }
-    }
-    .Ok(rn.cops.ConfiguredCop.LintLoopCfg(Box.new(Cfg { width })))
-}
-
-pub fn Loop.native_autocorrect(self_: Loop) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { width: self_.width, out: [] }, WalkerCx { file })
-    let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.WhileNode, prism.Kind.UntilNode]) {
-        let n = nodes.node(id)
-        if n.as_while_node() is .Some(n) { w.check_while(w_cx, n) } else if n.as_until_node() is .Some(n) { w.check_until(w_cx, n) }
-    }
-    w.out
-}
-
-/// What [Walker] reads but never changes.
 @derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
+pub struct Configured {
+    indentation_width: u64
 }
 
-pub struct Walker {
-    width: u64
-    out: Vec<rn.offense.Offense>
-}
-
-pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
-
-pub fn Walker.register_offense(mut self_: Walker, self__cx: WalkerCx, is_while: bool, node_loc: prism.Location, keyword: prism.Location, predicate: prism.Node, statements: Option<prism.StatementsNode>) {
-    let .Some(body) = (match (match statements { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) { .Some(n) => n.as_begin_node(), .None => Option<prism.BeginNode>.None }) else { return }
-    let (.Some(begin_kw), .Some(end_kw)) = (body.begin_keyword_loc(), body.end_keyword_loc()) else { return }
-    let src = self__cx.file.source
-    let raw = src.raw
-    let (kb, ke) = range(keyword)
-    if self_.out.any({ o => o.begin == kb && o.end == ke }) { return }
-    let (bb, be) = range(begin_kw)
-    let (eb, ee) = range(end_kw)
-    let node_start = node_loc.start()
-    let node_end = node_loc.end()
-    let body_loc = body.location()
-    let single_line = rn.cops.util.line0(src, body_loc.start()) == rn.cops.util.line0(src, body_loc.end())
-    // build_break_line
-    let keyword_text = if is_while { "unless" } else { "if" }
-    let (pb, pe) = range(predicate.location())
-    let indent = rs.text.repeat(" ", rn.cops.util.column(src, node_start))
-    let break_line = "break ${keyword_text} ${src.text(pb, pe)}\n${indent}"
-    if single_line {
-        break_line = "\n${rs.text.repeat(" ", rn.cops.util.column(src, node_start) + self_.width)}${break_line}"
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.WhileNode, .UntilNode]) {
+        if cop.check(nodes.node(id), file.source) is .Some(offense) { offenses.push(move offense) }
     }
-    let c = rn.corrector.Corrector.new(raw.len())
-    let ok = rs.run({ () -> Result<(), rn.corrector.CorrectorError> =>
-        (match c.replace(bb, be, "loop do") { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) })
-        (match c.remove(ee, node_end) { .Ok(t5_) => t5_, .Err(e_) => return .Err(e_) })
-        if single_line {
-            // space_before_end: the spaces and tabs left of `end`.
-            let start = eb
-            while start > 0 && match (raw[start - 1]) {
-                ' ' | '\t' => true
-                _ => false
-            } { start -= 1 }
-            c.replace(start, eb, std.bytes.of_str(break_line))
-        } else { c.insert_before(eb, ee, std.bytes.of_str(break_line)) }
-    }).is_ok()
-    let o = rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), kb, ke, Option<Vec<rn.offense.Edit>>.None)
-    if ok {
-        o.correctable = true
-        o.corrector = Option.Some(move c)
-    }
-    self_.out.push(move o)
+    move offenses
 }
 
-pub fn Walker.check_while(mut self_: Walker, self__cx: WalkerCx, node: prism.WhileNode) {
-    if node.is_begin_modifier() {
-        self_.register_offense(self__cx, true, node.location(), node.while_keyword_loc(), node.predicate(), node.statements())
+priv fn Configured.check(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let loop_ = post_condition_loop(node)?
+    let offense = rn.shapes.offense(COP_NAME, .Warning, "Use `Kernel#loop` with `break` rather than `begin/end/until`(or `while`).", loop_.keyword.start(), loop_.keyword.end(), .None)
+    match cop.correction(node, loop_, source) {
+        .Ok(corrector) => .Some((move offense).corrected_with(move corrector))
+        .Err(_) => .Some(move offense)
     }
 }
 
-pub fn Walker.check_until(mut self_: Walker, self__cx: WalkerCx, node: prism.UntilNode) {
-    if node.is_begin_modifier() {
-        self_.register_offense(self__cx, false, node.location(), node.until_keyword_loc(), node.predicate(), node.statements())
+/// `begin ... end while condition`, or `until`.
+@derive(Copy)
+struct PostConditionLoop {
+    keyword: prism.Location
+    condition: prism.Location
+    body: prism.Location
+    body_begin: prism.Location
+    body_end: prism.Location
+    is_while: bool
+}
+
+priv fn post_condition_loop(node: prism.Node) -> Option<PostConditionLoop> {
+    let (keyword, condition, statements, is_while) = if node.as_while_node() is .Some(loop_) {
+        if !loop_.is_begin_modifier() { return .None }
+        (loop_.while_keyword_loc(), loop_.predicate(), loop_.statements()?, true)
+    } else {
+        let loop_ = node.as_until_node()?
+        if !loop_.is_begin_modifier() { return .None }
+        (loop_.until_keyword_loc(), loop_.predicate(), loop_.statements()?, false)
     }
+    let body = statements.body().first()?.as_begin_node()?
+    .Some(PostConditionLoop { keyword, condition: condition.location(), body: body.location(), body_begin: body.begin_keyword_loc()?, body_end: body.end_keyword_loc()?, is_while })
+}
+
+priv fn Configured.correction(cop: Configured, node: prism.Node, loop_: PostConditionLoop, source: rn.source.SourceFile) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let end = loop_.body_end
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    corrector.replace(loop_.body_begin.start(), loop_.body_begin.end(), "loop do")?
+    corrector.remove(end.end(), node.location().end())?
+
+    let column = rn.cops.util.column(source, node.location().start())
+    let indentation = std.text.repeat(" ", column)
+    let break_if = if loop_.is_while { "unless" } else { "if" }
+    let break_line = "break ${break_if} ${source.text(loop_.condition.start(), loop_.condition.end())}\n${indentation}"
+    if rn.cops.util.line0(source, loop_.body.start()) != rn.cops.util.line0(source, loop_.body.end()) {
+        corrector.insert_before(end.start(), end.end(), break_line)?
+    } else {
+        // `space_before_end` goes, so that `end` gets a line of its own.
+        let gap = end.start()
+        while gap > 0 && (source.raw[gap - 1] == ' ' || source.raw[gap - 1] == '\t') { gap -= 1 }
+        corrector.replace(gap, end.start(), "\n${std.text.repeat(" ", column + cop.indentation_width)}${break_line}")?
+    }
+    .Ok(move corrector)
 }

@@ -4,154 +4,67 @@ pub const COP_NAME: str = "Lint/UnusedBlockArgument"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnusedBlockArgument), notes: "0 diffs: spec corpus, 5 repos (own/default config), IgnoreEmptyBlocks/AllowUnusedKeywordArguments variants, edge files (2.7/3.4, lambdas, define_method, block locals, destructuring, binding, CRLF, Shift_JIS), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; on the shared VariableForce (mixins/variable_force.blood)" }
 
-@derive(Copy)
-pub struct UnusedBlockArgument {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUnusedBlockArgument(Box.new(Configured {
+        ignore_empty_blocks: options.get("IgnoreEmptyBlocks") is .Some(value) && value.truthy(),
+        allow_unused_keyword_arguments: options.get("AllowUnusedKeywordArguments") is .Some(value) && value.truthy(),
+    })))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     ignore_empty_blocks: bool
     allow_unused_keyword_arguments: bool
 }
 
-pub fn UnusedBlockArgument.name(self_: UnusedBlockArgument) -> str from {} { COP_NAME }
-
-pub fn UnusedBlockArgument.configure(self_: UnusedBlockArgument, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintUnusedBlockArgumentCfg(Box.new(Cfg { ignore_empty_blocks: configure_truthy(cop_config, "IgnoreEmptyBlocks"), allow_unused_keyword_arguments: configure_truthy(cop_config, "AllowUnusedKeywordArguments") })))
-}
-
-pub fn UnusedBlockArgument.native_autocorrect(self_: UnusedBlockArgument) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
-    let tree = file.variable_force_tree()
-    let checker = Checker { cfg: self_, file, tree, offenses: Vec.new(), locations: Set.new() }
-    let own = rn.cops.mixins.variable_force.ForceRun.own(tree, COP_NAME, file)
-    let run = rn.cops.mixins.variable_force.ForceRun.pick(own, file)
-    let vf = run.vf
-    let vf_cx = rn.cops.mixins.variable_force.VariableForceCx { tree }
-    for scope_ in run.left {
-        for v in vf.scopes[scope_].variables { checker.check_argument(vf, vf_cx, v) }
-    }
-    checker.offenses
-}
-
-pub struct Checker {
-    cfg: view Cfg
-    file: view rn.cops.FileContext
-    tree: view rn.cops.mixins.variable_force.Tree
-    offenses: Vec<rn.offense.Offense>
-    /// `current_offense_locations`.
-    locations: Set<(u64, u64)>
-}
-
-pub fn Checker.check_argument(mut self_: Checker, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, v: u64) {
-    if self_.allowed_block(vf, vf_cx, v) || (vf.keyword_argument(vf_cx, v) && self_.cfg.allow_unused_keyword_arguments) || (vf.explicit_block_local_variable(vf_cx, v) && !vf.variables[v].assignments.is_empty()) { return }
-    // `UnusedArgument#check_argument`.
-    if vf.should_be_unused(vf_cx, v) || vf.variable_referenced(vf_cx, v) { return }
-    let t = self_.tree
-    let decl = vf.variables[v].declaration_node
-    let range = (t.nodes[decl].name_loc ?? t.range(decl))
-    if !self_.locations.insert(range) { return }
-    let message = self_.message(vf, vf_cx, v)
-    let edits = self_.autocorrect(decl)
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message, begin: range.0, end: range.1, correctable: edits.is_some(), edits: (edits ?? []), ..rn.offense.Offense.default() })
-}
-
-/// `allowed_block?`.
-pub fn Checker.allowed_block(self_: Checker, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, v: u64) -> bool {
-    if !vf.block_argument(vf_cx, v) { return true }
-    let block = vf.scopes[vf.variables[v].scope_].node
-    // `empty_block?`: `_send, _args, body = *node; body.nil?`.
-    self_.cfg.ignore_empty_blocks && self_.tree.child_node(block, 2).is_none()
-}
-
-pub fn Checker.message(self_: Checker, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, v: u64) -> str {
-    let name = self_.file.source.decode_bytes(vf.variables[v].name)
-    if vf.explicit_block_local_variable(vf_cx, v) { return "Unused block local variable - `${name}`." }
-    let message = "Unused block argument - `${name}`."
-    let scope_ = vf.scopes[vf.variables[v].scope_]
-    let all_arguments: Vec<u64> = ({
-        let o1_: Vec<u64> = []
-        for q2_ in scope_.variables {
-            let a = q2_
-            if !(vf.block_argument(vf_cx, a)) { continue }
-            let x0_ = q2_
-            o1_.push(x0_)
-        }
-        o1_
-    })
-    let none_referenced = all_arguments.all({ a => !vf.variable_referenced(vf_cx, a) })
-    let underscore = "If it's necessary, use `_` or `_${name}` as an argument name to indicate that it won't be used."
-    let call = self_.tree.child_node(scope_.node, 0)
-    let augmentation = if (match call { .Some(c) => self_.send_named(c, b"lambda"), .None => false }) {
-        if none_referenced {
-            "${underscore} Also consider using a proc without arguments instead of a lambda if you want it to accept any arguments but don't care about them."
-        } else { underscore }
-    } else if none_referenced && !(match call { .Some(c) => self_.send_named(c, b"define_method"), .None => false }) {
-        if all_arguments.len() > 1 {
-            "You can omit all the arguments if you don't care about them."
-        } else {
-            "You can omit the argument if you don't care about it."
-        }
-    } else { underscore }
-    "${message} ${augmentation}"
-}
-
-/// A `send`/`csend` with this method name (`method?(name)`, or the
-/// second child of `*call` being the name).
-pub fn Checker.send_named(self_: Checker, n: u64, name: [u8]) -> bool {
-    let t = self_.tree
-    match (t.ty(n)) {
-        rn.cops.mixins.variable_force.Type.Send | rn.cops.mixins.variable_force.Type.Csend => true
-        _ => false
-    } && t.nodes[n].name == name
-}
-
-/// `UnusedArgCorrector.correct`.
-pub fn Checker.autocorrect(self_: Checker, decl: u64) -> Option<Vec<rn.offense.Edit>> {
-    let t = self_.tree
-    let src = self_.file.source
-    let (b, e) = t.range(decl)
-    match t.ty(decl) {
-        rn.cops.mixins.variable_force.Type.Kwarg | rn.cops.mixins.variable_force.Type.Kwoptarg => .None
-        rn.cops.mixins.variable_force.Type.Blockarg => {
-            let raw = src.raw[..]
-            let begin = b
-            // `range_with_surrounding_space(side: :left)`: spaces and
-            // tabs, then newlines (a CRLF is one buffer newline).
-            while begin > 0 && match (raw[begin - 1]) {
-                ' ' | '\t' => true
-                _ => false
-            } { begin -= 1 }
-            while begin > 0 && raw[begin - 1] == '\n' {
-                begin -= 1
-                if begin > 0 && raw[begin - 1] == '\r' { begin -= 1 }
-            }
-            // `range_with_surrounding_comma(range, :left)`.
-            while begin > 0 && raw[begin - 1] == ',' { begin -= 1 }
-            .Some([(rn.offense.Edit { begin, end: e, replacement: Vec.new(), replacement_json: Option<rn.offense.ReplacementJson>.None })])
-        }
-        ty => {
-            let (nb, ne) = (t.nodes[decl].name_loc ?? (b, e))
-            let replacement = b"_".to_vec()
-            if ty == rn.cops.mixins.variable_force.Type.Optarg { src.buffer_bytes(nb, ne, mut replacement) } else {
-                let text: Vec<u8> = Vec.new()
-                src.buffer_bytes(b, e, mut text)
-                let stars = ({
-                    let o6_: u64 = 0
-                    for q7_ in text {
-                        let c = q7_
-                        if !(c == '*') { break }
-                        o6_ += 1
-                    }
-                    o6_
-                })
-                rs.bytes.extend(mut replacement, text[stars..])
-            }
-            .Some([(rn.offense.Edit { begin: nb, end: ne, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })])
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let force = file.variable_force()
+    let tree = force.tree
+    let offenses: Vec<rn.offense.Offense> = []
+    for scope_id in force.left_for(COP_NAME, file) {
+        for id in force.scopes[scope_id].variables {
+            let variable = force.variables[id]
+            if variable.is_referenced() || variable.should_be_unused() || !force.is_block_argument(variable) { continue }
+            if cop.ignore_empty_blocks && force.body_of(scope_id).is_none() { continue }
+            if cop.allow_unused_keyword_arguments && force.is_keyword_argument(variable) { continue }
+            // `used_block_local?`
+            if tree.kind(variable.declaration) == .Shadowarg && !variable.assignments.is_empty() { continue }
+            offenses.push(rn.cops.mixins.unused_argument.offense(COP_NAME, message(file.source, force, variable), file, tree, variable.declaration))
         }
     }
+    move offenses
 }
 
-pub fn configure_truthy(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => false }) }
+priv fn message(source: rn.source.SourceFile, force: rn.cops.mixins.variable_force.VariableForce, variable: rn.cops.mixins.variable_force.Variable) -> str {
+    let name = source.decode_bytes(variable.name)
+    if force.tree.kind(variable.declaration) == .Shadowarg { return "Unused block local variable - `$name`." }
+
+    let arguments: u64 = 0
+    let any_referenced = false
+    let block = force.scopes[variable.declared_in]
+    for id in block.variables {
+        if !force.is_block_argument(force.variables[id]) { continue }
+        arguments += 1
+        if force.variables[id].is_referenced() { any_referenced = true }
+    }
+    let advice = "If it's necessary, use `_` or `_$name` as an argument name to indicate that it won't be used."
+    if !any_referenced {
+        let method = method_of(force.tree, block.node)
+        if method == b"lambda" {
+            advice.push(" Also consider using a proc without arguments instead of a lambda if you want it to accept any arguments but don't care about them.")
+        } else if method != b"define_method" {
+            advice = if arguments > 1 { "You can omit all the arguments if you don't care about them." } else { "You can omit the argument if you don't care about it." }
+        }
+    }
+    "Unused block argument - `$name`. $advice"
+}
+
+/// The method the block is given to, or nothing for `super`.
+priv fn method_of(tree: rn.cops.mixins.variable_force.Tree, block: u64) -> [u8] {
+    match tree.child(block, 0) {
+        .Some(call) if tree.kind(call) is .Send | .Csend => tree.name(call)
+        _ => b""
+    }
+}

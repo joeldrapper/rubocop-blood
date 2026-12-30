@@ -4,78 +4,54 @@ pub const COP_NAME: str = "Lint/IdentityComparison"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintIdentityComparison), notes: "0 diffs: spec corpus, 5 repos own + default config, edge-case stress file (receiverless object_id with and without disable directives, &., blocks, nested, heredocs); difftest -a/-A on rails/mastodon/discourse and -A on specs" }
 
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintIdentityComparison(Box.new(Configured {}))) }
+
 @derive(Copy)
-pub struct IdentityComparison {
+pub struct Configured {}
 
-}
-
-@derive(Copy)
-pub struct Cfg {
-
-}
-
-pub fn IdentityComparison.name(self_: IdentityComparison) -> str from {} { COP_NAME }
-
-pub fn IdentityComparison.configure(self_: IdentityComparison, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintIdentityComparisonCfg(Box.new(Cfg {})))
-}
-
-pub fn IdentityComparison.native_autocorrect(self_: IdentityComparison) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { file })
-    for (_, node) in file.nodes().calls() { w.on_send(w_cx, node) }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `(send _ :object_id)`: the receiver (`Some(None)` when there is none).
-pub fn object_id_send(node: prism.Node) -> Option<Option<prism.Node>> {
-    let call = (match node.as_call_node() { .Some(t0_) => t0_, .None => return .None })
-    if call.name().as_slice() != b"object_id" || call.is_safe_navigation() || call.arguments().is_some() || call.block().is_some() { return .None }
-    .Some(call.receiver())
-}
-
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
-    let name = call.name()
-    let name = name.as_slice()
-    if (name != b"==" && name != b"!=") || call.is_safe_navigation() { return }
-    if (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { return }
-    let .Some(recv) = call.receiver() else { return }
-    let .Some(args) = call.arguments() else { return }
-    let args = args.arguments()
-    if args.len() != 1 { return }
-    let .Some(arg) = args.first() else { return }
-    let .Some(lhs) = object_id_send(recv) else { return }
-    let .Some(rhs) = object_id_send(arg) else { return }
-    let (begin, end) = rn.shapes.send_range(call)
-    let (comparison, bang) = if name == b"==" { ("==", "") } else { ("!=", "!") }
-    let message = "Use `${bang}equal?` instead of `${comparison}` when comparing `object_id`."
-    let edits = match (lhs, rhs) {
-        (.Some(l), .Some(r)) => {
-            // Receiver text as Parser's buffer holds it (UTF-8, LF),
-            // like the unchanged parts of the corrected file.
-            let src = self__cx.file.source
-            let l = l.location()
-            let r = r.location()
-            let replacement = std.bytes.of_str(bang)
-            src.buffer_bytes(l.start(), l.end(), mut replacement)
-            rs.bytes.extend(mut replacement, b".equal?(")
-            src.buffer_bytes(r.start(), r.end(), mut replacement)
-            replacement.push(')')
-            Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })])
-        }
-        _ if self__cx.file.enabled_lines(COP_NAME, begin, end) => return
-        _ => Option<Vec<rn.offense.Edit>>.None
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
     }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, begin, end, move edits))
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    let operator = call.name().as_slice()
+    let equal = operator == b"=="
+    if (!equal && operator != b"!=") || call.is_safe_navigation() { return .None }
+    let left = object_id_call(call.receiver()?)?
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 { return .None }
+    let right = object_id_call(arguments.at(0))?
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+
+    let (begin, end) = rn.shapes.send_range(call)
+    let message = if equal { "Use `equal?` instead of `==` when comparing `object_id`." } else { "Use `!equal?` instead of `!=` when comparing `object_id`." }
+    let edits: Option<Vec<rn.offense.Edit>> = .None
+    if left.receiver() is .Some(object) && right.receiver() is .Some(other) {
+        let (object, other) = (object.location(), other.location())
+        let text: Vec<u8> = []
+        if !equal { text.push('!') }
+        file.source.buffer_bytes(object.start(), object.end(), mut text)
+        text.push_str(".equal?(")
+        file.source.buffer_bytes(other.start(), other.end(), mut text)
+        text.push(')')
+        edits = .Some([rn.offense.Edit.replace(begin, end, move text)])
+    } else if file.enabled_lines(COP_NAME, begin, end) {
+        // The correction of a bare `object_id` raises upstream, which loses the
+        // offense; it only gets that far where the cop is not disabled.
+        return .None
+    }
+    .Some(rn.shapes.offense(COP_NAME, .Warning, message, begin, end, move edits))
+}
+
+/// `node` when it is `(send _ :object_id)`.
+priv fn object_id_call(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"object_id" || call.is_safe_navigation() || call.arguments().is_some() || call.block().is_some() { return .None }
+    .Some(call)
 }

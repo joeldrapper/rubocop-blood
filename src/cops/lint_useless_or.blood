@@ -4,97 +4,77 @@ pub const COP_NAME: str = "Lint/UselessOr"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessOr), notes: "spec corpus (70), 5 repos own/default config and with the cop enabled (46/23 offenses), -a/-A autocorrect on rails, mastodon, discourse all 0 diffs" }
 
-pub const TRUTHY_RETURN_VALUE_METHODS: [[u8]; 14] = [b"to_a", b"to_c", b"to_d", b"to_i", b"to_f", b"to_h", b"to_r", b"to_s", b"to_sym", b"intern", b"inspect", b"hash", b"object_id", b"__id__"]
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct UselessOr {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUselessOr(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
+/// Upstream's `on_or` reports the parent of an `or` whose right side is truthy
+/// (`a || b.to_s || c`). Here each `or` asks its operands instead.
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.OrNode) {
+        if nodes.node(id).as_or_node() is .Some(node) && truthy_operand(node) is .Some(truthy) {
+            offenses.push(offense(node, truthy, file.source))
+        }
+    }
+    move offenses
 }
 
-pub fn UselessOr.name(self_: UselessOr) -> str from {} { COP_NAME }
-
-pub fn UselessOr.configure(self_: UselessOr, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintUselessOrCfg(Box.new(Cfg {})))
+priv fn offense(node: prism.OrNode, truthy: prism.Node, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let right = node.right().location()
+    let always = truthy.location()
+    let message = "`${source.text(right.start(), right.end())}` will never evaluate because `${source.text(always.start(), always.end())}` always returns a truthy value."
+    let left = node.left().location()
+    let kept: Vec<u8> = []
+    source.buffer_bytes(left.start(), left.end(), mut kept)
+    let range = node.location()
+    let offense = rn.offense.Offense { severity: .Warning, ..rn.offense.Offense.new(COP_NAME, move message, node.operator_loc().start(), right.end()) }
+    offense.corrected_by([rn.offense.Edit.replace(range.start(), range.end(), move kept)])
 }
 
-pub fn UselessOr.native_autocorrect(self_: UselessOr) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { src: file.source })
-    for (_, node) in file.nodes().of(prism.Kind.OrNode) { w.on_or(w_cx, rs.opt.unwrap(node.as_or_node())) }
-    w.offenses
+/// What makes the right side of `node` unreachable: its left side, or the
+/// right side of an `or` that is one of its operands.
+priv fn truthy_operand(node: prism.OrNode) -> Option<prism.Node> {
+    if is_truthy(node.left()) { return .Some(node.left()) }
+    .Some(truthy_right(node.left()) ?? truthy_right(node.right())?)
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    src: view rn.source.SourceFile
+/// The truthy right side of the operand, an `or` which may be in parentheses.
+/// Parentheses with several statements are one `begin` to upstream as well, so
+/// any of them counts.
+priv fn truthy_right(operand: prism.Node) -> Option<prism.Node> {
+    let .Some(group) = operand.as_parentheses_node() else { return right_if_truthy(operand) }
+    let body = group.body()?
+    let .Some(statements) = body.as_statements_node() else { return right_if_truthy(body) }
+    let list = statements.body()
+    for i in 0..list.len() {
+        if right_if_truthy(list.at(i)) is .Some(right) { return .Some(right) }
+    }
+    .None
 }
 
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
+priv fn right_if_truthy(node: prism.Node) -> Option<prism.Node> {
+    let inner = node.as_or_node()?
+    if is_truthy(inner.right()) && !is_truthy(inner.left()) { .Some(inner.right()) } else { .None }
 }
 
 /// `truthy_return_value_method?`: `(send _ %TRUTHY_RETURN_VALUE_METHODS)`.
-pub fn truthy_return_value_method(node: prism.Node) -> bool {
+priv fn is_truthy(node: prism.Node) -> bool {
     let .Some(call) = node.as_call_node() else { return false }
-    !call.is_safe_navigation() && call.arguments().is_none() && call.block().is_none() && rs.seq.contains(TRUTHY_RETURN_VALUE_METHODS, call.name().as_slice())
+    !call.is_safe_navigation() && call.arguments().is_none() && call.block().is_none() && returns_truthy(call.name().as_slice())
 }
 
-/// The `or` nodes whose Parser parent (after skipping one `begin`) is the
-/// `or` owning `child`.
-pub fn child_ors(child: prism.Node, mut out: Vec<prism.OrNode>) {
-    if child.as_or_node() is .Some(or) { out.push(or) } else if child.as_parentheses_node() is .Some(parens) && parens.body() is .Some(body) {
-        match body.as_statements_node() {
-            .Some(stmts) => rs.seq.extend(mut out, ({
-                let o0_: Vec<prism.OrNode> = []
-                for s in stmts.body().iter() {
-                    let .Some(x1_) = s.as_or_node() else { continue }
-                    o0_.push(x1_)
-                }
-                o0_
-            }))
-            .None => rs.seq.extend_opt(mut out, body.as_or_node())
-        }
+/// `TRUTHY_RETURN_VALUE_METHODS`.
+priv fn returns_truthy(method: [u8]) -> bool {
+    if method.starts_with(b"to_") {
+        let to = method[3..]
+        return to == b"s" || to == b"a" || to == b"h" || to == b"i" || to == b"f" || to == b"sym" || to == b"c" || to == b"d" || to == b"r"
     }
-}
-
-pub fn Walker.range(node: prism.Node) -> (u64, u64) {
-    let loc = node.location()
-    (loc.start(), loc.end())
-}
-
-pub fn Walker.report_offense(mut self_: Walker, self__cx: WalkerCx, or_node: prism.OrNode, truthy_node: prism.Node) {
-    let begin = or_node.operator_loc().start()
-    let rhs = or_node.right()
-    let (_, end) = Walker.range(rhs)
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    let (tb, te) = Walker.range(truthy_node)
-    let (rb, re) = Walker.range(rhs)
-    let message = "`${self__cx.src.text(rb, re)}` will never evaluate because `${self__cx.src.text(tb, te)}` always returns a truthy value."
-    let (lb, le) = Walker.range(or_node.left())
-    let replacement: Vec<u8> = []
-    self__cx.src.buffer_bytes(lb, le, mut replacement)
-    let loc = or_node.location()
-    let edit = rn.offense.Edit { begin: loc.start(), end: loc.end(), replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
-}
-
-/// `on_or` for `node` itself, then the second branch of `on_or` for each
-/// `or` whose parent is `node`, in traversal order.
-pub fn Walker.on_or(mut self_: Walker, self__cx: WalkerCx, node: prism.OrNode) {
-    let lhs = node.left()
-    if truthy_return_value_method(lhs) { self_.report_offense(self__cx, node, lhs) }
-    let children: Vec<prism.OrNode> = []
-    child_ors(node.left(), mut children)
-    child_ors(node.right(), mut children)
-    for child in children {
-        let rhs = child.right()
-        if !truthy_return_value_method(child.left()) && truthy_return_value_method(rhs) { self_.report_offense(self__cx, node, rhs) }
-    }
+    method == b"intern" || method == b"inspect" || method == b"hash" || method == b"object_id" || method == b"__id__"
 }

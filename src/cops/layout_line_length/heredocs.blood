@@ -1,0 +1,80 @@
+/// The heredocs of a file, as `Layout/LineLength` asks about them.
+namespace rn.cops.layout_line_length.heredocs
+
+pub struct Heredocs {
+    /// `heredocs`.
+    pub bodies: Vec<Body>
+    /// `heredoc_openers`: where each `<<` starts, sorted.
+    openers: Vec<u64>
+}
+
+pub struct Body {
+    /// 0-based, `last` excluded.
+    pub first: u64
+    pub last: u64
+    pub delimiter: str
+}
+
+pub fn Heredocs.of(file: rn.cops.FileContext) -> Heredocs {
+    let nodes = file.nodes()
+    let heredocs = Heredocs { bodies: [], openers: [] }
+    for id in nodes.ids_of_any([.StringNode, .InterpolatedStringNode, .XStringNode, .InterpolatedXStringNode]) {
+        let node = nodes.node(id)
+        if opening(node) is .Some(opening) && body(node, file.source.line_index()) is .Some(body) {
+            heredocs.bodies.push(move body)
+            heredocs.openers.push(opening.start())
+        }
+    }
+    heredocs.openers.sort()
+    move heredocs
+}
+
+/// The `<<~ID` of a heredoc.
+pub fn opening(node: prism.Node) -> Option<prism.Location> {
+    let opening = match node.kind() {
+        .StringNode => node.as_string_node()?.opening_loc()?
+        .InterpolatedStringNode => node.as_interpolated_string_node()?.opening_loc()?
+        .XStringNode => node.as_x_string_node()?.opening_loc()
+        .InterpolatedXStringNode => node.as_interpolated_x_string_node()?.opening_loc()
+        _ => return .None
+    }
+    if opening.as_slice().starts_with(b"<<") { .Some(opening) } else { .None }
+}
+
+priv fn body(node: prism.Node, lines: rn.source.LineIndex) -> Option<Body> {
+    if node.as_string_node() is .Some(string) { return .Some(Body.new(string.content_loc().start(), string.closing_loc()?, lines)) }
+    if node.as_x_string_node() is .Some(string) { return .Some(Body.new(string.content_loc().start(), string.closing_loc(), lines)) }
+    if node.as_interpolated_string_node() is .Some(string) {
+        let closing = string.closing_loc()?
+        return .Some(Body.new(start_of(string.parts(), closing), closing, lines))
+    }
+    let string = node.as_interpolated_x_string_node()?
+    .Some(Body.new(start_of(string.parts(), string.closing_loc()), string.closing_loc(), lines))
+}
+
+priv fn start_of(parts: prism.NodeList, closing: prism.Location) -> u64 {
+    match parts.first() {
+        .Some(part) => part.location().start()
+        .None => closing.start()
+    }
+}
+
+priv fn Body.new(content: u64, closing: prism.Location, lines: rn.source.LineIndex) -> Body {
+    Body {
+        first: lines.line_of(std.num.min(content, closing.start())),
+        last: lines.line_of(closing.start()),
+        delimiter: std.text.from_utf8_lossy(closing.as_slice()).trim_matches("\0 \t\n\x0b\x0c\r"),
+    }
+}
+
+/// The first heredoc opened in `begin..end`.
+pub fn Heredocs.within(heredocs: Heredocs, begin: u64, end: u64) -> Option<u64> {
+    let at = std.slice.partition_point(heredocs.openers, { opener => opener < begin })
+    if at < heredocs.openers.len() && heredocs.openers[at] < end { .Some(heredocs.openers[at]) } else { .None }
+}
+
+/// `after_heredoc_opener?` for a range starting at `begin`: a line break there
+/// would come between a heredoc and its body.
+pub fn Heredocs.open_before(heredocs: Heredocs, source: rn.source.SourceFile, begin: u64) -> bool {
+    heredocs.within(rn.cops.util.line_start_of(source, begin), begin).is_some()
+}

@@ -2,415 +2,256 @@ namespace rn.cops.style_class_methods_definitions
 
 pub const COP_NAME: str = "Style/ClassMethodsDefinitions"
 
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleClassMethodsDefinitions), notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; both EnforcedStyles on the default repos and spec corpus; edge-case -a/-A corrections byte-identical in both styles (comments, CRLF, nested sclass, directives)" }
 
-pub const MSG_SCLASS: str = "Do not define public methods within class << self."
+const MSG_SCLASS: str = "Do not define public methods within class << self."
 
-pub const MSG_DEFS: str = "Use `class << self` to define a class method."
+const MSG_DEFS: str = "Use `class << self` to define a class method."
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct ClassMethodsDefinitions {
+pub const AUTOCORRECTS: bool = true
 
-}
-
-@derive(Copy, Eq)
-pub enum Style {
-    DefSelf
-    SelfClass
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(name) = options.get("EnforcedStyle") else { return .Err("unsupported EnforcedStyle") }
+    let self_class = match name.as_str() {
+        .Some("def_self") => false
+        .Some("self_class") => true
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let supported = options.get("SupportedStyles") is .Some(styles) && styles.to_array().any({ style => style.as_str() == name.as_str() })
+    if !supported { return .Err("EnforcedStyle not in SupportedStyles") }
+    .Ok(.StyleClassMethodsDefinitions(Box.new(Configured { self_class })))
 }
 
 @derive(Copy)
 pub struct Configured {
-    style: Style
+    /// `EnforcedStyle: self_class` (else `def_self`).
+    self_class: bool
 }
 
-pub fn ClassMethodsDefinitions.name(self_: ClassMethodsDefinitions) -> str from {} { COP_NAME }
-
-pub fn ClassMethodsDefinitions.configure(self_: ClassMethodsDefinitions, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `ConfigurableEnforcedStyle#style`: raises unless the style is one
-    // of `SupportedStyles`; leave anything unusual to the bridge.
-    let name = (match rs.opt.ok_or((match cop_config.get("EnforcedStyle") { .Some(x1_) => x1_.as_str(), .None => Option<view str>.None }), "unsupported EnforcedStyle") { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
-    let style = match name {
-        "def_self" => Style.DefSelf
-        "self_class" => Style.SelfClass
-        _ => return .Err("unsupported EnforcedStyle")
-    }
-    let supported = ((match cop_config.get("SupportedStyles") { .Some(x2_) => Option<Vec<rn.config.value.Value>>.Some(x2_.to_array()), .None => Option<Vec<rn.config.value.Value>>.None }) ?? [])
-    if !supported.any({ v => v.as_str() == Option.Some(name) }) { return .Err("EnforcedStyle not in SupportedStyles") }
-    .Ok(rn.cops.ConfiguredCop.StyleClassMethodsDefinitions(Box.new(Configured { style })))
-}
-
-pub fn ClassMethodsDefinitions.native_autocorrect(self_: ClassMethodsDefinitions) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
-    let (ck, ck_cx) = (Checker { style: self_.style, comments: Option<Vec<(u64, u64)>>.None, ignored_depth: 0, out: [] }, CheckerCx { file, src: file.source, nodes: file.nodes() })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
     let nodes = file.nodes()
-    // Subtree ends of the enclosing `ignore_node`d `sclass`es.
-    let ignored: Vec<u32> = []
-    for id in nodes.ids_of_any([prism.Kind.SingletonClassNode, prism.Kind.DefNode]) {
-        while (match rs.seq.last(ignored) { .Some(end) => id >= end, .None => false }) { let _ = ignored.try_pop() }
-        ck.ignored_depth = ignored.len()
+    let offenses: Vec<rn.offense.Offense> = []
+    if cop.self_class {
+        for id in nodes.ids_of(.DefNode) {
+            let node = nodes.node(id)
+            if node.as_def_node() is .Some(def) && def.receiver() is .Some(receiver) && is_self(receiver) {
+                offenses.push(rn.offense.Offense.new(COP_NAME, MSG_DEFS.clone(), node.location().start(), node.location().end()))
+            }
+        }
+        return move offenses
+    }
+    // The end of the last `sclass` that was corrected and `ignore_node`d, which
+    // keeps those inside it from being corrected.
+    let ignored_until: u32 = 0
+    for id in nodes.ids_of(.SingletonClassNode) {
         let node = nodes.node(id)
-        if node.as_singleton_class_node() is .Some(sclass) {
-            if ck.on_sclass(ck_cx, sclass) { ignored.push(nodes.subtree(id).end) }
-        } else if node.as_def_node() is .Some(def) { ck.on_defs(ck_cx, def) }
+        let .Some(methods) = public_methods(node, file.source) else { continue }
+        let (begin, end) = (node.location().start(), node.location().end())
+        let offense = rn.offense.Offense.new(COP_NAME, MSG_SCLASS.clone(), begin, end)
+        // `add_offense` runs the block only on enabled lines.
+        if id >= ignored_until && file.enabled_lines(COP_NAME, begin, end) {
+            offense = offense.corrected_with(methods.correct(begin, end, file))
+            ignored_until = nodes.end(id)
+        }
+        offenses.push(move offense)
     }
-    ck.out
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
+/// `node.receiver.self_type?`; Parser drops the parentheses of `def (self).x`.
+priv fn is_self(receiver: prism.Node) -> bool {
+    if receiver.kind() == .SelfNode { return true }
+    let .Some(parentheses) = receiver.as_parentheses_node() else { return false }
+    let .Some(body) = parentheses.body() else { return false }
+    let .Some(statements) = body.as_statements_node() else { return body.kind() == .SelfNode }
+    statements.body().len() == 1 && statements.body().at(0).kind() == .SelfNode
+}
+
+/// The methods of a `class << self`.
+struct Methods {
+    defs: Vec<Method>
+    /// `sclass_only_has_methods?`
+    exclusive: bool
+}
+
 @derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
-    src: view rn.source.SourceFile
-    nodes: rn.cops.nodes.NodeIndex
+struct Method {
+    def: prism.DefNode
+    /// Where the node before it ends: the `begin` child or `self`.
+    previous_end: u64
 }
 
-pub fn CheckerCx.def_node(self_: CheckerCx, index: u32) -> prism.DefNode { rs.opt.unwrap(self_.nodes.node(index).as_def_node()) }
-
-pub struct Checker {
-    style: Style
-    comments: Option<Vec<(u64, u64)>>
-    /// How many enclosing `sclass`es were `ignore_node`d.
-    ignored_depth: u64
-    out: Vec<rn.offense.Offense>
-}
-
-/// One def of `def_nodes`, with the node the associator visits before it.
-@derive(Copy)
-pub struct SDef {
-    /// Index of the `DefNode`.
-    def: u32
-    /// End of the previous `begin` child, or of the `sclass` identifier.
-    prev_end: u64
-}
-
-pub fn Checker.on_defs(mut self_: Checker, self__cx: CheckerCx, node: prism.DefNode) {
-    if self_.style == Style.DefSelf { return }
-    let .Some(recv) = node.receiver() else { return }
-    if !is_self_receiver(recv) { return }
-    let loc = node.location()
-    self_.out.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG_DEFS.clone(), begin: loc.start(), end: loc.end(), ..rn.offense.Offense.default() })
-}
-
-/// `on_sclass`; whether the node was `ignore_node`d.
-pub fn Checker.on_sclass(mut self_: Checker, self__cx: CheckerCx, node: prism.SingletonClassNode) -> bool needs { rx.Cache } {
-    if self_.style != Style.DefSelf { return false }
-    let ident = node.expression()
-    if ident.as_self_node().is_none() { return false }
-    let ident_end = ident.location().end()
-    let .Some((defs, only_methods)) = def_nodes(node, ident_end) else { return false }
-    // `all_methods_public?`: `def_nodes` is not empty and every one is
-    // public.
-    if defs.is_empty() || !defs.all({ d => d.public }) { return false }
-    if !defs.all({ d => self_.on_own_lines(self__cx, self__cx.def_node(d.sdef.def)) }) { return false }
-    let loc = node.location()
-    let (begin, end) = (loc.start(), loc.end())
-    let offense = rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG_SCLASS.clone(), begin, end, ..rn.offense.Offense.default() }
-    // `add_offense` runs the block only on enabled lines.
-    let ignored: bool = false
-    if self__cx.file.enabled_lines(COP_NAME, begin, end) && self_.ignored_depth == 0 {
-        let corrector = self_.autocorrect_sclass(self__cx, begin, end, defs, only_methods)
-        offense.correctable = true
-        offense.corrector = Option.Some(move corrector)
-        ignored = true
-    }
-    self_.out.push(move offense)
-    ignored
-}
-
-/// `on_own_lines?(def_node.source_range)`.
-pub fn Checker.on_own_lines(self_: Checker, self__cx: CheckerCx, def: prism.DefNode) -> bool {
-    let raw = self__cx.src.raw
-    let loc = def.location()
-    let (b, e) = (loc.start(), loc.end())
-    // `no_code_before?`: `/\A[\s;]*\z/` on the line before the def.
-    let start = rn.cops.util.line_start_of(self__cx.src, b)
-    for c in raw[start..b] {
-        if !(rn.cops.util.is_space(c) || c == ';') { return false }
-    }
-    // `no_code_after?`: the rest of the last line, stripped, without
-    // leading `;+\s*`, is empty or a comment.
-    let line_end = rn.cops.util.line_end_of(raw, e)
-    let text = self__cx.src.text(e, std.num.max(line_end, e))
-    let trailing = ruby_strip(text)
-    let trailing = if trailing.starts_with(";") {
-        rs.text.trim_start_matches_by(rs.text.trim_start_matches(trailing, ";"), { x11_ => is_space_char(x11_) })
-    } else { trailing }
-    trailing.is_empty() || trailing.starts_with("#")
-}
-
-pub fn Checker.autocorrect_sclass(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, defs: [VDef], only_methods: bool) -> rn.corrector.Corrector needs { rx.Cache } {
-    let corrector = rn.corrector.Corrector.new(self__cx.src.raw.len())
-    let rewritten: Vec<Vec<u8>> = []
-    let sclass_col = rn.cops.util.column(self__cx.src, begin).to_i64()
-    for d in defs {
-        if !d.public { continue }
-        let (rb, re, source) = self_.extract_def_from_sclass(self__cx, d.sdef, sclass_col)
-        let _ = corrector.remove(rb, re)
-        rewritten.push(move source)
-    }
-    if only_methods {
-        let _ = corrector.remove(begin, end)
-        if rewritten.len() > 0 { rewritten[0] = ruby_strip_bytes(rewritten[0]).to_vec() }
-    } else { let _ = corrector.insert_after(begin, end, b"\n".to_vec()) }
-    let joined: Vec<u8> = []
-    for i in 0..rewritten.len() {
-        if i > 0 { joined.push('\n') }
-        rs.bytes.extend(mut joined, rewritten[i])
-    }
-    let _ = corrector.insert_after(begin, end, joined)
-    corrector
-}
-
-/// `extract_def_from_sclass`: the removal range and the rewritten text.
-pub fn Checker.extract_def_from_sclass(mut self_: Checker, self__cx: CheckerCx, d: SDef, sclass_col: i64) -> (u64, u64, Vec<u8>) needs { rx.Cache } {
-    let def = self__cx.def_node(d.def)
-    let loc = def.location()
-    let (db, de) = (loc.start(), loc.end())
-    let lines = self__cx.src.line_index()
-    let def_line = lines.line_of(db)
-    // `begin_pos_with_comment`.
-    let first_line = def_line
-    if self_.first_leading_comment(self__cx, d.prev_end, db) is .Some(c_line) && c_line < def_line { first_line = c_line }
-    let rb = self_.start_line_position(self__cx, first_line)
-    let re = rn.cops.util.line_end_of(self__cx.src.raw, de)
-    // `prefix_def_with_self`, on the buffer's bytes (`Range#source`).
-    let kw = def.def_keyword_loc().start()
-    let name_loc = def.name_loc()
-    let (name_begin, name_end) = (name_loc.start(), name_loc.end())
-    let source: Vec<u8> = Vec.new()
-    self__cx.src.buffer_bytes(rb, kw, mut source)
-    rs.bytes.extend(mut source, b"def self.")
-    self__cx.src.buffer_bytes(name_begin, name_end, mut source)
-    self__cx.src.buffer_bytes(name_end, re, mut source)
-    // `gsub(/^ {n}/, '')`.
-    let diff = rn.cops.util.column(self__cx.src, db).to_i64() - sclass_col
-    let source = remove_indentation(source, diff)
-    (rb, re, chomp(source).to_vec())
-}
-
-/// `start_line_position`: the buffer offset before the line's start (the
-/// newline ending the previous line; the CR of a CRLF in `raw`).
-pub fn Checker.start_line_position(self_: Checker, self__cx: CheckerCx, line0: u64) -> u64 {
-    let raw = self__cx.src.raw
-    let start = self__cx.src.line_index().line_start(line0)
-    let p = rs.num.saturating_sub(start, 1)
-    if p > 0 && raw[p] == '\n' && raw[p - 1] == '\r' { p -= 1 }
-    p
-}
-
-/// The first comment the associator gives the def at `def_start` as a
-/// leading comment, after the node ending at `prev_end` was visited.
-/// Its 0-based line.
-pub fn Checker.first_leading_comment(mut self_: Checker, self__cx: CheckerCx, prev_end: u64, def_start: u64) -> Option<u64> needs { rx.Cache } {
-    let lines = self__cx.src.line_index()
-    let prev_last = lines.line_of(prev_end)
-    if self_.comments.is_none() { self_.comments = .Some(({
-        associable_comments(self__cx.src, rn.directives.comments.comments(self__cx.file.parse))
-    })) }
-    let (c_end, c_line) = (match ({
-        let o14_: Option<(u64, u64)> = .None
-        for x13_ in rs.opt.lend(self_.comments) {
-            let (c_end, c_line) = x13_
-            if (c_end > prev_end && c_line != prev_last) {
-                o14_ = .Some(x13_)
-                break
-            }
+/// The methods, when there are some, `all_methods_public?`, and each of them is
+/// `on_own_lines?`.
+priv fn public_methods(node: prism.Node, source: rn.source.SourceFile) -> Option<Methods> {
+    let sclass = node.as_singleton_class_node()?
+    if sclass.expression().kind() != .SelfNode { return .None }
+    let previous_end = sclass.expression().location().end()
+    let body = sclass.body()?
+    let children = rn.shapes.parser_begin_children(body) ?? body.as_statements_node()?.body().iter()
+    let defs: Vec<Method> = []
+    for i in 0..children.len() {
+        if children[i].as_def_node() is .Some(def) && def.receiver().is_none() {
+            if !is_public(def.name().as_slice(), children, i) || !is_on_own_lines(def, source) { return .None }
+            defs.push(Method { def, previous_end })
         }
-        o14_
-    }) { .Some(t12_) => t12_, .None => return .None })
-    (if (c_end <= def_start) { Option.Some(c_line) } else { Option<u64>.None })
-}
-
-/// A def of `def_nodes` with its visibility.
-pub struct VDef {
-    sdef: SDef
-    public: bool
-}
-
-/// `def_nodes(sclass_node)` with `node_visibility == :public` for each, and
-/// `sclass_only_has_methods?`. `None` when there are no defs.
-pub fn def_nodes(node: prism.SingletonClassNode, ident_end: u64) -> Option<(Vec<VDef>, bool)> {
-    let body = (match node.body() { .Some(t15_) => t15_, .None => return .None })
-    (match body.as_statements_node() { .Some(t16_) => t16_, .None => return .None })
-    if rn.shapes.parser_begin_children(body) is .Some(children) {
-        let out: Vec<VDef> = []
-        let prev_end = ident_end
-        let i17_: u64 = 0
-        for x18_ in children {
-            let (i, child) = (i17_, x18_)
-            i17_ += 1
-            if child.as_def_node() is .Some(def) && def.receiver().is_none() {
-                let public = visibility_public(def, children[..i], children[i + 1..])
-                out.push(VDef { sdef: SDef { def: def.as_node().index(), prev_end }, public })
-            }
-            prev_end = child.location().end()
-        }
-        let only = true
-        for i in 0..children.len() {
-            if !(match children[i].as_def_node() { .Some(d) => d.receiver().is_none(), .None => false }) {
-                only = false
-                break
-            }
-        }
-        return .Some((out, only))
+        previous_end = children[i].location().end()
     }
-    let stmt = (match (match body.as_statements_node() { .Some(t22_) => t22_, .None => return .None }).body().first() { .Some(t21_) => t21_, .None => return .None })
-    let def = (match stmt.as_def_node() { .Some(t23_) => t23_, .None => return .None })
-    if def.receiver().is_some() { return .None }
-    .Some(([(VDef { sdef: SDef { def: def.as_node().index(), prev_end: ident_end }, public: true })], true))
+    if defs.is_empty() { return .None }
+    let exclusive = defs.len() == children.len()
+    .Some(Methods { defs: move defs, exclusive })
 }
 
-pub const VISIBILITY_SCOPES: [[u8]; 3] = [b"private", b"protected", b"public"]
-
-/// `node_visibility(def) == :public` for a def among `begin` children.
-pub fn visibility_public(def: prism.DefNode, left: [prism.Node], right: [prism.Node]) -> bool {
-    let name = def.name()
-    let name = name.as_slice()
-    // `node_visibility_from_visibility_inline_on_method_name`.
-    for i in 0..right.len() {
-        let sib = right[right.len() - 1 - i]
-        if visibility_send(sib) is .Some(call) {
-            let names_it = false
-            if call.arguments() is .Some(args) {
-                for a in args.arguments().iter() {
-                    if (match a.as_symbol_node() { .Some(s) => s.unescaped() == name, .None => false }) {
-                        names_it = true
-                        break
-                    }
-                }
-            }
-            if names_it { return call.name().as_slice() == b"public" }
-        }
+/// `node_visibility(node) == :public` for the method that is the child at
+/// `index`.
+priv fn is_public(name: [u8], children: [prism.Node], index: u64) -> bool {
+    // `node_visibility_from_visibility_inline_on_method_name`
+    let i = children.len() - 1
+    while i > index {
+        if visibility_modifier(children[i]) is .Some(call) && names_method(call, name) { return call.name().as_slice() == b"public" }
+        i -= 1
     }
-    // `node_visibility_from_visibility_block`.
-    for i in 0..left.len() {
-        let sib = left[left.len() - 1 - i]
-        if visibility_send(sib) is .Some(call) && !rn.shapes.has_parser_args(call) { return call.name().as_slice() == b"public" }
+    // `node_visibility_from_visibility_block`
+    while i > 0 {
+        i -= 1
+        if visibility_modifier(children[i]) is .Some(call) && !rn.shapes.has_parser_args(call) { return call.name().as_slice() == b"public" }
     }
     true
 }
 
-/// `(send nil? VISIBILITY_SCOPES ...)`: a receiver-less call of one of the
-/// visibility methods, without a literal block.
-pub fn visibility_send(node: prism.Node) -> Option<prism.CallNode> {
-    let call = (match node.as_call_node() { .Some(t30_) => t30_, .None => return .None })
-    if call.receiver().is_some() || rn.shapes.literal_block(call).is_some() || !rs.seq.contains(VISIBILITY_SCOPES, call.name().as_slice()) { return .None }
-    .Some(call)
+/// `(send nil? VISIBILITY_SCOPES ...)`.
+priv fn visibility_modifier(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.receiver().is_some() || rn.shapes.literal_block(call).is_some() { return .None }
+    let name = call.name().as_slice()
+    if name == b"private" || name == b"protected" || name == b"public" { .Some(call) } else { .None }
 }
 
-/// `node.receiver.self_type?` on a `defs`; Parser drops the parentheses of
-/// `def (self).x`.
-pub fn is_self_receiver(recv: prism.Node) -> bool {
-    if recv.as_self_node().is_some() { return true }
-    let .Some(paren) = recv.as_parentheses_node() else { return false }
-    let .Some(body) = paren.body() else { return false }
-    match body.as_statements_node() {
-        .Some(stmts) => {
-            let stmts = stmts.body()
-            stmts.len() == 1 && (match stmts.first() { .Some(s) => s.as_self_node().is_some(), .None => false })
-        }
-        .None => body.as_self_node().is_some()
+priv fn names_method(call: prism.CallNode, name: [u8]) -> bool {
+    let .Some(arguments) = call.arguments() else { return false }
+    for argument in arguments.arguments().iter() {
+        if argument.as_symbol_node() is .Some(symbol) && symbol.unescaped() == name { return true }
     }
+    false
 }
 
-/// The comments after `advance_through_directives`, as `(end, line0)`.
-pub fn associable_comments(src: rn.source.SourceFile, comments: [rn.directives.comments.Comment]) -> Vec<(u64, u64)> needs { rx.Cache } {
+/// `on_own_lines?`: `/\A[\s;]*\z/` before the method, and nothing but
+/// semicolons and a comment after it.
+priv fn is_on_own_lines(def: prism.DefNode, source: rn.source.SourceFile) -> bool {
+    let (begin, end) = (def.location().start(), def.location().end())
+    let before = source.raw[rn.cops.util.line_start_of(source, begin)..begin]
+    if !std.slice.all(before, { byte => byte == ';' || rn.cops.util.is_space(byte) }) { return false }
+    let after = strip(source.raw[end..std.num.max(end, rn.cops.util.line_end_of(source.raw, end))])
+    let at: u64 = 0
+    while at < after.len() && after[at] == ';' { at += 1 }
+    while at < after.len() && rn.cops.util.is_space(after[at]) { at += 1 }
+    at == after.len() || after[at] == '#'
+}
+
+/// `String#strip`.
+priv fn strip(text: [u8]) -> [u8] {
+    let begin: u64 = 0
+    while begin < text.len() && rn.cops.util.is_space(text[begin]) { begin += 1 }
+    let end = text.len()
+    while end > begin && (text[end - 1] == '\0' || rn.cops.util.is_space(text[end - 1])) { end -= 1 }
+    text[begin..end]
+}
+
+/// `autocorrect_sclass`: moves the methods out of `begin..end`.
+priv fn Methods.correct(methods: Methods, begin: u64, end: u64, file: rn.cops.FileContext) -> rn.corrector.Corrector needs { rx.Cache } {
+    let source = file.source
+    let comments = associable_comments(source, rn.directives.comments.comments(file.parse))
+    let column = rn.cops.util.column(source, begin).to_i64()
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let moved: Vec<u8> = []
+    for i in 0..methods.defs.len() {
+        let (from, to) = methods.defs[i].whole_lines(source, comments)
+        let _ = corrector.remove(from, to)
+        let text = methods.defs[i].with_self(source, from, to, column)
+        if i > 0 { moved.push('\n') }
+        moved.push_bytes(if i == 0 && methods.exclusive { strip(text) } else { text[..] })
+    }
+    if methods.exclusive {
+        let _ = corrector.remove(begin, end)
+    } else {
+        let _ = corrector.insert_after(begin, end, "\n")
+    }
+    let _ = corrector.insert_after(begin, end, moved)
+    move corrector
+}
+
+/// `extract_def_from_sclass`'s range: from the newline before the method's
+/// leading comments to the end of its last line.
+priv fn Method.whole_lines(method: Method, source: rn.source.SourceFile, comments: [AssociableComment]) -> (u64, u64) {
+    let lines = source.line_index()
+    let range = method.def.location()
+    let first_line = lines.line_of(range.start())
+    if method.leading_comment_line(source, comments) is .Some(line) { first_line = std.num.min(first_line, line) }
+    // `start_line_position`: a CRLF is one character.
+    let start = lines.line_start(first_line)
+    if start > 0 { start -= 1 }
+    if start > 0 && source.raw[start] == '\n' && source.raw[start - 1] == '\r' { start -= 1 }
+    (start, rn.cops.util.line_end_of(source.raw, range.end()))
+}
+
+/// The line of the first comment the associator gives the method as a leading
+/// one, once it has visited the node before it.
+priv fn Method.leading_comment_line(method: Method, source: rn.source.SourceFile, comments: [AssociableComment]) -> Option<u64> {
+    let previous_line = source.line_index().line_of(method.previous_end)
+    for comment in comments {
+        if comment.end <= method.previous_end || comment.line == previous_line { continue }
+        return if comment.end <= method.def.location().start() { .Some(comment.line) } else { .None }
+    }
+    .None
+}
+
+/// `prefix_def_with_self`, indented as the `sclass` at `column` is.
+priv fn Method.with_self(method: Method, source: rn.source.SourceFile, from: u64, to: u64, column: i64) -> Vec<u8> {
+    let text: Vec<u8> = []
+    source.buffer_bytes(from, method.def.def_keyword_loc().start(), mut text)
+    text.push_bytes(b"def self.")
+    source.buffer_bytes(method.def.name_loc().start(), to, mut text)
+    let unindented = remove_indentation(text, rn.cops.util.column(source, method.def.location().start()).to_i64() - column)
+    // `chomp`
+    if std.bytes.ends_with(unindented, b"\n") { let _ = unindented.try_pop() }
+    if std.bytes.ends_with(unindented, b"\r") { let _ = unindented.try_pop() }
+    move unindented
+}
+
+/// `gsub(/^ {n}/, '')`. A negative `n` is no interval in Onigmo, so the pattern
+/// is the literal text ` {n}`.
+priv fn remove_indentation(text: [u8], n: i64) -> Vec<u8> {
+    if n == 0 { return text.to_vec() }
+    let indentation: Vec<u8> = if n > 0 { Vec.filled(n.to_u64(), ' ') } else { std.bytes.of_str(" {${n}}") }
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at..].starts_with(indentation) { at += indentation.len() }
+        let next = std.num.min(std.bytes.find_byte(text, at, text.len(), '\n') + 1, text.len())
+        out.push_bytes(text[at..next])
+        at = next
+    }
+    move out
+}
+
+@derive(Copy)
+struct AssociableComment {
+    end: u64
+    line: u64
+}
+
+const MAGIC_COMMENT: str = "^#\\s*(-\\*-|)\\s*(frozen_string_literal|warn_indent|warn_past_scope):.*\\1$$"
+
+/// `Buffer::ENCODING_RE`, an extended regexp.
+const ENCODING_COMMENT: str = "[\\s#](en)?coding\\s*[:=]\\s*((utf8-mac)|([A-Za-z0-9_-]+?)(-unix|-dos|-mac)|([A-Za-z0-9_-]+))"
+
+/// The comments after `advance_through_directives`, which skips a shebang, a
+/// magic comment and an encoding comment.
+priv fn associable_comments(source: rn.source.SourceFile, comments: [rn.directives.comments.Comment]) -> Vec<AssociableComment> needs { rx.Cache } {
     let skip: u64 = 0
-    if (match associable_comments_text(comments, src, skip) { .Some(t) => t.starts_with("#!"), .None => false }) { skip += 1 }
-    if (match associable_comments_text(comments, src, skip) { .Some(t) => associable_comments_matches(MAGIC(), t), .None => false }) { skip += 1 }
-    if (match associable_comments_text(comments, src, skip) { .Some(t) => associable_comments_matches(ENCODING(), t), .None => false }) { skip += 1 }
-    let lines = src.line_index()
-    ({
-        let o32_: Vec<(u64, u64)> = []
-        for c in comments[std.num.min(skip, comments.len())..] {
-            let x31_ = (c.end, lines.line_of(c.begin))
-            o32_.push(x31_)
-        }
-        o32_
-    })
-}
-
-/// Ruby's `\s` (ASCII).
-pub fn is_space_char(c: u32) -> bool {
-    match c {
-        ' ' | '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' => true
-        _ => false
+    if skip < comments.len() && comments[skip].text(source.raw).starts_with(b"#!") { skip += 1 }
+    for pattern in [MAGIC_COMMENT, ENCODING_COMMENT] {
+        if skip < comments.len() && rx.compile(pattern, 0) is .Ok(regex) && regex.find(source.text(comments[skip].begin, comments[skip].end)).is_some() { skip += 1 }
     }
-}
-
-/// `String#strip`: leading whitespace, trailing whitespace and NULs.
-pub fn ruby_strip(s: str) -> view str {
-    rs.text.trim_end_matches_by(rs.text.trim_start_matches_by(s, { x33_ => is_space_char(x33_) }), { c => is_space_char(c) || c == '\0' })
-}
-
-/// `String#strip` on bytes.
-pub fn ruby_strip_bytes(s: [u8]) -> [u8] {
-    let start: u64 = 0
-    while start < s.len() && ruby_strip_bytes_is_space(s[start]) { start += 1 }
-    let s = s[start..]
-    let end = (match rs.seq.rposition(s, { c => !ruby_strip_bytes_is_space(c) && c != 0 }) { .Some(i) => i + 1, .None => 0 })
-    s[..end]
-}
-
-/// `String#chomp` without arguments.
-pub fn chomp(s: [u8]) -> [u8] {
-    if rs.bytes.strip_suffix(s, b"\r\n") is .Some(t) { t } else if rs.bytes.strip_suffix(s, b"\n") is .Some(t) { t } else if rs.bytes.strip_suffix(s, b"\r") is .Some(t) { t } else { s }
-}
-
-/// `gsub(/^ {n}/, '')`: drops `n` spaces at the start of every line. A
-/// negative `n` is no interval in Onigmo, so the pattern is the literal
-/// text ` {n}`; `n == 0` matches nothing.
-pub fn remove_indentation(s: [u8], n: i64) -> Vec<u8> {
-    if n == 0 { return s.to_vec() }
-    let pat = if n > 0 { rs.text.repeat(" ", n.to_u64()) } else { " {${n}}" }
-    let pat = rs.text.bytes(pat)
-    let out = Vec.with_capacity(s.len())
-    let rest = s
-    loop {
-        // At a line start.
-        if rs.bytes.strip_prefix(rest, pat) is .Some(r) { rest = r }
-        let newline = Option<u64>.None
-        for i in 0..rest.len() {
-            if rest[i] == '\n' {
-                newline = .Some(i)
-                break
-            }
-        }
-        match newline {
-            .Some(i) => {
-                rs.bytes.extend(mut out, rest[..=i])
-                rest = rest[i + 1..]
-            }
-            .None => {
-                rs.bytes.extend(mut out, rest)
-                break
-            }
-        }
-    }
-    out
-}
-
-pub fn MAGIC() -> Option<rx.Regex> needs { rx.Cache } { ({
-    rs.res.ok(rx.compile("^#\\s*(-\\*-|)\\s*(frozen_string_literal|warn_indent|warn_past_scope):.*\\1$$", 0))
-}) }
-
-pub fn ENCODING() -> Option<rx.Regex> needs { rx.Cache } { ({
-    rs.res.ok(rx.compile("[\\s#](en)?coding\\s*[:=]\\s*\n          (\n            # Special-case: there's a UTF8-MAC encoding.\n            (utf8-mac)\n          |\n            # Chew the suffix; it's there for emacs compat.\n            ([A-Za-z0-9_-]+?)(-unix|-dos|-mac)\n          |\n            ([A-Za-z0-9_-]+)\n          )\n        ", 2))
-}) }
-
-pub fn associable_comments_text(comments: [rn.directives.comments.Comment], src: rn.source.SourceFile, i: u64) -> Option<str> {
-    (match rs.seq.get(comments, i) { .Some(c) => Option.Some(src.text(c.begin, c.end).clone()), .None => Option<str>.None })
-}
-
-pub fn associable_comments_matches(re: Option<rx.Regex>, t: str) -> bool needs { rx.Cache } { (match re { .Some(r) => r.find(t).is_some(), .None => false }) }
-
-pub fn ruby_strip_bytes_is_space(c: u8) -> bool {
-    match (c) {
-        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
-        _ => false
-    }
+    [AssociableComment { end: c.end, line: source.line_index().line_of(c.begin) } for c in comments[skip..]]
 }

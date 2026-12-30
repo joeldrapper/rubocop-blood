@@ -2,99 +2,48 @@ namespace rn.cops.layout_space_inside_range_literal
 
 pub const COP_NAME: str = "Layout/SpaceInsideRangeLiteral"
 
-pub const MSG: str = "Space inside range literal."
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideRangeLiteral), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A: spec corpus (8 offenses), 5 repos (4), -c variant, edge cases (flip-flops, patterns, case/when, CRLF, BOM, multibyte, heredocs; 50)" }
 
-/// This cop's entry ([`Cop`]).
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideRangeLiteral), notes: "0 diffs incl. -a/-A: spec corpus (8 offenses), 5 repos (4), -c variant, edge cases (flip-flops, patterns, case/when, CRLF, BOM, multibyte, heredocs; 50)" }
+pub const AUTOCORRECTS: bool = true
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct SpaceInsideRangeLiteral {
+const MSG: str = "Space inside range literal."
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutSpaceInsideRangeLiteral(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Settings {
+pub struct Configured {}
 
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RangeNode) {
+        let .Some(range) = nodes.node(id).as_range_node() else { continue }
+        let edits = space_removals(range, file.source.raw)
+        if edits.is_empty() { continue }
+        let location = range.location()
+        offenses.push(rn.offense.Offense.new(COP_NAME, MSG.clone(), location.start(), location.end()).corrected_by(move edits))
+    }
+    move offenses
 }
 
-pub fn SpaceInsideRangeLiteral.name(self_: SpaceInsideRangeLiteral) -> str from {} { COP_NAME }
-
-pub fn SpaceInsideRangeLiteral.configure(self_: SpaceInsideRangeLiteral, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // No parameters; `Severity` and `AutoCorrect` are applied by the runner.
-    .Ok(rn.cops.ConfiguredCop.LayoutSpaceInsideRangeLiteralSettings(Box.new(Settings {})))
+/// Removes the space on either side of the operator. A line break straight
+/// after the operator is allowed, unless there is space before it too.
+priv fn space_removals(range: prism.RangeNode, source: [u8]) -> Vec<rn.offense.Edit> {
+    let edits: Vec<rn.offense.Edit> = []
+    let operator = range.operator_loc()
+    if range.left() is .Some(left) {
+        let begin = left.location().end()
+        if is_space(source[begin..operator.start()]) { edits.push(rn.offense.Edit.remove(begin, operator.start())) }
+    }
+    if range.right() is .Some(right) {
+        let end = right.location().start()
+        let space = source[operator.end()..end]
+        let is_line_break = space.starts_with(b"\n") || space.starts_with(b"\r\n")
+        if is_space(space) && !(is_line_break && edits.is_empty()) { edits.push(rn.offense.Edit.remove(operator.end(), end)) }
+    }
+    move edits
 }
 
-pub fn SpaceInsideRangeLiteral.native_autocorrect(self_: SpaceInsideRangeLiteral) -> bool { true }
-
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { src: file.source.raw })
-    for (_, node) in file.nodes().of(prism.Kind.RangeNode) { v.check(v_cx, rs.opt.unwrap(node.as_range_node())) }
-    v.offenses
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    src: [u8]
-}
-
-pub struct Checker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `check`. Every range node has its own location, so no offense range
-/// repeats.
-pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, node: prism.RangeNode) {
-    let operator = node.operator_loc()
-    let (op_begin, op_end) = (operator.start(), operator.end())
-    // space_before / space_after
-    let spaces: Vec<(u64, u64)> = ({
-        let o1_: Vec<(u64, u64)> = []
-        for x0_ in ({
-            let o2_: Vec<(u64, u64)> = []
-            for y4_ in [(match node.left() { .Some(left) => self_.whitespace_range(self__cx, left.location().end(), op_begin), .None => Option<(u64, u64)>.None }), (match node.right() { .Some(right) => self_.whitespace_range(self__cx, op_end, right.location().start()), .None => Option<(u64, u64)>.None })] {
-                if y4_ is .Some(x3_) { o2_.push(x3_) }
-            }
-            o2_
-        }) { o1_.push(x0_) }
-        o1_
-    })
-    if spaces.all({ space => self_.line_break_after_operator(self__cx, space, op_end) }) { return }
-    let loc = node.location()
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: loc.start(), end: loc.end(), correctable: true, edits: ({
-        let o8_: Vec<rn.offense.Edit> = []
-        for (begin, end) in spaces {
-            let x7_ = rn.offense.Edit { begin, end, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None }
-            o8_.push(x7_)
-        }
-        o8_
-    }), ..rn.offense.Offense.default() })
-}
-
-/// `line_break_after_operator?`: the space starts at the operator's end
-/// with a newline. Upstream's buffer has `\r\n` normalized to `\n`.
-pub fn Checker.line_break_after_operator(self_: Checker, self__cx: CheckerCx, a9_: (u64, u64), op_end: u64) -> bool {
-    let (begin, end) = a9_
-    let space = self__cx.src[begin..end]
-    begin == op_end && (space.starts_with(b"\n") || space.starts_with(b"\r\n"))
-}
-
-/// `whitespace_range`: the range, if it is non-empty and all Ruby `\s`
-/// (ASCII space, `\t`, `\n`, `\v`, `\f`, `\r`).
-pub fn Checker.whitespace_range(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Option<(u64, u64)> {
-    (if (end > begin && ({
-        let o11_ = true
-        for x10_ in self__cx.src[begin..end] {
-            let b = x10_
-            if !(match b {
-                ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
-                _ => false
-            }) {
-                o11_ = false
-                break
-            }
-        }
-        o11_
-    })) { Option.Some((begin, end)) } else { Option<(u64, u64)>.None })
-}
+priv fn is_space(text: [u8]) -> bool { !text.is_empty() && text.all({ byte => rn.cops.util.is_space(byte) }) }

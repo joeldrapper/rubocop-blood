@@ -1,0 +1,198 @@
+/// The Parser nodes around a hash, for the shorthand part of `HashShorthandSyntax`,
+/// which asks how a method call is used before it corrects its arguments.
+namespace rn.cops.style_hash_syntax.parser_tree
+
+/// A Parser node. A call with a literal block is two, a `send` inside a `block`, and
+/// so is `a[i] += b`, a `send` inside an `op_asgn`: `inner` is that `send`.
+@derive(Copy)
+pub struct Position {
+    id: u32
+    inner: bool
+}
+
+@derive(Copy)
+pub struct Parent {
+    at: Position
+    /// Whether the child has a right sibling.
+    followed: bool
+}
+
+/// What a Parser node is, as far as the cop asks.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// `send` or `csend`
+    Call
+    /// `super` or `yield`, with arguments
+    KeywordCall
+    /// `if`, `while` or `until`
+    Conditional
+    Assignment
+    Other
+}
+
+pub fn Position.kind(at: Position, nodes: rn.cops.nodes.NodeIndex) -> Kind {
+    let node = nodes.node(at.id)
+    match node.kind() {
+        .CallNode => if at.inner || !has_literal_block(node) { .Call } else { .Other }
+        .SuperNode => if at.inner || !has_literal_block(node) { .KeywordCall } else { .Other }
+        .YieldNode => .KeywordCall
+        .IfNode | .UnlessNode => .Conditional
+        // `begin .. end while a` is a `while_post`.
+        .WhileNode => if node.as_while_node() is .Some(loop_) && loop_.is_begin_modifier() { .Other } else { .Conditional }
+        .UntilNode => if node.as_until_node() is .Some(loop_) && loop_.is_begin_modifier() { .Other } else { .Conditional }
+        kind => if at.inner { .Call } else if rn.cops.util.assignment.is_assignment(kind) { .Assignment } else { .Other }
+    }
+}
+
+priv fn has_literal_block(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return rn.shapes.literal_block(call).is_some() }
+    node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode
+}
+
+/// Whether the node's `loc.end` is `)`.
+pub fn Position.is_parenthesized(at: Position, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    let node = nodes.node(at.id)
+    if !at.inner && has_literal_block(node) { return false }
+    let closing = if node.as_call_node() is .Some(call) { call.closing_loc() } else if node.as_super_node() is .Some(call) {
+        call.rparen_loc()
+    } else if node.as_yield_node() is .Some(call) { call.rparen_loc() } else if node.as_defined_node() is .Some(call) { call.rparen_loc() } else { return node.kind() == .ParenthesesNode }
+    closing is .Some(closing) && closing.as_slice() == b")"
+}
+
+/// `modifier_form?`
+pub fn Position.is_modifier(at: Position, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    let node = nodes.node(at.id)
+    if node.as_if_node() is .Some(conditional) {
+        return conditional.end_keyword_loc().is_none() && conditional.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"if"
+    }
+    if node.as_unless_node() is .Some(conditional) { return conditional.end_keyword_loc().is_none() }
+    if node.as_while_node() is .Some(loop_) { return loop_.end_keyword_loc().is_none() }
+    node.as_until_node() is .Some(loop_) && loop_.end_keyword_loc().is_none()
+}
+
+/// The Parser parent of a node.
+pub fn Position.parent(at: Position, nodes: rn.cops.nodes.NodeIndex) -> Option<Parent> {
+    if at.inner { return .Some(outer(at.id, true)) }
+    let child = at.id
+    let id = nodes.parent(child)?
+    let node = nodes.node(id)
+    match node.kind() {
+        .ProgramNode => .None
+        .StatementsNode => {
+            let body = node.as_statements_node()?.body()
+            let owner = nodes.parent(id)?
+            if is_begin(nodes.node(owner)) { return .Some(outer(owner, precedes_last(child, body))) }
+            // Several statements are a `begin` of their own.
+            if body.len() > 1 { return .Some(outer(id, precedes_last(child, body))) }
+            outer(id, false).at.parent(nodes)
+        }
+        .ArgumentsNode => {
+            let owner = nodes.parent(id)?
+            let followed = precedes_last(child, node.as_arguments_node()?.arguments())
+            if rn.cops.util.assignment.updates_call(nodes.kind(owner)) { return .Some(Parent { at: Position { id: owner, inner: true }, followed: true }) }
+            let inner = has_literal_block(nodes.node(owner))
+            .Some(Parent { at: Position { id: owner, inner }, followed: followed || passes_block(nodes.node(owner)) })
+        }
+        .CallNode => {
+            let block = node.as_call_node()?.block()
+            // A literal block stands for the call that has it.
+            if is_node(block, child) { return if nodes.kind(child) == .BlockNode { outer(id, false).at.parent(nodes) } else { .Some(outer(id, false)) } }
+            .Some(Parent { at: Position { id, inner: has_literal_block(node) }, followed: true })
+        }
+        .SuperNode => if nodes.kind(child) == .BlockNode { outer(id, false).at.parent(nodes) } else { .Some(outer(id, false)) }
+        // An `else` part is a child of what has it.
+        .ForwardingSuperNode | .ElseNode => outer(id, false).at.parent(nodes)
+        kind => {
+            if rn.cops.util.assignment.updates_call(kind) && !is_node(rn.cops.util.assignment.assigned_value(node), child) { return .Some(Parent { at: Position { id, inner: true }, followed: true }) }
+            .Some(outer(id, is_followed(nodes, node, child)?))
+        }
+    }
+}
+
+priv fn outer(id: u32, followed: bool) -> Parent { Parent { at: Position { id, inner: false }, followed } }
+
+/// Whether Parser makes one `begin` or `kwbegin` of a node and its statements.
+priv fn is_begin(node: prism.Node) -> bool {
+    match node.kind() {
+        .ParenthesesNode | .EmbeddedStatementsNode => true
+        _ => node.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_some() && block.rescue_clause().is_none() && block.ensure_clause().is_none()
+    }
+}
+
+/// Whether the call has a `&block`, which is Parser's last argument.
+priv fn passes_block(node: prism.Node) -> bool {
+    let block = if node.as_call_node() is .Some(call) { call.block() } else if node.as_super_node() is .Some(call) { call.block() } else { return false }
+    block is .Some(block) && block.kind() == .BlockArgumentNode
+}
+
+/// Whether a child of `node` that is also its child in Parser has a right sibling. A
+/// child not known to is taken to be the last.
+priv fn is_followed(nodes: rn.cops.nodes.NodeIndex, node: prism.Node, child: u32) -> Option<bool> {
+    let is_first = child == node.index() + 1
+    let is_statements = nodes.kind(child) == .StatementsNode
+    let followed = match node.kind() {
+        .BlockNode => is_node(node.as_block_node()?.parameters(), child)
+        .LambdaNode => is_node(node.as_lambda_node()?.parameters(), child)
+        .DefNode => !is_node(node.as_def_node()?.body(), child)
+        .ClassNode => node.as_class_node()?.body().is_some() && !is_node(node.as_class_node()?.body(), child)
+        .IfNode => {
+            let conditional = node.as_if_node()?
+            if is_first { conditional.statements().is_some() } else { is_statements && has_else_part(conditional.subsequent()) }
+        }
+        .UnlessNode => {
+            // `(if condition else_part then_part)`
+            let conditional = node.as_unless_node()?
+            if is_first { has_statements(conditional.else_clause()) } else { !is_statements && conditional.statements().is_some() }
+        }
+        .WhileNode => is_first && node.as_while_node()?.statements().is_some()
+        .UntilNode => is_first && node.as_until_node()?.statements().is_some()
+        .ForNode => {
+            let loop_ = node.as_for_node()?
+            if loop_.collection().index() == child { loop_.statements().is_some() } else { !is_statements }
+        }
+        .CaseNode => {
+            let case = node.as_case_node()?
+            is_node(case.predicate(), child) || (nodes.kind(child) == .WhenNode && (precedes_last(child, case.conditions()) || has_statements(case.else_clause())))
+        }
+        .CaseMatchNode => {
+            let case = node.as_case_match_node()?
+            is_node(case.predicate(), child) || (nodes.kind(child) == .InNode && (precedes_last(child, case.conditions()) || has_statements(case.else_clause())))
+        }
+        .WhenNode => {
+            let branch = node.as_when_node()?
+            !is_statements && (precedes_last(child, branch.conditions()) || branch.statements().is_some())
+        }
+        .BeginNode => {
+            let block = node.as_begin_node()?
+            if is_statements {
+                block.rescue_clause().is_some() || (block.ensure_clause() is .Some(ensure) && ensure.statements().is_some())
+            } else {
+                nodes.kind(child) == .RescueNode && (block.rescue_clause()?.subsequent().is_some() || has_statements(block.else_clause()))
+            }
+        }
+        .RescueNode => !is_statements
+        .RescueModifierNode | .AndNode | .OrNode | .AssocNode => is_first
+        .RangeNode => is_node(node.as_range_node()?.left(), child) && node.as_range_node()?.right().is_some()
+        .ArrayNode => precedes_last(child, node.as_array_node()?.elements())
+        .HashNode => precedes_last(child, node.as_hash_node()?.elements())
+        .KeywordHashNode => precedes_last(child, node.as_keyword_hash_node()?.elements())
+        .MultiWriteNode => node.as_multi_write_node()?.value().index() != child
+        .MatchPredicateNode | .MatchRequiredNode => true
+        _ => false
+    }
+    .Some(followed)
+}
+
+priv fn is_node(node: Option<prism.Node>, id: u32) -> bool { node is .Some(node) && node.index() == id }
+
+/// Whether an element of `list` is not its last.
+priv fn precedes_last(id: u32, list: prism.NodeList) -> bool { list.last() is .Some(last) && id < last.index() }
+
+/// Whether there is an `elsif` or an `else` with something in it. Parser drops an
+/// empty one.
+priv fn has_else_part(next: Option<prism.Node>) -> bool {
+    let .Some(next) = next else { return false }
+    if next.as_else_node() is .Some(clause) { clause.statements().is_some() } else { true }
+}
+
+priv fn has_statements(clause: Option<prism.ElseNode>) -> bool { clause is .Some(clause) && clause.statements().is_some() }

@@ -2,289 +2,229 @@ namespace rn.cops.lint_cop_directive_syntax
 
 pub const COP_NAME: str = "Lint/CopDirectiveSyntax"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintCopDirectiveSyntax), notes: "0 diffs: spec corpus, corpus (own/default config), no options; autocorrect (-a/-A on rails/mastodon/discourse, -A on the rubocop spec corpus); edge cases (odd spacing, missing modes/names, push/pop/next args, multiple directives, near-miss keywords, unknown/misqualified names, EOL -next, CRLF/lone CR, NUL/control bytes, non-ASCII). An ambiguous cop name (upstream raises) ends the investigation silently" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintCopDirectiveSyntax), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, corpus (own/default config), no options; autocorrect (-a/-A on rails/mastodon/discourse, -A on the rubocop spec corpus); edge cases (odd spacing, missing modes/names, push/pop/next args, multiple directives, near-miss keywords, unknown/misqualified names, EOL -next, CRLF/lone CR, NUL/control bytes, non-ASCII). An ambiguous cop name (upstream raises) ends the investigation silently" }
 
-pub const COMMON_MSG: str = "Malformed directive comment detected."
+pub const AUTOCORRECTS: bool = true
 
-pub const MISSING_MODE_NAME_MSG: str = "The mode name is missing."
+const COMMON_MSG: str = "Malformed directive comment detected."
+const MISSING_MODE_NAME_MSG: str = "The mode name is missing."
+const INVALID_MODE_NAME_MSG: str = "The mode name must be one of `enable`, `disable`, `disable-next`, `enable-next`, `todo`, `todo-next`, `next`, `push`, or `pop`."
+const MISSING_COP_NAME_MSG: str = "The cop name is missing."
+const MULTIPLE_DIRECTIVES_MSG: str = "Only the first directive on a line takes effect. List the cop names in a single directive instead."
+const MALFORMED_COP_NAMES_MSG: str = "Cop names must be separated by commas. Comment in the directive must start with `--`."
+const INVALID_SIGNED_ARGS_MSG: str = "`push` and `next` arguments must be `+`- or `-`-prefixed cop names, and `pop` takes no arguments."
+const NEXT_DIRECTIVE_AT_EOL_MSG: str = "A `-next` directive must be on its own line, above the statement it applies to."
 
-pub const INVALID_MODE_NAME_MSG: str = "The mode name must be one of `enable`, `disable`, `disable-next`, `enable-next`, `todo`, `todo-next`, `next`, `push`, or `pop`."
+const AVAILABLE_MODES: [[u8]; 9] = [b"disable", b"enable", b"todo", b"push", b"pop", b"disable-next", b"todo-next", b"enable-next", b"next"]
 
-pub const MISSING_COP_NAME_MSG: str = "The cop name is missing."
-
-pub const MULTIPLE_DIRECTIVES_MSG: str = "Only the first directive on a line takes effect. List the cop names in a single directive instead."
-
-pub const MALFORMED_COP_NAMES_MSG: str = "Cop names must be separated by commas. Comment in the directive must start with `--`."
-
-pub const INVALID_SIGNED_ARGS_MSG: str = "`push` and `next` arguments must be `+`- or `-`-prefixed cop names, and `pop` takes no arguments."
-
-pub const NEXT_DIRECTIVE_AT_EOL_MSG: str = "A `-next` directive must be on its own line, above the statement it applies to."
-
-pub const AVAILABLE_MODES: [[u8]; 9] = [b"disable", b"enable", b"todo", b"push", b"pop", b"disable-next", b"todo-next", b"enable-next", b"next"]
-
-/// `NEAR_MISS_KEYWORD_REGEXP`.
-pub fn NEAR_MISS_RE() -> rx.Regex needs { rx.Cache } { ({
-    rs.res.unwrap(rx.compile("\\A#+\\s*(?<keyword>[A-Za-z][\\w-]*)\\s*:\\s*(?:${rn.directives.directive.MODES})\\b", 0))
-}) }
-
-/// `DIRECTIVE_MARKER_REGEXP`, for `sub`.
-pub fn MARKER_RE() -> rx.Regex needs { rx.Cache } { rs.res.unwrap(rx.compile("#\\s*rubocop\\s*:\\s*", 0)) }
-
-@derive(Copy)
-pub struct CopDirectiveSyntax {
-
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    // The end of `NEAR_MISS_KEYWORD_REGEXP`, after the keyword.
+    match move rx.compile("\\A\\s*:\\s*(?:${rn.directives.directive.MODES})\\b", 0) {
+        .Ok(mode) => .Ok(.LintCopDirectiveSyntax(Box.new(Configured { registry: rn.directives.registry.CopIndex.new(config.registry_names()), mode: move mode })))
+        .Err(why) => .Err("${why}")
+    }
 }
 
-pub struct Cfg {
-    index: rn.directives.registry.CopIndex
+pub struct Configured {
+    registry: rn.directives.registry.CopIndex
+    /// A colon and a mode.
+    mode: rx.Regex
 }
 
-pub fn CopDirectiveSyntax.name(self_: CopDirectiveSyntax) -> str from {} { COP_NAME }
-
-pub fn CopDirectiveSyntax.configure(self_: CopDirectiveSyntax, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintCopDirectiveSyntaxCfg(Box.new(Cfg { index: rn.directives.registry.CopIndex.new(config.registry_names()) })))
-}
-
-pub fn CopDirectiveSyntax.native_autocorrect(self_: CopDirectiveSyntax) -> bool { true }
-
-/// An ambiguous cop name: upstream's `qualified_cop_name` raises.
-@derive(Copy)
-pub struct Raised {
-
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
-    let src = file.source.raw
-    let comments = rn.directives.comments.comments(file.parse)
-    let out: Vec<rn.offense.Offense> = []
-    let line: i64 = 1
-    let pos: u64 = 0
-    for c in comments {
-        let text = c.text(src)
-        for b in src[pos..c.begin] {
-            if b == '\n' { line += 1 }
-        }
-        pos = c.begin
-        let d = rn.directives.directive.DirectiveComment.new(Option.Some(c), text.to_vec(), line)
-        let found = if d.start_with_marker() {
-            // Only a `next` directive asks whether it has its line to itself;
-            // the comment configuration is built for the first one.
-            let comment_only = match file.comment_config {
-                .Some(cc) if d.disable_next() || d.enable_next() || d.next() => cc.comment_only_line0((d.line - 1).to_u64())
-                _ => true
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for comment in rn.directives.comments.comments(file.parse) {
+        let text = comment.text(file.source.raw)
+        let .Some(keyword) = keyword_of(text) else { continue }
+        if text[keyword.0..keyword.1] != b"rubocop" {
+            if is_similar(text[keyword.0..keyword.1]) && cop.mode.find(text[keyword.1..]).is_some() {
+                let message = "${COMMON_MSG} The directive keyword must be `rubocop`, not `${std.text.from_utf8_lossy(text[keyword.0..keyword.1])}`."
+                offenses.push(rn.shapes.offense(COP_NAME, .Warning, move message, comment.begin, comment.end, .None))
             }
-            match self_.check_directive(text, d, comment_only) {
-                .Ok(found) => found
-                .Err(_) => break
+            continue
+        }
+        let line0 = rn.cops.util.line0(file.source, comment.begin)
+        let directive = rn.directives.directive.DirectiveComment.new(.Some(comment), text.to_vec(), line0.to_i64() + 1)
+        if !directive.start_with_marker() { continue }
+        match move cop.check(text, directive, file, line0) {
+            .Fine => {}
+            .Offense(message) => offenses.push(rn.shapes.offense(COP_NAME, .Warning, move message, comment.begin, comment.end, .None))
+            .Mergeable(message, merged) => {
+                let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.replace(comment.begin, comment.end, move merged)]
+                offenses.push(rn.shapes.offense(COP_NAME, .Warning, move message, comment.begin, comment.end, .Some(move edits)))
             }
-        } else {
-            (match near_miss_keyword(text) { .Some(k) => Option.Some(({
-                let msg = "${COMMON_MSG} The directive keyword must be `rubocop`, not `${k}`."
-                (msg, Option<Vec<u8>>.None)
-            })), .None => Option<(str, Option<Vec<u8>>)>.None })
-        }
-        if found is .Some((message, edits)) {
-            out.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, c.begin, c.end, (match edits { .Some(replacement) => Option<Vec<rn.offense.Edit>>.Some(({
-                [(rn.offense.Edit { begin: c.begin, end: c.end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })]
-            })), .None => Option<Vec<rn.offense.Edit>>.None })))
+            .Ambiguous => return move offenses
         }
     }
-    out
+    move offenses
 }
 
-pub fn Cfg.check_directive(self_: Cfg, text: [u8], d: rn.directives.directive.DirectiveComment, comment_only_line: bool) -> Result<Option<(str, Option<Vec<u8>>)>, Raised> needs { rx.Cache } {
-    if multiple_directives(text, d) is .Some(matches) {
-        let msg = "${COMMON_MSG} ${MULTIPLE_DIRECTIVES_MSG}"
-        return .Ok(Option.Some((msg, merge_directives(text, matches))))
-    }
-    if d.malformed() {
-        return .Ok(Option.Some((offense_message(text, d), Option<Vec<u8>>.None)))
-    }
-    let next_directive = d.disable_next() || d.enable_next() || d.next()
-    if next_directive && !comment_only_line {
-        return .Ok(Option.Some((NEXT_DIRECTIVE_AT_EOL_MSG.clone(), Option<Vec<u8>>.None)))
-    }
-    if (match self_.unknown_cop_name(d) { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) }) is .Some(name) {
-        let names = self_.index.cop_names()
-        let suggestion = ((match rn.directives.names.find_similar_name(name, names) { .Some(s) => Option.Some(" (did you mean `${s}`?)"), .None => Option<str>.None }) ?? "")
-        return .Ok(Option.Some(("Unknown cop name `${name}`${suggestion}.", Option<Vec<u8>>.None)))
-    }
-    .Ok(Option<(str, Option<Vec<u8>>)>.None)
+/// The word that starts a comment and has a colon after it, as
+/// `NEAR_MISS_KEYWORD_REGEXP` finds it: `\A#+\s*(?<keyword>[A-Za-z][\w-]*)\s*:`.
+priv fn keyword_of(text: [u8]) -> Option<(u64, u64)> {
+    let from: u64 = 0
+    while from < text.len() && text[from] == '#' { from += 1 }
+    if from == 0 { return .None }
+    from = skip_space(text, from)
+    if from == text.len() || !is_letter(text[from]) { return .None }
+    let to = from + 1
+    while to < text.len() && (is_letter(text[to]) || (text[to] >= '0' && text[to] <= '9') || text[to] == '_' || text[to] == '-') { to += 1 }
+    let colon = skip_space(text, to)
+    if colon < text.len() && text[colon] == ':' { .Some((from, to)) } else { .None }
 }
 
-pub fn Cfg.unknown_cop_name(self_: Cfg, d: rn.directives.directive.DirectiveComment) -> Result<Option<str>, Raised> {
-    if d.pop() || d.all_cops() { return .Ok(Option<str>.None) }
-    let names: Vec<str> = []
-    if d.push() || d.next() {
-        for (_, v) in d.signed_args() {
-            for name in v { names.push(name.clone()) }
+priv fn is_letter(byte: u8) -> bool { (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') }
+
+priv fn skip_space(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && rn.cops.util.is_space(text[at]) { at += 1 }
+    at
+}
+
+/// `similar_to_rubocop?`: at most two edits from `rubocop`, whatever the case.
+priv fn is_similar(keyword: [u8]) -> bool {
+    if keyword.len() < 5 || keyword.len() > 9 { return false }
+    // One row of the Levenshtein table: the distances from the keyword so far
+    // to each prefix of `rubocop`.
+    let row: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    for i in 0..keyword.len() {
+        let letter = if keyword[i] >= 'A' && keyword[i] <= 'Z' { keyword[i] + 32 } else { keyword[i] }
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..7 {
+            let substituted = if letter == b"rubocop"[j] { diagonal } else { diagonal + 1 }
+            diagonal = row[j + 1]
+            row[j + 1] = std.num.min(substituted, std.num.min(row[j], row[j + 1]) + 1)
         }
-    } else {
-        names = d.raw_cop_names()
     }
-    for name in move names {
-        if self_.index.department_exists(name) { continue }
-        let qualified = (match self_.qualified_cop_name(name) { .Ok(t10_) => t10_, .Err(e_) => return .Err(e_) })
-        if !(self_.index.cop_exists(qualified) || self_.index.department_exists(qualified)) { return .Ok(Option.Some(move name)) }
-    }
-    .Ok(Option<str>.None)
+    row[7] <= 2
 }
 
-/// `Registry#qualified_cop_name(name, nil, warn: false)`.
-pub fn Cfg.qualified_cop_name(self_: Cfg, name: str) -> Result<str, Raised> {
-    let badge = rn.directives.names.Badge.parse(name)
-    if self_.index.cop_exists(badge.to_s()) { return .Ok(name.clone()) }
-    let cop = (badge.cop_name ?? "")
-    let found: Option<str> = .None
-    for d in self_.index.departments() {
-        let n = "${d}/${cop}"
-        if !self_.index.cop_exists(n) { continue }
-        if found.is_some() { return .Err(Raised {}) }
-        found = .Some(move n)
-    }
-    .Ok(found ?? name.clone())
+/// What `on_new_investigation` makes of a directive.
+enum Verdict {
+    Fine
+    Offense(str)
+    /// Several directives and the one that replaces them.
+    Mergeable(str, Vec<u8>)
+    /// Two departments have a cop of a name in it. RuboCop raises, which ends
+    /// its investigation without a word.
+    Ambiguous
 }
 
-/// `multiple_directives`: every directive in the comment, when there are
-/// several (those followed by nothing but whitespace when a `--` reason
-/// may mention them).
-pub fn multiple_directives(text: [u8], d: rn.directives.directive.DirectiveComment) -> Option<Vec<rn.directives.directive.DirectiveMatch>> {
+priv fn Configured.check(cop: Configured, text: [u8], directive: rn.directives.directive.DirectiveComment, file: rn.cops.FileContext, line0: u64) -> Verdict {
+    let matches = multiple_directives(text, directive)
+    if matches.len() > 1 {
+        let message = "${COMMON_MSG} ${MULTIPLE_DIRECTIVES_MSG}"
+        return match move merge_directives(text, matches) {
+            .Some(merged) => .Mergeable(move message, move merged)
+            .None => .Offense(move message)
+        }
+    }
+    if directive.malformed() { return .Offense("${COMMON_MSG} ${explanation(text, directive)}") }
+    let is_next = directive.disable_next() || directive.enable_next() || directive.next()
+    if is_next && file.comment_config is .Some(config) && !config.comment_only_line0(line0) { return .Offense(NEXT_DIRECTIVE_AT_EOL_MSG.clone()) }
+    cop.check_names(directive)
+}
+
+/// `multiple_directives`: all the directives of the comment. After a `--`, a
+/// reason may mention others, which count only at its end.
+priv fn multiple_directives(text: [u8], directive: rn.directives.directive.DirectiveComment) -> Vec<rn.directives.directive.DirectiveMatch> {
     let matches = rn.directives.directive.directive_matches(text)
-    if d.reason().is_some() && matches.len() > 1 {
-        let kept: Vec<rn.directives.directive.DirectiveMatch> = []
-        for i in 0..matches.len() {
-            if i == 0 || is_blank(text[matches[i].end..], is_space) { kept.push(matches[i]) }
-        }
-        matches = move kept
-    }
-    if matches.len() > 1 { .Some(move matches) } else { .None }
+    if matches.len() < 2 || directive.reason().is_none() { return move matches }
+    let first = matches[0]
+    [it for it in matches if it.start == first.start || skip_space(text, it.end) == text.len()]
 }
 
-/// `merge_directives`: the replacement, when the directives can be merged.
-pub fn merge_directives(text: [u8], matches: [rn.directives.directive.DirectiveMatch]) -> Option<Vec<u8>> {
+/// `merge_directives`: one directive for all the cops, when only space is
+/// between the directives and their modes agree.
+priv fn merge_directives(text: [u8], matches: [rn.directives.directive.DirectiveMatch]) -> Option<Vec<u8>> {
     // `directives_adjacent?`
     for i in 0..matches.len() {
-        let to = if i + 1 < matches.len() { matches[i + 1].start } else { text.len() }
-        if !is_blank(text[matches[i].end..to], { b => is_space(b) || b == 0 }) { return .None }
+        let next = if i + 1 < matches.len() { matches[i + 1].start } else { text.len() }
+        if !rn.directives.directive.strip(text[matches[i].end..next]).is_empty() { return .None }
     }
-    // `merged_mode`
-    let modes: Vec<[u8]> = []
-    for m in matches {
-        let mode = text[m.mode_start..m.mode_end]
-        if !modes.contains(mode) { modes.push(mode) }
-    }
-    if modes.len() != 1 && !modes.all({ m => m == b"disable" || m == b"todo" }) { return .None }
-    // `merged_cops`
-    let cops: Vec<[u8]> = []
-    for m in matches {
-        let .Some((from_, to)) = m.cops else { continue }
-        for cop in rs.bytes.split(text[from_..to], { b => b == ',' }) {
-            let cop = strip(cop)
-            if !cop.is_empty() && !cops.contains(cop) { cops.push(cop) }
-        }
-    }
+    // `merged_mode`: the first, when the others are the same or all of them
+    // are `disable` or `todo`.
+    let mode = text[matches[0].mode_start..matches[0].mode_end]
+    let is_same = matches.all({ it => text[it.mode_start..it.mode_end] == mode })
+    let disables = matches.all({ it => text[it.mode_start..it.mode_end] == b"disable" || text[it.mode_start..it.mode_end] == b"todo" })
+    if !is_same && !disables { return .None }
+
+    let merged = b"# rubocop:".to_vec()
+    merged.push_bytes(mode)
+    let cops = merged_cops(text, matches)
     if cops.is_empty() || cops.contains(b"all") { return .None }
-    let out = b"# rubocop:".to_vec()
-    out.push_bytes(modes[0])
-    out.push(' ')
     for i in 0..cops.len() {
-        if i > 0 { out.push_str(", ") }
-        out.push_bytes(cops[i])
+        merged.push_str(if i == 0 { " " } else { ", " })
+        merged.push_bytes(cops[i])
     }
-    .Some(move out)
+    .Some(move merged)
 }
 
-/// `offense_message` for a malformed directive.
-pub fn offense_message(text: [u8], d: rn.directives.directive.DirectiveComment) -> str needs { rx.Cache } {
-    let after_marker = match MARKER_RE().find(text) {
-        .Some((from_, to)) => rs.bytes.concat([text[..from_], text[to..]])
-        .None => text.to_vec()
-    }
-    // `split(' ', 2).first`: the first whitespace-separated field.
-    let mode: Option<[u8]> = .None
-    for f in rs.bytes.split(after_marker, { b => is_space(b) }) {
-        if !f.is_empty() {
-            mode = .Some(f)
-            break
+/// `merged_cops`: the names of every directive, once each.
+priv fn merged_cops(text: [u8], matches: [rn.directives.directive.DirectiveMatch]) -> Vec<[u8]> {
+    let cops: Vec<[u8]> = []
+    for directive in matches {
+        let .Some((from, to)) = directive.cops else { continue }
+        while from < to {
+            let comma = std.bytes.find_byte(text, from, to, ',')
+            let name = rn.directives.directive.strip(text[from..comma])
+            if !name.is_empty() && !cops.contains(name) { cops.push(name) }
+            from = comma + 1
         }
     }
-    let additional = if mode.is_none() {
-        MISSING_MODE_NAME_MSG
-    } else if !(mode is .Some(m) && rs.seq.contains(AVAILABLE_MODES, m)) {
-        INVALID_MODE_NAME_MSG
-    } else if d.missing_cop_name() {
-        MISSING_COP_NAME_MSG
-    } else if d.invalid_signed_args() {
-        INVALID_SIGNED_ARGS_MSG
-    } else {
-        MALFORMED_COP_NAMES_MSG
+    move cops
+}
+
+/// `offense_message` of a malformed directive, whose text starts with
+/// `# rubocop:`.
+priv fn explanation(text: [u8], directive: rn.directives.directive.DirectiveComment) -> str {
+    let from = skip_space(text, std.bytes.find_byte(text, 0, text.len(), ':') + 1)
+    if from == text.len() { return MISSING_MODE_NAME_MSG.clone() }
+    let to = from
+    while to < text.len() && !rn.cops.util.is_space(text[to]) { to += 1 }
+    let mode = text[from..to]
+    if !AVAILABLE_MODES.any({ available => available == mode }) { return INVALID_MODE_NAME_MSG.clone() }
+    if directive.missing_cop_name() { return MISSING_COP_NAME_MSG.clone() }
+    if directive.invalid_signed_args() { INVALID_SIGNED_ARGS_MSG.clone() } else { MALFORMED_COP_NAMES_MSG.clone() }
+}
+
+/// `unknown_cop_name`
+priv fn Configured.check_names(cop: Configured, directive: rn.directives.directive.DirectiveComment) -> Verdict {
+    if directive.pop() || directive.all_cops() { return .Fine }
+    let names: Vec<str> = if directive.push() || directive.next() { [] } else { directive.raw_cop_names() }
+    if directive.push() || directive.next() {
+        for (_, signed) in directive.signed_args() { names.append_cloned(signed) }
     }
-    "${COMMON_MSG} ${additional}"
-}
-
-/// `near_miss_keyword`: a keyword like `rubocop` before a colon and a mode.
-pub fn near_miss_keyword(text: [u8]) -> Option<str> needs { rx.Cache } {
-    let .Some(caps) = NEAR_MISS_RE().captures(text) else { return .None }
-    let .Some((from_, to)) = caps.named("keyword") else { return .None }
-    let .Some(keyword) = rs.bytes.utf8(text[from_..to]) else { return .None }
-    if keyword == "rubocop" { return .None }
-    let similar = rs.text.eq_ignore_ascii_case(keyword, "rubocop") || levenshtein(rs.text.to_ascii_lowercase(keyword), "rubocop") <= 2
-    (if similar { Option.Some(keyword.clone()) } else { Option<str>.None })
-}
-
-/// `DidYouMean.Levenshtein.distance`.
-pub fn levenshtein(a: str, b: str) -> u64 {
-    let b: Vec<u32> = ({
-        let o28_: Vec<u32> = []
-        for x27_ in rs.text.chars(b) { o28_.push(x27_) }
-        o28_
-    })
-    let prev: Vec<u64> = ({
-        let o30_: Vec<u64> = []
-        for x29_ in 0..=b.len() { o30_.push(x29_) }
-        o30_
-    })
-    let i33_: u64 = 0
-    for x34_ in rs.text.chars(a) {
-        let (i, ca) = (i33_, x34_)
-        i33_ += 1
-        let cur: Vec<u64> = Vec.filled((b.len() + 1), (i + 1))
-        let i31_: u64 = 0
-        for x32_ in b {
-            let (j, cb) = (i31_, x32_)
-            i31_ += 1
-            let cost = (if ca != cb { 1u64 } else { 0u64 })
-            cur[j + 1] = std.num.min(std.num.min((prev[j] + cost), prev[j + 1] + 1), cur[j] + 1)
+    for name in names {
+        if cop.registry.department_exists(name) { continue }
+        match move cop.lookup(name) {
+            .Known => {}
+            .Ambiguous => return .Ambiguous
+            .Unknown => {
+                let similar = rn.directives.names.find_similar_name(name, cop.registry.cop_names())
+                let suggestion = if similar is .Some(other) { " (did you mean `${other}`?)" } else { "" }
+                return .Offense("Unknown cop name `${name}`${suggestion}.")
+            }
         }
-        prev = cur
     }
-    prev[b.len()]
+    .Fine
 }
 
-/// Ruby's `\s`.
-pub fn is_space(b: u8) -> bool {
-    match b {
-        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
-        _ => false
+@derive(Copy)
+enum Lookup { Known, Unknown, Ambiguous }
+
+/// Whether `Registry#qualified_cop_name` makes a known name of `name`.
+priv fn Configured.lookup(cop: Configured, name: str) -> Lookup {
+    let badge = rn.directives.names.Badge.parse(name)
+    // A badge corrects the case of a name, but the name is left as it is.
+    if cop.registry.cop_exists(badge.to_s()) { return if cop.registry.cop_exists(name) { .Known } else { .Unknown } }
+    let base = badge.cop_name ?? ""
+    let found = false
+    for department in cop.registry.departments() {
+        if !cop.registry.cop_exists("${department}/${base}") { continue }
+        if found { return .Ambiguous }
+        found = true
     }
+    if found { .Known } else { .Unknown }
 }
-
-pub fn is_blank(s: [u8], blank: (u8) -> bool) -> bool {
-    for b in s {
-        if !blank(b) { return false }
-    }
-    true
-}
-
-/// `String#strip`: whitespace and NUL.
-pub fn strip(s: [u8]) -> [u8] {
-    let start: u64 = 0
-    while start < s.len() && !strip_keep(s[start]) { start += 1 }
-    if start == s.len() { return s[..0] }
-    let end = s.len()
-    while end > start && !strip_keep(s[end - 1]) { end -= 1 }
-    s[start..end]
-}
-
-
-pub fn strip_keep(b: u8) -> bool { !(is_space(b) || b == 0) }

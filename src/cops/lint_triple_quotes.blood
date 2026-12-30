@@ -4,100 +4,78 @@ pub const COP_NAME: str = "Lint/TripleQuotes"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintTripleQuotes), notes: "Verified: spec corpus, 5 repos (own + default config), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus." }
 
-pub const MSG: str = "Delimiting a string with multiple quotes has no effect, use a single quote instead."
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct TripleQuotes {
-
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let engine = config.parser_engine()
+    if engine != "parser_whitequark" && engine != "parser_prism" { return .Err("unsupported ParserEngine") }
+    .Ok(.LintTripleQuotes(Box.new(Configured { whitequark: engine == "parser_whitequark" })))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     whitequark: bool
 }
 
-pub fn TripleQuotes.name(self_: TripleQuotes) -> str from {} { COP_NAME }
-
-pub fn TripleQuotes.configure(self_: TripleQuotes, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let whitequark = match config.parser_engine() {
-        "parser_whitequark" => true
-        "parser_prism" => false
-        _ => return .Err("unsupported ParserEngine")
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.InterpolatedStringNode) {
+        let range = nodes.node(id).location()
+        if !opens_with_three_quotes(range.as_slice()) { continue }
+        let .Some(string) = nodes.node(id).as_interpolated_string_node() else { continue }
+        if cop.empty_strings(string.parts()) is .Some(edits) {
+            offenses.push(rn.shapes.offense(COP_NAME, .Warning, "Delimiting a string with multiple quotes has no effect, use a single quote instead.", range.start(), range.end(), .Some(move edits)))
+        }
     }
-    .Ok(rn.cops.ConfiguredCop.LintTripleQuotesCfg(Box.new(Cfg { whitequark })))
+    move offenses
 }
 
-pub fn TripleQuotes.native_autocorrect(self_: TripleQuotes) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { whitequark: self_.whitequark, offenses: [] }, WalkerCx { src: file.source.raw })
-    for (_, n) in file.nodes().of(prism.Kind.InterpolatedStringNode) {
-        w.on_dstr(w_cx, rs.opt.unwrap(n.as_interpolated_string_node()))
-    }
-    w.offenses
+priv fn opens_with_three_quotes(source: [u8]) -> bool {
+    source.len() >= 3 && std.slice.all(source[..3], { byte => byte == '\'' || byte == '"' })
 }
 
-/// What [Walker] reads but never changes.
+/// The removal of the empty strings among the parts, except the first when
+/// there is nothing else. None without an empty string.
+priv fn Configured.empty_strings(cop: Configured, parts: prism.NodeList) -> Option<Vec<rn.offense.Edit>> {
+    let empty: u64 = 0
+    let others: u64 = 0
+    for i in 0..parts.len() {
+        match cop.parser_part(parts.at(i)) {
+            .EmptyString => empty += 1
+            .Nothing => {}
+            .Other => others += 1
+        }
+    }
+    if empty == 0 { return .None }
+    let keep_one = others == 0
+    let edits: Vec<rn.offense.Edit> = []
+    for i in 0..parts.len() {
+        if cop.parser_part(parts.at(i)) is .EmptyString {
+            let part = parts.at(i).location()
+            if keep_one { keep_one = false } else { edits.push(rn.offense.Edit.remove(part.start(), part.end())) }
+        }
+    }
+    .Some(move edits)
+}
+
+/// What a part is among the children of Parser's `dstr`.
 @derive(Copy)
-pub struct WalkerCx {
-    src: [u8]
-}
-
-pub struct Walker {
-    whitequark: bool
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// What a Prism part of an `InterpolatedStringNode` is among the Parser
-/// `dstr`'s children.
-pub enum Child {
-    /// An empty `str`.
-    Empty
-    /// No child at all (an empty content chunk Parser drops).
-    None
-    /// Children that are not empty `str`s.
+enum ParserPart {
+    EmptyString
+    /// Parser drops an empty piece of content.
+    Nothing
     Other
 }
 
-pub fn Walker.child(self_: Walker, self__cx: WalkerCx, part: prism.Node) -> Child {
-    let .Some(s) = part.as_string_node() else { return Child.Other }
-    let empty = s.unescaped().is_empty()
-    let multiline = rs.seq.contains(s.content_loc().as_slice(), '\n')
-    match s.opening_loc() {
-        .Some(open) => {
-            let percent = open.as_slice().starts_with(b"%")
-            if empty && !percent && (self_.whitequark || !multiline) { Child.Empty } else { Child.Other }
-        }
-        .None if !empty => Child.Other
-        .None if self_.whitequark || multiline => Child.None
-        .None => Child.Empty
+priv fn Configured.parser_part(cop: Configured, part: prism.Node) -> ParserPart {
+    let .Some(string) = part.as_string_node() else { return .Other }
+    if !string.unescaped().is_empty() { return .Other }
+    // Line continuations: a `dstr` to Prism's translation, nothing to Parser.
+    let content = string.content_loc().as_slice()
+    let multiline = std.bytes.find_byte(content, 0, content.len(), '\n') < content.len()
+    match string.opening_loc() {
+        .Some(opening) => if opening.as_slice()[0] == '%' || (multiline && !cop.whitequark) { .Other } else { .EmptyString }
+        .None => if multiline || cop.whitequark { .Nothing } else { .EmptyString }
     }
-}
-
-pub fn Walker.on_dstr(mut self_: Walker, self__cx: WalkerCx, node: prism.InterpolatedStringNode) {
-    let empty: Vec<rn.offense.Edit> = []
-    let other: bool = false
-    for part in node.parts().iter() {
-        match self_.child(self__cx, part) {
-            Child.Empty => empty.push(rn.offense.Edit { begin: part.location().start(), end: part.location().end(), replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })
-            Child.None => {}
-            Child.Other => { other = true }
-        }
-    }
-    if empty.is_empty() { return }
-    let begin = node.location().start()
-    let end = node.location().end()
-    let opening_quotes = ({
-        let o1_: u64 = 0
-        for q2_ in self__cx.src[begin..end] {
-            let b = q2_
-            if !(b == '\'' || b == '"') { break }
-            o1_ += 1
-        }
-        o1_
-    })
-    if opening_quotes < 3 { return }
-    // If the node is composed of only empty `str` nodes, keep one.
-    if !other { let _ = try empty.remove(0) }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some(move empty)))
 }

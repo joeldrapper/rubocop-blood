@@ -2,106 +2,64 @@ namespace rn.cops.style_mixin_usage
 
 pub const COP_NAME: str = "Style/MixinUsage"
 
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMixinUsage), notes: "0 diffs on the spec corpus, 5 real-world trees (own and default config) and adversarial inputs (scope through begin/kwbegin/if/unless/elsif/ternary/def, rescue/ensure, defs, param defaults, blocks, interpolation, block-pass, non-ASCII constants, CRLF, endless def); no options" }
 
-/// The native-cop hook ([`NativeCop`]).
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMixinUsage(Box.new(Configured {})))
+}
+
+/// The cop has no options.
 @derive(Copy)
-pub struct MixinUsage {
+pub struct Configured {}
 
-}
-
-/// The cop has no options of its own.
-@derive(Copy)
-pub struct Configured {
-
-}
-
-pub fn MixinUsage.name(self_: MixinUsage) -> str from {} { COP_NAME }
-
-pub fn MixinUsage.configure(self_: MixinUsage, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `Severity` is applied by the runner.
-    .Ok(rn.cops.ConfiguredCop.StyleMixinUsage(Box.new(Configured {})))
-}
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
     let offenses: Vec<rn.offense.Offense> = []
-    for (id, node) in nodes.calls() {
-        // In top-level scope: every Prism ancestor passes the scope
-        // through. The nodes ruby-prism's visitor reaches through a typed
-        // field (`StatementsNode`, `ElseNode`, `ArgumentsNode`, ...) are
-        // either listed or always under a node that is not; a
-        // `ParametersNode` is never in scope.
-        let name = node.name()
-        if !match (name.as_slice()) {
-            k0_ if (k0_ == b"include" || k0_ == b"extend" || k0_ == b"prepend") => true
-            _ => false
-        } { continue }
-        if ({
-            let o2_ = true
-            for x1_ in nodes.ancestors(id) {
-                let a = x1_
-                if !(passes_scope(nodes.node(a))) {
-                    o2_ = false
-                    break
-                }
-            }
-            o2_
-        }) { on_send(node, mut offenses) }
+    for (id, call) in nodes.calls() {
+        let name = call.name().as_slice()
+        if name != b"include" && name != b"extend" && name != b"prepend" { continue }
+        if !takes_only_constants(call) || !in_top_level_scope(nodes, id) { continue }
+        let message = "`${std.text.from_utf8_lossy(name)}` is used at the top level. Use inside `class` or `module`."
+        offenses.push(rn.offense.Offense.new(COP_NAME, move message, call.location().start(), call.location().end()))
     }
-    offenses
+    move offenses
 }
 
-/// Whether `node`'s children are in top-level scope when it is: the Parser
-/// `begin`/`kwbegin`/`if`/`def`, and the Prism nodes Parser has no node for.
-pub fn passes_scope(node: prism.Node) -> bool {
-    match node {
-        k3_ if (k3_.kind() == prism.Kind.ProgramNode || k3_.kind() == prism.Kind.StatementsNode || k3_.kind() == prism.Kind.ElseNode || k3_.kind() == prism.Kind.ParenthesesNode || k3_.kind() == prism.Kind.IfNode || k3_.kind() == prism.Kind.UnlessNode) => true
-        k4_ if k4_.kind() == prism.Kind.BeginNode => {
-            let b = rs.opt.unwrap(node.as_begin_node())
-            b.rescue_clause().is_none() && b.ensure_clause().is_none()
-        }
-        k5_ if k5_.kind() == prism.Kind.DefNode => rs.opt.unwrap(node.as_def_node()).receiver().is_none()
-        _ => false
-    }
+/// `(send nil? _ const+)`.
+priv fn takes_only_constants(call: prism.CallNode) -> bool {
+    if call.receiver().is_some() || call.block().is_some() { return false }
+    let .Some(arguments) = call.arguments() else { return false }
+    arguments.arguments().all({ argument => is_parser_const(argument) })
 }
 
 /// Whether Parser reads `node` as a `const`: Prism's constant read or path,
 /// unless its (last) name starts with a non-ASCII character, which Parser
 /// lexes as an identifier (`Ä` and `A.Ä` are `send`s; `Ä.B` is a `const`).
-pub fn parser_const(node: prism.Node) -> bool {
-    let name = match node {
-        k6_ if k6_.kind() == prism.Kind.ConstantReadNode => rs.opt.unwrap(node.as_constant_read_node()).name().as_slice()
-        k7_ if k7_.kind() == prism.Kind.ConstantPathNode => {
-            rs.opt.unwrap(node.as_constant_path_node()).name_loc().as_slice()
-        }
-        _ => return false
-    }
-    (match rs.seq.first(name) { .Some(x8_) => rs.byte.is_ascii(x8_), .None => false })
+priv fn is_parser_const(node: prism.Node) -> bool {
+    if node.as_constant_read_node() is .Some(constant) { return starts_ascii(constant.name().as_slice()) }
+    if node.as_constant_path_node() is .Some(path) { return starts_ascii(path.name_loc().as_slice()) }
+    false
 }
 
-pub fn on_send(node: prism.CallNode, mut offenses: Vec<rn.offense.Offense>) {
-    if node.receiver().is_some() || node.block().is_some() { return }
-    let statement = match node.name().as_slice() {
-        k9_ if k9_ == b"include" => "include"
-        k10_ if k10_ == b"extend" => "extend"
-        k11_ if k11_ == b"prepend" => "prepend"
-        _ => return
+priv fn starts_ascii(name: [u8]) -> bool { !name.is_empty() && name[0] < 0x80 }
+
+/// `in_top_level_scope?`: nothing encloses the call but Parser's `begin`,
+/// `kwbegin`, `if` and `def`, and the Prism nodes Parser has no node for. The
+/// other lists and clauses are always under a node that is not among these.
+priv fn in_top_level_scope(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let at = nodes.parent(id)
+    while at is .Some(ancestor) {
+        if !passes_scope(nodes.node(ancestor)) { return false }
+        at = nodes.parent(ancestor)
     }
-    let .Some(args) = node.arguments() else { return }
-    let args = args.arguments()
-    if args.is_empty() || !({
-        let o13_ = true
-        for x12_ in args.iter() {
-            let a = x12_
-            if !(parser_const(a)) {
-                o13_ = false
-                break
-            }
-        }
-        o13_
-    }) { return }
-    let loc = node.location()
-    offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "`${statement}` is used at the top level. Use inside `class` or `module`.", begin: loc.start(), end: loc.end(), ..rn.offense.Offense.default() })
+    true
+}
+
+priv fn passes_scope(node: prism.Node) -> bool {
+    match node.kind() {
+        .ProgramNode | .StatementsNode | .ElseNode | .ParenthesesNode | .IfNode | .UnlessNode => true
+        .BeginNode => node.as_begin_node() is .Some(body) && body.rescue_clause().is_none() && body.ensure_clause().is_none()
+        .DefNode => node.as_def_node() is .Some(method) && method.receiver().is_none()
+        _ => false
+    }
 }

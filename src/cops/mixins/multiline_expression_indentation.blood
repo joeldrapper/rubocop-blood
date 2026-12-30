@@ -39,10 +39,6 @@ pub fn BlockTypes.is_plain(types: BlockTypes, parameters: Option<prism.Node>) ->
     }
 }
 
-/// Whether Prism's `if` is the guard of `in pattern if condition`, which is no
-/// `if` in Parser. The pattern is the first child of an `in`.
-pub fn is_guard(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool { nodes.parent(id) is .Some(parent) && parent + 1 == id && nodes.kind(parent) == .InNode }
-
 /// `begins_its_line?`, without looking the line up.
 pub fn begins_line(raw: [u8], at: u64) -> bool {
     let start = at
@@ -133,16 +129,7 @@ pub struct Tree {
 pub fn Tree.new(file: rn.cops.FileContext, types: BlockTypes, widths: Widths) -> Tree { Tree { source: file.source, nodes: file.nodes(), types, widths } }
 
 /// The call at a Prism node that has one.
-pub fn Tree.call_at(tree: Tree, id: u32) -> Node { Node { id, is_inner: literal_block(tree.nodes.node(id)).is_some() || is_call_write(tree.nodes.kind(id)) } }
-
-priv fn literal_block(node: prism.Node) -> Option<prism.BlockNode> {
-    match node.kind() {
-        .CallNode => node.as_call_node()?.block()?.as_block_node()
-        .SuperNode => node.as_super_node()?.block()?.as_block_node()
-        .ForwardingSuperNode => node.as_forwarding_super_node()?.block()
-        _ => .None
-    }
-}
+pub fn Tree.call_at(tree: Tree, id: u32) -> Node { Node { id, is_inner: rn.cops.util.blocks.block_of(tree.nodes.node(id)).is_some() || is_call_write(tree.nodes.kind(id)) } }
 
 priv fn is_call_write(kind: prism.Kind) -> bool { kind is .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode }
 
@@ -157,7 +144,7 @@ pub fn Tree.parent(tree: Tree, node: Node) -> Option<Node> {
         parent = nodes.parent(parent)?
     }
     if nodes.kind(parent) == .BlockNode { return .Some(Node.whole(nodes.parent(parent)?)) }
-    let is_inner = if is_call_write(nodes.kind(parent)) { nodes.end(child) != nodes.end(parent) } else { literal_block(nodes.node(parent)).is_some() }
+    let is_inner = if is_call_write(nodes.kind(parent)) { nodes.end(child) != nodes.end(parent) } else { rn.cops.util.blocks.block_of(nodes.node(parent)).is_some() }
     .Some(Node { id: parent, is_inner })
 }
 
@@ -176,7 +163,7 @@ pub fn Tree.kind(tree: Tree, node: Node) -> Kind {
     match found.kind() {
         .CallNode | .SuperNode | .ForwardingSuperNode => {
             if node.is_inner { return .Other }
-            let .Some(block) = literal_block(found) else { return .Other }
+            let .Some(block) = rn.cops.util.blocks.block_of(found) else { return .Other }
             tree.block_kind(block.parameters())
         }
         .LambdaNode => if found.as_lambda_node() is .Some(lambda) { tree.block_kind(lambda.parameters()) } else { .Other }
@@ -186,10 +173,10 @@ pub fn Tree.kind(tree: Tree, node: Node) -> Kind {
         .HashNode | .KeywordHashNode => .Hash
         .ArrayNode => .Array
         .IfNode => {
-            if is_guard(tree.nodes, node.id) { return .Other }
+            if rn.cops.util.conditional.is_guard(tree.nodes, node.id) { return .Other }
             if found.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_none() { .Ternary } else { .If }
         }
-        .UnlessNode => if is_guard(tree.nodes, node.id) { .Other } else { .If }
+        .UnlessNode => if rn.cops.util.conditional.is_guard(tree.nodes, node.id) { .Other } else { .If }
         // `begin ... end while` is a `while_post`.
         .WhileNode => if found.as_while_node() is .Some(repeat) && repeat.is_begin_modifier() { .Other } else { .Loop }
         .UntilNode => if found.as_until_node() is .Some(repeat) && repeat.is_begin_modifier() { .Other } else { .Loop }
@@ -197,7 +184,7 @@ pub fn Tree.kind(tree: Tree, node: Node) -> Kind {
         .ReturnNode => .Return
         .SplatNode => .Splat
         .AssocSplatNode => .Kwsplat
-        _ => if rn.cops.mixins.assignment.Assignment.of(found).is_some() { .Assignment } else { .Other }
+        _ => if rn.cops.util.assignment.is_assignment(found.kind()) { .Assignment } else { .Other }
     }
 }
 
@@ -209,7 +196,7 @@ pub fn Tree.send(tree: Tree, node: Node) -> Option<Send> {
     match found.kind() {
         .CallNode => {
             let call = found.as_call_node()?
-            if !node.is_inner && literal_block(found).is_some() { return .None }
+            if !node.is_inner && rn.cops.util.blocks.block_of(found).is_some() { return .None }
             let parentheses: Option<Range> = if call.opening_loc() is .Some(open) && open.as_slice() == b"(" && call.closing_loc() is .Some(close) { .Some(Range { begin: open.start(), end: close.end() }) } else { .None }
             .Some(Send { name: call.name().as_slice(), receiver: whole(call.receiver()), dot: range_of(call.call_operator_loc()), selector: range_of(call.message_loc()), parentheses, is_safe_navigation: call.is_safe_navigation() })
         }
@@ -242,7 +229,7 @@ pub fn Tree.receiver(tree: Tree, node: Node) -> Option<Node> { tree.send(tree.wi
 pub fn Tree.without_block(tree: Tree, node: Node) -> Node {
     if node.is_inner { return node }
     let found = tree.nodes.node(node.id)
-    if literal_block(found).is_some() || found.kind() == .LambdaNode { Node { id: node.id, is_inner: true } } else { node }
+    if rn.cops.util.blocks.block_of(found).is_some() || found.kind() == .LambdaNode { Node { id: node.id, is_inner: true } } else { node }
 }
 
 /// The block a call has.
@@ -251,7 +238,7 @@ pub fn Tree.block_of(tree: Tree, call: Node) -> Option<Node> { if call.is_inner 
 /// `multiline?` for a block: whether it is closed on a later line.
 pub fn Tree.is_multiline_block(tree: Tree, block: Node) -> bool {
     let node = tree.nodes.node(block.id)
-    if literal_block(node) is .Some(literal) { return tree.line(literal.opening_loc().start()) != tree.line(literal.closing_loc().start()) }
+    if rn.cops.util.blocks.block_of(node) is .Some(literal) { return tree.line(literal.opening_loc().start()) != tree.line(literal.closing_loc().start()) }
     node.as_lambda_node() is .Some(lambda) && tree.line(lambda.opening_loc().start()) != tree.line(lambda.closing_loc().start())
 }
 
@@ -398,7 +385,7 @@ pub fn Tree.assigned_value(tree: Tree, node: Node) -> Option<Node> {
                 .None
             }
             .Send | .Csend => if tree.is_setter(ancestor) { found.as_call_node()?.arguments()?.arguments().last() } else { .None }
-            .Assignment => .Some(rn.cops.mixins.assignment.Assignment.of(found)?.value)
+            .Assignment => rn.cops.util.assignment.assigned_value(found)
             _ => .None
         }
         if value is .Some(side) && tree.nodes.contains(side.index(), node.id) { return .Some(Node.whole(side.index())) }
@@ -408,7 +395,7 @@ pub fn Tree.assigned_value(tree: Tree, node: Node) -> Option<Node> {
 
 /// `part_of_block_body?`.
 priv fn Tree.is_in_body(tree: Tree, node: Node, block: prism.Node) -> bool {
-    let body: Option<prism.Node> = if literal_block(block) is .Some(literal) { literal.body() } else if block.as_lambda_node() is .Some(lambda) { lambda.body() } else { .None }
+    let body: Option<prism.Node> = if rn.cops.util.blocks.block_of(block) is .Some(literal) { literal.body() } else if block.as_lambda_node() is .Some(lambda) { lambda.body() } else { .None }
     body is .Some(statements) && tree.nodes.contains(statements.index(), node.id)
 }
 

@@ -6,12 +6,14 @@ pub const MSG: str = "Redundant `return` detected."
 
 pub const MSG_MULTI: str = "Redundant `return` detected. To return multiple values, use an array."
 
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantReturn), notes: "0 diffs: spec corpus, 5 repos (own + default config), AllowMultipleReturnValues: true (Ruby 2.7 and 3.4), rescue-modifier/splat/parens edge fixtures, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec suite" }
 
-@derive(Copy)
-pub struct RedundantReturn {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config['AllowMultipleReturnValues']` is used for its truthiness.
+    let allow_multiple = if cop_config.get("AllowMultipleReturnValues") is .Some(value) { value.truthy() } else { false }
+    .Ok(.StyleRedundantReturn(Box.new(Configured { allow_multiple })))
 }
 
 @derive(Copy)
@@ -19,197 +21,171 @@ pub struct Configured {
     allow_multiple: bool
 }
 
-pub fn RedundantReturn.name(self_: RedundantReturn) -> str from {} { COP_NAME }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(cop, file.source, file.nodes()) }
 
-pub fn RedundantReturn.configure(self_: RedundantReturn, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `cop_config['AllowMultipleReturnValues']` is used for its truthiness.
-    let allow_multiple = (match cop_config.get("AllowMultipleReturnValues") { .Some(v) => v.truthy(), .None => false })
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantReturn(Box.new(Configured { allow_multiple })))
+pub fn check(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([prism.Kind.DefNode, prism.Kind.CallNode, prism.Kind.LambdaNode]) {
+        if method_body(nodes.node(id)) is .Some(body) { cop.check_branch(body, source, mut offenses) }
+    }
+    move offenses
 }
 
-pub fn RedundantReturn.native_autocorrect(self_: RedundantReturn) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (checker, checker_cx) = (Checker { allow_multiple: self_.allow_multiple, offenses: [] }, CheckerCx { source: file.source })
-    checker.run(checker_cx, file.nodes())
-    checker.offenses
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    source: view rn.source.SourceFile
-}
-
-pub struct Checker {
-    allow_multiple: bool
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub const BLOCK_METHODS: [[u8]; 3] = [b"define_method", b"define_singleton_method", b"lambda"]
-
-pub fn Checker.check_body(mut self_: Checker, self__cx: CheckerCx, body: Option<prism.Node>) {
-    if body is .Some(body) { self_.check_branch(self__cx, body) }
-}
-
-pub fn Checker.check_statements(mut self_: Checker, self__cx: CheckerCx, stmts: Option<prism.StatementsNode>) {
-    if (match stmts { .Some(s) => ({
-        let o1_: Option<prism.Node> = .None
-        for x0_ in s.body().iter() { o1_ = .Some(x0_) }
-        o1_
-    }), .None => Option<prism.Node>.None }) is .Some(last) { self_.check_branch(self__cx, last) }
-}
-
-pub fn Checker.check_branch(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
-    if node.as_statements_node() is .Some(s) { self_.check_statements(self__cx, Option.Some(s)) } else if node.as_parentheses_node() is .Some(p) {
-        // A Parser `begin`: its last child.
-        self_.check_body(self__cx, p.body())
-    } else if node.as_begin_node() is .Some(b) { self_.check_begin(self__cx, b) } else if node.as_rescue_modifier_node() is .Some(r) {
-        // Parser's `(rescue expr (resbody nil nil rescue_expr) nil)`.
-        self_.check_branch(self__cx, r.rescue_expression())
-        self_.check_branch(self__cx, r.expression())
-    } else if node.as_return_node() is .Some(r) { self_.check_return(self__cx, r) } else if node.as_if_node() is .Some(i) {
-        if i.if_keyword_loc().is_none() { return }
-        self_.check_statements(self__cx, i.statements())
-        self_.check_body(self__cx, i.subsequent())
-    } else if node.as_else_node() is .Some(e) { self_.check_statements(self__cx, e.statements()) } else if node.as_unless_node() is .Some(u) {
-        self_.check_statements(self__cx, u.statements())
-        if u.else_clause() is .Some(e) { self_.check_statements(self__cx, e.statements()) }
-    } else if node.as_case_node() is .Some(c) {
-        for w in c.conditions().iter() {
-            if w.as_when_node() is .Some(w) { self_.check_statements(self__cx, w.statements()) }
+/// The body of a method, a lambda, or a block that defines one.
+priv fn method_body(node: prism.Node) -> Option<prism.Node> {
+    match node.kind() {
+        .DefNode => node.as_def_node()?.body()
+        .LambdaNode => node.as_lambda_node()?.body()
+        _ => {
+            let call = node.as_call_node()?
+            let name = call.name().as_slice()
+            let defines = name == b"lambda" || name == b"define_method" || name == b"define_singleton_method"
+            if !defines || call.is_safe_navigation() { return .None }
+            rn.shapes.literal_block(call)?.body()
         }
-        if c.else_clause() is .Some(e) { self_.check_statements(self__cx, e.statements()) }
-    } else if node.as_case_match_node() is .Some(c) {
-        for i in c.conditions().iter() {
-            if i.as_in_node() is .Some(i) { self_.check_statements(self__cx, i.statements()) }
-        }
-        if c.else_clause() is .Some(e) { self_.check_statements(self__cx, e.statements()) }
     }
 }
 
-/// A `kwbegin`, or the implicit `rescue`/`ensure` of a body. The
-/// `ensure` only passes its body (the `rescue` or the statements) on.
-pub fn Checker.check_begin(mut self_: Checker, self__cx: CheckerCx, node: prism.BeginNode) {
-    let .Some(rescue) = node.rescue_clause() else {
-        self_.check_statements(self__cx, node.statements())
+/// Follows `node`, in tail position, down to the `return`s that end it.
+priv fn Configured.check_branch(cop: Configured, node: prism.Node, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    match node.kind() {
+        .ReturnNode => {
+            if node.as_return_node() is .Some(ret) && cop.check_return(ret, source) is .Some(offense) { offenses.push(move offense) }
+        }
+        .StatementsNode => cop.check_last(node.as_statements_node(), source, mut offenses)
+        // A Parser `begin`: its last child.
+        .ParenthesesNode => {
+            if node.as_parentheses_node() is .Some(parens) && parens.body() is .Some(body) { cop.check_branch(body, source, mut offenses) }
+        }
+        .BeginNode => {
+            if node.as_begin_node() is .Some(begin) { cop.check_begin(begin, source, mut offenses) }
+        }
+        // Parser's `(rescue expr (resbody nil nil rescue_expr) nil)`.
+        .RescueModifierNode => {
+            if node.as_rescue_modifier_node() is .Some(modifier) {
+                cop.check_branch(modifier.rescue_expression(), source, mut offenses)
+                cop.check_branch(modifier.expression(), source, mut offenses)
+            }
+        }
+        // Not a ternary.
+        .IfNode => {
+            if node.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_some() {
+                cop.check_last(branch.statements(), source, mut offenses)
+                if branch.subsequent() is .Some(subsequent) { cop.check_branch(subsequent, source, mut offenses) }
+            }
+        }
+        .ElseNode => {
+            if node.as_else_node() is .Some(otherwise) { cop.check_last(otherwise.statements(), source, mut offenses) }
+        }
+        .UnlessNode => {
+            if node.as_unless_node() is .Some(branch) {
+                cop.check_last(branch.statements(), source, mut offenses)
+                cop.check_else(branch.else_clause(), source, mut offenses)
+            }
+        }
+        .CaseNode => {
+            if node.as_case_node() is .Some(case) {
+                let conditions = case.conditions()
+                for i in 0..conditions.len() {
+                    if conditions.at(i).as_when_node() is .Some(clause) { cop.check_last(clause.statements(), source, mut offenses) }
+                }
+                cop.check_else(case.else_clause(), source, mut offenses)
+            }
+        }
+        .CaseMatchNode => {
+            if node.as_case_match_node() is .Some(case) {
+                let conditions = case.conditions()
+                for i in 0..conditions.len() {
+                    if conditions.at(i).as_in_node() is .Some(clause) { cop.check_last(clause.statements(), source, mut offenses) }
+                }
+                cop.check_else(case.else_clause(), source, mut offenses)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Configured.check_last(cop: Configured, statements: Option<prism.StatementsNode>, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    if statements is .Some(list) && list.body().last() is .Some(last) { cop.check_branch(last, source, mut offenses) }
+}
+
+priv fn Configured.check_else(cop: Configured, clause: Option<prism.ElseNode>, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    if clause is .Some(otherwise) { cop.check_last(otherwise.statements(), source, mut offenses) }
+}
+
+/// A `kwbegin`, or the implicit `rescue`/`ensure` of a body. The `ensure` only
+/// passes its body (the `rescue` or the statements) on.
+priv fn Configured.check_begin(cop: Configured, node: prism.BeginNode, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    let next = node.rescue_clause()
+    if next.is_none() {
+        cop.check_last(node.statements(), source, mut offenses)
         return
     }
-    let clause = Option.Some(rescue)
-    while clause is .Some(r) {
-        self_.check_statements(self__cx, r.statements())
-        clause = r.subsequent()
+    while next is .Some(clause) {
+        cop.check_last(clause.statements(), source, mut offenses)
+        next = clause.subsequent()
     }
     match node.else_clause() {
-        .Some(e) => self_.check_statements(self__cx, e.statements())
-        .None => self_.check_statements(self__cx, node.statements())
+        .Some(otherwise) => cop.check_last(otherwise.statements(), source, mut offenses)
+        .None => cop.check_last(node.statements(), source, mut offenses)
     }
 }
 
-pub fn Checker.check_return(mut self_: Checker, self__cx: CheckerCx, node: prism.ReturnNode) {
-    let args: Vec<prism.Node> = ((match node.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o3_: Vec<prism.Node> = []
-        for x2_ in a.arguments().iter() { o3_.push(x2_) }
-        o3_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    if self_.allow_multiple && args.len() > 1 { return }
+priv fn Configured.check_return(cop: Configured, node: prism.ReturnNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let several = node.arguments() is .Some(arguments) && arguments.arguments().len() > 1
+    if several && cop.allow_multiple { return .None }
     let keyword = node.keyword_loc()
-    let (begin, end) = (keyword.start(), keyword.end())
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    let message = if !self_.allow_multiple && args.len() > 1 { MSG_MULTI } else { MSG }
-    let corrector = self_.correction(self__cx, node, args)
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin, end, correctable: true, corrector, ..rn.offense.Offense.default() })
+    let message = if several { MSG_MULTI } else { MSG }
+    let offense = rn.offense.Offense.new(COP_NAME, message.clone(), keyword.start(), keyword.end())
+    match correction(node, source) {
+        .Some(corrector) => .Some(offense.corrected_with(move corrector))
+        .None => .Some(offense.corrected_by([]))
+    }
 }
 
 /// `children` are the `return`'s Parser children; its `arguments`
-/// (`WrappedArguments`) are the children of a leading parenthesized
-/// child (a `begin`) instead, so `return()` has none.
-pub fn Checker.correction(self_: Checker, self__cx: CheckerCx, node: prism.ReturnNode, children: [prism.Node]) -> Option<rn.corrector.Corrector> {
-    let raw = self__cx.source.raw
-    let c = rn.corrector.Corrector.new(raw.len())
-    let args: Vec<prism.Node> = match (match rs.seq.first(children) { .Some(f) => f.as_parentheses_node(), .None => Option<prism.ParenthesesNode>.None }) {
-        .Some(paren) => match paren.body() {
-            .None => []
-            .Some(b) => match b.as_statements_node() {
-                .Some(s) => ({
-                    let o7_: Vec<prism.Node> = []
-                    for x6_ in s.body().iter() { o7_.push(x6_) }
-                    o7_
-                })
-                .None => [b]
-            }
-        }
-        .None => ((match node.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-            let o9_: Vec<prism.Node> = []
-            for x8_ in a.arguments().iter() { o9_.push(x8_) }
-            o9_
-        })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    }
-    let .Some(first) = rs.seq.first(args) else {
-        let loc = node.location()
-        (match rs.res.ok(c.replace(loc.start(), loc.end(), "nil")) { .Some(t10_) => t10_, .None => return .None })
-        return .Some(move c)
+/// (`WrappedArguments`) are the children of a leading parenthesized child (a
+/// `begin`) instead, so `return()` has none.
+priv fn correction(node: prism.ReturnNode, source: rn.source.SourceFile) -> Option<rn.corrector.Corrector> {
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let children: Vec<prism.Node> = []
+    if node.arguments() is .Some(arguments) { children = arguments.arguments().iter() }
+    let args = wrapped_arguments(children)
+    if args.is_empty() {
+        let whole = node.location()
+        if corrector.replace(whole.start(), whole.end(), "nil").is_err() { return .None }
+        return .Some(move corrector)
     }
     if children.len() > 1 {
-        let (b, _) = correction_range((match rs.seq.first(children) { .Some(t11_) => t11_, .None => return .None }))
-        let (_, e) = correction_range((match rs.seq.last(children) { .Some(t12_) => t12_, .None => return .None }))
-        (match rs.res.ok(c.insert_before(b, b, "[")) { .Some(t13_) => t13_, .None => return .None })
-        (match rs.res.ok(c.insert_after(e, e, "]")) { .Some(t14_) => t14_, .None => return .None })
-    } else if first.as_keyword_hash_node() is .Some(hash) {
-        let elements: Vec<prism.Node> = ({
-            let o16_: Vec<prism.Node> = []
-            for x15_ in hash.elements().iter() { o16_.push(x15_) }
-            o16_
-        })
-        let (b, _) = correction_range((match rs.seq.first(elements) { .Some(t17_) => t17_, .None => return .None }))
-        let (_, e) = correction_range((match rs.seq.last(elements) { .Some(t18_) => t18_, .None => return .None }))
-        (match rs.res.ok(c.insert_before(b, b, "{")) { .Some(t19_) => t19_, .None => return .None })
-        (match rs.res.ok(c.insert_after(e, e, "}")) { .Some(t20_) => t20_, .None => return .None })
+        if !wrap(mut corrector, children[0], children[children.len() - 1], "[", "]") { return .None }
+    } else if args[0].as_keyword_hash_node() is .Some(hash) {
+        let elements = hash.elements()
+        if !wrap(mut corrector, elements.first()?, elements.last()?, "{", "}") { return .None }
     }
     // `splat_argument?`: a `splat` (not `return *`'s `forwarded_restarg`).
-    let splat: bool = false
-    for i in 0..args.len() {
-        if args[i].as_splat_node() is .Some(s) && s.expression().is_some() { splat = true }
-    }
-    if splat {
-        let (b, e) = correction_range(first)
-        let text: Vec<u8> = Vec.new()
-        self__cx.source.buffer_bytes(b, e, mut text)
-        let text = ((match rs.bytes.strip_prefix(text, b"*") { .Some(x23_) => Option<Vec<u8>>.Some(x23_.to_vec()), .None => Option<Vec<u8>>.None }) ?? text)
-        (match rs.res.ok(c.replace(b, e, text)) { .Some(t24_) => t24_, .None => return .None })
+    if args.any({ arg => arg.as_splat_node() is .Some(splat) && splat.expression().is_some() }) {
+        let first = args[0].location()
+        let text: Vec<u8> = []
+        source.buffer_bytes(first.start(), first.end(), mut text)
+        let skip: u64 = if text.view_of().starts_with(b"*") { 1 } else { 0 }
+        if corrector.replace(first.start(), first.end(), text[skip..]).is_err() { return .None }
     }
     let keyword = node.keyword_loc()
-    let (kb, ke) = (keyword.start(), keyword.end())
-    (match rs.res.ok(c.remove(kb, space_right(raw, ke))) { .Some(t25_) => t25_, .None => return .None })
-    .Some(move c)
+    if corrector.remove(keyword.start(), rn.cops.util.range_help.space_right(source.raw, keyword.end(), true)).is_err() { return .None }
+    .Some(move corrector)
 }
 
-pub fn Checker.check_call(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
-    if node.is_safe_navigation() || !rs.seq.contains(BLOCK_METHODS, node.name().as_slice()) { return }
-    if (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(block) { self_.check_body(self__cx, block.body()) }
-}
-
-/// `range_with_surrounding_space(side: :right)`'s end: spaces and tabs, then
-/// newlines (a CRLF is one newline in Parser's buffer).
-pub fn space_right(src: [u8], pos: u64) -> u64 {
-    let pos = pos
-    while pos < src.len() && match (src[pos]) {
-        ' ' | '\t' => true
-        _ => false
-    } { pos += 1 }
-    loop {
-        if rs.seq.get(src, pos) == Option.Some('\n') { pos += 1 } else if src[pos..].starts_with(b"\r\n") { pos += 2 } else { return pos }
+priv fn wrapped_arguments(children: [prism.Node]) -> Vec<prism.Node> {
+    if children.len() > 0 && children[0].as_parentheses_node() is .Some(parens) {
+        let .Some(body) = parens.body() else { return [] }
+        if body.as_statements_node() is .Some(statements) { return statements.body().iter() }
+        return [body]
     }
+    children.to_vec()
 }
 
-pub fn Checker.run(mut self_: Checker, self__cx: CheckerCx, nodes: rn.cops.nodes.NodeIndex) {
-    for id in nodes.ids_of_any([prism.Kind.DefNode, prism.Kind.CallNode, prism.Kind.LambdaNode]) {
-        let node = nodes.node(id)
-        if node.as_def_node() is .Some(n) { self_.check_body(self__cx, n.body()) } else if node.as_call_node() is .Some(n) { self_.check_call(self__cx, n) } else if node.as_lambda_node() is .Some(n) { self_.check_body(self__cx, n.body()) }
-    }
-}
-
-pub fn correction_range(n: prism.Node) -> (u64, u64) {
-    let l = n.location()
-    (l.start(), l.end())
+priv fn wrap(mut corrector: rn.corrector.Corrector, first: prism.Node, last: prism.Node, open: str, close: str) -> bool {
+    let begin = first.location().start()
+    let end = last.location().end()
+    corrector.insert_before(begin, begin, open).is_ok() && corrector.insert_after(end, end, close).is_ok()
 }

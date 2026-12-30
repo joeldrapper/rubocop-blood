@@ -4,64 +4,45 @@ pub const COP_NAME: str = "Lint/RefinementImportMethods"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRefinementImportMethods), notes: "0 diffs: spec corpus, 10 repo dirs, TargetRubyVersion 3.0/3.1/3.3 on 2 repos, edge files at 3.0-3.4 (it/numblock, CRLF, BOM, heredoc, rescue/ensure bodies); autocorrect a/A 0 diffs" }
 
-@derive(Copy)
-pub struct RefinementImportMethods {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRefinementImportMethods(Box.new(Configured { ruby: config.target_ruby_version(), itblock: config.it_block() })))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     ruby: f64
-    /// `Config#it_block`: `it` blocks are `itblock`s.
+    /// Whether Parser gives `it` blocks their own type (`Config#it_block`).
     itblock: bool
 }
 
-pub fn RefinementImportMethods.name(self_: RefinementImportMethods) -> str from {} { COP_NAME }
-
-pub fn RefinementImportMethods.native_autocorrect(self_: RefinementImportMethods) -> bool { true }
-
-pub fn RefinementImportMethods.configure(self_: RefinementImportMethods, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintRefinementImportMethodsCfg(Box.new(Cfg { ruby: config.target_ruby_version(), itblock: config.it_block() })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if cop.check(call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_ })
-    for (_, c) in file.nodes().calls() { w.check(w_cx, c) }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
-    if call.name().as_slice() != b"refine" { return }
-    let .Some(block) = (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) else { return }
-    match block.parameters() {
-        .Some(k0_) if k0_.kind() == prism.Kind.NumberedParametersNode => return
-        .Some(k1_) if k1_.kind() == prism.Kind.ItParametersNode && self__cx.cfg.itblock => return
+/// An `include` or `prepend` that is all a `refine` block does.
+priv fn Configured.check(cop: Configured, refine: prism.CallNode) -> Option<rn.offense.Offense> {
+    if refine.name().as_slice() != b"refine" { return .None }
+    let block = rn.shapes.literal_block(refine)?
+    match rn.shapes.block_kind(block) {
+        .Numblock => return .None
+        .Itblock if cop.itblock => return .None
         _ => {}
     }
-    let .Some(stmts) = (match block.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }) else { return }
-    let body = stmts.body()
-    if body.len() != 1 { return }
-    let .Some(send) = (match body.first() { .Some(n) => n.as_call_node(), .None => Option<prism.CallNode>.None }) else { return }
-    let name = send.name()
-    let name = name.as_slice()
-    if send.receiver().is_some() || !(name == b"include" || name == b"prepend") || (match send.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return }
-    let .Some(sel) = send.message_loc() else { return }
-    let current = (rs.bytes.utf8(name) ?? "")
-    let message = if self__cx.cfg.ruby >= 3.2 {
-        "Use `import_methods` instead of `${current}` because it was removed in Ruby 3.2."
-    } else {
-        "Use `import_methods` instead of `${current}` because it is deprecated in Ruby 3.1."
-    }
-    let (begin, end) = (sel.start(), sel.end())
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: b"import_methods".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+    let statements = block.body()?.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let call = statements.at(0).as_call_node()?
+    let method = call.name().as_slice()
+    if (method != b"include" && method != b"prepend") || call.receiver().is_some() || rn.shapes.literal_block(call).is_some() { return .None }
+
+    let selector = call.message_loc()?
+    let reason = if cop.ruby >= 3.2 { "it was removed in Ruby 3.2" } else { "it is deprecated in Ruby 3.1" }
+    let message = "Use `import_methods` instead of `${std.text.from_utf8_lossy(method)}` because ${reason}."
+    let edit = rn.offense.Edit.replace(selector.start(), selector.end(), b"import_methods")
+    .Some(rn.shapes.offense(COP_NAME, .Warning, move message, selector.start(), selector.end(), .Some([edit])))
 }

@@ -16,29 +16,25 @@ priv fn run(src: str) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } 
     run_with_errors(src).0
 }
 
-/// (offense source, start, message method) of each offense.
-priv fn offenses(src: str) -> Vec<(u64, str)> needs { prism.C, std.sys.Env } {
-    ({
-        let o1_: Vec<(u64, str)> = []
-        for o in move run(src) {
-            let x0_ = (o.begin, src[o.begin..o.end].clone())
-            o1_.push(x0_)
-        }
-        o1_
-    })
-}
+/// (start, source) of each offense.
+priv fn offenses(src: str) -> Vec<(u64, str)> needs { prism.C, std.sys.Env } { [(o.begin, src[o.begin..o.end].clone()) for o in move run(src)] }
 
 priv fn corrected(src: str) -> str needs { prism.C, std.sys.Env } {
-    let out = std.bytes.of_str(src)
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(src))
     let edits: Vec<rn.offense.Edit> = []
     for o in run(src) {
         for e in o.edits { edits.push(e.clone()) }
     }
-    rs.seq.sort_by_key(mut edits, { e => rs.Reverse { f0: e.begin } })
+    edits.sort_by { a, b => b.begin.cmp(a.begin) }
     for e in move edits {
-        rs.bytes.splice(mut out, e.begin, e.end, e.replacement)
+        let spliced: Vec<u8> = []
+        spliced.push_bytes(out[..e.begin])
+        spliced.push_bytes(e.replacement)
+        spliced.push_bytes(out[e.end..])
+        out = move spliced
     }
-    rs.opt.unwrap(rs.bytes.utf8(out))
+    std.text.from_utf8_lossy(out)
 }
 
 test "variables" {
@@ -105,14 +101,8 @@ test "parser eq matches upstream" {
         let cases: [(view str, view str, [bool; 3])] = [("[1]", "[0x1]", [true, true, true]), ("{a: 1}", "{a: 0x1}", [true, true, true]), ("\"a\"", "'a'", [true, true, true]), ("1..2", "1..0x2", [true, true, true]), (":\"a\"", ":a", [true, true, true]), ("[1, [2]]", "[1, [0b10]]", [true, true, true]), ("1.0", "1.00", [true, true, true]), ("%w[a]", "[\"a\"]", [true, true, true]), ("f(a: 1)", "f({a: 1})", [true, true, true]), ("f { }", "f do end", [true, true, true]), ("-> { }", "lambda { }", [true, true, true]), ("1i", "1.0i", [true, true, true]), ("1ri", "1i", [true, true, true]), ("1r", "1.0r", [true, true, true]), ("-0.0", "0.0", [true, true, true]), ("\"a\" \"b\"", "\"ab\"", [false, false, false]), ("\"a\\nb\"", "\"a\nb\"", [false, false, false]), ("'a\nb'", "\"a\n\" \"b\"", [true, true, true]), ("?a", "\"a\"", [true, true, true]), ("`a`", "%x(a)", [true, true, true]), ("/a/im", "/a/mi", [true, true, true]), ("/a/", "/a/i", [false, false, false]), ("a.b()", "a.b", [true, true, true]), ("a&.b", "a.b", [false, false, false]), ("(a)", "a", [false, false, false]), ("((a))", "(a)", [false, false, false]), ("\"#{a}\"", "\"#@a\"", [false, false, false]), ("\"#{@a}\"", "\"#@a\"", [false, false, false]), ("%i[a b]", "[:a, :b]", [true, true, true]), ("%I[a#{1}]", "[:\"a#{1}\"]", [true, true, true]), ("self.a", "a", [false, false, false]), ("__LINE__", "1", [true, true, true]), ("__ENCODING__", "Encoding::UTF_8", [true, true, true]), ("a.!", "!a", [true, true, true]), ("not a", "!a", [true, true, true]), ("a[1]", "a.[](1)", [true, true, true]), ("-1", "- 1", [true, false, false]), ("+1", "1", [true, true, true]), ("f(&b)", "f(&(b))", [false, false, false]), ("a::B", "a.B", [false, false, false]), ("A::B", "::A::B", [false, false, false]), ("{\"a\": 1}", "{a: 1}", [true, true, true]), ("{\"a\" => 1}", "{a: 1}", [false, false, false]), ("<<~E\n  a\nE", "\"a\\n\"", [true, true, true]), ("f(*a)", "f(*(a))", [false, false, false]), ("\"\"", "''", [true, true, true]), ("%()", "\"\"", [false, false, false]), ("1_000", "1000", [true, true, true]), ("0d10", "10", [true, true, true]), ("a if b", "if b then a end", [true, true, true]), ("a unless b", "if !b then a end", [false, false, false]), ("\"\u{e9}\"", "\"\u{e9}\"", [true, true, true]), ("\"\\x41\"", "\"A\"", [true, true, true]), (":\"#{}a\"", ":a", [false, false, false]), ("f { |x| x }", "f { _1 }", [false, false, false]), ("f { _1 }", "f { it }", [false, false, false]), ("x.y z", "x.y(z)", [true, true, true]), ("3/2r", "1.5r", [false, false, false])]
         let engines = [parser_eq.Engine.Whitequark(2.7), parser_eq.Engine.Translation { it_blocks: false }, parser_eq.Engine.Translation { it_blocks: true }]
         for (a, b, want) in cases {
-            for (engine, want) in ({
-                let o7_: Vec<(parser_eq.Engine, bool)> = []
-                let l9_ = engines
-                let r10_ = want
-                for i11_ in 0..std.num.min(l9_.len(), r10_.len()) { o7_.push((l9_[i11_], r10_[i11_])) }
-                o7_
-            }) {
-                assert (same_tree(a, b, engine)) == (want)
+            for i in 0..engines.len() {
+                assert (same_tree(a, b, engines[i])) == (want[i])
             }
         }
     }
@@ -135,16 +125,18 @@ test "dump parser eq snippets" {
         let .Some(path) = std.sys.Env.var("PARSER_EQ_SNIPPETS") else { return }
         let text = rs.res.unwrap(try std.sys.Fs.read(path))
         let snippets: Vec<Vec<u8>> = []
-        let cur: Vec<u8> = []
-        for line in rs.bytes.split_inclusive(text, { b => b == '\n' }) {
-            if line == b"----\n" { snippets.push(std.mem.take(mut cur)) } else { rs.bytes.extend(mut cur, line) }
+        let current: Vec<u8> = []
+        let start: u64 = 0
+        for end in 1..=text.len() {
+            if end < text.len() && text[end - 1] != '\n' { continue }
+            let line = text[start..end]
+            start = end
+            if line == b"----\n" { snippets.push(std.mem.take(mut current)) } else { current.push_bytes(line) }
         }
-        snippets.push(move cur)
-        let i12_: u64 = 0
-        for x13_ in move snippets {
-            let (i, code) = (i12_, x13_)
-            i12_ += 1
-            if rs.seq.last(code) == Option.Some('\n') { let _ = code.try_pop() }
+        snippets.push(move current)
+        for i in 0..snippets.len() {
+            let code = snippets[i].clone()
+            if !code.is_empty() && code[code.len() - 1] == '\n' { let _ = code.try_pop() }
             let result = prism.parse_latest(code)
             let modes = [("wq27", parser_eq.Engine.Whitequark(2.7)), ("pr33", parser_eq.Engine.Translation { it_blocks: false }), ("pr34", parser_eq.Engine.Translation { it_blocks: true })]
             for (label, engine) in modes {

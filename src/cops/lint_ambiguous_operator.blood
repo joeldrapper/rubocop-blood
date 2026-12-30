@@ -2,648 +2,387 @@ namespace rn.cops.lint_ambiguous_operator
 
 pub const COP_NAME: str = "Lint/AmbiguousOperator"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintAmbiguousOperator), notes: "Prism engines read Prism's warnings; parser_whitequark applies Parser's lexer rule to the AST (and its numbered-parameter commands before 3.2). Verified: spec corpus, 10 repo runs, default repos at TargetRubyVersion 2.7 and 3.3/3.4 under each ParserEngine, edge cases 2.0-4.1 (pre-3.2 `_N` in defs/classes inside blocks), autocorrect a/A on repos and specs" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintAmbiguousOperator), status: rn.cops.Status.Verified, notes: "Prism engines read Prism's warnings; parser_whitequark applies Parser's lexer rule to the AST (and its numbered-parameter commands before 3.2). Verified: spec corpus, 10 repo runs, default repos at TargetRubyVersion 2.7 and 3.3/3.4 under each ParserEngine, edge cases 2.0-4.1 (pre-3.2 `_N` in defs/classes inside blocks), autocorrect a/A on repos and specs" }
 
-@derive(Copy)
-pub struct AmbiguousOperator {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let engine: Engine = match config.parser_engine() {
+        "parser_whitequark" => .Parser
+        "parser_prism" | "prism" => .Prism
+        other => return .Err("parser engine ${other}")
+    }
+    let ruby = config.target_ruby_version()
+    .Ok(.LintAmbiguousOperator(Box.new(Configured { engine, numparam_commands: engine == .Parser && ruby < 3.2, numparams: ruby >= 2.7 })))
 }
 
 @derive(Copy, Eq)
-pub enum Engine {
-    Parser
-    Prism
-}
+enum Engine { Parser, Prism }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
+    /// Whose warnings upstream reads (`:ambiguous_prefix`).
     engine: Engine
-    /// `parser_whitequark` before Ruby 3.2: an undeclared `_1` takes
-    /// command arguments.
+    /// `parser_whitequark` before Ruby 3.2: an undeclared `_1` takes command
+    /// arguments.
     numparam_commands: bool
     /// Ruby 2.7 and later: a `_1` read declares it (before, `_1` is a plain
     /// method name).
     numparams: bool
 }
 
-pub fn AmbiguousOperator.name(self_: AmbiguousOperator) -> str from {} { COP_NAME }
-
-pub fn AmbiguousOperator.native_autocorrect(self_: AmbiguousOperator) -> bool { true }
-
-pub fn AmbiguousOperator.configure(self_: AmbiguousOperator, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let engine = match config.parser_engine() {
-        "parser_whitequark" => Engine.Parser
-        "parser_prism" | "prism" => Engine.Prism
-        e => return .Err("parser engine ${e}")
-    }
-    let version = config.target_ruby_version()
-    .Ok(rn.cops.ConfiguredCop.LintAmbiguousOperatorCfg(Box.new(Cfg { engine, numparam_commands: engine == Engine.Parser && version < 3.2, numparams: version >= 2.7 })))
-}
-
-/// What a call's first argument is, in Parser's terms.
-@derive(Copy, Eq)
-pub enum Arg {
-    /// `splat`, `block_pass` or `kwsplat`: found by the first search.
-    Prefixed
-    /// `forwarded_restarg`, a `hash` of `forwarded_kwrestarg`, or any other
-    /// node: found by the `send` search only.
-    Other
-}
-
-/// A call without parentheses and its first argument.
-pub struct Candidate {
-    /// End of the selector (`loc.selector`, or `loc.keyword`).
-    selector_end: u64
-    /// End of the Parser node (without a literal block).
-    node_end: u64
-    /// A `send` (not `csend`, `super` or `yield`).
-    send: bool
-    arg: Arg
-    /// The operator the Parser lexer would see there.
-    op: str
-}
-
-/// What [Collector] reads but never changes.
-@derive(Copy)
-pub struct CollectorCx {
-    src: [u8]
-}
-
-pub struct Collector {
-    found: Map<u64, Candidate>
-    /// The keys of `found`, in the order first recorded.
-    begins: Vec<u64>
-}
-
-pub fn Collector.add(mut self_: Collector, self__cx: CollectorCx, selector_end: u64, node_end: u64, send: bool, args: Option<prism.ArgumentsNode>, block: Option<prism.Node>) {
-    let first = (match (match args { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) { .Some(x1_) => Option.Some(x1_), .None => (match block { .Some(x0_) if (match x0_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x0_), _ => Option<prism.Node>.None }) })
-    let .Some(first) = first else { return }
-    let begin = first.location().start()
-    let (arg, op) = if first.as_splat_node() is .Some(s) {
-        let arg = if s.expression().is_some() { Arg.Prefixed } else { Arg.Other }
-        (arg, "*")
-    } else if first.as_block_argument_node().is_some() { (Arg.Prefixed, "&") } else if (match (match first.as_keyword_hash_node() { .Some(h) => h.elements().first(), .None => Option<prism.Node>.None }) { .Some(e) => e.as_assoc_splat_node(), .None => Option<prism.AssocSplatNode>.None }) is .Some(s) {
-        let arg = if s.value().is_some() { Arg.Prefixed } else { Arg.Other }
-        (arg, "**")
-    } else {
-        match rs.seq.get(self__cx.src, begin) {
-            .Some('+') => (Arg.Other, "+")
-            .Some('-') => (Arg.Other, "-")
-            _ => return
-        }
-    }
-    if self_.found.get_view(begin).is_none() { self_.begins.push(begin) }
-    let _ = self_.found.insert(begin, Candidate { selector_end, node_end, send, arg, op })
-}
-
-/// The visit below, over the file's node index.
-pub fn Collector.collect(mut self_: Collector, self__cx: CollectorCx, nodes: rn.cops.nodes.NodeIndex) {
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.SuperNode, prism.Kind.YieldNode]) {
-        let node = nodes.node(id)
-        if node.as_call_node() is .Some(node) { self_.on_call(self__cx, node) } else if node.as_super_node() is .Some(node) { self_.on_super(self__cx, node) } else if node.as_yield_node() is .Some(node) { self_.on_yield(self__cx, node) }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    match cop.engine {
+        .Prism => prism_offenses(file)
+        .Parser => cop.parser_offenses(file)
     }
 }
 
-pub fn Collector.on_call(mut self_: Collector, self__cx: CollectorCx, node: prism.CallNode) {
-    // A receiver without a dot is an operator call (`a + -1`), after
-    // which the lexer is in `expr_beg`.
-    if node.opening_loc().is_none() && (node.receiver().is_none() || node.call_operator_loc().is_some()) && node.message_loc() is .Some(m) {
-        let end = rn.shapes.send_range(node).1
-        let send = !node.is_safe_navigation()
-        self_.add(self__cx, m.end(), end, send, node.arguments(), node.block())
+/// The offenses at the warnings of Prism's parser.
+priv fn prism_offenses(file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let source: [u8] = file.source.raw
+    let candidates: Vec<Candidate> = []
+    let offenses: Vec<rn.offense.Offense> = []
+    for warning in file.parse.warnings() {
+        let .Some(operator) = warned_operator(warning.message()) else { continue }
+        if candidates.is_empty() { candidates = candidates_in(file.nodes(), source) }
+        let begin = warning.location().start()
+        if offenses.any({ offense => offense.begin == begin }) { continue }
+        let .Some(i) = std.slice.find_index(candidates, { candidate => candidate.begin == begin }) else { continue }
+        let candidate = candidates[i]
+        // `find_offense_node_by`: a splat or a block pass, else a `send` whose
+        // first argument starts with the operator.
+        if candidate.prefixed || (candidate.is_send && source[begin..].starts_with(operator)) { offenses.push(offense(candidate, operator, source.len())) }
     }
+    move offenses
 }
 
-pub fn Collector.on_super(mut self_: Collector, self__cx: CollectorCx, node: prism.SuperNode) {
-    if node.lparen_loc().is_none() {
-        let end = node.keyword_loc().end()
-        if node.arguments() is .Some(a) { end = std.num.max(end, a.location().end()) }
-        let block = node.block()
-        if (match block { .Some(x2_) if (match x2_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x2_), _ => Option<prism.Node>.None }) is .Some(b) { end = std.num.max(end, b.location().end()) }
-        self_.add(self__cx, node.keyword_loc().end(), end, false, node.arguments(), block)
-    }
+/// The offenses where the Parser gem's lexer warns.
+priv fn Configured.parser_offenses(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let source: [u8] = file.source.raw
+    let commands: Vec<u64> = if cop.numparam_commands { numparam_commands(file.nodes(), source, cop.numparams) } else { [] }
+    let candidates = if commands.is_empty() { candidates_in(file.nodes(), source) } else { candidates_with_commands(file, commands) }
+    [offense(it, it.operator, source.len()) for it in candidates if (it.prefixed || it.is_send) && lexer_warns(source, it.selector_end, it.begin, it.operator)]
 }
 
-pub fn Collector.on_yield(mut self_: Collector, self__cx: CollectorCx, node: prism.YieldNode) {
-    if node.lparen_loc().is_none() {
-        let end = node.location().end()
-        self_.add(self__cx, node.keyword_loc().end(), end, false, node.arguments(), Option<prism.Node>.None)
-    }
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Collector.visit(mut self_: Collector, self__cx: CollectorCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn Collector.visit_direct(mut self_: Collector, self__cx: CollectorCx, node: prism.Node) {
-    match node.kind() {
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .SuperNode => self_.visit_super_node(self__cx, rs.opt.unwrap(node.as_super_node()))
-        .YieldNode => self_.visit_yield_node(self__cx, rs.opt.unwrap(node.as_yield_node()))
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn Collector.visit_below(mut self_: Collector, self__cx: CollectorCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn Collector.visit_call_node(mut self_: Collector, self__cx: CollectorCx, node: prism.CallNode) {
-    self_.on_call(self__cx, node)
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Collector.visit_super_node(mut self_: Collector, self__cx: CollectorCx, node: prism.SuperNode) {
-    self_.on_super(self__cx, node)
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Collector.visit_yield_node(mut self_: Collector, self__cx: CollectorCx, node: prism.YieldNode) {
-    self_.on_yield(self__cx, node)
-    self_.visit_below(self__cx, node.as_node())
-}
-
-/// The index of a numbered parameter name (`_1`..`_9`).
-pub fn numparam(name: [u8]) -> Option<u64> {
-    match name {
-        s3_ if s3_.len() == 2 && s3_[0] == '_' && (s3_[1] >= '1' && s3_[1] <= '9') => {
-            let d = s3_[1]
-            .Some((d - '1').to_u64())
-        }
+/// The operator of a Prism warning that both Prism translations map to
+/// `:ambiguous_prefix`.
+priv fn warned_operator(message: str) -> Option<str> {
+    match message {
+        "ambiguous `*` has been interpreted as an argument prefix" => .Some("*")
+        "ambiguous `**` has been interpreted as an argument prefix" => .Some("**")
+        "ambiguous `&` has been interpreted as an argument prefix" => .Some("&")
+        "ambiguous first argument; put parentheses or a space even after `-` operator" => .Some("-")
+        "ambiguous first argument; put parentheses or a space even after `+` operator" => .Some("+")
         _ => .None
     }
 }
 
-/// Parser's `w_space+` from `at`: spaces, tabs, `\v`, `\f`, `\r` and
-/// backslash-newlines. Returns the end of the run.
-pub fn skip_w_space(src: [u8], at: u64) -> u64 {
-    let at = at
-    loop {
-        match rs.bytes.slice(src, at, src.len()) {
-            .Some(s4_) if s4_.len() >= 1 && (s4_[0] == ' ' || s4_[0] == '\t' || s4_[0] == '\x0b' || s4_[0] == '\x0c' || s4_[0] == '\r') => { at += 1 }
-            .Some(s5_) if s5_.len() >= 2 && s5_[0] == '\\' && s5_[1] == '\n' => { at += 2 }
-            .Some(s6_) if s6_.len() >= 3 && s6_[0] == '\\' && s6_[1] == '\r' && s6_[2] == '\n' => { at += 3 }
-            _ => return at
-        }
-    }
-}
-
-/// How Parser's lexer (in `expr_arg`, after an identifier that is not a
-/// local) reads what follows `_N` ending at `end`.
-@derive(Copy, Eq)
-pub enum After {
-    /// Whitespace and an operator it warns about: a command call.
-    Prefix
-    /// Whitespace and another start of a command argument: `[` (`tLBRACK`),
-    /// `::` (`tCOLON3`), `%`/`/` not followed by a space or `=` (a literal),
-    /// `<<` starting a heredoc.
-    Command
-    /// Anything else: the parser reduces `_N` as a variable.
-    Variable
-}
-
-pub fn after_numparam(src: [u8], end: u64) -> After {
-    let begin = skip_w_space(src, end)
-    if begin == end { return After.Variable }
-    let rest = src[begin..]
-    let op = match rest {
-        s7_ if s7_.len() >= 2 && s7_[0] == '*' && s7_[1] == '*' => Option.Some("**")
-        s8_ if s8_.len() >= 1 && s8_[0] == '*' => Option.Some("*")
-        s9_ if s9_.len() >= 1 && s9_[0] == '&' => Option.Some("&")
-        s10_ if s10_.len() >= 1 && s10_[0] == '-' => Option.Some("-")
-        s11_ if s11_.len() >= 1 && s11_[0] == '+' => Option.Some("+")
-        _ => Option<str>.None
-    }
-    if op is .Some(op) {
-        return if parser_warns(src, end, begin, op) { After.Prefix } else { After.Variable }
-    }
-    let command = match rest {
-        s12_ if s12_.len() >= 1 && s12_[0] == '[' => true
-        s13_ if s13_.len() >= 2 && s13_[0] == ':' && s13_[1] == ':' => true
-        s14_ if s14_.len() >= 2 && (s14_[0] == '%' || s14_[0] == '/') => {
-            let c = s14_[1]
-            !match c {
-                ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '=' => true
-                _ => false
-            }
-        }
-        s15_ if s15_.len() >= 2 && s15_[0] == '<' && s15_[1] == '<' => {
-            let tail = s15_[2..s15_.len()]
-            let tail = match tail {
-                s16_ if s16_.len() >= 1 && (s16_[0] == '~' || s16_[0] == '-') => {
-                    let t = s16_[1..s16_.len()]
-                    t
-                }
-                t => t
-            }
-            match tail {
-                s17_ if s17_.len() >= 1 && (rs.byte.is_ascii_alphabetic(s17_[0]) || s17_[0] == '_' || s17_[0] >= 0x80 || match s17_[0] {
-                    '"' | '\'' | '`' => true
-                    _ => false
-                }) => true
-                _ => false
-            }
-        }
-        _ => false
-    }
-    if command { After.Command } else { After.Variable }
-}
-
-/// What [NumparamScan] reads but never changes.
-@derive(Copy)
-pub struct NumparamScanCx {
-    src: [u8]
-}
-
-/// Finds the `_N` that Parser's lexer (before Ruby 3.2) reads as a method
-/// name taking command arguments, by what follows each ([`after_numparam`])
-/// and whether the parser has declared it by then. Prism's lexer reads any
-/// `_N` as a local (`_1 -1` is a subtraction even in a `def`), and a `_N`
-/// it reads as a command call (`_1 x`) is one for Parser too: it declares
-/// nothing.
-///
-/// Prism's visiting order is not the source order (`a if _1` visits the
-/// condition first), so the occurrences are collected with their scopes
-/// and resolved in source order afterwards ([`commands`]).
-pub struct NumparamScan {
-    /// The open scopes (`static_env`): ids, and whether each is a block.
-    scopes: Vec<(u64, bool)>
-    next_scope: u64
-    occurrences: Vec<Occurrence>
-}
-
-pub struct Occurrence {
-    begin: u64
-    index: u64
-    /// The scopes whose locals it sees, innermost first: the blocks up to
-    /// and including the nearest `def`/`class`/`module`/program scope.
-    chain: Vec<u64>
-    /// Inside a block or lambda, however far out (Parser's
-    /// `in_dynamic_block?`, which a `def` or `class` does not reset).
-    in_block: bool
-    after: After
-}
-
-pub fn NumparamScan.scoped(mut self_: NumparamScan, self__cx: NumparamScanCx, dynamic: bool, f: (mut NumparamScan, NumparamScanCx) -> ()) {
-    self_.next_scope += 1
-    self_.scopes.push((self_.next_scope, dynamic))
-    f(mut self_, self__cx)
-    let _ = self_.scopes.try_pop()
-}
-
-pub fn NumparamScan.occurrence(mut self_: NumparamScan, self__cx: NumparamScanCx, begin: u64, end: u64, name: [u8]) {
-    let .Some(index) = numparam(name) else { return }
-    let chain: Vec<u64> = []
-    let v19_ = self_.scopes
-    for i18_ in 0..v19_.len() {
-        let (id, dynamic) = v19_[v19_.len() - 1 - i18_]
-        chain.push(id)
-        if !dynamic { break }
-    }
-    self_.occurrences.push(Occurrence { begin, index, chain, in_block: self_.scopes.any({ p22_ =>
-        let (_, dynamic) = p22_
-        dynamic
-    }), after: after_numparam(self__cx.src, end) })
-}
-
-/// The starts of the `_N` that are command calls with an ambiguous
-/// first argument. Any other `_N` that is not a command call, inside a
-/// block however far out (`in_dynamic_block?`), declares it
-/// (`try_declare_numparam`, from Ruby 2.7) in the innermost scope, for
-/// the rest of that scope and the blocks in it.
-pub fn NumparamScan.commands(move self_: NumparamScan, self__cx: NumparamScanCx, numparams: bool) -> Vec<u64> {
-    rs.seq.sort_by_key(mut self_.occurrences, { o => o.begin })
-    let declared: Vec<(u64, u64)> = []
-    let out: Vec<u64> = []
-    for o in self_.occurrences {
-        let seen = declared.any({ p25_ =>
-            let (i, scope_) = p25_
-            i == o.index && o.chain.contains(scope_)
-        })
-        match o.after {
-            After.Prefix if !seen => out.push(o.begin)
-            After.Command if !seen => {}
-            _ => {
-                if numparams && o.in_block { declared.push((o.index, o.chain[0])) }
-            }
-        }
-    }
-    out
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn NumparamScan.visit(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn NumparamScan.visit_direct(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.Node) {
-    match node.kind() {
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .ImplicitNode => self_.visit_implicit_node(self__cx, rs.opt.unwrap(node.as_implicit_node()))
-        .LocalVariableReadNode => self_.visit_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_local_variable_read_node()))
-        .BlockNode => self_.visit_block_node(self__cx, rs.opt.unwrap(node.as_block_node()))
-        .LambdaNode => self_.visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
-        .DefNode => self_.visit_def_node(self__cx, rs.opt.unwrap(node.as_def_node()))
-        .ClassNode => self_.visit_class_node(self__cx, rs.opt.unwrap(node.as_class_node()))
-        .ModuleNode => self_.visit_module_node(self__cx, rs.opt.unwrap(node.as_module_node()))
-        .SingletonClassNode => self_.visit_singleton_class_node(self__cx, rs.opt.unwrap(node.as_singleton_class_node()))
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn NumparamScan.visit_below(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn NumparamScan.visit_call_node(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.CallNode) {
-    // Outside a block, `_1` is a method call for Prism as well.
-    if node.is_variable_call() {
-        let loc = node.location()
-        self_.occurrence(self__cx, loc.start(), loc.end(), node.name().as_slice())
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn NumparamScan.visit_implicit_node(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.ImplicitNode) {
-    // `{_1:}`: Parser's `pair_label` reads the value through `accessible`.
-    if node.value().as_call_node() is .Some(call) && call.receiver().is_none() && call.message_loc() is .Some(m) {
-        self_.occurrence(self__cx, m.start(), m.end(), call.name().as_slice())
-        return
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn NumparamScan.visit_local_variable_read_node(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.LocalVariableReadNode) {
-    let loc = node.location()
-    self_.occurrence(self__cx, loc.start(), loc.end(), node.name().as_slice())
-}
-
-pub fn NumparamScan.visit_block_node(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.BlockNode) {
-    self_.scoped(self__cx, true, { s, s_cx => s.visit_below(s_cx, node.as_node()) })
-}
-
-pub fn NumparamScan.visit_lambda_node(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.LambdaNode) {
-    self_.scoped(self__cx, true, { s, s_cx => s.visit_below(s_cx, node.as_node()) })
-}
-
-// Parser pushes the new scope (`local_push`) after a singleton `def`'s
-// receiver, a `class`'s path and superclass and `class <<`'s object.
-pub fn NumparamScan.visit_def_node(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.DefNode) {
-    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
-    self_.scoped(self__cx, false, { s, s_cx => ({
-        if node.parameters() is .Some(p) { s.visit_direct(s_cx, p.as_node()) }
-        if node.body() is .Some(b) { s.visit(s_cx, b) }
-    }) })
-}
-
-pub fn NumparamScan.visit_class_node(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.ClassNode) {
-    self_.visit(self__cx, node.constant_path())
-    if node.superclass() is .Some(sup) { self_.visit(self__cx, sup) }
-    self_.scoped(self__cx, false, { s, s_cx => ({ if node.body() is .Some(b) { s.visit(s_cx, b) } }) })
-}
-
-pub fn NumparamScan.visit_module_node(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.ModuleNode) {
-    self_.visit(self__cx, node.constant_path())
-    self_.scoped(self__cx, false, { s, s_cx => ({ if node.body() is .Some(b) { s.visit(s_cx, b) } }) })
-}
-
-pub fn NumparamScan.visit_singleton_class_node(mut self_: NumparamScan, self__cx: NumparamScanCx, node: prism.SingletonClassNode) {
-    self_.visit(self__cx, node.expression())
-    self_.scoped(self__cx, false, { s, s_cx => ({ if node.body() is .Some(b) { s.visit(s_cx, b) } }) })
-}
-
-/// Prism's warning messages for the diagnostics both Prism translations map
-/// to `:ambiguous_prefix`.
-pub fn prism_prefix(message: [u8]) -> Option<str> {
-    .Some(match message {
-        k26_ if k26_ == b"ambiguous `*` has been interpreted as an argument prefix" => "*"
-        k27_ if k27_ == b"ambiguous `**` has been interpreted as an argument prefix" => "**"
-        k28_ if k28_ == b"ambiguous `&` has been interpreted as an argument prefix" => "&"
-        k29_ if k29_ == b"ambiguous first argument; put parentheses or a space even after `-` operator" => "-"
-        k30_ if k30_ == b"ambiguous first argument; put parentheses or a space even after `+` operator" => "+"
-        _ => return .None
-    })
-}
-
-/// Parser's `w_space`: a space character or a backslash-newline.
-pub fn whitespace_only(gap: [u8]) -> bool {
-    let i: u64 = 0
-    while i < gap.len() {
-        match gap[i] {
-            ' ' | '\t' | '\x0b' | '\x0c' | '\r' => { i += 1 }
-            '\\' if rs.seq.get(gap, i + 1) == Option.Some('\n') => { i += 2 }
-            '\\' if rs.seq.get(gap, i + 1) == Option.Some('\r') && rs.seq.get(gap, i + 2) == Option.Some('\n') => { i += 3 }
-            _ => return false
-        }
-    }
-    !gap.is_empty()
-}
-
-/// Whether Parser's lexer warns about the operator `op` at `begin`, given
-/// the call's selector ends at `selector_end`.
-pub fn parser_warns(src: [u8], selector_end: u64, begin: u64, op: str) -> bool {
-    if !whitespace_only(src[selector_end..begin]) { return false }
-    // A longer match (`operator_arithmetic` followed by `=` or a space,
-    // `&&`, `&.`, `->`, `**`) resolves the operator as binary instead.
-    match rs.seq.get(src, begin + op.len()) {
-        .Some('=' | ' ' | '\t' | '\r' | '\n' | '\x0b' | '\x0c') => false
-        .Some('>') => op != "-"
-        .Some('&' | '.') => op != "&"
-        .Some('*') => op != "*"
-        _ => true
-    }
-}
-
-pub fn message(op: str) -> str {
-    let (actual, possible) = match op {
+priv fn offense(candidate: Candidate, operator: str, source_len: u64) -> rn.offense.Offense {
+    let (actual, possible) = match operator {
         "+" => ("positive number", "an addition")
         "-" => ("negative number", "a subtraction")
         "*" => ("splat", "a multiplication")
         "&" => ("block", "a binary AND")
         _ => ("keyword splat", "an exponent")
     }
-    "Ambiguous ${actual} operator. Parenthesize the method arguments if it's surely a ${actual} operator, or add a whitespace to the right of the `${op}` if it should be ${possible}."
+    let message = "Ambiguous ${actual} operator. Parenthesize the method arguments if it's surely a ${actual} operator, or add a whitespace to the right of the `${operator}` if it should be ${possible}."
+    let offense = rn.shapes.offense(COP_NAME, .Warning, move message, candidate.begin, candidate.begin + operator.len(), .None)
+    // `add_parentheses`
+    let corrector = rn.corrector.Corrector.new(source_len)
+    let _ = corrector.remove(candidate.selector_end, candidate.selector_end + 1)
+    let _ = corrector.insert_before(candidate.selector_end, candidate.selector_end + 1, "(")
+    let _ = corrector.insert_after(candidate.node_end, candidate.node_end, ")")
+    offense.corrected_with(move corrector)
 }
 
-/// Every two-byte local variable and parameter name in the file, from each
-/// scope's `locals`.
-pub struct Locals {
-    /// Each name as `two_bytes`.
-    f0: Set<u16>
+/// A call without parentheses whose first argument, at `begin`, starts with
+/// an operator.
+struct Candidate {
+    begin: u64
+    operator: str
+    /// The first argument is a `splat`, `block_pass` or `kwsplat`. An anonymous
+    /// `*` or `**` is not: only the search for a `send` finds it.
+    prefixed: bool
+    /// End of the selector (`loc.selector`, or `loc.keyword`).
+    selector_end: u64
+    /// End of the Parser node (without a literal block).
+    node_end: u64
+    /// Not a `csend`, `super` or `yield`.
+    is_send: bool
 }
 
-pub fn two_bytes(a: u8, b: u8) -> u16 { (a.to_u16() << 8) | b.to_u16() }
+priv fn candidates_in(nodes: rn.cops.nodes.NodeIndex, source: [u8]) -> Vec<Candidate> {
+    let candidates: Vec<Candidate> = []
+    for id in nodes.ids_of_any([.CallNode, .SuperNode, .YieldNode]) {
+        if candidate(nodes.node(id), source) is .Some(found) { candidates.push(move found) }
+    }
+    move candidates
+}
 
-pub fn Locals.add(mut self_: Locals, locals: prism.ConstantList) {
-    for l in locals.iter() {
-        let n = l.as_slice()
-        if n.len() == 2 { let _ = self_.f0.insert(two_bytes(n[0], n[1])) }
+priv fn candidate(node: prism.Node, source: [u8]) -> Option<Candidate> {
+    let (arguments, block, selector) = if node.as_call_node() is .Some(call) {
+        // After the operator of `a + -1`, which has a receiver but no dot, the
+        // lexer expects an operand.
+        if call.opening_loc().is_some() || (call.receiver().is_some() && call.call_operator_loc().is_none()) { return .None }
+        (call.arguments(), call.block(), call.message_loc()?)
+    } else if node.as_super_node() is .Some(call) {
+        if call.lparen_loc().is_some() { return .None }
+        (call.arguments(), call.block(), call.keyword_loc())
+    } else {
+        let call = node.as_yield_node()?
+        if call.lparen_loc().is_some() { return .None }
+        (call.arguments(), Option<prism.Node>.None, call.keyword_loc())
+    }
+    let passed_block = block.filter({ given => given.kind() == .BlockArgumentNode })
+    let first = if arguments is .Some(given) { given.arguments().at(0) } else { passed_block? }
+    let (operator, prefixed) = prefix_operator(first, source)?
+    let node_end = if passed_block is .Some(last) { last.location().end() } else { arguments?.location().end() }
+    let is_send = node.as_call_node() is .Some(call) && !call.is_safe_navigation()
+    .Some(Candidate { begin: first.location().start(), operator, prefixed, selector_end: selector.end(), node_end, is_send })
+}
+
+/// The operator that a first argument starts with, and whether the argument is
+/// a splat or a block pass with a value.
+priv fn prefix_operator(argument: prism.Node, source: [u8]) -> Option<(str, bool)> {
+    if argument.kind() == .BlockArgumentNode { return .Some(("&", true)) }
+    if argument.as_splat_node() is .Some(splat) { return .Some(("*", splat.expression().is_some())) }
+    if argument.as_keyword_hash_node() is .Some(hash) && hash.elements().first() is .Some(first) && first.as_assoc_splat_node() is .Some(splat) {
+        return .Some(("**", splat.value().is_some()))
+    }
+    match source[argument.location().start()] {
+        '+' => .Some(("+", false))
+        '-' => .Some(("-", false))
+        _ => .None
     }
 }
 
-/// Visits a node, with the enter and leave hooks.
-pub fn Locals.visit(mut self_: Locals, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn Locals.visit_direct(mut self_: Locals, node: prism.Node) {
-    match node.kind() {
-        .ProgramNode => self_.visit_program_node(rs.opt.unwrap(node.as_program_node()))
-        .DefNode => self_.visit_def_node(rs.opt.unwrap(node.as_def_node()))
-        .BlockNode => self_.visit_block_node(rs.opt.unwrap(node.as_block_node()))
-        .LambdaNode => self_.visit_lambda_node(rs.opt.unwrap(node.as_lambda_node()))
-        .ClassNode => self_.visit_class_node(rs.opt.unwrap(node.as_class_node()))
-        .ModuleNode => self_.visit_module_node(rs.opt.unwrap(node.as_module_node()))
-        .SingletonClassNode => self_.visit_singleton_class_node(rs.opt.unwrap(node.as_singleton_class_node()))
-        _ => self_.visit_below(node)
+/// Whether Parser's lexer warns about `operator` at `begin`, after a selector
+/// ending at `selector_end`.
+priv fn lexer_warns(source: [u8], selector_end: u64, begin: u64, operator: str) -> bool {
+    if begin == selector_end || skip_space(source, selector_end) != begin { return false }
+    let after = begin + operator.len()
+    if after >= source.len() { return true }
+    // A longer match (`operator_arithmetic` followed by `=` or a space, `&&`,
+    // `&.`, `->`, `**`) makes the operator binary instead.
+    match source[after] {
+        '=' => false
+        '>' => operator != "-"
+        '&' | '.' => operator != "&"
+        '*' => operator != "*"
+        byte => !rn.cops.util.is_space(byte)
     }
 }
 
-pub fn Locals.visit_below(mut self_: Locals, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
+/// The end of Parser's `w_space+` from `begin`: blanks and backslash-newlines.
+priv fn skip_space(source: [u8], begin: u64) -> u64 {
+    let at = begin
+    while at < source.len() {
+        if source[at] != '\n' && rn.cops.util.is_space(source[at]) {
+            at += 1
+        } else if source[at..].starts_with(b"\\\n") {
+            at += 2
+        } else if source[at..].starts_with(b"\\\r\n") {
+            at += 3
+        } else {
+            break
+        }
+    }
+    at
+}
+
+/// The candidates as Parser sees them before Ruby 3.2, where the `_N` at
+/// `commands` are method calls taking arguments. Prism reads each as a local,
+/// so this parses the source again with another name in their place.
+priv fn candidates_with_commands(file: rn.cops.FileContext, commands: [u64]) -> Vec<Candidate> needs { prism.C, rn.cops.Report } {
+    let source: [u8] = file.source.raw
+    let .Some(name) = unused_name(file.nodes()) else {
+        // Hundreds of distinct two-byte locals: say so rather than silently
+        // reading Prism's shape.
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "RuntimeError", message: "no free two-byte identifier for the numbered-parameter reparse" })
+        return candidates_in(file.nodes(), source)
+    }
+    let renamed = source.to_vec()
+    for at in commands {
+        renamed[at] = name[0]
+        renamed[at + 1] = name[1]
+    }
+    let tree = prism.parse_latest(renamed)
+    if tree.is_failure() { return candidates_in(file.nodes(), source) }
+    candidates_in(rn.cops.nodes.NodeIndex.of_tree(tree), source)
+}
+
+/// A two-byte name that is no local or parameter anywhere in the file (so it
+/// still reads as a method call), in ASCII (so valid in any source encoding).
+priv fn unused_name(nodes: rn.cops.nodes.NodeIndex) -> Option<[u8; 2]> {
+    let used: Set<(u8, u8)> = Set.new()
+    for id in nodes.ids_of_any([.ProgramNode, .DefNode, .BlockNode, .LambdaNode, .ClassNode, .ModuleNode, .SingletonClassNode]) {
+        let .Some(locals) = locals_of(nodes.node(id)) else { continue }
+        for i in 0..locals.len() {
+            let name = locals.at(i).as_slice()
+            if name.len() == 2 { let _ = used.insert((name[0], name[1])) }
+        }
+    }
+    for first in b"abcdefghijklmnopqrstuvwxyz" {
+        for second in b"abcdefghijklmnopqrstuvwxyz0123456789_" {
+            let name: [u8; 2] = [first, second]
+            let is_keyword = name[..] == b"do" || name[..] == b"if" || name[..] == b"in" || name[..] == b"or"
+            if !is_keyword && !used.contains((first, second)) { return .Some(name) }
+        }
+    }
+    .None
+}
+
+priv fn locals_of(scope: prism.Node) -> Option<prism.ConstantList> {
+    match scope.kind() {
+        .ProgramNode => .Some(scope.as_program_node()?.locals())
+        .DefNode => .Some(scope.as_def_node()?.locals())
+        .BlockNode => .Some(scope.as_block_node()?.locals())
+        .LambdaNode => .Some(scope.as_lambda_node()?.locals())
+        .ClassNode => .Some(scope.as_class_node()?.locals())
+        .ModuleNode => .Some(scope.as_module_node()?.locals())
+        .SingletonClassNode => .Some(scope.as_singleton_class_node()?.locals())
+        _ => .None
     }
 }
 
-pub fn Locals.visit_program_node(mut self_: Locals, n: prism.ProgramNode) {
-    self_.add(n.locals())
-    self_.visit_below(n.as_node())
+/// A `_1` to `_9` that reads as a name.
+struct Numparam {
+    begin: u64
+    digit: u8
+    /// The scopes whose locals it sees, innermost first: the blocks up to and
+    /// including the nearest `def`, `class`, `module` or program.
+    scopes: Vec<u32>
+    /// Inside a block or lambda, however far out (Parser's
+    /// `in_dynamic_block?`, which a `def` or `class` does not reset).
+    in_block: bool
+    after: After
 }
 
-pub fn Locals.visit_def_node(mut self_: Locals, n: prism.DefNode) {
-    self_.add(n.locals())
-    self_.visit_below(n.as_node())
-}
-
-pub fn Locals.visit_block_node(mut self_: Locals, n: prism.BlockNode) {
-    self_.add(n.locals())
-    self_.visit_below(n.as_node())
-}
-
-pub fn Locals.visit_lambda_node(mut self_: Locals, n: prism.LambdaNode) {
-    self_.add(n.locals())
-    self_.visit_below(n.as_node())
-}
-
-pub fn Locals.visit_class_node(mut self_: Locals, n: prism.ClassNode) {
-    self_.add(n.locals())
-    self_.visit_below(n.as_node())
-}
-
-pub fn Locals.visit_module_node(mut self_: Locals, n: prism.ModuleNode) {
-    self_.add(n.locals())
-    self_.visit_below(n.as_node())
-}
-
-pub fn Locals.visit_singleton_class_node(mut self_: Locals, n: prism.SingletonClassNode) {
-    self_.add(n.locals())
-    self_.visit_below(n.as_node())
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
-    let src = file.source.raw[..]
-    let (c, c_cx) = (Collector { found: Map.new(), begins: [] }, CollectorCx { src })
+/// The starts of the `_N` that Parser's lexer (before Ruby 3.2) reads as a
+/// method name with an ambiguous first argument, judging by what follows each
+/// ([after_numparam]) and whether the parser has declared it by then. Any other
+/// `_N` inside a block that is not a command call declares it
+/// (`try_declare_numparam`, from Ruby 2.7) in the innermost scope, for the rest
+/// of that scope and the blocks in it.
+///
+/// Prism's lexer reads any `_N` as a local (`_1 -1` is a subtraction even in a
+/// `def`), and a `_N` it reads as a command call (`_1 x`) is one for Parser
+/// too: it declares nothing.
+priv fn numparam_commands(nodes: rn.cops.nodes.NodeIndex, source: [u8], declares: bool) -> Vec<u64> {
+    let numparams: Vec<Numparam> = []
+    for id in nodes.ids_of_any([.CallNode, .LocalVariableReadNode]) {
+        if numparam_at(nodes, id, source) is .Some(numparam) { numparams.push(move numparam) }
+    }
+    // Prism's order is not the source's: `a if _1` has the condition first.
+    numparams.sort_by_key({ numparam => numparam.begin })
+    let declared: Vec<(u8, u32)> = []
     let commands: Vec<u64> = []
-    if self_.numparam_commands {
-        let (scan, scan_cx) = (NumparamScan { scopes: [(0, false)], next_scope: 0, occurrences: [] }, NumparamScanCx { src })
-        scan.visit(scan_cx, file.parse.node())
-        commands = scan.commands(scan_cx, self_.numparams)
-    }
-    if commands.is_empty() { c.collect(c_cx, file.nodes()) } else {
-        // A two-byte name that is no local or parameter anywhere in the
-        // file (so it still reads as a method call), in ASCII (so valid
-        // in any source encoding).
-        let locals: Locals = Locals { f0: Set.new() }
-        locals.visit(file.parse.node())
-        let name: Option<[u8; 2]> = .None
-        let seconds = b"abcdefghijklmnopqrstuvwxyz0123456789_"
-        for first in 'a'..='z' {
-            for second in seconds {
-                let n: [u8; 2] = [first.to_u8(), second]
-                let keyword = n[..] == b"do" || n[..] == b"if" || n[..] == b"in" || n[..] == b"or"
-                if keyword || locals.f0.contains(two_bytes(n[0], n[1])) { continue }
-                name = .Some(n)
-                break
-            }
-            if name.is_some() { break }
+    for numparam in numparams {
+        let is_declared = declared.any({ known => known.0 == numparam.digit && numparam.scopes.contains(known.1) })
+        if numparam.after == .Variable || is_declared {
+            if declares && numparam.in_block { declared.push((numparam.digit, numparam.scopes[0])) }
+        } else if numparam.after == .Operator {
+            commands.push(numparam.begin)
         }
-        if name.is_none() {
-            // Hundreds of distinct two-byte locals: say so rather than
-            // silently reading Prism's (non-Parser) shape.
-            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option<u64>.None, column: Option<u64>.None, class: "RuntimeError", message: "no free two-byte identifier for the numbered-parameter reparse" })
-        }
-        let reparse = (match name { .Some(name) => Option<Vec<u8>>.Some(({
-            let renamed = src.to_vec()
-            for p in commands {
-                renamed[p] = name[0]
-                renamed[p + 1] = name[1]
-            }
-            renamed
-        })), .None => Option<Vec<u8>>.None })
-        let reparse = (match reparse { .Some(x46_) => Option.Some(prism.parse_latest(x46_)), .None => Option<prism.Tree>.None })
-        if reparse is .Some(r) && r.errors().len() == 0 { c.visit(c_cx, r.node()) } else { c.collect(c_cx, file.nodes()) }
     }
-    // The diagnostics, as (operator begin, prefix).
-    let diagnostics: Vec<(u64, str)> = match self_.engine {
-        Engine.Prism => ({
-            let o49_: Vec<(u64, str)> = []
-            for w in file.parse.warnings() {
-                let .Some(x48_) = rs.run({ () -> Option<(u64, str)> =>
-                    let prefix = (match prism_prefix(w.message()) { .Some(t50_) => t50_, .None => return .None })
-                    Option.Some((w.location().start(), move prefix))
-                }) else { continue }
-                o49_.push(x48_)
-            }
-            o49_
-        })
-        Engine.Parser => ({
-            let o52_: Vec<(u64, str)> = []
-            for begin in c.begins {
-                let .Some(cand) = c.found.get_view(begin) else { continue }
-                if !parser_warns(src, cand.selector_end, begin, cand.op) { continue }
-                o52_.push((begin, cand.op.clone()))
-            }
-            o52_
-        })
+    move commands
+}
+
+priv fn numparam_at(nodes: rn.cops.nodes.NodeIndex, id: u32, source: [u8]) -> Option<Numparam> {
+    let node = nodes.node(id)
+    let (name, location) = if node.as_local_variable_read_node() is .Some(local) {
+        (local.name().as_slice(), local.location())
+    } else {
+        // Outside a block `_1` is a method call for Prism as well. Parser reads
+        // the value of `{_1:}` like a variable (`pair_label`).
+        let call = node.as_call_node()?
+        let is_shorthand = nodes.parent_node(id) is .Some(parent) && parent.kind() == .ImplicitNode && call.receiver().is_none()
+        if is_shorthand { (call.name().as_slice(), call.message_loc()?) } else if call.is_variable_call() { (call.name().as_slice(), call.location()) } else { return .None }
     }
-    let seen: Set<(u64, u64)> = Set.new()
-    let out: Vec<rn.offense.Offense> = []
-    for (begin, prefix) in diagnostics {
-        let .Some(cand) = c.found.get_view(begin) else { continue }
-        // `find_offense_node_by`: a `splat`/`block_pass`/`kwsplat` here,
-        // else a `send` whose first argument starts with the prefix.
-        let found = match cand.arg {
-            Arg.Prefixed => true
-            Arg.Other => cand.send && src[begin..].starts_with(prefix)
+    if name.len() != 2 || name[0] != '_' || name[1] < '1' || name[1] > '9' { return .None }
+
+    let scopes: Vec<u32> = []
+    let in_block = false
+    let sees_outer = true
+    let child = id
+    while nodes.parent(child) is .Some(parent) {
+        let kind = nodes.kind(parent)
+        let is_block = kind == .BlockNode || kind == .LambdaNode
+        if is_block || opens_scope(nodes, parent, child) {
+            if sees_outer { scopes.push(parent) }
+            sees_outer = sees_outer && is_block
+            in_block = in_block || is_block
         }
-        let end = begin + prefix.len()
-        if !found || !seen.insert((begin, end)) { continue }
-        let corrector = rn.corrector.Corrector.new(src.len())
-        let s = cand.selector_end
-        let ok = corrector.remove(s, s + 1).is_ok() && corrector.insert_before(s, s + 1, "(").is_ok() && corrector.insert_after(cand.node_end, cand.node_end, ")").is_ok()
-        let o = rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, message(prefix), begin, end, Option<Vec<rn.offense.Edit>>.None)
-        if ok {
-            o.correctable = true
-            o.corrector = Option.Some(move corrector)
-        }
-        out.push(move o)
+        child = parent
     }
-    out
+    if sees_outer { scopes.push(nodes.root()) }
+    .Some(Numparam { begin: location.start(), digit: name[1], scopes: move scopes, in_block, after: after_numparam(source, location.end()) })
+}
+
+/// Whether `child` is in the scope of its parent, a `def`, `class` or `module`.
+/// Parser pushes the scope (`local_push`) after a singleton `def`'s receiver, a
+/// `class`'s path and superclass and `class <<`'s object.
+priv fn opens_scope(nodes: rn.cops.nodes.NodeIndex, parent: u32, child: u32) -> bool {
+    let scope = nodes.node(parent)
+    if scope.as_def_node() is .Some(def) { return !(def.receiver() is .Some(receiver) && receiver.index() == child) }
+    let body = if scope.as_class_node() is .Some(class) {
+        class.body()
+    } else if scope.as_module_node() is .Some(module) {
+        module.body()
+    } else if scope.as_singleton_class_node() is .Some(class) {
+        class.body()
+    } else {
+        return false
+    }
+    body is .Some(body) && body.index() == child
+}
+
+/// How Parser's lexer (in `expr_arg`, after an identifier that is not a local)
+/// reads what follows a `_N`.
+@derive(Copy, Eq)
+enum After {
+    /// Whitespace and an operator it warns about: a command call.
+    Operator
+    /// Whitespace and another start of a command argument: `[` (`tLBRACK`),
+    /// `::` (`tCOLON3`), `%` or `/` not followed by a space or `=` (a literal),
+    /// `<<` starting a heredoc.
+    Command
+    /// Anything else: the parser reduces `_N` as a variable.
+    Variable
+}
+
+priv fn after_numparam(source: [u8], end: u64) -> After {
+    let begin = skip_space(source, end)
+    if begin == end || begin == source.len() { return .Variable }
+    let rest = source[begin..]
+    if operator_at(rest) is .Some(operator) {
+        return if lexer_warns(source, end, begin, operator) { .Operator } else { .Variable }
+    }
+    let is_command = match rest[0] {
+        '[' => true
+        ':' => rest.starts_with(b"::")
+        '%' | '/' => rest.len() > 1 && rest[1] != '=' && !rn.cops.util.is_space(rest[1])
+        '<' => rest.starts_with(b"<<") && starts_heredoc(rest[2..])
+        _ => false
+    }
+    if is_command { .Command } else { .Variable }
+}
+
+priv fn operator_at(rest: [u8]) -> Option<str> {
+    match rest[0] {
+        '*' => .Some(if rest.starts_with(b"**") { "**" } else { "*" })
+        '&' => .Some("&")
+        '-' => .Some("-")
+        '+' => .Some("+")
+        _ => .None
+    }
+}
+
+/// Whether what follows a `<<` is a heredoc's identifier.
+priv fn starts_heredoc(rest: [u8]) -> bool {
+    let at: u64 = if rest.starts_with(b"~") || rest.starts_with(b"-") { 1 } else { 0 }
+    if at >= rest.len() { return false }
+    let byte = rest[at]
+    byte == '"' || byte == '\'' || byte == '`' || byte == '_' || byte >= 0x80 || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
 }

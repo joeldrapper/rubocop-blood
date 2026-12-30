@@ -4,23 +4,12 @@ pub const COP_NAME: str = "Style/RedundantSelfAssignment"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantSelfAssignment), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 9 src+default repos, scratch dirs (Safe/SafeAutoCorrect/AutoCorrect, Ruby 2.7/3.3/3.4, parser_whitequark, CRLF, Latin-1, &., numbered/it blocks, heredocs, anonymous forwarding) and native autocorrect -a/-A on specs and scratch dirs, -a and -A on the full corpus; setters called as methods (`a.[]=(a.[].concat(x))`) crash upstream: same cop error" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct RedundantSelfAssignment {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let safe = rn.runner.correct.safe_autocorrect(cop_config)
+    .Ok(.StyleRedundantSelfAssignment(Box.new(Configured { safe, engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config) })))
 }
-
-pub fn RedundantSelfAssignment.name(self_: RedundantSelfAssignment) -> str from {} { COP_NAME }
-
-pub fn RedundantSelfAssignment.configure(self_: RedundantSelfAssignment, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // The cop reads no parameters; `Severity` and `AutoCorrect` are
-    // applied by the runner. `Offense#correction_safe` is
-    // `safe_autocorrect?`: `cop_config.fetch('Safe', true) &&
-    // cop_config.fetch('SafeAutoCorrect', true)` (`Safe: false` by default).
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantSelfAssignment(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect"), engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config) })))
-}
-
-pub fn RedundantSelfAssignment.native_autocorrect(self_: RedundantSelfAssignment) -> bool { true }
 
 @derive(Copy)
 pub struct Configured {
@@ -28,186 +17,163 @@ pub struct Configured {
     engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
 }
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    let path = file.path
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
     let errors: Vec<u64> = []
-    let offenses = check(file.source, file.nodes(), self_.engine, path, mut errors)
-    let idx = file.source.line_index()
+    let offenses = check(file.source, file.nodes(), cop.engine, std.bytes.of_str(file.path), mut errors)
     for at in errors {
-        let (line, column) = idx.line_col(at)
-        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "RuntimeError", message: "Expected a Source::Range, got nil (call `add_global_offense`)" })
+        let (line, column) = file.source.line_index().line_col(at)
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "RuntimeError", message: "Expected a Source::Range, got nil (call `add_global_offense`)" })
     }
-    for o in mut offenses { o.correction_safe = self_.safe }
+    for offense in mut offenses { offense.correction_safe = cop.safe }
     offenses
 }
 
 /// `METHODS_RETURNING_SELF`.
-pub const METHODS_RETURNING_SELF: [[u8]; 25] = [b"append", b"clear", b"collect!", b"compare_by_identity", b"concat", b"delete_if", b"fill", b"initialize_copy", b"insert", b"keep_if", b"map!", b"merge!", b"prepend", b"push", b"rehash", b"replace", b"reverse!", b"rotate!", b"shuffle!", b"sort!", b"sort_by!", b"transform_keys!", b"transform_values!", b"unshift", b"update"]
+priv const METHODS_RETURNING_SELF: [[u8]; 25] = [b"append", b"clear", b"collect!", b"compare_by_identity", b"concat", b"delete_if", b"fill", b"initialize_copy", b"insert", b"keep_if", b"map!", b"merge!", b"prepend", b"push", b"rehash", b"replace", b"reverse!", b"rotate!", b"shuffle!", b"sort!", b"sort_by!", b"transform_keys!", b"transform_values!", b"unshift", b"update"]
 
 /// `Node.COMPARISON_OPERATORS` that end with `=`.
-pub const COMPARISONS: [[u8]; 5] = [b"==", b"===", b"!=", b"<=", b">="]
+priv const COMPARISONS: [[u8]; 5] = [b"==", b"===", b"!=", b"<=", b">="]
 
-pub fn method_returning_self(name: [u8]) -> bool { rs.seq.contains(METHODS_RETURNING_SELF, name) }
+priv fn returns_self(name: [u8]) -> bool { std.slice.any(METHODS_RETURNING_SELF, { method => method == name }) }
 
 /// Runs the cop over one parsed file. `engine` and `path` are how upstream
-/// builds the file's AST ([`parser_eq.Options`]). Pushes onto `errors` the
-/// start of each setter whose callback raises upstream (`add_offense(nil)`).
+/// builds the file's AST ([`parser_eq.Options`]). Pushes onto `errors` the start
+/// of each setter whose callback raises upstream (`add_offense(nil)`).
 pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine, path: [u8], mut errors: Vec<u64>) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { buffer: rs.Once {}, offenses: [], errors: [], eq: rn.cops.style_redundant_self_assignment.parser_eq.Options { source: source.raw, path, engine, forwarding: 0 } }, CheckerCx { source, src: source.raw })
+    let checker = Checker { source, nodes, options: rn.cops.style_redundant_self_assignment.parser_eq.Options { source: source.raw, path, engine, forwarding: 0 }, offenses: [] }
     for id in nodes.ids_of_any([prism.Kind.LocalVariableWriteNode, prism.Kind.InstanceVariableWriteNode, prism.Kind.ClassVariableWriteNode, prism.Kind.GlobalVariableWriteNode, prism.Kind.CallNode]) {
-        let n = nodes.node(id)
-        // Only setters (`on_send`) compare receivers.
-        if (match n.as_call_node() { .Some(c) => c.name().as_slice().ends_with(b"="), .None => false }) { v.eq.forwarding = forwarding_at(nodes, id) }
-        if n.as_local_variable_write_node() is .Some(n) { v.visit_local_variable_write_node(v_cx, n) } else if n.as_instance_variable_write_node() is .Some(n) { v.visit_instance_variable_write_node(v_cx, n) } else if n.as_class_variable_write_node() is .Some(n) { v.visit_class_variable_write_node(v_cx, n) } else if n.as_global_variable_write_node() is .Some(n) { v.visit_global_variable_write_node(v_cx, n) } else if n.as_call_node() is .Some(n) { v.visit_call_node(v_cx, n) }
-    }
-    rs.seq.extend(mut errors, v.errors)
-    v.offenses
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    source: view rn.source.SourceFile
-    src: [u8]
-}
-
-pub struct Checker {
-    /// [`rn.source.SourceFile.buffer_source`], computed on first use.
-    buffer: rs.Once
-    offenses: Vec<rn.offense.Offense>
-    /// Byte starts of the setters upstream's `on_send` raises at.
-    errors: Vec<u64>
-    /// How receivers are compared; `forwarding` follows the enclosing
-    /// method.
-    eq: rn.cops.style_redundant_self_assignment.parser_eq.Options
-}
-
-pub fn message(method: [u8]) -> str {
-    "Redundant self assignment detected. Method `${std.text.from_utf8_lossy(method)}` modifies its receiver in place."
-}
-
-/// `Node#source`: the raw range `begin..end` as Parser's buffer holds it
-/// (UTF-8, CRLF as LF).
-pub fn Checker.buffer_slice(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Vec<u8> {
-    match self__cx.source.buffer_source() {
-        .None => self__cx.src[begin..end].to_vec()
-        .Some((buf, map)) => {
-            buf[buffer_slice_at(map, begin)..buffer_slice_at(map, end)].to_vec()
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(call) {
+            checker.on_send(id, call, mut errors)
+        } else if assignment(node) is .Some(write) {
+            checker.on_asgn(write)
         }
     }
+    checker.offenses
 }
 
-pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, op: prism.Location, method: [u8], move edit: rn.offense.Edit) {
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message(method), begin: op.start(), end: op.end(), correctable: true, edits: [edit], ..rn.offense.Offense.default() })
+struct Checker {
+    source: view rn.source.SourceFile
+    nodes: rn.cops.nodes.NodeIndex
+    /// How receivers are compared; `forwarding` follows the enclosing method.
+    options: rn.cops.style_redundant_self_assignment.parser_eq.Options
+    offenses: Vec<rn.offense.Offense>
 }
 
-/// `on_lvasgn` and its aliases. `receiver_name` is the name of the read
-/// node of the assignment's kind, if `value`'s receiver is one.
-pub fn Checker.on_asgn(mut self_: Checker, self__cx: CheckerCx, name: [u8], node: prism.Location, op: prism.Location, value: prism.Node, read_name: (prism.Node) -> Option<Vec<u8>>) {
+/// The kind of variable assigned, which its receiver has to read.
+@derive(Copy)
+enum Variable {
+    Local
+    Instance
+    Class
+    Global
+}
+
+/// A variable assignment (`on_lvasgn` and its aliases).
+@derive(Copy)
+struct Assignment {
+    variable: Variable
+    name: [u8]
+    node: prism.Location
+    operator: prism.Location
+    value: prism.Node
+}
+
+priv fn assignment(node: prism.Node) -> Option<Assignment> {
+    if node.as_local_variable_write_node() is .Some(write) {
+        return .Some(Assignment { variable: .Local, name: write.name().as_slice(), node: write.location(), operator: write.operator_loc(), value: write.value() })
+    }
+    if node.as_instance_variable_write_node() is .Some(write) {
+        return .Some(Assignment { variable: .Instance, name: write.name().as_slice(), node: write.location(), operator: write.operator_loc(), value: write.value() })
+    }
+    if node.as_class_variable_write_node() is .Some(write) {
+        return .Some(Assignment { variable: .Class, name: write.name().as_slice(), node: write.location(), operator: write.operator_loc(), value: write.value() })
+    }
+    let write = node.as_global_variable_write_node()?
+    .Some(Assignment { variable: .Global, name: write.name().as_slice(), node: write.location(), operator: write.operator_loc(), value: write.value() })
+}
+
+/// Whether `node` reads the variable of this kind and name.
+priv fn reads(node: prism.Node, variable: Variable, name: [u8]) -> bool {
+    match variable {
+        .Local => node.as_local_variable_read_node() is .Some(read) && read.name().as_slice() == name
+        .Instance => node.as_instance_variable_read_node() is .Some(read) && read.name().as_slice() == name
+        .Class => node.as_class_variable_read_node() is .Some(read) && read.name().as_slice() == name
+        .Global => node.as_global_variable_read_node() is .Some(read) && read.name().as_slice() == name
+    }
+}
+
+priv fn Checker.add(mut checker: Checker, operator: prism.Location, method: [u8], move edit: rn.offense.Edit) {
+    let message = "Redundant self assignment detected. Method `${std.text.from_utf8_lossy(method)}` modifies its receiver in place."
+    checker.offenses.push(rn.offense.Offense.new(COP_NAME, move message, operator.start(), operator.end()).corrected_by([edit]))
+}
+
+priv fn Checker.on_asgn(mut checker: Checker, write: Assignment) {
     // `rhs.type?(:any_block, :call)`: every Prism `CallNode` is a Parser
     // `send`/`csend`, or a block on one.
-    let .Some(rhs) = value.as_call_node() else { return }
+    let .Some(rhs) = write.value.as_call_node() else { return }
     let method = rhs.name().as_slice()
-    if !method_returning_self(method) { return }
+    if !returns_self(method) { return }
     let .Some(receiver) = rhs.receiver() else { return }
-    let .Some(found) = read_name(receiver) else { return }
-    if found != name { return }
-    let rl = rhs.location()
-    let edit = rn.offense.Edit { begin: node.start(), end: node.end(), replacement: self_.buffer_slice(self__cx, rl.start(), rl.end()), replacement_json: Option<rn.offense.ReplacementJson>.None }
-    self_.add(self__cx, op, method, move edit)
+    if !reads(receiver, write.variable, write.name) { return }
+    let text: Vec<u8> = []
+    checker.source.buffer_bytes(rhs.location().start(), rhs.location().end(), mut text)
+    checker.add(write.operator, method, rn.offense.Edit.replace(write.node.start(), write.node.end(), move text))
 }
 
 /// `on_send`/`on_csend`.
-pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
+priv fn Checker.on_send(mut checker: Checker, id: u32, node: prism.CallNode, mut errors: Vec<u64>) {
     let name = node.name().as_slice()
     // `assignment_method?`
-    if !name.ends_with(b"=") || rs.seq.contains(COMPARISONS, name) { return }
-    // `(call %1 _ (call (call %1 %2) #method_returning_self? ...))`:
-    // exactly one Parser argument, a call (not a block).
-    if (match node.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { return }
-    let .Some(args) = node.arguments() else { return }
-    let args = args.arguments()
-    if args.len() != 1 { return }
-    let .Some(arg) = (match args.first() { .Some(a) => a.as_call_node(), .None => Option<prism.CallNode>.None }) else { return }
-    if (match arg.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return }
-    if !method_returning_self(arg.name().as_slice()) { return }
-    let .Some(inner) = (match arg.receiver() { .Some(r) => r.as_call_node(), .None => Option<prism.CallNode>.None }) else { return }
-    if inner.arguments().is_some() || inner.block().is_some() { return }
-    let receiver_name = name[..name.len() - 1]
-    if inner.name().as_slice() != receiver_name { return }
-    if !rn.cops.style_redundant_self_assignment.parser_eq.equal(self_.eq, node.receiver(), inner.receiver()) { return }
-    // `node.loc.operator`: nil for a setter called as a method, where
-    // upstream's `add_offense` raises (the error is at the setter,
-    // `node.loc.line`/`column`).
-    let .Some(op) = node.equal_loc() else {
-        self_.errors.push(node.location().start())
+    if !name.ends_with(b"=") || std.slice.any(COMPARISONS, { comparison => comparison == name }) { return }
+    // `(call %1 _ (call (call %1 %2) #method_returning_self? ...))`: exactly one
+    // Parser argument, a call (not a block).
+    if node.block() is .Some(block) && block.kind() == .BlockArgumentNode { return }
+    let .Some(arguments) = node.arguments() else { return }
+    let arguments = arguments.arguments()
+    if arguments.len() != 1 { return }
+    let .Some(argument) = arguments.at(0).as_call_node() else { return }
+    if rn.shapes.literal_block(argument).is_some() || !returns_self(argument.name().as_slice()) { return }
+    let .Some(argument_receiver) = argument.receiver() else { return }
+    let .Some(inner) = argument_receiver.as_call_node() else { return }
+    if inner.arguments().is_some() || inner.block().is_some() || inner.name().as_slice() != name[..name.len() - 1] { return }
+    checker.options.forwarding = forwarding_at(checker.nodes, id)
+    if !rn.cops.style_redundant_self_assignment.parser_eq.equal(checker.options, node.receiver(), inner.receiver()) { return }
+    // `node.loc.operator`: nil for a setter called as a method, where upstream's
+    // `add_offense` raises (the error is at the setter).
+    let .Some(operator) = node.equal_loc() else {
+        errors.push(node.location().start())
         return
     }
-    let edit = rn.offense.Edit { begin: node.location().start(), end: arg.location().start(), replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None }
-    self_.add(self__cx, op, arg.name().as_slice(), move edit)
+    checker.add(operator, argument.name().as_slice(), rn.offense.Edit.remove(node.location().start(), argument.location().start()))
 }
 
-pub fn lvar_name(n: prism.Node) -> Option<Vec<u8>> {
-    (match n.as_local_variable_read_node() { .Some(r) => Option<Vec<u8>>.Some(r.name().as_slice().to_vec()), .None => Option<Vec<u8>>.None })
-}
-
-pub fn ivar_name(n: prism.Node) -> Option<Vec<u8>> {
-    (match n.as_instance_variable_read_node() { .Some(r) => Option<Vec<u8>>.Some(r.name().as_slice().to_vec()), .None => Option<Vec<u8>>.None })
-}
-
-pub fn cvar_name(n: prism.Node) -> Option<Vec<u8>> {
-    (match n.as_class_variable_read_node() { .Some(r) => Option<Vec<u8>>.Some(r.name().as_slice().to_vec()), .None => Option<Vec<u8>>.None })
-}
-
-pub fn gvar_name(n: prism.Node) -> Option<Vec<u8>> {
-    (match n.as_global_variable_read_node() { .Some(r) => Option<Vec<u8>>.Some(r.name().as_slice().to_vec()), .None => Option<Vec<u8>>.None })
-}
-
-pub fn Checker.visit_local_variable_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.LocalVariableWriteNode) {
-    self_.on_asgn(self__cx, node.name().as_slice(), node.location(), node.operator_loc(), node.value(), lvar_name)
-}
-
-pub fn Checker.visit_instance_variable_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.InstanceVariableWriteNode) {
-    self_.on_asgn(self__cx, node.name().as_slice(), node.location(), node.operator_loc(), node.value(), ivar_name)
-}
-
-pub fn Checker.visit_class_variable_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ClassVariableWriteNode) {
-    self_.on_asgn(self__cx, node.name().as_slice(), node.location(), node.operator_loc(), node.value(), cvar_name)
-}
-
-pub fn Checker.visit_global_variable_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.GlobalVariableWriteNode) {
-    self_.on_asgn(self__cx, node.name().as_slice(), node.location(), node.operator_loc(), node.value(), gvar_name)
-}
-
-pub fn Checker.visit_call_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) { self_.on_send(self__cx, node) }
-
-/// `forwarding` at node `id`: the anonymous parameters of the innermost
-/// method whose body holds it, none in class, module and singleton class
-/// bodies (and anywhere in a module, constant path included). A method's
-/// receiver and parameters, a class's constant path and superclass and a
-/// singleton class's expression take the enclosing scope's.
-pub fn forwarding_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
+/// `forwarding` at node `id`: the anonymous parameters of the innermost method
+/// whose body holds it, none in class, module and singleton class bodies (and
+/// anywhere in a module, constant path included). A method's receiver and
+/// parameters, a class's constant path and superclass and a singleton class's
+/// expression take the enclosing scope's.
+priv fn forwarding_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
     let child = id
-    for a in nodes.ancestors(id) {
-        let c = nodes.node(child).location()
-        let n = nodes.node(a)
-        if n.as_def_node() is .Some(d) {
-            if forwarding_at_is_body(c, d.body()) {
-                return rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(d.parameters())
-            }
-        } else if n.as_class_node() is .Some(k) { if forwarding_at_is_body(c, k.body()) { return 0 } } else if n.as_module_node().is_some() { return 0 } else if n.as_singleton_class_node() is .Some(k) && forwarding_at_is_body(c, k.body()) { return 0 }
-        child = a
+    while nodes.parent(child) is .Some(above) {
+        let range = nodes.node(child).location()
+        let node = nodes.node(above)
+        if node.as_def_node() is .Some(method) {
+            if is_body(range, method.body()) { return rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(method.parameters()) }
+        } else if node.as_class_node() is .Some(class_) {
+            if is_body(range, class_.body()) { return 0 }
+        } else if node.kind() == .ModuleNode {
+            return 0
+        } else if node.as_singleton_class_node() is .Some(class_) && is_body(range, class_.body()) {
+            return 0
+        }
+        child = above
     }
     0
 }
 
-pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
-
-pub fn buffer_slice_at(map: Vec<u32>, raw: u64) -> u64 { rs.seq.partition_point(map, { r => (r.to_u64()) < raw }) }
-
-pub fn forwarding_at_is_body(c: prism.Location, body: Option<prism.Node>) -> bool {
-    (match body { .Some(b) => ({
-        let l = b.location()
-        (l.start().to_u32(), l.end().to_u32()) == (c.start().to_u32(), c.end().to_u32())
-    }), .None => false })
+priv fn is_body(range: prism.Location, body: Option<prism.Node>) -> bool {
+    let .Some(body) = body else { return false }
+    let location = body.location()
+    location.start() == range.start() && location.end() == range.end()
 }

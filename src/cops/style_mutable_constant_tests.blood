@@ -1,26 +1,31 @@
 namespace rn.cops.style_mutable_constant
 
-priv fn cfg(strict: bool, ruby: f64) -> Cfg needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    Cfg { strict, ruby, itblock: ruby >= 3.4, frozen_by_default: false, safe: false, whitequark: false, recursive: false }
+priv fn cfg(strict: bool, ruby: f64) -> Configured needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    Configured { strict, ruby, itblock: ruby >= 3.4, frozen_by_default: false, safe: false, whitequark: false, recursive: false }
 }
 
-priv fn run(src: str, cfg: Cfg) -> Vec<(str, str)> needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let file = rn.source.SourceFile.from_bytes("t.rb", rs.text.bytes(src).to_vec())
-    let result = prism.parse_latest(src)
-    assert (result.errors().is_empty())
-    let out: Vec<(str, str)> = ({
-        let o3_: Vec<(str, str)> = []
-        for o in check(file, rn.cops.nodes.NodeIndex.build(result.node()), cfg, .None).0 {
-            let x2_ = ({
-                let fixed = rs.opt.lend(o.corrector).rewrite(src)
-                (src[o.begin..o.end].clone(), rs.opt.unwrap(rs.bytes.utf8(fixed)))
-            })
-            o3_.push(x2_)
-        }
-        o3_
-    })
+/// (offense source, corrected source) for each offense.
+priv fn run(src: str, cfg: Configured) -> Vec<(str, str)> needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let file = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let parse = prism.parse_latest(src)
+    assert (parse.errors().is_empty())
+    let (offenses, _) = check(file, rn.cops.nodes.NodeIndex.build(parse.node()), cfg, .None)
+    let out = [corrected(src, o) for o in offenses]
     out.sort()
     out
+}
+
+priv fn corrected(src: str, o: rn.offense.Offense) -> (str, str) {
+    let fixed = rs.opt.lend(o.corrector).rewrite(src)
+    (src[o.begin..o.end].clone(), std.text.from_utf8_lossy(fixed))
+}
+
+priv fn frozen_string_literal_setting(line: str) -> Option<str> needs { rx.Cache } {
+    rn.cops.util.magic_comment.MagicComment.parse(line).frozen_string_literal()
+}
+
+priv fn shareable_constant_value_setting(line: str) -> Option<str> needs { rx.Cache } {
+    rn.cops.util.magic_comment.MagicComment.parse(line).shareable_constant_value()
 }
 
 // Parser's `Ruby34` grammar has no `itblock`: under parser_whitequark
@@ -30,14 +35,14 @@ test "it block under whitequark 34" {
         let src: str = "X = Struct.new(:a) { it }"
         assert (run(src, cfg(true, 3.4)).len()) == 1
         assert (run(src, cfg(true, 3.3)).len()) == 0
-        let wq = Cfg { whitequark: true, itblock: false, ..cfg(true, 3.4) }
+        let wq = Configured { whitequark: true, itblock: false, ..cfg(true, 3.4) }
         assert (run(src, wq).is_empty())
     }
 }
 
 test "spaced signs fold under whitequark" {
     provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
-        let wq = Cfg { whitequark: true, ..cfg(true, 2.7) }
+        let wq = Configured { whitequark: true, ..cfg(true, 2.7) }
         assert (run("X = - 1", wq).is_empty())
         assert (run("X = - 1 + foo", wq).is_empty())
         assert (run("X = foo - - 1.0", wq).is_empty())
@@ -111,7 +116,7 @@ test "not recursive" {
 
 test "recursive" {
     provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
-        let c = Cfg { recursive: true, ..cfg(false, 3.4) }
+        let c = Configured { recursive: true, ..cfg(false, 3.4) }
         assert (run("X = [{ a: [], b: 'foo' }].freeze", c)) == ([("{ a: [], b: 'foo' }", "X = [{ a: [].freeze, b: 'foo'.freeze }.freeze].freeze")])
         assert (run("X = [a: [1]]", c)[0].1) == "X = [{ a: [1].freeze }.freeze].freeze"
         assert (run("X = {\"x\" => ?:}", c)[0].1) == "X = {x: x.freeze}.freeze"
@@ -127,8 +132,6 @@ test "magic comments" {
     assert (frozen_string_literal_setting("# frozen-string-literal: TRUE ")) == (Option.Some("TRUE"))
     assert (frozen_string_literal_setting("# vim: frozen_string_literal: true")) == Option<str>.None
     assert (shareable_constant_value_setting("x = '-*- shareable_constant_value: Literal -*-'")) == (Option.Some("literal"))
-    assert (emacs_token("-*--*-")) == Option<view str>.None
-    assert (emacs_token("-*-a-*-b-*-")) == (Option.Some("a-*-b"))
     }
 }
 

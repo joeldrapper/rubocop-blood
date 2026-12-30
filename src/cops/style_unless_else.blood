@@ -2,29 +2,20 @@ namespace rn.cops.style_unless_else
 
 pub const COP_NAME: str = "Style/UnlessElse"
 
+priv const MSG: str = "Do not use `unless` with `else`. Rewrite these with the positive case first."
+
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleUnlessElse), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus); fixtures with -a/-A at TargetRubyVersion 2.6/3.3/3.4 (parser_prism and parser_whitequark), Enabled/AutoCorrect false: `then`/`;`/newline/backslash-newline/comment before the body (engine-specific `loc.begin`), empty bodies, nested and directive-disabled outer nodes, heredocs, xstr/%-literals/dstr, `_1`/`it` blocks, csend, `::Const`, endless def, pattern guards, CRLF, ISO-8859-1, invalid UTF-8, syntax errors" }
 
-pub const MSG: str = "Do not use `unless` with `else`. Rewrite these with the positive case first."
+pub const AUTOCORRECTS: bool = true
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct UnlessElse {
-
-}
-
-pub fn UnlessElse.name(self_: UnlessElse) -> str from {} { COP_NAME }
-
-pub fn UnlessElse.configure(self_: UnlessElse, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // No parameters; `Severity` and `AutoCorrect` are the runner's.
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
     let prism = match config.parser_engine() {
         "parser_whitequark" => false
         "parser_prism" | "prism" => true
-        e => return .Err("unsupported ParserEngine ${e}")
+        other => return .Err("unsupported ParserEngine ${other}")
     }
-    .Ok(rn.cops.ConfiguredCop.StyleUnlessElse(Box.new(Configured { prism })))
+    .Ok(.StyleUnlessElse(Box.new(Configured { prism })))
 }
-
-pub fn UnlessElse.native_autocorrect(self_: UnlessElse) -> bool { true }
 
 @derive(Copy)
 pub struct Configured {
@@ -32,87 +23,59 @@ pub struct Configured {
     prism: bool
 }
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), self_.prism) }
-
-/// Runs the cop over one parsed file.
-pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, prism_engine: bool) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { prism: prism_engine, buffer: Option<Option<(Vec<u8>, Vec<u32>)>>.None, ignored: [], offenses: [] }, CheckerCx { source, src: source.raw })
-    for (_, node) in nodes.of(prism.Kind.UnlessNode) { v.on_unless(v_cx, rs.opt.unwrap(node.as_unless_node())) }
-    v.offenses
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source, file.nodes(), cop.prism)
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    source: view rn.source.SourceFile
-    src: [u8]
-}
-
-pub struct Checker {
-    /// Prism engine: `loc.begin` comes from the translation's `\A\s*;`.
-    prism: bool
-    /// [`rn.source.SourceFile.buffer_source`], computed on first use.
-    /// `Buffer#source` with its map to raw offsets, built on first use.
-    buffer: Option<Option<(Vec<u8>, Vec<u32>)>>
-    /// `ignored_nodes`, as byte ranges.
-    ignored: Vec<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `Node#source`: the raw range `begin..end` as Parser's buffer holds it
-/// (UTF-8, CRLF as LF).
-pub fn Checker.buffer_slice(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Vec<u8> {
-    if self_.buffer.is_none() { self_.buffer = .Some(self__cx.source.buffer_source()) }
-    match self_.buffer {
-        .Some(.None) | .None => self__cx.src[begin..end].to_vec()
-        .Some(.Some((buf, map))) => {
-            buf[buffer_slice_at(map, begin)..buffer_slice_at(map, end)].to_vec()
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, prism_engine: bool) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    // `ignored_nodes`, as byte ranges.
+    let ignored: Vec<(u64, u64)> = []
+    for id in nodes.ids_of(.UnlessNode) {
+        let .Some(conditional) = nodes.node(id).as_unless_node() else { continue }
+        let .Some(else_clause) = conditional.else_clause() else { continue }
+        let .Some(end_keyword) = conditional.end_keyword_loc() else { continue }
+        let range = conditional.location()
+        let (begin, end) = (range.start(), range.end())
+        // `part_of_ignored_node?`: a nested one is reported, not corrected.
+        let nested = ignored.any({ outer => outer.0 <= begin && outer.1 >= end })
+        let edits: Vec<rn.offense.Edit> = []
+        if !nested {
+            let keyword = conditional.unless_keyword_loc()
+            let else_keyword = else_clause.else_keyword_loc()
+            let predicate_end = conditional.predicate().location().end()
+            let body_begin = then_end(source.raw, conditional, prism_engine) ?? predicate_end
+            let body: Vec<u8> = []
+            source.buffer_bytes(body_begin, else_keyword.start(), mut body)
+            let other: Vec<u8> = []
+            source.buffer_bytes(else_keyword.end(), end_keyword.start(), mut other)
+            edits.push(rn.offense.Edit.replace(keyword.start(), keyword.end(), std.bytes.of_str("if")))
+            edits.push(rn.offense.Edit.replace(body_begin, else_keyword.start(), move other))
+            edits.push(rn.offense.Edit.replace(else_keyword.end(), end_keyword.start(), move body))
         }
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end)
+        offense.correctable = !nested
+        offense.edits = move edits
+        offenses.push(move offense)
+        ignored.push((begin, end))
     }
+    move offenses
 }
 
 /// The end of Parser's `loc.begin` (`then`, or a `;` right after the
-/// condition), if any.
-pub fn Checker.begin_end(self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) -> Option<u64> {
-    if node.then_keyword_loc() is .Some(t) { return .Some(t.end()) }
-    let i = node.predicate().location().end()
-    loop {
-        match (match rs.seq.get(self__cx.src, i) { .Some(t0_) => t0_, .None => return .None }) {
-            ' ' | '\t' | '\x0c' | '\x0b' | '\r' => { i += 1 }
-            '\n' if self_.prism => { i += 1 }
-            '\\' if !self_.prism && rs.seq.get(self__cx.src, i + 1) == Option.Some('\n') => { i += 2 }
-            '\\' if !self_.prism && rs.bytes.slice(self__cx.src, i + 1, i + 3) == Option.Some(b"\r\n") => { i += 3 }
+/// condition), if any. Prism's translation takes `\A\s*;`.
+priv fn then_end(src: [u8], conditional: prism.UnlessNode, prism_engine: bool) -> Option<u64> {
+    if conditional.then_keyword_loc() is .Some(then) { return .Some(then.end()) }
+    let i = conditional.predicate().location().end()
+    while i < src.len() {
+        match src[i] {
+            ' ' | '\t' | '\x0c' | '\x0b' | '\r' => i += 1
+            '\n' if prism_engine => i += 1
+            '\\' if !prism_engine && src[i + 1..].starts_with(b"\n") => i += 2
+            '\\' if !prism_engine && src[i + 1..].starts_with(b"\r\n") => i += 3
             ';' => return .Some(i + 1)
             _ => return .None
         }
     }
+    .None
 }
-
-/// `part_of_ignored_node?`.
-pub fn Checker.part_of_ignored(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> bool {
-    self_.ignored.any({ p3_ =>
-        let (b, e) = p3_
-        b <= begin && e >= end
-    })
-}
-
-pub fn Checker.on_unless(mut self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) {
-    let .Some(else_clause) = node.else_clause() else { return }
-    let .Some(end_kw) = node.end_keyword_loc() else { return }
-    let loc = node.location()
-    let (begin, end) = (loc.start(), loc.end())
-    let edits: Vec<rn.offense.Edit> = if self_.part_of_ignored(self__cx, begin, end) { [] } else {
-        let kw = node.unless_keyword_loc()
-        let else_kw = else_clause.else_keyword_loc()
-        let body_begin = (self_.begin_end(self__cx, node) ?? node.predicate().location().end())
-        let body = (body_begin, else_kw.start())
-        let other = (else_kw.end(), end_kw.start())
-        let other_text = self_.buffer_slice(self__cx, other.0, other.1)
-        let body_text = self_.buffer_slice(self__cx, body.0, body.1)
-        [(rn.offense.Edit { begin: kw.start(), end: kw.end(), replacement: b"if".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None }), (rn.offense.Edit { begin: body.0, end: body.1, replacement: other_text, replacement_json: Option<rn.offense.ReplacementJson>.None }), (rn.offense.Edit { begin: other.0, end: other.1, replacement: body_text, replacement_json: Option<rn.offense.ReplacementJson>.None })]
-    }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, correctable: !edits.is_empty(), edits, ..rn.offense.Offense.default() })
-    self_.ignored.push((begin, end))
-}
-
-pub fn buffer_slice_at(map: Vec<u32>, raw: u64) -> u64 { rs.seq.partition_point(map, { r => (r.to_u64()) < raw }) }

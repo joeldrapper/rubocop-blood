@@ -4,23 +4,72 @@ pub const COP_NAME: str = "Naming/FileName"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.NamingFileName), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, corpus (own and default config), ExpectMatchingDefinition, CheckDefinitionPathHierarchy(+Roots, empty Roots), Regex (string and regexp), IgnoreExecutableScripts, AllowedAcronyms, AllCops/cop Include/Exclude; NoMethodError on odd namespaces reproduced" }
 
-pub fn SNAKE_CASE() -> rx.Regex needs { rx.Cache } { rx.ruby("^[\\d[[:lower:]]_.?!]+$$", 0) }
-
-pub fn LAST_EXTENSION() -> rx.Regex needs { rx.Cache } { rx.ruby("\\.[^.]+$$", 0) }
-
-@derive(Copy)
-pub struct FileName {
-
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache, std.sys.Env } {
+    let roots: Vec<str> = []
+    match options.get("CheckDefinitionPathHierarchyRoots") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => {}
+        .Some(.Array(list)) => for root in list { if root.as_str() is .Some(name) { roots.push(name.to_owned()) } }
+        .Some(other) => return .Err("CheckDefinitionPathHierarchyRoots: ${other.inspect()}")
+    }
+    let acronyms: Vec<(str, str)> = []
+    match options.get("AllowedAcronyms") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => {}
+        .Some(.Array(list)) => for value in list {
+            let .Str(acronym) = value else { return .Err("AllowedAcronyms: ${value.inspect()}") }
+            acronyms.push((acronym.clone(), capitalize(acronym, true)))
+        }
+        .Some(other) => return .Err("AllowedAcronyms: ${other.inspect()}")
+    }
+    .Ok(.NamingFileName(Box.new(Configured {
+        ignore_executable_scripts: is_on(options, "IgnoreExecutableScripts"),
+        expect_matching_definition: is_on(options, "ExpectMatchingDefinition"),
+        check_definition_path_hierarchy: is_on(options, "CheckDefinitionPathHierarchy"),
+        roots,
+        acronyms,
+        custom: custom_pattern(options)?,
+        snake_case: rx.ruby("^[\\d[[:lower:]]_.?!]+$$", 0),
+        extension: rx.ruby("\\.[^.]+$$", 0),
+        numblock: config.target_ruby_version() >= 2.7,
+        itblock: config.it_block(),
+        utf8: rn.source.encodings.Encoding.find("filesystem") is .Ok(.Some(encoding)) && encoding.name == "UTF-8",
+    })))
 }
 
-pub struct Cfg {
+priv fn is_on(options: rn.config.config.CopConfig, key: str) -> bool { options.get(key) is .Some(setting) && setting.truthy() }
+
+/// `Regex`, and how `format('%s')` prints it.
+priv fn custom_pattern(options: rn.config.config.CopConfig) -> Result<Option<(rn.config.value.Regexp, str)>, str> needs { rx.Cache } {
+    let (pattern, shown) = match options.get("Regex") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => return .Ok(.None)
+        .Some(.Str(source)) => (rn.config.value.Regexp.new(source.clone(), 0), source.clone())
+        .Some(value) => {
+            let .Regexp(regexp) = value else { return .Err("Regex: ${value.inspect()}") }
+            // `Regexp#to_s` folds a source that is one `(?...)` group and
+            // escapes `/` and unprintable characters.
+            let printable = std.slice.all(std.bytes.of_str(regexp.source), { b => b >= ' ' && b <= '~' && b != '/' })
+            if !printable || regexp.source.starts_with("(?") { return .Err("Regex: ${value.inspect()}") }
+            (rn.config.value.Regexp.new(regexp.source.clone(), regexp.options), value.to_s())
+        }
+    }
+    if pattern.compiled().is_none() { return .Err("Regex: invalid regexp ${shown}") }
+    .Ok(.Some((move pattern, move shown)))
+}
+
+pub struct Configured {
     ignore_executable_scripts: bool
     expect_matching_definition: bool
     check_definition_path_hierarchy: bool
+    /// `CheckDefinitionPathHierarchyRoots`.
     roots: Vec<str>
-    /// `Regex`, compiled, and as `format('%s')` prints it.
-    regex: Option<(rn.config.value.Regexp, str)>
-    acronyms: Vec<str>
+    /// `AllowedAcronyms`, each with its capitalized form.
+    acronyms: Vec<(str, str)>
+    /// `Regex`, and how a message shows it.
+    custom: Option<(rn.config.value.Regexp, str)>
+    /// `SNAKE_CASE`.
+    snake_case: rx.Regex
+    /// What `filename_good?` drops from the end of a name.
+    extension: rx.Regex
+    /// Whether Parser gives `_1` blocks and `it` blocks their own type.
     numblock: bool
     itblock: bool
     /// Whether the filesystem encoding (the locale's) is UTF-8. Otherwise
@@ -30,561 +79,347 @@ pub struct Cfg {
     utf8: bool
 }
 
-pub fn FileName.name(self_: FileName) -> str from {} { COP_NAME }
-
-pub fn FileName.configure(self_: FileName, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache, std.sys.Env } {
-    let roots = match cop_config.get("CheckDefinitionPathHierarchyRoots") {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => []
-        .Some(rn.config.value.Value.Array(a)) => ({
-            let o2_: Vec<str> = []
-            for v in a {
-                if v.as_str() is .Some(s) { o2_.push(s.to_owned()) }
-            }
-            o2_
-        })
-        .Some(other) => {
-            return .Err("CheckDefinitionPathHierarchyRoots: ${other.inspect()}")
-        }
-    }
-    let acronyms = match cop_config.get("AllowedAcronyms") {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => []
-        .Some(rn.config.value.Value.Array(a)) => (match ({
-            let o6_: Vec<str> = []
-            let bad7_: Option<str> = .None
-            for v in a {
-                let x5_ = match v {
-                    rn.config.value.Value.Str(s) => Result<str, str>.Ok(s.clone())
-                    other => Result<str, str>.Err("AllowedAcronyms: ${other.inspect()}")
-                }
-                match x5_ {
-                    .Ok(y_) => { o6_.push(y_) }
-                    .Err(e_) => {
-                        bad7_ = .Some(e_)
-                        break
-                    }
-                }
-            }
-            match bad7_ {
-                .Some(e_) => Result<Vec<str>, str>.Err(e_)
-                .None => Result<Vec<str>, str>.Ok(o6_)
-            }
-        }) { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) })
-        .Some(other) => return .Err("AllowedAcronyms: ${other.inspect()}")
-    }
-    let regex = match cop_config.get("Regex") {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => Option<(rn.config.value.Regexp, str)>.None
-        .Some(rn.config.value.Value.Str(s)) => {
-            let re = rn.config.value.Regexp.new(s.clone(), 0)
-            if re.compiled().is_none() { return .Err("Regex: invalid regexp ${s}") }
-            Option.Some((re, s.clone()))
-        }
-        .Some(v) if v is rn.config.value.Value.Regexp(_) => {
-            let .Regexp(r) = v else { return .Err("Regex: ${v.inspect()}") }
-            // `Regexp#to_s` folds a source that is one `(?...)` group
-            // and escapes `/` and unprintable characters.
-            if r.source.starts_with("(?") || r.source.contains("/") || ({
-                let o9_ = false
-                for x8_ in rs.text.chars(r.source) {
-                    let c = x8_
-                    if (!(c >= ' ' && c <= '~')) {
-                        o9_ = true
-                        break
-                    }
-                }
-                o9_
-            }) { return .Err("Regex: ${v.inspect()}") }
-            let re = rn.config.value.Regexp.new(r.source.clone(), r.options)
-            if re.compiled().is_none() { return .Err("Regex: invalid regexp ${v.inspect()}") }
-            Option.Some((re, v.to_s()))
-        }
-        .Some(other) => return .Err("Regex: ${other.inspect()}")
-    }
-    let ruby = config.target_ruby_version()
-    .Ok(rn.cops.ConfiguredCop.NamingFileNameCfg(Box.new(Cfg { ignore_executable_scripts: configure_truthy(cop_config, "IgnoreExecutableScripts"), expect_matching_definition: configure_truthy(cop_config, "ExpectMatchingDefinition"), check_definition_path_hierarchy: configure_truthy(cop_config, "CheckDefinitionPathHierarchy"), roots, regex, acronyms, numblock: ruby >= 2.7, itblock: config.it_block(), utf8: match (rn.source.encodings.Encoding.find("filesystem")) {
-        .Ok(.Some(e)) if (e.name == "UTF-8") => true
-        _ => false
-    } })))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
     if file.config.file_to_exclude(file.path) || file.config.allowed_camel_case_file(file.path) { return [] }
-    let path = "${file.path}"
-    let basename: str = ""
-    for part in rs.text.rsplit(path, "/") {
-        basename = "${part}"
-        break
-    }
-    let msg = if self_.filename_good(basename) {
-        match self_.naming_checks(file, path, basename) {
-            .Ok(msg) => msg
-            .Err(class) => {
-                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option<u64>.None, column: Option<u64>.None, class: "NoMethodError", message: "undefined method `cbase_type?' for an instance of ${class}" })
-                Option<str>.None
-            }
-        }
-    } else if self_.ignore_executable_scripts && file.source.raw[..].starts_with(b"#!") { Option<str>.None } else {
-        Option.Some(match self_.regex {
-            .Some((_, shown)) => "`${basename}` should match `${shown}`."
-            .None => {
-                "The name of this source file (`${basename}`) should use snake_case."
-            }
-        })
-    }
-    match msg {
-        .Some(message) => [(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, global: true, ..rn.offense.Offense.default() })]
-        .None => []
-    }
-}
-
-pub fn Cfg.filename_good(self_: Cfg, basename: str) -> bool needs { rx.Cache } {
-    let name = (rs.text.strip_prefix(basename, ".") ?? basename).to_owned()
-    if LAST_EXTENSION().find(name) is .Some((b, e)) {
-        name = "${name.get_view(0, b) ?? ""}${name.get_view(e, name.len()) ?? ""}"
-    }
-    let name = rs.text.replacen(name, "+", "_", 1)
-    match self_.regex {
-        .Some((re, _)) => re.is_match(name)
-        .None => (self_.utf8 || rs.text.is_ascii(name)) && SNAKE_CASE().is_match(name)
-    }
-}
-
-/// `perform_class_and_module_naming_checks`; `Err` is upstream's
-/// `NoMethodError` (the class of the value `cbase_type?` was sent to).
-pub fn Cfg.naming_checks(self_: Cfg, file: rn.cops.FileContext, path: str, basename: str) -> Result<Option<str>, str> {
-    if !self_.expect_matching_definition { return .Ok(Option<str>.None) }
-    .Ok(if self_.check_definition_path_hierarchy && !(match self_.find(file, self_.to_namespace(path)) { .Ok(t14_) => t14_, .Err(e_) => return .Err(e_) }) { Option.Some(naming_checks_message(self_, basename, path)) } else if !(match self_.find(file, self_.to_namespace(basename)) { .Ok(t15_) => t15_, .Err(e_) => return .Err(e_) }) {
-        Option.Some(naming_checks_message(self_, basename, basename))
-    } else { Option<str>.None })
-}
-
-/// `find_class_or_module`.
-pub fn Cfg.find(self_: Cfg, file: rn.cops.FileContext, move namespace_: Vec<str>) -> Result<bool, str> {
-    let namespace_ = move namespace_
-    let name = namespace_.try_pop()
-    let (s, s_cx) = (Search { name, expected: namespace_, ancestors: [], found: false, error: Option<str>.None }, SearchCx { cfg: self_, src: file.source })
-    s.run(s_cx, file.nodes())
-    match s.error {
-        .Some(class) => .Err(class.clone())
-        .None => .Ok(s.found)
-    }
-}
-
-pub fn Cfg.to_namespace(self_: Cfg, path: str) -> Vec<str> {
-    let components: Vec<view str> = ({
-        let o17_: Vec<view str> = []
-        for q18_ in rs.text.split(path, "/") {
-            let c = q18_
-            if !(!c.is_empty()) { continue }
-            let x16_ = q18_
-            o17_.push(x16_)
-        }
-        o17_
-    })
-    let start = (match rs.seq.rposition(components, { c => self_.roots.any({ r => r == c }) }) { .Some(i) => Option.Some(i + 1), .None => Option<u64>.None })
-    match start {
-        .None => [(to_module_name((rs.seq.last(components) ?? ""), self_.utf8))]
-        .Some(i) => ({
-            let o24_: Vec<str> = []
-            for c in components[i..] {
-                let x23_ = to_module_name(c, self_.utf8)
-                o24_.push(x23_)
-            }
-            o24_
-        })
-    }
-}
-
-pub fn Cfg.match_acronym(self_: Cfg, expected: str, name: str) -> bool {
-    let replaced = name.clone()
-    for a in self_.acronyms { replaced = rs.text.replace(replaced, a, capitalize(a, true)) }
-    self_.name_eq(expected, replaced)
-}
-
-/// `expected == name` for a name from the path and a constant name.
-pub fn Cfg.name_eq(self_: Cfg, expected: str, name: str) -> bool {
-    (self_.utf8 || rs.text.is_ascii(expected)) && expected == name
-}
-
-pub fn Cfg.plain_block(self_: Cfg, call: prism.CallNode) -> bool {
-    match call.block() {
-        .None => true
-        .Some(b) => match b.as_block_node() {
-            .None => true
-            .Some(block) => match rn.shapes.block_kind(block) {
-                rn.shapes.BlockKind.Block => true
-                rn.shapes.BlockKind.Numblock => !self_.numblock
-                rn.shapes.BlockKind.Itblock => !self_.itblock
-            }
+    match cop.message(file) {
+        .Ok(.Some(message)) => [rn.offense.Offense { global: true, ..rn.offense.Offense.new(COP_NAME, move message, 0, 0) }]
+        .Ok(.None) => []
+        .Err(class) => {
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "NoMethodError", message: "undefined method `cbase_type?' for an instance of ${class}" })
+            []
         }
     }
 }
 
-/// What a `casgn` value defines: `Some(true)` for `Class`/`Module.new`
-/// (`defined_module`), `Some(false)` for `Struct.new`.
-pub fn Cfg.constructor(self_: Cfg, value: prism.Node) -> Option<bool> {
-    let call = (match value.as_call_node() { .Some(t27_) => t27_, .None => return .None })
-    if call.is_safe_navigation() || call.name().as_slice() != b"new" || !self_.plain_block(call) { return .None }
-    let recv = (match call.receiver() { .Some(t28_) => t28_, .None => return .None })
-    if rn.shapes.is_global_const(recv, [b"Class", b"Module"]) { .Some(true) } else if rn.shapes.is_global_const(recv, [b"Struct"]) { .Some(false) } else { .None }
+/// `for_bad_filename`. `Err` is the class of the value that upstream sends
+/// `cbase_type?` to, which raises.
+priv fn Configured.message(cop: Configured, file: rn.cops.FileContext) -> Result<Option<str>, str> needs { rx.Cache } {
+    let basename = if (try file.path.rfind("/")) is .Ok(slash) { file.path[slash + 1..].clone() } else { file.path.to_owned() }
+    if !cop.is_good_name(basename) {
+        if cop.ignore_executable_scripts && file.source.raw[..].starts_with(b"#!") { return .Ok(.None) }
+        if cop.custom is .Some((_, shown)) { return .Ok(.Some("`${basename}` should match `${shown}`.")) }
+        return .Ok(.Some("The name of this source file (`${basename}`) should use snake_case."))
+    }
+    if !cop.expect_matching_definition { return .Ok(.None) }
+    if cop.check_definition_path_hierarchy {
+        let names = cop.to_namespace(file.path)
+        if !cop.is_defined(file, names)? { return .Ok(.Some(no_definition(basename, names))) }
+    }
+    let names = cop.to_namespace(basename)
+    .Ok(if cop.is_defined(file, names)? { .None } else { .Some(no_definition(basename, names)) })
+}
+
+priv fn no_definition(basename: str, names: Vec<str>) -> str {
+    "`${basename}` should define a class or module called `${std.text.join(names, "::")}`."
+}
+
+/// `filename_good?`.
+priv fn Configured.is_good_name(cop: Configured, basename: str) -> bool needs { rx.Cache } {
+    let name = if basename.starts_with(".") { basename[1..].clone() } else { basename.clone() }
+    if cop.extension.find(name) is .Some((begin, end)) { name = "${name[..begin]}${name[end..]}" }
+    // `sub('+', '_')`: the first only.
+    if (try name.find("+")) is .Ok(plus) { name = "${name[..plus]}_${name[plus + 1..]}" }
+    if cop.custom is .Some((pattern, _)) { return pattern.is_match(name) }
+    (cop.utf8 || std.bytes.is_ascii(name)) && cop.snake_case.is_match(name)
+}
+
+/// `to_namespace`: the module names for the path after the last root, or for
+/// its last component without one.
+priv fn Configured.to_namespace(cop: Configured, path: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let below_root = false
+    for component in path.split("/") {
+        if component.is_empty() { continue }
+        if cop.roots.any({ root => root == component }) {
+            below_root = true
+            names.clear()
+            continue
+        }
+        if !below_root { names.clear() }
+        names.push(cop.to_module_name(component))
+    }
+    move names
 }
 
 /// `to_module_name`.
-pub fn to_module_name(basename: str, unicode: bool) -> str {
-    let stem = match rs.text.find(basename, ".") {
-        .Some(i) => {
-            let rest = basename[i..]
-            let cut = (rs.text.find(rest, "\n") ?? rest.len())
-            "${basename[..i]}${rest[cut..]}"
-        }
-        .None => basename.clone()
+priv fn Configured.to_module_name(cop: Configured, component: str) -> str {
+    // `sub(/\..*/, '')`, whose `.` stops at a line break.
+    let stem = component.clone()
+    if (try component.find(".")) is .Ok(dot) {
+        let rest = component[dot..]
+        stem = component[..dot].clone()
+        if (try rest.find("\n")) is .Ok(line_end) { stem.push(rest[line_end..]) }
     }
-    let words: Vec<view str> = ({
-        let o30_: Vec<view str> = []
-        for x29_ in rs.text.split(stem, "_") { o30_.push(x29_) }
-        o30_
-    })
-    while rs.seq.last(words) == Option.Some("") { let _ = words.try_pop() }
-    ({
-        let o32_ = ""
-        for w in words {
-            let x31_ = capitalize(w, unicode)
-            o32_.push(x31_)
-        }
-        o32_
-    })
+    let name = ""
+    for word in stem.split("_") { name.push(capitalize(word, cop.utf8)) }
+    move name
 }
 
-/// The full uppercase mapping of `c`. `rs.char` has only the one-character
-/// ones; the longer ones that TITLECASE does not cover are here.
-priv fn push_upper(mut out: str, c: u32) {
-    match c {
-        '\u{149}' => out.push("\u{2BC}\u{4E}")
-        '\u{1F0}' => out.push("\u{4A}\u{30C}")
-        '\u{390}' => out.push("\u{399}\u{308}\u{301}")
-        '\u{3B0}' => out.push("\u{3A5}\u{308}\u{301}")
-        '\u{1E96}' => out.push("\u{48}\u{331}")
-        '\u{1E97}' => out.push("\u{54}\u{308}")
-        '\u{1E98}' => out.push("\u{57}\u{30A}")
-        '\u{1E99}' => out.push("\u{59}\u{30A}")
-        '\u{1E9A}' => out.push("\u{41}\u{2BE}")
-        '\u{1F50}' => out.push("\u{3A5}\u{313}")
-        '\u{1F52}' => out.push("\u{3A5}\u{313}\u{300}")
-        '\u{1F54}' => out.push("\u{3A5}\u{313}\u{301}")
-        '\u{1F56}' => out.push("\u{3A5}\u{313}\u{342}")
-        '\u{1FB6}' => out.push("\u{391}\u{342}")
-        '\u{1FC6}' => out.push("\u{397}\u{342}")
-        '\u{1FD2}' => out.push("\u{399}\u{308}\u{300}")
-        '\u{1FD3}' => out.push("\u{399}\u{308}\u{301}")
-        '\u{1FD6}' => out.push("\u{399}\u{342}")
-        '\u{1FD7}' => out.push("\u{399}\u{308}\u{342}")
-        '\u{1FE2}' => out.push("\u{3A5}\u{308}\u{300}")
-        '\u{1FE3}' => out.push("\u{3A5}\u{308}\u{301}")
-        '\u{1FE4}' => out.push("\u{3A1}\u{313}")
-        '\u{1FE6}' => out.push("\u{3A5}\u{342}")
-        '\u{1FE7}' => out.push("\u{3A5}\u{308}\u{342}")
-        '\u{1FF6}' => out.push("\u{3A9}\u{342}")
-        _ => out.push_scalar(rs.char.to_uppercase(c))
+/// `find_class_or_module`.
+priv fn Configured.is_defined(cop: Configured, file: rn.cops.FileContext, names: [str]) -> Result<bool, str> {
+    if names.is_empty() { return .Ok(false) }
+    let name = names[names.len() - 1]
+    // Upstream pops what a definition's namespace matches from the same array
+    // for every definition.
+    let expected = names[..names.len() - 1].to_vec()
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.ClassNode, .ModuleNode, .ConstantWriteNode, .ConstantPathWriteNode]) {
+        let .Some(definition) = cop.definition(nodes.node(id)) else { continue }
+        if !cop.is_name(name, definition.name, file.source) { continue }
+        if expected.is_empty() || cop.is_in_namespace(nodes, id, definition, file.source, mut expected)? { return .Ok(true) }
     }
+    .Ok(false)
 }
 
-/// `String#capitalize`: the first character titlecased, the rest
-/// downcased (full case mapping, no context-dependent rules such as final
-/// sigma; ASCII only unless `unicode`), as Ruby 3.3's Unicode 15.0 tables
-/// have it.
-pub fn capitalize(s: str, unicode: bool) -> str {
-    if !unicode {
-        let out = std.bytes.of_str(s.ascii_lower_str())
-        if out.len() > 0 { out[0] = rs.byte.to_ascii_uppercase(out[0]) }
-        return rs.bytes.utf8(out) ?? ""
-    }
-    let chars = rs.iter(({
-        let o33_: Vec<u32> = []
-        for x34_ in rs.text.chars(s) { o33_.push(x34_) }
-        o33_
-    }))
-    let out = std.text.with_capacity(s.len())
-    if chars.next() is .Some(c) {
-        match rs.seq.binary_search_by_key(TITLECASE, c, { p35_ =>
-            let (k, _) = p35_
-            k
-        }) {
-            .Ok(i) => out.push(TITLECASE[i].1)
-            .Err(_) => push_upper(mut out, c)
-        }
-    }
-    while chars.next() is .Some(h36_) {
-        let c = h36_
-        if rs.seq.binary_search(DOWNCASE_KEPT, c).is_ok() {
-            out.push_scalar(c)
-        } else if c == 0x130u32 {
-            // The one lowercase mapping that is two characters.
-            out.push_scalar('i')
-            out.push_scalar(0x307u32)
-        } else {
-            out.push_scalar(rs.char.to_lowercase(c))
-        }
-    }
-    out
-}
-
-/// `String#capitalize`'s first character (Ruby 3.3, Unicode 15.0) where it
-/// differs from `char.to_uppercase`: titlecase mappings, and characters
-/// newer Unicode versions map but Ruby leaves alone.
-pub const TITLECASE: [(u32, str); 236] = [('\u{DF}', "\u{53}\u{73}"), ('\u{19B}', "\u{19B}"), ('\u{1C4}', "\u{1C5}"), ('\u{1C5}', "\u{1C5}"), ('\u{1C6}', "\u{1C5}"), ('\u{1C7}', "\u{1C8}"), ('\u{1C8}', "\u{1C8}"), ('\u{1C9}', "\u{1C8}"), ('\u{1CA}', "\u{1CB}"), ('\u{1CB}', "\u{1CB}"), ('\u{1CC}', "\u{1CB}"), ('\u{1F1}', "\u{1F2}"), ('\u{1F2}', "\u{1F2}"), ('\u{1F3}', "\u{1F2}"), ('\u{264}', "\u{264}"), ('\u{587}', "\u{535}\u{582}"), ('\u{10D0}', "\u{10D0}"), ('\u{10D1}', "\u{10D1}"), ('\u{10D2}', "\u{10D2}"), ('\u{10D3}', "\u{10D3}"), ('\u{10D4}', "\u{10D4}"), ('\u{10D5}', "\u{10D5}"), ('\u{10D6}', "\u{10D6}"), ('\u{10D7}', "\u{10D7}"), ('\u{10D8}', "\u{10D8}"), ('\u{10D9}', "\u{10D9}"), ('\u{10DA}', "\u{10DA}"), ('\u{10DB}', "\u{10DB}"), ('\u{10DC}', "\u{10DC}"), ('\u{10DD}', "\u{10DD}"), ('\u{10DE}', "\u{10DE}"), ('\u{10DF}', "\u{10DF}"), ('\u{10E0}', "\u{10E0}"), ('\u{10E1}', "\u{10E1}"), ('\u{10E2}', "\u{10E2}"), ('\u{10E3}', "\u{10E3}"), ('\u{10E4}', "\u{10E4}"), ('\u{10E5}', "\u{10E5}"), ('\u{10E6}', "\u{10E6}"), ('\u{10E7}', "\u{10E7}"), ('\u{10E8}', "\u{10E8}"), ('\u{10E9}', "\u{10E9}"), ('\u{10EA}', "\u{10EA}"), ('\u{10EB}', "\u{10EB}"), ('\u{10EC}', "\u{10EC}"), ('\u{10ED}', "\u{10ED}"), ('\u{10EE}', "\u{10EE}"), ('\u{10EF}', "\u{10EF}"), ('\u{10F0}', "\u{10F0}"), ('\u{10F1}', "\u{10F1}"), ('\u{10F2}', "\u{10F2}"), ('\u{10F3}', "\u{10F3}"), ('\u{10F4}', "\u{10F4}"), ('\u{10F5}', "\u{10F5}"), ('\u{10F6}', "\u{10F6}"), ('\u{10F7}', "\u{10F7}"), ('\u{10F8}', "\u{10F8}"), ('\u{10F9}', "\u{10F9}"), ('\u{10FA}', "\u{10FA}"), ('\u{10FD}', "\u{10FD}"), ('\u{10FE}', "\u{10FE}"), ('\u{10FF}', "\u{10FF}"), ('\u{1C8A}', "\u{1C8A}"), ('\u{1C90}', "\u{10D0}"), ('\u{1C91}', "\u{10D1}"), ('\u{1C92}', "\u{10D2}"), ('\u{1C93}', "\u{10D3}"), ('\u{1C94}', "\u{10D4}"), ('\u{1C95}', "\u{10D5}"), ('\u{1C96}', "\u{10D6}"), ('\u{1C97}', "\u{10D7}"), ('\u{1C98}', "\u{10D8}"), ('\u{1C99}', "\u{10D9}"), ('\u{1C9A}', "\u{10DA}"), ('\u{1C9B}', "\u{10DB}"), ('\u{1C9C}', "\u{10DC}"), ('\u{1C9D}', "\u{10DD}"), ('\u{1C9E}', "\u{10DE}"), ('\u{1C9F}', "\u{10DF}"), ('\u{1CA0}', "\u{10E0}"), ('\u{1CA1}', "\u{10E1}"), ('\u{1CA2}', "\u{10E2}"), ('\u{1CA3}', "\u{10E3}"), ('\u{1CA4}', "\u{10E4}"), ('\u{1CA5}', "\u{10E5}"), ('\u{1CA6}', "\u{10E6}"), ('\u{1CA7}', "\u{10E7}"), ('\u{1CA8}', "\u{10E8}"), ('\u{1CA9}', "\u{10E9}"), ('\u{1CAA}', "\u{10EA}"), ('\u{1CAB}', "\u{10EB}"), ('\u{1CAC}', "\u{10EC}"), ('\u{1CAD}', "\u{10ED}"), ('\u{1CAE}', "\u{10EE}"), ('\u{1CAF}', "\u{10EF}"), ('\u{1CB0}', "\u{10F0}"), ('\u{1CB1}', "\u{10F1}"), ('\u{1CB2}', "\u{10F2}"), ('\u{1CB3}', "\u{10F3}"), ('\u{1CB4}', "\u{10F4}"), ('\u{1CB5}', "\u{10F5}"), ('\u{1CB6}', "\u{10F6}"), ('\u{1CB7}', "\u{10F7}"), ('\u{1CB8}', "\u{10F8}"), ('\u{1CB9}', "\u{10F9}"), ('\u{1CBA}', "\u{10FA}"), ('\u{1CBD}', "\u{10FD}"), ('\u{1CBE}', "\u{10FE}"), ('\u{1CBF}', "\u{10FF}"), ('\u{1F80}', "\u{1F88}"), ('\u{1F81}', "\u{1F89}"), ('\u{1F82}', "\u{1F8A}"), ('\u{1F83}', "\u{1F8B}"), ('\u{1F84}', "\u{1F8C}"), ('\u{1F85}', "\u{1F8D}"), ('\u{1F86}', "\u{1F8E}"), ('\u{1F87}', "\u{1F8F}"), ('\u{1F88}', "\u{1F88}"), ('\u{1F89}', "\u{1F89}"), ('\u{1F8A}', "\u{1F8A}"), ('\u{1F8B}', "\u{1F8B}"), ('\u{1F8C}', "\u{1F8C}"), ('\u{1F8D}', "\u{1F8D}"), ('\u{1F8E}', "\u{1F8E}"), ('\u{1F8F}', "\u{1F8F}"), ('\u{1F90}', "\u{1F98}"), ('\u{1F91}', "\u{1F99}"), ('\u{1F92}', "\u{1F9A}"), ('\u{1F93}', "\u{1F9B}"), ('\u{1F94}', "\u{1F9C}"), ('\u{1F95}', "\u{1F9D}"), ('\u{1F96}', "\u{1F9E}"), ('\u{1F97}', "\u{1F9F}"), ('\u{1F98}', "\u{1F98}"), ('\u{1F99}', "\u{1F99}"), ('\u{1F9A}', "\u{1F9A}"), ('\u{1F9B}', "\u{1F9B}"), ('\u{1F9C}', "\u{1F9C}"), ('\u{1F9D}', "\u{1F9D}"), ('\u{1F9E}', "\u{1F9E}"), ('\u{1F9F}', "\u{1F9F}"), ('\u{1FA0}', "\u{1FA8}"), ('\u{1FA1}', "\u{1FA9}"), ('\u{1FA2}', "\u{1FAA}"), ('\u{1FA3}', "\u{1FAB}"), ('\u{1FA4}', "\u{1FAC}"), ('\u{1FA5}', "\u{1FAD}"), ('\u{1FA6}', "\u{1FAE}"), ('\u{1FA7}', "\u{1FAF}"), ('\u{1FA8}', "\u{1FA8}"), ('\u{1FA9}', "\u{1FA9}"), ('\u{1FAA}', "\u{1FAA}"), ('\u{1FAB}', "\u{1FAB}"), ('\u{1FAC}', "\u{1FAC}"), ('\u{1FAD}', "\u{1FAD}"), ('\u{1FAE}', "\u{1FAE}"), ('\u{1FAF}', "\u{1FAF}"), ('\u{1FB2}', "\u{1FBA}\u{345}"), ('\u{1FB3}', "\u{1FBC}"), ('\u{1FB4}', "\u{386}\u{345}"), ('\u{1FB7}', "\u{391}\u{342}\u{345}"), ('\u{1FBC}', "\u{1FBC}"), ('\u{1FC2}', "\u{1FCA}\u{345}"), ('\u{1FC3}', "\u{1FCC}"), ('\u{1FC4}', "\u{389}\u{345}"), ('\u{1FC7}', "\u{397}\u{342}\u{345}"), ('\u{1FCC}', "\u{1FCC}"), ('\u{1FF2}', "\u{1FFA}\u{345}"), ('\u{1FF3}', "\u{1FFC}"), ('\u{1FF4}', "\u{38F}\u{345}"), ('\u{1FF7}', "\u{3A9}\u{342}\u{345}"), ('\u{1FFC}', "\u{1FFC}"), ('\u{A7CD}', "\u{A7CD}"), ('\u{A7CF}', "\u{A7CF}"), ('\u{A7D3}', "\u{A7D3}"), ('\u{A7D5}', "\u{A7D5}"), ('\u{A7DB}', "\u{A7DB}"), ('\u{FB00}', "\u{46}\u{66}"), ('\u{FB01}', "\u{46}\u{69}"), ('\u{FB02}', "\u{46}\u{6C}"), ('\u{FB03}', "\u{46}\u{66}\u{69}"), ('\u{FB04}', "\u{46}\u{66}\u{6C}"), ('\u{FB05}', "\u{53}\u{74}"), ('\u{FB06}', "\u{53}\u{74}"), ('\u{FB13}', "\u{544}\u{576}"), ('\u{FB14}', "\u{544}\u{565}"), ('\u{FB15}', "\u{544}\u{56B}"), ('\u{FB16}', "\u{54E}\u{576}"), ('\u{FB17}', "\u{544}\u{56D}"), ('\u{10D70}', "\u{10D70}"), ('\u{10D71}', "\u{10D71}"), ('\u{10D72}', "\u{10D72}"), ('\u{10D73}', "\u{10D73}"), ('\u{10D74}', "\u{10D74}"), ('\u{10D75}', "\u{10D75}"), ('\u{10D76}', "\u{10D76}"), ('\u{10D77}', "\u{10D77}"), ('\u{10D78}', "\u{10D78}"), ('\u{10D79}', "\u{10D79}"), ('\u{10D7A}', "\u{10D7A}"), ('\u{10D7B}', "\u{10D7B}"), ('\u{10D7C}', "\u{10D7C}"), ('\u{10D7D}', "\u{10D7D}"), ('\u{10D7E}', "\u{10D7E}"), ('\u{10D7F}', "\u{10D7F}"), ('\u{10D80}', "\u{10D80}"), ('\u{10D81}', "\u{10D81}"), ('\u{10D82}', "\u{10D82}"), ('\u{10D83}', "\u{10D83}"), ('\u{10D84}', "\u{10D84}"), ('\u{10D85}', "\u{10D85}"), ('\u{16EBB}', "\u{16EBB}"), ('\u{16EBC}', "\u{16EBC}"), ('\u{16EBD}', "\u{16EBD}"), ('\u{16EBE}', "\u{16EBE}"), ('\u{16EBF}', "\u{16EBF}"), ('\u{16EC0}', "\u{16EC0}"), ('\u{16EC1}', "\u{16EC1}"), ('\u{16EC2}', "\u{16EC2}"), ('\u{16EC3}', "\u{16EC3}"), ('\u{16EC4}', "\u{16EC4}"), ('\u{16EC5}', "\u{16EC5}"), ('\u{16EC6}', "\u{16EC6}"), ('\u{16EC7}', "\u{16EC7}"), ('\u{16EC8}', "\u{16EC8}"), ('\u{16EC9}', "\u{16EC9}"), ('\u{16ECA}', "\u{16ECA}"), ('\u{16ECB}', "\u{16ECB}"), ('\u{16ECC}', "\u{16ECC}"), ('\u{16ECD}', "\u{16ECD}"), ('\u{16ECE}', "\u{16ECE}"), ('\u{16ECF}', "\u{16ECF}"), ('\u{16ED0}', "\u{16ED0}"), ('\u{16ED1}', "\u{16ED1}"), ('\u{16ED2}', "\u{16ED2}"), ('\u{16ED3}', "\u{16ED3}")]
-
-/// Characters `String#downcase` leaves alone but `char.to_lowercase`
-/// maps (added after Unicode 15.0).
-pub const DOWNCASE_KEPT: [u32; 55] = ['\u{1C89}', '\u{A7CB}', '\u{A7CC}', '\u{A7CE}', '\u{A7D2}', '\u{A7D4}', '\u{A7DA}', '\u{A7DC}', '\u{10D50}', '\u{10D51}', '\u{10D52}', '\u{10D53}', '\u{10D54}', '\u{10D55}', '\u{10D56}', '\u{10D57}', '\u{10D58}', '\u{10D59}', '\u{10D5A}', '\u{10D5B}', '\u{10D5C}', '\u{10D5D}', '\u{10D5E}', '\u{10D5F}', '\u{10D60}', '\u{10D61}', '\u{10D62}', '\u{10D63}', '\u{10D64}', '\u{10D65}', '\u{16EA0}', '\u{16EA1}', '\u{16EA2}', '\u{16EA3}', '\u{16EA4}', '\u{16EA5}', '\u{16EA6}', '\u{16EA7}', '\u{16EA8}', '\u{16EA9}', '\u{16EAA}', '\u{16EAB}', '\u{16EAC}', '\u{16EAD}', '\u{16EAE}', '\u{16EAF}', '\u{16EB0}', '\u{16EB1}', '\u{16EB2}', '\u{16EB3}', '\u{16EB4}', '\u{16EB5}', '\u{16EB6}', '\u{16EB7}', '\u{16EB8}']
-
-/// A namespace as `partial_matcher!` walks it: the names it meets, in
-/// order (`None` for a child that is not a symbol), and the class of the
-/// value it then sends `cbase_type?` to, if that raises.
-@derive(Default)
-pub struct Chain {
-    names: Vec<Option<str>>
-    error: Option<str>
-}
-
-/// A constant's name decoded from the source encoding, as Parser's buffer
-/// re-encodes it.
-pub fn name_of(src: rn.source.SourceFile, id: prism.ConstantId) -> str { src.decode_bytes(id.as_slice()).clone() }
-
-/// The chain of a Parser namespace child (`None` is `nil`).
-pub fn chain(src: rn.source.SourceFile, ns: Option<prism.Node>) -> Chain {
-    let c = Chain.default()
-    let cur = ns
-    while cur is .Some(n) {
-        cur = .None
-        if n.as_constant_read_node() is .Some(r) { c.names.push(Option.Some(name_of(src, r.name()))) } else if n.as_constant_path_node() is .Some(p) {
-            c.names.push((match p.name() { .Some(id) => Option.Some(name_of(src, id)), .None => Option<str>.None }))
-            // No parent: `cbase`, which ends the walk.
-            cur = p.parent()
-        } else if n.as_call_node() is .Some(call) {
-            if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) {
-                // `(block send args body)`: the args node is no name.
-                c.names.push(Option<str>.None)
-            }
-            c.names.push(Option.Some(name_of(src, call.name())))
-            cur = call.receiver()
-        } else {
-            match first_child(n) {
-                First.Node(next) => { cur = next }
-                First.Raises(class) => { c.error = .Some(class.to_owned()) }
-            }
-        }
-    }
-    c
-}
-
-/// What `namespace, _ = *node` makes of a Parser node other than a
-/// `const` or `send`: its first child, a node or `nil` (the second child,
-/// the next "name", is a node or `nil` here, never a symbol, so it matches
-/// nothing), or a plain value whose `cbase_type?` raises (its class).
-pub enum First {
-    Node(Option<prism.Node>)
-    Raises(view str)
-}
-
-pub fn first_child(n: prism.Node) -> First {
-    if n.as_parentheses_node() is .Some(p) {
-        // `(begin a b)`.
-        return First.Node((match p.body() { .Some(b) => match b.as_statements_node() {
-            .Some(s) => s.body().first()
-            .None => Option.Some(b)
-        }, .None => Option<prism.Node>.None }))
-    }
-    if n.as_embedded_statements_node() is .Some(e) {
-        // `"#{a}"`'s `(begin a)`.
-        return First.Node((match e.statements() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }))
-    }
-    if n.as_embedded_variable_node() is .Some(e) { return First.Node(Option.Some(e.variable())) }
-    // `(lvar :a)`, `(ivar :@a)`, `(sym :a)`, `(back_ref :$&)`, ...
-    if n.as_local_variable_read_node().is_some() || n.as_instance_variable_read_node().is_some() || n.as_global_variable_read_node().is_some() || n.as_class_variable_read_node().is_some() || n.as_back_reference_read_node().is_some() || n.as_symbol_node().is_some() { return First.Raises("Symbol") }
-    if n.as_string_node().is_some() || n.as_source_file_node().is_some() { return First.Raises("String") }
-    if n.as_integer_node().is_some() || n.as_numbered_reference_read_node().is_some() || n.as_source_line_node().is_some() { return First.Raises("Integer") }
-    if n.as_float_node().is_some() { return First.Raises("Float") }
-    if n.as_rational_node().is_some() { return First.Raises("Rational") }
-    if n.as_imaginary_node().is_some() { return First.Raises("Complex") }
-    if n.as_array_node() is .Some(a) { return First.Node(a.elements().first()) }
-    if n.as_hash_node() is .Some(h) { return First.Node(h.elements().first()) }
-    if n.as_assoc_node() is .Some(a) { return First.Node(Option.Some(a.key())) }
-    if n.as_splat_node() is .Some(s) { return First.Node(s.expression()) }
-    if n.as_assoc_splat_node() is .Some(s) { return First.Node(s.value()) }
-    if n.as_range_node() is .Some(r) { return First.Node(r.left()) }
-    if n.as_and_node() is .Some(a) { return First.Node(Option.Some(a.left())) }
-    if n.as_or_node() is .Some(o) { return First.Node(Option.Some(o.left())) }
-    if n.as_defined_node() is .Some(d) { return First.Node(Option.Some(d.value())) }
-    if n.as_interpolated_string_node() is .Some(s) { return First.Node(s.parts().first()) }
-    if n.as_interpolated_symbol_node() is .Some(s) { return First.Node(s.parts().first()) }
-    if n.as_interpolated_x_string_node() is .Some(s) { return First.Node(s.parts().first()) }
-    if n.as_interpolated_regular_expression_node() is .Some(s) { return First.Node(s.parts().first()) }
-    if n.as_x_string_node() is .Some(x) {
-        // `(xstr (str ...))`, or `(xstr)` when empty.
-        return if x.unescaped().is_empty() { First.Node(Option<prism.Node>.None) } else { First.Raises("String") }
-    }
-    if n.as_regular_expression_node() is .Some(r) {
-        // `(regexp (str ...) (regopt ...))`: the `str` unless empty, then
-        // the `regopt`, whose first option is a symbol.
-        let closing = r.closing_loc()
-        return if !r.unescaped().is_empty() || closing.as_slice().len() > 1 {
-            First.Raises(if r.unescaped().is_empty() { "Symbol" } else { "String" })
-        } else { First.Node(Option<prism.Node>.None) }
-    }
-    // `self`, `nil`, `true`, `false`, `(hash)` and the rest: no symbol
-    // or value comes first, or (an approximation for odd expressions)
-    // the walk is taken to end.
-    First.Node(Option<prism.Node>.None)
-}
-
-/// A definition's `(const ns name)`.
-pub struct Def {
-    name: str
-    ns: Chain
-}
-
-pub enum Ancestor {
-    Sclass
-    /// A `class`, `module` or `casgn`, with its `defined_module`.
-    Module(Option<Def>)
-}
-
-/// What [Search] reads but never changes.
+/// The `(const scope name)` that a node defines a module as.
 @derive(Copy)
-pub struct SearchCx {
-    cfg: view Cfg
-    src: view rn.source.SourceFile
+struct Definition {
+    name: [u8]
+    scope: Option<prism.Node>
+    /// Whether it is a `Struct.new`, no `defined_module` for what is in it.
+    is_struct: bool
 }
 
-pub struct Search {
-    name: Option<str>
-    expected: Vec<str>
-    ancestors: Vec<Ancestor>
-    found: bool
-    error: Option<str>
-}
-
-pub fn Search.done(self_: Search, self__cx: SearchCx) -> bool { self_.found || self_.error.is_some() }
-
-pub fn Search.candidate(mut self_: Search, self__cx: SearchCx, def: Def) {
-    if self_.done(self__cx) { return }
-    if !self__cx.cfg.same_name(self_.name, def.name) { return }
-    if self_.expected.is_empty() {
-        self_.found = true
-        return
+priv fn Configured.definition(cop: Configured, node: prism.Node) -> Option<Definition> {
+    if node.as_class_node() is .Some(class) { return definition_at(class.constant_path()) }
+    if node.as_module_node() is .Some(module) { return definition_at(module.constant_path()) }
+    if node.as_constant_write_node() is .Some(write) {
+        return .Some(Definition { name: write.name().as_slice(), scope: .None, is_struct: cop.constructs_struct(write.value())? })
     }
-    match self_.namespace_matches(self__cx, def.ns) {
-        .Err(class) => { self_.error = .Some("${class}") }
-        .Ok(true) => { self_.found = true }
-        .Ok(false) => {}
+    let write = node.as_constant_path_write_node()?
+    let target = write.target()
+    .Some(Definition { name: target.name()?.as_slice(), scope: target.parent(), is_struct: cop.constructs_struct(write.value())? })
+}
+
+priv fn definition_at(path: prism.Node) -> Option<Definition> {
+    if path.as_constant_read_node() is .Some(constant) { return .Some(Definition { name: constant.name().as_slice(), scope: .None, is_struct: false }) }
+    let constant = path.as_constant_path_node()?
+    .Some(Definition { name: constant.name()?.as_slice(), scope: constant.parent(), is_struct: false })
+}
+
+/// `Struct.new`, or else `Class.new` or `Module.new`; `None` for another value.
+priv fn Configured.constructs_struct(cop: Configured, value: prism.Node) -> Option<bool> {
+    let call = value.as_call_node()?
+    if call.name().as_slice() != b"new" || call.is_safe_navigation() { return .None }
+    if rn.shapes.literal_block(call) is .Some(block) {
+        // The patterns have no `numblock` or `itblock`.
+        let other = match rn.shapes.block_kind(block) {
+            .Block => false
+            .Numblock => cop.numblock
+            .Itblock => cop.itblock
+        }
+        if other { return .None }
+    }
+    let receiver = call.receiver()?
+    if rn.shapes.is_global_const(receiver, [b"Struct"]) { return .Some(true) }
+    if rn.shapes.is_global_const(receiver, [b"Class", b"Module"]) { .Some(false) } else { .None }
+}
+
+/// `namespace_matches?`: whether the definition's scope and the modules around
+/// it are the `expected` ones, from the inside out.
+priv fn Configured.is_in_namespace(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32, definition: Definition, source: rn.source.SourceFile, mut expected: Vec<str>) -> Result<bool, str> {
+    cop.match_scope(definition.scope, source, mut expected)?
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        if node.kind() == .SingletonClassNode { return .Ok(false) }
+        let .Some(outer) = cop.definition(node) else { continue }
+        if outer.is_struct { continue }
+        cop.match_name(outer.name, source, mut expected)
+        cop.match_scope(outer.scope, source, mut expected)?
+    }
+    .Ok(expected.is_empty() || expected == ["Object"])
+}
+
+/// `partial_matcher!`.
+priv fn Configured.match_name(cop: Configured, name: [u8], source: rn.source.SourceFile, mut expected: Vec<str>) {
+    if !expected.is_empty() && cop.is_name(expected[expected.len() - 1], name, source) { let _ = expected.try_pop() }
+}
+
+/// Matches the names of a constant's scope. Upstream takes any node there for
+/// `(const scope name)`: `namespace, name = *node`.
+priv fn Configured.match_scope(cop: Configured, scope: Option<prism.Node>, source: rn.source.SourceFile, mut expected: Vec<str>) -> Result<(), str> {
+    let at = scope
+    while at is .Some(node) {
+        if node.as_constant_read_node() is .Some(constant) {
+            cop.match_name(constant.name().as_slice(), source, mut expected)
+            break
+        }
+        if node.as_constant_path_node() is .Some(constant) {
+            if constant.name() is .Some(name) { cop.match_name(name.as_slice(), source, mut expected) }
+            at = constant.parent()
+        } else if node.as_call_node() is .Some(call) {
+            cop.match_name(call.name().as_slice(), source, mut expected)
+            at = call.receiver()
+        } else if first_value(node) is .Some(class) {
+            return .Err(class)
+        } else {
+            at = first_node(node)
+        }
+    }
+    .Ok(())
+}
+
+/// The class of a Parser node's first child, when that is a value and not a
+/// node.
+priv fn first_value(node: prism.Node) -> Option<str> {
+    match node.kind() {
+        .LocalVariableReadNode | .InstanceVariableReadNode | .GlobalVariableReadNode | .ClassVariableReadNode => .Some("Symbol")
+        .BackReferenceReadNode | .SymbolNode => .Some("Symbol")
+        .StringNode | .SourceFileNode => .Some("String")
+        .IntegerNode | .NumberedReferenceReadNode | .SourceLineNode => .Some("Integer")
+        .FloatNode => .Some("Float")
+        .RationalNode => .Some("Rational")
+        .ImaginaryNode => .Some("Complex")
+        // `(xstr (str ...))`, or `(xstr)` when empty.
+        .XStringNode => if node.as_x_string_node()?.unescaped().is_empty() { .None } else { .Some("String") }
+        .RegularExpressionNode => {
+            // `(regexp (str ...) (regopt ...))`: the `str` unless empty, then
+            // the `regopt`, whose first option is a symbol.
+            let regexp = node.as_regular_expression_node()?
+            if !regexp.unescaped().is_empty() { return .Some("String") }
+            if regexp.closing_loc().as_slice().len() > 1 { .Some("Symbol") } else { .None }
+        }
+        _ => .None
     }
 }
 
-pub fn Search.namespace_matches(mut self_: Search, self__cx: SearchCx, ns: Chain) -> Result<bool, str> {
-    let cfg = self__cx.cfg
-    pop_matches(mut self_.expected, cfg, ns)
-    if ns.error is .Some(class) { return .Err("${class}") }
-    for i in 0..self_.ancestors.len() {
-        match self_.ancestors[self_.ancestors.len() - 1 - i] {
-            Ancestor.Sclass => return .Ok(false)
-            Ancestor.Module(.None) => {}
-            Ancestor.Module(.Some(def)) => {
-                pop_match(mut self_.expected, cfg, def.name)
-                pop_matches(mut self_.expected, cfg, def.ns)
-                if def.ns.error is .Some(class) { return .Err("${class}") }
+/// A Parser node's first child, when that is a node. `None` for `self`, `nil`,
+/// `(hash)` and so on, and (an approximation) for odder expressions.
+priv fn first_node(node: prism.Node) -> Option<prism.Node> {
+    match node.kind() {
+        .ParenthesesNode => {
+            let body = node.as_parentheses_node()?.body()?
+            match body.as_statements_node() {
+                .Some(statements) => statements.body().first()
+                .None => .Some(body)
             }
         }
+        // `"#{a}"` has a `(begin a)`.
+        .EmbeddedStatementsNode => node.as_embedded_statements_node()?.statements()?.body().first()
+        .EmbeddedVariableNode => .Some(node.as_embedded_variable_node()?.variable())
+        .ArrayNode => node.as_array_node()?.elements().first()
+        .HashNode => node.as_hash_node()?.elements().first()
+        .AssocNode => .Some(node.as_assoc_node()?.key())
+        .SplatNode => node.as_splat_node()?.expression()
+        .AssocSplatNode => node.as_assoc_splat_node()?.value()
+        .RangeNode => node.as_range_node()?.left()
+        .AndNode => .Some(node.as_and_node()?.left())
+        .OrNode => .Some(node.as_or_node()?.left())
+        .DefinedNode => .Some(node.as_defined_node()?.value())
+        .InterpolatedStringNode => node.as_interpolated_string_node()?.parts().first()
+        .InterpolatedSymbolNode => node.as_interpolated_symbol_node()?.parts().first()
+        .InterpolatedXStringNode => node.as_interpolated_x_string_node()?.parts().first()
+        .InterpolatedRegularExpressionNode => node.as_interpolated_regular_expression_node()?.parts().first()
+        _ => .None
     }
-    .Ok(is_match(self_.expected))
 }
 
-pub fn Search.casgn(mut self_: Search, self__cx: SearchCx, move name: str, move ns: Chain, value: prism.Node) -> Ancestor {
-    match self__cx.cfg.constructor(value) {
-        .Some(class_new) => {
-            let def = Def { name, ns }
-            self_.candidate(self__cx, def)
-            Ancestor.Module(if class_new { Option.Some(move def) } else { Option<Def>.None })
+/// Whether a constant's name is the expected one, or with the acronyms in it
+/// capitalized (`match_acronym?`).
+priv fn Configured.is_name(cop: Configured, expected: str, name: [u8], source: rn.source.SourceFile) -> bool {
+    if !cop.utf8 && !std.bytes.is_ascii(expected) { return false }
+    let name = source.decode_bytes(name)
+    if name == expected { return true }
+    for (acronym, capitalized) in cop.acronyms { if name.contains(acronym) { name = name.replace(acronym, capitalized) } }
+    name == expected
+}
+
+/// `String#capitalize`: the first character titlecased, the rest downcased
+/// (ASCII only unless `unicode`), as Ruby 3.3's Unicode 15.0 tables have it.
+/// The mapping is full but for the rules that depend on context, such as final
+/// sigma's.
+pub fn capitalize(text: str, unicode: bool) -> str {
+    if text.is_empty() { return "" }
+    let first = text.decode_char(0)
+    let out = ""
+    if !unicode || std.bytes.is_ascii(text) {
+        out.push(std.text.ascii_upper_str(text[..first.len].clone()))
+        out.push(std.text.ascii_lower_str(text[first.len..].clone()))
+        return move out
+    }
+    match (try TITLECASE.binary_search_by({ entry => entry.0.cmp(first.c) })) {
+        .Ok(i) => out.push(TITLECASE[i].1)
+        .Err(_) => out.push_scalar(std.text.upper_char(first.c))
+    }
+    for c in text[first.len..].chars() {
+        if (try DOWNCASE_KEPT.binary_search_by({ kept => kept.cmp(c) })).is_ok() {
+            out.push_scalar(c)
+        } else if c == '\u{130}' {
+            // The one lowercase mapping that is two characters.
+            out.push("i\u{307}")
+        } else {
+            out.push_scalar(std.text.lower_char(c))
         }
-        .None => Ancestor.Module(Option<Def>.None)
     }
+    move out
 }
 
-priv fn pop_match(mut expected: Vec<str>, cfg: Cfg, name: str) {
-    let matched = cfg.same_name_last(expected, name)
-    if matched { let _ = expected.try_pop() }
-}
+/// What `String#capitalize` makes of a first character (Ruby 3.3, Unicode
+/// 15.0) where that is not its one-character uppercase: titlecase mappings,
+/// longer mappings, and characters that only newer Unicode versions map.
+pub const TITLECASE: [(u32, str); 261] = [
+    ('\u{DF}', "\u{53}\u{73}"), ('\u{149}', "\u{2BC}\u{4E}"), ('\u{19B}', "\u{19B}"), ('\u{1C4}', "\u{1C5}"), ('\u{1C5}', "\u{1C5}"),
+    ('\u{1C6}', "\u{1C5}"), ('\u{1C7}', "\u{1C8}"), ('\u{1C8}', "\u{1C8}"), ('\u{1C9}', "\u{1C8}"), ('\u{1CA}', "\u{1CB}"), ('\u{1CB}', "\u{1CB}"),
+    ('\u{1CC}', "\u{1CB}"), ('\u{1F0}', "\u{4A}\u{30C}"), ('\u{1F1}', "\u{1F2}"), ('\u{1F2}', "\u{1F2}"), ('\u{1F3}', "\u{1F2}"), ('\u{264}', "\u{264}"),
+    ('\u{390}', "\u{399}\u{308}\u{301}"), ('\u{3B0}', "\u{3A5}\u{308}\u{301}"), ('\u{587}', "\u{535}\u{582}"), ('\u{10D0}', "\u{10D0}"),
+    ('\u{10D1}', "\u{10D1}"), ('\u{10D2}', "\u{10D2}"), ('\u{10D3}', "\u{10D3}"), ('\u{10D4}', "\u{10D4}"), ('\u{10D5}', "\u{10D5}"),
+    ('\u{10D6}', "\u{10D6}"), ('\u{10D7}', "\u{10D7}"), ('\u{10D8}', "\u{10D8}"), ('\u{10D9}', "\u{10D9}"), ('\u{10DA}', "\u{10DA}"),
+    ('\u{10DB}', "\u{10DB}"), ('\u{10DC}', "\u{10DC}"), ('\u{10DD}', "\u{10DD}"), ('\u{10DE}', "\u{10DE}"), ('\u{10DF}', "\u{10DF}"),
+    ('\u{10E0}', "\u{10E0}"), ('\u{10E1}', "\u{10E1}"), ('\u{10E2}', "\u{10E2}"), ('\u{10E3}', "\u{10E3}"), ('\u{10E4}', "\u{10E4}"),
+    ('\u{10E5}', "\u{10E5}"), ('\u{10E6}', "\u{10E6}"), ('\u{10E7}', "\u{10E7}"), ('\u{10E8}', "\u{10E8}"), ('\u{10E9}', "\u{10E9}"),
+    ('\u{10EA}', "\u{10EA}"), ('\u{10EB}', "\u{10EB}"), ('\u{10EC}', "\u{10EC}"), ('\u{10ED}', "\u{10ED}"), ('\u{10EE}', "\u{10EE}"),
+    ('\u{10EF}', "\u{10EF}"), ('\u{10F0}', "\u{10F0}"), ('\u{10F1}', "\u{10F1}"), ('\u{10F2}', "\u{10F2}"), ('\u{10F3}', "\u{10F3}"),
+    ('\u{10F4}', "\u{10F4}"), ('\u{10F5}', "\u{10F5}"), ('\u{10F6}', "\u{10F6}"), ('\u{10F7}', "\u{10F7}"), ('\u{10F8}', "\u{10F8}"),
+    ('\u{10F9}', "\u{10F9}"), ('\u{10FA}', "\u{10FA}"), ('\u{10FD}', "\u{10FD}"), ('\u{10FE}', "\u{10FE}"), ('\u{10FF}', "\u{10FF}"),
+    ('\u{1C8A}', "\u{1C8A}"), ('\u{1C90}', "\u{10D0}"), ('\u{1C91}', "\u{10D1}"), ('\u{1C92}', "\u{10D2}"), ('\u{1C93}', "\u{10D3}"),
+    ('\u{1C94}', "\u{10D4}"), ('\u{1C95}', "\u{10D5}"), ('\u{1C96}', "\u{10D6}"), ('\u{1C97}', "\u{10D7}"), ('\u{1C98}', "\u{10D8}"),
+    ('\u{1C99}', "\u{10D9}"), ('\u{1C9A}', "\u{10DA}"), ('\u{1C9B}', "\u{10DB}"), ('\u{1C9C}', "\u{10DC}"), ('\u{1C9D}', "\u{10DD}"),
+    ('\u{1C9E}', "\u{10DE}"), ('\u{1C9F}', "\u{10DF}"), ('\u{1CA0}', "\u{10E0}"), ('\u{1CA1}', "\u{10E1}"), ('\u{1CA2}', "\u{10E2}"),
+    ('\u{1CA3}', "\u{10E3}"), ('\u{1CA4}', "\u{10E4}"), ('\u{1CA5}', "\u{10E5}"), ('\u{1CA6}', "\u{10E6}"), ('\u{1CA7}', "\u{10E7}"),
+    ('\u{1CA8}', "\u{10E8}"), ('\u{1CA9}', "\u{10E9}"), ('\u{1CAA}', "\u{10EA}"), ('\u{1CAB}', "\u{10EB}"), ('\u{1CAC}', "\u{10EC}"),
+    ('\u{1CAD}', "\u{10ED}"), ('\u{1CAE}', "\u{10EE}"), ('\u{1CAF}', "\u{10EF}"), ('\u{1CB0}', "\u{10F0}"), ('\u{1CB1}', "\u{10F1}"),
+    ('\u{1CB2}', "\u{10F2}"), ('\u{1CB3}', "\u{10F3}"), ('\u{1CB4}', "\u{10F4}"), ('\u{1CB5}', "\u{10F5}"), ('\u{1CB6}', "\u{10F6}"),
+    ('\u{1CB7}', "\u{10F7}"), ('\u{1CB8}', "\u{10F8}"), ('\u{1CB9}', "\u{10F9}"), ('\u{1CBA}', "\u{10FA}"), ('\u{1CBD}', "\u{10FD}"),
+    ('\u{1CBE}', "\u{10FE}"), ('\u{1CBF}', "\u{10FF}"), ('\u{1E96}', "\u{48}\u{331}"), ('\u{1E97}', "\u{54}\u{308}"), ('\u{1E98}', "\u{57}\u{30A}"),
+    ('\u{1E99}', "\u{59}\u{30A}"), ('\u{1E9A}', "\u{41}\u{2BE}"), ('\u{1F50}', "\u{3A5}\u{313}"), ('\u{1F52}', "\u{3A5}\u{313}\u{300}"),
+    ('\u{1F54}', "\u{3A5}\u{313}\u{301}"), ('\u{1F56}', "\u{3A5}\u{313}\u{342}"), ('\u{1F80}', "\u{1F88}"), ('\u{1F81}', "\u{1F89}"),
+    ('\u{1F82}', "\u{1F8A}"), ('\u{1F83}', "\u{1F8B}"), ('\u{1F84}', "\u{1F8C}"), ('\u{1F85}', "\u{1F8D}"), ('\u{1F86}', "\u{1F8E}"),
+    ('\u{1F87}', "\u{1F8F}"), ('\u{1F88}', "\u{1F88}"), ('\u{1F89}', "\u{1F89}"), ('\u{1F8A}', "\u{1F8A}"), ('\u{1F8B}', "\u{1F8B}"),
+    ('\u{1F8C}', "\u{1F8C}"), ('\u{1F8D}', "\u{1F8D}"), ('\u{1F8E}', "\u{1F8E}"), ('\u{1F8F}', "\u{1F8F}"), ('\u{1F90}', "\u{1F98}"),
+    ('\u{1F91}', "\u{1F99}"), ('\u{1F92}', "\u{1F9A}"), ('\u{1F93}', "\u{1F9B}"), ('\u{1F94}', "\u{1F9C}"), ('\u{1F95}', "\u{1F9D}"),
+    ('\u{1F96}', "\u{1F9E}"), ('\u{1F97}', "\u{1F9F}"), ('\u{1F98}', "\u{1F98}"), ('\u{1F99}', "\u{1F99}"), ('\u{1F9A}', "\u{1F9A}"),
+    ('\u{1F9B}', "\u{1F9B}"), ('\u{1F9C}', "\u{1F9C}"), ('\u{1F9D}', "\u{1F9D}"), ('\u{1F9E}', "\u{1F9E}"), ('\u{1F9F}', "\u{1F9F}"),
+    ('\u{1FA0}', "\u{1FA8}"), ('\u{1FA1}', "\u{1FA9}"), ('\u{1FA2}', "\u{1FAA}"), ('\u{1FA3}', "\u{1FAB}"), ('\u{1FA4}', "\u{1FAC}"),
+    ('\u{1FA5}', "\u{1FAD}"), ('\u{1FA6}', "\u{1FAE}"), ('\u{1FA7}', "\u{1FAF}"), ('\u{1FA8}', "\u{1FA8}"), ('\u{1FA9}', "\u{1FA9}"),
+    ('\u{1FAA}', "\u{1FAA}"), ('\u{1FAB}', "\u{1FAB}"), ('\u{1FAC}', "\u{1FAC}"), ('\u{1FAD}', "\u{1FAD}"), ('\u{1FAE}', "\u{1FAE}"),
+    ('\u{1FAF}', "\u{1FAF}"), ('\u{1FB2}', "\u{1FBA}\u{345}"), ('\u{1FB3}', "\u{1FBC}"), ('\u{1FB4}', "\u{386}\u{345}"), ('\u{1FB6}', "\u{391}\u{342}"),
+    ('\u{1FB7}', "\u{391}\u{342}\u{345}"), ('\u{1FBC}', "\u{1FBC}"), ('\u{1FC2}', "\u{1FCA}\u{345}"), ('\u{1FC3}', "\u{1FCC}"),
+    ('\u{1FC4}', "\u{389}\u{345}"), ('\u{1FC6}', "\u{397}\u{342}"), ('\u{1FC7}', "\u{397}\u{342}\u{345}"), ('\u{1FCC}', "\u{1FCC}"),
+    ('\u{1FD2}', "\u{399}\u{308}\u{300}"), ('\u{1FD3}', "\u{399}\u{308}\u{301}"), ('\u{1FD6}', "\u{399}\u{342}"), ('\u{1FD7}', "\u{399}\u{308}\u{342}"),
+    ('\u{1FE2}', "\u{3A5}\u{308}\u{300}"), ('\u{1FE3}', "\u{3A5}\u{308}\u{301}"), ('\u{1FE4}', "\u{3A1}\u{313}"), ('\u{1FE6}', "\u{3A5}\u{342}"),
+    ('\u{1FE7}', "\u{3A5}\u{308}\u{342}"), ('\u{1FF2}', "\u{1FFA}\u{345}"), ('\u{1FF3}', "\u{1FFC}"), ('\u{1FF4}', "\u{38F}\u{345}"),
+    ('\u{1FF6}', "\u{3A9}\u{342}"), ('\u{1FF7}', "\u{3A9}\u{342}\u{345}"), ('\u{1FFC}', "\u{1FFC}"), ('\u{A7CD}', "\u{A7CD}"), ('\u{A7CF}', "\u{A7CF}"),
+    ('\u{A7D3}', "\u{A7D3}"), ('\u{A7D5}', "\u{A7D5}"), ('\u{A7DB}', "\u{A7DB}"), ('\u{FB00}', "\u{46}\u{66}"), ('\u{FB01}', "\u{46}\u{69}"),
+    ('\u{FB02}', "\u{46}\u{6C}"), ('\u{FB03}', "\u{46}\u{66}\u{69}"), ('\u{FB04}', "\u{46}\u{66}\u{6C}"), ('\u{FB05}', "\u{53}\u{74}"),
+    ('\u{FB06}', "\u{53}\u{74}"), ('\u{FB13}', "\u{544}\u{576}"), ('\u{FB14}', "\u{544}\u{565}"), ('\u{FB15}', "\u{544}\u{56B}"),
+    ('\u{FB16}', "\u{54E}\u{576}"), ('\u{FB17}', "\u{544}\u{56D}"), ('\u{10D70}', "\u{10D70}"), ('\u{10D71}', "\u{10D71}"), ('\u{10D72}', "\u{10D72}"),
+    ('\u{10D73}', "\u{10D73}"), ('\u{10D74}', "\u{10D74}"), ('\u{10D75}', "\u{10D75}"), ('\u{10D76}', "\u{10D76}"), ('\u{10D77}', "\u{10D77}"),
+    ('\u{10D78}', "\u{10D78}"), ('\u{10D79}', "\u{10D79}"), ('\u{10D7A}', "\u{10D7A}"), ('\u{10D7B}', "\u{10D7B}"), ('\u{10D7C}', "\u{10D7C}"),
+    ('\u{10D7D}', "\u{10D7D}"), ('\u{10D7E}', "\u{10D7E}"), ('\u{10D7F}', "\u{10D7F}"), ('\u{10D80}', "\u{10D80}"), ('\u{10D81}', "\u{10D81}"),
+    ('\u{10D82}', "\u{10D82}"), ('\u{10D83}', "\u{10D83}"), ('\u{10D84}', "\u{10D84}"), ('\u{10D85}', "\u{10D85}"), ('\u{16EBB}', "\u{16EBB}"),
+    ('\u{16EBC}', "\u{16EBC}"), ('\u{16EBD}', "\u{16EBD}"), ('\u{16EBE}', "\u{16EBE}"), ('\u{16EBF}', "\u{16EBF}"), ('\u{16EC0}', "\u{16EC0}"),
+    ('\u{16EC1}', "\u{16EC1}"), ('\u{16EC2}', "\u{16EC2}"), ('\u{16EC3}', "\u{16EC3}"), ('\u{16EC4}', "\u{16EC4}"), ('\u{16EC5}', "\u{16EC5}"),
+    ('\u{16EC6}', "\u{16EC6}"), ('\u{16EC7}', "\u{16EC7}"), ('\u{16EC8}', "\u{16EC8}"), ('\u{16EC9}', "\u{16EC9}"), ('\u{16ECA}', "\u{16ECA}"),
+    ('\u{16ECB}', "\u{16ECB}"), ('\u{16ECC}', "\u{16ECC}"), ('\u{16ECD}', "\u{16ECD}"), ('\u{16ECE}', "\u{16ECE}"), ('\u{16ECF}', "\u{16ECF}"),
+    ('\u{16ED0}', "\u{16ED0}"), ('\u{16ED1}', "\u{16ED1}"), ('\u{16ED2}', "\u{16ED2}"), ('\u{16ED3}', "\u{16ED3}"),
+]
 
-/// `name_eq || match_acronym` against the expected name, if there is one.
-priv fn Cfg.same_name(self_: Cfg, expected: Option<str>, name: str) -> bool {
-    match expected {
-        .Some(e) => self_.name_eq(e, name) || self_.match_acronym(e, name)
-        .None => self_.match_acronym("", name)
-    }
-}
-
-priv fn Cfg.same_name_last(self_: Cfg, expected: [str], name: str) -> bool {
-    if expected.len() == 0 { return self_.match_acronym("", name) }
-    let last = expected.len() - 1
-    self_.name_eq(expected[last], name) || self_.match_acronym(expected[last], name)
-}
-
-/// Pops the expected names that the children of a namespace match. A child
-/// that is not a symbol never equals `expected.last`, except that
-/// `nil == nil` on an empty array pops nothing.
-pub fn pop_matches(mut expected: Vec<str>, cfg: Cfg, ns: Chain) {
-    for name in ns.names {
-        if name is .Some(n) { pop_match(mut expected, cfg, n) }
-    }
-}
-
-/// `match?`.
-pub fn is_match(expected: [str]) -> bool { expected.is_empty() || expected == ["Object"] }
-
-/// The `(const ns name)` of a class or module's `constant_path`.
-pub fn const_def(src: rn.source.SourceFile, path: prism.Node) -> Option<Def> {
-    if path.as_constant_read_node() is .Some(c) {
-        return .Some(Def { name: name_of(src, c.name()), ns: Chain.default() })
-    }
-    let p = (match path.as_constant_path_node() { .Some(t48_) => t48_, .None => return .None })
-    .Some(Def { name: name_of(src, (match p.name() { .Some(t49_) => t49_, .None => return .None })), ns: chain(src, p.parent()) })
-}
-
-/// The old walk: every class, module, `class << x` and constant
-/// assignment in preorder, each one's `Ancestor` on the stack while its
-/// subtree is searched, stopping once `done`.
-pub fn Search.run(mut self_: Search, self__cx: SearchCx, nodes: rn.cops.nodes.NodeIndex) {
-    // Where the subtree of each `self.ancestors` entry ends.
-    let open: Vec<u32> = []
-    for id in nodes.ids_of_any([prism.Kind.ClassNode, prism.Kind.ModuleNode, prism.Kind.SingletonClassNode, prism.Kind.ConstantWriteNode, prism.Kind.ConstantPathWriteNode]) {
-        if self_.done(self__cx) { return }
-        while (match rs.seq.last(open) { .Some(end) => end <= id, .None => false }) {
-            open.try_pop()
-            let _ = self_.ancestors.try_pop()
-        }
-        let n = nodes.node(id)
-        let anc = if n.as_class_node() is .Some(node) {
-            let def = const_def(self__cx.src, node.constant_path())
-            if def is .Some(d) { self_.candidate(self__cx, d) }
-            Ancestor.Module(move def)
-        } else if n.as_module_node() is .Some(node) {
-            let def = const_def(self__cx.src, node.constant_path())
-            if def is .Some(d) { self_.candidate(self__cx, d) }
-            Ancestor.Module(move def)
-        } else if n.as_singleton_class_node().is_some() { Ancestor.Sclass } else if n.as_constant_write_node() is .Some(node) {
-            self_.casgn(self__cx, name_of(self__cx.src, node.name()), Chain.default(), node.value())
-        } else if n.as_constant_path_write_node() is .Some(node) {
-            let target = node.target()
-            match target.name() {
-                .Some(name) => self_.casgn(self__cx, name_of(self__cx.src, name), chain(self__cx.src, target.parent()), node.value())
-                .None => Ancestor.Module(Option<Def>.None)
-            }
-        } else { continue }
-        open.push(nodes.subtree(id).end)
-        self_.ancestors.push(move anc)
-    }
-}
-
-pub fn configure_truthy(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(x0_) => x0_.truthy(), .None => false }) }
-
-pub fn naming_checks_message(self_: Cfg, basename: str, p: str) -> str {
-    "`${basename}` should define a class or module called `${rs.seq.join(self_.to_namespace(p), "::")}`."
-}
+/// Characters that `String#downcase` leaves alone though newer Unicode versions
+/// map them.
+pub const DOWNCASE_KEPT: [u32; 55] = [
+    '\u{1C89}', '\u{A7CB}', '\u{A7CC}', '\u{A7CE}', '\u{A7D2}', '\u{A7D4}', '\u{A7DA}', '\u{A7DC}', '\u{10D50}', '\u{10D51}', '\u{10D52}', '\u{10D53}',
+    '\u{10D54}', '\u{10D55}', '\u{10D56}', '\u{10D57}', '\u{10D58}', '\u{10D59}', '\u{10D5A}', '\u{10D5B}', '\u{10D5C}', '\u{10D5D}', '\u{10D5E}',
+    '\u{10D5F}', '\u{10D60}', '\u{10D61}', '\u{10D62}', '\u{10D63}', '\u{10D64}', '\u{10D65}', '\u{16EA0}', '\u{16EA1}', '\u{16EA2}', '\u{16EA3}',
+    '\u{16EA4}', '\u{16EA5}', '\u{16EA6}', '\u{16EA7}', '\u{16EA8}', '\u{16EA9}', '\u{16EAA}', '\u{16EAB}', '\u{16EAC}', '\u{16EAD}', '\u{16EAE}',
+    '\u{16EAF}', '\u{16EB0}', '\u{16EB1}', '\u{16EB2}', '\u{16EB3}', '\u{16EB4}', '\u{16EB5}', '\u{16EB6}', '\u{16EB7}', '\u{16EB8}',
+]

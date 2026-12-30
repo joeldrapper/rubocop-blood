@@ -1,149 +1,75 @@
 namespace rn.cops.layout_space_inside_parens
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideParens), status: rn.cops.Status.Verified, notes: "Token-based (`sorted_tokens`). 0 diffs: spec corpus (81), 5 repos x {src, default}, rails+discourse x {space, compact} and x {no_space, space, compact} at TargetRubyVersion 2.7 (Parser-gem tokens), edge cases x 3 styles x {3.4, 2.7}; -a/-A 0 diffs (spec, rails, mastodon, discourse; space/compact/compact@2.7 on rails+mastodon; edge cases)", ..rn.cops.Cop.BRIDGE }
-
 pub const COP_NAME: str = "Layout/SpaceInsideParens"
 
-pub const MSG: str = "Space inside parentheses detected."
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideParens), status: rn.cops.Status.Verified, notes: "Token-based (`sorted_tokens`). 0 diffs: spec corpus (81), 5 repos x {src, default}, rails+discourse x {space, compact} and x {no_space, space, compact} at TargetRubyVersion 2.7 (Parser-gem tokens), edge cases x 3 styles x {3.4, 2.7}; -a/-A 0 diffs (spec, rails, mastodon, discourse; space/compact/compact@2.7 on rails+mastodon; edge cases)" }
 
-pub const MSG_SPACE: str = "No space inside parentheses detected."
+pub const AUTOCORRECTS: bool = true
 
-/// The native-cop hook.
-@derive(Copy)
-pub struct SpaceInsideParens {
+priv const MSG: str = "Space inside parentheses detected."
+priv const MSG_SPACE: str = "No space inside parentheses detected."
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(name) = options.str("EnforcedStyle") else { return .Err("unsupported EnforcedStyle") }
+    let style: Style = match name {
+        "no_space" => .NoSpace
+        "space" => .Space
+        "compact" => .Compact
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    // Upstream raises for a style missing from `SupportedStyles`; the bridge
+    // reproduces that.
+    if options.get("SupportedStyles").is_some() && !options.strings("SupportedStyles").any({ supported => supported == name }) {
+        return .Err("EnforcedStyle ${name} not in SupportedStyles")
+    }
+    .Ok(.LayoutSpaceInsideParens(Box.new(Configured { style })))
 }
 
 @derive(Copy, Eq)
-pub enum Style {
-    NoSpace
-    Space
-    Compact
-}
+enum Style { NoSpace, Space, Compact }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     style: Style
 }
 
-pub fn SpaceInsideParens.name(self_: SpaceInsideParens) -> str from {} { COP_NAME }
-
-pub fn SpaceInsideParens.configure(self_: SpaceInsideParens, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let .Some(name) = (match cop_config.get("EnforcedStyle") { .Some(v) => v.as_str(), .None => Option<view str>.None }) else { return .Err("unsupported EnforcedStyle") }
-    let style = match name {
-        "no_space" => Style.NoSpace
-        "space" => Style.Space
-        "compact" => Style.Compact
-        other => return .Err("unsupported EnforcedStyle ${other}")
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let sorted = file.tokens().sorted()
+    let offenses: Vec<rn.offense.Offense> = []
+    for i in 1..sorted.len() {
+        let (left, right) = (sorted[i - 1], sorted[i])
+        if !left.left_parens() && !right.right_parens() { continue }
+        if cop.check(left, right, file) is .Some(offense) { offenses.push(move offense) }
     }
-    // `ConfigurableEnforcedStyle#style` raises for a style missing from
-    // `SupportedStyles`; let the bridge reproduce that.
-    if cop_config.get("SupportedStyles").is_some() && !cop_config.strings("SupportedStyles").any({ s => s == name }) { return .Err("EnforcedStyle ${name} not in SupportedStyles") }
-    .Ok(rn.cops.ConfiguredCop.LayoutSpaceInsideParensCfg(Box.new(Cfg { style })))
+    move offenses
 }
 
-pub fn SpaceInsideParens.native_autocorrect(self_: SpaceInsideParens) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } { check(file, self_) }
-
-/// Runs the cop over one file.
-pub fn check(file: rn.cops.FileContext, cfg: Cfg) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
-    let (c, c_cx) = (Checker { seen: Set.new(), offenses: [] }, CheckerCx { file, toks: file.tokens() })
-    for i in 1..c_cx.toks.len() {
-        let t1 = c_cx.toks.sorted_at(i - 1)
-        let t2 = c_cx.toks.sorted_at(i)
-        match cfg.style {
-            Style.Space => {
-                c.correct_extraneous_space_in_empty_parens(c_cx, t1, t2)
-                c.correct_missing_space(c_cx, t1, t2)
-            }
-            Style.Compact => {
-                c.correct_extraneous_space_in_empty_parens(c_cx, t1, t2)
-                let left = t1.left_parens() && t2.left_parens()
-                let right = t1.right_parens() && t2.right_parens()
-                if !left && !right { c.correct_missing_space(c_cx, t1, t2) } else {
-                    c.correct_extraneous_space_between_consecutive_parens(c_cx, t1, t2)
-                }
-            }
-            Style.NoSpace => c.correct_extraneous_space(c_cx, t1, t2)
-        }
+/// Checks two neighbouring tokens, the first a `(` or the second a `)`.
+priv fn Configured.check(cop: Configured, left: rn.tokens.Token, right: rn.tokens.Token, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    let gap = file.source.raw[left.end..right.begin]
+    if cop.style != .NoSpace && left.left_parens() && right.right_parens() {
+        return if gap.is_empty() { .None } else { .Some(extraneous_space(left.end, right.begin)) }
     }
-    c.offenses
+    if cop.style == .Compact && ((left.left_parens() && right.left_parens()) || (left.right_parens() && right.right_parens())) {
+        return if gap == b" " { .Some(extraneous_space(left.end, right.begin)) } else { .None }
+    }
+    // A comment after `(` means a line break, which the rules for space don't
+    // apply to.
+    let tokens = file.tokens()
+    if right.comment() || tokens.line(left) != tokens.line(right) { return .None }
+    let has_space = tokens.space_after(left)
+    if cop.style == .NoSpace {
+        return if has_space { .Some(extraneous_space(left.end, right.begin)) } else { .None }
+    }
+    if has_space { .None } else { .Some(missing_space(left, right, file.source)) }
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
-    toks: view rn.tokens.Tokens
+priv fn extraneous_space(begin: u64, end: u64) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([rn.offense.Edit.remove(begin, end)])
 }
 
-pub struct Checker {
-    /// `Cop::Base#add_offense` drops a second offense at a reported range.
-    seen: Set<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
+/// The offense is the `)`, or the one character after the `(`.
+priv fn missing_space(left: rn.tokens.Token, right: rn.tokens.Token, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let end = if left.left_parens() { rn.cops.util.byte_at_char(source, source.line_index().char_offset(right.begin) + 1) } else { right.end }
+    rn.offense.Offense.new(COP_NAME, MSG_SPACE.clone(), right.begin, end).corrected_by([rn.offense.Edit.insert(right.begin, b" ".to_vec())])
 }
-
-pub fn Checker.raw(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> [u8] { self__cx.file.source.raw[begin..end] }
-
-pub fn Checker.same_line(self_: Checker, self__cx: CheckerCx, t1: rn.tokens.Token, t2: rn.tokens.Token) -> bool { self__cx.toks.line(t1) == self__cx.toks.line(t2) }
-
-pub fn Checker.correct_extraneous_space(mut self_: Checker, self__cx: CheckerCx, t1: rn.tokens.Token, t2: rn.tokens.Token) {
-    if !parens(t1, t2) { return }
-    // If the second token is a comment, a line break follows, and the
-    // rules for space inside don't apply.
-    if t2.comment() { return }
-    if !(self_.same_line(self__cx, t1, t2) && self__cx.toks.space_after(t1)) { return }
-    self_.remove(self__cx, t1.end, t2.begin)
-}
-
-pub fn Checker.correct_extraneous_space_between_consecutive_parens(mut self_: Checker, self__cx: CheckerCx, t1: rn.tokens.Token, t2: rn.tokens.Token) {
-    if self_.raw(self__cx, t1.end, t2.begin) != b" " { return }
-    self_.remove(self__cx, t1.end, t2.begin)
-}
-
-pub fn Checker.correct_extraneous_space_in_empty_parens(mut self_: Checker, self__cx: CheckerCx, t1: rn.tokens.Token, t2: rn.tokens.Token) {
-    if !(t1.left_parens() && t2.right_parens()) { return }
-    if self_.raw(self__cx, t1.begin, t2.end) == b"()" { return }
-    self_.remove(self__cx, t1.end, t2.begin)
-}
-
-pub fn Checker.correct_missing_space(mut self_: Checker, self__cx: CheckerCx, t1: rn.tokens.Token, t2: rn.tokens.Token) {
-    if self_.can_be_ignored(self__cx, t1, t2) { return }
-    // `can_be_ignored?` is true unless `parens?`, so one branch holds.
-    let (begin, end) = if t1.left_parens() { (t2.begin, self_.next_char(self__cx, t2.begin)) } else { (t2.begin, t2.end) }
-    self_.add(self__cx, begin, end, MSG_SPACE, rn.offense.Edit { begin, end: begin, replacement: b" ".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })
-}
-
-pub fn Checker.can_be_ignored(self_: Checker, self__cx: CheckerCx, t1: rn.tokens.Token, t2: rn.tokens.Token) -> bool {
-    if !parens(t1, t2) { return true }
-    // Ignore empty parentheses.
-    if self_.raw(self__cx, t1.begin, t2.end) == b"()" { return true }
-    if t2.comment() { return true }
-    !self_.same_line(self__cx, t1, t2) || self__cx.toks.space_after(t1)
-}
-
-/// The byte after the buffer character at `b`
-/// (`range_between(pos, pos + 1)`): a CRLF is one `\n`, and a
-/// multi-byte character is one character.
-pub fn Checker.next_char(self_: Checker, self__cx: CheckerCx, b: u64) -> u64 {
-    let raw = self__cx.file.source.raw
-    if rs.seq.get(raw, b) == Option.Some('\r') && rs.seq.get(raw, b + 1) == Option.Some('\n') { return b + 2 }
-    // A byte is not a character of its own when the character offset
-    // does not grow past it.
-    let idx = self__cx.file.source.line_index()
-    let e = b + 1
-    while e < raw.len() && idx.char_offset(e + 1) == idx.char_offset(e) { e += 1 }
-    e
-}
-
-pub fn Checker.remove(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) {
-    self_.add(self__cx, begin, end, MSG, rn.offense.Edit { begin, end, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })
-}
-
-pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, message: str, move edit: rn.offense.Edit) {
-    if !self_.seen.insert((begin, end)) { return }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin, end, correctable: true, edits: [edit], ..rn.offense.Offense.default() })
-}
-
-pub fn parens(t1: rn.tokens.Token, t2: rn.tokens.Token) -> bool { t1.left_parens() || t2.right_parens() }

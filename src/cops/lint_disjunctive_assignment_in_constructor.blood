@@ -2,74 +2,54 @@ namespace rn.cops.lint_disjunctive_assignment_in_constructor
 
 pub const COP_NAME: str = "Lint/DisjunctiveAssignmentInConstructor"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintDisjunctiveAssignmentInConstructor), notes: "0 diffs: spec corpus (2), 10 real-repo dirs own/default config (rails 4 each), edge files at TargetRubyVersion 2.7 and 3.4 (def self.initialize, rescue/ensure bodies, one-line/endless defs, parens/begin/nested parens, multiple and non-ivar ||=, modifiers, top-level/singleton-class/nested defs; 47 offenses, -A output identical); autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; no options" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintDisjunctiveAssignmentInConstructor), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (2), 10 real-repo dirs own/default config (rails 4 each), edge files at TargetRubyVersion 2.7 and 3.4 (def self.initialize, rescue/ensure bodies, one-line/endless defs, parens/begin/nested parens, multiple and non-ivar ||=, modifiers, top-level/singleton-class/nested defs; 47 offenses, -A output identical); autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; no options" }
 
-pub const MSG: str = "Unnecessary disjunctive assignment. Use plain assignment."
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct DisjunctiveAssignmentInConstructor {
+const MSG: str = "Unnecessary disjunctive assignment. Use plain assignment."
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDisjunctiveAssignmentInConstructor(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn DisjunctiveAssignmentInConstructor.name(self_: DisjunctiveAssignmentInConstructor) -> str from {} { COP_NAME }
-
-pub fn DisjunctiveAssignmentInConstructor.configure(self_: DisjunctiveAssignmentInConstructor, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintDisjunctiveAssignmentInConstructorCfg(Box.new(Cfg {})))
-}
-
-pub fn DisjunctiveAssignmentInConstructor.native_autocorrect(self_: DisjunctiveAssignmentInConstructor) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let w = Walker { offenses: [] }
-    for (_, node) in file.nodes().of(prism.Kind.DefNode) { w.on_def(rs.opt.unwrap(node.as_def_node())) }
-    w.offenses
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// Parser's `or_asgn`.
-pub fn is_or_asgn(node: prism.Node) -> bool {
-    node.as_instance_variable_or_write_node().is_some() || node.as_local_variable_or_write_node().is_some() || node.as_global_variable_or_write_node().is_some() || node.as_class_variable_or_write_node().is_some() || node.as_constant_or_write_node().is_some() || node.as_constant_path_or_write_node().is_some() || node.as_call_or_write_node().is_some() || node.as_index_or_write_node().is_some()
-}
-
-pub fn Walker.on_def(mut self_: Walker, def: prism.DefNode) {
-    if def.receiver().is_some() || def.name().as_slice() != b"initialize" { return }
-    let .Some(body) = def.body() else { return }
-    let lines: Vec<prism.Node> = match body.as_statements_node() {
-        .Some(s) => ({
-            let o1_: Vec<prism.Node> = []
-            for x0_ in s.body().iter() { o1_.push(x0_) }
-            o1_
-        })
-        .None => [body]
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        if def.name().as_slice() != b"initialize" || def.receiver().is_some() { continue }
+        if def.body() is .Some(body) { check_body(mut offenses, body) }
     }
-    if lines.len() == 1 && lines[0].as_parentheses_node() is .Some(parens) {
-        lines = match parens.body() {
-            .Some(b) => match b.as_statements_node() {
-                .Some(s) => ({
-                    let o3_: Vec<prism.Node> = []
-                    for x2_ in s.body().iter() { o3_.push(x2_) }
-                    o3_
-                })
-                .None => [b]
-            }
-            .None => []
+    move offenses
+}
+
+/// `check_body`. A body in parentheses is a Parser `begin` like any other.
+priv fn check_body(mut offenses: Vec<rn.offense.Offense>, body: prism.Node) {
+    let .Some(statements) = body.as_statements_node() else { return }
+    let lines = statements.body()
+    if lines.len() == 1 && lines.at(0).as_parentheses_node() is .Some(parens) {
+        let .Some(inner) = parens.body() else { return }
+        let .Some(statements) = inner.as_statements_node() else { return }
+        lines = statements.body()
+    }
+    // `check_body_lines`: up to the first line that is no `||=`.
+    for line in lines.iter() {
+        if line.as_instance_variable_or_write_node() is .Some(write) {
+            let operator = write.operator_loc()
+            let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.replace(operator.start(), operator.end(), b"=".to_vec())]
+            offenses.push(rn.shapes.offense(COP_NAME, .Warning, MSG.clone(), operator.start(), operator.end(), .Some(move edits)))
+        } else if !is_or_asgn(line.kind()) {
+            return
         }
     }
-    for line in lines {
-        if !is_or_asgn(line) { break }
-        if line.as_instance_variable_or_write_node() is .Some(ivar) {
-            let op = ivar.operator_loc()
-            let (b, e) = (op.start(), op.end())
-            let edit = rn.offense.Edit { begin: b, end: e, replacement: b"=".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None }
-            self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), b, e, Option<Vec<rn.offense.Edit>>.Some([edit])))
-        }
+}
+
+priv fn is_or_asgn(kind: prism.Kind) -> bool {
+    match kind {
+        .LocalVariableOrWriteNode | .ClassVariableOrWriteNode | .GlobalVariableOrWriteNode | .ConstantOrWriteNode | .ConstantPathOrWriteNode | .CallOrWriteNode | .IndexOrWriteNode => true
+        _ => false
     }
 }

@@ -1,0 +1,510 @@
+/// The Parser-shaped tree the `VariableForce` cops read. Upstream walks the
+/// Parser gem's nodes, whose children, order and ranges differ from Prism's, so
+/// each file is mirrored once (build.blood) and every cop reads that.
+namespace rn.cops.mixins.variable_force
+
+/// The Parser node types the force and its cops tell apart.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Lvasgn
+    Lvar
+    MatchWithLvasgn
+    MatchVar
+    Masgn
+    Mlhs
+    Splat
+    Rescue
+    Resbody
+    Ensure
+    Zsuper
+    Super
+    Yield
+    Send
+    Csend
+    BlockPass
+    Arg
+    Optarg
+    Restarg
+    Kwarg
+    Kwoptarg
+    Kwrestarg
+    Kwnilarg
+    ForwardArg
+    Blockarg
+    Shadowarg
+    Args
+    OpAsgn
+    OrAsgn
+    AndAsgn
+    Ivasgn
+    Cvasgn
+    Gvasgn
+    Casgn
+    While
+    Until
+    WhilePost
+    UntilPost
+    For
+    Block
+    Numblock
+    Itblock
+    Class
+    Sclass
+    Defs
+    Module
+    Def
+    If
+    Case
+    When
+    CaseMatch
+    InPattern
+    IfGuard
+    UnlessGuard
+    EmptyElse
+    MatchPattern
+    MatchPatternP
+    And
+    Or
+    Begin
+    Kwbegin
+    Retry
+    Array
+    Hash
+    /// Any other Parser node: [Tree.prism] says what it is.
+    Other
+}
+
+/// `ARGUMENT_DECLARATION_TYPES`.
+pub fn Kind.is_argument(kind: Kind) -> bool {
+    kind is .Arg | .Optarg | .Restarg | .Kwarg | .Kwoptarg | .Kwrestarg | .Blockarg | .Shadowarg
+}
+
+/// `any_block_type?`.
+pub fn Kind.is_block(kind: Kind) -> bool { kind is .Block | .Numblock | .Itblock }
+
+/// `any_def_type?`.
+pub fn Kind.is_def(kind: Kind) -> bool { kind is .Def | .Defs }
+
+/// `SCOPE_TYPES`.
+pub fn Kind.is_scope(kind: Kind) -> bool { kind.is_block() || kind.is_def() || kind is .Class | .Sclass | .Module }
+
+/// `OPERATOR_ASSIGNMENT_TYPES`.
+pub fn Kind.is_operator_assignment(kind: Kind) -> bool { kind is .OpAsgn | .OrAsgn | .AndAsgn }
+
+/// `assignment?`.
+pub fn Kind.is_assignment(kind: Kind) -> bool {
+    kind.is_operator_assignment() || kind is .Lvasgn | .Ivasgn | .Cvasgn | .Gvasgn | .Casgn | .Masgn
+}
+
+/// How many of a scope node's children are outside its scope
+/// (`Scope::OUTER_SCOPE_CHILD_INDICES`).
+fn Kind.outer_children(kind: Kind) -> u32 {
+    match kind {
+        .Defs | .Module | .Sclass | .Block => 1
+        .Class => 2
+        _ => 0
+    }
+}
+
+/// A byte range of the source.
+@derive(Copy, Eq)
+struct Span { begin: u32, end: u32 }
+
+const NOWHERE: Span = Span { begin: 0xffffffff, end: 0xffffffff }
+
+/// One Parser node. Its children fill numbered slots; a slot without a node is
+/// a `nil` or a plain value of Parser's (a name, an operator, a count).
+@derive(Copy)
+struct Node {
+    kind: Kind
+    /// `modifier_form?` of an `if`, `while` or `until`.
+    modifier: bool
+    /// Below a node in modifier form.
+    under_modifier: bool = false
+    /// `loc.expression`.
+    span: Span
+    /// `loc.name` of a variable or argument, `loc.selector` of a call.
+    name_span: Span = NOWHERE
+    /// `loc.operator`, or `loc.keyword` of a `resbody`.
+    operator_span: Span = NOWHERE
+    /// The name of a variable, argument or method, the operator of an
+    /// `op_asgn` (without `=`), or the source of a leaf.
+    name: [u8] = b""
+    /// The Prism node it mirrors (its offset), or 0 for one only Parser has:
+    /// a `begin` body, `args`, a `mlhs`.
+    prism: u32
+    parent: u32
+    /// Which slot of its parent it fills, and how many it has itself.
+    slot: u32
+    slots: u32 = 0
+    /// One past the last node below it.
+    end: u32 = 0
+    /// [Tree.branch], or 0.
+    branch: u32 = 0
+}
+
+/// Nodes are numbered from 1 in preorder, so those below `n` are
+/// `n + 1..tree.end(n)`. Node 0 is a stand-in that holds the root.
+pub struct Tree {
+    nodes: Vec<Node>
+    prism: Option<view prism.Tree>
+    /// How literals compare in [Tree.equal].
+    literals: rn.cops.util.parser_eq.ParserEq
+}
+
+/// The tree of a file no `VariableForce` cop reads.
+pub fn Tree.empty() -> Tree { Tree { nodes: [], prism: .None, literals: rn.cops.util.parser_eq.ParserEq.plain(b"") } }
+
+/// The tree of `file`, with `itblock`s as `Config#it_block` says and literals
+/// compared as its parser and encoding have them.
+pub fn Tree.for_file(file: rn.cops.FileContext) -> Tree from { file } {
+    let tree = Tree.new(file.parse, file.config.it_block())
+    let encoding = file.source.encoding()
+    tree.literals = rn.cops.util.parser_eq.ParserEq {
+        file_path: .Some(file.path),
+        fold_signed_numeric: file.config.parser_engine() == "parser_whitequark",
+        transcoded: !encoding.is_binary() && encoding.name != "UTF-8",
+        ..tree.literals
+    }
+    move tree
+}
+
+/// Links that need every node in place: where each subtree ends, and which
+/// branch each node is in.
+fn link(mut nodes: [Node]) {
+    let at = nodes.len()
+    while at > 1 {
+        at -= 1
+        if nodes[at].end == 0 { nodes[at].end = at.to_u32() + 1 }
+        let parent = nodes[at].parent.to_u64()
+        if nodes[parent].end < nodes[at].end { nodes[parent].end = nodes[at].end }
+    }
+    for at in 1..nodes.len() {
+        let parent = nodes[at].parent.to_u64()
+        let slot = nodes[at].slot
+        let kind = nodes[parent].kind
+        let branch = if nodes[parent].branches_at(slot) {
+            at.to_u32()
+        } else if kind.is_scope() && slot >= kind.outer_children() {
+            0
+        } else {
+            nodes[parent].branch
+        }
+        nodes[at].branch = branch
+        nodes[at].under_modifier = nodes[parent].modifier || nodes[parent].under_modifier
+    }
+}
+
+/// Whether the child in `slot` is a branch of this control structure
+/// (`VariableForce::Branch`) and does not always run (`always_run?`).
+priv fn Node.branches_at(control: Node, slot: u32) -> bool {
+    match control.kind {
+        .If | .While | .Until | .WhilePost | .UntilPost | .Case | .CaseMatch | .And | .AndAsgn | .Or | .OrAsgn | .OpAsgn => slot > 0
+        .For => slot > 1
+        .Rescue => true
+        .Ensure => slot + 1 < control.slots
+        _ => false
+    }
+}
+
+/// `processed_source.ast`, if the file has any code.
+pub fn Tree.root(tree: Tree) -> Option<u64> { if tree.nodes.len() > 1 { .Some(1) } else { .None } }
+
+/// One past the last node.
+pub fn Tree.len(tree: Tree) -> u64 { tree.nodes.len() }
+
+@inline
+pub fn Tree.kind(tree: Tree, n: u64) -> Kind { tree.nodes[n].kind }
+
+@inline
+pub fn Tree.name(tree: Tree, n: u64) -> [u8] { tree.nodes[n].name }
+
+@inline
+pub fn Tree.parent(tree: Tree, n: u64) -> Option<u64> {
+    let parent = tree.nodes[n].parent.to_u64()
+    if parent == 0 { .None } else { .Some(parent) }
+}
+
+/// Whether `n` has a parent of this kind.
+pub fn Tree.parent_is(tree: Tree, n: u64, kind: Kind) -> bool { tree.nodes[tree.nodes[n].parent.to_u64()].kind == kind }
+
+/// One past the last node below `n`.
+@inline
+pub fn Tree.end(tree: Tree, n: u64) -> u64 { tree.nodes[n].end.to_u64() }
+
+/// `sibling_index`.
+pub fn Tree.slot(tree: Tree, n: u64) -> u64 { tree.nodes[n].slot.to_u64() }
+
+/// `children.size`, `nil`s and values included.
+pub fn Tree.slots(tree: Tree, n: u64) -> u64 { tree.nodes[n].slots.to_u64() }
+
+/// The node in slot `slot`, if one is there.
+pub fn Tree.child(tree: Tree, n: u64, slot: u64) -> Option<u64> {
+    let end = tree.end(n)
+    let child = n + 1
+    while child < end && tree.slot(child) < slot { child = tree.end(child) }
+    if child < end && tree.slot(child) == slot { .Some(child) } else { .None }
+}
+
+/// The node in the last slot, if one is there.
+pub fn Tree.last_child(tree: Tree, n: u64) -> Option<u64> {
+    if tree.slots(n) == 0 { .None } else { tree.child(n, tree.slots(n) - 1) }
+}
+
+/// `loc.expression`.
+pub fn Tree.range(tree: Tree, n: u64) -> (u64, u64) {
+    let span = tree.nodes[n].span
+    (span.begin.to_u64(), span.end.to_u64())
+}
+
+/// `loc.name` or `loc.selector`.
+pub fn Tree.name_range(tree: Tree, n: u64) -> Option<(u64, u64)> { located(tree.nodes[n].name_span) }
+
+/// `loc.operator`, or a `resbody`'s `loc.keyword`.
+pub fn Tree.operator_range(tree: Tree, n: u64) -> Option<(u64, u64)> { located(tree.nodes[n].operator_span) }
+
+priv fn located(span: Span) -> Option<(u64, u64)> {
+    if span == NOWHERE { .None } else { .Some((span.begin.to_u64(), span.end.to_u64())) }
+}
+
+/// The Prism node `n` mirrors, if there is one.
+pub fn Tree.prism(tree: Tree, n: u64) -> Option<prism.Node> {
+    let id = tree.nodes[n].prism
+    if id == 0 { return .None }
+    .Some(prism.Node { t: tree.prism?, id })
+}
+
+/// The nearest of `each_ancestor` that `wanted` picks out.
+pub fn Tree.ancestor(tree: Tree, n: u64, wanted: u64 -> bool) -> Option<u64> {
+    let at = tree.nodes[n].parent.to_u64()
+    while at != 0 {
+        if wanted(at) { return .Some(at) }
+        at = tree.nodes[at].parent.to_u64()
+    }
+    .None
+}
+
+/// Whether `wanted` picks out one of `each_node`: `n` or a descendant.
+pub fn Tree.any_node(tree: Tree, n: u64, wanted: u64 -> bool) -> bool {
+    for at in n..tree.end(n) { if wanted(at) { return true } }
+    false
+}
+
+/// Whether `(lvar name)` is `n` or below it.
+pub fn Tree.reads(tree: Tree, n: u64, name: [u8]) -> bool {
+    tree.any_node(n) { at => tree.kind(at) == .Lvar && tree.name(at) == name }
+}
+
+/// `expression`: the value of an assignment, `nil` for a mere target.
+pub fn Tree.value(tree: Tree, n: u64) -> Option<u64> {
+    match tree.kind(n) {
+        .Lvasgn | .Ivasgn | .Cvasgn | .Gvasgn | .OrAsgn | .AndAsgn | .Masgn => tree.child(n, 1)
+        .Casgn | .OpAsgn => tree.child(n, 2)
+        _ => .None
+    }
+}
+
+/// `Range#contains?` of the two nodes' source, or identity
+/// (`Variable#covers?`).
+fn Tree.covers(tree: Tree, container: u64, n: u64) -> bool {
+    let outer = tree.nodes[container].span
+    let inner = tree.nodes[n].span
+    container == n || inner.begin >= outer.begin && inner.end <= outer.end
+}
+
+// ---- branches ----
+
+/// `Branch.of`: the innermost branch of a control structure around `n` in its
+/// scope, as the child of the structure that is or holds `n`. Leaving a scope's
+/// body ends upstream's search, whichever scope it asks for, so the answer
+/// depends on the node alone.
+fn Tree.branch(tree: Tree, n: u64) -> Option<u64> {
+    let branch = tree.nodes[n].branch.to_u64()
+    if branch == 0 { .None } else { .Some(branch) }
+}
+
+/// `Branch#parent`.
+fn Tree.outer_branch(tree: Tree, branch: u64) -> Option<u64> { tree.branch(tree.nodes[branch].parent.to_u64()) }
+
+/// `may_run_incompletely?` and `may_jump_to_other_branch?`: the body of a
+/// `rescue` or `ensure`.
+fn Tree.may_run_incompletely(tree: Tree, branch: u64) -> bool {
+    tree.slot(branch) == 0 && (tree.parent_is(branch, .Rescue) || tree.parent_is(branch, .Ensure))
+}
+
+/// `run_exclusively_with?`: whether one of the branches running means that the
+/// other does not.
+fn Tree.exclusive(tree: Tree, a: Option<u64>, b: Option<u64>) -> bool {
+    if b.is_none() { return false }
+    let mine = a
+    while mine is .Some(branch) {
+        if tree.may_run_incompletely(branch) { return false }
+        let other = b
+        while other is .Some(o) {
+            if tree.nodes[o].parent == tree.nodes[branch].parent { return o != branch }
+            other = tree.outer_branch(o)
+        }
+        mine = tree.outer_branch(branch)
+    }
+    false
+}
+
+// ---- equality ----
+
+/// `AST::Node#==`: the same type and equal children. Literals compare by value
+/// as Parser holds them, so `'a' == "a"`, `0x10 == 16` and `%w[a] == ['a']`.
+pub fn Tree.equal(tree: Tree, a: u64, b: u64) -> bool needs { std.sys.Env } {
+    if a == b { return true }
+    if tree.literal(a) is .Some(x) && tree.literal(b) is .Some(y) { return tree.literal_key(x) == tree.literal_key(y) }
+    let (left, right) = (tree.nodes[a], tree.nodes[b])
+    if left.kind != right.kind || left.slots != right.slots || left.name != right.name { return false }
+    if left.kind == .Other && !tree.same_prism_kind(a, b) { return false }
+    let x = a + 1
+    let y = b + 1
+    while x < tree.end(a) && y < tree.end(b) {
+        if tree.slot(x) != tree.slot(y) || !tree.equal(x, y) { return false }
+        x = tree.end(x)
+        y = tree.end(y)
+    }
+    x == tree.end(a) && y == tree.end(b)
+}
+
+priv fn Tree.same_prism_kind(tree: Tree, a: u64, b: u64) -> bool {
+    match (tree.prism(a), tree.prism(b)) {
+        (.Some(x), .Some(y)) => x.kind() == y.kind()
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+/// The Prism node of a literal: one without children, an imaginary number, or
+/// (for parser_whitequark, which lexes `- 1` as one token) a signed number.
+priv fn Tree.literal(tree: Tree, n: u64) -> Option<prism.Node> {
+    let node = tree.prism(n)?
+    let literal = match tree.kind(n) {
+        .Other => tree.slots(n) == 0 || node.kind() == .ImaginaryNode
+        .Send => tree.literals.fold_signed_numeric && rn.cops.util.parser_eq.signed_numeric(node.as_call_node()?).is_some()
+        _ => false
+    }
+    if literal { .Some(node) } else { .None }
+}
+
+/// What a literal compares by.
+priv fn Tree.literal_key(tree: Tree, node: prism.Node) -> Vec<u8> needs { std.sys.Env } {
+    imaginary_key(node) ?? tree.literals.sexp(node)
+}
+
+/// Parser's `(complex (0+1i))` compares with `==`, not `eql?`:
+/// `1i == 1.0i == 1ri`. `None` for other literals, and for a value too large
+/// to hold exactly.
+priv fn imaginary_key(node: prism.Node) -> Option<Vec<u8>> {
+    let number = node
+    let negated = false
+    if node.as_call_node() is .Some(call) {
+        number = call.receiver()?
+        negated = call.name().as_slice() == b"-@"
+    }
+    let value = Fraction.of(number.as_imaginary_node()?.numeric())?
+    let zero = value.top == (0, 0)
+    let negative = !zero && value.negative != negated
+    .Some(std.bytes.of_str("complex $negative ${value.top.0}:${value.top.1}/${value.bottom.0}:${value.bottom.1}"))
+}
+
+/// A number as a fraction in lowest terms, each half of it as the high and low
+/// words of 128 bits.
+@derive(Copy)
+struct Fraction { negative: bool, top: (u64, u64), bottom: (u64, u64) }
+
+/// A numeric literal's exact value. `None` for an infinite or huge one.
+priv fn Fraction.of(node: prism.Node) -> Option<Fraction> {
+    if node.as_integer_node() is .Some(integer) {
+        let value = integer.value()
+        return .Some(Fraction { negative: value.negative, top: wide(value)?, bottom: (0, 1) })
+    }
+    if node.as_rational_node() is .Some(rational) { return Fraction.of_rational(rational) }
+    Fraction.of_float(node.as_float_node()?.value().to_bits())
+}
+
+priv fn Fraction.of_rational(node: prism.RationalNode) -> Option<Fraction> {
+    let negative = node.numerator().negative
+    let top = wide(node.numerator())?
+    let bottom = wide(node.denominator())?
+    if bottom == (0, 0) { return .None }
+    if top.0 == 0 && bottom.0 == 0 {
+        let divisor = gcd(top.1, bottom.1)
+        top.1 /= divisor
+        bottom.1 /= divisor
+    }
+    .Some(Fraction { negative, top, bottom })
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    let (a, b) = (a, b)
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    a
+}
+
+/// The value of a double's bits.
+priv fn Fraction.of_float(bits: u64) -> Option<Fraction> {
+    let exponent = (bits >> 52u32) & 0x7ff
+    let mantissa = bits & 0xfffffffffffff
+    if exponent == 0x7ff { return .None }
+    let negative = bits >> 63u32 == 1
+    if exponent == 0 && mantissa == 0 { return .Some(Fraction { negative, top: (0, 0), bottom: (0, 1) }) }
+    let power: i64 = if exponent == 0 { -1074 } else { exponent.to_i64() - 1075 }
+    if exponent != 0 { mantissa |= 0x10000000000000 }
+    let zeros = mantissa.trailing_zeros().to_u32()
+    mantissa = mantissa >> zeros
+    power += zeros.to_i64()
+    if power < 0 {
+        if power <= -127 { return .None }
+        return .Some(Fraction { negative, top: (0, mantissa), bottom: shifted(1, (-power).to_u32()) })
+    }
+    if 64 - mantissa.leading_zeros().to_i64() + power > 128 { return .None }
+    .Some(Fraction { negative, top: shifted(mantissa, power.to_u32()), bottom: (0, 1) })
+}
+
+/// `n << by` in 128 bits.
+priv fn shifted(n: u64, by: u32) -> (u64, u64) {
+    if by == 0 { return (0, n) }
+    if by >= 64 { return (n << (by - 64), 0) }
+    (n >> (64 - by), n << by)
+}
+
+/// An integer's magnitude, when it fits 128 bits.
+priv fn wide(n: prism.Integer) -> Option<(u64, u64)> {
+    let digits = n.digits()
+    let words: [u64; 4] = [0; 4]
+    for i in 0..digits.len() {
+        if i < 4 { words[i] = digits[i].to_u64() } else if digits[i] != 0 { return .None }
+    }
+    .Some((words[3] << 32u32 | words[2], words[1] << 32u32 | words[0]))
+}
+
+/// Whether Parser's node has no children at all: `nil`, `self`, `[]`, `()`,
+/// `super()`, `begin; end`, an anonymous `*`.
+fn Tree.is_childless(tree: Tree, n: u64) -> bool {
+    if tree.slots(n) > 0 { return false }
+    if tree.kind(n) is .Zsuper | .Splat | .Retry | .Array | .Hash | .Begin | .Kwbegin | .Yield | .Super { return true }
+    let .Some(node) = tree.prism(n) else { return false }
+    match node.kind() {
+        .NilNode | .TrueNode | .FalseNode | .SelfNode | .RedoNode | .ForwardingArgumentsNode => true
+        .AssocSplatNode | .InterpolatedStringNode => true
+        // An empty string or symbol is a childless `(dstr)` or `(dsym)` unless
+        // it opens with a plain quote: `%()`, `%q()`, an empty heredoc, `:""`,
+        // `%s()`, but not `''` and `""`, which are `(str "")`.
+        .StringNode => node.as_string_node() is .Some(string) && string.content_loc().as_slice().is_empty() && opens_unlike(string.opening_loc(), [b"\"", b"'"])
+        .SymbolNode => node.as_symbol_node() is .Some(symbol) && symbol.unescaped().is_empty() && opens_unlike(symbol.opening_loc(), [b":"])
+        .XStringNode => node.as_x_string_node() is .Some(string) && string.content_loc().as_slice().is_empty()
+        _ => false
+    }
+}
+
+priv fn opens_unlike(opening: Option<prism.Location>, plain: [[u8]]) -> bool {
+    let .Some(opening) = opening else { return false }
+    !plain.any { quote => opening.as_slice() == quote }
+}

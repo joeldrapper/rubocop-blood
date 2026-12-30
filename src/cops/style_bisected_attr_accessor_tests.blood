@@ -1,90 +1,62 @@
 namespace rn.cops.style_bisected_attr_accessor
 
-/// Runs the cop over one parsed file (offenses only).
-priv fn run_test(src: str) -> Vec<(u64, u64, str)> needs { prism.C } {
+/// Each offense's line, column and message.
+priv fn run(src: str) -> Vec<(u64, u64, str)> needs { prism.C, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
     let result = prism.parse_latest(src)
-    assert (result.errors().is_empty())
-    let offs = run(result.node(), src, Option<view rn.source.SourceFile>.None, false).0
-    rn.offense.sort(mut offs)
-    ({
-        let o1_: Vec<(u64, u64, str)> = []
-        for o in move offs {
-            let x0_ = ({
-                let line = newlines(src[..o.begin]) + 1
-                (line, o.begin - (match rs.text.rfind(src[..o.begin], "\n") { .Some(i) => i + 1, .None => 0 }), o.message)
-            })
-            o1_.push(x0_)
-        }
-        o1_
-    })
+    assert result.errors().is_empty()
+    let (offenses, _) = check(rn.cops.nodes.NodeIndex.build(result.node()), source)
+    rn.offense.sort(mut offenses)
+    let found: Vec<(u64, u64, str)> = []
+    for o in offenses {
+        let (line, column) = source.line_index().line_col(o.begin)
+        found.push((line, column, o.message.clone()))
+    }
+    move found
 }
 
-priv fn newlines(s: str) -> u64 {
-    let n: u64 = 0
-    for b in rs.text.bytes(s) { if b == '\n' { n += 1 } }
-    n
-}
+priv fn cols(src: str) -> Vec<(u64, u64)> needs { prism.C, std.sys.Env } { [(o.0, o.1) for o in run(src)] }
 
-priv fn cols(src: str) -> Vec<(u64, u64)> needs { prism.C } {
-    ({
-        let o3_: Vec<(u64, u64)> = []
-        for (l, c, _) in move run_test(src) {
-            let x2_ = (l, c)
-            o3_.push(x2_)
-        }
-        o3_
-    })
+/// The source after merging the corrections in order, as the runner does (a
+/// clobbering one ends its class's corrections).
+priv fn correct(src: str) -> str needs { prism.C, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let result = prism.parse_latest(src)
+    let nodes = rn.cops.nodes.NodeIndex.build(result.node())
+    let (_, rewrites) = check(nodes, source)
+    let merged = rn.corrector.Corrector.new(src.len())
+    let clobbered: Option<u32> = .None
+    for rewrite in in_leaving_order(move rewrites, nodes) {
+        if clobbered == .Some(rewrite.scope_id) { continue }
+        if merged.merge(corrector_for(rewrite, source)).is_err() { clobbered = .Some(rewrite.scope_id) }
+    }
+    std.text.from_utf8_lossy(merged.rewrite(src))
 }
 
 test "basic" {
-    provide { prism.C } {
-        let src: str = "class Foo\n  attr_reader :bar\n  attr_writer :bar\nend\n"
-        assert (run_test(src)) == ([(2, 14, "Combine both accessors into `attr_accessor :bar`."), (3, 14, "Combine both accessors into `attr_accessor :bar`.")])
-        assert (cols("class Foo\n  attr_reader :a\nend\n")) == ([])
+    provide { prism.C, std.sys.Host } {
+        assert run("class Foo\n  attr_reader :bar\n  attr_writer :bar\nend\n") == [(2, 14, "Combine both accessors into `attr_accessor :bar`."), (3, 14, "Combine both accessors into `attr_accessor :bar`.")]
+        assert cols("class Foo\n  attr_reader :a\nend\n").is_empty()
     }
-}
-
-/// The source after merging the corrections in order, as the runner
-/// does (a clobbering one ends its class's corrections).
-priv fn correct(src: str) -> str needs { prism.C, std.sys.Env } {
-    let file = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
-    let result = prism.parse_latest(src)
-    let (_, corrections) = run(result.node(), src, Option.Some(file), false)
-    let all_ = rn.corrector.Corrector.new(src.len())
-    let clobbered = Option<u64>.None
-    for (at, c) in corrections {
-        if clobbered != Option.Some(at) && all_.merge(c).is_err() { clobbered = Option.Some(at) }
-    }
-    rs.opt.unwrap(rs.bytes.utf8(all_.rewrite(src)))
 }
 
 test "corrections" {
     provide { prism.C, std.sys.Host } {
-        let src: str = "class Foo\n  attr_reader :bar, :baz\n  attr_writer :bar\nend\n"
-        assert (correct(src)) == "class Foo\n  attr_accessor :bar\n  attr_reader :baz\nend\n"
-        let src: str = "class Foo\n  attr :a\n  attr_writer :a, :b\nend\n"
-        assert (correct(src)) == "class Foo\n  attr_accessor :a\n  attr_writer :b\nend\n"
-        let src: str = "class A\n  class << self\n    attr_reader :x\n    attr_writer :x\n  end\n  attr_writer :y\n  attr_reader :y\nend"
-        assert (correct(src)) == "class A\n  class << self\n    attr_accessor :x\n  end\n  attr_accessor :y\nend"
+        assert correct("class Foo\n  attr_reader :bar, :baz\n  attr_writer :bar\nend\n") == "class Foo\n  attr_accessor :bar\n  attr_reader :baz\nend\n"
+        assert correct("class Foo\n  attr :a\n  attr_writer :a, :b\nend\n") == "class Foo\n  attr_accessor :a\n  attr_writer :b\nend\n"
+        assert correct("class A\n  class << self\n    attr_reader :x\n    attr_writer :x\n  end\n  attr_writer :y\n  attr_reader :y\nend") == "class A\n  class << self\n    attr_accessor :x\n  end\n  attr_accessor :y\nend"
         // One line: the writer's removal clobbers the reader's replacement.
-        let src: str = "x\nclass Foo; attr_reader :a; attr_writer :a; end\n"
-        assert (correct(src)) == "x\n           attr_accessor :a\n"
+        assert correct("x\nclass Foo; attr_reader :a; attr_writer :a; end\n") == "x\n           attr_accessor :a\n"
     }
 }
 
 test "visibility and shapes" {
-    provide { prism.C } {
-        let src: str = "class Baz; private; attr_reader :a; public; attr_writer :a; private(); attr_writer :a; end\n"
-        assert (cols(src)) == ([(1, 32), (1, 83)])
-        let src: str = "module M; attr_reader :a, :b, :a; attr_writer \"a\", :a, :b; end\n"
-        assert (cols(src)) == ([(1, 26), (1, 30), (1, 51), (1, 55)])
-        let src: str = "class Bar < Base; attr_reader(:a) ? attr_writer(:a) : nil; end\n"
-        assert (cols(src)) == ([(1, 30), (1, 48)])
-        let src: str = "class Q; attr_reader :a; attr_writer :a; rescue; end\n"
-        assert (cols(src)) == ([])
-        let src: str = "class S; (attr_reader :q; attr_writer :q); end\n"
-        assert (cols(src)) == ([(1, 22), (1, 38)])
-        let src: str = "class T; x&.attr_reader :z; attr_writer :z; attr_reader :b do end; attr_writer :b; end\n"
-        assert (cols(src)) == ([])
+    provide { prism.C, std.sys.Host } {
+        assert cols("class Baz; private; attr_reader :a; public; attr_writer :a; private(); attr_writer :a; end\n") == [(1, 32), (1, 83)]
+        assert cols("module M; attr_reader :a, :b, :a; attr_writer \"a\", :a, :b; end\n") == [(1, 26), (1, 30), (1, 51), (1, 55)]
+        assert cols("class Bar < Base; attr_reader(:a) ? attr_writer(:a) : nil; end\n") == [(1, 30), (1, 48)]
+        assert cols("class Q; attr_reader :a; attr_writer :a; rescue; end\n").is_empty()
+        assert cols("class S; (attr_reader :q; attr_writer :q); end\n") == [(1, 22), (1, 38)]
+        assert cols("class T; x&.attr_reader :z; attr_writer :z; attr_reader :b do end; attr_writer :b; end\n").is_empty()
     }
 }
