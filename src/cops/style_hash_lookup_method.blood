@@ -19,7 +19,7 @@ pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.
     let fetch_style = match enforced {
         .Some("brackets") => false
         .Some("fetch") => true
-        other => return .Err("unsupported EnforcedStyle ${rs.debug_opt_view(other)}")
+        other => return .Err("unsupported EnforcedStyle ${other ?? "nil"}")
     }
     // `cop_config.fetch('AllowedReceivers', []).include?(name)`: only an array
     // behaves like a list, and only its strings can match.
@@ -30,16 +30,10 @@ pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.
             if item.as_str() is .Some(name) { allowed.push(std.bytes.of_str(name)) }
         }
     }
-    let correction_safe = truthy(options, "Safe") && truthy(options, "SafeAutoCorrect")
+    let correction_safe = options.corrects_safely()
     .Ok(.StyleHashLookupMethod(Box.new(Configured { fetch_style, allowed: move allowed, correction_safe })))
 }
 
-priv fn truthy(options: rn.config.config.CopConfig, key: str) -> bool {
-    match options.get(key) {
-        .Some(value) => value.truthy()
-        .None => true
-    }
-}
 
 pub struct Configured {
     /// `EnforcedStyle: fetch`.
@@ -124,7 +118,7 @@ priv fn Checker.note_copy(mut checker: Checker, target: IndexTarget, value: pris
         .Some(b) => .Some(b.as_node())
         .None => .None
     }
-    let ours = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    let ours = rn.cops.util.arguments.all(call)
     let theirs = rn.cops.util.parser_eq.parser_args(target.arguments, block)
     if ours.len() != theirs.len() { return }
     let eq = rn.cops.util.parser_eq.ParserEq.for_file(checker.file)
@@ -143,7 +137,7 @@ priv fn Checker.note_copy(mut checker: Checker, target: IndexTarget, value: pris
 priv fn Checker.check_fetch_use(mut checker: Checker, call: prism.CallNode) needs { rx.Cache } {
     if call.name().as_slice() != b"fetch" || call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return }
     let .Some(receiver) = call.receiver() else { return }
-    let .Some(key) = only_argument(call) else { return }
+    let .Some(key) = rn.cops.util.arguments.only(call) else { return }
     let (begin, end) = rn.shapes.send_range(call)
     if forwarded_or_splatted(key) || checker.part_of_ignored_node(begin, end) || checker.allowed_receiver(receiver) { return }
     if checker.comment_before_dot(call, receiver) || checker.env_fetch_preferred(receiver) { return }
@@ -159,7 +153,7 @@ priv fn Checker.check_fetch_use(mut checker: Checker, call: prism.CallNode) need
 /// `[k]` where `fetch(k)` is enforced.
 priv fn Checker.check_brackets_use(mut checker: Checker, call: prism.CallNode) {
     if call.name().as_slice() != b"[]" { return }
-    let .Some(key) = only_argument(call) else { return }
+    let .Some(key) = rn.cops.util.arguments.only(call) else { return }
     if call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"Array", b"Hash"]) { return }
     let (begin, end) = rn.shapes.send_range(call)
     // Compound assignment targets are `Index*WriteNode`s in Prism and never
@@ -186,11 +180,6 @@ priv fn Checker.add(mut checker: Checker, message: str, begin: u64, end: u64, mo
     checker.offenses.push(move offense)
 }
 
-/// The call's only Parser argument (a `&blk` is one).
-priv fn only_argument(call: prism.CallNode) -> Option<prism.Node> {
-    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
-    if args.len() == 1 { .Some(args[0]) } else { .None }
-}
 
 /// `forwarded_or_splatted?` on the Parser argument: `forwarded_args`
 /// (`...`), `forwarded_restarg` (`*`), `splat`, `block_pass` (`&`, `&blk`),
@@ -251,7 +240,7 @@ priv fn Checker.allowed_receiver(checker: Checker, receiver: prism.Node) -> bool
 
 /// `AllowedReceivers#receiver_name`.
 priv fn Checker.receiver_name(checker: Checker, node: prism.Node) -> Vec<u8> {
-    let receiver = parser_receiver(node)
+    let receiver = rn.cops.util.expression.receiver_of(node)
     if receiver is .Some(r) && !rn.shapes.is_const(r) { return checker.receiver_name(r) }
     if node.as_call_node() is .Some(call) && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() {
         let name = call.name().as_slice()
@@ -266,13 +255,6 @@ priv fn Checker.receiver_name(checker: Checker, node: prism.Node) -> Vec<u8> {
     move out
 }
 
-/// `Node#receiver` on the Parser node: a send's or csend's receiver, the
-/// receiver of a `block`/`numblock`/`itblock`'s call (rubocop-ast's
-/// `BlockNode#receiver`), a `defs`'s receiver.
-priv fn parser_receiver(node: prism.Node) -> Option<prism.Node> {
-    if node.as_call_node() is .Some(call) { return call.receiver() }
-    node.as_def_node()?.receiver()
-}
 
 /// For a heredoc (`str`/`dstr`/`xstr` with a `<<` opener), the end of its
 /// terminator (`loc.heredoc_end.end_pos`).

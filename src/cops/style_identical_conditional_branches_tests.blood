@@ -1,23 +1,15 @@
 namespace rn.cops.style_identical_conditional_branches
 
-/// (offense source, correctable) per offense, and the source with each
-/// offense's correction applied in turn (as one team pass would merge
-/// them).
+/// The source of each offense and whether it can be corrected, and the source with
+/// the corrections made in one pass.
 priv fn run(src: str, ruby: str) -> (Vec<(str, bool)>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
-    let run_ = rn.testing.try_named("AllCops:\n  TargetRubyVersion: ${ruby}\n", COP_NAME, "t.rb", std.bytes.of_str(src))
-    assert(run_.bridged.is_none())
-    let offenses = run_.offenses.clone()
-    rs.seq.sort_by_key(mut offenses, { o => o.begin })
-    let all_ = rn.corrector.Corrector.new(src.len())
-    for o in offenses { if o.corrector is .Some(c) { let _ = all_.merge(c) } }
-    (({
-        let o1_: Vec<(str, bool)> = []
-        for o in offenses {
-            let x0_ = (src[o.begin..o.end].clone(), o.correctable)
-            o1_.push(x0_)
-        }
-        o1_
-    }), rs.opt.unwrap(rs.bytes.utf8(all_.rewrite(src))))
+    let run = rn.testing.try_named("AllCops:\n  TargetRubyVersion: ${ruby}\n", COP_NAME, "t.rb", std.bytes.of_str(src))
+    assert run.bridged.is_none()
+    let offenses = run.offenses.clone()
+    rn.offense.sort(mut offenses)
+    let corrector = rn.corrector.Corrector.new(src.len())
+    for offense in offenses { if offense.corrector is .Some(correction) { let _ = corrector.merge(correction) } }
+    ([(src[offense.begin..offense.end].clone(), offense.correctable) for offense in offenses], std.text.from_utf8_lossy(corrector.rewrite(std.bytes.of_str(src))))
 }
 
 test "trailing and leading" {
@@ -49,56 +41,73 @@ test "not hoistable" {
 test "condition variable" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         let (offs, _) = run("if h[:k]\n  h[:k] = 1\n  a\nelse\n  h[:k] = 1\n  b\nend\nq\n", "3.4")
-        assert (offs.is_empty())
+        assert offs.is_empty()
         // `child_nodes.first` of `x = y` is `y`.
         let (offs, _) = run("if x.nil?\n  x = 1\nelse\n  x = 1\nend\n", "3.4")
-        assert (offs.len()) == 2
+        assert offs.len() == 2
     }
 }
 
 test "stale heredoc hash" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         let src: str = "if c\n  x = <<~A\n    hi\n  A\nelse\n  x = <<~A\n      hi\n  A\nend\n"
-        assert (run(src, "2.7").0.len()) == 0
-        assert (run(src, "3.4").0.len()) == 2
+        assert run(src, "2.7").0.len() == 0
+        assert run(src, "3.4").0.len() == 2
     }
 }
 
-// `node_parts[0].to_s` as upstream prints it (rubocop-ast 1.53.0, no
-// locale).
+// `node_parts[0].to_s` as upstream prints it (rubocop-ast 1.53.0, no locale).
 test "node parts sexp" {
-    provide { prism.C } {
-        let cases: [(view str, bool, view str)] = [("é, b = 1", false, "(mlhs\n  (lvasgn :\"\\u00E9\")\n  (lvasgn :b))"), ("((a, b)), = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"), ("((a, b)), = 1", true, "(mlhs\n  (mlhs\n    (mlhs\n      (lvasgn :a)\n      (lvasgn :b))))"), ("a, *, b = 1", true, "(mlhs\n  (lvasgn :a)\n  (splat)\n  (lvasgn :b))"), ("((a, b)) = 1", false, "(mlhs\n  (lvasgn :a)\n  (lvasgn :b))"), ("(((a, b))) = 1", false, "(mlhs\n  (lvasgn :a)\n  (lvasgn :b))"), ("(((a, b))) = 1", true, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"), ("(((a, b))), c = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b))\n  (lvasgn :c))"), ("(((a, b))), c = 1", true, "(mlhs\n  (mlhs\n    (mlhs\n      (mlhs\n        (lvasgn :a)\n        (lvasgn :b))))\n  (lvasgn :c))"), ("((a, b),), c = 1", false, "(mlhs\n  (mlhs\n    (mlhs\n      (lvasgn :a)\n      (lvasgn :b)))\n  (lvasgn :c))"), ("((a, b),) = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"), ("(((a, b)),) = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"), ("(((a, b)), c), = 1", false, "(mlhs\n  (mlhs\n    (mlhs\n      (lvasgn :a)\n      (lvasgn :b))\n    (lvasgn :c)))"), ("((a, *b)), = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (splat\n      (lvasgn :b))))"), ("((a, b)), ((c, d)) = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b))\n  (mlhs\n    (lvasgn :c)\n    (lvasgn :d)))"), ("c[\"é\", 1.5, 2r, 3i], d = 1", true, "(mlhs\n  (send\n    (send nil :c) :[]=\n    (str \"\\u00E9\")\n    (float 1.5)\n    (rational (2/1))\n    (complex (0+3i)))\n  (lvasgn :d))"), ("c.d, e = 1", true, "(mlhs\n  (send\n    (send nil :c) :d=)\n  (lvasgn :e))"), ("x += 1", true, "(lvasgn :x)"), ("A::B = 1", true, "(const nil :A)"), ("A::B ||= 1", true, "(casgn\n  (const nil :A) :B)"), ("foo::B ||= 1", true, "(casgn\n  (send nil :foo) :B)"), ("c[1] += 2", true, "(send\n  (send nil :c) :[]\n  (int 1))"), ("c&.d ||= 2", true, "(csend\n  (send nil :c) :d)"), ("::C = 1", true, "(cbase)"), ("@@a, $$b, C, D::E, ::F = 1", false, "(mlhs\n  (cvasgn :@@a)\n  (gvasgn :$$b)\n  (casgn nil :C)\n  (casgn\n    (const nil :D) :E)\n  (casgn\n    (cbase) :F))")]
-        for (src, is_prism, want) in cases {
-            let result = prism.parse_latest(src)
-            let root = result.node()
-            let stmt = rs.opt.unwrap(rs.opt.unwrap(root.as_program_node()).statements().body().first())
-            let o = rn.cops.style_redundant_self_assignment.parser_eq.Options { source: rs.text.bytes(src), path: b"t.rb", engine: if is_prism {
-                rn.cops.style_redundant_self_assignment.parser_eq.Engine.Translation { it_blocks: true }
-            } else {
-                rn.cops.style_redundant_self_assignment.parser_eq.Engine.Whitequark(2.7)
-            }, forwarding: 0 }
-            let rn.cops.style_redundant_self_assignment.parser_eq.Val.Node(p) = rn.cops.style_redundant_self_assignment.parser_eq.lower(o, stmt) else {
-                rs.panic<()>("${src}")
-                return
-            }
-            if stmt.as_multi_write_node() is .Some(m) && !(is_prism) { whitequark_mlhs(m, mut p.children[0]) }
-            let out: Vec<u8> = []
-            to_sexp(p.children[0], 0, mut out)
-            assert (rs.opt.unwrap(rs.bytes.utf8(out))) == want
-        }
+    provide { std.sys.Host, prism.C } {
+        let cases: [(view str, bool, view str)] = [
+            ("é, b = 1", false, "(mlhs\n  (lvasgn :\"\\u00E9\")\n  (lvasgn :b))"),
+            ("((a, b)), = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"),
+            ("((a, b)), = 1", true, "(mlhs\n  (mlhs\n    (mlhs\n      (lvasgn :a)\n      (lvasgn :b))))"),
+            ("a, *, b = 1", true, "(mlhs\n  (lvasgn :a)\n  (splat)\n  (lvasgn :b))"),
+            ("((a, b)) = 1", false, "(mlhs\n  (lvasgn :a)\n  (lvasgn :b))"),
+            ("(((a, b))) = 1", false, "(mlhs\n  (lvasgn :a)\n  (lvasgn :b))"),
+            ("(((a, b))) = 1", true, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"),
+            ("(((a, b))), c = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b))\n  (lvasgn :c))"),
+            ("(((a, b))), c = 1", true, "(mlhs\n  (mlhs\n    (mlhs\n      (mlhs\n        (lvasgn :a)\n        (lvasgn :b))))\n  (lvasgn :c))"),
+            ("((a, b),), c = 1", false, "(mlhs\n  (mlhs\n    (mlhs\n      (lvasgn :a)\n      (lvasgn :b)))\n  (lvasgn :c))"),
+            ("((a, b),) = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"),
+            ("(((a, b)),) = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"),
+            ("(((a, b)), c), = 1", false, "(mlhs\n  (mlhs\n    (mlhs\n      (lvasgn :a)\n      (lvasgn :b))\n    (lvasgn :c)))"),
+            ("((a, *b)), = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (splat\n      (lvasgn :b))))"),
+            ("((a, b)), ((c, d)) = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b))\n  (mlhs\n    (lvasgn :c)\n    (lvasgn :d)))"),
+            ("c[\"é\", 1.5, 2r, 3i], d = 1", true, "(mlhs\n  (send\n    (send nil :c) :[]=\n    (str \"\\u00E9\")\n    (float 1.5)\n    (rational (2/1))\n    (complex (0+3i)))\n  (lvasgn :d))"),
+            ("c.d, e = 1", true, "(mlhs\n  (send\n    (send nil :c) :d=)\n  (lvasgn :e))"),
+            ("x += 1", true, "(lvasgn :x)"),
+            ("A::B = 1", true, "(const nil :A)"),
+            ("A::B ||= 1", true, "(casgn\n  (const nil :A) :B)"),
+            ("foo::B ||= 1", true, "(casgn\n  (send nil :foo) :B)"),
+            ("c[1] += 2", true, "(send\n  (send nil :c) :[]\n  (int 1))"),
+            ("c&.d ||= 2", true, "(csend\n  (send nil :c) :d)"),
+            ("::C = 1", true, "(cbase)"),
+            ("@@a, $$b, C, D::E, ::F = 1", false, "(mlhs\n  (cvasgn :@@a)\n  (gvasgn :$$b)\n  (casgn nil :C)\n  (casgn\n    (const nil :D) :E)\n  (casgn\n    (cbase) :F))"),
+        ]
+        for (src, is_prism, want) in cases { assert first_child(src, is_prism) == .Some(want.to_owned()) }
     }
+}
+
+priv fn first_child(src: str, is_prism: bool) -> Option<str> needs { prism.C, std.sys.Env } {
+    let bytes = std.bytes.of_str(src)
+    let result = prism.parse_latest(src)
+    let statement = result.node().as_program_node()?.statements().body().first()?
+    let engine = if is_prism { rn.cops.style_redundant_self_assignment.parser_eq.Engine.Translation { it_blocks: true } } else { rn.cops.style_redundant_self_assignment.parser_eq.Engine.Whitequark(2.7) }
+    let options = rn.cops.style_redundant_self_assignment.parser_eq.Options { source: bytes, path: b"t.rb", engine, forwarding: 0 }
+    rn.cops.util.node_to_s.first_child(statement, options, rn.source.SourceFile.from_bytes("t.rb", bytes.clone()), false)
 }
 
 test "inspect like ruby" {
-        for (f, s) in [(1e14f64, "100000000000000.0"), (1e15, "1.0e+15"), (123456789012345.6, "123456789012345.6"), (1234567890123456.7, "1234567890123456.8"), (0.001, "0.001"), (0.0001, "0.0001"), (0.00012, "0.00012"), (1.5e-5, "1.5e-05"), (12345678901234567.0, "1.2345678901234568e+16"), (9.999e15, "9.999e+15"), (100.0, "100.0"), (1e20, "1.0e+20")] { assert (float_to_s(f)) == s }
-    for (sym, simple) in [("[]=", true), ("b=", true), ("a?", true), ("a?=", false), ("$$-w", true), ("$$-ww", false), ("@@a", true), ("@1", false), ("=", false), ("!=", true), ("foo!=", false), ("a=b", false), ("$$1", true), ("$$~", true), ("$$12a", false), ("&.", false), ("[]?", false), ("_1", true), ("9a", false), ("", false), ("é", false)] { assert (simple_symbol(sym)) == simple }
-    let out: Vec<u8> = []
-    inspect_str("#{x} #$$x #@x #x # é\0\u{7f}\u{200b}\u{1F600}\"\\", mut out)
-    assert (rs.opt.unwrap(rs.bytes.utf8(out))) == "\"\\#{x} \\#$$x \\#@x #x # \\u00E9\\u0000\\u007F\\u200B\\u{1F600}\\\"\\\\\""
+    for (number, want) in [(1e14f64, "100000000000000.0"), (1e15, "1.0e+15"), (123456789012345.6, "123456789012345.6"), (1234567890123456.7, "1234567890123456.8"), (0.001, "0.001"), (0.0001, "0.0001"), (0.00012, "0.00012"), (1.5e-5, "1.5e-05"), (12345678901234567.0, "1.2345678901234568e+16"), (9.999e15, "9.999e+15"), (100.0, "100.0"), (1e20, "1.0e+20")] { assert rn.config.value.ruby_float_to_s(number) == want }
+    for (name, is_simple) in [("[]=", true), ("b=", true), ("a?", true), ("a?=", false), ("$$-w", true), ("$$-ww", false), ("@@a", true), ("@1", false), ("=", false), ("!=", true), ("foo!=", false), ("a=b", false), ("$$1", true), ("$$~", true), ("$$12a", false), ("&.", false), ("[]?", false), ("_1", true), ("9a", false), ("", false), ("é", false)] {
+        assert (rn.cops.util.ruby_inspect.symbol(std.bytes.of_str(name), .Utf8, false) == std.bytes.of_str(":$name")) == is_simple
+    }
+    assert rn.cops.util.ruby_inspect.quoted(std.bytes.of_str("#{x} #$$x #@x #x # é\0\u{7f}\u{200b}\u{1F600}\"\\"), .Utf8, false) == std.bytes.of_str("\"\\#{x} \\#$$x \\#@x #x # \\u00E9\\u0000\\u007F\\u200B\\u{1F600}\\\"\\\\\"")
 }
 
 test "strip like ruby" {
-    assert (strip(b"\0 a \t\r\n")) == b"a"
-    assert (strip(b"  ")) == b""
+    assert rn.cops.util.strip(b"\0 a \t\r\n") == b"a"
+    assert rn.cops.util.strip(b"  ") == b""
 }

@@ -7,13 +7,10 @@ pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop
 pub const AUTOCORRECTS: bool = true
 
 pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let safe = is_enabled(options, "Safe") && is_enabled(options, "SafeAutoCorrect")
+    let safe = options.corrects_safely()
     .Ok(.StyleRedundantFormat(Box.new(Configured { safe, whitequark: config.parser_engine() == "parser_whitequark" })))
 }
 
-priv fn is_enabled(options: rn.config.config.CopConfig, key: str) -> bool {
-    if options.get(key) is .Some(value) { value.truthy() } else { true }
-}
 
 @derive(Copy)
 pub struct Configured {
@@ -126,7 +123,7 @@ priv fn is_dsym(node: prism.Node) -> bool {
 
 priv fn Checker.on_send(checker: Checker, call: prism.CallNode) -> Result<Option<rn.offense.Offense>, rb.Crash> needs { prism.C } {
     let method = std.text.from_utf8_lossy(call.name().as_slice())
-    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    let args = rn.cops.util.arguments.all(call)
     let on_kernel = if call.receiver() is .Some(receiver) { rn.shapes.is_global_const(receiver, [b"Kernel"]) } else { true }
     if on_kernel && args.len() == 1 {
         let value = args[0]
@@ -247,7 +244,7 @@ priv fn Checker.unnecessary_fields(checker: Checker, call: prism.CallNode, metho
     // A binary source's literals are `ASCII-8BIT`: the result is never broken,
     // and `escape_control_chars` matches its UTF-8 regexp against the bytes as
     // they are.
-    if utf8 && rs.bytes.utf8(formatted).is_none() {
+    if utf8 && !std.bytes.is_valid_utf8(formatted) {
         return .Err(rb.Crash.new("ArgumentError", "invalid byte sequence in UTF-8"))
     }
     let body = escape_control_chars(formatted, !utf8)
@@ -265,17 +262,13 @@ priv fn is_splatted(args: [prism.Node]) -> bool {
     for argument in args {
         if argument.as_splat_node() is .Some(splat) {
             if splat.expression().is_some() { return true }
-        } else if hash_elements(argument) is .Some(elements) && elements.any({ e => is_keyword_splat(e) }) {
+        } else if rn.shapes.hash_elements(argument) is .Some(elements) && elements.any({ e => is_keyword_splat(e) }) {
             return true
         }
     }
     false
 }
 
-priv fn hash_elements(node: prism.Node) -> Option<prism.NodeList> {
-    if node.as_hash_node() is .Some(hash) { return .Some(hash.elements()) }
-    .Some(node.as_keyword_hash_node()?.elements())
-}
 
 priv fn is_keyword_splat(node: prism.Node) -> bool {
     let .Some(splat) = node.as_assoc_splat_node() else { return false }
@@ -342,10 +335,7 @@ priv fn Checker.take_argument(checker: Checker, sequence: rn.cops.style_format_s
 
 /// Removes argument `i`, if there is one, and answers its id.
 priv fn remove(mut arguments: Vec<prism.Node>, i: u64) -> Option<u32> {
-    if i >= arguments.len() { return .None }
-    let id = arguments[i].index()
-    let _: prism.Node = arguments.remove(i) catch { _ => rs.panic("removal index out of bounds") }
-    .Some(id)
+    .Some(arguments.try_remove(i)?.index())
 }
 
 /// `find_hash_value_node(hash, name).first`: the value of the first
@@ -415,7 +405,7 @@ priv fn Checker.is_integer_operation(checker: Checker, node: prism.Node, operato
     if call.is_safe_navigation() || call.name().as_slice() != operator || checker.signed_literal(node).is_some() { return false }
     let .Some(receiver) = call.receiver() else { return false }
     if rn.shapes.literal_block(call).is_some() { return false }
-    let arguments = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    let arguments = rn.cops.util.arguments.all(call)
     checker.type_of(receiver) == .Int && arguments.len() == 1 && checker.type_of(arguments[0]) == literal
 }
 
@@ -486,7 +476,7 @@ priv fn Checker.value_or_source(checker: Checker, node: prism.Node) -> Result<rb
             .Some(symbol) => .Sym(rn.cops.bundler_gem_comment.gem_declaration.utf8_symbol_value(checker.source, symbol))
             .None => .Str(checker.source_bytes(node))
         }
-        .Int => .Int(checker.integer_value(node))
+        .Int => .Int(rn.cops.util.integer.big_value(node, checker.source.raw, checker.whitequark) ?? std.bigint.BigInt.zero())
         .Float => .Float(checker.float_value(node))
         .Xstr => .Opaque
         .Rational => checker.rational_value(node)?
@@ -520,23 +510,6 @@ priv fn Checker.dstr_value(checker: Checker, node: prism.Node) -> Vec<u8> needs 
     move out
 }
 
-priv fn Checker.integer_value(checker: Checker, node: prism.Node) -> std.bigint.BigInt {
-    if node.as_integer_node() is .Some(integer) {
-        let value = integer.value()
-        let (negative, digits) = value.to_u32_digits()
-        let magnitude = std.bigint.BigInt.zero()
-        for i in 0..digits.len() {
-            magnitude = magnitude.shl(32).add(std.bigint.BigInt.from_u64(digits[digits.len() - 1 - i].to_u64()))
-        }
-        return if negative { magnitude.neg() } else { move magnitude }
-    }
-    if checker.signed_literal(node) is .Some((literal, minus)) {
-        let value = checker.integer_value(literal)
-        return if minus { value.neg() } else { move value }
-    }
-    // `__LINE__`.
-    std.bigint.BigInt.from_u64(rn.cops.util.line0(checker.source, node.location().start()) + 1)
-}
 
 priv fn Checker.float_value(checker: Checker, node: prism.Node) -> f64 {
     if node.as_float_node() is .Some(float) { return float.value() }
@@ -571,7 +544,7 @@ priv fn Checker.dsym_first_child(checker: Checker, node: prism.Node) -> Vec<u8> 
 /// `hash_value`: `{pair.key.value => argument_value(pair.value)}`.
 priv fn Checker.hash_value(checker: Checker, node: prism.Node) -> Result<rb.Val, rb.Crash> needs { prism.C } {
     let pairs: Vec<(rb.Val, rb.Val)> = []
-    let .Some(elements) = hash_elements(node) else { return .Ok(.Hash(move pairs)) }
+    let .Some(elements) = rn.shapes.hash_elements(node) else { return .Ok(.Hash(move pairs)) }
     for i in 0..elements.len() {
         let .Some(pair) = elements.at(i).as_assoc_node() else { continue }
         let key_node = pair.key()
@@ -615,7 +588,7 @@ priv fn Checker.quote(checker: Checker, body: [u8], call: prism.CallNode, first:
 /// included.
 priv fn Checker.interpolates(checker: Checker, call: prism.CallNode) -> bool {
     if call.receiver() is .Some(receiver) && checker.has_dstr(receiver) { return true }
-    for argument in rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) {
+    for argument in rn.cops.util.arguments.all(call) {
         if checker.has_dstr(argument) { return true }
     }
     false

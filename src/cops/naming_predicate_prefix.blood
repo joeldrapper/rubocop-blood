@@ -5,7 +5,7 @@ pub const COP_NAME: str = "Naming/PredicatePrefix"
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingPredicatePrefix), notes: "zero diffs (all confirmed native with no Ruby worker): spec corpus (12), 10 real-world runs (own and default config, 2237), NamePrefix/ForbiddenPrefixes (incl. regexp metacharacters and an empty prefix, 86683), AllowedMethods plus deprecated IgnoredMethods/ExcludedMethods, MethodDefinitionMacros as an array and as a string (substring test), UseSorbetSigs variants, adversarial sig/left-sibling shapes (flip-flops, pattern guards, case/when, rescue/ensure, call/array/hash/return arguments) with `_1`/`it` sigs at target Ruby 2.6/2.7/3.3/3.4 under whitequark and parser_prism, and macro symbols that are Parser dsyms (multiline, empty) or carry escapes in UTF-8, ISO-8859-1, EUC-JP and binary files (with non-ASCII AllowedMethods, both engines); no autocorrect; misconfigured ForbiddenPrefixes and UseProjectIndex go to the bridge" }
 
 pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
-    if config.all_cops("UseProjectIndex") is .Some(value) && value.truthy() { return .Err("AllCops: UseProjectIndex") }
+    if config.is_on_for_all_cops("UseProjectIndex") { return .Err("AllCops: UseProjectIndex") }
     let names = string_list(options, "NamePrefix")?
     let forbidden = string_list(options, "ForbiddenPrefixes")?
     // `validate_config` raises.
@@ -21,7 +21,7 @@ pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.C
     .Ok(.NamingPredicatePrefix(Box.new(Configured {
         prefixes,
         macros: Macros.from_config(options)?,
-        use_sorbet_sigs: options.get("UseSorbetSigs") is .Some(value) && value.truthy(),
+        use_sorbet_sigs: options.is_on("UseSorbetSigs"),
         allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?,
         numblock: prism_engine || config.target_ruby_version() >= 2.7,
         itblock: config.it_block(),
@@ -164,13 +164,9 @@ priv fn Configured.sig_return_type(cop: Configured, node: prism.Node) -> Option<
     let block = rn.shapes.literal_block(sig)?
     // Below the Ruby versions that introduced them, `_1` and `it` are
     // ordinary method calls.
-    let plain = match rn.shapes.block_kind(block) {
-        .Numblock => !cop.numblock
-        .Itblock => !cop.itblock
-        .Block => true
-    }
+    let plain = rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.numblock, cop.itblock)
     if !plain { return .None }
-    let returns = only_statement(block.body()?.as_statements_node())?.as_call_node()?
+    let returns = rn.shapes.only_statement(block.body()?.as_statements_node())?.as_call_node()?
     if returns.name().as_slice() != b"returns" || returns.is_safe_navigation() || returns.block().is_some() { return .None }
     let arguments = returns.arguments()?.arguments()
     if arguments.len() == 1 { arguments.first() } else { .None }
@@ -203,11 +199,11 @@ priv fn left_of_body(nodes: rn.cops.nodes.NodeIndex, statements: u32) -> Option<
         // `(if condition then else)`, `(when conditions... body)`, ...
         .IfNode | .WhileNode | .UntilNode | .ForNode | .WhenNode | .ClassNode | .SingletonClassNode => previous_child(nodes, statements)
         // `(if condition else then)`.
-        .UnlessNode => only_statement(nodes.node(owner).as_unless_node()?.else_clause()?.statements())
+        .UnlessNode => rn.shapes.only_statement(nodes.node(owner).as_unless_node()?.else_clause()?.statements())
         .ElseNode => {
             let conditional = nodes.node(nodes.parent(owner)?)
             match conditional.kind() {
-                .IfNode => only_statement(conditional.as_if_node()?.statements())
+                .IfNode => rn.shapes.only_statement(conditional.as_if_node()?.statements())
                 .UnlessNode => .Some(conditional.as_unless_node()?.predicate())
                 _ => .None
             }
@@ -215,7 +211,7 @@ priv fn left_of_body(nodes: rn.cops.nodes.NodeIndex, statements: u32) -> Option<
         // Without a `rescue`, `(ensure body ensure_body)`.
         .EnsureNode => {
             let begin = nodes.node(nodes.parent(owner)?).as_begin_node()?
-            if begin.rescue_clause().is_some() { .None } else { only_statement(begin.statements()) }
+            if begin.rescue_clause().is_some() { .None } else { rn.shapes.only_statement(begin.statements()) }
         }
         _ => .None
     }
@@ -229,10 +225,4 @@ priv fn previous_child(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.
         at = nodes.end(at)
     }
     previous
-}
-
-/// The statement of a body that is not a `begin` in Parser.
-priv fn only_statement(statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
-    let body = statements?.body()
-    if body.len() == 1 { body.first() } else { .None }
 }

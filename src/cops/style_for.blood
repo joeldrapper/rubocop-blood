@@ -10,16 +10,14 @@ pub const AUTOCORRECTS: bool = true
 const IMPLICIT_PARAMETERS: [[u8]; 10] = [b"_1", b"_2", b"_3", b"_4", b"_5", b"_6", b"_7", b"_8", b"_9", b"it"]
 
 pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let .Some(name) = options.str("EnforcedStyle") else { return .Err("EnforcedStyle is not a string") }
-    if !options.strings("SupportedStyles").contains(name) { return .Err("Unknown style ${name} selected!") }
-    let style: Style = match name {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
         "each" => .Each
         "for" => .For
         _ => .Other
     }
     .Ok(.StyleFor(Box.new(Configured {
         style,
-        corrects_safely: rn.cops.util.safe_autocorrect.of(options),
+        corrects_safely: options.corrects_safely(),
         has_numblock: config.target_ruby_version() >= 2.7,
         has_itblock: config.it_block(),
     })))
@@ -63,17 +61,6 @@ pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec
     move offenses
 }
 
-/// Parser's `any_block`: a call or `super` with a block, or a lambda. In Parser
-/// the call is in the block, so all below this node is.
-priv fn is_block(node: prism.Node) -> bool {
-    match node.kind() {
-        .LambdaNode => true
-        .CallNode => node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some()
-        .SuperNode => node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode
-        .ForwardingSuperNode => node.as_forwarding_super_node() is .Some(call) && call.block().is_some()
-        _ => false
-    }
-}
 
 priv fn is_scope(node: prism.Node) -> bool { node.kind() is .DefNode | .ClassNode | .ModuleNode | .SingletonClassNode }
 
@@ -100,7 +87,7 @@ priv fn reads_implicit_parameter(body: prism.Node) -> bool {
     let at = body.index()
     while at < body.end() {
         let node = body.t.at(at)
-        if is_block(node) {
+        if rn.cops.util.blocks.is_any_block(node) {
             at = node.end()
             continue
         }
@@ -123,7 +110,7 @@ priv fn for_to_each(node: prism.ForNode, source: rn.source.SourceFile) -> rn.cor
     let text: Vec<u8> = []
     if has_parens { text.push(')') }
     // `a&.b` may be nil.
-    let is_csend = collection.as_call_node() is .Some(call) && call.is_safe_navigation() && !is_block(collection)
+    let is_csend = collection.as_call_node() is .Some(call) && call.is_safe_navigation() && !rn.cops.util.blocks.is_any_block(collection)
     text.push_bytes(if is_csend { "&.each do |" } else { ".each do |" })
     let (begin, end) = variable_range(node.index())
     source.buffer_bytes(begin, end, mut text)
@@ -139,7 +126,7 @@ priv fn for_to_each(node: prism.ForNode, source: rn.source.SourceFile) -> rn.cor
 /// `requires_parentheses?`
 priv fn needs_parentheses(node: prism.Node) -> bool {
     if node.kind() is .RangeNode | .AndNode | .OrNode { return true }
-    node.as_call_node() is .Some(call) && !call.is_safe_navigation() && !is_block(node) && rn.cops.util.nil_methods.operator_method(call.name().as_slice())
+    node.as_call_node() is .Some(call) && !call.is_safe_navigation() && !rn.cops.util.blocks.is_any_block(node) && rn.cops.util.nil_methods.operator_method(call.name().as_slice())
 }
 
 /// The loop variable. Parser's `mlhs` without parentheses leaves out a trailing
@@ -186,11 +173,7 @@ priv fn Configured.each_offense(cop: Configured, nodes: rn.cops.nodes.NodeIndex,
 }
 
 priv fn Configured.is_plain_block(cop: Configured, block: prism.BlockNode) -> bool {
-    match rn.shapes.block_kind(block) {
-        .Block => true
-        .Numblock => !cop.has_numblock
-        .Itblock => !cop.has_itblock
-    }
+    rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.has_numblock, cop.has_itblock)
 }
 
 /// The block's parameters, if it has any.
@@ -238,7 +221,7 @@ priv fn variables(nodes: rn.cops.nodes.NodeIndex, block: prism.BlockNode) -> Vec
     let at = body.index()
     while at < body.end() {
         let node = body.t.at(at)
-        if is_block(node) || is_scope(node) {
+        if rn.cops.util.blocks.is_any_block(node) || is_scope(node) {
             at = node.end()
             continue
         }
@@ -272,7 +255,7 @@ priv fn enclosing(nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> prism.Nod
     let outer = node
     while nodes.parent_node(outer.index()) is .Some(parent) {
         outer = parent
-        if is_block(outer) || is_scope(outer) { break }
+        if rn.cops.util.blocks.is_any_block(outer) || is_scope(outer) { break }
     }
     outer
 }

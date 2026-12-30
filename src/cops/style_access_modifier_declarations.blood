@@ -9,15 +9,14 @@ pub const AUTOCORRECTS: bool = true
 pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
     .Ok(.StyleAccessModifierDeclarations(Box.new(Configured {
         is_inline: rn.cops.mixins.configurable_formatting.enforced_style(options)? == "inline"
-        allows_symbols: is_set(options, "AllowModifiersOnSymbols")
-        allows_attrs: is_set(options, "AllowModifiersOnAttrs")
-        allows_alias_method: is_set(options, "AllowModifiersOnAliasMethod")
+        allows_symbols: options.is_on("AllowModifiersOnSymbols")
+        allows_attrs: options.is_on("AllowModifiersOnAttrs")
+        allows_alias_method: options.is_on("AllowModifiersOnAliasMethod")
         inlines_command_bodies: config.target_ruby_version() >= 4.0
-        safe: rn.cops.util.safe_autocorrect.of(options)
+        safe: options.corrects_safely()
     })))
 }
 
-priv fn is_set(options: rn.config.config.CopConfig, name: str) -> bool { options.get(name) is .Some(value) && value.truthy() }
 
 @derive(Copy)
 pub struct Configured {
@@ -69,7 +68,7 @@ priv struct Modifier {
 }
 
 priv fn Configured.offending_modifier(cop: Configured, file: rn.cops.FileContext, id: u32, move call: prism.CallNode) -> Option<Modifier> needs { std.sys.Env } {
-    if cop.is_allowed(call) || !rn.cops.mixins.macro_scope.in_macro_scope(file, id) { return .None }
+    if cop.is_allowed(call) || !rn.cops.util.macro_scope.in_macro_scope(file, id) { return .None }
     let nodes = file.nodes()
     let siblings = siblings_of(nodes, id)?
     let definitions = if cop.is_inline { siblings.grouped_definitions() } else { siblings.corresponding_definitions(call) }
@@ -83,20 +82,20 @@ priv fn Configured.offending_modifier(cop: Configured, file: rn.cops.FileContext
 /// that stands for unknown names.
 priv fn Configured.is_allowed(cop: Configured, modifier: prism.CallNode) -> bool {
     if with_symbol(modifier) { return cop.allows_symbols }
-    let arguments = parser_args(modifier)
+    let arguments = rn.cops.util.arguments.all(modifier)
     if arguments.any({ argument => argument.kind() == .SplatNode }) { return true }
     if arguments.len() != 1 { return false }
-    let .Some(call) = as_send(arguments[0]) else { return false }
+    let .Some(call) = rn.shapes.plain_send(arguments[0]) else { return false }
     if call.receiver().is_some() { return false }
     let name = call.name().as_slice()
-    if name == b"alias_method" { return cop.allows_alias_method && parser_args(call).len() == 2 }
+    if name == b"alias_method" { return cop.allows_alias_method && rn.cops.util.arguments.all(call).len() == 2 }
     let is_attr = name == b"attr" || name == b"attr_reader" || name == b"attr_writer" || name == b"attr_accessor"
     cop.allows_attrs && is_attr && rn.shapes.has_parser_args(call)
 }
 
 /// `access_modifier_with_symbol?`
 fn with_symbol(modifier: prism.CallNode) -> bool {
-    let arguments = parser_args(modifier)
+    let arguments = rn.cops.util.arguments.all(modifier)
     if arguments.is_empty() { return false }
     if arguments.all({ argument => argument.kind() == .SymbolNode }) { return true }
     if arguments.len() != 1 { return false }
@@ -105,16 +104,10 @@ fn with_symbol(modifier: prism.CallNode) -> bool {
     if names.as_array_node() is .Some(array) {
         return array.opening_loc() is .Some(opening) && (opening.as_slice().starts_with(b"%i") || opening.as_slice().starts_with(b"%I"))
     }
-    rn.shapes.is_const(names) || as_send(names).is_some()
+    rn.shapes.is_const(names) || rn.shapes.plain_send(names).is_some()
 }
 
-priv fn parser_args(call: prism.CallNode) -> Vec<prism.Node> { rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) }
 
-/// A Parser `send`: not `&.`, and not the call of a literal block.
-priv fn as_send(node: prism.Node) -> Option<prism.CallNode> {
-    let call = node.as_call_node()?
-    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { .None } else { .Some(call) }
-}
 
 /// A child of a Parser node. The `begin` around several statements has no node.
 @derive(Copy)
@@ -129,7 +122,7 @@ priv fn child(move node: prism.Node) -> Child {
     Child { begin: range.start(), end: range.end(), node: .Some(node) }
 }
 
-priv fn Child.send(child: Child) -> Option<prism.CallNode> { as_send(child.node?) }
+priv fn Child.send(child: Child) -> Option<prism.CallNode> { rn.shapes.plain_send(child.node?) }
 
 /// The `def` it is, but for one with a receiver.
 priv fn Child.definition(child: Child) -> Option<prism.DefNode> {
@@ -168,7 +161,7 @@ priv fn siblings_of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Siblings>
         let call = nodes.node(nodes.parent(parent)?).as_call_node()?
         let children: Vec<Child> = []
         if call.receiver() is .Some(receiver) { children.push(child(move receiver)) }
-        for argument in parser_args(call) { children.push(child(move argument)) }
+        for argument in rn.cops.util.arguments.all(call) { children.push(child(move argument)) }
         return siblings(.Other, move children, call.location().start(), id)
     }
     owned_siblings(nodes, id, parent)
@@ -300,7 +293,7 @@ priv fn Configured.has_same_modifier_after(cop: Configured, call: prism.CallNode
 /// `find_corresponding_def_nodes`: the definitions that all the symbols name,
 /// or the argument.
 priv fn Siblings.corresponding_definitions(siblings: Siblings, call: prism.CallNode) -> Vec<Child> {
-    let arguments = parser_args(call)
+    let arguments = rn.cops.util.arguments.all(call)
     if !with_symbol(call) { return if arguments.is_empty() { [] } else { [child(arguments[0])] } }
     let symbols = arguments.count({ argument => argument.kind() == .SymbolNode })
     let definitions = [sibling for sibling in siblings.children if sibling.definition() is .Some(definition) && names_method(arguments, definition.name().as_slice())]
@@ -462,7 +455,7 @@ priv fn joined(before: str, text: [u8], after: str) -> Vec<u8> {
 priv fn Correction.definitions_text(correction: Correction, modifier: Modifier, comments_from: u64) -> Vec<u8> {
     let raw = correction.source.raw
     let (begin, end) = rn.shapes.send_range(modifier.call)
-    let arguments = parser_args(modifier.call)
+    let arguments = rn.cops.util.arguments.all(modifier.call)
     let last_argument = arguments[arguments.len() - 1].location().end()
     let text: Vec<u8> = []
     for comment in correction.comments_between(comments_from, begin) { correction.push_line(mut text, comment.begin, comment.end) }

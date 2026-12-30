@@ -55,28 +55,12 @@ priv fn Configured.is_hash(cop: Configured, node: prism.Node) -> bool {
     let .Some(call) = node.as_call_node() else { return false }
     let method = call.name().as_slice()
     if rn.shapes.literal_block(call) is .Some(block) {
-        return method == b"new" && cop.block_kind(block) == .Block && is_hash_const(call.receiver())
+        return method == b"new" && rn.cops.util.blocks.kind_of(block, cop.ruby >= 2.7, cop.it_block) == .Block && call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Hash")
     }
-    method == b"to_h" || method == b"to_hash" || ((method == b"new" || method == b"[]") && is_hash_const(call.receiver()))
+    method == b"to_h" || method == b"to_hash" || ((method == b"new" || method == b"[]") && call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Hash"))
 }
 
-/// `(const _ :Hash)`: a `Hash` constant under any scope.
-priv fn is_hash_const(node: Option<prism.Node>) -> bool {
-    let .Some(node) = node else { return false }
-    if node.as_constant_read_node() is .Some(constant) { return constant.name().as_slice() == b"Hash" }
-    if node.as_constant_path_node() is .Some(path) && path.name() is .Some(name) { return name.as_slice() == b"Hash" }
-    false
-}
 
-/// Parser's type for a block: `_1` and `it` are ordinary names before the
-/// Ruby versions that introduced them.
-priv fn Configured.block_kind(cop: Configured, block: prism.BlockNode) -> rn.shapes.BlockKind {
-    match rn.shapes.block_kind(block) {
-        .Numblock if cop.ruby >= 2.7 => .Numblock
-        .Itblock if cop.it_block => .Itblock
-        _ => .Block
-    }
-}
 
 /// A block's range check of its argument.
 @derive(Copy)
@@ -95,7 +79,7 @@ priv fn Configured.range_check(cop: Configured, block: prism.BlockNode) -> Optio
     if statements.len() != 1 { return .None }
     let body = statements.at(0)
     // `(lvar :it)` is what Parser has in an `itblock`.
-    let name: [u8] = match cop.block_kind(block) {
+    let name: [u8] = match rn.cops.util.blocks.kind_of(block, cop.ruby >= 2.7, cop.it_block) {
         .Numblock => {
             if block.parameters()?.as_numbered_parameters_node()?.maximum() != 1 { return .None }
             b"_1"
@@ -104,19 +88,13 @@ priv fn Configured.range_check(cop: Configured, block: prism.BlockNode) -> Optio
         .Block => rn.cops.util.block_parameter.only(block)?.as_required_parameter_node()?.name().as_slice()
     }
     if range_call(body, name) is .Some(inner) { return .Some(RangeCheck { negated: false, inner }) }
-    let not = plain_send(body)?
+    let not = rn.shapes.plain_send(body)?
     if not.name().as_slice() != b"!" || rn.cops.util.arguments.count(not) != 0 { return .None }
     let operand = not.receiver()?
     if operand.kind() == .ParenthesesNode { operand = parenthesized(operand)? }
     .Some(RangeCheck { negated: true, inner: range_call(operand, name)? })
 }
 
-/// A Parser `send` (not `csend`, not wrapped in a literal block).
-priv fn plain_send(node: prism.Node) -> Option<prism.CallNode> {
-    let call = node.as_call_node()?
-    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return .None }
-    .Some(call)
-}
 
 /// The single child of a Parser `begin` for parentheses: `(expr)`.
 priv fn parenthesized(node: prism.Node) -> Option<prism.Node> {
@@ -130,7 +108,7 @@ priv fn parenthesized(node: prism.Node) -> Option<prism.Node> {
 /// `(send (lvar name) :between? _ _)` or
 /// `(send {range (begin range)} {:cover? :include?} (lvar name))`.
 priv fn range_call(node: prism.Node, name: [u8]) -> Option<prism.CallNode> {
-    let call = plain_send(node)?
+    let call = rn.shapes.plain_send(node)?
     let receiver = call.receiver()?
     let method = call.name().as_slice()
     let matches = if method == b"between?" {
@@ -155,7 +133,7 @@ priv fn reads(node: prism.Node, name: [u8]) -> bool {
 /// writes it: a binary file's bytes as they are.
 priv fn copy_range(source: rn.source.SourceFile, call: prism.CallNode, mut out: Vec<u8>) {
     if call.name().as_slice() == b"between?" {
-        let bounds = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+        let bounds = rn.cops.util.arguments.all(call)
         copy(source, bounds[0], mut out)
         out.push_bytes(b"..")
         copy(source, bounds[1], mut out)
