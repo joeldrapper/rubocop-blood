@@ -1,4 +1,4 @@
-/// The production bridge client: a lazily started pool of Ruby workers.
+/// The Ruby bridge: a lazily started pool of Ruby workers.
 ///
 /// Any number of runner threads call `Pool.inspect` concurrently. A call
 /// takes an idle worker or waits for one to come free. The runner first puts
@@ -97,8 +97,6 @@ pub struct FileResult {
     pub others_ran: bool = false
 }
 
-pub fn FileResult.default() -> FileResult { FileResult {} }
-
 /// One cop's corrector from a worker.
 pub struct CopCorrector {
     pub cop: str
@@ -131,83 +129,12 @@ pub fn PoolOptions.default() -> PoolOptions needs { std.sys.Env, std.tasks.Tasks
 
 /// `RUBOCOP_NATIVE_BRIDGE_TIMEOUT` in seconds, 300 when it is unset or not
 /// a number.
-priv fn bridge_timeout(var_: Option<str>) -> std.time.Duration {
-    let secs = 300.0
-    if var_ is .Some(s) && rs.text.parse_f64(s) is .Ok(n) { secs = n }
-    if secs < 0.0 { rs.panic<()>("cannot convert float seconds to Duration: value is negative") }
-    if !(secs < 1.8446744073709552e19) { rs.panic<()>("cannot convert float seconds to Duration: value is either too big or NaN") }
-    let ns = secs * 1e9
+priv fn bridge_timeout(setting: Option<str>) -> std.time.Duration {
+    let seconds = (try std.num.parse_f64(setting ?? "300")).ok() ?? 300.0
+    if !(seconds >= 0.0 && seconds < 1.8446744073709552e19) { rs.panic<()>("RUBOCOP_NATIVE_BRIDGE_TIMEOUT is not a time to wait") }
+    let ns = seconds * 1e9
     std.time.Duration { ns: if ns < 9.2e18 { std.f64.round(ns).to_i64() } else { std.i64.MAX } }
 }
-
-pub struct Slot {
-    priv worker: rn.bridge.worker.Worker
-    /// Registered config ids, least recently used first.
-    priv configs: Vec<u64>
-    priv sets: Set<(u64, u64)>
-}
-
-priv fn Slot.kill(move self_: Slot) needs { std.sys.Process } {
-    let Slot { worker, configs: _, sets: _ } = move self_
-    rn.bridge.worker.Worker.kill(move worker)
-}
-
-/// Moves all of `from` to the end of `to`.
-priv fn append<T: ?Discard>(mut to: Vec<T>, mut from_: Vec<T>) {
-    while (try from_.pop_linear()).ok() is .Some(x) { to.push_linear(move x) }
-}
-
-/// How many configs a worker keeps registered (`RUBOCOP_NATIVE_WORKER_CONFIGS`,
-/// default 32). A spec suite's 2,000 configs held by every worker cost about
-/// 1.4 MB each per worker.
-pub fn worker_configs() -> u64 needs { std.sys.Env } {
-    if std.sys.Env.var("RUBOCOP_NATIVE_WORKER_CONFIGS") is .Some(v) && rs.text.parse_u64(v) is .Ok(n) && n > 0 { return n }
-    32
-}
-
-/// Marks `id` used; false if the worker doesn't have it.
-pub fn touch(mut configs: Vec<u64>, id: u64) -> bool {
-    for i in 0..configs.len() {
-        if configs[i] == id {
-            let _ = try configs.remove_copy(i)
-            configs.push(id)
-            return true
-        }
-    }
-    false
-}
-
-/// The configs to evict so that one more fits in `cap`.
-pub fn make_room(mut configs: Vec<u64>, mut sets: Set<(u64, u64)>, cap: u64) -> Vec<u64> {
-    let over = rs.num.saturating_sub(configs.len() + 1, std.num.max(cap, 1))
-    let evicted = configs[..over].to_vec()
-    configs = configs[over..].to_vec()
-    if evicted.len() > 0 { sets.retain { set => !evicted.contains(set.0) } }
-    evicted
-}
-
-pub struct State {
-    priv idle: Vec<Slot>
-    /// Workers alive or being spawned.
-    priv count: u64
-    /// Workers checked out by `inspect` calls.
-    priv busy: u64
-    /// `inspect` calls waiting for a worker.
-    priv waiting: u64
-    /// Files the runner put back for later, still to be inspected.
-    priv deferred: u64
-    /// Calls asleep on `Core.freed` that nobody has woken yet.
-    priv sleepers: u64
-    /// Threads booting workers in the background.
-    priv boots: Vec<std.sys.Thread<()>>
-    /// Why the first worker that could not start did not.
-    priv spawn_error: Option<str>
-}
-
-/// Until the first worker is up and a file has been inspected: a worker's
-/// boot (process start, RuboCop loaded) and the time a file takes in Ruby.
-const DEFAULT_BOOT_US: u64 = 500_000
-const DEFAULT_SERVICE_US: u64 = 5_000
 
 /// A pool of workers: use it up with `Pool.shutdown`.
 pub struct Pool {
@@ -215,470 +142,409 @@ pub struct Pool {
 }
 
 /// What the pool shares with the threads that boot its workers.
-pub struct Core {
-    priv opts: PoolOptions
-    priv launch: rn.bridge.worker.Launch
-    priv worker_configs: u64
+struct Core {
+    options: PoolOptions
+    launch: rn.bridge.worker.Launch
+    /// How many configs a worker keeps registered.
+    worker_configs: u64
     /// What relative paths are relative to.
-    priv cwd: Option<str>
-    priv state: Mutex<State>
+    cwd: Option<str>
+    state: Mutex<State>
     /// One permit for each call woken: see `wake`.
-    priv freed: std.sync.Semaphore
+    freed: std.sync.Semaphore
     /// Set when the pool shuts down: workers still booting are let go.
-    priv closing: Atomic<bool>
-    priv stats: Counters
+    closing: Atomic<bool>
+    /// Locked for a moment at a time, inside `state`'s lock or outside it.
+    stats: Mutex<Stats>
 }
 
-/// What the pool did; see `Pool.stats`.
-@derive(Eq)
+struct State {
+    idle: Vec<Slot>
+    /// Workers alive or being spawned.
+    count: u64 = 0
+    /// Workers checked out by `inspect` calls.
+    busy: u64 = 0
+    /// `inspect` calls waiting for a worker.
+    waiting: u64 = 0
+    /// Files the runner put back for later, still to be inspected.
+    deferred: u64 = 0
+    /// Calls asleep on `Core.freed` that nobody has woken yet.
+    sleepers: u64 = 0
+    /// Threads booting workers in the background.
+    boots: Vec<std.sys.Thread<()>>
+    /// Why the first worker that could not start did not.
+    spawn_error: Option<str> = .None
+}
+
+/// A worker and what it has registered.
+struct Slot {
+    worker: rn.bridge.worker.Worker
+    /// Config ids, least recently used first.
+    configs: Vec<u64>
+    /// Pairs of a config id and a cop set id.
+    sets: Set<(u64, u64)>
+}
+
+/// What the pool did.
+@derive(Copy, Eq)
 pub struct Stats {
-    pub workers_started: u64
-    pub requests: u64
+    pub workers_started: u64 = 0
+    pub requests: u64 = 0
     /// Wall time inside `inspect` calls, summed over threads (µs).
-    pub busy_us: u64
+    pub busy_us: u64 = 0
     /// Time from first spawn to first worker ready (µs).
-    pub first_boot_us: u64
+    pub first_boot_us: u64 = 0
     /// Waiting for a free worker (µs, summed over threads).
-    pub wait_us: u64
+    pub wait_us: u64 = 0
     /// The `inspect` round trips themselves (µs): the worker's time plus
     /// encoding, the pipe and decoding.
-    pub rpc_us: u64
+    pub rpc_us: u64 = 0
     /// The worker's own split of its `inspect` time (µs): `parse_us`
     /// (ProcessedSource), `cops_us` (the Commissioner), `convert_us` (the
     /// response).
-    pub parse_us: u64
-    pub cops_us: u64
-    pub convert_us: u64
+    pub parse_us: u64 = 0
+    pub cops_us: u64 = 0
+    pub convert_us: u64 = 0
 }
 
-/// `Stats` while the pool runs.
-pub struct Counters {
-    priv workers_started: Atomic<u64>
-    priv requests: Atomic<u64>
-    priv busy_us: Atomic<u64>
-    priv first_boot_us: Atomic<u64>
-    priv wait_us: Atomic<u64>
-    priv rpc_us: Atomic<u64>
-    priv parse_us: Atomic<u64>
-    priv cops_us: Atomic<u64>
-    priv convert_us: Atomic<u64>
+pub fn Pool.new(move options: PoolOptions) -> Pool needs { std.sys.Env, std.sys.Fs } {
+    Pool { core: Shared.new(Core {
+        options,
+        launch: rn.bridge.worker.Launch.new(),
+        worker_configs: worker_configs(),
+        cwd: current_dir(),
+        state: Mutex.new(State { idle: Vec.new_linear(), boots: Vec.new_linear() }),
+        freed: std.sync.Semaphore.new(0),
+        closing: Atomic.new(false),
+        stats: Mutex.new(Stats {}),
+    }) }
 }
 
-priv fn Counters.new() -> Counters {
-    Counters {
-        workers_started: Atomic.new(0),
-        requests: Atomic.new(0),
-        busy_us: Atomic.new(0),
-        first_boot_us: Atomic.new(0),
-        wait_us: Atomic.new(0),
-        rpc_us: Atomic.new(0),
-        parse_us: Atomic.new(0),
-        cops_us: Atomic.new(0),
-        convert_us: Atomic.new(0),
+/// `RUBOCOP_NATIVE_WORKER_CONFIGS`, 32 by default: a spec suite's 2,000
+/// configs held by every worker cost about 1.4 MB each per worker.
+priv fn worker_configs() -> u64 needs { std.sys.Env } {
+    let setting = std.sys.Env.var("RUBOCOP_NATIVE_WORKER_CONFIGS") ?? ""
+    let count: Option<u64> = try std.text.parse_u64(setting)
+    match count {
+        .Some(n) if n > 0 => n
+        _ => 32
     }
 }
 
-priv fn Counters.read(self_: Counters) -> Stats {
-    Stats {
-        workers_started: self_.workers_started.load(.Relaxed),
-        requests: self_.requests.load(.Relaxed),
-        busy_us: self_.busy_us.load(.Relaxed),
-        first_boot_us: self_.first_boot_us.load(.Relaxed),
-        wait_us: self_.wait_us.load(.Relaxed),
-        rpc_us: self_.rpc_us.load(.Relaxed),
-        parse_us: self_.parse_us.load(.Relaxed),
-        cops_us: self_.cops_us.load(.Relaxed),
-        convert_us: self_.convert_us.load(.Relaxed),
+/// The current directory as `rn.rstring.os_text` spells it.
+priv fn current_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if (try std.sys.Fs.resolve(".")) is .Ok(dir) { return .Some(dir) }
+    // Its name may not be UTF-8.
+    let dir = std.sys.Env.var_bytes("PWD")?
+    if dir.view_of().starts_with(b"/") { .Some(rn.rstring.os_text(dir)) } else { .None }
+}
+
+/// Starts up to `count` workers in the background, so their boot overlaps
+/// with whatever the caller does next (discovery, native cops).
+pub fn Pool.prewarm(pool: Pool, count: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    let wanted = std.num.min(count, pool.core.with { core => core.options.max_workers })
+    while pool.core.with({ core => core.state.with { mut state => state.count_one_more(state.count < wanted) } }) { pool.boot_in_background() }
+}
+
+/// Whether a worker is free right now (another call may take it first).
+pub fn Pool.idle_now(pool: Pool) -> bool { pool.core.with { core => core.state.with { mut state => state.idle.len() > 0 } } }
+
+/// The runner put back a file that needs Ruby (no worker was free):
+/// count it as demand, and start a worker in the background if that
+/// demand calls for one.
+pub fn Pool.note_deferred(pool: Pool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    let more = pool.core.with { core => core.state.with { mut state =>
+        state.deferred += 1
+        state.count_one_more(core.wants_worker(state))
+    } }
+    if more { pool.boot_in_background() }
+}
+
+/// The runner is inspecting a file it put back.
+pub fn Pool.retry_deferred(pool: Pool) {
+    pool.core.with { core => core.state.with { mut state => state.deferred = state.deferred.saturating_sub(1) } }
+}
+
+/// Counts a worker about to be started, if `wanted`.
+priv fn State.count_one_more(mut state: State, wanted: bool) -> bool {
+    if wanted { state.count += 1 }
+    wanted
+}
+
+/// Boots a worker, already counted, on a thread of its own.
+priv fn Pool.boot_in_background(pool: Pool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    let spawned = std.sys.Thread.spawn(move pool.core.share(), std.sys.Thread.Options {}, { move shared =>
+        shared.with { core => core.boot() }
+        // The pool outlives this thread, so this is never the last share.
+        Shared.release_with(move shared, { move core => core.close() })
+    })
+    match move spawned {
+        .Ok(thread) => {
+            // A closure can't move what it captures; it can empty a list.
+            let hand: Vec<std.sys.Thread<()>> = Vec.new_linear()
+            hand.push_linear(move thread)
+            pool.core.with { core => core.state.with { mut state => append(mut state.boots, mut hand) } }
+            hand.drain_with { move thread => std.sys.Thread.join(move thread) }
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            Shared.release_with(move arg, { move core => core.close() })
+            pool.core.with { core => core.spawn_failed("cannot start Ruby worker: failed to spawn thread") }
+        }
     }
 }
 
-/// Whole microseconds since `t0` (`std.sys.Clock.now`).
-priv fn us_since(t0: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(t0) / 1000 }
-
-/// Wakes up to `n` sleeping calls. Under the state's lock, so that a call
-/// counted as asleep always gets its permit and nobody else does.
-priv fn Core.wake(self_: Core, mut st: State, n: u64) {
-    let k = std.num.min(n, st.sleepers)
-    st.sleepers -= k
-    self_.freed.release(k)
-}
-
-/// Whether to start one more worker: none is alive, or the files known
-/// to need Ruby would keep the workers (booting ones included) busy for
-/// longer than a new one takes to boot.
-priv fn Core.wants_worker(self_: Core, st: State) -> bool {
-    if st.count >= std.num.max(self_.opts.max_workers, 1) { return false }
-    if st.count == 0 { return true }
-    let requests = self_.stats.requests.load(.Relaxed)
-    let service_us = if requests == 0 { DEFAULT_SERVICE_US } else { self_.stats.rpc_us.load(.Relaxed) / requests }
-    let first = self_.stats.first_boot_us.load(.Relaxed)
-    let boot_us = if first == 0 { DEFAULT_BOOT_US } else { first }
-    let backlog = st.waiting + st.deferred
-    backlog * service_us / st.count > boot_us
-}
-
-priv fn Core.spawn(self_: Core) -> Result<Slot, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let t0 = std.sys.Clock.now()
-    let opts = rn.bridge.worker.SpawnOptions {
-        framing: .Binary,
-        cwd: self_.opts.cwd.clone(),
-        timeout: self_.opts.timeout,
+/// Boots a worker, already counted, for the idle list.
+priv fn Core.boot(core: Core) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move core.spawn() {
+        .Ok(slot) => core.put_back(move slot, false)
+        .Err(why) => core.spawn_failed(why)
     }
-    match move rn.bridge.worker.Worker.launch(self_.launch, opts, self_.closing) {
+}
+
+priv fn Core.spawn(core: Core) -> Result<Slot, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let options = rn.bridge.worker.SpawnOptions { cwd: core.options.cwd.clone(), timeout: core.options.timeout }
+    match move rn.bridge.worker.Worker.launch(core.launch, options, core.closing) {
         .Ok(worker) => {
-            if self_.stats.workers_started.fetch_add(1, .Relaxed) == 0 { self_.stats.first_boot_us.store(us_since(t0), .Relaxed) }
-            .Ok(Slot { worker: move worker, configs: [], sets: Set.new() })
+            let took = us_since(start)
+            core.stats.with { mut stats =>
+                if stats.workers_started == 0 { stats.first_boot_us = took }
+                stats.workers_started += 1
+            }
+            .Ok(Slot { worker, configs: [], sets: [] })
         }
         .Err(e) => .Err("cannot start Ruby worker: ${e.message}")
     }
 }
 
-priv fn Core.spawn_failed(self_: Core, e: str) {
-    self_.state.with { mut st =>
-        if st.spawn_error.is_none() { st.spawn_error = .Some(e.clone()) }
-        st.count -= 1
-        self_.wake(mut st, std.u64.MAX)
-    }
-}
-
-/// Boots a worker, already counted, for the idle list.
-priv fn Core.boot(self_: Core) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    match move self_.spawn() {
-        .Ok(slot) => self_.put_back(move slot, false)
-        .Err(e) => self_.spawn_failed(e)
+priv fn Core.spawn_failed(core: Core, why: str) {
+    core.state.with { mut state =>
+        if state.spawn_error.is_none() { state.spawn_error = .Some(why.clone()) }
+        state.count -= 1
+        core.wake(mut state, std.u64.MAX)
     }
 }
 
 /// A worker joins the idle list: a freshly started one, or one that
 /// was `checked_out` for a request.
-priv fn Core.put_back(self_: Core, move slot: Slot, checked_out: bool) needs { std.sys.Process } {
+priv fn Core.put_back(core: Core, move slot: Slot, checked_out: bool) needs { std.sys.Process } {
     // A closure can't move what it captures; it can empty a list.
     let hand: Vec<Slot> = Vec.new_linear()
     hand.push_linear(move slot)
-    self_.state.with { mut st =>
-        if checked_out { st.busy -= 1 }
-        append(mut st.idle, mut hand)
-        self_.wake(mut st, 1)
+    core.state.with { mut state =>
+        if checked_out { state.busy -= 1 }
+        append(mut state.idle, mut hand)
+        core.wake(mut state, 1)
     }
-    hand.drain_with { move s => s.kill() }
+    hand.drain_with { move slot => slot.kill() }
+}
+
+/// Moves all of `from` to the end of `to`.
+priv fn append<T: ?Discard>(mut to: Vec<T>, mut from_: Vec<T>) {
+    while (try from_.pop_linear()).ok() is .Some(item) { to.push_linear(move item) }
+}
+
+/// Wakes up to `count` sleeping calls. Under the state's lock, so that a call
+/// counted as asleep always gets its permit and nobody else does.
+priv fn Core.wake(core: Core, mut state: State, count: u64) {
+    let woken = std.num.min(count, state.sleepers)
+    state.sleepers -= woken
+    core.freed.release(woken)
+}
+
+/// Until the first worker is up and a file has been inspected: a worker's
+/// boot (process start, RuboCop loaded) and the time a file takes in Ruby.
+const DEFAULT_BOOT_US: u64 = 500_000
+const DEFAULT_SERVICE_US: u64 = 5_000
+
+/// Whether to start one more worker: none is alive, or the files known
+/// to need Ruby would keep the workers (booting ones included) busy for
+/// longer than a new one takes to boot.
+priv fn Core.wants_worker(core: Core, state: State) -> bool {
+    if state.count >= std.num.max(core.options.max_workers, 1) { return false }
+    if state.count == 0 { return true }
+    let stats = core.stats.with { mut stats => stats }
+    let service_us = if stats.requests == 0 { DEFAULT_SERVICE_US } else { stats.rpc_us / stats.requests }
+    let boot_us = if stats.first_boot_us == 0 { DEFAULT_BOOT_US } else { stats.first_boot_us }
+    (state.waiting + state.deferred) * service_us / state.count > boot_us
+}
+
+/// What to run on one file.
+@derive(Copy)
+pub struct Request {
+    pub path: view str
+    pub source: [u8]
+    pub config: view ConfigDoc
+    pub cops: view CopSet
+    /// The file's disabled line ranges as the protocol's `disabled` field
+    /// (docs/bridge-protocol.md); `None` leaves every line enabled.
+    pub disabled: Option<view std.json.Value> = .None
+    /// Autocorrecting cop sets: the client's native cops corrected
+    /// something, so the non-correcting cops need not run.
+    pub skip_others: bool = false
+}
+
+/// Runs a request on a worker, once there is a free one.
+pub fn Pool.inspect(pool: Pool, request: Request) -> FileResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    pool.core.with { core =>
+        let start = std.sys.Clock.now()
+        let result = core.inspect(request)
+        let took = us_since(start)
+        core.stats.with { mut stats =>
+            stats.requests += 1
+            stats.busy_us += took
+        }
+        result
+    }
+}
+
+priv fn Core.inspect(core: Core, request: Request) -> FileResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let result = FileResult {}
+    let slot = match move core.checkout() {
+        .Ok(slot) => slot
+        .Err(why) => return FileResult { failure: .Some(move why), ..result }
+    }
+    let waited = us_since(start)
+    core.stats.with { mut stats => stats.wait_us += waited }
+    let doc = std.json.Doc.new()
+    if core.ask(mut slot, request, mut result.unknown_cops, mut doc) is .Err(e) {
+        core.discard(move slot)
+        result.failure = .Some(e.message)
+        return result
+    }
+    core.put_back(move slot, true)
+    let response = doc.root()
+    if !rn.bridge.protocol.is_true(response, "ok") {
+        read_failure(response, mut result)
+        return result
+    }
+    if response.get("t") is .Some(times) {
+        let parse_us = rn.bridge.protocol.u64_of(times, "parse_us") ?? 0
+        let cops_us = rn.bridge.protocol.u64_of(times, "cops_us") ?? 0
+        let convert_us = rn.bridge.protocol.u64_of(times, "convert_us") ?? 0
+        core.stats.with { mut stats =>
+            stats.parse_us += parse_us
+            stats.cops_us += cops_us
+            stats.convert_us += convert_us
+        }
+    }
+    read_result(response, request.source.len(), mut result)
+    move result
+}
+
+priv fn Core.checkout(core: Core) -> Result<Slot, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    core.state.with { mut state => state.waiting += 1 }
+    loop {
+        match move core.next_step() {
+            .Take(slot) => return .Ok(move slot)
+            .Fail(why) => return .Err(move why)
+            .Sleep => core.freed.acquire(1)
+            .Spawn => {
+                let spawned = core.spawn()
+                let up = spawned.is_ok()
+                core.state.with { mut state =>
+                    state.waiting -= 1
+                    if up { state.busy += 1 }
+                }
+                if spawned is .Err(why) { core.spawn_failed(why) }
+                return spawned
+            }
+        }
+    }
 }
 
 /// What a call that wants a worker does next.
-enum Next {
+enum Step {
     Take(Slot)
     Fail(str)
     Spawn
     Sleep
 }
 
-priv fn Core.next(self_: Core) -> Next {
-    self_.state.with { mut st =>
-        if (try st.idle.pop_linear()).ok() is .Some(slot) {
-            st.waiting -= 1
-            st.busy += 1
+priv fn Core.next_step(core: Core) -> Step {
+    core.state.with { mut state =>
+        if (try state.idle.pop_linear()).ok() is .Some(slot) {
+            state.waiting -= 1
+            state.busy += 1
             return .Take(move slot)
         }
-        if st.count == 0 && st.spawn_error is .Some(e) {
-            st.waiting -= 1
-            return .Fail(e.clone())
+        if state.count == 0 && state.spawn_error is .Some(why) {
+            state.waiting -= 1
+            return .Fail(why.clone())
         }
-        // No worker is free: start one if the demand calls for it.
-        if self_.wants_worker(st) {
-            // Counted as booting (neither busy nor idle) until it is up.
-            st.count += 1
-            return .Spawn
-        }
-        st.sleepers += 1
+        // No worker is free: start one if the demand calls for it. It counts
+        // as booting (neither busy nor idle) until it is up.
+        if state.count_one_more(core.wants_worker(state)) { return .Spawn }
+        state.sleepers += 1
         .Sleep
     }
 }
 
-priv fn Core.checkout(self_: Core) -> Result<Slot, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    self_.state.with { mut st => st.waiting += 1 }
-    loop {
-        match move self_.next() {
-            .Take(slot) => return .Ok(move slot)
-            .Fail(e) => return .Err(move e)
-            .Spawn => {
-                let spawned = self_.spawn()
-                let up = spawned.is_ok()
-                self_.state.with { mut st =>
-                    st.waiting -= 1
-                    if up { st.busy += 1 }
-                }
-                if spawned is .Err(e) { self_.spawn_failed(e) }
-                return spawned
-            }
-            .Sleep => self_.freed.acquire(1)
-        }
+/// The requests one file takes; `response` is the last one's. `Err`: the worker
+/// is unusable.
+priv fn Core.ask(core: Core, mut slot: Slot, request: Request, mut unknown_cops: Vec<str>, mut response: std.json.Doc) -> Result<(), rn.bridge.worker.WorkerError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !touch(mut slot.configs, request.config.id) {
+        let evicted = make_room(mut slot.configs, mut slot.sets, core.worker_configs)
+        slot.worker.register_config(request.config.id, request.config.bytes, evicted, mut response)?
+        slot.configs.push(request.config.id)
     }
-}
-
-priv fn Core.discard(self_: Core, move slot: Slot) needs { std.sys.Process } {
-    slot.kill()
-    self_.state.with { mut st =>
-        st.count -= 1
-        st.busy -= 1
-        self_.wake(mut st, std.u64.MAX)
-    }
-}
-
-pub fn Pool.new(move opts: PoolOptions) -> Pool needs { std.sys.Env, std.sys.Fs } {
-    let core = Core {
-        opts: move opts,
-        launch: rn.bridge.worker.Launch.new(),
-        worker_configs: worker_configs(),
-        cwd: current_dir(),
-        state: Mutex.new(State {
-            idle: Vec.new_linear(),
-            count: 0,
-            busy: 0,
-            waiting: 0,
-            deferred: 0,
-            sleepers: 0,
-            boots: Vec.new_linear(),
-            spawn_error: .None,
-        }),
-        freed: std.sync.Semaphore.new(0),
-        closing: Atomic.new(false),
-        stats: Counters.new(),
-    }
-    Pool { core: Shared.new(move core) }
-}
-
-pub fn Pool.stats(self_: Pool) -> Stats { self_.core.with { c => c.stats.read() } }
-
-pub fn Pool.started(self_: Pool) -> bool { self_.stats().workers_started > 0 }
-
-/// Boots a worker, already counted, on a thread of its own.
-priv fn Pool.boot_in_background(self_: Pool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
-    let spawned = std.sys.Thread.spawn(move self_.core.share(), std.sys.Thread.Options {}, { move core =>
-        core.with { c => c.boot() }
-        // The pool outlives this thread, so this is never the last share.
-        Shared.release_with(move core, { move c => c.close() })
-    })
-    match move spawned {
-        .Ok(t) => {
-            let hand: Vec<std.sys.Thread<()>> = Vec.new_linear()
-            hand.push_linear(move t)
-            self_.core.with { c => c.state.with { mut st => append(mut st.boots, mut hand) } }
-            hand.drain_with { move t => std.sys.Thread.join(move t) }
-        }
-        .Err(e) => {
-            let std.sys.Thread.SpawnError { arg, error: _ } = move e
-            Shared.release_with(move arg, { move c => c.close() })
-            self_.core.with { c => c.spawn_failed("cannot start Ruby worker: failed to spawn thread") }
-        }
-    }
-}
-
-/// Starts up to `n` workers in the background, so their boot overlaps
-/// with whatever the caller does next (discovery, native cops).
-pub fn Pool.prewarm(self_: Pool, n: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
-    let wanted = std.num.min(n, self_.core.with { c => c.opts.max_workers })
-    for _ in 0..wanted {
-        let more = self_.core.with { c => c.state.with { mut st =>
-            let more = st.count < wanted
-            if more { st.count += 1 }
-            more
-        } }
-        if !more { return }
-        self_.boot_in_background()
-    }
-}
-
-/// Whether a worker is free right now (another call may take it first).
-pub fn Pool.idle_now(self_: Pool) -> bool { self_.core.with { c => c.state.with { mut st => st.idle.len() > 0 } } }
-
-/// The runner put back a file that needs Ruby (no worker was free):
-/// count it as demand, and start a worker in the background if that
-/// demand calls for one.
-pub fn Pool.note_deferred(self_: Pool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
-    let more = self_.core.with { c => c.state.with { mut st =>
-        st.deferred += 1
-        let more = c.wants_worker(st)
-        if more { st.count += 1 }
-        more
-    } }
-    if more { self_.boot_in_background() }
-}
-
-/// The runner is inspecting a file it put back.
-pub fn Pool.retry_deferred(self_: Pool) {
-    self_.core.with { c => c.state.with { mut st => st.deferred = rs.num.saturating_sub(st.deferred, 1) } }
-}
-
-/// Runs `cops` (under `config`) on one file's source. `disabled` is the
-/// file's disabled line ranges as the protocol's `disabled` field
-/// (docs/bridge-protocol.md); `None` leaves every line enabled.
-/// `skip_others` (autocorrecting cop sets): the client's native cops
-/// corrected something, so the non-correcting cops need not run.
-pub fn Pool.inspect(self_: Pool, path: str, src: [u8], config: ConfigDoc, cops: CopSet, disabled: Option<std.json.Value>, skip_others: bool) -> FileResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    self_.core.with { c =>
-        let t0 = std.sys.Clock.now()
-        let r = c.inspect_inner(path, src, config, cops, disabled, skip_others)
-        let _ = c.stats.requests.fetch_add(1, .Relaxed)
-        let _ = c.stats.busy_us.fetch_add(us_since(t0), .Relaxed)
-        r
-    }
-}
-
-/// The requests one file takes; `resp` is the last one's response. `Err`:
-/// the worker is unusable.
-priv fn Core.ask(self_: Core, mut slot: Slot, path: str, src: [u8], config: ConfigDoc, cops: CopSet, disabled: Option<std.json.Value>, skip_others: bool, mut unknown_cops: Vec<str>, mut resp: std.json.Doc) -> Result<(), rn.bridge.worker.WorkerError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !touch(mut slot.configs, config.id) {
-        let evict = make_room(mut slot.configs, mut slot.sets, self_.worker_configs)
-        slot.worker.register_config(config.id, config.bytes, evict, mut resp)?
-        slot.configs.push(config.id)
-    }
-    if !slot.sets.contains((config.id, cops.id)) {
-        slot.worker.register_cops(config.id, cops.id, cops.names, cops.autocorrect, cops.stdin, mut resp)?
-        if !rn.bridge.protocol.is_true(resp.root(), "ok") { return .Ok(()) }
-        unknown_cops = rn.bridge.protocol.strs_of(resp.root(), "unknown")
-        let _ = slot.sets.insert((config.id, cops.id))
+    if !slot.sets.contains((request.config.id, request.cops.id)) {
+        slot.worker.request("cops", request.cops.registration(request.config.id), .None, mut response)?
+        // A failure may be a crash, which the caller reports as upstream's
+        // `CLI#run` does.
+        if !rn.bridge.protocol.is_true(response.root(), "ok") { return .Ok(()) }
+        unknown_cops = rn.bridge.protocol.strs_of(response.root(), "unknown")
+        slot.sets.insert((request.config.id, request.cops.id))
     }
     let header = rn.bridge.protocol.Header.new()
-    header.put_u64("config", config.id)
-    header.put_u64("cops", cops.id)
-    rn.bridge.protocol.set_path(mut header, absolute_in(self_.cwd, path))
-    if disabled is .Some(d) { header.put_value("disabled", d) }
-    if skip_others { header.put_str("others", "skip") }
-    let t_rpc = std.sys.Clock.now()
-    let r = slot.worker.request("inspect", move header, .Some(src), mut resp)
-    let _ = self_.stats.rpc_us.fetch_add(us_since(t_rpc), .Relaxed)
-    r
+    header.put_u64("config", request.config.id)
+    header.put_u64("cops", request.cops.id)
+    header.put_path(absolute_in(core.cwd, request.path.to_owned()))
+    if request.disabled is .Some(ranges) { header.put_value("disabled", ranges) }
+    if request.skip_others { header.put_str("others", "skip") }
+    let start = std.sys.Clock.now()
+    let answered = slot.worker.request("inspect", move header, .Some(request.source), mut response)
+    let took = us_since(start)
+    core.stats.with { mut stats => stats.rpc_us += took }
+    move answered
 }
 
-priv fn Core.inspect_inner(self_: Core, path: str, src: [u8], config: ConfigDoc, cops: CopSet, disabled: Option<std.json.Value>, skip_others: bool) -> FileResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let t_wait = std.sys.Clock.now()
-    let result = FileResult.default()
-    let slot = match move self_.checkout() {
-        .Ok(s) => s
-        .Err(e) => {
-            result.failure = .Some(move e)
-            return result
-        }
-    }
-    let _ = self_.stats.wait_us.fetch_add(us_since(t_wait), .Relaxed)
-    let doc = std.json.Doc.new()
-    if self_.ask(mut slot, path, src, config, cops, disabled, skip_others, mut result.unknown_cops, mut doc) is .Err(e) {
-        self_.discard(move slot)
-        result.failure = .Some(e.message)
-        return result
-    }
-    self_.put_back(move slot, true)
-    let resp = doc.root()
-    if !rn.bridge.protocol.is_true(resp, "ok") {
-        read_failure(resp, mut result)
-        return result
-    }
-    if resp.get("t") is .Some(t) {
-        let _ = self_.stats.parse_us.fetch_add(rn.bridge.protocol.u64_of(t, "parse_us") ?? 0, .Relaxed)
-        let _ = self_.stats.cops_us.fetch_add(rn.bridge.protocol.u64_of(t, "cops_us") ?? 0, .Relaxed)
-        let _ = self_.stats.convert_us.fetch_add(rn.bridge.protocol.u64_of(t, "convert_us") ?? 0, .Relaxed)
-    }
-    read_result(resp, src.len(), mut result)
-    result
+/// The `cops` request's header.
+priv fn CopSet.registration(cops: CopSet, config: u64) -> rn.bridge.protocol.Header {
+    let header = rn.bridge.protocol.Header.new()
+    header.put_u64("config", config)
+    header.put_u64("set", cops.id)
+    header.put_strs("names", cops.names)
+    if cops.autocorrect is .Some(options) { header.put_value("autocorrect", options) }
+    if cops.stdin { header.put_value("stdin", .Bool(true)) }
+    move header
 }
 
-/// Decodes a response whose `ok` is not true.
-priv fn read_failure(resp: std.json.DocNode, mut result: FileResult) {
-    let class: Option<str> = .None
-    let message = ""
-    let backtrace: Vec<str> = []
-    if resp.get("error") is .Some(e) {
-        class = rn.bridge.protocol.str_of(e, "class")
-        message = rn.bridge.protocol.text_of(e, "message")
-        if e.get("backtrace") is .Some(list) {
-            let it = list.elems()
-            while it.next(list) is .Some(frame) { backtrace.push(frame.as_str() ?? "") }
-        }
-    }
-    if !rn.bridge.protocol.is_true(resp, "crash") {
-        result.failure = .Some("${class ?? "Error"}: ${message}")
-        return
-    }
-    if rn.bridge.protocol.is_true(resp, "rubocop_error") {
-        result.crash = .Some(message)
-        result.crash_rubocop_error = true
-        return
-    }
-    for frame in backtrace {
-        message.push_byte('\n')
-        message.push(frame)
-    }
-    result.crash = .Some(message)
+/// Marks `id` used; false if the worker doesn't have it.
+priv fn touch(mut configs: Vec<u64>, id: u64) -> bool {
+    let kept = configs.len()
+    configs.retain { known => known != id }
+    if configs.len() == kept { return false }
+    configs.push(id)
+    true
 }
 
-/// Decodes a successful `inspect` response about `src_len` bytes of source.
-priv fn read_result(resp: std.json.DocNode, src_len: u64, mut result: FileResult) {
-    if resp.get("offenses") is .Some(list) {
-        let it = list.elems()
-        while it.next(list) is .Some(o) { result.offenses.push(bridge_offense(o)) }
-    }
-    if resp.get("errors") is .Some(list) {
-        let it = list.elems()
-        while it.next(list) is .Some(e) { result.diagnostics.push(diagnostic(e)) }
-    }
-    result.valid = rn.bridge.protocol.bool_of(resp, "valid")
-    result.others_ran = rn.bridge.protocol.is_true(resp, "others")
-    if resp.get("correctors") is .Some(list) {
-        let it = list.elems()
-        while it.next(list) is .Some(c) {
-            result.correctors.push(CopCorrector {
-                cop: rn.bridge.protocol.text_of(c, "cop"),
-                corrector: rn.corrector.Corrector.from_nodes(src_len, nodes(c.get("nodes"))),
-                incompatible: rn.bridge.protocol.strs_of(c, "incompatible"),
-            })
-        }
-    }
-    if resp.get("processed") is .Some(p) && rn.bridge.protocol.str_of(p, "source") is .Some(source) {
-        let comments: Vec<(u64, u64)> = []
-        if p.get("comments") is .Some(list) {
-            let it = list.elems()
-            while it.next(list) is .Some(c) { comments.push((rn.bridge.protocol.u64_at(c, 0), rn.bridge.protocol.u64_at(c, 1))) }
-        }
-        result.processed = .Some(ProcessedRuby { source: rs.text.into_bytes(source), comments })
-    }
-}
-
-/// Shuts every worker down cleanly; says what the pool did. No call may
-/// be waiting for a worker.
-pub fn Pool.shutdown(move self_: Pool) -> Stats needs { std.sys.Process, std.sys.Clock } {
-    let Pool { core } = move self_
-    let boots = core.with { c =>
-        c.closing.store(true, .Release)
-        c.state.with { mut st => std.mem.replace(mut st.boots, Vec.new_linear()) }
-    }
-    boots.drain_with { move t => std.sys.Thread.join(move t) }
-    let stats = core.with { c => c.stats.read() }
-    Shared.release_with(move core, { move c => c.close() })
-    stats
-}
-
-/// Shuts the idle workers down: all are told to, then each is waited for.
-priv fn Core.close(move self_: Core) needs { std.sys.Process, std.sys.Clock } {
-    let State { idle, boots, count: _, busy: _, waiting: _, deferred: _, sleepers: _, spawn_error: _ } = Mutex.into_inner(move self_.state)
-    boots.drain_with { move t => std.sys.Thread.join(move t) }
-    for i in 0..idle.len() { idle[i].worker.begin_shutdown() }
-    idle.drain_with { move slot =>
-        let Slot { worker, configs: _, sets: _ } = move slot
-        rn.bridge.worker.Worker.end_shutdown(move worker)
-    }
-}
-
-/// The current directory as `rn.rstring.os_text` spells it.
-pub fn current_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if (try std.sys.Fs.resolve(".")) is .Ok(dir) { return .Some(dir) }
-    // Its name may not be UTF-8.
-    if std.sys.Env.var_bytes("PWD") is .Some(dir) && dir.len() > 0 && dir.view_of()[0] == '/' { return .Some(rn.rstring.os_text(dir)) }
-    .None
+/// The configs to evict so that one more fits in `cap`.
+priv fn make_room(mut configs: Vec<u64>, mut sets: Set<(u64, u64)>, cap: u64) -> Vec<u64> {
+    let over = (configs.len() + 1).saturating_sub(std.num.max(cap, 1))
+    if over == 0 { return [] }
+    let evicted = configs[..over].to_vec()
+    configs = configs[over..].to_vec()
+    sets.retain { set => !evicted.contains(set.0) }
+    move evicted
 }
 
 /// `path` made absolute under `cwd` without looking at the file system: `.`
 /// and doubled slashes go, `..` and a trailing slash stay.
-pub fn absolute_in(cwd: Option<str>, path: str) -> str {
-    if path == "" { return "" }
+priv fn absolute_in(cwd: Option<str>, path: str) -> str {
+    if path.is_empty() { return "" }
     let out = ""
     if path.starts_with("//") && !path.starts_with("///") {
         out = "/"
@@ -686,114 +552,160 @@ pub fn absolute_in(cwd: Option<str>, path: str) -> str {
         let .Some(dir) = cwd else { return path.clone() }
         if dir != "/" { out = dir.clone() }
     }
-    for part in rs.text.split(path, "/") {
-        if part == "" || part == "." { continue }
-        out.push_byte('/')
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        out.push("/")
         out.push(part)
     }
-    if out == "" { return "/" }
-    if path.ends_with("/") && !out.ends_with("/") { out.push_byte('/') }
-    out
+    if out.is_empty() { return "/" }
+    if path.ends_with("/") && !out.ends_with("/") { out.push("/") }
+    move out
 }
 
-priv fn bridge_offense(o: std.json.DocNode) -> BridgeOffense {
-    let safe = rn.bridge.protocol.bool_of(o, "safe")
-    let (text, message_state) = message(o.get("msg"))
-    let offense = rn.offense.Offense.default()
-    offense.cop_name = rn.bridge.protocol.text_of(o, "cop")
-    offense.severity = severity(o)
-    offense.message = move text
-    offense.message_state = message_state
-    offense.begin = rn.bridge.protocol.u64_of(o, "b") ?? 0
-    offense.end = rn.bridge.protocol.u64_of(o, "e") ?? 0
-    offense.correctable = rn.bridge.protocol.is_true(o, "correctable")
-    offense.correction_safe = safe ?? true
-    offense.global = rn.bridge.protocol.is_true(o, "global")
-    offense.edits = edits(o)
-    BridgeOffense { offense: move offense, safe, status: rn.bridge.protocol.str_of(o, "st") }
+priv fn Core.discard(core: Core, move slot: Slot) needs { std.sys.Process } {
+    slot.kill()
+    core.state.with { mut state =>
+        state.count -= 1
+        state.busy -= 1
+        core.wake(mut state, std.u64.MAX)
+    }
 }
 
-/// An offense's `sev`; a warning when it is not one.
-pub fn severity(o: std.json.DocNode) -> rn.offense.Severity {
-    rn.offense.Severity.parse(rn.bridge.protocol.text_of(o, "sev")) ?? rn.offense.Severity.Warning
+priv fn Slot.kill(move slot: Slot) needs { std.sys.Process } {
+    let Slot { worker, configs: _, sets: _ } = move slot
+    worker.kill()
 }
 
-/// An offense's `edits`.
-pub fn edits(o: std.json.DocNode) -> Vec<rn.offense.Edit> {
-    let out: Vec<rn.offense.Edit> = []
-    let .Some(list) = o.get("edits") else { return out }
-    let it = list.elems()
-    while it.next(list) is .Some(e) {
-        out.push(rn.offense.Edit {
-            begin: rn.bridge.protocol.u64_at(e, 0),
-            end: rn.bridge.protocol.u64_at(e, 1),
-            replacement: edit_bytes(e),
-            replacement_json: edit_json(e),
+/// Whole microseconds since `start` (`std.sys.Clock.now`).
+priv fn us_since(start: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(start) / 1000 }
+
+/// Shuts every worker down cleanly; says what the pool did. No call may
+/// be waiting for a worker.
+pub fn Pool.shutdown(move pool: Pool) -> Stats needs { std.sys.Process, std.sys.Clock } {
+    let Pool { core } = move pool
+    let boots = core.with { core =>
+        core.closing.store(true, .Release)
+        core.state.with { mut state => std.mem.replace(mut state.boots, Vec.new_linear()) }
+    }
+    boots.drain_with { move thread => std.sys.Thread.join(move thread) }
+    let stats = core.with { core => core.stats.with { mut stats => stats } }
+    Shared.release_with(move core, { move core => core.close() })
+    stats
+}
+
+/// Shuts the idle workers down: all are told to, then each is waited for.
+priv fn Core.close(move core: Core) needs { std.sys.Process, std.sys.Clock } {
+    let State { idle, boots, .. } = Mutex.into_inner(move core.state)
+    let _ = Mutex.into_inner(move core.stats)
+    boots.drain_with { move thread => std.sys.Thread.join(move thread) }
+    for i in 0..idle.len() { idle[i].worker.begin_shutdown() }
+    idle.drain_with { move slot =>
+        let Slot { worker, configs: _, sets: _ } = move slot
+        rn.bridge.worker.Worker.end_shutdown(move worker)
+    }
+}
+
+/// Decodes a response whose `ok` is not true.
+priv fn read_failure(response: std.json.DocNode, mut result: FileResult) {
+    let class = "Error"
+    let message = ""
+    let backtrace = ""
+    if response.get("error") is .Some(e) {
+        class = rn.bridge.protocol.str_of(e, "class") ?? class
+        message = rn.bridge.protocol.text_of(e, "message")
+        rn.bridge.protocol.each(e, "backtrace", { frame =>
+            backtrace.push("\n")
+            backtrace.push(frame.as_str() ?? "")
         })
     }
-    out
-}
-
-/// A text of an action tree: a string or `{"b64": ...}`; a replacement that
-/// is not a String is `{"class": ..., "text": ...}` or with `b64`.
-priv fn node_text(t: Option<std.json.DocNode>) -> Vec<u8> {
-    let .Some(n) = t else { return [] }
-    if rn.bridge.protocol.str_of(n, "b64") is .Some(b) && base64_decode(b) is .Some(bytes) { return bytes }
-    if rn.bridge.protocol.str_of(n, "text") is .Some(s) { return rs.text.into_bytes(s) }
-    rs.text.into_bytes(n.as_str() ?? "")
-}
-
-/// Action trees (`[begin, end, insert_before, replacement, insert_after,
-/// children?]`).
-pub fn nodes(v: Option<std.json.DocNode>) -> Vec<rn.corrector.Node> {
-    let out: Vec<rn.corrector.Node> = []
-    let .Some(list) = v else { return out }
-    let it = list.elems()
-    while it.next(list) is .Some(n) {
-        let replacement: Option<Vec<u8>> = .None
-        let replacement_class: Option<str> = .None
-        if n.at(3) is .Some(r) && !r.is_null() {
-            replacement = .Some(node_text(.Some(r)))
-            replacement_class = rn.bridge.protocol.str_of(r, "class")
-        }
-        out.push(rn.corrector.Node {
-            begin: rn.bridge.protocol.u64_at(n, 0),
-            end: rn.bridge.protocol.u64_at(n, 1),
-            insert_before: node_text(n.at(2)),
-            replacement,
-            replacement_class,
-            insert_after: node_text(n.at(4)),
-            children: nodes(n.at(5)),
-        })
+    if !rn.bridge.protocol.is_true(response, "crash") {
+        result.failure = .Some("${class}: ${message}")
+    } else if rn.bridge.protocol.is_true(response, "rubocop_error") {
+        result.crash = .Some(move message)
+        result.crash_rubocop_error = true
+    } else {
+        result.crash = .Some("${message}${backtrace}")
     }
-    out
 }
 
-/// An edit's replacement bytes: the worker sends text as element 2, and for
-/// a replacement that is not valid UTF-8 (a binary-encoded source) the exact
-/// bytes as base64 in element 3, with element 2 scrubbed for display.
-pub fn edit_bytes(e: std.json.DocNode) -> Vec<u8> {
-    if rn.bridge.protocol.str_at(e, 3) is .Some(b64) && base64_decode(b64) is .Some(bytes) { return bytes }
-    rs.text.into_bytes(rn.bridge.protocol.str_at(e, 2) ?? "")
+/// Decodes a successful `inspect` response about `source_len` bytes of source.
+priv fn read_result(response: std.json.DocNode, source_len: u64, mut result: FileResult) {
+    result.valid = rn.bridge.protocol.bool_of(response, "valid")
+    result.others_ran = rn.bridge.protocol.is_true(response, "others")
+    rn.bridge.protocol.each(response, "offenses", { item => result.offenses.push(bridge_offense(item)) })
+    rn.bridge.protocol.each(response, "errors", { item => result.diagnostics.push(diagnostic(item)) })
+    rn.bridge.protocol.each(response, "correctors", { item => result.correctors.push(CopCorrector {
+        cop: rn.bridge.protocol.text_of(item, "cop"),
+        corrector: rn.corrector.Corrector.from_nodes(source_len, nodes(item.get("nodes"))),
+        incompatible: rn.bridge.protocol.strs_of(item, "incompatible"),
+    }) })
+    if response.get("processed") is .Some(ruby) && rn.bridge.protocol.str_of(ruby, "source") is .Some(source) {
+        let comments: Vec<(u64, u64)> = []
+        rn.bridge.protocol.each(ruby, "comments", { range => comments.push((rn.bridge.protocol.u64_at(range, 0), rn.bridge.protocol.u64_at(range, 1))) })
+        result.processed = .Some(ProcessedRuby { source: std.bytes.of_str(source), comments })
+    }
 }
 
-/// An edit's `[begin, end, text, b64, json, state]` beyond its bytes: the
-/// JSON text of a replacement that is not a string, or the Ruby state of
+priv fn bridge_offense(node: std.json.DocNode) -> BridgeOffense {
+    let safe = rn.bridge.protocol.bool_of(node, "safe")
+    let edits: Vec<rn.offense.Edit> = []
+    rn.bridge.protocol.each(node, "edits", { item => edits.push(edit(item)) })
+    let offense = rn.offense.Offense {
+        cop_name: rn.bridge.protocol.text_of(node, "cop"),
+        severity: rn.offense.Severity.parse(rn.bridge.protocol.text_of(node, "sev")) ?? .Warning,
+        begin: rn.bridge.protocol.u64_of(node, "b") ?? 0,
+        end: rn.bridge.protocol.u64_of(node, "e") ?? 0,
+        correctable: rn.bridge.protocol.is_true(node, "correctable"),
+        correction_safe: safe ?? true,
+        global: rn.bridge.protocol.is_true(node, "global"),
+        edits,
+    }
+    if node.get("msg") is .Some(message) { set_message(mut offense, message) }
+    BridgeOffense { offense, safe, status: rn.bridge.protocol.str_of(node, "st") }
+}
+
+/// An offense's `msg`: a string, or the bytes, encoding and coderange of a
+/// message that is not plain text.
+priv fn set_message(mut offense: rn.offense.Offense, node: std.json.DocNode) {
+    if node.as_str() is .Some(text) {
+        offense.message = move text
+    } else if rn.bridge.protocol.str_of(node, "b64") is .Some(text) && base64_decode(text) is .Some(bytes) {
+        offense.set_message_rstr(rn.rstring.RStr.new(bytes, ruby_state(node)))
+    }
+}
+
+/// An edit is `[begin, end, text, b64, json, state]`.
+priv fn edit(node: std.json.DocNode) -> rn.offense.Edit {
+    rn.offense.Edit {
+        begin: rn.bridge.protocol.u64_at(node, 0),
+        end: rn.bridge.protocol.u64_at(node, 1),
+        replacement: edit_bytes(node),
+        replacement_json: edit_json(node),
+    }
+}
+
+/// The exact bytes of a replacement that is not valid UTF-8 (a
+/// binary-encoded source) come as base64, with the text scrubbed for display.
+priv fn edit_bytes(node: std.json.DocNode) -> Vec<u8> {
+    if rn.bridge.protocol.str_at(node, 3) is .Some(text) && base64_decode(text) is .Some(bytes) { return bytes }
+    std.bytes.of_str(rn.bridge.protocol.str_at(node, 2) ?? "")
+}
+
+/// The JSON text of a replacement that is not a string, or the Ruby state of
 /// one that is not plain text.
-pub fn edit_json(e: std.json.DocNode) -> Option<rn.offense.ReplacementJson> {
-    if rn.bridge.protocol.str_at(e, 4) is .Some(json) { return .Some(rn.offense.ReplacementJson.Object(json)) }
-    let .Some(state) = e.at(5) else { return .None }
-    if !state.is_object() { return .None }
-    .Some(rn.offense.ReplacementJson.String(ruby_state(state)))
+priv fn edit_json(node: std.json.DocNode) -> Option<rn.offense.ReplacementJson> {
+    if rn.bridge.protocol.str_at(node, 4) is .Some(json) { return .Some(.Object(json)) }
+    let state = node.at(5)?
+    if state.is_object() { .Some(.String(ruby_state(state))) } else { .None }
 }
 
 /// The `enc` and `cr` of a string the worker sends with its state.
-priv fn ruby_state(v: std.json.DocNode) -> rn.rstring.State {
-    let enc = match rn.bridge.protocol.text_of(v, "enc") {
-        "ASCII-8BIT" | "BINARY" => rn.rstring.Enc.Binary
-        _ => rn.rstring.Enc.Utf8
+priv fn ruby_state(node: std.json.DocNode) -> rn.rstring.State {
+    let enc: rn.rstring.Enc = match rn.bridge.protocol.text_of(node, "enc") {
+        "ASCII-8BIT" | "BINARY" => .Binary
+        _ => .Utf8
     }
-    let cr: Option<rn.rstring.Cr> = match rn.bridge.protocol.text_of(v, "cr") {
+    let cr: Option<rn.rstring.Cr> = match rn.bridge.protocol.text_of(node, "cr") {
         "7bit" => .Some(.SevenBit)
         "valid" => .Some(.Valid)
         "broken" => .Some(.Broken)
@@ -802,30 +714,51 @@ priv fn ruby_state(v: std.json.DocNode) -> rn.rstring.State {
     rn.rstring.State { enc, cr }
 }
 
-/// An offense's `msg` (a string, or the bytes, encoding and coderange of a
-/// message that is not plain text) as `(message, message_state)`.
-pub fn message(v: Option<std.json.DocNode>) -> (str, Option<rn.rstring.State>) {
-    let .Some(n) = v else { return ("", .None) }
-    if n.as_str() is .Some(s) { return (s, .None) }
-    if rn.bridge.protocol.str_of(n, "b64") is .Some(b) && base64_decode(b) is .Some(bytes) {
-        let o = rn.offense.Offense.default()
-        o.set_message_rstr(rn.rstring.RStr.new(bytes, ruby_state(n)))
-        return (o.message, o.message_state)
+/// Action trees (`[begin, end, insert_before, replacement, insert_after,
+/// children?]`).
+priv fn nodes(list: Option<std.json.DocNode>) -> Vec<rn.corrector.Node> {
+    let trees: Vec<rn.corrector.Node> = []
+    let .Some(list) = list else { return trees }
+    for i in 0..list.len() {
+        let .Some(node) = list.at(i) else { break }
+        let replacement: Option<Vec<u8>> = .None
+        let replacement_class: Option<str> = .None
+        if node.at(3) is .Some(new) && !new.is_null() {
+            replacement = .Some(node_text(node.at(3)))
+            replacement_class = rn.bridge.protocol.str_of(new, "class")
+        }
+        trees.push(rn.corrector.Node {
+            begin: rn.bridge.protocol.u64_at(node, 0),
+            end: rn.bridge.protocol.u64_at(node, 1),
+            insert_before: node_text(node.at(2)),
+            replacement,
+            replacement_class,
+            insert_after: node_text(node.at(4)),
+            children: nodes(node.at(5)),
+        })
     }
-    ("", .None)
+    move trees
+}
+
+/// A text of an action tree: a string or `{"b64": ...}`; a replacement that
+/// is not a String is `{"class": ..., "text": ...}` or with `b64`.
+priv fn node_text(node: Option<std.json.DocNode>) -> Vec<u8> {
+    let .Some(node) = node else { return [] }
+    if rn.bridge.protocol.str_of(node, "b64") is .Some(text) && base64_decode(text) is .Some(bytes) { return bytes }
+    std.bytes.of_str(rn.bridge.protocol.str_of(node, "text") ?? node.as_str() ?? "")
 }
 
 /// Standard base64 (RFC 4648, padded), as Ruby's `strict_encode64` writes it.
-pub fn base64_decode(s: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(s, .Standard)).ok() }
+priv fn base64_decode(text: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(text, .Standard)).ok() }
 
-priv fn diagnostic(e: std.json.DocNode) -> Diagnostic {
+priv fn diagnostic(node: std.json.DocNode) -> Diagnostic {
     Diagnostic {
-        kind: rn.bridge.protocol.text_of(e, "kind"),
-        cop: rn.bridge.protocol.text_of(e, "cop"),
-        line: rn.bridge.protocol.u64_of(e, "line"),
-        column: rn.bridge.protocol.u64_of(e, "column"),
-        class: rn.bridge.protocol.text_of(e, "class"),
-        message: rn.bridge.protocol.text_of(e, "message"),
-        backtrace: rn.bridge.protocol.strs_of(e, "backtrace"),
+        kind: rn.bridge.protocol.text_of(node, "kind"),
+        cop: rn.bridge.protocol.text_of(node, "cop"),
+        line: rn.bridge.protocol.u64_of(node, "line"),
+        column: rn.bridge.protocol.u64_of(node, "column"),
+        class: rn.bridge.protocol.text_of(node, "class"),
+        message: rn.bridge.protocol.text_of(node, "message"),
+        backtrace: rn.bridge.protocol.strs_of(node, "backtrace"),
     }
 }

@@ -74,19 +74,13 @@ run details land in `tmp/difftest/<repo>-<variant>-<mode>/diffs.txt`.
 `NATIVE=target/release/rubocop-native` (and `BRIDGE_ONLY=1`) it times
 rubocop-native.
 
-## Spike commands
+## Other tools
 
 ```sh
-blood build --release -o target/release/rubocop-native
-bench/prepare_corpus.sh                     # clone the pinned corpus
-(cd /home/user/corpus/default/rails && rubocop -L | sed "s|^|$PWD/|") > files.txt
-export RUBOCOP_NATIVE_SPIKE=1
-target/release/rubocop-native parse  --files-from files.txt
-target/release/rubocop-native native --cop Style/StringLiterals --files-from files.txt
-target/release/rubocop-native bridge --cop @enabled --workers 4 --files-from files.txt
 ruby bench/diff_offenses.rb upstream.json native.json --root DIR
 ruby bench/cop_cost.rb cost.json .          # upstream per-cop cost, run in a repo
 ruby bench/cops_table.rb [COST_DIR]         # regenerate COPS.md / cops.json
 ruby bench/cops_scaffold.rb [--check]       # one stub file per core cop in src/cops/
 bench/bench_cold.sh                         # upstream cold wall times
 ```
+

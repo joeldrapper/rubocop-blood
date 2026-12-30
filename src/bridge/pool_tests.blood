@@ -2,11 +2,11 @@ namespace rn.bridge.pool
 
 test "workers_keep_their_most_recently_used_configs" {
     let configs: Vec<u64> = []
-    let sets: Set<(u64, u64)> = Set.new()
+    let sets: Set<(u64, u64)> = []
     for id in 1..4 {
         assert make_room(mut configs, mut sets, 3).len() == 0
         configs.push(id)
-        let _ = sets.insert((id, 10 + id))
+        sets.insert((id, 10 + id))
     }
     assert touch(mut configs, 1)
     assert !touch(mut configs, 4)
@@ -18,19 +18,17 @@ test "workers_keep_their_most_recently_used_configs" {
 }
 
 priv fn doc(text: str) -> std.json.Doc {
-    match try std.json.Doc.parse(text) {
-        .Ok(d) => d
-        .Err(_) => rs.panic("not JSON")
-    }
+    let .Ok(doc) = try std.json.Doc.parse(text) else { return rs.panic("not JSON") }
+    doc
 }
 
 test "edit_bytes_prefers_exact_base64_bytes" {
     let e = doc("[0, 1, \"\u{fffd}\", \"/w==\"]")
     assert edit_bytes(e.root()) == [0xff]
     let e = doc("[0, 1, \"ok\"]")
-    assert edit_bytes(e.root()) == rs.text.into_bytes("ok")
-    assert base64_decode("aGVsbG8=") == .Some(rs.text.into_bytes("hello"))
-    assert base64_decode("aGk=") == .Some(rs.text.into_bytes("hi"))
+    assert edit_bytes(e.root()) == std.bytes.of_str("ok")
+    assert base64_decode("aGVsbG8=") == .Some(std.bytes.of_str("hello"))
+    assert base64_decode("aGk=") == .Some(std.bytes.of_str("hi"))
 }
 
 test "nodes_keep_the_class_of_an_object_replacement" {
@@ -39,11 +37,11 @@ test "nodes_keep_the_class_of_an_object_replacement" {
         [7, 8, "(", "x", ")", [[7, 8, "", {"class": "Array", "b64": "/w=="}, ""]]]
     ]"#)
     let n = nodes(.Some(v.root()))
-    assert n[0].replacement == .Some(rs.text.into_bytes("$$stdout"))
+    assert n[0].replacement == .Some(std.bytes.of_str("$$stdout"))
     assert n[0].replacement_class == .Some("Symbol")
-    assert n[1].replacement == .Some(rs.text.into_bytes("x"))
+    assert n[1].replacement == .Some(std.bytes.of_str("x"))
     assert n[1].replacement_class == .None
-    assert n[1].insert_before == rs.text.into_bytes("(")
+    assert n[1].insert_before == std.bytes.of_str("(")
     assert n[1].children[0].replacement == .Some([0xff])
     assert n[1].children[0].replacement_class == .Some("Array")
 }
@@ -101,19 +99,14 @@ end
 "##
 
 priv fn temp_dir() -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } {
-    match move (try std.test.TempDir.new()) {
-        .Ok(d) => d
-        .Err(_) => rs.panic("no temporary directory")
-    }
+    let .Ok(dir) = move try std.test.TempDir.new() else { return rs.panic("no temporary directory") }
+    dir
 }
 
 priv fn env_patch(vars: [(str, str)]) -> std.sys.EnvPatch {
     let patch = std.sys.EnvPatch.new()
     for (k, v) in vars {
-        patch = match try std.sys.EnvPatch.set(patch.clone(), k, v) {
-            .Ok(p) => p
-            .Err(_) => rs.panic("bad variable")
-        }
+        patch = rs.res.unwrap(try std.sys.EnvPatch.set(patch.clone(), k, v))
     }
     patch
 }
@@ -130,8 +123,8 @@ priv fn pool_with(vars: [(str, str)], max: u64, timeout: Option<std.time.Duratio
 /// workers' log.
 priv fn with_stub(max: u64, timeout_ms: i64, body: Pool -> ()) -> (Stats, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
     let dir = temp_dir()
-    let script = rs.text.join(dir.path(), "stub.rb")
-    let log = rs.text.join(dir.path(), "log")
+    let script = "${dir.path()}/stub.rb"
+    let log = "${dir.path()}/log"
     let _ = try std.sys.write_text(script, STUB)
     let timeout = std.time.Duration { ns: timeout_ms * 1_000_000 }
     let pool = pool_with([("RUBOCOP_NATIVE_WORKER", script), ("POOL_TEST_LOG", log.clone()), ("RUBOCOP_NATIVE_WORKER_CONFIGS", "2")], max, .Some(timeout))
@@ -142,22 +135,17 @@ priv fn with_stub(max: u64, timeout_ms: i64, body: Pool -> ()) -> (Stats, str) n
     (stats, text)
 }
 
-priv fn config(id: u64) -> ConfigDoc { ConfigDoc { id, bytes: rs.text.into_bytes("{}") } }
+priv fn config(id: u64) -> ConfigDoc { ConfigDoc { id, bytes: std.bytes.of_str("{}") } }
 
 priv fn cop_set(id: u64) -> CopSet { CopSet { id, names: ["A/B", "Nope/C"], autocorrect: .None, stdin: false } }
 
 priv fn ask(pool: Pool, path: str, config_id: u64) -> FileResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    pool.inspect(path, "src", config(config_id), cop_set(1), .None, false)
+    pool.inspect(Request { path, source: "src", config: config(config_id), cops: cop_set(1) })
 }
 
 /// The log's requests without the process ids that start them.
-priv fn requests(log: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for line in rs.text.lines(log) {
-        if line.starts_with("boot ") { continue }
-        if rs.text.split_once(line, " ") is .Some((_, rest)) { out.push(rest.to_owned()) }
-    }
-    out
+priv fn requests(log: str) -> Vec<str> fails { NotFound } {
+    [line[line.find(" ")? + 1..].clone() for line in log.split("\n") if !line.is_empty() && !line.starts_with("boot ")]
 }
 
 test "each_worker_learns_configs_and_cops_once" {
@@ -197,7 +185,7 @@ test "each_worker_learns_configs_and_cops_once" {
             "{\"config\":2,\"cops\":1,${inspect}\"seq\":14}"
             r#"{"op":"shutdown","seq":15}"#
         ]
-        assert requests(log) == want
+        assert requests(log)? == want
     }
 }
 
@@ -208,10 +196,11 @@ test "options_reach_the_worker" {
             set.autocorrect = (try std.json.Value.parse(r#"{"b":1,"a":2}"#)).ok()
             set.stdin = true
             let disabled = (try std.json.Value.parse(r#"{"B":[[1,2]],"A":[[3,null]]}"#)).ok()
-            let r = pool.inspect("/x/a.rb", "", config(1), set, disabled, true)
-            assert r.failure == .None
+            let request = Request { path: "/x/a.rb", source: "", config: config(1), cops: set, skip_others: true }
+            if disabled is .Some(ranges) { request.disabled = .Some(ranges) }
+            assert pool.inspect(request).failure == .None
         })
-        let got = requests(log)
+        let got = requests(log)?
         assert got.len() == 4
         assert got[1] == r#"{"autocorrect":{"a":2,"b":1},"config":1,"names":["A/B","Nope/C"],"op":"cops","seq":2,"set":7,"stdin":true}"#
         assert got[2] == r#"{"config":1,"cops":7,"disabled":{"A":[[3,null]],"B":[[1,2]]},"len":0,"op":"inspect","others":"skip","path":"/x/a.rb","seq":3}"#
@@ -278,7 +267,7 @@ test "prewarmed_workers_are_shared_by_every_caller" {
             std.tasks.parallel_for(8, { n =>
                 for i in 0..10 {
                     let src = "source ${n}.${i}"
-                    let r = pool.inspect("/x/slow.rb", src, config(1), cop_set(1), .None, false)
+                    let r = pool.inspect(Request { path: "/x/slow.rb", source: src, config: config(1), cops: cop_set(1) })
                     let right = r.offenses.len() == 1 && r.offenses[0].offense.message == src
                     if !right { let _ = bad.fetch_add(1, .Relaxed) }
                 }
@@ -289,7 +278,7 @@ test "prewarmed_workers_are_shared_by_every_caller" {
         assert stats.workers_started == 3
         assert stats.requests == 80
         let shutdowns: u64 = 0
-        for r in requests(log) { if r.contains("shutdown") { shutdowns += 1 } }
+        for r in requests(log)? { if r.contains("shutdown") { shutdowns += 1 } }
         assert shutdowns == 3
     }
 }
@@ -333,4 +322,44 @@ test "every_caller_hears_that_ruby_cannot_start" {
         let _ = Pool.shutdown(move pool)
         assert right.load(.Relaxed) == 6
     }
+}
+
+/// RuboCop itself, through the pool: a config from `ruby/dump_config.rb`, one
+/// cop, and a corrector for its offense.
+test "rubocop_inspects_a_file_through_the_pool" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = temp_dir()
+        let _ = try std.sys.write_text("${dir.path()}/.rubocop.yml", "AllCops:\n  SuggestExtensions: false\n  NewCops: disable\n")
+        let config = ConfigDoc { id: 1, bytes: dumped_config(dir.path()) }
+        let pool = Pool.new(PoolOptions { max_workers: 1, cwd: .None, timeout: .Some(std.time.Duration { ns: 60_000_000_000 }) })
+        let path = "${dir.path()}/a.rb"
+        let plain = CopSet { id: 1, names: ["Style/StringLiterals"], autocorrect: .None, stdin: false }
+        let fixing = CopSet { id: 2, names: ["Style/StringLiterals"], autocorrect: (try std.json.Value.parse(r#"{"safe":false}"#)).ok(), stdin: false }
+        let a = pool.inspect(Request { path, source: "x = \"é\"\n", config, cops: plain })
+        let b = pool.inspect(Request { path, source: "x = \"é\"\n", config, cops: fixing })
+        let c = pool.inspect(Request { path, source: "x = (\n", config, cops: plain })
+        let stats = Pool.shutdown(move pool)
+        std.test.TempDir.close_quiet(move dir)
+        assert a.failure == .None
+        assert a.valid == .Some(true)
+        assert a.offenses.len() == 1
+        let o = a.offenses[0].offense.clone()
+        assert o.cop_name == "Style/StringLiterals"
+        assert (o.begin, o.end) == (4, 8)
+        assert o.severity == .Convention
+        assert o.edits.len() == 1
+        assert b.failure == .None
+        assert b.correctors.len() == 1
+        assert b.correctors[0].cop == "Style/StringLiterals"
+        assert c.valid == .Some(false)
+        assert stats.workers_started == 1
+        assert stats.requests == 3
+    }
+}
+
+priv fn dumped_config(dir: str) -> Vec<u8> needs { std.sys.Env, std.sys.Process } {
+    let command = std.sys.argv_command([std.sys.Env.var("RUBOCOP_NATIVE_RUBY") ?? "ruby", "ruby/dump_config.rb", dir.clone()])
+    command.stdout = .Capture
+    let output: Option<std.sys.Output> = try std.sys.Process.run(command)
+    std.bytes.of_str(rs.opt.unwrap(output).stdout)
 }
