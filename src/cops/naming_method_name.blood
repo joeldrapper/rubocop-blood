@@ -4,633 +4,306 @@ pub const COP_NAME: str = "Naming/MethodName"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingMethodName), notes: "zero diffs: spec corpus (157/157), 5 repos src/default (896), difftest repos and rubocop spec suite (157/157); EnforcedStyle camelCase, AllowedPatterns+ForbiddenIdentifiers+ForbiddenPatterns (incl. non-ASCII entries), camelCase+patterns, empty ForbiddenIdentifiers+IgnoredPatterns on spec corpus+rails+discourse+mastodon; adversarial files (def/defs/endless, operators, alias/alias_method, define_method/define_singleton_method, attr_*, Struct.new/Data.define members, &., numblock/it, heredocs, __FILE__, __END__, directives, CRLF+BOM, Latin-1, Shift_JIS, binary with high bytes, invalid escapes) x 13 configs at TargetRubyVersion 2.7/3.3/3.4, json and emacs output, exit codes and errors; binary forbidden names carry raw bytes (formatter crashes match); -a/-A on edge files (no autocorrect)" }
 
-/// `OPERATOR_METHODS` (the cop's and rubocop-ast's are the same set).
-pub const OPERATOR_METHODS: [[u8]; 30] = [b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+", b"-", b"*", b"/", b"%", b"**", b"~", b"+@", b"-@", b"!@", b"~@", b"[]", b"[]=", b"!", b"!=", b"!~", b"`"]
-
-@derive(Copy)
-pub struct MethodName {
-
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let allowed_patterns = rn.cops.util.allowed_patterns(options)?
+    let forbidden_patterns = rn.cops.mixins.forbidden_pattern.forbidden_patterns(options)?
+    let forbids_identifiers = options.get("ForbiddenIdentifiers") is .Some(.Array(names)) && !names.is_empty()
+    .Ok(.NamingMethodName(Box.new(Configured {
+        style: rn.cops.mixins.configurable_naming.NamingStyle.from_config(options)?,
+        forbidden_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers.from_config(options, "ForbiddenIdentifiers")?,
+        string_op_first: !allowed_patterns.is_empty() || !forbidden_patterns.is_empty() || forbids_identifiers,
+        allowed_patterns,
+        forbidden_patterns,
+        binary_utf8_escapes: config.target_ruby_version() < 3.3,
+    })))
 }
 
-pub struct Cfg {
+pub struct Configured {
     style: rn.cops.mixins.configurable_naming.NamingStyle
     allowed_patterns: Vec<rn.config.value.Regexp>
     forbidden_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers
-    forbidden_patterns: rn.cops.mixins.forbidden_pattern.ForbiddenPatterns
-    /// `ForbiddenPatterns` as regexps, in order (for [`fixed_utf8`]).
-    forbidden_regexps: Vec<rn.config.value.Regexp>
+    forbidden_patterns: Vec<rn.config.value.Regexp>
     /// Whether `handle_method_name` runs a string operation on the name
     /// before `name.to_sym`: a regexp of `AllowedPatterns` or
     /// `ForbiddenPatterns`, or `ForbiddenIdentifiers`' `delete` (each only
     /// when its list is not empty).
     string_op_first: bool
-    /// `TargetRubyVersion` is below 3.3 (see [`Walker.literal`]).
+    /// Whether a literal with a `\u` escape is UTF-8 in a binary file
+    /// (`TargetRubyVersion` below 3.3).
     binary_utf8_escapes: bool
 }
 
-/// `ForbiddenPatterns`' entries as regexps (`ForbiddenPatterns.from_config`
-/// has already rejected anything else).
-pub fn forbidden_regexps(cop_config: rn.config.config.CopConfig) -> Vec<rn.config.value.Regexp> {
-    let .Some(rn.config.value.Value.Array(values)) = cop_config.get("ForbiddenPatterns") else { return Vec.new() }
-    ({
-        let o1_: Vec<rn.config.value.Regexp> = []
-        for v in values {
-            let .Some(x0_) = match v {
-                rn.config.value.Value.Str(s) => Option.Some(rn.config.value.Regexp.new(s.clone(), 0))
-                rn.config.value.Value.Regexp(r) => Option.Some(r.clone())
-                _ => Option<rn.config.value.Regexp>.None
-            } else { continue }
-            o1_.push(x0_)
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, rx.Cache } {
+    let nodes = file.nodes()
+    let check = Check { cop, file, binary: file.source.encoding().is_binary(), offenses: [], seen: Set.new() }
+    for id in nodes.ids_of_any([.DefNode, .AliasMethodNode, .CallNode]) {
+        let node = nodes.node(id)
+        if check.visit(node, id) is .Err(raised) {
+            let (line, column) = file.source.line_index().line_col(node.location().start())
+            file.cop_error(rn.cops.CopError {
+                cop: COP_NAME,
+                line: .Some(line),
+                column: .Some(column),
+                class: raised.class,
+                message: raised.message,
+            })
         }
-        o1_
-    })
+    }
+    move check.offenses
 }
 
-/// Whether Ruby gives the regexp a fixed (UTF-8) encoding, so matching it
-/// against a binary string holding a non-ASCII byte raises
-/// `Encoding.CompatibilityError`. Decided from the source as Ruby does,
-/// skipping comments (`(?#...)`, and `# ...` in extended mode), rather than
-/// from the loader's `FIXEDENCODING` bit, which doesn't skip them.
-pub fn fixed_utf8(re: rn.config.value.Regexp) -> bool {
-    re.options & rn.config.value.Regexp.NOENCODING == 0 && rn.cops.util.fixed_utf8(re.source, re.options & rn.config.value.Regexp.EXTENDED != 0)
+/// An exception RuboCop raises in a node's callback.
+struct Raised {
+    class: str
+    message: str
 }
 
-/// `regexps.any? { _1.match?(name) }` on a name whose text is `text`:
-/// `Err` when it reaches a fixed-encoding regexp first and the name is a
-/// binary string with a non-ASCII byte (`binary`).
-pub fn any_match(regexps: [rn.config.value.Regexp], text: str, binary: bool) -> Result<bool, ()> needs { rx.Cache } {
-    for re in regexps {
-        if binary && fixed_utf8(re) { return .Err(()) }
-        if re.is_match(text) { return .Ok(true) }
+struct Check {
+    cop: view Configured
+    file: view rn.cops.FileContext
+    /// The source is ASCII-8BIT, and so are the names in it.
+    binary: bool
+    offenses: Vec<rn.offense.Offense>
+    /// Ranges already reported (`Base#add_offense` drops repeats).
+    seen: Set<(u64, u64)>
+}
+
+priv fn Check.visit(mut check: Check, node: prism.Node, id: u32) -> Result<(), Raised> needs { prism.C, rx.Cache } {
+    if node.as_call_node() is .Some(call) { return check.on_send(call) }
+    if node.as_def_node() is .Some(def) { return check.on_def(def, id) }
+    if node.as_alias_method_node() is .Some(alias)
+        && alias.new_name().kind() == .SymbolNode
+        && check.literal(alias.new_name()) is .Some(name) {
+        return check.handle_method_name(name, name.begin, name.end)
+    }
+    .Ok(())
+}
+
+/// `on_def` and `on_defs`.
+priv fn Check.on_def(mut check: Check, def: prism.DefNode, id: u32) -> Result<(), Raised> needs { rx.Cache } {
+    let token = def.name().as_slice()
+    if rn.cops.util.nil_methods.operator_method(token) { return .Ok(()) }
+    let name = Name { bytes: check.parser_bytes(token), binary: check.binary }
+    let range = def.name_loc()
+    match check.judge(name)? {
+        .Fine => {}
+        .Forbidden => check.add_forbidden(name, range.start(), range.end())
+        .WrongStyle => match rn.cops.mixins.configurable_formatting.class_emitter_method(check.file.nodes(), id) {
+            .Ok(true) => {}
+            .Ok(false) => check.add_style(range.start(), range.end())
+            .Err(()) => return .Err(Raised { class: "NoMethodError", message: "undefined method `defs_type?' for nil" })
+        }
+    }
+    .Ok(())
+}
+
+/// Source bytes as Parser's buffer holds them: UTF-8, or as they are in a
+/// binary file.
+priv fn Check.parser_bytes(check: Check, bytes: [u8]) -> Vec<u8> {
+    if check.binary { bytes.to_vec() } else { std.bytes.of_str(check.file.source.decode_bytes(bytes)) }
+}
+
+/// `on_send`, which has no `on_csend` alias.
+priv fn Check.on_send(mut check: Check, call: prism.CallNode) -> Result<(), Raised> needs { prism.C, rx.Cache } {
+    if call.is_safe_navigation() { return .Ok(()) }
+    let method = call.name().as_slice()
+    if method == b"new" {
+        if call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"Struct"]) { return check.on_struct(call) }
+    } else if method == b"define" {
+        if call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"Data"]) {
+            for argument in parser_arguments(call) {
+                if check.literal(argument) is .Some(name) { check.handle_method_name(name, name.begin, name.end)? }
+            }
+        }
+    } else if method == b"define_method" || method == b"define_singleton_method" {
+        if call.arguments() is .Some(arguments)
+            && arguments.arguments().first() is .Some(argument)
+            && check.literal(argument) is .Some(name) {
+            let (begin, end) = range_position(call)
+            return check.handle_method_name(name, begin, end)
+        }
+    } else if method == b"alias_method" {
+        let arguments = parser_arguments(call)
+        if arguments.len() == 2 && check.literal(arguments[0]) is .Some(name) {
+            return check.handle_method_name(name, name.begin, name.end)
+        }
+    } else if method == b"attr" || method == b"attr_reader" || method == b"attr_writer" || method == b"attr_accessor" {
+        if call.receiver().is_none() { return check.handle_attr_accessor(call) }
+    }
+    .Ok(())
+}
+
+/// The members of `Struct.new`, after the class name if a string gives one.
+priv fn Check.on_struct(mut check: Check, call: prism.CallNode) -> Result<(), Raised> needs { prism.C, rx.Cache } {
+    let first = true
+    for argument in parser_arguments(call) {
+        if check.literal(argument) is .Some(name) && !(first && name.is_string) {
+            check.handle_method_name(name, name.begin, name.end)?
+        }
+        first = false
+    }
+    .Ok(())
+}
+
+priv fn Check.handle_attr_accessor(mut check: Check, call: prism.CallNode) -> Result<(), Raised> needs { prism.C, rx.Cache } {
+    let arguments = parser_arguments(call)
+    for argument in arguments {
+        let .Some(literal) = check.literal(argument) else { continue }
+        match check.judge(literal.name)? {
+            .Fine => {}
+            .Forbidden => {
+                // `register_forbidden_name(send)` names the last argument,
+                // whichever is forbidden.
+                let last = arguments[arguments.len() - 1]
+                let name = Name { bytes: [], binary: false }
+                if check.literal(last) is .Some(found) { name = found.name }
+                check.add_forbidden(name, last.location().start(), last.location().end())
+            }
+            .WrongStyle => {
+                let (begin, end) = range_position(call)
+                check.add_style(begin, end)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// `handle_method_name`: a forbidden name is reported at the literal, one
+/// in the wrong style at `begin..end`.
+priv fn Check.handle_method_name(mut check: Check, literal: Literal, begin: u64, end: u64) -> Result<(), Raised> needs { rx.Cache } {
+    let name = literal.name
+    if !check.cop.string_op_first && name.is_broken() {
+        // `name.to_sym` is then the first to look at the characters.
+        let inspected = std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.quoted(name.bytes, .Utf8, true))
+        return .Err(Raised { class: "EncodingError", message: "invalid symbol in encoding UTF-8 :${inspected}" })
+    }
+    match check.judge(name)? {
+        .Fine => {}
+        .Forbidden => check.add_forbidden(name, literal.begin, literal.end)
+        .WrongStyle => if !rn.cops.util.nil_methods.operator_method(name.bytes) { check.add_style(begin, end) }
+    }
+    .Ok(())
+}
+
+@derive(Copy)
+enum Verdict {
+    Fine
+    Forbidden
+    WrongStyle
+}
+
+/// What the configuration makes of a name, tried in RuboCop's order: allowed
+/// patterns, forbidden identifiers and patterns, then the format.
+priv fn Check.judge(check: Check, name: Name) -> Result<Verdict, Raised> needs { rx.Cache } {
+    if name.is_broken() { return .Err(Raised { class: "ArgumentError", message: "invalid byte sequence in UTF-8" }) }
+    let cop = check.cop
+    let text = name.text()
+    let binary = name.binary && !std.bytes.is_ascii(name.bytes)
+    if any_match(cop.allowed_patterns, text, binary)? { return .Ok(.Fine) }
+    if cop.forbidden_identifiers.include(text) || any_match(cop.forbidden_patterns, text, binary)? { return .Ok(.Forbidden) }
+    // The format is anchored with `^` and `$`, so any line may match.
+    let styled = if text.contains("\n") { text.split("\n").any({ line => cop.style.matches(line) }) } else { cop.style.matches(text) }
+    .Ok(if styled { .Fine } else { .WrongStyle })
+}
+
+/// `regexps.any? { _1.match?(name) }`. A regexp with a fixed (UTF-8) encoding
+/// raises on a `binary` name, one with a byte above 0x7F.
+priv fn any_match(regexps: [rn.config.value.Regexp], text: str, binary: bool) -> Result<bool, Raised> needs { rx.Cache } {
+    for regexp in regexps {
+        if binary && fixed_utf8(regexp) {
+            return .Err(Raised {
+                class: "Encoding::CompatibilityError",
+                message: "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)",
+            })
+        }
+        if regexp.is_match(text) { return .Ok(true) }
     }
     .Ok(false)
 }
 
-/// Whether the cop config's `key` is a non-empty array.
-pub fn non_empty(cop_config: rn.config.config.CopConfig, key: str) -> bool {
-    match (cop_config.get(key)) {
-        .Some(rn.config.value.Value.Array(a)) if (!a.is_empty()) => true
-        _ => false
-    }
+/// Whether Ruby gives the regexp a fixed (UTF-8) encoding. Decided from the
+/// source as Ruby does, skipping comments, rather than from the loader's
+/// `FIXEDENCODING` bit, which doesn't skip them.
+priv fn fixed_utf8(regexp: rn.config.value.Regexp) -> bool {
+    regexp.options & rn.config.value.Regexp.NOENCODING == 0
+        && rn.cops.util.fixed_utf8(regexp.source, regexp.options & rn.config.value.Regexp.EXTENDED != 0)
 }
 
-pub fn MethodName.name(self_: MethodName) -> str from {} { COP_NAME }
-
-pub fn MethodName.configure(self_: MethodName, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
-    let allowed_patterns = (match rn.cops.util.allowed_patterns(cop_config) { .Ok(t2_) => t2_, .Err(e_) => return .Err(e_) })
-    let string_op_first = !allowed_patterns.is_empty() || non_empty(cop_config, "ForbiddenIdentifiers") || non_empty(cop_config, "ForbiddenPatterns")
-    .Ok(rn.cops.ConfiguredCop.NamingMethodNameCfg(Box.new(Cfg { style: (match rn.cops.mixins.configurable_naming.NamingStyle.from_config(cop_config) { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) }), allowed_patterns, forbidden_identifiers: (match rn.cops.mixins.allowed_identifiers.Identifiers.from_config(cop_config, "ForbiddenIdentifiers") { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) }), forbidden_patterns: (match rn.cops.mixins.forbidden_pattern.ForbiddenPatterns.from_config(cop_config) { .Ok(t5_) => t5_, .Err(e_) => return .Err(e_) }), forbidden_regexps: forbidden_regexps(cop_config), string_op_first, binary_utf8_escapes: config.target_ruby_version() < 3.3 })))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, rx.Cache } {
-    let enc = file.source.encoding()
-    let enc = if enc.is_binary() { Enc.Binary } else if rs.text.eq_ignore_ascii_case(enc.name, "UTF-8") { Enc.Utf8 } else { Enc.Transcoded }
-    let nodes = file.nodes()
-    let (w, w_cx) = (Walker { enc, path: "${file.path}", cur: 0, offenses: Vec.new(), seen: Set.new(), errors: Vec.new() }, WalkerCx { cfg: self_, source: file.source, src: file.source.raw, nodes })
-    for id in nodes.ids_of_any([prism.Kind.DefNode, prism.Kind.AliasMethodNode, prism.Kind.CallNode]) {
-        w.cur = id
-        let n = nodes.node(id)
-        if n.as_def_node() is .Some(d) { w.on_def(w_cx, d) } else if n.as_alias_method_node() is .Some(node) {
-            if (match node.new_name().as_symbol_node() { .Some(_) => w.literal(w_cx, node.new_name()), .None => Option<Lit>.None }) is .Some(lit) {
-                let at = node.location().start()
-                let _ = w.handle_method_name(w_cx, Target.Lit(lit), at)
-            }
-        } else if n.as_call_node() is .Some(c) { w.on_send(w_cx, c) }
-    }
-    if !w.errors.is_empty() {
-        let idx = file.source.line_index()
-        for (begin, class) in w.errors {
-            let (class, message) = match class {
-                ErrClass.NoMethod => ("NoMethodError", "undefined method `defs_type?' for nil")
-                ErrClass.Argument => ("ArgumentError", ARGUMENT_ERROR.clone())
-                ErrClass.Encoding(m) => ("EncodingError", "${m}")
-                ErrClass.Compat => ("Encoding::CompatibilityError", COMPAT_ERROR.clone())
-            }
-            let (line, column) = idx.line_col(begin)
-            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class, message })
-        }
-    }
-    w.offenses
-}
-
-/// How Parser's buffer holds the file's source, which decides the encoding
-/// of the names upstream gets.
-@derive(Copy, Eq)
-pub enum Enc {
-    /// UTF-8: names are the source's bytes (and escapes' bytes).
-    Utf8
-    /// `ASCII-8BIT`: names are binary strings (even with `\u` escapes), so
-    /// `[[:lower:]]` and the like only match ASCII characters.
-    Binary
-    /// Another encoding: Parser transcodes the source to UTF-8 before
-    /// lexing, so source characters are UTF-8 in names while escapes keep
-    /// their bytes; Prism's values keep the source encoding.
-    Transcoded
-}
-
-pub const ARGUMENT_ERROR: str = "invalid byte sequence in UTF-8"
-
-pub const COMPAT_ERROR: str = "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)"
-
-/// An exception upstream raises.
-pub enum ErrClass {
-    /// `NoMethodError` from `class_emitter_method?`.
-    NoMethod
-    /// `ArgumentError` from a regexp match or `String#delete`.
-    Argument
-    /// `EncodingError` from `String#to_sym`, with its message.
-    Encoding(str)
-    /// `Encoding.CompatibilityError` from a fixed-encoding config regexp
-    /// matched against a binary name holding a non-ASCII byte.
-    Compat
-}
-
-/// A name as upstream sees it.
-pub struct Name {
-    /// The text the formats and config patterns are matched against: for a
-    /// binary name, every non-ASCII byte is U+FFFD (a character no class of
-    /// the formats matches, as a binary string's byte matches none).
-    text: str
-    /// The name as a message shows it: upstream writes a binary name's bytes
-    /// as they are.
-    display: rn.source.Quote
-    /// The name is a UTF-8 string that is not valid: upstream's first
-    /// string operation on it raises.
-    invalid: Option<Vec<u8>>
-    /// The name is a binary string holding a non-ASCII byte.
+/// A name as the Ruby string RuboCop has: ASCII-8BIT when `binary`, else
+/// UTF-8, which an escape such as `"\xE9"` can leave broken.
+struct Name {
+    bytes: Vec<u8>
     binary: bool
 }
 
-/// A Parser `sym` or `str` literal: its value, whether it is a `str`, and
-/// its range.
-pub struct Lit {
-    value: str
-    /// [`Name.display`].
-    display: rn.source.Quote
-    /// The value's bytes when it is not valid UTF-8 (see [`Name.invalid`]).
-    invalid: Option<Vec<u8>>
-    /// [`Name.binary`].
-    binary: bool
-    str: bool
+priv fn Name.is_broken(name: Name) -> bool { !name.binary && !std.bytes.is_valid_utf8(name.bytes) }
+
+/// The name as text to match. A binary string's high bytes are in none of the
+/// classes the formats use, and neither is U+FFFD.
+priv fn Name.text(name: Name) -> str {
+    if !name.binary || std.bytes.is_ascii(name.bytes) { return std.text.from_utf8_lossy(name.bytes) }
+    let text = str.with_capacity(name.bytes.len())
+    for b in name.bytes { text.push_scalar(if b < 0x80 { b.to_u32() } else { 0xFFFD }) }
+    move text
+}
+
+/// A Parser `sym` or `str`.
+struct Literal {
+    name: Name
+    is_string: bool
     begin: u64
     end: u64
 }
 
-/// The node `handle_method_name` gets.
-pub enum Target {
-    /// A `define_method`/`define_singleton_method` send (whose first
-    /// argument is the literal).
-    Send(prism.CallNode, view Lit)
-    /// A `sym`/`str` literal.
-    Lit(view Lit)
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    source: view rn.source.SourceFile
-    src: [u8]
-    nodes: view rn.cops.nodes.NodeIndex
-}
-
-pub struct Walker {
-    enc: Enc
-    /// `__FILE__`'s value.
-    path: str
-    /// The node whose callback runs.
-    cur: u32
-    offenses: Vec<rn.offense.Offense>
-    /// Ranges already reported (`Base#add_offense` drops repeats).
-    seen: Set<(u64, u64)>
-    /// The exceptions upstream's callbacks raise: the start of the node
-    /// whose callback raised, the class and the message.
-    errors: Vec<(u64, ErrClass)>
-}
-
-pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, move message: str, begin: u64, end: u64) {
-    self_.add_stated(self__cx, move message, Option<rn.rstring.State>.None, begin, end)
-}
-
-pub fn Walker.add_stated(mut self_: Walker, self__cx: WalkerCx, move message: str, state: Option<rn.rstring.State>, begin: u64, end: u64) {
-    if !self_.seen.insert((begin, end)) { return }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.None).with_message_state(state))
-}
-
-pub fn Walker.add_forbidden(mut self_: Walker, self__cx: WalkerCx, name: rn.source.Quote, begin: u64, end: u64) {
-    self_.add_stated(self__cx, "`${name.text}` is forbidden, use another method name instead.", name.state(rn.rstring.State.FORMATTED_BINARY), begin, end)
-}
-
-pub fn Walker.add_style(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) {
-    let msg = "Use ${self__cx.cfg.style.name()} for method names."
-    self_.add(self__cx, move msg, begin, end)
-}
-
-/// `matches_allowed_pattern?(name)`; `Err` when it raises (see
-/// [`any_match`]).
-pub fn Walker.allowed_pattern(self_: Walker, self__cx: WalkerCx, name: str, binary: bool) -> Result<bool, ()> needs { rx.Cache } { any_match(self__cx.cfg.allowed_patterns, name, binary) }
-
-/// `forbidden_name?(name)`; `Err` when it raises.
-pub fn Walker.forbidden(self_: Walker, self__cx: WalkerCx, name: str, binary: bool) -> Result<bool, ()> needs { rx.Cache } {
-    if self__cx.cfg.forbidden_identifiers.include(name) { return .Ok(true) }
-    if binary {
-        return any_match(self__cx.cfg.forbidden_regexps, name, binary)
-    }
-    .Ok(self__cx.cfg.forbidden_patterns.matches(name))
-}
-
-/// `name.match?(FORMATS.fetch(style))`: the format is anchored with
-/// `^`/`$`, so any line of the name may match.
-///
-/// The shared matcher tests case with Rust's predicates (a newer
-/// Unicode than Ruby 3.3's 15.0), so every non-ASCII character is first
-/// replaced by an ASCII one of its Ruby class (`a` for `[[:lower:]]`,
-/// `A` for `[[:upper:]]`, U+FFFD, which neither matches, otherwise).
-pub fn Walker.format_match(self_: Walker, self__cx: WalkerCx, name: str) -> bool {
-    let ruby_classes: str = ""
-    let name = if rs.text.is_ascii(name) { name } else {
-        ruby_classes = ({
-            let o7_ = ""
-            for c in rs.text.chars(name) {
-                let x6_ = ({
-                    if rs.char.is_ascii(c) { c } else if rn.unicode.is_lower(c) { 'a' } else if rn.unicode.is_upper(c) { 'A' } else { '\u{FFFD}' }
-                })
-                o7_.push_scalar(x6_)
-            }
-            o7_
-        })
-        ruby_classes
-    }
-    ({
-        let o9_ = false
-        for x8_ in rs.text.split(name, "\n") {
-            let line = x8_
-            if (self__cx.cfg.style.matches(line)) {
-                o9_ = true
-                break
-            }
-        }
-        o9_
-    })
-}
-
-/// A name's bytes as Parser has them (UTF-8 text in a UTF-8 or
-/// transcoded file, bytes in a binary one) as upstream sees it.
-pub fn Walker.name(self_: Walker, self__cx: WalkerCx, bytes: [u8]) -> Name { self_.name_as(self__cx, bytes, self_.enc == Enc.Binary) }
-
-/// [`name`] of a binary (`binary`) or UTF-8 string.
-pub fn Walker.name_as(self_: Walker, self__cx: WalkerCx, bytes: [u8], binary: bool) -> Name {
-    if binary {
-        let text = ({
-            let o11_ = ""
-            for b in bytes {
-                let x10_ = if rs.byte.is_ascii(b) { b.to_u32() } else { '\u{FFFD}' }
-                o11_.push_scalar(x10_)
-            }
-            o11_
-        })
-        return Name { text, display: rn.source.Quote.of_bytes(bytes, true), invalid: Option<Vec<u8>>.None, binary: !rs.bytes.is_ascii(bytes) }
-    }
-    match rs.bytes.utf8(bytes) {
-        .Some(s) => Name { text: s.clone(), display: rn.source.Quote.of_bytes(bytes, false), invalid: Option<Vec<u8>>.None, binary: false }
-        .None => Name { text: std.text.from_utf8_lossy(bytes).clone(), display: rn.source.Quote.of_bytes(bytes, false), invalid: Option<Vec<u8>>.Some(bytes.to_vec()), binary: false }
-    }
-}
-
-/// A method name (Prism's, in the source encoding) as Parser has it.
-pub fn Walker.method_name(self_: Walker, self__cx: WalkerCx, bytes: [u8]) -> Name {
-    if self_.enc == Enc.Transcoded && !rs.bytes.is_ascii(bytes) {
-        let text = self__cx.source.decode_bytes(bytes).clone()
-        return self_.name(self__cx, text)
-    }
-    self_.name(self__cx, bytes)
-}
-
-/// A literal's value in a transcoded file, when its source holds a
-/// non-ASCII character: Prism's value keeps the source encoding (and
-/// cannot tell a source character from an escape's bytes), so the
-/// literal's source, transcoded to UTF-8 as Parser's buffer is, is
-/// parsed again on its own.
-pub fn Walker.transcoded_value(self_: Walker, self__cx: WalkerCx, node: prism.Node, unescaped: [u8]) -> Vec<u8> needs { prism.C } {
-    let loc = node.location()
-    let snippet: Vec<u8> = Vec.new()
-    if node.as_string_node() is .Some(s) && s.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<") {
-        rs.bytes.extend(mut snippet, opening.as_slice())
-        snippet.push('\n')
-        rs.bytes.extend(mut snippet, transcoded_value_slice(self__cx, self_, s.content_loc()))
-        if s.closing_loc() is .Some(closing) { rs.bytes.extend(mut snippet, closing.as_slice()) }
-        snippet.push('\n')
+priv fn Check.literal(check: Check, node: prism.Node) -> Option<Literal> needs { prism.C } {
+    let range = node.location()
+    let (value, utf8_escape, is_string) = if node.as_symbol_node() is .Some(symbol) {
+        if rn.cops.util.parser_literal.is_dsym(symbol) { return .None }
+        // Prism carries a `\u` escape's forced UTF-8 over to a bare `alias`
+        // name after it; such a name holds no escape.
+        (symbol.unescaped(), symbol.is_forced_utf8_encoding() && symbol.opening_loc().is_some(), false)
+    } else if node.as_string_node() is .Some(string) {
+        if rn.cops.util.parser_literal.is_dstr(string) { return .None }
+        (string.unescaped(), string.is_forced_utf8_encoding(), true)
+    } else if node.kind() == .SourceFileNode {
+        let name = Name { bytes: std.bytes.of_str(check.file.path), binary: check.binary }
+        return .Some(Literal { name, is_string: true, begin: range.start(), end: range.end() })
     } else {
-        if (match node.as_symbol_node() { .Some(s) => s.opening_loc().is_none(), .None => false }) { snippet.push(':') }
-        rs.bytes.extend(mut snippet, transcoded_value_slice(self__cx, self_, loc))
+        return .None
     }
-    if rs.bytes.is_ascii(snippet) { return unescaped.to_vec() }
-    let text = self__cx.source.decode_bytes(snippet).clone()
-    let result = prism.parse_latest(text)
-    let value = (match (match result.node().as_program_node() { .Some(p) => p.statements().body().first(), .None => Option<prism.Node>.None }) { .Some(n) => ({
-        if n.as_string_node() is .Some(s) { Option<Vec<u8>>.Some(s.unescaped().to_vec()) } else {
-            (match n.as_symbol_node() { .Some(s) => Option<Vec<u8>>.Some(s.unescaped().to_vec()), .None => Option<Vec<u8>>.None })
-        }
-    }), .None => Option<Vec<u8>>.None })
-    (value ?? ({
-        std.bytes.of_str(self__cx.source.decode_bytes(unescaped).clone())
-    }))
+    let name = Name {
+        bytes: rn.cops.util.parser_literal.literal_value(node, value, check.file.source),
+        binary: check.binary && !(utf8_escape && check.cop.binary_utf8_escapes),
+    }
+    .Some(Literal { name, is_string, begin: range.start(), end: range.end() })
 }
 
-/// A Parser `sym`/`str` node's value and range.
-pub fn Walker.literal(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<Lit> needs { prism.C } {
-    let loc = node.location()
-    let (begin, end) = (loc.start(), loc.end())
-    let (unescaped, forced_utf8, str) = if node.as_symbol_node() is .Some(s) {
-        if parser_dsym(self__cx.src, s) { return .None }
-        // Prism carries a `\u` escape's forced UTF-8 over to a bare
-        // `alias` name after it; such a name holds no escape.
-        let forced = s.is_forced_utf8_encoding() && s.opening_loc().is_some()
-        (s.unescaped().to_vec(), forced, false)
-    } else if node.as_string_node() is .Some(s) {
-        if parser_dstr(self__cx.src, s) { return .None }
-        (s.unescaped().to_vec(), s.is_forced_utf8_encoding(), true)
-    } else if node.as_source_file_node().is_some() {
-        let name = self_.name(self__cx, self_.path)
-        return .Some(Lit { value: name.text, display: name.display, invalid: name.invalid, binary: name.binary, str: true, begin, end })
-    } else { return .None }
-    let name = match self_.enc {
-        Enc.Transcoded => self_.name(self__cx, self_.transcoded_value(self__cx, node, unescaped))
-        Enc.Binary if forced_utf8 && self__cx.cfg.binary_utf8_escapes => { self_.name_as(self__cx, unescaped, false) }
-        _ => self_.name(self__cx, unescaped)
-    }
-    .Some(Lit { value: name.text, display: name.display, invalid: name.invalid, binary: name.binary, str, begin, end })
+/// The call's arguments, a block-pass included.
+priv fn parser_arguments(call: prism.CallNode) -> Vec<prism.Node> {
+    let arguments = if call.arguments() is .Some(given) { given.arguments().iter() } else { [] }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { arguments.push(block) }
+    move arguments
 }
 
-/// The old walk's ancestor stack for the def at `self.cur` (every node
-/// `visit_branch_node_enter` saw, plus the `StatementsNode`s and
-/// `RescueNode`s the visitor reaches through typed fields), root first,
-/// as far as `class_emitter_method` reads it. It reads down from the
-/// def only through statements, programs and defs, and stops at the
-/// first other node, so the stack starts there, with the def's receiver
-/// standing in for that node: it is neither of those kinds either (a
-/// def as receiver needs parentheses). Without a receiver the def alone
-/// is enough: it is not a `defs`.
-pub fn Walker.emitter_stack(self_: Walker, self__cx: WalkerCx, def: prism.DefNode) -> Vec<prism.Node> {
-    let nodes = self__cx.nodes
-    let stack: Vec<prism.Node> = [(def.as_node())]
-    let .Some(stand_in) = def.receiver() else { return stack }
-    for a in nodes.ancestors(self_.cur) {
-        if !(nodes.entered(a) || match (nodes.kind(a)) {
-            prism.Kind.StatementsNode | prism.Kind.RescueNode => true
-            _ => false
-        }) { continue }
-        let n = nodes.node(a)
-        if n.as_statements_node() is .Some(s) { stack.push(s.as_node()) } else if n.as_program_node() is .Some(p) { stack.push(p.as_node()) } else if n.as_def_node() is .Some(d) { stack.push(d.as_node()) } else {
-            stack.push(stand_in)
-            break
-        }
-    }
-    stack.reverse()
-    stack
-}
-
-/// `on_def` / `on_defs`.
-pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) needs { rx.Cache } {
-    let name_bytes = node.name().as_slice()
-    if rs.seq.contains(OPERATOR_METHODS, name_bytes) { return }
-    let Name { text: name, display, binary, .. } = self_.method_name(self__cx, name_bytes)
-    let at = node.location().start()
-    let .Ok(allowed) = self_.allowed_pattern(self__cx, name, binary) else {
-        self_.errors.push((at, ErrClass.Compat))
-        return
-    }
-    if allowed { return }
-    let loc = node.name_loc()
-    let (begin, end) = (loc.start(), loc.end())
-    let .Ok(forbidden) = self_.forbidden(self__cx, name, binary) else {
-        self_.errors.push((at, ErrClass.Compat))
-        return
-    }
-    if forbidden {
-        self_.add_forbidden(self__cx, display, begin, end)
-        return
-    }
-    if self_.format_match(self__cx, name) { return }
-    match rn.cops.mixins.configurable_formatting.class_emitter_method(self_.emitter_stack(self__cx, node), name_bytes) {
-        .Err(()) => self_.errors.push((at, ErrClass.NoMethod))
-        .Ok(true) => {}
-        .Ok(false) => self_.add_style(self__cx, begin, end)
-    }
-}
-
-/// `on_send` (not `csend`).
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { prism.C, rx.Cache } {
-    if call.is_safe_navigation() { return }
-    let method = call.name().as_slice()
-    if !match method {
-        k12_ if (k12_ == b"define_method" || k12_ == b"define_singleton_method" || k12_ == b"new" || k12_ == b"define" || k12_ == b"alias_method" || k12_ == b"attr" || k12_ == b"attr_reader" || k12_ == b"attr_writer" || k12_ == b"attr_accessor") => true
-        _ => false
-    } { return }
-    let args = parser_args(call)
-    let recv = call.receiver()
-    let at = call.location().start()
-    if method == b"define_method" || method == b"define_singleton_method" {
-            if (match rs.seq.first(args) { .Some(a) => self_.literal(self__cx, a), .None => Option<Lit>.None }) is .Some(lit) {
-                let _ = self_.handle_method_name(self__cx, Target.Send(call, lit), at)
-            }
-    } else if method == b"new" && (match recv { .Some(r) => rn.shapes.is_global_const(r, [b"Struct"]), .None => false }) {
-            let lits: Vec<Option<Lit>> = ({
-                let o16_: Vec<Option<Lit>> = []
-                for a in args {
-                    let x15_ = self_.literal(self__cx, a)
-                    o16_.push(x15_)
-                }
-                o16_
-            })
-            let skip = (if (match rs.seq.first_view(lits) { .Some(l) => (match l { .Some(l) => l.str, .None => false }), .None => false }) { 1u64 } else { 0u64 })
-            for i in skip..lits.len() {
-                if lits[i] is .Some(lit) && self_.handle_method_name(self__cx, Target.Lit(lit), at).is_err() { break }
-            }
-    } else if method == b"define" && (match recv { .Some(r) => rn.shapes.is_global_const(r, [b"Data"]), .None => false }) {
-            let lits: Vec<Lit> = ({
-                let o23_: Vec<Lit> = []
-                for a in args {
-                    let .Some(x22_) = self_.literal(self__cx, a) else { continue }
-                    o23_.push(x22_)
-                }
-                o23_
-            })
-            for lit in lits {
-                if self_.handle_method_name(self__cx, Target.Lit(lit), at).is_err() { break }
-            }
-    } else if method == b"alias_method" {
-            if args.len() == 2 && self_.literal(self__cx, args[0]) is .Some(lit) {
-                let _ = self_.handle_method_name(self__cx, Target.Lit(lit), at)
-            }
-    } else if (method == b"attr" || method == b"attr_reader" || method == b"attr_writer" || method == b"attr_accessor") && recv.is_none() && !args.is_empty() { self_.handle_attr_accessor(self__cx, call, args, at) }
-}
-
-
-pub fn Walker.handle_attr_accessor(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, args: [prism.Node], at: u64) needs { prism.C, rx.Cache } {
-    for arg in args {
-        let .Some(lit) = self_.literal(self__cx, arg) else { continue }
-        if lit.invalid.is_some() {
-            // A regexp match or `String#delete` comes first.
-            self_.errors.push((at, ErrClass.Argument))
-            return
-        }
-        let .Ok(allowed) = self_.allowed_pattern(self__cx, lit.value, lit.binary) else {
-            self_.errors.push((at, ErrClass.Compat))
-            return
-        }
-        if allowed { continue }
-        let .Ok(forbidden) = self_.forbidden(self__cx, lit.value, lit.binary) else {
-            self_.errors.push((at, ErrClass.Compat))
-            return
-        }
-        if forbidden {
-            // `register_forbidden_name(send)`: the last argument.
-            let last = args[args.len() - 1]
-            let name = ((match self_.literal(self__cx, last) { .Some(l) => Option.Some(l.display), .None => Option<rn.source.Quote>.None }) ?? rn.source.Quote.default())
-            let loc = last.location()
-            self_.add_forbidden(self__cx, name, loc.start(), loc.end())
-        } else if !self_.format_match(self__cx, lit.value) {
-            let (begin, end) = self_.range_position(self__cx, call)
-            self_.add_style(self__cx, begin, end)
-        }
-    }
-}
-
-/// `handle_method_name`, in the callback of the node starting at `at`;
-/// `Err` when it raises.
-pub fn Walker.handle_method_name(mut self_: Walker, self__cx: WalkerCx, move target: Target, at: u64) -> Result<(), ()> needs { rx.Cache } {
-    let lit = match target {
-        Target.Send(_, l) | Target.Lit(l) => l
-    }
-    if lit.invalid is .Some(bytes) {
-        // The config's string operations come first, then `to_sym`.
-        let class = if self__cx.cfg.string_op_first { ErrClass.Argument } else {
-            ErrClass.Encoding("invalid symbol in encoding UTF-8 :${inspect_bytes(bytes)}")
-        }
-        self_.errors.push((at, class))
-        return .Err(())
-    }
-    let .Ok(allowed) = self_.allowed_pattern(self__cx, lit.value, lit.binary) else {
-        self_.errors.push((at, ErrClass.Compat))
-        return .Err(())
-    }
-    if allowed { return .Ok(()) }
-    let .Ok(forbidden) = self_.forbidden(self__cx, lit.value, lit.binary) else {
-        self_.errors.push((at, ErrClass.Compat))
-        return .Err(())
-    }
-    if forbidden {
-        // Both the literal and a `define_method`'s first argument.
-        self_.add_forbidden(self__cx, lit.display, lit.begin, lit.end)
-        return .Ok(())
-    }
-    if rs.seq.contains(OPERATOR_METHODS, rs.text.bytes(lit.value)) || self_.format_match(self__cx, lit.value) { return .Ok(()) }
-    let (begin, end) = match target {
-        Target.Send(call, _) => self_.range_position(self__cx, call)
-        Target.Lit(l) => (l.begin, l.end)
-    }
-    self_.add_style(self__cx, begin, end)
-    .Ok(())
-}
-
-/// `range_position(send)`: one character past the selector to the end
+/// `range_position(node)`: from one character past the selector to the end
 /// of the `send`.
-pub fn Walker.range_position(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> (u64, u64) {
-    let (_, end) = rn.shapes.send_range(call)
-    let begin = (match call.message_loc() { .Some(m) => m.end(), .None => call.location().start() })
-    if begin < self__cx.src.len() { begin += utf8_len(self__cx.src[begin]) }
-    (std.num.min(begin, end), end)
+priv fn range_position(call: prism.CallNode) -> (u64, u64) {
+    let (begin, end) = rn.shapes.send_range(call)
+    let selector_end = if call.message_loc() is .Some(selector) { selector.end() } else { begin }
+    (std.num.min(selector_end + 1, end), end)
 }
 
-/// `String#inspect` of a UTF-8 string that is not valid: its valid parts as
-/// [`inspect_str`] shows them, every invalid byte as `\xHH`.
-pub fn inspect_bytes(bytes: [u8]) -> str {
-    let out = "\""
-    for chunk in rs.bytes.utf8_chunks(bytes) {
-        let valid = rn.config.value.inspect_str(chunk.valid)
-        out.push(valid[1..valid.len() - 1])
-        for b in chunk.invalid { out.push("\\x${rs.fmt(b.to_u64(), "02X")}") }
-    }
-    out.push_scalar('"')
-    out
+/// `register_forbidden_name`. RuboCop writes a binary name's bytes as they are.
+priv fn Check.add_forbidden(mut check: Check, name: Name, begin: u64, end: u64) {
+    let quote = rn.source.Quote.of_bytes(name.bytes, name.binary)
+    let message = "`${quote.text}` is forbidden, use another method name instead."
+    check.add(rn.offense.Offense.new(COP_NAME, message, begin, end).with_message_state(quote.state(rn.rstring.State.FORMATTED_BINARY)))
 }
 
-/// The byte length of the UTF-8 character starting with `b`.
-pub fn utf8_len(b: u8) -> u64 {
-    match b {
-        k26_ if (k26_ >= 0xF0 && k26_ <= 0xFF) => 4
-        k27_ if (k27_ >= 0xE0 && k27_ <= 0xEF) => 3
-        k28_ if (k28_ >= 0xC0 && k28_ <= 0xDF) => 2
-        _ => 1
-    }
+priv fn Check.add_style(mut check: Check, begin: u64, end: u64) {
+    check.add(rn.offense.Offense.new(COP_NAME, "Use ${check.cop.style.name()} for method names.", begin, end))
 }
 
-/// The call's Parser arguments: Prism's plus a block-pass.
-pub fn parser_args(call: prism.CallNode) -> Vec<prism.Node> {
-    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o30_: Vec<prism.Node> = []
-        for x29_ in a.arguments().iter() { o30_.push(x29_) }
-        o30_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    if call.block() is .Some(b) && b.as_block_argument_node().is_some() { args.push(b) }
-    args
+priv fn Check.add(mut check: Check, move offense: rn.offense.Offense) {
+    if check.seen.insert((offense.begin, offense.end)) { check.offenses.push(move offense) }
 }
-
-/// Whether a newline at `i` inside `content` (`begin..end`) of an
-/// interpolating literal is a line continuation (an odd number of
-/// backslashes before it).
-pub fn continued(src: [u8], begin: u64, i: u64) -> bool {
-    let j = i
-    if j > begin && src[j - 1] == '\r' { j -= 1 }
-    ({
-        let o32_: u64 = 0
-        let v35_ = src[begin..j]
-        for i34_ in 0..v35_.len() {
-            let q33_ = v35_[v35_.len() - 1 - i34_]
-            let b = q33_
-            if !(b == '\\') { break }
-            o32_ += 1
-        }
-        o32_
-    }) % 2 == 1
-}
-
-/// Whether some line break in `begin..end` starts a new Parser `str` part
-/// (one not followed by the end of the content, nor a line continuation in
-/// an interpolating literal).
-pub fn splits_lines(src: [u8], begin: u64, end: u64, interpolating: bool) -> bool {
-    ({
-        let o37_ = false
-        for x36_ in begin..end {
-            let i = x36_
-            if (src[i] == '\n' && i + 1 < end && !(interpolating && continued(src, begin, i))) {
-                o37_ = true
-                break
-            }
-        }
-        o37_
-    })
-}
-
-/// Whether Parser makes a `dstr` of a Prism `StringNode`: a quoted string
-/// or heredoc whose content spans lines.
-pub fn parser_dstr(src: [u8], s: prism.StringNode) -> bool {
-    let .Some(opening) = (match s.opening_loc() { .Some(o) => Option.Some(o.as_slice()), .None => Option<[u8]>.None }) else { return false }
-    if opening == b"?" { return false }
-    let interpolating = if opening.starts_with(b"<<") { !rs.seq.contains(opening, '\'') } else { !(opening == b"'" || opening.starts_with(b"%q")) }
-    let content = s.content_loc()
-    splits_lines(src, content.start(), content.end(), interpolating)
-}
-
-/// Whether Parser makes a `dsym` of a Prism `SymbolNode`: an empty quoted
-/// symbol (`:""`, `%s()`) or one whose content spans lines.
-pub fn parser_dsym(src: [u8], s: prism.SymbolNode) -> bool {
-    let .Some(opening) = (match s.opening_loc() { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None }) else { return false }
-    if !(opening.starts_with(b":\"") || opening.starts_with(b":'") || opening.starts_with(b"%s")) { return false }
-    let content = s.content_loc()
-    let (begin, end) = (content.start(), content.end())
-    begin == end || splits_lines(src, begin, end, opening.starts_with(b":\""))
-}
-
-pub fn transcoded_value_slice(self__cx: WalkerCx, self_: Walker, l: prism.Location) -> [u8] { self__cx.src[l.start()..l.end()] }

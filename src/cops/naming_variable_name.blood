@@ -4,627 +4,276 @@ pub const COP_NAME: str = "Naming/VariableName"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingVariableName), notes: "0 diffs (2026-12-05): spec corpus, default/* and src/* copdiff, repo difftest, spec-suite difftest; option stress (snake_case/camelCase, Allowed/Forbidden Identifiers/Patterns, Ruby 2.7/3.4); edge cases (pattern captures, numbered/it params, for, op-assign, masgn, block-locals, kwargs, forwarding, CRLF, non-ASCII). Non-ASCII \"constants\" (`Ω = 1`) are lvasgn/lvar under parser_whitequark, with Parser scopes and named captures. No autocorrect upstream." }
 
-@derive(Copy)
-pub struct VariableName {
-
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.NamingVariableName(Box.new(Configured {
+        style: rn.cops.mixins.configurable_naming.NamingStyle.from_config(options)?,
+        allowed_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers.from_config(options, "AllowedIdentifiers")?,
+        allowed_patterns: rn.cops.util.allowed_patterns(options)?,
+        forbidden_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers.from_config(options, "ForbiddenIdentifiers")?,
+        forbidden_patterns: rn.cops.mixins.forbidden_pattern.forbidden_patterns(options)?,
+        it_block: config.it_block(),
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
 }
 
-pub struct Cfg {
+pub struct Configured {
     style: rn.cops.mixins.configurable_naming.NamingStyle
     allowed_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers
     allowed_patterns: Vec<rn.config.value.Regexp>
     forbidden_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers
-    forbidden_patterns: rn.cops.mixins.forbidden_pattern.ForbiddenPatterns
-    ruby34: bool
-    /// `ParserEngine: parser_whitequark` (non-ASCII "constants" are locals).
+    forbidden_patterns: Vec<rn.config.value.Regexp>
+    /// Whether `it` is a local variable (`Config#it_block`).
+    it_block: bool
+    /// The Parser gem's lexer only takes ASCII capitals for constants, so
+    /// `Ω = 1` assigns a local variable.
     whitequark: bool
 }
 
-pub fn VariableName.name(self_: VariableName) -> str from {} { COP_NAME }
+/// The local variables and parameters checked besides assignments.
+priv const NAMED_KINDS: [prism.Kind; 9] = [
+    .LocalVariableReadNode, .ItLocalVariableReadNode, .RequiredParameterNode, .OptionalParameterNode,
+    .RestParameterNode, .RequiredKeywordParameterNode, .OptionalKeywordParameterNode, .KeywordRestParameterNode,
+    .BlockParameterNode,
+]
 
-pub fn VariableName.configure(self_: VariableName, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
-    .Ok(rn.cops.ConfiguredCop.NamingVariableNameCfg(Box.new(Cfg { style: (match rn.cops.mixins.configurable_naming.NamingStyle.from_config(cop_config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) }), allowed_identifiers: (match rn.cops.mixins.allowed_identifiers.Identifiers.from_config(cop_config, "AllowedIdentifiers") { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) }), allowed_patterns: (match rn.cops.util.allowed_patterns(cop_config) { .Ok(t2_) => t2_, .Err(e_) => return .Err(e_) }), forbidden_identifiers: (match rn.cops.mixins.allowed_identifiers.Identifiers.from_config(cop_config, "ForbiddenIdentifiers") { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) }), forbidden_patterns: (match rn.cops.mixins.forbidden_pattern.ForbiddenPatterns.from_config(cop_config) { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) }), ruby34: config.it_block(), whitequark: config.parser_engine() == "parser_whitequark" })))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
-    let (w, w_cx) = (Walker { offenses: [], seen: Set.new(), scopes: [(Scope.default())], stack: [0], reads: [], heredocs: [] }, WalkerCx { cfg: self_ })
-    w.visit(w_cx, file.parse.node())
-    for (scope_, name, begin, end) in move std.mem.take(mut w.reads) {
-        if w.declared(w_cx, scope_, name, begin) { w.check(w_cx, name, begin, end) }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any(rn.cops.util.assignment.KINDS) {
+        if cop.check_assignment(nodes, id) is .Some(offense) { offenses.push(move offense) }
     }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-    /// Ranges already reported (`Base#add_offense` drops repeats).
-    seen: Set<(u64, u64)>
-    /// Parser static environments, for non-ASCII names under whitequark.
-    scopes: Vec<Scope>
-    /// The scope being walked, innermost last.
-    stack: Vec<u64>
-    /// Non-ASCII constant reads: `(scope, name, begin, end)`, resolved once
-    /// every declaration is known.
-    reads: Vec<(u64, Vec<u8>, u64, u64)>
-    /// Heredocs: `(opener start, body start, body end)`.
-    heredocs: Vec<(u64, u64, u64)>
-}
-
-/// A Parser static environment (only the non-ASCII names it declares).
-@derive(Default)
-pub struct Scope {
-    /// The enclosing scope a block sees (`None` for a `def`/`class` body).
-    parent: Option<u64>
-    /// Declared names, with the source offset of each declaration.
-    decls: Vec<(Vec<u8>, u64)>
-}
-
-/// Whether Parser lexes the Prism constant `name` as an identifier.
-pub fn non_ascii(name: [u8]) -> bool {
-    (match rs.seq.first(name) { .Some(b) => !rs.byte.is_ascii(b), .None => false })
-}
-
-/// `Regexp.new(source, x ? EXTENDED : nil).names`, as Parser's
-/// `static_regexp` computes them (Oniguruma with Ruby syntax, so `x`-mode
-/// comments, `(?#...)`, escapes and inline `(?x)` are honoured). A source
-/// that does not compile here, or is not UTF-8, declares nothing.
-pub fn regexp_names(src: [u8], extended: bool) -> Vec<Vec<u8>> needs { rx.Cache } {
-    let .Some(src) = rs.bytes.utf8(src) else { return [] }
-    let .Ok(re) = rx.compile(src, if extended { 2 } else { 0 }) else { return [] }
-    let names: Vec<Vec<u8>> = []
-    // `Regexp#names`: in order of first definition. Every `(?<name>` or
-    // `(?'name'` in the source that the compiled regexp really defines
-    // (not one that is escaped, commented out or in a class).
-    let s: [u8] = src
-    let i: u64 = 0
-    while i + 3 < s.len() {
-        if s[i] == '(' && s[i + 1] == '?' && (s[i + 2] == '<' || s[i + 2] == '\'') {
-            let close: u8 = if s[i + 2] == '<' { '>' } else { '\'' }
-            let from_ = i + 3
-            let to = from_
-            while to < s.len() && s[to] != close { to += 1 }
-            if to < s.len() && to > from_ && s[from_] != '=' && s[from_] != '!' {
-                let name = s[from_..to]
-                if rx.Cache.name(re.handle, name) > 0 && !names.any({ n => n[..] == name }) { names.push(name.to_vec()) }
-            }
+    for id in nodes.ids_of_any(NAMED_KINDS) {
+        if cop.named(nodes.node(id)) is .Some((name, location)) && cop.check_name(name, location) is .Some(offense) {
+            offenses.push(move offense)
         }
-        i += 1
     }
-    names
-}
-
-/// Walks `f` in a new scope (`soft`: a block's, seeing the current one).
-pub fn Walker.scoped(mut self_: Walker, self__cx: WalkerCx, soft: bool, f: (mut Walker, WalkerCx) -> ()) {
-    let parent = (if soft { Option.Some(rs.opt.unwrap(rs.seq.last(self_.stack))) } else { Option<u64>.None })
-    self_.scopes.push(Scope { parent, decls: [] })
-    self_.stack.push(self_.scopes.len() - 1)
-    f(mut self_, self__cx)
-    let _ = self_.stack.try_pop()
-}
-
-pub fn Walker.declare(mut self_: Walker, self__cx: WalkerCx, name: [u8], at: u64) {
-    let scope_ = rs.opt.unwrap(rs.seq.last(self_.stack))
-    self_.scopes[scope_].decls.push((name.to_vec(), at))
-}
-
-/// Whether `name` is declared before `at` in `scope` or a scope it sees.
-pub fn Walker.declared(self_: Walker, self__cx: WalkerCx, scope_: u64, name: [u8], at: u64) -> bool {
-    let cur = Option.Some(scope_)
-    while cur is .Some(s) {
-        let s = self_.scopes[s]
-        if s.decls.any({ p7_ =>
-            let (n, off) = p7_
-            n == name && self_.lex_key(self__cx, off) < self_.lex_key(self__cx, at)
-        }) { return true }
-        cur = s.parent
+    if cop.whitequark {
+        for (name, location) in non_ascii_locals(nodes) {
+            if cop.check_name(name, location) is .Some(offense) { offenses.push(move offense) }
+        }
     }
-    false
+    move offenses
 }
 
-/// Where Parser's lexer reaches offset `p`, as a key ordered like its
-/// tokens: a heredoc body is lexed when its opener is, before the rest
-/// of the opener's line, so a body position sorts right after the
-/// opener's own key.
-pub fn Walker.lex_key(self_: Walker, self__cx: WalkerCx, p: u64) -> Vec<u64> {
-    let body = rs.seq.min_by_key(({
-        let o10_: Vec<(u64, u64, u64)> = []
-        for q12_ in self_.heredocs {
-            let (_, b, e) = q12_
-            if !(b <= p && p < e) { continue }
-            let x11_ = q12_
-            o10_.push(x11_)
-        }
-        o10_
-    }), { p13_ =>
-        let (_, b, e) = p13_
-        e - b
-    })
-    match body {
-        .Some((opener, _, _)) => {
-            let key = self_.lex_key(self__cx, opener)
-            key.push(p)
-            key
-        }
-        .None => [p]
-    }
+/// `on_lvasgn`, `on_ivasgn` and `on_cvasgn`, and `on_gvasgn`, which only
+/// looks for forbidden names.
+priv fn Configured.check_assignment(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    let variable = rn.cops.util.assignment.variable_assignment(nodes.node(id))?
+    if variable.scope == .Global { return cop.check_forbidden(variable.name, variable.location) }
+    if nodes.kind(id) == .LocalVariableTargetNode && rn.cops.util.assignment.is_pattern_variable(nodes, id) { return .None }
+    cop.check_name(variable.name, variable.location)
 }
 
-/// Records a heredoc whose body starts at `body` (`None`: empty).
-pub fn Walker.heredoc(mut self_: Walker, self__cx: WalkerCx, opening: prism.Location, body: Option<u64>, closing: Option<prism.Location>) {
-    if !self__cx.cfg.whitequark || !opening.as_slice().starts_with(b"<<") { return }
-    if closing is .Some(c) {
-        let end = c.end()
-        let start = (body ?? c.start())
-        self_.heredocs.push((opening.start(), start, end))
-    }
-}
-
-/// A Prism constant assignment that Parser reads as an `lvasgn`.
-pub fn Walker.constant_asgn(mut self_: Walker, self__cx: WalkerCx, name: [u8], loc: prism.Location) needs { rx.Cache } {
-    if self__cx.cfg.whitequark && non_ascii(name) {
-        self_.declare(self__cx, name, loc.start())
-        self_.check_loc(self__cx, name, loc)
-    }
-}
-
-pub fn Walker.forbidden(self_: Walker, self__cx: WalkerCx, name: str) -> bool needs { rx.Cache } {
-    self__cx.cfg.forbidden_identifiers.include(name) || self__cx.cfg.forbidden_patterns.matches(name)
-}
-
-pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, move message: str, begin: u64, end: u64) {
-    if !self_.seen.insert((begin, end)) { return }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.None))
-}
-
-pub fn Walker.forbidden_offense(mut self_: Walker, self__cx: WalkerCx, name: str, begin: u64, end: u64) {
-    self_.add(self__cx, "`${name}` is forbidden, use another name instead.", begin, end)
-}
-
-/// `on_lvasgn` and its aliases, for the name at `begin..end`.
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, name: [u8], begin: u64, end: u64) needs { rx.Cache } {
-    let name = std.text.from_utf8_lossy(name)
-    if self__cx.cfg.allowed_identifiers.include(name) { return }
-    if self_.forbidden(self__cx, name) { self_.forbidden_offense(self__cx, name, begin, end) } else if !self__cx.cfg.style.matches(name) && !self__cx.cfg.allowed_patterns.any({ re => re.is_match(name) }) {
-        let msg = "Use ${self__cx.cfg.style.name()} for variable names."
-        self_.add(self__cx, move msg, begin, end)
-    }
-}
-
-pub fn Walker.check_loc(mut self_: Walker, self__cx: WalkerCx, name: [u8], loc: prism.Location) needs { rx.Cache } { self_.check(self__cx, name, loc.start(), loc.end()) }
-
-/// A keyword parameter's (or shorthand hash value's) name without the
-/// colon Prism includes.
-pub fn Walker.check_label(mut self_: Walker, self__cx: WalkerCx, name: [u8], loc: prism.Location) needs { rx.Cache } {
-    let end = loc.end()
-    if loc.as_slice().ends_with(b":") { end -= 1 }
-    self_.check(self__cx, name, loc.start(), end)
-}
-
-/// `on_gvasgn`.
-pub fn Walker.check_global(mut self_: Walker, self__cx: WalkerCx, name: [u8], loc: prism.Location) needs { rx.Cache } {
-    let name = std.text.from_utf8_lossy(name)
-    if self_.forbidden(self__cx, name) {
-        self_.forbidden_offense(self__cx, name, loc.start(), loc.end())
-    }
-}
-
-/// Walks a pattern: the variables it binds are Parser `match_var`s, not
-/// checked; anything that is not pattern structure is ordinary code.
-pub fn Walker.visit_pattern(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rx.Cache } {
-    match node {
-        k16_ if k16_.kind() == prism.Kind.LocalVariableTargetNode => {}
-        k17_ if (k17_.kind() == prism.Kind.IfNode || k17_.kind() == prism.Kind.UnlessNode) => {
-            // `in pattern if guard`: the guard is code, the pattern sits
-            // in the statements.
-            let (predicate, statements) = match node {
-                k18_ if k18_.kind() == prism.Kind.IfNode => {
-                    let n = rs.opt.unwrap(node.as_if_node())
-                    (n.predicate(), n.statements())
-                }
-                _ => {
-                    let n = rs.opt.unwrap(node.as_unless_node())
-                    (n.predicate(), n.statements())
-                }
-            }
-            self_.visit(self__cx, predicate)
-            if statements is .Some(s) {
-                for n in s.body().iter() { self_.visit_pattern(self__cx, n) }
-            }
-        }
-        k19_ if k19_.kind() == prism.Kind.StatementsNode => {
-            for n in rs.opt.unwrap(node.as_statements_node()).body().iter() { self_.visit_pattern(self__cx, n) }
-        }
-        k20_ if k20_.kind() == prism.Kind.ParenthesesNode => {
-            if rs.opt.unwrap(node.as_parentheses_node()).body() is .Some(b) { self_.visit_pattern(self__cx, b) }
-        }
-        k21_ if k21_.kind() == prism.Kind.ArrayPatternNode => {
-            let n = rs.opt.unwrap(node.as_array_pattern_node())
-            if n.constant() is .Some(c) { self_.visit(self__cx, c) }
-            for e in n.requireds().iter() { self_.visit_pattern(self__cx, e) }
-            if n.rest() is .Some(r) { self_.visit_pattern(self__cx, r) }
-            for e in n.posts().iter() { self_.visit_pattern(self__cx, e) }
-        }
-        k22_ if k22_.kind() == prism.Kind.FindPatternNode => {
-            let n = rs.opt.unwrap(node.as_find_pattern_node())
-            if n.constant() is .Some(c) { self_.visit(self__cx, c) }
-            self_.visit_pattern(self__cx, n.left().as_node())
-            for e in n.requireds().iter() { self_.visit_pattern(self__cx, e) }
-            self_.visit_pattern(self__cx, n.right().as_node())
-        }
-        k23_ if k23_.kind() == prism.Kind.HashPatternNode => {
-            let n = rs.opt.unwrap(node.as_hash_pattern_node())
-            if n.constant() is .Some(c) { self_.visit(self__cx, c) }
-            for e in n.elements().iter() { self_.visit_pattern(self__cx, e) }
-            if n.rest() is .Some(r) { self_.visit_pattern(self__cx, r) }
-        }
-        k24_ if k24_.kind() == prism.Kind.AssocNode => {
-            let n = rs.opt.unwrap(node.as_assoc_node())
-            self_.visit(self__cx, n.key())
-            self_.visit_pattern(self__cx, n.value())
-        }
-        k25_ if k25_.kind() == prism.Kind.ImplicitNode => {
-            self_.visit_pattern(self__cx, rs.opt.unwrap(node.as_implicit_node()).value())
-        }
-        k26_ if k26_.kind() == prism.Kind.AssocSplatNode => {
-            if rs.opt.unwrap(node.as_assoc_splat_node()).value() is .Some(v) { self_.visit_pattern(self__cx, v) }
-        }
-        k27_ if k27_.kind() == prism.Kind.SplatNode => {
-            if rs.opt.unwrap(node.as_splat_node()).expression() is .Some(v) { self_.visit_pattern(self__cx, v) }
-        }
-        k28_ if k28_.kind() == prism.Kind.CapturePatternNode => {
-            let n = rs.opt.unwrap(node.as_capture_pattern_node())
-            self_.visit_pattern(self__cx, n.value())
-        }
-        k29_ if k29_.kind() == prism.Kind.AlternationPatternNode => {
-            let n = rs.opt.unwrap(node.as_alternation_pattern_node())
-            self_.visit_pattern(self__cx, n.left())
-            self_.visit_pattern(self__cx, n.right())
-        }
-        _ => self_.visit(self__cx, node)
-    }
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rx.Cache } {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn Walker.visit_direct(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rx.Cache } {
+/// The name of a parameter or a local variable read, and where it is.
+priv fn Configured.named(cop: Configured, node: prism.Node) -> Option<([u8], prism.Location)> {
     match node.kind() {
-        .LocalVariableWriteNode => self_.visit_local_variable_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_write_node()))
-        .LocalVariableOperatorWriteNode => self_.visit_local_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_operator_write_node()))
-        .LocalVariableOrWriteNode => self_.visit_local_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_or_write_node()))
-        .LocalVariableAndWriteNode => self_.visit_local_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_and_write_node()))
-        .LocalVariableTargetNode => self_.visit_local_variable_target_node(self__cx, rs.opt.unwrap(node.as_local_variable_target_node()))
-        .InstanceVariableWriteNode => self_.visit_instance_variable_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_write_node()))
-        .InstanceVariableOperatorWriteNode => self_.visit_instance_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_operator_write_node()))
-        .InstanceVariableOrWriteNode => self_.visit_instance_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_or_write_node()))
-        .InstanceVariableAndWriteNode => self_.visit_instance_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_and_write_node()))
-        .InstanceVariableTargetNode => self_.visit_instance_variable_target_node(self__cx, rs.opt.unwrap(node.as_instance_variable_target_node()))
-        .ClassVariableWriteNode => self_.visit_class_variable_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_write_node()))
-        .ClassVariableOperatorWriteNode => self_.visit_class_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_operator_write_node()))
-        .ClassVariableOrWriteNode => self_.visit_class_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_or_write_node()))
-        .ClassVariableAndWriteNode => self_.visit_class_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_and_write_node()))
-        .ClassVariableTargetNode => self_.visit_class_variable_target_node(self__cx, rs.opt.unwrap(node.as_class_variable_target_node()))
-        .GlobalVariableWriteNode => self_.visit_global_variable_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_write_node()))
-        .GlobalVariableOperatorWriteNode => self_.visit_global_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_operator_write_node()))
-        .GlobalVariableOrWriteNode => self_.visit_global_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_or_write_node()))
-        .GlobalVariableAndWriteNode => self_.visit_global_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_and_write_node()))
-        .GlobalVariableTargetNode => self_.visit_global_variable_target_node(self__cx, rs.opt.unwrap(node.as_global_variable_target_node()))
-        .LocalVariableReadNode => self_.visit_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_local_variable_read_node()))
-        .ItLocalVariableReadNode => self_.visit_it_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_it_local_variable_read_node()))
-        .RequiredParameterNode => self_.visit_required_parameter_node(self__cx, rs.opt.unwrap(node.as_required_parameter_node()))
-        .OptionalParameterNode => self_.visit_optional_parameter_node(self__cx, rs.opt.unwrap(node.as_optional_parameter_node()))
-        .RestParameterNode => self_.visit_rest_parameter_node(self__cx, rs.opt.unwrap(node.as_rest_parameter_node()))
-        .RequiredKeywordParameterNode => self_.visit_required_keyword_parameter_node(self__cx, rs.opt.unwrap(node.as_required_keyword_parameter_node()))
-        .OptionalKeywordParameterNode => self_.visit_optional_keyword_parameter_node(self__cx, rs.opt.unwrap(node.as_optional_keyword_parameter_node()))
-        .KeywordRestParameterNode => self_.visit_keyword_rest_parameter_node(self__cx, rs.opt.unwrap(node.as_keyword_rest_parameter_node()))
-        .BlockParameterNode => self_.visit_block_parameter_node(self__cx, rs.opt.unwrap(node.as_block_parameter_node()))
-        .InNode => self_.visit_in_node(self__cx, rs.opt.unwrap(node.as_in_node()))
-        .MatchPredicateNode => self_.visit_match_predicate_node(self__cx, rs.opt.unwrap(node.as_match_predicate_node()))
-        .MatchRequiredNode => self_.visit_match_required_node(self__cx, rs.opt.unwrap(node.as_match_required_node()))
-        .MatchWriteNode => self_.visit_match_write_node(self__cx, rs.opt.unwrap(node.as_match_write_node()))
-        .ConstantWriteNode => self_.visit_constant_write_node(self__cx, rs.opt.unwrap(node.as_constant_write_node()))
-        .ConstantOperatorWriteNode => self_.visit_constant_operator_write_node(self__cx, rs.opt.unwrap(node.as_constant_operator_write_node()))
-        .ConstantOrWriteNode => self_.visit_constant_or_write_node(self__cx, rs.opt.unwrap(node.as_constant_or_write_node()))
-        .ConstantAndWriteNode => self_.visit_constant_and_write_node(self__cx, rs.opt.unwrap(node.as_constant_and_write_node()))
-        .ConstantTargetNode => self_.visit_constant_target_node(self__cx, rs.opt.unwrap(node.as_constant_target_node()))
-        .ConstantReadNode => self_.visit_constant_read_node(self__cx, rs.opt.unwrap(node.as_constant_read_node()))
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .StringNode => self_.visit_string_node(self__cx, rs.opt.unwrap(node.as_string_node()))
-        .XStringNode => self_.visit_x_string_node(self__cx, rs.opt.unwrap(node.as_x_string_node()))
-        .InterpolatedStringNode => self_.visit_interpolated_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_string_node()))
-        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_x_string_node()))
-        .DefNode => self_.visit_def_node(self__cx, rs.opt.unwrap(node.as_def_node()))
-        .ClassNode => self_.visit_class_node(self__cx, rs.opt.unwrap(node.as_class_node()))
-        .ModuleNode => self_.visit_module_node(self__cx, rs.opt.unwrap(node.as_module_node()))
-        .SingletonClassNode => self_.visit_singleton_class_node(self__cx, rs.opt.unwrap(node.as_singleton_class_node()))
-        .BlockNode => self_.visit_block_node(self__cx, rs.opt.unwrap(node.as_block_node()))
-        .LambdaNode => self_.visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
-        _ => self_.visit_below(self__cx, node)
+        .LocalVariableReadNode => .Some((node.as_local_variable_read_node()?.name().as_slice(), without_colon(node.location())))
+        .ItLocalVariableReadNode => if cop.it_block { .Some((b"it", node.location())) } else { .None }
+        .RequiredParameterNode => .Some((node.as_required_parameter_node()?.name().as_slice(), node.location()))
+        .OptionalParameterNode => {
+            let parameter = node.as_optional_parameter_node()?
+            .Some((parameter.name().as_slice(), parameter.name_loc()))
+        }
+        .RequiredKeywordParameterNode => {
+            let parameter = node.as_required_keyword_parameter_node()?
+            .Some((parameter.name().as_slice(), without_colon(parameter.name_loc())))
+        }
+        .OptionalKeywordParameterNode => {
+            let parameter = node.as_optional_keyword_parameter_node()?
+            .Some((parameter.name().as_slice(), without_colon(parameter.name_loc())))
+        }
+        .RestParameterNode => {
+            let parameter = node.as_rest_parameter_node()?
+            .Some((parameter.name()?.as_slice(), parameter.name_loc()?))
+        }
+        .KeywordRestParameterNode => {
+            let parameter = node.as_keyword_rest_parameter_node()?
+            .Some((parameter.name()?.as_slice(), parameter.name_loc()?))
+        }
+        .BlockParameterNode => {
+            let parameter = node.as_block_parameter_node()?
+            .Some((parameter.name()?.as_slice(), parameter.name_loc()?))
+        }
+        _ => .None
     }
 }
 
-pub fn Walker.visit_below(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rx.Cache } {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
+/// Prism includes the colon of a keyword parameter (`a:`) and of a shorthand
+/// hash value (`{ a: }`).
+priv fn without_colon(move location: prism.Location) -> prism.Location {
+    if location.as_slice().ends_with(b":") { location.chop() } else { location }
+}
+
+/// `on_lvasgn`.
+priv fn Configured.check_name(cop: Configured, name: [u8], location: prism.Location) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    if cop.allowed_identifiers.include(name) { return .None }
+    if cop.check_forbidden(name, location) is .Some(offense) { return .Some(move offense) }
+    let text = std.text.from_utf8_lossy(name)
+    if cop.style.matches(text) || cop.allowed_patterns.any({ pattern => pattern.is_match(text) }) { return .None }
+    .Some(rn.offense.Offense.new(COP_NAME, "Use ${cop.style.name()} for variable names.", location.start(), location.end()))
+}
+
+/// `forbidden_name?`.
+priv fn Configured.check_forbidden(cop: Configured, name: [u8], location: prism.Location) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    let text = std.text.from_utf8_lossy(name)
+    if !cop.forbidden_identifiers.include(name) && !cop.forbidden_patterns.any({ pattern => pattern.is_match(text) }) { return .None }
+    .Some(rn.offense.Offense.new(COP_NAME, "`${text}` is forbidden, use another name instead.", location.start(), location.end()))
+}
+
+/// A non-ASCII name that the Parser gem declares as a local variable.
+struct Declaration {
+    name: Vec<u8>
+    /// The node whose static environment holds it (see [scope_of]).
+    scope: u32
+    at: u64
+}
+
+/// The Prism constants that are local variables to the Parser gem: every
+/// assignment, and the reads that see a declaration of their name.
+priv fn non_ascii_locals(nodes: rn.cops.nodes.NodeIndex) -> Vec<([u8], prism.Location)> needs { rx.Cache } {
+    let locals: Vec<([u8], prism.Location)> = []
+    let declarations: Vec<Declaration> = []
+    for id in nodes.ids_of_any([
+        .ConstantWriteNode, .ConstantOperatorWriteNode, .ConstantOrWriteNode, .ConstantAndWriteNode, .ConstantTargetNode,
+    ]) {
+        if constant_assignment(nodes.node(id)) is .Some((name, location)) && is_non_ascii(name) {
+            declarations.push(Declaration { name: name.to_vec(), scope: scope_of(nodes, id), at: location.start() })
+            locals.push((name, location))
+        }
+    }
+    let reads: Vec<(u32, prism.ConstantReadNode)> = []
+    for (id, node) in nodes.of(.ConstantReadNode) {
+        if node.as_constant_read_node() is .Some(constant) && is_non_ascii(constant.name().as_slice()) { reads.push((id, constant)) }
+    }
+    if reads.is_empty() { return move locals }
+
+    for (id, call) in nodes.calls() {
+        for name in move capture_names(call) {
+            if is_non_ascii(name) { declarations.push(Declaration { name, scope: scope_of(nodes, id), at: call.location().end() }) }
+        }
+    }
+    if declarations.is_empty() { return move locals }
+
+    let heredocs: Vec<rn.cops.util.heredoc.Heredoc> = []
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        if rn.cops.util.heredoc.heredoc(nodes.node(id)) is .Some(heredoc) { heredocs.push(heredoc) }
+    }
+    for (id, constant) in reads {
+        let (name, location) = (constant.name().as_slice(), constant.location())
+        let read_at = lexing_order(heredocs, location.start())
+        if declarations.any({ declaration =>
+            declaration.name == name && sees(nodes, id, declaration.scope) && lexing_order(heredocs, declaration.at) < read_at
+        }) { locals.push((name, location)) }
+    }
+    move locals
+}
+
+priv fn constant_assignment(node: prism.Node) -> Option<([u8], prism.Location)> {
+    match node.kind() {
+        .ConstantWriteNode => {
+            let constant = node.as_constant_write_node()?
+            .Some((constant.name().as_slice(), constant.name_loc()))
+        }
+        .ConstantOperatorWriteNode => {
+            let constant = node.as_constant_operator_write_node()?
+            .Some((constant.name().as_slice(), constant.name_loc()))
+        }
+        .ConstantOrWriteNode => {
+            let constant = node.as_constant_or_write_node()?
+            .Some((constant.name().as_slice(), constant.name_loc()))
+        }
+        .ConstantAndWriteNode => {
+            let constant = node.as_constant_and_write_node()?
+            .Some((constant.name().as_slice(), constant.name_loc()))
+        }
+        _ => .Some((node.as_constant_target_node()?.name().as_slice(), node.location()))
     }
 }
 
-// lvasgn
-pub fn Walker.visit_local_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
+/// Whether the Parser gem lexes the constant `name` as an identifier.
+priv fn is_non_ascii(name: [u8]) -> bool { !name.is_empty() && name[0] >= 0x80 }
 
-pub fn Walker.visit_local_variable_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableOperatorWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_local_variable_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableOrWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_local_variable_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableAndWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_local_variable_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableTargetNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.location())
-}
-
-// ivasgn
-pub fn Walker.visit_instance_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_instance_variable_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableOperatorWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_instance_variable_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableOrWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_instance_variable_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableAndWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_instance_variable_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableTargetNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.location())
-}
-
-// cvasgn
-pub fn Walker.visit_class_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassVariableWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_class_variable_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassVariableOperatorWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_class_variable_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassVariableOrWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_class_variable_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassVariableAndWriteNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_class_variable_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassVariableTargetNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.location())
-}
-
-// gvasgn
-pub fn Walker.visit_global_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.GlobalVariableWriteNode) needs { rx.Cache } {
-    self_.check_global(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_global_variable_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.GlobalVariableOperatorWriteNode) needs { rx.Cache } {
-    self_.check_global(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_global_variable_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.GlobalVariableOrWriteNode) needs { rx.Cache } {
-    self_.check_global(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_global_variable_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.GlobalVariableAndWriteNode) needs { rx.Cache } {
-    self_.check_global(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_global_variable_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.GlobalVariableTargetNode) needs { rx.Cache } {
-    self_.check_global(self__cx, node.name().as_slice(), node.location())
-}
-
-// lvar
-pub fn Walker.visit_local_variable_read_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableReadNode) needs { rx.Cache } {
-    self_.check_label(self__cx, node.name().as_slice(), node.location())
-}
-
-pub fn Walker.visit_it_local_variable_read_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ItLocalVariableReadNode) needs { rx.Cache } {
-    if self__cx.cfg.ruby34 { self_.check_loc(self__cx, b"it", node.location()) }
-}
-
-// Arguments
-pub fn Walker.visit_required_parameter_node(mut self_: Walker, self__cx: WalkerCx, node: prism.RequiredParameterNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.location())
-}
-
-pub fn Walker.visit_optional_parameter_node(mut self_: Walker, self__cx: WalkerCx, node: prism.OptionalParameterNode) needs { rx.Cache } {
-    self_.check_loc(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_rest_parameter_node(mut self_: Walker, self__cx: WalkerCx, node: prism.RestParameterNode) needs { rx.Cache } {
-    if node.name() is .Some(name) && node.name_loc() is .Some(loc) { self_.check_loc(self__cx, name.as_slice(), loc) }
-}
-
-pub fn Walker.visit_required_keyword_parameter_node(mut self_: Walker, self__cx: WalkerCx, node: prism.RequiredKeywordParameterNode) needs { rx.Cache } {
-    self_.check_label(self__cx, node.name().as_slice(), node.name_loc())
-}
-
-pub fn Walker.visit_optional_keyword_parameter_node(mut self_: Walker, self__cx: WalkerCx, node: prism.OptionalKeywordParameterNode) needs { rx.Cache } {
-    self_.check_label(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_keyword_rest_parameter_node(mut self_: Walker, self__cx: WalkerCx, node: prism.KeywordRestParameterNode) needs { rx.Cache } {
-    if node.name() is .Some(name) && node.name_loc() is .Some(loc) { self_.check_loc(self__cx, name.as_slice(), loc) }
-}
-
-pub fn Walker.visit_block_parameter_node(mut self_: Walker, self__cx: WalkerCx, node: prism.BlockParameterNode) needs { rx.Cache } {
-    if node.name() is .Some(name) && node.name_loc() is .Some(loc) { self_.check_loc(self__cx, name.as_slice(), loc) }
-}
-
-// Patterns and named captures bind no Parser `lvasgn`.
-pub fn Walker.visit_in_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InNode) needs { rx.Cache } {
-    self_.visit_pattern(self__cx, node.pattern())
-    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
-}
-
-pub fn Walker.visit_match_predicate_node(mut self_: Walker, self__cx: WalkerCx, node: prism.MatchPredicateNode) needs { rx.Cache } {
-    self_.visit(self__cx, node.value())
-    self_.visit_pattern(self__cx, node.pattern())
-}
-
-pub fn Walker.visit_match_required_node(mut self_: Walker, self__cx: WalkerCx, node: prism.MatchRequiredNode) needs { rx.Cache } {
-    self_.visit(self__cx, node.value())
-    self_.visit_pattern(self__cx, node.pattern())
-}
-
-pub fn Walker.visit_match_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.MatchWriteNode) needs { rx.Cache } { self_.visit_call_node(self__cx, node.call()) }
-
-// Non-ASCII "constants" under the Parser gem.
-pub fn Walker.visit_constant_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ConstantWriteNode) needs { rx.Cache } {
-    self_.constant_asgn(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_constant_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ConstantOperatorWriteNode) needs { rx.Cache } {
-    self_.constant_asgn(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_constant_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ConstantOrWriteNode) needs { rx.Cache } {
-    self_.constant_asgn(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_constant_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ConstantAndWriteNode) needs { rx.Cache } {
-    self_.constant_asgn(self__cx, node.name().as_slice(), node.name_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_constant_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ConstantTargetNode) needs { rx.Cache } {
-    self_.constant_asgn(self__cx, node.name().as_slice(), node.location())
-}
-
-pub fn Walker.visit_constant_read_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ConstantReadNode) {
-    let name = node.name().as_slice()
-    if self__cx.cfg.whitequark && non_ascii(name) {
-        let loc = node.location()
-        let scope_ = rs.opt.unwrap(rs.seq.last(self_.stack))
-        let (begin, end) = (loc.start(), loc.end())
-        self_.reads.push((scope_, name.to_vec(), begin, end))
+/// The node whose Parser static environment holds what the node with this id
+/// declares: the nearest block, or `def`, `class` or `module` it is in the
+/// body of, or else the program.
+priv fn scope_of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u32 {
+    let child = id
+    while nodes.parent(child) is .Some(parent) {
+        let node = nodes.node(parent)
+        let opens = match node.kind() {
+            .BlockNode | .LambdaNode => true
+            .DefNode => !(node.as_def_node() is .Some(def) && def.receiver() is .Some(receiver) && receiver.index() == child)
+            .ClassNode => node.as_class_node() is .Some(class) && class.body() is .Some(body) && body.index() == child
+            .ModuleNode => node.as_module_node() is .Some(module) && module.body() is .Some(body) && body.index() == child
+            .SingletonClassNode => node.as_singleton_class_node() is .Some(class) && class.body() is .Some(body) && body.index() == child
+            _ => false
+        }
+        if opens { return parent }
+        child = parent
     }
+    nodes.root()
 }
 
-pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { rx.Cache } {
-    self_.visit_below(self__cx, node.as_node())
-    // `match_with_lvasgn` (Parser's `match_op`): only the infix
-    // `/re/ =~ x` (not `.=~`, `&.=~` or a parenthesised regexp) with a
-    // regexp literal without interpolation declares its group names.
-    if !self__cx.cfg.whitequark || node.name().as_slice() != b"=~" || node.call_operator_loc().is_some() { return }
-    if (match node.receiver() { .Some(r) => r.as_regular_expression_node(), .None => Option<prism.RegularExpressionNode>.None }) is .Some(re) {
-        // `n`/`e`/`s` re-encode the source (`String#encode`); not
-        // modelled, so nothing is declared.
-        if re.is_ascii_8bit() || re.is_euc_jp() || re.is_windows_31j() { return }
-        let at = node.location().end()
-        for name in move regexp_names(re.content_loc().as_slice(), re.is_extended()) { if non_ascii(name) { self_.declare(self__cx, name, at) } }
+/// Whether code at the node with this id sees the variables of `scope`: its
+/// own scope, or one around it with only blocks between.
+priv fn sees(nodes: rn.cops.nodes.NodeIndex, id: u32, scope: u32) -> bool {
+    let current = scope_of(nodes, id)
+    while current != scope {
+        if nodes.kind(current) is .BlockNode | .LambdaNode { current = scope_of(nodes, current) } else { return false }
     }
+    true
 }
 
-// Heredoc bodies (lexing order).
-pub fn Walker.visit_string_node(mut self_: Walker, self__cx: WalkerCx, node: prism.StringNode) {
-    if node.opening_loc() is .Some(o) {
-        let body = node.content_loc().start()
-        self_.heredoc(self__cx, o, Option.Some(body), node.closing_loc())
+/// When Parser's lexer reaches the offset, as a key ordered like its tokens:
+/// it reads a heredoc's body on reaching the opening, before the rest of
+/// that line, so an offset in a body sorts right after the opening.
+priv fn lexing_order(heredocs: [rn.cops.util.heredoc.Heredoc], at: u64) -> Vec<u64> {
+    let innermost: Option<rn.cops.util.heredoc.Heredoc> = .None
+    for heredoc in heredocs {
+        if at < heredoc.body || at >= heredoc.closing.end() { continue }
+        if innermost is .Some(found) && found.closing.end() - found.body <= heredoc.closing.end() - heredoc.body { continue }
+        innermost = .Some(heredoc)
     }
+    let .Some(heredoc) = innermost else { return [at] }
+    let order = lexing_order(heredocs, heredoc.opening.start())
+    order.push(at)
+    move order
 }
 
-pub fn Walker.visit_x_string_node(mut self_: Walker, self__cx: WalkerCx, node: prism.XStringNode) {
-    let body = node.content_loc().start()
-    self_.heredoc(self__cx, node.opening_loc(), Option.Some(body), Option.Some(node.closing_loc()))
+/// The variables `/(?<name>.)/ =~ x` declares (`match_with_lvasgn`): only
+/// the infix operator (not `.=~` or `&.=~`), and only a regexp literal
+/// without interpolation.
+priv fn capture_names(call: prism.CallNode) -> Vec<Vec<u8>> needs { rx.Cache } {
+    if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() { return [] }
+    let .Some(receiver) = call.receiver() else { return [] }
+    let .Some(regexp) = receiver.as_regular_expression_node() else { return [] }
+    // `n`, `e` and `s` re-encode the source (`String#encode`); that is not
+    // modelled, so nothing is declared.
+    if regexp.is_ascii_8bit() || regexp.is_euc_jp() || regexp.is_windows_31j() { return [] }
+    regexp_names(regexp.content_loc().as_slice(), regexp.is_extended())
 }
 
-pub fn Walker.visit_interpolated_string_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InterpolatedStringNode) needs { rx.Cache } {
-    if node.opening_loc() is .Some(o) {
-        let body = (match node.parts().first() { .Some(n) => Option.Some(n.location().start()), .None => Option<u64>.None })
-        self_.heredoc(self__cx, o, body, node.closing_loc())
+/// `Regexp#names`, as Parser's `static_regexp` computes them: every
+/// `(?<name>` or `(?'name'` in the source that the compiled regexp really
+/// defines (not one that is escaped, commented out or in a class). A source
+/// that does not compile here, or is not UTF-8, declares nothing.
+priv fn regexp_names(source: [u8], extended: bool) -> Vec<Vec<u8>> needs { rx.Cache } {
+    let .Ok(text) = (try std.bytes.to_str(source)) else { return [] }
+    let .Ok(regexp) = rx.compile(text, if extended { rn.config.value.Regexp.EXTENDED } else { 0 }) else { return [] }
+    let names: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + 3 < source.len() {
+        let opens = source[at] == '(' && source[at + 1] == '?' && (source[at + 2] == '<' || source[at + 2] == '\'')
+        if opens {
+            let begin = at + 3
+            let close = std.bytes.find_byte(source, begin, source.len(), if source[at + 2] == '<' { '>' } else { '\'' })
+            let name = source[begin..close]
+            let lookbehind = source[begin] == '=' || source[begin] == '!'
+            if close < source.len() && !name.is_empty() && !lookbehind && rx.Cache.name(regexp.handle, name) > 0 && !names.any({ seen => seen == name }) {
+                names.push(name.to_vec())
+            }
+        }
+        at += 1
     }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Walker.visit_interpolated_x_string_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InterpolatedXStringNode) needs { rx.Cache } {
-    let body = (match node.parts().first() { .Some(n) => Option.Some(n.location().start()), .None => Option<u64>.None })
-    self_.heredoc(self__cx, node.opening_loc(), body, Option.Some(node.closing_loc()))
-    self_.visit_below(self__cx, node.as_node())
-}
-
-// Parser static environments.
-pub fn Walker.visit_def_node(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) needs { rx.Cache } {
-    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
-    self_.scoped(self__cx, false, { w, w_cx => ({
-        if node.parameters() is .Some(p) { w.visit_direct(w_cx, p.as_node()) }
-        if node.body() is .Some(b) { w.visit(w_cx, b) }
-    }) })
-}
-
-pub fn Walker.visit_class_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassNode) needs { rx.Cache } {
-    self_.visit(self__cx, node.constant_path())
-    if node.superclass() is .Some(s) { self_.visit(self__cx, s) }
-    self_.scoped(self__cx, false, { w, w_cx => ({ if node.body() is .Some(b) { w.visit(w_cx, b) } }) })
-}
-
-pub fn Walker.visit_module_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ModuleNode) needs { rx.Cache } {
-    self_.visit(self__cx, node.constant_path())
-    self_.scoped(self__cx, false, { w, w_cx => ({ if node.body() is .Some(b) { w.visit(w_cx, b) } }) })
-}
-
-pub fn Walker.visit_singleton_class_node(mut self_: Walker, self__cx: WalkerCx, node: prism.SingletonClassNode) needs { rx.Cache } {
-    self_.visit(self__cx, node.expression())
-    self_.scoped(self__cx, false, { w, w_cx => ({ if node.body() is .Some(b) { w.visit(w_cx, b) } }) })
-}
-
-pub fn Walker.visit_block_node(mut self_: Walker, self__cx: WalkerCx, node: prism.BlockNode) needs { rx.Cache } {
-    self_.scoped(self__cx, true, { w, w_cx => w.visit_below(w_cx, node.as_node()) })
-}
-
-pub fn Walker.visit_lambda_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LambdaNode) needs { rx.Cache } {
-    self_.scoped(self__cx, true, { w, w_cx => w.visit_below(w_cx, node.as_node()) })
+    move names
 }

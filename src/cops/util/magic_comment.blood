@@ -1,15 +1,10 @@
-/// `RuboCop::MagicComment` (rubocop 1.92.3, `lib/rubocop/magic_comment.rb`):
-/// parses one comment line as an Emacs (`# -*- k: v; ... -*-`), Vim
-/// (`# vim: k=v, ...`) or simple (`# k: v`) magic comment, with upstream's
-/// own regexps run on Onigmo, so `\s`, `[[:alnum:]]` and `/i` case folding
-/// behave as in Ruby.
-///
-/// `parse` takes the line as `processed_source.lines` has it (UTF-8, no line
-/// break). Values are what upstream's readers return: editor-comment values
-/// are downcased (`String#downcase`), simple-comment values are as written.
+/// `RuboCop::MagicComment` (`lib/rubocop/magic_comment.rb`): one comment
+/// line as an Emacs (`# -*- k: v; ... -*-`), Vim (`# vim: k=v, ...`) or simple
+/// (`# k: v`) magic comment. It runs RuboCop's own regexps on Onigmo, so `\s`,
+/// `[[:alnum:]]` and `/i` case folding behave as in Ruby.
 namespace rn.cops.util.magic_comment
 
-/// `MagicComment::KEYWORDS` (regexp sources), in upstream's order.
+/// `MagicComment::KEYWORDS` (regexp sources), in RuboCop's order.
 pub const KEYWORDS: [str; 6] = [
     "(?:en)?coding",
     "frozen[_-]string[_-]literal",
@@ -19,101 +14,157 @@ pub const KEYWORDS: [str; 6] = [
     "typed",
 ]
 
-/// Which of upstream's `MagicComment` subclasses `parse` picked.
+// Every pattern has `token` as its only capture group: RuboCop's unnamed
+// groups do not capture next to a named one, so they are written `(?:...)`.
+priv const EMACS_REGEXP: str = r"-\*-(?<token>.+)-\*-"
+priv const VIM_REGEXP: str = r"#\s*vim:\s*(?<token>.+)"
+
+/// The patterns that read one setting in each format, `""` in a format that
+/// cannot hold it. The editor patterns are
+/// `/\A#{keyword}\s*#{OPERATOR}\s*#{TOKEN}\z/`, the simple ones
+/// `/\A\s*#\s*#{keyword}:\s*#{TOKEN}\s*\z/io`.
+priv struct Setting {
+    emacs: str
+    vim: str
+    simple: str
+}
+
+priv const ENCODING: Setting = Setting {
+    emacs: r"\A(?:en)?coding\s*:\s*(?<token>[[:alnum:]\-_]+)\z",
+    vim: r"\Afileencoding\s*=\s*(?<token>[[:alnum:]\-_]+)\z",
+    simple: r"\A\s*\#\s*(?:frozen_string_literal:\s*(?:true|false))?\s*(?:en)?coding: (?:(?<token>[[:alnum:]\-_]+))",
+}
+priv const FROZEN_STRING_LITERAL: Setting = Setting {
+    emacs: r"\Afrozen[_-]string[_-]literal\s*:\s*(?<token>[[:alnum:]\-_]+)\z",
+    vim: "",
+    simple: r"\A\s*#\s*frozen[_-]string[_-]literal:\s*(?<token>[[:alnum:]\-_]+)\s*\z",
+}
+priv const RBS_INLINE: Setting = Setting {
+    emacs: "",
+    vim: "",
+    simple: r"\A\s*#\s*rbs_inline:\s*(?<token>[[:alnum:]\-_]+)\s*\z",
+}
+priv const WARN_INDENT: Setting = Setting {
+    emacs: r"\Awarn[_-]indent\s*:\s*(?<token>[[:alnum:]\-_]+)\z",
+    vim: "",
+    simple: r"\A\s*#\s*warn[_-]indent:\s*(?<token>[[:alnum:]\-_]+)\s*\z",
+}
+priv const SHAREABLE_CONSTANT_VALUE: Setting = Setting {
+    emacs: r"\Ashareable[_-]constant[_-]value\s*:\s*(?<token>[[:alnum:]\-_]+)\z",
+    vim: "",
+    simple: r"\A\s*#\s*shareable[_-]constant[_-]value:\s*(?<token>[[:alnum:]\-_]+)\s*\z",
+}
+priv const TYPED: Setting = Setting {
+    emacs: "",
+    vim: "",
+    simple: r"\A\s*#\s*typed:\s*(?<token>[[:alnum:]\-_]+)\s*\z",
+}
+
+/// Which of RuboCop's `MagicComment` subclasses `parse` picked.
 @derive(Copy, Eq, Show)
-pub enum Format {
+priv enum Format {
     Emacs
     Vim
     Simple
 }
 
-/// `MagicComment#frozen_string_literal`: `true`/`false` in any case, or the
-/// value as written otherwise.
-@derive(Eq)
-pub enum FrozenStringLiteral {
-    Bool(bool)
-    Other(str)
-}
-
-/// One parsed comment (`RuboCop::MagicComment.parse(comment)`).
 pub struct MagicComment {
     comment: str
     format: Format
-    /// `EditorComment#tokens` (empty for a simple comment).
+    /// `EditorComment#tokens`; empty for a simple comment.
     tokens: Vec<str>
 }
 
-// Every pattern has `token` as its only capture group (upstream's unnamed
-// groups do not capture next to a named one, so they are written `(?:...)`).
-// The editor patterns are `/\A#{keyword}\s*#{OPERATOR}\s*#{TOKEN}\z/`, the
-// simple ones `/\A\s*#\s*#{keyword}:\s*#{TOKEN}\s*\z/io`.
-const EMACS_REGEXP: str = r"-\*-(?<token>.+)-\*-"
-const VIM_REGEXP: str = r"#\s*vim:\s*(?<token>.+)"
-const EMACS_ENCODING: str = r"\A(?:en)?coding\s*:\s*(?<token>[[:alnum:]\-_]+)\z"
-const EMACS_FROZEN: str = r"\Afrozen[_-]string[_-]literal\s*:\s*(?<token>[[:alnum:]\-_]+)\z"
-const EMACS_WARN_INDENT: str = r"\Awarn[_-]indent\s*:\s*(?<token>[[:alnum:]\-_]+)\z"
-const EMACS_SHAREABLE: str = r"\Ashareable[_-]constant[_-]value\s*:\s*(?<token>[[:alnum:]\-_]+)\z"
-const VIM_ENCODING: str = r"\Afileencoding\s*=\s*(?<token>[[:alnum:]\-_]+)\z"
-const SIMPLE_ENCODING: str = r"\A\s*\#\s*(?:frozen_string_literal:\s*(?:true|false))?\s*(?:en)?coding: (?:(?<token>[[:alnum:]\-_]+))"
-const SIMPLE_FROZEN: str = r"\A\s*#\s*frozen[_-]string[_-]literal:\s*(?<token>[[:alnum:]\-_]+)\s*\z"
-const SIMPLE_RBS_INLINE: str = r"\A\s*#\s*rbs_inline:\s*(?<token>[[:alnum:]\-_]+)\s*\z"
-const SIMPLE_WARN_INDENT: str = r"\A\s*#\s*warn[_-]indent:\s*(?<token>[[:alnum:]\-_]+)\s*\z"
-const SIMPLE_SHAREABLE: str = r"\A\s*#\s*shareable[_-]constant[_-]value:\s*(?<token>[[:alnum:]\-_]+)\s*\z"
-const SIMPLE_TYPED: str = r"\A\s*#\s*typed:\s*(?<token>[[:alnum:]\-_]+)\s*\z"
+/// `MagicComment.parse(comment)`, for a line of `processed_source.lines`
+/// (UTF-8, no line break).
+pub fn MagicComment.parse(comment: str) -> MagicComment needs { rx.Cache } {
+    // Looking for the literal parts first spares Onigmo the ordinary
+    // comments every file has.
+    if comment.contains("-*-") && token(EMACS_REGEXP, 0, comment) is .Some(body) {
+        return MagicComment { comment: comment.clone(), format: .Emacs, tokens: split(body, ";") }
+    }
+    if comment.contains("vim:") && token(VIM_REGEXP, 0, comment) is .Some(body) {
+        return MagicComment { comment: comment.clone(), format: .Vim, tokens: split(body, ", ") }
+    }
+    MagicComment { comment: comment.clone(), format: .Simple, tokens: [] }
+}
 
-/// Ruby's `Regexp::IGNORECASE`.
-const I: i64 = 1
+/// `text[pattern, :token]`.
+priv fn token(pattern: str, options: i64, text: str) -> Option<str> needs { rx.Cache } {
+    let (from, to) = rx.ruby(pattern, options).captures(text)?.pos(1)?
+    .Some(text[from..to].clone())
+}
 
-/// `text[re, :token]`.
-fn token(pattern: str, options: i64, text: str) -> Option<str> needs { rx.Cache } {
-    let .Some(c) = rx.ruby(pattern, options).captures(text) else { return .None }
-    let .Some((from, to)) = c.pos(1) else { return .None }
-    match text.get_view(from, to) {
-        .Some(v) => .Some(v.to_owned())
-        .None => .None
+/// `text.split(separator)`, which drops trailing empty fields, with each
+/// field stripped.
+priv fn split(text: str, separator: str) -> Vec<str> {
+    let fields = text.split(separator)
+    while !fields.is_empty() && fields[fields.len() - 1].is_empty() { fields.try_pop() }
+    [field.trim_bytes({ b => b == 0 || rn.cops.util.is_space(b) }) for field in fields]
+}
+
+/// The value the comment gives a setting: as written in a simple comment, in
+/// lower case in an editor's.
+fn MagicComment.value(magic: MagicComment, setting: Setting) -> Option<str> needs { rx.Cache } {
+    match magic.format {
+        .Simple => token(setting.simple, rn.config.value.Regexp.IGNORECASE, magic.comment)
+        .Emacs => magic.editor_value(setting.emacs)
+        // `VimComment#encoding` needs at least one other token.
+        .Vim => if magic.tokens.len() > 1 { magic.editor_value(setting.vim) } else { .None }
     }
 }
 
-/// Ruby's `String#strip` (ASCII whitespace and NUL).
-fn strip(s: str) -> view str {
-    let from: u64 = 0
-    let to = s.len()
-    while from < to && is_strip(s.byte(from)) { from += 1 }
-    while to > from && is_strip(s.byte(to - 1)) { to -= 1 }
-    s[from..to]
+/// `EditorComment#match(keyword)`.
+priv fn MagicComment.editor_value(magic: MagicComment, pattern: str) -> Option<str> needs { rx.Cache } {
+    if pattern.is_empty() { return .None }
+    for field in magic.tokens {
+        if token(pattern, 0, field) is .Some(value) { return .Some(value.lower()) }
+    }
+    .None
 }
 
-fn is_strip(b: u8) -> bool { b == 0 || b == ' ' || (b >= '\t' && b <= '\r') }
+/// `#valid?`.
+pub fn MagicComment.valid(magic: MagicComment) -> bool needs { rx.Cache } { magic.comment.starts_with("#") && magic.any() }
 
-/// Ruby's `String#split(sep)` with a non-space string separator (trailing
-/// empty fields dropped), each field stripped.
-fn split(s: str, sep: str) -> Vec<str> {
-    let spans: Vec<(u64, u64)> = []
-    let from: u64 = 0
-    while s.find_sub_in(from, s.len(), sep) is .Some(at) {
-        spans.push((from, at))
-        from = at + sep.len()
-    }
-    spans.push((from, s.len()))
-    let n = spans.len()
-    while n > 0 && spans[n - 1].0 == spans[n - 1].1 { n -= 1 }
-    let out: Vec<str> = Vec.with_capacity(n)
-    for i in 0..n {
-        let (a, b) = spans[i]
-        out.push(strip(s[a..b]).to_owned())
-    }
-    move out
+/// `#any?`.
+priv fn MagicComment.any(magic: MagicComment) -> bool needs { rx.Cache } {
+    // Every pattern has a literal `:` (`vim:` for Vim's).
+    if !magic.comment.contains(":") { return false }
+    magic.frozen_string_literal_specified()
+        || magic.encoding_specified()
+        || magic.rbs_inline_specified()
+        || magic.value(WARN_INDENT).is_some()
+        || magic.value(SHAREABLE_CONSTANT_VALUE).is_some()
+        || magic.typed().is_some()
 }
+
+/// `#encoding`.
+pub fn MagicComment.encoding(magic: MagicComment) -> Option<str> needs { rx.Cache } { magic.value(ENCODING) }
+
+/// `#encoding_specified?`.
+pub fn MagicComment.encoding_specified(magic: MagicComment) -> bool needs { rx.Cache } { magic.encoding().is_some() }
+
+/// `#frozen_string_literal_specified?`.
+pub fn MagicComment.frozen_string_literal_specified(magic: MagicComment) -> bool needs { rx.Cache } {
+    magic.value(FROZEN_STRING_LITERAL).is_some()
+}
+
+/// `#rbs_inline_specified?`, which only takes the two values it knows.
+priv fn MagicComment.rbs_inline_specified(magic: MagicComment) -> bool needs { rx.Cache } {
+    magic.value(RBS_INLINE) is .Some(value) && (value == "enabled" || value == "disabled")
+}
+
+/// `#typed`.
+fn MagicComment.typed(magic: MagicComment) -> Option<str> needs { rx.Cache } { magic.value(TYPED) }
 
 /// Ruby's `String#downcase` on a UTF-8 string: full case mapping per
 /// character, without the final-sigma rule.
 pub fn downcase(s: str) -> str {
     if s.is_ascii() { return s.ascii_lower_str() }
-    let out = ""
+    let out = str.with_capacity(s.len())
     for c in s.chars() {
-        let u = c + 0u32
         // LATIN CAPITAL LETTER I WITH DOT ABOVE alone lowers to two characters.
-        if u == 0x130 { out.push("i\u{307}") } else { out.push_scalar(std.text.lower_char(c) + 0u32) }
+        if c + 0u32 == 0x130 { out.push("i\u{307}") } else { out.push_scalar(std.text.lower_char(c) + 0u32) }
     }
     move out
 }
@@ -121,16 +172,16 @@ pub fn downcase(s: str) -> str {
 /// Ruby's `String#upcase` on a UTF-8 string.
 pub fn upcase(s: str) -> str {
     if s.is_ascii() { return s.ascii_upper_str() }
-    let out = ""
+    let out = str.with_capacity(s.len())
     for c in s.chars() {
-        let u = c + 0u32
-        let special = special_upper(u)
+        let scalar = c + 0u32
+        let special = special_upper(scalar)
         if !special.is_empty() {
             out.push(special)
-        } else if u >= 0x1F80 && u < 0x1FB0 {
+        } else if scalar >= 0x1F80 && scalar < 0x1FB0 {
             // Iota-subscript letters upcase to the capital followed by iota.
-            let base: u32 = if u < 0x1F90 { 0x1F08 } else if u < 0x1FA0 { 0x1F28 } else { 0x1F68 }
-            out.push_scalar(base + (u & 7))
+            let base: u32 = if scalar < 0x1F90 { 0x1F08 } else if scalar < 0x1FA0 { 0x1F28 } else { 0x1F68 }
+            out.push_scalar(base + (scalar & 7))
             out.push_scalar(0x399)
         } else {
             out.push_scalar(std.text.upper_char(c) + 0u32)
@@ -141,9 +192,9 @@ pub fn upcase(s: str) -> str {
 
 /// The characters whose upper case is longer than one character
 /// (Unicode's `SpecialCasing`), or `""`.
-fn special_upper(u: u32) -> str {
-    if u < 0xDF { return "" }
-    match u {
+priv fn special_upper(scalar: u32) -> str {
+    if scalar < 0xDF { return "" }
+    match scalar {
         0xDF => "\u{53}\u{53}"
         0x149 => "\u{2BC}\u{4E}"
         0x1F0 => "\u{4A}\u{30C}"
@@ -207,139 +258,10 @@ fn special_upper(u: u32) -> str {
 /// (not alphanumeric, not space, no case), so character offsets are byte
 /// offsets. [`binary_bytes`] maps it back.
 pub fn binary_text(bytes: [u8]) -> str {
-    let out = ""
-    for b in bytes {
-        out.push_scalar(if b < 0x80 { b.to_u32() } else { 0xF0000u32 + b.to_u32() })
-    }
+    let out = str.with_capacity(bytes.len())
+    for b in bytes { out.push_scalar(if b < 0x80 { b.to_u32() } else { 0xF0000 + b.to_u32() }) }
     move out
 }
 
 /// The bytes of a [`binary_text`] string.
-pub fn binary_bytes(s: str) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(s.len())
-    for c in s.chars() {
-        let u = c + 0u32
-        out.push(if u >= 0xF0000 { (u - 0xF0000).to_u8() } else { u.to_u8() })
-    }
-    move out
-}
-
-/// `MagicComment.parse(comment)`.
-pub fn MagicComment.parse(comment: str) -> MagicComment needs { rx.Cache } {
-    // The regexps need a literal `-*-` and `vim:`; checking first skips
-    // Onigmo for the ordinary comments every file has.
-    if comment.contains("-*-") && token(EMACS_REGEXP, 0, comment) is .Some(t) {
-        return MagicComment { comment: comment.clone(), format: .Emacs, tokens: split(t, ";") }
-    }
-    if comment.contains("vim:") && token(VIM_REGEXP, 0, comment) is .Some(t) {
-        return MagicComment { comment: comment.clone(), format: .Vim, tokens: split(t, ", ") }
-    }
-    MagicComment { comment: comment.clone(), format: .Simple, tokens: [] }
-}
-
-pub fn MagicComment.format(self_: MagicComment) -> Format { self_.format }
-
-/// `EditorComment#match(keyword)`.
-fn editor_match(self_: MagicComment, pattern: str) -> Option<str> needs { rx.Cache } {
-    for t in self_.tokens {
-        if token(pattern, 0, t) is .Some(v) { return .Some(std.text.lower(v)) }
-    }
-    .None
-}
-
-/// `#any?`.
-pub fn MagicComment.any(self_: MagicComment) -> bool needs { rx.Cache } {
-    // Every magic comment pattern has a literal `:` (`vim:` for Vim's).
-    if !self_.comment.contains(":") { return false }
-    self_.frozen_string_literal_specified()
-        || self_.encoding_specified()
-        || self_.rbs_inline_specified()
-        || self_.warn_indent_specified()
-        || self_.shareable_constant_value_specified()
-        || self_.typed_specified()
-}
-
-/// `#valid?`.
-pub fn MagicComment.valid(self_: MagicComment) -> bool needs { rx.Cache } { self_.comment.starts_with("#") && self_.any() }
-
-/// `#encoding`.
-pub fn MagicComment.encoding(self_: MagicComment) -> Option<str> needs { rx.Cache } {
-    match self_.format {
-        .Emacs => editor_match(self_, EMACS_ENCODING)
-        // `VimComment#encoding`: only with at least one other token.
-        .Vim => if self_.tokens.len() > 1 { editor_match(self_, VIM_ENCODING) } else { .None }
-        .Simple => token(SIMPLE_ENCODING, I, self_.comment)
-    }
-}
-
-/// `#encoding_specified?`.
-pub fn MagicComment.encoding_specified(self_: MagicComment) -> bool needs { rx.Cache } { self_.encoding().is_some() }
-
-/// `#extract_frozen_string_literal` (Vim: `#frozen_string_literal` is nil).
-fn extract_frozen_string_literal(self_: MagicComment) -> Option<str> needs { rx.Cache } {
-    match self_.format {
-        .Emacs => editor_match(self_, EMACS_FROZEN)
-        .Vim => .None
-        .Simple => token(SIMPLE_FROZEN, I, self_.comment)
-    }
-}
-
-/// `#frozen_string_literal`.
-pub fn MagicComment.frozen_string_literal(self_: MagicComment) -> Option<FrozenStringLiteral> needs { rx.Cache } {
-    let .Some(setting) = extract_frozen_string_literal(self_) else { return .None }
-    let lower = std.text.lower(setting)
-    if lower == "true" { return .Some(.Bool(true)) }
-    if lower == "false" { return .Some(.Bool(false)) }
-    .Some(.Other(setting.clone()))
-}
-
-/// `#frozen_string_literal_specified?`.
-pub fn MagicComment.frozen_string_literal_specified(self_: MagicComment) -> bool needs { rx.Cache } {
-    extract_frozen_string_literal(self_).is_some()
-}
-
-/// `#extract_rbs_inline_value` (editor comments: nil).
-pub fn MagicComment.rbs_inline_value(self_: MagicComment) -> Option<str> needs { rx.Cache } {
-    if self_.format != .Simple { return .None }
-    token(SIMPLE_RBS_INLINE, I, self_.comment)
-}
-
-/// `#rbs_inline_specified?` (= `#valid_rbs_inline_value?`).
-pub fn MagicComment.rbs_inline_specified(self_: MagicComment) -> bool needs { rx.Cache } {
-    match self_.rbs_inline_value() {
-        .Some(v) => v == "enabled" || v == "disabled"
-        .None => false
-    }
-}
-
-/// `#warn_indent`.
-pub fn MagicComment.warn_indent(self_: MagicComment) -> Option<str> needs { rx.Cache } {
-    match self_.format {
-        .Emacs => editor_match(self_, EMACS_WARN_INDENT)
-        .Vim => .None
-        .Simple => token(SIMPLE_WARN_INDENT, I, self_.comment)
-    }
-}
-
-pub fn MagicComment.warn_indent_specified(self_: MagicComment) -> bool needs { rx.Cache } { self_.warn_indent().is_some() }
-
-/// `#shareable_constant_value`.
-pub fn MagicComment.shareable_constant_value(self_: MagicComment) -> Option<str> needs { rx.Cache } {
-    match self_.format {
-        .Emacs => editor_match(self_, EMACS_SHAREABLE)
-        .Vim => .None
-        .Simple => token(SIMPLE_SHAREABLE, I, self_.comment)
-    }
-}
-
-pub fn MagicComment.shareable_constant_value_specified(self_: MagicComment) -> bool needs { rx.Cache } {
-    self_.shareable_constant_value().is_some()
-}
-
-/// `#typed` (editor comments: nil).
-pub fn MagicComment.typed(self_: MagicComment) -> Option<str> needs { rx.Cache } {
-    if self_.format != .Simple { return .None }
-    token(SIMPLE_TYPED, I, self_.comment)
-}
-
-pub fn MagicComment.typed_specified(self_: MagicComment) -> bool needs { rx.Cache } { self_.typed().is_some() }
+pub fn binary_bytes(text: str) -> Vec<u8> { [((c + 0u32) & 0xFF).to_u8() for c in text.chars()] }
