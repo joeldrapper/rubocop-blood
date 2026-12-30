@@ -1,73 +1,52 @@
 namespace rn.cops.layout_multiline_method_call_indentation
 
-/// Runs the cop over one parsed file.
-priv fn check(src: [u8], idx: rn.source.LineIndex, parse: prism.Tree, cfg: Settings, source: Option<view rn.source.SourceFile>) -> Vec<rn.offense.Offense> {
-    let root = parse.node()
-    let nodes = rn.cops.nodes.NodeIndex.build(root)
-    check_indexed(src, idx, parse, nodes, cfg, source)
-}
-
-priv fn settings(style: Style) -> Settings {
-    Settings { style, width: 2, base_width: 2, tabs: false, numblock: true, itblock: false }
-}
-
-priv fn run(src: str, style: Style) -> Vec<(str, u64, u64, Vec<rn.offense.Edit>)> needs { prism.C } {
-    let idx = rn.source.LineIndex.new(src)
-    let result = prism.parse_latest(src)
-    ({
-        let o1_: Vec<(str, u64, u64, Vec<rn.offense.Edit>)> = []
-        for o in move check(src, idx, result, settings(style), Option<view rn.source.SourceFile>.None) {
-            let x0_ = (o.message, o.begin, o.end, o.edits)
-            o1_.push(x0_)
-        }
-        o1_
-    })
+priv fn run(source: str, style: str) -> Vec<rn.cops.mixins.alignment.Found> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    rn.cops.mixins.alignment.found("Layout/MultilineMethodCallIndentation:\n  EnforcedStyle: $style\n", COP_NAME, source)
 }
 
 test "aligned chain" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let offs = run("a.b\n.c\n", Style.Aligned)
-        assert (offs.len()) == 1
-        assert (offs[0].0) == "Align `.c` with `.b` on line 1."
-        assert (offs[0].1, offs[0].2) == (4, 6)
-        assert (offs[0].3.len()) == 1
-        assert (offs[0].3[0].begin, offs[0].3[0].end) == (4, 4)
-        assert (offs[0].3[0].replacement) == b" "
-        assert (run("a.b\n .c\n", Style.Aligned).is_empty())
+        let offenses = run("a.b\n.c\n", "aligned")
+        assert offenses.len() == 1
+        assert offenses[0].message == "Align `.c` with `.b` on line 1."
+        assert (offenses[0].begin, offenses[0].end) == (4, 6)
+        assert offenses[0].edits.len() == 1
+        assert (offenses[0].edits[0].0, offenses[0].edits[0].1) == (4, 4)
+        assert offenses[0].edits[0].2 == b" "
+        assert run("a.b\n .c\n", "aligned").is_empty()
     }
 }
 
 test "indented chain" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let offs = run("x = a\n      .b\n", Style.Indented)
-        assert (offs.len()) == 1
-        assert (offs[0].0) == "Use 2 (not 6) spaces for indenting an expression in an assignment spanning multiple lines."
-        assert (run("x = a\n  .b\n", Style.Indented).is_empty())
+        let offenses = run("x = a\n      .b\n", "indented")
+        assert offenses.len() == 1
+        assert offenses[0].message == "Use 2 (not 6) spaces for indenting an expression in an assignment spanning multiple lines."
+        assert run("x = a\n  .b\n", "indented").is_empty()
     }
 }
 
-test "corrects through alignment corrector" {
+test "corrects the lines of a block" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let src: str = "a.b\n    .c do\n      x\n    end\n"
-        let idx = rn.source.LineIndex.new(src)
-        let result = prism.parse_latest(src)
-        let offs = check(src, idx, result, settings(Style.Aligned), Option<view rn.source.SourceFile>.None)
-        assert (offs.len()) == 1
-        let c = rs.opt.lend(offs[0].corrector)
-        // `correct_selector_only` and `correct_block` remove from each line.
-        assert (c.rewrite(src)) == b"a.b\n .c do\n   x\n end\n"
-        assert (offs[0].edits.len()) == 3
-        // A positive shift inserts with `insert_before` on the empty range.
-        let result = prism.parse_latest(b"a.b\n.c\n")
-        let idx = rn.source.LineIndex.new(b"a.b\n.c\n")
-        let o = check(b"a.b\n.c\n", idx, result, settings(Style.Aligned), Option<view rn.source.SourceFile>.None)
-        let n = rs.opt.lend(o[0].corrector).nodes()[0]
-        assert (n.begin, n.end, n.insert_before[..]) == (4, 4, b" ")
+        let source: str = "a.b\n    .c do\n      x\n    end\n"
+        let offenses = run(source, "aligned")
+        assert offenses.len() == 1
+        assert offenses[0].edits.len() == 3
+        let raw = std.bytes.of_str(source)
+        let corrected: Vec<u8> = []
+        let at: u64 = 0
+        for (begin, end, replacement) in offenses[0].edits {
+            corrected.push_bytes(raw[at..begin])
+            corrected.push_bytes(replacement)
+            at = end
+        }
+        corrected.push_bytes(raw[at..])
+        assert corrected == b"a.b\n .c do\n   x\n end\n"
     }
 }
 
 test "parenthesized is skipped" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        assert (run("(a.\n b)\n", Style.Aligned).is_empty())
+        assert run("(a.\n b)\n", "aligned").is_empty()
     }
 }

@@ -2,131 +2,33 @@ namespace rn.cops.layout_begin_end_alignment
 
 pub const COP_NAME: str = "Layout/BeginEndAlignment"
 
-@derive(Copy, Eq)
-pub enum Style {
-    StartOfLine
-    Begin
-}
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutBeginEndAlignment), status: rn.cops.Status.Verified, notes: "0 diffs incl. edits, plain/-a/-A: spec corpus g01-g04 and 4 edge configs at Ruby 2.7, 3.3 and 3.4 (Prism), all 10 corpus variants; native autocorrect" }
 
-/// The cop with its configuration read.
-@derive(Copy)
-pub struct Settings {
-    style: Style
-    /// `Layout/IndentationStyle: tabs`: `align_end` indents with one tab
-    /// per column.
-    tabs: bool
-}
+pub const AUTOCORRECTS: bool = true
 
-/// This cop's entry ([`Cop`]).
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutBeginEndAlignment), notes: "0 diffs incl. edits, plain/-a/-A: spec corpus g01-g04 and 4 edge configs at Ruby 2.7, 3.3 and 3.4 (Prism), all 10 corpus variants; native autocorrect" }
-
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct BeginEndAlignment {
-
-}
-
-pub fn BeginEndAlignment.name(self_: BeginEndAlignment) -> str from {} { COP_NAME }
-
-pub fn BeginEndAlignment.native_autocorrect(self_: BeginEndAlignment) -> bool { true }
-
-pub fn BeginEndAlignment.configure(self_: BeginEndAlignment, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let (style, name) = match cop_config.str("EnforcedStyleAlignWith") {
-        .Some("start_of_line") => (Style.StartOfLine, "start_of_line")
-        .Some("begin") => (Style.Begin, "begin")
-        _ => {
-            return .Err("unsupported EnforcedStyleAlignWith ${rs.debug_opt((match cop_config.get("EnforcedStyleAlignWith") { .Some(v) => Option.Some(v.to_s()), .None => Option<str>.None }))}")
-        }
-    }
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let name = options.str("EnforcedStyleAlignWith") ?? ""
+    if name != "start_of_line" && name != "begin" { return .Err("unsupported EnforcedStyleAlignWith $name") }
     // `style` raises unless the style is in `SupportedStylesAlignWith`.
-    if !cop_config.strings("SupportedStylesAlignWith").any({ s => s == name }) { return .Err("EnforcedStyleAlignWith ${name} not supported") }
-    let tabs = (match config.for_cop("Layout/IndentationStyle") { .Some(c) => c.str("EnforcedStyle"), .None => Option<view str>.None }) == Option.Some("tabs")
-    // `Severity` and `AutoCorrect` are applied by the runner.
-    .Ok(rn.cops.ConfiguredCop.LayoutBeginEndAlignmentSettings(Box.new(Settings { style, tabs })))
+    if !options.strings("SupportedStylesAlignWith").any({ supported => supported == name }) { return .Err("EnforcedStyleAlignWith $name not supported") }
+    .Ok(.LayoutBeginEndAlignment(Box.new(Configured { aligns_with_begin: name == "begin", blanks: rn.cops.mixins.alignment.blanks(config) })))
 }
 
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: Vec.new() }, WalkerCx { source: file.source, src: file.source.raw, idx: file.source.line_index(), cfg: self_ })
-    let nodes = file.nodes()
-    // The old walk saw `BeginNode`s in `visit_branch_node_enter`.
-    for (id, node) in nodes.of(prism.Kind.BeginNode) {
-        if nodes.entered(id) { w.on_kwbegin(w_cx, rs.opt.unwrap(node.as_begin_node())) }
-    }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
 @derive(Copy)
-pub struct WalkerCx {
-    source: view rn.source.SourceFile
-    src: [u8]
-    idx: view rn.source.LineIndex
-    cfg: view Settings
+pub struct Configured {
+    /// `EnforcedStyleAlignWith: begin`, not `start_of_line`.
+    priv aligns_with_begin: bool
+    priv blanks: rn.cops.util.alignment_corrector.Blanks
 }
 
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// Ruby's `\s`.
-pub fn ws(b: u8) -> bool {
-    match b {
-        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
-        _ => false
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, node) in file.nodes().of(.BeginNode) {
+        let .Some(block) = node.as_begin_node() else { continue }
+        let .Some(keyword) = block.begin_keyword_loc() else { continue }
+        let .Some(end) = block.end_keyword_loc() else { continue }
+        let align_with = if cop.aligns_with_begin { (keyword.start(), keyword.end()) } else { rn.cops.mixins.end_keyword_alignment.start_line_range(file.source, keyword.start()) }
+        if rn.cops.mixins.end_keyword_alignment.check(file.source, COP_NAME, end, align_with, align_with.0, cop.blanks) is .Some(offense) { offenses.push(offense) }
     }
-}
-
-pub fn Walker.line(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 { self__cx.idx.line_of(byte) }
-
-pub fn Walker.col(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 { self__cx.idx.line_col(byte).1 }
-
-/// `effective_column`: a BOM does not count on line 1.
-pub fn Walker.effective_col(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 {
-    let c = self_.col(self__cx, byte)
-    if self_.line(self__cx, byte) == 0 && self__cx.src.starts_with(b"\xEF\xBB\xBF") { c.wrapping_sub(1) } else { c }
-}
-
-/// `start_line_range`: the line `at` is on, from its first `\S` to
-/// where its trailing `\s*` begins.
-pub fn Walker.start_line_range(self_: Walker, self__cx: WalkerCx, at: u64) -> (u64, u64) {
-    let ls = self__cx.idx.line_start(self_.line(self__cx, at))
-    let le = ls
-    while le < self__cx.src.len() && self__cx.src[le] != '\n' { le += 1 }
-    let b = ls
-    while b < le && ws(self__cx.src[b]) { b += 1 }
-    let e = le
-    while e > b && ws(self__cx.src[e - 1]) { e -= 1 }
-    (b, e)
-}
-
-pub fn Walker.on_kwbegin(mut self_: Walker, self__cx: WalkerCx, node: prism.BeginNode) {
-    let .Some(kw) = node.begin_keyword_loc() else { return }
-    let .Some(end) = node.end_keyword_loc() else { return }
-    let kw = (kw.start(), kw.end())
-    let end = (end.start(), end.end())
-    // The node's source range begins at its `begin` keyword.
-    let align = match self__cx.cfg.style {
-        Style.Begin => kw
-        Style.StartOfLine => self_.start_line_range(self__cx, kw.0)
-    }
-    if self_.line(self__cx, align.0) == self_.line(self__cx, end.0) || self_.effective_col(self__cx, align.0) == self_.effective_col(self__cx, end.0) { return }
-    // `format(MSG, ...)` of the range's source: a binary source's
-    // non-ASCII bytes make it a formatted binary string.
-    let source = self__cx.source.quote(align.0, align.1)
-    let message_state = source.state(rn.rstring.State.FORMATTED_BINARY)
-    let message = "`end` at ${self_.line(self__cx, end.0) + 1}, ${self_.col(self__cx, end.0)} is not aligned with `${source.text}` at ${self_.line(self__cx, align.0) + 1}, ${self_.col(self__cx, align.0)}."
-    // `align_end` to the node (its `begin` keyword's column) or the
-    // start-of-line range: `align.0` either way.
-    let column = self_.col(self__cx, align.0)
-    let fill: u8 = if self__cx.cfg.tabs { '\t' } else { ' ' }
-    let indent: Vec<u8> = Vec.filled(column, fill)
-    let ls = self__cx.idx.line_start(self_.line(self__cx, end.0))
-    let corrector = rn.cops.util.alignment_corrector.corrector(self__cx.src, { c => ({
-        rn.cops.util.alignment_corrector.align_end_into(mut c, self__cx.src, ls, end.0, indent)
-    }) })
-    // An empty corrector (replacing an empty prefix with nothing) makes
-    // the offense `:unsupported`.
-    let corrector = (match corrector { .Some(x2_) if (match x2_ { c => !c.is_empty() }) => Option.Some(x2_), _ => Option<rn.corrector.Corrector>.None })
-    let correctable = corrector.is_some()
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, message_state, begin: end.0, end: end.1, correctable, corrector, ..rn.offense.Offense.default() })
+    move offenses
 }

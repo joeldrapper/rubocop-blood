@@ -1,367 +1,183 @@
-/// `RuboCop::Cop::SurroundingSpace` (`lib/rubocop/cop/mixin/surrounding_space.rb`)
-/// and `RuboCop::Cop::SpaceCorrector` (`lib/rubocop/cop/correctors/space_corrector.rb`),
-/// rubocop 1.92.3, over [rn.tokens].
+/// `SurroundingSpace` and `SpaceCorrector`, shared by the
+/// `Layout/SpaceInside*` cops.
 ///
-/// The mixin is two halves:
+/// Everything looked at here is ASCII, so byte offsets stand in for upstream's
+/// character offsets, except that a CRLF is a single line break.
 ///
-/// - pure helpers over the source and the tokens ([`side_space_range`],
-///   [`reposition`], [`extra_space`], [`empty_brackets`],
-///   [`offending_empty_space`], ...), free functions taking the source
-///   bytes (`SourceFile::raw`) and tokens;
-/// - the offense-adding methods (`space_offense`, `no_space_offenses`,
-///   `space_offenses`, `empty_offenses`, `empty_offense`), which call
-///   `add_offense` and the cop's `autocorrect(corrector, node)`, and keep the
-///   cop's `ignore_node` state. Those are methods of [`SurroundingSpace`],
-///   which also does what `Cop::Base#add_offense` does for them: drop a
-///   second offense at a range already reported (`current_offense_locations`)
-///   and run the corrector block only when no directive disables the range
-///   (`enabled_lines?`). The cop's `autocorrect` is passed in as a closure
-///   (`&dyn Fn(&mut Corrector) -> Result<..>`), so the cop keeps its own
-///   state; a node is identified by any key `K` that is unique per node
-///   (upstream compares nodes by identity in `ignored_node?`), usually its
-///   `(begin, end)`.
-///
-/// The `SpaceCorrector` functions ([`empty_corrections`], [`remove_space`],
-/// [`add_space`]) make the same `Corrector` calls upstream's do.
-///
-/// # Positions
-///
-/// Upstream works on `processed_source.buffer.source` (CRLF turned into LF)
-/// in character offsets; everything here takes byte offsets into the raw
-/// source. Every character these helpers look at is ASCII, so the two agree,
-/// except that a CRLF is one `"\n"` upstream: [`reposition`] with
-/// `include_newlines` steps over a whole CRLF, and never stops between its
-/// two bytes.
-///
-/// # `autocorrect_with_disable_uncorrectable?`
-///
-/// `no_space_offenses` and `space_offenses` skip the right-hand offense
-/// under `--disable-uncorrectable` when the left side is not ok. The runner
-/// sends every cop to the bridge for such runs, so it is always false here.
+/// `autocorrect_with_disable_uncorrectable?` is always false: the runner sends
+/// every cop to the bridge under `--disable-uncorrectable`.
 namespace rn.cops.mixins.surrounding_space
 
-/// `SurroundingSpace::NO_SPACE_COMMAND`.
-pub const NO_SPACE_COMMAND: str = "Do not use"
-/// `SurroundingSpace::SPACE_COMMAND`.
-pub const SPACE_COMMAND: str = "Use"
+/// What a style wants inside a pair of brackets.
+@derive(Copy, Eq)
+pub enum Spacing {
+    Space
+    NoSpace
+}
 
-/// `SINGLE_SPACE_REGEXP` (`/[ \t]/`) on one character.
-pub fn single_space(b: u8) -> bool { b == ' ' || b == '\t' }
+/// The option `key`, when it is one of the two styles every cop has.
+pub fn Spacing.from_config(options: rn.config.config.CopConfig, key: str) -> Option<Spacing> {
+    match options.str(key) {
+        .Some("space") => .Some(.Space)
+        .Some("no_space") => .Some(.NoSpace)
+        _ => .None
+    }
+}
 
-/// The `side:` of `side_space_range` and `space_offense`.
-@derive(Copy, Eq, Show)
+/// The `side:` of `side_space_range`: the space before or after a token, or
+/// the token itself.
+@derive(Copy)
 pub enum Side {
-    /// `:left`: the space before the range.
     Left
-    /// `:right`: the space after the range.
     Right
-    /// `:none` (any other value upstream): the range itself.
     None
 }
 
-/// `reposition(src, pos, step, include_newlines:)`: from `pos`, steps over
-/// spaces and tabs (and newlines with `include_newlines`) backwards
-/// (`forward == false`, upstream's `step == -1`, looking at the character
-/// before `pos`) or forwards (looking at the character at `pos`). Upstream's
-/// wrap-around on `src[-1]` at position 0 always ends at 0, as here.
-pub fn reposition(src: [u8], pos: u64, forward: bool, include_newlines: bool) -> u64 {
-    let at = pos
-    if forward {
-        while at < src.len() {
-            let b = src[at]
-            if single_space(b) || (include_newlines && b == '\n') {
-                at += 1
-            } else if b == '\r' && include_newlines && at + 1 < src.len() && src[at + 1] == '\n' {
-                // CRLF: one "\n" in the buffer's source.
-                at += 2
-            } else {
-                break
-            }
-        }
-    } else {
-        while at > 0 {
-            let b = src[at - 1]
-            if single_space(b) {
-                at -= 1
-            } else if include_newlines && b == '\n' {
-                at -= 1
-                if at > 0 && src[at - 1] == '\r' { at -= 1 }
-            } else {
-                break
-            }
+/// `side_space_range`.
+pub fn side_space_range(source: [u8], begin: u64, end: u64, side: Side, include_newlines: bool) -> (u64, u64) {
+    match side {
+        .Left => (space_start(source, begin, include_newlines), begin)
+        .Right => (end, space_end(source, end, include_newlines))
+        .None => (begin, end)
+    }
+}
+
+/// Where the spaces and tabs before `from` start (`reposition` with a step of
+/// -1).
+pub fn space_start(source: [u8], from: u64, include_newlines: bool) -> u64 {
+    let at = from
+    while at > 0 {
+        let byte = source[at - 1]
+        if is_blank(byte) {
+            at -= 1
+        } else if include_newlines && byte == '\n' {
+            at -= if at > 1 && source[at - 2] == '\r' { 2u64 } else { 1u64 }
+        } else {
+            break
         }
     }
     at
 }
 
-/// `side_space_range(range:, side:, include_newlines:)`: the space to the
-/// `side` of `begin..end` (from [`reposition`]), or the range itself for
-/// [`Side.None`].
-pub fn side_space_range(src: [u8], begin: u64, end: u64, side: Side, include_newlines: bool) -> (u64, u64) {
-    match side {
-        .Left => (reposition(src, begin, false, include_newlines), begin)
-        .Right => (end, reposition(src, end, true, include_newlines))
-        .None => (begin, end)
-    }
-}
-
-/// The byte before `at`, or the first one.
-fn before(at: u64) -> u64 { if at == 0 { 0u64 } else { at - 1 } }
-
-/// `token.space_after?` (`/\G\s/` at `end_pos`).
-pub fn space_after(src: [u8], token: rn.tokens.Token) -> bool { token.end < src.len() && rn.cops.util.is_space(src[token.end]) }
-
-/// `token.space_before?` (`/\G\s/` at `begin_pos - 1`, or at 0 for a token
-/// at 0).
-pub fn space_before(src: [u8], token: rn.tokens.Token) -> bool {
-    let at = before(token.begin)
-    at < src.len() && rn.cops.util.is_space(src[at])
-}
-
-/// `extra_space?(token, side)`: for [`Side.Left`] (a left token), whether a
-/// space or tab follows it; otherwise (a right token), whether one precedes
-/// it. A newline does not count (`String(token.space_after?)` is `"\n"`,
-/// which `SINGLE_SPACE_REGEXP` rejects). `false` without a token.
-pub fn extra_space(src: [u8], token: Option<rn.tokens.Token>, side: Side) -> bool {
-    let .Some(t) = token else { return false }
-    let pos = if side == .Left { t.end } else { before(t.begin) }
-    pos < src.len() && single_space(src[pos])
-}
-
-/// `tokens.index(token)`: the position of `token` (by identity, as upstream's
-/// `Token` has no `==`) in `tokens`.
-pub fn index_of(tokens: [rn.tokens.Token], token: rn.tokens.Token) -> Option<u64> {
-    for i in 0..tokens.len() {
-        let t = tokens[i]
-        if t.begin == token.begin && t.end == token.end && t.kind == token.kind { return .Some(i) }
-    }
-    .None
-}
-
-/// `empty_brackets?(left, right, tokens:)`: `right` directly follows `left`
-/// in `tokens` (upstream's default is `processed_source.tokens`, i.e.
-/// `Tokens::as_slice`).
-pub fn empty_brackets(tokens: [rn.tokens.Token], left: rn.tokens.Token, right: rn.tokens.Token) -> bool {
-    // `left_index == right_index - 1`; false with a nil left index.
-    let .Some(l) = index_of(tokens, left) else { return false }
-    let next = l + 1
-    if next >= tokens.len() { return false }
-    let t = tokens[next]
-    t.begin == right.begin && t.end == right.end && t.kind == right.kind
-}
-
-/// `offending_empty_space?(config, left, right)`.
-pub fn offending_empty_space(src: [u8], config: Option<view str>, left: rn.tokens.Token, right: rn.tokens.Token) -> bool {
-    is_config(config, "space") && !space_between(src, left, right)
-}
-
-/// `offending_empty_no_space?(config, left, right)`.
-pub fn offending_empty_no_space(config: Option<view str>, left: rn.tokens.Token, right: rn.tokens.Token) -> bool {
-    is_config(config, "no_space") && !no_character_between(left, right)
-}
-
-fn is_config(config: Option<view str>, value: str) -> bool {
-    match config {
-        .Some(c) => c == value
-        .None => false
-    }
-}
-
-/// `space_between?(left, right)`: exactly one space between them.
-pub fn space_between(src: [u8], left: rn.tokens.Token, right: rn.tokens.Token) -> bool {
-    left.end + 1 == right.begin && left.end < src.len() && src[left.end] == ' '
-}
-
-/// `no_character_between?(left, right)`.
-pub fn no_character_between(left: rn.tokens.Token, right: rn.tokens.Token) -> bool { left.end == right.begin }
-
-/// `format(message, command: command)` for a message with `%<command>s`.
-pub fn format_command(message: str, command: str) -> str { rs.text.replace(message, "%<command>s", command) }
-
-@derive(Copy)
-pub struct SurroundingSpaceCx<K> {
-    pub file: view rn.cops.FileContext
-    pub cop_name: view str
-}
-
-/// The offense-adding half of the mixin, with the state upstream keeps on
-/// the cop (`current_offense_locations`, `ignored_nodes`). An `Err` from a
-/// method is the exception upstream's corrector block would raise out of
-/// `add_offense` (the offense is then not added, its location is).
-pub struct SurroundingSpace<K> {
-    /// What `add_offense` gets (the department's).
-    pub severity: rn.offense.Severity
-    pub offenses: Vec<rn.offense.Offense>
-    locations: Set<(u64, u64)>
-    ignored: Set<K>
-}
-
-pub fn SurroundingSpace.new<K: std.Copy + std.Hash + std.Eq>(file: rn.cops.FileContext, cop_name: str, severity: rn.offense.Severity) -> (SurroundingSpace<K>, SurroundingSpaceCx<K>) {
-    (SurroundingSpace { severity, offenses: [], locations: Set.new(), ignored: Set.new() }, SurroundingSpaceCx { file, cop_name })
-}
-
-/// The source the positions index.
-pub fn SurroundingSpace.src<K: std.Copy + std.Hash + std.Eq>(self_: SurroundingSpace<K>, self__cx: SurroundingSpaceCx<K>) -> [u8] { self__cx.file.source.raw }
-
-/// `ignored_node?(node)`.
-pub fn SurroundingSpace.ignored_node<K: std.Copy + std.Hash + std.Eq>(self_: SurroundingSpace<K>, self__cx: SurroundingSpaceCx<K>, node: K) -> bool { self_.ignored.contains(node) }
-
-/// `ignore_node(node)`.
-pub fn SurroundingSpace.ignore_node<K: std.Copy + std.Hash + std.Eq>(mut self_: SurroundingSpace<K>, self__cx: SurroundingSpaceCx<K>, node: K) { let _ = self_.ignored.insert(node) }
-
-/// `Cop::Base#add_offense(range, message:) { |corrector| block }`:
-/// `false` when the range was already reported. `block` runs only when
-/// no directive disables the range; an empty corrector leaves the
-/// offense uncorrectable.
-pub fn SurroundingSpace.add_offense<K: std.Copy + std.Hash + std.Eq>(mut self_: SurroundingSpace<K>, self__cx: SurroundingSpaceCx<K>, begin: u64, end: u64, move message: str, block: (mut SurroundingSpace<K>, SurroundingSpaceCx<K>, mut rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError>) -> Result<bool, rn.corrector.CorrectorError> {
-    if self_.locations.contains((begin, end)) { return .Ok(false) }
-    let _ = self_.locations.insert((begin, end))
-    let corrector: Option<rn.corrector.Corrector> = .None
-    if self__cx.file.enabled_lines(self__cx.cop_name, begin, end) {
-        let c = rn.corrector.Corrector.new(self__cx.file.source.raw.len())
-        if block(mut self_, self__cx, mut c) is .Err(e) { return .Err(e) }
-        if !c.is_empty() { corrector = .Some(move c) }
-    }
-    let correctable = corrector.is_some()
-    self_.offenses.push(rn.offense.Offense {
-        cop_name: self__cx.cop_name.to_owned(),
-        severity: self_.severity,
-        message: move message,
-        begin,
-        end,
-        correctable,
-        corrector: move corrector,
-        ..rn.offense.Offense.default()
-    })
-    .Ok(true)
-}
-
-/// `space_offense(node, token, side, message, command)`: an offense at
-/// the space to the `side` of `token`, corrected by the node's whole
-/// `autocorrect` the first time the node is reported (later offenses of
-/// the node get an empty corrector, so are uncorrectable).
-pub fn SurroundingSpace.space_offense<K: std.Copy + std.Hash + std.Eq>(mut self_: SurroundingSpace<K>, self__cx: SurroundingSpaceCx<K>, node: K, token: rn.tokens.Token, side: Side, message: str, command: str, autocorrect: (mut rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError>) -> Result<(), rn.corrector.CorrectorError> {
-    let (begin, end) = side_space_range(self__cx.file.source.raw, token.begin, token.end, side, false)
-    if self_.locations.contains((begin, end)) { return .Ok(()) }
-    let _ = self_.locations.insert((begin, end))
-    let corrector: Option<rn.corrector.Corrector> = .None
-    if self__cx.file.enabled_lines(self__cx.cop_name, begin, end) {
-        let c = rn.corrector.Corrector.new(self__cx.file.source.raw.len())
-        if !self_.ignored.contains(node) {
-            if autocorrect(mut c) is .Err(e) { return .Err(e) }
+/// Where the spaces and tabs from `from` on end (`reposition` with a step of
+/// 1).
+pub fn space_end(source: [u8], from: u64, include_newlines: bool) -> u64 {
+    let at = from
+    while at < source.len() {
+        if is_blank(source[at]) || (include_newlines && source[at] == '\n') {
+            at += 1
+        } else if include_newlines && source[at..].starts_with(b"\r\n") {
+            at += 2
+        } else {
+            break
         }
-        let _ = self_.ignored.insert(node)
-        if !c.is_empty() { corrector = .Some(move c) }
     }
-    push(mut self_, self__cx.cop_name.to_owned(), begin, end, format_command(message, command), move corrector)
+    at
+}
+
+/// `SINGLE_SPACE_REGEXP`.
+priv fn is_blank(byte: u8) -> bool { byte == ' ' || byte == '\t' }
+
+/// The offenses of a cop on one file.
+pub struct SpaceOffenses {
+    pub found: Vec<rn.offense.Offense>
+    /// `current_offense_locations`: a range is reported once.
+    locations: Set<(u64, u64)>
+    /// The left bracket of the last pair corrected, which stands in for
+    /// `ignored_nodes`: a pair's offenses come one after the other.
+    corrected: Option<u64>
+}
+
+pub fn SpaceOffenses.new() -> SpaceOffenses { SpaceOffenses { found: [], locations: Set.new(), corrected: .None } }
+
+/// `add_offense` with a corrector block.
+pub fn SpaceOffenses.add(mut offenses: SpaceOffenses, file: rn.cops.FileContext, cop: str, begin: u64, end: u64, move message: str, correct: (mut rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError>) -> Result<(), rn.corrector.CorrectorError> {
+    if !offenses.locations.insert((begin, end)) { return .Ok(()) }
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    correct(mut corrector)?
+    offenses.found.push(rn.offense.Offense.new(cop, move message, begin, end).corrected_with(move corrector))
     .Ok(())
 }
 
-/// `no_space_offenses(node, left, right, message, start_ok:, end_ok:)`.
-pub fn SurroundingSpace.no_space_offenses<K: std.Copy + std.Hash + std.Eq>(mut self_: SurroundingSpace<K>, self__cx: SurroundingSpaceCx<K>, node: K, left: Option<rn.tokens.Token>, right: Option<rn.tokens.Token>, message: str, start_ok: bool, end_ok: bool, autocorrect: (mut rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError>) -> Result<(), rn.corrector.CorrectorError> {
-    if extra_space(self__cx.file.source.raw, left, .Left) && !start_ok && left is .Some(l) {
-        if self_.space_offense(self__cx, node, l, .Right, message, NO_SPACE_COMMAND, { c => autocorrect(mut c) }) is .Err(e) { return .Err(e) }
-    }
-    // `|| (autocorrect_with_disable_uncorrectable? && !start_ok)`: false.
-    if !extra_space(self__cx.file.source.raw, right, .Right) || end_ok { return .Ok(()) }
-    if right is .Some(r) {
-        if self_.space_offense(self__cx, node, r, .Left, message, NO_SPACE_COMMAND, { c => autocorrect(mut c) }) is .Err(e) { return .Err(e) }
-    }
-    .Ok(())
+/// A pair of brackets a cop checks, with its `MSG` after the command.
+@derive(Copy)
+pub struct Pair {
+    pub file: view rn.cops.FileContext
+    pub cop: view str
+    pub message: view str
+    pub left: rn.tokens.Token
+    pub right: rn.tokens.Token
 }
 
-/// `space_offenses(node, left, right, message, start_ok:, end_ok:)`.
-/// Upstream raises (`nil.pos`) where a missing token would be reported;
-/// callers pass `start_ok`/`end_ok` so that it is not.
-pub fn SurroundingSpace.space_offenses<K: std.Copy + std.Hash + std.Eq>(mut self_: SurroundingSpace<K>, self__cx: SurroundingSpaceCx<K>, node: K, left: Option<rn.tokens.Token>, right: Option<rn.tokens.Token>, message: str, start_ok: bool, end_ok: bool, autocorrect: (mut rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError>) -> Result<(), rn.corrector.CorrectorError> {
-    if !(extra_space(self__cx.file.source.raw, left, .Left) || start_ok) && left is .Some(l) {
-        if self_.space_offense(self__cx, node, l, .None, message, SPACE_COMMAND, { c => autocorrect(mut c) }) is .Err(e) { return .Err(e) }
-    }
-    // `|| (autocorrect_with_disable_uncorrectable? && !start_ok)`: false.
-    if extra_space(self__cx.file.source.raw, right, .Right) || end_ok { return .Ok(()) }
-    if right is .Some(r) {
-        if self_.space_offense(self__cx, node, r, .None, message, SPACE_COMMAND, { c => autocorrect(mut c) }) is .Err(e) { return .Err(e) }
-    }
-    .Ok(())
-}
-
-/// `empty_offenses(node, left, right, message)`, with the cop's
-/// `empty_config` (`EnforcedStyleForEmptyBrackets`, or whatever the cop
-/// returns from `empty_config`).
-pub fn SurroundingSpace.empty_offenses<K: std.Copy + std.Hash + std.Eq>(mut self_: SurroundingSpace<K>, self__cx: SurroundingSpaceCx<K>, left: rn.tokens.Token, right: rn.tokens.Token, message: str, empty_config: Option<view str>, autocorrect: (mut rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError>) -> Result<(), rn.corrector.CorrectorError> {
-    let begin = left.begin
-    let end = right.end
-    if offending_empty_space(self__cx.file.source.raw, empty_config, left, right) {
-        if self_.empty_offense(self__cx, begin, end, message, "Use one", { c => autocorrect(mut c) }) is .Err(e) { return .Err(e) }
-    }
-    if offending_empty_no_space(empty_config, left, right) {
-        if self_.empty_offense(self__cx, begin, end, message, "Do not use", { c => autocorrect(mut c) }) is .Err(e) { return .Err(e) }
-    }
-    .Ok(())
-}
-
-/// `empty_offense(node, range, message, command)`: corrected by the
-/// node's `autocorrect` every time (no `ignore_node`).
-pub fn SurroundingSpace.empty_offense<K: std.Copy + std.Hash + std.Eq>(mut self_: SurroundingSpace<K>, self__cx: SurroundingSpaceCx<K>, begin: u64, end: u64, message: str, command: str, autocorrect: (mut rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError>) -> Result<(), rn.corrector.CorrectorError> {
-    if self_.locations.contains((begin, end)) { return .Ok(()) }
-    let _ = self_.locations.insert((begin, end))
-    let corrector: Option<rn.corrector.Corrector> = .None
-    if self__cx.file.enabled_lines(self__cx.cop_name, begin, end) {
-        let c = rn.corrector.Corrector.new(self__cx.file.source.raw.len())
-        if autocorrect(mut c) is .Err(e) { return .Err(e) }
-        if !c.is_empty() { corrector = .Some(move c) }
-    }
-    push(mut self_, self__cx.cop_name.to_owned(), begin, end, format_command(message, command), move corrector)
-    .Ok(())
-}
-
-fn push<K: std.Copy + std.Hash + std.Eq>(mut self_: SurroundingSpace<K>, move cop_name: str, begin: u64, end: u64, move message: str, move corrector: Option<rn.corrector.Corrector>) {
-    let correctable = corrector.is_some()
-    self_.offenses.push(rn.offense.Offense {
-        cop_name: move cop_name,
-        severity: self_.severity,
-        message: move message,
-        begin,
-        end,
-        correctable,
-        corrector: move corrector,
-        ..rn.offense.Offense.default()
-    })
-}
-
-
-/// `SpaceCorrector.empty_corrections(processed_source, corrector,
-/// empty_config, left, right)`.
-pub fn empty_corrections(src: [u8], mut corrector: rn.corrector.Corrector, empty_config: Option<view str>, left: rn.tokens.Token, right: rn.tokens.Token) -> Result<(), rn.corrector.CorrectorError> {
-    let begin = left.end
-    let end = right.begin
-    if offending_empty_space(src, empty_config, left, right) {
-        if corrector.remove(begin, end) is .Err(e) { return .Err(e) }
-        if corrector.insert_after(left.begin, left.end, b" ") is .Err(e) { return .Err(e) }
-    } else if offending_empty_no_space(empty_config, left, right) {
-        if corrector.remove(begin, end) is .Err(e) { return .Err(e) }
+/// `no_space_offenses` or `space_offenses`, corrected by `remove_space` or
+/// `add_space`.
+pub fn Pair.check(pair: Pair, style: Spacing, start_ok: bool, end_ok: bool, mut offenses: SpaceOffenses) -> Result<(), rn.corrector.CorrectorError> {
+    let source = pair.file.source.raw
+    let left_blank = is_blank(source[pair.left.end])
+    let right_blank = is_blank(source[pair.right.begin - 1])
+    match style {
+        .NoSpace => {
+            if left_blank && !start_ok { pair.space_offense(pair.left, .Right, mut offenses, { corrector => pair.remove_space(mut corrector) })? }
+            if right_blank && !end_ok { pair.space_offense(pair.right, .Left, mut offenses, { corrector => pair.remove_space(mut corrector) })? }
+        }
+        .Space => {
+            if !left_blank && !start_ok { pair.space_offense(pair.left, .None, mut offenses, { corrector => pair.add_space(mut corrector) })? }
+            if !right_blank && !end_ok { pair.space_offense(pair.right, .None, mut offenses, { corrector => pair.add_space(mut corrector) })? }
+        }
     }
     .Ok(())
 }
 
-/// `SpaceCorrector.remove_space(processed_source, corrector, left, right)`.
-/// The check is `space_after?`/`space_before?` (any `\s`), the removed range
-/// only spaces and tabs (empty, so a no-op, for a newline).
-pub fn remove_space(src: [u8], mut corrector: rn.corrector.Corrector, left: rn.tokens.Token, right: rn.tokens.Token) -> Result<(), rn.corrector.CorrectorError> {
-    if space_after(src, left) {
-        let (b, e) = side_space_range(src, left.begin, left.end, .Right, false)
-        if corrector.remove(b, e) is .Err(e) { return .Err(e) }
+/// `space_offense`: unwanted space to one side of `bracket`, or space missing
+/// at it (`.None`). The first offense of a pair that no directive disables
+/// carries the correction of both sides, the other one none.
+pub fn Pair.space_offense(pair: Pair, bracket: rn.tokens.Token, side: Side, mut offenses: SpaceOffenses, correct: (mut rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError>) -> Result<(), rn.corrector.CorrectorError> {
+    let source = pair.file.source.raw
+    let (begin, end) = side_space_range(source, bracket.begin, bracket.end, side, false)
+    if !offenses.locations.insert((begin, end)) { return .Ok(()) }
+    let command = if side is .None { "Use" } else { "Do not use" }
+    let offense = rn.offense.Offense.new(pair.cop.to_owned(), "$command ${pair.message}", begin, end)
+    if offenses.corrected != .Some(pair.left.begin) && pair.file.enabled_lines(pair.cop, begin, end) {
+        let corrector = rn.corrector.Corrector.new(source.len())
+        correct(mut corrector)?
+        offenses.corrected = .Some(pair.left.begin)
+        offense = offense.corrected_with(move corrector)
     }
-    if !space_before(src, right) { return .Ok(()) }
-    let (b, e) = side_space_range(src, right.begin, right.end, .Left, false)
-    corrector.remove(b, e)
+    offenses.found.push(move offense)
+    .Ok(())
 }
 
-/// `SpaceCorrector.add_space(processed_source, corrector, left, right)`.
-pub fn add_space(src: [u8], mut corrector: rn.corrector.Corrector, left: rn.tokens.Token, right: rn.tokens.Token) -> Result<(), rn.corrector.CorrectorError> {
-    if !space_after(src, left) {
-        if corrector.insert_after(left.begin, left.end, b" ") is .Err(e) { return .Err(e) }
+/// `SpaceCorrector.remove_space`.
+priv fn Pair.remove_space(pair: Pair, mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
+    let source = pair.file.source.raw
+    corrector.remove(pair.left.end, space_end(source, pair.left.end, false))?
+    corrector.remove(space_start(source, pair.right.begin, false), pair.right.begin)
+}
+
+/// `SpaceCorrector.add_space`.
+priv fn Pair.add_space(pair: Pair, mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
+    let tokens = pair.file.tokens()
+    if !tokens.space_after(pair.left) { corrector.insert_after(pair.left.begin, pair.left.end, " ")? }
+    if !tokens.space_before(pair.right) { corrector.insert_before(pair.right.begin, pair.right.end, " ")? }
+    .Ok(())
+}
+
+/// `empty_offenses` for a pair with nothing between its brackets, corrected by
+/// `empty_corrections`.
+pub fn Pair.check_empty(pair: Pair, style: Option<Spacing>, message: str, mut offenses: SpaceOffenses) -> Result<(), rn.corrector.CorrectorError> {
+    let (left, right) = (pair.left, pair.right)
+    match style {
+        .Some(.Space) => {
+            if right.begin == left.end + 1 && pair.file.source.raw[left.end] == ' ' { return .Ok(()) }
+            offenses.add(pair.file, pair.cop, left.begin, right.end, "Use one $message", { corrector =>
+                corrector.remove(left.end, right.begin)?
+                corrector.insert_after(left.begin, left.end, " ")
+            })
+        }
+        .Some(.NoSpace) => {
+            if right.begin == left.end { return .Ok(()) }
+            offenses.add(pair.file, pair.cop, left.begin, right.end, "Do not use $message", { corrector => corrector.remove(left.end, right.begin) })
+        }
+        .None => .Ok(())
     }
-    if space_before(src, right) { return .Ok(()) }
-    corrector.insert_before(right.begin, right.end, b" ")
 }

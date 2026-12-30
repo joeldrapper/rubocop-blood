@@ -1,126 +1,98 @@
 namespace rn.cops.layout_block_alignment
 
-/// (line, 0-based column, message, correctable) per offense, and the
-/// source with every offense's edits applied.
-priv fn run(src: str, options: str) -> (Vec<(u64, u64, str, bool)>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
-    let src = std.bytes.of_str(src)
-    let run_ = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n${options}", COP_NAME, src)
-    let offenses = run_.offenses.clone()
-    rs.seq.sort_by_key(mut offenses, { o => o.begin })
-    let source = rn.source.SourceFile.from_bytes("t.rb", src.clone())
-    let idx = source.line_index()
-    let summary: Vec<(u64, u64, str, bool)> = []
-    for o in offenses {
-        let (l, c) = idx.line_col(o.begin)
-        summary.push((l, c, o.message.clone(), o.correctable))
-    }
-    (move summary, rs.opt.unwrap(rs.bytes.utf8(corrected(src, offenses))))
-}
-
-/// `src» with every offense's correction applied, last edit first.
-priv fn corrected(src: [u8], offenses: [rn.offense.Offense]) -> Vec<u8> {
-    let edits: Vec<(u64, u64, Vec<u8>)> = []
-    for o in offenses {
-        if o.corrector is .Some(c) {
-            for e in c.as_replacements() { edits.push((e.0, e.1, e.2.clone())) }
-        } else {
-            for e in o.edits { edits.push((e.begin, e.end, e.replacement.clone())) }
+/// Every offense as its message, and the source with all of them corrected.
+priv fn run(source: str, options: str) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let messages: Vec<str> = []
+    let raw = std.bytes.of_str(source)
+    let corrected: Vec<u8> = []
+    let at: u64 = 0
+    for offense in rn.cops.mixins.alignment.found(options, COP_NAME, source) {
+        assert !offense.edits.is_empty()
+        for (begin, end, replacement) in offense.edits {
+            corrected.push_bytes(raw[at..begin])
+            corrected.push_bytes(replacement)
+            at = end
         }
+        messages.push(offense.message.clone())
     }
-    rs.seq.sort_by_key(mut edits, { e => e.0 })
-    let out = src.to_vec()
-    let i = edits.len()
-    while i > 0 {
-        i -= 1
-        rs.bytes.splice(mut out, edits[i].0, edits[i].1, edits[i].2)
-    }
-    move out
+    corrected.push_bytes(raw[at..])
+    (move messages, std.text.from_utf8_lossy(corrected))
 }
 
-priv fn style(s: str) -> str { "Layout/BlockAlignment:\n  EnforcedStyleAlignWith: ${s}\n" }
+priv fn style(name: str) -> str { "Layout/BlockAlignment:\n  EnforcedStyleAlignWith: $name\n" }
 
-/// `do...end» and `{...}», chains across lines, an op-assign and a masgn,
-/// `_1»/`it» blocks and `&.» chains.
+/// `do...end` and `{...}`, chains across lines, an op-assign and a masgn, `_1`
+/// and `it` blocks, and `&.` chains.
 priv const MIXED: str = "foo.bar\n  .each do\n    baz\n      end\nx = foo.map { |y|\n  y\n    }\na += foo do\n  end\na, b = foo do\n  end\nfoo.each do\n  _1\n  end\nfoo&.each {\n  it }\nfoo do\n  end&.bar do\nend\nfoo do\n  end.bar do\nend\n"
-
-priv fn msg(end: str, at: (u64, u64), rest: str) -> str {
-    "`${end}` at ${at.0}, ${at.1} is not aligned with ${rest}."
-}
 
 test "either style" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let (offenses, out) = run(MIXED, style("either"))
-        assert offenses == ([
-            (4, 6, msg("end", (4, 6), "`foo.bar` at 1, 0 or `.each do` at 2, 2"), true),
-            (7, 4, msg("}", (7, 4), "`x = foo.map { |y|` at 5, 0"), true),
-            (9, 2, msg("end", (9, 2), "`a` at 8, 0"), true),
-            (11, 2, msg("end", (11, 2), "`a, b` at 10, 0"), true),
-            (14, 2, msg("end", (14, 2), "`foo.each do` at 12, 0"), true),
-            (18, 2, msg("end", (18, 2), "`foo do` at 17, 0"), true),
-            (21, 2, msg("end", (21, 2), "`foo do` at 20, 0"), true),
+        let (messages, corrected) = run(MIXED, style("either"))
+        assert messages == ([
+            "`end` at 4, 6 is not aligned with `foo.bar` at 1, 0 or `.each do` at 2, 2.",
+            "`}` at 7, 4 is not aligned with `x = foo.map { |y|` at 5, 0.",
+            "`end` at 9, 2 is not aligned with `a` at 8, 0.",
+            "`end` at 11, 2 is not aligned with `a, b` at 10, 0.",
+            "`end` at 14, 2 is not aligned with `foo.each do` at 12, 0.",
+            "`end` at 18, 2 is not aligned with `foo do` at 17, 0.",
+            "`end` at 21, 2 is not aligned with `foo do` at 20, 0.",
         ])
-        assert out == "foo.bar\n  .each do\n    baz\nend\nx = foo.map { |y|\n  y\n}\na += foo do\nend\na, b = foo do\nend\nfoo.each do\n  _1\nend\nfoo&.each {\n  it }\nfoo do\nend&.bar do\nend\nfoo do\nend.bar do\nend\n"
+        assert corrected == "foo.bar\n  .each do\n    baz\nend\nx = foo.map { |y|\n  y\n}\na += foo do\nend\na, b = foo do\nend\nfoo.each do\n  _1\nend\nfoo&.each {\n  it }\nfoo do\nend&.bar do\nend\nfoo do\nend.bar do\nend\n"
     }
 }
 
 test "start of block style" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let (offenses, out) = run(MIXED, style("start_of_block"))
-        assert offenses == ([
-            (4, 6, msg("end", (4, 6), "`.each do` at 2, 2"), true),
-            (7, 4, msg("}", (7, 4), "`x = foo.map { |y|` at 5, 0"), true),
-            (9, 2, msg("end", (9, 2), "`a += foo do` at 8, 0"), true),
-            (11, 2, msg("end", (11, 2), "`a, b = foo do` at 10, 0"), true),
-            (14, 2, msg("end", (14, 2), "`foo.each do` at 12, 0"), true),
-            (18, 2, msg("end", (18, 2), "`foo do` at 17, 0"), true),
-            (19, 0, msg("end", (19, 0), "`end&.bar do` at 18, 2"), true),
-            (21, 2, msg("end", (21, 2), "`foo do` at 20, 0"), true),
-            (22, 0, msg("end", (22, 0), "`end.bar do` at 21, 2"), true),
+        let (messages, corrected) = run(MIXED, style("start_of_block"))
+        assert messages == ([
+            "`end` at 4, 6 is not aligned with `.each do` at 2, 2.",
+            "`}` at 7, 4 is not aligned with `x = foo.map { |y|` at 5, 0.",
+            "`end` at 9, 2 is not aligned with `a += foo do` at 8, 0.",
+            "`end` at 11, 2 is not aligned with `a, b = foo do` at 10, 0.",
+            "`end` at 14, 2 is not aligned with `foo.each do` at 12, 0.",
+            "`end` at 18, 2 is not aligned with `foo do` at 17, 0.",
+            "`end` at 19, 0 is not aligned with `end&.bar do` at 18, 2.",
+            "`end` at 21, 2 is not aligned with `foo do` at 20, 0.",
+            "`end` at 22, 0 is not aligned with `end.bar do` at 21, 2.",
         ])
-        assert out == "foo.bar\n  .each do\n    baz\n  end\nx = foo.map { |y|\n  y\n}\na += foo do\nend\na, b = foo do\nend\nfoo.each do\n  _1\nend\nfoo&.each {\n  it }\nfoo do\nend&.bar do\n  end\nfoo do\nend.bar do\n  end\n"
+        assert corrected == "foo.bar\n  .each do\n    baz\n  end\nx = foo.map { |y|\n  y\n}\na += foo do\nend\na, b = foo do\nend\nfoo.each do\n  _1\nend\nfoo&.each {\n  it }\nfoo do\nend&.bar do\n  end\nfoo do\nend.bar do\n  end\n"
     }
 }
 
 test "start of line style" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let (offenses, _) = run(MIXED, style("start_of_line"))
-        assert offenses[0] == (4, 6, msg("end", (4, 6), "`foo.bar` at 1, 0"), true)
-        assert offenses.len() == 7
+        let (messages, _) = run(MIXED, style("start_of_line"))
+        assert messages[0] == "`end` at 4, 6 is not aligned with `foo.bar` at 1, 0."
+        assert messages.len() == 7
     }
 }
 
 test "do on an argument continuation line" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let src = "foo(a,\n    b) do\n  x\n    end\nfoo a,\n    b do\n  x\nend\n"
-        let (offenses, _) = run(src, style("either"))
-        assert (offenses.is_empty())
-        let (offenses, out) = run(src, style("start_of_block"))
-        assert offenses == ([
-            (4, 4, msg("end", (4, 4), "`foo(a,` at 1, 0"), true),
-            (8, 0, msg("end", (8, 0), "`b do` at 6, 4"), true),
-        ])
-        assert out == "foo(a,\n    b) do\n  x\nend\nfoo a,\n    b do\n  x\n    end\n"
+        let source = "foo(a,\n    b) do\n  x\n    end\nfoo a,\n    b do\n  x\nend\n"
+        let (messages, _) = run(source, style("either"))
+        assert messages.is_empty()
+        let (messages, corrected) = run(source, style("start_of_block"))
+        assert messages == ["`end` at 4, 4 is not aligned with `foo(a,` at 1, 0.", "`end` at 8, 0 is not aligned with `b do` at 6, 4."]
+        assert corrected == "foo(a,\n    b) do\n  x\nend\nfoo a,\n    b do\n  x\n    end\n"
     }
 }
 
 test "tabs replace the indentation" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let src = "def m\n\tfoo.each do\n\t\tbar\n\t\t  end\n\tx = 1; y.map do\n\tend\nend\n"
+        let source = "def m\n\tfoo.each do\n\t\tbar\n\t\t  end\n\tx = 1; y.map do\n\tend\nend\n"
         let tabs = "Layout/IndentationStyle:\n  EnforcedStyle: tabs\n"
-        let (offenses, out) = run(src, "${style("start_of_line")}${tabs}")
-        assert offenses == ([
-            (4, 4, msg("end", (4, 4), "`foo.each do` at 2, 1"), true),
-            (6, 1, msg("end", (6, 1), "`y.map do` at 5, 8"), true),
-        ])
+        let (messages, corrected) = run(source, "${style("start_of_line")}$tabs")
+        assert messages == ["`end` at 4, 4 is not aligned with `foo.each do` at 2, 1.", "`end` at 6, 1 is not aligned with `y.map do` at 5, 8."]
         // The second anchor does not begin its line: spaces are added.
-        assert out == "def m\n\tfoo.each do\n\t\tbar\n\tend\n\tx = 1; y.map do\n\t       end\nend\n"
+        assert corrected == "def m\n\tfoo.each do\n\t\tbar\n\tend\n\tx = 1; y.map do\n\t       end\nend\n"
     }
 }
 
 test "crlf source" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
-        let (offenses, out) = run("foo.each do\r\n  bar\r\n  end\r\n", style("either"))
-        assert offenses == ([(3, 2, msg("end", (3, 2), "`foo.each do` at 1, 0"), true)])
-        assert out == "foo.each do\r\n  bar\r\nend\r\n"
+        let (messages, corrected) = run("foo.each do\r\n  bar\r\n  end\r\n", style("either"))
+        assert messages == ["`end` at 3, 2 is not aligned with `foo.each do` at 1, 0."]
+        assert corrected == "foo.each do\r\n  bar\r\nend\r\n"
     }
 }

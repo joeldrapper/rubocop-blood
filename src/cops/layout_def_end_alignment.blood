@@ -2,173 +2,52 @@ namespace rn.cops.layout_def_end_alignment
 
 pub const COP_NAME: str = "Layout/DefEndAlignment"
 
-@derive(Copy, Eq)
-pub enum Style {
-    StartOfLine
-    Def
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutDefEndAlignment), status: rn.cops.Status.Verified, notes: "Verified 0 diffs: spec corpus (10 offenses), corpus src+default own config (0), corpus src under start_of_line, def (23), Prism 3.4 start_of_line, Prism 3.4 def+tabs+extended SupportedStyles+Severity (23); adversarial (modifier chains, csend/receiver, endless, line continuation, blocks/_1/it, heredocs, directives, CRLF, BOM, multibyte, binary, tabs; Ruby 2.7/3.3/3.4/4.0); -a/-A identical on spec corpus, adversarial, discourse and rails. Bridge: EnforcedStyleAlignWith not in SupportedStylesAlignWith (upstream raises)." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let name = options.str("EnforcedStyleAlignWith") ?? ""
+    if name != "start_of_line" && name != "def" { return .Err("unsupported EnforcedStyleAlignWith $name") }
+    // `style` raises unless the style is in `SupportedStylesAlignWith`.
+    if !options.strings("SupportedStylesAlignWith").any({ supported => supported == name }) { return .Err("EnforcedStyleAlignWith $name not supported") }
+    .Ok(.LayoutDefEndAlignment(Box.new(Configured { aligns_with_def: name == "def", blanks: rn.cops.mixins.alignment.blanks(config) })))
 }
 
-/// The cop with its configuration read.
 @derive(Copy)
-pub struct Settings {
-    style: Style
-    /// `Layout/IndentationStyle: tabs`: `align_end` indents with one tab
-    /// per column.
-    tabs: bool
+pub struct Configured {
+    /// `EnforcedStyleAlignWith: def`, not `start_of_line`.
+    priv aligns_with_def: bool
+    priv blanks: rn.cops.util.alignment_corrector.Blanks
 }
 
-/// This cop's entry ([`Cop`]).
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutDefEndAlignment), notes: "Verified 0 diffs: spec corpus (10 offenses), corpus src+default own config (0), corpus src under start_of_line, def (23), Prism 3.4 start_of_line, Prism 3.4 def+tabs+extended SupportedStyles+Severity (23); adversarial (modifier chains, csend/receiver, endless, line continuation, blocks/_1/it, heredocs, directives, CRLF, BOM, multibyte, binary, tabs; Ruby 2.7/3.3/3.4/4.0); -a/-A identical on spec corpus, adversarial, discourse and rails. Bridge: EnforcedStyleAlignWith not in SupportedStylesAlignWith (upstream raises)." }
-
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct DefEndAlignment {
-
-}
-
-pub fn DefEndAlignment.name(self_: DefEndAlignment) -> str from {} { COP_NAME }
-
-pub fn DefEndAlignment.native_autocorrect(self_: DefEndAlignment) -> bool { true }
-
-pub fn DefEndAlignment.configure(self_: DefEndAlignment, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let style = match cop_config.str("EnforcedStyleAlignWith") {
-        .Some("start_of_line") => Style.StartOfLine
-        .Some("def") => Style.Def
-        _ => {
-            return .Err("unsupported EnforcedStyleAlignWith ${rs.debug_opt((match cop_config.get("EnforcedStyleAlignWith") { .Some(v) => Option.Some(v.to_s()), .None => Option<str>.None }))}")
-        }
-    }
-    // `supported_styles` is only read to validate the style; a narrowed
-    // `SupportedStylesAlignWith` would make upstream raise.
-    let supported = cop_config.strings("SupportedStylesAlignWith")
-    let name = match style {
-        Style.StartOfLine => "start_of_line"
-        Style.Def => "def"
-    }
-    if !supported.any({ s => s == name }) { return .Err("EnforcedStyleAlignWith ${name} not supported") }
-    let tabs = (match config.for_cop("Layout/IndentationStyle") { .Some(c) => c.str("EnforcedStyle"), .None => Option<view str>.None }) == Option.Some("tabs")
-    // `Severity` and `AutoCorrect` are applied by the runner.
-    .Ok(rn.cops.ConfiguredCop.LayoutDefEndAlignmentSettings(Box.new(Settings { style, tabs })))
-}
-
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { ignored: Set.new(), offenses: Vec.new() }, WalkerCx { source: file.source, src: file.source.raw, idx: file.source.line_index(), cfg: self_ })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    let source = file.source
     let nodes = file.nodes()
-    // The old walk's `visit_branch_node_enter`: only the nodes the
-    // visitor entered (not the `=~` call of a `MatchWriteNode`, a
-    // typed field).
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.DefNode]) {
-        if !nodes.entered(id) { continue }
-        let node = nodes.node(id)
-        if node.as_call_node() is .Some(c) { w.on_send(w_cx, c) } else if node.as_def_node() is .Some(d) { w.on_def(w_cx, d) }
+    for (id, node) in nodes.of(.DefNode) {
+        let .Some(definition) = node.as_def_node() else { continue }
+        let .Some(end) = definition.end_keyword_loc() else { continue }
+        let keyword = definition.def_keyword_loc()
+        // A line continuation may put a one-line `def` below its modifier.
+        if rn.cops.util.line0(source, keyword.start()) == rn.cops.util.line0(source, end.start()) { continue }
+        let begin = if cop.aligns_with_def { keyword.start() } else { nodes.node(outermost_modifier(nodes, id)).location().start() }
+        if rn.cops.mixins.end_keyword_alignment.check(source, COP_NAME, end, (begin, keyword.end()), begin, cop.blanks) is .Some(offense) { offenses.push(offense) }
     }
-    w.offenses
+    move offenses
 }
 
-/// `def_modifier`: the `def` reached through first arguments of
-/// receiver-less sends. `top` is the visited call (Parser's `send` even when
-/// it has a literal block).
-pub fn def_modifier(call: prism.CallNode, top: bool) -> Option<prism.DefNode> {
-    if call.receiver().is_some() || call.is_safe_navigation() { return .None }
-    if !top && (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
-    let first = (match (match call.arguments() { .Some(t3_) => t3_, .None => return .None }).arguments().first() { .Some(t2_) => t2_, .None => return .None })
-    if first.as_def_node() is .Some(d) { return .Some(d) }
-    def_modifier((match first.as_call_node() { .Some(t4_) => t4_, .None => return .None }), false)
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    source: view rn.source.SourceFile
-    src: [u8]
-    idx: view rn.source.LineIndex
-    cfg: view Settings
-}
-
-pub struct Walker {
-    /// Start offsets of the `def`s claimed by a modifier (`ignore_node`).
-    ignored: Set<u64>
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Walker.line(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 { self__cx.idx.line_of(byte) }
-
-pub fn Walker.col(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 { self__cx.idx.line_col(byte).1 }
-
-/// `effective_column`: a BOM does not count on line 1.
-pub fn Walker.effective_col(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 {
-    let c = self_.col(self__cx, byte)
-    if self_.line(self__cx, byte) == 0 && self__cx.src.starts_with(b"\xEF\xBB\xBF") { c.wrapping_sub(1) } else { c }
-}
-
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
-    let .Some(def) = def_modifier(call, true) else { return }
-    let dl = def.location()
-    let (ds, de) = (dl.start(), dl.end())
-    if self_.line(self__cx, ds) == self_.line(self__cx, de) { return }
-    let kw = def.def_keyword_loc()
-    let kw = (kw.start(), kw.end())
-    let send_start = call.location().start()
-    let line_start = (send_start, kw.1)
-    self_.check(self__cx, def, kw, Option.Some(line_start), send_start)
-    let _ = self_.ignored.insert(ds)
-}
-
-pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, def: prism.DefNode) {
-    let kw = def.def_keyword_loc()
-    let kw = (kw.start(), kw.end())
-    self_.check(self__cx, def, kw, Option<(u64, u64)>.None, kw.0)
-}
-
-/// `check_end_kw_alignment`; `line_start` is the `start_of_line` range
-/// when there is a modifier (otherwise the style's range is the
-/// keyword), `modifier_at` where the outermost modifier begins.
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, def: prism.DefNode, kw: (u64, u64), line_start: Option<(u64, u64)>, modifier_at: u64) {
-    if self_.ignored.contains((def.location().start())) { return }
-    let .Some(end) = def.end_keyword_loc() else { return }
-    let end = (end.start(), end.end())
-    let align = match (self__cx.cfg.style, line_start) {
-        (Style.StartOfLine, .Some(r)) => r
-        _ => kw
+/// `outermost_def_modifier`: the first of the calls without a receiver that
+/// have each other, and at last the `def`, as their first argument.
+priv fn outermost_modifier(nodes: rn.cops.nodes.NodeIndex, definition: u32) -> u32 {
+    let at = definition
+    while nodes.parent(at) is .Some(arguments) && arguments + 1 == at && nodes.kind(arguments) == .ArgumentsNode {
+        let .Some(parent) = nodes.parent(arguments) else { break }
+        let .Some(call) = nodes.node(parent).as_call_node() else { break }
+        if call.receiver().is_some() || call.is_safe_navigation() { break }
+        at = parent
+        // In Parser a call with a block is not an argument itself.
+        if call.block() is .Some(block) && block.kind() == .BlockNode { break }
     }
-    if self_.line(self__cx, align.0) == self_.line(self__cx, end.0) || self_.effective_col(self__cx, align.0) == self_.effective_col(self__cx, end.0) { return }
-    let source = self__cx.source.quote(align.0, align.1)
-    let message_state = source.state(rn.rstring.State.FORMATTED_BINARY)
-    let message = "`end` at ${self_.line(self__cx, end.0) + 1}, ${self_.col(self__cx, end.0)} is not aligned with `${source.text}` at ${self_.line(self__cx, align.0) + 1}, ${self_.col(self__cx, align.0)}."
-    // `align_end` to the outermost modifier (`start_of_line`) or the
-    // `def` itself, whose source range begins at its keyword.
-    let column = match self__cx.cfg.style {
-        Style.StartOfLine => self_.col(self__cx, modifier_at)
-        Style.Def => self_.col(self__cx, kw.0)
-    }
-    let indent = if self__cx.cfg.tabs { Vec.filled(column, 9u8) } else { Vec.filled(column, 32u8) }
-    let ls = self__cx.idx.line_start(self_.line(self__cx, end.0))
-    // `whitespace.source.strip.empty?` (`strip` also drops NULs).
-    let blank = ({
-        let o6_ = true
-        for x5_ in self__cx.src[ls..end.0] {
-            let b = x5_
-            if !(match b {
-                ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' | 0 => true
-                _ => false
-            }) {
-                o6_ = false
-                break
-            }
-        }
-        o6_
-    })
-    let edit = if blank {
-        rn.offense.Edit { begin: ls, end: end.0, replacement: indent.clone(), replacement_json: Option<rn.offense.ReplacementJson>.None }
-    } else {
-        let r: Vec<u8> = ['\n']
-        rs.bytes.extend(mut r, indent)
-        rn.offense.Edit { begin: end.0, end: end.0, replacement: r, replacement_json: Option<rn.offense.ReplacementJson>.None }
-    }
-    // Replacing an empty prefix with nothing leaves the corrector empty,
-    // which makes the offense `:unsupported` (not correctable).
-    let empty = edit.begin == edit.end && edit.replacement.is_empty()
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, message_state, begin: end.0, end: end.1, correctable: !empty, edits: if empty { [] } else { [edit] }, corrector: rn.cops.util.alignment_corrector.corrector(self__cx.src, { c => ({
-        rn.cops.util.alignment_corrector.align_end_into(mut c, self__cx.src, ls, end.0, indent)
-    }) }), ..rn.offense.Offense.default() })
+    at
 }

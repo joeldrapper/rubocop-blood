@@ -1,164 +1,104 @@
 namespace rn.cops.layout_space_inside_reference_brackets
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideReferenceBrackets), status: rn.cops.Status.Verified, notes: "Built on the shared `SurroundingSpace` mixin (`src/cops/mixins`); all four style combinations and native autocorrect (-a/-A) diffed clean.", ..rn.cops.Cop.BRIDGE }
-
 pub const COP_NAME: str = "Layout/SpaceInsideReferenceBrackets"
 
-pub const MSG: str = "%<command>s space inside reference brackets."
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideReferenceBrackets), status: rn.cops.Status.Verified, notes: "Built on the shared `SurroundingSpace` mixin (`src/cops/mixins`); all four style combinations and native autocorrect (-a/-A) diffed clean." }
 
-pub const EMPTY_MSG: str = "%<command>s space inside empty reference brackets."
+pub const AUTOCORRECTS: bool = true
 
-/// The native-cop hook.
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigurableEnforcedStyle#style` raises for a style missing from
+    // `SupportedStyles`, which the bridge reproduces.
+    let style = if options.get("EnforcedStyle") is .Some(value) { value.to_s() } else { return .Err("no EnforcedStyle") }
+    let supported = options.strings("SupportedStyles")
+    if (style != "space" && style != "no_space") || !supported.contains(style) { return .Err("unsupported EnforcedStyle $style") }
+    .Ok(.LayoutSpaceInsideReferenceBrackets(Box.new(Configured {
+        style: if style == "space" { .Space } else { .NoSpace },
+        empty_style: rn.cops.mixins.surrounding_space.Spacing.from_config(options, "EnforcedStyleForEmptyBrackets"),
+    })))
+}
+
 @derive(Copy)
-pub struct SpaceInsideReferenceBrackets {
-
+pub struct Configured {
+    style: rn.cops.mixins.surrounding_space.Spacing
+    empty_style: Option<rn.cops.mixins.surrounding_space.Spacing>
 }
 
-@derive(Default)
-pub struct Cfg {
-    /// `EnforcedStyle: no_space` (otherwise `space`).
-    no_space: bool
-    /// `cop_config['EnforcedStyleForEmptyBrackets']` (compared with strings).
-    empty_config: Option<str>
-}
-
-pub fn SpaceInsideReferenceBrackets.name(self_: SpaceInsideReferenceBrackets) -> str from {} { COP_NAME }
-
-pub fn SpaceInsideReferenceBrackets.native_autocorrect(self_: SpaceInsideReferenceBrackets) -> bool { true }
-
-pub fn SpaceInsideReferenceBrackets.configure(self_: SpaceInsideReferenceBrackets, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `ConfigurableEnforcedStyle#style`: raises for a style missing from
-    // `SupportedStyles`; the bridge reproduces that.
-    let style = (match cop_config.get("EnforcedStyle") { .Some(v) => Option.Some(v.to_s()), .None => Option<str>.None })
-    let supported = cop_config.strings("SupportedStyles")
-    let no_space = if style is .Some(s) && (s is "space" | "no_space") && supported.any({ x => x == s }) {
-        s == "no_space"
-    } else {
-        return .Err("unsupported EnforcedStyle ${rs.debug_opt(style)}")
-    }
-    .Ok(rn.cops.ConfiguredCop.LayoutSpaceInsideReferenceBracketsCfg(Box.new(Cfg { no_space, empty_config: (match cop_config.str("EnforcedStyleForEmptyBrackets") { .Some(x2_) => Option.Some(x2_.to_owned()), .None => Option<str>.None }) })))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
-    let (ss, ss_cx) = rn.cops.mixins.surrounding_space.SurroundingSpace<(u64, u64)>.new(file, COP_NAME, rn.offense.Severity.Convention)
-    let v = Checker { ss, ss_cx }
-    let v_cx = CheckerCx { file, cfg: self_ }
+/// `on_send`, which also sees the `recv[args]` of an operator assignment and of
+/// a multiple assignment.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses = rn.cops.mixins.surrounding_space.SpaceOffenses.new()
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.IndexTargetNode]) { v.visit(v_cx, nodes.node(id)) }
-    v.ss.offenses
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
-    cfg: view Cfg
-}
-
-pub struct Checker {
-    ss_cx: rn.cops.mixins.surrounding_space.SurroundingSpaceCx<(u64, u64)>
-    ss: rn.cops.mixins.surrounding_space.SurroundingSpace<(u64, u64)>
-}
-
-/// `on_send` for a `[]`/`[]=` send spanning `begin..end` whose selector
-/// begins at `selector`.
-pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, selector: u64) needs { rn.tokens.lex.Lexer } {
-    let file = self__cx.file
-    let tokens: [rn.tokens.Token] = file.tokens().within(begin, end)
-    // left_ref_bracket
-    let found: Option<rn.tokens.Token> = .None
-    for tok in tokens {
-        if tok.left_ref_bracket() && tok.begin == selector {
-            found = .Some(tok)
-            break
+    let lines = file.source.line_index()
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .IndexTargetNode]) {
+        let .Some(reference) = Reference.of(nodes.node(id)) else { continue }
+        let tokens = file.tokens()
+        // `x.[](1)` has no brackets of its own.
+        let .Some(left) = token_at(tokens, reference.open, .tLBRACK2) else { continue }
+        let .Some(right) = token_at(tokens, reference.close, .tRBRACK) else { continue }
+        let pair = rn.cops.mixins.surrounding_space.Pair { file, cop: COP_NAME, message: "space inside reference brackets.", left: tokens.sorted_at(left), right: tokens.sorted_at(right) }
+        // The corrections never overlap, so none of them fails.
+        if right == left + 1 {
+            let _ = pair.check_empty(cop.empty_style, "space inside empty reference brackets.", mut offenses)
+        } else if lines.line_of(reference.begin) == lines.line_of(reference.end) {
+            let _ = pair.check(cop.style, false, false, mut offenses)
         }
     }
-    let .Some(left) = found else { return }
-    // closing_bracket: the `]` always lies within the node, as the
-    // node ends at or after it.
-    let .Some(right) = closing_bracket(tokens, left) else { return }
-    let src: [u8] = file.source.raw
-    let empty_config: Option<view str> = match self__cx.cfg.empty_config {
-        .Some(s) => .Some(s)
-        .None => .None
-    }
-    let no_space = self__cx.cfg.no_space
-    let node = (begin, end)
-    // An `Err` is a `ClobberingError` upstream's corrector would raise;
-    // these edits never overlap.
-    if rn.cops.mixins.surrounding_space.empty_brackets(tokens, left, right) {
-        let _ = self_.ss.empty_offenses(self_.ss_cx, left, right, EMPTY_MSG, empty_config, { x7_ => on_send_autocorrect(tokens, left, right, src, empty_config, no_space, mut x7_) })
-        return
-    }
-    let index = file.source.line_index()
-    // node.multiline?
-    if index.line_of(begin) != index.line_of(end) { return }
-    let _ = if no_space {
-        self_.ss.no_space_offenses(self_.ss_cx, node, Option.Some(left), Option.Some(right), MSG, false, false, { x8_ => on_send_autocorrect(tokens, left, right, src, empty_config, no_space, mut x8_) })
-    } else {
-        self_.ss.space_offenses(self_.ss_cx, node, Option.Some(left), Option.Some(right), MSG, false, false, { x9_ => on_send_autocorrect(tokens, left, right, src, empty_config, no_space, mut x9_) })
-    }
+    offenses.found
 }
 
-/// The index part (`recv[args]`) of an index op-assignment or target.
-pub fn Checker.on_index(mut self_: Checker, self__cx: CheckerCx, receiver: Option<prism.Node>, call_operator: Option<prism.Location>, opening: prism.Location, closing: prism.Location) needs { rn.tokens.lex.Lexer } {
-    if (match call_operator { .Some(l) => l.as_slice() == b"&.", .None => false }) { return }
-    let begin = (match receiver { .Some(r) => r.location().start().to_u32(), .None => opening.start().to_u32() }).to_u64()
-    self_.on_send(self__cx, begin, closing.end(), opening.start())
-}
-
-/// `closing_bracket(tokens, opening_bracket)`.
-pub fn closing_bracket(tokens: [rn.tokens.Token], opening: rn.tokens.Token) -> Option<rn.tokens.Token> {
-    let i = (match rn.cops.mixins.surrounding_space.index_of(tokens, opening) { .Some(t10_) => t10_, .None => return .None })
-    let depth: i64 = 0i64
-    for t in tokens[i..] {
-        if t.left_bracket() { depth += 1 }
-        if t.right_bracket() {
-            depth -= 1
-            if depth == 0 { return .Some(t) }
-        }
+/// The index of the token of `kind` that begins at `begin`. The empty options of
+/// a regexp literal can come before it.
+priv fn token_at(tokens: rn.tokens.Tokens, begin: u64, kind: rn.tokens.Kind) -> Option<u64> {
+    let index = tokens.first_index_of(begin)?
+    while index < tokens.len() && tokens.sorted_at(index).begin == begin {
+        if tokens.sorted_at(index).kind == kind { return .Some(index) }
+        index += 1
     }
     .None
 }
 
-/// Parser's `send` expression of a call: without a literal block.
-pub fn send_end(call: prism.CallNode) -> u64 {
-    if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) {
-        (rs.seq.max(({
-            let o13_: Vec<u32> = []
-            for y15_ in [(match call.closing_loc() { .Some(l) => Option.Some(l.end().to_u32()), .None => Option<u32>.None }), (match call.arguments() { .Some(a) => Option.Some(a.location().end().to_u32()), .None => Option<u32>.None }), (match call.message_loc() { .Some(l) => Option.Some(l.end().to_u32()), .None => Option<u32>.None }), (match call.receiver() { .Some(r) => Option.Some(r.location().end().to_u32()), .None => Option<u32>.None })] {
-                if y15_ is .Some(x14_) { o13_.push(x14_) }
-            }
-            o13_
-        })) ?? call.location().end().to_u32()).to_u64()
-    } else { call.location().end() }
+/// A `[]` or `[]=` send: its range, and where its brackets are.
+@derive(Copy)
+priv struct Reference {
+    begin: u64
+    end: u64
+    open: u64
+    close: u64
 }
 
-/// What the old visitor did for each node before recursing (the walk
-/// itself is the shared one).
-pub fn Checker.visit(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rn.tokens.lex.Lexer } {
-    if node.as_call_node() is .Some(node) {
-        let name = node.name().as_slice()
-        if (name == b"[]" || name == b"[]=") && !node.is_safe_navigation() && node.message_loc() is .Some(selector) {
-            self_.on_send(self__cx, node.location().start(), send_end(node), selector.start())
+priv fn Reference.of(node: prism.Node) -> Option<Reference> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            let name = call.name().as_slice()
+            if (name != b"[]" && name != b"[]=") || call.is_safe_navigation() { return .None }
+            let (begin, end) = rn.shapes.send_range(call)
+            .Some(Reference { begin, end, open: call.opening_loc()?.start(), close: call.closing_loc()?.start() })
         }
-    } else if node.as_index_operator_write_node() is .Some(node) {
-        self_.on_index(self__cx, node.receiver(), node.call_operator_loc(), node.opening_loc(), node.closing_loc())
-    } else if node.as_index_or_write_node() is .Some(node) {
-        self_.on_index(self__cx, node.receiver(), node.call_operator_loc(), node.opening_loc(), node.closing_loc())
-    } else if node.as_index_and_write_node() is .Some(node) {
-        self_.on_index(self__cx, node.receiver(), node.call_operator_loc(), node.opening_loc(), node.closing_loc())
-    } else if node.as_index_target_node() is .Some(node) {
-        self_.on_index(self__cx, Option.Some(node.receiver()), Option<prism.Location>.None, node.opening_loc(), node.closing_loc())
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Reference.new(write.receiver(), write.opening_loc(), write.closing_loc()))
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Reference.new(write.receiver(), write.opening_loc(), write.closing_loc()))
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Reference.new(write.receiver(), write.opening_loc(), write.closing_loc()))
+        }
+        _ => {
+            let target = node.as_index_target_node()?
+            .Some(Reference.new(.Some(target.receiver()), target.opening_loc(), target.closing_loc()))
+        }
     }
 }
 
-pub fn on_send_autocorrect(tokens: [rn.tokens.Token], left: rn.tokens.Token, right: rn.tokens.Token, src: [u8], empty_config: Option<view str>, no_space: bool, mut c: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
-    if rn.cops.mixins.surrounding_space.empty_brackets(tokens, left, right) {
-        rn.cops.mixins.surrounding_space.empty_corrections(src, mut c, empty_config, left, right)
-    } else if no_space {
-        rn.cops.mixins.surrounding_space.remove_space(src, mut c, left, right)
-    } else {
-        rn.cops.mixins.surrounding_space.add_space(src, mut c, left, right)
-    }
+priv fn Reference.new(receiver: Option<prism.Node>, open: prism.Location, close: prism.Location) -> Reference {
+    let begin = if receiver is .Some(node) { node.location().start() } else { open.start() }
+    Reference { begin, end: close.end(), open: open.start(), close: close.start() }
 }
