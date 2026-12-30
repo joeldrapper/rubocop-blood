@@ -6,44 +6,42 @@ pub const MSG: str = "Duplicate `rescue` exception detected."
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintDuplicateRescueException), notes: "0 diffs: spec corpus (6), corpus own/default config (0 offenses), adversarial edges at Ruby 3.4 (Prism) and 2.7 (Parser: splats, ::Const, calls, def/defs/block/lambda/class/module/sclass bodies, nested begin, rescue modifier, `=> e`, heredocs, literals) (187); no options, no autocorrect; Parser exception equality via util::ParserEq" }
 
-@derive(Copy)
-pub struct DuplicateRescueException {
-
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDuplicateRescueException(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
 }
 
 @derive(Copy)
-pub struct Cfg {
-
+pub struct Configured {
+    whitequark: bool
 }
 
-pub fn DuplicateRescueException.name(self_: DuplicateRescueException) -> str from {} { COP_NAME }
-
-pub fn DuplicateRescueException.configure(self_: DuplicateRescueException, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintDuplicateRescueExceptionCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
-    let whitequark = file.config.parser_engine() == "parser_whitequark"
-    let enc = file.source.encoding()
-    let c = Checker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), stale_heredoc_hash: whitequark, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, offenses: [] }
-    for (_, n) in file.nodes().of(prism.Kind.BeginNode) { c.check_begin(rs.opt.unwrap(n.as_begin_node())) }
-    c.offenses
-}
-
-pub struct Checker {
-    eq: rn.cops.util.parser_eq.ParserEq
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Checker.check_begin(mut self_: Checker, node: prism.BeginNode) needs { std.sys.Env } {
-    let previous: Set<Vec<u8>> = Set.new()
-    let resbody = node.rescue_clause()
-    while resbody is .Some(r) {
-        for exception in r.exceptions().iter() {
-            if previous.insert(self_.eq.sexp(exception)) { continue }
-            let l = exception.location()
-            self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), l.start(), l.end(), Option<Vec<rn.offense.Edit>>.None))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    eq.stale_heredoc_hash = cop.whitequark
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.BeginNode) {
+        let .Some(body) = nodes.node(id).as_begin_node() else { continue }
+        let exceptions = rescued(body)
+        if exceptions.len() < 2 { continue }
+        let seen: Set<Vec<u8>> = Set.new()
+        for exception in exceptions {
+            if seen.insert(eq.sexp(exception)) { continue }
+            let range = exception.location()
+            offenses.push(rn.offense.Offense.new(COP_NAME, MSG.clone(), range.start(), range.end()).with_severity(.Warning))
         }
-        resbody = r.subsequent()
     }
+    move offenses
+}
+
+/// The exceptions of every `rescue` of `body`.
+priv fn rescued(body: prism.BeginNode) -> Vec<prism.Node> {
+    let exceptions: Vec<prism.Node> = []
+    let clause = body.rescue_clause()
+    while clause is .Some(branch) {
+        let list = branch.exceptions()
+        for i in 0..list.len() { exceptions.push(list.at(i)) }
+        clause = branch.subsequent()
+    }
+    move exceptions
 }
