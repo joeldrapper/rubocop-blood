@@ -4,1086 +4,551 @@ pub const COP_NAME: str = "Style/AccessModifierDeclarations"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleAccessModifierDeclarations), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 5 src + 5 default repos, difftest -a/-A (rails, mastodon, discourse, spec corpus); copdiff and -a/-A file diffs under EnforcedStyle inline, each AllowModifiersOn* false, and inline with each false (default repos, spec corpus, edge cases at Ruby 3.4 and 4.0: comments, CRLF, heredocs, blocks, Struct.new, nested classes, attrs, alias_method, disable comments); Parser comment association reproduced for statements only" }
 
-pub const MODIFIERS: [[u8]; 4] = [b"private", b"protected", b"public", b"module_function"]
+pub const AUTOCORRECTS: bool = true
 
-pub const ATTRS: [[u8]; 4] = [b"attr", b"attr_reader", b"attr_writer", b"attr_accessor"]
-
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct AccessModifierDeclarations {
-
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleAccessModifierDeclarations(Box.new(Configured {
+        is_inline: rn.cops.mixins.configurable_formatting.enforced_style(options)? == "inline"
+        allows_symbols: is_set(options, "AllowModifiersOnSymbols")
+        allows_attrs: is_set(options, "AllowModifiersOnAttrs")
+        allows_alias_method: is_set(options, "AllowModifiersOnAliasMethod")
+        inlines_command_bodies: config.target_ruby_version() >= 4.0
+        safe: rn.cops.util.safe_autocorrect.of(options)
+    })))
 }
 
-@derive(Copy, Eq)
-pub enum Style {
-    Group
-    Inline
-}
+priv fn is_set(options: rn.config.config.CopConfig, name: str) -> bool { options.get(name) is .Some(value) && value.truthy() }
 
 @derive(Copy)
 pub struct Configured {
-    style: Style
-    symbols: bool
-    attrs: bool
-    alias: bool
-    ruby_lt_4: bool
+    /// `EnforcedStyle` is `inline`, not `group`.
+    is_inline: bool
+    allows_symbols: bool
+    allows_attrs: bool
+    allows_alias_method: bool
+    /// `private def foo = bar baz` parses from Ruby 4.0 on.
+    inlines_command_bodies: bool
     safe: bool
 }
 
-pub fn AccessModifierDeclarations.name(self_: AccessModifierDeclarations) -> str from {} { COP_NAME }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache, std.sys.Env } {
+    let modifiers: Vec<Modifier> = []
+    for (id, call) in file.nodes().calls() {
+        if !is_access_modifier(call) || rn.shapes.has_parser_args(call) == cop.is_inline { continue }
+        if cop.offending_modifier(file, id, move call) is .Some(modifier) { modifiers.push(move modifier) }
+    }
+    if modifiers.is_empty() { return [] }
 
-pub fn AccessModifierDeclarations.configure(self_: AccessModifierDeclarations, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let style = match (match cop_config.get("EnforcedStyle") { .Some(v) => v.as_str(), .None => Option<view str>.None }) {
-        .Some("group") => Style.Group
-        .Some("inline") => Style.Inline
-        other => return .Err("unsupported EnforcedStyle ${rs.debug_opt_view(other)}")
+    let correction = Correction { source: file.source, comments: associated_comments(file) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for modifier in modifiers {
+        if cop.offense(file, modifier, correction) is .Some(offense) { offenses.push(move offense) }
     }
-    if cop_config.get("SupportedStyles").is_some() {
-        let supported = cop_config.strings("SupportedStyles")
-        let name = if style == Style.Group { "group" } else { "inline" }
-        if !supported.any({ s => s == name }) { return .Err("EnforcedStyle not in SupportedStyles") }
-    }
-    .Ok(rn.cops.ConfiguredCop.StyleAccessModifierDeclarations(Box.new(Configured { style, symbols: configure_truthy(cop_config, "AllowModifiersOnSymbols"), attrs: configure_truthy(cop_config, "AllowModifiersOnAttrs"), alias: configure_truthy(cop_config, "AllowModifiersOnAliasMethod"), ruby_lt_4: config.target_ruby_version() < 4.0, safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+    move offenses
 }
 
-pub fn AccessModifierDeclarations.native_autocorrect(self_: AccessModifierDeclarations) -> bool { true }
+/// `access_modifier?` before its scope is looked at. With a literal block, the
+/// Parser parent is that block, which is `allowed?`.
+priv fn is_access_modifier(call: prism.CallNode) -> bool {
+    has_modifier_name(call) && call.receiver().is_none() && rn.shapes.literal_block(call).is_none()
+}
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache, std.sys.Env } {
-    if !({
-        let o3_ = false
-        for x2_ in file.nodes().calls() {
-            let (_, c) = x2_
-            if (candidate(c)) {
-                o3_ = true
-                break
-            }
-        }
-        o3_
-    }) { return [] }
-    let src = file.source
-    let idx = src.line_index()
-    let comments = associated_comments(src.raw, rn.directives.comments.comments(file.parse), idx)
-    let (w, w_cx) = (Walker { eq: rn.cops.util.parser_eq.ParserEq.for_file(file), comments, stack: [], out: [], errors: [] }, WalkerCx { cfg: self_, src, raw: src.raw, idx })
+priv fn has_modifier_name(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    name == b"private" || name == b"public" || name == b"protected" || name == b"module_function"
+}
+
+/// An access modifier in the wrong style.
+priv struct Modifier {
+    call: prism.CallNode
+    siblings: Siblings
+    /// The definitions a correction moves behind the modifier, or puts it before.
+    definitions: Vec<Child>
+    /// `loc.end` of the class or module it is in.
+    scope_end: Option<prism.Location>
+}
+
+priv fn Configured.offending_modifier(cop: Configured, file: rn.cops.FileContext, id: u32, move call: prism.CallNode) -> Option<Modifier> needs { std.sys.Env } {
+    if cop.is_allowed(call) || !rn.cops.mixins.macro_scope.in_macro_scope(file, id) { return .None }
     let nodes = file.nodes()
-    for (id, call) in nodes.calls() {
-        if !candidate(call) { continue }
-        // The old walk's stack: the branch nodes entered through
-        // `visit`, plus the kinds it pushed when reached through typed
-        // fields (unless the same node was on top), outermost first,
-        // with the call (always entered: only `MatchWriteNode#call`, an
-        // `=~`, is a typed field) on top.
-        let chain: Vec<u32> = ({
-            let o5_: Vec<u32> = []
-            for x4_ in nodes.ancestors(id) { o5_.push(x4_) }
-            o5_
-        })
-        chain.reverse()
-        chain.push(id)
-        w.stack.clear()
-        for a in chain {
-            let n = nodes.node(a)
-            let typed = match (nodes.kind(a)) {
-                prism.Kind.StatementsNode | prism.Kind.ArgumentsNode | prism.Kind.ElseNode | prism.Kind.BlockNode | prism.Kind.BlockArgumentNode | prism.Kind.EnsureNode | prism.Kind.RescueNode | prism.Kind.ParametersNode => true
-                _ => false
-            }
-            if nodes.entered(a) || (typed && !(match rs.seq.last(w.stack) { .Some(t) => same(t, n), .None => false })) { w.stack.push(file.parse.at(n.index())) }
-        }
-        w.check(w_cx, call)
-    }
-    for begin in w.errors {
-        if !file.enabled_lines(COP_NAME, begin.0, begin.1) { continue }
-        let (line, column) = idx.line_col(begin.2)
-        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
-    }
-    w.out
+    let siblings = siblings_of(nodes, id)?
+    let definitions = if cop.is_inline { siblings.grouped_definitions() } else { siblings.corresponding_definitions(call) }
+    let is_offense = if cop.is_inline { cop.is_inlinable(nodes, definitions) } else { cop.is_group_offense(call, siblings) }
+    if !is_offense { return .None }
+    .Some(Modifier { call, siblings: move siblings, definitions: move definitions, scope_end: scope_end(nodes, id) })
 }
 
-/// One comment the associator may hand out.
+/// `allowed?` but for the block: `allow_modifiers_on_symbols?`,
+/// `allow_modifiers_on_attrs?`, `allow_modifiers_on_alias_method?`, or a splat
+/// that stands for unknown names.
+priv fn Configured.is_allowed(cop: Configured, modifier: prism.CallNode) -> bool {
+    if with_symbol(modifier) { return cop.allows_symbols }
+    let arguments = parser_args(modifier)
+    if arguments.any({ argument => argument.kind() == .SplatNode }) { return true }
+    if arguments.len() != 1 { return false }
+    let .Some(call) = as_send(arguments[0]) else { return false }
+    if call.receiver().is_some() { return false }
+    let name = call.name().as_slice()
+    if name == b"alias_method" { return cop.allows_alias_method && parser_args(call).len() == 2 }
+    let is_attr = name == b"attr" || name == b"attr_reader" || name == b"attr_writer" || name == b"attr_accessor"
+    cop.allows_attrs && is_attr && rn.shapes.has_parser_args(call)
+}
+
+/// `access_modifier_with_symbol?`
+fn with_symbol(modifier: prism.CallNode) -> bool {
+    let arguments = parser_args(modifier)
+    if arguments.is_empty() { return false }
+    if arguments.all({ argument => argument.kind() == .SymbolNode }) { return true }
+    if arguments.len() != 1 { return false }
+    let .Some(splat) = arguments[0].as_splat_node() else { return false }
+    let .Some(names) = splat.expression() else { return false }
+    if names.as_array_node() is .Some(array) {
+        return array.opening_loc() is .Some(opening) && (opening.as_slice().starts_with(b"%i") || opening.as_slice().starts_with(b"%I"))
+    }
+    rn.shapes.is_const(names) || as_send(names).is_some()
+}
+
+priv fn parser_args(call: prism.CallNode) -> Vec<prism.Node> { rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) }
+
+/// A Parser `send`: not `&.`, and not the call of a literal block.
+priv fn as_send(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { .None } else { .Some(call) }
+}
+
+/// A child of a Parser node. The `begin` around several statements has no node.
 @derive(Copy)
-pub struct Cmt {
+priv struct Child {
     begin: u64
     end: u64
-    line: u64
+    node: Option<prism.Node>
 }
 
-pub const WS: str = "[ \\t\\n\\x0B\\x0C\\r]"
-
-pub fn ascii_re(pat: str) -> rx.Regex needs { rx.Cache } { rs.res.unwrap(rx.compile(pat, 0)) }
-
-/// `Comment.Associator.MAGIC_COMMENT_RE`.
-pub fn MAGIC_RE() -> rx.Regex needs { rx.Cache } { ({
-    let names: str = "(?:frozen_string_literal|warn_indent|warn_past_scope)"
-    ascii_re("^#${WS}*(?:-\\*-${WS}*${names}:.*-\\*-|${WS}*${names}:.*)$$")
-}) }
-
-/// `Parser::Source.Buffer.ENCODING_RE`.
-pub fn ENCODING_RE() -> rx.Regex needs { rx.Cache } { ({
-    ascii_re("[ \\t\\n\\x0B\\x0C\\r#](?:en)?coding${WS}*[:=]${WS}*[A-Za-z0-9_-]")
-}) }
-
-/// The file's comments minus those `advance_through_directives` skips
-/// (never associated with any node).
-pub fn associated_comments(raw: [u8], all_: [rn.directives.comments.Comment], idx: rn.source.LineIndex) -> Vec<Cmt> needs { rx.Cache } {
-    let skip: u64 = 0
-    if (match associated_comments_text(all_, raw, skip) { .Some(t) => t.starts_with(b"#!"), .None => false }) { skip += 1 }
-    if (match associated_comments_text(all_, raw, skip) { .Some(t) => MAGIC_RE().is_match(t), .None => false }) { skip += 1 }
-    if (match associated_comments_text(all_, raw, skip) { .Some(t) => ENCODING_RE().is_match(t), .None => false }) { skip += 1 }
-    ({
-        let o7_: Vec<Cmt> = []
-        for c in all_[skip..] {
-            let x6_ = Cmt { begin: c.begin, end: c.end, line: idx.line_of(c.begin) }
-            o7_.push(x6_)
-        }
-        o7_
-    })
+priv fn child(move node: prism.Node) -> Child {
+    let range = node.location()
+    Child { begin: range.start(), end: range.end(), node: .Some(node) }
 }
 
-/// Where a node's leading comments may start.
-@derive(Copy)
-pub enum Bound {
-    /// Anything before the node (the root).
+priv fn Child.send(child: Child) -> Option<prism.CallNode> { as_send(child.node?) }
+
+/// The `def` it is, but for one with a receiver.
+priv fn Child.definition(child: Child) -> Option<prism.DefNode> {
+    let definition = child.node?.as_def_node()?
+    if definition.receiver().is_some() { .None } else { .Some(definition) }
+}
+
+/// The Parser parent of an access modifier.
+@derive(Copy, Eq)
+priv enum Parent {
+    /// The modifier is the whole program.
     None
-    /// Comments on lines after this 0-based line (after the previous
-    /// sibling, or the parent's header).
-    AfterLine(u64)
-    /// Comments starting at or after this offset (inside `(`/`begin`).
-    AfterOffset(u64)
-}
-
-/// A child of a Parser node.
-pub enum PN {
-    Nil
-    N(prism.Node)
-    /// An implicit `begin` (two or more statements) or a node that only
-    /// matters by its position.
-    R(u64, u64)
-}
-
-pub fn PN.range(self_: PN) -> Option<(u64, u64)> {
-    match self_ {
-        PN.Nil => .None
-        PN.N(n) => .Some(loc(n))
-        PN.R(b, e) => .Some((b, e))
-    }
-}
-
-pub fn PN.node(self_: PN) -> Option<prism.Node> {
-    match self_ {
-        PN.N(n) => .Some(n)
-        _ => .None
-    }
-}
-
-pub fn loc(n: prism.Node) -> (u64, u64) {
-    let l = n.location()
-    (l.start(), l.end())
-}
-
-/// Whether `check` gets past its first returns (before it reads the stack).
-pub fn candidate(call: prism.CallNode) -> bool {
-    rs.seq.contains(MODIFIERS, call.name().as_slice()) && call.receiver().is_none() && !(match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-}
-
-pub fn dup(n: prism.Node) -> prism.Node {
-    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the
-    // parse result's lifetime, and has no `Drop` impl; a bitwise copy is
-    // just another handle to the same node.
-    ({ n })
-}
-
-pub fn same(a: prism.Node, b: prism.Node) -> bool { loc(a) == loc(b) && a.kind() == b.kind() }
-
-/// A Parser `send` (not `csend`, not wrapped in a literal block).
-pub fn as_send(n: prism.Node) -> Option<prism.CallNode> {
-    let c = (match n.as_call_node() { .Some(t8_) => t8_, .None => return .None })
-    if c.is_safe_navigation() || (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
-    .Some(c)
-}
-
-/// A Parser `def` (no receiver).
-pub fn is_def(n: prism.Node) -> bool {
-    (match n.as_def_node() { .Some(d) => d.receiver().is_none(), .None => false })
-}
-
-/// The call's Parser arguments (a block-pass counts).
-pub fn parser_args(c: prism.CallNode) -> Vec<prism.Node> {
-    let v: Vec<prism.Node> = ((match c.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o10_: Vec<prism.Node> = []
-        for x9_ in a.arguments().iter() { o10_.push(x9_) }
-        o10_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    if c.block() is .Some(b) && b.as_block_argument_node().is_some() { v.push(b) }
-    v
-}
-
-pub fn stmts_pn(s: Option<prism.StatementsNode>) -> PN {
-    let .Some(s) = s else { return PN.Nil }
-    let body: Vec<prism.Node> = ({
-        let o12_: Vec<prism.Node> = []
-        for x11_ in s.body().iter() { o12_.push(x11_) }
-        o12_
-    })
-    match body.len() {
-        0 => PN.Nil
-        1 => PN.N(rs.opt.unwrap(({
-            let o14_: Option<prism.Node> = .None
-            for x13_ in body {
-                o14_ = .Some(x13_)
-                break
-            }
-            o14_
-        })))
-        _ => {
-            let (b, e) = loc(s.as_node())
-            PN.R(b, e)
-        }
-    }
-}
-
-pub fn body_pn(body: Option<prism.Node>) -> PN {
-    match body {
-        .None => PN.Nil
-        .Some(b) => match b.as_statements_node() {
-            .Some(s) => stmts_pn(Option.Some(s))
-            .None => PN.N(b)
-        }
-    }
-}
-
-/// `(send #global_const?({:Class :Module :Struct}) :new ...)` or
-/// `(send #global_const?(:Data) :define ...)`.
-pub fn ctor_send(n: prism.Node) -> bool {
-    (match n.as_call_node() { .Some(c) => rn.shapes.is_class_constructor_send(c), .None => false })
-}
-
-/// How a node hangs from its Parser parent, for `in_macro_scope?`.
-@derive(Copy)
-pub enum Link {
-    /// The node is the root.
-    Root
-    /// The parent is a `class`/`module`/`sclass`.
-    Class
-    /// The parent is a class constructor send.
-    Ctor
-    /// The parent is the node at this stack index (`(...)`, `kwbegin`,
-    /// `if`).
-    Wrapper(u64)
-    /// The parent is a block at stack index `pos` (the call carrying it, or
-    /// the lambda).
-    Block { pos: u64, ctor: bool }
-    /// The parent is the implicit `begin` of the body owned by the node at
-    /// this stack index.
-    VirtualBegin(u64)
+    /// Several statements, or parentheses.
+    Begin
+    If
     Other
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Configured
-    src: view rn.source.SourceFile
-    raw: [u8]
-    idx: view rn.source.LineIndex
+/// The children of the Parser parent of an access modifier.
+priv struct Siblings {
+    parent: Parent
+    children: Vec<Child>
+    /// Which of them is the modifier.
+    at: u64
+    /// Where the comments may start that belong to the first child.
+    comments_from: u64
 }
 
-pub struct Walker {
-    /// Parser node equality, for conditions ([`util.ParserEq.condition_is_branch`]).
-    eq: rn.cops.util.parser_eq.ParserEq
-    comments: Vec<Cmt>
-    stack: Vec<prism.Node>
-    out: Vec<rn.offense.Offense>
-    /// Offense range and node start of each correction that raised.
-    errors: Vec<(u64, u64, u64)>
+/// The siblings of a modifier in macro scope, unless its parent is a block,
+/// where it is `allowed?`.
+priv fn siblings_of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Siblings> {
+    let parent = nodes.parent(id)?
+    if nodes.node(parent).as_statements_node() is .Some(statements) { return siblings_in_statements(nodes, id, statements, nodes.parent(parent)?) }
+    if nodes.kind(parent) == .ArgumentsNode {
+        // `Class.new(private)`
+        let call = nodes.node(nodes.parent(parent)?).as_call_node()?
+        let children: Vec<Child> = []
+        if call.receiver() is .Some(receiver) { children.push(child(move receiver)) }
+        for argument in parser_args(call) { children.push(child(move argument)) }
+        return siblings(.Other, move children, call.location().start(), id)
+    }
+    owned_siblings(nodes, id, parent)
 }
 
-/// The Parser parent of a modifier, with what the cop asks of it.
-pub struct Parent {
-    link: Link
-    children: Vec<PN>
-    index: u64
-    first_bound: Bound
-    /// A Parser `begin` (not `kwbegin`).
-    begin_type: bool
-}
-
-pub fn Walker.line(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 { self__cx.idx.line_of(byte) }
-
-pub fn Walker.link(self_: Walker, self__cx: WalkerCx, i: u64) -> Link needs { std.sys.Env } {
-    if i == 0 { return Link.Root }
-    let me = self_.stack[i]
-    let p = self_.stack[i - 1]
-    if p.as_statements_node() is .Some(s) {
-        if i < 2 { return Link.Other }
-        let o = i - 2
-        let owner = self_.stack[o]
-        if owner.as_parentheses_node().is_some() { return Link.Wrapper(o) }
-        if owner.as_begin_node() is .Some(b) {
-            return if plain_kwbegin(b) { Link.Wrapper(o) } else { Link.Other }
+priv fn siblings_in_statements(nodes: rn.cops.nodes.NodeIndex, id: u32, statements: prism.StatementsNode, owner: u32) -> Option<Siblings> {
+    let body = statements.body()
+    let children = [child(statement) for statement in body.iter()]
+    let begin = statements.location().start()
+    let owner_begin = nodes.node(owner).location().start()
+    match nodes.kind(owner) {
+        .ParenthesesNode => siblings(.Begin, move children, owner_begin, id)
+        .BeginNode => siblings(.Other, move children, owner_begin, id)
+        .ProgramNode => if body.len() == 1 { siblings(.None, move children, 0, id) } else { siblings(.Begin, move children, begin, id) }
+        _ => {
+            if body.len() == 1 { return owned_siblings(nodes, id, owner) }
+            let (owned, comments_from) = children_of(nodes, owner)?
+            siblings(.Begin, move children, comments_start(nodes.t.source(), owned, comments_from, begin), id)
         }
-        if ({
-            let o16_: u64 = 0
-            for x15_ in s.body().iter() { o16_ += 1 }
-            o16_
-        }) > 1 { return Link.VirtualBegin(o) }
-        return self_.owner_link(self__cx, o)
-    }
-    if p.as_parentheses_node().is_some() { return Link.Wrapper(i - 1) }
-    if p.as_if_node().is_some() || p.as_unless_node().is_some() {
-        // An `elsif`, or the condition (or a pattern's guard).
-        let elsif = (match (match p.as_if_node() { .Some(f) => f.subsequent(), .None => Option<prism.Node>.None }) { .Some(s) => same(s, me), .None => false })
-        if elsif || self_.eq.condition_is_branch(p) { return Link.Wrapper(i - 1) }
-        return Link.Other
-    }
-    if p.as_arguments_node().is_some() && i >= 2 && ctor_send(self_.stack[i - 2]) { return Link.Ctor }
-    if p.as_class_node().is_some() || p.as_module_node().is_some() || p.as_singleton_class_node().is_some() { return Link.Class }
-    Link.Other
-}
-
-/// The link of a body owned by the node at `o` to that node.
-pub fn Walker.owner_link(self_: Walker, self__cx: WalkerCx, o: u64) -> Link {
-    let owner = self_.stack[o]
-    match owner {
-        k17_ if k17_.kind() == prism.Kind.ProgramNode => Link.Root
-        k18_ if (k18_.kind() == prism.Kind.ClassNode || k18_.kind() == prism.Kind.ModuleNode || k18_.kind() == prism.Kind.SingletonClassNode) => { Link.Class }
-        k19_ if k19_.kind() == prism.Kind.BlockNode => {
-            if o == 0 { return Link.Other }
-            let call = self_.stack[o - 1]
-            Link.Block { pos: o - 1, ctor: ctor_send(call) }
-        }
-        k20_ if k20_.kind() == prism.Kind.LambdaNode => Link.Block { pos: o, ctor: false }
-        k21_ if (k21_.kind() == prism.Kind.IfNode || k21_.kind() == prism.Kind.UnlessNode) => Link.Wrapper(o)
-        k22_ if k22_.kind() == prism.Kind.ElseNode => {
-            if o > 0 && match (self_.stack[o - 1]) {
-                k23_ if (k23_.kind() == prism.Kind.IfNode || k23_.kind() == prism.Kind.UnlessNode) => true
-                _ => false
-            } { Link.Wrapper(o - 1) } else { Link.Other }
-        }
-        _ => Link.Other
     }
 }
 
-pub fn Walker.in_macro(self_: Walker, self__cx: WalkerCx, link: Link) -> bool needs { std.sys.Env } {
-    match link {
-        Link.Root | Link.Class | Link.Ctor => true
-        Link.Other => false
-        Link.Wrapper(j) => self_.in_macro(self__cx, self_.link(self__cx, j))
-        Link.Block { pos, ctor } => ctor || self_.in_macro(self__cx, self_.link(self__cx, pos))
-        Link.VirtualBegin(o) => self_.in_macro(self__cx, self_.owner_link(self__cx, o))
-    }
+/// The siblings of a modifier that is itself a child of the node.
+priv fn owned_siblings(nodes: rn.cops.nodes.NodeIndex, id: u32, owner: u32) -> Option<Siblings> {
+    if nodes.kind(owner) is .BlockNode | .LambdaNode { return .None }
+    let (children, comments_from) = children_of(nodes, owner)?
+    let parent: Parent = if nodes.kind(owner) is .IfNode | .UnlessNode | .ElseNode { .If } else { .Other }
+    siblings(parent, move children, comments_from, id)
 }
 
-/// The Parser children of the node owning a body (`class`, block, `if`
-/// ...), with the bound for a first child.
-pub fn Walker.owner_children(self_: Walker, self__cx: WalkerCx, o: u64) -> (Vec<PN>, Bound) {
-    let owner = self_.stack[o]
-    if owner.as_class_node() is .Some(c) {
-        let sup = (match c.superclass() { .Some(x24_) => PN.N(x24_), .None => PN.Nil })
-        return ([(PN.N(c.constant_path())), sup, (body_pn(c.body()))], Bound.None)
-    }
-    if owner.as_module_node() is .Some(m) {
-        return ([(PN.N(m.constant_path())), (body_pn(m.body()))], Bound.None)
-    }
-    if owner.as_singleton_class_node() is .Some(s) {
-        return ([(PN.N(s.expression())), (body_pn(s.body()))], Bound.None)
-    }
-    if owner.as_block_node() is .Some(b) {
-        let call = self_.stack[o - 1]
-        let send = send_part_range(call)
-        let v: Vec<PN> = [(PN.R(send.0, send.1))]
-        if b.parameters() is .Some(p) && p.as_block_parameters_node().is_some() {
-            let (pb, pe) = loc(p)
-            v.push(PN.R(pb, pe))
-        }
-        v.push(body_pn(b.body()))
-        return (v, Bound.None)
-    }
-    if owner.as_lambda_node() is .Some(l) {
-        let op = l.operator_loc()
-        let v: Vec<PN> = [(PN.R(op.start(), op.end()))]
-        if l.parameters() is .Some(p) && p.as_block_parameters_node().is_some() {
-            let (pb, pe) = loc(p)
-            v.push(PN.R(pb, pe))
-        }
-        v.push(body_pn(l.body()))
-        return (v, Bound.None)
-    }
-    if owner.as_if_node().is_some() || owner.as_unless_node().is_some() {
-        return (if_children(owner), Bound.AfterOffset(loc(owner).0))
-    }
-    if owner.as_else_node().is_some() && o > 0 { return self_.owner_children(self__cx, o - 1) }
-    ([], Bound.None)
+priv fn siblings(parent: Parent, move children: Vec<Child>, comments_from: u64, id: u32) -> Option<Siblings> {
+    let at = children.find_index({ child => child.node is .Some(node) && node.index() == id })?
+    .Some(Siblings { parent, children: move children, at, comments_from })
 }
 
-/// The parent of the modifier at stack index `i`, given its link.
-pub fn Walker.parent(self_: Walker, self__cx: WalkerCx, i: u64, link: Link) -> Parent {
-    let me = self_.stack[i]
-    let par = Parent { link, children: [], index: u64.MAX, first_bound: Bound.None, begin_type: false }
-    match link {
-        Link.Root | Link.Other | Link.Block { .. } => {}
-        Link.VirtualBegin(o) => {
-            let s = rs.opt.unwrap(self_.stack[i - 1].as_statements_node())
-            par.children = ({
-                let o26_: Vec<PN> = []
-                for x27_ in s.body().iter() {
-                    let x25_ = PN.N(x27_)
-                    o26_.push(x25_)
-                }
-                o26_
-            })
-            par.begin_type = true
-            let (oc, ob) = self_.owner_children(self__cx, o)
-            let (sb, se) = loc(s.as_node())
-            let k = ({
-                let o29_: Option<u64> = .None
-                let i30_: u64 = 0
-                for x28_ in oc {
-                    let c = x28_
-                    if (c.range() == Option.Some((sb, se))) {
-                        o29_ = .Some(i30_)
-                        break
-                    }
-                    i30_ += 1
-                }
-                o29_
-            })
-            par.first_bound = match k {
-                .Some(k) => bound_among(oc, k, ob, self__cx.idx)
-                .None => Bound.AfterOffset(sb)
+/// The Parser children of a node that has a body, and where the comments of
+/// the first may start.
+priv fn children_of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<(Vec<Child>, u64)> {
+    let node = nodes.node(id)
+    let children: Vec<Child> = []
+    match node.kind() {
+        .ClassNode => {
+            let class = node.as_class_node()?
+            children.push(child(class.constant_path()))
+            if class.superclass() is .Some(superclass) { children.push(child(superclass)) }
+            push_body(mut children, class.body())
+        }
+        .ModuleNode => {
+            let module = node.as_module_node()?
+            children.push(child(module.constant_path()))
+            push_body(mut children, module.body())
+        }
+        .SingletonClassNode => {
+            let class = node.as_singleton_class_node()?
+            children.push(child(class.expression()))
+            push_body(mut children, class.body())
+        }
+        .BlockNode => {
+            let block = node.as_block_node()?
+            children.push(Child { begin: nodes.parent_node(id)?.location().start(), end: block.opening_loc().start(), node: .None })
+            push_parameters(mut children, block.parameters())
+            push_body(mut children, block.body())
+        }
+        .LambdaNode => {
+            let lambda = node.as_lambda_node()?
+            children.push(Child { begin: lambda.operator_loc().start(), end: lambda.operator_loc().end(), node: .None })
+            push_parameters(mut children, lambda.parameters())
+            push_body(mut children, lambda.body())
+        }
+        .IfNode => {
+            let branches = node.as_if_node()?
+            children.push(child(branches.predicate()))
+            push_statements(mut children, branches.statements())
+            if branches.subsequent() is .Some(next) {
+                if next.as_else_node() is .Some(otherwise) { push_statements(mut children, otherwise.statements()) } else { children.push(child(next)) }
             }
+            return .Some((move children, node.location().start()))
         }
-        Link.Wrapper(o) => {
-            let w = self_.stack[o]
-            if w.as_parentheses_node() is .Some(p) {
-                par.begin_type = true
-                par.first_bound = Bound.AfterOffset(loc(w).0)
-                par.children = match p.body() {
-                    .Some(b) => match b.as_statements_node() {
-                        .Some(s) => ({
-                            let o32_: Vec<PN> = []
-                            for x33_ in s.body().iter() {
-                                let x31_ = PN.N(x33_)
-                                o32_.push(x31_)
-                            }
-                            o32_
-                        })
-                        .None => [(PN.N(b))]
-                    }
-                    .None => []
-                }
-            } else if w.as_begin_node() is .Some(b) {
-                par.first_bound = Bound.AfterOffset(loc(w).0)
-                par.children = ((match b.statements() { .Some(s) => Option<Vec<PN>>.Some(({
-                    let o35_: Vec<PN> = []
-                    for x36_ in s.body().iter() {
-                        let x34_ = PN.N(x36_)
-                        o35_.push(x34_)
-                    }
-                    o35_
-                })), .None => Option<Vec<PN>>.None }) ?? [])
-            } else {
-                par.children = if_children(w)
-                par.first_bound = Bound.AfterOffset(loc(w).0)
-            }
+        .UnlessNode => {
+            let branches = node.as_unless_node()?
+            children.push(child(branches.predicate()))
+            if branches.else_clause() is .Some(otherwise) { push_statements(mut children, otherwise.statements()) }
+            push_statements(mut children, branches.statements())
+            return .Some((move children, node.location().start()))
         }
-        Link.Class => {
-            // The class owns the statement through its statements node,
-            // or directly (name, superclass).
-            let o = if self_.stack[i - 1].as_statements_node().is_some() { i - 2 } else { i - 1 }
-            par.children = self_.owner_children(self__cx, o).0
-        }
-        Link.Ctor => {
-            let call = rs.opt.unwrap(self_.stack[i - 2].as_call_node())
-            par.children = []
-            if call.receiver() is .Some(r) { par.children.push(PN.N(r)) }
-            rs.seq.extend(mut par.children, ({
-                let o40_: Vec<PN> = []
-                for x42_ in parser_args(call) {
-                    let x41_ = PN.N(x42_)
-                    o40_.push(x41_)
-                }
-                o40_
-            }))
-            par.first_bound = Bound.AfterOffset(loc(call.as_node()).0)
-        }
+        .ElseNode => return children_of(nodes, nodes.parent(id)?)
+        _ => return .None
     }
-    par.index = (({
-        let o44_: Option<u64> = .None
-        let i45_: u64 = 0
-        for x43_ in par.children {
-            let c = x43_
-            if ((match c.node() { .Some(n) => same(n, me), .None => false })) {
-                o44_ = .Some(i45_)
-                break
-            }
-            i45_ += 1
-        }
-        o44_
-    }) ?? u64.MAX)
-    par
+    .Some((move children, 0))
 }
 
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { std.sys.Env } {
-    let name = call.name().as_slice()
-    if !rs.seq.contains(MODIFIERS, name) || call.receiver().is_some() { return }
-    // A literal block makes the send the block's `send_node`: its parent
-    // is the block (`allowed?`).
-    if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return }
-    let i = self_.stack.len() - 1
-    let link = self_.link(self__cx, i)
-    if !self_.in_macro(self__cx, link) { return }
-    if link is Link.Block { .. } { return }
-    let args = parser_args(call)
-    let with_symbol = with_symbol(args)
-    if args.any({ a => a.as_splat_node().is_some() }) && !with_symbol { return }
-    if self_.allowed_by_options(self__cx, args, with_symbol) { return }
-    let par = self_.parent(self__cx, i, link)
-    let offense = match self__cx.cfg.style {
-        Style.Group => {
-            let early = match link {
-                Link.Root => with_symbol
-                Link.Wrapper(j) => {
-                    match (self_.stack[j]) {
-                        k48_ if (k48_.kind() == prism.Kind.IfNode || k48_.kind() == prism.Kind.UnlessNode) => true
-                        _ => false
-                    }
-                }
-                _ => false
-            }
-            !early && !args.is_empty() && !self_.right_siblings_same_inline_method(self__cx, call, par)
-        }
-        Style.Inline => args.is_empty() && self_.inlinable(self__cx, par, grouped_defs(par))
-    }
-    if !offense { return }
-    let sel = rs.opt.unwrap(call.message_loc())
-    let (sb, se) = (sel.start(), sel.end())
-    let selector = self__cx.src.text(sb, se).clone()
-    let message = match self__cx.cfg.style {
-        Style.Group => "`${selector}` should not be inlined in method definitions."
-        Style.Inline => "`${selector}` should be inlined in method definitions."
-    }
-    let corrector = match self__cx.cfg.style {
-        Style.Group => self_.correct_group(self__cx, i, call, args, with_symbol, par)
-        Style.Inline => self_.correct_inline(self__cx, call, par)
-    }
-    let o = rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, sb, se, Option<Vec<rn.offense.Edit>>.None)
-    o.correction_safe = self__cx.cfg.safe
-    match corrector {
-        .Ok(c) if !c.is_empty() => {
-            o.correctable = true
-            o.corrector = Option.Some(move c)
-        }
-        .Ok(_) => {}
-        .Err(()) => {
-            self_.errors.push((sb, se, loc(call.as_node()).0))
-            return
-        }
-    }
-    self_.out.push(move o)
+priv fn push_parameters(mut children: Vec<Child>, move parameters: Option<prism.Node>) {
+    if parameters is .Some(node) && node.kind() == .BlockParametersNode { children.push(child(node)) }
 }
 
-/// `allow_modifiers_on_symbols?`, `..._attrs?`, `..._alias_method?`.
-pub fn Walker.allowed_by_options(self_: Walker, self__cx: WalkerCx, args: [prism.Node], with_symbol: bool) -> bool {
-    if self__cx.cfg.symbols && with_symbol { return true }
-    if self__cx.cfg.attrs && allowed_by_options_single_send(args) is .Some(c) && rs.seq.contains(ATTRS, c.name().as_slice()) && !parser_args(c).is_empty() { return true }
-    if self__cx.cfg.alias && allowed_by_options_single_send(args) is .Some(c) && c.name().as_slice() == b"alias_method" && parser_args(c).len() == 2 { return true }
+priv fn push_body(mut children: Vec<Child>, move body: Option<prism.Node>) {
+    let .Some(node) = body else { return }
+    if node.as_statements_node() is .Some(statements) { push_statements(mut children, .Some(statements)) } else { children.push(child(node)) }
+}
+
+priv fn push_statements(mut children: Vec<Child>, move statements: Option<prism.StatementsNode>) {
+    let .Some(statements) = statements else { return }
+    let body = statements.body()
+    if body.len() == 1 {
+        children.push(child(body.at(0)))
+    } else if body.len() > 1 {
+        children.push(Child { begin: statements.location().start(), end: statements.location().end(), node: .None })
+    }
+}
+
+/// `offense?` with the `group` style: `group_style? && access_modifier_is_inlined?`
+/// and no such modifier to the right.
+priv fn Configured.is_group_offense(cop: Configured, call: prism.CallNode, siblings: Siblings) -> bool {
+    if siblings.parent == .If || (siblings.parent == .None && with_symbol(call)) { return false }
+    !cop.has_same_modifier_after(call, siblings)
+}
+
+/// `right_siblings_same_inline_method?`
+priv fn Configured.has_same_modifier_after(cop: Configured, call: prism.CallNode, siblings: Siblings) -> bool {
+    for sibling in siblings.children[siblings.at + 1..] {
+        let .Some(other) = sibling.send() else { continue }
+        if other.name().as_slice() != call.name().as_slice() || other.receiver().is_some() || !rn.shapes.has_parser_args(other) { continue }
+        // `correctable_group_offense?`
+        if !cop.is_allowed(other) && !siblings.corresponding_definitions(other).is_empty() { return true }
+    }
     false
 }
 
-/// `find_corresponding_def_nodes`: each node's range, with its index
-/// among the parent's children for the definitions a symbol names.
-pub fn Walker.corresponding_defs(self_: Walker, self__cx: WalkerCx, args: [prism.Node], with_symbol: bool, par: Parent) -> Vec<((u64, u64), Option<u64>)> {
-    if with_symbol {
-        let names: Vec<Vec<u8>> = ({
-            let o51_: Vec<Vec<u8>> = []
-            for a in args {
-                let .Some(s) = a.as_symbol_node() else { continue }
-                let x50_ = s.unescaped().to_vec()
-                o51_.push(x50_)
-            }
-            o51_
-        })
-        let defs: Vec<((u64, u64), Option<u64>)> = ({
-            let o53_: Vec<((u64, u64), Option<u64>)> = []
-            let i57_: u64 = 0
-            for x58_ in par.children {
-                let (k, c) = (i57_, x58_)
-                i57_ += 1
-                let .Some(q56_) = (match c.node() { .Some(n) => Option.Some((k, n)), .None => Option<(u64, prism.Node)>.None }) else { continue }
-                let (_, n) = q56_
-                if !(({
-                    is_def(n) && (match n.as_def_node() { .Some(d) => ({ names.any({ m => m == d.name().as_slice() }) }), .None => false })
-                })) { continue }
-                let (k, n) = q56_
-                let x52_ = (loc(n), Option.Some(k))
-                o53_.push(x52_)
-            }
-            o53_
-        })
-        if defs.len() == names.len() { defs } else { [] }
-    } else {
-        ({
-            let o60_: Vec<((u64, u64), Option<u64>)> = []
-            for x59_ in rs.opt.list((match rs.seq.first(args) { .Some(a) => Option.Some((loc(a), Option<u64>.None)), .None => Option<((u64, u64), Option<u64>)>.None })) { o60_.push(x59_) }
-            o60_
-        })
+/// `find_corresponding_def_nodes`: the definitions that all the symbols name,
+/// or the argument.
+priv fn Siblings.corresponding_definitions(siblings: Siblings, call: prism.CallNode) -> Vec<Child> {
+    let arguments = parser_args(call)
+    if !with_symbol(call) { return if arguments.is_empty() { [] } else { [child(arguments[0])] } }
+    let symbols = arguments.count({ argument => argument.kind() == .SymbolNode })
+    let definitions = [sibling for sibling in siblings.children if sibling.definition() is .Some(definition) && names_method(arguments, definition.name().as_slice())]
+    if definitions.len() == symbols { move definitions } else { [] }
+}
+
+priv fn names_method(arguments: [prism.Node], name: [u8]) -> bool {
+    arguments.any({ argument => argument.as_symbol_node() is .Some(symbol) && symbol.unescaped() == name })
+}
+
+/// `select_grouped_def_nodes`: the definitions up to the next bare modifier.
+priv fn Siblings.grouped_definitions(siblings: Siblings) -> Vec<Child> {
+    let definitions: Vec<Child> = []
+    for sibling in siblings.children[siblings.at + 1..] {
+        if sibling.send() is .Some(call) && call.receiver().is_none() && has_modifier_name(call) && !rn.shapes.has_parser_args(call) { break }
+        if sibling.definition().is_some() { definitions.push(sibling) }
     }
+    move definitions
 }
 
-/// `right_siblings_same_inline_method?`.
-pub fn Walker.right_siblings_same_inline_method(self_: Walker, self__cx: WalkerCx, call: prism.CallNode, par: Parent) -> bool {
-    if par.index == u64.MAX { return false }
-    ({
-        let o62_ = false
-        for x61_ in par.children[par.index + 1..] {
-            let sib = x61_
-            if (rs.run({ () -> bool =>
-                let .Some(s) = (match sib.node() { .Some(x63_) => as_send(x63_), .None => Option<prism.CallNode>.None }) else { return false }
-                if s.name().as_slice() != call.name().as_slice() { return false }
-                // `correctable_group_offense?`: not `allowed?` (the sibling shares
-                // the modifier's parent, so only its receiver and arguments
-                // matter), inlined, with corresponding definitions.
-                if s.receiver().is_some() { return false }
-                let args = parser_args(s)
-                if args.is_empty() { return false }
-                let ws = with_symbol(args)
-                if args.any({ a => a.as_splat_node().is_some() }) && !ws { return false }
-                if self_.allowed_by_options(self__cx, args, ws) { return false }
-                !self_.corresponding_defs(self__cx, args, ws, par).is_empty()
-            })) {
-                o62_ = true
-                break
-            }
-        }
-        o62_
-    })
+/// `inlinable?`: whether a modifier can stand before each of the definitions.
+/// What follows the `=` of an endless one could otherwise bind to the modifier.
+priv fn Configured.is_inlinable(cop: Configured, nodes: rn.cops.nodes.NodeIndex, definitions: [Child]) -> bool {
+    !definitions.is_empty() && definitions.all({ child => child.definition() is .Some(definition) && cop.is_definition_inlinable(nodes, definition) })
 }
 
-/// `inlinable?`.
-pub fn Walker.inlinable(self_: Walker, self__cx: WalkerCx, par: Parent, defs: [u64]) -> bool {
-    if defs.is_empty() { return false }
-    ({
-        let o67_ = true
-        for x66_ in defs {
-            let k = x66_
-            if !(rs.run({ () -> bool =>
-                let .Some(d) = (match par.children[k].node() { .Some(n) => n.as_def_node(), .None => Option<prism.DefNode>.None }) else { return true }
-                if d.end_keyword_loc().is_some() { return true }
-                match endless_body(d) {
-                    .Some(body) => !self_.body_unsafe_to_inline(self__cx, body)
-                    .None => true
-                }
-            })) {
-                o67_ = false
-                break
-            }
-        }
-        o67_
-    })
-}
-
-pub fn Walker.body_unsafe_to_inline(self_: Walker, self__cx: WalkerCx, body: prism.Node) -> bool {
-    let f = DoBlockFinder { found: false }
-    f.visit(body)
-    if f.found { return true }
-    self__cx.cfg.ruby_lt_4 && command_body(body)
-}
-
-/// Leading comments of a node starting at `start`.
-pub fn Walker.leading(self_: Walker, self__cx: WalkerCx, bound: Bound, start: u64) -> Vec<Cmt> {
-    ({
-        let o69_: Vec<Cmt> = []
-        for q71_ in self_.comments {
-            let c = q71_
-            if !(c.end <= start) { continue }
-            let q70_ = q71_
-            let c = q70_
-            if !(match bound {
-                Bound.None => true
-                Bound.AfterLine(l) => c.line > l
-                Bound.AfterOffset(o) => c.begin >= o
-            }) { continue }
-            let x68_ = q70_
-            o69_.push(x68_)
-        }
-        o69_
-    })
-}
-
-pub fn Walker.child_bound(self_: Walker, self__cx: WalkerCx, par: Parent, k: u64) -> Bound { bound_among(par.children, k, par.first_bound, self__cx.idx) }
-
-/// `RangeHelp#range_with_comments_and_lines` (only leading comments can
-/// widen the whole lines) for removal, or the node itself when it does
-/// not have its lines to itself (`remove_nodes`).
-pub fn Walker.removal(self_: Walker, self__cx: WalkerCx, b: u64, e: u64, leading: [Cmt]) -> (u64, u64) {
-    if !self_.on_own_lines(self__cx, b, e) { return (b, e) }
-    let start = (match rs.seq.first(leading) { .Some(c) => std.num.min(c.begin, b), .None => b })
-    let edit = rn.shapes.whole_lines_removal(self__cx.raw, start, e)
-    (edit.begin, edit.end)
-}
-
-/// `on_own_lines?`.
-pub fn Walker.on_own_lines(self_: Walker, self__cx: WalkerCx, b: u64, e: u64) -> bool {
-    let ls = rn.cops.util.line_start_of(self__cx.src, b)
-    let le = std.num.max(rn.cops.util.line_end_of(self__cx.raw, e), e)
-    ({
-        let o73_ = true
-        for x72_ in self__cx.raw[ls..b] {
-            let x74_ = x72_
-            if !(on_own_lines_ws(x74_)) {
-                o73_ = false
-                break
-            }
-        }
-        o73_
-    }) && ({
-        let o76_ = true
-        for x75_ in self__cx.raw[e..le] {
-            let x77_ = x75_
-            if !(on_own_lines_ws(x77_)) {
-                o76_ = false
-                break
-            }
-        }
-        o76_
-    })
-}
-
-pub fn Walker.text(self_: Walker, self__cx: WalkerCx, b: u64, e: u64) -> str { self__cx.src.text(b, e).clone() }
-
-pub fn Walker.correct_group(self_: Walker, self__cx: WalkerCx, i: u64, call: prism.CallNode, args: [prism.Node], with_symbol: bool, par: Parent) -> Result<rn.corrector.Corrector, ()> {
-    let c = rn.corrector.Corrector.new(self__cx.raw.len())
-    let defs = self_.corresponding_defs(self__cx, args, with_symbol, par)
-    if defs.is_empty() { return .Ok(move c) }
-    let (nb, ne) = rn.shapes.send_range(call)
-    let name = std.text.from_utf8_lossy(call.name().as_slice()).clone()
-    let bound = if par.index == u64.MAX { Bound.None } else { self_.child_bound(self__cx, par, par.index) }
-    let lead = self_.leading(self__cx, bound, nb)
-    // Comments after the last argument, within the send or on its last
-    // line, stay with the send.
-    let last_arg_line = (match rs.seq.last(args) { .Some(a) => Option.Some(self_.line(self__cx, loc(a).1)), .None => Option<u64>.None })
-    let last_line = self_.line(self__cx, ne)
-    let trailing: Vec<Cmt> = ({
-        let o79_: Vec<Cmt> = []
-        for q82_ in self_.comments {
-            let cm = q82_
-            if !(cm.begin >= nb) { continue }
-            let q81_ = q82_
-            let cm = q81_
-            if !((match last_arg_line { .Some(l) => cm.line > l, .None => true })) { continue }
-            let q80_ = q81_
-            let cm = q80_
-            if !(cm.end <= ne || cm.line == last_line) { continue }
-            let x78_ = q80_
-            o79_.push(x78_)
-        }
-        o79_
-    })
-    let parts: Vec<str> = ({
-        let o84_: Vec<str> = []
-        for cm in ({
-            let o85_: Vec<Cmt> = []
-            for x86_ in lead { o85_.push(x86_) }
-            for x86_ in trailing { o85_.push(x86_) }
-            o85_
-        }) {
-            let x83_ = self_.text(self__cx, cm.begin, cm.end)
-            o84_.push(x83_)
-        }
-        o84_
-    })
-    for ((b, e), _) in defs { parts.push(self_.text(self__cx, b, e)) }
-    let source = rs.seq.join(parts, "\n")
-    let arg_less = if match (par.link) {
-        Link.Root => true
-        _ => false
-    } { Option<prism.CallNode>.None } else {
-        ({
-            let o88_: Option<prism.CallNode> = .None
-            for x87_ in par.children {
-                let ch = x87_
-                o88_ = rs.run({ () -> Option<prism.CallNode> =>
-                let s = (match (match ch.node() { .Some(x90_) => as_send(x90_), .None => Option<prism.CallNode>.None }) { .Some(t89_) => t89_, .None => return .None })
-                (if (s.name().as_slice() == call.name().as_slice() && parser_args(s).is_empty()) { Option.Some(s) } else { Option<prism.CallNode>.None })
-            })
-                if o88_.is_some() { break }
-            }
-            o88_
-        })
-    }
-    let ancestor = ({
-        let o92_: Option<prism.Location> = .None
-        let v94_ = self_.stack[..i]
-        for i93_ in 0..v94_.len() {
-            let x91_ = v94_[v94_.len() - 1 - i93_]
-                let n = x91_
-                o92_ = ({
-                if n.as_class_node() is .Some(c) { Option.Some(c.end_keyword_loc()) } else if n.as_module_node() is .Some(m) { Option.Some(m.end_keyword_loc()) } else {
-                    (match n.as_singleton_class_node() { .Some(s) => Option.Some(s.end_keyword_loc()), .None => Option<prism.Location>.None })
-                }
-            })
-                if o92_.is_some() { break }
-        }
-        o92_
-    })
-    if arg_less is .Some(a) {
-        let (ab, ae) = rn.shapes.send_range(a)
-        (match (match c.insert_after(ab, ae, "\n\n${source}") { .Ok(v96_) => Result<(), ()>.Ok(v96_), .Err(_u97_) => Result<(), ()>.Err(()) }) { .Ok(t95_) => t95_, .Err(e_) => return .Err(e_) })
-    } else if ancestor is .Some(end_kw) {
-        let (eb, ee) = (end_kw.start(), end_kw.end())
-        let s = "${name}\n\n${source}\n"
-        if !rn.cops.util.begins_its_line(self__cx.src, eb) { s = "\n${s}" }
-        (match (match c.insert_before(eb, ee, s) { .Ok(v99_) => Result<(), ()>.Ok(v99_), .Err(_u100_) => Result<(), ()>.Err(()) }) { .Ok(t98_) => t98_, .Err(e_) => return .Err(e_) })
-    } else {
-        (match (match c.replace(nb, ne, "${name}\n\n${source}") { .Ok(v102_) => Result<(), ()>.Ok(v102_), .Err(_u103_) => Result<(), ()>.Err(()) }) { .Ok(t101_) => t101_, .Err(e_) => return .Err(e_) })
-        return .Ok(move c)
-    }
-    for ((b, e), k) in defs {
-        let lead = match k {
-            .Some(k) => self_.leading(self__cx, self_.child_bound(self__cx, par, k), b)
-            .None => self_.leading(self__cx, Bound.AfterOffset(nb), b)
-        }
-        let (rb, re) = self_.removal(self__cx, b, e, lead)
-        (match (match c.remove(rb, re) { .Ok(v105_) => Result<(), ()>.Ok(v105_), .Err(_u106_) => Result<(), ()>.Err(()) }) { .Ok(t104_) => t104_, .Err(e_) => return .Err(e_) })
-    }
-    let (rb, re) = self_.removal(self__cx, nb, ne, lead)
-    (match (match c.remove(rb, re) { .Ok(v108_) => Result<(), ()>.Ok(v108_), .Err(_u109_) => Result<(), ()>.Err(()) }) { .Ok(t107_) => t107_, .Err(e_) => return .Err(e_) })
-    .Ok(move c)
-}
-
-pub fn Walker.correct_inline(self_: Walker, self__cx: WalkerCx, call: prism.CallNode, par: Parent) -> Result<rn.corrector.Corrector, ()> {
-    let c = rn.corrector.Corrector.new(self__cx.raw.len())
-    let (nb, ne) = rn.shapes.send_range(call)
-    if par.begin_type && par.index != u64.MAX {
-        let k = par.index + 1
-        let next = (match rs.seq.get_view(par.children, k) { .Some(n) => n.node(), .None => Option<prism.Node>.None })
-        let end_pos = match next {
-            .None => ne
-            .Some(n) => {
-                let (b, _) = loc(n)
-                if n.as_parentheses_node().is_some() { b } else {
-                    let line = self_.line(self__cx, b)
-                    (match ({
-                        let o111_: Option<Cmt> = .None
-                        for x110_ in self_.leading(self__cx, self_.child_bound(self__cx, par, k), b) {
-                            let cm = x110_
-                            if (cm.line < line) {
-                                o111_ = .Some(x110_)
-                                break
-                            }
-                        }
-                        o111_
-                    }) { .Some(cm) => cm.begin, .None => b })
-                }
-            }
-        }
-        (match (match c.remove(nb, std.num.max(end_pos, nb)) { .Ok(v113_) => Result<(), ()>.Ok(v113_), .Err(_u114_) => Result<(), ()>.Err(()) }) { .Ok(t112_) => t112_, .Err(e_) => return .Err(e_) })
-    } else {
-        let bound = if par.index == u64.MAX { Bound.None } else { self_.child_bound(self__cx, par, par.index) }
-        let lead = self_.leading(self__cx, bound, nb)
-        let (rb, re) = self_.removal(self__cx, nb, ne, lead)
-        (match (match c.remove(rb, re) { .Ok(v116_) => Result<(), ()>.Ok(v116_), .Err(_u117_) => Result<(), ()>.Err(()) }) { .Ok(t115_) => t115_, .Err(e_) => return .Err(e_) })
-    }
-    let name = std.text.from_utf8_lossy(call.name().as_slice()).clone()
-    for k in grouped_defs(par) {
-        let .Some((b, e)) = par.children[k].range() else { continue }
-        (match (match c.insert_before(b, e, "${name} ") { .Ok(v119_) => Result<(), ()>.Ok(v119_), .Err(_u120_) => Result<(), ()>.Err(()) }) { .Ok(t118_) => t118_, .Err(e_) => return .Err(e_) })
-    }
-    .Ok(move c)
-}
-
-/// The bound for `children[k]`: after the last line of the preceding child
-/// in source order, else `first`.
-pub fn bound_among(children: [PN], k: u64, first: Bound, idx: rn.source.LineIndex) -> Bound {
-    let .Some((start, _)) = (match rs.seq.get_view(children, k) { .Some(c) => c.range(), .None => Option<(u64, u64)>.None }) else { return first }
-    let prev = rs.seq.max_by_key(({
-        let o123_: Vec<(u64, u64)> = []
-        for c in children {
-            let .Some(q125_) = c.range() else { continue }
-            let r = q125_
-            if !(r.0 < start) { continue }
-            let x124_ = q125_
-            o123_.push(x124_)
-        }
-        o123_
-    }), { r => r.0 })
-    match prev {
-        .Some((_, e)) => Bound.AfterLine(idx.line_of(e))
-        .None => first
-    }
-}
-
-/// `begin ... end` without `rescue`/`else`/`ensure`: a `kwbegin` whose
-/// children are the statements.
-pub fn plain_kwbegin(b: prism.BeginNode) -> bool {
-    b.begin_keyword_loc().is_some() && b.rescue_clause().is_none() && b.else_clause().is_none() && b.ensure_clause().is_none()
-}
-
-/// Parser's `(if cond if_true if_false)` children.
-pub fn if_children(n: prism.Node) -> Vec<PN> {
-    if n.as_if_node() is .Some(f) {
-        let els = match f.subsequent() {
-            .None => PN.Nil
-            .Some(s) => match s.as_else_node() {
-                .Some(e) => stmts_pn(e.statements())
-                .None => PN.N(s)
-            }
-        }
-        return [(PN.N(f.predicate())), (stmts_pn(f.statements())), els]
-    }
-    if n.as_unless_node() is .Some(u) {
-        let els = (match u.else_clause() { .Some(e) => stmts_pn(e.statements()), .None => PN.Nil })
-        return [(PN.N(u.predicate())), els, (stmts_pn(u.statements()))]
-    }
-    []
-}
-
-/// The range of the Parser `send` (or `super`/`zsuper`) a literal block
-/// belongs to.
-pub fn send_part_range(call: prism.Node) -> (u64, u64) {
-    if call.as_call_node() is .Some(c) { return rn.shapes.send_range(c) }
-    if call.as_super_node() is .Some(s) {
-        let start = s.keyword_loc().start()
-        let end = s.keyword_loc().end()
-        if s.arguments() is .Some(a) { end = std.num.max(end, a.location().end()) }
-        if s.rparen_loc() is .Some(r) { end = std.num.max(end, r.end()) }
-        return (start, end)
-    }
-    let (b, _) = loc(call)
-    (b, b + 5)
-}
-
-/// `access_modifier_with_symbol?` on the arguments.
-pub fn with_symbol(args: [prism.Node]) -> bool {
-    if args.is_empty() { return false }
-    if ({
-        let o127_ = true
-        for x126_ in args {
-            let a = x126_
-            if !(a.as_symbol_node().is_some()) {
-                o127_ = false
-                break
-            }
-        }
-        o127_
-    }) { return true }
-    if args.len() != 1 { return false }
-    let .Some(splat) = args[0].as_splat_node() else { return false }
-    let .Some(e) = splat.expression() else { return false }
-    if e.as_array_node() is .Some(arr) {
-        return (match arr.opening_loc() { .Some(o) => ({
-            let s = o.as_slice()
-            s.starts_with(b"%i") || s.starts_with(b"%I")
-        }), .None => false })
-    }
-    rn.shapes.is_const(e) || as_send(e).is_some()
-}
-
-/// `select_grouped_def_nodes`.
-pub fn grouped_defs(par: Parent) -> Vec<u64> {
-    if par.index == u64.MAX { return [] }
-    let out: Vec<u64> = []
-    let n128_: u64 = 0
-    let i129_: u64 = 0
-    for x130_ in par.children {
-        let (k, sib) = (i129_, x130_)
-        i129_ += 1
-        n128_ += 1
-        if n128_ <= par.index + 1 { continue }
-        let PN.N(n) = sib else { continue }
-        if as_send(n) is .Some(s) && s.receiver().is_none() && rs.seq.contains(MODIFIERS, s.name().as_slice()) && parser_args(s).is_empty() { break }
-        if is_def(n) { out.push(k) }
-    }
-    out
+priv fn Configured.is_definition_inlinable(cop: Configured, nodes: rn.cops.nodes.NodeIndex, definition: prism.DefNode) -> bool {
+    if definition.end_keyword_loc().is_some() { return true }
+    let .Some(body) = endless_body(definition) else { return true }
+    !has_do_block(nodes, body) && (cop.inlines_command_bodies || !command_body(body))
 }
 
 /// The Parser body of an endless `def`.
-pub fn endless_body(d: prism.DefNode) -> Option<prism.Node> {
-    let b = (match d.body() { .Some(t131_) => t131_, .None => return .None })
-    if b.as_statements_node() is .Some(s) {
-        let body: Vec<prism.Node> = ({
-            let o133_: Vec<prism.Node> = []
-            for x132_ in s.body().iter() { o133_.push(x132_) }
-            o133_
-        })
-        if body.len() == 1 {
-            return ({
-                let o135_: Option<prism.Node> = .None
-                for x134_ in body {
-                    o135_ = .Some(x134_)
-                    break
-                }
-                o135_
-            })
-        }
-        return .None
+fn endless_body(definition: prism.DefNode) -> Option<prism.Node> {
+    let body = definition.body()?
+    let .Some(statements) = body.as_statements_node() else { return .Some(body) }
+    if statements.body().len() == 1 { statements.body().first() } else { .None }
+}
+
+/// Whether there is a `do` block in the node, that of a `->` aside.
+priv fn has_do_block(nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> bool {
+    for id in node.index()..node.end() {
+        if nodes.node(id).as_block_node() is .Some(block) && block.opening_loc().as_slice() == b"do" { return true }
     }
-    .Some(b)
-}
-
-/// Finds a `do ... end` block that is not a `->` lambda.
-@derive(Copy)
-pub struct DoBlockFinder {
-    found: bool
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn DoBlockFinder.visit(mut self_: DoBlockFinder, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn DoBlockFinder.visit_direct(mut self_: DoBlockFinder, node: prism.Node) {
-    match node.kind() {
-        .BlockNode => self_.visit_block_node(rs.opt.unwrap(node.as_block_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn DoBlockFinder.visit_below(mut self_: DoBlockFinder, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn DoBlockFinder.visit_block_node(mut self_: DoBlockFinder, node: prism.BlockNode) {
-    if node.opening_loc().as_slice() == b"do" { self_.found = true }
-    self_.visit_below(node.as_node())
-}
-
-/// `command_body?`.
-pub fn command_body(body: prism.Node) -> bool {
-    if body.as_rescue_modifier_node() is .Some(r) { return command_body(r.expression()) }
-    if as_send(body) is .Some(c) && c.name().as_slice() == b"!" && (match c.message_loc() { .Some(m) => m.as_slice() == b"not", .None => false }) && !(match c.closing_loc() { .Some(l) => l.as_slice() == b")", .None => false }) { return true }
-    command_call(body)
-}
-
-/// `EndlessMethodBodyHelp#command_call?`.
-pub fn command_call(node: prism.Node) -> bool {
-    if node.as_call_node() is .Some(c) {
-        let args = parser_args(c)
-        return !args.is_empty() && !(match c.closing_loc() { .Some(l) => l.as_slice() == b")", .None => false }) && !rn.cops.util.nil_methods.operator_method(c.name().as_slice()) && !c.is_attribute_write()
-    }
-    if node.as_return_node() is .Some(r) { return r.arguments().is_some() }
-    if node.as_super_node() is .Some(s) {
-        let has_args = s.arguments().is_some() || (match s.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false })
-        return has_args && s.rparen_loc().is_none()
-    }
-    if node.as_yield_node() is .Some(y) { return y.arguments().is_some() && y.rparen_loc().is_none() }
     false
 }
 
-pub fn configure_truthy(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => false }) }
-
-pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
-
-pub fn associated_comments_text(all_: [rn.directives.comments.Comment], raw: [u8], i: u64) -> Option<[u8]> { (match rs.seq.get(all_, i) { .Some(c) => Option.Some(c.text(raw)), .None => Option<[u8]>.None }) }
-
-pub fn allowed_by_options_single_send(args: [prism.Node]) -> Option<prism.CallNode> {
-    if args.len() != 1 { return Option<prism.CallNode>.None }
-    (match as_send(args[0]) { .Some(x49_) if (match x49_ { c => c.receiver().is_none() }) => Option.Some(x49_), _ => Option<prism.CallNode>.None })
+/// `command_body?`
+fn command_body(node: prism.Node) -> bool {
+    if node.as_rescue_modifier_node() is .Some(rescue) { return command_body(rescue.expression()) }
+    if node.as_return_node() is .Some(exit) { return exit.arguments().is_some() }
+    if node.as_call_node() is .Some(call) && call.message_loc() is .Some(selector) && selector.as_slice() == b"not" && call.name().as_slice() == b"!" {
+        return !(call.closing_loc() is .Some(closing) && closing.as_slice() == b")")
+    }
+    rn.cops.util.expression.is_command_call(node)
 }
 
-pub fn on_own_lines_ws(x: u8) -> bool { rn.cops.util.is_space(x) || x == 0 }
+/// The `end` of the innermost class or module around the node.
+priv fn scope_end(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.Location> {
+    let at = id
+    while nodes.parent(at) is .Some(parent) {
+        let node = nodes.node(parent)
+        match node.kind() {
+            .ClassNode => return .Some(node.as_class_node()?.end_keyword_loc())
+            .ModuleNode => return .Some(node.as_module_node()?.end_keyword_loc())
+            .SingletonClassNode => return .Some(node.as_singleton_class_node()?.end_keyword_loc())
+            _ => at = parent
+        }
+    }
+    .None
+}
+
+/// `offense`. A correction that clobbers itself raises, and takes the offense
+/// with it.
+priv fn Configured.offense(cop: Configured, file: rn.cops.FileContext, modifier: Modifier, correction: Correction) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let selector = modifier.call.message_loc()?
+    let should = if cop.is_inline { "should" } else { "should not" }
+    let message = "`${std.text.from_utf8_lossy(selector.as_slice())}` ${should} be inlined in method definitions."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, selector.start(), selector.end())
+    offense.correction_safe = cop.safe
+    if modifier.definitions.is_empty() { return .Some(move offense) }
+    match if cop.is_inline { correction.inline(modifier) } else { correction.group(modifier) } {
+        .Ok(corrector) => .Some(offense.corrected_with(move corrector))
+        .Err(_) => {
+            if file.enabled_lines(COP_NAME, selector.start(), selector.end()) {
+                let (line, column) = file.source.line_index().line_col(modifier.call.location().start())
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
+            }
+            .None
+        }
+    }
+}
+
+/// What corrections read: the file and the comments that
+/// `Parser::Source::Comment::Associator` gives to its nodes.
+priv struct Correction {
+    source: view rn.source.SourceFile
+    comments: Vec<rn.directives.comments.Comment>
+}
+
+/// The comments but for a shebang, a magic comment and an encoding comment at
+/// the top (`advance_through_directives`).
+priv fn associated_comments(file: rn.cops.FileContext) -> Vec<rn.directives.comments.Comment> needs { rx.Cache } {
+    let comments = rn.directives.comments.comments(file.parse)
+    let raw = file.source.raw
+    let skipped: u64 = 0
+    if skipped < comments.len() && comments[skipped].text(raw).starts_with(b"#!") { skipped += 1 }
+    if skipped < comments.len() && matches(MAGIC_COMMENT, comments[skipped].text(raw)) { skipped += 1 }
+    if skipped < comments.len() && matches(ENCODING, comments[skipped].text(raw)) { skipped += 1 }
+    comments[skipped..].to_vec()
+}
+
+/// `Parser::Source::Comment::Associator::MAGIC_COMMENT_RE`
+priv const MAGIC_COMMENT: str = "^#[ \\t\\n\\x0B\\x0C\\r]*(?:-\\*-[ \\t\\n\\x0B\\x0C\\r]*(?:frozen_string_literal|warn_indent|warn_past_scope):.*-\\*-|(?:frozen_string_literal|warn_indent|warn_past_scope):.*)$$"
+
+/// `Parser::Source::Buffer::ENCODING_RE`
+priv const ENCODING: str = "[ \\t\\n\\x0B\\x0C\\r#](?:en)?coding[ \\t\\n\\x0B\\x0C\\r]*[:=][ \\t\\n\\x0B\\x0C\\r]*[A-Za-z0-9_-]"
+
+priv fn matches(pattern: str, text: [u8]) -> bool needs { rx.Cache } { rx.compile(pattern, 0) is .Ok(regexp) && regexp.is_match(text) }
+
+/// `autocorrect_group_style`: moves the definitions behind a bare modifier.
+priv fn Correction.group(correction: Correction, modifier: Modifier) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let raw = correction.source.raw
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let (begin, end) = rn.shapes.send_range(modifier.call)
+    let comments_from = modifier.siblings.comments_from(raw, begin)
+    let name = std.text.from_utf8_lossy(modifier.call.name().as_slice())
+    let text = correction.definitions_text(modifier, comments_from)
+    if modifier.siblings.bare_modifier(modifier.call) is .Some(bare) {
+        let (bare_begin, bare_end) = rn.shapes.send_range(bare)
+        corrector.insert_after(bare_begin, bare_end, joined("\n\n", text, ""))?
+    } else if modifier.scope_end is .Some(keyword) {
+        let break_line = if rn.cops.util.begins_its_line(correction.source, keyword.start()) { "" } else { "\n" }
+        corrector.insert_before(keyword.start(), keyword.end(), joined("${break_line}${name}\n\n", text, "\n"))?
+    } else {
+        corrector.replace(begin, end, joined("${name}\n\n", text, ""))?
+        return .Ok(move corrector)
+    }
+
+    // A definition that is the argument has the comments after the modifier.
+    let is_sibling = with_symbol(modifier.call)
+    for definition in modifier.definitions {
+        let from = if is_sibling { modifier.siblings.comments_from(raw, definition.begin) } else { begin }
+        correction.remove(mut corrector, definition.begin, definition.end, from)?
+    }
+    correction.remove(mut corrector, begin, end, comments_from)?
+    .Ok(move corrector)
+}
+
+priv fn joined(before: str, text: [u8], after: str) -> Vec<u8> {
+    let whole = std.bytes.of_str(before)
+    whole.push_bytes(text)
+    whole.push_str(after)
+    move whole
+}
+
+/// `def_source`: the modifier's comments, those before it and those behind the
+/// last argument, then the definitions.
+priv fn Correction.definitions_text(correction: Correction, modifier: Modifier, comments_from: u64) -> Vec<u8> {
+    let raw = correction.source.raw
+    let (begin, end) = rn.shapes.send_range(modifier.call)
+    let arguments = parser_args(modifier.call)
+    let last_argument = arguments[arguments.len() - 1].location().end()
+    let text: Vec<u8> = []
+    for comment in correction.comments_between(comments_from, begin) { correction.push_line(mut text, comment.begin, comment.end) }
+    for comment in correction.comments_between(next_line(raw, last_argument), next_line(raw, end)) { correction.push_line(mut text, comment.begin, comment.end) }
+    for definition in modifier.definitions { correction.push_line(mut text, definition.begin, definition.end) }
+    move text
+}
+
+priv fn Correction.push_line(correction: Correction, mut text: Vec<u8>, begin: u64, end: u64) {
+    if !text.is_empty() { text.push('\n') }
+    correction.source.buffer_bytes(begin, end, mut text)
+}
+
+/// The same modifier without arguments among the siblings
+/// (`find_argument_less_modifier_node`).
+priv fn Siblings.bare_modifier(siblings: Siblings, modifier: prism.CallNode) -> Option<prism.CallNode> {
+    for sibling in siblings.children {
+        if sibling.send() is .Some(call) && call.name().as_slice() == modifier.name().as_slice() && !rn.shapes.has_parser_args(call) { return .Some(call) }
+    }
+    .None
+}
+
+/// `autocorrect_inline_style`: removes the bare modifier and puts it before
+/// each definition.
+priv fn Correction.inline(correction: Correction, modifier: Modifier) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let source = correction.source
+    let siblings = modifier.siblings
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let (begin, end) = rn.shapes.send_range(modifier.call)
+    if siblings.parent == .Begin {
+        // `remove_modifier_node_within_begin`: up to the next statement or, but
+        // for parentheses, the comments on the lines above it.
+        let next = siblings.children[siblings.at + 1]
+        let until = next.begin
+        if !(next.node is .Some(node) && node.kind() == .ParenthesesNode) {
+            let comments = correction.comments_between(siblings.comments_from(source.raw, next.begin), rn.cops.util.line_start_of(source, next.begin))
+            if !comments.is_empty() { until = comments[0].begin }
+        }
+        corrector.remove(begin, until)?
+    } else {
+        correction.remove(mut corrector, begin, end, siblings.comments_from(source.raw, begin))?
+    }
+    let text = "${std.text.from_utf8_lossy(modifier.call.name().as_slice())} "
+    for definition in modifier.definitions { corrector.insert_before(definition.begin, definition.end, text)? }
+    .Ok(move corrector)
+}
+
+/// `remove_nodes`: removes a node, with its lines and the comments from
+/// `comments_from` on if those hold nothing else.
+priv fn Correction.remove(correction: Correction, mut corrector: rn.corrector.Corrector, begin: u64, end: u64, comments_from: u64) -> Result<(), rn.corrector.CorrectorError> {
+    if !correction.has_own_lines(begin, end) { return corrector.remove(begin, end) }
+    let comments = correction.comments_between(comments_from, begin)
+    let lines = rn.shapes.whole_lines_removal(correction.source.raw, if comments.is_empty() { begin } else { comments[0].begin }, end)
+    corrector.remove(lines.begin, lines.end)
+}
+
+/// `on_own_lines?`, whose `strip` takes `\0` too.
+priv fn Correction.has_own_lines(correction: Correction, begin: u64, end: u64) -> bool {
+    let raw = correction.source.raw
+    is_blank(raw[rn.cops.util.line_start_of(correction.source, begin)..begin]) && is_blank(raw[end..next_line(raw, end)])
+}
+
+priv fn is_blank(text: [u8]) -> bool { text.all({ byte => byte == 0 || rn.cops.util.is_space(byte) }) }
+
+/// The comments that start in the range.
+priv fn Correction.comments_between(correction: Correction, begin: u64, end: u64) -> [rn.directives.comments.Comment] {
+    let comments = correction.comments.view_of()
+    let first: u64 = 0
+    while first < comments.len() && comments[first].begin < begin { first += 1 }
+    let last = first
+    while last < comments.len() && comments[last].begin < end { last += 1 }
+    comments[first..last]
+}
+
+/// Where the comments may start that belong to the child at `begin`.
+priv fn Siblings.comments_from(siblings: Siblings, raw: [u8], begin: u64) -> u64 { comments_start(raw, siblings.children, siblings.comments_from, begin) }
+
+/// A child has the comments below the line where the one before it ends. The
+/// children of an `unless` are not in the order of the source.
+priv fn comments_start(raw: [u8], children: [Child], first: u64, begin: u64) -> u64 {
+    let previous: Option<Child> = .None
+    for child in children {
+        if child.begin < begin && !(previous is .Some(other) && other.begin > child.begin) { previous = .Some(child) }
+    }
+    if previous is .Some(child) { next_line(raw, child.end) } else { first }
+}
+
+/// The start of the line below `at`.
+priv fn next_line(raw: [u8], at: u64) -> u64 { std.num.min(std.bytes.find_byte(raw, at, raw.len(), '\n') + 1, raw.len()) }
