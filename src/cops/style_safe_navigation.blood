@@ -42,7 +42,7 @@ pub struct Configured {
 pub fn Configured.investigate(config: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
     let index = file.nodes()
     // `on_if` and `on_and` are all the cop has.
-    if index.ids_of(.AndNode).is_empty() && index.ids_of(.IfNode).is_empty() && index.ids_of(.UnlessNode).is_empty() { return [] }
+    if !has_candidate(index, .IfNode) && !has_candidate(index, .UnlessNode) && !has_and_candidate(index) { return [] }
     let nodes = parser_tree(config, index)
     if !nodes.any({ node => node.kind == .If || node.kind == .And }) { return [] }
     let cop = Cop { config, file, comments: comments_by_line(file), nodes: move nodes, lowered: Map.new(), begin_and: Map.new(), seen: Set.new(), offenses: [] }
@@ -54,6 +54,82 @@ pub fn Configured.investigate(config: Configured, file: rn.cops.FileContext) -> 
         }
     }
     cop.offenses
+}
+
+/// Whether the body of a conditional may be a call on what its condition checks.
+priv fn has_candidate(index: rn.cops.nodes.NodeIndex, kind: prism.Kind) -> bool {
+    for id in index.ids_of(kind) {
+        let node = index.node(id)
+        if node.as_if_node() is .Some(conditional) {
+            if is_call_on(conditional.statements(), conditional.predicate()) { return true }
+            // Only a ternary's `else` counts.
+            if conditional.if_keyword_loc().is_none()
+                && conditional.subsequent() is .Some(next)
+                && next.as_else_node() is .Some(otherwise)
+                && is_call_on(otherwise.statements(), conditional.predicate()) { return true }
+        } else if node.as_unless_node() is .Some(conditional) {
+            if is_call_on(conditional.statements(), conditional.predicate()) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_call_on(body: Option<prism.StatementsNode>, checked: prism.Node) -> bool {
+    body is .Some(statements) && statements.body().len() == 1 && has_receiver(statements.body().at(0)) && may_be_same(root(statements.body().at(0)), root(checked))
+}
+
+/// Whether an operand of an `&&` may be a call on another operand of the same
+/// outermost `&&`.
+priv fn has_and_candidate(index: rn.cops.nodes.NodeIndex) -> bool {
+    let operands: Vec<prism.Node> = []
+    let end: u32 = 0
+    for id in index.ids_of(.AndNode) {
+        if id >= end {
+            operands.clear()
+            end = index.end(id)
+        }
+        let .Some(both) = index.node(id).as_and_node() else { continue }
+        for operand in [both.left(), both.right()] {
+            if operand.kind() == .AndNode { continue }
+            if operands.any({ other => are_related(operand, other) }) { return true }
+            operands.push(operand)
+        }
+    }
+    false
+}
+
+/// Whether one of two operands may be a call on the other.
+priv fn are_related(a: prism.Node, b: prism.Node) -> bool {
+    let (inner_a, inner_b) = (without_parentheses(a), without_parentheses(b))
+    has_receiver(inner_a) && may_be_same(root(inner_a), root(b)) || has_receiver(inner_b) && may_be_same(root(inner_b), root(a))
+}
+
+priv fn without_parentheses(node: prism.Node) -> prism.Node {
+    if node.as_parentheses_node() is .Some(group) && group.body() is .Some(body) && body.as_statements_node() is .Some(statements) && statements.body().len() == 1 {
+        return statements.body().at(0)
+    }
+    node
+}
+
+priv fn has_receiver(node: prism.Node) -> bool { node.as_call_node() is .Some(call) && call.receiver().is_some() }
+
+/// What a chain of calls starts from.
+priv fn root(node: prism.Node) -> prism.Node {
+    let at = node
+    while at.as_call_node() is .Some(call) && call.receiver() is .Some(receiver) { at = receiver }
+    at
+}
+
+/// Whether the roots of two chains may be equal, which those of equal nodes
+/// are: not when they are different names.
+priv fn may_be_same(a: prism.Node, b: prism.Node) -> bool {
+    if a.kind() != b.kind() { return !is_name(a) || !is_name(b) }
+    if a.as_call_node() is .Some(first) && b.as_call_node() is .Some(second) { return first.name().as_slice() == second.name().as_slice() }
+    !is_name(a) || a.location().as_slice() == b.location().as_slice()
+}
+
+priv fn is_name(node: prism.Node) -> bool {
+    node.kind() is .CallNode | .SelfNode | .LocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode | .ConstantReadNode
 }
 
 /// `processed_source.comment_index`: 0-based line => comment range.
