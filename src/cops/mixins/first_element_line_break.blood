@@ -1,166 +1,156 @@
-/// Upstream's `FirstElementLineBreak` mixin
-/// (`lib/rubocop/cop/mixin/first_element_line_break.rb`), shared by
-/// `Layout/FirstArrayElementLineBreak`, `Layout/FirstHashElementLineBreak`,
-/// `Layout/FirstMethodArgumentLineBreak` and
-/// `Layout/FirstMethodParameterLineBreak`.
+/// `FirstElementLineBreak`, shared by the `Layout/First*LineBreak` cops, and
+/// the Parser element lists they have in common with `Layout/Multiline*LineBreaks`.
 ///
-/// # API
-///
-/// A cop builds one [`FirstElementLineBreak`] per file with its name and
-/// message, calls one of the two checks for every node its upstream
-/// callback checks, and returns [`FirstElementLineBreak::into_offenses`]:
-///
-/// - [`FirstElementLineBreak::check_children_line_break`]`(start, children,
-///   ignore_last)` is `check_children_line_break(node, children, start =
-///   node, ignore_last:)`. `start` is the byte offset of the node whose
-///   first line counts (upstream's `start`, which every caller leaves as
-///   `node`): `on_array` and `on_hash` pass the collection's start.
-/// - [`FirstElementLineBreak::check_method_line_break`]`(node, children,
-///   ignore_last)` is `check_method_line_break(node, children,
-///   ignore_last:)`: the same check, only when the call or definition
-///   starting at byte `node` uses parentheses ([`method_uses_parens`]).
-///   `on_send`/`on_csend`/`on_super` and `on_def`/`on_defs` use it.
-///
-/// `ignore_last` is the cop's `AllowMultilineFinalElement`
-/// (`!!cop_config['AllowMultilineFinalElement']`). Cop-specific guards
-/// (`AllowImplicitArrayLiterals`, `AllowedMethods`, a hash's `loc.begin`)
-/// stay in the cops; [`line_prefix_ends_with`] is the regexp test both
-/// `method_uses_parens?` and `FirstArrayElementLineBreak#assignment_on_same_line?`
-/// make.
-///
-/// `children` are the byte ranges (`(begin, end)` into `SourceFile::raw`)
-/// of the Parser children upstream passes, in upstream's order; [`spans`]
-/// makes them from Prism nodes. The cop must reproduce Parser's list, which
-/// is not always one Prism field: a method call's arguments end with its
-/// `&block` (a Parser `block_pass`, which Prism keeps apart as
-/// `CallNode#block`), and when the last one is a brace-less hash it is
-/// replaced by its pairs (`args.concat(args.pop.children)`); a `def`'s
-/// parameters are Prism's `ParametersNode` groups merged back into source
-/// order.
-///
-/// The offense is the first element by line (`first_by_line`), with
-/// upstream's correction `EmptyLineCorrector.insert_before(corrector, min)`:
-/// a `"\n"` inserted before the element (a [`Corrector`] `insert_before`,
-/// so it combines with other cops' insertions at the same position). A
-/// second offense at a range already reported is dropped, as
-/// `Cop::Base#add_offense` does.
-///
-/// # Lines
-///
-/// `first_line`/`last_line` are the lines of a range's start and end
-/// offsets (Parser's `Range#last_line` is the line of `end_pos`); a
-/// heredoc's range is its opener (`<<~X`) in both Parser and Prism, so its
-/// body never counts.
+/// The lines that count are those of an element's own range: a heredoc's is
+/// its opener, so its body never matters.
 namespace rn.cops.mixins.first_element_line_break
 
-/// The byte ranges of `nodes`, as the `children` of the checks.
-pub fn spans(nodes: [prism.Node]) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = Vec.with_capacity(nodes.len())
-    for n in nodes {
-        let l = n.location()
-        out.push((l.start(), l.end()))
-    }
-    move out
-}
-
-/// `node.source_range.source_line[0...limit.loc.column]` matches
-/// `/\s*<ch>\s*$/`: the text of the line holding byte `node`, cut at the
-/// character column of byte `limit` (which may be on another, longer or
-/// shorter, line), ends with `ch` followed only by whitespace (Ruby's `\s`).
-pub fn line_prefix_ends_with(src: rn.source.SourceFile, node: u64, limit: u64, ch: u32) -> bool {
-    let line = src.line_text(rn.cops.util.line0(src, node))
-    let column = rn.cops.util.column(src, limit)
-    let taken: u64 = 0
-    let last: u32 = 0
-    let found = false
-    for c in line.chars() {
-        if taken >= column { break }
-        taken += 1
-        let n = c + 0u32
-        if n < 128 && rn.cops.util.is_space(n.to_u8()) { continue }
-        last = n
-        found = true
-    }
-    found && last == ch
-}
-
-/// `method_uses_parens?(node, limit)`: the call or definition starting at
-/// byte `node` has an opening parenthesis right before the column of its
-/// first child (starting at byte `limit`).
-pub fn method_uses_parens(src: rn.source.SourceFile, node: u64, limit: u64) -> bool { line_prefix_ends_with(src, node, limit, '(') }
-
+/// What a cop checks with. `ignore_last` is `AllowMultilineFinalElement`.
 @derive(Copy)
-pub struct FirstElementLineBreakCx {
-    cop_name: view str
+pub struct FirstElement {
+    cop: view str
     message: view str
-    src: view rn.source.SourceFile
+    source: view rn.source.SourceFile
+    ignore_last: bool
 }
 
-/// The mixin's state for one cop and one file.
-pub struct FirstElementLineBreak {
-    offenses: Vec<rn.offense.Offense>
-    /// `Cop::Base#add_offense` drops a second offense at a reported range.
-    seen: Set<(u64, u64)>
+/// `check_children_line_break` for the node starting at `start`, whose
+/// elements run from `first` to `last` in source order.
+pub fn FirstElement.check(elements: FirstElement, start: u64, first: prism.Node, last: prism.Node) -> Option<rn.offense.Offense> {
+    let lines = elements.source.line_index()
+    let line = lines.line_of(start)
+    if lines.line_of(first.location().start()) != line { return .None }
+    let last_range = last.location()
+    if lines.line_of(if elements.ignore_last { last_range.start() } else { last_range.end() }) == line { return .None }
+    .Some(break_before(elements.cop, elements.message, elements.source, first))
 }
 
-pub fn FirstElementLineBreak.new(cop_name: str, message: str, src: rn.source.SourceFile) -> (FirstElementLineBreak, FirstElementLineBreakCx) {
-    (FirstElementLineBreak { offenses: [], seen: Set.new() }, FirstElementLineBreakCx { cop_name, message, src })
+/// `check_method_line_break`: [FirstElement.check] for a call or definition
+/// whose elements are in parentheses (`method_uses_parens?`).
+pub fn FirstElement.check_method(elements: FirstElement, start: u64, first: prism.Node, last: prism.Node) -> Option<rn.offense.Offense> {
+    let offense = elements.check(start, first, last)?
+    if !line_prefix_ends_with(elements.source, start, first.location().start(), '(') { return .None }
+    .Some(move offense)
 }
 
-/// The offenses added so far.
-pub fn FirstElementLineBreak.into_offenses(move self_: FirstElementLineBreak, self__cx: FirstElementLineBreakCx) -> Vec<rn.offense.Offense> { self_.offenses }
-
-/// `check_method_line_break(node, children, ignore_last:)`, for the call
-/// or definition starting at byte `node`.
-pub fn FirstElementLineBreak.check_method_line_break(mut self_: FirstElementLineBreak, self__cx: FirstElementLineBreakCx, node: u64, children: [(u64, u64)], ignore_last: bool) {
-    if children.is_empty() { return }
-    let (first, _) = children[0]
-    if !method_uses_parens(self__cx.src, node, first) { return }
-    self_.check_children_line_break(self__cx, node, children, ignore_last)
-}
-
-/// `check_children_line_break(node, children, start = node,
-/// ignore_last:)`; `start` is the byte offset of upstream's `start`.
-pub fn FirstElementLineBreak.check_children_line_break(mut self_: FirstElementLineBreak, self__cx: FirstElementLineBreakCx, start: u64, children: [(u64, u64)], ignore_last: bool) {
-    if children.is_empty() { return }
-    // first_by_line(children): `min_by` keeps the first of equal lines.
-    // last_line(nodes, ignore_last:): the last line of any child, or the
-    // last first line with `ignore_last` (so a multi-line final element
-    // does not count).
-    let min_at: u64 = 0
-    let min_line: u64 = 0
-    let last_line: u64 = 0
-    for i in 0..children.len() {
-        let (b, e) = children[i]
-        let first = rn.cops.util.line0(self__cx.src, b)
-        if i == 0 || first < min_line {
-            min_at = i
-            min_line = first
-        }
-        let last = if ignore_last { first } else { rn.cops.util.line0(self__cx.src, e) }
-        if last > last_line { last_line = last }
-    }
-    let line = rn.cops.util.line0(self__cx.src, start)
-    if line != min_line { return }
-    if line == last_line { return }
-    let (begin, end) = children[min_at]
-    add_offense(mut self_, self__cx, begin, end)
-}
-
-/// `add_offense(min) { |corrector| EmptyLineCorrector.insert_before(corrector, min) }`.
-fn add_offense(mut self_: FirstElementLineBreak, self__cx: FirstElementLineBreakCx, begin: u64, end: u64) {
-    if self_.seen.contains((begin, end)) { return }
-    let _ = self_.seen.insert((begin, end))
-    let corrector = rn.corrector.Corrector.new(self__cx.src.raw.len())
+/// An offense at `element`, corrected by `EmptyLineCorrector.insert_before`.
+pub fn break_before(cop: str, message: str, source: rn.source.SourceFile, element: prism.Node) -> rn.offense.Offense {
+    let range = element.location()
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
     // A node's range is always within the source.
-    let _ = corrector.insert_before(begin, end, b"\n")
-    self_.offenses.push(rn.offense.Offense {
-        cop_name: self__cx.cop_name.to_owned(),
-        message: self__cx.message.to_owned(),
-        begin,
-        end,
-        correctable: true,
-        corrector: .Some(move corrector),
-        ..rn.offense.Offense.default()
-    })
+    let _ = corrector.insert_before(range.start(), range.end(), b"\n")
+    rn.offense.Offense.new(cop, message.clone(), range.start(), range.end()).corrected_with(move corrector)
+}
+
+/// Whether the line holding `node`, cut at the character column of `limit`
+/// (which may be on another line), ends with `char` and whitespace.
+pub fn line_prefix_ends_with(source: rn.source.SourceFile, node: u64, limit: u64, char: u8) -> bool {
+    let line = rn.cops.util.line0(source, node)
+    let start = source.line_index().line_start(line)
+    let end = source.byte_at(line, rn.cops.util.column(source, limit))
+    while end > start && rn.cops.util.is_space(source.raw[end - 1]) { end -= 1 }
+    end > start && source.raw[end - 1] == char
+}
+
+/// The nodes that have a Parser call's arguments.
+pub const CALL_KINDS: [prism.Kind; 6] = [.CallNode, .SuperNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .IndexTargetNode]
+
+/// A Parser `send`, `csend` or `super`, for its arguments.
+@derive(Copy)
+pub struct Call {
+    name: [u8]
+    arguments: Option<prism.NodeList>
+    /// The `&block`, the last argument in Parser.
+    block_pass: Option<prism.Node>
+}
+
+/// The call `node` is or, for `recv[...] op= value`, holds. The one inside
+/// `/(?<name>..)/ =~ value` is no `send` but a `match_with_lvasgn`.
+pub fn Call.of(node: prism.Node) -> Option<Call> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            let nodes = rn.cops.nodes.NodeIndex.of_tree(node.t)
+            if nodes.parent(node.index()) is .Some(parent) && nodes.kind(parent) == .MatchWriteNode { return .None }
+            .Some(Call.new(call.name().as_slice(), call.arguments(), call.block()))
+        }
+        .SuperNode => {
+            let call = node.as_super_node()?
+            .Some(Call.new(b"super", call.arguments(), call.block()))
+        }
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            .Some(Call.new(b"[]", write.arguments(), pass_node(write.block())))
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            .Some(Call.new(b"[]", write.arguments(), pass_node(write.block())))
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            .Some(Call.new(b"[]", write.arguments(), pass_node(write.block())))
+        }
+        .IndexTargetNode => {
+            let target = node.as_index_target_node()?
+            .Some(Call.new(b"[]=", target.arguments(), pass_node(target.block())))
+        }
+        _ => .None
+    }
+}
+
+priv fn Call.new(name: [u8], arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Call {
+    Call {
+        name,
+        arguments: arguments.map { move node => node.arguments() },
+        block_pass: block.filter { node => node.kind() == .BlockArgumentNode },
+    }
+}
+
+priv fn pass_node(block: Option<prism.BlockArgumentNode>) -> Option<prism.Node> { block.map { move pass => pass.as_node() } }
+
+/// The pairs that stand for a final hash without braces.
+priv fn Call.trailing_pairs(call: Call) -> Option<prism.NodeList> {
+    if call.block_pass.is_some() { return .None }
+    .Some(call.arguments?.last()?.as_keyword_hash_node()?.elements())
+}
+
+/// The first and last arguments.
+pub fn Call.argument_ends(call: Call) -> Option<(prism.Node, prism.Node)> {
+    let .Some(arguments) = call.arguments else {
+        let pass = call.block_pass?
+        return .Some((pass, pass))
+    }
+    if call.trailing_pairs() is .Some(pairs) {
+        return .Some((if arguments.len() == 1 { pairs.first()? } else { arguments.at(0) }, pairs.last()?))
+    }
+    .Some((arguments.first()?, call.block_pass ?? arguments.last()?))
+}
+
+/// Every argument, in order.
+pub fn Call.argument_list(call: Call) -> Vec<prism.Node> {
+    let list = if call.arguments is .Some(arguments) { arguments.iter() } else { [] }
+    if call.trailing_pairs() is .Some(pairs) {
+        let _ = list.try_pop()
+        for pair in pairs.iter() { list.push(pair) }
+    }
+    if call.block_pass is .Some(pass) { list.push(pass) }
+    move list
+}
+
+/// A definition's parameters (Parser's `args`).
+pub fn parameters(definition: prism.DefNode) -> Vec<prism.Node> {
+    if definition.parameters() is .Some(params) { parameter_nodes(params) } else { [] }
+}
+
+/// The parameters in source order, which is the order Ruby's grammar gives
+/// Prism's groups.
+pub fn parameter_nodes(params: prism.ParametersNode) -> Vec<prism.Node> {
+    let list = params.requireds().iter()
+    for node in params.optionals().iter() { list.push(node) }
+    if params.rest() is .Some(node) { list.push(node) }
+    for node in params.posts().iter() { list.push(node) }
+    for node in params.keywords().iter() { list.push(node) }
+    if params.keyword_rest() is .Some(node) { list.push(node) }
+    if params.block() is .Some(node) { list.push(node) }
+    move list
 }
