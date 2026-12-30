@@ -2,70 +2,55 @@ namespace rn.cops.style_top_level_method_definition
 
 pub const COP_NAME: str = "Style/TopLevelMethodDefinition"
 
+priv const MSG: str = "Do not define methods at the top-level."
+
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleTopLevelMethodDefinition), status: rn.cops.Status.Verified, notes: "0 diffs (1.92.3): copdiff spec+12 real-world dirs (706 offenses), difftest repos + rubocop specs (4804); no options/autocorrect; edge file (parens/kwbegin roots, csend, block arities, numblock/itblock, endless/heredoc defs, CRLF, multibyte, __END__) at 2.7/3.4/parser_prism, with and without Enabled: true" }
 
-pub const MSG: str = "Do not define methods at the top-level."
-
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct TopLevelMethodDefinition {
-
-}
-
-pub fn TopLevelMethodDefinition.name(self_: TopLevelMethodDefinition) -> str from {} { COP_NAME }
-
-pub fn TopLevelMethodDefinition.configure(self_: TopLevelMethodDefinition, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // The cop reads no parameters.
-    .Ok(rn.cops.ConfiguredCop.StyleTopLevelMethodDefinition(Box.new(Configured {})))
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleTopLevelMethodDefinition(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Configured {
+pub struct Configured {}
 
-}
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.parse.node()) }
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.parse.node()) }
 
 /// The offenses for a program node.
-pub fn check(program: prism.Node) -> Vec<rn.offense.Offense> {
-    let .Some(program) = program.as_program_node() else { return [] }
-    let body: Vec<prism.Node> = ({
-        let o1_: Vec<prism.Node> = []
-        for x0_ in program.statements().body().iter() { o1_.push(x0_) }
-        o1_
-    })
+priv fn check(root: prism.Node) -> Vec<rn.offense.Offense> {
     let offenses: Vec<rn.offense.Offense> = []
-    if body.len() == 1 {
-        let single = body[0]
-        if single.as_parentheses_node() is .Some(paren) {
-            // A root `begin` from the parentheses: its children qualify.
-            if paren.body() is .Some(inner) {
-                match inner.as_statements_node() {
-                    .Some(stmts) => { for n in stmts.body().iter() { visit(n, mut offenses) } }
-                    .None => visit(inner, mut offenses)
-                }
+    let .Some(program) = root.as_program_node() else { return move offenses }
+    let body = program.statements().body()
+    if body.len() == 1 && body.at(0).as_parentheses_node() is .Some(parentheses) {
+        // A root `begin` from the parentheses: its children qualify.
+        if parentheses.body() is .Some(inner) {
+            match inner.as_statements_node() {
+                .Some(statements) => check_all(statements.body(), mut offenses)
+                .None => check_node(inner, mut offenses)
             }
-        } else { visit(single, mut offenses) }
-    } else { for n in body { visit(n, mut offenses) } }
-    offenses
+        }
+    } else {
+        check_all(body, mut offenses)
+    }
+    move offenses
+}
+
+priv fn check_all(nodes: prism.NodeList, mut offenses: Vec<rn.offense.Offense>) {
+    for i in 0..nodes.len() { check_node(nodes.at(i), mut offenses) }
 }
 
 /// Checks one node that is top-level in upstream's sense.
-pub fn visit(node: prism.Node, mut offenses: Vec<rn.offense.Offense>) {
-    let flagged = if node.as_def_node().is_some() { true } else if node.as_call_node() is .Some(call) {
-        call.name().as_slice() == b"define_method" && !call.is_safe_navigation() && match call.block() {
-            .Some(b) if b.as_block_node().is_some() => {
-                (match call.arguments() { .Some(a) => ({
-                    let o4_: u64 = 0
-                    for x3_ in a.arguments().iter() { o4_ += 1 }
-                    o4_
-                }), .None => 0 }) == 1
-            }
-            _ => true
-        }
-    } else { false }
-    if flagged {
-        let loc = node.location()
-        offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: loc.start(), end: loc.end(), ..rn.offense.Offense.default() })
-    }
+priv fn check_node(node: prism.Node, mut offenses: Vec<rn.offense.Offense>) {
+    if !defines_method(node) { return }
+    let range = node.location()
+    offenses.push(rn.offense.Offense.new(COP_NAME, MSG.clone(), range.start(), range.end()))
+}
+
+/// A `def`, or `define_method` with a block (which must take one argument) or
+/// without.
+priv fn defines_method(node: prism.Node) -> bool {
+    if node.kind() == .DefNode { return true }
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.name().as_slice() != b"define_method" || call.is_safe_navigation() { return false }
+    if rn.shapes.literal_block(call).is_none() { return true }
+    call.arguments() is .Some(arguments) && arguments.arguments().len() == 1
 }

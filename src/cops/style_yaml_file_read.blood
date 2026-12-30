@@ -2,12 +2,12 @@ namespace rn.cops.style_yaml_file_read
 
 pub const COP_NAME: str = "Style/YAMLFileRead"
 
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleYamlFileRead), notes: "0 diffs vs 1.92.3: copdiff (spec+default+src, 18 offenses), difftest real-world + rubocop specs, autocorrect a/A on corpus and minicorpus; no options; edge file (blocks/numblock/itblock, &., heredoc, CRLF, multibyte, splats) at Ruby 2.7/3.4 and parser_prism" }
 
-@derive(Copy)
-pub struct YamlFileReadCop {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleYamlFileRead(Box.new(Configured { skip_safe_load: config.target_ruby_version() <= 2.7 })))
 }
 
 @derive(Copy)
@@ -16,80 +16,59 @@ pub struct Configured {
     skip_safe_load: bool
 }
 
-pub fn YamlFileReadCop.name(self_: YamlFileReadCop) -> str from {} { COP_NAME }
-
-pub fn YamlFileReadCop.native_autocorrect(self_: YamlFileReadCop) -> bool { true }
-
-pub fn YamlFileReadCop.configure(self_: YamlFileReadCop, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleYamlFileRead(Box.new(Configured { skip_safe_load: config.target_ruby_version() <= 2.7 })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source, file.nodes(), cop.skip_safe_load)
 }
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), self_.skip_safe_load) }
-
-pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, skip_safe_load: bool) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { skip_safe_load, offenses: [] }, CheckerCx { source })
-    for (_, node) in nodes.calls() { v.on_send(v_cx, node) }
-    v.offenses
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, skip_safe_load: bool) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.CallNode) {
+        let .Some(call) = nodes.node(id).as_call_node() else { continue }
+        let name = call.name().as_slice()
+        if name != b"load" && name != b"parse" && (name != b"safe_load" || skip_safe_load) { continue }
+        if check_call(source, call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    source: view rn.source.SourceFile
-}
+/// `YAML.load(File.read(path), ...)`, which is `YAML.load_file(path, ...)`.
+priv fn check_call(source: rn.source.SourceFile, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    if call.is_safe_navigation() || !rn.shapes.is_global_const(call.receiver()?, [b"YAML"]) { return .None }
+    let arguments = parser_arguments(call)
+    if arguments.is_empty() { return .None }
+    let read = arguments[0].as_call_node()?
+    if read.name().as_slice() != b"read" || read.is_safe_navigation() || rn.shapes.literal_block(read).is_some() { return .None }
+    if !rn.shapes.is_global_const(read.receiver()?, [b"File"]) { return .None }
+    let path = parser_arguments(read)
+    if path.len() != 1 { return .None }
+    let selector = call.message_loc()?
 
-pub struct Checker {
-    skip_safe_load: bool
-    offenses: Vec<rn.offense.Offense>
+    let preferred = call.name().as_slice().to_vec()
+    preferred.push_str("_file(")
+    let location = path[0].location()
+    source.buffer_bytes(location.start(), location.end(), mut preferred)
+    for i in 1..arguments.len() {
+        preferred.push_str(", ")
+        let location = arguments[i].location()
+        source.buffer_bytes(location.start(), location.end(), mut preferred)
+    }
+    preferred.push(')')
+    // The edit keeps the source's bytes (binary files may hold non-UTF-8
+    // bytes); only the message is lossy.
+    let message = "Use `${std.text.from_utf8_lossy(preferred)}` instead."
+    let begin = selector.start()
+    let end = rn.shapes.send_range(call).1
+    let edit = rn.offense.Edit.replace(begin, end, move preferred)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit]))
 }
 
 /// A call's arguments in Parser's sense: its arguments, then a `&blk`.
-pub fn parser_args(call: prism.CallNode) -> Vec<prism.Node> {
-    let out: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o1_: Vec<prism.Node> = []
-        for x0_ in a.arguments().iter() { o1_.push(x0_) }
-        o1_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    if call.block() is .Some(b) && b.as_block_argument_node().is_some() { out.push(b) }
-    out
-}
-
-/// The `File.read` argument and the rest of the outer call's arguments.
-pub fn yaml_file_read(call: prism.CallNode) -> Option<(prism.Node, Vec<prism.Node>)> {
-    if call.is_safe_navigation() || !rn.shapes.is_global_const((match call.receiver() { .Some(t2_) => t2_, .None => return .None }), [b"YAML"]) { return .None }
-    let args = parser_args(call)
-    if args.is_empty() { return .None }
-    let inner = args[0]
-    let rest: Vec<prism.Node> = []
-    for i in 1..args.len() { rest.push(args[i]) }
-    let inner = (match inner.as_call_node() { .Some(t3_) => t3_, .None => return .None })
-    if inner.name().as_slice() != b"read" || inner.is_safe_navigation() || (match inner.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) || !rn.shapes.is_global_const((match inner.receiver() { .Some(t4_) => t4_, .None => return .None }), [b"File"]) { return .None }
-    let inner_args = parser_args(inner)
-    if inner_args.len() != 1 { return .None }
-    .Some((inner_args[0], rest))
-}
-
-pub fn text(source: rn.source.SourceFile, loc: prism.Location, mut out: Vec<u8>) { source.buffer_bytes(loc.start(), loc.end(), mut out) }
-
-pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
-    let name = node.name().as_slice()
-    if match name {
-        k5_ if (k5_ == b"load" || k5_ == b"safe_load" || k5_ == b"parse") => true
-        _ => false
-    } && !(name == b"safe_load" && self_.skip_safe_load) && yaml_file_read(node) is .Some((path, rest)) && node.message_loc() is .Some(selector) {
-        let prefer = name.to_vec()
-        rs.bytes.extend(mut prefer, b"_file(")
-        text(self__cx.source, path.location(), mut prefer)
-        for arg in rest {
-            rs.bytes.extend(mut prefer, b", ")
-            text(self__cx.source, arg.location(), mut prefer)
-        }
-        prefer.push(')')
-        // The edit keeps the source's bytes (binary files may hold
-        // non-UTF-8 bytes); only the message is lossy.
-        let message = std.text.from_utf8_lossy(prefer).clone()
-        let begin = selector.start()
-        let end = rn.shapes.send_range(node).1
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, "Use `${message}` instead.", begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: prefer, replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+priv fn parser_arguments(call: prism.CallNode) -> Vec<prism.Node> {
+    let out: Vec<prism.Node> = []
+    if call.arguments() is .Some(arguments) {
+        let list = arguments.arguments()
+        for i in 0..list.len() { out.push(list.at(i)) }
     }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { out.push(block) }
+    move out
 }
