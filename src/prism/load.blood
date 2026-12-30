@@ -1,0 +1,369 @@
+namespace prism
+
+/// The Prism C library (vendor/prism).
+shareable extern service C {
+    fn buffer_new() -> std.ffi.MutPtr<u8> = "pm_buffer_new"
+    fn buffer_free(b: std.ffi.MutPtr<u8>) = "pm_buffer_free"
+    fn buffer_value(b: std.ffi.MutPtr<u8>) -> std.ffi.Ptr<u8> = "pm_buffer_value"
+    fn buffer_length(b: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "pm_buffer_length"
+    fn serialize_parse(b: std.ffi.MutPtr<u8>, src: [u8], @ptr data: [u8]) = "pm_serialize_parse"
+    fn copy(@ptr mut dst: [u8], src: std.ffi.Ptr<u8>, n: std.ffi.CSize) -> std.ffi.Ptr<u8> = "memcpy"
+}
+
+/// One comment, magic comment or diagnostic list is kept as plain records.
+@derive(Copy, Eq)
+pub enum CommentType { InlineComment, EmbDocComment }
+
+@derive(Copy)
+pub struct CommentRecord { kind: CommentType, start: u32, len: u32 }
+
+@derive(Copy)
+pub struct MagicRecord { key: u32, key_len: u32, value: u32, value_len: u32 }
+
+pub struct DiagnosticRecord { id: u32, message: str, start: u32, len: u32, level: u8 }
+
+/// A parsed file. Nodes are records of `words`: kind, flags, start, length,
+/// then the fields (see bench/prism_nodes.rb). Offset 0 stands for no node.
+pub struct Tree {
+    src: Vec<u8>
+    /// Prism's serialized output; strings and constants point into it.
+    buf: Vec<u8>
+    words: Vec<u32>
+    /// Node offsets, constant ids and integer digits of list fields.
+    lists: Vec<u32>
+    root_id: u32
+    constants: u32
+    line_offsets: Vec<u32>
+    comment_list: Vec<CommentRecord>
+    magic_list: Vec<MagicRecord>
+    data: Option<CommentRecord>
+    error_list: Vec<DiagnosticRecord>
+    warning_list: Vec<DiagnosticRecord>
+}
+
+struct Reader {
+    b: [u8]
+    at: u64
+}
+
+@inline
+priv fn Reader.byte(mut r: Reader) -> u8 {
+    let x = r.b[r.at]
+    r.at += 1
+    x
+}
+
+@inline
+priv fn Reader.varuint(mut r: Reader) -> u32 {
+    let x = r.b[r.at].to_u32()
+    r.at += 1
+    if x < 128 { return x }
+    let acc: u32 = x & 127
+    let shift: u32 = 7
+    while true {
+        let y = r.b[r.at].to_u32()
+        r.at += 1
+        acc |= (y & 127) << shift
+        if y < 128 { return acc }
+        shift += 7
+    }
+    acc
+}
+
+priv fn Reader.fixed32(mut r: Reader) -> u32 {
+    let out: u32 = 0
+    for i: u32 in 0..4 { out |= r.byte().to_u32() << (i * 8) }
+    out
+}
+
+priv fn Reader.diagnostics(mut r: Reader) -> Vec<DiagnosticRecord> {
+    let n = r.varuint()
+    let out: Vec<DiagnosticRecord> = []
+    for _ in 0..n {
+        let id = r.varuint()
+        let len = r.varuint().to_u64()
+        let message = std.text.from_utf8_lossy(r.b[r.at..r.at + len])
+        r.at += len
+        let start = r.varuint()
+        let size = r.varuint()
+        let level = r.byte()
+        out.push(DiagnosticRecord { id, message, start, len: size, level })
+    }
+    move out
+}
+
+/// Parses `src` with serialized `options` (Options.build).
+pub fn parse_raw(src: [u8], options: [u8]) -> Tree needs { C } {
+    let b = C.buffer_new()
+    C.serialize_parse(b, src, options)
+    let n = C.buffer_length(b).to_u64()
+    let buf: Vec<u8> = Vec.filled(n, 0)
+    let _ = C.copy(mut buf, C.buffer_value(b), std.ffi.CSize.from_u64(n))
+    C.buffer_free(b)
+    load(src, move buf)
+}
+
+priv fn load(src: [u8], move buf: Vec<u8>) -> Tree {
+    let t = Tree {
+        src: src.to_vec(), buf: [], words: [0], lists: [], root_id: 0, constants: 0,
+        line_offsets: [], comment_list: [], magic_list: [], data: .None,
+        error_list: [], warning_list: [],
+    }
+    load_into(mut t, buf)
+    t.buf = move buf
+    move t
+}
+
+priv fn load_into(mut t: Tree, buf: [u8]) {
+    // "PRISM", version 2.1.0, all fields.
+    assert buf[0..9] == b"PRISM\x02\x01\x00\x00"
+    let r = Reader { b: buf, at: 9 }
+    let encoding = r.varuint().to_u64()
+    r.at += encoding
+    let _ = r.varuint()
+    r.at += 8
+    let lines = r.varuint()
+    t.line_offsets.reserve(lines.to_u64())
+    for _ in 0..lines { t.line_offsets.push(r.varuint()) }
+    let comments = r.varuint()
+    for _ in 0..comments {
+        let kind: CommentType = if r.byte() == 0 { .InlineComment } else { .EmbDocComment }
+        let start = r.varuint()
+        t.comment_list.push(CommentRecord { kind, start, len: r.varuint() })
+    }
+    let attached = r.varuint()
+    for _ in 0..attached {
+        let _ = r.varuint()
+        let size = r.varuint()
+        for _ in 0..size { let _ = r.varuint() }
+    }
+    let magic = r.varuint()
+    for _ in 0..magic {
+        let key = r.varuint()
+        let key_len = r.varuint()
+        let value = r.varuint()
+        t.magic_list.push(MagicRecord { key, key_len, value, value_len: r.varuint() })
+    }
+    if r.byte() != 0 {
+        let start = r.varuint()
+        t.data = .Some(CommentRecord { kind: .InlineComment, start, len: r.varuint() })
+    }
+    t.error_list = r.diagnostics()
+    t.warning_list = r.diagnostics()
+    let _ = r.byte()
+    t.constants = r.fixed32()
+    let _ = r.varuint()
+    load_nodes(mut t, mut r)
+}
+
+/// Nodes come in post-order: children, in field order, before their parent.
+priv fn load_nodes(mut t: Tree, mut r: Reader) {
+    let stack: Vec<u32> = Vec.with_capacity(256)
+    let end = t.constants.to_u64()
+    t.words.reserve((end - r.at) * 2)
+    while r.at < end {
+        let kind = r.byte()
+        if kind == 0 {
+            stack.push(0)
+            continue
+        }
+        if kind == 255 {
+            r.at += 8
+            continue
+        }
+        let _ = r.varuint()
+        let start = r.varuint()
+        let size = r.varuint()
+        let id = t.words.len()
+        let k = (kind - 1).to_u64()
+        t.words.push(k.to_u32())
+        t.words.push(0)
+        t.words.push(start)
+        t.words.push(size)
+        let flags = r.varuint()
+        t.words[id + 1] = flags
+        let from = FIELD_STARTS[k].to_u64()
+        let to = FIELD_STARTS[k + 1].to_u64()
+        let children: u64 = 0
+        for f in from..to {
+            match FIELDS[f] & 15 {
+                1 => {
+                    children += 1
+                    t.words.push(0)
+                }
+                2 => {
+                    let n = r.varuint()
+                    children += n.to_u64()
+                    t.words.push(0)
+                    t.words.push(n)
+                }
+                3 => {
+                    let n = r.varuint()
+                    t.words.push(r.at.to_u32())
+                    t.words.push(n)
+                    r.at += n.to_u64()
+                }
+                4 | 9 => t.words.push(r.varuint())
+                5 => {
+                    let n = r.varuint()
+                    t.words.push(t.lists.len().to_u32())
+                    t.words.push(n)
+                    for _ in 0..n { t.lists.push(r.varuint()) }
+                }
+                6 => {
+                    t.words.push(r.varuint())
+                    t.words.push(r.varuint())
+                }
+                7 => {
+                    if r.byte() == 0 {
+                        t.words.push(0)
+                        t.words.push(0)
+                    } else {
+                        t.words.push(r.varuint())
+                        t.words.push(r.varuint())
+                    }
+                }
+                8 => t.words.push(r.byte().to_u32())
+                10 => {
+                    let negative = r.byte().to_u32()
+                    let n = r.varuint()
+                    t.words.push(t.lists.len().to_u32())
+                    t.words.push(n)
+                    t.words.push(negative)
+                    for _ in 0..n { t.lists.push(r.varuint()) }
+                }
+                _ => {
+                    t.words.push(r.fixed32())
+                    t.words.push(r.fixed32())
+                }
+            }
+        }
+        // Hand the children, now on the stack, to their fields.
+        let base = stack.len() - children
+        let next = base
+        let at = id + 4
+        for f in from..to {
+            match FIELDS[f] & 15 {
+                1 => {
+                    t.words[at] = stack[next]
+                    next += 1
+                    at += 1
+                }
+                2 => {
+                    let n = t.words[at + 1].to_u64()
+                    t.words[at] = t.lists.len().to_u32()
+                    for i in 0..n { t.lists.push(stack[next + i]) }
+                    next += n
+                    at += 2
+                }
+                4 | 8 | 9 => at += 1
+                10 => at += 3
+                _ => at += 2
+            }
+        }
+        stack.truncate(base)
+        stack.push(id.to_u32())
+    }
+    assert stack.len() == 1
+    t.root_id = stack[0]
+}
+
+@inline
+pub fn Tree.word(t: Tree, id: u32, at: u64) -> u32 { t.words[id.to_u64() + at] }
+
+pub fn Tree.bytes(t: Tree, at: u32, len: u32) -> [u8] { t.buf[at.to_u64()..at.to_u64() + len.to_u64()] }
+
+pub fn Tree.double(t: Tree, id: u32, at: u64) -> f64 {
+    std.f64.from_bits(t.word(id, at).to_u64() | t.word(id, at + 1).to_u64() << 32)
+}
+
+pub fn Tree.location(t: Tree, id: u32, at: u64) -> Location {
+    Location { t, from: t.word(id, at), len: t.word(id, at + 1) }
+}
+
+pub fn Tree.node(t: Tree) -> Node { Node { t, id: t.root_id } }
+pub fn Tree.source(t: Tree) -> [u8] { t.src }
+pub fn Tree.is_success(t: Tree) -> bool { t.error_list.is_empty() }
+pub fn Tree.is_failure(t: Tree) -> bool { !t.error_list.is_empty() }
+
+/// Any node.
+@derive(Copy)
+pub struct Node {
+    t: view Tree
+    id: u32
+}
+
+pub fn Node.kind(n: Node) -> Kind { KINDS[n.t.word(n.id, 0).to_u64()] }
+pub fn Node.location(n: Node) -> Location { n.t.location(n.id, 2) }
+pub fn Node.flags(n: Node) -> u32 { n.t.word(n.id, 1) }
+
+@derive(Copy)
+pub struct Location {
+    t: view Tree
+    from: u32
+    len: u32
+}
+
+pub fn Location.start(l: Location) -> u64 { l.from.to_u64() }
+pub fn Location.end(l: Location) -> u64 { l.from.to_u64() + l.len.to_u64() }
+pub fn Location.as_slice(l: Location) -> [u8] { l.t.src[l.start()..l.end()] }
+
+@derive(Copy)
+pub struct NodeList {
+    t: view Tree
+    at: u32
+    size: u32
+}
+
+pub fn NodeList.len(l: NodeList) -> u64 { l.size.to_u64() }
+pub fn NodeList.is_empty(l: NodeList) -> bool { l.size == 0 }
+pub fn NodeList.at(l: NodeList, i: u64) -> Node { Node { t: l.t, id: l.t.lists[l.at.to_u64() + i] } }
+pub fn NodeList.first(l: NodeList) -> Option<Node> { if l.size == 0 { .None } else { .Some(l.at(0)) } }
+pub fn NodeList.last(l: NodeList) -> Option<Node> {
+    if l.size == 0 { .None } else { .Some(l.at(l.len() - 1)) }
+}
+/// The nodes, for `for n in list.iter()`.
+pub fn NodeList.iter(l: NodeList) -> Vec<Node> {
+    let out: Vec<Node> = Vec.with_capacity(l.len())
+    for i in 0..l.len() { out.push(l.at(i)) }
+    move out
+}
+
+@derive(Copy)
+pub struct ConstantId {
+    t: view Tree
+    id: u32
+}
+
+pub fn ConstantId.as_slice(c: ConstantId) -> [u8] {
+    let t = c.t
+    let r = Reader { b: t.buf, at: t.constants.to_u64() + (c.id.to_u64() - 1) * 8 }
+    let at = r.fixed32()
+    t.bytes(at, r.fixed32())
+}
+
+@derive(Copy)
+pub struct ConstantList {
+    t: view Tree
+    at: u32
+    size: u32
+}
+
+pub fn ConstantList.len(l: ConstantList) -> u64 { l.size.to_u64() }
+pub fn ConstantList.is_empty(l: ConstantList) -> bool { l.size == 0 }
+pub fn ConstantList.at(l: ConstantList, i: u64) -> ConstantId {
+    ConstantId { t: l.t, id: l.t.lists[l.at.to_u64() + i] }
+}
+
+@derive(Copy)
+pub struct Integer {
+    t: view Tree
+    at: u32
+    size: u32
+    negative: bool
+}
+
+/// The digits, base 2^32, least significant first.
+pub fn Integer.digits(i: Integer) -> [u32] {
+    i.t.lists[i.at.to_u64()..i.at.to_u64() + i.size.to_u64()]
+}
