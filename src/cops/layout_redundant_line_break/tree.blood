@@ -1,0 +1,342 @@
+/// Parser's tree of a file, as far as `Layout/RedundantLineBreak` asks.
+namespace rn.cops.layout_redundant_line_break.tree
+
+@derive(Copy)
+pub struct Node {
+    /// The expression's range.
+    pub begin: u64
+    pub end: u64
+    /// Its own number for the root.
+    pub parent: u64
+    pub kind: Kind
+    /// It keeps a node around it on several lines, for `safe_to_split?`: an
+    /// `if case kwbegin def defs rescue ensure`, a heredoc or a `str` whose value
+    /// has a newline, a multi-line `begin` or `sym`.
+    bars_split: bool
+    /// What is among its descendants: a node with `bars_split`,
+    pub holds_bar: bool = false
+    /// a `block` on several lines,
+    pub holds_multiline_block: bool = false
+    /// and a `block` on one line in a call with a dot, as the receiver or an
+    /// argument.
+    pub holds_chained_block: bool = false
+}
+
+@derive(Copy)
+pub enum Kind {
+    Other
+    Send(Send)
+    /// `block`, `numblock` or `itblock`. Its send node, if any, is the next
+    /// node. `multiline?` goes by its braces.
+    Block { multiline: bool }
+    /// `and` or `or`, with the start of `loc.operator`.
+    Logical { operator: u64 }
+    /// `lvasgn`.
+    LocalAssignment
+    /// The other nodes `CheckAssignment` has callbacks for: `ivasgn cvasgn
+    /// gvasgn casgn masgn op_asgn or_asgn and_asgn`.
+    Assignment
+}
+
+/// `send` or `csend` (`safe`).
+@derive(Copy)
+pub struct Send {
+    safe: bool
+    /// It has a `loc.dot`.
+    dot: bool
+    parenthesized: bool = false
+    /// `arguments?`: a block pass is one.
+    arguments: bool = false
+    /// `index_access_call_chained?`.
+    index_chained: bool = false
+}
+
+struct Builder {
+    lines: view rn.source.LineIndex
+    nodes: Vec<Node>
+    /// The node whose children come next.
+    current: u64
+}
+
+/// What decides the Parser shape of a node's children.
+@derive(Copy)
+enum Context {
+    Other
+    /// Several statements are children of the Parser node around them, not of a
+    /// `begin` of their own.
+    Statements
+    /// In an `in` clause, with the start of its pattern.
+    Pattern(u64)
+}
+
+/// The nodes, in preorder.
+pub fn build(source: rn.source.SourceFile, root: prism.Node) -> Vec<Node> {
+    let builder = Builder { lines: source.line_index(), nodes: Vec.with_capacity(root.t.records.len()), current: 0 }
+    builder.visit(root, .Other)
+    move builder.nodes
+}
+
+priv fn Builder.open(mut builder: Builder, begin: u64, end: u64, kind: Kind, bars_split: bool) -> u64 {
+    let id = builder.nodes.len()
+    builder.nodes.push(Node { begin, end, parent: builder.current, kind, bars_split })
+    builder.current = id
+    id
+}
+
+priv fn Builder.close(mut builder: Builder, id: u64) {
+    let node = builder.nodes[id]
+    let parent = builder.nodes[node.parent]
+    parent.holds_bar = parent.holds_bar || node.holds_bar || node.bars_split
+    parent.holds_multiline_block = parent.holds_multiline_block || node.holds_multiline_block || node.kind is .Block { multiline: true }
+    let chained = node.kind is .Block { multiline: false } && parent.kind is .Send(send) && send.dot
+    parent.holds_chained_block = parent.holds_chained_block || node.holds_chained_block || chained
+    builder.nodes[node.parent] = parent
+    builder.current = node.parent
+}
+
+priv fn Builder.is_multiline(builder: Builder, begin: u64, end: u64) -> bool { builder.lines.line_of(begin) != builder.lines.line_of(end) }
+
+/// Adds `node`, unless Parser has none for it, and what is in it.
+priv fn Builder.visit(mut builder: Builder, node: prism.Node, context: Context) {
+    let inner: Context = match node.kind() {
+        .ParenthesesNode | .EmbeddedStatementsNode | .BeginNode => .Statements
+        .InNode => .Pattern(node.t.at(node.index() + 1).location().start())
+        .StatementsNode => context
+        _ => .Other
+    }
+    if !has_parser_node(node) { return builder.visit_in(node, inner) }
+    let range = node.location()
+    let id = builder.open(range.start(), range.end(), kind_of(node), builder.bars_split(node, context))
+    builder.visit_in(node, inner)
+    builder.close(id)
+}
+
+priv fn has_parser_node(node: prism.Node) -> bool {
+    match node.kind() {
+        .BlockNode | .ElseNode | .ImplicitNode | .ShareableConstantNode | .StatementsNode | .ArgumentsNode => false
+        .BeginNode => node.as_begin_node() is .Some(begin) && (begin.begin_keyword_loc().is_some() || begin.rescue_clause().is_some() || begin.ensure_clause().is_some())
+        _ => true
+    }
+}
+
+/// The kind, but for the calls [Builder.call] finds out about.
+priv fn kind_of(node: prism.Node) -> Kind {
+    if node.as_and_node() is .Some(and) { return .Logical { operator: and.operator_loc().start() } }
+    if node.as_or_node() is .Some(or) { return .Logical { operator: or.operator_loc().start() } }
+    if node.as_call_target_node() is .Some(target) { return .Send(Send { safe: target.is_safe_navigation(), dot: true }) }
+    if node.as_index_target_node() is .Some(target) {
+        return .Send(Send { safe: target.is_safe_navigation(), dot: false, arguments: target.arguments().is_some() || target.block().is_some() })
+    }
+    match node.kind() {
+        .LocalVariableWriteNode => .LocalAssignment
+        .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode
+        | .MultiWriteNode | .ConstantPathTargetNode
+        | .LocalVariableOperatorWriteNode | .LocalVariableOrWriteNode | .LocalVariableAndWriteNode
+        | .InstanceVariableOperatorWriteNode | .InstanceVariableOrWriteNode | .InstanceVariableAndWriteNode
+        | .ClassVariableOperatorWriteNode | .ClassVariableOrWriteNode | .ClassVariableAndWriteNode
+        | .GlobalVariableOperatorWriteNode | .GlobalVariableOrWriteNode | .GlobalVariableAndWriteNode
+        | .ConstantOperatorWriteNode | .ConstantOrWriteNode | .ConstantAndWriteNode
+        | .ConstantPathOperatorWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode
+        | .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode
+        | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => .Assignment
+        _ => .Other
+    }
+}
+
+priv fn Builder.bars_split(builder: Builder, node: prism.Node, context: Context) -> bool {
+    let range = node.location()
+    match node.kind() {
+        .CaseNode | .DefNode | .RescueModifierNode | .BeginNode => true
+        // The guard of an `in` is no `if` in Parser. Prism has it around the
+        // pattern.
+        .IfNode | .UnlessNode => !(context is .Pattern(start) && start == range.start())
+        .StringNode => node.as_string_node() is .Some(string) && (is_heredoc(string.opening_loc()) || has_newline(string.unescaped()))
+        .InterpolatedStringNode => node.as_interpolated_string_node() is .Some(string) && is_heredoc(string.opening_loc())
+        .XStringNode => node.as_x_string_node() is .Some(string) && has_newline(string.unescaped())
+        .RegularExpressionNode => node.as_regular_expression_node() is .Some(regexp) && has_newline(regexp.unescaped())
+        .MatchLastLineNode => node.as_match_last_line_node() is .Some(regexp) && has_newline(regexp.unescaped())
+        .SymbolNode | .ParenthesesNode | .EmbeddedStatementsNode => builder.is_multiline(range.start(), range.end())
+        _ => false
+    }
+}
+
+priv fn is_heredoc(opening: Option<prism.Location>) -> bool { opening is .Some(opening) && opening.as_slice().starts_with(b"<<") }
+
+priv fn has_newline(value: [u8]) -> bool { std.bytes.find_byte_opt(value, '\n').is_some() }
+
+/// Adds what is in `node`, whose own Parser node is `builder.current`.
+priv fn Builder.visit_in(mut builder: Builder, node: prism.Node, context: Context) {
+    match node.kind() {
+        .StatementsNode => builder.statements(node, context)
+        .CallNode => if node.as_call_node() is .Some(call) { builder.call(call) }
+        .SuperNode => builder.super_call(node)
+        .ForwardingSuperNode => {
+            // `(block (zsuper) args body)`
+            if node.as_forwarding_super_node() is .Some(call) && call.block() is .Some(block) {
+                builder.become_block(block.opening_loc(), block.closing_loc())
+                builder.empty(node.location().start(), node.location().start())
+                builder.visit_in(block.as_node(), context)
+            }
+        }
+        .LambdaNode => {
+            // `(block (lambda) args body)`
+            if node.as_lambda_node() is .Some(lambda) {
+                builder.become_block(lambda.opening_loc(), lambda.closing_loc())
+                builder.empty(lambda.operator_loc().start(), lambda.operator_loc().end())
+            }
+            builder.visit_children(node, context)
+        }
+        .MatchWriteNode => {
+            // `(match_with_lvasgn regexp value)`: the `=~` is no `send`.
+            if node.as_match_write_node() is .Some(write) { builder.receiver_and_arguments(write.call()) }
+        }
+        .ConstantPathOperatorWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode => {
+            // `(op_asgn (casgn scope :Name) op value)`
+            let target = node.t.at(node.index() + 1)
+            let id = builder.open(target.location().start(), target.location().end(), .Assignment, false)
+            builder.visit_children(target, context)
+            builder.close(id)
+            builder.visit(node.t.at(target.end()), context)
+        }
+        _ => if Write.of(node) is .Some(write) { builder.write(write) } else { builder.visit_children(node, context) }
+    }
+}
+
+priv fn Builder.visit_children(mut builder: Builder, node: prism.Node, context: Context) {
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        if child.entered() { builder.visit(child, context) } else { builder.visit_in(child, context) }
+        at = child.end()
+    }
+}
+
+/// Two or more statements are a `begin`, except where they are the children of a
+/// `begin` or `kwbegin` already.
+priv fn Builder.statements(mut builder: Builder, node: prism.Node, context: Context) {
+    let several = node.as_statements_node() is .Some(statements) && statements.body().len() > 1
+    if !several || context is .Statements { return builder.visit_children(node, .Other) }
+    let (begin, end) = (node.location().start(), node.location().end())
+    let id = builder.open(begin, end, .Other, builder.is_multiline(begin, end))
+    builder.visit_children(node, .Other)
+    builder.close(id)
+}
+
+priv fn Builder.become_block(mut builder: Builder, opening: prism.Location, closing: prism.Location) {
+    builder.nodes[builder.current].kind = .Block { multiline: builder.is_multiline(opening.start(), closing.start()) }
+}
+
+/// A node with nothing in it that matters.
+priv fn Builder.empty(mut builder: Builder, begin: u64, end: u64) {
+    let id = builder.open(begin, end, .Other, false)
+    builder.close(id)
+}
+
+priv fn Builder.call(mut builder: Builder, call: prism.CallNode) {
+    let send = Send {
+        safe: call.is_safe_navigation(),
+        dot: call.call_operator_loc().is_some(),
+        parenthesized: call.opening_loc() is .Some(opening) && opening.as_slice() == b"(",
+        arguments: rn.shapes.has_parser_args(call),
+        index_chained: is_index(call) && call.receiver() is .Some(receiver) && is_index_send(receiver),
+    }
+    let .Some(block) = rn.shapes.literal_block(call) else {
+        builder.nodes[builder.current].kind = .Send(send)
+        return builder.visit_children(call.as_node(), .Other)
+    }
+    // `(block (send ...) args body)`
+    builder.become_block(block.opening_loc(), block.closing_loc())
+    let (begin, end) = rn.shapes.send_range(call)
+    let id = builder.open(begin, end, .Send(send), false)
+    builder.receiver_and_arguments(call)
+    builder.close(id)
+    builder.visit(block.as_node(), .Other)
+}
+
+/// `a[b]`, not `a&.[](b)`.
+priv fn is_index(call: prism.CallNode) -> bool { !call.is_safe_navigation() && call.name().as_slice() == b"[]" }
+
+/// Whether the Parser node is the `send` of an index.
+priv fn is_index_send(node: prism.Node) -> bool {
+    node.as_call_node() is .Some(call) && is_index(call) && rn.shapes.literal_block(call).is_none()
+}
+
+priv fn Builder.receiver_and_arguments(mut builder: Builder, call: prism.CallNode) {
+    if call.receiver() is .Some(receiver) { builder.visit(receiver, .Other) }
+    if call.arguments() is .Some(arguments) { builder.visit_children(arguments.as_node(), .Other) }
+}
+
+/// `(block (super ...) args body)`, or a plain `super`.
+priv fn Builder.super_call(mut builder: Builder, node: prism.Node) {
+    let .Some(call) = node.as_super_node() else { return }
+    if call.block() is .Some(argument) && argument.as_block_node() is .Some(block) {
+        let begin = node.location().start()
+        builder.become_block(block.opening_loc(), block.closing_loc())
+        let id = builder.open(begin, begin, .Other, false)
+        if call.arguments() is .Some(arguments) { builder.visit_children(arguments.as_node(), .Other) }
+        builder.close(id)
+        builder.visit(argument, .Other)
+    } else {
+        builder.visit_children(node, .Other)
+    }
+}
+
+/// `a.b op= value` or `a[b] op= value`: `(op_asgn (send a :b) op value)`.
+@derive(Copy)
+struct Write {
+    receiver: Option<prism.Node>
+    send: Send
+    /// The end of the target, or none when it has no name (`a.() += 1`).
+    end: Option<u64>
+    arguments: Option<prism.ArgumentsNode>
+    pass: Option<prism.BlockArgumentNode>
+    value: prism.Node
+}
+
+priv fn Write.of(node: prism.Node) -> Option<Write> {
+    match node.kind() {
+        .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode => call_write(node)
+        .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => index_write(node)
+        _ => .None
+    }
+}
+
+priv fn call_write(node: prism.Node) -> Option<Write> {
+    let (receiver, safe, operator, name, value) = if node.as_call_operator_write_node() is .Some(write) {
+        (write.receiver(), write.is_safe_navigation(), write.call_operator_loc(), write.message_loc(), write.value())
+    } else if node.as_call_or_write_node() is .Some(write) {
+        (write.receiver(), write.is_safe_navigation(), write.call_operator_loc(), write.message_loc(), write.value())
+    } else {
+        let write = node.as_call_and_write_node()?
+        (write.receiver(), write.is_safe_navigation(), write.call_operator_loc(), write.message_loc(), write.value())
+    }
+    let end = name.map({ move name => name.end() })
+    .Some(Write { receiver, send: Send { safe, dot: operator.is_some() }, end, arguments: .None, pass: .None, value })
+}
+
+priv fn index_write(node: prism.Node) -> Option<Write> {
+    let (receiver, safe, operator, arguments, closing, pass, value) = if node.as_index_operator_write_node() is .Some(write) {
+        (write.receiver(), write.is_safe_navigation(), write.call_operator_loc(), write.arguments(), write.closing_loc(), write.block(), write.value())
+    } else if node.as_index_or_write_node() is .Some(write) {
+        (write.receiver(), write.is_safe_navigation(), write.call_operator_loc(), write.arguments(), write.closing_loc(), write.block(), write.value())
+    } else {
+        let write = node.as_index_and_write_node()?
+        (write.receiver(), write.is_safe_navigation(), write.call_operator_loc(), write.arguments(), write.closing_loc(), write.block(), write.value())
+    }
+    let index_chained = !safe && receiver is .Some(inner) && is_index_send(inner)
+    let send = Send { safe, dot: operator.is_some(), arguments: arguments.is_some() || pass.is_some(), index_chained }
+    .Some(Write { receiver, send, end: .Some(closing.end()), arguments, pass, value })
+}
+
+priv fn Builder.write(mut builder: Builder, write: Write) {
+    let begin = match write.receiver {
+        .Some(receiver) => receiver.location().start()
+        .None => builder.nodes[builder.current].begin
+    }
+    let id = builder.open(begin, write.end ?? begin, .Send(write.send), false)
+    if write.receiver is .Some(receiver) { builder.visit(receiver, .Other) }
+    if write.arguments is .Some(arguments) { builder.visit_children(arguments.as_node(), .Other) }
+    if write.pass is .Some(pass) { builder.visit(pass.as_node(), .Other) }
+    builder.close(id)
+    builder.visit(write.value, .Other)
+}

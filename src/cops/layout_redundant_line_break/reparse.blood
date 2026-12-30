@@ -1,0 +1,210 @@
+/// `ReparsedEquivalence` for `Layout/RedundantLineBreak`: whether a correction
+/// leaves the AST as it was.
+namespace rn.cops.layout_redundant_line_break.reparse
+
+const LINE: [u8] = b"__LINE__"
+
+/// Parser's buffer (`Buffer#source`), which corrections rewrite and the reparse
+/// reads, and what the original side is read from. Until a correction needs them
+/// they are not worked out ([Reparser.prepare]).
+pub struct Reparser {
+    file: view rn.cops.FileContext
+    prepared: bool = false
+    /// The buffer and the raw offset of each of its bytes, when it is not the
+    /// raw source: CRLF becomes LF, and other encodings UTF-8.
+    converted: Option<(Vec<u8>, Vec<u32>)> = .None
+    /// The parse of the buffer then, for the original side.
+    buffer_parse: Option<prism.Tree> = .None
+    /// The buffer was transcoded to UTF-8. Reparsed with its magic comment it
+    /// never matches the original where it has non-ASCII literals.
+    transcoded: bool = false
+    /// The file's encoding is not UTF-8 (see [shape.of]).
+    foreign: bool = false
+    /// Characters `corrected_scope_fragment` misses at the end of a scope: it
+    /// takes the edits' length delta against `raw_source`, CRs of CRLFs included.
+    missed: u64 = 0
+    /// `@normalized_originals`: the shape of each scope, by its node, or of the
+    /// file. None where it does not parse.
+    originals: Map<Option<u32>, Option<Vec<u8>>>
+}
+
+pub fn Reparser.new(file: rn.cops.FileContext) -> Reparser { Reparser { file, originals: Map.new() } }
+
+priv fn Reparser.prepare(mut reparser: Reparser, file: rn.cops.FileContext) needs { prism.C, rx.Cache } {
+    if reparser.prepared { return }
+    reparser.prepared = true
+    let source = file.source
+    let encoding = source.encoding()
+    reparser.foreign = encoding.name != "UTF-8"
+    let .Some((text, offsets)) = source.buffer_source() else { return }
+    reparser.transcoded = reparser.foreign && !encoding.is_binary() && !std.bytes.is_ascii(source.raw)
+    // Parser's values in a transcoded file are the UTF-8 characters the file
+    // means, so its encoding comment has to go.
+    reparser.buffer_parse = .Some(if reparser.transcoded { prism.parse_latest(without_encoding_comment(text)) } else { prism.parse_latest(text) })
+    reparser.missed = count_crlf(source.raw)
+    reparser.converted = .Some((move text, move offsets))
+}
+
+priv fn count_crlf(raw: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 1..raw.len() {
+        if raw[i] == '\n' && raw[i - 1] == '\r' { count += 1 }
+    }
+    count
+}
+
+/// The source without its magic encoding comment (`coding: name` blanked out on
+/// the first two lines), so that Prism reads it as UTF-8.
+priv fn without_encoding_comment(text: [u8]) -> Vec<u8> needs { rx.Cache } {
+    let out = text.to_vec()
+    let first = std.bytes.find_byte(text, 0, text.len(), '\n')
+    let head = if first < text.len() { std.bytes.find_byte(text, first + 1, text.len(), '\n') } else { first }
+    if rx.ruby("(?i)coding[:=][ \\t]*[\\w.-]+", 0).find(text[..head]) is .Some((begin, end)) {
+        for i in begin..end { out[i] = ' ' }
+    }
+    move out
+}
+
+priv fn Reparser.buffer(reparser: Reparser) -> [u8] {
+    match reparser.converted {
+        .Some((text, _)) => text.view_of()
+        .None => reparser.file.source.raw.view_of()
+    }
+}
+
+/// The parse the original side comes from.
+priv fn Reparser.tree(reparser: Reparser) -> view prism.Tree {
+    match reparser.buffer_parse {
+        .Some(tree) => tree
+        .None => reparser.file.parse
+    }
+}
+
+/// The offset in the buffer of an offset in the raw source.
+priv fn Reparser.in_buffer(reparser: Reparser, at: u64) -> u64 {
+    match reparser.converted {
+        .Some((_, offsets)) => std.slice.partition_point(offsets, { offset => offset.to_u64() < at })
+        .None => at
+    }
+}
+
+/// `node.source`, given the raw range: the buffer's bytes (raw ones in a binary
+/// file).
+pub fn Reparser.text(mut reparser: Reparser, begin: u64, end: u64) -> [u8] needs { prism.C, rx.Cache } {
+    reparser.prepare(reparser.file)
+    reparser.buffer()[reparser.in_buffer(begin)..reparser.in_buffer(end)]
+}
+
+/// `verified_by_reparse([node])`: whether the `reparse_scope` of the node at
+/// `begin..end` (raw) still means the same with `replacement` for the node.
+pub fn Reparser.verifies(mut reparser: Reparser, begin: u64, end: u64, replacement: [u8]) -> bool needs { prism.C, rx.Cache } {
+    reparser.prepare(reparser.file)
+    let (begin, end) = (reparser.in_buffer(begin), reparser.in_buffer(end))
+    let scope_id = scope_around(reparser.tree(), begin, end)
+    if !reparser.originals.contains(scope_id) {
+        let original = reparser.original(scope_id)
+        reparser.originals.insert(scope_id, move original)
+    }
+    let corrected = reparser.corrected(scope_id, begin, end, replacement)
+    let parsed = parse_without_line(corrected)
+    if parsed.is_failure() { return false }
+    // Only a whole file keeps its magic comment.
+    let shape = rn.cops.layout_redundant_line_break.shape.of_tree(parsed, scope_id.is_none() && reparser.foreign)
+    reparser.originals.get_view(scope_id) is .Some(.Some(original)) && original.view_of() == shape.view_of()
+}
+
+/// `reparse_scope`: the innermost `def`, `class`, `module` or `class <<` around
+/// a range.
+priv fn scope_around(tree: prism.Tree, begin: u64, end: u64) -> Option<u32> {
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    let innermost: Option<u32> = .None
+    for kind in [prism.Kind.DefNode, .ClassNode, .ModuleNode, .SingletonClassNode] {
+        let ids = nodes.ids_of(kind)
+        let left = ids.len()
+        // The last in preorder is the innermost.
+        while left > 0 && ids[left - 1] > (innermost ?? 0) {
+            left -= 1
+            let range = nodes.node(ids[left]).location()
+            if range.start() <= begin && end <= range.end() { innermost = .Some(ids[left]) }
+        }
+    }
+    innermost
+}
+
+/// `normalized_original`: the shape of the scope's node, or of a reparse of its
+/// source if it has a `__LINE__`.
+priv fn Reparser.original(reparser: Reparser, scope_id: Option<u32>) -> Option<Vec<u8>> needs { prism.C } {
+    let tree = reparser.tree()
+    let tagged = reparser.foreign && !reparser.transcoded
+    let source = tree.source()
+    if scope_id is .Some(id) {
+        let range = tree.at(id).location()
+        source = reparser.buffer()[range.start()..range.end()]
+    }
+    if has_line_keyword(source) {
+        let reparsed = parse_without_line(source)
+        if reparsed.is_failure() { return .None }
+        return .Some(rn.cops.layout_redundant_line_break.shape.of_tree(reparsed, tagged && scope_id.is_none()))
+    }
+    match scope_id {
+        .Some(id) => .Some(rn.cops.layout_redundant_line_break.shape.of(tree.at(id), tagged))
+        .None => .Some(rn.cops.layout_redundant_line_break.shape.of_tree(tree, tagged))
+    }
+}
+
+/// The scope with `replacement` for `begin..end` (in the buffer):
+/// `corrected_scope_fragment`, or the corrected file.
+priv fn Reparser.corrected(reparser: Reparser, scope_id: Option<u32>, begin: u64, end: u64, replacement: [u8]) -> Vec<u8> {
+    let buffer = reparser.buffer()
+    let (from, to) = (0u64, buffer.len())
+    if scope_id is .Some(id) {
+        let range = reparser.tree().at(id).location()
+        from = range.start()
+        to = range.end()
+    }
+    let out: Vec<u8> = Vec.with_capacity(begin - from + replacement.len() + (to - end))
+    out.push_bytes(buffer[from..begin])
+    out.push_bytes(replacement)
+    out.push_bytes(buffer[end..to])
+    if scope_id.is_some() && reparser.missed > 0 { out.truncate(before_last(out, reparser.missed, reparser.file.source.encoding().is_binary())) }
+    move out
+}
+
+/// Where the last `count` characters start, which are bytes in a binary string.
+priv fn before_last(text: [u8], count: u64, binary: bool) -> u64 {
+    let at = text.len()
+    for _ in 0..count {
+        if at == 0 { break }
+        at -= 1
+        while !binary && at > 0 && text[at] & 0xc0 == 0x80 { at -= 1 }
+    }
+    at
+}
+
+priv fn has_line_keyword(source: [u8]) -> bool { std.bytes.find(source, 0, source.len(), LINE) < source.len() }
+
+priv fn parse_without_line(source: [u8]) -> prism.Tree needs { prism.C } {
+    if has_line_keyword(source) { prism.parse_latest(without_line_keyword(source)) } else { prism.parse_latest(source) }
+}
+
+/// `preprocess_reparsed_source`: `gsub(/\b__LINE__\b/, '__LINE0__')`.
+priv fn without_line_keyword(source: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(source.len())
+    let copied: u64 = 0
+    let begin = std.bytes.find(source, 0, source.len(), LINE)
+    while begin < source.len() {
+        let end = begin + LINE.len()
+        let is_part = (begin > 0 && is_word(source[begin - 1])) || (end < source.len() && is_word(source[end]))
+        if !is_part {
+            out.push_bytes(source[copied..begin])
+            out.push_str("__LINE0__")
+            copied = end
+        }
+        begin = std.bytes.find(source, begin + 1, source.len(), LINE)
+    }
+    out.push_bytes(source[copied..])
+    move out
+}
+
+/// Ruby's `\w`.
+pub fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
