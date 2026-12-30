@@ -4,190 +4,132 @@ pub const COP_NAME: str = "Lint/SuppressedExceptionInNumberConversion"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintSuppressedExceptionInNumberConversion), notes: "0 diffs: spec corpus, 5 repos (own + default config), edge cases at TargetRubyVersion 2.5/2.6/3.3; autocorrect a/A on rails, mastodon, discourse and the spec corpus" }
 
-pub const EXPECTED_EXCEPTION_CLASSES: [[u8]; 4] = [b"ArgumentError", b"TypeError", b"::ArgumentError", b"::TypeError"]
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct SuppressedExceptionInNumberConversion {
+const EXPECTED_EXCEPTION_CLASSES: [[u8]; 4] = [b"ArgumentError", b"TypeError", b"::ArgumentError", b"::TypeError"]
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintSuppressedExceptionInNumberConversion(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn SuppressedExceptionInNumberConversion.name(self_: SuppressedExceptionInNumberConversion) -> str from {} { COP_NAME }
-
-pub fn SuppressedExceptionInNumberConversion.configure(self_: SuppressedExceptionInNumberConversion, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintSuppressedExceptionInNumberConversionCfg(Box.new(Cfg {})))
-}
-
-pub fn SuppressedExceptionInNumberConversion.native_autocorrect(self_: SuppressedExceptionInNumberConversion) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { src: file.source.raw })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    // A `begin` holding nothing but a rescue modifier reports it itself;
-    // the old walk then visited the modifier's children without
-    // visiting the modifier.
-    let wrapped_by: Option<u32> = Option<u32>.None
-    for id in nodes.ids_of_any([prism.Kind.BeginNode, prism.Kind.RescueModifierNode]) {
-        let node = nodes.node(id)
-        if node.as_begin_node() is .Some(begin) { if w.on_begin(w_cx, begin) { wrapped_by = Option.Some(id) } } else {
-            let m = rs.opt.unwrap(node.as_rescue_modifier_node())
-            if wrapped_by.is_some() && (match nodes.parent(id) { .Some(p) => nodes.parent(p), .None => Option<u32>.None }) == wrapped_by { continue }
-            w.on_rescue_modifier(w_cx, m, Option<(u64, u64)>.None)
-        }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.BeginNode, .RescueModifierNode]) {
+        let suppressed = if nodes.node(id).as_begin_node() is .Some(begin) { rescued_begin(begin) } else { rescue_modifier(nodes, id) }
+        if suppressed is .Some(found) && !has_exception_option(found.conversion) { offenses.push(offense(found)) }
     }
-    w.offenses
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
+/// A number conversion, and the range of what rescues its exceptions.
 @derive(Copy)
-pub struct WalkerCx {
-    src: [u8]
+struct Suppressed {
+    conversion: prism.CallNode
+    begin: u64
+    end: u64
 }
 
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `numeric_method?`: the call, when the node is a numeric constructor call.
-pub fn numeric_method(node: prism.Node) -> Option<prism.CallNode> {
-    let call = (match node.as_call_node() { .Some(t0_) => t0_, .None => return .None })
-    if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
-    if call.receiver() is .Some(r) && !rn.shapes.is_global_const(r, [b"Kernel"]) { return .None }
-    let n = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()).len()
-    let ok = match call.name().as_slice() {
-        k1_ if (k1_ == b"Integer" || k1_ == b"BigDecimal" || k1_ == b"Complex" || k1_ == b"Rational") => n == 1 || n == 2
-        k2_ if k2_ == b"Float" => n == 1
-        _ => false
+priv fn offense(found: Suppressed) -> rn.offense.Offense {
+    let conversion = found.conversion
+    let preferred: Vec<u8> = []
+    if conversion.receiver() is .Some(receiver) {
+        preferred.push_bytes(receiver.location().as_slice())
+        if conversion.call_operator_loc() is .Some(dot) { preferred.push_bytes(dot.as_slice()) }
     }
-    (if ok { Option.Some(call) } else { Option<prism.CallNode>.None })
-}
-
-/// The lone statement of an optional StatementsNode.
-pub fn lone_statement(stmts: Option<prism.StatementsNode>) -> Option<prism.Node> {
-    let body = (match stmts { .Some(t3_) => t3_, .None => return .None }).body()
-    if body.len() != 1 { return .None }
-    body.first()
-}
-
-/// Whether the statements are exactly a literal `nil` (`(nil)`).
-pub fn is_nil_body(stmts: Option<prism.StatementsNode>) -> bool {
-    (match lone_statement(stmts) { .Some(n) => n.as_nil_node().is_some(), .None => false })
-}
-
-/// A BeginNode's `else`: `Ok(None)` for none, `Ok(Some(end of the else
-/// keyword))` for an empty one (Parser's `else` child is still `nil`), and
-/// `Err` for one with a body.
-pub fn else_state(begin: prism.BeginNode) -> Result<Option<u64>, ()> {
-    match begin.else_clause() {
-        .None => .Ok(Option<u64>.None)
-        .Some(e) if e.statements().is_none() => .Ok(Option.Some(e.else_keyword_loc().end()))
-        .Some(_) => .Err(())
+    preferred.push_bytes(conversion.name().as_slice())
+    preferred.push('(')
+    for argument in rn.cops.util.parser_eq.parser_args(conversion.arguments(), conversion.block()) {
+        preferred.push_bytes(argument.location().as_slice())
+        preferred.push_str(", ")
     }
+    preferred.push_str("exception: false)")
+    let message = "Use `${std.text.from_utf8_lossy(preferred)}` instead."
+    let edit = rn.offense.Edit.replace(found.begin, found.end, move preferred)
+    rn.offense.Offense.new(COP_NAME, move message, found.begin, found.end).with_severity(.Warning).corrected_by([move edit])
 }
 
-pub fn exception_keyword_argument(call: prism.CallNode) -> bool {
-    rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()).any({ arg => ({
-        let elements: Vec<prism.Node> = if arg.as_hash_node() is .Some(h) {
-            ({
-                let o7_: Vec<prism.Node> = []
-                for x6_ in h.elements().iter() { o7_.push(x6_) }
-                o7_
-            })
-        } else if arg.as_keyword_hash_node() is .Some(h) {
-            ({
-                let o9_: Vec<prism.Node> = []
-                for x8_ in h.elements().iter() { o9_.push(x8_) }
-                o9_
-            })
-        } else { return false }
-        elements.any({ e => ({
-            (match e.as_assoc_node() { .Some(pair) => ({
-                (match pair.key().as_symbol_node() { .Some(s) => s.unescaped() == b"exception", .None => false })
-            }), .None => false })
-        }) })
-    }) })
+/// `Integer(x) rescue nil`, with the `begin` and `end` round it if it is all
+/// they hold.
+priv fn rescue_modifier(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Suppressed> {
+    let modifier = nodes.node(id).as_rescue_modifier_node()?
+    if modifier.rescue_expression().kind() != .NilNode { return .None }
+    let conversion = numeric_constructor(modifier.expression())?
+    let range = modifier.location()
+    if nodes.parent(id) is .Some(statements) && nodes.parent_node(statements) is .Some(above) && holds_only_statement(above) { range = above.location() }
+    .Some(Suppressed { conversion, begin: range.start(), end: range.end() })
 }
 
-pub fn node_src(src: [u8], node: prism.Node) -> [u8] {
-    let l = node.location()
-    src[l.start()..l.end()]
+/// Whether the node is a `begin` with one statement and no clauses.
+priv fn holds_only_statement(node: prism.Node) -> bool {
+    let .Some(begin) = node.as_begin_node() else { return false }
+    begin.begin_keyword_loc().is_some() && begin.rescue_clause().is_none() && begin.else_clause().is_none() && begin.ensure_clause().is_none() && lone_statement(begin.statements()).is_some()
 }
 
-/// The rest of `on_rescue` once `method` and the offense node's range
-/// are known.
-pub fn Walker.report(mut self_: Walker, self__cx: WalkerCx, method: prism.CallNode, begin: u64, end: u64) {
-    if exception_keyword_argument(method) { return }
-    let src = self__cx.src
-    let prefer: Vec<u8> = method.name().as_slice().to_vec()
-    prefer.push('(')
-    for arg in rn.cops.util.parser_eq.parser_args(method.arguments(), method.block()) {
-        rs.bytes.extend(mut prefer, node_src(src, arg))
-        rs.bytes.extend(mut prefer, b", ")
+/// A lone conversion with a `rescue` clause that comes to `nil`.
+priv fn rescued_begin(begin: prism.BeginNode) -> Option<Suppressed> {
+    let rescue = begin.rescue_clause()?
+    if rescue.subsequent().is_some() || rescue.reference().is_some() { return .None }
+    let statement = lone_statement(begin.statements())?
+    let conversion = numeric_constructor(statement)?
+    // Parser has no node for an empty `else`.
+    if begin.else_clause() is .Some(clause) && clause.statements().is_some() { return .None }
+
+    if begin.begin_keyword_loc().is_some() && begin.ensure_clause().is_none() {
+        if rescue.statements().is_some() && !is_nil(rescue.statements()) || !rescue.exceptions().all(is_expected_exception) { return .None }
+        let range = begin.location()
+        return .Some(Suppressed { conversion, begin: range.start(), end: range.end() })
     }
-    rs.bytes.extend(mut prefer, b"exception: false)")
-    if method.receiver() is .Some(recv) {
-        let p = node_src(src, recv).to_vec()
-        if method.call_operator_loc() is .Some(dot) { rs.bytes.extend(mut p, dot.as_slice()) }
-        rs.bytes.extend(mut p, prefer)
-        prefer = p
+    if !rescue.exceptions().is_empty() || !is_nil(rescue.statements()) { return .None }
+    let end = match begin.else_clause() {
+        .Some(clause) => clause.else_keyword_loc().end()
+        .None => rescue.location().end()
     }
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    let prefer_s = std.text.from_utf8_lossy(prefer).clone()
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, "Use `${prefer_s}` instead.", begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: prefer, replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+    .Some(Suppressed { conversion, begin: statement.location().start(), end })
 }
 
-/// `on_rescue` for a RescueModifierNode; `kwbegin` is the enclosing
-/// BeginNode's range when it is a `kwbegin` holding only this node.
-pub fn Walker.on_rescue_modifier(mut self_: Walker, self__cx: WalkerCx, node: prism.RescueModifierNode, kwbegin: Option<(u64, u64)>) {
-    let .Some(method) = numeric_method(node.expression()) else { return }
-    let body_nil = node.rescue_expression().as_nil_node().is_some()
-    if kwbegin is .Some((b, e)) {
-        // `begin_numeric_constructor_rescue_nil` with no exception list.
-        if body_nil { self_.report(self__cx, method, b, e) }
-        return
-    }
-    if body_nil {
-        let l = node.location()
-        self_.report(self__cx, method, l.start(), l.end())
-    }
+priv fn is_expected_exception(class: prism.Node) -> bool {
+    std.slice.any(EXPECTED_EXCEPTION_CLASSES, { expected => expected == class.location().as_slice() })
 }
 
-/// `on_rescue` for a BeginNode with a rescue clause.
-pub fn Walker.on_rescue_begin(mut self_: Walker, self__cx: WalkerCx, begin: prism.BeginNode, rescue: prism.RescueNode) {
-    if rescue.subsequent().is_some() || rescue.reference().is_some() { return }
-    let .Some(stmt) = lone_statement(begin.statements()) else { return }
-    let .Some(method) = numeric_method(stmt) else { return }
-    let .Ok(empty_else) = else_state(begin) else { return }
-    let kwbegin = begin.begin_keyword_loc().is_some() && begin.ensure_clause().is_none()
-    if kwbegin {
-        let body = rescue.statements()
-        if !(body.is_none() || is_nil_body(body)) { return }
-        for exc in rescue.exceptions().iter() {
-            if !rs.seq.contains(EXPECTED_EXCEPTION_CLASSES, node_src(self__cx.src, exc)) { return }
+priv fn lone_statement(statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let body = statements?.body()
+    if body.len() == 1 { body.first() } else { .None }
+}
+
+priv fn is_nil(statements: Option<prism.StatementsNode>) -> bool {
+    lone_statement(statements) is .Some(statement) && statement.kind() == .NilNode
+}
+
+/// `numeric_method?`: the call, if it converts to a number.
+priv fn numeric_constructor(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    let method = call.name().as_slice()
+    let takes_option = method == b"Integer" || method == b"BigDecimal" || method == b"Complex" || method == b"Rational"
+    if !takes_option && method != b"Float" { return .None }
+    let count = rn.cops.util.arguments.count(call)
+    if count != 1 && !(takes_option && count == 2) || rn.shapes.literal_block(call).is_some() { return .None }
+    if call.receiver() is .Some(receiver) && !rn.shapes.is_global_const(receiver, [b"Kernel"]) { return .None }
+    .Some(call)
+}
+
+/// Whether the call passes `exception:` already.
+priv fn has_exception_option(call: prism.CallNode) -> bool {
+    let .Some(arguments) = call.arguments() else { return false }
+    arguments.arguments().any { argument =>
+        if argument.as_hash_node() is .Some(hash) {
+            hash.elements().any(is_exception_pair)
+        } else if argument.as_keyword_hash_node() is .Some(hash) {
+            hash.elements().any(is_exception_pair)
+        } else {
+            false
         }
-        let l = begin.location()
-        self_.report(self__cx, method, l.start(), l.end())
-        return
     }
-    if !rescue.exceptions().is_empty() || !is_nil_body(rescue.statements()) { return }
-    let start = stmt.location().start()
-    let end = (empty_else ?? ({
-        (match lone_statement(rescue.statements()) { .Some(n) => n.location().end(), .None => 0 })
-    }))
-    self_.report(self__cx, method, start, end)
 }
 
-/// Whether the `begin` reported its lone rescue modifier.
-pub fn Walker.on_begin(mut self_: Walker, self__cx: WalkerCx, node: prism.BeginNode) -> bool {
-    if node.rescue_clause() is .Some(rescue) { self_.on_rescue_begin(self__cx, node, rescue) } else if node.begin_keyword_loc().is_some() && node.ensure_clause().is_none() && node.else_clause().is_none() && lone_statement(node.statements()) is .Some(stmt) && stmt.as_rescue_modifier_node() is .Some(m) {
-        let l = node.location()
-        self_.on_rescue_modifier(self__cx, m, Option.Some((l.start(), l.end())))
-        // The modifier's children are still checked, the modifier not again.
-        return true
-    }
-    false
+priv fn is_exception_pair(element: prism.Node) -> bool {
+    element.as_assoc_node() is .Some(pair) && pair.key().as_symbol_node() is .Some(key) && key.unescaped() == b"exception"
 }
