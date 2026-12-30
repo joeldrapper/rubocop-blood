@@ -190,6 +190,7 @@ struct Slot {
 @derive(Copy, Eq)
 pub struct Stats {
     pub workers_started: u64 = 0
+    pub forked: u64 = 0
     pub requests: u64 = 0
     /// Wall time inside `inspect` calls, summed over threads (µs).
     pub busy_us: u64 = 0
@@ -240,9 +241,30 @@ priv fn current_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if dir.view_of().starts_with(b"/") { .Some(rn.rstring.os_text(dir)) } else { .None }
 }
 
+/// Adds one of the workers the config helper forked, before inspection.
+pub fn Pool.adopt(pool: Pool, move socket: std.os.Fd, move status: std.os.Fd, pid: u64, start: u64) needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
+    let timeout = pool.core.with { core => core.options.timeout }
+    let never = Atomic.new(false)
+    let .Ok(worker) = move rn.bridge.worker.Worker.forked(move socket, move status, pid, timeout, never) else { return }
+    let hand: Vec<Slot> = Vec.new_linear()
+    hand.push_linear(Slot { worker, configs: [], sets: [] })
+    pool.core.with { core =>
+        core.state.with { mut state =>
+            state.count += 1
+            append(mut state.idle, mut hand)
+        }
+        core.stats.with { mut stats =>
+            if stats.workers_started == 0 { stats.first_boot_us = us_since(start) }
+            stats.workers_started += 1
+            stats.forked += 1
+        }
+    }
+    hand.drain_with { move slot => slot.kill() }
+}
+
 /// Starts up to `count` workers in the background, so their boot overlaps
 /// with whatever the caller does next (discovery, native cops).
-pub fn Pool.prewarm(pool: Pool, count: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+pub fn Pool.prewarm(pool: Pool, count: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Threads } {
     let wanted = std.num.min(count, pool.core.with { core => core.options.max_workers })
     while pool.core.with({ core => core.state.with { mut state => state.count_one_more(state.count < wanted) } }) { pool.boot_in_background() }
 }
@@ -253,7 +275,7 @@ pub fn Pool.idle_now(pool: Pool) -> bool { pool.core.with { core => core.state.w
 /// The runner put back a file that needs Ruby (no worker was free):
 /// count it as demand, and start a worker in the background if that
 /// demand calls for one.
-pub fn Pool.note_deferred(pool: Pool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+pub fn Pool.note_deferred(pool: Pool) needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Threads } {
     let more = pool.core.with { core => core.state.with { mut state =>
         state.deferred += 1
         state.count_one_more(core.wants_worker(state))
@@ -273,7 +295,7 @@ priv fn State.count_one_more(mut state: State, wanted: bool) -> bool {
 }
 
 /// Boots a worker, already counted, on a thread of its own.
-priv fn Pool.boot_in_background(pool: Pool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+priv fn Pool.boot_in_background(pool: Pool) needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Threads } {
     let spawned = std.sys.Thread.spawn(move pool.core.share(), std.sys.Thread.Options {}, { move shared =>
         shared.with { core => core.boot() }
         // The pool outlives this thread, so this is never the last share.
@@ -296,14 +318,14 @@ priv fn Pool.boot_in_background(pool: Pool) needs { std.sys.Fs, std.sys.Process,
 }
 
 /// Boots a worker, already counted, for the idle list.
-priv fn Core.boot(core: Core) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn Core.boot(core: Core) needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
     match move core.spawn() {
         .Ok(slot) => core.put_back(move slot, false)
         .Err(why) => core.spawn_failed(why)
     }
 }
 
-priv fn Core.spawn(core: Core) -> Result<Slot, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn Core.spawn(core: Core) -> Result<Slot, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
     let start = std.sys.Clock.now()
     let options = rn.bridge.worker.SpawnOptions { cwd: core.options.cwd.clone(), timeout: core.options.timeout }
     match move rn.bridge.worker.Worker.launch(core.launch, options, core.closing) {
@@ -329,7 +351,7 @@ priv fn Core.spawn_failed(core: Core, why: str) {
 
 /// A worker joins the idle list: a freshly started one, or one that
 /// was `checked_out` for a request.
-priv fn Core.put_back(core: Core, move slot: Slot, checked_out: bool) needs { std.sys.Process } {
+priv fn Core.put_back(core: Core, move slot: Slot, checked_out: bool) needs { std.sys.Process, std.os.Libc } {
     // A closure can't move what it captures; it can empty a list.
     let hand: Vec<Slot> = Vec.new_linear()
     hand.push_linear(move slot)
@@ -387,7 +409,7 @@ pub struct Request {
 }
 
 /// Runs a request on a worker, once there is a free one.
-pub fn Pool.inspect(pool: Pool, request: Request) -> FileResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn Pool.inspect(pool: Pool, request: Request) -> FileResult needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
     pool.core.with { core =>
         let start = std.sys.Clock.now()
         let result = core.inspect(request)
@@ -400,7 +422,7 @@ pub fn Pool.inspect(pool: Pool, request: Request) -> FileResult needs { std.sys.
     }
 }
 
-priv fn Core.inspect(core: Core, request: Request) -> FileResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn Core.inspect(core: Core, request: Request) -> FileResult needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
     let start = std.sys.Clock.now()
     let result = FileResult {}
     let slot = match move core.checkout() {
@@ -435,7 +457,7 @@ priv fn Core.inspect(core: Core, request: Request) -> FileResult needs { std.sys
     move result
 }
 
-priv fn Core.checkout(core: Core) -> Result<Slot, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn Core.checkout(core: Core) -> Result<Slot, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
     core.state.with { mut state => state.waiting += 1 }
     loop {
         match move core.next_step() {
@@ -485,7 +507,7 @@ priv fn Core.next_step(core: Core) -> Step {
 
 /// The requests one file takes; `response` is the last one's. `Err`: the worker
 /// is unusable.
-priv fn Core.ask(core: Core, mut slot: Slot, request: Request, mut unknown_cops: Vec<str>, mut response: std.json.Doc) -> Result<(), rn.bridge.worker.WorkerError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn Core.ask(core: Core, mut slot: Slot, request: Request, mut unknown_cops: Vec<str>, mut response: std.json.Doc) -> Result<(), rn.bridge.worker.WorkerError> needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
     if !touch(mut slot.configs, request.config.id) {
         let evicted = make_room(mut slot.configs, mut slot.sets, core.worker_configs)
         slot.worker.register_config(request.config.id, request.config.bytes, evicted, mut response)?
@@ -563,7 +585,7 @@ priv fn absolute_in(cwd: Option<str>, path: str) -> str {
     move out
 }
 
-priv fn Core.discard(core: Core, move slot: Slot) needs { std.sys.Process } {
+priv fn Core.discard(core: Core, move slot: Slot) needs { std.sys.Process, std.os.Libc } {
     slot.kill()
     core.state.with { mut state =>
         state.count -= 1
@@ -572,7 +594,7 @@ priv fn Core.discard(core: Core, move slot: Slot) needs { std.sys.Process } {
     }
 }
 
-priv fn Slot.kill(move slot: Slot) needs { std.sys.Process } {
+priv fn Slot.kill(move slot: Slot) needs { std.sys.Process, std.os.Libc } {
     let Slot { worker, configs: _, sets: _ } = move slot
     worker.kill()
 }
@@ -582,7 +604,7 @@ priv fn us_since(start: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now(
 
 /// Shuts every worker down cleanly; says what the pool did. No call may
 /// be waiting for a worker.
-pub fn Pool.shutdown(move pool: Pool) -> Stats needs { std.sys.Process, std.sys.Clock } {
+pub fn Pool.shutdown(move pool: Pool) -> Stats needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
     let Pool { core } = move pool
     let boots = core.with { core =>
         core.closing.store(true, .Release)
@@ -595,7 +617,7 @@ pub fn Pool.shutdown(move pool: Pool) -> Stats needs { std.sys.Process, std.sys.
 }
 
 /// Shuts the idle workers down: all are told to, then each is waited for.
-priv fn Core.close(move core: Core) needs { std.sys.Process, std.sys.Clock } {
+priv fn Core.close(move core: Core) needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
     let State { idle, boots, .. } = Mutex.into_inner(move core.state)
     let _ = Mutex.into_inner(move core.stats)
     boots.drain_with { move thread => std.sys.Thread.join(move thread) }

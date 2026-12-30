@@ -29,6 +29,11 @@ blood test --tag integration        # runs target/release/rubocop-blood
 - `RUBOCOP_BLOOD_STATS=1`: print the bridge's share of the wall time, the
   first worker's boot time and where the bridge's time went on stderr.
 - `RUBOCOP_BLOOD_WORKERS=N`: bridge workers (default: number of cores).
+- `RUBOCOP_BLOOD_FORK=0` starts independent Ruby workers. By default
+  rubocop-blood forks them from the configuration helper after discovery
+  when it can, so RuboCop and the project's extensions load once. Use
+  `RUBOCOP_BLOOD_STATS=1` to see how many workers forked. The bridge
+  breakdown sums times across workers, so it can exceed wall time.
 - `RUBOCOP_BLOOD_WORKER=path`: use this `worker.rb` instead of the
   embedded one (development).
 - `RUBOCOP_BLOOD_CONFIG_HELPER=path`: the `config_helper.rb` to use. By
@@ -75,5 +80,5 @@ compiled program in it:
 ruby script/build_gem.rb arm64-darwin   # into pkg/
 ```
 
-Pushing a tag `v1.92.3.0` runs `.github/workflows/release.yml`, which builds and
+Pushing a tag `v1.92.3.1` runs `.github/workflows/release.yml`, which builds and
 tries all of them and publishes them with RubyGems' trusted publishing.
