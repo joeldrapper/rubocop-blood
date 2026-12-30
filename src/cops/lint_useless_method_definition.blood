@@ -4,270 +4,79 @@ pub const COP_NAME: str = "Lint/UselessMethodDefinition"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessMethodDefinition), notes: "0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect on rails/mastodon/discourse and the spec corpus; no cop options." }
 
-pub const MSG: str = "Useless method definition detected."
+pub const AUTOCORRECTS: bool = true
 
-pub const ACCESS_MODIFIERS: [[u8]; 4] = [b"public", b"protected", b"private", b"module_function"]
+const ACCESS_MODIFIERS: [[u8]; 4] = [b"public", b"protected", b"private", b"module_function"]
 
-@derive(Copy)
-pub struct UselessMethodDefinition {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUselessMethodDefinition(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn UselessMethodDefinition.name(self_: UselessMethodDefinition) -> str from {} { COP_NAME }
-
-pub fn UselessMethodDefinition.configure(self_: UselessMethodDefinition, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintUselessMethodDefinitionCfg(Box.new(Cfg {})))
-}
-
-pub fn UselessMethodDefinition.native_autocorrect(self_: UselessMethodDefinition) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
     let nodes = file.nodes()
-    let (w, w_cx) = (Walker { eq: rn.cops.util.parser_eq.ParserEq.for_file(file), stack: [], offenses: [] }, WalkerCx { src: file.source.raw })
-    for (id, node) in nodes.of(prism.Kind.DefNode) {
-        // The old walk's stack: the ancestors its `visit_branch_node_enter`
-        // saw, outermost first, then the def.
-        w.stack.clear()
-        for a in nodes.ancestors(id) {
-            if nodes.entered(a) { w.stack.push(nodes.node(a)) }
-        }
-        w.stack.reverse()
-        w.stack.push(node)
-        w.on_def(w_cx, rs.opt.unwrap(node.as_def_node()))
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        if !delegates(def) { continue }
+        let .Some((begin, end)) = removable_range(file, id) else { continue }
+        let range = def.location()
+        let offense = rn.offense.Offense.new(COP_NAME, "Useless method definition detected.", range.start(), range.end())
+        offenses.push(offense.with_severity(.Warning).corrected_by([rn.offense.Edit.remove(begin, end)]))
     }
-    w.offenses
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    src: [u8]
-}
+/// `delegating?`, and no `use_rest_or_optional_args?`: whether all the method
+/// does is call `super` with its own parameters.
+priv fn delegates(def: prism.DefNode) -> bool {
+    let .Some(body) = def.body() else { return false }
+    let .Some(statements) = body.as_statements_node() else { return false }
+    if statements.body().len() != 1 { return false }
+    let statement = statements.body().at(0)
+    if statement.as_forwarding_super_node() is .Some(call) { return call.block().is_none() && required_parameters(def).is_some() }
 
-pub struct Walker {
-    /// Parser node equality, for conditions ([`util.ParserEq.condition_is_branch`]).
-    eq: rn.cops.util.parser_eq.ParserEq
-    /// The nodes a `Visit` walk enters through `Visit.visit` on the way to
-    /// the def, outermost first (typed children such as
-    /// StatementsNode/ArgumentsNode are not entered: [`entered`]).
-    stack: Vec<prism.Node>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// What the def's Parser parent is.
-pub enum Parent {
-    /// Not a `send`.
-    Other
-    /// A non-bare access modifier `send`, with its range.
-    AccessModifier(u64, u64)
-    /// Any other `send`.
-    OtherSend
-}
-
-pub fn same(a: prism.Location, b: prism.Location) -> bool { a.start() == b.start() && a.end() == b.end() }
-
-pub fn is_block_params(node: prism.Node) -> bool {
-    node.as_block_parameters_node().is_some() || node.as_numbered_parameters_node().is_some() || node.as_it_parameters_node().is_some()
-}
-
-pub fn transparent(node: prism.Node) -> bool {
-    node.as_statements_node().is_some() || node.as_else_node().is_some() || node.as_arguments_node().is_some()
-}
-
-/// `in_macro_scope?` of the Parser node at `stack[idx]`.
-pub fn Walker.in_macro_scope(self_: Walker, self__cx: WalkerCx, idx: u64) -> bool needs { std.sys.Env } {
-    let idx = idx
-    loop {
-        let x = self_.stack[idx]
-        let j = idx
-        loop {
-            if j == 0 { return true }
-            j -= 1
-            if !transparent(self_.stack[j]) { break }
-        }
-        let p = self_.stack[j]
-        match p {
-            k3_ if (k3_.kind() == prism.Kind.ProgramNode || k3_.kind() == prism.Kind.ClassNode || k3_.kind() == prism.Kind.ModuleNode || k3_.kind() == prism.Kind.SingletonClassNode) => return true
-            k4_ if k4_.kind() == prism.Kind.ParenthesesNode => {}
-            k5_ if k5_.kind() == prism.Kind.BeginNode => {
-                let b = rs.opt.unwrap(p.as_begin_node())
-                if b.begin_keyword_loc().is_none() || b.rescue_clause().is_some() || b.ensure_clause().is_some() { return false }
-            }
-            k6_ if k6_.kind() == prism.Kind.IfNode => {
-                if same(rs.opt.unwrap(p.as_if_node()).predicate().location(), x.location()) && !self_.eq.condition_is_branch(p) { return false }
-            }
-            k7_ if k7_.kind() == prism.Kind.UnlessNode => {
-                if same(rs.opt.unwrap(p.as_unless_node()).predicate().location(), x.location()) && !self_.eq.condition_is_branch(p) { return false }
-            }
-            k8_ if (k8_.kind() == prism.Kind.LambdaNode || k8_.kind() == prism.Kind.ForwardingSuperNode) => { if is_block_params(x) { return false } }
-            k9_ if k9_.kind() == prism.Kind.BlockNode => {
-                if is_block_params(x) { return false }
-                // The Parser block stands where its call stands.
-                if j > 0 {
-                    if (match self_.stack[j - 1].as_call_node() { .Some(call) => rn.shapes.is_class_constructor_send(call), .None => false }) { return true }
-                    idx = j - 1
-                    continue
-                }
-            }
-            k10_ if k10_.kind() == prism.Kind.CallNode => {
-                return rn.shapes.is_class_constructor_send(rs.opt.unwrap(p.as_call_node()))
-            }
-            _ => return false
-        }
-        idx = j
-    }
-}
-
-/// The def's Parser parent; the def is the top of the stack.
-pub fn Walker.parent(self_: Walker, self__cx: WalkerCx, def: prism.DefNode) -> Parent needs { std.sys.Env } {
-    let n = self_.stack.len()
-    if n < 2 { return Parent.Other }
-    let p = self_.stack[n - 2]
-    let loc = def.location()
-    match p {
-        k11_ if k11_.kind() == prism.Kind.CallNode => {
-            let call = rs.opt.unwrap(p.as_call_node())
-            if call.is_safe_navigation() { return Parent.Other }
-            if self_.non_bare_access_modifier(self__cx, call, n - 2) {
-                let (b, e) = rn.shapes.send_range(call)
-                Parent.AccessModifier(b, e)
-            } else { Parent.OtherSend }
-        }
-        k12_ if k12_.kind() == prism.Kind.CallOperatorWriteNode => {
-            let w = rs.opt.unwrap(p.as_call_operator_write_node())
-            send_unless(w.is_safe_navigation() || !parent_not_value(loc, w.value()))
-        }
-        k13_ if k13_.kind() == prism.Kind.CallAndWriteNode => {
-            let w = rs.opt.unwrap(p.as_call_and_write_node())
-            send_unless(w.is_safe_navigation() || !parent_not_value(loc, w.value()))
-        }
-        k14_ if k14_.kind() == prism.Kind.CallOrWriteNode => {
-            let w = rs.opt.unwrap(p.as_call_or_write_node())
-            send_unless(w.is_safe_navigation() || !parent_not_value(loc, w.value()))
-        }
-        k15_ if k15_.kind() == prism.Kind.IndexOperatorWriteNode => {
-            let w = rs.opt.unwrap(p.as_index_operator_write_node())
-            send_unless(w.is_safe_navigation() || !parent_not_value(loc, w.value()))
-        }
-        k16_ if k16_.kind() == prism.Kind.IndexAndWriteNode => {
-            let w = rs.opt.unwrap(p.as_index_and_write_node())
-            send_unless(w.is_safe_navigation() || !parent_not_value(loc, w.value()))
-        }
-        k17_ if k17_.kind() == prism.Kind.IndexOrWriteNode => {
-            let w = rs.opt.unwrap(p.as_index_or_write_node())
-            send_unless(w.is_safe_navigation() || !parent_not_value(loc, w.value()))
-        }
-        k18_ if k18_.kind() == prism.Kind.CallTargetNode => {
-            send_unless(rs.opt.unwrap(p.as_call_target_node()).is_safe_navigation())
-        }
-        k19_ if k19_.kind() == prism.Kind.IndexTargetNode => {
-            send_unless(rs.opt.unwrap(p.as_index_target_node()).is_safe_navigation())
-        }
-        _ => Parent.Other
-    }
-}
-
-/// `non_bare_access_modifier?` for a call with the def as an argument.
-pub fn Walker.non_bare_access_modifier(self_: Walker, self__cx: WalkerCx, call: prism.CallNode, idx: u64) -> bool needs { std.sys.Env } {
-    call.receiver().is_none() && rs.seq.contains(ACCESS_MODIFIERS, call.name().as_slice()) && call.arguments().is_some() && self_.in_macro_scope(self__cx, idx)
-}
-
-pub fn Walker.src(self_: Walker, self__cx: WalkerCx, loc: prism.Location) -> [u8] { self__cx.src[loc.start()..loc.end()] }
-
-pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, def: prism.DefNode) needs { std.sys.Env } {
-    let removal = match self_.parent(self__cx, def) {
-        Parent.OtherSend => return
-        Parent.AccessModifier(b, e) => (b, e)
-        Parent.Other => (def.location().start(), def.location().end())
-    }
-    let params: Vec<prism.Location> = []
-    if def.parameters() is .Some(ps) {
-        if !ps.optionals().is_empty() || (match ps.rest() { .Some(r) => r.as_rest_parameter_node().is_some(), .None => false }) || ({
-            let o21_ = false
-            for x20_ in ps.keywords().iter() {
-                let k = x20_
-                if (k.as_optional_keyword_parameter_node().is_some()) {
-                    o21_ = true
-                    break
-                }
-            }
-            o21_
-        }) || (match ps.keyword_rest() { .Some(k) => k.as_keyword_rest_parameter_node().is_some(), .None => false }) { return }
-        rs.seq.extend(mut params, ({
-            let o22_: Vec<prism.Location> = []
-            for n in ps.requireds().iter() {
-                let x23_ = n.location()
-                o22_.push(x23_)
-            }
-            o22_
-        }))
-        if ps.rest() is .Some(r) { params.push(r.location()) }
-        rs.seq.extend(mut params, ({
-            let o24_: Vec<prism.Location> = []
-            for n in ps.posts().iter() {
-                let x25_ = n.location()
-                o24_.push(x25_)
-            }
-            o24_
-        }))
-        rs.seq.extend(mut params, ({
-            let o26_: Vec<prism.Location> = []
-            for n in ps.keywords().iter() {
-                let x27_ = n.location()
-                o26_.push(x27_)
-            }
-            o26_
-        }))
-        if ps.keyword_rest() is .Some(k) { params.push(k.location()) }
-        if ps.block() is .Some(b) { params.push(b.location()) }
-        rs.seq.sort_by_key(mut params, { l => l.start() })
-    }
-    if !self_.delegating(self__cx, def.body(), params) { return }
-    let loc = def.location()
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), loc.start(), loc.end(), Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: removal.0, end: removal.1, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })])))
-}
-
-/// `delegating?(node.body, node)`.
-pub fn Walker.delegating(self_: Walker, self__cx: WalkerCx, body: Option<prism.Node>, params: [prism.Location]) -> bool {
-    let .Some(body) = body else { return false }
-    let node = match body.as_statements_node() {
-        .Some(s) => {
-            let list = s.body()
-            if list.len() != 1 { return false }
-            list.at(0)
-        }
-        .None => body
-    }
-    if node.as_forwarding_super_node() is .Some(z) { return z.block().is_none() }
-    let .Some(sup) = node.as_super_node() else { return false }
-    let args: Vec<prism.Location> = []
-    if sup.arguments() is .Some(a) {
-        rs.seq.extend(mut args, ({
-            let o28_: Vec<prism.Location> = []
-            for n in a.arguments().iter() {
-                let x29_ = n.location()
-                o28_.push(x29_)
-            }
-            o28_
-        }))
-    }
-    match sup.block() {
-        .Some(b) if b.as_block_argument_node().is_some() => args.push(b.location())
-        .Some(_) => return false
-        .None => {}
-    }
-    if args.len() != params.len() { return false }
-    for i in 0..args.len() {
-        if self_.src(self__cx, args[i]) != self_.src(self__cx, params[i]) { return false }
+    let .Some(call) = statement.as_super_node() else { return false }
+    if call.block() is .Some(block) && block.kind() == .BlockNode { return false }
+    let .Some(parameters) = required_parameters(def) else { return false }
+    let arguments = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    if arguments.len() != parameters.len() { return false }
+    for i in 0..arguments.len() {
+        if arguments[i].location().as_slice() != parameters[i].location().as_slice() { return false }
     }
     true
 }
 
-pub fn send_unless(not_send: bool) -> Parent { if not_send { Parent.Other } else { Parent.OtherSend } }
+/// The parameters, unless one is optional, `*rest` or `**options`.
+priv fn required_parameters(def: prism.DefNode) -> Option<Vec<prism.Node>> {
+    let out: Vec<prism.Node> = []
+    let .Some(parameters) = def.parameters() else { return .Some(move out) }
+    if !parameters.optionals().is_empty() || parameters.rest().is_some() { return .None }
+    if parameters.keyword_rest() is .Some(rest) && rest.kind() == .KeywordRestParameterNode { return .None }
+    for list in [parameters.requireds(), parameters.posts(), parameters.keywords()] {
+        for i in 0..list.len() {
+            if list.at(i).kind() == .OptionalKeywordParameterNode { return .None }
+            out.push(list.at(i))
+        }
+    }
+    // `...` or `**nil`.
+    if parameters.keyword_rest() is .Some(rest) { out.push(rest) }
+    if parameters.block() is .Some(block) { out.push(block) }
+    .Some(move out)
+}
 
-pub fn parent_not_value(loc: prism.Location, v: prism.Node) -> bool { !same(v.location(), loc) }
+/// What the correction removes: the definition, with an access modifier it is
+/// an argument of. `None` for a definition that another `send` uses.
+priv fn removable_range(file: rn.cops.FileContext, id: u32) -> Option<(u64, u64)> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let range = nodes.node(id).location()
+    let itself = (range.start(), range.end())
+    let .Some(parent) = rn.cops.util.send_parent.of(nodes, id) else { return .Some(itself) }
+    let call = parent.as_call_node()?
+    // `non_bare_access_modifier?`.
+    if call.receiver().is_some() || !std.slice.any(ACCESS_MODIFIERS, { modifier => modifier == call.name().as_slice() }) { return .None }
+    if !rn.cops.util.macro_scope.contains(nodes, parent.index(), rn.cops.util.parser_eq.ParserEq.for_file(file)) { return .None }
+    .Some(rn.shapes.send_range(call))
+}

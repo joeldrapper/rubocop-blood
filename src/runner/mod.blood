@@ -3,17 +3,17 @@
 /// Flow (as `cli.rb`): parse options (printing their warnings first),
 /// `--init`, load the config for the working directory (so a broken config
 /// fails even `-v`), the exiting commands, `-P` vs `UseCache`, the default
-/// formatter, the pending-cops notice, then the runner: target discovery,
-/// `-L` or inspection, the warning and error summaries, the exit status,
-/// and the extension suggestions.
+/// formatter, the pending-cops notice, then the runner
+/// ([rn.runner.execute]): target discovery, `-L` or inspection, the warning
+/// and error summaries, the exit status, and the extension suggestions.
 ///
 /// The configuration of every target file is resolved, and its cops set up
 /// ([rn.runner.selection.ConfigPlan]), before the first file is inspected.
 /// Worker tasks then inspect files in parallel ([rn.runner.inspect]), only
 /// reading those, and hand their reports to the main task, which gives them
-/// to the formatters in target order, so the output is upstream's
-/// `--no-parallel` output. Cops that are not native run in the Ruby bridge
-/// pool, which is started (and pre-warmed) only when some file needs it.
+/// to the formatters in target order ([rn.runner.emit]), so the output is
+/// upstream's `--no-parallel` output. Cops that are not native run in the Ruby
+/// bridge pool, which is started (and pre-warmed) only when some file needs it.
 ///
 /// Not supported yet (they print an error and exit 2): `--show-cops`,
 /// `--show-docs-url`, `--explain`, `--lsp`, `--mcp`, the server commands,
@@ -27,265 +27,128 @@
 /// adds the costliest native cops).
 namespace rn.runner
 
-/// The backtrace `CLI#run` prints under an exception the port foresees, from
-/// the raise up to `Runner#inspect_file` (rubocop 1.92.3).
-@derive(Copy, Eq)
-pub enum Backtrace {
-    None
-    /// The `NoMethodError` rubocop-md's `Document#corrected_source` raises on
-    /// a replacement that is not a string (`Preprocess.restore!` calls
-    /// `gsub!` on it; rubocop-md 3.0.0).
-    Markdown
-    /// The `Encoding::CompatibilityError` `TreeRewriter#process` raises in
-    /// `Array#join` ([rn.runner.correct.rewrite_encoding_error]; parser
-    /// 3.3.14.0).
-    Rewrite
-}
-
-/// An error that ends the run with status 2, as one of `CLI#run`'s rescues
-/// prints it.
-pub struct Fatal {
-    message: str
-    /// Printed in red (`ConfigNotFoundError`, `RuboCop::Error`, ...);
-    /// other exceptions print plainly.
-    red: bool = false
-    /// `message` is [rn.rstring.os_text]-spelled (it names a path that is
-    /// not valid UTF-8), and prints as the bytes it stands for.
-    spelled: bool = false
-    backtrace: Backtrace = .None
-}
-
-/// A `RuboCop::Error`: `Error: <message>` in red.
-pub fn Fatal.error(message: str) -> Fatal { Fatal { message: "Error: ${message}", red: true } }
-
-pub fn Fatal.config(e: rn.config.error.ConfigError) -> Fatal {
-    match e.kind {
-        .NotFound => Fatal { message: e.message.clone(), red: true }
-        .Validation | .AmbiguousCopName => Fatal.error(e.message)
-        .Other(class) => if class == "RuboCop::ConfigNotFoundError" {
-            Fatal { message: e.message.clone(), red: true }
-        } else if class.starts_with("RuboCop::") {
-            Fatal.error(e.message)
-        } else {
-            Fatal { message: e.message.clone() }
-        }
-        _ => Fatal { message: e.message.clone() }
-    }
-}
-
-/// The bytes to print.
-priv fn Fatal.render(self_: Fatal, color: bool) -> Vec<u8> {
-    let text = if self_.red { rn.cli.paint_red(color, self_.message) } else { self_.message.clone() }
-    if !text.ends_with("\n") { text.push("\n") }
-    if self_.spelled { rn.rstring.path_bytes(text) } else { std.bytes.of_str(text) }
-}
-
-/// Adds the frames of its backtrace to the message.
-priv fn Fatal.trace(mut self_: Fatal, store: rn.config.loader.ConfigStore) needs { rn.config.helper.Ruby, rn.config.context.Output, std.sys.Fs } {
-    if self_.backtrace == .None { return }
-    let markdown = self_.backtrace == .Markdown
-    self_.backtrace = .None
-    let .Some(gem) = store.gem_dir(if markdown { "rubocop-md" } else { "parser" }) else { return }
-    let .Some(rubocop) = store.gem_dir("rubocop") else { return }
-    let frames: Vec<str> = if markdown {
-        [
-            "${gem}/lib/rubocop/markdown/preprocess.rb:25:in \x60restore!'",
-            "${gem}/lib/rubocop/markdown/document.rb:44:in \x60block in corrected_source'",
-            "${gem}/lib/rubocop/markdown/document.rb:42:in \x60each'",
-            "${gem}/lib/rubocop/markdown/document.rb:42:in \x60corrected_source'",
-            "${gem}/lib/rubocop/markdown/rubocop_ext.rb:100:in \x60rewrite'",
-        ]
-    } else {
-        [
-            "${gem}/lib/parser/source/tree_rewriter.rb:262:in \x60join'",
-            "${gem}/lib/parser/source/tree_rewriter.rb:262:in \x60process'",
-        ]
-    }
-    frames.push("${rubocop}/lib/rubocop/cop/team.rb:170:in \x60autocorrect'")
-    frames.push("${rubocop}/lib/rubocop/cop/team.rb:136:in \x60investigate_fragments'")
-    frames.push("${rubocop}/lib/rubocop/runner.rb:579:in \x60inspect_file'")
-    for f in frames {
-        self_.message.push("\n")
-        self_.message.push(f)
-    }
-}
-
-/// Prints what loading the configuration prints, in color when it is on.
-pub layer Colored(color: bool): rn.config.context.Output needs { std.sys.Stdio } {
-    fn text(stream: rn.config.context.Stream, paint: rn.config.context.Color, text: str) {
-        let body = if text.ends_with("\n") { text[..text.len() - 1].clone() } else { text.clone() }
-        let end = if text.ends_with("\n") { "\n" } else { "" }
-        let shown = match paint {
-            .None => text.clone()
-            .Red => "${rn.cli.paint_red(color, body)}${end}"
-            .Yellow => "${rn.cli.paint_yellow(color, body)}${end}"
-        }
-        match stream {
-            .Stdout => print(shown)
-            .Stderr => eprint(shown)
-        }
-    }
-}
-
-priv fn eprint(s: str) needs { std.sys.Stdio } { if !s.is_empty() { let _ = try std.sys.Stdio.write_err_bytes(s) } }
-priv fn print(s: str) needs { std.sys.Stdio } { if !s.is_empty() { let _ = try std.sys.Stdio.write_out(s) } }
-
-priv fn print_exit(exit: rn.cli.CliExit) -> i32 needs { std.sys.Stdio } {
-    print(exit.stdout)
-    eprint(exit.stderr)
-    exit.status
-}
-
 /// `bin/rubocop`: returns the exit status. `args` are the command line's
 /// bytes, without the program name.
-pub fn main_(args: [Vec<u8>]) -> i32 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, rn.cops.lint_shadowed_exception.Worlds, rx.Cache } {
-    let t0 = std.sys.Clock.now()
+pub fn run(args: [Vec<u8>]) -> i32 needs { Machine, std.sys.Env, std.tasks.Tasks, rn.config.helper.Ruby, rn.config.libyaml.C } {
+    let start = std.sys.Clock.now()
     let env = rn.cli.ParseEnv.from_process()
-    let opts = match rn.cli.parse_with(args, env) {
-        .Ok(o) => o.clone()
+    let options = match rn.cli.parse_with(args, env) {
+        .Ok(parsed) => parsed.clone()
         .Err(exit) => return print_exit(exit)
     }
-    let early_color = rn.formatter.global_color(.None)
-    let status = provide { Colored(early_color), rn.cops.Report.Live() } {
-        run(mut opts, env, early_color)
-    }
-    if opts.debug || opts.display_time {
-        let secs = ((std.sys.Clock.now() - t0).to_f64() / 1000000000.0 * 100000.0).round() / 100000.0
-        print("Finished in ${rn.config.value.ruby_float_to_s(secs)} seconds\n")
+    let status = provide { Colored(env.color), rn.cops.Report.Live() } { run_options(mut options, env) }
+    if options.debug || options.display_time {
+        let seconds = ((std.sys.Clock.now() - start).to_f64() / 10000.0).round() / 100000.0
+        print("Finished in ${rn.config.value.ruby_float_to_s(seconds)} seconds\n")
     }
     status
 }
 
-/// The `--stdin` name when it is text that could also spell raw bytes
-/// ([rn.rstring.os_text]).
-priv fn text_name(opts: rn.cli.options.Options) -> Option<str> needs { std.sys.Env } {
-    let .Some(name) = opts.stdin else { return .None }
-    if !rs.text.contains_by(name, { c => rn.rstring.is_path_raw_char(c) }) { return .None }
-    for a in std.os.args_bytes() {
-        let bytes = a.view_of()
-        if rs.bytes.utf8(bytes).is_none() && rs.text.find(rn.rstring.os_text(bytes), name).is_some() { return .None }
-    }
-    .Some(name.clone())
-}
-
-/// Lets a `--stdin` name that no file has be looked up, as text and not as
-/// the raw bytes its characters also spell: [rn.rstring.fs_path] asks the
-/// filesystem which of the two a name is.
-layer StdinNamed(name: str): std.sys.Fs needs { std.sys.Fs } {
-    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
-        match try std.sys.Fs.stat_os(path) {
-            .Ok(s) => s
-            .Err(e) => if names_part(name, std.path.OsPath.view_of(path)) { std.sys.Fs.stat("/")? } else { fail e }
+/// Prints what loading the configuration prints, in color when it is on.
+layer Colored(color: bool): rn.config.context.Output needs { std.sys.Stdio } {
+    fn text(stream: rn.config.context.Stream, paint: rn.config.context.Color, text: str) {
+        let shown = match paint {
+            .None => text.clone()
+            .Red => paint_line(color, text, .Red)
+            .Yellow => paint_line(color, text, .Yellow)
+        }
+        match stream {
+            .Stdout => print(shown)
+            .Stderr => warn(shown)
         }
     }
-    ..
 }
 
-/// Whether `asked` is `path` or a directory on the way to it.
-priv fn names_part(path: str, asked: [u8]) -> bool {
-    let bytes: [u8] = path
-    asked.len() > 0 && bytes.starts_with(asked) && (bytes.len() == asked.len() || bytes[asked.len()] == '/')
+/// Paints a text up to its last newline.
+priv fn paint_line(color: bool, text: str, paint: rn.formatter.color.Color) -> str {
+    if !text.ends_with("\n") { return rn.formatter.color.paint(color, text, paint) }
+    "${rn.formatter.color.paint(color, text[..text.len() - 1], paint)}\n"
 }
 
-priv fn not_supported(what: str) -> i32 needs { std.sys.Stdio } {
-    eprint("rubocop-native: ${what} is not supported yet.\n")
+priv fn print(text: str) needs { std.sys.Stdio } { if !text.is_empty() { let _ = try std.sys.Stdio.write_out(text) } }
+
+priv fn warn(text: str) needs { std.sys.Stdio } { if !text.is_empty() { let _ = try std.sys.Stdio.write_err_bytes(text) } }
+
+priv fn print_exit(exit: rn.cli.CliExit) -> i32 needs { std.sys.Stdio } {
+    print(exit.stdout)
+    warn(exit.stderr)
+    exit.status
+}
+
+priv fn not_supported(what: str) -> i32 needs { std.sys.Stdio } { print_exit(rn.cli.CliExit.error("rubocop-native: ${what} is not supported yet.")) }
+
+priv fn config_failed(error: rn.config.error.ConfigError, color: bool) -> i32 needs { std.sys.Stdio } {
+    rn.runner.fatal.Fatal.config(error).print(color)
     2
 }
 
-priv fn config_failed(e: rn.config.error.ConfigError, color: bool) -> i32 needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_err_bytes(Fatal.config(e).render(color))
-    2
-}
-
-priv fn run(mut opts: rn.cli.options.Options, env: rn.cli.ParseEnv, early_color: bool) -> i32 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rn.cops.Report, rn.tokens.lex.Lexer, rn.cops.lint_shadowed_exception.Worlds, rx.Cache } {
-    if opts.server.command is .Some(cmd) && cmd.exits() { return not_supported("the RuboCop server") }
+priv fn run_options(mut options: rn.cli.options.Options, env: rn.cli.ParseEnv) -> i32 needs { Running } {
+    if options.server.command is .Some(command) && command.exits() { return not_supported("the RuboCop server") }
     // Upstream prints these while parsing.
-    eprint(opts.warnings)
-    if opts.init {
-        let (out, err, status) = rn.runner.commands.init_dotfile(env.cwd, early_color)
-        print(out)
-        eprint(err)
-        return status
-    }
+    warn(options.warnings)
+    if options.init { return print_exit(rn.runner.commands.init_dotfile(env.cwd, env.color)) }
 
     // `act_on_options`: configuration loading.
-    let made = build_store(opts, env)
-    match move made {
-        .Ok(loaded) => {
-            run_with(mut opts, env, early_color, move loaded)
-        }
-        .Err(e) => config_failed(e, early_color)
+    match open_store(options, env) {
+        .Ok(store) => run_with(mut options, env, move store)
+        .Err(error) => config_failed(error, env.color)
     }
 }
 
-priv fn run_with(mut opts: rn.cli.options.Options, env: rn.cli.ParseEnv, early_color: bool, move given: rn.config.loader.ConfigStore) -> i32 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rn.cops.Report, rn.tokens.lex.Lexer, rn.cops.lint_shadowed_exception.Worlds, rx.Cache } {
-    let store = move given
+priv fn open_store(options: rn.cli.options.Options, env: rn.cli.ParseEnv) -> Result<rn.config.loader.ConfigStore, rn.config.error.ConfigError> needs { Running } {
+    let settings = rn.config.context.ConfigOptions.new(env.cwd)
+    settings.config_file = options.config.clone()
+    settings.force_default_config = options.force_default_config
+    settings.debug = options.debug
+    settings.ignore_parent_exclusion = options.ignore_parent_exclusion
+    settings.ignore_unrecognized_cops = options.ignore_unrecognized_cops
+    settings.disable_pending_cops = options.disable_pending_cops
+    settings.enable_pending_cops = options.enable_pending_cops
+    settings.enable_all_cops = options.enable_all_cops
+    settings.disable_all_cops = options.disable_all_cops
+    settings.preview = options.preview
+    let loads: Vec<rn.config.loader.CliLoad> = []
+    for feature in options.requires_ { loads.push(.Require(feature.clone())) }
+    for plugin in options.plugins { loads.push(.Plugin(plugin.clone())) }
+    rn.config.loader.ConfigStore.with_cli_loads(move settings, loads)
+}
+
+priv fn run_with(mut options: rn.cli.options.Options, env: rn.cli.ParseEnv, move given: rn.config.loader.ConfigStore) -> i32 needs { Running } {
+    let store = given
     // `ResultCache.cache_root` loads the working directory's config.
     let pwd = match store.for_pwd() {
         .Ok(id) => id
-        .Err(e) => return config_failed(e, early_color)
+        .Err(error) => return config_failed(error, env.color)
     }
-    if opts.exiting_command() is .Some(cmd) { return exiting_command(cmd, opts, mut store, pwd, early_color) }
-    let color = rn.formatter.global_color(opts.color)
+    if options.exiting_command() is .Some(command) { return run_command(command, options, mut store, pwd, env.color) }
+    let color = options.color ?? env.color
 
     // `validate_options_vs_config`, `parallel_by_default!`.
-    let use_cache: Option<rn.config.value.Value> = setting(store, pwd, "UseCache")
-    if opts.validate_vs_config(match use_cache { .Some(v) => v.truthy(), .None => false }, color) is .Err(exit) { return print_exit(exit) }
-    let cache_flag: Option<bool> = match use_cache { .Some(.Bool(b)) => .Some(b), _ => .None }
-    if opts.parallel_by_default(cache_flag) && opts.debug { print("Use parallel by default.\n") }
-    if opts.diff { return not_supported("--diff") }
-    if opts.auto_gen_config { return not_supported("--auto-gen-config") }
-
-    // `apply_default_formatter`.
-    let specs: Vec<(str, Option<str>)> = []
-    match opts.formatters {
-        .Some(list) => { for s in list { specs.push((s.key.clone(), s.output.clone())) } }
-        .None => {
-            let key = match setting(store, pwd, "DefaultFormatter") {
-                .Some(v) => if v.truthy() { v.to_s() } else { "progress" }
-                .None => "progress"
-            }
-            specs.push((key, opts.output_path.clone()))
-        }
-    }
+    let config = store.config(pwd)
+    if options.validate_vs_config(rn.runner.selection.all_cops_flag(config, "UseCache"), color) is .Err(exit) { return print_exit(exit) }
+    let use_cache: Option<bool> = if config.all_cops("UseCache") is .Some(.Bool(on)) { .Some(on) } else { .None }
+    if options.parallel_by_default(use_cache) && options.debug { print("Use parallel by default.\n") }
+    if options.diff { return not_supported("--diff") }
+    if options.auto_gen_config { return not_supported("--auto-gen-config") }
 
     // `report_pending_cops`.
-    eprint(rn.runner.commands.pending_cops_notice(opts, store.config(pwd), early_color))
-    execute_runner(opts, env, move store, pwd, specs, color)
+    warn(rn.runner.commands.pending_cops_notice(options, config, env.color))
+    rn.runner.execute.execute(options, env, move store, pwd, color)
 }
 
-priv fn build_store(opts: rn.cli.options.Options, env: rn.cli.ParseEnv) -> Result<rn.config.loader.ConfigStore, rn.config.error.ConfigError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache } {
-    let co = rn.config.context.ConfigOptions.new(env.cwd)
-    co.config_file = opts.config.clone()
-    co.force_default_config = opts.force_default_config
-    co.debug = opts.debug
-    co.ignore_parent_exclusion = opts.ignore_parent_exclusion
-    co.ignore_unrecognized_cops = opts.ignore_unrecognized_cops
-    co.disable_pending_cops = opts.disable_pending_cops
-    co.enable_pending_cops = opts.enable_pending_cops
-    co.enable_all_cops = opts.enable_all_cops
-    co.disable_all_cops = opts.disable_all_cops
-    co.preview = opts.preview
-    let loads: Vec<rn.config.loader.CliLoad> = [rn.config.loader.CliLoad.Require(r.clone()) for r in opts.requires_]
-    for p in opts.plugins { loads.push(.Plugin(p.clone())) }
-    rn.config.loader.ConfigStore.with_cli_loads(move co, loads)
-}
-
-priv fn exiting_command(cmd: rn.cli.options.ExitingCommand, opts: rn.cli.options.Options, mut store: rn.config.loader.ConfigStore, pwd: rn.config.loader.ConfigId, color: bool) -> i32 needs { std.sys.Fs, std.sys.Stdio, rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache } {
-    match cmd {
+priv fn run_command(command: rn.cli.options.ExitingCommand, options: rn.cli.options.Options, mut store: rn.config.loader.ConfigStore, pwd: rn.config.loader.ConfigId, color: bool) -> i32 needs { Running } {
+    match command {
         .Version => {
-            let verbose = if opts.verbose_version { rn.runner.commands.verbose_version(mut store, pwd) } else { "" }
-            print(rn.cli.version.command_output(opts, { => verbose.clone() }))
+            let verbose = if options.verbose_version { rn.runner.commands.verbose_version(mut store, pwd) } else { "" }
+            print(rn.cli.version.command_output(options, verbose))
             0
         }
-        .ListEnabledCopsFor => {
-            match store.for_path(opts.list_enabled_cops_for ?? "") {
-                .Ok(id) => {
-                    print(rn.runner.commands.list_enabled_cops_for(store.config(id)))
-                    0
-                }
-                .Err(e) => config_failed(e, color)
+        .ListEnabledCopsFor => match store.for_path(options.list_enabled_cops_for ?? "") {
+            .Ok(id) => {
+                print(rn.runner.commands.list_enabled_cops_for(store.config(id)))
+                0
             }
+            .Err(error) => config_failed(error, color)
         }
         .ShowCops => not_supported("--show-cops")
         .ShowDocsUrl => not_supported("--show-docs-url")
@@ -293,622 +156,4 @@ priv fn exiting_command(cmd: rn.cli.options.ExitingCommand, opts: rn.cli.options
         .Lsp => not_supported("--lsp")
         .Mcp => not_supported("--mcp")
     }
-}
-
-/// `--only`/`--except` qualified (`Runner#qualify_option_cop_names`), with
-/// the warnings that prints and the `Unrecognized cop or department` check
-/// (`OptionsValidator#validate_cop_options`) that follows it.
-struct Qualified { only: Option<Vec<str>>, except: Option<Vec<str>>, warnings: str, error: Option<Fatal> }
-
-priv fn Qualified.list(mut self_: Qualified, given: Option<Vec<str>>, option: str, registry: rn.config.registry.Registry) -> Option<Vec<str>> {
-    let .Some(names) = given else { return .None }
-    let out: Vec<str> = []
-    let warnings: Vec<(str, str)> = []
-    for name in names {
-        match registry.qualified_cop_name(name, "--${option} option", mut warnings, true) {
-            .Ok(q) => out.push(q.clone())
-            .Err(e) => {
-                if self_.error.is_none() { self_.error = .Some(Fatal.error(e.message)) }
-                out.push(name.clone())
-            }
-        }
-    }
-    for w in warnings { self_.warnings.push("${w.0}: Warning: ${w.1}\n") }
-    .Some(out)
-}
-
-/// Why a name in `list` is no cop or department, if one is not.
-priv fn unrecognized(list: Option<Vec<str>>, names: [str], departments: view Vec<str>) -> Option<Fatal> {
-    let .Some(given) = list else { return .None }
-    for name in given {
-        if rs.seq.contains(names, name) || rs.seq.contains(departments.view_of(), name) || name == "Syntax" || name == "Lint/Syntax" { continue }
-        let message = "Unrecognized cop or department: ${name}."
-        let similar = rn.directives.names.find_similar_names(name, names)
-        if !similar.is_empty() { message.push("\nDid you mean? ${rs.seq.join(similar, ", ")}") }
-        return .Some(Fatal { message, red: true })
-    }
-    .None
-}
-
-priv fn qualify_cop_options(opts: rn.cli.options.Options, config: rn.config.config.Config) -> Qualified {
-    let q = Qualified { only: .None, except: .None, warnings: "", error: .None }
-    if opts.only.is_none() && opts.except.is_none() { return q }
-    let registry = config.registry()
-    q.only = q.list(opts.only, "only", registry)
-    q.except = q.list(opts.except, "except", registry)
-    if q.error.is_some() { return q }
-    let names = registry.names()
-    q.error = unrecognized(q.only, names, registry.departments())
-    if q.error.is_none() { q.error = unrecognized(q.except, names, registry.departments()) }
-    q
-}
-
-/// `AllCops: key` of a configuration.
-priv fn setting(store: rn.config.loader.ConfigStore, id: rn.config.loader.ConfigId, key: str) -> Option<rn.config.value.Value> {
-    let config = store.config(id)
-    match config.all_cops(key) { .Some(v) => .Some(v.to_owned()), .None => .None }
-}
-
-/// The directories a configuration's paths are relative to.
-priv fn path_env_of(store: rn.config.loader.ConfigStore, id: rn.config.loader.ConfigId) -> rn.config.pathutil.Env {
-    let config = store.config(id)
-    config.env().to_owned()
-}
-
-/// How many tasks inspect files, and Ruby workers at most run.
-priv fn workers() -> u64 needs { std.sys.Env, std.tasks.Tasks } {
-    if std.sys.Env.var("RUBOCOP_NATIVE_WORKERS") is .Some(v) && rs.text.parse_u64(v) is .Ok(n) && n > 0 { return n }
-    std.tasks.Tasks.width()
-}
-
-/// Whether the run's options name one of these formatters.
-const INTEGRATION_FORMATTERS: [str; 8] = ["h", "html", "j", "json", "ju", "junit", "sa", "sarif"]
-
-/// What inspecting the files leaves for the end of the run.
-struct Outcome {
-    /// The run ends here with this status.
-    status: Option<i32> = .None
-    /// `-L` listed the files.
-    listed: bool = false
-    fatal: Option<Fatal> = .None
-    /// The exception a formatter raised.
-    formatter_crash: Option<str> = .None
-    finished_raised: bool = false
-    errors: Vec<str> = []
-    warnings: Vec<str> = []
-    all_passed: bool = true
-    corrected_stdin: Option<Vec<u8>> = .None
-    files: u64 = 0
-    threads: u64 = 0
-    bridge_us: u64 = 0
-    /// When discovery started and ended, and when the first file could start.
-    found_at: u64 = 0
-    ready_at: u64 = 0
-    profile: rn.runner.profile.Profile
-}
-
-priv fn std_stream(opts: rn.cli.options.Options) -> rn.formatter.StdStream needs { std.sys.Stdio } {
-    if opts.stderr { rn.formatter.StdStream.stderr() } else { rn.formatter.StdStream.stdout() }
-}
-
-priv fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } {
-    match try std.sys.Stdio.read_all_bytes(std.u64.MAX) {
-        .Ok(b) => std.bytes.Bytes.into_vec(move b)
-        .Err(_) => []
-    }
-}
-
-priv fn execute_runner(opts: rn.cli.options.Options, env: rn.cli.ParseEnv, move given: rn.config.loader.ConfigStore, pwd: rn.config.loader.ConfigId, specs: [(str, Option<str>)], color: bool) -> i32 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rn.cops.Report, rn.tokens.lex.Lexer, rn.cops.lint_shadowed_exception.Worlds, rx.Cache } {
-    let t_start = std.sys.Clock.now()
-    let store = move given
-    let n_workers = workers()
-    let pool = rn.bridge.pool.Pool.new(rn.bridge.pool.PoolOptions { max_workers: n_workers, cwd: .Some(env.cwd.clone()), ..rn.bridge.pool.PoolOptions.default() })
-    let Prepared { out: early, sel, job } = prepare(opts, env, mut store, pwd, specs, color, n_workers, pool)
-    let out = match move job {
-        .Some(work) => inspect_planned(opts, store, pwd, sel, move work, pool, move early)
-        .None => move early
-    }
-    let stats = rn.bridge.pool.Pool.shutdown(move pool)
-    if out.status is .Some(code) { return code }
-    let stream = std_stream(opts)
-    if out.listed {
-        let _ = try stream.write_all(rn.runner.commands.suggest_extensions(opts, mut store, pwd))
-        let _ = try stream.flush()
-        return 0
-    }
-    if out.profile.stats_on() {
-        print_stats(stats, std.sys.Clock.now() - t_start, out, t_start)
-        out.profile.print_bridged()
-    }
-    out.profile.print(match std.sys.Env.var("RUBOCOP_NATIVE_STATS_TOP") { .Some(v) => (rs.text.parse_u64(v)).ok() ?? 40, .None => 40 })
-    // `CLI#run` rescues it: `warn e.message; warn e.backtrace` (the
-    // backtrace is not reproduced).
-    if out.formatter_crash is .Some(message) && (out.finished_raised || out.fatal.is_none()) {
-        eprint("${message}\n")
-        return 2
-    }
-    if out.fatal is .Some(f) {
-        let _ = try std.sys.Stdio.write_err_bytes(f.render(color))
-        return 2
-    }
-
-    // `display_summary`.
-    if !out.warnings.is_empty() {
-        eprint("${rn.cli.paint_yellow(color, "\n${pluralize(out.warnings.len(), "warning")}:")}\n")
-        for w in out.warnings { eprint("${rn.cli.paint_yellow(color, w)}\n") }
-    }
-    if !out.errors.is_empty() {
-        eprint("${rn.cli.paint_red(color, "\n${pluralize(out.errors.len(), "error")} occurred:")}\n")
-        for e in out.errors { eprint("${rn.cli.paint_red(color, e)}\n") }
-        // `ExecuteRunner#display_error_summary` calls `Version.verbose`
-        // without an env, so the target Ruby is `TargetRuby.new(Config.new)`:
-        // the default configuration with no loaded path (a `.ruby-version`
-        // in the working directory counts; `AllCops: TargetRubyVersion` and
-        // a `Gemfile.lock` don't).
-        let bare = store.bare_default_config().ok() ?? pwd
-        let verbose = rn.runner.commands.verbose_version(mut store, bare)
-        eprint("${rn.cli.paint_yellow(color, "Errors are usually caused by RuboCop bugs.\nPlease, update to the latest RuboCop version if not already in use, and report a bug if the issue still occurs on this version.\nhttps://github.com/rubocop/rubocop/issues\n\nMention the following information in the issue report:\n${rs.text.trim_end(verbose)}")}\n")
-    }
-
-    // `maybe_print_corrected_source`.
-    if out.corrected_stdin is .Some(src) && !(opts.format is .Some(f) && rs.seq.contains(INTEGRATION_FORMATTERS, f)) {
-        let _ = try stream.write_all("====================\n")
-        let _ = try stream.flush()
-        let _ = try std.sys.Stdio.write_out(src)
-    }
-
-    let code = rn.cli.status.run_status(opts, rn.cli.status.RunOutcome { all_passed: out.all_passed, errors: out.errors.len() })
-    let _ = try stream.write_all(rn.runner.commands.suggest_extensions(opts, mut store, pwd))
-    let _ = try stream.flush()
-    code
-}
-
-priv fn pluralize(n: u64, thing: str) -> str { if n == 1 { "1 ${thing}" } else { "${n} ${thing}s" } }
-
-/// `Safe` and `SafeAutoCorrect` of `cop` in `config` (default `true`):
-/// `Runner#mark_as_safe_by_config?` on the default configuration.
-priv fn safe_in(config: rn.config.config.Config, cop: str) -> bool {
-    let .Some(h) = config.section(cop) else { return true }
-    let safe = match rn.config.value.hget(h, "Safe") { .Some(v) => v.truthy(), .None => true }
-    let correct = match rn.config.value.hget(h, "SafeAutoCorrect") { .Some(v) => v.truthy(), .None => true }
-    safe && correct
-}
-
-/// `--max-offenses-per-cop`: how many offenses each cop had.
-struct Limit { max: Option<i64>, offered: Map<str, i64> }
-
-/// Whether this offense still counts.
-priv fn Limit.take(mut self_: Limit, cop: str) -> bool {
-    let .Some(max) = self_.max else { return true }
-    let n = (self_.offered.get_cloned(cop) ?? 0) + 1
-    self_.offered.insert(cop.clone(), n)
-    n <= max
-}
-
-priv fn Limit.notice(self_: Limit, color: bool) -> str {
-    let .Some(max) = self_.max else { return "" }
-    let names: Vec<str> = []
-    let total: i64 = 0
-    for (cop, n) in self_.offered.entries() {
-        if n > max {
-            names.push(cop.clone())
-            total += n - max
-        }
-    }
-    if names.is_empty() { return "" }
-    names.sort()
-    "${rn.cli.paint_yellow(color, "${total} more offenses were not reported because of --max-offenses-per-cop=${max} (${rs.seq.join(names, ", ")}).")}\n"
-}
-
-/// What a worker task sends.
-enum Message {
-    Report { at: u64, report: rn.runner.inspect.FileReport }
-    /// Its last message.
-    Done(rn.runner.profile.Profile)
-}
-
-/// What the worker tasks share besides the [rn.runner.inspect.RunCtx].
-struct Queue {
-    files: view Vec<str>
-    /// The plan of each file.
-    plans: view Vec<u64>
-    /// Files put back because they needed a Ruby worker while none was
-    /// free ([rn.runner.inspect.inspect_file]), inspected once every file has
-    /// had its first turn.
-    deferred: view Mutex<Vec<u64>>
-    mode: rn.runner.profile.Mode
-}
-
-/// Inspects the files `next` hands out, until there are none left or `abort`
-/// is set to 1.
-priv fn work(ctx: rn.runner.inspect.RunCtx, queue: Queue, next: std.sync.Atomic<u64>, abort: std.sync.Atomic<u64>, sink: std.sync.Channel<Message>, env: std.sys.EnvMap) needs { prism.C, rn.tokens.lex.Lexer, rn.cops.lint_shadowed_exception.Worlds, rx.Cache, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
-    let w = rn.runner.inspect.Worker.new(queue.mode)
-    let n = queue.plans.len()
-    provide { rn.cops.Report.Live(), std.sys.Env.Fixed(env.clone()) } {
-        while abort.load(.Relaxed) == 0 {
-            let i = next.fetch_add(1, .Relaxed)
-            let first_turn = i < n
-            if !first_turn {
-                let again: Option<u64> = queue.deferred.with { mut d => (try d.remove(0)).ok() }
-                let .Some(at) = again else { break }
-                ctx.pool.retry_deferred()
-                i = at
-            }
-            let t0 = w.profile.start()
-            let report = rn.runner.inspect.inspect_file(ctx, mut w, queue.files[i], ctx.plans[queue.plans[i]], first_turn && n > 1)
-            w.profile.charge(rn.runner.profile.FILE_TOTAL, t0)
-            if report.deferred {
-                queue.deferred.with { mut d => d.push(i) }
-                continue
-            }
-            let _ = sink.send(.Report { at: i, report: move report })
-        }
-    }
-    let rn.runner.inspect.Worker { profile, .. } = move w
-    let _ = sink.send(.Done(move profile))
-}
-
-/// Takes the files' reports in target order.
-struct Emitter {
-    opts: view rn.cli.options.Options
-    fmt: rn.formatter.FormatterSet
-    min_fail: rn.offense.Severity
-    /// The default configuration, for `mark_as_safe_by_config?`.
-    default_id: Option<rn.config.loader.ConfigId>
-    /// `run_in_parallel?`: the offenses reach the formatters through
-    /// `Marshal` from `Parallel`'s worker processes (none with
-    /// `PARALLEL_PROCESSOR_COUNT=0`, which inspects in the parent), which
-    /// matters for messages Ruby has a wrong coderange cached for.
-    marshaled: bool
-    limit: Limit
-    inspected: Vec<str>
-}
-
-/// Reports one file; false when the run stops there.
-priv fn Emitter.take(mut self_: Emitter, mut out: Outcome, path: str, move given: rn.runner.inspect.FileReport, store: rn.config.loader.ConfigStore) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, rn.config.context.Output, rn.config.helper.Ruby } {
-    let rep = given
-    rep.write_back(path)
-    if self_.marshaled { for i in 0..rep.offenses.len() { rep.offenses[i].forget_message_coderange() } }
-    if !rep.stdout.is_empty() { let _ = try self_.fmt.stream.write_all(rep.stdout) }
-    if rep.fatal is .Some(f) {
-        let fatal = f.clone()
-        fatal.trace(store)
-        out.fatal = .Some(move fatal)
-        return false
-    }
-    if !rep.stderr.is_empty() {
-        let _ = try self_.fmt.stream.flush()
-        eprint(rep.stderr)
-    }
-    out.bridge_us += rep.bridge_us
-    if rep.corrected_stdin { out.corrected_stdin = .Some(rep.source.raw.clone()) }
-    let facts: Vec<rn.cli.status.OffenseFacts> = []
-    for o in rep.offenses {
-        facts.push(rn.cli.status.OffenseFacts {
-            severity: o.severity,
-            disabled: o.disabled,
-            correctable: o.is_correctable(),
-            corrected: o.is_corrected(),
-            safe_correctable: o.is_correctable() && (match self_.default_id { .Some(id) => safe_in(store.config(id), o.cop_name), .None => true }),
-        })
-    }
-    let passed = rn.cli.status.file_passed(self_.opts, self_.min_fail, facts)
-    if !passed { out.all_passed = false }
-    let _ = self_.fmt.file_started(path)
-    if !rep.errors.is_empty() || !rep.warnings.is_empty() { let _ = self_.fmt.file_problems(path, rep.errors, rep.warnings) }
-    // `offenses_to_report`.
-    let rn.runner.inspect.FileReport { source, offenses, errors, warnings, .. } = move rep
-    rs.seq.extend(mut out.errors, move errors)
-    rs.seq.extend(mut out.warnings, move warnings)
-    let shown: Vec<rn.offense.Offense> = []
-    let at: u64 = 0
-    for o in move offenses {
-        let displayed = rn.cli.status.offense_displayed(self_.opts, self_.min_fail, facts[at])
-        at += 1
-        if !displayed { continue }
-        if !self_.limit.take(o.cop_name) { continue }
-        shown.push(move o)
-    }
-    self_.inspected.push(path.clone())
-    if self_.fmt.file_finished(path, source, shown) is .Err(e) && rn.rstring.RubyError.from_io(e) is .Some(r) {
-        // A formatter raised (a message that is not UTF-8): upstream's
-        // file loop ends here.
-        out.formatter_crash = .Some(r.message.clone())
-        return false
-    }
-    passed || !self_.opts.fail_fast
-}
-
-priv fn prepare(opts: rn.cli.options.Options, env: rn.cli.ParseEnv, mut store: rn.config.loader.ConfigStore, pwd: rn.config.loader.ConfigId, specs: [(str, Option<str>)], color: bool, n_workers: u64, pool: rn.bridge.pool.Pool) -> Prepared needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rn.cops.Report, rn.tokens.lex.Lexer, rn.cops.lint_shadowed_exception.Worlds, rx.Cache } {
-    let mode = rn.runner.profile.Mode.from_env()
-    let out = Outcome { profile: rn.runner.profile.Profile.new(mode) }
-    let min_fail = rn.cli.status.minimum_severity_to_fail(opts, match setting(store, pwd, "FailLevel") { .Some(v) => rn.offense.Severity.parse(v.to_s()), .None => .None })
-    let stdin: Option<Vec<u8>> = if opts.stdin.is_some() { .Some(read_stdin()) } else { .None }
-
-    // Qualify --only/--except now (the registry is complete once the
-    // working directory's config has loaded its plugins), report later.
-    let q = qualify_cop_options(opts, store.config(pwd))
-    let sel = rn.runner.selection.Selection {
-        registry: rn.config.config.RegistryOptions {
-            only: q.only.clone(),
-            safe: opts.safe,
-            disable_pending_cops: opts.disable_pending_cops,
-            enable_pending_cops: opts.enable_pending_cops,
-            preview: opts.preview,
-        },
-        except: q.except.clone(),
-        only_guide_cops: opts.only_guide_cops,
-        bridge_only: (std.sys.Env.var("RUBOCOP_NATIVE_BRIDGE_ONLY") ?? "") == "1",
-        autocorrect: if opts.autocorrect { .Some(rn.runner.selection.AutocorrectMode { safe: opts.safe_autocorrect, disable_uncorrectable: opts.disable_uncorrectable }) } else { .None },
-        editor_mode: opts.editor_mode,
-        stdin: opts.stdin.is_some(),
-        expect_native: rn.runner.selection.expected_from_env(),
-        forced_autocorrect: rn.cops.autocorrects.forced(),
-    }
-
-    // Pre-warm one worker as soon as we know the bridge will be needed, so
-    // its boot overlaps discovery.
-    if !opts.list_target_files && q.error.is_none() && rn.runner.selection.needs_bridge(store.config(pwd), sel) { pool.prewarm(1) }
-
-    // `Runner#find_target_files`.
-    let found_at = std.sys.Clock.now()
-    let targets = match rn.discovery.find_targets(mut store, opts.paths, rn.discovery.DiscoveryOptions {
-        force_exclusion: opts.force_exclusion,
-        ignore_parent_exclusion: opts.ignore_parent_exclusion,
-        only_recognized_file_types: opts.only_recognized_file_types,
-        stdin: opts.stdin.is_some(),
-        fail_fast: opts.fail_fast,
-        debug: opts.debug,
-    }) {
-        .Ok(t) => t.clone()
-        .Err(e) => {
-            out.status = .Some(config_failed(e, color))
-            return Prepared { out: move out, sel: move sel, job: .None }
-        }
-    }
-    out.found_at = found_at
-    out.ready_at = std.sys.Clock.now()
-    let rn.discovery.Targets { files, binary } = move targets
-    out.files = files.len()
-
-    // `Runner#build_project_index`: rubocop-native has no project index, so
-    // it says what upstream says when it cannot build one (`rubydex` not
-    // installed; the pinned Ruby is new enough for it).
-    let indexed = match setting(store, pwd, "UseProjectIndex") { .Some(v) => v.truthy(), .None => false }
-    if indexed {
-        eprint(rn.cli.paint_yellow(color, "\x60AllCops/UseProjectIndex\x60 is enabled but the \x60rubydex\x60 gem is not installed.\nAnalyses that use the project index will be skipped. Add \x60gem 'rubydex'\x60 to your Gemfile.\n"))
-    }
-
-    let path_env = path_env_of(store, pwd)
-    if opts.list_target_files {
-        let stream = std_stream(opts)
-        for f in files {
-            let _ = try stream.write_all(rn.rstring.fs_bytes(path_env.relative_path(f, path_env.cwd)))
-            let _ = try stream.write_all("\n")
-        }
-        let _ = try stream.flush()
-        out.listed = true
-        return Prepared { out: move out, sel: move sel, job: .None }
-    }
-    // `run_in_parallel?` (`--diff` and `--auto-gen-config` are refused
-    // above). `Parallel.processor_count` skips `concurrent-ruby` when
-    // `PARALLEL_PROCESSOR_COUNT` is set.
-    let many = (opts.parallel ?? false) && files.len() > 1
-    let processors = std.sys.Env.var("PARALLEL_PROCESSOR_COUNT")
-
-    let default_id = store.default_config().ok()
-    // `OffenseCountFormatter#cop_information`: a fresh cop on the
-    // default configuration (`correctable?`, `safe_autocorrect?`).
-    let cop_autocorrect: Map<str, bool> = Map.new()
-    for cop in rn.runner.autocorrect_meta.SUPPORTED {
-        cop_autocorrect.insert(cop.clone(), match default_id { .Some(id) => safe_in(store.config(id), cop), .None => true })
-    }
-    let fopts = rn.formatter.FormatterOptions {
-        color: opts.color,
-        global_color: color,
-        safe_autocorrect: opts.safe_autocorrect,
-        display_style_guide: opts.display_style_guide,
-        pwd: env.cwd.clone(),
-        binary_paths: move binary,
-        minimum_severity_to_fail: min_fail,
-        cop_autocorrect: move cop_autocorrect,
-        ..rn.formatter.FormatterOptions.default()
-    }
-    let fmt = match rn.formatter.FormatterSet.from_specs(specs, fopts, std_stream(opts)) {
-        .Ok(f) => f.clone()
-        .Err(e) => {
-            let _ = try std.sys.Stdio.write_err_bytes(Fatal.error(e.to_string()).render(color))
-            out.status = .Some(2)
-            return Prepared { out: move out, sel: move sel, job: .None }
-        }
-    }
-    let _ = fmt.started(files)
-
-    // The cop names are qualified and validated when the first file's team
-    // is assembled.
-    if !files.is_empty() {
-        eprint(q.warnings)
-        out.fatal = q.error.clone()
-    }
-
-    // The configuration of every file, up to the first broken one.
-    let ids: Vec<rn.config.loader.ConfigId> = []
-    let plan_of: Vec<u64> = []
-    let broken: Option<Fatal> = .None
-    if out.fatal.is_none() {
-        for f in files {
-            match store.for_file(f) {
-                .Ok(id) => {
-                    let known: Option<u64> = .None
-                    for i in 0..ids.len() { if ids[i].index == id.index { known = .Some(i) } }
-                    plan_of.push(known ?? ids.len())
-                    if known.is_none() { ids.push(id) }
-                }
-                .Err(e) => {
-                    broken = .Some(Fatal.config(e))
-                    break
-                }
-            }
-        }
-    }
-    let marshaled = many && (processors ?? "") != "0"
-    let going = out.fatal.is_none()
-    let job = Job { fmt: move fmt, ids: move ids, plan_of: move plan_of, files: move files, stdin: move stdin, default_id, path_env: move path_env, broken: move broken, min_fail, marshaled, parallel: many && processors.is_none(), n_workers, color, mode, going }
-    Prepared { out: move out, sel: move sel, job: .Some(move job) }
-}
-
-/// What [prepare] made of the command line: the work left, if any.
-struct Prepared { out: Outcome, sel: rn.runner.selection.Selection, job: Option<Job> }
-
-/// What is left to do once every file has its configuration.
-struct Job {
-    fmt: rn.formatter.FormatterSet
-    files: Vec<str>
-    /// The distinct configurations, and which of them each file has; shorter
-    /// than `files` when a file's configuration is `broken`.
-    ids: Vec<rn.config.loader.ConfigId>
-    plan_of: Vec<u64>
-    broken: Option<Fatal>
-    default_id: Option<rn.config.loader.ConfigId>
-    stdin: Option<Vec<u8>>
-    path_env: rn.config.pathutil.Env
-    min_fail: rn.offense.Severity
-    marshaled: bool
-    parallel: bool
-    n_workers: u64
-    color: bool
-    mode: rn.runner.profile.Mode
-    /// False when the run has failed already.
-    going: bool
-}
-
-/// Sets up the cops of every configuration, then inspects.
-priv fn inspect_planned(opts: rn.cli.options.Options, store: view rn.config.loader.ConfigStore, pwd: rn.config.loader.ConfigId, sel: view rn.runner.selection.Selection, move job: Job, pool: rn.bridge.pool.Pool, move given: Outcome) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, rn.config.context.Output, rn.config.helper.Ruby, prism.C, rn.cops.Report, rn.tokens.lex.Lexer, rn.cops.lint_shadowed_exception.Worlds, rx.Cache } {
-    let core = rn.directives.registry.CopIndex.rubocop_1_92_3()
-    let index = rn.directives.registry.CopIndex.new(store.config(pwd).registry_names())
-    let configs: Vec<rn.config.config.Config> = [store.config(id) for id in job.ids]
-    inspect_with(opts, store, configs, sel, index, core, move job, pool, move given)
-}
-
-/// Inspects the files on worker tasks and reports them.
-priv fn inspect_with(opts: rn.cli.options.Options, store: view rn.config.loader.ConfigStore, configs: view Vec<rn.config.config.Config>, sel: view rn.runner.selection.Selection, index: view rn.directives.registry.CopIndex, core: view rn.directives.registry.CopIndex, move job: Job, pool: rn.bridge.pool.Pool, move given: Outcome) -> Outcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, rn.config.context.Output, rn.config.helper.Ruby, prism.C, rn.cops.Report, rn.tokens.lex.Lexer, rn.cops.lint_shadowed_exception.Worlds, rx.Cache } {
-    let out = move given
-    let Job { fmt, files, plan_of, broken, default_id, stdin, path_env, min_fail, marshaled, parallel, n_workers, color, mode, going, .. } = move job
-    let plans: Vec<rn.runner.selection.ConfigPlan> = []
-    for i in 0..configs.len() { plans.push(rn.runner.selection.ConfigPlan.new(i, configs[i], sel, index, core)) }
-
-    let threads = std.num.min(std.num.max(n_workers, 1), std.num.max(plan_of.len(), 1))
-    out.threads = threads
-    let text_path = if text_name(opts).is_some() && files.len() > 0 { Option.Some(files[0].clone()) } else { Option<str>.None }
-    let emitter = Emitter {
-        opts,
-        fmt: move fmt,
-        min_fail,
-        default_id,
-        marshaled,
-        limit: Limit { max: opts.max_offenses_per_cop, offered: Map.new() },
-        inspected: [],
-    }
-    if !plan_of.is_empty() {
-        if plans.any({ p => p.needs_bridge() }) { pool.prewarm(std.num.min(plan_of.len(), n_workers)) }
-        let set_ids: Mutex<Map<str, u64>> = Mutex.new(Map.new())
-        let deferred: Mutex<Vec<u64>> = Mutex.new([])
-        let next = std.sync.Atomic.new(0u64)
-        let abort = std.sync.Atomic.new(0u64)
-        let ch: std.sync.Channel<Message> = std.sync.Channel.new(0)
-        let ctx = rn.runner.inspect.RunCtx {
-            plans,
-            sel,
-            pool,
-            annotate: rn.runner.annotate.AnnotateOptions.from_options(opts),
-            stdin: move stdin,
-            debug: opts.debug,
-            ignore_disable_comments: opts.ignore_disable_comments,
-            display_suppressed: opts.display_suppressed,
-            editor_mode: opts.editor_mode,
-            color,
-            prints_edits: emitter.fmt.prints_edits(),
-            env: move path_env,
-            parallel,
-            ruby_files: rn.runner.inspect.RubyFiles.core(),
-            set_ids,
-        }
-        let queue = Queue { files, plans: plan_of, deferred, mode }
-        let vars = std.sys.Env.snapshot()
-        scope {
-            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-            for _ in 0..threads {
-                tasks.push(fork { work(ctx, queue, next, abort, ch, vars) })
-            }
-            let pending: Map<u64, rn.runner.inspect.FileReport> = Map.new()
-            let next_out: u64 = 0
-            let working = threads
-            while working > 0 {
-                match try ch.recv() {
-                    .Err(_) => break
-                    .Ok(message) => match move message {
-                        .Done(profile) => {
-                            out.profile.merge(profile)
-                            working -= 1
-                        }
-                        .Report { at, report } => {
-                            if !going { continue }
-                            pending.insert(at, move report)
-                            while going && pending.remove(next_out) is .Some(rep) {
-                                going = match text_path {
-                                    .None => emitter.take(mut out, files[next_out], move rep, store)
-                                    .Some(p) => provide { StdinNamed(p.clone()) } { emitter.take(mut out, files[next_out], move rep, store) }
-                                }
-                                next_out += 1
-                            }
-                            if !going { abort.store(1, .Relaxed) }
-                        }
-                    }
-                }
-            }
-            for t in move tasks { std.tasks.Task.join_ok(move t) }
-        }
-        std.sync.Channel.release(move ch)
-        let _ = Mutex.into_inner(move deferred)
-        let _ = Mutex.into_inner(move set_ids)
-    }
-    if going && broken is .Some(f) {
-        if opts.debug { let _ = try emitter.fmt.stream.write_all("Scanning ${files[plan_of.len()]}\n") }
-        out.fatal = .Some(f.clone())
-    }
-
-    // `Runner#inspect_files` calls `finished` in an `ensure`, so after a
-    // formatter raised too; an exception there replaces the first one and
-    // skips the rest of the `ensure` (closing `-o` files, which Ruby then
-    // does at exit, and the elided offenses warning).
-    let finished = match text_path {
-        .None => emitter.fmt.finished(emitter.inspected)
-        .Some(p) => provide { StdinNamed(p.clone()) } { emitter.fmt.finished(emitter.inspected) }
-    }
-    if finished is .Err(e) && rn.rstring.RubyError.from_io(e) is .Some(r) {
-        out.formatter_crash = .Some(r.message.clone())
-        out.finished_raised = true
-    }
-    let _ = emitter.fmt.close()
-    if !out.finished_raised { eprint(emitter.limit.notice(color)) }
-    out
-}
-
-priv fn sec(us: u64) -> f64 { us.to_f64() / 1000000.0 }
-priv fn show(v: f64) -> str { rn.runner.profile.fixed(v, 3) }
-
-priv fn print_stats(st: rn.bridge.pool.Stats, wall: u64, out: Outcome, t_start: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
-    let busy = sec(st.busy_us)
-    let wall_s = wall.to_f64() / 1000000000.0
-    let share = if wall_s > 0.0 { busy / (wall_s * std.num.max(out.threads, 1).to_f64()) * 100.0 } else { 0.0 }
-    eprint("rubocop-native stats: ${out.files} files, wall ${show(wall_s)}s; bridge: ${st.workers_started} workers started, first worker ready after ${show(sec(st.first_boot_us))}s, ${st.requests} requests, ${show(busy)}s in bridge calls (${rn.runner.profile.fixed(share, 1)}% of ${out.threads} threads' wall time, ${show(sec(out.bridge_us))}s attributed to files)\n")
-    let startup = (out.ready_at - t_start).to_f64() / 1000000000.0
-    let discovery = (out.ready_at - out.found_at).to_f64() / 1000000000.0
-    eprint("rubocop-native stats: start-up ${show(startup)}s before the first file (file discovery ${show(discovery)}s); ${out.threads} threads, ${std.tasks.Tasks.width()} cores\n")
-    let wait = sec(st.wait_us)
-    let rpc = sec(st.rpc_us)
-    let parse = sec(st.parse_us)
-    let cops = sec(st.cops_us)
-    let convert = sec(st.convert_us)
-    eprint("rubocop-native stats: bridge split: waiting for a worker ${show(wait)}s, registering configs and cops ${show(std.num.max(busy - wait - rpc, 0.0))}s, inspect round trips ${show(rpc)}s (worker: parse ${show(parse)}s, cops ${show(cops)}s, convert ${show(convert)}s; pipe and codec ${show(std.num.max(rpc - parse - cops - convert, 0.0))}s)\n")
 }
