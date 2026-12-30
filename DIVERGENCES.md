@@ -64,16 +64,15 @@ Upstream bugs are reproduced, not fixed; they are listed under
   cop error for that file and carries on.
   Signed off by Joel, 2026-11-21 ("Ship it, I don't care how").
 
-## Proposed (awaiting sign-off)
-
-Found while porting to Blood. None changes what a normal run reports.
-
 - **Files nested too deeply for Ruby's stack.** Upstream dies with
   "stack level too deep"; so do we, at about the depth where Ruby 3.4.13 does
   with its default stack, and without the backtrace. Where upstream stops
-  earlier (1,000 nested `begin`s), we report offenses.
+  earlier (1,000 nested `begin`s), we report offenses. The exact depth depends
+  on the machine's stack.
+  Signed off by Joel, 2026-12-30 ("Yep, I accept them").
+
 - **System errors.** The message and the exit status are upstream's, with these
-  exceptions:
+  exceptions, mostly because no Ruby runs at that point:
   - Ruby's backtraces are not printed, but for the frames of a file loaded with
     `-r`, `require:` or `plugins:`. An unreadable `Gemfile.lock` lacks the
     `file:line` before the message.
@@ -82,14 +81,29 @@ Found while porting to Blood. None changes what a normal run reports.
   - `-r bad.rb --bogus` reports the option, not the file.
   - The warning about a cache that can't be written names the directory without
     its checksum part, and is not given when there are such directories already.
+  Signed off by Joel, 2026-12-30 ("Yep, I accept them").
+
 - **`--auto-gen-config` is not supported yet**
-  ([#484](https://github.com/joeldrapper/rubocop-native/issues/484)).
+  ([#484](https://github.com/joeldrapper/rubocop-native/issues/484)): it is a project of
+  its own, specified in `docs/auto-gen-config.md`.
+  Signed off by Joel, 2026-12-30 ("Yep, I accept them").
+
 - **The `C` locale and names that are not ASCII.** Upstream aborts when it is
   given arguments in a directory with such a name, inspects `é.rb` twice for
   `rubocop . é.rb`, and with json 3 raises when `--format json` reports such a
   file's name. We inspect it, once, and print the report. ISO-8859-1 locales
-  differ too.
-- **`alias :a %s()` for Ruby 2.7** is a syntax error upstream only.
+  differ too. Crashing or repeating a file helps nobody.
+  Signed off by Joel, 2026-12-30 ("Yep, I accept them").
+
+- **`alias :a %s()` for Ruby 2.7** is a syntax error upstream only. Real code
+  does not have it.
+  Signed off by Joel, 2026-12-30 ("Yep, I accept them").
+
+- **`Style/RedundantFormat` on binary strings follows Ruby 3.3.** On Ruby 3.4
+  upstream's cop raises `Encoding::CompatibilityError` for some `format` calls
+  in a binary source, or with a `__FILE__` that is not ASCII in the `C` locale.
+  On the reference Ruby 3.3.6 it does not, and neither do we.
+  Signed off by Joel, 2026-12-30 ("Yep, I accept them").
 
 ## Upstream bugs reproduced
 
