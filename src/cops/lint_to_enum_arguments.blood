@@ -4,326 +4,140 @@ pub const COP_NAME: str = "Lint/ToEnumArguments"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintToEnumArguments), notes: "Spec corpus and rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config) with 0 diffs; no options." }
 
-pub const MSG: str = "Ensure you correctly provided all the arguments."
-
-@derive(Copy)
-pub struct ToEnumArguments {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintToEnumArguments(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn ToEnumArguments.name(self_: ToEnumArguments) -> str from {} { COP_NAME }
-
-pub fn ToEnumArguments.configure(self_: ToEnumArguments, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintToEnumArgumentsCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { defs: [], offenses: [] }, WalkerCx { src: file.source.raw })
-    // The old walk's def stack: only its innermost entry was read, and
-    // `on_send` returns early unless the call is `to_enum`/`enum_for`.
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    let cached: Option<u32> = Option<u32>.None
+    let offenses: Vec<rn.offense.Offense> = []
     for (id, call) in nodes.calls() {
-        if !match (call.name().as_slice()) {
-            k0_ if (k0_ == b"to_enum" || k0_ == b"enum_for") => true
-            _ => false
-        } { continue }
-        let def = rs.seq.find(nodes.ancestors(id), { a => nodes.kind(a) == prism.Kind.DefNode })
-        if def != cached {
-            cached = def
-            w.defs.clear()
-            if def is .Some(d) {
-                let d = rs.opt.unwrap(nodes.node(d).as_def_node())
-                w.defs.push((d.name().as_slice().to_vec(), def_params(d)))
-            }
-        }
-        w.on_send(w_cx, call)
+        let method = call.name().as_slice()
+        if (method != b"to_enum" && method != b"enum_for") || call.is_safe_navigation() { continue }
+        if call.receiver() is .Some(receiver) && receiver.kind() != .SelfNode { continue }
+        let .Some(def) = enclosing_def(nodes, id) else { continue }
+        let arguments = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+        if arguments.is_empty() || !names_method(arguments[0], def.name().as_slice()) || arguments_match(arguments[1..], parameters_of(def)) { continue }
+        let (begin, end) = rn.shapes.send_range(call)
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, "Ensure you correctly provided all the arguments.", begin, end, .None))
     }
-    w.offenses
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    src: [u8]
+priv fn enclosing_def(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.DefNode> {
+    let above = nodes.parent_node(id)?
+    while above.kind() != .DefNode { above = nodes.parent_node(above.index())? }
+    above.as_def_node()
 }
 
-pub struct Walker {
-    defs: Vec<(Vec<u8>, Vec<Param>)>
-    offenses: Vec<rn.offense.Offense>
+/// `method_name?`: `{(send nil? {:__method__ :__callee__}) (sym %1)}`.
+priv fn names_method(node: prism.Node, name: [u8]) -> bool {
+    if node.as_symbol_node() is .Some(symbol) { return symbol.unescaped() == name }
+    let .Some(call) = node.as_call_node() else { return false }
+    let method = call.name().as_slice()
+    (method == b"__method__" || method == b"__callee__") && call.receiver().is_none() && call.arguments().is_none() && call.block().is_none()
 }
 
-/// One Parser def argument.
-pub enum Param {
-    /// The parameter's source range.
-    Arg(u64, u64)
-    Optarg(Vec<u8>)
-    Restarg(u64, u64)
-    Kwarg(Vec<u8>)
-    Kwrestarg(u64, u64)
-    ForwardArg
-    /// `mlhs`, `kwnilarg`: no `when` branch matches.
-    Other
+/// `def_node.arguments` without the block argument.
+priv fn parameters_of(def: prism.DefNode) -> Vec<prism.Node> {
+    let .Some(parameters) = def.parameters() else { return [] }
+    let all = parameters.requireds().iter()
+    all.append_move(parameters.optionals().iter())
+    if parameters.rest() is .Some(rest) { all.push(rest) }
+    all.append_move(parameters.posts().iter())
+    all.append_move(parameters.keywords().iter())
+    if parameters.keyword_rest() is .Some(rest) { all.push(rest) }
+    move all
 }
 
-pub fn def_params(def: prism.DefNode) -> Vec<Param> {
-    let out: Vec<Param> = []
-    let p = match def.parameters() {
-        .Some(p) => p
-        .None => return out
-    }
-    for n in p.requireds().iter() { out.push(def_params_positional(n)) }
-    for n in p.optionals().iter() {
-        let name = ((match n.as_optional_parameter_node() { .Some(o) => Option<Vec<u8>>.Some(o.name().as_slice().to_vec()), .None => Option<Vec<u8>>.None }) ?? [])
-        out.push(Param.Optarg(move name))
-    }
-    if p.rest() is .Some(r) {
-        if r.as_rest_parameter_node().is_some() { out.push(Param.Restarg(r.location().start(), r.location().end())) } else { out.push(Param.Other) }
-    }
-    for n in p.posts().iter() { out.push(def_params_positional(n)) }
-    for n in p.keywords().iter() {
-        if n.as_required_keyword_parameter_node() is .Some(k) { out.push(Param.Kwarg(k.name().as_slice().to_vec())) } else if n.as_optional_keyword_parameter_node() is .Some(k) { out.push(Param.Kwarg(k.name().as_slice().to_vec())) } else { out.push(Param.Other) }
-    }
-    if p.keyword_rest() is .Some(k) {
-        if k.as_keyword_rest_parameter_node().is_some() { out.push(Param.Kwrestarg(k.location().start(), k.location().end())) } else if k.as_forwarding_parameter_node().is_some() { out.push(Param.ForwardArg) } else { out.push(Param.Other) }
-    }
-    out
-}
-
-pub fn hash_elements(node: prism.Node) -> Option<Vec<prism.Node>> {
-    if node.as_hash_node() is .Some(h) {
-        .Some(({
-            let o2_: Vec<prism.Node> = []
-            for x1_ in h.elements().iter() { o2_.push(x1_) }
-            o2_
-        }))
-    } else {
-        (match node.as_keyword_hash_node() { .Some(h) => Option<Vec<prism.Node>>.Some(({
-            let o4_: Vec<prism.Node> = []
-            for x3_ in h.elements().iter() { o4_.push(x3_) }
-            o4_
-        })), .None => Option<Vec<prism.Node>>.None })
-    }
-}
-
-pub fn sym_value(node: prism.Node) -> Option<Vec<u8>> {
-    (match node.as_symbol_node() { .Some(s) => Option<Vec<u8>>.Some(s.unescaped().to_vec()), .None => Option<Vec<u8>>.None })
-}
-
-pub fn Walker.source(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> [u8] {
-    let l = node.location()
-    self__cx.src[l.start()..l.end()]
-}
-
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
-    if self_.defs.len() == 0 { return }
-    let last = self_.defs.len() - 1
-    let name = call.name()
-    let name = name.as_slice()
-    if name != b"to_enum" && name != b"enum_for" { return }
-    if call.is_safe_navigation() || (match call.receiver() { .Some(r) => r.as_self_node().is_none(), .None => false }) { return }
-    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o6_: Vec<prism.Node> = []
-        for x5_ in a.arguments().iter() { o6_.push(x5_) }
-        o6_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    if (match call.block() { .Some(x7_) if (match x7_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x7_), _ => Option<prism.Node>.None }) is .Some(b) { args.push(b) }
-    if args.is_empty() { return }
-    let method_node: prism.Node = args[0]
-    if !method_name(method_node, self_.defs[last].0) || self_.arguments_match(self__cx, args[1..], self_.defs[last].1) { return }
-    let (b, e) = rn.shapes.send_range(call)
-    if !self_.offenses.any({ o => o.begin == b && o.end == e }) {
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), b, e, Option<Vec<rn.offense.Edit>>.None))
-    }
-}
-
-pub fn Walker.arguments_match(self_: Walker, self__cx: WalkerCx, args: [prism.Node], params: [Param]) -> bool {
+/// `arguments_match?`: every parameter gets itself.
+priv fn arguments_match(arguments: [prism.Node], parameters: [prism.Node]) -> bool {
     let index: u64 = 0
-    let all_present = ({
-        let o11_ = true
-        for x10_ in params {
-            let p = x10_
-            if !(({
-                let send_arg = rs.seq.get(args, index)
-                if match p {
-                    Param.Arg(_, _) | Param.Restarg(_, _) | Param.Optarg(_) => true
-                    _ => false
-                } { index += 1 }
-                (match send_arg { .Some(a) => self_.argument_match(self__cx, a, p), .None => false })
-            })) {
-                o11_ = false
-                break
-            }
-        }
-        o11_
-    })
-    all_present && !extra_positional_arguments(args, params) && !extra_keyword_arguments(args, params)
+    for parameter in parameters {
+        // The keywords are all in the argument after the positional ones.
+        if index >= arguments.len() || !passes(arguments[index], parameter) { return false }
+        if is_positional(parameter) || parameter.kind() == .RestParameterNode { index += 1 }
+    }
+    !extra_positional_arguments(arguments, parameters) && !extra_keyword_arguments(arguments, parameters)
 }
 
-pub fn Walker.argument_match(self_: Walker, self__cx: WalkerCx, send_arg: prism.Node, param: Param) -> bool {
-    match param {
-        Param.Arg(b, e) | Param.Restarg(b, e) => self_.source(self__cx, send_arg) == self__cx.src[b..e]
-        Param.Optarg(name) => self_.source(self__cx, send_arg) == name
-        Param.Kwarg(name) => (match send_arg.as_keyword_hash_node() { .Some(h) => ({
-            let o13_ = false
-            for x12_ in h.elements().iter() {
-                let e = x12_
-                if (passing_keyword_arg(e, name)) {
-                    o13_ = true
-                    break
-                }
-            }
-            o13_
-        }), .None => false })
-        Param.Kwrestarg(b, end) => (match send_arg.as_keyword_hash_node() { .Some(h) => ({
-            ({
-                let o15_ = false
-                for x14_ in h.elements().iter() {
-                    let e = x14_
-                    if (e.as_assoc_splat_node().is_some() && self_.source(self__cx, e) == self__cx.src[b..end]) {
-                        o15_ = true
-                        break
-                    }
-                }
-                o15_
-            })
-        }), .None => false })
-        Param.ForwardArg => send_arg.as_forwarding_arguments_node().is_some()
-        Param.Other => false
+priv fn is_positional(parameter: prism.Node) -> bool {
+    parameter.kind() == .RequiredParameterNode || parameter.kind() == .OptionalParameterNode
+}
+
+/// `argument_match?`.
+priv fn passes(argument: prism.Node, parameter: prism.Node) -> bool {
+    match parameter.kind() {
+        .RequiredParameterNode | .RestParameterNode => argument.location().as_slice() == parameter.location().as_slice()
+        .OptionalParameterNode => parameter.as_optional_parameter_node() is .Some(optional) && argument.location().as_slice() == optional.name().as_slice()
+        .RequiredKeywordParameterNode | .OptionalKeywordParameterNode => {
+            let (.Some(hash), .Some(name)) = (argument.as_keyword_hash_node(), keyword_name(parameter)) else { return false }
+            hash.elements().any { pair => passes_keyword(pair, name) }
+        }
+        .KeywordRestParameterNode => {
+            let .Some(hash) = argument.as_keyword_hash_node() else { return false }
+            hash.elements().any { element => element.kind() == .AssocSplatNode && element.location().as_slice() == parameter.location().as_slice() }
+        }
+        .ForwardingParameterNode => argument.kind() == .ForwardingArgumentsNode
+        _ => false
     }
 }
 
-/// `{(send nil? {:__method__ :__callee__}) (sym %1)}`
-pub fn method_name(node: prism.Node, def_name: [u8]) -> bool {
-    if node.as_call_node() is .Some(c) {
-        let n = c.name()
-        return c.receiver().is_none() && c.arguments().is_none() && c.block().is_none() && match (n.as_slice()) {
-            k16_ if (k16_ == b"__method__" || k16_ == b"__callee__") => true
-            _ => false
-        }
-    }
-    (match sym_value(node) { .Some(v) => v == def_name, .None => false })
+priv fn keyword_name(parameter: prism.Node) -> Option<[u8]> {
+    if parameter.as_required_keyword_parameter_node() is .Some(keyword) { return .Some(keyword.name().as_slice()) }
+    .Some(parameter.as_optional_keyword_parameter_node()?.name().as_slice())
 }
 
-/// `(pair (sym %1) (lvar %1))`
-pub fn passing_keyword_arg(node: prism.Node, name: [u8]) -> bool {
-    let .Some(pair) = node.as_assoc_node() else { return false }
-    if (match sym_value(pair.key()) { .Some(k) => k != name, .None => true }) { return false }
+/// `passing_keyword_arg?`: `(pair (sym %1) (lvar %1))`.
+priv fn passes_keyword(element: prism.Node, name: [u8]) -> bool {
+    let .Some(pair) = element.as_assoc_node() else { return false }
     let value = pair.value()
-    if value.as_implicit_node() is .Some(i) { value = i.value() }
-    (match value.as_local_variable_read_node() { .Some(l) => l.name().as_slice() == name, .None => false })
+    // `name:` alone.
+    if value.as_implicit_node() is .Some(shorthand) { value = shorthand.value() }
+    symbol_key(element) == .Some(name) && value.as_local_variable_read_node() is .Some(local) && local.name().as_slice() == name
 }
 
-pub fn extra_positional_arguments(args: [prism.Node], params: [Param]) -> bool {
-    let variadic = ({
-        let o18_ = false
-        for x17_ in params {
-            let p = x17_
-            if (match p {
-                Param.Restarg(_, _) | Param.ForwardArg => true
-                _ => false
-            }) {
-                o18_ = true
-                break
-            }
+priv fn symbol_key(element: prism.Node) -> Option<[u8]> { .Some(element.as_assoc_node()?.key().as_symbol_node()?.unescaped()) }
+
+/// `extra_positional_arguments?`: more than the method takes, which raises
+/// once the enumerator calls it. A splat or `...` can be any number.
+priv fn extra_positional_arguments(arguments: [prism.Node], parameters: [prism.Node]) -> bool {
+    let accepted: u64 = 0
+    for parameter in parameters {
+        if parameter.kind() == .RestParameterNode || parameter.kind() == .ForwardingParameterNode { return false }
+        if is_positional(parameter) { accepted += 1 }
+    }
+    let passed: u64 = 0
+    for argument in arguments {
+        match argument.kind() {
+            .SplatNode | .ForwardingArgumentsNode => return false
+            .HashNode | .KeywordHashNode | .BlockArgumentNode => {}
+            _ => passed += 1
         }
-        o18_
-    })
-    let expandable = ({
-        let o20_ = false
-        for x19_ in args {
-            let a = x19_
-            if (a.as_splat_node().is_some() || a.as_forwarding_arguments_node().is_some()) {
-                o20_ = true
-                break
-            }
-        }
-        o20_
-    })
-    if variadic || expandable { return false }
-    let passed = ({
-        let o22_: u64 = 0
-        for q23_ in args {
-            let a = q23_
-            if !(hash_elements(a).is_none() && a.as_block_argument_node().is_none()) { continue }
-            o22_ += 1
-        }
-        o22_
-    })
-    let accepted = ({
-        let o25_: u64 = 0
-        for q26_ in params {
-            let p = q26_
-            if !(match p {
-                Param.Arg(_, _) | Param.Optarg(_) => true
-                _ => false
-            }) { continue }
-            o25_ += 1
-        }
-        o25_
-    })
+    }
     passed > accepted
 }
 
-pub fn extra_keyword_arguments(args: [prism.Node], params: [Param]) -> bool {
-    if ({
-        let o28_ = false
-        for x27_ in params {
-            let p = x27_
-            if (match p {
-                Param.Kwrestarg(_, _) | Param.ForwardArg => true
-                _ => false
-            }) {
-                o28_ = true
-                break
-            }
+/// `extra_keyword_arguments?`: one the method doesn't take, which raises too.
+priv fn extra_keyword_arguments(arguments: [prism.Node], parameters: [prism.Node]) -> bool {
+    if std.slice.any(parameters, { parameter => parameter.kind() == .KeywordRestParameterNode || parameter.kind() == .ForwardingParameterNode }) { return false }
+    let extra = false
+    for argument in arguments {
+        if argument.kind() == .ForwardingArgumentsNode { return false }
+        let .Some(elements) = hash_elements(argument) else { continue }
+        for i in 0..elements.len() {
+            let element = elements.at(i)
+            if element.kind() == .AssocSplatNode { return false }
+            if symbol_key(element) is .Some(key) && !std.slice.any(parameters, { parameter => keyword_name(parameter) == .Some(key) }) { extra = true }
         }
-        o28_
-    }) { return false }
-    let expandable = ({
-        let o30_ = false
-        for x29_ in args {
-            let a = x29_
-            if (({
-                a.as_forwarding_arguments_node().is_some() || (match hash_elements(a) { .Some(els) => els.any({ e => e.as_assoc_splat_node().is_some() }), .None => false })
-            })) {
-                o30_ = true
-                break
-            }
-        }
-        o30_
-    })
-    if expandable { return false }
-    let keywords: Vec<[u8]> = []
-    for p in params {
-        if p is .Kwarg(n) { keywords.push(n[..]) }
     }
-    ({
-        let o36_ = false
-        for e in ({
-            let o37_: Vec<prism.Node> = []
-            for x40_ in args {
-                let .Some(y39_) = hash_elements(x40_) else { continue }
-                for x38_ in y39_ { o37_.push(x38_) }
-            }
-            o37_
-        }) {
-            let .Some(x35_) = (match e.as_assoc_node() { .Some(p) => sym_value(p.key()), .None => Option<Vec<u8>>.None }) else { continue }
-            let k = x35_
-            if (!keywords.contains(k)) {
-                o36_ = true
-                break
-            }
-        }
-        o36_
-    })
+    extra
 }
 
-pub fn def_params_positional(n: prism.Node) -> Param {
-    if n.as_required_parameter_node().is_some() { Param.Arg(n.location().start(), n.location().end()) } else { Param.Other }
+priv fn hash_elements(node: prism.Node) -> Option<prism.NodeList> {
+    if node.as_hash_node() is .Some(hash) { return .Some(hash.elements()) }
+    .Some(node.as_keyword_hash_node()?.elements())
 }

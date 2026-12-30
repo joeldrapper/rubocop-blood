@@ -112,11 +112,11 @@ priv fn options(version: prism.Version) -> prism.ParseOptions {
     prism.Options.default().version(version).encoding("UTF-8").encoding_locked(true).partial_script(true).build()
 }
 
-/// Whether `i` is where a character of the UTF-8 `buffer` starts (or its
+/// Whether a character of the UTF-8 `buffer` starts at `at` (or it is the
 /// end): Prism counts in bytes, Parser in characters, and an offset inside
 /// a character has no exact counterpart.
-priv fn boundary(buffer: [u8], i: u64) -> bool {
-    i == buffer.len() || (i < buffer.len() && (buffer[i] & 0xC0) != 0x80)
+priv fn boundary(buffer: [u8], at: u64) -> bool {
+    at == buffer.len() || (at < buffer.len() && (buffer[at] & 0xC0) != 0x80)
 }
 
 /// The offenses upstream's `Lint/Syntax` reports for `buffer` (Parser's
@@ -127,76 +127,63 @@ priv fn boundary(buffer: [u8], i: u64) -> bool {
 /// module doc); `None` when an error might come out differently upstream.
 pub fn prism_offenses(buffer: [u8], version: prism.Version, ruby_version: f64) -> Option<Vec<SyntaxOffense>> needs { prism.C } {
     if version is .Latest { return .None }
-    let tree = prism.parse_with_options(buffer, options(version))
+    let errors = prism.parse_with_options(buffer, options(version)).errors()
+    let offenses: Vec<SyntaxOffense> = []
+    if errors.is_empty() { return .Some(move offenses) }
     let suffix = "\n(Using Ruby ${rn.config.value.ruby_float_to_s(ruby_version)} parser; configure using `TargetRubyVersion` parameter, under `AllCops`)"
-    let out: Vec<SyntaxOffense> = []
-    for e in tree.errors() {
-        let .Some((from_, to, message)) = diagnostic(buffer, e) else { return .None }
-        let (begin, end) = diagnostic_location(buffer, from_, to)
+    for error in errors {
+        let (from, to, message) = diagnostic(buffer, error)?
+        let (begin, end) = diagnostic_location(buffer, from, to)
         // `add_offense` drops an offense at a range the cop already
         // reported, whatever its message.
-        if out.any({ o => o.begin == begin && o.end == end }) { continue }
-        out.push(SyntaxOffense { begin, end, message: "${message}${suffix}" })
+        if offenses.any({ other => other.begin == begin && other.end == end }) { continue }
+        offenses.push(SyntaxOffense { begin, end, message: "${message}${suffix}" })
     }
-    .Some(out)
+    .Some(move offenses)
 }
 
 /// `error_diagnostic`: the diagnostic's range and message. `None` for an
-/// error whose range does not fall on characters or runs past the source,
-/// or whose text is not UTF-8.
-priv fn diagnostic(buffer: [u8], e: prism.Diagnostic) -> Option<(u64, u64, str)> {
-    let at = e.location()
-    let start = at.start()
-    let len = at.end() - start
-    let kind = known(e.record.id)
-    match kind {
-        .Some(.LonelyElse) => { len = 4 }
-        .Some(.ClassVariable) | .Some(.InstanceVariable) => { len += 1 }
-        _ => {}
+/// error whose range does not fall on characters or runs past the source.
+priv fn diagnostic(buffer: [u8], error: prism.Diagnostic) -> Option<(u64, u64, str)> {
+    let range = error.location()
+    let start = range.start()
+    let kind = known(error.record.id)
+    // Upstream widens some of the locations.
+    let end = match kind {
+        .Some(.LonelyElse) => start + 4
+        .Some(.ClassVariable) | .Some(.InstanceVariable) => range.end() + 1
+        _ => range.end()
     }
-    // The slice of the (possibly widened) location, `Location#slice`.
-    let slice: Option<str> = if start + len > buffer.len() { .None } else { rs.bytes.utf8(buffer[start..start + len]) }
-    let message: str = match kind {
-        .None => e.message().to_owned()
-        .Some(.Fixed(m)) => m.clone()
-        .Some(.LonelyElse) => "else without rescue is useless"
-        .Some(quoted) => {
-            let .Some(s) = slice else { return .None }
-            match quoted {
-                .ClassVariable => "`${s}' is not allowed as a class variable name"
-                .InstanceVariable => "`${s}' is not allowed as an instance variable name"
-                .GlobalVariable => "`${s}' is not allowed as a global variable name"
-                .Circular => "circular argument reference ${s}"
-                .NumberedReserved => "${s} is reserved for numbered parameter"
-                // `location.slice[1..]`: nil (formatted as "") for an empty slice.
-                .RegexpOptions => "unknown regexp options: ${after_first(s)}"
-                _ => "unexpected token ${s}"
-            }
-        }
-    }
-    let end = start + len
     if end > buffer.len() || !boundary(buffer, start) || !boundary(buffer, end) { return .None }
-    .Some((start, end, message))
-}
-
-priv fn after_first(s: str) -> str {
-    let chars = rs.text.char_indices(s)
-    if chars.len() < 2 { "" } else { s[chars[1].0..].clone() }
+    let slice = std.text.from_utf8_lossy(buffer[start..end])
+    let message: str = match kind {
+        .None => error.message().to_owned()
+        .Some(.Fixed(words)) => words.clone()
+        .Some(.LonelyElse) => "else without rescue is useless"
+        .Some(.ClassVariable) => "`${slice}' is not allowed as a class variable name"
+        .Some(.InstanceVariable) => "`${slice}' is not allowed as an instance variable name"
+        .Some(.GlobalVariable) => "`${slice}' is not allowed as a global variable name"
+        .Some(.Circular) => "circular argument reference ${slice}"
+        .Some(.NumberedReserved) => "${slice} is reserved for numbered parameter"
+        // `location.slice[1..]`: nil (formatted as "") for an empty slice.
+        .Some(.RegexpOptions) => "unknown regexp options: ${if slice.is_empty() { "" } else { slice[diagnostic_location(slice, 0, 0).1..] }}"
+        .Some(.IgnoredToken) => "unexpected token ${slice}"
+    }
+    .Some((start, end, move message))
 }
 
 /// `Lint::Syntax#diagnostic_location`: an empty range grows to the
 /// character after it, or at the end of the source to the one before.
 pub fn diagnostic_location(buffer: [u8], begin: u64, end: u64) -> (u64, u64) {
-    if begin != end { return (begin, end) }
-    if end < buffer.len() {
-        let next = end + 1
-        while !boundary(buffer, next) { next += 1 }
-        (begin, next)
-    } else if begin > 0 {
-        let prev = begin - 1
-        while !boundary(buffer, prev) { prev -= 1 }
-        (prev, end)
+    if begin != end || buffer.is_empty() { return (begin, end) }
+    let at = begin
+    if at < buffer.len() {
+        at += 1
+        while !boundary(buffer, at) { at += 1 }
+        (begin, at)
     } else {
-        (begin, end)
+        at -= 1
+        while !boundary(buffer, at) { at -= 1 }
+        (at, end)
     }
 }
