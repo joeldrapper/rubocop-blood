@@ -356,6 +356,40 @@ end
     }
 }
 
+/// Workers forked from the config helper end as standalone ones do.
+@tag("integration")
+test "a forked worker runs at_exit blocks and says how it died" {
+    provide { std.sys.Host } {
+        let project = Project.configured("worker-exits", "require: ./check.rb\nAllCops:\n  DisabledByDefault: true\nExample/Check:\n  Enabled: true\n")?
+        defer project.drop()
+        project.put("check.rb", r##"
+at_exit { File.write('ended', 'yes') }
+module RuboCop
+  module Cop
+    module Example
+      class Check < Base
+        def on_send(node)
+          exit! 4 if node.method?(:leave)
+          Process.kill(:KILL, Process.pid) if node.method?(:die)
+        end
+      end
+    end
+  end
+end
+"##)?
+        project.put("a.rb", "stay\n")?
+        project.put("b.rb", "leave\n")?
+        project.put("c.rb", "die\n")?
+        let run = project.run("--cache false a.rb", ["RUBOCOP_BLOOD_WORKER", "RUBOCOP_BLOOD_RUBY_FLAGS"], [("RUBOCOP_BLOOD_STATS", "1")])?
+        std.test.assert_msg(run.status == 0 && run.err().contains("1 forked"), run.err())
+        same(std.sys.Fs.read_os(project.path("ended"))?, "yes")
+        for (name, reason) in [("b.rb", "(exit status: 4)"), ("c.rb", "(signal: 9 (SIGKILL))")] {
+            let run = project.run("--cache false ${name}", ["RUBOCOP_BLOOD_WORKER", "RUBOCOP_BLOOD_RUBY_FLAGS"], [("RUBOCOP_BLOOD_STATS", "1")])?
+            std.test.assert_msg(run.err().contains("1 forked") && run.err().contains("worker exited ${reason}"), run.err())
+        }
+    }
+}
+
 /// Files without permissions, which root reads and writes all the same.
 @tag("integration")
 test "denied files read as upstream's" {

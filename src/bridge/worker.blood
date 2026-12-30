@@ -127,6 +127,8 @@ struct Child {
     /// Exactly one process or one socket.
     process: Vec<std.sys.IoChild> = Vec.new_linear()
     socket: Option<std.os.Fd> = .None
+    /// Where the helper reports how a forked worker ended.
+    status: Option<std.os.Fd> = .None
     ast: Option<std.os.Fd> = .None
 }
 
@@ -144,7 +146,8 @@ priv fn Child.read_stdout_within(mut child: Child, mut input: std.bytes.Bytes, w
 }
 
 priv fn Child.close(move child: Child) needs { std.sys.Process, std.os.Libc } {
-    let Child { process, socket, ast, .. } = move child
+    let Child { process, socket, status, ast, .. } = move child
+    if move status is .Some(fd) { std.os.close_quiet(move fd) }
     if move ast is .Some(fd) { std.os.close_quiet(move fd) }
     process.drain_with { move p => { let _ = try std.sys.IoChild.close_exit(move p) } }
     if move socket is .Some(fd) { std.os.close_quiet(move fd) }
@@ -179,8 +182,8 @@ pub fn Worker.launch(launch: Launch, options: SpawnOptions, stop: Atomic<bool>) 
     handshake(move connected, options.timeout, stop)
 }
 
-pub fn Worker.forked(move socket: std.os.Fd, move file: Option<std.os.Fd>, pid: u64, timeout: Option<std.time.Duration>, stop: Atomic<bool>) -> Result<Worker, WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
-    handshake(Child { socket: .Some(move socket), ast: move file, pid }, timeout, stop)
+pub fn Worker.forked(move socket: std.os.Fd, move status: std.os.Fd, move file: Option<std.os.Fd>, pid: u64, timeout: Option<std.time.Duration>, stop: Atomic<bool>) -> Result<Worker, WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
+    handshake(Child { socket: .Some(move socket), status: .Some(move status), ast: move file, pid }, timeout, stop)
 }
 
 priv fn handshake(move child: Child, timeout: Option<std.time.Duration>, stop: Atomic<bool>) -> Result<Worker, WorkerError> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
@@ -344,9 +347,12 @@ priv fn Worker.timed_out(mut worker: Worker) -> WorkerError needs { std.sys.Proc
 }
 
 /// The worker's output ended: how did it exit?
-priv fn Worker.exited(mut worker: Worker) -> WorkerError {
+priv fn Worker.exited(mut worker: Worker) -> WorkerError needs { std.os.Libc } {
     worker.gone = true
-    if worker.child.process.is_empty() { return error(.UnexpectedEof, "worker exited") }
+    if worker.child.status is .Some(socket) {
+        let status = reported(socket)
+        return error(.UnexpectedEof, if status.is_empty() { "worker exited" } else { "worker exited (${status})" })
+    }
     let status = loop {
         // Its output can end before it does.
         match try worker.child.process[0].wait_within(1_000_000_000) {
@@ -356,6 +362,21 @@ priv fn Worker.exited(mut worker: Worker) -> WorkerError {
         }
     }
     error(.UnexpectedEof, "worker exited (${status})")
+}
+
+/// The line the config helper writes when a forked worker has ended, empty
+/// when the helper has ended too.
+priv fn reported(socket: std.os.Fd) -> str needs { std.os.Libc } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        let end = std.bytes.find_byte(line, 0, line.len(), '\n')
+        if end < line.len() { return std.text.from_utf8_lossy(line.view_of()[..end]) }
+        match try std.sys.read_fd_within(socket.borrow().raw_fd(), "worker", mut line, 1_000_000_000, false) {
+            .Ok(0) => return ""
+            .Ok(_) => {}
+            .Err(e) => if e.kind != .TimedOut { return "" }
+        }
+    }
 }
 
 /// Asks the worker to exit, without waiting: `Worker.end_shutdown` does.

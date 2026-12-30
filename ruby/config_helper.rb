@@ -151,43 +151,64 @@ module RuboCopBloodConfigHelper
 
   # The runner connects all its sockets before asking us to fork. Never
   # block on accept, even if it couldn't open all the connections.
+  def accept
+    socket = @listener.accept_nonblock(exception: false)
+    socket unless socket == :wait_readable
+  end
+
+  # Each worker has two sockets: its own, and one on which we report how it
+  # ended.
   def fork_workers(count)
-    @children = []
+    children = {}
     count.times do |i|
-      socket = @listener.accept_nonblock(exception: false)
-      break if socket == :wait_readable
+      socket = accept
+      status = accept
+      break unless socket && status
 
       # Open before the parent unlinks the private worker directory.
       file = open_tree(i) if @trees
-      @children << fork do
-        @listener.close
+      pid = fork do
+        [@listener, status, *children.values].each(&:close)
         PROTO_IN.close
         PROTO_OUT.close
         STDOUT.reopen(STDERR)
         $stdout = STDOUT
         $stderr = STDERR
         RuboCopBloodWorker.run(socket.binmode, socket, file && RuboCopBloodWorker::SharedAST.new(file))
-        exit! 0
       end
+      children[pid] = status
     rescue SystemCallError
       break # The runner can start the remaining workers itself.
     ensure
       file&.close
-      socket.close if socket.is_a?(IO)
+      socket&.close
+      status&.close unless children.value?(status)
     end
-    { 'pids' => @children }
+    # Only now: a process with threads can't fork safely.
+    @waiters = children.map { |pid, status| Thread.new { report_exit(pid, status) } }
+    { 'pids' => children.keys }
   ensure
     close_listener
   end
 
-  # Keep the children ours until the runner has closed all its sockets.
+  # Only a worker's parent can learn how it ended.
+  def report_exit(pid, socket)
+    status = Process.wait2(pid).last
+    socket.write(if status.signaled?
+                   "signal: #{status.termsig} (SIG#{Signal.signame(status.termsig)})\n"
+                 else
+                   "exit status: #{status.exitstatus}\n"
+                 end)
+  rescue SystemCallError
+    nil # The runner is done with the worker and has closed its end.
+  ensure
+    socket.close
+  end
+
+  # Waits for the workers, whose `at_exit` blocks may still be running.
   def reap_workers
-    @children&.each do |pid|
-      Process.waitpid(pid)
-    rescue Errno::ECHILD
-      next
-    end
-    @children = nil
+    @waiters&.each(&:join)
+    @waiters = nil
     {}
   end
 

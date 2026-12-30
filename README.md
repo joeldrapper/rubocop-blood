@@ -60,9 +60,9 @@ the pinned Prism parser, workers also wait until a cop asks for tokens before
 building the token list. Each run checks the files again, so a custom cop can
 use information from outside the file.
 
-On 3,144 Rails files, a full check took 1.28 s with one custom cop and 2.34 s
-with rubocop-rails, rubocop-performance and rubocop-rspec together. Both
-figures are medians of three runs of the compiled CLI on a 16-core Mac,
+On Rails (about 3,600 files), a full check took 1.6 s with one custom cop and
+2.3 s with rubocop-rails, rubocop-performance and rubocop-rspec together. Both
+figures are medians of seven runs of the compiled CLI on a 16-core Mac,
 including startup. Set `RUBOCOP_BLOOD_STATS=1` to see how much time your
 project spends in Ruby.
 
