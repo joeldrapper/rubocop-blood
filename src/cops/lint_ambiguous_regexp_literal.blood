@@ -78,7 +78,7 @@ priv fn Configured.diagnostics(cop: Configured, file: rn.cops.FileContext) -> Ve
     let diagnostics: Vec<Diagnostic> = []
     // The runner's parse is for the latest version, which no longer warns, so
     // parse again for one that does, but only if something may be ambiguous.
-    if nodes.ids_of_any(REGEXPS).any({ id => is_after_space(source, nodes.node(id)) }) {
+    if nodes.ids_of_any(REGEXPS).any({ id => may_be_ambiguous(source, nodes.node(id).location().start()) }) {
         let tree = prism.parse_with_options(source, prism.Options.default().version(version).build())
         for warning in tree.warnings() {
             let slash = warning.location().start()
@@ -98,10 +98,39 @@ priv fn Configured.diagnostics(cop: Configured, file: rn.cops.FileContext) -> Ve
 /// `match_current_line`.
 const REGEXPS: [prism.Kind; 4] = [.RegularExpressionNode, .InterpolatedRegularExpressionNode, .MatchLastLineNode, .InterpolatedMatchLastLineNode]
 
-/// Whether the regexp opens with a `/` after whitespace.
-priv fn is_after_space(source: [u8], regexp: prism.Node) -> bool {
-    let start = regexp.location().start()
-    source[start] == '/' && start > 0 && rn.cops.util.is_space(source[start - 1])
+/// Whether the regexp at `start` may be the one of a command (`foo /x/`), as far
+/// as the text before it tells: it opens with a `/` after whitespace and before
+/// none, and what is before that is no operator, opening bracket, comma or
+/// keyword that a value follows.
+priv fn may_be_ambiguous(source: [u8], start: u64) -> bool {
+    if source[start] != '/' || start == 0 || !rn.cops.util.is_space(source[start - 1]) || rn.cops.util.is_space(source[start + 1]) { return false }
+    let end = before_space(source, start)
+    if end == 0 { return false }
+    let begin = end
+    if is_value_operator(source[end - 1]) {
+        while begin > 0 && (is_value_operator(source[begin - 1]) || source[begin - 1] == '!' || source[begin - 1] == '<') { begin -= 1 }
+    } else {
+        while begin > 0 && is_name_byte(source[begin - 1]) { begin -= 1 }
+        if !VALUE_KEYWORDS.any({ keyword => source[begin..end] == keyword }) { return true }
+    }
+    // After a dot either is a method's name, and after `:`, `@` or `$` part of
+    // one.
+    let before = before_space(source, begin)
+    before > 0 && (source[before - 1] == '.' || source[before - 1] == ':' || begin == before && (source[before - 1] == '@' || source[before - 1] == '$'))
+}
+
+/// The keywords after which a value starts.
+const VALUE_KEYWORDS: [[u8]; 9] = [b"when", b"if", b"unless", b"elsif", b"and", b"or", b"in", b"while", b"until"]
+
+priv fn is_value_operator(b: u8) -> bool { b is ',' | '(' | '[' | '{' | '=' | '~' | '>' | '|' | '&' }
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b is '_' | '?' | '!' || b >= 0x80 }
+
+/// The end of what is before the whitespace that ends at `at`.
+priv fn before_space(source: [u8], at: u64) -> u64 {
+    let end = at
+    while end > 0 && rn.cops.util.is_space(source[end - 1]) { end -= 1 }
+    end
 }
 
 /// Prism's `_1 / x` where the Parser gem's lexer (below 3.2) takes the `/` for an

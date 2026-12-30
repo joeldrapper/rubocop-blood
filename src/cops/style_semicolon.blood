@@ -20,14 +20,24 @@ pub struct Configured {
 }
 
 pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer } {
-    if !file.source.raw.contains(';') { return [] }
-    let semicolons = Semicolons { seen: Set.new(), offenses: [] }
+    if std.bytes.find_byte_opt(file.source.raw, ';').is_none() { return [] }
     let tokens = file.tokens()
+    let lines = semicolon_lines(tokens)
+    if lines.is_empty() { return [] }
+    let semicolons = Semicolons { seen: Set.new(), offenses: [] }
     // `processed_source.blank?`: no AST (nothing but comments).
     let blank = file.parse.node().as_program_node() is .Some(program) && program.statements().body().is_empty()
-    if !blank { semicolons.check_terminators(file, tokens) }
+    if !blank { semicolons.check_terminators(file, tokens, lines) }
     if !cop.allow_separator { semicolons.check_separators(file, tokens) }
     semicolons.offenses
+}
+
+/// The lines that hold a semicolon, in order.
+priv fn semicolon_lines(tokens: rn.tokens.Tokens) -> Vec<u64> {
+    let lines: Vec<u64> = [tokens.line(token) for token in tokens.as_slice() if token.semicolon()]
+    lines.sort()
+    lines.dedup()
+    move lines
 }
 
 struct Semicolons {
@@ -53,10 +63,18 @@ priv fn Lines.add(mut lines: Lines, line: u64, token: rn.tokens.Token) {
 }
 
 /// `check_for_line_terminator_or_opener` (`each_semicolon`).
-priv fn Semicolons.check_terminators(mut cop: Semicolons, file: rn.cops.FileContext, tokens: rn.tokens.Tokens) needs { rn.cops.Report } {
-    // `tokens.group_by(&:line)`
+priv fn Semicolons.check_terminators(mut cop: Semicolons, file: rn.cops.FileContext, tokens: rn.tokens.Tokens, semicolon_lines: [u64]) needs { rn.cops.Report } {
+    // `tokens.group_by(&:line)`, of which only lines with a semicolon matter.
     let lines = Lines { groups: [], index: Map.new() }
-    for token in tokens.as_slice() { lines.add(tokens.line(token), token) }
+    let source_lines = file.source.line_index()
+    let begin = source_lines.line_start(semicolon_lines[0] - 1)
+    let last = semicolon_lines[semicolon_lines.len() - 1]
+    let end = if last < source_lines.line_count() { source_lines.line_start(last) } else { file.source.raw.len() }
+    for token in tokens.as_slice() {
+        if token.begin < begin || token.begin >= end { continue }
+        let line = tokens.line(token)
+        if semicolon_lines[std.slice.partition_point(semicolon_lines, { other => other < line })] == line { lines.add(line, token) }
+    }
     for group in move lines.groups {
         let .Some(position) = semicolon_position(group) else { continue }
         let .Some(semicolon) = at(group, position) else { continue }
