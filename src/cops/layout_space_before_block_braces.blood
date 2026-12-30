@@ -1,156 +1,101 @@
 namespace rn.cops.layout_space_before_block_braces
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutSpaceBeforeBlockBraces), status: rn.cops.Status.Verified, notes: "Brace `BlockNode`s and `LambdaNode`s; reads `Style/BlockDelimiters` for the `no_space`/`line_count_based` conflict (multi-line = the braces' lines, as `BlockNode#multiline?`). Native autocorrect.", ..rn.cops.Cop.BRIDGE }
-
 pub const COP_NAME: str = "Layout/SpaceBeforeBlockBraces"
 
-pub const MISSING_MSG: str = "Space missing to the left of {."
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutSpaceBeforeBlockBraces), status: rn.cops.Status.Verified, notes: "Brace `BlockNode`s and `LambdaNode`s; reads `Style/BlockDelimiters` for the `no_space`/`line_count_based` conflict (multi-line = the braces' lines, as `BlockNode#multiline?`). Native autocorrect." }
 
-pub const DETECTED_MSG: str = "Space detected to the left of {."
+pub const AUTOCORRECTS: bool = true
 
-/// The native-cop hook.
-@derive(Copy)
-pub struct SpaceBeforeBlockBraces {
+priv const MISSING_MSG: str = "Space missing to the left of {."
+priv const DETECTED_MSG: str = "Space detected to the left of {."
 
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // Upstream raises for an unknown style only when it reads it; the bridge
+    // reproduces that.
+    let style: Style = match options.str("EnforcedStyle") {
+        .Some("space") => .Space
+        .Some("no_space") => .NoSpace
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let empty_style: Style = match options.get("EnforcedStyleForEmptyBraces") {
+        .None | .Some(.Nil) => style
+        .Some(.Str("space")) => .Space
+        .Some(.Str("no_space")) => .NoSpace
+        _ => return .Err("unsupported EnforcedStyleForEmptyBraces")
+    }
+    let line_count_based = config.for_cop_owned("Style/BlockDelimiters").str("EnforcedStyle") == Option.Some("line_count_based")
+    .Ok(.LayoutSpaceBeforeBlockBraces(Box.new(Configured { style, empty_style, skip_multiline: line_count_based && style == .NoSpace })))
 }
 
 @derive(Copy, Eq)
-pub enum Style {
-    Space
-    NoSpace
-}
+enum Style { Space, NoSpace }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     style: Style
     empty_style: Style
-    /// `block_delimiters_style == 'line_count_based' && style == :no_space`.
+    /// `conflict_with_block_delimiters?`: `Style/BlockDelimiters` gives
+    /// multi-line blocks `do`, so their braces are left alone.
     skip_multiline: bool
 }
 
-pub fn style_value(v: Option<view rn.config.value.Value>) -> Option<Style> {
-    // `cop_config['EnforcedStyle'].to_sym`, checked against `SupportedStyles`.
-    let s = match (match v { .Some(t0_) => t0_, .None => return .None }) {
-        rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s) => s
-        _ => return .None
-    }
-    match s {
-        "space" => .Some(Style.Space)
-        "no_space" => .Some(Style.NoSpace)
-        _ => .None
-    }
-}
-
-pub fn SpaceBeforeBlockBraces.name(self_: SpaceBeforeBlockBraces) -> str from {} { COP_NAME }
-
-pub fn SpaceBeforeBlockBraces.configure(self_: SpaceBeforeBlockBraces, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // Upstream raises for an unknown style only when it reads it; the
-    // bridge reproduces that.
-    let style = (match rs.opt.ok_or(style_value(cop_config.get("EnforcedStyle")), "unsupported EnforcedStyle") { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) })
-    let empty_style = match cop_config.get("EnforcedStyleForEmptyBraces") {
-        .None | .Some(rn.config.value.Value.Nil) => style
-        .Some(rn.config.value.Value.Str(s)) if s == "space" => Style.Space
-        .Some(rn.config.value.Value.Str(s)) if s == "no_space" => Style.NoSpace
-        .Some(_) => return .Err("unsupported EnforcedStyleForEmptyBraces")
-    }
-    let line_count_based = config.for_cop_owned("Style/BlockDelimiters").str("EnforcedStyle") == Option.Some("line_count_based")
-    .Ok(rn.cops.ConfiguredCop.LayoutSpaceBeforeBlockBracesCfg(Box.new(Cfg { style, empty_style, skip_multiline: line_count_based && style == Style.NoSpace })))
-}
-
-pub fn SpaceBeforeBlockBraces.native_autocorrect(self_: SpaceBeforeBlockBraces) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { file, cfg: self_ })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.BlockNode, prism.Kind.LambdaNode]) {
-        let node = nodes.node(id)
-        if node.as_block_node() is .Some(n) { v.on_block(v_cx, n.opening_loc(), n.closing_loc()) } else if node.as_lambda_node() is .Some(n) { v.on_block(v_cx, n.opening_loc(), n.closing_loc()) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.BlockNode, .LambdaNode]) {
+        if cop.check(nodes.node(id), file.source) is .Some(offense) { offenses.push(move offense) }
     }
-    v.offenses
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
-    cfg: view Cfg
-}
+/// `on_block`.
+priv fn Configured.check(cop: Configured, block: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (brace, close) = braces(block)?
+    if brace.as_slice() != b"{" { return .None }
+    let space = space_start(source.raw, brace.start())
+    let expected = if brace.end() == close.start() { cop.empty_style } else { cop.style }
+    let used: Style = if space == brace.start() { .NoSpace } else { .Space }
+    if used == expected { return .None }
+    // `BlockNode#multiline?` compares the braces' lines, not the whole block's.
+    let index = source.line_index()
+    if cop.skip_multiline && index.line_of(brace.start()) != index.line_of(close.start()) { return .None }
 
-pub struct Checker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Checker.on_block(mut self_: Checker, self__cx: CheckerCx, opening: prism.Location, closing: prism.Location) {
-    if opening.as_slice() != b"{" { return }
-    let brace = opening.start()
-    let brace_end = opening.end()
-    let close = closing.start()
-    let idx = self__cx.file.source.line_index()
-    // `BlockNode#multiline?` compares the braces' lines, not the
-    // block's whole expression.
-    if self__cx.cfg.skip_multiline && idx.line_of(brace) != idx.line_of(close) { return }
-    let space_begin = surrounding_space_begin(self__cx.file.source.raw, brace)
-    let used = if space_begin == brace { Style.NoSpace } else { Style.Space }
-    // `check_empty` / `check_non_empty`: with two styles, deciding by
-    // the expected style (as `check_empty` does) is the same as by the
-    // used one (as `check_non_empty` does).
-    let expected = if brace_end == close { self__cx.cfg.empty_style } else { self__cx.cfg.style }
-    if used == expected { return }
-    let (begin, end, msg) = match expected {
-        Style.Space => (brace, brace_end, MISSING_MSG)
-        Style.NoSpace => (space_begin, brace, DETECTED_MSG)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    if expected == .Space {
+        let _ = corrector.insert_before(brace.start(), brace.end(), " ")
+        return .Some(rn.offense.Offense.new(COP_NAME, MISSING_MSG.clone(), brace.start(), brace.end()).corrected_with(move corrector))
     }
-    let corrector = self_.autocorrect(self__cx, begin, end)
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: msg.clone(), begin, end, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+    let offense = rn.offense.Offense.new(COP_NAME, DETECTED_MSG.clone(), space, brace.start())
+    let .Some(from) = removal_start(source.raw, space, brace.start()) else { return .Some(move offense) }
+    let _ = corrector.remove(from, brace.start())
+    .Some(offense.corrected_with(move corrector))
 }
 
-/// Upstream's `autocorrect(corrector, range)`; `None` for an empty
-/// corrector.
-pub fn Checker.autocorrect(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Option<rn.corrector.Corrector> {
-    let raw = self__cx.file.source.raw
-    let range = raw[begin..end]
-    let c = rn.corrector.Corrector.new(raw.len())
-    if rs.seq.contains(range, '\n') {
-        // `remove_line_continuation`
-        if begin == 0 || raw[begin - 1] != '\\' { return .None }
-        let b = begin
-        while b > 0 && match (raw[b - 1]) {
-            ' ' | '\t' | '\\' => true
-            _ => false
-        } { b -= 1 }
-        (match rs.res.ok(c.remove(b, end)) { .Some(t2_) => t2_, .None => return .None })
-    } else if ({
-        let o4_ = false
-        for x3_ in range {
-            let b = x3_
-            if (match b {
-                ' ' | '\t' | '\r' | '\n' | 0x0b | 0x0c => true
-                _ => false
-            }) {
-                o4_ = true
-                break
-            }
-        }
-        o4_
-    }) {
-        (match rs.res.ok(c.remove(begin, end)) { .Some(t5_) => t5_, .None => return .None })
-    } else {
-        (match rs.res.ok(c.insert_before(begin, end, b" ".to_vec())) { .Some(t6_) => t6_, .None => return .None })
-    }
-    .Some(move c)
+priv fn braces(block: prism.Node) -> Option<(prism.Location, prism.Location)> {
+    if block.as_block_node() is .Some(node) { return .Some((node.opening_loc(), node.closing_loc())) }
+    let lambda = block.as_lambda_node()?
+    .Some((lambda.opening_loc(), lambda.closing_loc()))
 }
 
-/// The start of `range_with_surrounding_space(left_brace)`: spaces and
-/// tabs, then newlines (a CRLF is one LF in Parser's buffer).
-pub fn surrounding_space_begin(raw: [u8], brace: u64) -> u64 {
-    let p = brace
-    while p > 0 && match (raw[p - 1]) {
-        ' ' | '\t' => true
-        _ => false
-    } { p -= 1 }
-    while p > 0 && raw[p - 1] == '\n' {
-        p -= 1
-        if p > 0 && raw[p - 1] == '\r' { p -= 1 }
+/// The start of `range_with_surrounding_space(left_brace)`: spaces and tabs,
+/// then newlines (a CRLF is one LF in Parser's buffer).
+priv fn space_start(source: [u8], brace: u64) -> u64 {
+    let at = brace
+    while at > 0 && (source[at - 1] == ' ' || source[at - 1] == '\t') { at -= 1 }
+    while at > 0 && source[at - 1] == '\n' {
+        at -= 1
+        if at > 0 && source[at - 1] == '\r' { at -= 1 }
     }
-    p
+    at
+}
+
+/// Where to start removing the space before a brace. When it holds a newline,
+/// `remove_line_continuation` takes the `\` before it and the blanks before
+/// that, or without a `\` corrects nothing.
+priv fn removal_start(source: [u8], space: u64, brace: u64) -> Option<u64> {
+    if std.bytes.find_byte(source, space, brace, '\n') == brace { return .Some(space) }
+    let at = space
+    if at == 0 || source[at - 1] != '\\' { return .None }
+    while at > 0 && (source[at - 1] == ' ' || source[at - 1] == '\t' || source[at - 1] == '\\') { at -= 1 }
+    .Some(at)
 }
