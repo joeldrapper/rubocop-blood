@@ -12,15 +12,10 @@ namespace rn.config.target_ruby
 pub const KNOWN_RUBIES: [f64; 15] = [2.0, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 3.0, 3.1, 3.2, 3.3, 3.4, 4.0, 4.1]
 pub const DEFAULT_VERSION: f64 = 2.7
 
-/// The last RuboCop version with a dropped Ruby version.
-priv fn dropped_after(version: f64) -> Option<str> {
-    let rubies: [f64; 8] = [1.9, 2.0, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6]
-    let last: [str; 8] = ["0.41", "0.50", "0.57", "0.68", "0.81", "1.12", "1.28", "1.50"]
-    for i in 0..8 {
-        if rubies[i] == version { return .Some(last[i].clone()) }
-    }
-    .None
-}
+/// Dropped Ruby versions, each with the last RuboCop version that had it.
+priv const DROPPED: [(f64, str); 8] = [
+    (1.9, "0.41"), (2.0, "0.50"), (2.1, "0.57"), (2.2, "0.68"), (2.3, "0.81"), (2.4, "1.12"), (2.5, "1.28"), (2.6, "1.50"),
+]
 
 pub struct TargetRuby {
     version: f64
@@ -28,58 +23,42 @@ pub struct TargetRuby {
     source: str
 }
 
-pub fn TargetRuby.supported(self_: TargetRuby) -> bool {
-    for r in KNOWN_RUBIES {
-        if r == self_.version { return true }
-    }
-    false
-}
-
 /// `ConfigValidator#check_target_ruby`'s message, or `None` when the
 /// version is supported.
-pub fn TargetRuby.unsupported_message(self_: TargetRuby) -> Option<str> {
-    if self_.supported() { return .None }
-    let v = rn.config.value.ruby_float_to_s(self_.version)
-    let msg = match dropped_after(self_.version) {
-        .Some(last) => "RuboCop found unsupported Ruby version ${v} in ${self_.source}. ${v}-compatible analysis was dropped after version ${last}."
-        .None => "RuboCop found unknown Ruby version ${v} in ${self_.source}."
+pub fn TargetRuby.unsupported_message(target: TargetRuby) -> Option<str> {
+    if KNOWN_RUBIES.any({ known => known == target.version }) { return .None }
+    let version = rn.config.value.ruby_float_to_s(target.version)
+    let message = "RuboCop found unknown Ruby version ${version} in ${target.source}."
+    for (dropped, last) in DROPPED {
+        if dropped == target.version {
+            message = "RuboCop found unsupported Ruby version ${version} in ${target.source}. ${version}-compatible analysis was dropped after version ${last}."
+        }
     }
-    let supported = std.text.join([rn.config.value.ruby_float_to_s(r) for r in KNOWN_RUBIES], ", ")
-    .Some("${msg}\nSupported versions: ${supported}")
+    let supported = std.text.join([rn.config.value.ruby_float_to_s(known) for known in KNOWN_RUBIES], ", ")
+    .Some("${message}\nSupported versions: ${supported}")
 }
 
 /// Finds the target Ruby version for a configuration's `AllCops`, loaded
 /// path and base directory.
-pub fn find(mut ctx: rn.config.context.Ctx, all_cops: Option<view Map<rn.config.value.Value, rn.config.value.Value>>, loaded_path: Option<str>, base_dir: str) -> Result<TargetRuby, rn.config.error.ConfigError> needs { prism.C, rx.Cache, std.sys.Fs } {
-    if ctx.opts.target_ruby_version_env is .Some(env) {
-        return .Ok(TargetRuby { version: rn.config.config.string_to_f(env), source: "`RUBOCOP_TARGET_RUBY_VERSION` environment variable" })
+pub fn find(mut context: rn.config.context.Context, all_cops: Option<view Map<rn.config.value.Value, rn.config.value.Value>>, loaded_path: Option<str>, base_dir: str) -> Result<TargetRuby, rn.config.error.ConfigError> needs { prism.C, rx.Cache, std.sys.Fs } {
+    if context.options.target_ruby_version_env is .Some(env) {
+        return .Ok(TargetRuby { version: rn.config.value.string_to_f(env), source: "`RUBOCOP_TARGET_RUBY_VERSION` environment variable" })
     }
-    let set: Option<view rn.config.value.Value> = match all_cops {
-        .Some(h) => rn.config.value.hget(h, "TargetRubyVersion")
-        .None => .None
-    }
-    if set is .Some(v) && !v.is_nil() {
-        if !(v is .Float(_) | .Int(_) | .Str(_)) {
-            return .Err(rn.config.error.ConfigError.other("NoMethodError", "undefined method `to_f' for ${v.inspect()}"))
-        }
-        let path: str = match loaded_path {
-            .Some(p) => ctx.tables.env.smart_path(p)
-            .None => ""
-        }
-        return .Ok(TargetRuby { version: rn.config.config.value_to_f(v), source: "`TargetRubyVersion` parameter (in ${path})" })
+    if all_cops is .Some(h) && rn.config.value.hget(h, "TargetRubyVersion") is .Some(set) && !set.is_nil() {
+        if !(set is .Float(_) | .Int(_) | .Str(_)) { return .Err(rn.config.error.ConfigError.other("NoMethodError", "undefined method `to_f' for ${set.inspect()}")) }
+        let path = if loaded_path is .Some(p) { context.tables.env.smart_path(p) } else { "" }
+        return .Ok(TargetRuby { version: set.to_f(), source: "`TargetRubyVersion` parameter (in ${path})" })
     }
     let memo = "${base_dir}\u{0}${loaded_path ?? "\u{0}"}"
-    if ctx.target_rubies.get_view(memo) is .Some(found) { return found.to_owned() }
-    let found = find_in_files(mut ctx, loaded_path, base_dir)
-    ctx.target_rubies.insert(move memo, found.clone())
+    if context.target_rubies.get_view(memo) is .Some(found) { return found.to_owned() }
+    let found = find_in_files(mut context, loaded_path, base_dir)
+    context.target_rubies.insert(move memo, found.clone())
     found
 }
 
-priv fn find_in_files(mut ctx: rn.config.context.Ctx, loaded_path: Option<str>, base_dir: str) -> Result<TargetRuby, rn.config.error.ConfigError> needs { prism.C, rx.Cache, std.sys.Fs } {
-    match gemspec_version(mut ctx, base_dir) {
-        .Err(e) => return .Err(e.clone())
-        .Ok(.Some((version, path))) => return .Ok(TargetRuby { version, source: "`required_ruby_version` parameter (in ${path})" })
-        .Ok(.None) => {}
+priv fn find_in_files(mut context: rn.config.context.Context, loaded_path: Option<str>, base_dir: str) -> Result<TargetRuby, rn.config.error.ConfigError> needs { prism.C, rx.Cache, std.sys.Fs } {
+    if gemspec_version(mut context, base_dir)? is .Some((version, path)) {
+        return .Ok(TargetRuby { version, source: "`required_ruby_version` parameter (in ${path})" })
     }
     let files: [(str, str); 3] = [
         (".ruby-version", r"\A(?:ruby-)?(?<version>\d+\.\d+)")
@@ -87,64 +66,65 @@ priv fn find_in_files(mut ctx: rn.config.context.Ctx, loaded_path: Option<str>, 
         (".tool-versions", r"^(?:ruby )(?<version>\d+\.\d+)")
     ]
     for (name, pattern) in files {
-        let .Some(file) = ctx.find_file_upwards(name, base_dir, .None) else { continue }
+        let .Some(file) = context.find_file_upwards(name, base_dir, .None) else { continue }
         if !rn.config.context.is_file(file) { continue }
         let .Some(text) = rn.config.context.read_lossy(file) else { continue }
-        if first_group(rx.ruby(pattern, 0), text) is .Some(v) {
-            return .Ok(TargetRuby { version: rn.config.config.string_to_f(v), source: "`${name}`" })
-        }
+        if first_version(rx.ruby(pattern, 0), text) is .Some(version) { return .Ok(TargetRuby { version, source: "`${name}`" }) }
     }
-    if rn.config.config.bundler_lock_file_path(ctx, loaded_path, base_dir) is .Some(lock) {
-        if rn.config.context.read_lossy(lock) is .Some(text) {
-            let section = rx.ruby(r"^\s*RUBY\s*VERSION\s*$", 0)
-            let line_re = rx.ruby(r"^\s*ruby\s+(\d+\.\d+)[p.\d]*\s*$", 0)
-            let in_section = false
-            for line in rs.text.split_inclusive(text, '\n') {
-                in_section = in_section || section.is_match(line)
-                if !in_section { continue }
-                if first_group(line_re, line) is .Some(v) {
-                    return .Ok(TargetRuby { version: rn.config.config.string_to_f(v), source: "`${lock}`" })
-                }
-            }
-        }
+    if context.lock_path(loaded_path, base_dir) is .Some(lock) && rn.config.context.read_lossy(lock) is .Some(text) && locked_version(text) is .Some(version) {
+        return .Ok(TargetRuby { version, source: "`${lock}`" })
     }
     .Ok(TargetRuby { version: DEFAULT_VERSION, source: "default" })
 }
 
-/// The first group of a pattern's first match.
-priv fn first_group(re: rx.Regex, text: str) -> Option<str> needs { rx.Cache } {
-    let .Some(c) = re.captures(text) else { return .None }
-    let .Some((from, to)) = c.pos(1) else { return .None }
-    .Some(text[from..to].clone())
+/// The version a pattern's first group matches first.
+priv fn first_version(pattern: rx.Regex, text: str) -> Option<f64> needs { rx.Cache } {
+    let (from, to) = pattern.captures(text)?.pos(1)?
+    .Some(rn.config.value.string_to_f(text[from..to]))
 }
 
-/// `GemspecFile`: the only `*.gemspec` in the base directory or the
-/// nearest parent up to the project root.
-priv fn gemspec_version(mut ctx: rn.config.context.Ctx, base_dir: str) -> Result<Option<(f64, str)>, rn.config.error.ConfigError> needs { prism.C, rx.Cache, std.sys.Fs } {
-    let gemspec: Option<str> = .None
-    let root = ctx.project_root()
-    for dir in ctx.ascend(base_dir, root) {
-        let candidates = rn.config.fnmatch.glob("${dir}/*.gemspec", 0)
-        if candidates.len() == 1 {
-            gemspec = .Some(candidates[0].clone())
-            break
-        }
+/// The version under a lockfile's `RUBY VERSION`.
+priv fn locked_version(text: str) -> Option<f64> needs { rx.Cache } {
+    let heading = rx.ruby(r"^\s*RUBY\s*VERSION\s*$", 0)
+    let version = rx.ruby(r"^\s*ruby\s+(\d+\.\d+)[p.\d]*\s*$", 0)
+    let in_section = false
+    for line in text.split("\n") {
+        in_section = in_section || heading.is_match(line)
+        if in_section && first_version(version, line) is .Some(found) { return .Some(found) }
     }
-    let .Some(file) = gemspec else { return .Ok(.None) }
+    .None
+}
+
+/// `GemspecFile`: the version required by the only `*.gemspec` in the base
+/// directory or the nearest parent up to the project root, and its path.
+priv fn gemspec_version(mut context: rn.config.context.Context, base_dir: str) -> Result<Option<(f64, str)>, rn.config.error.ConfigError> needs { prism.C, rx.Cache, std.sys.Fs } {
+    let root = context.project_root()
+    let .Some(file) = lone_gemspec(context.ascend(base_dir, root)) else { return .Ok(.None) }
     if !rn.config.context.is_file(file) { return .Ok(.None) }
-    let read: Option<Vec<u8>> = (try std.sys.Fs.read_os(rn.rstring.fs_path(file))).ok()
-    let .Some(source) = read else { return .Ok(.None) }
+    let source = match try std.sys.Fs.read_os(rn.rstring.fs_path(file)) {
+        .Ok(bytes) => bytes.clone()
+        .Err(error) => return .Err(rn.config.error.ConfigError.raised(rn.errno.unreadable(error.kind, file)))
+    }
     let .Some(versions) = required_ruby_version(source) else { return .Ok(.None) }
     match rn.config.version.GemRequirement.new(versions) {
-        .Err(m) => .Err(rn.config.error.ConfigError.other("Gem::Requirement::BadRequirementError", m))
-        .Ok(req) => {
-            for v in KNOWN_RUBIES {
-                let candidate = rs.opt.unwrap(rn.config.version.GemVersion.new("${rn.config.value.ruby_float_to_s(v)}.99"))
-                if req.satisfied_by(candidate) { return .Ok(.Some((v, file))) }
+        .Ok(requirement) => {
+            for known in KNOWN_RUBIES {
+                if rn.config.version.GemVersion.new("${rn.config.value.ruby_float_to_s(known)}.99") is .Some(newest) && requirement.satisfied_by(newest) {
+                    return .Ok(.Some((known, file)))
+                }
             }
             .Ok(.None)
         }
+        .Err(message) => .Err(rn.config.error.ConfigError.other("Gem::Requirement::BadRequirementError", message))
     }
+}
+
+priv fn lone_gemspec(dirs: [str]) -> Option<str> needs { std.sys.Fs } {
+    for dir in dirs {
+        let found = rn.config.fnmatch.glob("${dir}/*.gemspec", 0)
+        if found.len() == 1 { return .Some(found[0].clone()) }
+    }
+    .None
 }
 
 /// The requirement strings of the first `x.required_ruby_version = ...`
@@ -156,87 +136,65 @@ priv fn required_ruby_version(source: [u8]) -> Option<Vec<str>> needs { prism.C 
     // The records are in the order a visitor meets the nodes.
     for id in tree.records {
         let .Some(call) = (prism.Node { t: tree, id }).as_call_node() else { continue }
-        if !name_is(call.name(), "required_ruby_version=") || call.is_safe_navigation() || call.block().is_some() { continue }
+        if !is_call(call, "required_ruby_version=") { continue }
         let .Some(args) = call.arguments() else { continue }
-        if args.arguments().len() == 1 { return version_from_rhs(args.arguments().at(0)) }
+        if args.arguments().len() == 1 { return requirement_strings(args.arguments().at(0)) }
     }
     .None
 }
 
+/// Whether this is a call of `name` with `.` and no block.
+priv fn is_call(call: prism.CallNode, name: str) -> bool { name_is(call.name(), name) && !call.is_safe_navigation() && call.block().is_none() }
+
 priv fn name_is(name: prism.ConstantId, text: str) -> bool { std.bytes.eq(name.as_slice(), text) }
 
-priv fn str_value(node: prism.Node) -> Option<str> {
-    match node.as_string_node() {
-        .Some(s) => .Some(std.text.from_utf8_lossy(s.unescaped()))
-        .None => .None
+priv fn requirement_strings(node: prism.Node) -> Option<Vec<str>> {
+    if node.as_array_node() is .Some(array) {
+        if array.elements().len() == 0 { return .Some([]) }
+        return strings_of(array.elements(), false)
     }
+    if node.as_call_node() is .Some(call) {
+        let list = requirement_args(call)?
+        if list.len() == 1 && list.at(0).as_array_node() is .Some(array) { return plain_or_frozen(array.elements()) }
+        return plain_or_frozen(list)
+    }
+    .Some([str_value(node)?])
 }
 
-/// `(send $str :freeze)`.
-priv fn frozen_str_value(node: prism.Node) -> Option<str> {
-    let .Some(call) = node.as_call_node() else { return .None }
-    if !name_is(call.name(), "freeze") || call.arguments().is_some() || call.block().is_some() || call.is_safe_navigation() { return .None }
-    let .Some(receiver) = call.receiver() else { return .None }
-    str_value(receiver)
-}
-
-/// Every node's string, plain or frozen; `None` unless all have one.
-priv fn all_of(nodes: prism.NodeList, frozen: bool) -> Option<Vec<str>> {
-    if nodes.len() == 0 { return .None }
-    let out: Vec<str> = []
-    for i in 0..nodes.len() {
-        let node = nodes.at(i)
-        let .Some(s) = (if frozen { frozen_str_value(node) } else { str_value(node) }) else { return .None }
-        out.push(s)
-    }
-    .Some(out)
+/// The arguments of `Gem::Requirement.new(...)`.
+priv fn requirement_args(call: prism.CallNode) -> Option<prism.NodeList> {
+    if !is_call(call, "new") || !is_gem_requirement(call.receiver()?) { return .None }
+    .Some(call.arguments()?.arguments())
 }
 
 /// `(const (const _ :Gem) :Requirement)`.
 priv fn is_gem_requirement(node: prism.Node) -> bool {
     let .Some(path) = node.as_constant_path_node() else { return false }
-    if !path_name_is(path, "Requirement") { return false }
+    if !(path.name() is .Some(name) && name_is(name, "Requirement")) { return false }
     let .Some(parent) = path.parent() else { return false }
     if parent.as_constant_read_node() is .Some(read) { return name_is(read.name(), "Gem") }
-    if parent.as_constant_path_node() is .Some(p) { return path_name_is(p, "Gem") }
-    false
+    parent.as_constant_path_node() is .Some(outer) && outer.name() is .Some(name) && name_is(name, "Gem")
 }
 
-priv fn path_name_is(path: prism.ConstantPathNode, text: str) -> bool {
-    match path.name() {
-        .Some(n) => name_is(n, text)
-        .None => false
-    }
+/// Every node's string, all plain or all frozen.
+priv fn plain_or_frozen(nodes: prism.NodeList) -> Option<Vec<str>> {
+    let plain = strings_of(nodes, false)
+    if plain.is_some() { plain } else { strings_of(nodes, true) }
 }
 
-priv fn version_from_rhs(node: prism.Node) -> Option<Vec<str>> {
-    if node.as_array_node() is .Some(array) {
-        if array.elements().len() == 0 { return .Some([]) }
-        if all_of(array.elements(), false) is .Some(v) { return .Some(v) }
-    }
-    if node.as_call_node() is .Some(call) {
-        if requirement_args(call) is .Some(list) {
-            if all_of(list, false) is .Some(v) { return .Some(v) }
-            if all_of(list, true) is .Some(v) { return .Some(v) }
-            if list.len() == 1 && list.at(0).as_array_node() is .Some(array) {
-                if all_of(array.elements(), false) is .Some(v) { return .Some(v) }
-                if all_of(array.elements(), true) is .Some(v) { return .Some(v) }
-            }
-        }
-    }
-    match str_value(node) {
-        .Some(s) => .Some([s])
-        .None => .None
-    }
+/// Every node's string, plain or frozen; `None` unless all have one.
+priv fn strings_of(nodes: prism.NodeList, frozen: bool) -> Option<Vec<str>> {
+    if nodes.len() == 0 { return .None }
+    let out: Vec<str> = []
+    for i in 0..nodes.len() { out.push(if frozen { frozen_str_value(nodes.at(i))? } else { str_value(nodes.at(i))? }) }
+    .Some(out)
 }
 
-/// The arguments of `Gem::Requirement.new(...)`.
-priv fn requirement_args(call: prism.CallNode) -> Option<prism.NodeList> {
-    if !name_is(call.name(), "new") || call.is_safe_navigation() || call.block().is_some() { return .None }
-    let .Some(receiver) = call.receiver() else { return .None }
-    if !is_gem_requirement(receiver) { return .None }
-    match call.arguments() {
-        .Some(args) => .Some(args.arguments())
-        .None => .None
-    }
+priv fn str_value(node: prism.Node) -> Option<str> { .Some(std.text.from_utf8_lossy(node.as_string_node()?.unescaped())) }
+
+/// `(send $str :freeze)`.
+priv fn frozen_str_value(node: prism.Node) -> Option<str> {
+    let call = node.as_call_node()?
+    if !is_call(call, "freeze") || call.arguments().is_some() { return .None }
+    str_value(call.receiver()?)
 }

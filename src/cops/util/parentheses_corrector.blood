@@ -1,0 +1,140 @@
+/// `ParenthesesCorrector`: removes a pair of parentheses with the space inside.
+namespace rn.cops.util.parentheses_corrector
+
+/// A file as Parser's buffer holds it (UTF-8, line breaks as `\n`).
+pub struct Buffer {
+    source: view rn.source.SourceFile
+    /// What differs from the file, with the file's offset of every byte.
+    converted: Option<(Vec<u8>, Vec<u32>)>
+}
+
+pub fn Buffer.of(source: rn.source.SourceFile) -> Buffer from { source } { Buffer { source, converted: source.buffer_source() } }
+
+pub fn Buffer.text(buffer: Buffer) -> [u8] {
+    match buffer.converted {
+        .Some((text, _)) => text
+        .None => buffer.source.raw
+    }
+}
+
+/// The buffer's offset for one of the file.
+pub fn Buffer.from_raw(buffer: Buffer, raw: u64) -> u64 {
+    match buffer.converted {
+        .Some((_, offsets)) => std.slice.partition_point(offsets, { offset => offset.to_u64() < raw })
+        .None => raw
+    }
+}
+
+/// The file's offset for one of the buffer.
+pub fn Buffer.to_raw(buffer: Buffer, at: u64) -> u64 {
+    match buffer.converted {
+        .Some((_, offsets)) => offsets[std.num.min(at, offsets.len() - 1)].to_u64()
+        .None => at
+    }
+}
+
+/// What the corrector reads of a `begin` node, as offsets into the buffer.
+@derive(Copy)
+pub struct Parentheses {
+    pub open: (u64, u64)
+    pub close: (u64, u64)
+    /// The last child.
+    pub last: (u64, u64)
+    /// Whether the last child is a heredoc.
+    pub is_last_heredoc: bool
+    /// `heredoc_body_before_close_paren?`
+    pub heredoc_before_close: bool
+    /// `ternary_condition? && next_char_is_question_mark?`
+    pub before_question: bool
+}
+
+/// `ParenthesesCorrector.correct`. `to_target` maps the buffer's offsets to those
+/// of the corrector.
+pub fn correct(mut corrector: rn.corrector.Corrector, parentheses: Parentheses, text: [u8], to_target: (u64) -> u64) -> Result<(), rn.corrector.CorrectorError> {
+    let (open, close, last) = (parentheses.open, parentheses.close, parentheses.last)
+    let inside = open.1
+    while inside < text.len() && rn.cops.util.is_space(text[inside]) { inside += 1 }
+    corrector.remove(to_target(open.0), to_target(inside))?
+
+    // `remove_close_paren`
+    let after = text_after(text, close.1)
+    if parentheses.heredoc_before_close && (after.starts_with(b".") || after.starts_with(b"&.")) {
+        corrector.replace(to_target(space_before(text, close.0, true)), to_target(close.1), "\n")?
+    } else {
+        let is_comment_above = !after.is_empty() && !after.starts_with(b"#") && ends_in_comment(text, last.1, close.0)
+        corrector.remove(to_target(space_before(text, close.0, !is_comment_above)), to_target(close.1))?
+    }
+
+    // `handle_orphaned_comma`
+    let line = line_around(text, close.0)
+    if starts_with_orphan(line) {
+        let end = close.1
+        if parentheses.is_last_heredoc { end += comma_size(line) }
+        corrector.remove(to_target(all_space_before(text, close.0)), to_target(end))?
+        if parentheses.is_last_heredoc { corrector.insert_after(to_target(last.0), to_target(last.1), ",")? }
+    }
+    if parentheses.before_question { corrector.insert_after(to_target(close.0), to_target(close.1), " ")? }
+    .Ok(())
+}
+
+/// `text_after_close_paren`: the rest of the line, `lstrip`ped.
+pub fn text_after(text: [u8], from: u64) -> [u8] {
+    let end = std.bytes.find_byte(text, from, text.len(), '\n')
+    let begin = from
+    while begin < end && (text[begin] == 0 || rn.cops.util.is_space(text[begin])) { begin += 1 }
+    text[begin..end]
+}
+
+/// `comment_above_close_paren?`: a `#` with a line break after it.
+priv fn ends_in_comment(text: [u8], from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let hash = std.bytes.find_byte(text, from, to, '#')
+    std.bytes.find_byte(text, hash, to, '\n') < to
+}
+
+/// `range_with_surrounding_space(side: :left)`: before spaces and tabs, then
+/// before line breaks if `newlines`.
+priv fn space_before(text: [u8], from: u64, newlines: bool) -> u64 {
+    let at = from
+    while at > 0 && (text[at - 1] == ' ' || text[at - 1] == '\t') { at -= 1 }
+    while newlines && at > 0 && text[at - 1] == '\n' { at -= 1 }
+    at
+}
+
+/// The same with `whitespace: true, continuations: true`. A line continuation
+/// only counts right before spaces and tabs.
+priv fn all_space_before(text: [u8], from: u64) -> u64 {
+    let at = space_before(text, from, false)
+    while text[..at].ends_with(b"\\\n") { at -= 2 }
+    while at > 0 && rn.cops.util.is_space(text[at - 1]) { at -= 1 }
+    at
+}
+
+priv fn line_around(text: [u8], at: u64) -> [u8] {
+    let begin = at
+    while begin > 0 && text[begin - 1] != '\n' { begin -= 1 }
+    text[begin..std.bytes.find_byte(text, at, text.len(), '\n')]
+}
+
+/// `only_closing_paren_before_comma?`: `/^\s*\)\s*,/`
+priv fn starts_with_orphan(line: [u8]) -> bool {
+    let close = after_space(line, 0)
+    if !line[close..].starts_with(b")") { return false }
+    line[after_space(line, close + 1)..].starts_with(b",")
+}
+
+/// The size of the first match of `COMMA_REGEXP` (`/(?<=\))\s*,/`).
+priv fn comma_size(line: [u8]) -> u64 {
+    for i in 1..=line.len() {
+        if line[i - 1] != ')' { continue }
+        let comma = after_space(line, i)
+        if line[comma..].starts_with(b",") { return comma + 1 - i }
+    }
+    0
+}
+
+priv fn after_space(line: [u8], from: u64) -> u64 {
+    let at = from
+    while at < line.len() && rn.cops.util.is_space(line[at]) { at += 1 }
+    at
+}

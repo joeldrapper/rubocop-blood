@@ -3,7 +3,7 @@ namespace rn.bridge.worker
 /// Writes `body` as a worker script that has said hello, to be started with
 /// `stub`.
 priv fn stub_script(dir: std.test.TempDir, body: str) -> str needs { std.sys.Fs } {
-    let path = rs.text.join(dir.path(), "stub.rb")
+    let path = "${dir.path()}/stub.rb"
     let text = "$$stdout.sync = true\nputs %({\"op\":\"hello\",\"protocol\":${rn.bridge.protocol.PROTOCOL_VERSION},\"boot_us\":5})\n${body}\n"
     let _ = try std.sys.write_text(path, text)
     path
@@ -14,24 +14,29 @@ priv fn stub(script: str, timeout_ms: i64) -> Result<Worker, WorkerError> needs 
     let launch = Launch.new()
     launch.script = .Some(script.clone())
     let never = std.sync.Atomic.new(false)
-    Worker.launch(launch, SpawnOptions { framing: .Binary, cwd: .None, timeout: .Some(std.time.Duration { ns: timeout_ms * 1_000_000 }) }, never)
+    Worker.launch(launch, SpawnOptions { timeout: .Some(std.time.Duration { ns: timeout_ms * 1_000_000 }) }, never)
 }
 
 priv fn temp_dir() -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } {
-    match move (try std.test.TempDir.new()) {
-        .Ok(d) => d
-        .Err(_) => rs.panic("no temporary directory")
-    }
+    let .Ok(dir) = move try std.test.TempDir.new() else { return rs.panic("no temporary directory") }
+    dir
 }
 
 /// The message of a start that fails.
-priv fn start_error(move got: Result<Worker, WorkerError>) -> str needs { std.sys.Process } {
-    match move got {
-        .Ok(w) => {
-            Worker.kill(move w)
+priv fn start_error(move start: Result<Worker, WorkerError>) -> str needs { std.sys.Process } {
+    match move start {
+        .Ok(worker) => {
+            worker.kill()
             ""
         }
         .Err(e) => e.message
+    }
+}
+
+priv fn started(move start: Result<Worker, WorkerError>) -> Worker {
+    match move start {
+        .Ok(worker) => worker
+        .Err(e) => rs.panic(e.message)
     }
 }
 
@@ -54,15 +59,12 @@ priv fn failure_of(body: str) -> WorkerError needs { std.sys.Env, std.sys.Fs, st
 priv fn failure_of_request(body: str, timeout_ms: i64, payload: [u8]) -> WorkerError needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let dir = temp_dir()
     let script = stub_script(dir, body)
-    let w = match move stub(script, timeout_ms) {
-        .Ok(w) => w
-        .Err(e) => rs.panic(e.message)
-    }
-    let resp = std.json.Doc.new()
-    let got = w.request("echo", rn.bridge.protocol.Header.new(), .Some(payload), mut resp)
-    Worker.kill(move w)
+    let worker = started(stub(script, timeout_ms))
+    let response = std.json.Doc.new()
+    let answered = worker.request("echo", rn.bridge.protocol.Header.new(), .Some(payload), mut response)
+    worker.kill()
     std.test.TempDir.close_quiet(move dir)
-    match move got {
+    match move answered {
         .Ok(_) => rs.panic("it answered")
         .Err(e) => e
     }
@@ -97,10 +99,10 @@ test "a_last_line_without_its_end_counts" {
 test "a_worker_that_does_not_start_says_why" {
     provide { std.sys.Host } {
         let never = std.sync.Atomic.new(false)
-        let opts = SpawnOptions { framing: .Binary, cwd: .None, timeout: .None }
+        let opts = SpawnOptions {}
         let launch = Launch.new()
         launch.ruby = "/no/such/ruby"
-        assert start_error(Worker.launch(launch, opts, never)) == "No such file or directory (os error 2)"
+        assert start_error(Worker.launch(launch, opts, never)) == "No such file or directory"
         launch.ruby = "/usr/bin/false"
         assert start_error(Worker.launch(launch, opts, never)) == "worker exited (exit status: 1)"
     }
@@ -109,7 +111,7 @@ test "a_worker_that_does_not_start_says_why" {
 test "a_worker_of_another_version_is_refused" {
     provide { std.sys.Host } {
         let dir = temp_dir()
-        let path = rs.text.join(dir.path(), "old.rb")
+        let path = "${dir.path()}/old.rb"
         let _ = try std.sys.write_text(path, "puts '{\"op\":\"hello\",\"protocol\":7}'; $$stdout.flush; sleep")
         let message = start_error(stub(path, 20_000))
         std.test.TempDir.close_quiet(move dir)
@@ -128,26 +130,22 @@ test "the_embedded_worker_is_ruby_worker_rb" {
 /// The embedded worker, extracted and started as in production.
 test "the_real_worker_echoes" {
     provide { std.sys.Host } {
-        let w = match move Worker.spawn(.Binary) {
-            .Ok(w) => w
-            .Err(e) => rs.panic(e.message)
-        }
-        let boot_us = w.boot_us
+        let never = std.sync.Atomic.new(false)
+        let worker = started(Worker.launch(Launch.new(), SpawnOptions {}, never))
+        let boot_us = worker.boot_us
         let big: Vec<u8> = Vec.filled(3 << 20, 'x')
-        let lens: Vec<Option<u64>> = []
-        let resp = std.json.Doc.new()
-        let framings: Vec<rn.bridge.protocol.SourceFraming> = [.Binary, .JsonString]
-        for framing in framings {
-            w.framing = framing
-            if w.request_ok("echo", rn.bridge.protocol.Header.new(), .Some(big), mut resp).is_ok() { lens.push(rn.bridge.protocol.u64_of(resp.root(), "len")) }
+        let response = std.json.Doc.new()
+        let echoed: Option<u64> = .None
+        if worker.request_ok("echo", rn.bridge.protocol.Header.new(), .Some(big), mut response).is_ok() {
+            echoed = rn.bridge.protocol.u64_of(response.root(), "len")
         }
-        let refused = match w.request_ok("nonsense", rn.bridge.protocol.Header.new(), .None, mut resp) {
+        let refused = match worker.request_ok("nonsense", rn.bridge.protocol.Header.new(), .None, mut response) {
             .Ok(_) => ""
             .Err(e) => e.message
         }
-        Worker.shutdown(move w)
+        worker.shutdown()
         assert boot_us > 0
-        assert lens == [.Some(3 << 20), .Some(3 << 20)]
+        assert echoed == .Some(3 << 20)
         assert refused.starts_with("nonsense failed: {")
     }
 }

@@ -2,671 +2,257 @@ namespace rn.cops.layout_empty_line_between_defs
 
 pub const COP_NAME: str = "Layout/EmptyLineBetweenDefs"
 
-/// This cop's entry ([`Cop`]).
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutEmptyLineBetweenDefs), notes: "Verified 0 diffs: spec corpus, 5 src + 5 default repos, src repos under stress configs (each of the Method/Class/ModuleDefs flags off, AllowAdjacentOneLineDefs both ways, NumberOfEmptyLines 0/2/[1]/[0,1]/[1,2]/[2,1], a 60-name DefLikeMacros) and under Ruby 3.4 + parser_prism; adversarial files (CRLF, binary encoding, heredocs, no final newline, __END__, directives, numbered/it blocks, lambdas, super blocks, class constructors, multiline-call one-line blocks) at Ruby 2.7/3.3/3.4; -a/-A identical on all of those plus 2 repos. Fixed: a block's single_line? is its braces/do-end on one line. Non-integer NumberOfEmptyLines and non-string DefLikeMacros go to the bridge." }
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutEmptyLineBetweenDefs), notes: "Verified 0 diffs: spec corpus, 5 src + 5 default repos, src repos under stress configs (each of the Method/Class/ModuleDefs flags off, AllowAdjacentOneLineDefs both ways, NumberOfEmptyLines 0/2/[1]/[0,1]/[1,2]/[2,1], a 60-name DefLikeMacros) and under Ruby 3.4 + parser_prism; adversarial files (CRLF, binary encoding, heredocs, no final newline, __END__, directives, numbered/it blocks, lambdas, super blocks, class constructors, multiline-call one-line blocks) at Ruby 2.7/3.3/3.4; -a/-A identical on all of those plus 2 repos. Fixed: a block's single_line? is its braces/do-end on one line. Non-integer NumberOfEmptyLines and non-string DefLikeMacros go to the bridge." }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct EmptyLineBetweenDefs {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let (fewest, most) = match options.get("NumberOfEmptyLines") {
+        .Some(.Int(number)) => (number, number)
+        .Some(.Array(range)) if !range.is_empty() => match (range[0], range[range.len() - 1]) {
+            (.Int(first), .Int(last)) => (first, last)
+            _ => return .Err("unsupported NumberOfEmptyLines array")
+        }
+        .Some(.Array(_)) => return .Err("unsupported NumberOfEmptyLines array")
+        .Some(other) => return .Err("unsupported NumberOfEmptyLines ${other.to_s()}")
+        .None => return .Err("unsupported NumberOfEmptyLines nil")
+    }
+    .Ok(.LayoutEmptyLineBetweenDefs(Box.new(Configured {
+        method_defs: is_on(options, "EmptyLineBetweenMethodDefs"),
+        class_defs: is_on(options, "EmptyLineBetweenClassDefs"),
+        module_defs: is_on(options, "EmptyLineBetweenModuleDefs"),
+        allow_adjacent_one_liners: is_on(options, "AllowAdjacentOneLineDefs"),
+        macros: macro_names(options)?,
+        fewest,
+        most,
+    })))
 }
 
-/// The cop with its configuration read.
-pub struct Settings {
+priv fn is_on(options: rn.config.config.CopConfig, key: str) -> bool { options.get(key) is .Some(value) && value.truthy() }
+
+priv fn macro_names(options: rn.config.config.CopConfig) -> Result<Vec<Vec<u8>>, str> {
+    let names: Vec<Vec<u8>> = []
+    match options.get("DefLikeMacros") {
+        .None => {}
+        .Some(.Array(entries)) => {
+            for entry in entries {
+                match entry {
+                    .Str(name) | .Sym(name) => names.push(std.bytes.of_str(name))
+                    _ => return .Err("unsupported DefLikeMacros entry ${entry.to_s()}")
+                }
+            }
+        }
+        .Some(other) => return .Err("unsupported DefLikeMacros ${other.to_s()}")
+    }
+    .Ok(move names)
+}
+
+pub struct Configured {
     method_defs: bool
     class_defs: bool
     module_defs: bool
-    allow_adjacent_one_line: bool
-    /// `DefLikeMacros`, as method names.
+    allow_adjacent_one_liners: bool
+    /// `DefLikeMacros`.
     macros: Vec<Vec<u8>>
-    /// `Array(NumberOfEmptyLines).first` / `.last`.
-    min: i64
-    max: i64
+    /// The first and the last of `Array(NumberOfEmptyLines)`.
+    fewest: i64
+    most: i64
 }
 
-pub fn EmptyLineBetweenDefs.name(self_: EmptyLineBetweenDefs) -> str from {} { COP_NAME }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    let definitions = nodes.ids_of(.DefNode).len() + nodes.ids_of(.ClassNode).len() + nodes.ids_of(.ModuleNode).len()
+    if definitions < 2 && cop.macros.is_empty() { return [] }
 
-pub fn EmptyLineBetweenDefs.native_autocorrect(self_: EmptyLineBetweenDefs) -> bool { true }
-
-pub fn EmptyLineBetweenDefs.configure(self_: EmptyLineBetweenDefs, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `cop_config.fetch('DefLikeMacros', []).map(&:to_sym)`.
-    let macros = match cop_config.get("DefLikeMacros") {
-        .None => []
-        .Some(rn.config.value.Value.Array(a)) => (match ({
-            let o2_: Vec<Vec<u8>> = []
-            let bad3_: Option<str> = .None
-            for v in a {
-                let x1_ = match v {
-                    rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s) => Result<Vec<u8>, str>.Ok(std.bytes.of_str(s))
-                    other => Result<Vec<u8>, str>.Err("unsupported DefLikeMacros entry ${other.to_s()}")
-                }
-                match x1_ {
-                    .Ok(y_) => { o2_.push(y_) }
-                    .Err(e_) => {
-                        bad3_ = .Some(e_)
-                        break
-                    }
-                }
-            }
-            match bad3_ {
-                .Some(e_) => Result<Vec<Vec<u8>>, str>.Err(e_)
-                .None => Result<Vec<Vec<u8>>, str>.Ok(o2_)
-            }
-        }) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
-        .Some(other) => return .Err("unsupported DefLikeMacros ${other.to_s()}")
-    }
-    let (min, max) = match cop_config.get("NumberOfEmptyLines") {
-        .Some(rn.config.value.Value.Int(i)) => (i, i)
-        .Some(rn.config.value.Value.Array(a)) => match (rs.seq.first_view(a), rs.seq.last_view(a)) {
-            (.Some(rn.config.value.Value.Int(first)), .Some(rn.config.value.Value.Int(last))) => (first, last)
-            _ => return .Err("unsupported NumberOfEmptyLines array")
-        }
-        other => {
-            return .Err("unsupported NumberOfEmptyLines ${(match other { .Some(v) => v.to_s(), .None => "nil" })}")
+    let heredocs = heredoc_ends(nodes)
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.StatementsNode) {
+        let .Some(statements) = nodes.node(id).as_statements_node() else { continue }
+        if statements.body().len() < 2 || is_in_kwbegin(nodes, id) { continue }
+        if cop.check_begin(statements.body(), heredocs, file, mut offenses) is .Err(message) {
+            let (line, column) = file.source.line_index().line_col(begin_start(nodes, id))
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message })
         }
     }
-    .Ok(rn.cops.ConfiguredCop.LayoutEmptyLineBetweenDefsSettings(Box.new(Settings { method_defs: configure_truthy(cop_config, "EmptyLineBetweenMethodDefs"), class_defs: configure_truthy(cop_config, "EmptyLineBetweenClassDefs"), module_defs: configure_truthy(cop_config, "EmptyLineBetweenModuleDefs"), allow_adjacent_one_line: configure_truthy(cop_config, "AllowAdjacentOneLineDefs"), macros, min, max })))
+    move offenses
 }
 
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
-    let idx = file.source.line_index()
-    let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
-    let (offenses, errors) = if self_.macros.is_empty() {
-        check_indexed(file.source.raw, idx, file.nodes(), self_, move eq, .Some(file))
+/// `heredoc_end.end_pos` of every heredoc, by node.
+priv fn heredoc_ends(nodes: rn.cops.nodes.NodeIndex) -> Vec<(u32, u64)> {
+    let ends: Vec<(u32, u64)> = []
+    for kind in rn.cops.util.heredoc.KINDS {
+        for id in nodes.ids_of(kind) {
+            if rn.cops.util.heredoc.heredoc(nodes.node(id)) is .Some(heredoc) { ends.push((id, heredoc.end())) }
+        }
+    }
+    move ends
+}
+
+/// Whether the statements are those of `begin ... end`, which Parser has in a
+/// `kwbegin` and no `begin`.
+priv fn is_in_kwbegin(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    parent.as_begin_node() is .Some(begin) && begin.rescue_clause().is_none() && begin.ensure_clause().is_none()
+}
+
+/// Where Parser's `begin` for the statements starts: at a `(` or `#{`, if any.
+priv fn begin_start(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u64 {
+    if nodes.parent_node(id) is .Some(parent) && (parent.kind() is .ParenthesesNode | .EmbeddedStatementsNode) { return parent.location().start() }
+    nodes.node(id).location().start()
+}
+
+/// `on_begin`. The error is that of the exception upstream raises, which skips
+/// the statements left.
+priv fn Configured.check_begin(cop: Configured, statements: prism.NodeList, heredocs: [(u32, u64)], file: rn.cops.FileContext, mut offenses: Vec<rn.offense.Offense>) -> Result<(), str> needs { std.sys.Env } {
+    let previous: Option<prism.Node> = .None
+    for i in 0..statements.len() {
+        let node = statements.at(i)
+        let candidate: Option<prism.Node> = .None
+        if cop.def_location(node, file) is .Some(range) {
+            if previous is .Some(before) && cop.check_defs(before, node, range, heredocs, file)? is .Some(offense) { offenses.push(move offense) }
+            candidate = .Some(node)
+        }
+        previous = candidate
+    }
+    .Ok(())
+}
+
+/// `def_location`, for a node that is a `candidate?`.
+priv fn Configured.def_location(cop: Configured, node: prism.Node, file: rn.cops.FileContext) -> Option<(u64, u64)> needs { std.sys.Env } {
+    match node.kind() {
+        .DefNode if cop.method_defs => {
+            let method = node.as_def_node()?
+            .Some((method.def_keyword_loc().start(), method.name_loc().end()))
+        }
+        .ClassNode if cop.class_defs => {
+            let class = node.as_class_node()?
+            .Some((class.class_keyword_loc().start(), class.constant_path().location().end()))
+        }
+        .ModuleNode if cop.module_defs => {
+            let module = node.as_module_node()?
+            .Some((module.module_keyword_loc().start(), module.constant_path().location().end()))
+        }
+        .CallNode | .LambdaNode | .SuperNode | .ForwardingSuperNode if !cop.macros.is_empty() => {
+            let name = macro_name(node)?
+            if !cop.macros.any({ macro => macro == name }) || !rn.cops.mixins.macro_scope.in_macro_scope(file, node.index()) { return .None }
+            .Some((node.location().start(), node.location().end()))
+        }
+        _ => .None
+    }
+}
+
+/// The method of a `macro_candidate?`: a `send` without a receiver, or a block.
+priv fn macro_name(node: prism.Node) -> Option<[u8]> {
+    if node.as_call_node() is .Some(call) { return if call.receiver().is_none() { .Some(call.name().as_slice()) } else { .None } }
+    if node.kind() == .LambdaNode { return .Some(b"lambda") }
+    if rn.cops.util.blocks.block_of(node).is_some() { .Some(b"super") } else { .None }
+}
+
+/// `check_defs`, for the definition at `range` and the one before it.
+priv fn Configured.check_defs(cop: Configured, previous: prism.Node, node: prism.Node, range: (u64, u64), heredocs: [(u32, u64)], file: rn.cops.FileContext) -> Result<Option<rn.offense.Offense>, str> {
+    let lines = file.source.line_index()
+    let previous_end = end_of(previous, heredocs)
+    let gap = Gap.between(file, lines.line_of(previous_end) + 1, lines.line_of(node.location().start()))
+    if (cop.fewest <= gap.blank && gap.blank <= cop.most) || gap.is_split { return .Ok(.None) }
+    if cop.allow_adjacent_one_liners && is_single_line(previous, lines) && is_single_line(node, lines) { return .Ok(.None) }
+
+    let expected = if cop.fewest != cop.most {
+        "${cop.fewest}..${cop.most} empty lines"
+    } else if cop.most == 1 {
+        "1 empty line"
     } else {
-        check(file.source.raw, idx, file.parse.node(), self_, move eq, .Some(file))
+        "${cop.most} empty lines"
     }
-    for begin in errors {
-        let (line, column) = idx.line_col(begin)
-        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `>' for nil" })
-    }
-    offenses
+    let message = "Expected ${expected} between ${node_type(node)} definitions; found ${gap.blank}."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, range.0, range.1)
+    // Upstream runs the corrector, which can raise, on enabled lines only.
+    if !file.enabled_lines(COP_NAME, range.0, range.1) { return .Ok(.Some((move offense).corrected_by([]))) }
+    .Ok(.Some(cop.correct(move offense, previous_end, node.location().start(), gap.blank, file.source.raw)?))
 }
 
-/// Runs the cop over one parsed file: the offenses, and the start of each
-/// `begin` node whose `on_begin` raised upstream.
-pub fn check(src: [u8], idx: rn.source.LineIndex, root: prism.Node, cfg: Settings, move eq: rn.cops.util.parser_eq.ParserEq, enabled: Option<rn.cops.FileContext>) -> (Vec<rn.offense.Offense>, Vec<u64>) needs { std.sys.Env } {
-    let (v, v_cx) = (Checker { eq, has_heredoc: rs.bytes.contains(src, b"<<"), scope_: true, stack: Vec.new(), offenses: Vec.new(), seen: Set.new(), opener: Option<u64>.None, errors: Vec.new() }, CheckerCx { src, idx, cfg, enabled })
-    v.visit(v_cx, root)
-    (v.offenses, v.errors)
-}
-
-/// [`check`] without `DefLikeMacros`, from the shared walk: macro scope
-/// then never matters (only a macro needs it), so each Parser `begin` is
-/// checked as [`check`] reaches it, in preorder: every `StatementsNode` of
-/// two or more statements except those of a `begin` without
-/// `rescue`/`ensure` (`Checker.visit_children`), whose error position is
-/// that of the `( ... )` or `#{ ... }` holding the statements, if any.
-pub fn check_indexed(src: [u8], idx: rn.source.LineIndex, nodes: rn.cops.nodes.NodeIndex, cfg: Settings, move eq: rn.cops.util.parser_eq.ParserEq, enabled: Option<rn.cops.FileContext>) -> (Vec<rn.offense.Offense>, Vec<u64>) {
-    let (v, v_cx) = (Checker { eq, has_heredoc: rs.bytes.contains(src, b"<<"), scope_: true, stack: Vec.new(), offenses: Vec.new(), seen: Set.new(), opener: Option<u64>.None, errors: Vec.new() }, CheckerCx { src, idx, cfg, enabled })
-    // No pair of candidates without two `def`/`class`/`module` nodes.
-    if nodes.ids_of(prism.Kind.DefNode).len() + nodes.ids_of(prism.Kind.ClassNode).len() + nodes.ids_of(prism.Kind.ModuleNode).len() < 2 { return (v.offenses, v.errors) }
-    for (id, node) in nodes.of(prism.Kind.StatementsNode) {
-        let st = rs.opt.unwrap(node.as_statements_node())
-        let body = st.body()
-        if body.len() < 2 { continue }
-        let parent = nodes.parent(id)
-        let opener = match (match parent { .Some(p) => Option.Some((p, nodes.kind(p))), .None => Option<(u32, prism.Kind)>.None }) {
-            .Some((p, prism.Kind.BeginNode)) => {
-                let b = rs.opt.unwrap(nodes.node(p).as_begin_node())
-                if b.rescue_clause().is_none() && b.ensure_clause().is_none() { continue }
-                Option<u64>.None
-            }
-            .Some((p, prism.Kind.ParenthesesNode | prism.Kind.EmbeddedStatementsNode)) => { Option.Some(nodes.node(p).location().start()) }
-            _ => Option<u64>.None
-        }
-        let begin = (opener ?? st.location().start())
-        // Macro scope only matters for a macro: any value does.
-        v.check_begin(v_cx, body, false, begin)
+/// `end_loc(node).end_pos`: past the last heredoc that ends below the node.
+priv fn end_of(node: prism.Node, heredocs: [(u32, u64)]) -> u64 {
+    let end = node.location().end()
+    for (id, heredoc_end) in heredocs {
+        if id > node.index() && id < node.end() { end = std.num.max(end, heredoc_end) }
     }
-    (v.offenses, v.errors)
-}
-
-/// What a candidate is, for the message and the offense range.
-@derive(Copy, Eq)
-pub enum Kind {
-    Method
-    Class
-    Module
-    Send
-    Block
+    end
 }
 
 /// `node_type`.
-pub fn Kind.name(move self_: Kind) -> str from {} {
-    match self_ {
-        Kind.Method => "method"
-        Kind.Class => "class"
-        Kind.Module => "module"
-        Kind.Send => "send"
-        Kind.Block => "block"
-    }
-}
-
-@derive(Copy)
-pub struct Candidate {
-    kind: Kind
-    /// The node's range (`source_range`).
-    start: u64
-    end: u64
-    /// `def_location`.
-    loc: (u64, u64)
-    /// `single_line?`: for a block (`BlockNode#single_line?`) its opening
-    /// and closing (`{`/`}`, `do`/`end`) are on one line, whatever the
-    /// call's arguments span; for anything else its range is on one line.
-    single: bool
-}
-
-/// The opening and closing of a block candidate's block (`loc.begin`,
-/// `loc.end`).
-pub fn block_delims(node: prism.Node) -> Option<(u64, u64)> {
-    if node.as_lambda_node() is .Some(l) { return block_delims_pair(l.opening_loc(), l.closing_loc()) }
-    let block = if node.as_call_node() is .Some(c) { c.block() } else if node.as_super_node() is .Some(s) { s.block() } else {
-        return (match (match node.as_forwarding_super_node() { .Some(t12_) => t12_, .None => return .None }).block() { .Some(b) => block_delims_pair(b.opening_loc(), b.closing_loc()), .None => Option<(u64, u64)>.None })
-    }
-    let b = (match (match block { .Some(t14_) => t14_, .None => return .None }).as_block_node() { .Some(t13_) => t13_, .None => return .None })
-    block_delims_pair(b.opening_loc(), b.closing_loc())
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    src: [u8]
-    idx: view rn.source.LineIndex
-    cfg: view Settings
-    /// `enabled_lines?` for an offense range.
-    enabled: Option<rn.cops.FileContext>
-}
-
-pub struct Checker {
-    /// Parser node equality, for conditions ([`util.ParserEq.condition_is_branch`]).
-    eq: rn.cops.util.parser_eq.ParserEq
-    /// The file has `<<` somewhere, so a node may hold a heredoc.
-    has_heredoc: bool
-    /// `in_macro_scope?` for a Parser node at the position being visited.
-    scope_: bool
-    stack: Vec<bool>
-    offenses: Vec<rn.offense.Offense>
-    seen: Set<(u64, u64)>
-    /// Where the `begin` of the next statements starts when it has a
-    /// `loc.begin` (`(`, `#{`); otherwise it starts at its first child.
-    opener: Option<u64>
-    /// Start of each `begin` whose `on_begin` raised.
-    errors: Vec<u64>
-}
-
-pub fn range(n: prism.Node) -> (u64, u64) {
-    let l = n.location()
-    (l.start(), l.end())
-}
-
-/// `(send #global_const?({:Class :Module :Struct}) :new ...)` or
-/// `(send #global_const?(:Data) :define ...)`: the call part of
-/// `class_constructor?`.
-pub fn class_constructor_call(call: prism.CallNode) -> bool {
-    if call.is_safe_navigation() { return false }
-    let .Some(recv) = call.receiver() else { return false }
-    let cname: [u8] = if recv.as_constant_read_node() is .Some(c) { c.name().as_slice() } else if recv.as_constant_path_node() is .Some(c) {
-        if c.parent().is_some() { return false }
-        match c.name() {
-            .Some(n) => n.as_slice()
-            .None => return false
-        }
-    } else { return false }
-    match call.name().as_slice() {
-        k15_ if k15_ == b"new" => match cname {
-            k16_ if (k16_ == b"Class" || k16_ == b"Module" || k16_ == b"Struct") => true
-            _ => false
-        }
-        k17_ if k17_ == b"define" => cname == b"Data"
-        _ => false
-    }
-}
-
-/// Every byte Ruby's `lstrip` removes.
-pub fn is_strip_space(b: u8) -> bool {
-    match b {
-        0 | '\t' | '\n' | 0x0b | 0x0c | '\r' | ' ' => true
-        _ => false
-    }
-}
-
-/// What [HeredocEnd] reads but never changes.
-@derive(Copy)
-pub struct HeredocEndCx {
-    src: [u8]
-}
-
-/// The largest heredoc `heredoc_end.end_pos` below a node.
-pub struct HeredocEnd {
-    max: Option<u64>
-}
-
-pub fn HeredocEnd.add(mut self_: HeredocEnd, self__cx: HeredocEndCx, opening: Option<prism.Location>, closing: Option<prism.Location>) {
-    let (.Some(o), .Some(c)) = (opening, closing) else { return }
-    if !o.as_slice().starts_with(b"<<") { return }
-    let e = c.end()
-    if e > c.start() && self__cx.src[e - 1] == '\n' {
-        e -= 1
-        if e > c.start() && self__cx.src[e - 1] == '\r' { e -= 1 }
-    }
-    self_.max = Option.Some((match self_.max { .Some(m) => std.num.max(m, e), .None => e }))
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn HeredocEnd.visit(mut self_: HeredocEnd, self__cx: HeredocEndCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn HeredocEnd.visit_direct(mut self_: HeredocEnd, self__cx: HeredocEndCx, node: prism.Node) {
+priv fn node_type(node: prism.Node) -> str {
     match node.kind() {
-        .StringNode => self_.visit_string_node(self__cx, rs.opt.unwrap(node.as_string_node()))
-        .XStringNode => self_.visit_x_string_node(self__cx, rs.opt.unwrap(node.as_x_string_node()))
-        .InterpolatedStringNode => self_.visit_interpolated_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_string_node()))
-        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_x_string_node()))
-        _ => self_.visit_below(self__cx, node)
+        .DefNode => "method"
+        .ClassNode => "class"
+        .ModuleNode => "module"
+        .CallNode if rn.cops.util.blocks.block_of(node).is_none() => "send"
+        _ => "block"
     }
 }
 
-pub fn HeredocEnd.visit_below(mut self_: HeredocEnd, self__cx: HeredocEndCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
+/// `single_line?`: for a block, whether its braces or `do` and `end` are on one
+/// line, whatever the arguments span.
+priv fn is_single_line(node: prism.Node, lines: rn.source.LineIndex) -> bool {
+    if rn.cops.util.blocks.delimiters_of(node) is .Some((opening, closing)) { return lines.line_of(opening.start()) == lines.line_of(closing.start()) }
+    lines.line_of(node.location().start()) == lines.line_of(node.location().end())
 }
 
-pub fn HeredocEnd.visit_string_node(mut self_: HeredocEnd, self__cx: HeredocEndCx, node: prism.StringNode) { self_.add(self__cx, node.opening_loc(), node.closing_loc()) }
-
-pub fn HeredocEnd.visit_x_string_node(mut self_: HeredocEnd, self__cx: HeredocEndCx, node: prism.XStringNode) {
-    self_.add(self__cx, Option.Some(node.opening_loc()), Option.Some(node.closing_loc()))
+/// `lines_between_defs`.
+@derive(Copy)
+struct Gap {
+    blank: i64
+    /// `multiple_blank_lines_groups?`: whether a blank line comes after one that
+    /// is not.
+    is_split: bool
 }
 
-pub fn HeredocEnd.visit_interpolated_string_node(mut self_: HeredocEnd, self__cx: HeredocEndCx, node: prism.InterpolatedStringNode) {
-    self_.add(self__cx, node.opening_loc(), node.closing_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn HeredocEnd.visit_interpolated_x_string_node(mut self_: HeredocEnd, self__cx: HeredocEndCx, node: prism.InterpolatedXStringNode) {
-    self_.add(self__cx, Option.Some(node.opening_loc()), Option.Some(node.closing_loc()))
-    self_.visit_below(self__cx, node.as_node())
-}
-
-/// `candidate?`, for a child of a `begin` whose children have macro
-/// scope `scope`.
-pub fn CheckerCx.candidate(self__cx: CheckerCx, node: prism.Node, scope_: bool) -> Option<Candidate> {
-    let (start, end) = range(node)
-    let (kind, loc) = (match self__cx.classify(node, scope_, start, end) { .Some(t18_) => t18_, .None => return .None })
-    let (first, last) = match kind {
-        Kind.Block => (block_delims(node) ?? (start, end))
-        _ => (start, end)
-    }
-    let single = self__cx.idx.line_of(first) == self__cx.idx.line_of(last)
-    .Some(Candidate { kind, start, end, loc, single })
-}
-
-pub fn CheckerCx.classify(self__cx: CheckerCx, node: prism.Node, scope_: bool, start: u64, end: u64) -> Option<(Kind, (u64, u64))> {
-    if node.as_def_node() is .Some(d) {
-        if !self__cx.cfg.method_defs { return .None }
-        let kw = d.def_keyword_loc()
-        return .Some((Kind.Method, (kw.start(), d.name_loc().end())))
-    }
-    if node.as_class_node() is .Some(c) {
-        if !self__cx.cfg.class_defs { return .None }
-        let kw = c.class_keyword_loc()
-        return .Some((Kind.Class, (kw.start(), c.constant_path().location().end())))
-    }
-    if node.as_module_node() is .Some(m) {
-        if !self__cx.cfg.module_defs { return .None }
-        let kw = m.module_keyword_loc()
-        return .Some((Kind.Module, (kw.start(), m.constant_path().location().end())))
-    }
-    // `macro_candidate?`: the dispatch must be receiverless and in macro
-    // scope (its parent is the `begin`, or the block whose parent is).
-    let (kind, name): (Kind, [u8]) = if node.as_call_node() is .Some(call) {
-        if call.receiver().is_some() { return .None }
-        let block = (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-        (if block { Kind.Block } else { Kind.Send }, call.name().as_slice())
-    } else if node.as_lambda_node().is_some() { (Kind.Block, b"lambda") } else if node.as_super_node() is .Some(s) {
-        if !(match s.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
-        (Kind.Block, b"super")
-    } else {
-        // `zsuper` with a block; anything else is no candidate.
-        (match (match node.as_forwarding_super_node() { .Some(t20_) => t20_, .None => return .None }).block() { .Some(t19_) => t19_, .None => return .None })
-        (Kind.Block, b"super")
-    }
-    if !scope_ || !self__cx.cfg.macros.any({ m => m == name }) { return .None }
-    .Some((kind, (start, end)))
-}
-
-/// `on_begin` for a Parser `begin` with these children.
-pub fn Checker.check_begin(mut self_: Checker, self__cx: CheckerCx, body: prism.NodeList, scope_: bool, begin: u64) {
-    let prev: Option<(prism.Node, Candidate)> = .None
-    for n in body.iter() {
-        let cur = self__cx.candidate(n, scope_)
-        if prev is .Some(p) && cur is .Some(c) {
-            let end_pos = self__cx.end_loc(self_.has_heredoc, p.0, p.1.end)
-            if !self_.check_defs(self__cx, end_pos, p.1.single, c) {
-                // Upstream raised: the rest of this `on_begin` is skipped.
-                self_.errors.push(begin)
-                return
-            }
-        }
-        prev = match cur { .Some(c) => .Some((n, c)), .None => .None }
-    }
-}
-
-/// `end_loc(node).end_pos`.
-pub fn CheckerCx.end_loc(self__cx: CheckerCx, has_heredoc: bool, node: prism.Node, end: u64) -> u64 {
-    if !has_heredoc { return end }
-    let (h, h_cx) = (HeredocEnd { max: Option<u64>.None }, HeredocEndCx { src: self__cx.src })
-    // `each_descendant`: the node itself is never a string.
-    h.visit(h_cx, node)
-    match h.max {
-        .Some(m) if m > end => m
-        _ => end
-    }
-}
-
-/// The bytes of the 0-based line `i` without its line break.
-pub fn Checker.line(self_: Checker, self__cx: CheckerCx, i: u64) -> [u8] {
-    let start = self__cx.idx.line_start(i)
-    let end = if i + 1 < self__cx.idx.line_count() { self__cx.idx.line_start(i + 1) - 1 } else { self__cx.src.len() }
-    self__cx.src[start..end]
-}
-
-/// `check_defs` for a definition ending at `end_pos` and the one after it;
-/// false when upstream raises.
-pub fn Checker.check_defs(mut self_: Checker, self__cx: CheckerCx, end_pos: u64, prev_single: bool, node: Candidate) -> bool {
-    // `lines_between_defs`: 0-based `def_end(prev)` .. `def_start(node) - 2`.
-    let first = self__cx.idx.line_of(end_pos) + 1
-    let last = self__cx.idx.line_of(node.start).to_i64() - 1
-    let blanks: Vec<bool> = if last < 0 { [] } else {
-        ({
-            let o24_: Vec<bool> = []
-            for i in first..=last.to_u64() {
-                let x23_ = ({
-                    let o26_ = true
-                    for x25_ in self_.line(self__cx, i) {
-                        let b = x25_
-                        if !(is_strip_space(b)) {
-                            o26_ = false
-                            break
-                        }
-                    }
-                    o26_
-                })
-                o24_.push(x23_)
-            }
-            o24_
-        })
-    }
-    let count = ({
-        let o28_: u64 = 0
-        for q29_ in blanks {
-            let b = q29_
-            if !(b) { continue }
-            o28_ += 1
-        }
-        o28_
-    }).to_i64()
-    if self__cx.cfg.min <= count && count <= self__cx.cfg.max { return true }
-    // `multiple_blank_lines_groups?`
-    let blank_start = rs.seq.rposition(blanks, { b => b })
-    let non_blank_end = ({
-        let o33_: Option<u64> = .None
-        let i34_: u64 = 0
-        for x32_ in blanks {
-            let b = x32_
-            if (!b) {
-                o33_ = .Some(i34_)
-                break
-            }
-            i34_ += 1
-        }
-        o33_
-    })
-    if blank_start is .Some(bs) && non_blank_end is .Some(nb) && bs > nb { return true }
-    if prev_single && node.single && self__cx.cfg.allow_adjacent_one_line { return true }
-    if self_.seen.contains(node.loc) { return true }
-    self_.seen.insert(node.loc)
-    // `add_offense` runs the corrector block only on enabled lines.
-    let (edits, corrector) = if rn.cops.enabled_in(self__cx.enabled, COP_NAME, node.loc.0, node.loc.1) {
-        match self_.correction(self__cx, end_pos, node, count) {
-            .Some(c) => c
-            .None => return false
-        }
-    } else {
-        let none: Vec<rn.offense.Edit> = []
-        (none, Option<rn.corrector.Corrector>.None)
-    }
-    let expected = if self__cx.cfg.min != self__cx.cfg.max { "${self__cx.cfg.min}..${self__cx.cfg.max} empty lines" } else {
-        let lines = if self__cx.cfg.max == 1 { "line" } else { "lines" }
-        "${self__cx.cfg.max} empty ${lines}"
-    }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Expected ${expected} between ${node.kind.name()} definitions; found ${count}.", begin: node.loc.0, end: node.loc.1, correctable: true, edits, corrector, ..rn.offense.Offense.default() })
-    true
-}
-
-/// `autocorrect`'s correction: `corrector.remove` as an edit, or
-/// `corrector.insert_after(range_between(newline_pos, newline_pos + 1))`
-/// as a corrector; `None` when upstream raises.
-pub fn Checker.correction(self_: Checker, self__cx: CheckerCx, end_pos: u64, node: Candidate, count: i64) -> Option<(Vec<rn.offense.Edit>, Option<rn.corrector.Corrector>)> {
-    // `autocorrect`: the first line break after the first definition.
-    let .Some(nl) = ({
-        let o36_: Option<u64> = .None
-        let i37_: u64 = 0
-        for x35_ in self__cx.src[end_pos..] {
-            let b = x35_
-            if (b == '\n') {
-                o36_ = .Some(i37_)
-                break
-            }
-            i37_ += 1
-        }
-        o36_
-    }) else {
-        // `nil > begin_pos` raises NoMethodError.
-        return .None
-    }
-    let nl = end_pos + nl
-    // (byte where the newline character starts, byte just after it)
-    let (nl_start, nl_after) = if nl > node.start {
-        // `newline_pos = begin_pos - 1`: the character before the node.
-        let b = node.start - 1
-        while b > 0 && (self__cx.src[b] & 0xC0) == 0x80 { b -= 1 }
-        (b, node.start)
-    } else if nl > 0 && self__cx.src[nl - 1] == '\r' { (nl - 1, nl + 1) } else { (nl, nl + 1) }
-    .Some(if count > self__cx.cfg.max {
-        let difference = (count - self__cx.cfg.max).to_u64()
-        let e = nl_start
-        for _ in 0..difference { e = self_.next_char(self__cx, e) }
-        let edit = rn.offense.Edit { begin: nl_start, end: e, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None }
-        ([edit], Option<rn.corrector.Corrector>.None)
-    } else {
-        let difference = (self__cx.cfg.min - count).to_u64()
-        let corrector = rn.corrector.Corrector.new(self__cx.src.len())
-        let breaks: Vec<u8> = Vec.filled(difference, '\n')
-        if corrector.insert_after(nl_start, nl_after, breaks).is_err() { return .None }
-        let none: Vec<rn.offense.Edit> = []
-        (none, Option.Some(move corrector))
-    })
-}
-
-/// The byte after the buffer character at `b` (a CRLF is one `\n`).
-pub fn Checker.next_char(self_: Checker, self__cx: CheckerCx, b: u64) -> u64 {
-    let src = self__cx.src
-    if b >= src.len() { return b + 1 }
-    if src[b] == '\r' && rs.seq.get(src, b + 1) == Option.Some('\n') { return b + 2 }
-    let e = b + 1
-    while e < src.len() && (src[e] & 0xC0) == 0x80 { e += 1 }
-    e
-}
-
-/// Visits statements that are direct children of a Parser node (a
-/// `kwbegin`), not a `begin` of their own.
-pub fn Checker.visit_children(mut self_: Checker, self__cx: CheckerCx, node: prism.StatementsNode) needs { std.sys.Env } { for n in node.body().iter() { self_.visit(self__cx, n) } }
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Checker.visit(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { std.sys.Env } {
-    if !node.is_leaf() { self_.visit_branch_node_enter(self__cx, node) }
-    self_.visit_direct(self__cx, node)
-    if !node.is_leaf() { self_.visit_branch_node_leave(self__cx) }
-}
-
-pub fn Checker.visit_direct(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { std.sys.Env } {
-    match node.kind() {
-        .StatementsNode => self_.visit_statements_node(self__cx, rs.opt.unwrap(node.as_statements_node()))
-        .ParenthesesNode => self_.visit_parentheses_node(self__cx, rs.opt.unwrap(node.as_parentheses_node()))
-        .EmbeddedStatementsNode => self_.visit_embedded_statements_node(self__cx, rs.opt.unwrap(node.as_embedded_statements_node()))
-        .BeginNode => self_.visit_begin_node(self__cx, rs.opt.unwrap(node.as_begin_node()))
-        .IfNode => self_.visit_if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
-        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .BlockNode => self_.visit_block_node(self__cx, rs.opt.unwrap(node.as_block_node()))
-        .SuperNode => self_.visit_super_node(self__cx, rs.opt.unwrap(node.as_super_node()))
-        .ForwardingSuperNode => self_.visit_forwarding_super_node(self__cx, rs.opt.unwrap(node.as_forwarding_super_node()))
-        .LambdaNode => self_.visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn Checker.visit_below(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { std.sys.Env } {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn Checker.visit_branch_node_enter(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
-    self_.stack.push(self_.scope_)
-    self_.scope_ = match node {
-        k39_ if (k39_.kind() == prism.Kind.ProgramNode || k39_.kind() == prism.Kind.StatementsNode || k39_.kind() == prism.Kind.ElseNode || k39_.kind() == prism.Kind.ParenthesesNode || k39_.kind() == prism.Kind.EmbeddedStatementsNode || k39_.kind() == prism.Kind.ArgumentsNode || k39_.kind() == prism.Kind.BlockNode || k39_.kind() == prism.Kind.BeginNode || k39_.kind() == prism.Kind.IfNode || k39_.kind() == prism.Kind.UnlessNode || k39_.kind() == prism.Kind.CallNode || k39_.kind() == prism.Kind.SuperNode || k39_.kind() == prism.Kind.ForwardingSuperNode || k39_.kind() == prism.Kind.LambdaNode) => self_.scope_
-        k40_ if (k40_.kind() == prism.Kind.ClassNode || k40_.kind() == prism.Kind.ModuleNode || k40_.kind() == prism.Kind.SingletonClassNode) => { true }
-        _ => false
-    }
-}
-
-pub fn Checker.visit_branch_node_leave(mut self_: Checker, self__cx: CheckerCx) { self_.scope_ = (self_.stack.try_pop() ?? true) }
-
-pub fn Checker.visit_statements_node(mut self_: Checker, self__cx: CheckerCx, node: prism.StatementsNode) needs { std.sys.Env } {
-    let opener = rs.opt.take(mut self_.opener)
-    let body = node.body()
-    if body.len() >= 2 {
-        let begin = (opener ?? node.location().start())
-        self_.check_begin(self__cx, body, self_.scope_, begin)
-    }
-    self_.visit_children(self__cx, node)
-}
-
-pub fn Checker.visit_parentheses_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ParenthesesNode) needs { std.sys.Env } {
-    if node.body() is .Some(b) {
-        if b.as_statements_node().is_some() { self_.opener = Option.Some(node.location().start()) }
-        self_.visit(self__cx, b)
-    }
-}
-
-pub fn Checker.visit_embedded_statements_node(mut self_: Checker, self__cx: CheckerCx, node: prism.EmbeddedStatementsNode) needs { std.sys.Env } {
-    if node.statements() is .Some(st) {
-        self_.opener = Option.Some(node.location().start())
-        self_.visit_statements_node(self__cx, st)
-    }
-}
-
-pub fn Checker.visit_begin_node(mut self_: Checker, self__cx: CheckerCx, node: prism.BeginNode) needs { std.sys.Env } {
-    let own = self_.scope_
-    let plain = node.rescue_clause().is_none() && node.ensure_clause().is_none()
-    if node.statements() is .Some(st) {
-        if plain { self_.visit_children(self__cx, st) } else {
-            self_.scope_ = false
-            self_.visit_statements_node(self__cx, st)
+priv fn Gap.between(file: rn.cops.FileContext, first: u64, end: u64) -> Gap {
+    let lines = file.source.line_index()
+    let gap = Gap { blank: 0, is_split: false }
+    let has_text = false
+    for line in first..end {
+        if rn.cops.util.strip(file.source.raw[lines.line_start(line)..lines.line_start(line + 1)]).is_empty() {
+            gap.blank += 1
+            gap.is_split = gap.is_split || has_text
+        } else {
+            has_text = true
         }
     }
-    self_.scope_ = false
-    if node.rescue_clause() is .Some(r) { self_.visit_direct(self__cx, r.as_node()) }
-    if node.else_clause() is .Some(e) { self_.visit_direct(self__cx, e.as_node()) }
-    if node.ensure_clause() is .Some(e) { self_.visit_direct(self__cx, e.as_node()) }
-    self_.scope_ = own
+    gap
 }
 
-pub fn Checker.visit_if_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IfNode) needs { std.sys.Env } {
-    let own = self_.scope_
-    self_.scope_ = own && self_.eq.condition_is_branch(node.as_node())
-    self_.visit(self__cx, node.predicate())
-    self_.scope_ = own
-    if node.statements() is .Some(s) { self_.visit_statements_node(self__cx, s) }
-    if node.subsequent() is .Some(s) { self_.visit(self__cx, s) }
-    self_.scope_ = own
-}
-
-pub fn Checker.visit_unless_node(mut self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) needs { std.sys.Env } {
-    let own = self_.scope_
-    self_.scope_ = own && self_.eq.condition_is_branch(node.as_node())
-    self_.visit(self__cx, node.predicate())
-    self_.scope_ = own
-    if node.statements() is .Some(s) { self_.visit_statements_node(self__cx, s) }
-    if node.else_clause() is .Some(e) { self_.visit_direct(self__cx, e.as_node()) }
-    self_.scope_ = own
-}
-
-pub fn Checker.visit_call_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) needs { std.sys.Env } {
-    let own = self_.scope_
-    // The send's children are in macro scope when it is a class
-    // constructor; so is the body of its block.
-    let ctor = class_constructor_call(node)
-    self_.scope_ = ctor
-    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
-    if node.arguments() is .Some(a) { self_.visit_direct(self__cx, a.as_node()) }
-    if node.block() is .Some(b) {
-        if b.as_block_node().is_some() { self_.scope_ = ctor || own }
-        self_.visit(self__cx, b)
+/// `autocorrect`, for a definition that starts at `start`.
+priv fn Configured.correct(cop: Configured, move offense: rn.offense.Offense, previous_end: u64, start: u64, blank: i64, source: [u8]) -> Result<rn.offense.Offense, str> {
+    let newline = std.bytes.find_byte(source, previous_end, source.len(), '\n')
+    if newline == source.len() { return .Err("undefined method `>' for nil") }
+    // The line break, or on a shared line the character before the definition.
+    let (begin, end) = (newline, newline + 1)
+    if newline > start {
+        begin = start - 1
+        end = start
+        while begin > 0 && is_continuation(source[begin]) { begin -= 1 }
+    } else if newline > 0 && source[newline - 1] == '\r' {
+        begin -= 1
     }
-    self_.scope_ = own
-}
 
-pub fn Checker.visit_block_node(mut self_: Checker, self__cx: CheckerCx, node: prism.BlockNode) needs { std.sys.Env } {
-    let own = self_.scope_
-    if node.parameters() is .Some(p) {
-        self_.scope_ = false
-        self_.visit(self__cx, p)
+    if blank > cop.most {
+        // Upstream counts characters from the line break, not lines.
+        let to = begin
+        for _ in 0..(blank - cop.most) { to = next_character(source, to) }
+        return .Ok((move offense).corrected_by([rn.offense.Edit.remove(begin, to)]))
     }
-    self_.scope_ = own
-    if node.body() is .Some(b) { self_.visit(self__cx, b) }
-    self_.scope_ = own
+    let corrector = rn.corrector.Corrector.new(source.len())
+    let breaks: Vec<u8> = Vec.filled((cop.fewest - blank).to_u64(), '\n')
+    let _ = corrector.insert_after(begin, end, breaks)
+    .Ok((move offense).corrected_with(move corrector))
 }
 
-pub fn Checker.visit_super_node(mut self_: Checker, self__cx: CheckerCx, node: prism.SuperNode) needs { std.sys.Env } {
-    let own = self_.scope_
-    self_.scope_ = false
-    if node.arguments() is .Some(a) { self_.visit_direct(self__cx, a.as_node()) }
-    if node.block() is .Some(b) {
-        if b.as_block_node().is_some() { self_.scope_ = own }
-        self_.visit(self__cx, b)
-    }
-    self_.scope_ = own
+priv fn is_continuation(byte: u8) -> bool { (byte & 0xC0) == 0x80 }
+
+/// The end of the character at `at`; a CRLF is one.
+priv fn next_character(source: [u8], at: u64) -> u64 {
+    if at < source.len() && source[at..].starts_with(b"\r\n") { return at + 2 }
+    let end = at + 1
+    while end < source.len() && is_continuation(source[end]) { end += 1 }
+    end
 }
-
-pub fn Checker.visit_forwarding_super_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ForwardingSuperNode) needs { std.sys.Env } {
-    if node.block() is .Some(b) { self_.visit_block_node(self__cx, b) }
-}
-
-pub fn Checker.visit_lambda_node(mut self_: Checker, self__cx: CheckerCx, node: prism.LambdaNode) needs { std.sys.Env } {
-    let own = self_.scope_
-    if node.parameters() is .Some(p) {
-        self_.scope_ = false
-        self_.visit(self__cx, p)
-    }
-    self_.scope_ = own
-    if node.body() is .Some(b) { self_.visit(self__cx, b) }
-    self_.scope_ = own
-}
-
-pub fn configure_truthy(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => false }) }
-
-
-pub fn block_delims_pair(o: prism.Location, c: prism.Location) -> Option<(u64, u64)> { Option.Some((o.start(), c.start())) }

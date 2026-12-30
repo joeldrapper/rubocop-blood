@@ -1,0 +1,100 @@
+/// What inspecting a file leaves for the run to report.
+namespace rn.runner.report
+
+pub struct FileReport {
+    source: rn.source.SourceFile
+    /// Sorted, disabled ones dropped unless `--display-suppressed`.
+    offenses: Vec<rn.offense.Offense> = []
+    printed: Printed
+    fatal: Option<rn.runner.fatal.Fatal> = .None
+    /// Time spent waiting for the bridge (µs).
+    bridge_us: u64 = 0
+    /// `--stdin` with autocorrect: `source` is the corrected one, which
+    /// upstream prints after the report.
+    corrected_stdin: bool = false
+    /// Autocorrect changed the file: `source` is to be written back. The
+    /// runner writes it when it takes the report, in target order, so that
+    /// a run that stops early (`--fail-fast`, an exception) leaves the files
+    /// after it as upstream's serial run does.
+    write_back: bool = false
+    /// The file needs a Ruby worker and none was free: this report is to be
+    /// dropped and the file inspected again
+    /// ([rn.runner.inspect.inspect_file]).
+    deferred: bool = false
+}
+
+/// `Runner#process_file` writing the corrected source; a failure is fatal.
+pub fn FileReport.write_source(mut report: FileReport, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !report.write_back { return }
+    if (try rn.runner.correct.replace_file_contents(path, report.source.raw)) is .Err(error) {
+        report.fatal = .Some(rn.runner.fatal.Fatal.raised(rn.errno.raised(error.kind, "rb_sysopen", path)))
+    }
+}
+
+/// What upstream prints while it inspects a file, and the problems it lists
+/// again when the run ends.
+pub struct Printed {
+    color: bool
+    /// `--debug`.
+    debug: bool
+    stdout: str = ""
+    /// Directive warnings and cop errors, already colored.
+    stderr: str = ""
+    /// `Runner#errors` and `#warnings`, uncolored.
+    errors: Vec<str> = []
+    warnings: Vec<str> = []
+}
+
+/// Adds what was printed after this.
+pub fn Printed.append(mut printed: Printed, move later: Printed) {
+    let Printed { stdout, stderr, errors, warnings, .. } = move later
+    printed.stdout.push(stdout)
+    printed.stderr.push(stderr)
+    printed.errors.append_move(move errors)
+    printed.warnings.append_move(move warnings)
+}
+
+/// `warn Rainbow(text).red`.
+pub fn Printed.warn_red(mut printed: Printed, text: str) {
+    printed.stderr.push(rn.formatter.color.paint(printed.color, text, .Red))
+    printed.stderr.push("\n")
+}
+
+/// An error, which the end of the run lists again.
+pub fn Printed.error(mut printed: Printed, message: str) {
+    printed.warn_red(message)
+    printed.errors.push(message.clone())
+}
+
+/// A cop's error the way upstream's `Runner` reports it
+/// (`ErrorWithAnalyzedFileLocation`). Under `-d`, `exception` ([exception_text])
+/// goes to stdout when it is known.
+pub fn Printed.cop_error(mut printed: Printed, cop: str, place: str, exception: str) {
+    printed.error("An error occurred while ${cop} cop was inspecting ${place}.")
+    if printed.debug && !exception.is_empty() {
+        printed.stdout.push(exception)
+    } else {
+        printed.stderr.push("To see the complete backtrace run rubocop -d.\n")
+    }
+}
+
+/// An exception as Ruby's `full_message` shows it, with as much of its
+/// backtrace as is known.
+pub fn exception_text(error: rn.rstring.RubyError, backtrace: [str]) -> str {
+    let text = error.full_message()
+    if backtrace.is_empty() { return rn.cli.line(text) }
+    let out = "${backtrace[0]}: ${rn.cli.line(text)}"
+    for frame in backtrace[1..] { out.push("\tfrom ${frame}\n") }
+    out
+}
+
+/// `path:line:column`, as far as they are known.
+pub fn located(path: str, line: Option<u64>, column: Option<u64>) -> str {
+    let out = path.clone()
+    if line is .Some(number) { out.push(":${number}") }
+    if column is .Some(number) { out.push(":${number}") }
+    out
+}
+
+/// A path as text to show.
+pub fn shown_path(path: str) -> str { std.text.from_utf8_lossy(rn.rstring.path_bytes(path)) }

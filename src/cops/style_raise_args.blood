@@ -4,465 +4,209 @@ pub const COP_NAME: str = "Style/RaiseArgs"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRaiseArgs), notes: "spec corpus, 10 repos (own/default config), EnforcedStyle compact, AllowedCompactTypes (exploded and compact): 0 diffs; autocorrect -a/-A on rails/mastodon/discourse (default and compact) and specs -A: 0 diffs" }
 
-pub const EXPLODED_MSG: str = "Provide an exception class and message as arguments to `%<method>s`."
+pub const AUTOCORRECTS: bool = true
 
-pub const COMPACT_MSG: str = "Provide an exception object as an argument to `%<method>s`."
-
-@derive(Copy)
-pub struct RaiseArgs {
-
-}
-
-pub fn RaiseArgs.name(self_: RaiseArgs) -> str from {} { COP_NAME }
-
-pub fn RaiseArgs.configure(self_: RaiseArgs, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `ConfigurableEnforcedStyle#style`: `to_sym`, checked against
-    // `SupportedStyles`.
-    let style = match cop_config.get("EnforcedStyle") {
-        .Some(rn.config.value.Value.Str(s)) | .Some(rn.config.value.Value.Sym(s)) => s
-        other => return .Err("unsupported EnforcedStyle ${rs.debug_option(other)}")
-    }
-    let supported = match cop_config.get("SupportedStyles") {
-        .Some(rn.config.value.Value.Array(a)) => (match ({
-            let o2_: Vec<str> = []
-            let bad3_: Option<str> = .None
-            for v in a {
-                let x1_ = match v {
-                    rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s) => Result<str, str>.Ok(s.clone())
-                    _ => Result<str, str>.Err("unsupported SupportedStyles")
-                }
-                match x1_ {
-                    .Ok(y_) => { o2_.push(y_) }
-                    .Err(e_) => {
-                        bad3_ = .Some(e_)
-                        break
-                    }
-                }
-            }
-            match bad3_ {
-                .Some(e_) => Result<Vec<str>, str>.Err(e_)
-                .None => Result<Vec<str>, str>.Ok(o2_)
-            }
-        }) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
-        _ => return .Err("unsupported SupportedStyles")
-    }
-    if !supported.any({ s => s == style }) { return .Err("unknown style ${style}") }
-    let compact = match style {
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let is_compact = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
         "compact" => true
         "exploded" => false
-        _ => return .Err("unsupported EnforcedStyle ${style}")
+        style => return .Err("unsupported EnforcedStyle ${style}")
     }
-    // `Array(cop_config['AllowedCompactTypes']).include?(const_name)`:
-    // only strings and `nil` can equal a `const_name`.
-    let allowed: Vec<Option<str>> = match cop_config.get("AllowedCompactTypes") {
-        .None | .Some(rn.config.value.Value.Nil) => []
-        .Some(rn.config.value.Value.Str(s)) => [(Option.Some(s.clone()))]
-        .Some(rn.config.value.Value.Array(a)) => ({
-            let o7_: Vec<Option<str>> = []
-            for v in a {
-                let .Some(x6_) = match v {
-                    rn.config.value.Value.Str(s) => Option.Some(Option.Some(s.clone()))
-                    rn.config.value.Value.Nil => Option.Some(Option<str>.None)
-                    _ => Option<Option<str>>.None
-                } else { continue }
-                o7_.push(x6_)
-            }
-            o7_
-        })
-        .Some(_) => []
-    }
-    .Ok(rn.cops.ConfiguredCop.StyleRaiseArgs(Box.new(Configured { compact, allowed })))
+    .Ok(.StyleRaiseArgs(Box.new(Configured { is_compact, allowed_types: allowed_types(options) })))
 }
 
-pub fn RaiseArgs.native_autocorrect(self_: RaiseArgs) -> bool { true }
+/// `Array(cop_config['AllowedCompactTypes'])`, without what equals no
+/// `const_name`. A `nil` does: that of an exception that is no constant.
+priv fn allowed_types(options: rn.config.config.CopConfig) -> Vec<Option<str>> {
+    let types: Vec<Option<str>> = []
+    let .Some(list) = options.get("AllowedCompactTypes") else { return [] }
+    for value in list.to_array() {
+        match value {
+            .Str(name) => types.push(.Some(name.clone()))
+            .Nil => types.push(.None)
+            _ => {}
+        }
+    }
+    move types
+}
 
 pub struct Configured {
-    compact: bool
-    allowed: Vec<Option<str>>
+    is_compact: bool
+    allowed_types: Vec<Option<str>>
 }
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { stack: Vec.new(), ignored: 0, offenses: Vec.new() }, WalkerCx { cfg: self_, file, src: file.source })
+/// A receiverless `raise` or `fail`.
+@derive(Copy)
+priv struct Raise {
+    id: u32
+    call: prism.CallNode
+    method: view str
+    nodes: rn.cops.nodes.NodeIndex
+    source: view rn.source.SourceFile
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    // Id ranges (arguments and a `&blk`) below ignored raises.
-    let ignored: Vec<rs.Range32> = []
+    let offenses: Vec<rn.offense.Offense> = []
+    // Where the arguments of the last corrected raise end. A raise among them
+    // is reported but not corrected (`inside_corrected_raise?`).
+    let ignored_until: u32 = 0
     for (id, call) in nodes.calls() {
-        let name = call.name()
-        if call.receiver().is_some() || !match (name.as_slice()) {
-            k8_ if (k8_ == b"raise" || k8_ == b"fail") => true
-            _ => false
-        } { continue }
-        rs.seq.retain(mut ignored, { r => r.end > id })
-        w.ignored = ({
-            let o10_: u64 = 0
-            for q11_ in ignored {
-                let r = q11_
-                if !(r.contains(id)) { continue }
-                o10_ += 1
-            }
-            o10_
-        })
-        // The old walk's stack: the branch nodes entered through
-        // `visit`, the `ArgumentsNode`s, `StatementsNode`s, `ElseNode`s,
-        // `RescueNode`s and `EnsureNode`s reached through typed fields
-        // (unless the same frame was on top), and calls reached
-        // through typed fields (as `Kind::Other`), outermost first, with
-        // the raise itself on top.
-        let chain: Vec<u32> = ({
-            let o13_: Vec<u32> = []
-            for x12_ in nodes.ancestors(id) { o13_.push(x12_) }
-            o13_
-        })
-        chain.reverse()
-        w.stack.clear()
-        for a in chain {
-            let node = nodes.node(a)
-            if nodes.entered(a) {
-                w.stack.push(frame_of(node))
-                continue
-            }
-            match nodes.kind(a) {
-                prism.Kind.ArgumentsNode | prism.Kind.StatementsNode | prism.Kind.ElseNode | prism.Kind.RescueNode | prism.Kind.EnsureNode => {
-                    let frame = frame_of(node)
-                    if rs.seq.last(w.stack) != Option.Some(frame) { w.stack.push(frame) }
-                }
-                prism.Kind.CallNode => {
-                    let own = frame_of(node)
-                    if rs.seq.last(w.stack) != Option.Some(own) { w.stack.push(Frame { kind: Kind.Other, ..own }) }
-                }
-                _ => {}
-            }
-        }
-        // A raise is always reached through `visit` (only
-        // `MatchWriteNode#call`, an `=~`, is a typed field).
-        w.stack.push(frame_of(call.as_node()))
-        let parent = rs.num.checked_sub(w.stack.len(), 2)
-        if w.check(w_cx, call, parent) {
-            // Arguments (and a `&blk`) are below the ignored send; a
-            // literal block is not.
-            let c = id + 1
-            let end = nodes.subtree(id).end
-            while c < end {
-                let sub = nodes.subtree(c)
-                if nodes.parent(c) == Option.Some(id) && match (nodes.kind(c)) {
-                    prism.Kind.ArgumentsNode | prism.Kind.BlockArgumentNode => true
-                    _ => false
-                } { ignored.push(sub) }
-                c = sub.end
-            }
-        }
+        if call.receiver().is_some() { continue }
+        let name = call.name().as_slice()
+        let method = if name == b"raise" { "raise" } else if name == b"fail" { "fail" } else { continue }
+        let raise = Raise { id, call, method, nodes, source: file.source }
+        let correctable = id >= ignored_until
+        let .Some(offense) = (if cop.is_compact { raise.check_compact(correctable) } else { cop.check_exploded(raise, correctable) }) else { continue }
+        // `add_offense` runs the block, which ignores the node, only on
+        // enabled lines.
+        if correctable && file.enabled_lines(COP_NAME, offense.begin, offense.end) { ignored_until = raise.arguments_end() }
+        offenses.push(move offense)
     }
-    w.offenses
+    move offenses
 }
 
-/// What a Prism ancestor is, as far as `requires_parens?` cares.
-@derive(Copy, Eq)
-pub enum Kind {
-    /// `ArgumentsNode`: not a Parser node.
-    Args
-    /// `StatementsNode`; `one` when it holds a single statement (no
-    /// Parser `begin`).
-    Stmts { one: bool }
-    Else
-    /// A ternary `IfNode`.
-    Ternary
-    /// An endless `def`.
-    EndlessDef
-    /// `call`, `super`, `yield` (Parser's `send`/`csend` include index
-    /// assignments).
-    CallLike
-    /// `and`/`or`, `array`, `pair`, a `rescue` exception list: a direct
-    /// child needs parentheses.
-    Wrapping
-    Other
+/// Where the arguments and `&block` end. A literal block is no part of the
+/// `send`.
+priv fn Raise.arguments_end(raise: Raise) -> u32 {
+    if rn.shapes.literal_block(raise.call) is .Some(block) { block.as_node().index() } else { raise.nodes.end(raise.id) }
 }
 
-@derive(Copy, Eq)
-pub struct Frame {
-    kind: Kind
-    start: u64
-    end: u64
+/// `check_compact`
+priv fn Raise.check_compact(raise: Raise, correctable: bool) -> Option<rn.offense.Offense> {
+    let arguments = rn.cops.util.parser_eq.parser_args(raise.call.arguments(), raise.call.block())
+    if arguments.len() < 2 { return .None }
+    let exception = arguments[0]
+    if takes_hash(exception) || (new_call(exception) is .Some(call) && rn.shapes.has_parser_args(call)) { return .None }
+    let (begin, end) = rn.shapes.send_range(raise.call)
+    let offense = rn.offense.Offense.new(COP_NAME, "Provide an exception object as an argument to `${raise.method}`.", begin, end)
+    // More than one message argument has no compact form.
+    if !correctable || arguments.len() > 2 { return .Some(move offense) }
+    let class = if new_call(exception) is .Some(call) { call.receiver()?.location() } else { exception.location() }
+    let message = arguments[1].location()
+    if is_parenthesized(raise.call) && holds_heredoc(arguments[1]) {
+        let corrector = rn.corrector.Corrector.new(raise.source.raw.len())
+        let _ = corrector.replace(class.end(), message.start(), ".new(")
+        let _ = corrector.insert_after(message.start(), message.end(), ")")
+        return .Some(offense.corrected_with(move corrector))
+    }
+    let compact = "${raise.source.text(class.start(), class.end())}.new(${raise.source.text(message.start(), message.end())})"
+    .Some(offense.corrected_by([raise.rewrite(compact)]))
 }
 
-pub fn kind_of(node: prism.Node) -> Kind {
-    match node {
-        k14_ if k14_.kind() == prism.Kind.ArgumentsNode => Kind.Args
-        k15_ if k15_.kind() == prism.Kind.StatementsNode => {
-            let s = rs.opt.unwrap(node.as_statements_node())
-            Kind.Stmts { one: ({
-                let o17_: u64 = 0
-                for x16_ in s.body().iter() { o17_ += 1 }
-                o17_
-            }) == 1 }
+/// `check_exploded`
+priv fn Configured.check_exploded(cop: Configured, raise: Raise, correctable: bool) -> Option<rn.offense.Offense> {
+    if rn.cops.util.arguments.count(raise.call) != 1 { return .None }
+    let call = new_call(raise.call.arguments()?.arguments().first()?)?
+    let arguments = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    if arguments.len() > 1 || (arguments.len() == 1 && is_acceptable(arguments[0].kind())) { return .None }
+    let class = call.receiver()?
+    if cop.allowed_types.contains(const_name(class)) { return .None }
+    let (begin, end) = rn.shapes.send_range(raise.call)
+    let offense = rn.offense.Offense.new(COP_NAME, "Provide an exception class and message as arguments to `${raise.method}`.", begin, end)
+    if !correctable { return .Some(move offense) }
+    let class = class.location()
+    let class_name = raise.source.text(class.start(), class.end())
+    if arguments.is_empty() { return .Some(offense.corrected_by([raise.rewrite(class_name)])) }
+    let message = arguments[0].location()
+    if holds_heredoc(arguments[0]) && (is_parenthesized(raise.call) || !raise.requires_parens()) {
+        let corrector = rn.corrector.Corrector.new(raise.source.raw.len())
+        let _ = corrector.replace(class.end(), message.start(), ", ")
+        if call.closing_loc() is .Some(closing) { let _ = corrector.remove(closing.start(), closing.end()) }
+        return .Some(offense.corrected_with(move corrector))
+    }
+    .Some(offense.corrected_by([raise.rewrite("${class_name}, ${raise.source.text(message.start(), message.end())}")]))
+}
+
+/// The raise with other arguments.
+priv fn Raise.rewrite(raise: Raise, arguments: str) -> rn.offense.Edit {
+    let (begin, end) = rn.shapes.send_range(raise.call)
+    let text = if raise.requires_parens() { "${raise.method}(${arguments})" } else { "${raise.method} ${arguments}" }
+    rn.offense.Edit.replace(begin, end, std.bytes.of_str(text))
+}
+
+/// `requires_parens?`, and a raise that has them keeps them.
+priv fn Raise.requires_parens(raise: Raise) -> bool {
+    if is_parenthesized(raise.call) { return true }
+    // The parent of a raise with a literal block is the `block`.
+    if rn.shapes.literal_block(raise.call).is_some() { return false }
+    let nodes = raise.nodes
+    let .Some(parent) = nodes.parent(raise.id) else { return false }
+    match nodes.kind(parent) {
+        .AndNode | .OrNode | .ArrayNode | .AssocNode | .RescueNode => true
+        .ArgumentsNode => nodes.parent(parent) is .Some(call) && is_call(nodes, call)
+        .StatementsNode => {
+            // Parser has no node for a lone statement.
+            let is_alone = nodes.node(parent).as_statements_node() is .Some(statements) && statements.body().len() == 1
+            is_alone && nodes.parent(parent) is .Some(owner) && is_ternary_or_endless(nodes, owner)
         }
-        k18_ if k18_.kind() == prism.Kind.ElseNode => Kind.Else
-        k19_ if k19_.kind() == prism.Kind.IfNode => {
-            if rs.opt.unwrap(node.as_if_node()).if_keyword_loc().is_none() { Kind.Ternary } else { Kind.Other }
-        }
-        k20_ if k20_.kind() == prism.Kind.DefNode => {
-            if rs.opt.unwrap(node.as_def_node()).equal_loc().is_some() { Kind.EndlessDef } else { Kind.Other }
-        }
-        k21_ if (k21_.kind() == prism.Kind.CallNode || k21_.kind() == prism.Kind.SuperNode || k21_.kind() == prism.Kind.YieldNode || k21_.kind() == prism.Kind.IndexAndWriteNode || k21_.kind() == prism.Kind.IndexOrWriteNode || k21_.kind() == prism.Kind.IndexOperatorWriteNode || k21_.kind() == prism.Kind.IndexTargetNode) => Kind.CallLike
-        k22_ if (k22_.kind() == prism.Kind.AndNode || k22_.kind() == prism.Kind.OrNode || k22_.kind() == prism.Kind.ArrayNode || k22_.kind() == prism.Kind.AssocNode || k22_.kind() == prism.Kind.RescueNode) => Kind.Wrapping
-        _ => Kind.Other
+        _ => is_call(nodes, parent) || is_ternary_or_endless(nodes, parent)
     }
 }
 
-pub fn frame_of(node: prism.Node) -> Frame {
-    let loc = node.location()
-    Frame { kind: kind_of(node), start: loc.start(), end: loc.end() }
-}
-
-pub fn range(node: prism.Node) -> (u64, u64) {
-    let loc = node.location()
-    (loc.start(), loc.end())
-}
-
-/// A Parser `send`: a call without `&.` and without a literal block.
-pub fn as_send(node: prism.Node) -> Option<prism.CallNode> {
-    let call = (match node.as_call_node() { .Some(t23_) => t23_, .None => return .None })
-    if call.is_safe_navigation() || (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
-    .Some(call)
-}
-
-/// `use_new_method?`: `(send !nil? :new ...)`.
-pub fn use_new_method(node: prism.Node) -> Option<prism.CallNode> {
-    let call = (match as_send(node) { .Some(t24_) => t24_, .None => return .None })
-    (if (call.receiver().is_some() && call.name().as_slice() == b"new") { Option.Some(call) } else { Option<prism.CallNode>.None })
-}
-
-/// `ACCEPTABLE_ARG_TYPES`: `hash forwarded_restarg splat
-/// forwarded_kwrestarg forwarded_args`.
-pub fn acceptable_exploded_args(args: [prism.Node]) -> bool {
-    match args {
-        s25_ if s25_.len() == 0 => false
-        s26_ if s26_.len() == 1 => {
-            let arg = s26_[0]
-            match arg {
-                k27_ if (k27_.kind() == prism.Kind.HashNode || k27_.kind() == prism.Kind.KeywordHashNode || k27_.kind() == prism.Kind.SplatNode || k27_.kind() == prism.Kind.ForwardingArgumentsNode) => true
-                _ => false
-            }
-        }
-        _ => true
-    }
-}
-
-/// `Node#const_name`.
-pub fn const_name(node: prism.Node) -> Option<str> {
-    if node.as_constant_read_node() is .Some(c) {
-        return .Some(std.text.from_utf8_lossy(c.name().as_slice()).clone())
-    }
-    let p = (match node.as_constant_path_node() { .Some(t28_) => t28_, .None => return .None })
-    let short = ((match p.name() { .Some(n) => Option.Some(std.text.from_utf8_lossy(n.as_slice()).clone()), .None => Option<str>.None }) ?? "")
-    match p.parent() {
-        .None => .Some(move short)
-        .Some(ns) => .Some("${(const_name(ns) ?? "")}::${short}")
-    }
-}
-
-/// `heredoc?`: any string node at or below `node` is a heredoc.
-pub fn heredoc(node: prism.Node) -> bool {
-    let f = HeredocFinder { f0: false }
-    f.visit(node)
-    f.f0
-}
-
-@derive(Copy)
-pub struct HeredocFinder {
-    f0: bool
-}
-
-pub fn is_heredoc_opening(loc: Option<prism.Location>) -> bool {
-    (match loc { .Some(l) => l.as_slice().starts_with(b"<<"), .None => false })
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn HeredocFinder.visit(mut self_: HeredocFinder, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn HeredocFinder.visit_direct(mut self_: HeredocFinder, node: prism.Node) {
-    match node.kind() {
-        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
-        .InterpolatedStringNode => self_.visit_interpolated_string_node(rs.opt.unwrap(node.as_interpolated_string_node()))
-        .XStringNode => self_.visit_x_string_node(rs.opt.unwrap(node.as_x_string_node()))
-        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(rs.opt.unwrap(node.as_interpolated_x_string_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn HeredocFinder.visit_below(mut self_: HeredocFinder, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn HeredocFinder.visit_string_node(mut self_: HeredocFinder, node: prism.StringNode) {
-    if (is_heredoc_opening(node.opening_loc())) { self_.f0 = true }
-}
-
-pub fn HeredocFinder.visit_interpolated_string_node(mut self_: HeredocFinder, node: prism.InterpolatedStringNode) {
-    if (is_heredoc_opening(node.opening_loc())) { self_.f0 = true }
-    if !self_.f0 { self_.visit_below(node.as_node()) }
-}
-
-pub fn HeredocFinder.visit_x_string_node(mut self_: HeredocFinder, node: prism.XStringNode) {
-    if (is_heredoc_opening(Option.Some(node.opening_loc()))) { self_.f0 = true }
-}
-
-pub fn HeredocFinder.visit_interpolated_x_string_node(mut self_: HeredocFinder, node: prism.InterpolatedXStringNode) {
-    if (is_heredoc_opening(Option.Some(node.opening_loc()))) { self_.f0 = true }
-    if !self_.f0 { self_.visit_below(node.as_node()) }
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Configured
-    file: view rn.cops.FileContext
-    src: view rn.source.SourceFile
-}
-
-pub struct Walker {
-    /// Prism ancestors of the node being visited (and the node itself).
-    stack: Vec<Frame>
-    /// How many ignored raises the current node is an argument of.
-    ignored: u64
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// A correction: `edits`-style replacement or a corrector tree.
-pub enum Correction {
-    Replace(u64, u64, str)
-    Tree(rn.corrector.Corrector)
-}
-
-pub fn Walker.text(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> str {
-    let (b, e) = range(node)
-    self__cx.src.text(b, e).clone()
-}
-
-/// `parenthesize?` for the raise whose parent frame is at `parent`.
-pub fn Walker.parenthesize(self_: Walker, self__cx: WalkerCx, call: prism.CallNode, parent: Option<u64>) -> bool {
-    if parenthesized(call) { return true }
-    // A literal block makes the `block` node the parent.
-    if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return false }
-    let .Some(i) = parent else { return false }
-    match self_.stack[i].kind {
-        Kind.Ternary | Kind.EndlessDef | Kind.CallLike | Kind.Wrapping => true
-        Kind.Args => parenthesize_at(self__cx, self_, rs.num.checked_sub(i, 1)) == Option.Some(Kind.CallLike)
-        Kind.Stmts { one: true } => match parenthesize_at(self__cx, self_, rs.num.checked_sub(i, 1)) {
-            .Some(Kind.Ternary | Kind.EndlessDef) => true
-            .Some(Kind.Else) => parenthesize_at(self__cx, self_, rs.num.checked_sub(i, 2)) == Option.Some(Kind.Ternary)
-            _ => false
-        }
+/// `call_type?` and the like. The `=~` of a `match_with_lvasgn`, which is not
+/// entered, is no call.
+priv fn is_call(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    match nodes.kind(id) {
+        .CallNode => nodes.entered(id)
+        .SuperNode | .YieldNode => true
+        .IndexAndWriteNode | .IndexOrWriteNode | .IndexOperatorWriteNode | .IndexTargetNode => true
         _ => false
     }
 }
 
-/// `on_send` for a receiver-less `raise`/`fail`; returns whether the
-/// raise was ignored (`ignore_node`).
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, parent: Option<u64>) -> bool {
-    let method = std.text.from_utf8_lossy(call.name().as_slice()).clone()
-    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
-    let (begin, end) = rn.shapes.send_range(call)
-    if self__cx.cfg.compact {
-        if args.len() <= 1 { return false }
-        let exception = args[0]
-        if as_send(exception) is .Some(c) && (match rs.seq.first(rn.cops.util.parser_eq.parser_args(c.arguments(), c.block())) { .Some(a) => ({
-            a.as_hash_node().is_some() || a.as_keyword_hash_node().is_some()
-        }), .None => false }) { return false }
-        if use_new_method(exception) is .Some(c) && rn.shapes.has_parser_args(c) { return false }
-        let message = rs.text.replace(COMPACT_MSG, "%<method>s", method)
-        self_.add(self__cx, begin, end, move message, { w, w_cx => ({ w.correct_to_compact(w_cx, call, args, method, parent) }) })
-    } else {
-        if args.len() != 1 { return false }
-        let .Some(new_call) = use_new_method(args[0]) else { return false }
-        let new_args = rn.cops.util.parser_eq.parser_args(new_call.arguments(), new_call.block())
-        if acceptable_exploded_args(new_args) { return false }
-        let recv = rs.opt.unwrap(new_call.receiver())
-        let ty = const_name(recv)
-        if self__cx.cfg.allowed.contains(ty) { return false }
-        let message = rs.text.replace(EXPLODED_MSG, "%<method>s", method)
-        self_.add(self__cx, begin, end, move message, { w, w_cx => ({
-            w.correct_to_exploded(w_cx, call, new_call, new_args, method, parent)
-        }) })
+/// Whether the node is a ternary, the `:` of one or an endless `def`.
+priv fn is_ternary_or_endless(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let node = nodes.node(id)
+    match node.kind() {
+        .IfNode => node.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_none()
+        .ElseNode => nodes.parent_node(id) is .Some(owner) && owner.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_none()
+        .DefNode => node.as_def_node() is .Some(def) && def.equal_loc().is_some()
+        _ => false
     }
 }
 
-/// `add_offense` with `correct_raise`'s block.
-pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, move message: str, correct: (Walker, WalkerCx) -> Option<Correction>) -> bool {
-    let yielded = self__cx.file.enabled_lines(COP_NAME, begin, end)
-    // `inside_corrected_raise?` returns before the correction and before
-    // `ignore_node`.
-    let inside = self_.ignored > 0
-    let correction = if inside { Option<Correction>.None } else { correct(self_, self__cx) }
-    let o = rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.None)
-    match correction {
-        .Some(Correction.Replace(b, e, text)) => {
-            o.correctable = true
-            o.edits = [(rn.offense.Edit { begin: b, end: e, replacement: std.bytes.of_str(text), replacement_json: Option<rn.offense.ReplacementJson>.None })]
-        }
-        .Some(Correction.Tree(c)) => {
-            o.correctable = true
-            o.corrector = Option.Some(move c)
-        }
-        .None => {}
-    }
-    self_.offenses.push(move o)
-    yielded && !inside
+/// Whether the first argument of a `send` is a hash.
+priv fn takes_hash(node: prism.Node) -> bool {
+    send(node) is .Some(call)
+        && call.arguments() is .Some(arguments)
+        && arguments.arguments().first() is .Some(first)
+        && first.kind() is .HashNode | .KeywordHashNode
 }
 
-pub fn Walker.correct_to_compact(self_: Walker, self__cx: WalkerCx, call: prism.CallNode, args: [prism.Node], method: str, parent: Option<u64>) -> Option<Correction> {
-    let exception = args[0]
-    let class_range = match use_new_method(exception) {
-        .Some(c) => range(rs.opt.unwrap(c.receiver()))
-        .None => range(exception)
-    }
-    // `heredoc_message?`
-    if parenthesized(call) && args.len() == 2 && heredoc(args[1]) {
-        let message = args[1]
-        let c = rn.corrector.Corrector.new(self__cx.src.raw.len())
-        (match rs.res.ok(c.replace(class_range.1, range(message).0, ".new(")) { .Some(t29_) => t29_, .None => return .None })
-        (match rs.res.ok(c.insert_after(range(message).0, range(message).1, ")")) { .Some(t30_) => t30_, .None => return .None })
-        return .Some(Correction.Tree(move c))
-    }
-    // `correction_exploded_to_compact` returns nil for more than one
-    // message argument: `replace(node, nil)` leaves the corrector empty.
-    if args.len() > 2 { return .None }
-    let argument = self_.text(self__cx, args[1])
-    let class = self__cx.src.text(class_range.0, class_range.1).clone()
-    let text = if self_.parenthesize(self__cx, call, parent) { "${method}(${class}.new(${argument}))" } else { "${method} ${class}.new(${argument})" }
-    let (b, e) = rn.shapes.send_range(call)
-    .Some(Correction.Replace(b, e, move text))
+/// `use_new_method?`: `(send !nil? :new ...)`
+priv fn new_call(node: prism.Node) -> Option<prism.CallNode> {
+    let call = send(node)?
+    if call.name().as_slice() == b"new" && call.receiver().is_some() { .Some(call) } else { .None }
 }
 
-pub fn Walker.correct_to_exploded(self_: Walker, self__cx: WalkerCx, call: prism.CallNode, new_call: prism.CallNode, new_args: [prism.Node], method: str, parent: Option<u64>) -> Option<Correction> {
-    let recv = rs.opt.unwrap(new_call.receiver())
-    // `heredoc_new_argument?`
-    if new_args.len() == 1 && heredoc(new_args[0]) && (parenthesized(call) || !self_.parenthesize(self__cx, call, parent)) {
-        let c = rn.corrector.Corrector.new(self__cx.src.raw.len())
-        (match rs.res.ok(c.replace(range(recv).1, range(new_args[0]).0, ", ")) { .Some(t31_) => t31_, .None => return .None })
-        if new_call.closing_loc() is .Some(close) {
-            (match rs.res.ok(c.remove(close.start(), close.end())) { .Some(t32_) => t32_, .None => return .None })
-        }
-        return .Some(Correction.Tree(move c))
+/// The node as a Parser `send`: no `&.` and no literal block.
+priv fn send(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { .None } else { .Some(call) }
+}
+
+/// `ACCEPTABLE_ARG_TYPES`
+priv fn is_acceptable(kind: prism.Kind) -> bool {
+    kind is .HashNode | .KeywordHashNode | .SplatNode | .ForwardingArgumentsNode
+}
+
+/// `Node#const_name`: the scope of `foo::Bar` is empty.
+priv fn const_name(node: prism.Node) -> Option<str> {
+    if node.as_constant_read_node() is .Some(constant) { return .Some(std.text.from_utf8_lossy(constant.name().as_slice())) }
+    let path = node.as_constant_path_node()?
+    let name = if path.name() is .Some(name) { std.text.from_utf8_lossy(name.as_slice()) } else { "" }
+    let .Some(scope) = path.parent() else { return .Some(move name) }
+    .Some("${const_name(scope) ?? ""}::${name}")
+}
+
+/// `heredoc?`: whether the node or one below it is a heredoc.
+priv fn holds_heredoc(node: prism.Node) -> bool {
+    for at in node.index()..node.end() {
+        if rn.cops.util.heredoc.heredoc(node.t.at(at)).is_some() { return true }
     }
-    let parts: Vec<str> = [(self_.text(self__cx, recv))]
-    if rs.seq.first(new_args) is .Some(m) { parts.push(self_.text(self__cx, m)) }
-    let arguments = rs.seq.join(parts, ", ")
-    let text = if self_.parenthesize(self__cx, call, parent) { "${method}(${arguments})" } else { "${method} ${arguments}" }
-    let (b, e) = rn.shapes.send_range(call)
-    .Some(Correction.Replace(b, e, move text))
+    false
 }
 
 /// `parenthesized?`: `loc.end` is `)`.
-pub fn parenthesized(call: prism.CallNode) -> bool {
-    (match call.closing_loc() { .Some(l) => l.as_slice() == b")", .None => false })
-}
-
-pub fn parenthesize_at(self__cx: WalkerCx, self_: Walker, j: Option<u64>) -> Option<Kind> { (match j { .Some(j) => Option.Some(self_.stack[j].kind), .None => Option<Kind>.None }) }
+priv fn is_parenthesized(call: prism.CallNode) -> bool { call.closing_loc() is .Some(closing) && closing.as_slice() == b")" }

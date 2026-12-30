@@ -1,0 +1,92 @@
+/// `Node#right_sibling`: what comes after a node among its Parser parent's
+/// children, for nodes that stand where a call can.
+namespace rn.cops.util.right_sibling
+
+@derive(Copy)
+pub struct Sibling {
+    pub start: u64
+    /// `None` for the nodes Parser puts round others: a `begin` of several
+    /// statements, or the `rescue` or `ensure` of a body.
+    pub id: Option<u32>
+}
+
+/// The right sibling of node `id`. `None` for a last child and for `nil`.
+pub fn of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Sibling> {
+    let parent = nodes.parent(id)?
+    match nodes.kind(parent) {
+        .StatementsNode => {
+            if following(nodes, id) is .Some(next) { return .Some(alone(next)) }
+            // The last of several is in a `begin` of their own.
+            if parent + 1 == id { after_body(nodes, parent) } else { .None }
+        }
+        .ArgumentsNode => {
+            if following(nodes, id) is .Some(next) { return .Some(alone(next)) }
+            let block = following(nodes, parent)?
+            if block.kind() == .BlockArgumentNode { .Some(alone(block)) } else { .None }
+        }
+        .IfNode => {
+            // Without a body the sibling is `nil`, whatever the `else`.
+            let next = following(nodes, id)?
+            if next.kind() == .StatementsNode { sibling(next) } else { .None }
+        }
+        .UnlessNode => body(nodes.node(parent).as_unless_node()?.else_clause()?.statements())
+        .RescueModifierNode => if parent + 1 == id { .Some(Sibling { start: nodes.node(parent).as_rescue_modifier_node()?.keyword_loc().start(), id: .None }) } else { .None }
+        .RescueNode => {
+            // The exceptions are in an `array`.
+            let exceptions = nodes.node(parent).as_rescue_node()?.exceptions()
+            let next = following(nodes, id)?
+            if exceptions.last()?.index() >= next.index() { .Some(alone(next)) } else { .None }
+        }
+        .ArrayNode | .AssocNode | .AndNode | .OrNode | .RangeNode | .FlipFlopNode | .MatchPredicateNode | .MatchRequiredNode => sibling(following(nodes, id)?)
+        .WhileNode | .UntilNode | .ForNode | .CaseNode | .CaseMatchNode | .WhenNode | .ClassNode | .SingletonClassNode => sibling(following(nodes, id)?)
+        _ => .None
+    }
+}
+
+/// The node after `id` in the same Prism parent.
+priv fn following(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.Node> {
+    let next = nodes.end(id)
+    if next.to_u64() < nodes.len() && nodes.parent(next) == nodes.parent(id) { .Some(nodes.node(next)) } else { .None }
+}
+
+/// The sibling of the body that is the one statement in `statements`.
+priv fn after_body(nodes: rn.cops.nodes.NodeIndex, statements: u32) -> Option<Sibling> {
+    let owner = nodes.node(nodes.parent(statements)?)
+    match owner.kind() {
+        .IfNode => {
+            let next = following(nodes, statements)?
+            if next.as_else_node() is .Some(other) { body(other.statements()) } else { .Some(alone(next)) }
+        }
+        // Parser has the `else` of an `unless` first.
+        .ElseNode => body(nodes.parent_node(owner.index())?.as_unless_node()?.statements())
+        .BeginNode => {
+            let next = following(nodes, statements)?
+            if next.kind() == .RescueNode { return .Some(alone(next)) }
+            body(owner.as_begin_node()?.ensure_clause()?.statements())
+        }
+        _ => .None
+    }
+}
+
+priv fn sibling(node: prism.Node) -> Option<Sibling> {
+    if node.as_statements_node() is .Some(statements) { return body(.Some(statements)) }
+    if node.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_none() { return .Some(Sibling { start: handled_start(block) ?? node.location().start(), id: .None }) }
+    .Some(alone(node))
+}
+
+priv fn alone(node: prism.Node) -> Sibling { Sibling { start: node.location().start(), id: .Some(node.index()) } }
+
+/// A body: its one statement, or a `begin`.
+priv fn body(statements: Option<prism.StatementsNode>) -> Option<Sibling> {
+    let list = statements?.body()
+    let first = list.first()?
+    .Some(Sibling { start: first.location().start(), id: if list.len() == 1 { .Some(first.index()) } else { .None } })
+}
+
+/// Where the Parser `rescue` or `ensure` of a class body starts. Prism's node
+/// starts at `class`.
+priv fn handled_start(block: prism.BeginNode) -> Option<u64> {
+    if body(block.statements()) is .Some(first) { return .Some(first.start) }
+    if block.rescue_clause() is .Some(clause) { return .Some(clause.location().start()) }
+    .Some(block.ensure_clause()?.location().start())
+}

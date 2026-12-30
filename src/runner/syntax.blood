@@ -32,19 +32,19 @@ pub fn parser_reads_differently(plan: rn.runner.selection.ConfigPlan, raw: [u8],
         || (plan.whitequark && (non_ascii_constant(raw, parse) || continued_end_marker(raw) || dash_digit_global(raw)))
 }
 
-priv fn find(raw: [u8], needle: [u8]) -> Option<u64> {
-    let at = std.bytes.find(raw, 0, raw.len(), needle)
-    if at + needle.len() <= raw.len() { .Some(at) } else { .None }
+/// Where `needle` next is, from `from` on.
+priv fn find(raw: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    let at = std.bytes.find(raw, from, raw.len(), needle)
+    if at < raw.len() { .Some(at) } else { .None }
 }
 
 /// `#$-` and a digit anywhere (in a single-quoted string or a comment too,
 /// which only sends a file to the bridge that didn't need it).
 pub fn dash_digit_global(raw: [u8]) -> bool {
     let from: u64 = 0
-    while find(raw[from..], b"#\x24-") is .Some(i) {
-        let at = from + i + 3
-        if at < raw.len() && rs.byte.is_ascii_digit(raw[at]) { return true }
-        from = at
+    while find(raw, from, b"#\x24-") is .Some(at) {
+        from = at + 3
+        if from < raw.len() && std.text.is_ascii_digit(raw[from]) { return true }
     }
     false
 }
@@ -63,12 +63,12 @@ const CONSTANTS: [prism.Kind; 8] = [
 /// The tree, not the text, decides, since such names may be in strings
 /// or comments; a file without any byte from 0x80 up has none.
 pub fn non_ascii_constant(raw: [u8], parse: prism.Tree) -> bool {
-    if rs.bytes.is_ascii(raw) { return false }
+    if std.bytes.find_non_ascii(raw, 0, raw.len()) == raw.len() { return false }
     let nodes = rn.cops.nodes.NodeIndex.of_tree(parse)
     for id in nodes.ids_of_any(CONSTANTS) {
         if constant_name(nodes.node(id)) is .Some(name) {
             let bytes = name.as_slice()
-            if bytes.len() > 0 && bytes[0] >= 0x80 { return true }
+            if !bytes.is_empty() && bytes[0] >= 0x80 { return true }
         }
     }
     false
@@ -89,8 +89,7 @@ priv fn constant_name(node: prism.Node) -> Option<prism.ConstantId> {
 /// An `__END__` line right after a line ending in a backslash.
 pub fn continued_end_marker(raw: [u8]) -> bool {
     let from: u64 = 0
-    while find(raw[from..], b"\n__END__") is .Some(i) {
-        let at = from + i
+    while find(raw, from, b"\n__END__") is .Some(at) {
         from = at + 1
         let rest = raw[at + 8..]
         let ends_line = rest.is_empty() || std.bytes.starts_with(rest, b"\n") || std.bytes.starts_with(rest, b"\r\n")
@@ -99,7 +98,7 @@ pub fn continued_end_marker(raw: [u8]) -> bool {
     false
 }
 
-priv fn word(b: u8) -> bool { rs.byte.is_ascii_alphanumeric(b) || b == '_' || b >= 0x80 }
+priv fn word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 0x80 }
 
 /// `_1`..`_9` (not part of a longer name), then Parser's horizontal
 /// whitespace (space, tab, CR, form feed, vertical tab) or
@@ -331,8 +330,6 @@ priv fn dash_follows(content: [u8], at: u64) -> bool {
     at < content.len() && content[at] == '-' && !(at + 1 < content.len() && content[at + 1] == ']') && !std.bytes.starts_with(content[at + 1..], b"&&")
 }
 
-priv fn byte_in(b: Option<u8>, low: u8, high: u8) -> bool { if b is .Some(c) { c >= low && c <= high } else { false } }
-
 /// Why Ruby might reject a regexp literal Oniguruma accepts, if it might.
 priv fn regexp_doubt(content: [u8], extended: bool, other_encoding: bool) -> Option<str> needs { rx.Cache } {
     // The `n`, `e` and `s` flags change the encoding Ruby compiles in
@@ -340,81 +337,103 @@ priv fn regexp_doubt(content: [u8], extended: bool, other_encoding: bool) -> Opt
     // told, so any such regexp is a doubt.
     if other_encoding { return .Some("a regexp with the n, e or s flag") }
     if lookbehind_doubt(content, extended, inline_extended(content)) { return .Some("a regexp with a look-behind Ruby may reject") }
-    let range_end = "a regexp with a character type as a range end"
-    // Character-class state: nesting depth, whether the next item is the
-    // class's first (where `]` and `-` are literal), and whether the
-    // previous item was a `-` that can start a range.
-    let depth: u64 = 0
-    let first = false
-    let after_dash = false
-    // Onigmo rejects a character type (`\w`, `\p{L}`, `[:alpha:]`) as
-    // either end of a range: `[\w-a]` and `[a-\w]` are errors, `[\w-]`
-    // and `[-\w]` are not. Oniguruma accepts some of these. A nested class
-    // counts too (Onigmo takes most, but a doubt only costs a bridge trip).
-    let i: u64 = 0
-    while i < content.len() {
-        let c = content[i]
-        if c == '\\' {
-            let e = rs.seq.get(content, i + 1)
-            let len: u64 = 2
-            let class_like = false
-            if e is .Some(b) {
-                if b == 'M' || b == 'C' || b == 'c' { return .Some("a regexp with a control or meta escape") }
-                // `\p{...}`: Oniguruma's Unicode tables are newer than
-                // Ruby's, so it knows property names Ruby rejects; only
-                // long-standing names count as known.
-                if b == 'p' || b == 'P' {
-                    let .Some(end) = known_property_end(content, i) else { return .Some("a regexp with a \\p{...} property Ruby may not know") }
-                    len = end - i
-                }
-                if b >= 0x80 { return .Some("a regexp escaping a non-ASCII character") }
-                let next = rs.seq.get(content, i + 2)
-                if b == 'x' && (byte_in(next, '8', '9') || byte_in(next, 'a', 'f') || byte_in(next, 'A', 'F')) {
-                    return .Some("a regexp with a \\x escape over 0x7F")
-                }
-                if b >= '2' && b <= '7' && byte_in(next, '0', '7') && byte_in(rs.seq.get(content, i + 3), '0', '7') {
-                    return .Some("a regexp with an octal escape over 0x7F")
-                }
-                class_like = rs.seq.contains(b"dDwWsShHpP", b)
-            }
-            if depth > 0 && class_like && (after_dash || dash_follows(content, i + len)) { return .Some(range_end) }
-            after_dash = false
-            first = false
-            i += len
-            continue
-        }
-        if c == '[' {
-            if depth > 0 && after_dash { return .Some(range_end) }
-            depth += 1
-            i += 1
-            if i < content.len() && content[i] == '^' { i += 1 }
-            first = true
-            after_dash = false
-            continue
-        }
-        if depth > 0 {
-            if c == ']' && !first {
-                depth -= 1
-                if depth > 0 && dash_follows(content, i + 1) { return .Some(range_end) }
-                after_dash = false
-            } else {
-                after_dash = c == '-' && !first
-            }
-            first = false
-        }
-        i += 1
-    }
-    let .Some(text) = rs.bytes.utf8(content) else { return .Some("a regexp that isn't valid UTF-8") }
+    let doubt = class_doubt(content)
+    if doubt.is_some() { return doubt }
+    let .Ok(text) = try std.text.from_utf8_slice(content) else { return .Some("a regexp that isn't valid UTF-8") }
     if inverted_interval(content) || rx.compile(text, if extended { 2 } else { 0 }).is_err() {
         return .Some("a regexp Oniguruma rejects, which Ruby's Onigmo may accept")
     }
     .None
 }
 
+const TYPE_IN_RANGE: str = "a regexp with a character type as a range end"
+
+/// A doubt about an escape or a character class.
+///
+/// Onigmo rejects a character type (`\w`, `\p{L}`, `[:alpha:]`) as
+/// either end of a range: `[\w-a]` and `[a-\w]` are errors, `[\w-]`
+/// and `[-\w]` are not. Oniguruma accepts some of these. A nested class
+/// counts too (Onigmo takes most, but a doubt only costs a bridge trip).
+priv fn class_doubt(content: [u8]) -> Option<str> {
+    // How many classes are open, whether the next item is the innermost
+    // one's first (where `]` and `-` are literal), and whether the item
+    // before was a `-` that can start a range.
+    let depth: u64 = 0
+    let first = false
+    let after_dash = false
+    let i: u64 = 0
+    while i < content.len() {
+        let c = content[i]
+        if c == '\\' {
+            let escape = match read_escape(content, i) {
+                .Ok(read) => read
+                .Err(doubt) => return .Some(doubt.clone())
+            }
+            if depth > 0 && escape.is_type && (after_dash || dash_follows(content, escape.end)) { return .Some(TYPE_IN_RANGE) }
+            after_dash = false
+            first = false
+            i = escape.end
+            continue
+        }
+        i += 1
+        if c == '[' {
+            if depth > 0 && after_dash { return .Some(TYPE_IN_RANGE) }
+            depth += 1
+            if i < content.len() && content[i] == '^' { i += 1 }
+            first = true
+            after_dash = false
+        } else if depth > 0 {
+            if c == ']' && !first {
+                depth -= 1
+                if depth > 0 && dash_follows(content, i) { return .Some(TYPE_IN_RANGE) }
+                after_dash = false
+            } else {
+                after_dash = c == '-' && !first
+            }
+            first = false
+        }
+    }
+    .None
+}
+
+/// An escape in a regexp.
+@derive(Copy)
+priv struct Escape {
+    /// Where it ends.
+    end: u64
+    /// It stands for a character type (`\w`, `\p{L}`).
+    is_type: bool
+}
+
+/// The escape at `content[i]`, or a doubt about it.
+priv fn read_escape(content: [u8], i: u64) -> Result<Escape, str> {
+    let end = i + 2
+    if end > content.len() { return .Ok(Escape { end, is_type: false }) }
+    let b = content[i + 1]
+    if b >= 0x80 { return .Err("a regexp escaping a non-ASCII character") }
+    let digits = content[end..]
+    match b {
+        'M' | 'C' | 'c' => .Err("a regexp with a control or meta escape")
+        // Oniguruma's Unicode tables are newer than Ruby's, so it knows
+        // property names Ruby rejects; only long-standing names count as
+        // known.
+        'p' | 'P' => match known_property_end(content, i) {
+            .Some(close) => .Ok(Escape { end: close, is_type: true })
+            .None => .Err("a regexp with a \\p{...} property Ruby may not know")
+        }
+        'x' if !digits.is_empty() && std.text.is_ascii_hexdigit(digits[0]) && digits[0] >= '8' => .Err("a regexp with a \\x escape over 0x7F")
+        _ if b >= '2' && b <= '7' && digits.len() >= 2 && is_octal(digits[0]) && is_octal(digits[1]) => .Err("a regexp with an octal escape over 0x7F")
+        'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'h' | 'H' => .Ok(Escape { end, is_type: true })
+        _ => .Ok(Escape { end, is_type: false })
+    }
+}
+
+priv fn is_octal(b: u8) -> bool { b >= '0' && b <= '7' }
+
 priv fn number(re: [u8], mut i: u64) -> Option<u64> {
     let start = i
     let n: u64 = 0
-    while i < re.len() && rs.byte.is_ascii_digit(re[i]) {
+    while i < re.len() && std.text.is_ascii_digit(re[i]) {
         n = std.num.min(n, 1000000000000) * 10 + (re[i] - '0').to_u64()
         i += 1
     }
@@ -461,15 +480,15 @@ priv fn known_property_end(content: [u8], i: u64) -> Option<u64> {
     let from = i + 3
     if from < close && content[from] == '^' { from += 1 }
     if from == close || content[from] == ' ' || content[close - 1] == ' ' { return .None }
-    let norm: Vec<u8> = [32]
+    let norm: Vec<u8> = [' ']
     for b in content[from..close] {
         if b == ' ' || b == '_' || b == '-' { continue }
-        if !rs.byte.is_ascii_alphanumeric(b) { return .None }
-        norm.push(rs.byte.to_ascii_lowercase(b))
+        if !std.text.is_ascii_alnum(b) { return .None }
+        norm.push(std.text.ascii_lower(b))
     }
     if norm.len() == 1 { return .None }
-    norm.push(32)
-    if find(KNOWN_PROPERTIES, norm).is_some() { .Some(close + 1) } else { .None }
+    norm.push(' ')
+    if find(KNOWN_PROPERTIES, 0, norm).is_some() { .Some(close + 1) } else { .None }
 }
 
 /// Onigmo only takes a look-behind (`(?<=...)`, `(?<!...)`) whose
@@ -484,11 +503,10 @@ priv fn known_property_end(content: [u8], i: u64) -> Option<u64> {
 /// `(?<=` ignores escapes: a doubt only costs a bridge trip.
 priv fn lookbehind_doubt(content: [u8], extended: bool, inline_x: bool) -> bool {
     let from: u64 = 0
-    while find(content[from..], b"(?<") is .Some(off) {
-        let k = from + off
-        from = k + 1
-        if k + 3 >= content.len() || (content[k + 3] != '=' && content[k + 3] != '!') { continue }
-        if inline_x || !fixed_length(content, k + 4, extended) { return true }
+    while find(content, from, b"(?<") is .Some(at) {
+        from = at + 3
+        if from >= content.len() || (content[from] != '=' && content[from] != '!') { continue }
+        if inline_x || !fixed_length(content, from + 1, extended) { return true }
     }
     false
 }
@@ -516,7 +534,7 @@ priv fn fixed_length(content: [u8], from: u64, extended: bool) -> bool {
             if b == 'p' || b == 'P' {
                 let .Some(end) = known_property_end(content, j) else { return false }
                 j = end
-            } else if rs.seq.contains(b"wWdDsShHbBAGntrfvea", b) || rs.byte.is_ascii_punctuation(b) {
+            } else if std.bytes.find_byte_opt(b"wWdDsShHbBAGntrfvea", b).is_some() || is_punctuation(b) {
                 j += 2
             } else {
                 return false
@@ -531,13 +549,15 @@ priv fn fixed_length(content: [u8], from: u64, extended: bool) -> bool {
     false
 }
 
+priv fn is_punctuation(b: u8) -> bool { b > ' ' && b < 0x7F && !std.text.is_ascii_alnum(b) }
+
 /// Whether an inline option group turns extended mode on somewhere
 /// (`(?x)`, `(?mx:...)`, `(?x-i)`); an `x` after a `-` turns it off, but
 /// counting that too only costs a bridge trip.
 priv fn inline_extended(content: [u8]) -> bool {
     let from: u64 = 0
-    while find(content[from..], b"(?") is .Some(off) {
-        from += off + 2
+    while find(content, from, b"(?") is .Some(at) {
+        from = at + 2
         let j = from
         while j < content.len() && ((content[j] >= 'a' && content[j] <= 'z') || content[j] == '-') {
             if content[j] == 'x' { return true }

@@ -38,98 +38,71 @@ pub const RAW_BYTE_BASE: u32 = 0xF700
 /// part of valid UTF-8, and each byte of a character in U+F700..U+F7FF, is
 /// the character `RAW_BYTE_BASE + byte`. Lossless: [`unspell`] gives the
 /// bytes back.
-pub fn spell(bytes: [u8]) -> str {
+pub fn spell(bytes: [u8]) -> str { spelled(bytes, true) }
+
+/// The bytes a [`spell`]ed text stands for.
+pub fn unspell(s: str) -> Vec<u8> { unspelled(s, RAW_BYTE_BASE) }
+
+/// `bytes` with invalid bytes spelled, and, with `escape_raw`, the bytes of
+/// characters in the raw range too.
+priv fn spelled(bytes: [u8], escape_raw: bool) -> str {
     let out = ""
-    spell_into(mut out, bytes)
-    out
-}
-
-/// [`spell`], appending to `out`.
-pub fn spell_into(mut out: str, bytes: [u8]) {
-    push_spelled(mut out, bytes, true)
-}
-
-/// Appends `bytes` with invalid bytes spelled, and, with `escape_raw`, the
-/// bytes of characters in the raw range too.
-priv fn push_spelled(mut out: str, bytes: [u8], escape_raw: bool) {
-    let n = bytes.len()
     let start: u64 = 0
-    let i = std.bytes.find_non_ascii(bytes, 0, n)
-    while i < n {
-        match try std.bytes.decode_utf8_at(bytes, i) {
-            .Ok(d) => {
-                let c: u32 = d.c
-                if escape_raw && is_raw(c) {
-                    push_valid(mut out, bytes[start..i])
-                    for k in i..i + d.len { std.text.push_scalar(mut out, raw_char(bytes[k])) }
-                    start = i + d.len
-                }
-                i += d.len
-            }
-            .Err(_) => {
-                push_valid(mut out, bytes[start..i])
-                std.text.push_scalar(mut out, raw_char(bytes[i]))
-                i += 1
-                start = i
-            }
+    let at = std.bytes.find_non_ascii(bytes, 0, bytes.len())
+    while at < bytes.len() {
+        let len: u64 = 1
+        let plain = false
+        if (try std.bytes.decode_utf8_at(bytes, at)) is .Ok(found) {
+            let c: u32 = found.c
+            len = found.len
+            plain = !(escape_raw && c >= RAW_BYTE_BASE && c <= RAW_BYTE_BASE + 0xFF)
         }
+        if !plain {
+            push_valid(mut out, bytes[start..at])
+            for b in bytes[at..at + len] { std.text.push_scalar(mut out, RAW_BYTE_BASE + b.to_u32()) }
+            start = at + len
+        }
+        at += len
     }
-    push_valid(mut out, bytes[start..n])
+    push_valid(mut out, bytes[start..])
+    out
 }
 
 priv fn push_valid(mut out: str, bytes: [u8]) {
     if (try std.text.push_utf8(mut out, bytes)).is_err() { rs.panic("valid UTF-8 run") }
 }
 
-priv fn raw_char(b: u8) -> u32 { RAW_BYTE_BASE + b.to_u32() }
-
-priv fn is_raw(c: u32) -> bool { c >= RAW_BYTE_BASE && c <= RAW_BYTE_BASE + 0xFF }
-
-priv fn is_path_raw(c: u32) -> bool { c >= RAW_BYTE_BASE + 0x80 && c <= RAW_BYTE_BASE + 0xFF }
-
-/// The byte offset of the first character of `s` in `lo..=hi`, all of which
-/// are three bytes long with lead byte 0xEF; `s.len()` when there is none.
-priv fn find_private(s: str, lo: u32, hi: u32) -> u64 {
-    let b: [u8] = s
-    let n = b.len()
-    let i = std.bytes.find_byte(b, 0, n, 0xEFu8)
-    while i + 2 < n {
-        let c = 0xF000u32 | ((b[i + 1].to_u32() & 0x3F) << 6) | (b[i + 2].to_u32() & 0x3F)
-        if c >= lo && c <= hi { return i }
-        i = std.bytes.find_byte(b, i + 3, n, 0xEFu8)
+/// The bytes `s` stands for, where the characters from `lowest` to
+/// `RAW_BYTE_BASE + 0xFF` stand for one each.
+priv fn unspelled(s: str, lowest: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let from: u64 = 0
+    loop {
+        let at = find_raw(s, from, lowest)
+        out.push_bytes(s[from..at])
+        if at == s.len() { return out }
+        out.push((private_at(s, at) - RAW_BYTE_BASE).to_u8())
+        from = at + 3
     }
-    n
 }
 
-priv fn unspell_range(s: str, lo: u32) -> Vec<u8> {
-    let b: [u8] = s
-    let n = b.len()
-    let out: Vec<u8> = Vec.with_capacity(n)
-    let i: u64 = 0
-    while i < n {
-        if b[i] == 0xEFu8 && i + 2 < n {
-            let c = 0xF000u32 | ((b[i + 1].to_u32() & 0x3F) << 6) | (b[i + 2].to_u32() & 0x3F)
-            if c >= lo && c <= RAW_BYTE_BASE + 0xFF {
-                out.push((c - RAW_BYTE_BASE).to_u8())
-                i += 3
-                continue
-            }
-        }
-        out.push(b[i])
-        i += 1
+/// The byte offset of the first character of `s` from `from` on in
+/// `lowest..=RAW_BYTE_BASE + 0xFF`, all of which are three bytes long with
+/// lead byte 0xEF; `s.len()` when there is none.
+priv fn find_raw(s: [u8], from: u64, lowest: u32) -> u64 {
+    let at = std.bytes.find_byte(s, from, s.len(), 0xEF)
+    while at < s.len() {
+        let c = private_at(s, at)
+        if c >= lowest && c <= RAW_BYTE_BASE + 0xFF { return at }
+        at = std.bytes.find_byte(s, at + 3, s.len(), 0xEF)
     }
-    out
+    at
 }
 
-/// The bytes a [`spell`]ed text stands for.
-pub fn unspell(s: str) -> Vec<u8> {
-    if find_private(s, RAW_BYTE_BASE, RAW_BYTE_BASE + 0xFF) == s.len() {
-        let out: Vec<u8> = Vec.with_capacity(s.len())
-        out.push_str(s)
-        return out
-    }
-    unspell_range(s, RAW_BYTE_BASE)
-}
+/// The three-byte character at `at`, whose lead byte is 0xEF.
+priv fn private_at(s: [u8], at: u64) -> u32 { 0xF000 | (s[at + 1].to_u32() & 0x3F) << 6 | (s[at + 2].to_u32() & 0x3F) }
+
+// ---- paths ----
 
 /// A command-line argument or path as text: valid UTF-8 as is, otherwise
 /// with each byte that is not part of valid UTF-8 spelled as
@@ -139,46 +112,30 @@ pub fn unspell(s: str) -> Vec<u8> {
 /// so a valid name reads exactly as the UTF-8 string upstream holds and
 /// meets configuration strings (`Exclude`, `inherit_from`, ...) as is.
 /// Only bytes 0x80..0xFF can be invalid, so a spelling uses U+F780..U+F7FF;
-/// [`os_path`] reads those back as bytes, and falls back to the text itself
+/// [`fs_path`] reads those back as bytes, and falls back to the text itself
 /// for the rare valid name that holds such a character.
-pub fn os_text(a: [u8]) -> str {
-    let out = ""
-    push_spelled(mut out, a, false)
-    out
-}
-
-/// A character an [`os_text`] spelling may use for a raw byte.
-pub fn is_path_raw_char(c: u32) -> bool { is_path_raw(c) }
-
-priv fn has_path_raw(s: str) -> bool {
-    find_private(s, RAW_BYTE_BASE + 0x80, RAW_BYTE_BASE + 0xFF) < s.len()
-}
+pub fn os_text(path: [u8]) -> str { spelled(path, false) }
 
 /// The bytes an [`os_text`] spelling (or a substring of one) stands for.
-pub fn path_bytes(s: str) -> Vec<u8> {
-    if !has_path_raw(s) {
-        let out: Vec<u8> = Vec.with_capacity(s.len())
-        out.push_str(s)
-        return out
-    }
-    unspell_range(s, RAW_BYTE_BASE + 0x80)
-}
+pub fn path_bytes(s: str) -> Vec<u8> { unspelled(s, LOWEST_PATH_RAW) }
 
-priv fn valid_utf8(b: [u8]) -> bool { (try std.bytes.validate_utf8(b)).is_ok() }
+/// The first character an [`os_text`] spelling may use for a raw byte.
+priv const LOWEST_PATH_RAW: u32 = 0xF780
+
+/// A character an [`os_text`] spelling may use for a raw byte.
+pub fn is_path_raw_char(c: u32) -> bool { c >= LOWEST_PATH_RAW && c <= RAW_BYTE_BASE + 0xFF }
+
+priv fn has_path_raw(s: str) -> bool { find_raw(s, 0, LOWEST_PATH_RAW) < s.len() }
+
+priv fn is_valid_utf8(bytes: [u8]) -> bool { (try std.bytes.validate_utf8(bytes)).is_ok() }
 
 /// Whether the [`os_text`] spelling `s` stands for bytes that are not
 /// valid UTF-8: the bytes of the path [`fs_path`] finds, so an existing
 /// valid name holding U+F780..U+F7FF is valid.
-pub fn path_is_raw(s: str) -> bool needs { std.sys.Fs } {
-    if !has_path_raw(s) { return false }
-    let bytes = fs_bytes(s)
-    !valid_utf8(bytes)
-}
+pub fn path_is_raw(s: str) -> bool needs { std.sys.Fs } { has_path_raw(s) && !is_valid_utf8(fs_bytes(s)) }
 
-/// The path an [`os_text`] spelling (or a substring of one) stands for.
-pub fn os_path(s: str) -> std.path.OsPath needs { std.sys.Fs } { fs_path(s) }
-
-/// [`os_path`], for handing a spelled path to the filesystem. A valid name
+/// The path an [`os_text`] spelling (or a substring of one) stands for, to
+/// hand to the filesystem. A valid name
 /// may hold a character in U+F780..U+F7FF itself, so each component that
 /// holds one is read as the bytes it would stand for when those name
 /// something (below the components resolved so far), else as its text when
@@ -189,12 +146,79 @@ pub fn os_path(s: str) -> std.path.OsPath needs { std.sys.Fs } { fs_path(s) }
 /// text.)
 pub fn fs_path(s: str) -> std.path.OsPath needs { std.sys.Fs } {
     if !has_path_raw(s) { return std.path.OsPath.from_str(s) }
-    let (bytes, _) = resolve(s)
-    std.path.OsPath.from_bytes(bytes)
+    std.path.OsPath.from_bytes(resolve(s).bytes)
 }
 
-priv fn names_something(path: [u8]) -> bool needs { std.sys.Fs } {
+/// The bytes of the path [`fs_path`] finds for `s`: for printing a path
+/// that exists (a valid name holding U+F780..U+F7FF prints as itself).
+pub fn fs_bytes(s: str) -> Vec<u8> needs { std.sys.Fs } {
+    if !has_path_raw(s) { return std.bytes.of_str(s) }
+    let found = resolve(s)
+    found.bytes
+}
+
+/// The bytes `s` stands for when it spells a path that is not valid UTF-8
+/// (a component that exists only as raw bytes; later components, which
+/// may not exist, such as a glob, read as [`fs_path`] reads them). `None`
+/// for text, including text that holds U+F780..U+F7FF itself.
+pub fn raw_path_bytes(s: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !has_path_raw(s) { return .None }
+    let found = resolve(s)
+    if found.is_raw { .Some(found.bytes) } else { .None }
+}
+
+priv struct Resolved {
+    bytes: Vec<u8>
+    /// A component read as raw bytes names something that exists, so the
+    /// text really spells a path that is not valid UTF-8, rather than text
+    /// that happens to hold U+F780..U+F7FF.
+    is_raw: bool
+}
+
+priv fn resolve(s: str) -> Resolved needs { std.sys.Fs } {
+    let found = Resolved { bytes: Vec.with_capacity(s.len()), is_raw: false }
+    let parts = s.split("/")
+    for i in 0..parts.len() {
+        if i > 0 { found.bytes.push('/') }
+        if !has_path_raw(parts[i]) {
+            found.bytes.push_str(parts[i])
+            continue
+        }
+        let raw = path_bytes(parts[i])
+        let name = if names_something(found.bytes, raw) {
+            raw
+        } else if names_something(found.bytes, parts[i]) {
+            std.bytes.of_str(parts[i])
+        } else if spelled_entry(found.bytes, parts[i]) is .Some(entry) {
+            // A name mixing both (`x\u{F7FF}\xFE`).
+            entry.clone()
+        } else {
+            found.bytes.push_bytes(raw)
+            continue
+        }
+        if !is_valid_utf8(name) { found.is_raw = true }
+        found.bytes.push_bytes(name)
+    }
+    found
+}
+
+priv fn names_something(dir: [u8], name: [u8]) -> bool needs { std.sys.Fs } {
+    let path = dir.to_vec()
+    path.push_bytes(name)
     (try std.sys.Fs.stat_os(std.path.OsPath.from_bytes(path))).is_ok()
+}
+
+/// The entry of the directory `dir` that `name` spells.
+priv fn spelled_entry(dir: [u8], name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let here: [u8] = b"."
+    let listing = list_dir(if dir.is_empty() { here } else { dir })?
+    for entry in listing.entries {
+        if entry.name == name { return .Some(std.bytes.of_str(entry.name)) }
+    }
+    for entry in listing.invalid {
+        if os_text(entry) == name { return .Some(entry.clone()) }
+    }
+    .None
 }
 
 /// The entries of the directory at `path`, whose name may be any bytes;
@@ -206,85 +230,7 @@ pub fn list_dir(path: [u8]) -> Option<std.os.DirListing> needs { std.sys.Fs } {
     let .Ok(fd) = try std.sys.Fs.open_os(std.path.OsPath.from_bytes(path), .Read) else { return .None }
     let listing = (try std.sys.Fs.list_lossless("/proc/self/fd/${fd.borrow().raw_fd()}")).ok()
     std.sys.Fs.close_quiet(move fd)
-    move listing
-}
-
-/// The entry of the directory `dir` that `part` spells.
-priv fn spelled_entry(dir: [u8], part: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let here: [u8] = b"."
-    let .Some(listing) = list_dir(if dir.is_empty() { here } else { dir }) else { return .None }
-    for e in listing.entries {
-        if e.name == part {
-            let name: Vec<u8> = []
-            name.push_str(e.name)
-            return .Some(name)
-        }
-    }
-    for n in listing.invalid {
-        if os_text(n) == part { return .Some(n.clone()) }
-    }
-    .None
-}
-
-/// [`fs_path`]'s bytes, and whether a component read as raw bytes names
-/// something that exists (so `s` really spells a path that is not valid
-/// UTF-8, rather than text that happens to hold U+F780..U+F7FF).
-priv fn resolve(s: str) -> (Vec<u8>, bool) needs { std.sys.Fs } {
-    let out: Vec<u8> = Vec.with_capacity(s.len())
-    let raw_found = false
-    let parts = rs.text.split(s, "/")
-    for i in 0..parts.len() {
-        if i > 0 { out.push('/') }
-        let part: str = parts[i].to_owned()
-        if !has_path_raw(part) {
-            out.push_str(part)
-            continue
-        }
-        let raw = out.clone()
-        let bytes = path_bytes(part)
-        raw.push_bytes(bytes)
-        if names_something(raw) {
-            if !valid_utf8(bytes) { raw_found = true }
-            out = move raw
-            continue
-        }
-        let text = out.clone()
-        text.push_str(part)
-        if names_something(text) {
-            out = move text
-            continue
-        }
-        // A name mixing both (`x\u{F7FF}\xFE`): the entry that spells it.
-        if spelled_entry(out, part) is .Some(name) {
-            if !valid_utf8(name) { raw_found = true }
-            out.push_bytes(name)
-            continue
-        }
-        out = move raw
-    }
-    (out, raw_found)
-}
-
-/// The bytes `s` stands for when it spells a path that is not valid UTF-8
-/// (a component that exists only as raw bytes; later components, which
-/// may not exist, such as a glob, read as [`fs_path`] reads them). `None`
-/// for text, including text that holds U+F780..U+F7FF itself.
-pub fn raw_path_bytes(s: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    if !has_path_raw(s) { return .None }
-    let (bytes, raw_found) = resolve(s)
-    if raw_found { .Some(bytes.clone()) } else { .None }
-}
-
-/// The bytes of the path [`fs_path`] finds for `s`: for printing a path
-/// that exists (a valid name holding U+F780..U+F7FF prints as itself).
-pub fn fs_bytes(s: str) -> Vec<u8> needs { std.sys.Fs } {
-    if !has_path_raw(s) {
-        let out: Vec<u8> = Vec.with_capacity(s.len())
-        out.push_str(s)
-        return out
-    }
-    let (bytes, _) = resolve(s)
-    bytes.clone()
+    listing
 }
 
 /// Compares two [`os_text`] spellings of paths by the bytes of the files
@@ -292,20 +238,17 @@ pub fn fs_bytes(s: str) -> Vec<u8> needs { std.sys.Fs } {
 /// `Array#sort` order paths). For bare names in a directory, see
 /// [`sorted_names`].
 pub fn cmp_unspelled(a: str, b: str) -> Ordering needs { std.sys.Fs } {
-    if !has_path_raw(a) && !has_path_raw(b) { return std.bytes.cmp(a, b) }
-    let x = fs_bytes(a)
-    let y = fs_bytes(b)
-    std.bytes.cmp(x, y)
+    if !has_path_raw(a) && !has_path_raw(b) { std.bytes.cmp(a, b) } else { std.bytes.cmp(fs_bytes(a), fs_bytes(b)) }
 }
 
 /// A directory's entry names, sorted bytewise (as `Dir.glob` lists them),
 /// as [`os_text`] spellings.
 pub fn sorted_names(move names: Vec<Vec<u8>>) -> Vec<str> {
     names.sort_by { a, b => std.bytes.cmp(a, b) }
-    let out: Vec<str> = Vec.with_capacity(names.len())
-    for n in names { out.push(os_text(n)) }
-    out
+    [os_text(name) for name in names]
 }
+
+// ---- Ruby strings ----
 
 /// A Ruby string encoding, of the two offense messages come in.
 @derive(Copy, Eq)
@@ -316,12 +259,7 @@ pub enum Enc {
 }
 
 /// `Encoding#to_s` on Ruby 3.3.
-pub fn Enc.name(self_: Enc) -> str {
-    match self_ {
-        .Utf8 => "UTF-8"
-        .Binary => "ASCII-8BIT"
-    }
-}
+pub fn Enc.name(enc: Enc) -> str { if enc == .Utf8 { "UTF-8" } else { "ASCII-8BIT" } }
 
 /// A Ruby coderange.
 @derive(Copy, Eq)
@@ -329,6 +267,26 @@ pub enum Cr {
     SevenBit
     Valid
     Broken
+}
+
+/// The true coderange of `bytes` in `enc`.
+priv fn Cr.of(bytes: [u8], enc: Enc) -> Cr {
+    if std.bytes.is_ascii(bytes) {
+        .SevenBit
+    } else if enc == .Binary || is_valid_utf8(bytes) {
+        .Valid
+    } else {
+        .Broken
+    }
+}
+
+/// `ENC_CODERANGE_AND`.
+priv fn Cr.and(a: Cr, b: Cr) -> Option<Cr> {
+    match a {
+        .SevenBit => .Some(b)
+        .Valid => .Some(if b == .SevenBit { .Valid } else { b })
+        .Broken => .None
+    }
 }
 
 /// The Ruby side of a message that is not plain UTF-8 text: its encoding
@@ -356,6 +314,13 @@ pub struct RubyError {
     pub message: str
 }
 
+/// What Ruby prints of it when nothing rescues it, less the place it was
+/// raised: the class follows the first line of the message.
+pub fn RubyError.full_message(error: RubyError) -> str {
+    let end = error.message.find_byte_in(0, error.message.len(), '\n')
+    "${error.message[..end]} (${error.class})${error.message[end..]}"
+}
+
 pub fn RubyError.invalid_byte_sequence(enc: Enc) -> RubyError {
     RubyError { class: "ArgumentError", message: "invalid byte sequence in ${enc.name()}" }
 }
@@ -364,27 +329,18 @@ pub fn RubyError.incompatible(a: Enc, b: Enc) -> RubyError {
     RubyError { class: "Encoding::CompatibilityError", message: "incompatible character encodings: ${a.name()} and ${b.name()}" }
 }
 
+/// The Ruby exception an [`IoError`] carries, if it is one.
+pub fn RubyError.from_io(e: IoError) -> Option<RubyError> { if e is .Ruby(raised) { .Some(raised.clone()) } else { .None } }
+
+impl std.Show for RubyError {
+    fn show(e: RubyError, mut out: str) { out.push(e.message) }
+}
+
 /// What writing output can fail with: the system, or an exception upstream
 /// raises.
 pub enum IoError {
     Sys(std.sys.IoError)
     Ruby(RubyError)
-}
-
-/// As an [`IoError`], the way formatters report it (see
-/// [`RubyError.from_io`]).
-pub fn RubyError.into_io(move self_: RubyError) -> IoError { IoError.Ruby(move self_) }
-
-/// The Ruby exception an [`IoError`] carries, if it is one.
-pub fn RubyError.from_io(e: IoError) -> Option<RubyError> {
-    match e {
-        .Ruby(r) => .Some(r.clone())
-        .Sys(_) => .None
-    }
-}
-
-impl std.Show for RubyError {
-    fn show(x: RubyError, mut s: str) { s.push(x.message) }
 }
 
 /// A Ruby string: bytes, encoding and cached coderange.
@@ -397,143 +353,95 @@ pub struct RStr {
     pub cached: Option<Cr>
 }
 
-/// The true coderange of `bytes` in `enc`.
-pub fn real_cr(bytes: [u8], enc: Enc) -> Cr {
-    if std.bytes.is_ascii(bytes) {
-        Cr.SevenBit
-    } else if enc == Enc.Binary || valid_utf8(bytes) {
-        Cr.Valid
-    } else {
-        Cr.Broken
-    }
-}
-
 /// A UTF-8 string (a literal, a path, a config value).
-pub fn RStr.utf8(bytes: [u8]) -> RStr {
-    RStr { bytes: bytes.to_vec(), enc: Enc.Utf8, cached: .None }
-}
+pub fn RStr.utf8(bytes: [u8]) -> RStr { RStr { bytes: bytes.to_vec(), enc: .Utf8, cached: .None } }
 
-pub fn RStr.new(bytes: [u8], state: State) -> RStr {
-    RStr { bytes: bytes.to_vec(), enc: state.enc, cached: state.cr }
-}
+pub fn RStr.new(bytes: [u8], state: State) -> RStr { RStr { bytes: bytes.to_vec(), enc: state.enc, cached: state.cr } }
 
 /// The state to keep with the bytes.
-pub fn RStr.state(self_: RStr) -> State { State { enc: self_.enc, cr: self_.cached } }
+pub fn RStr.state(s: RStr) -> State { State { enc: s.enc, cr: s.cached } }
 
 /// Whether this is plain UTF-8 text: valid, tagged UTF-8 (or ASCII only),
 /// with nothing cached that is wrong.
-pub fn RStr.is_plain(self_: RStr) -> bool {
-    let real = real_cr(self_.bytes, self_.enc)
-    match self_.enc {
-        .Utf8 => real != Cr.Broken && (match self_.cached { .Some(c) => c == real, .None => true })
-        .Binary => real == Cr.SevenBit
-    }
+pub fn RStr.is_plain(s: RStr) -> bool {
+    let real = Cr.of(s.bytes, s.enc)
+    if s.enc == .Binary { real == .SevenBit } else { real != .Broken && s.cr() == real }
 }
 
 /// `rb_enc_str_coderange`: the cached coderange, or the true one.
-pub fn RStr.cr(self_: RStr) -> Cr {
-    match self_.cached {
-        .Some(c) => c
-        .None => real_cr(self_.bytes, self_.enc)
-    }
+pub fn RStr.cr(s: RStr) -> Cr {
+    if s.cached is .Some(cr) { return cr }
+    Cr.of(s.bytes, s.enc)
 }
 
 /// What a regexp match, `gsub` or `tr` checks first
 /// (`rb_reg_prepare_enc`, `tr_trans`): a UTF-8 string whose coderange is
 /// broken raises `ArgumentError`.
-pub fn RStr.check_regexp(self_: RStr) -> Result<(), RubyError> {
-    if self_.enc == Enc.Utf8 && self_.cr() == Cr.Broken {
-        return .Err(RubyError.invalid_byte_sequence(self_.enc))
-    }
-    .Ok(())
-}
-
-/// `enc_compatible_latter(self, other)` (the encoding `self + other` gets,
-/// `None` when Ruby raises), for non-empty strings.
-pub fn RStr.compatible(self_: RStr, other: RStr) -> Option<Enc> {
-    compatible(self_.enc, self_.cr(), other)
+pub fn RStr.check_regexp(s: RStr) -> Result<(), RubyError> {
+    if s.enc == .Utf8 && s.cr() == .Broken { .Err(RubyError.invalid_byte_sequence(s.enc)) } else { .Ok(()) }
 }
 
 /// `"#{a}#{b}..."` (`rb_str_concat_literals`, appending each part with
 /// `rb_str_buf_append`).
 pub fn RStr.interp(parts: [RStr]) -> Result<RStr, RubyError> {
-    if parts.len() == 0 { return .Ok(RStr.utf8("")) }
+    if parts.is_empty() { return .Ok(RStr.utf8("")) }
     // A new buffer with the first part's encoding and no coderange.
     let out = RStr { bytes: [], enc: parts[0].enc, cached: .None }
-    for p in parts {
-        if RStr.buf_append(mut out, p) is .Err(e) { return .Err(e.clone()) }
-    }
-    .Ok(move out)
+    for part in parts { out.buf_append(part)? }
+    .Ok(out)
 }
 
-/// `rb_str_buf_append(self, other)`.
-priv fn RStr.buf_append(mut self_: RStr, other: RStr) -> Result<(), RubyError> {
-    let other_cr = other.cr()
-    // Fast paths: a 7-bit string, or a valid one of the same encoding,
-    // is appended as bytes, the coderange kept (or combined).
-    if other_cr == Cr.SevenBit {
-        self_.bytes.push_bytes(other.bytes)
-        return .Ok(())
+/// `rb_str_buf_append(s, other)`.
+priv fn RStr.buf_append(mut s: RStr, other: RStr) -> Result<(), RubyError> {
+    let added = other.cr()
+    if added == .SevenBit {
+        // A 7-bit string is appended as bytes, the coderange kept.
+    } else if added == .Valid && s.enc == other.enc {
+        // So is a valid one of the same encoding, the coderange combined.
+        if s.cached is .Some(cr) { s.cached = cr.and(added) }
+    } else {
+        s.enc_cat(other, added)?
     }
-    if other_cr == Cr.Valid && self_.enc == other.enc {
-        self_.bytes.push_bytes(other.bytes)
-        if self_.cached is .Some(c) && c != Cr.Valid {
-            self_.cached = cr_and(.Some(c), .Some(other_cr))
-        }
-        return .Ok(())
+    s.bytes.push_bytes(other.bytes)
+    .Ok(())
+}
+
+/// The encoding and coderange `rb_enc_cr_str_buf_cat` gives the receiver.
+priv fn RStr.enc_cat(mut s: RStr, other: RStr, added: Cr) -> Result<(), RubyError> {
+    // The receiver's coderange is computed when the encodings differ.
+    let own: Option<Cr> = if s.enc != other.enc { .Some(s.cr()) } else { s.cached }
+    if s.enc != other.enc && !(own is .Some(.SevenBit)) && !s.bytes.is_empty() {
+        return .Err(RubyError.incompatible(s.enc, other.enc))
     }
-    // `rb_enc_cr_str_buf_cat`.
-    let str_cr = self_.cached
-    if self_.enc != other.enc && str_cr.is_none() {
-        // The receiver's coderange is computed when either is not 7-bit.
-        str_cr = .Some(real_cr(self_.bytes, self_.enc))
+    s.cached = match own {
+        .Some(.SevenBit) => .Some(added)
+        .Some(.Valid) => .Some(added)
+        _ => .None
     }
-    let receiver_seven = match str_cr { .Some(c) => c == Cr.SevenBit, .None => false }
-    if self_.enc != other.enc && !receiver_seven && other_cr != Cr.SevenBit && !self_.bytes.is_empty() {
-        return .Err(RubyError.incompatible(self_.enc, other.enc))
-    }
-    let enc = self_.enc
-    let cr: Option<Cr> = .None
-    if str_cr is .Some(c) {
-        match c {
-            .SevenBit => {
-                enc = other.enc
-                cr = .Some(other_cr)
-            }
-            .Valid => { cr = .Some(if other_cr == Cr.Broken { Cr.Broken } else { Cr.Valid }) }
-            .Broken => {}
-        }
-    }
-    self_.bytes.push_bytes(other.bytes)
-    self_.enc = enc
-    self_.cached = cr
+    if own is .Some(.SevenBit) { s.enc = other.enc }
     .Ok(())
 }
 
 /// `self + other` (`rb_str_plus`).
-pub fn RStr.plus(self_: RStr, other: RStr) -> Result<RStr, RubyError> {
-    let enc = if other.bytes.is_empty() {
-        self_.enc
-    } else if self_.bytes.is_empty() {
-        if other.cr() == Cr.SevenBit { self_.enc } else { other.enc }
+pub fn RStr.plus(s: RStr, other: RStr) -> Result<RStr, RubyError> {
+    let enc = if s.bytes.is_empty() && !other.bytes.is_empty() {
+        if other.cr() == .SevenBit { s.enc } else { other.enc }
     } else {
-        let .Some(e) = self_.compatible(other) else {
-            return .Err(RubyError.incompatible(self_.enc, other.enc))
-        }
-        e
+        let .Some(both) = compatible(s.enc, s.cr(), other) else { return .Err(RubyError.incompatible(s.enc, other.enc)) }
+        both
     }
-    let bytes = self_.bytes.clone()
+    let bytes = s.bytes.clone()
     bytes.push_bytes(other.bytes)
-    .Ok(RStr { bytes, enc, cached: cr_and(.Some(self_.cr()), .Some(other.cr())) })
+    .Ok(RStr { bytes, enc, cached: s.cr().and(other.cr()) })
 }
 
 /// A copy of the string with its bytes replaced, as a `gsub` or `tr` that
 /// replaced something returns it: the same encoding, its coderange computed
 /// afresh. When nothing was replaced the copy keeps the cached coderange
 /// (`rb_str_dup`).
-pub fn RStr.rewritten(self_: RStr, move bytes: Vec<u8>) -> RStr {
-    if bytes == self_.bytes { return self_.clone() }
-    RStr { bytes, enc: self_.enc, cached: .None }
+pub fn RStr.rewritten(s: RStr, move bytes: Vec<u8>) -> RStr {
+    let cached: Option<Cr> = if bytes == s.bytes { s.cached } else { .None }
+    RStr { bytes, enc: s.enc, cached }
 }
 
 /// Checks `format`/`printf` arguments (`%s` each, in order) the way
@@ -542,56 +450,32 @@ pub fn RStr.rewritten(self_: RStr, move bytes: Vec<u8>) -> RStr {
 pub fn RStr.check_printf(args: [RStr]) -> Result<(), RubyError> {
     let enc = Enc.Utf8
     let cr = Cr.SevenBit
-    let empty = true
-    for a in args {
-        if a.bytes.is_empty() { continue }
-        let a_cr = a.cr()
-        let new_enc = enc
-        if empty {
-            if a_cr != Cr.SevenBit { new_enc = a.enc }
-        } else {
-            let .Some(e) = compatible(enc, cr, a) else { return .Err(RubyError.incompatible(enc, a.enc)) }
-            new_enc = e
-        }
-        if new_enc == a.enc && enc == a.enc {
-            cr = if cr == Cr.Broken || a_cr == Cr.Broken {
-                Cr.Broken
-            } else if cr == Cr.SevenBit {
-                a_cr
-            } else {
-                Cr.Valid
-            }
+    let is_empty = true
+    for arg in args {
+        if arg.bytes.is_empty() { continue }
+        let added = arg.cr()
+        let next = enc
+        if !is_empty {
+            let .Some(both) = compatible(enc, cr, arg) else { return .Err(RubyError.incompatible(enc, arg.enc)) }
+            next = both
+        } else if added != .SevenBit {
+            next = arg.enc
         }
         // A switch of encoding keeps the 7-bit flag of the result so
         // far (measured: `format('%s %s', bin, 'é')` does not raise).
-        enc = new_enc
-        empty = false
+        if next == arg.enc && enc == arg.enc {
+            cr = if cr == .Broken || added == .Broken { .Broken } else if cr == .SevenBit { added } else { .Valid }
+        }
+        enc = next
+        is_empty = false
     }
     .Ok(())
 }
 
-/// `ENC_CODERANGE_AND`.
-priv fn cr_and(a: Option<Cr>, b: Option<Cr>) -> Option<Cr> {
-    match a {
-        .Some(.SevenBit) => b
-        .Some(.Valid) => match b {
-            .Some(.SevenBit) => .Some(Cr.Valid)
-            _ => b
-        }
-        _ => .None
-    }
-}
-
-/// `enc_compatible_latter` for a non-empty receiver with encoding `enc1`
-/// and coderange `cr1`.
-priv fn compatible(enc1: Enc, cr1: Cr, other: RStr) -> Option<Enc> {
-    if other.bytes.is_empty() || enc1 == other.enc { return .Some(enc1) }
-    let cr2 = other.cr()
-    if cr1 != cr2 {
-        if cr1 == Cr.SevenBit { return .Some(other.enc) }
-        if cr2 == Cr.SevenBit { return .Some(enc1) }
-    }
-    if cr2 == Cr.SevenBit { return .Some(enc1) }
-    if cr1 == Cr.SevenBit { return .Some(other.enc) }
-    .None
+/// `enc_compatible_latter` for a non-empty receiver with encoding `enc` and
+/// coderange `cr`: the encoding `receiver + other` gets, `None` when Ruby
+/// raises.
+priv fn compatible(enc: Enc, cr: Cr, other: RStr) -> Option<Enc> {
+    if other.bytes.is_empty() || enc == other.enc || other.cr() == .SevenBit { return .Some(enc) }
+    if cr == .SevenBit { .Some(other.enc) } else { .None }
 }

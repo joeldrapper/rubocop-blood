@@ -2,329 +2,183 @@ namespace rn.cops.style_operator_method_call
 
 pub const COP_NAME: str = "Style/OperatorMethodCall"
 
-pub const MSG: str = "Redundant dot detected."
-
-pub const RESTRICT_ON_SEND: [[u8]; 21] = [b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+", b"-", b"*", b"/", b"%", b"**", b"!=", b"!~"]
-
-/// rubocop-ast's `OPERATOR_METHODS`.
-pub const OPERATOR_METHODS: [[u8]; 30] = [b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+", b"-", b"*", b"/", b"%", b"**", b"~", b"+@", b"-@", b"!@", b"~@", b"[]", b"[]=", b"!", b"!=", b"!~", b"`"]
-
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleOperatorMethodCall), notes: "no options; 0 diffs: spec corpus (offenses, autocorrect -a/-A), 10 corpus variants (offenses, -a/-A), edge fixtures at TargetRubyVersion 2.7 (whitequark) and 3.4 (Prism), offenses and -a/-A; quirk reproduced: `foo.+(arg).baz` is accepted when the argument's first Parser child is truthy (`@bar`, `x.y`, `::Bar`) and flagged when it is nil/absent (`bar`, `Bar`, `nil`, `[]`, `:\"\"`, `%s()`, empty heredoc, and, under Prism only, `\"\\<newline>\"`); `it` depends on the engine" }
 
-@derive(Copy)
-pub struct OperatorMethodCall {
+pub const AUTOCORRECTS: bool = true
 
+priv const MSG: str = "Redundant dot detected."
+
+priv const RESTRICT_ON_SEND: [[u8]; 21] = [
+    b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+", b"-", b"*", b"/", b"%", b"**", b"!=", b"!~",
+]
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleOperatorMethodCall(Box.new(Configured { it_block: config.it_block(), whitequark: config.parser_engine() == "parser_whitequark" })))
 }
 
 @derive(Copy)
 pub struct Configured {
-    /// `it` is `(lvar :it)` (Prism translation, target 3.4+), not
-    /// `(send nil :it)`.
-    it_lvar: bool
-    /// parser_whitequark: spaced signs fold into numeric literals.
+    /// `it` is a local variable rather than a call.
+    it_block: bool
+    /// Parser folds a spaced sign into a numeric literal: `- 1`.
     whitequark: bool
 }
 
-pub fn OperatorMethodCall.name(self_: OperatorMethodCall) -> str from {} { COP_NAME }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { cop.offenses(file.nodes(), file.source.raw) }
 
-pub fn OperatorMethodCall.configure(self_: OperatorMethodCall, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleOperatorMethodCall(Box.new(Configured { it_lvar: config.it_block(), whitequark: config.parser_engine() == "parser_whitequark" })))
-}
-
-pub fn OperatorMethodCall.native_autocorrect(self_: OperatorMethodCall) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let buf = rn.cops.style_operator_method_call.parentheses_corrector.Buffer.new(file.source)
-    let (w, w_cx) = (Walker { it_lvar: self_.it_lvar, whitequark: self_.whitequark, signs: Map.new(), ctx: Option<(u64, u64, Parent)>.None, offenses: [] }, WalkerCx { buf })
-    w.visit(w_cx, file.parse.node())
-    w.offenses
-}
-
-/// The Parser `send`/`csend` parent of a node.
-@derive(Copy)
-pub struct Parent {
-    /// `send_type?` (not `csend`).
-    send: bool
-    /// The node is the parent's `first_argument`.
-    first_arg: bool
-    /// `parent.binary_operation? && !parent.method?(:[])`.
-    binop_not_index: bool
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    buf: view rn.cops.style_operator_method_call.parentheses_corrector.Buffer
-}
-
-pub struct Walker {
-    it_lvar: bool
-    whitequark: bool
-    /// A folded literal's start to its spaced sign's start (whitequark).
-    signs: Map<u64, u64>
-    /// The range of the child about to be visited, with its Parser parent.
-    ctx: Option<(u64, u64, Parent)>
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn range(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
-}
-
-/// `binary_operation?` of a call: an operator method whose selector does not
-/// start the expression.
-pub fn binary_operation(name: [u8], start: u64, selector: Option<u64>) -> bool {
-    (match selector { .Some(s) => s != start, .None => false }) && rs.seq.contains(OPERATOR_METHODS, name)
-}
-
-pub fn Walker.with_ctx(mut self_: Walker, self__cx: WalkerCx, node: prism.Node, parent: Option<Parent>) {
-    let (b, e) = range(node)
-    self_.ctx = (match parent { .Some(p) => Option.Some((b, e, p)), .None => Option<(u64, u64, Parent)>.None })
-    self_.visit(self__cx, node)
-    self_.ctx = Option<(u64, u64, Parent)>.None
-}
-
-/// The receiver and arguments of a send-shaped parent.
-pub fn Walker.visit_send_children(mut self_: Walker, self__cx: WalkerCx, receiver: Option<prism.Node>, args: Option<prism.ArgumentsNode>, send: bool, binop_not_index: bool) {
-    if receiver is .Some(r) {
-        let p = Parent { send, first_arg: false, binop_not_index: false }
-        self_.with_ctx(self__cx, r, Option.Some(p))
+fn Configured.offenses(cop: Configured, nodes: rn.cops.nodes.NodeIndex, raw: [u8]) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls() {
+        if cop.check(nodes, id, call, raw) is .Some(offense) { offenses.push(move offense) }
     }
-    if args is .Some(a) {
-        let i0_: u64 = 0
-        for x1_ in a.arguments().iter() {
-            let (i, arg) = (i0_, x1_)
-            i0_ += 1
-            let p = Parent { send, first_arg: i == 0, binop_not_index }
-            self_.with_ctx(self__cx, arg, Option.Some(p))
-        }
-    }
+    move offenses
 }
 
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, parent: Option<Parent>) {
-    let .Some(dot) = call.call_operator_loc() else { return }
-    if call.is_safe_navigation() || !rs.seq.contains(RESTRICT_ON_SEND, call.name().as_slice()) { return }
-    let .Some(receiver) = call.receiver() else { return }
-    if receiver.as_constant_read_node().is_some() || receiver.as_constant_path_node().is_some() || receiver.as_source_encoding_node().is_some() { return }
-    if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return }
-    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o3_: Vec<prism.Node> = []
-        for x2_ in a.arguments().iter() { o3_.push(x2_) }
-        o3_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    if call.block() is .Some(b) { args.push(b) }
-    if args.len() != 1 { return }
-    let rhs = rs.opt.unwrap(args.try_pop())
-    let parenthesized = (match call.closing_loc() { .Some(c) => c.as_slice() == b")", .None => false })
-    // `method_call_with_parenthesized_arg?`
-    if (match parent { .Some(p) => p.send, .None => false }) && parenthesized && self_.first_child_truthy(self__cx, rhs) { return }
-    if invalid_syntax_argument(rhs) { return }
-    let (db, de) = (dot.start(), dot.end())
-    let sel = rs.opt.unwrap(call.message_loc())
-    let (sb, se) = (sel.start(), sel.end())
-    let (nb, ne) = range(call.as_node())
-    let nb = (self_.signs.get_cloned(nb) ?? nb)
+priv fn Configured.check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode, raw: [u8]) -> Option<rn.offense.Offense> {
+    let dot = call.call_operator_loc()?
+    if call.is_safe_navigation() || !RESTRICT_ON_SEND.any({ name => name == call.name().as_slice() }) { return .None }
+    if call.receiver()?.kind() is .ConstantReadNode | .ConstantPathNode | .SourceEncodingNode { return .None }
+    // A block, literal or not, is no operand.
+    if call.block().is_some() { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || is_invalid_syntax(arguments.at(0)) { return .None }
+    let argument = arguments.at(0)
+    let parens = parens_of(call)
+    let parent = cop.parent_of(nodes, id)
+    if parens.is_some() && parent is .Some(parent) && parent.is_send && cop.has_first_child(argument) { return .None }
+
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let selector = call.message_loc()?
     // `chained?`
-    let chained = (match parent { .Some(p) => !p.first_arg || p.binop_not_index, .None => false })
-    let rhs_begin = rhs.location().start()
-    let c = rn.corrector.Corrector.new(self__cx.buf.source.raw.len())
-    if chained {
-        if parenthesized {
-            let open = rs.opt.unwrap(call.opening_loc())
-            let close = rs.opt.unwrap(call.closing_loc())
-            rn.cops.style_operator_method_call.parentheses_corrector.correct(self__cx.buf, mut c, (open.start(), open.end()), (close.start(), close.end()), Option.Some(rhs))
-            let _ = c.insert_after(sb, se, b" ".to_vec())
+    let is_chained = parent is .Some(parent) && (!parent.is_first_argument || parent.is_binary_operation)
+    if is_chained {
+        if parens is .Some((open, close)) {
+            rn.cops.style_parentheses_around_condition.parentheses_corrector.remove_parens(raw, open, close, argument, mut corrector)
+            let _ = corrector.insert_after(selector.start(), selector.end(), " ")
         }
-        let _ = c.wrap(nb, ne, b"(".to_vec(), b")".to_vec())
+        let _ = corrector.wrap(cop.start_of(nodes, id), call.location().end(), "(", ")")
     }
-    let _ = c.replace(db, de, b" ".to_vec())
+    let _ = corrector.replace(dot.start(), dot.end(), " ")
     // `insert_space_after?`
-    if se == rhs_begin || (!chained && parenthesized) { let _ = c.insert_after(sb, se, b" ".to_vec()) }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: db, end: de, correctable: true, corrector: Option.Some(move c), ..rn.offense.Offense.default() })
+    if selector.end() == argument.location().start() || (!is_chained && parens.is_some()) {
+        let _ = corrector.insert_after(selector.start(), selector.end(), " ")
+    }
+    .Some(rn.offense.Offense.new(COP_NAME, MSG.clone(), dot.start(), dot.end()).corrected_with(move corrector))
 }
 
-/// Whether the Parser node's `children.first` is truthy.
-pub fn Walker.first_child_truthy(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> bool {
-    match node {
-        k4_ if k4_.kind() == prism.Kind.CallNode => {
-            let c = rs.opt.unwrap(node.as_call_node())
-            c.receiver().is_some() || (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-        }
-        k5_ if (k5_.kind() == prism.Kind.ConstantReadNode || k5_.kind() == prism.Kind.NilNode || k5_.kind() == prism.Kind.TrueNode || k5_.kind() == prism.Kind.FalseNode || k5_.kind() == prism.Kind.SelfNode || k5_.kind() == prism.Kind.RedoNode || k5_.kind() == prism.Kind.RetryNode || k5_.kind() == prism.Kind.ConstantWriteNode) => false
-        k6_ if k6_.kind() == prism.Kind.ItLocalVariableReadNode => self_.it_lvar
-        k7_ if k7_.kind() == prism.Kind.StringNode => {
-            // An empty heredoc or percent string (`%q()`, `%Q()`,
-            // `%()`) is a childless `(dstr)`; `''` is `(str "")`. Under
-            // Prism's translator (not whitequark, where it is
-            // `(str "")`), a multi-line `"..."`, split per line, that
-            // unescapes to nothing (`"\<newline>"`) is `(dstr)` too.
-            let s = rs.opt.unwrap(node.as_string_node())
-            !(s.unescaped().is_empty() && (match s.opening_loc() { .Some(o) => ({
-                let o = o.as_slice()
-                o.starts_with(b"<<") || o.starts_with(b"%") || (!self_.whitequark && o == b"\"" && rs.seq.contains(s.content_loc().as_slice(), '\n'))
-            }), .None => false }))
-        }
-        k8_ if k8_.kind() == prism.Kind.SymbolNode => {
-            // A quoted symbol with no content (`:""`, `:''`, `%s()`) is
-            // a childless `(dsym)`, as is a multi-line interpolating one
-            // that unescapes to nothing (`:"\<newline>"`).
-            let s = rs.opt.unwrap(node.as_symbol_node())
-            let (.Some(open), .Some(_)) = (s.opening_loc(), s.closing_loc()) else { return true }
-            let content = s.content_loc().as_slice()
-            let interpolating = !(open.as_slice().ends_with(b"'") || open.as_slice().starts_with(b"%s"))
-            !(content.is_empty() || (interpolating && rs.seq.contains(content, '\n') && s.unescaped().is_empty()))
-        }
-        k9_ if k9_.kind() == prism.Kind.XStringNode => !rs.opt.unwrap(node.as_x_string_node()).unescaped().is_empty()
-        k10_ if k10_.kind() == prism.Kind.ArrayNode => !rs.opt.unwrap(node.as_array_node()).elements().is_empty()
-        k11_ if k11_.kind() == prism.Kind.HashNode => !rs.opt.unwrap(node.as_hash_node()).elements().is_empty()
-        k12_ if k12_.kind() == prism.Kind.RangeNode => rs.opt.unwrap(node.as_range_node()).left().is_some()
-        k13_ if k13_.kind() == prism.Kind.FlipFlopNode => rs.opt.unwrap(node.as_flip_flop_node()).left().is_some()
-        k14_ if k14_.kind() == prism.Kind.ParenthesesNode => rs.opt.unwrap(node.as_parentheses_node()).body().is_some()
-        k15_ if k15_.kind() == prism.Kind.CaseNode => rs.opt.unwrap(node.as_case_node()).predicate().is_some()
-        k16_ if k16_.kind() == prism.Kind.BeginNode => {
-            let b = rs.opt.unwrap(node.as_begin_node())
-            b.statements().is_some() || b.rescue_clause().is_some() || b.ensure_clause().is_some() || b.else_clause().is_some()
-        }
-        k17_ if k17_.kind() == prism.Kind.YieldNode => rs.opt.unwrap(node.as_yield_node()).arguments().is_some()
-        k18_ if k18_.kind() == prism.Kind.SuperNode => {
-            let s = rs.opt.unwrap(node.as_super_node())
-            s.arguments().is_some() || s.block().is_some()
-        }
-        k19_ if k19_.kind() == prism.Kind.ForwardingSuperNode => {
-            rs.opt.unwrap(node.as_forwarding_super_node()).block().is_some()
-        }
-        k20_ if k20_.kind() == prism.Kind.ReturnNode => rs.opt.unwrap(node.as_return_node()).arguments().is_some()
-        k21_ if k21_.kind() == prism.Kind.BreakNode => rs.opt.unwrap(node.as_break_node()).arguments().is_some()
-        k22_ if k22_.kind() == prism.Kind.NextNode => rs.opt.unwrap(node.as_next_node()).arguments().is_some()
+/// `parenthesized?`
+priv fn parens_of(call: prism.CallNode) -> Option<(prism.Location, prism.Location)> {
+    let close = call.closing_loc()?
+    if close.as_slice() == b")" { .Some((call.opening_loc()?, close)) } else { .None }
+}
+
+/// `invalid_syntax_argument?`: a splat or `...`, or a hash that starts with a
+/// double splat.
+priv fn is_invalid_syntax(argument: prism.Node) -> bool {
+    match argument.kind() {
+        .SplatNode | .ForwardingArgumentsNode => true
+        .HashNode => argument.as_hash_node() is .Some(hash) && starts_with_splat(hash.elements())
+        .KeywordHashNode => argument.as_keyword_hash_node() is .Some(hash) && starts_with_splat(hash.elements())
+        _ => false
+    }
+}
+
+priv fn starts_with_splat(elements: prism.NodeList) -> bool { elements.first() is .Some(first) && first.kind() == .AssocSplatNode }
+
+/// The Parser `send` or `csend` right above a node.
+@derive(Copy)
+priv struct Parent {
+    is_send: bool
+    is_first_argument: bool
+    /// `binary_operation? && !method?(:[])`
+    is_binary_operation: bool
+}
+
+priv fn Configured.parent_of(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Parent> {
+    let parent = nodes.parent(id)?
+    let owner = parent
+    let is_first_argument = false
+    if nodes.kind(parent) == .ArgumentsNode {
+        owner = nodes.parent(parent)?
+        is_first_argument = parent + 1 == id
+    }
+    let node = nodes.node(owner)
+    if node.as_call_node() is .Some(call) {
+        // The `=~` of a `match_with_lvasgn` is no `send`.
+        if nodes.parent_node(owner) is .Some(above) && above.kind() == .MatchWriteNode { return .None }
+        // Parser has no node for a sign it folds.
+        if cop.whitequark && rn.cops.util.parser_eq.signed_numeric_operand(call).is_some() { return cop.parent_of(nodes, owner) }
+        return .Some(Parent { is_send: !call.is_safe_navigation(), is_first_argument, is_binary_operation: is_binary_operation(call) })
+    }
+    let target = rn.cops.util.attribute_target.attribute_target(node)?
+    // The value of an operator assignment is a child of the `op_asgn`.
+    if target.value is .Some(value) && value.index() == id { return .None }
+    // `a[b], c = d` has the `send` of an `[]=`.
+    .Some(Parent { is_send: !target.safe_navigation, is_first_argument, is_binary_operation: node.kind() == .IndexTargetNode })
+}
+
+/// `binary_operation?`: an operator that does not start the expression.
+priv fn is_binary_operation(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    name != b"[]"
+        && rn.cops.util.nil_methods.operator_method(name)
+        && call.message_loc() is .Some(selector)
+        && selector.start() != call.location().start()
+}
+
+/// Where Parser's node starts: at the sign, when it is folded into the literal
+/// the call starts with.
+priv fn Configured.start_of(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> u64 {
+    let start = nodes.node(id).location().start()
+    if !cop.whitequark { return start }
+    for ancestor in nodes.ancestors(id) {
+        let .Some(call) = nodes.node(ancestor).as_call_node() else { return start }
+        if rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((_, literal)) && literal.location().start() == start { return call.location().start() }
+        if call.location().start() != start { return start }
+    }
+    start
+}
+
+/// `method_call_with_parenthesized_arg?`: whether the Parser node's
+/// `children.first` is neither missing nor `nil`.
+priv fn Configured.has_first_child(cop: Configured, node: prism.Node) -> bool {
+    match node.kind() {
+        .NilNode | .TrueNode | .FalseNode | .SelfNode | .RedoNode | .RetryNode => false
+        // The scope of a constant comes first.
+        .ConstantReadNode | .ConstantWriteNode => false
+        .CallNode => node.as_call_node() is .Some(call) && (call.receiver().is_some() || rn.shapes.literal_block(call).is_some())
+        .ItLocalVariableReadNode => cop.it_block
+        .StringNode => node.as_string_node() is .Some(string) && !cop.is_empty_dstr(string)
+        .SymbolNode => node.as_symbol_node() is .Some(symbol) && !is_empty_dsym(symbol)
+        .XStringNode => node.as_x_string_node() is .Some(string) && !string.unescaped().is_empty()
+        .ArrayNode => node.as_array_node() is .Some(array) && !array.elements().is_empty()
+        .HashNode => node.as_hash_node() is .Some(hash) && !hash.elements().is_empty()
+        .RangeNode => node.as_range_node() is .Some(range) && range.left().is_some()
+        .FlipFlopNode => node.as_flip_flop_node() is .Some(range) && range.left().is_some()
+        .CaseNode => node.as_case_node() is .Some(case) && case.predicate().is_some()
+        .ParenthesesNode | .BeginNode | .YieldNode | .SuperNode | .ForwardingSuperNode | .ReturnNode | .BreakNode | .NextNode => node.end() > node.index() + 1
         _ => true
     }
 }
 
-/// `invalid_syntax_argument?`
-pub fn invalid_syntax_argument(arg: prism.Node) -> bool {
-    if arg.as_hash_node() is .Some(h) {
-        (match h.elements().first() { .Some(n) => invalid_syntax_argument_invalid(n), .None => false })
-    } else if arg.as_keyword_hash_node() is .Some(h) {
-        (match h.elements().first() { .Some(n) => invalid_syntax_argument_invalid(n), .None => false })
-    } else { invalid_syntax_argument_invalid(arg) }
+/// An empty heredoc or percent string is a `dstr` without children. So is a
+/// `"..."` over several lines that comes to nothing, but parser_whitequark
+/// makes that `(str "")`.
+priv fn Configured.is_empty_dstr(cop: Configured, string: prism.StringNode) -> bool {
+    if !string.unescaped().is_empty() { return false }
+    let .Some(opening) = string.opening_loc() else { return false }
+    let opening = opening.as_slice()
+    opening.starts_with(b"<<") || opening.starts_with(b"%") || (!cop.whitequark && opening == b"\"" && string.content_loc().as_slice().any({ byte => byte == '\n' }))
 }
 
-/// Visits a node, with the enter and leave hooks.
-pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn Walker.visit_direct(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    match node.kind() {
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .MatchWriteNode => self_.visit_match_write_node(self__cx, rs.opt.unwrap(node.as_match_write_node()))
-        .CallOperatorWriteNode => self_.visit_call_operator_write_node(self__cx, rs.opt.unwrap(node.as_call_operator_write_node()))
-        .CallAndWriteNode => self_.visit_call_and_write_node(self__cx, rs.opt.unwrap(node.as_call_and_write_node()))
-        .CallOrWriteNode => self_.visit_call_or_write_node(self__cx, rs.opt.unwrap(node.as_call_or_write_node()))
-        .CallTargetNode => self_.visit_call_target_node(self__cx, rs.opt.unwrap(node.as_call_target_node()))
-        .IndexOperatorWriteNode => self_.visit_index_operator_write_node(self__cx, rs.opt.unwrap(node.as_index_operator_write_node()))
-        .IndexAndWriteNode => self_.visit_index_and_write_node(self__cx, rs.opt.unwrap(node.as_index_and_write_node()))
-        .IndexOrWriteNode => self_.visit_index_or_write_node(self__cx, rs.opt.unwrap(node.as_index_or_write_node()))
-        .IndexTargetNode => self_.visit_index_target_node(self__cx, rs.opt.unwrap(node.as_index_target_node()))
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn Walker.visit_below(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) {
-    let ctx = rs.opt.take(mut self_.ctx)
-    let me = range(node.as_node())
-    let parent = (match ctx { .Some((b, e, p)) => (if ((b, e) == me) { Option.Some(p) } else { Option<Parent>.None }), .None => Option<Parent>.None })
-    if self_.whitequark && rn.cops.util.parser_eq.signed_numeric_operand(node) is .Some((operand, lit)) {
-        // No `-@` send in Parser: the operand is the sign call's node.
-        self_.signs.insert(lit.location().start(), me.0)
-        self_.with_ctx(self__cx, operand, parent)
-        return
-    }
-    self_.check(self__cx, node, parent)
-    let start = node.location().start()
-    let name = node.name()
-    let name = name.as_slice()
-    let binop = binary_operation(name, start, (match node.message_loc() { .Some(m) => Option.Some(m.start()), .None => Option<u64>.None })) && name != b"[]"
-    self_.visit_send_children(self__cx, node.receiver(), node.arguments(), !node.is_safe_navigation(), binop)
-    if node.block() is .Some(b) { self_.with_ctx(self__cx, b, Option<Parent>.None) }
-}
-
-pub fn Walker.visit_match_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.MatchWriteNode) {
-    // `match_with_lvasgn`: its `=~` is no `send`.
-    self_.ctx = Option<(u64, u64, Parent)>.None
-    let call = node.call()
-    if call.receiver() is .Some(r) { self_.with_ctx(self__cx, r, Option<Parent>.None) }
-    if call.arguments() is .Some(a) {
-        for arg in a.arguments().iter() { self_.with_ctx(self__cx, arg, Option<Parent>.None) }
-    }
-}
-
-pub fn Walker.visit_call_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOperatorWriteNode) {
-    self_.ctx = Option<(u64, u64, Parent)>.None
-    self_.visit_send_children(self__cx, node.receiver(), Option<prism.ArgumentsNode>.None, !node.is_safe_navigation(), false)
-    self_.with_ctx(self__cx, node.value(), Option<Parent>.None)
-}
-
-pub fn Walker.visit_call_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallAndWriteNode) {
-    self_.ctx = Option<(u64, u64, Parent)>.None
-    self_.visit_send_children(self__cx, node.receiver(), Option<prism.ArgumentsNode>.None, !node.is_safe_navigation(), false)
-    self_.with_ctx(self__cx, node.value(), Option<Parent>.None)
-}
-
-pub fn Walker.visit_call_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOrWriteNode) {
-    self_.ctx = Option<(u64, u64, Parent)>.None
-    self_.visit_send_children(self__cx, node.receiver(), Option<prism.ArgumentsNode>.None, !node.is_safe_navigation(), false)
-    self_.with_ctx(self__cx, node.value(), Option<Parent>.None)
-}
-
-pub fn Walker.visit_call_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallTargetNode) {
-    self_.ctx = Option<(u64, u64, Parent)>.None
-    self_.visit_send_children(self__cx, Option.Some(node.receiver()), Option<prism.ArgumentsNode>.None, !node.is_safe_navigation(), false)
-}
-
-pub fn Walker.visit_index_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexOperatorWriteNode) {
-    self_.ctx = Option<(u64, u64, Parent)>.None
-    self_.visit_send_children(self__cx, node.receiver(), node.arguments(), !node.is_safe_navigation(), false)
-    if node.block() is .Some(b) { self_.with_ctx(self__cx, b.as_node(), Option<Parent>.None) }
-    self_.with_ctx(self__cx, node.value(), Option<Parent>.None)
-}
-
-pub fn Walker.visit_index_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexAndWriteNode) {
-    self_.ctx = Option<(u64, u64, Parent)>.None
-    self_.visit_send_children(self__cx, node.receiver(), node.arguments(), !node.is_safe_navigation(), false)
-    if node.block() is .Some(b) { self_.with_ctx(self__cx, b.as_node(), Option<Parent>.None) }
-    self_.with_ctx(self__cx, node.value(), Option<Parent>.None)
-}
-
-pub fn Walker.visit_index_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexOrWriteNode) {
-    self_.ctx = Option<(u64, u64, Parent)>.None
-    self_.visit_send_children(self__cx, node.receiver(), node.arguments(), !node.is_safe_navigation(), false)
-    if node.block() is .Some(b) { self_.with_ctx(self__cx, b.as_node(), Option<Parent>.None) }
-    self_.with_ctx(self__cx, node.value(), Option<Parent>.None)
-}
-
-pub fn Walker.visit_index_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexTargetNode) {
-    // `(send recv :[]= args...)`: a binary operation.
-    self_.ctx = Option<(u64, u64, Parent)>.None
-    self_.visit_send_children(self__cx, Option.Some(node.receiver()), node.arguments(), !node.is_safe_navigation(), true)
-    if node.block() is .Some(b) { self_.with_ctx(self__cx, b.as_node(), Option<Parent>.None) }
-}
-
-pub fn invalid_syntax_argument_invalid(n: prism.Node) -> bool {
-    match n {
-        k23_ if (k23_.kind() == prism.Kind.SplatNode || k23_.kind() == prism.Kind.AssocSplatNode || k23_.kind() == prism.Kind.ForwardingArgumentsNode || k23_.kind() == prism.Kind.BlockArgumentNode) => true
-        _ => false
-    }
+/// A quoted symbol without content is a `dsym` without children, as is an
+/// interpolating one over several lines that comes to nothing.
+priv fn is_empty_dsym(symbol: prism.SymbolNode) -> bool {
+    let .Some(opening) = symbol.opening_loc() else { return false }
+    if symbol.closing_loc().is_none() { return false }
+    let content = symbol.content_loc().as_slice()
+    if content.is_empty() { return true }
+    let opening = opening.as_slice()
+    let is_interpolating = !opening.ends_with(b"'") && !opening.starts_with(b"%s")
+    is_interpolating && symbol.unescaped().is_empty() && content.any({ byte => byte == '\n' })
 }

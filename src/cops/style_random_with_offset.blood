@@ -2,253 +2,110 @@ namespace rn.cops.style_random_with_offset
 
 pub const COP_NAME: str = "Style/RandomWithOffset"
 
-pub const MSG: str = "Prefer ranges when generating random numbers instead of integers with offsets."
-
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRandomWithOffset), notes: "Verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.4 variants, edge files (CRLF, BOM, multibyte, spaced signs at 2.7 and 3.4, __LINE__, &., blocks); -a/-A acdiff 0 diffs" }
 
-@derive(Copy)
-pub struct RandomWithOffset {
+pub const AUTOCORRECTS: bool = true
 
+const MSG: str = "Prefer ranges when generating random numbers instead of integers with offsets."
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRandomWithOffset(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Configured {
+pub struct Configured {}
 
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source.raw, file.nodes(), file.config.parser_engine() == "parser_whitequark")
 }
 
-pub fn RandomWithOffset.name(self_: RandomWithOffset) -> str from {} { COP_NAME }
-
-pub fn RandomWithOffset.configure(self_: RandomWithOffset, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleRandomWithOffset(Box.new(Configured {})))
+priv fn check(source: [u8], nodes: rn.cops.nodes.NodeIndex, whitequark: bool) -> Vec<rn.offense.Offense> {
+    let checker = Checker { source, whitequark }
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls() {
+        if checker.offense(call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub fn RandomWithOffset.native_autocorrect(self_: RandomWithOffset) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let whitequark = file.config.parser_engine() == "parser_whitequark"
-    check(file.source.raw, file.nodes(), whitequark)
-}
-
-pub fn check(src: [u8], nodes: rn.cops.nodes.NodeIndex, whitequark: bool) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { whitequark, offenses: [] }, CheckerCx { src })
-    for (_, node) in nodes.calls() { v.on_call(v_cx, node) }
-    v.offenses
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    src: [u8]
-}
-
-pub struct Checker {
+struct Checker {
+    source: [u8]
     whitequark: bool
-    offenses: Vec<rn.offense.Offense>
 }
 
-/// A Parser `send`: no safe navigation, no block or block-pass.
-pub fn plain_send(call: prism.CallNode) -> bool {
-    call.block().is_none() && (match call.call_operator_loc() { .Some(l) => l.as_slice() != b"&.", .None => true })
+/// A `rand` call's prefix (`Random.`, `::Kernel.` or none) and the range of
+/// its results.
+struct Random {
+    prefix: str
+    low: std.bigint.BigInt
+    high: std.bigint.BigInt
 }
 
-/// The outer call as a Parser `send`: no safe navigation and no `&blk`
-/// (one more Parser argument). A literal block is allowed: Parser wraps the
-/// `send` in a `block` node and `on_send` still sees the `send`.
-pub fn outer_send(call: prism.CallNode) -> bool {
-    (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => true }) && (match call.call_operator_loc() { .Some(l) => l.as_slice() != b"&.", .None => true })
-}
-
-/// The call's arguments (Parser's arguments: there is no block-pass here).
-pub fn args(call: prism.CallNode) -> Vec<prism.Node> {
-    ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o1_: Vec<prism.Node> = []
-        for x0_ in a.arguments().iter() { o1_.push(x0_) }
-        o1_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-}
-
-/// The value of a Parser `int`.
-pub fn Checker.int(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<BigInt> {
-    if node.as_integer_node() is .Some(i) {
-        let value = i.value()
-        let (neg, digits) = value.to_u32_digits()
-        return .Some(BigInt.new(neg, digits))
+priv fn Checker.offense(checker: Checker, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    let name = call.name().as_slice()
+    let operator = name == b"+" || name == b"-"
+    if !operator && name != b"succ" && name != b"pred" && name != b"next" { return .None }
+    // No `&.` and no `&blk` (one more Parser argument). A literal block is
+    // fine: `on_send` still sees the `send` it wraps.
+    if call.is_safe_navigation() || rn.cops.util.arguments.block_pass(call).is_some() { return .None }
+    let receiver = call.receiver()?
+    let random = if operator {
+        checker.shifted(receiver, rn.cops.util.arguments.only(call)?, name == b"+")?
+    } else {
+        if call.arguments().is_some() { return .None }
+        let random = checker.rand_call(receiver)?
+        let step = if name == b"pred" { std.bigint.BigInt.one().neg() } else { std.bigint.BigInt.one() }
+        Random { low: random.low.add(step), high: random.high.add(step), prefix: random.prefix.clone() }
     }
-    if node.as_source_line_node().is_some() {
-        let start = node.location().start()
-        let line = ({
-            let o3_: u64 = 0
-            for q4_ in self__cx.src[..start] {
-                let b = q4_
-                if !(b == '\n') { continue }
-                o3_ += 1
-            }
-            o3_
-        }) + 1
-        return .Some(BigInt.from_u64(line))
-    }
-    if !self_.whitequark { return .None }
-    let call = (match node.as_call_node() { .Some(t5_) => t5_, .None => return .None })
-    let lit = (match rn.cops.util.parser_eq.signed_numeric(call) { .Some(t6_) => t6_, .None => return .None })
-    let int = (match lit.as_integer_node() { .Some(t7_) => t7_, .None => return .None })
-    // `- -1` is a `-@` send of `(int -1)` for Parser too.
-    if !rs.byte.is_ascii_digit((match rs.seq.first(lit.location().as_slice()) { .Some(t8_) => t8_, .None => return .None })) { return .None }
-    let value = int.value()
-    let (neg, digits) = value.to_u32_digits()
-    let v = BigInt.new(neg, digits)
-    .Some(if call.name().as_slice() == b"-@" { v.negate() } else { v })
+    let (begin, end) = rn.shapes.send_range(call)
+    let replacement = "${random.prefix}rand(${random.low.to_str()}..${random.high.to_str()})"
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))
+    .Some(rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([move edit]))
 }
 
-/// `RAND`: the prefix (`Random.`, `::Kernel.` or none) and the
-/// bounds `boundaries_from_random_node` gives.
-pub fn Checker.rand_call(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<(str, BigInt, BigInt)> {
-    let call = (match node.as_call_node() { .Some(t9_) => t9_, .None => return .None })
-    if call.name().as_slice() != b"rand" || !plain_send(call) { return .None }
+/// `integer_op_rand` and `rand_op_integer`.
+priv fn Checker.shifted(checker: Checker, left: prism.Node, right: prism.Node, plus: bool) -> Option<Random> {
+    if checker.int(left) is .Some(offset) && checker.rand_call(right) is .Some(random) {
+        let (low, high) = if plus {
+            (offset.add(random.low), offset.add(random.high))
+        } else {
+            (offset.sub(random.high), offset.sub(random.low))
+        }
+        return .Some(Random { prefix: random.prefix.clone(), low, high })
+    }
+    let random = checker.rand_call(left)?
+    let offset = checker.int(right)?
+    let (low, high) = if plus {
+        (random.low.add(offset), random.high.add(offset))
+    } else {
+        (random.low.sub(offset), random.high.sub(offset))
+    }
+    .Some(Random { prefix: random.prefix.clone(), low, high })
+}
+
+priv fn Checker.int(checker: Checker, node: prism.Node) -> Option<std.bigint.BigInt> {
+    rn.cops.util.integer.big_value(node, checker.source, checker.whitequark)
+}
+
+/// `RAND` and `boundaries_from_random_node`: a plain `rand` of one bound.
+priv fn Checker.rand_call(checker: Checker, node: prism.Node) -> Option<Random> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"rand" || call.block().is_some() || call.is_safe_navigation() { return .None }
     let prefix: str = match call.receiver() {
         .None => ""
-        .Some(r) => {
-            if !rn.shapes.is_global_const(r, [b"Random", b"Kernel"]) { return .None }
-            let l = r.location()
-            "${std.text.from_utf8_lossy(l.as_slice())}."
+        .Some(receiver) => {
+            if !rn.shapes.is_global_const(receiver, [b"Random", b"Kernel"]) { return .None }
+            "${std.text.from_utf8_lossy(receiver.location().as_slice())}."
         }
     }
-    let a = args(call)
-    if a.len() != 1 { return .None }
-    let (low, high) = if a[0].as_range_node() is .Some(range) {
-        let low = (match self_.int(self__cx, (match range.left() { .Some(t11_) => t11_, .None => return .None })) { .Some(t10_) => t10_, .None => return .None })
-        let high = (match self_.int(self__cx, (match range.right() { .Some(t13_) => t13_, .None => return .None })) { .Some(t12_) => t12_, .None => return .None })
-        if range.operator_loc().as_slice() == b"..." { (low, high.sub(BigInt.from_u64(1))) } else { (low, high) }
-    } else {
-        let n = (match self_.int(self__cx, a[0]) { .Some(t14_) => t14_, .None => return .None })
-        (BigInt.from_u64(0), n.sub(BigInt.from_u64(1)))
+    let bound = rn.cops.util.arguments.only(call)?
+    let one = std.bigint.BigInt.one()
+    if bound.as_range_node() is .Some(range) {
+        let low = checker.int(range.left()?)?
+        let high = checker.int(range.right()?)?
+        if range.operator_loc().as_slice() == b"..." { high = high.sub(one) }
+        return .Some(Random { prefix, low, high })
     }
-    .Some((prefix, low, high))
-}
-
-pub fn Checker.on_call(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) {
-    let name = call.name()
-    let name = name.as_slice()
-    if !match name {
-        k15_ if (k15_ == b"+" || k15_ == b"-" || k15_ == b"succ" || k15_ == b"pred" || k15_ == b"next") => true
-        _ => false
-    } || !outer_send(call) { return }
-    let .Some(recv) = call.receiver() else { return }
-    let a = args(call)
-    let corrected = if match name {
-        k16_ if (k16_ == b"+" || k16_ == b"-") => true
-        _ => false
-    } {
-        if a.len() != 1 { return }
-        if self_.int(self__cx, recv) is .Some(offset) && self_.rand_call(self__cx, a[0]) is .Some((prefix, low, high)) {
-            // integer_op_rand
-            if name == b"+" { (prefix, offset.add(low), offset.add(high)) } else { (prefix, offset.sub(high), offset.sub(low)) }
-        } else if self_.rand_call(self__cx, recv) is .Some((prefix, low, high)) && self_.int(self__cx, a[0]) is .Some(offset) {
-            // rand_op_integer
-            if name == b"+" { (prefix, low.add(offset), high.add(offset)) } else { (prefix, low.sub(offset), high.sub(offset)) }
-        } else { return }
-    } else {
-        if !a.is_empty() { return }
-        let .Some((prefix, low, high)) = self_.rand_call(self__cx, recv) else { return }
-        let one = BigInt.from_u64(1)
-        if name == b"pred" { (prefix, low.sub(one), high.sub(one)) } else { (prefix, low.add(one), high.add(one)) }
-    }
-    let (prefix, low, high) = corrected
-    let (begin, end) = rn.shapes.send_range(call)
-    let replacement = "${prefix}rand(${low.to_s()}..${high.to_s()})"
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })])))
-}
-
-/// A signed arbitrary-precision integer: sign and little-endian `u32`
-/// magnitude without high zero digits (zero is never negative).
-@derive(Eq)
-pub struct BigInt {
-    neg: bool
-    mag: Vec<u32>
-}
-
-pub fn BigInt.new(neg: bool, digits: [u32]) -> BigInt {
-    let mag = digits.to_vec()
-    while rs.seq.last(mag) == Option.Some(0) { let _ = mag.try_pop() }
-    let neg = neg && !mag.is_empty()
-    BigInt { neg, mag }
-}
-
-pub fn BigInt.from_u64(v: u64) -> BigInt { BigInt.new(false, [v.to_u32(), (v >> 32).to_u32()]) }
-
-pub fn BigInt.negate(self_: BigInt) -> BigInt { BigInt.new(!self_.neg, self_.mag) }
-
-pub fn BigInt.add(self_: BigInt, other: BigInt) -> BigInt {
-    if self_.neg == other.neg { return BigInt.new(self_.neg, mag_add(self_.mag, other.mag)) }
-    if mag_cmp(self_.mag, other.mag) == Ordering.Less { BigInt.new(other.neg, mag_sub(other.mag, self_.mag)) } else { BigInt.new(self_.neg, mag_sub(self_.mag, other.mag)) }
-}
-
-pub fn BigInt.sub(self_: BigInt, other: BigInt) -> BigInt { self_.add(other.negate()) }
-
-/// `Integer#to_s`.
-pub fn BigInt.to_s(self_: BigInt) -> str {
-    if self_.mag.is_empty() { return "0" }
-    let d = self_.mag.clone()
-    let chunks: Vec<u64> = []
-    while !d.is_empty() {
-        let rem: u64 = 0
-        for i in 0..d.len() {
-            let j = d.len() - 1 - i
-            let cur = (rem << 32) | d[j].to_u64()
-            d[j] = (cur / 1_000_000_000).to_u32()
-            rem = cur % 1_000_000_000
-        }
-        chunks.push(rem)
-        while rs.seq.last(d) == Option.Some(0) { let _ = d.try_pop() }
-    }
-    let s = if self_.neg { "-" } else { "" }
-    let top = rs.opt.unwrap(chunks.try_pop())
-    s.push("${top}")
-    for i in 0..chunks.len() {
-        let c = chunks[chunks.len() - 1 - i]
-        s.push("${rs.fmt(c, "09")}")
-    }
-    move s
-}
-
-pub fn mag_cmp(a: [u32], b: [u32]) -> Ordering {
-    if a.len() != b.len() {
-        return if a.len() < b.len() { Ordering.Less } else { Ordering.Greater }
-    }
-    for i in 0..a.len() {
-        let j = a.len() - 1 - i
-        if a[j] != b[j] { return if a[j] < b[j] { Ordering.Less } else { Ordering.Greater } }
-    }
-    Ordering.Equal
-}
-
-pub fn mag_add(a: [u32], b: [u32]) -> Vec<u32> {
-    let out = Vec.with_capacity(std.num.max(a.len(), b.len()) + 1)
-    let carry: u64 = 0u64
-    for i in 0..std.num.max(a.len(), b.len()) {
-        let s = (rs.seq.get(a, i) ?? 0).to_u64() + (rs.seq.get(b, i) ?? 0).to_u64() + carry
-        out.push(s.to_u32())
-        carry = s >> 32
-    }
-    out.push(carry.to_u32())
-    out
-}
-
-/// `a - b` for `a >= b`.
-pub fn mag_sub(a: [u32], b: [u32]) -> Vec<u32> {
-    let out = Vec.with_capacity(a.len())
-    let borrow: i64 = 0i64
-    let i23_: u64 = 0
-    for x24_ in a {
-        let (i, x) = (i23_, x24_)
-        i23_ += 1
-        let d = x.to_i64() - (rs.seq.get(b, i) ?? 0).to_i64() - borrow
-        borrow = 0
-        if d < 0 {
-            d += 1 << 32
-            borrow = 1
-        }
-        out.push(d.to_u32())
-    }
-    out
+    let count = checker.int(bound)?
+    .Some(Random { prefix, low: std.bigint.BigInt.zero(), high: count.sub(one) })
 }

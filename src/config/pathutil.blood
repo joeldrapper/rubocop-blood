@@ -10,151 +10,108 @@ pub struct Env {
     home: Option<str>
 }
 
-priv fn normalize_abs(path: str) -> str {
-    let parts: Vec<str> = []
-    for seg in path.split("/") {
-        if seg == "" || seg == "." {
-        } else if seg == ".." {
-            if parts.len() > 0 { parts.truncate(parts.len() - 1) }
-        } else {
-            parts.push(seg.clone())
-        }
-    }
-    "/${std.text.join(parts, "/")}"
-}
-
 /// `File.expand_path(path)`.
-pub fn Env.expand(self_: Env, path: str) -> str {
-    self_.expand_from(path, .None)
-}
+pub fn Env.expand(env: Env, path: str) -> str { env.expand_from(path, .None) }
 
 /// `File.expand_path(path, dir)`.
-pub fn Env.expand_from(self_: Env, path: str, dir: Option<str>) -> str {
-    let b: [u8] = path
-    if b.len() > 0 && b[0] == '~' && (b.len() == 1 || b[1] == '/') {
-        if self_.home is .Some(home) { return normalize_abs("${home}/${path[1..]}") }
+pub fn Env.expand_from(env: Env, path: str, dir: Option<str>) -> str {
+    if path.starts_with("/") { return cleaned(path) }
+    if (path == "~" || path.starts_with("~/")) && env.home is .Some(home) { return cleaned("${home}/${path[1..]}") }
+    let base = match dir {
+        .Some(d) => env.expand(d)
+        .None => env.cwd.clone()
     }
-    if path.starts_with("/") { return normalize_abs(path) }
-    let base: str = match dir {
-        .Some(d) => self_.expand(d)
-        .None => self_.cwd.clone()
+    cleaned("${base}/${path}")
+}
+
+/// An absolute path without its empty, `.` and `..` components.
+priv fn cleaned(path: str) -> str { "/${std.text.join(components("/${path}"), "/")}" }
+
+/// The components of a path, with `.` dropped and `..` resolved where it can
+/// be: a relative path may start with some, the root has no parent.
+priv fn components(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part != ".." {
+            out.push(part.clone())
+        } else if out.len() > 0 && out[out.len() - 1] != ".." {
+            out.truncate(out.len() - 1)
+        } else if !path.starts_with("/") {
+            out.push("..")
+        }
     }
-    normalize_abs("${base}/${path}")
+    move out
 }
 
 /// `PathUtil.relative_path(path, base_dir)`.
-pub fn Env.relative_path(self_: Env, path: str, base_dir: str) -> str {
+pub fn Env.relative_path(env: Env, path: str, base_dir: str) -> str {
     if path.starts_with(base_dir) {
         // Upstream cuts the prefix and one more character, so
         // `/a/bc` relative to `/a/b` is `c` (upstream quirk), and the
         // base itself is nil in Ruby (empty here).
         let from = base_dir.len()
-        if from == path.len() { return "" }
-        let next = from + path.decode_char(from).len
-        return path[next..].clone()
+        return if from == path.len() { "" } else { path[from + path.decode_char(from).len..].clone() }
     }
-    let abs = self_.expand(path)
-    match relative_path_from(abs, base_dir) {
-        .Some(r) => r.clone()
-        .None => path.clone()
-    }
+    relative_path_from(env.expand(path), base_dir) ?? path.clone()
 }
 
 /// `PathUtil.relative_path(path)`, relative to the working directory.
-pub fn Env.relative_to_pwd(self_: Env, path: str) -> str {
-    self_.relative_path(path, self_.cwd)
-}
+pub fn Env.relative_to_pwd(env: Env, path: str) -> str { env.relative_path(path, env.cwd) }
 
 /// `PathUtil.smart_path`: relative to the working directory when inside it.
-pub fn Env.smart_path(self_: Env, path: str) -> str {
-    if path.starts_with(self_.cwd) {
-        self_.relative_path(path, self_.cwd)
-    } else {
-        path.clone()
-    }
-}
-
-priv fn clean_components(p: str) -> Vec<str> {
-    let parts: Vec<str> = []
-    for seg in p.split("/") {
-        if seg == "" || seg == "." {
-        } else if seg == ".." {
-            if parts.len() > 0 && parts[parts.len() - 1] != ".." {
-                parts.truncate(parts.len() - 1)
-            } else if !p.starts_with("/") {
-                parts.push("..")
-            }
-        } else {
-            parts.push(seg.clone())
-        }
-    }
-    move parts
+pub fn Env.smart_path(env: Env, path: str) -> str {
+    if path.starts_with(env.cwd) { env.relative_to_pwd(path) } else { path.clone() }
 }
 
 /// `Pathname.new(dest).relative_path_from(Pathname.new(base))`; `None` for
 /// Ruby's ArgumentError (different prefixes, or `..` left in the base).
 pub fn relative_path_from(dest: str, base: str) -> Option<str> {
     if dest.starts_with("/") != base.starts_with("/") { return .None }
-    let d = clean_components(dest)
-    let b = clean_components(base)
-    let i: u64 = 0
-    while i < d.len() && i < b.len() && d[i] == b[i] { i += 1 }
+    let to = components(dest)
+    let from = components(base)
+    let shared: u64 = 0
+    while shared < to.len() && shared < from.len() && to[shared] == from[shared] { shared += 1 }
     let out: Vec<str> = []
-    for k in i..b.len() {
-        if b[k] == ".." { return .None }
+    for part in from[shared..] {
+        if part == ".." { return .None }
         out.push("..")
     }
-    for k in i..d.len() { out.push(d[k].clone()) }
-    if out.len() == 0 { .Some(".") } else { .Some(std.text.join(out, "/")) }
-}
-
-/// The length of `s[..end]` without its trailing slashes.
-priv fn trim_slashes(b: [u8], end: u64) -> u64 {
-    let e = end
-    while e > 0 && b[e - 1] == '/' { e -= 1 }
-    e
-}
-
-/// The offset of the last `c` in `b[from..end]`.
-priv fn last_byte(b: [u8], from: u64, end: u64, c: u8) -> Option<u64> {
-    let i = end
-    while i > from {
-        i -= 1
-        if b[i] == c { return .Some(i) }
-    }
-    .None
+    for part in to[shared..] { out.push(part.clone()) }
+    .Some(if out.is_empty() { "." } else { std.text.join(out, "/") })
 }
 
 /// `File.dirname`.
 pub fn dirname(path: str) -> str {
-    let b: [u8] = path
-    let end = trim_slashes(b, b.len())
+    let end = end_without_slashes(path, path.len())
     if end == 0 { return if path.starts_with("/") { "/" } else { "." } }
-    let .Some(i) = last_byte(b, 0, end, '/') else { return "." }
-    let d = trim_slashes(b, i)
-    if d == 0 { "/" } else { path[..d].clone() }
+    let .Some(slash) = std.bytes.rfind_byte(path[..end], '/') else { return "." }
+    let parent = end_without_slashes(path, slash)
+    if parent == 0 { "/" } else { path[..parent].clone() }
 }
 
 /// `File.basename`.
-pub fn basename(path: str) -> str {
-    let b: [u8] = path
-    let end = trim_slashes(b, b.len())
-    if end == 0 { return if path.starts_with("/") { "/" } else { "" } }
-    match last_byte(b, 0, end, '/') {
-        .Some(i) => path[i + 1..end].clone()
-        .None => path[..end].clone()
+pub fn basename(path: str) -> str { basename_view(path).clone() }
+
+priv fn basename_view(path: str) -> view str {
+    let end = end_without_slashes(path, path.len())
+    if end == 0 { return path[..std.num.min(path.len(), 1)] }
+    match std.bytes.rfind_byte(path[..end], '/') {
+        .Some(slash) => path[slash + 1..end]
+        .None => path[..end]
     }
 }
+
+/// The length of `path[..end]` without its trailing slashes.
+priv fn end_without_slashes(path: str, end: u64) -> u64 { path.rskip_bytes(end, { c => c == '/' }) }
 
 /// `File.extname` (non-Windows: `foo.` is `.`, leading dots are not an
 /// extension).
 pub fn extname(path: str) -> str {
-    let name = basename(path)
-    let b: [u8] = name
-    let dots: u64 = 0
-    while dots < b.len() && b[dots] == '.' { dots += 1 }
-    match last_byte(b, dots, b.len(), '.') {
-        .Some(e) => if e == 0 { "" } else { name[e..].clone() }
+    let name = basename_view(path)
+    let stem = name.skip_bytes(0, { c => c == '.' })
+    match std.bytes.rfind_byte(name[stem..], '.') {
+        .Some(dot) => name[stem + dot..].clone()
         .None => ""
     }
 }
@@ -162,76 +119,56 @@ pub fn extname(path: str) -> str {
 /// `File.join` of two parts.
 pub fn join(a: str, b: str) -> str {
     if a.is_empty() { return b.clone() }
-    let ends = a.ends_with("/")
-    let starts = b.starts_with("/")
-    if ends && starts { return "${a}${b[1..]}" }
-    if !ends && !starts { return "${a}/${b}" }
-    "${a}${b}"
+    match (a.ends_with("/"), b.starts_with("/")) {
+        (true, true) => "${a}${b[1..]}"
+        (false, false) => "${a}/${b}"
+        _ => "${a}${b}"
+    }
 }
 
 /// `PathUtil.absolute?`.
 pub fn is_absolute(path: str) -> bool {
-    let b: [u8] = path
-    if b.len() > 0 && b[0] == '/' { return true }
-    b.len() >= 3 && rs.byte.is_ascii_alphabetic(b[0]) && b[1] == ':' && b[2] == '/'
+    path.starts_with("/") || path.len() >= 3 && std.text.is_ascii_alpha(path.byte(0)) && path[1..].starts_with(":/")
 }
 
 /// `PathUtil.glob?`.
-pub fn is_glob(path: str) -> bool {
-    let b: [u8] = path
-    for c in b {
-        if c == '*' || c == '{' || c == '[' || c == '?' { return true }
-    }
-    false
-}
+pub fn is_glob(path: str) -> bool { path.find_byte_from(0, { c => c is '*' | '{' | '[' | '?' }).is_some() }
 
 /// `PathUtil.remote_file?`.
-pub fn is_remote(uri: str) -> bool {
-    uri.starts_with("http://") || uri.starts_with("https://")
-}
+pub fn is_remote(uri: str) -> bool { uri.starts_with("http://") || uri.starts_with("https://") }
 
 /// `PathUtil.match_path?`. Patterns other than strings and regexps match
 /// nothing.
 pub fn match_path(env: Env, pattern: rn.config.value.Value, path: str) -> bool needs { rx.Cache } {
     match pattern {
-        .Str(p) => match_glob(env, p, path)
-        .Regexp(r) => r.is_match(path)
+        .Str(glob) => match_glob(env, glob, path)
+        .Regexp(regexp) => regexp.is_match(path)
         _ => false
     }
 }
 
-priv fn match_glob(env: Env, p: str, path: str) -> bool {
-    if p == path { return true }
-    if !is_glob(p) { return hidden_file_in_not_hidden_dir(p, path) }
-    let flags = rn.config.fnmatch.FNM_PATHNAME | rn.config.fnmatch.FNM_EXTGLOB
-    if p.starts_with("..") {
-        let pattern = env.expand(p)
-        return rn.config.fnmatch.fnmatch(pattern, path, flags) || hidden_file_in_not_hidden_dir(pattern, path)
+priv const GLOB_FLAGS: u32 = rn.config.fnmatch.FNM_PATHNAME | rn.config.fnmatch.FNM_EXTGLOB
+
+priv fn match_glob(env: Env, glob: str, path: str) -> bool {
+    if glob == path { return true }
+    if !is_glob(glob) { return matches_hidden_file(glob, path) }
+    if glob.starts_with("..") {
+        let expanded = env.expand(glob)
+        return rn.config.fnmatch.fnmatch(expanded, path, GLOB_FLAGS) || matches_hidden_file(expanded, path)
     }
-    rn.config.fnmatch.fnmatch(p, path, flags) || hidden_file_in_not_hidden_dir(p, path)
+    rn.config.fnmatch.fnmatch(glob, path, GLOB_FLAGS) || matches_hidden_file(glob, path)
 }
 
-priv fn hidden_file_in_not_hidden_dir(pattern: str, path: str) -> bool {
-    let flags = rn.config.fnmatch.FNM_PATHNAME | rn.config.fnmatch.FNM_EXTGLOB | rn.config.fnmatch.FNM_DOTMATCH
-    hidden_file(path) && rn.config.fnmatch.fnmatch(pattern, path, flags) && !hidden_dir(path)
+/// `PathUtil.hidden_file_in_not_hidden_dir?`.
+priv fn matches_hidden_file(glob: str, path: str) -> bool {
+    hidden_file(path) && rn.config.fnmatch.fnmatch(glob, path, GLOB_FLAGS | rn.config.fnmatch.FNM_DOTMATCH) && !hidden_dir(path)
 }
 
-/// `PathUtil.hidden_file?`.
+/// `PathUtil.hidden_file?`: one with a directory before it.
 pub fn hidden_file(path: str) -> bool {
-    maybe_hidden_file(path) && basename(path).starts_with(".")
-}
-
-priv fn maybe_hidden_file(path: str) -> bool {
-    if !path.contains("/.") { return false }
-    let b: [u8] = path
-    let .Some(sep) = last_byte(b, 0, b.len(), '/') else { return false }
-    sep + 1 < b.len() && b[sep + 1] == '.'
+    let .Some(slash) = std.bytes.rfind_byte(path, '/') else { return false }
+    path[slash + 1..].starts_with(".")
 }
 
 /// `PathUtil.hidden_dir?`.
-pub fn hidden_dir(path: str) -> bool {
-    for d in dirname(path).split("/") {
-        if d.starts_with(".") { return true }
-    }
-    false
-}
+pub fn hidden_dir(path: str) -> bool { dirname(path).split("/").any({ part => part.starts_with(".") }) }

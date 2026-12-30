@@ -3,20 +3,32 @@
 /// `config/obsoletion.yml` plus any files extensions add.
 namespace rn.config.obsoletion
 
-pub enum Rule {
-    Renamed { old: str, new: str, severity: Option<str> }
-    Removed { old: str, reason: Option<str>, alternatives: Vec<str>, severity: Option<str> }
-    Split { old: str, alternatives: Vec<str> }
-    Extracted { old: str, gem: str }
-    ChangedParameter { cop: str, parameter: str, meta: Map<rn.config.value.Value, rn.config.value.Value> }
-    ChangedEnforcedStyles { cop: str, parameter: str, meta: Map<rn.config.value.Value, rn.config.value.Value> }
+pub struct Obsoletion {
+    priv rules: Vec<Rule>
+    priv legacy: Set<str>
+    /// The old names of each renamed cop.
+    priv renamed: Map<str, Vec<str>>
 }
 
-pub struct Obsoletion {
-    rules: Vec<Rule>
-    legacy: Set<str>
-    /// The old names of each renamed cop.
-    renamed: Map<str, Vec<str>>
+priv enum Rule {
+    Renamed { old: str, new: str, warning: bool }
+    Removed { old: str, reason: Option<str>, alternatives: Vec<str>, warning: bool }
+    Split { old: str, alternatives: Vec<str> }
+    Extracted { old: str, gem: str }
+    Changed(Change)
+}
+
+/// `ChangedParameter` or, with a value, `ChangedEnforcedStyles`.
+priv struct Change {
+    cop: str
+    parameter: str
+    /// The obsolete style.
+    value: Option<rn.config.value.Value>
+    minimum_ruby: f64
+    alternative: Option<str>
+    alternatives: Option<Vec<str>>
+    reason: str
+    warning: bool
 }
 
 /// What the rules inspect of the configuration being checked.
@@ -28,34 +40,8 @@ pub struct Subject {
     target_ruby_version: f64
 }
 
-priv fn str_of(v: Option<view rn.config.value.Value>) -> Option<str> {
-    match v {
-        .None => .None
-        .Some(x) => if x.is_nil() { .None } else { .Some(x.to_s()) }
-    }
-}
-
-priv fn strings(v: Option<view rn.config.value.Value>) -> Vec<str> {
-    match v {
-        .None => []
-        .Some(x) => [s.to_s() for s in x.to_array()]
-    }
-}
-
-priv fn to_sentence(items: [str], connector: str) -> str {
-    if items.len() == 0 { return "" }
-    let last = items.len() - 1
-    if last == 0 { return items[0].clone() }
-    "${std.text.join(items[..last].to_vec(), ", ")} ${connector} ${items[last]}"
-}
-
-priv fn ticked(items: [str]) -> Vec<str> { ["`${a}`" for a in items] }
-
-/// Text without its trailing newlines.
-priv fn chomped(s: str) -> str {
-    let end = s.len()
-    while end > 0 && s.byte(end - 1) == '\n' { end -= 1 }
-    s[..end].clone()
+pub fn Obsoletion.core() -> Obsoletion needs { rn.config.libyaml.C, rx.Cache } {
+    Obsoletion.from_files([rn.config.vendored.OBSOLETION_YML.clone()])
 }
 
 /// No rules.
@@ -66,243 +52,252 @@ pub fn Obsoletion.empty() -> Obsoletion { Obsoletion { rules: [], legacy: Set.ne
 pub fn Obsoletion.from_files(texts: [str]) -> Obsoletion needs { rn.config.libyaml.C, rx.Cache } {
     let merged: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
     for text in texts {
-        let .Ok(loaded) = rn.config.yaml.load(text) else { continue }
-        let (value, _) = move loaded
-        let .Some(root) = move value else { continue }
-        let .Some(h) = root.take_hash() else { continue }
-        for (k, v) in move h.into_entries() { merge_rule(mut merged, move k, move v) }
-    }
-    let rules: Vec<Rule> = []
-    for kind in ["renamed", "removed", "split", "extracted"] {
-        let .Some(.Hash(data)) = rn.config.value.hget(merged, kind) else { continue }
-        for i in 0..data.len() {
-            let conf = data.values_view()[i]
-            if conf.truthy() { rules.push(cop_rule(kind, data.keys_view()[i].to_s(), conf)) }
-        }
-    }
-    for kind in ["changed_parameters", "changed_enforced_styles"] {
-        let .Some(.Array(data)) = rn.config.value.hget(merged, kind) else { continue }
-        for conf in data {
-            let .Hash(meta) = conf else { continue }
-            let params = strings(rn.config.value.hget(meta, "parameters"))
-            for cop in strings(rn.config.value.hget(meta, "cops")) {
-                for parameter in params {
-                    rules.push(if kind == "changed_parameters" {
-                        Rule.ChangedParameter { cop: cop.clone(), parameter: parameter.clone(), meta: meta.clone() }
-                    } else {
-                        Rule.ChangedEnforcedStyles { cop: cop.clone(), parameter: parameter.clone(), meta: meta.clone() }
-                    })
-                }
+        let .Ok((.Some(root), _)) = rn.config.yaml.load(text) else { continue }
+        let .Hash(h) = root else { continue }
+        for (key, value) in h.entries() {
+            if merged.replace(key.clone(), .Nil) is .Some(first) {
+                merged.insert(key.clone(), merge(first.clone(), value.clone()))
+            } else {
+                merged.insert(key.clone(), value.clone())
             }
         }
     }
+    let rules = cop_rules(merged)
+    rules.append_move(change_rules(merged))
     let legacy: Set<str> = Set.new()
     let renamed: Map<str, Vec<str>> = Map.new()
-    for r in rules {
-        match r {
-            .Renamed { old, new, severity: _ } => {
-                legacy.insert(old.clone())
-                renamed.push_entry(new.clone(), old.clone())
-            }
-            .Removed { old, .. } => { legacy.insert(old.clone()) }
-            .Split { old, .. } => { legacy.insert(old.clone()) }
-            .Extracted { old, .. } => { legacy.insert(old.clone()) }
-            _ => {}
-        }
+    for rule in rules {
+        if rule.old_name() is .Some(old) { legacy.insert_str_view(old) }
+        if rule is .Renamed { old, new, .. } { renamed.push_entry(new.clone(), old.clone()) }
     }
     Obsoletion { rules, legacy, renamed }
 }
 
-priv fn merge_rule(mut merged: Map<rn.config.value.Value, rn.config.value.Value>, move k: rn.config.value.Value, move v: rn.config.value.Value) {
-    let .Some(first) = merged.replace(k.clone(), .Nil) else {
-        merged.insert(move k, move v)
-        return
+/// Nil for values of different kinds, as from the block given to `merge!`.
+priv fn merge(move first: rn.config.value.Value, move second: rn.config.value.Value) -> rn.config.value.Value {
+    match move first {
+        .Hash(into) => {
+            let .Some(more) = second.take_hash() else { return .Nil }
+            for (key, value) in move more.into_entries() { into.insert(move key, move value) }
+            .Hash(move into)
+        }
+        .Array(into) => {
+            let .Some(more) = second.take_array() else { return .Nil }
+            into.append_move(move more)
+            .Array(move into)
+        }
+        _ => move second
     }
-    let mixed = first.is_hash() || first.is_array()
-    if first.is_hash() && v.is_hash() {
-        let a = rs.opt.unwrap(first.take_hash())
-        for (k2, v2) in move rs.opt.unwrap(v.take_hash()).into_entries() { a.insert(move k2, move v2) }
-        merged.insert(move k, .Hash(move a))
-    } else if first.is_array() && v.is_array() {
-        let a = rs.opt.unwrap(first.take_array())
-        a.append_move(rs.opt.unwrap(v.take_array()))
-        merged.insert(move k, .Array(move a))
-    } else if !mixed {
-        merged.insert(move k, move v)
-    }
-    // Otherwise nil: Ruby's merge! block returns nil for mixed types.
 }
 
-priv fn cop_rule(kind: str, move old: str, conf: rn.config.value.Value) -> Rule {
-    if kind == "renamed" {
-        return if conf.is_hash() {
-            Rule.Renamed { old, new: str_of(conf.get("new_name")) ?? "", severity: str_of(conf.get("severity")) }
-        } else {
-            Rule.Renamed { old, new: conf.to_s(), severity: .None }
+/// The rules about whole cops.
+priv fn cop_rules(merged: Map<rn.config.value.Value, rn.config.value.Value>) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    for kind in ["renamed", "removed", "split", "extracted"] {
+        let .Some(.Hash(cops)) = rn.config.value.hget(merged, kind) else { continue }
+        for i in 0..cops.len() {
+            let conf = cops.values_view()[i]
+            if !conf.truthy() { continue }
+            let old = cops.keys_view()[i].to_s()
+            rules.push(match kind {
+                "renamed" => Rule.Renamed {
+                    old
+                    new: if conf.is_hash() { text(conf.get("new_name")) ?? "" } else { conf.to_s() }
+                    warning: is_warning(conf.get("severity"))
+                }
+                "removed" => Rule.Removed {
+                    old
+                    reason: text(conf.get("reason"))
+                    alternatives: strings(conf.get("alternatives"))
+                    warning: is_warning(conf.get("severity"))
+                }
+                "split" => Rule.Split { old, alternatives: strings(conf.get("alternatives")) }
+                _ => Rule.Extracted { old, gem: conf.to_s() }
+            })
         }
     }
-    if kind == "removed" {
-        return Rule.Removed { old, reason: str_of(conf.get("reason")), alternatives: strings(conf.get("alternatives")), severity: str_of(conf.get("severity")) }
-    }
-    if kind == "split" { return Rule.Split { old, alternatives: strings(conf.get("alternatives")) } }
-    Rule.Extracted { old, gem: conf.to_s() }
+    move rules
 }
 
-pub fn Obsoletion.core() -> Obsoletion needs { rn.config.libyaml.C, rx.Cache } {
-    Obsoletion.from_files([rn.config.vendored.OBSOLETION_YML.clone()])
+/// The rules about parameters: each entry's cops times its parameters.
+priv fn change_rules(merged: Map<rn.config.value.Value, rn.config.value.Value>) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    for kind in ["changed_parameters", "changed_enforced_styles"] {
+        let .Some(.Array(entries)) = rn.config.value.hget(merged, kind) else { continue }
+        let styles = kind == "changed_enforced_styles"
+        for entry in entries {
+            // A style's rule without a value is never violated.
+            if styles && entry.get("value").is_none() { continue }
+            let parameters = strings(entry.get("parameters"))
+            for cop in strings(entry.get("cops")) {
+                for parameter in parameters {
+                    rules.push(.Changed(Change {
+                        cop: cop.clone()
+                        parameter: parameter.clone()
+                        value: if styles { entry.get("value").cloned() } else { .None }
+                        minimum_ruby: number(entry.get("minimum_ruby_version")) ?? 0.0
+                        alternative: text(entry.get("alternative"))
+                        alternatives: if !styles && entry.get("alternatives") is .Some(all) && all.truthy() { .Some(strings(.Some(all))) } else { .None }
+                        reason: text(entry.get("reason")) ?? ""
+                        warning: is_warning(entry.get("severity"))
+                    }))
+                }
+            }
+        }
+    }
+    move rules
+}
+
+priv fn text(value: Option<view rn.config.value.Value>) -> Option<str> {
+    let v = value?
+    if v.is_nil() { .None } else { .Some(v.to_s()) }
+}
+
+priv fn strings(value: Option<view rn.config.value.Value>) -> Vec<str> {
+    let .Some(v) = value else { return [] }
+    [item.to_s() for item in v.to_array()]
+}
+
+priv fn number(value: Option<view rn.config.value.Value>) -> Option<f64> {
+    match value? {
+        .Float(f) => .Some(f)
+        .Int(i) => .Some(i.to_f64())
+        _ => .None
+    }
+}
+
+priv fn is_warning(severity: Option<view rn.config.value.Value>) -> bool { text(severity) == .Some("warning") }
+
+/// The cop a rule retires; `None` for a rule about a parameter.
+priv fn Rule.old_name(rule: Rule) -> Option<view str> {
+    match rule {
+        .Renamed { old, .. } => .Some(old)
+        .Removed { old, .. } => .Some(old)
+        .Split { old, .. } => .Some(old)
+        .Extracted { old, .. } => .Some(old)
+        .Changed(_) => .None
+    }
 }
 
 /// `ConfigObsoletion#legacy_cop_names`.
-pub fn Obsoletion.legacy_cop_names(self_: Obsoletion) -> Vec<str> { self_.legacy.items() }
+pub fn Obsoletion.legacy_cop_names(o: Obsoletion) -> Vec<str> { o.legacy.items() }
 
-pub fn Obsoletion.deprecated_cop_name(self_: Obsoletion, name: str) -> bool { self_.legacy.contains(name) }
+pub fn Obsoletion.deprecated_cop_name(o: Obsoletion, name: str) -> bool { o.legacy.contains(name) }
 
 /// `ConfigObsoletion.deprecated_names_for`.
-pub fn Obsoletion.deprecated_names_for(self_: Obsoletion, cop: str) -> Vec<str> { self_.renamed.get_cloned(cop) ?? [] }
+pub fn Obsoletion.deprecated_names_for(o: Obsoletion, cop: str) -> Vec<str> { o.renamed.get_cloned(cop) ?? [] }
 
 /// `reject_obsolete!` plus the warnings: `(errors, warnings)`.
-pub fn Obsoletion.check(self_: Obsoletion, s: Subject) -> (Vec<str>, Vec<str>) {
+pub fn Obsoletion.check(o: Obsoletion, subject: Subject) -> (Vec<str>, Vec<str>) {
     let errors: Vec<str> = []
     let warnings: Vec<str> = []
-    for rule in self_.rules {
-        if !violated(rule, s) { continue }
-        if is_warning(rule) { warnings.push(message(rule, s)) } else { errors.push(message(rule, s)) }
+    for rule in o.rules {
+        if !rule.violated(subject) { continue }
+        if rule.is_warning() { warnings.push(rule.message(subject)) } else { errors.push(rule.message(subject)) }
     }
-    (errors, warnings)
+    (move errors, move warnings)
 }
 
 /// `ConfigObsoletion#messages`: every violated rule but extracted ones.
-pub fn Obsoletion.messages(self_: Obsoletion, s: Subject) -> Vec<str> {
-    let out: Vec<str> = []
-    for r in self_.rules {
-        if !(r is .Extracted { .. }) && violated(r, s) { out.push(message(r, s)) }
-    }
-    out
+pub fn Obsoletion.messages(o: Obsoletion, subject: Subject) -> Vec<str> {
+    [rule.message(subject) for rule in o.rules if !(rule is .Extracted { .. }) && rule.violated(subject)]
 }
 
-priv fn is_warning(rule: Rule) -> bool {
+priv fn Rule.is_warning(rule: Rule) -> bool {
     match rule {
-        .Renamed { severity, .. } => (severity ?? "") == "warning"
-        .Removed { severity, .. } => (severity ?? "") == "warning"
-        .ChangedParameter { meta, .. } => (str_of(rn.config.value.hget(meta, "severity")) ?? "") == "warning"
-        .ChangedEnforcedStyles { meta, .. } => (str_of(rn.config.value.hget(meta, "severity")) ?? "") == "warning"
+        .Renamed { warning, .. } => warning
+        .Removed { warning, .. } => warning
+        .Changed(change) => change.warning
         _ => false
     }
 }
 
-priv fn cop_rule_violated(old: str, s: Subject) -> bool {
-    if rn.config.value.hget(s.hash, old).is_some() { return true }
-    rn.config.value.hget(s.hash, rn.config.registry.Badge.parse(old).cop_name).is_some()
-}
-
-priv fn applies_to_ruby(meta: Map<rn.config.value.Value, rn.config.value.Value>, s: Subject) -> bool {
-    match rn.config.value.hget(meta, "minimum_ruby_version") {
-        .Some(.Float(v)) => s.target_ruby_version >= v
-        .Some(.Int(v)) => s.target_ruby_version >= v.to_f64()
-        _ => true
-    }
-}
-
-priv fn violated(rule: Rule, s: Subject) -> bool {
+priv fn Rule.violated(rule: Rule, subject: Subject) -> bool {
     match rule {
-        .Renamed { old, .. } => cop_rule_violated(old, s)
-        .Removed { old, .. } => cop_rule_violated(old, s)
-        .Split { old, .. } => cop_rule_violated(old, s)
         .Extracted { old, gem } => {
-            if s.loaded_plugins.contains(gem) || s.loaded_features.contains(gem) { return false }
-            !affected_cops(old, s).is_empty()
+            !subject.loaded_plugins.contains(gem) && !subject.loaded_features.contains(gem) && !affected_cops(old, subject).is_empty()
         }
-        .ChangedParameter { cop, parameter, meta } => param_of(s, cop, parameter).is_some() && applies_to_ruby(meta, s)
-        .ChangedEnforcedStyles { cop, parameter, meta } => {
-            let .Some(set) = param_of(s, cop, parameter) else { return false }
-            let .Some(obsolete) = rn.config.value.hget(meta, "value") else { return false }
-            applies_to_ruby(meta, s) && set.ruby_eq(obsolete)
+        .Changed(change) => {
+            let .Some(section) = rn.config.value.hget(subject.hash, change.cop) else { return false }
+            let .Some(set) = section.get(change.parameter) else { return false }
+            if change.value is .Some(obsolete) && !set.ruby_eq(obsolete) { return false }
+            subject.target_ruby_version >= change.minimum_ruby
+        }
+        _ => {
+            let old = rule.old_name() ?? ""
+            rn.config.value.hget(subject.hash, old).is_some() || rn.config.value.hget(subject.hash, rn.config.registry.Badge.parse(old).cop_name).is_some()
         }
     }
 }
 
-priv fn param_of(s: Subject, cop: str, parameter: str) -> Option<view rn.config.value.Value> {
-    match rn.config.value.hget(s.hash, cop) {
-        .Some(section) => section.get(parameter)
-        .None => .None
-    }
-}
-
-priv fn affected_cops(old: str, s: Subject) -> Vec<str> {
-    // Upstream calls `any?` on the String and raises; only `Dept/*`
-    // entries exist.
+/// The configured cops an extracted name covers. (Upstream calls `any?` on the
+/// String and raises unless it is `Department/*`; only those exist.)
+priv fn affected_cops(old: str, subject: Subject) -> Vec<str> {
     if !old.ends_with("*") { return [old.clone()] }
-    let end = old.len() - 1
-    while end > 0 && old.byte(end - 1) == '/' { end -= 1 }
-    let department: str = old[..end].clone()
+    let department = old[..old.rskip_bytes(old.len() - 1, { c => c == '/' })]
     let prefix = "${department}/"
-    let out: Vec<str> = []
-    for k in s.hash.keys_view() {
-        if k.as_str() is .Some(name) {
-            if name == department || name.starts_with(prefix) { out.push(name.to_owned()) }
-        }
-    }
-    out
+    [key.to_s() for key in subject.hash.keys_view() if key is .Str(name) && (name == department || name.starts_with(prefix))]
 }
 
-priv fn message(rule: Rule, s: Subject) -> str {
-    let path = s.smart_loaded_path.clone()
+priv fn Rule.message(rule: Rule, subject: Subject) -> str {
+    let path = subject.smart_loaded_path
     match rule {
-        .ChangedParameter { cop, parameter, meta } => {
-            let base = "obsolete parameter `${parameter}` (for `${cop}`) found in ${path}"
-            if str_of(rn.config.value.hget(meta, "alternative")) is .Some(alt) {
-                return "${base}\n`${parameter}` has been renamed to `${chomped(alt)}`."
-            }
-            if rn.config.value.hget(meta, "alternatives") is .Some(alts) {
-                if alts.truthy() {
-                    return "${base}\n`${parameter}` has been renamed to ${to_sentence(ticked(strings(.Some(alts))), "and/or")}."
-                }
-            }
-            "${base}\n${chomped(str_of(rn.config.value.hget(meta, "reason")) ?? "")}"
-        }
-        .ChangedEnforcedStyles { cop, parameter, meta } => {
-            let value: str = match rn.config.value.hget(meta, "value") {
-                .Some(v) => v.to_s()
-                .None => ""
-            }
-            let base = "obsolete `${parameter}: ${value}` (for `${cop}`) found in ${path}"
-            if str_of(rn.config.value.hget(meta, "alternative")) is .Some(alt) {
-                return "${base}\n`${parameter}: ${value}` has been renamed to `${parameter}: ${chomped(alt)}`."
-            }
-            "${base}\n${chomped(str_of(rn.config.value.hget(meta, "reason")) ?? "")}"
-        }
-        _ => "${cop_message(rule, s)}\n(obsolete configuration found in ${path}, please update it)"
+        .Changed(change) => change.message(path)
+        _ => "${rule.cop_message(subject)}\n(obsolete configuration found in ${path}, please update it)"
     }
+}
+
+priv fn Change.message(change: Change, path: str) -> str {
+    let (kind, prefix) = match change.value {
+        .Some(value) => ("", "${change.parameter}: ")
+        .None => ("parameter ", "")
+    }
+    let obsolete = match change.value {
+        .Some(value) => "${prefix}${value.to_s()}"
+        .None => change.parameter.clone()
+    }
+    let correction = if change.alternative is .Some(new) {
+        "`${obsolete}` has been renamed to `${prefix}${chomp(new)}`."
+    } else if change.alternatives is .Some(all) {
+        "`${obsolete}` has been renamed to ${to_sentence(ticked(all), "and/or")}."
+    } else {
+        chomp(change.reason)
+    }
+    "obsolete ${kind}`${obsolete}` (for `${change.cop}`) found in ${path}\n${correction}"
 }
 
 /// The message of a rule about a whole cop, without where it was found.
-priv fn cop_message(rule: Rule, s: Subject) -> str {
+priv fn Rule.cop_message(rule: Rule, subject: Subject) -> str {
     match rule {
         .Renamed { old, new, .. } => {
-            let ob = rn.config.registry.Badge.parse(old)
-            let nb = rn.config.registry.Badge.parse(new)
-            let verb = if ob.department != nb.department && ob.cop_name == nb.cop_name { "moved" } else { "renamed" }
+            let from = rn.config.registry.Badge.parse(old)
+            let to = rn.config.registry.Badge.parse(new)
+            let verb = if from.department != to.department && from.cop_name == to.cop_name { "moved" } else { "renamed" }
             "The `${old}` cop has been ${verb} to `${new}`."
         }
-        .Removed { old, reason, alternatives, .. } => {
-            let base = "The `${old}` cop has been removed"
-            if reason is .Some(r) {
-                "${base} since ${chomped(r)}."
-            } else if !alternatives.is_empty() {
-                "${base}. Please use ${to_sentence(ticked(alternatives), "and/or")} instead."
-            } else {
-                "${base}."
-            }
+        .Removed { old, reason: .Some(reason), .. } => "The `${old}` cop has been removed since ${chomp(reason)}."
+        .Removed { old, alternatives, .. } => {
+            let hint = if alternatives.is_empty() { "" } else { " Please use ${to_sentence(ticked(alternatives), "and/or")} instead." }
+            "The `${old}` cop has been removed.${hint}"
         }
         .Split { old, alternatives } => "The `${old}` cop has been split into ${to_sentence(ticked(alternatives), "and")}."
         .Extracted { old, gem } => {
-            let department: str = match rs.text.rsplit_once(old, "/") {
-                .Some((d, _)) => d.to_owned()
-                .None => ""
-            }
-            let name = if affected_cops(old, s).len() > 1 { "`${department}` cops have" } else { "`${old}` has" }
-            "${name} been extracted to the `${gem}` gem."
+            let department = old[..std.bytes.rfind_byte(old, '/') ?? 0]
+            let subject = if affected_cops(old, subject).len() > 1 { "`${department}` cops have" } else { "`${old}` has" }
+            "${subject} been extracted to the `${gem}` gem."
         }
-        _ => ""
+        .Changed(_) => ""
     }
 }
+
+priv fn ticked(items: [str]) -> Vec<str> { ["`${item}`" for item in items] }
+
+priv fn to_sentence(items: [str], connector: str) -> str {
+    if items.is_empty() { return "" }
+    let last = items.len() - 1
+    if last == 0 { return items[0].clone() }
+    "${std.text.join(items[..last].to_vec(), ", ")} ${connector} ${items[last]}"
+}
+
+/// Text without its trailing newlines.
+priv fn chomp(s: str) -> str { s[..s.rskip_bytes(s.len(), { c => c == '\n' })].clone() }
