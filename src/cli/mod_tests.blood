@@ -1,17 +1,11 @@
 namespace rn.cli
 
 test "distinct invalid arguments stay distinct" {
-    provide { std.sys.Host } {
-        let a: Vec<u8> = ['a', 0xff, '.', 'r', 'b']
-        let b: Vec<u8> = ['a', 0xfe, '.', 'r', 'b']
-        let ta = rn.rstring.os_text(a)
-        let tb = rn.rstring.os_text(b)
-        assert ta != tb
-        let ba = rn.rstring.path_bytes(ta)
-        let bb = rn.rstring.path_bytes(tb)
-        assert std.bytes.eq(ba, a)
-        assert std.bytes.eq(bb, b)
-    }
+    let a: Vec<u8> = ['a', 0xff, '.', 'r', 'b']
+    let b: Vec<u8> = ['a', 0xfe, '.', 'r', 'b']
+    assert rn.rstring.os_text(a) != rn.rstring.os_text(b)
+    assert rn.rstring.path_bytes(rn.rstring.os_text(a)) == a
+    assert rn.rstring.path_bytes(rn.rstring.os_text(b)) == b
 }
 
 priv fn test_env() -> ParseEnv {
@@ -19,160 +13,106 @@ priv fn test_env() -> ParseEnv {
     ParseEnv { rubocop_opts: .None, cwd: "/nonexistent-rubocop-native-cwd", posixly_correct: false, color: false, utf8_locale: false }
 }
 
-priv fn bytes_of(args: [str]) -> Vec<Vec<u8>> {
-    let out: Vec<Vec<u8>> = []
-    for a in args { out.push(std.bytes.of_str(a)) }
-    move out
-}
+priv fn bytes_of(args: [str]) -> Vec<Vec<u8>> { [std.bytes.of_str(arg) for arg in args] }
 
-priv fn parsed(args: [str]) -> rn.cli.options.Options needs { std.sys.Fs, std.sys.Process } {
-    let raw = bytes_of(args)
-    let env = test_env()
-    match move parse_with(raw, env) {
-        .Ok(o) => o.clone()
-        .Err(_) => rs.panic<rn.cli.options.Options>("parse failed")
-    }
-}
-
-priv fn same(got: [str], want: [str]) {
-    assert got.len() == want.len()
-    for i in 0..got.len() { assert got[i] == want[i] }
-}
-
-priv fn same_list(got: Option<Vec<str>>, want: [str]) {
-    assert got.is_some()
-    if got is .Some(list) { same(list, want) }
-}
-
-priv fn same_text(got: Option<str>, want: str) {
-    assert got.is_some()
-    if got is .Some(s) { assert s == want }
-}
+priv fn parsed(args: [str]) -> rn.cli.options.Options needs { std.sys.Fs, std.sys.Process } fails { CliExit } { parse_with(bytes_of(args), test_env())? }
 
 test "formatters and outputs" {
     provide { std.sys.Host } {
-        let o = parsed(["-fj", "-o", "out.json", "--format", "p", "a.rb"])
-        assert o.formatters.is_some()
-        if o.formatters is .Some(f) {
-            assert f.len() == 2
-            assert f[0].key == "j"
-            same_text(f[0].output, "out.json")
-            assert f[1].key == "p"
-            assert f[1].output.is_none()
-        }
-        same_text(o.format, "p")
-        same(o.paths, ["a.rb"])
-        let p = parsed(["-o", "x.txt"])
-        same_text(p.output_path, "x.txt")
-        assert p.formatters.is_none()
+        let options = parsed(["-fj", "-o", "out.json", "--format", "p", "a.rb"])?
+        assert options.formatters == .Some([rn.cli.options.FormatterSpec { key: "j", output: .Some("out.json") }, rn.cli.options.FormatterSpec { key: "p" }])
+        assert options.format == .Some("p")
+        assert options.paths == ["a.rb"]
+        let output_only = parsed(["-o", "x.txt"])?
+        assert output_only.output_path == .Some("x.txt")
+        assert output_only.formatters.is_none()
         // Upstream quirk: `=` is part of a short option's attached value.
-        let q = parsed(["-f=j"])
-        same_text(q.format, "=j")
+        assert parsed(["-f=j"])?.format == .Some("=j")
     }
 }
 
 test "cop selection" {
     provide { std.sys.Host } {
-        let o = parsed(["--only", "A,B", "-l"])
-        same_list(o.only, ["Lint/Syntax", "A", "B", "Lint"])
-        let x = parsed(["-x"])
-        same_list(x.only, ["Layout"])
-        assert x.autocorrect && x.fix_layout && !x.safe_autocorrect
-        let e = parsed(["--except=Style,,Layout,"])
-        same_list(e.except, ["Style", "", "Layout"])
-        let all = parsed(["--show-cops"])
-        let none: Vec<str> = []
-        same_list(all.show_cops, none)
-        let two = parsed(["--show-cops", "A,B"])
-        same_list(two.show_cops, ["A", "B"])
+        assert parsed(["--only", "A,B", "-l"])?.only == .Some(["Lint/Syntax", "A", "B", "Lint"])
+        let layout = parsed(["-x"])?
+        assert layout.only == .Some(["Layout"])
+        assert layout.autocorrect && layout.fix_layout && !layout.safe_autocorrect
+        assert parsed(["--except=Style,,Layout,"])?.except == .Some(["Style", "", "Layout"])
+        assert parsed(["--show-cops"])?.show_cops == .Some([])
+        assert parsed(["--show-cops", "A,B"])?.show_cops == .Some(["A", "B"])
     }
 }
 
 test "autocorrect modes" {
     provide { std.sys.Host } {
-        let o = parsed(["--diff"])
-        assert o.diff && o.autocorrect && o.safe_autocorrect && !o.autocorrect_all
-        let a = parsed(["-A", "--diff"])
-        assert a.autocorrect && a.autocorrect_all && !a.safe_autocorrect
-        let d = parsed(["--auto-correct"])
-        assert d.autocorrect && d.safe_autocorrect
-        assert d.warnings == "--auto-correct is deprecated; use --autocorrect instead.\n"
-        assert d.keys.contains("autocorrect") && !d.keys.contains("auto_correct")
+        let diff = parsed(["--diff"])?
+        assert diff.diff && diff.autocorrect && diff.safe_autocorrect && !diff.autocorrect_all
+        let all = parsed(["-A", "--diff"])?
+        assert all.autocorrect && all.autocorrect_all && !all.safe_autocorrect
+        let deprecated = parsed(["--auto-correct"])?
+        assert deprecated.autocorrect && deprecated.safe_autocorrect
+        assert deprecated.warnings == "--auto-correct is deprecated; use --autocorrect instead.\n"
+        assert deprecated.keys.contains("autocorrect") && !deprecated.keys.contains("auto_correct")
     }
 }
 
 test "values and paths" {
     provide { std.sys.Host } {
-        let o = parsed(["--fail-level", "W", "--stdin", "foo.rb"])
-        assert o.fail_level is .Some(.Severity(.Warning))
-        same_text(o.stdin, "foo.rb")
-        same(o.paths, ["foo.rb"])
-        let a = parsed(["--fail-level=a"])
-        assert a.fail_level is .Some(.Autocorrect)
-        let d = parsed(["a", "--", "-b", "--lint"])
-        same(d.paths, ["a", "-b", "--lint"])
-        assert !d.lint
-        let n = parsed(["--no-color", "-P", "--no-display-cop-names", "--preview"])
-        assert n.color is .Some(false)
-        assert n.parallel is .Some(true)
-        assert n.display_cop_names is .Some(false)
-        assert n.preview is .Some(true)
-        let g = parsed(["--auto-gen-config", "--no-exclude-limit", "--exclude-limit", "7"])
-        assert g.no_exclude_limit && g.auto_gen_config
-        same_text(g.exclude_limit, "7")
-        let m = parsed(["--max-offenses-per-cop", "12"])
-        assert m.max_offenses_per_cop is .Some(12)
-        let c = parsed(["--changed"])
-        same_text(c.changed, "HEAD")
-        let p = parsed(["--plugin", "a", "-r", "b", "--plugin=c"])
-        same(p.plugins, ["a", "c"])
-        same(p.requires_, ["b"])
-        let pr = parsed(["--profile"])
-        assert pr.cache is .Some(false)
+        let stdin = parsed(["--fail-level", "W", "--stdin", "foo.rb"])?
+        assert stdin.fail_level == .Some(.Severity(.Warning))
+        assert stdin.stdin == .Some("foo.rb")
+        assert stdin.paths == ["foo.rb"]
+        assert parsed(["--fail-level=a"])?.fail_level == .Some(.Autocorrect)
+        let terminated = parsed(["a", "--", "-b", "--lint"])?
+        assert terminated.paths == ["a", "-b", "--lint"]
+        assert !terminated.lint
+        let negated = parsed(["--no-color", "-P", "--no-display-cop-names", "--preview"])?
+        assert negated.color == .Some(false)
+        assert negated.parallel == .Some(true)
+        assert negated.display_cop_names == .Some(false)
+        assert negated.preview == .Some(true)
+        let todo = parsed(["--auto-gen-config", "--no-exclude-limit", "--exclude-limit", "7"])?
+        assert todo.no_exclude_limit && todo.auto_gen_config
+        assert todo.exclude_limit == .Some("7")
+        assert parsed(["--max-offenses-per-cop", "12"])?.max_offenses_per_cop == .Some(12)
+        assert parsed(["--changed"])?.changed == .Some("HEAD")
+        let loads = parsed(["--plugin", "a", "-r", "b", "--plugin=c"])?
+        assert loads.plugins == ["a", "c"]
+        assert loads.requires_ == ["b"]
+        assert parsed(["--profile"])?.cache == .Some(false)
     }
 }
 
 test "parallel by default" {
     provide { std.sys.Host } {
-        let o = parsed(["--format", "json", "-a", "--only", "Foo"])
-        assert o.parallel_by_default(.None)
-        assert o.parallel is .Some(true)
-        let p = parsed(["-o", "x.txt"])
-        assert !p.parallel_by_default(.None)
-        let none: Vec<str> = []
-        let e = parsed(none)
-        assert !e.parallel_by_default(.Some(false))
-        assert e.validate_vs_config(false, false) is .Ok(_)
-        let parallel = parsed(["-P"])
-        match move parallel.validate_vs_config(false, false) {
-            .Ok(_) => assert false
-            .Err(exit) => assert exit.status == 2
-        }
+        let json = parsed(["--format", "json", "-a", "--only", "Foo"])?
+        assert json.parallel_by_default(.None)
+        assert json.parallel == .Some(true)
+        let output = parsed(["-o", "x.txt"])?
+        assert !output.parallel_by_default(.None)
+        let bare = parsed([])?
+        assert !bare.parallel_by_default(.Some(false))
+        assert bare.validate_vs_config(false, false).is_ok()
+        assert parsed(["-P"])?.validate_vs_config(false, false).map_err({ move exit => exit.status }) == .Err(2)
     }
 }
 
 test "server prepass" {
     provide { std.sys.Host } {
-        let o = parsed(["--start-server", "--foo"])
-        assert o.server.command is .Some(.StartServer)
-        assert o.server.detach
-        let s = parsed(["--server", "--no-detach", "a.rb"])
-        assert s.server.command is .Some(.Server)
-        assert !s.server.detach
-        same(s.paths, ["a.rb"])
+        let started = parsed(["--start-server", "--foo"])?.server
+        assert started.command == .Some(.StartServer)
+        assert started.detach
+        let attached = parsed(["--server", "--no-detach", "a.rb"])?
+        assert attached.server.command == .Some(.Server)
+        assert !attached.server.detach
+        assert attached.paths == ["a.rb"]
         // Abbreviations are not the server pre-pass's business.
-        let abbreviated = parsed(["--serv"])
-        assert abbreviated.server_flag is .Some(true)
+        assert parsed(["--serv"])?.server_flag == .Some(true)
         let env = test_env()
         env.rubocop_opts = .Some("--server")
-        let none: Vec<Vec<u8>> = []
-        match move parse_with(none, env) {
-            .Ok(found) => {
-                assert found.server.command is .Some(.Server)
-                assert found.server_flag is .Some(true)
-            }
-            .Err(_) => assert false
-        }
+        let by_default = parse_with([], env)?
+        assert by_default.server.command == .Some(.Server)
+        assert by_default.server_flag == .Some(true)
     }
 }
 
@@ -180,59 +120,36 @@ test "regenerate todo merges recorded command" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("rubocop-native-cli-regen")?
         defer std.test.TempDir.close_quiet(move dir)
-        let todo = std.path.join(dir.path(), ".rubocop_todo.yml")
-        std.sys.write_text(todo, "# generated by\n# `rubocop --auto-gen-config --exclude-limit 5 --no-offense-counts`\n")?
+        std.sys.write_text(std.path.join(dir.path(), ".rubocop_todo.yml"), "# generated by\n# `rubocop --auto-gen-config --exclude-limit 5 --no-offense-counts`\n")?
         let env = test_env()
         env.cwd = dir.path().clone()
-        let args = bytes_of(["--regenerate-todo", "--exclude-limit", "9"])
-        match move parse_with(args, env) {
-            .Ok(o) => {
-                assert o.auto_gen_config && o.regenerate_todo
-                assert o.offense_counts is .Some(false)
-                same_text(o.exclude_limit, "9")
-                assert o.keys.len() >= 4
-                same(o.keys[..4], ["auto_gen_config", "exclude_limit", "offense_counts", "regenerate_todo"])
-            }
-            .Err(_) => assert false
-        }
+        let options = parse_with(bytes_of(["--regenerate-todo", "--exclude-limit", "9"]), env)?
+        assert options.auto_gen_config && options.regenerate_todo
+        assert options.offense_counts == .Some(false)
+        assert options.exclude_limit == .Some("9")
+        assert options.keys[..4] == ["auto_gen_config", "exclude_limit", "offense_counts", "regenerate_todo"]
     }
 }
 
 test "non UTF-8 paths keep their bytes" {
     provide { std.sys.Host } {
         let raw: Vec<u8> = ['c', 'a', 'f', 0xe9, '.', 'r', 'b']
-        let flag = std.bytes.of_str("-c")
-        let args: Vec<Vec<u8>> = [raw.clone(), move flag, raw.clone()]
         let text = rn.rstring.os_text(raw)
-        let back = rn.rstring.path_bytes(text)
-        assert std.bytes.eq(back, raw)
-        let env = test_env()
-        match move parse_with(args, env) {
-            .Ok(o) => {
-                same(o.paths, [text.clone()])
-                same_text(o.config, text)
-            }
-            .Err(_) => assert false
-        }
+        assert rn.rstring.path_bytes(text) == raw
+        let options = parse_with([raw.clone(), std.bytes.of_str("-c"), raw.clone()], test_env())?
+        assert options.paths == [text.clone()]
+        assert options.config == .Some(text.clone())
         // In a UTF-8 locale OptionParser raises on it (not after `--`).
         let utf8 = test_env()
         utf8.utf8_locale = true
-        let one: Vec<Vec<u8>> = [raw.clone()]
-        match move parse_with(one, utf8) {
-            .Ok(_) => assert false
-            .Err(e) => {
-                assert e.status == 2
-                assert e.stderr == "invalid byte sequence in UTF-8\n"
-            }
-        }
-        let after: Vec<Vec<u8>> = [std.bytes.of_str("--"), raw.clone()]
-        assert parse_with(after, utf8) is .Ok(_)
+        assert parse_with([raw.clone()], utf8).err() == .Some(CliExit { stderr: "invalid byte sequence in UTF-8\n", status: 2 })
+        assert parse_with([std.bytes.of_str("--"), raw.clone()], utf8).is_ok()
     }
 }
 
 test "help is stable" {
-    let h = help_text(false)
-    assert h.starts_with("Usage: rubocop [options] [file1, file2, ...]\n\nBasic Options:\n")
-    assert h.contains("        --display-only-fail-level-offenses\n                                     Only output offense messages at\n")
-    assert help_text(true).starts_with("\x1b[1mUsage")
+    let help = rn.cli.optparse.help(false)
+    assert help.starts_with("Usage: rubocop [options] [file1, file2, ...]\n\nBasic Options:\n")
+    assert help.contains("        --display-only-fail-level-offenses\n                                     Only output offense messages at\n")
+    assert rn.cli.optparse.help(true).starts_with("\x1b[1mUsage")
 }

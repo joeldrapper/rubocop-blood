@@ -4,36 +4,39 @@
 /// upstream does, and the infinite-loop message.
 namespace rn.runner.correct
 
-/// `Runner.MAX_ITERATIONS`.
+/// `Runner::MAX_ITERATIONS`.
 pub const MAX_ITERATIONS: u64 = 200
 
 /// `Cop::Base.support_autocorrect?` of a core cop.
-pub fn supports_autocorrect(cop: str) -> bool {
-    rs.seq.binary_search_by(rn.runner.autocorrect_meta.SUPPORTED, { c => c.cmp(cop) }).is_ok()
-}
-
-/// `autocorrect_incompatible_with` of a core cop.
-pub fn incompatible_with(cop: str) -> Vec<str> { rn.runner.autocorrect_meta.incompatible_with(cop) }
+pub fn supports_autocorrect(cop: str) -> bool { (try std.slice.binary_search_by(rn.runner.autocorrect_meta.SUPPORTED, { name => name.cmp(cop) })).is_ok() }
 
 /// `AutocorrectLogic#autocorrect?` for a cop that supports autocorrect,
 /// in an autocorrecting run.
 pub fn autocorrect_enabled(cop_config: rn.config.config.CopConfig, mode: rn.runner.selection.AutocorrectMode, editor_mode: bool) -> bool {
-    match cop_config.get("AutoCorrect") {
-        .Some(rn.config.value.Value.Bool(false)) => return false
-        .Some(v) => {
-            let word = v.as_str() ?? ""
-            // `contextual_autocorrect_held_back?`: `--editor-mode` enables LSP mode.
-            if word == "disabled" || (editor_mode && word == "contextual") { return false }
-        }
-        .None => {}
-    }
+    let word = autocorrect_word(cop_config)
+    // `contextual_autocorrect_held_back?`: `--editor-mode` enables LSP mode.
+    if word == "disabled" || word == "contextual" && editor_mode { return false }
     !mode.safe || safe_autocorrect(cop_config)
 }
 
-/// `AutocorrectLogic#safe_autocorrect?`
-pub fn safe_autocorrect(cop_config: rn.config.config.CopConfig) -> bool {
-    rn.runner.annotate.apply_overrides_flag(cop_config, "Safe") && rn.runner.annotate.apply_overrides_flag(cop_config, "SafeAutoCorrect")
+/// The `AutoCorrect` setting, with the words `true` (or nothing) and `false`
+/// stand for; empty for anything that is no word.
+pub fn autocorrect_word(cop_config: rn.config.config.CopConfig) -> str {
+    match cop_config.get("AutoCorrect") {
+        .None | .Some(.Bool(true)) => "always"
+        .Some(.Bool(false)) => "disabled"
+        .Some(.Str(word)) => word.clone()
+        _ => ""
+    }
 }
+
+/// `AutocorrectLogic#safe_autocorrect?`.
+pub fn safe_autocorrect(cop_config: rn.config.config.CopConfig) -> bool { safe_section(cop_config.params) }
+
+/// The same of a cop's section as a configuration has it.
+pub fn safe_section(section: Map<rn.config.value.Value, rn.config.value.Value>) -> bool { !off(section, "Safe") && !off(section, "SafeAutoCorrect") }
+
+priv fn off(section: Map<rn.config.value.Value, rn.config.value.Value>, key: str) -> bool { rn.config.value.hget(section, key) is .Some(value) && !value.truthy() }
 
 /// One cop's corrector, for collation.
 pub struct CopCorrection {
@@ -41,7 +44,12 @@ pub struct CopCorrection {
     order: u64
     cop: str
     corrector: rn.corrector.Corrector
+    /// `autocorrect_incompatible_with`.
     incompatible: Vec<str>
+}
+
+priv fn CopCorrection.clashes_with(correction: CopCorrection, other: CopCorrection) -> bool {
+    correction.incompatible.contains(other.cop) || other.incompatible.contains(correction.cop)
 }
 
 /// `Team#collate_corrections`: merges the cops' correctors in team order.
@@ -49,36 +57,49 @@ pub struct CopCorrection {
 /// (`autocorrect_incompatible?`, either direction); a corrector that
 /// clobbers the merged one is dropped (`suppress_clobbering`), and still
 /// counts as applied. `None` when nothing is left to correct.
-pub fn collate(len: u64, move cops: Vec<CopCorrection>) -> Option<rn.corrector.Corrector> {
-    let cops = move cops
-    rs.seq.sort_by_key(mut cops, { c => c.order })
-    let team = rn.corrector.Corrector.new(len)
+pub fn collate(len: u64, move corrections: Vec<CopCorrection>) -> Option<rn.corrector.Corrector> {
+    let ordered = corrections
+    ordered.sort_by_key({ correction => correction.order })
+    let merged = rn.corrector.Corrector.new(len)
     let applied: Vec<u64> = []
-    for i in 0..cops.len() {
-        if cops[i].corrector.is_empty() { continue }
-        if applied.any({ a => cops[i].incompatible.contains(cops[a].cop) || cops[a].incompatible.contains(cops[i].cop) }) { continue }
-        let _ = team.merge(cops[i].corrector)
+    for i in 0..ordered.len() {
+        if ordered[i].corrector.is_empty() || applied.any({ j => ordered[i].clashes_with(ordered[j]) }) { continue }
+        let _ = merged.merge(ordered[i].corrector)
         applied.push(i)
     }
-    (if (!team.is_empty()) { Option.Some(team) } else { Option<rn.corrector.Corrector>.None })
+    if merged.is_empty() { .None } else { .Some(move merged) }
+}
+
+/// The correction an offense carries, as a corrector; none for an offense
+/// without one, or with one that cannot be applied.
+pub fn offense_corrector(offense: rn.offense.Offense, len: u64) -> Option<rn.corrector.Corrector> {
+    let corrector = rn.corrector.Corrector.new(len)
+    if offense.corrector is .Some(own) {
+        corrector = own.clone()
+    } else {
+        for edit in offense.edits {
+            if edit.replacement_json is .Some(.Object(_)) || corrector.replace(edit.begin, edit.end, edit.replacement).is_err() { return .None }
+        }
+    }
+    if corrector.is_empty() { .None } else { .Some(move corrector) }
 }
 
 /// `Corrector#rewrite` as upstream writes it: the corrector rewrites
 /// Parser's buffer source, so the unchanged parts of the file come out
 /// re-encoded to UTF-8 and with LF line endings (`SourceFile.buffer_bytes`).
-pub fn corrected_source(src: rn.source.SourceFile, corrector: rn.corrector.Corrector) -> Vec<u8> {
-    corrector.rewrite_with(src.raw.len(), { b, e, out => src.buffer_bytes(b, e, mut out) })
+pub fn corrected_source(source: rn.source.SourceFile, corrector: rn.corrector.Corrector) -> Vec<u8> {
+    corrector.rewrite_with(source.raw.len(), { begin, end, out => source.buffer_bytes(begin, end, mut out) })
 }
 
-/// The message of the `Encoding.CompatibilityError` upstream's
+/// The message of the `Encoding::CompatibilityError` upstream's
 /// `Corrector#rewrite` raises on `corrector` (see
-/// [`rn.corrector.RubyEncoding`]): `Buffer#source` is ASCII-8BIT for a
+/// [rn.corrector.RubyEncoding]): `Buffer#source` is ASCII-8BIT for a
 /// binary file and UTF-8 otherwise, and its runs keep their ASCII-ness
 /// (transcoding an ASCII-compatible encoding to UTF-8 maps non-ASCII bytes
 /// to non-ASCII ones, CRLF to LF). `None` unless a cop tagged a replacement.
-pub fn rewrite_encoding_error(src: rn.source.SourceFile, corrector: rn.corrector.Corrector) -> Option<str> {
-    let enc = if src.encoding().is_binary() { rn.corrector.RubyEncoding.Binary } else { rn.corrector.RubyEncoding.Utf8 }
-    corrector.incompatible_encodings(src.raw.len(), enc, { b, e => rs.bytes.is_ascii(src.raw[b..e]) })
+pub fn rewrite_encoding_error(source: rn.source.SourceFile, corrector: rn.corrector.Corrector) -> Option<str> {
+    let encoding = if source.encoding().is_binary() { rn.corrector.RubyEncoding.Binary } else { rn.corrector.RubyEncoding.Utf8 }
+    corrector.incompatible_encodings(source.raw.len(), encoding, { begin, end => std.bytes.is_ascii(source.raw[begin..end]) })
 }
 
 /// `File.write`: truncates the file at `path` or creates it, and fails where
@@ -87,60 +108,58 @@ pub fn write_file(path: std.path.OsPath, contents: [u8]) needs { std.sys.Fs } fa
     let fd = std.sys.Fs.open_mode_os(path, .Truncate, 0o666u32)?
     let wrote = try std.sys.Fs.write_all(fd, contents)
     std.sys.Fs.close_quiet(move fd)
-    match wrote { .Ok(_) => {}, .Err(e) => fail e }
+    wrote?
+}
+
+/// Sets the permissions of a file opened for it.
+pub fn set_mode(path: std.path.OsPath, flags: std.sys.OpenHow, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(path, flags)?
+    let set = try std.sys.set_file_mode(fd, mode)
+    std.sys.Fs.close_quiet(move fd)
+    set?
 }
 
 /// `Util.replace_file_contents`: through symlinks, via a temporary file
 /// renamed over the original (keeping its permissions), or a direct write
 /// where that is not possible.
-pub fn replace_file_contents(path: str, contents: Vec<u8>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+pub fn replace_file_contents(path: str, contents: [u8]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let given = rn.rstring.fs_path(path)
-    let real = match try std.sys.Fs.resolve(path) {
-        .Ok(p) => std.path.OsPath.from_str(p)
+    let real = if (try std.sys.Fs.resolve(path)) is .Ok(resolved) {
+        std.path.OsPath.from_str(resolved)
+    } else if (try std.sys.Fs.stat_os(given)) is .Ok(found) && found.kind == .File {
+        given.clone()
+    } else {
         // A name that is not UTF-8 has no resolved spelling: a direct write
         // still goes through the link.
-        .Err(_) => {
-            match try std.sys.Fs.stat_os(given) {
-                .Ok(m) if m.kind == .File => given.clone()
-                _ => return write_file(given, contents)?
-            }
-        }
+        return write_file(given, contents)?
     }
-    let mode = match try std.sys.Fs.stat_follow_os(real) {
-        .Ok(m) if m.mode & 0o222u16 != 0u16 => m.mode.to_u32()
-        _ => return write_file(real, contents)?
-    }
-    let nanos = std.sys.Clock.wall().ns % 1000000000
-    let suffix: [u8] = ".${std.sys.Process.pid()}.${nanos}.rubocop.tmp"
-    let tmp_name: Vec<u8> = []
-    tmp_name.push_bytes(std.path.OsPath.view_of(real))
-    tmp_name.push_bytes(suffix)
-    let tmp = std.path.OsPath.from_bytes(tmp_name)
-    if (try write_and_rename(tmp, real, contents, mode)).is_err() {
-        let _ = try std.sys.Fs.remove_os(tmp)
+    let mode: u32 = 0
+    if (try std.sys.Fs.stat_follow_os(real)) is .Ok(found) { mode = found.mode.to_u32() & 0o7777u32 }
+    if mode & 0o222u32 == 0u32 { return write_file(real, contents)? }
+    let name: Vec<u8> = []
+    name.push_bytes(std.path.OsPath.view_of(real))
+    name.push_str(".${std.sys.Process.pid()}.${std.sys.Clock.wall().ns % 1000000000}.rubocop.tmp")
+    let temporary = std.path.OsPath.from_bytes(name)
+    if (try write_and_rename(temporary, real, contents, mode)).is_err() {
+        let _ = try std.sys.Fs.remove_os(temporary)
         write_file(real, contents)?
     }
 }
 
-priv fn write_and_rename(tmp: std.path.OsPath, real: std.path.OsPath, contents: Vec<u8>, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_file(tmp, contents)?
-    let fd = std.sys.Fs.open_os(tmp, .ReadWrite)?
-    let set = try std.sys.set_file_mode(fd, mode & 0o7777u32)
-    std.sys.Fs.close_quiet(move fd)
-    match set { .Ok(_) => {}, .Err(e) => fail e }
-    std.sys.Fs.rename_os(tmp, real)?
+priv fn write_and_rename(temporary: std.path.OsPath, real: std.path.OsPath, contents: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file(temporary, contents)?
+    set_mode(temporary, .ReadWrite, mode)?
+    std.sys.Fs.rename_os(temporary, real)?
 }
 
-/// `Runner.InfiniteCorrectionLoop#message`: the cops of each iteration
+/// `Runner::InfiniteCorrectionLoop#message`: the cops of each iteration
 /// from `start` on (`offenses_by_iteration[loop_start..]`).
 pub fn infinite_loop_message(path: str, by_iteration: [Vec<str>], start: u64) -> str {
-    let cause: Vec<str> = []
+    let causes: Vec<str> = []
     for cops in by_iteration[std.num.min(start, by_iteration.len())..] {
-        let distinct: Vec<str> = []
-        for c in cops {
-            if !distinct.contains(c) { distinct.push(c.clone()) }
-        }
-        cause.push(rs.seq.join(distinct, ", "))
+        let distinct: Set<str> = Set.new()
+        for cop in cops { distinct.insert(cop.clone()) }
+        causes.push(std.text.join(distinct.items(), ", "))
     }
-    "Infinite loop detected in ${path} and caused by ${rs.seq.join(cause, " -> ")}"
+    "Infinite loop detected in ${path} and caused by ${std.text.join(causes, " -> ")}"
 }
