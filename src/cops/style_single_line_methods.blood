@@ -166,7 +166,7 @@ priv fn typed(kind: prism.Kind) -> bool {
 }
 
 priv fn Configured.correct_to_endless(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, def: prism.DefNode, body: prism.Node, path: [prism.Node]) -> bool {
-    if !cop.endless || assignment_method(def.name().as_slice()) { return false }
+    if !cop.endless || rn.cops.util.assignment.is_setter(def.name().as_slice()) { return false }
     let around = surroundings(source, path)
     if captures_following_code(span(def.as_node()), around, source) { return false }
     match body.kind() {
@@ -202,7 +202,7 @@ priv fn Configured.command_disallowed(cop: Configured, body: prism.Node, path: [
     }
     if call is .Some(receiving) && !receiving.0 && found.keyword_block { return true }
     // `negated_command_call?`
-    if send(body) is .Some(not) && not.name().as_slice() == b"!" && not.message_loc() is .Some(selector) && selector.as_slice() == b"!" {
+    if rn.shapes.plain_send(body) is .Some(not) && not.name().as_slice() == b"!" && not.message_loc() is .Some(selector) && selector.as_slice() == b"!" {
         if not.receiver() is .Some(receiver) && command_call(receiver) { return true }
     }
     found.keyword_command_block
@@ -218,7 +218,7 @@ priv fn argument_receiving_call(path: [prism.Node]) -> Option<(bool, u64)> {
     let call = path[depth - 3].as_call_node()?
     let own = call.arguments()?
     if !same(arguments, own.as_node()) { return .None }
-    .Some((closing_is_paren(call.closing_loc()), parser_args(call).len()))
+    .Some((closing_is_paren(call.closing_loc()), rn.cops.util.arguments.all(call).len()))
 }
 
 /// What a Parser parent of the def is, as `captures_following_code?` and
@@ -323,7 +323,7 @@ priv fn surround(source: rn.source.SourceFile, path: [prism.Node], i: u64, mut f
         .CallNode => {
             let .Some(call) = node.as_call_node() else { return }
             if child.kind() == .BlockNode { return }
-            let setter_last = assignment_method(call.name().as_slice()) && child.kind() == .ArgumentsNode && ends_path(call, path, i)
+            let setter_last = rn.cops.util.assignment.is_setter(call.name().as_slice()) && child.kind() == .ArgumentsNode && ends_path(call, path, i)
             add(mut found, .Call { setter_last }, rn.shapes.send_range(call), is_node(child, call.receiver()))
             if rn.shapes.literal_block(call).is_some() { add(mut found, .Other, range, false) }
         }
@@ -404,7 +404,7 @@ priv fn surround(source: rn.source.SourceFile, path: [prism.Node], i: u64, mut f
 
 /// Whether the path goes on through the call's last argument.
 priv fn ends_path(call: prism.CallNode, path: [prism.Node], i: u64) -> bool {
-    let arguments = parser_args(call)
+    let arguments = rn.cops.util.arguments.all(call)
     if arguments.is_empty() { return false }
     span(arguments[arguments.len() - 1]) == span(path[std.num.min(i + 2, path.len() - 1)])
 }
@@ -516,11 +516,7 @@ priv fn keyword_block(closing: prism.Location, command: bool, mut found: Scan) {
     if command { found.keyword_command_block = true }
 }
 
-priv fn comparison(name: [u8]) -> bool {
-    name == b"==" || name == b"===" || name == b"!=" || name == b"<=" || name == b">=" || name == b">" || name == b"<"
-}
 
-priv fn assignment_method(name: [u8]) -> bool { !comparison(name) && name.ends_with(b"=") }
 
 /// The value of a Parser assignment (`lvasgn` ... `masgn`, `op_asgn`,
 /// `or_asgn`, `and_asgn`): `children.last`.
@@ -594,26 +590,14 @@ priv fn command_call(node: prism.Node) -> bool {
     give.arguments().is_some() && !closing_is_paren(give.rparen_loc())
 }
 
-/// Parser `send` (not `csend`, not wrapped in a `block`).
-priv fn send(node: prism.Node) -> Option<prism.CallNode> {
-    let call = node.as_call_node()?
-    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return .None }
-    .Some(call)
-}
 
-priv fn parser_args(call: prism.CallNode) -> Vec<prism.Node> {
-    let arguments: Vec<prism.Node> = []
-    if call.arguments() is .Some(list) { arguments = list.arguments().iter() }
-    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { arguments.push(block) }
-    move arguments
-}
 
 /// `SingleLineMethods#require_parentheses?`.
 priv fn require_parentheses(node: prism.Node) -> bool {
-    let .Some(call) = send(node) else { return false }
+    let .Some(call) = rn.shapes.plain_send(node) else { return false }
     let name = call.name().as_slice()
     if name == b"+" || name == b"-" || name == b"*" || name == b"/" || name == b"%" || name == b"**" { return false }
-    rn.shapes.has_parser_args(call) && !comparison(name)
+    rn.shapes.has_parser_args(call) && !rn.cops.util.expression.is_comparison(name)
 }
 
 priv fn write_endless(mut corrector: rn.corrector.Corrector, source: rn.source.SourceFile, def: prism.DefNode, body: prism.Node) {
@@ -644,9 +628,9 @@ priv fn source_of(source: rn.source.SourceFile, node: prism.Node) -> str {
 /// The body as written after `=`, with its arguments parenthesized.
 priv fn endless_body(source: rn.source.SourceFile, body: prism.Node) -> str {
     if !require_parentheses(body) { return source_of(source, body) }
-    let .Some(call) = send(body) else { return source_of(source, body) }
+    let .Some(call) = rn.shapes.plain_send(body) else { return source_of(source, body) }
     let arguments = ""
-    for argument in parser_args(call) {
+    for argument in rn.cops.util.arguments.all(call) {
         if !arguments.is_empty() { arguments.push(", ") }
         arguments.push(source_of(source, argument))
     }

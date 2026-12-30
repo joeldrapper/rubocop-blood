@@ -38,7 +38,7 @@ priv fn Configured.on_send(cop: Configured, node: prism.CallNode, source: rn.sou
     let block = rn.shapes.literal_block(node)?
     if body_is_begin(block) { return .None }
     if node.receiver() is .Some(receiver) && cop.receiver_allowed(receiver) { return .None }
-    let kind = cop.block_kind(block)
+    let kind = rn.cops.util.blocks.kind_of(block, cop.ruby >= 2.7, cop.itblock)
     let argument = block_argument(block, kind)?
     let matched = match_body(single_body(block)?)?
     if !calls_variable(matched.regexp, argument) { return .None }
@@ -99,7 +99,7 @@ priv fn match_lvasgn(node: prism.Node) -> Option<Match> {
     if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() { return .None }
     let receiver = call.receiver()?
     if receiver.kind() != .RegularExpressionNode { return .None }
-    .Some(.Lvasgn(receiver, sole_argument(call)?))
+    .Some(.Lvasgn(receiver, rn.cops.util.arguments.only(call)?))
 }
 
 /// A `send` of one of `methods` with one argument, unless it is a
@@ -109,22 +109,10 @@ priv fn regexp_send(node: prism.Node, methods: [[u8]]) -> Option<Match> {
     if match_lvasgn(node).is_some() { return .None }
     let name = call.name().as_slice()
     if call.is_safe_navigation() || !std.slice.any(methods, { method => method == name }) { return .None }
-    let _ = sole_argument(call)?
+    if rn.cops.util.arguments.count(call) != 1 || rn.shapes.literal_block(call).is_some() { return .None }
     .Some(.Send(call))
 }
 
-/// The Parser arguments of a call (a `&blk` counts), when there is exactly
-/// one: that argument.
-priv fn sole_argument(call: prism.CallNode) -> Option<prism.Node> {
-    let block = call.block()
-    let arguments = call.arguments()
-    if block is .Some(pass) {
-        if pass.kind() != .BlockArgumentNode || arguments.is_some() { return .None }
-        return .Some(pass)
-    }
-    let list = arguments?.arguments()
-    if list.len() == 1 { .Some(list.at(0)) } else { .None }
-}
 
 /// `(send X :!)` with no arguments and no block: `X`.
 priv fn bang_receiver(node: prism.Node) -> Option<prism.Node> {
@@ -151,17 +139,6 @@ priv fn body_is_begin(block: prism.BlockNode) -> bool {
     list.len() >= 2 || (list.len() == 1 && list.at(0).kind() == .ParenthesesNode)
 }
 
-/// Parser's block flavour for the target Ruby: `_1` is a numblock from Ruby
-/// 2.7 and `it` an itblock from 3.4; below, the block has no arguments (and
-/// `_1`/`it` are method calls; `it` also under parser_whitequark, see
-/// `Config#it_block`).
-priv fn Configured.block_kind(cop: Configured, block: prism.BlockNode) -> rn.shapes.BlockKind {
-    match rn.shapes.block_kind(block) {
-        .Numblock if cop.ruby < 2.7 => .Block
-        .Itblock if !cop.itblock => .Block
-        kind => kind
-    }
-}
 
 /// `receiver_allowed?`: a hash literal, `creates_hash?` or `ENV`.
 priv fn Configured.receiver_allowed(cop: Configured, node: prism.Node) -> bool {
@@ -169,31 +146,16 @@ priv fn Configured.receiver_allowed(cop: Configured, node: prism.Node) -> bool {
     let .Some(call) = node.as_call_node() else { return false }
     let name = call.name().as_slice()
     if rn.shapes.literal_block(call) is .Some(block) {
-        return name == b"new" && cop.block_kind(block) == .Block && is_hash_const(call.receiver())
+        return name == b"new" && rn.cops.util.blocks.kind_of(block, cop.ruby >= 2.7, cop.itblock) == .Block && call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Hash")
     }
-    name == b"to_h" || name == b"to_hash" || ((name == b"new" || name == b"[]") && is_hash_const(call.receiver()))
+    name == b"to_h" || name == b"to_hash" || ((name == b"new" || name == b"[]") && call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Hash"))
 }
 
-/// `(const _ :Hash)`.
-priv fn is_hash_const(node: Option<prism.Node>) -> bool {
-    let .Some(node) = node else { return false }
-    if node.as_constant_read_node() is .Some(constant) { return constant.name().as_slice() == b"Hash" }
-    if node.as_constant_path_node() is .Some(path) && path.name() is .Some(name) { return name.as_slice() == b"Hash" }
-    false
-}
 
 /// The name of the variable holding the block's only argument.
 priv fn block_argument(block: prism.BlockNode, kind: rn.shapes.BlockKind) -> Option<[u8]> {
     match kind {
-        .Block => {
-            let outer = block.parameters()?.as_block_parameters_node()?
-            if !outer.locals().is_empty() { return .None }
-            let params = outer.parameters()?
-            if params.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { return .None }
-            let others = params.optionals().len() + params.posts().len() + params.keywords().len()
-            if others > 0 || params.keyword_rest().is_some() || params.block().is_some() || params.requireds().len() != 1 { return .None }
-            .Some(params.requireds().at(0).as_required_parameter_node()?.name().as_slice())
-        }
+        .Block => rn.cops.util.block_argument.named(block)
         .Numblock => {
             if block.parameters()?.as_numbered_parameters_node()?.maximum() != 1 { return .None }
             .Some(b"_1")
@@ -216,7 +178,7 @@ priv fn is_variable(node: prism.Node) -> bool {
 /// `calls_lvar?`.
 priv fn calls_variable(regexp: Match, name: [u8]) -> bool {
     match regexp {
-        .Send(call) => reads(call.receiver(), name) || reads(sole_argument(call), name)
+        .Send(call) => reads(call.receiver(), name) || reads(rn.cops.util.arguments.only(call), name)
         .Lvasgn(_, argument) => reads(.Some(argument), name)
     }
 }
@@ -228,7 +190,7 @@ priv fn find_regexp(regexp: Match, kind: rn.shapes.BlockKind, name: [u8]) -> Opt
         .Lvasgn(literal, _) => return .Some(literal.location())
         .Send(call) => call
     }
-    let argument = sole_argument(call)
+    let argument = rn.cops.util.arguments.only(call)
     let receiver = call.receiver()
     if receiver is .Some(node) && is_variable(node) && (kind != .Block || node.location().as_slice() == name) {
         return .Some(argument?.location())

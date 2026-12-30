@@ -262,11 +262,6 @@ priv fn Conditional.modifier(c: Conditional) -> bool { c.if_or_unless() && c.end
 
 priv fn Conditional.ternary(c: Conditional) -> bool { !c.unless && c.keyword.is_none() }
 
-/// The branch, when it is a single statement.
-priv fn Conditional.single_statement(c: Conditional) -> Option<prism.Node> {
-    let body = c.statements?.body()
-    if body.len() == 1 { .Some(body.at(0)) } else { .None }
-}
 
 priv fn range(node: prism.Node) -> (u64, u64) {
     let loc = node.location()
@@ -293,27 +288,7 @@ priv fn any_node(root: prism.Node, wanted: prism.Node -> bool) -> bool {
     false
 }
 
-/// A Prism `IfNode`/`UnlessNode` that is a `case`/`in` guard (`if_guard` /
-/// `unless_guard` in Parser).
-priv fn is_guard(node: prism.Node, parent: Option<prism.Node>) -> bool {
-    let .Some(parent) = parent else { return false }
-    let .Some(branch) = parent.as_in_node() else { return false }
-    range(branch.pattern()) == range(node)
-}
 
-/// A call or `super` with a literal block: Parser's `block` around it.
-priv fn has_literal_block(node: prism.Node) -> bool {
-    match node.kind() {
-        .CallNode => node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some()
-        .SuperNode => {
-            let .Some(call) = node.as_super_node() else { return false }
-            let .Some(block) = call.block() else { return false }
-            block.kind() == .BlockNode
-        }
-        .ForwardingSuperNode => node.as_forwarding_super_node() is .Some(call) && call.block().is_some()
-        _ => false
-    }
-}
 
 /// The `send` that is the target of an `op_asgn`/`or_asgn`/`and_asgn` on an
 /// attribute or element (`a.b += 1`, `a[i] ||= 1`).
@@ -389,14 +364,14 @@ priv fn Checker.on_if(mut checker: Checker, id: u32) needs { rx.Cache, std.sys.E
     let node = checker.nodes.node(id)
     let .Some(c) = conditional(node) else { return }
     // Ternaries and `elsif`s never get a message; guards aren't `if`s.
-    if !c.if_or_unless() || is_guard(node, checker.nodes.parent_node(id)) { return }
+    if !c.if_or_unless() || rn.cops.util.conditional.is_guard(checker.nodes, id) { return }
     let .Some(keyword) = c.keyword else { return }
     // A modifier can only be too long; a block `if` can only be written as
     // one. Rule out most before looking around the node.
     let modifier = c.modifier()
     let worth_a_look = if modifier { checker.too_long(c) } else { checker.could_be_modifier(c) }
     if !worth_a_look { return }
-    if c.single_statement() is .Some(body) && body.as_def_node() is .Some(def) && def.equal_loc().is_some() { return }
+    if rn.shapes.only_statement(c.statements) is .Some(body) && body.as_def_node() is .Some(def) && def.equal_loc().is_some() { return }
     let path = checker.path_to(id)
     let k = path.len() - 1
     if std.slice.any(path[..k], { a => a.kind() == .InterpolatedStringNode }) { return }
@@ -432,7 +407,7 @@ priv fn Checker.on_if(mut checker: Checker, id: u32) needs { rx.Cache, std.sys.E
 /// The line-length and body tests a block `if` must pass before its
 /// surroundings matter.
 priv fn Checker.could_be_modifier(checker: Checker, c: Conditional) -> bool {
-    let .Some(body) = c.single_statement() else { return false }
+    let .Some(body) = rn.shapes.only_statement(c.statements) else { return false }
     if c.has_else || body.kind() == .ParenthesesNode { return false }
     let (begin, end) = range(c.node)
     if checker.nonempty_lines_over_3(begin, end) || checker.comment_at(checker.line(end)).is_some() { return false }
@@ -586,7 +561,7 @@ priv fn parent_of(path: [prism.Node], r: Ref) -> Option<Ref> {
             // The owner call (or `super`) is the Parser block.
             .BlockNode => return if j == 0 { .None } else { .Some(Ref { i: j - 1, sub: .Block }) }
             _ => {
-                if has_literal_block(p) { return .Some(Ref { i: j, sub: .Send }) }
+                if rn.cops.util.blocks.block_of(p).is_some() { return .Some(Ref { i: j, sub: .Send }) }
                 if op_asgn_target(p) is .Some(target) {
                     let value = target.value is .Some(v) && range(v) == below
                     return .Some(Ref { i: j, sub: if value { Sub.Plain } else { Sub.Target } })
@@ -617,9 +592,8 @@ priv fn Checker.type_of(checker: Checker, path: [prism.Node], r: Ref) -> Type {
         .StatementsNode | .ParenthesesNode | .EmbeddedStatementsNode => .Begin
         .BeginNode => if pure_kwbegin(n) { Type.KwBegin } else { Type.Other }
         .IfNode | .UnlessNode => {
-            if r.i > 0 && is_guard(n, .Some(path[r.i - 1])) { return .Other }
-            let ternary = n.as_if_node() is .Some(i) && i.if_keyword_loc().is_none()
-            Type.If { ternary }
+            if r.i > 0 && rn.cops.util.conditional.is_guard(checker.nodes, n.index()) { return .Other }
+            Type.If { ternary: rn.cops.util.conditional.is_ternary(n) }
         }
         .DefNode => Type.Def { endless: n.as_def_node() is .Some(def) && def.equal_loc().is_some() }
         // `/re/ =~ x` is a `match_with_lvasgn`, not a `send`.
@@ -897,7 +871,7 @@ priv fn pattern_matching(condition: prism.Node) -> bool {
 /// guards.
 priv fn Checker.is_parser_if(checker: Checker, node: prism.Node, root: prism.Node) -> bool {
     if node.kind() != .IfNode && node.kind() != .UnlessNode { return false }
-    node.index() == root.index() || !is_guard(node, checker.nodes.parent_node(node.index()))
+    node.index() == root.index() || !rn.cops.util.conditional.is_guard(checker.nodes, node.index())
 }
 
 /// `nested_conditional?`: an `if` (not an `elsif`) in the body.
@@ -971,7 +945,7 @@ priv fn Checker.left_lvasgn_names(checker: Checker, path: [prism.Node]) -> Vec<V
 }
 
 priv fn Checker.single_line_as_modifier(checker: Checker, path: [prism.Node], c: Conditional) -> bool needs { rx.Cache } {
-    let .Some(body) = c.single_statement() else { return false }
+    let .Some(body) = rn.shapes.only_statement(c.statements) else { return false }
     // `named_capture_in_condition?`: a `match_with_lvasgn`, with named
     // captures (`MatchWriteNode`) or without (`match_op`).
     if c.predicate.kind() == .MatchWriteNode || (c.predicate.as_call_node() is .Some(call) && checker.match_op(call)) { return false }
@@ -1214,9 +1188,9 @@ priv fn Checker.body_source(checker: Checker, body: prism.Node, measured: bool) 
 /// `wrapped_value`.
 priv fn wrapped_value(node: prism.Node) -> Option<prism.Node> {
     match node.kind() {
-        .ReturnNode => only(node.as_return_node()?.arguments()?)
-        .NextNode => only(node.as_next_node()?.arguments()?)
-        .BreakNode => only(node.as_break_node()?.arguments()?)
+        .ReturnNode => rn.shapes.only(node.as_return_node()?.arguments()?.arguments())
+        .NextNode => rn.shapes.only(node.as_next_node()?.arguments()?.arguments())
+        .BreakNode => rn.shapes.only(node.as_break_node()?.arguments()?.arguments())
         .LocalVariableWriteNode => .Some(node.as_local_variable_write_node()?.value())
         .InstanceVariableWriteNode => .Some(node.as_instance_variable_write_node()?.value())
         .ClassVariableWriteNode => .Some(node.as_class_variable_write_node()?.value())
@@ -1227,10 +1201,6 @@ priv fn wrapped_value(node: prism.Node) -> Option<prism.Node> {
     }
 }
 
-priv fn only(arguments: prism.ArgumentsNode) -> Option<prism.Node> {
-    let list = arguments.arguments()
-    if list.len() == 1 { .Some(list.at(0)) } else { .None }
-}
 
 /// `acceptable_line_length?`.
 priv fn Checker.acceptable_line_length(checker: Checker, line: str, line0: u64) -> bool needs { rx.Cache } {
@@ -1315,7 +1285,7 @@ priv fn Checker.another_statement_on_same_line(checker: Checker, path: [prism.No
 
 priv fn Checker.autocorrect(checker: Checker, path: [prism.Node], c: Conditional) -> Vec<rn.offense.Edit> needs { rx.Cache } {
     let edits: Vec<rn.offense.Edit> = []
-    let .Some(body) = c.single_statement() else { return move edits }
+    let .Some(body) = rn.shapes.only_statement(c.statements) else { return move edits }
     let (begin, end) = range(c.node)
     let replacement = if c.modifier() {
         checker.block_form(c, body, mut edits)
