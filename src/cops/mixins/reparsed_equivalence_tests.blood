@@ -1,26 +1,28 @@
 namespace rn.cops.mixins.reparsed_equivalence
 
-fn wq(target: f64) -> Parser { Parser { version: prism.Version.CRuby3_3, whitequark: true, target } }
+priv fn whitequark(target: f64) -> Parser { Parser { version: .CRuby3_3, whitequark: true, target } }
 
-fn check_fix(input: str, want: str, parser: Parser) needs { prism.C } {
-    let text: [u8] = input
-    let got = whitequark_leading_dots(text, parser, false)
-    let .Some(v) = got else {
-        assert false
-        return
-    }
-    let wanted: [u8] = want
-    assert v.view_of() == wanted
+priv fn prism_translation(target: f64) -> Parser { Parser { version: .CRuby3_3, whitequark: false, target } }
+
+priv fn layout_signature(text: [u8], parser: Parser) -> Option<Vec<u64>> needs { prism.C } {
+    Reading { parser, single: false, magic: false, ignore_layout: true, ascii_values: false }.signature(text)
 }
 
-fn check_unchanged(input: str, parser: Parser) needs { prism.C } {
-    let text: [u8] = input
-    assert whitequark_leading_dots(text, parser, false).is_none()
+/// `text` as `parser` reads it, every leading dot joined.
+priv fn joined(text: [u8], parser: Parser) -> Vec<u8> needs { prism.C } {
+    let tree = prism.parse(text, parser.version)
+    if parser.join_leading_dots(tree) is .Some(next) { joined(next, parser) } else { text.to_vec() }
 }
+
+priv fn check_fix(input: str, want: str, parser: Parser) needs { prism.C } {
+    assert joined(std.bytes.of_str(input), parser) == std.bytes.of_str(want)
+}
+
+priv fn check_unchanged(input: str, parser: Parser) needs { prism.C } { check_fix(input, input, parser) }
 
 test "whitequark leading dots cases" {
     provide { std.sys.Host, prism.C } {
-        let p = wq(2.7)
+        let p = whitequark(2.7)
         check_fix("foo\n \n.bar\n", "foo\n#\n.bar\n", p)
         check_fix("foo\n  \n# c\n\t\n  &.bar\n", "foo\n# \n# c\n#\n  &.bar\n", p)
         check_fix("foo\n  \n  .bar\n  \n  .baz\n", "foo\n# \n  .bar\n# \n  .baz\n", p)
@@ -29,18 +31,15 @@ test "whitequark leading dots cases" {
         check_unchanged("foo\n \n..bar\n", p)
         check_unchanged(" \n.bar\n", p)
         check_unchanged("foo\n \n=begin\n=end\n.bar\n", p)
-        let prism_parser = Parser { version: prism.Version.CRuby3_3, whitequark: false, target: 2.7 }
-        check_unchanged("foo\n \n.bar\n", prism_parser)
-        check_unchanged("foo\n \n.bar\n", wq(2.6))
+        check_unchanged("foo\n \n.bar\n", prism_translation(2.7))
+        check_unchanged("foo\n \n.bar\n", whitequark(2.6))
     }
 }
 
-fn same_layout(a: str, b: str) -> bool needs { prism.C } {
-    let x = signature_with(a, wq(3.3), false, false, true)
-    let y = signature_with(b, wq(3.3), false, false, true)
-    let .Some(x) = x else { return false }
-    let .Some(y) = y else { return false }
-    x == y
+priv fn same_layout(a: str, b: str) -> bool needs { prism.C } {
+    let .Some(signature) = layout_signature(std.bytes.of_str(a), whitequark(3.3)) else { return false }
+    let .Some(other) = layout_signature(std.bytes.of_str(b), whitequark(3.3)) else { return false }
+    signature == other
 }
 
 test "layout signatures" {
@@ -67,52 +66,50 @@ test "omitted call parentheses" {
     }
 }
 
-fn check_at(target: f64, t: str, want: bool) needs { prism.C } {
-    let got = signature_with(t, wq(target), false, false, true).is_some()
-    assert got == want
+priv fn check_at(target: f64, text: str, accepted: bool) needs { prism.C } {
+    assert layout_signature(std.bytes.of_str(text), whitequark(target)).is_some() == accepted
 }
 
-fn check_wq(t: str, want: bool) needs { prism.C } { check_at(2.7, t, want) }
+priv fn check_27(text: str, accepted: bool) needs { prism.C } { check_at(2.7, text, accepted) }
 
 test "parser rejects multi statement paren args" {
     provide { std.sys.Host, prism.C } {
-        check_wq("foo (a; b)\n", false)
-        check_wq("foo (a;)\n", false)
-        check_wq("foo (;)\n", false)
-        check_wq("foo (a\nb)\n", false)
-        check_wq("foo.bar (a; b), c\n", false)
-        check_wq("foo ()\n", true)
-        check_wq("foo (\n\n)\n", true)
-        check_wq("foo (a), (b; c)\n", true)
-        check_wq("foo x, (a; b)\n", true)
-        check_wq("foo (a # ;\n)\n", true)
-        check_wq("foo ((a; b))\n", true)
-        check_wq("foo (a\n)\n", true)
-        check_wq("foo (a\n\n)\n", false)
-        check_wq("foo (a # c\n\n)\n", false)
-        check_wq("foo (a\n;)\n", false)
-        check_wq("foo (a\n=begin\n=end\n)\n", false)
-        check_wq("foo (\n\na\n)\n", true)
-        check_wq("foo (a \\\n\n)\n", true)
-        check_wq("foo (a\n \n  \t\n)\n", true)
-        check_wq("foo (a\n \n\n)\n", false)
-        check_wq("foo (a\n  # c\n#\n  )\n", true)
-        check_wq("foo (a\n# c\n\n)\n", false)
-        check_wq("foo (a\n \\\n\n)\n", true)
-        check_wq("foo (a\n \\\n \\\n)\n", true)
-        check_wq("foo (a\n \\\n \\\n\n)\n", false)
-        check_wq("foo (a\n#\\\n\n)\n", false)
-        check_wq("foo (<<~A\n\n  x\nA\n)\n", true)
-        check_wq("foo (<<~A # c\nA\n \n)\n", true)
-        check_wq("foo (<<~A\n  #{x}\nA\n\n)\n", false)
-        check_wq("foo (<<~A + <<~B\nA\n\nB\n)\n", true)
+        check_27("foo (a; b)\n", false)
+        check_27("foo (a;)\n", false)
+        check_27("foo (;)\n", false)
+        check_27("foo (a\nb)\n", false)
+        check_27("foo.bar (a; b), c\n", false)
+        check_27("foo ()\n", true)
+        check_27("foo (\n\n)\n", true)
+        check_27("foo (a), (b; c)\n", true)
+        check_27("foo x, (a; b)\n", true)
+        check_27("foo (a # ;\n)\n", true)
+        check_27("foo ((a; b))\n", true)
+        check_27("foo (a\n)\n", true)
+        check_27("foo (a\n\n)\n", false)
+        check_27("foo (a # c\n\n)\n", false)
+        check_27("foo (a\n;)\n", false)
+        check_27("foo (a\n=begin\n=end\n)\n", false)
+        check_27("foo (\n\na\n)\n", true)
+        check_27("foo (a \\\n\n)\n", true)
+        check_27("foo (a\n \n  \t\n)\n", true)
+        check_27("foo (a\n \n\n)\n", false)
+        check_27("foo (a\n  # c\n#\n  )\n", true)
+        check_27("foo (a\n# c\n\n)\n", false)
+        check_27("foo (a\n \\\n\n)\n", true)
+        check_27("foo (a\n \\\n \\\n)\n", true)
+        check_27("foo (a\n \\\n \\\n\n)\n", false)
+        check_27("foo (a\n#\\\n\n)\n", false)
+        check_27("foo (<<~A\n\n  x\nA\n)\n", true)
+        check_27("foo (<<~A # c\nA\n \n)\n", true)
+        check_27("foo (<<~A\n  #{x}\nA\n\n)\n", false)
+        check_27("foo (<<~A + <<~B\nA\n\nB\n)\n", true)
         check_at(2.6, "foo (a\n)\n", true)
         check_at(2.6, "foo (a\n \n)\n", false)
         check_at(2.6, "foo (a\n# c\n)\n", false)
         check_at(2.6, "foo (a\n  )\n", true)
         check_at(3.3, "foo (a; b)\n", true)
         check_at(3.4, "foo (a\n\n)\n", true)
-        let prism_parser = Parser { version: prism.Version.CRuby3_3, whitequark: false, target: 2.7 }
-        assert signature_with("foo (a; b)\n", prism_parser, false, false, true).is_some()
+        assert layout_signature(b"foo (a; b)\n", prism_translation(2.7)).is_some()
     }
 }

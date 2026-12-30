@@ -1,27 +1,23 @@
-/// Exit statuses, as `CLI`, `CLI::Command::ExecuteRunner` and `Runner`
-/// decide them.
+/// Exit statuses, as `CLI`, `CLI::Command::ExecuteRunner` and `Runner` decide them.
 ///
-/// - 0: every inspected file passed (or `--auto-gen-config`), no errors,
-///   no `--diff` output, and the `--report-unused-todo-entries` audit (if
-///   any) passed.
-/// - 1: some offense was a failure (see [`considered_failure`]) *and*
-///   displayed (see [`offense_displayed`]), a cop errored, `--diff`
-///   produced a diff, or the todo audit found unused entries.
+/// - 0: every inspected file passed (or `--auto-gen-config`), no errors, no
+///   `--diff` output, and the `--report-unused-todo-entries` audit, if any,
+///   passed.
+/// - 1: some offense was a failure (`OffenseFacts.is_failure`) *and* displayed
+///   (`OffenseFacts.is_displayed`), a cop errored, `--diff` produced a diff, or
+///   the audit found unused entries.
 /// - 2: an error before or around inspection (options, config, cop names).
 /// - 130: interrupted.
 ///
-/// `--format` has no say: an empty report still exits 0, and a formatter
-/// that hides offenses (`quiet`, `files`) still exits 1 for them.
-/// `--display-only-correctable` and friends do have a say, because a file's
-/// pass/fail looks only at offenses that are displayed. `--fail-fast` stops
-/// after the first failing file but the status is computed the same way.
-/// `--max-offenses-per-cop` hides offenses from the report but not from
-/// the status (the runner decides pass/fail before the limit is applied).
+/// `--format` has no say: a formatter that hides offenses (`quiet`, `files`)
+/// still exits 1 for them. `--display-only-correctable` and its like do, as a
+/// file passes or fails on its displayed offenses only. `--fail-fast` stops after
+/// the first failing file. `--max-offenses-per-cop` hides offenses from the report
+/// but not from the status.
 namespace rn.cli.status
 
 pub const STATUS_SUCCESS: i32 = 0
 pub const STATUS_OFFENSES: i32 = 1
-pub const STATUS_ERROR: i32 = 2
 /// `Signal.list['INT'] + 128`.
 pub const STATUS_INTERRUPTED: i32 = 130
 
@@ -29,7 +25,7 @@ pub const STATUS_INTERRUPTED: i32 = 130
 @derive(Copy, Eq)
 pub struct OffenseFacts {
     pub severity: rn.offense.Severity
-    /// Suppressed by a directive (only present with `--display-suppressed`).
+    /// Suppressed by a directive (only there with `--display-suppressed`).
     pub disabled: bool
     pub correctable: bool
     /// Corrected in this run.
@@ -40,46 +36,39 @@ pub struct OffenseFacts {
 }
 
 /// `Severity.minimum_to_fail(options, config)`: `--fail-level`, else
-/// `AllCops: FailLevel` (which the config resolves, `warning` under
-/// preview), else `refactor`. `--fail-level autocorrect` keeps the
+/// `AllCops: FailLevel`, else `refactor`. `--fail-level autocorrect` keeps the
 /// configured threshold.
-pub fn minimum_severity_to_fail(opts: rn.cli.options.Options, config_fail_level: Option<rn.offense.Severity>) -> rn.offense.Severity {
-    match opts.fail_level {
-        .Some(.Severity(s)) => s
-        _ => config_fail_level ?? rn.offense.Severity.Refactor
+pub fn minimum_severity_to_fail(options: rn.cli.options.Options, configured: Option<rn.offense.Severity>) -> rn.offense.Severity {
+    match options.fail_level {
+        .Some(.Severity(severity)) => severity
+        _ => configured ?? .Refactor
     }
 }
 
 /// `Runner#considered_failure?`.
-pub fn considered_failure(opts: rn.cli.options.Options, min: rn.offense.Severity, o: OffenseFacts) -> bool {
-    if o.disabled { return false }
-    if opts.fail_level is .Some(.Autocorrect) && o.correctable { return true }
-    !o.corrected && o.severity >= min
+priv fn OffenseFacts.is_failure(offense: OffenseFacts, options: rn.cli.options.Options, minimum: rn.offense.Severity) -> bool {
+    if offense.disabled { return false }
+    if offense.correctable && options.fail_level is .Some(.Autocorrect) { return true }
+    !offense.corrected && offense.severity >= minimum
 }
 
 /// `Runner#offense_displayed?`.
-pub fn offense_displayed(opts: rn.cli.options.Options, min: rn.offense.Severity, o: OffenseFacts) -> bool {
-    if opts.display_only_fail_level_offenses {
-        considered_failure(opts, min, o)
-    } else if opts.display_only_safe_correctable {
-        o.safe_correctable
-    } else if opts.display_only_correctable {
-        o.correctable
+pub fn OffenseFacts.is_displayed(offense: OffenseFacts, options: rn.cli.options.Options, minimum: rn.offense.Severity) -> bool {
+    if options.display_only_fail_level_offenses {
+        offense.is_failure(options, minimum)
+    } else if options.display_only_safe_correctable {
+        offense.safe_correctable
     } else {
-        true
+        offense.correctable || !options.display_only_correctable
     }
 }
 
-/// Whether a file passed (`Runner#inspect_files`); `--fail-fast` stops at
-/// the first file for which this is false.
-pub fn file_passed(opts: rn.cli.options.Options, min: rn.offense.Severity, offenses: [OffenseFacts]) -> bool {
-    for o in offenses {
-        if considered_failure(opts, min, o) && offense_displayed(opts, min, o) { return false }
-    }
-    true
+/// Whether a file passed (`Runner#inspect_files`).
+pub fn file_passed(options: rn.cli.options.Options, minimum: rn.offense.Severity, offenses: [OffenseFacts]) -> bool {
+    offenses.all({ offense => !offense.is_failure(options, minimum) || !offense.is_displayed(options, minimum) })
 }
 
-/// The outcome of an inspection run, for [`run_status`].
+/// The outcome of an inspection run.
 @derive(Copy, Eq)
 pub struct RunOutcome {
     /// Interrupted (`Runner#aborting?`).
@@ -88,24 +77,17 @@ pub struct RunOutcome {
     pub all_passed: bool = false
     /// Errors collected by the runner (cop crashes, infinite loops).
     pub errors: u64 = 0
-    /// Non-empty diffs under `--diff`.
+    /// Diffs under `--diff` that are not empty.
     pub diffs: u64 = 0
     /// The `--report-unused-todo-entries` audit's status, when it ran.
     pub todo_audit: Option<i32> = .None
 }
 
 /// `ExecuteRunner#execute_runner`'s status.
-pub fn run_status(opts: rn.cli.options.Options, r: RunOutcome) -> i32 {
-    let all_pass_or_excluded = (r.all_passed || opts.auto_gen_config) && r.diffs == 0
-    let status = if r.aborting {
-        STATUS_INTERRUPTED
-    } else if all_pass_or_excluded && r.errors == 0 {
-        STATUS_SUCCESS
-    } else {
-        STATUS_OFFENSES
-    }
-    // merge_todo_audit_status
-    if status == STATUS_INTERRUPTED || !opts.report_unused_todo_entries { return status }
-    if status == STATUS_SUCCESS && r.todo_audit is .Some(audit) { return audit }
-    status
+pub fn run_status(options: rn.cli.options.Options, run: RunOutcome) -> i32 {
+    if run.aborting { return STATUS_INTERRUPTED }
+    let passed = run.all_passed || options.auto_gen_config
+    if !passed || run.diffs > 0 || run.errors > 0 { return STATUS_OFFENSES }
+    // `merge_todo_audit_status`
+    if options.report_unused_todo_entries { run.todo_audit ?? STATUS_SUCCESS } else { STATUS_SUCCESS }
 }

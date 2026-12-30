@@ -3,87 +3,68 @@
 /// serialize alike exactly when the Parser nodes upstream builds for them
 /// are equal.
 ///
-/// Parser shapes reproduced: a call (`super`, `zsuper`) with a literal block
-/// (or a `->` lambda, as `(send nil :lambda)`) is a `block` of the call, its
-/// `args` (`|a,|` is `|a|`, destructuring `mlhs` with splats) and body, a
-/// `numblock` with the highest numbered parameter, or an `itblock` (see
-/// below); a body of several statements is a `begin`, an empty one nil;
-/// `if`, `elsif`, `unless` (branches swapped), modifiers and the ternary are
-/// all `if`; `a:` shorthand values are their variable or call;
-/// `while`/`until` and their modifiers (`begin ... end while` is
-/// `while_post` of a `kwbegin`), `case`/`when`, `case`/`in` (`case_match`,
-/// `in_pattern` with `if_guard`/`unless_guard`, an empty `else` is
-/// `empty_else`) and `in`/`=>` (`match_pattern_p`, `match_pattern`) with
-/// their patterns (`match_var`, `pin`, `match_alt`, `match_as`,
-/// `match_rest`, `match_nil_pattern`, `array_pattern` (with `_with_tail` for
-/// `a,`), `find_pattern`, `hash_pattern`, `const_pattern`; values as
-/// themselves), `begin`/`end` (`kwbegin`) and bodies with
-/// `rescue`/`else`/`ensure` (`(ensure (rescue body (resbody exceptions
-/// target body)... else) ensure_body)`, exceptions an `array`), the `rescue`
-/// modifier, `yield`, `return`, `next`, `break`, multiple assignments
-/// (`masgn` of an `mlhs` of `lvasgn`/`casgn`/`(send recv :b=)`/
-/// `(send recv :[]= args)`/`mlhs`/`splat` targets; `a, = 1` has no rest),
-/// operator assignments of variables, constants, attributes and indexes
-/// (`op_asgn`, `or_asgn`, `and_asgn` of `lvasgn`/`casgn`/`(send recv :b)`/
-/// `(send recv :[] args)`), flip-flops and `match_current_line` (Prism
-/// already applies Parser's `check_condition` rewrites); infix `=~` on a
-/// static regexp is `match_with_lvasgn`, `&blk` is a Parser argument,
-/// parentheses are `begin`, a string literal spanning source lines is a
-/// `dstr` of one `str` per line (a line continuation `\` inside an
-/// interpolating literal does not split), `__FILE__`/`__LINE__` are
-/// `str`/`int` literals, `__ENCODING__` is `Encoding::UTF_8`, `- 1` is
-/// `(int -1)` under parser_whitequark (`fold_signed_numeric`; under a
-/// postfix chain too, `- 1.abs` is `(send (int -1) :abs)`), `-0.0` equals
-/// `0.0` (as `Float#eql?`/`#hash` treat them), simple variable and constant
-/// assignments (also `A::B = 1`) are `*asgn` nodes, `def`/`defs` have
-/// their `args` (`def f()` is `def f`) and body. Node kinds without a
-/// dedicated case (`class`, `for`, ...), a `begin` with `else` but no
-/// `rescue` (no Parser node), and a pattern, parameter or target of a shape
-/// not listed compare by Prism kind, children and the layout- and
-/// comment-free text between them (`generic`). A source-text fallback
-/// (an opaque block, a `generic` node whose children it cannot place) also
-/// holds what its text leaves out: the line of each `__LINE__` (Parser's
-/// `int`) and each heredoc's body, so it never merges nodes Parser tells
-/// apart that way.
+/// Parser's shapes are not always Prism's:
 ///
-/// An `it` block is an `itblock` with `(lvar :it)` under Prism's
-/// translation for Ruby 3.4+ (`it_blocks`), else the `block` with `(args)`
-/// and `(send nil :it)` that parser_whitequark and the Parser33 translation
-/// build (equal to `proc { it() }` there). Likewise `_1` makes a
-/// `numblock` from Ruby 2.7 (`numblock`), and below a `block` with `(args)`
-/// whose `_1` is a method call.
+/// * A call with a literal block (`super` too, and `-> {}`, a call of
+///   `lambda`) is a `block` around the call, with its `args` and body;
+///   `|a,|` is `|a|`. `&blk` is an argument.
+/// * No statements are nil, one is itself, several are a `begin`, as are
+///   parentheses. `begin`/`end` is a `kwbegin`, with a `rescue` in an
+///   `ensure` in it where it has them.
+/// * `if`, `elsif`, `unless` (branches swapped), modifiers and the ternary
+///   are all `if`; `begin ... end while` is a `while_post`.
+/// * A string literal spanning source lines is a `dstr` of one `str` per
+///   line; a line continuation `\` inside an interpolating literal does not
+///   split.
+/// * Infix `=~` on a static regexp is `match_with_lvasgn`; `a:` shorthand
+///   values are their variable or call; `a, = 1` has no rest; an empty
+///   `else` of a `case`/`in` is `empty_else`.
+/// * `__FILE__` and `__LINE__` are `str` and `int` literals, and
+///   `__ENCODING__` is `Encoding::UTF_8`.
+/// * `-0.0` equals `0.0`, as `Float#eql?` and `#hash` treat them.
 ///
-/// `stale_heredoc_hash` reproduces a parser_whitequark quirk for `eql?`/
-/// `hash` based grouping (`group_by`, `uniq`): Parser dedents a `<<~`
-/// heredoc's `str` children in place after the node computed its cached
-/// `hash`, so such a node only groups with one whose content was the same
-/// both before and after the dedent.
+/// Node kinds without a case of their own (`class`, `for`, ...), a `begin`
+/// with `else` but no `rescue` (no Parser node), and a pattern, parameter or
+/// target of a shape Parser does not have compare by Prism kind, children and
+/// the layout- and comment-free text between them ([Writer.generic]). Where
+/// only source text can stand for a node, what that text leaves out goes with
+/// it: the line of each `__LINE__` and each heredoc's body.
+///
+/// The fields of [ParserEq] say what depends on the parser and the target
+/// Ruby. `style_redundant_self_assignment.parser_eq` builds the whole Parser
+/// tree instead, for cops that look inside it.
 namespace rn.cops.util.parser_eq
 
-/// How to serialize: the source, the file path `__FILE__` stands for
-/// (`None` compares `__FILE__` by its source text) and the heredoc quirk.
+/// How to serialize.
 @derive(Copy)
 pub struct ParserEq {
     src: [u8]
+    /// What `__FILE__` stands for; without it, `__FILE__` compares by its
+    /// source text.
     file_path: Option<[u8]>
-    /// parser_whitequark lexes `- 1` as one literal (Prism's translation
-    /// keeps the `-@` send).
+    /// parser_whitequark lexes `- 1` as one literal, under a postfix chain
+    /// too (`- 1.abs` is `(send (int -1) :abs)`); Prism's translation keeps
+    /// the `-@` send.
     fold_signed_numeric: bool
     /// The Parser gem below Ruby 3.3 folds an interpolation of plain strings
     /// (`/#{"a"}/`) into a static regexp, so infix `=~` on it is a
     /// `match_with_lvasgn` (parser_whitequark and target < 3.3).
     legacy_static_regexp: bool
-    /// Prism's translation for Ruby 3.4+ ([`parser_it_blocks`]): a block
+    /// Prism's translation for Ruby 3.4+ ([parser_it_blocks]): a block
     /// reading `it` is an `itblock` and `it` an `lvar`. Otherwise (the
     /// Parser gem, or the translation below 3.4) it is a `block` with
     /// `(args)` and `(send nil :it)`, like an explicit `it()`.
     it_blocks: bool
+    /// A parser_whitequark quirk for grouping by `eql?`/`hash` (`group_by`,
+    /// `uniq`): Parser dedents a `<<~` heredoc's `str` children in place
+    /// after the node computed its cached `hash`, so such a node only groups
+    /// with one whose content was the same both before and after the dedent.
     stale_heredoc_hash: bool
     /// The source is neither UTF-8 nor binary, so Parser sees it transcoded
     /// to UTF-8: a literal non-ASCII character changes bytes, a byte from an
     /// escape (`"\xE9"`) does not. Prism's values hold both as source bytes,
     /// so a one-line `"..."`/`'...'` value is rebuilt from its source
-    /// re-encoded to UTF-8 (`"é" == "\\u00e9"`, `"é" != "\xE9"`), and other
+    /// re-encoded to UTF-8 (`"é" == "\\u{e9}"`, `"é" != "\xE9"`), and other
     /// non-ASCII values whose source has an escape are compared by their
     /// source text.
     transcoded: bool
@@ -103,89 +84,23 @@ pub enum BlockParams {
     It
 }
 
-/// Whether upstream builds `itblock`s for `config`: [`Config::it_block`]
-/// (a Prism engine with target Ruby 3.4 or later).
+/// Whether upstream builds `itblock`s for `config`: a Prism engine with
+/// target Ruby 3.4 or later.
 pub fn parser_it_blocks(config: rn.config.config.Config) -> bool { config.it_block() }
 
 /// Parser `==` for nodes of `src` (`__FILE__` by source text).
-pub fn parser_sexp(src: [u8], node: prism.Node) -> Vec<u8> needs { std.sys.Env } {
-    ParserEq.plain(src).sexp(node)
-}
+pub fn parser_sexp(src: [u8], node: prism.Node) -> Vec<u8> needs { std.sys.Env } { ParserEq.plain(src).sexp(node) }
 
 /// A call's Parser arguments: its arguments, then a `&blk` block pass.
 pub fn parser_args(args: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Vec<prism.Node> {
-    let v: Vec<prism.Node> = []
-    if args is .Some(a) {
-        let list = a.arguments()
-        for i in 0..list.len() { v.push(list.at(i)) }
-    }
-    if block is .Some(b) {
-        if b.kind() == .BlockArgumentNode { v.push(b) }
-    }
-    move v
-}
-
-fn open(mut out: Vec<u8>, tag: str) {
-    out.push('(')
-    out.push_str(tag)
-}
-
-fn push_number(mut out: Vec<u8>, n: u64) {
-    if n >= 10 { push_number(mut out, n / 10) }
-    out.push('0' + (n % 10).to_u8())
-}
-
-/// A length-prefixed content: ` N:...`.
-fn bytes(mut out: Vec<u8>, b: [u8]) {
-    out.push(' ')
-    push_number(mut out, b.len())
-    out.push(':')
-    out.push_bytes(b)
-}
-
-fn constant_name(name: Option<prism.ConstantId>) -> [u8] {
-    match name {
-        .Some(c) => c.as_slice()
-        .None => b""
-    }
-}
-
-fn opening_of(loc: Option<prism.Location>) -> Option<[u8]> {
-    match loc {
-        .Some(l) => .Some(l.as_slice())
-        .None => .None
-    }
-}
-
-fn statements_node(s: Option<prism.StatementsNode>) -> Option<prism.Node> {
-    match s {
-        .Some(x) => .Some(x.as_node())
-        .None => .None
-    }
-}
-
-fn else_statements(e: Option<prism.ElseNode>) -> Option<prism.Node> {
-    match e {
-        .Some(x) => statements_node(x.statements())
-        .None => .None
-    }
-}
-
-/// How a string-like literal's raw content maps to Parser `str` children.
-@derive(Copy, Eq)
-enum Lit {
-    /// `'...'`, `%q`: backslash-newline is no line continuation.
-    Plain
-    /// `"..."`, `%Q`, parts of an interpolated literal.
-    Interp
-    /// A part of a `<<~` heredoc (Parser dedents it in place).
-    Squiggly
-    /// Regexp content: Parser keeps the source text.
-    Regexp
+    let found: Vec<prism.Node> = []
+    if args is .Some(args) { found = args.arguments().iter() }
+    if block is .Some(block) && block.kind() == .BlockArgumentNode { found.push(block) }
+    move found
 }
 
 /// Parser node `==` in `src`, without a file's configuration (see
-/// [`parser_sexp`]).
+/// [parser_sexp]).
 pub fn ParserEq.plain(src: [u8]) -> ParserEq {
     ParserEq {
         src,
@@ -221,1976 +136,1785 @@ pub fn ParserEq.for_file(file: rn.cops.FileContext) -> ParserEq {
 /// among the branches of its parent by `==` (`(if _condition <%0 _>)`),
 /// so it takes such a condition for a branch: in `if private then
 /// private end` both are access modifiers.
-pub fn ParserEq.condition_is_branch(self_: ParserEq, node: prism.Node) -> bool needs { std.sys.Env } {
-    if node.as_if_node() is .Some(x) {
-        // An `else`'s body, or an `elsif`.
-        let other: Option<prism.Node> = match x.subsequent() {
-            .Some(o) => match o.as_else_node() {
-                .Some(e) => statements_node(e.statements())
-                .None => .Some(o)
-            }
-            .None => .None
-        }
-        return is_branch(self_, x.predicate(), statements_node(x.statements()), other)
+pub fn ParserEq.condition_is_branch(eq: ParserEq, node: prism.Node) -> bool needs { std.sys.Env } {
+    if node.as_if_node() is .Some(n) {
+        return eq.equals_statements(n.predicate(), n.statements()) || eq.equals_else(n.predicate(), n.subsequent())
     }
-    if node.as_unless_node() is .Some(x) {
-        return is_branch(self_, x.predicate(), statements_node(x.statements()), else_statements(x.else_clause()))
+    if node.as_unless_node() is .Some(n) {
+        if eq.equals_statements(n.predicate(), n.statements()) { return true }
+        if n.else_clause() is .Some(clause) { return eq.equals_statements(n.predicate(), clause.statements()) }
     }
     false
 }
 
-fn is_branch(self_: ParserEq, condition: prism.Node, first: Option<prism.Node>, second: Option<prism.Node>) -> bool needs { std.sys.Env } {
-    if first is .Some(b) && self_.equals_body(condition, b) { return true }
-    if second is .Some(b) && self_.equals_body(condition, b) { return true }
-    false
+priv fn ParserEq.equals_statements(eq: ParserEq, node: prism.Node, statements: Option<prism.StatementsNode>) -> bool needs { std.sys.Env } {
+    let .Some(statements) = statements else { return false }
+    eq.equals_body(node, statements.as_node())
 }
 
-pub fn ParserEq.sexp(self_: ParserEq, node: prism.Node) -> Vec<u8> needs { std.sys.Env } {
-    let out: Vec<u8> = []
-    sx(self_, node, mut out)
-    move out
+/// [ParserEq.equal] of a node and an `if`'s `else` body or `elsif`.
+priv fn ParserEq.equals_else(eq: ParserEq, node: prism.Node, subsequent: Option<prism.Node>) -> bool needs { std.sys.Env } {
+    let .Some(other) = subsequent else { return false }
+    match other.as_else_node() {
+        .Some(clause) => eq.equals_statements(node, clause.statements())
+        .None => eq.equals_body(node, other)
+    }
+}
+
+/// The serialization, for `eql?`/`hash` grouping.
+pub fn ParserEq.sexp(eq: ParserEq, node: prism.Node) -> Vec<u8> needs { std.sys.Env } {
+    let w = Writer.new(eq)
+    w.node(node)
+    move w.out
 }
 
 /// Parser node `==` (`children == other.children`) of `a` and `b`, where
-/// [`ParserEq.sexp`] gives `eql?`/`hash` grouping. The two differ only for
+/// [ParserEq.sexp] gives `eql?`/`hash` grouping. The two differ only for
 /// `complex` literals: `Complex#==` compares imaginary parts as doubles
 /// when either is a Float (`1i == 1.0i`, `0.1ri == 0.1i`), else exactly
 /// (`1ri == 1i`). That `==` is not transitive, so no serialization
-/// reproduces it: the sexps are compared pairwise instead.
-pub fn ParserEq.equal(self_: ParserEq, a: prism.Node, b: prism.Node) -> bool needs { std.sys.Env } {
-    let x = self_.sexp(a)
-    let y = self_.sexp(b)
-    x.view_of() == y.view_of() || complex_eq_sexps(x.view_of(), y.view_of())
+/// reproduces it: the literals are compared pairwise instead.
+pub fn ParserEq.equal(eq: ParserEq, a: prism.Node, b: prism.Node) -> bool needs { std.sys.Env } {
+    let x = Writer.comparing(eq)
+    let y = Writer.comparing(eq)
+    x.child(a)
+    y.child(b)
+    x.wrote_equal(y)
 }
 
-/// ` ` and a node, or ` nil`.
-fn opt(self_: ParserEq, mut out: Vec<u8>, n: Option<prism.Node>) needs { std.sys.Env } {
-    match n {
-        .Some(n) => child(self_, mut out, n)
-        .None => out.push_str(" nil")
+/// [ParserEq.equal] of a node and a Parser body ([ParserEq.body_sexp]).
+pub fn ParserEq.equals_body(eq: ParserEq, node: prism.Node, body: prism.Node) -> bool needs { std.sys.Env } {
+    let x = Writer.comparing(eq)
+    let y = Writer.comparing(eq)
+    x.child(node)
+    y.body(.Some(body))
+    x.wrote_equal(y)
+}
+
+/// A Parser body (`nil`, one statement, or a `begin` of several) of a
+/// block, branch or clause.
+pub fn ParserEq.body_sexp(eq: ParserEq, body: Option<prism.Node>) -> Vec<u8> needs { std.sys.Env } {
+    let w = Writer.new(eq)
+    w.body(body)
+    w.out[1..].to_vec()
+}
+
+/// A Parser assignment target (`for` variable, multiple assignment,
+/// `rescue => x`): `(lvasgn :a)`, `(mlhs ...)`, ...
+pub fn ParserEq.target_sexp(eq: ParserEq, node: prism.Node) -> Vec<u8> needs { std.sys.Env } {
+    let w = Writer.new(eq)
+    if w.target(node) is .None {
+        w.out.clear()
+        w.generic(node)
+        return move w.out
+    }
+    w.out[1..].to_vec()
+}
+
+/// Parser's type and `arguments` of a block (or lambda) with these
+/// Prism parameters. A shape Parser does not have gives `Args` of its
+/// source text.
+pub fn ParserEq.block_params(eq: ParserEq, params: Option<prism.Node>) -> BlockParams needs { std.sys.Env } {
+    match eq.block_kind(params) {
+        .Itblock => .It
+        .Numblock => .Num(highest_numbered(params))
+        .Block => {
+            let w = Writer.new(eq)
+            if w.block_args(params) is .None {
+                w.out.clear()
+                w.leaf("(args?", source_of(params))
+                w.close()
+            }
+            .Args(move w.out)
+        }
     }
 }
 
-/// ` ` and a node.
-fn child(self_: ParserEq, mut out: Vec<u8>, n: prism.Node) needs { std.sys.Env } {
-    out.push(' ')
-    sx(self_, n, mut out)
+/// The type of a block with these parameters.
+priv fn ParserEq.block_kind(eq: ParserEq, params: Option<prism.Node>) -> rn.shapes.BlockKind {
+    let .Some(params) = params else { return .Block }
+    match params.kind() {
+        .ItParametersNode if eq.it_blocks => .Itblock
+        .NumberedParametersNode if eq.numblock => .Numblock
+        _ => .Block
+    }
 }
 
-fn children(self_: ParserEq, mut out: Vec<u8>, list: prism.NodeList) needs { std.sys.Env } {
-    for i in 0..list.len() { child(self_, mut out, list.at(i)) }
+priv fn highest_numbered(params: Option<prism.Node>) -> u8 {
+    if params is .Some(params) && params.as_numbered_parameters_node() is .Some(numbered) { return numbered.maximum() }
+    0
 }
 
-fn leaf(mut out: Vec<u8>, tag: str, name: [u8]) {
-    open(mut out, tag)
-    bytes(mut out, name)
+priv fn source_of(node: Option<prism.Node>) -> [u8] {
+    match node {
+        .Some(node) => node.location().as_slice()
+        .None => b""
+    }
 }
 
-fn assignment(self_: ParserEq, mut out: Vec<u8>, tag: str, name: [u8], value: prism.Node) needs { std.sys.Env } {
-    leaf(mut out, tag, name)
-    child(self_, mut out, value)
+/// An imaginary literal: its number, and whether a sign before it negates it.
+@derive(Copy)
+struct Imaginary {
+    number: prism.Node
+    negated: bool
 }
 
-/// `(lvar :_1)` and the like: before numbered parameters, `_1` is a method
-/// call.
-fn is_numbered_name(name: [u8]) -> bool { name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9' }
+/// A sign Parser folds into the literal with this index.
+@derive(Copy)
+struct Sign {
+    literal: u32
+    negative: bool
+}
 
-fn sx(self_: ParserEq, node: prism.Node, mut out: Vec<u8>) needs { std.sys.Env } {
+/// A call-like node a literal block belongs to.
+@derive(Copy)
+enum Head {
+    Call(prism.CallNode)
+    Super(prism.SuperNode)
+    Zsuper
+    Lambda
+}
+
+/// Where a [Writer] was, to go back to.
+@derive(Copy)
+struct Mark {
+    out: u64
+    imaginary: u64
+    sign: Option<Sign>
+}
+
+/// Writes nodes as `(type child ...)`. Names and text are length-prefixed
+/// (` 3:foo`), so no content reads as structure.
+///
+/// A method that returns an `Option` gives `None` for a shape Parser does not
+/// have, with part of it written: the caller goes back to its [Mark] and
+/// writes the node another way.
+struct Writer {
+    eq: ParserEq
+    out: Vec<u8>
+    /// The encoding of a `transcoded` source.
+    encoding: Option<rn.source.encodings.Encoding>
+    /// Whether to put imaginary literals in `imaginary` instead of `out`, for
+    /// [Writer.wrote_equal].
+    apart: bool
+    imaginary: Vec<Imaginary>
+    /// The sign the literal at the start of this chain takes, until it does.
+    sign: Option<Sign>
+    /// What ends the regexp being written.
+    delimiter: u8
+}
+
+priv fn Writer.new(eq: ParserEq) -> Writer needs { std.sys.Env } {
+    let encoding: Option<rn.source.encodings.Encoding> = .None
+    if eq.transcoded && rn.source.encodings.recognize_encoding(eq.src) is .Ok(found) { encoding = found.clone() }
+    Writer { eq, out: [], encoding: move encoding, apart: false, imaginary: [], sign: .None, delimiter: '/' }
+}
+
+priv fn Writer.comparing(eq: ParserEq) -> Writer needs { std.sys.Env } {
+    let w = Writer.new(eq)
+    w.apart = true
+    move w
+}
+
+priv fn Writer.wrote_equal(w: Writer, other: Writer) -> bool {
+    if w.out != other.out || w.imaginary.len() != other.imaginary.len() { return false }
+    for i in 0..w.imaginary.len() {
+        if !w.imaginary[i].equals(other.imaginary[i]) { return false }
+    }
+    true
+}
+
+priv fn Writer.mark(w: Writer) -> Mark { Mark { out: w.out.len(), imaginary: w.imaginary.len(), sign: w.sign } }
+
+priv fn Writer.go_back(mut w: Writer, mark: Mark) {
+    w.out.truncate(mark.out)
+    w.imaginary.truncate(mark.imaginary)
+    w.sign = mark.sign
+}
+
+priv fn Writer.open(mut w: Writer, kind: str) {
+    w.out.push('(')
+    w.out.push_str(kind)
+}
+
+priv fn Writer.close(mut w: Writer) { w.out.push(')') }
+
+/// ` N:...`.
+priv fn Writer.bytes(mut w: Writer, text: [u8]) {
+    w.out.push(' ')
+    w.out.push_u64(text.len())
+    w.out.push(':')
+    w.out.push_bytes(text)
+}
+
+/// The digits of `n`, as [Writer.bytes] writes them.
+priv fn Writer.number(mut w: Writer, n: u64) {
+    let width: u64 = 1
+    let rest = n / 10
+    while rest > 0 {
+        width += 1
+        rest /= 10
+    }
+    w.out.push(' ')
+    w.out.push_u64(width)
+    w.out.push(':')
+    w.out.push_u64(n)
+}
+
+/// `start` and a name or text, left open.
+priv fn Writer.leaf(mut w: Writer, start: str, text: [u8]) {
+    w.out.push_str(start)
+    w.bytes(text)
+}
+
+priv fn Writer.child(mut w: Writer, node: prism.Node) {
+    w.out.push(' ')
+    w.node(node)
+}
+
+priv fn Writer.children(mut w: Writer, list: prism.NodeList) {
+    for i in 0..list.len() { w.child(list.at(i)) }
+}
+
+priv fn Writer.nil(mut w: Writer) { w.out.push_str(" nil") }
+
+/// A node that may be missing.
+priv fn Writer.opt(mut w: Writer, node: Option<prism.Node>) {
+    match node {
+        .Some(node) => w.child(node)
+        .None => w.nil()
+    }
+}
+
+/// Arguments as children, without a block pass.
+priv fn Writer.arguments(mut w: Writer, arguments: Option<prism.ArgumentsNode>) {
+    if arguments is .Some(arguments) { w.children(arguments.arguments()) }
+}
+
+/// A call's `&blk`.
+priv fn Writer.block_pass(mut w: Writer, block: Option<prism.Node>) {
+    if block is .Some(block) && block.kind() == .BlockArgumentNode { w.child(block) }
+}
+
+/// A statement list as one child: `nil`, the statement, or a `begin`.
+priv fn Writer.statements(mut w: Writer, statements: Option<prism.StatementsNode>) {
+    let .Some(statements) = statements else {
+        w.nil()
+        return
+    }
+    let list = statements.body()
+    match list.len() {
+        0 => w.nil()
+        1 => w.child(list.at(0))
+        _ => {
+            w.out.push_str(" (begin")
+            w.children(list)
+            w.close()
+        }
+    }
+}
+
+priv fn Writer.body(mut w: Writer, body: Option<prism.Node>) {
+    if body is .Some(body) && body.as_statements_node() is .Some(statements) {
+        w.statements(.Some(statements))
+    } else {
+        w.opt(body)
+    }
+}
+
+priv fn Writer.else_body(mut w: Writer, clause: Option<prism.ElseNode>) {
+    match clause {
+        .Some(clause) => w.statements(clause.statements())
+        .None => w.nil()
+    }
+}
+
+/// A constant's scope: `(cbase)` for `::A`, else the scope node.
+priv fn Writer.scope(mut w: Writer, parent: Option<prism.Node>) {
+    match parent {
+        .Some(parent) => w.child(parent)
+        .None => w.out.push_str(" (cbase)")
+    }
+}
+
+priv fn constant_name(name: Option<prism.ConstantId>) -> [u8] {
+    match name {
+        .Some(name) => name.as_slice()
+        .None => b""
+    }
+}
+
+priv fn Writer.node(mut w: Writer, node: prism.Node) {
+    let mark = w.mark()
+    if w.parser_node(node) is .None {
+        w.go_back(mark)
+        w.generic(node)
+    }
+}
+
+/// `node` as the Parser node upstream builds for it.
+priv fn Writer.parser_node(mut w: Writer, node: prism.Node) -> Option<()> {
     match node.kind() {
         .LocalVariableReadNode => {
-            let name = rs.opt.unwrap(node.as_local_variable_read_node()).name().as_slice()
-            let tag = if !self_.numblock && is_numbered_name(name) { "send nil" } else { "lvar" }
-            leaf(mut out, tag, name)
+            let name = node.as_local_variable_read_node()?.name().as_slice()
+            // Before numbered parameters, `_1` is a method call.
+            w.leaf(if !w.eq.numblock && is_numbered_name(name) { "(send nil" } else { "(lvar" }, name)
         }
-        .InstanceVariableReadNode => leaf(mut out, "ivar", rs.opt.unwrap(node.as_instance_variable_read_node()).name().as_slice())
-        .ClassVariableReadNode => leaf(mut out, "cvar", rs.opt.unwrap(node.as_class_variable_read_node()).name().as_slice())
-        .GlobalVariableReadNode => leaf(mut out, "gvar", rs.opt.unwrap(node.as_global_variable_read_node()).name().as_slice())
-        .BackReferenceReadNode => leaf(mut out, "back_ref", rs.opt.unwrap(node.as_back_reference_read_node()).name().as_slice())
+        .ItLocalVariableReadNode => w.leaf(if w.eq.it_blocks { "(lvar" } else { "(send nil" }, b"it")
+        .InstanceVariableReadNode => w.leaf("(ivar", node.as_instance_variable_read_node()?.name().as_slice())
+        .ClassVariableReadNode => w.leaf("(cvar", node.as_class_variable_read_node()?.name().as_slice())
+        .GlobalVariableReadNode => w.leaf("(gvar", node.as_global_variable_read_node()?.name().as_slice())
+        .BackReferenceReadNode => w.leaf("(back_ref", node.as_back_reference_read_node()?.name().as_slice())
         .NumberedReferenceReadNode => {
-            open(mut out, "nth_ref ")
-            let n = rs.opt.unwrap(node.as_numbered_reference_read_node()).number()
-            let digits: Vec<u8> = []
-            push_number(mut digits, n.to_u64())
-            push_number(mut out, digits.len())
-            out.push(':')
-            out.push_bytes(digits.view_of())
+            w.open("nth_ref")
+            w.number(node.as_numbered_reference_read_node()?.number().to_u64())
         }
-        .SelfNode => open(mut out, "self")
-        .NilNode => open(mut out, "nil")
-        .TrueNode => open(mut out, "true")
-        .FalseNode => open(mut out, "false")
-        .CallNode => {
-            let n = rs.opt.unwrap(node.as_call_node())
-            if self_.fold_signed_numeric && signed_numeric(n) is .Some(receiver) {
-                // Parser folds the sign into the literal (`- 1` is `(int -1)`).
-                numeric(self_, receiver, n.name().as_slice() == b"-@", mut out)
-                return
-            }
-            if folded_sign_chain(self_, n) is .Some(folded) {
-                out.push_bytes(folded.view_of())
-                return
-            }
-            if rn.shapes.literal_block(n) is .Some(blk) {
-                let head: Vec<u8> = []
-                call(self_, n, mut head)
-                head.push(')')
-                if !block(self_, head.view_of(), blk.parameters(), blk.body(), mut out) {
-                    leaf(mut out, "block?", node.location().as_slice())
-                    hidden(self_, node, mut out)
-                }
-            } else if match_with_lvasgn(self_, n) {
-                // Parser's `match_op`: infix `=~` on a static regexp.
-                open(mut out, "match_with_lvasgn")
-                opt(self_, mut out, n.receiver())
-                for a in parser_args(n.arguments(), n.block()) { child(self_, mut out, a) }
-            } else {
-                call(self_, n, mut out)
-            }
+        .ConstantReadNode => w.leaf("(const nil", node.as_constant_read_node()?.name().as_slice())
+        .ConstantPathNode => {
+            let n = node.as_constant_path_node()?
+            w.open("const")
+            w.scope(n.parent())
+            w.bytes(constant_name(n.name()))
         }
+        .SelfNode => w.open("self")
+        .NilNode => w.open("nil")
+        .TrueNode => w.open("true")
+        .FalseNode => w.open("false")
         .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => {
-            numeric(self_, node, false, mut out)
-            return
+            let negate = w.take_sign(node)
+            return w.numeric(node, negate)
         }
         .SourceLineNode => {
-            open(mut out, "int +")
-            line_token(self_, node, mut out)
-        }
-        .ItLocalVariableReadNode => {
-            // `it` in a parameterless block (see `it_blocks`).
-            open(mut out, if self_.it_blocks { "lvar" } else { "send nil" })
-            bytes(mut out, b"it")
+            w.open("int +")
+            w.number(node.location().start_line())
         }
         .SourceFileNode => {
-            let .Some(path) = self_.file_path else {
-                generic(self_, node, mut out)
-                return
-            }
-            open(mut out, "str")
-            if std.bytes.is_ascii(path) {
-                bytes(mut out, path)
-            } else if rs.bytes.utf8(path) is .Some(text) {
-                bytes(mut out, rn.rstring.path_bytes(text).view_of())
-            } else {
-                bytes(mut out, path)
-            }
+            let path = file_name(w.eq.file_path?)
+            w.leaf("(str", path)
         }
-        .SourceEncodingNode => out.push_str("(const (const nil 8:Encoding) 5:UTF_8")
+        .SourceEncodingNode => w.out.push_str("(const (const nil 8:Encoding) 5:UTF_8")
         .StringNode => {
-            string(self_, rs.opt.unwrap(node.as_string_node()), mut out)
-            return
+            w.string(node.as_string_node()?)
+            return .Some(())
         }
         .InterpolatedStringNode => {
-            let n = rs.opt.unwrap(node.as_interpolated_string_node())
-            open(mut out, "dstr")
-            let kind: Lit = if is_squiggly(opening_of(n.opening_loc())) { .Squiggly } else { .Interp }
-            parts(self_, n.parts(), kind, mut out)
+            let n = node.as_interpolated_string_node()?
+            w.open("dstr")
+            w.parts(n.parts(), if opening_of(n.opening_loc()).starts_with(b"<<~") { .Squiggly } else { .Interpolating })
         }
         .SymbolNode => {
-            symbol(self_, rs.opt.unwrap(node.as_symbol_node()), mut out)
-            return
+            w.symbol(node.as_symbol_node()?)
+            return .Some(())
         }
         .InterpolatedSymbolNode => {
-            open(mut out, "dsym")
-            parts(self_, rs.opt.unwrap(node.as_interpolated_symbol_node()).parts(), .Interp, mut out)
+            w.open("dsym")
+            w.parts(node.as_interpolated_symbol_node()?.parts(), .Interpolating)
         }
         .XStringNode => {
-            let n = rs.opt.unwrap(node.as_x_string_node())
-            open(mut out, "xstr")
-            if n.unescaped().len() > 0 {
-                let _ = str_parts(self_, n.content_loc().as_slice(), n.unescaped(), .Interp, mut out)
-            }
+            let n = node.as_x_string_node()?
+            w.open("xstr")
+            if !n.unescaped().is_empty() { let _ = w.strs(n.content_loc().as_slice(), n.unescaped(), .Interpolating) }
         }
         .InterpolatedXStringNode => {
-            open(mut out, "xstr")
-            parts(self_, rs.opt.unwrap(node.as_interpolated_x_string_node()).parts(), .Interp, mut out)
+            w.open("xstr")
+            w.parts(node.as_interpolated_x_string_node()?.parts(), .Interpolating)
         }
         .RegularExpressionNode => {
-            let n = rs.opt.unwrap(node.as_regular_expression_node())
-            open(mut out, "regexp")
-            let c = n.content_loc().as_slice()
-            let _ = str_parts(self_, c, c, .Regexp, mut out)
-            regopt(mut out, n.closing_loc().as_slice())
+            let n = node.as_regular_expression_node()?
+            w.regexp(n.content_loc().as_slice(), n.closing_loc().as_slice())
+        }
+        .MatchLastLineNode => {
+            let n = node.as_match_last_line_node()?
+            w.open("match_current_line ")
+            w.regexp(n.content_loc().as_slice(), n.closing_loc().as_slice())
+            w.close()
         }
         .InterpolatedRegularExpressionNode => {
-            let n = rs.opt.unwrap(node.as_interpolated_regular_expression_node())
-            open(mut out, "regexp")
-            parts(self_, n.parts(), .Regexp, mut out)
-            regopt(mut out, n.closing_loc().as_slice())
+            let n = node.as_interpolated_regular_expression_node()?
+            let closing = n.closing_loc().as_slice()
+            w.open("regexp")
+            let outer = w.delimiter
+            w.delimiter = closing[0]
+            w.parts(n.parts(), .Regexp)
+            w.delimiter = outer
+            w.regopt(closing)
         }
-        .LocalVariableWriteNode => {
-            let n = rs.opt.unwrap(node.as_local_variable_write_node())
-            assignment(self_, mut out, "lvasgn", n.name().as_slice(), n.value())
+        .ArrayNode => w.array(node.as_array_node()?)
+        .HashNode => {
+            w.open("hash")
+            w.children(node.as_hash_node()?.elements())
         }
-        .InstanceVariableWriteNode => {
-            let n = rs.opt.unwrap(node.as_instance_variable_write_node())
-            assignment(self_, mut out, "ivasgn", n.name().as_slice(), n.value())
+        .KeywordHashNode => {
+            w.open("hash")
+            w.children(node.as_keyword_hash_node()?.elements())
         }
-        .ClassVariableWriteNode => {
-            let n = rs.opt.unwrap(node.as_class_variable_write_node())
-            assignment(self_, mut out, "cvasgn", n.name().as_slice(), n.value())
+        .AssocNode => {
+            let n = node.as_assoc_node()?
+            w.binary("pair", n.key(), n.value())
         }
-        .GlobalVariableWriteNode => {
-            let n = rs.opt.unwrap(node.as_global_variable_write_node())
-            assignment(self_, mut out, "gvasgn", n.name().as_slice(), n.value())
+        .AssocSplatNode => {
+            w.open("kwsplat")
+            w.opt(node.as_assoc_splat_node()?.value())
         }
-        .ConstantWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_write_node())
-            assignment(self_, mut out, "casgn nil", n.name().as_slice(), n.value())
+        .SplatNode => {
+            w.open("splat")
+            w.opt(node.as_splat_node()?.expression())
         }
-        .ConstantReadNode => leaf(mut out, "const nil", rs.opt.unwrap(node.as_constant_read_node()).name().as_slice())
-        .ConstantPathNode => {
-            let n = rs.opt.unwrap(node.as_constant_path_node())
-            open(mut out, "const")
-            scope_(self_, n.parent(), mut out)
-            bytes(mut out, constant_name(n.name()))
+        .RangeNode => {
+            let n = node.as_range_node()?
+            w.open(if n.is_exclude_end() { "erange" } else { "irange" })
+            w.opt(n.left())
+            w.opt(n.right())
+        }
+        .FlipFlopNode => {
+            let n = node.as_flip_flop_node()?
+            w.open(if n.is_exclude_end() { "eflipflop" } else { "iflipflop" })
+            w.opt(n.left())
+            w.opt(n.right())
+        }
+        .CallNode => {
+            w.call(node.as_call_node()?)
+            return .Some(())
+        }
+        .SuperNode => {
+            let n = node.as_super_node()?
+            if n.block() is .Some(block) && block.as_block_node() is .Some(literal) {
+                w.with_block(.Super(n), literal.parameters(), literal.body(), node)
+            } else {
+                w.head(.Super(n))
+            }
+            return .Some(())
+        }
+        .ForwardingSuperNode => {
+            match node.as_forwarding_super_node()?.block() {
+                .Some(block) => w.with_block(.Zsuper, block.parameters(), block.body(), node)
+                .None => w.head(.Zsuper)
+            }
+            return .Some(())
+        }
+        .LambdaNode => {
+            let n = node.as_lambda_node()?
+            w.with_block(.Lambda, n.parameters(), n.body(), node)
+            return .Some(())
+        }
+        .BlockArgumentNode => {
+            w.open("block_pass")
+            w.opt(node.as_block_argument_node()?.expression())
+        }
+        .YieldNode => {
+            w.open("yield")
+            w.arguments(node.as_yield_node()?.arguments())
+        }
+        .ReturnNode => {
+            w.open("return")
+            w.arguments(node.as_return_node()?.arguments())
+        }
+        .BreakNode => {
+            w.open("break")
+            w.arguments(node.as_break_node()?.arguments())
+        }
+        .NextNode => {
+            w.open("next")
+            w.arguments(node.as_next_node()?.arguments())
+        }
+        .AndNode => {
+            let n = node.as_and_node()?
+            w.binary("and", n.left(), n.right())
+        }
+        .OrNode => {
+            let n = node.as_or_node()?
+            w.binary("or", n.left(), n.right())
+        }
+        .DefinedNode => {
+            w.open("defined?")
+            w.child(node.as_defined_node()?.value())
+        }
+        .ParenthesesNode => {
+            w.open("begin")
+            if node.as_parentheses_node()?.body() is .Some(body) {
+                match body.as_statements_node() {
+                    .Some(statements) => w.children(statements.body())
+                    .None => w.child(body)
+                }
+            }
         }
         .IfNode => {
-            // `if`/`elsif`/ternary/modifier: `(if cond then else)`.
-            let n = rs.opt.unwrap(node.as_if_node())
-            open(mut out, "if")
-            child(self_, mut out, n.predicate())
-            stmts(self_, mut out, n.statements())
-            match n.subsequent() {
-                .None => out.push_str(" nil")
-                .Some(e) => match e.as_else_node() {
-                    .Some(els) => stmts(self_, mut out, els.statements())
-                    .None => child(self_, mut out, e)
-                }
+            let n = node.as_if_node()?
+            w.open("if")
+            w.child(n.predicate())
+            w.statements(n.statements())
+            if n.subsequent() is .Some(other) && other.kind() == .ElseNode {
+                w.else_body(other.as_else_node())
+            } else {
+                w.opt(n.subsequent())
             }
         }
         .UnlessNode => {
-            // `unless c; a; else b; end` is `(if c b a)`.
-            let n = rs.opt.unwrap(node.as_unless_node())
-            open(mut out, "if")
-            child(self_, mut out, n.predicate())
-            match n.else_clause() {
-                .None => out.push_str(" nil")
-                .Some(e) => stmts(self_, mut out, e.statements())
-            }
-            stmts(self_, mut out, n.statements())
-        }
-        .MatchWriteNode => {
-            // `/(?<a>x)/ =~ y`: the call (`match_with_lvasgn`).
-            sx(self_, rs.opt.unwrap(node.as_match_write_node()).call().as_node(), mut out)
-            return
-        }
-        .ImplicitNode => {
-            // `{a:}` / `foo(a:)`: the value is the variable read or call.
-            sx(self_, rs.opt.unwrap(node.as_implicit_node()).value(), mut out)
-            return
-        }
-        .YieldNode => {
-            open(mut out, "yield")
-            args_(self_, mut out, rs.opt.unwrap(node.as_yield_node()).arguments())
-        }
-        .ReturnNode => {
-            open(mut out, "return")
-            args_(self_, mut out, rs.opt.unwrap(node.as_return_node()).arguments())
-        }
-        .BreakNode => {
-            open(mut out, "break")
-            args_(self_, mut out, rs.opt.unwrap(node.as_break_node()).arguments())
-        }
-        .NextNode => {
-            open(mut out, "next")
-            args_(self_, mut out, rs.opt.unwrap(node.as_next_node()).arguments())
-        }
-        .SuperNode => {
-            let n = rs.opt.unwrap(node.as_super_node())
-            let head: Vec<u8> = []
-            open(mut head, "super")
-            for a in parser_args(n.arguments(), n.block()) { child(self_, mut head, a) }
-            head.push(')')
-            let literal: Option<prism.BlockNode> = match n.block() {
-                .Some(b) => b.as_block_node()
-                .None => .None
-            }
-            let .Some(b) = literal else {
-                out.push_bytes(head.view_of())
-                return
-            }
-            if block(self_, head.view_of(), b.parameters(), b.body(), mut out) { return }
-            leaf(mut out, "block?", node.location().as_slice())
-            hidden(self_, node, mut out)
-        }
-        .ForwardingSuperNode => {
-            let .Some(b) = rs.opt.unwrap(node.as_forwarding_super_node()).block() else {
-                out.push_str("(zsuper)")
-                return
-            }
-            let head: [u8] = b"(zsuper)"
-            if block(self_, head, b.parameters(), b.body(), mut out) { return }
-            leaf(mut out, "block?", node.location().as_slice())
-            hidden(self_, node, mut out)
-        }
-        .BeginNode => {
-            let n = rs.opt.unwrap(node.as_begin_node())
-            if n.else_clause().is_some() && n.rescue_clause().is_none() {
-                // `else` without `rescue` does not parse with Parser.
-                generic(self_, node, mut out)
-                return
-            }
-            let clauses = n.rescue_clause().is_some() || n.ensure_clause().is_some()
-            if n.begin_keyword_loc().is_none() {
-                // A body with `rescue`/`ensure` (of a block, `def`, ...).
-                if clauses { rescue_ensure(self_, n, mut out) } else { generic(self_, node, mut out) }
-                return
-            }
-            open(mut out, "kwbegin")
-            if clauses {
-                out.push(' ')
-                rescue_ensure(self_, n, mut out)
-            } else if n.statements() is .Some(s) {
-                children(self_, mut out, s.body())
-            }
-        }
-        .LambdaNode => {
-            // RuboCop's builder: `->` is `(send nil :lambda)`.
-            let n = rs.opt.unwrap(node.as_lambda_node())
-            let head: [u8] = b"(send nil 6:lambda)"
-            if !block(self_, head, n.parameters(), n.body(), mut out) {
-                leaf(mut out, "lambda?", node.location().as_slice())
-            }
-        }
-        .BlockArgumentNode => {
-            open(mut out, "block_pass")
-            opt(self_, mut out, rs.opt.unwrap(node.as_block_argument_node()).expression())
-        }
-        .ArrayNode => array(self_, rs.opt.unwrap(node.as_array_node()), mut out)
-        .HashNode => {
-            open(mut out, "hash")
-            children(self_, mut out, rs.opt.unwrap(node.as_hash_node()).elements())
-        }
-        .KeywordHashNode => {
-            open(mut out, "hash")
-            children(self_, mut out, rs.opt.unwrap(node.as_keyword_hash_node()).elements())
-        }
-        .AssocNode => {
-            let n = rs.opt.unwrap(node.as_assoc_node())
-            open(mut out, "pair")
-            child(self_, mut out, n.key())
-            child(self_, mut out, n.value())
-        }
-        .AssocSplatNode => {
-            open(mut out, "kwsplat")
-            opt(self_, mut out, rs.opt.unwrap(node.as_assoc_splat_node()).value())
-        }
-        .SplatNode => {
-            open(mut out, "splat")
-            opt(self_, mut out, rs.opt.unwrap(node.as_splat_node()).expression())
-        }
-        .RangeNode => {
-            let n = rs.opt.unwrap(node.as_range_node())
-            open(mut out, if n.is_exclude_end() { "erange" } else { "irange" })
-            opt(self_, mut out, n.left())
-            opt(self_, mut out, n.right())
-        }
-        .ParenthesesNode => {
-            open(mut out, "begin")
-            if rs.opt.unwrap(node.as_parentheses_node()).body() is .Some(b) {
-                match b.as_statements_node() {
-                    .Some(s) => children(self_, mut out, s.body())
-                    .None => child(self_, mut out, b)
-                }
-            }
-        }
-        .AndNode => {
-            let n = rs.opt.unwrap(node.as_and_node())
-            open(mut out, "and")
-            child(self_, mut out, n.left())
-            child(self_, mut out, n.right())
-        }
-        .OrNode => {
-            let n = rs.opt.unwrap(node.as_or_node())
-            open(mut out, "or")
-            child(self_, mut out, n.left())
-            child(self_, mut out, n.right())
-        }
-        .CaseNode => {
-            let n = rs.opt.unwrap(node.as_case_node())
-            open(mut out, "case")
-            opt(self_, mut out, n.predicate())
-            // A `case`'s conditions are `when`s (`case`/`in` is a
-            // CaseMatchNode).
-            let conditions = n.conditions()
-            for i in 0..conditions.len() {
-                if conditions.at(i).as_when_node() is .Some(w) {
-                    out.push_str(" (when")
-                    children(self_, mut out, w.conditions())
-                    body_node(self_, mut out, statements_node(w.statements()))
-                    out.push(')')
-                }
-            }
-            body_node(self_, mut out, else_statements(n.else_clause()))
-        }
-        .CaseMatchNode => {
-            let buf: Vec<u8> = []
-            if case_match(self_, rs.opt.unwrap(node.as_case_match_node()), mut buf) {
-                out.push_bytes(buf.view_of())
-            } else {
-                generic(self_, node, mut out)
-            }
-            return
-        }
-        .MatchPredicateNode => {
-            let n = rs.opt.unwrap(node.as_match_predicate_node())
-            let buf: Vec<u8> = []
-            open(mut buf, "match_pattern_p")
-            child(self_, mut buf, n.value())
-            if !pattern(self_, n.pattern(), mut buf) {
-                generic(self_, node, mut out)
-                return
-            }
-            out.push_bytes(buf.view_of())
-        }
-        .MatchRequiredNode => {
-            let n = rs.opt.unwrap(node.as_match_required_node())
-            let buf: Vec<u8> = []
-            open(mut buf, "match_pattern")
-            child(self_, mut buf, n.value())
-            if !pattern(self_, n.pattern(), mut buf) {
-                generic(self_, node, mut out)
-                return
-            }
-            out.push_bytes(buf.view_of())
+            let n = node.as_unless_node()?
+            w.open("if")
+            w.child(n.predicate())
+            w.else_body(n.else_clause())
+            w.statements(n.statements())
         }
         .WhileNode => {
-            // `begin ... end while c` is `(while_post c (kwbegin ...))`.
-            let n = rs.opt.unwrap(node.as_while_node())
-            open(mut out, if n.is_begin_modifier() { "while_post" } else { "while" })
-            child(self_, mut out, n.predicate())
-            body_node(self_, mut out, statements_node(n.statements()))
+            let n = node.as_while_node()?
+            w.open(if n.is_begin_modifier() { "while_post" } else { "while" })
+            w.child(n.predicate())
+            w.statements(n.statements())
         }
         .UntilNode => {
-            let n = rs.opt.unwrap(node.as_until_node())
-            open(mut out, if n.is_begin_modifier() { "until_post" } else { "until" })
-            child(self_, mut out, n.predicate())
-            body_node(self_, mut out, statements_node(n.statements()))
+            let n = node.as_until_node()?
+            w.open(if n.is_begin_modifier() { "until_post" } else { "until" })
+            w.child(n.predicate())
+            w.statements(n.statements())
         }
+        .CaseNode => w.case_when(node.as_case_node()?)
+        .CaseMatchNode => w.case_match(node.as_case_match_node()?)?
+        .MatchPredicateNode => {
+            let n = node.as_match_predicate_node()?
+            w.open("match_pattern_p")
+            w.child(n.value())
+            w.pattern(n.pattern())?
+        }
+        .MatchRequiredNode => {
+            let n = node.as_match_required_node()?
+            w.open("match_pattern")
+            w.child(n.value())
+            w.pattern(n.pattern())?
+        }
+        // `/(?<a>x)/ =~ y`: the call (`match_with_lvasgn`).
+        .MatchWriteNode => {
+            w.node(node.as_match_write_node()?.call().as_node())
+            return .Some(())
+        }
+        // `{a:}` and `foo(a:)`: the variable or the call.
+        .ImplicitNode => {
+            w.node(node.as_implicit_node()?.value())
+            return .Some(())
+        }
+        .BeginNode => return w.begin(node.as_begin_node()?)
         .RescueModifierNode => {
-            // `(rescue expr (resbody nil nil rescue) nil)`.
-            let n = rs.opt.unwrap(node.as_rescue_modifier_node())
-            open(mut out, "rescue")
-            child(self_, mut out, n.expression())
-            out.push_str(" (resbody nil nil")
-            child(self_, mut out, n.rescue_expression())
-            out.push_str(") nil")
+            let n = node.as_rescue_modifier_node()?
+            w.open("rescue")
+            w.child(n.expression())
+            w.out.push_str(" (resbody nil nil")
+            w.child(n.rescue_expression())
+            w.out.push_str(") nil")
         }
-        .MultiWriteNode => {
-            let n = rs.opt.unwrap(node.as_multi_write_node())
-            let buf: Vec<u8> = []
-            buf.push_str("(masgn (mlhs")
-            if !targets(self_, n.lefts(), n.rest(), n.rights(), mut buf) {
-                generic(self_, node, mut out)
-                return
-            }
-            buf.push(')')
-            child(self_, mut buf, n.value())
-            out.push_bytes(buf.view_of())
+        .DefNode => w.def(node.as_def_node()?)?
+        .LocalVariableWriteNode => {
+            let n = node.as_local_variable_write_node()?
+            w.assignment("(lvasgn", n.name(), n.value())
+        }
+        .InstanceVariableWriteNode => {
+            let n = node.as_instance_variable_write_node()?
+            w.assignment("(ivasgn", n.name(), n.value())
+        }
+        .ClassVariableWriteNode => {
+            let n = node.as_class_variable_write_node()?
+            w.assignment("(cvasgn", n.name(), n.value())
+        }
+        .GlobalVariableWriteNode => {
+            let n = node.as_global_variable_write_node()?
+            w.assignment("(gvasgn", n.name(), n.value())
+        }
+        .ConstantWriteNode => {
+            let n = node.as_constant_write_node()?
+            w.assignment("(casgn nil", n.name(), n.value())
         }
         .ConstantPathWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_path_write_node())
-            casgn(self_, n.target(), mut out)
-            child(self_, mut out, n.value())
+            let n = node.as_constant_path_write_node()?
+            w.casgn(n.target())
+            w.child(n.value())
         }
-        .FlipFlopNode => {
-            let n = rs.opt.unwrap(node.as_flip_flop_node())
-            open(mut out, if n.is_exclude_end() { "eflipflop" } else { "iflipflop" })
-            opt(self_, mut out, n.left())
-            opt(self_, mut out, n.right())
+        .MultiWriteNode => {
+            let n = node.as_multi_write_node()?
+            w.out.push_str("(masgn (mlhs")
+            w.targets(n.lefts(), n.rest(), n.rights())?
+            w.close()
+            w.child(n.value())
         }
-        .MatchLastLineNode => {
-            let n = rs.opt.unwrap(node.as_match_last_line_node())
-            open(mut out, "match_current_line (regexp")
-            let c = n.content_loc().as_slice()
-            let _ = str_parts(self_, c, c, .Regexp, mut out)
-            regopt(mut out, n.closing_loc().as_slice())
-            out.push(')')
+        _ => w.operator_write(rn.cops.util.operator_write.OperatorWrite.of(node)?)
+    }
+    w.close()
+    .Some(())
+}
+
+priv fn is_numbered_name(name: [u8]) -> bool { name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9' }
+
+/// The value of `__FILE__`.
+priv fn file_name(path: [u8]) -> Vec<u8> {
+    if !std.bytes.is_ascii(path) && (try std.bytes.to_str(path)) is .Ok(text) { return rn.rstring.path_bytes(text) }
+    path.to_vec()
+}
+
+priv fn Writer.binary(mut w: Writer, kind: str, left: prism.Node, right: prism.Node) {
+    w.open(kind)
+    w.child(left)
+    w.child(right)
+}
+
+priv fn Writer.assignment(mut w: Writer, start: str, name: prism.ConstantId, value: prism.Node) {
+    w.leaf(start, name.as_slice())
+    w.child(value)
+}
+
+/// `(casgn scope :B` of an `A::B` target.
+priv fn Writer.casgn(mut w: Writer, path: prism.ConstantPathNode) {
+    w.open("casgn")
+    w.scope(path.parent())
+    w.bytes(constant_name(path.name()))
+}
+
+/// `x += 1` is `(op_asgn (lvasgn :x) :+ (int 1))`, `a.b ||= 1`
+/// `(or_asgn (send (send nil :a) :b) (int 1))`.
+priv fn Writer.operator_write(mut w: Writer, assignment: rn.cops.util.operator_write.OperatorWrite) {
+    let kind = assignment.kind()
+    w.open(kind)
+    w.out.push(' ')
+    match assignment.target {
+        .Variable { kind, name } => {
+            w.out.push('(')
+            w.out.push_bytes(kind)
+            w.bytes(name)
         }
-        .DefNode => {
-            let n = rs.opt.unwrap(node.as_def_node())
-            // Parser's `args` for the parameters (none is `(args)`, with or
-            // without `()`); others compare generically.
-            let args: Vec<u8> = []
-            if n.parameters() is .Some(ps) {
-                if !params(self_, ps, mut args) {
-                    generic(self_, node, mut out)
-                    return
-                }
-            }
-            // `(def :f (args ...) body)`, `(defs recv :f (args ...) body)`;
-            // an endless body is the same body, a `rescue` one a `rescue`.
-            match n.receiver() {
-                .Some(r) => {
-                    open(mut out, "defs")
-                    child(self_, mut out, unparenthesized(r))
-                }
-                .None => open(mut out, "def")
-            }
-            bytes(mut out, n.name().as_slice())
-            out.push_str(" (args")
-            out.push_bytes(args.view_of())
-            out.push(')')
-            body_node(self_, mut out, n.body())
-        }
-        .DefinedNode => {
-            open(mut out, "defined?")
-            child(self_, mut out, rs.opt.unwrap(node.as_defined_node()).value())
-        }
-        _ => {
-            if !operator_assignment(self_, node, mut out) {
-                generic(self_, node, mut out)
-                return
-            }
+        .Constant(name) => w.leaf("(casgn nil", name)
+        .Path(path) => w.casgn(path)
+        .Attribute { safe, receiver, name } => w.send(safe, receiver, name)
+        .Index { safe, receiver, arguments, block } => {
+            w.send(safe, receiver, b"[]")
+            w.arguments(arguments)
+            if block is .Some(block) { w.child(block.as_node()) }
         }
     }
-    out.push(')')
+    w.close()
+    if kind == "op_asgn" { w.bytes(assignment.operator) }
+    w.child(assignment.value)
+}
+
+/// A `send` or `csend`, left open for arguments.
+priv fn Writer.send(mut w: Writer, safe: bool, receiver: Option<prism.Node>, name: [u8]) {
+    w.open(if safe { "csend" } else { "send" })
+    w.opt(receiver)
+    w.bytes(name)
+}
+
+priv fn Writer.call(mut w: Writer, move call: prism.CallNode) {
+    if w.eq.fold_signed_numeric && w.signed_chain(call) is .Some(_) { return }
+    if rn.shapes.literal_block(call) is .Some(block) {
+        w.with_block(.Call(call), block.parameters(), block.body(), call.as_node())
+    } else if w.is_match_with_lvasgn(call) {
+        w.open("match_with_lvasgn")
+        w.opt(call.receiver())
+        w.arguments(call.arguments())
+        w.block_pass(call.block())
+        w.close()
+    } else {
+        w.head(.Call(call))
+    }
+}
+
+/// `- 1.abs` with the sign folded into the literal its chain starts at (see
+/// [signed_numeric_operand]).
+priv fn Writer.signed_chain(mut w: Writer, call: prism.CallNode) -> Option<()> {
+    let (operand, literal) = signed_numeric_operand(call)?
+    let mark = w.mark()
+    w.sign = .Some(Sign { literal: literal.index(), negative: call.name().as_slice() == b"-@" })
+    w.node(operand)
+    if w.sign.is_some() {
+        // The chain fell back to source text, without writing the literal.
+        w.go_back(mark)
+        return .None
+    }
+    .Some(())
+}
+
+/// Whether the sign being folded, if it is for this literal, negates it.
+priv fn Writer.take_sign(mut w: Writer, literal: prism.Node) -> bool {
+    let .Some(sign) = w.sign else { return false }
+    if sign.literal != literal.index() { return false }
+    w.sign = .None
+    sign.negative
+}
+
+/// Parser's `static_regexp_node` receiver of an infix `=~`.
+priv fn Writer.is_match_with_lvasgn(w: Writer, call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() { return false }
+    match call.receiver() {
+        .Some(receiver) => rn.shapes.static_regexp(receiver, w.eq.legacy_static_regexp)
+        .None => false
+    }
+}
+
+/// A call, without its literal block.
+priv fn Writer.head(mut w: Writer, head: Head) {
+    match head {
+        .Call(call) => {
+            w.send(call.is_safe_navigation(), call.receiver(), call.name().as_slice())
+            w.arguments(call.arguments())
+            w.block_pass(call.block())
+        }
+        .Super(call) => {
+            w.open("super")
+            w.arguments(call.arguments())
+            w.block_pass(call.block())
+        }
+        .Zsuper => w.open("zsuper")
+        // RuboCop's builder: `->` is `(send nil :lambda)`.
+        .Lambda => w.leaf("(send nil", b"lambda")
+    }
+    w.close()
+}
+
+/// `node`, a call or lambda with a literal block. Parameters Parser does not
+/// have make it opaque.
+priv fn Writer.with_block(mut w: Writer, head: Head, params: Option<prism.Node>, body: Option<prism.Node>, node: prism.Node) {
+    let mark = w.mark()
+    if w.block(head, params, body).is_some() { return }
+    w.go_back(mark)
+    let text = node.location().as_slice()
+    if head is .Lambda {
+        w.leaf("(lambda?", text)
+    } else {
+        w.leaf("(block?", text)
+        w.hidden(node)
+    }
+    w.close()
+}
+
+/// Parser's `block`, `numblock` or `itblock`.
+priv fn Writer.block(mut w: Writer, head: Head, params: Option<prism.Node>, body: Option<prism.Node>) -> Option<()> {
+    match w.eq.block_kind(params) {
+        .Itblock => {
+            w.open("itblock ")
+            w.head(head)
+            w.bytes(b"it")
+        }
+        .Numblock => {
+            w.open("numblock ")
+            w.head(head)
+            w.number(highest_numbered(params).to_u64())
+        }
+        .Block => {
+            w.open("block ")
+            w.head(head)
+            w.block_args(params)?
+        }
+    }
+    w.body(body)
+    w.close()
+    .Some(())
+}
+
+/// The `(args ...)` of a `block`; empty for `it` and `_1` in a Ruby where
+/// they are method calls.
+priv fn Writer.block_args(mut w: Writer, params: Option<prism.Node>) -> Option<()> {
+    w.out.push_str(" (args")
+    if params is .Some(params) && params.kind() != .ItParametersNode && params.kind() != .NumberedParametersNode {
+        let block = params.as_block_parameters_node()?
+        if block.parameters() is .Some(params) { w.params(params)? }
+        w.each_param(block.locals())?
+    }
+    w.close()
+    .Some(())
+}
+
+/// Parameters in source order, which is also the order of their kinds.
+priv fn Writer.params(mut w: Writer, params: prism.ParametersNode) -> Option<()> {
+    w.each_param(params.requireds())?
+    w.each_param(params.optionals())?
+    // `|a,|` is `|a|` to Parser.
+    if params.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { w.param(rest)? }
+    w.each_param(params.posts())?
+    w.each_param(params.keywords())?
+    if params.keyword_rest() is .Some(rest) { w.param(rest)? }
+    if params.block() is .Some(block) { w.param(block)? }
+    .Some(())
+}
+
+priv fn Writer.each_param(mut w: Writer, list: prism.NodeList) -> Option<()> {
+    for i in 0..list.len() { w.param(list.at(i))? }
+    .Some(())
+}
+
+priv fn Writer.param(mut w: Writer, param: prism.Node) -> Option<()> {
+    match param.kind() {
+        .RequiredParameterNode => w.leaf(" (arg", param.as_required_parameter_node()?.name().as_slice())
+        .OptionalParameterNode => {
+            let n = param.as_optional_parameter_node()?
+            w.assignment(" (optarg", n.name(), n.value())
+        }
+        .RestParameterNode => w.maybe_named(" (restarg", param.as_rest_parameter_node()?.name())
+        .RequiredKeywordParameterNode => w.leaf(" (kwarg", param.as_required_keyword_parameter_node()?.name().as_slice())
+        .OptionalKeywordParameterNode => {
+            let n = param.as_optional_keyword_parameter_node()?
+            w.assignment(" (kwoptarg", n.name(), n.value())
+        }
+        .KeywordRestParameterNode => w.maybe_named(" (kwrestarg", param.as_keyword_rest_parameter_node()?.name())
+        .NoKeywordsParameterNode => w.out.push_str(" (kwnilarg")
+        .ForwardingParameterNode => w.out.push_str(" (forward_arg")
+        .BlockParameterNode => match param.as_block_parameter_node()?.name() {
+            .Some(name) => w.leaf(" (blockarg", name.as_slice())
+            .None => w.out.push_str(" (blockarg nil")
+        }
+        .BlockLocalVariableNode => w.leaf(" (shadowarg", param.as_block_local_variable_node()?.name().as_slice())
+        // `*a` inside `|(...)|`.
+        .SplatNode => match param.as_splat_node()?.expression() {
+            .Some(name) => w.leaf(" (restarg", name.as_required_parameter_node()?.name().as_slice())
+            .None => w.out.push_str(" (restarg")
+        }
+        .MultiTargetNode => {
+            let n = param.as_multi_target_node()?
+            w.out.push_str(" (mlhs")
+            w.each_param(n.lefts())?
+            // `|(a,)|` does not parse with Parser, so an implicit rest has no
+            // case here.
+            if n.rest() is .Some(rest) { w.param(rest)? }
+            w.each_param(n.rights())?
+        }
+        _ => return .None
+    }
+    w.close()
+    .Some(())
+}
+
+priv fn Writer.maybe_named(mut w: Writer, start: str, name: Option<prism.ConstantId>) {
+    match name {
+        .Some(name) => w.leaf(start, name.as_slice())
+        .None => w.out.push_str(start)
+    }
+}
+
+/// `(def :f (args ...) body)` or `(defs recv :f (args ...) body)`. An endless
+/// body is the same body, and no parameters are `(args)` with or without
+/// `()`.
+priv fn Writer.def(mut w: Writer, node: prism.DefNode) -> Option<()> {
+    match node.receiver() {
+        .Some(receiver) => {
+            w.open("defs")
+            w.child(unparenthesized(receiver))
+        }
+        .None => w.open("def")
+    }
+    w.bytes(node.name().as_slice())
+    w.out.push_str(" (args")
+    if node.parameters() is .Some(params) { w.params(params)? }
+    w.close()
+    w.body(node.body())
+    .Some(())
 }
 
 /// `def (a).b` is `(defs (send nil :a) ...)`.
-fn unparenthesized(r: prism.Node) -> prism.Node {
-    let .Some(p) = r.as_parentheses_node() else { return r }
-    let .Some(b) = p.body() else { return r }
-    let .Some(s) = b.as_statements_node() else { return b }
-    let list = s.body()
-    if list.len() == 1 { list.at(0) } else { r }
+priv fn unparenthesized(move receiver: prism.Node) -> prism.Node {
+    let .Some(parens) = receiver.as_parentheses_node() else { return receiver }
+    let .Some(body) = parens.body() else { return receiver }
+    let .Some(statements) = body.as_statements_node() else { return body }
+    if statements.body().len() == 1 { statements.body().at(0) } else { receiver }
 }
 
-/// The 1-based source line `node` starts on, as a length-prefixed token
-/// without its leading space.
-fn line_of(self_: ParserEq, node: prism.Node) -> u64 {
-    let end = node.location().start()
-    let n: u64 = 1
-    for i in 0..end {
-        if self_.src[i] == '\n' { n += 1 }
+/// `(kwbegin ...)`, or the `rescue` or `ensure` that a body (of a `def` or a
+/// block) with clauses is.
+priv fn Writer.begin(mut w: Writer, node: prism.BeginNode) -> Option<()> {
+    // `else` without `rescue` does not parse with Parser.
+    if node.else_clause().is_some() && node.rescue_clause().is_none() { return .None }
+    let has_clauses = node.rescue_clause().is_some() || node.ensure_clause().is_some()
+    if node.begin_keyword_loc().is_none() { return if has_clauses { w.clauses(node) } else { .None } }
+    w.open("kwbegin")
+    if has_clauses {
+        w.out.push(' ')
+        w.clauses(node)?
+    } else if node.statements() is .Some(statements) {
+        w.children(statements.body())
     }
-    n
+    w.close()
+    .Some(())
 }
 
-fn line_token(self_: ParserEq, node: prism.Node, mut out: Vec<u8>) {
-    let digits: Vec<u8> = []
-    push_number(mut digits, line_of(self_, node))
-    bytes(mut out, digits.view_of())
+/// `(ensure (rescue body (resbody exceptions target body)... else) body)`,
+/// without the layer the `begin` lacks.
+priv fn Writer.clauses(mut w: Writer, node: prism.BeginNode) -> Option<()> {
+    let .Some(ensure) = node.ensure_clause() else { return w.rescues(node) }
+    w.open("ensure")
+    if node.rescue_clause().is_some() {
+        w.out.push(' ')
+        w.rescues(node)?
+    } else {
+        w.statements(node.statements())
+    }
+    w.statements(ensure.statements())
+    w.close()
+    .Some(())
 }
 
-/// What a source-text fallback's text leaves out but its Parser node
-/// holds: the line of each `__LINE__` and each heredoc's body.
-fn hidden(self_: ParserEq, node: prism.Node, mut out: Vec<u8>) needs { std.sys.Env } {
+priv fn Writer.rescues(mut w: Writer, node: prism.BeginNode) -> Option<()> {
+    w.open("rescue")
+    w.statements(node.statements())
+    let clause = node.rescue_clause()
+    while clause is .Some(handler) {
+        w.out.push_str(" (resbody")
+        if handler.exceptions().is_empty() {
+            w.nil()
+        } else {
+            w.out.push_str(" (array")
+            w.children(handler.exceptions())
+            w.close()
+        }
+        match handler.reference() {
+            .Some(target) => w.target(target)?
+            .None => w.nil()
+        }
+        w.statements(handler.statements())
+        w.close()
+        clause = handler.subsequent()
+    }
+    w.else_body(node.else_clause())
+    w.close()
+    .Some(())
+}
+
+/// An assignment target (of a multiple assignment or `rescue => x`).
+priv fn Writer.target(mut w: Writer, target: prism.Node) -> Option<()> {
+    match target.kind() {
+        .LocalVariableTargetNode => w.leaf(" (lvasgn", target.as_local_variable_target_node()?.name().as_slice())
+        .InstanceVariableTargetNode => w.leaf(" (ivasgn", target.as_instance_variable_target_node()?.name().as_slice())
+        .ClassVariableTargetNode => w.leaf(" (cvasgn", target.as_class_variable_target_node()?.name().as_slice())
+        .GlobalVariableTargetNode => w.leaf(" (gvasgn", target.as_global_variable_target_node()?.name().as_slice())
+        .ConstantTargetNode => w.leaf(" (casgn nil", target.as_constant_target_node()?.name().as_slice())
+        .ConstantPathTargetNode => {
+            let n = target.as_constant_path_target_node()?
+            w.out.push_str(" (casgn")
+            w.scope(n.parent())
+            w.bytes(constant_name(n.name()))
+        }
+        .CallTargetNode => {
+            let n = target.as_call_target_node()?
+            w.out.push(' ')
+            w.send(n.is_safe_navigation(), .Some(n.receiver()), n.name().as_slice())
+        }
+        .IndexTargetNode => {
+            let n = target.as_index_target_node()?
+            w.out.push(' ')
+            w.send(false, .Some(n.receiver()), b"[]=")
+            w.arguments(n.arguments())
+            if n.block() is .Some(block) { w.child(block.as_node()) }
+        }
+        .MultiTargetNode => {
+            let n = target.as_multi_target_node()?
+            w.out.push_str(" (mlhs")
+            w.targets(n.lefts(), n.rest(), n.rights())?
+        }
+        .SplatNode => {
+            w.out.push_str(" (splat")
+            if target.as_splat_node()?.expression() is .Some(name) { w.target(name)? }
+        }
+        _ => return .None
+    }
+    w.close()
+    .Some(())
+}
+
+/// The children of an `mlhs`; an implicit rest (`a, = 1`) adds none.
+priv fn Writer.targets(mut w: Writer, lefts: prism.NodeList, rest: Option<prism.Node>, rights: prism.NodeList) -> Option<()> {
+    for i in 0..lefts.len() { w.target(lefts.at(i))? }
+    if rest is .Some(rest) && rest.kind() != .ImplicitRestNode { w.target(rest)? }
+    for i in 0..rights.len() { w.target(rights.at(i))? }
+    .Some(())
+}
+
+priv fn Writer.case_when(mut w: Writer, node: prism.CaseNode) {
+    w.open("case")
+    w.opt(node.predicate())
+    let conditions = node.conditions()
+    for i in 0..conditions.len() {
+        let .Some(clause) = conditions.at(i).as_when_node() else { continue }
+        w.out.push_str(" (when")
+        w.children(clause.conditions())
+        w.statements(clause.statements())
+        w.close()
+    }
+    w.else_body(node.else_clause())
+}
+
+/// `(case_match subject (in_pattern pattern guard body)... else)`.
+priv fn Writer.case_match(mut w: Writer, node: prism.CaseMatchNode) -> Option<()> {
+    w.open("case_match")
+    w.opt(node.predicate())
+    let conditions = node.conditions()
+    for i in 0..conditions.len() {
+        let clause = conditions.at(i).as_in_node()?
+        w.out.push_str(" (in_pattern")
+        // `in pat if c`: Prism has a modifier `if` or `unless` around the
+        // pattern.
+        let pattern = clause.pattern()
+        if pattern.as_if_node() is .Some(guard) {
+            w.guarded(guard.statements(), " (if_guard", guard.predicate())?
+        } else if pattern.as_unless_node() is .Some(guard) {
+            w.guarded(guard.statements(), " (unless_guard", guard.predicate())?
+        } else {
+            w.pattern(pattern)?
+            w.nil()
+        }
+        w.statements(clause.statements())
+        w.close()
+    }
+    if node.else_clause() is .Some(clause) && is_empty(clause.statements()) {
+        w.out.push_str(" (empty_else)")
+    } else {
+        w.else_body(node.else_clause())
+    }
+    .Some(())
+}
+
+priv fn is_empty(statements: Option<prism.StatementsNode>) -> bool {
+    match statements {
+        .Some(statements) => statements.body().is_empty()
+        .None => true
+    }
+}
+
+priv fn Writer.guarded(mut w: Writer, pattern: Option<prism.StatementsNode>, start: str, condition: prism.Node) -> Option<()> {
+    w.pattern(pattern?.body().first()?)?
+    w.out.push_str(start)
+    w.child(condition)
+    w.close()
+    .Some(())
+}
+
+/// A pattern, in a `const_pattern` if it has a constant.
+priv fn Writer.pattern(mut w: Writer, pattern: prism.Node) -> Option<()> {
+    let .Some(constant) = pattern_constant(pattern) else { return w.bare_pattern(pattern) }
+    w.out.push_str(" (const_pattern")
+    w.child(constant)
+    w.bare_pattern(pattern)?
+    w.close()
+    .Some(())
+}
+
+priv fn pattern_constant(pattern: prism.Node) -> Option<prism.Node> {
+    match pattern.kind() {
+        .ArrayPatternNode => pattern.as_array_pattern_node()?.constant()
+        .FindPatternNode => pattern.as_find_pattern_node()?.constant()
+        .HashPatternNode => pattern.as_hash_pattern_node()?.constant()
+        _ => .None
+    }
+}
+
+priv fn Writer.bare_pattern(mut w: Writer, pattern: prism.Node) -> Option<()> {
+    match pattern.kind() {
+        .LocalVariableTargetNode => w.leaf(" (match_var", pattern.as_local_variable_target_node()?.name().as_slice())
+        .PinnedVariableNode => {
+            w.out.push_str(" (pin")
+            w.child(pattern.as_pinned_variable_node()?.variable())
+        }
+        .PinnedExpressionNode => {
+            w.out.push_str(" (pin (begin")
+            w.child(pattern.as_pinned_expression_node()?.expression())
+            w.close()
+        }
+        .AlternationPatternNode => {
+            let n = pattern.as_alternation_pattern_node()?
+            w.out.push_str(" (match_alt")
+            w.pattern(n.left())?
+            w.pattern(n.right())?
+        }
+        .CapturePatternNode => {
+            let n = pattern.as_capture_pattern_node()?
+            w.out.push_str(" (match_as")
+            w.pattern(n.value())?
+            w.pattern(n.target().as_node())?
+        }
+        .SplatNode => w.match_rest(pattern.as_splat_node()?.expression())?
+        .ArrayPatternNode => {
+            let n = pattern.as_array_pattern_node()?
+            // `[a,]`.
+            let has_tail = n.rest() is .Some(rest) && rest.kind() == .ImplicitRestNode
+            w.out.push_str(if has_tail { " (array_pattern_with_tail" } else { " (array_pattern" })
+            w.patterns(n.requireds())?
+            if !has_tail && n.rest() is .Some(rest) { w.pattern(rest)? }
+            w.patterns(n.posts())?
+        }
+        .FindPatternNode => {
+            let n = pattern.as_find_pattern_node()?
+            w.out.push_str(" (find_pattern")
+            w.pattern(n.left().as_node())?
+            w.patterns(n.requireds())?
+            w.pattern(n.right().as_node())?
+        }
+        .HashPatternNode => {
+            let n = pattern.as_hash_pattern_node()?
+            w.out.push_str(" (hash_pattern")
+            w.patterns(n.elements())?
+            if n.rest() is .Some(rest) { w.pattern(rest)? }
+        }
+        .AssocNode => {
+            let n = pattern.as_assoc_node()?
+            // `{a:}` is `(match_var :a)`.
+            if n.value().as_implicit_node() is .Some(shorthand) { return w.pattern(shorthand.value()) }
+            w.out.push_str(" (pair")
+            w.child(n.key())
+            w.pattern(n.value())?
+        }
+        .AssocSplatNode => w.match_rest(pattern.as_assoc_splat_node()?.value())?
+        .NoKeywordsParameterNode => w.out.push_str(" (match_nil_pattern")
+        _ => {
+            w.child(pattern)
+            return .Some(())
+        }
+    }
+    w.close()
+    .Some(())
+}
+
+priv fn Writer.patterns(mut w: Writer, list: prism.NodeList) -> Option<()> {
+    for i in 0..list.len() { w.pattern(list.at(i))? }
+    .Some(())
+}
+
+priv fn Writer.match_rest(mut w: Writer, name: Option<prism.Node>) -> Option<()> {
+    w.out.push_str(" (match_rest")
+    if name is .Some(name) { w.pattern(name)? }
+    .Some(())
+}
+
+/// Any other node: its Prism kind, then its source with each child written as
+/// a node and the text between children kept without layout ([Writer.gap]).
+/// Children that overlap or run out of order leave the source text. This can
+/// miss an equality Parser sees (when Prism kinds or keywords differ) but
+/// never reports a false one.
+priv fn Writer.generic(mut w: Writer, node: prism.Node) {
+    w.open("kind")
+    w.out.push_u64(node.kind().index())
+    let mark = w.mark()
+    if w.pieces(node) is .None {
+        w.go_back(mark)
+        w.leaf(" ?", node.location().as_slice())
+        w.hidden(node)
+    }
+    w.close()
+}
+
+priv fn Writer.pieces(mut w: Writer, node: prism.Node) -> Option<()> {
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(node.t)
+    let children = visited_children(nodes, node.index())
+    children.sort_by({ a, b => nodes.node(a).location().start().cmp(nodes.node(b).location().start()) })
+    let is_loop = node.kind() == .WhileNode || node.kind() == .UntilNode || node.kind() == .ForNode
+    let source = node.t.source()
+    let cursor = node.location().start()
+    let end = node.location().end()
+    for id in children {
+        let child = nodes.node(id)
+        let location = child.location()
+        if location.start() < cursor || location.end() > end { return .None }
+        w.gap(source[cursor..location.start()], is_loop)
+        w.child(child)
+        cursor = location.end()
+    }
+    w.gap(source[cursor..end], is_loop)
+    .Some(())
+}
+
+/// The nearest descendants of `id` that Prism's visitor reaches through a
+/// generic field.
+priv fn visited_children(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let at = id + 1
+    let end = nodes.end(id)
+    while at < end {
+        if nodes.entered(at) {
+            found.push(at)
+            at = nodes.end(at)
+        } else {
+            at += 1
+        }
+    }
+    move found
+}
+
+/// The words of the text between two children, run together. It is code outside
+/// any literal (a heredoc body here is its child's too), so a `#` starts a
+/// comment (or a child's `#{`, the same in both), which Parser drops. `then`,
+/// and `do` after a loop condition, are optional.
+priv fn Writer.gap(mut w: Writer, text: [u8], is_loop: bool) {
+    let words: Vec<u8> = []
+    let word: u64 = 0
+    let in_comment = false
+    for i in 0..text.len() + 1 {
+        if i == text.len() || (!in_comment && is_separator(text[i])) {
+            if words[word..] == b"then" || (is_loop && words[word..] == b"do") { words.truncate(word) }
+            word = words.len()
+        } else if text[i] == '\n' {
+            in_comment = false
+        } else if text[i] == '#' {
+            in_comment = true
+        } else if !in_comment {
+            words.push(text[i])
+        }
+    }
+    if !words.is_empty() { w.bytes(words) }
+}
+
+priv fn is_separator(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == ';' || c == '\\' || c == 0x0b || c == 0x0c }
+
+/// What source text standing for a node leaves out but its Parser node holds:
+/// the line of each `__LINE__` and each heredoc's body.
+priv fn Writer.hidden(mut w: Writer, node: prism.Node) {
     let nodes = rn.cops.nodes.NodeIndex.of_tree(node.t)
     let at = node.index()
     let end = nodes.end(at)
     while at < end {
         let n = nodes.node(at)
-        let next = at + 1
-        match n.kind() {
-            .SourceLineNode => {
-                out.push_str(" (line")
-                line_token(self_, n, mut out)
-                out.push(')')
-            }
-            .StringNode => {
-                if is_heredoc(opening_of(rs.opt.unwrap(n.as_string_node()).opening_loc())) { child(self_, mut out, n) }
-            }
-            .InterpolatedStringNode => {
-                if is_heredoc(opening_of(rs.opt.unwrap(n.as_interpolated_string_node()).opening_loc())) {
-                    child(self_, mut out, n)
-                    next = nodes.end(at)
-                }
-            }
-            .XStringNode => {
-                if is_heredoc(.Some(rs.opt.unwrap(n.as_x_string_node()).opening_loc().as_slice())) { child(self_, mut out, n) }
-            }
-            .InterpolatedXStringNode => {
-                if is_heredoc(.Some(rs.opt.unwrap(n.as_interpolated_x_string_node()).opening_loc().as_slice())) {
-                    child(self_, mut out, n)
-                    next = nodes.end(at)
-                }
-            }
-            _ => {}
+        if is_heredoc(n) {
+            w.child(n)
+            at = nodes.end(at)
+            continue
         }
-        at = next
-    }
-}
-
-/// The nearest descendants of `id` that Prism's visitor reaches through a
-/// generic field.
-fn kids(nodes: rn.cops.nodes.NodeIndex, id: u32, mut found: Vec<u32>) {
-    let at = id + 1
-    let end = nodes.end(id)
-    while at < end {
-        if nodes.entered(at) { found.push(at) } else { kids(nodes, at, mut found) }
-        at = nodes.end(at)
-    }
-}
-
-/// `then` (and `do` after a loop condition) is optional syntax, and Parser
-/// drops comments. Text between children is code outside any literal (a
-/// heredoc body here is its child's too), so a `#` starts a comment (or a
-/// child's `#{`, the same in both).
-fn gap(text: [u8], drop_do: bool, mut body: Vec<u8>) {
-    let code: Vec<u8> = []
-    let comment = false
-    for b in text {
-        if b == '\n' {
-            comment = false
-        } else if b == '#' {
-            comment = true
-        } else if !comment {
-            code.push(b)
+        if n.kind() == .SourceLineNode {
+            w.out.push_str(" (line")
+            w.number(n.location().start_line())
+            w.close()
         }
-    }
-    let s = code.view_of()
-    let kept: Vec<u8> = []
-    let from: u64 = 0
-    for i in 0..s.len() + 1 {
-        let split = i == s.len() || s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == ';' || s[i] == '\\' || s[i] == 0x0b || s[i] == 0x0c
-        if !split { continue }
-        let word = s[from..i]
-        if word != b"then" && !(drop_do && word == b"do") { kept.push_bytes(word) }
-        from = i + 1
-    }
-    if kept.len() > 0 { bytes(mut body, kept.view_of()) }
-}
-
-/// Any other node kind: its Prism kind, then its source with each direct
-/// child replaced by the child's serialization and the text between
-/// children kept without whitespace, `;` and line continuations (so
-/// layout-only differences compare equal; text holding a comment is kept
-/// as is). A bare regexp condition, or children that overlap or run out
-/// of order, fall back to the node's raw source text. This can miss an
-/// equality Parser sees (when Prism kinds or keywords differ) but never
-/// reports a false one.
-fn generic(self_: ParserEq, node: prism.Node, mut out: Vec<u8>) needs { std.sys.Env } {
-    let loc = node.location()
-    let start = loc.start()
-    let end = loc.end()
-    let nodes = rn.cops.nodes.NodeIndex.of_tree(node.t)
-    let found: Vec<u32> = []
-    kids(nodes, node.index(), mut found)
-    found.sort_by({ a, b => nodes.node(a).location().start().cmp(nodes.node(b).location().start()) })
-    let k = node.kind()
-    let drop_do = k == .WhileNode || k == .UntilNode || k == .ForNode
-    let body: Vec<u8> = []
-    let cursor = start
-    // `if /a b/` (a `MatchLastLineNode`) keeps its raw text: its
-    // whitespace is regexp content.
-    let ok = k != .MatchLastLineNode
-    for id in found {
-        let c = nodes.node(id)
-        let cs = c.location().start()
-        let ce = c.location().end()
-        if cs < cursor || ce > end {
-            ok = false
-            break
-        }
-        gap(self_.src[cursor..cs], drop_do, mut body)
-        body.push(' ')
-        sx(self_, c, mut body)
-        cursor = ce
-    }
-    open(mut out, "kind")
-    push_number(mut out, k.index())
-    if ok {
-        gap(self_.src[cursor..end], drop_do, mut body)
-        out.push_bytes(body.view_of())
-    } else {
-        out.push_str(" ?")
-        bytes(mut out, loc.as_slice())
-        hidden(self_, node, mut out)
-    }
-    out.push(')')
-}
-
-/// Parser's `block`/`numblock`/`itblock` for a literal block or lambda,
-/// opened by the serialized `head` (its call). False, writing nothing,
-/// for parameter kinds not reproduced.
-fn block(self_: ParserEq, head: [u8], parameters: Option<prism.Node>, body: Option<prism.Node>, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    let .Some(found) = try_block_params(self_, parameters) else { return false }
-    match found {
-        // `(itblock call :it body)`.
-        .It => {
-            open(mut out, "itblock ")
-            out.push_bytes(head)
-            bytes(mut out, b"it")
-        }
-        .Num(max) => {
-            open(mut out, "numblock ")
-            out.push_bytes(head)
-            let digits: Vec<u8> = []
-            push_number(mut digits, max.to_u64())
-            bytes(mut out, digits.view_of())
-        }
-        .Args(a) => {
-            open(mut out, "block ")
-            out.push_bytes(head)
-            out.push_bytes(a.view_of())
-        }
-    }
-    body_node(self_, mut out, body)
-    out.push(')')
-    true
-}
-
-/// Parser's type and `arguments` of a block (or lambda) with these
-/// Prism parameters. A shape not reproduced gives `Args` of its source
-/// text.
-pub fn ParserEq.block_params(self_: ParserEq, params: Option<prism.Node>) -> BlockParams needs { std.sys.Env } {
-    if try_block_params(self_, params) is .Some(found) { return move found }
-    let out: Vec<u8> = []
-    open(mut out, "args?")
-    let text: [u8] = match params {
-        .Some(p) => p.location().as_slice()
-        .None => b""
-    }
-    bytes(mut out, text)
-    out.push(')')
-    .Args(move out)
-}
-
-/// ` (args)`: an `it` block below 3.4 and a `_1` block below 2.7 are
-/// `block`s with empty `(args)`.
-fn empty_args() -> BlockParams {
-    let out: Vec<u8> = []
-    out.push_str(" (args)")
-    .Args(move out)
-}
-
-fn try_block_params(self_: ParserEq, params: Option<prism.Node>) -> Option<BlockParams> needs { std.sys.Env } {
-    if params is .Some(p) {
-        if p.kind() == .ItParametersNode {
-            if self_.it_blocks { return .Some(.It) }
-            return .Some(empty_args())
-        }
-        if p.as_numbered_parameters_node() is .Some(num) {
-            if self_.numblock { return .Some(.Num(num.maximum())) }
-            return .Some(empty_args())
-        }
-    }
-    let out: Vec<u8> = []
-    if !block_args(self_, params, mut out) { return .None }
-    .Some(.Args(move out))
-}
-
-/// A Parser body (`nil`, one statement, or a `begin` of several) of a
-/// block, branch or clause.
-pub fn ParserEq.body_sexp(self_: ParserEq, body: Option<prism.Node>) -> Vec<u8> needs { std.sys.Env } {
-    let out: Vec<u8> = []
-    body_node(self_, mut out, body)
-    out[1..].to_vec()
-}
-
-/// [`ParserEq.equal`] of a node and a Parser body ([`ParserEq.body_sexp`]).
-pub fn ParserEq.equals_body(self_: ParserEq, node: prism.Node, body: prism.Node) -> bool needs { std.sys.Env } {
-    let a = self_.sexp(node)
-    let b = self_.body_sexp(.Some(body))
-    a.view_of() == b.view_of() || complex_eq_sexps(a.view_of(), b.view_of())
-}
-
-/// A Parser assignment target (`for` variable, multiple assignment,
-/// `rescue => x`): `(lvasgn :a)`, `(mlhs ...)`, ...; Prism kind and text
-/// (`generic`) for a shape not reproduced.
-pub fn ParserEq.target_sexp(self_: ParserEq, n: prism.Node) -> Vec<u8> needs { std.sys.Env } {
-    let out: Vec<u8> = []
-    if !target(self_, n, mut out) {
-        out.clear()
-        generic(self_, n, mut out)
-    }
-    move out
-}
-
-/// ` (args ...)` for a block's or lambda's parameters; false for a shape
-/// not reproduced.
-fn block_args(self_: ParserEq, parameters: Option<prism.Node>, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    out.push_str(" (args")
-    if parameters is .Some(p) {
-        let .Some(bp) = p.as_block_parameters_node() else { return false }
-        if bp.parameters() is .Some(ps) {
-            if !params(self_, ps, mut out) { return false }
-        }
-        let locals = bp.locals()
-        for i in 0..locals.len() {
-            if !param(self_, locals.at(i), mut out) { return false }
-        }
-    }
-    out.push(')')
-    true
-}
-
-/// A method's or block's parameters as Parser `args` children, in source
-/// order (Ruby fixes the order of the kinds); false for a shape not
-/// reproduced.
-fn params(self_: ParserEq, ps: prism.ParametersNode, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    param_list(self_, ps.requireds(), mut out)
-        && param_list(self_, ps.optionals(), mut out)
-        && param_opt(self_, ps.rest(), mut out)
-        && param_list(self_, ps.posts(), mut out)
-        && param_list(self_, ps.keywords(), mut out)
-        && param_opt(self_, ps.keyword_rest(), mut out)
-        && param_opt(self_, ps.block(), mut out)
-}
-
-fn param_opt(self_: ParserEq, p: Option<prism.Node>, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    match p {
-        // `|a,|` is `|a|` to Parser.
-        .Some(n) => n.kind() == .ImplicitRestNode || param(self_, n, mut out)
-        .None => true
-    }
-}
-
-fn param_list(self_: ParserEq, list: prism.NodeList, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    for i in 0..list.len() {
-        if !param_opt(self_, .Some(list.at(i)), mut out) { return false }
-    }
-    true
-}
-
-fn named(mut out: Vec<u8>, tag: str, name: Option<prism.ConstantId>) {
-    out.push(' ')
-    open(mut out, tag)
-    if name is .Some(n) { bytes(mut out, n.as_slice()) }
-}
-
-/// One Parser argument node; false for a shape not reproduced.
-fn param(self_: ParserEq, n: prism.Node, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    match n.kind() {
-        .RequiredParameterNode => named(mut out, "arg", .Some(rs.opt.unwrap(n.as_required_parameter_node()).name()))
-        .OptionalParameterNode => {
-            let p = rs.opt.unwrap(n.as_optional_parameter_node())
-            named(mut out, "optarg", .Some(p.name()))
-            child(self_, mut out, p.value())
-        }
-        .RestParameterNode => named(mut out, "restarg", rs.opt.unwrap(n.as_rest_parameter_node()).name())
-        .RequiredKeywordParameterNode => named(mut out, "kwarg", .Some(rs.opt.unwrap(n.as_required_keyword_parameter_node()).name()))
-        .OptionalKeywordParameterNode => {
-            let p = rs.opt.unwrap(n.as_optional_keyword_parameter_node())
-            named(mut out, "kwoptarg", .Some(p.name()))
-            child(self_, mut out, p.value())
-        }
-        .KeywordRestParameterNode => named(mut out, "kwrestarg", rs.opt.unwrap(n.as_keyword_rest_parameter_node()).name())
-        .NoKeywordsParameterNode => named(mut out, "kwnilarg", .None)
-        .ForwardingParameterNode => named(mut out, "forward_arg", .None)
-        .BlockParameterNode => {
-            // `&` is `(blockarg nil)`.
-            named(mut out, "blockarg", .None)
-            match rs.opt.unwrap(n.as_block_parameter_node()).name() {
-                .Some(name) => bytes(mut out, name.as_slice())
-                .None => out.push_str(" nil")
-            }
-        }
-        .BlockLocalVariableNode => named(mut out, "shadowarg", .Some(rs.opt.unwrap(n.as_block_local_variable_node()).name()))
-        .SplatNode => {
-            // `*a` inside `|(...)|`.
-            let name: Option<prism.ConstantId> = match rs.opt.unwrap(n.as_splat_node()).expression() {
-                .None => .None
-                .Some(e) => {
-                    let .Some(r) = e.as_required_parameter_node() else { return false }
-                    .Some(r.name())
-                }
-            }
-            named(mut out, "restarg", name)
-        }
-        .MultiTargetNode => {
-            let m = rs.opt.unwrap(n.as_multi_target_node())
-            named(mut out, "mlhs", .None)
-            // `|(a,)|` does not parse with Parser.
-            let lefts = m.lefts()
-            for i in 0..lefts.len() {
-                if !inner_param(self_, lefts.at(i), mut out) { return false }
-            }
-            if m.rest() is .Some(r) {
-                if !inner_param(self_, r, mut out) { return false }
-            }
-            let rights = m.rights()
-            for i in 0..rights.len() {
-                if !inner_param(self_, rights.at(i), mut out) { return false }
-            }
-        }
-        _ => return false
-    }
-    out.push(')')
-    true
-}
-
-fn inner_param(self_: ParserEq, p: prism.Node, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    p.kind() != .ImplicitRestNode && param(self_, p, mut out)
-}
-
-/// A Parser body (` ` and a node, or ` nil`): no statements are nil,
-/// one is that statement, several a `begin`.
-fn body_node(self_: ParserEq, mut out: Vec<u8>, body: Option<prism.Node>) needs { std.sys.Env } {
-    let .Some(b) = body else {
-        out.push_str(" nil")
-        return
-    }
-    let .Some(s) = b.as_statements_node() else {
-        child(self_, mut out, b)
-        return
-    }
-    statement_list(self_, mut out, s.body())
-}
-
-fn statement_list(self_: ParserEq, mut out: Vec<u8>, list: prism.NodeList) needs { std.sys.Env } {
-    if list.len() == 0 {
-        out.push_str(" nil")
-    } else if list.len() == 1 {
-        child(self_, mut out, list.at(0))
-    } else {
-        out.push_str(" (begin")
-        children(self_, mut out, list)
-        out.push(')')
-    }
-}
-
-/// The `rescue`/`ensure` node of a `begin` (or body) that has one:
-/// `(ensure (rescue body resbody... else) ensure_body)`, without the
-/// layers it lacks.
-fn rescue_ensure(self_: ParserEq, n: prism.BeginNode, mut out: Vec<u8>) needs { std.sys.Env } {
-    let inner: Vec<u8> = []
-    body_node(self_, mut inner, statements_node(n.statements()))
-    if n.rescue_clause() is .Some(first) {
-        let buf: Vec<u8> = []
-        buf.push_str(" (rescue")
-        buf.push_bytes(inner.view_of())
-        let clause: Option<prism.RescueNode> = .Some(first)
-        while clause is .Some(r) {
-            buf.push_str(" (resbody")
-            let exceptions = r.exceptions()
-            if exceptions.is_empty() {
-                buf.push_str(" nil")
-            } else {
-                buf.push_str(" (array")
-                children(self_, mut buf, exceptions)
-                buf.push(')')
-            }
-            match r.reference() {
-                .Some(t) => {
-                    buf.push(' ')
-                    if !target(self_, t, mut buf) {
-                        generic(self_, n.as_node(), mut out)
-                        return
-                    }
-                }
-                .None => buf.push_str(" nil")
-            }
-            body_node(self_, mut buf, statements_node(r.statements()))
-            buf.push(')')
-            clause = r.subsequent()
-        }
-        body_node(self_, mut buf, else_statements(n.else_clause()))
-        buf.push(')')
-        inner = move buf
-    }
-    match n.ensure_clause() {
-        .Some(e) => {
-            open(mut out, "ensure")
-            out.push_bytes(inner.view_of())
-            body_node(self_, mut out, statements_node(e.statements()))
-            out.push(')')
-        }
-        .None => out.push_bytes(inner.view_of()[1..])
-    }
-}
-
-fn named_target(mut out: Vec<u8>, tag: str, name: [u8]) {
-    leaf(mut out, tag, name)
-    out.push(')')
-}
-
-/// An assignment target (of a multiple assignment or `rescue => x`):
-/// `(lvasgn :a)`, `(casgn nil :A)`, `(send recv :b=)`, `(mlhs ...)`,
-/// `(splat ...)`. False for a shape not reproduced.
-fn target(self_: ParserEq, n: prism.Node, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    match n.kind() {
-        .LocalVariableTargetNode => named_target(mut out, "lvasgn", rs.opt.unwrap(n.as_local_variable_target_node()).name().as_slice())
-        .InstanceVariableTargetNode => named_target(mut out, "ivasgn", rs.opt.unwrap(n.as_instance_variable_target_node()).name().as_slice())
-        .ClassVariableTargetNode => named_target(mut out, "cvasgn", rs.opt.unwrap(n.as_class_variable_target_node()).name().as_slice())
-        .GlobalVariableTargetNode => named_target(mut out, "gvasgn", rs.opt.unwrap(n.as_global_variable_target_node()).name().as_slice())
-        .ConstantTargetNode => named_target(mut out, "casgn nil", rs.opt.unwrap(n.as_constant_target_node()).name().as_slice())
-        .ConstantPathTargetNode => {
-            let t = rs.opt.unwrap(n.as_constant_path_target_node())
-            open(mut out, "casgn")
-            scope_(self_, t.parent(), mut out)
-            bytes(mut out, constant_name(t.name()))
-            out.push(')')
-        }
-        .CallTargetNode => {
-            let t = rs.opt.unwrap(n.as_call_target_node())
-            open(mut out, if t.is_safe_navigation() { "csend" } else { "send" })
-            child(self_, mut out, t.receiver())
-            bytes(mut out, t.name().as_slice())
-            out.push(')')
-        }
-        .IndexTargetNode => {
-            let t = rs.opt.unwrap(n.as_index_target_node())
-            open(mut out, "send")
-            child(self_, mut out, t.receiver())
-            bytes(mut out, b"[]=")
-            let block_node: Option<prism.Node> = match t.block() {
-                .Some(b) => .Some(b.as_node())
-                .None => .None
-            }
-            for a in parser_args(t.arguments(), block_node) { child(self_, mut out, a) }
-            out.push(')')
-        }
-        .MultiTargetNode => {
-            let m = rs.opt.unwrap(n.as_multi_target_node())
-            open(mut out, "mlhs")
-            if !targets(self_, m.lefts(), m.rest(), m.rights(), mut out) { return false }
-            out.push(')')
-        }
-        .SplatNode => {
-            open(mut out, "splat")
-            if rs.opt.unwrap(n.as_splat_node()).expression() is .Some(e) {
-                out.push(' ')
-                if !target(self_, e, mut out) { return false }
-            }
-            out.push(')')
-        }
-        _ => return false
-    }
-    true
-}
-
-/// The children of an `mlhs` (each after a space); an implicit rest
-/// (`a, = 1`) adds none.
-fn targets(self_: ParserEq, lefts: prism.NodeList, rest: Option<prism.Node>, rights: prism.NodeList, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    for i in 0..lefts.len() {
-        if !spaced_target(self_, lefts.at(i), mut out) { return false }
-    }
-    if rest is .Some(r) {
-        if !spaced_target(self_, r, mut out) { return false }
-    }
-    for i in 0..rights.len() {
-        if !spaced_target(self_, rights.at(i), mut out) { return false }
-    }
-    true
-}
-
-fn spaced_target(self_: ParserEq, t: prism.Node, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    if t.kind() == .ImplicitRestNode { return true }
-    out.push(' ')
-    target(self_, t, mut out)
-}
-
-/// A constant's scope: ` (cbase)` for `::A`, else the scope node.
-fn scope_(self_: ParserEq, parent: Option<prism.Node>, mut out: Vec<u8>) needs { std.sys.Env } {
-    match parent {
-        .Some(p) => child(self_, mut out, p)
-        .None => out.push_str(" (cbase)")
-    }
-}
-
-/// `(casgn scope :B` (left open for a value) of a `A::B` target.
-fn casgn(self_: ParserEq, path: prism.ConstantPathNode, mut out: Vec<u8>) needs { std.sys.Env } {
-    open(mut out, "casgn")
-    scope_(self_, path.parent(), mut out)
-    bytes(mut out, constant_name(path.name()))
-}
-
-/// `(op target` of an operator assignment.
-fn begin_op(mut out: Vec<u8>, tag: str) {
-    open(mut out, tag)
-    out.push(' ')
-}
-
-/// The operator (`op_asgn` only) and the value.
-fn finish_op(self_: ParserEq, mut out: Vec<u8>, op: Option<prism.ConstantId>, value: prism.Node) needs { std.sys.Env } {
-    if op is .Some(o) { bytes(mut out, o.as_slice()) }
-    child(self_, mut out, value)
-}
-
-/// `x += 1` is `(op_asgn (lvasgn :x) :+ (int 1))`, `x ||= 1`
-/// `(or_asgn (lvasgn :x) (int 1))`.
-fn variable_op(self_: ParserEq, mut out: Vec<u8>, tag: str, var: str, name: prism.ConstantId, op: Option<prism.ConstantId>, value: prism.Node) needs { std.sys.Env } {
-    begin_op(mut out, tag)
-    leaf(mut out, var, name.as_slice())
-    out.push(')')
-    finish_op(self_, mut out, op, value)
-}
-
-fn constant_op(self_: ParserEq, mut out: Vec<u8>, tag: str, name: prism.ConstantId, op: Option<prism.ConstantId>, value: prism.Node) needs { std.sys.Env } {
-    begin_op(mut out, tag)
-    named_target(mut out, "casgn nil", name.as_slice())
-    finish_op(self_, mut out, op, value)
-}
-
-fn path_op(self_: ParserEq, mut out: Vec<u8>, tag: str, target: prism.ConstantPathNode, op: Option<prism.ConstantId>, value: prism.Node) needs { std.sys.Env } {
-    begin_op(mut out, tag)
-    casgn(self_, target, mut out)
-    out.push(')')
-    finish_op(self_, mut out, op, value)
-}
-
-fn attribute_target(self_: ParserEq, mut out: Vec<u8>, safe: bool, receiver: Option<prism.Node>, name: prism.ConstantId) needs { std.sys.Env } {
-    open(mut out, if safe { "csend" } else { "send" })
-    opt(self_, mut out, receiver)
-    bytes(mut out, name.as_slice())
-    out.push(')')
-}
-
-fn index_target(self_: ParserEq, mut out: Vec<u8>, safe: bool, receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>) needs { std.sys.Env } {
-    open(mut out, if safe { "csend" } else { "send" })
-    opt(self_, mut out, receiver)
-    bytes(mut out, b"[]")
-    let block_node: Option<prism.Node> = match block {
-        .Some(b) => .Some(b.as_node())
-        .None => .None
-    }
-    for a in parser_args(arguments, block_node) { child(self_, mut out, a) }
-    out.push(')')
-}
-
-/// An operator assignment (`A += 1` is `(op_asgn (casgn nil :A) :+ (int 1))`,
-/// `a.b ||= 1` `(or_asgn (send (send nil :a) :b) (int 1))`), left open.
-/// False, writing nothing, for any other node.
-fn operator_assignment(self_: ParserEq, node: prism.Node, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    match node.kind() {
-        .LocalVariableOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_local_variable_operator_write_node())
-            variable_op(self_, mut out, "op_asgn", "lvasgn", n.name(), .Some(n.binary_operator()), n.value())
-        }
-        .LocalVariableOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_local_variable_or_write_node())
-            variable_op(self_, mut out, "or_asgn", "lvasgn", n.name(), .None, n.value())
-        }
-        .LocalVariableAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_local_variable_and_write_node())
-            variable_op(self_, mut out, "and_asgn", "lvasgn", n.name(), .None, n.value())
-        }
-        .InstanceVariableOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_instance_variable_operator_write_node())
-            variable_op(self_, mut out, "op_asgn", "ivasgn", n.name(), .Some(n.binary_operator()), n.value())
-        }
-        .InstanceVariableOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_instance_variable_or_write_node())
-            variable_op(self_, mut out, "or_asgn", "ivasgn", n.name(), .None, n.value())
-        }
-        .InstanceVariableAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_instance_variable_and_write_node())
-            variable_op(self_, mut out, "and_asgn", "ivasgn", n.name(), .None, n.value())
-        }
-        .ClassVariableOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_class_variable_operator_write_node())
-            variable_op(self_, mut out, "op_asgn", "cvasgn", n.name(), .Some(n.binary_operator()), n.value())
-        }
-        .ClassVariableOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_class_variable_or_write_node())
-            variable_op(self_, mut out, "or_asgn", "cvasgn", n.name(), .None, n.value())
-        }
-        .ClassVariableAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_class_variable_and_write_node())
-            variable_op(self_, mut out, "and_asgn", "cvasgn", n.name(), .None, n.value())
-        }
-        .GlobalVariableOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_global_variable_operator_write_node())
-            variable_op(self_, mut out, "op_asgn", "gvasgn", n.name(), .Some(n.binary_operator()), n.value())
-        }
-        .GlobalVariableOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_global_variable_or_write_node())
-            variable_op(self_, mut out, "or_asgn", "gvasgn", n.name(), .None, n.value())
-        }
-        .GlobalVariableAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_global_variable_and_write_node())
-            variable_op(self_, mut out, "and_asgn", "gvasgn", n.name(), .None, n.value())
-        }
-        .ConstantOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_operator_write_node())
-            constant_op(self_, mut out, "op_asgn", n.name(), .Some(n.binary_operator()), n.value())
-        }
-        .ConstantOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_or_write_node())
-            constant_op(self_, mut out, "or_asgn", n.name(), .None, n.value())
-        }
-        .ConstantAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_and_write_node())
-            constant_op(self_, mut out, "and_asgn", n.name(), .None, n.value())
-        }
-        .ConstantPathOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_path_operator_write_node())
-            path_op(self_, mut out, "op_asgn", n.target(), .Some(n.binary_operator()), n.value())
-        }
-        .ConstantPathOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_path_or_write_node())
-            path_op(self_, mut out, "or_asgn", n.target(), .None, n.value())
-        }
-        .ConstantPathAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_constant_path_and_write_node())
-            path_op(self_, mut out, "and_asgn", n.target(), .None, n.value())
-        }
-        .CallOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_call_operator_write_node())
-            begin_op(mut out, "op_asgn")
-            attribute_target(self_, mut out, n.is_safe_navigation(), n.receiver(), n.read_name())
-            finish_op(self_, mut out, .Some(n.binary_operator()), n.value())
-        }
-        .CallOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_call_or_write_node())
-            begin_op(mut out, "or_asgn")
-            attribute_target(self_, mut out, n.is_safe_navigation(), n.receiver(), n.read_name())
-            finish_op(self_, mut out, .None, n.value())
-        }
-        .CallAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_call_and_write_node())
-            begin_op(mut out, "and_asgn")
-            attribute_target(self_, mut out, n.is_safe_navigation(), n.receiver(), n.read_name())
-            finish_op(self_, mut out, .None, n.value())
-        }
-        .IndexOperatorWriteNode => {
-            let n = rs.opt.unwrap(node.as_index_operator_write_node())
-            begin_op(mut out, "op_asgn")
-            index_target(self_, mut out, n.is_safe_navigation(), n.receiver(), n.arguments(), n.block())
-            finish_op(self_, mut out, .Some(n.binary_operator()), n.value())
-        }
-        .IndexOrWriteNode => {
-            let n = rs.opt.unwrap(node.as_index_or_write_node())
-            begin_op(mut out, "or_asgn")
-            index_target(self_, mut out, n.is_safe_navigation(), n.receiver(), n.arguments(), n.block())
-            finish_op(self_, mut out, .None, n.value())
-        }
-        .IndexAndWriteNode => {
-            let n = rs.opt.unwrap(node.as_index_and_write_node())
-            begin_op(mut out, "and_asgn")
-            index_target(self_, mut out, n.is_safe_navigation(), n.receiver(), n.arguments(), n.block())
-            finish_op(self_, mut out, .None, n.value())
-        }
-        _ => return false
-    }
-    true
-}
-
-/// `(case_match subject (in_pattern pattern guard body)... else)`;
-/// false for a pattern not reproduced.
-fn case_match(self_: ParserEq, n: prism.CaseMatchNode, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    open(mut out, "case_match")
-    opt(self_, mut out, n.predicate())
-    let conditions = n.conditions()
-    for k in 0..conditions.len() {
-        let .Some(i) = conditions.at(k).as_in_node() else { return false }
-        out.push_str(" (in_pattern")
-        // `in pat if c`: Prism's pattern is a modifier `if`/`unless`
-        // around the pattern.
-        let p = i.pattern()
-        if p.as_if_node() is .Some(g) {
-            if !guarded(self_, "if_guard", g.predicate(), g.statements(), mut out) { return false }
-        } else if p.as_unless_node() is .Some(g) {
-            if !guarded(self_, "unless_guard", g.predicate(), g.statements(), mut out) { return false }
-        } else {
-            if !pattern(self_, p, mut out) { return false }
-            out.push_str(" nil")
-        }
-        body_node(self_, mut out, statements_node(i.statements()))
-        out.push(')')
-    }
-    if n.else_clause() is .Some(e) {
-        // An empty `else` is `(empty_else)`.
-        let empty = match e.statements() {
-            .Some(s) => s.body().is_empty()
-            .None => true
-        }
-        if empty { out.push_str(" (empty_else)") } else { body_node(self_, mut out, statements_node(e.statements())) }
-    } else {
-        out.push_str(" nil")
-    }
-    out.push(')')
-    true
-}
-
-fn guarded(self_: ParserEq, tag: str, condition: prism.Node, statements: Option<prism.StatementsNode>, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    let .Some(s) = statements else { return false }
-    let list = s.body()
-    if list.is_empty() { return false }
-    if !pattern(self_, list.at(0), mut out) { return false }
-    out.push_str(" (")
-    out.push_str(tag)
-    child(self_, mut out, condition)
-    out.push(')')
-    true
-}
-
-/// ` ` and a pattern (`match_var`, `array_pattern`, a value, ...); false
-/// for a pattern not reproduced.
-fn pattern(self_: ParserEq, n: prism.Node, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    out.push(' ')
-    match n.kind() {
-        .LocalVariableTargetNode => leaf(mut out, "match_var", rs.opt.unwrap(n.as_local_variable_target_node()).name().as_slice())
-        .PinnedVariableNode => {
-            open(mut out, "pin")
-            child(self_, mut out, rs.opt.unwrap(n.as_pinned_variable_node()).variable())
-        }
-        .PinnedExpressionNode => {
-            open(mut out, "pin (begin")
-            child(self_, mut out, rs.opt.unwrap(n.as_pinned_expression_node()).expression())
-            out.push(')')
-        }
-        .AlternationPatternNode => {
-            let p = rs.opt.unwrap(n.as_alternation_pattern_node())
-            open(mut out, "match_alt")
-            if !pattern(self_, p.left(), mut out) || !pattern(self_, p.right(), mut out) { return false }
-        }
-        .CapturePatternNode => {
-            let p = rs.opt.unwrap(n.as_capture_pattern_node())
-            open(mut out, "match_as")
-            if !pattern(self_, p.value(), mut out) || !pattern(self_, p.target().as_node(), mut out) { return false }
-        }
-        .SplatNode => {
-            open(mut out, "match_rest")
-            if rs.opt.unwrap(n.as_splat_node()).expression() is .Some(e) {
-                if !pattern(self_, e, mut out) { return false }
-            }
-        }
-        .ArrayPatternNode => {
-            let p = rs.opt.unwrap(n.as_array_pattern_node())
-            let tail = false
-            let pats: Vec<prism.Node> = p.requireds().iter()
-            if p.rest() is .Some(r) {
-                if r.kind() == .ImplicitRestNode { tail = true } else { pats.push(r) }
-            }
-            let posts = p.posts()
-            for i in 0..posts.len() { pats.push(posts.at(i)) }
-            let tag = if tail { "array_pattern_with_tail" } else { "array_pattern" }
-            return const_pattern(self_, p.constant(), tag, pats.view_of(), false, mut out)
-        }
-        .FindPatternNode => {
-            let p = rs.opt.unwrap(n.as_find_pattern_node())
-            let pats: Vec<prism.Node> = [p.left().as_node()]
-            let requireds = p.requireds()
-            for i in 0..requireds.len() { pats.push(requireds.at(i)) }
-            pats.push(p.right().as_node())
-            return const_pattern(self_, p.constant(), "find_pattern", pats.view_of(), false, mut out)
-        }
-        .HashPatternNode => {
-            let p = rs.opt.unwrap(n.as_hash_pattern_node())
-            let pats: Vec<prism.Node> = p.elements().iter()
-            if p.rest() is .Some(r) { pats.push(r) }
-            return const_pattern(self_, p.constant(), "hash_pattern", pats.view_of(), true, mut out)
-        }
-        _ => {
-            // A value pattern.
-            sx(self_, n, mut out)
-            return true
-        }
-    }
-    out.push(')')
-    true
-}
-
-/// An array, find or hash pattern (`hash` set for a hash pattern's
-/// elements), in a `const_pattern` if it has a constant.
-fn const_pattern(self_: ParserEq, constant: Option<prism.Node>, tag: str, pats: [prism.Node], hash: bool, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    if constant is .Some(c) {
-        open(mut out, "const_pattern ")
-        sx(self_, c, mut out)
-        out.push(' ')
-    }
-    open(mut out, tag)
-    for p in pats {
-        let ok = if hash { hash_element(self_, p, mut out) } else { pattern(self_, p, mut out) }
-        if !ok { return false }
-    }
-    out.push(')')
-    if constant.is_some() { out.push(')') }
-    true
-}
-
-fn hash_element(self_: ParserEq, p: prism.Node, mut out: Vec<u8>) -> bool needs { std.sys.Env } {
-    if p.as_assoc_node() is .Some(a) {
-        // `{a:}` is `(match_var :a)`.
-        if a.value().as_implicit_node() is .Some(i) { return pattern(self_, i.value(), mut out) }
-        out.push_str(" (pair")
-        child(self_, mut out, a.key())
-        let ok = pattern(self_, a.value(), mut out)
-        out.push(')')
-        return ok
-    }
-    if p.as_assoc_splat_node() is .Some(s) {
-        out.push_str(" (match_rest")
-        let ok = match s.value() {
-            .Some(v) => pattern(self_, v, mut out)
-            .None => true
-        }
-        out.push(')')
-        return ok
-    }
-    if p.kind() == .NoKeywordsParameterNode {
-        out.push_str(" (match_nil_pattern)")
-        return true
-    }
-    false
-}
-
-/// Parser's `static_regexp_node` receiver of an infix `=~`, which makes
-/// it a `match_with_lvasgn`. An interpolation of plain strings counts
-/// only for the Parser gem below 3.3 (`legacy_static_regexp`).
-fn match_with_lvasgn(self_: ParserEq, n: prism.CallNode) -> bool {
-    if n.name().as_slice() != b"=~" || n.call_operator_loc().is_some() { return false }
-    match n.receiver() {
-        .Some(r) => rn.shapes.static_regexp(r, self_.legacy_static_regexp)
-        .None => false
-    }
-}
-
-/// Arguments as separate Parser children (`yield`, `return`, ...).
-fn args_(self_: ParserEq, mut out: Vec<u8>, arguments: Option<prism.ArgumentsNode>) needs { std.sys.Env } {
-    if arguments is .Some(a) { children(self_, mut out, a.arguments()) }
-}
-
-/// Whether every non-empty space-separated word of `text` opens a node
-/// (`(` and lowercase letters).
-fn only_openings(text: [u8]) -> bool {
-    let from: u64 = 0
-    for i in 0..text.len() + 1 {
-        if i < text.len() && text[i] != ' ' { continue }
-        let word = text[from..i]
-        from = i + 1
-        if word.len() == 0 { continue }
-        if word.len() == 1 || word[0] != '(' { return false }
-        for b in word[1..] {
-            if b < 'a' || b > 'z' { return false }
-        }
-    }
-    true
-}
-
-/// `- 1.abs` under parser_whitequark: Parser folds the sign into the
-/// literal under the postfix chain (`(send (int -1) :abs)`, see
-/// [`signed_numeric_operand`]). The literal is the chain's innermost
-/// receiver, so the first child after the chain's openings.
-fn folded_sign_chain(self_: ParserEq, n: prism.CallNode) -> Option<Vec<u8>> needs { std.sys.Env } {
-    if !self_.fold_signed_numeric { return .None }
-    let .Some((operand, lit)) = signed_numeric_operand(n) else { return .None }
-    let chain = self_.sexp(operand)
-    let plain = self_.sexp(lit)
-    let signed: Vec<u8> = []
-    numeric(self_, lit, n.name().as_slice() == b"-@", mut signed)
-    let c = chain.view_of()
-    let p = plain.view_of()
-    let at: u64 = 0
-    while true {
-        if at + p.len() > c.len() { return .None }
-        if c[at..at + p.len()] == p { break }
         at += 1
     }
-    if !only_openings(c[..at]) { return .None }
-    let out: Vec<u8> = []
-    out.push_bytes(c[..at])
-    out.push_bytes(signed.view_of())
-    out.push_bytes(c[at + p.len()..])
-    .Some(move out)
 }
 
-/// A statement list as one Parser child: `nil`, the statement, or `begin`.
-fn stmts(self_: ParserEq, mut out: Vec<u8>, st: Option<prism.StatementsNode>) needs { std.sys.Env } {
-    match st {
-        .Some(s) => statement_list(self_, mut out, s.body())
-        .None => out.push_str(" nil")
+priv fn is_heredoc(node: prism.Node) -> bool {
+    let opening = if node.as_string_node() is .Some(n) {
+        n.opening_loc()
+    } else if node.as_interpolated_string_node() is .Some(n) {
+        n.opening_loc()
+    } else if node.as_x_string_node() is .Some(n) {
+        Option.Some(n.opening_loc())
+    } else if node.as_interpolated_x_string_node() is .Some(n) {
+        Option.Some(n.opening_loc())
+    } else {
+        return false
     }
+    opening_of(opening).starts_with(b"<<")
 }
 
-/// A call's `send`/`csend` children, without the closing parenthesis.
-fn call(self_: ParserEq, n: prism.CallNode, mut out: Vec<u8>) needs { std.sys.Env } {
-    open(mut out, if n.is_safe_navigation() { "csend" } else { "send" })
-    opt(self_, mut out, n.receiver())
-    bytes(mut out, n.name().as_slice())
-    if n.arguments() is .Some(a) { children(self_, mut out, a.arguments()) }
-    if n.block() is .Some(b) {
-        if b.kind() == .BlockArgumentNode { child(self_, mut out, b) }
-    }
-}
-
-/// A numeric literal, negated if `neg`.
-fn numeric(self_: ParserEq, node: prism.Node, neg: bool, mut out: Vec<u8>) {
+/// A numeric literal.
+priv fn Writer.numeric(mut w: Writer, node: prism.Node, negate: bool) -> Option<()> {
     match node.kind() {
         .IntegerNode => {
-            open(mut out, "int")
-            int_digits(mut out, rs.opt.unwrap(node.as_integer_node()).value(), neg)
+            w.open("int")
+            w.integer(node.as_integer_node()?.value(), negate)
         }
         .FloatNode => {
-            open(mut out, "float")
-            let v = rs.opt.unwrap(node.as_float_node()).value()
-            float_bits(mut out, if neg { 0.0 - v } else { v })
+            w.open("float")
+            let value = node.as_float_node()?.value()
+            // `-0.0.eql?(0.0)`, and both hash alike.
+            w.number((if value == 0.0 { 0.0 } else if negate { -value } else { value }).to_bits())
         }
         .RationalNode => {
-            let n = rs.opt.unwrap(node.as_rational_node())
-            open(mut out, "rational")
-            int_digits(mut out, n.numerator(), neg)
-            int_digits(mut out, n.denominator(), false)
-        }
-        .ImaginaryNode => {
-            // `Complex(0, imag)`: grouped by the imaginary part's class and
-            // value.
-            open(mut out, "complex ")
-            numeric(self_, rs.opt.unwrap(node.as_imaginary_node()).numeric(), neg, mut out)
+            let n = node.as_rational_node()?
+            w.open("rational")
+            w.integer(n.numerator(), negate)
+            w.integer(n.denominator(), false)
         }
         _ => {
-            open(mut out, "?")
-            bytes(mut out, node.location().as_slice())
-        }
-    }
-    out.push(')')
-}
-
-fn has_quote(q: [u8]) -> bool {
-    for b in q {
-        if b == '"' || b == '\'' { return true }
-    }
-    false
-}
-
-/// A symbol literal: a `sym`, or the `dsym` Parser makes of a quoted
-/// symbol or label (`:"a` newline `b"`, `%s(a` newline `b)`, `"a` newline
-/// `b":`) whose content spans source lines: one `str` per line, as for
-/// strings.
-fn symbol(self_: ParserEq, n: prism.SymbolNode, mut out: Vec<u8>) needs { std.sys.Env } {
-    let open_ = opening_of(n.opening_loc())
-    let close = opening_of(n.closing_loc())
-    let kind: Option<Lit> = .None
-    if open_ is .Some(o) && (o.starts_with(b"%s") || o.ends_with(b"'")) {
-        kind = .Some(.Plain)
-    } else if open_ is .Some(o) && o.ends_with(b"\"") {
-        kind = .Some(.Interp)
-    } else if close is .Some(c) {
-        if has_quote(c) {
-            if open_.is_none() && c.starts_with(b"'") {
-                kind = .Some(.Plain)
-            } else if c.starts_with(b"\"") {
-                kind = .Some(.Interp)
+            // `Complex(0, number)`: grouped by the number's class and value.
+            let number = node.as_imaginary_node()?.numeric()
+            w.open("complex")
+            if w.apart {
+                w.imaginary.push(Imaginary { number, negated: negate })
+            } else {
+                w.out.push(' ')
+                w.numeric(number, negate)?
             }
         }
     }
-    let unescaped = n.unescaped()
-    if kind is .Some(k) {
-        let pieces: Vec<u8> = []
-        if str_parts(self_, n.content_loc().as_slice(), unescaped, k, mut pieces) > 1 {
-            out.push_str("(dsym")
-            out.push_bytes(pieces.view_of())
-            out.push(')')
-            return
-        }
-    }
-    if self_.transcoded && !std.bytes.is_ascii(unescaped) {
-        // As for strings (see `str_parts`): Parser's value is the source
-        // re-encoded to UTF-8, then unescaped.
-        let content = n.content_loc().as_slice()
-        let value: Option<Vec<u8>> = match kind {
-            .Some(k) => transcoded_value(self_, content, k)
-            .None => .None
-        }
-        if value.is_none() && !has_backslash(content) {
-            if rn.source.encodings.recognize_encoding(self_.src) is .Ok(.Some(enc)) {
-                value = enc.to_utf8(unescaped)
-            }
-        }
-        match value {
-            .Some(v) => {
-                out.push_str("(sym")
-                bytes(mut out, v.view_of())
-            }
-            .None => {
-                out.push_str("(sym?raw")
-                bytes(mut out, content)
-                bytes(mut out, unescaped)
-            }
-        }
-        out.push(')')
-        return
-    }
-    out.push_str("(sym")
-    bytes(mut out, unescaped)
-    out.push(')')
+    w.close()
+    .Some(())
 }
 
-fn has_backslash(s: [u8]) -> bool {
-    for b in s {
-        if b == '\\' { return true }
-    }
-    false
+/// A sign, then the digits in base 2^32.
+priv fn Writer.integer(mut w: Writer, value: prism.Integer, negate: bool) {
+    w.out.push_str(if is_negative(value, negate) { " -" } else { " +" })
+    for digit in magnitude(value) { w.number(digit.to_u64()) }
 }
 
-/// A string literal: a `str`, or the `dstr` Parser makes of one that
-/// spans source lines.
-fn string(self_: ParserEq, n: prism.StringNode, mut out: Vec<u8>) needs { std.sys.Env } {
-    let opening = opening_of(n.opening_loc())
-    let unescaped = n.unescaped()
+/// An integer's digits (base 2^32, least significant first) without leading
+/// zeros, so that equal values have equal digits.
+priv fn magnitude(move value: prism.Integer) -> [u32] {
+    let digits = value.digits()
+    let len = digits.len()
+    while len > 0 && digits[len - 1] == 0 { len -= 1 }
+    digits[..len]
+}
+
+/// Whether `value`, or `-value` with `negate`, is below zero.
+priv fn is_negative(value: prism.Integer, negate: bool) -> bool {
+    let (negative, _) = value.to_u32_digits()
+    negative != negate && !magnitude(value).is_empty()
+}
+
+/// `f_eqeq_p` in `Complex#==`: by `NUM2DBL` when either is a Float.
+priv fn Imaginary.equals(a: Imaginary, b: Imaginary) -> bool {
+    if a.number.kind() == .FloatNode || b.number.kind() == .FloatNode { return a.to_f64() == b.to_f64() }
+    let .Some((a_negative, a_top, a_bottom)) = a.fraction() else { return false }
+    let .Some((b_negative, b_top, b_bottom)) = b.fraction() else { return false }
+    a_negative == b_negative && a_top == b_top && a_bottom == b_bottom
+}
+
+/// The sign, and the digits of the numerator and denominator in lowest terms;
+/// no digits for a denominator of 1.
+priv fn Imaginary.fraction(i: Imaginary) -> Option<(bool, [u32], [u32])> {
+    if i.number.as_integer_node() is .Some(n) {
+        let top = magnitude(n.value())
+        return .Some((is_negative(n.value(), i.negated), top, top[..0]))
+    }
+    let n = i.number.as_rational_node()?
+    let bottom = magnitude(n.denominator())
+    if bottom.len() == 1 && bottom[0] == 1 { bottom = bottom[..0] }
+    .Some((is_negative(n.numerator(), i.negated), magnitude(n.numerator()), bottom))
+}
+
+/// `rb_int_fdiv_double` for a rational.
+priv fn Imaginary.to_f64(i: Imaginary) -> f64 {
+    if i.number.as_float_node() is .Some(n) { return if i.negated { -n.value() } else { n.value() } }
+    let .Some((negative, top, bottom)) = i.fraction() else { return 0.0 }
+    let value = digits_to_f64(top) / if bottom.is_empty() { 1.0 } else { digits_to_f64(bottom) }
+    if negative { -value } else { value }
+}
+
+/// The double nearest an integer with these digits (base 2^32, least
+/// significant first, no leading zeros), as Ruby converts one.
+fn digits_to_f64(digits: [u32]) -> f64 {
+    let n = digits.len()
+    if n == 0 { return 0.0 }
+    if n == 1 { return digits[0].to_f64() }
+    let high = digits[n - 1].to_u64() << 32 | digits[n - 2].to_u64()
+    if n == 2 { return high.to_f64() }
+    // The top 64 bits round as the whole number does if the lowest of them
+    // stands for every set bit below.
+    let next = digits[n - 3].to_u64()
+    let shift: u64 = 0
+    while digits[n - 1] >> (31 - shift.to_u32()) == 0 { shift += 1 }
+    let bits = high << shift | next >> (32 - shift)
+    let is_inexact = next << (32 + shift) != 0
+    for digit in digits[..n - 3] { if digit != 0 { is_inexact = true } }
+    if is_inexact { bits |= 1 }
+    let value = bits.to_f64()
+    for _ in 0..(n - 2) * 32 - shift { value *= 2.0 }
+    value
+}
+
+/// How a literal's source maps to Parser `str` children.
+@derive(Copy, Eq)
+enum Literal {
+    /// `'...'`, `%q`: backslash-newline is no line continuation.
+    Plain
+    /// `"..."`, `%Q`, parts of an interpolated literal.
+    Interpolating
+    /// A part of a `<<~` heredoc (Parser dedents it in place).
+    Squiggly
+    /// Regexp content: Parser keeps the source text.
+    Regexp
+}
+
+priv fn opening_of(location: Option<prism.Location>) -> [u8] {
+    match location {
+        .Some(location) => location.as_slice()
+        .None => b""
+    }
+}
+
+priv fn string_kind(opening: [u8]) -> Literal {
+    if opening.starts_with(b"<<~") { return .Squiggly }
+    let is_plain = opening.starts_with(b"'") || opening.starts_with(b"%q") || (opening.starts_with(b"<<") && has(opening, '\''))
+    if is_plain { .Plain } else { .Interpolating }
+}
+
+priv fn has(text: [u8], c: u8) -> bool { std.bytes.find_byte(text, 0, text.len(), c) < text.len() }
+
+/// A `str`, or the `dstr` Parser makes of a literal that spans source lines.
+priv fn Writer.string(mut w: Writer, node: prism.StringNode) {
+    let opening = opening_of(node.opening_loc())
+    let content = node.content_loc().as_slice()
+    let value = node.unescaped()
     // Parser builds an empty `%q()`/`%()`/`%Q()` (also `%Q(\` newline `)`)
     // or heredoc as `(dstr)`. (A `"\` newline `"` is `(str "")` under
     // parser_whitequark but `(dstr)` under Prism's translation; this
     // keeps the former.)
-    if unescaped.len() == 0 && opening is .Some(o) && (o.starts_with(b"%") || o.starts_with(b"<<")) {
-        out.push_str("(dstr)")
+    if value.is_empty() && (opening.starts_with(b"%") || opening.starts_with(b"<<")) {
+        w.out.push_str("(dstr)")
         return
     }
-    let kind: Lit = .Interp
-    if opening is .Some(o) {
-        let heredoc = heredoc_kind(opening)
-        if heredoc is .Some(h) {
-            if h == '~' {
-                kind = .Squiggly
-            } else if std.slice.any(o, { b => b == '\'' }) {
-                kind = .Plain
-            }
-        } else if o.starts_with(b"'") || o.starts_with(b"%q") {
-            kind = .Plain
-        }
+    if !has(content, '\n') && !w.is_reencoded(value) {
+        w.leaf("(str", value)
+        w.close()
+        return
     }
-    let pieces: Vec<u8> = []
-    let count = str_parts(self_, n.content_loc().as_slice(), unescaped, kind, mut pieces)
-    if count == 1 {
-        out.push_bytes(pieces.view_of()[1..])
+    let start = w.out.len()
+    w.open("dstr")
+    if w.strs(content, value, string_kind(opening)) == 1 {
+        let only = w.out[start + 6..].to_vec()
+        w.out.truncate(start)
+        w.out.push_bytes(only)
     } else {
-        out.push_str("(dstr")
-        out.push_bytes(pieces.view_of())
-        out.push(')')
+        w.close()
     }
+}
+
+/// A `sym`, or the `dsym` Parser makes of a quoted symbol or label that spans
+/// source lines.
+priv fn Writer.symbol(mut w: Writer, node: prism.SymbolNode) {
+    let content = node.content_loc().as_slice()
+    let kind = symbol_kind(node)
+    if kind is .Some(kind) && has(content, '\n') {
+        let start = w.out.len()
+        w.open("dsym")
+        if w.strs(content, node.unescaped(), kind) > 1 {
+            w.close()
+            return
+        }
+        w.out.truncate(start)
+    }
+    w.sym(content, node.unescaped(), kind)
+}
+
+/// How a quoted symbol or label splits; `None` for a bare one.
+priv fn symbol_kind(node: prism.SymbolNode) -> Option<Literal> {
+    let opening = opening_of(node.opening_loc())
+    if opening.starts_with(b"%s") || opening.ends_with(b"'") { return .Some(.Plain) }
+    if opening.ends_with(b"\"") { return .Some(.Interpolating) }
+    let closing = opening_of(node.closing_loc())
+    if closing.starts_with(b"\"") { return .Some(.Interpolating) }
+    if closing.starts_with(b"'") && node.opening_loc().is_none() { .Some(.Plain) } else { .None }
+}
+
+/// A `sym`, whose value in a transcoded file is as for strings (see
+/// [Writer.strs]).
+priv fn Writer.sym(mut w: Writer, content: [u8], value: [u8], kind: Option<Literal>) {
+    if !w.is_reencoded(value) {
+        w.leaf("(sym", value)
+    } else if kind is .Some(kind) && w.reencoded(content, kind) is .Some(text) {
+        w.leaf("(sym", text)
+    } else if !has(content, '\\') && w.to_utf8(value) is .Some(text) {
+        w.leaf("(sym", text)
+    } else {
+        w.leaf("(sym?raw", content)
+        w.bytes(value)
+    }
+    w.close()
+}
+
+/// Whether Parser sees other bytes than Prism for this value.
+priv fn Writer.is_reencoded(w: Writer, value: [u8]) -> bool { w.eq.transcoded && !std.bytes.is_ascii(value) }
+
+priv fn Writer.to_utf8(w: Writer, text: [u8]) -> Option<Vec<u8>> {
+    let .Some(encoding) = w.encoding else { return .None }
+    encoding.to_utf8(text)
 }
 
 /// Parser's value of a one-line `"..."` or `'...'` literal in a
 /// transcoded file: its source re-encoded to UTF-8, then unescaped.
-fn transcoded_value(self_: ParserEq, content: [u8], kind: Lit) -> Option<Vec<u8>> needs { std.sys.Env } {
-    let quote: [u8] = match kind {
-        .Interp => b"\""
+priv fn Writer.reencoded(w: Writer, content: [u8], kind: Literal) -> Option<Vec<u8>> {
+    if has(content, '\n') { return .None }
+    match kind {
+        .Interpolating => {
+            // `unescape_string` drops the meta/control flag of a simple escape
+            // (`"\M-\n"`), so those keep the source-text comparison.
+            for i in 1..content.len() {
+                if content[i - 1] == '\\' && (content[i] == 'M' || content[i] == 'C' || content[i] == 'c') { return .None }
+            }
+            .Some(rn.tokens.unescape_string(w.to_utf8(content)?, b"\""))
+        }
         // `%q` may escape its own delimiter, which `'` doesn't know.
-        .Plain => {
-            if has_backslash(content) { return .None }
-            b"'"
-        }
-        _ => return .None
+        .Plain => if has(content, '\\') { .None } else { w.to_utf8(content) }
+        .Squiggly | .Regexp => .None
     }
-    // `unescape_string` drops the meta/control flag of a simple escape
-    // (`"\M-\n"`), so those keep the source-text comparison.
-    for i in 0..content.len() {
-        if content[i] == '\n' { return .None }
-        if content[i] == '\\' && i + 1 < content.len() {
-            let next = content[i + 1]
-            if next == 'M' || next == 'C' || next == 'c' { return .None }
-        }
-    }
-    let .Ok(.Some(enc)) = rn.source.encodings.recognize_encoding(self_.src) else { return .None }
-    let .Some(utf8) = enc.to_utf8(content) else { return .None }
-    .Some(rn.tokens.unescape_string(utf8.view_of(), quote))
 }
 
-/// The `str` children (each preceded by a space) for a literal's
-/// `content` (raw source) and its `unescaped` value: one per source
-/// line (a `<<~` line keeps its pre-dedent value too, see the module doc).
-fn str_parts(self_: ParserEq, content: [u8], unescaped: [u8], kind: Lit, mut out: Vec<u8>) -> u64 needs { std.sys.Env } {
-    if kind == .Regexp && content.len() == 0 { return 0 }
-    if self_.transcoded && !std.bytes.is_ascii(unescaped) {
-        // Parser lexes the source re-encoded to UTF-8, so a literal
-        // character changes bytes and an escape's bytes do not
-        // (`"é" == "\\u00e9"`, `"é" != "\xE9"`). A one-line string
-        // gets that value, as does one without escapes (whose value is
-        // its source); others keep comparing their source text, under
-        // a tag of their own so it can't match a re-encoded value (and
-        // with their value, which tells `%q(\))` from `'\)'`).
-        if transcoded_value(self_, content, kind) is .Some(v) {
-            piece(mut out, v.view_of())
-            return 1
-        }
-        if kind != .Regexp && !has_backslash(content) {
-            if rn.source.encodings.recognize_encoding(self_.src) is .Ok(.Some(enc)) {
-                if enc.to_utf8(content) is .Some(c) && enc.to_utf8(unescaped) is .Some(u) {
-                    return str_parts_utf8(self_, c.view_of(), u.view_of(), kind, mut out)
-                }
-            }
-        }
-        out.push_str(" (str?raw")
-        bytes(mut out, content)
-        bytes(mut out, unescaped)
-        out.push(')')
+/// The `str` children for a literal's source and value, one per source line;
+/// returns how many.
+priv fn Writer.strs(mut w: Writer, content: [u8], value: [u8], kind: Literal) -> u64 {
+    if kind == .Regexp && content.is_empty() { return 0 }
+    if !w.is_reencoded(value) { return w.lines(content, value, kind) }
+    // A one-line string gets the value Parser reads from the re-encoded
+    // source, as does one without escapes (whose value is its source). Others
+    // keep comparing their source text, under a type of their own so it can't
+    // match a re-encoded value (and with their value, which tells `%q(\))`
+    // from `'\)'`).
+    if w.reencoded(content, kind) is .Some(text) {
+        w.str_node(text)
         return 1
     }
-    str_parts_utf8(self_, content, unescaped, kind, mut out)
-}
-
-fn piece(mut out: Vec<u8>, s: [u8]) {
-    out.push_str(" (str")
-    bytes(mut out, s)
-    out.push(')')
-}
-
-/// Where the line starting at `from` ends, its newline included.
-fn line_end(s: [u8], from: u64) -> u64 {
-    let i = from
-    while i < s.len() {
-        if s[i] == '\n' { return i + 1 }
-        i += 1
+    if kind != .Regexp && !has(content, '\\') && w.to_utf8(content) is .Some(source) && w.to_utf8(value) is .Some(text) {
+        return w.lines(source, text, kind)
     }
-    i
+    w.leaf(" (str?raw", content)
+    w.bytes(value)
+    w.close()
+    1
 }
 
-fn line_count(s: [u8]) -> u64 {
-    let n: u64 = 0
-    let at: u64 = 0
-    while at < s.len() {
-        at = line_end(s, at)
-        n += 1
-    }
-    n
+priv fn Writer.str_node(mut w: Writer, value: [u8]) {
+    w.leaf(" (str", value)
+    w.close()
 }
 
-fn leading_blanks(s: [u8]) -> u64 {
-    let n: u64 = 0
-    while n < s.len() && (s[n] == ' ' || s[n] == '\t') { n += 1 }
-    n
-}
-
-/// [`str_parts`] for a value Parser sees as is (UTF-8, binary, or already
-/// re-encoded).
-fn str_parts_utf8(self_: ParserEq, content: [u8], unescaped: [u8], kind: Lit, mut out: Vec<u8>) -> u64 {
-    if kind == .Squiggly {
-        let lines = line_count(content)
-        if lines > 1 && lines == line_count(unescaped) {
-            let total: u64 = 0
-            let c: u64 = 0
-            let u: u64 = 0
-            while c < content.len() {
-                let ce = line_end(content, c)
-                let ue = line_end(unescaped, u)
-                total += str_parts_utf8(self_, content[c..ce], unescaped[u..ue], kind, mut out)
-                c = ce
-                u = ue
-            }
-            return total
-        }
-        out.push_str(" (str")
-        bytes(mut out, unescaped)
-        if self_.stale_heredoc_hash {
-            let pre: Vec<u8> = []
-            pre.push_bytes(content[..leading_blanks(content)])
-            pre.push_bytes(unescaped[leading_blanks(unescaped)..])
-            if pre.view_of() != unescaped { bytes(mut out, pre.view_of()) }
-        }
-        out.push(')')
-        return 1
-    }
-    // Raw line ends that split the literal.
-    let cuts: Vec<u64> = []
-    let backslashes: u64 = 0
-    for i in 0..content.len() {
-        let b = content[i]
-        if b == '\n' && i + 1 < content.len() && (kind == .Plain || backslashes % 2 == 0) { cuts.push(i + 1) }
-        // A `\` before CRLF continues the line like one before LF (Parser
-        // reads the buffer with CRLF as LF).
-        let crlf = b == '\r' && i + 1 < content.len() && content[i + 1] == '\n'
-        if b == '\\' {
-            backslashes += 1
-        } else if !crlf {
-            backslashes = 0
-        }
-    }
+/// [Writer.strs] for a value Parser sees as it is.
+priv fn Writer.lines(mut w: Writer, content: [u8], value: [u8], kind: Literal) -> u64 {
+    if kind == .Squiggly { return w.squiggly_lines(content, value) }
+    let cuts = line_cuts(content, kind)
     if cuts.is_empty() {
-        piece(mut out, unescaped)
+        w.str_node(value)
         return 1
     }
-    // A regexp keeps its raw source. (Other literals split by counting
-    // line ends below, since `unescaped` reads CRLF as LF.)
-    let n = unescaped.len()
+    let start: u64 = 0
+    // A regexp keeps its raw source.
     if kind == .Regexp {
-        let start: u64 = 0
-        for c in cuts {
-            piece(mut out, unescaped[std.num.min(start, n)..std.num.min(c, n)])
-            start = c
+        for cut in cuts {
+            w.str_node(value[start..cut])
+            start = cut
         }
-        piece(mut out, unescaped[std.num.min(start, n)..std.num.min(content.len(), n)])
+        w.str_node(value[start..])
         return cuts.len() + 1
     }
-    // With escapes: each raw line yields the unescaped lines it decodes
-    // to. The Parser gem decodes the line (`\x0a`, `\012`, `\\u{a}`, `\cj`
-    // and `\n` all give a line end); Prism's translation instead counts
-    // only `\n` escapes, and drops whatever unescaped lines that count
-    // leaves after the last raw line.
-    let whitequark = self_.fold_signed_numeric
-    let start: u64 = 0
-    let raw_start: u64 = 0
-    for c in cuts {
-        let end = take_lines(unescaped, start, newlines_in(content[raw_start..c], false, kind, whitequark))
-        piece(mut out, unescaped[start..end])
+    // Each raw line yields the lines of the value it decodes to (counted, as
+    // the value has CRLF as LF). The Parser gem decodes the line (`\x0a`,
+    // `\012`, `\\u{a}`, `\cj` and `\n` all give a line end); Prism's
+    // translation instead counts only `\n` escapes, and drops whatever lines
+    // that count leaves after the last raw line.
+    let line: u64 = 0
+    for cut in cuts {
+        let end = skip_lines(value, start, w.line_ends(content[line..cut], kind))
+        w.str_node(value[start..end])
         start = end
-        raw_start = c
+        line = cut
     }
-    // Prism keeps `count + 1` more unescaped lines.
-    let rest = if whitequark || kind != .Interp {
-        n
-    } else {
-        take_lines(unescaped, start, newlines_in(content[raw_start..], true, kind, whitequark) + 1)
-    }
-    piece(mut out, unescaped[start..rest])
+    let end = value.len()
+    if kind == .Interpolating && !w.is_whitequark() { end = skip_lines(value, start, newline_escapes(content[line..]) + 1) }
+    w.str_node(value[start..end])
     cuts.len() + 1
 }
 
-/// The end of the next `lines` lines of `s` from `start`.
-fn take_lines(s: [u8], start: u64, lines: u64) -> u64 {
-    let end = start
-    let left = lines
-    while left > 0 && end < s.len() {
-        if s[end] == '\n' { left -= 1 }
-        end += 1
+/// The engine, for the literals the two split differently.
+priv fn Writer.is_whitequark(w: Writer) -> bool { w.eq.fold_signed_numeric }
+
+/// The lines of a `<<~` heredoc part, each dedented.
+priv fn Writer.squiggly_lines(mut w: Writer, content: [u8], value: [u8]) -> u64 {
+    let count = line_count(content)
+    if count <= 1 || count != line_count(value) {
+        w.squiggly_line(content, value)
+        return 1
     }
-    end
+    let from: u64 = 0
+    let start: u64 = 0
+    for _ in 0..count {
+        let to = skip_lines(content, from, 1)
+        let end = skip_lines(value, start, 1)
+        w.squiggly_line(content[from..to], value[start..end])
+        from = to
+        start = end
+    }
+    count
 }
 
-/// How many unescaped lines one raw line of a literal ends.
-fn newlines_in(line: [u8], last: bool, kind: Lit, whitequark: bool) -> u64 {
-    let own: u64 = if last { 0 } else { 1 }
-    if kind != .Interp { return own }
-    if whitequark {
-        // Parser reads the buffer with CRLF as LF (so `\` CRLF continues
-        // the line like `\` LF).
-        let lf: Vec<u8> = Vec.with_capacity(line.len())
-        for i in 0..line.len() {
-            if !(line[i] == '\r' && i + 1 < line.len() && line[i + 1] == '\n') { lf.push(line[i]) }
-        }
-        let decoded = rn.tokens.unescape_string(lf.view_of(), b"\"")
-        let count: u64 = 0
-        for b in decoded {
-            if b == '\n' { count += 1 }
-        }
-        return count
+/// A `str` that with `stale_heredoc_hash` has its text before the dedent too,
+/// where that differs.
+priv fn Writer.squiggly_line(mut w: Writer, content: [u8], value: [u8]) {
+    w.leaf(" (str", value)
+    if w.eq.stale_heredoc_hash {
+        let before = content[..leading_blanks(content)].to_vec()
+        before.push_bytes(value[leading_blanks(value)..])
+        if before != value { w.bytes(before) }
     }
+    w.close()
+}
+
+priv fn leading_blanks(text: [u8]) -> u64 {
     let n: u64 = 0
-    let bs: u64 = 0
-    for b in line {
-        if b == 'n' && bs % 2 == 1 { n += 1 }
-        bs = if b == '\\' { bs + 1 } else { 0u64 }
+    while n < text.len() && (text[n] == ' ' || text[n] == '\t') { n += 1 }
+    n
+}
+
+priv fn line_count(text: [u8]) -> u64 {
+    let ends = std.bytes.count_byte(text, '\n')
+    if text.is_empty() || text.ends_with(b"\n") { ends } else { ends + 1 }
+}
+
+/// Where the next `lines` lines of `text` from `start` end.
+priv fn skip_lines(text: [u8], start: u64, lines: u64) -> u64 {
+    let at = start
+    for _ in 0..lines { at = std.num.min(std.bytes.find_byte(text, at, text.len(), '\n') + 1, text.len()) }
+    at
+}
+
+/// Where the raw lines after the first start, but for lines a `\` continues.
+priv fn line_cuts(content: [u8], kind: Literal) -> Vec<u64> {
+    let cuts: Vec<u64> = []
+    if !has(content, '\n') { return move cuts }
+    let escaped = false
+    for i in 0..content.len() - 1 {
+        if content[i] == '\\' {
+            escaped = !escaped
+        } else if content[i] == '\n' {
+            if kind == .Plain || !escaped { cuts.push(i + 1) }
+            escaped = false
+        } else if content[i] != '\r' || content[i + 1] != '\n' {
+            // A `\` before CRLF continues the line like one before LF (Parser
+            // reads the buffer with CRLF as LF).
+            escaped = false
+        }
     }
-    // `count -= 1 if line.match?(/(?:\A|[^\\])(?:\\\\)*\\n\z/)`
-    if last && n > 0 && line.ends_with(b"\\n") {
-        let at = line.len() - 1
-        let run: u64 = 0
-        while run < at && line[at - 1 - run] == '\\' { run += 1 }
-        if run % 2 == 1 { n -= 1 }
+    move cuts
+}
+
+/// How many lines of the value one raw line, which is not the last, ends.
+priv fn Writer.line_ends(w: Writer, line: [u8], kind: Literal) -> u64 {
+    if kind != .Interpolating { return 1 }
+    if !w.is_whitequark() { return newline_escapes(line) + 1 }
+    let text: Vec<u8> = Vec.with_capacity(line.len())
+    for i in 0..line.len() {
+        if line[i] != '\r' || i + 1 == line.len() || line[i + 1] != '\n' { text.push(line[i]) }
     }
-    n + own
+    std.bytes.count_byte(rn.tokens.unescape_string(text, b"\""), '\n')
+}
+
+/// The `\n` escapes Prism's translation counts in a line:
+/// `line.scan(/(\\*)n/)` with an odd run of backslashes, less one when the line
+/// ends with one (`/(?:\A|[^\\])(?:\\\\)*\\n\z/`).
+pub fn newline_escapes(line: [u8]) -> u64 {
+    let count: u64 = 0
+    let escaped = false
+    let ends_with_one = false
+    for c in line {
+        ends_with_one = escaped && c == 'n'
+        if ends_with_one { count += 1 }
+        escaped = c == '\\' && !escaped
+    }
+    if ends_with_one { count - 1 } else { count }
 }
 
 /// The children of an interpolated literal.
-fn parts(self_: ParserEq, list: prism.NodeList, kind: Lit, mut out: Vec<u8>) needs { std.sys.Env } {
+priv fn Writer.parts(mut w: Writer, list: prism.NodeList, kind: Literal) {
     for i in 0..list.len() {
-        let p = list.at(i)
-        if p.as_string_node() is .Some(s) {
-            if s.opening_loc().is_some() {
-                // An adjacent literal (`"a" "b#{c}"`) is a child node.
-                out.push(' ')
-                string(self_, s, mut out)
-            } else if kind == .Regexp {
-                let c = s.content_loc().as_slice()
-                let _ = str_parts(self_, c, c, kind, mut out)
-            } else {
-                let _ = str_parts(self_, s.content_loc().as_slice(), s.unescaped(), kind, mut out)
-            }
-        } else if p.as_embedded_statements_node() is .Some(e) {
-            out.push_str(" (begin")
-            if e.statements() is .Some(st) { children(self_, mut out, st.body()) }
-            out.push(')')
-        } else if p.as_embedded_variable_node() is .Some(v) {
-            child(self_, mut out, v.variable())
+        let part = list.at(i)
+        if part.as_string_node() is .Some(text) && text.opening_loc().is_none() {
+            let content = text.content_loc().as_slice()
+            if kind == .Regexp { w.regexp_text(content) } else { let _ = w.strs(content, text.unescaped(), kind) }
+        } else if part.as_embedded_statements_node() is .Some(embedded) {
+            w.out.push_str(" (begin")
+            if embedded.statements() is .Some(statements) { w.children(statements.body()) }
+            w.close()
+        } else if part.as_embedded_variable_node() is .Some(embedded) {
+            w.child(embedded.variable())
         } else {
-            child(self_, mut out, p)
+            // Adjacent literals (`"a" "b#{c}"`) too.
+            w.child(part)
         }
     }
 }
 
-fn array(self_: ParserEq, n: prism.ArrayNode, mut out: Vec<u8>) needs { std.sys.Env } {
-    open(mut out, "array")
-    // A `%w`/`%i` element has no opening of its own, so `string` would read
-    // its escapes as a `"..."`'s: in a transcoded file an escaped non-ASCII
-    // one keeps comparing its source text.
-    let words = false
-    let interpolating_symbols = false
-    if n.opening_loc() is .Some(o) {
-        let text = o.as_slice()
-        words = text.starts_with(b"%w") || text.starts_with(b"%i")
-        interpolating_symbols = text.starts_with(b"%I")
+priv fn Writer.regexp(mut w: Writer, content: [u8], closing: [u8]) {
+    w.open("regexp")
+    let outer = w.delimiter
+    w.delimiter = closing[0]
+    w.regexp_text(content)
+    w.delimiter = outer
+    w.regopt(closing)
+}
+
+/// Parser keeps a regexp's source, but for the backslash of an escaped
+/// delimiter that means nothing to a regexp: `/\//` is `%r{/}`.
+priv fn Writer.regexp_text(mut w: Writer, content: [u8]) {
+    let escaped: [u8] = ['\\', w.delimiter]
+    if is_regexp_operator(w.delimiter) || std.bytes.find(content, 0, content.len(), escaped) == content.len() {
+        let _ = w.strs(content, content, .Regexp)
+        return
     }
-    let elements = n.elements()
-    for i in 0..elements.len() {
-        let e = elements.at(i)
-        if self_.transcoded && words {
-            if e.as_string_node() is .Some(s) {
-                let value = s.unescaped()
-                if !std.bytes.is_ascii(value) && has_backslash(s.content_loc().as_slice()) {
-                    out.push_str(" (str?raw")
-                    bytes(mut out, s.content_loc().as_slice())
-                    bytes(mut out, value)
-                    out.push(')')
-                    continue
-                }
-            }
+    let text: Vec<u8> = Vec.with_capacity(content.len())
+    let at: u64 = 0
+    while at < content.len() {
+        if content[at] == '\\' && at + 1 < content.len() {
+            if content[at + 1] != w.delimiter { text.push('\\') }
+            text.push(content[at + 1])
+            at += 2
+        } else {
+            text.push(content[at])
+            at += 1
         }
-        // A `%I` element interpolates like a `:"..."`.
-        if self_.transcoded && interpolating_symbols {
-            if e.as_symbol_node() is .Some(y) {
-                if !std.bytes.is_ascii(y.unescaped()) {
-                    let content = y.content_loc().as_slice()
-                    match transcoded_value(self_, content, .Interp) {
-                        .Some(v) => {
-                            out.push_str(" (sym")
-                            bytes(mut out, v.view_of())
-                        }
-                        .None => {
-                            out.push_str(" (sym?raw")
-                            bytes(mut out, content)
-                            bytes(mut out, y.unescaped())
-                        }
-                    }
-                    out.push(')')
-                    continue
-                }
-            }
+    }
+    let _ = w.strs(text, text, .Regexp)
+}
+
+/// The Parser gem's `REGEXP_META_CHARACTERS`.
+priv fn is_regexp_operator(c: u8) -> bool { std.bytes.find_byte(b"\\$()*+.<>?[]^{|}", 0, 16, c) < 16 }
+
+/// The option letters, sorted and unique.
+priv fn Writer.regopt(mut w: Writer, closing: [u8]) {
+    let options: Vec<u8> = []
+    if closing.len() > 1 { options.push_bytes(closing[1..]) }
+    options.sort_unstable()
+    options.dedup()
+    w.leaf(" (regopt", options)
+    w.close()
+}
+
+priv fn Writer.array(mut w: Writer, node: prism.ArrayNode) {
+    w.open("array")
+    let elements = node.elements()
+    let opening = opening_of(node.opening_loc())
+    if w.eq.transcoded && opening.starts_with(b"%") {
+        for i in 0..elements.len() { w.word(elements.at(i), opening) }
+    } else {
+        w.children(elements)
+    }
+}
+
+/// An element of a `%` array in a transcoded file. A `%w` or `%i` one has no
+/// opening of its own, so its escapes would read as those of a `"..."`: a
+/// non-ASCII string with an escape keeps comparing its source text. A `%I`
+/// element interpolates like a `:"..."`.
+priv fn Writer.word(mut w: Writer, element: prism.Node, opening: [u8]) {
+    if element.as_string_node() is .Some(word) && (opening.starts_with(b"%w") || opening.starts_with(b"%i")) {
+        let content = word.content_loc().as_slice()
+        if !std.bytes.is_ascii(word.unescaped()) && has(content, '\\') {
+            w.leaf(" (str?raw", content)
+            w.bytes(word.unescaped())
+            w.close()
+            return
         }
-        child(self_, mut out, e)
     }
-}
-
-/// `<<~`, `<<-` or `<<` (as `~`, `-`, `<`) for a heredoc opening.
-fn heredoc_kind(opening: Option<[u8]>) -> Option<u8> {
-    let .Some(o) = opening else { return .None }
-    if !o.starts_with(b"<<") { return .None }
-    if o.len() > 2 && (o[2] == '~' || o[2] == '-') { return .Some(o[2]) }
-    .Some('<')
-}
-
-fn is_heredoc(opening: Option<[u8]>) -> bool { heredoc_kind(opening).is_some() }
-
-fn is_squiggly(opening: Option<[u8]>) -> bool {
-    match heredoc_kind(opening) {
-        .Some(k) => k == '~'
-        .None => false
+    if element.as_symbol_node() is .Some(word) && opening.starts_with(b"%I") {
+        w.out.push(' ')
+        w.sym(word.content_loc().as_slice(), word.unescaped(), .Some(.Interpolating))
+        return
     }
+    w.child(element)
 }
 
-fn is_numeric(node: prism.Node) -> bool {
-    let k = node.kind()
-    k == .IntegerNode || k == .FloatNode || k == .RationalNode || k == .ImaginaryNode
+priv fn is_numeric(node: prism.Node) -> bool {
+    match node.kind() {
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => true
+        _ => false
+    }
 }
 
 /// Parser only folds a sign into an unsigned literal: `- -1` stays
 /// `(send (int -1) :-@)`.
-fn is_unsigned(node: prism.Node) -> bool {
-    let text = node.location().as_slice()
-    text.len() > 0 && text[0] >= '0' && text[0] <= '9'
+priv fn is_unsigned(literal: prism.Node) -> bool {
+    let text = literal.location().as_slice()
+    !text.is_empty() && text[0] >= '0' && text[0] <= '9'
 }
 
 /// A unary `-` or `+` call with no operator, arguments or block.
-fn is_sign_call(call: prism.CallNode) -> bool {
+priv fn is_sign_call(call: prism.CallNode) -> bool {
     let name = call.name().as_slice()
-    (name == b"-@" || name == b"+@")
-        && call.call_operator_loc().is_none()
-        && call.arguments().is_none()
-        && call.block().is_none()
+    (name == b"-@" || name == b"+@") && call.call_operator_loc().is_none() && call.arguments().is_none() && call.block().is_none()
 }
 
 /// `+ 1`/`- 1.0` (a unary sign, then whitespace, before a numeric literal):
 /// Parser lexes it as one numeric literal. Returns the literal.
 pub fn signed_numeric(call: prism.CallNode) -> Option<prism.Node> {
-    let .Some(r) = call.receiver() else { return .None }
-    if is_numeric(r) && is_sign_call(call) && call.location().start() < r.location().start() && is_unsigned(r) {
-        return .Some(r)
-    }
-    .None
+    let literal = call.receiver()?
+    let folds = is_numeric(literal) && is_sign_call(call) && call.location().start() < literal.location().start() && is_unsigned(literal)
+    if folds { .Some(literal) } else { .None }
 }
 
-/// [`signed_numeric`] extended to postfix chains: Parser folds a spaced sign
+/// [signed_numeric] extended to postfix chains: Parser folds a spaced sign
 /// into an unsigned numeric literal before any postfix call on it, so
 /// `- 1.abs` is `(send (int -1) :abs)` where Prism has `-@` around
 /// `1.abs`. A binary `**` right above the literal stays under the sign in
@@ -2198,222 +1922,17 @@ pub fn signed_numeric(call: prism.CallNode) -> Option<prism.Node> {
 /// call (its range starts at the sign), and the literal the sign folds into.
 /// Only meaningful under parser_whitequark.
 pub fn signed_numeric_operand(call: prism.CallNode) -> Option<(prism.Node, prism.Node)> {
-    let .Some(operand) = call.receiver() else { return .None }
-    if !is_sign_call(call) || call.location().start() >= operand.location().start() { return .None }
+    if !is_sign_call(call) { return .None }
+    let operand = call.receiver()?
+    if call.location().start() >= operand.location().start() { return .None }
     let node = operand
-    let pow = false
+    let is_power = false
     while !is_numeric(node) {
-        let .Some(c) = node.as_call_node() else { return .None }
-        let .Some(r) = c.receiver() else { return .None }
-        if r.location().start() != c.location().start() { return .None }
-        pow = c.call_operator_loc().is_none() && c.name().as_slice() == b"**"
-        node = r
+        let link = node.as_call_node()?
+        let receiver = link.receiver()?
+        if receiver.location().start() != link.location().start() { return .None }
+        is_power = link.call_operator_loc().is_none() && link.name().as_slice() == b"**"
+        node = receiver
     }
-    if pow || !is_unsigned(node) { return .None }
-    .Some((operand, node))
-}
-
-/// Whether two sexps that differ bytewise are equal under Parser node `==`:
-/// alike but for `complex` literals whose imaginary parts `Complex#==` takes
-/// as equal. Length-prefixed contents (` N:...`) are compared whole, so a
-/// literal's text never reads as a `complex` node.
-fn complex_eq_sexps(a: [u8], b: [u8]) -> bool {
-    let complex: [u8] = b"(complex "
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < a.len() && j < b.len() {
-        if a[i] == '(' && a[i..].starts_with(complex) && b[j..].starts_with(complex) {
-            let .Some((x, ea)) = imag_part(a, i + complex.len()) else { return false }
-            let .Some((y, eb)) = imag_part(b, j + complex.len()) else { return false }
-            if !complex_eq(x, y) { return false }
-            i = ea
-            j = eb
-        } else if token(a, i) is .Some((_, ea)) {
-            let eb = j + (ea - i)
-            if eb > b.len() || b[j..eb] != a[i..ea] { return false }
-            i = ea
-            j = eb
-        } else if a[i] == b[j] {
-            i += 1
-            j += 1
-        } else {
-            return false
-        }
-    }
-    i == a.len() && j == b.len()
-}
-
-/// The length-prefixed token (` N:...`, see `bytes`) at `i` of a sexp: its
-/// contents' start and end.
-fn token(s: [u8], i: u64) -> Option<(u64, u64)> {
-    if i >= s.len() || s[i] != ' ' { return .None }
-    let at = i + 1
-    let n: u64 = 0
-    while at < s.len() && s[at] >= '0' && s[at] <= '9' {
-        n = n * 10 + (s[at] - '0').to_u64()
-        if n > s.len() { return .None }
-        at += 1
-    }
-    if at == i + 1 || at >= s.len() || s[at] != ':' { return .None }
-    let start = at + 1
-    if start + n > s.len() { return .None }
-    .Some((start, start + n))
-}
-
-/// The imaginary part of a `complex` literal, as `numeric` serializes it.
-enum Imag {
-    Float(f64)
-    /// Sign and magnitude (base 2**32 digits, no leading zero digits).
-    Int(bool, Vec<u32>)
-    /// Sign, numerator and denominator magnitudes.
-    Rational(bool, Vec<u32>, Vec<u32>)
-}
-
-/// `f_eqeq_p` in `Complex#==`: by `NUM2DBL` when either is a Float.
-fn complex_eq(a: Imag, b: Imag) -> bool {
-    if a is .Float(_) || b is .Float(_) { return imag_f64(a) == imag_f64(b) }
-    match a {
-        .Int(s, n) => match b {
-            .Int(t, m) => s == t && n.view_of() == m.view_of()
-            .Rational(t, m, d) => s == t && n.view_of() == m.view_of() && is_one(d.view_of())
-            .Float(_) => false
-        }
-        .Rational(s, n, d) => match b {
-            .Int(t, m) => s == t && n.view_of() == m.view_of() && is_one(d.view_of())
-            .Rational(t, m, e) => s == t && n.view_of() == m.view_of() && d.view_of() == e.view_of()
-            .Float(_) => false
-        }
-        .Float(_) => false
-    }
-}
-
-fn is_one(d: [u32]) -> bool { d.len() == 1 && d[0] == 1 }
-
-fn imag_f64(x: Imag) -> f64 {
-    match x {
-        .Float(f) => f
-        .Int(neg, n) => signed(neg, digits_f64(n.view_of()))
-        // `rb_int_fdiv_double` (the operands are reduced).
-        .Rational(neg, n, d) => signed(neg, digits_f64(n.view_of()) / digits_f64(d.view_of()))
-    }
-}
-
-fn signed(neg: bool, v: f64) -> f64 { if neg { 0.0 - v } else { v } }
-
-/// A sign, then the digit tokens.
-fn imag_int(s: [u8], i: u64) -> Option<(bool, Vec<u32>, u64)> {
-    if i + 2 > s.len() || s[i] != ' ' || (s[i + 1] != '-' && s[i + 1] != '+') { return .None }
-    let neg = s[i + 1] == '-'
-    let at = i + 2
-    let digits: Vec<u32> = []
-    while token(s, at) is .Some((start, end)) {
-        let .Some(d) = decimal(s[start..end]) else { return .None }
-        if d > 0xffff_ffff { return .None }
-        digits.push(d.to_u32())
-        at = end
-    }
-    .Some((neg, move digits, at))
-}
-
-fn decimal(s: [u8]) -> Option<u64> {
-    if s.len() == 0 { return .None }
-    let n: u64 = 0
-    for b in s {
-        if b < '0' || b > '9' { return .None }
-        let d = (b - '0').to_u64()
-        if n > (std.u64.MAX - d) / 10 { return .None }
-        n = n * 10 + d
-    }
-    .Some(n)
-}
-
-fn closes(s: [u8], i: u64) -> bool { i < s.len() && s[i] == ')' }
-
-/// Parses the numeric sexp at `i` (`(int ...)`, `(float ...)` or
-/// `(rational ...)`): the value and where it ends.
-fn imag_part(s: [u8], i: u64) -> Option<(Imag, u64)> {
-    let rest = s[i..]
-    if rest.starts_with(b"(int") {
-        let .Some((neg, n, end)) = imag_int(s, i + 4) else { return .None }
-        if !closes(s, end) { return .None }
-        return .Some((.Int(neg, move n), end + 1))
-    }
-    if rest.starts_with(b"(float") {
-        let .Some((start, end)) = token(s, i + 6) else { return .None }
-        let .Some(bits) = decimal(s[start..end]) else { return .None }
-        if !closes(s, end) { return .None }
-        return .Some((.Float(std.f64.from_bits(bits)), end + 1))
-    }
-    if rest.starts_with(b"(rational") {
-        let .Some((neg, n, end)) = imag_int(s, i + 9) else { return .None }
-        let .Some((_, d, after)) = imag_int(s, end) else { return .None }
-        if !closes(s, after) { return .None }
-        return .Some((.Rational(neg, move n, move d), after + 1))
-    }
-    .None
-}
-
-/// A non-negative integer (little-endian base 2**32 digits, no leading zero
-/// digits) as the nearest double, as Ruby converts an Integer to a Float.
-fn digits_f64(d: [u32]) -> f64 {
-    if d.len() <= 2 {
-        let a: u64 = 0
-        if d.len() == 2 { a = d[1].to_u64() << 32 }
-        if d.len() >= 1 { a = a | d[0].to_u64() }
-        return a.to_f64()
-    }
-    // Decimal digits, then the correctly rounded parse.
-    let rest: Vec<u32> = d.to_vec()
-    let dec: Vec<u8> = []
-    while std.slice.any(rest.view_of(), { x => x != 0 }) {
-        let r: u64 = 0
-        let i = rest.len()
-        while i > 0 {
-            i -= 1
-            let cur = (r << 32) | rest[i].to_u64()
-            rest[i] = (cur / 10).to_u32()
-            r = cur % 10
-        }
-        dec.push('0' + r.to_u8())
-    }
-    let n = dec.len()
-    let ordered: Vec<u8> = Vec.with_capacity(n)
-    for i in 0..n { ordered.push(dec[n - 1 - i]) }
-    let .Some(text) = rs.bytes.utf8(ordered.view_of()) else { return std.f64.INFINITY }
-    match rs.text.parse_f64(text) {
-        .Ok(v) => v
-        .Err(_) => std.f64.INFINITY
-    }
-}
-
-fn int_digits(mut out: Vec<u8>, v: prism.Integer, negate: bool) {
-    let (neg, digits) = v.to_u32_digits()
-    // Drop leading zero digits so equal values serialize alike.
-    let len = digits.len()
-    while len > 0 && digits[len - 1] == 0 { len -= 1 }
-    out.push_str(if (neg != negate) && len > 0 { " -" } else { " +" })
-    for i in 0..len {
-        let text: Vec<u8> = []
-        push_number(mut text, digits[i].to_u64())
-        bytes(mut out, text.view_of())
-    }
-}
-
-fn float_bits(mut out: Vec<u8>, f: f64) {
-    // `-0.0.eql?(0.0)`, and both hash alike.
-    let value = if f == 0.0 { 0.0 } else { f }
-    let text: Vec<u8> = []
-    push_number(mut text, value.to_bits())
-    bytes(mut out, text.view_of())
-}
-
-/// Parser's `regopt`: the option letters, sorted and unique.
-fn regopt(mut out: Vec<u8>, closing: [u8]) {
-    let opts: Vec<u8> = []
-    if closing.len() > 1 { opts.push_bytes(closing[1..]) }
-    opts.sort_unstable()
-    opts.dedup()
-    out.push_str(" (regopt")
-    bytes(mut out, opts.view_of())
-    out.push(')')
+    if is_power || !is_unsigned(node) { .None } else { .Some((operand, node)) }
 }

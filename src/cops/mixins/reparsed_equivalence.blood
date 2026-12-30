@@ -1,64 +1,55 @@
-/// `ReparsedEquivalence`: verifies that corrections leave the AST
-/// unchanged, by reparsing. Only `verified_by_reparse` with the default
-/// hooks (no `normalize_reparsed_ast`/`preprocess_reparsed_source`) is
-/// ported so far, with `oversized: :report` ([verified_by_reparse]) or
-/// `:verify` ([Options.oversized_verify]), for removals ([Item]) or
-/// replacements ([Correction], [verified_corrections]).
-/// Used by `Style/MethodCallWithoutArgsParentheses` (removing `()`),
-/// `Style/RedundantLineContinuation` (removing a `\`, with
-/// [Options.ignore_layout]) and `Style/MethodCallWithArgsParentheses`
-/// (`foo(a)` to `foo a`, with [Options.ignore_layout]).
+/// `ReparsedEquivalence`: verifies that corrections leave the AST unchanged,
+/// by reparsing. Covers `verified_by_reparse` with the default hooks (no
+/// `normalize_reparsed_ast` or `preprocess_reparsed_source`), for removals
+/// ([Item]) and replacements ([Correction]).
 ///
 /// Upstream compares Parser ASTs (`==`: types and children, no locations).
-/// This port reparses with Prism (with the target Ruby's syntax version, so
-/// that `it` resolves as upstream's parser would) and compares the trees
-/// node by node: kind, shape, and each node's own source text (what its
-/// children and comments do not cover: names, operators, keywords, literal
-/// text), with the parentheses of a call or `yield` left out (Parser does
-/// not record them), a heredoc's body and terminator compared with the
-/// heredoc (not with the node whose range happens to hold them), a numbered
-/// parameters node compared by its count (Prism locates it at the whole
-/// block), and `__LINE__` standing for its line number (Parser's `int`). The
-/// removed `()` only ever belong to the call's own text, so identical trees
-/// compare equal, and a reparse that Parser would see differently (a call
-/// becoming a local variable, a following operator becoming an argument)
-/// does not.
+/// This reparses with Prism, in the target Ruby's syntax so that `it` resolves
+/// as upstream's parser would, and compares the trees node by node: kind,
+/// shape, and each node's own text, which is what its children and the
+/// comments leave of it (names, operators, keywords, literal text). In that
+/// text:
 ///
-/// Everything is compared on the source as Parser's buffer holds it
-/// (UTF-8, LF line endings). Upstream quirks reproduced:
+/// * the parentheses of a call or `yield` are left out, as Parser does not
+///   record them;
+/// * a heredoc's body and terminator count with the heredoc, not with the node
+///   whose range happens to hold them;
+/// * a numbered parameters node counts by its maximum, as Prism locates it at
+///   the whole block;
+/// * `__LINE__` stands for its line number (Parser's `int`).
+///
+/// Everything is compared on the source as Parser's buffer holds it (UTF-8,
+/// LF line endings). Upstream quirks reproduced:
 ///
 /// * The corrected scope fragment is cut from the corrected source with a
 ///   length delta against `raw_source`, which still has its CRLFs, so in a
-///   CRLF file every fragment loses that many trailing characters (and
-///   fails to verify).
-/// * The whole corrected file is the buffer's UTF-8 text, still carrying
-///   the file's encoding magic comment, so Parser decodes it a second time:
+///   CRLF file every fragment loses that many trailing characters (and fails
+///   to verify).
+/// * The whole corrected file is the buffer's UTF-8 text, still carrying the
+///   file's encoding magic comment, so Parser decodes it a second time:
 ///   non-ASCII text in a non-UTF-8 file no longer compares equal.
 /// * Below Ruby 3.3 (Parser's grammar), a command's first argument in
-///   parentheses after a space (`foo (a; b)`, `foo (a;)`, `foo (a` +
-///   blank line + `)`) must hold a single statement followed by at most one
-///   newline token, or Parser fails to parse the reparse
-///   ([ParenArgCheck]).
-/// * A scope fragment of a binary (`# encoding: binary`) file is parsed
-///   as UTF-8 (it has no magic comment): invalid UTF-8 anywhere in it
-///   raises `EncodingError`, and its non-ASCII strings and symbols are
-///   UTF-8 where the original tree's are binary, so they never compare
-///   equal (unless the original side is reparsed too, for `__LINE__`).
-/// * With `parser_whitequark`, an identifier starting with a non-ASCII
-///   capital is a method name (Prism: a constant), so a `ConstantReadNode`
-///   so named compares as a call.
+///   parentheses after a space must hold a single statement followed by at
+///   most one newline token ([ParenthesizedArgument]).
+/// * A scope fragment of a binary (`# encoding: binary`) file is parsed as
+///   UTF-8 (it has no magic comment): invalid UTF-8 anywhere in it raises
+///   `EncodingError`, and its non-ASCII strings and symbols are UTF-8 where
+///   the original tree's are binary, so they never compare equal (unless the
+///   original side is reparsed too, for `__LINE__`).
+/// * With `parser_whitequark`, an identifier starting with a non-ASCII capital
+///   is a method name (Prism: a constant), so a `ConstantReadNode` so named
+///   compares as a call.
 /// * With `parser_whitequark`, a leading-dot (`.`/`&.`) line continues the
-///   previous expression across lines holding only whitespace (and comment
-///   lines), as long as no line is empty; Prism rejects that. Such
-///   whitespace lines are reparsed as comments ([whitequark_leading_dots]).
+///   previous expression across lines of whitespace, which Prism rejects
+///   ([Parser.join_leading_dots]).
 namespace rn.cops.mixins.reparsed_equivalence
 
-/// `MAX_VERIFICATION_FRAGMENT_SIZE`.
-pub const MAX_VERIFICATION_FRAGMENT_SIZE: u64 = 65536
+/// In characters.
+const MAX_VERIFICATION_FRAGMENT_SIZE: u64 = 65536
 
-/// A correction to verify: removing the raw byte range `begin..end`,
-/// inside `scope` (the raw byte range of its `reparse_scope` node; `None`
-/// for the whole file).
+/// A correction to verify: removing the raw byte range `begin..end`, inside
+/// `scope` (the raw byte range of its `reparse_scope` node; `None` for the
+/// whole file).
 @derive(Copy)
 pub struct Item {
     pub begin: u64
@@ -66,995 +57,877 @@ pub struct Item {
     pub scope: Option<(u64, u64)>
 }
 
-/// How upstream parses: the syntax version and engine.
-@derive(Copy)
-pub struct Parser {
-    pub version: prism.Version
-    pub whitequark: bool
-    /// The target Ruby version (`Config#target_ruby_version`): the Parser
-    /// gem's grammar below 3.3 ([ParenArgCheck]).
-    pub target: f64
-}
-
-/// For a configuration (`Config#target_ruby_version`,
-/// `Config#parser_engine`).
-pub fn Parser.for_config(config: rn.config.config.Config) -> Parser {
-    let target = config.target_ruby_version()
-    // Parser's `Ruby34` grammar (parser_whitequark) has no implicit `it`
-    // parameter (`Config#it_block`): `it` stays a method call, as in
-    // Prism's 3.3 syntax (a 3.4 reparse rejects `{ |a| it() }` -> `it`).
-    let version = if target < 3.4 || !config.it_block() {
-        prism.Version.CRuby3_3
-    } else if target < 3.5 {
-        prism.Version.CRuby3_4
-    } else if target < 4.1 {
-        prism.Version.CRuby4_0
-    } else {
-        prism.Version.CRuby4_1
-    }
-    Parser { version, whitequark: config.parser_engine() == "parser_whitequark", target }
-}
-
-/// How a cop calls `verified_by_reparse`, and how its trees compare.
-@derive(Copy)
-pub struct Options {
-    /// `oversized: :verify`: reparse scopes above
-    /// [MAX_VERIFICATION_FRAGMENT_SIZE] too (`:report`, the default,
-    /// accepts their items unverified).
-    pub oversized_verify: bool
-    /// Leave whitespace and line continuations (`\` + newline) out of the
-    /// own text of every node but a literal's (string, symbol, regexp,
-    /// xstring, whose content is compared exactly, heredoc bodies
-    /// included). For corrections that only change layout (removing a line
-    /// continuation), where the Parser AST does not record whitespace.
-    pub ignore_layout: bool
-}
-
-pub fn Options.default() -> Options { Options { oversized_verify: false, ignore_layout: false } }
-
-/// A correction to verify: replacing each raw byte range `begin..end` with
-/// its text (UTF-8, as upstream's corrector writes it), inside `scope` (as
+/// A correction to verify: replacing each raw byte range `begin..end` with its
+/// text (UTF-8, as upstream's corrector writes it), inside `scope` (as
 /// [Item.scope]).
 pub struct Correction {
     pub edits: Vec<(u64, u64, Vec<u8>)>
     pub scope: Option<(u64, u64)>
 }
 
-/// `verified_by_reparse(items)` (`oversized: :report`), for removals.
+/// How a cop calls `verified_by_reparse`, and how its trees compare.
+@derive(Copy)
+pub struct Options {
+    /// `oversized: :verify`: reparse scopes above
+    /// [MAX_VERIFICATION_FRAGMENT_SIZE] too (`:report`, the default, accepts
+    /// their items unverified).
+    pub oversized_verify: bool
+    /// Leave whitespace and line continuations out of the own text of every
+    /// node but a string, symbol, regexp or xstring. For corrections that only
+    /// change layout, which the Parser AST does not record.
+    pub ignore_layout: bool
+}
+
+pub fn Options.default() -> Options { Options { oversized_verify: false, ignore_layout: false } }
+
+/// How upstream parses: the syntax version and engine.
+@derive(Copy)
+pub struct Parser {
+    pub version: prism.Version
+    pub whitequark: bool
+    /// `Config#target_ruby_version`, which picks the Parser gem's grammar.
+    pub target: f64
+}
+
+pub fn Parser.for_config(config: rn.config.config.Config) -> Parser {
+    let target = config.target_ruby_version()
+    // Parser's `Ruby34` grammar (parser_whitequark) has no implicit `it`
+    // parameter (`Config#it_block`): `it` stays a method call, as in Prism's
+    // 3.3 syntax (a 3.4 reparse rejects `{ |a| it() }` -> `it`).
+    let version: prism.Version = if target < 3.4 || !config.it_block() {
+        .CRuby3_3
+    } else if target < 3.5 {
+        .CRuby3_4
+    } else if target < 4.1 {
+        .CRuby4_0
+    } else {
+        .CRuby4_1
+    }
+    Parser { version, whitequark: config.parser_engine() == "parser_whitequark", target }
+}
+
+/// `verified_by_reparse(items)`, for removals.
 pub fn verified_by_reparse(source: rn.source.SourceFile, parser: Parser, items: [Item]) -> Vec<Item> needs { prism.C, std.sys.Env } {
     verified_by_reparse_with(source, parser, items, Options.default())
 }
 
-/// `verified_by_reparse(items, oversized:)`, for removals, with [Options].
-/// An item's range may lie outside its scope (upstream's
-/// `corrected_scope_fragment` then cuts the fragment off by the edits'
-/// length delta all the same).
-pub fn verified_by_reparse_with(source: rn.source.SourceFile, parser: Parser, items: [Item], opts: Options) -> Vec<Item> needs { prism.C, std.sys.Env } {
-    let out: Vec<Item> = []
-    if items.len() == 0 { return move out }
-    let corrections: Vec<Correction> = Vec.with_capacity(items.len())
-    for i in items {
-        let edits: Vec<(u64, u64, Vec<u8>)> = []
-        let empty: Vec<u8> = []
-        edits.push((i.begin, i.end, move empty))
-        corrections.push(Correction { edits: move edits, scope: i.scope })
-    }
-    for k in verified_corrections(source, parser, corrections, opts) { out.push(items[k]) }
-    move out
+/// `verified_by_reparse(items, oversized:)`, for removals. An item's range may
+/// lie outside its scope.
+pub fn verified_by_reparse_with(source: rn.source.SourceFile, parser: Parser, items: [Item], options: Options) -> Vec<Item> needs { prism.C, std.sys.Env } {
+    let corrections = [Correction { edits: [(item.begin, item.end, [])], scope: item.scope } for item in items]
+    [items[i] for i in verified_corrections(source, parser, corrections, options)]
 }
 
-priv fn scope_key(scope: Option<(u64, u64)>) -> (u64, u64) {
-    if scope is .Some(s) { s } else { (std.u64.MAX, std.u64.MAX) }
+/// `verified_by_reparse(items, oversized:)` for replacements: the indices of
+/// the verified ones, in upstream's order (by scope, in first-seen order).
+pub fn verified_corrections(source: rn.source.SourceFile, parser: Parser, corrections: [Correction], options: Options) -> Vec<u64> needs { prism.C, std.sys.Env } {
+    let verified: Vec<u64> = []
+    if corrections.is_empty() { return move verified }
+    let verifier = Verifier.new(source, parser, options, corrections)
+    let groups = scope_groups(corrections)
+    let originals = verifier.originals(groups)
+    for i in 0..groups.len() {
+        let scope = groups[i].scope
+        if verifier.trusts(scope) {
+            for item in groups[i].items { verified.push(item) }
+        } else if originals[i] is .Some(original) {
+            verifier.verify(scope, original, groups[i].items, mut verified)
+        }
+    }
+    move verified
 }
 
-/// `verified_by_reparse(items, oversized:)` for corrections made of
-/// replacements: the indices of the verified ones, in upstream's order
-/// (scope groups in first-seen order).
-pub fn verified_corrections(source: rn.source.SourceFile, parser: Parser, items: [Correction], opts: Options) -> Vec<u64> needs { prism.C, std.sys.Env } {
-    let out: Vec<u64> = []
-    if items.len() == 0 { return move out }
-    let v = Verifier.new(source, parser, opts)
-    v.precompute(items)
-    // scope_groups, in first-seen order.
-    let order: Vec<Option<(u64, u64)>> = []
-    let groups: Vec<Vec<u64>> = []
-    let index: Map<(u64, u64), u64> = Map.new()
-    for k in 0..items.len() {
-        let key = scope_key(items[k].scope)
-        if index.get_cloned(key) is .Some(g) {
-            groups[g].push(k)
+/// The corrections (by index) that share a scope.
+struct Group {
+    scope: Option<(u64, u64)>
+    items: Vec<u64>
+}
+
+/// `scope_groups`, in first-seen order.
+priv fn scope_groups(corrections: [Correction]) -> Vec<Group> {
+    let groups: Vec<Group> = []
+    let seen: Map<(u64, u64), u64> = Map.new()
+    for i in 0..corrections.len() {
+        let scope = corrections[i].scope
+        let key = scope ?? (std.u64.MAX, std.u64.MAX)
+        if seen.get_cloned(key) is .Some(group) {
+            groups[group].items.push(i)
         } else {
-            index.insert(key, order.len())
-            order.push(items[k].scope)
-            let group: Vec<u64> = []
-            group.push(k)
-            groups.push(move group)
+            seen.insert(key, groups.len())
+            groups.push(Group { scope, items: [i] })
         }
     }
-    for g in 0..order.len() {
-        let scope = order[g]
-        if !opts.oversized_verify && v.too_large(scope) {
-            for k in groups[g] { out.push(k) }
-        } else {
-            v.verified_subset(scope, items, groups[g], mut out)
-        }
-    }
-    move out
+    move groups
 }
 
 struct Verifier {
     source: view rn.source.SourceFile
     parser: Parser
-    opts: Options
-    /// `Buffer#source` (UTF-8, LF); empty when that is `raw`.
-    converted: Vec<u8>
-    /// The raw offset of each byte of `converted`.
-    map: Vec<u32>
-    mapped: bool
-    /// CRLFs in the raw source (`raw_source.length - buffer.length`).
-    crlf: u64
-    originals: Map<(u64, u64), Option<Vec<u64>>>
+    options: Options
+    corrections: [Correction]
+    /// `Buffer#source` with the raw offset of each of its bytes, when it is
+    /// not the raw source.
+    converted: Option<(Vec<u8>, Vec<u32>)>
+    /// CRLFs in the raw source: `raw_source.length - buffer.length`.
+    crlfs: u64
 }
 
-priv fn Verifier.new(source: rn.source.SourceFile, parser: Parser, opts: Options) -> Verifier {
-    let converted: Vec<u8> = []
-    let map: Vec<u32> = []
-    let mapped = false
-    match move source.buffer_source() {
-        Option.Some(pair) => {
-            let (text, offsets) = move pair
-            converted = move text
-            map = move offsets
-            mapped = true
-        }
-        Option.None => {}
-    }
-    let crlf: u64 = 0
-    let raw: [u8] = source.raw
-    let n = raw.len()
-    let i: u64 = 0
-    while i < n {
-        i = std.bytes.find_byte(raw, i, n, '\r')
-        if i + 1 < n && raw[i + 1] == '\n' { crlf += 1 }
-        i += 1
-    }
-    Verifier { source, parser, opts, converted: move converted, map: move map, mapped, crlf, originals: Map.new() }
+priv fn Verifier.new(source: rn.source.SourceFile, parser: Parser, options: Options, corrections: [Correction]) -> Verifier {
+    let converted = source.buffer_source()
+    let crlfs = if converted.is_some() { count_crlfs(source.raw) } else { 0 }
+    Verifier { source, parser, options, corrections, converted: move converted, crlfs }
 }
 
-priv fn Verifier.buffer(self_: Verifier) -> [u8] from { self_ } {
-    if self_.mapped { self_.converted.view_of() } else { self_.source.raw.view_of() }
+priv fn count_crlfs(raw: [u8]) -> u64 {
+    let count: u64 = 0
+    let at = std.bytes.find(raw, 0, raw.len(), b"\r\n")
+    while at < raw.len() {
+        count += 1
+        at = std.bytes.find(raw, at + 2, raw.len(), b"\r\n")
+    }
+    count
 }
 
-/// The in-context trees of the scopes that need them, from one parse.
-priv fn Verifier.precompute(mut self_: Verifier, items: [Correction]) needs { prism.C } {
-    // Buffer range -> raw range.
-    let wanted: Map<(u64, u64), (u64, u64)> = Map.new()
-    let buffer_ranges: Vec<(u64, u64)> = []
-    for i in 0..items.len() {
-        if items[i].scope is .Some(s) {
-            let key = (self_.pos(s.0), self_.pos(s.1))
-            if !self_.has_line(s) {
-                if wanted.get_cloned(key).is_none() { buffer_ranges.push(key) }
-                wanted.insert(key, s)
-            }
-        }
-    }
-    if buffer_ranges.len() == 0 { return }
-    let binary = self_.binary()
-    let found: Map<(u64, u64), Vec<u64>> = Map.new()
-    {
-        let buffer = self_.buffer()
-        let fixed = whitequark_leading_dots(buffer, self_.parser, binary) ?? []
-        let tree = prism.parse_with_options(if fixed.len() > 0 { fixed.view_of() } else { buffer }, parse_options(self_.parser, binary))
-        let comments = comment_ranges(tree)
-        let x = rn.cops.nodes.NodeIndex.of_tree(tree)
-        let kinds: [prism.Kind; 4] = [prism.Kind.DefNode, prism.Kind.ClassNode, prism.Kind.ModuleNode, prism.Kind.SingletonClassNode]
-        for id in x.ids_of_any(kinds) {
-            let node = x.node(id)
-            let l = node.location()
-            let r = (l.start(), l.end())
-            if wanted.get_cloned(r).is_some() && found.get_view(r).is_none() {
-                let sig = node_signature(buffer, comments, self_.parser.whitequark, self_.opts.ignore_layout, node)
-                found.insert(r, move sig)
-            }
-        }
-    }
-    for key in buffer_ranges {
-        let .Some(raw) = wanted.get_cloned(key) else { continue }
-        let sig: Option<Vec<u64>> = if found.get_view(key) is .Some(f) { .Some(f.to_owned()) } else { .None }
-        self_.originals.insert(raw, move sig)
-    }
+priv fn Verifier.buffer(verifier: Verifier) -> [u8] from { verifier } {
+    if verifier.converted is .Some((text, _)) { text } else { verifier.source.raw }
 }
 
-/// Whether the scope's source contains `__LINE__` (its original side is
-/// reparsed standalone).
-priv fn Verifier.has_line(self_: Verifier, scope: (u64, u64)) -> bool {
-    let bb = self_.pos(scope.0)
-    let be = self_.pos(scope.1)
-    let text = self_.buffer()[bb..be]
-    let n = text.len()
-    let i: u64 = 0
-    while i + 8 <= n {
-        i = std.bytes.find_byte(text, i, n, '_')
-        if i + 8 <= n && text[i..i + 8] == b"__LINE__" { return true }
-        i += 1
-    }
-    false
+/// A raw byte range as a range of the buffer.
+priv fn Verifier.range(verifier: Verifier, raw: (u64, u64)) -> (u64, u64) {
+    let .Some((_, offsets)) = verifier.converted else { return raw }
+    (
+        std.slice.partition_point(offsets, { offset => offset.to_u64() < raw.0 }),
+        std.slice.partition_point(offsets, { offset => offset.to_u64() < raw.1 }),
+    )
 }
 
-priv fn Verifier.binary(self_: Verifier) -> bool { self_.source.encoding().is_binary() }
+priv fn Verifier.is_binary(verifier: Verifier) -> bool { verifier.source.encoding().is_binary() }
 
-/// The buffer offset of a raw offset.
-priv fn Verifier.pos(self_: Verifier, raw: u64) -> u64 {
-    if !self_.mapped { return raw }
-    let lo: u64 = 0
-    let hi = self_.map.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if self_.map[mid].to_u64() < raw { lo = mid + 1 } else { hi = mid }
-    }
-    lo
-}
-
-priv fn Verifier.too_large(self_: Verifier, scope: Option<(u64, u64)>) -> bool {
+/// Whether the scope is too large to reparse, and its items are accepted.
+priv fn Verifier.trusts(verifier: Verifier, scope: Option<(u64, u64)>) -> bool {
+    if verifier.options.oversized_verify { return false }
+    let (begin, end) = scope ?? (0, verifier.source.raw.len())
+    let uncounted = if scope.is_none() { verifier.crlfs } else { 0 }
     // Characters never outnumber bytes.
-    let bytes = if scope is .Some(s) { s.1 - s.0 } else { self_.source.raw.len() + self_.crlf }
-    if bytes <= MAX_VERIFICATION_FRAGMENT_SIZE { return false }
-    let idx = self_.source.line_index()
-    let size = if scope is .Some(s) { idx.char_len(s.0, s.1) } else { idx.char_len(0, self_.source.raw.len()) + self_.crlf }
-    size > MAX_VERIFICATION_FRAGMENT_SIZE
+    end - begin + uncounted > MAX_VERIFICATION_FRAGMENT_SIZE
+        && verifier.source.line_index().char_len(begin, end) + uncounted > MAX_VERIFICATION_FRAGMENT_SIZE
 }
 
-priv fn Verifier.verified_subset(mut self_: Verifier, scope: Option<(u64, u64)>, items: [Correction], group: [u64], mut out: Vec<u64>) needs { prism.C, std.sys.Env } {
-    if self_.corrections_verify(scope, items, group) {
-        for k in group { out.push(k) }
+/// `normalized_original` for each group: the signature its corrected source
+/// must have. One parse of the file serves every scope, except those with a
+/// `__LINE__`, which are reparsed alone so that the fragments' lines agree.
+priv fn Verifier.originals(verifier: Verifier, groups: [Group]) -> Vec<Option<Vec<u64>>> needs { prism.C } {
+    let originals: Vec<Option<Vec<u64>>> = Vec.with_capacity(groups.len())
+    let file: Option<u64> = .None
+    let scopes: Map<(u64, u64), u64> = Map.new()
+    for i in 0..groups.len() {
+        originals.push(.None)
+        if verifier.trusts(groups[i].scope) { continue }
+        let .Some(scope) = groups[i].scope else {
+            file = .Some(i)
+            continue
+        }
+        let (begin, end) = verifier.range(scope)
+        let text = verifier.buffer()[begin..end]
+        if !mentions_line(text) {
+            scopes.insert((begin, end), i)
+        } else if !verifier.is_binary() || is_utf8(text) {
+            originals[i] = verifier.fragment_reading().signature(text)
+        }
+    }
+    if file.is_some() || !scopes.is_empty() { verifier.sign_in_place(verifier.buffer(), file, scopes, mut originals) }
+    move originals
+}
+
+/// Signs the whole file, for the group `file`, and the definitions at
+/// `scopes` (each with its group).
+priv fn Verifier.sign_in_place(verifier: Verifier, text: [u8], file: Option<u64>, scopes: Map<(u64, u64), u64>, mut originals: Vec<Option<Vec<u64>>>) needs { prism.C } {
+    let reading = verifier.file_reading()
+    let tree = reading.parse(text)
+    if reading.parser.join_leading_dots(tree) is .Some(joined) {
+        verifier.sign_in_place(joined, file, scopes, mut originals)
         return
     }
-    if group.len() == 1 { return }
-    let half = group.len() / 2
-    self_.verified_subset(scope, items, group[..half], mut out)
-    self_.verified_subset(scope, items, group[half..], mut out)
+    let comments = comment_ranges(tree)
+    if file is .Some(group) && reading.parser.accepts(tree) { originals[group] = .Some(reading.sign(tree.node(), comments)) }
+    if scopes.is_empty() { return }
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    for id in nodes.ids_of_any([.DefNode, .ClassNode, .ModuleNode, .SingletonClassNode]) {
+        let node = nodes.node(id)
+        let location = node.location()
+        if scopes.get_cloned((location.start(), location.end())) is .Some(group) {
+            originals[group] = .Some(reading.sign(node, comments))
+        }
+    }
 }
 
-/// `(begin, end, item, edit)` of one replacement, in buffer offsets.
+priv fn mentions_line(text: [u8]) -> bool { std.bytes.find(text, 0, text.len(), b"__LINE__") < text.len() }
+
+priv fn is_utf8(text: [u8]) -> bool { (try std.bytes.validate_utf8(text)) is .Ok(_) }
+
+/// Adds the items that verify to `verified`, trying them all at once and then
+/// by halves.
+priv fn Verifier.verify(verifier: Verifier, scope: Option<(u64, u64)>, original: [u64], items: [u64], mut verified: Vec<u64>) needs { prism.C, std.sys.Env } {
+    if verifier.preserves(scope, original, items) {
+        for item in items { verified.push(item) }
+    } else if items.len() > 1 {
+        let half = items.len() / 2
+        verifier.verify(scope, original, items[..half], mut verified)
+        verifier.verify(scope, original, items[half..], mut verified)
+    }
+}
+
+/// Whether the scope with all of `items` corrected still has the signature
+/// `original`.
+priv fn Verifier.preserves(verifier: Verifier, scope: Option<(u64, u64)>, original: [u64], items: [u64]) -> bool needs { prism.C, std.sys.Env } {
+    let .Some(edits) = verifier.edits(items) else { return false }
+    let signature = if scope is .Some(range) {
+        verifier.corrected_fragment_signature(verifier.range(range), edits)
+    } else {
+        verifier.corrected_file_signature(edits)
+    }
+    if signature is .Some(corrected) { corrected[..] == original } else { false }
+}
+
+/// A replacement, in buffer offsets.
 @derive(Copy)
 struct Edit {
     begin: u64
     end: u64
-    item: u64
-    at: u64
-}
-
-priv fn ordering(c: i32) -> std.Ordering {
-    if c < 0 { std.Ordering.Less } else if c > 0 { std.Ordering.Greater } else { std.Ordering.Equal }
-}
-
-priv fn compare_bytes(a: [u8], b: [u8]) -> i32 {
-    let n = std.num.min(a.len(), b.len())
-    for i in 0..n {
-        if a[i] < b[i] { return -1 }
-        if a[i] > b[i] { return 1 }
-    }
-    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
-}
-
-priv fn edit_order(a: Edit, b: Edit, items: [Correction]) -> i32 {
-    if a.begin != b.begin { return if a.begin < b.begin { -1 } else { 1 } }
-    if a.end != b.end { return if a.end < b.end { -1 } else { 1 } }
-    compare_bytes(items[a.item].edits[a.at].2, items[b.item].edits[b.at].2)
-}
-
-/// Characters of `t` (bytes for a binary file).
-priv fn chars(t: [u8], binary: bool) -> u64 {
-    if binary { return t.len() }
-    let n: u64 = 0
-    for c in t { if (c & 0xC0u8) != 0x80u8 { n += 1 } }
-    n
-}
-
-/// The byte offset of character `n` of `t`, or its length.
-priv fn byte_at(t: [u8], n: u64, binary: bool) -> u64 {
-    if binary { return std.num.min(n, t.len()) }
-    let seen: u64 = 0
-    for i in 0..t.len() {
-        if (t[i] & 0xC0u8) != 0x80u8 {
-            if seen == n { return i }
-            seen += 1
-        }
-    }
-    t.len()
-}
-
-priv fn Verifier.corrections_verify(mut self_: Verifier, scope: Option<(u64, u64)>, items: [Correction], group: [u64]) -> bool needs { prism.C, std.sys.Env } {
-    let edits: Vec<Edit> = []
-    let sorted = true
-    for k in group {
-        for at in 0..items[k].edits.len() {
-            let b = items[k].edits[at].0
-            let e = items[k].edits[at].1
-            let edit = Edit { begin: self_.pos(b), end: self_.pos(e), item: k, at }
-            if edits.len() > 0 && edit_order(edits[edits.len() - 1], edit, items) > 0 { sorted = false }
-            edits.push(edit)
-        }
-    }
-    if !sorted { edits.sort_by({ a, b => ordering(edit_order(a, b, items)) }) }
-    let kept: Vec<Edit> = Vec.with_capacity(edits.len())
-    for e in edits {
-        if kept.len() > 0 {
-            let last = kept[kept.len() - 1]
-            if edit_order(last, e, items) == 0 { continue }
-            if e.begin < last.end { return false }  // Parser::ClobberingError
-        }
-        kept.push(e)
-    }
-    let binary = self_.binary()
-    let buffer = self_.buffer()
-    let corrected: Vec<u8> = Vec.with_capacity(buffer.len())
-    let cursor: u64 = 0
-    for e in kept {
-        corrected.push_bytes(buffer[cursor..e.begin])
-        corrected.push_bytes(items[e.item].edits[e.at].2)
-        cursor = e.end
-    }
-    corrected.push_bytes(buffer[cursor..])
-    let utf8_values = false
-    if scope is .Some(s) {
-        // corrected_scope_fragment: `corrected[scope.begin_pos...
-        // (scope.end_pos + delta)]` in characters, where the delta is
-        // against `raw_source`, so it also counts the raw source's CRs.
-        let bb = self_.pos(s.0)
-        let be = self_.pos(s.1)
-        let begin = chars(buffer[..bb], binary)
-        let end = chars(buffer[..be], binary).to_i64() + chars(corrected, binary).to_i64()
-            - chars(buffer, binary).to_i64()
-            - self_.crlf.to_i64()
-        let from = byte_at(corrected, begin, binary)
-        let to = if end <= begin.to_i64() { from } else { byte_at(corrected, end.to_u64(), binary) }
-        let fragment = corrected[from..to].to_vec()
-        corrected = move fragment
-        // `parse` forces the fragment (no magic comment) to UTF-8;
-        // `Buffer#source=` raises `EncodingError` on invalid bytes.
-        if binary && rs.bytes.utf8(corrected).is_none() { return false }
-        // A binary file's tree holds binary strings and symbols; the
-        // fragment's are UTF-8, so non-ASCII ones never compare equal,
-        // unless the original side was reparsed (`__LINE__`) as UTF-8 too.
-        utf8_values = binary && !self_.has_line(s)
-    } else if self_.source.encoding() != rn.source.encodings.Encoding.UTF_8 {
-        // The magic comment makes Parser decode the UTF-8 text again.
-        let again = rn.source.SourceFile.from_bytes(self_.source.path.clone(), move corrected)
-        if again.encoding_error().is_some() { return false }
-        let decoded: Vec<u8> = []
-        match move again.buffer_source() {
-            Option.Some(pair) => {
-                let (text, _) = move pair
-                decoded = move text
-            }
-            Option.None => { decoded = again.raw.clone() }
-        }
-        corrected = move decoded
-    }
-    self_.original(scope)
-    let key = scope_key(scope)
-    let magic = scope.is_none() && binary
-    let sig = signature_checked(corrected, self_.parser, scope.is_some(), magic, self_.opts.ignore_layout, utf8_values)
-    let .Some(new_sig) = sig else { return false }
-    if self_.originals.get_view(key) is .Some(o) && o is .Some(original) { new_sig == original } else { false }
-}
-
-/// `normalized_original`: caches the original side's tree.
-priv fn Verifier.original(mut self_: Verifier, scope: Option<(u64, u64)>) needs { prism.C } {
-    let key = scope_key(scope)
-    if self_.originals.get_view(key).is_some() { return }
-    let sig: Option<Vec<u64>> = if scope is .Some(s) {
-        let bb = self_.pos(s.0)
-        let be = self_.pos(s.1)
-        let text = self_.buffer()[bb..be]
-        // Only reached with `__LINE__` (see `precompute`): reparsed
-        // standalone, so fragment lines cancel out; as UTF-8, so a
-        // binary file's invalid bytes raise `EncodingError`.
-        if self_.binary() && rs.bytes.utf8(text).is_none() { .None } else { signature_with(text, self_.parser, true, false, self_.opts.ignore_layout) }
-    } else {
-        signature_with(self_.buffer(), self_.parser, false, self_.binary(), self_.opts.ignore_layout)
-    }
-    self_.originals.insert(key, move sig)
-}
-
-/// Parses as UTF-8 (the buffer's text, a fragment without the magic
-/// comment), or with `magic` as the encoding magic comment says (a binary
-/// file's buffer holds its raw bytes).
-priv fn parse_options(parser: Parser, magic: bool) -> prism.ParseOptions {
-    let opts = prism.Options.default().version(parser.version)
-    if magic {
-        opts.build()
-    } else {
-        opts.encoding("UTF-8").encoding_locked(true).build()
-    }
-}
-
-/// The comments' ranges, sorted.
-priv fn comment_ranges(tree: prism.Tree) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    let sorted = true
-    let last: u64 = 0
-    for c in tree.comments() {
-        let l = c.location()
-        if l.start() < last { sorted = false }
-        last = l.start()
-        out.push((l.start(), l.end()))
-    }
-    if !sorted { out.sort() }
-    move out
-}
-
-/// The tree of `text` (`None` unless it parses without errors): the
-/// whole program, or with `single` its only top-level node (Parser's
-/// root; several statements make a `begin`, which never equals a scope
-/// node).
-pub fn signature(text: [u8], parser: Parser, single: bool, magic: bool) -> Option<Vec<u64>> needs { prism.C } {
-    signature_with(text, parser, single, magic, false)
-}
-
-/// [signature], with [Options.ignore_layout].
-pub fn signature_with(text: [u8], parser: Parser, single: bool, magic: bool, ignore_layout: bool) -> Option<Vec<u64>> needs { prism.C } {
-    signature_checked(text, parser, single, magic, ignore_layout, false)
-}
-
-/// [signature_with]; with `utf8_values`, `None` too when a string or
-/// symbol value is non-ASCII (see [non_ascii_value]).
-priv fn signature_checked(text: [u8], parser: Parser, single: bool, magic: bool, ignore_layout: bool, utf8_values: bool) -> Option<Vec<u64>> needs { prism.C } {
-    let fixed = whitequark_leading_dots(text, parser, magic) ?? []
-    let text: [u8] = if fixed.len() > 0 { fixed.view_of() } else { text }
-    let tree = prism.parse_with_options(text, parse_options(parser, magic))
-    if !tree.is_success() { return .None }
-    if parser.whitequark && parser.target < 3.3 {
-        let check = ParenArgCheck { text, skips_blank_lines: parser.target >= 2.7, rejected: false }
-        check.run(tree)
-        if check.rejected { return .None }
-    }
-    let comments = comment_ranges(tree)
-    if utf8_values && non_ascii_value(text, comments, tree) { return .None }
-    let root = tree.node()
-    if single {
-        let .Some(program) = root.as_program_node() else { return .None }
-        let body = program.statements().body()
-        if body.len() != 1 { return .None }
-        return .Some(node_signature(text, comments, parser.whitequark, ignore_layout, body.at(0)))
-    }
-    .Some(node_signature(text, comments, parser.whitequark, ignore_layout, root))
-}
-
-/// Syntax that Prism accepts and the Parser gem below Ruby 3.3 does not: a
-/// command's first argument in parentheses after a space (`foo (a)`,
-/// Parser's `tLPAREN_ARG stmt rparen`, `rparen: opt_nl ')'`) holds one
-/// statement and at most one newline token after it, so `foo (a; b)`,
-/// `foo (a;)`, `foo (;)`, `foo (a<newline>b)` and `foo (a<newline>
-/// <newline>)` are syntax errors there. Which newlines make a token follows
-/// Parser's lexer: the one ending the statement's line (after a heredoc's
-/// body, when that line opens one) does, and the lexer then skips (Ruby 2.7
-/// and later) the lines made of whitespace, a comment or a `\` that the
-/// leading-dot lookahead matches (`(c_space* w_space_comment '\n')+`);
-/// after them it is in `expr_endarg`, where whitespace, `\` + newline and
-/// comments are skipped, and anything but `)` (another newline, an
-/// `=begin`) is an error.
-struct ParenArgCheck {
     text: [u8]
-    /// Target Ruby 2.7 or later (the lookahead skips whitespace lines).
-    skips_blank_lines: bool
-    rejected: bool
 }
 
-priv fn ParenArgCheck.run(mut self_: ParenArgCheck, tree: prism.Tree) {
-    let x = rn.cops.nodes.NodeIndex.of_tree(tree)
-    let kinds: [prism.Kind; 3] = [prism.Kind.CallNode, prism.Kind.SuperNode, prism.Kind.YieldNode]
-    for id in x.ids_of_any(kinds) {
-        let node = x.node(id)
-        if node.as_call_node() is .Some(c) {
-            if c.opening_loc().is_none() && c.message_loc() is .Some(m) && identifier_name(m.as_slice()) {
-                self_.check(x, m.end(), c.arguments())
-            }
-        } else if node.as_super_node() is .Some(s) {
-            if s.lparen_loc().is_none() { self_.check(x, s.keyword_loc().end(), s.arguments()) }
-        } else if node.as_yield_node() is .Some(y) {
-            if y.lparen_loc().is_none() { self_.check(x, y.keyword_loc().end(), y.arguments()) }
+priv fn Edit.compare(a: Edit, b: Edit) -> std.Ordering {
+    if a.begin != b.begin { return a.begin.cmp(b.begin) }
+    if a.end != b.end { return a.end.cmp(b.end) }
+    std.slice.cmp(a.text, b.text)
+}
+
+/// The edits of `items`, in order and without repeats; `None` when two
+/// overlap (`Parser::ClobberingError`).
+priv fn Verifier.edits(verifier: Verifier, items: [u64]) -> Option<Vec<Edit>> from { verifier } {
+    let edits: Vec<Edit> = Vec.with_capacity(items.len())
+    for item in items {
+        for replacement in verifier.corrections[item].edits {
+            let (begin, end) = verifier.range((replacement.0, replacement.1))
+            edits.push(Edit { begin, end, text: replacement.2 })
         }
     }
+    edits.sort_by({ a, b => a.compare(b) })
+    edits.dedup_by({ a, b => a.compare(b) == .Equal })
+    for i in 1..edits.len() { if edits[i].begin < edits[i - 1].end { return .None } }
+    .Some(move edits)
 }
 
-/// `selector_end`: where the command's name ends; `args`: its arguments.
-priv fn ParenArgCheck.check(mut self_: ParenArgCheck, x: rn.cops.nodes.NodeIndex, selector_end: u64, args: Option<prism.ArgumentsNode>) {
-    let .Some(a) = args else { return }
-    let list = a.arguments()
-    if list.len() == 0 { return }
-    let .Some(paren) = list.at(0).as_parentheses_node() else { return }
-    let open = paren.opening_loc().start()
-    let close = paren.closing_loc().start()
-    let gap = self_.text[std.num.min(selector_end, open)..open]
-    if gap.len() == 0 { return }
-    for c in gap { if c != ' ' && c != '\t' { return } }
-    let .Some(body) = paren.body() else {
-        // `foo ()` is a call without arguments; `foo (;)` an error.
-        if self_.semicolon(open + 1, close) { self_.rejected = true }
-        return
+/// `text[begin..end]` with the edits, which all lie in it, made.
+priv fn apply(text: [u8], begin: u64, end: u64, edits: [Edit]) -> Vec<u8> {
+    let corrected: Vec<u8> = Vec.with_capacity(end - begin)
+    let cursor = begin
+    for edit in edits {
+        corrected.push_bytes(text[cursor..edit.begin])
+        corrected.push_bytes(edit.text)
+        cursor = edit.end
     }
-    let bs: u64 = 0
-    let be: u64 = 0
-    if body.as_statements_node() is .Some(s) {
-        let stmts = s.body()
-        if stmts.len() != 1 {
-            self_.rejected = true
-            return
-        }
-        let l = stmts.at(0).location()
-        bs = l.start()
-        be = l.end()
-    } else {
-        let l = body.location()
-        bs = l.start()
-        be = l.end()
-    }
-    if self_.semicolon(open + 1, std.num.max(bs, open + 1)) || self_.after_statement(x, body, be, close) {
-        self_.rejected = true
-    }
+    corrected.push_bytes(text[cursor..end])
+    move corrected
 }
 
-/// A `;` in `a..b` (outside comments).
-priv fn ParenArgCheck.semicolon(self_: ParenArgCheck, a: u64, b: u64) -> bool {
-    let in_comment = false
-    for c in self_.text[a..std.num.max(a, b)] {
-        if c == '#' {
-            in_comment = true
-        } else if c == '\n' {
-            in_comment = false
-        } else if c == ';' && !in_comment {
-            return true
-        }
+priv fn Verifier.corrected_file_signature(verifier: Verifier, edits: [Edit]) -> Option<Vec<u64>> needs { prism.C, std.sys.Env } {
+    let buffer = verifier.buffer()
+    let corrected = apply(buffer, 0, buffer.len(), edits)
+    if verifier.source.encoding() == rn.source.encodings.Encoding.UTF_8 { return verifier.file_reading().signature(corrected) }
+    // The magic comment makes Parser decode the UTF-8 text again.
+    let again = rn.source.SourceFile.from_bytes(verifier.source.path, move corrected)
+    if again.encoding_error().is_some() { return .None }
+    if again.buffer_source() is .Some((decoded, _)) { return verifier.file_reading().signature(decoded) }
+    verifier.file_reading().signature(again.raw)
+}
+
+/// Of `corrected_scope_fragment`: the characters of the corrected source from
+/// `scope.begin_pos` to `scope.end_pos + delta`. The delta counts every edit,
+/// in the scope or not, and the CRs that only the raw source has. So the
+/// fragment ends as far from the corrected source's end as the scope does from
+/// the buffer's, less the CRs; only the text around the scope and the edits
+/// needs correcting to find it.
+priv fn Verifier.corrected_fragment_signature(verifier: Verifier, scope: (u64, u64), edits: [Edit]) -> Option<Vec<u64>> needs { prism.C } {
+    let buffer = verifier.buffer()
+    let binary = verifier.is_binary()
+    let (begin, end) = scope
+    let first = begin
+    let last = end
+    for edit in edits {
+        first = std.num.min(first, edit.begin)
+        last = std.num.max(last, edit.end)
     }
-    false
-}
-
-/// Whether the text between the statement's end `be` and the `)` at
-/// `close` makes Parser fail (see [ParenArgCheck]).
-priv fn ParenArgCheck.after_statement(self_: ParenArgCheck, x: rn.cops.nodes.NodeIndex, body: prism.Node, be: u64, close: u64) -> bool {
-    let t = self_.text[..close]
-    let i = skip_trivia(t, be)
-    if i < t.len() && t[i] == '\n' {
-        i += 1
-    } else {
-        return i < t.len() && t[i] == ';'
+    let corrected = apply(buffer, first, last, edits)
+    let before = char_count(buffer[first..begin], binary)
+    let after = char_count(buffer[end..last], binary) + verifier.crlfs
+    let fragment = without_ends(corrected, before, after, binary)
+    let reading = verifier.fragment_reading()
+    if binary {
+        // `Buffer#source=` raises `EncodingError`.
+        if !is_utf8(fragment) { return .None }
+        // The original tree holds binary strings, unless it was reparsed as
+        // UTF-8 too.
+        reading.ascii_values = !mentions_line(buffer[begin..end])
     }
-    // The bodies of the heredocs opened on the statement's line:
-    // (opening start, closing start, closing end).
-    let spans = heredocs(x, body)
-    loop {
-        let end: u64 = 0
-        for s in spans {
-            if s.0 < i && s.1 >= i && s.2 > end { end = s.2 }
-        }
-        if end > i { i = end } else { break }
+    reading.signature(fragment)
+}
+
+/// Whether `byte` starts a character (any does in a binary file).
+priv fn starts_char(byte: u8, binary: bool) -> bool { binary || (byte & 0xc0) != 0x80 }
+
+priv fn char_count(text: [u8], binary: bool) -> u64 {
+    if binary { return text.len() }
+    let count: u64 = 0
+    for byte in text { if starts_char(byte, binary) { count += 1 } }
+    count
+}
+
+/// `text` without its first `before` and last `after` characters.
+priv fn without_ends(text: [u8], before: u64, after: u64, binary: bool) -> [u8] {
+    let begin: u64 = 0
+    for _ in 0..before {
+        if begin == text.len() { break }
+        begin += 1
+        while begin < text.len() && !starts_char(text[begin], binary) { begin += 1 }
     }
-    if self_.skips_blank_lines {
-        while lookahead_line(t, i) is .Some(j) { i = j }
+    let end = text.len()
+    for _ in 0..after {
+        if end <= begin { break }
+        end -= 1
+        while end > begin && !starts_char(text[end], binary) { end -= 1 }
     }
-    i = skip_trivia(t, i)
-    i < t.len() && (t[i] == '\n' || t[i] == ';' || t[i] == '=')
+    text[begin..end]
 }
 
-/// Parser's `c_space` (`[ \t\r\f\v]`).
-priv fn c_space(c: u8) -> bool { c == ' ' || c == '\t' || (c >= 0x0bu8 && c <= '\r') }
-
-/// A `\` + newline at `i`: the index after it.
-priv fn continuation(t: [u8], i: u64) -> Option<u64> {
-    if i + 1 >= t.len() || t[i] != '\\' { return .None }
-    if t[i + 1] == '\n' { return .Some(i + 2) }
-    if t[i + 1] == '\r' && i + 2 < t.len() && t[i + 2] == '\n' { return .Some(i + 3) }
-    .None
+/// How to parse a text and what of it to compare.
+@derive(Copy)
+struct Reading {
+    parser: Parser
+    /// Sign the only top-level statement, Parser's root, and not the program
+    /// (several statements make a `begin`, which never equals a scope node).
+    single: bool
+    /// Obey the encoding magic comment (a binary file's buffer holds its raw
+    /// bytes) rather than read UTF-8.
+    magic: bool
+    ignore_layout: bool
+    /// Refuse a text with a non-ASCII string or symbol.
+    ascii_values: bool
 }
 
-/// Skips Parser's `w_space_comment`s (spaces, `\` + newline, a comment up
-/// to its newline) from `i`.
-priv fn skip_trivia(t: [u8], start: u64) -> u64 {
-    let i = start
-    loop {
-        if i >= t.len() { return i }
-        if c_space(t[i]) {
-            i += 1
-        } else if t[i] == '#' {
-            while i < t.len() && t[i] != '\n' { i += 1 }
-        } else if continuation(t, i) is .Some(j) {
-            i = j
-        } else {
-            return i
-        }
+priv fn Verifier.file_reading(verifier: Verifier) -> Reading {
+    Reading { parser: verifier.parser, single: false, magic: verifier.is_binary(), ignore_layout: verifier.options.ignore_layout, ascii_values: false }
+}
+
+priv fn Verifier.fragment_reading(verifier: Verifier) -> Reading {
+    Reading { parser: verifier.parser, single: true, magic: false, ignore_layout: verifier.options.ignore_layout, ascii_values: false }
+}
+
+/// The signature of `text`'s program, or with `single` of its only top-level
+/// node; `None` unless it parses without errors. With `magic`, its encoding
+/// magic comment counts.
+pub fn signature(text: [u8], parser: Parser, single: bool, magic: bool) -> Option<Vec<u64>> needs { prism.C } {
+    Reading { parser, single, magic, ignore_layout: false, ascii_values: false }.signature(text)
+}
+
+fn Reading.signature(reading: Reading, text: [u8]) -> Option<Vec<u64>> needs { prism.C } {
+    let tree = reading.parse(text)
+    if reading.parser.join_leading_dots(tree) is .Some(joined) { return reading.signature(joined) }
+    if !reading.parser.accepts(tree) { return .None }
+    let comments = comment_ranges(tree)
+    if reading.ascii_values && has_non_ascii_value(tree, comments) { return .None }
+    let root = tree.node()
+    if reading.single {
+        let statements = root.as_program_node()?.statements().body()
+        if statements.len() != 1 { return .None }
+        root = statements.at(0)
     }
+    .Some(reading.sign(root, comments))
 }
 
-/// One line of the leading-dot lookahead, `c_space* w_space_comment '\n'`
-/// at `i`: the index after its newline.
-priv fn lookahead_line(t: [u8], i: u64) -> Option<u64> {
-    let j = i
-    while j < t.len() && c_space(t[j]) { j += 1 }
-    if j >= t.len() { return .None }
-    if t[j] == '\n' && j > i { return .Some(j + 1) }
-    if t[j] == '#' {
-        while j < t.len() && t[j] != '\n' { j += 1 }
-        return if j < t.len() { .Some(j + 1) } else { .None }
-    }
-    if t[j] == '\\' && continuation(t, j) is .Some(k) && k < t.len() && t[k] == '\n' { return .Some(k + 1) }
-    .None
+priv fn Reading.parse(reading: Reading, text: [u8]) -> prism.Tree needs { prism.C } {
+    let options = prism.Options.default().version(reading.parser.version)
+    if reading.magic { return prism.parse_with_options(text, options.build()) }
+    prism.parse_with_options(text, options.encoding("UTF-8").encoding_locked(true).build())
 }
 
-priv fn add_heredoc(mut spans: Vec<(u64, u64, u64)>, open: Option<prism.Location>, close: Option<prism.Location>) {
-    if open is .Some(o) && close is .Some(c) && o.as_slice().starts_with(b"<<") {
-        spans.push((o.start(), c.start(), c.end()))
-    }
+/// The comments' ranges, in order.
+priv fn comment_ranges(tree: prism.Tree) -> Vec<(u64, u64)> {
+    let ranges = [(comment.location().start(), comment.location().end()) for comment in tree.comments()]
+    ranges.sort()
+    move ranges
 }
 
-/// The heredocs under a node: (opening start, closing start, closing end).
-priv fn heredocs(x: rn.cops.nodes.NodeIndex, node: prism.Node) -> Vec<(u64, u64, u64)> {
-    let spans: Vec<(u64, u64, u64)> = []
-    let id = node.index()
-    for at in id..x.end(id) {
-        let n = x.node(at)
-        match n.kind() {
-            .StringNode => { if n.as_string_node() is .Some(s) { add_heredoc(mut spans, s.opening_loc(), s.closing_loc()) } }
-            .InterpolatedStringNode => { if n.as_interpolated_string_node() is .Some(s) { add_heredoc(mut spans, s.opening_loc(), s.closing_loc()) } }
-            .XStringNode => { if n.as_x_string_node() is .Some(s) { add_heredoc(mut spans, .Some(s.opening_loc()), .Some(s.closing_loc())) } }
-            .InterpolatedXStringNode => { if n.as_interpolated_x_string_node() is .Some(s) { add_heredoc(mut spans, .Some(s.opening_loc()), .Some(s.closing_loc())) } }
-            _ => {}
-        }
-    }
-    move spans
-}
-
-/// Whether a call's name is an identifier (the lexer then reads a `(`
-/// after a space as `tLPAREN_ARG`).
-priv fn identifier_name(name: [u8]) -> bool {
-    if name.len() == 0 { return false }
-    let c = name[0]
-    c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80u8
-}
-
-/// Under `parser_whitequark`, `text` with the whitespace-only lines that
-/// the Parser gem lets a leading-dot line skip turned into comments (their
-/// first byte becomes `#`, so offsets stay put), for each leading `.`/`&.`
-/// Prism rejects; `None` when nothing changes. The Parser gem continues a
-/// call chain across non-empty lines of whitespace (space, tab, VT, FF, CR)
-/// and comment lines, but not across an empty line (Ruby 2.7 and later
-/// only). `magic` as for parsing (see `parse_options`).
-pub fn whitequark_leading_dots(text: [u8], parser: Parser, magic: bool) -> Option<Vec<u8>> needs { prism.C } {
-    // Ruby 2.7's leading-dot lookahead; earlier Parser versions differ.
-    if !parser.whitequark || parser.target < 2.7 || !has_blank_line(text) { return .None }
-    let out: Vec<u8> = []
-    let changed_any = false
-    loop {
-        let cur: [u8] = if changed_any { out.view_of() } else { text }
-        let tree = prism.parse_with_options(cur, parse_options(parser, magic))
-        let next = cur.to_vec()
-        let changed = false
-        for e in tree.errors() {
-            if skip_whitespace_lines(mut next, e.location().start()) { changed = true }
-        }
-        if !changed { break }
-        out = move next
-        changed_any = true
-    }
-    if changed_any { .Some(move out) } else { .None }
-}
-
-priv fn ws(c: u8) -> bool { c == ' ' || c == '\t' || (c >= 0x0bu8 && c <= '\r') }
-
-/// Whether any line of `text` is non-empty and all whitespace: without one
-/// there is nothing to mark, so the parse is skipped.
-priv fn has_blank_line(text: [u8]) -> bool {
-    let n = text.len()
-    let start: u64 = 0
-    while start < n {
-        let end = std.bytes.find_byte(text, start, n, '\n')
-        if end > start {
-            let i = start
-            while i < end && ws(text[i]) { i += 1 }
-            if i == end { return true }
-        }
-        start = end + 1
-    }
-    false
-}
-
-priv fn line_start_before(text: [u8], end: u64) -> u64 {
-    let i = end
-    while i > 0 && text[i - 1] != '\n' { i -= 1 }
-    i
-}
-
-/// [whitequark_leading_dots] for one error at `dot`.
-priv fn skip_whitespace_lines(mut text: Vec<u8>, dot: u64) -> bool {
-    if dot >= text.len() { return false }
-    let leading = (text[dot] == '.' && !(dot + 1 < text.len() && text[dot + 1] == '.'))
-        || (text[dot] == '&' && dot + 1 < text.len() && text[dot + 1] == '.')
-    if !leading { return false }
-    let line_start = line_start_before(text, dot)
-    if line_start == 0 { return false }
-    for i in line_start..dot { if !ws(text[i]) { return false } }
-    let marked: Vec<u64> = []
-    let code = false
-    // The lines before, back to one with code.
-    while line_start > 0 {
-        let end = line_start - 1
-        let start = line_start_before(text, end)
-        if start == end { return false }
-        let i = start
-        while i < end && ws(text[i]) { i += 1 }
-        if i == end {
-            marked.push(start)
-        } else if text[i] != '#' {
-            // `=begin`...`=end` ends the chain for the Parser gem.
-            if end - start >= 4 && text[start] == '=' && text[start + 1] == 'e' && text[start + 2] == 'n' && text[start + 3] == 'd' { return false }
-            code = true
-            break
-        }
-        line_start = start
-    }
-    if !code { return false }
-    for m in marked { text[m] = '#' }
-    marked.len() > 0
-}
-
-/// Whether Parser's tree of `text` holds a non-ASCII string or symbol: a
-/// non-ASCII byte outside comments (it ends up in a literal, an identifier
-/// or a regexp's source), or a string, xstring or symbol whose escapes make
-/// one (`"\xE3"`, `?\M-a`). A regexp's `str` parts keep its source,
-/// escapes included, so only their bytes count.
-priv fn non_ascii_value(text: [u8], comments: Vec<(u64, u64)>, tree: prism.Tree) -> bool {
+/// Whether Parser's tree holds a non-ASCII string or symbol: a non-ASCII byte
+/// outside comments (it ends up in a literal, an identifier or a regexp's
+/// source), or a string, xstring or symbol whose escapes make one (`"\xE3"`,
+/// `?\M-a`). A regexp's `str` parts keep its source, escapes included, so only
+/// their bytes count.
+priv fn has_non_ascii_value(tree: prism.Tree, comments: [(u64, u64)]) -> bool {
+    let text = tree.source()
     let cursor: u64 = 0
-    for c in comments {
-        if c.0 > cursor && !rs.bytes.is_ascii(text[cursor..c.0]) { return true }
-        cursor = std.num.max(cursor, c.1)
+    for (begin, end) in comments {
+        if !std.bytes.is_ascii(text[cursor..begin]) { return true }
+        cursor = end
     }
-    if text.len() > cursor && !rs.bytes.is_ascii(text[cursor..]) { return true }
-    let x = rn.cops.nodes.NodeIndex.of_tree(tree)
-    // The end of the outermost interpolated regexp around the node.
+    if !std.bytes.is_ascii(text[cursor..]) { return true }
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    // The end of the interpolated regexps so far.
     let regexp_end: u32 = 0
-    let n = x.len().to_u32()
-    for id in 0..n {
-        let node = x.node(id)
-        let entered = id == 0 || x.entered(id)
-        match node.kind() {
-            .InterpolatedRegularExpressionNode | .InterpolatedMatchLastLineNode => {
-                regexp_end = std.num.max(regexp_end, x.end(id))
-            }
-            .StringNode => {
-                if entered && id >= regexp_end && node.as_string_node() is .Some(s) && !rs.bytes.is_ascii(s.unescaped()) { return true }
-            }
-            .XStringNode => {
-                if entered && node.as_x_string_node() is .Some(s) && !rs.bytes.is_ascii(s.unescaped()) { return true }
-            }
-            .SymbolNode => {
-                if entered && node.as_symbol_node() is .Some(s) && !rs.bytes.is_ascii(s.unescaped()) { return true }
-            }
+    for id in nodes.ids_of_any([.InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode, .StringNode, .XStringNode, .SymbolNode]) {
+        let node = nodes.node(id)
+        if literal_value(node) is .Some(value) {
+            let in_regexp = id < regexp_end && node.kind() == .StringNode
+            if !in_regexp && nodes.entered(id) && !std.bytes.is_ascii(value) { return true }
+        } else {
+            regexp_end = std.num.max(regexp_end, nodes.end(id))
+        }
+    }
+    false
+}
+
+/// The value of a string, xstring or symbol without interpolation.
+priv fn literal_value(node: prism.Node) -> Option<[u8]> {
+    match node.kind() {
+        .StringNode => .Some(node.as_string_node()?.unescaped())
+        .XStringNode => .Some(node.as_x_string_node()?.unescaped())
+        .SymbolNode => .Some(node.as_symbol_node()?.unescaped())
+        _ => .None
+    }
+}
+
+/// Whether `byte` is Parser's `c_space` (`[ \t\r\f\v]`).
+priv fn is_blank(byte: u8) -> bool { byte != '\n' && rn.cops.util.is_space(byte) }
+
+/// The first offset from `from` on without a blank.
+priv fn skip_blanks(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && is_blank(text[at]) { at += 1 }
+    at
+}
+
+/// The source with the whitespace-only lines that the Parser gem lets a
+/// leading-dot line skip turned into comments (their first byte becomes `#`, so
+/// offsets stay put), for each leading `.` or `&.` that `tree` has an error
+/// at; `None` when there is none. The Parser gem continues a call chain across
+/// lines of whitespace and comment lines, but not across an empty line (Ruby
+/// 2.7 and later only; its lookahead differs before). The result may have
+/// further such errors, which Prism only sees once these are gone.
+fn Parser.join_leading_dots(parser: Parser, tree: prism.Tree) -> Option<Vec<u8>> {
+    if tree.is_success() || !parser.whitequark || parser.target < 2.7 { return .None }
+    let text = tree.source().to_vec()
+    let joined = false
+    for error in tree.errors() { if comment_out_blank_lines(mut text, error.location().start()) { joined = true } }
+    if joined { .Some(move text) } else { .None }
+}
+
+/// Comments out the whitespace-only lines between a leading dot at `dot` and
+/// the code it continues. Whether there were any.
+priv fn comment_out_blank_lines(mut text: Vec<u8>, dot: u64) -> bool {
+    if !is_leading_dot(text[..], dot) { return false }
+    let blank_lines: Vec<u64> = []
+    let line = line_start(text, dot)
+    while line > 0 {
+        let end = line - 1
+        line = line_start(text, end)
+        if line == end { return false }
+        let first = skip_blanks(text[..end], line)
+        if first == end {
+            blank_lines.push(line)
+        } else if text[first] != '#' {
+            // `=begin`...`=end` ends the chain for the Parser gem.
+            if text[line..end].starts_with(b"=end") { return false }
+            for start in blank_lines { text[start] = '#' }
+            return !blank_lines.is_empty()
+        }
+    }
+    false
+}
+
+/// Whether a `.` or `&.` at `at` is the first thing on its line.
+priv fn is_leading_dot(text: [u8], at: u64) -> bool {
+    if at >= text.len() { return false }
+    let rest = text[at..]
+    let is_dot = rest.starts_with(b"&.") || (rest.starts_with(b".") && !rest.starts_with(b".."))
+    is_dot && skip_blanks(text, line_start(text, at)) == at
+}
+
+priv fn line_start(text: [u8], at: u64) -> u64 {
+    if std.bytes.rfind_byte(text[..at], '\n') is .Some(newline) { newline + 1 } else { 0 }
+}
+
+/// Whether the parser takes a source that parsed as `tree`: Prism does, and so
+/// does the Parser gem's grammar for the target Ruby.
+priv fn Parser.accepts(parser: Parser, tree: prism.Tree) -> bool {
+    if !tree.is_success() { return false }
+    if !parser.whitequark || parser.target >= 3.3 { return true }
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    for id in nodes.ids_of_any([.CallNode, .SuperNode, .YieldNode]) {
+        if parenthesized_argument(nodes.node(id)) is .Some(argument) && !argument.is_grammatical(tree, parser.target >= 2.7) { return false }
+    }
+    true
+}
+
+/// A command's first argument in parentheses after a space (`foo (a)`). Prism
+/// accepts any statements there. Below Ruby 3.3, Parser's `tLPAREN_ARG stmt
+/// rparen` (`rparen: opt_nl ')'`) holds one statement and at most one newline
+/// token after it, so `foo (a; b)`, `foo (a;)`, `foo (;)`,
+/// `foo (a<newline>b)` and `foo (a<newline><newline>)` are syntax errors.
+///
+/// Which newlines make a token follows Parser's lexer. The one ending the
+/// statement's line (after a heredoc's body, when that line opens one) does.
+/// The lexer then skips (Ruby 2.7 and later) the lines made of whitespace, a
+/// comment or a `\` that the leading-dot lookahead matches
+/// (`(c_space* w_space_comment '\n')+`). After them it is in `expr_endarg`,
+/// where whitespace, `\` + newline and comments are skipped, and anything but
+/// `)` (another newline, an `=begin`) is an error.
+struct ParenthesizedArgument {
+    /// What is between the parentheses.
+    begin: u64
+    end: u64
+    body: Option<prism.Node>
+}
+
+priv fn parenthesized_argument(command: prism.Node) -> Option<ParenthesizedArgument> {
+    let (name_end, arguments) = match command.kind() {
+        .CallNode => {
+            let call = command.as_call_node()?
+            let name = call.message_loc()?
+            if call.opening_loc().is_some() || !is_identifier(name.as_slice()) { return .None }
+            (name.end(), call.arguments()?)
+        }
+        .SuperNode => {
+            let call = command.as_super_node()?
+            if call.lparen_loc().is_some() { return .None }
+            (call.keyword_loc().end(), call.arguments()?)
+        }
+        _ => {
+            let call = command.as_yield_node()?
+            if call.lparen_loc().is_some() { return .None }
+            (call.keyword_loc().end(), call.arguments()?)
+        }
+    }
+    let parentheses = arguments.arguments().first()?.as_parentheses_node()?
+    let open = parentheses.opening_loc()
+    if name_end >= open.start() || !is_spaces(command.t.source()[name_end..open.start()]) { return .None }
+    .Some(ParenthesizedArgument { begin: open.end(), end: parentheses.closing_loc().start(), body: parentheses.body() })
+}
+
+priv fn is_spaces(text: [u8]) -> bool { text.all({ byte => byte == ' ' || byte == '\t' }) }
+
+/// Whether the lexer reads a `(` after `name` and a space as `tLPAREN_ARG`.
+priv fn is_identifier(name: [u8]) -> bool {
+    !name.is_empty() && (name[0] == '_' || std.text.is_ascii_alpha(name[0]) || name[0] >= 0x80)
+}
+
+priv fn ParenthesizedArgument.is_grammatical(argument: ParenthesizedArgument, tree: prism.Tree, skips_blank_lines: bool) -> bool {
+    let text = tree.source()[..argument.end]
+    // `foo ()` is a call without arguments; `foo (;)` an error.
+    let .Some(body) = argument.body else { return !has_semicolon(text[argument.begin..]) }
+    let statement = body
+    if body.as_statements_node() is .Some(statements) {
+        if statements.body().len() != 1 { return false }
+        statement = statements.body().at(0)
+    }
+    let location = statement.location()
+    if has_semicolon(text[argument.begin..location.start()]) { return false }
+    let at = skip_trivia(text, location.end())
+    if at == text.len() { return true }
+    if text[at] != '\n' { return text[at] != ';' }
+    at = heredocs_end(statement, at + 1)
+    if skips_blank_lines { while lookahead_line(text, at) is .Some(next) { at = next } }
+    at = skip_trivia(text, at)
+    at >= text.len() || (text[at] != '\n' && text[at] != ';' && text[at] != '=')
+}
+
+/// Whether there is a `;` outside comments.
+priv fn has_semicolon(text: [u8]) -> bool {
+    let in_comment = false
+    for byte in text {
+        match byte {
+            '#' => { in_comment = true }
+            '\n' => { in_comment = false }
+            ';' => { if !in_comment { return true } }
             _ => {}
         }
     }
     false
 }
 
-/// The kind of a `send` (Prism `CallNode`).
-const CALL_KIND: u64 = 1
-
-/// A node being signed: its own text is what its covered ranges leave.
-struct Frame {
-    id_end: u32
-    start: u64
-    end: u64
-    idx: u64
-    kind: u64
-    /// `__LINE__`'s line, else 0.
-    line: u64
-    covered: Vec<(u64, u64)>
-    /// A literal, whose own text is compared exactly under `ignore_layout`.
-    literal: bool
-    /// A heredoc's body (outside the node's location), compared as well.
-    body: Option<(u64, u64)>
+/// Skips Parser's `w_space_comment`s: blanks, `\` + newline, a comment up to
+/// its newline.
+priv fn skip_trivia(text: [u8], from: u64) -> u64 {
+    let at = from
+    loop {
+        at = skip_blanks(text, at)
+        if at >= text.len() { return at }
+        if text[at] == '#' {
+            at = std.bytes.find_byte(text, at, text.len(), '\n')
+        } else if continuation(text, at) is .Some(next) {
+            at = next
+        } else {
+            return at
+        }
+    }
 }
 
-/// Pre-order node hashes: depth, kind, own text.
-struct Sig {
-    src: [u8]
-    /// Sorted comment ranges, left out of every node's own text.
+/// The offset after a `\` + newline at `at`.
+priv fn continuation(text: [u8], at: u64) -> Option<u64> {
+    if text[at..].starts_with(b"\\\n") { return .Some(at + 2) }
+    if text[at..].starts_with(b"\\\r\n") { return .Some(at + 3) }
+    .None
+}
+
+/// The offset after one line of the leading-dot lookahead,
+/// `c_space* w_space_comment '\n'`, at `from`.
+priv fn lookahead_line(text: [u8], from: u64) -> Option<u64> {
+    if from >= text.len() { return .None }
+    let at = skip_blanks(text, from)
+    if at == text.len() { return .None }
+    if text[at] == '\n' { return if at > from { .Some(at + 1) } else { .None } }
+    let newline = if text[at] == '#' { std.bytes.find_byte(text, at, text.len(), '\n') } else { continuation(text, at)? }
+    if newline < text.len() && text[newline] == '\n' { .Some(newline + 1) } else { .None }
+}
+
+/// The end of the heredocs under `node` whose bodies start at `from`, or
+/// `from`.
+priv fn heredocs_end(node: prism.Node, from: u64) -> u64 {
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(node.t)
+    let end = from
+    for id in node.index()..nodes.end(node.index()) {
+        if heredoc(nodes.node(id)) is .Some(found) && found.opening < end && found.terminator >= end { end = found.end }
+    }
+    end
+}
+
+/// Where a heredoc's parts are. All but the opening lie outside the node's
+/// location.
+@derive(Copy)
+struct Heredoc {
+    opening: u64
+    /// Its content, or for an interpolated one, whose parts are nodes of their
+    /// own, its terminator.
+    own_text: u64
+    terminator: u64
+    end: u64
+}
+
+priv fn heredoc(node: prism.Node) -> Option<Heredoc> {
+    match node.kind() {
+        .StringNode => {
+            let string = node.as_string_node()?
+            Heredoc.of(string.opening_loc()?, string.closing_loc()?, string.content_loc())
+        }
+        .XStringNode => {
+            let string = node.as_x_string_node()?
+            Heredoc.of(string.opening_loc(), string.closing_loc(), string.content_loc())
+        }
+        .InterpolatedStringNode => {
+            let string = node.as_interpolated_string_node()?
+            let closing = string.closing_loc()?
+            Heredoc.of(string.opening_loc()?, closing, closing)
+        }
+        .InterpolatedXStringNode => {
+            let string = node.as_interpolated_x_string_node()?
+            Heredoc.of(string.opening_loc(), string.closing_loc(), string.closing_loc())
+        }
+        _ => .None
+    }
+}
+
+priv fn Heredoc.of(opening: prism.Location, closing: prism.Location, own_text: prism.Location) -> Option<Heredoc> {
+    if !opening.as_slice().starts_with(b"<<") { return .None }
+    .Some(Heredoc { opening: opening.start(), own_text: own_text.start(), terminator: closing.start(), end: closing.end() })
+}
+
+/// Hashes the nodes that Prism's visitor enters, each with its depth, kind and
+/// own text.
+struct Signer {
+    text: view [u8]
+    /// Left out of every node's own text.
     comments: [(u64, u64)]
     whitequark: bool
-    /// [Options.ignore_layout].
     ignore_layout: bool
+    /// The nodes entered and not left, outermost first.
+    open: Vec<OpenNode>
+    /// What is not the open nodes' own text, outermost node first.
+    covered: Vec<(u64, u64)>
+    /// The hashes of the nodes left: in postorder, which with the depths fixes
+    /// the tree's shape.
+    hashes: Vec<u64>
 }
 
-const FNV_OFFSET: u64 = 0xcbf29ce484222325
-const FNV_PRIME: u64 = 0x100000001b3
-
-priv fn hash_bytes(h: u64, bytes: [u8]) -> u64 {
-    let out = h
-    for b in bytes { out = (out ^ b.to_u64()).wrapping_mul(FNV_PRIME) }
-    out
+@derive(Copy)
+struct OpenNode {
+    begin: u64
+    end: u64
+    /// The id its subtree ends before.
+    last: u32
+    /// Of its depth and kind.
+    hash: u64
+    /// Where its ranges start in [Signer.covered].
+    covered: u64
+    /// Its layout counts.
+    exact: bool
+    heredoc: Option<Heredoc>
 }
 
-priv fn hash_word(h: u64, word: u64) -> u64 {
-    let out = h
-    let w = word
-    for _ in 0..8 {
-        out = (out ^ (w & 0xffu64)).wrapping_mul(FNV_PRIME)
-        w = w >> 8
+/// The signature of `root`'s subtree.
+priv fn Reading.sign(reading: Reading, root: prism.Node, comments: [(u64, u64)]) -> Vec<u64> {
+    let signer = Signer {
+        text: root.t.source(),
+        comments,
+        whitequark: reading.parser.whitequark,
+        ignore_layout: reading.ignore_layout,
+        open: [],
+        covered: [],
+        hashes: [],
     }
-    out
-}
-
-/// The signature of `root`'s subtree: the nodes Prism's visitor enters, in
-/// pre-order.
-priv fn node_signature(src: [u8], comments: Vec<(u64, u64)>, whitequark: bool, ignore_layout: bool, root: prism.Node) -> Vec<u64> {
-    let sig = Sig { src, comments: comments.view_of(), whitequark, ignore_layout }
-    let x = rn.cops.nodes.NodeIndex.of_tree(root.t)
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(root.t)
     let first = root.index()
-    let last = x.end(first)
-    let out: Vec<u64> = []
-    let frames: Vec<Frame> = []
-    let id = first
-    while id < last {
-        while frames.len() > 0 && frames[frames.len() - 1].id_end <= id { sig.leave(mut frames, mut out) }
-        if id == first || x.entered(id) {
-            let frame = sig.enter(x.node(id), x.end(id), out.len())
-            frames.push(move frame)
-            out.push(0)
-        }
-        id += 1
+    for id in first..nodes.end(first) {
+        signer.leave_before(id)
+        if id == first || nodes.entered(id) { signer.enter(nodes.node(id), nodes.end(id)) }
     }
-    while frames.len() > 0 { sig.leave(mut frames, mut out) }
-    move out
+    signer.leave_before(nodes.end(first))
+    move signer.hashes
 }
 
-priv fn Sig.enter(self_: Sig, node: prism.Node, id_end: u32, idx: u64) -> Frame {
-    let loc = node.location()
-    let covered: Vec<(u64, u64)> = []
-    let index = node.t.word(node.id, 0).to_u64()
-    let kind = index * 4 + 2
-    match node.kind() {
-        .CallNode => {
-            if node.as_call_node() is .Some(c) && c.opening_loc() is .Some(o) && c.closing_loc() is .Some(cl) && o.as_slice() == b"(" {
-                cover_parens(mut covered, o, cl, c.arguments().is_some())
-            }
-            kind = CALL_KIND
-        }
-        .YieldNode => {
-            if node.as_yield_node() is .Some(y) && y.lparen_loc() is .Some(o) && y.rparen_loc() is .Some(cl) {
-                cover_parens(mut covered, o, cl, y.arguments().is_some())
-            }
-        }
-        // Located at the whole block: no own text (Parser's numblock
-        // records only the count).
-        .NumberedParametersNode => {
-            covered.push((loc.start(), loc.end()))
-            if node.as_numbered_parameters_node() is .Some(n) { kind = hash_word(kind, n.maximum().to_u64()) | 2 }
-        }
-        .ItParametersNode => { covered.push((loc.start(), loc.end())) }
-        .ConstantReadNode => {
-            if self_.whitequark && node.as_constant_read_node() is .Some(c) {
-                let name = c.name().as_slice()
-                if name.len() > 0 && name[0] >= 0x80u8 { kind = CALL_KIND }
-            }
-        }
+priv fn Signer.enter(mut signer: Signer, node: prism.Node, last: u32) {
+    let location = node.location()
+    let covered = signer.covered.len()
+    signer.cover(node)
+    let hash = std.hash.mix64(std.hash.mix64(signer.open.len()) ^ signer.kind_key(node))
+    let exact = !signer.ignore_layout || is_literal(node.kind())
+    // Without the layout to compare, the body only moves.
+    let heredoc: Option<Heredoc> = if signer.ignore_layout { heredoc(node) } else { .None }
+    signer.open.push(OpenNode { begin: location.start(), end: location.end(), last, hash, covered, exact, heredoc })
+}
+
+/// Whether the node's own text is content.
+priv fn is_literal(kind: prism.Kind) -> bool {
+    match kind {
+        .StringNode | .XStringNode | .SymbolNode | .RegularExpressionNode => true
+        _ => false
+    }
+}
+
+/// What to tell the node's kind by, with the values that are not in its text.
+priv fn Signer.kind_key(signer: Signer, node: prism.Node) -> u64 {
+    let kind = node.kind()
+    let value: u64 = 0
+    match kind {
+        .ConstantReadNode => { if signer.whitequark && node.location().as_slice()[0] >= 0x80 { kind = .CallNode } }
+        .NumberedParametersNode => { if node.as_numbered_parameters_node() is .Some(parameters) { value = parameters.maximum().to_u64() } }
+        .SourceLineNode => { value = node.location().start_line() }
         _ => {}
     }
-    let line = if node.kind() == .SourceLineNode { loc.start_line() } else { 0 }
-    let literal = false
-    let body: Option<(u64, u64)> = .None
-    if self_.ignore_layout {
-        let (l, b) = literal_text(node)
-        literal = l
-        body = b
-    }
-    Frame { id_end, start: loc.start(), end: loc.end(), idx, kind, line, covered: move covered, literal, body }
+    kind.index() | (value << 16)
 }
 
-/// Hashes `src[a..b]` without the comments in it (and, with `layout`
-/// false, without whitespace and line continuations).
-priv fn Sig.hash_text(self_: Sig, h: u64, a: u64, b: u64, layout: bool) -> u64 {
-    let out = h
-    let cursor = a
-    // The first comment ending after `a`.
-    let lo: u64 = 0
-    let hi = self_.comments.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if self_.comments[mid].1 <= a { lo = mid + 1 } else { hi = mid }
-    }
-    let i = lo
-    while i < self_.comments.len() && self_.comments[i].0 < b {
-        let c = self_.comments[i]
-        if c.0 > cursor { out = self_.hash_segment(out, cursor, c.0, layout) }
-        cursor = std.num.max(cursor, std.num.min(c.1, b))
-        i += 1
-    }
-    if cursor < b { out = self_.hash_segment(out, cursor, b, layout) }
-    out
-}
-
-priv fn Sig.hash_segment(self_: Sig, h: u64, a: u64, b: u64, layout: bool) -> u64 {
-    if layout { return hash_bytes(h, self_.src[a..b]) }
-    let out = h
-    for i in a..b {
-        let c = self_.src[i]
-        let skip = c == ' ' || (c >= '\t' && c <= '\r') || (c == '\\' && i + 1 < self_.src.len() && self_.src[i + 1] == '\n')
-        if !skip { out = (out ^ c.to_u64()).wrapping_mul(FNV_PRIME) }
-    }
-    out
-}
-
-priv fn Sig.leave(self_: Sig, mut frames: Vec<Frame>, mut out: Vec<u64>) {
-    let .Ok(popped) = try frames.pop() else { return }
-    {
-        let f = move popped
-        let h = hash_word(hash_word(hash_word(FNV_OFFSET, frames.len()), f.kind), f.line)
-        let layout = !self_.ignore_layout || f.literal
-        f.covered.sort()
-        let cursor = f.start
-        for c in f.covered {
-            let s = std.num.min(std.num.max(c.0, f.start), f.end)
-            let e = std.num.min(std.num.max(c.1, f.start), f.end)
-            if s > cursor { h = self_.hash_text(h, cursor, s, layout) }
-            cursor = std.num.max(cursor, e)
-        }
-        if cursor < f.end { h = self_.hash_text(h, cursor, f.end, layout) }
-        if f.body is .Some(b) {
-            h = hash_byte_zero(h)
-            h = self_.hash_text(h, b.0, b.1, true)
-            // Not the own text of the node whose range holds it (which a
-            // correction can change: `foo(<<`A\n..A\n)` to `foo <<`A`).
-            f.covered.push(b)
-        }
-        out[f.idx] = h
-        if frames.len() > 0 {
-            let top = frames.len() - 1
-            frames[top].covered.push((f.start, f.end))
-            for c in f.covered {
-                if c.0 < f.start || c.1 > f.end { frames[top].covered.push(c) }
+/// Covers the parts of a node that Parser does not record. Of a call's (or
+/// `yield`'s) parentheses, that is all of `(...)` when it has no arguments
+/// (`foo( )` and `foo` are the same call), else only `(` and `)`, so that the
+/// commas between arguments (the call's own text either way) still count.
+priv fn Signer.cover(mut signer: Signer, node: prism.Node) {
+    match node.kind() {
+        .CallNode => {
+            let .Some(call) = node.as_call_node() else { return }
+            if call.opening_loc() is .Some(open) && open.as_slice() == b"(" && call.closing_loc() is .Some(close) {
+                signer.cover_parentheses(open, close, call.arguments().is_some())
             }
         }
+        .YieldNode => {
+            let .Some(call) = node.as_yield_node() else { return }
+            if call.lparen_loc() is .Some(open) && call.rparen_loc() is .Some(close) {
+                signer.cover_parentheses(open, close, call.arguments().is_some())
+            }
+        }
+        // Located at the whole block.
+        .NumberedParametersNode | .ItParametersNode => { signer.covered.push((node.location().start(), node.location().end())) }
+        _ => {}
     }
 }
 
-priv fn hash_byte_zero(h: u64) -> u64 { h.wrapping_mul(FNV_PRIME) }
-
-/// Leaves a call's (or `yield`'s) parentheses out of its own text: the
-/// whole `(...)` when it has no arguments (`foo( )` and `foo` are the same
-/// call), else only `(` and `)`, so that the commas between arguments
-/// (the call's own text either way) still count.
-priv fn cover_parens(mut covered: Vec<(u64, u64)>, open: prism.Location, close: prism.Location, has_args: bool) {
-    if has_args {
-        covered.push((open.start(), open.end()))
-        covered.push((close.start(), close.end()))
+priv fn Signer.cover_parentheses(mut signer: Signer, open: prism.Location, close: prism.Location, has_arguments: bool) {
+    if has_arguments {
+        signer.covered.push((open.start(), open.end()))
+        signer.covered.push((close.start(), close.end()))
     } else {
-        covered.push((open.start(), close.end()))
+        signer.covered.push((open.start(), close.end()))
     }
 }
 
-priv fn heredoc_body(open: Option<prism.Location>, content: prism.Location, close: Option<prism.Location>) -> Option<(u64, u64)> {
-    let .Some(o) = open else { return .None }
-    if !o.as_slice().starts_with(b"<<") { return .None }
-    let end = if close is .Some(c) { c.end() } else { content.end() }
-    .Some((content.start(), end))
-}
-
-priv fn terminator(open: prism.Location, close: prism.Location) -> Option<(u64, u64)> {
-    if open.as_slice().starts_with(b"<<") { .Some((close.start(), close.end())) } else { .None }
-}
-
-/// Whether `node` is a literal whose own text is its content (compared
-/// exactly under [Options.ignore_layout]), and a heredoc's body, which
-/// lies outside the node's location.
-priv fn literal_text(node: prism.Node) -> (bool, Option<(u64, u64)>) {
-    if node.as_string_node() is .Some(s) { return (true, heredoc_body(s.opening_loc(), s.content_loc(), s.closing_loc())) }
-    if node.as_x_string_node() is .Some(s) { return (true, heredoc_body(.Some(s.opening_loc()), s.content_loc(), .Some(s.closing_loc()))) }
-    // An interpolated heredoc: its parts are its children, its terminator
-    // line is its own (outside its location too).
-    if node.as_interpolated_string_node() is .Some(d) && d.opening_loc() is .Some(o) && d.closing_loc() is .Some(c) {
-        return (false, terminator(o, c))
+/// Leaves the open nodes whose subtree ends before `id`.
+priv fn Signer.leave_before(mut signer: Signer, id: u32) {
+    while !signer.open.is_empty() && signer.open[signer.open.len() - 1].last <= id {
+        let node = signer.open[signer.open.len() - 1]
+        signer.open.truncate(signer.open.len() - 1)
+        signer.leave(node)
     }
-    if node.as_interpolated_x_string_node() is .Some(d) { return (false, terminator(d.opening_loc(), d.closing_loc())) }
-    (node.kind() == .SymbolNode || node.kind() == .RegularExpressionNode, .None)
+}
+
+priv fn Signer.leave(mut signer: Signer, node: OpenNode) {
+    std.slice.sort(mut signer.covered[node.covered..])
+    let hash = node.hash
+    let cursor = node.begin
+    for (begin, end) in signer.covered[node.covered..] {
+        if begin >= node.end { break }
+        if begin > cursor { hash = signer.hash_text(hash, cursor, begin, node.exact) }
+        cursor = std.num.max(cursor, end)
+    }
+    if cursor < node.end { hash = signer.hash_text(hash, cursor, node.end, node.exact) }
+    if node.heredoc is .Some(heredoc) { hash = signer.hash_text(std.hash.mix64(hash), heredoc.own_text, heredoc.end, true) }
+    signer.hashes.push(hash)
+    signer.cover_in_parent(node)
+}
+
+/// Replaces the ranges a left node covered with its own location and those
+/// outside it, which are heredoc bodies. A heredoc's body is not the own text
+/// of the node whose range holds it, which a correction can change
+/// (`foo(<<~A\n..A\n)` to `foo <<~A`).
+priv fn Signer.cover_in_parent(mut signer: Signer, node: OpenNode) {
+    let kept = node.covered
+    for i in node.covered..signer.covered.len() {
+        let (begin, end) = signer.covered[i]
+        if begin < node.begin || end > node.end {
+            signer.covered[kept] = (begin, end)
+            kept += 1
+        }
+    }
+    signer.covered.truncate(kept)
+    signer.covered.push((node.begin, node.end))
+    if node.heredoc is .Some(heredoc) { signer.covered.push((heredoc.own_text, heredoc.end)) }
+}
+
+/// Adds the text without its comments, and unless `exact` without its layout.
+priv fn Signer.hash_text(signer: Signer, hash: u64, begin: u64, end: u64, exact: bool) -> u64 {
+    let hashed = hash
+    let cursor = begin
+    let first = std.slice.partition_point(signer.comments, { comment => comment.1 <= begin })
+    for (comment_begin, comment_end) in signer.comments[first..] {
+        if comment_begin >= end { break }
+        if comment_begin > cursor { hashed = signer.hash_code(hashed, cursor, comment_begin, exact) }
+        cursor = comment_end
+    }
+    if cursor < end { signer.hash_code(hashed, cursor, end, exact) } else { hashed }
+}
+
+priv fn Signer.hash_code(signer: Signer, hash: u64, begin: u64, end: u64, exact: bool) -> u64 {
+    if exact { return std.hash.fnv1a_from(hash, signer.text[begin..end]) }
+    let hashed = hash
+    let start = begin
+    for at in begin..end {
+        if signer.is_layout(at) {
+            hashed = std.hash.fnv1a_from(hashed, signer.text[start..at])
+            start = at + 1
+        }
+    }
+    std.hash.fnv1a_from(hashed, signer.text[start..end])
+}
+
+/// Whether the byte is whitespace or a line continuation's `\`.
+priv fn Signer.is_layout(signer: Signer, at: u64) -> bool {
+    rn.cops.util.is_space(signer.text[at]) || signer.text[at..].starts_with(b"\\\n")
 }

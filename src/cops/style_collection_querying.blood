@@ -4,209 +4,119 @@ pub const COP_NAME: str = "Style/CollectionQuerying"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleCollectionQuerying), notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g03, 21 offenses), 10 corpus dirs (146 offenses), ActiveSupportExtensionsEnabled variant on default repos, edge fixtures (block/numblock/itblock/block-pass/anonymous &, csend, receiver_of_call? parents incl. op-asgn/mlhs/args quirk, signed ints under whitequark and parser_prism, leading-dot/CRLF removal, Ruby 2.7/3.4, ISO-8859-1 and Shift_JIS LF/CRLF)" }
 
-@derive(Copy)
-pub struct CollectionQuerying {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleCollectionQuerying(Box.new(Configured {
+        active_support: config.all_cops("ActiveSupportExtensionsEnabled") is .Some(value) && value.truthy(),
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     active_support: bool
+    /// Whether spaced signs fold into numeric literals.
+    whitequark: bool
 }
 
-pub fn CollectionQuerying.name(self_: CollectionQuerying) -> str from {} { COP_NAME }
-
-pub fn CollectionQuerying.native_autocorrect(self_: CollectionQuerying) -> bool { true }
-
-pub fn CollectionQuerying.configure(self_: CollectionQuerying, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleCollectionQueryingCfg(Box.new(Cfg { active_support: (match config.all_cops("ActiveSupportExtensionsEnabled") { .Some(x0_) => x0_.truthy(), .None => false }) })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in file.nodes().calls() {
+        if cop.check(file, id, call) is .Some(offense) { offenses.push(offense) }
+    }
+    move offenses
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
-    let whitequark = file.config.parser_engine() == "parser_whitequark"
-    let enc = file.source.encoding()
-    let (w, w_cx) = (Walker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), stale_heredoc_hash: false, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, parent: Option<prism.Node>.None, offenses: [] }, WalkerCx { file, cfg: self_ })
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, id: u32, call: prism.CallNode) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    let query = query_of(call, cop.whitequark)?
+    let count = call.receiver()?.as_call_node()?
+    if count.name().as_slice() != b"count" || count.receiver().is_none() || count.arguments().is_some() { return .None }
+    // A block of either kind, `{ ... }` or `&blk`.
+    let replacement = replacement(query, count.block().is_some())?
+    if query == .Many && !cop.active_support { return .None }
+    let negated = replacement == "!empty?"
+    if negated && is_receiver_of_call(file, id, call) { return .None }
+
+    let selector = count.message_loc()?
+    let end = rn.shapes.send_range(call).1
+    // `removal_range`: the comparison with the space before it.
+    let operator = match call.call_operator_loc() {
+        .Some(dot) => dot.start()
+        .None => call.message_loc()?.start()
+    }
+    let compared = rn.cops.util.range_help.space_left(file.source.raw, operator)
+    let offense = rn.offense.Offense.new(COP_NAME, "Use `${replacement}` instead.", selector.start(), end)
+    if !negated {
+        return .Some((move offense).corrected_by([rn.offense.Edit.replace(selector.start(), selector.end(), std.bytes.of_str(replacement)), rn.offense.Edit.remove(compared, end)]))
+    }
+    let (count_begin, count_end) = rn.shapes.send_range(count)
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = corrector.insert_before(count_begin, count_end, b"!")
+    let _ = corrector.replace(selector.start(), selector.end(), b"empty?")
+    let _ = corrector.remove(compared, end)
+    .Some((move offense).corrected_with(move corrector))
+}
+
+/// What a comparison asks about the number of elements.
+@derive(Copy, Eq)
+enum Query {
+    Any
+    None
+    One
+    Many
+}
+
+priv fn query_of(call: prism.CallNode, whitequark: bool) -> Option<Query> {
+    let name = call.name().as_slice()
+    let is_predicate = name == b"positive?" || name == b"zero?"
+    if !is_predicate && name != b">" && name != b"!=" && name != b"==" || call.is_safe_navigation() { return .None }
+    if is_predicate {
+        if rn.shapes.has_parser_args(call) { return .None }
+        return if name == b"positive?" { .Some(Query.Any) } else { .Some(Query.None) }
+    }
+    match rn.cops.util.integer.literal(rn.cops.util.arguments.only(call)?, whitequark)? {
+        0 => if name == b"==" { .Some(Query.None) } else { .Some(Query.Any) }
+        1 if name == b"==" => .Some(Query.One)
+        1 if name == b">" => .Some(Query.Many)
+        _ => .None
+    }
+}
+
+/// `REPLACEMENTS` when `count` has a block, else `NO_BLOCK_REPLACEMENTS`.
+priv fn replacement(query: Query, block: bool) -> Option<str> {
+    match query {
+        .Any => if block { .Some("any?") } else { .Some("!empty?") }
+        .None => if block { .Some("none?") } else { .Some("empty?") }
+        .One => if block { .Some("one?") } else { .None }
+        .Many => if block { .Some("many?") } else { .None }
+    }
+}
+
+/// `receiver_of_call?`: whether a method is called on the comparison with a dot,
+/// where a `!` would apply to that call.
+priv fn is_receiver_of_call(file: rn.cops.FileContext, id: u32, call: prism.CallNode) -> bool needs { std.sys.Env } {
+    // The Parser parent of a call with a literal block is that `block`.
+    if rn.shapes.literal_block(call).is_some() { return false }
     let nodes = file.nodes()
-    for (id, call) in nodes.calls() {
-        // The old walk ran `on_send` from the generic enter hook, with
-        // the stack of the nodes that hook had entered.
-        if !nodes.entered(id) { continue }
-        w.parent = (match rs.seq.find(nodes.ancestors(id), { a => nodes.entered(a) }) { .Some(a) => Option.Some(nodes.node(a)), .None => Option<prism.Node>.None })
-        w.on_send(w_cx, call)
-    }
-    w.offenses
+    let .Some(parent) = nodes.parent(id) else { return false }
+    if nodes.kind(parent) == .ArgumentsNode { return is_repeated_argument(file, parent, call) }
+    let node = nodes.node(parent)
+    // The receiver comes right after its call.
+    let is_receiver = id == parent + 1
+    if node.as_call_node() is .Some(outer) { return is_receiver && outer.receiver().is_some() && outer.call_operator_loc().is_some() }
+    if node.kind() == .CallTargetNode { return is_receiver }
+    rn.cops.util.attribute_write.any(node) is .Some(write) && is_receiver && write.operator.is_some()
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-    cfg: view Cfg
+/// Whether the call is an argument of one with a receiver equal to it: upstream
+/// compares `parent.receiver == node` by structure.
+priv fn is_repeated_argument(file: rn.cops.FileContext, arguments: u32, call: prism.CallNode) -> bool needs { std.sys.Env } {
+    let .Some(outer) = file.nodes().parent_node(arguments) else { return false }
+    let .Some(outer) = outer.as_call_node() else { return false }
+    if outer.call_operator_loc().is_none() { return false }
+    let .Some(receiver) = outer.receiver() else { return false }
+    if rn.cops.util.quick_compare.differ(receiver, call.as_node()) { return false }
+    let eq = rn.cops.util.parser_eq.ParserEq { legacy_static_regexp: false, numblock: true, ..rn.cops.util.parser_eq.ParserEq.for_file(file) }
+    eq.sexp(receiver) == eq.sexp(call.as_node())
 }
-
-pub struct Walker {
-    eq: rn.cops.util.parser_eq.ParserEq
-    /// The nearest ancestor ruby-prism's visitor entered through `visit`
-    /// (the top of the old walk's stack).
-    parent: Option<prism.Node>
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn range(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
-}
-
-/// An integer literal that fits an `i32`.
-pub fn small_int(v: prism.Integer) -> Option<i64> {
-    let (negative, digits) = v.to_u32_digits()
-    if digits.len() > 1 { return .None }
-    let magnitude: i64 = if digits.is_empty() { 0 } else { digits[0].to_i64() }
-    let limit: i64 = if negative { 2147483648 } else { 2147483647 }
-    if magnitude > limit { return .None }
-    .Some(if negative { -magnitude } else { magnitude })
-}
-
-/// The value of an `(int _)` argument, if it is a small one.
-pub fn int_value(node: prism.Node, fold_signed: bool) -> Option<i64> {
-    if node.as_integer_node() is .Some(i) {
-        return small_int(i.value())
-    }
-    if fold_signed && node.as_call_node() is .Some(c) && rn.cops.util.parser_eq.signed_numeric(c) is .Some(lit) && lit.as_integer_node() is .Some(i) {
-        let v = (match small_int(i.value()) { .Some(t2_) => t2_, .None => return .None })
-        return .Some(if c.name().as_slice() == b"-@" { -v } else { v })
-    }
-    .None
-}
-
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { std.sys.Env } {
-    if node.is_safe_navigation() { return }
-    let method = node.name().as_slice()
-    if !match method {
-        k3_ if (k3_ == b"positive?" || k3_ == b">" || k3_ == b"!=" || k3_ == b"zero?" || k3_ == b"==") => true
-        _ => false
-    } { return }
-    // Parser arguments: Prism's plus a block argument.
-    let args: Vec<prism.Node> = ((match node.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o5_: Vec<prism.Node> = []
-        for x4_ in a.arguments().iter() { o5_.push(x4_) }
-        o5_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    rs.seq.extend_opt(mut args, (match node.block() { .Some(x6_) if (match x6_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x6_), _ => Option<prism.Node>.None }))
-    let value = match method {
-        k7_ if (k7_ == b"positive?" || k7_ == b"zero?") => {
-            if !args.is_empty() { return }
-            Option<i64>.None
-        }
-        _ => {
-            if args.len() != 1 { return }
-            let .Some(v) = int_value(args[0], self_.eq.fold_signed_numeric) else { return }
-            let ok = match method {
-                k8_ if (k8_ == b">" || k8_ == b"==") => v == 0 || v == 1
-                _ => v == 0
-            }
-            if !ok { return }
-            Option.Some(v)
-        }
-    }
-    let .Some(count) = (match node.receiver() { .Some(r) => r.as_call_node(), .None => Option<prism.CallNode>.None }) else { return }
-    if count.name().as_slice() != b"count" || count.receiver().is_none() || count.arguments().is_some() { return }
-    // Both forms of the pattern: a literal block, or none / `&blk`.
-    let block_given = count.block().is_some()
-    let replacement = replacement_method(method, value, block_given)
-    let .Some(replacement) = replacement else { return }
-    if replacement == "many?" && !self__cx.cfg.active_support { return }
-    let negated = replacement.starts_with("!")
-    if negated && self_.receiver_of_call(self__cx, node) { return }
-    let .Some(selector) = count.message_loc() else { return }
-    let (sel_b, sel_e) = (selector.start(), selector.end())
-    let node_end = rn.shapes.send_range(node).1
-    let message = "Use `${replacement}` instead."
-    let o = rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, sel_b, node_end, Option<Vec<rn.offense.Edit>>.None)
-    o.correctable = true
-    let (rem_b, rem_e) = self_.removal_range(self__cx, node, node_end)
-    if negated {
-        let (cb, ce) = rn.shapes.send_range(count)
-        let c = rn.corrector.Corrector.new(self__cx.file.source.raw.len())
-        let ok = c.insert_before(cb, ce, b"!".to_vec()).is_ok() && c.replace(sel_b, sel_e, b"empty?".to_vec()).is_ok() && c.remove(rem_b, rem_e).is_ok()
-        if ok { o.corrector = Option.Some(move c) }
-    } else {
-        o.edits = [(edit(sel_b, sel_e, std.bytes.of_str(replacement))), (edit(rem_b, rem_e, []))]
-    }
-    self_.offenses.push(move o)
-}
-
-/// `receiver_of_call?(node)`, from the Prism ancestors.
-pub fn Walker.receiver_of_call(self_: Walker, self__cx: WalkerCx, node: prism.CallNode) -> bool needs { std.sys.Env } {
-    // A literal block wraps the send: its Parser parent is the `block`.
-    if (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return false }
-    let me = range(node.as_node())
-    let .Some(parent) = self_.parent else { return false }
-    if parent.as_call_node() is .Some(p) {
-        if p.call_operator_loc().is_none() { return false }
-        if receiver_of_call_is_me(me, p.receiver()) { return true }
-        // An argument (Prism visits `ArgumentsNode` without the generic
-        // hook, so the call is the parent here): Parser's `==`.
-        let is_arg = (match p.arguments() { .Some(a) => ({
-            let o10_ = false
-            for x9_ in a.arguments().iter() {
-                let a = x9_
-                if (range(a) == me) {
-                    o10_ = true
-                    break
-                }
-            }
-            o10_
-        }), .None => false })
-        return is_arg && (match p.receiver() { .Some(r) => self_.eq.sexp(r) == self_.eq.sexp(node.as_node()), .None => false })
-    }
-    if parent.as_call_operator_write_node() is .Some(p) {
-        return receiver_of_call_is_me(me, p.receiver()) && p.call_operator_loc().is_some()
-    }
-    if parent.as_call_and_write_node() is .Some(p) {
-        return receiver_of_call_is_me(me, p.receiver()) && p.call_operator_loc().is_some()
-    }
-    if parent.as_call_or_write_node() is .Some(p) {
-        return receiver_of_call_is_me(me, p.receiver()) && p.call_operator_loc().is_some()
-    }
-    if parent.as_call_target_node() is .Some(p) { return range(p.receiver()) == me }
-    false
-}
-
-/// `removal_range(node)`: `(dot || selector).join(end)`, widened left
-/// over spaces/tabs, then newlines.
-pub fn Walker.removal_range(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, end: u64) -> (u64, u64) {
-    let raw = self__cx.file.source.raw
-    let begin = (match (match node.call_operator_loc() { .Some(x11_) => Option.Some(x11_), .None => node.message_loc() }) { .Some(l) => l.start(), .None => end })
-    let pos = begin
-    while pos > 0 && match (raw[pos - 1]) {
-        ' ' | '\t' => true
-        _ => false
-    } { pos -= 1 }
-    while pos > 0 && raw[pos - 1] == '\n' {
-        pos -= 1
-        if pos > 0 && raw[pos - 1] == '\r' { pos -= 1 }
-    }
-    (pos, end)
-}
-
-/// `REPLACEMENTS` (a block given to `count`) or `NO_BLOCK_REPLACEMENTS`.
-pub fn replacement_method(method: [u8], value: Option<i64>, block: bool) -> Option<view str> from {} {
-    let r: view str = match (method, value) {
-        (k12_, .None) if k12_ == b"positive?" => { if block { "any?" } else { "!empty?" } }
-        (k13_, .Some(0)) if k13_ == b">" => { if block { "any?" } else { "!empty?" } }
-        (k14_, .Some(0)) if k14_ == b"!=" => { if block { "any?" } else { "!empty?" } }
-        (k15_, .None) if k15_ == b"zero?" => { if block { "none?" } else { "empty?" } }
-        (k16_, .Some(0)) if k16_ == b"==" => { if block { "none?" } else { "empty?" } }
-        (k17_, .Some(1)) if k17_ == b"==" && block => "one?"
-        (k18_, .Some(1)) if k18_ == b">" && block => "many?"
-        _ => return .None
-    }
-    .Some(r)
-}
-
-pub fn edit(begin: u64, end: u64, move replacement: Vec<u8>) -> rn.offense.Edit {
-    rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
-}
-
-pub fn receiver_of_call_is_me(me: (u64, u64), r: Option<prism.Node>) -> bool { (match r { .Some(r) => range(r) == me, .None => false }) }
