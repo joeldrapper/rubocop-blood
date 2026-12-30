@@ -30,6 +30,24 @@ pub struct SourceFile {
     /// Why Parser rejected the file, as Ruby's exception message.
     error_: Option<str>
     index: LineIndex
+    /// The sources autocorrect's earlier passes over the file inspected, first
+    /// to last: each kept once, however many offenses refer to it.
+    pub earlier: Vec<SourceFile>
+}
+
+/// The source an offense was found in ([rn.offense.Offense.source]): one of
+/// the earlier ones, or this one.
+pub fn SourceFile.of_pass(self_: SourceFile, pass: Option<u64>) -> view SourceFile from { self_ } {
+    if pass is .Some(n) && n < self_.earlier.len() { return self_.earlier[n] }
+    self_
+}
+
+/// Puts `next`, the corrected source, in this one's place, and this one last
+/// among its earlier ones.
+pub fn SourceFile.replace_with(mut self_: SourceFile, move next: SourceFile) {
+    let history = std.mem.take(mut self_.earlier)
+    history.push(std.mem.replace(mut self_, move next))
+    self_.earlier = move history
 }
 
 pub fn SourceFile.read(path: str) -> Result<SourceFile, std.sys.IoError> needs { std.sys.Fs, std.sys.Env } {
@@ -51,7 +69,7 @@ pub fn SourceFile.from_bytes(path: str, move raw: Vec<u8>) -> SourceFile needs {
         .Err(unknown) => { error = .Some(unknown.clone()) }
     }
     let index = LineIndex.with_encoding(raw, encoding)
-    SourceFile { path: path.clone(), raw, encoding_: encoding, error_: error, index }
+    SourceFile { path: path.clone(), raw, encoding_: encoding, error_: error, index, earlier: [] }
 }
 
 /// A source as Parser's buffer already holds it (`Buffer#source`): UTF-8
@@ -64,7 +82,7 @@ pub fn SourceFile.from_decoded(path: str, move text: Vec<u8>, binary: bool) -> S
         rn.source.encodings.Encoding.UTF_8
     }
     let index = LineIndex.with_encoding(text, encoding)
-    SourceFile { path: path.clone(), raw: text, encoding_: encoding, error_: .None, index }
+    SourceFile { path: path.clone(), raw: text, encoding_: encoding, error_: .None, index, earlier: [] }
 }
 
 pub fn SourceFile.line_index(self_: SourceFile) -> view LineIndex { self_.index }
@@ -396,6 +414,9 @@ pub fn Quote.state_of(quotes: [Quote], state: rn.rstring.State) -> Option<rn.rst
 pub struct LineIndex {
     /// Byte offset at which each line starts. `line_starts[0] == 0`.
     line_starts: Vec<u64>
+    /// For every 64 bytes of source, the 0-based line its first byte is on:
+    /// [LineIndex.line_of] starts from it.
+    marks: Vec<u32>
     /// Sorted byte offsets that are not characters of their own.
     skips: Vec<u32>
     size: u64
@@ -451,19 +472,22 @@ priv fn LineIndex.with_encoding(src: [u8], encoding: rn.source.encodings.Encodin
         }
         i += len
     }
-    LineIndex { line_starts, skips, size: n }
+    let marks: Vec<u32> = Vec.with_capacity(n / MARK + 1)
+    let line: u64 = 0
+    for m in 0..n / MARK + 1 {
+        while line + 1 < line_starts.len() && line_starts[line + 1] <= m * MARK { line += 1 }
+        marks.push(line.to_u32())
+    }
+    LineIndex { line_starts, marks, skips, size: n }
 }
+
+const MARK: u64 = 64
 
 /// 0-based line index containing `byte`.
 pub fn LineIndex.line_of(self_: LineIndex, byte: u64) -> u64 {
-    // `line_starts[0]` is 0, so the answer is at least 0.
-    let lo: u64 = 1
-    let hi = self_.line_starts.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if self_.line_starts[mid] <= byte { lo = mid + 1 } else { hi = mid }
-    }
-    lo - 1
+    let line = self_.marks[std.num.min(byte / MARK, self_.marks.len() - 1)].to_u64()
+    while line + 1 < self_.line_starts.len() && self_.line_starts[line + 1] <= byte { line += 1 }
+    line
 }
 
 /// Byte offset where the 0-based line `line0` starts.
@@ -480,6 +504,7 @@ pub fn LineIndex.line_start(self_: LineIndex, line0: u64) -> u64 { self_.line_st
 pub fn LineIndex.char_offset(self_: LineIndex, byte: u64) -> u64 {
     let over = if byte > self_.size { byte - self_.size } else { 0 }
     let at = byte - over
+    if self_.skips.is_empty() { return byte }
     let lo: u64 = 0
     let hi = self_.skips.len()
     while lo < hi {

@@ -181,16 +181,16 @@ priv fn file_offenses(ctx: RunCtx, mut w: Worker, plan: rn.runner.selection.Conf
         if redundant_corrector is .Some(rc) {
             changed = true
             sorted = false
-            let next = rn.source.SourceFile.from_bytes(path, rn.runner.correct.corrected_source(source, rc))
-            let .Some(second) = inspection_loop(ctx, mut w, plan, path, move next, mut rep, false) else { return }
+            source.replace_with(rn.source.SourceFile.from_bytes(path, rn.runner.correct.corrected_source(source, rc)))
+            offenses.retain({ o => o.is_corrected() })
+            keep_source(mut offenses, source)
+            let .Some(second) = inspection_loop(ctx, mut w, plan, path, move source, mut rep, false) else { return }
             let LoopOut { offenses: again, source: last, changed: more, infinite: loops, redundant: _, redundant_corrector: _ } = move second
             if more { changed = true }
             infinite = move loops
             if infinite.is_some() {
                 offenses = move again
             } else {
-                offenses.retain({ o => o.is_corrected() })
-                keep_source(mut offenses, source)
                 rs.seq.extend(mut offenses, move again)
                 uniq(mut offenses, last)
             }
@@ -231,10 +231,11 @@ struct LoopOut {
     redundant_corrector: Option<rn.corrector.Corrector>
 }
 
-/// Gives offenses found in `src` that source, before another takes its place.
-priv fn keep_source(mut offenses: Vec<rn.offense.Offense>, src: rn.source.SourceFile) {
+/// Has offenses found in the source before `current` refer to that one.
+priv fn keep_source(mut offenses: Vec<rn.offense.Offense>, current: rn.source.SourceFile) {
+    let found_in = current.earlier.len() - 1
     for i in 0..offenses.len() {
-        if offenses[i].source.is_none() { offenses[i].source = .Some(src.clone()) }
+        if offenses[i].source.is_none() { offenses[i].source = .Some(found_in) }
     }
 }
 
@@ -242,16 +243,18 @@ priv fn keep_source(mut offenses: Vec<rn.offense.Offense>, src: rn.source.Source
 /// fatal error, or when the file is put back (in `rep`).
 priv fn inspection_loop(ctx: RunCtx, mut w: Worker, plan: rn.runner.selection.ConfigPlan, path: str, move src: rn.source.SourceFile, mut rep: FileReport, with_redundant: bool) -> Option<LoopOut> needs { prism.C, rn.cops.Report, rn.tokens.lex.Lexer, rn.cops.lint_shadowed_exception.Worlds, rx.Cache, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
     let by_iteration: Vec<Vec<rn.offense.Offense>> = []
-    let seen: Vec<rn.source.SourceFile> = []
     let current = src
+    // Where this loop's sources start among the earlier ones.
+    let base = current.earlier.len()
     let changed = false
     loop {
         // `check_for_infinite_loop`: a source seen before.
         let start: Option<u64> = .None
-        for i in 0..seen.len() {
-            if start.is_none() && seen[i].raw == current.raw { start = .Some(i) }
+        let passes = current.earlier.len() - base
+        for i in 0..passes {
+            if start.is_none() && current.earlier[base + i].raw == current.raw { start = .Some(i) }
         }
-        if start.is_none() && seen.len() >= rn.runner.correct.MAX_ITERATIONS { start = .Some(by_iteration.len() - 1) }
+        if start.is_none() && passes >= rn.runner.correct.MAX_ITERATIONS { start = .Some(by_iteration.len() - 1) }
         if start is .Some(from) {
             // Upstream's iteration lists its offenses cop by cop, in the
             // Commissioner's (team) order, where a pass's are sorted by
@@ -268,7 +271,7 @@ priv fn inspection_loop(ctx: RunCtx, mut w: Worker, plan: rn.runner.selection.Co
             }
             let message = rn.runner.correct.infinite_loop_message(path_str(path), cops, from)
             let last = by_iteration.len() - 1
-            keep_source(mut by_iteration[last], seen[seen.len() - 1])
+            keep_source(mut by_iteration[last], current)
             let flat: Vec<rn.offense.Offense> = []
             for found in move by_iteration { rs.seq.extend(mut flat, move found) }
             uniq(mut flat, current)
@@ -279,7 +282,7 @@ priv fn inspection_loop(ctx: RunCtx, mut w: Worker, plan: rn.runner.selection.Co
         if by_iteration.len() > 0 {
             let last = by_iteration.len() - 1
             by_iteration[last].retain({ o => o.is_corrected() })
-            keep_source(mut by_iteration[last], seen[seen.len() - 1])
+            keep_source(mut by_iteration[last], current)
         }
         let .Some(p) = pass(ctx, mut w, plan, path, current, mut rep, with_redundant, by_iteration) else {
             // An exception: `do_inspection_loop`'s `ensure`
@@ -297,8 +300,7 @@ priv fn inspection_loop(ctx: RunCtx, mut w: Worker, plan: rn.runner.selection.Co
         if corrector is .Some(c) {
             changed = true
             by_iteration.push(move offenses)
-            let next = rn.source.SourceFile.from_bytes(path, rn.runner.correct.corrected_source(current, c))
-            seen.push(std.mem.replace(mut current, move next))
+            current.replace_with(rn.source.SourceFile.from_bytes(path, rn.runner.correct.corrected_source(current, c)))
             continue
         }
         if by_iteration.is_empty() {
@@ -332,10 +334,7 @@ priv fn identity(o: rn.offense.Offense, default: rn.source.SourceFile) -> str {
 
 priv fn position(o: rn.offense.Offense, default: rn.source.SourceFile) -> (u64, u64) {
     if o.global { return (1, 0) }
-    match o.source {
-        .Some(s) => s.line_index().line_col(o.begin)
-        .None => default.line_index().line_col(o.begin)
-    }
+    default.of_pass(o.source).line_index().line_col(o.begin)
 }
 
 /// `Array#uniq`: the first of equal offenses stays.
@@ -585,7 +584,8 @@ priv fn run_native(ctx: RunCtx, mut w: Worker, plan: rn.runner.selection.ConfigP
     let t2 = w.profile.start()
     let tree = if force_cops.is_empty() { rn.cops.mixins.variable_force.Tree.empty() } else { rn.cops.mixins.variable_force.Tree.for_file(given) }
     if !force_cops.is_empty() { w.profile.charge("(VariableForce tree)", t2) }
-    let file = rn.cops.FileContext { token_list: tokens, force_tree: tree, force_cops: force_cops, ..given }
+    let run = rn.cops.mixins.variable_force.ForceRun.of(tree)
+    let file = rn.cops.FileContext { token_list: tokens, force_tree: tree, force_run: .Some(run), force_cops: force_cops, ..given }
     // The errors each cop raised before its walk (whether in the force),
     // and those of its walk, in team order.
     let before_walk: Vec<(bool, Raised)> = []
@@ -841,7 +841,7 @@ priv fn pass(ctx: RunCtx, mut w: Worker, plan: rn.runner.selection.ConfigPlan, p
     // `partial_script`, as upstream's parsers: a template's top-level
     // `yield` (`.builder`, `.rabl`) or `break` is no error.
     let t0 = w.profile.start()
-    let parse = prism.parse_with_options(src.raw, prism.Options.default().partial_script(true).build())
+    let parse = prism.parse_with_tokens(src.raw, prism.Options.default().partial_script(true).build(), plan.reads_tokens)
     w.profile.charge("(Prism parse)", t0)
     let prism_ok = decodable && parse.error_list.is_empty()
     // Native cops see Prism's tree: only when Parser's reads the same.
@@ -964,6 +964,7 @@ priv fn pass(ctx: RunCtx, mut w: Worker, plan: rn.runner.selection.ConfigPlan, p
         config,
         token_list: no_tokens,
         force_tree: no_tree,
+        force_run: .None,
         comment_config: match cc { .Some(c) => .Some(c), .None => .None },
         ignore_disable_comments: ctx.ignore_disable_comments,
         // `Base#autocorrect?` is per cop: true only for the correcting ones.

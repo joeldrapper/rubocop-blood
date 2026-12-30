@@ -425,22 +425,27 @@ pub fn Tokens.empty(file: rn.source.SourceFile) -> Tokens {
 /// Lexes `file` (one Prism parses without errors) as upstream does for
 /// target Ruby 3.3+.
 pub fn Tokens.new(file: rn.source.SourceFile) -> Tokens needs { rn.tokens.lex.Lexer } {
-    Tokens.build(file, .None)
+    Tokens.build(file, .None, [])
 }
 
 /// The tokens upstream gets from the Parser gem's lexer (target Ruby below
 /// 3.3, or `ParserEngine: parser_whitequark`). `root` is Prism's parse of
 /// `file.raw`.
 pub fn Tokens.whitequark(file: rn.source.SourceFile, root: prism.Node) -> Tokens needs { rn.tokens.lex.Lexer } {
-    Tokens.build(file, .Some(root))
+    Tokens.build(file, .Some(root), [])
 }
 
-/// The tokens a cop sees for `file` under its configuration.
+/// The tokens a cop sees for `file` under its configuration. `root` is
+/// Prism's parse of `file.raw`; when that kept its tokens ([prism.parse_lexed])
+/// the file is not lexed again.
 pub fn Tokens.for_file(file: rn.source.SourceFile, root: prism.Node, config: rn.config.config.Config) -> Tokens needs { rn.tokens.lex.Lexer } {
-    if config.parser_engine() == "parser_whitequark" { Tokens.whitequark(file, root) } else { Tokens.new(file) }
+    // With a UTF-8 magic comment or none, Prism lexes alike whether or not
+    // the encoding is locked.
+    let lexed: [prism.Token] = if root.t.utf8 && !file.encoding().is_binary() { root.t.tokens } else { [] }
+    Tokens.build(file, if config.parser_engine() == "parser_whitequark" { .Some(root) } else { .None }, lexed)
 }
 
-priv fn Tokens.build(file: rn.source.SourceFile, whitequark: Option<prism.Node>) -> Tokens needs { rn.tokens.lex.Lexer } {
+priv fn Tokens.build(file: rn.source.SourceFile, whitequark: Option<prism.Node>, given: [prism.Token]) -> Tokens needs { rn.tokens.lex.Lexer } {
     // Upstream lexes `Buffer#source`: UTF-8, with LF line endings.
     let converted: Vec<u8> = []
     let map: Vec<u32> = []
@@ -457,7 +462,9 @@ priv fn Tokens.build(file: rn.source.SourceFile, whitequark: Option<prism.Node>)
     // `encoding: false` (upstream's Prism option for every non-binary
     // buffer): the magic comment does not change the encoding.
     let locked = !file.encoding().is_binary()
-    let lexed_tokens = rn.tokens.lex.prism_lex(if mapped { converted.view_of() } else { file.raw.view_of() }, locked)
+    let reuse = !mapped && !given.is_empty()
+    let lexed: Vec<prism.Token> = if reuse { [] } else { rn.tokens.lex.prism_lex(if mapped { converted.view_of() } else { file.raw.view_of() }, locked) }
+    let relexed = false
     let is_whitequark = whitequark.is_some()
     // A raw `__END__\r\r\n` line is `__END__\r\n` in the buffer source.
     // Prism ends the program there; the Parser gem's lexer only takes
@@ -465,14 +472,15 @@ priv fn Tokens.build(file: rn.source.SourceFile, whitequark: Option<prism.Node>)
     // Blanking that CR (same length, inside no token) gives Prism the same
     // reading.
     if is_whitequark {
-        for p in lexed_tokens {
+        for p in if reuse { given } else { lexed.view_of() } {
             if p.t != rn.tokens.prism_types.__END__ { continue }
             let cr = p.start.to_u64() + 7
             let source: [u8] = if mapped { converted.view_of() } else { file.raw.view_of() }
             if cr + 2 <= source.len() && source[cr] == '\r' && source[cr + 1] == '\n' {
                 if !mapped && converted.is_empty() { converted = file.raw.clone() }
                 converted[cr] = ' '
-                lexed_tokens = rn.tokens.lex.prism_lex(converted, locked)
+                lexed = rn.tokens.lex.prism_lex(converted, locked)
+                relexed = true
             }
             break
         }
@@ -485,7 +493,7 @@ priv fn Tokens.build(file: rn.source.SourceFile, whitequark: Option<prism.Node>)
             lvar_reads.push(offset.to_u32())
         }
     }
-    let translation = rn.tokens.lex.translate(source, lexed_tokens, is_whitequark, lvar_reads)
+    let translation = rn.tokens.lex.translate(source, if reuse && !relexed { given } else { lexed.view_of() }, is_whitequark, lvar_reads)
     let tokens = std.mem.take(mut translation.tokens)
     if mapped && map.len() > 0 {
         // An offset past the end (Parser's range for an `=begin` comment at
