@@ -52,7 +52,7 @@ pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.C
 }
 
 pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, rn.tokens.lex.Lexer, rx.Cache, std.sys.Env } {
-    let (offenses, errors) = check(file.source, file.nodes(), cop, .Some(file))
+    let (offenses, errors) = check(cop, file)
     // Copied: `errors` may not outlive what `check` was given.
     for e in errors {
         file.cop_error(rn.cops.CopError { cop: COP_NAME, line: e.line, column: e.column, class: "${e.class}", message: "${e.message}" })
@@ -69,9 +69,9 @@ pub fn Configured.bridges_file(cop: Configured, raw: [u8]) -> bool {
         && (std.slice.any(raw, { b => b == '`' }) || rs.bytes.contains(raw, b"%x") || rs.bytes.contains(raw, b"__FILE__"))
 }
 
-/// `file`: for the disabled ranges (`None`: every line is enabled).
-priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cop: Configured, file: Option<rn.cops.FileContext>) -> (Vec<rn.offense.Offense>, Vec<rn.cops.CopError>) needs { prism.C, rn.tokens.lex.Lexer, rx.Cache, std.sys.Env } {
-    let checker = Checker { cop, source, file }
+priv fn check(cop: Configured, file: rn.cops.FileContext) -> (Vec<rn.offense.Offense>, Vec<rn.cops.CopError>) needs { prism.C, rn.tokens.lex.Lexer, rx.Cache, std.sys.Env } {
+    let checker = Checker { cop, source: file.source, file }
+    let nodes = file.nodes()
     let state = State { frozen_enabled: .None, shareable: .None, seen: Set.new(), offenses: [], errors: [] }
     for id in nodes.ids_of_any([prism.Kind.ConstantWriteNode, prism.Kind.ConstantPathWriteNode, prism.Kind.ConstantOrWriteNode, prism.Kind.ConstantPathOrWriteNode]) {
         let node = nodes.node(id)
@@ -85,8 +85,7 @@ priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cop:
 struct Checker {
     cop: Configured
     source: view rn.source.SourceFile
-    /// For `Base#enabled_lines?` and the file's tokens.
-    file: Option<rn.cops.FileContext>
+    file: view rn.cops.FileContext
 }
 
 /// What the checks fill in as they go.
@@ -242,11 +241,7 @@ priv fn Checker.on_assignment(checker: Checker, mut state: State, casgn: u64, va
         // `add_offense`: the location is recorded before the block runs.
         if !state.seen.insert((v.begin, v.end)) { continue }
         let corrector = rn.corrector.Corrector.new(checker.source.raw.len())
-        let enabled = match checker.file {
-            .Some(f) => f.enabled_lines(COP_NAME, v.begin, v.end)
-            .None => true
-        }
-        if enabled && checker.autocorrect(mut state, mut corrector, v) is .Err(error) {
+        if checker.file.enabled_lines(COP_NAME, v.begin, v.end) && checker.autocorrect(mut state, mut corrector, v) is .Err(error) {
             // Rescued by `Commissioner` for the `on_casgn` callback:
             // this offense and the remaining nodes are dropped.
             checker.cop_error(mut state, casgn, move error)
@@ -425,48 +420,9 @@ priv fn Checker.frozen_string_literal(checker: Checker, mut state: State, node: 
 
 priv fn Checker.frozen_string_literals_enabled(checker: Checker, mut state: State) -> bool needs { rn.tokens.lex.Lexer, rx.Cache } {
     if state.frozen_enabled is .Some(known) { return known }
-    let enabled = checker.find_frozen_string_literals_enabled()
+    let enabled = rn.cops.mixins.frozen_string_literal.enabled(checker.file, checker.cop.frozen_by_default)
     state.frozen_enabled = .Some(enabled)
     enabled
-}
-
-priv fn Checker.find_frozen_string_literals_enabled(checker: Checker) -> bool needs { rn.tokens.lex.Lexer, rx.Cache } {
-    let first = match checker.file {
-        .Some(file) => first_code_line(checker.source, file.tokens())
-        .None => first_code_line(checker.source, rn.tokens.Tokens.new(checker.source))
-    }
-    for i in 0..first ?? checker.source.line_count() {
-        if !checker.may_hold_magic_comment(i) { continue }
-        if rn.cops.util.magic_comment.MagicComment.parse(checker.line(i)).frozen_string_literal() is .Some(setting) { return setting.lower() == "true" }
-    }
-    checker.cop.frozen_by_default
-}
-
-/// The 0-based line of the first token that is not a comment.
-priv fn first_code_line(source: rn.source.SourceFile, tokens: rn.tokens.Tokens) -> Option<u64> {
-    for t in tokens.as_slice() {
-        if !t.comment() { return .Some(source.line_index().line_of(t.begin)) }
-    }
-    .None
-}
-
-/// Every magic comment has a `#` or `-*-` markers.
-priv fn Checker.may_hold_magic_comment(checker: Checker, line0: u64) -> bool {
-    let line = checker.source.line_bytes(line0)
-    std.slice.any(line, { b => b == '#' }) || rs.bytes.contains(line, b"-*-")
-}
-
-/// `processed_source.lines[line0]` as the magic comment regexps see it:
-/// UTF-8 (upstream's buffer is re-encoded), except that in a binary source a
-/// non-ASCII byte matches nothing.
-priv fn Checker.line(checker: Checker, line0: u64) -> str {
-    let s = ""
-    if checker.source.encoding().is_binary() {
-        s.push(rn.cops.util.magic_comment.binary_text(checker.source.line_bytes(line0)))
-    } else {
-        s.push(checker.source.line_text(line0))
-    }
-    if s.ends_with("\r") { s[..s.len() - 1].clone() } else { move s }
 }
 
 /// `shareable_constant_value?`.
@@ -484,7 +440,7 @@ priv fn Checker.shareable_states(checker: Checker) -> Vec<Option<bool>> needs { 
     let state: Option<bool> = .None
     let states: Vec<Option<bool>> = []
     for i in 0..checker.source.line_count() {
-        if checker.may_hold_magic_comment(i) && rn.cops.util.magic_comment.MagicComment.parse(checker.line(i)).shareable_constant_value() is .Some(v)
+        if rn.cops.mixins.frozen_string_literal.comment_at(checker.file, i).shareable_constant_value() is .Some(v)
             && (v == "none" || v == "literal" || v == "experimental_everything" || v == "experimental_copy") {
             state = .Some(v != "none")
         }
