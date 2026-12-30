@@ -1,108 +1,89 @@
 namespace rn.cops.style_percent_literal_delimiters
 
-priv fn pd(k: str, move v: rn.config.value.Value) -> rn.config.value.Value {
-    let h: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
-    let _ = h.insert(rn.config.value.Value.str(k), move v)
-    rn.config.value.Value.hash(move h)
+priv fn hash(pairs: [(str, str)]) -> rn.config.value.Value {
+    let map: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    for pair in pairs { map.insert(.str(pair.0), .str(pair.1)) }
+    rn.config.value.Value.hash(move map)
 }
 
-priv fn pds(pairs: [(str, str)]) -> rn.config.value.Value {
-    let h: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
-    for i in 0..pairs.len() {
-        let _ = h.insert(rn.config.value.Value.str(pairs[i].0), rn.config.value.Value.str(pairs[i].1))
+priv fn cop(pairs: [(str, str)]) -> Configured {
+    let option = hash(pairs)
+    match move preferred_delimiters(.Some(option)) {
+        .Ok(delimiters) => Configured { delimiters: move delimiters }
+        .Err(why) => rs.panic(why)
     }
-    rn.config.value.Value.hash(move h)
 }
 
-priv fn cfg(pairs: [(str, str)]) -> Config {
-    let v = pds(pairs)
-    rs.res.unwrap(Config.from_value(.Some(v)))
+priv fn rejects(key: str, move value: rn.config.value.Value) -> bool {
+    let map: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    map.insert(.str(key), move value)
+    let option = rn.config.value.Value.hash(move map)
+    preferred_delimiters(.Some(option)).is_err()
 }
 
-priv fn rejected(v: rn.config.value.Value) -> bool { Config.from_value(.Some(v)).is_err() }
-
-/// (source, message) of each offense, and the corrected source.
-priv fn run(src: str, cfg: Config) -> (Vec<(str, str)>, str) needs { prism.C, std.sys.Env } {
-    let file = rn.source.SourceFile.from_bytes("x.rb", std.bytes.of_str(src))
-    let result = prism.parse_latest(src)
-    assert (result.errors().len() == 0)
-    let offs = check(file, rn.cops.nodes.NodeIndex.build(result.node()), cfg)
-    rs.seq.sort_by_key(mut offs, { o => o.begin })
-    let edits: Vec<rn.offense.Edit> = []
-    for o in offs {
-        for i in 0..o.edits.len() { edits.push(o.edits[i].clone()) }
+priv fn run(src: str, cop: Configured) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let tree = prism.parse_latest(src)
+    assert(tree.errors().is_empty())
+    let nodes = rn.cops.nodes.NodeIndex.build(tree.node())
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(rn.cops.style_percent_literal_delimiters.percent_literal.KINDS) {
+        if cop.check(nodes.node(id), source) is .Some(offense) { offenses.push(move offense) }
     }
-    rs.seq.sort_by_key(mut edits, { e => rs.Reverse { f0: e.begin } })
-    let out = std.bytes.of_str(src)
-    for e in edits {
-        rs.bytes.splice(mut out, e.begin, e.end, e.replacement)
-    }
-    let offs = ({
-        let o8_: Vec<(str, str)> = []
-        for o in offs {
-            let x7_ = (src[o.begin..o.end].clone(), "${o.message}")
-            o8_.push(x7_)
-        }
-        o8_
-    })
-    (offs, std.text.from_utf8_lossy(out))
+    move offenses
 }
 
-priv fn sources(src: str, cfg: Config) -> Vec<str> needs { prism.C, std.sys.Env } {
-    ({
-        let o10_: Vec<str> = []
-        for o in run(src, cfg).0 {
-            let x9_ = o.0.clone()
-            o10_.push(x9_)
-        }
-        o10_
-    })
-}
+priv fn sources(src: str, cop: Configured) -> Vec<str> needs { prism.C, std.sys.Env } { [src[offense.begin..offense.end].clone() for offense in run(src, cop)] }
 
 test "config resolution" {
-    let c = cfg([("default", "[]"), ("%", "()")])
-    assert (c.for_type(b"%w")) == b"[]"
-    assert (c.for_type(b"%")) == b"()"
+    let configured = cop([("default", "[]"), ("%", "()")])
+    assert(configured.delimiters_for(b"%w")) == b"[]"
+    assert(configured.delimiters_for(b"%")) == b"()"
+
     // `config[type] || config['default']`
-    let h: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
-    let _ = h.insert(rn.config.value.Value.str("default"), rn.config.value.Value.str("{}"))
-    let _ = h.insert(rn.config.value.Value.str("%w"), rn.config.value.Value.Nil)
-    let v = rn.config.value.Value.hash(move h)
-    assert (rs.res.unwrap(Config.from_value(.Some(v))).for_type(b"%w")) == b"{}"
-    assert (rejected(pd("foobar", rn.config.value.Value.str("()"))))
-    assert (rejected(pd("%w", rn.config.value.Value.str("[]"))))
-    assert (rejected(pd("default", rn.config.value.Value.str("["))))
-    assert (rejected(pd("default", rn.config.value.Value.str("«»"))))
-    assert (rejected(pd("default", rn.config.value.Value.Int(1))))
-    assert (Config.from_value(.None).is_err())
+    let with_nil: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    with_nil.insert(.str("default"), .str("{}"))
+    with_nil.insert(.str("%w"), .Nil)
+    let option = rn.config.value.Value.hash(move with_nil)
+    let delimiters = preferred_delimiters(.Some(option))
+    assert(delimiters is .Ok(found) && found[7] == b"{}")
+
+    assert(rejects("foobar", .str("()")))
+    assert(rejects("%w", .str("[]")))
+    assert(rejects("default", .str("[")))
+    assert(rejects("default", .str("«»")))
+    assert(rejects("default", .Int(1)))
+    assert(preferred_delimiters(.None).is_err())
 }
 
 test "offenses and corrections" {
     provide { prism.C, std.sys.Host } {
-        let c = cfg([("default", "[]")])
-        let (offs, out) = run("%w(a b)\n%r(.*)i\n%(#{[1].first})\n", c)
-        assert offs == ([("%w(a b)", offenses_and_corrections_msg("%w")), ("%r(.*)i", offenses_and_corrections_msg("%r")), ("%(#{[1].first})", offenses_and_corrections_msg("%"))])
-        assert out == "%w[a b]\n%r[.*]i\n%[#{[1].first}]\n"
+        let src = "%w(a b)\n%r(.*)i\n%(#{[1].first})\n"
+        let offenses = run(src, cop([("default", "[]")]))
+        let found: Vec<(str, str)> = [(src[offense.begin..offense.end].clone(), offense.message.clone()) for offense in offenses]
+        assert found == [
+            ("%w(a b)", "`%w`-literals should be delimited by `[` and `]`."),
+            ("%r(.*)i", "`%r`-literals should be delimited by `[` and `]`."),
+            ("%(#{[1].first})", "`%`-literals should be delimited by `[` and `]`."),
+        ]
+        assert(std.text.from_utf8_lossy(rn.testing.apply(src, offenses))) == "%w[a b]\n%r[.*]i\n%[#{[1].first}]\n"
     }
 }
 
 test "parser ast corner cases" {
     provide { prism.C, std.sys.Host } {
-        let c = cfg([("default", "[]")])
-        let none: Vec<str> = []
-        // A str value counts escapes; a dstr's lines count by source.
-        // (A trailing newline alone does not split.)
-        assert (sources("%(\\x5b)\n%(\\x5b\n)\n", c)) == none
-        assert (sources("%(\\x5b\na)\n", c)) == (["%(\\x5b\na)"])
+        let cop = cop([("default", "[]")])
+        // The value of a str counts, but the source of a dstr's lines. (A trailing
+        // newline alone does not split.)
+        assert(sources("%(\\x5b)\n%(\\x5b\n)\n", cop).is_empty())
+        assert(sources("%(\\x5b\na)\n", cop)) == ["%(\\x5b\na)"]
         // Multi-line or empty %s is a dsym, never inspected.
-        assert (sources("%s(a\nb)\n%s()\n%s(a)\n", c)) == (["%s(a)"])
+        assert(sources("%s(a\nb)\n%s()\n%s(a)\n", cop)) == ["%s(a)"]
         // Interpolated %W elements (dstr) do not count.
-        assert (sources("%W([x]#{1})\n%W([x] y)\n", c)) == (["%W([x]#{1})"])
+        assert(sources("%W([x]#{1})\n%W([x] y)\n", cop)) == ["%W([x]#{1})"]
         // Escaped delimiters: only %q, %s, %r keep theirs; %i checks children.
-        assert (sources("%q!a\\!b!\n%!a\\!b!\n%i(\\(\\) a)\n%I(\\(\\) a)\n", c)) == (["%!a\\!b!", "%I(\\(\\) a)"])
+        assert(sources("%q!a\\!b!\n%!a\\!b!\n%i(\\(\\) a)\n%I(\\(\\) a)\n", cop)) == ["%!a\\!b!", "%I(\\(\\) a)"]
         // A regexp in a condition is still a regexp.
-        assert (sources("if %r(a)\nend\n", c)) == (["%r(a)"])
+        assert(sources("if %r(a)\nend\n", cop)) == ["%r(a)"]
     }
 }
-
-priv fn offenses_and_corrections_msg(t: str) -> str { "`${t}`-literals should be delimited by `[` and `]`." }

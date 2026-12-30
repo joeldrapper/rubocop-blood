@@ -2,146 +2,93 @@ namespace rn.cops.style_percent_q_literals
 
 pub const COP_NAME: str = "Style/PercentQLiterals"
 
-pub const LOWER_CASE_Q_MSG: str = "Do not use `%Q` unless interpolation is needed. Use `%q`."
-
-pub const UPPER_CASE_Q_MSG: str = "Use `%Q` instead of `%q`."
-
-@derive(Copy, Eq)
-pub enum EnforcedStyle {
-    LowerCaseQ
-    UpperCaseQ
-}
-
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StylePercentQLiterals), notes: "verified 2026-12-05: 0 diffs on copdiff (spec corpus + default/* + src/*, 115 offenses), repo difftest (113), spec-suite difftest (38), -a/-A on repos and mini corpus, and 162 adversarial runs (both styles + invalid, every delimiter, escapes, `#{}` in %q, multi-line, heredocs, interpolation, CRLF, Shift_JIS, binary, Ruby 2.7/3.4, Prism; offenses and -a/-A output); an unknown EnforcedStyle goes to the bridge" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct PercentQLiterals {
+pub const AUTOCORRECTS: bool = true
 
-}
+priv const LOWER_CASE_Q_MSG: str = "Do not use `%Q` unless interpolation is needed. Use `%q`."
+priv const UPPER_CASE_Q_MSG: str = "Use `%Q` instead of `%q`."
 
-pub fn PercentQLiterals.name(self_: PercentQLiterals) -> str from {} { COP_NAME }
-
-pub fn PercentQLiterals.configure(self_: PercentQLiterals, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `ConfigurableEnforcedStyle#style` raises for a style missing from
-    // `SupportedStyles` (or a missing key); the bridge reproduces that.
-    let style = (cop_config.str("EnforcedStyle") ?? "")
-    let supported = cop_config.get("SupportedStyles").is_some() && cop_config.strings("SupportedStyles").any({ s => s == style })
-    let style = match style {
-        "lower_case_q" if supported => EnforcedStyle.LowerCaseQ
-        "upper_case_q" if supported => EnforcedStyle.UpperCaseQ
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigurableEnforcedStyle#style` raises for a style that is missing from
+    // `SupportedStyles`.
+    let style = options.str("EnforcedStyle") ?? ""
+    let supported = options.strings("SupportedStyles").any({ known => known == style })
+    let unwanted: u8 = match style {
+        "lower_case_q" if supported => 'Q'
+        "upper_case_q" if supported => 'q'
         _ => return .Err("unsupported EnforcedStyle ${rs.debug_str(style)}")
     }
-    // `Severity` and `AutoCorrect` are applied by the runner.
-    .Ok(rn.cops.ConfiguredCop.StylePercentQLiteralsSettings(Box.new(Settings { style, ruby27: config.target_ruby_version() >= 2.7 })))
+    .Ok(.StylePercentQLiterals(Box.new(Configured { unwanted, ruby27: config.target_ruby_version() >= 2.7 })))
 }
 
-pub fn PercentQLiterals.native_autocorrect(self_: PercentQLiterals) -> bool { true }
-
-/// The resolved configuration.
 @derive(Copy)
-pub struct Settings {
-    style: EnforcedStyle
-    /// Target Ruby 2.7 or later: Parser lexes `#@1` in an interpolating
-    /// literal as text, where older versions reject it.
+pub struct Configured {
+    /// The letter that the style does not want: `Q` for `lower_case_q`.
+    unwanted: u8
+    /// Target Ruby 2.7 or later, where Parser lexes `#@1` in an interpolating
+    /// literal as text. Older versions reject it.
     ruby27: bool
 }
 
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } { check(file.source, file.nodes(), self_) }
-
-/// Runs the cop over one parsed file.
-pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cfg: Settings) -> Vec<rn.offense.Offense> needs { prism.C } {
-    let (v, v_cx) = (Checker { cfg, offenses: [] }, CheckerCx { source })
-    for (_, node) in nodes.of(prism.Kind.StringNode) { v.on_str(v_cx, node) }
-    v.offenses
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    source: view rn.source.SourceFile
-}
-
-pub struct Checker {
-    cfg: Settings
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// The `str` value `parse(text).ast` has, or `None` when the parse is
-/// anything else (or fails).
-pub fn Checker.str_value(self_: Checker, self__cx: CheckerCx, text: [u8]) -> Option<Vec<u8>> needs { prism.C } {
-    if !self_.cfg.ruby27 && text[1] == 'Q' && digit_var(text[3..]) { return .None }
-    let result = prism.parse_latest(text)
-    if result.errors().len() > 0 { return .None }
-    let program = result.node()
-    let program = (match program.as_program_node() { .Some(t2_) => t2_, .None => return .None })
-    let body = rs.iter(program.statements().body().iter())
-    let first = (match body.next() { .Some(t3_) => t3_, .None => return .None })
-    if body.next().is_some() { return .None }
-    let s = (match first.as_string_node() { .Some(t4_) => t4_, .None => return .None })
-    let lit = (match rn.cops.style_percent_literal_delimiters.percent_literal.percent_literal(first, text) { .Some(t5_) => t5_, .None => return .None })
-    (if (lit.kind == rn.cops.style_percent_literal_delimiters.percent_literal.Kind.Str) { Option.Some(s.unescaped().to_vec()) } else { Option<Vec<u8>>.None })
-}
-
-pub fn Checker.on_str(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { prism.C } {
-    let src = self__cx.source.raw
-    let .Some(lit) = rn.cops.style_percent_literal_delimiters.percent_literal.percent_literal(node, src) else { return }
-    if lit.kind != rn.cops.style_percent_literal_delimiters.percent_literal.Kind.Str { return }
-    let ty = lit.percent_type(src)
-    let correct = match ty {
-        k6_ if k6_ == b"%q" => self_.cfg.style == EnforcedStyle.LowerCaseQ
-        k7_ if k7_ == b"%Q" => self_.cfg.style == EnforcedStyle.UpperCaseQ
-        _ => return
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.StringNode) {
+        if cop.check(nodes.node(id), file.source) is .Some(offense) { offenses.push(move offense) }
     }
-    if correct { return }
-    let (begin, end) = (lit.expression.start, lit.expression.end)
-    // `parse` forces UTF-8 on `node.source`. A binary source's text
-    // keeps its bytes, so non-ASCII there either fails `Buffer#source=`
-    // (`ast` is `nil`) or gives a UTF-8 value never `==` to the binary
-    // original.
-    if self__cx.source.encoding().is_binary() && !rs.bytes.is_ascii(src[begin..end]) { return }
-    // `node.source`: UTF-8, CRLF as LF.
-    let source = std.bytes.of_str(self__cx.source.text(begin, end).clone())
-    // `src.sub(src[1], src[1].swapcase)`: `src[1]` is the `q`.
-    let corrected = source.clone()
+    move offenses
+}
+
+fn Configured.check(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { prism.C } {
+    let opening = node.as_string_node()?.opening_loc()?
+    if !opening.as_slice().starts_with(['%', cop.unwanted]) { return .None }
+    if rn.cops.style_percent_literal_delimiters.percent_literal.percent_literal(node)?.kind != .Str { return .None }
+
+    // `parse` takes the source for UTF-8. Binary text beyond ASCII then has no
+    // AST, or a value that is never equal to the original's.
+    let range = node.location()
+    if source.encoding().is_binary() && !std.bytes.is_ascii(range.as_slice()) { return .None }
+    let text: Vec<u8> = []
+    source.buffer_bytes(range.start(), range.end(), mut text)
+    // `src.sub(src[1], src[1].swapcase)`
+    let corrected = text.clone()
     corrected[1] ^= 0x20
-    let original = self_.str_value(self__cx, source)
-    if original.is_none() || original != self_.str_value(self__cx, corrected) { return }
-    let message = match self_.cfg.style {
-        EnforcedStyle.LowerCaseQ => LOWER_CASE_Q_MSG
-        EnforcedStyle.UpperCaseQ => UPPER_CASE_Q_MSG
-    }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin: lit.begin.start, end: lit.begin.end, correctable: true, edits: [(rn.offense.Edit { begin: lit.expression.start, end: lit.expression.end, replacement: corrected, replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+    let value = cop.value_of(text)?
+    if value != cop.value_of(corrected)? { return .None }
+
+    let message = if cop.unwanted == 'Q' { LOWER_CASE_Q_MSG } else { UPPER_CASE_Q_MSG }
+    .Some(rn.offense.Offense.new(COP_NAME, message, opening.start(), opening.end()).corrected_by([rn.offense.Edit.replace(range.start(), range.end(), move corrected)]))
 }
 
-/// Whether an interpolating literal's body has an unescaped `#@` or `#@@`
-/// followed by a digit, which Parser's lexer before Ruby 2.7 reports as an
-/// error (`extend_interp_digit_var`), so `parse` gives no `str`.
-pub fn digit_var(body: [u8]) -> bool {
-    let i: u64 = 0
-    while i < body.len() {
-        match body[i] {
-            '\\' => { i += 1 }
-            '#' => {
-                let rest = body[i + 1..]
-                let at = ({
-                    let o9_: u64 = 0
-                    let n11_: u64 = 0
-                    for q10_ in rest {
-                        if n11_ >= 2 { break }
-                        n11_ += 1
-                        let b = q10_
-                        if !(b == '@') { break }
-                        o9_ += 1
-                    }
-                    o9_
-                })
-                if at > 0 && (match rs.seq.get(rest, at) { .Some(x12_) => rs.byte.is_ascii_digit(x12_), .None => false }) { return true }
-            }
-            _ => {}
+/// The value of the `str` that `parse(text).ast` is. `None` when it is anything
+/// else, or nothing.
+priv fn Configured.value_of(cop: Configured, text: [u8]) -> Option<Vec<u8>> needs { prism.C } {
+    if !cop.ruby27 && text[1] == 'Q' && has_digit_variable(text[3..]) { return .None }
+    let tree = prism.parse_latest(text)
+    if !tree.error_list.is_empty() { return .None }
+    let statements = tree.node().as_program_node()?.statements().body()
+    if statements.len() != 1 { return .None }
+    let string = statements.at(0)
+    if rn.cops.style_percent_literal_delimiters.percent_literal.percent_literal(string)?.kind != .Str { return .None }
+    .Some(string.as_string_node()?.unescaped().to_vec())
+}
+
+/// Whether the text has an unescaped `#@` or `#@@` before a digit, an error to
+/// Parser's lexer before Ruby 2.7 (`extend_interp_digit_var`).
+priv fn has_digit_variable(text: [u8]) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == '\\' {
+            at += 2
+            continue
         }
-        i += 1
+        if text[at] == '#' {
+            let digit = at + 1
+            while digit < text.len() && digit < at + 3 && text[digit] == '@' { digit += 1 }
+            if digit > at + 1 && digit < text.len() && std.text.is_ascii_digit(text[digit]) { return true }
+        }
+        at += 1
     }
     false
 }
