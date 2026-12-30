@@ -20,25 +20,20 @@ pub struct Configured {
     allowed_in_returns: bool
 }
 
-pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Threads } {
     let nodes = file.nodes()
-    let negations: Vec<prism.CallNode> = []
+    let negations: Vec<u32> = []
     for id in nodes.ids_of(.CallNode) {
-        if nodes.node(id).as_call_node() is .Some(call) && is_double_negation(nodes, call) { negations.push(call) }
+        if nodes.node(id).as_call_node() is .Some(call) && is_double_negation(nodes, call) { negations.push(id) }
     }
     if negations.is_empty() { return [] }
-    if !cop.allowed_in_returns { return offenses(file.source, negations) }
-    if file.force_tree.len() > 0 { return offenses(file.source, not_returned(file, file.force_tree, negations)) }
-    let tree = rn.cops.mixins.variable_force.Tree.for_file(file)
-    offenses(file.source, not_returned(file, tree, negations))
-}
+    if cop.allowed_in_returns { negations = not_returned(file, negations) }
 
-priv fn offenses(source: rn.source.SourceFile, negations: [prism.CallNode]) -> Vec<rn.offense.Offense> {
-    let found: Vec<rn.offense.Offense> = []
-    for call in negations {
-        if offense(source, call) is .Some(offense) { found.push(move offense) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in negations {
+        if nodes.node(id).as_call_node() is .Some(call) && offense(file.source, call) is .Some(offense) { offenses.push(move offense) }
     }
-    move found
+    move offenses
 }
 
 /// `(send (send _ :!) :!)` written with a `!` (`prefix_bang?`), and in no longer
@@ -70,25 +65,51 @@ priv fn offense(source: rn.source.SourceFile, call: prism.CallNode) -> Option<rn
 }
 
 /// The negations whose value no method returns, as far as
-/// `allowed_in_returns?` can tell. Upstream asks about Parser's nodes.
-priv fn not_returned(file: rn.cops.FileContext, tree: rn.cops.mixins.variable_force.Tree, negations: [prism.CallNode]) -> Vec<prism.CallNode> needs { rn.cops.Report } {
-    let method = Method { tree, lines: file.source.line_index() }
+/// `allowed_in_returns?` can tell.
+priv fn not_returned(file: rn.cops.FileContext, negations: [u32]) -> Vec<u32> needs { prism.C, rn.cops.Report, std.sys.Threads } {
+    let lines = file.source.line_index()
+    let answers = if file.force_tree.len() > 0 {
+        are_returned(file.force_tree, lines, negations)
+    } else if file.nodes().is_deep() {
+        rn.cops.mixins.deep_stack.run(Deep { source: file.source.to_owned(), it_blocks: file.config.it_block(), negations: negations.to_vec() }, { move job =>
+            let parse = prism.parse_latest(job.source.raw)
+            are_returned(rn.cops.mixins.variable_force.Tree.new(parse, job.it_blocks), job.source.line_index(), job.negations)
+        })
+    } else {
+        are_returned(rn.cops.mixins.variable_force.Tree.for_file(file), lines, negations)
+    }
 
-    let kept: Vec<prism.CallNode> = []
-    for n in 1..tree.len() {
-        if tree.kind(n) != .Send || tree.name(n) != b"!" { continue }
-        let .Some(node) = tree.prism(n) else { continue }
-        let .Some(at) = negations.find_index({ call => call.as_node().id == node.id }) else { continue }
-        match method.returns(n) {
+    let kept: Vec<u32> = []
+    for (id, answer) in answers {
+        match answer {
             .Ok(true) => {}
-            .Ok(false) => kept.push(negations[at])
+            .Ok(false) => kept.push(id)
             .Err(missing) => {
-                let (line, column) = method.lines.line_col(node.location().start())
+                let (line, column) = lines.line_col(file.nodes().node(id).location().start())
                 file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `${missing}' for nil" })
             }
         }
     }
     move kept
+}
+
+/// What [not_returned] hands to a thread with a large stack.
+priv struct Deep {
+    source: rn.source.SourceFile
+    it_blocks: bool
+    negations: Vec<u32>
+}
+
+/// The ids of the negations, each with [Method.returns]. Upstream asks about
+/// Parser's nodes.
+priv fn are_returned(tree: rn.cops.mixins.variable_force.Tree, lines: rn.source.LineIndex, negations: [u32]) -> Vec<(u32, Result<bool, str>)> {
+    let method = Method { tree, lines }
+    let answers: Vec<(u32, Result<bool, str>)> = []
+    for n in 1..tree.len() {
+        if tree.kind(n) != .Send || tree.name(n) != b"!" { continue }
+        if tree.prism(n) is .Some(node) && negations.any({ id => id == node.index() }) { answers.push((node.index(), method.returns(n))) }
+    }
+    move answers
 }
 
 @derive(Copy)
