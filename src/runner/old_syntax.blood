@@ -21,201 +21,143 @@ pub const OLDEST: u32 = 27
 /// The target (`major * 10 + minor`) of a `TargetRubyVersion`.
 pub fn target(version: f64) -> u32 { (version * 10.0).round().to_u32() }
 
-priv struct Needs {
-    min: u32
-    doubt: Option<str>
-    /// Where each read of a numbered parameter ends.
-    numbered_reads: Vec<u64>
-}
-
 /// The oldest Parser grammar (`major * 10 + minor`) that accepts the syntax
-/// in `node`'s tree, as far as the tree tells; or why it can't tell.
-pub fn required(node: prism.Node, source: [u8]) -> Result<u32, str> {
-    let v = Needs { min: OLDEST, doubt: .None, numbered_reads: [] }
-    // The node and every node below it that Prism's visitor calls its enter
-    // hooks for, in the order it visits them.
-    v.check(node, source)
-    for i in node.index() + 1..node.end() {
-        let below = node.t.at(i)
-        if below.entered() { v.check(below, source) }
-    }
-    if v.doubt is .Some(why) { return .Err(why.clone()) }
+/// in `root`'s tree, as far as the tree tells; or why it can't tell.
+pub fn required(root: prism.Node, source: [u8]) -> Result<u32, str> {
     if escape_doubt(source) is .Some(why) { return .Err(why) }
-    // `_1 -x`, `_1 [x]`, ...: an operator after a space, before something
-    // that isn't a space, can start an argument of `_1` as a command.
-    for end in v.numbered_reads {
-        if starts_argument(source, end) {
-            v.need(32)
-            break
-        }
+    let oldest = needed_by(root, source)?
+    // The nodes below it that Prism's visitor calls its enter hooks for.
+    for i in root.index() + 1..root.end() {
+        let node = root.t.at(i)
+        if node.entered() { oldest = std.num.max(oldest, needed_by(node, source)?) }
     }
-    .Ok(v.min)
+    .Ok(oldest)
 }
 
-priv fn starts_argument(source: [u8], end: u64) -> bool {
-    let at = end
-    while at < source.len() && (source[at] == ' ' || source[at] == '\t') { at += 1 }
-    if at == end || at + 1 >= source.len() { return false }
-    let operator = match source[at] {
-        '*' | '&' | '-' | '+' | '[' | ':' | '/' | '%' | '<' | '?' | '!' | '~' | '^' | '|' => true
-        _ => false
-    }
-    operator && !rs.byte.is_ascii_whitespace(source[at + 1])
-}
+const LITERAL_REGEXP: str = "a regexp interpolating only literals"
+const LEADING_OPERATOR: str = "an operator that begins a line"
 
-priv fn Needs.need(mut self_: Needs, version: u32) {
-    if version > self_.min { self_.min = version }
-}
-
-priv fn Needs.doubt_because(mut self_: Needs, why: str) { self_.doubt = .Some(why.clone()) }
-
-/// Whether only spaces and tabs precede `offset` on its line.
-priv fn starts_line(source: [u8], offset: u64) -> bool {
-    let at = offset
-    while at > 0 {
-        let b = source[at - 1]
-        if b == '\n' { break }
-        if b != ' ' && b != '\t' { return false }
-        at -= 1
-    }
-    true
-}
-
-priv fn Needs.check(mut self_: Needs, node: prism.Node, source: [u8]) {
+/// [required] for one node, without those below it.
+priv fn needed_by(node: prism.Node, source: [u8]) -> Result<u32, str> {
     match node.kind() {
-        // Endless methods (3.0); with a command for a body (3.1).
-        .DefNode => if node.as_def_node() is .Some(def) { self_.check_def(def) }
-        .CallNode => if node.as_call_node() is .Some(call) { self_.check_call(call) }
+        .DefNode => if node.as_def_node() is .Some(def) { return needed_by_def(def) }
+        .CallNode => if node.as_call_node() is .Some(call) && call_doubt(call) is .Some(why) { return .Err(why) }
         // `/#{"x"}?/`: Parser compiles a regexp whose parts are all
         // literal; be sure of any interpolation of a literal.
-        .InterpolatedRegularExpressionNode => if node.as_interpolated_regular_expression_node() is .Some(r) {
-            if only_literals(r.parts().iter()) { self_.doubt_because("a regexp interpolating only literals") }
-        }
+        .InterpolatedRegularExpressionNode => if node.as_interpolated_regular_expression_node() is .Some(regexp) && only_literals(regexp.parts().iter()) { return .Err(LITERAL_REGEXP) }
         // The same regexp as a condition (`if /#{"("}/`).
-        .InterpolatedMatchLastLineNode => if node.as_interpolated_match_last_line_node() is .Some(r) {
-            if only_literals(r.parts().iter()) { self_.doubt_because("a regexp interpolating only literals") }
-        }
+        .InterpolatedMatchLastLineNode => if node.as_interpolated_match_last_line_node() is .Some(regexp) && only_literals(regexp.parts().iter()) { return .Err(LITERAL_REGEXP) }
         // `_1 **2`: before 3.2 the lexer reads `_1` as a method name
         // there, so the operator starts an argument.
-        .LocalVariableReadNode => if node.as_local_variable_read_node() is .Some(read) {
-            let name = read.name().as_slice()
-            if self_.min < 32 && name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9' {
-                let at = node.location()
-                self_.numbered_reads.push(at.end())
-            }
-        }
+        .LocalVariableReadNode => if node.as_local_variable_read_node() is .Some(read) && is_numbered_parameter(read.name().as_slice()) && starts_argument(source, node.location().end()) { return .Ok(32) }
         // `expr => pattern` (3.0); `expr in pattern` (2.7, a boolean
         // since 3.0, which Parser doesn't tell apart). Without
         // brackets or braces around the pattern (3.1).
-        .MatchRequiredNode => if node.as_match_required_node() is .Some(m) {
-            self_.need(30)
-            if bare_pattern(m.pattern()) { self_.need(31) }
-        }
-        .MatchPredicateNode => if node.as_match_predicate_node() is .Some(m) {
-            if bare_pattern(m.pattern()) { self_.need(31) }
-        }
-        .FindPatternNode => self_.need(30)
+        .MatchRequiredNode => if node.as_match_required_node() is .Some(match_) { return .Ok(if is_bare_pattern(match_.pattern()) { 31 } else { 30 }) }
+        .MatchPredicateNode => if node.as_match_predicate_node() is .Some(match_) && is_bare_pattern(match_.pattern()) { return .Ok(31) }
+        .FindPatternNode => return .Ok(30)
         // `^(expr)` and `^@ivar` (3.1).
-        .PinnedExpressionNode => self_.need(31)
-        .PinnedVariableNode => if node.as_pinned_variable_node() is .Some(p) {
-            if p.variable().as_local_variable_read_node().is_none() { self_.need(31) }
-        }
+        .PinnedExpressionNode => return .Ok(31)
+        .PinnedVariableNode => if node.as_pinned_variable_node() is .Some(pin) && pin.variable().kind() != .LocalVariableReadNode { return .Ok(31) }
         // `{x:}` (3.1).
-        .ImplicitNode => self_.need(31)
+        .ImplicitNode => return .Ok(31)
         // `def f(&)`, `g(&)` (3.1).
-        .BlockParameterNode => if node.as_block_parameter_node() is .Some(p) {
-            if p.name().is_none() { self_.need(31) }
-        }
-        .BlockArgumentNode => if node.as_block_argument_node() is .Some(a) {
-            if a.expression().is_none() { self_.need(31) }
-        }
+        .BlockParameterNode => if node.as_block_parameter_node() is .Some(parameter) && parameter.name().is_none() { return .Ok(31) }
+        .BlockArgumentNode => if node.as_block_argument_node() is .Some(argument) && argument.expression().is_none() { return .Ok(31) }
         // `g(*)`, `g(**)` (3.2).
-        .SplatNode => if node.as_splat_node() is .Some(splat) {
-            if splat.expression().is_none() { self_.need(32) }
-        }
-        .AssocSplatNode => if node.as_assoc_splat_node() is .Some(splat) {
-            if splat.value().is_none() { self_.need(32) }
-        }
+        .SplatNode => if node.as_splat_node() is .Some(splat) && splat.expression().is_none() { return .Ok(32) }
+        .AssocSplatNode => if node.as_assoc_splat_node() is .Some(splat) && splat.value().is_none() { return .Ok(32) }
         // `foo\n  && bar` (Ruby 4.0; Prism at 3.3 rejects it, but be
         // sure).
-        .AndNode => if node.as_and_node() is .Some(n) {
-            let operator = n.operator_loc()
-            if starts_line(source, operator.start()) { self_.doubt_because("an operator that begins a line") }
-        }
-        .OrNode => if node.as_or_node() is .Some(n) {
-            let operator = n.operator_loc()
-            if starts_line(source, operator.start()) { self_.doubt_because("an operator that begins a line") }
-        }
+        .AndNode => if node.as_and_node() is .Some(and) && starts_line(source, and.operator_loc().start()) { return .Err(LEADING_OPERATOR) }
+        .OrNode => if node.as_or_node() is .Some(or) && starts_line(source, or.operator_loc().start()) { return .Err(LEADING_OPERATOR) }
         // Parsed differently before 3.4, which Prism at 3.3 does too;
         // be sure.
-        .ItLocalVariableReadNode | .ItParametersNode => self_.doubt_because("an `it` parameter")
+        .ItLocalVariableReadNode | .ItParametersNode => return .Err("an `it` parameter")
         _ => {}
     }
+    .Ok(OLDEST)
 }
 
-priv fn Needs.check_def(mut self_: Needs, def: prism.DefNode) {
-    if def.equal_loc().is_some() {
-        self_.need(30)
-        if def.body() is .Some(body) {
-            if command_call(body) { self_.need(31) }
-            // `def f = not x`: no grammar of Parser's has it.
-            if is_not(body) { self_.doubt_because("an endless method whose body is `not`") }
-        }
-    }
-    // `def f(a, ...)` (3.0); `def f ...` (3.1).
-    if def.parameters() is .Some(p) {
-        if p.keyword_rest() is .Some(rest) && rest.as_forwarding_parameter_node().is_some() {
-            if !p.requireds().is_empty() || !p.optionals().is_empty() || p.rest().is_some() || !p.posts().is_empty() { self_.need(30) }
-            if def.lparen_loc().is_none() { self_.need(31) }
-        }
-    }
+priv fn needed_by_def(def: prism.DefNode) -> Result<u32, str> {
     // `def (expr).f`: Parser refuses literals ("cannot define a
     // singleton method for a literal"); be sure of anything
     // but a variable, a constant or a call.
-    if def.receiver() is .Some(r) {
-        match r.kind() {
+    if def.receiver() is .Some(receiver) {
+        match receiver.kind() {
             .SelfNode | .LocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode | .ConstantReadNode | .ConstantPathNode | .CallNode => {}
-            _ => self_.doubt_because("a singleton method on an expression")
+            _ => return .Err("a singleton method on an expression")
         }
     }
+    let oldest = OLDEST
+    // An endless method (3.0); with a command for a body (3.1).
+    if def.equal_loc().is_some() {
+        oldest = 30
+        if def.body() is .Some(body) {
+            // `def f = not x`: no grammar of Parser's has it.
+            if starts_with_not(body) { return .Err("an endless method whose body is `not`") }
+            if is_command(body) { oldest = 31 }
+        }
+    }
+    // `def f(a, ...)` (3.0); `def f ...` (3.1).
+    if def.parameters() is .Some(parameters) && parameters.keyword_rest() is .Some(rest) && rest.kind() == .ForwardingParameterNode {
+        if def.lparen_loc().is_none() { return .Ok(31) }
+        let leading = !parameters.requireds().is_empty() || !parameters.optionals().is_empty() || parameters.rest().is_some() || !parameters.posts().is_empty()
+        if leading { oldest = std.num.max(oldest, 30) }
+    }
+    .Ok(oldest)
 }
 
 /// Whether an endless method's body starts with a `not`.
-priv fn is_not(body: prism.Node) -> bool {
-    let .Some(statements) = body.as_statements_node() else { return false }
-    let .Some(first) = statements.body().first() else { return false }
-    let .Some(call) = first.as_call_node() else { return false }
-    let .Some(message) = call.message_loc() else { return false }
-    message.as_slice() == b"not"
+priv fn starts_with_not(body: prism.Node) -> bool {
+    body.as_statements_node() is .Some(statements)
+        && statements.body().first() is .Some(first)
+        && first.as_call_node() is .Some(call)
+        && call.message_loc() is .Some(message)
+        && message.as_slice() == b"not"
 }
 
-priv fn Needs.check_call(mut self_: Needs, call: prism.CallNode) {
-    // `Foo::Bar { }`: a call to `Bar` with a block for Prism, an
-    // error for Parser.
-    if call.block().is_some() && call.opening_loc().is_none() && call.arguments().is_none() {
-        if call.call_operator_loc() is .Some(operator) && operator.as_slice() == b"::" {
+/// Why Parser might reject a call Prism accepts, if it might.
+priv fn call_doubt(call: prism.CallNode) -> Option<str> {
+    if call.opening_loc().is_some() { return .None }
+    let .Some(arguments) = call.arguments() else {
+        // `Foo::Bar { }`: a call to `Bar` with a block for Prism, an
+        // error for Parser.
+        if call.block().is_some() && call.call_operator_loc() is .Some(operator) && operator.as_slice() == b"::" {
             let name = call.name().as_slice()
-            if !name.is_empty() && name[0] >= 'A' && name[0] <= 'Z' { self_.doubt_because("a constant-like call with a block") }
+            if !name.is_empty() && std.text.is_ascii_upper(name[0]) { return .Some("a constant-like call with a block") }
         }
+        return .None
     }
     // `p (1; 2), 3`, `a.b (;)`, `a.b (x;)`: Parser takes only
     // one statement, with no separator, in the parentheses of a
     // command's first argument.
-    if call.opening_loc().is_some() { return }
-    let .Some(args) = call.arguments() else { return }
-    let .Some(first) = args.arguments().first() else { return }
-    let .Some(paren) = first.as_parentheses_node() else { return }
-    let single = false
-    if paren.body() is .Some(body) && body.as_statements_node() is .Some(statements) { single = statements.body().len() == 1 }
-    let separated = false
-    let location = paren.location()
-    for b in location.as_slice() {
-        if b == ';' || b == '\n' {
-            separated = true
-            break
-        }
+    let parentheses = arguments.arguments().first()?.as_parentheses_node()?
+    let text = parentheses.location().as_slice()
+    let single = parentheses.body() is .Some(body) && body.as_statements_node() is .Some(statements) && statements.body().len() == 1
+    if single && std.bytes.find_any2(text, ';', '\n').is_none() { return .None }
+    .Some("a command whose first argument is parenthesised statements")
+}
+
+priv fn is_numbered_parameter(name: [u8]) -> bool { name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9' }
+
+/// `_1 -x`, `_1 [x]`, ...: whether, after a space at `end`, an operator
+/// comes before something that isn't a space.
+priv fn starts_argument(source: [u8], end: u64) -> bool {
+    let at = end
+    while at < source.len() && (source[at] == ' ' || source[at] == '\t') { at += 1 }
+    if at == end || at + 1 >= source.len() { return false }
+    match source[at] {
+        '*' | '&' | '-' | '+' | '[' | ':' | '/' | '%' | '<' | '?' | '!' | '~' | '^' | '|' => !rs.byte.is_ascii_whitespace(source[at + 1])
+        _ => false
     }
-    if !single || separated { self_.doubt_because("a command whose first argument is parenthesised statements") }
+}
+
+/// Whether only spaces and tabs precede `offset` on its line.
+priv fn starts_line(source: [u8], offset: u64) -> bool {
+    let at = offset
+    while at > 0 && (source[at - 1] == ' ' || source[at - 1] == '\t') { at -= 1 }
+    at == 0 || source[at - 1] == '\n'
 }
 
 /// Escapes Parser's lexer rejects and Prism accepts, anywhere in the source
@@ -224,103 +166,61 @@ priv fn Needs.check_call(mut self_: Needs, call: prism.CallNode) {
 /// 2.7 a control character after `\c`, `\C-` or `\M-`
 /// (`read_post_meta_or_ctrl_char`).
 priv fn escape_doubt(source: [u8]) -> Option<str> {
-    let i: u64 = 0
-    let n = source.len()
-    while i < n {
-        if source[i] != '\\' {
-            i += 1
-            continue
-        }
-        if i + 1 < n {
-            match source[i + 1] {
-                'U' => return .Some("a `\\U` escape")
-                'u' if !(i + 2 < n && source[i + 2] == '{') && !four_hex_digits(source, i + 2) => {
-                    return .Some("a `\\u` that isn't a Unicode escape")
-                }
-                'c' | 'C' | 'M' => {
-                    let at = if i + 2 < n && source[i + 2] == '-' { i + 3 } else { i + 2 }
-                    if at < n && (source[at] <= 8 || source[at] >= 14 && source[at] <= 31) {
-                        return .Some("a control character after a meta or control escape")
-                    }
-                }
-                _ => {}
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(source, at, source.len(), '\\')
+        if at + 1 >= source.len() { return .None }
+        let rest = source[at + 2..]
+        match source[at + 1] {
+            'U' => return .Some("a `\\U` escape")
+            'u' => if !rest.starts_with(b"{") && !starts_with_four_hex_digits(rest) { return .Some("a `\\u` that isn't a Unicode escape") }
+            'c' | 'C' | 'M' => {
+                let escaped = if rest.starts_with(b"-") { rest[1..] } else { rest }
+                if !escaped.is_empty() && (escaped[0] <= 8 || escaped[0] >= 14 && escaped[0] <= 31) { return .Some("a control character after a meta or control escape") }
             }
+            _ => {}
         }
         // Skip the escaped character, so `\\U` is no escape of `U`.
-        i += 2
+        at += 2
     }
-    .None
 }
 
-priv fn four_hex_digits(source: [u8], at: u64) -> bool {
-    if at + 4 > source.len() { return false }
-    for i in at..at + 4 {
-        if !rs.byte.is_ascii_hexdigit(source[i]) { return false }
-    }
-    true
-}
+priv fn starts_with_four_hex_digits(text: [u8]) -> bool { text.len() >= 4 && text[..4].all({ byte => std.text.is_ascii_hexdigit(byte) }) }
 
 /// Whether every interpolation among `parts` holds only string literals.
 pub fn only_literals(parts: [prism.Node]) -> bool {
-    for p in parts {
-        let .Some(embedded) = p.as_embedded_statements_node() else { continue }
-        let .Some(statements) = embedded.statements() else { continue }
-        for n in statements.body().iter() {
-            match n.kind() {
-                .StringNode | .InterpolatedStringNode => {}
-                _ => return false
-            }
+    for part in parts {
+        if part.as_embedded_statements_node() is .Some(embedded) && embedded.statements() is .Some(statements) {
+            if !statements.body().all({ node => node.kind() == .StringNode || node.kind() == .InterpolatedStringNode }) { return false }
         }
     }
     true
 }
 
-/// A call with arguments and no parentheses (a command).
-priv fn command_call(node: prism.Node) -> bool {
-    if node.as_statements_node() is .Some(statements) {
+/// Whether an endless method's body is a call with arguments and no
+/// parentheses, or anything that may hold one.
+priv fn is_command(body: prism.Node) -> bool {
+    let node = body
+    if body.as_statements_node() is .Some(statements) {
         let .Some(first) = statements.body().first() else { return false }
-        return command_like(first)
+        node = first
     }
-    // `def f = x rescue y`: be sure.
-    if node.as_begin_node().is_some() { return true }
-    command_like(node)
-}
-
-priv fn command_like(node: prism.Node) -> bool {
     match node.kind() {
-        .CallNode => {
-            let .Some(c) = node.as_call_node() else { return false }
-            c.arguments().is_some() && c.opening_loc().is_none()
-        }
-        .SuperNode => {
-            let .Some(s) = node.as_super_node() else { return false }
-            s.arguments().is_some() && s.lparen_loc().is_none()
-        }
-        .YieldNode => {
-            let .Some(y) = node.as_yield_node() else { return false }
-            y.arguments().is_some() && y.lparen_loc().is_none()
-        }
-        // `def f = not x`, `def f = x and y`, ...: be sure.
+        .CallNode => node.as_call_node() is .Some(call) && call.arguments().is_some() && call.opening_loc().is_none()
+        .SuperNode => node.as_super_node() is .Some(call) && call.arguments().is_some() && call.lparen_loc().is_none()
+        .YieldNode => node.as_yield_node() is .Some(call) && call.arguments().is_some() && call.lparen_loc().is_none()
+        // `def f = x and y`, `def f = x rescue y`, ...: be sure.
         .AndNode | .OrNode | .RescueModifierNode => true
-        _ => false
+        kind => kind == .BeginNode && body.kind() == .BeginNode
     }
 }
 
 /// An array, find or hash pattern without its brackets or braces.
-priv fn bare_pattern(node: prism.Node) -> bool {
+priv fn is_bare_pattern(node: prism.Node) -> bool {
     match node.kind() {
-        .ArrayPatternNode => {
-            let .Some(p) = node.as_array_pattern_node() else { return false }
-            p.opening_loc().is_none() && p.constant().is_none()
-        }
-        .FindPatternNode => {
-            let .Some(p) = node.as_find_pattern_node() else { return false }
-            p.opening_loc().is_none() && p.constant().is_none()
-        }
-        .HashPatternNode => {
-            let .Some(p) = node.as_hash_pattern_node() else { return false }
-            p.opening_loc().is_none() && p.constant().is_none()
-        }
+        .ArrayPatternNode => node.as_array_pattern_node() is .Some(pattern) && pattern.opening_loc().is_none() && pattern.constant().is_none()
+        .FindPatternNode => node.as_find_pattern_node() is .Some(pattern) && pattern.opening_loc().is_none() && pattern.constant().is_none()
+        .HashPatternNode => node.as_hash_pattern_node() is .Some(pattern) && pattern.opening_loc().is_none() && pattern.constant().is_none()
         _ => false
     }
 }

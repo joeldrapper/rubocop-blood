@@ -1,15 +1,8 @@
 /// `RuboCop::Version` and `CLI::Command::Version` (`-v`, `-V`).
 ///
-/// TODO(-V without Ruby): the verbose line names versions that live on the
-/// Ruby side: the `parser` gem, Prism (the gem upstream loads, not the
-/// Prism linked in here), `rubocop-ast`, and `RUBY_ENGINE`, `RUBY_VERSION`,
-/// `RUBY_PLATFORM`. To print it without starting Ruby, either record them
-/// at build time (a build script running `ruby -e` against the pinned gem
-/// set), or have the bridge cache them in its handshake and store them with
-/// the result cache, refreshing when `ruby -v` or the gem lockfile changes.
-/// Extension versions (`  - rubocop-rspec 3.x`) come from the loaded
-/// plugins' `about.version` and `RuboCop::<Ext>::Version::STRING`, which
-/// needs the config's plugin list plus the same kind of cache.
+/// The versions of the Ruby side in `-V` are given ([RubyRuntime]), as reading
+/// them would take a Ruby process. The versions of loaded extensions need the
+/// plugins' `about.version`, which nothing asks for yet.
 namespace rn.cli.version
 
 /// `RuboCop::Version::STRING`.
@@ -18,84 +11,62 @@ pub const STRING: str = "1.92.3"
 /// `MINIMUM_PARSABLE_PRISM_VERSION`.
 const MINIMUM_PARSABLE_PRISM_VERSION: f64 = 3.3
 
-/// Ruby-side facts that `-V` reports.
+/// The Ruby and the gems `-V` reports.
 @derive(Eq)
 pub struct RubyRuntime {
-    /// `Parser::VERSION`, e.g. `3.3.14.0`.
+    /// `Parser::VERSION`, such as `3.3.14.0`.
     pub parser_version: str
-    /// `Prism::VERSION`, e.g. `2.1.0`.
+    /// `Prism::VERSION`: the gem upstream loads, not the Prism linked in here.
     pub prism_version: str
-    /// `RuboCop::AST::Version::STRING`, e.g. `1.53.0`.
     pub rubocop_ast_version: str
-    /// `RUBY_ENGINE`, e.g. `ruby`.
+    /// `RUBY_ENGINE`.
     pub ruby_engine: str
-    /// `RUBY_VERSION`, e.g. `3.3.6`.
     pub ruby_version: str
-    /// `RUBY_PLATFORM`, e.g. `x86_64-linux`.
+    /// `RUBY_PLATFORM`, such as `x86_64-linux`.
     pub ruby_platform: str
 }
 
-/// Config-side facts that `-V` reports, for the working directory.
+/// What `-V` reports about the working directory's configuration.
 pub struct VersionContext {
-    /// The config's target Ruby version (`TargetRuby#version`), e.g. 2.7.
-    pub target_ruby_version: f64 = 0.0
-    /// `AllCops: ParserEngine` as written in the *project's* config file
-    /// (`ConfigLoader.load_yaml_configuration`), if any.
+    pub target_ruby_version: f64
+    /// `AllCops: ParserEngine` as written in the *project's* config file, if any.
     pub parser_engine: Option<str> = .None
     /// `AllCops: UseProjectIndex` and the index library available.
     pub rubydex: bool = false
     /// A RuboCop server is running for this project.
     pub server_running: bool = false
     /// `"<name> <version>"` for each loaded extension, in upstream's order
-    /// (plugins, then legacy `require`d features, sorted).
+    /// (plugins, then `require`d features, sorted).
     pub extensions: Vec<str> = []
 }
 
-/// Ruby's `Float#to_s` for the version numbers configs use.
-priv fn float_to_s(f: f64) -> str {
-    let s = std.text.show(f)
-    if s.contains(".") || s.contains("e") || s.contains("inf") || s.contains("nan") || s.contains("NaN") { move s } else { "${s}.0" }
+/// `RuboCop::Version.verbose(env:)`. It ends in a newline only when it lists
+/// extensions.
+pub fn verbose(runtime: RubyRuntime, context: VersionContext) -> str {
+    let parser = "Parser ${runtime.parser_version}"
+    if context.target_ruby_version >= MINIMUM_PARSABLE_PRISM_VERSION {
+        parser.push(", Prism ${runtime.prism_version}")
+        if context.parser_engine is .Some(engine) { parser.push(", ${engine}") }
+    }
+    let rubydex = if context.rubydex { " +Rubydex" } else { "" }
+    let server = if context.server_running { " +server" } else { "" }
+    let ruby = "${runtime.ruby_engine} ${runtime.ruby_version}"
+    let target = float_to_s(context.target_ruby_version)
+    let out = "${STRING} (using ${parser}, rubocop-ast ${runtime.rubocop_ast_version}, analyzing as Ruby ${target}, running on ${ruby})${rubydex}${server} [${runtime.ruby_platform}]"
+    if !context.extensions.is_empty() { out.push("\n") }
+    for extension in context.extensions { out.push("  - ${extension}\n") }
+    move out
 }
 
-/// `RuboCop::Version.verbose(env:)`. Without extensions this has no
-/// trailing newline (`puts` adds one); with them it ends in one.
-pub fn verbose(rt: RubyRuntime, ctx: VersionContext) -> str {
-    let trv = float_to_s(ctx.target_ruby_version)
-    let parser = "Parser ${rt.parser_version}"
-    if ctx.target_ruby_version >= MINIMUM_PARSABLE_PRISM_VERSION {
-        parser.push(", Prism ")
-        parser.push(rt.prism_version)
-        if ctx.parser_engine is .Some(e) {
-            parser.push(", ")
-            parser.push(e)
-        }
-    }
-    let rubydex = if ctx.rubydex { " +Rubydex" } else { "" }
-    let server = if ctx.server_running { " +server" } else { "" }
-    let line = "${STRING} (using ${parser}, rubocop-ast ${rt.rubocop_ast_version}, analyzing as Ruby ${trv}, running on ${rt.ruby_engine} ${rt.ruby_version})${rubydex}${server} [${rt.ruby_platform}]"
-    if ctx.extensions.len() == 0 { return move line }
-    line.push("\n")
-    for e in ctx.extensions {
-        line.push("  - ")
-        line.push(e)
-        line.push("\n")
-    }
-    move line
+/// Ruby's `Float#to_s` for the versions configurations use.
+priv fn float_to_s(version: f64) -> str {
+    let shown = "${version}"
+    if shown.contains(".") { shown } else { "${shown}.0" }
 }
 
-/// Ruby's `puts`.
-priv fn puts(s: str) -> str {
-    if s.ends_with("\n") { s.clone() } else { "${s}\n" }
-}
-
-/// What `CLI::Command::Version#run` prints on stdout. `verbose_text` is
-/// only called for `-V`.
-pub fn command_output(opts: rn.cli.options.Options, verbose_text: () -> str) -> str {
-    let out = ""
-    if opts.version { out.push(puts(STRING)) }
-    if opts.verbose_version {
-        let text = verbose_text()
-        out.push(puts(text))
-    }
+/// What `CLI::Command::Version#run` prints on stdout, given the text of `-V`.
+pub fn command_output(options: rn.cli.options.Options, verbose: str) -> str {
+    let out = if options.version { rn.cli.line(STRING) } else { "" }
+    if options.verbose_version { out.push(rn.cli.line(verbose)) }
     move out
 }

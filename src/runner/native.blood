@@ -1,0 +1,277 @@
+/// Runs native cops on a file, as upstream's `Commissioner` runs a team's.
+namespace rn.runner.native
+
+/// A cop of the team inspecting a file.
+@derive(Copy)
+pub struct Member {
+    /// Its place in the team (`Team#cops`).
+    place: u64
+    cop: view rn.runner.selection.PlanCop
+}
+
+/// What a group of cops found.
+pub struct Found {
+    offenses: Vec<rn.offense.Offense> = []
+    corrections: Vec<rn.runner.correct.CopCorrection> = []
+    printed: rn.runner.report.Printed
+}
+
+/// Runs the cops of `team` that apply to the file. When they are the
+/// `correcting` ones, each offense's correction is merged into its cop's
+/// corrector (`Base#attempt_correction`).
+pub fn investigate(context: rn.runner.inspect.RunContext, mut profile: rn.runner.profile.Profile, plan: rn.runner.selection.ConfigPlan, given: rn.cops.FileContext, team: [Member], correcting: bool) -> Found needs { rn.runner.Inspecting } {
+    let found = Found { printed: context.printed() }
+    let selection_start = profile.start()
+    let running = relevant(plan, given, team)
+    // The cops sharing this group's `VariableForce` (upstream's one force
+    // per `Commissioner`), in team order.
+    let force_cops: Vec<str> = [member.cop.name.clone() for member in running if member.cop.joining]
+    profile.charge("(cop selection)", selection_start)
+    // What several cops read, timed on its own rather than charged to the
+    // first of them.
+    let tokens = rn.tokens.Tokens.empty(given.source)
+    if running.any({ member => member.cop.tokens }) {
+        let start = profile.start()
+        tokens = rn.tokens.Tokens.for_file(given.source, given.parse.node(), plan.config)
+        profile.charge("(tokens)", start)
+    }
+    let force_start = profile.start()
+    let tree = if force_cops.is_empty() { rn.cops.mixins.variable_force.Tree.empty() } else { rn.cops.mixins.variable_force.Tree.for_file(given) }
+    let force = rn.cops.mixins.variable_force.VariableForce.of(tree)
+    if !force_cops.is_empty() { profile.charge("(VariableForce)", force_start) }
+    let file = rn.cops.FileContext { token_list: tokens, force_tree: tree, force_run: .Some(force), force_cops: force_cops, ..given }
+
+    let migrated = rn.runner.inspect.already_migrated(plan.config, file.path)
+    let raised = Raised {}
+    for member in running {
+        let .Some(cop) = member.cop.native else { continue }
+        let start = profile.start()
+        let offenses = cop.investigate(file)
+        profile.charge(member.cop.name, start)
+        let (errors, corrections) = rn.cops.Report.drain()
+        if offenses.is_empty() && errors.is_empty() && corrections.is_empty() { continue }
+        if migrated { offenses = [] }
+        let clobbered = report(context, plan, file, member, correcting, move offenses, corrections, mut found)
+        raised.add(member.cop, rn.runner.report.shown_path(file.path), errors, move clobbered)
+    }
+    raised.print(mut found.printed)
+    found
+}
+
+/// The native cops of `team` whose Include and Exclude, gems and target
+/// versions select the file. Cops share Include/Exclude patterns: each
+/// distinct pair is matched against the file once.
+priv fn relevant(plan: view rn.runner.selection.ConfigPlan, file: rn.cops.FileContext, team: [Member]) -> Vec<Member> from { team } needs { rx.Cache } {
+    let matched: Vec<(u64, bool)> = []
+    let running: Vec<Member> = []
+    for member in team {
+        let filter = member.cop.filter
+        if member.cop.native.is_none() || !filter.gems_ok() { continue }
+        if filter.paths() is .Some(patterns) {
+            let known = matched.find({ pair => pair.0 == patterns.id })
+            let selected = if known is .Some(pair) { pair.1 } else { plan.config.paths_select(patterns, file.path) }
+            if known.is_none() { matched.push((patterns.id, selected)) }
+            if !selected { continue }
+        }
+        let opted_in = file.comment_config is .Some(directives) && directives.cop_opted_in(member.cop.name)
+        if opted_in || filter.supports_targets() { running.push(member) }
+    }
+    running
+}
+
+/// Finishes a cop's offenses and, when it corrects, merges their corrections
+/// and those tied to no offense. Returns where each `ClobberingError` was
+/// raised: a correction that clobbered the cop's own earlier ones makes
+/// upstream's `add_offense` raise one, which the Commissioner reports as the
+/// cop's error (and the offense is lost).
+priv fn report(context: rn.runner.inspect.RunContext, plan: rn.runner.selection.ConfigPlan, file: rn.cops.FileContext, member: Member, correcting: bool, move offenses: Vec<rn.offense.Offense>, corrections: [rn.cops.CorrectionOnly], mut found: Found) -> Vec<Position> {
+    let name = member.cop.name
+    let lines = file.source.line_index()
+    let len = file.source.raw.len()
+    let corrector = rn.corrector.Corrector.new(if correcting { len } else { 0 })
+    let clobbered: Vec<Position> = []
+    if !offenses.is_empty() {
+        let cop_config = member.cop.config()
+        let overrides = rn.runner.annotate.Overrides.of(cop_config, context.editor_mode)
+        let annotator = rn.runner.annotate.Annotator.new(plan.config, name, cop_config, context.annotate)
+        for each in move offenses {
+            let offense = move each
+            if context.prints_edits && offense.edits.is_empty() && offense.corrector is .Some(own) { offense.edits = edits_of(own) }
+            overrides.apply(mut offense)
+            if overrides.warning is .Some(warning) { found.printed.warn_red(warning) }
+            annotator.annotate_offense(mut offense)
+            if correcting {
+                offense.correctable = false
+                if is_disabled(file, offense) {
+                    // `:disabled`: no correction.
+                    offense.effect = .None
+                } else if rn.runner.correct.offense_corrector(offense, len) is .Some(own) {
+                    if corrector.merge(own).is_err() {
+                        clobbered.push(Position.of(lines.line_col(offense.visited_at ?? offense.begin)))
+                        continue
+                    }
+                    offense.correctable = true
+                    offense.corrected = true
+                }
+            } else {
+                offense.effect = .None
+            }
+            slim(mut offense, context.prints_edits)
+            found.offenses.push(move offense)
+        }
+    }
+    if !correcting { return clobbered }
+    // `Base#correct` outside `add_offense`: merged in order, as
+    // `merge!` would; a clobbering one ends its visit's corrections.
+    let ended_visit: Option<u64> = .None
+    for correction in corrections {
+        if ended_visit == .Some(correction.visited_at) || corrector.merge(correction.corrector).is_ok() { continue }
+        ended_visit = .Some(correction.visited_at)
+        clobbered.push(Position.of(lines.line_col(correction.visited_at)))
+    }
+    if !corrector.is_empty() {
+        found.corrections.push(rn.runner.correct.CopCorrection { order: member.place, cop: name.clone(), corrector: move corrector, incompatible: rn.runner.autocorrect_meta.incompatible_with(name) })
+    }
+    clobbered
+}
+
+/// `Offense#corrections` of a corrector.
+priv fn edits_of(corrector: rn.corrector.Corrector) -> Vec<rn.offense.Edit> {
+    [rn.offense.Edit { begin, end, replacement: text.clone() } for (begin, end, text) in corrector.as_replacements()]
+}
+
+/// `Base#enabled_lines?` the way the runner marks disabled offenses.
+priv fn is_disabled(file: rn.cops.FileContext, offense: rn.offense.Offense) -> bool {
+    if offense.global { return !file.enabled_line(offense.cop_name, 0) }
+    !file.enabled_lines(offense.cop_name, offense.begin, offense.end)
+}
+
+/// Drops what the report does not need of an offense's correction, which is
+/// otherwise most of the memory a large run holds.
+priv fn slim(mut offense: rn.offense.Offense, prints_edits: bool) {
+    offense.corrector = .None
+    if !prints_edits {
+        offense.edits = []
+    } else if !offense.edits.is_empty() {
+        // An allocation of the size they need.
+        let edits: Vec<rn.offense.Edit> = Vec.with_capacity(offense.edits.len())
+        edits.append_move(std.mem.replace(mut offense.edits, []))
+        offense.edits = move edits
+    }
+}
+
+/// Performs the side effects of the correcting cops' offenses
+/// ([rn.offense.Offense.effect]). One that fails raises in upstream's
+/// corrector block, inside `add_offense`: the offense is not added, and the
+/// cop error is reported without a location.
+pub fn Found.apply_effects(mut found: Found, path: str) needs { std.sys.Fs } {
+    if !found.offenses.any({ offense => offense.effect.is_some() }) { return }
+    let offenses = std.mem.replace(mut found.offenses, [])
+    for each in move offenses {
+        let offense = move each
+        let failure = if offense.effect.is_some() { chmod_plus_x(path) } else { "" }
+        if failure.is_empty() { found.offenses.push(move offense) } else { found.printed.cop_error(offense.cop_name, rn.runner.report.shown_path(path), failure) }
+    }
+}
+
+/// `FileUtils.chmod('+x', path)`: the mode (`& 07777`) gains 0o111. Returns
+/// the exception it raises, if it does.
+priv fn chmod_plus_x(path: str) -> str needs { std.sys.Fs } {
+    let .Err(error) = try add_execute_bits(rn.rstring.fs_path(path)) else { return "" }
+    let class = match error.kind {
+        .Denied => "Errno::EACCES"
+        .NotFound => "Errno::ENOENT"
+        .NotPermitted | .Other { code: 1 } => "Errno::EPERM"
+        .Other { code: 30 } => "Errno::EROFS"
+        _ => "SystemCallError"
+    }
+    rn.runner.report.exception_text(class, "${rn.config.helper.reason(error.kind)} @ apply2files - ${rn.runner.report.shown_path(path)}", [])
+}
+
+priv fn add_execute_bits(path: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.stat_follow_os(path)?.mode.to_u32() & 0o7777u32
+    rn.runner.correct.set_mode(path, .Read, mode | 0o111u32)?
+}
+
+/// A line and a column.
+@derive(Copy, Eq, Ord)
+priv struct Position { line: u64, column: u64 }
+
+priv fn Position.of(at: (u64, u64)) -> Position { Position { line: at.0, column: at.1 } }
+
+/// An error of a cop, ready to print.
+priv struct Failure { cop: str, place: str, exception: str }
+
+/// The errors of a group of cops, by when upstream meets them.
+priv struct Raised {
+    /// In `on_new_investigation`.
+    before_force: Vec<Failure> = []
+    /// In the force: `VariableForce` stops at its first, a joining cop's, so
+    /// these are the errors without a node of the cops that join it.
+    in_force: Vec<Failure> = []
+    /// At the nodes of the walk: each cop's, in its visit order, in team
+    /// order.
+    walks: Vec<Vec<(Position, Failure)>> = []
+    /// In `on_investigation_end`.
+    at_end: Vec<Failure> = []
+}
+
+/// Adds a cop's errors, and a `ClobberingError` at each of `clobbered`.
+priv fn Raised.add(mut raised: Raised, cop: rn.runner.selection.PlanCop, path: str, errors: [rn.cops.CopError], move clobbered: Vec<Position>) {
+    let clobbers = clobbered
+    clobbers.sort()
+    let next: u64 = 0
+    let walk: Vec<(Position, Failure)> = []
+    for error in errors {
+        let failure = Failure {
+            cop: error.cop.clone(),
+            place: rn.runner.report.located(path, error.line, error.column),
+            exception: rn.runner.report.exception_text(error.class, error.message, []),
+        }
+        if error.at_end {
+            raised.at_end.push(move failure)
+        } else if error.line is .Some(line) && error.column is .Some(column) {
+            // The two kinds come out in the order of their nodes.
+            let at = Position { line, column }
+            while next < clobbers.len() && clobbers[next] < at {
+                walk.push((clobbers[next], clobbering(cop.name, path, clobbers[next])))
+                next += 1
+            }
+            walk.push((at, move failure))
+        } else if cop.joining {
+            raised.in_force.push(move failure)
+        } else {
+            raised.before_force.push(move failure)
+        }
+    }
+    for at in clobbers[next..] { walk.push((at, clobbering(cop.name, path, at))) }
+    if !walk.is_empty() { raised.walks.push(move walk) }
+}
+
+priv fn clobbering(cop: str, path: str, at: Position) -> Failure { Failure { cop: cop.clone(), place: "${path}:${at.line}:${at.column}", exception: "" } }
+
+/// Prints them in the order upstream's `Commissioner` collects them
+/// (`Team#process_errors` prints them after the investigation). In the walk,
+/// cops take turns at each node, in team order. A node is placed by where
+/// it starts, which is where the error is reported.
+priv fn Raised.print(raised: Raised, mut printed: rn.runner.report.Printed) {
+    for failure in raised.before_force { failure.print(mut printed) }
+    for failure in raised.in_force { failure.print(mut printed) }
+    let next: Vec<u64> = Vec.filled(raised.walks.len(), 0)
+    loop {
+        // The earliest node; of cops at the same one, the first in the team.
+        let first: Option<(Position, u64)> = .None
+        for i in 0..raised.walks.len() {
+            if next[i] == raised.walks[i].len() { continue }
+            let at = raised.walks[i][next[i]].0
+            if first is .Some((earliest, _)) && at >= earliest { continue }
+            first = .Some((at, i))
+        }
+        let .Some((_, i)) = first else { break }
+        raised.walks[i][next[i]].1.print(mut printed)
+        next[i] += 1
+    }
+    for failure in raised.at_end { failure.print(mut printed) }
+}
+
+priv fn Failure.print(failure: Failure, mut printed: rn.runner.report.Printed) { printed.cop_error(failure.cop, failure.place, failure.exception) }
