@@ -4,98 +4,53 @@ pub const COP_NAME: str = "Style/ClassMethods"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleClassMethods), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 real-world runs (own + default config; no options), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus; edge cases (`def (Foo).x`, `def ((Foo)).x`, `::Foo`, `self::K`, lone parenthesized body, `rescue` body, nested classes)" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct ClassMethods {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleClassMethods(Box.new(Configured {})))
 }
-
-pub fn ClassMethods.name(self_: ClassMethods) -> str from {} { COP_NAME }
-
-pub fn ClassMethods.configure(self_: ClassMethods, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // The cop reads no parameters.
-    .Ok(rn.cops.ConfiguredCop.StyleClassMethods(Box.new(Configured {})))
-}
-
-pub fn ClassMethods.native_autocorrect(self_: ClassMethods) -> bool { true }
 
 @derive(Copy)
-pub struct Configured {
+pub struct Configured {}
 
-}
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
-    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { src: file.source.raw })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.ClassNode, prism.Kind.ModuleNode]) {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.ClassNode, .ModuleNode]) {
         let node = nodes.node(id)
-        if node.as_class_node() is .Some(n) { v.on_class(v_cx, n.constant_path(), n.body()) } else if node.as_module_node() is .Some(n) { v.on_class(v_cx, n.constant_path(), n.body()) }
+        if node.as_class_node() is .Some(class) {
+            check_body(class.constant_path(), class.body(), file.source.raw, mut offenses)
+        } else if node.as_module_node() is .Some(module) {
+            check_body(module.constant_path(), module.body(), file.source.raw, mut offenses)
+        }
     }
-    v.offenses
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    src: [u8]
-}
-
-pub struct Checker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `on_class`/`on_module`.
-pub fn Checker.on_class(mut self_: Checker, self__cx: CheckerCx, name: prism.Node, body: Option<prism.Node>) needs { std.sys.Env } {
+/// `on_class`/`on_module`: the singleton methods that are children of the body.
+priv fn check_body(name: prism.Node, body: Option<prism.Node>, src: [u8], mut offenses: Vec<rn.offense.Offense>) needs { std.sys.Env } {
     let .Some(body) = body else { return }
-    let .Some(stmts) = body.as_statements_node() else { return }
-    let list: Vec<prism.Node> = ({
-        let o1_: Vec<prism.Node> = []
-        for x0_ in stmts.body().iter() { o1_.push(x0_) }
-        o1_
-    })
-    if list.len() == 1 {
-        let only = list[0]
-        if (match only.as_def_node() { .Some(x3_) if (match x3_ { d => d.receiver().is_some() }) => Option.Some(x3_), _ => Option<prism.DefNode>.None }) is .Some(d) { self_.check_defs(self__cx, name, d) } else if only.as_parentheses_node() is .Some(p) {
-            // A lone `(...)` body is a Parser `begin`.
-            let .Some(inner) = p.body() else { return }
-            let children: Vec<prism.Node> = match inner.as_statements_node() {
-                .Some(s) => ({
-                    let o5_: Vec<prism.Node> = []
-                    for x4_ in s.body().iter() { o5_.push(x4_) }
-                    o5_
-                })
-                .None => [inner]
-            }
-            for c in children {
-                if (match c.as_def_node() { .Some(x6_) if (match x6_ { d => d.receiver().is_some() }) => Option.Some(x6_), _ => Option<prism.DefNode>.None }) is .Some(d) { self_.check_defs(self__cx, name, d) }
-            }
-        }
-    } else {
-        for c in list {
-            if (match c.as_def_node() { .Some(x7_) if (match x7_ { d => d.receiver().is_some() }) => Option.Some(x7_), _ => Option<prism.DefNode>.None }) is .Some(d) { self_.check_defs(self__cx, name, d) }
-        }
+    let .Some(statements) = body.as_statements_node() else { return }
+    // A lone `(...)` body is a Parser `begin`.
+    let members = rn.shapes.parser_begin_children(body) ?? statements.body().iter()
+    for member in members {
+        if member.as_def_node() is .Some(def) && check_def(name, def, src) is .Some(offense) { offenses.push(move offense) }
     }
 }
 
-pub fn Checker.check_defs(mut self_: Checker, self__cx: CheckerCx, name: prism.Node, node: prism.DefNode) needs { std.sys.Env } {
-    let .Some(recv) = node.receiver() else { return }
+priv fn check_def(name: prism.Node, def: prism.DefNode, src: [u8]) -> Option<rn.offense.Offense> needs { std.sys.Env } {
     // Parser's grammar drops one level of parentheses around a singleton.
-    if recv.as_parentheses_node() is .Some(p) {
-        let .Some(inner) = p.body() else { return }
-        recv = match inner.as_statements_node() {
-            .Some(s) => {
-                let list = s.body()
-                if list.len() != 1 { return }
-                list.at(0)
-            }
-            .None => inner
-        }
+    let receiver = def.receiver()?
+    if receiver.kind() == .ParenthesesNode { receiver = rn.cops.util.parenthesized.only_child(receiver)? }
+    let at = if receiver.as_constant_read_node() is .Some(constant) {
+        constant.location()
+    } else {
+        receiver.as_constant_path_node()?.name_loc()
     }
-    let name_loc = if recv.as_constant_read_node() is .Some(c) { c.location() } else if recv.as_constant_path_node() is .Some(c) { c.name_loc() } else { return }
-    if rn.cops.util.parser_eq.parser_sexp(self__cx.src, name) != rn.cops.util.parser_eq.parser_sexp(self__cx.src, recv) { return }
-    let message = "Use `self.${std.text.from_utf8_lossy(node.name().as_slice())}` instead of `${std.text.from_utf8_lossy(name.location().as_slice())}.${std.text.from_utf8_lossy(node.name().as_slice())}`."
-    let (begin, end) = (name_loc.start(), name_loc.end())
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    let rl = recv.location()
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: rl.start(), end: rl.end(), replacement: b"self".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+    if rn.cops.util.parser_eq.parser_sexp(src, name) != rn.cops.util.parser_eq.parser_sexp(src, receiver) { return .None }
+    let method = std.text.from_utf8_lossy(def.name().as_slice())
+    let message = "Use `self.${method}` instead of `${std.text.from_utf8_lossy(name.location().as_slice())}.${method}`."
+    let location = receiver.location()
+    let offense = rn.offense.Offense.new(COP_NAME, move message, at.start(), at.end())
+    .Some(offense.corrected_by([rn.offense.Edit.replace(location.start(), location.end(), std.bytes.of_str("self"))]))
 }
