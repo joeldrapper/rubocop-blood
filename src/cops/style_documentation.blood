@@ -95,7 +95,7 @@ pub fn Configured.new(move settings: Settings) -> Configured needs { rx.Cache } 
     Configured { settings, annotation }
 }
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, rx.Cache } {
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Threads, rn.cops.Report, rx.Cache } {
     let comments = rn.directives.comments.comments(file.parse)
     let lines = file.source.line_index()
     // Names and source text as Parser's buffer has them: in UTF-8.
@@ -1365,9 +1365,33 @@ pub struct Raised {
 }
 
 /// [`check`] with the file's node index.
-pub fn check_indexed(src: [u8], nodes: rn.cops.nodes.NodeIndex, root: prism.Node, comments: [rn.directives.comments.Comment], lines: rn.source.LineIndex, cop: Configured, source: rn.source.SourceFile) -> (Vec<rn.offense.Offense>, Vec<Raised>) needs { prism.C, rx.Cache } {
+pub fn check_indexed(src: [u8], nodes: rn.cops.nodes.NodeIndex, root: prism.Node, comments: [rn.directives.comments.Comment], lines: rn.source.LineIndex, cop: Configured, source: rn.source.SourceFile) -> (Vec<rn.offense.Offense>, Vec<Raised>) needs { prism.C, std.sys.Threads, rx.Cache } {
     if nodes.ids_of(prism.Kind.ClassNode).is_empty() && nodes.ids_of(prism.Kind.ModuleNode).is_empty() { return ([], []) }
+    if nodes.is_deep() {
+        return run_deep(Deep { src: src.to_vec(), comments: comments.to_vec(), lines: lines.clone(), cop: cop.clone(), source: source.clone() })
+    }
     run(src, root, comments, lines, cop, source)
+}
+
+/// What [run_deep] hands to its thread.
+struct Deep {
+    src: Vec<u8>
+    comments: Vec<rn.directives.comments.Comment>
+    lines: rn.source.LineIndex
+    cop: Configured
+    source: rn.source.SourceFile
+}
+
+/// [run] on a thread with a large stack, which parses the bytes again.
+fn run_deep(move job: Deep) -> (Vec<rn.offense.Offense>, Vec<Raised>) needs { prism.C, std.sys.Threads, rx.Cache } {
+    let spawned = std.sys.Thread.spawn(move job, std.sys.Thread.Options { stack_bytes: .Some(rn.cops.nodes.DEEP_STACK) }, { move job =>
+        let parse = prism.parse_latest(job.src)
+        run(job.src, parse.node(), job.comments, job.lines, job.cop, job.source)
+    })
+    match move spawned {
+        .Ok(t) => std.sys.Thread.join(move t)
+        .Err(_) => rs.panic("cannot start a thread for a deeply nested file")
+    }
 }
 
 pub fn run(src: [u8], root: prism.Node, comments: [rn.directives.comments.Comment], lines: rn.source.LineIndex, cop: Configured, source: rn.source.SourceFile) -> (Vec<rn.offense.Offense>, Vec<Raised>) needs { rx.Cache } {
