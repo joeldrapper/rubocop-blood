@@ -4,274 +4,134 @@ pub const COP_NAME: str = "Style/LambdaCall"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleLambdaCall), status: rn.cops.Status.Verified, notes: "0 diffs vs 1.92.3: copdiff specs+default+src (152), braces on default (4992), difftest default/specs (68), -a/-A default, braces -a/-A default, mini spec corpus; edge file (heredocs, comments, CRLF, iso-8859-1, op-asgn, &., ::, numblock/itblock, nested) under call/braces x 2.7/3.4 x whitequark/prism and Safe/SafeAutoCorrect/AutoCorrect variants" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct LambdaCall {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigurableEnforcedStyle` raises for a style outside `SupportedStyles`.
+    let style = match options.str("EnforcedStyle") {
+        .Some("call") => Style.Call
+        .Some("braces") => Style.Braces
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let name = if style == .Call { "call" } else { "braces" }
+    if !options.strings("SupportedStyles").any({ supported => supported == name }) { return .Err("EnforcedStyle ${name} not in SupportedStyles") }
+    .Ok(.StyleLambdaCall(Box.new(Configured { style, correction_safe: is_set(options, "Safe") && is_set(options, "SafeAutoCorrect") })))
+}
+
+priv fn is_set(options: rn.config.config.CopConfig, key: str) -> bool {
+    match options.get(key) {
+        .Some(value) => value.truthy()
+        .None => true
+    }
 }
 
 @derive(Copy, Eq)
-pub enum Style {
-    /// `EnforcedStyle: call` (`explicit_style?`).
+enum Style {
+    /// `a.call(b)`
     Call
-    /// `EnforcedStyle: braces` (`implicit_style?`).
+    /// `a.(b)`
     Braces
 }
 
 @derive(Copy)
 pub struct Configured {
     style: Style
-    safe: bool
+    /// `safe_autocorrect?`
+    correction_safe: bool
 }
 
-pub fn LambdaCall.name(self_: LambdaCall) -> str from {} { COP_NAME }
-
-pub fn LambdaCall.configure(self_: LambdaCall, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `ConfigurableEnforcedStyle#style` raises for a style outside
-    // `SupportedStyles`; leave anything unexpected to the bridge.
-    let supported = cop_config.strings("SupportedStyles")
-    let style = match cop_config.str("EnforcedStyle") {
-        .Some("call") => Style.Call
-        .Some("braces") => Style.Braces
-        other => return .Err("unsupported EnforcedStyle ${rs.debug_opt_view(other)}")
-    }
-    let name = if style == Style.Call { "call" } else { "braces" }
-    if !supported.any({ s => s == name }) { return .Err("EnforcedStyle ${name} not in SupportedStyles") }
-    .Ok(rn.cops.ConfiguredCop.StyleLambdaCall(Box.new(Configured { style, safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
-}
-
-pub fn LambdaCall.native_autocorrect(self_: LambdaCall) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let comments: Vec<(u64, u64)> = ({
-        let o3_: Vec<(u64, u64)> = []
-        for c in file.parse.comments() {
-            let x2_ = ({
-                let l = c.location()
-                (l.start(), l.end())
-            })
-            o3_.push(x2_)
-        }
-        o3_
-    })
-    let (finder, finder_cx) = (Finder { comments, ignored: [], offenses: [] }, FinderCx { cfg: self_, file })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) {
-        let node = nodes.node(id)
-        if node.as_call_node() is .Some(n) { finder.check_call(finder_cx, n) } else if node.as_call_operator_write_node() is .Some(n) {
-            finder.check_write(finder_cx, n.read_name().as_slice(), n.receiver(), n.call_operator_loc(), n.message_loc())
-        } else if node.as_call_or_write_node() is .Some(n) {
-            finder.check_write(finder_cx, n.read_name().as_slice(), n.receiver(), n.call_operator_loc(), n.message_loc())
-        } else if node.as_call_and_write_node() is .Some(n) {
-            finder.check_write(finder_cx, n.read_name().as_slice(), n.receiver(), n.call_operator_loc(), n.message_loc())
+    // Corrected calls (`ignore_node`): one inside them waits for the next pass.
+    let corrected: Vec<(u64, u64)> = []
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]) {
+        let .Some(call) = parser_send(nodes.node(id)) else { continue }
+        if call.has_selector != (cop.style == .Braces) || call.has_comment(file.parse) || call.args.any(contains_heredoc) { continue }
+        let (begin, end) = (call.begin, call.end)
+        let replacement = cop.replacement(call, file.source)
+        let message = "Prefer the use of `${std.text.from_utf8_lossy(replacement)}` over `${file.source.text(begin, end)}`."
+        let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+        if file.enabled_line(COP_NAME, rn.cops.util.line0(file.source, begin)) && !corrected.any({ outer => outer.0 <= begin && end <= outer.1 }) {
+            corrected.push((begin, end))
+            offense = (move offense).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)])
         }
+        offense.correction_safe = cop.correction_safe
+        offenses.push(move offense)
     }
-    finder.offenses
+    move offenses
 }
 
-/// One Parser `send` of `call`, as the cop sees it.
-pub struct Send {
+/// A Parser `send` or `csend` of `call` with a receiver.
+struct Send {
     begin: u64
     end: u64
-    receiver: prism.Node
+    receiver: prism.Location
     dot: Option<prism.Location>
-    /// `loc.selector` is present (not `implicit_call?`).
-    selector: bool
-    /// Parser's arguments (a block-pass included).
+    /// Not `implicit_call?`.
+    has_selector: bool
+    /// Parser's arguments, so with a `&block`.
     args: Vec<prism.Node>
 }
 
-/// What [Finder] reads but never changes.
-@derive(Copy)
-pub struct FinderCx {
-    cfg: view Configured
-    file: view rn.cops.FileContext
-}
-
-pub struct Finder {
-    comments: Vec<(u64, u64)>
-    /// `ignored_nodes`: Parser ranges of corrected sends.
-    ignored: Vec<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// Byte range of the Parser `send` node for a call (see
-/// `util.send_range`).
-pub fn send_range(call: prism.CallNode) -> (u64, u64) { rn.shapes.send_range(call) }
-
-/// Whether `node` or a node below it is a heredoc (`any_str` with a heredoc
-/// location).
-pub fn contains_heredoc(node: prism.Node) -> bool {
-    let v = V_contains_heredoc { f0: false }
-    v.visit(node)
-    v.f0
-}
-
-pub fn Finder.text(self_: Finder, self__cx: FinderCx, begin: u64, end: u64) -> str { self__cx.file.source.text(begin, end).clone() }
-
-pub fn Finder.buffer(self_: Finder, self__cx: FinderCx, begin: u64, end: u64, mut out: Vec<u8>) { self__cx.file.source.buffer_bytes(begin, end, mut out) }
-
-pub fn Finder.on_send(mut self_: Finder, self__cx: FinderCx, move send: Send) {
-    let (begin, end) = (send.begin, send.end)
-    // comments_in_node?
-    if self_.comments.any({ p6_ =>
-        let (b, e) = p6_
-        begin <= b && e <= end
-    }) { return }
-    // heredoc_argument?
-    if send.args.any({ x9_ => contains_heredoc(x9_) }) { return }
-    // offense?
-    let offense = match self__cx.cfg.style {
-        Style.Call => !send.selector
-        Style.Braces => send.selector
+/// The call that a node makes. Parser makes a `send` of the reader in `a.call += b`.
+priv fn parser_send(node: prism.Node) -> Option<Send> {
+    if node.as_call_node() is .Some(call) {
+        if call.name().as_slice() != b"call" { return .None }
+        let receiver = call.receiver()?.location()
+        let args: Vec<prism.Node> = if call.arguments() is .Some(arguments) { arguments.arguments().iter() } else { [] }
+        if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { args.push(block) }
+        let (begin, end) = rn.shapes.send_range(call)
+        return .Some(Send { begin, end, receiver, dot: call.call_operator_loc(), has_selector: call.message_loc().is_some(), args: move args })
     }
-    if !offense { return }
-    // prefer
-    let r = send.receiver.location()
-    let (rb, re) = (r.start(), r.end())
-    let dot = (match send.dot { .Some(d) => Option.Some((d.start(), d.end())), .None => Option<(u64, u64)>.None })
-    let arg_ranges: Vec<(u64, u64)> = ({
-        let o11_: Vec<(u64, u64)> = []
-        for a in send.args {
-            let x10_ = ({
-                let l = a.location()
-                (l.start(), l.end())
-            })
-            o11_.push(x10_)
-        }
-        o11_
-    })
-    // Message text (`Range#source`) and replacement bytes (the buffer).
-    let msg_prefer = self_.text(self__cx, rb, re)
-    let repl: Vec<u8> = []
-    self_.buffer(self__cx, rb, re, mut repl)
-    if dot is .Some((db, de)) {
-        msg_prefer.push(self_.text(self__cx, db, de))
-        self_.buffer(self__cx, db, de, mut repl)
+    let (name, receiver, dot, selector) = if node.as_call_operator_write_node() is .Some(write) {
+        (write.read_name(), write.receiver(), write.call_operator_loc(), write.message_loc())
+    } else if node.as_call_or_write_node() is .Some(write) {
+        (write.read_name(), write.receiver(), write.call_operator_loc(), write.message_loc())
+    } else {
+        let write = node.as_call_and_write_node()?
+        (write.read_name(), write.receiver(), write.call_operator_loc(), write.message_loc())
     }
-    let args_text: str = ""
-    let args_buf: Vec<u8> = []
-    let i12_: u64 = 0
-    for x13_ in arg_ranges {
-        let (i, (ab, ae)) = (i12_, x13_)
-        i12_ += 1
-        if i > 0 {
-            args_text.push(", ")
-            rs.bytes.extend(mut args_buf, b", ")
-        }
-        args_text.push(self_.text(self__cx, ab, ae))
-        self_.buffer(self__cx, ab, ae, mut args_buf)
-    }
-    match self__cx.cfg.style {
-        Style.Call => {
-            msg_prefer.push("call")
-            rs.bytes.extend(mut repl, b"call")
-            if !arg_ranges.is_empty() {
-                msg_prefer.push("(${args_text})")
-                repl.push('(')
-                rs.bytes.extend(mut repl, args_buf)
-                repl.push(')')
-            }
-        }
-        Style.Braces => {
-            // `"(#{arguments})"`, `arguments` being nil without
-            // arguments.
-            msg_prefer.push("(${args_text})")
-            repl.push('(')
-            rs.bytes.extend(mut repl, args_buf)
-            repl.push(')')
-        }
-    }
-    let current = self_.text(self__cx, begin, end)
-    let message = "Prefer the use of `${msg_prefer}` over `${current}`."
-    // `current_offense_locations`: `add_offense` returns before the
-    // corrector block for a range already reported.
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    // The corrector block runs only on an enabled line.
-    let line0 = rn.cops.util.line0(self__cx.file.source, begin)
-    let edits = Option<Vec<rn.offense.Edit>>.None
-    if self__cx.file.enabled_line(COP_NAME, line0) {
-        let ignored = self_.ignored.any({ p18_ =>
-            let (b, e) = p18_
-            b <= begin && e >= end
-        })
-        if !ignored {
-            edits = Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: repl, replacement_json: Option<rn.offense.ReplacementJson>.None })])
-            self_.ignored.push((begin, end))
-        }
-    }
-    let o = rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, move edits)
-    o.correction_safe = self__cx.cfg.safe
-    self_.offenses.push(move o)
+    if name.as_slice() != b"call" { return .None }
+    let receiver = receiver?.location()
+    let end = if selector is .Some(selector) { selector.end() } else { dot?.end() }
+    .Some(Send { begin: receiver.start(), end, receiver, dot, has_selector: selector.is_some(), args: [] })
 }
 
-pub fn Finder.check_call(mut self_: Finder, self__cx: FinderCx, call: prism.CallNode) {
-    if call.name().as_slice() != b"call" { return }
-    let .Some(receiver) = call.receiver() else { return }
-    let (begin, end) = send_range(call)
-    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o20_: Vec<prism.Node> = []
-        for x19_ in a.arguments().iter() { o20_.push(x19_) }
-        o20_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    if (match call.block() { .Some(x21_) if (match x21_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x21_), _ => Option<prism.Node>.None }) is .Some(b) { args.push(b) }
-    self_.on_send(self__cx, Send { begin, end, receiver, dot: call.call_operator_loc(), selector: call.message_loc().is_some(), args })
+/// `comments_in_node?`
+priv fn Send.has_comment(call: Send, tree: prism.Tree) -> bool {
+    tree.comment_list.any({ comment => call.begin <= comment.start.to_u64() && comment.start.to_u64() + comment.len.to_u64() <= call.end })
 }
 
-/// The `send` read by `a.call op= v` (Parser's `op_asgn`, `or_asgn`,
-/// `and_asgn`).
-pub fn Finder.check_write(mut self_: Finder, self__cx: FinderCx, read_name: [u8], receiver: Option<prism.Node>, dot: Option<prism.Location>, message: Option<prism.Location>) {
-    if read_name != b"call" { return }
-    let .Some(receiver) = receiver else { return }
-    let begin = receiver.location().start()
-    let end = receiver.location().end()
-    if dot is .Some(d) { end = std.num.max(end, d.end()) }
-    if message is .Some(m) { end = std.num.max(end, m.end()) }
-    self_.on_send(self__cx, Send { begin, end, receiver, dot, selector: message.is_some(), args: [] })
+/// `heredoc_argument?` of one argument.
+priv fn contains_heredoc(argument: prism.Node) -> bool {
+    for at in argument.index()..argument.end() { if opening(argument.t.at(at)) is .Some(opening) && opening.as_slice().starts_with(b"<<") { return true } }
+    false
 }
 
-pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
-
-@derive(Copy)
-pub struct V_contains_heredoc {
-    f0: bool
-}
-
-pub fn heredoc_open_contains_heredoc(open: Option<prism.Location>) -> bool {
-    (match open { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false })
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn V_contains_heredoc.visit(mut self_: V_contains_heredoc, node: prism.Node) {
-    if node.is_leaf() { self_.visit_leaf_node_enter(node) } else { self_.visit_branch_node_enter(node) }
-    self_.visit_direct(node)
-}
-
-pub fn V_contains_heredoc.visit_direct(mut self_: V_contains_heredoc, node: prism.Node) {
+priv fn opening(node: prism.Node) -> Option<prism.Location> {
     match node.kind() {
-
-        _ => self_.visit_below(node)
+        .StringNode => node.as_string_node()?.opening_loc()
+        .InterpolatedStringNode => node.as_interpolated_string_node()?.opening_loc()
+        .XStringNode => .Some(node.as_x_string_node()?.opening_loc())
+        .InterpolatedXStringNode => .Some(node.as_interpolated_x_string_node()?.opening_loc())
+        _ => .None
     }
 }
 
-pub fn V_contains_heredoc.visit_below(mut self_: V_contains_heredoc, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
+/// `prefer`
+priv fn Configured.replacement(cop: Configured, call: Send, source: rn.source.SourceFile) -> Vec<u8> {
+    let text: Vec<u8> = []
+    source.buffer_bytes(call.receiver.start(), call.receiver.end(), mut text)
+    if call.dot is .Some(dot) { text.push_bytes(dot.as_slice()) }
+    if cop.style == .Call { text.push_str("call") }
+    if cop.style == .Call && call.args.is_empty() { return move text }
+    text.push('(')
+    for i in 0..call.args.len() {
+        if i > 0 { text.push_str(", ") }
+        let arg = call.args[i].location()
+        source.buffer_bytes(arg.start(), arg.end(), mut text)
     }
-}
-
-pub fn V_contains_heredoc.visit_branch_node_enter(mut self_: V_contains_heredoc, node: prism.Node) {
-    if self_.f0 { return }
-    let hd = if node.as_interpolated_string_node() is .Some(s) { heredoc_open_contains_heredoc(s.opening_loc()) } else if node.as_interpolated_x_string_node() is .Some(s) { heredoc_open_contains_heredoc(Option.Some(s.opening_loc())) } else { false }
-    if (hd) { self_.f0 = true }
-}
-
-pub fn V_contains_heredoc.visit_leaf_node_enter(mut self_: V_contains_heredoc, node: prism.Node) {
-    if self_.f0 { return }
-    let hd = if node.as_string_node() is .Some(s) { heredoc_open_contains_heredoc(s.opening_loc()) } else if node.as_x_string_node() is .Some(s) { heredoc_open_contains_heredoc(Option.Some(s.opening_loc())) } else { false }
-    if (hd) { self_.f0 = true }
+    text.push(')')
+    move text
 }
