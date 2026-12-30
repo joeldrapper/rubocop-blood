@@ -1,0 +1,115 @@
+namespace rn.cops.style_super_arguments
+
+/// The source of each offense, and whether it has the message about a block.
+priv fn run(src: str) -> Vec<(str, bool)> needs { prism.C, std.sys.Env } {
+    let result = prism.parse_latest(src)
+    assert result.errors().is_empty()
+    let offenses: Vec<rn.offense.Offense> = []
+    for found in check(src, rn.cops.nodes.NodeIndex.build(result.node())) { if found is .Offense(offense) { offenses.push(offense.clone()) } }
+    rn.offense.sort(mut offenses)
+    assert offenses.all({ offense => offense.edits.len() == 1 })
+    [(src[offense.begin..offense.end].clone(), offense.message == MSG_INLINE_BLOCK) for offense in offenses]
+}
+
+priv fn hits(src: str) -> Vec<str> needs { prism.C, std.sys.Env } { [source.clone() for (source, _) in run(src)] }
+
+test "parameter kinds" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert hits("def m(a, b = 1) = super(a, b)") == ["super(a, b)"]
+        assert hits("def m(*a, **k, &b)\n  super(*a, **k, &b)\nend") == ["super(*a, **k, &b)"]
+        assert hits("def m(a:, b: 1)\n  super(a: a, b:)\nend") == ["super(a: a, b:)"]
+        assert hits("def m(*, **, &) = super(*, **, &)") == ["super(*, **, &)"]
+        assert hits("def m(...) = super(...)") == ["super(...)"]
+        assert hits("def m(a, ...) = super(a, ...)") == ["super(a, ...)"]
+        assert hits("def m = super()") == ["super()"]
+        assert hits("def m(**nil) = super()") == ["super()"]
+        assert hits("def self.m(a)\n  super a\nend") == ["super a"]
+        assert hits("def m(a, b) = super(b, a)").is_empty()
+        assert hits("def m(a, b) = super(a)").is_empty()
+        assert hits("def m(a) = super(a, 1)").is_empty()
+        assert hits("def m(a:) = super(\"a\": a)").is_empty()
+        assert hits("def m(a:) = super(:a => a)").is_empty()
+        assert hits("def m(a:) = super({ a: a })").is_empty()
+        assert hits("def m(a, *) = super(a)").is_empty()
+        assert hits("def m((a, b)) = super(a, b)").is_empty()
+        assert hits("def m(a)\n  b = 1\n  super(b)\nend").is_empty()
+        // Positional reassignment is not checked upstream.
+        assert hits("def m(a)\n  a = 1\n  super(a)\nend") == ["super(a)"]
+    }
+}
+
+test "blocks" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert run("def m(a, &b)\n  super(a) { x }\nend") == [("super(a)", true)]
+        assert run("def m(a)\n  super(a) do\n  end\nend") == [("super(a)", false)]
+        assert hits("def m(a, &b)\n  super(a)\nend").is_empty()
+        assert hits("def m(&b)\n  b ||= proc {}\n  super(&b)\nend").is_empty()
+        assert hits("def m(&b)\n  x, b = 1\n  super(&b)\nend").is_empty()
+        assert hits("def m(&b)\n  /(?<b>.)/ =~ s\n  super(&b)\nend") == ["super(&b)"]
+        assert hits("def m(&b)\n  case 1\n  in b then 1\n  end\n  super(&b)\nend") == ["super(&b)"]
+        assert hits("def m(&b) = super(&:b)") == ["super(&:b)"]
+        assert hits("def m(&) = super(&foo)") == ["super(&foo)"]
+        assert hits("def m(&) = super(&foo.bar)").is_empty()
+    }
+}
+
+test "enclosing def" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert hits("def m(a)\n  foo { super(a) }\nend").is_empty()
+        assert hits("def m(a)\n  -> { super(a) }\nend").is_empty()
+        assert hits("def m(a)\n  define_method(:x) { super(a) }\nend").is_empty()
+        assert hits("def m(a)\n  foo(super(a)) { }\nend") == ["super(a)"]
+        assert hits("def m(a)\n  super(a).each { }\nend") == ["super(a)"]
+        // The block's send node holds an equal `super`.
+        assert hits("def m(a)\n  super(a) { super(a) }\nend") == ["super(a)", "super(a)"]
+        assert hits("def m(a)\n  def n(b) = super(b)\nend") == ["super(b)"]
+        assert hits("def m(a)\n  def n(b) = super(a)\nend").is_empty()
+        // `a` is a method call in the singleton class body.
+        assert hits("def m(a)\n  class << self\n    super(a)\n  end\nend").is_empty()
+        assert hits("def m\n  class << self\n    super()\n  end\nend") == ["super()"]
+        assert hits("def m(a, &b)\n  foo { super(a) { } }\nend").is_empty()
+        assert run("def m(a, &b)\n  super(a) { super(a) }\nend") == [("super(a)", true), ("super(a)", true)]
+        assert run("def m(a, &b)\n  super(a) { 1; super(a) }\nend") == [("super(a)", true)]
+        assert hits("def m(a)\n  foo do\n    super(a)\n  rescue\n  end\nend").is_empty()
+        // `super(:a => a)` and `super(a: a)` are equal Parser nodes, so the
+        // inner `super` reaches the def through the outer one's block.
+        assert hits("def m(a:)\n  super(:a => a) { super(a: a) }\nend") == ["super(a: a)"]
+        assert hits("def m(a:)\n  super(:a => b) { super(a: a) }\nend").is_empty()
+        assert hits("super(a)").is_empty()
+    }
+}
+
+test "argument list descends into defaults" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // `argument_list` is [a, x, b]: `x` comes from the default value.
+        assert hits("def m(a = proc { |x| }, b) = super(a, b)").is_empty()
+        assert hits("def m(a = proc { |x| }, b)\n  x = 1\n  super(a, x, b)\nend") == ["super(a, x, b)"]
+        assert hits("def m(a = proc { |x; y| }) = super(a, x, y)").is_empty()
+        assert hits("def m(a = proc { _1 }) = super(a)") == ["super(a)"]
+    }
+}
+
+/// Where the cop raises, and the method that `nil` lacks.
+priv fn raised(src: str) -> Vec<(u64, str)> needs { prism.C, std.sys.Env } {
+    let result = prism.parse_latest(src)
+    assert result.errors().is_empty()
+    let all: Vec<(u64, str)> = []
+    for found in check(src, rn.cops.nodes.NodeIndex.build(result.node())) { if found is .Raised { at, method } { all.push((at, method.clone())) } }
+    move all
+}
+
+test "a block parameter in a default value" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert raised("def w(a = ->(&b) {}, c = 1) = super(a, c) { }") == [(30, "lvar_type?")]
+        assert raised("def w(a = ->(&b) {}, *r) = super(a, *r) { }") == [(27, "splat_type?")]
+        assert raised("def w(a = ->(&b) {}, *) = super(a, *) { }") == [(26, "forwarded_restarg_type?")]
+        assert raised("def w(a = ->(&b) {}, k:) = super(a, k:) { }") == [(27, "pair_type?")]
+        assert raised("def w(a = ->(&b) {}, **o) = super(a, **o) { }") == [(28, "kwsplat_type?")]
+        assert raised("def w(a = ->(&b) {}, **) = super(a, **) { }") == [(27, "forwarded_kwrestarg_type?")]
+        assert raised("def w(a = ->(&b) {}, ...) = super(a, 1) { }") == [(28, "forwarded_args_type?")]
+        // An earlier argument that differs ends the comparison.
+        assert raised("def w(a = ->(&b) {}, c = 1) = super(c, c) { }").is_empty()
+        assert raised("def w(a = ->(&b) {}, c = 1) = super(a, c)").is_empty()
+        assert run("def w(a = ->(&b) {}) = super(a) { }") == [("super(a)", true)]
+    }
+}

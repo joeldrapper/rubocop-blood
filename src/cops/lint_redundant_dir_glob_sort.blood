@@ -1,0 +1,138 @@
+namespace rn.cops.lint_redundant_dir_glob_sort
+
+pub const COP_NAME: str = "Lint/RedundantDirGlobSort"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRedundantDirGlobSort), notes: "0 diffs: spec corpus, corpus (own/default config), TargetRubyVersion 2.7/3.0/3.2/3.3/3.4, edge files; autocorrect a/A" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRedundantDirGlobSort(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let sorts: Vec<Sort> = []
+    for (id, call) in nodes.calls_to([b"sort"]) {
+        if call.is_safe_navigation() || call.block().is_some() { continue }
+        if find_sort(call.receiver(), call.call_operator_loc(), call.message_loc()) is .Some(sort) && !block_body(nodes, id) { sorts.push(sort) }
+    }
+    // `Dir.glob(x).sort += y` reads the sorted list too.
+    for id in nodes.ids_of(.CallOperatorWriteNode) {
+        let .Some(write) = nodes.node(id).as_call_operator_write_node() else { continue }
+        if write.read_name().as_slice() != b"sort" || write.is_safe_navigation() { continue }
+        if find_sort(write.receiver(), write.call_operator_loc(), write.message_loc()) is .Some(sort) { sorts.push(sort) }
+    }
+    for id in nodes.ids_of(.CallOrWriteNode) {
+        let .Some(write) = nodes.node(id).as_call_or_write_node() else { continue }
+        if write.read_name().as_slice() != b"sort" || write.is_safe_navigation() { continue }
+        if find_sort(write.receiver(), write.call_operator_loc(), write.message_loc()) is .Some(sort) { sorts.push(sort) }
+    }
+    for id in nodes.ids_of(.CallAndWriteNode) {
+        let .Some(write) = nodes.node(id).as_call_and_write_node() else { continue }
+        if write.read_name().as_slice() != b"sort" || write.is_safe_navigation() { continue }
+        if find_sort(write.receiver(), write.call_operator_loc(), write.message_loc()) is .Some(sort) { sorts.push(sort) }
+    }
+    if sorts.is_empty() { return [] }
+
+    let comments = rn.directives.comments.comments(file.parse)
+    [rn.offense.Offense.warning(COP_NAME, "Remove redundant `sort`.", sort.selector.start(), sort.selector.end()).corrected_by(sort.removal(file.source, comments)) for sort in sorts]
+}
+
+/// The `.sort` after a sorted glob.
+@derive(Copy)
+struct Sort {
+    dot: prism.Location
+    selector: prism.Location
+}
+
+priv fn find_sort(receiver: Option<prism.Node>, dot: Option<prism.Location>, selector: Option<prism.Location>) -> Option<Sort> {
+    if sorted_glob(receiver?) { .Some(Sort { dot: dot?, selector: selector? }) } else { .None }
+}
+
+/// `dir_glob?` of one pattern: `multiple_argument?` globs are sorted only
+/// within each pattern.
+priv fn sorted_glob(node: prism.Node) -> bool {
+    let .Some(glob) = node.as_call_node() else { return false }
+    let method = glob.name().as_slice()
+    if (method != b"glob" && method != b"[]") || !is_dir(glob.receiver()) { return false }
+    // The `arguments` of Parser's block node are the block's parameters.
+    if rn.shapes.literal_block(glob) is .Some(block) { return parameter_count(block) < 2 }
+    let count: u64 = if glob.block().is_some() { 1 } else { 0 }
+    if glob.arguments() is .Some(arguments) {
+        let patterns = arguments.arguments()
+        count += patterns.len()
+        // An anonymous `*` is Parser's `forwarded_restarg`, not a `splat`.
+        if patterns.at(0).as_splat_node() is .Some(splat) && splat.expression().is_some() { return false }
+    }
+    count < 2
+}
+
+/// `(const _ :Dir)`.
+priv fn is_dir(receiver: Option<prism.Node>) -> bool {
+    let .Some(node) = receiver else { return false }
+    if node.as_constant_read_node() is .Some(constant) { return constant.name().as_slice() == b"Dir" }
+    if node.as_constant_path_node() is .Some(path) { return path.name_loc().as_slice() == b"Dir" }
+    false
+}
+
+/// The children of a block's `args`: none for `_1` and `it` blocks.
+priv fn parameter_count(block: prism.BlockNode) -> u64 {
+    let .Some(node) = block.parameters() else { return 0 }
+    let .Some(outer) = node.as_block_parameters_node() else { return 0 }
+    let count = outer.locals().len()
+    if outer.parameters() is .Some(inner) {
+        count += inner.requireds().len() + inner.optionals().len() + inner.posts().len() + inner.keywords().len()
+        if inner.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { count += 1 }
+        if inner.keyword_rest().is_some() { count += 1 }
+        if inner.block().is_some() { count += 1 }
+    }
+    count
+}
+
+/// Whether a call is all a block does. `sort_with_comparator?` asks whether
+/// the call's parent is a block, meaning the call the block belongs to, but
+/// the block's body has that parent as well.
+priv fn block_body(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    let .Some(statements) = nodes.node(parent).as_statements_node() else { return false }
+    let .Some(owner) = nodes.parent(parent) else { return false }
+    let kind = nodes.kind(owner)
+    statements.body().len() == 1 && (kind == .BlockNode || kind == .LambdaNode)
+}
+
+/// `autocorrect`: the dot and the selector alone when a comment starts on one
+/// of their lines, else everything from the end of the glob.
+priv fn Sort.removal(sort: Sort, source: rn.source.SourceFile, comments: [rn.directives.comments.Comment]) -> Vec<rn.offense.Edit> {
+    let end = sort.selector.end()
+    let first = rn.cops.util.line0(source, sort.dot.start())
+    let last = rn.cops.util.line0(source, end)
+    for comment in comments {
+        let line = rn.cops.util.line0(source, comment.begin)
+        if line >= first && line <= last {
+            return [rn.offense.Edit.remove(sort.dot.start(), sort.dot.end()), rn.offense.Edit.remove(sort.selector.start(), end)]
+        }
+    }
+    // `range_with_surrounding_space(range, side: :left)`: spaces and tabs,
+    // then newlines.
+    let raw = source.raw
+    let begin = rn.cops.mixins.surrounding_space.space_start(raw, sort.dot.start(), false)
+    while begin > 0 && raw[begin - 1] == '\n' {
+        begin -= 1
+        if begin > 0 && raw[begin - 1] == '\r' { begin -= 1 }
+    }
+    let begin = if joins_comment(source, comments, begin, end) { sort.dot.start() } else { begin }
+    [rn.offense.Edit.remove(begin, end)]
+}
+
+/// `comment_line_joined_with_code?`: removing `begin..end` would put the code
+/// after it into the comment before it.
+priv fn joins_comment(source: rn.source.SourceFile, comments: [rn.directives.comments.Comment], begin: u64, end: u64) -> bool {
+    let line = rn.cops.util.line0(source, begin)
+    if !std.slice.any(comments, { comment => comment.end == begin && rn.cops.util.line0(source, comment.begin) == line }) { return false }
+    // Ruby's `strip` takes NUL for space too.
+    !rn.cops.util.is_blank(source.raw[end..rn.cops.util.line_end_of(source.raw, end)])
+}

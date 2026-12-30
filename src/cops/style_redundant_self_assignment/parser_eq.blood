@@ -1,0 +1,1807 @@
+namespace rn.cops.style_redundant_self_assignment.parser_eq
+
+/// The parser upstream builds the AST with.
+@derive(Copy, Eq)
+pub enum Engine {
+    /// The Parser gem, `Parser::RubyNN` for this target version.
+    Whitequark(f64)
+    /// `Prism::Translation.Parser`; `it_blocks` from target 3.4 (a
+    /// parameterless block reading `it` is an `itblock`).
+    Translation { it_blocks: bool }
+}
+
+/// `ProcessedSource#parser_engine` for this configuration.
+pub fn Engine.from_config(config: rn.config.config.Config) -> Engine {
+    let version = config.target_ruby_version()
+    if config.parser_engine() == "parser_whitequark" { Engine.Whitequark(version) } else { Engine.Translation { it_blocks: config.it_block() } }
+}
+
+/// Anonymous parameters a method forwards (`forwarding` in the translation):
+/// `*`, `**`, `&`, `...`.
+pub const FWD_REST: u8 = 1
+
+pub const FWD_KWREST: u8 = 2
+
+pub const FWD_BLOCK: u8 = 4
+
+pub const FWD_ALL: u8 = 8
+
+/// What a lowering needs besides the node.
+@derive(Copy)
+pub struct Options {
+    /// The bytes Prism parsed.
+    source: [u8]
+    /// The buffer name, `__FILE__`'s value.
+    path: [u8]
+    engine: Engine
+    /// [`def_forwarding`] of the innermost method around the nodes (0 at the top
+    /// level and in class bodies).
+    forwarding: u8
+}
+
+/// `find_forwarding`: what a method with these parameters forwards.
+pub fn def_forwarding(params: Option<prism.ParametersNode>) -> u8 {
+    let .Some(params) = params else { return 0 }
+    let flags: u8 = 0
+    if params.rest() is .Some(node) && node.as_rest_parameter_node() is .Some(rest) && rest.name().is_none() { flags |= FWD_REST }
+    if params.keyword_rest() is .Some(node) {
+        if node.as_keyword_rest_parameter_node() is .Some(rest) && rest.name().is_none() { flags |= FWD_KWREST }
+        if node.kind() == .ForwardingParameterNode { flags |= FWD_BLOCK | FWD_ALL }
+    }
+    if params.block() is .Some(node) && node.as_block_parameter_node() is .Some(block) && block.name().is_none() { flags |= FWD_BLOCK }
+    flags
+}
+
+/// [Options.forwarding] at the node `id`: the anonymous parameters of the method
+/// whose body holds it, none outside a method or in the body of a class or module
+/// nearer than it.
+pub fn forwarding_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
+    let child = id
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        if node.as_def_node() is .Some(method) {
+            if is_node(method.body(), child) { return def_forwarding(method.parameters()) }
+        } else if node.as_class_node() is .Some(class) {
+            if is_node(class.body(), child) { return 0 }
+        } else if node.as_singleton_class_node() is .Some(class) {
+            if is_node(class.body(), child) { return 0 }
+        } else if node.kind() == .ModuleNode {
+            return 0
+        }
+        child = ancestor
+    }
+    0
+}
+
+priv fn is_node(node: Option<prism.Node>, id: u32) -> bool { node is .Some(node) && node.index() == id }
+
+/// Whether the Parser ASTs of `a` and `b` (`nil` for `None`) are `==`.
+pub fn equal(o: Options, a: Option<prism.Node>, b: Option<prism.Node>) -> bool {
+    let left = if a is .Some(a) { lower(o, a) } else { Val.Nil }
+    let right = if b is .Some(b) { lower(o, b) } else { Val.Nil }
+    left == right
+}
+
+/// The Parser AST of `node`.
+pub fn lower(o: Options, node: prism.Node) -> Val { lowering(o, node, false).node(node.in_buffer()) }
+
+/// [`lower`], with each non-ASCII `str`/`sym` value of a literal that Prism
+/// forces to UTF-8 (it has a `\u` escape) tagged by an extra [`UTF8_TAG`]
+/// child. The Parser gem gives such a value the UTF-8 encoding in a binary
+/// source, where the same bytes made otherwise are ASCII-8BIT, so the two are
+/// not `eql?`. A literal's parts all take the literal's flag; an interpolated
+/// heredoc is tagged as a whole when one of its string parts is forced.
+pub fn lower_utf8_tagged(o: Options, node: prism.Node) -> Val { lowering(o, node, true).node(node.in_buffer()) }
+
+priv fn lowering(o: Options, node: prism.Node, utf8_tags: bool) -> Lower {
+    let source = if node.t.buffer.is_empty() { o.source } else { node.t.buffer[0].source() }
+    Lower { o: Options { source, ..o }, fwd: o.forwarding, pattern: false, destructure: false, utf8_tags }
+}
+
+/// The child [`lower_utf8_tagged`] adds to a UTF-8 `str`/`sym`.
+pub const UTF8_TAG: [u8] = b"<utf-8>"
+
+/// Whether `node` is a non-ASCII string, xstring or symbol literal that Prism
+/// forces to UTF-8.
+priv fn forced_utf8(node: prism.Node) -> bool {
+    if node.as_string_node() is .Some(literal) { return literal.is_forced_utf8_encoding() && !std.bytes.is_ascii(literal.unescaped()) }
+    if node.as_x_string_node() is .Some(literal) { return literal.is_forced_utf8_encoding() && !std.bytes.is_ascii(literal.unescaped()) }
+    if node.as_symbol_node() is .Some(literal) { return literal.is_forced_utf8_encoding() && !std.bytes.is_ascii(literal.unescaped()) }
+    false
+}
+
+/// Tags a `str`/`sym` whose value is non-ASCII.
+priv fn tag_leaf(move v: Val) -> Val {
+    match move v {
+        .Node(node) => {
+            let node = move node
+            let non_ascii = (node.ty == "str" || node.ty == "sym") && !node.children.is_empty() && match node.children[0] {
+                .Str(bytes) | .Sym(bytes) => !std.bytes.is_ascii(bytes)
+                _ => false
+            }
+            if non_ascii { node.children.push(Val.Sym(UTF8_TAG.to_vec())) }
+            .Node(move node)
+        }
+        other => other
+    }
+}
+
+/// Tags `v` (a `str`/`sym`) or its direct `str` children with [`UTF8_TAG`].
+priv fn tag_utf8(move v: Val) -> Val {
+    match move v {
+        .Node(node) => {
+            let node = move node
+            if node.ty == "str" || node.ty == "sym" { return tag_leaf(.Node(move node)) }
+            let children = std.mem.replace(mut node.children, [])
+            for child in move children { node.children.push(tag_leaf(move child)) }
+            .Node(move node)
+        }
+        other => other
+    }
+}
+
+/// A Ruby integer.
+@derive(Eq)
+pub struct Int {
+    neg: bool
+    /// Base 2^32, least significant first, no trailing zeros.
+    mag: Vec<u32>
+}
+
+pub fn Int.new(neg: bool, digits: [u32]) -> Int {
+    let mag = digits.to_vec()
+    trim(mut mag)
+    Int { neg: neg && !mag.is_empty(), mag }
+}
+
+pub fn Int.from_u64(neg: bool, v: u64) -> Int { Int.new(neg, [v.to_u32(), (v >> 32).to_u32()]) }
+
+pub fn Int.prism(i: prism.Integer) -> Int {
+    let (neg, digits) = i.to_u32_digits()
+    Int.new(neg, digits)
+}
+
+pub fn Int.to_f64(int: Int) -> f64 {
+    let magnitude = 0.0f64
+    for i in 0..int.mag.len() { magnitude = magnitude * 4_294_967_296.0 + int.mag[int.mag.len() - 1 - i].to_f64() }
+    if int.neg { -magnitude } else { magnitude }
+}
+
+pub fn Int.is_one(int: Int) -> bool { !int.neg && int.mag == [1] }
+
+pub fn Int.to_str(int: Int) -> str { rn.cops.util.integer.to_s(int.neg, int.mag) }
+
+priv fn trim(mut mag: Vec<u32>) {
+    while !mag.is_empty() && mag[mag.len() - 1] == 0 { let _ = mag.try_pop() }
+}
+
+/// The imaginary part of a `complex` literal.
+pub enum Num {
+    Int(Int)
+    Float(f64)
+    Rational(Int, Int)
+}
+
+pub fn Num.to_f64(number: Num) -> f64 {
+    match number {
+        .Int(i) => i.to_f64()
+        .Float(f) => f
+        .Rational(n, d) => n.to_f64() / d.to_f64()
+    }
+}
+
+/// Ruby's numeric `==` (`1 == 1.0`, `1 == 1r`).
+impl std.Eq for Num {
+    fn eq(a: Num, b: Num) -> bool {
+        match (a, b) {
+            (Num.Int(x), Num.Int(y)) => x == y
+            (Num.Rational(x, y), Num.Rational(c, d)) => x == c && y == d
+            (Num.Int(x), Num.Rational(n, d)) | (Num.Rational(n, d), Num.Int(x)) => d.is_one() && x == n
+            _ => a.to_f64() == b.to_f64()
+        }
+    }
+}
+
+/// A Parser node child.
+@derive(Eq)
+pub enum Val {
+    Nil
+    Node(PNode)
+    Sym(Vec<u8>)
+    Str(Vec<u8>)
+    Int(Int)
+    Float(f64)
+    Rational(Int, Int)
+    /// `Complex(0, imaginary)`.
+    Complex(Num)
+}
+
+/// A Parser node.
+pub struct PNode {
+    ty: str
+    children: Vec<Val>
+    /// A `begin` without delimiters (`compstmt`'s), which `begin` and
+    /// `begin_keyword` flatten. Not part of equality.
+    bare: bool
+}
+
+impl std.Eq for PNode {
+    fn eq(a: PNode, b: PNode) -> bool { a.ty == b.ty && a.children == b.children }
+}
+
+pub fn Val.ty(value: Val) -> Option<view str> from { value } {
+    match value {
+        .Node(node) => .Some(node.ty)
+        _ => .None
+    }
+}
+
+/// The value of a `str` node.
+pub fn Val.str_value(value: Val) -> Option<[u8]> {
+    let .Node(node) = value else { return .None }
+    if node.ty != "str" || node.children.len() == 0 { return .None }
+    let .Str(text) = node.children[0] else { return .None }
+    .Some(text)
+}
+
+/// A canonical form: `(type child ...)`, `:sym`, `"str"`, floats by bits.
+pub fn Val.show(value: Val, mut out: str) {
+    match value {
+        .Nil => out.push("nil")
+        .Node(node) => {
+            out.push("(${node.ty}")
+            for child in node.children {
+                out.push(" ")
+                child.show(mut out)
+            }
+            out.push(")")
+        }
+        .Sym(bytes) => {
+            out.push(":")
+            escape(mut out, bytes)
+        }
+        .Str(bytes) => {
+            out.push("\"")
+            escape(mut out, bytes)
+            out.push("\"")
+        }
+        .Int(i) => out.push(i.to_str())
+        .Float(x) => show_float(mut out, x)
+        .Rational(n, d) => out.push("r(${n.to_str()}/${d.to_str()})")
+        .Complex(imaginary) => {
+            out.push("c(")
+            match imaginary {
+                .Int(i) => out.push(i.to_str())
+                .Float(x) => show_float(mut out, x)
+                .Rational(n, d) => out.push("r(${n.to_str()}/${d.to_str()})")
+            }
+            out.push(")")
+        }
+    }
+}
+
+priv fn show_float(mut out: str, x: f64) {
+    out.push("f:")
+    hex(mut out, x.to_bits(), 16, b"0123456789abcdef")
+}
+
+/// The last `width` hex digits of `value`.
+priv fn hex(mut out: str, value: u64, width: u64, table: [u8]) {
+    for i in 0..width { out.push_scalar(table[(value >> (4 * (width - 1 - i)).to_u32()) & 15].to_u32()) }
+}
+
+priv fn escape(mut out: str, bytes: [u8]) {
+    for b in bytes {
+        if b > ' ' && b <= '~' && b != '\\' && b != '"' {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push("\\x")
+            hex(mut out, b.to_u64(), 2, b"0123456789ABCDEF")
+        }
+    }
+}
+
+priv fn n(ty: str, move children: Vec<Val>) -> Val { .Node(PNode { ty: ty.clone(), children, bare: false }) }
+
+priv fn n0(ty: str) -> Val { n(ty, []) }
+
+priv fn sym(name: [u8]) -> Val { .Sym(name.to_vec()) }
+
+/// A node holding one name: `(lvar :a)`.
+priv fn named(ty: str, name: [u8]) -> Val { n(ty, [sym(name)]) }
+
+/// `(casgn nil :A)`.
+priv fn const_target(name: [u8]) -> Val { n("casgn", [Val.Nil, sym(name)]) }
+
+priv fn sym_node(value: [u8]) -> Val { named("sym", value) }
+
+priv fn mk_str(value: [u8]) -> Val { n("str", [Val.Str(value.to_vec())]) }
+
+/// The children of a node, none for any other value.
+priv fn into_children(move v: Val) -> Vec<Val> {
+    match move v {
+        .Node(node) => {
+            let node = move node
+            std.mem.replace(mut node.children, [])
+        }
+        _ => []
+    }
+}
+
+priv fn rational(move num: Int, move den: Int) -> Val {
+    // Reduced only when both fit in 128 bits.
+    if num.mag.len() <= 4 && den.mag.len() <= 4 {
+        let a = num.mag.clone()
+        let b = den.mag.clone()
+        while !b.is_empty() {
+            let (_, r) = mag_divmod(a, b)
+            a = std.mem.replace(mut b, r)
+        }
+        if a.len() > 1 || (a.len() == 1 && a[0] > 1) {
+            let (p, _) = mag_divmod(num.mag, a)
+            let (q, _) = mag_divmod(den.mag, a)
+            return .Rational(Int.new(num.neg, p), Int.new(den.neg, q))
+        }
+    }
+    .Rational(move num, move den)
+}
+
+/// Quotient and remainder of two magnitudes (`b` non-zero), by long division a
+/// bit at a time.
+priv fn mag_divmod(a: [u32], b: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let q = Vec.filled(a.len(), 0u32)
+    let r: Vec<u32> = []
+    for j in 0..a.len() * 32 {
+        let bit = a.len() * 32 - 1 - j
+        // r = r * 2 + the next bit of a
+        let carry = (a[bit / 32] >> (bit % 32).to_u32()) & 1
+        for i in 0..r.len() {
+            let w = r[i]
+            r[i] = (w.to_u64() << 1).to_u32() | carry
+            carry = w >> 31
+        }
+        if carry != 0 { r.push(carry) }
+        if mag_ge(r, b) {
+            let borrow: u64 = 0
+            for i in 0..r.len() {
+                let sub = borrow + (if i < b.len() { b[i].to_u64() } else { 0 })
+                let w = r[i].to_u64()
+                if w >= sub {
+                    r[i] = (w - sub).to_u32()
+                    borrow = 0
+                } else {
+                    r[i] = (w + 0x1_0000_0000 - sub).to_u32()
+                    borrow = 1
+                }
+            }
+            trim(mut r)
+            q[bit / 32] = q[bit / 32] | (1u32 << (bit % 32).to_u32())
+        }
+    }
+    trim(mut q)
+    (q, r)
+}
+
+priv fn mag_ge(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return a.len() > b.len() }
+    for j in 0..a.len() {
+        let i = a.len() - 1 - j
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+    true
+}
+
+/// `compstmt`.
+priv fn compstmt(move body: Vec<Val>) -> Val {
+    let body = move body
+    if body.len() == 0 { return .Nil }
+    if body.len() == 1 { return body.try_pop() ?? Val.Nil }
+    .Node(PNode { ty: "begin", children: move body, bare: true })
+}
+
+/// Whether the value is a node of this type without delimiters of its own.
+priv fn is_bare_begin(v: Val) -> bool {
+    v is .Node(node) && node.ty == "begin" && node.bare
+}
+
+/// `begin` (parentheses).
+priv fn paren(move body: Val) -> Val {
+    if body is .Nil { return n0("begin") }
+    if body is .Node(node) && node.ty == "mlhs" { return n("mlhs", into_children(move body)) }
+    if is_bare_begin(body) { return n("begin", into_children(move body)) }
+    n("begin", [body])
+}
+
+/// `begin_keyword`.
+priv fn kwbegin(move body: Val) -> Val {
+    if body is .Nil { return n0("kwbegin") }
+    if is_bare_begin(body) { return n("kwbegin", into_children(move body)) }
+    n("kwbegin", [body])
+}
+
+/// `begin_body`. `otherwise` and `ensure` are `Some` when the keyword is there.
+priv fn begin_body(move compound: Val, move rescues: Vec<Val>, move otherwise: Option<Val>, move ensure: Option<Val>) -> Val {
+    let body = move compound
+    if !rescues.is_empty() {
+        let children: Vec<Val> = [body]
+        children.append_move(move rescues)
+        children.push(otherwise ?? Val.Nil)
+        body = n("rescue", move children)
+    } else if otherwise.is_some() {
+        let statements: Vec<Val> = []
+        if body is .Node(node) && node.ty == "begin" {
+            statements = into_children(move body)
+        } else if !(body is .Nil) {
+            statements.push(move body)
+        }
+        statements.push(n("begin", [otherwise ?? Val.Nil]))
+        body = .Node(PNode { ty: "begin", children: move statements, bare: true })
+    }
+    if ensure.is_some() { body = n("ensure", [body, ensure ?? Val.Nil]) }
+    move body
+}
+
+/// Negates the numeric literal a call chain starts at.
+priv fn negate_leftmost(move v: Val) -> Val {
+    match move v {
+        .Node(node) => {
+            let node = move node
+            if node.children.len() > 0 {
+                let call = node.ty == "send" || node.ty == "csend" || node.ty == "block" || node.ty == "numblock" || node.ty == "itblock"
+                let literal = node.ty == "int" || node.ty == "float" || node.ty == "rational" || node.ty == "complex"
+                if call || literal {
+                    let first = std.mem.replace(mut node.children[0], Val.Nil)
+                    node.children[0] = if call { negate_leftmost(move first) } else { negate_literal(move first) }
+                }
+            }
+            .Node(move node)
+        }
+        other => other
+    }
+}
+
+priv fn negate_literal(move v: Val) -> Val {
+    match move v {
+        .Int(i) => .Int(negated(move i))
+        .Float(f) => .Float(-f)
+        .Rational(num, den) => .Rational(negated(move num), move den)
+        .Complex(imaginary) => .Complex(match move imaginary {
+            .Int(i) => Num.Int(negated(move i))
+            .Float(f) => Num.Float(-f)
+            .Rational(num, den) => Num.Rational(negated(move num), move den)
+        })
+        other => other
+    }
+}
+
+priv fn negated(move i: Int) -> Int {
+    let out = move i
+    out.neg = !out.neg && !out.mag.is_empty()
+    move out
+}
+
+/// `check_condition`.
+priv fn check_condition(move v: Val) -> Val {
+    match move v {
+        .Node(node) => {
+            let node = move node
+            if node.ty == "regexp" { return n("match_current_line", [Val.Node(move node)]) }
+            let flip = node.ty == "irange" || node.ty == "erange"
+            if flip { node.ty = if node.ty == "irange" { "iflipflop" } else { "eflipflop" } }
+            if flip || node.ty == "and" || node.ty == "or" || (node.ty == "begin" && node.children.len() == 1) {
+                let children = std.mem.replace(mut node.children, [])
+                for child in move children { node.children.push(check_condition(move child)) }
+            }
+            .Node(move node)
+        }
+        other => other
+    }
+}
+
+priv fn is_string_part(v: Val) -> bool {
+    v is .Node(node) && (node.ty == "str" || node.ty == "dstr")
+}
+
+/// `string_compose`: one `str`/`dstr` part collapses.
+priv fn string_compose(delimited: bool, move parts: Vec<Val>) -> Val {
+    let parts = move parts
+    if parts.len() == 1 && is_string_part(parts[0]) {
+        let part = parts.try_pop() ?? Val.Nil
+        if !delimited { return move part }
+        return n("str", into_children(move part))
+    }
+    n("dstr", move parts)
+}
+
+/// `symbol_compose`.
+priv fn symbol_compose(move parts: Vec<Val>) -> Val {
+    let parts = move parts
+    if parts.len() == 1 && is_string_part(parts[0]) {
+        let children = into_children(parts.try_pop() ?? Val.Nil)
+        if children.len() > 0 && children[0] is .Str(value) { return sym_node(value) }
+        return n("sym", move children)
+    }
+    n("dsym", move parts)
+}
+
+/// `static_string`.
+priv fn static_string(parts: [Val]) -> bool {
+    for i in 0..parts.len() {
+        let fixed = match parts[i] {
+            .Node(node) if node.ty == "str" => true
+            .Node(node) if node.ty == "begin" => static_string(node.children)
+            _ => false
+        }
+        if !fixed { return false }
+    }
+    true
+}
+
+/// `\\` as `\`.
+priv fn unescape_backslashes(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        out.push(text[i])
+        i += if text[i] == '\\' && i + 1 < text.len() && text[i + 1] == '\\' { 2 } else { 1 }
+    }
+    move out
+}
+
+/// `String#lines`.
+priv fn ruby_lines(text: [u8]) -> Vec<[u8]> {
+    let lines: Vec<[u8]> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == '\n' {
+            lines.push(text[start..=i])
+            start = i + 1
+        }
+    }
+    if start < text.len() { lines.push(text[start..]) }
+    move lines
+}
+
+/// The `\n` escapes the translation counts in a line: `line.scan(/(\\*)n/)`
+/// with an odd run of backslashes, less one when the line ends with one
+/// (`/(?:\A|[^\\])(?:\\\\)*\\n\z/`).
+priv fn translation_newline_escapes(line: [u8]) -> u64 {
+    let count: u64 = 0
+    let run: u64 = 0
+    let ends_with_one = false
+    for b in line {
+        ends_with_one = b == 'n' && run % 2 == 1
+        if ends_with_one { count += 1 }
+        run = if b == '\\' { run + 1 } else { 0 }
+    }
+    if ends_with_one { count - 1 } else { count }
+}
+
+priv fn hex_value(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u32() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u32() + 10) }
+    .None
+}
+
+/// The value (saturating) and length of at most `most` hex digits at `at`.
+priv fn hex_digits(line: [u8], at: u64, most: u64) -> (u32, u64) {
+    let value: u32 = 0
+    let count: u64 = 0
+    while count < most && at + count < line.len() && hex_value(line[at + count]) is .Some(digit) {
+        value = value.saturating_mul(16).saturating_add(digit)
+        count += 1
+    }
+    (value, count)
+}
+
+/// The newlines the escapes of a double-quoted line make (`\n`, `\x0a`, `\012`,
+/// `\u000a`, `\u{a}`, `\cj`, `\C-j`).
+priv fn escaped_newlines(line: [u8]) -> u64 {
+    let i: u64 = 0
+    let newlines: u64 = 0
+    while i < line.len() {
+        if line[i] != '\\' || i + 1 >= line.len() {
+            i += 1
+            continue
+        }
+        let letter = line[i + 1]
+        i += 2
+        let newline = if letter == 'n' {
+            true
+        } else if letter == 'x' {
+            let (value, count) = hex_digits(line, i, 2)
+            i += count
+            count > 0 && value == 10
+        } else if letter >= '0' && letter <= '7' {
+            let value = (letter - '0').to_u32()
+            let count: u64 = 1
+            while count < 3 && i < line.len() && line[i] >= '0' && line[i] <= '7' {
+                value = value * 8 + (line[i] - '0').to_u32()
+                i += 1
+                count += 1
+            }
+            value & 0xff == 10
+        } else if letter == 'u' && i < line.len() && line[i] == '{' {
+            i += 1
+            while i < line.len() && line[i] != '}' {
+                while i < line.len() && line[i] == ' ' { i += 1 }
+                let (value, count) = hex_digits(line, i, u64.MAX)
+                i += count
+                if count > 0 && value == 10 { newlines += 1 }
+                if count == 0 && i < line.len() && line[i] != '}' { i += 1 }
+            }
+            i += 1
+            false
+        } else if letter == 'u' {
+            let (value, count) = hex_digits(line, i, 4)
+            i += count
+            count == 4 && value == 10
+        } else if letter == 'c' && i < line.len() {
+            i += 1
+            line[i - 1] & 0x9f == 10
+        } else if letter == 'C' && i + 1 < line.len() && line[i] == '-' {
+            i += 2
+            line[i - 1] & 0x9f == 10
+        } else {
+            false
+        }
+        if newline { newlines += 1 }
+    }
+    newlines
+}
+
+/// Whether the line ends in a continuation backslash.
+priv fn continued(line: [u8]) -> bool {
+    if line.len() == 0 || line[line.len() - 1] != '\n' { return false }
+    let end = line.len() - 1
+    if end > 0 && line[end - 1] == '\r' { end -= 1 }
+    let backslashes: u64 = 0
+    while backslashes < end && line[end - 1 - backslashes] == '\\' { backslashes += 1 }
+    backslashes % 2 == 1
+}
+
+priv fn has_newline(text: [u8]) -> bool { std.slice.any(text, { b => b == '\n' }) }
+
+priv fn starts_with_any(text: [u8], prefixes: [[u8]]) -> bool { std.slice.any(prefixes, { prefix => text.starts_with(prefix) }) }
+
+/// The length of `text` up to and including its `count`th newline, or all of it.
+priv fn through_newlines(text: [u8], count: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == '\n' {
+            seen += 1
+            if seen == count { return i + 1 }
+        }
+    }
+    text.len()
+}
+
+priv fn text_of(location: Option<prism.Location>) -> Option<[u8]> {
+    match location {
+        .Some(location) => .Some(location.as_slice())
+        .None => .None
+    }
+}
+
+/// An operator-write's operator without its `=`.
+priv fn binary_operator(operator: [u8]) -> [u8] {
+    if operator.ends_with(b"=") { operator[..operator.len() - 1] } else { operator }
+}
+
+priv fn op_asgn(move lhs: Val, operator: [u8], move value: Val) -> Val {
+    if operator == b"&&" { return n("and_asgn", [lhs, value]) }
+    if operator == b"||" { return n("or_asgn", [lhs, value]) }
+    n("op_asgn", [lhs, sym(operator), value])
+}
+
+@derive(Copy)
+struct Lower {
+    o: Options
+    fwd: u8
+    /// Inside an `in` pattern.
+    pattern: bool
+    /// Inside the parentheses of a destructuring parameter.
+    destructure: bool
+    /// See [`lower_utf8_tagged`].
+    utf8_tags: bool
+}
+
+/// A part of a heredoc: a string (unescaped, content) or another node.
+enum HPart {
+    Str(Vec<u8>, [u8])
+    Node(prism.Node)
+}
+
+priv fn Lower.whitequark(cx: Lower) -> bool { cx.o.engine is .Whitequark(_) }
+
+priv fn Lower.it_blocks(cx: Lower) -> bool { cx.o.engine is .Translation { it_blocks: true } }
+
+priv fn Lower.with_fwd(cx: Lower, fwd: u8) -> Lower { Lower { fwd, ..cx } }
+
+priv fn Lower.in_pattern(cx: Lower, pattern: bool) -> Lower { Lower { pattern, ..cx } }
+
+priv fn Lower.node(cx: Lower, node: prism.Node) -> Val {
+    let value = cx.untagged(node) ?? unsupported(node)
+    if cx.utf8_tags && forced_utf8(node) { tag_utf8(move value) } else { value }
+}
+
+/// A node kind upstream never builds on its own: equal only to itself.
+priv fn unsupported(node: prism.Node) -> Val {
+    let range = node.location()
+    n("<unsupported>", [Val.Int(Int.from_u64(false, range.start())), Val.Int(Int.from_u64(false, range.end()))])
+}
+
+priv fn Lower.opt(cx: Lower, node: Option<prism.Node>) -> Val {
+    let .Some(node) = node else { return .Nil }
+    cx.node(node)
+}
+
+priv fn Lower.all(cx: Lower, list: prism.NodeList) -> Vec<Val> { [cx.node(list.at(i)) for i in 0..list.len()] }
+
+priv fn Lower.statements(cx: Lower, statements: Option<prism.StatementsNode>) -> Val {
+    let .Some(statements) = statements else { return .Nil }
+    compstmt(cx.all(statements.body()))
+}
+
+priv fn Lower.otherwise(cx: Lower, clause: Option<prism.ElseNode>) -> Val {
+    let .Some(clause) = clause else { return .Nil }
+    cx.statements(clause.statements())
+}
+
+priv fn Lower.arguments(cx: Lower, arguments: Option<prism.ArgumentsNode>) -> Vec<Val> {
+    let .Some(arguments) = arguments else { return [] }
+    cx.all(arguments.arguments())
+}
+
+/// `string_nodes_from_line_continuations`, values only.
+priv fn Lower.line_continuations(cx: Lower, unescaped: [u8], escaped: [u8], opening: Option<[u8]>) -> Vec<Val> {
+    let values = ruby_lines(unescaped)
+    let lines = ruby_lines(escaped)
+    let delimiter: [u8] = opening ?? b""
+    let percent_array = starts_with_any(delimiter, [b"%w", b"%W", b"%i", b"%I"])
+    let regexp = delimiter == b"/" || delimiter.starts_with(b"%r")
+    let out: Vec<Val> = []
+    let current: Vec<u8> = []
+    if delimiter.ends_with(b"'") || starts_with_any(delimiter, [b"%q", b"%s", b"%w", b"%i"]) {
+        for i in 0..lines.len() {
+            if i < values.len() { current.push_bytes(values[i]) }
+            if percent_array && lines[i].ends_with(b"\\\n") && i != lines.len() - 1 { continue }
+            out.push(mk_str(current))
+            current.clear()
+        }
+        return move out
+    }
+    // Lines joined by continuations: index ranges into `lines`.
+    let chunks: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < lines.len() {
+        let end = start + 1
+        while end < lines.len() && continued(lines[end - 1]) { end += 1 }
+        chunks.push((start, end))
+        start = end
+    }
+    if !regexp && cx.whitequark() {
+        // The Parser gem: a part per source line (continuations join), cut
+        // from the value after as many newlines as the line makes.
+        let rest = unescaped
+        for k in 0..chunks.len() {
+            if rest.is_empty() { break }
+            let (from, to) = chunks[k]
+            let newlines: u64 = if percent_array { to - from - 1 } else { 0 }
+            for i in from..to { newlines += escaped_newlines(lines[i]) }
+            if lines[to - 1].ends_with(b"\n") { newlines += 1 }
+            let take = if k == chunks.len() - 1 || newlines == 0 { rest.len() } else { through_newlines(rest, newlines) }
+            out.push(mk_str(rest[..take]))
+            rest = rest[take..]
+        }
+        return move out
+    }
+    // Which of the value's lines end a part.
+    let breaks: Vec<bool> = []
+    for (from, to) in chunks {
+        let count: u64 = 0
+        if !regexp {
+            for i in from..to { count += translation_newline_escapes(lines[i]) }
+        }
+        let extra = if percent_array { to - from } else { 1 }
+        for _ in 1..count + extra { breaks.push(false) }
+        breaks.push(true)
+    }
+    for i in 0..values.len() {
+        current.push_bytes(values[i])
+        if i < breaks.len() && breaks[i] {
+            out.push(mk_str(current))
+            current.clear()
+        }
+    }
+    move out
+}
+
+/// `string_nodes_from_interpolation`.
+priv fn Lower.interpolation(cx: Lower, parts: prism.NodeList, opening: Option<[u8]>) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for i in 0..parts.len() {
+        let part = parts.at(i)
+        if part.as_string_node() is .Some(string) {
+            let content = string.content_loc().as_slice()
+            if string.opening_loc().is_none() && has_newline(content) {
+                let lines = cx.line_continuations(string.unescaped(), content, opening)
+                if cx.utf8_tags && forced_utf8(part) {
+                    for line in move lines { out.push(tag_utf8(move line)) }
+                } else {
+                    out.append_move(move lines)
+                }
+                continue
+            }
+        }
+        out.push(cx.node(part))
+    }
+    move out
+}
+
+/// The parts of a one-part literal (with `empty_none`, `content == ""` gives
+/// none).
+priv fn Lower.literal_parts(cx: Lower, unescaped: [u8], content: [u8], opening: Option<[u8]>, empty_none: bool) -> Vec<Val> {
+    if empty_none && content.is_empty() { return [] }
+    if has_newline(content) { return cx.line_continuations(unescaped, content, opening) }
+    [mk_str(unescaped)]
+}
+
+/// `visit_heredoc`.
+priv fn Lower.heredoc(cx: Lower, opening: [u8], first_line_prefix: Option<[u8]>, move parts: Vec<HPart>, xstr: bool) -> Val {
+    let children: Vec<Val> = []
+    let indented = false
+    if opening.starts_with(b"<<~") && first_line_prefix is .Some(prefix) && parts.len() > 0 && parts[0] is .Node(_) {
+        children.push(mk_str(prefix))
+        indented = true
+    }
+    // The Parser gem unescapes `\\` in a single-quoted heredoc.
+    let single_quoted = opening.ends_with(b"'") && cx.whitequark()
+    for part in parts {
+        let pieces: Vec<Val> = match part {
+            .Str(raw, content) => {
+                let unescaped: Vec<u8> = if single_quoted { unescape_backslashes(raw) } else { raw.clone() }
+                if has_newline(content) { cx.line_continuations(unescaped, content, .Some(opening)) } else { [mk_str(unescaped)] }
+            }
+            .Node(node) => [cx.node(node)]
+        }
+        for piece in move pieces {
+            if piece.str_value() is .Some(value) && (value.is_empty() || join_str(mut children, value)) { continue }
+            children.push(move piece)
+        }
+    }
+    if !indented { return if xstr { n("xstr", move children) } else { string_compose(true, move children) } }
+    // The prefix only decides the node's type.
+    let ty: str = "dstr"
+    if xstr { ty = "xstr" } else if children.len() == 1 && is_string_part(children[0]) { ty = "str" }
+    let rest: Vec<Val> = []
+    let prefix = true
+    for child in move children {
+        if !prefix { rest.push(move child) }
+        prefix = false
+    }
+    n(ty, move rest)
+}
+
+/// Appends `more` to the last child's value when that is a `str` whose line is
+/// not finished.
+priv fn join_str(mut children: Vec<Val>, more: [u8]) -> bool {
+    let count = children.len()
+    if count == 0 { return false }
+    let unfinished = if children[count - 1].str_value() is .Some(value) { value.len() == 0 || value[value.len() - 1] != '\n' } else { false }
+    if !unfinished { return false }
+    let kids = into_children(std.mem.replace(mut children[count - 1], Val.Nil))
+    let first = std.mem.replace(mut kids[0], Val.Nil)
+    if first is .Str(value) {
+        let joined = value.clone()
+        joined.push_bytes(more)
+        kids[0] = .Str(move joined)
+    }
+    children[count - 1] = n("str", move kids)
+    true
+}
+
+/// The text from the start of the line to `offset`.
+priv fn Lower.line_prefix(cx: Lower, offset: u64) -> [u8] {
+    cx.o.source[rn.cops.util.line_start(cx.o.source, offset)..offset]
+}
+
+priv fn Lower.string(cx: Lower, node: prism.StringNode) -> Val {
+    let opening = text_of(node.opening_loc())
+    let content = node.content_loc().as_slice()
+    let unescaped = node.unescaped()
+    let delimiter: [u8] = opening ?? b""
+    if delimiter.starts_with(b"<<") { return cx.heredoc(delimiter, .None, [HPart.Str(unescaped.to_vec(), content)], false) }
+    if delimiter == b"?" { return mk_str(unescaped) }
+    if delimiter.starts_with(b"%") && unescaped.is_empty() { return n0("dstr") }
+    string_compose(opening.is_some() || node.closing_loc().is_some(), cx.literal_parts(unescaped, content, opening, false))
+}
+
+priv fn Lower.symbol(cx: Lower, node: prism.SymbolNode) -> Val {
+    if node.closing_loc().is_none() { return sym_node(node.unescaped()) }
+    symbol_compose(cx.literal_parts(node.unescaped(), node.content_loc().as_slice(), text_of(node.opening_loc()), true))
+}
+
+priv fn regexp(closing: [u8], move parts: Vec<Val>) -> Val {
+    let flags: Vec<u8> = []
+    if closing.len() > 0 { flags.push_bytes(closing[1..]) }
+    flags.sort()
+    let options: Vec<Val> = []
+    for i in 0..flags.len() {
+        if i == 0 || flags[i] != flags[i - 1] { options.push(sym([flags[i]])) }
+    }
+    let children = move parts
+    children.push(n("regopt", move options))
+    n("regexp", move children)
+}
+
+priv fn Lower.match_last_line(cx: Lower, unescaped: [u8], content: [u8], opening: [u8], closing: [u8]) -> Val {
+    regexp(closing, cx.literal_parts(unescaped, content, .Some(opening), true))
+}
+
+priv fn Lower.interpolated_regexp(cx: Lower, parts: prism.NodeList, opening: [u8], closing: [u8]) -> Val {
+    regexp(closing, cx.interpolation(parts, .Some(opening)))
+}
+
+/// `visit_block`'s and `visit_lambda_node`'s block.
+priv fn Lower.block(cx: Lower, move call: Val, params: Option<prism.Node>, body: Option<prism.Node>) -> Val {
+    let body = cx.opt(body)
+    let .Some(params) = params else { return n("block", [call, n0("args"), body]) }
+    if params.as_numbered_parameters_node() is .Some(numbered) {
+        return n("numblock", [call, Val.Int(Int.from_u64(false, numbered.maximum().to_u64())), body])
+    }
+    if params.kind() == .ItParametersNode {
+        if cx.it_blocks() { return n("itblock", [call, sym(b"it"), body]) }
+        return n("block", [call, n0("args"), body])
+    }
+    let args: Vec<Val> = []
+    if params.as_block_parameters_node() is .Some(block) {
+        if block.parameters() is .Some(parameters) { args = cx.params(parameters) }
+        args.append_move(cx.all(block.locals()))
+    } else {
+        args.push(cx.node(params))
+    }
+    n("block", [call, n("args", move args), body])
+}
+
+priv fn Lower.with_block(cx: Lower, move call: Val, block: Option<prism.BlockNode>) -> Val {
+    let .Some(block) = block else { return move call }
+    cx.block(move call, block.parameters(), block.body())
+}
+
+/// A required parameter, or a destructuring one.
+priv fn Lower.required(cx: Lower, node: prism.Node) -> Val {
+    if node.kind() == .RequiredParameterNode { return cx.node(node) }
+    Lower { destructure: true, ..cx }.node(node)
+}
+
+/// `visit_parameters_node`.
+priv fn Lower.params(cx: Lower, node: prism.ParametersNode) -> Vec<Val> {
+    let required = node.requireds()
+    let out: Vec<Val> = [cx.required(required.at(i)) for i in 0..required.len()]
+    out.append_move(cx.all(node.optionals()))
+    if node.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { out.push(cx.node(rest)) }
+    let posts = node.posts()
+    for i in 0..posts.len() { out.push(cx.required(posts.at(i))) }
+    out.append_move(cx.all(node.keywords()))
+    if node.keyword_rest() is .Some(rest) { out.push(cx.node(rest)) }
+    if node.block() is .Some(block) { out.push(cx.node(block)) }
+    move out
+}
+
+/// Whether `receiver =~ arg` is `match_op`'s `match_with_lvasgn`.
+priv fn Lower.match_op(cx: Lower, receiver: prism.Node) -> bool {
+    if receiver.kind() == .RegularExpressionNode { return true }
+    let .Whitequark(version) = cx.o.engine else { return false }
+    if version >= 3.3 { return false }
+    let .Some(interpolated) = receiver.as_interpolated_regular_expression_node() else { return false }
+    static_string(cx.interpolation(interpolated.parts(), .Some(interpolated.opening_loc().as_slice())))
+}
+
+priv fn first_argument(call: prism.CallNode) -> Option<prism.Node> {
+    let .Some(arguments) = call.arguments() else { return .None }
+    arguments.arguments().first()
+}
+
+priv fn Lower.call(cx: Lower, call: prism.CallNode) -> Val {
+    let name = call.name().as_slice()
+    let args = cx.arguments(call.arguments())
+    if call.block() is .Some(pass) && pass.kind() == .BlockArgumentNode { args.push(cx.node(pass)) }
+    let block = rn.shapes.literal_block(call)
+    if call.call_operator_loc().is_none() {
+        if name == b"!" {
+            let receiver = if call.receiver() is .Some(operand) { check_condition(cx.node(operand)) } else { n0("begin") }
+            return cx.with_block(n("send", [receiver, sym(b"!")]), block)
+        }
+        if name == b"=~" && call.receiver() is .Some(receiver) && cx.match_op(receiver) {
+            return n("match_with_lvasgn", [cx.node(receiver), cx.opt(first_argument(call))])
+        }
+        if name == b"[]=" && block.is_none() && cx.index_assignment(call) is .Some(value) { return value.clone() }
+    }
+    if call.receiver() is .Some(receiver) && cx.signed_literal(call, receiver) {
+        let value = cx.node(receiver)
+        return if name == b"-@" { negate_leftmost(move value) } else { value }
+    }
+    let ty: str = if call.is_safe_navigation() { "csend" } else { "send" }
+    let receiver = cx.opt(call.receiver())
+    let message = text_of(call.message_loc())
+    if name.ends_with(b"=") && message is .Some(written) && !written.ends_with(b"=") && block.is_none() && call.arguments() is .Some(arguments) {
+        let selector = written.to_vec()
+        selector.push('=')
+        return n(ty, [receiver, Val.Sym(move selector), cx.opt(arguments.arguments().last())])
+    }
+    let selector: Val = sym(name)
+    if message is .Some(written) {
+        if (written == b"~@" || written == b"!@") && cx.whitequark() { selector = sym(written) }
+    } else {
+        selector = sym(b"call")
+    }
+    let children: Vec<Val> = [receiver, selector]
+    children.append_move(move args)
+    cx.with_block(n(ty, move children), block)
+}
+
+/// `a[i] = v` written with brackets: the block pass goes before the value.
+priv fn Lower.index_assignment(cx: Lower, call: prism.CallNode) -> Option<Val> {
+    let arguments = call.arguments()?
+    if call.is_safe_navigation() { return .None }
+    if call.message_loc() is .Some(message) && message.as_slice() == b"[]=" { return .None }
+    let list = arguments.arguments()
+    if list.len() == 0 { return .None }
+    let children: Vec<Val> = [cx.opt(call.receiver()), sym(b"[]=")]
+    for i in 0..list.len() - 1 { children.push(cx.node(list.at(i))) }
+    if call.block() is .Some(pass) { children.push(cx.node(pass)) }
+    children.push(cx.node(list.at(list.len() - 1)))
+    .Some(n("send", move children))
+}
+
+/// Whether the Parser gem reads `- 1.abs` (`-@`/`+@` on a chain starting at a
+/// numeric literal after blanks) as `(-1).abs`.
+priv fn Lower.signed_literal(cx: Lower, call: prism.CallNode, receiver: prism.Node) -> bool {
+    if !cx.whitequark() { return false }
+    let name = call.name().as_slice()
+    if (name != b"-@" && name != b"+@") || call.call_operator_loc().is_some() || call.arguments().is_some() || call.block().is_some() { return false }
+    let .Some(message) = call.message_loc() else { return false }
+    let after = message.end()
+    let current = receiver
+    while true {
+        match current.kind() {
+            .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => return std.slice.all(cx.o.source[after..current.location().start()], { b => b == ' ' || b == '\t' })
+            _ => {}
+        }
+        let .Some(link) = current.as_call_node() else { return false }
+        let .Some(next) = link.receiver() else { return false }
+        if link.name().as_slice() == b"**" && next.kind() != .CallNode { return false }
+        current = next
+    }
+    false
+}
+
+/// The `send` an operator-write on a call reads.
+priv fn Lower.read_call(cx: Lower, receiver: Option<prism.Node>, operator: Option<prism.Location>, has_message: bool, name: [u8]) -> Val {
+    let ty: str = "send"
+    if operator is .Some(dot) && dot.as_slice() == b"&." { ty = "csend" }
+    let selector = if has_message { sym(name) } else { sym(b"call") }
+    n(ty, [cx.opt(receiver), selector])
+}
+
+/// The `send` an operator-write on an index reads.
+priv fn Lower.read_index(cx: Lower, receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>) -> Val {
+    let children: Vec<Val> = [cx.opt(receiver), sym(b"[]")]
+    children.append_move(cx.arguments(arguments))
+    if block is .Some(pass) { children.push(cx.node(pass.as_node())) }
+    n("send", move children)
+}
+
+/// The scope and name children of a `const`/`casgn` under `parent::`.
+priv fn Lower.scoped(cx: Lower, parent: Option<prism.Node>, name: [u8]) -> Vec<Val> {
+    let scope: Val = .Nil
+    if parent is .Some(parent) { scope = cx.node(parent) } else { scope = n0("cbase") }
+    [scope, sym(name)]
+}
+
+priv fn Lower.casgn(cx: Lower, path: prism.ConstantPathNode) -> Vec<Val> { cx.scoped(path.parent(), constant_name(path)) }
+
+priv fn constant_name(path: prism.ConstantPathNode) -> [u8] {
+    match path.name() {
+        .Some(name) => name.as_slice()
+        .None => path.name_loc().as_slice()
+    }
+}
+
+/// `visit_begin_node`.
+priv fn Lower.begin(cx: Lower, node: prism.BeginNode) -> Val {
+    let rescues: Vec<Val> = []
+    let clause = node.rescue_clause()
+    while clause is .Some(current) {
+        let exceptions = current.exceptions()
+        let list = if exceptions.is_empty() { Val.Nil } else { n("array", cx.all(exceptions)) }
+        rescues.push(n("resbody", [list, cx.opt(current.reference()), cx.statements(current.statements())]))
+        clause = current.subsequent()
+    }
+    let otherwise: Option<Val> = .None
+    if node.else_clause() is .Some(clause) { otherwise = .Some(cx.statements(clause.statements())) }
+    let ensure: Option<Val> = .None
+    if node.ensure_clause() is .Some(clause) { ensure = .Some(cx.statements(clause.statements())) }
+    let body = begin_body(cx.statements(node.statements()), move rescues, move otherwise, move ensure)
+    if node.begin_keyword_loc().is_some() { kwbegin(move body) } else { body }
+}
+
+priv fn Lower.multi_elements(cx: Lower, lefts: prism.NodeList, rest: Option<prism.Node>, rights: prism.NodeList) -> Vec<Val> {
+    let out = cx.all(lefts)
+    if rest is .Some(rest) && rest.kind() != .ImplicitRestNode {
+        // The Parser gem forwards only a call's bare `*`.
+        if rest.as_splat_node() is .Some(splat) && splat.expression().is_none() && !cx.pattern && !cx.destructure && cx.whitequark() {
+            out.push(n0("splat"))
+        } else {
+            out.push(cx.node(rest))
+        }
+    }
+    out.append_move(cx.all(rights))
+    move out
+}
+
+/// `const_pattern` around a pattern with a constant.
+priv fn Lower.with_constant(cx: Lower, constant: Option<prism.Node>, move pattern: Val) -> Val {
+    let .Some(constant) = constant else { return move pattern }
+    n("const_pattern", [cx.node(constant), pattern])
+}
+
+/// `match_rest` with the source of the variable, if any.
+priv fn match_rest(name: Option<prism.Node>) -> Val {
+    let .Some(name) = name else { return n0("match_rest") }
+    n("match_rest", [named("match_var", name.location().as_slice())])
+}
+
+priv fn Lower.assoc(cx: Lower, node: prism.AssocNode) -> Val {
+    let key = node.key()
+    let value = node.value()
+    if value.as_implicit_node() is .Some(implicit) {
+        if cx.pattern { return named("match_var", cx.label_name(key)) }
+        let written = cx.implicit_value(implicit.value())
+        let label: Val = .Nil
+        if key.as_symbol_node() is .Some(symbol) { label = sym_node(symbol.unescaped()) }
+        return n("pair", [label, written])
+    }
+    if node.operator_loc().is_some() { return n("pair", [cx.node(key), cx.node(value)]) }
+    let label: Val = .Nil
+    if key.as_symbol_node() is .Some(symbol) {
+        label = cx.symbol(symbol)
+    } else if key.as_interpolated_symbol_node() is .Some(symbol) {
+        label = symbol_compose(cx.all(symbol.parts()))
+    } else {
+        label = cx.node(key)
+    }
+    n("pair", [label, cx.node(value)])
+}
+
+/// The value of a shorthand `key:` pair.
+priv fn Lower.implicit_value(cx: Lower, node: prism.Node) -> Val {
+    if node.as_call_node() is .Some(call) { return n("send", [Val.Nil, sym(call.name().as_slice())]) }
+    if node.as_constant_read_node() is .Some(constant) { return n("const", [Val.Nil, sym(constant.name().as_slice())]) }
+    if node.as_local_variable_read_node() is .Some(read) { return named("lvar", read.name().as_slice()) }
+    cx.node(node)
+}
+
+/// A hash pattern label's variable name.
+priv fn Lower.label_name(cx: Lower, key: prism.Node) -> Vec<u8> {
+    if key.as_symbol_node() is .Some(symbol) { return symbol.unescaped().to_vec() }
+    let .Some(symbol) = key.as_interpolated_symbol_node() else { return [] }
+    first_str(cx.all(symbol.parts())) ?? []
+}
+
+priv fn first_str(values: [Val]) -> Option<Vec<u8>> {
+    for i in 0..values.len() {
+        match values[i] {
+            .Node(node) if node.ty == "str" => {
+                if values[i].str_value() is .Some(value) { return .Some(value.to_vec()) }
+            }
+            .Node(node) if node.ty == "begin" => {
+                let found = first_str(node.children)
+                if found.is_some() { return found }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn Lower.while_loop(cx: Lower, ty: str, modifier: bool, predicate: prism.Node, body: Option<prism.StatementsNode>) -> Val {
+    let body = cx.statements(body)
+    let ty = ty
+    if modifier && body is .Node(node) && node.ty == "kwbegin" { ty = if ty == "while" { "while_post" } else { "until_post" } }
+    n(ty, [check_condition(cx.node(predicate)), body])
+}
+
+priv fn Lower.heredoc_parts(cx: Lower, opening: [u8], parts: prism.NodeList, xstr: bool) -> Val {
+    let forced = cx.utf8_tags && parts.any({ part => forced_utf8(part) })
+    let prefix: Option<[u8]> = .None
+    if parts.len() > 0 { prefix = .Some(cx.line_prefix(parts.at(0).location().start())) }
+    let pieces: Vec<HPart> = []
+    for i in 0..parts.len() {
+        let part = parts.at(i)
+        if part.as_string_node() is .Some(string) {
+            pieces.push(HPart.Str(string.unescaped().to_vec(), string.content_loc().as_slice()))
+        } else {
+            pieces.push(HPart.Node(part))
+        }
+    }
+    let value = cx.heredoc(opening, prefix, move pieces, xstr)
+    if forced { tag_utf8(move value) } else { value }
+}
+
+/// The Parser AST of each Prism node kind; `None` for one upstream never
+/// builds.
+priv fn Lower.untagged(cx: Lower, node: prism.Node) -> Option<Val> {
+    let value: Val = match node.kind() {
+        .AliasGlobalVariableNode => {
+            let alias = node.as_alias_global_variable_node()?
+            n("alias", [cx.node(alias.new_name()), cx.node(alias.old_name())])
+        }
+        .AliasMethodNode => {
+            let alias = node.as_alias_method_node()?
+            n("alias", [cx.node(alias.new_name()), cx.node(alias.old_name())])
+        }
+        .AlternationPatternNode => {
+            let either = node.as_alternation_pattern_node()?
+            n("match_alt", [cx.node(either.left()), cx.node(either.right())])
+        }
+        .AndNode => {
+            let both = node.as_and_node()?
+            n("and", [cx.node(both.left()), cx.node(both.right())])
+        }
+        .OrNode => {
+            let either = node.as_or_node()?
+            n("or", [cx.node(either.left()), cx.node(either.right())])
+        }
+        .ArrayNode => cx.array(node.as_array_node()?)
+        .ArrayPatternNode => {
+            let pattern = node.as_array_pattern_node()?
+            let implicit = if pattern.rest() is .Some(rest) { rest.kind() == .ImplicitRestNode } else { false }
+            let elements = cx.multi_elements(pattern.requireds(), pattern.rest(), pattern.posts())
+            let ty: str = if implicit && !elements.is_empty() { "array_pattern_with_tail" } else { "array_pattern" }
+            cx.with_constant(pattern.constant(), n(ty, move elements))
+        }
+        .FindPatternNode => {
+            let pattern = node.as_find_pattern_node()?
+            let elements: Vec<Val> = [cx.node(pattern.left().as_node())]
+            elements.append_move(cx.all(pattern.requireds()))
+            elements.push(cx.node(pattern.right().as_node()))
+            cx.with_constant(pattern.constant(), n("find_pattern", move elements))
+        }
+        .HashPatternNode => {
+            let pattern = node.as_hash_pattern_node()?
+            let elements = cx.all(pattern.elements())
+            if pattern.rest() is .Some(rest) { elements.push(cx.node(rest)) }
+            cx.with_constant(pattern.constant(), n("hash_pattern", move elements))
+        }
+        .AssocNode => cx.assoc(node.as_assoc_node()?)
+        .AssocSplatNode => {
+            let splat = node.as_assoc_splat_node()?
+            if cx.pattern {
+                match_rest(splat.value())
+            } else if splat.value().is_none() && cx.fwd & FWD_KWREST != 0 {
+                n0("forwarded_kwrestarg")
+            } else {
+                n("kwsplat", [cx.opt(splat.value())])
+            }
+        }
+        .SplatNode => cx.splat(node.as_splat_node()?)
+        .BackReferenceReadNode => named("back_ref", node.as_back_reference_read_node()?.name().as_slice())
+        .NumberedReferenceReadNode => n("nth_ref", [Val.Int(Int.from_u64(false, node.as_numbered_reference_read_node()?.number().to_u64()))])
+        .BeginNode => cx.begin(node.as_begin_node()?)
+        .BlockArgumentNode => n("block_pass", [cx.opt(node.as_block_argument_node()?.expression())])
+        .BlockLocalVariableNode => named("shadowarg", node.as_block_local_variable_node()?.name().as_slice())
+        .BlockParameterNode => {
+            let block = node.as_block_parameter_node()?
+            let name: Val = .Nil
+            if block.name() is .Some(written) { name = sym(written.as_slice()) }
+            n("blockarg", [name])
+        }
+        .NoBlockParameterNode => n0("blocknilarg")
+        .BreakNode => n("break", cx.arguments(node.as_break_node()?.arguments()))
+        .NextNode => n("next", cx.arguments(node.as_next_node()?.arguments()))
+        .ReturnNode => n("return", cx.arguments(node.as_return_node()?.arguments()))
+        .YieldNode => n("yield", cx.arguments(node.as_yield_node()?.arguments()))
+        .RedoNode => n0("redo")
+        .RetryNode => n0("retry")
+        .CallNode => cx.call(node.as_call_node()?)
+        .CallOperatorWriteNode => {
+            let write = node.as_call_operator_write_node()?
+            let lhs = cx.read_call(write.receiver(), write.call_operator_loc(), write.message_loc().is_some(), write.read_name().as_slice())
+            op_asgn(move lhs, binary_operator(write.binary_operator_loc().as_slice()), cx.node(write.value()))
+        }
+        .CallAndWriteNode => {
+            let write = node.as_call_and_write_node()?
+            let lhs = cx.read_call(write.receiver(), write.call_operator_loc(), write.message_loc().is_some(), write.read_name().as_slice())
+            op_asgn(move lhs, b"&&", cx.node(write.value()))
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            let lhs = cx.read_call(write.receiver(), write.call_operator_loc(), write.message_loc().is_some(), write.read_name().as_slice())
+            op_asgn(move lhs, b"||", cx.node(write.value()))
+        }
+        .CallTargetNode => {
+            let target = node.as_call_target_node()?
+            let ty: str = if target.call_operator_loc().as_slice() == b"&." { "csend" } else { "send" }
+            let selector = target.message_loc().as_slice().to_vec()
+            selector.push('=')
+            n(ty, [cx.node(target.receiver()), Val.Sym(move selector)])
+        }
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            let lhs = cx.read_index(write.receiver(), write.arguments(), write.block())
+            op_asgn(move lhs, binary_operator(write.binary_operator_loc().as_slice()), cx.node(write.value()))
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            let lhs = cx.read_index(write.receiver(), write.arguments(), write.block())
+            op_asgn(move lhs, b"&&", cx.node(write.value()))
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            let lhs = cx.read_index(write.receiver(), write.arguments(), write.block())
+            op_asgn(move lhs, b"||", cx.node(write.value()))
+        }
+        .IndexTargetNode => {
+            let target = node.as_index_target_node()?
+            let children: Vec<Val> = [cx.node(target.receiver()), sym(b"[]=")]
+            children.append_move(cx.arguments(target.arguments()))
+            n("send", move children)
+        }
+        .CapturePatternNode => {
+            let capture = node.as_capture_pattern_node()?
+            n("match_as", [cx.node(capture.value()), cx.node(capture.target().as_node())])
+        }
+        .CaseNode => {
+            let case_ = node.as_case_node()?
+            let children: Vec<Val> = [cx.opt(case_.predicate())]
+            children.append_move(cx.all(case_.conditions()))
+            children.push(cx.otherwise(case_.else_clause()))
+            n("case", move children)
+        }
+        .CaseMatchNode => {
+            let case_ = node.as_case_match_node()?
+            let children: Vec<Val> = [cx.opt(case_.predicate())]
+            children.append_move(cx.all(case_.conditions()))
+            let last = cx.otherwise(case_.else_clause())
+            children.push(if last is .Nil && case_.else_clause().is_some() { n0("empty_else") } else { last })
+            n("case_match", move children)
+        }
+        .WhenNode => {
+            let when_ = node.as_when_node()?
+            let children = cx.all(when_.conditions())
+            children.push(cx.statements(when_.statements()))
+            n("when", move children)
+        }
+        .InNode => cx.in_clause(node.as_in_node()?)
+        .ClassNode => {
+            let class_ = node.as_class_node()?
+            let body = cx.with_fwd(0).opt(class_.body())
+            n("class", [cx.node(class_.constant_path()), cx.opt(class_.superclass()), body])
+        }
+        .ModuleNode => {
+            let module_ = node.as_module_node()?
+            let body = cx.with_fwd(0).opt(module_.body())
+            n("module", [cx.node(module_.constant_path()), body])
+        }
+        .SingletonClassNode => {
+            let class_ = node.as_singleton_class_node()?
+            let body = cx.with_fwd(0).opt(class_.body())
+            n("sclass", [cx.node(class_.expression()), body])
+        }
+        .ClassVariableReadNode => named("cvar", node.as_class_variable_read_node()?.name().as_slice())
+        .ClassVariableTargetNode => named("cvasgn", node.as_class_variable_target_node()?.name().as_slice())
+        .ClassVariableWriteNode => {
+            let write = node.as_class_variable_write_node()?
+            n("cvasgn", [sym(write.name().as_slice()), cx.node(write.value())])
+        }
+        .ClassVariableOperatorWriteNode => {
+            let write = node.as_class_variable_operator_write_node()?
+            op_asgn(named("cvasgn", write.name().as_slice()), write.binary_operator().as_slice(), cx.node(write.value()))
+        }
+        .ClassVariableAndWriteNode => {
+            let write = node.as_class_variable_and_write_node()?
+            op_asgn(named("cvasgn", write.name().as_slice()), b"&&", cx.node(write.value()))
+        }
+        .ClassVariableOrWriteNode => {
+            let write = node.as_class_variable_or_write_node()?
+            op_asgn(named("cvasgn", write.name().as_slice()), b"||", cx.node(write.value()))
+        }
+        .InstanceVariableReadNode => named("ivar", node.as_instance_variable_read_node()?.name().as_slice())
+        .InstanceVariableTargetNode => named("ivasgn", node.as_instance_variable_target_node()?.name().as_slice())
+        .InstanceVariableWriteNode => {
+            let write = node.as_instance_variable_write_node()?
+            n("ivasgn", [sym(write.name().as_slice()), cx.node(write.value())])
+        }
+        .InstanceVariableOperatorWriteNode => {
+            let write = node.as_instance_variable_operator_write_node()?
+            op_asgn(named("ivasgn", write.name().as_slice()), write.binary_operator().as_slice(), cx.node(write.value()))
+        }
+        .InstanceVariableAndWriteNode => {
+            let write = node.as_instance_variable_and_write_node()?
+            op_asgn(named("ivasgn", write.name().as_slice()), b"&&", cx.node(write.value()))
+        }
+        .InstanceVariableOrWriteNode => {
+            let write = node.as_instance_variable_or_write_node()?
+            op_asgn(named("ivasgn", write.name().as_slice()), b"||", cx.node(write.value()))
+        }
+        .GlobalVariableReadNode => named("gvar", node.as_global_variable_read_node()?.name().as_slice())
+        .GlobalVariableTargetNode => named("gvasgn", node.as_global_variable_target_node()?.name().as_slice())
+        .GlobalVariableWriteNode => {
+            let write = node.as_global_variable_write_node()?
+            n("gvasgn", [sym(write.name().as_slice()), cx.node(write.value())])
+        }
+        .GlobalVariableOperatorWriteNode => {
+            let write = node.as_global_variable_operator_write_node()?
+            op_asgn(named("gvasgn", write.name().as_slice()), write.binary_operator().as_slice(), cx.node(write.value()))
+        }
+        .GlobalVariableAndWriteNode => {
+            let write = node.as_global_variable_and_write_node()?
+            op_asgn(named("gvasgn", write.name().as_slice()), b"&&", cx.node(write.value()))
+        }
+        .GlobalVariableOrWriteNode => {
+            let write = node.as_global_variable_or_write_node()?
+            op_asgn(named("gvasgn", write.name().as_slice()), b"||", cx.node(write.value()))
+        }
+        .LocalVariableReadNode => named("lvar", node.as_local_variable_read_node()?.name().as_slice())
+        .ItLocalVariableReadNode => {
+            if cx.it_blocks() { named("lvar", b"it") } else { n("send", [Val.Nil, sym(b"it")]) }
+        }
+        .LocalVariableTargetNode => {
+            let target = node.as_local_variable_target_node()?
+            let ty: str = if cx.pattern { "match_var" } else { "lvasgn" }
+            named(ty, target.name().as_slice())
+        }
+        .LocalVariableWriteNode => {
+            let write = node.as_local_variable_write_node()?
+            n("lvasgn", [sym(write.name().as_slice()), cx.node(write.value())])
+        }
+        .LocalVariableOperatorWriteNode => {
+            let write = node.as_local_variable_operator_write_node()?
+            op_asgn(named("lvasgn", write.name().as_slice()), write.binary_operator().as_slice(), cx.node(write.value()))
+        }
+        .LocalVariableAndWriteNode => {
+            let write = node.as_local_variable_and_write_node()?
+            op_asgn(named("lvasgn", write.name().as_slice()), b"&&", cx.node(write.value()))
+        }
+        .LocalVariableOrWriteNode => {
+            let write = node.as_local_variable_or_write_node()?
+            op_asgn(named("lvasgn", write.name().as_slice()), b"||", cx.node(write.value()))
+        }
+        .ConstantReadNode => n("const", [Val.Nil, sym(node.as_constant_read_node()?.name().as_slice())])
+        .ConstantTargetNode => const_target(node.as_constant_target_node()?.name().as_slice())
+        .ConstantWriteNode => {
+            let write = node.as_constant_write_node()?
+            n("casgn", [Val.Nil, sym(write.name().as_slice()), cx.node(write.value())])
+        }
+        .ConstantOperatorWriteNode => {
+            let write = node.as_constant_operator_write_node()?
+            op_asgn(const_target(write.name().as_slice()), write.binary_operator().as_slice(), cx.node(write.value()))
+        }
+        .ConstantAndWriteNode => {
+            let write = node.as_constant_and_write_node()?
+            op_asgn(const_target(write.name().as_slice()), b"&&", cx.node(write.value()))
+        }
+        .ConstantOrWriteNode => {
+            let write = node.as_constant_or_write_node()?
+            op_asgn(const_target(write.name().as_slice()), b"||", cx.node(write.value()))
+        }
+        .ConstantPathNode => {
+            let path = node.as_constant_path_node()?
+            n("const", cx.scoped(path.parent(), constant_name(path)))
+        }
+        .ConstantPathTargetNode => {
+            let target = node.as_constant_path_target_node()?
+            let name: [u8] = text_of(.Some(target.name_loc())) ?? b""
+            if target.name() is .Some(_) { name = target_name(target) }
+            n("casgn", cx.scoped(target.parent(), name))
+        }
+        .ConstantPathWriteNode => {
+            let write = node.as_constant_path_write_node()?
+            let children = cx.casgn(write.target())
+            children.push(cx.node(write.value()))
+            n("casgn", move children)
+        }
+        .ConstantPathOperatorWriteNode => {
+            let write = node.as_constant_path_operator_write_node()?
+            op_asgn(n("casgn", cx.casgn(write.target())), write.binary_operator().as_slice(), cx.node(write.value()))
+        }
+        .ConstantPathAndWriteNode => {
+            let write = node.as_constant_path_and_write_node()?
+            op_asgn(n("casgn", cx.casgn(write.target())), b"&&", cx.node(write.value()))
+        }
+        .ConstantPathOrWriteNode => {
+            let write = node.as_constant_path_or_write_node()?
+            op_asgn(n("casgn", cx.casgn(write.target())), b"||", cx.node(write.value()))
+        }
+        .DefNode => cx.def(node.as_def_node()?)
+        .DefinedNode => {
+            let defined = node.as_defined_node()?
+            let value = cx.node(defined.value())
+            let newline = if defined.lparen_loc() is .Some(paren_) { has_newline(cx.o.source[defined.keyword_loc().start()..paren_.end()]) } else { false }
+            n("defined?", [if newline { paren(move value) } else { value }])
+        }
+        .ElseNode => cx.statements(node.as_else_node()?.statements())
+        .EmbeddedStatementsNode => paren(cx.statements(node.as_embedded_statements_node()?.statements()))
+        .EmbeddedVariableNode => cx.node(node.as_embedded_variable_node()?.variable())
+        .ErrorRecoveryNode => n0("missing")
+        .FalseNode => n0("false")
+        .TrueNode => n0("true")
+        .NilNode => n0("nil")
+        .SelfNode => n0("self")
+        .FloatNode => n("float", [Val.Float(node.as_float_node()?.value())])
+        .IntegerNode => n("int", [Val.Int(Int.prism(node.as_integer_node()?.value()))])
+        .RationalNode => {
+            let literal = node.as_rational_node()?
+            n("rational", [rational(Int.prism(literal.numerator()), Int.prism(literal.denominator()))])
+        }
+        .ImaginaryNode => {
+            let parts = into_children(cx.node(node.as_imaginary_node()?.numeric()))
+            if parts.is_empty() { return .None }
+            let imaginary = match std.mem.replace(mut parts[0], Val.Nil) {
+                .Int(i) => Num.Int(move i)
+                .Float(f) => Num.Float(f)
+                .Rational(a, b) => Num.Rational(move a, move b)
+                _ => return .None
+            }
+            n("complex", [Val.Complex(move imaginary)])
+        }
+        .FlipFlopNode => {
+            let range = node.as_flip_flop_node()?
+            let ty: str = if range.is_exclude_end() { "erange" } else { "irange" }
+            n(ty, [cx.opt(range.left()), cx.opt(range.right())])
+        }
+        .RangeNode => {
+            let range = node.as_range_node()?
+            let ty: str = if range.is_exclude_end() { "erange" } else { "irange" }
+            n(ty, [cx.opt(range.left()), cx.opt(range.right())])
+        }
+        .ForNode => {
+            let loop_ = node.as_for_node()?
+            n("for", [cx.node(loop_.index()), cx.node(loop_.collection()), cx.statements(loop_.statements())])
+        }
+        .ForwardingArgumentsNode => n0("forwarded_args")
+        .ForwardingParameterNode => n0("forward_arg")
+        .ForwardingSuperNode => cx.with_block(n0("zsuper"), node.as_forwarding_super_node()?.block())
+        .SuperNode => {
+            let call = node.as_super_node()?
+            let args = cx.arguments(call.arguments())
+            let block: Option<prism.BlockNode> = .None
+            if call.block() is .Some(argument) {
+                if argument.kind() == .BlockArgumentNode { args.push(cx.node(argument)) } else { block = argument.as_block_node() }
+            }
+            cx.with_block(n("super", move args), block)
+        }
+        .HashNode => n("hash", cx.all(node.as_hash_node()?.elements()))
+        .KeywordHashNode => n("hash", cx.all(node.as_keyword_hash_node()?.elements()))
+        .IfNode => {
+            let conditional = node.as_if_node()?
+            n("if", [check_condition(cx.node(conditional.predicate())), cx.statements(conditional.statements()), cx.opt(conditional.subsequent())])
+        }
+        .UnlessNode => {
+            let conditional = node.as_unless_node()?
+            let otherwise = cx.otherwise(conditional.else_clause())
+            n("if", [check_condition(cx.node(conditional.predicate())), otherwise, cx.statements(conditional.statements())])
+        }
+        .WhileNode => {
+            let loop_ = node.as_while_node()?
+            let modifier = loop_.location().start() != loop_.while_keyword_loc().start()
+            cx.while_loop("while", modifier, loop_.predicate(), loop_.statements())
+        }
+        .UntilNode => {
+            let loop_ = node.as_until_node()?
+            let modifier = loop_.location().start() != loop_.until_keyword_loc().start()
+            cx.while_loop("until", modifier, loop_.predicate(), loop_.statements())
+        }
+        .InterpolatedMatchLastLineNode => {
+            let literal = node.as_interpolated_match_last_line_node()?
+            cx.interpolated_regexp(literal.parts(), literal.opening_loc().as_slice(), literal.closing_loc().as_slice())
+        }
+        .InterpolatedRegularExpressionNode => {
+            let literal = node.as_interpolated_regular_expression_node()?
+            cx.interpolated_regexp(literal.parts(), literal.opening_loc().as_slice(), literal.closing_loc().as_slice())
+        }
+        .MatchLastLineNode => {
+            let literal = node.as_match_last_line_node()?
+            cx.match_last_line(literal.unescaped(), literal.content_loc().as_slice(), literal.opening_loc().as_slice(), literal.closing_loc().as_slice())
+        }
+        .RegularExpressionNode => {
+            let literal = node.as_regular_expression_node()?
+            cx.match_last_line(literal.unescaped(), literal.content_loc().as_slice(), literal.opening_loc().as_slice(), literal.closing_loc().as_slice())
+        }
+        .InterpolatedStringNode => {
+            let literal = node.as_interpolated_string_node()?
+            let opening = text_of(literal.opening_loc())
+            let delimiter: [u8] = opening ?? b""
+            if delimiter.starts_with(b"<<") {
+                cx.heredoc_parts(delimiter, literal.parts(), false)
+            } else {
+                string_compose(opening.is_some() || literal.closing_loc().is_some(), cx.interpolation(literal.parts(), opening))
+            }
+        }
+        .InterpolatedSymbolNode => {
+            let literal = node.as_interpolated_symbol_node()?
+            symbol_compose(cx.interpolation(literal.parts(), text_of(literal.opening_loc())))
+        }
+        .InterpolatedXStringNode => {
+            let literal = node.as_interpolated_x_string_node()?
+            let opening = literal.opening_loc().as_slice()
+            if opening.starts_with(b"<<") { cx.heredoc_parts(opening, literal.parts(), true) } else { n("xstr", cx.interpolation(literal.parts(), .Some(opening))) }
+        }
+        .StringNode => cx.string(node.as_string_node()?)
+        .SymbolNode => cx.symbol(node.as_symbol_node()?)
+        .XStringNode => {
+            let literal = node.as_x_string_node()?
+            let opening = literal.opening_loc().as_slice()
+            let content = literal.content_loc().as_slice()
+            if opening.starts_with(b"<<") {
+                cx.heredoc(opening, .None, [HPart.Str(literal.unescaped().to_vec(), content)], true)
+            } else {
+                n("xstr", cx.literal_parts(literal.unescaped(), content, .Some(opening), true))
+            }
+        }
+        .KeywordRestParameterNode => {
+            let rest = node.as_keyword_rest_parameter_node()?
+            if rest.name() is .Some(name) { named("kwrestarg", name.as_slice()) } else { n0("kwrestarg") }
+        }
+        .RestParameterNode => {
+            let rest = node.as_rest_parameter_node()?
+            if rest.name() is .Some(name) { named("restarg", name.as_slice()) } else { n0("restarg") }
+        }
+        .NoKeywordsParameterNode => {
+            let ty: str = if cx.pattern { "match_nil_pattern" } else { "kwnilarg" }
+            n0(ty)
+        }
+        .OptionalKeywordParameterNode => {
+            let param = node.as_optional_keyword_parameter_node()?
+            n("kwoptarg", [sym(param.name().as_slice()), cx.node(param.value())])
+        }
+        .OptionalParameterNode => {
+            let param = node.as_optional_parameter_node()?
+            n("optarg", [sym(param.name().as_slice()), cx.node(param.value())])
+        }
+        .RequiredKeywordParameterNode => named("kwarg", node.as_required_keyword_parameter_node()?.name().as_slice())
+        .RequiredParameterNode => named("arg", node.as_required_parameter_node()?.name().as_slice())
+        .LambdaNode => {
+            let lambda = node.as_lambda_node()?
+            cx.block(n("send", [Val.Nil, sym(b"lambda")]), lambda.parameters(), lambda.body())
+        }
+        .MatchPredicateNode => {
+            let test_ = node.as_match_predicate_node()?
+            // `expr in pattern` was 2.7's rightward assignment.
+            let ty: str = "match_pattern_p"
+            if cx.o.engine is .Whitequark(version) && version < 3.0 { ty = "match_pattern" }
+            n(ty, [cx.node(test_.value()), cx.in_pattern(true).node(test_.pattern())])
+        }
+        .MatchRequiredNode => {
+            let test_ = node.as_match_required_node()?
+            n("match_pattern", [cx.node(test_.value()), cx.in_pattern(true).node(test_.pattern())])
+        }
+        .MatchWriteNode => {
+            let call = node.as_match_write_node()?.call()
+            n("match_with_lvasgn", [cx.opt(call.receiver()), cx.opt(first_argument(call))])
+        }
+        .MultiTargetNode => {
+            let target = cx.innermost_group(node.as_multi_target_node()?)
+            n("mlhs", cx.multi_elements(target.lefts(), target.rest(), target.rights()))
+        }
+        .MultiWriteNode => cx.multi_write(node.as_multi_write_node()?)
+        .ParenthesesNode => paren(cx.opt(node.as_parentheses_node()?.body()))
+        .PinnedExpressionNode => {
+            let pin = node.as_pinned_expression_node()?
+            n("pin", [paren(cx.in_pattern(false).node(pin.expression()))])
+        }
+        .PinnedVariableNode => n("pin", [cx.node(node.as_pinned_variable_node()?.variable())])
+        .PostExecutionNode => n("postexe", [cx.statements(node.as_post_execution_node()?.statements())])
+        .PreExecutionNode => n("preexe", [cx.statements(node.as_pre_execution_node()?.statements())])
+        .ProgramNode => cx.statements(.Some(node.as_program_node()?.statements()))
+        .StatementsNode => cx.statements(.Some(node.as_statements_node()?))
+        .RescueModifierNode => {
+            let modifier = node.as_rescue_modifier_node()?
+            let handler = n("resbody", [Val.Nil, Val.Nil, cx.node(modifier.rescue_expression())])
+            begin_body(cx.node(modifier.expression()), [handler], .None, .None)
+        }
+        .ShareableConstantNode => cx.node(node.as_shareable_constant_node()?.write())
+        .SourceEncodingNode => n("const", [n("const", [Val.Nil, sym(b"Encoding")]), sym(b"UTF_8")])
+        .SourceFileNode => mk_str(cx.o.path)
+        .SourceLineNode => n("int", [Val.Int(Int.from_u64(false, node.location().start_line()))])
+        .UndefNode => n("undef", cx.all(node.as_undef_node()?.names()))
+        // Includes `NumberedParametersNode` and `ItParametersNode`.
+        _ => return .None
+    }
+    .Some(move value)
+}
+
+priv fn target_name(target: prism.ConstantPathTargetNode) -> [u8] {
+    match target.name() {
+        .Some(name) => name.as_slice()
+        .None => target.name_loc().as_slice()
+    }
+}
+
+priv fn Lower.array(cx: Lower, node: prism.ArrayNode) -> Val {
+    let opening = text_of(node.opening_loc())
+    let delimiter: [u8] = opening ?? b""
+    let elements = node.elements()
+    if !starts_with_any(delimiter, [b"%w", b"%W", b"%i", b"%I"]) { return n("array", cx.all(elements)) }
+    let out: Vec<Val> = []
+    for i in 0..elements.len() {
+        let element = elements.at(i)
+        if element.as_string_node() is .Some(string) {
+            out.append_move(cx.literal_parts(string.unescaped(), string.content_loc().as_slice(), opening, false))
+        } else if element.as_interpolated_string_node() is .Some(string) {
+            out.push(string_compose(string.opening_loc().is_some() || string.closing_loc().is_some(), cx.interpolation(string.parts(), opening)))
+        } else {
+            out.push(cx.node(element))
+        }
+    }
+    n("array", move out)
+}
+
+priv fn Lower.splat(cx: Lower, node: prism.SplatNode) -> Val {
+    let expression = node.expression()
+    if expression.is_none() && cx.fwd & FWD_REST != 0 && !(cx.pattern && cx.whitequark()) { return n0("forwarded_restarg") }
+    if cx.destructure {
+        let .Some(written) = expression else { return n0("restarg") }
+        return named("restarg", written.location().as_slice())
+    }
+    if cx.pattern { return match_rest(expression) }
+    let .Some(splatted) = expression else { return n0("splat") }
+    n("splat", [cx.node(splatted)])
+}
+
+priv fn Lower.in_clause(cx: Lower, node: prism.InNode) -> Val {
+    let written = node.pattern()
+    let inner = cx.in_pattern(true)
+    let pattern: Val = .Nil
+    let guard: Val = .Nil
+    if written.as_if_node() is .Some(conditional) {
+        pattern = inner.statements(conditional.statements())
+        guard = n("if_guard", [cx.node(conditional.predicate())])
+    } else if written.as_unless_node() is .Some(conditional) {
+        pattern = inner.statements(conditional.statements())
+        guard = n("unless_guard", [cx.node(conditional.predicate())])
+    } else {
+        pattern = inner.node(written)
+    }
+    n("in_pattern", [pattern, guard, cx.statements(node.statements())])
+}
+
+priv fn Lower.def(cx: Lower, node: prism.DefNode) -> Val {
+    let parameters: Vec<Val> = []
+    if node.parameters() is .Some(list) { parameters = cx.params(list) }
+    let args = n("args", move parameters)
+    let body = cx.with_fwd(def_forwarding(node.parameters())).opt(node.body())
+    // As written: Prism names `def ~@` `~`.
+    let name = sym(node.name_loc().as_slice())
+    let .Some(receiver) = node.receiver() else { return n("def", [name, args, body]) }
+    let target = if receiver.as_parentheses_node() is .Some(parens) { cx.opt(parens.body()) } else { cx.node(receiver) }
+    n("defs", [target, name, args, body])
+}
+
+/// The group that Parser has for a group of targets. Its gem drops the parentheses
+/// around one that holds nothing but another: `((a, b)), c` is
+/// `(mlhs (mlhs a b) c)`.
+priv fn Lower.innermost_group(cx: Lower, move group: prism.MultiTargetNode) -> prism.MultiTargetNode {
+    let group = group
+    while cx.whitequark() && !cx.destructure && group.lefts().len() == 1 && group.rest().is_none() && group.rights().is_empty() {
+        let .Some(inner) = group.lefts().at(0).as_multi_target_node() else { break }
+        group = inner
+    }
+    group
+}
+
+priv fn Lower.multi_write(cx: Lower, node: prism.MultiWriteNode) -> Val {
+    let lefts = node.lefts()
+    let elements: Vec<Val> = []
+    if lefts.len() == 1 && node.rest().is_none() && node.rights().is_empty() && lefts.at(0).as_multi_target_node() is .Some(group) {
+        // `((a, b)) = c`: the group is the whole left side.
+        let group = cx.innermost_group(group)
+        elements = cx.multi_elements(group.lefts(), group.rest(), group.rights())
+    } else {
+        elements = cx.multi_elements(lefts, node.rest(), node.rights())
+    }
+    n("masgn", [n("mlhs", move elements), cx.node(node.value())])
+}

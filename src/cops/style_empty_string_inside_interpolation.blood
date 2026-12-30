@@ -1,0 +1,200 @@
+namespace rn.cops.style_empty_string_inside_interpolation
+
+pub const COP_NAME: str = "Style/EmptyStringInsideInterpolation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEmptyStringInsideInterpolation), notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g02, both styles), src + default repos, rubocop spec suite (35 offenses), EnforcedStyle ternary and trailing_conditional on the default repos, edge cases (elsif/unless outcomes, nil/empty heredoc and %q() outcomes, multi-statement bodies, command calls with &./super/yield/&blk/block, setter/operator branches, nested interpolation in dsym/regexp/xstr, numblock/itblock, CRLF, ISO-8859-1, Shift_JIS, Ruby 2.7/3.4); unknown EnforcedStyle goes to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let prefers_ternary = match options.str("EnforcedStyle") {
+        .Some("trailing_conditional") => false
+        .Some("ternary") => true
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    .Ok(.StyleEmptyStringInsideInterpolation(Box.new(Configured { prefers_ternary })))
+}
+
+@derive(Copy)
+pub struct Configured { prefers_ternary: bool }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.EmbeddedStatementsNode) {
+        let node = nodes.node(id)
+        let .Some(interpolation) = node.as_embedded_statements_node() else { continue }
+        let .Some(statements) = interpolation.statements() else { continue }
+        for child in statements.body().iter() {
+            let .Some(conditional) = Conditional.of(child) else { continue }
+            if cop.prefers_ternary {
+                if !conditional.is_modifier { continue }
+                offenses.push(trailing_conditional(node, conditional, file.source))
+                // Further offenses would be at the same place.
+                break
+            }
+            if !conditional.is_modifier && empty_branch(conditional, file.source) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+/// A Parser `if`: `if`, `unless` or a ternary.
+@derive(Copy)
+struct Conditional {
+    node: prism.Node
+    condition: prism.Node
+    is_unless: bool
+    /// `modifier_form?`
+    is_modifier: bool
+    body: Option<prism.StatementsNode>
+    /// An `else` or `elsif`.
+    alternative: Option<prism.Node>
+}
+
+priv fn Conditional.of(node: prism.Node) -> Option<Conditional> {
+    if node.as_if_node() is .Some(n) {
+        let is_modifier = n.if_keyword_loc().is_some() && n.end_keyword_loc().is_none()
+        return .Some(Conditional { node, condition: n.predicate(), is_unless: false, is_modifier, body: n.statements(), alternative: n.subsequent() })
+    }
+    let n = node.as_unless_node()?
+    let alternative: Option<prism.Node> = if n.else_clause() is .Some(clause) { .Some(clause.as_node()) } else { .None }
+    .Some(Conditional { node, condition: n.predicate(), is_unless: true, is_modifier: n.end_keyword_loc().is_none(), body: n.statements(), alternative })
+}
+
+/// A branch of a conditional.
+@derive(Copy)
+struct Branch {
+    begin: u64
+    end: u64
+    /// The only node in it; with several, the branch is a `begin`.
+    node: Option<prism.Node>
+}
+
+priv fn Branch.of(statements: Option<prism.StatementsNode>) -> Option<Branch> {
+    let body = statements?.body()
+    let (first, last) = (body.first()?.location(), body.last()?.location())
+    .Some(Branch { begin: first.start(), end: last.end(), node: if body.len() == 1 { body.first() } else { .None } })
+}
+
+/// `else_branch`. An `elsif` is one node.
+priv fn Conditional.else_branch(conditional: Conditional) -> Option<Branch> {
+    let node = conditional.alternative?
+    if node.as_else_node() is .Some(clause) { return Branch.of(clause.statements()) }
+    .Some(Branch { begin: node.location().start(), end: elsif_end(node.as_if_node()?), node: .Some(node) })
+}
+
+/// The end of Parser's `elsif`, which leaves out the `end`: its `else` body,
+/// else `else`, the `then` body, `then` (or a `;` in its place), or the
+/// condition.
+priv fn elsif_end(node: prism.IfNode) -> u64 {
+    if node.subsequent() is .Some(next) {
+        if next.as_if_node() is .Some(elsif) { return elsif_end(elsif) }
+        if next.as_else_node() is .Some(clause) {
+            return if Branch.of(clause.statements()) is .Some(body) { body.end } else { clause.else_keyword_loc().end() }
+        }
+    }
+    if Branch.of(node.statements()) is .Some(body) { return body.end }
+    let condition_end = node.predicate().location().end()
+    // Prism gives an `elsif` without `then` the `then` of the `if` before it.
+    if node.then_keyword_loc() is .Some(then) && then.start() >= condition_end { return then.end() }
+    semicolon_end(node.location().as_slice(), condition_end - node.location().start()) + node.location().start()
+}
+
+/// The end of the `;` after `at`, or `at` when there is none on the line.
+priv fn semicolon_end(text: [u8], at: u64) -> u64 {
+    if rn.cops.util.semicolon.after(text, at, false) is .Some(semicolon) { semicolon + 1 } else { at }
+}
+
+/// `empty_branch_outcome?`: `nil`, `''` or `""`. Parser makes other empty
+/// literals (`%()`, a heredoc) a `dstr`.
+priv fn is_empty(branch: Option<Branch>) -> bool {
+    let .Some(branch) = branch else { return false }
+    let .Some(node) = branch.node else { return false }
+    if node.kind() == .NilNode { return true }
+    node.as_string_node() is .Some(string) && string.unescaped().is_empty() && string.opening_loc() is .Some(opening) && (opening.as_slice() == b"'" || opening.as_slice() == b"\"")
+}
+
+// ---- trailing_conditional ----
+
+/// `#{condition ? 'foo' : ''}`
+priv fn empty_branch(conditional: Conditional, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (body, alternative) = (Branch.of(conditional.body), conditional.else_branch())
+    if is_empty(body) && outcome_offense(conditional, alternative, "unless", source) is .Some(offense) { return .Some(move offense) }
+    if is_empty(alternative) { outcome_offense(conditional, body, "if", source) } else { .None }
+}
+
+/// `ternary_style_autocorrect`, for the branch that is not empty.
+priv fn outcome_offense(conditional: Conditional, outcome: Option<Branch>, keyword: str, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let outcome = outcome?
+    if rn.cops.util.line0(source, outcome.end) > rn.cops.util.line0(source, outcome.begin) { return .None }
+    let range = conditional.node.location()
+    let offense = rn.offense.Offense.new(COP_NAME, "Do not return empty strings in string interpolation.", range.start(), range.end())
+    // `empty_string_conditional_in_condition?`
+    if interpolates(conditional.condition, { inner => !inner.is_modifier && (is_empty(Branch.of(inner.body)) || is_empty(inner.else_branch())) }) { return .Some(move offense) }
+    let condition = conditional.condition.location()
+    let suffix = " ${keyword} ${source.text(condition.start(), condition.end())}"
+    .Some(offense.corrected_by([
+        rn.offense.Edit.remove(range.start(), outcome.begin),
+        rn.offense.Edit.replace(outcome.end, range.end(), std.bytes.of_str(suffix)),
+    ]))
+}
+
+/// Whether an interpolation below `node` has a conditional that `wanted` picks
+/// directly in it.
+priv fn interpolates(node: prism.Node, wanted: Conditional -> bool) -> bool {
+    for at in node.index() + 1..node.end() {
+        let .Some(interpolation) = node.t.at(at).as_embedded_statements_node() else { continue }
+        let .Some(statements) = interpolation.statements() else { continue }
+        for child in statements.body().iter() {
+            if Conditional.of(child) is .Some(inner) && wanted(inner) { return true }
+        }
+    }
+    false
+}
+
+// ---- ternary ----
+
+/// `#{'foo' if condition}`
+priv fn trailing_conditional(interpolation: prism.Node, conditional: Conditional, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let range = interpolation.location()
+    let offense = rn.offense.Offense.new(COP_NAME, "Do not use trailing conditionals in string interpolation.", range.start(), range.end())
+    // `nested_trailing_conditional?`
+    if interpolates(conditional.node, { inner => inner.is_modifier }) { return move offense }
+    let condition = conditional.condition.location()
+    let outcome = if Branch.of(conditional.body) is .Some(branch) { ternary_branch(branch, source) } else { "" }
+    let outcomes = if conditional.is_unless { "'' : ${outcome}" } else { "${outcome} : ''" }
+    let text = "${source.text(condition.start(), condition.end())} ? ${outcomes}"
+    offense.corrected_by([rn.offense.Edit.replace(conditional.node.location().start(), conditional.node.location().end(), std.bytes.of_str(text))])
+}
+
+/// `ternary_branch_source`: a command call needs parentheses in a ternary.
+priv fn ternary_branch(branch: Branch, source: rn.source.SourceFile) -> str {
+    let .Some((begin, end)) = command_arguments(branch.node) else { return source.text(branch.begin, branch.end) }
+    let method = source.text(branch.begin, begin)
+    let length = method.rskip_bytes(method.len(), { byte => rn.cops.util.is_strippable(byte) })
+    "${method[..length]}(${source.text(begin, end)})"
+}
+
+/// The range of the arguments of a `command_call?`: a call (of no operator or
+/// setter), `super` or `yield` with arguments, but no parentheses or block.
+priv fn command_arguments(node: Option<prism.Node>) -> Option<(u64, u64)> {
+    let node = node?
+    if node.as_yield_node() is .Some(call) {
+        return if call.rparen_loc().is_none() { arguments_range(call.arguments(), .None) } else { .None }
+    }
+    if node.as_super_node() is .Some(call) {
+        return if call.rparen_loc().is_none() { arguments_range(call.arguments(), call.block()) } else { .None }
+    }
+    let call = node.as_call_node()?
+    let has_parens = call.closing_loc() is .Some(closing) && closing.as_slice() == b")"
+    if has_parens || call.is_attribute_write() || rn.cops.util.nil_methods.operator_method(call.name().as_slice()) { return .None }
+    arguments_range(call.arguments(), call.block())
+}
+
+priv fn arguments_range(arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Option<(u64, u64)> {
+    if block is .Some(node) && node.kind() != .BlockArgumentNode { return .None }
+    let list = rn.cops.util.parser_eq.parser_args(arguments, block)
+    if list.is_empty() { return .None }
+    .Some((list[0].location().start(), list[list.len() - 1].location().end()))
+}

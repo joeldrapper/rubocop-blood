@@ -1,0 +1,74 @@
+namespace rn.cops.util.alignment_corrector
+
+priv fn shift(raw: [u8], tree: prism.Tree, begin: u64, end: u64, delta: i64) -> Vec<rn.offense.Edit> {
+    let shifter = Shifter { raw, tree, blanks: .Spaces, strings: [], has_strings: false }
+    shifter.shift_node(begin, end, delta)
+}
+
+/// The corrector an offense gets for the edits.
+priv fn corrector(raw: [u8], move edits: Vec<rn.offense.Edit>) -> rn.corrector.Corrector {
+    let offense = corrected(rn.offense.Offense.new("Layout/IndentationWidth", "", 0, 0), raw, move edits)
+    offense.corrector ?? rn.corrector.Corrector.new(0)
+}
+
+test "insertions from two cops combine" {
+    provide { prism.C } {
+        let raw: [u8] = b"if a\nb\nend\n"
+        let tree = prism.parse(raw, .Latest)
+        let edits = shift(raw, tree, 5, 6, 2)
+        assert edits.len() == 1
+        let one = corrector(raw, move edits)
+        assert one.rewrite(raw) == b"if a\n  b\nend\n"
+        // Inserted before the empty range at the line start, where `insert_before`
+        // combines. Two replacements of an empty range would be one.
+        let nodes = one.nodes()
+        assert (nodes[0].begin, nodes[0].end) == (5, 5)
+        assert nodes[0].insert_before[..] == b"  "
+        let team = one.clone()
+        assert team.merge(corrector(raw, shift(raw, tree, 5, 6, 2))).is_ok()
+        assert team.rewrite(raw) == b"if a\n    b\nend\n"
+    }
+}
+
+test "removals and heredocs" {
+    provide { prism.C } {
+        let raw: [u8] = b"x(\n    a,\n    <<~T\n    body\n    T\n)\n"
+        let tree = prism.parse(raw, .Latest)
+        let edits = shift(raw, tree, std.bytes.find_byte(raw, 0, raw.len(), 'a'), raw.len() - 3, -2)
+        assert edits.len() == 2
+        assert corrector(raw, move edits).rewrite(raw) == b"x(\n  a,\n  <<~T\n    body\n    T\n)\n"
+    }
+}
+
+test "heredoc and string taboo ranges" {
+    provide { prism.C } {
+        let raw: [u8] = b"x = <<~A\n  b\nA\ny = \"c\nd\"\n"
+        let strings = strings_spanning_lines(raw, prism.parse(raw, .Latest))
+        assert strings.len() == 2
+        assert (strings[0].begin, strings[0].end) == (9, 14)
+        assert (strings[1].begin, strings[1].end) == (20, 23)
+        // A string on one line has no line start to protect.
+        let raw: [u8] = b"y = \"c\"\n"
+        assert strings_spanning_lines(raw, prism.parse(raw, .Latest)).is_empty()
+    }
+}
+
+test "align_end inserts after the whitespace" {
+    provide { std.sys.Host } {
+        let source = rn.source.SourceFile.from_bytes("t.rb", b"if a\n  b end\n")
+        let .Some(corrector) = align_end(source, 9, 0, .Spaces) else {
+            assert false
+            return
+        }
+        assert corrector.rewrite(source.raw) == b"if a\n  b \nend\n"
+        let nodes = corrector.nodes()
+        assert nodes[0].begin == 5
+        assert nodes[0].insert_after[..] == b"\n"
+        let source = rn.source.SourceFile.from_bytes("t.rb", b"if a\n  end\n")
+        let .Some(corrector) = align_end(source, 7, 0, .Spaces) else {
+            assert false
+            return
+        }
+        assert corrector.rewrite(source.raw) == b"if a\nend\n"
+    }
+}

@@ -1,0 +1,270 @@
+namespace rn.cops.layout_space_around_operators
+
+pub const COP_NAME: str = "Layout/SpaceAroundOperators"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutSpaceAroundOperators), status: rn.cops.Status.Verified, notes: "Shares `PrecedingFollowingAlignment` (`src/cops/mixins`) with `Layout/ExtraSpacing`. Native autocorrect. 0 diffs: spec corpus (offenses and -A), 10 corpus variants, -a/-A on rails, mastodon and discourse, every option (AllowForAlignment: false, EnforcedStyleForExponentOperator/EnforcedStyleForRationalLiterals: space, ExtraSpacing ForceEqualSignAlignment, HashAlignment table) and TargetRubyVersion 2.7/3.0/3.4, adversarial files (CRLF, multibyte, BOM, __END__, binary encoding, tabs, heredocs, comments, line continuations, directives) with -a/-A output byte for byte." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let forced = config.for_cop_owned("Layout/ExtraSpacing")
+    .Ok(.LayoutSpaceAroundOperators(Box.new(Configured {
+        allow_for_alignment: options.is_on("AllowForAlignment"),
+        spaced_exponent: options.str("EnforcedStyleForExponentOperator") == .Some("space"),
+        spaced_rational: options.str("EnforcedStyleForRationalLiterals") == .Some("space"),
+        force_equal_sign_alignment: forced.is_on("ForceEqualSignAlignment"),
+        hash_table_style: config.for_cop_owned("Layout/HashAlignment").strings("EnforcedHashRocketStyle").contains("table"),
+        checks_match_pattern: config.target_ruby_version() >= 3.0,
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    allow_for_alignment: bool
+    /// `EnforcedStyleForExponentOperator: space`.
+    spaced_exponent: bool
+    /// `EnforcedStyleForRationalLiterals: space`.
+    spaced_rational: bool
+    /// `ForceEqualSignAlignment` of `Layout/ExtraSpacing`.
+    force_equal_sign_alignment: bool
+    /// Whether the `EnforcedHashRocketStyle` of `Layout/HashAlignment` has
+    /// `table`.
+    hash_table_style: bool
+    checks_match_pattern: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let checker = Checker { cop, file, assignments: if cop.allow_for_alignment { .Some(rn.cops.mixins.preceding_following_alignment.Assignments.new(file)) } else { .None }, offenses: [] }
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any(rn.cops.util.assignment.KINDS) { if rn.cops.util.assignment.Assignment.of(nodes.node(id)) is .Some(assignment) { checker.on_assignment(assignment) } }
+    for id in nodes.ids_of_any([.HashNode, .KeywordHashNode]) { checker.on_hash(nodes.node(id)) }
+    for (id, call) in nodes.calls() { checker.on_send(call, nodes, id) }
+    for id in nodes.ids_of_any(OTHERS) { if operation(nodes.node(id)) is .Some(found) { checker.check(found) } }
+    for id in nodes.ids_of(.IfNode) { if nodes.node(id).as_if_node() is .Some(conditional) { checker.on_if(conditional) } }
+    if cop.checks_match_pattern {
+        for id in nodes.ids_of(.MatchRequiredNode) { if nodes.node(id).as_match_required_node() is .Some(pattern) { checker.check(Operation.new(pattern.operator_loc(), nodes.node(id))) } }
+    }
+    checker.offenses
+}
+
+/// An operator and its right operand, as `check_operator` gets them.
+@derive(Copy)
+priv struct Operation {
+    operator: prism.Location
+    operand: prism.Node
+    /// `grouped_alignment_type?`.
+    is_assignment: bool
+    /// The elements of the hash, for a hash rocket.
+    hash: Option<prism.NodeList>
+}
+
+priv fn Operation.new(move operator: prism.Location, move operand: prism.Node) -> Operation { Operation { operator, operand, is_assignment: false, hash: .None } }
+
+/// The kinds with one operator and nothing else to ask.
+priv const OTHERS: [prism.Kind; 8] = [.SingletonClassNode, .RescueNode, .ClassNode, .DefNode, .AndNode, .OrNode, .AlternationPatternNode, .CapturePatternNode]
+
+priv fn operation(move node: prism.Node) -> Option<Operation> {
+    match node.kind() {
+        .SingletonClassNode => .Some(Operation.new(node.as_singleton_class_node()?.operator_loc(), node))
+        .RescueNode => {
+            let clause = node.as_rescue_node()?
+            .Some(Operation.new(clause.operator_loc()?, clause.reference()?))
+        }
+        .ClassNode => {
+            let class = node.as_class_node()?
+            .Some(Operation.new(class.inheritance_operator_loc()?, class.superclass()?))
+        }
+        .DefNode => {
+            let def = node.as_def_node()?
+            .Some(Operation { is_assignment: true, ..Operation.new(def.equal_loc()?, def.body()?) })
+        }
+        .AndNode => {
+            let binary = node.as_and_node()?
+            .Some(Operation.new(binary.operator_loc(), binary.right()))
+        }
+        .OrNode => {
+            let binary = node.as_or_node()?
+            .Some(Operation.new(binary.operator_loc(), binary.right()))
+        }
+        .AlternationPatternNode => .Some(Operation.new(node.as_alternation_pattern_node()?.operator_loc(), node))
+        .CapturePatternNode => .Some(Operation.new(node.as_capture_pattern_node()?.operator_loc(), node))
+        _ => .None
+    }
+}
+
+priv struct Checker {
+    cop: Configured
+    file: view rn.cops.FileContext
+    /// With `AllowForAlignment`.
+    assignments: Option<rn.cops.mixins.preceding_following_alignment.Assignments>
+    offenses: Vec<rn.offense.Offense>
+}
+
+priv fn Checker.on_assignment(mut checker: Checker, assignment: rn.cops.util.assignment.Assignment) {
+    checker.check(Operation { is_assignment: !assignment.is_operation || checker.cop.force_equal_sign_alignment, ..Operation.new(assignment.operator, assignment.value) })
+}
+
+/// `on_pair`, for the pairs of one hash.
+priv fn Checker.on_hash(mut checker: Checker, node: prism.Node) {
+    let elements = if node.as_hash_node() is .Some(hash) { hash.elements() } else if node.as_keyword_hash_node() is .Some(hash) { hash.elements() } else { return }
+    if !elements.any({ element => rocket(element).is_some() }) { return }
+    if checker.cop.hash_table_style && !pairs_share_line(checker.file.source, elements) { return }
+    for i in 0..elements.len() {
+        let pair = elements.at(i)
+        if rocket(pair) is .Some(operator) { checker.check(Operation { hash: .Some(elements), ..Operation.new(operator, pair) }) }
+    }
+}
+
+/// The `=>` of a pair, if it has one.
+priv fn rocket(element: prism.Node) -> Option<prism.Location> { element.as_assoc_node()?.operator_loc() }
+
+/// `pairs_on_same_line?`.
+priv fn pairs_share_line(source: rn.source.SourceFile, elements: prism.NodeList) -> bool {
+    let previous: Option<(u64, u64)> = .None
+    for i in 0..elements.len() {
+        if elements.at(i).kind() != .AssocNode { continue }
+        let range = elements.at(i).location()
+        let first = rn.cops.util.line0(source, range.start())
+        let last = rn.cops.util.line0(source, range.end())
+        if previous is .Some((previous_first, previous_last)) && (previous_last == first || previous_first == last) { return true }
+        previous = .Some((first, last))
+    }
+    false
+}
+
+/// `on_send`. `on_csend` is not aliased to it.
+priv fn Checker.on_send(mut checker: Checker, call: prism.CallNode, nodes: rn.cops.nodes.NodeIndex, id: u32) {
+    if call.is_safe_navigation() { return }
+    if call.equal_loc() is .Some(operator) {
+        if first_argument(call) is .Some(argument) { checker.check(Operation { is_assignment: checker.cop.force_equal_sign_alignment, ..Operation.new(operator, argument) }) }
+        return
+    }
+    let name = call.name().as_slice()
+    // `regular_operator?`. `[]` and `!` are `IRREGULAR_METHODS`.
+    if !rn.cops.util.nil_methods.operator_method(name) || name[0] == '[' || name == b"!" || call.call_operator_loc().is_some() { return }
+    let .Some(argument) = first_argument(call) else { return }
+    let .Some(selector) = call.message_loc() else { return }
+    // `unary_operation?`.
+    if selector.start() == call.location().start() { return }
+    // `rational_literal?`.
+    if name == b"/" && argument.kind() == .RationalNode && call.receiver() is .Some(receiver) && receiver.kind() == .IntegerNode { return }
+    // `/(?<a>b)/ =~ c` is a `match_with_lvasgn`.
+    if name == b"=~" && nodes.parent_node(id) is .Some(parent) && parent.kind() == .MatchWriteNode { return }
+    checker.check(Operation.new(selector, argument))
+}
+
+priv fn first_argument(call: prism.CallNode) -> Option<prism.Node> { call.arguments()?.arguments().first() }
+
+/// `on_if`, for a ternary.
+priv fn Checker.on_if(mut checker: Checker, conditional: prism.IfNode) {
+    if conditional.if_keyword_loc().is_some() { return }
+    let .Some(question) = conditional.then_keyword_loc() else { return }
+    if branch(conditional.statements()) is .Some(node) { checker.check(Operation.new(question, node)) }
+    if conditional.subsequent() is .Some(subsequent) && subsequent.as_else_node() is .Some(alternative) && branch(alternative.statements()) is .Some(node) {
+        checker.check(Operation.new(alternative.else_keyword_loc(), node))
+    }
+}
+
+priv fn branch(statements: Option<prism.StatementsNode>) -> Option<prism.Node> { statements?.body().first() }
+
+/// `check_operator`.
+priv fn Checker.check(mut checker: Checker, operation: Operation) {
+    let raw = checker.file.source.raw
+    let begin = space_before(raw, operation.operator.start())
+    let end = rn.cops.mixins.multiline_literal_brace_layout.space_right(raw, operation.operator.end())
+    if raw[begin] == '\n' || raw[begin..].starts_with(b"\r\n") { return }
+    let .Some(message) = checker.message(operation, raw[begin..end], end) else { return }
+    if checker.ends_at_comment(operation.operator.start(), end) { return }
+    let (operator_begin, operator_end) = (operation.operator.start(), operation.operator.end())
+    let offense = rn.offense.Offense.new(COP_NAME, move message, operator_begin, operator_end)
+    checker.offenses.push(checker.cop.correct(move offense, operation, raw, begin, end))
+}
+
+/// The start of `range_with_surrounding_space(operator)`: spaces and tabs,
+/// then line breaks.
+priv fn space_before(raw: [u8], from: u64) -> u64 {
+    let at = rn.cops.mixins.surrounding_space.space_start(raw, from, false)
+    while at > 0 && raw[at - 1] == '\n' { at -= if at > 1 && raw[at - 2] == '\r' { 2u64 } else { 1u64 } }
+    at
+}
+
+/// Whether the space after the operator ends at the column of a comment on
+/// the operator's line.
+priv fn Checker.ends_at_comment(checker: Checker, operator: u64, end: u64) -> bool {
+    let index = checker.file.source.line_index()
+    let line = index.line_of(operator)
+    let start = index.line_start(line)
+    let comments = checker.file.parse.comment_list
+    let next = std.slice.partition_point(comments, { comment => comment.start.to_u64() < start })
+    if next == comments.len() { return false }
+    let (comment_line, column) = index.line_col(comments[next].start.to_u64())
+    let (_, end_column) = index.line_col(end)
+    comment_line == line + 1 && column == end_column
+}
+
+/// `offense_message`; `spaced` is the operator with its space, up to `end`.
+priv fn Checker.message(checker: Checker, operation: Operation, spaced: [u8], end: u64) -> Option<str> {
+    let operator = operation.operator.as_slice()
+    if checker.cop.wants_no_space(operation) {
+        return if spaced.len() == operator.len() { .None } else { .Some("Space around operator `${std.text.from_utf8_lossy(operator)}` detected.") }
+    }
+    if checker.misses_space(spaced, end) { return .Some("Surrounding space missing for operator `${std.text.from_utf8_lossy(operator)}`.") }
+    if checker.has_excess_before(operation, spaced) || checker.has_excess_after(operation, spaced) { return .Some("Operator `${std.text.from_utf8_lossy(operator)}` should be surrounded by a single space.") }
+    .None
+}
+
+/// `should_not_have_surrounding_space?`.
+priv fn Configured.wants_no_space(cop: Configured, operation: Operation) -> bool {
+    let operator = operation.operator.as_slice()
+    if operator == b"**" { return !cop.spaced_exponent }
+    operator == b"/" && operation.operand.kind() == .RationalNode && !cop.spaced_rational
+}
+
+/// `missing_surrounding_space?`. A line continuation will do after the
+/// operator.
+priv fn Checker.misses_space(checker: Checker, spaced: [u8], end: u64) -> bool {
+    if !rn.cops.util.is_space(spaced[0]) { return true }
+    if rn.cops.util.is_space(spaced[spaced.len() - 1]) { return false }
+    let after = checker.file.source.raw[end..]
+    !after.starts_with(b"\\\n") && !after.starts_with(b"\\\r\n")
+}
+
+/// `excess_leading_space?`.
+priv fn Checker.has_excess_before(checker: Checker, operation: Operation, spaced: [u8]) -> bool {
+    if !spaced.starts_with(b"  ") { return false }
+    let .Some(assignments) = checker.assignments else { return false }
+    let (begin, end) = (operation.operator.start(), operation.operator.end())
+    if !operation.is_assignment { return !rn.cops.mixins.preceding_following_alignment.Alignment.new(checker.file).aligned_with_operator(begin, end) && !checker.aligned_with_rocket(operation) }
+    assignments.aligned_with_neighbour(begin, end, true) != .Some(true) && assignments.aligned_with_neighbour(begin, end, false) == .Some(false)
+}
+
+/// `aligned_with_another_hash_rocket?`.
+priv fn Checker.aligned_with_rocket(checker: Checker, operation: Operation) -> bool {
+    let .Some(elements) = operation.hash else { return false }
+    let begin = operation.operator.start()
+    let column = rn.cops.util.column(checker.file.source, begin)
+    elements.any({ pair => rocket(pair) is .Some(other) && other.start() != begin && rn.cops.util.column(checker.file.source, other.start()) == column })
+}
+
+/// `excess_trailing_space?`.
+priv fn Checker.has_excess_after(checker: Checker, operation: Operation, spaced: [u8]) -> bool {
+    if !spaced.ends_with(b"  ") { return false }
+    let operand = operation.operand.location()
+    !checker.cop.allow_for_alignment || !rn.cops.mixins.preceding_following_alignment.Alignment.new(checker.file).aligned_with_something(operand.start(), operand.end())
+}
+
+/// `autocorrect`.
+priv fn Configured.correct(cop: Configured, move offense: rn.offense.Offense, operation: Operation, raw: [u8], begin: u64, end: u64) -> rn.offense.Offense {
+    let ends_line = raw[end - 1] == '\n'
+    let is_bare = cop.wants_no_space(operation)
+    // `Layout/ExtraSpacing` aligns the operator itself, and undoing that would
+    // loop.
+    if cop.force_equal_sign_alignment && !is_bare && !ends_line && raw[end - 1] != ' ' {
+        let corrector = rn.corrector.Corrector.new(raw.len())
+        if corrector.insert_after(begin, end, " ").is_ok() { return offense.corrected_with(move corrector) }
+    }
+    let text: Vec<u8> = if is_bare { [] } else { [' '] }
+    text.push_bytes(operation.operator.as_slice())
+    if !is_bare { text.push(if ends_line { '\n' } else { ' ' }) }
+    offense.corrected_by([rn.offense.Edit.replace(begin, end, move text)])
+}

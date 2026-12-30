@@ -1,0 +1,93 @@
+namespace rn.cops.lint_unused_method_argument
+
+pub const COP_NAME: str = "Lint/UnusedMethodArgument"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnusedMethodArgument), notes: "0 diffs: spec corpus, 5 repos (own/default config), every option (AllowUnusedKeywordArguments, IgnoreEmptyMethods, IgnoreNotImplementedMethods, NotImplementedExceptions), edge files (2.7/3.4, CRLF, Shift_JIS), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus; on the shared VariableForce (mixins/variable_force.blood), stopping with it on Lint/UselessAssignment's HookError" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let exceptions: Vec<str> = []
+    if options.get("NotImplementedExceptions") is .Some(value) {
+        for item in value.to_array() {
+            // Only a string can equal a `const_name`.
+            if item is .Str(name) { exceptions.push(name.clone()) }
+        }
+    }
+    .Ok(.LintUnusedMethodArgument(Box.new(Configured {
+        allow_unused_keyword_arguments: options.is_on("AllowUnusedKeywordArguments"),
+        ignore_empty_methods: options.is_on("IgnoreEmptyMethods"),
+        ignore_not_implemented_methods: options.is_on("IgnoreNotImplementedMethods"),
+        not_implemented_exceptions: move exceptions,
+    })))
+}
+
+
+pub struct Configured {
+    allow_unused_keyword_arguments: bool
+    ignore_empty_methods: bool
+    ignore_not_implemented_methods: bool
+    not_implemented_exceptions: Vec<str>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let force = file.variable_force()
+    let offenses: Vec<rn.offense.Offense> = []
+    for scope_id in force.left_for(COP_NAME, file) {
+        for id in force.scopes[scope_id].variables {
+            let variable = force.variables[id]
+            if variable.is_referenced() || variable.should_be_unused() || !force.is_method_argument(variable) { continue }
+            if cop.allow_unused_keyword_arguments && force.is_keyword_argument(variable) { continue }
+            let body = force.body_of(scope_id)
+            if cop.is_ignored_method(file.source, force.tree, body) || is_block_for_yield(force.tree, variable.declaration, body) { continue }
+            offenses.push(rn.cops.mixins.unused_argument.offense(COP_NAME, message(file.source, force, variable), file, force.tree, variable.declaration))
+        }
+    }
+    move offenses
+}
+
+/// `ignored_method?`.
+priv fn Configured.is_ignored_method(cop: Configured, source: rn.source.SourceFile, tree: rn.cops.mixins.variable_force.Tree, body: Option<u64>) -> bool {
+    match body {
+        .Some(body) => cop.ignore_not_implemented_methods && cop.is_not_implemented(source, tree, body)
+        .None => cop.ignore_empty_methods
+    }
+}
+
+/// `not_implemented?`: all it does is `fail`, or `raise` an allowed exception.
+priv fn Configured.is_not_implemented(cop: Configured, source: rn.source.SourceFile, tree: rn.cops.mixins.variable_force.Tree, body: u64) -> bool {
+    if tree.kind(body) != .Send || tree.child(body, 0).is_some() { return false }
+    if tree.name(body) == b"fail" { return true }
+    tree.name(body) == b"raise"
+        && tree.child(body, 2) is .Some(argument)
+        && tree.prism(argument) is .Some(node)
+        && const_name(source, node) is .Some(name)
+        && cop.not_implemented_exceptions.contains(name)
+}
+
+/// `const_name`, which leaves out a leading `::`.
+priv fn const_name(source: rn.source.SourceFile, node: prism.Node) -> Option<str> {
+    if node.as_constant_read_node() is .Some(constant) { return .Some(source.decode_bytes(constant.name().as_slice())) }
+    let path = node.as_constant_path_node()?
+    let short = source.decode_bytes(path.name()?.as_slice())
+    let .Some(outer) = path.parent() else { return .Some(short) }
+    .Some("${const_name(source, outer) ?? ""}::$short")
+}
+
+/// `block_argument_with_yield?`: `&block` documents what the method yields to.
+priv fn is_block_for_yield(tree: rn.cops.mixins.variable_force.Tree, declaration: u64, body: Option<u64>) -> bool {
+    tree.kind(declaration) == .Blockarg && body is .Some(body) && tree.any_node(body) { n => tree.kind(n) == .Yield }
+}
+
+priv fn message(source: rn.source.SourceFile, force: rn.cops.mixins.variable_force.VariableForce, variable: rn.cops.mixins.variable_force.Variable) -> str {
+    let name = source.decode_bytes(variable.name)
+    let message = "Unused method argument - `$name`."
+    if !force.is_keyword_argument(variable) {
+        message.push(" If it's necessary, use `_` or `_$name` as an argument name to indicate that it won't be used. If it's unnecessary, remove it.")
+    }
+    let method = force.scopes[variable.declared_in]
+    if !method.variables.any({ id => force.is_method_argument(force.variables[id]) && force.variables[id].is_referenced() }) {
+        message.push(" You can also write as `${source.decode_bytes(force.tree.name(method.node))}(*)` if you want the method to accept any arguments but don't care about them.")
+    }
+    move message
+}

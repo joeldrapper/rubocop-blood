@@ -1,0 +1,103 @@
+namespace rn.cops.layout_multiline_method_call_brace_layout
+
+pub const COP_NAME: str = "Layout/MultilineMethodCallBraceLayout"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutMultilineMethodCallBraceLayout), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (26 offenses), 5 repos default (210), new_line/same_line/HeredocMethodCallPosition on 3 repos (up to 47,196), edge cases (CRLF, BOM, tabs, heredocs incl. upstream's heredoc-chain errors, comments, &., blocks, numbered/it, block-pass, forwarding)" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MESSAGES: rn.cops.mixins.multiline_literal_brace_layout.Messages = rn.cops.mixins.multiline_literal_brace_layout.Messages {
+    same_line: "Closing method call brace must be on the same line as the last argument when opening brace is on the same line as the first argument.",
+    new_line: "Closing method call brace must be on the line after the last argument when opening brace is on a separate line from the first argument.",
+    always_new_line: "Closing method call brace must be on the line after the last argument.",
+    always_same_line: "Closing method call brace must be on the same line as the last argument.",
+}
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutMultilineMethodCallBraceLayout(Box.new(Configured {
+        style: rn.cops.mixins.multiline_literal_brace_layout.Style.from_config(options)?,
+        heredoc_call_position: config.cop_enabled_in_config("Lint/HeredocMethodCallPosition"),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: rn.cops.mixins.multiline_literal_brace_layout.Style
+    /// Whether `Lint/HeredocMethodCallPosition` is enabled.
+    heredoc_call_position: bool
+}
+
+/// `on_send` and `on_csend`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let layout = rn.cops.mixins.multiline_literal_brace_layout.BraceLayout { cop: COP_NAME, file, style: cop.style, messages: MESSAGES, heredoc_call_position: cop.heredoc_call_position }
+    let lines = file.source.line_index()
+    let nodes = file.nodes()
+    for id in nodes.ids_of(.CallNode) {
+        let .Some(call) = literal(nodes.node(id)) else { continue }
+        // `single_line_ignoring_receiver?`.
+        if lines.line_of(call.open.start()) == lines.line_of(call.close.start()) { continue }
+        let chain = heredoc_chain(call)
+        if chain is .Some(.Moves(dot, end)) { call.heredoc_chain = .Some((dot, end)) }
+        let .Some(offense) = layout.check(call, { => nested(call) }) else { continue }
+        // The corrector block runs, and the offense is lost when it raises, only
+        // on a line no directive disables.
+        if chain is .Some(.Raises { class, message }) && file.enabled_lines(COP_NAME, offense.begin, offense.end) && layout.moves_brace_up(call, { => nested(call) }) {
+            let (line, column) = lines.line_col(call.begin)
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: class.to_owned(), message: message.to_owned() })
+            continue
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// A call with parenthesised arguments.
+priv fn literal(node: prism.Node) -> Option<rn.cops.mixins.multiline_literal_brace_layout.Literal> {
+    let call = node.as_call_node()?
+    let open = call.opening_loc()?
+    if open.as_slice() != b"(" { return .None }
+    let arguments = call.arguments().map { move list => list.arguments() }
+    let block = call.block()
+    let pass = block.filter { node => node.kind() == .BlockArgumentNode }
+    let id = node.index()
+    let (begin, end) = rn.shapes.send_range(call)
+    .Some(rn.cops.mixins.multiline_literal_brace_layout.Literal {
+        begin,
+        end,
+        open,
+        close: call.closing_loc()?,
+        first: if arguments is .Some(list) { list.first()? } else { pass? },
+        last: if pass is .Some(last) { last } else { arguments?.last()? },
+        node: call.as_node(),
+        from: id + 1,
+        // A literal block is the send's parent in Parser, not its child.
+        until: if rn.shapes.literal_block(call) is .Some(block) { block.as_node().index() } else { rn.cops.nodes.NodeIndex.of_tree(node.t).end(id) },
+    })
+}
+
+priv fn nested(call: rn.cops.mixins.multiline_literal_brace_layout.Literal) -> Vec<rn.cops.mixins.multiline_literal_brace_layout.Literal> {
+    let found: Vec<rn.cops.mixins.multiline_literal_brace_layout.Literal> = []
+    for node in call.descendants(.CallNode) { if literal(node) is .Some(inner) { found.push(inner) } }
+    move found
+}
+
+/// What `correct_heredoc_argument_method_chain` does with the call's parent.
+@derive(Copy)
+enum HeredocChain {
+    /// Moves it from its dot to its end.
+    Moves(u64, u64)
+    Raises { class: view str, message: view str }
+}
+
+/// `use_heredoc_argument_method_chain?`. Upstream raises for a parent without a
+/// dot, and for one the call is an argument of, whose moved range holds the call.
+priv fn heredoc_chain(call: rn.cops.mixins.multiline_literal_brace_layout.Literal) -> Option<HeredocChain> {
+    if !rn.cops.util.heredoc.is_str_heredoc(call.first) { return .None }
+    let parent = rn.cops.mixins.multiline_literal_brace_layout.ParentCall.of(call.node)?
+    .Some(match parent.dot {
+        .None => .Raises { class: "NoMethodError", message: "undefined method `begin_pos' for nil" }
+        .Some(_) if !parent.chained => .Raises { class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" }
+        .Some(dot) => .Moves(dot, parent.end)
+    })
+}

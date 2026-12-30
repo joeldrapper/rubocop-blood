@@ -1,0 +1,389 @@
+namespace rn.cops.style_word_array
+
+pub const COP_NAME: str = "Style/WordArray"
+
+priv const PERCENT_MSG: str = "Use `%w` or `%W` for an array of words."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleWordArray), notes: "zero diffs: spec corpus, 5 repos src/default, 8 option variants (brackets, MinSize 0/5/10, WordRegex regexp/string/case-insensitive, PreferredDelimiters) on the default repos, -a/-A on rails/mastodon/discourse and the spec corpus, adversarial inputs (CRLF, Latin-1, Shift_JIS, binary, __FILE__, heredocs, matrices, block contexts); unknown styles, non-numeric MinSize, non-compiling WordRegex and bad PreferredDelimiters go to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "percent" => .Percent
+        "brackets" => .Brackets
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    let min_size = match options.get("MinSize") {
+        .Some(rn.config.value.Value.Int(i)) => i.to_f64()
+        .Some(rn.config.value.Value.Float(f)) => f
+        other => return .Err("unsupported MinSize ${rn.config.value.copied(other).inspect()}")
+    }
+    // `Regexp.new` copies a Regexp (options included) and compiles a String;
+    // anything else raises once an array is checked.
+    let word_regex = match options.get("WordRegex") {
+        .Some(rn.config.value.Value.Regexp(r)) => rn.config.value.Regexp.new(r.source.clone(), r.options)
+        .Some(rn.config.value.Value.Str(s)) => rn.config.value.Regexp.new(s.clone(), 0)
+        other => return .Err("unsupported WordRegex ${rn.config.value.copied(other).inspect()}")
+    }
+    if word_regex.compiled().is_none() { return .Err("WordRegex does not compile") }
+    // The corrector block runs (and raises on a bad configuration) for every
+    // offense, corrections or not; brackets style never builds it.
+    let delimiters: [Vec<u32>; 2] = [[], []]
+    if style == .Percent {
+        delimiters = [
+            rn.cops.style_symbol_array.percent_array.preferred_delimiters(config, "%w")?,
+            rn.cops.style_symbol_array.percent_array.preferred_delimiters(config, "%W")?,
+        ]
+    }
+    .Ok(.StyleWordArray(Box.new(Configured { style, min_size, word_regex, delimiters: move delimiters })))
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    Percent
+    Brackets
+}
+
+pub struct Configured {
+    style: Style
+    /// `MinSize` (an integer or a float; Ruby compares either).
+    min_size: f64
+    /// `Regexp.new(cop_config['WordRegex'])`.
+    word_regex: rn.config.value.Regexp
+    /// The `%w` and `%W` delimiters (`PreferredDelimiters#delimiters`), for
+    /// the `percent` style's correction.
+    delimiters: [Vec<u32>; 2]
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rx.Cache, std.sys.Env } {
+    cop.check_file(file.source, file.parse, file.nodes(), file.path)
+}
+
+fn Configured.check_file(cop: Configured, source: rn.source.SourceFile, parse: prism.Tree, nodes: rn.cops.nodes.NodeIndex, path: str) -> Vec<rn.offense.Offense> needs { prism.C, rx.Cache, std.sys.Env } {
+    let walk = Walk {
+        cop, source, parse, path: std.bytes.of_str(path.clone()),
+        enc: rn.cops.style_symbol_array.percent_array.ValueEnc.of(source),
+        comment_lines: .None, invalid_context: Set.new(), in_complex_matrix: Set.new(), offenses: [],
+    }
+    for id in nodes.ids_of_any([.CallNode, .ArrayNode, .RescueNode]) {
+        let node = nodes.node(id)
+        if node.as_array_node() is .Some(array) {
+            walk.on_array(array)
+        } else if cop.style == .Percent {
+            // Only a bracketed array of the `percent` style asks about its
+            // surroundings.
+            if node.as_call_node() is .Some(call) {
+                walk.on_call(call)
+            } else if node.as_rescue_node() is .Some(rescue) {
+                // Parser wraps the exception list in an `array`.
+                walk.mark_matrix(rescue.exceptions())
+            }
+        }
+    }
+    walk.offenses
+}
+
+priv struct Walk {
+    cop: view Configured
+    source: view rn.source.SourceFile
+    parse: view prism.Tree
+    /// The value of `__FILE__`.
+    path: Vec<u8>
+    enc: rn.cops.style_symbol_array.percent_array.ValueEnc
+    /// The lines with comments, once an array needs them.
+    comment_lines: Option<Vec<u64>>
+    /// Arrays (by range) in `invalid_percent_array_context?`.
+    invalid_context: Set<(u64, u64)>
+    /// Arrays (by range) in `within_matrix_of_complex_content?`.
+    in_complex_matrix: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+priv fn range(node: prism.Node) -> (u64, u64) {
+    let location = node.location()
+    (location.start(), location.end())
+}
+
+priv fn is_bracketed(node: prism.Node) -> bool {
+    let .Some(array) = node.as_array_node() else { return false }
+    let .Some(opening) = array.opening_loc() else { return false }
+    opening.as_slice() == b"["
+}
+
+priv fn Walk.on_call(mut walk: Walk, call: prism.CallNode) needs { std.sys.Env } {
+    if !rn.cops.style_symbol_array.percent_array.ambiguous_block_call(call) { return }
+    let .Some(arguments) = call.arguments() else { return }
+    let list = arguments.arguments()
+    for i in 0..list.len() {
+        let argument = list.at(i)
+        if argument.kind() == .ArrayNode { let _ = walk.invalid_context.insert(range(argument)) }
+    }
+    // `parent.arguments.include?(node)` compares structurally.
+    let .Some(receiver) = call.receiver() else { return }
+    let .Some(array) = receiver.as_array_node() else { return }
+    let size = array.elements().len()
+    for i in 0..list.len() {
+        let .Some(other) = list.at(i).as_array_node() else { continue }
+        if other.elements().len() == size && walk.parser_equal(receiver, list.at(i)) {
+            let _ = walk.invalid_context.insert(range(receiver))
+            return
+        }
+    }
+}
+
+/// Parser `==` of two nodes.
+priv fn Walk.parser_equal(walk: Walk, a: prism.Node, b: prism.Node) -> bool needs { std.sys.Env } {
+    let eq = rn.cops.util.parser_eq.ParserEq.plain(walk.source.raw)
+    eq.file_path = .Some(walk.path.view_of())
+    eq.sexp(a) == eq.sexp(b)
+}
+
+/// `matrix_of_complex_content?` for a Parser array whose values are `list`:
+/// every child array whose parent it is gets marked.
+priv fn Walk.mark_matrix(mut walk: Walk, list: prism.NodeList) needs { prism.C, rx.Cache } {
+    if list.is_empty() || !list.all({ child => child.kind() == .ArrayNode }) { return }
+    // Only a bracketed child ever asks.
+    if !list.any({ child => is_bracketed(child) }) { return }
+    for i in 0..list.len() {
+        let .Some(child) = list.at(i).as_array_node() else { continue }
+        if !walk.has_complex_content(walk.elements(child.elements(), range(list.at(i))), true) { continue }
+        for j in 0..list.len() { let _ = walk.in_complex_matrix.insert(range(list.at(j))) }
+        return
+    }
+}
+
+priv fn Walk.on_array(mut walk: Walk, node: prism.ArrayNode) needs { prism.C, rx.Cache, std.sys.Env } {
+    if walk.cop.style == .Percent { walk.mark_matrix(node.elements()) }
+    let .Some(opening) = node.opening_loc() else { return }
+    let opening = opening.as_slice()
+    if opening == b"[" {
+        if walk.cop.style == .Percent { walk.check_bracketed_array(node) }
+    } else if opening.starts_with(b"%w") || opening.starts_with(b"%W") {
+        walk.check_percent_array(node)
+    }
+}
+
+/// `bracketed_array_of?(:str, node)` and
+/// `PercentArray#check_bracketed_array(node, 'w')`.
+priv fn Walk.check_bracketed_array(mut walk: Walk, node: prism.ArrayNode) needs { prism.C, rx.Cache, std.sys.Env } {
+    let list = node.elements()
+    if list.is_empty() || (list.len().to_f64()) < walk.cop.min_size { return }
+    if !list.all({ e => e.kind() == .StringNode || e.kind() == .SourceFileNode }) { return }
+    let (begin, end) = range(node.as_node())
+    if walk.invalid_context.contains((begin, end)) || walk.in_complex_matrix.contains((begin, end)) { return }
+    if walk.has_comments(begin, end) { return }
+    let elements = walk.elements(list, (begin, end))
+    for element in elements {
+        if !(element.kind is .Str { heredoc: false, .. }) { return }
+    }
+    if walk.has_complex_content(elements, true) { return }
+    let words: Vec<rn.cops.style_symbol_array.percent_array.Word> = []
+    for element in elements {
+        let .Str { value, .. } = element.kind else { return }
+        words.push(rn.cops.style_symbol_array.percent_array.Word {
+            begin: element.begin, end: element.end, value: value.clone(),
+            enc: rn.cops.style_symbol_array.percent_array.StrEnc.of_literal(walk.enc, element.utf8),
+        })
+    }
+    let replacement = rn.cops.style_symbol_array.percent_array.percent_literal_correction(walk.source, (begin, end), words, 'w', walk.cop.delimiters)
+    walk.offenses.push(offense(begin, end, PERCENT_MSG.clone(), move replacement))
+}
+
+/// `allowed_bracket_array?`'s comment test.
+priv fn Walk.has_comments(mut walk: Walk, begin: u64, end: u64) -> bool {
+    if walk.comment_lines.is_none() {
+        walk.comment_lines = .Some(rn.cops.style_symbol_array.percent_array.comment_lines(walk.parse, walk.source))
+    }
+    let lines = walk.source.line_index()
+    if walk.comment_lines is .Some(commented) {
+        return rn.cops.style_symbol_array.percent_array.comments_in_array(commented, lines.line_of(begin), lines.line_of(end))
+    }
+    false
+}
+
+/// `PercentArray#check_percent_array`.
+priv fn Walk.check_percent_array(mut walk: Walk, node: prism.ArrayNode) needs { prism.C, rx.Cache, std.sys.Env } {
+    let (begin, end) = range(node.as_node())
+    let elements = walk.elements(node.elements(), (begin, end))
+    // `invalid_percent_array_contents?`
+    if walk.cop.style != .Brackets && !walk.has_complex_content(elements, false) { return }
+    let bracketed = walk.bracketed_array(node, elements)
+    let (prefer, state) = rn.cops.style_symbol_array.percent_array.preferred_array_code(bracketed, walk.enc)
+    let message = "Use ${prefer} for an array of words."
+    walk.offenses.push(offense(begin, end, move message, move bracketed).with_message_state(state))
+}
+
+priv fn offense(begin: u64, end: u64, move message: str, move replacement: Vec<u8>) -> rn.offense.Offense {
+    let edit = rn.offense.Edit.replace(begin, end, move replacement)
+    rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit])
+}
+
+/// `WordArray#build_bracketed_array`.
+priv fn Walk.bracketed_array(walk: Walk, node: prism.ArrayNode, elements: [Element]) -> Vec<u8> needs { std.sys.Env } {
+    if elements.is_empty() { return b"[]".to_vec() }
+    let words: Vec<Vec<u8>> = []
+    for element in elements {
+        match element.kind {
+            .Dstr(parts) => words.push(rn.cops.style_symbol_array.percent_array.build_interpolated_string_literal(walk.source, parts, walk.enc))
+            .Str { value, .. } => words.push(rn.cops.style_symbol_array.percent_array.to_string_literal(value, rn.cops.style_symbol_array.percent_array.StrEnc.of_literal(walk.enc, element.utf8)))
+            // A percent array holds only strings.
+            .Other => {}
+        }
+    }
+    let open_end = if node.opening_loc() is .Some(opening) { opening.end() } else { 0 }
+    let close_start = if node.closing_loc() is .Some(closing) { closing.start() } else { 0 }
+    let ranges: Vec<(u64, u64)> = [(element.begin, element.end) for element in elements]
+    rn.cops.style_symbol_array.percent_array.build_bracketed_array_with_appropriate_whitespace(walk.source, words, ranges, open_end, close_start)
+}
+
+/// `complex_content?(strings, complex_regex:)`; `with_regex` false is
+/// `complex_regex: false`.
+priv fn Walk.has_complex_content(walk: Walk, elements: [Element], with_regex: bool) -> bool needs { rx.Cache } {
+    for element in elements {
+        let .Str { value, .. } = element.kind else { continue }
+        let .Ok(string) = (try value.to_str()) else { return true }
+        if (with_regex && !walk.cop.word_regex.is_match(string)) || string.contains(" ") { return true }
+    }
+    false
+}
+
+/// A Parser `array` element.
+priv struct Element {
+    begin: u64
+    end: u64
+    kind: ElementKind
+    /// A `str` whose value Parser makes UTF-8 (see `StrEnc.of_literal`).
+    utf8: bool
+}
+
+priv enum ElementKind {
+    /// A `str` and its value; `heredoc` for `StrNode#heredoc?`.
+    Str { value: Vec<u8>, heredoc: bool }
+    /// A `dstr` and its children.
+    Dstr(Vec<rn.cops.style_symbol_array.percent_array.Part>)
+    Other
+}
+
+/// The elements of `list` (spanning `whole`) with Parser's (UTF-8) values: a
+/// source in another encoding has the re-encoded source of `whole` parsed
+/// again.
+priv fn Walk.elements(walk: Walk, list: prism.NodeList, whole: (u64, u64)) -> Vec<Element> needs { prism.C } {
+    let elements = elements_of(list, walk.source.raw, walk.path)
+    if walk.enc != .Transcoded || all_ascii(elements) { return move elements }
+    let text = rn.cops.style_symbol_array.percent_array.buffer_bytes(walk.source, whole.0, whole.1)
+    let result = prism.parse_latest(text)
+    if !result.errors().is_empty() { return move elements }
+    let .Some(program) = result.node().as_program_node() else { return move elements }
+    let .Some(first) = program.statements().body().first() else { return move elements }
+    let .Some(array) = first.as_array_node() else { return move elements }
+    let reparsed = elements_of(array.elements(), text, walk.path)
+    if reparsed.len() != elements.len() { return move elements }
+    for i in 0..elements.len() {
+        match reparsed[i].kind {
+            .Str { value: again, .. } => {
+                if elements[i].kind is .Str { heredoc, .. } { elements[i].kind = .Str { value: again.clone(), heredoc } }
+            }
+            .Dstr(again) => {
+                if elements[i].kind is .Dstr(parts) && parts.len() == again.len() {
+                    elements[i].kind = .Dstr(rn.cops.style_symbol_array.with_values(parts, again))
+                }
+            }
+            .Other => {}
+        }
+    }
+    move elements
+}
+
+priv fn all_ascii(elements: [Element]) -> bool {
+    for element in elements {
+        match element.kind {
+            .Str { value, .. } => if !std.bytes.is_ascii(value) { return false }
+            .Dstr(parts) => {
+                for part in parts {
+                    if part is .Str { value, .. } && !std.bytes.is_ascii(value) { return false }
+                }
+            }
+            .Other => {}
+        }
+    }
+    true
+}
+
+priv fn elements_of(list: prism.NodeList, src: [u8], path: [u8]) -> Vec<Element> {
+    let out: Vec<Element> = []
+    for i in 0..list.len() { out.push(element_of(list.at(i), src, path)) }
+    move out
+}
+
+/// The Parser element `node` is, with Prism's (source-encoded) values.
+priv fn element_of(node: prism.Node, src: [u8], path: [u8]) -> Element {
+    let (begin, end) = range(node)
+    let utf8 = false
+    let kind: ElementKind = .Other
+    if node.as_string_node() is .Some(string) {
+        utf8 = string.is_forced_utf8_encoding()
+        kind = string_kind(string, src)
+    } else if node.kind() == .SourceFileNode {
+        kind = .Str { value: path.to_vec(), heredoc: false }
+    } else if node.as_interpolated_string_node() is .Some(string) {
+        kind = .Dstr(parts_of(string.parts()))
+    }
+    Element { begin, end, kind, utf8 }
+}
+
+/// Whether a literal's content `begin..end` is one Parser `str` (not split
+/// into lines).
+priv fn is_one_line(src: [u8], begin: u64, end: u64, interpolating: bool) -> bool {
+    rn.cops.style_percent_literal_delimiters.percent_literal.line_chunks(src, begin, end, interpolating).len() == 1
+}
+
+priv fn string_kind(string: prism.StringNode, src: [u8]) -> ElementKind {
+    let value = string.unescaped()
+    let content = string.content_loc()
+    let (begin, end) = (content.start(), content.end())
+    let .Some(location) = string.opening_loc() else { return .Str { value: value.to_vec(), heredoc: false } }
+    let opening = location.as_slice()
+    if opening.starts_with(b"?") { return .Str { value: value.to_vec(), heredoc: false } }
+    // A multi-line literal is a `dstr`; only the children of `%W` elements
+    // are ever read.
+    if opening.starts_with(b"<<") {
+        let interpolating = std.bytes.find_byte(opening, 0, opening.len(), '\'') == opening.len()
+        if begin < end && is_one_line(src, begin, end, interpolating) { return .Str { value: value.to_vec(), heredoc: true } }
+        return .Dstr([])
+    }
+    let interpolating = !(opening.starts_with(b"'") || opening.starts_with(b"%q"))
+    if (opening.starts_with(b"%") && value.is_empty()) || !is_one_line(src, begin, end, interpolating) { return .Dstr([]) }
+    .Str { value: value.to_vec(), heredoc: false }
+}
+
+/// The children of a `dstr`, or none if one is a nested string.
+priv fn parts_of(list: prism.NodeList) -> Vec<rn.cops.style_symbol_array.percent_array.Part> {
+    let parts: Vec<rn.cops.style_symbol_array.percent_array.Part> = []
+    for i in 0..list.len() {
+        let part = list.at(i)
+        let (begin, end) = range(part)
+        if part.as_string_node() is .Some(string) {
+            let forced = rn.cops.style_symbol_array.percent_array.forced_utf8(string)
+            // Parser has one `str` where Prism may have several.
+            if parts.len() > 0 && parts[parts.len() - 1] is .Str { begin: first, end: stop, value, utf8 } && stop == begin {
+                let joined = value.clone()
+                joined.push_bytes(string.unescaped())
+                parts[parts.len() - 1] = .Str { begin: first, end, value: move joined, utf8: utf8 || forced }
+                continue
+            }
+            parts.push(.Str { begin, end, value: string.unescaped().to_vec(), utf8: forced })
+        } else if part.kind() == .EmbeddedStatementsNode {
+            parts.push(.Begin { begin, end })
+        } else if part.as_embedded_variable_node() is .Some(embedded) {
+            let (begin, end) = range(embedded.variable())
+            parts.push(.Var { begin, end })
+        } else {
+            // A nested string (`'a' "b#{c}"` concatenations): never a `%W`
+            // element, whose parts are all that is read.
+            parts.clear()
+            break
+        }
+    }
+    move parts
+}

@@ -1,0 +1,218 @@
+namespace rn.cops.style_redundant_line_continuation
+
+pub const COP_NAME: str = "Style/RedundantLineContinuation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.StyleRedundantLineContinuation), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A: spec corpus, default+src repos (96 offenses), rubocop spec suite (50), ~160 hand-written edge cases (operators, chains, heredocs, comments, `__END__`, CRLF, ISO-8859-1/Shift_JIS, whitespace lines before leading dots) at Ruby 2.7/3.0/3.1/3.3 (both engines)/3.4/4.0; ReparsedEquivalence emulated on Prism trees (mixins::reparsed_equivalence, ignore_layout, Parser's leading-dot lookahead under parser_whitequark)" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Redundant line continuation."
+
+const OPTIONS: rn.cops.mixins.reparsed_equivalence.Options = rn.cops.mixins.reparsed_equivalence.Options { oversized_verify: true, ignore_layout: true }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let safe = options.corrects_safely()
+    let parser = rn.cops.mixins.reparsed_equivalence.Parser.for_config(config)
+    .Ok(.StyleRedundantLineContinuation(Box.new(Configured { safe, parser })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+    parser: rn.cops.mixins.reparsed_equivalence.Parser
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+    let .Some(program) = file.parse.node().as_program_node() else { return [] }
+    let statements = program.statements().body()
+    if statements.is_empty() { return [] }
+    match move file.source.buffer_source() {
+        .Some(transcoded) => {
+            let (text, map) = move transcoded
+            cop.check(file, statements, Buffer { text, map: .Some(map) })
+        }
+        .None => cop.check(file, statements, Buffer { text: file.source.raw, map: .None })
+    }
+}
+
+/// Parser's buffer, and where each of its bytes is in the raw source when the
+/// two differ.
+@derive(Copy)
+struct Buffer {
+    text: [u8]
+    map: Option<[u32]>
+}
+
+priv fn Buffer.to_raw(buffer: Buffer, at: u64) -> u64 {
+    match buffer.map {
+        .Some(map) => map[at].to_u64()
+        .None => at
+    }
+}
+
+priv fn Buffer.of_raw(buffer: Buffer, raw: u64) -> u64 {
+    match buffer.map {
+        .Some(map) => std.slice.partition_point(map, { at => at.to_u64() < raw })
+        .None => raw
+    }
+}
+
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, statements: prism.NodeList, buffer: Buffer) -> Vec<rn.offense.Offense> needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+    let source = file.source
+    // `processed_source.ast`'s source range.
+    let first = statements.at(0)
+    let ast_begin = first.location().start()
+    let ast_end = statements.at(statements.len() - 1).location().end()
+    // The Parser root, when it is a reparse scope itself.
+    let root_scope: Option<(u64, u64)> = .None
+    if statements.len() == 1 && is_scope(first) { root_scope = .Some((ast_begin, ast_end)) }
+
+    // `line_continuation_candidates`.
+    let text = buffer.text
+    let candidates: Vec<(u64, u64)> = []
+    let at = buffer.of_raw(ast_begin)
+    let stop = buffer.of_raw(ast_end)
+    while at + 1 < stop {
+        if text[at] != '\\' || text[at + 1] != '\n' {
+            at += 1
+            continue
+        }
+        let (begin, end) = (buffer.to_raw(at), buffer.to_raw(at + 2))
+        at += 2
+        if !is_commented(file, begin, end) { candidates.push((begin, end)) }
+    }
+    drop_needed(file, mut candidates)
+
+    let offenses: Vec<rn.offense.Offense> = []
+    if !candidates.is_empty() {
+        let found = scopes(file.nodes(), candidates)
+        let items: Vec<rn.cops.mixins.reparsed_equivalence.Item> = []
+        for i in 0..candidates.len() {
+            let begin = candidates[i].0
+            items.push(rn.cops.mixins.reparsed_equivalence.Item { begin, end: begin + 1, scope: innermost(found[i], root_scope) })
+        }
+        for item in rn.cops.mixins.reparsed_equivalence.verified_by_reparse_with(source, cop.parser, items, OPTIONS) {
+            let i = std.slice.partition_point(candidates, { candidate => candidate.0 < item.begin })
+            offenses.push(cop.offense(item.begin, candidates[i].1))
+        }
+    }
+
+    // `inspect_end_of_ruby_code_line_continuation`.
+    let line = source.line_index().line_of(ast_end)
+    if !source.line_text(line).ends_with("\\") { return move offenses }
+    // `trailing_line_continuation_range`: the last character before the line's
+    // LF in the buffer (or the buffer's end).
+    let line_end = std.bytes.find_byte(text, buffer.of_raw(source.line_index().line_start(line)), text.len(), '\n')
+    if line_end == 0 { return move offenses }
+    // An ASCII `\` or CR: the line's text ends in `\`.
+    let (begin, end) = (buffer.to_raw(line_end - 1), buffer.to_raw(line_end))
+    if is_commented(file, begin, end) { return move offenses }
+    let found = scopes(file.nodes(), [(begin, end)])
+    // `remove_trailing(range, 1)`: the whole one-character range.
+    let item = rn.cops.mixins.reparsed_equivalence.Item { begin, end, scope: innermost(found[0], root_scope) }
+    if !rn.cops.mixins.reparsed_equivalence.verified_by_reparse_with(source, cop.parser, [item], OPTIONS).is_empty() {
+        offenses.push(cop.offense(begin, end))
+    }
+    move offenses
+}
+
+/// The offense at `begin..end`, corrected by removing its first character
+/// (`remove_leading(range, 1)`; the trailing range is one character, so
+/// `remove_trailing(range, 1)` is the same edit).
+priv fn Configured.offense(cop: Configured, begin: u64, end: u64) -> rn.offense.Offense {
+    let edit = rn.offense.Edit.remove(begin, begin + 1)
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([move edit])
+    offense.correction_safe = cop.safe
+    move offense
+}
+
+priv fn is_commented(file: rn.cops.FileContext, begin: u64, end: u64) -> bool {
+    file.parse.comments().any({ comment => overlaps(comment.location().start(), comment.location().end(), begin, end) })
+}
+
+/// `Parser::Source.Range#overlaps?` for a non-empty `begin..end`.
+priv fn overlaps(from: u64, to: u64, begin: u64, end: u64) -> bool { from < end && begin < to }
+
+/// Drops the candidates that plainly have to stay.
+priv fn drop_needed(file: rn.cops.FileContext, mut candidates: Vec<(u64, u64)>) needs { rn.tokens.lex.Lexer } {
+    if candidates.is_empty() { return }
+    let tokens = file.tokens()
+    let source = file.source
+    let index = source.line_index()
+    let strings: Vec<(u64, u64)> = []
+    for token in tokens.as_slice() {
+        if token.kind is .tSTRING | .tSTRING_CONTENT { strings.push((token.begin, token.end)) }
+    }
+    candidates.retain({ candidate =>
+        let (begin, end) = candidate
+        !implicit_string_concatenation(tokens, index, begin, end)
+            && !strings.any({ string => overlaps(string.0, string.1, begin, end) })
+            && !is_leading_dot_chain_before_blank_line(source, index.line_of(begin))
+    })
+}
+
+/// `implicit_string_concatenation?`: a string literal ends on the line of the
+/// `\` and another begins on the next line.
+priv fn implicit_string_concatenation(tokens: rn.tokens.Tokens, index: rn.source.LineIndex, begin: u64, end: u64) -> bool {
+    let line = index.line_of(begin)
+    // `last_token_before`: Ruby's `bsearch_index`, though ends need not be
+    // in order.
+    let low: u64 = 0
+    let high = tokens.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if tokens.sorted_at(middle).end > begin { high = middle } else { low = middle + 1 }
+    }
+    if low == 0 || low == tokens.len() { return false }
+    let before = tokens.sorted_at(low - 1)
+    if !(before.kind is .tSTRING | .tSTRING_END) || index.line_of(before.end) != line { return false }
+    // `first_token_after`.
+    low = 0
+    high = tokens.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if tokens.sorted_at(middle).begin >= end { high = middle } else { low = middle + 1 }
+    }
+    if low == tokens.len() { return false }
+    let after = tokens.sorted_at(low)
+    after.kind is .tSTRING | .tSTRING_BEG && index.line_of(after.begin) == line + 1
+}
+
+/// `leading_dot_method_chain_with_blank_line?` for a `\` on the 0-based
+/// `line`.
+priv fn is_leading_dot_chain_before_blank_line(source: rn.source.SourceFile, line: u64) -> bool {
+    let text = rn.cops.util.strip(rn.cops.util.line_at(source, line))
+    if !text.starts_with(b".") && !text.starts_with(b"&.") { return false }
+    rn.cops.util.is_blank(rn.cops.util.line_at(source, line + 1))
+}
+
+priv fn is_scope(node: prism.Node) -> bool {
+    node.kind() is .DefNode | .ClassNode | .ModuleNode | .SingletonClassNode
+}
+
+/// The scope found for a range, or the root's.
+priv fn innermost(found: Option<(u64, u64)>, root: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match found {
+        .Some(scope) => .Some(scope)
+        .None => root
+    }
+}
+
+/// `reparse_scope` for each of the sorted `ranges`: the innermost
+/// `def`/`defs`/`class`/`module`/`sclass` containing it (the root's own case
+/// is the caller's).
+priv fn scopes(nodes: rn.cops.nodes.NodeIndex, ranges: [(u64, u64)]) -> Vec<Option<(u64, u64)>> {
+    let found: Vec<Option<(u64, u64)>> = Vec.filled(ranges.len(), .None)
+    for id in nodes.ids_of_any([.DefNode, .ClassNode, .ModuleNode, .SingletonClassNode]) {
+        // Only those ruby-prism's visitor enters.
+        if !nodes.entered(id) { continue }
+        let location = nodes.node(id).location()
+        let (start, stop) = (location.start(), location.end())
+        for i in std.slice.partition_point(ranges, { range => range.0 < start })..ranges.len() {
+            let (begin, end) = ranges[i]
+            if begin >= stop { break }
+            if end <= stop { found[i] = .Some((start, stop)) }
+        }
+    }
+    move found
+}

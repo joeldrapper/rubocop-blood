@@ -1,0 +1,121 @@
+namespace rn.cops.style_static_class
+
+pub const COP_NAME: str = "Style/StaticClass"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleStaticClass), notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), -a/-A difftests (corpus + spec mini corpus), fixtures at TargetRubyVersion 2.6/3.4 with -a/-A (defs/sclass/equals_asgn/extend shapes, `class << private/public/protected`, `def (x).y`, `self&.extend`, extend with block/block-pass, rescue/ensure/kwbegin bodies, nested classes, `::Const`/`A::B` names, operator defs, endless defs, heredocs, `_1`/`it`, disable directives, CRLF, Latin-1/UTF-8 magic encoding); UseProjectIndex goes to the bridge (0 diffs)" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const MSG: str = "Prefer modules to classes with only class methods."
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    if config.is_on_for_all_cops("UseProjectIndex") { return .Err("AllCops: UseProjectIndex") }
+    .Ok(.StyleStaticClass(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ClassNode) {
+        if nodes.node(id).as_class_node() is .Some(node) && offense(node, file.source.raw.len()) is .Some(found) {
+            offenses.push(move found)
+        }
+    }
+    move offenses
+}
+
+priv fn offense(node: prism.ClassNode, len: u64) -> Option<rn.offense.Offense> {
+    if node.superclass().is_some() { return .None }
+    let elements = class_elements(node.body())
+    if elements.is_empty() { return .None }
+    for element in elements {
+        if !convertible(element) { return .None }
+    }
+    let corrector = rn.corrector.Corrector.new(len)
+    if correct(mut corrector, node, elements).is_err() { return .None }
+    let loc = node.location()
+    .Some(rn.offense.Offense.new(COP_NAME, MSG.clone(), loc.start(), loc.end()).corrected_with(move corrector))
+}
+
+/// `class_elements`: the Parser children of a class or sclass body.
+priv fn class_elements(body: Option<prism.Node>) -> Vec<prism.Node> {
+    let .Some(body) = body else { return [] }
+    if rn.shapes.parser_begin_children(body) is .Some(children) { return move children }
+    match body.as_statements_node() {
+        .Some(statements) => statements.body().iter()
+        .None => [body]
+    }
+}
+
+priv fn convertible(node: prism.Node) -> bool {
+    // A `defs` in a class body is always public here.
+    if node.as_def_node() is .Some(definition) { return definition.receiver().is_some() }
+    if node.as_singleton_class_node() is .Some(sclass) { return convertible_sclass(sclass) }
+    assignment(node) || extend_call(node)
+}
+
+priv fn assignment(node: prism.Node) -> bool {
+    match node.kind() {
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode | .MultiWriteNode => true
+        _ => false
+    }
+}
+
+/// `node.send_type? && node.method?(:extend)`.
+priv fn extend_call(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    !call.is_safe_navigation() && call.name().as_slice() == b"extend" && rn.shapes.literal_block(call).is_none()
+}
+
+/// A `class << x` of public methods and assignments only.
+priv fn convertible_sclass(sclass: prism.SingletonClassNode) -> bool {
+    let body = sclass.body()
+    let elements = class_elements(body)
+    // A lone element's left sibling is the sclass expression, and upstream's
+    // `node_visibility` is then that call's name, so `class << private` and
+    // `class << protected` make the element non-public.
+    let lone = body is .Some(body) && rn.shapes.parser_begin_children(body).is_none()
+    if lone && !elements.is_empty() && hides(sclass.expression()) { return false }
+    for element in elements {
+        let public_method = if element.as_def_node() is .Some(definition) { definition.receiver().is_none() } else { false }
+        if !public_method && !assignment(element) { return false }
+    }
+    true
+}
+
+/// `(send nil? {:private :protected})`.
+priv fn hides(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    let name = call.name().as_slice()
+    call.receiver().is_none() && !rn.shapes.has_parser_args(call) && call.block().is_none() && (name == b"private" || name == b"protected")
+}
+
+priv fn correct(mut corrector: rn.corrector.Corrector, node: prism.ClassNode, elements: [prism.Node]) -> Result<(), rn.corrector.CorrectorError> {
+    let keyword = node.class_keyword_loc()
+    corrector.replace(keyword.start(), keyword.end(), "module")?
+    let name = node.constant_path().location()
+    corrector.insert_after(name.start(), name.end(), "\nmodule_function\n")?
+    for element in elements {
+        if element.as_def_node() is .Some(definition) {
+            if definition.receiver() is .Some(receiver) { corrector.remove(receiver_begin(receiver), definition.name_loc().start())? }
+        } else if element.as_singleton_class_node() is .Some(sclass) {
+            corrector.remove(sclass.class_keyword_loc().start(), sclass.expression().location().end())?
+            let closing = sclass.end_keyword_loc()
+            corrector.remove(closing.start(), closing.end())?
+        }
+    }
+    .Ok(())
+}
+
+/// Where Parser's `defs` receiver starts: inside `def (expr).name`'s
+/// parentheses.
+priv fn receiver_begin(receiver: prism.Node) -> u64 {
+    if receiver.as_parentheses_node() is .Some(parentheses) && parentheses.body() is .Some(body) {
+        if body.as_statements_node() is .Some(statements) && statements.body().first() is .Some(first) { return first.location().start() }
+        return body.location().start()
+    }
+    receiver.location().start()
+}

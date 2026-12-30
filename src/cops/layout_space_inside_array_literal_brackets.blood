@@ -1,0 +1,235 @@
+namespace rn.cops.layout_space_inside_array_literal_brackets
+
+pub const COP_NAME: str = "Layout/SpaceInsideArrayLiteralBrackets"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideArrayLiteralBrackets), status: rn.cops.Status.Verified, notes: "Shares `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins/surrounding_space.blood`). Native autocorrect: difftest `-a`/`-A` clean on the spec suites and the full corpus (rubocop-md Markdown files in rails src included). Reproduces upstream's `end_has_own_line?` NoMethodError on arrays after a heredoc `__END__` line." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigurableEnforcedStyle#style` raises on anything else, which the
+    // bridge reproduces.
+    let style: Style = match options.str("EnforcedStyle") {
+        .Some("space") => .Spacing(.Space)
+        .Some("no_space") => .Spacing(.NoSpace)
+        .Some("compact") => .Compact
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let brace_layout = "Layout/MultilineArrayBraceLayout"
+    .Ok(.LayoutSpaceInsideArrayLiteralBrackets(Box.new(Configured {
+        style,
+        empty_style: rn.cops.mixins.surrounding_space.Spacing.from_config(options, "EnforcedStyleForEmptyBrackets"),
+        closing_on_new_line: config.cop_enabled_in_config(brace_layout) && config.for_cop_owned(brace_layout).str("EnforcedStyle") == .Some("new_line"),
+    })))
+}
+
+@derive(Copy)
+priv enum Style {
+    Spacing(rn.cops.mixins.surrounding_space.Spacing)
+    Compact
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    empty_style: Option<rn.cops.mixins.surrounding_space.Spacing>
+    /// `closing_bracket_on_new_line_enforced?`.
+    closing_on_new_line: bool
+}
+
+/// `on_array` and `on_array_pattern`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses = rn.cops.mixins.surrounding_space.SpaceOffenses.new()
+    let nodes = file.nodes()
+    let ids = nodes.ids_of_any([.ArrayNode, .ArrayPatternNode])
+    if ids.is_empty() { return [] }
+    let has_const_patterns = !nodes.ids_of_any([.ArrayPatternNode, .FindPatternNode, .HashPatternNode]).is_empty()
+    let checker = Checker { cop, file, line_count: rn.cops.util.processed_lines_len(file) }
+    for id in ids {
+        let .Some(visited) = Bracketed.of(nodes.node(id)) else { continue }
+        // `find_node_with_brackets`.
+        let bracketed = if has_const_patterns { const_pattern_around(nodes, id) ?? visited } else { visited }
+        // The corrections never overlap, so only `end_has_own_line?` fails.
+        if checker.check(bracketed, mut offenses).is_err() {
+            let (line, column) = file.source.line_index().line_col(visited.visited_at)
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `[]' for nil" })
+        }
+    }
+    offenses.found
+}
+
+/// The node whose brackets are checked.
+@derive(Copy)
+priv struct Bracketed {
+    begin: u64
+    end: u64
+    /// `array_type?`.
+    array: bool
+    /// Where `children.first` begins.
+    first_child: Option<u64>
+    /// Where the node the callback is given begins, for a cop error.
+    visited_at: u64
+}
+
+/// The node of the callback: `None` for an array without square brackets, and
+/// for a pattern with a trailing comma, which is an `array_pattern_with_tail`.
+priv fn Bracketed.of(node: prism.Node) -> Option<Bracketed> {
+    let range = node.location()
+    let (begin, end) = (range.start(), range.end())
+    if node.as_array_node() is .Some(array) {
+        if array.opening_loc()?.as_slice() != b"[" { return .None }
+        return .Some(Bracketed { begin, end, array: true, first_child: array.elements().first().map { move child => child.location().start() }, visited_at: begin })
+    }
+    let pattern = node.as_array_pattern_node()?
+    let rest = pattern.rest()
+    if rest is .Some(tail) && tail.kind() == .ImplicitRestNode { return .None }
+    let first = pattern.requireds().first()
+    if first.is_none() { first = rest }
+    if first.is_none() { first = pattern.posts().first() }
+    let first_child = first.map { move child => child.location().start() }
+    // Parser's `array_pattern` inside `Foo[...]` spans the elements.
+    let visited_at = if pattern.constant().is_some() { first_child ?? begin } else { begin }
+    .Some(Bracketed { begin, end, array: false, first_child, visited_at })
+}
+
+/// The innermost pattern with a constant (`Foo[...]`, `Foo(...)`) that is node
+/// `id` or encloses it.
+priv fn const_pattern_around(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Bracketed> {
+    let at: Option<u32> = .Some(id)
+    while at is .Some(current) {
+        let node = nodes.node(current)
+        let constant: Option<prism.Node> = match node.kind() {
+            .ArrayPatternNode => node.as_array_pattern_node()?.constant()
+            .FindPatternNode => node.as_find_pattern_node()?.constant()
+            .HashPatternNode => node.as_hash_pattern_node()?.constant()
+            _ => .None
+        }
+        if constant is .Some(name) {
+            let range = node.location()
+            return .Some(Bracketed { begin: range.start(), end: range.end(), array: false, first_child: .Some(name.location().start()), visited_at: range.start() })
+        }
+        at = nodes.parent(current)
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Checker {
+    cop: view Configured
+    file: view rn.cops.FileContext
+    /// `processed_source.lines.size`.
+    line_count: u64
+}
+
+/// `on_array`, once the node with the brackets is known. It fails where
+/// upstream raises (see `end_has_own_line`).
+priv fn Checker.check(checker: Checker, node: Bracketed, mut offenses: rn.cops.mixins.surrounding_space.SpaceOffenses) -> Result<(), rn.corrector.CorrectorError> {
+    let file = checker.file
+    // `array_brackets`.
+    let tokens = file.tokens().within(node.begin, node.end)
+    let .Some(left) = std.slice.find_index(tokens, { token => token.left_bracket() }) else { return .Ok(()) }
+    let right = tokens.len()
+    while right > 0 && !tokens[right - 1].right_bracket() { right -= 1 }
+    if right == 0 { return .Ok(()) }
+    right -= 1
+
+    let pair = rn.cops.mixins.surrounding_space.Pair { file, cop: COP_NAME, message: "space inside array brackets.", left: tokens[left], right: tokens[right] }
+    if right == left + 1 { return pair.check_empty(checker.cop.empty_style, "space inside empty array brackets.", mut offenses) }
+
+    let next = tokens[left + 1]
+    let next_to_newline = checker.line(next.begin) != checker.line(pair.left.begin)
+    let end_ok = checker.line(node.begin) != checker.line(node.end) && checker.end_has_own_line(pair.right)?
+    match checker.cop.style {
+        .Spacing(.NoSpace) => pair.check(.NoSpace, next.comment(), end_ok, mut offenses)
+        .Spacing(.Space) => pair.check(.Space, next_to_newline, end_ok, mut offenses)
+        .Compact => {
+            let brackets = Brackets { checker, node, pair, opens_nested: opens_with_bracket(tokens, left), closes_nested: closes_with_bracket(tokens, right) }
+            brackets.check(next_to_newline, end_ok, mut offenses)
+        }
+    }
+}
+
+/// The 0-based line of `byte`.
+priv fn Checker.line(checker: Checker, byte: u64) -> u64 { checker.file.source.line_index().line_of(byte) }
+
+/// `end_has_own_line?`. It raises for a bracket beyond `processed_source.lines`,
+/// which end at a heredoc's `__END__` line, unless the bracket is at column 0.
+priv fn Checker.end_has_own_line(checker: Checker, bracket: rn.tokens.Token) -> Result<bool, rn.corrector.CorrectorError> {
+    let source = checker.file.source
+    let line = checker.line(bracket.begin)
+    if source.line_index().line_start(line) == bracket.begin { return .Ok(true) }
+    if line >= checker.line_count { return .Err(.OutOfBounds) }
+    .Ok(rn.cops.util.begins_its_line(source, bracket.begin))
+}
+
+/// `multi_dimensional_array?(tokens, left, side: :left)`: the next token, past
+/// line breaks, is another opening bracket.
+priv fn opens_with_bracket(tokens: [rn.tokens.Token], left: u64) -> bool {
+    let next = left + 1
+    while tokens[next].new_line() { next += 1 }
+    tokens[next].left_bracket()
+}
+
+/// `multi_dimensional_array?(tokens, right)`.
+priv fn closes_with_bracket(tokens: [rn.tokens.Token], right: u64) -> bool {
+    let previous = right - 1
+    while tokens[previous].new_line() { previous -= 1 }
+    tokens[previous].right_bracket()
+}
+
+/// A pair of brackets under the `compact` style.
+@derive(Copy)
+priv struct Brackets {
+    checker: Checker
+    node: Bracketed
+    pair: rn.cops.mixins.surrounding_space.Pair
+    opens_nested: bool
+    closes_nested: bool
+}
+
+/// `compact_offenses`.
+priv fn Brackets.check(brackets: Brackets, start_ok: bool, end_ok: bool, mut offenses: rn.cops.mixins.surrounding_space.SpaceOffenses) -> Result<(), rn.corrector.CorrectorError> {
+    let pair = brackets.pair
+    let source = pair.file.source.raw
+    let tokens = pair.file.tokens()
+    if brackets.opens_nested {
+        if tokens.space_after(pair.left) { pair.space_offense(pair.left, .Right, mut offenses, { corrector => brackets.correct(mut corrector) })? }
+    } else if !start_ok && rn.cops.mixins.surrounding_space.space_end(source, pair.left.end, false) == pair.left.end {
+        pair.space_offense(pair.left, .None, mut offenses, { corrector => brackets.correct(mut corrector) })?
+    }
+    if brackets.closing_kept_apart()? { return .Ok(()) }
+    if brackets.closes_nested {
+        if tokens.space_before(pair.right) { pair.space_offense(pair.right, .Left, mut offenses, { corrector => brackets.correct(mut corrector) })? }
+    } else if !end_ok && rn.cops.mixins.surrounding_space.space_start(source, pair.right.begin, false) == pair.right.begin {
+        pair.space_offense(pair.right, .None, mut offenses, { corrector => brackets.correct(mut corrector) })?
+    }
+    .Ok(())
+}
+
+/// `compact_corrections`.
+priv fn Brackets.correct(brackets: Brackets, mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
+    let (left, right) = (brackets.pair.left, brackets.pair.right)
+    let source = brackets.pair.file.source.raw
+    let tokens = brackets.pair.file.tokens()
+    if brackets.opens_nested {
+        corrector.remove(left.end, rn.cops.mixins.surrounding_space.space_end(source, left.end, true))?
+    } else if !tokens.space_after(left) {
+        corrector.insert_after(left.begin, left.end, " ")?
+    }
+    if brackets.closing_kept_apart()? { return .Ok(()) }
+    if brackets.closes_nested {
+        corrector.remove(rn.cops.mixins.surrounding_space.space_start(source, right.begin, true), right.begin)?
+    } else if !tokens.space_before(right) {
+        corrector.insert_before(right.begin, right.end, " ")?
+    }
+    .Ok(())
+}
+
+/// `closing_bracket_kept_apart?`.
+priv fn Brackets.closing_kept_apart(brackets: Brackets) -> Result<bool, rn.corrector.CorrectorError> {
+    let checker = brackets.checker
+    if !checker.end_has_own_line(brackets.pair.right)? { return .Ok(false) }
+    if brackets.node.array && checker.cop.closing_on_new_line { return .Ok(true) }
+    if brackets.opens_nested { return .Ok(false) }
+    .Ok(if brackets.node.first_child is .Some(child) { checker.line(child) != checker.line(brackets.pair.left.begin) } else { true })
+}

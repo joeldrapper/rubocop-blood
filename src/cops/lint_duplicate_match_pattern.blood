@@ -1,0 +1,68 @@
+namespace rn.cops.lint_duplicate_match_pattern
+
+pub const COP_NAME: str = "Lint/DuplicateMatchPattern"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintDuplicateMatchPattern), status: rn.cops.Status.Verified, notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite; no options, no autocorrect upstream; adversarial inputs at TargetRubyVersion 2.7 and 3.4 (hash/alt order and braces, 3-way alternation, {} vs [] and A | B vs [\"A\", \"B\"] identity collisions, guards incl. multi-line, pins ^x/^(e)/^@iv, find/array/const patterns, ranges, lambdas, `in`/`=>` one-liners, nested case, numblock/itblock, &., heredocs, CRLF, Latin-1, Shift_JIS, C and UTF-8 locales)" }
+
+const MSG: str = "Duplicate `in` pattern detected."
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDuplicateMatchPattern(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.CaseMatchNode) {
+        let .Some(case) = nodes.node(id).as_case_match_node() else { continue }
+        if case.conditions().len() < 2 { continue }
+        let previous: Set<str> = Set.new()
+        for branch in case.conditions().iter() {
+            let .Some(branch) = branch.as_in_node() else { continue }
+            let (pattern, guard) = unguarded(branch.pattern(), file.source)
+            if previous.insert(pattern_identity(pattern, guard, file.source)) { continue }
+            let location = pattern.location()
+            offenses.push(rn.offense.Offense.warning(COP_NAME, MSG.clone(), location.start(), location.end()))
+        }
+    }
+    move offenses
+}
+
+/// The pattern of a branch and the source of its guard. Prism has a guard
+/// around its pattern, as if it were a modifier.
+priv fn unguarded(pattern: prism.Node, source: rn.source.SourceFile) -> (prism.Node, str) {
+    if pattern.as_if_node() is .Some(guard) && guard.if_keyword_loc() is .Some(keyword) && guard.statements() is .Some(guarded) {
+        return (guarded.body().at(0), source.text(keyword.start(), guard.predicate().location().end()))
+    }
+    if pattern.as_unless_node() is .Some(guard) && guard.statements() is .Some(guarded) {
+        return (guarded.body().at(0), source.text(guard.unless_keyword_loc().start(), guard.predicate().location().end()))
+    }
+    (pattern, "")
+}
+
+/// `pattern_identity`: the pattern's source, but for a hash or an alternation
+/// that of its parts, in any order.
+priv fn pattern_identity(pattern: prism.Node, guard: str, source: rn.source.SourceFile) -> str needs { std.sys.Env } {
+    let parts: Vec<prism.Node> = []
+    if pattern.as_alternation_pattern_node() is .Some(alternation) {
+        parts = [alternation.left(), alternation.right()]
+    } else if pattern.as_hash_pattern_node() is .Some(hash) && hash.constant().is_none() {
+        parts = hash.elements().iter()
+        if hash.rest() is .Some(rest) { parts.push(rest) }
+    } else {
+        let location = pattern.location()
+        return "${source.text(location.start(), location.end())}${guard}"
+    }
+    let sources = [source.text(it.location().start(), it.location().end()) for it in parts]
+    sources.sort()
+    "${array_to_s(sources)}${guard}"
+}
+
+/// `Array#to_s` of strings: `["a", "b"]`.
+priv fn array_to_s(items: [str]) -> str needs { std.sys.Env } {
+    let inspected = [std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.str_inspect(std.bytes.of_str(it), .Utf8)) for it in items]
+    "[${std.text.join(inspected, ", ")}]"
+}

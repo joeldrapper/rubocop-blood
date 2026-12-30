@@ -1,0 +1,240 @@
+namespace rn.cops.layout_space_around_keyword
+
+pub const COP_NAME: str = "Layout/SpaceAroundKeyword"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutSpaceAroundKeyword), notes: "Verified, 0 diffs: spec corpus (69), corpus own config (515), corpus src under SpaceBeforeBlockBraces no_space / no_space+disabled / Prism 3.4 / Prism 3.4+no_space (258 each), adversarial at default (2.7), 2.7/3.0/3.3/3.4 Prism (CRLF, BOM, UTF-8, binary, Shift_JIS, heredocs, directives, &., _1/it, not, super/yield, operator ancestors); -a/-A identical on all of those plus discourse (257 corrections). No own options; nothing goes to the bridge." }
+
+pub const AUTOCORRECTS: bool = true
+
+/// The nodes with keywords to check, besides the calls spelled `not`.
+const KEYWORD_NODES: [prism.Kind; 28] = [
+    .AndNode, .OrNode, .BlockNode, .LambdaNode, .BreakNode, .NextNode, .ReturnNode, .YieldNode, .DefinedNode,
+    .PreExecutionNode, .PostExecutionNode, .SuperNode, .ForwardingSuperNode, .CaseNode, .CaseMatchNode, .WhenNode,
+    .InNode, .EnsureNode, .RescueNode, .RescueModifierNode, .BeginNode, .ForNode, .IfNode, .UnlessNode, .WhileNode,
+    .UntilNode, .MatchPredicateNode, .MatchRequiredNode,
+]
+
+/// `ACCEPT_LEFT_PAREN`.
+const ACCEPT_LEFT_PAREN: [[u8]; 7] = [b"break", b"defined?", b"next", b"not", b"rescue", b"super", b"yield"]
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutSpaceAroundKeyword(Box.new(Configured { ruby: config.target_ruby_version(), unspaced_braces: unspaced_braces(config) })))
+}
+
+/// `block_brace_with_no_space_style?`'s test of `Layout/SpaceBeforeBlockBraces`.
+priv fn unspaced_braces(config: rn.config.config.Config) -> bool {
+    let .Some(options) = config.for_cop("Layout/SpaceBeforeBlockBraces") else { return false }
+    if options.get("Enabled") is .Some(enabled) && !enabled.truthy() { return false }
+    options.str("EnforcedStyle") == .Some("no_space")
+}
+
+@derive(Copy)
+pub struct Configured {
+    ruby: f64
+    /// A `{` may directly follow `super`.
+    unspaced_braces: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let check = Check { cop, source: file.source, offenses: [] }
+    for kind in KEYWORD_NODES {
+        for id in nodes.ids_of(kind) { check.node(nodes.node(id)) }
+    }
+    for id in nodes.ids_of(.CallNode) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(call) && not_keyword(call) is .Some(keyword) { check.keyword(keyword, .Some(node)) }
+    }
+    move check.offenses
+}
+
+/// `prefix_not?`.
+priv fn not_keyword(call: prism.CallNode) -> Option<prism.Location> {
+    if call.name().as_slice() != b"!" || call.receiver().is_none() { return .None }
+    call.message_loc().filter({ selector => selector.as_slice() == b"not" })
+}
+
+priv struct Check {
+    cop: Configured
+    source: view rn.source.SourceFile
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Checks the keywords RuboCop's `on_*` for the node checks.
+priv fn Check.node(mut check: Check, node: prism.Node) {
+    match node.kind() {
+        .IfNode => if node.as_if_node() is .Some(branch) && branch.if_keyword_loc() is .Some(keyword) {
+            check.keyword(keyword, .Some(node))
+            if branch.then_keyword_loc() is .Some(then) && then.as_slice() == b"then" { check.keyword(then, .Some(node)) }
+            if branch.subsequent() is .Some(next) && next.as_else_node() is .Some(clause) { check.keyword(clause.else_keyword_loc(), .Some(node)) }
+            if branch.end_keyword_loc() is .Some(end) && keyword.as_slice() != b"elsif" { check.end(end) }
+        }
+        .UnlessNode => if node.as_unless_node() is .Some(branch) {
+            check.keyword(branch.unless_keyword_loc(), .Some(node))
+            if branch.then_keyword_loc() is .Some(then) && then.as_slice() == b"then" { check.keyword(then, .Some(node)) }
+            if branch.else_clause() is .Some(clause) { check.keyword(clause.else_keyword_loc(), .Some(node)) }
+            if branch.end_keyword_loc() is .Some(end) { check.end(end) }
+        }
+        .CaseNode => if node.as_case_node() is .Some(case) {
+            check.keyword(case.case_keyword_loc(), .Some(node))
+            if case.else_clause() is .Some(clause) { check.keyword(clause.else_keyword_loc(), .Some(node)) }
+        }
+        .CaseMatchNode => if node.as_case_match_node() is .Some(case) {
+            check.keyword(case.case_keyword_loc(), .Some(node))
+            if case.else_clause() is .Some(clause) { check.keyword(clause.else_keyword_loc(), .Some(node)) }
+        }
+        .WhileNode => if node.as_while_node() is .Some(repeat) && !repeat.is_begin_modifier() {
+            check.keyword(repeat.while_keyword_loc(), .Some(node))
+            check.do_end(repeat.do_keyword_loc(), repeat.end_keyword_loc(), node)
+        }
+        .UntilNode => if node.as_until_node() is .Some(repeat) && !repeat.is_begin_modifier() {
+            check.keyword(repeat.until_keyword_loc(), .Some(node))
+            check.do_end(repeat.do_keyword_loc(), repeat.end_keyword_loc(), node)
+        }
+        .ForNode => if node.as_for_node() is .Some(repeat) { check.do_end(repeat.do_keyword_loc(), .Some(repeat.end_keyword_loc()), node) }
+        .BlockNode => if node.as_block_node() is .Some(block) { check.do_end(.Some(block.opening_loc()), .Some(block.closing_loc()), node) }
+        .LambdaNode => if node.as_lambda_node() is .Some(lambda) { check.do_end(.Some(lambda.opening_loc()), .Some(lambda.closing_loc()), node) }
+        .BeginNode => if node.as_begin_node() is .Some(begin) {
+            if begin.begin_keyword_loc() is .Some(keyword) { check.keyword(keyword, .Some(node)) }
+            if begin.begin_keyword_loc().is_some() && begin.end_keyword_loc() is .Some(end) { check.end(end) }
+            if begin.rescue_clause().is_some() && begin.else_clause() is .Some(clause) { check.keyword(clause.else_keyword_loc(), .None) }
+        }
+        .WhenNode | .InNode | .EnsureNode | .RescueNode | .RescueModifierNode => {
+            if only_keyword(node) is .Some(keyword) { check.keyword(keyword, .None) }
+        }
+        .AndNode | .OrNode => {
+            // Not `&&` and `||`.
+            if only_keyword(node) is .Some(operator) && std.text.is_ascii_alpha(operator.as_slice()[0]) { check.keyword(operator, .Some(node)) }
+        }
+        .MatchRequiredNode if check.cop.ruby >= 3.0 => {}
+        _ => if only_keyword(node) is .Some(keyword) { check.keyword(keyword, .Some(node)) }
+    }
+}
+
+/// The keyword of a node that has just one.
+priv fn only_keyword(node: prism.Node) -> Option<prism.Location> {
+    match node.kind() {
+        .AndNode => .Some(node.as_and_node()?.operator_loc())
+        .OrNode => .Some(node.as_or_node()?.operator_loc())
+        .BreakNode => .Some(node.as_break_node()?.keyword_loc())
+        .NextNode => .Some(node.as_next_node()?.keyword_loc())
+        .ReturnNode => .Some(node.as_return_node()?.keyword_loc())
+        .YieldNode => .Some(node.as_yield_node()?.keyword_loc())
+        .DefinedNode => .Some(node.as_defined_node()?.keyword_loc())
+        .PreExecutionNode => .Some(node.as_pre_execution_node()?.keyword_loc())
+        .PostExecutionNode => .Some(node.as_post_execution_node()?.keyword_loc())
+        .SuperNode => .Some(node.as_super_node()?.keyword_loc())
+        .ForwardingSuperNode => .Some(node.as_forwarding_super_node()?.keyword_loc())
+        .WhenNode => .Some(node.as_when_node()?.when_keyword_loc())
+        .InNode => .Some(node.as_in_node()?.in_keyword_loc())
+        .EnsureNode => .Some(node.as_ensure_node()?.ensure_keyword_loc())
+        .RescueNode => .Some(node.as_rescue_node()?.keyword_loc())
+        .RescueModifierNode => .Some(node.as_rescue_modifier_node()?.keyword_loc())
+        .MatchPredicateNode => .Some(node.as_match_predicate_node()?.keyword_loc())
+        .MatchRequiredNode => .Some(node.as_match_required_node()?.operator_loc())
+        _ => .None
+    }
+}
+
+/// `do`, and the `end` of a node that opens with one.
+priv fn Check.do_end(mut check: Check, opening: Option<prism.Location>, closing: Option<prism.Location>, node: prism.Node) {
+    let .Some(opening) = opening else { return }
+    if opening.as_slice() != b"do" { return }
+    check.keyword(opening, .Some(node))
+    if closing is .Some(end) { check.end(end) }
+}
+
+/// `check_end`: only the space before.
+priv fn Check.end(mut check: Check, keyword: prism.Location) {
+    if check.space_before_missing(keyword.start()) { check.report(keyword, true) }
+}
+
+/// `check_keyword`. `node` is the one whose ancestors may be operators, which
+/// the clauses of `case`, `begin` and the like cannot have. The base cop drops
+/// a second offense at the same range, so a keyword missing both spaces is
+/// only reported for the one before.
+priv fn Check.keyword(mut check: Check, keyword: prism.Location, node: Option<prism.Node>) {
+    if check.space_before_missing(keyword.start()) && !(node is .Some(operand) && preceded_by_operator(operand)) {
+        check.report(keyword, true)
+    } else if check.space_after_missing(keyword) {
+        check.report(keyword, false)
+    }
+}
+
+/// `space_before_missing?`: the character before is not in `[\s(|{\[;,*=]`.
+priv fn Check.space_before_missing(check: Check, begin: u64) -> bool {
+    if begin == 0 { return false }
+    if !separates(check.source.raw[begin - 1]) { return true }
+    if !check.source.encoding().transcodes() { return false }
+    // The byte may end a multibyte character (Shift_JIS has `|` and `{`
+    // there), so decode the line up to the keyword.
+    let text = check.source.text(rn.cops.util.line_start_of(check.source, begin), begin)
+    if text.is_empty() { return false }
+    let last = text.scalar_at(text.char_start_before(text.len()))
+    last >= 0x80 || !separates(last.to_u8())
+}
+
+priv fn separates(byte: u8) -> bool {
+    match byte {
+        '(' | '|' | '{' | '[' | ';' | ',' | '*' | '=' => true
+        _ => rn.cops.util.is_space(byte)
+    }
+}
+
+/// `space_after_missing?`: the character after is not in `[\s;,#\\)}\].]`, nor
+/// one that may follow this keyword.
+priv fn Check.space_after_missing(check: Check, keyword: prism.Location) -> bool {
+    let raw = check.source.raw
+    let end = keyword.end()
+    if end == raw.len() { return false }
+    let name = keyword.as_slice()
+    match raw[end] {
+        ';' | ',' | '#' | '\\' | ')' | '}' | ']' | '.' => false
+        '(' => !std.slice.any(ACCEPT_LEFT_PAREN, { accepted => accepted == name })
+        '[' => name != b"super" && name != b"yield"
+        '&' => !raw[end..].starts_with(b"&.")
+        ':' => name != b"super" || !raw[end..].starts_with(b"::")
+        // Only `super` can have a brace there; after any other keyword it is
+        // a hash.
+        '{' => !check.cop.unspaced_braces || name != b"super"
+        byte => !rn.cops.util.is_space(byte)
+    }
+}
+
+/// `preceded_by_operator?`: climbs past plain method calls, which bind more
+/// tightly than operators, to an operator the node is an operand of.
+priv fn preceded_by_operator(operand: prism.Node) -> bool {
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(operand.t)
+    let child = operand.index()
+    // Parser's `block` is the parent of the call it is given to.
+    if operand.kind() == .BlockNode { child = nodes.parent(child) ?? child }
+    while nodes.parent(child) is .Some(parent) {
+        let node = nodes.node(parent)
+        match node.kind() {
+            .AndNode | .OrNode | .RangeNode | .IndexTargetNode => return true
+            // `a[i] += b` holds a `send` of `[]`, without the value.
+            .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => return nodes.end(child) != nodes.end(parent)
+            .ArgumentsNode => {}
+            _ => {
+                let .Some(call) = node.as_call_node() else { return false }
+                // The `=~` that assigns named captures is no `send`, and nor
+                // is a call with `&.`.
+                if call.is_safe_navigation() || !nodes.entered(parent) { return false }
+                if rn.cops.util.nil_methods.operator_method(call.name().as_slice()) { return true }
+                if rn.shapes.literal_block(call).is_some() { return false }
+            }
+        }
+        child = parent
+    }
+    false
+}
+
+priv fn Check.report(mut check: Check, keyword: prism.Location, before: bool) {
+    let begin = keyword.start()
+    let end = keyword.end()
+    let corrector = rn.corrector.Corrector.new(check.source.raw.len())
+    let _ = if before { corrector.insert_before(begin, end, " ") } else { corrector.insert_after(begin, end, " ") }
+    let side = if before { "before" } else { "after" }
+    let message = "Space ${side} keyword `${std.text.from_utf8_lossy(keyword.as_slice())}` is missing."
+    check.offenses.push(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_with(move corrector))
+}

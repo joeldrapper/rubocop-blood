@@ -1,0 +1,361 @@
+/// `File.fnmatch?` and `Dir.glob`, ported from Ruby 3.3's `dir.c`
+/// (UTF-8 paths, no case folding: the flags RuboCop uses).
+namespace rn.config.fnmatch
+
+pub const FNM_NOESCAPE: u32 = 0x01
+pub const FNM_PATHNAME: u32 = 0x02
+pub const FNM_DOTMATCH: u32 = 0x04
+pub const FNM_EXTGLOB: u32 = 0x10
+
+/// `File.fnmatch?(pattern, path, flags)`.
+pub fn fnmatch(pattern: str, path: str, flags: u32) -> bool {
+    if !may_match(pattern, path) { return false }
+    if flags & FNM_EXTGLOB == 0 || !pattern.contains("{") { return matches(pattern, path, flags) }
+    expansions(pattern, flags).any({ expanded => matches(expanded, path, flags) })
+}
+
+/// Whether `path` starts and ends with the pattern's literal head and tail, as a
+/// match does (and one of any expansion of its braces). Most patterns, like
+/// `/app/tmp/**/*` and `**/*.rb`, fail on that alone.
+pub fn may_match(pattern: str, path: str) -> bool { has_head(pattern, path) && has_tail(pattern, path) }
+
+/// Whether `s` starts with the part of the pattern before its first wildcard,
+/// bracket, escape or brace.
+priv fn has_head(pattern: [u8], s: [u8]) -> bool {
+    let len = std.num.min(pattern.len(), s.len())
+    let i: u64 = 0
+    while i < len && pattern[i] == s[i] { i += 1 }
+    i == pattern.len() || is_special(pattern[i])
+}
+
+/// Whether `s` ends with the part of the pattern after its last wildcard,
+/// bracket, escape, brace or slash.
+priv fn has_tail(pattern: [u8], s: [u8]) -> bool {
+    let tail = pattern.len()
+    while tail > 0 && !is_special(pattern[tail - 1]) && pattern[tail - 1] != '/' { tail -= 1 }
+    let len = pattern.len() - tail
+    len <= s.len() && std.bytes.eq(pattern[tail..], s[s.len() - len..])
+}
+
+priv fn is_special(c: u8) -> bool { c is '*' | '?' | '[' | ']' | '\\' | '{' | '}' }
+
+/// `fnmatch()` of `dir.c`: segment by segment, a `**/` taking any number of
+/// directories.
+priv fn matches(p: [u8], s: [u8], flags: u32) -> bool {
+    if flags & FNM_PATHNAME == 0 { return match_segment(p, 0, s, 0, flags).0 }
+    let pi: u64 = 0
+    let si: u64 = 0
+    // Where the pattern goes on after the last `**/`, and the directory it
+    // was last tried from.
+    let resume: Option<u64> = .None
+    let tried: u64 = 0
+    loop {
+        if is_recursive(p, pi) {
+            while is_recursive(p, pi) { pi += 3 }
+            resume = .Some(pi)
+            tried = si
+        }
+        let (matched, p_end, s_end) = match_segment(p, pi, s, si, flags)
+        if matched {
+            let next = segment_end(s, s_end)
+            if at(p, p_end) == 0 && at(s, next) == 0 { return true }
+            if at(p, p_end) != 0 && at(s, next) != 0 {
+                pi = p_end + 1
+                si = next + 1
+                continue
+            }
+        }
+        let .Some(again) = resume else { return false }
+        if flags & FNM_DOTMATCH == 0 && at(s, tried) == '.' { return false }
+        let slash = segment_end(s, tried)
+        if at(s, slash) == 0 { return false }
+        pi = again
+        tried = slash + 1
+        si = tried
+    }
+}
+
+priv fn is_recursive(p: [u8], i: u64) -> bool { at(p, i) == '*' && at(p, i + 1) == '*' && at(p, i + 2) == '/' }
+
+priv fn segment_end(s: [u8], from: u64) -> u64 {
+    let end = from
+    while !is_end(s, end, true) { end += char_len(s, end) }
+    end
+}
+
+/// `fnmatch_helper()`: matches one path segment (or the whole string
+/// without FNM_PATHNAME). Returns whether it did, and the positions reached.
+priv fn match_segment(p: [u8], p_from: u64, s: [u8], s_from: u64, flags: u32) -> (bool, u64, u64) {
+    let pathname = flags & FNM_PATHNAME != 0
+    let pi = p_from
+    let si = s_from
+    // Where the pattern goes on after the last `*`, and what it last took.
+    let resume: Option<u64> = .None
+    let tried: u64 = 0
+    if flags & FNM_DOTMATCH == 0 && at(s, si) == '.' && at(p, unescaped(p, pi, flags)) != '.' { return (false, pi, si) }
+    loop {
+        let c = at(p, pi)
+        if c == '*' {
+            while at(p, pi) == '*' { pi += 1 }
+            if is_end(p, unescaped(p, pi, flags), pathname) { return (true, unescaped(p, pi, flags), si) }
+            if is_end(s, si, pathname) { return (false, pi, si) }
+            resume = .Some(pi)
+            tried = si
+            continue
+        }
+        if c is '?' | '[' {
+            if is_end(s, si, pathname) { return (false, pi, si) }
+            let after = if c == '?' { Option.Some(pi + 1) } else { match_bracket(p, pi + 1, s, si, flags) }
+            if after is .Some(next) {
+                pi = next
+                si += char_len(s, si)
+                continue
+            }
+        } else {
+            pi = unescaped(p, pi, flags)
+            if is_end(s, si, pathname) { return (is_end(p, pi, pathname), pi, si) }
+            if !is_end(p, pi, pathname) {
+                let len = char_len(p, pi)
+                if same(p, pi, s, si, len) {
+                    pi += len
+                    si += len
+                    continue
+                }
+            }
+        }
+        // The `*` takes one more character.
+        let .Some(again) = resume else { return (false, pi, si) }
+        pi = again
+        tried += char_len(s, tried)
+        si = tried
+    }
+}
+
+/// `bracket()`: the index after the `]` when the character at `si` is in the
+/// set, or with `!` or `^` when it is not.
+priv fn match_bracket(p: [u8], start: u64, s: [u8], si: u64, flags: u32) -> Option<u64> {
+    let negated = at(p, start) is '!' | '^'
+    let pi = if negated { start + 1 } else { start }
+    let found = false
+    while at(p, pi) != ']' {
+        let first = unescaped(p, pi, flags)
+        if at(p, first) == 0 { return .None }
+        let first_len = char_len(p, first)
+        pi = first + first_len
+        if pi >= p.len() { return .None }
+        if p[pi] != '-' || at(p, pi + 1) == ']' {
+            found = found || same(p, first, s, si, first_len)
+            continue
+        }
+        let last = unescaped(p, pi + 1, flags)
+        if at(p, last) == 0 { return .None }
+        let last_len = char_len(p, last)
+        pi = last + last_len
+        let c = codepoint(s, si)
+        found = found || same(p, first, s, si, first_len) || same(p, last, s, si, last_len) || c >= codepoint(p, first) && c <= codepoint(p, last)
+    }
+    if found == negated { .None } else { .Some(pi + 1) }
+}
+
+/// The byte at `i`, 0 past the end.
+priv fn at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+priv fn is_end(b: [u8], i: u64, pathname: bool) -> bool {
+    let c = at(b, i)
+    c == 0 || pathname && c == '/'
+}
+
+/// Past the backslash at `i`, if it escapes.
+priv fn unescaped(p: [u8], i: u64, flags: u32) -> u64 { if flags & FNM_NOESCAPE == 0 && at(p, i) == '\\' { i + 1 } else { i } }
+
+/// The length of the character at `i`, which may be cut short.
+priv fn char_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    let len: u64 = if c >> 5 == 0x6 { 2 } else if c >> 4 == 0xe { 3 } else if c >> 3 == 0x1e { 4 } else { 1 }
+    std.num.min(len, b.len() - i)
+}
+
+/// The character at `i`, which starts a valid sequence or is taken as a byte.
+priv fn codepoint(b: [u8], i: u64) -> u32 {
+    let .Ok(decoded) = try std.bytes.decode_utf8_at(b, i) else { return b[i].to_u32() }
+    decoded.c + 0u32
+}
+
+/// Whether the `len` bytes of `p` from `pi` are next in `s` at `si`.
+priv fn same(p: [u8], pi: u64, s: [u8], si: u64, len: u64) -> bool {
+    len <= s.len() - si && std.bytes.eq(p[pi..pi + len], s[si..si + len])
+}
+
+/// `ruby_brace_expand()`: every expansion of the pattern's braces, in order. A
+/// pattern with an unbalanced `{` expands to nothing.
+priv fn expansions(pattern: str, flags: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    expand_into(pattern, flags, mut out)
+    move out
+}
+
+priv fn expand_into(pattern: str, flags: u32, mut out: Vec<str>) {
+    let .Some((open, close)) = outer_braces(pattern, flags) else {
+        out.push(pattern.clone())
+        return
+    }
+    let from = open + 1
+    while from <= close {
+        let to = alternative_end(pattern, from, close, flags)
+        expand_into("${pattern[..open]}${pattern[from..to]}${pattern[close + 1..]}", flags, mut out)
+        from = to + 1
+    }
+}
+
+/// The first `{` and the `}` that closes it, or the end of the pattern (so
+/// that no alternative is found) when none does.
+priv fn outer_braces(p: [u8], flags: u32) -> Option<(u64, u64)> {
+    let open: Option<u64> = .None
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p[i]
+        if c == '{' {
+            if depth == 0 { open = .Some(i) }
+            depth += 1
+        } else if c == '}' && depth > 0 {
+            depth -= 1
+            if depth == 0 { return .Some((open ?? 0, i)) }
+        }
+        i = unescaped(p, i, flags)
+        if i < p.len() { i += char_len(p, i) }
+    }
+    if open.is_some() { .Some((0, 0)) } else { .None }
+}
+
+/// Where the alternative that begins at `from` ends: at the next comma outside
+/// nested braces, or at `close`.
+priv fn alternative_end(p: [u8], from: u64, close: u64, flags: u32) -> u64 {
+    let depth: i64 = 0
+    let i = from
+    while i < close && !(p[i] == ',' && depth == 0) {
+        if p[i] == '{' { depth += 1 }
+        if p[i] == '}' { depth -= 1 }
+        i = unescaped(p, i, flags)
+        if i < close { i += char_len(p, i) }
+    }
+    std.num.min(i, close)
+}
+
+/// `Dir.glob(pattern, flags)`: results in Ruby's order (depth first, each
+/// directory's entries sorted bytewise), relative patterns relative to the
+/// process's working directory. `**/` neither follows symlinks nor enters
+/// hidden directories without FNM_DOTMATCH.
+pub fn glob(pattern: str, flags: u32) -> Vec<str> needs { std.sys.Fs } { glob_from("", pattern, flags) }
+
+/// `Dir.glob` with relative patterns resolved against `cwd` (results stay
+/// relative, as Ruby returns them).
+pub fn glob_from(cwd: str, pattern: str, flags: u32) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for expanded in expansions(pattern, flags) {
+        let segments = [part.clone() for part in expanded.split("/") if !part.is_empty()]
+        let root = if expanded.starts_with("/") { "/" } else { "" }
+        let search = Glob { cwd: cwd.clone(), flags, dir_only: expanded.ends_with("/"), found: [] }
+        if segments.is_empty() {
+            if !root.is_empty() { found.push(root) }
+            continue
+        }
+        search.walk(root, segments)
+        found.append_move(move search.found)
+    }
+    move found
+}
+
+priv struct Glob {
+    cwd: str
+    flags: u32
+    /// The pattern ends with a slash.
+    dir_only: bool
+    found: Vec<str>
+}
+
+/// Collects what the segments match below `base`.
+priv fn Glob.walk(mut g: Glob, base: str, segments: [str]) needs { std.sys.Fs } {
+    let segment = segments[0]
+    let rest = segments[1..]
+    if segment == "**" && rest.len() > 0 {
+        // No directory, then each one below.
+        g.walk(base, rest)
+        for name in sorted_entries(g.real(base)) {
+            if g.flags & FNM_DOTMATCH == 0 && name.starts_with(".") { continue }
+            let path = join(base, name)
+            if is_dir_itself(g.real(path)) { g.walk(path, segments) }
+        }
+    } else if !has_magic(segment, g.flags) {
+        let path = join(base, without_backslashes(segment, g.flags))
+        if rest.len() > 0 || g.dir_only || exists(g.real(path)) { g.reach(path, rest) }
+    } else if is_dir(g.real(base)) {
+        let flags = (g.flags & ~FNM_EXTGLOB) | FNM_PATHNAME
+        for name in sorted_entries(g.real(base)) {
+            if fnmatch(segment, name, flags) { g.reach(join(base, name), rest) }
+        }
+    }
+}
+
+/// Goes on from a path one segment matched.
+priv fn Glob.reach(mut g: Glob, path: str, rest: [str]) needs { std.sys.Fs } {
+    if rest.is_empty() && !g.dir_only {
+        g.found.push(path.clone())
+    } else if is_dir(g.real(path)) {
+        if rest.is_empty() { g.found.push("${path}/") } else { g.walk(path, rest) }
+    }
+}
+
+/// `path` as the process reaches it.
+priv fn Glob.real(g: Glob, path: str) -> str {
+    if path.starts_with("/") { return path.clone() }
+    let real = join(g.cwd, path)
+    if real.is_empty() { "." } else { real }
+}
+
+priv fn join(base: str, name: str) -> str {
+    let slash = if base.is_empty() || name.is_empty() || base.ends_with("/") { "" } else { "/" }
+    "${base}${slash}${name}"
+}
+
+priv fn has_magic(segment: [u8], flags: u32) -> bool {
+    let i: u64 = 0
+    while i < segment.len() {
+        if segment[i] is '*' | '?' | '[' { return true }
+        i = unescaped(segment, i, flags) + 1
+    }
+    false
+}
+
+priv fn without_backslashes(segment: str, flags: u32) -> str {
+    if !segment.contains("\\") { return segment.clone() }
+    let bytes: [u8] = segment
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        i = unescaped(bytes, i, flags)
+        if i < bytes.len() { out.push(bytes[i]) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The names in a directory, sorted bytewise; none when it can't be read.
+priv fn sorted_entries(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(listing) = rn.rstring.list_dir(rn.rstring.fs_bytes(dir)) else { return [] }
+    if listing.invalid.is_empty() {
+        let names = [entry.name.clone() for entry in listing.entries]
+        names.sort()
+        return move names
+    }
+    let raw = [std.bytes.of_str(entry.name) for entry in listing.entries]
+    raw.append_cloned(listing.invalid)
+    rn.rstring.sorted_names(move raw)
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(rn.rstring.fs_path(path))) is .Ok(stat) && stat.kind == .Dir }
+
+/// Whether the path is a directory and not a symlink to one.
+priv fn is_dir_itself(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_os(rn.rstring.fs_path(path))) is .Ok(stat) && stat.kind == .Dir }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_os(rn.rstring.fs_path(path))).is_ok() }

@@ -1,0 +1,245 @@
+namespace rn.cops.style_hash_conversion
+
+pub const COP_NAME: str = "Style/HashConversion"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleHashConversion), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (94 offenses), 5 repos src/default (rails 41, discourse 17, sinatra 1), edge cases (AllowSplatArgument true/false/nil, Ruby 2.7/3.3/3.4, CRLF, Latin-1, Shift_JIS, binary, op-assign `Hash[x] += 1`, super/yield/setter/operator parents, block-pass, anonymous `*`/`**`/`&`); `a.+Hash[x, y]` raises ClobberingError upstream: same cop error. Verified: native under RUBOCOP_NATIVE_EXPECT_NATIVE for AllowSplatArgument true/false/nil; copdiff spec+default+src 158/158 0 diffs; difftest specs 94/94 and 5 repos src/default 0 diffs, -a/-A 0 correction diffs; edge dir (9 configs: AllowSplatArgument x Ruby 2.7/3.3/3.4; CRLF, Latin-1, Shift_JIS, multibyte idents, comment/heredoc args, csend, numblock/itblock receivers, nested Hash[], op-assign, super/yield/setter/operator/block-pass parents, `.==Hash[...]`/`a.+Hash[...]` ClobberingError) 0 diffs incl. -a/-A; binary source compared via emacs output and corrected bytes (upstream JSON formatter fails on invalid UTF-8)" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG_TO_H: str = "Prefer `ary.to_h` to `Hash[ary]`."
+const MSG_LITERAL_MULTI_ARG: str = "Prefer literal hash to `Hash[arg1, arg2, ...]`."
+const MSG_LITERAL_HASH_ARG: str = "Prefer literal hash to `Hash[key: value, ...]`."
+const MSG_SPLAT: str = "Prefer `array_of_pairs.to_h` to `Hash[*array]`."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config.fetch('AllowSplatArgument', true)`
+    let allow_splat = options.is_on_by_default("AllowSplatArgument")
+    .Ok(.StyleHashConversion(Box.new(Configured { allow_splat })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    allow_splat: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let checker = Checker { file, allow_splat: cop.allow_splat, ignored: [], offenses: [] }
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode]) {
+        if hash_send(nodes.node(id)) is .Some(send) { checker.check(send) }
+    }
+    move checker.offenses
+}
+
+/// A `Hash[...]` send, or the one that `Hash[...] ||= value` reads.
+struct HashSend {
+    node: prism.Node
+    begin: u64
+    end: u64
+    arguments: Vec<prism.Node>
+}
+
+priv fn hash_send(node: prism.Node) -> Option<HashSend> {
+    let (receiver, safe_navigation, end, arguments, block) = if node.as_call_node() is .Some(call) {
+        if call.name().as_slice() != b"[]" { return .None }
+        (call.receiver(), call.is_safe_navigation(), rn.shapes.send_range(call).1, call.arguments(), call.block())
+    } else if node.as_index_operator_write_node() is .Some(write) {
+        (write.receiver(), write.is_safe_navigation(), write.closing_loc().end(), write.arguments(), as_node(write.block()))
+    } else if node.as_index_or_write_node() is .Some(write) {
+        (write.receiver(), write.is_safe_navigation(), write.closing_loc().end(), write.arguments(), as_node(write.block()))
+    } else {
+        let write = node.as_index_and_write_node()?
+        (write.receiver(), write.is_safe_navigation(), write.closing_loc().end(), write.arguments(), as_node(write.block()))
+    }
+    if safe_navigation || !rn.shapes.is_global_const(receiver?, [b"Hash"]) { return .None }
+    let given: Vec<prism.Node> = []
+    if arguments is .Some(arguments) { given = arguments.arguments().iter() }
+    if block is .Some(block) && block.kind() == .BlockArgumentNode { given.push(block) }
+    .Some(HashSend { node, begin: node.location().start(), end, arguments: move given })
+}
+
+priv fn as_node(block: Option<prism.BlockArgumentNode>) -> Option<prism.Node> { .Some(block?.as_node()) }
+
+struct Checker {
+    file: view rn.cops.FileContext
+    allow_splat: bool
+    /// Ranges of the sends handled so far (`ignore_node`).
+    ignored: Vec<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `on_send`
+priv fn Checker.check(mut checker: Checker, send: HashSend) needs { rn.cops.Report } {
+    if checker.ignored.any({ range => range.0 <= send.begin && range.1 >= send.end }) { return }
+    let finished = if send.arguments.len() == 1 { checker.check_argument(send) } else { checker.check_pairs(send) }
+    // `ignore_node` is not reached when the callback raises.
+    if finished { checker.ignored.push((send.begin, send.end)) }
+}
+
+/// `single_argument`: false when RuboCop's callback raises.
+priv fn Checker.check_argument(mut checker: Checker, send: HashSend) -> bool needs { rn.cops.Report } {
+    let argument = send.arguments[0]
+    match argument.kind() {
+        .HashNode => {
+            let literal: Vec<u8> = []
+            checker.push_source(argument, mut literal)
+            checker.replace_with_literal(send, MSG_LITERAL_HASH_ARG, literal)
+        }
+        .KeywordHashNode => {
+            let literal = std.bytes.of_str("{")
+            checker.push_source(argument, mut literal)
+            literal.push('}')
+            checker.replace_with_literal(send, MSG_LITERAL_HASH_ARG, literal)
+        }
+        .SplatNode => {
+            if !checker.allow_splat { checker.offenses.push(rn.offense.Offense.new(COP_NAME, MSG_SPLAT.clone(), send.begin, send.end)) }
+            true
+        }
+        _ => {
+            checker.offenses.push(checker.to_h(send, argument))
+            true
+        }
+    }
+}
+
+priv fn Checker.to_h(checker: Checker, send: HashSend, argument: prism.Node) -> rn.offense.Offense {
+    let offense = rn.offense.Offense.new(COP_NAME, MSG_TO_H.clone(), send.begin, send.end)
+    if zip_without_argument(argument) is .Some(zip) {
+        let corrector = rn.corrector.Corrector.new(checker.file.source.raw.len())
+        if zip.closing_loc() is .Some(closing) {
+            let _ = corrector.insert_before(closing.start(), closing.end(), "[]")
+        } else {
+            let (begin, end) = rn.shapes.send_range(zip)
+            let _ = corrector.insert_after(begin, end, "([])")
+        }
+        return (move offense).corrected_with(move corrector)
+    }
+    let replacement: Vec<u8> = []
+    if requires_parens(argument) {
+        replacement.push('(')
+        checker.push_source(argument, mut replacement)
+        replacement.push(')')
+    } else {
+        checker.push_source(argument, mut replacement)
+    }
+    replacement.push_str(".to_h")
+    (move offense).corrected_by([rn.offense.Edit.replace(send.begin, send.end, move replacement)])
+}
+
+/// `multi_argument`: false when RuboCop's callback raises.
+priv fn Checker.check_pairs(mut checker: Checker, send: HashSend) -> bool needs { rn.cops.Report } {
+    let arguments = send.arguments
+    if arguments.any({ argument => argument.as_splat_node() is .Some(splat) && splat.expression().is_some() }) { return true }
+    if arguments.len() % 2 == 1 {
+        checker.offenses.push(rn.offense.Offense.new(COP_NAME, MSG_LITERAL_MULTI_ARG.clone(), send.begin, send.end))
+        return true
+    }
+    let literal = std.bytes.of_str("{")
+    for i in 0..arguments.len() {
+        if i > 0 { literal.push_str(if i % 2 == 1 { " => " } else { ", " }) }
+        checker.push_source(arguments[i], mut literal)
+    }
+    literal.push('}')
+    checker.replace_with_literal(send, MSG_LITERAL_MULTI_ARG, literal)
+}
+
+/// Appends `node.source` as RuboCop's buffer has it.
+priv fn Checker.push_source(checker: Checker, node: prism.Node, mut out: Vec<u8>) {
+    checker.file.source.buffer_bytes(node.location().start(), node.location().end(), mut out)
+}
+
+/// An offense whose corrector block may raise `Parser::ClobberingError`
+/// (`add_parentheses` inserting `(` inside the replaced node, as in
+/// `a.+Hash[x, y]`): `Commissioner` rescues it and the offense is lost. The block
+/// only runs on enabled lines. False when it raises.
+priv fn Checker.replace_with_literal(mut checker: Checker, send: HashSend, message: str, literal: [u8]) -> bool needs { rn.cops.Report } {
+    let file = checker.file
+    let offense = rn.offense.Offense.new(COP_NAME, message.clone(), send.begin, send.end)
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    if corrector.replace(send.begin, send.end, literal).is_ok() && add_parentheses_to_parent_call(file, send, mut corrector) {
+        checker.offenses.push((move offense).corrected_with(move corrector))
+        return true
+    }
+    if !file.enabled_lines(COP_NAME, send.begin, send.end) {
+        checker.offenses.push(move offense)
+        return true
+    }
+    let (line, column) = file.source.line_index().line_col(send.begin)
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
+    false
+}
+
+/// `add_parentheses_to_parent_call`, for the nearest node around the send that
+/// starts elsewhere; false when the corrector raises.
+priv fn add_parentheses_to_parent_call(file: rn.cops.FileContext, send: HashSend, mut corrector: rn.corrector.Corrector) -> bool {
+    let nodes = file.nodes()
+    for ancestor in nodes.ancestors(send.node.index()) {
+        let parent = nodes.node(ancestor)
+        if !nodes.entered(ancestor) || parent.location().start() == send.begin { continue }
+        let .Some(call) = open_call(parent) else { return true }
+        return add_parentheses(file.source, call, mut corrector)
+    }
+    true
+}
+
+/// A call, `super` or `yield` without parentheses.
+@derive(Copy)
+struct OpenCall {
+    selector_end: u64
+    end: u64
+    has_arguments: bool
+}
+
+priv fn open_call(node: prism.Node) -> Option<OpenCall> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            let operator_syntax = call.equal_loc().is_some() || (call.call_operator_loc().is_none() && rn.cops.util.nil_methods.operator_method(call.name().as_slice()))
+            if operator_syntax || is_parenthesized(call) { return .None }
+            .Some(OpenCall { selector_end: call.message_loc()?.end(), end: rn.shapes.send_range(call).1, has_arguments: rn.shapes.has_parser_args(call) })
+        }
+        .SuperNode => {
+            let call = node.as_super_node()?
+            if call.rparen_loc().is_some() { return .None }
+            let selector_end = call.keyword_loc().end()
+            let end = selector_end
+            if call.arguments() is .Some(arguments) { end = arguments.location().end() }
+            if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { end = block.location().end() }
+            .Some(OpenCall { selector_end, end, has_arguments: end > selector_end })
+        }
+        .YieldNode => {
+            let call = node.as_yield_node()?
+            if call.rparen_loc().is_some() { return .None }
+            .Some(OpenCall { selector_end: call.keyword_loc().end(), end: node.location().end(), has_arguments: call.arguments().is_some() })
+        }
+        _ => .None
+    }
+}
+
+/// `Util#add_parentheses`
+priv fn add_parentheses(source: rn.source.SourceFile, call: OpenCall, mut corrector: rn.corrector.Corrector) -> bool {
+    if !call.has_arguments { return corrector.insert_after(call.end, call.end, "()").is_ok() }
+    // `selector.end.resize(1)`: one character of Parser's buffer (in the source
+    // encoding; a CRLF is one `\n` there).
+    let next = rn.cops.util.byte_at_char(source, source.line_index().char_offset(call.selector_end) + 1)
+    let next = std.num.min(next, source.raw.len())
+    corrector.remove(call.selector_end, next).is_ok() && corrector.insert_before(call.selector_end, next, "(").is_ok() && corrector.insert_after(call.end, call.end, ")").is_ok()
+}
+
+/// `parenthesized?`: `loc.end` is a `)`.
+priv fn is_parenthesized(call: prism.CallNode) -> bool { call.closing_loc() is .Some(closing) && closing.as_slice() == b")" }
+
+/// `use_zip_method_without_argument?`: a `send` (not `csend`, not a block) of `zip`.
+priv fn zip_without_argument(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"zip" || call.is_safe_navigation() || call.arguments().is_some() || call.block().is_some() { return .None }
+    .Some(call)
+}
+
+/// `requires_parens?`
+priv fn requires_parens(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) {
+        return rn.shapes.literal_block(call).is_none() && call.name().as_slice() != b"[]" && rn.shapes.has_parser_args(call) && !is_parenthesized(call)
+    }
+    node.kind() == .AndNode || node.kind() == .OrNode
+}

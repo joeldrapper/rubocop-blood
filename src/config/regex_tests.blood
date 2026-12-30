@@ -1,0 +1,110 @@
+namespace rn.config.regex
+
+test "doubts case insensitive constructs onigmo folds differently" {
+    assert icase_doubt(r"[\W_]", 1)
+    assert icase_doubt(r"[a\h]", 1)
+    assert icase_doubt(r"[^a]", 1)
+    assert icase_doubt(r"[[:alpha:]]", 1)
+    assert icase_doubt(r"[a[b]]", 1)
+    assert icase_doubt(r"[a-z&&[^aeiou]]", 1)
+    assert icase_doubt(r"(?i)[\w]", 0)
+    assert icase_doubt(r"(?mi:[^a])", 0)
+    assert icase_doubt("stra\u{DF}e", 1)
+    assert !icase_doubt(r"[\W_]", 0)
+    assert !icase_doubt(r"master", 1)
+    assert !icase_doubt(r"[a-z]\w+", 1)
+    assert !icase_doubt(r"[\]a]", 1)
+    assert !icase_doubt(r"(?-i)[^a]", 0)
+}
+
+fn check_escape(escape: str, byte: u8) {
+    assert high_byte_escape(escape) == .Some((byte, escape.len()))
+}
+
+test "decodes high byte escapes like onigmo" {
+    // The byte each matches in Ruby 3.3.6 (`Regexp.new(s, 32)`).
+    check_escape("M-\\n", 0x8a)
+    check_escape("M-a", 0xe1)
+    check_escape("M-\\C-a", 0x81)
+    check_escape("M-\\ca", 0x81)
+    check_escape("C-\\M-a", 0x81)
+    check_escape("c\\M-a", 0x81)
+    check_escape("M-\\\\", 0xdc)
+    check_escape("M-\\x41", 0xc1)
+    check_escape("M-\\101", 0xc1)
+    check_escape("M-\\C-?", 0x9f)
+    check_escape("xE9", 0xe9)
+    check_escape("351", 0xe9)
+    assert high_byte_escape("x41") == .None
+    assert high_byte_escape("C-a") == .None
+}
+
+test "finds special folds in text" {
+    assert has_special_fold("Stra\u{DF}e")
+    assert has_special_fold("ma\u{FB06}er")
+    assert has_special_fold("\u{212A}elvin")
+    assert has_special_fold("\u{130}")
+    assert !has_special_fold("caf\u{E9} master")
+}
+
+fn m(re: str, opts: i64, s: str) -> bool needs { rx.Cache } { rx.ruby(re, opts).is_match(s) }
+
+test "ascii classes like ruby" {
+    provide { rx.Cache } {
+        assert m(r"\A\d\z", 0, "1")
+        assert !m(r"\A\d\z", 0, "\u{0661}")
+        assert m(r"\A[[:alpha:]]\z", 0, "é")
+        assert m(r"a.b", 4, "a\nb")
+        assert !m(r"a.b", 0, "a\nb")
+    }
+}
+
+test "character sets like onigmo" {
+    provide { rx.Cache } {
+        // Each checked against Ruby 3.3.6.
+        assert !m(r"\w", 0, "é")
+        assert m(r"\W", 0, "é")
+        assert !m(r"a\b", 0, "aé") // `\b` is Unicode
+        assert !m(r"a\b", 0, "a²")
+        assert m(r"a\B", 0, "aé")
+        assert m(r"\p{Word}", 0, "é")
+        assert m(r"[[:word:]]", 0, "é")
+        assert m(r"[[:digit:]]", 0, "\u{0661}")
+        assert !m(r"\d", 0, "\u{0661}")
+        assert m(r"[[:space:]]", 0, "\u{3000}")
+        assert !m(r"\s", 0, "\u{3000}")
+        assert m(r"\s", 0, "\u{0B}")
+        assert !m(r"[\w]", 0, "é")
+        assert m(r"[^\W]", 0, "a") && !m(r"[^\W]", 0, "é")
+        assert !m(r"[\w&&[^_]]", 0, "_")
+        // Not case-folded: KELVIN SIGN and LONG S.
+        assert !m(r"\w", 1, "\u{212A}")
+        assert m(r"\W", 1, "\u{212A}")
+        assert !m(r"\w", 1, "\u{017F}")
+        assert m(r"\w", 1, "K")
+        // `(?u)`, `(?a)`, `(?d)`.
+        assert m(r"(?u)\w", 0, "é")
+        assert m(r"(?u:\w)", 0, "é")
+        assert !m(r"(?u:x)\w", 0, "xé")
+        assert m(r"(?a)a\b", 0, "aé")
+        assert rx.compile(r"(?-u)x", 0).is_err()
+        assert m(r"(?u-i)\w", 0, "é")
+        // Extended mode: comments and whitespace.
+        assert m("a # [\n b", 2, "ab")
+        assert m(r"(?#[)\w", 0, "a")
+        assert !m(r"(?#a\)(?u)\w", 0, "é") && m(r"(?#a\)(?u)\w", 0, "a")
+        assert m(r"(?#a\\)x", 0, "x")
+        // A literal `]` first in a class.
+        assert m(r"[]a]", 0, "]")
+    }
+}
+
+test "translation" {
+    assert translate(r"\w+", false, false) == "[a-zA-Z0-9_]+"
+    assert translate(r"\w", true, false) == "(?-i:[a-zA-Z0-9_])"
+    assert translate(r"[\d.]", false, false) == "[0-9.]"
+    assert translate(r"\\w", false, false) == r"\\w"
+    assert translate(r"(?mu)\w", false, false) == r"(?m)\w"
+    assert translate(r"(?u:\w)\w", false, false) == r"(?:\w)[a-zA-Z0-9_]"
+    assert translate(r"\p{Word}\b", false, false) == r"\p{Word}\b"
+}

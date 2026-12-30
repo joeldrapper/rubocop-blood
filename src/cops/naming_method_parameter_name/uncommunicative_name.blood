@@ -1,0 +1,150 @@
+/// The mixin `UncommunicativeName`, which checks the names of parameters.
+namespace rn.cops.naming_method_parameter_name.uncommunicative_name
+
+pub struct Rules {
+    cop_name: str
+    /// What a message calls a parameter, when it starts with that.
+    name_type: str
+    allowed: Names
+    forbidden: Names
+    allow_numbers: bool
+    min_length: i64
+}
+
+/// What a list of names includes: an Array its elements, a String its
+/// substrings.
+enum Names {
+    List(Vec<str>)
+    Text(str)
+}
+
+/// The cop's options. `Err` for values that upstream would raise on.
+pub fn rules(options: rn.config.config.CopConfig, move cop_name: str, move name_type: str) -> Result<Rules, str> {
+    let .Some(min_length) = options.int("MinNameLength") else { return .Err("MinNameLength is not an integer") }
+    let allow_numbers = options.is_on("AllowNamesEndingInNumbers")
+    .Ok(Rules { cop_name, name_type, allowed: names(options, "AllowedNames")?, forbidden: names(options, "ForbiddenNames")?, allow_numbers, min_length })
+}
+
+priv fn names(options: rn.config.config.CopConfig, key: str) -> Result<Names, str> {
+    match options.get(key) {
+        .Some(.Array(list)) => {
+            let names: Vec<str> = []
+            for value in list { if value.as_str() is .Some(name) { names.push(name.to_owned()) } }
+            .Ok(.List(move names))
+        }
+        .Some(.Str(text)) => .Ok(.Text(text.clone()))
+        _ => .Err("${key} is not an array")
+    }
+}
+
+priv fn Names.include(names: Names, name: str) -> bool {
+    match names {
+        .List(list) => list.any({ other => other == name })
+        .Text(text) => text.contains(name)
+    }
+}
+
+/// Checks the children of a ParametersNode.
+pub fn Rules.check_all(rules: Rules, source: rn.source.SourceFile, parameters: prism.Node, mut offenses: Vec<rn.offense.Offense>) {
+    let at = parameters.index() + 1
+    while at < parameters.end() {
+        let parameter = parameters.t.at(at)
+        rules.check(source, parameter, mut offenses)
+        at = parameter.end()
+    }
+}
+
+/// Reports the first thing that is wrong with a parameter's name: upstream's
+/// `add_offense` ignores the others, at the same range.
+pub fn Rules.check(rules: Rules, source: rn.source.SourceFile, parameter: prism.Node, mut offenses: Vec<rn.offense.Offense>) {
+    let .Some(full_name) = parameter_name(source, parameter) else { return }
+    if full_name == "_" { return }
+    let underscores: u64 = 0
+    while underscores < full_name.len() && std.bytes.of_str(full_name)[underscores] == '_' { underscores += 1 }
+    let name = full_name[underscores..]
+    if rules.allowed.include(name) { return }
+    let .Some(message) = rules.message(name) else { return }
+    let length = full_name.char_count()
+    if parameter.kind() == .RestParameterNode { length += 1 } else if parameter.kind() == .KeywordRestParameterNode { length += 2 }
+    // Upstream's range is that many characters, whatever they are.
+    let begin = parameter.location().start()
+    let end = rn.cops.util.byte_at_char(source, source.line_index().char_offset(begin) + length)
+    offenses.push(rn.offense.Offense.new(rules.cop_name, move message, begin, end))
+}
+
+/// The first message of `issue_offenses`.
+priv fn Rules.message(rules: Rules, name: str) -> Option<str> {
+    if rules.forbidden.include(name) { return .Some("Do not use ${name} as a name for a ${rules.name_type.ascii_lower_str()}.") }
+    for c in name.chars() { if rn.unicode.is_upper(c) { return .Some("Only use lowercase characters for ${rules.name_type.ascii_lower_str()}.") } }
+    if name.char_count().to_i64() < rules.min_length {
+        return .Some("${rules.name_type} must be at least ${rules.min_length} characters long.")
+    }
+    let bytes = std.bytes.of_str(name)
+    if !rules.allow_numbers && bytes.len() > 0 && std.text.is_ascii_digit(bytes[bytes.len() - 1]) { return .Some("Do not end ${rules.name_type.ascii_lower_str()} with a number.") }
+    .None
+}
+
+/// `arg.children.first.to_s`: `None` for `nil` (a parameter without a name) and
+/// for what is no parameter in Parser.
+priv fn parameter_name(source: rn.source.SourceFile, parameter: prism.Node) -> Option<str> {
+    let range = match parameter.kind() {
+        .RequiredParameterNode | .BlockLocalVariableNode => parameter.location()
+        .OptionalParameterNode => parameter.as_optional_parameter_node()?.name_loc()
+        .RestParameterNode => parameter.as_rest_parameter_node()?.name_loc()?
+        .KeywordRestParameterNode => parameter.as_keyword_rest_parameter_node()?.name_loc()?
+        .BlockParameterNode => parameter.as_block_parameter_node()?.name_loc()?
+        // Without the `:`.
+        .RequiredKeywordParameterNode => {
+            let range = parameter.as_required_keyword_parameter_node()?.name_loc()
+            return .Some(source.text(range.start(), range.end() - 1))
+        }
+        .OptionalKeywordParameterNode => {
+            let range = parameter.as_optional_keyword_parameter_node()?.name_loc()
+            return .Some(source.text(range.start(), range.end() - 1))
+        }
+        .MultiTargetNode => {
+            // The first element is a node, and `to_s` gives its S-expression.
+            let sexp = ""
+            push_sexp(source, parameter.t.at(parameter.index() + 1), 0, mut sexp)
+            return .Some(move sexp)
+        }
+        _ => return .None
+    }
+    .Some(source.text(range.start(), range.end()))
+}
+
+/// `Node#to_sexp` of an element of a destructured parameter: an `arg`,
+/// `restarg` or `mlhs`.
+priv fn push_sexp(source: rn.source.SourceFile, node: prism.Node, depth: u64, mut out: str) {
+    for _ in 0..depth { out.push("  ") }
+    if node.kind() == .MultiTargetNode {
+        out.push("(mlhs")
+        let at = node.index() + 1
+        while at < node.end() {
+            let child = node.t.at(at)
+            // Parser has no node for the rest in `(a, )`.
+            if child.kind() != .ImplicitRestNode {
+                out.push("\n")
+                push_sexp(source, child, depth + 1, mut out)
+            }
+            at = child.end()
+        }
+        out.push(")")
+        return
+    }
+    let named = node
+    if node.as_splat_node() is .Some(splat) {
+        out.push("(restarg")
+        let .Some(target) = splat.expression() else {
+            out.push(")")
+            return
+        }
+        out.push(" :")
+        named = target
+    } else {
+        out.push("(arg :")
+    }
+    let range = named.location()
+    out.push(source.text(range.start(), range.end()))
+    out.push(")")
+}

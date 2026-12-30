@@ -1,0 +1,75 @@
+namespace rn.cops.mixins.multiline_expression_indentation
+
+priv fn tree(source: rn.source.SourceFile, parsed: prism.Tree) -> Tree {
+    Tree { source, nodes: rn.cops.nodes.NodeIndex.of_tree(parsed), types: BlockTypes { has_numblock: true, has_itblock: true }, widths: Widths { own: 2, keyword: 2 } }
+}
+
+priv fn tag(kind: Kind) -> str {
+    match kind {
+        .Send => "send"
+        .Csend => "csend"
+        .Block => "block"
+        .Assignment => "asgn"
+        _ => "other"
+    }
+}
+
+/// Every node as `kind@parent:source`, the root left out.
+priv fn shape(code: str) -> str needs { prism.C, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(code))
+    let parsed = prism.parse(source.raw, .Latest)
+    let tree = tree(source, parsed)
+    let found: Vec<Node> = []
+    for id in 0..tree.nodes.len().to_u32() {
+        if is_unknown_to_parser(tree.nodes, id) || tree.nodes.kind(id) == .BlockNode { continue }
+        found.push(Node.whole(id))
+        let call = tree.without_block(tree.call_at(id))
+        if call != Node.whole(id) { found.push(call) }
+    }
+    let shown = ""
+    for node in found {
+        let parent = tree.parent(node)
+        let position: Option<u64> = if parent is .Some(around) { std.slice.find_index(found, { other => other == around }) } else { .None }
+        let range = tree.range(node)
+        let text = std.text.from_utf8_lossy(source.raw[range.begin..range.end])
+        if !shown.is_empty() { shown.push(" | ") }
+        shown.push("${tag(tree.kind(node))}@${if position is .Some(index) { "$index" } else { "-" }}:$text")
+    }
+    move shown
+}
+
+test "a block is around its send" {
+    provide { std.sys.Host, prism.C } {
+        assert shape("a.b { 1 }") == "block@-:a.b { 1 } | send@0:a.b | send@1:a | other@0:1"
+    }
+}
+
+test "operator writes send to the receiver" {
+    provide { std.sys.Host, prism.C } {
+        assert shape("a.b ||= c") == "asgn@-:a.b ||= c | send@0:a.b | send@1:a | send@0:c"
+        assert shape("a[1] += 2") == "asgn@-:a[1] += 2 | send@0:a[1] | send@1:a | other@1:1 | other@0:2"
+    }
+}
+
+test "lambdas, super and guards" {
+    provide { std.sys.Host, prism.C } {
+        assert shape("-> { }") == "block@-:-> { } | send@0:->"
+        assert shape("super { }") == "block@-:super { } | other@0:super"
+        assert shape("case x\nin y if z then 1\nend") == "other@-:case x\nin y if z then 1\nend | send@0:x | other@0:in y if z then 1 | other@2:y if z | send@3:z | other@3:y | other@2:1"
+    }
+}
+
+test "the mixin's questions" {
+    provide { std.sys.Host, prism.C } {
+        let source = rn.source.SourceFile.from_bytes("t.rb", b"if a\n  .b\n  x = c.d(e +\n    f)\nend".to_vec())
+        let parsed = prism.parse(source.raw, .Latest)
+        let tree = tree(source, parsed)
+        let condition = Node.whole(tree.nodes.ids_of(.IfNode)[0] + 1)
+        assert tree.kind(condition) == .Send
+        assert tree.correct_indentation(condition) == 4
+        assert tree.description(condition) == "a condition in an `if` statement"
+        assert tree.receiver(condition) == .Some(Node.whole(condition.id + 1))
+        assert tree.indentation(condition) == 0
+        assert !begins_line(source.raw, tree.range(condition).begin)
+    }
+}

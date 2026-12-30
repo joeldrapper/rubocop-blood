@@ -1,0 +1,561 @@
+namespace rn.cops.lint_literal_as_condition
+
+pub const COP_NAME: str = "Lint/LiteralAsCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintLiteralAsCondition), notes: "0 diffs: spec corpus, 10 corpus variants, configs (TargetRubyVersion 2.7/3.4, AutoCorrect false/always) on rails+discourse+edge, difftest -a/-A (rubocop specs, sinatra, rubocop-rspec); edge -a/-A by hand on both engines: if/unless/elsif/else (empty branches, `;`/`then` ends, comments around the elsif body), ternaries, modifier and begin..end while/until (rescue/ensure bodies, `then`/`;`, next/break/redo with blocks/lambdas/loops), case/when, case-in (match vars, pins, guards), `!`/`not`, &&/|| chains, ranges/flip-flops, regexps, dstr/dsym/heredocs (multi-line sym is dsym), __FILE__/__LINE__, value-used contexts, directives, CRLF, BOM, Shift_JIS/ISO-8859-1, __END__; native autocorrect" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintLiteralAsCondition(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let ids = nodes.ids_of_any([.AndNode, .OrNode, .IfNode, .UnlessNode, .WhileNode, .UntilNode, .CaseNode, .CaseMatchNode])
+    for id in nodes.ids_of(.CallNode) { if negated(nodes.node(id)).is_some() { ids.push(id) } }
+    std.slice.sort_u32(mut ids)
+
+    let inspection = Inspection { file, nodes, whitequark: cop.whitequark, reported: Set.new(), replaced_until: 0, offenses: [] }
+    for id in ids {
+        let node = nodes.node(id)
+        if node.as_and_node() is .Some(and) {
+            inspection.check_operands(node, and.left(), and.right(), true)
+        } else if node.as_or_node() is .Some(or) {
+            inspection.check_operands(node, or.left(), or.right(), false)
+        } else if node.as_while_node() is .Some(loop_) {
+            inspection.check_loop(node, Loop { condition: loop_.predicate(), body: loop_.statements(), is_post: loop_.is_begin_modifier(), is_until: false })
+        } else if node.as_until_node() is .Some(loop_) {
+            inspection.check_loop(node, Loop { condition: loop_.predicate(), body: loop_.statements(), is_post: loop_.is_begin_modifier(), is_until: true })
+        } else if node.as_case_node() is .Some(statement) {
+            inspection.check_case(statement)
+        } else if node.as_case_match_node() is .Some(statement) {
+            if !binds_variable(nodes, id) && statement.predicate() is .Some(subject) { inspection.check_subject(subject) }
+        } else if negated(node) is .Some(operand) {
+            inspection.check_operand(operand)
+        } else if rn.cops.util.conditional.is_guard(nodes, id) {
+            // A guard (`in pattern if cond`) is Parser's `if_guard` or `unless_guard`,
+            // which `on_if` never sees.
+        } else {
+            inspection.check_if(node)
+        }
+    }
+    move inspection.offenses
+}
+
+/// The receiver of a call of `!`: `!a`, `not a`, `a.!`.
+priv fn negated(node: prism.Node) -> Option<prism.Node> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() == b"!" && !call.is_safe_navigation() { call.receiver() } else { .None }
+}
+
+struct Inspection {
+    file: view rn.cops.FileContext
+    nodes: rn.cops.nodes.NodeIndex
+    whitequark: bool
+    /// `current_offense_locations`
+    reported: Set<(u64, u64)>
+    /// Where the last node that a correction replaces ends (`ignore_node`):
+    /// nothing in it is corrected as well.
+    replaced_until: u32
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `add_offense`. Whether to correct it: not when its range is reported already,
+/// or a directive disables the cop there.
+priv fn Inspection.report(mut inspection: Inspection, begin: u64, end: u64) -> bool {
+    if !inspection.reported.insert((begin, end)) { return false }
+    let message = "Literal `${inspection.file.source.text(begin, end)}` appeared as a condition."
+    inspection.offenses.push(rn.offense.Offense.warning(COP_NAME, move message, begin, end))
+    inspection.file.enabled_lines(COP_NAME, begin, end)
+}
+
+priv fn Inspection.report_node(mut inspection: Inspection, node: prism.Node) -> bool {
+    inspection.report(node.location().start(), node.location().end())
+}
+
+/// `replace_node`: corrects the last offense, unless `node` is in one replaced.
+priv fn Inspection.replace(mut inspection: Inspection, node: prism.Node, begin: u64, end: u64, move text: Vec<u8>) {
+    if node.index() < inspection.replaced_until { return }
+    inspection.replaced_until = node.end()
+    let last = inspection.offenses.len() - 1
+    inspection.offenses[last].correctable = true
+    inspection.offenses[last].edits = [rn.offense.Edit.replace(begin, end, move text)]
+}
+
+/// `prefix` and the bytes of a range in Parser's buffer.
+priv fn Inspection.text_after(inspection: Inspection, prefix: str, begin: u64, end: u64) -> Vec<u8> {
+    let text = std.bytes.of_str(prefix)
+    inspection.file.source.buffer_bytes(begin, end, mut text)
+    move text
+}
+
+/// `truthy_literal?` and `falsey_literal?`: whether a literal is truthy.
+priv fn Inspection.truthiness(inspection: Inspection, node: prism.Node) -> Option<bool> {
+    match node.kind() {
+        .FalseNode | .NilNode => .Some(false)
+        .TrueNode | .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceLineNode | .SourceFileNode => .Some(true)
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SymbolNode | .InterpolatedSymbolNode => .Some(true)
+        .ArrayNode | .HashNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode | .RangeNode => .Some(true)
+        .CallNode => if inspection.is_signed_numeric(node) { .Some(true) } else { .None }
+        _ => .None
+    }
+}
+
+/// parser_whitequark lexes `- 1` as one literal.
+priv fn Inspection.is_signed_numeric(inspection: Inspection, node: prism.Node) -> bool {
+    inspection.whitequark && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some()
+}
+
+/// `on_and` and `on_or`: `node` is its right operand when the left one is a literal
+/// of this truthiness.
+priv fn Inspection.check_operands(mut inspection: Inspection, node: prism.Node, left: prism.Node, right: prism.Node, truthy: bool) {
+    let .Some(is_truthy) = inspection.truthiness(left) else { return }
+    if is_truthy != truthy || !inspection.report_node(left) || is_void(right) { return }
+    let text = inspection.text_after("", right.location().start(), right.location().end())
+    inspection.replace(node, node.location().start(), node.location().end(), move text)
+}
+
+/// `void_value_expression?`: `return`, `break` or `next`, in parentheses or not.
+priv fn is_void(node: prism.Node) -> bool {
+    match node.kind() {
+        .ReturnNode | .BreakNode | .NextNode => true
+        .ParenthesesNode => last_child(node) is .Some(last) && is_void(last)
+        _ => false
+    }
+}
+
+/// Whether `node` is a Parser `begin` or `kwbegin`: parentheses, `#{}`, several
+/// statements, or a `begin` without `rescue` or `ensure`.
+priv fn is_group(node: prism.Node) -> bool {
+    match node.kind() {
+        .StatementsNode | .ParenthesesNode | .EmbeddedStatementsNode => true
+        .BeginNode => node.as_begin_node() is .Some(body) && body.begin_keyword_loc().is_some() && body.rescue_clause().is_none() && body.ensure_clause().is_none()
+        _ => false
+    }
+}
+
+/// The last Parser child of a group ([is_group]).
+priv fn last_child(node: prism.Node) -> Option<prism.Node> {
+    if node.as_statements_node() is .Some(statements) { return statements.body().last() }
+    if node.as_embedded_statements_node() is .Some(embedded) { return embedded.statements()?.body().last() }
+    if node.as_begin_node() is .Some(body) { return body.statements()?.body().last() }
+    let body = node.as_parentheses_node()?.body()?
+    match body.as_statements_node() {
+        .Some(statements) => statements.body().last()
+        .None => .Some(body)
+    }
+}
+
+/// An `if`, `elsif`, `unless` or ternary.
+struct Conditional {
+    condition: prism.Node
+    is_unless: bool
+    is_elsif: bool
+    is_ternary: bool
+    body: Option<prism.StatementsNode>
+    /// The `else` or `elsif`.
+    next: Option<prism.Node>
+}
+
+priv fn conditional(node: prism.Node) -> Option<Conditional> {
+    if node.as_unless_node() is .Some(statement) {
+        let next: Option<prism.Node> = if statement.else_clause() is .Some(clause) { .Some(clause.as_node()) } else { .None }
+        return .Some(Conditional { condition: statement.predicate(), is_unless: true, is_elsif: false, is_ternary: false, body: statement.statements(), next })
+    }
+    let statement = node.as_if_node()?
+    .Some(Conditional {
+        condition: statement.predicate(),
+        is_unless: false,
+        is_elsif: is_elsif(statement),
+        is_ternary: statement.if_keyword_loc().is_none(),
+        body: statement.statements(),
+        next: statement.subsequent(),
+    })
+}
+
+/// The range of what follows an `else`, or of an `elsif`.
+priv fn Inspection.alternative(inspection: Inspection, next: Option<prism.Node>) -> Option<(u64, u64)> {
+    let next = next?
+    if next.as_if_node() is .Some(elsif) { return .Some((next.location().start(), inspection.elsif_end(elsif))) }
+    .Some(range(next.as_else_node()?.statements()?.as_node()))
+}
+
+priv fn is_elsif(statement: prism.IfNode) -> bool { statement.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif" }
+
+priv fn range(node: prism.Node) -> (u64, u64) { (node.location().start(), node.location().end()) }
+
+/// Where the Parser expression of an `elsif` ends, which leaves out the `end`.
+priv fn Inspection.elsif_end(inspection: Inspection, statement: prism.IfNode) -> u64 {
+    if statement.subsequent() is .Some(next) {
+        if next.as_if_node() is .Some(elsif) { return inspection.elsif_end(elsif) }
+        if next.as_else_node() is .Some(clause) { return else_end(clause) }
+    }
+    if statement.statements() is .Some(body) { return body.location().end() }
+    if statement.then_keyword_loc() is .Some(keyword) { return keyword.end() }
+    let condition = statement.predicate().location().end()
+    let limit = if statement.end_keyword_loc() is .Some(keyword) { keyword.start() } else { inspection.file.source.raw.len() }
+    inspection.semicolon_end(condition, limit) ?? condition
+}
+
+priv fn else_end(clause: prism.ElseNode) -> u64 {
+    if clause.statements() is .Some(body) { body.location().end() } else { clause.else_keyword_loc().end() }
+}
+
+/// The end of the `;` that is Parser's `begin_t` (`then`) or a resbody's `then_t`
+/// when no `then` was written: parser_whitequark's `term` (spaces and line
+/// continuations, then `;`; a newline ends it), or the Prism translator's
+/// `srange_semicolon` (`\A\s*;` before `limit`).
+priv fn Inspection.semicolon_end(inspection: Inspection, start: u64, limit: u64) -> Option<u64> {
+    let raw: [u8] = inspection.file.source.raw
+    let text = if inspection.whitequark { raw } else { raw[..limit] }
+    .Some(rn.cops.util.semicolon.after(text, start, !inspection.whitequark)? + 1)
+}
+
+/// `on_if`
+priv fn Inspection.check_if(mut inspection: Inspection, node: prism.Node) {
+    let .Some(statement) = conditional(node) else { return }
+    let .Some(truthy) = inspection.truthiness(statement.condition) else { return }
+    let runs = truthy != statement.is_unless
+    let alternative = inspection.alternative(statement.next)
+    let has_remainder = if runs { statement.body.is_some() } else { alternative.is_some() }
+    if !has_remainder && (statement.is_elsif || statement.next.is_some()) { return }
+    if !inspection.report_node(statement.condition) { return }
+    let (begin, end) = range(node)
+    if statement.is_elsif && node.as_if_node() is .Some(elsif) { end = inspection.elsif_end(elsif) }
+    let text = inspection.remainder(node, statement, alternative, runs)
+    inspection.replace(node, begin, end, move text)
+}
+
+/// `correct_if_node`: what is left of the conditional.
+priv fn Inspection.remainder(inspection: Inspection, node: prism.Node, statement: Conditional, alternative: Option<(u64, u64)>, runs: bool) -> Vec<u8> {
+    if runs && statement.body is .Some(body) {
+        if !statement.is_elsif { return inspection.text_after("", body.location().start(), body.location().end()) }
+        let (begin, end) = inspection.range_with_comments(body, statement.condition)
+        return inspection.text_after("else\n  ", begin, end)
+    }
+    if alternative is .Some((begin, end)) {
+        if statement.is_elsif { return inspection.text_after("else\n  ", begin, end) }
+        let text = inspection.text_after("", begin, end)
+        if !(statement.next is .Some(next) && next.kind() == .IfNode) { return move text }
+        text = replace_first(text, b"elsif", b"if")
+        text.push_str("\nend")
+        return move text
+    }
+    if statement.next.is_some() || statement.is_ternary { return [] }
+    if inspection.is_removable(node) { [] } else { std.bytes.of_str("nil") }
+}
+
+/// Ruby's `String#sub` with a string pattern.
+priv fn replace_first(text: [u8], pattern: [u8], replacement: [u8]) -> Vec<u8> {
+    let at = std.bytes.find(text, 0, text.len(), pattern)
+    if at == text.len() { return text.to_vec() }
+    let out = text[..at].to_vec()
+    out.push_bytes(replacement)
+    out.push_bytes(text[at + pattern.len()..])
+    move out
+}
+
+/// `range_with_comments(node.if_branch)`: a lone statement takes in the comments
+/// that Parser's associator gives it, above it and at the end of its last line.
+priv fn Inspection.range_with_comments(inspection: Inspection, body: prism.StatementsNode, condition: prism.Node) -> (u64, u64) {
+    let (begin, end) = range(body.as_node())
+    if body.body().len() != 1 { return (begin, end) }
+    let lines = inspection.file.source.line_index()
+    let after = condition.location().end()
+    let condition_line = lines.line_of(after)
+    let last_line = lines.line_of(end)
+    let comments = rn.directives.comments.comments(inspection.file.parse)
+    let above = comments.find_index({ comment => comment.begin >= after && lines.line_of(comment.begin) > condition_line && comment.end <= begin })
+    let beside = comments.find_index({ comment => comment.begin >= end && lines.line_of(comment.begin) == last_line })
+    if above is .Some(i) { begin = comments[i].begin }
+    // The condition is visited first: ending on that line, it takes the comment.
+    if beside is .Some(i) && condition_line != last_line && !has_descendant_ending_on(body.body().at(0), last_line, lines) { end = comments[i].end }
+    (begin, end)
+}
+
+/// Whether a Parser descendant of `node` ends on the line, and so takes its comment.
+priv fn has_descendant_ending_on(node: prism.Node, line: u64, lines: rn.source.LineIndex) -> bool {
+    for index: u32 in node.index()..node.end() {
+        let part = node.t.at(index)
+        if part.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some() && lines.line_of(rn.shapes.send_range(call).1) == line { return true }
+        if index > node.index() && part.entered() && !is_prism_only(part.kind()) && lines.line_of(part.location().end()) == line { return true }
+    }
+    false
+}
+
+priv fn is_prism_only(kind: prism.Kind) -> bool {
+    match kind {
+        .StatementsNode | .ArgumentsNode | .BlockNode | .ElseNode | .ParametersNode | .EnsureNode | .RescueNode => true
+        _ => false
+    }
+}
+
+/// `removable?`
+priv fn Inspection.is_removable(inspection: Inspection, node: prism.Node) -> bool {
+    let nodes = inspection.nodes
+    if is_value_used(nodes, node.index()) { return false }
+    let .Some(id) = parser_parent(nodes, node.index()) else { return true }
+    let parent = nodes.node(id)
+    if is_group(parent) || parent.kind() == .WhenNode { return true }
+    if parent.as_if_node() is .Some(statement) { return statement.if_keyword_loc().is_some() && !is_elsif(statement) && statement.end_keyword_loc().is_some() }
+    if parent.as_unless_node() is .Some(statement) { return statement.end_keyword_loc().is_some() }
+    if parent.as_while_node() is .Some(loop_) { return !loop_.is_begin_modifier() && loop_.end_keyword_loc().is_some() }
+    if parent.as_until_node() is .Some(loop_) { return !loop_.is_begin_modifier() && loop_.end_keyword_loc().is_some() }
+    false
+}
+
+/// The parent of a node in Parser's tree, which lacks some of Prism's.
+/// Statements that are a typed field in Prism (a branch's) never count as a
+/// `begin`.
+priv fn parser_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
+    let at = id
+    while nodes.parent(at) is .Some(parent) {
+        at = parent
+        if !nodes.entered(parent) { continue }
+        match nodes.kind(parent) {
+            .ElseNode | .ArgumentsNode | .BlockNode | .ProgramNode => {}
+            .StatementsNode => {
+                let parenthesized = nodes.parent_node(parent) is .Some(outer) && outer.kind() == .ParenthesesNode
+                if !parenthesized && nodes.node(parent).as_statements_node() is .Some(statements) && statements.body().len() > 1 { return .Some(parent) }
+            }
+            _ => return .Some(parent)
+        }
+    }
+    .None
+}
+
+/// `Node#value_used?`
+priv fn is_value_used(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = parser_parent(nodes, id) else { return false }
+    let node = nodes.node(parent)
+    if is_group(node) { return last_child(node) is .Some(last) && last.index() == id && is_value_used(nodes, parent) }
+    match node.kind() {
+        .ArrayNode | .HashNode | .KeywordHashNode | .AssocNode | .DefinedNode | .RangeNode | .FlipFlopNode | .WhenNode => is_value_used(nodes, parent)
+        .InterpolatedStringNode | .InterpolatedSymbolNode | .InterpolatedRegularExpressionNode | .InterpolatedXStringNode => is_value_used(nodes, parent)
+        .ForNode => !(node.as_for_node() is .Some(loop_) && loop_.statements() is .Some(body) && nodes.contains(body.as_node().index(), id)) || is_value_used(nodes, parent)
+        // The condition is the first field.
+        .IfNode | .UnlessNode => id == parent + 1 || is_value_used(nodes, parent)
+        .CaseNode => node.as_case_node() is .Some(statement) && statement.predicate() is .Some(subject) && subject.index() == id || is_value_used(nodes, parent)
+        .WhileNode | .UntilNode => id == parent + 1
+        _ => true
+    }
+}
+
+@derive(Copy)
+struct Loop {
+    condition: prism.Node
+    body: Option<prism.StatementsNode>
+    /// `begin ... end while condition`
+    is_post: bool
+    is_until: bool
+}
+
+/// `on_while`, `on_until` and their `_post` forms.
+priv fn Inspection.check_loop(mut inspection: Inspection, node: prism.Node, statement: Loop) {
+    // The condition of a loop that never ends.
+    let endless = if statement.is_until { "false" } else { "true" }
+    let condition = statement.condition
+    let .Some(truthy) = inspection.truthiness(condition) else { return }
+    let endless_bytes: [u8] = endless
+    if condition.location().as_slice() == endless_bytes || !inspection.report_node(condition) { return }
+    let (begin, end) = range(node)
+    if truthy == statement.is_until {
+        if !statement.is_post {
+            return inspection.replace(node, begin, end, if inspection.is_removable(node) { [] } else { std.bytes.of_str("nil") })
+        }
+        // The body runs once.
+        if once(statement.body) is .Some(body) && !has_orphan(body.as_node()) { inspection.replace(node, begin, end, inspection.lines_of(body)) }
+    } else if statement.is_post {
+        let source = inspection.text_after("", begin, end)
+        let literal = inspection.text_after("", condition.location().start(), condition.location().end())
+        inspection.replace(node, begin, end, replace_first(source, literal, endless))
+    } else {
+        inspection.replace(condition, condition.location().start(), condition.location().end(), std.bytes.of_str(endless))
+    }
+}
+
+/// The `begin` of a `begin ... end while`.
+priv fn once(body: Option<prism.StatementsNode>) -> Option<prism.BeginNode> { body?.body().first()?.as_begin_node() }
+
+/// `orphans_loop_control_keyword?`: whether `break`, `next` or `redo` in the body
+/// belongs to its loop.
+priv fn has_orphan(body: prism.Node) -> bool {
+    let at = body.index()
+    while at < body.end() {
+        let node = body.t.at(at)
+        match node.kind() {
+            .BreakNode | .NextNode | .RedoNode => return true
+            .WhileNode | .UntilNode | .ForNode | .LambdaNode | .BlockNode => at = node.end()
+            .CallNode | .SuperNode | .ForwardingSuperNode => at = if rn.cops.util.blocks.block_of(node).is_some() { node.end() } else { at + 1 }
+            _ => at += 1
+        }
+    }
+    false
+}
+
+/// The Parser children of the `kwbegin`, one to a line: its statements, or its
+/// `rescue` or `ensure` node.
+priv fn Inspection.lines_of(inspection: Inspection, body: prism.BeginNode) -> Vec<u8> {
+    if body.rescue_clause().is_some() || body.ensure_clause().is_some() {
+        let (begin, end) = inspection.handler_range(body)
+        return inspection.text_after("", begin, end)
+    }
+    let .Some(statements) = body.statements() else { return [] }
+    let list = statements.body()
+    let text: Vec<u8> = []
+    for i in 0..list.len() {
+        if i > 0 { text.push('\n') }
+        inspection.file.source.buffer_bytes(list.at(i).location().start(), list.at(i).location().end(), mut text)
+    }
+    move text
+}
+
+/// The expression of a `rescue` or `ensure` node (`eh_keyword_map`).
+priv fn Inspection.handler_range(inspection: Inspection, body: prism.BeginNode) -> (u64, u64) {
+    let begin: Option<u64> = .None
+    let end: u64 = 0
+    if body.rescue_clause() is .Some(clause) {
+        begin = .Some(clause.keyword_loc().start())
+        end = inspection.rescue_end(body, clause)
+    }
+    if body.ensure_clause() is .Some(clause) {
+        let keyword = clause.ensure_keyword_loc()
+        if begin is .None { begin = .Some(keyword.start()) }
+        end = if clause.statements() is .Some(statements) { statements.location().end() } else { keyword.end() }
+    }
+    if body.statements() is .Some(statements) { begin = .Some(statements.location().start()) }
+    (begin ?? 0, end)
+}
+
+/// Where the Parser `rescue` node ends. `rescue_body_map`: at its last branch's
+/// body, else its `then_t` (`then` under parser_whitequark, a `;` under both), else
+/// the variable, the exceptions or the keyword.
+priv fn Inspection.rescue_end(inspection: Inspection, body: prism.BeginNode, first: prism.RescueNode) -> u64 {
+    if body.else_clause() is .Some(clause) { return else_end(clause) }
+    let branch = first
+    while branch.subsequent() is .Some(next) { branch = next }
+    if branch.statements() is .Some(statements) { return statements.location().end() }
+    if inspection.whitequark && branch.then_keyword_loc() is .Some(keyword) { return keyword.end() }
+    let head = if branch.reference() is .Some(variable) {
+        variable.location().end()
+    } else if branch.exceptions().last() is .Some(exception) {
+        exception.location().end()
+    } else {
+        branch.keyword_loc().end()
+    }
+    let limit = if body.ensure_clause() is .Some(clause) {
+        clause.location().start()
+    } else if body.end_keyword_loc() is .Some(keyword) {
+        keyword.start()
+    } else {
+        head + 1
+    }
+    inspection.semicolon_end(head, limit) ?? head
+}
+
+/// `on_case`
+priv fn Inspection.check_case(mut inspection: Inspection, statement: prism.CaseNode) needs { std.sys.Env } {
+    if statement.predicate() is .Some(subject) {
+        if inspection.truthiness(subject).is_some() { inspection.check_subject(subject) }
+        return
+    }
+    let branches = statement.conditions()
+    for i in 0..branches.len() {
+        let .Some(branch) = branches.at(i).as_when_node() else { continue }
+        let conditions = branch.conditions()
+        if conditions.first() is .Some(first) && conditions.last() is .Some(last) && conditions.all({ condition => inspection.truthiness(condition).is_some() }) {
+            let _ = inspection.report(first.location().start(), last.location().end())
+        }
+    }
+}
+
+/// `check_case`
+priv fn Inspection.check_subject(mut inspection: Inspection, subject: prism.Node) needs { std.sys.Env } {
+    if (subject.kind() == .ArrayNode && !inspection.is_basic(subject)) || is_dstr(subject) { return }
+    inspection.check_operand(subject)
+}
+
+/// The cop's `basic_literal?`, which arrays of basic literals are too.
+priv fn Inspection.is_basic(inspection: Inspection, node: prism.Node) -> bool needs { std.sys.Env } {
+    match node.kind() {
+        .ArrayNode => {
+            let .Some(array) = node.as_array_node() else { return false }
+            let elements = array.elements()
+            for i in 0..elements.len() { if !inspection.is_basic(elements.at(i)) { return false } }
+            true
+        }
+        .StringNode => !is_dstr(node)
+        // One that spans lines is a `dsym`.
+        .SymbolNode => node.as_symbol_node() is .Some(symbol) && !spans_lines(symbol.content_loc().as_slice())
+        .FalseNode | .NilNode | .TrueNode | .SourceLineNode | .SourceFileNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => true
+        _ => inspection.is_signed_numeric(node)
+    }
+}
+
+priv fn spans_lines(text: [u8]) -> bool { std.bytes.find_byte(text, 0, text.len(), '\n') + 1 < text.len() }
+
+priv fn is_dstr(node: prism.Node) -> bool needs { std.sys.Env } {
+    match node.kind() {
+        .InterpolatedStringNode => true
+        .StringNode => rn.cops.util.parser_eq.parser_sexp(node.t.source(), node)[..].starts_with(b"(dstr")
+        _ => false
+    }
+}
+
+/// `handle_node`: reports a literal, or looks for one in the condition.
+priv fn Inspection.check_operand(mut inspection: Inspection, node: prism.Node) {
+    if inspection.truthiness(node).is_some() {
+        let _ = inspection.report_node(node)
+    } else {
+        inspection.check_condition(node)
+    }
+}
+
+/// `check_node`
+priv fn Inspection.check_condition(mut inspection: Inspection, node: prism.Node) {
+    if node.as_and_node() is .Some(and) {
+        // `on_and` sees literals here.
+        if inspection.truthiness(and.left()).is_none() { inspection.check_condition(and.left()) }
+        if inspection.truthiness(and.right()).is_none() { inspection.check_condition(and.right()) }
+    } else if node.as_or_node() is .Some(or) {
+        inspection.check_operand(or.left())
+        inspection.check_operand(or.right())
+    } else if rn.cops.util.parenthesized.only_child(node) is .Some(child) {
+        inspection.check_operand(child)
+    } else if node.as_call_node() is .Some(call) && is_bang(call) && call.receiver() is .Some(operand) {
+        inspection.check_operand(operand)
+    }
+}
+
+/// `prefix_bang?`
+priv fn is_bang(call: prism.CallNode) -> bool {
+    call.name().as_slice() == b"!" && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() && call.message_loc() is .Some(selector) && selector.as_slice() == b"!"
+}
+
+/// `descendants.any?(&:match_var_type?)` of a `case ... in`.
+priv fn binds_variable(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    std.slice.any(nodes.ids_of(.LocalVariableTargetNode), { target => nodes.contains(id, target) && is_in_pattern(nodes, target) })
+}
+
+priv fn is_in_pattern(nodes: rn.cops.nodes.NodeIndex, target: u32) -> bool {
+    let child = target
+    while nodes.parent(child) is .Some(parent) {
+        let node = nodes.node(parent)
+        match node.kind() {
+            .InNode | .MatchPredicateNode | .MatchRequiredNode => return rn.cops.util.local_variable.in_pattern(node, child, false)
+            .PinnedExpressionNode | .LambdaNode => return false
+            // Prism puts a pattern in its guard's `if`, after the condition.
+            .IfNode | .UnlessNode => { if child == parent + 1 { return false } }
+            _ => {}
+        }
+        child = parent
+    }
+    false
+}

@@ -1,0 +1,52 @@
+namespace rn.cops.style_unpack_first
+
+pub const COP_NAME: str = "Style/UnpackFirst"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleUnpackFirst), notes: "0 diffs on the spec corpus, 10 real-world trees (own and default config), TargetRubyVersion 2.3 and adversarial inputs (block-pass, op-assign lhs, CRLF, literal blocks); autocorrect -a/-A 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleUnpackFirst(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source, file.nodes(), cop.whitequark)
+}
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, whitequark: bool) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(rn.cops.util.send.KINDS) {
+        let .Some(send) = rn.cops.util.send.of(nodes.node(id)) else { continue }
+        if offense(source, send, whitequark) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_send`: `first`, `[0]`, `slice(0)` or `at(0)` of an `unpack`.
+priv fn offense(source: rn.source.SourceFile, send: rn.cops.util.send.Send, whitequark: bool) -> Option<rn.offense.Offense> {
+    let first = send.name == b"first"
+    if !first && send.name != b"[]" && send.name != b"slice" && send.name != b"at" { return .None }
+    let unpack = send.receiver?.as_call_node()?
+    if unpack.name().as_slice() != b"unpack" || unpack.receiver().is_none() || rn.shapes.literal_block(unpack).is_some() { return .None }
+    let arguments = send.arguments()
+    if first {
+        if !arguments.is_empty() { return .None }
+    } else {
+        if arguments.len() != 1 { return .None }
+        if rn.cops.util.integer.literal(arguments[0], whitequark) != .Some(0) { return .None }
+    }
+    let format = rn.cops.util.arguments.only(unpack)?.location()
+    let selector = unpack.message_loc()?
+    let (begin, end) = (selector.start(), send.end)
+    let message = "Use `unpack1(${source.text(format.start(), format.end())})` instead of `${source.text(begin, end)}`."
+    let rename = rn.offense.Edit.replace(begin, selector.end(), std.bytes.of_str("unpack1"))
+    let trim = rn.offense.Edit.remove(rn.shapes.send_range(unpack).1, end)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move rename, move trim]))
+}

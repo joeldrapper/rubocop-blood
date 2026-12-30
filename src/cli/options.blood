@@ -1,0 +1,654 @@
+/// `RuboCop::Options#parse` and `RuboCop::OptionsValidator`, producing the
+/// typed [Options].
+///
+/// The order and presence of keys in upstream's options hash matter: to the
+/// validator, to the "Incompatible cli options" list and to
+/// `parallel_by_default!`. So parsing fills an ordered map ([Hash]) as upstream
+/// does, which becomes [Options] at the end.
+namespace rn.cli.options
+
+/// `--fail-level`: a severity, or the `autocorrect` pseudo level.
+@derive(Copy, Eq)
+pub enum FailLevel {
+    Severity(rn.offense.Severity)
+    Autocorrect
+}
+
+/// One `-f`, with the `-o` that followed it.
+@derive(Eq)
+pub struct FormatterSpec {
+    /// As given: a built-in key or abbreviation (`p`, `progress`, `ju`) or a class name.
+    pub key: str
+    /// The first `-o` after this `-f` (upstream ignores any further ones).
+    pub output: Option<str> = .None
+}
+
+/// RuboCop 1.92.3's command-line options.
+///
+/// A `bool` is upstream's truthiness of `@options[:key]`; an `Option` is `None`
+/// when the key is absent. Paths are spelled as [rn.rstring.os_text] spells
+/// them. Options that nothing acts on yet are only in `keys`.
+pub struct Options {
+    // Basic options.
+    pub lint: bool = false
+    pub fix_layout: bool = false
+    pub safe: bool = false
+    /// Cop or department names as given (not yet qualified).
+    pub except: Option<Vec<str>> = .None
+    /// `--only` (with `Lint/Syntax` before it, as upstream does), plus `Lint` from
+    /// `-l` and `Layout` from `-x`.
+    pub only: Option<Vec<str>> = .None
+    pub only_guide_cops: bool = false
+    pub fail_fast: bool = false
+    pub disable_pending_cops: bool = false
+    pub enable_pending_cops: bool = false
+    pub disable_all_cops: bool = false
+    pub enable_all_cops: bool = false
+    pub preview: Option<bool> = .None
+    pub ignore_disable_comments: bool = false
+    pub force_exclusion: bool = false
+    pub only_recognized_file_types: bool = false
+    pub ignore_parent_exclusion: bool = false
+    pub ignore_unrecognized_cops: bool = false
+    pub force_default_config: bool = false
+    /// The revision (`HEAD` by default). A path given instead is in `paths`.
+    pub changed: Option<str> = .None
+    /// `--stdin`: the path to report, also the only one in `paths`. The source is
+    /// still to be read.
+    pub stdin: Option<str> = .None
+    pub editor_mode: bool = false
+    /// Dropped, with a warning, when combined with `-F`, `--profile`,
+    /// `--memory` or `--cache false`.
+    pub parallel: Option<bool> = .None
+    pub fail_level: Option<FailLevel> = .None
+    /// `--profile` sets it to false when it is not given.
+    pub cache: Option<bool> = .None
+    pub cache_root: Option<str> = .None
+
+    // Servers. Exact spellings on the command line are in `server`;
+    // `server_flag` only sees abbreviations and the default arguments.
+    pub lsp: bool = false
+    pub mcp: bool = false
+    pub server_flag: Option<bool> = .None
+    /// What `RuboCop::Server::CLI` decided before option parsing.
+    pub server: rn.cli.server.ServerArgs = rn.cli.server.ServerArgs.default()
+
+    // Output options.
+    /// `None` without any `-f`: the default formatter then writes to
+    /// `output_path`.
+    pub formatters: Option<Vec<FormatterSpec>> = .None
+    /// The last `-f`.
+    pub format: Option<str> = .None
+    /// The last `-o`.
+    pub out: Option<str> = .None
+    /// `-o` before any `-f`.
+    pub output_path: Option<str> = .None
+    pub display_cop_names: Option<bool> = .None
+    pub extra_details: bool = false
+    pub display_style_guide: bool = false
+    pub stderr: bool = false
+    pub display_time: bool = false
+    pub display_only_fail_level_offenses: bool = false
+    pub display_only_correctable: bool = false
+    pub display_only_safe_correctable: bool = false
+    pub display_suppressed: bool = false
+    /// As upstream's `max.to_i` reads it: validation only requires *some line*
+    /// to be a positive integer.
+    pub max_offenses_per_cop: Option<i64> = .None
+
+    // Autocorrection.
+    /// `-a`, `-A`, `-x`, a deprecated spelling, or implied by `--diff`.
+    pub autocorrect: bool = false
+    /// `-a` or a deprecated spelling, or implied by `--diff`.
+    pub safe_autocorrect: bool = false
+    pub autocorrect_all: bool = false
+    pub disable_uncorrectable: bool = false
+    pub diff: bool = false
+
+    // Config generation.
+    /// Also set by `--regenerate-todo`.
+    pub auto_gen_config: bool = false
+    /// The options of the command recorded in `.rubocop_todo.yml` are merged in.
+    pub regenerate_todo: bool = false
+    pub report_unused_todo_entries: bool = false
+    /// As given: some line is all digits.
+    pub exclude_limit: Option<str> = .None
+    pub no_exclude_limit: bool = false
+    pub offense_counts: Option<bool> = .None
+
+    // Additional modes.
+    pub list_target_files: bool = false
+    pub list_enabled_cops_for: Option<str> = .None
+    /// Empty: all cops.
+    pub show_cops: Option<Vec<str>> = .None
+    /// Empty: the base URL.
+    pub show_docs_url: Option<Vec<str>> = .None
+    pub explain: Option<Vec<str>> = .None
+
+    // General options.
+    pub init: bool = false
+    pub config: Option<str> = .None
+    pub debug: bool = false
+    /// Every `--plugin`, in order (upstream loads each as it parses).
+    pub plugins: Vec<str> = []
+    /// Every `--require`, in order (upstream requires each as it parses).
+    pub requires_: Vec<str> = []
+    pub color: Option<bool> = .None
+    pub version: bool = false
+    pub verbose_version: bool = false
+    pub profile: bool = false
+
+    pub paths: Vec<str> = []
+    /// What upstream writes to stderr while parsing: deprecations, "-P/--parallel
+    /// is being ignored ...".
+    pub warnings: str = ""
+    /// `@options.keys`, in order.
+    pub keys: Vec<str> = []
+}
+
+/// The CLI subcommand an option selects.
+@derive(Copy, Eq)
+pub enum ExitingCommand {
+    Version
+    ShowCops
+    ListEnabledCopsFor
+    ShowDocsUrl
+    Explain
+    Lsp
+    Mcp
+}
+
+/// `handle_exiting_options`: the command to run instead of inspecting, if any
+/// (the validator rejects two). Upstream runs it after loading the
+/// configuration for the working directory, so a broken config still fails
+/// `-v`.
+pub fn Options.exiting_command(options: Options) -> Option<ExitingCommand> {
+    if options.version || options.verbose_version {
+        .Some(.Version)
+    } else if options.show_cops.is_some() {
+        .Some(.ShowCops)
+    } else if options.list_enabled_cops_for.is_some() {
+        .Some(.ListEnabledCopsFor)
+    } else if options.show_docs_url.is_some() {
+        .Some(.ShowDocsUrl)
+    } else if options.explain.is_some() {
+        .Some(.Explain)
+    } else if options.lsp {
+        .Some(.Lsp)
+    } else if options.mcp {
+        .Some(.Mcp)
+    } else {
+        .None
+    }
+}
+
+/// `CLI#validate_options_vs_config`: `-P` with `AllCops: UseCache: false`.
+pub fn Options.validate_vs_config(options: Options, use_cache: bool, color: bool) -> Result<(), rn.cli.CliExit> {
+    if !use_cache && options.parallel == .Some(true) {
+        return .Err(rn.cli.CliExit.argument_error("-P/--parallel uses caching to speed up execution, so combining with AllCops: UseCache: false is not allowed.", color))
+    }
+    .Ok(())
+}
+
+/// `CLI#parallel_by_default!`: turns `parallel` on when every given option is in
+/// `DEFAULT_PARALLEL_OPTIONS` and `AllCops: UseCache` is not `false`. Returns
+/// whether it did (upstream then prints "Use parallel by default." under
+/// `--debug`).
+pub fn Options.parallel_by_default(mut options: Options, use_cache: Option<bool>) -> bool {
+    if use_cache == .Some(false) || !options.keys.all(default_parallel_option) { return false }
+    options.parallel = .Some(true)
+    options.keys.push("parallel")
+    true
+}
+
+/// `CLI::DEFAULT_PARALLEL_OPTIONS`.
+priv fn default_parallel_option(key: str) -> bool {
+    match key {
+        "color" | "config" | "debug" | "display_cop_names" | "display_style_guide" | "display_time" | "display_only_fail_level_offenses" | "display_only_failed" | "editor_mode" | "except" | "extra_details" | "fail_level" | "fix_layout" | "force_exclusion" | "format" | "formatters" | "ignore_disable_comments" | "lint" | "max_offenses_per_cop" | "only" | "only_guide_cops" | "out" | "preview" | "report_unused_todo_entries" | "require" | "safe" | "autocorrect" | "safe_autocorrect" | "autocorrect_all" => true
+        _ => false
+    }
+}
+
+/// A value in upstream's options hash.
+@derive(Eq)
+pub enum Value {
+    Nil
+    Bool(bool)
+    Text(str)
+    Level(FailLevel)
+    List(Vec<str>)
+    Formatters(Vec<FormatterSpec>)
+}
+
+/// Upstream's options hash: `Map` keeps the order of its keys.
+priv struct Hash {
+    entries: Map<str, Value>
+}
+
+priv fn Hash.new() -> Hash { Hash { entries: Map.new() } }
+
+priv fn Hash.has(hash: Hash, key: str) -> bool { hash.entries.contains(key) }
+
+priv fn Hash.set(mut hash: Hash, key: str, move value: Value) { hash.entries.insert(key.clone(), move value) }
+
+priv fn Hash.truthy(hash: Hash, key: str) -> bool {
+    match hash.entries.get_view(key) {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => false
+        _ => true
+    }
+}
+
+priv fn Hash.bool(hash: Hash, key: str) -> Option<bool> {
+    match hash.entries.get_view(key) {
+        .None | .Some(.Nil) => .None
+        .Some(.Bool(on)) => .Some(on)
+        _ => .Some(true)
+    }
+}
+
+priv fn Hash.text(hash: Hash, key: str) -> Option<str> {
+    if hash.entries.get_view(key) is .Some(.Text(text)) { .Some(text.clone()) } else { .None }
+}
+
+priv fn Hash.list(hash: Hash, key: str) -> Option<Vec<str>> {
+    if hash.entries.get_view(key) is .Some(.List(list)) { .Some(list.clone()) } else { .None }
+}
+
+priv fn Hash.formatters(hash: Hash) -> Option<Vec<FormatterSpec>> {
+    if hash.entries.get_view("formatters") is .Some(.Formatters(list)) { .Some(list.clone()) } else { .None }
+}
+
+priv fn Hash.fail_level(hash: Hash) -> Option<FailLevel> {
+    if hash.entries.get_view("fail_level") is .Some(.Level(level)) { .Some(level) } else { .None }
+}
+
+/// Whether the list at `key` names a cop, with or without its department.
+priv fn Hash.names(hash: Hash, key: str, department: str, cop: str) -> bool {
+    let .Some(names) = hash.list(key) else { return false }
+    names.any({ name => name == cop || name == "${department}/${cop}" })
+}
+
+/// Adds `department` to `--only`.
+priv fn Hash.add_only(mut hash: Hash, department: str) {
+    let only = hash.list("only") ?? []
+    only.push(department.clone())
+    hash.set("only", .List(move only))
+}
+
+/// What outlives one `Options#parse`: the parse nested in `--regenerate-todo`
+/// shares it.
+priv struct Session {
+    env: rn.cli.ParseEnv
+    /// Whether the Rainbow of the `Options` instance colors (help and
+    /// deprecations): not with `--no-color` in `ARGV`.
+    colors: bool
+    plugins: Vec<str> = []
+    requires_: Vec<str> = []
+    warnings: str = ""
+}
+
+/// `Options#parse`, minus reading stdin.
+pub fn parse(move argv: Vec<str>, env: rn.cli.ParseEnv, move server: rn.cli.server.ServerArgs) -> Options needs { std.sys.Fs, std.sys.Process } fails { rn.cli.CliExit } {
+    let session = Session { env: env.clone(), colors: env.color && !argv.contains("--no-color") }
+    match move (try session.parse(argv, 0)) {
+        .Ok((hash, paths)) => to_options(hash, move paths, move session, move server)
+        .Err(exit) => fail rn.cli.CliExit { stdout: exit.stdout, stderr: "${session.warnings}${exit.stderr}", status: exit.status }
+    }
+}
+
+priv fn Session.argument_error(session: Session, message: str) -> rn.cli.CliExit { rn.cli.CliExit.argument_error(message, session.env.color) }
+
+/// The options hash and the paths of a command line. `depth` counts the
+/// parses around this one.
+priv fn Session.parse(mut session: Session, command_line: [str], depth: u64) -> (Hash, Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { rn.cli.CliExit } {
+    // An error in the default arguments reaches `rescue StandardError` in `CLI#run`, whose
+    // backtrace is not reproduced.
+    let words = (try rn.cli.default_args.from_file(session.env)).map_err({ move error => rn.cli.CliExit.error(error.message) })?
+    words.append_move((try rn.cli.default_args.from_env(session.env)).map_err({ move error => rn.cli.CliExit.error(error.message) })?)
+    for word in command_line { words.push(word.clone()) }
+
+    let hash = Hash.new()
+    let changed_path: Option<str> = .None
+    let scan = rn.cli.optparse.Scan.new(move words, session.env.posixly_correct)
+    while scan.next()? is .Some(hit) {
+        if hit.switch == .Terminator { break }
+        session.apply(hit, mut hash, mut changed_path, depth)?
+    }
+    let paths = scan.finish()
+    if changed_path is .Some(path) { let _ = paths.insert(0, path.clone()) ?? () }
+
+    // `imply_autocorrect_for_diff`
+    if hash.truthy("diff") && !hash.truthy("autocorrect") {
+        hash.set("safe_autocorrect", .Bool(true))
+        hash.set("autocorrect", .Bool(true))
+    }
+    session.validate(mut hash)?
+    if hash.text("stdin") is .Some(path) {
+        if !paths.is_empty() { fail session.argument_error(STDIN_NEEDS_ONE_PATH) }
+        paths.push(path.clone())
+    }
+    (move hash, move paths)
+}
+
+priv const STDIN_NEEDS_ONE_PATH: str = "-s/--stdin requires exactly one path, relative to the root of the project. RuboCop will use this path to determine which cops are enabled (via eg. Include/Exclude), and so that certain cops like Naming/FileName can be checked."
+
+/// What the block of a switch does.
+priv fn Session.apply(mut session: Session, hit: rn.cli.optparse.Hit, mut hash: Hash, mut changed_path: Option<str>, depth: u64) needs { std.sys.Fs, std.sys.Process } fails { rn.cli.CliExit } {
+    let argument = if hit.value is .Text(text) { text.clone() } else { "" }
+    let index: u64 = 0
+    match hit.switch {
+        .Flag(i) | .Negated(i) => { index = i }
+        .Help => fail rn.cli.CliExit { stdout: rn.cli.optparse.help(session.colors) }
+        .CompletionBash => fail rn.cli.CliExit { stdout: rn.cli.optparse.candidates(argument) }
+        .CompletionZsh => fail rn.cli.CliExit { stdout: rn.cli.optparse.zsh_completion(argument) }
+        .Version => fail rn.cli.CliExit { stderr: "rubocop: version unknown\n", status: 1 }
+        .Terminator => return
+    }
+    let key = rn.cli.table.FLAGS[index].key
+    // `@options[long_opt_symbol] = arg`
+    hash.set(key, hit.value.clone())
+    match rn.cli.table.FLAGS[index].effect {
+        .Plain | .FailLevel => {}
+        .Lint => hash.add_only("Lint")
+        .FixLayout => {
+            hash.add_only("Layout")
+            hash.set("autocorrect", .Bool(true))
+        }
+        .CopList => {
+            if hit.value is .Nil { fail session.argument_error("--${key} argument should be [COP1,COP2,...].") }
+            let names: Vec<str> = if argument.is_empty() { [""] } else { split_commas(argument) }
+            if key == "only" && !names.contains("Lint/Syntax") { let _ = names.insert(0, "Lint/Syntax") ?? () }
+            hash.set(key, .List(move names))
+        }
+        .CommaList => hash.set(key, .List(split_commas(argument)))
+        .Changed => {
+            if path_given_to_changed(session.env, argument).map_err({ move message => session.argument_error(message) })? {
+                changed_path = .Some(move argument)
+                argument = "HEAD"
+            } else if hit.value is .Nil {
+                argument = "HEAD"
+            }
+            hash.set("changed", .Text(move argument))
+        }
+        .CacheRoot => if hash.text("cache") == .Some("false") { fail session.argument_error("--cache-root cannot be used with --cache false") }
+        .Format => {
+            let formatters = hash.formatters() ?? []
+            formatters.push(FormatterSpec { key: move argument })
+            hash.set("formatters", .Formatters(move formatters))
+        }
+        .Out => {
+            let formatters = hash.formatters() ?? []
+            if formatters.is_empty() {
+                hash.set("output_path", .Text(move argument))
+            } else {
+                let last = formatters.len() - 1
+                if formatters[last].output.is_none() { formatters[last].output = .Some(move argument) }
+                hash.set("formatters", .Formatters(move formatters))
+            }
+        }
+        .MaxOffenses => if !argument.split("\n").any(is_positive) { fail hit.error("invalid argument", .Some("--max-offenses-per-cop must be a positive integer")) }
+        .ExcludeLimit => if !argument.split("\n").any(is_digits) { fail hit.error("missing argument", .None) }
+        .SafeAutocorrect => hash.set("safe_autocorrect", .Bool(true))
+        .AutocorrectAll => hash.set("autocorrect", .Bool(true))
+        .DeprecatedSafe => {
+            session.deprecated(mut hash, key, "autocorrect")
+            hash.set("safe_autocorrect", .Bool(true))
+        }
+        .DeprecatedAll => {
+            session.deprecated(mut hash, key, "autocorrect_all")
+            hash.set("autocorrect", .Bool(true))
+        }
+        .RegenerateTodo => {
+            let recorded = session.recorded_options(depth)?
+            for given in hash.entries.keys_view() { recorded.set(given, (hash.entries.get_cloned(given)) ?? .Nil) }
+            hash = move recorded
+        }
+        // Upstream loads the file right here, so a `LoadError` comes before the
+        // errors of later options.
+        .Plugin => session.plugins.push(move argument)
+        .Require => session.requires_.push(move argument)
+        .Profile => if !hash.has("cache") { hash.set("cache", .Text("false")) }
+    }
+}
+
+/// Moves a deprecated option to its replacement's key.
+priv fn Session.deprecated(mut session: Session, mut hash: Hash, old: str, new: str) {
+    let message = "--${old.replace("_", "-")} is deprecated; use --${new.replace("_", "-")} instead."
+    session.warnings.push(rn.formatter.color.paint(session.colors, message, .Yellow))
+    session.warnings.push("\n")
+    let value = hash.entries.shift_remove(old) ?? .Nil
+    hash.set(new, move value)
+}
+
+/// `/^[1-9]\d*$/`
+priv fn is_positive(line: str) -> bool { is_digits(line) && line.byte(0) != '0' }
+
+/// `/^\d+$/`
+priv fn is_digits(line: str) -> bool { !line.is_empty() && line.skip_bytes(0, std.text.is_ascii_digit) == line.len() }
+
+/// Ruby's `str.split(',')`, which drops trailing empty fields.
+priv fn split_commas(text: str) -> Vec<str> {
+    let parts = text.split(",")
+    while !parts.is_empty() && parts[parts.len() - 1].is_empty() { parts.truncate(parts.len() - 1) }
+    move parts
+}
+
+/// `OptionsValidator#path_given_to_changed?`; the error is an
+/// `OptionArgumentError`'s message.
+priv fn path_given_to_changed(env: rn.cli.ParseEnv, revision: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    if revision.is_empty() { return .Ok(false) }
+    let path = rn.rstring.fs_path(std.path.join(env.cwd, revision))
+    if (try std.sys.Fs.stat_follow_os(path)).is_err() { return .Ok(false) }
+    if !is_revision(env, revision) { return .Ok(true) }
+    .Err("--changed got `${revision}`, which is both a path and a git revision. Write `./${revision}` for the path, or `--changed=${revision}^0` for the revision.")
+}
+
+/// `ChangedFiles.revision?`
+priv fn is_revision(env: rn.cli.ParseEnv, name: str) -> bool needs { std.sys.Process } {
+    let git = std.sys.argv_command(["git", "rev-parse", "--verify", "--quiet", "${name}^{commit}"])
+    std.sys.in_dir(mut git, env.cwd)
+    let .Ok(ran) = try std.sys.Process.run_status(git) else { return false }
+    ran.status is .Code(0)
+}
+
+/// How deep `--regenerate-todo` may find another in the recorded command.
+/// Upstream recurses until the stack overflows.
+priv const MAX_DEPTH: u64 = 16
+
+/// `ConfigRegeneration#options`: the options of the command recorded in the
+/// second line of `.rubocop_todo.yml`, parsed like a command line.
+priv fn Session.recorded_options(mut session: Session, depth: u64) -> Hash needs { std.sys.Fs, std.sys.Process } fails { rn.cli.CliExit } {
+    let .Some(command) = recorded_command(session.env.cwd) else {
+        let default = Hash.new()
+        default.set("auto_gen_config", .Bool(true))
+        return move default
+    }
+    if depth > MAX_DEPTH { fail rn.cli.CliExit.error("stack level too deep") }
+    let (hash, _) = session.parse(command.split_whitespace(), depth + 1)?
+    move hash
+}
+
+/// `/(?<=`rubocop )(.*?)(?=`)/` in the second line of `.rubocop_todo.yml`, or its
+/// only line.
+priv fn recorded_command(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_os(rn.rstring.fs_path(std.path.join(cwd, ".rubocop_todo.yml"))) else { return .None }
+    let lines = std.text.from_utf8_lossy(bytes).lines()
+    if lines.is_empty() { return .None }
+    let line = if lines.len() > 1 { lines[1] } else { lines[0] }
+    let marker = "`rubocop "
+    let start = line.find_sub_in(0, line.len(), marker)? + marker.len()
+    let end = line.find_sub_in(start, line.len(), "`")?
+    .Some(line[start..end].clone())
+}
+
+/// `OptionsValidator#validate_compatibility`. Drops `--parallel`, with a
+/// warning, where it cannot be used.
+priv fn Session.validate(mut session: Session, mut hash: Hash) fails { rn.cli.CliExit } {
+    if conflict(hash) is .Some(message) { fail session.argument_error(message) }
+    // `validate_autocorrect`. The message is red already when `CLI#run` makes it
+    // red.
+    if hash.has("safe_autocorrect") && hash.has("autocorrect_all") {
+        let message = "Error: Both safe and unsafe autocorrect options are specified, use only one.\n"
+        fail session.argument_error(rn.formatter.color.paint(session.env.color, message, .Red))
+    }
+    if later_conflict(hash) is .Some(message) { fail session.argument_error(message) }
+    session.drop_parallel(mut hash)
+    let exiting: Vec<str> = [":${key}" for key in hash.entries.keys_view() if is_exiting(key)]
+    if exiting.len() > 1 { fail session.argument_error("Incompatible cli options: [${std.text.join(exiting, ", ")}]") }
+}
+
+/// The checks before the one on safe and unsafe autocorrection.
+priv fn conflict(hash: Hash) -> Option<str> {
+    if hash.names("only", "Lint", "RedundantCopDisableDirective") {
+        return .Some("Lint/RedundantCopDisableDirective cannot be used with --only.")
+    }
+    if hash.names("except", "Lint", "Syntax") { return .Some("Syntax checking cannot be turned off.") }
+    if hash.has("cache") {
+        let flag = hash.text("cache") ?? ""
+        if flag != "true" && flag != "false" { return .Some("-C/--cache argument must be true or false") }
+    }
+    if hash.has("auto_gen_config") { return .None }
+    for key in ["exclude_limit", "offense_counts", "auto_gen_timestamp", "auto_gen_only_exclude"] {
+        if hash.has(key) { return .Some("--${key.replace("_", "-")} can only be used together with --auto-gen-config.") }
+    }
+    .None
+}
+
+/// The checks after it.
+priv fn later_conflict(hash: Hash) -> Option<str> {
+    if !hash.has("autocorrect") && hash.has("disable_uncorrectable") {
+        return .Some("--disable-uncorrectable can only be used together with --autocorrect.")
+    }
+    let only_failed = hash.has("display_only_failed")
+    if only_failed && hash.text("format") != .Some("junit") {
+        return .Some("--display-only-failed can only be used together with --format junit.")
+    }
+    let only_correctable = hash.has("display_only_correctable") || hash.has("display_only_safe_correctable")
+    if only_failed && only_correctable { return .Some("--display-only-failed cannot be used together with other display options.") }
+    if hash.has("autocorrect") && only_correctable { return .Some("--autocorrect cannot be used with --display-only-[safe-]correctable.") }
+    if hash.has("lsp") && hash.has("editor_mode") { return .Some("Do not specify `--editor-mode` as it is redundant in `--lsp`.") }
+    if hash.has("diff") && hash.has("auto_gen_config") { return .Some("--diff cannot be used with --auto-gen-config.") }
+    if hash.has("changed") && hash.has("stdin") { return .Some("--changed cannot be used with --stdin.") }
+    if hash.has("enable_all_cops") && hash.has("disable_all_cops") {
+        return .Some("--enable-all-cops cannot be used together with --disable-all-cops.")
+    }
+    .None
+}
+
+/// `disable_parallel_when_invalid_option_combo`
+priv fn Session.drop_parallel(mut session: Session, mut hash: Hash) {
+    if !hash.truthy("parallel") { return }
+    let invalid: Vec<str> = []
+    if hash.has("fail_fast") { invalid.push("-F/--fail-fast") }
+    if hash.truthy("profile") { invalid.push("--profile") }
+    if hash.truthy("memory") { invalid.push("--memory") }
+    if hash.text("cache") == .Some("false") { invalid.push("--cache false") }
+    if invalid.is_empty() { return }
+    let _ = hash.entries.shift_remove("parallel")
+    session.warnings.push("-P/--parallel is being ignored because it is not compatible with ${std.text.join(invalid, ", ")}.\n")
+}
+
+/// `Options::EXITING_OPTIONS`.
+priv fn is_exiting(key: str) -> bool {
+    match key {
+        "version" | "verbose_version" | "show_cops" | "list_enabled_cops_for" | "show_docs_url" | "explain" | "lsp" | "mcp" => true
+        _ => false
+    }
+}
+
+priv fn to_options(hash: Hash, move paths: Vec<str>, move session: Session, move server: rn.cli.server.ServerArgs) -> Options {
+    let Session { plugins, requires_, warnings, .. } = move session
+    Options {
+        lint: hash.truthy("lint")
+        fix_layout: hash.truthy("fix_layout")
+        safe: hash.truthy("safe")
+        except: hash.list("except")
+        only: hash.list("only")
+        only_guide_cops: hash.truthy("only_guide_cops")
+        fail_fast: hash.truthy("fail_fast")
+        disable_pending_cops: hash.truthy("disable_pending_cops")
+        enable_pending_cops: hash.truthy("enable_pending_cops")
+        disable_all_cops: hash.truthy("disable_all_cops")
+        enable_all_cops: hash.truthy("enable_all_cops")
+        preview: hash.bool("preview")
+        ignore_disable_comments: hash.truthy("ignore_disable_comments")
+        force_exclusion: hash.truthy("force_exclusion")
+        only_recognized_file_types: hash.truthy("only_recognized_file_types")
+        ignore_parent_exclusion: hash.truthy("ignore_parent_exclusion")
+        ignore_unrecognized_cops: hash.truthy("ignore_unrecognized_cops")
+        force_default_config: hash.truthy("force_default_config")
+        changed: hash.text("changed")
+        stdin: hash.text("stdin")
+        editor_mode: hash.truthy("editor_mode")
+        parallel: hash.bool("parallel")
+        fail_level: hash.fail_level()
+        cache: hash.text("cache").map({ move flag => flag == "true" })
+        cache_root: hash.text("cache_root")
+        lsp: hash.truthy("lsp")
+        mcp: hash.truthy("mcp")
+        server_flag: hash.bool("server")
+        server: move server
+        formatters: hash.formatters()
+        format: hash.text("format")
+        out: hash.text("out")
+        output_path: hash.text("output_path")
+        display_cop_names: hash.bool("display_cop_names")
+        extra_details: hash.truthy("extra_details")
+        display_style_guide: hash.truthy("display_style_guide")
+        stderr: hash.truthy("stderr")
+        display_time: hash.truthy("display_time")
+        display_only_fail_level_offenses: hash.truthy("display_only_fail_level_offenses")
+        display_only_correctable: hash.truthy("display_only_correctable")
+        display_only_safe_correctable: hash.truthy("display_only_safe_correctable")
+        display_suppressed: hash.truthy("display_suppressed")
+        max_offenses_per_cop: hash.text("max_offenses_per_cop").map({ move count => ruby_to_i(count) })
+        autocorrect: hash.truthy("autocorrect")
+        safe_autocorrect: hash.truthy("safe_autocorrect")
+        autocorrect_all: hash.truthy("autocorrect_all")
+        disable_uncorrectable: hash.truthy("disable_uncorrectable")
+        diff: hash.truthy("diff")
+        auto_gen_config: hash.truthy("auto_gen_config")
+        regenerate_todo: hash.truthy("regenerate_todo")
+        report_unused_todo_entries: hash.truthy("report_unused_todo_entries")
+        exclude_limit: hash.text("exclude_limit")
+        no_exclude_limit: hash.has("no_exclude_limit")
+        offense_counts: hash.bool("offense_counts")
+        list_target_files: hash.truthy("list_target_files")
+        list_enabled_cops_for: hash.text("list_enabled_cops_for")
+        show_cops: hash.list("show_cops")
+        show_docs_url: hash.list("show_docs_url")
+        explain: hash.list("explain")
+        init: hash.truthy("init")
+        config: hash.text("config")
+        debug: hash.truthy("debug")
+        plugins: move plugins
+        requires_: move requires_
+        color: hash.bool("color")
+        version: hash.truthy("version")
+        verbose_version: hash.truthy("verbose_version")
+        profile: hash.truthy("profile")
+        paths: move paths
+        warnings: move warnings
+        keys: hash.entries.keys()
+    }
+}
+
+/// Ruby's `String#to_i`.
+priv fn ruby_to_i(text: str) -> i64 {
+    let at = text.skip_bytes(0, std.text.is_ascii_space)
+    let negative = at < text.len() && text.byte(at) == '-'
+    if negative || (at < text.len() && text.byte(at) == '+') { at += 1 }
+    let n: i64 = 0
+    let after_digit = false
+    while at < text.len() {
+        let c = text.byte(at)
+        if std.text.is_ascii_digit(c) {
+            n = n.saturating_mul(10).saturating_add((c - '0').to_i64())
+        } else if c != '_' || !after_digit {
+            break
+        }
+        after_digit = c != '_'
+        at += 1
+    }
+    if negative { -n } else { n }
+}

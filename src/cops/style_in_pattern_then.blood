@@ -1,0 +1,61 @@
+namespace rn.cops.style_in_pattern_then
+
+pub const COP_NAME: str = "Style/InPatternThen"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleInPatternThen), notes: "zero diffs (offenses + corrections): spec corpus, 5 repos default/src, TargetRubyVersion 3.4 and Enabled: true variants, autocorrect -a/-A on rails/mastodon/discourse and -A on rubocop specs, ISO-8859-1/Shift_JIS fixtures (LF/CRLF, -A byte-identical), adversarial patterns (guards, `|` chains, parens, trailing commas, `;;`, heredoc bodies)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleInPatternThen(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.InNode) {
+        if nodes.node(id).as_in_node() is .Some(branch) && check(branch, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_in_pattern`
+priv fn check(branch: prism.InNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    if branch.then_keyword_loc().is_some() { return .None }
+    let raw = source.raw
+    let body_end = branch.statements()?.location().end()
+    if std.bytes.find_byte(raw, branch.in_keyword_loc().start(), body_end, '\n') < body_end { return .None }
+    // The first thing after the pattern and its guard.
+    let at = rn.cops.util.skip_space(raw[..body_end], branch.pattern().location().end())
+    if at >= raw.len() || raw[at] != ';' { return .None }
+
+    let pattern: Vec<u8> = []
+    push_pattern(source, unguarded(branch.pattern()), mut pattern)
+    let shown = std.text.from_utf8_lossy(pattern)
+    let message = "Do not use `in ${shown};`. Use `in ${shown} then` instead."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, at, at + 1).corrected_by([rn.offense.Edit.replace(at, at + 1, std.bytes.of_str(" then"))]))
+}
+
+/// The pattern itself: Prism wraps one with a guard (`in a if b`) in the
+/// guard's conditional.
+priv fn unguarded(pattern: prism.Node) -> prism.Node {
+    let statements = if pattern.as_if_node() is .Some(guard) { guard.statements() } else if pattern.as_unless_node() is .Some(guard) { guard.statements() } else { return pattern }
+    let .Some(statements) = statements else { return pattern }
+    statements.body().first() ?? pattern
+}
+
+/// `collect_alternative_patterns` joined with ` | `: the source of the pattern,
+/// or of each side of its alternations.
+priv fn push_pattern(source: rn.source.SourceFile, pattern: prism.Node, mut out: Vec<u8>) {
+    if pattern.as_alternation_pattern_node() is .Some(alternation) {
+        push_pattern(source, alternation.left(), mut out)
+        out.push_str(" | ")
+        let right = alternation.right().location()
+        source.buffer_bytes(right.start(), right.end(), mut out)
+    } else {
+        source.buffer_bytes(pattern.location().start(), pattern.location().end(), mut out)
+    }
+}

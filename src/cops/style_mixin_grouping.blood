@@ -1,0 +1,178 @@
+namespace rn.cops.style_mixin_grouping
+
+pub const COP_NAME: str = "Style/MixinGrouping"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMixinGrouping), notes: "Verified on 1.92.3: 0 diffs (offenses) on the spec corpus (28) and the 10 corpus variants, plus EnforcedStyle grouped (-c) on the 5 default variants (1885 offenses); 0 diffs with -a and -A on the spec corpus, the 10 corpus variants and grouped on the 5 default variants (603 files corrected); hand-written edge cases (paren superclass, paren body, &blk, splat, numbered param, block-attached mixin, multi-line args, comments, `;`-joined mixins, non-ASCII columns, CRLF) match upstream offenses and -a/-A output for both styles at the default target (Parser) and TargetRubyVersion 3.4 (Prism); quirks reproduced: a parenthesized superclass (`class A < (B)`) hides the body, structurally equal mixins all get the grouped call (so grouped -a never terminates on them: the call doubles each pass, as upstream)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match options.str("EnforcedStyle") {
+        .Some("separated") => .Separated
+        .Some("grouped") => .Grouped
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    .Ok(.StyleMixinGrouping(Box.new(Configured { style })))
+}
+
+@derive(Copy, Eq)
+enum Style {
+    Separated
+    Grouped
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    eq.legacy_static_regexp = false
+    eq.numblock = true
+    let checker = Checker { source: file.source, style: cop.style, eq }
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.ClassNode, prism.Kind.ModuleNode]) {
+        let node = nodes.node(id)
+        if node.as_class_node() is .Some(definition) {
+            checker.on_class(definition.superclass(), definition.body(), mut offenses)
+        } else if node.as_module_node() is .Some(definition) {
+            checker.on_class(.None, definition.body(), mut offenses)
+        }
+    }
+    move offenses
+}
+
+struct Checker {
+    source: view rn.source.SourceFile
+    style: Style
+    eq: rn.cops.util.parser_eq.ParserEq
+}
+
+priv fn Checker.on_class(checker: Checker, superclass: Option<prism.Node>, body: Option<prism.Node>, mut offenses: Vec<rn.offense.Offense>) needs { std.sys.Env } {
+    // The receiverless Parser `send`s (`macro?`) among the children.
+    let macros: Vec<prism.CallNode> = []
+    for child in begin_children(superclass, body) {
+        if child.as_call_node() is .Some(call) && call.receiver().is_none() && rn.shapes.literal_block(call).is_none() {
+            macros.push(call)
+        }
+    }
+    for i in 0..macros.len() {
+        let call = macros[i]
+        if !is_mixin(call.name().as_slice()) || !rn.shapes.has_parser_args(call) { continue }
+        let offense = match checker.style {
+            .Separated => checker.separated(call)
+            .Grouped => checker.grouped(macros, i)
+        }
+        if offense is .Some(offense) { offenses.push(move offense) }
+    }
+}
+
+priv fn is_mixin(name: [u8]) -> bool { name == b"extend" || name == b"include" || name == b"prepend" }
+
+/// The children of `begin_node` (`child_nodes.find(&:begin_type?) || node`)
+/// that can be Parser `send`s: the name never is one.
+priv fn begin_children(superclass: Option<prism.Node>, body: Option<prism.Node>) -> Vec<prism.Node> {
+    if superclass is .Some(node) && node.as_parentheses_node() is .Some(parentheses) {
+        return statements_of(parentheses.body())
+    }
+    let children: Vec<prism.Node> = []
+    if superclass is .Some(node) { children.push(node) }
+    if body is .Some(body) {
+        if rn.shapes.parser_begin_children(body) is .Some(begin) { return begin }
+        match body.as_statements_node() {
+            .Some(statements) => if statements.body().first() is .Some(node) { children.push(node) }
+            .None => children.push(body)
+        }
+    }
+    move children
+}
+
+/// The children of a Parser `begin` for a `ParenthesesNode` with `body`.
+priv fn statements_of(body: Option<prism.Node>) -> Vec<prism.Node> {
+    let .Some(body) = body else { return [] }
+    match body.as_statements_node() {
+        .Some(statements) => statements.body().iter()
+        .None => [body]
+    }
+}
+
+priv fn Checker.separated(checker: Checker, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.len() == 1 { return .None }
+    // `separate_mixins`.
+    let column = rn.cops.util.column(checker.source, rn.shapes.send_range(call).0)
+    let replacement: Vec<u8> = []
+    for i in 0..arguments.len() {
+        if i > 0 {
+            replacement.push('\n')
+            for _ in 0..column { replacement.push(' ') }
+        }
+        let argument = arguments[arguments.len() - 1 - i].location()
+        let source: Vec<u8> = []
+        checker.source.buffer_bytes(argument.start(), argument.end(), mut source)
+        mixin_call(mut replacement, call.name().as_slice(), source, parenthesized(call))
+    }
+    let (begin, end) = rn.shapes.send_range(call)
+    .Some(offense(call, "separate statements", rn.offense.Edit.replace(begin, end, move replacement)))
+}
+
+priv fn Checker.grouped(checker: Checker, macros: [prism.CallNode], i: u64) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    let call = macros[i]
+    let name = call.name().as_slice()
+    let mixins = [mixin for mixin in macros if mixin.name().as_slice() == name]
+    if mixins.len() == 1 { return .None }
+    let key = checker.eq.sexp(call.as_node())
+    // The first mixin `==` this one.
+    let at: u64 = 0
+    while at + 1 < mixins.len() && checker.eq.sexp(mixins[at].as_node()) != key { at += 1 }
+    let (begin, end) = rn.shapes.send_range(call)
+    if at == 0 {
+        // `group_mixins`.
+        let names: Vec<u8> = []
+        let parens = false
+        for back in 0..mixins.len() {
+            let mixin = mixins[mixins.len() - 1 - back]
+            if parenthesized(mixin) { parens = true }
+            for argument in rn.cops.util.parser_eq.parser_args(mixin.arguments(), mixin.block()) {
+                if !names.is_empty() { names.push_bytes(b", ") }
+                let location = argument.location()
+                checker.source.buffer_bytes(location.start(), location.end(), mut names)
+            }
+        }
+        let replacement: Vec<u8> = []
+        mixin_call(mut replacement, name, names, parens)
+        return .Some(offense(call, "a single statement", rn.offense.Edit.replace(begin, end, move replacement)))
+    }
+    // `range_to_remove_for_subsequent_mixin`: with the space after the sibling
+    // before it.
+    let previous = rn.shapes.send_range(mixins[at - 1]).1
+    let (gap_begin, gap_end) = (std.num.min(previous, begin), std.num.max(previous, begin))
+    let (from, to) = (begin, end)
+    if std.slice.all(checker.source.raw[gap_begin..gap_end], { b => rn.cops.util.is_space(b) }) {
+        from = std.num.min(from, gap_begin)
+        to = std.num.max(to, gap_end)
+    }
+    .Some(offense(call, "a single statement", rn.offense.Edit.remove(from, to)))
+}
+
+/// The offense at the mixin `call`.
+priv fn offense(call: prism.CallNode, place: str, move edit: rn.offense.Edit) -> rn.offense.Offense {
+    let (begin, end) = rn.shapes.send_range(call)
+    let message = "Put `${std.text.from_utf8_lossy(call.name().as_slice())}` mixins in ${place}."
+    rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit])
+}
+
+/// `parenthesized?`: `loc.end` is `)`.
+priv fn parenthesized(call: prism.CallNode) -> bool {
+    call.closing_loc() is .Some(closing) && closing.as_slice() == b")"
+}
+
+/// `mixin_call`.
+priv fn mixin_call(mut out: Vec<u8>, name: [u8], arguments: [u8], parens: bool) {
+    out.push_bytes(name)
+    out.push(if parens { '(' } else { ' ' })
+    out.push_bytes(arguments)
+    if parens { out.push(')') }
+}

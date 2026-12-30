@@ -1,0 +1,373 @@
+/// Which cops run, per configuration and per file, as upstream's
+/// `Runner#mobilized_cop_classes`, `Registry#enabled` and
+/// `Team#roundup_relevant_cops` decide; and what the directive machinery asks
+/// about a configuration (`DirectiveConfig`).
+namespace rn.runner.selection
+
+pub const REDUNDANT_DIRECTIVE_COP: str = "Lint/RedundantCopDisableDirective"
+pub const SYNTAX_COP: str = "Lint/Syntax"
+
+const FORCE_TOGETHER: str = "another VariableForce cop runs in the bridge, and the cops sharing upstream's force go there together"
+
+/// The run options that select cops (qualified `--only`/`--except`).
+pub struct Selection {
+    registry: rn.config.config.RegistryOptions
+    except: Option<Vec<str>>
+    only_guide_cops: bool
+    /// `RUBOCOP_NATIVE_BRIDGE_ONLY=1`.
+    bridge_only: bool
+    /// `-a`/`-A`/`-x` (and `--disable-uncorrectable`): the run corrects.
+    autocorrect: Option<AutocorrectMode>
+    /// `--editor-mode`.
+    editor_mode: bool
+    /// `--stdin`: the cops get `options[:stdin]`.
+    stdin: bool
+    /// The cops `RUBOCOP_NATIVE_EXPECT_NATIVE` lists ([expected_from_env]).
+    expect_native: Vec<str>
+    /// The cops `RUBOCOP_NATIVE_AUTOCORRECT` lists.
+    forced_autocorrect: Vec<str>
+}
+
+/// How an autocorrecting run corrects (`options[:safe_autocorrect]`,
+/// `options[:disable_uncorrectable]`).
+@derive(Copy, Eq)
+pub struct AutocorrectMode {
+    /// `-a`: only cops whose correction is safe correct.
+    safe: bool
+    /// `--disable-uncorrectable`: offenses that can't be corrected get a
+    /// `# rubocop:todo` comment. Native cops don't do this yet, so every
+    /// cop runs in the bridge under it.
+    disable_uncorrectable: bool
+}
+
+pub fn Selection.disables_uncorrectable(selection: Selection) -> bool { selection.autocorrect is .Some(mode) && mode.disable_uncorrectable }
+
+/// The department in a cop's name, empty for a name without one.
+pub fn department(cop: str) -> view str { cop[..(try cop.rfind("/")).ok() ?? 0] }
+
+/// `Badge#match_name?`.
+priv fn matches_name(cop: str, names: Vec<str>) -> bool {
+    if names.contains(cop) { return true }
+    let department = department(cop)
+    !department.is_empty() && names.contains(department)
+}
+
+/// `RUBOCOP_NATIVE_EXPECT_NATIVE=Dept/A,Dept/B`: the cops a test harness
+/// (bench/copdiff.rb, bench/difftest.rb) is checking. A native cop that
+/// quietly falls back to the bridge (its `configure` failing, say) would make
+/// the harness compare upstream with upstream and report no diffs, so the run
+/// stops instead.
+pub fn expected_from_env() -> Vec<str> needs { std.sys.Env } {
+    let listed = std.sys.Env.var("RUBOCOP_NATIVE_EXPECT_NATIVE") ?? ""
+    [name.trim() for name in listed.split_views(",") if !name.trim_view().is_empty()]
+}
+
+/// `name` (qualified) is listed: by itself, by its department, or
+/// unqualified (`--only InclusiveLanguage` selects `Naming/InclusiveLanguage`).
+pub fn expects(list: Vec<str>, name: str) -> bool {
+    if list.is_empty() { return false }
+    let department = department(name)
+    list.contains(name) || !department.is_empty() && (list.contains(department) || list.contains(name[department.len() + 1..]))
+}
+
+/// Stops the run (see [expected_from_env]).
+pub fn expected_native_failed(cop: str, why: str, config: rn.config.config.Config) needs { std.sys.Process, std.sys.Stdio } {
+    let at = config.loaded_path() ?? "the default configuration"
+    std.sys.Stdio.eprintln("rubocop-native: RUBOCOP_NATIVE_EXPECT_NATIVE: ${cop} would run in the Ruby bridge (configuration ${at}): ${why}")
+    std.sys.Process.exit(2)
+}
+
+/// One mobilized cop of a [ConfigPlan].
+pub struct PlanCop {
+    name: str
+    enabled: bool
+    /// The cop configured, or none when it runs in the bridge.
+    native: Option<rn.cops.ConfiguredCop>
+    /// Why it runs in the bridge (`RUBOCOP_NATIVE_STATS` names it).
+    bridged_because: str
+    /// It corrects in this run (`AutocorrectLogic#autocorrect?`).
+    corrects: bool
+    /// One of the cops sharing upstream's `VariableForce`.
+    joining: bool
+    /// It reads the file's tokens.
+    tokens: bool
+    /// One of upstream's own cops, none of which but `Lint/Syntax` acts on a
+    /// file its parser rejects (`on_other_file`).
+    core: bool
+    /// When `RUBOCOP_NATIVE_EXPECT_NATIVE` lists it and this configuration
+    /// bridges it. The run stops at the first file it would inspect
+    /// ([expected_native_failed]), so a cop excluded from every file under
+    /// this configuration doesn't stop it.
+    expected_bridged: bool
+    filter: rn.config.config.CopFilter
+    section: Section
+}
+
+/// A cop's `for_badge` configuration: the store's, or one made up for a cop
+/// it resolved none for.
+struct Section {
+    lent: Option<view rn.config.config.CopConfig>
+    own: Vec<rn.config.config.CopConfig>
+}
+
+priv fn Section.of(config: view rn.config.config.Config, cop: str) -> Section from { config } {
+    let lent = config.for_badge(cop)
+    Section { lent, own: if lent.is_none() { [config.for_badge_owned(cop)] } else { [] } }
+}
+
+priv fn Section.config(section: Section) -> view rn.config.config.CopConfig from { section } {
+    match section.lent {
+        .Some(config) => config
+        .None => section.own[0]
+    }
+}
+
+pub fn PlanCop.config(cop: PlanCop) -> view rn.config.config.CopConfig from { cop } { cop.section.config() }
+
+/// Everything about one resolved configuration that is the same for every
+/// file it applies to. Built before inspection starts and only read then.
+pub struct ConfigPlan {
+    /// Distinct for each plan of a run.
+    id: u64
+    config: view rn.config.config.Config
+    /// The registry its directives are read with.
+    index: view rn.directives.registry.CopIndex
+    /// `mobilized_cop_classes(config)`, in registry order, with what the
+    /// runner asks of each on every file.
+    cops: Vec<PlanCop>
+    /// Where each cop is in `cops`.
+    positions: Map<str, u64>
+    /// The team (enabled cops without `Lint/RedundantCopDisableDirective`,
+    /// which runs after the others), as indexes into `cops`.
+    team: Vec<u64>
+    /// A native cop of the team reads the file's tokens.
+    reads_tokens: bool
+    /// `Registry#disabled_names` of the mobilized registry.
+    disabled_names: Vec<str>
+    states: CopStates
+    /// The run's registry options, for the worker's registry.
+    options: view rn.config.config.RegistryOptions
+    autocorrect: Option<AutocorrectMode>
+    stdin: bool
+    /// The Prism syntax version upstream parses with, when its parser is
+    /// Prism (`ParserEngine` resolving to `parser_prism` or `prism`, Ruby
+    /// 3.3 and later). `Lint/Syntax` then reports exactly Prism's errors.
+    prism_version: Option<prism.Version>
+    /// Upstream parses with the Parser gem.
+    whitequark: bool
+    target_ruby: f64
+    /// A plugin or required feature is loaded, which may turn files that are
+    /// not Ruby into Ruby.
+    extensions: bool
+}
+
+pub fn ConfigPlan.new(id: u64, config: view rn.config.config.Config, selection: view Selection, index: view rn.directives.registry.CopIndex, core: rn.directives.registry.CopIndex) -> ConfigPlan from { config, selection, index } needs { prism.C, rn.cops.Report, rn.tokens.lex.Lexer, rn.cops.lint_shadowed_exception.Worlds, std.sys.Threads, rx.Cache, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let states = CopStates.of(config, selection.registry)
+    let prism_version = prism_version(config)
+    let cops: Vec<PlanCop> = []
+    let positions: Map<str, u64> = Map.new()
+    for name in mobilized(config, selection) {
+        positions.insert(name.clone(), cops.len())
+        cops.push(plan_cop(name, config, selection, states.enabled.contains(name), prism_version.is_some(), core.cop_exists(name)))
+    }
+    keep_force_together(mut cops, config, selection.expect_native)
+    if selection.bridge_only || selection.disables_uncorrectable() {
+        for cop in cops {
+            if cop.expected_bridged { expected_native_failed(cop.name, cop.bridged_because, config) }
+        }
+    }
+    ConfigPlan {
+        id,
+        config,
+        index,
+        team: [i for i in 0..cops.len() if cops[i].enabled && cops[i].name != REDUNDANT_DIRECTIVE_COP],
+        reads_tokens: cops.any({ cop => cop.enabled && cop.tokens && cop.native.is_some() }),
+        disabled_names: [cop.name.clone() for cop in cops if !cop.enabled],
+        cops: move cops,
+        positions: move positions,
+        states: move states,
+        options: selection.registry,
+        autocorrect: selection.autocorrect,
+        stdin: selection.stdin,
+        prism_version,
+        whitequark: config.parser_engine() == "parser_whitequark",
+        target_ruby: config.target_ruby_version(),
+        extensions: config.extensions_loaded(),
+    }
+}
+
+/// Of every registered cop, mobilized or not: those the run enables, those
+/// pending and not enabled, those only preview turned off.
+struct CopStates { enabled: Set<str>, pending: Set<str>, preview: Set<str> }
+
+priv fn CopStates.of(config: rn.config.config.Config, options: rn.config.config.RegistryOptions) -> CopStates needs { rx.Cache } {
+    let states = CopStates { enabled: Set.new(), pending: Set.new(), preview: Set.new() }
+    let preview = config.preview(options.preview)
+    for name in config.registry_names() {
+        if config.cop_enabled(name, options) { states.enabled.insert(name.clone()) }
+        if config.for_cop(name) is .Some(section) && section.enabled() == .Str("pending") {
+            let on = !options.disable_pending_cops && (options.enable_pending_cops || config.enabled_new_cop(name))
+            if !on { states.pending.insert(name.clone()) }
+        }
+        if preview && config.default_preview_disabled(name) && !config.cop_enabled_in_config(name) { states.preview.insert(name.clone()) }
+    }
+    states
+}
+
+/// The Prism version `ProcessedSource#parser_class` picks for
+/// `parser_prism` (and `PrismParser` for `prism`).
+priv fn prism_version(config: rn.config.config.Config) -> Option<prism.Version> {
+    let engine = config.parser_engine()
+    if engine != "parser_prism" && engine != "prism" { return .None }
+    let version = config.target_ruby_version()
+    if version == 3.3 {
+        .Some(.CRuby3_3)
+    } else if version == 3.4 {
+        .Some(.CRuby3_4)
+    } else if version == 3.5 || version == 4.0 {
+        .Some(.CRuby4_0)
+    } else if version == 4.1 {
+        .Some(.CRuby4_1)
+    } else {
+        .None
+    }
+}
+
+/// `Runner#mobilized_cop_classes`.
+priv fn mobilized(config: rn.config.config.Config, selection: Selection) -> Vec<str> {
+    let guide_only = selection.only_guide_cops || config.is_on_for_all_cops("StyleGuideCopsOnly")
+    let names: Vec<str> = []
+    for name in config.registry_names() {
+        if name.starts_with("Test/") || selection.except is .Some(except) && matches_name(name, except) || config.missing_default_config_for(name) { continue }
+        let wanted = match selection.registry.only {
+            .Some(only) => matches_name(name, only)
+            .None => !guide_only || is_in_style_guide(config, name)
+        }
+        if wanted { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn is_in_style_guide(config: rn.config.config.Config, cop: str) -> bool { config.for_cop(cop) is .Some(section) && section.get("StyleGuide") is .Some(guide) && guide.truthy() }
+
+/// Whether some enabled cop runs in the bridge whatever its configuration,
+/// so that a worker is worth starting before the plan is made.
+pub fn needs_bridge(config: rn.config.config.Config, selection: Selection) -> bool needs { rx.Cache } {
+    let prism_target = prism_version(config).is_some()
+    for name in mobilized(config, selection) {
+        if name != REDUNDANT_DIRECTIVE_COP && !bridged_because(name, selection, prism_target).is_empty() && config.cop_enabled(name, selection.registry) { return true }
+    }
+    false
+}
+
+/// Why `cop` can't run natively under any configuration of this run, empty
+/// when it can.
+priv fn bridged_because(cop: str, selection: Selection, prism_target: bool) -> str {
+    if selection.bridge_only { return "RUBOCOP_NATIVE_BRIDGE_ONLY=1 runs every cop in the bridge" }
+    if selection.disables_uncorrectable() { return "--disable-uncorrectable runs every cop in the bridge" }
+    if rn.cops.find(cop).is_none() {
+        if cop != SYNTAX_COP { return "it has no native implementation" }
+        // At Prism targets the runner checks syntax itself and only a file
+        // Prism rejects goes to the bridge (`rn.runner.inspect`).
+        return if prism_target { "" } else { "the target Ruby is below 3.3, where upstream checks syntax with the Parser gem" }
+    }
+    // Corrections stay in the bridge until they are verified
+    // (`NativeCop.native_autocorrect`).
+    if selection.autocorrect.is_some() && rn.runner.correct.supports_autocorrect(cop) && !rn.cops.autocorrects.native(cop, selection.forced_autocorrect) {
+        return "its native_autocorrect is false, so -a/-A runs it in the bridge"
+    }
+    ""
+}
+
+priv fn plan_cop(name: str, config: view rn.config.config.Config, selection: Selection, enabled: bool, prism_target: bool, core: bool) -> PlanCop from { config } needs { prism.C, rn.cops.Report, rn.tokens.lex.Lexer, rn.cops.lint_shadowed_exception.Worlds, std.sys.Threads, rx.Cache, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let section = Section.of(config, name)
+    let native: Option<rn.cops.ConfiguredCop> = .None
+    let why = bridged_because(name, selection, prism_target)
+    if why.is_empty() && rn.cops.find(name) is .Some(cop) {
+        match cop.configure(section.config(), config) {
+            .Ok(configured) => { native = .Some(move configured) }
+            .Err(error) => { why = "configure failed: ${error}" }
+        }
+    }
+    PlanCop {
+        name: name.clone(),
+        enabled,
+        expected_bridged: enabled && !why.is_empty() && expects(selection.expect_native, name),
+        tokens: native.is_some() && rn.cops.reads_tokens(name),
+        native: move native,
+        bridged_because: move why,
+        corrects: selection.autocorrect is .Some(mode) && rn.runner.correct.supports_autocorrect(name) && rn.runner.correct.autocorrect_enabled(section.config(), mode, selection.editor_mode),
+        joining: joins_force(name),
+        core,
+        filter: config.cop_filter(name),
+        section: move section,
+    }
+}
+
+/// Whether a cop shares upstream's `VariableForce`.
+pub fn joins_force(cop: str) -> bool { rn.cops.mixins.variable_force.JOINING_COPS.any({ name => name == cop }) }
+
+/// Upstream's VariableForce cops share one force, whose hook errors stop
+/// all of them: keeps them on one side, all in the bridge when one of them
+/// can't be native.
+priv fn keep_force_together(mut cops: Vec<PlanCop>, config: rn.config.config.Config, expect_native: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
+    if !cops.any({ cop => cop.joining && cop.native.is_none() }) { return }
+    for i in 0..cops.len() {
+        if !cops[i].joining { continue }
+        if cops[i].native.is_some() {
+            cops[i].native = .None
+            if cops[i].enabled && expects(expect_native, cops[i].name) { expected_native_failed(cops[i].name, FORCE_TOGETHER, config) }
+        }
+        if cops[i].bridged_because.is_empty() { cops[i].bridged_because = FORCE_TOGETHER }
+    }
+}
+
+/// A mobilized cop.
+pub fn ConfigPlan.cop(plan: ConfigPlan, name: str) -> Option<view PlanCop> from { plan } {
+    let position = plan.positions.lookup(name)?
+    .Some(plan.cops[position])
+}
+
+/// Opted-in cops (`# rubocop:enable` of a cop the config disables) that
+/// the team picks up from its standby registry, in registry order, as indexes
+/// into the plan's cops.
+pub fn ConfigPlan.standby_opt_ins(plan: ConfigPlan, opt_in: Set<str>) -> Vec<u64> {
+    if opt_in.is_empty() { return [] }
+    [i for i in 0..plan.cops.len() if !plan.cops[i].enabled && plan.cops[i].name != REDUNDANT_DIRECTIVE_COP && opt_in.contains(plan.cops[i].name)]
+}
+
+/// Whether an enabled cop has to run in the bridge for a file nothing else
+/// sends there.
+pub fn ConfigPlan.needs_bridge(plan: ConfigPlan) -> bool {
+    // `Lint/Syntax` is checked natively at Prism targets (`rn.runner.syntax`).
+    plan.team.any({ i => plan.cops[i].native.is_none() && !(plan.cops[i].name == SYNTAX_COP && plan.prism_version.is_some()) })
+}
+
+/// The document describing this configuration to a Ruby worker.
+pub fn ConfigPlan.document(plan: ConfigPlan) -> rn.bridge.pool.ConfigDoc needs { rx.Cache, std.sys.Fs } {
+    let registry = rn.config.bridge.BridgeRegistry { names: [cop.name.clone() for cop in plan.cops], options: plan.options }
+    rn.bridge.pool.ConfigDoc { id: plan.id, bytes: rn.config.bridge.bridge_document(plan.config, .Some(move registry)) }
+}
+
+/// The run's view of one file's configuration, for directives.
+@derive(Copy)
+pub struct FileDirectiveConfig {
+    plan: view ConfigPlan
+    /// `Lint/RedundantCopDisableDirective` excludes the file.
+    redundant_excluded: bool = false
+}
+
+impl rn.directives.registry.DirectiveConfig for FileDirectiveConfig {
+    fn config_disabled_cops(file: Self) -> Vec<str> { file.plan.disabled_names.clone() }
+
+    fn enabled_set_to_true(file: Self, cop: str) -> bool { file.plan.config.section(cop) is .Some(section) && rn.config.value.hget(section, "Enabled") is .Some(.Bool(true)) }
+
+    fn cop_enabled(file: Self, cop: str) -> bool { file.plan.states.enabled.contains(cop) }
+
+    fn pending_not_enabled(file: Self, cop: str) -> bool { file.plan.states.pending.contains(cop) }
+
+    fn disabled_by_preview(file: Self, cop: str) -> bool { file.plan.states.preview.contains(cop) }
+
+    /// Only ever asked about `Lint/RedundantCopDisableDirective`.
+    fn cop_excluded_for_file(file: Self, _cop: str) -> bool { file.redundant_excluded }
+}

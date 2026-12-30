@@ -1,0 +1,208 @@
+namespace rn.cops.style_trailing_underscore_variable
+
+pub const COP_NAME: str = "Style/TrailingUnderscoreVariable"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleTrailingUnderscoreVariable), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 12-dir corpus, rubocop spec suite (54), AllowNamedUnderscoreVariables true/false on repos (2.7, 3.4) and edge files (2.7, 3.3, 3.4 parser_prism and parser_whitequark, CRLF, multibyte, heredoc, &., numblock/itblock, nested/doubled parens), -a/-A on repos and minicorpus (61); parser_prism keeps nested doubled-paren groups (Prism translator), Parser collapses them (and its correction also removes the inner `)`); structural `reverse_index` kept (`a, _, *_, _ = foo` accepted)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allow_named = options.is_on("AllowNamedUnderscoreVariables")
+    let engine = config.parser_engine()
+    let prism = engine == "parser_prism" || engine == "prism"
+    .Ok(.StyleTrailingUnderscoreVariable(Box.new(Configured { allow_named, prism })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `AllowNamedUnderscoreVariables` (truthiness, as upstream tests it).
+    allow_named: bool
+    /// Whether upstream parses with Prism's Parser translation.
+    prism: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of(.MultiWriteNode) {
+        let .Some(write) = nodes.node(id).as_multi_write_node() else { continue }
+        cop.check(write, file.source, mut offenses)
+    }
+    move offenses
+}
+
+/// A Parser `mlhs`, rebuilt from Prism.
+priv struct Mlhs {
+    begin: u64
+    end: u64
+    /// `Util.parentheses?`: the `mlhs` ends with `)`.
+    parens: bool
+    vars: Vec<prism.Node>
+}
+
+/// How a group holding only another group (`((a, b))`) is collapsed.
+@derive(Copy, Eq)
+priv enum Collapse {
+    /// Parser: every level.
+    All
+    /// Prism's translator, for the whole left-hand side: one level.
+    Once
+    /// Prism's translator, for a nested group: none.
+    Never
+}
+
+priv fn mlhs(
+    collapse: Collapse,
+    lparen: Option<prism.Location>,
+    rparen: Option<prism.Location>,
+    lefts: prism.NodeList,
+    rest: Option<prism.Node>,
+    rights: prism.NodeList,
+) -> Mlhs {
+    let vars = lefts.iter()
+    // A trailing comma (`((a, b),)`) keeps the inner group.
+    let trailing_comma = false
+    if rest is .Some(r) {
+        if r.kind() == .ImplicitRestNode { trailing_comma = true } else { vars.push(r) }
+    }
+    for i in 0..rights.len() { vars.push(rights.at(i)) }
+    if lparen is .Some(left) && rparen is .Some(right) {
+        // `((a, b))`: Parser's `mlhs` holds the inner group's children.
+        if collapse != .Never && vars.len() == 1 && !trailing_comma && vars[0].as_multi_target_node() is .Some(inner) {
+            let next: Collapse = if collapse == .All { .All } else { .Never }
+            let group = target_mlhs(inner, next)
+            return Mlhs { begin: left.start(), end: right.end(), parens: true, vars: group.vars }
+        }
+        return Mlhs { begin: left.start(), end: right.end(), parens: true, vars: move vars }
+    }
+    let begin: u64 = if vars.len() > 0 { vars[0].location().start() } else { 0 }
+    let end: u64 = if vars.len() > 0 { vars[vars.len() - 1].location().end() } else { 0 }
+    Mlhs { begin, end, parens: false, vars: move vars }
+}
+
+priv fn target_mlhs(node: prism.MultiTargetNode, collapse: Collapse) -> Mlhs {
+    mlhs(collapse, node.lparen_loc(), node.rparen_loc(), node.lefts(), node.rest(), node.rights())
+}
+
+/// What the top-level `masgn` adds to its left-hand side.
+@derive(Copy)
+priv struct Masgn {
+    /// `node.loc.operator.begin_pos`.
+    operator: u64
+    /// `rhs.source_range.begin_pos`.
+    rhs_begin: u64
+    /// `rhs.array_type? && !rhs.bracketed?`.
+    rhs_bare_array: bool
+}
+
+/// One unneeded range and its replacement.
+priv struct Unneeded {
+    begin: u64
+    end: u64
+    replacement: str
+}
+
+priv fn Configured.check(cop: Configured, write: prism.MultiWriteNode, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    let collapse: Collapse = if cop.prism { .Once } else { .All }
+    let left = mlhs(collapse, write.lparen_loc(), write.rparen_loc(), write.lefts(), write.rest(), write.rights())
+    let value = write.value()
+    let masgn = Masgn {
+        operator: write.operator_loc().start(),
+        rhs_begin: value.location().start(),
+        rhs_bare_array: value.as_array_node() is .Some(array) && array.opening_loc().is_none(),
+    }
+    let ranges: Vec<Unneeded> = []
+    cop.unneeded_ranges(source, left, .Some(masgn), mut ranges)
+    for range in ranges {
+        // `add_offense` drops a second offense at the same range.
+        if offenses.any({ o => o.begin == range.begin && o.end == range.end }) { continue }
+        offenses.push(offense(source, write.location(), range))
+    }
+}
+
+priv fn offense(source: rn.source.SourceFile, masgn: prism.Location, range: Unneeded) -> rn.offense.Offense {
+    let closing: [u8] = if range.replacement == "[" { b"]" } else { b"" }
+    let good: Vec<u8> = []
+    source.buffer_bytes(masgn.start(), range.begin, mut good)
+    good.push_str(range.replacement)
+    source.buffer_bytes(range.end, masgn.end(), mut good)
+    good.push_bytes(closing)
+    // The buffer's text (binary bytes in a binary source).
+    let quote = rn.source.Quote.of_bytes(good, source.encoding().is_binary())
+    let message = "Do not use trailing `_`s in parallel assignment. Prefer `${quote.text}`."
+    let state = quote.state(rn.rstring.State.FORMATTED_BINARY)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.replace(range.begin, range.end, std.bytes.of_str(range.replacement))
+    if !closing.is_empty() { let _ = corrector.insert_after(masgn.start(), masgn.end(), closing) }
+    let found = rn.offense.Offense.new(COP_NAME, move message, range.begin, range.end)
+    found.message_state = state
+    found.correctable = true
+    found.corrector = .Some(move corrector)
+    move found
+}
+
+/// `unneeded_ranges`: the children's ranges, then the group's own.
+priv fn Configured.unneeded_ranges(cop: Configured, source: rn.source.SourceFile, group: Mlhs, masgn: Option<Masgn>, mut out: Vec<Unneeded>) {
+    for var in group.vars {
+        if var.as_multi_target_node() is .Some(target) {
+            let collapse: Collapse = if cop.prism { .Never } else { .All }
+            cop.unneeded_ranges(source, target_mlhs(target, collapse), .None, mut out)
+        }
+    }
+    if cop.own_range(source.raw, group, masgn) is .Some(range) { out.push(move range) }
+}
+
+priv fn Configured.own_range(cop: Configured, src: [u8], group: Mlhs, masgn: Option<Masgn>) -> Option<Unneeded> {
+    let first = cop.first_offense(group.vars)?
+    let var = group.vars[first].location()
+    if first == 0 {
+        // `unused_range`.
+        let .Some(m) = masgn else { return .Some(Unneeded { begin: group.begin, end: group.end, replacement: "_" }) }
+        let replacement: str = if m.rhs_bare_array { "[" } else { "" }
+        return .Some(Unneeded { begin: group.begin, end: m.rhs_begin, replacement })
+    }
+    if group.parens {
+        // `range_for_parentheses`: one character before the variable to one
+        // before the closing parenthesis.
+        let start = var.start()
+        let begin = if start >= 2 && src[start - 2..start] == b"\r\n" { start - 2 } else { start - 1 }
+        return .Some(Unneeded { begin, end: group.end - 1, replacement: "" })
+    }
+    // Only a top-level group has no parentheses.
+    let m = masgn?
+    .Some(Unneeded { begin: var.start(), end: m.operator, replacement: "" })
+}
+
+/// `find_first_offense`: the index of the first variable of the trailing run.
+priv fn Configured.first_offense(cop: Configured, vars: [prism.Node]) -> Option<u64> {
+    let first = vars.len()
+    while first > 0 && cop.unused(vars[first - 1]) { first -= 1 }
+    if first == vars.len() { return .None }
+    // `reverse_index`: the last variable structurally equal to the offense (an
+    // `lvasgn` of the same name; a `splat` is unique).
+    let index = first
+    if local_target(vars[first]) is .Some(name) {
+        for i in first..vars.len() {
+            if local_target(vars[i]) is .Some(other) && other == name { index = i }
+        }
+    }
+    for i in 0..index {
+        if vars[i].kind() == .SplatNode { return .None }
+    }
+    .Some(first)
+}
+
+/// Whether `var` may be part of the trailing run of unneeded variables.
+priv fn Configured.unused(cop: Configured, var: prism.Node) -> bool {
+    let target = if var.as_splat_node() is .Some(splat) {
+        let .Some(inner) = splat.expression() else { return false }
+        inner
+    } else {
+        var
+    }
+    let .Some(name) = local_target(target) else { return false }
+    if cop.allow_named { name == b"_" } else { name.starts_with(b"_") }
+}
+
+/// The name of an `lvasgn` target.
+priv fn local_target(node: prism.Node) -> Option<[u8]> { .Some(node.as_local_variable_target_node()?.name().as_slice()) }

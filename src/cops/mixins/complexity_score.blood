@@ -1,0 +1,229 @@
+/// The scores of the complexity cops
+/// (`lib/rubocop/cop/metrics/utils/*.rb`), over the events of
+/// [rn.cops.mixins.complexity_walk].
+namespace rn.cops.mixins.complexity_score
+
+/// `RepeatedCsendDiscount`: the first `&.` on a local variable counts, later
+/// ones on the same variable do not until it is assigned again.
+struct SafeNavigations {
+    /// `Config#it_block`: `it` is a local variable.
+    it_block: bool
+    seen: Vec<[u8]> = []
+}
+
+/// `discount_for_repeated_csend?` for a `&.` on this receiver.
+priv fn SafeNavigations.is_repeated(mut navigations: SafeNavigations, move receiver: Option<prism.Node>) -> bool {
+    let .Some(node) = receiver else { return false }
+    let name: [u8] = if node.as_local_variable_read_node() is .Some(variable) {
+        variable.name().as_slice()
+    } else if navigations.it_block && node.kind() == .ItLocalVariableReadNode {
+        b"it"
+    } else {
+        return false
+    }
+    if navigations.seen.contains(name) { return true }
+    navigations.seen.push(name)
+    false
+}
+
+/// `reset_on_lvasgn`.
+priv fn SafeNavigations.reset(mut navigations: SafeNavigations, name: [u8]) { navigations.seen.retain({ seen => seen != name }) }
+
+/// The score of one method.
+pub struct Score {
+    kind: rn.cops.mixins.method_complexity.Kind
+    /// CyclomaticComplexity's or PerceivedComplexity's.
+    complexity: u32 = 1
+    /// AbcSize's.
+    assignments: u64 = 0
+    branches: u64 = 0
+    conditions: u64 = 0
+    /// `RepeatedAttributeDiscount`: not with `CountRepeatedAttributes`.
+    discount: bool
+    navigations: SafeNavigations
+    attributes: Attributes
+}
+
+pub fn Score.new(kind: rn.cops.mixins.method_complexity.Kind, discount: bool, it_block: bool) -> Score {
+    Score { kind, discount, navigations: SafeNavigations { it_block }, attributes: Attributes { it_block } }
+}
+
+/// AbcSize's `Math.sqrt(a**2 + b**2 + c**2).round(2)`.
+pub fn Score.abc_size(score: Score) -> f64 {
+    let (a, b, c) = (score.assignments, score.branches, score.conditions)
+    rn.cops.util.ruby_float.round2(std.f64.sqrt((a * a + b * b + c * c).to_f64()))
+}
+
+/// Before the event's children: where the cyclomatic cops count.
+pub fn Score.enter(mut score: Score, move event: rn.cops.mixins.complexity_walk.Event) {
+    if score.kind == .AbcSize { return }
+    let is_perceived = score.kind == .Perceived
+    score.complexity += match event {
+        .If { perceived, .. } => if is_perceived { perceived } else { 1 }
+        .Case { perceived } => if is_perceived { perceived } else { 0 }
+        .Branch => if is_perceived { 0 } else { 1 }
+        .Condition | .For => 1
+        .Shorthand(assignment) => if assignment.conditional { 1 } else { 0 }
+        .Send(send) => if send.safe_navigation && !score.navigations.is_repeated(send.receiver) { 1 } else { 0 }
+        .Variable { scope, name } => {
+            if scope == .Local { score.navigations.reset(name) }
+            0
+        }
+        .Assignments(_) | .Yield => 0
+    }
+}
+
+/// After them: where `AbcSizeCalculator` does.
+pub fn Score.leave(mut score: Score, move event: rn.cops.mixins.complexity_walk.Event) {
+    if score.kind != .AbcSize { return }
+    match event {
+        .Send(send) => score.send(send)
+        .Yield => { score.branches += 1 }
+        .Variable { scope, name } => {
+            if score.discount { score.attributes.forget_variable(scope, name) }
+            if scope == .Local { score.navigations.reset(name) }
+            // `capturing_variable?`
+            if scope != .Local || !name.starts_with(b"_") { score.assignments += 1 }
+        }
+        .Assignments(count) => { score.assignments += count.to_u64() }
+        .Shorthand(assignment) => {
+            if score.discount && assignment.attribute is .Some((receiver, name)) { score.attributes.forget(receiver, name) }
+            score.assignments += assignment.miscounted.to_u64()
+            if assignment.conditional { score.conditions += 1 }
+        }
+        .If { has_else, .. } => { score.conditions += if has_else { 2 } else { 1 } }
+        .For => {
+            score.assignments += 1
+            score.conditions += 1
+        }
+        .Condition | .Branch => { score.conditions += 1 }
+        .Case { .. } => {}
+    }
+}
+
+priv fn Score.send(mut score: Score, move send: rn.cops.mixins.complexity_walk.Send) {
+    if send.setter { score.assignments += 1 }
+    if score.discount {
+        // `a.b = v` forgets `b` under `a`, and `a[i] = v` forgets `[]`.
+        if send.setter { score.attributes.forget(send.receiver, send.name[..send.name.len() - 1]) }
+        if !send.has_arguments && score.attributes.is_repeated(send.receiver, send.name) { return }
+    }
+    if rn.cops.util.expression.is_comparison(send.name) {
+        score.conditions += 1
+        return
+    }
+    score.branches += 1
+    if send.safe_navigation && !score.navigations.is_repeated(send.receiver) { score.conditions += 1 }
+}
+
+
+/// The attributes seen so far: a tree of method names under roots (`self`,
+/// which an absent receiver shares, variables and constants).
+struct Attributes {
+    it_block: bool
+    /// The number of each entry seen. Forgetting one cuts off those below it,
+    /// as an entry seen again gets another number.
+    known: Map<Entry, u32> = Map.new()
+    last: u32 = TOP_LEVEL
+}
+
+/// Numbers that are not given to entries.
+priv const ROOT: u32 = 0
+priv const SELF: u32 = 1
+/// The `cbase` of `::A`.
+priv const TOP_LEVEL: u32 = 2
+
+@derive(Copy, Eq, Hash)
+struct Entry {
+    parent: u32
+    kind: EntryKind
+    name: [u8]
+}
+
+@derive(Copy, Eq, Hash)
+enum EntryKind {
+    Attribute
+    Local
+    Instance
+    Class
+    Global
+    /// Constants are compared by structure (`eql?`): `A::B` is `B` under `A`.
+    Constant
+    /// The scope of a constant that is not one itself, by its source.
+    Expression
+}
+
+/// `discount_repeated_attribute?` for a call without arguments.
+priv fn Attributes.is_repeated(mut attributes: Attributes, move receiver: Option<prism.Node>, move name: [u8]) -> bool {
+    let .Some(parent) = attributes.find(receiver, true) else { return false }
+    let known = attributes.last
+    let number = attributes.number(Entry { parent, kind: .Attribute, name }, true)
+    number is .Some(found) && found <= known
+}
+
+/// Forgets the attribute `name` of the receiver, if that is known.
+priv fn Attributes.forget(mut attributes: Attributes, move receiver: Option<prism.Node>, name: [u8]) {
+    if attributes.find(receiver, false) is .Some(parent) {
+        let _ = attributes.known.remove(Entry { parent, kind: .Attribute, name })
+    }
+}
+
+/// Forgets all attributes of an assigned variable.
+priv fn Attributes.forget_variable(mut attributes: Attributes, scope: rn.cops.util.variable_assignment.Scope, name: [u8]) {
+    let kind = match scope {
+        .Local => EntryKind.Local
+        .Instance => EntryKind.Instance
+        .Class => EntryKind.Class
+        .Global => EntryKind.Global
+    }
+    let _ = attributes.known.remove(Entry { parent: ROOT, kind, name })
+}
+
+/// `find_attributes`: the number of an expression, `None` when it is not a
+/// chain of attributes from a root, or when it is not known and not `added`.
+priv fn Attributes.find(mut attributes: Attributes, move expression: Option<prism.Node>, added: bool) -> Option<u32> {
+    let .Some(node) = expression else { return .Some(SELF) }
+    let entry = match node.kind() {
+        .SelfNode => return .Some(SELF)
+        .CallNode => {
+            let call = node.as_call_node()?
+            // One with a block is a `block`.
+            if call.block().is_some() || call.arguments().is_some() { return .None }
+            let parent = attributes.find(call.receiver(), added)?
+            Entry { parent, kind: .Attribute, name: call.name().as_slice() }
+        }
+        .ItLocalVariableReadNode => {
+            if attributes.it_block { Entry { parent: ROOT, kind: .Local, name: b"it" } } else { Entry { parent: SELF, kind: .Attribute, name: b"it" } }
+        }
+        .LocalVariableReadNode => Entry { parent: ROOT, kind: .Local, name: node.as_local_variable_read_node()?.name().as_slice() }
+        .InstanceVariableReadNode => Entry { parent: ROOT, kind: .Instance, name: node.as_instance_variable_read_node()?.name().as_slice() }
+        .ClassVariableReadNode => Entry { parent: ROOT, kind: .Class, name: node.as_class_variable_read_node()?.name().as_slice() }
+        .GlobalVariableReadNode => Entry { parent: ROOT, kind: .Global, name: node.as_global_variable_read_node()?.name().as_slice() }
+        .ConstantReadNode => Entry { parent: ROOT, kind: .Constant, name: node.as_constant_read_node()?.name().as_slice() }
+        .ConstantPathNode => {
+            let path = node.as_constant_path_node()?
+            let parent = match path.parent() {
+                .Some(scope) => attributes.find_scope(scope, added)?
+                .None => TOP_LEVEL
+            }
+            Entry { parent, kind: .Constant, name: path.name()?.as_slice() }
+        }
+        _ => return .None
+    }
+    attributes.number(entry, added)
+}
+
+priv fn Attributes.find_scope(mut attributes: Attributes, move scope: prism.Node, added: bool) -> Option<u32> {
+    match scope.kind() {
+        .ConstantReadNode | .ConstantPathNode => attributes.find(.Some(scope), added)
+        _ => attributes.number(Entry { parent: ROOT, kind: .Expression, name: scope.location().as_slice() }, added)
+    }
+}
+
+priv fn Attributes.number(mut attributes: Attributes, move entry: Entry, added: bool) -> Option<u32> {
+    if attributes.known.get_cloned(entry) is .Some(number) { return .Some(number) }
+    if !added { return .None }
+    attributes.last += 1
+    attributes.known.insert(entry, attributes.last)
+    .Some(attributes.last)
+}

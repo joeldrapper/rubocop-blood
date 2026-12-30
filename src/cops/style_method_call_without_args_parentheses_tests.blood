@@ -1,0 +1,143 @@
+namespace rn.cops.style_method_call_without_args_parentheses
+
+priv const P34: rn.cops.mixins.reparsed_equivalence.Parser = rn.cops.mixins.reparsed_equivalence.Parser { version: .CRuby3_4, whitequark: false, target: 3.4 }
+
+priv fn same(a: str, b: str, parser: rn.cops.mixins.reparsed_equivalence.Parser) -> bool needs { prism.C } {
+    let signature = rn.cops.mixins.reparsed_equivalence.signature(a, parser, false, false)
+    signature.is_some() && signature == rn.cops.mixins.reparsed_equivalence.signature(b, parser, false, false)
+}
+
+test "signatures ignore call parentheses" {
+    provide { prism.C } {
+        assert same("top.test()\n", "top.test\n", P34)
+        assert same("foo(  ) {}\n", "foo {}\n", P34)
+        assert same("obj.do(\n) do\nend\n", "obj.do do\nend\n", P34)
+        assert same("x = <<~X\n  #{foo()}\nX\ny\n", "x = <<~X\n  #{foo}\nX\ny\n", P34)
+        assert same("a # c1\nb\n", "a # c2\nb\n", P34)
+    }
+}
+
+test "signatures see reparse changes" {
+    provide { prism.C } {
+        assert !same("foo = 1\nfoo()\n", "foo = 1\nfoo\n", P34)
+        assert !same("p test() -1\n", "p test -1\n", P34)
+        assert !same("p test() [1]\n", "p test [1]\n", P34)
+        assert !same("foo(\n)\nx = __LINE__\n", "foo\nx = __LINE__\n", P34)
+        assert !same("foo { bar { |y| it() } }\n", "foo { bar { |y| it } }\n", P34)
+        assert !same("a = 1\n", "a = 2\n", P34)
+        assert !same("a.b\n", "a&.b\n", P34)
+    }
+}
+
+// parser_whitequark at 3.4 has Prism's 3.3 syntax: `it` is a method call in any
+// block, so dropping the parentheses of `it()` keeps the tree.
+test "signatures under whitequark 34" {
+    provide { prism.C } {
+        let whitequark = rn.cops.mixins.reparsed_equivalence.Parser { version: .CRuby3_3, whitequark: true, target: 3.4 }
+        assert same("0.times { |_n|\n  it()\n}\n", "0.times { |_n|\n  it\n}\n", whitequark)
+        assert same("0.times { ||\n  it()\n}\n", "0.times { ||\n  it\n}\n", whitequark)
+    }
+}
+
+/// Whether removing the `()` of the first `foo()` in `raw` verifies, its scope
+/// being the `def` around it, or the whole file without one.
+priv fn verifies(raw: [u8]) -> bool needs { prism.C, std.sys.Env } {
+    let begin = find(raw, b"foo()") + 3
+    let def = find(raw, b"def ")
+    let scope: Option<(u64, u64)> = if def < raw.len() { .Some((def, find(raw, b"\nend") + 4)) } else { .None }
+    let item = rn.cops.mixins.reparsed_equivalence.Item { begin, end: begin + 2, scope }
+    let source = rn.source.SourceFile.from_bytes("t.rb", raw.to_vec())
+    let kept = rn.cops.mixins.reparsed_equivalence.verified_by_reparse(source, P34, [item])
+    kept.len() == 1 && kept[0].begin == begin && kept[0].end == begin + 2
+}
+
+/// Where `needle` starts, or the length of `raw` without one.
+priv fn find(raw: [u8], needle: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < raw.len() && !raw[at..].starts_with(needle) { at += 1 }
+    at
+}
+
+/// The same, with `body` in a method of a binary file.
+priv fn verifies_in_binary(body: [u8]) -> bool needs { prism.C, std.sys.Env } {
+    let raw = b"# encoding: binary\ndef m(x)\n  foo()\n  ".to_vec()
+    raw.push_bytes(body)
+    raw.push_bytes(b"\nend\n")
+    verifies(raw)
+}
+
+/// The same in a Shift_JIS file, with `kanji` between `before` and `after`.
+priv fn verifies_in_shift_jis(before: str, kanji: [u8], after: str) -> bool needs { prism.C, std.sys.Env } {
+    let raw = b"# encoding: Shift_JIS\n".to_vec()
+    raw.push_str(before)
+    raw.push_bytes(kanji)
+    raw.push_str(after)
+    verifies(raw)
+}
+
+// Upstream reparses a scope's fragment as UTF-8 text, and the whole file with
+// its magic comment applied to that text again.
+test "reparse follows parser encodings" {
+    provide { prism.C, std.sys.Host } {
+        let bs = "\\"
+        // Binary strings and symbols never equal the fragment's UTF-8 ones.
+        assert !verifies_in_binary("\"\u{3042}\"")
+        assert !verifies_in_binary("\u{3042} = 1")
+        assert !verifies_in_binary("\"${bs}xE3\"")
+        assert !verifies_in_binary("?${bs}M-a")
+        assert !verifies_in_binary(":\"${bs}u3042\"")
+        assert !verifies_in_binary("\"#{x}${bs}u{3042}\"")
+        assert verifies_in_binary("'${bs}xE3'")
+        assert verifies_in_binary("%q(${bs}xE3)")
+        assert verifies_in_binary("\"${bs}x41\"")
+        assert verifies_in_binary("/${bs}u3042/")
+        assert verifies_in_binary("/#{x}${bs}u3042/")
+        assert verifies_in_binary("1 # \u{3042}")
+        // Invalid UTF-8 anywhere in the fragment raises `EncodingError`.
+        assert !verifies_in_binary(b"1 # \xE3\x81")
+        // With `__LINE__` the original side is reparsed as UTF-8 too.
+        assert verifies_in_binary("\"\u{3042}\"; __LINE__")
+        assert !verifies_in_binary(b"\"\xE3\"; __LINE__")
+        // Outside the scope (top level), the magic comment applies again.
+        assert verifies("# encoding: binary\nx = '\u{3042}'\nfoo()\n")
+        let (nichi, nihon) = (b"\x93\xFA", b"\x93\xFA\x96\x7B")
+        // Shift_JIS: the buffer and the fragment are UTF-8.
+        assert verifies_in_shift_jis("def m\n  x = '", nihon, "'\n  foo()\nend\n")
+        // CRLF: the cut fragment loses a character per CR (`en`).
+        assert !verifies_in_shift_jis("def m\r\n  x = '", nichi, "'\r\n  foo()\r\nend\r\n")
+        // At top level the UTF-8 text is decoded as Shift_JIS once more.
+        assert !verifies_in_shift_jis("x = '", nihon, "'\nfoo()\n")
+        assert verifies_in_shift_jis("# ", nihon, "\nfoo()\n")
+    }
+}
+
+/// Where the parentheses of the candidates and the raising calls of `src` start.
+priv fn candidates(src: str) -> (Vec<u64>, Vec<u64>) needs { prism.C, rx.Cache } {
+    let tree = prism.parse_latest(src)
+    assert tree.errors().is_empty()
+    let cop = Configured { allowed: rn.cops.mixins.allowed_methods.AllowedMethods.default(), is_safe: true, parser: P34 }
+    let (items, raising) = cop.candidates(rn.cops.nodes.NodeIndex.of_tree(tree), tree.comment_list, rn.source.LineIndex.new(src))
+    ([item.begin for item in items], move raising)
+}
+
+// `variable_in_mass_assignment?` raises on an anonymous splat it reaches before
+// a match (`any?` stops at the first one).
+test "anonymous splat in masgn raises" {
+    provide { prism.C, rx.Cache } {
+        assert candidates("a, * = b()\n") == ([], [7])
+        assert candidates("b, * = b()\n") == ([], [])
+        assert candidates("*, b = b()\n") == ([], [7])
+        assert candidates("x, (y, *) = b()\n") == ([], [12])
+        assert candidates("(a, *), c = c()\n") == ([], [12])
+        assert candidates("a, (*) = b()\n") == ([], [9])
+        assert candidates("a[0], * = b()\n") == ([], [10])
+        assert candidates("A::B, * = b()\n") == ([], [10])
+        assert candidates("a, * = [b(), c()]\n") == ([], [8, 13])
+        assert candidates("b = (a, * = b())\n") == ([], [12])
+        assert candidates("a, * = (b = b())\n") == ([], [])
+        assert candidates("a, * = x.b()\n") == ([10], [])
+        assert candidates("a, * = Foo()\n") == ([], [])
+        assert candidates("a, *b = c()\n") == ([9], [])
+        assert candidates("a, = b()\n") == ([6], [])
+    }
+}

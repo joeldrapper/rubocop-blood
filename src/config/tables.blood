@@ -1,0 +1,587 @@
+/// Every configuration of a run and RuboCop's process-wide state, stored so
+/// that configurations share what they have in common: a section is stored
+/// once, however many configurations hold it, and a configuration is a list
+/// of section numbers. Most configurations share most sections with the
+/// defaults, and the spec corpus resolves thousands.
+namespace rn.config.tables
+
+/// A key of a configuration and its value.
+pub enum Entry {
+    /// A string key with a hash: its name is the key.
+    Section(rn.config.config.CopConfig)
+    /// Anything else, as key and value.
+    Other(rn.config.value.Value, rn.config.value.Value)
+}
+
+/// A configuration hash: its entries' numbers, in order. Zero is no entry.
+pub struct Layout {
+    entries: Vec<u32>
+    /// The entry of each string key, by the key's number.
+    slots: Vec<u32>
+}
+
+pub fn Layout.new() -> Layout { Layout { entries: [], slots: [] } }
+
+/// The entry of a string key by the key's number.
+pub fn Layout.at(layout: Layout, name: u32) -> u32 { number_in(layout.slots, name) }
+
+/// What a list by number holds for a number, zero past its end.
+priv fn number_in(list: [u32], n: u32) -> u32 { if n.to_u64() < list.len() { list[n.to_u64()] } else { 0 } }
+
+/// What the registry says of one cop, for working out its sections quickly.
+@derive(Copy)
+struct CopInfo {
+    name: u32
+    department: u32
+    /// Its section is the one under its own name, and its badge spells it so.
+    simple: bool
+    /// Its obsolete names, in `Tables.old_names`.
+    old_from: u32
+    old_to: u32
+}
+
+/// The defaults a configuration merges onto, per `Preview` and
+/// `DisabledByDefault`/`EnabledByDefault`.
+struct DefaultVariant {
+    preview: bool
+    /// What `DisabledByDefault` or `EnabledByDefault` set every cop's
+    /// `Enabled` to.
+    all_enabled: Option<bool>
+    /// The defaults with `Preview` applied (`base_defaults`).
+    base: Layout
+    /// `base` with every cop's `Enabled` set as `all_enabled` says.
+    variant: Layout
+}
+
+/// The path-independent parts of `Cop::Base#relevant_file?` and
+/// `Team#roundup_relevant_cops` for one cop.
+@derive(Copy)
+pub struct Filter {
+    gems_ok: bool
+    ruby_ok: bool
+    rails_ok: bool
+    /// Its Include and Exclude, in `Tables.patterns`; zero is neither.
+    paths: u32
+}
+
+pub const Filter.ANY: Filter = Filter { gems_ok: true, ruby_ok: true, rails_ok: true, paths: 0 }
+
+/// A resolved configuration.
+pub struct Resolved {
+    layout: Layout
+    loaded_path: Option<str>
+    base_dir: str
+    ruby_version: f64
+    rails_version: f64
+    parser_engine: str
+    gem_versions: Option<Vec<(str, str)>>
+    path_sourced: Option<Vec<str>>
+    /// `AllCops: Include` and `Exclude`.
+    include: Vec<rn.config.value.Value>
+    exclude: Vec<rn.config.value.Value>
+    /// `Config#for_cop` and `Config#for_badge` sections and the filters, by
+    /// the cop name's number.
+    cops: Vec<u32>
+    badges: Vec<u32>
+    filters: Vec<Filter>
+}
+
+/// A configuration without entries.
+pub fn Resolved.empty() -> Resolved {
+    Resolved {
+        layout: Layout.new(), loaded_path: .None, base_dir: "", ruby_version: rn.config.target_ruby.DEFAULT_VERSION, rails_version: 5.0
+        parser_engine: "parser_whitequark", gem_versions: .None, path_sourced: .None, include: [], exclude: [], cops: [], badges: [], filters: []
+    }
+}
+
+pub struct Tables {
+    env: rn.config.pathutil.Env
+    registry: rn.config.registry.Registry
+    obsoletion: rn.config.obsoletion.Obsoletion
+    /// `ConfigLoader.default_configuration`, once loaded.
+    default_config: Option<Layout>
+    default_variants: Vec<DefaultVariant>
+    /// `ConfigLoader.loaded_plugins` (their `about.name`).
+    loaded_plugins: Vec<str>
+    /// `ConfigLoader.loaded_features`.
+    loaded_features: Vec<str>
+    /// What `FeatureLoader` required for each of them: a relative feature
+    /// (`./x`, `../x`) joined to its config file's directory. The bridge
+    /// worker requires these.
+    feature_targets: Vec<str>
+    /// Metadata of lazily registered plugin cops, once the helper was asked;
+    /// `None` when it could not say.
+    lazy_meta: Map<str, Option<rn.config.registry.CopMeta>>
+    /// Changes with the state above; `derived` is the one the
+    /// configurations' cop sections were worked out from.
+    generation: u64
+    derived: u64
+    configs: Vec<Resolved>
+    /// Interned include and exclude pairs; the first stands for neither.
+    patterns: Vec<rn.config.config.PathPatterns>
+    pattern_index: Map<rn.config.value.Value, u32>
+    /// The pair of each section asked about, by the section's number.
+    paths_of: Map<u32, u32>
+    /// The numbers of string keys, from one.
+    names: Map<str, ()>
+    pool: Vec<Entry>
+    /// The number of each entry's key, zero when it is not a string.
+    keys: Vec<u32>
+    infos: Vec<CopInfo>
+    old_names: Vec<u32>
+    /// The generation `infos` are of.
+    infos_of: Option<u64>
+    /// `for_cop` and `for_badge` sections by what they are made from.
+    cop_memo: Map<u64, u32>
+    badge_memo: Map<u64, u32>
+}
+
+pub fn Tables.new(move env: rn.config.pathutil.Env, move registry: rn.config.registry.Registry, move obsoletion: rn.config.obsoletion.Obsoletion) -> Tables {
+    Tables {
+        env, registry, obsoletion, default_config: .None, default_variants: [], loaded_plugins: [], loaded_features: []
+        feature_targets: [], lazy_meta: Map.new(), generation: 0, derived: 0, configs: []
+        patterns: [rn.config.config.PathPatterns { id: 0, include: .None, exclude: [] }], pattern_index: Map.new(), paths_of: Map.new()
+        names: Map.new(), pool: [Entry.Section(rn.config.config.CopConfig { name: "", params: Map.new() })], keys: [0]
+        infos: [], old_names: [], infos_of: .None, cop_memo: Map.new(), badge_memo: Map.new()
+    }
+}
+
+// ---- entries ----
+
+/// The number of a string key, given one if it has none.
+priv fn Tables.number(mut tables: Tables, name: str) -> u32 { (tables.names.ensure_str(name, ()) + 1).to_u32() }
+
+/// The number of a string key, or zero.
+pub fn Tables.number_of(tables: Tables, name: str) -> u32 {
+    match tables.names.index_of_str_opt(name) {
+        .Some(i) => (i + 1).to_u32()
+        .None => 0
+    }
+}
+
+/// Stores an entry and returns its number.
+pub fn Tables.add(mut tables: Tables, move key: rn.config.value.Value, move value: rn.config.value.Value) -> u32 {
+    let n: u32 = 0
+    if key is .Str(name) {
+        if value.take_hash() is .Some(params) {
+            return tables.add_section(rn.config.config.CopConfig { name: name.clone(), params })
+        }
+        n = tables.number(name)
+    }
+    tables.push(n, .Other(move key, move value))
+}
+
+pub fn Tables.add_section(mut tables: Tables, move section: rn.config.config.CopConfig) -> u32 {
+    let n = tables.number(section.name)
+    tables.push(n, .Section(move section))
+}
+
+priv fn Tables.push(mut tables: Tables, name: u32, move entry: Entry) -> u32 {
+    tables.keys.push(name)
+    tables.pool.push(move entry)
+    (tables.pool.len() - 1).to_u32()
+}
+
+/// Appends an entry whose key the layout does not hold yet.
+pub fn Tables.append(tables: Tables, mut layout: Layout, id: u32) {
+    layout.entries.push(id)
+    let n = tables.keys[id.to_u64()].to_u64()
+    if n == 0 { return }
+    if n >= layout.slots.len() { layout.slots.append_move(Vec.filled(n + 1 - layout.slots.len(), 0)) }
+    layout.slots[n] = id
+}
+
+/// The entry of a key, or zero.
+pub fn Tables.find(tables: Tables, layout: Layout, key: rn.config.value.Value) -> u32 {
+    if key is .Str(name) { return layout.at(tables.number_of(name)) }
+    for id in layout.entries {
+        if tables.pool[id.to_u64()] is .Other(k, _) && k == key { return id }
+    }
+    0
+}
+
+/// A stored section; the empty one for zero.
+pub fn Tables.cop(tables: Tables, id: u32) -> Option<view rn.config.config.CopConfig> {
+    match tables.pool[id.to_u64()] {
+        .Section(section) => .Some(section)
+        .Other(_, _) => .None
+    }
+}
+
+/// An entry's hash, when it is a section.
+pub fn Tables.params(tables: Tables, id: u32) -> Option<view Map<rn.config.value.Value, rn.config.value.Value>> {
+    match tables.pool[id.to_u64()] {
+        .Section(section) => .Some(section.params)
+        .Other(_, _) => .None
+    }
+}
+
+/// The section stored under a string key.
+pub fn Tables.section(tables: Tables, layout: Layout, name: str) -> Option<view Map<rn.config.value.Value, rn.config.value.Value>> from { tables } {
+    tables.params(layout.at(tables.number_of(name)))
+}
+
+pub fn Tables.key(tables: Tables, id: u32) -> rn.config.value.Value {
+    match tables.pool[id.to_u64()] {
+        .Section(section) => .Str(section.name.clone())
+        .Other(key, _) => key.clone()
+    }
+}
+
+/// An entry's key when it is a string.
+pub fn Tables.key_str(tables: Tables, id: u32) -> Option<view str> {
+    match tables.pool[id.to_u64()] {
+        .Section(section) => .Some(section.name)
+        .Other(.Str(name), _) => .Some(name)
+        .Other(_, _) => .None
+    }
+}
+
+pub fn Tables.value(tables: Tables, id: u32) -> rn.config.value.Value {
+    match tables.pool[id.to_u64()] {
+        .Section(section) => .Hash(section.params.clone())
+        .Other(_, value) => value.clone()
+    }
+}
+
+/// What a hash has under an entry's key.
+pub fn Tables.under_key_of(tables: Tables, id: u32, hash: Map<rn.config.value.Value, rn.config.value.Value>) -> Option<view rn.config.value.Value> from { hash } {
+    match tables.pool[id.to_u64()] {
+        .Section(section) => rn.config.value.hget(hash, section.name)
+        .Other(key, _) => hash.get_view(key)
+    }
+}
+
+/// The hash a layout stands for.
+pub fn Tables.to_hash(tables: Tables, layout: Layout) -> Map<rn.config.value.Value, rn.config.value.Value> {
+    let hash: Map<rn.config.value.Value, rn.config.value.Value> = Map.with_capacity(layout.entries.len())
+    for id in layout.entries { hash.insert(tables.key(id), tables.value(id)) }
+    hash
+}
+
+/// Stores a section with one parameter set.
+pub fn Tables.with_param(mut tables: Tables, id: u32, key: str, move value: rn.config.value.Value) -> u32 {
+    let .Some(section) = tables.cop(id) else { return id }
+    let changed = section.to_owned()
+    changed.params.insert(.Str(key.clone()), move value)
+    tables.add_section(move changed)
+}
+
+// ---- the default configuration ----
+
+/// Sets `ConfigLoader.default_configuration`.
+pub fn Tables.set_default(mut tables: Tables, move hash: Map<rn.config.value.Value, rn.config.value.Value>) {
+    let layout = Layout.new()
+    for (key, value) in move hash.into_entries() {
+        let id = tables.add(move key, move value)
+        tables.append(mut layout, id)
+    }
+    tables.default_config = .Some(move layout)
+    tables.default_variants = []
+}
+
+/// The default configuration's section under a key.
+pub fn Tables.default_section(tables: Tables, key: rn.config.value.Value) -> Option<view Map<rn.config.value.Value, rn.config.value.Value>> from { tables } {
+    match tables.default_config {
+        .Some(layout) => tables.params(tables.find(layout, key))
+        .None => .None
+    }
+}
+
+pub fn Tables.default_has(tables: Tables, key: rn.config.value.Value) -> bool {
+    tables.default_config is .Some(layout) && tables.find(layout, key) != 0
+}
+
+/// `base_defaults` and, with every cop's `Enabled` set by
+/// `DisabledByDefault`/`EnabledByDefault`, `default_configuration`.
+pub fn Tables.variant(mut tables: Tables, preview: bool, all_enabled: Option<bool>) -> (Layout, Layout) {
+    for v in tables.default_variants {
+        if v.preview == preview && v.all_enabled == all_enabled { return (v.base.clone(), v.variant.clone()) }
+    }
+    let base = Layout.new()
+    let defaults = tables.default_entries()
+    for id in defaults {
+        let applied = tables.preview_applied(id, preview)
+        tables.append(mut base, applied)
+    }
+    let variant = base.clone()
+    if all_enabled is .Some(enabled) {
+        variant = Layout.new()
+        for id in base.entries {
+            let set = tables.with_param(id, "Enabled", .Bool(enabled))
+            tables.append(mut variant, set)
+        }
+    }
+    tables.default_variants.push(DefaultVariant { preview, all_enabled, base: base.clone(), variant: variant.clone() })
+    (base, variant)
+}
+
+priv fn Tables.default_entries(tables: Tables) -> Vec<u32> {
+    match tables.default_config {
+        .Some(layout) => layout.entries.clone()
+        .None => []
+    }
+}
+
+/// `ConfigLoaderResolver#apply_preview_defaults` for one entry.
+priv fn Tables.preview_applied(mut tables: Tables, id: u32, preview: bool) -> u32 {
+    let .Some(section) = tables.cop(id) else { return id }
+    if !(section.get("Preview") is .Some(.Hash(_))) { return id }
+    let changed = section.to_owned()
+    let removed = changed.params.shift_remove(.Str("Preview"))
+    if preview && removed is .Some(.Hash(params)) { insert_all(mut changed.params, params) }
+    tables.add_section(move changed)
+}
+
+/// `Hash#merge!`.
+priv fn insert_all(mut hash: Map<rn.config.value.Value, rn.config.value.Value>, more: Map<rn.config.value.Value, rn.config.value.Value>) {
+    for i in 0..more.len() { hash.insert(more.keys_view()[i].clone(), more.values_view()[i].clone()) }
+}
+
+// ---- each cop's sections and filter ----
+
+/// Works out every configuration's cop sections again if a plugin changed
+/// what they come from.
+pub fn Tables.refresh(mut tables: Tables) needs { rx.Cache } {
+    if tables.derived == tables.generation { return }
+    for i in 0..tables.configs.len() {
+        let config = std.mem.replace(mut tables.configs[i], Resolved.empty())
+        tables.derive(mut config)
+        tables.configs[i] = move config
+    }
+    tables.derived = tables.generation
+}
+
+/// Works out the sections and filters of every cop the registry or the
+/// configuration names.
+pub fn Tables.derive(mut tables: Tables, mut config: Resolved) needs { rx.Cache } {
+    tables.number_cops()
+    let by_default = disabled_by_default(tables, config.layout)
+    let size = tables.names.len() + 1
+    config.cops = Vec.filled(size, 0)
+    config.badges = Vec.filled(size, 0)
+    config.filters = Vec.filled(size, Filter.ANY)
+    for i in 0..tables.infos.len() {
+        let info = tables.infos[i]
+        if info.simple && !tables.has_old_sections(info, config.layout) {
+            let department = config.layout.at(info.department)
+            let cop = tables.quick_cop(config.layout.at(info.name), info.name, department, by_default)
+            config.cops[info.name.to_u64()] = cop
+            config.badges[info.name.to_u64()] = tables.quick_badge(cop, department)
+        } else {
+            let name = tables.registry.cops[i].name.clone()
+            tables.slow_cop(mut config, name, info.name, by_default)
+        }
+        let filter = tables.supported(i, config)
+        filter.paths = tables.paths(config.badges[info.name.to_u64()])
+        config.filters[info.name.to_u64()] = filter
+    }
+    // The cops only the configuration names.
+    let entries = config.layout.entries.clone()
+    for id in entries {
+        let n = tables.keys[id.to_u64()]
+        if n == 0 || config.cops[n.to_u64()] != 0 { continue }
+        let name = tables.names.keys_view()[n.to_u64() - 1].clone()
+        if !name.contains("/") || tables.registry.contains(name) { continue }
+        tables.slow_cop(mut config, name, n, by_default)
+        config.filters[n.to_u64()].paths = tables.paths(config.badges[n.to_u64()])
+    }
+}
+
+priv fn Tables.number_cops(mut tables: Tables) {
+    if tables.infos_of is .Some(generation) && generation == tables.generation { return }
+    tables.infos_of = .Some(tables.generation)
+    tables.infos = []
+    tables.old_names = []
+    for i in 0..tables.registry.cops.len() {
+        let name = tables.registry.cops[i].name.clone()
+        let badge = tables.registry.badges[i].clone()
+        let n = tables.number(name)
+        let department: u32 = 0
+        if badge.department is .Some(d) { department = tables.number(d) }
+        let old_from = tables.old_names.len().to_u32()
+        for old in tables.obsoletion.deprecated_names_for(name) {
+            let o = tables.number(old)
+            tables.old_names.push(o)
+        }
+        let simple = badge.to_s() == name && !tables.obsoletion.deprecated_cop_name(name)
+        tables.infos.push(CopInfo { name: n, department, simple, old_from, old_to: tables.old_names.len().to_u32() })
+    }
+}
+
+/// Whether a configuration has parameters under a cop's obsolete names.
+priv fn Tables.has_old_sections(tables: Tables, info: CopInfo, layout: Layout) -> bool {
+    for i in info.old_from..info.old_to {
+        if tables.params(layout.at(tables.old_names[i.to_u64()])) is .Some(params) && !params.is_empty() { return true }
+    }
+    false
+}
+
+priv fn Tables.slow_cop(mut tables: Tables, mut config: Resolved, name: str, n: u32, by_default: bool) {
+    let cop = compute_for_cop(tables, config.layout, by_default, name)
+    let badge = compute_for_badge(tables, config.layout, by_default, name)
+    config.cops[n.to_u64()] = tables.add_section(move cop)
+    config.badges[n.to_u64()] = tables.add_section(move badge)
+}
+
+/// The `for_cop` section of a cop whose own section is the entry `own` and
+/// its department's the entry `department`.
+priv fn Tables.quick_cop(mut tables: Tables, own: u32, name: u32, department: u32, by_default: bool) -> u32 {
+    let from: u64 = if own == 0 { 1 << 63 | name.to_u64() << 32 } else { own.to_u64() << 32 }
+    let memo = from | department.to_u64() << 1 | (if by_default { 1 } else { 0 })
+    if tables.cop_memo.get_cloned(memo) is .Some(id) { return id }
+    let cop = tables.names.keys_view()[name.to_u64() - 1].clone()
+    // The entry of zero is an empty section.
+    let .Some(section) = tables.cop(if tables.cop(own).is_some() { own } else { 0 }) else { return 0 }
+    let set = section.get("Enabled")
+    let enabled = enable_cop(cop, set, tables.params(department), by_default)
+    let id = own
+    if !(set is .Some(v) && v == enabled) {
+        let params = section.params.clone()
+        params.insert(.Str("Enabled"), move enabled)
+        id = tables.add_section(rn.config.config.CopConfig { name: cop, params: move params })
+    }
+    tables.cop_memo.insert(memo, id)
+    id
+}
+
+/// The `for_badge` section made of a `for_cop` section and a department's.
+priv fn Tables.quick_badge(mut tables: Tables, cop: u32, department: u32) -> u32 {
+    if department == 0 { return cop }
+    let .Some(shared) = tables.params(department) else { return cop }
+    let memo = cop.to_u64() << 32 | department.to_u64()
+    if tables.badge_memo.get_cloned(memo) is .Some(id) { return id }
+    let .Some(own) = tables.cop(cop) else { return cop }
+    let merged = rn.config.config.CopConfig { name: own.name.clone(), params: onto_department(shared, own.params) }
+    let id = tables.add_section(move merged)
+    tables.badge_memo.insert(memo, id)
+    id
+}
+
+/// A cop's parameters merged onto its department's.
+priv fn onto_department(department: Map<rn.config.value.Value, rn.config.value.Value>, params: Map<rn.config.value.Value, rn.config.value.Value>) -> Map<rn.config.value.Value, rn.config.value.Value> {
+    let merged = department.clone()
+    insert_all(mut merged, params)
+    if rn.config.value.hget(department, "Exclude") is .Some(.Array(shared)) && rn.config.value.hget(params, "Exclude") is .Some(.Array(own)) {
+        merged.insert(.Str("Exclude"), .Array(rn.config.value.union(shared, own)))
+    }
+    merged
+}
+
+/// Whether `AllCops: DisabledByDefault` is set.
+pub fn disabled_by_default(tables: Tables, layout: Layout) -> bool {
+    tables.section(layout, "AllCops") is .Some(all_cops) && truthy_param(all_cops, "DisabledByDefault").is_some()
+}
+
+/// `Config#enable_cop?`: what `Enabled` resolves to.
+priv fn enable_cop(cop: str, enabled: Option<view rn.config.value.Value>, department: Option<view Map<rn.config.value.Value, rn.config.value.Value>>, by_default: bool) -> rn.config.value.Value {
+    if cop == "Lint/Syntax" { return .Bool(true) }
+    let own: rn.config.value.Value = match enabled {
+        .Some(.Bool(true)) => return .Bool(true)
+        .Some(.Str(s)) if s == "override_department" => return .Bool(true)
+        .Some(v) => v.to_owned()
+        .None => .Bool(!by_default)
+    }
+    if department is .Some(d) && rn.config.value.hget(d, "Enabled") is .Some(.Bool(false)) { .Bool(false) } else { own }
+}
+
+/// `Config#for_cop` for any name.
+pub fn compute_for_cop(tables: Tables, layout: Layout, by_default: bool, cop: str) -> rn.config.config.CopConfig {
+    if tables.obsoletion.deprecated_cop_name(cop) {
+        return rn.config.config.CopConfig { name: cop.clone(), params: owned_section(tables, layout, cop) }
+    }
+    let ignored: Vec<(str, str)> = []
+    let qualified = tables.registry.qualified_cop_name(cop, "", mut ignored, true).ok() ?? cop.clone()
+    let params = owned_section(tables, layout, qualified)
+    let enabled = enable_cop(qualified, rn.config.value.hget(params, "Enabled"), department_section(tables, layout, qualified), by_default)
+    params.insert(.Str("Enabled"), move enabled)
+    for old in tables.obsoletion.deprecated_names_for(cop) {
+        if tables.section(layout, old) is .Some(section) { insert_all(mut params, section) }
+    }
+    rn.config.config.CopConfig { name: cop.clone(), params }
+}
+
+priv fn owned_section(tables: Tables, layout: Layout, name: str) -> Map<rn.config.value.Value, rn.config.value.Value> {
+    rn.config.value.copied_hash(tables.section(layout, name))
+}
+
+/// The section of a qualified cop's department.
+pub fn department_section(tables: Tables, layout: Layout, cop: str) -> Option<view Map<rn.config.value.Value, rn.config.value.Value>> from { tables } {
+    let slash = std.bytes.rfind_byte(cop, '/')?
+    tables.section(layout, cop[..slash])
+}
+
+/// `Config#for_badge` for any name.
+pub fn compute_for_badge(tables: Tables, layout: Layout, by_default: bool, cop: str) -> rn.config.config.CopConfig {
+    let badge = rn.config.registry.Badge.parse(cop)
+    let own = compute_for_cop(tables, layout, by_default, badge.to_s())
+    if badge.department is .Some(d) && tables.section(layout, d) is .Some(shared) {
+        return rn.config.config.CopConfig { name: cop.clone(), params: onto_department(shared, own.params) }
+    }
+    own
+}
+
+/// The number of a section's Include and Exclude; zero when it has neither.
+priv fn Tables.paths(mut tables: Tables, section: u32) -> u32 {
+    if tables.paths_of.get_cloned(section) is .Some(p) { return p }
+    let p: u32 = 0
+    if tables.params(section) is .Some(params) {
+        let include = rn.config.value.copied(truthy_param(params, "Include"))
+        let exclude = rn.config.value.copied(truthy_param(params, "Exclude"))
+        if !include.is_nil() || !exclude.is_nil() { p = tables.intern_paths(move include, move exclude) }
+    }
+    tables.paths_of.insert(section, p)
+    p
+}
+
+priv fn Tables.intern_paths(mut tables: Tables, move include: rn.config.value.Value, move exclude: rn.config.value.Value) -> u32 {
+    let next = tables.patterns.len().to_u32()
+    let patterns = rn.config.config.PathPatterns.new(next.to_u64(), include, exclude)
+    let pair: rn.config.value.Value = .Array([move include, move exclude])
+    if tables.pattern_index.get_cloned(pair) is .Some(p) { return p }
+    tables.patterns.push(move patterns)
+    tables.pattern_index.insert(move pair, next)
+    next
+}
+
+/// A parameter, unless it is nil or false.
+pub fn truthy_param(params: Map<rn.config.value.Value, rn.config.value.Value>, key: str) -> Option<view rn.config.value.Value> from { params } {
+    let value = rn.config.value.hget(params, key)?
+    if value.truthy() { .Some(value) } else { .None }
+}
+
+/// Whether the target Ruby and Rails versions and gems suit the class of the
+/// registry's cop at `i`. An unknown one is taken to suit.
+priv fn Tables.supported(tables: Tables, i: u64, config: Resolved) -> Filter needs { rx.Cache } {
+    let cop = tables.registry.cops[i]
+    if !cop.lazy { return supported(cop, config) }
+    if tables.lazy_meta.get_view(cop.name) is .Some(.Some(meta)) { supported(meta, config) } else { Filter.ANY }
+}
+
+priv fn supported(cop: rn.config.registry.CopMeta, config: Resolved) -> Filter needs { rx.Cache } {
+    Filter {
+        gems_ok: gems_ok(cop, config)
+        ruby_ok: config.ruby_version >= (cop.min_ruby ?? 0.0) && config.ruby_version <= (cop.max_ruby ?? std.f64.INFINITY)
+        rails_ok: config.rails_version >= (cop.min_rails ?? 0.0)
+        paths: 0
+    }
+}
+
+priv fn gems_ok(cop: rn.config.registry.CopMeta, config: Resolved) -> bool needs { rx.Cache } {
+    for (gem, wanted) in cop.gems {
+        let .Some(locked) = locked_version(config.gem_versions, gem) else { return false }
+        let .Ok(requirement) = rn.config.version.GemRequirement.new(wanted) else { return false }
+        if !requirement.satisfied_by(locked) { return false }
+    }
+    true
+}
+
+/// The version a lockfile gives a gem.
+pub fn locked_version(gems: Option<Vec<(str, str)>>, gem: str) -> Option<rn.config.version.GemVersion> needs { rx.Cache } {
+    if gems is .Some(list) {
+        for (name, version) in list {
+            if name == gem { return rn.config.version.GemVersion.new(version) }
+        }
+    }
+    .None
+}

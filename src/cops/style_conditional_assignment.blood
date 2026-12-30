@@ -1,0 +1,556 @@
+namespace rn.cops.style_conditional_assignment
+
+pub const COP_NAME: str = "Style/ConditionalAssignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleConditionalAssignment), notes: "0 diffs (offenses, -a, -A): spec corpus 959, minicorpus 938, 10 corpus variants, real repos under both styles x SingleLineConditionsOnly/IncludeTernaryExpressions/LineLength off+Max 60/EndAlignment, targets 2.7/3.3/3.4, parser_prism; CRLF, latin-1/Shift_JIS/binary, heredoc, rescue-body and void-value edge files" }
+
+const MSG: str = "Use the return of the conditional for variable assignment and comparison."
+
+const ASSIGN_TO_CONDITION_MSG: str = "Assign variables inside of conditionals."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let inside = false
+    if options.get("EnforcedStyle") is .Some(style) {
+        match style.to_s() {
+            "assign_to_condition" => {}
+            "assign_inside_condition" => { inside = true }
+            other => return .Err("unsupported EnforcedStyle ${other}")
+        }
+    }
+    let end_alignment = config.for_cop_owned("Layout/EndAlignment")
+    .Ok(.StyleConditionalAssignment(Box.new(Configured {
+        inside,
+        single_line_conditions_only: options.is_on("SingleLineConditionsOnly"),
+        include_ternary: options.is_on("IncludeTernaryExpressions"),
+        max_line_length: rn.cops.util.options.max_line_length(config)?,
+        end_align_keyword: end_alignment.str("EnforcedStyleAlignWith") is .Some(style) && style == "keyword",
+        void_values_ok: config.target_ruby_version() < 3.3,
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `EnforcedStyle: assign_inside_condition`.
+    inside: bool
+    single_line_conditions_only: bool
+    include_ternary: bool
+    /// `Layout/LineLength` `Max` when that cop is enabled.
+    max_line_length: Option<i64>
+    /// `Layout/EndAlignment` `EnforcedStyleAlignWith: keyword`.
+    end_align_keyword: bool
+    /// Target Ruby below 3.3: upstream reparses with Parser's ruby27-32
+    /// grammars, which accept void value expressions (`x = return`).
+    void_values_ok: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } { check(cop, file.source, file.nodes()) }
+
+priv fn check(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode, .CaseNode, .CaseMatchNode]) {
+        let condition = nodes.node(id)
+        if !cop.include_ternary && rn.cops.util.conditional.is_ternary(condition) { continue }
+        if cop.inside {
+            if cop.check_assigned(condition, nodes, source) is .Some(offense) { offenses.push(move offense) }
+        } else if nodes.entered(id) && cop.check_branches(condition, source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// The offense, if the correction applied and is `safe_to_correct?`.
+priv fn Configured.offense(cop: Configured, node: prism.Node, message: str, move corrector: rn.corrector.Corrector, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let offense = rn.offense.Offense.new(COP_NAME, message.clone(), node.location().start(), node.location().end())
+    if corrector.is_empty() { return .Some(move offense) }
+    if !cop.parses(corrector, source) { return .None }
+    for (begin, end, replacement) in move corrector.as_replacements() { offense.edits.push(rn.offense.Edit.replace(begin, end, move replacement)) }
+    .Some(offense.corrected_with(move corrector))
+}
+
+/// Whether the corrected source parses. Upstream parses `corrector.process`,
+/// the buffer's UTF-8 text, which Parser's buffer decodes again in the magic
+/// comment's encoding: where that fails (UTF-8 bytes that are not, say, valid
+/// Shift_JIS), the correction does not parse.
+priv fn Configured.parses(cop: Configured, corrector: rn.corrector.Corrector, source: rn.source.SourceFile) -> bool needs { prism.C, std.sys.Env } {
+    let corrected = corrector.rewrite_with(source.raw.len(), { begin, end, out => source.buffer_bytes(begin, end, mut out) })
+    if rn.source.SourceFile.from_bytes(source.path, corrected.clone()).encoding_error().is_some() { return false }
+    let result = prism.parse_latest(corrected)
+    if !cop.void_values_ok { return result.is_success() }
+    for error in result.errors() {
+        if error.message() != "unexpected void value expression" { return false }
+    }
+    true
+}
+
+// The conditionals.
+
+/// A body as a Parser node: nothing, the statement, or a `begin`.
+priv fn body(statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let statements = statements?
+    match statements.body().len() {
+        0 => .None
+        1 => statements.body().first()
+        _ => .Some(statements.as_node())
+    }
+}
+
+priv fn is_begin(node: prism.Node) -> bool { node.kind() == .StatementsNode || node.kind() == .ParenthesesNode }
+
+/// `tail`: a `begin`'s last child, else the node.
+priv fn tail(node: prism.Node) -> Option<prism.Node> {
+    if node.as_statements_node() is .Some(statements) { return statements.body().last() }
+    let .Some(parentheses) = node.as_parentheses_node() else { return .Some(node) }
+    let inner = parentheses.body()?
+    if inner.as_statements_node() is .Some(statements) { return statements.body().last() }
+    .Some(inner)
+}
+
+/// The `when`s or `in`s of a `case`.
+priv fn case_clauses(node: prism.Node) -> Vec<prism.Node> {
+    if node.as_case_node() is .Some(node) { return node.conditions().iter() }
+    if node.as_case_match_node() is .Some(node) { return node.conditions().iter() }
+    []
+}
+
+priv fn case_clause_body(clause: prism.Node) -> Option<prism.Node> {
+    if clause.as_when_node() is .Some(clause) { return body(clause.statements()) }
+    body(clause.as_in_node()?.statements())
+}
+
+/// The first branch of an `if` or `unless`.
+priv fn then_branch(node: prism.Node) -> Option<prism.Node> {
+    if node.as_if_node() is .Some(node) { return body(node.statements()) }
+    body(node.as_unless_node()?.statements())
+}
+
+/// The `else` or `elsif`. It starts at its keyword.
+priv fn next_clause(node: prism.Node) -> Option<prism.Node> {
+    match node.kind() {
+        .IfNode => node.as_if_node()?.subsequent()
+        .UnlessNode => .Some(node.as_unless_node()?.else_clause()?.as_node())
+        .CaseNode => .Some(node.as_case_node()?.else_clause()?.as_node())
+        _ => .Some(node.as_case_match_node()?.else_clause()?.as_node())
+    }
+}
+
+/// `else_branch`. An `elsif` is an `if` there.
+priv fn else_branch(node: prism.Node) -> Option<prism.Node> {
+    let next = next_clause(node)?
+    if next.as_else_node() is .Some(clause) { return body(clause.statements()) }
+    .Some(next)
+}
+
+priv fn end_keyword(node: prism.Node) -> Option<(u64, u64)> {
+    let keyword = match node.kind() {
+        .IfNode => node.as_if_node()?.end_keyword_loc()?
+        .UnlessNode => node.as_unless_node()?.end_keyword_loc()?
+        .CaseNode => node.as_case_node()?.end_keyword_loc()
+        _ => node.as_case_match_node()?.end_keyword_loc()
+    }
+    .Some((keyword.start(), keyword.end()))
+}
+
+@derive(Copy)
+struct Branch {
+    body: prism.Node
+    /// The keyword the correction aligns with the branch: its `when` or `in`, or
+    /// the `else` or `elsif` of its `if`.
+    keyword: Option<u64>
+    is_else: bool
+}
+
+/// The branches of a conditional, `elsif`s included, unless one is empty. (A
+/// node taken out of an owned list goes through the tree, or it would count as
+/// borrowed from the list.)
+priv fn branches(condition: prism.Node) -> Option<Vec<Branch>> {
+    let found: Vec<Branch> = []
+    let clauses = case_clauses(condition)
+    for clause in clauses { found.push(Branch { body: condition.t.at(case_clause_body(clause)?.index()), keyword: .Some(clause.location().start()), is_else: false }) }
+    let is_case = !clauses.is_empty()
+    let current: Option<prism.Node> = .Some(condition)
+    while current is .Some(node) {
+        current = next_clause(node)
+        let keyword: Option<u64> = .None
+        if !is_case {
+            if current is .Some(clause) { keyword = .Some(clause.location().start()) }
+            found.push(Branch { body: then_branch(node)?, keyword, is_else: false })
+        }
+        if current is .Some(clause) && clause.as_else_node() is .Some(clause) {
+            found.push(Branch { body: body(clause.statements())?, keyword, is_else: true })
+            current = .None
+        }
+    }
+    .Some(move found)
+}
+
+// The assignments.
+
+/// `assignment_type?` on a `send`: comparisons count too.
+priv fn is_assigning_send(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    let name = call.name().as_slice()
+    name.ends_with(b"=") || name == b"<<" || name == b"=~" || name == b"!~" || name == b"<=>" || name == b"<" || name == b">"
+}
+
+priv fn is_assignment(node: prism.Node) -> bool { rn.cops.util.assignment.is_assignment(node.kind()) || is_assigning_send(node) }
+
+/// The assigned node: the value, or a `send`'s last argument.
+priv fn assigned(node: prism.Node) -> Option<prism.Node> {
+    let .Some(call) = node.as_call_node() else { return rn.cops.util.assignment.assigned_value(node) }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .Some(block) }
+    call.arguments()?.arguments().last()
+}
+
+/// `ConditionalAssignmentHelper#lhs`
+priv fn lhs(node: prism.Node, source: rn.source.SourceFile) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let begin = node.location().start()
+    if rn.shapes.plain_send(node) is .Some(call) {
+        push_send_lhs(mut out, call, source)
+    } else if node.as_constant_path_write_node() is .Some(write) {
+        if write.target().parent() is .Some(parent) { push_const_name(mut out, parent, source) }
+        out.push_str("::")
+        if write.target().name() is .Some(name) { push_name(mut out, name.as_slice(), source) }
+        out.push_str(" = ")
+    } else if rn.cops.util.assignment.target_end(node) is .Some(end) {
+        source.buffer_bytes(begin, end, mut out)
+        // The operator, up to its `=`.
+        let operator = end
+        while rn.cops.util.is_space(source.raw[operator]) || source.raw[operator] == '\\' { operator += 1 }
+        out.push(' ')
+        out.push_bytes(source.raw[operator..=std.bytes.find_byte(source.raw, operator, source.raw.len(), '=')])
+        out.push(' ')
+    } else {
+        source.buffer_bytes(begin, node.location().end(), mut out)
+    }
+    move out
+}
+
+priv fn push_send_lhs(mut out: Vec<u8>, call: prism.CallNode, source: rn.source.SourceFile) {
+    if call.receiver() is .Some(receiver) { source.buffer_bytes(receiver.location().start(), receiver.location().end(), mut out) }
+    let name = call.name().as_slice()
+    if name == b"[]=" {
+        out.push('[')
+        let indexes: Vec<prism.Node> = if call.arguments() is .Some(arguments) { arguments.arguments().iter() } else { [] }
+        // With a block argument, that is the last one.
+        let count = indexes.len()
+        if count > 0 && !(call.block() is .Some(block) && block.kind() == .BlockArgumentNode) { count -= 1 }
+        for i in 0..count {
+            if i > 0 { out.push_str(", ") }
+            source.buffer_bytes(indexes[i].location().start(), indexes[i].location().end(), mut out)
+        }
+        out.push_str("] = ")
+    } else if call.is_attribute_write() {
+        out.push('.')
+        push_name(mut out, name[..name.len() - 1], source)
+        out.push_str(" = ")
+    } else {
+        out.push(' ')
+        push_name(mut out, name, source)
+        out.push(' ')
+    }
+}
+
+/// `Node#const_name`: nothing unless the node is a constant.
+priv fn push_const_name(mut out: Vec<u8>, node: prism.Node, source: rn.source.SourceFile) {
+    if node.as_constant_read_node() is .Some(constant) { return push_name(mut out, constant.name().as_slice(), source) }
+    let .Some(path) = node.as_constant_path_node() else { return }
+    if path.parent() is .Some(parent) {
+        push_const_name(mut out, parent, source)
+        out.push_str("::")
+    }
+    if path.name() is .Some(name) { push_name(mut out, name.as_slice(), source) }
+}
+
+/// Adds a name Prism took from the source as Parser's (UTF-8) buffer has it.
+priv fn push_name(mut out: Vec<u8>, name: [u8], source: rn.source.SourceFile) { if std.bytes.is_ascii(name) || source.encoding().is_binary() { out.push_bytes(name) } else { out.push_str(source.decode_bytes(name)) } }
+
+// `EnforcedStyle: assign_to_condition`
+
+/// `on_if`, `on_case`: whether every branch ends in the same assignment.
+priv fn Configured.check_branches(cop: Configured, condition: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    if next_clause(condition).is_none() { return .None }
+    let clauses = case_clauses(condition)
+    let first = if clauses.is_empty() { then_branch(condition)? } else { case_clause_body(clauses[0])? }
+    if !is_reported(tail(first)?) || condition.as_if_node() is .Some(node) && node.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif" { return .None }
+    let branches = branches(condition)?
+    if !branches[branches.len() - 1].is_else { return .None }
+    let tails: Vec<prism.Node> = []
+    for branch in branches {
+        if cop.single_line_conditions_only && is_begin(branch.body) { return .None }
+        tails.push(condition.t.at(tail(branch.body)?.index()))
+    }
+    let assignment = lhs(tails[0], source)
+    for other in tails[1..] {
+        // Assignments of different Parser types never have the same source.
+        if other.kind() != tails[0].kind() || !is_reported(other) || lhs(other, source) != assignment { return .None }
+    }
+    let text = std.text.from_utf8_lossy(assignment)
+    if cop.max_line_length is .Some(max) && (rn.cops.util.char_count(text, false) + longest_line(condition, text, source)).to_i64() > max { return .None }
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let indent = if cop.end_align_keyword { rn.cops.util.char_count(text, false) } else { 0u64 }
+    let corrected = if rn.cops.util.conditional.is_ternary(condition) { correct_ternary(mut corrector, condition, source) } else { correct_branches(mut corrector, condition, tails, assignment, indent, source) }
+    if corrected.is_err() { return .None }
+    cop.offense(condition, MSG, move corrector, source)
+}
+
+/// A multiple assignment is never reported.
+priv fn is_reported(node: prism.Node) -> bool { is_assignment(node) && node.kind() != .MultiWriteNode }
+
+/// `longest_line`: the length of the conditional's longest line without its
+/// assignment.
+priv fn longest_line(condition: prism.Node, assignment: [u8], source: rn.source.SourceFile) -> u64 {
+    let text = source.text(condition.location().start(), condition.location().end())
+    let bytes: [u8] = text
+    let longest: u64 = 0
+    let begin: u64 = 0
+    while begin < bytes.len() {
+        let next = std.bytes.find_byte(bytes, begin, bytes.len(), '\n')
+        let end = if next > begin && bytes[next - 1] == '\r' { next - 1 } else { next }
+        let line = bytes[begin..end]
+        let length = rn.cops.util.char_count(line, false)
+        if find_assignment(assignment, line) is .Some((from, to)) { length -= rn.cops.util.char_count(line[from..to], false) }
+        longest = std.num.max(longest, length)
+        begin = next + 1
+    }
+    longest
+}
+
+/// The first match of `/\s*#{Regexp.escape(assignment).gsub('\ ', '\s*')}/`.
+priv fn find_assignment(assignment: [u8], line: [u8]) -> Option<(u64, u64)> {
+    for begin in 0..=line.len() {
+        let from = rn.cops.util.skip_space(line, begin)
+        while true {
+            if match_end(assignment, line, from) is .Some(end) { return .Some((begin, end)) }
+            if from == begin { break }
+            from -= 1
+        }
+    }
+    .None
+}
+
+/// Where `pattern`, in which a space is a `\s*`, ends if it matches at `from`.
+priv fn match_end(pattern: [u8], line: [u8], from: u64) -> Option<u64> {
+    let at = from
+    for i in 0..pattern.len() {
+        if pattern[i] == ' ' {
+            let end = rn.cops.util.skip_space(line, at)
+            while true {
+                if match_end(pattern[i + 1..], line, end) is .Some(found) { return .Some(found) }
+                if end == at { return .None }
+                end -= 1
+            }
+        }
+        if at == line.len() || line[at] != pattern[i] { return .None }
+        at += 1
+    }
+    .Some(at)
+}
+
+/// `TernaryCorrector.correct`
+priv fn correct_ternary(mut corrector: rn.corrector.Corrector, node: prism.Node, source: rn.source.SourceFile) -> Result<(), rn.corrector.CorrectorError> {
+    let (.Some(ternary), .Some(first), .Some(second)) = (node.as_if_node(), then_branch(node), else_branch(node)) else { return .Err(.Clobbering) }
+    let (.Some(first_value), .Some(second_value)) = (last_child(first), last_child(second)) else { return .Err(.Clobbering) }
+    // `element_assignment?`
+    let is_wrapped = rn.shapes.plain_send(first) is .Some(call) && call.name().as_slice() != b"[]="
+    let text = lhs(first, source)
+    if is_wrapped { text.push('(') }
+    push_source(mut text, ternary.predicate(), source)
+    text.push_str(" ? ")
+    push_source(mut text, first_value, source)
+    text.push_str(" : ")
+    push_source(mut text, second_value, source)
+    if is_wrapped { text.push(')') }
+    corrector.replace(node.location().start(), node.location().end(), text)
+}
+
+/// `*_, last = *node`
+priv fn last_child(node: prism.Node) -> Option<prism.Node> { if is_begin(node) { tail(node) } else { assigned(node) } }
+
+priv fn push_source(mut out: Vec<u8>, node: prism.Node, source: rn.source.SourceFile) { source.buffer_bytes(node.location().start(), node.location().end(), mut out) }
+
+/// `IfCorrector.correct` and `CaseCorrector.correct`: moves the assignment
+/// before the conditional.
+priv fn correct_branches(mut corrector: rn.corrector.Corrector, condition: prism.Node, tails: [prism.Node], assignment: [u8], indent: u64, source: rn.source.SourceFile) -> Result<(), rn.corrector.CorrectorError> {
+    corrector.insert_before(condition.location().start(), condition.location().end(), assignment)?
+    let is_case = condition.kind() is .CaseNode | .CaseMatchNode
+    for i in 0..tails.len() {
+        let .Some(value) = assigned(tails[i]) else { return .Err(.Clobbering) }
+        // `replace_branch_assignment` brackets a bare array, but only the first
+        // `if` and the `else` go through it.
+        let is_bracketed = (i + 1 == tails.len() || (i == 0 && !is_case)) && value.as_array_node() is .Some(array) && array.opening_loc().is_none()
+        let text: Vec<u8> = []
+        if is_bracketed { text.push('[') }
+        push_source(mut text, value, source)
+        if is_bracketed { text.push(']') }
+        corrector.replace(tails[i].location().start(), tails[i].location().end(), text)?
+    }
+    let .Some((begin, end)) = end_keyword(condition) else { return .Err(.Clobbering) }
+    let spaces: Vec<u8> = Vec.filled(indent, ' ')
+    corrector.insert_before(begin, end, spaces)
+}
+
+// `EnforcedStyle: assign_inside_condition`
+
+/// `check_assignment_to_condition` for the assignment of this conditional.
+priv fn Configured.check_assigned(cop: Configured, condition: prism.Node, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let last = else_branch(condition)?
+    if cop.single_line_conditions_only && (is_begin(last) || then_branch(condition) is .Some(first) && is_begin(first)) { return .None }
+    let assignment = assignment_of(condition, nodes)?
+    if is_rescue_body(assignment, nodes) || is_ignored(assignment, nodes) { return .None }
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    if move_inside(mut corrector, assignment, condition, source).is_err() { return .None }
+    cop.offense(assignment, ASSIGN_TO_CONDITION_MSG, move corrector, source)
+}
+
+/// The assignment whose value is the conditional, or parentheses around it.
+priv fn assignment_of(condition: prism.Node, nodes: rn.cops.nodes.NodeIndex) -> Option<prism.Node> {
+    let node = nodes.parent_node(condition.index())?
+    while node.kind() is .StatementsNode | .ParenthesesNode | .ArgumentsNode { node = nodes.parent_node(node.index())? }
+    if !nodes.entered(node.index()) || !is_assignment(node) { return .None }
+    let value = assigned(node)?
+    if value.as_parentheses_node() is .Some(parentheses) {
+        value = parentheses.body()?
+        if value.as_statements_node() is .Some(statements) {
+            if statements.body().len() != 1 { return .None }
+            value = statements.body().at(0)
+        }
+    }
+    if value.index() == condition.index() { .Some(node) } else { .None }
+}
+
+/// Whether the node's Parser parent is a `resbody`, for which
+/// `assignment_rhs_exist?` is false: it is a rescue clause's only statement or
+/// the rescue expression of a modifier (or the call in such a `match_write`).
+priv fn is_rescue_body(node: prism.Node, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    let body = node
+    while nodes.parent_node(body.index()) is .Some(parent) {
+        if parent.as_rescue_node() is .Some(clause) { return clause.statements() is .Some(statements) && statements.as_node().index() == body.index() }
+        if parent.as_rescue_modifier_node() is .Some(modifier) { return modifier.rescue_expression().index() == body.index() }
+        let is_transparent = if parent.as_statements_node() is .Some(statements) { statements.body().len() == 1 } else { covers(node, parent) }
+        if !is_transparent { return false }
+        body = parent
+    }
+    false
+}
+
+/// Whether the source range of `outer` holds that of `inner`. Something in a
+/// heredoc is not in the range of the nodes around it.
+priv fn covers(outer: prism.Node, inner: prism.Node) -> bool { outer.location().start() <= inner.location().start() && outer.location().end() >= inner.location().end() }
+
+/// `part_of_ignored_node?`, which only assignments proper are asked: every
+/// assignment is `ignore_node`d once it is checked.
+priv fn is_ignored(node: prism.Node, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    if node.kind() == .CallNode { return false }
+    let ancestor = nodes.parent_node(node.index())
+    while ancestor is .Some(outer) {
+        if is_assignment(outer) && nodes.entered(outer.index()) && covers(outer, node) && !is_rescue_body(outer, nodes) { return true }
+        ancestor = nodes.parent_node(outer.index())
+    }
+    false
+}
+
+/// `move_assignment_inside_condition`
+priv fn move_inside(mut corrector: rn.corrector.Corrector, assignment: prism.Node, condition: prism.Node, source: rn.source.SourceFile) -> Result<(), rn.corrector.CorrectorError> {
+    let .Some(value) = assigned(assignment) else { return .Err(.Clobbering) }
+    let is_parenthesized = value.index() != condition.index()
+    // Upstream takes a conditional whose predicate is a ternary for a ternary.
+    if rn.cops.util.conditional.is_ternary(condition) || !is_parenthesized && predicate(condition) is .Some(predicate) && rn.cops.util.conditional.is_ternary(predicate) { return move_into_ternary(mut corrector, assignment, value, condition, source) }
+    if is_parenthesized { return .Ok(()) }
+    move_into_branches(mut corrector, assignment, condition, source)
+}
+
+priv fn predicate(condition: prism.Node) -> Option<prism.Node> {
+    match condition.kind() {
+        .IfNode => .Some(condition.as_if_node()?.predicate())
+        .UnlessNode => .Some(condition.as_unless_node()?.predicate())
+        .CaseNode => condition.as_case_node()?.predicate()
+        _ => condition.as_case_match_node()?.predicate()
+    }
+}
+
+/// `TernaryCorrector.move_assignment_inside_condition`
+priv fn move_into_ternary(mut corrector: rn.corrector.Corrector, assignment: prism.Node, value: prism.Node, condition: prism.Node, source: rn.source.SourceFile) -> Result<(), rn.corrector.CorrectorError> {
+    // Before a `case`'s clauses the assignment never parses, so that is no
+    // offense.
+    let (.Some(first), .Some(second)) = (then_branch(condition), else_branch(condition)) else { return .Err(.Clobbering) }
+    if value.as_parentheses_node() is .Some(parentheses) {
+        corrector.remove(parentheses.opening_loc().start(), parentheses.opening_loc().end())?
+        corrector.remove(parentheses.closing_loc().start(), parentheses.closing_loc().end())?
+    }
+    let text = take_assignment(mut corrector, assignment, value, source)?
+    corrector.insert_before(first.location().start(), first.location().end(), text)?
+    corrector.insert_before(second.location().start(), second.location().end(), text)
+}
+
+/// Removes the source before the value and returns it.
+priv fn take_assignment(mut corrector: rn.corrector.Corrector, assignment: prism.Node, value: prism.Node, source: rn.source.SourceFile) -> Result<Vec<u8>, rn.corrector.CorrectorError> {
+    let (begin, end) = (assignment.location().start(), value.location().start())
+    corrector.remove(begin, end)?
+    let text: Vec<u8> = []
+    source.buffer_bytes(begin, end, mut text)
+    .Ok(move text)
+}
+
+/// `IfCorrector` and `CaseCorrector.move_assignment_inside_condition`: moves
+/// the assignment to the end of every branch and shifts the lines left.
+priv fn move_into_branches(mut corrector: rn.corrector.Corrector, assignment: prism.Node, condition: prism.Node, source: rn.source.SourceFile) -> Result<(), rn.corrector.CorrectorError> {
+    let lines = source.line_index()
+    let column = lines.line_col(assignment.location().start()).1
+    let condition_line = lines.line_of(condition.location().start())
+    let .Some(branches) = branches(condition) else { return .Err(.Clobbering) }
+    let text = take_assignment(mut corrector, assignment, condition, source)?
+    for branch in branches {
+        let .Some(last) = tail(branch.body) else { return .Err(.Clobbering) }
+        corrector.insert_before(last.location().start(), last.location().end(), text)?
+        remove_indentation(mut corrector, branch.body, column + 2, false, source)?
+        if branch.keyword is .Some(keyword) && lines.line_of(keyword) != condition_line { align(mut corrector, keyword, column, source)? }
+    }
+    if next_clause(condition) is .Some(next) && else_branch(condition) is .Some(last) && lines.line_of(last.location().start()) != condition_line { align(mut corrector, next.location().start(), column, source)? }
+    if end_keyword(condition) is .Some((begin, _)) {
+        let last = branches[branches.len() - 1]
+        let is_on_else_line = last.is_else && lines.line_of(last.body.location().start()) == lines.line_of(begin)
+        if !is_on_else_line { align(mut corrector, begin, column, source)? }
+    }
+    .Ok(())
+}
+
+/// Removes what is before the keyword down to `column`. Upstream raises for a
+/// keyword that is further left.
+priv fn align(mut corrector: rn.corrector.Corrector, keyword: u64, column: u64, source: rn.source.SourceFile) -> Result<(), rn.corrector.CorrectorError> {
+    let (line, keyword_column) = (source.line_index().line_of(keyword), source.line_index().line_col(keyword).1)
+    if keyword_column < column { return .Err(.Clobbering) }
+    corrector.remove(source.byte_at(line, column), keyword)
+}
+
+/// Removes the blanks after `column` before every Parser node of the branch
+/// (`each_node`), except the direct children of a `dstr`.
+priv fn remove_indentation(mut corrector: rn.corrector.Corrector, node: prism.Node, column: u64, in_dstr: bool, source: rn.source.SourceFile) -> Result<(), rn.corrector.CorrectorError> {
+    let is_in_dstr = in_dstr
+    if node.entered() {
+        if !in_dstr && has_parser_node(node.kind()) {
+            let start = node.location().start()
+            if source.line_index().line_col(start).1 >= column {
+                let from = source.byte_at(source.line_index().line_of(start), column)
+                if rn.cops.util.is_blank(source.raw[from..start]) { corrector.remove(from, start)? }
+            }
+        }
+        is_in_dstr = node.kind() == .InterpolatedStringNode
+    }
+    let child = node.index() + 1
+    while child < node.end() {
+        remove_indentation(mut corrector, node.t.at(child), column, is_in_dstr, source)?
+        child = node.t.at(child).end()
+    }
+    .Ok(())
+}
+
+/// Whether a Parser node starts where a Prism node of this kind does.
+priv fn has_parser_node(kind: prism.Kind) -> bool {
+    match kind {
+        .ElseNode | .EnsureNode | .BlockNode | .NumberedParametersNode | .ItParametersNode | .ImplicitRestNode => false
+        _ => true
+    }
+}

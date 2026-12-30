@@ -1,0 +1,496 @@
+/// YAML loading as RuboCop does it: Psych's tree builder with the duplicate
+/// key check of `YAMLDuplicationChecker`, then Psych's `ToRuby` visitor with
+/// a restricted class loader that permits only `Regexp` and `Symbol`
+/// (`ConfigLoader#yaml_tree_to_hash!`). Aliases are allowed.
+///
+/// Scalars resolve as Psych 5.1.2's `ScalarScanner` resolves them (YAML 1.1
+/// booleans `yes`/`no`/`on`/`off`, `~`/`null`, integers with `_` and `,`,
+/// base 60, `:symbols`, `.inf`/`.nan`), and loading a `Time`, `Date` or any
+/// other class fails with Psych's `DisallowedClass` message.
+///
+/// Events come from libyaml itself (`rn.config.libyaml`), so what parses and
+/// every syntax error's wording and position are Psych's.
+namespace rn.config.yaml
+
+pub enum YamlError {
+    Syntax(str)
+    Disallowed(str)
+    Other(str)
+}
+
+pub fn YamlError.message(error: YamlError, path: str) -> str {
+    match error {
+        .Syntax(message) => "(${path}): ${message}"
+        .Disallowed(class) => "Tried to load unspecified class: ${class}"
+        .Other(message) => message.clone()
+    }
+}
+
+/// Parses `text` and returns the first document as a Ruby value (`None` for
+/// an empty stream), plus the duplicated mapping keys found (`(value, first
+/// line, second line)`, 1-based), in the order Psych's tree builder reports
+/// them.
+///
+/// As `YAMLDuplicationChecker.check`, the whole stream is parsed: a syntax
+/// error or a duplicated key in a later document counts too.
+pub fn load(text: [u8]) -> Result<(Option<rn.config.value.Value>, Vec<(str, u64, u64)>), YamlError> needs { rn.config.libyaml.C, rx.Cache } {
+    let builder = TreeBuilder { parser: rn.config.libyaml.Parser.new(text), duplicates: [] }
+    let document: Option<Node> = .None
+    while builder.next()? is .Some(event) {
+        if builder.node(move event)? is .Some(node) && document.is_none() { document = .Some(move node) }
+    }
+    let .Some(root) = document else { return .Ok((.None, move builder.duplicates)) }
+    let visitor = ToRuby { anchors: Map.new() }
+    let value = visitor.accept(root)?
+    .Ok((.Some(move value), move builder.duplicates))
+}
+
+priv enum Node {
+    Alias { anchor: str }
+    Scalar { anchor: Option<str>, tag: Option<str>, value: str, quoted: bool, line: u64 }
+    Sequence { anchor: Option<str>, tag: Option<str>, items: Vec<Node> }
+    Mapping { anchor: Option<str>, tag: Option<str>, pairs: Vec<(Node, Node)> }
+}
+
+priv struct TreeBuilder {
+    parser: rn.config.libyaml.Parser
+    duplicates: Vec<(str, u64, u64)>
+}
+
+priv fn TreeBuilder.next(mut b: TreeBuilder) -> Result<Option<rn.config.libyaml.Event>, YamlError> {
+    match move b.parser.next_event() {
+        .None => .Ok(.None)
+        .Some(.Ok(event)) => .Ok(.Some(move event))
+        .Some(.Err(error)) => .Err(.Syntax(error.message.clone()))
+    }
+}
+
+/// The node an event begins, read to its end; `None` for an event that begins
+/// none, such as the end of the enclosing node.
+priv fn TreeBuilder.node(mut b: TreeBuilder, move event: rn.config.libyaml.Event) -> Result<Option<Node>, YamlError> {
+    match move event {
+        .Alias { anchor } => .Ok(.Some(.Alias { anchor }))
+        .Scalar { anchor, tag, value, quoted, line } => .Ok(.Some(.Scalar { anchor, tag, value, quoted, line }))
+        .SequenceStart { anchor, tag } => {
+            let items: Vec<Node> = []
+            while b.child()? is .Some(item) { items.push(move item) }
+            .Ok(.Some(.Sequence { anchor, tag, items }))
+        }
+        .MappingStart { anchor, tag } => {
+            let pairs: Vec<(Node, Node)> = []
+            while b.child()? is .Some(key) {
+                let .Some(value) = b.child()? else { break }
+                pairs.push((move key, move value))
+            }
+            b.check_duplicates(pairs)
+            .Ok(.Some(.Mapping { anchor, tag, pairs }))
+        }
+        _ => .Ok(.None)
+    }
+}
+
+priv fn TreeBuilder.child(mut b: TreeBuilder) -> Result<Option<Node>, YamlError> {
+    let .Some(event) = b.next()? else { return .Ok(.None) }
+    b.node(move event)
+}
+
+/// `YAMLDuplicationChecker::DuplicationCheckHandler#end_mapping`.
+priv fn TreeBuilder.check_duplicates(mut b: TreeBuilder, pairs: [(Node, Node)]) {
+    let lines: Map<str, u64> = Map.new()
+    for (key, _) in pairs {
+        let .Scalar { value, line, .. } = key else { continue }
+        if lines.replace(value.clone(), line) is .Some(earlier) { b.duplicates.push((value.clone(), earlier, line)) }
+    }
+}
+
+/// `Psych::Visitors::ToRuby`. Anchors go by name, so a redefinition replaces
+/// the earlier one.
+priv struct ToRuby {
+    anchors: Map<str, rn.config.value.Value>
+}
+
+priv fn ToRuby.accept(mut v: ToRuby, node: Node) -> Result<rn.config.value.Value, YamlError> needs { rx.Cache } {
+    match node {
+        .Alias { anchor } => v.anchors.get_cloned(anchor).ok_or(YamlError.Other("An alias referenced an unknown anchor: ${anchor}"))
+        .Scalar { anchor, tag, value, quoted, .. } => {
+            let scalar = deserialize(value, quoted, tag)?
+            .Ok(v.registered(anchor, move scalar))
+        }
+        .Sequence { anchor, tag, items } => {
+            check_sequence_tag(tag ?? "")?
+            let list: Vec<rn.config.value.Value> = Vec.with_capacity(items.len())
+            for item in items { list.push(v.accept(item)?) }
+            .Ok(v.registered(anchor, .Array(move list)))
+        }
+        .Mapping { anchor, tag, pairs } => {
+            check_mapping_tag(tag ?? "")?
+            let hash: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+            for (key_node, value_node) in pairs {
+                let key = v.accept(key_node)?
+                let value = v.accept(value_node)?
+                if key is .Str("<<") && !is_str_tagged(key_node) {
+                    merge(mut hash, value_node, move key, move value)
+                } else {
+                    hash.insert(move key, move value)
+                }
+            }
+            .Ok(v.registered(anchor, .Hash(move hash)))
+        }
+    }
+}
+
+/// Remembers a finished value under its anchor. (Psych registers a collection
+/// before visiting its children, but Ruby shares the object; this is a copy.)
+priv fn ToRuby.registered(mut v: ToRuby, anchor: Option<str>, move value: rn.config.value.Value) -> rn.config.value.Value {
+    if anchor is .Some(name) { v.anchors.insert(name.clone(), value.clone()) }
+    move value
+}
+
+priv fn is_str_tagged(node: Node) -> bool { node is .Scalar { tag: .Some(tag), .. } && tag == "tag:yaml.org,2002:str" }
+
+/// A `<<` key: merges the mapping, or sequence of mappings, it points at.
+priv fn merge(mut hash: Map<rn.config.value.Value, rn.config.value.Value>, node: Node, move key: rn.config.value.Value, move value: rn.config.value.Value) {
+    match (node, value) {
+        (.Alias { .. }, .Hash(h)) => copy_into(mut hash, h)
+        (.Mapping { .. }, .Hash(h)) => copy_into(mut hash, h)
+        (.Sequence { .. }, .Array(items)) => {
+            if !items.all({ item => item.is_hash() }) {
+                hash.insert(move key, value.clone())
+                return
+            }
+            // The first mapping of the sequence wins.
+            for i in 0..items.len() {
+                if items[items.len() - 1 - i] is .Hash(h) { copy_into(mut hash, h) }
+            }
+        }
+        _ => hash.insert(move key, value.clone())
+    }
+}
+
+priv fn copy_into(mut hash: Map<rn.config.value.Value, rn.config.value.Value>, from: Map<rn.config.value.Value, rn.config.value.Value>) {
+    for i in 0..from.len() { hash.insert(from.keys_view()[i].clone(), from.values_view()[i].clone()) }
+}
+
+priv fn check_sequence_tag(tag: str) -> Result<(), YamlError> {
+    if tag is "!omap" | "tag:yaml.org,2002:omap" { return .Err(.Disallowed("Psych::Omap")) }
+    refuse_class_after(tag, ["!seq:", "!ruby/array:"])
+}
+
+priv fn check_mapping_tag(tag: str) -> Result<(), YamlError> {
+    if tag.is_empty() || tag is "!ruby/object:Hash" | "!ruby/objectHash" { return .Ok(()) }
+    match tag {
+        "!ruby/range" => return .Err(.Disallowed("Range"))
+        "!set" | "tag:yaml.org,2002:set" => return .Err(.Disallowed("Psych::Set"))
+        "!omap" | "tag:yaml.org,2002:omap" => return .Err(.Disallowed("Psych::Omap"))
+        _ => {}
+    }
+    if tag == "tag:yaml.org,2002:str" || string_class(tag).is_some() {
+        return .Err(.Other("string-tagged mappings are not supported"))
+    }
+    refuse_class_after(tag, ["!ruby/array:", "!ruby/hash-with-ivars:", "!map:", "!ruby/hash:", "!ruby/marshalable:"])?
+    if tag.starts_with("!ruby/hash-with-ivars") { return .Err(.Other("hash-with-ivars is not supported")) }
+    // The class is named after the prefix, with or without a colon.
+    for (prefix, fallback) in [("!ruby/struct", "Struct"), ("!ruby/object", "Object"), ("!ruby/exception", "Exception")] {
+        if !tag.starts_with(prefix) { continue }
+        let rest = tag[prefix.len()..]
+        let class = if rest.starts_with(":") { rest[1..] } else { rest }
+        return .Err(.Disallowed(if class.is_empty() { fallback.clone() } else { class.clone() }))
+    }
+    .Ok(())
+}
+
+priv fn refuse_class_after(tag: str, prefixes: [str]) -> Result<(), YamlError> {
+    for prefix in prefixes {
+        if tag.starts_with(prefix) { return .Err(.Disallowed(tag[prefix.len()..].clone())) }
+    }
+    .Ok(())
+}
+
+/// The class a string tag names (`!str:Foo`, `!ruby/string:Foo`), empty when
+/// it names none; `None` for any other tag.
+priv fn string_class(tag: str) -> Option<str> {
+    for prefix in ["!str", "!ruby/string"] {
+        if tag == prefix { return .Some("") }
+        if tag.starts_with("${prefix}:") { return .Some(tag[prefix.len() + 1..].clone()) }
+    }
+    .None
+}
+
+/// `Psych::Visitors::ToRuby#deserialize`.
+priv fn deserialize(value: str, quoted: bool, tag: Option<str>) -> Result<rn.config.value.Value, YamlError> needs { rx.Cache } {
+    if quoted { return .Ok(.Str(value.clone())) }
+    let .Some(tag) = tag else { return tokenize(value) }
+    match tag {
+        "tag:yaml.org,2002:str" => .Ok(.Str(value.clone()))
+        "!binary" | "tag:yaml.org,2002:binary" => .Ok(.Str(std.text.from_utf8_lossy(base64_decode(value))))
+        "tag:yaml.org,2002:float" | "!float" => as_float(value)
+        "!ruby/regexp" => as_regexp(value)
+        "!ruby/object:BigDecimal" => .Err(.Disallowed("BigDecimal"))
+        "!ruby/object:DateTime" => .Err(.Disallowed("DateTime"))
+        "!ruby/object:Complex" => .Err(.Disallowed("Complex"))
+        "!ruby/object:Rational" => .Err(.Disallowed("Rational"))
+        "!ruby/range" => .Err(.Disallowed("Range"))
+        "!ruby/class" | "!ruby/module" => .Err(.Disallowed(value.clone()))
+        "!ruby/encoding" => .Err(.Other("can't load an Encoding (${value}) in configuration"))
+        _ => {
+            if string_class(tag) is .Some(class) {
+                return if class.is_empty() { .Ok(.Str(value.clone())) } else { .Err(.Disallowed(class.clone())) }
+            }
+            if tag.starts_with("!ruby/sym") { return .Ok(.Sym(value.clone())) }
+            tokenize(value)
+        }
+    }
+}
+
+priv fn as_float(value: str) -> Result<rn.config.value.Value, YamlError> needs { rx.Cache } {
+    let scalar = tokenize(value)?
+    match scalar {
+        .Float(f) => .Ok(.Float(f))
+        .Int(i) => .Ok(.Float(i.to_f64()))
+        // `Float(Integer)`: the nearest double.
+        .BigInt(digits) => .Ok(.Float(std.num.parse_f64(digits) ?? std.f64.NAN))
+        .Str(s) => match ruby_float(s) {
+            .Some(f) => .Ok(.Float(f))
+            .None => .Err(.Other("invalid value for Float(): ${rn.config.value.inspect_str(s)}"))
+        }
+        .Nil => .Err(.Other("can't convert nil into Float"))
+        _ => .Err(.Other("can't convert ${scalar.inspect()} into Float"))
+    }
+}
+
+/// Psych's `/^\/(.*)\/([mixn]*)$/m`: `.` crosses newlines, and `^`/`$`
+/// match at any line.
+const REGEXP_LITERAL: str = r"(?m)^\/(.*)\/([mixn]*)$"
+
+priv fn as_regexp(value: str) -> Result<rn.config.value.Value, YamlError> needs { rx.Cache } {
+    // Psych compacts the nil source away and calls `Regexp.new(0)`, a TypeError.
+    let .Some(captures) = rx.ruby(REGEXP_LITERAL, 0).captures(value) else { return .Err(.Other("no implicit conversion of Integer into String")) }
+    let (from, to) = captures.pos(1) ?? (0, 0)
+    let (letters_from, letters_to) = captures.pos(2) ?? (0, 0)
+    let source = value[from..to].clone()
+    let options = regexp_options(value[letters_from..letters_to])
+    if rn.config.value.Regexp.fixed_encoding(source, options) { options |= rn.config.value.Regexp.FIXEDENCODING }
+    let regexp = rn.config.value.Regexp.new(source.clone(), options)
+    let compiled = rx.compile(if regexp.binary() { rn.config.regex.binary_source(source, options) } else { source.clone() }, options)
+    if compiled is .Err(error) { return .Err(.Other("Oniguruma error: ${error}: /${source}/")) }
+    .Ok(.Regexp(move regexp))
+}
+
+priv fn regexp_options(letters: str) -> i64 {
+    let options: i64 = 0
+    if letters.contains("x") { options |= rn.config.value.Regexp.EXTENDED }
+    if letters.contains("i") { options |= rn.config.value.Regexp.IGNORECASE }
+    if letters.contains("m") { options |= rn.config.value.Regexp.MULTILINE }
+    if letters.contains("n") { options |= rn.config.value.Regexp.NOENCODING }
+    options
+}
+
+/// `String#unpack1("m")`: characters outside the alphabet are skipped, and
+/// `=` ends the text.
+priv fn base64_decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pending: u32 = 0
+    let bits: u32 = 0
+    let bytes: [u8] = s
+    for c in bytes {
+        if c == '=' { break }
+        let .Some(value) = base64_value(c) else { continue }
+        pending = (pending << 6) | value.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push((pending >> bits).to_u8())
+            pending &= (1u32 << bits) - 1
+        }
+    }
+    move out
+}
+
+priv fn base64_value(c: u8) -> Option<u8> {
+    if std.text.is_ascii_upper(c) { return .Some(c - 'A') }
+    if std.text.is_ascii_lower(c) { return .Some(c - 'a' + 26) }
+    if std.text.is_ascii_digit(c) { return .Some(c - '0' + 52) }
+    match c {
+        '+' => .Some(62)
+        '/' => .Some(63)
+        _ => .None
+    }
+}
+
+const STRINGISH: str = r"^[^\d.:-]?[[:alpha:]_\s!@#$%\^&*(){}<>|/\\~;=]+"
+const TIME: str = r"^-?\d{4}-\d{1,2}-\d{1,2}(?:[Tt]|\s+)\d{1,2}:\d\d:\d\d(?:\.\d*)?(?:\s*(?:Z|[-+]\d{1,2}:?(?:\d\d)?))?$"
+const DATE: str = r"^\d{4}-(?:1[012]|0\d|\d)-(?:[12]\d|3[01]|0\d|\d)$"
+const QUOTED_SYMBOL: str = r#"^:(["'])(.*)\1"#
+const BASE60_INT: str = r"^[-+]?[0-9][0-9_]*(:[0-5]?[0-9]){1,2}$"
+const BASE60_FLOAT: str = r"^[-+]?[0-9][0-9_]*(:[0-5]?[0-9]){1,2}\.[0-9_]*$"
+const FLOAT: str = r"^(?:[-+]?([0-9][0-9_,]*)?\.[0-9]*([eE][-+][0-9]+)?)$"
+const INTEGER_LEGACY: str = r"^(?:[-+]?0b[0-1_,]+|[-+]?0[0-7_,]+|[-+]?(?:0|[1-9](?:[0-9]|,[0-9]|_[0-9])*)|[-+]?0x[0-9a-fA-F_,]+)$"
+
+priv fn matches(pattern: str, s: str) -> bool needs { rx.Cache } { rx.ruby(pattern, 0).is_match(s) }
+
+/// `Psych::ScalarScanner#tokenize` (non-strict integers).
+pub fn tokenize(string: str) -> Result<rn.config.value.Value, YamlError> needs { rx.Cache } {
+    if string.is_empty() { return .Ok(.Nil) }
+    if string.contains("\n") || is_stringish(string) { return .Ok(word(string)) }
+    // Everything else Psych recognises starts with one of these.
+    if !(string.byte(0) is '.' | ':' | '-' | '+') && !std.text.is_ascii_digit(string.byte(0)) { return .Ok(.Str(string.clone())) }
+    if matches(TIME, string) { return .Err(.Disallowed("Time")) }
+    if matches(DATE, string) { return .Err(.Disallowed("Date")) }
+    match string.ascii_lower_str() {
+        ".inf" | "+.inf" => return .Ok(.Float(std.f64.INFINITY))
+        "-.inf" => return .Ok(.Float(std.f64.NEG_INFINITY))
+        ".nan" => return .Ok(.Float(std.f64.NAN))
+        _ => {}
+    }
+    if string.starts_with(":") && string.len() > 1 { return .Ok(symbol(string)) }
+    if matches(BASE60_INT, string) { return .Ok(.Int(base60_int(string))) }
+    if matches(BASE60_FLOAT, string) { return .Ok(.Float(base60_float(string))) }
+    .Ok(if matches(FLOAT, string) {
+        float_or_string(string)
+    } else if matches(INTEGER_LEGACY, string) {
+        integer_or_string(string)
+    } else {
+        .Str(string.clone())
+    })
+}
+
+/// Whether a one-line scalar matches `STRINGISH`: most are decided by their
+/// first two bytes.
+priv fn is_stringish(s: str) -> bool needs { rx.Cache } {
+    let first = s.byte(0)
+    let second: u8 = if s.len() > 1 { s.byte(1) } else { 0 }
+    if first >= 0x80 || second >= 0x80 { return matches(STRINGISH, s) }
+    if is_word_byte(first) { return true }
+    !std.text.is_ascii_digit(first) && !(first is '.' | ':' | '-') && is_word_byte(second)
+}
+
+/// The ASCII characters of `STRINGISH`'s second class.
+priv fn is_word_byte(c: u8) -> bool {
+    if std.text.is_ascii_alpha(c) || c >= 0x09 && c <= 0x0d { return true }
+    c is '_' | ' ' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | '(' | ')' | '{' | '}' | '<' | '>' | '|' | '/' | '\\' | '~' | ';' | '='
+}
+
+/// A word: a boolean, `null` or a string. Psych's regexps match a line, so
+/// `on` with a short line after it is true.
+priv fn word(string: str) -> rn.config.value.Value {
+    if string == "~" { return .Nil }
+    if string.char_count() > 5 { return .Str(string.clone()) }
+    let lower = string.ascii_lower_str()
+    if !(lower.byte(0) is 'y' | 't' | 'o' | 'n' | 'f') { return .Str(string.clone()) }
+    let lines = lower.split("\n")
+    if lines.contains("null") { return .Nil }
+    if lines.any({ line => line is "yes" | "true" | "on" }) { return .Bool(true) }
+    if lines.any({ line => line is "no" | "false" | "off" }) { return .Bool(false) }
+    .Str(string.clone())
+}
+
+/// `:name`, `:"name"` or `:'name'`.
+priv fn symbol(string: str) -> rn.config.value.Value needs { rx.Cache } {
+    let .Some(captures) = rx.ruby(QUOTED_SYMBOL, 0).captures(string) else { return .Sym(string[1..].clone()) }
+    let (from, to) = captures.pos(2) ?? (0, 0)
+    let name = string[from..to]
+    .Sym(if name.starts_with(":") { name[1..].clone() } else { name.clone() })
+}
+
+/// Psych multiplies the part at `i` by 60 to the power `(i - 2).abs`.
+priv fn base60_int(string: str) -> i64 {
+    let total: i64 = 0
+    let powers = [3600i64, 60, 1]
+    let parts = string.split(":")
+    for i in 0..parts.len() { total = total.wrapping_add(leading_int(parts[i]).wrapping_mul(powers[i])) }
+    total
+}
+
+priv fn base60_float(string: str) -> f64 {
+    let total: f64 = 0.0
+    let powers = [3600.0f64, 60.0, 1.0]
+    let parts = string.split(":")
+    for i in 0..parts.len() { total += (std.num.parse_f64(parts[i].replace("_", "")) ?? 0.0) * powers[i] }
+    total
+}
+
+/// `String#to_i` of digits and `_`, after a sign.
+priv fn leading_int(s: str) -> i64 {
+    let n: i64 = 0
+    let bytes: [u8] = s
+    for c in bytes {
+        if !std.text.is_ascii_digit(c) { continue }
+        let digit = (c - '0').to_i64()
+        n = if n > (std.i64.MAX - digit) / 10 { std.i64.MAX } else { n * 10 + digit }
+    }
+    if s.starts_with("-") { -n } else { n }
+}
+
+priv fn float_or_string(string: str) -> rn.config.value.Value {
+    // The regexp takes a lone point.
+    if string is "." | "-." | "+." { return .Str(string.clone()) }
+    // `gsub(/\.([Ee]|$)/, '\1')`
+    let text = without_separators(string).replace(".e", "e").replace(".E", "E")
+    if text.ends_with(".") { text = text[..text.len() - 1].clone() }
+    match ruby_float(text) {
+        .Some(f) => .Float(f)
+        .None => .Str(string.clone())
+    }
+}
+
+/// `Kernel#Float` on a cleaned decimal string.
+pub fn ruby_float(s: str) -> Option<f64> {
+    let text = s.trim().ascii_lower_str()
+    if text.is_empty() || text.contains("inf") || text.contains("nan") { return .None }
+    (try std.num.parse_f64(text)).ok()
+}
+
+priv fn integer_or_string(string: str) -> rn.config.value.Value {
+    let text = without_separators(string)
+    if ruby_integer(text) is .Some(i) { return .Int(i) }
+    match ruby_big_integer(text) {
+        .Some(digits) => .BigInt(digits.clone())
+        .None => .Str(string.clone())
+    }
+}
+
+/// The text without `,` and `_`.
+priv fn without_separators(s: str) -> str { s.replace(",", "").replace("_", "") }
+
+/// `Kernel#Integer` on a string (prefixes 0b, 0o, 0x, leading-0 octal).
+pub fn ruby_integer(s: str) -> Option<i64> {
+    let (negative, radix, digits) = integer_parts(s)
+    if !is_digits(digits, radix) { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64_radix(digits, radix)
+    let magnitude = parsed?
+    .Some(if negative { -magnitude } else { magnitude })
+}
+
+/// `Integer(s)` for a value `ruby_integer` can't hold in an `i64`: its
+/// decimal digits (with `-` when negative), or `None` when `s` is not an
+/// integer in the syntax `ruby_integer` accepts.
+pub fn ruby_big_integer(s: str) -> Option<str> {
+    let (negative, radix, digits) = integer_parts(s)
+    if !is_digits(digits, radix) { return .None }
+    let parsed: Option<std.bigint.BigInt> = try std.bigint.BigInt.parse_radix(digits, radix.to_u32())
+    let magnitude = parsed?
+    .Some("${if negative { magnitude.neg() } else { magnitude }}")
+}
+
+priv fn is_digits(s: str, radix: u8) -> bool {
+    let bytes: [u8] = s
+    bytes.len() > 0 && bytes.all({ c => std.text.is_ascii_alnum(c) && std.num.digit_value(c) < radix })
+}
+
+/// Whether an integer is negative, its radix and its lowercased digits.
+priv fn integer_parts(s: str) -> (bool, u8, str) {
+    let negative = s.starts_with("-")
+    let lower = s.replace("+", "").replace("-", "").ascii_lower_str()
+    let (radix, prefix): (u8, u64) = if lower.starts_with("0b") {
+        (2, 2)
+    } else if lower.starts_with("0x") {
+        (16, 2)
+    } else if lower.starts_with("0o") {
+        (8, 2)
+    } else if lower.len() > 1 && lower.starts_with("0") {
+        (8, 1)
+    } else {
+        (10, 0)
+    }
+    (negative, radix, lower[prefix..].clone())
+}

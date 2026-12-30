@@ -1,0 +1,177 @@
+namespace rn.cli
+
+test "distinct invalid arguments stay distinct" {
+    let a: Vec<u8> = ['a', 0xff, '.', 'r', 'b']
+    let b: Vec<u8> = ['a', 0xfe, '.', 'r', 'b']
+    assert rn.rstring.os_text(a) != rn.rstring.os_text(b)
+    assert rn.rstring.path_bytes(rn.rstring.os_text(a)) == a
+    assert rn.rstring.path_bytes(rn.rstring.os_text(b)) == b
+}
+
+priv fn test_env() -> ParseEnv {
+    // No `.rubocop` or `.rubocop_todo.yml` here.
+    ParseEnv { rubocop_opts: .None, cwd: "/nonexistent-rubocop-native-cwd", posixly_correct: false, color: false, external: .Ascii }
+}
+
+priv fn bytes_of(args: [str]) -> Vec<Vec<u8>> { [std.bytes.of_str(arg) for arg in args] }
+
+priv fn parsed(args: [str]) -> rn.cli.options.Options needs { std.sys.Fs, std.sys.Process } fails { CliExit } { parse_with(bytes_of(args), test_env())? }
+
+test "formatters and outputs" {
+    provide { std.sys.Host } {
+        let options = parsed(["-fj", "-o", "out.json", "--format", "p", "a.rb"])?
+        assert options.formatters == .Some([rn.cli.options.FormatterSpec { key: "j", output: .Some("out.json") }, rn.cli.options.FormatterSpec { key: "p" }])
+        assert options.format == .Some("p")
+        assert options.paths == ["a.rb"]
+        let output_only = parsed(["-o", "x.txt"])?
+        assert output_only.output_path == .Some("x.txt")
+        assert output_only.formatters.is_none()
+        // Upstream quirk: `=` is part of a short option's attached value.
+        assert parsed(["-f=j"])?.format == .Some("=j")
+    }
+}
+
+test "cop selection" {
+    provide { std.sys.Host } {
+        assert parsed(["--only", "A,B", "-l"])?.only == .Some(["Lint/Syntax", "A", "B", "Lint"])
+        let layout = parsed(["-x"])?
+        assert layout.only == .Some(["Layout"])
+        assert layout.autocorrect && layout.fix_layout && !layout.safe_autocorrect
+        assert parsed(["--except=Style,,Layout,"])?.except == .Some(["Style", "", "Layout"])
+        assert parsed(["--show-cops"])?.show_cops == .Some([])
+        assert parsed(["--show-cops", "A,B"])?.show_cops == .Some(["A", "B"])
+    }
+}
+
+test "autocorrect modes" {
+    provide { std.sys.Host } {
+        let diff = parsed(["--diff"])?
+        assert diff.diff && diff.autocorrect && diff.safe_autocorrect && !diff.autocorrect_all
+        let all = parsed(["-A", "--diff"])?
+        assert all.autocorrect && all.autocorrect_all && !all.safe_autocorrect
+        let deprecated = parsed(["--auto-correct"])?
+        assert deprecated.autocorrect && deprecated.safe_autocorrect
+        assert deprecated.warnings == "--auto-correct is deprecated; use --autocorrect instead.\n"
+        assert deprecated.keys.contains("autocorrect") && !deprecated.keys.contains("auto_correct")
+    }
+}
+
+test "values and paths" {
+    provide { std.sys.Host } {
+        let stdin = parsed(["--fail-level", "W", "--stdin", "foo.rb"])?
+        assert stdin.fail_level == .Some(.Severity(.Warning))
+        assert stdin.stdin == .Some("foo.rb")
+        assert stdin.paths == ["foo.rb"]
+        assert parsed(["--fail-level=a"])?.fail_level == .Some(.Autocorrect)
+        let terminated = parsed(["a", "--", "-b", "--lint"])?
+        assert terminated.paths == ["a", "-b", "--lint"]
+        assert !terminated.lint
+        let negated = parsed(["--no-color", "-P", "--no-display-cop-names", "--preview"])?
+        assert negated.color == .Some(false)
+        assert negated.parallel == .Some(true)
+        assert negated.display_cop_names == .Some(false)
+        assert negated.preview == .Some(true)
+        let todo = parsed(["--auto-gen-config", "--no-exclude-limit", "--exclude-limit", "7"])?
+        assert todo.no_exclude_limit && todo.auto_gen_config
+        assert todo.exclude_limit == .Some("7")
+        assert parsed(["--max-offenses-per-cop", "12"])?.max_offenses_per_cop == .Some(12)
+        assert parsed(["--changed"])?.changed == .Some("HEAD")
+        let loads = parsed(["--plugin", "a", "-r", "b", "--plugin=c"])?
+        assert loads.plugins == ["a", "c"]
+        assert loads.requires_ == ["b"]
+        assert parsed(["--profile"])?.cache == .Some(false)
+    }
+}
+
+test "parallel by default" {
+    provide { std.sys.Host } {
+        let json = parsed(["--format", "json", "-a", "--only", "Foo"])?
+        assert json.parallel_by_default(.None)
+        assert json.parallel == .Some(true)
+        let output = parsed(["-o", "x.txt"])?
+        assert !output.parallel_by_default(.None)
+        let bare = parsed([])?
+        assert !bare.parallel_by_default(.Some(false))
+        assert bare.validate_vs_config(false, false).is_ok()
+        assert parsed(["-P"])?.validate_vs_config(false, false).map_err({ move exit => exit.status }) == .Err(2)
+    }
+}
+
+test "server prepass" {
+    provide { std.sys.Host } {
+        let started = parsed(["--start-server", "--foo"])?.server
+        assert started.command == .Some(.StartServer)
+        assert started.detach
+        let attached = parsed(["--server", "--no-detach", "a.rb"])?
+        assert attached.server.command == .Some(.Server)
+        assert !attached.server.detach
+        assert attached.paths == ["a.rb"]
+        // Abbreviations are not the server pre-pass's business.
+        assert parsed(["--serv"])?.server_flag == .Some(true)
+        let env = test_env()
+        env.rubocop_opts = .Some("--server")
+        let by_default = parse_with([], env)?
+        assert by_default.server.command == .Some(.Server)
+        assert by_default.server_flag == .Some(true)
+    }
+}
+
+/// Ruby dies of these before `CLI#run`, unless the server's pre-pass does not
+/// read the default arguments.
+test "errors in the default arguments" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("rubocop-native-cli-opts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let env = test_env()
+        env.cwd = dir.path().clone()
+        env.external = .Utf8
+        std.sys.Fs.write("${env.cwd}/.rubocop", b"--format \xff\n".to_vec())?
+        assert parse_with([], env).err() == .Some(CliExit { stderr: "invalid byte sequence in UTF-8 (ArgumentError)\n", status: 1 })
+        assert parse_with(bytes_of(["--no-server"]), env).err() == .Some(CliExit { stderr: "invalid byte sequence in UTF-8\n", status: 2 })
+        env.external = .Ascii
+        assert parse_with([], env).err() == .Some(CliExit { stderr: "invalid byte sequence in US-ASCII (ArgumentError)\n", status: 1 })
+        std.sys.Fs.write("${env.cwd}/.rubocop", b"-v '".to_vec())?
+        assert parse_with([], env).err() == .Some(CliExit { stderr: "Unmatched quote: \"-v '\" (ArgumentError)\n", status: 1 })
+        env.external = .Utf8
+        env.rubocop_opts = .Some(rn.rstring.os_text(b"\xff"))
+        assert parse_with([], env).err() == .Some(CliExit { stderr: "invalid byte sequence in UTF-8 (ArgumentError)\n", status: 1 })
+    }
+}
+
+test "regenerate todo merges recorded command" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("rubocop-native-cli-regen")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), ".rubocop_todo.yml"), "# generated by\n# `rubocop --auto-gen-config --exclude-limit 5 --no-offense-counts`\n")?
+        let env = test_env()
+        env.cwd = dir.path().clone()
+        let options = parse_with(bytes_of(["--regenerate-todo", "--exclude-limit", "9"]), env)?
+        assert options.auto_gen_config && options.regenerate_todo
+        assert options.offense_counts == .Some(false)
+        assert options.exclude_limit == .Some("9")
+        assert options.keys[..4] == ["auto_gen_config", "exclude_limit", "offense_counts", "regenerate_todo"]
+    }
+}
+
+test "non UTF-8 paths keep their bytes" {
+    provide { std.sys.Host } {
+        let raw: Vec<u8> = ['c', 'a', 'f', 0xe9, '.', 'r', 'b']
+        let text = rn.rstring.os_text(raw)
+        assert rn.rstring.path_bytes(text) == raw
+        let options = parse_with([raw.clone(), std.bytes.of_str("-c"), raw.clone()], test_env())?
+        assert options.paths == [text.clone()]
+        assert options.config == .Some(text.clone())
+        // In a UTF-8 locale OptionParser raises on it (not after `--`).
+        let utf8 = test_env()
+        utf8.external = .Utf8
+        assert parse_with([raw.clone()], utf8).err() == .Some(CliExit { stderr: "invalid byte sequence in UTF-8\n", status: 2 })
+        assert parse_with([std.bytes.of_str("--"), raw.clone()], utf8).is_ok()
+    }
+}
+
+test "help is stable" {
+    let help = rn.cli.optparse.help(false)
+    assert help.starts_with("Usage: rubocop [options] [file1, file2, ...]\n\nBasic Options:\n")
+    assert help.contains("        --display-only-fail-level-offenses\n                                     Only output offense messages at\n")
+    assert rn.cli.optparse.help(true).starts_with("\x1b[1mUsage")
+}

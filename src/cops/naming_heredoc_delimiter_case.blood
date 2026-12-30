@@ -1,0 +1,99 @@
+namespace rn.cops.naming_heredoc_delimiter_case
+
+pub const COP_NAME: str = "Naming/HeredocDelimiterCase"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingHeredocDelimiterCase), notes: "0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; EnforcedStyle lowercase on the default repos (10341 offenses); edge cases (nested, CRLF, xstr, Unicode case mapping, body-line match, binary/Latin-1/Shift_JIS/UTF-8 sources, both styles, report and -A); autocorrect -a/-A on rails, mastodon, discourse and -A on the rubocop spec suite" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = rn.cops.mixins.configurable_formatting.enforced_style(options)?
+    let uppercase = match style {
+        "uppercase" => true
+        "lowercase" => false
+        _ => return .Err("unsupported EnforcedStyle ${style}")
+    }
+    .Ok(.NamingHeredocDelimiterCase(Box.new(Configured { uppercase })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    uppercase: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        if rn.cops.util.heredoc.heredoc(nodes.node(id)) is .Some(heredoc) && cop.check(heredoc, file.source) is .Some(offense) {
+            offenses.push(move offense)
+        }
+    }
+    move offenses
+}
+
+/// `on_heredoc`.
+priv fn Configured.check(cop: Configured, heredoc: rn.cops.util.heredoc.Heredoc, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let begin = heredoc.closing.start()
+    let line = heredoc.closing.as_slice()
+    if line.ends_with(b"\r\n") {
+        line = line[..line.len() - 2]
+    } else if line.ends_with(b"\n") {
+        line = line[..line.len() - 1]
+    }
+    if cop.is_correct_ascii(line) { return .None }
+
+    let end = begin + line.len()
+    let text = buffer_bytes(source, begin, end)
+    let delimiter = rn.cops.util.strip(text)
+    let corrected = cop.correct_case(delimiter, source)
+    if delimiter == corrected { return .None }
+    // The corrected delimiter would end the heredoc at a line of its body.
+    let body = buffer_bytes(source, rn.cops.util.line_start_of(source, std.num.min(heredoc.body, begin)), begin)
+    if holds_line(body, corrected) { return .None }
+
+    let (opening_begin, opening_end) = (heredoc.opening.start(), heredoc.opening.end())
+    let opening = cop.correct_case(buffer_bytes(source, opening_begin, opening_end), source)
+    let style = if cop.uppercase { "uppercase" } else { "lowercase" }
+    .Some(rn.offense.Offense.new(COP_NAME, "Use ${style} heredoc delimiters.", begin, end).corrected_by([
+        rn.offense.Edit.replace(opening_begin, opening_end, move opening),
+        rn.offense.Edit.replace(begin, end, cop.correct_case(text, source)),
+    ]))
+}
+
+/// Whether `text` is ASCII with every letter in the enforced case.
+priv fn Configured.is_correct_ascii(cop: Configured, text: [u8]) -> bool {
+    std.slice.all(text, { b =>
+        b < 0x80 && !(if cop.uppercase { std.text.is_ascii_lower(b) } else { std.text.is_ascii_upper(b) })
+    })
+}
+
+/// `correct_delimiters`: `upcase` or `downcase`. On an ASCII-8BIT string
+/// Ruby maps only ASCII letters and keeps every other byte; on UTF-8 it
+/// applies the full Unicode mapping.
+priv fn Configured.correct_case(cop: Configured, text: [u8], source: rn.source.SourceFile) -> Vec<u8> {
+    if source.encoding().is_binary() {
+        return [if cop.uppercase { std.text.ascii_upper(b) } else { std.text.ascii_lower(b) } for b in text]
+    }
+    let decoded = std.text.from_utf8_lossy(text)
+    std.bytes.of_str(if cop.uppercase { rn.cops.util.letter_case.upcase(decoded) } else { rn.cops.util.letter_case.downcase(decoded) })
+}
+
+/// `Range#source`: the raw bytes of an ASCII-8BIT buffer, else the UTF-8 text
+/// Parser's buffer holds (transcoded, CRLF as LF).
+priv fn buffer_bytes(source: rn.source.SourceFile, begin: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(end - begin)
+    source.buffer_bytes(begin, end, mut out)
+    move out
+}
+
+/// Whether some line of `text` is `line` once stripped.
+priv fn holds_line(text: [u8], line: [u8]) -> bool {
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        if rn.cops.util.strip(text[from..end]) == line { return true }
+        from = end + 1
+    }
+    false
+}

@@ -1,0 +1,324 @@
+namespace rn.cops.style_and_or
+
+pub const COP_NAME: str = "Style/AndOr"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleAndOr), notes: "both EnforcedStyles native; 0 diffs: spec corpus, 5 repos own + default config, EnforcedStyle always on default repos, edge cases under Parser and Prism engines; autocorrect native (-a/-A on rails/mastodon/discourse, -A on spec corpus)" }
+
+const CONDITIONALS: [prism.Kind; 4] = [.IfNode, .UnlessNode, .WhileNode, .UntilNode]
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let conditionals = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "conditionals" => true
+        "always" => false
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    .Ok(.StyleAndOr(Box.new(Configured { conditionals })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `EnforcedStyle: conditionals` (else `always`).
+    conditionals: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let operations = keyword_operations(nodes)
+    let offenses: Vec<rn.offense.Offense> = []
+    if operations.is_empty() { return move offenses }
+    if !cop.conditionals {
+        for operation in operations {
+            match check(operation, is_under_and(nodes, operation.node.index()), file) {
+                .Ok(offense) => offenses.push(move offense)
+                .Err(raised) => report(raised, operation.node, file)
+            }
+        }
+        return move offenses
+    }
+
+    // `current_offense_locations`: a condition can hold another conditional.
+    let seen: Set<u32> = Set.new()
+    for conditional in visited_conditionals(nodes) {
+        // The condition is the first child of each of these.
+        let condition = conditional + 1
+        let end = nodes.end(condition)
+        for i in std.slice.partition_point(operations, { operation => operation.node.index() < condition })..operations.len() {
+            let id = operations[i].node.index()
+            if id >= end { break }
+            if !seen.insert(id) { continue }
+            match check(operations[i], id != condition && is_under_and(nodes, id), file) {
+                .Ok(offense) => offenses.push(move offense)
+                // The callback stops: this conditional looks no further.
+                .Err(raised) => {
+                    report(raised, nodes.node(conditional), file)
+                    break
+                }
+            }
+        }
+    }
+    move offenses
+}
+
+/// A logical operation written `and` or `or`.
+@derive(Copy)
+struct Operation {
+    node: prism.Node
+    is_and: bool
+    operator: prism.Location
+    left: prism.Node
+    right: prism.Node
+}
+
+/// The file's `and`s and `or`s in preorder.
+priv fn keyword_operations(nodes: rn.cops.nodes.NodeIndex) -> Vec<Operation> {
+    let operations: Vec<Operation> = []
+    for id in nodes.ids_of_any([.AndNode, .OrNode]) {
+        let node = nodes.node(id)
+        if node.as_and_node() is .Some(and) {
+            if and.operator_loc().as_slice() == b"and" {
+                operations.push(Operation { node, is_and: true, operator: and.operator_loc(), left: and.left(), right: and.right() })
+            }
+        } else if node.as_or_node() is .Some(or) && or.operator_loc().as_slice() == b"or" {
+            operations.push(Operation { node, is_and: false, operator: or.operator_loc(), left: or.left(), right: or.right() })
+        }
+    }
+    move operations
+}
+
+/// `node.parent&.and_type?`.
+priv fn is_under_and(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    nodes.parent(id) is .Some(parent) && nodes.kind(parent) == .AndNode
+}
+
+/// The conditionals in the order Parser's tree has them, which is Prism's
+/// unless an `unless` has an `else`: Parser puts that one first.
+priv fn visited_conditionals(nodes: rn.cops.nodes.NodeIndex) -> Vec<u32> {
+    let reordered = false
+    for id in nodes.ids_of(.UnlessNode) {
+        if nodes.node(id).as_unless_node() is .Some(node) && node.else_clause().is_some() { reordered = true }
+    }
+    let conditionals: Vec<u32> = []
+    if reordered {
+        push_conditionals(nodes, nodes.root(), mut conditionals)
+    } else {
+        for id in nodes.ids_of_any(CONDITIONALS) {
+            if !rn.cops.util.conditional.is_guard(nodes, id) { conditionals.push(id) }
+        }
+    }
+    move conditionals
+}
+
+
+priv fn push_conditionals(nodes: rn.cops.nodes.NodeIndex, id: u32, mut out: Vec<u32>) {
+    let node = nodes.node(id)
+    if node.kind() is .IfNode | .UnlessNode | .WhileNode | .UntilNode && !rn.cops.util.conditional.is_guard(nodes, id) { out.push(id) }
+    if node.as_unless_node() is .Some(unless) && unless.else_clause() is .Some(else_clause) {
+        push_conditionals(nodes, unless.predicate().index(), mut out)
+        push_conditionals(nodes, else_clause.as_node().index(), mut out)
+        if unless.statements() is .Some(body) { push_conditionals(nodes, body.as_node().index(), mut out) }
+        return
+    }
+    let child = id + 1
+    while child < node.end() {
+        push_conditionals(nodes, child, mut out)
+        child = nodes.end(child)
+    }
+}
+
+/// Why a callback stopped (upstream raises).
+@derive(Copy)
+enum Raised {
+    Clobbering
+    UnaryNegation
+}
+
+priv fn report(raised: Raised, node: prism.Node, file: rn.cops.FileContext) needs { rn.cops.Report } {
+    let (class, message) = match raised {
+        .Clobbering => ("Parser::ClobberingError", "Parser::Source::TreeRewriter detected clobbering")
+        .UnaryNegation => ("RuntimeError", "unrecognized unary negation operator")
+    }
+    let (line, column) = file.source.line_index().line_col(node.location().start())
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class, message })
+}
+
+/// `process_logical_operator`.
+priv fn check(operation: Operation, under_and: bool, file: rn.cops.FileContext) -> Result<rn.offense.Offense, Raised> {
+    let correction = Correction { corrector: .new(file.source.raw.len()), raised: .None, source: file.source.raw }
+    let preferred = if operation.is_and { "&&" } else { "||" }
+    correction.correct_operand(operation.left, false)
+    correction.correct_operand(operation.right, true)
+    correction.replace(operation.operator, preferred)
+    // `keep_operator_precedence`.
+    if !operation.is_and && under_and {
+        correction.wrap(operation.node.location())
+    } else if operation.is_and && operation.right.kind() == .OrNode {
+        correction.wrap(operation.right.location())
+    }
+    let (begin, end) = (operation.operator.start(), operation.operator.end())
+    let current = if operation.is_and { "and" } else { "or" }
+    let offense = rn.offense.Offense.new(COP_NAME, "Use `${preferred}` instead of `${current}`.", begin, end)
+    let .Some(raised) = correction.raised else { return .Ok(offense.corrected_with(move correction.corrector)) }
+    // Upstream only runs the corrector block on an enabled line.
+    if file.enabled_line(COP_NAME, rn.cops.util.line0(file.source, begin)) { return .Err(raised) }
+    .Ok(offense.corrected_with(rn.corrector.Corrector.new(file.source.raw.len())))
+}
+
+/// A correction in the making. Once a step has raised, the rest is discarded.
+struct Correction {
+    corrector: rn.corrector.Corrector
+    raised: Option<Raised>
+    source: [u8]
+}
+
+priv fn Correction.fail(mut c: Correction, raised: Raised) { c.raised = .Some(c.raised ?? raised) }
+
+priv fn Correction.replace(mut c: Correction, range: prism.Location, text: [u8]) {
+    if c.corrector.replace(range.start(), range.end(), text).is_err() { c.fail(.Clobbering) }
+}
+
+priv fn Correction.wrap(mut c: Correction, range: prism.Location) { c.wrap_range(range.start(), range.end()) }
+
+priv fn Correction.wrap_range(mut c: Correction, begin: u64, end: u64) {
+    if c.corrector.wrap(begin, end, "(", ")").is_err() { c.fail(.Clobbering) }
+}
+
+priv fn Correction.open_before(mut c: Correction, begin: u64, end: u64) {
+    if c.corrector.insert_before(begin, end, "(").is_err() { c.fail(.Clobbering) }
+}
+
+priv fn Correction.close_after(mut c: Correction, node: prism.Node) {
+    if c.corrector.insert_after(node.location().start(), node.location().end(), ")").is_err() { c.fail(.Clobbering) }
+}
+
+/// The body of `node.each_child_node`, for one operand.
+priv fn Correction.correct_operand(mut c: Correction, node: prism.Node, is_last: bool) {
+    if node.as_call_node() is .Some(call) { return c.correct_call(call) }
+    if node.as_super_node() is .Some(call) { return c.correct_super(call) }
+    if !wrap_in_parentheses(node) || is_parenthesized(node) || (is_last && is_childless(node)) { return }
+    c.wrap(node.location())
+}
+
+/// `wrap_in_parentheses?`.
+priv fn wrap_in_parentheses(node: prism.Node) -> bool {
+    match node.kind() {
+        .ReturnNode | .NextNode | .BreakNode | .YieldNode => true
+        .MatchPredicateNode | .MatchRequiredNode | .RangeNode | .DefinedNode => true
+        .IfNode => rn.cops.util.conditional.is_ternary(node)
+        _ => rn.cops.util.assignment.is_assignment(node.kind())
+    }
+}
+
+
+/// `parenthesized_call?`.
+priv fn is_parenthesized(node: prism.Node) -> bool {
+    if node.as_yield_node() is .Some(node) { return node.lparen_loc().is_some() }
+    node.as_defined_node() is .Some(node) && node.lparen_loc().is_some()
+}
+
+/// `node.children.empty?`: a bare `return`, `next`, `break` or `yield`.
+priv fn is_childless(node: prism.Node) -> bool {
+    match node.kind() {
+        .ReturnNode | .NextNode | .BreakNode | .YieldNode => node.end() == node.index() + 1
+        _ => false
+    }
+}
+
+/// `correct_send`.
+priv fn Correction.correct_call(mut c: Correction, call: prism.CallNode) {
+    let name = call.name().as_slice()
+    if name == b"!" { return c.correct_not(call) }
+    if call.equal_loc().is_some() { return c.correct_setter(call) }
+    if wrap_whole_call(call) {
+        if rn.shapes.literal_block(call).is_some() { return c.wrap(call.location()) }
+        if is_opened(call) { return }
+        let (begin, end) = rn.shapes.send_range(call)
+        return c.wrap_range(begin, end)
+    }
+    c.correct_block_receiver(call)
+    if call.closing_loc() is .Some(closing) && closing.as_slice() == b")" { return }
+    if call.call_operator_loc().is_none() && rn.cops.util.nil_methods.operator_method(name) { return }
+    if call.message_loc() is .Some(selector) && rn.cops.util.arguments.last_of(call.arguments(), call.block()) is .Some(last) {
+        c.parenthesize_arguments(call.location().start(), selector.end(), last)
+    }
+}
+
+priv fn Correction.correct_super(mut c: Correction, call: prism.SuperNode) {
+    if call.rparen_loc().is_some() { return }
+    if rn.cops.util.arguments.last_of(call.arguments(), call.block()) is .Some(last) {
+        c.parenthesize_arguments(call.location().start(), call.keyword_loc().end(), last)
+    }
+}
+
+
+/// Turns the character after the selector (`whitespace_before_arg`) into the
+/// opening parenthesis. It is left where it is when the call's source has a
+/// `?` followed by a non-space.
+priv fn Correction.parenthesize_arguments(mut c: Correction, call_start: u64, selector_end: u64, last: prism.Node) {
+    let text = c.source[call_start..last.location().end()]
+    let end = selector_end
+    if !has_glued_question_mark(text) {
+        end += 1
+        while end < c.source.len() && (c.source[end] & 0xC0) == 0x80 { end += 1 }
+    }
+    if c.corrector.remove(selector_end, end).is_err() { c.fail(.Clobbering) }
+    c.open_before(selector_end, end)
+    c.close_after(last)
+}
+
+/// `/\?\S/`.
+priv fn has_glued_question_mark(text: [u8]) -> bool {
+    for i in 1..text.len() {
+        if text[i - 1] == '?' && !rn.cops.util.is_space(text[i]) { return true }
+    }
+    false
+}
+
+priv fn Correction.correct_setter(mut c: Correction, call: prism.CallNode) {
+    if call.receiver() is .Some(receiver) { c.open_before(receiver.location().start(), receiver.location().end()) }
+    if rn.cops.util.arguments.last_of(call.arguments(), call.block()) is .Some(last) { c.close_after(last) }
+}
+
+priv fn Correction.correct_not(mut c: Correction, call: prism.CallNode) {
+    // `negation_method?` needs a receiver.
+    let (.Some(receiver), .Some(selector)) = (call.receiver(), call.message_loc()) else { return c.fail(.UnaryNegation) }
+    if selector.as_slice() == b"!" {
+        if receiver.as_call_node() is .Some(call) { return c.correct_call(call) }
+        if receiver.as_super_node() is .Some(call) { c.correct_super(call) }
+    } else if selector.as_slice() == b"not" {
+        if is_opened(call) { return }
+        let (begin, end) = rn.shapes.send_range(call)
+        c.wrap_range(begin, end)
+    } else {
+        c.fail(.UnaryNegation)
+    }
+}
+
+/// `parenthesized_call?`.
+priv fn is_opened(call: prism.CallNode) -> bool {
+    call.opening_loc() is .Some(opening) && opening.as_slice() == b"("
+}
+
+/// `wrap_whole_call?`.
+priv fn wrap_whole_call(call: prism.CallNode) -> bool {
+    match std.text.from_utf8_lossy(call.name().as_slice()) {
+        "==" | "===" | "!=" | "<=" | ">=" | ">" | "<" => true
+        "[]" => false
+        _ => rn.cops.util.nil_methods.operator_method(call.name().as_slice()) && call.call_operator_loc() is .Some(dot) && dot.as_slice() == b"."
+    }
+}
+
+/// `correct_block_receiver`: the closest receiver that is not a plain call,
+/// when it is a call with a block.
+priv fn Correction.correct_block_receiver(mut c: Correction, call: prism.CallNode) {
+    let receiver = call.receiver()
+    while receiver is .Some(node) {
+        let .Some(inner) = node.as_call_node() else {
+            if node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode { c.correct_super(call) }
+            return
+        }
+        if rn.shapes.literal_block(inner).is_some() { return c.correct_call(inner) }
+        receiver = inner.receiver()
+    }
+}

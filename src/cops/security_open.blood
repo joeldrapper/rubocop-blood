@@ -1,0 +1,122 @@
+namespace rn.cops.security_open
+
+pub const COP_NAME: str = "Security/Open"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.SecurityOpen), notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only; no config options, no autocorrect; fixtures for str/dstr/xstr/%-literals/heredocs (squiggly, dedent, `\\`-continuation, empty), `+` receivers, adjacent literals, escapes (\\x7C, \\174, \\u), __FILE__, block-pass, csend, ::URI/Foo::URI, numblock/itblock at Ruby 2.6/3.4, CRLF, directives, Enabled false/Exclude, ISO-8859-1/Shift_JIS/Windows-1252 literals with non-ASCII bytes and escapes, childless-dstr NoMethodError" }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.SecurityOpen(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"open"]) {
+        if check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    if call.is_safe_navigation() { return .None }
+    if call.receiver() is .Some(receiver) && !rn.shapes.is_global_const(receiver, [b"URI"]) { return .None }
+    let argument = rn.cops.util.arguments.first(call)?
+    let selector = call.message_loc()?
+    match safety(argument, file.source.raw) {
+        .Safe => .None
+        .Unsafe => {
+            let receiver = match call.receiver() {
+                .Some(uri) => "${file.source.text(uri.location().start(), uri.location().end())}."
+                .None => "Kernel#"
+            }
+            .Some(rn.offense.Offense.warning(COP_NAME, "The use of `${receiver}open` is a serious security risk.", selector.start(), selector.end()))
+        }
+        .Raises => {
+            let (line, column) = file.source.line_index().line_col(call.location().start())
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `str_type?' for nil" })
+            .None
+        }
+    }
+}
+
+
+@derive(Copy)
+enum Safety {
+    Safe
+    Unsafe
+    /// Upstream's `NoMethodError` on a childless `dstr`.
+    Raises
+}
+
+/// `safe?(node)`.
+priv fn safety(node: prism.Node, source: [u8]) -> Safety {
+    if node.kind() == .SourceFileNode { return .Safe }
+    if node.as_string_node() is .Some(string) {
+        return if is_childless(string) { .Raises } else { value_safety(string.unescaped()) }
+    }
+    if node.as_interpolated_string_node() is .Some(string) {
+        if heredoc_opening(string).is_some() { return heredoc_safety(string) }
+        return match string.parts().first() {
+            .Some(first) => safety(first, source)
+            .None => .Raises
+        }
+    }
+    if node.as_call_node() is .Some(call) && call.name().as_slice() == b"+" && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() && call.receiver() is .Some(receiver) {
+        return concatenation_safety(receiver, source)
+    }
+    .Unsafe
+}
+
+/// `safe_argument?` on a string value.
+priv fn value_safety(value: [u8]) -> Safety {
+    if !value.is_empty() && value[0] != '|' { .Safe } else { .Unsafe }
+}
+
+/// An empty `%`-literal or heredoc, which Parser has as a `dstr` without
+/// children.
+priv fn is_childless(string: prism.StringNode) -> bool {
+    let .Some(opening) = string.opening_loc() else { return false }
+    string.unescaped().is_empty() && (opening.as_slice().starts_with(b"%") || opening.as_slice().starts_with(b"<<"))
+}
+
+priv fn heredoc_opening(string: prism.InterpolatedStringNode) -> Option<[u8]> {
+    let opening = string.opening_loc()?.as_slice()
+    if opening.starts_with(b"<<") { .Some(opening) } else { .None }
+}
+
+/// Prism splits a squiggly heredoc with `\`-newline continuations into one
+/// part for each physical line. Parser's first child is the first logical line
+/// up to the first interpolation, whose emptiness and first byte are those of
+/// the leading string parts joined.
+priv fn heredoc_safety(heredoc: prism.InterpolatedStringNode) -> Safety {
+    let parts = heredoc.parts()
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at(i).as_string_node() else { return .Unsafe }
+        if !part.unescaped().is_empty() { return value_safety(part.unescaped()) }
+    }
+    .Unsafe
+}
+
+/// `receiver + _`, which is as safe as a receiver that is a `str`.
+priv fn concatenation_safety(receiver: prism.Node, source: [u8]) -> Safety {
+    if receiver.as_string_node() is .Some(string) {
+        return if rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(receiver) { value_safety(string.unescaped()) } else { .Unsafe }
+    }
+    if receiver.as_interpolated_string_node() is .Some(string) {
+        return if is_one_line_heredoc(string, source) { heredoc_safety(string) } else { .Unsafe }
+    }
+    if receiver.kind() == .SourceFileNode { .Safe } else { .Unsafe }
+}
+
+/// Whether Parser builds a heredoc that Prism splits into string parts as one
+/// `str`: no interpolation and a single logical line.
+priv fn is_one_line_heredoc(string: prism.InterpolatedStringNode, source: [u8]) -> bool {
+    let .Some(opening) = heredoc_opening(string) else { return false }
+    let parts = string.parts()
+    if parts.any({ part => part.kind() != .StringNode }) { return false }
+    let (.Some(first), .Some(last)) = (parts.first(), parts.last()) else { return false }
+    let interpolating = std.bytes.find_byte_opt(opening, '\'').is_none()
+    rn.cops.style_string_literals.line_chunks(source, first.location().start(), last.location().end(), interpolating).len() == 1
+}

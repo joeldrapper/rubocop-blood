@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # A RuboCop formatter that dumps exactly what formatters are given, for the
-# formatter differential test in src/formatter/tests.rs:
+# formatter differential test in src/formatter/mod_tests.blood:
 #
 #   rubocop -r ./ruby/dump_offenses_formatter.rb -f RuboCopNative::DumpFormatter
 #

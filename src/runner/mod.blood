@@ -1,0 +1,207 @@
+/// The `rubocop` command: `RuboCop::CLI#run` and `RuboCop::Runner`.
+///
+/// Flow (as `cli.rb`): parse options (printing their warnings first),
+/// `--init`, load the config for the working directory (so a broken config
+/// fails even `-v`), the exiting commands, `-P` vs `UseCache`, the default
+/// formatter, the pending-cops notice, then the runner
+/// ([rn.runner.execute]): target discovery, `-L` or inspection, the warning
+/// and error summaries, the exit status, and the extension suggestions.
+///
+/// The configuration of every target file is resolved, and its cops set up
+/// ([rn.runner.selection.ConfigPlan]), before the first file is inspected.
+/// Worker tasks then inspect files in parallel ([rn.runner.inspect]), only
+/// reading those, and hand their reports to the main task, which gives them
+/// to the formatters in target order ([rn.runner.emit]), so the output is
+/// upstream's `--no-parallel` output. Cops that are not native run in the Ruby
+/// bridge pool, which is started (and pre-warmed) only when some file needs it.
+///
+/// Not supported yet (they print an error and exit 2): `--show-cops`,
+/// `--show-docs-url`, `--explain`, `--lsp`, `--mcp`, the server commands,
+/// `--auto-gen-config`, `--diff`. The result cache (`-C`, `--cache-root`) is
+/// accepted and ignored: rubocop-native always runs cold.
+///
+/// Environment: `RUBOCOP_NATIVE_BRIDGE_ONLY=1` sends every cop to the
+/// bridge; `RUBOCOP_NATIVE_WORKERS=N` caps the inspecting tasks and the Ruby
+/// workers (default: the number of cores); `RUBOCOP_NATIVE_STATS=1` prints
+/// the bridge's share of wall time and worker boot time on stderr (`=cops`
+/// adds the costliest native cops).
+namespace rn.runner
+
+/// `bin/rubocop`: returns the exit status. `args` are the command line's
+/// bytes, without the program name.
+pub fn run(args: [Vec<u8>]) -> i32 needs { Machine, std.sys.Env, std.tasks.Tasks, rn.config.helper.Ruby, rn.config.libyaml.C } {
+    let start = std.sys.Clock.now()
+    let env = rn.cli.ParseEnv.from_process()
+    let options = match rn.cli.parse_with(args, env) {
+        .Ok(parsed) => parsed.clone()
+        .Err(exit) => return print_exit(exit)
+    }
+    let status = provide { Colored(env.color), rn.cops.Report.Live() } { run_options(mut options, env) }
+    if options.debug || options.display_time {
+        let seconds = ((std.sys.Clock.now() - start).to_f64() / 10000.0).round() / 100000.0
+        print("Finished in ${rn.config.value.ruby_float_to_s(seconds)} seconds\n")
+    }
+    status
+}
+
+/// Prints what loading the configuration prints, in color when it is on.
+layer Colored(color: bool): rn.config.context.Output needs { std.sys.Stdio } {
+    fn text(stream: rn.config.context.Stream, paint: rn.config.context.Color, text: str) {
+        let shown = match paint {
+            .None => text.clone()
+            .Red => paint_line(color, text, .Red)
+            .Yellow => paint_line(color, text, .Yellow)
+        }
+        match stream {
+            .Stdout => print(shown)
+            .Stderr => warn(shown)
+        }
+    }
+}
+
+/// Paints a text up to its last newline.
+priv fn paint_line(color: bool, text: str, paint: rn.formatter.color.Color) -> str {
+    if !text.ends_with("\n") { return rn.formatter.color.paint(color, text, paint) }
+    "${rn.formatter.color.paint(color, text[..text.len() - 1], paint)}\n"
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } { if !text.is_empty() { let _ = try std.sys.Stdio.write_out(text) } }
+
+priv fn warn(text: str) needs { std.sys.Stdio } { if !text.is_empty() { let _ = try std.sys.Stdio.write_err_bytes(text) } }
+
+priv fn print_exit(exit: rn.cli.CliExit) -> i32 needs { std.sys.Stdio } {
+    print(exit.stdout)
+    warn(exit.stderr)
+    exit.status
+}
+
+priv fn not_supported(what: str) -> i32 needs { std.sys.Stdio } { print_exit(rn.cli.CliExit.error("rubocop-native: ${what} is not supported yet.")) }
+
+priv fn config_failed(error: rn.config.error.ConfigError, color: bool) -> i32 needs { std.sys.Stdio } {
+    rn.runner.fatal.Fatal.config(error).print(color)
+    error.status
+}
+
+priv fn run_options(mut options: rn.cli.options.Options, env: rn.cli.ParseEnv) -> i32 needs { Running } {
+    if options.server.command is .Some(command) && command.exits() { return not_supported("the RuboCop server") }
+    // Upstream prints these while parsing.
+    warn(options.warnings)
+    let stdin: Option<Vec<u8>> = .None
+    if options.stdin.is_some() {
+        match move (try read_stdin()) {
+            .Ok(bytes) => { stdin = .Some(move bytes) }
+            .Err(error) => {
+                if load_extensions(options, env) is .Err(earlier) { return config_failed(earlier, env.color) }
+                rn.runner.fatal.Fatal.raised(error).print(env.color)
+                // `Options#parse` raised, so `CLI#run` has no options to time
+                // the run by.
+                options.debug = false
+                options.display_time = false
+                return 2
+            }
+        }
+    }
+    if options.init {
+        if load_extensions(options, env) is .Err(error) { return config_failed(error, env.color) }
+        return print_exit(rn.runner.commands.init_dotfile(env.cwd, env.color))
+    }
+
+    // `act_on_options`: configuration loading.
+    match open_store(options, env) {
+        .Ok(store) => run_with(mut options, env, move store, move stdin)
+        .Err(error) => config_failed(error, env.color)
+    }
+}
+
+/// `$$stdin.binmode.read`; a closed one is empty.
+priv fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { rn.rstring.RubyError } {
+    match move (try std.sys.Stdio.read_all_bytes(std.u64.MAX)) {
+        .Ok(bytes) => std.bytes.Bytes.into_vec(move bytes)
+        .Err(error) => if error.kind == (.Other { code: std.os.EBADF }) { [] } else { fail rn.errno.unreadable(error.kind, "<STDIN>") }
+    }
+}
+
+/// Only what parsing the options loads: `--require` and `--plugin`.
+priv fn load_extensions(options: rn.cli.options.Options, env: rn.cli.ParseEnv) -> Result<(), rn.config.error.ConfigError> needs { Running } {
+    if options.requires_.is_empty() && options.plugins.is_empty() { return .Ok(()) }
+    let bare = options.clone()
+    bare.config = .None
+    bare.force_default_config = false
+    let _ = open_store(bare, env)?
+    .Ok(())
+}
+
+priv fn open_store(options: rn.cli.options.Options, env: rn.cli.ParseEnv) -> Result<rn.config.loader.ConfigStore, rn.config.error.ConfigError> needs { Running } {
+    let settings = rn.config.context.ConfigOptions.new(env.cwd)
+    settings.config_file = options.config.clone()
+    settings.force_default_config = options.force_default_config
+    settings.debug = options.debug
+    settings.ignore_parent_exclusion = options.ignore_parent_exclusion
+    settings.ignore_unrecognized_cops = options.ignore_unrecognized_cops
+    settings.disable_pending_cops = options.disable_pending_cops
+    settings.enable_pending_cops = options.enable_pending_cops
+    settings.enable_all_cops = options.enable_all_cops
+    settings.disable_all_cops = options.disable_all_cops
+    settings.preview = options.preview
+    let loads: Vec<rn.config.loader.CliLoad> = []
+    for feature in options.requires_ { loads.push(.Require(feature.clone())) }
+    for plugin in options.plugins { loads.push(.Plugin(plugin.clone())) }
+    rn.config.loader.ConfigStore.with_cli_loads(move settings, loads)
+}
+
+priv fn run_with(mut options: rn.cli.options.Options, env: rn.cli.ParseEnv, move given: rn.config.loader.ConfigStore, move stdin: Option<Vec<u8>>) -> i32 needs { Running } {
+    let store = given
+    if options.exiting_command() == .Some(.Version) && !options.verbose_version && rn.runner.cache.is_placed(options) {
+        print(rn.cli.version.command_output(options, ""))
+        return 0
+    }
+    if rn.runner.commands.no_working_directory() is .Some(exit) { return print_exit(exit) }
+    // `ResultCache.cache_root` loads the working directory's config.
+    let pwd = match store.for_pwd() {
+        .Ok(id) => id
+        .Err(error) => return config_failed(error, env.color)
+    }
+    let cache = match move (try rn.runner.cache.root_dir(options, store.config(pwd))) {
+        .Ok(root) => root.clone()
+        .Err(error) => {
+            rn.runner.fatal.Fatal.raised(error).print(env.color)
+            return 2
+        }
+    }
+    if options.exiting_command() is .Some(command) { return run_command(command, options, mut store, pwd, env.color) }
+    let color = options.color ?? env.color
+
+    // `validate_options_vs_config`, `parallel_by_default!`.
+    let config = store.config(pwd)
+    if options.validate_vs_config(config.is_on_for_all_cops("UseCache"), color) is .Err(exit) { return print_exit(exit) }
+    let use_cache: Option<bool> = if config.all_cops("UseCache") is .Some(.Bool(on)) { .Some(on) } else { .None }
+    if options.parallel_by_default(use_cache) && options.debug { print("Use parallel by default.\n") }
+    if options.diff { return not_supported("--diff") }
+    if options.auto_gen_config { return not_supported("--auto-gen-config") }
+
+    // `report_pending_cops`.
+    warn(rn.runner.commands.pending_cops_notice(options, config, env.color))
+    rn.runner.execute.execute(options, env, move store, pwd, cache, color, move stdin)
+}
+
+priv fn run_command(command: rn.cli.options.ExitingCommand, options: rn.cli.options.Options, mut store: rn.config.loader.ConfigStore, pwd: rn.config.loader.ConfigId, color: bool) -> i32 needs { Running } {
+    match command {
+        .Version => {
+            let verbose = if options.verbose_version { rn.runner.commands.verbose_version(mut store, pwd) } else { "" }
+            print(rn.cli.version.command_output(options, verbose))
+            0
+        }
+        .ListEnabledCopsFor => match store.for_path(options.list_enabled_cops_for ?? "") {
+            .Ok(id) => {
+                print(rn.runner.commands.list_enabled_cops_for(store.config(id)))
+                0
+            }
+            .Err(error) => config_failed(error, color)
+        }
+        .ShowCops => not_supported("--show-cops")
+        .ShowDocsUrl => not_supported("--show-docs-url")
+        .Explain => not_supported("--explain")
+        .Lsp => not_supported("--lsp")
+        .Mcp => not_supported("--mcp")
+    }
+}

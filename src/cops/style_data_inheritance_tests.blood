@@ -1,0 +1,76 @@
+namespace rn.cops.style_data_inheritance
+
+/// Each offense's text and the source it corrects to.
+priv fn run_at(src: str, ruby: f64) -> Vec<(str, str)> needs { prism.C } {
+    let tree = prism.parse_latest(src)
+    assert tree.errors().is_empty()
+    let cop = Configured { numblock: ruby >= 2.7, itblock: ruby >= 3.4, safe: false }
+    let found: Vec<(str, str)> = []
+    for offense in check(cop, src, rn.cops.nodes.NodeIndex.build(tree.node())) {
+        assert offense.corrector.is_some()
+        let .Some(corrector) = offense.corrector else { continue }
+        found.push((src[offense.begin..offense.end].clone(), std.text.from_utf8_lossy(corrector.rewrite(src))))
+    }
+    move found
+}
+
+priv fn run(src: str) -> Vec<(str, str)> needs { prism.C } { run_at(src, 3.4) }
+
+priv fn fixed(src: str) -> str needs { prism.C } {
+    let found = run(src)
+    assert found.len() == 1
+    found[0].1.clone()
+}
+
+test "corrects sends" {
+    provide { prism.C } {
+        assert fixed("class Person < Data.define(:a, :b)\n  def x; end\nend\n") == "Person = Data.define(:a, :b) do\n  def x; end\nend\n"
+        assert fixed("class Person < ::Data.define\n  def x; end\nend\n") == "Person = ::Data.define do\n  def x; end\nend\n"
+        // Unparenthesized arguments are left as they are.
+        assert fixed("class P < Data.define :a, &b\n  x\nend\n") == "P = Data.define :a, &b do\n  x\nend\n"
+        // The class's indentation goes with `class`.
+        assert fixed("module M\n  class P < Data.define(:a)\n    x\n  end\nend\n") == "module M\nP = Data.define(:a) do\n    x\n  end\nend\n"
+    }
+}
+
+test "corrects empty bodies" {
+    provide { prism.C } {
+        assert fixed("class P < Data.define(:a); end\n") == "P = Data.define(:a)\n"
+        assert fixed("class P < Data.define(:a)\nend\n") == "P = Data.define(:a)\n"
+        assert fixed("class P < Data.define(:a)\nend") == "P = Data.define(:a)\n"
+    }
+}
+
+test "corrects blocks" {
+    provide { prism.C } {
+        assert fixed("class P < Data.define(:a) { def age = 42 }\nend\n") == "P = Data.define(:a) do def age = 42\nend\n"
+        assert fixed("class P < Data.define(:a) { }\nend\n") == "P = Data.define(:a) do\nend\n"
+        assert fixed("class P < Data.define(:a) do end\nend\n") == "P = Data.define(:a) do\nend\n"
+    }
+}
+
+test "block kinds follow target ruby" {
+    provide { prism.C } {
+        assert run_at("class P < Data.define(:a) { _1 }\nend\n", 3.4).is_empty()
+        assert run_at("class P < Data.define(:a) { it }\nend\n", 3.4).is_empty()
+        assert run_at("class P < Data.define(:a) { it }\nend\n", 3.3).len() == 1
+    }
+}
+
+test "ignores constant definitions and other parents" {
+    let sources = [
+        "class P < Data.define(:a)\n  X = 1\nend\n",
+        "class P < Data.define(:a)\n  if x\n    A::X ||= 1\n  end\nend\n",
+        "class P < Data.define(:a)\n  module M; end\nend\n",
+        "class P < Data.define(:a)\n  class Q; end\nend\n",
+        "class P < Data&.define(:a)\nend\n",
+        "class P < Foo::Data.define(:a)\nend\n",
+        "class P < (Data.define(:a))\nend\n",
+        "class P < Data.new(:a)\nend\n",
+        "class P < Data\nend\n",
+        "P = Data.define(:a)\n",
+    ]
+    provide { prism.C } {
+        for src in sources { assert run(src).is_empty() }
+    }
+}

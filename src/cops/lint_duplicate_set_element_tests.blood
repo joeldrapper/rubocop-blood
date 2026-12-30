@@ -1,0 +1,75 @@
+namespace rn.cops.lint_duplicate_set_element
+
+/// The offenses' messages and ranges for `source` under `.rubocop.yml`
+/// `options` (which must configure natively, or the runner would bridge the cop).
+priv fn offenses(options: str, source: str) -> Vec<(str, u64, u64)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let found = rn.testing.run_cop("AllCops:\n  NewCops: disable\n${options}", COP_NAME, std.bytes.of_str(source))
+    [(offense.message.clone(), offense.begin, offense.end) for offense in found.offenses]
+}
+
+/// The offenses' ends under parser_whitequark.
+priv fn ends(source: str) -> Vec<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    [end for (_, _, end) in offenses("  ParserEngine: parser_whitequark\n", source)]
+}
+
+test "configures natively" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let source = "Set[1, 1]\n::SortedSet.new([:a, :a])\n[x, x].to_set\n"
+        let expected: Vec<(str, u64, u64)> = [("Remove the duplicate element in Set.", 7, 8), ("Remove the duplicate element in SortedSet.", 31, 33)]
+        assert offenses("", source) == expected
+        assert offenses("  TargetRubyVersion: 3.4\n  ParserEngine: parser_prism\n", source) == expected
+    }
+}
+
+test "numbered parameter is a send below ruby 27" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let source = "foo { Set[_1, _1] }\n"
+        assert offenses("", source) == [("Remove the duplicate element in Set.", 14, 16)]
+        assert offenses("  TargetRubyVersion: 2.6\n", source) == []
+    }
+}
+
+test "it is a variable only under parser prism for ruby 34" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let source = "foo { Set[it, it] }\n"
+        assert offenses("  TargetRubyVersion: 3.4\n", source) == [("Remove the duplicate element in Set.", 14, 16)]
+        assert offenses("  TargetRubyVersion: 3.3\n", source) == []
+        assert offenses("  TargetRubyVersion: 3.4\n  ParserEngine: parser_whitequark\n", source) == []
+    }
+}
+
+test "non ascii constant is an identifier under parser whitequark" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let source = "Set[É, É]\nSet[A::É, A::É]\nÉ = 1\nSet[É, É]\n"
+        let message = "Remove the duplicate element in Set."
+        assert offenses("", source) == [(message.clone(), 45, 47)]
+        assert offenses("  TargetRubyVersion: 3.3\n  ParserEngine: parser_prism\n", source) == [(message.clone(), 8, 10), (message.clone(), 23, 28), (message, 45, 47)]
+    }
+}
+
+test "non ascii assignment order and scope headers under parser whitequark" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // An assignment inside the literal makes the later reads `lvar`s.
+        assert ends("Set[É = 1, É, É]\n") == [18]
+        assert ends("[É ||= 1, É, É].to_set\n") == [17]
+        assert ends("Set.new([(É, x = 1, 2), É, É])\n") == [31]
+        assert ends("Set[É, É = 1, É, É]\n") == [22]
+        // Headers belong to the enclosing scope, bodies do not.
+        assert ends("É = 1\nclass << Set[É, É]\nend\n") == [26]
+        assert ends("É = 1\nclass A < Set[É, É]\nend\n") == [27]
+        assert ends("É = 1\ndef (Set[É, É]).f; end\n") == [22]
+        assert ends("É = 1\nclass A\n  Set[É, É]\nend\n") == []
+    }
+}
+
+/// Assignments inside set literals, scope headers and nested scopes.
+priv const NON_ASCII: str = "É = 1\nclass << Set[É, É]\nend\nclass Foo < Set[É, É]\nend\ndef (Set[É, É]).foo; end\nSet[Ñ = 1, Ñ, Ñ]\n[Ö = 1, Ö, Ö].to_set\nSet.new([Ü = 1, Ü, Ü])\nSet[Ä ||= 1, Ä, Ä]\nSet[(Ø, x = 1, 2), Ø, Ø]\nSet[[Ŧ = 1], Ŧ, Ŧ]\nSet[Ŀ, Ŀ = 1, Ŀ, Ŀ]\nÃ = 1\nfoo { Set[Ã, Ã] }\nfoo { Ç = 1 }\nSet[Ç, Ç]\nclass B < (Ð = 1; Object)\n  Set[Ð, Ð]\nend\nSet[Ð, Ð]\nSet[[Ê = 1].to_set, Ê, Ê]\nSet[Ë, Ë] if (Ë = 1)\nx = Set[Ì, Ì]; Ì = 2\nSet[Ì, Ì]\n-> (a = (Í = 1)) { Set[Í, Í] }\nSet[Í, Í]\nfoo(Set[Î, Î], Î = 1, Set[Î, Î])\nSet[<<~A, Ï = 1, Ï, Ï]\n  #{Ï = 2}\nA\n"
+
+test "non ascii constants match upstream under parser whitequark" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // Upstream 1.92.3's offenses (Ruby 2.7).
+        let starts: [u64; 17] = [24, 52, 73, 103, 120, 152, 175, 203, 225, 249, 274, 360, 389, 449, 481, 532, 559]
+        let ranges = [(begin, end) for (_, begin, end) in offenses("  ParserEngine: parser_whitequark\n", NON_ASCII)]
+        assert ranges == [(start, start + 2) for start in starts]
+    }
+}

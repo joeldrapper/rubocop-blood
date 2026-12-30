@@ -1,0 +1,68 @@
+namespace rn.cops.lint_unreachable_pattern_branch
+
+pub const COP_NAME: str = "Lint/UnreachablePatternBranch"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnreachablePatternBranch), notes: "zero diffs: spec corpus, 5 repos default/src (0 offenses there), edge cases (parenthesized/alias/alternation catch-alls, guards, `then` without body, empty/nested else) at TargetRubyVersion 2.6/2.7/3.4; no options, no autocorrect" }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUnreachablePatternBranch(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.CaseMatchNode) {
+        if nodes.node(id).as_case_match_node() is .Some(node) { check(node, mut offenses) }
+    }
+    move offenses
+}
+
+/// `on_case_match`: everything after the first unguarded catch-all.
+priv fn check(node: prism.CaseMatchNode, mut offenses: Vec<rn.offense.Offense>) {
+    let conditions = node.conditions()
+    let caught = false
+    for i in 0..conditions.len() {
+        let .Some(branch) = conditions.at(i).as_in_node() else { continue }
+        if caught {
+            offenses.push(rn.offense.Offense.warning(COP_NAME, "Unreachable `in` pattern branch detected.", branch.in_keyword_loc().start(), branch_end(branch)))
+        } else {
+            let (pattern, guard) = pattern_and_guard(branch.pattern())
+            caught = guard.is_none() && catches_all(pattern)
+        }
+    }
+    if caught && node.else_clause() is .Some(clause) {
+        let keyword = clause.else_keyword_loc()
+        offenses.push(rn.offense.Offense.warning(COP_NAME, "Unreachable `else` branch detected.", keyword.start(), keyword.end()))
+    }
+}
+
+
+/// The end of Parser's `in_pattern`: that of its last child.
+priv fn branch_end(branch: prism.InNode) -> u64 {
+    if branch.statements() is .Some(body) { return body.location().end() }
+    let (pattern, guard) = pattern_and_guard(branch.pattern())
+    (guard ?? pattern).location().end()
+}
+
+/// The pattern of a branch and its guard's condition. Prism wraps a guarded
+/// pattern in the `if` or `unless`.
+priv fn pattern_and_guard(node: prism.Node) -> (prism.Node, Option<prism.Node>) {
+    if node.as_if_node() is .Some(guard) && guard.statements() is .Some(guarded) && guarded.body().first() is .Some(pattern) {
+        return (pattern, .Some(guard.predicate()))
+    }
+    if node.as_unless_node() is .Some(guard) && guard.statements() is .Some(guarded) && guarded.body().first() is .Some(pattern) {
+        return (pattern, .Some(guard.predicate()))
+    }
+    (node, .None)
+}
+
+/// `catch_all_pattern?`.
+priv fn catches_all(pattern: prism.Node) -> bool {
+    if pattern.as_capture_pattern_node() is .Some(capture) { return catches_all(capture.value()) }
+    if pattern.as_parentheses_node() is .Some(group) { return group.body() is .Some(inner) && catches_all(inner) }
+    if pattern.as_alternation_pattern_node() is .Some(either) { return catches_all(either.left()) || catches_all(either.right()) }
+    pattern.kind() == .LocalVariableTargetNode
+}

@@ -1,0 +1,295 @@
+namespace rn.cops.style_numeric_predicate
+
+pub const COP_NAME: str = "Style/NumericPredicate"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNumericPredicate), notes: "0 diffs on the spec corpus, 10 real-world trees (own and default config), both EnforcedStyles, AllowedMethods/AllowedPatterns, Style/BitwisePredicate on/off, TargetRubyVersion 2.2/2.4, adversarial inputs (yoda, `- 0`, gvars, blocks, csend, super/lambda ancestors, op-assign, directives, CRLF); autocorrect -a/-A 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+@derive(Copy, Eq)
+enum Style {
+    Predicate
+    Comparison
+}
+
+pub struct Configured {
+    style: Style
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    /// `target_ruby_version >= 2.3` (`replacement_supported?`).
+    ruby23: bool
+    /// `config.for_cop('Style/BitwisePredicate').fetch('Enabled')` and
+    /// `BitwisePredicate.support_target_ruby_version?` (2.5+).
+    bitwise: bool
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "predicate" => Style.Predicate
+        "comparison" => Style.Comparison
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    let allowed = rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?
+    let ruby = config.target_ruby_version()
+    let bitwise_predicate = config.for_cop_owned("Style/BitwisePredicate")
+    // `fetch` raises.
+    let .Some(enabled) = bitwise_predicate.get("Enabled") else { return .Err("Style/BitwisePredicate has no Enabled") }
+    .Ok(.StyleNumericPredicate(Box.new(Configured {
+        style,
+        allowed: move allowed,
+        ruby23: ruby >= 2.3,
+        bitwise: enabled.truthy() && ruby >= 2.5,
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    check_nodes(file.source, file.nodes(), cop, .Some(file))
+}
+
+priv fn candidate_name(name: [u8]) -> bool {
+    match name.len() {
+        1 => name == b">" || name == b"<"
+        2 => name == b"=="
+        _ => name == b"zero?" || name == b"positive?" || name == b"negative?"
+    }
+}
+
+/// `enabled` answers `enabled_lines?` (`None` in unit tests: every line).
+priv fn check_nodes(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cop: Configured, enabled: Option<rn.cops.FileContext>) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    // `ignored_nodes`.
+    let ignored: Set<(u64, u64)> = Set.new()
+    // `current_offense_locations`.
+    let locations: Set<(u64, u64)> = Set.new()
+    for (id, call) in nodes.calls() {
+        // `on_send`: not a `csend`.
+        if !candidate_name(call.name().as_slice()) || call.is_safe_navigation() { continue }
+        let .Some((numeric, operator)) = cop.matched(call) else { continue }
+        // `match_with_lvasgn`'s `=~` is no `send`, and none is a candidate.
+        if cop.bitwise && bitwise_predicate_candidate(call, cop.whitequark) { continue }
+        // Parser's numeric literal has nothing below it.
+        if cop.whitequark && (rn.cops.util.parser_eq.signed_numeric(call).is_some() || below_signed_numeric(nodes, id)) { continue }
+        if cop.allows(call.name().as_slice()) || cop.in_allowed_method(nodes, id) { continue }
+        let (begin, end) = rn.shapes.send_range(call)
+        if !locations.insert((begin, end)) { continue }
+        let replacement = cop.replacement(source, nodes, id, call, numeric, operator)
+        let message = "Use `${replacement}` instead of `${source.exact_text(begin, end)}`."
+        let state = source.formatted_state(message)
+        let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end).with_message_state(state)
+        if rn.cops.enabled_in(enabled, COP_NAME, begin, end) && !inside_ignored(nodes, id, ignored) {
+            let _ = ignored.insert(range(call.as_node()))
+            offenses.push(offense.corrected_by([rn.offense.Edit.replace(begin, end, source.text_bytes(replacement))]))
+        } else {
+            offenses.push(move offense)
+        }
+    }
+    move offenses
+}
+
+priv fn range(node: prism.Node) -> (u64, u64) {
+    let loc = node.location()
+    (loc.start(), loc.end())
+}
+
+priv fn below_signed_numeric(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    for ancestor in nodes.ancestors(id) {
+        if nodes.node(ancestor).as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return true }
+    }
+    false
+}
+
+/// Whether a Parser `send` above the node was corrected.
+priv fn inside_ignored(nodes: rn.cops.nodes.NodeIndex, id: u32, ignored: Set<(u64, u64)>) -> bool {
+    if ignored.len() == 0 { return false }
+    let child = nodes.node(id)
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        // Reached through its block, a call is that `block`, not the `send`.
+        if node.as_call_node() is .Some(call) && !call.is_safe_navigation() && child.kind() != .BlockNode && ignored.contains(range(node)) { return true }
+        child = node
+    }
+    false
+}
+
+/// The name of the Parser `send` or `any_block` that `node` is, if
+/// `each_ancestor(:send, :any_block)` sees it (a `csend` without a block is
+/// not seen).
+priv fn method_name(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<[u8]> from { nodes } {
+    let node = nodes.node(id)
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            if call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() { return .None }
+            if nodes.parent_node(id) is .Some(parent) && parent.kind() == .MatchWriteNode { return .None }
+            .Some(call.name().as_slice())
+        }
+        .SuperNode => {
+            let block = node.as_super_node()?.block()?
+            if block.kind() != .BlockNode { return .None }
+            .Some(b"super")
+        }
+        .ForwardingSuperNode => {
+            let _ = node.as_forwarding_super_node()?.block()?
+            .Some(b"super")
+        }
+        .LambdaNode => .Some(b"lambda")
+        _ => .None
+    }
+}
+
+priv fn Configured.allows(cop: Configured, name: [u8]) -> bool needs { rx.Cache } {
+    // Method names are UTF-8 in Ruby source here; a non-UTF-8 name
+    // matches nothing a YAML string could hold.
+    let .Ok(text) = (try name.to_str()) else { return false }
+    cop.allowed.allowed(text)
+}
+
+priv fn Configured.in_allowed_method(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool needs { rx.Cache } {
+    let child = nodes.node(id)
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        if method_name(nodes, ancestor) is .Some(name) && cop.allows(name) { return true }
+        // The `send` an `op_asgn` reads or a target writes, which has no node of
+        // its own; what an operator assigns is not below it.
+        if rn.cops.util.attribute_target.attribute_target(node) is .Some(target) && !target.safe_navigation {
+            let is_value = target.value is .Some(value) && value.index() == child.index()
+            if !is_value && cop.allows(target.name) { return true }
+        }
+        child = node
+    }
+    false
+}
+
+
+/// A Parser `send` (not `csend`, `block`, or a signed literal). Under
+/// parser_whitequark (`wq`) a sign folded below postfix calls stands for
+/// its operand.
+priv fn parser_send(node: prism.Node, wq: bool) -> Option<prism.CallNode> {
+    if wq && rn.cops.util.parser_eq.signed_numeric_operand(node.as_call_node()?) is .Some((operand, _)) { return rn.shapes.plain_send(operand) }
+    rn.shapes.plain_send(node)
+}
+
+
+
+
+/// `(send _ :& _)`.
+priv fn bitwise_and(node: prism.Node, wq: bool) -> bool {
+    let .Some(call) = parser_send(node, wq) else { return false }
+    call.name().as_slice() == b"&" && rn.cops.util.arguments.count(call) == 1
+}
+
+/// `{(begin (send _ :& _)) (send _ :& _)}`.
+priv fn bitwise_receiver(node: prism.Node, wq: bool) -> bool {
+    if bitwise_and(node, wq) { return true }
+    let .Some(parentheses) = node.as_parentheses_node() else { return false }
+    let .Some(body) = parentheses.body() else { return false }
+    match body.as_statements_node() {
+        .Some(statements) => statements.body().len() == 1 && bitwise_and(statements.body().at(0), wq)
+        .None => bitwise_and(body, wq)
+    }
+}
+
+/// `bitwise_predicate_candidate?`.
+priv fn bitwise_predicate_candidate(call: prism.CallNode, wq: bool) -> bool {
+    let .Some(receiver) = call.receiver() else { return false }
+    if !bitwise_receiver(receiver, wq) { return false }
+    match call.name().as_slice() {
+        name if name == b"positive?" || name == b"zero?" => rn.cops.util.arguments.count(call) == 0
+        name if name == b">" || name == b"==" => rn.cops.util.arguments.only(call) is .Some(argument) && rn.cops.util.integer.literal(argument, wq) == Option.Some(0)
+        _ => false
+    }
+}
+
+/// `require_parentheses?`: `send_type? && operator_method? && !parenthesized?`.
+priv fn require_parentheses(node: prism.Node, wq: bool) -> bool {
+    let .Some(call) = parser_send(node, wq) else { return false }
+    if !rn.cops.util.nil_methods.operator_method(call.name().as_slice()) { return false }
+    let parenthesized = call.closing_loc() is .Some(closing) && closing.as_slice() == b")"
+    !parenthesized
+}
+
+/// `check`: the numeric node and the operator (after `invert`).
+priv fn Configured.matched(cop: Configured, call: prism.CallNode) -> Option<(prism.Node, str)> {
+    let receiver = call.receiver()?
+    let name = call.name().as_slice()
+    match cop.style {
+        .Predicate => {
+            let (operator, inverted) = match name {
+                op if op == b"==" => ("==", "==")
+                op if op == b">" => (">", "<")
+                op if op == b"<" => ("<", ">")
+                _ => return .None
+            }
+            let argument = rn.cops.util.arguments.only(call)?
+            let wq = cop.whitequark
+            let (numeric, op) = if receiver.kind() != .GlobalVariableReadNode && rn.cops.util.integer.literal(argument, wq) == Option.Some(0) {
+                (receiver, operator)
+            } else if rn.cops.util.integer.literal(receiver, wq) == Option.Some(0) && argument.kind() != .GlobalVariableReadNode {
+                (argument, inverted)
+            } else {
+                return .None
+            }
+            // `replacement_supported?`.
+            if op != "==" && !cop.ruby23 { return .None }
+            .Some((numeric, op))
+        }
+        .Comparison => {
+            let comparison = match name {
+                op if op == b"zero?" => "=="
+                op if op == b"positive?" => ">"
+                op if op == b"negative?" => "<"
+                _ => return .None
+            }
+            if rn.cops.util.arguments.count(call) != 0 { return .None }
+            // `replacement_supported?`.
+            if comparison != "==" && !cop.ruby23 { return .None }
+            .Some((receiver, comparison))
+        }
+    }
+}
+
+/// `comparison_requires_parentheses?`: the call is the receiver of a
+/// `send`/`csend`, or an argument of one that is an operator method.
+priv fn operand_of_send(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    let node = nodes.node(parent)
+    if node.kind() == .ArgumentsNode {
+        // An index's arguments are no operator's.
+        let .Some(owner) = nodes.parent_node(parent) else { return false }
+        let .Some(call) = owner.as_call_node() else { return false }
+        let name = call.name().as_slice()
+        return rn.cops.util.nil_methods.operator_method(name) && name != b"[]" && name != b"[]="
+            && !(nodes.parent(parent) is .Some(o) && nodes.parent_node(o) is .Some(m) && m.kind() == .MatchWriteNode)
+    }
+    let receiver: Option<prism.Node> = if node.as_call_node() is .Some(call) {
+        if nodes.parent_node(parent) is .Some(m) && m.kind() == .MatchWriteNode { .None } else { call.receiver() }
+    } else {
+        match rn.cops.util.attribute_target.attribute_target(node) {
+            .Some(target) => target.receiver
+            .None => .None
+        }
+    }
+    receiver is .Some(receiver) && receiver.index() == nodes.node(id).index()
+}
+
+priv fn Configured.replacement(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode, numeric: prism.Node, operator: str) -> str {
+    let (begin, end) = range(numeric)
+    let text = source.exact_text(begin, end)
+    match cop.style {
+        .Predicate => {
+            let predicate = match operator {
+                "==" => "zero?"
+                ">" => "positive?"
+                _ => "negative?"
+            }
+            if require_parentheses(numeric, cop.whitequark) { "(${text}).${predicate}" } else { "${text}.${predicate}" }
+        }
+        .Comparison => {
+            // A call with a literal block has the `block` as its parent.
+            let parens = rn.shapes.literal_block(call).is_none() && operand_of_send(nodes, id)
+            if parens { "(${text} ${operator} 0)" } else { "${text} ${operator} 0" }
+        }
+    }
+}

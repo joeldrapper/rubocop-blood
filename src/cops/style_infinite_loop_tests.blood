@@ -1,0 +1,66 @@
+namespace rn.cops.style_infinite_loop
+
+/// The offenses under the Parser gem, which lexes `- 1` as one literal.
+priv fn run(src: str) -> Vec<rn.offense.Offense> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } { run_at("2.7", src) }
+
+/// Under Prism, which does not.
+priv fn run_prism(src: str) -> Vec<rn.offense.Offense> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } { run_at("3.4", src) }
+
+priv fn run_at(ruby: str, src: str) -> Vec<rn.offense.Offense> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let run = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: $ruby\n", COP_NAME, src)
+    assert(run.errors.is_empty())
+    run.offenses.clone()
+}
+
+priv fn corrected(src: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let corrector = rn.corrector.Corrector.new(src.len())
+    for offense in run(src) {
+        for edit in offense.edits { assert(corrector.replace(edit.begin, edit.end, edit.replacement).is_ok()) }
+    }
+    std.text.from_utf8_lossy(corrector.rewrite(src))
+}
+
+test "literals" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert(run("while true; x; end\n").len()) == 1
+        assert(run("while 1; x; end\n").len()) == 1
+        assert(run("while __FILE__; x; end\n").len()) == 1
+        assert(run("until nil; x; end\n").len()) == 1
+        assert(run("while (true); x; end\n").len()) == 0
+        assert(run("while 1..2; x; end\n").len()) == 0
+        assert(run("while /a/; x; end\n").len()) == 0
+        assert(run("until true; x; end\n").len()) == 0
+        assert(run("while - 1; x; end\n").len()) == 1
+        assert(run_prism("while - 1; x; end\n").len()) == 0
+        assert(run_prism("while -1; x; end\n").len()) == 1
+    }
+}
+
+test "spaced signed literals under whitequark" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert(run("while + 1.5; x; end\n").len()) == 1
+        assert(run("while - -1; x; end\n").len()) == 0
+        assert(run("while - 1.abs; x; end\n").len()) == 0
+    }
+}
+
+test "variables" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert(run("while true\n  a = 1\nend\np a\n").len()) == 0
+        assert(run("a = 0\nwhile true\n  a = 1\nend\np a\n").len()) == 1
+        assert(run("while true\n  a = 1\nend\n").len()) == 1
+        assert(run("[1].each do\n  while true\n    a = 1\n  end\nend\na = 2\np a\n").len()) == 1
+        assert(run("def m(a)\n  while true\n    a = 1\n  end\n  super\nend\n").len()) == 0
+        assert(run("while true\n  a = 1\nend\nbinding\n").len()) == 0
+        assert(run("while true\n  a = 1\nend\nbinding(1)\n").len()) == 1
+    }
+}
+
+test "corrections" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert(corrected("while true do\n  x\nend\n")) == "loop do\n  x\nend\n"
+        assert(corrected("x while true\n")) == "loop { x }\n"
+        assert(corrected("begin\n  x\nend until false\n")) == "loop do\n  x\nend\n"
+        assert(corrected("  foo(\n    1\n  ) while true\n")) == "  loop do\n      foo(\n        1\n      )\n  end\n"
+    }
+}

@@ -1,0 +1,389 @@
+namespace rn.cops.style_guard_clause
+
+pub const COP_NAME: str = "Style/GuardClause"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleGuardClause), notes: "Verified 2026-12-05: 0 diffs on spec corpus (7 configs), default/* + src/* (3411 offenses), repo + spec-suite difftests, -a/-A on repos and mini corpus, scratch stress (MinBodyLength 1/2/3/5/nil, 0/-1/'2' raise via bridge, AllowConsecutiveConditionals, Layout/LineLength Max 20/40/80/nil/disabled, Ruby 2.7/3.4, Prism, CRLF, Shift_JIS, heredocs, comments); corrector `ClobberingError`s reproduced as cop errors" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config['MinBodyLength'] || 1`. Upstream raises for anything but a
+    // positive integer, when it first needs it.
+    let min_body_length: i64 = 1
+    if options.get("MinBodyLength") is .Some(value) && value.truthy() {
+        min_body_length = options.int("MinBodyLength") ?? 0
+        if min_body_length <= 0 { return .Err("MinBodyLength ${value.inspect()}") }
+    }
+    .Ok(.StyleGuardClause(Box.new(Configured {
+        min_body_length,
+        allows_consecutive: options.is_on("AllowConsecutiveConditionals"),
+        max_line_length: rn.cops.util.options.max_line_length(config)?,
+        corrects_safely: options.corrects_safely(),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    min_body_length: i64
+    /// `AllowConsecutiveConditionals`
+    allows_consecutive: bool
+    /// `None` when `Layout/LineLength` is disabled.
+    max_line_length: Option<i64>
+    corrects_safely: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.DefNode, .CallNode, .IfNode, .UnlessNode]) {
+        let node = nodes.node(id)
+        let result: Result<(), rn.corrector.CorrectorError> = .Ok(())
+        if node.as_def_node() is .Some(def) {
+            result = cop.check_body(file, def.body(), def.end_keyword_loc().is_some(), mut offenses)
+        } else if node.as_call_node() is .Some(call) {
+            if !defines_method(call) { continue }
+            if rn.shapes.literal_block(call) is .Some(block) { result = cop.check_body(file, block.body(), true, mut offenses) }
+        } else {
+            result = cop.check_branches(file, node, mut offenses)
+        }
+        if result.is_err() { raise(file, node.location().start()) }
+    }
+    move offenses
+}
+
+priv fn defines_method(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    name == b"define_method" || name == b"define_singleton_method"
+}
+
+/// Reports what upstream raises in the callback for the node at `begin`.
+priv fn raise(file: rn.cops.FileContext, begin: u64) needs { rn.cops.Report } {
+    let (line, column) = (rn.cops.util.line0(file.source, begin) + 1, rn.cops.util.column(file.source, begin))
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
+}
+
+/// An `if` or `unless` that the cop could rewrite: one with an `end` and no
+/// `elsif`, so no modifier, no ternary and no `elsif` itself.
+@derive(Copy)
+struct Conditional {
+    node: prism.Node
+    keyword: prism.Location
+    condition: prism.Node
+    /// The keyword `then`.
+    then: Option<prism.Location>
+    body: Option<prism.StatementsNode>
+    alternative: Option<prism.ElseNode>
+    end: prism.Location
+}
+
+priv fn Conditional.of(node: prism.Node) -> Option<Conditional> {
+    if node.as_if_node() is .Some(n) {
+        let keyword = n.if_keyword_loc()?
+        if keyword.as_slice() == b"elsif" { return .None }
+        let alternative: Option<prism.ElseNode> = .None
+        if n.subsequent() is .Some(next) { alternative = .Some(next.as_else_node()?) }
+        return .Some(Conditional { node, keyword, condition: n.predicate(), then: only_then(n.then_keyword_loc()), body: n.statements(), alternative, end: n.end_keyword_loc()? })
+    }
+    let n = node.as_unless_node()?
+    .Some(Conditional { node, keyword: n.unless_keyword_loc(), condition: n.predicate(), then: only_then(n.then_keyword_loc()), body: n.statements(), alternative: n.else_clause(), end: n.end_keyword_loc()? })
+}
+
+/// Prism has a `;` there too.
+priv fn only_then(move location: Option<prism.Location>) -> Option<prism.Location> { if location is .Some(then) && then.as_slice() == b"then" { location } else { .None } }
+
+priv fn is_conditional(node: prism.Node) -> bool { node.kind() is .IfNode | .UnlessNode }
+
+priv fn Conditional.inverse_keyword(conditional: Conditional) -> str { if conditional.keyword.as_slice() == b"if" { "unless" } else { "if" } }
+
+priv fn Conditional.branch(conditional: Conditional, side: Side) -> Option<prism.StatementsNode> {
+    let branch = match side {
+        .If => conditional.body?
+        .Else => conditional.alternative?.statements()?
+    }
+    if branch.body().is_empty() { .None } else { .Some(branch) }
+}
+
+@derive(Copy, Eq)
+enum Side { If, Else }
+
+priv fn Side.other(side: Side) -> Side { if side == .If { .Else } else { .If } }
+
+/// What both checks accept: a condition over several lines, or one that assigns
+/// a variable which the body reads.
+priv fn Conditional.is_accepted(conditional: Conditional, file: rn.cops.FileContext) -> bool {
+    let condition = conditional.condition.location()
+    rn.cops.util.line0(file.source, condition.start()) != rn.cops.util.line0(file.source, condition.end()) || conditional.body_reads_assigned(file.nodes())
+}
+
+/// `assigned_lvar_used_in_if_branch?`. Descendants do not include the condition
+/// or the branch itself.
+priv fn Conditional.body_reads_assigned(conditional: Conditional, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    let condition = conditional.condition
+    let begin = condition.index()
+    // Other assignments (`a ||= b`) have an `lvasgn` in them.
+    if condition.kind() == .LocalVariableWriteNode { begin += 1 }
+    let names: Vec<[u8]> = []
+    for at in begin..condition.end() {
+        if rn.cops.util.variable_assignment.local(nodes, at) is .Some(name) { names.push(name) }
+    }
+    if names.is_empty() { return false }
+    let .Some(branch) = conditional.branch(.If) else { return false }
+    let list = branch.body()
+    if list.len() == 1 && list.at(0).kind() == .LocalVariableReadNode { return false }
+    for at in branch.as_node().index()..branch.as_node().end() {
+        if nodes.node(at).as_local_variable_read_node() is .Some(variable) && names.contains(variable.name().as_slice()) { return true }
+    }
+    false
+}
+
+// ---- a conditional that ends a method ----
+
+/// `on_def` and `on_block`. The body of an endless method is no statement.
+priv fn Configured.check_body(cop: Configured, file: rn.cops.FileContext, body: Option<prism.Node>, is_statement: bool, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.corrector.CorrectorError> needs { std.sys.Env } {
+    let .Some(node) = body else { return .Ok(()) }
+    let .Some(statements) = node.as_statements_node() else { return .Ok(()) }
+    if !is_statement && statements.body().len() == 1 && is_conditional(statements.body().at(0)) { return .Ok(()) }
+    cop.check_ending(file, statements, false, mut offenses)
+}
+
+/// `check_ending_body`. `is_consecutive` is for a conditional alone in the body.
+priv fn Configured.check_ending(cop: Configured, file: rn.cops.FileContext, body: prism.StatementsNode, is_consecutive: bool, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.corrector.CorrectorError> needs { std.sys.Env } {
+    if body.body().len() == 1 && is_conditional(body.body().at(0)) { return cop.check_ending_if(file, body.body().at(0), is_consecutive, mut offenses) }
+    let .Some(children) = rn.shapes.parser_begin_children(body.as_node()) else { return .Ok(()) }
+    if children.is_empty() { return .Ok(()) }
+    let last = children[children.len() - 1]
+    if !is_conditional(last) { return .Ok(()) }
+    cop.check_ending_if(file, last, cop.allows_consecutive && follows_conditional(file, children), mut offenses)
+}
+
+/// `consecutive_conditionals?`: whether the child before the last is a
+/// conditional too. Upstream stops at the first child that is `==` to the last.
+priv fn follows_conditional(file: rn.cops.FileContext, children: [prism.Node]) -> bool needs { std.sys.Env } {
+    let last = children[children.len() - 1]
+    let equality = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    let follows = false
+    for child in children {
+        if child.index() == last.index() || (child.kind() == last.kind() && equality.equal(child, last)) { break }
+        follows = is_conditional(child)
+    }
+    follows
+}
+
+/// `check_ending_if`
+priv fn Configured.check_ending_if(cop: Configured, file: rn.cops.FileContext, node: prism.Node, is_consecutive: bool, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.corrector.CorrectorError> needs { std.sys.Env } {
+    let .Some(conditional) = Conditional.of(node) else { return .Ok(()) }
+    if conditional.alternative.is_some() || (cop.allows_consecutive && is_consecutive) { return .Ok(()) }
+    // `min_body_length?`
+    let lines = rn.cops.util.line0(file.source, conditional.end.start()) - rn.cops.util.line0(file.source, conditional.keyword.start())
+    if lines.to_i64() <= cop.min_body_length || conditional.is_accepted(file) { return .Ok(()) }
+    let exit = rn.source.Quote { text: "return", binary: false }
+    cop.register(file, Rewrite { conditional, exit, keyword: conditional.inverse_keyword(), guard: .None }, mut offenses)?
+    let .Some(branch) = conditional.branch(.If) else { return .Ok(()) }
+    cop.check_ending(file, branch, is_conditional(conditional.condition), mut offenses)
+}
+
+// ---- a conditional with a guard clause for a branch ----
+
+/// `on_if`
+priv fn Configured.check_branches(cop: Configured, file: rn.cops.FileContext, node: prism.Node, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.corrector.CorrectorError> {
+    let .Some(conditional) = Conditional.of(node) else { return .Ok(()) }
+    if conditional.alternative.is_none() { return .Ok(()) }
+    let side: Side = .If
+    let exit = exit_of(conditional.branch(.If))
+    if exit.is_none() {
+        side = .Else
+        exit = exit_of(conditional.branch(.Else))
+    }
+    let .Some(found) = exit else { return .Ok(()) }
+    if !is_statement(file.nodes(), node) || conditional.is_accepted(file) { return .Ok(()) }
+    let keyword = if side == .If { conditional.keyword.as_slice() == b"if" } else { conditional.keyword.as_slice() != b"if" }
+    // The guard clause after `and` or `or` is not one that can be corrected.
+    let guard: Option<Side> = if found.kind() is .AndNode | .OrNode { .None } else { .Some(side) }
+    let exit_source = file.source.quote(found.location().start(), found.location().end())
+    cop.register(file, Rewrite { conditional, exit: move exit_source, keyword: if keyword { "if" } else { "unless" }, guard }, mut offenses)
+}
+
+/// `guard_clause?`: the branch, when it is a guard clause on one line or an
+/// `and` or `or` before one.
+priv fn exit_of(branch: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let statements = branch?.body()
+    if statements.len() != 1 { return .None }
+    let node = statements.at(0)
+    let guard = node
+    if node.as_and_node() is .Some(operation) { guard = operation.right() }
+    if node.as_or_node() is .Some(operation) { guard = operation.right() }
+    if is_guard_clause(guard) && std.bytes.find_byte_opt(guard.location().as_slice(), '\n').is_none() { .Some(node) } else { .None }
+}
+
+/// `{(send nil? {:raise :fail} ...) return break next}`
+priv fn is_guard_clause(node: prism.Node) -> bool {
+    if node.kind() is .ReturnNode | .BreakNode | .NextNode { return true }
+    let .Some(call) = node.as_call_node() else { return false }
+    let name = call.name().as_slice()
+    (name == b"raise" || name == b"fail") && call.receiver().is_none() && rn.shapes.literal_block(call).is_none()
+}
+
+/// `statement?`: whether the value of the conditional is not used by the node
+/// around it. A pattern's guard is not even an `if` in Parser.
+priv fn is_statement(nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> bool {
+    let .Some(parent) = nodes.parent_node(node.index()) else { return true }
+    if parent.kind() == .ParenthesesNode { return true }
+    let .Some(statements) = parent.as_statements_node() else { return false }
+    if statements.body().len() > 1 { return true }
+    let .Some(owner) = nodes.parent_node(parent.index()) else { return true }
+    if owner.as_def_node() is .Some(def) { return def.end_keyword_loc().is_some() }
+    rn.cops.util.statement_position.holds_statements(nodes, owner)
+}
+
+// ---- the offense ----
+
+/// A guard clause to put in place of a conditional.
+struct Rewrite {
+    conditional: Conditional
+    /// What leaves the method: `return`, or the source of a branch.
+    exit: rn.source.Quote
+    keyword: str
+    /// The branch that is a guard clause.
+    guard: Option<Side>
+}
+
+/// `register_offense`
+priv fn Configured.register(cop: Configured, file: rn.cops.FileContext, move rewrite: Rewrite, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.corrector.CorrectorError> {
+    let conditional = rewrite.conditional
+    let range = conditional.condition.location()
+    let condition = file.source.quote(range.start(), range.end())
+    let state = rn.source.Quote.state_of([rewrite.exit.clone(), condition.clone()], rn.rstring.State.FORMATTED_BINARY)
+    let example = "${rewrite.exit.text} ${rewrite.keyword} ${condition.text}"
+    let text = example.clone()
+    let is_multiline = cop.is_too_long(file.source, conditional, example)
+    if is_multiline {
+        if conditional.is_trivial() { return .Ok(()) }
+        example = "${rewrite.keyword} ${condition.text}; ${rewrite.exit.text}; end"
+        text = "${rewrite.keyword} ${condition.text}\n  ${rewrite.exit.text}"
+    }
+
+    let (begin, end) = (conditional.keyword.start(), conditional.keyword.end())
+    let offense = rn.offense.Offense.new(COP_NAME, "Use a guard clause (`${example}`) instead of wrapping the code inside a conditional expression.", begin, end).with_message_state(state)
+    offense.correction_safe = cop.corrects_safely
+    let can_correct = conditional.alternative.is_none() || rewrite.guard.is_some()
+    if can_correct && file.enabled_lines(COP_NAME, begin, end) {
+        let heredoc = guard_heredoc(conditional, rewrite.guard ?? .If)
+        if heredoc.is_none() || !needs_conditional(file.source.raw, conditional.end.end()) {
+            let corrector = correction(file.source, conditional, rewrite.guard, heredoc, file.source.text_bytes(text), is_multiline)?
+            offense = (move offense).corrected_with(move corrector)
+        }
+    }
+    offenses.push(move offense)
+    .Ok(())
+}
+
+/// `too_long_for_single_line?`
+priv fn Configured.is_too_long(cop: Configured, source: rn.source.SourceFile, conditional: Conditional, example: str) -> bool {
+    let .Some(max) = cop.max_line_length else { return false }
+    let length = if source.encoding().is_binary() { source.text_bytes(example).len() } else { example.char_count() }
+    (rn.cops.util.column(source, conditional.node.location().start()) + length).to_i64() > max
+}
+
+/// `trivial?`: whether the only branch is one node, and neither a conditional
+/// nor in parentheses.
+priv fn Conditional.is_trivial(conditional: Conditional) -> bool {
+    let .Some(body) = conditional.branch(.If) else { return false }
+    let only = body.body().at(0)
+    conditional.branch(.Else).is_none() && body.body().len() == 1 && !is_conditional(only) && only.kind() != .ParenthesesNode
+}
+
+/// `code_after_end_needs_conditional?`: whether code follows the `end` on its
+/// line, where a heredoc's terminator would go.
+priv fn needs_conditional(raw: [u8], end: u64) -> bool {
+    let at = rn.cops.util.skip_space_in_line(raw, end)
+    at < raw.len() && !(raw[at] is '\n' | '#' | ';' | ')' | ']' | '}')
+}
+
+/// The heredoc that the guard clause has for an argument.
+priv fn guard_heredoc(conditional: Conditional, side: Side) -> Option<rn.cops.util.heredoc.Heredoc> {
+    find_heredoc(conditional.branch(side)?.body().at(0))
+}
+
+/// `find_heredoc_argument`: in the first statement, its last argument that has
+/// one, or its receiver.
+priv fn find_heredoc(statement: prism.Node) -> Option<rn.cops.util.heredoc.Heredoc> {
+    let node = statement
+    while node.as_parentheses_node() is .Some(parens) {
+        node = parens.body()?
+        if node.as_statements_node() is .Some(statements) { node = statements.body().first()? }
+    }
+    if rn.cops.util.heredoc.heredoc(node) is .Some(heredoc) { return .Some(heredoc) }
+    let call = node.as_call_node()?
+    if rn.shapes.literal_block(call).is_some() { return .None }
+    if call.arguments() is .Some(arguments) {
+        let list = arguments.arguments()
+        for i in 0..list.len() {
+            if find_heredoc(list.at(list.len() - 1 - i)) is .Some(heredoc) { return .Some(heredoc) }
+        }
+    }
+    find_heredoc(call.receiver()?)
+}
+
+/// `autocorrect`
+priv fn correction(source: rn.source.SourceFile, conditional: Conditional, guard: Option<Side>, heredoc: Option<rn.cops.util.heredoc.Heredoc>, text: [u8], is_multiline: bool) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let (begin, end) = (conditional.keyword.start(), conditional.condition.location().end())
+    corrector.replace(begin, end, text)?
+    if conditional.then is .Some(then) { corrector.replace(then.start(), then.end(), "\n")? }
+    if is_multiline {
+        if guard.is_some() && heredoc is .Some(found) {
+            corrector.insert_after(found.closing.start(), found.end(), "\nend")?
+        } else {
+            corrector.insert_after(begin, end, "\nend")?
+        }
+    }
+    let side = guard ?? .If
+    match heredoc {
+        .Some(found) => correct_heredoc(mut corrector, source, conditional, side, found)?
+        .None => {
+            corrector.remove(conditional.end.start(), conditional.end.end())?
+            let .Some(alternative) = conditional.alternative else { return .Ok(move corrector) }
+            corrector.remove(alternative.else_keyword_loc().start(), alternative.else_keyword_loc().end())?
+            if conditional.branch(side) is .Some(branch) {
+                let (from, to) = range_of(branch)
+                corrector.remove(from, to)?
+            }
+        }
+    }
+    .Ok(move corrector)
+}
+
+/// `autocorrect_heredoc_argument`
+priv fn correct_heredoc(mut corrector: rn.corrector.Corrector, source: rn.source.SourceFile, conditional: Conditional, side: Side, heredoc: rn.cops.util.heredoc.Heredoc) -> Result<(), rn.corrector.CorrectorError> {
+    let raw = source.raw
+    let (end_begin, end) = (conditional.end.start(), conditional.end.end())
+    if is_alone(source, end_begin, end) { remove_lines(mut corrector, raw, end_begin, end)? } else { corrector.remove(end_begin, end)? }
+    let .Some(alternative) = conditional.alternative else { return .Ok(()) }
+    if conditional.branch(side.other()) is .Some(branch) {
+        let (from, to) = range_of(branch)
+        remove_lines(mut corrector, raw, from, to)?
+        corrector.insert_after(heredoc.closing.start(), heredoc.end(), "\n${source.text(from, to)}")?
+    }
+    remove_lines(mut corrector, raw, alternative.else_keyword_loc().start(), alternative.else_keyword_loc().end())?
+    if conditional.branch(side) is .Some(branch) {
+        let (from, to) = range_of(branch)
+        remove_lines(mut corrector, raw, from, to)?
+    }
+    .Ok(())
+}
+
+priv fn range_of(branch: prism.StatementsNode) -> (u64, u64) {
+    let list = branch.body()
+    (list.at(0).location().start(), list.at(list.len() - 1).location().end())
+}
+
+/// Whether `begin..end` is all its line has once stripped.
+priv fn is_alone(source: rn.source.SourceFile, begin: u64, end: u64) -> bool {
+    let raw = source.raw
+    rn.cops.util.is_blank(raw[rn.cops.util.line_start_of(source, begin)..begin]) && rn.cops.util.is_blank(raw[end..rn.cops.util.line_end_of(raw, end)])
+}
+
+priv fn remove_lines(mut corrector: rn.corrector.Corrector, raw: [u8], begin: u64, end: u64) -> Result<(), rn.corrector.CorrectorError> {
+    let lines = rn.shapes.whole_lines_removal(raw, begin, end)
+    corrector.remove(lines.begin, lines.end)
+}

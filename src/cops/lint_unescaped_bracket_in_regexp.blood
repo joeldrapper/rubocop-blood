@@ -1,0 +1,644 @@
+namespace rn.cops.lint_unescaped_bracket_in_regexp
+
+pub const COP_NAME: str = "Lint/UnescapedBracketInRegexp"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnescapedBracketInRegexp), notes: "0 diffs: spec corpus, 5 repos (own + default config), -a/-A on rails/mastodon/discourse, 9.4k offenses over fuzzed regexps (literals, %r, flags, interpolation, Regexp.new/compile strings, valid and regexp_parser-rejected) and -A on 388 of those files, CRLF. No options." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUnescapedBracketInRegexp(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.RegularExpressionNode, .MatchLastLineNode, .InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode]) {
+        check_literal(file.source, nodes.node(id), mut offenses)
+    }
+    for (_, call) in nodes.calls() {
+        let name = call.name().as_slice()
+        if name == b"new" || name == b"compile" { check_constructor(file, call, mut offenses) }
+    }
+    move offenses
+}
+
+/// `on_regexp`.
+priv fn check_literal(source: rn.source.SourceFile, node: prism.Node, mut offenses: Vec<rn.offense.Offense>) {
+    let .Some((begin, end, parts)) = contents(node) else { return }
+    let raw: [u8] = source.raw
+    if !contains(raw[begin..end], ']') { return }
+    let flags = raw[end + 1..node.location().end()]
+    if contains(flags, 'e') || contains(flags, 's') { return }
+    // `parsed_tree` parses the source with interpolations blanked out.
+    let pattern: Vec<u8> = []
+    let at = begin
+    if parts is .Some(list) {
+        for i in 0..list.len() {
+            if list.at(i).as_embedded_statements_node() is .Some(code) {
+                let range = code.location()
+                source.buffer_bytes(at, range.start(), mut pattern)
+                for _ in 0..source.line_index().char_len(range.start(), range.end()) { pattern.push(' ') }
+                at = range.end()
+            } else if list.at(i).as_embedded_variable_node() is .Some(variable) {
+                // Only the `#` goes missing.
+                source.buffer_bytes(at, variable.operator_loc().start(), mut pattern)
+                at = variable.operator_loc().end()
+            }
+        }
+    }
+    source.buffer_bytes(at, end, mut pattern)
+    report(source, begin, pattern, contains(flags, 'x'), b"\\]", mut offenses)
+}
+
+/// Where the pattern of a regexp literal begins and ends, and its parts.
+priv fn contents(node: prism.Node) -> Option<(u64, u64, Option<prism.NodeList>)> {
+    if node.as_regular_expression_node() is .Some(regexp) { return .Some((regexp.opening_loc().end(), regexp.closing_loc().start(), .None)) }
+    if node.as_match_last_line_node() is .Some(regexp) { return .Some((regexp.opening_loc().end(), regexp.closing_loc().start(), .None)) }
+    if node.as_interpolated_regular_expression_node() is .Some(regexp) { return .Some((regexp.opening_loc().end(), regexp.closing_loc().start(), .Some(regexp.parts()))) }
+    let regexp = node.as_interpolated_match_last_line_node()?
+    .Some((regexp.opening_loc().end(), regexp.closing_loc().start(), .Some(regexp.parts())))
+}
+
+/// `on_send`: `Regexp.new` or `Regexp.compile` with a `verbatim_string?`.
+priv fn check_constructor(file: rn.cops.FileContext, call: prism.CallNode, mut offenses: Vec<rn.offense.Offense>) {
+    if call.is_safe_navigation() { return }
+    let (.Some(receiver), .Some(arguments)) = (call.receiver(), call.arguments()) else { return }
+    let .Some(string) = arguments.arguments().at(0).as_string_node() else { return }
+    let (.Some(opening), .Some(closing)) = (string.opening_loc(), string.closing_loc()) else { return }
+    let quote = opening.as_slice()
+    if quote.starts_with(b"<<") || quote.starts_with(b"?") || !contains(string.unescaped(), ']') || !rn.shapes.is_global_const(receiver, [b"Regexp"]) { return }
+    let pattern: Vec<u8> = []
+    file.source.buffer_bytes(opening.end(), closing.start(), mut pattern)
+    if pattern != string.unescaped() || has_dstr(file.nodes(), arguments.as_node().index()) { return }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode && has_dstr(file.nodes(), block.index()) { return }
+    let replacement: [u8] = if is_raw(quote) { b"\\]" } else { b"\\\\]" }
+    report(file.source, opening.end(), pattern, false, replacement, mut offenses)
+}
+
+/// `node.each_descendant(:dstr).any?`, or `node` is one.
+priv fn has_dstr(nodes: rn.cops.nodes.NodeIndex, node: u32) -> bool {
+    for id in node..nodes.end(node) {
+        match nodes.kind(id) {
+            .InterpolatedStringNode => return true
+            .StringNode => if nodes.node(id).as_string_node() is .Some(string) && !rn.cops.util.parser_literal.is_str(string) && !is_content(nodes, id) { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a string is a piece of an interpolated literal's own text.
+priv fn is_content(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    match nodes.kind(parent) {
+        .InterpolatedXStringNode | .InterpolatedSymbolNode | .InterpolatedRegularExpressionNode | .InterpolatedMatchLastLineNode => true
+        _ => false
+    }
+}
+
+priv fn is_raw(quote: [u8]) -> bool { quote == b"'" || quote.starts_with(b"%q") }
+
+/// Adds an offense for each unescaped bracket in `pattern`, which begins at
+/// `begin` in the source.
+priv fn report(source: rn.source.SourceFile, begin: u64, pattern: [u8], extended: bool, replacement: [u8], mut offenses: Vec<rn.offense.Offense>) {
+    let .Some(brackets) = unescaped_brackets(pattern, extended) else { return }
+    let first = source.line_index().char_offset(begin)
+    for bracket in brackets {
+        let from = rn.cops.util.byte_at_char(source, first + bracket)
+        let to = rn.cops.util.byte_at_char(source, first + bracket + 1)
+        if offenses.any({ other => other.begin == from && other.end == to }) { continue }
+        offenses.push(rn.offense.Offense.warning(COP_NAME, "Regular expression has `]` without escape.", from, to).corrected_by([rn.offense.Edit.replace(from, to, replacement.to_vec())]))
+    }
+}
+
+/// The character offsets `detect_offenses_in_tree` flags, or None when
+/// `Regexp::Parser.parse` raises.
+priv fn unescaped_brackets(pattern: [u8], extended: bool) -> Option<Vec<u64>> {
+    let scanner = Scanner { source: pattern, spacing: [extended], frames: [Frame { kind: .Group }] }
+    scanner.scan()?
+    if scanner.frames.len() > 1 { return .None }
+    .Some(move scanner.brackets)
+}
+
+/// The `regexp_parser` gem, as far as it decides where brackets are literals
+/// and when it raises, which is a None from any of the functions here.
+struct Scanner {
+    source: [u8]
+    at: u64 = 0
+    /// `free_spacing?` of the pattern and of each open `(?x-mi:` group.
+    spacing: Vec<bool>
+    frames: Vec<Frame>
+    /// The token before.
+    previous: Token = .Atom
+    /// `total_captured_group_count`.
+    captures: u64 = 0
+    /// Characters the lexer puts expressions too far to the right: 3 for each
+    /// quantified list of codepoints, which it splits.
+    shift: u64 = 0
+    /// The next `]` closes a class that began with an empty set to the parser.
+    skip_class_closer: bool = false
+    brackets: Vec<u64> = []
+    /// The characters before `counted`, a byte offset.
+    characters: u64 = 0
+    counted: u64 = 0
+}
+
+/// An expression that is still open.
+@derive(Copy)
+struct Frame {
+    kind: FrameKind
+    last: Last = .Nothing
+    /// Of a conditional: 1 after its condition, 2 after a `|`.
+    branches: u8 = 0
+}
+
+@derive(Copy)
+enum FrameKind {
+    Group
+    /// `(?x-mi:`
+    LocalOptions
+    /// `(?x-mi)`
+    Switch
+    Conditional
+    Set
+}
+
+/// The last expression in a frame, which a quantifier applies to.
+@derive(Copy)
+enum Last {
+    Nothing
+    Switch
+    Quantifiable
+}
+
+@derive(Copy)
+enum Token {
+    Atom
+    /// `\u{61 62}`
+    SpacedCodepoints
+    /// Free space or a comment.
+    Decoration
+    Quantifier
+    Alternation
+    /// The condition of a conditional, or the `|` in it.
+    Branch
+    Open(FrameKind)
+    Close
+    SetNegate
+    /// `-` or `&&`
+    SetOperator
+}
+
+priv fn Scanner.top(scanner: Scanner) -> Frame { scanner.frames[scanner.frames.len() - 1] }
+
+/// Adds an expression to the innermost frame.
+priv fn Scanner.add(mut scanner: Scanner, last: Last) -> Option<()> {
+    let top = scanner.top()
+    if top.kind is .Conditional && top.branches == 0 { return .None }
+    scanner.frames[scanner.frames.len() - 1].last = last
+    .Some(())
+}
+
+/// Takes a token as the lexer and the parser do.
+priv fn Scanner.emit(mut scanner: Scanner, token: Token) -> Option<()> {
+    let previous = scanner.previous
+    scanner.previous = token
+    let top = scanner.top()
+    match token {
+        .Atom | .SpacedCodepoints | .SetOperator => return scanner.add(.Quantifiable)
+        .Decoration => if top.kind is .Conditional && top.branches == 0 { return .None }
+        .Quantifier => {
+            if previous is .SpacedCodepoints { scanner.shift += 3 }
+            if !(top.last is .Quantifiable) { return .None }
+        }
+        .Alternation => scanner.frames[scanner.frames.len() - 1].last = .Nothing
+        .Branch => {
+            if top.branches == 2 { return .None }
+            scanner.frames[scanner.frames.len() - 1] = Frame { kind: .Conditional, branches: top.branches + 1 }
+        }
+        .Open(kind) => {
+            scanner.add(if kind is .Switch { .Switch } else { .Quantifiable })?
+            scanner.frames.push(Frame { kind })
+        }
+        .Close => {
+            let _ = scanner.frames.try_pop()
+            if top.kind is .LocalOptions { let _ = scanner.spacing.try_pop() }
+            if top.kind is .Set && top.last is .Nothing { scanner.skip_class_closer = true }
+        }
+        .SetNegate => {}
+    }
+    .Some(())
+}
+
+/// Takes the literal `]` at `at`.
+priv fn Scanner.bracket(mut scanner: Scanner, at: u64) {
+    if scanner.skip_class_closer {
+        scanner.skip_class_closer = false
+        return
+    }
+    for byte in scanner.source[scanner.counted..at] {
+        if byte & 0xC0 != 0x80 { scanner.characters += 1 }
+    }
+    scanner.counted = at
+    // Ruby does not warn about one that begins the regexp.
+    let offset = scanner.characters + scanner.shift
+    if offset > 0 { scanner.brackets.push(offset) }
+}
+
+priv fn Scanner.scan(mut scanner: Scanner) -> Option<()> {
+    while scanner.at < scanner.source.len() {
+        let source = scanner.source
+        let from = scanner.at
+        let c = source[from]
+        scanner.at += 1
+        match c {
+            '\\' => scanner.escape()?
+            '[' => {
+                scanner.emit(.Open(.Set))?
+                scanner.character_set()?
+            }
+            '(' => scanner.group()?
+            ')' => {
+                if scanner.frames.len() == 1 { return .None }
+                scanner.emit(.Close)?
+            }
+            '|' => scanner.emit(if scanner.top().kind is .Conditional { .Branch } else { .Alternation })?
+            // The second character of `*?` and `*+` might as well be another
+            // quantifier.
+            '?' | '*' | '+' => scanner.emit(.Quantifier)?
+            '{' => {
+                let interval = interval_end(source, scanner.at)
+                scanner.at = interval ?? scanner.at
+                scanner.emit(if interval.is_some() { .Quantifier } else { .Atom })?
+            }
+            _ => scanner.literal(from, c)?
+        }
+    }
+    .Some(())
+}
+
+priv fn Scanner.literal(mut scanner: Scanner, from: u64, c: u8) -> Option<()> {
+    let source = scanner.source
+    if scanner.spacing[scanner.spacing.len() - 1] {
+        if c == '#' {
+            scanner.at = std.num.min(std.bytes.find_byte(source, from, source.len(), '\n') + 1, source.len())
+            return scanner.emit(.Decoration)
+        }
+        if rn.cops.util.is_space(c) { return scanner.emit(.Decoration) }
+    }
+    if c == 0 { return .None }
+    if c >= 0x80 {
+        scanner.at = from + multibyte_length(source, from)?
+    } else if c == ']' {
+        scanner.bracket(from)
+    } else if std.text.is_ascii_alnum(c) {
+        scanner.at = run_end(source, scanner.at, { byte => std.text.is_ascii_alnum(byte) })
+    }
+    scanner.emit(.Atom)
+}
+
+/// The length of the character of several bytes at `at`.
+priv fn multibyte_length(source: [u8], at: u64) -> Option<u64> {
+    let lead = source[at]
+    if lead < 0xC2 || lead > 0xF4 { return .None }
+    let length: u64 = if lead < 0xE0 { 2 } else if lead < 0xF0 { 3 } else { 4 }
+    if at + length <= source.len() && std.slice.all(source[at + 1..at + length], { byte => byte & 0xC0 == 0x80 }) { .Some(length) } else { .None }
+}
+
+/// Where the bytes from `at` on that pass `keep` end.
+priv fn run_end(source: [u8], at: u64, keep: (u8) -> bool) -> u64 {
+    let end = at
+    while end < source.len() && keep(source[end]) { end += 1 }
+    end
+}
+
+priv fn digits_end(source: [u8], at: u64) -> u64 { run_end(source, at, { byte => std.text.is_ascii_digit(byte) }) }
+
+priv fn hex_end(source: [u8], at: u64) -> u64 { run_end(source, at, { byte => std.text.is_ascii_hexdigit(byte) }) }
+
+/// The end of up to three octal digits.
+priv fn octal_end(source: [u8], at: u64) -> u64 { run_end(source[..std.num.min(at + 3, source.len())], at, { byte => byte >= '0' && byte <= '7' }) }
+
+priv fn byte_at(source: [u8], at: u64) -> Option<u8> { if at < source.len() { .Some(source[at]) } else { .None } }
+
+priv fn contains(bytes: [u8], byte: u8) -> bool { std.bytes.find_byte(bytes, 0, bytes.len(), byte) < bytes.len() }
+
+/// `quantifier_interval`, after its `{`: `{1}`, `{1,}`, `{,2}` or `{1,2}`.
+priv fn interval_end(source: [u8], from: u64) -> Option<u64> {
+    let low = digits_end(source, from)
+    if low > from && byte_at(source, low) == .Some('}') { return .Some(low + 1) }
+    if byte_at(source, low) != .Some(',') { return .None }
+    let high = digits_end(source, low + 1)
+    if byte_at(source, high) == .Some('}') && high > from + 1 { .Some(high + 1) } else { .None }
+}
+
+/// A group, after its `(`.
+priv fn Scanner.group(mut scanner: Scanner) -> Option<()> {
+    let source = scanner.source
+    if byte_at(source, scanner.at) != .Some('?') {
+        scanner.captures += 1
+        return scanner.emit(.Open(.Group))
+    }
+    let kind = scanner.at + 1
+    scanner.at = kind + 1
+    match byte_at(source, kind)? {
+        '=' | '!' | '>' | ':' | '~' => scanner.emit(.Open(.Group))
+        '(' => {
+            scanner.emit(.Open(.Conditional))?
+            scanner.condition()
+        }
+        '#' => {
+            let end = std.bytes.find_byte(source, kind, source.len(), ')')
+            if end == source.len() { return .None }
+            scanner.at = end + 1
+            scanner.emit(.Decoration)
+        }
+        '<' | '\'' => {
+            if source[kind] == '<' && (byte_at(source, kind + 1) == .Some('=') || byte_at(source, kind + 1) == .Some('!')) {
+                scanner.at = kind + 2
+                return scanner.emit(.Open(.Group))
+            }
+            let end = name_end(source, kind)?
+            if end == kind + 2 { return .None }
+            scanner.at = end
+            scanner.captures += 1
+            scanner.emit(.Open(.Group))
+        }
+        _ => scanner.options(kind)
+    }
+}
+
+/// `group_options`: `(?mi-x)` or `(?mi-x:`, after the `(?`.
+priv fn Scanner.options(mut scanner: Scanner, from: u64) -> Option<()> {
+    let end = run_end(scanner.source, from, { byte => !contains(b"!#'():<=>~", byte) })
+    let options = scanner.source[from..end]
+    let dash = std.bytes.find_byte(options, 0, options.len(), '-')
+    if options.is_empty() || !std.slice.all(options, { byte => contains(b"-mixdau", byte) }) || std.slice.any(options[dash..], { byte => contains(b"dau", byte) }) { return .None }
+    let current = scanner.spacing.len() - 1
+    let spacing = scanner.spacing[current] || contains(options[..dash], 'x')
+    // Of `(?-x-i)` it sees only the `-i`.
+    if std.bytes.rfind_byte(options, '-') is .Some(last) && contains(options[last..], 'x') { spacing = false }
+    if byte_at(scanner.source, end) == .Some(':') {
+        scanner.at = end + 1
+        scanner.spacing.push(spacing)
+        scanner.emit(.Open(.LocalOptions))
+    } else {
+        scanner.at = end
+        scanner.spacing[current] = spacing
+        scanner.emit(.Open(.Switch))
+    }
+}
+
+/// `conditional_expression`, after the `(?(`. One it doesn't know is left to
+/// fail as an expression before the condition.
+priv fn Scanner.condition(mut scanner: Scanner) -> Option<()> {
+    let from = scanner.at
+    let end = match byte_at(scanner.source, from) {
+        .Some('<' | '\'') => name_end(scanner.source, from)
+        _ => number_end(scanner.source, from)
+    }
+    let .Some(close) = end else { return .Some(()) }
+    if byte_at(scanner.source, close) != .Some(')') { return .Some(()) }
+    if is_zero(scanner.source[from..close]) { return .None }
+    scanner.at = close + 1
+    scanner.emit(.Branch)
+}
+
+/// The end of `-?\d+`.
+priv fn number_end(source: [u8], from: u64) -> Option<u64> {
+    let digits = if byte_at(source, from) == .Some('-') { from + 1 } else { from }
+    let end = digits_end(source, digits)
+    if end > digits { .Some(end) } else { .None }
+}
+
+/// The end of `group_name`, a name in `<>` or `''` that may be empty.
+priv fn name_end(source: [u8], open: u64) -> Option<u64> {
+    let close = closing(source[open])
+    let first = byte_at(source, open + 1)?
+    if std.text.is_ascii_digit(first) || first == '-' || (close == '>' && (first == '!' || first == '=')) { return .None }
+    let end = std.bytes.find_byte(source, open + 1, source.len(), close)
+    if end < source.len() { .Some(end + 1) } else { .None }
+}
+
+priv fn closing(quote: u8) -> u8 { if quote == '<' { '>' } else { quote } }
+
+/// The end of `group_ref_body`: a name, or a number and maybe a recursion
+/// level, in `<>` or `''`.
+priv fn reference_end(source: [u8], open: u64) -> Option<u64> {
+    let quote = byte_at(source, open)?
+    if quote != '<' && quote != '\'' { return .None }
+    if name_end(source, open) is .Some(end) { return .Some(end) }
+    let end = number_end(source, open + 1)?
+    if byte_at(source, end) == .Some('+') || byte_at(source, end) == .Some('-') {
+        let level = digits_end(source, end + 1)
+        if level == end + 1 { return .None }
+        end = level
+    }
+    if byte_at(source, end) == .Some(closing(quote)) { .Some(end + 1) } else { .None }
+}
+
+/// An escape outside a set, after its backslash.
+priv fn Scanner.escape(mut scanner: Scanner) -> Option<()> {
+    let source = scanner.source
+    let c = byte_at(source, scanner.at)?
+    if c == '0' {
+        scanner.at = octal_end(source, scanner.at)
+    } else if std.text.is_ascii_digit(c) {
+        scanner.at = digits_end(source, scanner.at)
+    } else if (c == 'k' || c == 'g') && reference_end(source, scanner.at + 1) is .Some(end) {
+        let target = source[scanner.at + 2..end - 1]
+        if !(if c == 'k' { scanner.can_refer(target) } else { scanner.can_call(target) }) { return .None }
+        scanner.at = end
+    } else {
+        return scanner.escape_sequence()
+    }
+    scanner.emit(.Atom)
+}
+
+/// Whether the scanner has a rule for `\k<target>` and the group exists.
+priv fn Scanner.can_refer(scanner: Scanner, target: [u8]) -> bool {
+    let .Some(first) = byte_at(target, 0) else { return false }
+    if first != '-' && !std.text.is_ascii_digit(first) {
+        // `name_ref`, or `name_recursion_ref` for one with a level.
+        let sign = run_end(target, 1, { byte => byte != '+' && byte != '-' })
+        return sign == target.len() || (recursion_level(target[1..]) is .Some(level) && !contains(target[1..1 + level], '\n'))
+    }
+    let digits: u64 = if first == '-' { 1 } else { 0 }
+    let end = digits_end(target, digits)
+    if is_zero(target[digits..end]) || (end < target.len() && recursion_level(target[end..]) != .Some(0)) { return false }
+    first != '-' || scanner.has_group_before(target[digits..end])
+}
+
+/// The same for `\g<target>`.
+priv fn Scanner.can_call(scanner: Scanner, target: [u8]) -> bool {
+    let .Some(first) = byte_at(target, 0) else { return false }
+    if std.text.is_ascii_digit(first) { return digits_end(target, 0) == target.len() && (target == b"0" || !is_zero(target)) }
+    if first != '+' && first != '-' { return !contains(target[1..], '\n') }
+    let number = target[1..digits_end(target, 1)]
+    !is_zero(number) && (first == '+' || scanner.has_group_before(number))
+}
+
+/// Whether `digits` are all zeros, or none.
+priv fn is_zero(digits: [u8]) -> bool { std.slice.all(digits, { digit => digit == '0' }) }
+
+/// Where the `[+-]\d+` that ends `target` begins.
+priv fn recursion_level(target: [u8]) -> Option<u64> {
+    let digits = target.len()
+    while digits > 0 && std.text.is_ascii_digit(target[digits - 1]) { digits -= 1 }
+    if digits > 0 && digits < target.len() && (target[digits - 1] == '+' || target[digits - 1] == '-') { .Some(digits - 1) } else { .None }
+}
+
+/// Whether `assign_effective_number` finds a group that many groups back.
+priv fn Scanner.has_group_before(scanner: Scanner, digits: [u8]) -> bool {
+    let number: u64 = 0
+    for digit in digits {
+        number = number * 10 + (digit - '0').to_u64()
+        if number > scanner.captures { return false }
+    }
+    true
+}
+
+/// `escape_sequence`, after the backslash.
+priv fn Scanner.escape_sequence(mut scanner: Scanner) -> Option<()> {
+    let source = scanner.source
+    let at = scanner.at
+    match byte_at(source, at)? {
+        'u' => return scanner.codepoints()
+        'p' | 'P' => scanner.at = property_end(source, at)?
+        'x' => {
+            let digits = hex_end(source, at + 1) - (at + 1)
+            if digits == 0 { return .None }
+            scanner.at = at + 1 + std.num.min(digits, 2)
+        }
+        'c' | 'C' | 'M' => {
+            scanner.at = control_end(source, at)?
+            if source[source.len() - 1] >= 0x80 { return .None }
+        }
+        _ => scanner.at = at + (multibyte_length(source, at) ?? 1)
+    }
+    scanner.emit(.Atom)
+}
+
+/// The end of `control_sequence` (`\cx`, `\C-x`) or `meta_sequence`
+/// (`\M-x`), either of which may hold the other.
+priv fn control_end(source: [u8], at: u64) -> Option<u64> {
+    let operand = at + 1
+    if source[at] != 'c' {
+        if byte_at(source, operand) != .Some('-') { return .None }
+        operand += 1
+    }
+    let rest = source[operand..]
+    if source[at] == 'M' {
+        if rest == b"\\C" { return .None }
+        if rest.starts_with(b"\\c") { operand += 2 } else if rest.starts_with(b"\\C-") { operand += 3 }
+    } else if rest.starts_with(b"\\M-") {
+        operand += 3
+    }
+    if byte_at(source, operand)? == '\\' { operand += 1 }
+    if operand < source.len() { .Some(operand + 1) } else { .None }
+}
+
+/// `codepoint_sequence`, at its `u`: four digits, or a list in braces.
+priv fn Scanner.codepoints(mut scanner: Scanner) -> Option<()> {
+    let source = scanner.source
+    let at = scanner.at + 1
+    if byte_at(source, at) != .Some('{') {
+        if hex_end(source, at) < at + 4 { return .None }
+        scanner.at = at + 4
+        return scanner.emit(.Atom)
+    }
+    let spaced = false
+    loop {
+        let end = hex_end(source, at + 1)
+        if end == at + 1 || end > at + 7 { return .None }
+        at = end
+        let after = byte_at(source, at)?
+        if after == '}' { break }
+        if !rn.cops.util.is_space(after) { return .None }
+        if after == ' ' { spaced = true }
+    }
+    scanner.at = at + 1
+    scanner.emit(if spaced { .SpacedCodepoints } else { .Atom })
+}
+
+/// The end of `unicode_property`, at its `p`: `\p{^Name}`, or only the `p` when
+/// it isn't one.
+priv fn property_end(source: [u8], at: u64) -> Option<u64> {
+    if byte_at(source, at + 1) != .Some('{') { return .Some(at + 1) }
+    let name = if byte_at(source, at + 2) == .Some('^') { at + 3 } else { at + 2 }
+    let end = run_end(source, name, { byte => std.text.is_ascii_alnum(byte) || rn.cops.util.is_space(byte) || contains(b"_-.=", byte) })
+    if byte_at(source, end)? != '}' || end == name { return .Some(at + 1) }
+    let word: Vec<u8> = [' ']
+    for byte in source[name..end] {
+        if byte != '_' && byte != '-' && !rn.cops.util.is_space(byte) { word.push(if std.text.is_ascii_upper(byte) { byte + 32 } else { byte }) }
+    }
+    word.push(' ')
+    let known: [u8] = PROPERTIES
+    if std.bytes.find(known, 0, known.len(), word) < known.len() { .Some(end + 1) } else { .None }
+}
+
+/// `character_set`, after its `[`.
+priv fn Scanner.character_set(mut scanner: Scanner) -> Option<()> {
+    loop {
+        let source = scanner.source
+        let from = scanner.at
+        let c = byte_at(source, from)?
+        let next = byte_at(source, from + 1)
+        scanner.at += 1
+        match c {
+            ']' => return scanner.emit(.Close)
+            '^' => scanner.emit(if scanner.previous is .Open(_) { .SetNegate } else { .Atom })?
+            '-' => {
+                let range = (scanner.previous is .Atom | .SpacedCodepoints) && next != .Some(']') && !source[from + 1..].starts_with(b"&&")
+                scanner.emit(if range { .SetOperator } else { .Atom })?
+            }
+            '&' if next == .Some('&') => {
+                scanner.at += 1
+                scanner.emit(.SetOperator)?
+            }
+            '\\' => scanner.set_escape()?
+            '[' => if class_end(source, from) is .Some(end) {
+                if !is_posix_class(source[from + 2..end - 2]) { return .None }
+                scanner.at = end
+                scanner.emit(.Atom)?
+            } else {
+                scanner.emit(.Open(.Set))?
+                scanner.character_set()?
+            }
+            _ => {
+                scanner.at = from + (multibyte_length(source, from) ?? 1)
+                scanner.emit(.Atom)?
+            }
+        }
+    }
+}
+
+/// The end of a `[:name:]`.
+priv fn class_end(source: [u8], from: u64) -> Option<u64> {
+    if byte_at(source, from + 1) != .Some(':') { return .None }
+    let end = std.bytes.find_byte2(source, from + 2, source.len(), '[', ']')
+    if end > from + 2 && byte_at(source, end) == .Some(']') && source[end - 1] == ':' { .Some(end + 1) } else { .None }
+}
+
+priv fn is_posix_class(name: [u8]) -> bool {
+    let word = if name.starts_with(b"^") { name[1..] } else { name }
+    std.slice.any(POSIX_CLASSES, { class => word == class })
+}
+
+/// `set_escape_sequence`, after its backslash.
+priv fn Scanner.set_escape(mut scanner: Scanner) -> Option<()> {
+    let end = octal_end(scanner.source, scanner.at)
+    if end == scanner.at { return scanner.escape_sequence() }
+    scanner.at = end
+    scanner.emit(.Atom)
+}
+
+const POSIX_CLASSES: [[u8]; 14] = [b"alnum", b"alpha", b"ascii", b"blank", b"cntrl", b"digit", b"graph", b"lower", b"print", b"punct", b"space", b"upper", b"word", b"xdigit"]
+
+/// The property names the scanner knows and Ruby 3.3's syntax implements, in
+/// the scanner's spelling, each between spaces.
+const PROPERTIES: str = " adlam adlm age=1.1 age=10.0 age=11.0 age=12.0 age=12.1 age=13.0 age=14.0 age=15.0 age=2.0 age=2.1 age=3.0 age=3.1 age=3.2 age=4.0 age=4.1 age=5.0 age=5.1 age=5.2 age=6.0 age=6.1 age=6.2 age=6.3 age=7.0 age=8.0 age=9.0 aghb ahex ahom alnum alpha alphabetic anatolianhieroglyphs any arab arabic armenian armi armn ascii asciihexdigit assigned avestan avst bali balinese bamu bamum bass bassavah batak batk beng bengali bhaiksuki bhks bidic bidicontrol blank bopo bopomofo brah brahmi brai braille bugi buginese buhd buhid c cakm canadianaboriginal cans cari carian cased casedletter caseignorable caucasianalbanian cc cf chakma cham changeswhencasefolded changeswhencasemapped changeswhenlowercased changeswhentitlecased changeswhenuppercased cher cherokee chorasmian chrs ci closepunctuation cn cntrl co combiningmark common connectorpunctuation control copt coptic cpmn cprt cs cuneiform currencysymbol cwcf cwcm cwl cwt cwu cypriot cyprominoan cyrillic cyrl dash dashpunctuation decimalnumber defaultignorablecodepoint dep deprecated deseret deva devanagari di dia diacritic diak digit divesakuru dogr dogra dsrt dupl duployan ebase ecomp egyp egyptianhieroglyphs elba elbasan elym elymaic emod emoji emojicomponent emojimodifier emojimodifierbase emojipresentation enclosingmark epres ethi ethiopic ext extendedpictographic extender extpict finalpunctuation format geor georgian glag glagolitic gong gonm goth gothic gran grantha graph graphemebase graphemeclusterbreak=control graphemeclusterbreak=cr graphemeclusterbreak=extend graphemeclusterbreak=l graphemeclusterbreak=lf graphemeclusterbreak=lv graphemeclusterbreak=lvt graphemeclusterbreak=prepend graphemeclusterbreak=regionalindicator graphemeclusterbreak=spacingmark graphemeclusterbreak=t graphemeclusterbreak=v graphemeclusterbreak=zwj graphemeextend graphemelink grbase greek grek grext grlink gujarati gujr gunjalagondi gurmukhi guru han hang hangul hani hanifirohingya hano hanunoo hatr hatran hebr hebrew hex hexdigit hira hiragana hluw hmng hmnp hung hyphen idc idcontinue ideo ideographic ids idsb idsbinaryoperator idst idstart idstrinaryoperator imperialaramaic inadlam inaegeannumbers inahom inalchemicalsymbols inalphabeticpresentationforms inanatolianhieroglyphs inancientgreekmusicalnotation inancientgreeknumbers inancientsymbols inarabic inarabicextendeda inarabicextendedb inarabicextendedc inarabicmathematicalalphabeticsymbols inarabicpresentationformsa inarabicpresentationformsb inarabicsupplement inarmenian inarrows inavestan inbalinese inbamum inbamumsupplement inbasiclatin inbassavah inbatak inbengali inbhaiksuki inblockelements inbopomofo inbopomofoextended inboxdrawing inbrahmi inbraillepatterns inbuginese inbuhid inbyzantinemusicalsymbols incarian incaucasianalbanian inchakma incham incherokee incherokeesupplement inchesssymbols inchorasmian incjkcompatibility incjkcompatibilityforms incjkcompatibilityideographs incjkcompatibilityideographssupplement incjkradicalssupplement incjkstrokes incjksymbolsandpunctuation incjkunifiedideographs incjkunifiedideographsextensiona incjkunifiedideographsextensionb incjkunifiedideographsextensionc incjkunifiedideographsextensiond incjkunifiedideographsextensione incjkunifiedideographsextensionf incjkunifiedideographsextensiong incjkunifiedideographsextensionh incombiningdiacriticalmarks incombiningdiacriticalmarksextended incombiningdiacriticalmarksforsymbols incombiningdiacriticalmarkssupplement incombininghalfmarks incommonindicnumberforms incontrolpictures incoptic incopticepactnumbers incountingrodnumerals incuneiform incuneiformnumbersandpunctuation incurrencysymbols incypriotsyllabary incyprominoan incyrillic incyrillicextendeda incyrillicextendedb incyrillicextendedc incyrillicextendedd incyrillicsupplement indeseret indevanagari indevanagariextended indevanagariextendeda indingbats indivesakuru indogra indominotiles induployan inearlydynasticcuneiform inegyptianhieroglyphformatcontrols inegyptianhieroglyphs inelbasan inelymaic inemoticons inenclosedalphanumerics inenclosedalphanumericsupplement inenclosedcjklettersandmonths inenclosedideographicsupplement inethiopic inethiopicextended inethiopicextendeda inethiopicextendedb inethiopicsupplement ingeneralpunctuation ingeometricshapes ingeometricshapesextended ingeorgian ingeorgianextended ingeorgiansupplement inglagolitic inglagoliticsupplement ingothic ingrantha ingreekandcoptic ingreekextended ingujarati ingunjalagondi ingurmukhi inhalfwidthandfullwidthforms inhangulcompatibilityjamo inhanguljamo inhanguljamoextendeda inhanguljamoextendedb inhangulsyllables inhanifirohingya inhanunoo inhatran inhebrew inherited inhighprivateusesurrogates inhighsurrogates inhiragana inideographicdescriptioncharacters inideographicsymbolsandpunctuation inimperialaramaic inindicsiyaqnumbers ininscriptionalpahlavi ininscriptionalparthian inipaextensions initialpunctuation injavanese inkaithi inkaktoviknumerals inkanaextendeda inkanaextendedb inkanasupplement inkanbun inkangxiradicals inkannada inkatakana inkatakanaphoneticextensions inkawi inkayahli inkharoshthi inkhitansmallscript inkhmer inkhmersymbols inkhojki inkhudawadi inlao inlatin1supplement inlatinextendeda inlatinextendedadditional inlatinextendedb inlatinextendedc inlatinextendedd inlatinextendede inlatinextendedf inlatinextendedg inlepcha inletterlikesymbols inlimbu inlineara inlinearbideograms inlinearbsyllabary inlisu inlisusupplement inlowsurrogates inlycian inlydian inmahajani inmahjongtiles inmakasar inmalayalam inmandaic inmanichaean inmarchen inmasaramgondi inmathematicalalphanumericsymbols inmathematicaloperators inmayannumerals inmedefaidrin inmeeteimayek inmeeteimayekextensions inmendekikakui inmeroiticcursive inmeroitichieroglyphs inmiao inmiscellaneousmathematicalsymbolsa inmiscellaneousmathematicalsymbolsb inmiscellaneoussymbols inmiscellaneoussymbolsandarrows inmiscellaneoussymbolsandpictographs inmiscellaneoustechnical inmodi inmodifiertoneletters inmongolian inmongoliansupplement inmro inmultani inmusicalsymbols inmyanmar inmyanmarextendeda inmyanmarextendedb innabataean innagmundari innandinagari innewa innewtailue innko innoblock innumberforms innushu innyiakengpuachuehmong inogham inolchiki inoldhungarian inolditalic inoldnortharabian inoldpermic inoldpersian inoldsogdian inoldsoutharabian inoldturkic inolduyghur inopticalcharacterrecognition inoriya inornamentaldingbats inosage inosmanya inottomansiyaqnumbers inpahawhhmong inpalmyrene inpaucinhau inphagspa inphaistosdisc inphoenician inphoneticextensions inphoneticextensionssupplement inplayingcards inprivateusearea inpsalterpahlavi inrejang inruminumeralsymbols inrunic insamaritan insaurashtra inscriptionalpahlavi inscriptionalparthian insharada inshavian inshorthandformatcontrols insiddham insinhala insinhalaarchaicnumbers insmallformvariants insmallkanaextension insogdian insorasompeng insoyombo inspacingmodifierletters inspecials insundanese insundanesesupplement insuperscriptsandsubscripts insupplementalarrowsa insupplementalarrowsb insupplementalarrowsc insupplementalmathematicaloperators insupplementalpunctuation insupplementalsymbolsandpictographs insupplementaryprivateuseareaa insupplementaryprivateuseareab insuttonsignwriting insylotinagri insymbolsandpictographsextendeda insymbolsforlegacycomputing insyriac insyriacsupplement intagalog intagbanwa intags intaile intaitham intaiviet intaixuanjingsymbols intakri intamil intamilsupplement intangsa intangut intangutcomponents intangutsupplement intelugu inthaana inthai intibetan intifinagh intirhuta intoto intransportandmapsymbols inugaritic inunifiedcanadianaboriginalsyllabics inunifiedcanadianaboriginalsyllabicsextended inunifiedcanadianaboriginalsyllabicsextendeda invai invariationselectors invariationselectorssupplement invedicextensions inverticalforms invithkuqi inwancho inwarangciti inyezidi inyijinghexagramsymbols inyiradicals inyisyllables inzanabazarsquare inznamennymusicalnotation ital java javanese joinc joincontrol kaithi kali kana kannada katakana kawi kayahli khar kharoshthi khitansmallscript khmer khmr khoj khojki khudawadi kits knda kthi l lana lao laoo latin latn lc lepc lepcha letter letternumber limb limbu lina linb lineara linearb lineseparator lisu ll lm lo loe logicalorderexception lower lowercase lowercaseletter lt lu lyci lycian lydi lydian m mahajani mahj maka makasar malayalam mand mandaic mani manichaean marc marchen mark masaramgondi math mathsymbol mc me medefaidrin medf meeteimayek mend mendekikakui merc mero meroiticcursive meroitichieroglyphs miao mlym mn modi modifierletter modifiersymbol mong mongolian mro mroo mtei mult multani myanmar mymr n nabataean nagm nagmundari nand nandinagari narb nbat nchar nd newa newtailue nko nkoo nl no noncharactercodepoint nonspacingmark nshu number nushu nyiakengpuachuehmong oalpha odi ogam ogham ogrext oidc oids olchiki olck oldhungarian olditalic oldnortharabian oldpermic oldpersian oldsogdian oldsoutharabian oldturkic olduyghur olower omath openpunctuation oriya orkh orya osage osge osma osmanya other otheralphabetic otherdefaultignorablecodepoint othergraphemeextend otheridcontinue otheridstart otherletter otherlowercase othermath othernumber otherpunctuation othersymbol otheruppercase ougr oupper p pahawhhmong palm palmyrene paragraphseparator patsyn patternsyntax patternwhitespace patws pauc paucinhau pc pcm pd pe perm pf phag phagspa phli phlp phnx phoenician pi plrd po prependedconcatenationmark print privateuse prti ps psalterpahlavi punct punctuation qaac qaai qmark quotationmark radical regionalindicator rejang ri rjng rohg runic runr s samaritan samr sarb saur saurashtra sc sd sentenceterminal separator sgnw sharada shavian shaw shrd sidd siddham signwriting sind sinh sinhala sk sm so softdotted sogd sogdian sogo sora sorasompeng soyo soyombo space spaceseparator spacingmark sterm sund sundanese surrogate sylo sylotinagri symbol syrc syriac tagalog tagb tagbanwa taile taitham taiviet takr takri tale talu tamil taml tang tangsa tangut tavt telu telugu term terminalpunctuation tfng tglg thaa thaana thai tibetan tibt tifinagh tirh tirhuta titlecaseletter tnsa toto ugar ugaritic uideo unassigned unifiedideograph unknown upper uppercase uppercaseletter vai vaii variationselector vith vithkuqi vs wancho wara warangciti wcho whitespace word wspace xdigit xidc xidcontinue xids xidstart xpeo xposixpunct xsux yezi yezidi yi yiii z zanabazarsquare zanb zinh zl zp zs zyyy zzzz "

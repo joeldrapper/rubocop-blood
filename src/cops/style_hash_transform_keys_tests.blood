@@ -1,0 +1,85 @@
+namespace rn.cops.style_hash_transform_keys
+
+/// Each offense's message, and the source it corrects to.
+priv fn run_at(source: str, ruby: f64) -> Vec<(str, str)> needs { prism.C, std.sys.Env } {
+    let tree = prism.parse_latest(source)
+    assert tree.errors().is_empty()
+    let engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine = if ruby >= 3.3 { .Translation { it_blocks: ruby >= 3.4 } } else { .Whitequark(ruby) }
+    let cop = rn.cops.style_hash_transform_keys.hash_transform_method.Configured {
+        cop_name: COP_NAME.clone(),
+        side: .Keys,
+        correction_safe: false,
+        to_h_takes_block: ruby >= 2.6,
+        numblocks: ruby >= 2.7,
+        itblocks: ruby >= 3.4,
+        engine,
+    }
+    let file = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(source))
+    let offenses = rn.cops.style_hash_transform_keys.hash_transform_method.check(cop, rn.cops.nodes.NodeIndex.build(tree.node()), file, b"/x/t.rb")
+    offenses.sort_by({ a, b => a.begin.cmp(b.begin) })
+    let found: Vec<(str, str)> = []
+    for i in 0..offenses.len() {
+        assert !offenses[i].correction_safe
+        found.push((offenses[i].message.clone(), std.text.from_utf8_lossy(rn.testing.apply(source, offenses[i..i + 1]))))
+    }
+    move found
+}
+
+priv fn run(source: str) -> Vec<(str, str)> needs { prism.C, std.sys.Env } { run_at(source, 3.4) }
+
+test "each with object" {
+    provide { prism.C, std.sys.Host } {
+        assert run("{a: 1}.each_with_object({}) {|(k, v), h| h[foo(k)] = v}\n") == [("Prefer `transform_keys` over `each_with_object`.", "{a: 1}.transform_keys {|k| foo(k)}\n")]
+        assert run("{a: 1}.each_with_object({}) {|(k, v), h| h[k] = v}\n").is_empty()
+        assert run("{a: 1}.each_with_object({}) {|(k, v), h| h[h(k)] = v}\n").is_empty()
+        assert run("{a: 1}.each_with_object({}) {|(k, v), h| h[k.to_s(:h)] = v}\n").is_empty()
+        assert run("x.each_with_object({}) {|(k, v), h| h[foo(k)] = v}\n").is_empty()
+    }
+}
+
+test "map to h and brackets" {
+    provide { prism.C, std.sys.Host } {
+        assert run("x.to_h.map { |k, v| [k.to_s, v] }.to_h\n")[0].1 == "x.to_h.transform_keys { |k| k.to_s }\n"
+        assert run("Hash[x.to_h.map { |k, v| [k.to_s, v] }]\n")[0].1 == "x.to_h.transform_keys { |k| k.to_s }\n"
+        assert run("::Hash[x.to_h.map { |k, v| [k.to_s, v] }]\n")[0].1 == "h[x.to_h.transform_keys { |k| k.to_s }\n"
+        assert run("x.to_h.map { |k, v| [*k, v] }.to_h\n").is_empty()
+        assert run("x.to_h.map { |k, v| [k.to_s(v), v] }.to_h\n").is_empty()
+    }
+}
+
+test "to h block and versions" {
+    provide { prism.C, std.sys.Host } {
+        let block: str = "x.to_h.to_h { |k, v| [k.to_s, v] }\n"
+        assert run_at(block, 2.6)[0].1 == "x.to_h.transform_keys { |k| k.to_s }\n"
+        assert run_at(block, 2.5).is_empty()
+        // `it` is a plain block below Ruby 3.4.
+        let it_block: str = "Hash[x.group_by { it }.map { |k, v| [k.to_s, v] }]\n"
+        assert run_at(it_block, 3.3).len() == 1
+        assert run_at(it_block, 3.4).is_empty()
+        // A literal block on `to_h` keeps `.to_h`.
+        assert run("x.to_h.map { |k, v| [k.to_s, v] }.to_h { |a| a }\n")[0].1 == "x.to_h.transform_keys { |k| k.to_s }.to_h { |a| a }\n"
+    }
+}
+
+// `.to_h` stays when the `to_h` call is the body of a block whose call is `==` to
+// it in Parser's AST, however either is spelled.
+test "to h parent block equality" {
+    provide { prism.C, std.sys.Host } {
+        let outer: str = "x.to_h.map { |k, v| [k.to_s, v] }.to_h"
+        assert keeps_to_h("${outer} { x.to_h.map { |k, v| [k.to_s, v] }.to_h }\n")
+        assert keeps_to_h("${outer} { x.to_h.map { |k,v| [k.to_s,v] }.to_h }\n")
+        assert keeps_to_h("${outer} { x.to_h.map do |k, v| [k.to_s, v] end.to_h }\n")
+        assert !keeps_to_h("${outer} { x.to_h.map { |a, b| [a.to_s, b] }.to_h }\n")
+        assert !keeps_to_h("${outer} { (x).to_h.map { |k, v| [k.to_s, v] }.to_h }\n")
+        assert !keeps_to_h("${outer} { x.to_h.map { |k, v| [k.to_s, v] }&.to_h }\n")
+        // Literals compare by value.
+        assert keeps_to_h("x.to_h.map { |k, v| [k.to_s(0x10), v] }.to_h { x.to_h.map { |k, v| [k.to_s(16), v] }.to_h }\n")
+        assert !keeps_to_h("x.to_h.map { |k, v| [k.to_s(\"ab\"), v] }.to_h { x.to_h.map { |k, v| [k.to_s(\"a\" \"b\"), v] }.to_h }\n")
+    }
+}
+
+/// Whether the correction of the last offense, the inner one, keeps its `.to_h`.
+priv fn keeps_to_h(source: str) -> bool needs { prism.C, std.sys.Env } {
+    let found = run(source)
+    found[found.len() - 1].1.ends_with(".to_h }\n")
+}

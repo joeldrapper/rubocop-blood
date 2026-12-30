@@ -1,0 +1,114 @@
+namespace rn.cops.naming_variable_number
+
+pub const COP_NAME: str = "Naming/VariableNumber"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingVariableNumber), notes: "0 diffs (2026-12-05): spec corpus g01-g10 (53), default/* and src/* (7629), repo difftest, spec-suite difftest (94); stress: normalcase/snake_case/non_integer, CheckMethodNames/CheckSymbols off, AllowedIdentifiers, AllowedPatterns, Ruby 2.7 and 3.4 on rails/rubocop-rspec/mastodon and edge cases (quoted/multiline symbols, setters/operators, ivars/cvars/gvars, pattern captures, numbered params, CRLF, non-ASCII); class emitter and its NoMethodError reproduced; Preview disables it; no autocorrect upstream" }
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.NamingVariableNumber(Box.new(Configured {
+        style: rn.cops.mixins.configurable_numbering.NumberingStyle.from_config(options)?,
+        check_method_names: options.is_on("CheckMethodNames"),
+        check_symbols: options.is_on("CheckSymbols"),
+        allowed_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers.from_config(options, "AllowedIdentifiers")?,
+        allowed_patterns: rn.cops.util.allowed_patterns(options)?,
+    })))
+}
+
+pub struct Configured {
+    style: rn.cops.mixins.configurable_numbering.NumberingStyle
+    check_method_names: bool
+    check_symbols: bool
+    allowed_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers
+    allowed_patterns: Vec<rn.config.value.Regexp>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(rn.cops.util.variable_assignment.KINDS) {
+        if rn.cops.util.variable_assignment.of(nodes.node(id)) is .Some(variable)
+            && !cop.is_valid(variable.name)
+            && !(nodes.kind(id) == .LocalVariableTargetNode && rn.cops.util.variable_assignment.is_pattern_variable(nodes, id)) {
+            offenses.push(cop.offense(variable.location.start(), variable.location.end(), "variable"))
+        }
+    }
+    for (id, node) in nodes.of(.RequiredParameterNode) {
+        // `(a, *b)` in parameters: `b` is a `restarg`.
+        if nodes.parent(id) is .Some(parent) && nodes.kind(parent) == .SplatNode { continue }
+        if node.as_required_parameter_node() is .Some(parameter) && !cop.is_valid(parameter.name().as_slice()) {
+            let location = node.location()
+            offenses.push(cop.offense(location.start(), location.end(), "variable"))
+        }
+    }
+    if cop.check_method_names {
+        for (id, node) in nodes.of(.DefNode) {
+            if node.as_def_node() is .Some(def) && cop.check_method(def, id, file) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    if cop.check_symbols {
+        for (id, node) in nodes.of(.SymbolNode) {
+            if node.as_symbol_node() is .Some(symbol) && cop.check_symbol(symbol, id, nodes) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+/// `on_def`. Only a `defs` can be a class emitter, which `valid_name?` asks
+/// about after the format and before the allowed patterns.
+priv fn Configured.check_method(cop: Configured, def: prism.DefNode, id: u32, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    let name = def.name().as_slice()
+    if cop.style.matches(name) || cop.allowed_identifiers.include(name) { return .None }
+    let .Ok(emits_class) = rn.cops.mixins.configurable_formatting.class_emitter_method(file.nodes(), id) else {
+        let (line, column) = file.source.line_index().line_col(def.location().start())
+        file.cop_error(rn.cops.CopError {
+            cop: COP_NAME,
+            line: .Some(line),
+            column: .Some(column),
+            class: "NoMethodError",
+            message: "undefined method `defs_type?' for nil",
+        })
+        return .None
+    }
+    if emits_class || cop.is_allowed_by_pattern(name) { return .None }
+    .Some(cop.offense(def.name_loc().start(), def.name_loc().end(), "method name"))
+}
+
+/// `on_sym`.
+priv fn Configured.check_symbol(cop: Configured, symbol: prism.SymbolNode, id: u32, nodes: rn.cops.nodes.NodeIndex) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    let value = symbol.unescaped()
+    // Prism parses a quoted empty hash key (`{ "": value }`) as an empty
+    // symbol, and `:""` is a `dsym` in Parser.
+    if value.is_empty() || cop.is_valid(value) || is_pattern_key(nodes, id) { return .None }
+    let range = symbol.as_node().location()
+    let end = range.end()
+    if symbol.closing_loc() is .Some(closing) {
+        if rn.cops.util.parser_literal.is_dsym(symbol) { return .None }
+        // A label's range leaves out the colon.
+        if closing.as_slice().ends_with(b":") { end -= 1 }
+    }
+    .Some(cop.offense(range.start(), end, "symbol"))
+}
+
+/// Whether the symbol is the key of `in {a:}`, a `match_var` in Parser.
+priv fn is_pattern_key(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    let .Some(pair) = nodes.node(parent).as_assoc_node() else { return false }
+    pair.value().kind() == .ImplicitNode && nodes.parent(parent) is .Some(hash) && nodes.kind(hash) == .HashPatternNode
+}
+
+/// `allowed_identifier?(name) || valid_name?(node, name)`, without the class
+/// emitter.
+priv fn Configured.is_valid(cop: Configured, name: [u8]) -> bool needs { rx.Cache } {
+    cop.style.matches(name) || cop.allowed_identifiers.include(name) || cop.is_allowed_by_pattern(name)
+}
+
+/// `matches_allowed_pattern?(name)`.
+priv fn Configured.is_allowed_by_pattern(cop: Configured, name: [u8]) -> bool needs { rx.Cache } {
+    if cop.allowed_patterns.is_empty() { return false }
+    let text = std.text.from_utf8_lossy(name)
+    cop.allowed_patterns.any({ pattern => pattern.is_match(text) })
+}
+
+priv fn Configured.offense(cop: Configured, begin: u64, end: u64, identifier_type: str) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, "Use ${cop.style.name()} for ${identifier_type} numbers.", begin, end)
+}

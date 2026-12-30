@@ -1,0 +1,118 @@
+/// Differential harness (run by hand; it does nothing unless the variables are set): resolves the
+/// configuration of every directory listed in `$RN_DIFF_DIRS` through one
+/// store rooted at `$RN_DIFF_ROOT` and writes one bridge document per line
+/// (or `{"dir":..,"error":..}`) to `$RN_DIFF_OUT`, the same lines a batch
+/// run of `ruby/dump_config.rb`'s logic prints, so the two files can be
+/// compared byte for byte (`FORCE_DEFAULT` and `CONFIG_FILE` stand for
+/// `--force-default-config` and `-c`, `RN_DIFF_OPTS` is a comma-separated
+/// list of other options, `RN_DIFF_FILES` adds what each says of some files). Warnings go to `$RN_DIFF_OUT.stderr`, other output to `$RN_DIFF_OUT.stdout`.
+///
+///   RN_DIFF_ROOT=/repo RN_DIFF_DIRS=dirs.txt RN_DIFF_OUT=native.jsonl \
+///     RUBOCOP_NATIVE_RUBOCOP_HOME=$(gem contents rubocop -v 1.92.3 | ...) \
+///     blood test difftest_tests
+namespace rn.config.difftest
+
+priv fn end_log(move log: Mutex<Vec<rn.config.context.Printed>>) { let _ = Mutex.into_inner(move log) }
+
+priv fn error_line(dir: str, message: str) -> str {
+    let o = std.json.object()
+    o.push("dir", .Str(dir.clone()))
+    o.push("error", .Str(message.clone()))
+    o.finish().encode()
+}
+
+priv fn make_store(cwd: str) -> Result<rn.config.loader.ConfigStore, rn.config.error.ConfigError> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let opts = rn.config.context.ConfigOptions.new(cwd)
+    opts.force_default_config = std.sys.Env.var("FORCE_DEFAULT").is_some()
+    opts.config_file = std.sys.Env.var("CONFIG_FILE")
+    for o in (std.sys.Env.var("RN_DIFF_OPTS") ?? "").split(",") {
+        if o == "debug" { opts.debug = true }
+        if o == "preview" { opts.preview = .Some(true) }
+        if o == "no-preview" { opts.preview = .Some(false) }
+        if o == "enable-all-cops" { opts.enable_all_cops = true }
+        if o == "disable-all-cops" { opts.disable_all_cops = true }
+        if o == "ignore-parent-exclusion" { opts.ignore_parent_exclusion = true }
+        if o == "ignore-unrecognized-cops" { opts.ignore_unrecognized_cops = true }
+        if o == "unvalidated" { opts.validate = false }
+    }
+    rn.config.loader.ConfigStore.new(move opts)
+}
+
+priv fn line(mut store: rn.config.loader.ConfigStore, dir: str) -> str needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match store.for_dir(dir) {
+        .Ok(id) => {
+            let c = store.config(id)
+            let out = std.text.from_utf8_lossy(rn.config.bridge.bridge_document(c, .None)).trim_end().clone()
+            if std.sys.Env.var("RN_DIFF_FILES").is_some() { out.push(files_line(c, dir)) }
+            out
+        }
+        .Err(e) => error_line(dir, e.message)
+    }
+}
+
+priv fn bit(b: bool) -> str { if b { "1" } else { "0" } }
+
+/// What the configuration says of some files, and of every cop on them.
+priv fn files_line(c: rn.config.config.Config, dir: str) -> str needs { rx.Cache } {
+    let names: Vec<str> = ["lib/a.rb", "app/m.rb", ".hid/x.rb", "b.rb", "vendor/v/x.rb", "Gemfile", "CamelCase.rb", "x.gemspec"]
+    let files = [rn.config.pathutil.join(dir, n) for n in names]
+    let pending = std.text.join(["\"${n}\"" for n in c.pending_cops()], ", ")
+    let s = " preview=${c.preview(.None)} hidden=${c.possibly_include_hidden()} smart=${c.smart_loaded_path()} dis=${c.disabled_new_cops()} en=${c.enabled_new_cops()} pending=[${pending}] env"
+    for f in files { s.push(" ${bit(c.file_to_include(f))}${bit(c.file_to_exclude(f))}${bit(c.allowed_camel_case_file(f))}") }
+    for n in c.registry_names() {
+        let filter = c.cop_filter(n)
+        s.push(" ${n}=${bit(c.cop_supports_target_ruby(n))}${bit(c.cop_supports_target_rails(n))}${bit(filter.gems_ok())}${bit(c.cop_enabled_in_config(n))}${bit(c.missing_default_config_for(n))}")
+        for f in files { s.push(bit(c.filter_relevant_file(filter, f))) }
+    }
+    s
+}
+
+/// With `per_dir`, each directory gets its own store with that directory as
+/// the working directory (what `ruby/dump_config.rb DIR` does); otherwise
+/// one store rooted at `root` serves them all.
+priv fn dump(root: str, dirs: [str], per_dir: bool) -> Vec<str> needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    if per_dir {
+        for dir in dirs {
+            out.push(match move make_store(dir) {
+                .Ok(s) => line(mut s, dir)
+                .Err(e) => error_line(dir, e.message)
+            })
+        }
+        return out
+    }
+    match move make_store(root) {
+        .Ok(s) => {
+            for dir in dirs { out.push(line(mut s, dir)) }
+        }
+        .Err(e) => {
+            for dir in dirs { out.push(error_line(dir, e.message)) }
+        }
+    }
+    out
+}
+
+test "dump_configs" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        let .Some(out) = std.sys.Env.var("RN_DIFF_OUT") else { return }
+        let .Some(list) = std.sys.Env.var("RN_DIFF_DIRS") else { return }
+        let root = std.sys.Env.var("RN_DIFF_ROOT") ?? ""
+        let dirs: Vec<str> = []
+        for dir in std.sys.Fs.read_text(list)?.split("\n") {
+            if !dir.is_empty() { dirs.push(dir.clone()) }
+        }
+        let start = std.sys.Clock.now()
+        let lines = dump(root, dirs, std.sys.Env.var("RN_DIFF_PER_DIR").is_some())
+        let took = std.sys.Clock.now() - start
+        std.sys.Fs.write(out, std.bytes.of_str("${std.text.join(lines, "\n")}\n"))?
+        let texts = ["", ""]
+        log.with { mut l =>
+            for p in l { texts[if p.stream == .Stdout { 0 } else { 1 }].push(p.text) }
+        }
+        std.sys.Fs.write("${out}.stdout", std.bytes.of_str(texts[0]))?
+        std.sys.Fs.write("${out}.stderr", std.bytes.of_str(texts[1]))?
+        std.sys.Fs.write("${out}.time", std.bytes.of_str("${dirs.len()} dirs in ${took / 1000} us\n"))?
+    }
+}

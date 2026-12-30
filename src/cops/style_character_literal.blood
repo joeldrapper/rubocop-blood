@@ -1,0 +1,55 @@
+namespace rn.cops.style_character_literal
+
+pub const COP_NAME: str = "Style/CharacterLiteral"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleCharacterLiteral), notes: "Verified: 0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture" }
+
+const MSG: str = "Do not use the character literal - use string literal instead."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleCharacterLiteral(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes()) }
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.StringNode) {
+        let node = nodes.node(id)
+        if !is_character_literal(node) || is_in_regexp(nodes, id) { continue }
+        if character_offense(node.location(), source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn is_character_literal(node: prism.Node) -> bool {
+    node.as_string_node() is .Some(string) && string.opening_loc() is .Some(opening) && opening.as_slice() == b"?"
+}
+
+/// Strings inside a regexp are ignored.
+priv fn is_in_regexp(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let at = nodes.parent(id)
+    while at is .Some(ancestor) {
+        if nodes.kind(ancestor) is .InterpolatedRegularExpressionNode | .InterpolatedMatchLastLineNode { return true }
+        at = nodes.parent(ancestor)
+    }
+    false
+}
+
+priv fn character_offense(literal: prism.Location, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (begin, end) = (literal.start(), literal.end())
+    let size = source.line_index().char_len(begin, end)
+    if size < 2 || size > 3 { return .None }
+    let character = if source.encoding().is_binary() { source.raw[begin + 1..end].to_vec() } else { std.bytes.of_str(source.text(begin + 1, end)) }
+    // A special character like `\n`, and `'`, need double quotes.
+    let quote: u8 = if size == 3 || character == b"'" { '"' } else { '\'' }
+    let replacement: Vec<u8> = [quote]
+    replacement.push_bytes(character)
+    replacement.push(quote)
+    .Some(rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)]))
+}

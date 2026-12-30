@@ -1,0 +1,512 @@
+namespace rn.cops.layout_hash_alignment
+
+pub const COP_NAME: str = "Layout/HashAlignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutHashAlignment), notes: "0 offense or edit diffs against RuboCop 1.92.3 in plain, -a and -A runs across all 10 corpus variants and option tests. 157 spec examples, 4026 corpus offenses, 12 edge configs covering key, separator, table, multiple styles and all last-argument modes." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let ignored: Ignored = match options.str("EnforcedLastArgumentHashStyle") ?? "" {
+        "always_ignore" => .All
+        "ignore_explicit" => .Explicit
+        "ignore_implicit" => .Implicit
+        _ => .None
+    }
+    let is_fixed = config.cop_enabled_in_config("Layout/ArgumentAlignment") && rn.cops.mixins.alignment.other_cop_has(config, "Layout/ArgumentAlignment", "EnforcedStyle", "with_fixed_indentation")
+    .Ok(.LayoutHashAlignment(Box.new(Configured {
+        rockets: styles(options, "EnforcedHashRocketStyle")?,
+        colons: styles(options, "EnforcedColonStyle")?,
+        splats: [.KeywordSplat],
+        ignored,
+        is_fixed,
+    })))
+}
+
+/// The styles an option names, one or a list of them.
+priv fn styles(options: rn.config.config.CopConfig, key: str) -> Result<Vec<Style>, str> {
+    let found: Vec<Style> = []
+    match options.get(key) {
+        .Some(.Array(names)) => for name in names { add_style(mut found, key, name)? }
+        .Some(name) => add_style(mut found, key, name)?
+        .None => return .Err("unsupported $key nil")
+    }
+    .Ok(move found)
+}
+
+priv fn add_style(mut found: Vec<Style>, key: str, name: rn.config.value.Value) -> Result<(), str> {
+    let style: Style = match name.as_str() ?? "" {
+        "key" => .Key
+        "separator" => .Separator
+        "table" => .Table
+        _ => return .Err("unsupported $key ${name.inspect()}")
+    }
+    if !found.contains(style) { found.push(style) }
+    .Ok(())
+}
+
+pub struct Configured {
+    /// The styles to choose from for pairs with `=>`, and for those with `:`.
+    rockets: Vec<Style>
+    colons: Vec<Style>
+    splats: Vec<Style>
+    ignored: Ignored
+    /// `enforce_first_argument_with_fixed_indentation?`.
+    is_fixed: bool
+}
+
+/// The hashes to leave alone when they are the last argument of a call.
+@derive(Copy, Eq)
+enum Ignored {
+    None
+    All
+    /// Those with braces.
+    Explicit
+    /// Those without.
+    Implicit
+}
+
+@derive(Copy, Eq, std.Hash)
+enum Style {
+    Key
+    Separator
+    Table
+    KeywordSplat
+}
+
+priv fn Style.message(style: Style) -> str {
+    match style {
+        .Key => "Align the keys of a hash literal if they span more than one line."
+        .Separator => "Align the separators of a hash literal if they span more than one line."
+        .Table => "Align the keys and values of a hash literal if they span more than one line."
+        .KeywordSplat => "Align keyword splats with the rest of the hash if it spans more than one line."
+    }
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let checker = Checker {
+        cop,
+        file,
+        nodes: file.nodes(),
+        equality: rn.cops.util.parser_eq.ParserEq { stale_heredoc_hash: whitequark, ..rn.cops.util.parser_eq.ParserEq.for_file(file) },
+    }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in checker.nodes.ids_of_any([.HashNode, .KeywordHashNode]) {
+        if checker.check(id, mut offenses) is .Err(raised) { raised.report(file, COP_NAME, checker.nodes.node(id).location().start()) }
+    }
+    move offenses
+}
+
+@derive(Copy)
+struct Checker {
+    cop: view Configured
+    file: view rn.cops.FileContext
+    nodes: rn.cops.nodes.NodeIndex
+    /// Upstream keeps the deltas of nodes in a hash, where equal nodes are one.
+    equality: rn.cops.util.parser_eq.ParserEq
+}
+
+priv fn Checker.check(checker: Checker, id: u32, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.cops.util.ruby_name.Raised> needs { std.sys.Env } {
+    let hash = checker.nodes.node(id)
+    let lines = checker.file.source.line_index()
+    if lines.line_of(hash.location().start()) == lines.line_of(hash.location().end()) || checker.is_ignored(hash) { return .Ok(()) }
+    let elements = [checker.element(node) for node in rn.cops.util.children.of(hash)]
+    let .Some(first) = elements.find_index({ element => element.is_pair }) else { return .Ok(()) }
+    if checker.is_left_to_other_cops(hash, elements, first) { return .Ok(()) }
+    let has_table_layout = has_table_layout(elements, first)
+    if !is_checkable(checker.cop.rockets, has_table_layout) || !is_checkable(checker.cop.colons, has_table_layout) { return .Ok(()) }
+    checker.check_elements(elements, first, mut offenses)
+}
+
+/// Whether the hash is the last argument of a call, of a kind to ignore there.
+priv fn Checker.is_ignored(checker: Checker, hash: prism.Node) -> bool {
+    let is_kind_ignored = match checker.cop.ignored {
+        .None => false
+        .All => true
+        .Explicit => hash.kind() == .HashNode
+        .Implicit => hash.kind() == .KeywordHashNode
+    }
+    if !is_kind_ignored { return false }
+    let .Some(arguments) = checker.nodes.parent_node(hash.index()) else { return false }
+    if arguments.kind() != .ArgumentsNode || hash.end() != arguments.end() { return false }
+    let .Some(call) = checker.nodes.parent_node(arguments.index()) else { return false }
+    // A `&block` comes after it.
+    if arguments.end() < call.end() && call.t.at(arguments.end()).kind() == .BlockArgumentNode { return false }
+    !(call.kind() is .ReturnNode | .BreakNode | .NextNode) && !checker.is_match_write(call)
+}
+
+/// Whether the call is Parser's `match_with_lvasgn`.
+priv fn Checker.is_match_write(checker: Checker, call: prism.Node) -> bool {
+    checker.nodes.parent_node(call.index()) is .Some(parent) && parent.kind() == .MatchWriteNode
+}
+
+/// `autocorrect_incompatible_with_other_cops?`: whether the first pair is on a
+/// line with what comes before the hash in a call.
+priv fn Checker.is_left_to_other_cops(checker: Checker, hash: prism.Node, elements: [Element], first: u64) -> bool {
+    if !checker.cop.is_fixed { return false }
+    let .Some(parent) = checker.nodes.parent_node(hash.index()) else { return false }
+    let previous: Option<prism.Location> = .None
+    let call = parent
+    if parent.kind() == .ArgumentsNode {
+        for argument in rn.cops.util.children.of(parent) { if argument.end() == hash.index() { previous = .Some(argument.location()) } }
+        let .Some(owner) = checker.nodes.parent_node(parent.index()) else { return false }
+        call = owner
+    } else if hash.index() != parent.index() + 1 {
+        return false
+    }
+    if checker.is_match_write(call) { return false }
+    let .Some((begin, end)) = selector(call) else { return false }
+    if !elements[0].is_pair {
+        previous = if elements[0].node.as_assoc_splat_node() is .Some(splat) && splat.value() is .Some(value) { .Some(value.location()) } else { .None }
+    }
+    if previous is .Some(previous) {
+        begin = previous.start()
+        end = previous.end()
+    }
+    let lines = checker.file.source.line_index()
+    let line = lines.line_of(elements[first].range.begin.at)
+    lines.line_of(begin) == line || lines.line_of(end) == line
+}
+
+/// `loc.selector || loc.expression` of what is a `send` in Parser, or has one as
+/// its target.
+priv fn selector(node: prism.Node) -> Option<(u64, u64)> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            if call.message_loc() is .Some(message) { range(message) } else { .Some(rn.shapes.send_range(call)) }
+        }
+        .CallOperatorWriteNode => range(node.as_call_operator_write_node()?.message_loc()?)
+        .CallOrWriteNode => range(node.as_call_or_write_node()?.message_loc()?)
+        .CallAndWriteNode => range(node.as_call_and_write_node()?.message_loc()?)
+        .CallTargetNode => range(node.as_call_target_node()?.message_loc())
+        .IndexOperatorWriteNode => {
+            let index = node.as_index_operator_write_node()?
+            .Some((index.opening_loc().start(), index.closing_loc().end()))
+        }
+        .IndexOrWriteNode => {
+            let index = node.as_index_or_write_node()?
+            .Some((index.opening_loc().start(), index.closing_loc().end()))
+        }
+        .IndexAndWriteNode => {
+            let index = node.as_index_and_write_node()?
+            .Some((index.opening_loc().start(), index.closing_loc().end()))
+        }
+        .IndexTargetNode => {
+            let index = node.as_index_target_node()?
+            .Some((index.opening_loc().start(), index.closing_loc().end()))
+        }
+        _ => .None
+    }
+}
+
+priv fn range(location: prism.Location) -> Option<(u64, u64)> { .Some((location.start(), location.end())) }
+
+/// A `pair` or `kwsplat` of a hash.
+@derive(Copy)
+struct Element {
+    node: prism.Node
+    range: Range
+    is_pair: bool
+    /// The parts of a pair. A value that is left out is where its key is.
+    key: Range
+    operator: Range
+    value: Range
+    is_rocket: bool
+    /// `value_omission?`
+    is_omitted: bool
+}
+
+@derive(Copy)
+struct Range {
+    begin: Place
+    end: Place
+}
+
+@derive(Copy)
+struct Place {
+    at: u64
+    line: u64
+    column: i64
+}
+
+priv fn Range.is_multiline(range: Range) -> bool { range.begin.line != range.end.line }
+
+priv fn Checker.range(checker: Checker, begin: u64, end: u64) -> Range { Range { begin: checker.place(begin), end: checker.place(end) } }
+
+priv fn Checker.place(checker: Checker, at: u64) -> Place {
+    let (line, column) = checker.file.source.line_index().line_col(at)
+    Place { at, line, column: column.to_i64() }
+}
+
+priv fn Checker.element(checker: Checker, move node: prism.Node) -> Element {
+    let location = node.location()
+    let range = checker.range(location.start(), location.end())
+    let .Some(pair) = node.as_assoc_node() else { return Element { node, range, is_pair: false, key: range, operator: range, value: range, is_rocket: false, is_omitted: false } }
+    let (key, value) = (pair.key().location(), pair.value())
+    // The key of `a: 1` has the colon.
+    let (key_end, operator_end) = match pair.operator_loc() {
+        .Some(operator) => (key.end(), operator.end())
+        .None => (key.end() - 1, key.end())
+    }
+    let operator_begin = if pair.operator_loc() is .Some(operator) { operator.start() } else { key_end }
+    let key = checker.range(key.start(), key_end)
+    Element {
+        node,
+        range,
+        is_pair: true,
+        key,
+        operator: checker.range(operator_begin, operator_end),
+        value: if value.kind() == .ImplicitNode { key } else { checker.range(value.location().start(), value.location().end()) },
+        is_rocket: pair.operator_loc().is_some(),
+        is_omitted: location.as_slice().ends_with(b":"),
+    }
+}
+
+/// `same_line?`
+priv fn Element.shares_line(element: Element, other: Element) -> bool {
+    element.range.end.line == other.range.begin.line || element.range.begin.line == other.range.end.line
+}
+
+/// Whether one of the styles can be checked. The `key` style always can.
+priv fn is_checkable(styles: [Style], has_table_layout: bool) -> bool { std.slice.any(styles, { style => style == .Key || has_table_layout }) }
+
+/// `checkable_layout?` of the separator and table styles: every pair has lines of
+/// its own, and is laid out like the others.
+priv fn has_table_layout(elements: [Element], first: u64) -> bool {
+    if elements[first].is_omitted { return false }
+    let previous: Option<Element> = .None
+    for i in first..elements.len() {
+        let element = elements[i]
+        if !element.is_pair { continue }
+        if previous is .Some(previous) && previous.shares_line(element) { return false }
+        if element.is_rocket != elements[first].is_rocket || element.key.end.line != element.value.begin.line { return false }
+        // `pair_after_kwsplat_on_same_line?`, which allows it of the first pair.
+        if i > first && elements[i - 1].range.end.line == element.range.begin.line { return false }
+        previous = .Some(element)
+    }
+    true
+}
+
+/// How far the parts of an element are from where a style wants them, each part
+/// once those before it are moved.
+@derive(Copy)
+struct Deltas {
+    key: i64
+    separator: i64
+    value: i64
+}
+
+const Deltas.NONE: Deltas = Deltas { key: 0, separator: 0, value: 0 }
+
+priv fn Deltas.is_none(deltas: Deltas) -> bool { deltas.key == 0 && deltas.separator == 0 && deltas.value == 0 }
+
+/// What a style would report.
+struct Misaligned {
+    style: Style
+    elements: Vec<u64>
+    /// Whether an element would have to go beyond the start of its line.
+    is_impossible: bool
+}
+
+/// What `check_pairs` finds in a hash.
+struct Findings {
+    /// By style, in the order they came up.
+    styles: Vec<Misaligned>
+    /// The deltas by style and by node, the last of equal nodes counting.
+    deltas: Map<(Style, Vec<u8>), Deltas>
+}
+
+priv fn Checker.check_elements(checker: Checker, elements: [Element], first: u64, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.cops.util.ruby_name.Raised> needs { std.sys.Env } {
+    let table = Table.of(elements, first)
+    let findings = Findings { styles: [], deltas: Map.new() }
+    for style in checker.styles_of(elements[first]) { checker.note(mut findings, elements, first, style, first_pair_deltas(style, table, elements[first])) }
+    for i in 0..elements.len() {
+        let is_first = i == first
+        let begins_line = rn.cops.util.begins_its_line(checker.file.source, elements[i].range.begin.at)
+        for style in checker.styles_of(elements[i]) {
+            checker.note(mut findings, elements, i, style, deltas(style, table, elements[first], elements[i], is_first, begins_line))
+        }
+    }
+
+    for misaligned in findings.styles { if misaligned.style == .KeywordSplat { checker.report(findings, elements, misaligned, mut offenses)? } }
+    // The first of the styles with the fewest offenses, of those that can be
+    // had if there are any.
+    let has_possible = findings.styles.any({ found => found.style != .KeywordSplat && !found.is_impossible })
+    let best: Option<u64> = .None
+    for i in 0..findings.styles.len() {
+        if findings.styles[i].style == .KeywordSplat || (has_possible && findings.styles[i].is_impossible) { continue }
+        if best is .Some(b) && findings.styles[b].elements.len() <= findings.styles[i].elements.len() { continue }
+        best = .Some(i)
+    }
+    if best is .Some(best) { checker.report(findings, elements, findings.styles[best], mut offenses)? }
+    .Ok(())
+}
+
+/// `alignment_for`
+priv fn Checker.styles_of(checker: Checker, element: Element) -> [Style] {
+    if !element.is_pair { return checker.cop.splats }
+    if element.is_rocket { checker.cop.rockets } else { checker.cop.colons }
+}
+
+/// `check_delta`
+priv fn Checker.note(checker: Checker, mut findings: Findings, elements: [Element], i: u64, style: Style, deltas: Deltas) needs { std.sys.Env } {
+    let at = findings.styles.find_index({ found => found.style == style }) ?? findings.styles.len()
+    if at == findings.styles.len() { findings.styles.push(Misaligned { style, elements: [], is_impossible: false }) }
+    if deltas.is_none() { return }
+    if deltas.key < -elements[i].range.begin.column {
+        findings.styles[at].is_impossible = true
+        return
+    }
+    // The first pair can be here twice, which counts when styles are compared.
+    findings.styles[at].elements.push(i)
+    findings.deltas.insert((style, checker.fingerprint(elements[i].node)), deltas)
+}
+
+/// What is the same for the nodes that Parser has as equal.
+priv fn Checker.fingerprint(checker: Checker, node: prism.Node) -> Vec<u8> needs { std.sys.Env } {
+    if node.as_assoc_node() is .Some(pair) && pair.value().as_implicit_node() is .Some(implicit) {
+        // `a:` is equal to `a: a`.
+        let text = b"(pair ".to_vec()
+        text.push_bytes(checker.equality.sexp(pair.key()))
+        text.push(' ')
+        text.push_bytes(checker.equality.sexp(implicit.value()))
+        text.push(')')
+        return move text
+    }
+    checker.equality.sexp(node)
+}
+
+/// Where the `table` style wants the separators and the values.
+@derive(Copy)
+struct Table {
+    separator: i64
+    value: i64
+}
+
+priv fn Table.of(elements: [Element], first: u64) -> Table {
+    let (separator, key_width, delimiter_width) = (0i64, 0i64, 2i64)
+    for element in elements {
+        if !element.is_pair { continue }
+        if element.key.is_multiline() {
+            separator = std.num.max(separator, element.key.end.column + 1)
+        } else {
+            key_width = std.num.max(key_width, element.key.end.column - element.key.begin.column)
+        }
+        if element.is_rocket { delimiter_width = 4 }
+    }
+    if key_width > 0 { separator = std.num.max(separator, elements[first].range.begin.column + key_width + 1) }
+    Table { separator, value: separator + delimiter_width - 1 }
+}
+
+/// `deltas_for_first_pair`
+priv fn first_pair_deltas(style: Style, table: Table, first: Element) -> Deltas {
+    match style {
+        .Key => Deltas { key: 0, separator: key_separator_delta(first), value: key_value_delta(first) }
+        .Table => {
+            let separator = if first.is_rocket { table.separator - first.operator.begin.column } else { 0 }
+            Deltas { key: 0, separator, value: table_value_delta(table, first) - separator }
+        }
+        .Separator | .KeywordSplat => Deltas.NONE
+    }
+}
+
+priv fn deltas(style: Style, table: Table, first: Element, element: Element, is_first: bool, begins_line: bool) -> Deltas {
+    match style {
+        .Key => {
+            if !begins_line { return Deltas.NONE }
+            Deltas { key: left_delta(first, element), separator: key_separator_delta(element), value: key_value_delta(element) }
+        }
+        .KeywordSplat => if begins_line { Deltas { key: left_delta(first, element), ..Deltas.NONE } } else { Deltas.NONE }
+        .Table => {
+            if !is_first && !begins_line { return Deltas.NONE }
+            in_order(element, left_delta(first, element), table.separator - element.operator.begin.column, table_value_delta(table, element))
+        }
+        .Separator => {
+            if (!is_first && !begins_line) || first.key.is_multiline() || element.key.is_multiline() { return Deltas.NONE }
+            let has_own_line = !first.shares_line(element)
+            let key = if has_own_line { first.key.end.column - element.key.end.column } else { 0 }
+            let separator = if has_own_line && first.is_rocket { first.operator.begin.column - element.operator.begin.column } else { 0 }
+            let value = if is_first || element.is_omitted { 0 } else { first.operator.end.column + 1 - element.value.begin.column }
+            in_order(element, key, separator, value)
+        }
+    }
+}
+
+/// The deltas of a pair, given how far each part is from its place now. The key
+/// takes the others along, unless it has several lines; only `=>` is moved away
+/// from the key.
+priv fn in_order(element: Element, key: i64, separator: i64, value: i64) -> Deltas {
+    let shift = if element.key.is_multiline() { 0 } else { key }
+    let separator = if element.is_rocket { separator - shift } else { 0 }
+    Deltas { key, separator, value: value - shift - separator }
+}
+
+/// `key_delta` between the beginnings of two elements.
+priv fn left_delta(first: Element, element: Element) -> i64 {
+    if first.shares_line(element) { 0 } else { first.key.begin.column - element.key.begin.column }
+}
+
+/// In the `key` style, a separator is one space after its key and a value one
+/// space after that.
+priv fn key_separator_delta(pair: Element) -> i64 {
+    if pair.is_rocket { pair.key.end.column + 1 - pair.operator.begin.column } else { 0 }
+}
+
+priv fn key_value_delta(pair: Element) -> i64 {
+    if pair.is_omitted || pair.key.begin.line != pair.value.begin.line { 0 } else { pair.operator.end.column + 1 - pair.value.begin.column }
+}
+
+priv fn table_value_delta(table: Table, pair: Element) -> i64 { if pair.is_omitted { 0 } else { table.value - pair.value.begin.column } }
+
+/// `register_offenses_with_format`
+priv fn Checker.report(checker: Checker, findings: Findings, elements: [Element], misaligned: Misaligned, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.cops.util.ruby_name.Raised> needs { std.sys.Env } {
+    let last: Option<u64> = .None
+    for i in misaligned.elements {
+        // The first pair, if it is here twice, is so in a row.
+        if last == .Some(i) { continue }
+        last = .Some(i)
+        let element = elements[i]
+        let (begin, end) = (element.range.begin.at, element.range.end.at)
+        let offense = rn.offense.Offense.new(COP_NAME, misaligned.style.message().clone(), begin, end)
+        // The correction is that of the first style there is for the element,
+        // whichever style is reported.
+        if checker.file.enabled_lines(COP_NAME, begin, end) && findings.deltas.get_cloned((checker.styles_of(element)[0], checker.fingerprint(element.node))) is .Some(deltas) {
+            let corrector = checker.correct(element, deltas).map_err({ move error => raised(error) })?
+            if !corrector.is_empty() { offense = offense.corrected_with(move corrector) }
+        }
+        offenses.push(move offense)
+    }
+    .Ok(())
+}
+
+priv fn raised(error: rn.corrector.CorrectorError) -> rn.cops.util.ruby_name.Raised {
+    match error {
+        .Clobbering => rn.cops.util.ruby_name.Raised { class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" }
+        .OutOfBounds => rn.cops.util.ruby_name.Raised { class: "IndexError", message: "The range is outside the bounds of the source" }
+    }
+}
+
+/// `correct_node`
+priv fn Checker.correct(checker: Checker, element: Element, deltas: Deltas) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(checker.file.source.raw.len())
+    if element.is_pair && !element.is_omitted {
+        checker.adjust(mut corrector, deltas.key, element.key)?
+        checker.adjust(mut corrector, deltas.separator, element.operator)?
+        checker.adjust(mut corrector, deltas.value, element.value)?
+    } else {
+        checker.adjust(mut corrector, deltas.key, element.range)?
+    }
+    .Ok(move corrector)
+}
+
+/// Moves what is at the range by `delta` columns.
+priv fn Checker.adjust(checker: Checker, mut corrector: rn.corrector.Corrector, delta: i64, range: Range) -> Result<(), rn.corrector.CorrectorError> {
+    let begin = range.begin.at
+    if delta > 0 { return corrector.insert_before(begin, range.end.at, std.bytes.of_str(" ".repeat(delta.to_u64()))) }
+    if delta == 0 { return .Ok(()) }
+    let from = checker.file.source.line_index().char_offset(begin).to_i64() + delta
+    if from < 0 { return .Err(.OutOfBounds) }
+    corrector.remove(rn.cops.util.byte_at_char(checker.file.source, from.to_u64()), begin)
+}

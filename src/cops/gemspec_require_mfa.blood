@@ -1,0 +1,214 @@
+namespace rn.cops.gemspec_require_mfa
+
+pub const COP_NAME: str = "Gemspec/RequireMFA"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.GemspecRequireMfa), notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini-corpus), fixtures with TargetRubyVersion 2.6/3.4 and Include/Severity overrides for outer blocks, lambdas/super/zsuper/numbered/it blocks, masgn/`.[]=` shapes, dstr/dsym/heredoc keys, shorthand pairs, kwsplat-only hash TypeError, CRLF, iso-8859-1 (non-ASCII block variable), directives" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "`metadata['rubygems_mfa_required']` must be set to `'true'`."
+const KEY: [u8] = b"rubygems_mfa_required"
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.GemspecRequireMfa(Box.new(Configured { options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options.from_config(config) })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let specifications = [id for (id, call) in nodes.calls() if rn.cops.gemspec_attribute_assignment.gemspec_help.gem_specification_call(call).is_some()]
+    if specifications.is_empty() { return [] }
+
+    let writes = metadata_writes(nodes)
+    let offenses: Vec<rn.offense.Offense> = []
+    // Any block around a gemspec is checked, and one place is only reported once.
+    let reported: Set<(u64, u64)> = Set.new()
+    for id in nodes.ids_of_any([.CallNode, .SuperNode, .ForwardingSuperNode, .LambdaNode]) {
+        let .Some(first) = specifications.find_index({ specification => nodes.contains(id, specification) }) else { continue }
+        let .Some(block) = cop.block(nodes.node(id)) else { continue }
+        let inner = [write for write in writes if nodes.contains(id, write.id)]
+        let metadata = first_value(inner)
+        let mfa: Option<MfaValue> = match metadata {
+            .Some(metadata) => mfa_value(nodes, metadata)
+            .None => .None
+        }
+        if mfa is .Some(mfa) {
+            if mfa.is_true || !reported.insert((mfa.begin, mfa.end)) { continue }
+            offenses.push(rn.offense.Offense.new(COP_NAME, MSG.clone(), mfa.begin, mfa.end).corrected_by([rn.offense.Edit.replace(mfa.begin, mfa.end, b"'true'".to_vec())]))
+            continue
+        }
+        if !reported.insert((block.begin, block.end)) { continue }
+        let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+        if metadata is .Some(metadata) {
+            if !add_pair(mut corrector, metadata) && file.enabled_lines(COP_NAME, block.begin, block.end) {
+                let (line, column) = file.source.line_index().line_col(block.begin)
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "TypeError", message: "Expected a Parser::Source::Range, Comment or RuboCop::AST::Node, got NilClass" })
+                continue
+            }
+        } else {
+            let specification = nodes.node(specifications[first])
+            add_directive(mut corrector, directive(specification, file.source), inner, block)
+        }
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), block.begin, block.end)
+        offenses.push(if corrector.is_empty() { move offense } else { offense.corrected_with(move corrector) })
+    }
+    move offenses
+}
+
+/// A Parser `block`.
+@derive(Copy)
+struct Block {
+    begin: u64
+    end: u64
+    /// Its `end` or `}`.
+    closing: prism.Location
+}
+
+priv fn Configured.block(cop: Configured, node: prism.Node) -> Option<Block> {
+    if !rn.cops.util.blocks.is_plain_block(node, cop.options.numbered_parameters, cop.options.it_parameter) { return .None }
+    let (_, closing) = rn.cops.util.blocks.delimiters_of(node)?
+    .Some(Block { begin: node.location().start(), end: closing.end(), closing })
+}
+
+/// `metadata = value` or `metadata[key] = value` on any receiver.
+@derive(Copy)
+struct MetadataWrite {
+    id: u32
+    /// What `metadata` captures: the hash, or the value for the MFA key.
+    value: Option<prism.Node>
+    /// `metadata_assignment`: whether the key is a `str` or `sym`, if there is one.
+    is_assignment: bool
+    begin: u64
+    end: u64
+}
+
+priv fn metadata_writes(nodes: rn.cops.nodes.NodeIndex) -> Vec<MetadataWrite> {
+    let writes: Vec<MetadataWrite> = []
+    for id in nodes.ids_of_any([.CallNode, .IndexTargetNode]) { if metadata_write(nodes.node(id)) is .Some(write) { writes.push(write) } }
+    move writes
+}
+
+priv fn metadata_write(node: prism.Node) -> Option<MetadataWrite> {
+    if node.as_index_target_node() is .Some(target) {
+        let block: Option<prism.Node> = match target.block() {
+            .Some(block) => .Some(block.as_node())
+            .None => .None
+        }
+        return indexed_write(node, target.receiver(), rn.cops.util.parser_eq.parser_args(target.arguments(), block), node.location().end())
+    }
+    let call = node.as_call_node()?
+    let name = call.name().as_slice()
+    if name != b"metadata=" && name != b"[]=" || call.is_safe_navigation() { return .None }
+    let arguments = rn.cops.util.arguments.all(call)
+    let (begin, end) = rn.shapes.send_range(call)
+    if name == b"[]=" { return indexed_write(node, call.receiver()?, arguments, end) }
+    if arguments.len() != 1 { return .None }
+    .Some(MetadataWrite { id: node.index(), value: .Some(arguments[0]), is_assignment: true, begin, end })
+}
+
+/// `(send (send _ :metadata) :[]= key value)`
+priv fn indexed_write(node: prism.Node, receiver: prism.Node, move arguments: Vec<prism.Node>, end: u64) -> Option<MetadataWrite> {
+    if arguments.len() != 2 || !is_metadata(receiver) { return .None }
+    let key = arguments[0]
+    let is_assignment = rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(key) || is_sym(key)
+    let value: Option<prism.Node> = if is_mfa_key(key) { .Some(arguments[1]) } else { .None }
+    if !is_assignment && value.is_none() { return .None }
+    .Some(MetadataWrite { id: node.index(), value, is_assignment, begin: node.location().start(), end })
+}
+
+/// `(send _ :metadata)`
+priv fn is_metadata(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    call.name().as_slice() == b"metadata" && !call.is_safe_navigation() && call.arguments().is_none() && call.block().is_none()
+}
+
+priv fn is_mfa_key(node: prism.Node) -> bool {
+    is_str(node, KEY) || node.as_symbol_node() is .Some(symbol) && symbol.unescaped() == KEY && is_sym(node)
+}
+
+/// `(str value)`
+priv fn is_str(node: prism.Node, value: [u8]) -> bool {
+    node.as_string_node() is .Some(string) && string.unescaped() == value && rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(node)
+}
+
+/// `(sym _)`
+priv fn is_sym(node: prism.Node) -> bool { node.as_symbol_node() is .Some(symbol) && !rn.cops.util.parser_literal.is_dsym(symbol) }
+
+/// `metadata(node)`
+priv fn first_value(writes: [MetadataWrite]) -> Option<prism.Node> {
+    for write in writes { if write.value.is_some() { return write.value } }
+    .None
+}
+
+/// What the gemspec sets the MFA key to.
+@derive(Copy)
+struct MfaValue {
+    begin: u64
+    end: u64
+    is_true: bool
+}
+
+/// `mfa_value`: the metadata itself if it is a `str`, or else the value of the
+/// first pair in it that has the key.
+priv fn mfa_value(nodes: rn.cops.nodes.NodeIndex, metadata: prism.Node) -> Option<MfaValue> {
+    if rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(metadata) { return .Some(value_of(metadata, metadata.location())) }
+    for id in metadata.index()..metadata.end() {
+        let .Some(pair) = nodes.node(id).as_assoc_node() else { continue }
+        let (key, value) = (pair.key(), pair.value())
+        if !is_mfa_key(key) { continue }
+        if value.kind() != .ImplicitNode { return .Some(value_of(value, value.location())) }
+        // `in {rubygems_mfa_required:}` has a `match_var`, not a `pair`.
+        if nodes.parent_node(id) is .Some(parent) && parent.kind() == .HashPatternNode { continue }
+        return .Some(value_of(value, if key.as_symbol_node() is .Some(name) { name.content_loc() } else { value.location() }))
+    }
+    .None
+}
+
+priv fn value_of(node: prism.Node, range: prism.Location) -> MfaValue { MfaValue { begin: range.start(), end: range.end(), is_true: is_str(node, b"true") } }
+
+/// Adds the key to the metadata, if that is a hash. It is false where upstream
+/// raises, looking for the brace of a hash without braces or pairs.
+priv fn add_pair(mut corrector: rn.corrector.Corrector, metadata: prism.Node) -> bool {
+    let .Some(elements) = rn.shapes.hash_elements(metadata) else { return true }
+    for back in 1..=elements.len() {
+        let element = elements.at(elements.len() - back)
+        if element.kind() != .AssocNode { continue }
+        let _ = corrector.insert_after(element.location().start(), element.location().end(), b",\n'rubygems_mfa_required' => 'true'")
+        return true
+    }
+    let .Some(hash) = metadata.as_hash_node() else { return false }
+    let brace = hash.closing_loc()
+    let _ = corrector.insert_before(brace.start(), brace.end(), b"'rubygems_mfa_required' => 'true'")
+    true
+}
+
+/// `spec.metadata['rubygems_mfa_required'] = 'true'`, with the block's variable,
+/// which is UTF-8 in Parser.
+priv fn directive(specification: prism.Node, source: rn.source.SourceFile) -> Vec<u8> {
+    let directive: Vec<u8> = []
+    if specification.as_call_node() is .Some(call) && rn.cops.gemspec_attribute_assignment.gemspec_help.gem_specification_call(call) is .Some(specification) {
+        directive = rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(source, specification.block_var, false)
+    }
+    directive.push_str(".metadata['rubygems_mfa_required'] = 'true'")
+    move directive
+}
+
+/// Adds the directive after the last assignment of metadata, or at the end of the
+/// block.
+priv fn add_directive(mut corrector: rn.corrector.Corrector, directive: [u8], writes: [MetadataWrite], block: Block) {
+    for back in 1..=writes.len() {
+        let write = writes[writes.len() - back]
+        if !write.is_assignment { continue }
+        let text = b"\n".to_vec()
+        text.push_bytes(directive)
+        let _ = corrector.insert_after(write.begin, write.end, text)
+        return
+    }
+    let text = directive.to_vec()
+    text.push('\n')
+    let _ = corrector.insert_before(block.closing.start(), block.closing.end(), text)
+}

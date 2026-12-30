@@ -1,0 +1,57 @@
+namespace rn.cops.naming_heredoc_delimiter_naming
+
+pub const COP_NAME: str = "Naming/HeredocDelimiterNaming"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingHeredocDelimiterNaming), notes: "0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; default repos with ForbiddenDelimiters as strings, [], nil, and mixed regexps (with options) and strings; edge cases (empty, quoted, backtick, interpolated, nested, CRLF, ISO-8859-1, non-ASCII and non-word delimiters). A non-array ForbiddenDelimiters or an invalid regexp goes to the bridge (upstream raises)" }
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let forbidden: Vec<rn.config.value.Regexp> = []
+    match options.get("ForbiddenDelimiters") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => {}
+        .Some(.Array(list)) => for value in list { forbidden.push(pattern(value)?) }
+        .Some(other) => return .Err("unsupported ForbiddenDelimiters ${other.inspect()}")
+    }
+    // `Heredoc::OPENING_DELIMITER`
+    let opening = rx.ruby("(<<[~-]?)['\"`]?([^'\"`]+)['\"`]?", 0)
+    .Ok(.NamingHeredocDelimiterNaming(Box.new(Configured { opening, forbidden })))
+}
+
+priv fn pattern(value: rn.config.value.Value) -> Result<rn.config.value.Regexp, str> needs { rx.Cache } {
+    let regexp = match value {
+        .Regexp(regexp) => regexp.clone()
+        .Str(source) => rn.config.value.Regexp.new(source.clone(), 0)
+        other => return .Err("unsupported ForbiddenDelimiters entry ${other.inspect()}")
+    }
+    if regexp.compiled().is_none() { return .Err("invalid ForbiddenDelimiters entry ${regexp.source}") }
+    .Ok(move regexp)
+}
+
+pub struct Configured {
+    opening: rx.Regex
+    /// `ForbiddenDelimiters`.
+    forbidden: Vec<rn.config.value.Regexp>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        let .Some(heredoc) = rn.cops.util.heredoc.heredoc(nodes.node(id)) else { continue }
+        if cop.is_meaningful(heredoc.opening.as_slice()) { continue }
+        let is_empty = heredoc.body == heredoc.closing.start()
+        let (begin, end) = if is_empty { (heredoc.opening.start(), heredoc.opening.end()) } else { heredoc.terminator() }
+        offenses.push(rn.offense.Offense.new(COP_NAME, "Use meaningful heredoc delimiters.", begin, end))
+    }
+    move offenses
+}
+
+/// `meaningful_delimiters?`: the delimiter has a word character, which is ASCII
+/// only, and is not forbidden.
+priv fn Configured.is_meaningful(cop: Configured, opening: [u8]) -> bool needs { rx.Cache } {
+    let opening = std.text.from_utf8_lossy(opening)
+    let .Some(captures) = cop.opening.captures(opening) else { return false }
+    let .Some((from, to)) = captures.pos(2) else { return false }
+    let delimiter = opening[from..to]
+    if !std.slice.any(std.bytes.of_str(delimiter), { b => rn.unicode.is_ascii_word(b.to_u32()) }) { return false }
+    !cop.forbidden.any({ pattern => pattern.is_match(delimiter) })
+}

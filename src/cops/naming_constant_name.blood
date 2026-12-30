@@ -1,0 +1,168 @@
+namespace rn.cops.naming_constant_name
+
+pub const COP_NAME: str = "Naming/ConstantName"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingConstantName), notes: "0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config, and TargetRubyVersion 3.4 for itblock), edge cases (or_asgn parents, masgn/rescue/for targets, numblock/itblock, literal receivers, if branches) at Ruby 2.6/2.7/3.4. No options, no autocorrect." }
+
+pub const MSG: str = "Use SCREAMING_SNAKE_CASE for constants."
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let whitequark = config.parser_engine() == "parser_whitequark"
+    .Ok(.NamingConstantName(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block(), whitequark })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Parser emits `numblock` for `_1` blocks (target Ruby 2.7+).
+    numblock: bool
+    /// Parser emits `itblock` for `it` blocks (target Ruby 3.4+).
+    itblock: bool
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    // Where the constant writes that are the direct value of an or-write start:
+    // their Parser parent is an `or_asgn`, which is checked instead.
+    let or_values: Set<u64> = Set.new()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([
+        .ConstantWriteNode, .ConstantPathWriteNode, .ConstantOrWriteNode, .ConstantPathOrWriteNode,
+        .ConstantAndWriteNode, .ConstantPathAndWriteNode, .ConstantOperatorWriteNode, .ConstantPathOperatorWriteNode,
+        .ConstantTargetNode, .ConstantPathTargetNode, .LocalVariableOrWriteNode, .InstanceVariableOrWriteNode,
+        .ClassVariableOrWriteNode, .GlobalVariableOrWriteNode, .CallOrWriteNode, .IndexOrWriteNode,
+    ]) {
+        let node = nodes.node(id)
+        let written = written_constant(node)
+        if written is .Some((name, value)) {
+            let direct = node.kind() == .ConstantWriteNode || node.kind() == .ConstantPathWriteNode
+            if !(direct && or_values.contains(node.location().start())) && !cop.is_allowed(value) && !is_snake_case(file.source, name) {
+                offenses.push(rn.offense.Offense.new(COP_NAME, MSG.clone(), name.start(), name.end()))
+            }
+        }
+        if or_value(node) is .Some(value) && (value.kind() == .ConstantWriteNode || value.kind() == .ConstantPathWriteNode) {
+            let _ = or_values.insert(value.location().start())
+        }
+    }
+    move offenses
+}
+
+/// Where the name of the constant `node` assigns is, and the value of an
+/// assignment that has one of its own (`=` and `||=`).
+priv fn written_constant(node: prism.Node) -> Option<(prism.Location, Option<prism.Node>)> {
+    if node.as_constant_write_node() is .Some(n) { return .Some((n.name_loc(), .Some(n.value()))) }
+    if node.as_constant_path_write_node() is .Some(n) { return .Some((n.target().name_loc(), .Some(n.value()))) }
+    if node.as_constant_or_write_node() is .Some(n) { return .Some((n.name_loc(), .Some(n.value()))) }
+    if node.as_constant_path_or_write_node() is .Some(n) { return .Some((n.target().name_loc(), .Some(n.value()))) }
+    if node.as_constant_and_write_node() is .Some(n) { return .Some((n.name_loc(), .None)) }
+    if node.as_constant_path_and_write_node() is .Some(n) { return .Some((n.target().name_loc(), .None)) }
+    if node.as_constant_operator_write_node() is .Some(n) { return .Some((n.name_loc(), .None)) }
+    if node.as_constant_path_operator_write_node() is .Some(n) { return .Some((n.target().name_loc(), .None)) }
+    if node.kind() == .ConstantTargetNode { return .Some((node.location(), .None)) }
+    .Some((node.as_constant_path_target_node()?.name_loc(), .None))
+}
+
+/// The value of an `or_asgn`.
+priv fn or_value(node: prism.Node) -> Option<prism.Node> {
+    if node.as_constant_or_write_node() is .Some(n) { return .Some(n.value()) }
+    if node.as_constant_path_or_write_node() is .Some(n) { return .Some(n.value()) }
+    if node.as_local_variable_or_write_node() is .Some(n) { return .Some(n.value()) }
+    if node.as_instance_variable_or_write_node() is .Some(n) { return .Some(n.value()) }
+    if node.as_class_variable_or_write_node() is .Some(n) { return .Some(n.value()) }
+    if node.as_global_variable_or_write_node() is .Some(n) { return .Some(n.value()) }
+    if node.as_call_or_write_node() is .Some(n) { return .Some(n.value()) }
+    .Some(node.as_index_or_write_node()?.value())
+}
+
+/// `SNAKE_CASE = /^[[:digit:][:upper:]_]+$/`.
+priv fn is_snake_case(source: rn.source.SourceFile, name: prism.Location) -> bool {
+    let text = source.text(name.start(), name.end())
+    if text.is_empty() { return false }
+    for c in text.chars() {
+        let scalar = c + 0u32
+        if scalar != '_' && !rn.unicode.is_digit(scalar) && !rn.unicode.is_upper(scalar) { return false }
+    }
+    true
+}
+
+/// `allowed_assignment?(value)`
+priv fn Configured.is_allowed(cop: Configured, value: Option<prism.Node>) -> bool {
+    let .Some(value) = value else { return false }
+    if value.as_call_node() is .Some(call) {
+        if cop.whitequark && rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((operand, _)) {
+            return cop.is_allowed(.Some(operand))
+        }
+        // A literal block: `block`, or a `numblock`/`itblock` (which is neither
+        // `block` nor `send`).
+        if rn.shapes.literal_block(call) is .Some(block) { return cop.is_plain_block(block) }
+        // `send` (not `csend`): no receiver, or a non-literal one.
+        if call.is_safe_navigation() { return false }
+        return !(call.receiver() is .Some(receiver) && cop.is_literal_receiver(receiver))
+    }
+    if value.as_lambda_node() is .Some(lambda) {
+        return rn.cops.util.blocks.has_plain_parameters(lambda.parameters(), cop.numblock, cop.itblock)
+    }
+    if value.as_super_node() is .Some(call) {
+        return call.block() is .Some(block) && block.as_block_node() is .Some(literal) && cop.is_plain_block(literal)
+    }
+    if value.as_forwarding_super_node() is .Some(call) {
+        return call.block() is .Some(block) && cop.is_plain_block(block)
+    }
+    match value.kind() {
+        // `const`, `casgn`
+        .ConstantReadNode | .ConstantPathNode | .SourceEncodingNode | .ConstantWriteNode | .ConstantPathWriteNode => true
+        // `if` with a `const` branch
+        .IfNode | .UnlessNode => has_const_branch(value)
+        _ => false
+    }
+}
+
+/// Whether the block is a Parser `block`, not a `numblock`/`itblock`.
+priv fn Configured.is_plain_block(cop: Configured, block: prism.BlockNode) -> bool {
+    rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.numblock, cop.itblock)
+}
+
+/// `Node#literal?`
+priv fn is_literal(node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SourceFileNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceLineNode => true
+        .SymbolNode | .InterpolatedSymbolNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode => true
+        .ArrayNode | .HashNode | .RangeNode | .TrueNode | .FalseNode | .NilNode => true
+        _ => false
+    }
+}
+
+/// `{(send literal? ...) (send (begin literal?) ...)}` on the receiver.
+priv fn Configured.is_literal_receiver(cop: Configured, receiver: prism.Node) -> bool {
+    if is_literal(receiver) { return true }
+    let .Some(inner) = rn.cops.util.parenthesized.only_child(receiver) else { return false }
+    // parser_whitequark folds a spaced sign into the literal in parentheses.
+    is_literal(inner) || (cop.whitequark && inner.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some())
+}
+
+/// Whether one of `IfNode#branches` is a `const`.
+priv fn has_const_branch(node: prism.Node) -> bool {
+    if node.as_if_node() is .Some(conditional) {
+        if is_const_branch(conditional.statements()) { return true }
+        let .Some(subsequent) = conditional.subsequent() else { return false }
+        if subsequent.as_else_node() is .Some(other) { return is_const_branch(other.statements()) }
+        // `elsif`: its own branches.
+        return has_const_branch(subsequent)
+    }
+    let .Some(conditional) = node.as_unless_node() else { return false }
+    is_const_branch(conditional.statements()) ||
+        (conditional.else_clause() is .Some(other) && is_const_branch(other.statements()))
+}
+
+/// Whether a branch is a single `const`.
+priv fn is_const_branch(statements: Option<prism.StatementsNode>) -> bool {
+    let .Some(statements) = statements else { return false }
+    let body = statements.body()
+    if body.len() != 1 { return false }
+    match body.at(0).kind() {
+        .ConstantReadNode | .ConstantPathNode | .SourceEncodingNode => true
+        _ => false
+    }
+}

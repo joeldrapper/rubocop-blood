@@ -1,0 +1,80 @@
+namespace rn.cops.lint_mixed_regexp_capture_types
+
+pub const COP_NAME: str = "Lint/MixedRegexpCaptureTypes"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintMixedRegexpCaptureTypes), notes: "0 diffs: spec corpus, 5 repos (own and default config), Ruby 2.7/3.4 edge-case files; regexp_parser emulation fuzzed against regexp_parser 2.13.4 (3.4M generated regexps, all 6.5k corpus regexps). No options." }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintMixedRegexpCaptureTypes(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.RegularExpressionNode, .MatchLastLineNode, .InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode]) {
+        let node = nodes.node(id)
+        let range = node.location()
+        if may_mix(range.as_slice()) && mixes_captures(node, file.source) is .Some(true) {
+            offenses.push(rn.offense.Offense.warning(COP_NAME, "Do not mix named captures and numbered captures in a Regexp literal.", range.start(), range.end()))
+        }
+    }
+    move offenses
+}
+
+/// Whether the source has what starts a named group, `(?<` or `(?'`, and what
+/// starts a numbered one, a `(` without a `?`. The text that is parsed can
+/// only have less: just the parentheses that hold it are not in it.
+priv fn may_mix(source: [u8]) -> bool {
+    let named = false
+    let numbered = false
+    let at = std.bytes.find_byte(source, 0, source.len(), '(')
+    while at + 1 < source.len() && !(named && numbered) {
+        if source[at + 1] != '?' { numbered = true } else if at + 2 < source.len() && (source[at + 2] == '<' || source[at + 2] == '\'') { named = true }
+        at = std.bytes.find_byte(source, at + 1, source.len(), '(')
+    }
+    named && numbered
+}
+
+/// `None` where upstream has no tree to look at: the regexp has a `#{}`, an
+/// encoding flag that regexp_parser does not know, or a syntax error.
+priv fn mixes_captures(node: prism.Node, source: rn.source.SourceFile) -> Option<bool> {
+    let text: Vec<u8> = []
+    let flags = regexp_text(node, source, mut text)?.as_slice()
+    if std.slice.any(flags, { flag => flag == 'e' || flag == 's' }) { return .None }
+    let tree = rn.cops.style_redundant_regexp_escape.regexp_tree.parse(text, std.bytes.find_byte_opt(flags, 'x').is_some())?
+    let named = false
+    let numbered = false
+    for expression in tree.exprs {
+        match expression.kind {
+            .Group(.Named) => { named = true }
+            .Group(.Capture) => { numbered = true }
+            _ => {}
+        }
+    }
+    .Some(named && numbered)
+}
+
+/// Adds a regexp's text to `out` and returns where its flags are.
+priv fn regexp_text(node: prism.Node, source: rn.source.SourceFile, mut out: Vec<u8>) -> Option<prism.Location> {
+    if node.as_regular_expression_node() is .Some(regexp) {
+        source.buffer_bytes(regexp.content_loc().start(), regexp.content_loc().end(), mut out)
+        return .Some(regexp.closing_loc())
+    }
+    if node.as_match_last_line_node() is .Some(regexp) {
+        source.buffer_bytes(regexp.content_loc().start(), regexp.content_loc().end(), mut out)
+        return .Some(regexp.closing_loc())
+    }
+    let (parts, closing) = if node.as_interpolated_regular_expression_node() is .Some(regexp) {
+        (regexp.parts(), regexp.closing_loc())
+    } else {
+        let regexp = node.as_interpolated_match_last_line_node()?
+        (regexp.parts(), regexp.closing_loc())
+    }
+    for part in parts.iter() {
+        if part.kind() == .EmbeddedStatementsNode { return .None }
+        let range = if part.as_embedded_variable_node() is .Some(embedded) { embedded.variable().location() } else { part.location() }
+        source.buffer_bytes(range.start(), range.end(), mut out)
+    }
+    .Some(closing)
+}

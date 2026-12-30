@@ -1,0 +1,146 @@
+namespace rn.cops.style_redundant_self_assignment_branch
+
+pub const COP_NAME: str = "Style/RedundantSelfAssignmentBranch"
+
+pub const MSG: str = "Remove the self-assignment branch."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantSelfAssignmentBranch), status: rn.cops.Status.Verified, notes: "0 diffs (no options): copdiff 67/67, difftest repos+specs, -a/-A repos+mini, Enabled: true without --only; edge file (all statement?/parent positions, unless, elsif, (), heredoc/xstr, CRLF, multibyte, &., numblock/itblock) at 2.7/3.3/3.4, parser_prism and parser_whitequark; `unless` correction inverts the condition as upstream does" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRedundantSelfAssignmentBranch(Box.new(Configured { safe: rn.runner.correct.safe_autocorrect(cop_config) })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses = check(file.source, file.nodes())
+    for offense in mut offenses { offense.correction_safe = cop.safe }
+    move offenses
+}
+
+pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.LocalVariableWriteNode) {
+        if on_lvasgn(source, nodes, id) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A Parser branch of an `if` node, from Prism.
+@derive(Copy)
+enum Branch {
+    /// No branch (`nil`).
+    Nil
+    /// A `begin` with children (several statements, or non-empty
+    /// parentheses): `multiple_statements?`.
+    Multiple
+    /// Any other single node.
+    Node(prism.Node)
+}
+
+/// An `if` or `unless` with its Parser branches.
+@derive(Copy)
+struct Conditional {
+    condition: prism.Node
+    if_branch: Branch
+    else_branch: Branch
+}
+
+/// The value as a conditional, unless it has an `elsif`.
+priv fn conditional(value: prism.Node) -> Option<Conditional> {
+    if value.as_if_node() is .Some(node) {
+        let else_branch: Branch = match node.subsequent() {
+            .None => .Nil
+            .Some(subsequent) => statements_branch(subsequent.as_else_node()?.statements())
+        }
+        return .Some(Conditional { condition: node.predicate(), if_branch: statements_branch(node.statements()), else_branch })
+    }
+    // rubocop-ast's `if_branch`/`else_branch` undo Parser's swap for `unless`,
+    // so the correction keeps the keyword the wrong way round
+    // (`foo = unless c; foo; end` becomes `foo = nil unless c`).
+    let node = value.as_unless_node()?
+    let else_branch: Branch = .Nil
+    if node.else_clause() is .Some(clause) { else_branch = statements_branch(clause.statements()) }
+    .Some(Conditional { condition: node.predicate(), if_branch: statements_branch(node.statements()), else_branch })
+}
+
+priv fn statements_branch(statements: Option<prism.StatementsNode>) -> Branch {
+    let .Some(list) = statements else { return .Nil }
+    let body = list.body()
+    if body.len() == 0 { return .Nil }
+    if body.len() > 1 { return .Multiple }
+    let only = body.at(0)
+    if only.as_parentheses_node() is .Some(parens) && parens.body().is_some() { return .Multiple }
+    .Node(only)
+}
+
+priv fn on_lvasgn(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<rn.offense.Offense> {
+    let node = nodes.node(id).as_local_variable_write_node()?
+    let value = node.value()
+    let parts = conditional(value)?
+    if parts.if_branch is .Multiple || parts.else_branch is .Multiple { return .None }
+    let name = node.name().as_slice()
+    let (redundant, opposite, keyword) = if parts.if_branch is .Node(branch) && branch.location().as_slice() == name {
+        (branch, parts.else_branch, "unless")
+    } else {
+        let .Node(branch) = parts.else_branch else { return .None }
+        if branch.location().as_slice() != name { return .None }
+        (branch, parts.if_branch, "if")
+    }
+    if !is_statement(nodes, id) { return .None }
+    let replacement: Vec<u8> = []
+    if opposite is .Node(other) { push_source(source, other.location().start(), other.location().end(), mut replacement) } else { replacement.push_bytes(b"nil") }
+    replacement.push(' ')
+    replacement.push_bytes(std.bytes.of_str(keyword))
+    replacement.push(' ')
+    let condition = parts.condition.location()
+    push_source(source, condition.start(), condition.end(), mut replacement)
+    if opposite is .Node(other) && rn.cops.util.heredoc.heredoc(other) is .Some(heredoc) {
+        push_source(source, other.location().end(), heredoc.end(), mut replacement)
+    }
+    let range = value.location()
+    let edit = rn.offense.Edit.replace(range.start(), range.end(), move replacement)
+    let location = redundant.location()
+    .Some(rn.offense.Offense.new(COP_NAME, MSG.clone(), location.start(), location.end()).corrected_by([move edit]))
+}
+
+/// `Node#source`: the range as Parser's buffer holds it.
+priv fn push_source(source: rn.source.SourceFile, begin: u64, end: u64, mut out: Vec<u8>) {
+    source.buffer_bytes(begin, end, mut out)
+}
+
+/// `statement?`: whether the Parser parent of the write makes it a statement.
+priv fn is_statement(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    // Parser: `(rescue body (resbody nil nil value) nil)`; only the body's
+    // parent is a statement body.
+    if nodes.node(parent).as_rescue_modifier_node() is .Some(modifier) { return modifier.expression().index() == id }
+    let .Some(statements) = nodes.node(parent).as_statements_node() else { return false }
+    let .Some(owner) = nodes.parent(parent) else { return false }
+    let node = nodes.node(owner)
+    match node.kind() {
+        .ProgramNode | .BeginNode | .RescueNode | .EnsureNode | .DefNode | .BlockNode | .LambdaNode | .ClassNode | .ModuleNode | .SingletonClassNode | .UnlessNode | .WhenNode | .InNode | .WhileNode | .UntilNode | .ForNode => true
+        // A ternary's branches (one statement each) are not statements.
+        .IfNode => is_keyword_if(node)
+        .ElseNode => {
+            let .Some(above) = nodes.parent_node(owner) else { return false }
+            match above.kind() {
+                .BeginNode | .UnlessNode | .CaseNode | .CaseMatchNode => true
+                .IfNode => is_keyword_if(above)
+                _ => false
+            }
+        }
+        // An implicit `begin`, when there are several statements.
+        .PreExecutionNode | .PostExecutionNode => statements.body().len() > 1
+        _ => false
+    }
+}
+
+priv fn is_keyword_if(node: prism.Node) -> bool {
+    node.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_some()
+}

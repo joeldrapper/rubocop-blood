@@ -1,0 +1,227 @@
+/// The smaller formatters: `emacs`, `files`, `offenses`, `worst` and `github`.
+/// `EmacsStyleFormatter` and `FileListFormatter` keep no state.
+namespace rn.formatter.others
+
+/// `EmacsStyleFormatter`: `/abs/path:1:5: C: [Correctable] message`. Never colored.
+pub fn emacs_file_finished(mut out: std.bytes.Bytes, path: str, source: rn.source.SourceFile, offenses: [rn.offense.Offense]) needs { std.sys.Fs } fails { rn.rstring.RubyError } {
+    let shown = rn.rstring.fs_bytes(path)
+    for offense in offenses {
+        let (line, column) = rn.formatter.position(offense, source)
+        let message = emacs_message(offense, shown)?
+        out.push_bytes(shown)
+        out.push_byte(':')
+        out.push_u64(line)
+        out.push_byte(':')
+        out.push_u64(column + 1)
+        out.push_str(": ")
+        out.push_str(offense.severity.code())
+        out.push_str(": ")
+        out.push_bytes(message)
+        out.push_byte('\n')
+    }
+}
+
+/// `EmacsStyleFormatter#message`: newlines turn into spaces.
+priv fn emacs_message(offense: rn.offense.Offense, path: [u8]) -> Vec<u8> fails { rn.rstring.RubyError } {
+    let (label, _) = rn.formatter.status_label(offense)
+    if offense.message_state.is_none() { return one_line("${label}${offense.message}") }
+    let message = offense.message_rstr()
+    if !label.is_empty() { message = rn.rstring.RStr.interp([rn.rstring.RStr.utf8(label), move message])? }
+    message.check_regexp()?
+    rn.formatter.printf([path, offense.severity.code()], message.rewritten(one_line(message.bytes)))?
+}
+
+/// `tr("\n", ' ')`
+priv fn one_line(text: [u8]) -> Vec<u8> { [if byte == '\n' { ' ' } else { byte } for byte in text] }
+
+/// `FileListFormatter`: the absolute path of each file with offenses.
+pub fn files_file_finished(mut out: std.bytes.Bytes, path: str, offenses: [rn.offense.Offense]) needs { std.sys.Fs } {
+    if offenses.is_empty() { return }
+    out.push_bytes(rn.rstring.fs_bytes(path))
+    out.push_byte('\n')
+}
+
+/// `OffenseCountFormatter`: offenses per cop, most first.
+///
+/// Not reproduced: on a terminal upstream also draws a ruby-progressbar
+/// progress bar while files are inspected.
+pub struct OffenseCountFormatter {
+    priv counts: Map<str, u64> = []
+    /// Each cop's first link, with `--display-style-guide`.
+    priv style_guide_links: Map<str, str> = []
+    priv offending_files: u64 = 0
+    priv display_style_guide: bool
+    priv global_color: bool
+    priv cop_autocorrect: Map<str, bool>
+}
+
+pub fn OffenseCountFormatter.new(options: rn.formatter.FormatterOptions) -> OffenseCountFormatter {
+    OffenseCountFormatter {
+        display_style_guide: options.display_style_guide
+        global_color: options.global_color
+        cop_autocorrect: options.cop_autocorrect.clone()
+    }
+}
+
+pub fn OffenseCountFormatter.file_finished(mut formatter: OffenseCountFormatter, offenses: [rn.offense.Offense]) fails { rn.rstring.RubyError } {
+    if offenses.is_empty() { return }
+    formatter.offending_files += 1
+    for offense in offenses {
+        formatter.counts.insert(offense.cop_name.clone(), (formatter.counts.lookup(offense.cop_name) ?? 0) + 1)
+    }
+    if !formatter.display_style_guide { return }
+    for offense in offenses {
+        if formatter.style_guide_links.contains(offense.cop_name) { continue }
+        // The match raises on a broken UTF-8 message. A link is ASCII, so the
+        // spelled message holds the same one.
+        if offense.message_state.is_some() { offense.message_rstr().check_regexp()? }
+        if style_guide_link(offense.message) is .Some(link) { formatter.style_guide_links.insert(offense.cop_name.clone(), link.clone()) }
+    }
+}
+
+/// `message[/ \(http\S+\)\Z/]`
+priv fn style_guide_link(message: str) -> Option<str> {
+    let end = if message.ends_with("\n") { message.len() - 1 } else { message.len() }
+    let start = end
+    while start > 0 && !std.text.is_ascii_space(message.byte(start - 1)) { start -= 1 }
+    if start == 0 { return .None }
+    let link = message[start - 1..end]
+    if link.starts_with(" (http") && link.len() > " (http)".len() && link.ends_with(")") { .Some(link.clone()) } else { .None }
+}
+
+pub fn OffenseCountFormatter.finished(formatter: OffenseCountFormatter, mut out: std.bytes.Bytes) {
+    let rows = [(cop.clone(), count) for (cop, count) in formatter.counts.entries()]
+    rows.sort_by({ a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } })
+    let table = Table.new(mut out, formatter.counts)
+    for (cop, count) in rows {
+        table.start_row(mut out, count)
+        out.push_str(cop)
+        if formatter.cop_autocorrect.lookup(cop) is .Some(safe) {
+            let label = if safe { " [Safe Correctable]" } else { " [Unsafe Correctable]" }
+            rn.formatter.color.push(mut out, formatter.global_color, label, .Yellow)
+        }
+        if formatter.style_guide_links.get_view(cop) is .Some(link) { out.push_str(link) }
+        out.push_byte('\n')
+    }
+    table.finish(mut out, formatter.offending_files)
+}
+
+/// The "count  name" table of `offenses` and `worst`.
+@derive(Copy)
+priv struct Table { total: u64, width: u64 }
+
+priv fn Table.new<K: std.Clone + std.Eq + std.Hash>(mut out: std.bytes.Bytes, counts: Map<K, u64>) -> Table {
+    let total: u64 = 0
+    for (_, count) in counts.entries() { total += count }
+    out.push_byte('\n')
+    Table { total, width: "${total}".len() + 2 }
+}
+
+priv fn Table.start_row(table: Table, mut out: std.bytes.Bytes, count: u64) {
+    let end = out.len() + table.width
+    out.push_u64(count)
+    while out.len() < end { out.push_byte(' ') }
+}
+
+priv fn Table.finish(table: Table, mut out: std.bytes.Bytes, files: u64) {
+    out.push_str("--\n${table.total}  Total in ${rn.formatter.pluralize(files, "file")}\n\n")
+}
+
+/// `WorstOffendersFormatter`: offenses per file, most first.
+pub struct WorstOffendersFormatter {
+    priv pwd: str
+    /// Offense counts by the path as shown.
+    priv counts: Map<Vec<u8>, u64> = []
+    priv binary_paths: Set<str>
+}
+
+pub fn WorstOffendersFormatter.new(options: rn.formatter.FormatterOptions) -> WorstOffendersFormatter {
+    WorstOffendersFormatter { pwd: options.pwd.clone(), binary_paths: options.binary_paths.clone() }
+}
+
+pub fn WorstOffendersFormatter.file_finished(mut formatter: WorstOffendersFormatter, path: str, offenses: [rn.offense.Offense]) needs { std.sys.Fs } fails { rn.rstring.RubyError } {
+    if offenses.is_empty() { return }
+    // `Pathname#relative_path_from` matches a regexp on the path's basename,
+    // which raises on a UTF-8 string that is not valid (a binary one, from the
+    // command line outside a UTF-8 locale, is fine).
+    let bytes = rn.rstring.fs_bytes(path)
+    if (try std.bytes.validate_utf8(bytes)).is_err() && !formatter.binary_paths.contains(path) {
+        fail rn.rstring.RubyError.invalid_byte_sequence(.Utf8)
+    }
+    // A repeated file keeps its first place.
+    formatter.counts.insert(rn.formatter.path.relative_path_from(bytes, rn.rstring.fs_bytes(formatter.pwd)), offenses.len())
+}
+
+pub fn WorstOffendersFormatter.finished(formatter: WorstOffendersFormatter, mut out: std.bytes.Bytes) {
+    let rows = [(path.clone(), count) for (path, count) in formatter.counts.entries()]
+    rows.sort_by({ a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { rn.formatter.path.pathname_cmp(a.0, b.0) } })
+    let table = Table.new(mut out, formatter.counts)
+    for (path, count) in rows {
+        table.start_row(mut out, count)
+        out.push_bytes(path)
+        out.push_byte('\n')
+    }
+    table.finish(mut out, rows.len())
+}
+
+/// `GitHubActionsFormatter`: workflow commands, written at the end.
+pub struct GitHubActionsFormatter {
+    priv pwd: str
+    priv minimum_severity_to_fail: rn.offense.Severity
+    priv listing: rn.formatter.Listing
+}
+
+pub fn GitHubActionsFormatter.new(options: rn.formatter.FormatterOptions) -> GitHubActionsFormatter {
+    GitHubActionsFormatter { pwd: options.pwd.clone(), minimum_severity_to_fail: options.minimum_severity_to_fail, listing: rn.formatter.Listing.new() }
+}
+
+pub fn GitHubActionsFormatter.file_finished(mut formatter: GitHubActionsFormatter, path: str, source: rn.source.SourceFile, offenses: [rn.offense.Offense]) needs { std.sys.Fs } {
+    if formatter.listing.error.is_some() || offenses.is_empty() { return }
+    let shown = rn.formatter.path.smart_path(path, formatter.pwd)
+    for offense in offenses {
+        let severity = if offense.severity < formatter.minimum_severity_to_fail { "warning" } else { "error" }
+        match try github_message(offense, severity, shown) {
+            .Ok(message) => {
+                let (line, column) = rn.formatter.position(offense, source)
+                formatter.listing.text.push_str("\n::${severity} file=")
+                formatter.listing.text.push_bytes(shown)
+                formatter.listing.text.push_str(",line=${line},col=${column + 1}::")
+                formatter.listing.text.push_bytes(message)
+            }
+            .Err(error) => {
+                formatter.listing.error = .Some(error.clone())
+                return
+            }
+        }
+    }
+}
+
+pub fn GitHubActionsFormatter.finished(mut formatter: GitHubActionsFormatter, mut out: rn.formatter.Output) fails { rn.rstring.RubyError } {
+    formatter.listing.write(mut out)?
+    out.buf.push_byte('\n')
+}
+
+/// `github_escape(offense.message)`, as `printf` writes it after the severity and
+/// the path.
+priv fn github_message(offense: rn.offense.Offense, severity: str, path: [u8]) -> Vec<u8> fails { rn.rstring.RubyError } {
+    if offense.message_state.is_none() { return github_escape(offense.message) }
+    let message = offense.message_rstr()
+    message.check_regexp()?
+    rn.formatter.printf([severity, path], message.rewritten(github_escape(message.bytes)))?
+}
+
+priv fn github_escape(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for byte in text {
+        if byte == '%' {
+            out.push_str("%25")
+        } else if byte == '\n' {
+            out.push_str("%0A")
+        } else if byte == '\r' {
+            out.push_str("%0D")
+        } else {
+            out.push(byte)
+        }
+    }
+    move out
+}

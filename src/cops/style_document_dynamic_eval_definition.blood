@@ -1,0 +1,275 @@
+namespace rn.cops.style_document_dynamic_eval_definition
+
+pub const COP_NAME: str = "Style/DocumentDynamicEvalDefinition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleDocumentDynamicEvalDefinition), notes: "verified: copdiff + difftest (repos, rubocop spec corpus) 0 diffs; real-world repos forced on via -c at 2.7 whitequark, 3.4 whitequark, 3.4 prism; edge files (eval/class_eval/module_eval/instance_eval vs *_exec, &., heredoc/string, inline vs block vs comment-only heredoc, nested heredocs, CRLF, multibyte, iso-8859-1) 0 diffs; whitequark lexes nested heredoc bodies as outer text" }
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleDocumentDynamicEvalDefinition(Box.new(Configured { parser_gem: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Upstream parses with the Parser gem, not Prism's translation, and the
+    /// two cut strings up differently.
+    parser_gem: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in file.nodes().ids_of(.CallNode) {
+        let .Some(call) = file.nodes().node(id).as_call_node() else { continue }
+        if cop.undocumented(file, call) is .Some(selector) {
+            offenses.push(rn.offense.Offense.new(COP_NAME, "Add a comment block showing its appearance if interpolated.", selector.start(), selector.end()))
+        }
+    }
+    move offenses
+}
+
+/// The selector of an `eval` whose interpolated code has no comment that shows
+/// what it may look like.
+priv fn Configured.undocumented(cop: Configured, file: rn.cops.FileContext, call: prism.CallNode) -> Option<prism.Location> needs { prism.C } {
+    if call.is_safe_navigation() || !is_eval(call.name().as_slice()) { return .None }
+    let code = call.arguments()?.arguments().first()?.as_interpolated_string_node()?
+    let selector = call.message_loc()?
+    let literal = cop.literal(file.source, code)
+    if !literal.children.any({ child => child.interpolation }) { return .None }
+    if has_inline_comments(file.source, literal.children) || has_comment_block(file, call, literal) { return .None }
+    .Some(selector)
+}
+
+/// `RESTRICT_ON_SEND`.
+priv fn is_eval(method: [u8]) -> bool {
+    method == b"eval" || method == b"class_eval" || method == b"module_eval" || method == b"instance_eval"
+}
+
+/// A child of Parser's `dstr`.
+@derive(Copy)
+struct Child {
+    begin: u64
+    end: u64
+    /// A `begin`, for `#{}`.
+    interpolation: bool = false
+}
+
+/// A Parser `dstr`.
+struct Literal {
+    children: Vec<Child>
+    /// `loc.heredoc_body`, of a heredoc.
+    heredoc_body: Option<(u64, u64)>
+}
+
+priv fn Configured.literal(cop: Configured, source: rn.source.SourceFile, node: prism.InterpolatedStringNode) -> Literal needs { prism.C } {
+    if cop.parser_gem && lexed(node, source) is .Some(literal) { return move literal }
+    translated(node)
+}
+
+/// Where the first `/#(?!{)/` at or after `from` is.
+priv fn comment_at(text: [u8], from: u64) -> Option<u64> {
+    for at in from..text.len() { if starts_comment(text, at) { return .Some(at) } }
+    .None
+}
+
+/// `/#(?!{)/` at `at`.
+priv fn starts_comment(text: [u8], at: u64) -> bool {
+    at < text.len() && text[at] == '#' && (at + 1 == text.len() || text[at + 1] != '{')
+}
+
+/// `inline_comment_docs?`: whether the line of each interpolation has a comment.
+priv fn has_inline_comments(source: rn.source.SourceFile, children: [Child]) -> bool {
+    let lines = source.line_index()
+    children.all { child => !child.interpolation || comment_at(source.line_bytes(lines.line_of(child.begin)), 0).is_some() }
+}
+
+/// `comment_block_docs?`: whether the comments in the heredoc, or on the lines
+/// of the call, look like the code.
+priv fn has_comment_block(file: rn.cops.FileContext, call: prism.CallNode, literal: Literal) -> bool {
+    let .Some((body_begin, body_end)) = literal.heredoc_body else { return false }
+    let source = file.source
+    let lines = source.line_index()
+    let blocks = CommentBlocks { text: [], last_line: .None, is_empty: true }
+
+    // `heredoc_comment_blocks`: the body ends on the terminator's line.
+    for line in lines.line_of(body_begin)..=lines.line_of(body_end) { blocks.add(line, source.line_bytes(line)) }
+
+    // `preceding_comment_blocks`.
+    blocks.last_line = .None
+    let (begin, end) = rn.shapes.send_range(call)
+    let (first, last) = (lines.line_of(begin), lines.line_of(end))
+    for comment in rn.directives.comments.comments(file.parse) {
+        let line = lines.line_of(comment.begin)
+        if line < first { continue }
+        if line > last { break }
+        let text: Vec<u8> = []
+        source.buffer_bytes(comment.begin, comment.end, mut text)
+        blocks.add(line, text)
+    }
+    if blocks.is_empty { return false }
+
+    let binary = source.encoding().is_binary()
+    let pattern: Vec<Token> = []
+    for child in literal.children {
+        if child.interpolation {
+            pattern.push(Token { matches: .Any, times: .Plus })
+        } else {
+            let text: Vec<u8> = []
+            source.buffer_bytes(child.begin, child.end, mut text)
+            source_to_regexp(text, binary, mut pattern)
+        }
+    }
+    search(pattern, characters(blocks.text, binary))
+}
+
+/// The text of blocks of adjacent comments, one block right after the other.
+struct CommentBlocks {
+    text: Vec<u8>
+    /// The line of the last comment.
+    last_line: Option<u64>
+    is_empty: bool
+}
+
+/// `merge_adjacent_comments`: adds `line` if it is a comment, on a line of its
+/// own when the one above is one too.
+priv fn CommentBlocks.add(mut blocks: CommentBlocks, number: u64, line: [u8]) {
+    let .Some(text) = strip_block_comment_markers(line) else { return }
+    if blocks.last_line is .Some(last) && last + 1 == number { blocks.text.push('\n') }
+    blocks.text.push_bytes(text)
+    blocks.last_line = .Some(number)
+    blocks.is_empty = false
+}
+
+/// `text.gsub!(/^\s*#(?!{)/, '')`: `None` when nothing matched.
+priv fn strip_block_comment_markers(text: [u8]) -> Option<Vec<u8>> {
+    let kept: Vec<u8> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if at == 0 || text[at - 1] == '\n' {
+            let marker = rn.cops.util.skip_space(text, at)
+            if starts_comment(text, marker) {
+                kept.push_bytes(text[from..at])
+                from = marker + 1
+                at = from
+                continue
+            }
+        }
+        at += 1
+    }
+    if from == 0 { return .None }
+    kept.push_bytes(text[from..])
+    .Some(move kept)
+}
+
+/// `source.gsub(/\s*#(?!{).*/, '')`.
+priv fn strip_comments(source: [u8]) -> Vec<u8> {
+    let kept: Vec<u8> = []
+    let from: u64 = 0
+    while comment_at(source, from) is .Some(comment) {
+        let end = comment
+        while end > from && rn.cops.util.is_space(source[end - 1]) { end -= 1 }
+        kept.push_bytes(source[from..end])
+        from = std.bytes.find_byte(source, comment, source.len(), '\n')
+    }
+    kept.push_bytes(source[from..])
+    move kept
+}
+
+/// `source_to_regexp`, appended to `pattern`: `\s+` for blank text, nothing for
+/// text that is only a comment, or else `\s*` and the text itself, whose `\#`
+/// also matches a plain `#`.
+priv fn source_to_regexp(source: [u8], binary: bool, mut pattern: Vec<Token>) {
+    if rn.cops.util.strip(source).is_empty() {
+        pattern.push(Token { matches: .Space, times: .Plus })
+        return
+    }
+    let code = strip_comments(source)
+    let code = characters(rn.cops.util.strip(code), binary)
+    if code.is_empty() { return }
+    pattern.push(Token { matches: .Space, times: .Star })
+    for at in 0..code.len() {
+        let escapes = code[at] == '\\' && at + 1 < code.len() && code[at + 1] == '#'
+        pattern.push(Token { matches: .Character(code[at]), times: if escapes { .Optional } else { .Once } })
+    }
+}
+
+/// What the regexp engine sees in `text`: its characters, or its bytes in a
+/// binary source.
+priv fn characters(text: [u8], binary: bool) -> Vec<u32> {
+    if binary { return [byte.to_u32() for byte in text] }
+    let found: Vec<u32> = []
+    for char in std.text.from_utf8_lossy(text).chars() { found.push(char + 0) }
+    move found
+}
+
+/// A piece of the regexp upstream matches the comments with.
+@derive(Copy)
+struct Token {
+    matches: Matches
+    times: Times
+}
+
+@derive(Copy)
+enum Matches {
+    /// `.`.
+    Any
+    /// `\s`.
+    Space
+    Character(u32)
+}
+
+@derive(Copy, Eq)
+enum Times {
+    Once
+    Optional
+    Star
+    Plus
+}
+
+priv fn Matches.accepts(matches: Matches, char: u32) -> bool {
+    match matches {
+        .Any => char != '\n'
+        .Space => char < 0x80 && rn.cops.util.is_space(char.to_u8())
+        .Character(wanted) => char == wanted
+    }
+}
+
+/// `Regexp#match?`, following every way to match at once so that no text takes
+/// it long.
+priv fn search(pattern: [Token], text: [u32]) -> bool {
+    let states = States { at: [], added: Vec.filled(pattern.len() + 1, 0) }
+    let next: Vec<u64> = []
+    for i in 0..=text.len() {
+        // A match may start at any character.
+        states.add(pattern, 0, i + 1)
+        if states.added[pattern.len()] == i + 1 { return true }
+        if i == text.len() { break }
+
+        std.mem.swap(mut states.at, mut next)
+        states.at.clear()
+        for at in next {
+            let token = pattern[at]
+            if !token.matches.accepts(text[i]) { continue }
+            if token.times is .Star | .Plus { states.add(pattern, at, i + 2) }
+            states.add(pattern, at + 1, i + 2)
+        }
+    }
+    false
+}
+
+/// The tokens a match may go on with.
+struct States {
+    at: Vec<u64>
+    /// The step each was last added in.
+    added: Vec<u64>
+}
+
+/// Adds the token at `from`, and those after it as long as each may be skipped.
+priv fn States.add(mut states: States, pattern: [Token], from: u64, step: u64) {
+    for at in from..=pattern.len() {
+        if states.added[at] == step { return }
+        states.added[at] = step
+        if at == pattern.len() { return }
+        states.at.push(at)
+        if pattern[at].times is .Once | .Plus { return }
+    }
+}

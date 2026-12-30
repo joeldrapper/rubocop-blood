@@ -1,0 +1,122 @@
+namespace rn.cops.metrics_parameter_lists
+
+pub const COP_NAME: str = "Metrics/ParameterLists"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.MetricsParameterLists), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (6), spec-suite difftest --only (14), 5 repos own+default (988), edge files at 2.7/3.3 parser_prism/3.4, Max/MaxOptionalParameters 0 x CountKeywordArgs true/false at 2.7/3.4/parser_prism, Max 2, default 3.4/parser_prism. Negative Max goes to the bridge; since #273 its whole-run abort (exit 2, same stdout) matches upstream on all 10 corpus variants (the stderr backtrace is shorter)" }
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(max) = options.int("Max") else { return .Err("unsupported Max") }
+    // A negative `Max` reports empty parameter lists, which have no source
+    // range in Parser; leave that to upstream.
+    if max < 0 { return .Err("unsupported Max ${max}") }
+    let .Some(max_optional) = options.int("MaxOptionalParameters") else { return .Err("unsupported MaxOptionalParameters") }
+    let count_keywords = options.is_on("CountKeywordArgs")
+    .Ok(.MetricsParameterLists(Box.new(Configured { max, max_optional, count_keywords })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    max: i64
+    max_optional: i64
+    /// `CountKeywordArgs`.
+    count_keywords: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        let .Some(parameters) = def.parameters() else { continue }
+        if cop.check_optional(def, parameters) is .Some(offense) { offenses.push(move offense) }
+        let count = cop.count(parameters)
+        if count <= cop.max || is_struct_initialize(nodes, id) { continue }
+        let range = parameters.location()
+        let (begin, end) = match (def.lparen_loc(), def.rparen_loc()) {
+            (.Some(open), .Some(close)) => (open.start(), close.end())
+            _ => (range.start(), range.end())
+        }
+        offenses.push(cop.too_long(count, begin, end))
+    }
+    for id in nodes.ids_of(.BlockNode) {
+        if cop.check_block(nodes, id) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_def`.
+priv fn Configured.check_optional(cop: Configured, def: prism.DefNode, parameters: prism.ParametersNode) -> Option<rn.offense.Offense> {
+    let count = parameters.optionals().len().to_i64()
+    if count <= cop.max_optional { return .None }
+    let range = def.location()
+    let message = "Method has too many optional parameters. [${count}/${cop.max_optional}]"
+    .Some(rn.offense.Offense { severity: .Refactor, ..rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end()) })
+}
+
+priv fn Configured.check_block(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<rn.offense.Offense> {
+    let list = nodes.node(id).as_block_node()?.parameters()?.as_block_parameters_node()?
+    let count = list.locals().len().to_i64()
+    if list.parameters() is .Some(parameters) { count += cop.count(parameters) }
+    if count <= cop.max { return .None }
+    if nodes.parent_node(id)?.as_call_node() is .Some(call) {
+        if is_lambda_or_proc(call) { return .None }
+        if call.name().as_slice() == b"initialize" && is_whole_struct_body(nodes, call.as_node().index()) { return .None }
+    }
+    let range = list.location()
+    .Some(cop.too_long(count, range.start(), range.end()))
+}
+
+priv fn Configured.too_long(cop: Configured, count: i64, begin: u64, end: u64) -> rn.offense.Offense {
+    let message = "Avoid parameter lists longer than ${cop.max} parameters. [${count}/${cop.max}]"
+    rn.offense.Offense { severity: .Refactor, ..rn.offense.Offense.new(COP_NAME, move message, begin, end) }
+}
+
+/// `args_count`: every Parser argument but the `blockarg`.
+priv fn Configured.count(cop: Configured, parameters: prism.ParametersNode) -> i64 {
+    let count = parameters.requireds().len() + parameters.optionals().len() + parameters.posts().len()
+    if parameters.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { count += 1 }
+    if cop.count_keywords { count += parameters.keywords().len() }
+    if parameters.keyword_rest().is_some() { count += 1 }
+    count.to_i64()
+}
+
+priv fn is_struct_initialize(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    nodes.node(id).as_def_node() is .Some(def) && def.name().as_slice() == b"initialize" && is_whole_struct_body(nodes, id)
+}
+
+/// Whether the node is the only statement in the block of a `Struct.new` or
+/// `Data.define`.
+priv fn is_whole_struct_body(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(body) = nodes.parent(id) else { return false }
+    if !(nodes.node(body).as_statements_node() is .Some(statements) && statements.body().len() == 1) { return false }
+    let .Some(outer) = nodes.parent(body) else { return false }
+    let .Some(block) = nodes.node(outer).as_block_node() else { return false }
+    nodes.parent_node(outer) is .Some(parent) && parent.as_call_node() is .Some(call) && defines_struct(call) && has_no_parameters(block)
+}
+
+/// The call of `struct_new_or_data_define_block?`.
+priv fn defines_struct(call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    let method = call.name().as_slice()
+    (method == b"new" && rn.shapes.is_global_const(receiver, [b"Struct"])) || (method == b"define" && rn.shapes.is_global_const(receiver, [b"Data"]))
+}
+
+/// `(args)`: no parameters, or empty bars.
+priv fn has_no_parameters(block: prism.BlockNode) -> bool {
+    let .Some(parameters) = block.parameters() else { return true }
+    parameters.as_block_parameters_node() is .Some(list) && list.locals().is_empty() && list.parameters().is_none()
+}
+
+/// `lambda_or_proc?` on the block: `BlockNode#lambda?` (the call is named
+/// `lambda`, whatever its receiver and arguments), or `Node#proc?`: `proc { }`,
+/// `Proc.new { }` (without arguments, not `&.`).
+priv fn is_lambda_or_proc(call: prism.CallNode) -> bool {
+    let method = call.name().as_slice()
+    if method == b"lambda" { return true }
+    if call.arguments().is_some() { return false }
+    match call.receiver() {
+        .None => method == b"proc"
+        .Some(receiver) => method == b"new" && !call.is_safe_navigation() && rn.shapes.is_global_const(receiver, [b"Proc"])
+    }
+}

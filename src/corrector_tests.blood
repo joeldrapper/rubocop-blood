@@ -1,0 +1,271 @@
+namespace rn.corrector
+
+priv fn must(r: Result<(), CorrectorError>) fails { CorrectorError } {
+    if r is .Err(e) { fail e }
+}
+
+priv fn done(c: Corrector, src: [u8]) -> str { std.text.from_utf8_lossy(c.rewrite(src)) }
+
+priv fn is_clobber(r: Result<(), CorrectorError>) -> bool {
+    match r {
+        .Err(e) => e == CorrectorError.Clobbering
+        .Ok(_) => false
+    }
+}
+
+priv fn merged(mut a: Corrector, b: Corrector) -> bool { a.merge(b).is_ok() }
+
+test "insertions combine" {
+    let src = "puts(:hello, :world)"
+    let c = Corrector.new(src.len())
+    must(c.insert_before(5, 11, "["))?
+    must(c.insert_after(5, 11, "]"))?
+    must(c.insert_before(5, 11, "{"))?
+    must(c.insert_after(5, 11, "}"))?
+    assert done(c, src) == "puts({[:hello]}, :world)"
+}
+
+test "different replacements clobber" {
+    let c = Corrector.new(3)
+    must(c.replace(0, 1, "x"))?
+    assert is_clobber(c.replace(0, 1, "y"))
+    let d = Corrector.new(3)
+    must(d.replace(0, 1, "x"))?
+    must(d.replace(0, 1, "x"))?
+    assert done(d, "abc") == "xbc"
+}
+
+test "swallowed insertions clobber" {
+    let c = Corrector.new(6)
+    must(c.insert_before(2, 3, "!"))?
+    assert is_clobber(c.replace(0, 4, "x"))
+    // A deletion inside a replacement is swallowed silently.
+    let d = Corrector.new(6)
+    must(d.remove(2, 3))?
+    must(d.replace(0, 4, "x"))?
+    assert done(d, "abcdef") == "xef"
+}
+
+test "crossing deletions fuse and insertions clobber" {
+    let c = Corrector.new(6)
+    must(c.remove(0, 3))?
+    must(c.remove(2, 5))?
+    assert done(c, "abcdef") == "f"
+    let d = Corrector.new(6)
+    must(d.replace(0, 3, "x"))?
+    assert is_clobber(d.remove(2, 5))
+}
+
+test "merge is transactional" {
+    let a = Corrector.new(3)
+    must(a.replace(0, 1, "x"))?
+    let b = Corrector.new(3)
+    must(b.insert_after(2, 3, "!"))?
+    must(b.replace(0, 1, "y"))?
+    assert a.merge(b).is_err()
+    assert done(a, "abc") == "xbc"
+    assert Corrector.from_nodes(3, a.nodes()) == a
+}
+
+priv fn object_class(c: Corrector) -> str { c.object_replacement() ?? "" }
+
+test "symbol replacements" {
+    // Rewritten as their text, and reported for rubocop-md.
+    let c = Corrector.new(6)
+    must(c.replace_symbol(0, 6, "$$stdout"))?
+    assert done(c, "STDOUT") == "$$stdout"
+    assert object_class(c) == "Symbol"
+    let s = Corrector.new(6)
+    must(s.replace(0, 6, "$$stdout"))?
+    assert s.object_replacement().is_none()
+    // A Symbol never equals a String (`@replacement != action.replacement`).
+    assert !merged(mut s.clone(), c)
+    assert !merged(mut c.clone(), s)
+    let c2 = Corrector.new(6)
+    must(c2.replace_symbol(0, 6, "$$stdout"))?
+    assert c2.merge(c).is_ok()
+    assert object_class(c2) == "Symbol"
+    // Insertions on the same range keep it (`action.replacement ||
+    // @replacement`), whichever comes first.
+    let w = Corrector.new(6)
+    must(w.wrap(0, 6, "(", ")"))?
+    let m = w.clone()
+    assert m.merge(c).is_ok()
+    assert done(m, "STDOUT") == "($$stdout)"
+    assert object_class(m) == "Symbol"
+    let n = c.clone()
+    assert n.merge(w).is_ok()
+    assert object_class(n) == "Symbol"
+    // A String replacement of the same text after it on a wider range swallows
+    // it: an insertion, so that clobbers.
+    let wide = Corrector.new(8)
+    must(wide.replace_symbol(0, 6, "$$stdout"))?
+    assert is_clobber(wide.replace(0, 8, "x"))
+    // An empty Symbol inside a wider replacement is swallowed silently.
+    let e = Corrector.new(8)
+    must(e.replace_symbol(2, 2, ""))?
+    assert e.is_empty()
+    let f = Corrector.new(8)
+    must(f.replace_symbol(2, 4, ""))?
+    must(f.replace(0, 8, "x"))?
+    assert f.object_replacement().is_none()
+    // The class survives the bridge's node form.
+    let back = Corrector.from_nodes(6, m.nodes())
+    assert back == m
+    let nodes = back.nodes()
+    assert nodes[0].replacement_class == .Some("Symbol")
+}
+
+priv fn joined(c: Corrector, src: [u8], enc: RubyEncoding) -> str {
+    c.incompatible_encodings(src.len(), enc, { b, e => std.bytes.is_ascii(src[b..e]) }) ?? ""
+}
+
+priv fn with_ff(before: str, after: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(before)
+    out.push(0xFFu8)
+    out.push_str(after)
+    out
+}
+
+test "encoded replacements join like ruby" {
+    let utf8_binary = "incompatible character encodings: UTF-8 and ASCII-8BIT"
+    // Binary source `a/x/y\xff`: a UTF-8 replacement, then a non-ASCII binary
+    // chunk (source or replacement) raises, either order.
+    let src = with_ff("a/x/y", "")
+    let c = Corrector.new(src.len())
+    must(c.replace_encoded(2, 3, "\u{e9}", RubyEncoding.Utf8))?
+    assert joined(c, src, RubyEncoding.Binary) == utf8_binary
+    // The file is still rewritten as before by `rewrite`.
+    assert c.rewrite(src) == with_ff("a/\u{e9}/y", "")
+    let src2 = with_ff("", "/x/")
+    let c2 = Corrector.new(src2.len())
+    must(c2.replace_encoded(2, 3, "\u{e9}", RubyEncoding.Utf8))?
+    assert joined(c2, src2, RubyEncoding.Binary) == "incompatible character encodings: ASCII-8BIT and UTF-8"
+    let src3 = "x y"
+    let ff: [u8; 1] = [0xFF]
+    let c3 = Corrector.new(3)
+    must(c3.replace_encoded(0, 1, "\u{e9}", RubyEncoding.Utf8))?
+    must(c3.replace_encoded(2, 3, ff, RubyEncoding.Binary))?
+    assert joined(c3, src3, RubyEncoding.Binary) == utf8_binary
+    // An untagged replacement is in the source's encoding.
+    let c4 = Corrector.new(3)
+    must(c4.replace_encoded(0, 1, "\u{e9}", RubyEncoding.Utf8))?
+    must(c4.replace(2, 3, ff))?
+    assert joined(c4, src3, RubyEncoding.Utf8) == ""
+    assert joined(c4, src3, RubyEncoding.Binary) != ""
+    // ASCII-only chunks never matter; nor does an all-UTF-8 result.
+    let c5 = Corrector.new(3)
+    must(c5.replace_encoded(0, 1, "\u{e9}", RubyEncoding.Utf8))?
+    must(c5.replace_encoded(2, 3, "b", RubyEncoding.Binary))?
+    assert joined(c5, src3, RubyEncoding.Binary) == ""
+    assert joined(Corrector.new(3), with_ff("x ", ""), RubyEncoding.Utf8) == ""
+    // Without a tag nothing is checked, whatever the bytes.
+    let c6 = Corrector.new(src.len())
+    must(c6.replace(2, 3, "\u{e9}"))?
+    assert joined(c6, src, RubyEncoding.Binary) == ""
+}
+
+test "encoded replacements compare like ruby strings" {
+    // Same bytes in two encodings: different non-ASCII strings clobber.
+    let a = Corrector.new(3)
+    must(a.replace_encoded(0, 1, "\u{e9}", RubyEncoding.Utf8))?
+    let b = Corrector.new(3)
+    must(b.replace_encoded(0, 1, "\u{e9}", RubyEncoding.Binary))?
+    assert !merged(mut a.clone(), b)
+    // ASCII text is comparable across encodings; untagged text compares by its
+    // bytes alone.
+    let x = Corrector.new(3)
+    must(x.replace_encoded(0, 1, "a", RubyEncoding.Utf8))?
+    let y = Corrector.new(3)
+    must(y.replace_encoded(0, 1, "a", RubyEncoding.Binary))?
+    assert x.merge(y).is_ok()
+    let u = Corrector.new(3)
+    must(u.replace(0, 1, "\u{e9}"))?
+    assert a.merge(u).is_ok()
+}
+
+test "swap adjacent and apart" {
+    let src = "ab cd"
+    let c = Corrector.new(src.len())
+    must(c.swap(src, (0, 2), (3, 5)))?
+    assert done(c, src) == "cd ab"
+    let d = Corrector.new(src.len())
+    must(d.swap(src, (0, 2), (2, 3)))?
+    assert done(d, src) == " abcd"
+}
+
+// Upstream's Corrector on random calls and merges
+// (`ruby/gen_corrector_cases.rb`): which correctors raise, which merges
+// clobber, and the rewritten source must all match.
+
+priv fn text_of(v: std.json.Value) -> str { v.as_str() ?? rn.testing.broken("a string") }
+
+priv fn number_of(v: std.json.Value) -> u64 { v.as_u64() ?? rn.testing.broken("a number") }
+
+priv fn run_call(mut c: Corrector, call: std.json.Value) -> Result<(), CorrectorError> fails { NotFound } {
+    let kind = text_of(call.at(0)?)
+    let b = number_of(call.at(1)?)
+    let e = number_of(call.at(2)?)
+    let first = if call.len() > 3 { text_of(call.at(3)?) } else { "" }
+    match kind {
+        "replace" => c.replace(b, e, first)
+        "remove" => c.remove(b, e)
+        "insert_before" => c.insert_before(b, e, first)
+        "insert_after" => c.insert_after(b, e, first)
+        "wrap" => {
+            let second = text_of(call.at(4)?)
+            c.wrap(b, e, first, second)
+        }
+        _ => rn.testing.broken("unknown call")
+    }
+}
+
+test "matches upstream" {
+    provide { std.sys.Host } {
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("tests/fixtures/corrector/cases.json")?)?
+        assert cases.len() > 1000
+        let wrong: Vec<u64> = []
+        for i in 0..cases.len() {
+            let example = cases.at(i)?
+            let src = text_of(example.get("src")?)
+            let team = Corrector.new(src.len())
+            let correctors = example.get("correctors")?
+            for n in 0..correctors.len() {
+                let k = correctors.at(n)?
+                let calls = k.get("calls")?
+                let c = Corrector.new(src.len())
+                let raised = false
+                for m in 0..calls.len() {
+                    if run_call(mut c, calls.at(m)?)? is .Err(error) {
+                        assert error == CorrectorError.Clobbering
+                        raised = true
+                        break
+                    }
+                }
+                let want_raised = k.get("raised")?.as_bool() ?? rn.testing.broken("raised")
+                if raised != want_raised { wrong.push(i) }
+                if !raised {
+                    let ok = team.merge(c).is_ok()
+                    let want = k.get("merged")?.as_bool() ?? rn.testing.broken("merged")
+                    if ok != want { wrong.push(i) }
+                }
+            }
+            if done(team, src) != text_of(example.get("result")?) { wrong.push(i) }
+            let want = example.get("replacements")?
+            let got = team.as_replacements()
+            if got.len() != want.len() {
+                wrong.push(i)
+                continue
+            }
+            for n in 0..got.len() {
+                let w = want.at(n)?
+                let text = std.text.from_utf8_lossy(got[n].2)
+                if got[n].0 != number_of(w.at(0)?) || got[n].1 != number_of(w.at(1)?) || text != text_of(w.at(2)?) {
+                    wrong.push(i)
+                }
+            }
+        }
+        assert wrong.is_empty()
+    }
+}

@@ -1,0 +1,209 @@
+/// Whether two sources parse to the same Parser AST, decided on Prism's trees:
+/// each is written as bytes that hold what Parser's nodes would, in order.
+namespace rn.cops.layout_redundant_line_break.shape
+
+// What comes where a node's kind (at most 151) could.
+const ABSENT: u8 = 255
+const STRING: u8 = 254
+const TEXT: u8 = 253
+const SEND: u8 = 252
+const BLOCK: u8 = 251
+const END: u8 = 250
+
+struct Writer {
+    out: Vec<u8>
+    /// See [of].
+    tagged: bool
+}
+
+/// The shape of `node`. `tagged` marks strings as being in the file's
+/// (non-UTF-8) encoding: Parser's literals carry the encoding of the source they
+/// were parsed from, and two strings with non-ASCII characters in different
+/// encodings are never `==`. A fragment parsed on its own has no magic comment
+/// and is UTF-8.
+pub fn of(node: prism.Node, tagged: bool) -> Vec<u8> {
+    let writer = Writer { out: [], tagged }
+    writer.node(node)
+    move writer.out
+}
+
+/// The shape of a whole parse, `processed_source.ast`: nothing, the only
+/// statement, or a `begin`.
+pub fn of_tree(tree: prism.Tree, tagged: bool) -> Vec<u8> {
+    let writer = Writer { out: [], tagged }
+    if tree.node().as_program_node() is .Some(program) {
+        let body = program.statements().body()
+        for i in 0..body.len() { writer.node(body.at(i)) }
+    }
+    move writer.out
+}
+
+priv fn Writer.node(mut writer: Writer, node: prism.Node) {
+    if is_string(node) { return writer.string(node) }
+    if node.as_call_node() is .Some(call) { return writer.call(call) }
+    if node.as_shareable_constant_node() is .Some(constant) { return writer.node(constant.write()) }
+
+    let tree = node.t
+    let kind = tree.word(node.id, 0).to_u64()
+    writer.out.push(kind.to_u8())
+    writer.number(node.flags() & kept_flags(node.kind()))
+    let at: u64 = 5
+    for field in prism.FIELD_STARTS[kind].to_u64()..prism.FIELD_STARTS[kind + 1].to_u64() {
+        let word = tree.word(node.id, at)
+        match prism.FIELDS[field] & 15 {
+            1 => {
+                if word == 0 { writer.out.push(ABSENT) } else { writer.node(prism.Node { t: tree, id: word }) }
+                at += 1
+            }
+            2 => {
+                let list = prism.NodeList { t: tree, at: word, size: tree.word(node.id, at + 1) }
+                writer.number(list.size)
+                for i in 0..list.len() { writer.node(list.at(i)) }
+                at += 2
+            }
+            3 => {
+                writer.text(tree.bytes(word, tree.word(node.id, at + 1)))
+                at += 2
+            }
+            4 => {
+                if word == 0 { writer.out.push(ABSENT) } else { writer.bytes(prism.ConstantId { t: tree, id: word }.as_slice()) }
+                at += 1
+            }
+            // The names of local variables and locations are not in the AST.
+            5 | 6 | 7 => { at += 2 }
+            8 | 9 => {
+                writer.number(word)
+                at += 1
+            }
+            10 => {
+                // Sign, then digits.
+                let size = tree.word(node.id, at + 1)
+                writer.number(tree.word(node.id, at + 2))
+                writer.number(size)
+                for i in word..word + size { writer.number(tree.lists[i.to_u64()]) }
+                at += 3
+            }
+            _ => {
+                writer.number(word)
+                writer.number(tree.word(node.id, at + 1))
+                at += 2
+            }
+        }
+    }
+}
+
+/// The flags that show in Parser's AST: not whether a node starts a line or is a
+/// static literal, a string's encoding or frozenness, an integer's base, or a
+/// call's flags but safe navigation. A regexp's options are its `regopt`.
+priv fn kept_flags(kind: prism.Kind) -> u32 {
+    match kind {
+        .IntegerNode | .RationalNode | .SymbolNode | .XStringNode => 0
+        .CallAndWriteNode | .CallOperatorWriteNode | .CallOrWriteNode | .CallTargetNode | .IndexAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexTargetNode => 4
+        .RegularExpressionNode | .MatchLastLineNode | .InterpolatedRegularExpressionNode | .InterpolatedMatchLastLineNode => 0x3fc
+        _ => 0xfffc
+    }
+}
+
+priv fn Writer.number(mut writer: Writer, value: u32) {
+    for shift in [0u32, 8, 16, 24] { writer.out.push((value >> shift & 0xff).to_u8()) }
+}
+
+priv fn Writer.bytes(mut writer: Writer, bytes: [u8]) {
+    writer.number(bytes.len().to_u32())
+    writer.out.push_bytes(bytes)
+}
+
+/// A string's value, and whether its encoding can tell it from another.
+priv fn Writer.text(mut writer: Writer, value: [u8]) {
+    writer.bytes(value)
+    writer.out.push(if writer.tagged && !std.bytes.is_ascii(value) { 1 } else { 0 })
+}
+
+/// `(send receiver name args...)`, in a `block` when it has a literal one.
+priv fn Writer.call(mut writer: Writer, call: prism.CallNode) {
+    let block = rn.shapes.literal_block(call)
+    if block.is_some() { writer.out.push(BLOCK) }
+    if is_concatenation(call) { writer.string(call.as_node()) } else { writer.send(call) }
+    if block is .Some(block) { writer.node(block.as_node()) }
+}
+
+priv fn Writer.send(mut writer: Writer, call: prism.CallNode) {
+    writer.out.push(SEND)
+    writer.out.push(if call.is_safe_navigation() { 1 } else { 0 })
+    writer.bytes(call.name().as_slice())
+    if call.receiver() is .Some(receiver) { writer.node(receiver) } else { writer.out.push(ABSENT) }
+    if call.arguments() is .Some(arguments) {
+        let list = arguments.arguments()
+        for i in 0..list.len() { writer.node(list.at(i)) }
+    }
+    if call.block() is .Some(pass) && pass.kind() == .BlockArgumentNode { writer.node(pass) }
+    writer.out.push(END)
+}
+
+/// A `str`, or a `dstr` with its parts flattened and adjacent `str`s joined
+/// (`merge_string_parts`), which one `str` alone also comes to.
+priv fn Writer.string(mut writer: Writer, node: prism.Node) {
+    let tree = node.t
+    let parts: Vec<u32> = []
+    add_parts(node, mut parts)
+    writer.out.push(STRING)
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = tree.at(parts[i])
+        if string_value(part).is_none() {
+            writer.node(part)
+            i += 1
+            continue
+        }
+        let text: Vec<u8> = []
+        while i < parts.len() && string_value(tree.at(parts[i])) is .Some(value) {
+            text.push_bytes(value)
+            i += 1
+        }
+        writer.out.push(TEXT)
+        writer.text(text)
+    }
+    writer.out.push(END)
+}
+
+/// Adds the numbers of a string's parts, those of strings in it included.
+priv fn add_parts(node: prism.Node, mut parts: Vec<u32>) {
+    if node.as_interpolated_string_node() is .Some(string) {
+        let list = string.parts()
+        for i in 0..list.len() {
+            let part = list.at(i)
+            if is_string(part) { add_parts(part, mut parts) } else { parts.push(part.index()) }
+        }
+    } else if node.as_call_node() is .Some(call) {
+        if call.receiver() is .Some(receiver) { add_parts(receiver, mut parts) }
+        if call.arguments() is .Some(arguments) {
+            let list = arguments.arguments()
+            for i in 0..list.len() { add_parts(list.at(i), mut parts) }
+        }
+    } else {
+        parts.push(node.index())
+    }
+}
+
+/// The value of a Parser `str`, which `__FILE__` is too.
+priv fn string_value(node: prism.Node) -> Option<[u8]> {
+    if node.as_string_node() is .Some(string) { return .Some(string.unescaped()) }
+    .Some(node.as_source_file_node()?.filepath())
+}
+
+/// `stringish?`, once `string_concatenation_parts` has folded what it can.
+priv fn is_string(node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode | .SourceFileNode | .InterpolatedStringNode => true
+        .CallNode => node.as_call_node() is .Some(call) && call.block().is_none() && is_concatenation(call)
+        _ => false
+    }
+}
+
+/// `string_concatenation_parts`: a `+` of strings.
+priv fn is_concatenation(call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"+" || call.is_safe_navigation() { return false }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return false }
+    if call.arguments() is .Some(arguments) && !arguments.arguments().all({ argument => is_string(argument) }) { return false }
+    call.receiver() is .Some(receiver) && is_string(receiver)
+}

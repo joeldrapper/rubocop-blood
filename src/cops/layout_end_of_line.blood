@@ -1,0 +1,56 @@
+namespace rn.cops.layout_end_of_line
+
+pub const COP_NAME: str = "Layout/EndOfLine"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: .Some(.LayoutEndOfLine), status: .Verified, notes: "`native` is `lf`, as upstream on Linux.", ..rn.cops.Cop.BRIDGE }
+
+priv const DETECTED: str = "Carriage return character detected."
+priv const MISSING: str = "Carriage return character missing."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "native" | "lf" => .Ok(.LayoutEndOfLine(Box.new(Configured { crlf: false })))
+        "crlf" => .Ok(.LayoutEndOfLine(Box.new(Configured { crlf: true })))
+        style => .Err("unsupported EnforcedStyle ${style}")
+    }
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// The style is `crlf`, not `lf`.
+    crlf: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
+    let raw = file.source.raw
+    if raw.is_empty() || !cop.crlf && std.bytes.find_byte(raw, 0, raw.len(), '\r') == raw.len() { return [] }
+    let tokens = file.tokens()
+    let count = if tokens.len() == 0 { file.source.line_count() } else { tokens.line(tokens.as_slice()[tokens.len() - 1]) }
+    match move cop.first_offense(file.source, count) {
+        .Some(offense) => [move offense]
+        .None => []
+    }
+}
+
+/// Upstream looks at the lines up to the last token's, and stops at the first
+/// offense.
+priv fn Configured.first_offense(cop: Configured, source: rn.source.SourceFile, count: u64) -> Option<rn.offense.Offense> {
+    let raw = source.raw
+    let begin: u64 = 0
+    for line in 0..count {
+        if begin == raw.len() { return .None }
+        let end = std.num.min(std.bytes.find_byte(raw, begin, raw.len(), '\n') + 1, raw.len())
+        let text = raw[begin..end]
+        let has_return = text.ends_with(b"\r\n")
+        // `unimportant_missing_cr?`: the last line may have no line break.
+        let is_wrong = if cop.crlf { !has_return && (line + 1 < count || text.ends_with(b"\n")) } else { has_return || text.ends_with(b"\r") }
+        if is_wrong {
+            // The range has the length of the raw line, but the buffer has one
+            // character less for a CRLF: it takes in one from the next line.
+            if has_return { end = rn.cops.util.byte_at_char(source, source.line_index().char_offset(end) + 1) }
+            return .Some(rn.offense.Offense.new(COP_NAME, if cop.crlf { MISSING.clone() } else { DETECTED.clone() }, begin, end))
+        }
+        begin = end
+    }
+    .None
+}

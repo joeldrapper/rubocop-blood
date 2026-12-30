@@ -1,0 +1,101 @@
+namespace rn.cops.layout_first_hash_element_indentation
+
+pub const COP_NAME: str = "Layout/FirstHashElementIndentation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutFirstHashElementIndentation), status: rn.cops.Status.Verified, notes: "Verified: 0 diffs incl. edits on spec corpus (g01-g24, 45 offenses, default+3.4, plain/-a/-A), 117-run edge matrix, all 10 corpus variants plain and -A" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = rn.cops.mixins.multiline_element_indentation.Style.from_config(options, "align_braces")?
+    let is_fixed = config.cop_enabled_in_config("Layout/ArgumentAlignment") && rn.cops.mixins.alignment.other_cop_has(config, "Layout/ArgumentAlignment", "EnforcedStyle", "with_fixed_indentation")
+    .Ok(.LayoutFirstHashElementIndentation(Box.new(Configured {
+        style,
+        width: rn.cops.mixins.alignment.configured_indentation_width(options, config)?,
+        is_fixed,
+        aligns_colons: rn.cops.mixins.alignment.other_cop_has(config, "Layout/HashAlignment", "EnforcedColonStyle", "separator"),
+        aligns_rockets: rn.cops.mixins.alignment.other_cop_has(config, "Layout/HashAlignment", "EnforcedHashRocketStyle", "separator"),
+        blanks: rn.cops.mixins.alignment.blanks(config),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: rn.cops.mixins.multiline_element_indentation.Style
+    width: i64
+    /// `enforce_first_argument_with_fixed_indentation?`.
+    is_fixed: bool
+    /// Whether `Layout/HashAlignment` lines up the separators, for pairs with
+    /// a colon and with a hash rocket.
+    aligns_colons: bool
+    aligns_rockets: bool
+    blanks: rn.cops.util.alignment_corrector.Blanks
+}
+
+/// `on_hash` and `on_send`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let source = file.source
+    let names = rn.cops.mixins.multiline_element_indentation.Names { literal: "a hash", bracket: "brace", first_bracket: "curly brace" }
+    let checker = rn.cops.mixins.multiline_element_indentation.Checker.new(file, COP_NAME, names, cop.style, cop.width, cop.blanks)
+    let nodes = file.nodes()
+    for id in nodes.ids_of(.HashNode) {
+        let .Some(hash) = nodes.node(id).as_hash_node() else { continue }
+        let (open, close) = (hash.opening_loc().start(), hash.closing_loc().start())
+        let first = first_pair(hash)
+        let inside = if first is .Some(pair) { pair.location().start() } else { close }
+        if std.bytes.find_byte(source.raw, open, inside, '\n') == inside { continue }
+
+        let parenthesis: Option<u64> = if cop.is_fixed { .None } else { checker.parenthesis(id, open) }
+        let literal = rn.cops.mixins.multiline_element_indentation.Literal { id, open, close, first: if first is .Some(_) { .Some(inside) } else { .None }, parenthesis }
+        if first is .Some(pair) && rn.cops.util.begins_its_line(source, inside) && checker.first_element(literal, inside, cop.key_offset(source, hash, pair)) is .Some((message, delta)) {
+            let end = pair.location().end()
+            let edits = if rn.cops.util.line0(source, inside) == rn.cops.util.line0(source, pair.value().location().start()) {
+                checker.shifter.shift_node(inside, end, delta)
+            } else {
+                // Only the key moves away from a value below it.
+                let line = rn.cops.util.line_start_of(source, inside)
+                checker.shifter.shift_range(line, rn.cops.util.line_end_of(source.raw, line), delta)
+            }
+            checker.register(message, inside, end, move edits)
+        }
+        checker.check_closing(literal)
+    }
+    checker.offenses
+}
+
+priv fn first_pair(hash: prism.HashNode) -> Option<prism.AssocNode> { hash.elements().find({ element => element.kind() == .AssocNode })?.as_assoc_node() }
+
+/// `check_based_on_longest_key`: how much shorter the first key is than the
+/// longest, for a hash whose separators `Layout/HashAlignment` lines up.
+priv fn Configured.key_offset(cop: Configured, source: rn.source.SourceFile, hash: prism.HashNode, first: prism.AssocNode) -> i64 {
+    let is_rocket = has_rocket(first)
+    if !(if is_rocket { cop.aligns_rockets } else { cop.aligns_colons }) { return 0 }
+    // `alignable_values?`: not when the first value is left out.
+    if source.raw[first.location().end() - 1] == ':' { return 0 }
+
+    let start = first.location().start()
+    let first_length: Option<u64> = .None
+    let longest: u64 = 0
+    let previous_line: Option<u64> = .None
+    for element in hash.elements().iter() {
+        let range = element.location()
+        if element.as_assoc_node() is .Some(pair) {
+            // `checkable_layout?`: every pair on a line of its own with its
+            // value, and all with the same separator.
+            if range.start() != start && previous_line is .Some(line) && line == rn.cops.util.line0(source, range.start()) { return 0 }
+            let key = pair.key().location()
+            let key_end = if is_rocket { key.end() } else { key.end() - 1 }
+            let key_line = rn.cops.util.line0(source, key_end)
+            if has_rocket(pair) != is_rocket || key_line != rn.cops.util.line0(source, pair.value().location().start()) { return 0 }
+            if key_line == rn.cops.util.line0(source, key.start()) {
+                let length = source.line_index().char_len(key.start(), key_end)
+                if range.start() == start { first_length = .Some(length) }
+                longest = std.num.max(longest, length)
+            }
+        }
+        previous_line = .Some(rn.cops.util.line0(source, range.end()))
+    }
+    if first_length is .Some(length) { (longest - length).to_i64() } else { 0 }
+}
+
+priv fn has_rocket(pair: prism.AssocNode) -> bool { pair.operator_loc() is .Some(operator) && operator.as_slice() == b"=>" }

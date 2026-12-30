@@ -27,13 +27,13 @@ Upstream bugs are reproduced, not fixed; they are listed under
 
 - **Regexp Unicode tables are 16.0, Ruby 3.3.6's are 15.0.** Regexps from
   config (`AllowedPatterns`, `Include` regexps, ...) and from upstream cops'
-  source run on Oniguruma 6.9.10 (`src/config/regex.rs`), whose property
+  source run on Oniguruma 6.9.10 (`src/config/regex.blood`), whose property
   tables are Unicode 16.0. About 5k code points assigned in Unicode 15.1 and
   16.0 (e.g. U+0897 ARABIC PEPET, CJK Extension I) match `[[:alpha:]]`,
   `[[:word:]]`, `\b`, `\p{...}` or case folding there and not in Ruby. No
   corpus file contains one. Hand-written checks use `src/unicode`, which is
-  generated from Ruby 3.3.6 and matches exactly. The alternative is a
-  vendored onig_sys with tables regenerated from Ruby. Signed off by Joel,
+  generated from Ruby 3.3.6 and matches exactly. The alternative is
+  regenerating the vendored tables from Ruby. Signed off by Joel,
   2026-11-19 ("log it").
 
 - **A crash's backtrace stops at the Commissioner.** When a bridged cop's
@@ -66,7 +66,30 @@ Upstream bugs are reproduced, not fixed; they are listed under
 
 ## Proposed (awaiting sign-off)
 
-None.
+Found while porting to Blood. None changes what a normal run reports.
+
+- **Files nested too deeply for Ruby's stack.** Upstream dies with
+  "stack level too deep"; so do we, at about the depth where Ruby 3.4.13 does
+  with its default stack, and without the backtrace. Where upstream stops
+  earlier (1,000 nested `begin`s), we report offenses.
+- **System errors.** The message and the exit status are upstream's, with these
+  exceptions:
+  - Ruby's backtraces are not printed, but for the frames of a file loaded with
+    `-r`, `require:` or `plugins:`. An unreadable `Gemfile.lock` lacks the
+    `file:line` before the message.
+  - An unmatched quote in `.rubocop` or `RUBOCOP_OPTS` is worded as in Ruby
+    3.3.6, and a failed `chmod` names the reference Ruby and platform.
+  - `-r bad.rb --bogus` reports the option, not the file.
+  - The warning about a cache that can't be written names the directory without
+    its checksum part, and is not given when there are such directories already.
+- **`--auto-gen-config` is not supported yet**
+  ([#484](https://github.com/joeldrapper/rubocop-native/issues/484)).
+- **The `C` locale and names that are not ASCII.** Upstream aborts when it is
+  given arguments in a directory with such a name, inspects `é.rb` twice for
+  `rubocop . é.rb`, and with json 3 raises when `--format json` reports such a
+  file's name. We inspect it, once, and print the report. ISO-8859-1 locales
+  differ too.
+- **`alias :a %s()` for Ruby 2.7** is a syntax error upstream only.
 
 ## Upstream bugs reproduced
 

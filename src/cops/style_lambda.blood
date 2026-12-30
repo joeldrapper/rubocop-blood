@@ -1,0 +1,295 @@
+namespace rn.cops.style_lambda
+
+pub const COP_NAME: str = "Style/Lambda"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleLambda), notes: "0 diffs (offenses, -a, -A) on repos, full spec suite and mini spec corpus; all 3 EnforcedStyles, SpaceInsideParens space/compact/no_space x SpaceInLambdaLiteral both styles (and disabled), Ruby 2.6/2.7/3.4, parser_prism/parser_whitequark, edge files; fixed `in -> {} if guard` and whitequark `- 1` default-value folding" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match options.str("EnforcedStyle") {
+        .Some("line_count_dependent") => Style.LineCountDependent
+        .Some("lambda") => Style.Lambda
+        .Some("literal") => Style.Literal
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let ruby = config.target_ruby_version()
+    let parens = style_of(config, "Layout/SpaceInsideParens")
+    .Ok(.StyleLambda(Box.new(Configured {
+        style,
+        space_inside_parens: parens == "space" || parens == "compact",
+        space_in_lambda_literal: style_of(config, "Layout/SpaceInLambdaLiteral") == "require_space",
+        numblocks: ruby >= 2.7,
+        itblocks: config.it_block(),
+        folds_signs: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+/// The `EnforcedStyle` of an enabled cop, or else nothing.
+priv fn style_of(config: rn.config.config.Config, cop: str) -> str {
+    if !config.cop_enabled_in_config(cop) { return "" }
+    match config.for_cop_owned(cop).str("EnforcedStyle") {
+        .Some(style) => style.to_owned()
+        .None => ""
+    }
+}
+
+@derive(Copy, Eq)
+enum Style {
+    LineCountDependent
+    Lambda
+    Literal
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    /// `space_inside_parens?`
+    space_inside_parens: bool
+    /// `space_in_lambda_literal_required?`
+    space_in_lambda_literal: bool
+    /// Whether Parser makes a block that reads `_1` or `it` a `numblock` or `itblock`.
+    numblocks: bool
+    itblocks: bool
+    /// Whether the parser makes one literal of `- 1`, as the Parser gem does.
+    folds_signs: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(cop, file.nodes(), file.source, { line => file.enabled_line(COP_NAME, line) })
+}
+
+/// `is_enabled` is asked about the 0-based line of an offense, before correcting it.
+priv fn check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile, is_enabled: u64 -> bool) -> Vec<rn.offense.Offense> {
+    let lines = source.line_index()
+    // The arguments of corrected lambdas (`ignore_node`): a lambda in them waits for
+    // the next pass.
+    let rewritten: Vec<(u64, u64)> = []
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.LambdaNode, .CallNode]) {
+        let node = nodes.node(id)
+        let .Some(lambda) = lambda(node, source.raw) else { continue }
+        let is_multiline = lines.line_of(lambda.opening.start()) != lines.line_of(lambda.closing.start())
+        let wants_literal = match cop.style {
+            .LineCountDependent => !is_multiline
+            .Lambda => false
+            .Literal => true
+        }
+        if lambda.is_literal == wants_literal || (lambda.is_literal && is_uncorrectable(nodes, lambda)) { continue }
+
+        let which = if cop.style != .LineCountDependent { "all" } else if is_multiline { "multiline" } else { "single line" }
+        let message = if wants_literal { "Use the `-> { ... }` lambda literal syntax for ${which} lambdas." } else { "Use the `lambda` method for ${which} lambdas." }
+        let (begin, end) = lambda.selector
+        let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+        let location = node.location()
+        if is_enabled(lines.line_of(begin)) && !rewritten.any({ args => args.0 <= location.start() && location.end() <= args.1 }) {
+            let args = Args.of(lambda)
+            if args is .Some(args) && !args.list.is_empty() { rewritten.push((args.location.start(), args.location.end())) }
+            let corrector = rn.corrector.Corrector.new(source.raw.len())
+            let corrected = if wants_literal { cop.to_literal(lambda, args, source, mut corrector) } else { cop.to_method(nodes, lambda, args, source, mut corrector) }
+            if corrected.is_ok() && !corrector.is_empty() { offense = (move offense).corrected_with(move corrector) }
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// `-> { .. }` or `lambda { .. }`.
+@derive(Copy)
+struct Lambda {
+    node: prism.Node
+    is_literal: bool
+    /// The `->` or `lambda`.
+    selector: (u64, u64)
+    opening: prism.Location
+    closing: prism.Location
+    parameters: Option<prism.Node>
+    body: Option<prism.Node>
+}
+
+priv fn lambda(node: prism.Node, raw: [u8]) -> Option<Lambda> {
+    if node.as_lambda_node() is .Some(literal) {
+        let arrow = literal.operator_loc()
+        return .Some(Lambda {
+            node,
+            is_literal: true,
+            selector: (arrow.start(), arrow.end()),
+            opening: literal.opening_loc(),
+            closing: literal.closing_loc(),
+            parameters: literal.parameters(),
+            body: literal.body(),
+        })
+    }
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"lambda" { return .None }
+    let block = rn.shapes.literal_block(call)?
+    let (begin, end) = rn.shapes.send_range(call)
+    if raw[begin..end] != b"lambda" { return .None }
+    .Some(Lambda {
+        node,
+        is_literal: false,
+        selector: (begin, end),
+        opening: block.opening_loc(),
+        closing: block.closing_loc(),
+        parameters: block.parameters(),
+        body: block.body(),
+    })
+}
+
+/// The written parameters of a lambda, of which there may be none in parentheses.
+struct Args {
+    location: prism.Location
+    opening: Option<prism.Location>
+    closing: Option<prism.Location>
+    list: Vec<prism.Node>
+}
+
+priv fn Args.of(lambda: Lambda) -> Option<Args> {
+    let node = lambda.parameters?.as_block_parameters_node()?
+    .Some(Args { location: node.location(), opening: node.opening_loc(), closing: node.closing_loc(), list: rn.cops.util.block_parameter.all(node) })
+}
+
+/// Whether a literal has to stay one: in a pattern, or where `do .. end` would go to
+/// another method and braces cannot hold its `rescue` or `ensure`.
+priv fn is_uncorrectable(nodes: rn.cops.nodes.NodeIndex, lambda: Lambda) -> bool {
+    if is_in_pattern(nodes, lambda.node.index()) { return true }
+    lambda.body is .Some(body) && body.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_none() && (block.ensure_clause().is_some() || block.rescue_clause().is_some()) && takes_braces(nodes, lambda)
+}
+
+/// `PatternMatchingHelp#in_pattern?`
+priv fn is_in_pattern(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let child = id
+    while nodes.parent_node(child) is .Some(parent) {
+        match parent.kind() {
+            .InNode => return parent.as_in_node() is .Some(clause) && clause.pattern().index() == child
+            .MatchRequiredNode => return parent.as_match_required_node() is .Some(matcher) && matcher.pattern().index() == child
+            .MatchPredicateNode => return parent.as_match_predicate_node() is .Some(matcher) && matcher.pattern().index() == child
+            // Prism puts the `if` of a guard around the pattern, as its body.
+            .IfNode | .UnlessNode => {
+                if nodes.kind(child) != .StatementsNode || !(nodes.parent_node(parent.index()) is .Some(clause) && clause.kind() == .InNode && clause.index() + 1 == parent.index()) { return false }
+            }
+            .StatementsNode | .ParenthesesNode | .AssocNode | .ArrayPatternNode | .FindPatternNode | .HashPatternNode | .AlternationPatternNode | .CapturePatternNode => {}
+            _ => return false
+        }
+        child = parent.index()
+    }
+    false
+}
+
+/// `replace_delimiters?` of `LambdaLiteralToMethodCorrector`
+priv fn takes_braces(nodes: rn.cops.nodes.NodeIndex, lambda: Lambda) -> bool {
+    lambda.closing.as_slice() != b"}" && is_unparenthesized_argument(nodes, lambda.node.index())
+}
+
+/// `arg_to_unparenthesized_call?` of the lambda, or of the hash that it is a value in.
+priv fn is_unparenthesized_argument(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(around) = nodes.parent_node(id) else { return false }
+    if around.kind() == .AssocNode {
+        let .Some(hash) = nodes.parent_node(around.index()) else { return false }
+        let .Some(owner) = nodes.parent_node(hash.index()) else { return false }
+        around = owner
+    }
+    let .Some(call) = nodes.parent_node(around.index()) else { return false }
+    if around.kind() != .ArgumentsNode { return false }
+    if call.as_call_node() is .Some(call) { return !call.is_safe_navigation() && !(call.opening_loc() is .Some(opening) && opening.as_slice() == b"(") }
+    if call.as_index_or_write_node() is .Some(write) { return !write.is_safe_navigation() }
+    if call.as_index_and_write_node() is .Some(write) { return !write.is_safe_navigation() }
+    if call.as_index_operator_write_node() is .Some(write) { return !write.is_safe_navigation() }
+    call.as_index_target_node() is .Some(target) && !target.is_safe_navigation()
+}
+
+/// `LambdaLiteralToMethodCorrector#call`
+priv fn Configured.to_method(cop: Configured, nodes: rn.cops.nodes.NodeIndex, lambda: Lambda, args: Option<Args>, source: rn.source.SourceFile, mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
+    let (begin, end) = lambda.selector
+    let (open, open_end) = (lambda.opening.start(), lambda.opening.end())
+    if args is .Some(args) && !args.list.is_empty() && !(args.opening is .Some(paren) && paren.as_slice() == b"(") {
+        // `remove_unparenthesized_whitespace`
+        corrector.remove(end, args.location.start())?
+        if open - args.location.end() > 1 { corrector.replace(args.location.end(), open, " ")? }
+    }
+    if cop.is_plain_block(lambda.parameters) {
+        // `needs_separating_space?`
+        let touches = open == end || (args is .Some(args) && args.opening is .Some(first) && args.closing is .Some(last) && first.start() == end && last.end() == open)
+        if touches { corrector.insert_before(open, open_end, " ")? }
+        if args is .Some(args) { corrector.remove(args.location.start(), args.location.end())? }
+    }
+    corrector.replace(begin, end, "lambda")?
+    if takes_braces(nodes, lambda) {
+        // `separating_space?` after the `do`
+        let next = open + 2
+        if next >= source.raw.len() || !rn.cops.util.is_space(source.raw[next]) { corrector.insert_after(open, open_end, " ")? }
+        corrector.replace(open, open_end, "{")?
+        corrector.replace(lambda.closing.start(), lambda.closing.end(), "}")?
+    }
+    if args is .Some(args) && !args.list.is_empty() { corrector.insert_after(open, open_end, " |${cop.arg_string(args, true, source)}|")? }
+    .Ok(())
+}
+
+/// Whether Parser makes a block with these parameters a `block`.
+priv fn Configured.is_plain_block(cop: Configured, parameters: Option<prism.Node>) -> bool {
+    rn.cops.util.blocks.has_plain_parameters(parameters, cop.numblocks, cop.itblocks)
+}
+
+/// `autocorrect_method_to_literal`
+priv fn Configured.to_literal(cop: Configured, lambda: Lambda, args: Option<Args>, source: rn.source.SourceFile, mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
+    let (begin, end) = lambda.selector
+    corrector.replace(begin, end, "->")?
+    let .Some(args) = args else { return .Ok(()) }
+    if args.list.is_empty() { return .Ok(()) }
+    let (before, inside) = (if cop.space_in_lambda_literal { " " } else { "" }, if cop.space_inside_parens { " " } else { "" })
+    corrector.insert_after(begin, end, "${before}(${inside}${cop.arg_string(args, false, source)}${inside})")?
+    corrector.remove(lambda.opening.end(), args.location.end())
+}
+
+/// `lambda_arg_string`: the parameters, then any block-local variables after a `;`.
+/// Between bars a default that is an operation needs parentheses.
+priv fn Configured.arg_string(cop: Configured, args: Args, between_bars: bool, source: rn.source.SourceFile) -> str {
+    let text: str = ""
+    let has_locals = false
+    for i in 0..args.list.len() {
+        let arg = args.list[i]
+        let is_local = arg.kind() == .BlockLocalVariableNode
+        if is_local && !has_locals { text.push("; ") } else if i > 0 { text.push(", ") }
+        has_locals = is_local
+        let (begin, end) = (arg.location().start(), arg.location().end())
+        if between_bars && default(arg) is .Some(value) && cop.is_operation(value) {
+            let from = value.location().start()
+            text.push("${source.text(begin, from)}(${source.text(from, value.location().end())})")
+        } else {
+            text.push(source.text(begin, end))
+        }
+    }
+    move text
+}
+
+priv fn default(param: prism.Node) -> Option<prism.Node> {
+    if param.as_optional_parameter_node() is .Some(param) { return .Some(param.value()) }
+    .Some(param.as_optional_keyword_parameter_node()?.value())
+}
+
+/// `operator_expression?`
+priv fn Configured.is_operation(cop: Configured, node: prism.Node) -> bool {
+    if cop.folds_signs && signed_operand(node) is .Some(operand) {
+        let .Some(call) = operand.as_call_node() else { return false }
+        // `- 1 ** 2` is a call of `-@` all the same.
+        return call.name().as_slice() == b"**" || cop.is_operation(operand)
+    }
+    match node.kind() {
+        .RangeNode | .IfNode | .UnlessNode | .AndNode | .OrNode => return true
+        _ => {}
+    }
+    let .Some(call) = node.as_call_node() else { return false }
+    let method = call.name().as_slice()
+    rn.shapes.literal_block(call).is_none() && rn.cops.util.nil_methods.operator_method(method) && method != b"[]"
+}
+
+/// What follows the sign in `- 1` or `- 1.abs`. To the Parser gem the sign is part of the
+/// number, where Prism has a call of `-@`.
+priv fn signed_operand(node: prism.Node) -> Option<prism.Node> {
+    let call = node.as_call_node()?
+    let method = call.name().as_slice()
+    if (method != b"-@" && method != b"+@") || call.call_operator_loc().is_some() || call.arguments().is_some() || call.block().is_some() { return .None }
+    let operand = call.receiver()?
+    let first = operand.location().as_slice()[0]
+    if operand.location().start() > call.location().start() && first >= '0' && first <= '9' { .Some(operand) } else { .None }
+}

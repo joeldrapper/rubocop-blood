@@ -1,0 +1,190 @@
+namespace rn.cops.style_double_negation
+
+pub const COP_NAME: str = "Style/DoubleNegation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleDoubleNegation), notes: "zero diffs: spec corpus, 5 repos (default + src), EnforcedStyle forbidden, adversarial set (Ruby 2.7/3.3/3.4, upstream NoMethodErrors at same nodes); autocorrect a/A (repos, specs)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allowed_in_returns = match options.str("EnforcedStyle") {
+        .Some("allowed_in_returns") => true
+        .Some("forbidden") => false
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    .Ok(.StyleDoubleNegation(Box.new(Configured { allowed_in_returns })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    allowed_in_returns: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let negations: Vec<u32> = []
+    for id in nodes.ids_of(.CallNode) {
+        if nodes.node(id).as_call_node() is .Some(call) && is_double_negation(nodes, call) { negations.push(id) }
+    }
+    if negations.is_empty() { return [] }
+    if cop.allowed_in_returns { negations = not_returned(file, negations) }
+
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in negations {
+        if nodes.node(id).as_call_node() is .Some(call) && offense(file.source, call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `(send (send _ :!) :!)` written with a `!` (`prefix_bang?`), and in no longer
+/// row of them (`part_of_longer_negation?`).
+priv fn is_double_negation(nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode) -> bool {
+    if !is_negation(call) || call.message_loc() is .Some(selector) && selector.as_slice() != b"!" { return false }
+    let .Some(inner) = negated_call(call) else { return false }
+    if !is_negation(inner) || negated_call(inner) is .Some(innermost) && is_bang(innermost) { return false }
+    let .Some(parent) = nodes.parent_node(call.as_node().index()) else { return true }
+    let .Some(outer) = parent.as_call_node() else { return true }
+    !(is_bang(outer) && negated_call(outer) is .Some(negated) && negated.as_node().index() == call.as_node().index())
+}
+
+priv fn is_bang(call: prism.CallNode) -> bool { call.name().as_slice() == b"!" && !call.is_safe_navigation() }
+
+/// `(send _ :!)`.
+priv fn is_negation(call: prism.CallNode) -> bool { is_bang(call) && call.arguments().is_none() && call.block().is_none() }
+
+priv fn negated_call(call: prism.CallNode) -> Option<prism.CallNode> { call.receiver()?.as_call_node() }
+
+priv fn offense(source: rn.source.SourceFile, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    let selector = call.message_loc()?
+    let range = call.location()
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    corrector.remove(selector.start(), selector.end()).ok()?
+    corrector.insert_after(range.start(), range.end(), ".nil?").ok()?
+    let offense = rn.offense.Offense.new(COP_NAME, "Avoid the use of double negation (`!!`).", selector.start(), selector.end())
+    .Some(offense.corrected_with(move corrector))
+}
+
+/// The negations whose value no method returns, as far as
+/// `allowed_in_returns?` can tell.
+priv fn not_returned(file: rn.cops.FileContext, negations: [u32]) -> Vec<u32> needs { rn.cops.Report } {
+    let lines = file.source.line_index()
+    let answers = if file.force_tree.len() > 0 {
+        are_returned(file.force_tree, lines, negations)
+    } else {
+        are_returned(rn.cops.mixins.variable_force.Tree.for_file(file), lines, negations)
+    }
+
+    let kept: Vec<u32> = []
+    for (id, answer) in answers {
+        match answer {
+            .Ok(true) => {}
+            .Ok(false) => kept.push(id)
+            .Err(missing) => {
+                let (line, column) = lines.line_col(file.nodes().node(id).location().start())
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `${missing}' for nil" })
+            }
+        }
+    }
+    move kept
+}
+
+/// The ids of the negations, each with [Method.returns]. Upstream asks about
+/// Parser's nodes.
+priv fn are_returned(tree: rn.cops.mixins.variable_force.Tree, lines: rn.source.LineIndex, negations: [u32]) -> Vec<(u32, Result<bool, str>)> {
+    let method = Method { tree, lines }
+    let answers: Vec<(u32, Result<bool, str>)> = []
+    for n in 1..tree.len() {
+        if tree.kind(n) != .Send || tree.name(n) != b"!" { continue }
+        if tree.prism(n) is .Some(node) && negations.any({ id => id == node.index() }) { answers.push((node.index(), method.returns(n))) }
+    }
+    move answers
+}
+
+@derive(Copy)
+struct Method {
+    tree: view rn.cops.mixins.variable_force.Tree
+    lines: view rn.source.LineIndex
+}
+
+/// `allowed_in_returns?`. The error is the method upstream calls on `nil`.
+priv fn Method.returns(method: Method, n: u64) -> Result<bool, str> {
+    let tree = method.tree
+    if tree.parent(n) is .Some(parent) && prism_kind(tree, parent) is .Some(.ReturnNode) { return .Ok(true) }
+
+    // `end_of_method_definition?`.
+    let .Some(definition) = tree.ancestor(n, { a => tree.kind(a).is_def() || is_define_method(tree, a) }) else { return .Ok(false) }
+    let last = if tree.kind(definition).is_def() {
+        find_last_child(tree, tree.last_child(definition))?
+    } else {
+        find_last_child(tree, tree.child(definition, 0))?
+    }
+    let line = method.lines.line_of(tree.range(n).0)
+    let conditional = tree.ancestor(n, { a => tree.kind(a) is .If | .While | .Until | .Case | .CaseMatch })
+    if conditional is .Some(conditional) {
+        // `double_negative_condition_return_value?`.
+        let parent = tree.ancestor(n, { a => !is_enumerable(tree, a) })
+        if parent is .Some(parent) && tree.kind(parent) == .Begin { return .Ok(line == method.last_line(tree.range(parent))) }
+        let .Some(last) = last else { return .Err("last_line") }
+        let .Some(range) = last.range else { return .Err("last_line") }
+        return .Ok(method.last_line(range) <= method.last_line(tree.range(conditional)))
+    }
+    let .Some(last) = last else { return .Err("type?") }
+    if tree.kind(last.node) == .Hash || is_pair(tree, last.node) || tree.parent_is(last.node, .Array) { return .Ok(false) }
+    let .Some(range) = last.range else { return .Err("line") }
+    .Ok(method.lines.line_of(range.0) <= line)
+}
+
+priv fn Method.last_line(method: Method, range: (u64, u64)) -> u64 { method.lines.line_of(range.1) }
+
+/// `define_method?`.
+priv fn is_define_method(tree: rn.cops.mixins.variable_force.Tree, n: u64) -> bool {
+    if !tree.kind(n).is_block() { return false }
+    let .Some(call) = tree.child(n, 0) else { return false }
+    tree.kind(call) == .Send && (tree.name(call) == b"define_method" || tree.name(call) == b"define_singleton_method")
+}
+
+/// What `find_parent_not_enumerable` looks past.
+priv fn is_enumerable(tree: rn.cops.mixins.variable_force.Tree, n: u64) -> bool {
+    tree.kind(n) is .Hash | .Array || is_pair(tree, n)
+}
+
+priv fn is_pair(tree: rn.cops.mixins.variable_force.Tree, n: u64) -> bool { prism_kind(tree, n) is .Some(.AssocNode) }
+
+priv fn prism_kind(tree: rn.cops.mixins.variable_force.Tree, n: u64) -> Option<prism.Kind> { .Some(tree.prism(n)?.kind()) }
+
+/// The last child of a method's last expression.
+@derive(Copy)
+struct LastChild {
+    node: u64
+    /// `loc.expression`, which the `args` of a block or method without
+    /// parameters lack.
+    range: Option<(u64, u64)>
+}
+
+/// `find_last_child`: of the body, for a `rescue` or `ensure`. `None` for a node
+/// without children.
+priv fn find_last_child(tree: rn.cops.mixins.variable_force.Tree, node: Option<u64>) -> Result<Option<LastChild>, str> {
+    let .Some(n) = node else { return .Err("type") }
+    match tree.kind(n) {
+        .Rescue => find_last_child(tree, tree.child(n, 0))
+        .Ensure => find_last_child(tree, if tree.end(n) > n + 1 { .Some(n + 1) } else { .None })
+        _ => .Ok(last_child(tree, n))
+    }
+}
+
+/// `child_nodes.last`.
+priv fn last_child(tree: rn.cops.mixins.variable_force.Tree, n: u64) -> Option<LastChild> {
+    if prism_kind(tree, n) is .Some(.RegularExpressionNode | .InterpolatedRegularExpressionNode) {
+        // The `regopt`, which the tree leaves out.
+        let (_, end) = tree.range(n)
+        return .Some(LastChild { node: n, range: .Some((end, end)) })
+    }
+    let last: Option<u64> = .None
+    let child = n + 1
+    while child < tree.end(n) {
+        last = .Some(child)
+        child = tree.end(child)
+    }
+    let (begin, end) = tree.range(last?)
+    .Some(LastChild { node: last?, range: if begin == end { .None } else { .Some((begin, end)) } })
+}

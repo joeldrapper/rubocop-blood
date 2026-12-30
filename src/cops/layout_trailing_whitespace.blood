@@ -1,0 +1,135 @@
+namespace rn.cops.layout_trailing_whitespace
+
+pub const COP_NAME: str = "Layout/TrailingWhitespace"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutTrailingWhitespace), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (27 offenses), rails/mastodon/discourse/sinatra/rubocop-rspec (137), AllowInHeredoc true/false on rails/discourse/sinatra, 53 edge files (CRLF, CR CR LF, BOM, U+3000/NBSP/U+2000..200A, binary/Latin-1/Shift_JIS, `__END__`, nested/multiple/quoted/xstr heredocs). `__END__\\r\\r\\n` matches upstream at TargetRubyVersion 2.7 (Parser: not a data marker) and 3.4 (Prism: a data marker) since PR #111" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Trailing whitespace detected."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allow_in_heredoc = options.is_on("AllowInHeredoc")
+    .Ok(.LayoutTrailingWhitespace(Box.new(Configured { allow_in_heredoc })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    allow_in_heredoc: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let source = file.source
+    // Found when the first offense needs them.
+    let heredocs: Option<Vec<Heredoc>> = .None
+    let offenses: Vec<rn.offense.Offense> = []
+    for line in 0..rn.cops.util.processed_lines_len(file) {
+        let .Some((begin, end)) = trailing_blanks(source, line) else { continue }
+        let bodies = heredocs ?? heredocs_of(file)
+        let heredoc = std.slice.find_index(bodies, { body => body.first_line <= line && line < body.end_line })
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end)
+        if heredoc is .Some(i) {
+            if !cop.allow_in_heredoc { offenses.push(correct_in_heredoc(move offense, bodies[i], source)) }
+        } else {
+            offenses.push(offense.corrected_by([rn.offense.Edit.remove(begin, end)]))
+        }
+        heredocs = .Some(move bodies)
+    }
+    move offenses
+}
+
+/// The range of the `[[:blank:]]+` ending the 0-based `line`.
+priv fn trailing_blanks(source: rn.source.SourceFile, line: u64) -> Option<(u64, u64)> {
+    let raw: [u8] = source.raw
+    let index = source.line_index()
+    let start = index.line_start(line)
+    let end = raw.len()
+    if line + 1 < index.line_count() {
+        end = index.line_start(line + 1) - 1
+        // The CR of a CRLF. `chomp!` then takes one more, or the one that ends
+        // the last line.
+        if end > start && raw[end - 1] == '\r' { end -= 1 }
+    }
+    if end > start && raw[end - 1] == '\r' { end -= 1 }
+
+    let begin = end
+    while begin > start && (raw[begin - 1] == ' ' || raw[begin - 1] == '\t') { begin -= 1 }
+    // In a binary source only spaces and tabs are blanks.
+    if begin > start && raw[begin - 1] >= 0x80 && !source.encoding().is_binary() { return trailing_unicode_blanks(source, line) }
+    if begin == end { .None } else { .Some((begin, end)) }
+}
+
+/// [trailing_blanks] for a line that may end with blanks outside ASCII.
+priv fn trailing_unicode_blanks(source: rn.source.SourceFile, line: u64) -> Option<(u64, u64)> {
+    let length: u64 = 0
+    let blanks: u64 = 0
+    for char in source.line_text(line).chars() {
+        length += 1
+        blanks = if is_blank(char) { blanks + 1 } else { 0 }
+    }
+    if blanks == 0 { return .None }
+    .Some((source.byte_at(line, length - blanks), source.byte_at(line, length)))
+}
+
+/// `[[:blank:]]`.
+priv fn is_blank(c: u32) -> bool {
+    c == '\t' || c == ' ' || c == '\u{a0}' || c == '\u{1680}' || (c >= '\u{2000}' && c <= '\u{200a}') || c == '\u{202f}' || c == '\u{205f}' || c == '\u{3000}'
+}
+
+/// `process_line_in_heredoc`. Whitespace that is not indentation is content:
+/// it is kept visibly, as `#{'  '}`, or uncorrected where that does not
+/// interpolate.
+priv fn correct_in_heredoc(move offense: rn.offense.Offense, heredoc: Heredoc, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let (begin, end) = (offense.begin, offense.end)
+    let index = source.line_index()
+    let line = index.line_of(begin)
+    // `whitespace_only?`
+    if index.line_start(line) == begin {
+        let indentation = indent_level(source.raw[heredoc.body_begin..heredoc.body_end])
+        if index.char_len(begin, end) <= indentation { return offense.corrected_by([rn.offense.Edit.remove(begin, end)]) }
+        begin = source.byte_at(line, indentation)
+    }
+    if heredoc.single_quoted { return move offense }
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.wrap(begin, end, "#{'", "'}")
+    offense.corrected_with(move corrector)
+}
+
+/// `Heredoc#indent_level`: the shortest indentation of the lines that are not
+/// blank.
+priv fn indent_level(body: [u8]) -> u64 {
+    let level: Option<u64> = .None
+    let start: u64 = 0
+    while start < body.len() {
+        let line_end = std.bytes.find_byte(body, start, body.len(), '\n')
+        let text = rn.cops.util.skip_space_in_line(body, start)
+        if text < line_end { level = .Some(std.num.min(level ?? text - start, text - start)) }
+        start = line_end + 1
+    }
+    level ?? 0
+}
+
+@derive(Copy)
+struct Heredoc {
+    /// The 0-based lines of the body, and where it starts and ends.
+    first_line: u64
+    end_line: u64
+    body_begin: u64
+    body_end: u64
+    /// `static?`: opened as `<<~'X'`.
+    single_quoted: bool
+}
+
+/// `extract_heredocs`, in preorder.
+priv fn heredocs_of(file: rn.cops.FileContext) -> Vec<Heredoc> {
+    let nodes = file.nodes()
+    let index = file.source.line_index()
+    let heredocs: Vec<Heredoc> = []
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        let .Some(heredoc) = rn.cops.util.heredoc.heredoc(nodes.node(id)) else { continue }
+        let end_line = index.line_of(heredoc.closing.start())
+        let first_line = std.num.min(index.line_of(heredoc.body), end_line)
+        heredocs.push(Heredoc { first_line, end_line, body_begin: index.line_start(first_line), body_end: index.line_start(end_line), single_quoted: heredoc.opening.as_slice().ends_with(b"'") })
+    }
+    move heredocs
+}

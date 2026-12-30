@@ -1,0 +1,285 @@
+namespace rn.cops.lint_safe_navigation_chain
+
+pub const COP_NAME: str = "Lint/SafeNavigationChain"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintSafeNavigationChain), notes: "Verified 0 diffs: spec corpus (74), src+default repos, AllowedMethods/IgnoredMethods variants (empty: 201), -a/-A difftest (repos, empty AllowedMethods, spec suite); nil.methods hardcoded (Ruby 3.3 + json/psych; rubocop-discourse adds ActiveSupport's blank); unknown `require`s go to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintSafeNavigationChain(Box.new(Configured { nil_methods: rn.cops.util.nil_methods.nil_methods(options, config)? })))
+}
+
+pub struct Configured {
+    nil_methods: Set<Vec<u8>>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode, .CallTargetNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .IndexTargetNode]) {
+        let .Some(send) = send_of(nodes.node(id)) else { continue }
+        if !is_safe_navigation(send.receiver) { continue }
+        if cop.check(file, id, send) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A Parser `send` with a receiver: a call, or the read in an operator
+/// assignment or the write of a multiple one.
+struct Send {
+    receiver: prism.Node
+    name: [u8]
+    dot: Option<prism.Location> = .None
+    end: u64
+    arguments: Option<prism.ArgumentsNode> = .None
+    block: Option<prism.Node> = .None
+    /// A CallNode without a literal block. The others' Parser parent is their
+    /// block or assignment, which the cop never looks at.
+    plain: bool = false
+}
+
+priv fn send_of(node: prism.Node) -> Option<Send> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            if call.is_safe_navigation() { return .None }
+            let (_, end) = rn.shapes.send_range(call)
+            .Some(Send { receiver: call.receiver()?, name: call.name().as_slice(), dot: call.call_operator_loc(), end, arguments: call.arguments(), block: call.block(), plain: rn.shapes.literal_block(call).is_none() })
+        }
+        .CallOperatorWriteNode => {
+            let write = node.as_call_operator_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Send { receiver: write.receiver()?, name: write.read_name().as_slice(), dot: write.call_operator_loc(), end: write.message_loc()?.end() })
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Send { receiver: write.receiver()?, name: write.read_name().as_slice(), dot: write.call_operator_loc(), end: write.message_loc()?.end() })
+        }
+        .CallAndWriteNode => {
+            let write = node.as_call_and_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Send { receiver: write.receiver()?, name: write.read_name().as_slice(), dot: write.call_operator_loc(), end: write.message_loc()?.end() })
+        }
+        .CallTargetNode => {
+            let target = node.as_call_target_node()?
+            if target.is_safe_navigation() { return .None }
+            .Some(Send { receiver: target.receiver(), name: target.name().as_slice(), dot: .Some(target.call_operator_loc()), end: target.message_loc().end() })
+        }
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Send { receiver: write.receiver()?, name: b"[]", end: write.closing_loc().end(), arguments: write.arguments(), block: write.block().map({ move given => given.as_node() }) })
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Send { receiver: write.receiver()?, name: b"[]", end: write.closing_loc().end(), arguments: write.arguments(), block: write.block().map({ move given => given.as_node() }) })
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Send { receiver: write.receiver()?, name: b"[]", end: write.closing_loc().end(), arguments: write.arguments(), block: write.block().map({ move given => given.as_node() }) })
+        }
+        .IndexTargetNode => {
+            let target = node.as_index_target_node()?
+            if target.is_safe_navigation() { return .None }
+            .Some(Send { receiver: target.receiver(), name: b"[]=", end: target.closing_loc().end(), arguments: target.arguments(), block: target.block().map({ move given => given.as_node() }) })
+        }
+        _ => .None
+    }
+}
+
+/// The receiver `bad_method?` looks for: a `&.` call, with a block or not, or
+/// one without a block in parentheses.
+priv fn is_safe_navigation(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return call.is_safe_navigation() }
+    let .Some(parentheses) = node.as_parentheses_node() else { return false }
+    let .Some(body) = parentheses.body() else { return false }
+    let .Some(statements) = body.as_statements_node() else { return false }
+    statements.body().len() == 1 && statements.body().at(0).as_call_node() is .Some(call) && call.is_safe_navigation() && rn.shapes.literal_block(call).is_none()
+}
+
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, id: u32, send: Send) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    if send.name == b"+@" || send.name == b"-@" || cop.nil_methods.contains(send.name.to_vec()) { return .None }
+    let correctable = true
+    if send.plain {
+        if follows_check(file, id, send.receiver) { return .None }
+        match branch_on(file, id, send.receiver) {
+            .Some(.Then) => return .None
+            .Some(.Else) => correctable = false
+            .None => {}
+        }
+    }
+    let begin = if send.dot is .Some(dot) { dot.start() } else { send.receiver.location().end() }
+    let offense = rn.offense.Offense.warning(COP_NAME, "Do not chain ordinary method call after safe navigation operator.", begin, send.end)
+    if !correctable { return .Some(move offense) }
+    .Some(offense.corrected_with(correction(file, id, send, begin)))
+}
+
+/// Not `require_safe_navigation?`: `a&.b && a&.b.c`.
+priv fn follows_check(file: rn.cops.FileContext, id: u32, receiver: prism.Node) -> bool needs { std.sys.Env } {
+    let .Some(parent) = file.nodes().parent_node(id) else { return false }
+    let .Some(and) = parent.as_and_node() else { return false }
+    if and.right().index() != id { return false }
+    let .Some(left) = and.left().as_call_node() else { return false }
+    left.receiver() is .Some(checked) && same(file, checked, receiver)
+}
+
+priv fn same(file: rn.cops.FileContext, left: prism.Node, right: prism.Node) -> bool needs { std.sys.Env } {
+    rn.cops.util.parser_eq.ParserEq.for_file(file).equal(left, right)
+}
+
+@derive(Copy)
+enum Branch {
+    Then
+    Else
+}
+
+/// The branch a node is, alone, of a conditional on `receiver`:
+/// `ternary_safe_navigation?` and `ternary_else_branch?`, though neither asks
+/// for a ternary.
+priv fn branch_on(file: rn.cops.FileContext, id: u32, receiver: prism.Node) -> Option<Branch> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let statements = nodes.parent_node(id)?.as_statements_node()?
+    if statements.body().len() != 1 { return .None }
+    let owner = nodes.parent_node(statements.as_node().index())?
+    let branch: Branch = .Then
+    if owner.kind() == .ElseNode {
+        branch = .Else
+        owner = nodes.parent_node(owner.index())?
+    }
+    let condition = if owner.as_if_node() is .Some(conditional) { conditional.predicate() } else { owner.as_unless_node()?.predicate() }
+    if same(file, condition, receiver) { .Some(branch) } else { .None }
+}
+
+/// `autocorrect`.
+priv fn correction(file: rn.cops.FileContext, id: u32, send: Send, begin: u64) -> rn.corrector.Corrector {
+    let brackets = send.name == b"[]" || send.name == b"[]="
+    let text = b"&".to_vec()
+    if file.source.raw[begin] != '.' { text.push('.') }
+    if brackets {
+        text.push_bytes(send.name)
+        text.push('(')
+        let arguments = rn.cops.util.parser_eq.parser_args(send.arguments, send.block)
+        for i in 0..arguments.len() {
+            if i > 0 { text.push_str(", ") }
+            file.source.buffer_bytes(arguments[i].location().start(), arguments[i].location().end(), mut text)
+        }
+        text.push(')')
+    } else {
+        file.source.buffer_bytes(begin, send.end, mut text)
+    }
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = corrector.replace(begin, send.end, text)
+    if send.dot.is_none() && !brackets && !(send.plain && command_call_allowed(file, id, send.end)) {
+        let _ = corrector.wrap(send.receiver.location().start(), send.end, "(", ")")
+    }
+    move corrector
+}
+
+/// `command_call_allowed?`: whether the call can lose the parentheses it
+/// would need for an argument, as in `foo&.bar&.+ 1`.
+priv fn command_call_allowed(file: rn.cops.FileContext, id: u32, end: u64) -> bool {
+    let nodes = file.nodes()
+    let .Some(parent) = nodes.parent_node(id) else { return true }
+    match parent.kind() {
+        .ArgumentsNode => sole_argument(file, parent, end) || is_statement(nodes, id)
+        .AndNode => parent.as_and_node() is .Some(and) && and.operator_loc().as_slice() == b"and"
+        .OrNode => parent.as_or_node() is .Some(or) && or.operator_loc().as_slice() == b"or"
+        _ => is_condition(parent, id) || is_statement(nodes, id)
+    }
+}
+
+/// `sole_argument?` of a parent that is `argument_taking?`.
+priv fn sole_argument(file: rn.cops.FileContext, arguments: prism.Node, end: u64) -> bool {
+    let .Some(list) = arguments.as_arguments_node() else { return false }
+    let .Some(owner) = file.nodes().parent_node(arguments.index()) else { return false }
+    let taken = match owner.kind() {
+        .ReturnNode | .BreakNode | .NextNode => true
+        .YieldNode => owner.as_yield_node() is .Some(call) && !(call.rparen_loc().is_some() && multiline(owner.location().as_slice()))
+        .SuperNode => owner.as_super_node() is .Some(call) && !passes_block(call.block()) && !(call.rparen_loc() is .Some(closing) && multiline(file.source.raw[owner.location().start()..closing.end()]))
+        .CallNode => owner.as_call_node() is .Some(call) && takes_argument(file, call)
+        _ => false
+    }
+    if !taken || list.arguments().len() != 1 { return false }
+    // `/\G\s*,/`
+    let raw = file.source.raw
+    let next = rn.cops.util.skip_space(raw, end)
+    next == raw.len() || raw[next] != ','
+}
+
+priv fn takes_argument(file: rn.cops.FileContext, call: prism.CallNode) -> bool {
+    if call.equal_loc().is_some() || passes_block(call.block()) || rn.cops.util.nil_methods.operator_method(call.name().as_slice()) { return false }
+    let .Some(closing) = call.closing_loc() else { return true }
+    let (begin, end) = rn.shapes.send_range(call)
+    closing.as_slice() != b")" || !multiline(file.source.raw[begin..end])
+}
+
+priv fn passes_block(block: Option<prism.Node>) -> bool { block is .Some(given) && given.kind() == .BlockArgumentNode }
+
+priv fn multiline(source: [u8]) -> bool { std.bytes.find_byte(source, 0, source.len(), '\n') < source.len() }
+
+/// `condition?`, except for `and` and `or`.
+priv fn is_condition(parent: prism.Node, id: u32) -> bool {
+    let condition: Option<prism.Node> = match parent.kind() {
+        .IfNode => if parent.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_some() { .Some(branch.predicate()) } else { .None }
+        .UnlessNode => if parent.as_unless_node() is .Some(branch) { .Some(branch.predicate()) } else { .None }
+        .WhileNode => if parent.as_while_node() is .Some(statement) { .Some(statement.predicate()) } else { .None }
+        .UntilNode => if parent.as_until_node() is .Some(statement) { .Some(statement.predicate()) } else { .None }
+        .CaseNode => if parent.as_case_node() is .Some(statement) { statement.predicate() } else { .None }
+        .CaseMatchNode => if parent.as_case_match_node() is .Some(statement) { statement.predicate() } else { .None }
+        _ => .None
+    }
+    condition is .Some(predicate) && predicate.index() == id
+}
+
+/// `statement?`.
+priv fn is_statement(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return true }
+    match parent.kind() {
+        .StatementsNode => {
+            // Several statements are a `begin`, whatever holds them.
+            if parent.as_statements_node() is .Some(statements) && statements.body().len() > 1 { return true }
+            holds_statement(nodes, parent.index())
+        }
+        .ParenthesesNode | .PinnedExpressionNode => true
+        .RescueModifierNode => id == parent.index() + 1
+        _ => is_assigned(nodes, parent, id) && is_statement(nodes, assignment_of(nodes, parent))
+    }
+}
+
+/// Whether the one statement of `statements` is not a value.
+priv fn holds_statement(nodes: rn.cops.nodes.NodeIndex, statements: u32) -> bool {
+    let .Some(owner) = nodes.parent_node(statements) else { return true }
+    match owner.kind() {
+        .ForNode | .PreExecutionNode | .PostExecutionNode => false
+        .IfNode => owner.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_some()
+        .ElseNode => nodes.parent_node(owner.index()) is .Some(branch) && !rn.cops.util.conditional.is_ternary(branch)
+        // `begin ... end while` is a `while_post`, which upstream forgets.
+        .WhileNode => owner.as_while_node() is .Some(statement) && !statement.is_begin_modifier()
+        .UntilNode => owner.as_until_node() is .Some(statement) && !statement.is_begin_modifier()
+        .DefNode => owner.as_def_node() is .Some(def) && def.equal_loc().is_none()
+        _ => true
+    }
+}
+
+/// Whether `id` is the value `parent` assigns, its last child: of a write, or
+/// among the arguments of a setter.
+priv fn is_assigned(nodes: rn.cops.nodes.NodeIndex, parent: prism.Node, id: u32) -> bool {
+    if nodes.end(id) != nodes.end(parent.index()) { return false }
+    match parent.kind() {
+        .ArgumentsNode => nodes.parent_node(parent.index()) is .Some(owner) && owner.as_call_node() is .Some(call) && call.equal_loc().is_some()
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode | .MultiWriteNode => true
+        .LocalVariableOrWriteNode | .InstanceVariableOrWriteNode | .ClassVariableOrWriteNode | .GlobalVariableOrWriteNode | .ConstantOrWriteNode | .ConstantPathOrWriteNode | .CallOrWriteNode | .IndexOrWriteNode => true
+        .LocalVariableAndWriteNode | .InstanceVariableAndWriteNode | .ClassVariableAndWriteNode | .GlobalVariableAndWriteNode | .ConstantAndWriteNode | .ConstantPathAndWriteNode | .CallAndWriteNode | .IndexAndWriteNode => true
+        .LocalVariableOperatorWriteNode | .InstanceVariableOperatorWriteNode | .ClassVariableOperatorWriteNode | .GlobalVariableOperatorWriteNode | .ConstantOperatorWriteNode | .ConstantPathOperatorWriteNode | .CallOperatorWriteNode | .IndexOperatorWriteNode => true
+        _ => false
+    }
+}
+
+/// The assignment that `is_assigned` found `parent` to be, or be part of.
+priv fn assignment_of(nodes: rn.cops.nodes.NodeIndex, parent: prism.Node) -> u32 {
+    if parent.kind() == .ArgumentsNode { nodes.parent(parent.index()) ?? parent.index() } else { parent.index() }
+}

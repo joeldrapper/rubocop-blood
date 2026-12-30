@@ -1,0 +1,247 @@
+namespace rn.cops.layout_heredoc_argument_closing_parenthesis
+
+pub const COP_NAME: str = "Layout/HeredocArgumentClosingParenthesis"
+
+priv const MSG: str = "Put the closing parenthesis for a method call with a HEREDOC parameter on the same line as the HEREDOC opening."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutHeredocArgumentClosingParenthesis), notes: "0 diffs incl. -a/-A corrections: spec corpus (108 files, 52 offenses), 13 edge files (CRLF, BOM, tabs, multibyte, index forms, heredoc receivers, chains, &., numbered/it blocks, trailing commas, nested calls; 95 offenses, also under Prism/3.4) and the 5 default repos (0 offenses)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutHeredocArgumentClosingParenthesis(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        let .Some(close) = closing_parenthesis(call) else { continue }
+        let .Some(argument) = heredoc_argument(call) else { continue }
+        let .Some(outermost) = outermost_call(file, call, argument) else { continue }
+        let .Some(outer_close) = closing_parenthesis(outermost) else { continue }
+        if !is_movable(file, call, close, outermost, outer_close) { continue }
+        // Two calls can have the same outermost one.
+        if offenses.any({ offense => offense.begin == outer_close.start() }) { continue }
+        let .Ok(corrector) = correction(file.source, outermost, outer_close) else { continue }
+        offenses.push(rn.offense.Offense.new(COP_NAME, MSG.clone(), outer_close.start(), outer_close.end()).corrected_with(move corrector))
+    }
+    move offenses
+}
+
+/// `loc.end`, which Parser does not give `a[1]`.
+priv fn closing_parenthesis(call: prism.CallNode) -> Option<prism.Location> {
+    let close = call.closing_loc()?
+    if is_index_form(call) { .None } else { .Some(close) }
+}
+
+/// `a[1]` or `a[1] = 2`: a plain `send` of `[]` or `[]=` in Parser, without
+/// delimiters.
+priv fn is_index_form(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    (name == b"[]" || name == b"[]=") && call.call_operator_loc().is_none() && call.opening_loc() is .Some(opening) && opening.as_slice() == b"["
+}
+
+/// `extract_heredoc_argument`: the first argument that is a heredoc or has one.
+priv fn heredoc_argument(call: prism.CallNode) -> Option<prism.Node> {
+    // A `&block` never has one.
+    let arguments = call.arguments()?.arguments()
+    for argument in arguments.iter() {
+        if has_heredoc(argument) { return .Some(argument) }
+    }
+    .None
+}
+
+/// `extract_heredoc`
+priv fn has_heredoc(node: prism.Node) -> bool {
+    if rn.cops.util.heredoc.heredoc(node).is_some() || is_call_on_heredoc(node) { return true }
+    let elements: Vec<prism.Node> = []
+    if node.as_keyword_hash_node() is .Some(hash) { elements = hash.elements().iter() }
+    if node.as_hash_node() is .Some(hash) { elements = hash.elements().iter() }
+    elements.any({ element => element.as_assoc_node() is .Some(pair) && has_heredoc(pair.value()) })
+}
+
+/// `single_line_send_with_heredoc_receiver?`: `<<~SQL.squish`, whose heredoc
+/// ends after the call. A `csend` or a Parser `block` is not a `send`.
+priv fn is_call_on_heredoc(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    call.receiver() is .Some(receiver) && rn.cops.util.heredoc.heredoc(receiver) is .Some(heredoc) && heredoc.end() > rn.shapes.send_range(call).1
+}
+
+/// `outermost_send_on_same_line`: the closest call round `argument`, from
+/// `call` up, that has it among its arguments and closes on a later line. A
+/// heredoc or the body of a block stops the climb.
+priv fn outermost_call(file: rn.cops.FileContext, call: prism.CallNode, argument: prism.Node) -> Option<prism.CallNode> {
+    let last_line = rn.cops.util.line0(file.source, argument.location().end())
+    let child = argument.location().start()
+    let node = call.as_node()
+    loop {
+        if node.as_call_node() is .Some(outer) && closing_parenthesis(outer) is .Some(close) {
+            if has_argument_at(outer, child) && rn.cops.util.line0(file.source, close.start()) != last_line { return .Some(outer) }
+        }
+        if node.kind() is .BlockNode | .LambdaNode || rn.cops.util.heredoc.heredoc(node).is_some() { return .None }
+        child = node.location().start()
+        node = file.nodes().parent_node(node.index())?
+    }
+}
+
+/// Whether the child of `call` that starts at `begin` is an argument, and not
+/// the receiver.
+priv fn has_argument_at(call: prism.CallNode, begin: u64) -> bool {
+    if call.arguments() is .Some(arguments) && holds(arguments.location(), begin) { return true }
+    rn.cops.util.arguments.block_pass(call) is .Some(block) && holds(block.location(), begin)
+}
+
+priv fn holds(range: prism.Location, at: u64) -> bool { range.start() <= at && at < range.end() }
+
+/// Whether none of the reasons to leave the parenthesis alone holds.
+priv fn is_movable(file: rn.cops.FileContext, call: prism.CallNode, close: prism.Location, outermost: prism.CallNode, outer_close: prism.Location) -> bool {
+    let raw = file.source.raw
+    can_start_line(raw[outer_close.end()..rn.cops.util.line_end_of(raw, outer_close.end())])
+        && !closes_with_last_argument(raw, outermost, outer_close.start())
+        && !has_code_after_heredocs(raw, call, close)
+        && !has_code_after_heredocs(raw, outermost, outer_close)
+        && !is_inside_end(file.nodes(), call)
+}
+
+/// Whether `code` matches `CODE_THAT_CAN_START_A_LINE`
+/// (`/\A\s*(?:\z|[,;)\]}#]|&?\.(?!\.))/`).
+priv fn can_start_line(code: [u8]) -> bool {
+    let at = rn.cops.util.skip_space(code, 0)
+    if at == code.len() || code[at] is ',' | ';' | ')' | ']' | '}' | '#' { return true }
+    if code[at] == '&' { at += 1 }
+    code[at..].starts_with(b".") && !code[at..].starts_with(b"..")
+}
+
+/// `subsequent_closing_parentheses_in_same_line?`: whether the last argument
+/// has a closing delimiter of its own right before the parenthesis at `close`.
+priv fn closes_with_last_argument(raw: [u8], call: prism.CallNode, close: u64) -> bool {
+    let .Some(last) = rn.cops.util.arguments.last(call) else { return false }
+    closing_delimiter(last) is .Some(delimiter) && delimiter.start() + 1 == close && raw[delimiter.start()] != '\n'
+}
+
+
+/// Parser's `loc.end`, for the nodes where it can be a single character.
+priv fn closing_delimiter(node: prism.Node) -> Option<prism.Location> {
+    if rn.cops.util.blocks.delimiters_of(node) is .Some(delimiters) { return .Some(delimiters.1) }
+    if rn.cops.util.heredoc.heredoc(node).is_some() { return .None }
+    match node.kind() {
+        .CallNode => closing_parenthesis(node.as_call_node()?)
+        .SuperNode => node.as_super_node()?.rparen_loc()
+        .YieldNode => node.as_yield_node()?.rparen_loc()
+        .DefinedNode => node.as_defined_node()?.rparen_loc()
+        .StringNode => node.as_string_node()?.closing_loc()
+        .InterpolatedStringNode => node.as_interpolated_string_node()?.closing_loc()
+        .XStringNode => .Some(node.as_x_string_node()?.closing_loc())
+        .InterpolatedXStringNode => .Some(node.as_interpolated_x_string_node()?.closing_loc())
+        .SymbolNode => node.as_symbol_node()?.closing_loc()
+        .InterpolatedSymbolNode => node.as_interpolated_symbol_node()?.closing_loc()
+        .RegularExpressionNode => .Some(node.as_regular_expression_node()?.closing_loc())
+        .InterpolatedRegularExpressionNode => .Some(node.as_interpolated_regular_expression_node()?.closing_loc())
+        .ArrayNode => node.as_array_node()?.closing_loc()
+        .HashNode => .Some(node.as_hash_node()?.closing_loc())
+        .ParenthesesNode => .Some(node.as_parentheses_node()?.closing_loc())
+        _ => .None
+    }
+}
+
+/// `exist_argument_between_heredoc_end_and_closing_parentheses?`: whether there
+/// is more than space between the last heredoc in the arguments and `close`.
+priv fn has_code_after_heredocs(raw: [u8], call: prism.CallNode, close: prism.Location) -> bool {
+    let last_end: u64 = 0
+    if call.arguments() is .Some(arguments) && rn.cops.util.heredoc.last_terminator(arguments.as_node()) is .Some((_, end)) { last_end = end }
+    if rn.cops.util.arguments.block_pass(call) is .Some(block) && rn.cops.util.heredoc.last_terminator(block) is .Some((_, end)) { last_end = std.num.max(last_end, end) }
+    last_end > 0 && last_end < close.start() && !rn.cops.util.is_blank(raw[last_end..close.start()])
+}
+
+/// `end_keyword_before_closing_parenthesis?`: whether a Parser ancestor of the
+/// call ends with `end`. The `block` of a call is an ancestor of the `send`
+/// itself and of all that is in it.
+priv fn is_inside_end(nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode) -> bool {
+    if has_end(end_keyword(call.as_node())) { return true }
+    for id in nodes.ancestors(call.as_node().index()) {
+        if has_end(end_keyword(nodes.node(id))) { return true }
+    }
+    false
+}
+
+priv fn has_end(keyword: Option<prism.Location>) -> bool { keyword is .Some(location) && location.as_slice() == b"end" }
+
+priv fn end_keyword(node: prism.Node) -> Option<prism.Location> {
+    match node.kind() {
+        .CallNode | .SuperNode | .ForwardingSuperNode | .LambdaNode => .Some(rn.cops.util.blocks.delimiters_of(node)?.1)
+        .BlockNode => .Some(node.as_block_node()?.closing_loc())
+        .DefNode => node.as_def_node()?.end_keyword_loc()
+        .ClassNode => .Some(node.as_class_node()?.end_keyword_loc())
+        .ModuleNode => .Some(node.as_module_node()?.end_keyword_loc())
+        .SingletonClassNode => .Some(node.as_singleton_class_node()?.end_keyword_loc())
+        .IfNode => node.as_if_node()?.end_keyword_loc()
+        .UnlessNode => node.as_unless_node()?.end_keyword_loc()
+        .WhileNode => node.as_while_node()?.end_keyword_loc()
+        .UntilNode => node.as_until_node()?.end_keyword_loc()
+        .CaseNode => .Some(node.as_case_node()?.end_keyword_loc())
+        .CaseMatchNode => .Some(node.as_case_match_node()?.end_keyword_loc())
+        .ForNode => .Some(node.as_for_node()?.end_keyword_loc())
+        .BeginNode => {
+            let block = node.as_begin_node()?
+            // The body of a method or block with a `rescue` is no `kwbegin`.
+            if block.begin_keyword_loc().is_some() { block.end_keyword_loc() } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// `autocorrect`
+priv fn correction(source: rn.source.SourceFile, call: prism.CallNode, close: prism.Location) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let raw = source.raw
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let .Some(last) = rn.cops.util.arguments.last(call) else { return .Ok(move corrector) }
+    let (last_begin, last_end) = (last.location().start(), last.location().end())
+    let end = close.end()
+
+    // `fix_closing_parenthesis`
+    corrector.remove(removal_begin(source, close.start()), if raw[end..].starts_with(b",") { end + 1 } else { end })?
+    corrector.insert_after(last_begin, last_end, b")")?
+    // `remove_internal_trailing_comma`
+    let after = raw[last_end..close.start()]
+    if std.bytes.find_byte_opt(after, ',') is .Some(comma) && std.bytes.find_byte_opt(after, '\n') is .Some(newline) && comma < newline {
+        corrector.remove(last_end, last_end + comma + 1)?
+    }
+    // `fix_external_trailing_comma`, which looks past 20 spaces at most.
+    let spaces = std.num.min(count_spaces(raw[end..]), 20)
+    if raw[end + spaces..].starts_with(b",") {
+        corrector.remove(end, end + spaces + 1)?
+        corrector.insert_after(last_begin, last_end, b",")?
+    }
+    .Ok(move corrector)
+}
+
+/// `incorrect_parenthesis_removal_begin`: the parenthesis at `close`, or the
+/// line break before it when it is alone on its line. Parser has a CRLF as one
+/// `\n`, so it goes whole.
+priv fn removal_begin(source: rn.source.SourceFile, close: u64) -> u64 {
+    let raw = source.raw
+    let line = rn.cops.util.line_start_of(source, close)
+    if line == 0 || !is_only_parenthesis(raw[line..rn.cops.util.line_end_of(raw, close)]) { return close }
+    if raw[..line].ends_with(b"\r\n") { line - 2 } else { line - 1 }
+}
+
+/// `safe_to_remove_line_containing_closing_paren?`:
+/// `/^ *\) {0,20},{0,1} *$/`
+priv fn is_only_parenthesis(line: [u8]) -> bool {
+    let rest = line[count_spaces(line)..]
+    if !rest.starts_with(b")") { return false }
+    let spaces = count_spaces(rest[1..])
+    let tail = rest[1 + spaces..]
+    if spaces <= 20 && tail.starts_with(b",") { tail = tail[1..] }
+    count_spaces(tail) == tail.len()
+}
+
+priv fn count_spaces(text: [u8]) -> u64 {
+    let count: u64 = 0
+    while count < text.len() && text[count] == ' ' { count += 1 }
+    count
+}

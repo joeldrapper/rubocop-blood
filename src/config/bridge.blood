@@ -1,0 +1,206 @@
+/// The config document `ruby/dump_config.rb` printed
+/// (docs/bridge-protocol.md), byte for byte as Ruby's `JSON.generate`
+/// writes it.
+namespace rn.config.bridge
+
+/// The run's cop selection, for the config document's `registry`: what
+/// `Runner#mobilized_cop_classes(config)` gives `ProcessedSource#registry`.
+@derive(Copy)
+pub struct BridgeRegistry {
+    /// The mobilized cops (registry order).
+    pub names: view Vec<str>
+    pub options: view rn.config.config.RegistryOptions
+}
+
+/// The config document for the bridge worker's `config` request, as
+/// `ruby ruby/dump_config.rb DIR` printed it for the working directory
+/// (a trailing newline included), plus the run's `registry` if given.
+pub fn bridge_document(config: rn.config.config.Config, registry: Option<BridgeRegistry>) -> Vec<u8> needs { rx.Cache, std.sys.Fs } {
+    let out = std.text.with_capacity(200000)
+    out.push("{\"rubocop_native_config\":0,\"rubocop_version\":\"1.92.3\",\"dir\":")
+    write_path(mut out, config.env().cwd)
+    out.push(",\"loaded_path\":")
+    match config.loaded_path() {
+        .Some(path) => write_path(mut out, path)
+        .None => out.push("null")
+    }
+    write_pinned(mut out, config)
+    out.push(",\"requires\":")
+    write_strings(mut out, config.requires_())
+    out.push(",\"plugins\":")
+    write_strings(mut out, config.plugins())
+    out.push(",\"enabled_cops\":")
+    write_strings(mut out, config.enabled_cops(rn.config.config.RegistryOptions.default()))
+    if registry is .Some(r) { write_registry(mut out, r) }
+    out.push(",\"config\":")
+    write_config(mut out, config)
+    out.push("}\n")
+    std.bytes.of_str(out)
+}
+
+/// What the worker need not work out again.
+priv fn write_pinned(mut out: str, config: rn.config.config.Config) needs { std.sys.Fs } {
+    out.push(",\"pinned\":{\"base_dir_for_path_parameters\":")
+    write_path(mut out, config.base_dir_for_path_parameters())
+    out.push(",\"target_ruby_version\":${rn.config.value.ruby_float_to_s(config.target_ruby_version())}")
+    out.push(",\"parser_engine\":")
+    write_str(mut out, config.parser_engine())
+    out.push(",\"target_rails_version\":${rn.config.value.ruby_float_to_s(config.target_rails_version())}")
+    out.push(",\"gem_versions_in_target\":")
+    if config.gem_versions_in_target() is .Some(gems) {
+        out.push("{")
+        for i in 0..gems.len() {
+            if i > 0 { out.push(",") }
+            write_str(mut out, gems[i].0)
+            out.push(":")
+            write_str(mut out, gems[i].1)
+        }
+        out.push("}")
+    } else {
+        out.push("null")
+    }
+    out.push(",\"path_sourced_gems_in_target\":")
+    write_optional_strings(mut out, config.path_sourced_gems_in_target())
+    out.push("}")
+}
+
+priv fn write_registry(mut out: str, registry: BridgeRegistry) {
+    let options = registry.options
+    out.push(",\"registry\":{\"names\":")
+    write_strings(mut out, registry.names[..])
+    out.push(",\"only\":")
+    write_optional_strings(mut out, options.only)
+    let preview = if options.preview is .Some(preview) { "${preview}" } else { "null" }
+    out.push(",\"safe\":${options.safe},\"disable_pending_cops\":${options.disable_pending_cops},\"enable_pending_cops\":${options.enable_pending_cops},\"preview\":${preview}}")
+}
+
+/// The resolved hash with the target Ruby version and parser engine found.
+priv fn write_config(mut out: str, config: rn.config.config.Config) needs { std.sys.Fs } {
+    let hash = config.to_h()
+    let all_cops = rn.config.value.copied_hash(config.section("AllCops"))
+    all_cops.insert(.Str("TargetRubyVersion"), .Float(config.target_ruby_version()))
+    all_cops.insert(.Str("ParserEngine"), .Str(config.parser_engine().to_owned()))
+    hash.insert(.Str("AllCops"), .Hash(move all_cops))
+    write_hash(mut out, hash)
+}
+
+// ---- JSON ----
+
+/// `encode` from dump_config.rb, then `JSON.generate`.
+priv fn write_value(mut out: str, value: rn.config.value.Value) needs { std.sys.Fs } {
+    match value {
+        .Nil => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        // JSON numbers have no size limit; Ruby's parser reads a Bignum.
+        .BigInt(digits) => out.push(digits)
+        .Int(i) => out.push_i64(i)
+        .Float(f) => {
+            let text = rn.config.value.ruby_float_to_s(f)
+            if std.f64.is_nan(f) || std.f64.is_infinite(f) { write_tagged(mut out, "!float", text) } else { out.push(text) }
+        }
+        .Str(s) => write_path(mut out, s)
+        .Sym(s) => write_tagged(mut out, "!sym", s)
+        .Regexp(r) => {
+            out.push("{\"!regexp\":")
+            write_str(mut out, r.source)
+            out.push(",\"options\":${r.options}}")
+        }
+        .Array(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                write_value(mut out, items[i])
+            }
+            out.push("]")
+        }
+        .Hash(h) => write_hash(mut out, h)
+    }
+}
+
+/// A hash, as pairs unless every key is a string.
+priv fn write_hash(mut out: str, hash: Map<rn.config.value.Value, rn.config.value.Value>) needs { std.sys.Fs } {
+    let plain = true
+    for key in hash.keys_view() { plain = plain && key is .Str(_) }
+    out.push(if plain { "{" } else { "{\"!hash\":[" })
+    for i in 0..hash.len() {
+        if i > 0 { out.push(",") }
+        if plain && hash.keys_view()[i] is .Str(key) {
+            write_str(mut out, key)
+            out.push(":")
+            write_value(mut out, hash.values_view()[i])
+        } else {
+            out.push("[")
+            write_value(mut out, hash.keys_view()[i])
+            out.push(",")
+            write_value(mut out, hash.values_view()[i])
+            out.push("]")
+        }
+    }
+    out.push(if plain { "}" } else { "]}" })
+}
+
+priv fn write_tagged(mut out: str, tag: str, text: str) {
+    out.push("{\"${tag}\":")
+    write_str(mut out, text)
+    out.push("}")
+}
+
+/// A string that may be a path: one that spells a path that is not valid
+/// UTF-8 ([rn.rstring.raw_path_bytes]: a directory or config path,
+/// or a pattern made absolute under one) goes as `{"!bytes": [...]}`, which
+/// the worker decodes to those bytes. Other text, including text that
+/// holds U+F780..U+F7FF itself, goes as is.
+priv fn write_path(mut out: str, path: str) needs { std.sys.Fs } {
+    let .Some(bytes) = rn.rstring.raw_path_bytes(path) else {
+        write_str(mut out, path)
+        return
+    }
+    out.push("{\"!bytes\":[")
+    for i in 0..bytes.len() {
+        if i > 0 { out.push(",") }
+        out.push_u64(bytes[i].to_u64())
+    }
+    out.push("]}")
+}
+
+priv fn write_optional_strings(mut out: str, items: Option<Vec<str>>) {
+    match items {
+        .Some(list) => write_strings(mut out, list)
+        .None => out.push("null")
+    }
+}
+
+priv fn write_strings(mut out: str, items: [str]) {
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        write_str(mut out, items[i])
+    }
+    out.push("]")
+}
+
+priv fn write_str(mut out: str, s: str) {
+    out.push("\"")
+    let copied: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 0x20 && c != '"' && c != '\\' { continue }
+        out.push(s[copied..i])
+        copied = i + 1
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            8 => out.push("\\b")
+            12 => out.push("\\f")
+            _ => {
+                out.push("\\u")
+                out.push_hex_u64(c.to_u64(), 4)
+            }
+        }
+    }
+    out.push(s[copied..])
+    out.push("\"")
+}

@@ -1,0 +1,111 @@
+namespace rn.cops.lint_redundant_cop_enable_directive
+
+pub const COP_NAME: str = "Lint/RedundantCopEnableDirective"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRedundantCopEnableDirective), notes: "0 diffs: spec corpus, 5 repos (own/default config), -a/-A on rails/mastodon/discourse and the rubocop spec corpus, plus hand cases (departments, `all`, comma/space layouts, CRLF, `--` reasons, orphan pops, blank files) with byte-identical -A output. No options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRedundantCopEnableDirective(Box.new(Configured { registry: rn.directives.registry.CopIndex.new(config.registry_names()) })))
+}
+
+pub struct Configured {
+    registry: rn.directives.registry.CopIndex
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let .Some(comments) = file.comment_config else { return [] }
+    if comments.directives().is_empty() || !has_statements(file.parse) { return [] }
+    let offenses: Vec<rn.offense.Offense> = []
+    for extra in comments.extra_enabled_comments() {
+        if !cop.check_enable(file.source.raw, extra.comment, extra.names, mut offenses) {
+            // `comment.source_range.begin_pos + nil`, which ends the cop.
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "TypeError", message: "nil can't be coerced into Integer" })
+            return move offenses
+        }
+    }
+    let pushed: u64 = 0
+    for directive in comments.directives() {
+        if directive.push() {
+            pushed += 1
+        } else if directive.pop() && pushed > 0 {
+            pushed -= 1
+        } else if directive.pop() && orphan_pop(file.source.raw, directive) is .Some(offense) {
+            offenses.push(move offense)
+        }
+    }
+    move offenses
+}
+
+/// `!processed_source.blank?`.
+priv fn has_statements(parse: prism.Tree) -> bool {
+    match parse.node().as_program_node() {
+        .Some(program) => !program.statements().body().is_empty()
+        .None => true
+    }
+}
+
+/// `register_offense` for each name a comment enables needlessly. False when
+/// the comment does not spell one of them.
+priv fn Configured.check_enable(cop: Configured, src: [u8], comment: rn.directives.comments.Comment, names: [str], mut offenses: Vec<rn.offense.Offense>) -> bool {
+    let text = comment.text(src)
+    let directive = rn.directives.directive.DirectiveComment.new(.Some(comment), text.to_vec(), 0)
+    for name in names {
+        let by_department = directive.in_directive_department(cop.registry, name) && !directive.overridden_by_department(cop.registry, name)
+        let spelt: [u8] = name
+        let shown = spelt[0..if by_department { std.bytes.find_byte(spelt, 0, spelt.len(), '/') } else { spelt.len() }]
+        let .Some(at) = cop_name_indention(text, shown) else { return false }
+        let begin = comment.begin + at
+        let end = begin + shown.len()
+        // `add_offense` drops a second offense at a range.
+        if offenses.any({ offense => offense.begin == begin && offense.end == end }) { continue }
+        let edit = match directive.range_with_reason() {
+            .Some(range) if directive.match_names(cop.registry, names) => remove_directive(src, range, comment.end)
+            _ => remove_name(text, comment.begin, at, at + shown.len())
+        }
+        let message = "Unnecessary enabling of ${if shown == b"all" { "all cops" } else { std.text.from_utf8_lossy(shown) }}."
+        offenses.push(rn.offense.Offense.warning(COP_NAME, move message, begin, end).corrected_by([edit]))
+    }
+    true
+}
+
+/// `cop_name_indention`: `text.index(/#{Regexp.escape(name)}(?!\w)/)`.
+priv fn cop_name_indention(text: [u8], name: [u8]) -> Option<u64> {
+    let at = std.bytes.find(text, 0, text.len(), name)
+    while at < text.len() {
+        let end = at + name.len()
+        if end == text.len() || !rn.cops.util.is_word(text[end]) { return .Some(at) }
+        at = std.bytes.find(text, at + 1, text.len(), name)
+    }
+    .None
+}
+
+/// `remove_directive`: the directive and the space after it, or `#` in its
+/// place when free text follows.
+priv fn remove_directive(src: [u8], range: (u64, u64), comment_end: u64) -> rn.offense.Edit {
+    let (begin, end) = range
+    let next = rn.cops.util.skip_space(src[..comment_end], end)
+    if next < comment_end && src[next] != '#' { return rn.offense.Edit.replace(begin, end, b"#") }
+    rn.offense.Edit.remove(begin, rn.cops.util.range_help.space_right(src, end, true))
+}
+
+/// `range_with_comma`: the name at `from..to` of a comment that starts at
+/// `start`, with one of the commas beside it.
+priv fn remove_name(text: [u8], start: u64, from: u64, to: u64) -> rn.offense.Edit {
+    let begin = rn.cops.mixins.surrounding_space.space_start(text, from, false)
+    let end = rn.cops.mixins.surrounding_space.space_end(text, to, false)
+    if text[begin - 1] == ',' { return rn.offense.Edit.remove(start + begin - 1, start + end) }
+    if end == text.len() || text[end] != ',' { return rn.offense.Edit.remove(start, start + text.len()) }
+    // `range_with_comma_after` keeps the space before the name unless another
+    // follows the comma.
+    let spaced = end + 1 < text.len() && text[end + 1] == ' '
+    rn.offense.Edit.remove(start + if spaced { begin } else { begin + 1 }, start + end + 1)
+}
+
+/// A `rubocop:pop` that no `rubocop:push` is open for.
+priv fn orphan_pop(src: [u8], directive: rn.directives.directive.DirectiveComment) -> Option<rn.offense.Offense> {
+    let (begin, end) = directive.range()?
+    let edit = remove_directive(src, directive.range_with_reason()?, directive.comment?.end)
+    .Some(rn.offense.Offense.warning(COP_NAME, "Unnecessary `rubocop:pop` without a matching `rubocop:push`.", begin, end).corrected_by([edit]))
+}

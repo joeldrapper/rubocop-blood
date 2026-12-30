@@ -1,0 +1,178 @@
+// CLI-level differential check:
+//
+// `DIRECTIVES_CLI_RAW=raw.json DIRECTIVES_CLI_FINAL=final.json blood test -k 'directives cli differential' --show-output`
+//
+// `raw.json` is `rubocop _1.92.3_ --force-default-config --cache false
+// --format json --ignore-disable-comments FILES`, `final.json` the same run
+// without `--ignore-disable-comments`. The final offenses must be the raw
+// ones minus those disabled here, plus this pass's (with the same
+// correction edits). Without the two variables the test does nothing.
+// `difftest/scenarios.sh` sets the others, which mirror the options and
+// config that upstream was given.
+
+namespace rn.directives
+
+priv struct CliRun {
+    registry: rn.directives.registry.CopIndex
+    config: rn.directives.registry.StaticConfig
+    options: rn.directives.redundant.RedundantOptions
+    /// `Exclude` of `Lint/RedundantCopDisableDirective` matches the files
+    /// whose path ends so.
+    excluded_file: Option<str>
+}
+
+priv fn CliRun.from_env() -> CliRun needs { std.sys.Env } {
+    let config = rn.directives.registry.StaticConfig.rubocop_1_92_3()
+    let options = rn.directives.redundant.RedundantOptions.default()
+    if difftest_env("DIRECTIVES_CLI_DISABLED_BY_DEFAULT").is_some() {
+        for cop in config.order.clone() { config.set_enabled(cop, "false") }
+    }
+    for set in list_var("DIRECTIVES_CLI_SET") ?? [] {
+        let parts = set.split("=")
+        if parts.len() > 1 { config.set_enabled(parts[0], parts[1]) }
+    }
+    if list_var("DIRECTIVES_CLI_EXCEPT") is .Some(except) {
+        config.except = except.clone()
+        options.except = .Some(except.clone())
+    }
+    if list_var("DIRECTIVES_CLI_ONLY") is .Some(only) {
+        config.only = only.clone()
+        options.only = true
+    }
+    // With `--ignore-disable-comments` (pass the raw run as both files),
+    // nothing is disabled, the pass's own offenses included.
+    options.ignore_disable_comments = difftest_env("DIRECTIVES_CLI_IGNORE").is_some()
+    for cop in list_var("DIRECTIVES_CLI_EXCLUDED") ?? [] { let _ = config.excluded.insert(cop.clone()) }
+    CliRun { registry: rn.directives.registry.CopIndex.rubocop_1_92_3(), config, options, excluded_file: difftest_env("DIRECTIVES_CLI_EXCLUDED_FILE") }
+}
+
+priv fn list_var(name: str) -> Option<Vec<str>> needs { std.sys.Env } {
+    let value = difftest_env(name)?
+    .Some([it.clone() for it in value.split(",") if !it.is_empty()])
+}
+
+/// The offenses upstream gives for a file, and what it corrects.
+priv struct TheirOffense {
+    offense: rn.offense.Offense
+    /// The text of each correction edit.
+    edits: Vec<str>
+}
+
+priv fn their_offenses(src: [u8], line_starts: [u64], file: std.json.Value) -> Vec<TheirOffense> {
+    let out: Vec<TheirOffense> = []
+    let list = field(file, "offenses")
+    for i in 0..list.len() {
+        let entry = item(list, i)
+        let location = field(entry, "location")
+        let line = field(location, "start_line").as_i64() ?? 1
+        let offense = rn.offense.Offense.default()
+        offense.cop_name = string(field(entry, "cop_name"))
+        offense.severity = .Convention
+        offense.message = string(field(entry, "message"))
+        offense.begin = advance_chars(src, line_starts[(line - 1).to_u64()], (field(location, "start_column").as_i64() ?? 1) - 1)
+        offense.end = advance_chars(src, offense.begin, field(location, "length").as_i64() ?? 0)
+        let corrections = field(field(entry, "correction"), "edits")
+        let edits: Vec<str> = []
+        for k in 0..corrections.len() {
+            let edit = item(corrections, k)
+            edits.push(edit_text(field(edit, "begin_pos").as_i64() ?? 0, field(edit, "end_pos").as_i64() ?? 0, string(field(edit, "replacement"))))
+        }
+        out.push(TheirOffense { offense, edits })
+    }
+    out
+}
+
+/// One offense as text, so that lists of them sort and compare.
+priv fn offense_text(offense: rn.offense.Offense, edits: Vec<str>) -> str {
+    "${offense.cop_name} ${offense.begin}..${offense.end} ${quoted(offense.message)} [${std.text.join(edits, "")}]"
+}
+
+priv fn edit_text(begin: i64, end: i64, replacement: str) -> str { "(${begin},${end},${quoted(replacement)})" }
+
+/// The offenses of a file as this port reports them, given the raw ones.
+priv fn CliRun.final_offenses(mut run: CliRun, src: [u8], path: str, raw: [rn.offense.Offense], valid: bool) -> Vec<str> needs { prism.C } {
+    let cop = rn.directives.directive.LINT_REDUNDANT_DIRECTIVE_COP
+    let excluded_here = run.excluded_file is .Some(name) && path.ends_with(name) && run.config.excluded.insert(cop.clone())
+    let parse = prism.parse(src, prism.Version.Latest)
+    let comments = rn.directives.comments.comments(parse)
+    let file = match move rn.directives.comment_config.CommentConfig.new(src, parse, comments, path, run.registry, run.config) {
+        .Ok(file) => file
+        .Err(e) => rn.testing.broken("comment config: ${e.message}")
+    }
+    let out: Vec<str> = []
+    for offense in raw {
+        if run.options.ignore_disable_comments || !file.offense_disabled(offense.cop_name, offense.begin, offense.end) {
+            out.push(offense_text(offense, Vec.new()))
+        }
+    }
+    if rn.directives.redundant.redundant_check_runs(file, run.config, run.options, valid) {
+        let result = rn.directives.redundant.redundant_disables(src, file, run.registry, run.config, run.options, raw)
+        assert result.error.is_none()
+        for found in result.offenses {
+            if found.disabled { continue }
+            let edits: Vec<str> = []
+            for edit in found.offense.edits {
+                edits.push(edit_text(difftest_chars(src, 0, edit.begin), difftest_chars(src, 0, edit.end), edit.replacement_str()))
+            }
+            out.push(offense_text(found.offense, edits))
+        }
+    }
+    if excluded_here { let _ = run.config.excluded.remove(cop) }
+    out.sort()
+    out
+}
+
+/// Up to four of `texts` that are not in `others`.
+priv fn missing(texts: Vec<str>, others: Vec<str>) -> str {
+    let only = [text.clone() for text in texts if !others.contains(text)]
+    only.truncate(std.num.min(only.len(), 4))
+    std.text.join(only, "; ")
+}
+
+priv fn cli_check(raw_path: str, final_path: str) needs { prism.C, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw_files = field(std.json.Value.parse(std.sys.Fs.read_text(raw_path)?)?, "files")
+    let final_files = field(std.json.Value.parse(std.sys.Fs.read_text(final_path)?)?, "files")
+    let run = CliRun.from_env()
+    // Relative paths are relative to where upstream ran: the JSON's directory.
+    let base = raw_path[..std.bytes.rfind_byte(raw_path, '/').map_or(0, { move slash => slash + 1 })].clone()
+    let files = std.num.min(raw_files.len(), final_files.len())
+    let bad_files: u64 = 0
+    let compared: u64 = 0
+    let redundant_seen: u64 = 0
+    for n in 0..files {
+        let path = string(field(item(raw_files, n), "path"))
+        assert path == string(field(item(final_files, n), "path"))
+        let src = std.sys.Fs.read(if path.starts_with("/") { path.clone() } else { "${base}${path}" })?
+        let line_starts = difftest_line_starts(src)
+        let raw: Vec<rn.offense.Offense> = []
+        for entry in their_offenses(src, line_starts, item(raw_files, n)) {
+            if entry.offense.cop_name != rn.directives.directive.LINT_REDUNDANT_DIRECTIVE_COP { raw.push(entry.offense.clone()) }
+        }
+        let valid = !raw.any({ it => it.cop_name == rn.directives.directive.LINT_SYNTAX_COP })
+        let mine = run.final_offenses(src, path, raw, valid)
+        let theirs: Vec<str> = []
+        for entry in their_offenses(src, line_starts, item(final_files, n)) {
+            // The other cops' corrections are not this port's business here.
+            let ours = entry.offense.cop_name == rn.directives.directive.LINT_REDUNDANT_DIRECTIVE_COP
+            if ours { redundant_seen += 1 }
+            theirs.push(offense_text(entry.offense, if ours { entry.edits.clone() } else { Vec.new() }))
+        }
+        theirs.sort()
+        compared += theirs.len()
+        if mine != theirs {
+            bad_files += 1
+            std.sys.Stdio.eprintln("MISMATCH ${path}\n  only mine:   ${missing(mine, theirs)}\n  only theirs: ${missing(theirs, mine)}")
+        }
+    }
+    std.sys.Stdio.eprintln("${files} files, ${compared} final offenses (${redundant_seen} redundant-directive), ${bad_files} files differ")
+}
+
+@tag("integration")
+test "directives cli differential" {
+    provide { std.sys.Host, prism.C } {
+        match (difftest_env("DIRECTIVES_CLI_RAW"), difftest_env("DIRECTIVES_CLI_FINAL")) {
+            (.Some(raw_path), .Some(final_path)) => cli_check(raw_path, final_path)?
+            _ => std.sys.Stdio.eprintln("set DIRECTIVES_CLI_RAW and DIRECTIVES_CLI_FINAL")
+        }
+    }
+}

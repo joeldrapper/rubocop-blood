@@ -1,0 +1,101 @@
+namespace rn.cops.layout_space_inside_reference_brackets
+
+pub const COP_NAME: str = "Layout/SpaceInsideReferenceBrackets"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideReferenceBrackets), status: rn.cops.Status.Verified, notes: "Built on the shared `SurroundingSpace` mixin (`src/cops/mixins`); all four style combinations and native autocorrect (-a/-A) diffed clean." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = rn.cops.mixins.configurable_formatting.enforced_style(options)?
+    if style != "space" && style != "no_space" { return .Err("unsupported EnforcedStyle $style") }
+    .Ok(.LayoutSpaceInsideReferenceBrackets(Box.new(Configured {
+        style: if style == "space" { .Space } else { .NoSpace },
+        empty_style: rn.cops.mixins.surrounding_space.Spacing.from_config(options, "EnforcedStyleForEmptyBrackets"),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: rn.cops.mixins.surrounding_space.Spacing
+    empty_style: Option<rn.cops.mixins.surrounding_space.Spacing>
+}
+
+/// `on_send`, which also sees the `recv[args]` of an operator assignment and of
+/// a multiple assignment.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses = rn.cops.mixins.surrounding_space.SpaceOffenses.new()
+    let nodes = file.nodes()
+    let lines = file.source.line_index()
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .IndexTargetNode]) {
+        let .Some(reference) = Reference.of(nodes.node(id)) else { continue }
+        let tokens = file.tokens()
+        // `x.[](1)` has no brackets of its own.
+        let .Some(left) = token_at(tokens, reference.open, .tLBRACK2) else { continue }
+        let .Some(right) = token_at(tokens, reference.close, .tRBRACK) else { continue }
+        let pair = rn.cops.mixins.surrounding_space.Pair { file, cop: COP_NAME, message: "space inside reference brackets.", left: tokens.sorted_at(left), right: tokens.sorted_at(right) }
+        // The corrections never overlap, so none of them fails.
+        if right == left + 1 {
+            let _ = pair.check_empty(cop.empty_style, "space inside empty reference brackets.", mut offenses)
+        } else if lines.line_of(reference.begin) == lines.line_of(reference.end) {
+            let _ = pair.check(cop.style, false, false, mut offenses)
+        }
+    }
+    offenses.found
+}
+
+/// The index of the token of `kind` that begins at `begin`. The empty options of
+/// a regexp literal can come before it.
+priv fn token_at(tokens: rn.tokens.Tokens, begin: u64, kind: rn.tokens.Kind) -> Option<u64> {
+    let index = tokens.first_index_of(begin)?
+    while index < tokens.len() && tokens.sorted_at(index).begin == begin {
+        if tokens.sorted_at(index).kind == kind { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+/// A `[]` or `[]=` send: its range, and where its brackets are.
+@derive(Copy)
+priv struct Reference {
+    begin: u64
+    end: u64
+    open: u64
+    close: u64
+}
+
+priv fn Reference.of(node: prism.Node) -> Option<Reference> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            let name = call.name().as_slice()
+            if (name != b"[]" && name != b"[]=") || call.is_safe_navigation() { return .None }
+            let (begin, end) = rn.shapes.send_range(call)
+            .Some(Reference { begin, end, open: call.opening_loc()?.start(), close: call.closing_loc()?.start() })
+        }
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Reference.new(write.receiver(), write.opening_loc(), write.closing_loc()))
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Reference.new(write.receiver(), write.opening_loc(), write.closing_loc()))
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            if write.is_safe_navigation() { return .None }
+            .Some(Reference.new(write.receiver(), write.opening_loc(), write.closing_loc()))
+        }
+        _ => {
+            let target = node.as_index_target_node()?
+            .Some(Reference.new(.Some(target.receiver()), target.opening_loc(), target.closing_loc()))
+        }
+    }
+}
+
+priv fn Reference.new(receiver: Option<prism.Node>, open: prism.Location, close: prism.Location) -> Reference {
+    let begin = if receiver is .Some(node) { node.location().start() } else { open.start() }
+    Reference { begin, end: close.end(), open: open.start(), close: close.start() }
+}

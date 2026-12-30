@@ -1,0 +1,106 @@
+namespace rn.cops.lint_incompatible_io_select_with_fiber_scheduler
+
+pub const COP_NAME: str = "Lint/IncompatibleIoSelectWithFiberScheduler"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintIncompatibleIoSelectWithFiberScheduler), notes: "0 diffs: spec corpus, src+default repos (no options), edge cases (empty-children excepts, setter/assignment parents, CRLF), difftest -a/-A on rails/mastodon/discourse and -A on the spec corpus." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintIncompatibleIoSelectWithFiberScheduler(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls_to([b"select"]) {
+        if call.is_safe_navigation() { continue }
+        let .Some(preferred) = replacement(file.source, call) else { continue }
+        let (begin, end) = rn.shapes.send_range(call)
+        let message = "Use `${preferred}` instead of `${file.source.text(begin, end)}`."
+        let offense = rn.offense.Offense.warning(COP_NAME, move message, begin, end)
+        if is_assigned(nodes, id) {
+            offenses.push(move offense)
+        } else {
+            offenses.push((move offense).corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(preferred))]))
+        }
+    }
+    move offenses
+}
+
+/// `io.wait_readable(timeout)` or `io.wait_writable(timeout)` for an `IO.select` of
+/// one IO.
+priv fn replacement(source: rn.source.SourceFile, call: prism.CallNode) -> Option<str> {
+    if !rn.shapes.is_global_const(call.receiver()?, [b"IO"]) { return .None }
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.is_empty() || (arguments.len() > 2 && !is_childless(arguments[2])) { return .None }
+    let read = arguments[0]
+    let write: Option<prism.Node> = if arguments.len() > 1 { .Some(arguments[1]) } else { .None }
+    let timeout = if arguments.len() > 3 { "(${text(source, arguments[3])})" } else { "" }
+    if single_io(read) is .Some(io) && is_absent(write) { return .Some("${text(source, io)}.wait_readable${timeout}") }
+    if !is_absent(.Some(read)) { return .None }
+    .Some("${text(source, single_io(write?)?)}.wait_writable${timeout}")
+}
+
+priv fn text(source: rn.source.SourceFile, node: prism.Node) -> str { source.text(node.location().start(), node.location().end()) }
+
+/// The IO of an array that holds just one.
+priv fn single_io(node: prism.Node) -> Option<prism.Node> {
+    let elements = node.as_array_node()?.elements()
+    if elements.len() != 1 { return .None }
+    let io = elements.at(0)
+    if io.as_splat_node() is .Some(splat) && splat.expression().is_some() { .None } else { .Some(io) }
+}
+
+priv fn is_absent(node: Option<prism.Node>) -> bool {
+    let .Some(node) = node else { return true }
+    node.kind() == .NilNode || (node.as_array_node() is .Some(array) && array.elements().is_empty())
+}
+
+/// `node.children.empty?` of the Parser node.
+priv fn is_childless(node: prism.Node) -> bool {
+    if node.as_array_node() is .Some(array) { return array.elements().is_empty() }
+    if node.as_hash_node() is .Some(hash) { return hash.elements().is_empty() }
+    if node.as_parentheses_node() is .Some(group) { return group.body().is_none() }
+    if node.as_begin_node() is .Some(body) {
+        return body.statements().is_none() && body.rescue_clause().is_none() && body.else_clause().is_none() && body.ensure_clause().is_none()
+    }
+    if node.as_splat_node() is .Some(splat) { return splat.expression().is_none() }
+    if node.as_forwarding_super_node() is .Some(call) { return call.block().is_none() }
+    if node.as_super_node() is .Some(call) { return call.arguments().is_none() && call.block().is_none() }
+    if node.as_yield_node() is .Some(call) { return call.arguments().is_none() }
+    if node.as_symbol_node() is .Some(symbol) { return symbol.unescaped().is_empty() }
+    if node.as_x_string_node() is .Some(command) { return command.unescaped().is_empty() }
+    if node.as_string_node() is .Some(string) { return string.unescaped().is_empty() && is_empty_dstr(string) }
+    match node.kind() {
+        .NilNode | .TrueNode | .FalseNode | .SelfNode | .ForwardingArgumentsNode => true
+        _ => false
+    }
+}
+
+/// `""` and `''` are a `str` unless they span a line break; every other empty
+/// string literal is an empty `dstr`.
+priv fn is_empty_dstr(string: prism.StringNode) -> bool {
+    let .Some(opening) = string.opening_loc() else { return false }
+    let quote = opening.as_slice()
+    if quote != b"\"" && quote != b"'" { return true }
+    std.bytes.find_byte_opt(string.content_loc().as_slice(), '\n').is_some()
+}
+
+/// `node.parent&.assignment?`, whose parent is the `block` if the call has a literal
+/// one. A setter (`a.b = v`, `a[i] = v`) counts for its receiver and arguments.
+priv fn is_assigned(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    if nodes.node(id).as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some() { return false }
+    let .Some(parent) = nodes.parent(id) else { return false }
+    match nodes.kind(parent) {
+        .CallNode => is_setter(nodes.node(parent))
+        .ArgumentsNode => nodes.parent_node(parent) is .Some(call) && is_setter(call)
+        // The value is an assignment's last child.
+        kind => rn.cops.util.assignment.is_assignment(kind) && nodes.end(id) == nodes.end(parent)
+    }
+}
+
+priv fn is_setter(node: prism.Node) -> bool { node.as_call_node() is .Some(call) && call.equal_loc().is_some() }

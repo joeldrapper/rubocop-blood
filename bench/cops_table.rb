@@ -42,20 +42,19 @@ else
   old['cops'].each { |c| costs[c['name']] = c['cost_ns'] }
 end
 
-# Each cop's file defines `pub const COP: super::Cop = ...;`: a stub uses
-# `super::Cop::BRIDGE`; a port names `status: super::Status::X` and may give
-# `notes: "..."` (one plain string literal).
+# Each cop's file defines `pub const COP: rn.cops.Cop = ...` on one line: a stub
+# uses `rn.cops.Cop.BRIDGE`; a port names `status: rn.cops.Status.X` and gives
+# `notes: "..."` (one plain string literal, maybe empty).
 cop_files = RuboCop::Cop::Registry.global.map do |klass|
   path = Object.const_source_location(klass.name).first
-  [klass.cop_name, File.join(root, 'src/cops', "#{File.basename(File.dirname(path))}_#{File.basename(path, '.rb')}.rs")]
+  [klass.cop_name, File.join(root, 'src/cops', "#{File.basename(File.dirname(path))}_#{File.basename(path, '.rb')}.blood")]
 end.to_h
 entry = lambda do |name|
   src = File.read(cop_files.fetch(name), encoding: 'UTF-8')
-  cop = src[/^pub const COP: super::Cop = (.*?);$/m, 1] or abort "#{cop_files[name]}: no `pub const COP`"
-  status = cop[/\bStatus::(\w+)/, 1] || 'Bridge'
+  cop = src[/^pub const COP: rn\.cops\.Cop = (.*)$/, 1] or abort "#{cop_files[name]}: no `pub const COP`"
+  status = cop[/\bStatus\.(\w+)/, 1] || 'Bridge'
   notes = cop[/\bnotes:\s*"((?:[^"\\]|\\.)*)"/m, 1]
-  # A Rust string continuation (`\` + newline + indent) adds nothing to the string.
-  notes = notes&.gsub(/\\\n\s*/, '')&.gsub(/\\(.)/m, '\1')
+  notes = notes&.gsub('$$', '$')&.gsub(/\\(.)/, '\1')
   notes = nil if notes&.empty?
   { 'status' => status.downcase, 'notes' => notes }
 end

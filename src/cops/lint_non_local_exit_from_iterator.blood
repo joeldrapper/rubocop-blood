@@ -1,0 +1,76 @@
+namespace rn.cops.lint_non_local_exit_from_iterator
+
+pub const COP_NAME: str = "Lint/NonLocalExitFromIterator"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNonLocalExitFromIterator), notes: "0 diffs: spec corpus, 5 repos own + default config (cop has no options), edge cases (numblock/itblock by target Ruby 3.3/3.4, lambda/define_method, shadow args, **nil, blocks in receivers)" }
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintNonLocalExitFromIterator(Box.new(Configured { numbered_parameters: config.target_ruby_version() >= 2.7, it_block: config.it_block() })))
+}
+
+/// Whether the target Ruby has parameters called `_1` and `it`.
+@derive(Copy)
+pub struct Configured {
+    numbered_parameters: bool
+    it_block: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ReturnNode) {
+        let .Some(node) = nodes.node(id).as_return_node() else { continue }
+        if node.arguments().is_some() || !cop.leaves_iterator(nodes, id) { continue }
+        let keyword = node.keyword_loc()
+        let message = "Non-local exit from iterator, without return value. `next`, `break`, `Array#find`, `Array#any?`, etc. is preferred."
+        offenses.push(rn.offense.Offense.warning(COP_NAME, message, keyword.start(), keyword.end()))
+    }
+    move offenses
+}
+
+/// Whether the nearest block that takes arguments and belongs to a call with a
+/// receiver comes before any method or lambda `return` would leave.
+priv fn Configured.leaves_iterator(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let outer = nodes.parent(id)
+    while outer is .Some(ancestor) {
+        outer = nodes.parent(ancestor)
+        match nodes.kind(ancestor) {
+            .DefNode | .LambdaNode => return false
+            .CallNode => {
+                let .Some(call) = nodes.node(ancestor).as_call_node() else { continue }
+                let .Some(block) = rn.shapes.literal_block(call) else { continue }
+                if creates_scope(call) { return false }
+                if call.receiver().is_some() && cop.takes_arguments(block) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `scoped_node?` and `define_method?`: `return` leaves only the block.
+priv fn creates_scope(call: prism.CallNode) -> bool {
+    let method = call.name().as_slice()
+    if method == b"lambda" { return true }
+    if (method != b"define_method" && method != b"define_singleton_method") || call.is_safe_navigation() { return false }
+    let .Some(arguments) = call.arguments() else { return false }
+    arguments.arguments().len() == 1
+}
+
+priv fn Configured.takes_arguments(cop: Configured, block: prism.BlockNode) -> bool {
+    let .Some(parameters) = block.parameters() else { return false }
+    match rn.shapes.block_kind(block) {
+        .Numblock => return cop.numbered_parameters
+        .Itblock => return cop.it_block
+        .Block => {}
+    }
+    let .Some(outer) = parameters.as_block_parameters_node() else { return true }
+    if !outer.locals().is_empty() { return true }
+    let .Some(params) = outer.parameters() else { return false }
+    // `**nil` is no argument to Parser.
+    if params.keyword_rest() is .Some(rest) && rest.kind() == .NoKeywordsParameterNode {
+        let others = params.requireds().len() + params.optionals().len() + params.posts().len() + params.keywords().len()
+        return others > 0 || params.rest().is_some() || params.block().is_some()
+    }
+    true
+}

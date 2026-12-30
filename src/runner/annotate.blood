@@ -1,0 +1,209 @@
+/// What `Cop::Base` does to an offense after the cop reports it, for the
+/// offenses the runner's own cops produce (native cops,
+/// `Lint/RedundantCopDisableDirective`) and, for messages, the bridge's too:
+/// `find_severity` (the `Severity` override), `use_corrector`/`new_offense`
+/// (`AutoCorrect`), and `MessageAnnotator#annotate`.
+namespace rn.runner.annotate
+
+/// The run options `MessageAnnotator` reads.
+pub struct AnnotateOptions {
+    debug: bool = false
+    /// `-D`/`--[no-]display-cop-names`.
+    display_cop_names: Option<bool> = .None
+    /// The last `-f` value as given (`options[:format]`).
+    format: Option<str> = .None
+    extra_details: bool = false
+    display_style_guide: bool = false
+}
+
+pub fn AnnotateOptions.from_options(options: rn.cli.options.Options) -> AnnotateOptions {
+    AnnotateOptions {
+        debug: options.debug,
+        display_cop_names: options.display_cop_names,
+        format: options.format.clone(),
+        extra_details: options.extra_details,
+        display_style_guide: options.display_style_guide,
+    }
+}
+
+/// `MessageAnnotator` for one cop under one configuration: what goes around
+/// each of its messages.
+pub struct Annotator {
+    /// The cop's name, when messages start with it.
+    name: Option<view str>
+    /// A space and the cop's `Details`, or nothing.
+    details: str
+    /// The style guide and reference URLs in parentheses after a space, or
+    /// nothing.
+    links: str
+}
+
+pub fn Annotator.new(config: rn.config.config.Config, cop: view str, cop_config: rn.config.config.CopConfig, options: AnnotateOptions) -> Annotator from { cop } {
+    let details = ""
+    if options.extra_details || config.is_on_for_all_cops("ExtraDetails") { details = text(cop_config.get("Details")) }
+    let links = ""
+    if options.display_style_guide || config.is_on_for_all_cops("DisplayStyleGuide") { links = std.text.join(urls(config, cop, cop_config), ", ") }
+    Annotator {
+        name: if displays_cop_names(config, options) { .Some(cop) } else { .None },
+        details: if details.is_empty() { "" } else { " ${details}" },
+        links: if links.is_empty() { "" } else { " (${links})" },
+    }
+}
+
+/// `MessageAnnotator#annotate`.
+pub fn Annotator.annotate(annotator: Annotator, message: str) -> str {
+    let details = annotator.details
+    let links = annotator.links
+    match annotator.name {
+        .Some(name) => "${name}: ${message}${details}${links}"
+        .None => "${message}${details}${links}"
+    }
+}
+
+/// `MessageAnnotator#annotate` of an offense's message, which may be
+/// a Ruby string that is not plain text (see `src/rstring.blood`).
+pub fn Annotator.annotate_offense(annotator: Annotator, mut offense: rn.offense.Offense) {
+    if offense.message_state.is_none() {
+        offense.message = annotator.annotate(offense.message)
+        return
+    }
+    // When it is an error, upstream's `add_offense` raises
+    // `Encoding::CompatibilityError` (a binary message with non-ASCII
+    // bytes, and non-ASCII `Details` or URLs); not reproduced, the
+    // message stays unannotated.
+    if annotator.annotate_rstr(offense.message_rstr()) is .Ok(message) { offense.set_message_rstr(move message) }
+}
+
+/// `MessageAnnotator#annotate` on a Ruby string: interpolation for the name
+/// and the links, `+=` for the details.
+priv fn Annotator.annotate_rstr(annotator: Annotator, move message: rn.rstring.RStr) -> Result<rn.rstring.RStr, rn.rstring.RubyError> {
+    let out = message
+    if annotator.name is .Some(name) { out = rn.rstring.RStr.interp([rn.rstring.RStr.utf8(name), rn.rstring.RStr.utf8(": "), out])? }
+    if !annotator.details.is_empty() { out = out.plus(rn.rstring.RStr.utf8(annotator.details))? }
+    if !annotator.links.is_empty() { out = rn.rstring.RStr.interp([out, rn.rstring.RStr.utf8(annotator.links)])? }
+    .Ok(move out)
+}
+
+priv fn displays_cop_names(config: rn.config.config.Config, options: AnnotateOptions) -> bool {
+    if options.debug { return true }
+    options.display_cop_names ?? (options.format != .Some("json") && config.is_on_for_all_cops("DisplayCopNames"))
+}
+
+/// A setting as text, empty when it is `nil` or missing.
+priv fn text(setting: Option<view rn.config.value.Value>) -> str { if setting is .Some(value) { value.to_s() } else { "" } }
+
+/// `MessageAnnotator#urls`.
+priv fn urls(config: rn.config.config.Config, cop: str, cop_config: rn.config.config.CopConfig) -> Vec<str> {
+    let found: Vec<str> = []
+    // Without a base URL, `style_guide_url` is the setting itself.
+    let guide = text(cop_config.get("StyleGuide"))
+    if !guide.is_empty() {
+        let base = style_guide_base_url(config, cop)
+        found.push(if base.is_empty() { move guide } else { uri_join(base, guide) })
+    }
+    // `reference_urls`.
+    for key in ["References", "Reference"] {
+        if cop_config.get(key) is .Some(.Array(urls)) {
+            for url in urls { found.push(url.to_s()) }
+        } else {
+            found.push(text(cop_config.get(key)))
+        }
+    }
+    found.retain({ url => !url.is_empty() })
+    found
+}
+
+/// The department's `StyleGuideBaseURL`, else that of `AllCops`.
+priv fn style_guide_base_url(config: rn.config.config.Config, cop: str) -> str {
+    if config.section(rn.runner.selection.department(cop)) is .Some(section) && rn.config.value.hget(section, "StyleGuideBaseURL") is .Some(base) && base.truthy() {
+        return base.to_s()
+    }
+    if config.all_cops("StyleGuideBaseURL") is .Some(base) && base.truthy() { base.to_s() } else { "" }
+}
+
+/// What a cop's configuration changes in each of its offenses.
+pub struct Overrides {
+    /// `Cop::Base#custom_severity`.
+    severity: Option<rn.offense.Severity>
+    /// Upstream's warning about an invalid `Severity`, which it prints once
+    /// for each offense.
+    pub warning: Option<str>
+    /// `Cop::Base#safe_autocorrect?`.
+    safe: bool
+    /// An offense with a correction is correctable (without `-a`).
+    correctable: bool
+    /// It keeps its edits.
+    keeps_edits: bool
+}
+
+pub fn Overrides.of(cop_config: rn.config.config.CopConfig, editor_mode: bool) -> Overrides {
+    let severity: Option<rn.offense.Severity> = .None
+    let warning: Option<str> = .None
+    if cop_config.get("Severity") is .Some(value) && value.truthy() {
+        let name = value.to_s()
+        severity = rn.offense.Severity.parse(name)
+        if severity.is_none() { warning = .Some("Warning: Invalid severity '${name}'. Valid severities are info, refactor, convention, warning, error, fatal.") }
+    }
+    let word = rn.runner.correct.autocorrect_word(cop_config)
+    Overrides {
+        severity,
+        warning,
+        safe: rn.runner.correct.safe_autocorrect(cop_config),
+        correctable: word == "always" || word == "contextual" && !editor_mode,
+        keeps_edits: word != "disabled",
+    }
+}
+
+pub fn Overrides.apply(overrides: Overrides, mut offense: rn.offense.Offense) {
+    offense.severity = overrides.severity ?? offense.severity
+    offense.correction_safe = overrides.safe
+    if !offense.correctable { return }
+    offense.correctable = overrides.correctable
+    if !overrides.keeps_edits { offense.edits = [] }
+}
+
+/// Ruby's `URI.join(base, url).to_s` for the URLs style guides use
+/// (RFC 3986 reference resolution).
+pub fn uri_join(base: str, reference: str) -> str {
+    if scheme_len(reference) > 0 { return reference.clone() }
+    let scheme = scheme_len(base)
+    let root = scheme
+    if base.matches_at(scheme, "//") { root = base.find_byte_from(scheme + 2, { byte => byte == '/' || byte == '?' || byte == '#' }) ?? base.len() }
+    let end = base.find_byte_in(root, base.len(), '#')
+    let query = base.find_byte_in(root, end, '?')
+    if reference.starts_with("//") { return "${base[..scheme]}${reference}" }
+    if reference.is_empty() || reference.starts_with("#") { return "${base[..end]}${reference}" }
+    if reference.starts_with("?") { return "${base[..query]}${reference}" }
+    let tail = reference.find_byte_from(0, { byte => byte == '?' || byte == '#' }) ?? reference.len()
+    "${base[..root]}${without_dot_segments(merge_paths(base[root..query], reference[..tail], root > scheme))}${reference[tail..]}"
+}
+
+/// The length of the scheme a URL starts with and its colon, 0 without one.
+priv fn scheme_len(url: str) -> u64 {
+    let colon = url.find_byte_in(0, url.len(), ':')
+    if colon == url.len() || colon == 0 || !std.text.is_ascii_alpha(url.byte(0)) { return 0 }
+    let rest = url.skip_bytes(0, { byte => std.text.is_ascii_alnum(byte) || byte == '+' || byte == '-' || byte == '.' })
+    if rest == colon { colon + 1 } else { 0 }
+}
+
+priv fn merge_paths(base: str, path: view str, has_authority: bool) -> str {
+    if path.starts_with("/") { return path.to_owned() }
+    if base.is_empty() && has_authority { return "/${path}" }
+    let directory = if (try base.rfind("/")) is .Ok(slash) { slash + 1 } else { 0 }
+    "${base[..directory]}${path}"
+}
+
+priv fn without_dot_segments(path: str) -> str {
+    let kept: Vec<str> = []
+    let segments = path.split("/")
+    for i in 0..segments.len() {
+        let segment = segments[i]
+        if segment == ".." && kept.len() > 1 { let _ = kept.try_pop() }
+        if segment != "." && segment != ".." {
+            kept.push(segment.clone())
+        } else if i + 1 == segments.len() {
+            kept.push("")
+        }
+    }
+    std.text.join(kept, "/")
+}

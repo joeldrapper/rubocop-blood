@@ -1,0 +1,238 @@
+namespace rn.cops.style_redundant_string_escape
+
+pub const COP_NAME: str = "Style/RedundantStringEscape"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantStringEscape), status: rn.cops.Status.Verified, notes: "0 diffs (offenses, -a/-A) on spec corpus and full repo corpus (src and default variants); hand-written edge cases (adjacent/multi-line/percent/heredoc/dsym/regexp/xstr/%w/%W/%I literals, nested interpolation, Unicode, CRLF, ISO-8859-1, binary-encoded non-ASCII escapes in default and JSON formatters) match upstream at Ruby 2.7 and 3.4 targets." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRedundantStringEscape(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if !file.source.raw.contains('\\') { return [] }
+    let scanner = Scanner { buffer: rn.cops.style_redundant_regexp_escape.regexp_source.Buffer.new(file.source), binary: file.source.encoding().is_binary(), offenses: [] }
+    // Every scan is of a `StringNode`, whose owner decides the context.
+    let nodes = file.nodes()
+    let last: Option<(u32, Option<Context>)> = .None
+    for id in nodes.ids_of(.StringNode) {
+        let .Some(string) = nodes.node(id).as_string_node() else { continue }
+        let content = string.content_loc()
+        if !std.slice.any(content.as_slice(), { b => b == '\\' }) { continue }
+        match owner(nodes, id, string, mut last) {
+            .Itself => scanner.standalone(string, file.source.raw)
+            .Literal(context) => scanner.scan(content.start(), content.end(), context)
+            .Unchecked => {}
+        }
+    }
+    scanner.offenses
+}
+
+/// What the literal owning a `str` allows.
+@derive(Copy)
+struct Context {
+    /// `[loc.begin.source[-1], loc.end.source[0]]` of the delimiting node;
+    /// `None` for heredocs (`delimiter?` is false there).
+    delimiters: Option<(u8, u8)>
+    /// `\ ` is allowed: a `%W` element, or a heredoc that is a Parser `str`.
+    space_ok: bool
+}
+
+/// Who says what a `str` node may escape.
+@derive(Copy)
+enum Owner {
+    /// It is a literal of its own.
+    Itself
+    Literal(Context)
+    /// A literal in which nothing is reported.
+    Unchecked
+}
+
+priv fn literal(context: Option<Context>) -> Owner {
+    match context {
+        .Some(context) => .Literal(context)
+        .None => .Unchecked
+    }
+}
+
+/// The owner of the `str` numbered `id`. `last` keeps the context of the last
+/// `dstr`, which its parts share.
+priv fn owner(nodes: rn.cops.nodes.NodeIndex, id: u32, string: prism.StringNode, mut last: Option<(u32, Option<Context>)>) -> Owner {
+    let .Some(parent) = nodes.parent(id) else { return .Itself }
+    let node = nodes.node(parent)
+    let part = string.opening_loc().is_none()
+    match node.kind() {
+        .InterpolatedSymbolNode | .InterpolatedRegularExpressionNode | .InterpolatedMatchLastLineNode | .InterpolatedXStringNode => .Unchecked
+        .InterpolatedStringNode => {
+            if !part { return .Itself }
+            if last is .Some((seen, context)) && seen == parent { return literal(context) }
+            let context: Option<Context> = .None
+            if node.as_interpolated_string_node() is .Some(dstr) { context = dstr_context(dstr, nodes.parent_node(parent)) }
+            last = .Some((parent, context))
+            literal(context)
+        }
+        .ArrayNode => {
+            if !part { return .Itself }
+            let .Some(array) = node.as_array_node() else { return .Itself }
+            match array_context(array) {
+                .Some(context) => literal(context)
+                .None => .Itself
+            }
+        }
+        _ => .Itself
+    }
+}
+
+/// The context an `InterpolatedStringNode` gives its opening-less `str` parts.
+priv fn dstr_context(node: prism.InterpolatedStringNode, parent: Option<prism.Node>) -> Option<Context> {
+    let .Some(opening) = node.opening_loc() else {
+        // A `%w`/`%W` element without `loc.begin` inherits the array's context.
+        return array_context(parent?.as_array_node()?)?
+    }
+    let open = opening.as_slice()
+    if open.starts_with(b"<<") {
+        if open.ends_with(b"'") { return .None }
+        return .Some(Context { delimiters: .None, space_ok: heredoc_is_str(node.parts()) })
+    }
+    let delimiters = delimiters_of(open, node.closing_loc())?
+    .Some(Context { delimiters: .Some(delimiters), space_ok: false })
+}
+
+/// The context a `%w`/`%W` array gives its opening-less elements (`Some(None)`
+/// for `%w`, where nothing is reported), or `None` for any other array.
+priv fn array_context(node: prism.ArrayNode) -> Option<Option<Context>> {
+    let open = node.opening_loc()?.as_slice()
+    if open.starts_with(b"%w") { return .Some(.None) }
+    if !open.starts_with(b"%W") { return .None }
+    let context: Option<Context> = .None
+    if delimiters_of(open, node.closing_loc()) is .Some(delimiters) { context = .Some(Context { delimiters: .Some(delimiters), space_ok: true }) }
+    .Some(context)
+}
+
+/// The delimiters of a literal, or `None` when one is `'` (the literal is then
+/// `single_quoted?` and nothing in it is reported).
+priv fn delimiters_of(open: [u8], closing: Option<prism.Location>) -> Option<(u8, u8)> {
+    let close = closing?.as_slice()
+    if open.len() == 0 || close.len() == 0 { return .None }
+    let first = open[open.len() - 1]
+    let last = close[0]
+    if first == '\'' || last == '\'' { return .None }
+    .Some((first, last))
+}
+
+/// Whether an interpolated heredoc (by Prism) is a Parser `str`.
+priv fn heredoc_is_str(parts: prism.NodeList) -> bool {
+    if parts.is_empty() || !parts.all({ part => part.kind() == .StringNode }) { return false }
+    let .Some(first) = parts.at(0).as_string_node() else { return false }
+    let .Some(last) = parts.at(parts.len() - 1).as_string_node() else { return false }
+    let begin = first.content_loc()
+    single_line(begin.t.source(), begin.start(), last.content_loc().end())
+}
+
+/// Whether a heredoc's body (no interpolation) is one Parser `str`: one line,
+/// with `\`-newline continuations joining lines.
+priv fn single_line(src: [u8], begin: u64, end: u64) -> bool {
+    rn.cops.style_string_literals.line_chunks(src, begin, end, true).len() == 1
+}
+
+struct Scanner {
+    /// Parser's buffer source.
+    buffer: rn.cops.style_redundant_regexp_escape.regexp_source.Buffer
+    binary: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A `str` node that is a literal of its own.
+priv fn Scanner.standalone(mut scanner: Scanner, node: prism.StringNode, raw: [u8]) {
+    let .Some(opening) = node.opening_loc() else { return }
+    let open = opening.as_slice()
+    if open.starts_with(b"?") || open.starts_with(b"%q") { return }
+    if open.starts_with(b"<<") {
+        if open.ends_with(b"'") { return }
+        let content = node.content_loc()
+        let space_ok = single_line(raw, content.start(), content.end())
+        scanner.scan(content.start(), content.end(), Context { delimiters: .None, space_ok })
+        return
+    }
+    let .Some(delimiters) = delimiters_of(open, node.closing_loc()) else { return }
+    let range = node.location()
+    scanner.scan(range.start(), range.end(), Context { delimiters: .Some(delimiters), space_ok: false })
+}
+
+/// The character at buffer offset `i` and its length in bytes.
+priv fn Scanner.char_at(scanner: Scanner, i: u64) -> (u32, u64) {
+    let text = scanner.buffer.text()
+    let b = text[i]
+    if b < 0x80 { return (b.to_u32(), 1) }
+    if scanner.binary { return ('\u{FFFD}', 1) }
+    match try std.bytes.decode_utf8_at(text, i) {
+        .Ok(decoded) => {
+            let c: u32 = decoded.c
+            (c, decoded.len)
+        }
+        .Err(_) => ('\u{FFFD}', 1)
+    }
+}
+
+/// `each_match_range(range, /(\\.)/)` over the raw range `begin..end`.
+priv fn Scanner.scan(mut scanner: Scanner, begin: u64, end: u64, context: Context) {
+    let i = scanner.buffer.of_raw(begin)
+    let stop = scanner.buffer.of_raw(end)
+    while i < stop {
+        let (c, len) = scanner.char_at(i)
+        if c == '\\' && i + len < stop {
+            let escaped = i + len
+            let (next, next_len) = scanner.char_at(escaped)
+            if next != '\n' {
+                let after = escaped + next_len
+                if !scanner.allowed_escape(i, next, after, context) { scanner.add(i, after, next) }
+                i = after
+                continue
+            }
+        }
+        i += len
+    }
+}
+
+/// `allowed_escape?` for the escape of `c` at buffer offset `at`, the character
+/// after it starting at `next`.
+priv fn Scanner.allowed_escape(scanner: Scanner, at: u64, c: u32, next: u64, context: Context) -> bool {
+    // In a binary source every non-ASCII character reads as U+FFFD, which is
+    // not alphanumeric.
+    if c == '\\' || rn.unicode.is_alnum(c) || (c == ' ' && context.space_ok) { return true }
+    // `disabling_interpolation?`
+    let text = scanner.buffer.text()
+    if c == '#' && next < text.len() {
+        if starts_interpolation(text[next]) { return true }
+        if text[next] == '\\' && next + 1 < text.len() && text[next + 1] == '{' { return true }
+    }
+    if (c == '{' || c == '$' || c == '@') && at >= 2 && text[at - 1] == '#' && text[at - 2] != '\\' { return true }
+    // `delimiter?`
+    context.delimiters is .Some((open, close)) && (c == open.to_u32() || c == close.to_u32())
+}
+
+priv fn starts_interpolation(b: u8) -> bool { b == '{' || b == '$' || b == '@' }
+
+priv fn Scanner.add(mut scanner: Scanner, at: u64, after: u64, c: u32) {
+    let begin = scanner.buffer.to_raw(at)
+    let end = scanner.buffer.to_raw(after)
+    let text = scanner.buffer.text()
+    // `format(MSG, char: range.source[-1])`: in a binary source a non-ASCII
+    // character is one raw byte, and `format` of a binary string returns one
+    // flagged 7-bit (see `src/rstring.blood`).
+    let state: Option<rn.rstring.State> = .None
+    let shown = ""
+    if scanner.binary && text[at + 1] >= 0x80 {
+        shown = rn.rstring.spell(text[at + 1..after])
+        state = .Some(rn.rstring.State.FORMATTED_BINARY)
+    } else {
+        shown.push_scalar(c)
+    }
+    let backslash = rn.offense.Edit.remove(begin, scanner.buffer.to_raw(at + 1))
+    let message = "Redundant escape of ${shown} inside string literal."
+    scanner.offenses.push(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move backslash]).with_message_state(state))
+}

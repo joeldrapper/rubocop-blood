@@ -17,13 +17,13 @@ v7 sends a corrector replacement that is not a String with its class
 v8 added the `inspect` and `parse` requests' `path_bytes`.
 
 Cops that rubocop-native does not implement run in RuboCop itself, in a pool of
-long-lived Ruby worker processes (`ruby ruby/worker.rb`). The Rust process
+long-lived Ruby worker processes (`ruby ruby/worker.rb`). The native process
 talks to each worker over the worker's stdin and stdout. Workers start lazily,
 only once a file needs a non-native cop, and live for the whole run.
 
 The split of responsibilities:
 
-| Rust (client) | Ruby (worker) |
+| Native (client) | Ruby (worker) |
 | --- | --- |
 | finding files, config resolution, which cops are enabled for a file | building a `RuboCop::Config` from the resolved hash it is given |
 | reading sources | parsing (`RuboCop::ProcessedSource`), running the requested cops through RuboCop's `Commissioner` (with their forces) |
@@ -86,7 +86,7 @@ config again if it needs it later.
 
 #### Config document
 
-Produced by `ruby/dump_config.rb DIR` for the spike; milestone 1's Rust config
+Produced by `ruby/dump_config.rb DIR` for the spike; milestone 1's native config
 resolution will produce the same shape.
 
 ```json
@@ -241,7 +241,7 @@ Response:
   the coderange Ruby has cached for the string (`format` of a binary string
   flags the result 7-bit). A cop that quotes a `# encoding: binary` source
   gives such messages, and upstream's formatters print them or raise
-  depending on all three (see `src/rstring.rs`).
+  depending on all three (see `src/rstring.blood`).
 - `global`: present (`true`) for an `add_global_offense` offense, which has
   no location (`b` = `e` = 0); formatters print no source line for it.
 - `sev` already reflects the cop's `Severity` override.
@@ -414,7 +414,7 @@ Parser's buffer has them (`SourceFile::buffer_bytes`), and replacements,
 which are buffer text already, are written as they are.
 
 Known gaps, for the client side:
-- `crate::source::LineIndex` (used for the JSON output's lines and columns)
+- `rn.source.LineIndex` (used for the JSON output's lines and columns)
   counts UTF-8 characters in raw bytes, so its `length`/`last_column` are off
   for ranges that span a CRLF, and its columns are off for non-UTF-8 files.
   The byte offsets themselves are right.

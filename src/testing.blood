@@ -1,0 +1,166 @@
+/// Runs one cop on a snippet, for the cops' unit tests.
+namespace rn.testing
+
+/// What one run of a cop left behind.
+pub struct Run { offenses: Vec<rn.offense.Offense>, errors: Vec<Raised>, bridged: Option<str> }
+
+/// An upstream cop error a cop reported.
+pub struct Raised { cop: str, line: Option<u64>, column: Option<u64>, class: str, message: str }
+
+/// [try_named] with the file `t.rb`, trapping when the cop does not
+/// configure natively.
+pub fn run_cop(yml: str, cop: str, src: [u8]) -> Run needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let run = try_named(yml, cop, "t.rb", src)
+    if run.bridged is .Some(why) { broken<()>("${cop} does not configure natively: ${why}") }
+    move run
+}
+
+/// Fails the test, wherever a value is due. `why` is for its reader.
+@cold
+pub fn broken<T: ?Discard>(why: str) -> T {
+    assert false
+    return broken(why)
+}
+
+/// The value the test counts on.
+pub fn some<T: ?Discard>(move value: Option<T>) -> T {
+    match move value {
+        .Some(found) => found
+        .None => broken("no value")
+    }
+}
+
+/// The result the test counts on.
+pub fn ok<T, E>(move result: Result<T, E>) -> T {
+    match move result {
+        .Ok(value) => value
+        .Err(_) => broken("an error")
+    }
+}
+
+/// Resolves `yml` as the `.rubocop.yml` of an empty directory, configures
+/// `cop` with it and runs it on `src` as the file `name` in that directory.
+/// A cop that does not configure natively leaves `bridged` set.
+pub fn try_named(yml: str, cop: str, name: str, src: [u8]) -> Run needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let log = Mutex.new(Log {})
+    let run = Run { offenses: [], errors: [], bridged: .None }
+    provide { rn.config.context.Output.Plain, rn.config.helper.Ruby.Live, Report.Recorded(log), rn.cops.lint_shadowed_exception.Worlds.Live } {
+        match move investigate(yml, cop, name, src) {
+            .Ok(found) => run.offenses = move found
+            .Err(why) => run.bridged = .Some(why.clone())
+        }
+    }
+    let reported = log.into_inner()
+    run.errors = reported.errors.clone()
+    run.errors.append_cloned(reported.end_errors)
+    move run
+}
+
+priv fn investigate(yml: str, cop: str, name: str, src: [u8]) -> Result<Vec<rn.offense.Offense>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output, rn.config.helper.Ruby, rn.tokens.lex.Lexer, rn.cops.Report, rn.cops.lint_shadowed_exception.Worlds, std.sys.Threads } {
+    let project = project_with(yml)
+    defer std.test.TempDir.close_quiet(move project)
+    let (store, id) = open_store(project.path())
+    let config = store.config(id)
+    let native = some(rn.cops.find(cop))
+    let configured = native.configure(config.for_badge_owned(cop), config)?
+    let path = "${project.path()}/${name}"
+    let source = rn.source.SourceFile.from_bytes(path.clone(), src.to_vec())
+    let parse = prism.parse_with_options(source.raw, prism.Options.default().like_parser(config.parser_engine() == "parser_whitequark").build())
+    source.add_buffer(mut parse)
+    let tokens = rn.tokens.Tokens.for_file(source, parse.node(), config)
+    let no_tree = rn.cops.mixins.variable_force.Tree.empty()
+    let bare = rn.cops.FileContext {
+        path, source, parse, config, token_list: tokens, line_count: rn.cops.util.count_processed_lines(source, tokens), force_tree: no_tree, force_run: .None, comment_config: .None,
+        ignore_disable_comments: false, autocorrect: false, stdin: false, parallel: false, registry: .None, force_cops: [],
+    }
+    let tree = rn.cops.mixins.variable_force.Tree.for_file(bare)
+    let force = rn.cops.mixins.variable_force.VariableForce.of(tree)
+    .Ok(configured.investigate(rn.cops.FileContext { force_tree: tree, force_run: .Some(force), ..bare }))
+}
+
+/// Configures every native cop of `rn.cops.ALL` with `yml`: how many were
+/// asked, and the failures.
+pub fn configure_all(yml: str) -> (u64, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    provide { rn.config.context.Output.Plain, rn.config.helper.Ruby.Live, Report.Ignored, rn.cops.lint_shadowed_exception.Worlds.Live } {
+        let project = project_with(yml)
+        defer std.test.TempDir.close_quiet(move project)
+        let (store, id) = open_store(project.path())
+        let config = store.config(id)
+        let checked: u64 = 0
+        let failures: Vec<str> = []
+        for (name, cop) in rn.cops.ALL {
+            let .Some(native) = cop.native else { continue }
+            checked += 1
+            if native.configure(config.for_badge_owned(name), config) is .Err(why) { failures.push("${name}: ${why}") }
+        }
+        (checked, move failures)
+    }
+}
+
+/// A directory with `yml` as its configuration, if there is any.
+priv fn project_with(yml: str) -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(project) = try std.test.TempDir.with_prefix("rubocop-native-test") else { return broken("no temporary directory") }
+    if !yml.is_empty() { assert (try std.sys.Fs.write("${project.path()}/.rubocop.yml", std.bytes.of_str(yml))).is_ok() }
+    move project
+}
+
+/// The configurations of `dir`, whatever the user's home holds, and its own.
+priv fn open_store(dir: str) -> (rn.config.loader.ConfigStore, rn.config.loader.ConfigId) needs { std.sys.Env, std.sys.Fs, std.sys.Process, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output, rn.config.helper.Ruby } {
+    let options = rn.config.context.ConfigOptions.new(dir)
+    options.home = .None
+    options.xdg_config_home = .None
+    let store = ok(rn.config.loader.ConfigStore.new(move options))
+    let id = ok(store.for_dir(dir))
+    (move store, id)
+}
+
+/// `src` with every offense's edits applied, last offense first.
+pub fn apply(src: [u8], offenses: [rn.offense.Offense]) -> Vec<u8> {
+    let out = src.to_vec()
+    for i in 0..offenses.len() {
+        let edits = offenses[offenses.len() - 1 - i].edits.clone()
+        edits.reverse()
+        for edit in edits {
+            let next = out[..edit.begin].to_vec()
+            next.push_bytes(edit.replacement)
+            next.push_bytes(out[edit.end..])
+            out = move next
+        }
+    }
+    move out
+}
+
+/// `src` corrected by one offense alone.
+pub fn corrected(src: str, o: rn.offense.Offense) -> str {
+    if o.corrector is .Some(corrector) { return std.text.from_utf8_lossy(corrector.rewrite(src)) }
+    std.text.from_utf8_lossy(apply(src, [o.clone()]))
+}
+
+/// What [Report.Recorded] has collected.
+pub struct Log { errors: Vec<Raised> = [], end_errors: Vec<Raised> = [], force_abort: Option<Option<u64>> = .None }
+
+/// Keeps what a cop reports beside its offenses.
+pub layer Report.Recorded(log: view Mutex<Log>): rn.cops.Report {
+    fn error(move e: rn.cops.CopError) { log.with { mut kept => kept.errors.push(raised(e)) } }
+    fn error_at_end(move e: rn.cops.CopError) { log.with { mut kept => kept.end_errors.push(raised(e)) } }
+    fn correction(move c: rn.cops.CorrectionOnly) {}
+    fn drain() -> (Vec<rn.cops.CopError>, Vec<rn.cops.CorrectionOnly>) { ([], []) }
+    fn force_abort() -> Option<Option<u64>> { log.with { mut kept => kept.force_abort } }
+    fn set_force_abort(at: Option<u64>) { log.with { mut kept => kept.force_abort = .Some(at) } }
+    fn next_file() {}
+}
+
+priv fn raised(e: rn.cops.CopError) -> Raised {
+    Raised { cop: e.cop.clone(), line: e.line, column: e.column, class: e.class.clone(), message: e.message.clone() }
+}
+
+/// Drops what a cop reports.
+pub layer Report.Ignored: rn.cops.Report {
+    fn error(move e: rn.cops.CopError) {}
+    fn error_at_end(move e: rn.cops.CopError) {}
+    fn correction(move c: rn.cops.CorrectionOnly) {}
+    fn drain() -> (Vec<rn.cops.CopError>, Vec<rn.cops.CorrectionOnly>) { ([], []) }
+    fn force_abort() -> Option<Option<u64>> { .None }
+    fn set_force_abort(at: Option<u64>) {}
+    fn next_file() {}
+}

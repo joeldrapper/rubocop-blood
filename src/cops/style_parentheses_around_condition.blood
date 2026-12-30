@@ -1,0 +1,116 @@
+namespace rn.cops.style_parentheses_around_condition
+
+pub const COP_NAME: str = "Style/ParenthesesAroundCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleParenthesesAroundCondition), notes: "verified 0 diffs (offenses, -a/-A): spec corpus, 5 default repos, AllowSafeAssignment/AllowInMultilineConditions and Lint/AssignmentInCondition variants, TargetRubyVersion 2.7/3.4, CRLF/BOM/multibyte/tabs/heredoc/comment/rescue-modifier/elsif/masgn/do-block edge files" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let lint: str = "Lint/AssignmentInCondition"
+    .Ok(.StyleParenthesesAroundCondition(Box.new(Configured {
+        // `config.for_enabled_cop(lint)['AllowSafeAssignment']` counts too.
+        allows_assignment: options.is_on("AllowSafeAssignment") || config.cop_enabled_in_config(lint) && config.for_cop_owned(lint).is_on("AllowSafeAssignment")
+        allows_multiline: options.is_on("AllowInMultilineConditions")
+    })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    allows_assignment: bool
+    allows_multiline: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode, .WhileNode, .UntilNode]) {
+        // `on_if` does not see an `in` clause's guard.
+        if rn.cops.util.conditional.is_guard(nodes, id) { continue }
+        let .Some((keyword, condition)) = condition_of(nodes.node(id)) else { continue }
+        let .Some(parens) = condition.as_parentheses_node() else { continue }
+        let .Some(content) = rn.cops.util.parenthesized.only_child(parens.as_node()) else { continue }
+        if needs_parens(content, keyword) || cop.allows(parens, content, file.source) { continue }
+        let article = if keyword == "while" { "a" } else { "an" }
+        let range = parens.location()
+        let (open, close) = (parens.opening_loc(), parens.closing_loc())
+        let buffer = rn.cops.util.parentheses_corrector.Buffer.of(file.source)
+        let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+        let _ = buffer.correct(mut corrector, buffer.parentheses((open.start(), open.end()), (close.start(), close.end()), content, false))
+        offenses.push(rn.offense.Offense.new(COP_NAME, "Don't use parentheses around the condition of ${article} `${keyword}`.", range.start(), range.end()).corrected_with(move corrector))
+    }
+    move offenses
+}
+
+/// The keyword and condition of all but a ternary and `begin ... end while`.
+priv fn condition_of(node: prism.Node) -> Option<(str, prism.Node)> {
+    if node.as_if_node() is .Some(branch) {
+        return .Some((if branch.if_keyword_loc()?.as_slice() == b"elsif" { "elsif" } else { "if" }, branch.predicate()))
+    }
+    if node.as_unless_node() is .Some(branch) { return .Some(("unless", branch.predicate())) }
+    if node.as_while_node() is .Some(loop_node) { return if loop_node.is_begin_modifier() { .None } else { .Some(("while", loop_node.predicate())) } }
+    let loop_node = node.as_until_node()?
+    if loop_node.is_begin_modifier() { .None } else { .Some(("until", loop_node.predicate())) }
+}
+
+
+/// Whether the condition would read otherwise without its parentheses.
+priv fn needs_parens(content: prism.Node, keyword: str) -> bool {
+    let is_loop = keyword == "while" || keyword == "until"
+    if is_loop && rn.cops.util.blocks.delimiters_of(content) is .Some((_, close)) && close.as_slice() == b"end" { return true }
+    is_modifier(content) || content.kind() == .MultiWriteNode || assigns_command_call(content)
+}
+
+/// `modifier_op?`.
+priv fn is_modifier(node: prism.Node) -> bool {
+    match node.kind() {
+        .RescueModifierNode => true
+        // A ternary is not one.
+        .IfNode => node.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_some() && branch.end_keyword_loc().is_none()
+        .UnlessNode => node.as_unless_node() is .Some(branch) && branch.end_keyword_loc().is_none()
+        .WhileNode => node.as_while_node() is .Some(loop_node) && !loop_node.is_begin_modifier() && loop_node.end_keyword_loc().is_none()
+        .UntilNode => node.as_until_node() is .Some(loop_node) && !loop_node.is_begin_modifier() && loop_node.end_keyword_loc().is_none()
+        _ => false
+    }
+}
+
+/// `command_call_assignment?`: `a = foo bar`, however many assignments deep.
+priv fn assigns_command_call(node: prism.Node) -> bool {
+    let .Some(value) = assigned_value(node) else { return false }
+    if value.as_rescue_modifier_node() is .Some(rescued) { value = rescued.expression() }
+    rn.cops.util.expression.is_command_call(value) || assigns_command_call(value)
+}
+
+/// The value of an `assignment?`, which a setter call is too.
+priv fn assigned_value(node: prism.Node) -> Option<prism.Node> {
+    if is_setter(node) { return node.as_call_node()?.arguments()?.arguments().last() }
+    rn.cops.util.assignment.assigned_value(node)
+}
+
+/// `setter_method?` on a call: `loc.operator`.
+priv fn is_setter(node: prism.Node) -> bool { node.as_call_node() is .Some(call) && call.is_attribute_write() }
+
+/// `parens_allowed?`.
+priv fn Configured.allows(cop: Configured, parens: prism.ParenthesesNode, content: prism.Node, source: rn.source.SourceFile) -> bool {
+    let (open, close) = (parens.opening_loc().start(), parens.closing_loc())
+    if touches_word(source.raw, open, close.end()) || cop.allows_assignment && is_plain_assignment(content) { return true }
+    cop.allows_multiline && rn.cops.util.line0(source, open) != rn.cops.util.line0(source, close.start())
+}
+
+/// `parens_required?`: `[a-z]` right before or after the parentheses. At the
+/// start of the file, upstream's `source[-1]` is the last character.
+priv fn touches_word(raw: [u8], open: u64, end: u64) -> bool {
+    let before = if open == 0 { raw.len() - 1 } else { open - 1 }
+    is_lower(raw[before]) || end < raw.len() && is_lower(raw[end])
+}
+
+priv fn is_lower(byte: u8) -> bool { byte >= 'a' && byte <= 'z' }
+
+/// `safe_assignment?`: `equals_asgn?` or a setter call.
+priv fn is_plain_assignment(node: prism.Node) -> bool {
+    match node.kind() {
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode | .MultiWriteNode => true
+        _ => is_setter(node)
+    }
+}

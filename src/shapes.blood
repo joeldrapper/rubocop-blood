@@ -1,0 +1,263 @@
+/// Small helpers shared by native cops: Parser-AST shapes reconstructed from
+/// Prism, and RuboCop's `RangeHelp` ranges.
+namespace rn.shapes
+
+/// Parser's `static_regexp_node`: a regexp literal whose parts are all
+/// `str`. Below Ruby 3.3 (`legacy`) the Parser gem also folds
+/// interpolations (`begin`s, nested ones included) of nothing but `str`s
+/// (`/#{"x"}/`, `/#{}/`, `/#{("x")}/`, `/#{__FILE__}/`).
+pub fn static_regexp(n: prism.Node, legacy: bool) -> bool {
+    let k = n.kind()
+    if k == .RegularExpressionNode { return true }
+    if !legacy || k != .InterpolatedRegularExpressionNode { return false }
+    let .Some(re) = n.as_interpolated_regular_expression_node() else { return false }
+    let parts = re.parts()
+    for i in 0..parts.len() {
+        let p = parts.at(i)
+        if p.as_string_node().is_none() && !static_part(p) { return false }
+    }
+    true
+}
+
+/// A `str`, or a `begin` (interpolation, parentheses) of `str`s only.
+fn static_part(n: prism.Node) -> bool {
+    if n.as_string_node() is .Some(s) {
+        let opening: [u8] = match s.opening_loc() {
+            .Some(l) => l.as_slice()
+            .None => b""
+        }
+        return parser_str(opening, s.content_loc().as_slice())
+    }
+    // A `<<~` heredoc Prism splits at its line continuations.
+    if n.as_interpolated_string_node() is .Some(s) && s.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<") {
+        let parts = s.parts()
+        let content: Vec<u8> = []
+        let all_strings = true
+        for i in 0..parts.len() {
+            let p = parts.at(i)
+            if p.as_string_node().is_none() {
+                all_strings = false
+                break
+            }
+            content.push_bytes(p.location().as_slice())
+        }
+        if all_strings { return parser_str(opening.as_slice(), content.view_of()) }
+    }
+    if n.as_source_file_node().is_some() { return true }
+    let body: Option<prism.Node> = if n.as_embedded_statements_node() is .Some(e) {
+        match e.statements() {
+            .Some(s) => .Some(s.as_node())
+            .None => .None
+        }
+    } else if n.as_parentheses_node() is .Some(p) {
+        p.body()
+    } else {
+        return false
+    }
+    let .Some(b) = body else { return true }
+    let .Some(s) = b.as_statements_node() else { return static_part(b) }
+    let list = s.body()
+    for i in 0..list.len() {
+        if !static_part(list.at(i)) { return false }
+    }
+    true
+}
+
+fn parser_str(opening: [u8], content: [u8]) -> bool {
+    let heredoc = opening.starts_with(b"<<")
+    let n = content.len()
+    if heredoc && n == 0 { return false }
+    let interpolating = !(opening.starts_with(b"'") || opening.starts_with(b"%q") || (heredoc && std.slice.any(opening, { c => c == '\'' })))
+    let i: u64 = 0
+    while i < n {
+        let b = content[i]
+        i += 1
+        if b == '\\' && interpolating {
+            if i < n {
+                let next = content[i]
+                i += 1
+                if next == '\r' && i < n && content[i] == '\n' { i += 1 }
+            }
+        } else if b == '\n' && i < n {
+            return false
+        }
+    }
+    true
+}
+
+/// `edits` applied in order to a fresh corrector over `len` bytes, the
+/// replacements `symbol` picks as Symbols (`corrector.replace(range,
+/// :name)`): for an offense's `corrector` when upstream passes a Symbol.
+/// `None` when the edits clobber each other.
+pub fn symbol_corrector(len: u64, edits: [rn.offense.Edit], symbol: (rn.offense.Edit) -> bool) -> Option<rn.corrector.Corrector> {
+    let c = rn.corrector.Corrector.new(len)
+    for e in edits {
+        let done = if symbol(e) {
+            c.replace_symbol(e.begin, e.end, e.replacement.view_of())
+        } else {
+            c.replace(e.begin, e.end, e.replacement.view_of())
+        }
+        if done.is_err() { return .None }
+    }
+    .Some(move c)
+}
+
+/// The removal edit for `range_by_whole_lines(range, include_final_newline:
+/// true)`: from the start of `begin`'s line through the newline ending
+/// `end`'s line (or the end of the source). Parser's buffer drops the `\r`
+/// of `\r\n`; removing through the `\n` covers it in the raw source.
+pub fn whole_lines_removal(src: [u8], begin: u64, end: u64) -> rn.offense.Edit {
+    // The range's last line is the one holding `end` (an `end` right after a
+    // newline is column 0 of the next line).
+    let newline = std.bytes.find_byte(src, end, src.len(), '\n')
+    rn.offense.Edit.remove(rn.cops.util.line_start(src, begin), std.num.min(newline + 1, src.len()))
+}
+
+/// Byte range of the Parser `send` node for a call: without its literal
+/// block (Parser wraps a call with a block in a `block` node), with a
+/// block-pass argument (an argument in Parser).
+pub fn send_range(call: prism.CallNode) -> (u64, u64) {
+    let loc = call.location()
+    let end = loc.start()
+    if call.receiver() is .Some(r) { end = std.num.max(end, r.location().end()) }
+    if call.message_loc() is .Some(m) { end = std.num.max(end, m.end()) }
+    if call.arguments() is .Some(a) { end = std.num.max(end, a.location().end()) }
+    if call.closing_loc() is .Some(c) { end = std.num.max(end, c.end()) }
+    match call.block() {
+        .Some(b) => {
+            if b.as_block_argument_node().is_some() { end = std.num.max(end, b.location().end()) }
+        }
+        .None => end = loc.end()
+    }
+    (loc.start(), end)
+}
+
+/// Whether the call has arguments in Parser's sense (a `&blk` counts).
+pub fn has_parser_args(call: prism.CallNode) -> bool {
+    if call.arguments().is_some() { return true }
+    match call.block() {
+        .Some(b) => b.as_block_argument_node().is_some()
+        .None => false
+    }
+}
+
+/// The node of a list that has just one.
+pub fn only(list: prism.NodeList) -> Option<prism.Node> { if list.len() == 1 { list.first() } else { .None } }
+
+/// The statement of a body, branch or parentheses that has just one.
+pub fn only_statement(body: Option<prism.StatementsNode>) -> Option<prism.Node> { only(body?.body()) }
+
+/// The node as a Parser `send` or `csend`: a call that no literal block wraps.
+pub fn unwrapped_call(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if literal_block(call).is_some() { .None } else { .Some(call) }
+}
+
+/// The node as a Parser `send`: a call without `&.` that no literal block wraps.
+pub fn plain_send(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.is_safe_navigation() || literal_block(call).is_some() { .None } else { .Some(call) }
+}
+
+/// The call's literal block (`do ... end` / `{ ... }`), if any.
+pub fn literal_block(call: prism.CallNode) -> Option<prism.BlockNode> {
+    match call.block() {
+        .Some(b) => b.as_block_node()
+        .None => .None
+    }
+}
+
+/// Parser's block flavour for a Prism block's parameters.
+@derive(Copy, Eq, Show)
+pub enum BlockKind {
+    Block
+    Numblock
+    Itblock
+}
+
+pub fn block_kind(block: prism.BlockNode) -> BlockKind {
+    let .Some(p) = block.parameters() else { return .Block }
+    match p.kind() {
+        .NumberedParametersNode => .Numblock
+        .ItParametersNode => .Itblock
+        _ => .Block
+    }
+}
+
+/// `(const {nil? cbase} :Name)`: a constant read or a `::Name` path.
+pub fn is_global_const(node: prism.Node, names: [[u8]]) -> bool {
+    if node.as_constant_read_node() is .Some(c) { return is_one_of(c.name().as_slice(), names) }
+    if node.as_constant_path_node() is .Some(p) {
+        if p.parent().is_some() { return false }
+        if p.name() is .Some(n) { return is_one_of(n.as_slice(), names) }
+    }
+    false
+}
+
+fn is_one_of(name: [u8], names: [[u8]]) -> bool {
+    for n in names {
+        if name == n { return true }
+    }
+    false
+}
+
+/// The elements of a hash, with braces or without.
+pub fn hash_elements(node: prism.Node) -> Option<prism.NodeList> {
+    if node.as_keyword_hash_node() is .Some(hash) { return .Some(hash.elements()) }
+    .Some(node.as_hash_node()?.elements())
+}
+
+/// `(const _ name)`: a constant of that name in any scope.
+pub fn is_const_named(node: prism.Node, name: [u8]) -> bool {
+    if node.as_constant_read_node() is .Some(constant) { return constant.name().as_slice() == name }
+    node.as_constant_path_node() is .Some(path) && path.name() is .Some(last) && last.as_slice() == name
+}
+
+/// `loc.name` of a constant: its name, after any `::`.
+pub fn const_name_loc(constant: prism.Node) -> prism.Location {
+    if constant.as_constant_path_node() is .Some(path) { path.name_loc() } else { constant.location() }
+}
+
+/// A Parser `const` node (`Foo` or `Foo::Bar`, `::Foo`).
+pub fn is_const(node: prism.Node) -> bool {
+    let k = node.kind()
+    k == .ConstantReadNode || k == .ConstantPathNode
+}
+
+/// `class_constructor?` on the `send` part: `Class.new`, `Module.new`,
+/// `Struct.new`, `Data.define` (on global constants, not `&.`).
+pub fn is_class_constructor_send(call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() { return false }
+    let .Some(recv) = call.receiver() else { return false }
+    let name = call.name().as_slice()
+    if name == b"new" { return is_global_const(recv, [b"Class", b"Module", b"Struct"]) }
+    if name == b"define" { return is_global_const(recv, [b"Data"]) }
+    false
+}
+
+/// The names `bare_access_modifier_declaration?` accepts.
+pub const BARE_ACCESS_MODIFIERS: [[u8]; 4] = [b"public", b"protected", b"private", b"module_function"]
+
+/// `bare_access_modifier_declaration?` on the call's Parser `send` (any
+/// literal block is ignored): `(send nil? {:public :protected :private
+/// :module_function})`. `bare_access_modifier?` adds `in_macro_scope?`.
+pub fn is_bare_access_modifier_declaration(call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || call.receiver().is_some() || has_parser_args(call) { return false }
+    let name = call.name().as_slice()
+    name == b"public" || name == b"protected" || name == b"private" || name == b"module_function"
+}
+
+/// The children of the Parser `begin` a body (a class, module or program
+/// `StatementsNode`) becomes: its statements when there are two or more,
+/// the inner statements of a lone parenthesized statement (`(a; b)`, `(a)`
+/// and `()` are `begin`s too), and `None` when the body is not a `begin`.
+pub fn parser_begin_children(body: prism.Node) -> Option<Vec<prism.Node>> {
+    let .Some(statements) = body.as_statements_node() else { return .None }
+    let stmts = statements.body()
+    if stmts.len() >= 2 { return .Some(stmts.iter()) }
+    let .Some(first) = stmts.first() else { return .None }
+    let .Some(paren) = first.as_parentheses_node() else { return .None }
+    let .Some(b) = paren.body() else { return .Some([]) }
+    if b.as_statements_node() is .Some(s) { return .Some(s.body().iter()) }
+    .Some([b])
+}

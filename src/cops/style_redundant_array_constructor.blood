@@ -1,0 +1,85 @@
+namespace rn.cops.style_redundant_array_constructor
+
+pub const COP_NAME: str = "Style/RedundantArrayConstructor"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantArrayConstructor), notes: "verified 0 diffs: spec corpus (14), 5 default repos, enabled variant on 3 repos, edge files (Array.new/::Array/Array[]/Array(), blocks, &., comments, heredocs, `- 1`, CRLF, BOM, multibyte, tabs) at Ruby 2.7 and 3.4; acdiff -a/-A 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleRedundantArrayConstructor(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source.raw.len(), file.nodes()) }
+
+priv fn check(len: u64, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode]) {
+        let node = nodes.node(id)
+        let found = if node.as_call_node() is .Some(call) { constructor_call(call) } else { index_write(node) }
+        if found is .Some(construction) { offenses.push(construction.offense(len)) }
+    }
+    move offenses
+}
+
+/// An array literal made with a needless `Array`, as byte ranges.
+@derive(Copy)
+priv struct Construction {
+    /// `Array.new`, or `Array` alone.
+    constructor: (u64, u64)
+    node: (u64, u64)
+    array: (u64, u64)
+}
+
+priv fn Construction.offense(construction: Construction, len: u64) -> rn.offense.Offense {
+    let (node, array) = (construction.node, construction.array)
+    let corrector = rn.corrector.Corrector.new(len)
+    // Both ranges lie inside the source and do not overlap.
+    let _ = corrector.remove(node.0, array.0)
+    let _ = corrector.remove(array.1, node.1)
+    rn.offense.Offense.new(COP_NAME, "Remove the redundant `Array` constructor.", construction.constructor.0, construction.constructor.1).corrected_with(move corrector)
+}
+
+/// `Array.new([..])`, `Array([..])` or `Array[..]`
+priv fn constructor_call(call: prism.CallNode) -> Option<Construction> {
+    let name = call.name().as_slice()
+    if name != b"new" && name != b"[]" && name != b"Array" { return .None }
+    if call.is_safe_navigation() { return .None }
+    let selector = call.message_loc()?
+    let node = rn.shapes.send_range(call)
+    if name == b"Array" {
+        if call.receiver().is_some() { return .None }
+        return .Some(Construction { constructor: range(selector), node, array: range(array_argument(call)?.location()) })
+    }
+    let receiver = call.receiver()?
+    if !rn.shapes.is_global_const(receiver, [b"Array"]) { return .None }
+    let array = receiver.location()
+    if name == b"[]" { return .Some(Construction { constructor: range(array), node, array: (selector.start(), node.1) }) }
+    .Some(Construction { constructor: (array.start(), selector.end()), node, array: range(array_argument(call)?.location()) })
+}
+
+/// The only Parser argument, if it is an array literal.
+priv fn array_argument(call: prism.CallNode) -> Option<prism.Node> {
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || arguments.at(0).kind() != .ArrayNode { return .None }
+    .Some(arguments.at(0))
+}
+
+/// The `send` inside `Array[x] op= y`.
+priv fn index_write(node: prism.Node) -> Option<Construction> {
+    if node.as_index_operator_write_node() is .Some(write) { return index_target(write.receiver(), write.is_safe_navigation(), write.opening_loc(), write.closing_loc()) }
+    if node.as_index_or_write_node() is .Some(write) { return index_target(write.receiver(), write.is_safe_navigation(), write.opening_loc(), write.closing_loc()) }
+    let write = node.as_index_and_write_node()?
+    index_target(write.receiver(), write.is_safe_navigation(), write.opening_loc(), write.closing_loc())
+}
+
+priv fn index_target(receiver: Option<prism.Node>, safe_navigation: bool, opening: prism.Location, closing: prism.Location) -> Option<Construction> {
+    let receiver = receiver?
+    if safe_navigation || !rn.shapes.is_global_const(receiver, [b"Array"]) { return .None }
+    let constructor = range(receiver.location())
+    .Some(Construction { constructor, node: (constructor.0, closing.end()), array: (opening.start(), closing.end()) })
+}
+
+priv fn range(location: prism.Location) -> (u64, u64) { (location.start(), location.end()) }

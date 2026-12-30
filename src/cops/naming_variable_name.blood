@@ -1,0 +1,278 @@
+namespace rn.cops.naming_variable_name
+
+pub const COP_NAME: str = "Naming/VariableName"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingVariableName), notes: "0 diffs (2026-12-05): spec corpus, default/* and src/* copdiff, repo difftest, spec-suite difftest; option stress (snake_case/camelCase, Allowed/Forbidden Identifiers/Patterns, Ruby 2.7/3.4); edge cases (pattern captures, numbered/it params, for, op-assign, masgn, block-locals, kwargs, forwarding, CRLF, non-ASCII). Non-ASCII \"constants\" (`Ω = 1`) are lvasgn/lvar under parser_whitequark, with Parser scopes and named captures. No autocorrect upstream." }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.NamingVariableName(Box.new(Configured {
+        style: rn.cops.mixins.configurable_naming.NamingStyle.from_config(options)?,
+        allowed_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers.from_config(options, "AllowedIdentifiers")?,
+        allowed_patterns: rn.cops.util.allowed_patterns(options)?,
+        forbidden_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers.from_config(options, "ForbiddenIdentifiers")?,
+        forbidden_patterns: rn.cops.mixins.forbidden_pattern.forbidden_patterns(options)?,
+        it_block: config.it_block(),
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+pub struct Configured {
+    style: rn.cops.mixins.configurable_naming.NamingStyle
+    allowed_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers
+    allowed_patterns: Vec<rn.config.value.Regexp>
+    forbidden_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers
+    forbidden_patterns: Vec<rn.config.value.Regexp>
+    /// Whether `it` is a local variable (`Config#it_block`).
+    it_block: bool
+    /// The Parser gem's lexer only takes ASCII capitals for constants, so
+    /// `Ω = 1` assigns a local variable.
+    whitequark: bool
+}
+
+/// The local variables and parameters checked besides assignments.
+priv const NAMED_KINDS: [prism.Kind; 9] = [
+    .LocalVariableReadNode, .ItLocalVariableReadNode, .RequiredParameterNode, .OptionalParameterNode,
+    .RestParameterNode, .RequiredKeywordParameterNode, .OptionalKeywordParameterNode, .KeywordRestParameterNode,
+    .BlockParameterNode,
+]
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any(rn.cops.util.variable_assignment.KINDS) {
+        if cop.check_assignment(nodes, id, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    for id in nodes.ids_of_any(NAMED_KINDS) {
+        if cop.named(nodes.node(id)) is .Some((name, location)) && cop.check_name(name, location, file.source) is .Some(offense) {
+            offenses.push(move offense)
+        }
+    }
+    if cop.whitequark {
+        for (name, location) in non_ascii_locals(nodes) {
+            if cop.check_name(name, location, file.source) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+/// `on_lvasgn`, `on_ivasgn` and `on_cvasgn`, and `on_gvasgn`, which only
+/// looks for forbidden names.
+priv fn Configured.check_assignment(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    let variable = rn.cops.util.variable_assignment.of(nodes.node(id))?
+    if variable.scope == .Global { return cop.check_forbidden(source.decode_bytes(variable.name), variable.location) }
+    if nodes.kind(id) == .LocalVariableTargetNode && rn.cops.util.variable_assignment.is_pattern_variable(nodes, id) { return .None }
+    cop.check_name(variable.name, variable.location, source)
+}
+
+/// The name of a parameter or a local variable read, and where it is.
+priv fn Configured.named(cop: Configured, node: prism.Node) -> Option<([u8], prism.Location)> {
+    match node.kind() {
+        .LocalVariableReadNode => .Some((node.as_local_variable_read_node()?.name().as_slice(), without_colon(node.location())))
+        .ItLocalVariableReadNode => if cop.it_block { .Some((b"it", node.location())) } else { .None }
+        .RequiredParameterNode => .Some((node.as_required_parameter_node()?.name().as_slice(), node.location()))
+        .OptionalParameterNode => {
+            let parameter = node.as_optional_parameter_node()?
+            .Some((parameter.name().as_slice(), parameter.name_loc()))
+        }
+        .RequiredKeywordParameterNode => {
+            let parameter = node.as_required_keyword_parameter_node()?
+            .Some((parameter.name().as_slice(), without_colon(parameter.name_loc())))
+        }
+        .OptionalKeywordParameterNode => {
+            let parameter = node.as_optional_keyword_parameter_node()?
+            .Some((parameter.name().as_slice(), without_colon(parameter.name_loc())))
+        }
+        .RestParameterNode => {
+            let parameter = node.as_rest_parameter_node()?
+            .Some((parameter.name()?.as_slice(), parameter.name_loc()?))
+        }
+        .KeywordRestParameterNode => {
+            let parameter = node.as_keyword_rest_parameter_node()?
+            .Some((parameter.name()?.as_slice(), parameter.name_loc()?))
+        }
+        .BlockParameterNode => {
+            let parameter = node.as_block_parameter_node()?
+            .Some((parameter.name()?.as_slice(), parameter.name_loc()?))
+        }
+        _ => .None
+    }
+}
+
+/// Prism includes the colon of a keyword parameter (`a:`) and of a shorthand
+/// hash value (`{ a: }`).
+priv fn without_colon(move location: prism.Location) -> prism.Location {
+    if location.as_slice().ends_with(b":") { location.chop() } else { location }
+}
+
+/// `on_lvasgn`.
+priv fn Configured.check_name(cop: Configured, name: [u8], location: prism.Location, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    let text = source.decode_bytes(name)
+    if cop.allowed_identifiers.include(text) { return .None }
+    if cop.check_forbidden(text, location) is .Some(offense) { return .Some(move offense) }
+    if cop.style.matches(text) || cop.allowed_patterns.any({ pattern => pattern.is_match(text) }) { return .None }
+    .Some(rn.offense.Offense.new(COP_NAME, "Use ${cop.style.name()} for variable names.", location.start(), location.end()))
+}
+
+/// `forbidden_name?`.
+priv fn Configured.check_forbidden(cop: Configured, name: str, location: prism.Location) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    if !cop.forbidden_identifiers.include(name) && !cop.forbidden_patterns.any({ pattern => pattern.is_match(name) }) { return .None }
+    .Some(rn.offense.Offense.new(COP_NAME, "`${name}` is forbidden, use another name instead.", location.start(), location.end()))
+}
+
+/// A non-ASCII name that the Parser gem declares as a local variable.
+struct Declaration {
+    name: Vec<u8>
+    /// The node whose static environment holds it (see [scope_of]).
+    scope: u32
+    at: u64
+}
+
+/// The Prism constants that are local variables to the Parser gem: every
+/// assignment, and the reads that see a declaration of their name.
+priv fn non_ascii_locals(nodes: rn.cops.nodes.NodeIndex) -> Vec<([u8], prism.Location)> needs { rx.Cache } {
+    let locals: Vec<([u8], prism.Location)> = []
+    let declarations: Vec<Declaration> = []
+    for id in nodes.ids_of_any([
+        .ConstantWriteNode, .ConstantOperatorWriteNode, .ConstantOrWriteNode, .ConstantAndWriteNode, .ConstantTargetNode,
+    ]) {
+        if constant_assignment(nodes.node(id)) is .Some((name, location)) && is_non_ascii(name) {
+            declarations.push(Declaration { name: name.to_vec(), scope: scope_of(nodes, id), at: location.start() })
+            locals.push((name, location))
+        }
+    }
+    let reads: Vec<(u32, prism.ConstantReadNode)> = []
+    for (id, node) in nodes.of(.ConstantReadNode) {
+        if node.as_constant_read_node() is .Some(constant) && is_non_ascii(constant.name().as_slice()) { reads.push((id, constant)) }
+    }
+    if reads.is_empty() { return move locals }
+
+    for (id, call) in nodes.calls_to([b"=~"]) {
+        for name in move capture_names(call) {
+            if is_non_ascii(name) { declarations.push(Declaration { name, scope: scope_of(nodes, id), at: call.location().end() }) }
+        }
+    }
+    if declarations.is_empty() { return move locals }
+
+    let heredocs: Vec<rn.cops.util.heredoc.Heredoc> = []
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        if rn.cops.util.heredoc.heredoc(nodes.node(id)) is .Some(heredoc) { heredocs.push(heredoc) }
+    }
+    for (id, constant) in reads {
+        let (name, location) = (constant.name().as_slice(), constant.location())
+        let read_at = lexing_order(heredocs, location.start())
+        if declarations.any({ declaration =>
+            declaration.name == name && sees(nodes, id, declaration.scope) && lexing_order(heredocs, declaration.at) < read_at
+        }) { locals.push((name, location)) }
+    }
+    move locals
+}
+
+priv fn constant_assignment(node: prism.Node) -> Option<([u8], prism.Location)> {
+    match node.kind() {
+        .ConstantWriteNode => {
+            let constant = node.as_constant_write_node()?
+            .Some((constant.name().as_slice(), constant.name_loc()))
+        }
+        .ConstantOperatorWriteNode => {
+            let constant = node.as_constant_operator_write_node()?
+            .Some((constant.name().as_slice(), constant.name_loc()))
+        }
+        .ConstantOrWriteNode => {
+            let constant = node.as_constant_or_write_node()?
+            .Some((constant.name().as_slice(), constant.name_loc()))
+        }
+        .ConstantAndWriteNode => {
+            let constant = node.as_constant_and_write_node()?
+            .Some((constant.name().as_slice(), constant.name_loc()))
+        }
+        _ => .Some((node.as_constant_target_node()?.name().as_slice(), node.location()))
+    }
+}
+
+/// Whether the Parser gem lexes the constant `name` as an identifier.
+priv fn is_non_ascii(name: [u8]) -> bool { !name.is_empty() && name[0] >= 0x80 }
+
+/// The node whose Parser static environment holds what the node with this id
+/// declares: the nearest block, or `def`, `class` or `module` it is in the
+/// body of, or else the program.
+priv fn scope_of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u32 {
+    let child = id
+    while nodes.parent(child) is .Some(parent) {
+        let node = nodes.node(parent)
+        let opens = match node.kind() {
+            .BlockNode | .LambdaNode => true
+            .DefNode => !(node.as_def_node() is .Some(def) && def.receiver() is .Some(receiver) && receiver.index() == child)
+            .ClassNode => node.as_class_node() is .Some(class) && class.body() is .Some(body) && body.index() == child
+            .ModuleNode => node.as_module_node() is .Some(module) && module.body() is .Some(body) && body.index() == child
+            .SingletonClassNode => node.as_singleton_class_node() is .Some(class) && class.body() is .Some(body) && body.index() == child
+            _ => false
+        }
+        if opens { return parent }
+        child = parent
+    }
+    nodes.root()
+}
+
+/// Whether code at the node with this id sees the variables of `scope`: its
+/// own scope, or one around it with only blocks between.
+priv fn sees(nodes: rn.cops.nodes.NodeIndex, id: u32, scope: u32) -> bool {
+    let current = scope_of(nodes, id)
+    while current != scope {
+        if nodes.kind(current) is .BlockNode | .LambdaNode { current = scope_of(nodes, current) } else { return false }
+    }
+    true
+}
+
+/// When Parser's lexer reaches the offset, as a key ordered like its tokens:
+/// it reads a heredoc's body on reaching the opening, before the rest of
+/// that line, so an offset in a body sorts right after the opening.
+priv fn lexing_order(heredocs: [rn.cops.util.heredoc.Heredoc], at: u64) -> Vec<u64> {
+    let innermost: Option<rn.cops.util.heredoc.Heredoc> = .None
+    for heredoc in heredocs {
+        if at < heredoc.body || at >= heredoc.closing.end() { continue }
+        if innermost is .Some(found) && found.closing.end() - found.body <= heredoc.closing.end() - heredoc.body { continue }
+        innermost = .Some(heredoc)
+    }
+    let .Some(heredoc) = innermost else { return [at] }
+    let order = lexing_order(heredocs, heredoc.opening.start())
+    order.push(at)
+    move order
+}
+
+/// The variables `/(?<name>.)/ =~ x` declares (`match_with_lvasgn`): only
+/// the infix operator (not `.=~` or `&.=~`), and only a regexp literal
+/// without interpolation.
+priv fn capture_names(call: prism.CallNode) -> Vec<Vec<u8>> needs { rx.Cache } {
+    if call.call_operator_loc().is_some() { return [] }
+    let .Some(receiver) = call.receiver() else { return [] }
+    let .Some(regexp) = receiver.as_regular_expression_node() else { return [] }
+    // `n`, `e` and `s` re-encode the source (`String#encode`); that is not
+    // modelled, so nothing is declared.
+    if regexp.is_ascii_8bit() || regexp.is_euc_jp() || regexp.is_windows_31j() { return [] }
+    regexp_names(regexp.content_loc().as_slice(), regexp.is_extended())
+}
+
+/// `Regexp#names`, as Parser's `static_regexp` computes them: every
+/// `(?<name>` or `(?'name'` in the source that the compiled regexp really
+/// defines (not one that is escaped, commented out or in a class). A source
+/// that does not compile here, or is not UTF-8, declares nothing.
+priv fn regexp_names(source: [u8], extended: bool) -> Vec<Vec<u8>> needs { rx.Cache } {
+    let .Ok(text) = (try std.bytes.to_str(source)) else { return [] }
+    let .Ok(regexp) = rx.compile(text, if extended { rn.config.value.Regexp.EXTENDED } else { 0 }) else { return [] }
+    let names: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + 3 < source.len() {
+        let opens = source[at] == '(' && source[at + 1] == '?' && (source[at + 2] == '<' || source[at + 2] == '\'')
+        if opens {
+            let begin = at + 3
+            let close = std.bytes.find_byte(source, begin, source.len(), if source[at + 2] == '<' { '>' } else { '\'' })
+            let name = source[begin..close]
+            let lookbehind = source[begin] == '=' || source[begin] == '!'
+            if close < source.len() && !name.is_empty() && !lookbehind && rx.Cache.name(regexp.handle, name) > 0 && !names.any({ seen => seen == name }) {
+                names.push(name.to_vec())
+            }
+        }
+        at += 1
+    }
+    move names
+}

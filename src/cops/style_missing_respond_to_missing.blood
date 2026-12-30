@@ -1,0 +1,121 @@
+namespace rn.cops.style_missing_respond_to_missing
+
+pub const COP_NAME: str = "Style/MissingRespondToMissing"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMissingRespondToMissing), notes: "file-local search (scope, or the top-level Parser parent rebuilt from Prism); zero diffs on the spec corpus, 10 real-world runs and adversarial top-level/rescue/ensure/block shapes; no options; UseProjectIndex goes to the bridge" }
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // With the project index, upstream also consults other definitions
+    // of the class (`respond_to_missing_elsewhere?`): leave that to the
+    // bridge.
+    if config.is_on_for_all_cops("UseProjectIndex") { return .Err("AllCops: UseProjectIndex") }
+    .Ok(.StyleMissingRespondToMissing(Box.new(Configured {})))
+}
+
+/// The cop has no options.
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let node = nodes.node(id)
+        let .Some(method) = node.as_def_node() else { continue }
+        if method.name().as_slice() != b"method_missing" || !nodes.entered(id) { continue }
+        if implements_respond_to_missing(nodes, id, method.receiver().is_some()) { continue }
+        offenses.push(rn.offense.Offense.new(COP_NAME, "When using `method_missing`, define `respond_to_missing?`.", node.location().start(), node.location().end()))
+    }
+    move offenses
+}
+
+/// `implements_respond_to_missing?`: looks through the enclosing class or
+/// module or, at the top level, through the def's Parser parent.
+priv fn implements_respond_to_missing(nodes: rn.cops.nodes.NodeIndex, id: u32, on_self: bool) -> bool {
+    let enclosing = enclosing_nodes(nodes, id)
+    let parts: Vec<Part> = match enclosing.find({ node => is_scope(node) }) {
+        .Some(scope) => [below(scope)]
+        .None => parser_parent(enclosing) ?? []
+    }
+    parts.any({ part => defines_respond_to_missing(nodes, part, on_self) })
+}
+
+priv fn is_scope(node: prism.Node) -> bool { node.kind() is .ClassNode | .ModuleNode | .SingletonClassNode }
+
+/// The def's ancestors, innermost first, without the fields that hold a list
+/// or a clause Parser has no node for.
+priv fn enclosing_nodes(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Vec<prism.Node> {
+    [nodes.node(ancestor) for ancestor in nodes.ancestors(id) if nodes.entered(ancestor) || is_plain_field(nodes.kind(ancestor))]
+}
+
+priv fn is_plain_field(kind: prism.Kind) -> bool {
+    match kind {
+        .ArgumentsNode | .BlockArgumentNode | .BlockNode | .CallNode | .ConstantPathNode | .ElseNode | .EnsureNode => true
+        .LocalVariableTargetNode | .ParametersNode | .RescueNode | .SplatNode | .StatementsNode => true
+        _ => false
+    }
+}
+
+/// A run of nodes in source order, by index.
+@derive(Copy)
+struct Part { from: u32, to: u32 }
+
+/// What `each_descendant` visits: the subtree without `node` itself.
+priv fn below(node: prism.Node) -> Part { Part { from: node.index() + 1, to: node.end() } }
+
+priv fn whole(node: prism.Node) -> Part { Part { from: node.index(), to: node.end() } }
+
+/// The descendants of the Parser parent of a top-level def, given the nodes
+/// around it; `None` at the root.
+priv fn parser_parent(enclosing: [prism.Node]) -> Option<Vec<Part>> {
+    for at in 0..enclosing.len() {
+        let node = enclosing[at]
+        match node.kind() {
+            .ProgramNode => return .None
+            .StatementsNode => { if node.as_statements_node()?.body().len() >= 2 { return .Some([below(node)]) } }
+            .BeginNode => return .Some(parts_of_begin(node.as_begin_node()?))
+            .ElseNode => {
+                let owner = outer(enclosing, at)?
+                if owner.as_begin_node() is .Some(body) { return .Some(rescue_parts(body)) }
+                return .Some([below(owner)])
+            }
+            .RescueNode => return .Some(resbody_parts(node.as_rescue_node()?))
+            .EnsureNode | .BlockNode | .ArgumentsNode => return .Some([below(outer(enclosing, at)?)])
+            _ => return .Some([below(node)])
+        }
+    }
+    .None
+}
+
+priv fn outer(enclosing: [prism.Node], at: u64) -> Option<prism.Node> { if at + 1 < enclosing.len() { .Some(enclosing[at + 1]) } else { .None } }
+
+priv fn parts_of_begin(body: prism.BeginNode) -> Vec<Part> { if body.rescue_clause().is_some() { rescue_parts(body) } else { [below(body.as_node())] } }
+
+/// Parser's `(rescue body resbody... else)`.
+priv fn rescue_parts(body: prism.BeginNode) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    if body.statements() is .Some(statements) { parts.push(whole(statements.as_node())) }
+    if body.rescue_clause() is .Some(clause) { parts.push(whole(clause.as_node())) }
+    if body.else_clause() is .Some(clause) { parts.push(whole(clause.as_node())) }
+    move parts
+}
+
+/// Parser's `(resbody exceptions variable body)`, without the next clause.
+priv fn resbody_parts(clause: prism.RescueNode) -> Vec<Part> {
+    let parts = [whole(node) for node in clause.exceptions().iter()]
+    if clause.reference() is .Some(variable) { parts.push(whole(variable)) }
+    if clause.statements() is .Some(statements) { parts.push(whole(statements.as_node())) }
+    move parts
+}
+
+/// Whether `part` holds a `respond_to_missing?` def, on `self` or not as the
+/// `method_missing` is. Nested classes and modules are not entered.
+priv fn defines_respond_to_missing(nodes: rn.cops.nodes.NodeIndex, part: Part, on_self: bool) -> bool {
+    let at = part.from
+    while at < part.to {
+        let node = nodes.node(at)
+        if node.as_def_node() is .Some(method) && method.name().as_slice() == b"respond_to_missing?" && method.receiver().is_some() == on_self { return true }
+        at = if is_scope(node) { node.end() } else { at + 1 }
+    }
+    false
+}

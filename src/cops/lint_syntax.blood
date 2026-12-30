@@ -1,0 +1,189 @@
+/// `Lint/Syntax`: the parser's syntax errors as offenses.
+///
+/// Upstream's cop only acts on a file its parser rejects, where no other
+/// cop runs (`Commissioner#investigate` calls `on_other_file` instead of
+/// walking the AST), so this is not a [rn.cops.NativeCop]: the runner
+/// (`src/runner/inspect.blood`) asks [prism_offenses] for the offenses of a
+/// file Prism rejects at the target version, and the file then skips the
+/// bridge. That covers targets upstream parses with Prism (3.3 and later):
+/// `Prism::Translation::Parser#error_diagnostic` (prism 2.1.0, the
+/// `parser_prism` engine) or `RuboCop::AST::PrismParser#error_diagnostic`
+/// (rubocop-ast 1.53.0, the `prism` engine; the same mapping) turns each
+/// Prism error into a Parser diagnostic, and
+/// `Lint::Syntax#add_offense_from_diagnostic` reports it. Everything else
+/// stays in the bridge: Parser-gem targets (below 3.3), a file Prism
+/// accepts but the AST builder rejects (an invalid regexp), an encoding
+/// error (`parser_error`), and any error [prism_offenses] is not sure of.
+namespace rn.cops.lint_syntax
+
+pub const COP: rn.cops.Cop = rn.cops.Cop {
+    status: .Bridge,
+    native: .None,
+    notes: "Native in the runner for Prism targets (3.3+) without an encoding magic comment; Parser-gem targets and doubtful files use the bridge.",
+}
+
+/// One `Lint/Syntax` offense: a byte range into the parsed buffer and the
+/// whole message (before annotation).
+@derive(Eq)
+pub struct SyntaxOffense { begin: u64, end: u64, message: str }
+
+/// The Prism errors whose message or range upstream changes, by
+/// `pm_diagnostic_id_t` (`vendor/prism/include/prism/internal/diagnostic.h`).
+enum Known {
+    /// Upstream's own words.
+    Fixed(str)
+    LonelyElse
+    ClassVariable
+    InstanceVariable
+    GlobalVariable
+    Circular
+    NumberedReserved
+    RegexpOptions
+    IgnoredToken
+}
+
+priv fn known(id: u32) -> Option<Known> {
+    match id {
+        // argument_block_multi
+        6 => .Some(.Fixed("both block argument and literal block are passed"))
+        // argument_formal_class
+        10 => .Some(.Fixed("formal argument cannot be a class variable"))
+        // argument_formal_constant
+        11 => .Some(.Fixed("formal argument cannot be a constant"))
+        // argument_formal_global
+        12 => .Some(.Fixed("formal argument cannot be a global variable"))
+        // argument_formal_ivar
+        13 => .Some(.Fixed("formal argument cannot be an instance variable"))
+        // argument_no_forwarding_star
+        19 => .Some(.Fixed("no anonymous rest parameter"))
+        // argument_no_forwarding_star_star
+        20 => .Some(.Fixed("no anonymous keyword rest parameter"))
+        // begin_lonely_else
+        30 => .Some(.LonelyElse)
+        // class_in_method
+        46 => .Some(.Fixed("class definition in method body"))
+        // class_name
+        47 => .Some(.Fixed("class or module name must be a constant literal"))
+        // def_endless_setter
+        63 => .Some(.Fixed("setter method cannot be defined in an endless method definition"))
+        // embdoc_term
+        72 => .Some(.Fixed("embedded document meets end of file (and they embark on a romantic journey)"))
+        // incomplete_variable_class
+        139 => .Some(.ClassVariable)
+        // incomplete_variable_class_3_3
+        140 => .Some(.ClassVariable)
+        // incomplete_variable_instance
+        141 => .Some(.InstanceVariable)
+        // incomplete_variable_instance_3_3
+        142 => .Some(.InstanceVariable)
+        // invalid_variable_global
+        169 => .Some(.GlobalVariable)
+        // invalid_variable_global_3_3
+        170 => .Some(.GlobalVariable)
+        // module_in_method
+        187 => .Some(.Fixed("module definition in method body"))
+        // module_name
+        188 => .Some(.Fixed("class or module name must be a constant literal"))
+        // numbered_parameter_ordinary
+        199 => .Some(.Fixed("ordinary parameter is defined"))
+        // parameter_circular
+        206 => .Some(.Circular)
+        // parameter_numbered_reserved
+        212 => .Some(.NumberedReserved)
+        // regexp_unknown_options
+        254 => .Some(.RegexpOptions)
+        // singleton_for_literals
+        262 => .Some(.Fixed("cannot define a singleton method for a literal"))
+        // string_literal_eof
+        269 => .Some(.Fixed("unterminated string meets end of file"))
+        // unexpected_token_ignore
+        289 => .Some(.IgnoredToken)
+        // write_target_in_method
+        293 => .Some(.Fixed("dynamic constant assignment"))
+        _ => .None
+    }
+}
+
+/// The parse options for upstream's `version:` for a target Ruby version
+/// (`Prism::Translation::Parser#convert_for_prism`,
+/// `PrismParser::PRISM_VERSIONS`), `partial_script: true`, and `encoding:
+/// false`, which keeps UTF-8 whatever a magic comment says.
+priv fn options(version: prism.Version) -> prism.ParseOptions {
+    prism.Options.default().version(version).encoding("UTF-8").encoding_locked(true).partial_script(true).build()
+}
+
+/// Whether a character of the UTF-8 `buffer` starts at `at` (or it is the
+/// end): Prism counts in bytes, Parser in characters, and an offset inside
+/// a character has no exact counterpart.
+priv fn boundary(buffer: [u8], at: u64) -> bool {
+    at == buffer.len() || (at < buffer.len() && (buffer[at] & 0xC0) != 0x80)
+}
+
+/// The offenses upstream's `Lint/Syntax` reports for `buffer` (Parser's
+/// `Buffer#source`: valid UTF-8, LF line endings, no encoding magic
+/// comment) when Prism parses it at `version` for the target Ruby
+/// `ruby_version`, in the order it adds them. `Some([])` when Prism
+/// finds no error (the file may still be invalid for upstream: see the
+/// module doc); `None` when an error might come out differently upstream.
+pub fn prism_offenses(buffer: [u8], version: prism.Version, ruby_version: f64) -> Option<Vec<SyntaxOffense>> needs { prism.C } {
+    if version is .Latest { return .None }
+    let errors = prism.parse_with_options(buffer, options(version)).errors()
+    let offenses: Vec<SyntaxOffense> = []
+    if errors.is_empty() { return .Some(move offenses) }
+    let suffix = "\n(Using Ruby ${rn.config.value.ruby_float_to_s(ruby_version)} parser; configure using `TargetRubyVersion` parameter, under `AllCops`)"
+    for error in errors {
+        let (from, to, message) = diagnostic(buffer, error)?
+        let (begin, end) = diagnostic_location(buffer, from, to)
+        // `add_offense` drops an offense at a range the cop already
+        // reported, whatever its message.
+        if offenses.any({ other => other.begin == begin && other.end == end }) { continue }
+        offenses.push(SyntaxOffense { begin, end, message: "${message}${suffix}" })
+    }
+    .Some(move offenses)
+}
+
+/// `error_diagnostic`: the diagnostic's range and message. `None` for an
+/// error whose range does not fall on characters or runs past the source.
+priv fn diagnostic(buffer: [u8], error: prism.Diagnostic) -> Option<(u64, u64, str)> {
+    let range = error.location()
+    let start = range.start()
+    let kind = known(error.record.id)
+    // Upstream widens some of the locations.
+    let end = match kind {
+        .Some(.LonelyElse) => start + 4
+        .Some(.ClassVariable) | .Some(.InstanceVariable) => range.end() + 1
+        _ => range.end()
+    }
+    if end > buffer.len() || !boundary(buffer, start) || !boundary(buffer, end) { return .None }
+    let slice = std.text.from_utf8_lossy(buffer[start..end])
+    let message: str = match kind {
+        .None => error.message().to_owned()
+        .Some(.Fixed(words)) => words.clone()
+        .Some(.LonelyElse) => "else without rescue is useless"
+        .Some(.ClassVariable) => "`${slice}' is not allowed as a class variable name"
+        .Some(.InstanceVariable) => "`${slice}' is not allowed as an instance variable name"
+        .Some(.GlobalVariable) => "`${slice}' is not allowed as a global variable name"
+        .Some(.Circular) => "circular argument reference ${slice}"
+        .Some(.NumberedReserved) => "${slice} is reserved for numbered parameter"
+        // `location.slice[1..]`: nil (formatted as "") for an empty slice.
+        .Some(.RegexpOptions) => "unknown regexp options: ${if slice.is_empty() { "" } else { slice[diagnostic_location(slice, 0, 0).1..] }}"
+        .Some(.IgnoredToken) => "unexpected token ${slice}"
+    }
+    .Some((start, end, move message))
+}
+
+/// `Lint::Syntax#diagnostic_location`: an empty range grows to the
+/// character after it, or at the end of the source to the one before.
+pub fn diagnostic_location(buffer: [u8], begin: u64, end: u64) -> (u64, u64) {
+    if begin != end || buffer.is_empty() { return (begin, end) }
+    let at = begin
+    if at < buffer.len() {
+        at += 1
+        while !boundary(buffer, at) { at += 1 }
+        (begin, at)
+    } else {
+        at -= 1
+        while !boundary(buffer, at) { at -= 1 }
+        (at, end)
+    }
+}

@@ -1,0 +1,159 @@
+namespace rn.cops.style_mutable_constant
+
+priv fn cfg(strict: bool, ruby: f64) -> Configured needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    Configured { strict, ruby, itblock: ruby >= 3.4, frozen_by_default: false, safe: false, whitequark: false, recursive: false }
+}
+
+/// (offense source, corrected source) for each offense.
+priv fn run(src: str, cfg: Configured) -> Vec<(str, str)> needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let parse = prism.parse_latest(src)
+    assert parse.errors().is_empty()
+    let config = rn.config.config.Config.stand_in(cfg.ruby, "parser_prism", [])
+    let tokens = rn.tokens.Tokens.new(source)
+    let force = rn.cops.mixins.variable_force.Tree.empty()
+    let file = rn.cops.FileContext { path: "t.rb", source, parse, config, token_list: tokens, line_count: source.line_count(), force_tree: force, force_run: .None, comment_config: .None, ignore_disable_comments: false, autocorrect: true, stdin: false, parallel: false, registry: .None, force_cops: [] }
+    let (offenses, _) = check(cfg, file)
+    let out = [corrected(src, o) for o in offenses]
+    out.sort()
+    out
+}
+
+priv fn corrected(src: str, o: rn.offense.Offense) -> (str, str) {
+    let fixed = rn.testing.some(o.corrector.clone()).rewrite(src)
+    (src[o.begin..o.end].clone(), std.text.from_utf8_lossy(fixed))
+}
+
+priv fn frozen_string_literal_setting(line: str) -> Option<str> needs { rx.Cache } {
+    rn.cops.util.magic_comment.MagicComment.parse(line).frozen_string_literal()
+}
+
+priv fn shareable_constant_value_setting(line: str) -> Option<str> needs { rx.Cache } {
+    rn.cops.util.magic_comment.MagicComment.parse(line).shareable_constant_value()
+}
+
+// Parser's `Ruby34` grammar has no `itblock`: under parser_whitequark
+// `Struct.new { it }` is a plain `block`, an immutable class.
+test "it block under whitequark 34" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let src: str = "X = Struct.new(:a) { it }"
+        assert run(src, cfg(true, 3.4)).len() == 1
+        assert run(src, cfg(true, 3.3)).len() == 0
+        let wq = Configured { whitequark: true, itblock: false, ..cfg(true, 3.4) }
+        assert run(src, wq).is_empty()
+    }
+}
+
+test "spaced signs fold under whitequark" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let wq = Configured { whitequark: true, ..cfg(true, 2.7) }
+        assert run("X = - 1", wq).is_empty()
+        assert run("X = - 1 + foo", wq).is_empty()
+        assert run("X = foo - - 1.0", wq).is_empty()
+        assert run("X = - 1.freeze", wq).is_empty()
+        assert run("X = (- 1)", wq).is_empty()
+        assert run("X = - 1.abs", wq) == [("- 1.abs", "X = - 1.abs.freeze")]
+        assert run("X = - 1", cfg(true, 2.7))[0].1 == "X = (- 1).freeze"
+    }
+}
+
+test "literals" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let c = cfg(false, 3.4)
+        assert run("X = [1, 2]", c) == [("[1, 2]", "X = [1, 2].freeze")]
+        assert run("X = 1, 2", c)[0].1 == "X = [1, 2].freeze"
+        assert run("X = *a", c)[0].1 == "X = (a).to_a.freeze"
+        assert run("X = *(1..2)", c)[0].1 == "X = (1..2).to_a.freeze"
+        assert run("X = 1..2", c).is_empty()
+        assert run("X = 1..2", cfg(false, 2.7))[0].1 == "X = (1..2).freeze"
+        assert run("X ||= 'a'", c)[0].1 == "X ||= 'a'.freeze"
+        assert run("# frozen_string_literal: true\nX = 'a'", c).is_empty()
+        assert run("# frozen_string_literal: true\nX = \"#{a}\"", c).len() == 1
+        assert run("# frozen_string_literal: true\nX = \"#$$1\"", c).is_empty()
+        assert run("# frozen_string_literal: true\nX = \"#{a}\"", cfg(false, 2.7)).len() == 0
+        assert run("# shareable_constant_value: literal\nX = [1]", c).is_empty()
+        assert run("# shareable_constant_value: none\nX = [1]", c).len() == 1
+        assert run("# shareable_constant_value: literal\nX = [1]", cfg(false, 2.7)).len() == 1
+        assert run("# -*- shareable_constant_value: literal -*-\nX = [1]", c).is_empty()
+        assert run("# -*- frozen_string_literal: true -*-\nX = 'a'", c).is_empty()
+    }
+}
+
+test "strict" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let c = cfg(true, 3.4)
+        assert run("X = foo", c)[0].1 == "X = (foo).freeze"
+        assert run("X = a.b 1", c)[0].1 == "X = (a.b 1).freeze"
+        assert run("X = a.b(1)", c)[0].1 == "X = a.b(1).freeze"
+        assert run("X = Struct.new(:a) do\nend", c).is_empty()
+        assert run("X = ENV['A'] || 'b'", c).is_empty()
+        assert run("X = (1 + 2)", c).is_empty()
+        assert run("X = a.size { }", c).is_empty()
+        assert run("X = a || b", c)[0].1 == "X = (a || b).freeze"
+        assert run("X = a ? b : c", c)[0].1 == "X = (a ? b : c).freeze"
+    }
+}
+
+test "setter sends are assignments" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let c = cfg(true, 3.3)
+        for src in ["X = object.value = []", "Y = object[0] = []", "Z = object&.value = []", "V = a.b += []", "X = a::b = []", "X = a[] = []", "X = a&.b ||= []"] {
+            assert run(src, c).is_empty()
+        }
+        assert run("W = (object.value = [])", c)[0].1 == "W = (object.value = []).freeze"
+        assert run("X = a.[]=(0, [])", c)[0].1 == "X = a.[]=(0, []).freeze"
+        assert run("X = a.send(:b=, [])", c)[0].1 == "X = a.send(:b=, []).freeze"
+    }
+}
+
+test "not recursive" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        // Only the assignment's own value is checked and frozen; its parent
+        // is never a `pair`, so `{k => ?:}` is an ordinary hash.
+        let c = cfg(false, 3.4)
+        assert run("X = [{ a: [], b: 'foo' }]", c) == [("[{ a: [], b: 'foo' }]", "X = [{ a: [], b: 'foo' }].freeze")]
+        assert run("X = [{ a: [] }].freeze", c).is_empty()
+        assert run("X = { a => ?: }", c)[0].1 == "X = { a => ?: }.freeze"
+        assert run("X = { `#{b}` => ?: }", cfg(true, 3.4))[0].1 == "X = { `#{b}` => ?: }.freeze"
+    }
+}
+
+test "recursive" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let c = Configured { recursive: true, ..cfg(false, 3.4) }
+        assert run("X = [{ a: [], b: 'foo' }].freeze", c) == [("{ a: [], b: 'foo' }", "X = [{ a: [].freeze, b: 'foo'.freeze }.freeze].freeze")]
+        assert run("X = [a: [1]]", c)[0].1 == "X = [{ a: [1].freeze }.freeze].freeze"
+        assert run("X = {\"x\" => ?:}", c)[0].1 == "X = {x: x.freeze}.freeze"
+        assert run("X = {1.5e20 => ?:}.freeze", c)[0].1 == "X = {1.5e+20: 1.5e+20.freeze}.freeze"
+        assert run("X = {3ri => ?:}.freeze", c)[0].1 == "X = {0+3/1i: 0+3/1i.freeze}.freeze"
+        // `pair.key.value` raises for a key without `value`.
+        assert run("X = {foo => ?:}.freeze", c).is_empty()
+    }
+}
+
+test "magic comments" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        assert frozen_string_literal_setting("# frozen-string-literal: TRUE ") == .Some("TRUE")
+        assert frozen_string_literal_setting("# vim: frozen_string_literal: true") == .None
+        assert shareable_constant_value_setting("x = '-*- shareable_constant_value: Literal -*-'") == .Some("literal")
+    }
+}
+
+test "magic comment case folding" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        // The simple form is `/i` with Onigmo's folds: `ſ` and the `ﬅ`/`ﬆ`
+        // ligatures match `s`/`st`; `İ` (which folds to `i̇`) does not.
+        for kw in ["frozen_\u{17f}tring_literal", "FROZEN_\u{17f}TRING_LITERAL", "frozen_\u{fb05}ring_literal", "frozen_\u{fb06}ring_literal"] {
+            assert frozen_string_literal_setting("# ${kw}: true") == .Some("true")
+        }
+        assert frozen_string_literal_setting("# frozen_str\u{130}ng_literal: true") == .None
+        // The Emacs form matches the keyword case-sensitively.
+        assert frozen_string_literal_setting("# -*- frozen_\u{17f}tring_literal: true -*-") == .None
+        assert shareable_constant_value_setting("# shareable_con\u{17f}tant_value: literal") == .Some("literal")
+        let c = cfg(false, 3.4)
+        assert run("# frozen_\u{17f}tring_literal: true\nX = \"a\"", c).is_empty()
+        assert run("# shareable_con\u{17f}tant_value: literal\nX = [1]", c).is_empty()
+        // In a binary source only ASCII folds.
+        assert run("# encoding: binary\n# frozen_\u{17f}tring_literal: true\nX = \"a\"", c).len() == 1
+    }
+}

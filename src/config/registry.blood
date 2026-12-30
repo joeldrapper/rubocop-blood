@@ -1,0 +1,220 @@
+/// The cop registry as configuration resolution sees it: names and
+/// departments in registration order (`Registry.global`), `Badge` parsing
+/// and `Registry#qualified_cop_name`.
+///
+/// Core cops come from `vendor/rubocop/registry.json`, generated from the
+/// pinned gem (`ruby ruby/config_helper.rb --registry`). Plugins and
+/// required features add cops through the Ruby helper.
+namespace rn.config.registry
+
+pub struct Registry {
+    cops: Vec<CopMeta>
+    badges: Vec<Badge>
+    /// Each cop's position by its badge's name.
+    index: Map<str, u32>
+    departments: Vec<str>
+    unqualified: Set<str>
+}
+
+pub struct CopMeta {
+    name: str
+    min_ruby: Option<f64>
+    max_ruby: Option<f64>
+    /// `requires_gem` declarations: gem name and requirement strings.
+    gems: Vec<(str, Vec<str>)>
+    min_rails: Option<f64>
+    /// Registered for lazy loading and not loaded yet: the fields above are
+    /// unknown until the helper is asked.
+    lazy: bool
+}
+
+pub fn Registry.core() -> Registry {
+    let parsed: Option<std.json.Value> = (try std.json.Value.parse(rn.config.vendored.REGISTRY_JSON)).ok()
+    let registry: Option<Registry> = if parsed is .Some(json) { registry_from(json) } else { .None }
+    // The vendored file is part of the program, and valid.
+    assert registry.is_some()
+    move registry ?? Registry.from_parts([], [])
+}
+
+/// The registry the helper reported. A lazily registered core cop takes
+/// its metadata from the vendored registry (the same gem's classes).
+pub fn Registry.from_json(json: std.json.Value) -> Option<Registry> {
+    let registry = registry_from(json)?
+    let core = Registry.core()
+    for cop in mut registry.cops {
+        if cop.lazy && core.meta(cop.name) is .Some(meta) && meta.name == cop.name { cop = meta.to_owned() }
+    }
+    .Some(move registry)
+}
+
+priv fn registry_from(json: std.json.Value) -> Option<Registry> {
+    let departments = json_strings(json.get_view("departments")?)
+    let .Some(.List { items }) = json.get_view("cops") else { return .None }
+    let cops: Vec<CopMeta> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { cops.push(CopMeta.from_json(items.get(i))?) }
+    .Some(Registry.from_parts(move departments, move cops))
+}
+
+pub fn Registry.from_parts(move departments: Vec<str>, move cops: Vec<CopMeta>) -> Registry {
+    let badges = [Badge.parse(cop.name) for cop in cops]
+    let index: Map<str, u32> = Map.with_capacity(cops.len())
+    let unqualified: Set<str> = Set.new()
+    for i in 0..cops.len() {
+        index.insert(badges[i].to_s(), i.to_u32())
+        unqualified.insert(cops[i].name[after_last_slash(cops[i].name)..].clone())
+    }
+    unqualified.insert("RedundantCopDisableDirective")
+    Registry { cops, badges, index, departments, unqualified }
+}
+
+priv fn after_last_slash(name: str) -> u64 { std.bytes.rfind_byte(name, '/').map_or(0, { move slash => slash + 1 }) }
+
+/// A cop's metadata from JSON; `None` when it has no name.
+pub fn CopMeta.from_json(json: std.json.Value) -> Option<CopMeta> {
+    let name = json.get_view("name")?.as_str()?
+    let gems: Vec<(str, Vec<str>)> = []
+    if json.get_view("gems") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { gems.push((keys.get(i).clone(), json_strings(values.get(i)))) }
+    }
+    .Some(CopMeta {
+        name
+        min_ruby: json_f64(json, "min_ruby")
+        max_ruby: json_f64(json, "max_ruby")
+        gems
+        min_rails: json_f64(json, "min_rails")
+        lazy: json.get_view("lazy") is .Some(flag) && (flag.as_bool() ?? false)
+    })
+}
+
+priv fn json_f64(json: std.json.Value, key: str) -> Option<f64> { json.get_view(key)?.as_f64() }
+
+/// The strings of a JSON array.
+pub fn json_strings(json: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if json is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i).as_str() is .Some(s) { out.push(s) }
+        }
+    }
+    move out
+}
+
+/// Every registered cop, in registration order.
+pub fn Registry.names(r: Registry) -> Vec<str> { [cop.name.clone() for cop in r.cops] }
+
+pub fn Registry.departments(r: Registry) -> view Vec<str> { r.departments }
+
+/// A cop's position in the registry.
+pub fn Registry.position(r: Registry, name: str) -> Option<u32> {
+    // A name in its badge's own spelling needs no parsing.
+    match r.index.get_cloned_str(name) {
+        .Some(i) => .Some(i)
+        .None => r.index.get_cloned(Badge.parse(name).to_s())
+    }
+}
+
+pub fn Registry.meta(r: Registry, name: str) -> Option<view CopMeta> { r.cops.get_view(r.position(name)?.to_u64()) }
+
+pub fn Registry.contains(r: Registry, name: str) -> bool { r.position(name).is_some() }
+
+pub fn Registry.registered(r: Registry, badge: Badge) -> bool { r.index.contains(badge.to_s()) }
+
+/// `Registry#department?`.
+pub fn Registry.is_department(r: Registry, name: str) -> bool { r.departments.contains(name) }
+
+/// `Registry#contains_cop_matching?`: a cop's qualified name or its
+/// department is among `names`.
+pub fn Registry.contains_cop_matching(r: Registry, names: [str]) -> bool {
+    names.any({ name => r.index.contains(name) || r.badges.any({ badge => badge.in_department(name) }) })
+}
+
+/// `AmbiguousCopName`: its message.
+pub struct Ambiguous { message: str }
+
+/// `Registry#qualified_cop_name`. Warnings go to `warnings` as
+/// `(path, message)`; the caller prints `"#{smart_path}: Warning: #{message}"`.
+pub fn Registry.qualified_cop_name(r: Registry, name: str, path: str, mut warnings: Vec<(str, str)>, correct_namespace: bool) -> Result<str, Ambiguous> {
+    let badge = Badge.parse(name)
+    if !badge.qualified() && r.unqualified.contains(name) {
+        let fix = if path.ends_with(".rb") { " Run `rubocop -a --only Migration/DepartmentName` to fix." } else { "" }
+        warnings.push((path.clone(), "no department given for ${name}.${fix}"))
+    }
+    if r.registered(badge) || badge.qualified() && !correct_namespace { return .Ok(name.clone()) }
+    let potential = r.qualify_badge(badge)
+    match potential.len() {
+        0 => .Ok(name.clone())
+        1 => {
+            let real = potential[0].to_s()
+            if !badge.matches(potential[0]) {
+                warnings.push((path.clone(), "${badge.to_s()} has the wrong namespace - replace it with ${real}"))
+            }
+            .Ok(real)
+        }
+        _ => {
+            let options = std.text.join([b.to_s() for b in potential], " or ")
+            .Err(Ambiguous { message: "Ambiguous cop name `${badge.to_s()}` used in ${path} needs department qualifier. Did you mean ${options}?" })
+        }
+    }
+}
+
+/// `Registry#qualify_badge`.
+priv fn Registry.qualify_badge(r: Registry, badge: Badge) -> Vec<Badge> {
+    let everywhere = [Badge { department: .Some(d.clone()), cop_name: badge.cop_name.clone() } for d in r.departments]
+    [b.clone() for b in everywhere if r.registered(b)]
+}
+
+/// A parsed `Cop::Badge`.
+@derive(Eq)
+pub struct Badge {
+    department: Option<str>
+    cop_name: str
+}
+
+/// `Badge.parse`: splits on `/` and camel-cases each part.
+pub fn Badge.parse(identifier: str) -> Badge {
+    let parts = [camel_case(part) for part in identifier.split("/")]
+    // Ruby's split drops trailing empty strings.
+    while parts.len() > 1 && parts[parts.len() - 1].is_empty() { parts.truncate(parts.len() - 1) }
+    let cop_name = parts[parts.len() - 1].clone()
+    parts.truncate(parts.len() - 1)
+    Badge { department: if parts.is_empty() { .None } else { .Some(std.text.join(parts, "/")) }, cop_name }
+}
+
+/// `Badge.camel_case`: `line_length` is `LineLength`.
+priv fn camel_case(part: str) -> str {
+    if part == "rspec" { return "RSpec" }
+    let out: Vec<u8> = Vec.with_capacity(part.len())
+    let capital = true
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if c == '_' && i + 1 < part.len() && std.text.is_ascii_lower(part.byte(i + 1)) {
+            capital = true
+            continue
+        }
+        out.push(if capital { std.text.ascii_upper(c) } else { c })
+        capital = false
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn Badge.qualified(badge: Badge) -> bool { badge.department.is_some() }
+
+pub fn Badge.in_department(badge: Badge, name: str) -> bool { badge.department is .Some(department) && department == name }
+
+/// `Badge#match_name?`: the list names the cop or its department.
+pub fn Badge.match_name(badge: Badge, given: [str]) -> bool {
+    let whole = badge.to_s()
+    given.any({ name => name == whole || badge.in_department(name) })
+}
+
+/// `Badge#match?`.
+pub fn Badge.matches(badge: Badge, other: Badge) -> bool {
+    badge.cop_name == other.cop_name && (!badge.qualified() || badge.department == other.department)
+}
+
+pub fn Badge.to_s(badge: Badge) -> str {
+    match badge.department {
+        .Some(department) => "${department}/${badge.cop_name}"
+        .None => badge.cop_name.clone()
+    }
+}

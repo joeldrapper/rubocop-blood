@@ -1,0 +1,127 @@
+namespace rn.cops.lint_inherit_exception
+
+pub const COP_NAME: str = "Lint/InheritException"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintInheritException), notes: "Parser left siblings rebuilt on Prism; zero diffs on the spec corpus, 10 real-world runs, EnforcedStyle runtime_error and adversarial sibling shapes; -a/-A autocorrect verified; UseProjectIndex goes to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // With the index, upstream follows inheritance through other files too.
+    if config.is_on_for_all_cops("UseProjectIndex") { return .Err("AllCops: UseProjectIndex") }
+    let base_class = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "standard_error" => "StandardError"
+        "runtime_error" => "RuntimeError"
+        style => return .Err("unsupported EnforcedStyle ${style}")
+    }
+    .Ok(.LintInheritException(Box.new(Configured { base_class })))
+}
+
+pub struct Configured {
+    /// The class to inherit from instead.
+    base_class: str
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ClassNode) {
+        let .Some(class) = nodes.node(id).as_class_node() else { continue }
+        let .Some(superclass) = class.superclass() else { continue }
+        if !is_exception(superclass) { continue }
+        // `::Exception` can only be Ruby's.
+        if superclass.kind() == .ConstantReadNode && follows_own_exception(nodes, id) { continue }
+        offenses.push(cop.offense(superclass))
+    }
+    for (_, call) in nodes.calls_to([b"new"]) {
+        if inherited_by_new(call) is .Some(superclass) { offenses.push(cop.offense(superclass)) }
+    }
+    move offenses
+}
+
+priv fn Configured.offense(cop: Configured, superclass: prism.Node) -> rn.offense.Offense {
+    let range = superclass.location()
+    let edit = rn.offense.Edit.replace(range.start(), range.end(), std.bytes.of_str(cop.base_class))
+    rn.offense.Offense.warning(COP_NAME, "Inherit from `${cop.base_class}` instead of `Exception`.", range.start(), range.end()).corrected_by([move edit])
+}
+
+/// `exception_class?`
+priv fn is_exception(node: prism.Node) -> bool { rn.shapes.is_global_const(node, [b"Exception"]) }
+
+/// The superclass in `Class.new(Exception)`.
+priv fn inherited_by_new(call: prism.CallNode) -> Option<prism.Node> {
+    if call.is_safe_navigation() { return .None }
+    if !rn.shapes.is_global_const(call.receiver()?, [b"Class"]) { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || !is_exception(arguments.at(0)) { return .None }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+    .Some(arguments.at(0))
+}
+
+/// `inherit_exception_class_with_omitted_namespace?`: whether a left sibling of
+/// the class in Parser's tree is a class or module called `Exception`.
+priv fn follows_own_exception(nodes: rn.cops.nodes.NodeIndex, class: u32) -> bool {
+    let child = class
+    let .Some(parent) = nodes.parent(child) else { return false }
+    // Parser has no node for a body of one statement.
+    while is_transparent(nodes.node(parent)) {
+        let .Some(outer) = nodes.parent(parent) else { return false }
+        child = parent
+        parent = outer
+    }
+    match nodes.kind(parent) {
+        .StatementsNode | .ClassNode | .ModuleNode | .SingletonClassNode | .IfNode | .CaseNode | .CaseMatchNode | .WhenNode | .WhileNode | .UntilNode | .ForNode | .AndNode | .OrNode | .RangeNode | .AssocNode | .ArrayNode => defines_exception_before(nodes, parent, child)
+        // Upstream's siblings of an argument start with the receiver.
+        .ArgumentsNode => {
+            if defines_exception_before(nodes, parent, child) { return true }
+            let .Some(call) = nodes.parent(parent) else { return false }
+            nodes.kind(call) == .CallNode && defines_exception(nodes.node(call + 1))
+        }
+        // An `unless` has its `else` before its body.
+        .UnlessNode => {
+            let .Some(unless) = nodes.node(parent).as_unless_node() else { return false }
+            if child == unless.predicate().index() { return false }
+            if defines_exception(unless.predicate()) { return true }
+            unless.else_clause() is .Some(clause) && clause.as_node().index() != child && defines_exception(clause.as_node())
+        }
+        // The body of an `ensure` has the whole `rescue` before it.
+        .BeginNode => {
+            let .Some(block) = nodes.node(parent).as_begin_node() else { return false }
+            if nodes.kind(child) == .EnsureNode && block.rescue_clause().is_some() { return false }
+            defines_exception_before(nodes, parent, child)
+        }
+        _ => false
+    }
+}
+
+/// Whether Parser has the node's only statement, or its body, in its place.
+priv fn is_transparent(node: prism.Node) -> bool {
+    match node.kind() {
+        .ElseNode | .EnsureNode => true
+        .StatementsNode => node.as_statements_node() is .Some(statements) && statements.body().len() == 1
+        _ => false
+    }
+}
+
+/// Whether a child of `parent` before `child` is a class or module called
+/// `Exception`.
+priv fn defines_exception_before(nodes: rn.cops.nodes.NodeIndex, parent: u32, child: u32) -> bool {
+    let sibling = parent + 1
+    while sibling < child {
+        if defines_exception(nodes.node(sibling)) { return true }
+        sibling = nodes.end(sibling)
+    }
+    false
+}
+
+/// `exception_class?(sibling.identifier)`
+priv fn defines_exception(node: prism.Node) -> bool {
+    match node.kind() {
+        .ClassNode => node.as_class_node() is .Some(class) && is_exception(class.constant_path())
+        .ModuleNode => node.as_module_node() is .Some(module) && is_exception(module.constant_path())
+        .SingletonClassNode => node.as_singleton_class_node() is .Some(class) && is_exception(class.expression())
+        .StatementsNode => node.as_statements_node() is .Some(statements) && statements.body().len() == 1 && defines_exception(statements.body().at(0))
+        .ElseNode => node.as_else_node() is .Some(clause) && clause.statements() is .Some(statements) && defines_exception(statements.as_node())
+        _ => false
+    }
+}

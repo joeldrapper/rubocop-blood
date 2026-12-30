@@ -1,0 +1,334 @@
+namespace rn.cops.layout_line_length
+
+pub const COP_NAME: str = "Layout/LineLength"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: .Verified, native: .Some(.LayoutLineLength), notes: "0 diffs (offenses and correction edits): full harness (10 repo variants, 4 spec suites); spec suite; rails, discourse, mastodon, sinatra, rubocop-rspec with default config; rails, discourse, mastodon with Max 80 plus AllowURI/AllowQualifiedName false, AllowHeredoc list and false, AllowedPatterns (string and regexp), SplitStrings, AllowCopDirectives false, AllowRBSInlineAnnotation, tabs (IndentationWidth 4), URISchemes with ftp. A `mailto:` URI that `URI::MailTo` rejects makes upstream error out; here it is just not a URI. In a binary source a high byte matches no character class (U+0378 stand-in), and a fixed-UTF-8 AllowedPattern on a long line with high bytes raises Encoding::CompatibilityError, ending the check, as upstream. A heredoc opened on the last code line with a body line `__END__` cuts `processed_source.lines` there (later lines unchecked), and a breakable call/array/hash/def further down the body raises NoMethodError (`nil.length` in `CheckLineBreakable`), as upstream" }
+
+pub const AUTOCORRECTS: bool = true
+
+const QUALIFIED_NAME: str = "\\b(?:[A-Z][A-Za-z0-9_]*::)+[A-Za-z_][A-Za-z0-9_]*\\b"
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let max = match options.get("Max") {
+        .Some(.Int(max)) => max
+        .Some(other) => return .Err("unsupported Max ${other.inspect()}")
+        .None => return .Err("unsupported Max nil")
+    }
+    .Ok(.LayoutLineLength(Box.new(Configured {
+        max,
+        tab_width: rn.cops.util.options.tab_width(options, config)?,
+        patterns: [Pattern.new(regexp) for regexp in rn.cops.util.allowed_patterns(options)?],
+        heredocs: allowed_heredocs(options)?,
+        uri: if options.is_on("AllowURI") { .Some(rn.cops.layout_line_length.uri.UriMatcher.new(options.get("URISchemes"))?) } else { .None },
+        qualified_name: if options.is_on("AllowQualifiedName") { .Some(rx.ruby(QUALIFIED_NAME, 0)) } else { .None },
+        rbs_annotations: options.is_on("AllowRBSInlineAnnotation"),
+        directives: allow_directives(options),
+        split_strings: options.is_on("SplitStrings"),
+        compact_arrays: enforces(config, "Layout/SpaceInsideArrayLiteralBrackets", "compact"),
+        indent: rn.cops.mixins.alignment.configured_indentation_width(options, config)?,
+        endless_methods: enforces(config, "Style/EndlessMethod", "require_always"),
+    })))
+}
+
+pub struct Configured {
+    pub max: i64
+    /// `tab_indentation_width`.
+    tab_width: i64
+    patterns: Vec<Pattern>
+    heredocs: AllowedHeredocs
+    /// Set with `AllowURI`.
+    uri: Option<rn.cops.layout_line_length.uri.UriMatcher>
+    /// Set with `AllowQualifiedName`.
+    qualified_name: Option<rx.Regex>
+    rbs_annotations: bool
+    directives: bool
+    pub split_strings: bool
+    /// `compact_array_brackets_enforced?`.
+    pub compact_arrays: bool
+    /// `EndlessMethodRewriter#configured_indentation_width`.
+    pub indent: i64
+    /// `require_endless_methods?`.
+    pub endless_methods: bool
+}
+
+/// One of `allowed_pattern_regexps`.
+@derive(Copy)
+struct Pattern {
+    regexp: rx.Regex
+    /// Whether Ruby gives it a fixed UTF-8 encoding.
+    fixed_utf8: bool
+}
+
+priv fn Pattern.new(source: rn.config.value.Regexp) -> Pattern needs { rx.Cache } {
+    let extended = source.options & rn.config.value.Regexp.EXTENDED != 0
+    let encoded = source.options & rn.config.value.Regexp.NOENCODING == 0
+    Pattern { regexp: rx.ruby(source.source, source.options), fixed_utf8: encoded && rn.cops.util.fixed_utf8(source.source, extended) }
+}
+
+/// `AllowHeredoc`.
+enum AllowedHeredocs {
+    Never
+    Always
+    /// A list: `include?` looks for the whole delimiter.
+    Delimiters(Vec<str>)
+    /// A string: `include?` looks for the delimiter anywhere in it.
+    Within(str)
+}
+
+priv fn allowed_heredocs(options: rn.config.config.CopConfig) -> Result<AllowedHeredocs, str> {
+    match options.get("AllowHeredoc") {
+        .None | .Some(.Nil | .Bool(false)) => .Ok(.Never)
+        .Some(.Bool(true)) => .Ok(.Always)
+        .Some(.Str(text)) => .Ok(.Within(text.clone()))
+        .Some(.Array(list)) => {
+            let delimiters: Vec<str> = []
+            for item in list {
+                if item is .Str(delimiter) { delimiters.push(delimiter.clone()) }
+            }
+            .Ok(.Delimiters(move delimiters))
+        }
+        .Some(other) => .Err("unsupported AllowHeredoc ${other.inspect()}")
+    }
+}
+
+/// `allow_cop_directives?`: the old name of the option wins.
+priv fn allow_directives(options: rn.config.config.CopConfig) -> bool {
+    match options.get("IgnoreCopDirectives") {
+        .None | .Some(.Nil) => options.is_on("AllowCopDirectives")
+        .Some(value) => value.truthy()
+    }
+}
+
+/// Whether `cop` is enabled with this `EnforcedStyle`.
+priv fn enforces(config: rn.config.config.Config, cop: str, style: str) -> bool {
+    config.for_cop(cop) is .Some(options) && options.is_on("Enabled") && options.str("EnforcedStyle") is .Some(enforced) && enforced == style
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache, std.sys.Env } {
+    let source = file.source
+    let count = rn.cops.util.processed_lines_len(file)
+    let long = cop.long_lines(source, count)
+    let cut = lines_are_cut(file, count)
+    if long.is_empty() && !cut { return [] }
+
+    let comments = rn.directives.comments.comments(file.parse)
+    let heredocs = rn.cops.layout_line_length.heredocs.Heredocs.of(file)
+    // RuboCop looks for places to break in the AST callbacks, which can raise
+    // when lines are cut. Otherwise that can wait for an offense to need them.
+    let breaks: Option<Map<u64, rn.cops.layout_line_length.breaks.Break>> = .None
+    if cut { breaks = .Some(rn.cops.layout_line_length.breaks.find(cop, file, heredocs, comments, count)) }
+
+    let offenses: Vec<rn.offense.Offense> = []
+    if long.is_empty() { return offenses }
+    let endless = endless_methods(file)
+    let reported: Set<(u64, u64)> = Set.new()
+    for line in long {
+        let .Some(allowed) = cop.matches_pattern(line.text, source.encoding().is_binary()) else {
+            file.cop_error_at_end(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "Encoding::CompatibilityError", message: "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)" })
+            return offenses
+        }
+        if allowed || (line.number == 0 && line.text.starts_with("#!")) || cop.in_permitted_heredoc(heredocs, line.number) { continue }
+
+        let method = endless.get_cloned(line.number)
+        let excess = Excess { column: cop.highlight_start(line.text), length: line.length }
+        if method.is_none() {
+            let comment = comment_on(comments, source, line.number)
+            let .Some(found) = cop.excess(line, comment.map({ move c => c.text(source.raw) })) else { continue }
+            excess = found
+        }
+        let (begin, end) = excess.range(source, line.number)
+        if !reported.insert((begin, end)) { continue }
+        let offense = rn.offense.Offense.new(COP_NAME, "Line is too long. [${excess.length}/${cop.max}]", begin, end)
+
+        if method is .Some(def) {
+            if rn.cops.layout_line_length.endless.rewrite(cop, source, heredocs, def) is .Some(edit) { offense = offense.corrected_by([move edit]) }
+        } else {
+            if breaks.is_none() { breaks = .Some(rn.cops.layout_line_length.breaks.find(cop, file, heredocs, comments, count)) }
+            if breaks is .Some(by_line) && by_line.get_view(line.number) is .Some(place) && place.corrector(cop.max, source) is .Some(corrector) {
+                offense = offense.corrected_with(move corrector)
+            }
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+struct Line {
+    /// 0-based.
+    number: u64
+    text: str
+    /// `line_length`: in characters, tabs in the indentation expanded.
+    length: i64
+}
+
+/// The lines longer than `Max`.
+priv fn Configured.long_lines(cop: Configured, source: rn.source.SourceFile, count: u64) -> Vec<Line> {
+    let long: Vec<Line> = []
+    for number in 0..count {
+        let bytes = line_bytes(source, number)
+        // No character is shorter than a byte.
+        let widest = if bytes.starts_with(b"\t") { std.num.max(cop.tab_width, 1) } else { 1 }
+        if bytes.len().to_i64() * widest <= cop.max { continue }
+        let text = line_text(source, number)
+        let length = rn.cops.mixins.line_length_help.line_length(text, cop.tab_width)
+        if length > cop.max { long.push(Line { number, text: move text, length }) }
+    }
+    move long
+}
+
+/// The raw bytes of a line, its line break included.
+priv fn line_bytes(source: rn.source.SourceFile, number: u64) -> [u8] {
+    let lines = source.line_index()
+    let end = if number + 1 < lines.line_count() { lines.line_start(number + 1) } else { source.raw.len() }
+    source.raw[lines.line_start(number)..end]
+}
+
+/// `processed_source.lines[number]`. The lines of a binary (ASCII-8BIT) source
+/// are byte strings: lengths and match offsets count bytes, and a non-ASCII one
+/// becomes a character in no character class.
+priv fn line_text(source: rn.source.SourceFile, number: u64) -> str {
+    if !source.encoding().is_binary() { return source.line_text(number) }
+    let start = source.line_index().line_start(number)
+    rn.cops.util.bytes_as_chars(source.raw[start..rn.cops.util.line_end_of(source.raw, start)])
+}
+
+/// Whether a line has more than `max` characters, a tab being one.
+pub fn exceeds(source: rn.source.SourceFile, number: u64, max: i64) -> bool {
+    line_bytes(source, number).len().to_i64() > max && line_text(source, number).char_count().to_i64() > max
+}
+
+/// Whether `processed_source.lines` stops, at a line `__END__` in a heredoc,
+/// before a node may start.
+priv fn lines_are_cut(file: rn.cops.FileContext, count: u64) -> bool {
+    if count >= file.source.line_count() { return false }
+    match file.parse.data_loc() {
+        .Some(data) => file.source.line_index().line_of(data.start()) != count
+        .None => true
+    }
+}
+
+/// `endless_methods_by_line`: the last to start on each line.
+priv fn endless_methods(file: rn.cops.FileContext) -> Map<u64, prism.DefNode> {
+    let nodes = file.nodes()
+    let methods: Map<u64, prism.DefNode> = Map.new()
+    for id in nodes.ids_of(.DefNode) {
+        if nodes.node(id).as_def_node() is .Some(def) && def.equal_loc().is_some() {
+            methods.insert(rn.cops.util.line0(file.source, def.location().start()), def)
+        }
+    }
+    move methods
+}
+
+/// `matches_allowed_pattern?`. A line of a binary source with non-ASCII bytes
+/// is incompatible with a fixed-UTF-8 pattern: `match?` raises (`.None`), which
+/// ends `on_investigation_end` (no node: no line or column). The offenses of
+/// earlier lines stay.
+priv fn Configured.matches_pattern(cop: Configured, text: str, binary: bool) -> Option<bool> needs { rx.Cache } {
+    let incompatible = binary && !text.is_ascii()
+    for pattern in cop.patterns {
+        if incompatible && pattern.fixed_utf8 { return .None }
+        if pattern.regexp.is_match(text) { return .Some(true) }
+    }
+    .Some(false)
+}
+
+/// `line_in_permitted_heredoc?`.
+priv fn Configured.in_permitted_heredoc(cop: Configured, heredocs: rn.cops.layout_line_length.heredocs.Heredocs, line: u64) -> bool {
+    if cop.heredocs is .Never { return false }
+    std.slice.any(heredocs.bodies, { body => body.first <= line && line < body.last && match cop.heredocs {
+        .Never => false
+        .Always => true
+        .Delimiters(list) => list.contains(body.delimiter)
+        .Within(text) => text.contains(body.delimiter)
+    } })
+}
+
+/// `processed_source.comment_at_line`: the last comment to start on the line.
+pub fn comment_on(comments: [rn.directives.comments.Comment], source: rn.source.SourceFile, line: u64) -> Option<rn.directives.comments.Comment> {
+    let lines = source.line_index()
+    let after = std.slice.partition_point(comments, { comment => lines.line_of(comment.begin) <= line })
+    if after == 0 || lines.line_of(comments[after - 1].begin) != line { return .None }
+    .Some(comments[after - 1])
+}
+
+/// The part of a line to report: from `column` to `length`, which the message
+/// shows.
+@derive(Copy)
+struct Excess {
+    column: i64
+    length: i64
+}
+
+/// The byte range. A line with tabs can reach past its own end here.
+priv fn Excess.range(excess: Excess, source: rn.source.SourceFile, line: u64) -> (u64, u64) {
+    let lines = source.line_index()
+    let begin = lines.char_offset(lines.line_start(line)).to_i64() + excess.column
+    let end = begin + std.num.max(excess.length - excess.column, 0)
+    (rn.cops.util.byte_at_char(source, std.num.max(begin, 0).to_u64()), rn.cops.util.byte_at_char(source, std.num.max(end, 0).to_u64()))
+}
+
+/// What to report of a long line, unless its comment, or a URI or a qualified
+/// name at its end, excuses it.
+priv fn Configured.excess(cop: Configured, line: Line, comment: Option<[u8]>) -> Option<Excess> needs { rx.Cache } {
+    if comment is .Some(text) {
+        if cop.rbs_annotations && is_rbs_annotation(text) { return .None }
+        if cop.directives && rn.directives.directive.DirectiveComment.new(.None, text.to_vec(), 0).is_directive() {
+            // `check_directive_line`
+            let length = length_without_directive(line.text)
+            return if length <= cop.max { .None } else { .Some(Excess { column: cop.max, length }) }
+        }
+    }
+    let uri = cop.excessive_range(line.text, cop.last_uri(line.text))
+    let name = cop.excessive_range(line.text, cop.last_qualified_name(line.text))
+    // `allowed_combination?`
+    if (uri.is_some() || name.is_some()) && cop.runs_to_end(uri, line) && cop.runs_to_end(name, line) { return .None }
+    let range = if uri.is_some() { uri } else { name }
+    let column = match range {
+        .Some((begin, end)) if begin < cop.max => end
+        _ => cop.highlight_start(line.text)
+    }
+    .Some(Excess { column, length: line.length })
+}
+
+/// `comment.text.start_with?(/#:|#\[.+\]|#\|/)`.
+priv fn is_rbs_annotation(text: [u8]) -> bool {
+    if text.starts_with(b"#:") || text.starts_with(b"#|") { return true }
+    if !text.starts_with(b"#[") { return false }
+    let line_end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    line_end > 3 && std.bytes.find_byte(text, 3, line_end, ']') < line_end
+}
+
+/// `line_length_without_directive`.
+priv fn length_without_directive(line: str) -> i64 {
+    std.text.from_utf8_lossy(rn.cops.util.rstrip(rn.directives.directive.before_comment(line))).char_count().to_i64()
+}
+
+priv fn Configured.last_uri(cop: Configured, line: str) -> Option<(u64, u64)> needs { rx.Cache } { cop.uri?.last_match(line) }
+
+priv fn Configured.last_qualified_name(cop: Configured, line: str) -> Option<(u64, u64)> needs { rx.Cache } {
+    let regexp = cop.qualified_name?
+    if !line.contains("::") { return .None }
+    let last: Option<(u64, u64)> = .None
+    for name in regexp.find_iter(line) { last = .Some(name) }
+    last
+}
+
+/// `find_excessive_range` for a match (bytes) in `line`: its columns, unless
+/// it ends before `Max`.
+priv fn Configured.excessive_range(cop: Configured, line: str, found: Option<(u64, u64)>) -> Option<(i64, i64)> {
+    let (start, end) = found?
+    let tabs = rn.cops.mixins.line_length_help.indentation_difference(line, cop.tab_width)
+    let begin = line[..start].char_count().to_i64() + tabs
+    let end = line[..rn.cops.layout_line_length.uri.extended_end(line, end)].char_count().to_i64() + tabs
+    if begin < cop.max && end < cop.max { .None } else { .Some((begin, end)) }
+}
+
+/// `allowed_position?`, true without a range.
+priv fn Configured.runs_to_end(cop: Configured, range: Option<(i64, i64)>, line: Line) -> bool {
+    match range {
+        .Some((begin, end)) => begin < cop.max && end == line.length
+        .None => true
+    }
+}
+
+priv fn Configured.highlight_start(cop: Configured, line: str) -> i64 { std.num.max(cop.max - rn.cops.mixins.line_length_help.indentation_difference(line, cop.tab_width), 0) }

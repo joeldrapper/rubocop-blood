@@ -1,0 +1,152 @@
+namespace rn.cops.style_reduce_to_hash
+
+pub const COP_NAME: str = "Style/ReduceToHash"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleReduceToHash), notes: "zero diffs (offenses, -a, -A): spec corpus, 5 repos (default + src), TargetRubyVersion 2.5/2.6/2.7/3.3/3.4, adversarial set incl. CRLF, BOM, ISO-8859-1, tabs, heredocs, numblocks, `&.`; no cop options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleReduceToHash(Box.new(Configured { ruby: config.target_ruby_version(), it_block: config.it_block() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    ruby: f64
+    /// Whether Parser reads `it` as a local variable (`Config#it_block`).
+    it_block: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"inject", b"reduce", b"each_with_object"]) {
+        let .Some(fold) = cop.fold(call) else { continue }
+        if cop.is_correctable(fold.key, fold) && cop.is_correctable(fold.value, fold) && offense(call, fold, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A call that builds a hash: `each_with_object({}) { |x, h| h[k] = v }`, or
+/// `inject({}) { |h, x| h[k] = v; h }`.
+@derive(Copy)
+struct Fold {
+    /// `inject` or `reduce`, whose block takes and returns the hash.
+    is_reduce: bool
+    /// The block's name for the hash.
+    hash: [u8]
+    /// The parameter for the element. `None` in a numblock.
+    element: Option<prism.Node>
+    assignment: prism.Node
+    /// The hash at the end of an `inject` block.
+    result: Option<prism.Node>
+    key: prism.Node
+    value: prism.Node
+}
+
+/// `each_with_object_to_hash?` and `inject_to_hash?`
+priv fn Configured.fold(cop: Configured, call: prism.CallNode) -> Option<Fold> {
+    let method = call.name().as_slice()
+    let is_reduce = method == b"inject" || method == b"reduce"
+    if !is_reduce && method != b"each_with_object" { return .None }
+    let block = rn.shapes.literal_block(call)?
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || !arguments.at(0).as_hash_node()?.elements().is_empty() { return .None }
+
+    let statements = block.body()?.as_statements_node()?.body()
+    if statements.len() != (if is_reduce { 2 } else { 1 }) { return .None }
+    let (hash, element) = cop.parameters(block, is_reduce)?
+    let result: Option<prism.Node> = .None
+    if is_reduce {
+        if statements.at(1).as_local_variable_read_node()?.name().as_slice() != hash { return .None }
+        result = .Some(statements.at(1))
+    }
+    let (key, value) = hash_assignment(statements.at(0), hash)?
+    .Some(Fold { is_reduce, hash, element, assignment: statements.at(0), result, key, value })
+}
+
+/// The block's name for the hash and its parameter for the element, of two
+/// plain ones.
+priv fn Configured.parameters(cop: Configured, block: prism.BlockNode, hash_first: bool) -> Option<([u8], Option<prism.Node>)> {
+    let params = block.parameters()?
+    if params.as_numbered_parameters_node() is .Some(numbered) {
+        if cop.ruby < 2.7 || numbered.maximum() != 2 { return .None }
+        return if hash_first { .Some((b"_1", .None)) } else { .Some((b"_2", .None)) }
+    }
+    let outer = params.as_block_parameters_node()?
+    if !outer.locals().is_empty() { return .None }
+    let inner = outer.parameters()?
+    let requireds = inner.requireds()
+    if requireds.len() != 2 || !rn.cops.util.block_argument.only_requireds(inner) { return .None }
+    let first = requireds.at(0).as_required_parameter_node()?.name().as_slice()
+    let second = requireds.at(1).as_required_parameter_node()?.name().as_slice()
+    if hash_first { .Some((first, .Some(requireds.at(1)))) } else { .Some((second, .Some(requireds.at(0)))) }
+}
+
+/// `(send (lvar hash) :[]= $_key $_value)`
+priv fn hash_assignment(node: prism.Node, hash: [u8]) -> Option<(prism.Node, prism.Node)> {
+    let call = node.as_call_node()?
+    if call.is_safe_navigation() || call.name().as_slice() != b"[]=" || call.block().is_some() { return .None }
+    if call.receiver()?.as_local_variable_read_node()?.name().as_slice() != hash { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 2 { return .None }
+    .Some((arguments.at(0), arguments.at(1)))
+}
+
+/// Whether the key or value can move into a `to_h` block: it does not use the
+/// hash (`accumulator_used_in_expressions?`), holds no other fold
+/// (`nested_match?`), and has no heredoc to renumber
+/// (`heredoc_in_inject_numblock?`).
+priv fn Configured.is_correctable(cop: Configured, expression: prism.Node, fold: Fold) -> bool {
+    let renumbers = fold.is_reduce && fold.element.is_none()
+    for id in expression.index()..expression.end() {
+        let node = expression.t.at(id)
+        let obstructs = match node.kind() {
+            .LocalVariableReadNode => rn.cops.util.block_argument.is_read(node, fold.hash)
+            .ItLocalVariableReadNode => cop.it_block && fold.hash == b"it"
+            .CallNode => node.as_call_node() is .Some(call) && cop.fold(call).is_some()
+            .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode => renumbers && rn.cops.util.heredoc.is_heredoc(node)
+            _ => false
+        }
+        if obstructs { return false }
+    }
+    true
+}
+
+/// `register_offense`
+priv fn offense(call: prism.CallNode, fold: Fold, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let selector = call.message_loc()?
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.replace(selector.start(), rn.shapes.send_range(call).1, b"to_h".to_vec())]
+    if fold.element is .Some(element) {
+        let params = rn.shapes.literal_block(call)?.parameters()?.location()
+        edits.push(rn.offense.Edit.replace(params.start(), params.end(), std.bytes.of_str("|${text_of(element, source)}|")))
+    }
+    let assignment = fold.assignment.location()
+    let pair = "[${element_source(fold.key, source)}, ${element_source(fold.value, source)}]"
+    // `adjusted_source` has the element first, by plain text substitution.
+    if fold.is_reduce && fold.element.is_none() { pair = "[${element_source(fold.key, source).replace("_2", "_1")}, ${element_source(fold.value, source).replace("_2", "_1")}]" }
+    edits.push(rn.offense.Edit.replace(assignment.start(), assignment.end(), std.bytes.of_str(pair)))
+    if fold.result is .Some(result) { edits.push(rn.offense.Edit.remove(before_result(source.raw, result.location().start()), result.location().end())) }
+
+    let message = "Use `to_h { ... }` instead of `${std.text.from_utf8_lossy(call.name().as_slice())}`."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, selector.start(), selector.end()).corrected_by(move edits))
+}
+
+/// `element_source`: the expression as an element of an array.
+priv fn element_source(node: prism.Node, source: rn.source.SourceFile) -> str {
+    let text = text_of(node, source)
+    if rn.cops.util.expression.is_command_call(node) || rn.cops.util.expression.is_assignment(node) || node.kind() == .RescueModifierNode { return "($text)" }
+    if node.as_array_node() is .Some(array) && array.opening_loc().is_none() { return "[$text]" }
+    move text
+}
+
+priv fn text_of(node: prism.Node, source: rn.source.SourceFile) -> str { source.text(node.location().start(), node.location().end()) }
+
+/// The start of `accumulator_range`, which takes in the space and the `;` before
+/// the result.
+priv fn before_result(src: [u8], start: u64) -> u64 {
+    let at = rn.cops.util.range_help.space_left(src, start)
+    if at == 0 || src[at - 1] != ';' { return at }
+    at -= 1
+    while at > 0 && (src[at - 1] == ' ' || src[at - 1] == '\t') { at -= 1 }
+    at
+}

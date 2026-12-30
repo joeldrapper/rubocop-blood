@@ -1,0 +1,167 @@
+namespace rn.cops.style_nested_modifier
+
+pub const COP_NAME: str = "Style/NestedModifier"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNestedModifier), notes: "no options; zero diffs: spec corpus, real-world corpus (default and own configs), autocorrect -a/-A (repos and rubocop spec suite); setter operands (`a.b = 1` -> `(a.b=(1))`) and the `defined? a && b` correction reproduced" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleNestedModifier(Box.new(Configured {})))
+}
+
+/// The cop has no options.
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    let ignored: Vec<(u64, u64)> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode, .WhileNode, .UntilNode]) {
+        let .Some(outer) = Modifier.of(nodes.node(id)) else { continue }
+        let .Some(inner) = outer.nested() else { continue }
+        if rn.cops.util.conditional.is_guard(nodes, id) { continue }
+        // `part_of_ignored_node?`
+        if ignored.any({ range => range.0 <= inner.begin && range.1 >= inner.end }) { continue }
+        let offense = rn.offense.Offense.new(COP_NAME, "Avoid using nested modifiers.", inner.keyword.start(), inner.keyword.end())
+        if inner.kind != .Loop && outer.kind != .Loop {
+            let edit = rn.offense.Edit.replace(inner.keyword.start(), outer.predicate.location().end(), new_expression(inner, outer))
+            offense = offense.corrected_by([move edit])
+        }
+        offenses.push(move offense)
+        ignored.push((inner.begin, inner.end))
+    }
+    move offenses
+}
+
+@derive(Copy, Eq)
+enum Kind {
+    If
+    Unless
+    Loop
+}
+
+/// A conditional or a loop in modifier form.
+@derive(Copy)
+struct Modifier {
+    kind: Kind
+    keyword: prism.Location
+    predicate: prism.Node
+    statements: Option<prism.StatementsNode>
+    begin: u64
+    end: u64
+}
+
+priv fn Modifier.of(node: prism.Node) -> Option<Modifier> {
+    let (begin, end) = (node.location().start(), node.location().end())
+    if node.as_if_node() is .Some(n) {
+        let keyword = n.if_keyword_loc()?
+        if keyword.as_slice() != b"if" || n.end_keyword_loc().is_some() { return .None }
+        return .Some(Modifier { kind: .If, keyword, predicate: n.predicate(), statements: n.statements(), begin, end })
+    }
+    if node.as_unless_node() is .Some(n) {
+        if n.end_keyword_loc().is_some() { return .None }
+        return .Some(Modifier { kind: .Unless, keyword: n.unless_keyword_loc(), predicate: n.predicate(), statements: n.statements(), begin, end })
+    }
+    if node.as_while_node() is .Some(n) {
+        if n.is_begin_modifier() || n.end_keyword_loc().is_some() { return .None }
+        return .Some(Modifier { kind: .Loop, keyword: n.while_keyword_loc(), predicate: n.predicate(), statements: n.statements(), begin, end })
+    }
+    let n = node.as_until_node()?
+    if n.is_begin_modifier() || n.end_keyword_loc().is_some() { return .None }
+    .Some(Modifier { kind: .Loop, keyword: n.until_keyword_loc(), predicate: n.predicate(), statements: n.statements(), begin, end })
+}
+
+/// The modifier whose parent this one is.
+priv fn Modifier.nested(outer: Modifier) -> Option<Modifier> {
+    let body = outer.statements?.body()
+    if body.len() == 1 { Modifier.of(body.at(0)) } else { .None }
+}
+
+/// `new_expression`.
+priv fn new_expression(inner: Modifier, outer: Modifier) -> Vec<u8> {
+    let joins_with_and = outer.kind == .If
+    let text = if joins_with_and { b"if ".to_vec() } else { b"unless ".to_vec() }
+    let left = operand(outer.predicate)
+    // `left_hand_operand`
+    let is_low = low_precedence(outer.predicate) || (joins_with_and && outer.predicate.kind() == .OrNode)
+    text.push_bytes(if is_low { in_parens(left) } else { move left })
+    text.push_bytes(if joins_with_and { b" && " } else { b" || " })
+    // `right_hand_operand`
+    let is_negated = inner.kind != outer.kind
+    if is_negated { text.push('!') }
+    let right = operand(inner.predicate)
+    text.push_bytes(if requires_parens(inner.predicate, is_negated) { in_parens(right) } else { move right })
+    move text
+}
+
+priv fn in_parens(expression: [u8]) -> Vec<u8> {
+    let text = b"(".to_vec()
+    text.push_bytes(expression)
+    text.push(')')
+    move text
+}
+
+/// The condition's source; `add_parentheses_to_method_arguments` for a call
+/// with arguments.
+priv fn operand(condition: prism.Node) -> Vec<u8> {
+    let .Some(call) = condition.as_call_node() else { return condition.location().as_slice().to_vec() }
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() || !rn.shapes.has_parser_args(call) || is_operator(call) { return condition.location().as_slice().to_vec() }
+    let text: Vec<u8> = []
+    if call.receiver() is .Some(receiver) {
+        text.push_bytes(receiver.location().as_slice())
+        text.push('.')
+    }
+    text.push_bytes(call.name().as_slice())
+    text.push('(')
+    let separator: [u8] = b""
+    if call.arguments() is .Some(arguments) {
+        for argument in arguments.arguments().iter() {
+            text.push_bytes(separator)
+            text.push_bytes(argument.location().as_slice())
+            separator = b", "
+        }
+    }
+    if call.block() is .Some(block) {
+        text.push_bytes(separator)
+        text.push_bytes(block.location().as_slice())
+    }
+    text.push(')')
+    move text
+}
+
+priv fn is_operator(call: prism.CallNode) -> bool { rn.cops.util.nil_methods.operator_method(call.name().as_slice()) }
+
+/// `requires_parens?`.
+priv fn requires_parens(node: prism.Node, is_negated: bool) -> bool {
+    node.kind() == .OrNode || (is_negated && node.kind() == .AndNode) || low_precedence(node) || has_comparison_child(node)
+}
+
+/// `low_precedence?`.
+priv fn low_precedence(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return is_low_precedence_call(call) }
+    if node.as_and_node() is .Some(both) { return both.operator_loc().as_slice() == b"and" }
+    if node.as_or_node() is .Some(either) { return either.operator_loc().as_slice() == b"or" }
+    if node.as_if_node() is .Some(branch) { return branch.if_keyword_loc().is_none() }
+    if node.as_yield_node() is .Some(call) { return call.arguments().is_some() && call.lparen_loc().is_none() }
+    if node.as_super_node() is .Some(call) { return call.lparen_loc().is_none() && rn.cops.util.blocks.block_of(node).is_none() && (call.arguments().is_some() || call.block().is_some()) }
+    rn.cops.util.assignment.is_assignment(node.kind())
+}
+
+priv fn is_low_precedence_call(call: prism.CallNode) -> bool {
+    if rn.shapes.literal_block(call).is_some() { return false }
+    // `setter_method?`: `loc.operator`, the `=` of `a.b = 1`, `a&.b = 1` and
+    // `a[1] = 2` (not `a.b=(1)`).
+    if call.equal_loc().is_some() { return true }
+    if !call.is_safe_navigation() { return call.name().as_slice() == b"!" && call.message_loc() is .Some(selector) && selector.as_slice() == b"not" }
+    let has_parens = call.opening_loc() is .Some(opening) && opening.as_slice() == b"("
+    !has_parens && rn.shapes.has_parser_args(call) && !is_operator(call)
+}
+
+/// `!(COMPARISON_OPERATORS & node.children).empty?`.
+priv fn has_comparison_child(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return rn.shapes.literal_block(call).is_none() && rn.cops.util.expression.is_comparison(call.name().as_slice()) }
+    if node.as_symbol_node() is .Some(symbol) { return rn.cops.util.expression.is_comparison(symbol.unescaped()) }
+    node.as_def_node() is .Some(method) && rn.cops.util.expression.is_comparison(method.name().as_slice())
+}

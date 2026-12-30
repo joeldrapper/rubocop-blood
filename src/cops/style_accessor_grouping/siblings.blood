@@ -1,0 +1,241 @@
+/// The nodes among which upstream looks for accessors: the children of whatever
+/// Parser node a class has as its body. That is a `begin` of the statements, but
+/// a lone statement is the body itself.
+namespace rn.cops.style_accessor_grouping.siblings
+
+pub struct Siblings {
+    children: Vec<Child>
+    /// Where the class's body begins, if the children are the class's own.
+    first_checked: u64
+    macro_scope: bool
+    /// Whether the first child is a condition, which is not in macro scope.
+    has_condition: bool
+}
+
+pub fn Siblings.is_in_macro_scope(siblings: Siblings, at: u64) -> bool { siblings.macro_scope && !(siblings.has_condition && at == 0) }
+
+/// A child of a Parser node.
+@derive(Copy)
+pub enum Child {
+    /// No node but a name or a number: its class.
+    Value(view str)
+    Node(prism.Node)
+    /// A `send` that is not all of a Prism node.
+    Send(Send)
+    /// `nil`, or a node that the cop has no interest in.
+    Other
+}
+
+@derive(Copy)
+pub struct Send {
+    begin: u64
+    end: u64
+    name: [u8]
+    has_receiver: bool
+    /// The call, unless it is a lambda's or the target of an assignment.
+    call: Option<prism.CallNode>
+}
+
+/// The child, if it is a `send`.
+pub fn Child.send(child: Child) -> Option<Send> {
+    match child {
+        .Send(send) => .Some(send)
+        .Node(node) => {
+            if rn.shapes.literal_block(node.as_call_node()?).is_some() { return .None }
+            send_of(node)
+        }
+        _ => .None
+    }
+}
+
+/// The `send` that upstream takes the child for: of a `block` it is the first
+/// child that is one, as with Sorbet's `sig { ... }`.
+pub fn Child.leading_send(child: Child, cop: rn.cops.style_accessor_grouping.Configured) -> Option<Send> {
+    let .Node(node) = child else { return child.send() }
+    let .Some((send, parameters, body)) = block_parts(node) else { return child.send() }
+    if !(block_parameters(cop, parameters) is .Other) { return .None }
+    if send is .Send(own) { return .Some(own) }
+    body_child(body).send()
+}
+
+/// The siblings for a class, module or singleton class, or `None` where there is
+/// no accessor to find. A class in a class is looked into on its own.
+pub fn of_class(node: prism.Node, cop: rn.cops.style_accessor_grouping.Configured, eq: rn.cops.util.parser_eq.ParserEq) -> Option<Siblings> needs { std.sys.Env } {
+    let children: Vec<Child> = []
+    let body: Option<prism.Node> = .None
+    if node.as_class_node() is .Some(class) {
+        children.push(.Node(class.constant_path()))
+        children.push(or_other(class.superclass()))
+        body = class.body()
+    } else if node.as_module_node() is .Some(module) {
+        children.push(.Node(module.constant_path()))
+        body = module.body()
+    } else if node.as_singleton_class_node() is .Some(class) {
+        children.push(.Node(class.expression()))
+        body = class.body()
+    }
+    if body?.as_begin_node() is .Some(begin) { return .Some(outside_macro_scope(clauses(begin))) }
+    let statements = body?.as_statements_node()?.body()
+    if statements.len() > 1 { return .Some(in_macro_scope(nodes(statements))) }
+    let only = statements.first()?
+    let statement: Child = .Node(only)
+    if statement.send().is_none() { return of_parent(only, cop, eq) }
+    let first_checked = children.len()
+    children.push(statement)
+    .Some(Siblings { children, first_checked, macro_scope: true, has_condition: false })
+}
+
+/// The children of a node that is a class's lone statement, but no `send`.
+priv fn of_parent(node: prism.Node, cop: rn.cops.style_accessor_grouping.Configured, eq: rn.cops.util.parser_eq.ParserEq) -> Option<Siblings> needs { std.sys.Env } {
+    if block_parts(node) is .Some((send, parameters, body)) { return .Some(in_macro_scope([send, block_parameters(cop, parameters), body_child(body)])) }
+    match node.kind() {
+        .ParenthesesNode => {
+            let .Some(body) = node.as_parentheses_node()?.body() else { return .None }
+            .Some(in_macro_scope(if body.as_statements_node() is .Some(statements) { nodes(statements.body()) } else { [.Node(body)] }))
+        }
+        .BeginNode => {
+            let begin = node.as_begin_node()?
+            // The only child is then a `rescue` or an `ensure`.
+            if begin.rescue_clause().is_some() || begin.ensure_clause().is_some() || begin.else_clause().is_some() { return .None }
+            .Some(in_macro_scope(nodes(begin.statements()?.body())))
+        }
+        .IfNode => {
+            let conditional = node.as_if_node()?
+            .Some(branches(node, [.Node(conditional.predicate()), statements_child(conditional.statements()), subsequent_child(conditional.subsequent())], eq))
+        }
+        .UnlessNode => {
+            let conditional = node.as_unless_node()?
+            .Some(branches(node, [.Node(conditional.predicate()), else_child(conditional.else_clause()), statements_child(conditional.statements())], eq))
+        }
+        _ => .Some(outside_macro_scope(other_children(node)?))
+    }
+}
+
+/// The siblings for an `if` or `unless`.
+priv fn branches(node: prism.Node, move children: Vec<Child>, eq: rn.cops.util.parser_eq.ParserEq) -> Siblings needs { std.sys.Env } {
+    Siblings { children, first_checked: 0, macro_scope: true, has_condition: !eq.condition_is_branch(node) }
+}
+
+priv fn in_macro_scope(move children: Vec<Child>) -> Siblings { Siblings { children, first_checked: 0, macro_scope: true, has_condition: false } }
+
+priv fn outside_macro_scope(move children: Vec<Child>) -> Siblings { Siblings { children, first_checked: 0, macro_scope: false, has_condition: false } }
+
+/// The children of the nodes that do not keep their children in macro scope.
+/// Runs of [Child.Other] are cut short.
+priv fn other_children(node: prism.Node) -> Option<Vec<Child>> {
+    match node.kind() {
+        // A `csend`.
+        .CallNode => {
+            let call = node.as_call_node()?
+            let children: Vec<Child> = [or_other(call.receiver()), .Value("Symbol")]
+            for argument in rn.cops.util.arguments.all(call) { children.push(.Node(argument)) }
+            .Some(move children)
+        }
+        .SuperNode => .Some(nodes(node.as_super_node()?.arguments()?.arguments()))
+        .ArrayNode => .Some(nodes(node.as_array_node()?.elements()))
+        .WhileNode => .Some([.Node(node.as_while_node()?.predicate()), statements_child(node.as_while_node()?.statements())])
+        .UntilNode => .Some([.Node(node.as_until_node()?.predicate()), statements_child(node.as_until_node()?.statements())])
+        .ForNode => .Some([.Other, .Node(node.as_for_node()?.collection()), statements_child(node.as_for_node()?.statements())])
+        .CaseNode => .Some([or_other(node.as_case_node()?.predicate()), .Other, else_child(node.as_case_node()?.else_clause())])
+        .CaseMatchNode => .Some([or_other(node.as_case_match_node()?.predicate()), .Other, else_child(node.as_case_match_node()?.else_clause())])
+        .DefNode => .Some([.Node(node.as_def_node()?.receiver()?), .Value("Symbol"), .Other, body_child(node.as_def_node()?.body())])
+        .AndNode => .Some([.Node(node.as_and_node()?.left()), .Node(node.as_and_node()?.right())])
+        .OrNode => .Some([.Node(node.as_or_node()?.left()), .Node(node.as_or_node()?.right())])
+        .RangeNode => .Some([or_other(node.as_range_node()?.left()), or_other(node.as_range_node()?.right())])
+        .RescueModifierNode => .Some([.Node(node.as_rescue_modifier_node()?.expression())])
+        .DefinedNode => .Some([.Node(node.as_defined_node()?.value())])
+        .MatchPredicateNode => .Some([.Node(node.as_match_predicate_node()?.value())])
+        .MatchRequiredNode => .Some([.Node(node.as_match_required_node()?.value())])
+        .MatchWriteNode => .Some([.Other, .Node(rn.cops.util.arguments.first(node.as_match_write_node()?.call())?)])
+        .MultiWriteNode => .Some([.Other, last_child(node)])
+        .ConstantWriteNode => .Some([.Other, .Value("Symbol"), last_child(node)])
+        .ConstantPathWriteNode => .Some([or_other(node.as_constant_path_write_node()?.target().parent()), .Value("Symbol"), last_child(node)])
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .GlobalVariableWriteNode | .ClassVariableWriteNode => .Some([.Value("Symbol"), last_child(node)])
+        .LocalVariableOperatorWriteNode | .InstanceVariableOperatorWriteNode | .GlobalVariableOperatorWriteNode | .ClassVariableOperatorWriteNode | .ConstantOperatorWriteNode | .ConstantPathOperatorWriteNode | .CallOperatorWriteNode | .IndexOperatorWriteNode => .Some([.Other, .Value("Symbol"), last_child(node)])
+        .LocalVariableOrWriteNode | .InstanceVariableOrWriteNode | .GlobalVariableOrWriteNode | .ClassVariableOrWriteNode | .ConstantOrWriteNode | .ConstantPathOrWriteNode | .LocalVariableAndWriteNode | .InstanceVariableAndWriteNode | .GlobalVariableAndWriteNode | .ClassVariableAndWriteNode | .ConstantAndWriteNode | .ConstantPathAndWriteNode => .Some([.Other, last_child(node)])
+        .CallOrWriteNode | .CallAndWriteNode => {
+            let target: Child = .Other
+            if rn.cops.util.attribute_write.of(node) is .Some(write) { target = .Send(target_send(node, write.selector.end(), write.name)) }
+            .Some([target, last_child(node)])
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            .Some([if write.is_safe_navigation() { Child.Other } else { Child.Send(target_send(node, write.closing_loc().end(), b"[]")) }, last_child(node)])
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            .Some([if write.is_safe_navigation() { Child.Other } else { Child.Send(target_send(node, write.closing_loc().end(), b"[]")) }, last_child(node)])
+        }
+        _ => .None
+    }
+}
+
+priv fn target_send(assignment: prism.Node, end: u64, name: [u8]) -> Send { Send { begin: assignment.location().start(), end, name, has_receiver: true, call: .None } }
+
+/// The children of a body's `rescue` or `ensure`.
+priv fn clauses(begin: prism.BeginNode) -> Vec<Child> {
+    let body = statements_child(begin.statements())
+    if begin.ensure_clause() is .Some(ensure) { return [if begin.rescue_clause().is_some() { Child.Other } else { body }, statements_child(ensure.statements())] }
+    [body, .Other, else_child(begin.else_clause())]
+}
+
+/// The `send` of a call, without its block.
+priv fn send_of(node: prism.Node) -> Option<Send> {
+    let call = node.as_call_node()?
+    if call.is_safe_navigation() { return .None }
+    let (begin, end) = rn.shapes.send_range(call)
+    .Some(Send { begin, end, name: call.name().as_slice(), has_receiver: call.receiver().is_some(), call: .Some(call) })
+}
+
+/// The call, parameters and body of a node that is a block to Parser.
+priv fn block_parts(node: prism.Node) -> Option<(Child, Option<prism.Node>, Option<prism.Node>)> {
+    if node.as_lambda_node() is .Some(lambda) {
+        let arrow = lambda.operator_loc()
+        let send = Send { begin: arrow.start(), end: arrow.end(), name: b"lambda", has_receiver: false, call: .None }
+        return .Some((Child.Send(send), lambda.parameters(), lambda.body()))
+    }
+    if node.as_call_node() is .Some(call) {
+        let block = rn.shapes.literal_block(call)?
+        let send: Child = .Other
+        if send_of(node) is .Some(own) { send = .Send(own) }
+        return .Some((send, block.parameters(), block.body()))
+    }
+    let block = if node.as_forwarding_super_node() is .Some(call) { call.block()? } else { node.as_super_node()?.block()?.as_block_node()? }
+    .Some((Child.Other, block.parameters(), block.body()))
+}
+
+/// The second child of a `block`, `numblock` or `itblock`: `args`, a number or
+/// `:it`.
+priv fn block_parameters(cop: rn.cops.style_accessor_grouping.Configured, parameters: Option<prism.Node>) -> Child {
+    let .Some(node) = parameters else { return .Other }
+    match node.kind() {
+        .NumberedParametersNode if cop.numblock => .Value("Integer")
+        .ItParametersNode if cop.itblock => .Value("Symbol")
+        _ => .Other
+    }
+}
+
+priv fn subsequent_child(next: Option<prism.Node>) -> Child {
+    let .Some(node) = next else { return .Other }
+    if node.as_else_node() is .Some(branch) { statements_child(branch.statements()) } else { .Node(node) }
+}
+
+priv fn else_child(clause: Option<prism.ElseNode>) -> Child { if clause is .Some(branch) { statements_child(branch.statements()) } else { .Other } }
+
+/// The one child that statements make: a `begin` if there are several.
+priv fn statements_child(statements: Option<prism.StatementsNode>) -> Child {
+    if statements is .Some(list) && list.body().len() == 1 { or_other(list.body().first()) } else { .Other }
+}
+
+/// [statements_child], for a body that may have a `rescue` or `ensure`.
+priv fn body_child(body: Option<prism.Node>) -> Child { if body is .Some(node) { statements_child(node.as_statements_node()) } else { .Other } }
+
+priv fn last_child(node: prism.Node) -> Child {
+    let last = node.index() + 1
+    while node.t.at(last).end() < node.end() { last = node.t.at(last).end() }
+    .Node(node.t.at(last))
+}
+
+priv fn nodes(list: prism.NodeList) -> Vec<Child> { [Child.Node(node) for node in list.iter()] }
+
+priv fn or_other(node: Option<prism.Node>) -> Child { if node is .Some(child) { .Node(child) } else { .Other } }

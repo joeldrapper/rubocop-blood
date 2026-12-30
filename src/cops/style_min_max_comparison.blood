@@ -1,0 +1,187 @@
+namespace rn.cops.style_min_max_comparison
+
+pub const COP_NAME: str = "Style/MinMaxComparison"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMinMaxComparison), notes: "no own options; 0 diffs: spec corpus (14), 5 repos default (13), src repos with AutoCorrect false/Severity/parser_prism/TargetRubyVersion 2.7+3.4 variants, edge files (CRLF, BOM, ISO-8859-1, heredocs, elsif, unless, nested); autocorrect -a/-A on spec corpus, rails, mastodon, sinatra, edge files and config variants" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMinMaxComparison(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    eq.legacy_static_regexp = false
+    eq.numblock = true
+    let checker = Checker { eq, source: file.source }
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode]) {
+        if checker.check(nodes.node(id)) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+struct Checker {
+    eq: rn.cops.util.parser_eq.ParserEq
+    source: view rn.source.SourceFile
+}
+
+/// The offense and its `if`, as `on_if` sees it.
+@derive(Copy)
+struct Conditional {
+    condition: prism.Node
+    /// `if_branch`/`else_branch` after upstream's `unless?` swap.
+    then_body: Option<prism.StatementsNode>
+    else_node: Option<prism.Node>
+    /// The node's expression.
+    begin: u64
+    end: u64
+    /// For an `elsif`: its `else` keyword (`loc.else`).
+    elsif_else: Option<u64>
+}
+
+/// A Parser branch node: its serialization and range.
+struct Branch {
+    sexp: Vec<u8>
+    begin: u64
+    end: u64
+}
+
+/// `on_if`.
+priv fn Checker.check(checker: Checker, node: prism.Node) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    let conditional = conditional_of(node)?
+    let call = comparison(conditional.condition)?
+    let operator = call.name().as_slice()
+    let lhs = call.receiver()?
+    let rhs = rn.cops.util.arguments.only(call)?
+    let then_branch = checker.body(conditional.then_body)?
+    let else_branch = checker.else_branch(conditional.else_node)?
+    let method = checker.preferred_method(operator, lhs, rhs, then_branch, else_branch)?
+
+    let source = checker.source
+    let (left, right) = (lhs.location(), rhs.location())
+    let message = "Use `[${source.text(left.start(), left.end())}, ${source.text(right.start(), right.end())}].${method}` instead."
+    let replacement = std.bytes.of_str("[")
+    source.buffer_bytes(left.start(), left.end(), mut replacement)
+    replacement.push_bytes(b", ")
+    source.buffer_bytes(right.start(), right.end(), mut replacement)
+    replacement.push_str("].${method}")
+    // `autocorrect`.
+    let (begin, end) = (conditional.begin, conditional.end)
+    let edits: Vec<rn.offense.Edit> = match conditional.elsif_else {
+        .Some(keyword) => [rn.offense.Edit.remove(begin, keyword), rn.offense.Edit.replace(else_branch.begin, else_branch.end, move replacement)]
+        .None => [rn.offense.Edit.replace(begin, end, move replacement)]
+    }
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by(move edits))
+}
+
+priv fn conditional_of(node: prism.Node) -> Option<Conditional> {
+    if node.as_unless_node() is .Some(node) {
+        // rubocop-ast's `if_branch` is the `unless` body; upstream swaps.
+        let location = node.location()
+        let then_body: Option<prism.StatementsNode> = match node.else_clause() {
+            .Some(clause) => clause.statements()
+            .None => .None
+        }
+        let else_node: Option<prism.Node> = match node.statements() {
+            .Some(statements) => .Some(statements.as_node())
+            .None => .None
+        }
+        return .Some(Conditional { condition: node.predicate(), then_body, else_node, begin: location.start(), end: location.end(), elsif_else: .None })
+    }
+    let node = node.as_if_node()?
+    let location = node.location()
+    let conditional = Conditional { condition: node.predicate(), then_body: node.statements(), else_node: node.subsequent(), begin: location.start(), end: location.end(), elsif_else: .None }
+    if node.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif" {
+        conditional.begin = keyword.start()
+        conditional.end = elsif_end(node)
+        if node.subsequent() is .Some(subsequent) {
+            conditional.elsif_else = .Some(match subsequent.as_else_node() {
+                .Some(clause) => clause.else_keyword_loc().start()
+                .None => subsequent.location().start()
+            })
+        }
+    }
+    .Some(conditional)
+}
+
+/// A body of statements as Parser's branch node.
+priv fn Checker.body(checker: Checker, statements: Option<prism.StatementsNode>) -> Option<Branch> needs { std.sys.Env } {
+    let statements = statements?
+    let body = statements.body()
+    if body.is_empty() { return .None }
+    let location = statements.location()
+    let sexp = if body.len() == 1 {
+        checker.eq.sexp(body.at(0))
+    } else {
+        let out = std.bytes.of_str("(begin")
+        for i in 0..body.len() {
+            out.push(' ')
+            out.push_bytes(checker.eq.sexp(body.at(i)))
+        }
+        out.push(')')
+        move out
+    }
+    .Some(Branch { sexp, begin: location.start(), end: location.end() })
+}
+
+/// The else branch: the `else` body, a nested `elsif`, or for `unless` its
+/// own body.
+priv fn Checker.else_branch(checker: Checker, node: Option<prism.Node>) -> Option<Branch> needs { std.sys.Env } {
+    let node = node?
+    if node.as_else_node() is .Some(clause) { return checker.body(clause.statements()) }
+    if node.as_statements_node() is .Some(statements) { return checker.body(.Some(statements)) }
+    let elsif = node.as_if_node()?
+    .Some(Branch { sexp: checker.eq.sexp(node), begin: elsif.location().start(), end: elsif_end(elsif) })
+}
+
+/// Parser's expression end for an `elsif` (`condition_map` without an
+/// `end` token): its else branch, else `else`, else its body, else `then`,
+/// else its condition.
+priv fn elsif_end(node: prism.IfNode) -> u64 {
+    if node.subsequent() is .Some(subsequent) {
+        if subsequent.as_else_node() is .Some(clause) {
+            if clause.statements() is .Some(statements) { return statements.location().end() }
+            return clause.else_keyword_loc().end()
+        }
+        if subsequent.as_if_node() is .Some(elsif) { return elsif_end(elsif) }
+        return subsequent.location().end()
+    }
+    if node.statements() is .Some(statements) { return statements.location().end() }
+    if node.then_keyword_loc() is .Some(keyword) { return keyword.end() }
+    node.predicate().location().end()
+}
+
+/// `comparison_condition`: `(send $_ $COMPARISON_OPERATORS $_)`, bare or as
+/// the only child of a `begin`.
+priv fn comparison(condition: prism.Node) -> Option<prism.CallNode> {
+    let node = condition
+    if condition.as_parentheses_node() is .Some(parentheses) {
+        node = parentheses.body()?
+        if node.as_statements_node() is .Some(statements) {
+            let body = statements.body()
+            if body.len() != 1 { return .None }
+            node = body.at(0)
+        }
+    }
+    let call = node.as_call_node()?
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return .None }
+    let name = call.name().as_slice()
+    if name != b">" && name != b">=" && name != b"<" && name != b"<=" { return .None }
+    .Some(call)
+}
+
+/// `preferred_method`.
+priv fn Checker.preferred_method(checker: Checker, operator: [u8], lhs: prism.Node, rhs: prism.Node, then_branch: Branch, else_branch: Branch) -> Option<str> needs { std.sys.Env } {
+    let lhs = checker.eq.sexp(lhs)
+    let rhs = checker.eq.sexp(rhs)
+    let greater = operator[0] == '>'
+    if then_branch.sexp == lhs && else_branch.sexp == rhs { return .Some(if greater { "max" } else { "min" }) }
+    if else_branch.sexp == lhs && then_branch.sexp == rhs { return .Some(if greater { "min" } else { "max" }) }
+    .None
+}

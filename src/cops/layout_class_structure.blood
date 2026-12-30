@@ -1,0 +1,556 @@
+namespace rn.cops.layout_class_structure
+
+pub const COP_NAME: str = "Layout/ClassStructure"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutClassStructure), notes: "0 diffs: spec corpus (61), 5 default repos x {default, ExpectedOrder, Categories} (1,125/1,196/1,773) + node-type config (1,785), edge cases; -a/-A 0 diffs (spec, rails, mastodon, sinatra, edge x 5 configs) incl. upstream IndexError/ClobberingError cop errors; configs naming other Parser node types go to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+/// Parser's other node types (parser 3.3.14.0). A configuration that names one
+/// goes to the bridge, as [Configured.place_of] does not know them.
+priv const UNSUPPORTED_TYPES: [str; 124] = [
+    "__ENCODING__", "__FILE__", "__LINE__", "and", "and_asgn", "arg", "arg_expr", "args", "array", "array_pattern", "array_pattern_with_tail",
+    "back_ref", "begin", "block_pass", "blockarg", "blockarg_expr", "blocknilarg", "break", "case", "case_match", "cbase", "complex", "const",
+    "const_pattern", "cvar", "cvasgn", "defined?", "dstr", "dsym", "eflipflop", "empty_else", "ensure", "erange", "false", "find_pattern", "float",
+    "for", "forward_arg", "forward_args", "forwarded_args", "forwarded_kwrestarg", "forwarded_restarg", "gvar", "gvasgn", "hash", "hash_pattern",
+    "ident", "if", "if_guard", "iflipflop", "in_match", "in_pattern", "index", "indexasgn", "int", "irange", "itarg", "ivar", "ivasgn", "kwarg",
+    "kwargs", "kwbegin", "kwnilarg", "kwoptarg", "kwrestarg", "kwsplat", "lvar", "lvasgn", "masgn", "match_alt", "match_as", "match_current_line",
+    "match_nil_pattern", "match_pattern", "match_pattern_p", "match_rest", "match_var", "match_with_lvasgn", "match_with_trailing_comma", "mlhs",
+    "next", "nil", "not", "nth_ref", "numargs", "objc_kwarg", "objc_restarg", "objc_varargs", "op_asgn", "optarg", "or", "or_asgn", "pair", "pin",
+    "postexe", "preexe", "procarg0", "rational", "redo", "regexp", "regopt", "resbody", "rescue", "restarg", "restarg_expr", "retry", "return",
+    "self", "shadowarg", "splat", "str", "super", "sym", "true", "undef", "unless_guard", "until", "until_post", "when", "while", "while_post",
+    "xstr", "yield", "zsuper",
+]
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(order) = options.get("ExpectedOrder") else { return .Err("ExpectedOrder is not an array") }
+    let .Some(setting) = options.get("Categories") else { return .Err("Categories is not a hash") }
+    let .Some(hash) = setting.as_hash() else { return .Err("Categories is not a hash") }
+    let categories: Vec<Category> = []
+    for i in 0..hash.keys_view().len() {
+        let .Some(name) = hash.keys_view()[i].as_str() else { return .Err("Categories has a non-string key") }
+        categories.push(Category { name: std.bytes.of_str(name), members: names_in(hash.values_view()[i], "a category")? })
+    }
+    .Ok(.LayoutClassStructure(Box.new(Configured {
+        expected_order: names_in(order, "ExpectedOrder")?,
+        categories: move categories,
+        numblocks: config.target_ruby_version() >= 2.7,
+        itblocks: config.it_block(),
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+priv fn names_in(value: rn.config.value.Value, what: str) -> Result<Vec<Vec<u8>>, str> {
+    let .Some(items) = value.as_array() else { return .Err("${what} is not an array") }
+    let names: Vec<Vec<u8>> = []
+    for item in items {
+        let .Some(name) = item.as_str() else { return .Err("${what} holds a non-string") }
+        if UNSUPPORTED_TYPES[..].any({ kind => kind == name }) { return .Err("node type ${name} in the configuration") }
+        names.push(std.bytes.of_str(name))
+    }
+    .Ok(move names)
+}
+
+pub struct Configured {
+    expected_order: Vec<Vec<u8>>
+    /// `Categories`, in the hash's order.
+    categories: Vec<Category>
+    /// Whether the target Ruby has `numblock`s and `itblock`s: older ones have
+    /// a plain `block`.
+    numblocks: bool
+    itblocks: bool
+    whitequark: bool
+}
+
+struct Category {
+    name: Vec<u8>
+    members: Vec<Vec<u8>>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    let corrections = rn.corrector.Corrector.new(file.source.raw.len())
+    for id in nodes.ids_of_any([.ClassNode, .SingletonClassNode]) {
+        let node = nodes.node(id)
+        let .Some(body) = body_of(node) else { continue }
+        let .Some(children) = begin_children(body) else { continue }
+        let class = Body { groups: [], elements: [] }
+        class.add(cop, file.parse, move children)
+        if class.check(cop, file, mut corrections, mut offenses) is .Err(raised) { raised.report(file, COP_NAME, node.location().start()) }
+    }
+    move offenses
+}
+
+priv fn body_of(node: prism.Node) -> Option<prism.Node> {
+    if node.as_class_node() is .Some(class) { return class.body() }
+    node.as_singleton_class_node()?.body()
+}
+
+/// The children of the `begin` or `kwbegin` that a class has for a body. One
+/// with anything else is in order.
+priv fn begin_children(move body: prism.Node) -> Option<Vec<prism.Node>> {
+    if rn.shapes.parser_begin_children(body) is .Some(children) { return .Some(move children) }
+    kwbegin_children(keyword_begin(body.as_statements_node()?.body().first()?)?)
+}
+
+/// `begin ... end`
+priv fn keyword_begin(move node: prism.Node) -> Option<prism.BeginNode> {
+    let block = node.as_begin_node()?
+    if block.begin_keyword_loc().is_some() { .Some(block) } else { .None }
+}
+
+/// The children of a `kwbegin`, or `None` when its only child is a `rescue` or
+/// `ensure`, which has no place in a class.
+priv fn kwbegin_children(move block: prism.BeginNode) -> Option<Vec<prism.Node>> {
+    if block.rescue_clause().is_some() || block.else_clause().is_some() || block.ensure_clause().is_some() { return .None }
+    if block.statements() is .Some(statements) { .Some(statements.body().iter()) } else { .Some([]) }
+}
+
+// ---- the elements of a class ----
+
+struct Body {
+    groups: Vec<Group>
+    /// `class_elements`
+    elements: Vec<(u64, u64)>
+}
+
+/// Siblings: the children of a `begin` or `kwbegin`. An element is named by its
+/// group and its index there.
+struct Group {
+    nodes: Vec<prism.Node>
+    /// The place of each in `ExpectedOrder`, `None` where `ignore?` holds.
+    places: Vec<Option<u64>>
+}
+
+/// `flatten_class_elements`: adds a group, and one for each `kwbegin` in it.
+priv fn Body.add(mut body: Body, cop: Configured, tree: prism.Tree, move nodes: Vec<prism.Node>) {
+    let group = body.groups.len()
+    let places = cop.places(nodes)
+    body.groups.push(Group { nodes: move nodes, places: move places })
+    for i in 0..body.groups[group].nodes.len() {
+        // The node by way of the tree, so that `body` is free to grow.
+        match keyword_begin(tree.at(body.groups[group].nodes[i].index())) {
+            .Some(block) => if kwbegin_children(block) is .Some(children) { body.add(cop, tree, move children) }
+            .None => body.elements.push((group, i))
+        }
+    }
+}
+
+// ---- the place of an element ----
+
+@derive(Copy, Eq)
+enum Visibility { Private, Protected, Public }
+
+priv const VISIBILITIES: [Visibility; 3] = [.Private, .Protected, .Public]
+
+priv fn Visibility.of(modifier: [u8]) -> Option<Visibility> {
+    if modifier == b"private" { return .Some(.Private) }
+    if modifier == b"protected" { return .Some(.Protected) }
+    if modifier == b"public" { return .Some(.Public) }
+    .None
+}
+
+priv fn Visibility.prefix(visibility: Visibility) -> [u8] from {} {
+    match visibility {
+        .Private => b"private_"
+        .Protected => b"protected_"
+        .Public => b"public_"
+    }
+}
+
+priv fn Visibility.methods(visibility: Visibility) -> [u8] from {} {
+    match visibility {
+        .Private => b"private_methods"
+        .Protected => b"protected_methods"
+        .Public => b"public_methods"
+    }
+}
+
+/// The calls in a group that name others of it by symbol, as `private :a` does.
+struct Modifiers {
+    /// With the index of each.
+    visibilities: Vec<(u64, prism.CallNode)>
+    private_constants: Vec<prism.CallNode>
+}
+
+/// `classify` for each of the siblings.
+priv fn Configured.places(cop: Configured, nodes: [prism.Node]) -> Vec<Option<u64>> {
+    let modifiers = Modifiers { visibilities: [], private_constants: [] }
+    for i in 0..nodes.len() {
+        let .Some(call) = cop.send_of(nodes[i]) else { continue }
+        if call.arguments().is_none() { continue }
+        let name = call.name().as_slice()
+        if name == b"private_constant" { modifiers.private_constants.push(call) }
+        if call.receiver().is_none() && (Visibility.of(name).is_some() || is_class_method_modifier(name)) { modifiers.visibilities.push((i, call)) }
+    }
+    // `node_visibility_from_visibility_block`
+    let visibility: Visibility = .Public
+    let places: Vec<Option<u64>> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        places.push(cop.place_of(nodes[i], i, visibility, modifiers))
+        if cop.visibility_block(nodes[i]) is .Some(next) { visibility = next }
+    }
+    move places
+}
+
+priv fn is_class_method_modifier(name: [u8]) -> bool { name == b"private_class_method" || name == b"public_class_method" }
+
+/// The place in `ExpectedOrder` of `classify`, or `None` if it is ignored.
+priv fn Configured.place_of(cop: Configured, node: prism.Node, index: u64, visibility: Visibility, modifiers: Modifiers) -> Option<u64> {
+    match node.kind() {
+        .CallNode => cop.call_place(node.as_call_node()?, visibility)
+        .SuperNode | .ForwardingSuperNode => cop.place(cop.numbered_type(rn.cops.util.blocks.block_of(node)?.parameters())?)
+        .LambdaNode => cop.place(cop.numbered_type(node.as_lambda_node()?.parameters()) ?? b"lambda")
+        .DefNode => cop.def_place(node.as_def_node()?, index, visibility, modifiers)
+        .ConstantWriteNode => {
+            // `private_constant?`
+            let name = node.as_constant_write_node()?.name().as_slice()
+            if modifiers.private_constants.any({ call => names_symbol(call, name) }) { .None } else { cop.place(b"constants") }
+        }
+        .ConstantPathWriteNode => cop.place(b"constants")
+        .SingletonClassNode => cop.place(b"class_singleton")
+        .ClassNode => cop.place(b"class")
+        .ModuleNode => cop.place(b"module")
+        .AliasMethodNode | .AliasGlobalVariableNode => cop.place(b"alias")
+        _ => .None
+    }
+}
+
+/// The type Parser has for a block with these parameters, unless `block`.
+priv fn Configured.numbered_type(cop: Configured, parameters: Option<prism.Node>) -> Option<[u8]> from {} {
+    match parameters?.kind() {
+        .NumberedParametersNode if cop.numblocks => .Some(b"numblock")
+        .ItParametersNode if cop.itblocks => .Some(b"itblock")
+        _ => .None
+    }
+}
+
+/// `find_send_node_category`
+priv fn Configured.call_place(cop: Configured, call: prism.CallNode, visibility: Visibility) -> Option<u64> {
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return .None }
+    let block = rn.shapes.literal_block(call)
+    if block is .Some(block) && cop.numbered_type(block.parameters()) is .Some(kind) { return cop.place(kind) }
+    if call.is_safe_navigation() { return cop.place(b"csend") }
+    let name = call.name().as_slice()
+    let category = cop.category_of(name)
+    let place: Option<u64> = .None
+    if cop.is_def_modifier(call) {
+        let plural: [u8] = if name.ends_with(b"_class_method") { b"s"[..] } else { b"_methods"[..] }
+        place = cop.index_of(name, plural)
+    } else {
+        // The `send` of a `block` has no left siblings.
+        let scope: Visibility = if block.is_some() { .Public } else { visibility }
+        place = cop.index_of(scope.prefix(), category)
+    }
+    if place.is_some() { place } else { cop.index_of(b"", category) }
+}
+
+/// `humanize_node` for a `def` or `defs`. A modifier that names the method
+/// further down goes before the visibility it is defined with.
+priv fn Configured.def_place(cop: Configured, def: prism.DefNode, index: u64, visibility: Visibility, modifiers: Modifiers) -> Option<u64> {
+    let name = def.name().as_slice()
+    let is_class_method = def.receiver().is_some()
+    if name == b"initialize" && !is_class_method { return cop.place(b"initializer") }
+    let scope = visibility
+    let is_private = false
+    for (at, call) in modifiers.visibilities {
+        let modifier = call.name().as_slice()
+        if at <= index || is_class_method_modifier(modifier) != is_class_method || !names_symbol(call, name) { continue }
+        scope = Visibility.of(modifier) ?? visibility
+        is_private = modifier == b"private_class_method"
+    }
+    if !is_class_method { return cop.place(scope.methods()) }
+    if is_private { cop.place(b"private_class_methods") } else { cop.place(b"public_class_methods") }
+}
+
+priv fn names_symbol(call: prism.CallNode, name: [u8]) -> bool {
+    let .Some(arguments) = call.arguments() else { return false }
+    arguments.arguments().any({ argument => argument.as_symbol_node() is .Some(symbol) && symbol.unescaped() == name })
+}
+
+/// The place of a classification or of the category that it is in.
+priv fn Configured.place(cop: Configured, classification: [u8]) -> Option<u64> { cop.index_of(b"", cop.category_of(classification)) }
+
+/// `find_category(name) || name`
+priv fn Configured.category_of(cop: Configured, name: [u8]) -> [u8] {
+    for category in cop.categories {
+        if category.members.any({ member => member[..] == name }) { return category.name[..] }
+    }
+    name
+}
+
+/// The index of `prefix` and `name` as one in `ExpectedOrder`. A setter is
+/// ignored even when it is there.
+priv fn Configured.index_of(cop: Configured, prefix: [u8], name: [u8]) -> Option<u64> {
+    if name.ends_with(b"=") { return .None }
+    cop.expected_order.find_index({ item => item.len() == prefix.len() + name.len() && item[..].starts_with(prefix) && item[..].ends_with(name) })
+}
+
+// ---- calls as Parser has them ----
+
+/// A Parser `send`: no `&.`, no block and no `- 1` that Parser folds.
+priv fn Configured.send_of(cop: Configured, node: prism.Node) -> Option<prism.CallNode> {
+    let call = rn.shapes.plain_send(node)?
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { .None } else { .Some(call) }
+}
+
+/// `def_modifier?`: `private def a`, or `private memoize def a`.
+priv fn Configured.is_def_modifier(cop: Configured, call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || call.receiver().is_some() { return false }
+    let .Some(arguments) = call.arguments() else { return false }
+    let .Some(first) = arguments.arguments().first() else { return false }
+    first.kind() == .DefNode || (cop.send_of(first) is .Some(inner) && cop.is_def_modifier(inner))
+}
+
+/// `visibility_block?`: `private` on its own.
+priv fn Configured.visibility_block(cop: Configured, node: prism.Node) -> Option<Visibility> {
+    let call = cop.send_of(node)?
+    if call.receiver().is_some() || rn.shapes.has_parser_args(call) { return .None }
+    Visibility.of(call.name().as_slice())
+}
+
+/// `dynamic_constant?`
+priv fn Configured.is_dynamic_constant(cop: Configured, node: prism.Node) -> bool {
+    let .Some(constant) = node.as_constant_write_node() else { return false }
+    let .Some(call) = cop.send_of(constant.value()) else { return false }
+    let is_frozen_literal = call.name().as_slice() == b"freeze" && call.receiver() is .Some(receiver) && rn.cops.style_hash_like_case.literal.recursive_basic_literal(receiver, cop.whitequark)
+    !is_frozen_literal
+}
+
+// ---- the offenses ----
+
+/// An element that belongs further up, and the last place seen before it.
+struct Misplaced {
+    group: u64
+    index: u64
+    highest: u64
+    /// `None` if it cannot be moved.
+    shift: Option<Shift>
+}
+
+/// A correction: the siblings `first..end` (`moved_group`) go before `anchor`.
+@derive(Copy)
+struct Shift {
+    group: u64
+    first: u64
+    end: u64
+    anchor: u64
+}
+
+/// `on_class`, after `class_elements`. `corrections` has those of the classes
+/// before: a correction that clobbers one of them raises.
+priv fn Body.check(body: Body, cop: Configured, file: rn.cops.FileContext, mut corrections: rn.corrector.Corrector, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.cops.util.ruby_name.Raised> {
+    let misplaced = body.misplaced(cop, file)
+    if misplaced.is_empty() { return .Ok(()) }
+    let lines = Lines { file }
+    let collapsing = body.collapsing(lines, misplaced)?
+    for i in 0..misplaced.len() {
+        // `reverse_each`
+        let element = misplaced[misplaced.len() - 1 - i]
+        let range = body.groups[element.group].nodes[element.index].location()
+        let category = std.text.from_utf8_lossy(cop.expected_order[body.groups[element.group].places[element.index] ?? 0])
+        let previous = std.text.from_utf8_lossy(cop.expected_order[element.highest])
+        let offense = rn.offense.Offense.new(COP_NAME, "`${category}` is supposed to appear before `${previous}`.", range.start(), range.end())
+        if element.shift is .Some(shift) {
+            let corrector = body.correction(lines, shift, collapsing)?
+            if file.autocorrect && corrections.merge(corrector).is_err() { return .Err(clobbering()) }
+            offense = (move offense).corrected_with(move corrector)
+        }
+        offenses.push(move offense)
+    }
+    .Ok(())
+}
+
+/// `out_of_order_elements`
+priv fn Body.misplaced(body: Body, cop: Configured, file: rn.cops.FileContext) -> Vec<Misplaced> {
+    let misplaced: Vec<Misplaced> = []
+    let highest: u64 = 0
+    let previous: Option<u64> = .None
+    for (group, index) in body.elements {
+        let .Some(place) = body.groups[group].places[index] else { continue }
+        if place < highest && previous != .Some(place) {
+            let range = body.groups[group].nodes[index].location()
+            // A disabled offense is not corrected.
+            let shift: Option<Shift> = if file.enabled_lines(COP_NAME, range.start(), range.end()) { cop.shift_of(body.groups[group], group, index, place) } else { .None }
+            misplaced.push(Misplaced { group, index, highest, shift })
+        }
+        highest = std.num.max(highest, place)
+        previous = .Some(place)
+    }
+    move misplaced
+}
+
+/// `moved_group` and `insertion_anchor`
+priv fn Configured.shift_of(cop: Configured, siblings: Group, group: u64, index: u64, place: u64) -> Option<Shift> {
+    if cop.is_dynamic_constant(siblings.nodes[index]) { return .None }
+    // The first of the left siblings after the last barrier with a later place.
+    let anchor: Option<u64> = .None
+    let depends_on_visibility = cop.depends_on_visibility(siblings.nodes[index])
+    for back in 0..index {
+        let at = index - 1 - back
+        // `barrier?`
+        if cop.is_dynamic_constant(siblings.nodes[at]) || (depends_on_visibility && cop.visibility_block(siblings.nodes[at]).is_some()) { break }
+        if siblings.places[at] is .Some(other) && other > place { anchor = .Some(at) }
+    }
+    let end = index + 1
+    while end < siblings.nodes.len() && siblings.places[end] == .Some(place) && !cop.is_dynamic_constant(siblings.nodes[end]) { end += 1 }
+    .Some(Shift { group, first: index, end, anchor: anchor? })
+}
+
+/// `visibility_dependent?`
+priv fn Configured.depends_on_visibility(cop: Configured, node: prism.Node) -> bool {
+    if node.as_def_node() is .Some(def) { return def.receiver().is_none() }
+    let .Some(call) = cop.send_of(node) else { return false }
+    if cop.is_def_modifier(call) { return false }
+    let category = cop.category_of(call.name().as_slice())
+    VISIBILITIES[..].any({ visibility => cop.index_of(visibility.prefix(), category).is_some() })
+}
+
+// ---- the corrections ----
+
+/// `collapsing_nodes`: the elements that take the blank lines above them along,
+/// which are all that move but the anchors and [is_separator]s.
+priv fn Body.collapsing(body: Body, lines: Lines, misplaced: [Misplaced]) -> Result<Set<(u64, u64)>, rn.cops.util.ruby_name.Raised> {
+    let moved: Set<(u64, u64)> = Set.new()
+    for element in misplaced {
+        let .Some(shift) = element.shift else { continue }
+        for index in shift.first..shift.end { moved.insert((shift.group, index)) }
+    }
+    let collapsing = moved.items()
+    collapsing.sort()
+    let separators = body.separators(lines, collapsing)?
+    for separator in separators { moved.remove(separator) }
+    for element in misplaced {
+        if element.shift is .Some(shift) { moved.remove((shift.group, shift.anchor)) }
+    }
+    .Ok(move moved)
+}
+
+/// `separators`: in each run of moved siblings with only blank lines between
+/// them, and with more right after it, the first below a blank line.
+priv fn Body.separators(body: Body, lines: Lines, moved: [(u64, u64)]) -> Result<Vec<(u64, u64)>, rn.cops.util.ruby_name.Raised> {
+    let separators: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while start < moved.len() {
+        let (group, first) = moved[start]
+        let nodes = body.groups[group].nodes[..]
+        let last = first
+        while start + 1 < moved.len() && moved[start + 1] == (group, last + 1) && lines.are_blank_between(nodes[last], nodes[last + 1]) {
+            last += 1
+            start += 1
+        }
+        start += 1
+        // `directly_followed?`
+        let next = lines.last_of(nodes[last]) + 1
+        if lines.is_blank(next.to_i64())? || (last + 1 == nodes.len() && !lines.is_comment(next)) { continue }
+        for index in first..=last {
+            // `blank_line_above?`
+            if !lines.is_blank(lines.first_with_comment(nodes[index]).to_i64() - 1)? { continue }
+            separators.push((group, index))
+            break
+        }
+    }
+    .Ok(move separators)
+}
+
+/// `autocorrect`
+priv fn Body.correction(body: Body, lines: Lines, shift: Shift, collapsing: Set<(u64, u64)>) -> Result<rn.corrector.Corrector, rn.cops.util.ruby_name.Raised> {
+    let source = lines.file.source
+    let nodes = body.groups[shift.group].nodes[..]
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let (anchor_line, anchor_end) = lines.range_with_comment(nodes[shift.anchor])
+    // Upstream's range starts at the line break before the first line.
+    if anchor_line == 1 { return .Err(index_error("The range -1...${source.line_index().char_offset(anchor_end)} is outside the bounds of the source")) }
+    for back in 0..shift.end - shift.first {
+        let index = shift.end - 1 - back
+        let (line, end) = lines.range_with_comment(nodes[index])
+        let begin = lines.break_before(line)
+        let text: Vec<u8> = []
+        source.buffer_bytes(begin, end, mut text)
+        if corrector.insert_before(lines.break_before(anchor_line), anchor_end, text).is_err() { return .Err(clobbering()) }
+        // `vacated_range`
+        if collapsing.contains((shift.group, index)) {
+            let above = line.to_i64() - 1
+            while lines.is_blank(above)? { above -= 1 }
+            begin = lines.end_of(std.num.max(above, 1).to_u64())
+        }
+        if corrector.remove(begin, end).is_err() { return .Err(clobbering()) }
+    }
+    .Ok(move corrector)
+}
+
+priv fn index_error(move message: str) -> rn.cops.util.ruby_name.Raised { rn.cops.util.ruby_name.Raised { class: "IndexError", message: move message } }
+
+priv fn clobbering() -> rn.cops.util.ruby_name.Raised {
+    rn.cops.util.ruby_name.Raised { class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" }
+}
+
+/// The lines of the file, 1-based.
+@derive(Copy)
+struct Lines {
+    file: view rn.cops.FileContext
+}
+
+priv fn Lines.line_of(lines: Lines, byte: u64) -> u64 { rn.cops.util.line0(lines.file.source, byte) + 1 }
+
+priv fn Lines.start_of(lines: Lines, line: u64) -> u64 { lines.file.source.line_index().line_start(line - 1) }
+
+/// Where the line ends, without its line break.
+priv fn Lines.end_of(lines: Lines, line: u64) -> u64 { rn.cops.util.line_end_of(lines.file.source.raw, lines.start_of(line)) }
+
+/// The line break before the line, or the start of the file.
+priv fn Lines.break_before(lines: Lines, line: u64) -> u64 {
+    if line == 1 { return 0 }
+    let start = lines.start_of(line)
+    if lines.file.source.raw[..start].ends_with(b"\r\n") { start - 2 } else { start - 1 }
+}
+
+/// `source_range_with_comment`: the first line and where the last one ends.
+priv fn Lines.range_with_comment(lines: Lines, node: prism.Node) -> (u64, u64) { (lines.first_with_comment(node), lines.end_of(lines.last_of(node))) }
+
+/// `begin_pos_with_comment`: the first of the comments on the lines right above
+/// the node that has a line to itself, or the node's first line.
+priv fn Lines.first_with_comment(lines: Lines, node: prism.Node) -> u64 {
+    let line = lines.line_of(node.location().start())
+    let first = line
+    while line > 1 && rn.directives.comments.on_line(lines.file.parse, lines.file.source.line_index(), line - 2).is_some() {
+        line -= 1
+        if lines.is_comment(line) { first = line }
+    }
+    first
+}
+
+/// `end_position_for`: the last line of the node or of a heredoc in it.
+priv fn Lines.last_of(lines: Lines, node: prism.Node) -> u64 {
+    let last = node.location().end()
+    for at in node.index()..node.end() {
+        if rn.cops.util.heredoc.heredoc(node.t.at(at)) is .Some(heredoc) { last = std.num.max(last, heredoc.closing.start()) }
+    }
+    lines.line_of(last)
+}
+
+/// `whole_line_comment_at_line?`
+priv fn Lines.is_comment(lines: Lines, line: u64) -> bool {
+    if line > lines.file.source.line_count() { return false }
+    let text = lines.file.source.raw[lines.start_of(line)..lines.end_of(line)]
+    text[rn.cops.util.skip_space(text, 0)..].starts_with(b"#")
+}
+
+/// `blank_between?`
+priv fn Lines.are_blank_between(lines: Lines, first: prism.Node, second: prism.Node) -> bool {
+    for line in lines.last_of(first) + 1..lines.first_with_comment(second) {
+        if !rn.cops.util.is_blank(lines.file.source.raw[lines.start_of(line)..lines.end_of(line)]) { return false }
+    }
+    true
+}
+
+/// `buffer.source_line(line).blank?`, which is `source_lines.fetch(line - 1)`:
+/// from line 0 up it counts from the end, and raises past it.
+priv fn Lines.is_blank(lines: Lines, line: i64) -> Result<bool, rn.cops.util.ruby_name.Raised> {
+    let count = lines.file.source.line_count().to_i64()
+    let index = line - 1
+    if index < -count || index >= count { return .Err(index_error("index ${index} outside of array bounds: ${-count}...${count}")) }
+    let wrapped = (if index < 0 { index + count } else { index }).to_u64() + 1
+    .Ok(rn.cops.util.is_blank(lines.file.source.raw[lines.start_of(wrapped)..lines.end_of(wrapped)]))
+}

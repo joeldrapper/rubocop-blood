@@ -1,0 +1,355 @@
+/// Strings as the Parser gem's lexer cuts them up.
+namespace rn.cops.style_document_dynamic_eval_definition
+
+/// An interpolation: the bytes the lexer leaves to the parser, and the child
+/// they become.
+@derive(Copy)
+struct Interpolation {
+    begin: u64
+    end: u64
+    child: Child
+}
+
+/// `#{}` is a `begin`, and `#@a` its variable.
+fn interpolation(part: prism.Node) -> Option<Interpolation> {
+    let location = part.location()
+    let (begin, end) = (location.start(), location.end())
+    if part.kind() == .EmbeddedStatementsNode { return .Some(Interpolation { begin, end, child: Child { begin, end, interpolation: true } }) }
+    let variable = part.as_embedded_variable_node()?.variable().location()
+    .Some(Interpolation { begin, end, child: Child { begin: variable.start(), end: variable.end() } })
+}
+
+/// The string as the Parser gem has it. Its lexer makes a `str` at each newline
+/// and before each interpolation, but never an empty one. A `\` that continues
+/// the line adds nothing to the value (outside a squiggly heredoc), yet starts
+/// the next `str`, even past an interpolation. In a squiggly heredoc the `str`s
+/// go through `Lexer::Dedenter`, which drops those it empties.
+///
+/// `None` for what this does not model: strings side by side, a heredoc inside
+/// an interpolation of a string, and encodings in which a `\` byte may be part
+/// of a character.
+fn lexed(node: prism.InterpolatedStringNode, source: rn.source.SourceFile) -> Option<Literal> needs { prism.C } {
+    if !has_plain_backslashes(source.encoding().name) { return .None }
+    let opening = node.opening_loc()?
+    let closing = node.closing_loc()?
+    let heredoc = is_heredoc(.Some(opening))
+    let squiggly = opening.as_slice().starts_with(b"<<~")
+    let (start, end) = (opening.end(), closing.start())
+    if heredoc {
+        let lines = source.line_index()
+        start = lines.line_start(lines.line_of(node.parts().first()?.location().start()))
+        end = lines.line_start(lines.line_of(closing.start()))
+    }
+    let interpolations = interpolations_of(node, heredoc)?
+    if interpolations.any({ it => it.begin < start || it.end > end }) { return .None }
+
+    let raw = source.raw
+    let buffer = Buffer { begin: .None, end: 0, value: [], pieces: [] }
+    let indentation: Option<u64> = .None
+    let line = start
+    let next: u64 = 0
+    let at = start
+    while at < end {
+        let begin = at
+        if next < interpolations.len() && interpolations[next].begin == at {
+            buffer.flush()
+            buffer.pieces.push(Piece { child: interpolations[next].child, value: .None })
+            at = interpolations[next].end
+            next += 1
+        } else if newline_length(raw, at) is .Some(length) {
+            if squiggly { indentation = least_indentation(indentation, raw[line..at]) }
+            at += length
+            buffer.add(begin, at, b"\n")
+            buffer.flush()
+            line = at
+        } else if raw[at] != '\\' {
+            at += 1
+            buffer.add(begin, at, raw[begin..at])
+        } else if newline_length(raw, at + 1) is .Some(length) {
+            at += 1 + length
+            let value: [u8] = if squiggly { b"\\\n" } else { b"" }
+            buffer.add(begin, at, value)
+        } else {
+            let (length, value) = escape(raw[at + 1..end])
+            at = std.num.min(at + 1 + length, end)
+            buffer.add(begin, at, [value])
+        }
+    }
+    if !heredoc { buffer.flush() }
+
+    let pieces = move buffer.pieces
+    let body: Option<(u64, u64)> = .None
+    if heredoc {
+        body = .Some((start, end))
+        if !pieces.is_empty() { body = .Some((pieces[0].child.begin, pieces[pieces.len() - 1].child.end)) }
+    }
+    let children = match indentation {
+        .Some(level) => dedented(pieces, level)
+        .None => [piece.child for piece in pieces]
+    }
+    .Some(Literal { children: move children, heredoc_body: body })
+}
+
+/// Whether a `\` byte is always a backslash in this encoding.
+priv fn has_plain_backslashes(encoding: str) -> bool {
+    encoding == "UTF-8" || encoding == "US-ASCII" || encoding == "ASCII-8BIT"
+        || encoding.starts_with("ISO-8859") || encoding.starts_with("Windows-125") || encoding.starts_with("EUC-")
+}
+
+/// The length of the newline at `at`, if one is there.
+priv fn newline_length(raw: [u8], at: u64) -> Option<u64> {
+    let text = raw[std.num.min(at, raw.len())..]
+    if text.starts_with(b"\n") { .Some(1) } else if text.starts_with(b"\r\n") { .Some(2) } else { .None }
+}
+
+/// The text the lexer has read but not made a `str` of (`Lexer::Literal`).
+struct Buffer {
+    begin: Option<u64>
+    end: u64
+    value: Vec<u8>
+    pieces: Vec<Piece>
+}
+
+/// `extend_string`.
+priv fn Buffer.add(mut buffer: Buffer, begin: u64, end: u64, value: [u8]) {
+    if buffer.begin.is_none() { buffer.begin = .Some(begin) }
+    buffer.end = end
+    buffer.value.push_bytes(value)
+}
+
+/// `flush_string`: an empty buffer makes no `str`, and keeps where it began.
+priv fn Buffer.flush(mut buffer: Buffer) {
+    if buffer.value.is_empty() { return }
+    let child = Child { begin: buffer.begin ?? buffer.end, end: buffer.end }
+    buffer.pieces.push(Piece { child, value: .Some(std.mem.take(mut buffer.value)) })
+    buffer.begin = .None
+}
+
+// ---- escapes ----
+
+/// The bytes an escape takes after its `\`, and the byte of its value as far as
+/// the dedenter cares: `x` unless it is whitespace or a backslash.
+fn escape(text: [u8]) -> (u64, u8) {
+    if text.is_empty() { return (0, 'x') }
+    match text[0] {
+        'n' => (1, '\n')
+        't' => (1, '\t')
+        's' => (1, ' ')
+        'r' => (1, '\r')
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => escape_code(text, 0, 3, 8)
+        'x' => escape_code(text, 1, 2, 16)
+        'u' if text.starts_with(b"u{") => {
+            let end = std.bytes.find_byte(text, 0, text.len(), '}')
+            if end == text.len() || std.bytes.find_byte_opt(text[..end], '\n').is_some() { return (1, 'x') }
+            // Several code points make a longer value.
+            let codes = rn.cops.util.strip(text[2..end])
+            let (length, value) = escape_code(codes, 0, 6, 16)
+            (end + 1, if length == codes.len() { value } else { 'x' })
+        }
+        'u' => escape_code(text, 1, 4, 16)
+        'c' => (2, 'x')
+        'C' | 'M' if text.len() > 1 && text[1] == '-' => (3, 'x')
+        other => (1, dedenter_byte(other.to_u32()))
+    }
+}
+
+/// An escape of up to `limit` digits that start at `from`.
+priv fn escape_code(text: [u8], from: u64, limit: u64, radix: u32) -> (u64, u8) {
+    let end = from
+    let value: u32 = 0
+    while end < text.len() && end < from + limit && digit(text[end], radix) is .Some(digit) {
+        value = value * radix + digit
+        end += 1
+    }
+    (end, dedenter_byte(value))
+}
+
+priv fn digit(byte: u8, radix: u32) -> Option<u32> {
+    let value = match std.text.ascii_lower(byte) {
+        lower if std.text.is_ascii_digit(lower) => (lower - '0').to_u32()
+        lower if std.text.is_ascii_hexdigit(lower) => (lower - 'a').to_u32() + 10
+        _ => return .None
+    }
+    if value < radix { .Some(value) } else { .None }
+}
+
+priv fn dedenter_byte(char: u32) -> u8 {
+    if char == ' ' || char == '\t' || char == '\n' || char == '\r' || char == '\\' { char.to_u8() } else { 'x' }
+}
+
+// ---- squiggly heredocs ----
+
+/// `infer_indent_level`: the lesser of `level` and the indentation of a line,
+/// tabs reaching to the next multiple of 8. A blank line does not count.
+priv fn least_indentation(level: Option<u64>, line: [u8]) -> Option<u64> {
+    let end = line.len()
+    while end > 0 && line[end - 1] == '\r' { end -= 1 }
+    let width: u64 = 0
+    for byte in line[..end] {
+        match byte {
+            ' ' => width += 1
+            '\t' => width += 8 - width % 8
+            _ => return .Some(std.num.min(level ?? width, width))
+        }
+    }
+    level
+}
+
+/// The children of a squiggly heredoc whose lines are indented by `level`.
+priv fn dedented(pieces: [Piece], level: u64) -> Vec<Child> {
+    let dedenter = Dedenter { level, at_line_begin: true }
+    let children: Vec<Child> = []
+    for piece in pieces {
+        if piece.value is .Some(value) {
+            let value = value.clone()
+            dedenter.dedent(mut value)
+            if value.is_empty() { continue }
+        } else {
+            dedenter.at_line_begin = false
+        }
+        children.push(piece.child)
+    }
+    move children
+}
+
+/// `Lexer::Dedenter`.
+struct Dedenter {
+    level: u64
+    at_line_begin: bool
+}
+
+/// Dedents each line of `value`, a `\` at its end having joined it to the next.
+fn Dedenter.dedent(mut dedenter: Dedenter, mut value: Vec<u8>) {
+    let lines = split_continuations(value)
+    // `lines = [string] if lines.length == 1` keeps the `\`.
+    if lines.len() == 1 { lines = [value.view_of()] }
+    let dedented: Vec<u8> = []
+    for i in 0..lines.len() {
+        let skipped = if i > 0 || dedenter.at_line_begin { dedenter.indentation(lines[i]) } else { 0 }
+        dedented.push_bytes(lines[i][skipped..])
+    }
+    value = move dedented
+    dedenter.at_line_begin = value.view_of().ends_with(b"\n")
+}
+
+/// `string.split("\\\n")`, which leaves out the empty strings at the end.
+priv fn split_continuations(text: [u8]) -> Vec<[u8]> {
+    let lines: Vec<[u8]> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.bytes.find(text, from, text.len(), b"\\\n")
+        lines.push(text[from..end])
+        from = std.num.min(end + 2, text.len())
+    }
+    while lines.len() > 0 && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    move lines
+}
+
+/// How much of the start of `line` goes: whitespace as wide as the level, less a
+/// tab that reaches past it.
+priv fn Dedenter.indentation(dedenter: Dedenter, line: [u8]) -> u64 {
+    let left = dedenter.level.to_i64()
+    let end: u64 = 0
+    while end < line.len() && left > 0 {
+        if line[end] == ' ' {
+            left -= 1
+        } else if line[end] == '\t' && 8 * (end / 8 + 1) <= dedenter.level {
+            left -= 8
+        } else {
+            break
+        }
+        end += 1
+    }
+    end
+}
+
+// ---- interpolations ----
+
+/// The interpolations the lexer comes across, in order.
+priv fn interpolations_of(node: prism.InterpolatedStringNode, heredoc: bool) -> Option<Vec<Interpolation>> needs { prism.C } {
+    let found: Vec<Interpolation> = []
+    for part in node.parts().iter() {
+        let .Some(interpolation) = interpolation(part) else { continue }
+        // The lexer reads the body of a heredoc inside the interpolation as
+        // text of the outer one, its interpolations included.
+        let inner = heredocs_in(part)
+        if !inner.is_empty() && !(heredoc && add_interpolations(inner, mut found)) { return .None }
+        found.push(interpolation)
+    }
+    found.sort_by_key({ it => it.begin })
+
+    // It only gets to a body that follows the `}`: one inside its own
+    // interpolation is skipped with that.
+    let read: Vec<Interpolation> = []
+    let end: u64 = 0
+    for interpolation in found {
+        if interpolation.begin < end { continue }
+        end = interpolation.end
+        read.push(interpolation)
+    }
+    .Some(move read)
+}
+
+/// The heredocs in `node` that are not in one another.
+priv fn heredocs_in(node: prism.Node) -> Vec<prism.Node> {
+    let found: Vec<prism.Node> = []
+    let at = node.index() + 1
+    while at < node.end() {
+        let inner = node.t.at(at)
+        if rn.cops.util.heredoc.is_heredoc(inner) {
+            found.push(inner)
+            at = inner.end()
+        } else {
+            at += 1
+        }
+    }
+    move found
+}
+
+/// Adds the interpolations in the bodies of `heredocs`, and in those of the
+/// heredocs inside them. False for what this does not model.
+priv fn add_interpolations(heredocs: [prism.Node], mut found: Vec<Interpolation>) -> bool needs { prism.C } {
+    for heredoc in heredocs {
+        if heredoc.as_string_node() is .Some(string) {
+            if string.opening_loc() is .Some(opening) && std.bytes.find_byte_opt(opening.as_slice(), '\'').is_some() && !add_quoted_interpolations(string.content_loc(), mut found) { return false }
+            continue
+        }
+        for part in parts_of(heredoc) {
+            let .Some(interpolation) = interpolation(part) else { continue }
+            if !add_interpolations(heredocs_in(part), mut found) { return false }
+            found.push(interpolation)
+        }
+    }
+    true
+}
+
+priv fn parts_of(string: prism.Node) -> Vec<prism.Node> {
+    if string.as_interpolated_string_node() is .Some(string) { return string.parts().iter() }
+    if string.as_interpolated_x_string_node() is .Some(string) { return string.parts().iter() }
+    []
+}
+
+const QUOTED_OPENING: [u8] = b"<<RN_REQUOTED\n"
+
+/// Adds what would be interpolations in the `body` of a single-quoted heredoc,
+/// which the lexer reads as text of the outer heredoc: those of the same body in
+/// a plain heredoc. False when that does not parse, or holds a heredoc.
+priv fn add_quoted_interpolations(body: prism.Location, mut found: Vec<Interpolation>) -> bool needs { prism.C } {
+    let code = QUOTED_OPENING.to_vec()
+    code.push_bytes(body.as_slice())
+    if !body.as_slice().ends_with(b"\n") { code.push('\n') }
+    code.push_bytes(b"RN_REQUOTED\n")
+    let parse = prism.parse_latest(code)
+    if !parse.is_success() { return false }
+    let .Some(program) = parse.node().as_program_node() else { return false }
+    let .Some(string) = program.statements().body().first() else { return false }
+    let .Some(string) = string.as_interpolated_string_node() else { return string.kind() == .StringNode }
+    for part in string.parts().iter() {
+        let .Some(inner) = interpolation(part) else { continue }
+        if !heredocs_in(part).is_empty() { return false }
+        let offset = body.start()
+        let child = Child { begin: offset + inner.child.begin - QUOTED_OPENING.len(), end: offset + inner.child.end - QUOTED_OPENING.len(), interpolation: inner.child.interpolation }
+        found.push(Interpolation { begin: offset + inner.begin - QUOTED_OPENING.len(), end: offset + inner.end - QUOTED_OPENING.len(), child })
+    }
+    true
+}

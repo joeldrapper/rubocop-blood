@@ -1,0 +1,64 @@
+namespace rn.cops.lint_next_without_accumulator
+
+pub const COP_NAME: str = "Lint/NextWithoutAccumulator"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNextWithoutAccumulator), notes: "Spec corpus and 5 real repos (own and default config): 0 diffs. No options, no autocorrect." }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintNextWithoutAccumulator(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    if nodes.ids_of(.NextNode).is_empty() { return [] }
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls_to([b"reduce", b"inject"]) {
+        let .Some(body) = reduce_body(call) else { continue }
+        // `void_next`: upstream's `find` keeps the last match.
+        if last_bare_next(nodes, body.index(), body.end()) is .Some(id) {
+            let range = nodes.node(id).location()
+            offenses.push(rn.offense.Offense.warning(COP_NAME, "Use `next` with an accumulator argument in a `reduce`.", range.start(), range.end()))
+        }
+    }
+    move offenses
+}
+
+/// `on_body_of_reduce`: the body of `reduce(initial) { ... }`, which must be a
+/// `begin` in Parser: several statements, or parentheses.
+priv fn reduce_body(call: prism.CallNode) -> Option<prism.Node> {
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || arguments.at(0).kind() == .SymbolNode { return .None }
+    let body = rn.shapes.literal_block(call)?.body()?
+    let statements = body.as_statements_node()?.body()
+    if statements.len() > 1 || (statements.len() == 1 && statements.at(0).kind() == .ParenthesesNode) { .Some(body) } else { .None }
+}
+
+/// The last `next` without a value, in the order of Parser's tree, among the
+/// nodes `from..to` and outside any other block.
+priv fn last_bare_next(nodes: rn.cops.nodes.NodeIndex, from: u32, to: u32) -> Option<u32> {
+    let last: Option<u32> = .None
+    let id = from
+    while id < to {
+        let node = nodes.node(id)
+        if rn.cops.util.blocks.is_any_block(node) {
+            id = nodes.end(id)
+            continue
+        }
+        if node.as_next_node() is .Some(next) && next.arguments().is_none() { last = .Some(id) }
+        // An `unless` has its `else` before its body.
+        if node.as_unless_node() is .Some(unless) && unless.else_clause() is .Some(clause) && unless.statements() is .Some(body) {
+            let (body, clause) = (body.as_node(), clause.as_node())
+            for (begin, end) in [(body.index(), body.end()), (clause.index(), clause.end()), (id + 1, body.index())] {
+                if last_bare_next(nodes, begin, end) is .Some(found) {
+                    last = .Some(found)
+                    break
+                }
+            }
+            id = nodes.end(id)
+            continue
+        }
+        id += 1
+    }
+    last
+}

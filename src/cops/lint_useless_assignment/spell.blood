@@ -1,0 +1,174 @@
+/// `DidYouMean::SpellChecker` (Ruby 3.3), as `NameSimilarity` uses it.
+namespace rn.cops.lint_useless_assignment.spell
+
+/// `SpellChecker.new(dictionary:).correct(input).first`.
+pub fn closest(dictionary: [str], input: str) -> Option<str> {
+    let wanted = normalize(input)
+    let threshold = if wanted.len() > 3 { 0.834 } else { 0.77 }
+    // Each word's similarity and index. Words are picked by their normalized
+    // form but ranked as written.
+    let ranked: Vec<(f64, u64)> = []
+    for i in 0..dictionary.len() {
+        if dictionary[i] == input || jaro_winkler(normalize(dictionary[i]), wanted) < threshold { continue }
+        ranked.push((jaro_winkler([c + 0u32 for c in dictionary[i].chars()], wanted), i))
+    }
+    if ranked.is_empty() { return .None }
+    sort(mut ranked)
+    ranked.reverse()
+
+    // `(input.length * 0.25).ceil`
+    let mistypes = (wanted.len() + 3) / 4
+    let misspelled: Option<u64> = .None
+    for (_, i) in ranked {
+        let word = normalize(dictionary[i])
+        let distance = levenshtein(word, wanted)
+        if distance <= mistypes { return .Some(dictionary[i].clone()) }
+        if misspelled.is_none() && distance < std.num.min(wanted.len(), word.len()) { misspelled = .Some(i) }
+    }
+    .Some(dictionary[misspelled?].clone())
+}
+
+/// `normalize`: downcased and without `@`.
+priv fn normalize(word: str) -> Vec<u32> { [c + 0u32 for c in word.lower().chars() if c != '@'] }
+
+/// `Jaro.distance`.
+priv fn jaro(a: [u32], b: [u32]) -> f64 {
+    let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) }
+    let range = (long.len() / 2).saturating_sub(1)
+    let matched_short: Vec<bool> = Vec.filled(short.len(), false)
+    let matched_long: Vec<bool> = Vec.filled(long.len(), false)
+    let matches: u64 = 0
+    for i in 0..short.len() {
+        for j in i.saturating_sub(range)..std.num.min(i + range + 1, long.len()) {
+            if matched_long[j] || short[i] != long[j] { continue }
+            matched_short[i] = true
+            matched_long[j] = true
+            matches += 1
+            break
+        }
+    }
+    if matches == 0 { return 0.0 }
+
+    // Matched characters that pair up in another order, by halves.
+    let swapped: u64 = 0
+    let j: u64 = 0
+    for i in 0..short.len() {
+        if !matched_short[i] { continue }
+        while !matched_long[j] { j += 1 }
+        if short[i] != long[j] { swapped += 1 }
+        j += 1
+    }
+    let m = matches.to_f64()
+    let t = (swapped / 2).to_f64()
+    (m / short.len().to_f64() + m / long.len().to_f64() + (m - t) / m) / 3.0
+}
+
+/// `JaroWinkler.distance`: a shared prefix of up to four characters counts.
+priv fn jaro_winkler(a: [u32], b: [u32]) -> f64 {
+    let distance = jaro(a, b)
+    if distance <= 0.7 { return distance }
+    let prefix: u64 = 0
+    while prefix < 4 && prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] { prefix += 1 }
+    distance + prefix.to_f64() * 0.1 * (1.0 - distance)
+}
+
+/// `Levenshtein.distance`, over one row of the table.
+priv fn levenshtein(a: [u32], b: [u32]) -> u64 {
+    if a.is_empty() { return b.len() }
+    let row: Vec<u64> = [j for j in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let above = row[j + 1]
+            let replaced = if a[i] == b[j] { diagonal } else { diagonal + 1 }
+            row[j + 1] = std.num.min(std.num.min(above, row[j]) + 1, replaced)
+            diagonal = above
+        }
+    }
+    row[b.len()]
+}
+
+// ---- sort_by ----
+
+/// Ruby's `sort_by` with Float keys (`rb_uniform_intro_sort_2` in enum.c).
+/// Which of two equally similar words comes out first depends on its steps.
+priv fn sort(mut items: [(f64, u64)]) {
+    let n = items.len()
+    let at: u64 = 1
+    while at < n && items[at - 1].0 <= items[at].0 { at += 1 }
+    if at >= n { return }
+    introsort(mut items, (63 - n.leading_zeros()) * 2)
+}
+
+priv fn introsort(mut items: [(f64, u64)], depth: u64) {
+    let n = items.len()
+    if n <= 16 { return insertion_sort(mut items) }
+    if depth == 0 { return heapsort(mut items) }
+    let pivot = median(items[0].0, items[n / 2].0, items[n - 1].0)
+    // `left..n` and `0..right` are yet to be partitioned.
+    let left: u64 = 0
+    let right = n
+    while left < right {
+        while items[left].0 < pivot { left += 1 }
+        while pivot < items[right - 1].0 { right -= 1 }
+        if left < right {
+            swap(mut items, left, right - 1)
+            left += 1
+            right -= 1
+        }
+    }
+    if n - right > 1 { introsort(mut items[right..], depth - 1) }
+    if left > 1 { introsort(mut items[..left], depth - 1) }
+}
+
+/// `med3_val`.
+priv fn median(a: f64, b: f64, c: f64) -> f64 {
+    if a < b {
+        if b < c { b } else if c < a { a } else { c }
+    } else {
+        if c < b { b } else if a < c { a } else { c }
+    }
+}
+
+priv fn insertion_sort(mut items: [(f64, u64)]) {
+    for i in 1..items.len() {
+        let item = items[i]
+        let at = i
+        while at > 0 && item.0 < items[at - 1].0 {
+            items[at] = items[at - 1]
+            at -= 1
+        }
+        items[at] = item
+    }
+}
+
+priv fn heapsort(mut items: [(f64, u64)]) {
+    let n = items.len()
+    for i in 0..n / 2 { sift_down(mut items, n / 2 - 1 - i, n) }
+    for i in 1..n {
+        swap(mut items, 0, n - i)
+        sift_down(mut items, 0, n - i)
+    }
+}
+
+/// Moves `items[at]` down the heap in `items[..n]`.
+priv fn sift_down(mut items: [(f64, u64)], at: u64, n: u64) {
+    let at = at
+    let item = items[at]
+    loop {
+        let child = at * 2 + 1
+        if child >= n { break }
+        if child + 1 < n && items[child].0 < items[child + 1].0 { child += 1 }
+        if item.0 >= items[child].0 { break }
+        items[at] = items[child]
+        at = child
+    }
+    items[at] = item
+}
+
+priv fn swap(mut items: [(f64, u64)], i: u64, j: u64) {
+    let item = items[i]
+    items[i] = items[j]
+    items[j] = item
+}

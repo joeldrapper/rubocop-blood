@@ -1,0 +1,218 @@
+/// The `TrailingComma` mixin, shared by the three trailing comma cops.
+namespace rn.cops.style_trailing_comma_in_arguments.trailing_comma
+
+/// `EnforcedStyleForMultiline`. A style the cop's `SupportedStylesForMultiline`
+/// lists but the mixin does not know behaves like `no_comma` (every `case` in
+/// the mixin falls through to its `else`).
+@derive(Copy, Eq)
+pub enum Style {
+    NoComma
+    Comma
+    ConsistentComma
+    DiffComma
+}
+
+pub fn Style.from_name(name: str) -> Style {
+    match name {
+        "comma" => .Comma
+        "consistent_comma" => .ConsistentComma
+        "diff_comma" => .DiffComma
+        _ => .NoComma
+    }
+}
+
+/// `extra_avoid_comma_info`.
+priv fn Style.extra_avoid_comma_info(style: Style) -> str {
+    match style {
+        .Comma => ", unless each item is on its own line"
+        .ConsistentComma => ", unless items are split onto multiple lines"
+        .DiffComma => ", unless that item immediately precedes a newline"
+        .NoComma => ""
+    }
+}
+
+/// Reads `EnforcedStyleForMultiline` as `ConfigurableEnforcedStyle#style` does:
+/// `Err` when upstream would raise (`Unknown style ... selected!`, or a value
+/// without `to_sym`).
+pub fn configured_style(options: rn.config.config.CopConfig) -> Result<Style, str> {
+    .Ok(Style.from_name(rn.cops.mixins.configurable_formatting.configured_style(options, "EnforcedStyleForMultiline", "SupportedStylesForMultiline")?))
+}
+
+
+/// What the messages say about one cop: its name and what it calls an item.
+pub struct Kind {
+    cop_name: str
+    one: str
+    multiline: str
+}
+
+/// The node the mixin inspects, as offsets.
+@derive(Copy)
+pub struct Subject {
+    /// `node.source_range`.
+    begin: u64
+    end: u64
+    /// Where `node_end_location(node)` starts: `loc.end`, or the last character.
+    end_loc: u64
+    /// For a `send` or `csend`: `loc.selector&.begin || loc.expression.begin`.
+    selector: Option<u64>
+}
+
+/// The mixin over one file.
+@derive(Copy)
+pub struct Commas {
+    src: [u8]
+    lines: view rn.source.LineIndex
+    style: Style
+}
+
+/// Whether `check` could report anything: there is a comma after the last item,
+/// or one could be wanted. Cheap enough to run before collecting the items.
+pub fn Commas.may_offend(commas: Commas, node: Subject, last_end: u64, after_end: u64) -> bool {
+    commas.comma_after(last_end, after_end, false).is_some() || (commas.style != .NoComma && !commas.same_line(node.begin, node.end))
+}
+
+/// `check(node, items, kind, begin_pos, end_pos)`: `items` is not empty, and
+/// the comma is looked for between the last of them and `after_end`.
+pub fn Commas.check(commas: Commas, node: Subject, items: [prism.Node], after_end: u64, kind: Kind) -> Option<rn.offense.Offense> {
+    let last = items[items.len() - 1]
+    let has_heredoc = std.slice.any(items, { item => heredoc(item) })
+    // Upstream also skips a comma inside a comment, but only whitespace can
+    // come between the item and a comma found here.
+    match commas.comma_after(last.location().end(), after_end, has_heredoc) {
+        .Some(at) => {
+            if commas.should_have_comma(node, items) { .None } else { .Some(commas.avoid_comma(at, kind)) }
+        }
+        .None => {
+            if commas.should_have_comma(node, items) { commas.put_comma(last, kind) } else { .None }
+        }
+    }
+}
+
+/// `comma_offset`: `/\A\s*,/`, without newlines when an item is a heredoc.
+priv fn Commas.comma_after(commas: Commas, from: u64, to: u64, heredoc: bool) -> Option<u64> {
+    let i = from
+    while i < to && rn.cops.util.is_space(commas.src[i]) && !(heredoc && commas.src[i] == '\n') { i += 1 }
+    if i < to && commas.src[i] == ',' { .Some(i) } else { .None }
+}
+
+priv fn Commas.same_line(commas: Commas, a: u64, b: u64) -> bool { commas.lines.line_of(a) == commas.lines.line_of(b) }
+
+/// `should_have_comma?(style, node)`.
+priv fn Commas.should_have_comma(commas: Commas, node: Subject, items: [prism.Node]) -> bool {
+    // `multiline?`
+    if commas.style == .NoComma || commas.same_line(node.begin, node.end) { return false }
+    let elements = commas.elements(node, items)
+    // `allowed_multiline_argument?`
+    if elements.len() == 1 && !commas.begins_its_line(node.end_loc) { return false }
+    let last = items[items.len() - 1]
+    match commas.style {
+        .Comma => commas.no_elements_on_same_line(elements, node.end_loc)
+        .ConsistentComma => !commas.name_and_arguments_on_same_line(node, last)
+        .DiffComma => commas.last_item_precedes_newline(last.location().end(), node.end)
+        .NoComma => false
+    }
+}
+
+/// `elements(node)`: the items, with the pairs of a call's multi-line
+/// braceless hash argument in its place.
+priv fn Commas.elements(commas: Commas, node: Subject, items: [prism.Node]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for item in items {
+        let range = item.location()
+        if node.selector.is_some() && item.as_keyword_hash_node() is .Some(hash) && !commas.same_line(range.start(), range.end()) {
+            let pairs = hash.elements()
+            for i in 0..pairs.len() {
+                let pair = pairs.at(i).location()
+                out.push((pair.start(), pair.end()))
+            }
+        } else {
+            out.push((range.start(), range.end()))
+        }
+    }
+    move out
+}
+
+/// `Util.begins_its_line?` for a closing bracket: only whitespace precedes it.
+priv fn Commas.begins_its_line(commas: Commas, pos: u64) -> bool {
+    let start = commas.lines.line_start(commas.lines.line_of(pos))
+    std.slice.all(commas.src[start..pos], { b => rn.cops.util.is_space(b) })
+}
+
+/// `method_name_and_arguments_on_same_line?`.
+priv fn Commas.name_and_arguments_on_same_line(commas: Commas, node: Subject, last: prism.Node) -> bool {
+    let .Some(selector) = node.selector else { return false }
+    let last_end = last.location().end()
+    commas.same_line(node.end, last_end) && (last.kind() == .HashNode || commas.same_line(selector, last_end))
+}
+
+/// `no_elements_on_same_line?`.
+priv fn Commas.no_elements_on_same_line(commas: Commas, elements: [(u64, u64)], end_loc: u64) -> bool {
+    for i in 0..elements.len() {
+        let next = if i + 1 < elements.len() { elements[i + 1].0 } else { end_loc }
+        if commas.same_line(elements[i].1, next) { return false }
+    }
+    true
+}
+
+/// `last_item_precedes_newline?`: the text from the last item to the node's end
+/// starts with `/,?\s*(#.*)?\n/`.
+priv fn Commas.last_item_precedes_newline(commas: Commas, last_end: u64, node_end: u64) -> bool {
+    let end = std.num.max(node_end, last_end)
+    let i = last_end
+    // `,?` is greedy, and backtracking it cannot help.
+    if i < end && commas.src[i] == ',' { i += 1 }
+    // `\s*` backtracks to the last LF of the leading whitespace when there is
+    // one; otherwise a comment must follow it, then an LF.
+    while i < end && rn.cops.util.is_space(commas.src[i]) {
+        if commas.src[i] == '\n' { return true }
+        i += 1
+    }
+    i < end && commas.src[i] == '#' && std.slice.any(commas.src[i..end], { b => b == '\n' })
+}
+
+/// `avoid_comma`: `PunctuationCorrector.swap_comma` removes the comma.
+priv fn Commas.avoid_comma(commas: Commas, at: u64, kind: Kind) -> rn.offense.Offense {
+    let message = "Avoid comma after the last ${kind.one}${commas.style.extra_avoid_comma_info()}."
+    rn.offense.Offense.new(kind.cop_name, move message, at, at + 1).corrected_by([rn.offense.Edit.remove(at, at + 1)])
+}
+
+/// `put_comma`: the offense is the last line of the item, from its first
+/// non-space character; a block pass or `...` gets no comma.
+priv fn Commas.put_comma(commas: Commas, last: prism.Node, kind: Kind) -> Option<rn.offense.Offense> {
+    if last.kind() == .BlockArgumentNode || last.kind() == .ForwardingArgumentsNode { return .None }
+    let range = last.location()
+    let (begin, end) = (range.start(), range.end())
+    // The last line is searched from its newline, if the item has one.
+    let start = end
+    while start > begin && commas.src[start - 1] != '\n' { start -= 1 }
+    while start < end && rn.cops.util.is_space(commas.src[start]) { start += 1 }
+    if start == end { return .None }
+    // `corrector.insert_after(last_item, ',')`: anchored to the whole item, not
+    // to the offense range.
+    let corrector = rn.corrector.Corrector.new(commas.src.len())
+    if corrector.insert_after(begin, end, b",").is_err() { return .None }
+    let message = "Put a comma after the last ${kind.multiline}."
+    .Some(rn.offense.Offense.new(kind.cop_name, move message, start, end).corrected_with(move corrector))
+}
+
+/// `heredoc?(node)` for the Parser node a Prism node becomes.
+priv fn heredoc(node: prism.Node) -> bool {
+    // `node.loc?(:heredoc_body)`: a str, dstr or xstr heredoc.
+    if rn.cops.util.heredoc.is_heredoc(node) { return true }
+    if node.as_call_node() is .Some(call) { return heredoc_send(call) }
+    // `pair` and `hash`: the last child.
+    if node.as_assoc_node() is .Some(pair) { return heredoc(pair.value()) }
+    if node.as_hash_node() is .Some(hash) { return hash.elements().last() is .Some(last) && heredoc(last) }
+    if node.as_keyword_hash_node() is .Some(hash) { return hash.elements().last() is .Some(last) && heredoc(last) }
+    false
+}
+
+/// `heredoc_send?`: a `send` looks at its last argument, or at its receiver
+/// when it has none. A `csend` or a call with a literal block is no `send`, and
+/// a block pass, the last argument, is never a heredoc.
+priv fn heredoc_send(call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || call.block().is_some() { return false }
+    if call.arguments() is .Some(arguments) && arguments.arguments().last() is .Some(last) { return heredoc(last) }
+    call.receiver() is .Some(receiver) && heredoc(receiver)
+}

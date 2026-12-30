@@ -1,0 +1,200 @@
+namespace rn.cops.style_combinable_defined
+
+pub const COP_NAME: str = "Style/CombinableDefined"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleCombinableDefined), status: rn.cops.Status.Verified, notes: "zero diffs: spec corpus, 5 repos src/default, full rubocop spec suite, -a/-A on the repos and the mini corpus (cop has no options); adversarial inputs on the Parser (Ruby 2.7) and Prism (Ruby 3.4) paths, offenses, -a/-A output and cop errors (CRLF, Latin-1, Shift_JIS, binary, heredocs, `&.`, `::`, `self::`, block/numblock/itblock and block-pass arguments, nested parenthesized `and`s, disable directives); quirks reproduced: the operator scan matches `and` inside comments and words, a left operand equal to the right one is removed as a right operand (wrapping around the file, `IndexError` cop error)" }
+
+pub const MSG: str = "Combine nested `defined?` calls."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleCombinableDefined(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let ands = file.nodes().of(.AndNode)
+    if ands.is_empty() { return [] }
+    let encoding = file.source.encoding()
+    let eq = rn.cops.util.parser_eq.ParserEq { legacy_static_regexp: false, numblock: true, ..rn.cops.util.parser_eq.ParserEq.for_file(file) }
+    // An empty map stands for none (a real one has an entry for the end).
+    let (text, map): (Vec<u8>, Vec<u32>) = match file.source.buffer_source() {
+        .Some((text, map)) => (move text, move map)
+        .None => ([], [])
+    }
+    let buffer = Buffer { text: if map.is_empty() { file.source.raw[..] } else { text[..] }, map: map[..], binary: encoding.is_binary() }
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, node) in ands {
+        let .Some(both) = node.as_and_node() else { continue }
+        if check(both, eq, buffer, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// An operand of an `and`, and the last child of that `and`.
+@derive(Copy)
+struct Term {
+    node: prism.Node
+    parent_last: prism.Node
+}
+
+/// `terms(node)`: the non-`and` operands of `node` and of every `and` below it,
+/// in pre-order.
+priv fn collect_terms(node: prism.AndNode, mut terms: Vec<Term>) {
+    for operand in [node.left(), node.right()] {
+        if operand.kind() != .AndNode { terms.push(Term { node: operand, parent_last: node.right() }) }
+        collect_below(operand, mut terms)
+    }
+}
+
+priv fn collect_below(node: prism.Node, mut terms: Vec<Term>) {
+    if node.as_and_node() is .Some(both) {
+        collect_terms(both, mut terms)
+        return
+    }
+    for child in rn.cops.util.children.of(node) { collect_below(child, mut terms) }
+}
+
+priv fn check(node: prism.AndNode, eq: rn.cops.util.parser_eq.ParserEq, buffer: Buffer, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    // Spares a walk: an operand that is neither is a term that is not `defined?`.
+    for operand in [node.left(), node.right()] {
+        if operand.kind() != .AndNode && operand.kind() != .DefinedNode { return .None }
+    }
+    let terms: Vec<Term> = []
+    collect_terms(node, mut terms)
+    if !terms.all({ term => term.node.kind() == .DefinedNode }) { return .None }
+    let term = terms[repeated_call(terms, eq)?]
+    let location = node.location()
+    let (begin, end) = (location.start(), location.end())
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end)
+    match buffer.removal(term, eq) {
+        .Ok((from, to)) => return .Some(offense.corrected_by([rn.offense.Edit.remove(from, to)]))
+        .Err(message) => {
+            if !file.enabled_lines(COP_NAME, begin, end) { return .Some(move offense) }
+            let (line, column) = file.source.line_index().line_col(begin)
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "IndexError", message })
+            return .None
+        }
+    }
+}
+
+/// The index of the first term whose `defined?` call is also the namespace or
+/// receiver of one of them.
+priv fn repeated_call(terms: [Term], eq: rn.cops.util.parser_eq.ParserEq) -> Option<u64> needs { std.sys.Env } {
+    // `defined_calls`: the call's Parser form, and its term's index.
+    let calls: Vec<(prism.Node, u64)> = []
+    for i in 0..terms.len() {
+        let .Some(defined) = terms[i].node.as_defined_node() else { continue }
+        let subject = defined.value()
+        let is_call = match subject.kind() {
+            .ConstantReadNode | .ConstantPathNode => true
+            .CallNode => subject.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_none()
+            _ => false
+        }
+        if is_call { calls.push((subject, i)) }
+    }
+    let scopes: Vec<Vec<u8>> = []
+    for (call, _) in calls {
+        if call.as_constant_path_node() is .Some(path) {
+            scopes.push(match path.parent() {
+                .Some(parent) => eq.sexp(parent)
+                .None => std.bytes.of_str("(cbase)")
+            })
+        } else if call.as_call_node() is .Some(method) && method.receiver() is .Some(receiver) {
+            scopes.push(eq.sexp(receiver))
+        }
+    }
+    if scopes.is_empty() { return .None }
+    for (call, term) in calls {
+        let sexp = eq.sexp(call)
+        if scopes.any({ scope => scope[..] == sexp[..] }) { return .Some(term) }
+    }
+    .None
+}
+
+/// `buffer.source` (UTF-8, CRLF as LF).
+@derive(Copy)
+struct Buffer {
+    text: [u8]
+    /// Raw offset of each byte of `text` (and its end); empty when `text` is the
+    /// raw source.
+    map: [u32]
+    /// Ruby indexes the buffer by byte (ASCII-8BIT) rather than by character.
+    binary: bool
+}
+
+priv fn Buffer.offset(buffer: Buffer, raw: u64) -> u64 {
+    if buffer.map.is_empty() { raw } else { std.slice.partition_point(buffer.map, { at => at.to_u64() < raw }) }
+}
+
+priv fn Buffer.raw(buffer: Buffer, offset: u64) -> u64 {
+    if buffer.map.is_empty() { offset } else { buffer.map[offset].to_u64() }
+}
+
+/// Ruby's character offset of a byte offset.
+priv fn Buffer.chars(buffer: Buffer, offset: u64) -> u64 {
+    if buffer.binary { return offset }
+    let count: u64 = 0
+    for byte in buffer.text[..offset] {
+        if (byte & 0xC0) != 0x80 { count += 1 }
+    }
+    count
+}
+
+/// The start of the character before `offset` (> 0).
+priv fn Buffer.previous_char(buffer: Buffer, offset: u64) -> u64 {
+    let at = offset - 1
+    if !buffer.binary {
+        while at > 0 && (buffer.text[at] & 0xC0) == 0x80 { at -= 1 }
+    }
+    at
+}
+
+/// The last position before `until` where an operator starts.
+priv fn Buffer.last_operator(buffer: Buffer, until: u64) -> Option<u64> {
+    let at = until
+    while at > 0 {
+        at -= 1
+        let rest = buffer.text[at..]
+        if std.bytes.starts_with(rest, b"&&") || std.bytes.starts_with(rest, b"and") { return .Some(at) }
+    }
+    .None
+}
+
+/// `remove_term`: the raw range `lhs_range_to_remove` or `rhs_range_to_remove`
+/// gives, after `range_with_surrounding_space`; or the message of the
+/// `IndexError` that `check_range_validity` raises.
+priv fn Buffer.removal(buffer: Buffer, term: Term, eq: rn.cops.util.parser_eq.ParserEq) -> Result<(u64, u64), str> needs { std.sys.Env } {
+    let text = buffer.text
+    let location = term.node.location()
+    let start = buffer.offset(location.start())
+    let stop = buffer.offset(location.end())
+    let last = eq.sexp(term.node) == eq.sexp(term.parent_last)
+    // A negative position when the range is outside the source.
+    let begin: i64 = if !last {
+        start.to_i64()
+    } else {
+        // `pos -= 1 until source[pos, 3].start_with?(*OPERATORS)`
+        match buffer.last_operator(start + 1) {
+            .Some(at) => if at > 0 { buffer.previous_char(at).to_i64() } else { -1 }
+            .None => {
+                // Negative positions count from the end of the source. (The
+                // `and`'s operator is there to find.)
+                let .Some(at) = buffer.last_operator(text.len()) else { return .Ok((location.start(), location.start())) }
+                -(buffer.chars(text.len()) - buffer.chars(at)).to_i64() - 1
+            }
+        }
+    }
+    let end = stop
+    if !last {
+        // `pos += 1 until source[..pos].end_with?(*OPERATORS)`
+        while end < text.len() && !(std.bytes.ends_with(text[..=end], b"&&") || std.bytes.ends_with(text[..=end], b"and")) { end += 1 }
+        end = std.num.min(end + 1, text.len())
+    }
+    while end < text.len() && (text[end] == ' ' || text[end] == '\t') { end += 1 }
+    if begin < 0 { return .Err("The range ${begin}...${buffer.chars(end)} is outside the bounds of the source") }
+    .Ok((buffer.raw(begin.to_u64()), buffer.raw(end)))
+}

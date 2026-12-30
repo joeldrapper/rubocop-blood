@@ -1,0 +1,91 @@
+namespace rn.cops.layout_multiline_operation_indentation
+
+pub const COP_NAME: str = "Layout/MultilineOperationIndentation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutMultilineOperationIndentation), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (g01-g10, 51 offenses), edge cases (CRLF, BOM, multibyte, tabs, heredocs, =begin, guards, numblock/itblock), all 5 default repos (1,399) and 6 option variants; -a/-A acdiff 0 diffs incl. variants" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = options.str("EnforcedStyle") ?? "aligned"
+    if style != "aligned" && style != "indented" { return .Err("unsupported EnforcedStyle $style") }
+    .Ok(.LayoutMultilineOperationIndentation(Box.new(Configured {
+        is_aligned: style == "aligned",
+        widths: rn.cops.mixins.multiline_expression_indentation.Widths.from_config(options, config, style)?,
+        types: rn.cops.mixins.multiline_expression_indentation.BlockTypes.from_config(config),
+        blanks: rn.cops.mixins.alignment.blanks(config),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    is_aligned: bool
+    widths: rn.cops.mixins.multiline_expression_indentation.Widths
+    types: rn.cops.mixins.multiline_expression_indentation.BlockTypes
+    blanks: rn.cops.util.alignment_corrector.Blanks
+}
+
+/// `on_send`, `on_and` and `on_or`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let source = file.source
+    let tree = rn.cops.mixins.multiline_expression_indentation.Tree.new(file, cop.types, cop.widths)
+    let shifter = rn.cops.util.alignment_corrector.Shifter.new(file, cop.blanks)
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in tree.nodes.ids_of_any([.CallNode, .IndexTargetNode, .AndNode, .OrNode]) {
+        let .Some((left, right)) = operands(tree.nodes, id) else { continue }
+        let (begin, end) = (right.start(), right.end())
+        if !rn.cops.mixins.multiline_expression_indentation.begins_line(source.raw, begin) { continue }
+        let node = tree.call_at(id)
+        if tree.is_anywhere_in_parentheses(node) { continue }
+
+        let operand = rn.cops.mixins.multiline_expression_indentation.Node.whole(left)
+        let indentation = tree.indentation(if tree.nodes.kind(id) is .AndNode | .OrNode { operand } else { tree.left_hand_side(operand) })
+        let is_aligned = cop.should_align(tree, node)
+        let column = if is_aligned { tree.column(tree.range(node).begin) } else { indentation + tree.correct_indentation(node) }
+        let actual = tree.column(begin)
+        if actual == column { continue }
+        let what = tree.description(node)
+        let message = if is_aligned { "Align the operands of $what spanning multiple lines." } else { "Use ${column - indentation} (not ${actual - indentation}) spaces for indenting $what spanning multiple lines." }
+        let offense = rn.offense.Offense.new(COP_NAME, message, begin, end)
+        offenses.push(rn.cops.util.alignment_corrector.corrected(move offense, source.raw, shifter.shift_range(begin, end, column - actual)))
+    }
+    move offenses
+}
+
+/// The left operand and the range of the right one. Calls with a dot are left to
+/// `Layout/MultilineMethodCallIndentation`.
+priv fn operands(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<(u32, prism.Location)> {
+    let node = nodes.node(id)
+    match node.kind() {
+        .AndNode => { let operation = node.as_and_node()?; .Some((operation.left().index(), operation.right().location())) }
+        .OrNode => { let operation = node.as_or_node()?; .Some((operation.left().index(), operation.right().location())) }
+        .IndexTargetNode => { let target = node.as_index_target_node()?; .Some((target.receiver().index(), target.arguments()?.arguments().first()?.location())) }
+        _ => {
+            // The `=~` of a `match_with_lvasgn` is not entered.
+            let call = node.as_call_node()?
+            let receiver = call.receiver()?
+            if call.call_operator_loc().is_some() || !nodes.entered(id) || call.name().as_slice() == b"[]" { return .None }
+            .Some((receiver.index(), call.arguments()?.arguments().first()?.location()))
+        }
+    }
+}
+
+/// `should_align?`.
+priv fn Configured.should_align(cop: Configured, tree: rn.cops.mixins.multiline_expression_indentation.Tree, node: rn.cops.mixins.multiline_expression_indentation.Node) -> bool {
+    let value = tree.assigned_value(node)
+    if value is .Some(side) && rn.cops.mixins.multiline_expression_indentation.begins_line(tree.source.raw, tree.range(side).begin) { return true }
+    if !cop.is_aligned { return false }
+    if value.is_some() || tree.keyword_around(node).is_some() { return true }
+    tree.call_with_argument(node, false) is .Some(call) && !is_def_modifier(tree.nodes.node(call.id))
+}
+
+/// `def_modifier?`: `private def a`, also after further modifiers.
+priv fn is_def_modifier(move node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.receiver().is_some() || call.is_safe_navigation() { return false }
+    let .Some(arguments) = call.arguments() else { return false }
+    let .Some(argument) = arguments.arguments().first() else { return false }
+    if argument.kind() == .DefNode { return true }
+    let has_block = argument.as_call_node() is .Some(inner) && inner.block() is .Some(block) && block.kind() == .BlockNode
+    !has_block && is_def_modifier(argument)
+}

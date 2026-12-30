@@ -1,0 +1,228 @@
+namespace rn.cops.lint_float_comparison
+
+pub const COP_NAME: str = "Lint/FloatComparison"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintFloatComparison), notes: "0 diffs: spec corpus, 5 repos own+default config, whitequark/prism sign-folding and `Float()`/`Integer()` ArgumentError stress cases. No options." }
+
+pub const MSG_EQUALITY: str = "Avoid equality comparisons of floats as they are unreliable."
+
+pub const MSG_INEQUALITY: str = "Avoid inequality comparisons of floats as they are unreliable."
+
+pub const MSG_CASE: str = "Avoid float literal comparisons in case statements as they are unreliable."
+
+const EQUALITY_METHODS: [[u8]; 4] = [b"==", b"!=", b"eql?", b"equal?"]
+
+const FLOAT_RETURNING_METHODS: [[u8]; 3] = [b"to_f", b"Float", b"fdiv"]
+
+// Upstream lists `@-`, which is no method name (unary minus is `-@`).
+const FLOAT_INSTANCE_METHODS: [[u8]; 6] = [b"abs", b"magnitude", b"modulo", b"next_float", b"prev_float", b"quo"]
+
+const ARITHMETIC_OPERATORS: [[u8]; 6] = [b"+", b"-", b"*", b"/", b"%", b"**"]
+
+/// Methods that return a Float for some receivers or arguments only.
+const ANGLE_METHODS: [[u8]; 3] = [b"angle", b"arg", b"phase"]
+
+const ROUNDING_METHODS: [[u8]; 4] = [b"ceil", b"floor", b"round", b"truncate"]
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintFloatComparison(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .CaseNode]) {
+        let node = nodes.node(id)
+        if node.as_case_node() is .Some(statement) {
+            cop.check_case(file, statement, mut offenses)
+            continue
+        }
+        let .Some(call) = node.as_call_node() else { continue }
+        if !is_one_of(call.name().as_slice(), EQUALITY_METHODS) { continue }
+        let begin = call.location().start()
+        let sign: Option<Sign> = .None
+        if cop.whitequark && rn.cops.util.folded_sign.above(nodes, id) is .Some(folded) {
+            begin = folded.location().start()
+            sign = .Some(sign_of(folded))
+        }
+        match cop.compares_floats(call, sign) {
+            .Ok(true) => {
+                let message = if call.name().as_slice() == b"!=" { MSG_INEQUALITY } else { MSG_EQUALITY }
+                offenses.push(rn.offense.Offense.warning(COP_NAME, message.clone(), begin, rn.shapes.send_range(call).1))
+            }
+            .Ok(false) => {}
+            .Err(message) => report_error(file, begin, message)
+        }
+    }
+    move offenses
+}
+
+priv fn is_one_of(name: [u8], names: [[u8]]) -> bool { std.slice.any(names, { each => each == name }) }
+
+
+/// Upstream's `Float(node.source)` and `Integer(node.source)` raise on `- 1` and
+/// `__LINE__`: functions that hit one return the exception's message.
+priv fn report_error(file: rn.cops.FileContext, begin: u64, message: str) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(begin)
+    file.cop_error(rn.cops.CopError { cop: COP_NAME.clone(), line: .Some(line), column: .Some(column), class: "ArgumentError", message: message.clone() })
+}
+
+/// `on_send`. `sign` is the one that folds into the call's receiver.
+priv fn Configured.compares_floats(cop: Configured, call: prism.CallNode, sign: Option<Sign>) -> Result<bool, str> {
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.len() != 1 { return .Ok(false) }
+    let left = cop.optional_operand(call.receiver(), sign)
+    let right = cop.operand(arguments[0], .None)
+    if cop.is_safe(left) || cop.is_safe(right) { return .Ok(false) }
+    .Ok(cop.is_float(left)? || cop.is_float(right)?)
+}
+
+/// `on_case`
+priv fn Configured.check_case(cop: Configured, file: rn.cops.FileContext, statement: prism.CaseNode, mut offenses: Vec<rn.offense.Offense>) needs { rn.cops.Report } {
+    let branches = statement.conditions()
+    for i in 0..branches.len() {
+        let .Some(branch) = branches.at(i).as_when_node() else { continue }
+        let conditions = branch.conditions()
+        for j in 0..conditions.len() {
+            let operand = cop.operand(conditions.at(j), .None)
+            match cop.is_float(operand) {
+                .Ok(true) => {
+                    let range = conditions.at(j).location()
+                    if !cop.is_safe(operand) { offenses.push(rn.offense.Offense.warning(COP_NAME, MSG_CASE.clone(), range.start(), range.end())) }
+                }
+                .Ok(false) => {}
+                .Err(message) => return report_error(file, statement.location().start(), message)
+            }
+        }
+    }
+}
+
+/// A sign that parser_whitequark folds into a literal.
+@derive(Copy)
+struct Sign {
+    begin: u64
+    negative: bool
+}
+
+priv fn sign_of(call: prism.CallNode) -> Sign { Sign { begin: call.location().start(), negative: call.name().as_slice() == b"-@" } }
+
+/// A Parser node, as far as this cop looks at it. `text` is its source.
+@derive(Copy)
+enum Operand {
+    Float { value: f64, text: [u8] }
+    /// `raises`: `Integer(text)` does.
+    Integer { positive: bool, zero: bool, raises: bool, text: [u8] }
+    /// A `rational` or `complex`.
+    Number { zero: bool }
+    Nil
+    /// Parentheses, by the first node in them.
+    Group { first: Option<prism.Node> }
+    Call { call: prism.CallNode, sign: Option<Sign> }
+    Other
+}
+
+/// `sign` is one that folds into the literal at the start of `node`.
+priv fn Configured.operand(cop: Configured, node: prism.Node, sign: Option<Sign>) -> Operand {
+    let node = node
+    let sign = sign
+    if cop.whitequark && sign is .None && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((receiver, _)) {
+        sign = .Some(sign_of(call))
+        node = receiver
+    }
+    let begin = node.location().start()
+    let negated = false
+    if sign is .Some(sign) {
+        begin = sign.begin
+        negated = sign.negative
+    }
+    let text = node.t.source()[begin..node.location().end()]
+    if node.as_float_node() is .Some(float) {
+        return Operand.Float { value: if negated { -float.value() } else { float.value() }, text }
+    }
+    if node.as_integer_node() is .Some(integer) {
+        let (negative, digits) = integer.value().to_u32_digits()
+        let zero = is_zero(digits)
+        return Operand.Integer { positive: !zero && negative == negated, zero, raises: sign.is_some(), text }
+    }
+    if node.as_rational_node() is .Some(rational) { return Operand.Number { zero: is_zero(rational.numerator().digits()) } }
+    if node.as_imaginary_node() is .Some(imaginary) { return Operand.Number { zero: cop.is_safe(cop.operand(imaginary.numeric(), .None)) } }
+    if node.as_parentheses_node() is .Some(group) { return Operand.Group { first: first_statement(group.body()) } }
+    if node.as_call_node() is .Some(call) {
+        if rn.shapes.literal_block(call).is_some() || call.is_safe_navigation() { return .Other }
+        return Operand.Call { call, sign }
+    }
+    match node.kind() {
+        .SourceLineNode => Operand.Integer { positive: true, zero: false, raises: true, text }
+        .NilNode => .Nil
+        _ => .Other
+    }
+}
+
+priv fn Configured.optional_operand(cop: Configured, node: Option<prism.Node>, sign: Option<Sign>) -> Operand {
+    match node {
+        .Some(node) => cop.operand(node, sign)
+        .None => .Other
+    }
+}
+
+priv fn is_zero(digits: [u32]) -> bool { std.slice.all(digits, { digit => digit == 0 }) }
+
+priv fn first_statement(body: Option<prism.Node>) -> Option<prism.Node> {
+    let body = body?
+    match body.as_statements_node() {
+        .Some(statements) => statements.body().first()
+        .None => .Some(body)
+    }
+}
+
+/// `literal_safe?`: comparing with zero or `nil` is fine.
+priv fn Configured.is_safe(cop: Configured, operand: Operand) -> bool {
+    match operand {
+        Operand.Float { value, .. } => value == 0.0
+        Operand.Integer { zero, .. } | Operand.Number { zero } => zero
+        Operand.Nil => true
+        Operand.Group { first: .Some(node) } => cop.is_safe(cop.operand(node, .None))
+        _ => false
+    }
+}
+
+/// `float?`
+priv fn Configured.is_float(cop: Configured, operand: Operand) -> Result<bool, str> {
+    match operand {
+        Operand.Float { .. } => .Ok(true)
+        Operand.Call { call, sign } => cop.returns_float(call, sign)
+        Operand.Group { first: .Some(node) } => cop.is_float(cop.operand(node, .None))
+        _ => .Ok(false)
+    }
+}
+
+/// `float_send?`
+priv fn Configured.returns_float(cop: Configured, call: prism.CallNode, sign: Option<Sign>) -> Result<bool, str> {
+    let method = call.name().as_slice()
+    let receiver = cop.optional_operand(call.receiver(), sign)
+    if is_one_of(method, ARITHMETIC_OPERATORS) { return .Ok(cop.is_float(receiver)? || cop.is_float(cop.first_argument(call))?) }
+    if is_one_of(method, FLOAT_RETURNING_METHODS) { return .Ok(true) }
+    let Operand.Float { value, text } = receiver else { return .Ok(false) }
+    if is_one_of(method, FLOAT_INSTANCE_METHODS) { return .Ok(true) }
+    if is_one_of(method, ANGLE_METHODS) {
+        return if sign.is_some() { .Err("invalid value for Float(): ${inspect(text)}") } else { .Ok(value < 0.0) }
+    }
+    if !is_one_of(method, ROUNDING_METHODS) { return .Ok(false) }
+    match cop.first_argument(call) {
+        Operand.Integer { raises: true, text, .. } => .Err("invalid value for Integer(): ${inspect(text)}")
+        Operand.Integer { positive, .. } => .Ok(positive)
+        _ => .Ok(false)
+    }
+}
+
+priv fn Configured.first_argument(cop: Configured, call: prism.CallNode) -> Operand {
+    if rn.cops.util.arguments.first(call) is .Some(argument) { cop.operand(argument, .None) } else { .Other }
+}
+
+/// `String#inspect` of a literal's source, which is ASCII.
+priv fn inspect(text: [u8]) -> str { std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.quoted(text, .Utf8, true)) }

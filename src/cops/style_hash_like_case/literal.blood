@@ -1,0 +1,186 @@
+namespace rn.cops.style_hash_like_case.literal
+
+/// `Node#recursive_basic_literal?`: a `send` (no safe navigation, no literal
+/// block) of a comparison operator, `*`, `!` or `<=>` with literal receiver
+/// and arguments; `and`/`or`, `begin` (parentheses, `#{}`), `pair` and the
+/// composite literals (`dstr`, `dsym`, `xstr`, `regexp`, `array`, `hash`,
+/// ranges) whose children all are; the basic literals (`str`, `sym`, `int`,
+/// `float`, `rational`, `complex`, `true`, `false`, `nil`;
+/// `__FILE__`/`__LINE__` are `str`/`int`; under parser_whitequark (`fold`) a
+/// sign before a numeric literal, `- 1`, is part of it).
+pub fn recursive_basic_literal(node: prism.Node, fold: bool) -> bool {
+    match node.kind() {
+        .CallNode => match node.as_call_node() {
+            .Some(call) => literal_send(call, fold)
+            .None => false
+        }
+        .AndNode => match node.as_and_node() {
+            .Some(n) => recursive_basic_literal(n.left(), fold) && recursive_basic_literal(n.right(), fold)
+            .None => false
+        }
+        .OrNode => match node.as_or_node() {
+            .Some(n) => recursive_basic_literal(n.left(), fold) && recursive_basic_literal(n.right(), fold)
+            .None => false
+        }
+        .InterpolatedStringNode => match node.as_interpolated_string_node() {
+            .Some(n) => literal_parts(n.parts(), fold)
+            .None => false
+        }
+        .InterpolatedSymbolNode => match node.as_interpolated_symbol_node() {
+            .Some(n) => literal_parts(n.parts(), fold)
+            .None => false
+        }
+        .InterpolatedXStringNode => match node.as_interpolated_x_string_node() {
+            .Some(n) => literal_parts(n.parts(), fold)
+            .None => false
+        }
+        .InterpolatedRegularExpressionNode => match node.as_interpolated_regular_expression_node() {
+            .Some(n) => literal_parts(n.parts(), fold)
+            .None => false
+        }
+        .ArrayNode => match node.as_array_node() {
+            .Some(n) => all_literal(n.elements(), fold)
+            .None => false
+        }
+        .HashNode => match node.as_hash_node() {
+            .Some(n) => all_literal(n.elements(), fold)
+            .None => false
+        }
+        .KeywordHashNode => match node.as_keyword_hash_node() {
+            .Some(n) => all_literal(n.elements(), fold)
+            .None => false
+        }
+        .AssocNode => match node.as_assoc_node() {
+            .Some(n) => recursive_basic_literal(n.key(), fold) && recursive_basic_literal(n.value(), fold)
+            .None => false
+        }
+        .RangeNode => match node.as_range_node() {
+            .Some(n) => literal_or_none(n.left(), fold) && literal_or_none(n.right(), fold)
+            .None => false
+        }
+        .ParenthesesNode => match node.as_parentheses_node() {
+            .Some(n) => literal_body(n.body(), fold)
+            .None => false
+        }
+        .StringNode | .XStringNode | .RegularExpressionNode | .SymbolNode | .IntegerNode | .FloatNode | .RationalNode
+        | .ImaginaryNode | .TrueNode | .FalseNode | .NilNode | .SourceFileNode | .SourceLineNode => true
+        _ => false
+    }
+}
+
+priv fn literal_send(call: prism.CallNode, fold: bool) -> bool {
+    if fold && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return true }
+    if !literal_operator(call.name().as_slice()) || call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    if !recursive_basic_literal(receiver, fold) { return false }
+    if call.arguments() is .Some(arguments) && !all_literal(arguments.arguments(), fold) { return false }
+    match call.block() {
+        .Some(block_pass) => recursive_basic_literal(block_pass, fold)
+        .None => true
+    }
+}
+
+priv fn literal_operator(name: [u8]) -> bool {
+    name == b"==" || name == b"===" || name == b"!=" || name == b"<=" || name == b">=" || name == b">" || name == b"<" || name == b"*" || name == b"!" || name == b"<=>"
+}
+
+priv fn literal_or_none(node: Option<prism.Node>, fold: bool) -> bool {
+    match node {
+        .Some(node) => recursive_basic_literal(node, fold)
+        .None => true
+    }
+}
+
+priv fn literal_body(body: Option<prism.Node>, fold: bool) -> bool {
+    let .Some(body) = body else { return true }
+    match body.as_statements_node() {
+        .Some(statements) => all_literal(statements.body(), fold)
+        .None => recursive_basic_literal(body, fold)
+    }
+}
+
+priv fn all_literal(list: prism.NodeList, fold: bool) -> bool {
+    list.all { node => recursive_basic_literal(node, fold) }
+}
+
+priv fn literal_parts(parts: prism.NodeList, fold: bool) -> bool {
+    parts.all { part => literal_part(part, fold) }
+}
+
+priv fn literal_part(part: prism.Node, fold: bool) -> bool {
+    match part.kind() {
+        .StringNode => true
+        // `#@a` is the variable itself.
+        .EmbeddedVariableNode => false
+        .EmbeddedStatementsNode => match part.as_embedded_statements_node() {
+            .Some(embedded) => match embedded.statements() {
+                .Some(statements) => all_literal(statements.body(), fold)
+                .None => true
+            }
+            .None => false
+        }
+        _ => recursive_basic_literal(part, fold)
+    }
+}
+
+/// The Parser type of `node`, for the nodes `recursive_basic_literal` accepts
+/// (`"?"` for others). `fold` as there.
+pub fn parser_type(source: [u8], node: prism.Node, fold: bool) -> str from {} needs { std.sys.Env } {
+    match node.kind() {
+        .StringNode => string_type(source, node)
+        .SourceFileNode => "str"
+        .InterpolatedStringNode => "dstr"
+        .SymbolNode => if node.as_symbol_node() is .Some(symbol) && symbol_splits(symbol) { "dsym" } else { "sym" }
+        .InterpolatedSymbolNode => "dsym"
+        .XStringNode | .InterpolatedXStringNode => "xstr"
+        .RegularExpressionNode | .InterpolatedRegularExpressionNode => "regexp"
+        .IntegerNode | .SourceLineNode => "int"
+        .FloatNode => "float"
+        .RationalNode => "rational"
+        .ImaginaryNode => "complex"
+        .TrueNode => "true"
+        .FalseNode => "false"
+        .NilNode => "nil"
+        .ArrayNode => "array"
+        .HashNode | .KeywordHashNode => "hash"
+        .AssocNode => "pair"
+        .RangeNode => if node.as_range_node() is .Some(range) && range.is_exclude_end() { "erange" } else { "irange" }
+        .ParenthesesNode => "begin"
+        .AndNode => "and"
+        .OrNode => "or"
+        .CallNode => match node.as_call_node() {
+            .Some(call) => send_type(source, call, fold)
+            .None => "?"
+        }
+        _ => "?"
+    }
+}
+
+priv fn string_type(source: [u8], node: prism.Node) -> str from {} needs { std.sys.Env } {
+    // Only a value over several lines can be a `dstr`.
+    let .Some(string) = node.as_string_node() else { return "str" }
+    if !std.slice.any(string.content_loc().as_slice(), { c => c == '\n' }) { return "str" }
+    if rn.cops.util.parser_eq.parser_sexp(source, node)[..].starts_with(b"(dstr") { "dstr" } else { "str" }
+}
+
+priv fn send_type(source: [u8], call: prism.CallNode, fold: bool) -> str from {} needs { std.sys.Env } {
+    if fold && rn.cops.util.parser_eq.signed_numeric(call) is .Some(number) { return parser_type(source, number, fold) }
+    if rn.shapes.literal_block(call).is_some() { "block" } else if call.is_safe_navigation() { "csend" } else { "send" }
+}
+
+/// A quoted symbol (`:"..."`, `:'...'`, `%s(...)`) whose content spans source
+/// lines: Parser makes it a `dsym` of one `str` per line (a line continuation
+/// `\` in `:"..."` does not split).
+priv fn symbol_splits(symbol: prism.SymbolNode) -> bool {
+    let .Some(opening) = symbol.opening_loc() else { return false }
+    let opening = opening.as_slice()
+    let plain = opening.starts_with(b":'") || opening.starts_with(b"%s")
+    if !plain && !opening.starts_with(b":\"") { return false }
+    let content = symbol.content_loc().as_slice()
+    let backslashes: u64 = 0
+    for i in 0..content.len() {
+        if content[i] == '\n' && i + 1 < content.len() && (plain || backslashes % 2 == 0) { return true }
+        backslashes = if content[i] == '\\' { backslashes + 1 } else { 0 }
+    }
+    false
+}

@@ -1,0 +1,473 @@
+/// Where `Layout/LineLength` can break a line: `CheckLineBreakable`, semicolons,
+/// blocks and strings.
+namespace rn.cops.layout_line_length.breaks
+
+/// A place to break: `breakable_range`, a whole node or one character. The
+/// line break goes before it.
+pub struct Break {
+    begin: u64
+    end: u64
+    /// `breakable_string_delimiters`: the quote to close and open again.
+    quote: Option<u8> = .None
+    /// `breakable_strings`, for a literal with quotes of its own, and the
+    /// character offset where it begins.
+    split: Option<(u64, rn.cops.layout_line_length.strings.Split)> = .None
+}
+
+/// The correction of `register_offense`: an `insert_before` at each of
+/// `break_ranges`.
+pub fn Break.corrector(place: Break, max: i64, source: rn.source.SourceFile) -> Option<rn.corrector.Corrector> needs { rx.Cache } {
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let .Some(quote) = place.quote else {
+        corrector.insert_before(place.begin, place.end, "\n").ok()?
+        return .Some(move corrector)
+    }
+    let insertion = [quote, ' ', '\\', '\n', quote]
+    corrector.insert_before(place.begin, place.end, insertion).ok()?
+    if place.split is .Some((origin, split)) {
+        for at in split.others(quote, max) {
+            let begin = rn.cops.util.byte_at_char(source, origin + at)
+            corrector.insert_before(begin, next_character(source, begin), insertion).ok()?
+        }
+    }
+    .Some(move corrector)
+}
+
+/// The end of `range_between(pos, pos + 1)`.
+priv fn next_character(source: rn.source.SourceFile, at: u64) -> u64 {
+    std.num.min(rn.cops.util.byte_at_char(source, source.line_index().char_offset(at) + 1), source.raw.len())
+}
+
+struct Finder {
+    cop: view rn.cops.layout_line_length.Configured
+    source: view rn.source.SourceFile
+    lines: view rn.source.LineIndex
+    /// `processed_source.lines.size`.
+    line_count: u64
+    comments: [rn.directives.comments.Comment]
+    heredocs: view rn.cops.layout_line_length.heredocs.Heredocs
+    /// `breakable_range_by_line_index`.
+    breaks: Map<u64, Break>
+    /// The breakable collections around the node, innermost last.
+    around: Vec<Collection>
+    /// Where the nodes start whose line `processed_source.lines` lacks.
+    raised: Vec<u64>
+}
+
+/// A node `breakable_collection?` holds for.
+@derive(Copy)
+struct Collection {
+    id: u32
+    /// The node number after its last element.
+    end: u32
+    line: u64
+    /// `children_could_be_broken_up?`, once asked.
+    could_break: Option<bool>
+}
+
+/// The break for each line that has one.
+pub fn find(cop: rn.cops.layout_line_length.Configured, file: rn.cops.FileContext, heredocs: rn.cops.layout_line_length.heredocs.Heredocs, comments: [rn.directives.comments.Comment], line_count: u64) -> Map<u64, Break> needs { rn.cops.Report, rx.Cache } {
+    let nodes = file.nodes()
+    let finder = Finder { cop, source: file.source, lines: file.source.line_index(), line_count, comments, heredocs, breaks: after_semicolons(file, heredocs), around: [], raised: [] }
+    let kinds: Vec<prism.Kind> = [
+        .CallNode, .SuperNode, .ForwardingSuperNode, .LambdaNode, .ArrayNode, .HashNode, .DefNode, .RescueNode,
+        .IndexOperatorWriteNode, .IndexAndWriteNode, .IndexOrWriteNode, .IndexTargetNode,
+    ]
+    if cop.split_strings { kinds.append_copy([.StringNode, .InterpolatedStringNode]) }
+    for id in nodes.ids_of_any(kinds) { finder.visit(nodes, nodes.node(id)) }
+    for at in finder.raised {
+        let (line, column) = file.source.line_index().line_col(at)
+        file.cop_error(rn.cops.CopError { cop: rn.cops.layout_line_length.COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `length' for nil" })
+    }
+    move finder.breaks
+}
+
+/// `check_for_breakable_semicolons`: after the first on each line.
+priv fn after_semicolons(file: rn.cops.FileContext, heredocs: rn.cops.layout_line_length.heredocs.Heredocs) -> Map<u64, Break> {
+    let raw = file.source.raw.view_of()
+    let breaks: Map<u64, Break> = Map.new()
+    if std.bytes.find_byte_opt(raw, ';').is_none() { return breaks }
+    for token in file.tokens().as_slice() {
+        if token.kind != .tSEMI { continue }
+        let at = token.end
+        if at < raw.len() && (raw[at] == '\r' || raw[at] == '\n' || raw[at] == ';') { continue }
+        let line = rn.cops.util.line0(file.source, at)
+        if breaks.contains(line) || heredocs.open_before(file.source, at) { continue }
+        breaks.insert(line, Break { begin: at, end: next_character(file.source, at) })
+    }
+    move breaks
+}
+
+/// Nodes come in preorder, which is the order RuboCop's callbacks run in.
+priv fn Finder.visit(mut finder: Finder, nodes: rn.cops.nodes.NodeIndex, node: prism.Node) needs { rx.Cache } {
+    while finder.around.len() > 0 && finder.around[finder.around.len() - 1].end <= node.index() { let _ = finder.around.try_pop() }
+    match node.kind() {
+        .StringNode => finder.string(nodes, node)
+        .InterpolatedStringNode => finder.interpolated_string(nodes, node)
+        _ => {
+            if Block.of(node) is .Some(block) { finder.block(node.location().start(), block) }
+            finder.collection(node)
+        }
+    }
+}
+
+/// A Parser block's delimiters, and the `|` that ends its arguments.
+@derive(Copy)
+struct Block {
+    opening: prism.Location
+    closing: prism.Location
+    /// Without `arguments?` or for a `lambda?` there is none.
+    bar: Option<prism.Location>
+}
+
+priv fn Block.of(node: prism.Node) -> Option<Block> {
+    if node.as_lambda_node() is .Some(lambda) { return .Some(Block { opening: lambda.opening_loc(), closing: lambda.closing_loc(), bar: .None }) }
+    let lambda = false
+    let block = match node.kind() {
+        .CallNode => node.as_call_node()?.block()?.as_block_node()?
+        .SuperNode => node.as_super_node()?.block()?.as_block_node()?
+        .ForwardingSuperNode => node.as_forwarding_super_node()?.block()?
+        _ => return .None
+    }
+    if node.as_call_node() is .Some(call) { lambda = call.name().as_slice() == b"lambda" }
+    let bar: Option<prism.Location> = .None
+    if !lambda && block.parameters() is .Some(parameters) && rn.cops.layout_line_length.endless.has_arguments(parameters) {
+        bar = parameters.as_block_parameters_node()?.closing_loc()
+    }
+    .Some(Block { opening: block.opening_loc(), closing: block.closing_loc(), bar })
+}
+
+/// `check_for_breakable_block`, which wins over anything but a string.
+priv fn Finder.block(mut finder: Finder, begin: u64, block: Block) {
+    let lines = finder.lines
+    if lines.line_of(block.opening.start()) != lines.line_of(block.closing.start()) { return }
+    let line = lines.line_of(begin)
+    if finder.breaks.get_view(line) is .Some(found) && found.quote.is_some() { return }
+    let at = match block.bar {
+        .Some(bar) => bar.start() + 1
+        .None => block.opening.start() + if block.closing.as_slice() == b"}" { 1 } else { 2 }
+    }
+    if finder.heredocs.open_before(finder.source, at) { return }
+    finder.breaks.insert(line, Break { begin: at, end: next_character(finder.source, at) })
+}
+
+/// `check_for_breakable_node`, and `node` becomes the collection around its
+/// elements.
+priv fn Finder.collection(mut finder: Finder, node: prism.Node) {
+    if element_count(node) < 2 { return }
+    let begin = match node.as_rescue_node() {
+        // Parser has an array of the exceptions here.
+        .Some(rescue) => rescue.exceptions().at(0).location().start()
+        .None => node.location().start()
+    }
+    let line = finder.lines.line_of(begin)
+    if !is_chained_to_heredoc(node) && finder.breakable_element(node, begin, line) is .Some((begin, end)) {
+        let line = finder.lines.line_of(begin)
+        if !finder.breaks.contains(line) && !finder.heredocs.open_before(finder.source, begin) { finder.breaks.insert(line, Break { begin, end }) }
+    }
+    // A method definition is no collection to the nodes in it.
+    if node.kind() != .DefNode { finder.around.push(Collection { id: node.index(), end: elements_end(node), line, could_break: .None }) }
+}
+
+/// `extract_breakable_node`: the range of the element to move to the next line.
+priv fn Finder.breakable_element(mut finder: Finder, node: prism.Node, begin: u64, line: u64) -> Option<(u64, u64)> {
+    if line >= finder.line_count {
+        finder.raised.push(begin)
+        return .None
+    }
+    if !rn.cops.layout_line_length.exceeds(finder.source, line, finder.cop.max) || rn.cops.layout_line_length.comment_on(finder.comments, finder.source, line).is_some() { return .None }
+    let elements = elements(node)
+    if finder.lines.line_of(end_of(node, elements)) != line || finder.gives_way(node, line) { return .None }
+
+    let movable = is_first_movable(node, elements[0])
+    let candidates = if movable { elements[..] } else { elements[1..] }
+    // How many stay on the line: `within_column_limit?`.
+    let fitting: u64 = 0
+    while fitting < candidates.len() && finder.fits(candidates[fitting].location().start(), line) { fitting += 1 }
+    if node.kind() != .DefNode && finder.first_heredoc(elements) is .Some(opener) {
+        // `shift_elements_for_heredoc_arg`
+        let before = std.slice.partition_point(candidates, { element => element.location().start() <= opener })
+        if before == 0 || (before == 1 && candidates[0].location().end() > opener) { return .None }
+        fitting = std.num.min(fitting, before)
+    }
+    let element = candidates[if fitting == 0 { 0 } else { fitting - 1 }].location()
+    // `compact_nested_array_break?`
+    if finder.cop.compact_arrays && movable && fitting <= 1 && is_square_array(node) && finder.source.raw[element.start()] == '[' { return .None }
+    .Some((element.start(), element.end()))
+}
+
+priv fn Finder.fits(finder: Finder, at: u64, line: u64) -> bool {
+    let (number, column) = finder.lines.line_col(at)
+    number == line + 1 && column.to_i64() <= finder.cop.max
+}
+
+priv fn Finder.first_heredoc(finder: Finder, elements: [prism.Node]) -> Option<u64> {
+    for element in elements {
+        let range = element.location()
+        if finder.heredocs.within(range.start(), range.end()) is .Some(opener) { return .Some(opener) }
+    }
+    .None
+}
+
+/// Whether the collection around `node` is broken first:
+/// `contained_by_breakable_collection_on_same_line?` or
+/// `contained_by_multiline_collection_that_could_be_broken_up?`.
+priv fn Finder.gives_way(mut finder: Finder, node: prism.Node, line: u64) -> bool {
+    if finder.around.is_empty() { return false }
+    let last = finder.around.len() - 1
+    let outer = finder.around[last]
+    if outer.line == line { return true }
+    if outer.could_break is .Some(known) { return known }
+    let could_break = could_be_broken_up(elements(node.t.at(outer.id)), finder.lines)
+    finder.around[last].could_break = .Some(could_break)
+    could_break
+}
+
+/// `children_could_be_broken_up?`: on several lines, two of them sharing one.
+priv fn could_be_broken_up(elements: [prism.Node], lines: rn.source.LineIndex) -> bool {
+    if lines.line_of(elements[0].location().start()) == lines.line_of(elements[elements.len() - 1].location().end()) { return false }
+    for i in 1..elements.len() {
+        if lines.line_of(elements[i - 1].location().end()) >= lines.line_of(elements[i].location().start()) { return true }
+    }
+    false
+}
+
+/// A Parser `send`: a call without its literal block, or the `a[b]` of an
+/// assignment.
+@derive(Copy)
+struct Send {
+    receiver: Option<prism.Node>
+    arguments: Option<prism.ArgumentsNode>
+    block_pass: Option<prism.Node>
+    /// The end of its source.
+    end: u64
+    /// The node number after its arguments.
+    after: u32
+}
+
+priv fn Send.of(node: prism.Node) -> Option<Send> {
+    if node.as_call_node() is .Some(call) {
+        let (_, end) = rn.shapes.send_range(call)
+        let send = Send { receiver: call.receiver(), arguments: call.arguments(), block_pass: call.block(), end, after: node.end() }
+        if rn.shapes.literal_block(call) is .Some(block) {
+            send.block_pass = .None
+            send.after = block.as_node().index()
+        }
+        return .Some(send)
+    }
+    if node.as_index_target_node() is .Some(target) {
+        return .Some(Send { receiver: .Some(target.receiver()), arguments: target.arguments(), block_pass: target.block().map({ move pass => pass.as_node() }), end: node.location().end(), after: node.end() })
+    }
+    let (receiver, arguments, pass, closing, value) = if node.as_index_operator_write_node() is .Some(write) {
+        (write.receiver(), write.arguments(), write.block(), write.closing_loc(), write.value())
+    } else if node.as_index_and_write_node() is .Some(write) {
+        (write.receiver(), write.arguments(), write.block(), write.closing_loc(), write.value())
+    } else {
+        let write = node.as_index_or_write_node()?
+        (write.receiver(), write.arguments(), write.block(), write.closing_loc(), write.value())
+    }
+    .Some(Send { receiver, arguments, block_pass: pass.map({ move pass => pass.as_node() }), end: closing.end(), after: value.index() })
+}
+
+/// `process_args`: the pairs of a last argument that is a hash without braces
+/// count as arguments.
+priv fn Send.pairs(send: Send) -> Option<prism.NodeList> {
+    if send.block_pass.is_some() { return .None }
+    .Some(send.arguments?.arguments().last()?.as_keyword_hash_node()?.elements())
+}
+
+/// The number of elements, for `breakable_collection?`.
+priv fn element_count(node: prism.Node) -> u64 {
+    if node.as_array_node() is .Some(array) { return array.elements().len() }
+    if node.as_hash_node() is .Some(hash) { return hash.elements().len() }
+    if node.as_rescue_node() is .Some(rescue) { return rescue.exceptions().len() }
+    if node.as_def_node() is .Some(def) { return if def.equal_loc().is_some() { 0 } else { parameters(def).len() } }
+    let .Some(send) = Send.of(node) else { return 0 }
+    let count = if send.block_pass.is_some() { 1 } else { 0 }
+    if send.arguments is .Some(arguments) { count += arguments.arguments().len() }
+    if send.pairs() is .Some(pairs) { count += pairs.len() - 1 }
+    count
+}
+
+priv fn elements(node: prism.Node) -> Vec<prism.Node> {
+    if node.as_array_node() is .Some(array) { return array.elements().iter() }
+    if node.as_hash_node() is .Some(hash) { return hash.elements().iter() }
+    if node.as_rescue_node() is .Some(rescue) { return rescue.exceptions().iter() }
+    if node.as_def_node() is .Some(def) { return parameters(def) }
+    let .Some(send) = Send.of(node) else { return [] }
+    let elements: Vec<prism.Node> = []
+    if send.arguments is .Some(arguments) { elements = arguments.arguments().iter() }
+    if send.pairs() is .Some(pairs) {
+        let _ = elements.try_pop()
+        elements.append_move(pairs.iter())
+    }
+    if send.block_pass is .Some(pass) { elements.push(pass) }
+    move elements
+}
+
+priv fn parameters(def: prism.DefNode) -> Vec<prism.Node> {
+    let list: Vec<prism.Node> = []
+    if def.parameters() is .Some(parameters) {
+        let parent = parameters.as_node()
+        let at = parent.index() + 1
+        while at < parent.end() {
+            let parameter = parent.t.at(at)
+            list.push(parameter)
+            at = parameter.end()
+        }
+    }
+    move list
+}
+
+/// Where the source ends that `already_on_multiple_lines?` looks at.
+priv fn end_of(node: prism.Node, elements: [prism.Node]) -> u64 {
+    match node.kind() {
+        .ArrayNode | .HashNode => node.location().end()
+        .DefNode | .RescueNode => elements[elements.len() - 1].location().end()
+        _ => match Send.of(node) {
+            .Some(send) => send.end
+            .None => node.location().end()
+        }
+    }
+}
+
+/// The node number after the elements of a collection.
+priv fn elements_end(node: prism.Node) -> u32 {
+    if node.as_rescue_node() is .Some(rescue) && rescue.exceptions().last() is .Some(last) { return last.end() }
+    match Send.of(node) {
+        .Some(send) => send.after
+        .None => node.end()
+    }
+}
+
+/// `first_element_movable?`.
+priv fn is_first_movable(node: prism.Node, first: prism.Node) -> bool {
+    if node.as_def_node() is .Some(def) { return def.lparen_loc().is_some() }
+    if Send.of(node).is_none() { return true }
+    // `parenthesized?`
+    if node.as_call_node() is .Some(call) && call.closing_loc() is .Some(closing) && closing.as_slice() == b")" { return true }
+    rn.cops.util.heredoc.is_heredoc(first)
+}
+
+priv fn is_square_array(node: prism.Node) -> bool {
+    node.as_array_node() is .Some(array) && array.opening_loc() is .Some(opening) && opening.as_slice() == b"["
+}
+
+/// `chained_to_heredoc?`.
+priv fn is_chained_to_heredoc(node: prism.Node) -> bool {
+    let .Some(send) = Send.of(node) else { return false }
+    let receiver = send.receiver
+    while receiver is .Some(inner) {
+        if rn.cops.util.heredoc.is_heredoc(inner) { return true }
+        receiver = inner.as_call_node().and_then({ move call => call.receiver() })
+    }
+    false
+}
+
+/// `check_for_breakable_str`. Parser has a `str` for each line of a literal, in
+/// a `dstr` when there are several. Only the last can be broken: the others end
+/// in a newline, so on the next line.
+priv fn Finder.string(mut finder: Finder, nodes: rn.cops.nodes.NodeIndex, node: prism.Node) needs { rx.Cache } {
+    let .Some(string) = node.as_string_node() else { return }
+    let range = node.location()
+    let .Some(opening) = string.opening_loc() else {
+        if string_around(nodes, node) is .Some(outer) && outer.opening_loc() is .Some(opening) { finder.last_line(opening, range) }
+        return
+    }
+    let .Some(quote) = quote_of(opening) else { return }
+    let .Some(closing) = string.closing_loc() else { return }
+    if finder.lines.line_of(range.start()) != finder.lines.line_of(range.end()) {
+        finder.last_line(opening, string.content_loc())
+    } else if !is_excluded(nodes, node) {
+        finder.split(range.start(), range.end(), quote, .Some((opening.end(), closing.start())), true)
+    }
+}
+
+/// The last line of a part of the `dstr` that `opening` opens.
+priv fn Finder.last_line(mut finder: Finder, opening: prism.Location, part: prism.Location) needs { rx.Cache } {
+    let .Some(quote) = quote_of(opening) else { return }
+    let text = part.as_slice()
+    let start: u64 = 0
+    if std.bytes.rfind_byte(text, '\n') is .Some(newline) {
+        start = newline + 1
+        // An escaped newline does not end the `str`, which has two lines then.
+        let at = if newline > 0 && text[newline - 1] == '\r' { newline - 1 } else { newline }
+        let slashes: u64 = 0
+        while slashes < at && text[at - 1 - slashes] == '\\' { slashes += 1 }
+        if quote == '"' && slashes % 2 == 1 { return }
+    }
+    let begin = part.start() + start
+    if begin < part.end() { finder.split(begin, part.end(), quote, .None, begin == opening.end()) }
+}
+
+/// Splits the `str` at `begin..end`, whose content is `inside` its own quotes,
+/// if it has any.
+priv fn Finder.split(mut finder: Finder, begin: u64, end: u64, quote: u8, inside: Option<(u64, u64)>, after_quote: bool) needs { rx.Cache } {
+    let source = finder.source
+    let (number, column) = finder.lines.line_col(begin)
+    if finder.breaks.contains(number - 1) || finder.heredocs.open_before(source, begin) { return }
+    let text = [c + 0u32 for c in source.text(begin, end).chars()]
+    let origin = finder.lines.char_offset(begin)
+    let (content, content_end) = inside ?? (begin, end)
+    let literal = rn.cops.layout_line_length.strings.Literal { text, column, content: finder.lines.char_offset(content) - origin, content_end: finder.lines.char_offset(content_end) - origin, after_quote }
+    let .Some(at) = rn.cops.layout_line_length.strings.break_position(literal, finder.cop.max) else { return }
+    let place = rn.cops.util.byte_at_char(source, origin + at)
+    let split: Option<(u64, rn.cops.layout_line_length.strings.Split)> = .None
+    if inside.is_some() { split = .Some((origin, rn.cops.layout_line_length.strings.Split { text: move text, at })) }
+    finder.breaks.insert(number - 1, Break { begin: place, end: next_character(source, place), quote: .Some(quote), split: move split })
+}
+
+/// `check_for_breakable_dstr`: before the first interpolation to cross the
+/// limit.
+priv fn Finder.interpolated_string(mut finder: Finder, nodes: rn.cops.nodes.NodeIndex, node: prism.Node) {
+    let .Some(string) = node.as_interpolated_string_node() else { return }
+    let parts = string.parts()
+    if parts.len() == 1 || is_excluded(nodes, node) { return }
+    let own = string.opening_loc()
+    // `string_delimiter`
+    let opening = if own.is_some() { own } else { string_around(nodes, node).and_then({ move outer => outer.opening_loc() }) }
+    let .Some(quote) = opening.and_then({ move opening => quote_of(opening) }) else { return }
+
+    let range = node.location()
+    let line = finder.lines.line_of(range.start())
+    if line != finder.lines.line_of(range.end()) || finder.breaks.contains(line) || finder.heredocs.open_before(finder.source, range.start()) { return }
+    for i in 0..parts.len() {
+        let part = parts.at(i)
+        if part.kind() != .EmbeddedStatementsNode { continue }
+        let begin = part.location().start()
+        let (_, column) = finder.lines.line_col(begin)
+        let (_, end_column) = finder.lines.line_col(part.location().end())
+        if column.to_i64() >= finder.cop.max || end_column.to_i64() < finder.cop.max { continue }
+        // `opens_string?`
+        if own is .Some(opening) && rn.cops.util.is_blank(finder.source.raw[opening.end()..begin]) { continue }
+        finder.breaks.insert(line, Break { begin, end: next_character(finder.source, begin), quote: .Some(quote) })
+        return
+    }
+}
+
+priv fn quote_of(opening: prism.Location) -> Option<u8> {
+    let text = opening.as_slice()
+    if text == b"'" || text == b"\"" { .Some(text[0]) } else { .None }
+}
+
+/// The node's parent in Parser's tree, near enough: Prism's lists of
+/// statements and arguments are none.
+priv fn parent(nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> Option<prism.Node> {
+    .Some(nodes.node(nodes.entered_parent(node.index())?))
+}
+
+/// The `dstr` that a string is a part of.
+priv fn string_around(nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> Option<prism.InterpolatedStringNode> {
+    parent(nodes, node)?.as_interpolated_string_node()
+}
+
+/// `breakable_string?` leaves alone the strings in pairs, optional keyword
+/// arguments and arrays (two or more exceptions of a `rescue` are one).
+priv fn is_excluded(nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> bool {
+    let .Some(outer) = parent(nodes, node) else { return false }
+    if outer.as_rescue_node() is .Some(rescue) {
+        let exceptions = rescue.exceptions()
+        return exceptions.len() > 1 && exceptions.any({ exception => exception.index() == node.index() })
+    }
+    outer.kind() == .ArrayNode || outer.kind() == .AssocNode || outer.kind() == .OptionalKeywordParameterNode
+}

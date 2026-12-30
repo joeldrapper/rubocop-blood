@@ -1,0 +1,328 @@
+namespace rn.cops.lint_format_parameter_mismatch
+
+pub const COP_NAME: str = "Lint/FormatParameterMismatch"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintFormatParameterMismatch), notes: "0 diffs: spec corpus, 10 real-repo runs (own/default config), and ~7.6k offenses from fuzzed format strings (Ruby 3.3 and 3.4/Prism engine); no options. Reproduces upstream's NoMethodError (`\"..\".%` without arguments) and Array#max ArgumentError (numbered sequences with `%%`)." }
+
+pub const MSG_INVALID: str = "Format string is invalid because formatting sequence types (numbered, named or unnumbered) are mixed."
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintFormatParameterMismatch(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        let method = call.name().as_slice()
+        if (method != b"format" && method != b"sprintf" && method != b"%") || call.is_safe_navigation() { continue }
+        match check(file.source, call) {
+            .Ok(message) => {
+                if message is .Some(message) && call.message_loc() is .Some(selector) {
+                    offenses.push(rn.offense.Offense.warning(COP_NAME, message.clone(), selector.start(), selector.end()))
+                }
+            }
+            .Err(exception) => {
+                let (line, column) = file.source.line_index().line_col(call.location().start())
+                file.cop_error(rn.cops.CopError { cop: COP_NAME.clone(), line: .Some(line), column: .Some(column), class: exception.class.clone(), message: exception.message.clone() })
+            }
+        }
+    }
+    move offenses
+}
+
+/// An exception upstream raises.
+struct Exception {
+    class: str
+    message: str
+}
+
+/// The message of the call's offense, if it has one.
+priv fn check(source: rn.source.SourceFile, call: prism.CallNode) -> Result<Option<str>, Exception> {
+    let arguments = rn.cops.util.arguments.all(call)
+    let method = call.name().as_slice()
+    let is_operator = method == b"%"
+    let format = if is_operator { operator_format(call, arguments)? } else { function_format(call, arguments) }
+    let .Some(format) = format else { return .Ok(.None) }
+
+    let text = source.text(format.location().start(), format.location().end())
+    let sequences = format_sequences(text)
+    if !is_valid(sequences) { return .Ok(.Some(MSG_INVALID.clone())) }
+    let given = if is_operator { array_length(arguments[0]) } else { count_values(format, arguments) }
+    let .Some(given) = given else { return .Ok(.None) }
+    let fields = expected_fields(sequences)?
+    if fields == "0" && (is_operator || is_dstr(format)) || fields == "${given}" { return .Ok(.None) }
+    let name = if is_operator { "String#%" } else { std.text.from_utf8_lossy(method) }
+    .Ok(.Some("Number of arguments (${given}) to `${name}` doesn't match the number of fields (${fields})."))
+}
+
+/// `percent?`: the string of `"..." % argument`, unless the argument is a heredoc.
+priv fn operator_format(call: prism.CallNode, arguments: [prism.Node]) -> Result<Option<prism.Node>, Exception> {
+    let .Some(receiver) = call.receiver() else { return .Ok(.None) }
+    if !is_string(receiver) { return .Ok(.None) }
+    if arguments.is_empty() { return .Err(Exception { class: "NoMethodError", message: "undefined method `source' for nil" }) }
+    if is_heredoc(arguments[0]) { .Ok(.None) } else { .Ok(.Some(receiver)) }
+}
+
+/// `format_method?` and `called_on_string?`: the first argument of `format` or
+/// `sprintf` with more than one, called on nothing, `Kernel` or a string.
+priv fn function_format(call: prism.CallNode, arguments: [prism.Node]) -> Option<prism.Node> {
+    if arguments.len() < 2 || !is_string(arguments[0]) { return .None }
+    if call.receiver() is .Some(receiver) && !rn.shapes.is_const_named(receiver, b"Kernel") && !is_string(receiver) { return .None }
+    .Some(arguments[0])
+}
+
+priv fn is_string(node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .SourceFileNode => true
+        _ => false
+    }
+}
+
+
+priv fn is_heredoc(node: prism.Node) -> bool { node.location().as_slice().starts_with(b"<<") }
+
+priv fn array_length(node: prism.Node) -> Option<u64> { .Some(node.as_array_node()?.elements().len()) }
+
+/// How many values follow the format, unless it is a heredoc or a splat makes
+/// that unknown.
+priv fn count_values(format: prism.Node, arguments: [prism.Node]) -> Option<u64> {
+    if is_heredoc(format) { return .None }
+    let values = arguments[1..]
+    if std.slice.any(values, { value => value.as_splat_node() is .Some(splat) && splat.expression().is_some() }) { return .None }
+    .Some(values.len())
+}
+
+/// Whether Parser types the literal `dstr`.
+priv fn is_dstr(node: prism.Node) -> bool {
+    node.kind() == .InterpolatedStringNode || node.as_string_node() is .Some(string) && !rn.cops.util.parser_literal.is_str(string)
+}
+
+/// `FormatString#valid?`: numbered, named and unnumbered sequences are not
+/// mixed.
+priv fn is_valid(sequences: [Sequence]) -> bool {
+    let named = false
+    let numbered = false
+    let unnumbered = false
+    for sequence in sequences {
+        if sequence.percent { continue }
+        if sequence.named {
+            named = true
+        } else if sequence.max_number().is_some() {
+            numbered = true
+        } else {
+            unnumbered = true
+        }
+    }
+    !(named && numbered || named && unnumbered || numbered && unnumbered)
+}
+
+/// `expected_fields_count`, as decimal digits: `%1$s` can hold any number.
+priv fn expected_fields(sequences: [Sequence]) -> Result<str, Exception> {
+    if std.slice.any(sequences, { sequence => sequence.named }) { return .Ok("1") }
+    let highest = max_number(sequences)?
+    if highest is .Some(number) && number != b"0" { return .Ok(std.text.from_utf8_lossy(number)) }
+    let arity: u64 = 0
+    for sequence in sequences { if !sequence.percent { arity += sequence.arity() } }
+    .Ok("${arity}")
+}
+
+/// `FormatString#max_digit_dollar_num`: `Array#max` of the sequences', which
+/// raises when it compares `nil` with an Integer.
+priv fn max_number(sequences: [Sequence]) -> Result<Option<[u8]>, Exception> {
+    if sequences.is_empty() { return .Ok(.None) }
+    let highest = sequences[0].max_number()
+    for sequence in sequences[1..] {
+        match (highest, sequence.max_number()) {
+            (.None, .None) => {}
+            (.Some(_), .None) => return .Err(Exception { class: "ArgumentError", message: "comparison of Integer with nil failed" })
+            (.None, .Some(number)) => return .Err(Exception { class: "ArgumentError", message: "comparison of NilClass with ${inspect(number)} failed" })
+            (.Some(high), .Some(number)) => { if is_greater(number, high) { highest = .Some(number) } }
+        }
+    }
+    .Ok(highest)
+}
+
+/// How `rb_cmperr` shows an Integer: a Bignum by its class.
+priv fn inspect(number: [u8]) -> str {
+    if is_greater(number, b"4611686018427387903") { "Integer" } else { std.text.from_utf8_lossy(number) }
+}
+
+/// Compares decimal digits without leading zeros.
+priv fn is_greater(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return a.len() > b.len() }
+    std.bytes.cmp(a, b) == .Greater
+}
+
+/// One `FormatSequence`, as far as this cop reads it.
+@derive(Copy)
+struct Sequence {
+    text: [u8]
+    /// It has a `<name>` or `{name}`.
+    named: bool
+    /// It is `%%`.
+    percent: bool
+}
+
+/// `FormatSequence#arity`
+priv fn Sequence.arity(sequence: Sequence) -> u64 {
+    let arity: u64 = 1
+    for byte in sequence.text { if byte == '*' { arity += 1 } }
+    arity
+}
+
+/// `FormatSequence#max_digit_dollar_num`: the digits of the largest number
+/// before a `$`.
+priv fn Sequence.max_number(sequence: Sequence) -> Option<[u8]> {
+    let text = sequence.text
+    let highest: Option<[u8]> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        let end = skip_digits(text, i)
+        if end > i && at(text, end) == '$' {
+            // Without leading zeros.
+            while i + 1 < end && text[i] == '0' { i += 1 }
+            let number = text[i..end]
+            if highest is .None || (highest is .Some(high) && is_greater(number, high)) { highest = .Some(number) }
+        }
+        i = end + 1
+    }
+    highest
+}
+
+/// `FormatString#format_sequences`: `source.scan(SEQUENCE)`.
+priv fn format_sequences(text: [u8]) -> Vec<Sequence> {
+    let sequences: Vec<Sequence> = []
+    let i = std.bytes.find_byte(text, 0, text.len(), '%')
+    while i < text.len() {
+        let next = i + 1
+        if at(text, i + 1) == '%' {
+            next = i + 2
+            sequences.push(Sequence { text: text[i..next], named: false, percent: true })
+        } else if match_parts(text, i + 1, false, [.Flags, .Body]) is .Some((end, named)) {
+            next = end
+            sequences.push(Sequence { text: text[i..next], named, percent: false })
+        }
+        i = std.bytes.find_byte(text, next, text.len(), '%')
+    }
+    move sequences
+}
+
+/// The parts of upstream's `SEQUENCE` regexp.
+@derive(Copy)
+enum Part {
+    /// `FLAG*`, where `FLAG = /[ #0+-]|\d+\$/`.
+    Flags
+    /// `WIDTH?`: a [number].
+    Width
+    /// `(\.NUMBER?)?`
+    Precision
+    /// `<(?<name>\w+)>`
+    Name
+    MaybeName
+    /// `[bBdiouxXeEfgGaAcps]`
+    Type
+    /// `(?<!\#)\{(?<name>\w+)\}`
+    Template
+    /// What may follow the first flags.
+    Body
+}
+
+const WITH_LAST_NAME: [Part; 4] = [.Width, .Precision, .MaybeName, .Type]
+const WITH_MIDDLE_NAME: [Part; 4] = [.Width, .Name, .Precision, .Type]
+const WITH_FIRST_NAME: [Part; 5] = [.Name, .Flags, .Width, .Precision, .Type]
+const WITH_TEMPLATE: [Part; 3] = [.Width, .Precision, .Template]
+
+/// Matches `parts` at `i`, trying the choices in a regexp's order. Returns the
+/// end of the match and whether it has a name, given whether it does before `i`.
+priv fn match_parts(text: [u8], i: u64, named: bool, parts: [Part]) -> Option<(u64, bool)> {
+    if parts.is_empty() { return .Some((i, named)) }
+    let rest = parts[1..]
+    match parts[0] {
+        .Flags => {
+            let numbered = digit_dollar(text, i)
+            let is_flag = is_flag(at(text, i))
+            if is_flag && match_parts(text, i + 1, named, parts) is .Some(found) { return .Some(found) }
+            // After the flag `0`, the number's other digits have led there already.
+            if numbered is .Some(end) && !(is_flag && std.text.is_ascii_digit(at(text, i + 1))) && match_parts(text, end, named, parts) is .Some(found) { return .Some(found) }
+            match_parts(text, i, named, rest)
+        }
+        .Body => {
+            for shape in [WITH_LAST_NAME[..], WITH_MIDDLE_NAME[..], WITH_FIRST_NAME[..], WITH_TEMPLATE[..]] {
+                if match_parts(text, i, named, shape) is .Some(found) { return .Some(found) }
+            }
+            .None
+        }
+        .Width => {
+            for end in number_ends(text, i) { if match_parts(text, end, named, rest) is .Some(found) { return .Some(found) } }
+            match_parts(text, i, named, rest)
+        }
+        .Precision => {
+            if at(text, i) == '.' {
+                for end in number_ends(text, i + 1) { if match_parts(text, end, named, rest) is .Some(found) { return .Some(found) } }
+                if match_parts(text, i + 1, named, rest) is .Some(found) { return .Some(found) }
+            }
+            match_parts(text, i, named, rest)
+        }
+        .Name => match_parts(text, enclosed_word(text, i, '<', '>')?, true, rest)
+        .MaybeName => {
+            if enclosed_word(text, i, '<', '>') is .Some(end) && match_parts(text, end, true, rest) is .Some(found) { return .Some(found) }
+            match_parts(text, i, named, rest)
+        }
+        .Type => if is_type(at(text, i)) { match_parts(text, i + 1, named, rest) } else { .None }
+        .Template => {
+            if text[i - 1] == '#' { return .None }
+            match_parts(text, enclosed_word(text, i, '{', '}')?, true, rest)
+        }
+    }
+}
+
+priv fn is_flag(byte: u8) -> bool { byte == ' ' || byte == '#' || byte == '0' || byte == '+' || byte == '-' }
+
+priv fn is_type(byte: u8) -> bool { byte != 0 && std.slice.any(b"bBdiouxXeEfgGaAcps", { kind => kind == byte }) }
+
+/// The end of `\d+\$` at `i`.
+priv fn digit_dollar(text: [u8], i: u64) -> Option<u64> {
+    let end = skip_digits(text, i)
+    if end > i && at(text, end) == '$' { .Some(end + 1) } else { .None }
+}
+
+/// Where `NUMBER = /\d+|\*(\d+\$)?|\#\{.*?\}/` can end at `i`, preferred first.
+priv fn number_ends(text: [u8], i: u64) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    if std.text.is_ascii_digit(at(text, i)) {
+        let end = skip_digits(text, i)
+        while end > i {
+            ends.push(end)
+            end -= 1
+        }
+    } else if at(text, i) == '*' {
+        if digit_dollar(text, i + 1) is .Some(end) { ends.push(end) }
+        ends.push(i + 1)
+    } else if at(text, i) == '#' && at(text, i + 1) == '{' {
+        let end = i + 2
+        while end < text.len() && text[end] != '\n' {
+            end += 1
+            if text[end - 1] == '}' { ends.push(end) }
+        }
+    }
+    move ends
+}
+
+/// The end of a `\w+` between `open` and `close`.
+priv fn enclosed_word(text: [u8], i: u64, open: u8, close: u8) -> Option<u64> {
+    if at(text, i) != open { return .None }
+    let end = i + 1
+    while rn.cops.util.is_word(at(text, end)) { end += 1 }
+    if end > i + 1 && at(text, end) == close { .Some(end + 1) } else { .None }
+}
+
+priv fn skip_digits(text: [u8], i: u64) -> u64 {
+    let i = i
+    while std.text.is_ascii_digit(at(text, i)) { i += 1 }
+    i
+}
+
+priv fn at(text: [u8], i: u64) -> u8 { if i < text.len() { text[i] } else { 0 } }

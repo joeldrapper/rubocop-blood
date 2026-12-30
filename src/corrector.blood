@@ -1,0 +1,536 @@
+/// The corrector: a port of Parser's `Source::TreeRewriter` (parser
+/// 3.3.14.0, `lib/parser/source/tree_rewriter{,/action}.rb`) with the policy
+/// RuboCop's `Cop::Corrector` gives it: `different_replacements: :raise`,
+/// `swallowed_insertions: :raise`, `crossing_deletions: :accept`, and
+/// `crossing_insertions` (not in the policy hash, so) `:raise`.
+///
+/// Every correction in a run goes through this type: each offense's
+/// correction is a `Corrector`, a cop's corrections are merged into the cop's
+/// own (`Cop::Base#apply_correction`), and the cops' correctors are merged
+/// into the file's in team order (`Cop::Team#collate_corrections`), native
+/// cops and Ruby bridge cops alike. Merging is where conflicts are decided,
+/// so the action tree, not a flat list of edits, is what has to match
+/// upstream: two insertions at one position combine, while two different
+/// replacements of one range clobber.
+///
+/// Positions are byte offsets into the source the cops inspected. Upstream's
+/// are character offsets into `Buffer#source`; the mapping between the two is
+/// monotonic and injective, so every comparison the tree makes (and so its
+/// shape and every policy decision) is the same in both.
+///
+/// The tree's actions live in an arena: an action is never changed once it is
+/// in there, so trees share unchanged subtrees and a failed combination is
+/// undone by dropping what it appended.
+namespace rn.corrector
+
+/// `Parser::ClobberingError`: the merge would lose or mix up a correction.
+@derive(Copy, Eq)
+pub struct Clobbering {}
+
+/// Why a corrector call failed.
+@derive(Copy, Eq)
+pub enum CorrectorError {
+    /// `Parser::ClobberingError`.
+    Clobbering
+    /// `IndexError`: the range is outside the source.
+    OutOfBounds
+}
+
+pub fn CorrectorError.from(_: Clobbering) -> CorrectorError { .Clobbering }
+
+/// The Ruby encoding of a replacement String, for the one place upstream's
+/// corrector can fail on encodings: `TreeRewriter#process` builds the new
+/// source with `chunks.join`, the unchanged runs of `Buffer#source` (UTF-8, or
+/// ASCII-8BIT for a `# encoding: binary` file) between the replacements.
+/// `Array#join` takes the encoding of the first chunk that is not ASCII-only;
+/// a later non-ASCII chunk in another encoding raises
+/// `Encoding::CompatibilityError` (`incompatible character encodings: <so far>
+/// and <chunk>`), which nothing in RuboCop rescues: the run ends with status
+/// 2 (see `Corrector.incompatible_encodings`). ASCII-only chunks never matter.
+///
+/// Opt-in: a cop tags a replacement only where its Ruby string is known to be
+/// in an encoding that can differ from the source's (a non-ASCII literal Parser
+/// forces to UTF-8 in a binary file). An untagged replacement counts as being
+/// in the source's encoding, so a corrector without tags never fails.
+@derive(Copy, Eq)
+pub enum RubyEncoding {
+    Utf8
+    /// ASCII-8BIT (`# encoding: binary`).
+    Binary
+}
+
+/// `Encoding#to_s`, as the error message has it (Ruby 3.3).
+pub fn RubyEncoding.name(encoding: RubyEncoding) -> str {
+    match encoding {
+        .Utf8 => "UTF-8"
+        .Binary => "ASCII-8BIT"
+    }
+}
+
+/// An action's replacement.
+struct Replacement {
+    text: Vec<u8>
+    /// The class of an object a cop passed that is not a String
+    /// (`corrector.replace(range, :sym)`, an upstream bug). Parser keeps the
+    /// object as it is: two replacements are equal only when both are (a
+    /// Symbol never equals a String), `process` joins it into the source as
+    /// its text, and rubocop-md's `Document#corrected_source` calls `gsub!` on
+    /// it, which raises.
+    class: Option<str> = .None
+    /// The encoding of a String its cop tagged (`Corrector.replace_encoded`).
+    encoding: Option<RubyEncoding> = .None
+}
+
+/// `String#==` as far as it is modelled: the same bytes (and class), and, for
+/// non-ASCII text, the same encoding (Ruby's strings are not comparable
+/// otherwise). An untagged replacement's encoding is unknown here, so it
+/// compares by its bytes alone.
+priv fn Replacement.same_as(a: Replacement, b: Replacement) -> bool {
+    if a.text != b.text || a.class != b.class { return false }
+    let .Some(mine) = a.encoding else { return true }
+    let .Some(theirs) = b.encoding else { return true }
+    mine == theirs || std.bytes.is_ascii(a.text)
+}
+
+/// `TreeRewriter::Action`. Its children are indices into the arena, in source
+/// order; an action with a replacement has none.
+struct Action {
+    begin: u64
+    end: u64
+    insert_before: Vec<u8> = []
+    replacement: Option<Replacement> = .None
+    insert_after: Vec<u8> = []
+    children: Vec<u64> = []
+}
+
+/// `Action#empty?`
+priv fn Action.is_empty(action: Action) -> bool {
+    if !action.insert_before.is_empty() || !action.insert_after.is_empty() || !action.children.is_empty() { return false }
+    match action.replacement {
+        .Some(new) => new.text.is_empty() && action.begin == action.end
+        .None => true
+    }
+}
+
+/// `Action#insertion?`
+priv fn Action.inserts(action: Action) -> bool {
+    if !action.insert_before.is_empty() || !action.insert_after.is_empty() { return true }
+    match action.replacement {
+        .Some(new) => !new.text.is_empty()
+        .None => false
+    }
+}
+
+/// A plain-data view of an action, for the bridge protocol and tests:
+/// `[begin, end, insert_before, replacement, insert_after, children]`.
+@derive(Eq)
+pub struct Node {
+    pub begin: u64
+    pub end: u64
+    pub insert_before: Vec<u8>
+    pub replacement: Option<Vec<u8>>
+    /// The class of a replacement that is not a String (`"Symbol"`); see
+    /// `Corrector.replace_object`.
+    pub replacement_class: Option<str>
+    pub insert_after: Vec<u8>
+    pub children: Vec<Node>
+}
+
+/// `RuboCop::Cop::Corrector`: a `TreeRewriter` over one source of `len` bytes.
+pub struct Corrector {
+    len: u64
+    /// Holds the outermost actions. It is wider than the source, so that no
+    /// action has its range.
+    root: Action
+    arena: Vec<Action>
+}
+
+pub fn Corrector.new(len: u64) -> Corrector {
+    Corrector { len, root: Action { begin: 0, end: len + 1 }, arena: [] }
+}
+
+/// A corrector holding the actions `children` (the root's children, as the
+/// bridge sends them).
+pub fn Corrector.from_nodes(len: u64, children: [Node]) -> Corrector {
+    let corrector = Corrector.new(len)
+    for node in children { corrector.root.children.push(add_node(mut corrector.arena, node)) }
+    move corrector
+}
+
+priv fn add_node(mut arena: Vec<Action>, node: Node) -> u64 {
+    let children = [add_node(mut arena, child) for child in node.children]
+    let replacement: Option<Replacement> = .None
+    if node.replacement is .Some(text) {
+        replacement = .Some(Replacement { text: text.clone(), class: node.replacement_class.clone() })
+    }
+    let insert_before = node.insert_before.clone()
+    let insert_after = node.insert_after.clone()
+    push(mut arena, Action { begin: node.begin, end: node.end, insert_before, replacement, insert_after, children })
+}
+
+/// The bridge's form; an encoding tag does not survive it (the bridge sends
+/// only Ruby cops' correctors, which are untagged).
+pub fn Corrector.nodes(corrector: Corrector) -> Vec<Node> {
+    [to_node(corrector.arena, corrector.arena[id]) for id in corrector.root.children]
+}
+
+priv fn to_node(arena: [Action], action: Action) -> Node {
+    let text: Option<Vec<u8>> = .None
+    let class: Option<str> = .None
+    if action.replacement is .Some(new) {
+        text = .Some(new.text.clone())
+        class = new.class.clone()
+    }
+    Node {
+        begin: action.begin,
+        end: action.end,
+        insert_before: action.insert_before.clone(),
+        replacement: text,
+        replacement_class: class,
+        insert_after: action.insert_after.clone(),
+        children: [to_node(arena, arena[id]) for id in action.children],
+    }
+}
+
+/// Equal when the sources have one length and the action trees are equal.
+impl std.Eq for Corrector {
+    fn eq(a: Corrector, b: Corrector) -> bool {
+        a.len == b.len && same_action(a.arena, a.root, b.arena, b.root)
+    }
+}
+
+priv fn same_action(ours: [Action], a: Action, theirs: [Action], b: Action) -> bool {
+    if a.begin != b.begin || a.end != b.end || a.children.len() != b.children.len() { return false }
+    if a.insert_before != b.insert_before || a.insert_after != b.insert_after { return false }
+    if a.replacement is .Some(x) {
+        let .Some(y) = b.replacement else { return false }
+        if !x.same_as(y) { return false }
+    } else if b.replacement.is_some() {
+        return false
+    }
+    for i in 0..a.children.len() {
+        if !same_action(ours, ours[a.children[i]], theirs, theirs[b.children[i]]) { return false }
+    }
+    true
+}
+
+pub fn Corrector.is_empty(corrector: Corrector) -> bool { corrector.root.is_empty() }
+
+pub fn Corrector.replace(mut corrector: Corrector, begin: u64, end: u64, content: [u8]) -> Result<(), CorrectorError> {
+    corrector.apply(Action { begin, end, replacement: .Some(Replacement { text: content.to_vec() }) })
+}
+
+/// `replace` with an object that is not a String, of class `class`
+/// (`"Symbol"`, `"Array"`) and written as `text` (`[object].join`): what an
+/// upstream cop does with `corrector.replace(range, :sym)`. It rewrites a Ruby
+/// file like the String `text`, but never equals a String replacement, and a
+/// Markdown file can't be rewritten with it (`Corrector.object_replacement`).
+pub fn Corrector.replace_object(mut corrector: Corrector, begin: u64, end: u64, text: [u8], class: str) -> Result<(), CorrectorError> {
+    let replacement = Replacement { text: text.to_vec(), class: .Some(class.clone()) }
+    corrector.apply(Action { begin, end, replacement: .Some(move replacement) })
+}
+
+/// `replace(range, content.to_sym)`.
+pub fn Corrector.replace_symbol(mut corrector: Corrector, begin: u64, end: u64, content: [u8]) -> Result<(), CorrectorError> {
+    corrector.replace_object(begin, end, content, "Symbol")
+}
+
+/// `replace` with a String whose Ruby encoding is `encoding`, which can differ
+/// from the source's (see [`RubyEncoding`]): it rewrites the file like
+/// `Corrector.replace`, but takes part in `Corrector.incompatible_encodings`.
+/// Only worth calling for non-ASCII `content`.
+pub fn Corrector.replace_encoded(mut corrector: Corrector, begin: u64, end: u64, content: [u8], encoding: RubyEncoding) -> Result<(), CorrectorError> {
+    let replacement = Replacement { text: content.to_vec(), encoding: .Some(encoding) }
+    corrector.apply(Action { begin, end, replacement: .Some(move replacement) })
+}
+
+pub fn Corrector.remove(mut corrector: Corrector, begin: u64, end: u64) -> Result<(), CorrectorError> {
+    corrector.replace(begin, end, "")
+}
+
+pub fn Corrector.wrap(mut corrector: Corrector, begin: u64, end: u64, before: [u8], after: [u8]) -> Result<(), CorrectorError> {
+    corrector.apply(Action { begin, end, insert_before: before.to_vec(), insert_after: after.to_vec() })
+}
+
+pub fn Corrector.insert_before(mut corrector: Corrector, begin: u64, end: u64, content: [u8]) -> Result<(), CorrectorError> {
+    corrector.wrap(begin, end, content, "")
+}
+
+pub fn Corrector.insert_after(mut corrector: Corrector, begin: u64, end: u64, content: [u8]) -> Result<(), CorrectorError> {
+    corrector.wrap(begin, end, "", content)
+}
+
+/// `Corrector#swap`, with the ranges' text taken from `source`.
+pub fn Corrector.swap(mut corrector: Corrector, source: [u8], a: (u64, u64), b: (u64, u64)) -> Result<(), CorrectorError> {
+    if a.0 > a.1 || a.1 > source.len() || b.0 > b.1 || b.1 > source.len() { return .Err(.OutOfBounds) }
+    let a_text = source[a.0..a.1]
+    let b_text = source[b.0..b.1]
+    if a.1 == b.0 {
+        corrector.insert_before(a.0, a.1, b_text)?
+        corrector.remove(b.0, b.1)
+    } else if b.1 == a.0 {
+        corrector.insert_before(b.0, b.1, a_text)?
+        corrector.remove(a.0, a.1)
+    } else {
+        corrector.replace(a.0, a.1, b_text)?
+        corrector.replace(b.0, b.1, a_text)
+    }
+}
+
+/// `TreeRewriter#merge!`. On `Err` the corrector is unchanged (upstream
+/// assigns the new root only once the combination succeeded).
+pub fn Corrector.merge(mut corrector: Corrector, other: Corrector) -> Result<(), Clobbering> {
+    let mark = corrector.arena.len()
+    let added = [import(mut corrector.arena, other.arena, id) for id in other.root.children]
+    corrector.combine(added, mark)
+}
+
+/// Copies an action of another arena, and those below it, into `arena`.
+priv fn import(mut arena: Vec<Action>, from: [Action], id: u64) -> u64 {
+    let children = [import(mut arena, from, child) for child in from[id].children]
+    push(mut arena, Action { children, ..from[id].clone() })
+}
+
+priv fn Corrector.apply(mut corrector: Corrector, move action: Action) -> Result<(), CorrectorError> {
+    if action.begin > action.end || action.end > corrector.len { return .Err(.OutOfBounds) }
+    if action.is_empty() { return .Ok(()) }
+    let mark = corrector.arena.len()
+    let id = push(mut corrector.arena, move action)
+    match corrector.combine([id], mark) {
+        .Ok(_) => .Ok(())
+        .Err(clobbering) => .Err(CorrectorError.from(clobbering))
+    }
+}
+
+/// Combines the actions `added` of the arena into the tree. On failure the tree
+/// is unchanged and the arena is cut back to `mark`.
+priv fn Corrector.combine(mut corrector: Corrector, added: [u64], mark: u64) -> Result<(), Clobbering> {
+    // One action that touches none of the root's children, as most do when
+    // they come in source order, cannot fail and needs no copy to go back to.
+    if added.len() == 1 {
+        let (left, right) = touched(corrector.arena, corrector.root.children, added[0])
+        if left == right {
+            insert(mut corrector.root.children, left, added[0])
+            return .Ok(())
+        }
+    }
+    let before = corrector.root.children.clone()
+    for id in added {
+        if (try place(mut corrector.arena, mut corrector.root, id)).is_err() {
+            corrector.root.children = move before
+            corrector.arena.truncate(mark)
+            return .Err(Clobbering {})
+        }
+    }
+    .Ok(())
+}
+
+priv fn push(mut arena: Vec<Action>, move action: Action) -> u64 {
+    arena.push(move action)
+    arena.len() - 1
+}
+
+priv fn insert(mut children: Vec<u64>, at: u64, id: u64) {
+    assert (try children.insert(at, id)).is_ok()
+}
+
+/// The run `left..right` of `children` that the action `added` touches.
+/// `left == right` when it falls between two of them, and `right < left` when it
+/// is an empty range and the child before `left` is the same empty range.
+priv fn touched(arena: [Action], children: [u64], added: u64) -> (u64, u64) {
+    let begin = arena[added].begin
+    let end = arena[added].end
+    let left = children.partition_point { id => arena[id].end <= begin }
+    let from = if left > 0 { left - 1 } else { 0 }
+    let right = from + children[from..].partition_point { id => arena[id].begin < end }
+    (left, right)
+}
+
+/// `Action#do_combine`: combines the action `added` into `parent`, whose range
+/// holds it.
+priv fn place(mut arena: Vec<Action>, mut parent: Action, added: u64) fails { Clobbering } {
+    let begin = arena[added].begin
+    let end = arena[added].end
+    if parent.begin == begin && parent.end == end { return merge_same_range(mut arena, mut parent, added)? }
+    if parent.replacement.is_some() {
+        // `Action#swallow`: a replacement drops the actions inside it, which
+        // may not insert anything.
+        if arena[added].inserts() { fail Clobbering {} }
+        return
+    }
+
+    let (left, right) = touched(arena, parent.children, added)
+    if left == right { return insert(mut parent.children, left, added) }
+    let same_point = right < left
+    let first = if same_point { right } else { left }
+    let last = if same_point { right } else { right - 1 }
+    let crosses_first = arena[parent.children[first]].begin < begin
+    let crosses_last = arena[parent.children[last]].end > end
+    if first == last && arena[parent.children[first]].begin <= begin && arena[parent.children[last]].end >= end {
+        let holder = arena[parent.children[first]].clone()
+        place(mut arena, mut holder, added)?
+        parent.children[first] = push(mut arena, move holder)
+        return
+    }
+
+    let outer = arena[added].clone()
+    if !crosses_first && !crosses_last {
+        // The action covers the children it touches.
+        outer.children = []
+        adopt(arena, mut outer, parent.children[left..right])?
+        for id in arena[added].children.clone() { place(mut arena, mut outer, id)? }
+        let id = push(mut arena, move outer)
+        parent.children = spliced(parent.children, left, [id], right)
+        return
+    }
+    // `Action#fuse_deletions`: crossing insertions raise, and crossing
+    // deletions become one.
+    let from = left
+    let to = right
+    if crosses_first {
+        fuse(mut outer, arena[parent.children[first]])?
+        from += 1
+    }
+    if crosses_last && (first != last || !crosses_first) {
+        fuse(mut outer, arena[parent.children[last]])?
+        to -= 1
+    }
+    let covered = parent.children[from..to].to_vec()
+    parent.children = spliced(parent.children, left, covered, right)
+    let id = push(mut arena, move outer)
+    place(mut arena, mut parent, id)?
+}
+
+/// `children` with `middle` in place of `left..right`.
+priv fn spliced(children: [u64], left: u64, middle: [u64], right: u64) -> Vec<u64> {
+    let all = children[..left].to_vec()
+    for id in middle { all.push(id) }
+    for id in children[right..] { all.push(id) }
+    move all
+}
+
+/// Widens the deletion `action` over `crossed`, another one.
+priv fn fuse(mut action: Action, crossed: Action) fails { Clobbering } {
+    if action.inserts() || crossed.inserts() { fail Clobbering {} }
+    action.begin = std.num.min(action.begin, crossed.begin)
+    action.end = std.num.max(action.end, crossed.end)
+}
+
+/// Gives `action` the actions `children`, which its replacement swallows.
+priv fn adopt(arena: [Action], mut action: Action, children: [u64]) fails { Clobbering } {
+    if action.replacement.is_none() {
+        action.children = children.to_vec()
+        return
+    }
+    if (children.any { id => arena[id].inserts() }) { fail Clobbering {} }
+    action.children = []
+}
+
+/// `Action#merge`: the action `added` has the range of `action`.
+priv fn merge_same_range(mut arena: Vec<Action>, mut action: Action, added: u64) fails { Clobbering } {
+    let other = arena[added].clone()
+    if action.replacement is .Some(mine) && other.replacement is .Some(theirs) && !mine.same_as(theirs) { fail Clobbering {} }
+    if other.replacement.is_some() { action.replacement = other.replacement.clone() }
+    other.insert_before.push_bytes(action.insert_before)
+    action.insert_before = other.insert_before.clone()
+    action.insert_after.push_bytes(other.insert_after)
+    let own = action.children.clone()
+    adopt(arena, mut action, own)?
+    for id in other.children { place(mut arena, mut action, id)? }
+}
+
+/// `Action#ordered_replacements`: calls `edit` with the range, text and encoding
+/// tag of each replacement and insertion, in order.
+priv fn each_edit(arena: [Action], action: Action, edit: (u64, u64, [u8], Option<RubyEncoding>) -> ()) {
+    if !action.insert_before.is_empty() { edit(action.begin, action.begin, action.insert_before, .None) }
+    if action.replacement is .Some(new) { edit(action.begin, action.end, new.text, new.encoding) }
+    for id in action.children { each_edit(arena, arena[id], edit) }
+    if !action.insert_after.is_empty() { edit(action.end, action.end, action.insert_after, .None) }
+}
+
+/// `TreeRewriter#as_replacements`: `(begin, end, text)`, in order.
+pub fn Corrector.as_replacements(corrector: Corrector) -> Vec<(u64, u64, Vec<u8>)> {
+    let edits: Vec<(u64, u64, Vec<u8>)> = []
+    each_edit(corrector.arena, corrector.root, { begin, end, text, _ => edits.push((begin, end, text.to_vec())) })
+    move edits
+}
+
+/// The class of the first of `as_replacements` that is not a String, if any:
+/// rubocop-md's `Document#corrected_source` raises `NoMethodError` on it
+/// (``undefined method `gsub!' for an instance of Symbol``).
+pub fn Corrector.object_replacement(corrector: Corrector) -> Option<str> { first_object(corrector.arena, corrector.root) }
+
+priv fn first_object(arena: [Action], action: Action) -> Option<str> {
+    if action.replacement is .Some(new) && new.class.is_some() { return new.class.clone() }
+    for id in action.children {
+        let class = first_object(arena, arena[id])
+        if class.is_some() { return class }
+    }
+    .None
+}
+
+/// The message of the `Encoding::CompatibilityError` upstream's
+/// `TreeRewriter#process` raises on this corrector (see [`RubyEncoding`]), for
+/// a source of `len` bytes in `source` encoding whose run `begin..end` is
+/// ASCII-only when `ascii(begin, end)`. Untagged replacements are in `source`
+/// encoding, so this is `None` for a corrector with no
+/// `Corrector.replace_encoded` replacement.
+///
+/// Not modelled: the same error from `Action#merge` interpolating two
+/// insertions on one range (no tagged replacement is an insertion).
+pub fn Corrector.incompatible_encodings(corrector: Corrector, len: u64, source: RubyEncoding, ascii: (u64, u64) -> bool) -> Option<str> {
+    if !has_tag(corrector.arena, corrector.root) { return .None }
+    let joined = Joined { encoding: .None, error: .None }
+    let copied: u64 = 0
+    each_edit(corrector.arena, corrector.root, { begin, end, text, encoding =>
+        if begin > copied && !ascii(copied, begin) { joined.add(source) }
+        if !std.bytes.is_ascii(text) { joined.add(encoding ?? source) }
+        copied = end
+    })
+    if copied < len && !ascii(copied, len) { joined.add(source) }
+    move joined.error
+}
+
+priv fn has_tag(arena: [Action], action: Action) -> bool {
+    if action.replacement is .Some(new) && new.encoding.is_some() { return true }
+    action.children.any { id => has_tag(arena, arena[id]) }
+}
+
+/// What `chunks.join` has come to.
+struct Joined {
+    /// The encoding of the first non-ASCII chunk.
+    encoding: Option<RubyEncoding>
+    error: Option<str>
+}
+
+priv fn Joined.add(mut joined: Joined, chunk: RubyEncoding) {
+    if joined.error.is_some() { return }
+    let so_far = joined.encoding ?? chunk
+    joined.encoding = .Some(so_far)
+    if so_far != chunk {
+        joined.error = .Some("incompatible character encodings: ${so_far.name()} and ${chunk.name()}")
+    }
+}
+
+/// `TreeRewriter#process` over `source`: the rewritten source. Unchanged runs
+/// are copied byte for byte; see `Corrector.rewrite_with` for upstream's line
+/// ending and encoding conversion.
+pub fn Corrector.rewrite(corrector: Corrector, source: [u8]) -> Vec<u8> {
+    corrector.rewrite_with(source.len(), { begin, end, out => out.push_bytes(source[begin..end]) })
+}
+
+/// `TreeRewriter#process` over a source of `len` bytes, with `copy` writing
+/// each unchanged run `begin..end` of it into the output (so a caller can
+/// convert it the way Parser's buffer had it). Replacements are written as
+/// they are.
+pub fn Corrector.rewrite_with(corrector: Corrector, len: u64, copy: (u64, u64, mut Vec<u8>) -> ()) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let copied: u64 = 0
+    each_edit(corrector.arena, corrector.root, { begin, end, text, _ =>
+        if begin > copied { copy(copied, begin, mut out) }
+        out.push_bytes(text)
+        copied = end
+    })
+    if copied < len { copy(copied, len, mut out) }
+    move out
+}

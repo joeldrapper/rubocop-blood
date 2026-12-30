@@ -1,0 +1,66 @@
+namespace rn.cops.lint_ambiguous_assignment
+
+pub const COP_NAME: str = "Lint/AmbiguousAssignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintAmbiguousAssignment), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (44), 10 real-repo dirs default/own config + Enabled variant (no offenses), 80-case edge files (every asgn/op/or/and-asgn shape, masgn, setters/index/&., signed literals, lambdas, heredocs, CRLF/BOM/multibyte/tabs); no options, no autocorrect" }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintAmbiguousAssignment(Box.new(Configured {})))
+}
+
+/// The assignments of `CheckAssignment`, setter calls apart. The value is the
+/// last child of each.
+const WRITES: [prism.Kind; 31] = [
+    .LocalVariableWriteNode, .InstanceVariableWriteNode, .ClassVariableWriteNode, .GlobalVariableWriteNode, .ConstantWriteNode, .ConstantPathWriteNode, .MultiWriteNode,
+    .LocalVariableOperatorWriteNode, .InstanceVariableOperatorWriteNode, .ClassVariableOperatorWriteNode, .GlobalVariableOperatorWriteNode,
+    .ConstantOperatorWriteNode, .ConstantPathOperatorWriteNode, .CallOperatorWriteNode, .IndexOperatorWriteNode,
+    .LocalVariableOrWriteNode, .InstanceVariableOrWriteNode, .ClassVariableOrWriteNode, .GlobalVariableOrWriteNode,
+    .ConstantOrWriteNode, .ConstantPathOrWriteNode, .CallOrWriteNode, .IndexOrWriteNode,
+    .LocalVariableAndWriteNode, .InstanceVariableAndWriteNode, .ClassVariableAndWriteNode, .GlobalVariableAndWriteNode,
+    .ConstantAndWriteNode, .ConstantPathAndWriteNode, .CallAndWriteNode, .IndexAndWriteNode,
+]
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let source: [u8] = file.source.raw
+    let offenses: Vec<rn.offense.Offense> = []
+    if !may_hold_mistake(source) { return move offenses }
+    let nodes = file.nodes()
+    for kind in WRITES {
+        for id in nodes.ids_of(kind) { check(mut offenses, source, last_child(nodes, id)) }
+    }
+    for (_, call) in nodes.calls() {
+        if call.equal_loc().is_none() { continue }
+        if call.arguments() is .Some(arguments) && arguments.arguments().last() is .Some(value) { check(mut offenses, source, value) }
+    }
+    move offenses
+}
+
+/// `MISTAKES`: what makes a mistake of an operator when it follows a `=`.
+priv fn is_mistake(byte: u8) -> bool { byte == '-' || byte == '+' || byte == '*' || byte == '!' }
+
+/// Whether the text of a mistake is anywhere in the file, which it rarely is.
+priv fn may_hold_mistake(source: [u8]) -> bool {
+    let after = std.bytes.find_byte(source, 0, source.len(), '=') + 1
+    while after < source.len() {
+        if is_mistake(source[after]) { return true }
+        after = std.bytes.find_byte(source, after, source.len(), '=') + 1
+    }
+    false
+}
+
+priv fn last_child(nodes: rn.cops.nodes.NodeIndex, id: u32) -> prism.Node {
+    let child = id + 1
+    while nodes.end(child) < nodes.end(id) { child = nodes.end(child) }
+    nodes.node(child)
+}
+
+/// `check_assignment`: the operator's `=` and the value's first character.
+priv fn check(mut offenses: Vec<rn.offense.Offense>, source: [u8], value: prism.Node) {
+    let begin = value.location().start()
+    if source[begin - 1] != '=' || !is_mistake(source[begin]) { return }
+    let message = "Suspicious assignment detected. Did you mean `${std.text.from_scalar(source[begin].to_u32())}=`?"
+    offenses.push(rn.offense.Offense.warning(COP_NAME, move message, begin - 1, begin + 1))
+}

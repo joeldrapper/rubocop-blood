@@ -1,0 +1,230 @@
+namespace rn.cops.style_class_methods_definitions
+
+pub const COP_NAME: str = "Style/ClassMethodsDefinitions"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleClassMethodsDefinitions), notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; both EnforcedStyles on the default repos and spec corpus; edge-case -a/-A corrections byte-identical in both styles (comments, CRLF, nested sclass, directives)" }
+
+const MSG_SCLASS: str = "Do not define public methods within class << self."
+
+const MSG_DEFS: str = "Use `class << self` to define a class method."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let self_class = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "def_self" => false
+        "self_class" => true
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    .Ok(.StyleClassMethodsDefinitions(Box.new(Configured { self_class })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `EnforcedStyle: self_class` (else `def_self`).
+    self_class: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    if cop.self_class {
+        for id in nodes.ids_of(.DefNode) {
+            let node = nodes.node(id)
+            if node.as_def_node() is .Some(def) && def.receiver() is .Some(receiver) && is_self(receiver) {
+                offenses.push(rn.offense.Offense.new(COP_NAME, MSG_DEFS.clone(), node.location().start(), node.location().end()))
+            }
+        }
+        return move offenses
+    }
+    // The end of the last `sclass` that was corrected and `ignore_node`d, which
+    // keeps those inside it from being corrected.
+    let ignored_until: u32 = 0
+    for id in nodes.ids_of(.SingletonClassNode) {
+        let node = nodes.node(id)
+        let .Some(methods) = public_methods(node, file.source) else { continue }
+        let (begin, end) = (node.location().start(), node.location().end())
+        let offense = rn.offense.Offense.new(COP_NAME, MSG_SCLASS.clone(), begin, end)
+        // `add_offense` runs the block only on enabled lines.
+        if id >= ignored_until && file.enabled_lines(COP_NAME, begin, end) {
+            offense = offense.corrected_with(methods.correct(begin, end, file))
+            ignored_until = nodes.end(id)
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// `node.receiver.self_type?`; Parser drops the parentheses of `def (self).x`.
+priv fn is_self(receiver: prism.Node) -> bool {
+    if receiver.kind() == .SelfNode { return true }
+    let .Some(parentheses) = receiver.as_parentheses_node() else { return false }
+    let .Some(body) = parentheses.body() else { return false }
+    let .Some(statements) = body.as_statements_node() else { return body.kind() == .SelfNode }
+    statements.body().len() == 1 && statements.body().at(0).kind() == .SelfNode
+}
+
+/// The methods of a `class << self`.
+struct Methods {
+    defs: Vec<Method>
+    /// `sclass_only_has_methods?`
+    exclusive: bool
+}
+
+@derive(Copy)
+struct Method {
+    def: prism.DefNode
+    /// Where the node before it ends: the `begin` child or `self`.
+    previous_end: u64
+}
+
+/// The methods, when there are some, `all_methods_public?`, and each of them is
+/// `on_own_lines?`.
+priv fn public_methods(node: prism.Node, source: rn.source.SourceFile) -> Option<Methods> {
+    let sclass = node.as_singleton_class_node()?
+    if sclass.expression().kind() != .SelfNode { return .None }
+    let previous_end = sclass.expression().location().end()
+    let body = sclass.body()?
+    let children = rn.shapes.parser_begin_children(body) ?? body.as_statements_node()?.body().iter()
+    let defs: Vec<Method> = []
+    for i in 0..children.len() {
+        if children[i].as_def_node() is .Some(def) && def.receiver().is_none() {
+            if !is_public(def.name().as_slice(), children, i) || !is_on_own_lines(def, source) { return .None }
+            defs.push(Method { def, previous_end })
+        }
+        previous_end = children[i].location().end()
+    }
+    if defs.is_empty() { return .None }
+    let exclusive = defs.len() == children.len()
+    .Some(Methods { defs: move defs, exclusive })
+}
+
+/// `node_visibility(node) == :public` for the method that is the child at
+/// `index`.
+priv fn is_public(name: [u8], children: [prism.Node], index: u64) -> bool {
+    // `node_visibility_from_visibility_inline_on_method_name`
+    let i = children.len() - 1
+    while i > index {
+        if visibility_modifier(children[i]) is .Some(call) && names_method(call, name) { return call.name().as_slice() == b"public" }
+        i -= 1
+    }
+    // `node_visibility_from_visibility_block`
+    while i > 0 {
+        i -= 1
+        if visibility_modifier(children[i]) is .Some(call) && !rn.shapes.has_parser_args(call) { return call.name().as_slice() == b"public" }
+    }
+    true
+}
+
+/// `(send nil? VISIBILITY_SCOPES ...)`.
+priv fn visibility_modifier(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.receiver().is_some() || rn.shapes.literal_block(call).is_some() { return .None }
+    let name = call.name().as_slice()
+    if name == b"private" || name == b"protected" || name == b"public" { .Some(call) } else { .None }
+}
+
+priv fn names_method(call: prism.CallNode, name: [u8]) -> bool {
+    let .Some(arguments) = call.arguments() else { return false }
+    for argument in arguments.arguments().iter() {
+        if argument.as_symbol_node() is .Some(symbol) && symbol.unescaped() == name { return true }
+    }
+    false
+}
+
+/// `on_own_lines?`: `/\A[\s;]*\z/` before the method, and nothing but
+/// semicolons and a comment after it.
+priv fn is_on_own_lines(def: prism.DefNode, source: rn.source.SourceFile) -> bool {
+    let (begin, end) = (def.location().start(), def.location().end())
+    let before = source.raw[rn.cops.util.line_start_of(source, begin)..begin]
+    if !std.slice.all(before, { byte => byte == ';' || rn.cops.util.is_space(byte) }) { return false }
+    let after = rn.cops.util.strip(source.raw[end..std.num.max(end, rn.cops.util.line_end_of(source.raw, end))])
+    let at: u64 = 0
+    while at < after.len() && after[at] == ';' { at += 1 }
+    at = rn.cops.util.skip_space(after, at)
+    at == after.len() || after[at] == '#'
+}
+
+/// `autocorrect_sclass`: moves the methods out of `begin..end`.
+priv fn Methods.correct(methods: Methods, begin: u64, end: u64, file: rn.cops.FileContext) -> rn.corrector.Corrector needs { rx.Cache } {
+    let source = file.source
+    let comments = [AssociableComment { end: c.end, line: source.line_index().line_of(c.begin) } for c in rn.cops.mixins.comment_association.associable(file.parse)]
+    let column = rn.cops.util.column(source, begin).to_i64()
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let moved: Vec<u8> = []
+    for i in 0..methods.defs.len() {
+        let (from, to) = methods.defs[i].whole_lines(source, comments)
+        let _ = corrector.remove(from, to)
+        let text = methods.defs[i].with_self(source, from, to, column)
+        if i > 0 { moved.push('\n') }
+        moved.push_bytes(if i == 0 && methods.exclusive { rn.cops.util.strip(text) } else { text[..] })
+    }
+    if methods.exclusive {
+        let _ = corrector.remove(begin, end)
+    } else {
+        let _ = corrector.insert_after(begin, end, "\n")
+    }
+    let _ = corrector.insert_after(begin, end, moved)
+    move corrector
+}
+
+/// `extract_def_from_sclass`'s range: from the newline before the method's
+/// leading comments to the end of its last line.
+priv fn Method.whole_lines(method: Method, source: rn.source.SourceFile, comments: [AssociableComment]) -> (u64, u64) {
+    let lines = source.line_index()
+    let range = method.def.location()
+    let first_line = lines.line_of(range.start())
+    if method.leading_comment_line(source, comments) is .Some(line) { first_line = std.num.min(first_line, line) }
+    // `start_line_position`: a CRLF is one character.
+    let start = lines.line_start(first_line)
+    if start > 0 { start -= 1 }
+    if start > 0 && source.raw[start] == '\n' && source.raw[start - 1] == '\r' { start -= 1 }
+    (start, rn.cops.util.line_end_of(source.raw, range.end()))
+}
+
+/// The line of the first comment the associator gives the method as a leading
+/// one, once it has visited the node before it.
+priv fn Method.leading_comment_line(method: Method, source: rn.source.SourceFile, comments: [AssociableComment]) -> Option<u64> {
+    let previous_line = source.line_index().line_of(method.previous_end)
+    for comment in comments {
+        if comment.end <= method.previous_end || comment.line == previous_line { continue }
+        return if comment.end <= method.def.location().start() { .Some(comment.line) } else { .None }
+    }
+    .None
+}
+
+/// `prefix_def_with_self`, indented as the `sclass` at `column` is.
+priv fn Method.with_self(method: Method, source: rn.source.SourceFile, from: u64, to: u64, column: i64) -> Vec<u8> {
+    let text: Vec<u8> = []
+    source.buffer_bytes(from, method.def.def_keyword_loc().start(), mut text)
+    text.push_bytes(b"def self.")
+    source.buffer_bytes(method.def.name_loc().start(), to, mut text)
+    let unindented = remove_indentation(text, rn.cops.util.column(source, method.def.location().start()).to_i64() - column)
+    // `chomp`
+    if std.bytes.ends_with(unindented, b"\n") { let _ = unindented.try_pop() }
+    if std.bytes.ends_with(unindented, b"\r") { let _ = unindented.try_pop() }
+    move unindented
+}
+
+/// `gsub(/^ {n}/, '')`. A negative `n` is no interval in Onigmo, so the pattern
+/// is the literal text ` {n}`.
+priv fn remove_indentation(text: [u8], n: i64) -> Vec<u8> {
+    if n == 0 { return text.to_vec() }
+    let indentation: Vec<u8> = if n > 0 { Vec.filled(n.to_u64(), ' ') } else { std.bytes.of_str(" {${n}}") }
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at..].starts_with(indentation) { at += indentation.len() }
+        let next = std.num.min(std.bytes.find_byte(text, at, text.len(), '\n') + 1, text.len())
+        out.push_bytes(text[at..next])
+        at = next
+    }
+    move out
+}
+
+@derive(Copy)
+struct AssociableComment {
+    end: u64
+    line: u64
+}
+

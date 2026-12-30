@@ -1,0 +1,63 @@
+namespace rn.cops.style_character_literal
+
+/// Each offense's source and replacement.
+priv fn run(src: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> needs { prism.C, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", src.to_vec())
+    let result = prism.parse_latest(src)
+    assert result.errors().is_empty()
+    let offenses = check(source, rn.cops.nodes.NodeIndex.build(result.node()))
+    assert offenses.all({ o => o.correctable && o.message == MSG })
+    [(src[o.begin..o.end].to_vec(), o.edits[0].replacement.clone()) for o in offenses]
+}
+
+priv fn fix(src: str) -> str needs { prism.C, std.sys.Env } {
+    let found = run(src)
+    assert found.len() == 1
+    std.text.from_utf8_lossy(found[0].1)
+}
+
+test "corrections" {
+    provide { prism.C, std.sys.Host } {
+        assert fix("x = ?a") == "'a'"
+        assert fix("x = ?\\n") == "\"\\n\""
+        assert fix("x = ?'") == "\"'\""
+        assert fix("x = ?\"") == "'\"'"
+        assert fix("x = ?\\\\") == "\"\\\\\""
+        assert fix("x = ?\\'") == "\"\\'\""
+        assert fix("x = ?é") == "'é'"
+        assert fix("x = ?😀") == "'😀'"
+        assert fix("x = ?\\é") == "\"\\é\""
+        assert fix("x = ?#") == "'#'"
+    }
+}
+
+test "accepts long escapes and strings" {
+    provide { prism.C, std.sys.Host } {
+        for src in ["x = ?\\C-a", "x = ?\\M-a", "x = ?\\C-\\M-d", "x = ?\\x41", "x = ?\\u00e9", "x = ?\\u{41}", "x = ?\\101", "x = 'a'", "x = \"a\"", "x = %q(a)"] {
+            assert run(src).is_empty()
+        }
+    }
+}
+
+test "contexts" {
+    provide { prism.C, std.sys.Host } {
+        assert fix("x = \"#{?b}\"") == "'b'"
+        assert fix("x = :\"#{?b}\"") == "'b'"
+        assert fix("x = `#{?b}`") == "'b'"
+        assert fix("x = %W[#{?b}]") == "'b'"
+        assert fix("p ?d \"e\"") == "'d'"
+        assert fix("x = <<~A\n  #{?k}\nA\n") == "'k'"
+        assert run("x = /#{?c}/").is_empty()
+        assert run("if /#{?c}/; end").is_empty()
+        assert fix("x = /a/; ?b") == "'b'"
+    }
+}
+
+test "encodings" {
+    provide { prism.C, std.sys.Host } {
+        // ISO-8859-1: one character, re-encoded to UTF-8.
+        assert run(b"# encoding: iso-8859-1\nx = ?\xe9\n") == [(b"?\xe9".to_vec(), std.bytes.of_str("'é'"))]
+        // Binary: characters are bytes, kept as is.
+        assert run(b"# encoding: binary\nx = ?\xe9\ny = ?\\\\\n") == [(b"?\xe9".to_vec(), b"'\xe9'".to_vec()), (b"?\\\\".to_vec(), b"\"\\\\\"".to_vec())]
+    }
+}

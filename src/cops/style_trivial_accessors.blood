@@ -1,0 +1,213 @@
+namespace rn.cops.style_trivial_accessors
+
+pub const COP_NAME: str = "Style/TrivialAccessors"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleTrivialAccessors), notes: "0 diffs (offenses + -a/-A): spec corpus (7 configs), 5 repos default+src, all options flipped together (ExactNameMatch/AllowPredicates/AllowDSLWriters false, IgnoreClassMethods both, AllowedMethods custom/empty) on repos + edge file (CRLF, multibyte, endless, def (self), send-parent, instance_eval/numblock/itblock, module), Ruby 2.7/3.4, parser_prism" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `AllowedMethods#allowed_methods`.
+    let deprecated = array(options, "IgnoredMethods")
+    for value in move array(options, "ExcludedMethods") { deprecated.push(move value) }
+    let values = array(options, "AllowedMethods")
+    if !std.slice.any(deprecated, { v => v is .Regexp(_) }) {
+        for value in move deprecated { values.push(move value) }
+    }
+    let allowed: Vec<Vec<u8>> = []
+    for value in move values {
+        match value {
+            .Str(name) | .Sym(name) => allowed.push(std.bytes.of_str(name))
+            other => return .Err("allowed method ${other.inspect()} has no `to_sym` (upstream raises)")
+        }
+    }
+    allowed.push(std.bytes.of_str("initialize"))
+    .Ok(.StyleTrivialAccessors(Box.new(Configured {
+        exact_name_match: options.is_on("ExactNameMatch"),
+        allow_predicates: options.is_on("AllowPredicates"),
+        allow_dsl_writers: options.is_on("AllowDSLWriters"),
+        ignore_class_methods: options.is_on("IgnoreClassMethods"),
+        allowed: move allowed,
+    })))
+}
+
+
+priv fn array(options: rn.config.config.CopConfig, key: str) -> Vec<rn.config.value.Value> {
+    match options.get(key) {
+        .Some(value) => value.to_array()
+        .None => []
+    }
+}
+
+pub struct Configured {
+    exact_name_match: bool
+    allow_predicates: bool
+    allow_dsl_writers: bool
+    ignore_class_methods: bool
+    /// `allowed_methods.map(&:to_sym) + [:initialize]`.
+    allowed: Vec<Vec<u8>>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source.line_index(), file.nodes(), cop)
+}
+
+priv fn check(lines: rn.source.LineIndex, nodes: rn.cops.nodes.NodeIndex, cop: Configured) -> Vec<rn.offense.Offense> {
+    let top_level = sole_def(nodes)
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        let .Some((writer, ivar)) = accessor_shape(def) else { continue }
+        if cop.ignore_class_methods && def.receiver().is_some() { continue }
+        let name = def.name().as_slice()
+        if !cop.trivial(name, writer, ivar) { continue }
+        let start = def.location().start()
+        // `top_level_node?`
+        if top_level == .Some(start) || in_module_or_instance_eval(nodes, id) { continue }
+
+        let kind = if writer { "writer" } else { "reader" }
+        let keyword = def.def_keyword_loc()
+        let offense = rn.offense.Offense.new(COP_NAME, "Use `attr_${kind}` to define trivial ${kind} methods.", keyword.start(), keyword.end())
+        if !send_child(nodes, id, start) && correction(lines, def, writer, ivar) is .Some(edit) {
+            offense.correctable = true
+            offense.edits = [edit.clone()]
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// Start of the def that is the whole AST.
+priv fn sole_def(nodes: rn.cops.nodes.NodeIndex) -> Option<u64> {
+    let body = nodes.node(nodes.root()).as_program_node()?.statements().body()
+    if body.len() != 1 { return .None }
+    .Some(body.at(0).as_def_node()?.location().start())
+}
+
+/// `looks_like_trivial_reader?` / `looks_like_trivial_writer?`: whether it
+/// writes, and the instance variable.
+priv fn accessor_shape(def: prism.DefNode) -> Option<(bool, [u8])> {
+    let body = def.body()?.as_statements_node()?.body()
+    if body.len() != 1 { return .None }
+    let statement = body.at(0)
+    if def.parameters() is .Some(params) {
+        let others = params.optionals().len() + params.posts().len() + params.keywords().len()
+        if others > 0 || params.rest().is_some() || params.keyword_rest().is_some() || params.block().is_some() { return .None }
+        let requireds = params.requireds()
+        if !requireds.is_empty() {
+            if requireds.len() != 1 || requireds.at(0).kind() != .RequiredParameterNode { return .None }
+            let write = statement.as_instance_variable_write_node()?
+            if write.value().kind() != .LocalVariableReadNode { return .None }
+            return .Some((true, write.name().as_slice()))
+        }
+        // Parser's `args` is empty too.
+    }
+    .Some((false, statement.as_instance_variable_read_node()?.name().as_slice()))
+}
+
+/// `trivial_reader?` / `trivial_writer?` for a def that looks like one.
+priv fn Configured.trivial(cop: Configured, name: [u8], writer: bool, ivar: [u8]) -> bool {
+    if cop.allowed.any({ m => m == name }) || (cop.exact_name_match && !names_match(name, ivar)) { return false }
+    if writer {
+        !(cop.allow_dsl_writers && dsl_writer(name))
+    } else {
+        !(cop.allow_predicates && name.ends_with(b"?"))
+    }
+}
+
+/// `names_match?`: the method name without a trailing `=` or `?` is the instance
+/// variable's name without `@`.
+priv fn names_match(name: [u8], ivar: [u8]) -> bool {
+    let stem = if name.ends_with(b"=") || name.ends_with(b"?") { name[..name.len() - 1] } else { name }
+    let variable = if ivar.starts_with(b"@") { ivar[1..] } else { ivar }
+    stem == variable
+}
+
+/// `dsl_writer?`: not `assignment_method?`.
+priv fn dsl_writer(name: [u8]) -> bool {
+    !rn.cops.util.assignment.is_setter(name)
+}
+
+/// `in_module_or_instance_eval?`: the answer of the innermost enclosing
+/// `class`, `sclass`, `module` or `instance_eval` block (which wraps the whole
+/// send in Parser); false outside them.
+priv fn in_module_or_instance_eval(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let at = id
+    while nodes.parent(at) is .Some(parent) {
+        let node = nodes.node(parent)
+        match node.kind() {
+            .ClassNode | .SingletonClassNode => return false
+            .ModuleNode => return true
+            .CallNode => {
+                if node.as_call_node() is .Some(call) && call.name().as_slice() == b"instance_eval"
+                    && rn.shapes.literal_block(call).is_some() { return true }
+            }
+            _ => {}
+        }
+        at = parent
+    }
+    false
+}
+
+/// Whether the def at `id` is a receiver or argument of a `send` (not a
+/// `csend`), which upstream leaves uncorrected.
+priv fn send_child(nodes: rn.cops.nodes.NodeIndex, id: u32, start: u64) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    let node = nodes.node(parent)
+    if node.kind() == .ArgumentsNode {
+        return nodes.parent_node(parent) is .Some(call) && passes_arguments(call)
+    }
+    send_receiver(node) is .Some(receiver) && receiver.kind() == .DefNode && receiver.location().start() == start
+}
+
+priv fn passes_arguments(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(n) { return !n.is_safe_navigation() }
+    if node.as_index_operator_write_node() is .Some(n) { return !n.is_safe_navigation() }
+    if node.as_index_or_write_node() is .Some(n) { return !n.is_safe_navigation() }
+    if node.as_index_and_write_node() is .Some(n) { return !n.is_safe_navigation() }
+    node.as_index_target_node() is .Some(n) && !n.is_safe_navigation()
+}
+
+priv fn send_receiver(node: prism.Node) -> Option<prism.Node> {
+    if node.as_call_node() is .Some(n) && !n.is_safe_navigation() { return n.receiver() }
+    if node.as_call_operator_write_node() is .Some(n) && !n.is_safe_navigation() { return n.receiver() }
+    if node.as_call_or_write_node() is .Some(n) && !n.is_safe_navigation() { return n.receiver() }
+    if node.as_call_and_write_node() is .Some(n) && !n.is_safe_navigation() { return n.receiver() }
+    if node.as_call_target_node() is .Some(n) && !n.is_safe_navigation() { return .Some(n.receiver()) }
+    if node.as_index_operator_write_node() is .Some(n) && !n.is_safe_navigation() { return n.receiver() }
+    if node.as_index_or_write_node() is .Some(n) && !n.is_safe_navigation() { return n.receiver() }
+    if node.as_index_and_write_node() is .Some(n) && !n.is_safe_navigation() { return n.receiver() }
+    if node.as_index_target_node() is .Some(n) && !n.is_safe_navigation() { return .Some(n.receiver()) }
+    .None
+}
+
+/// `autocorrect_instance` / `autocorrect_class`.
+priv fn correction(lines: rn.source.LineIndex, def: prism.DefNode, writer: bool, ivar: [u8]) -> Option<rn.offense.Edit> {
+    let singleton = if def.receiver() is .Some(receiver) {
+        if !is_self(receiver) { return .None }
+        true
+    } else {
+        false
+    }
+    let name = def.name().as_slice()
+    if (writer && dsl_writer(name)) || !names_match(name, ivar) || name.ends_with(b"?") { return .None }
+
+    let range = def.location()
+    let indent = std.text.repeat(" ", lines.line_col(range.start()).1)
+    let text: Vec<u8> = []
+    if singleton { text.push_str("class << self\n${indent}  ") }
+    text.push_str(if writer { "attr_writer :" } else { "attr_reader :" })
+    text.push_bytes(if name.ends_with(b"=") { name[..name.len() - 1] } else { name })
+    if singleton { text.push_str("\n${indent}end") }
+    .Some(rn.offense.Edit.replace(range.start(), range.end(), move text))
+}
+
+/// The definee is `self` (Parser drops `def (self).x`'s parentheses).
+priv fn is_self(node: prism.Node) -> bool {
+    if node.kind() == .SelfNode { return true }
+    let .Some(parentheses) = node.as_parentheses_node() else { return false }
+    let .Some(body) = parentheses.body() else { return false }
+    let .Some(statements) = body.as_statements_node() else { return is_self(body) }
+    let list = statements.body()
+    list.len() == 1 && is_self(list.at(0))
+}

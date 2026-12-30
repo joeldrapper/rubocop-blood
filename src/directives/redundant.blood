@@ -1,0 +1,463 @@
+/// `Lint/RedundantCopDisableDirective`, run after all other cops on a file
+/// (upstream `Runner#add_redundant_disables` and the cop in
+/// `lib/rubocop/cop/lint/redundant_cop_disable_directive.rb`).
+///
+/// Byte ranges are into the raw source. Corrections treat `\r\n` as one
+/// newline, as upstream's CRLF-normalized buffer does.
+///
+/// Upstream quirks reproduced:
+/// - The previous line of a directive on line 1 is the file's last line
+///   (`source_line(0)` is `fetch(-1)`), so a first-line directive in a file
+///   ending with a newline keeps the newline after it on removal.
+/// - Department matching is a plain prefix test (`Lint` matches `LintX/Y`).
+/// - A multi-cop directive naming a cop in a form that its qualified name
+///   doesn't contain (`line_length` for `Layout/LineLength`) raises
+///   "Couldn't find ..." upstream; that aborts the pass for the file, keeping
+///   the offenses added before it (`RedundantResult.error`).
+namespace rn.directives.redundant
+
+priv const COP_NAME: str = rn.directives.directive.LINT_REDUNDANT_DIRECTIVE_COP
+priv const DEPARTMENT_MARKER: str = "DEPARTMENT"
+
+/// The run options the pass depends on.
+pub struct RedundantOptions {
+    /// `--only` was given (any cops).
+    only: bool = false
+    /// `--except`, qualified as `Runner#qualify_option_cop_names` does;
+    /// `None` when the option was not given.
+    except: Option<Vec<str>> = .None
+    /// `--ignore-disable-comments`: the pass's own offenses are never
+    /// disabled.
+    ignore_disable_comments: bool = false
+}
+
+pub fn RedundantOptions.default() -> RedundantOptions { RedundantOptions {} }
+
+/// An offense of the pass, and whether a directive disables it (the runner
+/// drops those unless it displays suppressed offenses).
+pub struct DirectiveOffense {
+    offense: rn.offense.Offense
+    disabled: bool
+}
+
+pub struct RedundantResult {
+    /// In the order upstream adds them (unsorted).
+    offenses: Vec<DirectiveOffense>
+    /// The message of the error that cut the pass short, if any. Upstream
+    /// reports it as "An error occurred while
+    /// Lint/RedundantCopDisableDirective cop was inspecting <path>".
+    error: Option<str>
+}
+
+/// Whether upstream runs the pass on the file: `check_for_redundant_disables?`
+/// (no `--except` of the cop or `Lint`, no `--only`, some disabled range or
+/// detached `next` directive), then the team's roundup of the cop (not
+/// excluded for the file, and opted in by a directive or enabled), and the
+/// cop's `on_new_investigation` only runs on valid syntax.
+pub fn redundant_check_runs<C: rn.directives.registry.DirectiveConfig>(
+    file: rn.directives.comment_config.CommentConfig,
+    config: C,
+    options: RedundantOptions,
+    valid_syntax: bool,
+) -> bool {
+    if !valid_syntax || options.only { return false }
+    if options.except is .Some(except) && except.any(is_rule) { return false }
+    if file.cop_disabled_line_ranges().is_empty() && file.detached_next_directives().is_empty() { return false }
+    !config.cop_excluded_for_file(COP_NAME) && (file.cop_opted_in(COP_NAME) || config.cop_enabled(COP_NAME))
+}
+
+/// `Runner::REDUNDANT_COP_DISABLE_DIRECTIVE_RULES`
+priv fn is_rule(name: str) -> bool { name == COP_NAME || name == "RedundantCopDisableDirective" || name == "Lint" }
+
+/// The names a directive disables for nothing, in the order found.
+priv struct Redundant {
+    /// Index into the file's directives.
+    directive: u64
+    cops: Vec<str>
+}
+
+priv struct Pass {
+    src: view [u8]
+    file: view rn.directives.comment_config.CommentConfig
+    registry: view rn.directives.registry.CopIndex
+    options: view RedundantOptions
+    offenses: view [rn.offense.Offense]
+    /// The first and last line of each of `offenses`.
+    extents: Vec<(i64, i64)>
+    /// The ranges reported so far.
+    locations: Set<(u64, u64)>
+    found: Vec<DirectiveOffense>
+}
+
+/// Runs the pass. `offenses` are every offense of the file from the other
+/// cops, disabled ones included, minus those corrected in this run
+/// (`offenses.reject(&:corrected?)`). Call it only when
+/// `redundant_check_runs` says so.
+pub fn redundant_disables<C: rn.directives.registry.DirectiveConfig>(
+    src: [u8],
+    file: rn.directives.comment_config.CommentConfig,
+    registry: rn.directives.registry.CopIndex,
+    config: C,
+    options: RedundantOptions,
+    offenses: [rn.offense.Offense],
+) -> RedundantResult {
+    let extents = [(file.lines.line_of(it.begin), file.lines.line_of(it.end)) for it in offenses]
+    let pass = Pass { src, file, registry, options, offenses, extents, locations: Set.new(), found: [] }
+    let error = pass.add_offenses(pass.redundant_disables(config)).err()
+    RedundantResult { offenses: pass.found, error }
+}
+
+// ---- redundant directives ----
+
+/// `each_redundant_disable`
+priv fn Pass.redundant_disables<C: rn.directives.registry.DirectiveConfig>(pass: Pass, config: C) -> Vec<Redundant> {
+    let out: Vec<Redundant> = []
+    for i in pass.file.detached_next_directives() {
+        let directive = pass.file.directive(.Comment(i))
+        for cop in directive.raw_cop_names() {
+            if !directive.next() { add_redundant(mut out, i, cop) }
+        }
+        for (_, cops) in directive.signed_args() {
+            for cop in cops { add_redundant(mut out, i, cop) }
+        }
+    }
+    for entry in pass.file.cop_disabled_line_ranges() {
+        // Pending cops that do not run, and cops preview leaves off.
+        if pass.registry.cop_exists(entry.cop) && (config.pending_not_enabled(entry.cop) || config.disabled_by_preview(entry.cop)) {
+            continue
+        }
+        if pass.options.except is .Some(except) && rn.config.registry.Badge.parse(entry.cop).match_name(except) { continue }
+        pass.find_already_disabled(entry.cop, entry.ranges, mut out)
+        pass.find_needless(config, entry.cop, entry.ranges, mut out)
+    }
+    out
+}
+
+priv fn add_redundant(mut out: Vec<Redundant>, directive: u64, cop: str) {
+    for i in 0..out.len() {
+        if out[i].directive != directive { continue }
+        if !out[i].cops.contains(cop) { out[i].cops.push(cop.clone()) }
+        return
+    }
+    out.push(Redundant { directive, cops: [cop.clone()] })
+}
+
+/// `each_already_disabled`: disables of what is disabled already.
+priv fn Pass.find_already_disabled(
+    pass: Pass,
+    cop: str,
+    ranges: [rn.directives.comment_config.DirectiveRange],
+    mut out: Vec<Redundant>,
+) {
+    for i in 1..ranges.len() {
+        let range = ranges[i]
+        if pass.is_ignored(range) || ranges[i - 1].end != range.begin { continue }
+        let .Some(d) = pass.comment_directive(range.directive) else { continue }
+        if pass.file.directive(range.directive).disabled_all() { continue }
+        if !pass.department_disabled(cop, d) {
+            add_redundant(mut out, d, cop)
+        } else if pass.redundant_department(cop, range.begin, range.end) is .Some(name) {
+            add_redundant(mut out, d, name)
+        }
+    }
+}
+
+/// `each_line_range`: disables of lines without an offense.
+priv fn Pass.find_needless<C: rn.directives.registry.DirectiveConfig>(
+    pass: Pass,
+    config: C,
+    cop: str,
+    ranges: [rn.directives.comment_config.DirectiveRange],
+    mut out: Vec<Redundant>,
+) {
+    for i in 0..ranges.len() {
+        let range = ranges[i]
+        if pass.is_ignored(range) { continue }
+        // `expected_final_disable?`
+        if range.end == rn.directives.comment_config.POS_INF && pass.registry.cop_exists(cop) && !config.cop_enabled(cop) { continue }
+        let .Some(d) = pass.comment_directive(range.directive) else { continue }
+        if pass.redundant_name(cop, d, range, ranges[i + 1..]) is .Some(name) { add_redundant(mut out, d, name) }
+    }
+}
+
+/// `find_redundant_directive`: the name `range`'s directive disables
+/// needlessly.
+priv fn Pass.redundant_name(
+    pass: Pass,
+    cop: str,
+    d: u64,
+    range: rn.directives.comment_config.DirectiveRange,
+    following: [rn.directives.comment_config.DirectiveRange],
+) -> Option<str> {
+    if pass.file.directive(range.directive).disabled_all() {
+        // `find_redundant_all`
+        if pass.options.except.is_some() || (!following.is_empty() && range.end == following[0].begin) { return .None }
+        return if pass.has_no_offense(range.begin, range.end, { _ => true }) { .Some("all") } else { .None }
+    }
+    // The range goes on through repeated disables.
+    let end = range.end
+    for next in following {
+        if next.begin != end || !pass.repeats_disable(cop, next) { break }
+        end = next.end
+    }
+    if pass.department_disabled(cop, d) { return pass.redundant_department(cop, range.begin, end) }
+    if pass.has_no_offense(range.begin, end, { name => name == cop }) { .Some(cop.clone()) } else { .None }
+}
+
+priv fn Pass.repeats_disable(
+    pass: Pass,
+    cop: str,
+    range: rn.directives.comment_config.DirectiveRange,
+) -> bool {
+    let .Some(d) = pass.comment_directive(range.directive) else { return false }
+    !pass.file.directive(range.directive).disabled_all() && !pass.department_disabled(cop, d)
+}
+
+/// `find_redundant_department`
+priv fn Pass.redundant_department(pass: Pass, cop: str, begin: i64, end: i64) -> Option<str> {
+    let department = cop[..cop.find_byte_in(0, cop.len(), '/')].clone()
+    if pass.options.except is .Some(except) {
+        // `department_partly_excluded_from_run?`
+        let prefix = "${department}/"
+        for name in except {
+            if name == department || name.starts_with(prefix) { return .None }
+        }
+    }
+    if pass.has_no_offense(begin, end, { name => name.starts_with(department) }) { .Some("${DEPARTMENT_MARKER}${department}") } else { .None }
+}
+
+/// `range_with_offense?`, which is true when *no* selected offense
+/// overlaps the lines.
+priv fn Pass.has_no_offense(pass: Pass, begin: i64, end: i64, select: str -> bool) -> bool {
+    for i in 0..pass.extents.len() {
+        let (first, last) = pass.extents[i]
+        if first <= end && last >= begin && select(pass.offenses[i].cop_name) { return false }
+    }
+    true
+}
+
+/// `ignore_offense?`: the configuration disables the cop, or the lines
+/// disable this one.
+priv fn Pass.is_ignored(pass: Pass, range: rn.directives.comment_config.DirectiveRange) -> bool {
+    if range.begin == rn.directives.comment_config.NEG_INF { return true }
+    let .Some(own) = pass.file.disabled_ranges_for(COP_NAME) else { return range.begin == 0 && range.end == 0 }
+    for r in own {
+        if r.begin <= range.begin && range.end <= r.end { return true }
+    }
+    false
+}
+
+/// The index of the directive behind a range, unless `skip_directive?`
+/// (config-disabled, `push`, `pop`, `next`).
+priv fn Pass.comment_directive(pass: Pass, from: rn.directives.comment_config.DirRef) -> Option<u64> {
+    let .Comment(i) = from else { return .None }
+    let directive = pass.file.directive(from)
+    if directive.push() || directive.pop() || directive.next() { .None } else { .Some(i) }
+}
+
+/// Whether the directive disables the cop only by its department.
+priv fn Pass.department_disabled(pass: Pass, cop: str, d: u64) -> bool {
+    let directive = pass.file.directive(.Comment(d))
+    directive.in_directive_department(pass.registry, cop) && !directive.overridden_by_department(pass.registry, cop)
+}
+
+// ---- offenses and corrections ----
+
+priv fn Pass.add_offenses(mut pass: Pass, redundant: [Redundant]) -> Result<(), str> {
+    for entry in redundant {
+        let directive = pass.file.directive(.Comment(entry.directive))
+        if directive.disabled_all() || directive.directive_count() == entry.cops.len() {
+            pass.add_offense_for_entire_comment(entry.directive, entry.cops)
+        } else {
+            pass.add_offense_for_some_cops(entry.directive, entry.cops)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn Pass.add_offense_for_entire_comment(mut pass: Pass, d: u64, unsorted: [str]) {
+    let directive = pass.file.directive(.Comment(d))
+    let .Some(range) = directive.range() else { return }
+    let cops = unsorted.to_vec()
+    cops.sort()
+    let names = [pass.describe(cop) for cop in cops]
+    // A `next` directive sharing its line with code.
+    let is_next = directive.disable_next() || directive.next() || directive.enable_next()
+    let misplaced = is_next && !pass.file.lines.comment_only_line(directive.line)
+    let edit: Option<rn.offense.Edit> = if misplaced || cops.any({ cop => pass.is_unknown(cop) }) { .None } else { pass.remove_entire_comment(directive) }
+    pass.add_offense(range, message(std.text.join(names, ", "), directive.enable_next()), edit)
+}
+
+priv fn Pass.add_offense_for_some_cops(mut pass: Pass, d: u64, cops: [str]) -> Result<(), str> {
+    let directive = pass.file.directive(.Comment(d))
+    let .Some(comment) = directive.comment else { return .Ok(()) }
+    // The range of each cop's name, and its index in `cops`.
+    let named: Vec<((u64, u64), u64)> = []
+    for i in 0..cops.len() { named.push((cop_range(comment, directive.text, cops[i])?, i)) }
+    named.sort_by({ a, b => a.0.0.cmp(b.0.0) })
+    let ranges = [it.0 for it in named]
+    for i in 0..named.len() {
+        let cop = cops[named[i].1].clone()
+        let edit: Option<rn.offense.Edit> = if pass.is_unknown(cop) { .None } else { .Some(removal(pass.range_in_list(i, ranges), "")) }
+        pass.add_offense(ranges[i], message(pass.describe(cop), false), edit)
+    }
+    .Ok(())
+}
+
+priv fn message(cops: str, enabling: bool) -> str { "Unnecessary ${if enabling { "enabling" } else { "disabling" }} of ${cops}." }
+
+priv fn removal(range: (u64, u64), replacement: str) -> rn.offense.Edit {
+    rn.offense.Edit { begin: range.0, end: range.1, replacement: std.bytes.of_str(replacement), replacement_json: .None }
+}
+
+priv fn Pass.add_offense(
+    mut pass: Pass,
+    range: (u64, u64),
+    move message: str,
+    move edit: Option<rn.offense.Edit>,
+) {
+    if !pass.locations.insert(range) { return }
+    let disabled = !pass.options.ignore_disable_comments && pass.file.offense_disabled(COP_NAME, range.0, range.1)
+    let offense = rn.offense.Offense.default()
+    offense.cop_name = COP_NAME.clone()
+    offense.severity = .Warning
+    offense.message = message
+    offense.begin = range.0
+    offense.end = range.1
+    offense.correctable = edit.is_some()
+    offense.disabled = disabled
+    if move edit is .Some(it) && !disabled { offense.edits.push(it) }
+    pass.found.push(DirectiveOffense { offense, disabled })
+}
+
+/// Whether the name is of no registered cop.
+priv fn Pass.is_unknown(pass: Pass, cop: str) -> bool {
+    cop != "all" && !cop.starts_with(DEPARTMENT_MARKER) && !pass.registry.cop_exists(cop)
+}
+
+priv fn Pass.describe(pass: Pass, cop: str) -> str {
+    if cop == "all" { return "all cops" }
+    if cop.starts_with(DEPARTMENT_MARKER) { return "`${cop.replace(DEPARTMENT_MARKER, "")}` department" }
+    if pass.registry.cop_exists(cop) { return "`${cop}`" }
+    match rn.directives.names.similar_cop_name(pass.registry, cop) {
+        .Some(similar) => "`${cop}` (did you mean `${similar}`?)"
+        .None => "`${cop}` (unknown cop)"
+    }
+}
+
+priv fn cop_range(comment: rn.directives.comments.Comment, text: [u8], name: str) -> Result<(u64, u64), str> {
+    let cop = name.replace(DEPARTMENT_MARKER, "")
+    if matching_range(comment, text, cop) is .Some(range) { return .Ok(range) }
+    if matching_range(comment, text, rn.config.registry.Badge.parse(cop).cop_name) is .Some(range) { return .Ok(range) }
+    .Err("Couldn't find ${cop} in comment: ${std.text.from_utf8_lossy(text)}")
+}
+
+/// `matching_range`: the first `name` in the comment not followed by a
+/// word character.
+priv fn matching_range(comment: rn.directives.comments.Comment, text: [u8], name: str) -> Option<(u64, u64)> {
+    if name.is_empty() { return .Some((comment.begin, comment.begin)) }
+    let at = std.bytes.find(text, 0, text.len(), name)
+    while at < text.len() {
+        let end = at + name.len()
+        if end == text.len() || !(std.text.is_ascii_alnum(text[end]) || text[end] == '_') { return .Some((comment.begin + at, comment.begin + end)) }
+        at = std.bytes.find(text, at + 1, text.len(), name)
+    }
+    .None
+}
+
+priv fn Pass.remove_entire_comment(pass: Pass, directive: rn.directives.directive.DirectiveComment) -> Option<rn.offense.Edit> {
+    let comment = directive.comment?
+    let range = pass.range_with_surrounding_space(directive.range_with_reason()?, comment)
+    let leaves_comment = leaves_free_comment(directive.text, rn.directives.directive.strip(pass.src[range.0..range.1]))
+    .Some(removal(range, if leaves_comment { " # " } else { "" }))
+}
+
+/// `comment_range_with_surrounding_space`
+priv fn Pass.range_with_surrounding_space(
+    pass: Pass,
+    range: (u64, u64),
+    comment: rn.directives.comments.Comment,
+) -> (u64, u64) {
+    let (begin, end) = range
+    let lines = pass.file.lines
+    let line = lines.line_of(begin)
+    // When the previous line is blank, it should be retained.
+    if lines.blank(line - 1) && lines.comment_only_line(line) && begin == comment.begin { return (begin, right_space(pass.src, end, true)) }
+    // Eat the entire comment, the preceding space, and the preceding
+    // newline if there is one.
+    (left_space(pass.src, begin, true), right_space(pass.src, end, begin == 0))
+}
+
+/// Whether the comment keeps free text, not starting a comment of its own,
+/// once every copy of the removed text is gone from its start.
+priv fn leaves_free_comment(text: [u8], removed: [u8]) -> bool {
+    let rest = text
+    while !removed.is_empty() && rest.starts_with(removed) { rest = rest[removed.len()..] }
+    !rest.is_empty() && rest[0] != '#'
+}
+
+/// `directive_range_in_list`: what to remove for the name at `ranges[i]`,
+/// commas included.
+priv fn Pass.range_in_list(pass: Pass, i: u64, ranges: [(u64, u64)]) -> (u64, u64) {
+    let src = pass.src
+    let begin = ranges[i].0
+    // Is there any cop between this one and the end of the line, which
+    // is NOT being removed?
+    if pass.ends_its_line(ranges[ranges.len() - 1].1) && is_trailing(src, ranges[i..]) {
+        // Eat the comma on the left.
+        begin = left_comma(src, left_space(src, begin, true))
+    }
+    // Eat following spaces up to EOL, but not the newline itself.
+    (begin, right_space(src, right_comma(src, ranges[i].1), false))
+}
+
+/// `ends_its_line?` for a range that ends at `end`.
+priv fn Pass.ends_its_line(pass: Pass, end: u64) -> bool {
+    let .Some((_, line_end)) = pass.file.lines.source_line(pass.file.lines.line_of(end)) else { return false }
+    for at in end..line_end {
+        if !rn.directives.directive.is_space(pass.src[at]) { return false }
+    }
+    true
+}
+
+/// `trailing_range?`: only one comma and space between each two ranges
+/// (which overlap when one name is part of another).
+priv fn is_trailing(src: [u8], ranges: [(u64, u64)]) -> bool {
+    for i in 1..ranges.len() {
+        let (from, to) = (ranges[i - 1].1, ranges[i].0)
+        if from > to || rn.directives.directive.strip(src[from..to]) != b"," { return false }
+    }
+    true
+}
+
+// ---- RangeHelp on the raw bytes ----
+
+priv fn left_comma(src: [u8], from: u64) -> u64 {
+    let at = from
+    while at > 0 && src[at - 1] == ',' { at -= 1 }
+    at
+}
+
+priv fn right_comma(src: [u8], from: u64) -> u64 {
+    let at = from
+    while at < src.len() && src[at] == ',' { at += 1 }
+    at
+}
+
+/// `range_with_surrounding_space(side: :left)` for a begin position.
+priv fn left_space(src: [u8], from: u64, newlines: bool) -> u64 {
+    let at = from
+    while at > 0 && src[at - 1] is ' ' | '\t' { at -= 1 }
+    while newlines && at > 0 && src[at - 1] == '\n' { at -= if at > 1 && src[at - 2] == '\r' { 2 } else { 1 } }
+    at
+}
+
+/// `range_with_surrounding_space(side: :right)` for an end position.
+priv fn right_space(src: [u8], from: u64, newlines: bool) -> u64 {
+    let at = from
+    while at < src.len() && src[at] is ' ' | '\t' { at += 1 }
+    while newlines {
+        if src[at..].starts_with("\n") { at += 1 } else if src[at..].starts_with("\r\n") { at += 2 } else { break }
+    }
+    at
+}

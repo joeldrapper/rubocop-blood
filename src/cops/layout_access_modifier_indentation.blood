@@ -1,0 +1,90 @@
+namespace rn.cops.layout_access_modifier_indentation
+
+pub const COP_NAME: str = "Layout/AccessModifierIndentation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutAccessModifierIndentation), status: rn.cops.Status.Verified, notes: "Verified 0 diffs: spec corpus (20), src+default own config (123), stress configs outdent / IndentationWidth 4 / outdent+3 / IndentationWidth.Width 4 / tabs+width 1 (5352-5413 each), Prism 3.4 (62), adversarial (CRLF, BOM, multibyte, binary, tabs, heredocs, directives, numblock/itblock at Ruby 2.6-3.4); -a/-A identical. Bridge: unknown EnforcedStyle, non-integer width." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = options.str("EnforcedStyle") ?? ""
+    if style != "indent" && style != "outdent" { return .Err("unsupported EnforcedStyle $style") }
+    let ruby = config.target_ruby_version()
+    .Ok(.LayoutAccessModifierIndentation(Box.new(Configured {
+        style: if style == "indent" { "Indent" } else { "Outdent" },
+        width: if style == "indent" { rn.cops.mixins.alignment.configured_indentation_width(options, config)? } else { 0 },
+        blanks: rn.cops.mixins.alignment.blanks(config),
+        has_numblock: ruby >= 2.7,
+        has_itblock: config.it_block(),
+    })))
+}
+
+pub struct Configured {
+    /// `style.capitalize`.
+    priv style: str
+    /// `expected_indent_offset`.
+    priv width: i64
+    priv blanks: rn.cops.util.alignment_corrector.Blanks
+    /// Whether blocks with `_1` and with `it` are nodes of their own, which
+    /// this cop does not look at.
+    priv has_numblock: bool
+    priv has_itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let source = file.source
+    let nodes = file.nodes()
+    let shifter = rn.cops.util.alignment_corrector.Shifter.new(file, cop.blanks)
+    for (id, node) in nodes.of(.CallNode) {
+        let .Some(call) = node.as_call_node() else { continue }
+        if call.block().is_some() || !rn.shapes.is_bare_access_modifier_declaration(call) { continue }
+        let .Some(owner) = body_owner(nodes, id) else { continue }
+        let .Some((start, base)) = cop.base(nodes, owner) else { continue }
+        let begin = node.location().start()
+        if rn.cops.util.line0(source, begin) == rn.cops.util.line0(source, start) { continue }
+        let delta = cop.width - (rn.cops.mixins.alignment.effective_column(source, begin) - rn.cops.mixins.alignment.effective_column(source, base))
+        if delta == 0 || !rn.cops.util.macro_scope.in_macro_scope(file, id) { continue }
+        let end = node.location().end()
+        let offense = rn.offense.Offense.new(COP_NAME, "${cop.style} access modifiers like `${source.text(begin, end)}`.", begin, end)
+        offenses.push(rn.cops.util.alignment_corrector.corrected(move offense, source.raw, shifter.shift_node(begin, end, delta)))
+    }
+    move offenses
+}
+
+/// The node with a `begin` for a body that has the modifier as a child: one of
+/// two statements or more, or of one in parentheses.
+priv fn body_owner(nodes: rn.cops.nodes.NodeIndex, modifier: u32) -> Option<u32> {
+    let body = nodes.parent(modifier)?
+    let owner = nodes.parent(body)?
+    if nodes.kind(owner) == .ParenthesesNode {
+        body = nodes.parent(owner)?
+        if nodes.node(body).as_statements_node()?.body().len() != 1 { return .None }
+        return nodes.parent(body)
+    }
+    if nodes.node(body).as_statements_node()?.body().len() < 2 { .None } else { .Some(owner) }
+}
+
+/// Where a class, module or block starts, and what its modifiers are indented
+/// from: `indentation_base_range`.
+priv fn Configured.base(cop: Configured, nodes: rn.cops.nodes.NodeIndex, owner: u32) -> Option<(u64, u64)> {
+    let node = nodes.node(owner)
+    let start = node.location().start()
+    match node.kind() {
+        .ClassNode | .ModuleNode | .SingletonClassNode => .Some((start, start))
+        .BlockNode => {
+            let block = node.as_block_node()?
+            if !cop.is_plain(block.parameters()) { return .None }
+            .Some((nodes.parent_node(owner)?.location().start(), block.closing_loc().start()))
+        }
+        .LambdaNode => {
+            let lambda = node.as_lambda_node()?
+            if cop.is_plain(lambda.parameters()) { .Some((start, lambda.closing_loc().start())) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn Configured.is_plain(cop: Configured, move parameters: Option<prism.Node>) -> bool {
+    rn.cops.util.blocks.has_plain_parameters(parameters, cop.has_numblock, cop.has_itblock)
+}

@@ -1,0 +1,63 @@
+/// The result cache's directory. rubocop-native keeps no cache, but says what
+/// upstream says when it cannot make one.
+namespace rn.runner.cache
+
+/// Whether the environment or `--cache-root` names the root, so that finding
+/// it reads no configuration.
+pub fn is_placed(options: rn.cli.options.Options) -> bool needs { std.sys.Env } { std.sys.Env.var_bytes("RUBOCOP_CACHE_ROOT").is_some() || options.cache_root.is_some() }
+
+/// `CacheConfig.root_dir`, for the working directory's configuration. `None`
+/// without a home directory.
+pub fn root_dir(options: rn.cli.options.Options, config: rn.config.config.Config) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { rn.rstring.RubyError } {
+    if variable("RUBOCOP_CACHE_ROOT") is .Some(root) { return .Some(below(root)) }
+    if options.cache_root is .Some(root) { return .Some(below(root)) }
+    if config.all_cops("CacheRootDirectory") is .Some(root) && root.truthy() { return .Some(below(root.to_s())) }
+    if variable("XDG_CACHE_HOME") is .Some(root) { return .Some(below("${root}/${std.os.current_euid() ?? 0}")) }
+    let .Some(home) = variable("HOME") else { return .None }
+    // `resolve` takes a path that leads nowhere.
+    if (try std.sys.Fs.stat_follow_os(rn.rstring.fs_path(home))) is .Err(error) { fail rn.errno.raised(error.kind, "rb_check_realpath_internal", home) }
+    .Some(below("${std.sys.Fs.resolve(home) ?? home}/.cache"))
+}
+
+/// `File.join(root, 'rubocop_cache')`.
+priv fn below(root: str) -> str { if root.is_empty() { "/rubocop_cache" } else { rn.config.pathutil.join(root, "rubocop_cache") } }
+
+priv fn variable(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var_bytes(name).map({ move bytes => rn.rstring.os_text(bytes.view_of()) }) }
+
+/// What `ResultCache#save` meets.
+pub enum Trouble {
+    /// The run goes on; this is printed for every file.
+    Warning(str)
+    /// The run ends.
+    Raised(rn.rstring.RubyError)
+}
+
+/// The trouble with saving results below `root`, if any.
+///
+/// Upstream makes a directory in `root` named after a checksum of every file
+/// its Ruby has loaded, down to those of RubyGems. That name is not known
+/// here, so the message about a `root` that takes no directories names `root`.
+/// One that already has such directories may hold the results, and upstream
+/// then writes nothing: that is no trouble.
+pub fn trouble(root: str) -> Option<Trouble> needs { std.sys.Fs } {
+    let error = rn.fileutils.mkdir_p_error("${root}/rubocop-native")?
+    if error.message.ends_with("/rubocop-native") {
+        if has_results(root) { return .None }
+        error.message = error.message[..error.message.len() - "/rubocop-native".len()].clone()
+    }
+    match error.class {
+        "Errno::EACCES" | "Errno::EPERM" | "Errno::EROFS" => .Some(.Warning("Couldn't create cache directory. Continuing without cache.\n  ${error.message}\n"))
+        _ => .Some(.Raised(error))
+    }
+}
+
+/// Whether `root` has a directory named after a checksum.
+priv fn has_results(root: str) -> bool needs { std.sys.Fs } {
+    let .Some(listing) = rn.rstring.list_dir(rn.rstring.fs_bytes(root)) else { return false }
+    listing.entries.any({ entry => entry.name.len() == 40 })
+}
+
+/// `Runner#cached_run?`.
+pub fn is_used(options: rn.cli.options.Options, config: rn.config.config.Config) -> bool {
+    options.stdin.is_none() && (options.cache ?? config.is_on_for_all_cops("UseCache"))
+}

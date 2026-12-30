@@ -2,7 +2,7 @@
 
 # Generates tests/fixtures/corrector/cases.json: random corrections run
 # through upstream's Corrector (Parser's TreeRewriter with RuboCop's policy),
-# for src/corrector.rs's differential unit test.
+# for the differential unit test in src/corrector_tests.blood.
 #
 #   ruby ruby/gen_corrector_cases.rb > tests/fixtures/corrector/cases.json
 #

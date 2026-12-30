@@ -1,0 +1,114 @@
+namespace rn.cops.style_empty_method
+
+pub const COP_NAME: str = "Style/EmptyMethod"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEmptyMethod), notes: "0 diffs: spec corpus; 5 repos own + default config; variants EnforcedStyle expanded, SingleLineMethods AllowIfMethodIsEmpty false (enabled/disabled), LineLength Max 40 / disabled; parser + Prism (3.4) edge fixtures incl. LineLength boundary; ISO-8859-1, Shift_JIS, binary (LF/CRLF) -A byte-identical; difftest -a/-A repos and -A specs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let is_compact = match options.str("EnforcedStyle") {
+        .Some("compact") => true
+        .Some("expanded") => false
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    .Ok(.StyleEmptyMethod(Box.new(Configured {
+        is_compact,
+        is_disabled: is_compact && forbids_single_line(config),
+        max_line_length: rn.cops.util.options.max_line_length(config)?,
+    })))
+}
+
+/// Whether `Style/SingleLineMethods` would undo what the compact style asks for.
+priv fn forbids_single_line(config: rn.config.config.Config) -> bool {
+    config.for_cop("Style/SingleLineMethods") is .Some(shared) && shared.enabled().truthy() && shared.bool("AllowIfMethodIsEmpty") == .Some(false)
+}
+
+@derive(Copy)
+pub struct Configured {
+    is_compact: bool
+    is_disabled: bool
+    max_line_length: Option<i64>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if cop.is_disabled { return [] }
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        if def.body().is_some() || cop.is_correct_style(def, file.source) { continue }
+        let (begin, end) = (def.location().start(), def.location().end())
+        if rn.cops.mixins.comments_help.contains_comment(file.parse, begin, end) { continue }
+        let message = if cop.is_compact { "Put empty method definitions on a single line." } else { "Put the `end` of empty method definitions on the next line." }
+        let offense = rn.offense.Offense.new(COP_NAME, message, begin, end)
+        let text = cop.corrected(def, file.source)
+        if !(cop.is_compact && cop.is_too_long(text, file.source)) { offense = offense.corrected_by([rn.offense.Edit.replace(begin, end, move text)]) }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// `correct_style?`. A signature over several lines is no candidate for the
+/// compact style.
+priv fn Configured.is_correct_style(cop: Configured, def: prism.DefNode, source: rn.source.SourceFile) -> bool {
+    let is_single_line = !is_multiline(source, def.location())
+    if !cop.is_compact { return !is_single_line }
+    if is_single_line { return true }
+    if receiver_range(def) is .Some(receiver) && is_multiline(source, receiver) { return true }
+    parameters(def).any({ parameter => is_multiline(source, parameter.location()) })
+}
+
+priv fn is_multiline(source: rn.source.SourceFile, range: prism.Location) -> bool {
+    rn.cops.util.line0(source, range.start()) != rn.cops.util.line0(source, range.end())
+}
+
+/// Parser's receiver: the expression inside `def (expression).name`.
+priv fn receiver_range(def: prism.DefNode) -> Option<prism.Location> {
+    let receiver = def.receiver()?
+    if receiver.as_parentheses_node() is .Some(parens) && parens.body() is .Some(inner) { return .Some(inner.location()) }
+    .Some(receiver.location())
+}
+
+/// The parameters, in source order.
+priv fn parameters(def: prism.DefNode) -> Vec<prism.Node> {
+    if def.parameters() is .Some(params) { rn.cops.util.children(params.as_node()) } else { [] }
+}
+
+/// `corrected`.
+priv fn Configured.corrected(cop: Configured, def: prism.DefNode, source: rn.source.SourceFile) -> Vec<u8> {
+    let text = b"def ".to_vec()
+    if receiver_range(def) is .Some(receiver) {
+        let has_parens = std.bytes.find_byte_opt(source.raw[def.def_keyword_loc().end()..receiver.start()], '(').is_some()
+        if has_parens { text.push('(') }
+        source.buffer_bytes(receiver.start(), receiver.end(), mut text)
+        text.push_str(if has_parens { ")." } else { "." })
+    }
+    source.buffer_bytes(def.name_loc().start(), def.name_loc().end(), mut text)
+
+    let params = parameters(def)
+    if !params.is_empty() {
+        let has_parens = def.lparen_loc().is_some()
+        text.push(if has_parens { '(' } else { ' ' })
+        for i in 0..params.len() {
+            if i > 0 { text.push_bytes(b", ") }
+            source.buffer_bytes(params[i].location().start(), params[i].location().end(), mut text)
+        }
+        if has_parens { text.push(')') }
+    }
+
+    if cop.is_compact {
+        text.push_bytes(b"; ")
+    } else {
+        text.push('\n')
+        for _ in 0..rn.cops.util.column(source, def.location().start()) { text.push(' ') }
+    }
+    text.push_bytes(b"end")
+    move text
+}
+
+priv fn Configured.is_too_long(cop: Configured, text: [u8], source: rn.source.SourceFile) -> bool {
+    let .Some(max) = cop.max_line_length else { return false }
+    let length = if source.encoding().is_binary() { text.len() } else { std.text.from_utf8_lossy(text).char_count() }
+    length.to_i64() > max
+}

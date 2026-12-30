@@ -1,0 +1,82 @@
+namespace rn.cops.lint_useless_method_definition
+
+pub const COP_NAME: str = "Lint/UselessMethodDefinition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessMethodDefinition), notes: "0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect on rails/mastodon/discourse and the spec corpus; no cop options." }
+
+pub const AUTOCORRECTS: bool = true
+
+const ACCESS_MODIFIERS: [[u8]; 4] = [b"public", b"protected", b"private", b"module_function"]
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUselessMethodDefinition(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        if !delegates(def) { continue }
+        let .Some((begin, end)) = removable_range(file, id) else { continue }
+        let range = def.location()
+        let offense = rn.offense.Offense.warning(COP_NAME, "Useless method definition detected.", range.start(), range.end())
+        offenses.push(offense.corrected_by([rn.offense.Edit.remove(begin, end)]))
+    }
+    move offenses
+}
+
+/// `delegating?`, and no `use_rest_or_optional_args?`: whether all the method
+/// does is call `super` with its own parameters.
+priv fn delegates(def: prism.DefNode) -> bool {
+    let .Some(body) = def.body() else { return false }
+    let .Some(statements) = body.as_statements_node() else { return false }
+    if statements.body().len() != 1 { return false }
+    let statement = statements.body().at(0)
+    if statement.as_forwarding_super_node() is .Some(call) { return call.block().is_none() && required_parameters(def).is_some() }
+
+    let .Some(call) = statement.as_super_node() else { return false }
+    if call.block() is .Some(block) && block.kind() == .BlockNode { return false }
+    let .Some(parameters) = required_parameters(def) else { return false }
+    let arguments = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    if arguments.len() != parameters.len() { return false }
+    for i in 0..arguments.len() {
+        if arguments[i].location().as_slice() != parameters[i].location().as_slice() { return false }
+    }
+    true
+}
+
+/// The parameters, unless one is optional, `*rest` or `**options`.
+priv fn required_parameters(def: prism.DefNode) -> Option<Vec<prism.Node>> {
+    let out: Vec<prism.Node> = []
+    let .Some(parameters) = def.parameters() else { return .Some(move out) }
+    if !parameters.optionals().is_empty() || parameters.rest().is_some() { return .None }
+    if parameters.keyword_rest() is .Some(rest) && rest.kind() == .KeywordRestParameterNode { return .None }
+    for list in [parameters.requireds(), parameters.posts(), parameters.keywords()] {
+        for i in 0..list.len() {
+            if list.at(i).kind() == .OptionalKeywordParameterNode { return .None }
+            out.push(list.at(i))
+        }
+    }
+    // `...` or `**nil`.
+    if parameters.keyword_rest() is .Some(rest) { out.push(rest) }
+    if parameters.block() is .Some(block) { out.push(block) }
+    .Some(move out)
+}
+
+/// What the correction removes: the definition, with an access modifier it is
+/// an argument of. `None` for a definition that another `send` uses.
+priv fn removable_range(file: rn.cops.FileContext, id: u32) -> Option<(u64, u64)> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let range = nodes.node(id).location()
+    let itself = (range.start(), range.end())
+    let .Some(parent) = rn.cops.util.send_parent.of(nodes, id) else { return .Some(itself) }
+    let call = parent.as_call_node()?
+    // `non_bare_access_modifier?`.
+    if call.receiver().is_some() || !std.slice.any(ACCESS_MODIFIERS, { modifier => modifier == call.name().as_slice() }) { return .None }
+    if !rn.cops.util.macro_scope.in_macro_scope(file, parent.index()) { return .None }
+    .Some(rn.shapes.send_range(call))
+}

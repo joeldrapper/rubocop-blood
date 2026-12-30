@@ -1,0 +1,129 @@
+namespace rn.cops.style_yoda_expression
+
+pub const COP_NAME: str = "Style/YodaExpression"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleYodaExpression), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 5 repos (src + default), SupportedOperators variants (['+'], ['*','&','|'], [], '^', nil, ['-','/','+',':*']), Enabled: true at Ruby 2.7 and 3.4, edge files (parser_whitequark `- 1`/`+ 1`/rationals/imaginaries vs Prism, forwarded args, blocks, nested offenses, __ENCODING__/__LINE__) at Ruby 2.7/3.2/3.3/3.4, ISO-8859-1/Shift_JIS LF/CRLF; autocorrect -a/-A on rails/mastodon/discourse, specs -A" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `Array(cop_config['SupportedOperators'])`: only strings can equal
+    // `method_name.to_s`; anything else matches nothing.
+    let operators: Vec<Vec<u8>> = []
+    match options.get("SupportedOperators") {
+        .Some(.Array(entries)) => {
+            for entry in entries {
+                if entry is .Str(operator) && is_restricted(operator) { operators.push(std.bytes.of_str(operator)) }
+            }
+        }
+        .Some(.Str(operator)) => {
+            if is_restricted(operator) { operators.push(std.bytes.of_str(operator)) }
+        }
+        _ => {}
+    }
+    let safe = options.corrects_safely()
+    .Ok(.StyleYodaExpression(Box.new(Configured { operators, safe })))
+}
+
+/// `RESTRICT_ON_SEND`.
+priv fn is_restricted(name: str) -> bool {
+    name == "*" || name == "+" || name == "&" || name == "|" || name == "^"
+}
+
+pub struct Configured {
+    operators: Vec<Vec<u8>>
+    safe: bool
+}
+
+/// An offended send, and the nodes of its literal block: in Parser the block
+/// wraps the send, so what is in it is not inside the send.
+@derive(Copy)
+struct Offended {
+    end: u32
+    block_begin: u32
+    block_end: u32
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if cop.operators.is_empty() { return [] }
+    // Under parser_whitequark, `- 1` is `(int -1)`.
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let offenses: Vec<rn.offense.Offense> = []
+    // The offended sends around the current node, outermost first.
+    let around: Vec<Offended> = []
+    let nodes = file.nodes()
+    for (id, call) in nodes.calls() {
+        while !around.is_empty() && around[around.len() - 1].end <= id { let _ = around.try_pop() }
+        if !around.is_empty() {
+            let inner = around[around.len() - 1]
+            if id < inner.block_begin || id >= inner.block_end { continue }
+        }
+        let .Some(offense) = cop.check(call, file.source, whitequark) else { continue }
+        offenses.push(move offense)
+        let offended = Offended { end: nodes.end(id), block_begin: 0, block_end: 0 }
+        if rn.shapes.literal_block(call) is .Some(block) {
+            let node = block.as_node()
+            offended.block_begin = node.index()
+            offended.block_end = node.end()
+        }
+        around.push(offended)
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, source: rn.source.SourceFile, whitequark: bool) -> Option<rn.offense.Offense> {
+    let name = call.name().as_slice()
+    if !std.slice.any(cop.operators, { operator => operator == name }) || call.is_safe_navigation() { return .None }
+    let rhs = rn.cops.util.arguments.first(call)?
+    let lhs = call.receiver()?
+    if !constant_portion(lhs, whitequark) || constant_portion(rhs, whitequark) || !is_operand(rhs) { return .None }
+
+    let (left, right) = (lhs.location(), rhs.location())
+    let left_text = buffer_bytes(source, left)
+    let right_text = buffer_bytes(source, right)
+    let message = "Non-literal operand (`${std.text.from_utf8_lossy(right_text)}`) should be first."
+    let (begin, end) = rn.shapes.send_range(call)
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+    offense.correction_safe = cop.safe
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    if swap(mut corrector, (left.start(), left.end()), left_text, (right.start(), right.end()), right_text) {
+        let edits: Vec<rn.offense.Edit> = []
+        for (from, to, replacement) in corrector.as_replacements() {
+            edits.push(rn.offense.Edit.replace(from, to, replacement.clone()))
+        }
+        offense.edits = move edits
+        return .Some(offense.corrected_with(move corrector))
+    }
+    .Some(move offense)
+}
+
+/// `Corrector#swap(lhs, rhs)`; whether it could.
+priv fn swap(mut corrector: rn.corrector.Corrector, left: (u64, u64), left_text: [u8], right: (u64, u64), right_text: [u8]) -> bool {
+    if left.1 == right.0 {
+        return corrector.insert_before(left.0, left.1, right_text).is_ok() && corrector.remove(right.0, right.1).is_ok()
+    }
+    if right.1 == left.0 {
+        return corrector.insert_before(right.0, right.1, left_text).is_ok() && corrector.remove(left.0, left.1).is_ok()
+    }
+    corrector.replace(left.0, left.1, right_text).is_ok() && corrector.replace(right.0, right.1, left_text).is_ok()
+}
+
+priv fn buffer_bytes(source: rn.source.SourceFile, location: prism.Location) -> Vec<u8> {
+    let out: Vec<u8> = []
+    source.buffer_bytes(location.start(), location.end(), mut out)
+    out
+}
+
+/// `node.type?(:numeric, :const)`. Under parser_whitequark, a sign, whitespace
+/// and an unsigned numeric literal (`- 1`, Prism's `-@` call) is one numeric
+/// literal.
+priv fn constant_portion(node: prism.Node, whitequark: bool) -> bool {
+    if whitequark && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return true }
+    node.kind() is .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceLineNode | .ConstantReadNode | .ConstantPathNode | .SourceEncodingNode
+}
+
+/// `operand?`: not a brace-less hash, nor a splat, block pass or forwarded
+/// argument.
+priv fn is_operand(node: prism.Node) -> bool {
+    !(node.kind() is .KeywordHashNode | .SplatNode | .BlockArgumentNode | .ForwardingArgumentsNode)
+}

@@ -1,0 +1,73 @@
+namespace rn.cops.util.parser_literal
+
+test "lines split" {
+    assert splits_lines(b"a\nb", true)
+    assert !splits_lines(b"a\n", true)
+    assert !splits_lines(b"a\\\nb", true)
+    assert !splits_lines(b"a\\\r\nb", true)
+    assert splits_lines(b"a\\\nb", false)
+    assert splits_lines(b"a\\\\\nb", true)
+}
+
+priv fn is_one_part(tree: prism.Tree) -> Option<bool> { .Some(is_str(tree.node().as_program_node()?.statements().body().at(0).as_string_node()?)) }
+
+test "strings that Parser has as one part" {
+    provide { prism.C } {
+        for (source, expected) in [("'a'", true), ("?a", true), ("'a\nb'", false), ("%()", false), ("''", true), ("<<A\na\\\n\nA\n", true), ("<<A\nA\n", false)] {
+            let tree = prism.parse_latest(source)
+            assert is_one_part(tree) == .Some(expected)
+        }
+    }
+}
+
+test "symbols" {
+    provide { prism.C } {
+        for (source, expected) in [(":a", true), (":'a'", true), (":\"a\"", true), ("%s(a)", true), (":\"\"", false), ("%s()", false), (":'a\nb'", false), ("'a'", false), (":\"#{a}\"", false)] {
+            let tree = prism.parse_latest(source)
+            assert tree.node().as_program_node() is .Some(program) && is_sym(program.statements().body().at(0)) == expected
+        }
+    }
+}
+
+/// `:""` is a `dsym` and `%()` a `dstr`, to which node patterns of `sym` and
+/// `str` do not apply. In each source `LITERAL` stands for the literal: first an
+/// ordinary one, then the others.
+test "cops tell empty literals from plain ones" {
+    let symbols: [(str, str, u64, u64)] = [
+        ("Lint/DuplicateMethods", "class A\n  def a; end\n  alias_method :a, LITERAL\nend\n", 1, 0),
+        ("Lint/LambdaWithoutLiteralBlock", "lambda(&LITERAL)\n", 0, 1),
+        ("Lint/OutOfRangeRegexpRef", "/(a)/ =~ b\nc[LITERAL]\nputs $$2\n", 1, 0),
+        ("Lint/RescueType", "begin\nrescue LITERAL\nend\n", 1, 0),
+        ("Lint/UselessTimes", "1.times(&LITERAL)\n", 1, 0),
+        ("Naming/MemoizedInstanceVariableName", "def self.a(b)\n  b.define_method(LITERAL) do\n    @x ||= 1\n  end\nend\n", 1, 1),
+        ("Style/AccessModifierDeclarations", "class A\n  def b; end\n  private LITERAL\nend\n", 0, 1),
+        ("Style/Alias", "alias_method :a, LITERAL\n", 1, 0),
+        ("Style/HashEachMethods", "a.keys.each(&LITERAL)\n", 1, 0),
+        ("Style/HashExcept", "{a: 1}.reject { |k, v| k == LITERAL }\n", 1, 0),
+        ("Style/MapToHash", "a.map(&LITERAL).to_h\n", 1, 0),
+        ("Style/MapToSet", "a.map(&LITERAL).to_set\n", 1, 0),
+    ]
+    let strings: [(str, str, u64, u64)] = [
+        ("Lint/DuplicateMethods", "class A\n  def_delegator LITERAL, 'b'\n  def b; end\nend\n", 1, 0),
+        ("Lint/FormatParameterMismatch", "format(LITERAL, 1)\n", 1, 0),
+        ("Lint/UnescapedBracketInRegexp", "Regexp.new('a]b', LITERAL)\n", 1, 0),
+        ("Naming/MethodName", "attr_reader LITERAL\n", 1, 0),
+        ("Style/RedundantFetchBlock", "# frozen_string_literal: true\na.fetch(:b) { LITERAL }\n", 1, 0),
+        ("Style/StringConcatenation", "a + LITERAL\n", 1, 0),
+    ]
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        for (cop, source, plain, empty) in symbols {
+            expect_offenses(cop, source, ":b", plain)
+            for literal in [":\"\"", "%s()", ":'a\nb'"] { expect_offenses(cop, source, literal, empty) }
+        }
+        for (cop, source, plain, empty) in strings {
+            expect_offenses(cop, source, "'Aa'", plain)
+            for literal in ["%()", "%q()"] { expect_offenses(cop, source, literal, empty) }
+        }
+    }
+}
+
+priv fn expect_offenses(cop: str, source: str, literal: str, count: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads, std.test.Asserts } {
+    let found = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n${cop}:\n  Enabled: true\n", cop, std.bytes.of_str(std.text.replace(source, "LITERAL", literal))).offenses.len()
+    std.test.assert_msg(found == count, "${cop} with ${literal}: ${found} offenses, wanted ${count}")
+}

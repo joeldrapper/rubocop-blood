@@ -1,0 +1,138 @@
+// The `GemspecHelp` mixin of `Gemspec/AttributeAssignment`.
+namespace rn.cops.gemspec_attribute_assignment.gemspec_help
+
+const NEW: Options = Options { numbered_parameters: true, it_parameter: true, spaced_signed_numbers: false }
+const OLD: Options = Options { numbered_parameters: false, it_parameter: false, spaced_signed_numbers: true }
+
+priv fn block_vars(source: str) -> Vec<str> needs { prism.C } {
+    let vars: Vec<str> = []
+    let tree = prism.parse_latest(source)
+    assert tree.errors().is_empty()
+    for (_, call) in rn.cops.nodes.NodeIndex.build(tree.node()).calls() {
+        if gem_specification_call(call) is .Some(specification) { vars.push(std.text.from_utf8_lossy(specification.block_var).clone()) }
+    }
+    move vars
+}
+
+priv fn sends(source: str, options: Options) -> Vec<(str, prism.Kind, str)> needs { prism.C } {
+    let tree = prism.parse_latest(source)
+    assert tree.errors().is_empty()
+    let nodes = rn.cops.nodes.NodeIndex.build(tree.node())
+    let help = GemspecHelp.new(nodes, options)
+    [(std.text.from_utf8_lossy(send.name).clone(), nodes.kind(send.id), source[send.begin..send.end].clone()) for send in help.assignment_method_declarations()]
+}
+
+priv fn indexed(source: str, options: Options) -> Vec<(str, str)> needs { prism.C } {
+    let tree = prism.parse_latest(source)
+    assert tree.errors().is_empty()
+    let help = GemspecHelp.new(rn.cops.nodes.NodeIndex.build(tree.node()), options)
+    [(std.text.from_utf8_lossy(assignment.attribute).clone(), source[assignment.begin..assignment.end].clone()) for assignment in help.indexed_assignment_method_declarations()]
+}
+
+test "gem specification shapes" {
+    provide { prism.C } {
+        assert block_vars("Gem::Specification.new do |spec| end") == ["spec"]
+        assert block_vars("::Gem::Specification.new { |s| }") == ["s"]
+        assert block_vars("Gem::Specification.new() { |s,| }") == ["s"]
+        let others: [str; 17] = [
+            "Gem::Specification.new { |a, b| }",
+            "Gem::Specification.new { |a = 1| }",
+            "Gem::Specification.new { |*a| }",
+            "Gem::Specification.new { |a; b| }",
+            "Gem::Specification.new { |(a)| }",
+            "Gem::Specification.new { |a, &b| }",
+            "Gem::Specification.new { |a, k:| }",
+            "Gem::Specification.new { || }",
+            "Gem::Specification.new { }",
+            "Gem::Specification.new { _1 }",
+            "Gem::Specification.new { it }",
+            "Gem::Specification.new('x') { |s| }",
+            "Gem::Specification&.new { |s| }",
+            "Specification.new { |s| }",
+            "X::Gem::Specification.new { |s| }",
+            "Gem::Specification.build { |s| }",
+            "Gem::Specification.new(&b)",
+        ]
+        for source in others { assert block_vars(source).is_empty() }
+        // The outer block comes first.
+        assert block_vars("Gem::Specification.new do |a|\n  Gem::Specification.new { |b| }\nend\nGem::Specification.new { |c| }") == ["a", "b", "c"]
+    }
+}
+
+test "first block variable only" {
+    provide { prism.C } {
+        let blocks = "Gem::Specification.new { |a| }\nGem::Specification.new { |b| b.name = 1; a.name = 2 }\n"
+        assert sends("a = b = 1\n${blocks}", NEW) == [("name=", .CallNode, "a.name = 2")]
+        // Outside any block, and with no gemspec block nothing matches.
+        assert sends("spec = 1; spec.x = 1", NEW).is_empty()
+        assert sends("spec = 1; spec.x = 1\nGem::Specification.new { |spec| }", NEW).len() == 1
+    }
+}
+
+test "receivers" {
+    provide { prism.C } {
+        assert sends("x { _1.a = 1 }", NEW).len() == 1
+        assert sends("x { _1.a = 1 }", OLD).is_empty()
+        assert sends("x { it.a = 1 }", NEW).len() == 1
+        assert sends("x { it.a = 1 }", OLD).is_empty()
+        // A real local named `it` is always an `lvar`.
+        assert sends("it = 1; it.a = 1", OLD).len() == 1
+        // Method calls and `&.` are not matches.
+        assert sends("Gem::Specification.new { |s| }; s.a = 1", NEW).is_empty()
+        assert sends("Gem::Specification.new { |s| s&.a = 1 }", NEW).is_empty()
+    }
+}
+
+test "send shapes" {
+    provide { prism.C } {
+        let source = "Gem::Specification.new do |s|\n  s.a, s[0], s.m['k'] = 1\n  s.b ||= 1\n  s[1] += 2\n  s.c\n  s[2] = 3\nend"
+        assert sends(source, NEW) == [
+            ("a=", .CallTargetNode, "s.a"),
+            ("[]=", .IndexTargetNode, "s[0]"),
+            ("m", .CallNode, "s.m"),
+            ("b", .CallOrWriteNode, "s.b"),
+            ("[]", .IndexOperatorWriteNode, "s[1]"),
+            ("c", .CallNode, "s.c"),
+            ("[]=", .CallNode, "s[2] = 3"),
+        ]
+    }
+}
+
+test "indexed assignments" {
+    provide { prism.C } {
+        let source = "Gem::Specification.new do |s|\n  s.metadata['k'] = 'v'\n  s.authors[0] = <<~A\n    x\n  A\n  s.m.[]=(:k, 1)\n  s.r[1..2] = 3\n  s.f[__FILE__] = 4\nend"
+        let found = indexed(source, NEW)
+        assert [attribute.clone() for (attribute, _) in found] == ["metadata", "authors", "m", "r", "f"]
+        // A heredoc value ends at its opener.
+        assert found[1].1 == "s.authors[0] = <<~A"
+        let others: [str; 14] = [
+            "s.m[k] = 1",
+            "s.m[K] = 1",
+            "s.m[(1)] = 1",
+            "s.m[- 1] = 1",
+            "s.m[__ENCODING__] = 1",
+            "s.m['a', 'b'] = 1",
+            "s.m&.[]=('a', 1)",
+            "s&.m['a'] = 1",
+            "s.m(1)['a'] = 1",
+            "s.m { }['a'] = 1",
+            "s.m['a'] ||= 1",
+            "s.m['a'], x = 1",
+            "s['a'] = 1",
+            "s.m.n['a'] = 1",
+        ]
+        for body in others { assert indexed("Gem::Specification.new { |s| ${body} }", NEW).is_empty() }
+        assert indexed("x { _1.m['a'] = 1 }", NEW).len() == 1
+        assert indexed("x { it.m['a'] = 1 }", OLD).is_empty()
+        let signed = "Gem::Specification.new { |s| s.m[- 1] = 1; s.m[+\n1.5r] = 1; s.m[- -1] = 1; s.m[1.-@] = 1 }"
+        assert indexed(signed, OLD).len() == 2
+        assert indexed(signed, NEW).is_empty()
+    }
+}
+
+test "predicates" {
+    let yes: [[u8]; 2] = [b"a=", b"[]="]
+    for name in yes { assert rn.cops.util.assignment.is_setter(name) }
+    let no: [[u8]; 7] = [b"==", b"===", b"!=", b"<=", b">=", b"a", b"=~"]
+    for name in no { assert !rn.cops.util.assignment.is_setter(name) }
+}

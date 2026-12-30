@@ -1,0 +1,236 @@
+namespace rn.cops.style_fetch_env_var
+
+pub const COP_NAME: str = "Style/FetchEnvVar"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleFetchEnvVar), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g03), 5 repos src/default, rubocop spec suite; DefaultToNil true/false, AllowedVariables (ASCII, non-ASCII), TargetRubyVersion 2.7/3.2/3.3/3.4 and ParserEngine parser_prism on the default repos; edge cases (||/&&/op-assign, flags in if/unless/ternary/guards, =~ and match_with_lvasgn, &., numblock/itblock, block pass, heredoc keys, CRLF, ISO-8859-1/Shift_JIS keys with \\x and \\u escapes, binary files under parser_whitequark and parser_prism); a non-array AllowedVariables goes to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // Anything but an array answers `include?` in another way, or raises.
+    let .Some(.Array(list)) = options.get("AllowedVariables") else { return .Err("AllowedVariables must be an array") }
+    let allowed: Vec<Vec<u8>> = []
+    for value in list {
+        if value.as_str() is .Some(name) { allowed.push(std.bytes.of_str(name)) }
+    }
+    let default_to_nil = options.is_on_by_default("DefaultToNil")
+    .Ok(.StyleFetchEnvVar(Box.new(Configured { allowed, default_to_nil })))
+}
+
+pub struct Configured {
+    allowed: Vec<Vec<u8>>
+    default_to_nil: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in file.nodes().calls_to([b"[]"]) {
+        if !is_env(call) { continue }
+        let arguments = rn.cops.util.arguments.all(call)
+        if arguments.len() != 1 || cop.is_allowed(arguments[0], file) || is_allowable_use(id, call, arguments[0], file) { continue }
+        let range = arguments[0].location()
+        let key = file.source.text(range.start(), range.end())
+        let fetch = if cop.default_to_nil { "ENV.fetch(${key}, nil)" } else { "ENV.fetch(${key})" }
+        let (begin, end) = rn.shapes.send_range(call)
+        let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(fetch))
+        offenses.push(rn.offense.Offense.new(COP_NAME, "Use `${fetch}` instead of `ENV[${key}]`.", begin, end).corrected_by([move edit]))
+    }
+    move offenses
+}
+
+/// Whether the receiver of a `send` is `ENV`.
+priv fn is_env(call: prism.CallNode) -> bool {
+    !call.is_safe_navigation()
+        && call.receiver() is .Some(receiver)
+        && receiver.as_constant_read_node() is .Some(constant)
+        && constant.name().as_slice() == b"ENV"
+}
+
+/// `allowed_var?`
+priv fn Configured.is_allowed(cop: Configured, key: prism.Node, file: rn.cops.FileContext) -> bool needs { prism.C } {
+    if cop.allowed.is_empty() { return false }
+    let .Some(name) = str_value(key, file) else { return false }
+    cop.allowed.any({ allowed => allowed == name })
+}
+
+/// The value of a `str`, if it can equal a UTF-8 string.
+priv fn str_value(key: prism.Node, file: rn.cops.FileContext) -> Option<Vec<u8>> needs { prism.C } {
+    // `__FILE__` is a `str` too.
+    if key.kind() == .SourceFileNode { return .Some(std.bytes.of_str(file.path)) }
+    let string = key.as_string_node()?
+    if !rn.cops.util.parser_literal.is_str(string) { return .None }
+    let value = rn.cops.util.parser_literal.literal_value(key, string.unescaped(), file.source)
+    // A non-ASCII binary string never equals a UTF-8 one, but parser_whitequark
+    // makes one with a non-ASCII `\u` escape UTF-8 even in a binary file.
+    let is_utf8 = !file.source.encoding().is_binary() || (string.is_forced_utf8_encoding() && file.config.parser_engine() == "parser_whitequark")
+    if is_utf8 || std.bytes.is_ascii(value) { .Some(move value) } else { .None }
+}
+
+/// An `ENV[key]`. RuboCop compares nodes by value, so that of an equal
+/// `ENV[key]` elsewhere counts as this one's.
+priv struct Access {
+    id: u32
+    nodes: rn.cops.nodes.NodeIndex
+    parser: rn.cops.util.parser_eq.ParserEq
+    rules: rn.cops.util.ParserRules
+    /// Its sexp, and those of its children.
+    sexp: Vec<u8>
+    env: Vec<u8>
+    key: Vec<u8>
+}
+
+/// `allowable_use?`
+priv fn is_allowable_use(id: u32, call: prism.CallNode, key: prism.Node, file: rn.cops.FileContext) -> bool needs { std.sys.Env } {
+    let .Some(env) = call.receiver() else { return false }
+    let parser = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    let access = Access {
+        id, nodes: file.nodes(), parser, rules: rn.cops.util.ParserRules.from_config(file.config),
+        sexp: call_sexp(parser, call), env: parser.sexp(env), key: parser.sexp(key),
+    }
+    // The parent of a call with a literal block is the `block`.
+    access.is_used_by_condition() || (rn.shapes.literal_block(call).is_none() && access.is_used_by_parent())
+}
+
+/// `used_if_condition_in_body?`
+priv fn Access.is_used_by_condition(access: Access) -> bool needs { std.sys.Env } {
+    for ancestor in access.nodes.ancestors(access.id) {
+        let node = access.nodes.node(ancestor)
+        let condition = if node.as_if_node() is .Some(branch) { branch.predicate() } else if node.as_unless_node() is .Some(branch) { branch.predicate() } else { continue }
+        if rn.cops.util.conditional.is_guard(access.nodes, ancestor) { continue }
+        return if access.plain_send(condition) is .Some(call) { access.is_used_by_send(call) } else { access.is_child_of(condition) }
+    }
+    false
+}
+
+/// The condition as a Parser `send`.
+priv fn Access.plain_send(access: Access, condition: prism.Node) -> Option<prism.CallNode> {
+    let call = rn.shapes.plain_send(condition)?
+    if access.rules.is_match_with_lvasgn(call) { return .None }
+    if access.parser.fold_signed_numeric && rn.cops.util.parser_eq.signed_numeric(call).is_some() { .None } else { .Some(call) }
+}
+
+/// Whether a condition that is a `send` uses the value: `used_in_condition?`,
+/// or an equal call with its operands, whatever its name.
+priv fn Access.is_used_by_send(access: Access, condition: prism.CallNode) -> bool needs { std.sys.Env } {
+    let operands: Vec<Vec<u8>> = []
+    if condition.receiver() is .Some(receiver) { operands.push(access.parser.sexp(receiver)) }
+    for argument in rn.cops.util.parser_eq.parser_args(condition.arguments(), condition.block()) { operands.push(access.parser.sexp(argument)) }
+    if operands.len() == 2 && operands[0] == access.env && operands[1] == access.key { return true }
+    let name = condition.name().as_slice()
+    // `partial_matched?`: `children == children & condition.children`, and `&`
+    // drops duplicates.
+    if rn.cops.util.assignment.is_setter(name) && access.env != access.key && operands.contains(access.env) && operands.contains(access.key) { return true }
+    (rn.cops.util.expression.is_comparison(name) || name.ends_with(b"?")) && operands.contains(access.sexp)
+}
+
+/// `parent.child_nodes.any?(node)`
+priv fn Access.is_child_of(access: Access, parent: prism.Node) -> bool needs { std.sys.Env } {
+    if rn.cops.util.blocks.block_of(parent) is .Some(block) {
+        if parent.as_call_node() is .Some(call) && call_sexp(access.parser, call) == access.sexp { return true }
+        return block.body() is .Some(body) && access.is_sole_statement(body)
+    }
+    if rn.cops.util.attribute_target.attribute_target(parent) is .Some(target) {
+        return access.equals_target(target) || (target.value is .Some(value) && access.equals(value))
+    }
+    if parent.as_constant_path_write_node() is .Some(write) {
+        return access.equals(write.value()) || (write.target().parent() is .Some(scope) && access.equals(scope))
+    }
+    if parent.as_match_write_node() is .Some(write) { return access.is_child_of(write.call().as_node()) }
+    if parent.as_begin_node() is .Some(body) && (body.rescue_clause().is_some() || body.ensure_clause().is_some()) { return false }
+    // The rescuing expression is a child of the `resbody`.
+    if parent.as_rescue_modifier_node() is .Some(rescue) { return access.equals(rescue.expression()) }
+    let is_sequence = parent.kind() is .ParenthesesNode | .BeginNode
+    rn.cops.util.children(parent).any({ child => match child.kind() {
+        .ArgumentsNode => access.is_child_of(child)
+        .StatementsNode => if is_sequence { access.is_child_of(child) } else { access.is_sole_statement(child) }
+        .ElseNode => rn.cops.util.children(child).any({ body => access.is_sole_statement(body) })
+        .BlockArgumentNode | .WhenNode | .InNode => false
+        _ => access.equals(child)
+    } })
+}
+
+/// Parser has no node round a lone statement.
+priv fn Access.is_sole_statement(access: Access, body: prism.Node) -> bool needs { std.sys.Env } {
+    body.as_statements_node() is .Some(statements) && statements.body().len() == 1 && access.equals(statements.body().at(0))
+}
+
+priv fn Access.equals(access: Access, node: prism.Node) -> bool needs { std.sys.Env } { access.parser.sexp(node) == access.sexp }
+
+/// Whether the `send` that an operator assigns equals the access.
+priv fn Access.equals_target(access: Access, target: rn.cops.util.attribute_target.AttributeTarget) -> bool needs { std.sys.Env } {
+    send_sexp(access.parser, target.safe_navigation, target.receiver, target.name, target.parser_arguments()) == access.sexp
+}
+
+/// The `send` or `csend` of a call, without its literal block.
+priv fn call_sexp(parser: rn.cops.util.parser_eq.ParserEq, call: prism.CallNode) -> Vec<u8> needs { std.sys.Env } {
+    let arguments = rn.cops.util.arguments.all(call)
+    send_sexp(parser, call.is_safe_navigation(), call.receiver(), call.name().as_slice(), arguments)
+}
+
+/// A `send` as `ParserEq` writes it.
+priv fn send_sexp(parser: rn.cops.util.parser_eq.ParserEq, safe_navigation: bool, receiver: Option<prism.Node>, name: [u8], arguments: [prism.Node]) -> Vec<u8> needs { std.sys.Env } {
+    let sexp: Vec<u8> = []
+    sexp.push_str(if safe_navigation { "(csend " } else { "(send " })
+    if receiver is .Some(receiver) { sexp.push_bytes(parser.sexp(receiver)) } else { sexp.push_str("nil") }
+    sexp.push_str(" ${name.len()}:")
+    sexp.push_bytes(name)
+    for argument in arguments {
+        sexp.push(' ')
+        sexp.push_bytes(parser.sexp(argument))
+    }
+    sexp.push(')')
+    move sexp
+}
+
+/// `message_chained_with_dot?`, `assigned?`, `or_lhs?` and what `used_as_flag?`
+/// asks of the parent.
+priv fn Access.is_used_by_parent(access: Access) -> bool needs { std.sys.Env } {
+    let nodes = access.nodes
+    let .Some(parent) = nodes.parent(access.id) else { return false }
+    let node = nodes.node(parent)
+    let above = nodes.parent(parent)
+    match node.kind() {
+        .CallNode => node.as_call_node() is .Some(call) && (is_flag_of(call) || is_chained(call.call_operator_loc()) || call.equal_loc().is_some())
+        .ArgumentsNode => above is .Some(owner) && access.is_used_by_argument_of(owner)
+        .OrNode => {
+            // `parent.lhs == node || parent.parent&.or_type?`
+            node.as_or_node() is .Some(or) && (or.left().index() == access.id || access.equals(or.left()))
+                || above is .Some(outer) && nodes.kind(outer) == .OrNode
+        }
+        .CallTargetNode => node.as_call_target_node() is .Some(target) && is_chained(.Some(target.call_operator_loc()))
+        // The scope of an assigned constant is the first child of the `casgn`.
+        .ConstantPathTargetNode => true
+        .ConstantPathNode => above is .Some(write) && parent == write + 1 && is_constant_path_write(nodes.kind(write))
+        .ConstantPathWriteNode => node.as_constant_path_write_node() is .Some(write) && write.target().parent() is .Some(scope) && access.equals(scope)
+        _ => {
+            let .Some(target) = rn.cops.util.attribute_target.attribute_target(node) else { return false }
+            let is_receiver = target.receiver is .Some(receiver) && receiver.index() == access.id
+            // Of these, only `a.b += 1` has a dot.
+            if is_receiver { rn.cops.util.attribute_write.any(node) is .Some(write) && is_chained(write.operator) } else { access.equals_target(target) }
+        }
+    }
+}
+
+/// The same for an argument. An equal receiver, as in
+/// `ENV['a'].foo(ENV['a'])`, will do.
+priv fn Access.is_used_by_argument_of(access: Access, owner: u32) -> bool needs { std.sys.Env } {
+    let .Some(call) = access.nodes.node(owner).as_call_node() else { return false }
+    // The `=~` of a `match_with_lvasgn`.
+    if access.nodes.parent(owner) is .Some(above) && access.nodes.kind(above) == .MatchWriteNode { return false }
+    if is_flag_of(call) { return true }
+    (is_chained(call.call_operator_loc()) || call.equal_loc().is_some()) && call.receiver() is .Some(receiver) && access.equals(receiver)
+}
+
+/// `send_type? && (prefix_bang? || comparison_method?)`
+priv fn is_flag_of(call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() { return false }
+    let name = call.name().as_slice()
+    rn.cops.util.expression.is_comparison(name) || (name == b"!" && call.message_loc() is .Some(selector) && selector.as_slice() == b"!")
+}
+
+/// `dot? || safe_navigation?`
+priv fn is_chained(operator: Option<prism.Location>) -> bool { operator is .Some(operator) && operator.as_slice() != b"::" }
+
+priv fn is_constant_path_write(kind: prism.Kind) -> bool {
+    kind is .ConstantPathWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode | .ConstantPathOperatorWriteNode
+}

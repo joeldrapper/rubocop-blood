@@ -1,0 +1,125 @@
+namespace rn.cops.style_file_empty
+
+pub const COP_NAME: str = "Style/FileEmpty"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleFileEmpty), status: rn.cops.Status.Verified, notes: "copdiff specs+default+src 17/17, difftest repos/specs (15) and -a/-A repos+minicorpus (30) 0 diffs; edge file (`&.`, blocks/numblock/itblock, `- 0`/`0x0`, `%()`/`\\`-newline/`\\u{}` empty strings, `...`/anonymous args, CRLF, multibyte, iso-8859-1 -A) at 2.3/2.7/3.3 prism/3.4 prism+whitequark, Safe/SafeAutoCorrect true; fixed: Prism translation makes `\"\\<nl>\"` a dstr" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let engine = config.parser_engine()
+    .Ok(.StyleFileEmpty(Box.new(Configured {
+        safe: options.corrects_safely(),
+        fold_signed: engine == "parser_whitequark",
+        prism: engine == "parser_prism",
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `Offense#correction_safe`
+    safe: bool
+    /// parser_whitequark (every target version) lexes `- 0` (a sign, a space,
+    /// then an unsigned literal) as one `(int 0)`; Prism keeps a `-@` call.
+    fold_signed: bool
+    /// `parser_prism`: Prism's Parser translation builds a childless `dstr`
+    /// for a non-heredoc literal whose content has a newline but whose value is
+    /// empty (`"\<newline>"`), which parser_whitequark keeps a `str`.
+    prism: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if cop.check(call, file) is .Some(offense) {
+            offense.correction_safe = cop.safe
+            offenses.push(move offense)
+        }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { prism.C } {
+    if call.is_safe_navigation() { return .None }
+    let found = cop.offensive(call, file)?
+    let name = call.name().as_slice()
+    let bang = (name == b"==" && found.negated) || ((name == b">=" || name == b"!=") && !found.negated)
+    let replacement: Vec<u8> = []
+    if bang { replacement.push('!') }
+    let start = replacement.len()
+    file.source.buffer_bytes(found.constant.location().start(), found.constant.location().end(), mut replacement)
+    replacement.push_str(".empty?(")
+    file.source.buffer_bytes(found.path.location().start(), found.path.location().end(), mut replacement)
+    replacement.push(')')
+    let message = "Use `${std.text.from_utf8_lossy(replacement[start..])}` instead."
+    let (begin, end) = rn.shapes.send_range(call)
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+    .Some(offense.corrected_by([rn.offense.Edit.replace(begin, end, move replacement)]))
+}
+
+/// A test that a file is empty: the class and path it asks about, and whether
+/// it is negated.
+@derive(Copy)
+struct Test {
+    constant: prism.Node
+    path: prism.Node
+    negated: bool
+}
+
+/// `offensive?`
+priv fn Configured.offensive(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<Test> needs { prism.C } {
+    let name = call.name().as_slice()
+    let arguments = rn.cops.util.arguments.all(call)
+    let receiver = call.receiver()?
+    if name == b"zero?" {
+        if arguments.len() == 0 { return file_call(receiver, [b"size"]) }
+        if arguments.len() != 1 || !is_file_class(receiver) { return .None }
+        return .Some(Test { constant: receiver, path: arguments[0], negated: false })
+    }
+    if name == b"empty?" {
+        return if arguments.len() == 0 { file_call(receiver, [b"read", b"binread"]) } else { .None }
+    }
+    if arguments.len() != 1 { return .None }
+    if (name == b"==" || name == b">=") && rn.cops.util.integer.literal(arguments[0], cop.fold_signed) is .Some(0) {
+        return compared_call(receiver, [b"size"])
+    }
+    if (name == b"==" || name == b"!=") && cop.is_empty_str(arguments[0], file) { return compared_call(receiver, [b"read", b"binread"]) }
+    .None
+}
+
+priv fn is_file_class(node: prism.Node) -> bool { rn.shapes.is_global_const(node, [b"File", b"FileTest"]) }
+
+/// `(send $(const {nil? cbase} {:File :FileTest}) {methods} $_)`
+priv fn file_call(node: prism.Node, methods: [[u8]]) -> Option<Test> {
+    let call = rn.shapes.plain_send(node)?
+    let name = call.name().as_slice()
+    if !std.slice.any(methods, { method => method == name }) { return .None }
+    let receiver = call.receiver()?
+    if !is_file_class(receiver) { return .None }
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.len() != 1 { return .None }
+    .Some(Test { constant: receiver, path: arguments[0], negated: false })
+}
+
+/// The receiver of a comparison: the file call, or `(send X :!)` of it.
+priv fn compared_call(receiver: prism.Node, methods: [[u8]]) -> Option<Test> {
+    if file_call(receiver, methods) is .Some(found) { return .Some(found) }
+    let not = rn.shapes.plain_send(receiver)?
+    if not.name().as_slice() != b"!" || rn.cops.util.arguments.count(not) != 0 { return .None }
+    let found = file_call(not.receiver()?, methods)?
+    .Some(Test { negated: true, ..found })
+}
+
+/// `(str empty?)`
+priv fn Configured.is_empty_str(cop: Configured, node: prism.Node, file: rn.cops.FileContext) -> bool needs { prism.C } {
+    if !rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(node) { return false }
+    let context = rn.cops.bundler_gem_comment.gem_declaration.StrCtx { path: file.path, source: file.source }
+    let .Some(value) = rn.cops.bundler_gem_comment.gem_declaration.parser_str_value(node, context) else { return false }
+    if !value.is_empty() { return false }
+    // An empty value from non-empty content (line continuations, `\u{}`): a
+    // `%`-literal is a childless `dstr` under both engines, and under Prism's
+    // translation so is any literal whose content has a newline.
+    let .Some(string) = node.as_string_node() else { return true }
+    if string.opening_loc() is .Some(opening) && std.bytes.starts_with(opening.as_slice(), b"%") { return false }
+    !(cop.prism && std.slice.any(string.content_loc().as_slice(), { byte => byte == '\n' }))
+}

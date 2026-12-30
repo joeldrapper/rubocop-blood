@@ -1,0 +1,107 @@
+namespace rn.cops.layout_closing_parenthesis_indentation
+
+pub const COP_NAME: str = "Layout/ClosingParenthesisIndentation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutClosingParenthesisIndentation), status: rn.cops.Status.Verified, notes: "Verified 0 diffs vs 1.92.3: spec corpus (17), corpus own config (3), stress IndentationWidth 4/1/0, Layout/IndentationWidth Width 3/5/8, IndentationStyle tabs (~48.4k offenses each on src), Prism 3.4, mutated-indent repos (~2k), adversarial (CRLF, BOM, binary, heredocs, interpolation, pins, &., _1/it, directives, Ruby 2.7-3.4); -a/-A identical; non-integer IndentationWidth goes to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutClosingParenthesisIndentation(Box.new(Configured { width: rn.cops.mixins.alignment.configured_indentation_width(options, config)?, blanks: rn.cops.mixins.alignment.blanks(config) })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    width: i64
+    blanks: rn.cops.util.alignment_corrector.Blanks
+}
+
+/// `on_send`, `on_csend`, `on_begin`, `on_def` and `on_defs`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let source = file.source
+    let shifter = rn.cops.util.alignment_corrector.Shifter.new(file, cop.blanks)
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.CallNode, .ParenthesesNode, .EmbeddedStatementsNode, .PinnedExpressionNode, .DefNode]) {
+        let node = nodes.node(id)
+        let .Some((left, right)) = parentheses(node) else { continue }
+        if !rn.cops.util.begins_its_line(source, right.start()) || is_singleton(nodes, id) { continue }
+
+        let left_column = rn.cops.util.column(source, left.start()).to_i64()
+        let right_column = rn.cops.util.column(source, right.start()).to_i64()
+        let list = elements(node)
+        let correct = if list.is_empty() { rn.cops.mixins.alignment.line_indentation(source, left.start()).to_i64() } else { cop.expected_column(source, left.start(), left_column, list) }
+        if correct == right_column { continue }
+        // `check_for_no_elements` also takes the column of the parenthesis or
+        // of the node.
+        if list.is_empty() && (right_column == left_column || right_column == rn.cops.util.column(source, begin(node, left.start())).to_i64()) { continue }
+
+        let message = if correct == left_column { "Align `)` with `(`." } else { "Indent `)` to column $correct (not $right_column)" }
+        let offense = rn.offense.Offense.new(COP_NAME, move message, right.start(), right.end())
+        offenses.push(rn.cops.util.alignment_corrector.corrected(move offense, source.raw, shifter.shift_range(right.start(), right.end(), correct - right_column)))
+    }
+    move offenses
+}
+
+priv fn parentheses(node: prism.Node) -> Option<(prism.Location, prism.Location)> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            let open = call.opening_loc()?
+            if open.as_slice() != b"(" { return .None }
+            .Some((open, call.closing_loc()?))
+        }
+        .ParenthesesNode => { let group = node.as_parentheses_node()?; .Some((group.opening_loc(), group.closing_loc())) }
+        .EmbeddedStatementsNode => { let interpolation = node.as_embedded_statements_node()?; .Some((interpolation.opening_loc(), interpolation.closing_loc())) }
+        .PinnedExpressionNode => { let pin = node.as_pinned_expression_node()?; .Some((pin.lparen_loc(), pin.rparen_loc())) }
+        _ => { let definition = node.as_def_node()?; .Some((definition.lparen_loc()?, definition.rparen_loc()?)) }
+    }
+}
+
+/// Whether the node is the `(a)` of `def (a).b`, which is not a `begin` in
+/// Parser.
+priv fn is_singleton(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    nodes.kind(id) == .ParenthesesNode && nodes.parent_node(id) is .Some(parent) && parent.as_def_node() is .Some(definition) && definition.receiver() is .Some(receiver) && receiver.index() == id
+}
+
+/// Where the Parser node starts: the `args` of a definition and the `begin`
+/// in a pin start at the parenthesis.
+priv fn begin(node: prism.Node, left: u64) -> u64 { if node.kind() is .DefNode | .PinnedExpressionNode { left } else { node.location().start() } }
+
+/// What is in the parentheses.
+priv fn elements(node: prism.Node) -> Vec<prism.Node> {
+    if node.as_call_node() is .Some(call) {
+        let list = if call.arguments() is .Some(arguments) { arguments.arguments().iter() } else { [] }
+        if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { list.push(block) }
+        return move list
+    }
+    if node.as_parentheses_node() is .Some(group) {
+        let .Some(body) = group.body() else { return [] }
+        return if body.as_statements_node() is .Some(statements) { statements.body().iter() } else { [body] }
+    }
+    if node.as_embedded_statements_node() is .Some(interpolation) { return if interpolation.statements() is .Some(statements) { statements.body().iter() } else { [] } }
+    if node.as_pinned_expression_node() is .Some(pin) { return [pin.expression()] }
+    if node.as_def_node() is .Some(definition) { rn.cops.mixins.first_element_line_break.parameters(definition) } else { [] }
+}
+
+/// `expected_column`.
+priv fn Configured.expected_column(cop: Configured, source: rn.source.SourceFile, left: u64, left_column: i64, list: [prism.Node]) -> i64 {
+    let first = list[0].location().start()
+    let indentation = rn.cops.mixins.alignment.line_indentation(source, first).to_i64()
+    if rn.cops.util.line0(source, first) > rn.cops.util.line0(source, left) { return std.num.max(indentation - cop.width, 0) }
+    if are_aligned(source, list) { left_column } else { indentation }
+}
+
+/// `all_elements_aligned?`: a hash that comes first is judged by its own
+/// elements.
+priv fn are_aligned(source: rn.source.SourceFile, list: [prism.Node]) -> bool {
+    if list[0].as_hash_node() is .Some(hash) { return share_column(source, hash.elements().iter()) }
+    if list[0].as_keyword_hash_node() is .Some(hash) { return share_column(source, hash.elements().iter()) }
+    share_column(source, list)
+}
+
+priv fn share_column(source: rn.source.SourceFile, list: [prism.Node]) -> bool {
+    if list.is_empty() { return false }
+    let column = rn.cops.util.column(source, list[0].location().start())
+    std.slice.all(list[1..], { node => rn.cops.util.column(source, node.location().start()) == column })
+}

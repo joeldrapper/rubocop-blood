@@ -1,0 +1,134 @@
+namespace rn.cops.lint_redundant_type_conversion
+
+pub const COP_NAME: str = "Lint/RedundantTypeConversion"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRedundantTypeConversion), notes: "0 diffs: spec corpus, 10 corpus dirs (own/default config), TargetRubyVersion 2.6/3.2/3.4 and AutoCorrect false, edge files; autocorrect a/A 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRedundantTypeConversion(Box.new(Configured {
+        numblocks: config.target_ruby_version() >= 2.7,
+        it_blocks: config.it_block(),
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether a block that reads `_1` is a `numblock`.
+    numblocks: bool
+    it_blocks: bool
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(call) {
+            let name = call.name().as_slice()
+            if !is_conversion(name) || rn.shapes.has_parser_args(call) { continue }
+            if (name == b"to_h" || name == b"to_set") && is_in_block(nodes, id, call) { continue }
+            if call.receiver() is .Some(receiver) && call.call_operator_loc() is .Some(dot) && call.message_loc() is .Some(selector) && cop.is_redundant(receiver, name) {
+                offenses.push(offense(name, dot, selector, (call.closing_loc() ?? selector).end()))
+            }
+        } else if rn.cops.util.attribute_write.any(node) is .Some(read) && read.operator is .Some(dot) && is_conversion(read.name) && cop.is_redundant(read.receiver, read.name) {
+            offenses.push(offense(read.name, dot, read.selector, read.selector.end()))
+        }
+    }
+    move offenses
+}
+
+priv fn offense(name: [u8], dot: prism.Location, selector: prism.Location, end: u64) -> rn.offense.Offense {
+    rn.offense.Offense.warning(COP_NAME, "Redundant `${std.text.from_utf8_lossy(name)}` detected.", selector.start(), selector.end()).corrected_by([rn.offense.Edit.remove(dot.start(), end)])
+}
+
+/// `RESTRICT_ON_SEND`
+priv fn is_conversion(name: [u8]) -> bool { name.starts_with(b"to_") && (name == b"to_sym" || class_of(name).is_some()) }
+
+/// The class whose constructors return what the conversion does.
+priv fn class_of(name: [u8]) -> Option<[u8]> {
+    if name == b"to_s" { return .Some(b"String") }
+    if name == b"to_i" { return .Some(b"Integer") }
+    if name == b"to_f" { return .Some(b"Float") }
+    if name == b"to_d" { return .Some(b"BigDecimal") }
+    if name == b"to_r" { return .Some(b"Rational") }
+    if name == b"to_c" { return .Some(b"Complex") }
+    if name == b"to_a" { return .Some(b"Array") }
+    if name == b"to_h" { return .Some(b"Hash") }
+    if name == b"to_set" { return .Some(b"Set") }
+    .None
+}
+
+/// Whether the call's Parser parent is a block: its own, or one it is the only
+/// statement of.
+priv fn is_in_block(nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode) -> bool {
+    if rn.shapes.literal_block(call).is_some() { return true }
+    let .Some(statements) = nodes.parent_node(id) else { return false }
+    if !(statements.as_statements_node() is .Some(list) && list.body().len() == 1) { return false }
+    nodes.parent_node(statements.index()) is .Some(owner) && (owner.kind() == .BlockNode || owner.kind() == .LambdaNode)
+}
+
+/// Whether the receiver is what the conversion returns: `literal_receiver?`,
+/// `constructor?` or `chained_conversion?`.
+priv fn Configured.is_redundant(cop: Configured, receiver: prism.Node, name: [u8]) -> bool {
+    // `find_receiver`
+    let receiver = receiver
+    while rn.cops.util.parenthesized.only_child(receiver) is .Some(child) { receiver = child }
+    let .Some(call) = receiver.as_call_node() else { return is_literal(receiver, name) }
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric(call) is .Some(number) && is_literal(number, name) { return true }
+    let method = call.name().as_slice()
+    if rn.shapes.literal_block(call) is .Some(block) {
+        return name == b"to_h" && method == b"new" && !call.is_safe_navigation() && call.arguments().is_none() && is_class(call, b"Hash") && cop.is_plain_block(block)
+    }
+    if method == name || (name == b"to_s" && (method == b"inspect" || method == b"to_json")) { return true }
+    if call.is_safe_navigation() { return false }
+    let .Some(class) = class_of(name) else { return false }
+    is_constructor(call, class) && !has_exception_false(call)
+}
+
+priv fn is_literal(node: prism.Node, name: [u8]) -> bool {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .SourceFileNode => name == b"to_s"
+        .SymbolNode | .InterpolatedSymbolNode => name == b"to_sym"
+        .IntegerNode | .SourceLineNode => name == b"to_i"
+        .FloatNode => name == b"to_f"
+        .RationalNode => name == b"to_r"
+        .ImaginaryNode => name == b"to_c"
+        .ArrayNode => name == b"to_a"
+        .HashNode => name == b"to_h"
+        _ => false
+    }
+}
+
+priv fn Configured.is_plain_block(cop: Configured, block: prism.BlockNode) -> bool {
+    rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.numblocks, cop.it_blocks)
+}
+
+/// `String.new`, `Array[]`, or `type_constructor?`: `Integer(x)`, `Kernel.Integer(x)`.
+priv fn is_constructor(call: prism.CallNode, class: [u8]) -> bool {
+    let method = call.name().as_slice()
+    let is_collection = class == b"Array" || class == b"Hash" || class == b"Set"
+    if method == b"new" { return (is_collection || class == b"String") && is_class(call, class) }
+    if method == b"[]" { return is_collection && is_class(call, class) }
+    method == class && class != b"Set" && (call.receiver().is_none() || is_class(call, b"Kernel"))
+}
+
+/// Whether the call's receiver is the class, `(const {cbase nil?} name)`.
+priv fn is_class(call: prism.CallNode, name: [u8]) -> bool { call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [name]) }
+
+/// `exception_false_keyword_argument?` of any argument.
+priv fn has_exception_false(call: prism.CallNode) -> bool {
+    let .Some(arguments) = call.arguments() else { return false }
+    let list = arguments.arguments()
+    for i in 0..list.len() { if is_exception_false(list.at(i)) { return true } }
+    false
+}
+
+/// `(hash (pair (sym :exception) false))`
+priv fn is_exception_false(argument: prism.Node) -> bool {
+    let elements = if argument.as_keyword_hash_node() is .Some(hash) { hash.elements() } else if argument.as_hash_node() is .Some(hash) { hash.elements() } else { return false }
+    elements.len() == 1 && elements.at(0).as_assoc_node() is .Some(pair) && pair.value().kind() == .FalseNode && pair.key().as_symbol_node() is .Some(key) && key.unescaped() == b"exception"
+}

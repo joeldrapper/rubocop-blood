@@ -1,0 +1,108 @@
+namespace rn.cops.style_select_by_kind
+
+pub const COP_NAME: str = "Style/SelectByKind"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSelectByKind), status: rn.cops.Status.Verified, notes: "0 diffs: copdiff specs+default+src (118), difftest repos and rubocop specs (84), -a/-A repos and mini spec corpus; edge file (|x,|, shadow/rest args, `!`/`not`/`.!`, `&.`, numblock/itblock, Hash/ENV receivers, heredoc, CRLF, multibyte, iso-8859-1) at Ruby 2.6/2.7/3.3/3.4, parser_prism, parser_whitequark, AutoCorrect false; correction text via buffer_bytes" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleSelectByKind(Box.new(Configured { ruby: config.target_ruby_version(), it_block: config.it_block() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    ruby: f64
+    /// Whether Parser gives `it` blocks their own type (`Config#it_block`).
+    it_block: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"select", b"filter", b"find_all", b"reject"]) {
+        if cop.check(call, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let method = call.name().as_slice()
+    let selects = method == b"select" || method == b"filter" || method == b"find_all"
+    let block = rn.shapes.literal_block(call)?
+    if call.receiver() is .Some(receiver) && cop.is_hash(receiver) { return .None }
+    let selector = call.message_loc()?
+    let kind = cop.kind_test(block)?
+
+    let replacement = if selects == kind.negated { "grep_v" } else { "grep" }
+    let text = std.bytes.of_str("${replacement}(")
+    source.buffer_bytes(kind.class.start(), kind.class.end(), mut text)
+    text.push(')')
+    let range = call.location()
+    let message = "Prefer `${replacement}` to `${std.text.from_utf8_lossy(method)}` with a kind check."
+    let edit = rn.offense.Edit.replace(selector.start(), range.end(), move text)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end()).corrected_by([move edit]))
+}
+
+/// `receiver_allowed?`: a hash, whose `select` yields pairs, or `ENV`.
+priv fn Configured.is_hash(cop: Configured, node: prism.Node) -> bool {
+    if node.kind() == .HashNode || rn.shapes.is_global_const(node, [b"ENV"]) { return true }
+    let .Some(call) = node.as_call_node() else { return false }
+    let method = call.name().as_slice()
+    if rn.shapes.literal_block(call) is .Some(block) {
+        return method == b"new" && rn.cops.util.blocks.kind_of(block, cop.ruby >= 2.7, cop.it_block) == .Block && call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Hash")
+    }
+    method == b"to_h" || method == b"to_hash" || ((method == b"new" || method == b"[]") && call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Hash"))
+}
+
+
+/// A block's test of its argument's class: `x.is_a?(Foo)`, or `!x.is_a?(Foo)`.
+@derive(Copy)
+struct KindTest {
+    negated: bool
+    class: prism.Location
+}
+
+/// `extract_send_node`.
+priv fn Configured.kind_test(cop: Configured, block: prism.BlockNode) -> Option<KindTest> {
+    let statements = block.body()?.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let check = statements.at(0)
+    let not = plain_send(check, b"!", 0)
+    if not is .Some(call) { check = call.receiver()? }
+
+    let call = plain_send(check, b"is_a?", 1) ?? plain_send(check, b"kind_of?", 1)?
+    let subject = call.receiver()?
+    let tests_argument = match rn.cops.util.blocks.kind_of(block, cop.ruby >= 2.7, cop.it_block) {
+        .Numblock => block.parameters()?.as_numbered_parameters_node()?.maximum() == 1 && reads_local(subject, b"_1")
+        .Itblock => subject.kind() == .ItLocalVariableReadNode
+        .Block => reads_local(subject, rn.cops.util.block_argument.named(block)?)
+    }
+    if !tests_argument { return .None }
+    let class = match call.arguments() {
+        .Some(arguments) => arguments.arguments().at(0)
+        .None => call.block()?
+    }
+    .Some(KindTest { negated: not.is_some(), class: class.location() })
+}
+
+
+/// `node` as a call of `method` with `count` arguments (a `&block` is one),
+/// no literal block and no `&.`.
+priv fn plain_send(node: prism.Node, method: [u8], count: u64) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.is_safe_navigation() || call.name().as_slice() != method || call.message_loc().is_none() { return .None }
+    let given: u64 = 0
+    if call.arguments() is .Some(arguments) { given = arguments.arguments().len() }
+    if call.block() is .Some(block) {
+        if block.kind() != .BlockArgumentNode { return .None }
+        given += 1
+    }
+    if given == count { .Some(call) } else { .None }
+}
+
+priv fn reads_local(node: prism.Node, name: [u8]) -> bool {
+    match node.as_local_variable_read_node() {
+        .Some(local) => local.name().as_slice() == name
+        .None => false
+    }
+}

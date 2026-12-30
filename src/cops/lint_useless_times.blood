@@ -1,0 +1,303 @@
+namespace rn.cops.lint_useless_times
+
+pub const COP_NAME: str = "Lint/UselessTimes"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessTimes), notes: "0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config; no cop options), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; fix_indentation RangeError reproduced." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUselessTimes(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls_to([b"times"]) {
+        if cop.check_call(file, id, call) is .Some(offense) { offenses.push(move offense) }
+    }
+    for kind in rn.cops.util.attribute_write.KINDS {
+        for id in nodes.ids_of(kind) {
+            let .Some(write) = rn.cops.util.attribute_write.of(nodes.node(id)) else { continue }
+            if write.name != b"times" { continue }
+            // Code always follows on the line, so nothing is corrected.
+            if cop.useless_count(file, id, write.receiver) is .Some(count) { offenses.push(offense(count, count.begin, write.selector.end())) }
+        }
+    }
+    move offenses
+}
+
+/// `(send (int $_) :times (block-pass (sym $_))?)` with a count of one at most.
+priv fn Configured.check_call(cop: Configured, file: rn.cops.FileContext, id: u32, call: prism.CallNode) -> Option<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    if call.is_safe_navigation() || call.arguments().is_some() { return .None }
+    let count = cop.useless_count(file, id, call.receiver()?)?
+    let passed: Option<[u8]> = .None
+    if call.block() is .Some(block) && block.as_block_argument_node() is .Some(argument) {
+        let symbol = argument.expression()?.as_symbol_node()?
+        if rn.cops.util.parser_literal.is_dsym(symbol) { return .None }
+        passed = .Some(symbol.unescaped())
+    }
+
+    let (begin, end) = (count.begin, call.location().end())
+    let offense = offense(count, begin, end)
+    // `node.parent&.send_type?`, where a sign that folds away is no `send`.
+    let outer = if count.sign is .Some(sign) && is_parent(file.nodes(), sign, id) { sign.index() } else { id }
+    if !rn.cops.util.begins_its_line(file.source, begin) || rn.cops.util.send_parent.of(file.nodes(), outer).is_some() { return .Some(move offense) }
+
+    let block = plain_block(call)
+    if !count.is_one || block is .Some(literal) && literal.body().is_none() {
+        if is_code_after(file.source.raw, end) { return .Some(move offense) }
+        return .Some((move offense).corrected_by([rn.shapes.whole_lines_removal(file.source.raw, begin, end)]))
+    }
+    if passed is .Some(name) { return .Some(call_method(move offense, name, file.source.raw.len())) }
+    let .Some(literal) = block else { return .Some(move offense) }
+    let .Some((body, name)) = unrollable_body(literal) else { return .Some(move offense) }
+    match unrolled(file.source, begin, body, name) {
+        .Ok(text) => .Some((move offense).corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(text))]))
+        .Err(message) => {
+            // The cop raises only where it is enabled, as only there it corrects.
+            if !file.enabled_lines(COP_NAME, begin, end) { return .Some(move offense) }
+            let (line, column) = file.source.line_index().line_col(begin)
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "RangeError", message })
+            .None
+        }
+    }
+}
+
+priv fn offense(count: Count, begin: u64, end: u64) -> rn.offense.Offense {
+    rn.offense.Offense.warning(COP_NAME, "Useless call to `${count.text}.times` detected.", begin, end)
+}
+
+/// Replaces `1.times(&:name)` with the captures, `[:name]`. The rewriter joins
+/// them but the JSON formatter shows the array.
+priv fn call_method(move offense: rn.offense.Offense, name: [u8], source_len: u64) -> rn.offense.Offense {
+    let name = std.text.from_utf8_lossy(name)
+    let edit = rn.offense.Edit.replace(offense.begin, offense.end, std.bytes.of_str(name))
+    let captures: Vec<str> = [name]
+    edit.replacement_json = .Some(.Object(std.json.encode(captures)))
+    let corrector = rn.corrector.Corrector.new(source_len)
+    let replaced = corrector.replace_object(offense.begin, offense.end, edit.replacement, "Array").is_ok()
+    let corrected = (move offense).corrected_by([move edit])
+    if replaced { corrected.corrector = .Some(move corrector) }
+    move corrected
+}
+
+/// The integer that receives a useless `times`.
+struct Count {
+    /// As a message shows it: in decimal.
+    text: str
+    is_one: bool
+    /// Where Parser's node begins: at the sign, if one is folded in.
+    begin: u64
+    sign: Option<prism.Node>
+}
+
+/// The count, if it is one at most, of the `times` call at `id`.
+priv fn Configured.useless_count(cop: Configured, file: rn.cops.FileContext, id: u32, node: prism.Node) -> Option<Count> {
+    let begin = node.location().start()
+    if node.kind() == .SourceLineNode {
+        if file.source.line_index().line_of(begin) > 0 { return .None }
+        return .Some(Count { text: "1", is_one: true, begin, sign: .None })
+    }
+    let integer = node.as_integer_node()?.value()
+    let sign: Option<prism.Node> = .None
+    if cop.whitequark { sign = folded_sign(file.nodes(), id, node) }
+    let negative = integer.negative
+    if sign is .Some(call) {
+        begin = call.location().start()
+        if call.as_call_node()?.name().as_slice() == b"-@" { negative = !negative }
+    }
+    let text = decimal(integer.digits())
+    if text == "0" || text == "1" && !negative { return .Some(Count { is_one: text == "1", text, begin, sign }) }
+    if negative { .Some(Count { text: "-${text}", is_one: false, begin, sign }) } else { .None }
+}
+
+/// The call of a spaced sign that Parser folds into the literal below the call
+/// at `id`, as in `- 1.times`.
+priv fn folded_sign(nodes: rn.cops.nodes.NodeIndex, id: u32, literal: prism.Node) -> Option<prism.Node> {
+    let begin = literal.location().start()
+    let at = nodes.parent(id)?
+    while nodes.node(at).location().start() == begin { at = nodes.parent(at)? }
+    let node = nodes.node(at)
+    let (_, folded) = rn.cops.util.parser_eq.signed_numeric_operand(node.as_call_node()?)?
+    if folded.index() == literal.index() { .Some(node) } else { .None }
+}
+
+priv fn is_parent(nodes: rn.cops.nodes.NodeIndex, node: prism.Node, id: u32) -> bool { nodes.parent(id) is .Some(parent) && parent == node.index() }
+
+/// The decimal text of a magnitude in base 2^32, least significant digit first.
+priv fn decimal(magnitude: [u32]) -> str {
+    if magnitude.is_empty() { return "0" }
+    if magnitude.len() == 1 { return "${magnitude[0]}" }
+    let digits = magnitude.to_vec()
+    let out: Vec<u8> = []
+    while !digits.is_empty() {
+        let rest: u64 = 0
+        for i in 1..=digits.len() {
+            let at = digits.len() - i
+            let value = (rest << 32) | digits[at].to_u64()
+            digits[at] = (value / 10).to_u32()
+            rest = value % 10
+        }
+        out.push('0' + rest.to_u8())
+        while !digits.is_empty() && digits[digits.len() - 1] == 0 { let _ = digits.try_pop() }
+    }
+    out.reverse()
+    std.text.from_utf8_lossy(out)
+}
+
+/// The literal block, if Parser has a `block` for it.
+priv fn plain_block(call: prism.CallNode) -> Option<prism.BlockNode> {
+    let block = rn.shapes.literal_block(call)?
+    if rn.shapes.block_kind(block) == .Block { .Some(block) } else { .None }
+}
+
+/// `code_after?`: whether more than a comment follows on the line.
+priv fn is_code_after(source: [u8], end: u64) -> bool {
+    let at = end
+    while at < source.len() && source[at] != '\n' {
+        if !rn.cops.util.is_space(source[at]) { return source[at] != '#' }
+        at += 1
+    }
+    false
+}
+
+/// The body that can stand for the call, with the block's argument, if it has
+/// one. `None` where the body needs the block.
+priv fn unrollable_body(block: prism.BlockNode) -> Option<(prism.Node, Option<[u8]>)> {
+    let body = block.body()?
+    let name: Option<[u8]> = .None
+    if block.parameters() is .Some(list) && argument_count(list) > 0 {
+        name = .Some(lone_argument(list)?)
+        if reassigns(body, name?) { return .None }
+    }
+    if has_loose_loop_control(body) { return .None }
+    .Some((body, name))
+}
+
+/// How many children Parser's `args` has.
+priv fn argument_count(node: prism.Node) -> u64 {
+    let .Some(list) = node.as_block_parameters_node() else { return 0 }
+    let count = list.locals().len()
+    let .Some(parameters) = list.parameters() else { return count }
+    count += parameters.requireds().len() + parameters.optionals().len() + parameters.posts().len() + parameters.keywords().len()
+    // The comma of `|a,|` is a node of Prism's alone.
+    if parameters.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { count += 1 }
+    if parameters.keyword_rest().is_some() { count += 1 }
+    if parameters.block().is_some() { count += 1 }
+    count
+}
+
+/// `(args (arg $_))`.
+priv fn lone_argument(node: prism.Node) -> Option<[u8]> {
+    if argument_count(node) != 1 { return .None }
+    let parameter = node.as_block_parameters_node()?.parameters()?.requireds().first()?
+    .Some(parameter.as_required_parameter_node()?.name().as_slice())
+}
+
+/// `block_reassigns_arg?`.
+priv fn reassigns(body: prism.Node, name: [u8]) -> bool {
+    for id in body.index()..body.end() {
+        let node = body.t.at(id)
+        if node.kind() != .LocalVariableReadNode && rn.cops.util.local_variable.name(node) is .Some(assigned) && assigned == name { return true }
+    }
+    false
+}
+
+/// Whether a `next`, `break` or `redo` has no block or loop round it in the
+/// body.
+priv fn has_loose_loop_control(body: prism.Node) -> bool {
+    let at = body.index()
+    while at < body.end() {
+        let node = body.t.at(at)
+        if node.kind() is .NextNode | .BreakNode | .RedoNode { return true }
+        at = if encloses_loop_control(node) { node.end() } else { at + 1 }
+    }
+    false
+}
+
+priv fn encloses_loop_control(node: prism.Node) -> bool {
+    match node.kind() {
+        .ForNode => true
+        // `begin ... end while` is a `while_post`, which upstream leaves out.
+        .WhileNode => node.as_while_node() is .Some(loop_node) && !loop_node.is_begin_modifier()
+        .UntilNode => node.as_until_node() is .Some(loop_node) && !loop_node.is_begin_modifier()
+        _ => rn.cops.util.blocks.is_any_block(node)
+    }
+}
+
+/// The body's source, run once: with 0 for the argument, and moved to where the
+/// call is.
+priv fn unrolled(source: rn.source.SourceFile, at: u64, body: prism.Node, name: Option<[u8]>) -> Result<str, str> needs { rx.Cache } {
+    let (begin, end) = body_range(body)
+    let text = source.text(begin, end)
+    if name is .Some(argument) && rx.compile("\\b${std.text.from_utf8_lossy(argument)}\\b", 0) is .Ok(regexp) { text = regexp.replace_all(text, { _ => "0" }) }
+    fix_indentation(text, rn.cops.util.column(source, at), rn.cops.util.column(source, begin))
+}
+
+/// `fix_indentation(source, from...to)`: cuts these characters out of every line
+/// but the first. Ruby raises a `RangeError` for a line too short.
+priv fn fix_indentation(source: str, from: u64, to: u64) -> Result<str, str> {
+    let lines = source.split("\n")
+    let count = lines.len()
+    while count > 0 && lines[count - 1].is_empty() { count -= 1 }
+    let out: str = ""
+    for i in 0..count {
+        if i > 0 { out.push("\n") }
+        if i == 0 || lines[i].is_empty() {
+            out.push(lines[i])
+            continue
+        }
+        let column: u64 = 0
+        for char in lines[i].chars() {
+            if column < from || column >= to { out.push_scalar(char) }
+            column += 1
+        }
+        if from > column { return .Err("${from}...${to} out of range") }
+    }
+    .Ok(move out)
+}
+
+/// The range of Parser's node for a block's body, which leaves out the `end` of
+/// a `rescue` or `ensure` without a `begin`.
+priv fn body_range(body: prism.Node) -> (u64, u64) {
+    let whole = body.location()
+    let .Some(begin) = body.as_begin_node() else { return (whole.start(), whole.end()) }
+    if begin.begin_keyword_loc().is_some() { return (whole.start(), whole.end()) }
+    let start = if begin.statements() is .Some(statements) {
+        statements.location().start()
+    } else if begin.rescue_clause() is .Some(clause) {
+        clause.location().start()
+    } else if begin.ensure_clause() is .Some(clause) {
+        clause.location().start()
+    } else {
+        whole.start()
+    }
+    let end = if begin.ensure_clause() is .Some(clause) {
+        if clause.statements() is .Some(statements) { statements.location().end() } else { clause.ensure_keyword_loc().end() }
+    } else if begin.else_clause() is .Some(clause) {
+        if clause.statements() is .Some(statements) { statements.location().end() } else { clause.else_keyword_loc().end() }
+    } else if begin.rescue_clause() is .Some(clause) {
+        rescue_end(clause)
+    } else {
+        whole.end()
+    }
+    (start, end)
+}
+
+/// The end of the last `resbody`: its body, its variable, its last class or its
+/// keyword.
+priv fn rescue_end(first: prism.RescueNode) -> u64 {
+    let clause = first
+    while clause.subsequent() is .Some(next) { clause = next }
+    if clause.statements() is .Some(statements) { return statements.location().end() }
+    if clause.reference() is .Some(variable) { return variable.location().end() }
+    if clause.exceptions().last() is .Some(class) { return class.location().end() }
+    clause.keyword_loc().end()
+}

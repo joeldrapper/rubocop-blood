@@ -1,0 +1,177 @@
+/// Bridge wire protocol (NOT FROZEN). See docs/bridge-protocol.md.
+///
+/// A message is one line of JSON (the header), followed, when the header has
+/// `"len": N`, by exactly N raw bytes (the payload: file source or config
+/// JSON). Requests carry a client-chosen `seq` that the response echoes.
+/// Responses are one JSON line and never carry a payload.
+namespace rn.bridge.protocol
+
+/// Bumped on every change to the wire format while it is unfrozen; client
+/// and worker must agree exactly.
+pub const PROTOCOL_VERSION: u64 = 8
+
+/// A request's header: each field's name with its value as JSON. Fields go
+/// out in name order, whatever order they were added in.
+pub struct Header {
+    priv fields: Map<str, std.bytes.Bytes> = []
+}
+
+pub fn Header.new() -> Header { Header {} }
+
+pub fn Header.put_u64(mut header: Header, name: str, number: u64) {
+    let json = std.bytes.Bytes.new()
+    json.push_u64(number)
+    header.fields.insert(name.clone(), move json)
+}
+
+pub fn Header.put_str(mut header: Header, name: str, text: str) {
+    let json = std.bytes.Bytes.new()
+    std.json.push_str(mut json, text)
+    header.fields.insert(name.clone(), move json)
+}
+
+pub fn Header.put_value(mut header: Header, name: str, value: std.json.Value) {
+    let json = std.bytes.Bytes.new()
+    push_value(mut json, value)
+    header.fields.insert(name.clone(), move json)
+}
+
+pub fn Header.put_u64s(mut header: Header, name: str, numbers: [u64]) {
+    let json = std.bytes.Bytes.new()
+    json.push_byte('[')
+    for i in 0..numbers.len() {
+        if i > 0 { json.push_byte(',') }
+        json.push_u64(numbers[i])
+    }
+    json.push_byte(']')
+    header.fields.insert(name.clone(), move json)
+}
+
+pub fn Header.put_strs(mut header: Header, name: str, texts: [str]) {
+    let json = std.bytes.Bytes.new()
+    json.push_byte('[')
+    for i in 0..texts.len() {
+        if i > 0 { json.push_byte(',') }
+        std.json.push_str(mut json, texts[i])
+    }
+    json.push_byte(']')
+    header.fields.insert(name.clone(), move json)
+}
+
+/// Sets a request's `path` to the file at `path` (as `rn.rstring.os_text`
+/// spells it). A path that is not valid UTF-8, which a JSON string cannot
+/// hold, also goes as `path_bytes`, its bytes (protocol 8), which the worker
+/// uses instead.
+pub fn Header.put_path(mut header: Header, path: str) needs { std.sys.Fs } {
+    if !rn.rstring.path_is_raw(path) { return header.put_str("path", path) }
+    let bytes = rn.rstring.fs_bytes(path)
+    header.put_str("path", std.text.from_utf8_lossy(bytes))
+    header.put_u64s("path_bytes", [byte.to_u64() for byte in bytes])
+}
+
+/// Appends the header as one JSON object.
+pub fn Header.encode_into(header: Header, mut out: std.bytes.Bytes) {
+    let names = header.fields.keys()
+    names.sort_by { a, b => std.bytes.cmp(a, b) }
+    out.push_byte('{')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, names[i])
+        out.push_byte(':')
+        if header.fields.get_view(names[i]) is .Some(json) { out.push_bytes(json.view_of()) }
+    }
+    out.push_byte('}')
+}
+
+/// Writes one request: the header line, then the payload if any.
+pub fn write_message(mut out: std.bytes.Bytes, move header: Header, payload: Option<[u8]>) {
+    if payload is .Some(bytes) { header.put_u64("len", bytes.len()) }
+    header.encode_into(mut out)
+    out.push_byte('\n')
+    if payload is .Some(bytes) { out.push_bytes(bytes) }
+}
+
+/// Appends `value` as compact JSON with every object's keys in byte order (the
+/// last of duplicate keys counts).
+priv fn push_value(mut out: std.bytes.Bytes, value: std.json.Value) {
+    match value {
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_value(mut out, items.get(i))
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            let fields: Vec<(str, u64)> = []
+            for i in 0..keys.len() { fields.push((keys.get(i).clone(), i)) }
+            fields.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+            out.push_byte('{')
+            let first = true
+            for n in 0..fields.len() {
+                if n + 1 < fields.len() && fields[n + 1].0 == fields[n].0 { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                std.json.push_str(mut out, fields[n].0)
+                out.push_byte(':')
+                push_value(mut out, values.get(fields[n].1))
+            }
+            out.push_byte('}')
+        }
+        _ => out.push_str(value.encode())
+    }
+}
+
+/// Reads one response line into `response`, or says what is wrong with it.
+pub fn read_message(line: [u8], mut response: std.json.Doc) -> Result<(), str> {
+    match try std.json.Doc.parse_bytes_into_with(mut response, line, std.json.ParseOptions { surrogates: .Reject }) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("bad response from worker: ${e.format_in(line)}")
+    }
+}
+
+/// A part of a response as JSON text; `null` when it is missing.
+pub fn show(part: Option<std.json.DocNode>) -> str {
+    let .Some(node) = part else { return "null" }
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, node.to_value())
+    std.text.from_utf8_lossy(out)
+}
+
+// Reading responses: a missing key, or one of another type, reads as absent.
+
+pub fn str_of(node: std.json.DocNode, key: str) -> Option<str> { node.get(key)?.as_str() }
+
+/// The string at `key`, or "".
+pub fn text_of(node: std.json.DocNode, key: str) -> str { str_of(node, key) ?? "" }
+
+pub fn u64_of(node: std.json.DocNode, key: str) -> Option<u64> { node.get(key)?.as_u64() }
+
+pub fn bool_of(node: std.json.DocNode, key: str) -> Option<bool> { node.get(key)?.as_bool() }
+
+pub fn is_true(node: std.json.DocNode, key: str) -> bool { bool_of(node, key) ?? false }
+
+pub fn str_at(list: std.json.DocNode, index: u64) -> Option<str> { list.at(index)?.as_str() }
+
+/// The integer at `index` of an array, or 0.
+pub fn u64_at(list: std.json.DocNode, index: u64) -> u64 {
+    match list.at(index) {
+        .Some(item) => item.as_u64() ?? 0
+        .None => 0
+    }
+}
+
+/// Calls `visit` with each item of the array at `key`.
+pub fn each(node: std.json.DocNode, key: str, visit: (std.json.DocNode) -> ()) {
+    let .Some(list) = node.get(key) else { return }
+    let items = list.elems()
+    while items.next(list) is .Some(item) { visit(item) }
+}
+
+/// The strings of the array at `key`; others are left out.
+pub fn strs_of(node: std.json.DocNode, key: str) -> Vec<str> {
+    let texts: Vec<str> = []
+    each(node, key, { item => if item.as_str() is .Some(text) { texts.push(text) } })
+    move texts
+}

@@ -1,0 +1,255 @@
+namespace rn.cops.lint_non_atomic_file_operation
+
+pub const COP_NAME: str = "Lint/NonAtomicFileOperation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNonAtomicFileOperation), notes: "0 diffs: spec corpus, corpus (own/default config), extra fixtures at Ruby 2.7 and 3.4 (modifier/elsif/unless-else/heredoc/comment/disable cases, ClobberingError, CRLF, ISO-8859-1 and Shift_JIS), difftest -a/-A on rails/mastodon/discourse and -A on the spec corpus; argument equality via util::ParserEq" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintNonAtomicFileOperation(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    let inspection = Inspection { checks: Set.new(), offenses: [] }
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        // A guard (`in pattern if cond`) is an `if_guard` to Parser.
+        if rn.cops.util.conditional.is_guard(nodes, id) { continue }
+        let .Some(statement) = conditional(nodes.node(id)) else { continue }
+        // `allowable_use_with_if?`
+        let kind = statement.condition.kind()
+        if statement.has_else || kind == .AndNode || kind == .OrNode { continue }
+        if statement.condition.as_call_node() is .Some(call) { inspection.check(file, call, statement) }
+        if statement.body is .Some(body) && body.body().len() == 1 && body.body().at(0).as_call_node() is .Some(call) { inspection.check(file, call, statement) }
+    }
+    move inspection.offenses
+}
+
+struct Conditional {
+    node: prism.Node
+    /// None in a ternary.
+    keyword: Option<prism.Location>
+    condition: prism.Node
+    body: Option<prism.StatementsNode>
+    /// Whether an `elsif`, or an `else` with a body, follows.
+    has_else: bool
+    end_keyword: Option<prism.Location>
+}
+
+priv fn conditional(node: prism.Node) -> Option<Conditional> {
+    if node.as_unless_node() is .Some(statement) {
+        return .Some(Conditional {
+            node,
+            keyword: .Some(statement.unless_keyword_loc()),
+            condition: statement.predicate(),
+            body: statement.statements(),
+            has_else: statement.else_clause() is .Some(clause) && clause.statements().is_some(),
+            end_keyword: statement.end_keyword_loc(),
+        })
+    }
+    let statement = node.as_if_node()?
+    .Some(Conditional {
+        node,
+        keyword: statement.if_keyword_loc(),
+        condition: statement.predicate(),
+        body: statement.statements(),
+        has_else: statement.subsequent() is .Some(next) && !(next.as_else_node() is .Some(clause) && clause.statements().is_none()),
+        end_keyword: statement.end_keyword_loc(),
+    })
+}
+
+@derive(Copy, Eq)
+enum Operation {
+    /// `FileUtils.mkdir_p` or `rm_f` and their likes, already atomic.
+    Forced
+    Make
+    Remove
+    RemoveTree
+}
+
+priv fn operation(name: [u8]) -> Option<Operation> {
+    if is_one_of(name, ["makedirs", "mkdir_p", "mkpath", "rm_f", "rm_rf"]) { return .Some(.Forced) }
+    if name == b"mkdir" { return .Some(.Make) }
+    if is_one_of(name, ["remove", "delete", "unlink", "remove_file", "rm", "rmdir", "safe_unlink"]) { return .Some(.Remove) }
+    if is_one_of(name, ["remove_dir", "remove_entry", "remove_entry_secure"]) { return .Some(.RemoveTree) }
+    .None
+}
+
+priv fn is_one_of(name: [u8], names: [str]) -> bool { std.slice.any(names, { other => std.bytes.of_str(other) == name }) }
+
+/// `replacement_method`
+priv fn Operation.replacement(operation: Operation, name: [u8]) -> str {
+    match operation {
+        .Forced => std.text.from_utf8_lossy(name)
+        .Make => "mkdir_p"
+        .Remove => "rm_f"
+        .RemoveTree => "rm_rf"
+    }
+}
+
+struct Inspection {
+    /// Where the existence checks reported start: an `if` may hold two operations.
+    checks: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `on_send` for a condition or a body.
+priv fn Inspection.check(mut inspection: Inspection, file: rn.cops.FileContext, call: prism.CallNode, statement: Conditional) needs { rn.cops.Report, std.sys.Env } {
+    let name = call.name().as_slice()
+    let .Some(operation) = operation(name) else { return }
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return }
+    if !(call.receiver() is .Some(receiver) && rn.shapes.is_const(receiver)) || has_force(call.as_node(), .FalseNode) { return }
+    let .Some(exist) = first_exist(statement.node) else { return }
+    let .Some(exist) = statement.node.t.at(exist).as_call_node() else { return }
+    if !has_same_first_argument(file, exist, call) { return }
+
+    let is_forced = operation == .Forced || std.slice.any(rn.cops.util.arguments.all(call), { argument => has_force(argument, .TrueNode) })
+    let (call_begin, call_end) = rn.shapes.send_range(call)
+    if !is_forced {
+        let message = "Use atomic file operation method `FileUtils.${operation.replacement(name)}`."
+        inspection.offenses.push(rn.offense.Offense.warning(COP_NAME, move message, call_begin, call_end))
+    }
+
+    let .Some(keyword) = statement.keyword else { return }
+    let (begin, end) = (keyword.start(), statement.condition.location().end())
+    if !inspection.checks.insert(begin) { return }
+    let offense = rn.offense.Offense.warning(COP_NAME, check_message(file, exist), begin, end)
+    if !file.enabled_lines(COP_NAME, begin, end) || !is_correctable(file, call, statement) {
+        inspection.offenses.push(move offense)
+        return
+    }
+    match correction(file, call, statement, if is_forced { .None } else { .Some(operation) }) {
+        .Ok(corrector) => inspection.offenses.push((move offense).corrected_with(move corrector))
+        .Err(_) => file.cop_error(rn.cops.CopError {
+            cop: COP_NAME,
+            line: .Some(rn.cops.util.line0(file.source, call_begin) + 1),
+            column: .Some(rn.cops.util.column(file.source, call_begin)),
+            class: "Parser::ClobberingError",
+            message: "Parser::Source::TreeRewriter detected clobbering",
+        })
+    }
+}
+
+/// The message about `File.exist?`, which leaves out a leading `::`.
+priv fn check_message(file: rn.cops.FileContext, exist: prism.CallNode) -> str {
+    let class = if exist.receiver() is .Some(receiver) { rn.shapes.const_name_loc(receiver) } else { exist.location() }
+    let selector = exist.message_loc() ?? class
+    "Remove unnecessary existence check `${file.source.text(class.start(), class.end())}.${file.source.text(selector.start(), selector.end())}`."
+}
+
+
+/// Whether both calls have the same first argument, or none.
+priv fn has_same_first_argument(file: rn.cops.FileContext, exist: prism.CallNode, call: prism.CallNode) -> bool needs { std.sys.Env } {
+    let ours = rn.cops.util.parser_eq.parser_args(exist.arguments(), exist.block())
+    let theirs = rn.cops.util.arguments.all(call)
+    if ours.is_empty() || theirs.is_empty() { return ours.is_empty() && theirs.is_empty() }
+    ours[0].kind() == theirs[0].kind() && {
+        let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+        eq.sexp(ours[0]) == eq.sexp(theirs[0])
+    }
+}
+
+/// The index of the first `send_exist_node`, in the order of Parser's tree:
+/// `(send (const {cbase nil?} {:FileTest :File :Dir :Shell}) {:exist? :exists?} ...)`.
+priv fn first_exist(node: prism.Node) -> Option<u32> {
+    if node.as_call_node() is .Some(call) && is_exist(call) { return .Some(node.index()) }
+    if node.kind() == .UnlessNode || node.kind() == .InNode {
+        for child in in_parser_order(node) { if first_exist(child) is .Some(found) { return .Some(found) } }
+        return .None
+    }
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        if first_exist(child) is .Some(found) { return .Some(found) }
+        at = child.end()
+    }
+    .None
+}
+
+/// The parts of an `unless` or an `in`, which Prism orders differently.
+priv fn in_parser_order(node: prism.Node) -> Vec<prism.Node> {
+    let parts: Vec<prism.Node> = []
+    if node.as_unless_node() is .Some(statement) {
+        parts.push(statement.predicate())
+        if statement.else_clause() is .Some(clause) { parts.push(clause.as_node()) }
+        if statement.statements() is .Some(body) { parts.push(body.as_node()) }
+    } else if node.as_in_node() is .Some(branch) {
+        // Prism has a pattern in its guard, after the condition.
+        let pattern = branch.pattern()
+        if pattern.as_if_node() is .Some(guard) {
+            if guard.statements() is .Some(guarded) { parts.push(guarded.as_node()) }
+            parts.push(guard.predicate())
+        } else if pattern.as_unless_node() is .Some(guard) {
+            if guard.statements() is .Some(guarded) { parts.push(guarded.as_node()) }
+            parts.push(guard.predicate())
+        } else {
+            parts.push(pattern)
+        }
+        if branch.statements() is .Some(body) { parts.push(body.as_node()) }
+    }
+    move parts
+}
+
+priv fn is_exist(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    (name == b"exist?" || name == b"exists?") && !call.is_safe_navigation() && call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"FileTest", b"File", b"Dir", b"Shell"])
+}
+
+/// Whether a `force: true`, or `force: false`, is anywhere in `node`.
+priv fn has_force(node: prism.Node, value: prism.Kind) -> bool {
+    for index: u32 in node.index()..node.end() {
+        if node.t.at(index).as_assoc_node() is .Some(pair) && pair.value().kind() == value && pair.key().as_symbol_node() is .Some(key) && key.unescaped() == b"force" { return true }
+    }
+    false
+}
+
+/// `autocorrectable?`
+priv fn is_correctable(file: rn.cops.FileContext, call: prism.CallNode, statement: Conditional) -> bool {
+    if statement.keyword is .Some(keyword) && keyword.as_slice() == b"elsif" { return false }
+    let .Some(end_keyword) = statement.end_keyword else { return true }
+    if !has_code_after(file.source.raw, end_keyword.end()) { return true }
+    if !(call.closing_loc() is .Some(closing) && closing.as_slice() == b")") || rn.cops.util.heredoc.contains_heredoc(call.as_node()) { return false }
+    !rn.cops.mixins.comments_help.contains_comment(file.parse, body_end(call), end_keyword.end())
+}
+
+priv fn has_code_after(source: [u8], at: u64) -> bool {
+    let next = rn.cops.util.skip_space_in_line(source, at)
+    next < source.len() && source[next] != '\n' && source[next] != '#'
+}
+
+/// Where the call ends, with its heredocs.
+priv fn body_end(call: prism.CallNode) -> u64 {
+    let end = rn.shapes.send_range(call).1
+    if rn.cops.util.heredoc.last_terminator(call.as_node()) is .Some((_, terminated)) { std.num.max(end, terminated) } else { end }
+}
+
+/// `autocorrect`: removes the check, and calls `FileUtils` unless the operation is
+/// forced already (`operation` is None).
+priv fn correction(file: rn.cops.FileContext, call: prism.CallNode, statement: Conditional, operation: Option<Operation>) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let keyword = if statement.keyword is .Some(keyword) { keyword.start() } else { 0 }
+    corrector.remove(keyword, statement.condition.location().end())?
+    if operation is .Some(operation) && call.receiver() is .Some(receiver) && call.message_loc() is .Some(selector) {
+        let class = rn.shapes.const_name_loc(receiver)
+        corrector.replace(class.start(), class.end(), "FileUtils")?
+        corrector.replace(selector.start(), selector.end(), operation.replacement(call.name().as_slice()))?
+        // `require_mode_keyword?`
+        let arguments = rn.cops.util.arguments.all(call)
+        if operation == .Make && arguments.len() == 2 && rn.shapes.is_global_const(receiver, [b"Dir"]) {
+            let mode = arguments[1].location()
+            corrector.insert_before(mode.start(), mode.end(), "mode: ")?
+        }
+    }
+    let .Some(end_keyword) = statement.end_keyword else {
+        let call_end = rn.shapes.send_range(call).1
+        corrector.remove(std.num.min(call_end, keyword), std.num.max(call_end, keyword))?
+        return .Ok(move corrector)
+    }
+    // `end_keyword_range`
+    let begin = body_end(call)
+    if rn.cops.mixins.comments_help.contains_comment(file.parse, begin, end_keyword.end()) { begin = end_keyword.start() }
+    corrector.remove(begin, end_keyword.end())?
+    .Ok(move corrector)
+}

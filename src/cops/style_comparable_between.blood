@@ -1,0 +1,119 @@
+namespace rn.cops.style_comparable_between
+
+pub const COP_NAME: str = "Style/ComparableBetween"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleComparableBetween), status: rn.cops.Status.Verified, notes: "Verified: 0 diffs (offenses, -a, -A) on spec corpus, 5 repos x src/default, full rubocop spec suite (mini corpus for -a/-A); scratch configs Safe/SafeAutoCorrect/AutoCorrect true/false, Ruby 2.7/3.4 (parser_prism), CRLF, ISO-8859-1, Shift_JIS, heredoc args, `&.`, numblock/itblock, anonymous forwarding, block pass; `value` is `(min_and_value & max_and_value).first` as upstream (`b <= a && a <= b` gives `b.between?(a, a)`)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let safe = options.corrects_safely()
+    .Ok(.StyleComparableBetween(Box.new(Configured { safe, engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config) })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.AndNode) {
+        let .Some(node) = nodes.node(id).as_and_node() else { continue }
+        let (.Some(left), .Some(right)) = (comparison(node.left()), comparison(node.right())) else { continue }
+        let options = rn.cops.style_redundant_self_assignment.parser_eq.Options { source: file.source.raw, path: file.path, engine: cop.engine, forwarding: forwarding_at(nodes, id) }
+        let .Some(prefer) = preferred(Side.new(left, options), Side.new(right, options), file.source) else { continue }
+        let (begin, end) = (node.location().start(), node.location().end())
+        let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(prefer))
+        let offense = rn.offense.Offense.new(COP_NAME, "Prefer `${prefer}` over logical comparison.", begin, end).corrected_by([move edit])
+        offense.correction_safe = cop.safe
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// `left >= right` or `left <= right`.
+@derive(Copy)
+struct Comparison {
+    left: prism.Node
+    right: prism.Node
+    is_greater: bool
+}
+
+/// `(send $_ {:>= :<=} $_)`
+priv fn comparison(node: prism.Node) -> Option<Comparison> {
+    let call = node.as_call_node()?
+    let is_greater = call.name().as_slice() == b">="
+    if !is_greater && call.name().as_slice() != b"<=" { return .None }
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return .None }
+    let left = call.receiver()?
+    let .Some(arguments) = call.arguments() else { return .Some(Comparison { left, right: call.block()?, is_greater }) }
+    if arguments.arguments().len() != 1 || call.block().is_some() { return .None }
+    .Some(Comparison { left, right: arguments.arguments().at(0), is_greater })
+}
+
+/// A comparison and the Parser nodes it compares.
+struct Side {
+    nodes: [prism.Node; 2]
+    values: [rn.cops.style_redundant_self_assignment.parser_eq.Val; 2]
+    is_greater: bool
+}
+
+priv fn Side.new(comparison: Comparison, options: rn.cops.style_redundant_self_assignment.parser_eq.Options) -> Side {
+    let values = [rn.cops.style_redundant_self_assignment.parser_eq.lower(options, comparison.left), rn.cops.style_redundant_self_assignment.parser_eq.lower(options, comparison.right)]
+    Side { nodes: [comparison.left, comparison.right], values, is_greater: comparison.is_greater }
+}
+
+/// The index of the operand that is at least the other.
+priv fn Side.greater(side: Side) -> u64 { if side.is_greater { 0 } else { 1 } }
+
+/// `value.between?(min, max)` if one side is `value >= min` and the other
+/// `value <= max`. Upstream tries both orders, but the second offense would
+/// repeat the first one's range.
+priv fn preferred(left: Side, right: Side, source: rn.source.SourceFile) -> Option<str> {
+    if left.values[left.greater()] == right.values[1 - right.greater()] { return between(left, right, source) }
+    if left.values[1 - left.greater()] == right.values[right.greater()] { return between(right, left, source) }
+    .None
+}
+
+priv fn between(min: Side, max: Side, source: rn.source.SourceFile) -> Option<str> {
+    // `(min_and_value & max_and_value).first`
+    let value: u64 = if max.values.any({ operand => operand == min.values[0] }) { 0 } else { 1 }
+    .Some("${node_source(min.nodes[value], source)}.between?(${bound(min, min, value, source)}, ${bound(max, min, value, source)})")
+}
+
+/// `(side - [value]).first || value`, the value being an operand of `min`.
+priv fn bound(side: Side, min: Side, value: u64, source: rn.source.SourceFile) -> str {
+    for i in 0..2u64 {
+        if side.values[i] != min.values[value] { return node_source(side.nodes[i], source) }
+    }
+    node_source(min.nodes[value], source)
+}
+
+priv fn node_source(node: prism.Node, source: rn.source.SourceFile) -> str {
+    let bytes: Vec<u8> = []
+    source.buffer_bytes(node.location().start(), node.location().end(), mut bytes)
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// `Options.forwarding` at a node: the anonymous parameters of the innermost
+/// method whose body holds it, none in the body of a class.
+priv fn forwarding_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
+    let scope = nodes.parent_node(id)
+    while scope is .Some(node) {
+        match node.kind() {
+            .DefNode => if node.as_def_node() is .Some(def) && is_in(id, def.body()) { return rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(def.parameters()) }
+            .ClassNode => if node.as_class_node() is .Some(class) && is_in(id, class.body()) { return 0 }
+            .SingletonClassNode => if node.as_singleton_class_node() is .Some(class) && is_in(id, class.body()) { return 0 }
+            .ModuleNode => return 0
+            _ => {}
+        }
+        scope = nodes.parent_node(node.index())
+    }
+    0
+}
+
+priv fn is_in(id: u32, body: Option<prism.Node>) -> bool { body is .Some(body) && id >= body.index() && id < body.end() }

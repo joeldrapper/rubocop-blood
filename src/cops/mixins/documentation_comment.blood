@@ -1,0 +1,167 @@
+/// `DocumentationComment`: whether a comment right above a node documents it.
+/// Which comments are the node's is up to the Parser gem
+/// (`Parser::Source::Comment.associate_by_identity`), so this reads Parser's
+/// nodes.
+namespace rn.cops.mixins.documentation_comment
+
+/// Ruby's `\s`.
+priv const SPACE: str = "[ \\t\\n\\x0B\\x0C\\r]"
+
+/// What tells the other comments from documentation.
+@derive(Copy)
+pub struct Patterns {
+    annotation: rn.cops.mixins.annotation_comment.AnnotationComment
+    /// `interpreter_directive_comment?`.
+    interpreter: rx.Regex
+}
+
+/// The patterns with the `Keywords` of `Style/CommentAnnotation`. `Regexp.union`
+/// raises for anything but strings.
+pub fn Patterns.configure(config: rn.config.config.Config) -> Result<Patterns, str> needs { rx.Cache } {
+    let .Some(annotations) = config.for_cop("Style/CommentAnnotation") else { return .Err("Style/CommentAnnotation has no configuration") }
+    let .Some(.Array(items)) = annotations.get("Keywords") else { return .Err("Style/CommentAnnotation Keywords is not an array") }
+    let keywords: Vec<str> = []
+    for item in items {
+        let .Some(keyword) = item.as_str() else { return .Err("Keywords item ${item.inspect()}") }
+        keywords.push(keyword.to_owned())
+    }
+    Patterns.new(keywords)
+}
+
+pub fn Patterns.new(keywords: [str]) -> Result<Patterns, str> needs { rx.Cache } {
+    .Ok(Patterns { annotation: rn.cops.mixins.annotation_comment.AnnotationComment.new(keywords)?, interpreter: rx.raw("^#${SPACE}*(?:frozen_string_literal|encoding):") })
+}
+
+/// `cop_config.fetch(key, [])`, as names.
+pub fn names(options: rn.config.config.CopConfig, key: str) -> Result<Vec<str>, str> {
+    match options.get(key) {
+        .None => .Ok([])
+        .Some(.Array(items)) => {
+            let names: Vec<str> = []
+            for item in items {
+                match item {
+                    .Str(name) | .Sym(name) => names.push(name.clone())
+                    _ => return .Err("${key} item ${item.inspect()}")
+                }
+            }
+            .Ok(move names)
+        }
+        .Some(value) => .Err("${key} ${value.inspect()}")
+    }
+}
+
+/// The comments of a file, and the node each belongs to.
+pub struct Comments {
+    patterns: Patterns
+    tree: view rn.cops.mixins.variable_force.Tree
+    source: view rn.source.SourceFile
+    list: Vec<rn.directives.comments.Comment>
+    /// The node of each comment, or 0.
+    owners: Vec<u64>
+}
+
+pub fn Comments.associate(patterns: Patterns, tree: rn.cops.mixins.variable_force.Tree, parse: prism.Tree, source: rn.source.SourceFile) -> Comments from { tree, source } {
+    let list = rn.directives.comments.comments(parse)
+    let owners: Vec<u64> = Vec.filled(list.len(), 0)
+    let comments = Comments { patterns, tree, source, list: move list, owners: move owners }
+
+    let associator = Associator { owners: move comments.owners, next: rn.cops.mixins.comment_association.directives(parse) }
+    if tree.root() is .Some(root) { associator.visit(tree, comments.list, source.line_index(), root) }
+    comments.owners = move associator.owners
+    move comments
+}
+
+/// `Parser::Source::Comment::Associator`, which gives the comments out in order.
+struct Associator {
+    owners: Vec<u64>
+    /// The first comment without a node yet.
+    next: u64
+}
+
+/// `n` gets the comments before it, unless it is a `begin`, and those left over
+/// inside it and after it on its last line.
+priv fn Associator.visit(mut associator: Associator, tree: rn.cops.mixins.variable_force.Tree, comments: [rn.directives.comments.Comment], lines: rn.source.LineIndex, n: u64) {
+    let (begin, end) = tree.range(n)
+    if tree.kind(n) != .Begin { associator.give_up_to(n, comments, begin) }
+    if associator.next == comments.len() { return }
+    let last_line = lines.line_of(end)
+    if lines.line_of(comments[associator.next].begin) > last_line && !is_heredoc(tree, n) { return }
+    if cbase(tree, n) is .Some(cbase) {
+        // The tree has no node for it, but it gets comments as others do.
+        let line = lines.line_of(cbase.end())
+        while associator.next < comments.len() && lines.line_of(comments[associator.next].begin) <= line { associator.give(0) }
+    }
+
+    // `children_in_source_order`, of those with a location.
+    let children: Vec<u64> = []
+    let child = n + 1
+    while child < tree.end(n) {
+        let (from, to) = tree.range(child)
+        if from < to || tree.kind(child) != .Args { children.push(child) }
+        child = tree.end(child)
+    }
+    children.sort_by_key({ child => tree.range(child).0 })
+    for child in children {
+        if associator.next == comments.len() { return }
+        associator.visit(tree, comments, lines, child)
+    }
+
+    associator.give_up_to(n, comments, end)
+    while associator.next < comments.len() && lines.line_of(comments[associator.next].begin) == last_line { associator.give(n) }
+}
+
+/// Gives `n` the comments that end by `at`.
+priv fn Associator.give_up_to(mut associator: Associator, n: u64, comments: [rn.directives.comments.Comment], at: u64) {
+    while associator.next < comments.len() && comments[associator.next].end <= at { associator.give(n) }
+}
+
+priv fn Associator.give(mut associator: Associator, n: u64) {
+    associator.owners[associator.next] = n
+    associator.next += 1
+}
+
+/// The `::` of the constant `::Name`.
+priv fn cbase(tree: rn.cops.mixins.variable_force.Tree, n: u64) -> Option<prism.Location> {
+    if tree.kind(n) != .Other { return .None }
+    let path = tree.prism(n)?.as_constant_path_node()?
+    if path.parent().is_some() { return .None }
+    .Some(path.delimiter_loc())
+}
+
+/// Whether `loc` is a `Map::Heredoc`.
+priv fn is_heredoc(tree: rn.cops.mixins.variable_force.Tree, n: u64) -> bool {
+    if tree.kind(n) != .Other { return false }
+    tree.prism(n) is .Some(node) && rn.cops.util.heredoc.heredoc(node).is_some()
+}
+
+/// The line a comment starts on.
+pub fn Comments.line(comments: Comments, comment: u64) -> u64 { comments.source.line_index().line_of(comments.list[comment].begin) }
+
+/// `Comment#text`, in UTF-8 as Parser's buffer has it.
+pub fn Comments.text(comments: Comments, comment: u64) -> str { comments.source.decode_bytes(comments.list[comment].text(comments.source.raw)) }
+
+/// The first of `n`'s comments.
+pub fn Comments.first(comments: Comments, n: u64) -> Option<u64> { comments.owners.find_index({ owner => owner == n }) }
+
+/// `documentation_comment?`: whether `n` has comments above it, the last one on
+/// the line before, and one of them is documentation.
+pub fn Comments.document(comments: Comments, n: u64) -> bool needs { rx.Cache } {
+    let (begin, _) = comments.tree.range(n)
+    let line = comments.source.line_index().line_of(begin)
+    let at = comments.list.view_of().partition_point({ comment => comment.end <= begin })
+    let is_last = true
+    while at > 0 && comments.owners[at - 1] == n {
+        at -= 1
+        let above = comments.line(at)
+        if above >= line { continue }
+        if is_last && above + 1 != line { return false }
+        is_last = false
+        if comments.patterns.is_documentation(comments.text(at)) { return true }
+    }
+    false
+}
+
+priv fn Patterns.is_documentation(patterns: Patterns, text: str) -> bool needs { rx.Cache } {
+    !(patterns.annotation.split(text) is .Some(parts) && parts.is_annotation()) && !patterns.interpreter.is_match(text)
+        && !rn.directives.directive.DirectiveComment.new(.None, std.bytes.of_str(text), 0).is_directive()
+}

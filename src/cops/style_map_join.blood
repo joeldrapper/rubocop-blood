@@ -1,0 +1,70 @@
+namespace rn.cops.style_map_join
+
+pub const COP_NAME: str = "Style/MapJoin"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMapJoin), notes: "Verified against 1.92.3: 0 diffs (offenses, -a, -A) on spec corpus and full corpus (src+default); native without the bridge. Earlier: ~100 adversarial inputs at Ruby 2.6/3.3/3.4/4.0 and both parser engines (numblock by target Ruby; itblock only on parser_prism >= 3.4; `|x,|`; op-assign `join`; multiline receivers). Quirk kept: a receiver ending on an earlier line is cut from its end, so a comment between it and `.map` is removed too" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMapJoin(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7, it_block: config.it_block() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether Parser gives blocks that read `_1` their own type.
+    numblock: bool
+    /// The same for `it` (`Config#it_block`).
+    it_block: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for chain in rn.cops.util.map_chain.find(file.nodes(), b"join") {
+        if cop.check(chain, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, chain: rn.cops.util.map_chain.MapChain, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let map = chain.map
+    let converts = match rn.shapes.literal_block(map) {
+        .Some(block) => cop.converts_argument(block)
+        .None => map.block()?.as_block_argument_node()?.expression()?.as_symbol_node()?.unescaped() == b"to_s"
+    }
+    if !converts { return .None }
+
+    let removal = match map.receiver() {
+        .Some(receiver) => rn.offense.Edit.remove(receiver_end(receiver, map.call_operator_loc()?.start(), source), map.location().end())
+        .None => rn.offense.Edit.remove(map.location().start(), chain.dot?.end())
+    }
+    let selector = map.message_loc()?
+    let message = "Remove redundant `${std.text.from_utf8_lossy(selector.as_slice())}(&:to_s)` before `join`."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, selector.start(), selector.end()).corrected_by([move removal]))
+}
+
+/// Where the removal of `.map(&:to_s)` begins: with the line break when the dot is
+/// on a line of its own.
+priv fn receiver_end(receiver: prism.Node, dot: u64, source: rn.source.SourceFile) -> u64 {
+    let end = receiver.location().end()
+    if rn.cops.util.line0(source, end) < rn.cops.util.line0(source, dot) { end } else { dot }
+}
+
+/// Whether the block is `{ |x| x.to_s }`, or the same with `_1` or `it`.
+priv fn Configured.converts_argument(cop: Configured, block: prism.BlockNode) -> bool {
+    let (.Some(parameters), .Some(subject)) = (block.parameters(), to_s_receiver(block)) else { return false }
+    match parameters.kind() {
+        .NumberedParametersNode => cop.numblock && parameters.as_numbered_parameters_node() is .Some(numbered) && numbered.maximum() == 1 && rn.cops.util.block_parameter.reads(subject, b"_1")
+        .ItParametersNode => cop.it_block && subject.kind() == .ItLocalVariableReadNode
+        _ => rn.cops.util.block_parameter.only(block) is .Some(parameter) && parameter.as_required_parameter_node() is .Some(required) && rn.cops.util.block_parameter.reads(subject, required.name().as_slice())
+    }
+}
+
+/// The receiver of the `to_s` that is a block's whole body.
+priv fn to_s_receiver(block: prism.BlockNode) -> Option<prism.Node> {
+    let statements = block.body()?.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let call = statements.at(0).as_call_node()?
+    if call.name().as_slice() != b"to_s" || call.is_safe_navigation() || call.arguments().is_some() || call.block().is_some() { return .None }
+    call.receiver()
+}

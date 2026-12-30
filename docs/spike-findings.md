@@ -1,5 +1,7 @@
 # Milestone 0: spike findings
 
+> Written about the original Rust spike, and kept as a record.
+
 2026-11-19. Upstream: RuboCop 1.92.3 (proposed pin). Machine: 4-core cloud
 container, 15 GB RAM, Ruby 3.3.6 (no YJIT), Rust 1.97, `ruby-prism` 2.1.0.
 

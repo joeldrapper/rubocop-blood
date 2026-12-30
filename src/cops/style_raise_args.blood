@@ -1,0 +1,199 @@
+namespace rn.cops.style_raise_args
+
+pub const COP_NAME: str = "Style/RaiseArgs"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRaiseArgs), notes: "spec corpus, 10 repos (own/default config), EnforcedStyle compact, AllowedCompactTypes (exploded and compact): 0 diffs; autocorrect -a/-A on rails/mastodon/discourse (default and compact) and specs -A: 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let is_compact = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "compact" => true
+        "exploded" => false
+        style => return .Err("unsupported EnforcedStyle ${style}")
+    }
+    .Ok(.StyleRaiseArgs(Box.new(Configured { is_compact, allowed_types: allowed_types(options) })))
+}
+
+/// `Array(cop_config['AllowedCompactTypes'])`, without what equals no
+/// `const_name`. A `nil` does: that of an exception that is no constant.
+priv fn allowed_types(options: rn.config.config.CopConfig) -> Vec<Option<str>> {
+    let types: Vec<Option<str>> = []
+    let .Some(list) = options.get("AllowedCompactTypes") else { return [] }
+    for value in list.to_array() {
+        match value {
+            .Str(name) => types.push(.Some(name.clone()))
+            .Nil => types.push(.None)
+            _ => {}
+        }
+    }
+    move types
+}
+
+pub struct Configured {
+    is_compact: bool
+    allowed_types: Vec<Option<str>>
+}
+
+/// A receiverless `raise` or `fail`.
+@derive(Copy)
+priv struct Raise {
+    id: u32
+    call: prism.CallNode
+    method: view str
+    nodes: rn.cops.nodes.NodeIndex
+    source: view rn.source.SourceFile
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    // Where the arguments of the last corrected raise end. A raise among them
+    // is reported but not corrected (`inside_corrected_raise?`).
+    let ignored_until: u32 = 0
+    for (id, call) in nodes.calls_to([b"raise", b"fail"]) {
+        if call.receiver().is_some() { continue }
+        let name = call.name().as_slice()
+        let method = if name == b"raise" { "raise" } else if name == b"fail" { "fail" } else { continue }
+        let raise = Raise { id, call, method, nodes, source: file.source }
+        let correctable = id >= ignored_until
+        let .Some(offense) = (if cop.is_compact { raise.check_compact(correctable) } else { cop.check_exploded(raise, correctable) }) else { continue }
+        // `add_offense` runs the block, which ignores the node, only on
+        // enabled lines.
+        if correctable && file.enabled_lines(COP_NAME, offense.begin, offense.end) { ignored_until = raise.arguments_end() }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// Where the arguments and `&block` end. A literal block is no part of the
+/// `send`.
+priv fn Raise.arguments_end(raise: Raise) -> u32 {
+    if rn.shapes.literal_block(raise.call) is .Some(block) { block.as_node().index() } else { raise.nodes.end(raise.id) }
+}
+
+/// `check_compact`
+priv fn Raise.check_compact(raise: Raise, correctable: bool) -> Option<rn.offense.Offense> {
+    let arguments = rn.cops.util.parser_eq.parser_args(raise.call.arguments(), raise.call.block())
+    if arguments.len() < 2 { return .None }
+    let exception = arguments[0]
+    if takes_hash(exception) || (new_call(exception) is .Some(call) && rn.shapes.has_parser_args(call)) { return .None }
+    let (begin, end) = rn.shapes.send_range(raise.call)
+    let offense = rn.offense.Offense.new(COP_NAME, "Provide an exception object as an argument to `${raise.method}`.", begin, end)
+    // More than one message argument has no compact form.
+    if !correctable || arguments.len() > 2 { return .Some(move offense) }
+    let class = if new_call(exception) is .Some(call) { call.receiver()?.location() } else { exception.location() }
+    let message = arguments[1].location()
+    if is_parenthesized(raise.call) && rn.cops.util.heredoc.contains_heredoc(arguments[1]) {
+        let corrector = rn.corrector.Corrector.new(raise.source.raw.len())
+        let _ = corrector.replace(class.end(), message.start(), ".new(")
+        let _ = corrector.insert_after(message.start(), message.end(), ")")
+        return .Some(offense.corrected_with(move corrector))
+    }
+    let compact = "${raise.source.text(class.start(), class.end())}.new(${raise.source.text(message.start(), message.end())})"
+    .Some(offense.corrected_by([raise.rewrite(compact)]))
+}
+
+/// `check_exploded`
+priv fn Configured.check_exploded(cop: Configured, raise: Raise, correctable: bool) -> Option<rn.offense.Offense> {
+    if rn.cops.util.arguments.count(raise.call) != 1 { return .None }
+    let call = new_call(raise.call.arguments()?.arguments().first()?)?
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.len() > 1 || (arguments.len() == 1 && is_acceptable(arguments[0].kind())) { return .None }
+    let class = call.receiver()?
+    if cop.allowed_types.contains(const_name(class)) { return .None }
+    let (begin, end) = rn.shapes.send_range(raise.call)
+    let offense = rn.offense.Offense.new(COP_NAME, "Provide an exception class and message as arguments to `${raise.method}`.", begin, end)
+    if !correctable { return .Some(move offense) }
+    let class = class.location()
+    let class_name = raise.source.text(class.start(), class.end())
+    if arguments.is_empty() { return .Some(offense.corrected_by([raise.rewrite(class_name)])) }
+    let message = arguments[0].location()
+    if rn.cops.util.heredoc.contains_heredoc(arguments[0]) && (is_parenthesized(raise.call) || !raise.requires_parens()) {
+        let corrector = rn.corrector.Corrector.new(raise.source.raw.len())
+        let _ = corrector.replace(class.end(), message.start(), ", ")
+        if call.closing_loc() is .Some(closing) { let _ = corrector.remove(closing.start(), closing.end()) }
+        return .Some(offense.corrected_with(move corrector))
+    }
+    .Some(offense.corrected_by([raise.rewrite("${class_name}, ${raise.source.text(message.start(), message.end())}")]))
+}
+
+/// The raise with other arguments.
+priv fn Raise.rewrite(raise: Raise, arguments: str) -> rn.offense.Edit {
+    let (begin, end) = rn.shapes.send_range(raise.call)
+    let text = if raise.requires_parens() { "${raise.method}(${arguments})" } else { "${raise.method} ${arguments}" }
+    rn.offense.Edit.replace(begin, end, std.bytes.of_str(text))
+}
+
+/// `requires_parens?`, and a raise that has them keeps them.
+priv fn Raise.requires_parens(raise: Raise) -> bool {
+    if is_parenthesized(raise.call) { return true }
+    // The parent of a raise with a literal block is the `block`.
+    if rn.shapes.literal_block(raise.call).is_some() { return false }
+    let nodes = raise.nodes
+    let .Some(parent) = nodes.parent(raise.id) else { return false }
+    match nodes.kind(parent) {
+        .AndNode | .OrNode | .ArrayNode | .AssocNode | .RescueNode => true
+        .ArgumentsNode => nodes.parent(parent) is .Some(call) && is_call(nodes, call)
+        .StatementsNode => {
+            // Parser has no node for a lone statement.
+            let is_alone = nodes.node(parent).as_statements_node() is .Some(statements) && statements.body().len() == 1
+            is_alone && nodes.parent(parent) is .Some(owner) && is_ternary_or_endless(nodes, owner)
+        }
+        _ => is_call(nodes, parent) || is_ternary_or_endless(nodes, parent)
+    }
+}
+
+/// `call_type?` and the like. The `=~` of a `match_with_lvasgn`, which is not
+/// entered, is no call.
+priv fn is_call(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    match nodes.kind(id) {
+        .CallNode => nodes.entered(id)
+        .SuperNode | .YieldNode => true
+        .IndexAndWriteNode | .IndexOrWriteNode | .IndexOperatorWriteNode | .IndexTargetNode => true
+        _ => false
+    }
+}
+
+/// Whether the node is a ternary, the `:` of one or an endless `def`.
+priv fn is_ternary_or_endless(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let node = nodes.node(id)
+    match node.kind() {
+        .IfNode => rn.cops.util.conditional.is_ternary(node)
+        .ElseNode => nodes.parent_node(id) is .Some(owner) && rn.cops.util.conditional.is_ternary(owner)
+        .DefNode => node.as_def_node() is .Some(def) && def.equal_loc().is_some()
+        _ => false
+    }
+}
+
+/// Whether the first argument of a `send` is a hash.
+priv fn takes_hash(node: prism.Node) -> bool {
+    rn.shapes.plain_send(node) is .Some(call)
+        && call.arguments() is .Some(arguments)
+        && arguments.arguments().first() is .Some(first)
+        && first.kind() is .HashNode | .KeywordHashNode
+}
+
+/// `use_new_method?`: `(send !nil? :new ...)`
+priv fn new_call(node: prism.Node) -> Option<prism.CallNode> {
+    let call = rn.shapes.plain_send(node)?
+    if call.name().as_slice() == b"new" && call.receiver().is_some() { .Some(call) } else { .None }
+}
+
+
+/// `ACCEPTABLE_ARG_TYPES`
+priv fn is_acceptable(kind: prism.Kind) -> bool {
+    kind is .HashNode | .KeywordHashNode | .SplatNode | .ForwardingArgumentsNode
+}
+
+/// `Node#const_name`: the scope of `foo::Bar` is empty.
+priv fn const_name(node: prism.Node) -> Option<str> {
+    if node.as_constant_read_node() is .Some(constant) { return .Some(std.text.from_utf8_lossy(constant.name().as_slice())) }
+    let path = node.as_constant_path_node()?
+    let name = if path.name() is .Some(name) { std.text.from_utf8_lossy(name.as_slice()) } else { "" }
+    let .Some(scope) = path.parent() else { return .Some(move name) }
+    .Some("${const_name(scope) ?? ""}::${name}")
+}
+
+/// `parenthesized?`: `loc.end` is `)`.
+priv fn is_parenthesized(call: prism.CallNode) -> bool { call.closing_loc() is .Some(closing) && closing.as_slice() == b")" }

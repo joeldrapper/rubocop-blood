@@ -1,0 +1,66 @@
+namespace rn.cops.layout_line_length
+
+test "heredoc end line cuts lines" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let long = "z".repeat(30)
+        let options = "  Max: 20\n  AllowHeredoc: false\n"
+        // A heredoc on the last code line: `lines` stops at its `__END__`,
+        // and a breakable call further down raises (even with no long line).
+        let (lines, errors) = run("foo(<<~X)\n  ${long}\n__END__\n  #{bar(a, b)} ${long}\n  #{[1]}\nX\n", options)
+        assert lines == [2]
+        assert errors == [("NoMethodError", 4, 4)]
+        let (lines, errors) = run("foo(<<~X)\n__END__\n  #{{a: 1, b: 2}}\nX\n", options)
+        assert lines.is_empty()
+        assert errors == [("NoMethodError", 3, 4)]
+        // Code after the heredoc: no cut.
+        let (lines, errors) = run("foo(<<~X)\n__END__\n  #{bar(a, b)} ${long}\nX\ny\n", options)
+        assert lines == [3]
+        assert errors.is_empty()
+        // A real data section.
+        let (lines, errors) = run("x\n__END__\n${long}\n", options)
+        assert lines.is_empty() && errors.is_empty()
+    }
+}
+
+test "binary high bytes in no character class" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // As Ruby matching an ASCII-8BIT line: a high byte is neither a
+        // control nor a printable character.
+        let source: [u8; 65] = b"# encoding: binary\nx = \"\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\"\ny = 'aaaaaaaaaaaaaaaa'\n"
+        assert run_patterns(source, "['[[:cntrl:]]']") == ([2, 3], [])
+        assert run_patterns(source, "['[^[:print:]]']") == ([3], [])
+        assert run_patterns(source, "['[^\\x00-\\x7f]']") == ([3], [])
+        // A pattern only regexp comments make look fixed-UTF-8 is not.
+        assert run_patterns(source, "['(?#\\p{L})[^\\x00-\\x7f]']") == ([3], [])
+    }
+}
+
+test "binary high bytes and fixed utf8 patterns" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // `match?` raises on the first long line with high bytes; earlier
+        // offenses stay, later lines go unchecked.
+        let source: [u8; 88] = b"# encoding: binary\nz = 'aaaaaaaaaaaaaaaa'\nx = \"\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\"\ny = 'aaaaaaaaaaaaaaaa'\n"
+        assert run_patterns(source, "['\\p{Cc}']") == ([2], ["Encoding::CompatibilityError"])
+        assert run_patterns(source, "['\\u00e9']") == ([2], ["Encoding::CompatibilityError"])
+        // Patterns are tried in order: one that matches first exempts the
+        // line, and an ASCII-only line matches a fixed pattern as usual.
+        assert run_patterns(source, "['x =', '\\p{Cc}']") == ([2, 4], [])
+        assert run_patterns(source, "['y =', '\\p{Cc}']") == ([2], ["Encoding::CompatibilityError"])
+    }
+}
+
+/// The 1-based lines of the offenses, and the cop errors' classes, for
+/// `source` with `AllowedPatterns` (YAML) and Max 18.
+priv fn run_patterns(source: [u8], patterns: str) -> (Vec<u64>, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let (lines, errors) = run(source, "  Max: 18\n  AllowedPatterns: ${patterns}\n")
+    (move lines, [class.clone() for (class, _, _) in errors])
+}
+
+/// Offense lines and `(class, line, column)` of the errors with these options
+/// (indented YAML).
+priv fn run(source: [u8], options: str) -> (Vec<u64>, Vec<(str, u64, u64)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let done = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\nLayout/LineLength:\n${options}", COP_NAME, source)
+    let index = rn.source.LineIndex.new(source)
+    let lines = [index.line_of(offense.begin) + 1 for offense in done.offenses]
+    (move lines, [(error.class.clone(), error.line ?? 0, error.column ?? 0) for error in done.errors])
+}

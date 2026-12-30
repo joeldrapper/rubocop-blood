@@ -1,0 +1,301 @@
+/// Which text of a regexp or command the Parser gem has a `str` for. It leaves
+/// some of it out, so a line continuation there is not in any literal.
+namespace rn.cops.layout_line_continuation_spacing.parser_gem
+
+/// The ranges of the `str` children of a regexp or command.
+pub fn text_ranges(raw: [u8], opening: [u8], parts: [rn.cops.layout_line_continuation_spacing.Part]) -> Vec<(u64, u64)> {
+    if opening.starts_with(b"<<~") && parts.len() > 0 { return squiggly_ranges(raw, parts) }
+    // The lexer drops line continuations and makes no `str` of an empty
+    // buffer, but keeps the buffer's start. The next `str` thus begins at the
+    // first dropped continuation, even across an interpolation.
+    let ranges: Vec<(u64, u64)> = []
+    let pending: Option<u64> = .None
+    for part in parts {
+        if part.text.is_none() || part.begin == part.end { continue }
+        if only_continuations(raw[part.begin..part.end]) {
+            pending = .Some(pending ?? part.begin)
+        } else {
+            ranges.push((pending.take() ?? part.begin, part.end))
+        }
+    }
+    move ranges
+}
+
+/// The Parser gem's buffer reads a CRLF as LF.
+priv fn only_continuations(text: [u8]) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at..].starts_with(b"\\\n") {
+            at += 2
+        } else if text[at..].starts_with(b"\\\r\n") {
+            at += 3
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// A stretch of a heredoc that the lexer emits as one `str`.
+@derive(Copy)
+priv struct Segment {
+    begin: u64
+    end: u64
+    /// An interpolation comes right before it.
+    interrupted: bool
+}
+
+/// For a `<<~` command the lexer keeps a line continuation in its buffer, which
+/// it flushes at each real line end and interpolation. The builder drops each
+/// `str` that `Lexer::Dedenter` empties.
+priv fn squiggly_ranges(raw: [u8], parts: [rn.cops.layout_line_continuation_spacing.Part]) -> Vec<(u64, u64)> {
+    let (segments, level) = segments_of(raw, parts)
+    let ranges: Vec<(u64, u64)> = []
+    let at_line_begin = true
+    for segment in segments {
+        if segment.interrupted { at_line_begin = false }
+        let value = unescape(raw[segment.begin..segment.end])
+        if level is .Some(width) { value = dedent(value, width, at_line_begin) }
+        at_line_begin = value.len() > 0 && value[value.len() - 1] == '\n'
+        if !value.is_empty() { ranges.push((segment.begin, segment.end)) }
+    }
+    move ranges
+}
+
+/// The segments, and the smallest indentation of a line that a real line end
+/// comes before (`infer_indent_level`).
+priv fn segments_of(raw: [u8], parts: [rn.cops.layout_line_continuation_spacing.Part]) -> (Vec<Segment>, Option<u64>) {
+    let segments: Vec<Segment> = []
+    let level: Option<u64> = .None
+    let end = parts[parts.len() - 1].end
+    let at = rn.cops.util.line_start(raw, parts[0].begin)
+    let begin = at
+    let interrupted = false
+    // The part to look for next, and the indentation while it is measured.
+    let next: u64 = 0
+    let indent: Option<u64> = .Some(0)
+    while at < end {
+        while next < parts.len() && (parts[next].text.is_some() || parts[next].begin < at) { next += 1 }
+        if next < parts.len() && parts[next].begin == at {
+            if indent.take() is .Some(width) { level = .Some(std.num.min(level ?? width, width)) }
+            if begin < at { segments.push(Segment { begin, end: at, interrupted }) }
+            interrupted = true
+            at = parts[next].end
+            begin = at
+            continue
+        }
+        if indent is .Some(width) {
+            match raw[at] {
+                ' ' => indent = .Some(width + 1)
+                '\t' => indent = .Some(width + 8 - width % 8)
+                '\n' => indent = .None
+                '\r' if breaks_line(raw, at) => {}
+                _ => {
+                    level = .Some(std.num.min(level ?? width, width))
+                    indent = .None
+                }
+            }
+        }
+        if raw[at] == '\\' {
+            at += if raw[at..].starts_with(b"\\\r\n") { 3 } else { 2 }
+            continue
+        }
+        at += 1
+        if raw[at - 1] == '\n' {
+            segments.push(Segment { begin, end: at, interrupted })
+            begin = at
+            interrupted = false
+            indent = .Some(0)
+        }
+    }
+    if begin < at { segments.push(Segment { begin, end: std.num.min(at, end), interrupted }) }
+    (move segments, level)
+}
+
+/// Whether only CRs separate the byte `at` from a line break.
+priv fn breaks_line(raw: [u8], at: u64) -> bool {
+    let end = at
+    while end < raw.len() && raw[end] == '\r' { end += 1 }
+    end < raw.len() && raw[end] == '\n'
+}
+
+/// `Parser::Lexer::Dedenter#dedent`.
+priv fn dedent(text: [u8], level: u64, at_line_begin: bool) -> Vec<u8> {
+    // `text.split("\\\n")`, which drops empty fields from the end.
+    let lines: Vec<[u8]> = []
+    let from: u64 = 0
+    while from <= text.len() {
+        let to = std.bytes.find(text, from, text.len(), b"\\\n")
+        lines.push(text[from..to])
+        from = to + 2
+    }
+    while lines.len() > 0 && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    // A lone line keeps its continuation.
+    if lines.len() == 1 { lines = [text] }
+    let out: Vec<u8> = []
+    for i in 0..lines.len() {
+        let skipped = if i == 0 && !at_line_begin { 0 } else { indentation(lines[i], level) }
+        out.push_bytes(lines[i][skipped..])
+    }
+    move out
+}
+
+/// How many of the line's first bytes make up at most `level` columns.
+priv fn indentation(line: [u8], level: u64) -> u64 {
+    let count: u64 = 0
+    let columns: u64 = 0
+    while count < line.len() && columns < level {
+        if line[count] == ' ' {
+            columns += 1
+        } else if line[count] == '\t' && 8 * (count / 8 + 1) <= level {
+            columns += 8
+        } else {
+            break
+        }
+        count += 1
+    }
+    count
+}
+
+/// The text with its escapes decoded, but a line continuation kept as a
+/// backslash and LF.
+priv fn unescape(source: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(source.len())
+    let at: u64 = 0
+    while at < source.len() {
+        let rest = source[at..]
+        if rest.starts_with(b"\r\n") {
+            out.push('\n')
+            at += 2
+        } else if rest.starts_with(b"\\\n") {
+            out.push_bytes(b"\\\n")
+            at += 2
+        } else if rest.starts_with(b"\\\r\n") {
+            out.push_bytes(b"\\\n")
+            at += 3
+        } else if rest[0] == '\\' {
+            at = unescape_one(source, at, mut out)
+        } else {
+            out.push(rest[0])
+            at += 1
+        }
+    }
+    move out
+}
+
+/// Decodes the double-quoted escape whose backslash is at `at` and returns
+/// where it ends.
+priv fn unescape_one(source: [u8], at: u64, mut out: Vec<u8>) -> u64 {
+    if at + 1 == source.len() {
+        out.push('\\')
+        return at + 1
+    }
+    let letter = source[at + 1]
+    let argument = source[at + 2..]
+    if simple_escape(letter) is .Some(byte) {
+        out.push(byte)
+        return at + 2
+    }
+    match letter {
+        'x' => {
+            let (value, end) = number(source, at + 2, 2, 16)
+            out.push(value.to_u8())
+            end
+        }
+        digit if digit >= '0' && digit <= '7' => {
+            let (value, end) = number(source, at + 1, 3, 8)
+            out.push((value & 0xff).to_u8())
+            end
+        }
+        'u' if argument.starts_with(b"{") => unescape_scalars(source, at + 3, mut out)
+        'u' => {
+            let (scalar, end) = number(source, at + 2, 4, 16)
+            push_scalar(scalar, mut out)
+            end
+        }
+        'c' => unescape_control(source, at + 2, mut out)
+        'C' if argument.starts_with(b"-") => unescape_control(source, at + 3, mut out)
+        'M' if argument.starts_with(b"-") => {
+            let (byte, end) = operand(source, at + 3)
+            out.push((byte ?? 0) | 0x80)
+            end
+        }
+        _ => {
+            // Any other character stands for itself.
+            let length: u64 = if letter < 0xc0 || letter > 0xf7 { 1 } else if letter < 0xe0 { 2 } else if letter < 0xf0 { 3 } else { 4 }
+            let end = std.num.min(at + 1 + length, source.len())
+            out.push_bytes(source[at + 1..end])
+            end
+        }
+    }
+}
+
+priv fn simple_escape(letter: u8) -> Option<u8> {
+    match letter {
+        'a' => .Some(0x07)
+        'b' => .Some(0x08)
+        'e' => .Some(0x1b)
+        'f' => .Some(0x0c)
+        'n' => .Some('\n')
+        'r' => .Some('\r')
+        's' => .Some(' ')
+        't' => .Some('\t')
+        'v' => .Some(0x0b)
+        _ => .None
+    }
+}
+
+/// Up to `max` digits from `at`: their value, and where they end.
+priv fn number(source: [u8], at: u64, max: u64, radix: u32) -> (u32, u64) {
+    let value: u32 = 0
+    let end = at
+    while end < source.len() && end < at + max {
+        let digit = digit_value(source[end])
+        if digit >= radix { break }
+        value = value * radix + digit
+        end += 1
+    }
+    (value, end)
+}
+
+priv fn digit_value(byte: u8) -> u32 {
+    if std.text.is_ascii_digit(byte) { return (byte - '0').to_u32() }
+    let letter = byte | 0x20
+    if letter >= 'a' && letter <= 'f' { (letter - 'a').to_u32() + 10 } else { 0xff }
+}
+
+/// The inside of `\u{20 9}`, from `start`.
+priv fn unescape_scalars(source: [u8], start: u64, mut out: Vec<u8>) -> u64 {
+    let at = start
+    loop {
+        while at < source.len() && (source[at] == ' ' || source[at] == '\t') { at += 1 }
+        if at == source.len() { return at }
+        if source[at] == '}' { return at + 1 }
+        let (scalar, end) = number(source, at, 6, 16)
+        if end == at { return at }
+        push_scalar(scalar, mut out)
+        at = end
+    }
+}
+
+priv fn push_scalar(scalar: u32, mut out: Vec<u8>) {
+    let valid = scalar < 0xd800 || (scalar > 0xdfff && scalar <= 0x10ffff)
+    let _ = out.push_scalar(if valid { scalar } else { 'x' })
+}
+
+/// The target at `at` of a `\cX` or `\C-X`.
+priv fn unescape_control(source: [u8], at: u64, mut out: Vec<u8>) -> u64 {
+    let (byte, end) = operand(source, at)
+    out.push(if byte == .Some('?') { 0x7f } else { (byte ?? 0) & 0x9f })
+    end
+}
+
+/// The first byte of the character a control or meta escape applies to, itself
+/// perhaps an escape, and where that ends.
+priv fn operand(source: [u8], at: u64) -> (Option<u8>, u64) {
+    if at >= source.len() { return (.None, at) }
+    if source[at] != '\\' { return (.Some(source[at]), at + 1) }
+    let decoded: Vec<u8> = []
+    let end = unescape_one(source, at, mut decoded)
+    (if decoded.is_empty() { .None } else { .Some(decoded[0]) }, end)
+}

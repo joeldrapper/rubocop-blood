@@ -1,0 +1,192 @@
+// Cases from upstream's specs (comment_config_spec.rb,
+// redundant_cop_disable_directive_spec.rb), expected values checked
+// against `rubocop _1.92.3_`.
+
+namespace rn.directives
+
+priv fn build(src: str, path: str, config: rn.directives.registry.StaticConfig) -> Result<rn.directives.comment_config.CommentConfig, rn.directives.names.AmbiguousCopName> needs { prism.C } {
+    let parse = prism.parse(src, prism.Version.Latest)
+    rn.directives.comment_config.CommentConfig.new(src, parse, rn.directives.comments.comments(parse), path, rn.directives.registry.CopIndex.rubocop_1_92_3(), config)
+}
+
+priv fn directives_of(src: str, config: rn.directives.registry.StaticConfig) -> rn.directives.comment_config.CommentConfig needs { prism.C } {
+    match move build(src, "t.rb", config) {
+        .Ok(file) => file
+        .Err(e) => rn.testing.broken(e.message.clone())
+    }
+}
+
+priv fn defaults() -> rn.directives.registry.StaticConfig { rn.directives.registry.StaticConfig.rubocop_1_92_3() }
+
+/// 1-based lines, of the first `count`, on which `cop` is disabled.
+priv fn disabled_lines(file: rn.directives.comment_config.CommentConfig, cop: str, count: u64) -> Vec<u64> {
+    [line0 + 1 for line0 in 0..count if !file.cop_enabled_at_line(cop, line0)]
+}
+
+test "disable and enable ranges" {
+    provide { prism.C } {
+        let src = "# rubocop:disable Metrics/MethodLength with a comment why\ndef some_method\n  puts 'foo'\nend\n# rubocop:enable Metrics/MethodLength\n\n# rubocop:disable all\nsome_method\n# rubocop:enable all\n# rubocop:disable Layout/LineLength\nx = 1\ny = 2 # rubocop:disable Style/NumericLiterals\n# rubocop:enable Layout/LineLength\n"
+        let file = directives_of(src, defaults())
+        assert disabled_lines(file, "Metrics/MethodLength", 14) == [1, 2, 3, 4, 5, 7, 8, 9]
+        assert disabled_lines(file, "Layout/LineLength", 14) == [7, 8, 9, 10, 11, 12, 13]
+        assert disabled_lines(file, "Style/NumericLiterals", 14) == [7, 8, 9, 12]
+        assert disabled_lines(file, "Lint/Syntax", 14).is_empty()
+    }
+}
+
+test "disable-next scopes to a statement" {
+    provide { prism.C } {
+        let src = "# rubocop:disable-next Style/For -- why\nfoo(\n  1\n)\nbar\n# rubocop:disable-next Style/For\n\nbaz\n"
+        let file = directives_of(src, defaults())
+        assert disabled_lines(file, "Style/For", 8) == [2, 3, 4]
+        assert file.detached_next_directives().to_vec() == [1]
+        let foo = std.bytes.find(src, 0, src.len(), "foo")
+        assert (file.suppression_reason("Style/For", foo, foo + 3) ?? "") == "why"
+    }
+}
+
+test "enable opts in a config-disabled cop" {
+    provide { prism.C } {
+        let file = directives_of("# rubocop:enable Style/Copyright\nx = 1\n", defaults())
+        assert file.cop_opted_in("Style/Copyright")
+        // Disabled in the config until the enable directive.
+        assert disabled_lines(file, "Style/Copyright", 2) == [1]
+        assert file.extra_enabled_comments().is_empty()
+    }
+}
+
+/// The message and corrected source of each enabled offense of the pass.
+priv fn redundant(src: str, offenses: [rn.offense.Offense]) -> Vec<(str, str)> needs { prism.C } {
+    let config = defaults()
+    let file = directives_of(src, config)
+    let options = rn.directives.redundant.RedundantOptions.default()
+    assert rn.directives.redundant.redundant_check_runs(file, config, options, true)
+    let result = rn.directives.redundant.redundant_disables(src, file, rn.directives.registry.CopIndex.rubocop_1_92_3(), config, options, offenses)
+    assert result.error.is_none()
+    let out: Vec<(str, str)> = []
+    for found in result.offenses {
+        if found.disabled { continue }
+        // The pass gives an offense one edit at most.
+        assert found.offense.edits.len() <= 1
+        let fixed = src.clone()
+        for edit in found.offense.edits { fixed = "${src[..edit.begin]}${edit.replacement_str()}${src[edit.end..]}" }
+        out.push((found.offense.message.clone(), fixed))
+    }
+    out
+}
+
+test "redundant: the whole comment" {
+    provide { prism.C } {
+        let found = redundant("# rubocop:disable Layout/LineLength\nx = 1\n# rubocop:enable Layout/LineLength\n", [])
+        assert found.len() == 1
+        assert found[0].0 == "Unnecessary disabling of `Layout/LineLength`."
+        assert found[0].1 == "x = 1\n# rubocop:enable Layout/LineLength\n"
+    }
+}
+
+test "redundant: some cops in a list" {
+    provide { prism.C } {
+        let used = rn.offense.Offense.default()
+        used.cop_name = "Lint/UselessAssignment"
+        used.severity = .Convention
+        used.end = 1
+        let found = redundant("x = 1 # rubocop:disable Style/NumericLiterals, Lint/UselessAssignment, Foo/Bar\n", [used])
+        assert found.len() == 2
+        assert found[0].0 == "Unnecessary disabling of `Style/NumericLiterals`."
+        assert found[1].0 == "Unnecessary disabling of `Foo/Bar` (unknown cop)."
+        assert found[0].1 == "x = 1 # rubocop:disable Lint/UselessAssignment, Foo/Bar\n"
+    }
+}
+
+test "redundant: did you mean" {
+    provide { prism.C } {
+        let src = "x = 1 # rubocop:disable Lint/LineLength\n"
+        let found = redundant(src, [])
+        assert found[0].0 == "Unnecessary disabling of `Lint/LineLength` (did you mean `Layout/LineLength`?)."
+        // Unknown cops are reported, not removed.
+        assert found[0].1 == src
+    }
+}
+
+test "redundant: CRLF corrections" {
+    provide { prism.C } {
+        let found = redundant("# rubocop:disable Style/For\r\nx = 1 # rubocop:disable Style/NumericLiterals\r\n", [])
+        assert found.len() == 2
+        assert found[0].1 == "x = 1 # rubocop:disable Style/NumericLiterals\r\n"
+        assert found[1].1 == "# rubocop:disable Style/For\r\nx = 1\r\n"
+    }
+}
+
+test "redundant: names inside other names" {
+    provide { prism.C } {
+        // `For` is first found inside `Style/For`, so the ranges overlap.
+        let used = rn.offense.Offense.default()
+        used.cop_name = "Style/Not"
+        used.severity = .Convention
+        used.end = 1
+        let found = redundant("x = 1 # rubocop:disable Style/For, For, Style/Not\n", [used])
+        assert found[0].0 == "Unnecessary disabling of `Style/For`."
+    }
+}
+
+test "an ambiguous bare name is an error" {
+    provide { prism.C } {
+        let message = match build("x = 1 # rubocop:disable MultipleComparison\n", "/p/t.rb", defaults()) {
+            .Ok(_) => "ok"
+            .Err(e) => e.message.clone()
+        }
+        assert message == "Ambiguous cop name `MultipleComparison` used in /p/t.rb needs department qualifier. Did you mean Lint/MultipleComparison or Style/MultipleComparison?"
+    }
+}
+
+test "names after a sign warn once for a minus and twice for a plus" {
+    provide { prism.C } {
+        // Opt-ins look up only the names after `+`, before anything else.
+        let file = directives_of("# rubocop:enable-next LineLength\ny\n# rubocop:push -For +NumericLiterals\nx\n", defaults())
+        let names = [warning.split(" ")[4].clone() for warning in file.warnings()]
+        assert names == ["NumericLiterals.", "LineLength.", "For.", "NumericLiterals."]
+    }
+}
+
+test "bare names warn, and the Syntax quirk" {
+    provide { prism.C } {
+        // As upstream prints for this file: one warning per lookup.
+        let file = directives_of("x = 1 # rubocop:disable LineLength, line_length\n# rubocop:disable Syntax\n# rubocop:enable Syntax\n", defaults())
+        let advice = "Run `rubocop -a --only Migration/DepartmentName` to fix."
+        let warnings = file.warnings()
+        assert warnings.len() == 3
+        assert warnings[0] == "no department given for LineLength. ${advice}"
+        assert warnings[1] == "no department given for Syntax. ${advice}"
+        assert warnings[2] == "no department given for Syntax. ${advice}"
+        // `Syntax` resolves to Lint/Syntax, which a qualified name can't disable.
+        assert !file.cop_enabled_at_line("Lint/Syntax", 1)
+        assert !file.cop_enabled_at_line("Layout/LineLength", 0)
+    }
+}
+
+test "no rubocop in the source means no ranges" {
+    provide { prism.C } {
+        let file = directives_of("x = 1 # nothing here\n", defaults())
+        assert file.cop_disabled_line_ranges().is_empty()
+        // A config-disabled cop is not reported as disabled either.
+        assert file.cop_enabled_at_line("Style/Copyright", 0)
+    }
+}
+
+test "conditions of the redundant pass" {
+    provide { prism.C } {
+        let config = defaults()
+        let file = directives_of("x = 1 # rubocop:disable Style/For\n", config)
+        let options = rn.directives.redundant.RedundantOptions.default()
+        assert rn.directives.redundant.redundant_check_runs(file, config, options, true)
+        assert !rn.directives.redundant.redundant_check_runs(file, config, options, false)
+        assert !rn.directives.redundant.redundant_check_runs(file, config, rn.directives.redundant.RedundantOptions { only: true }, true)
+        let without_lint = rn.directives.redundant.RedundantOptions { except: .Some(["Lint"]) }
+        assert !rn.directives.redundant.redundant_check_runs(file, config, without_lint, true)
+        config.set_enabled("Lint/RedundantCopDisableDirective", "false")
+        assert !rn.directives.redundant.redundant_check_runs(file, config, options, true)
+        // An enable directive opts the cop back in.
+        let enabling = directives_of("# rubocop:enable Lint/RedundantCopDisableDirective\nx = 1 # rubocop:disable Style/For\n", config)
+        assert rn.directives.redundant.redundant_check_runs(enabling, config, options, true)
+    }
+}

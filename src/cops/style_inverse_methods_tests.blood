@@ -1,0 +1,70 @@
+namespace rn.cops.style_inverse_methods
+
+/// Each offense's source, message and replacements, and the number of cop errors.
+priv fn run(src: str) -> (Vec<(str, str, Vec<(u64, u64, str)>)>, u64) needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let found = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n", COP_NAME, std.bytes.of_str(src))
+    found.offenses.sort_by_key({ offense => offense.begin })
+    let offenses: Vec<(str, str, Vec<(u64, u64, str)>)> = []
+    for offense in found.offenses {
+        let edits: Vec<(u64, u64, str)> = []
+        if offense.corrector is .Some(corrector) {
+            for (begin, end, text) in corrector.as_replacements() { edits.push((begin, end, std.text.from_utf8_lossy(text))) }
+        }
+        offenses.push((src[offense.begin..offense.end].clone(), offense.message.clone(), move edits))
+    }
+    (move offenses, found.errors.len())
+}
+
+test "inverts methods" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let (offs, _) = run("!foo.any?\n")
+        assert offs.len() == 1
+        assert offs[0].1 == "Use `none?` instead of inverting `any?`."
+        assert offs[0].2 == [(0, 1, ""), (5, 9, "none?")]
+        let (offs, _) = run("!(a == b)\n")
+        assert offs[0].2 == [(0, 2, ""), (4, 6, "!="), (8, 9, "")]
+    }
+}
+
+test "skips negated class checks and safe navigation" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        assert run("!!foo.any?\n").0.is_empty()
+        assert run("!(Foo < Bar)\n").0.is_empty()
+        assert run("!foo&.any?\n").0.is_empty()
+        assert run("def !; !foo.any?; end\n").0.is_empty()
+        assert run("foo.! { !x.any? }\n").0.is_empty()
+    }
+}
+
+test "inverts blocks and ignores inner negation" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let (offs, _) = run("y.reject { |k| !(k =~ /c/) }\n")
+        assert offs.len() == 1
+        assert offs[0].1 == "Use `select` instead of inverting `reject`."
+        assert run("foo.select do |x|\n  next if x.zero?\n  x != 1\nend\n").0.is_empty()
+        let (offs, _) = run("foo.select { |x| x.! }\n")
+        assert offs[0].2 == [(4, 10, "reject"), (18, 20, "")]
+    }
+}
+
+test "regexp literal match is no send" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        // `(match_with_lvasgn (regexp ...) x)` in Parser.
+        assert run("!(/re/ =~ x)\n").0.is_empty()
+        assert run("not /re/ =~ x\n").0.is_empty()
+        assert run("array.select { |x| !(/re/ =~ x) }\n").0.len() == 1
+        assert run("!(re =~ x)\n").0.len() == 1
+        assert run("!(/a#{b}/ =~ x)\n").0.len() == 1
+        // Its operands are no argument of a binary operator.
+        let (offs, _) = run("/re/ =~ !(a == b)\n")
+        assert offs[0].2 == [(8, 10, ""), (12, 14, "!="), (16, 17, "")]
+    }
+}
+
+test "clobbering is a cop error" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let (offs, errors) = run("(a == b).!\n")
+        assert offs.is_empty()
+        assert errors == 1
+    }
+}

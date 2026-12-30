@@ -1,0 +1,137 @@
+namespace rn.cops.lint_to_enum_arguments
+
+pub const COP_NAME: str = "Lint/ToEnumArguments"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintToEnumArguments), notes: "Spec corpus and rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config) with 0 diffs; no options." }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintToEnumArguments(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls_to([b"to_enum", b"enum_for"]) {
+        if call.is_safe_navigation() { continue }
+        if call.receiver() is .Some(receiver) && receiver.kind() != .SelfNode { continue }
+        let .Some(def) = enclosing_def(nodes, id) else { continue }
+        let arguments = rn.cops.util.arguments.all(call)
+        if arguments.is_empty() || !names_method(arguments[0], def.name().as_slice()) || arguments_match(arguments[1..], parameters_of(def)) { continue }
+        let (begin, end) = rn.shapes.send_range(call)
+        offenses.push(rn.offense.Offense.warning(COP_NAME, "Ensure you correctly provided all the arguments.", begin, end))
+    }
+    move offenses
+}
+
+priv fn enclosing_def(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.DefNode> {
+    let above = nodes.parent_node(id)?
+    while above.kind() != .DefNode { above = nodes.parent_node(above.index())? }
+    above.as_def_node()
+}
+
+/// `method_name?`: `{(send nil? {:__method__ :__callee__}) (sym %1)}`.
+priv fn names_method(node: prism.Node, name: [u8]) -> bool {
+    if node.as_symbol_node() is .Some(symbol) { return symbol.unescaped() == name }
+    let .Some(call) = node.as_call_node() else { return false }
+    let method = call.name().as_slice()
+    (method == b"__method__" || method == b"__callee__") && call.receiver().is_none() && call.arguments().is_none() && call.block().is_none()
+}
+
+/// `def_node.arguments` without the block argument.
+priv fn parameters_of(def: prism.DefNode) -> Vec<prism.Node> {
+    let .Some(parameters) = def.parameters() else { return [] }
+    let all = parameters.requireds().iter()
+    all.append_move(parameters.optionals().iter())
+    if parameters.rest() is .Some(rest) { all.push(rest) }
+    all.append_move(parameters.posts().iter())
+    all.append_move(parameters.keywords().iter())
+    if parameters.keyword_rest() is .Some(rest) { all.push(rest) }
+    move all
+}
+
+/// `arguments_match?`: every parameter gets itself.
+priv fn arguments_match(arguments: [prism.Node], parameters: [prism.Node]) -> bool {
+    let index: u64 = 0
+    for parameter in parameters {
+        // The keywords are all in the argument after the positional ones.
+        if index >= arguments.len() || !passes(arguments[index], parameter) { return false }
+        if is_positional(parameter) || parameter.kind() == .RestParameterNode { index += 1 }
+    }
+    !extra_positional_arguments(arguments, parameters) && !extra_keyword_arguments(arguments, parameters)
+}
+
+priv fn is_positional(parameter: prism.Node) -> bool {
+    parameter.kind() == .RequiredParameterNode || parameter.kind() == .OptionalParameterNode
+}
+
+/// `argument_match?`.
+priv fn passes(argument: prism.Node, parameter: prism.Node) -> bool {
+    match parameter.kind() {
+        .RequiredParameterNode | .RestParameterNode => argument.location().as_slice() == parameter.location().as_slice()
+        .OptionalParameterNode => parameter.as_optional_parameter_node() is .Some(optional) && argument.location().as_slice() == optional.name().as_slice()
+        .RequiredKeywordParameterNode | .OptionalKeywordParameterNode => {
+            let (.Some(hash), .Some(name)) = (argument.as_keyword_hash_node(), keyword_name(parameter)) else { return false }
+            hash.elements().any { pair => passes_keyword(pair, name) }
+        }
+        .KeywordRestParameterNode => {
+            let .Some(hash) = argument.as_keyword_hash_node() else { return false }
+            hash.elements().any { element => element.kind() == .AssocSplatNode && element.location().as_slice() == parameter.location().as_slice() }
+        }
+        .ForwardingParameterNode => argument.kind() == .ForwardingArgumentsNode
+        _ => false
+    }
+}
+
+priv fn keyword_name(parameter: prism.Node) -> Option<[u8]> {
+    if parameter.as_required_keyword_parameter_node() is .Some(keyword) { return .Some(keyword.name().as_slice()) }
+    .Some(parameter.as_optional_keyword_parameter_node()?.name().as_slice())
+}
+
+/// `passing_keyword_arg?`: `(pair (sym %1) (lvar %1))`.
+priv fn passes_keyword(element: prism.Node, name: [u8]) -> bool {
+    let .Some(pair) = element.as_assoc_node() else { return false }
+    let value = pair.value()
+    // `name:` alone.
+    if value.as_implicit_node() is .Some(shorthand) { value = shorthand.value() }
+    symbol_key(element) == .Some(name) && value.as_local_variable_read_node() is .Some(local) && local.name().as_slice() == name
+}
+
+priv fn symbol_key(element: prism.Node) -> Option<[u8]> { .Some(element.as_assoc_node()?.key().as_symbol_node()?.unescaped()) }
+
+/// `extra_positional_arguments?`: more than the method takes, which raises
+/// once the enumerator calls it. A splat or `...` can be any number.
+priv fn extra_positional_arguments(arguments: [prism.Node], parameters: [prism.Node]) -> bool {
+    let accepted: u64 = 0
+    for parameter in parameters {
+        if parameter.kind() == .RestParameterNode || parameter.kind() == .ForwardingParameterNode { return false }
+        if is_positional(parameter) { accepted += 1 }
+    }
+    let passed: u64 = 0
+    for argument in arguments {
+        match argument.kind() {
+            .SplatNode | .ForwardingArgumentsNode => return false
+            .HashNode | .KeywordHashNode | .BlockArgumentNode => {}
+            _ => passed += 1
+        }
+    }
+    passed > accepted
+}
+
+/// `extra_keyword_arguments?`: one the method doesn't take, which raises too.
+priv fn extra_keyword_arguments(arguments: [prism.Node], parameters: [prism.Node]) -> bool {
+    if std.slice.any(parameters, { parameter => parameter.kind() == .KeywordRestParameterNode || parameter.kind() == .ForwardingParameterNode }) { return false }
+    let extra = false
+    for argument in arguments {
+        if argument.kind() == .ForwardingArgumentsNode { return false }
+        let .Some(elements) = rn.shapes.hash_elements(argument) else { continue }
+        for i in 0..elements.len() {
+            let element = elements.at(i)
+            if element.kind() == .AssocSplatNode { return false }
+            if symbol_key(element) is .Some(key) && !std.slice.any(parameters, { parameter => keyword_name(parameter) == .Some(key) }) { extra = true }
+        }
+    }
+    extra
+}

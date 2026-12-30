@@ -1,0 +1,77 @@
+namespace rn.cops.style_redundant_interpolation_unfreeze
+
+pub const COP_NAME: str = "Style/RedundantInterpolationUnfreeze"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantInterpolationUnfreeze), status: rn.cops.Status.Verified, notes: "0 diffs vs 1.92.3: copdiff 304 offenses (spec dirs + default/src repos), difftest 10 repo configs and the 31k-file spec suite (14), autocorrect -a/-A on repos and minicorpus (28); edge file (heredocs, CRLF, multibyte, &., numblock/itblock, op-asgn dup, comments) at TRV 2.7/3.0/3.3/3.4 with parser_whitequark and parser_prism, plus enabled-without---only; `#$$&` counts only under whitequark." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleRedundantInterpolationUnfreeze(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" }))) }
+
+@derive(Copy)
+pub struct Configured {
+    /// The AST comes from the Parser gem rather than Prism's translation.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    if nodes.ids_of(.InterpolatedStringNode).is_empty() { return [] }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]) {
+        if unfreeze(nodes.node(id)) is .Some(unfreeze) && cop.check(unfreeze, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A `send` that returns an unfrozen copy of a string.
+@derive(Copy)
+priv struct Unfreeze {
+    string: prism.Node
+    call: (u64, u64)
+    offense: (u64, u64)
+}
+
+/// `+string`, `string.dup` or `String.new(string)`
+priv fn unfreeze(node: prism.Node) -> Option<Unfreeze> {
+    let .Some(call) = node.as_call_node() else { return unfreeze_in_write(node) }
+    let name = call.name().as_slice()
+    let is_new = name == b"new"
+    if (!is_new && name != b"dup" && name != b"+@") || call.is_safe_navigation() { return .None }
+    let receiver = call.receiver()?
+    let selector = call.message_loc()?
+    let range = rn.shapes.send_range(call)
+    if is_new {
+        if !is_string_class(receiver) { return .None }
+        return .Some(Unfreeze { string: rn.cops.util.arguments.only_value(call)?, call: range, offense: (range.0, selector.end()) })
+    }
+    if rn.shapes.has_parser_args(call) { return .None }
+    .Some(Unfreeze { string: receiver, call: range, offense: (selector.start(), selector.end()) })
+}
+
+/// The `string.dup` of `string.dup += x`.
+priv fn unfreeze_in_write(node: prism.Node) -> Option<Unfreeze> {
+    let write = rn.cops.util.attribute_write.of(node)?
+    if write.name != b"dup" { return .None }
+    let (begin, end) = (write.selector.start(), write.selector.end())
+    .Some(Unfreeze { string: write.receiver, call: (write.receiver.location().start(), end), offense: (begin, end) })
+}
+
+priv fn is_string_class(node: prism.Node) -> bool { node.as_constant_read_node() is .Some(constant) && constant.name().as_slice() == b"String" }
+
+
+priv fn Configured.check(cop: Configured, unfreeze: Unfreeze, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    let string = unfreeze.string.as_interpolated_string_node()?
+    if !rn.cops.util.interpolation.is_in(string.parts(), cop.whitequark) { return .None }
+    let (call, text) = (unfreeze.call, string.location())
+    // `comment_outside_string?`
+    if starts_comment(file.parse, call.0, text.start()) || starts_comment(file.parse, text.end(), call.1) { return .None }
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    if corrector.remove(call.0, text.start()).is_err() || corrector.remove(text.end(), call.1).is_err() { return .None }
+    .Some(rn.offense.Offense.new(COP_NAME, "Don't unfreeze interpolated strings as they are already unfrozen.", unfreeze.offense.0, unfreeze.offense.1).corrected_with(move corrector))
+}
+
+/// Whether a comment starts in the bytes `from..to`.
+priv fn starts_comment(tree: prism.Tree, from: u64, to: u64) -> bool {
+    tree.comment_list.any({ comment => comment.start.to_u64() >= from && comment.start.to_u64() < to })
+}

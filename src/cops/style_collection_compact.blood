@@ -1,0 +1,171 @@
+namespace rn.cops.style_collection_compact
+
+pub const COP_NAME: str = "Style/CollectionCompact"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleCollectionCompact), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (43 offenses; -a/-A on a 9-dir mini corpus), AllowedReceivers variants (plain, dotted, const-qualified, ivar, self., non-array/nil to the bridge), TargetRubyVersion 2.3/2.5/2.6/2.7/3.0/3.1/3.3/3.4, Safe/SafeAutoCorrect, edge cases (&., numblock/itblock, block-arg shapes, to_enum/lazy, grep_v(::NilClass), heredocs, CRLF, ISO-8859-1, Shift_JIS); upstream's NoMethodError on a bare `grep_v(nil)` and an argument-less block reproduced as cop errors" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allowed_receivers: Vec<str> = []
+    if options.get("AllowedReceivers") is .Some(value) {
+        // `include?`: only an array behaves like a list.
+        let .Some(names) = value.as_array() else { return .Err("unsupported AllowedReceivers ${value.inspect()}") }
+        for name in names {
+            if name.as_str() is .Some(name) { allowed_receivers.push(name.to_owned()) }
+        }
+    }
+    let safe = options.corrects_safely()
+    .Ok(.StyleCollectionCompact(Box.new(Configured { allowed_receivers, ruby: config.target_ruby_version(), itblock: config.it_block(), safe })))
+}
+
+
+pub struct Configured {
+    allowed_receivers: Vec<str>
+    ruby: f64
+    /// `it` blocks are `itblock`s.
+    itblock: bool
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"reject", b"reject!", b"select", b"select!", b"filter", b"filter!", b"grep_v"]) {
+        let .Some(filter) = cop.filter(call.name().as_slice()) else { continue }
+        match cop.check(call, filter, file.source) {
+            .Ok(.Some(offense)) => offenses.push(move offense)
+            .Ok(.None) => {}
+            .Err(message) => {
+                let (line, column) = file.source.line_index().line_col(call.location().start())
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message })
+            }
+        }
+    }
+    move offenses
+}
+
+@derive(Copy, Eq)
+enum Filter {
+    Reject
+    Select
+    GrepV
+}
+
+/// `RESTRICT_ON_SEND`
+priv fn Configured.filter(cop: Configured, name: [u8]) -> Option<Filter> {
+    match std.text.from_utf8_lossy(name) {
+        "reject" | "reject!" => .Some(.Reject)
+        "select" | "select!" => .Some(.Select)
+        "filter" | "filter!" if cop.ruby >= 2.6 => .Some(.Select)
+        "grep_v" => .Some(.GrepV)
+        _ => .None
+    }
+}
+
+/// The offense at the call, or the message of the `NoMethodError` upstream
+/// raises.
+priv fn Configured.check(cop: Configured, call: prism.CallNode, filter: Filter, source: rn.source.SourceFile) -> Result<Option<rn.offense.Offense>, str> {
+    let .Some(selector) = call.message_loc() else { return .Ok(.None) }
+    let .Some(end) = cop.offending_end(call, filter)? else { return .Ok(.None) }
+    let .Some(receiver) = call.receiver() else { return .Err("undefined method `receiver' for nil") }
+    if !cop.allowed_receivers.is_empty() {
+        let name = receiver_name(receiver, source)
+        if cop.allowed_receivers.any({ allowed => allowed == name }) { return .Ok(.None) }
+    }
+    if cop.ruby <= 3.0 && is_enumerator(receiver) { return .Ok(.None) }
+    let begin = selector.start()
+    let good = if call.name().as_slice().ends_with(b"!") { "compact!" } else { "compact" }
+    let offense = rn.offense.Offense.new(COP_NAME, "Use `${good}` instead of `${source.text(begin, end)}`.", begin, end).corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(good))])
+    offense.correction_safe = cop.safe
+    .Ok(.Some(move offense))
+}
+
+/// Where the offense ends if the call rejects `nil`s.
+priv fn Configured.offending_end(cop: Configured, call: prism.CallNode, filter: Filter) -> Result<Option<u64>, str> {
+    if (filter == .Reject && passes_nil_check(call)) || (filter == .GrepV && greps_nil(call)) { return .Ok(.Some(rn.shapes.send_range(call).1)) }
+    let .Some(block) = rn.shapes.literal_block(call) else { return .Ok(.None) }
+    if call.receiver().is_none() || call.arguments().is_some() { return .Ok(.None) }
+    let .Some(checked) = nil_checked(block, filter) else { return .Ok(.None) }
+    let matches = match rn.shapes.block_kind(block) {
+        .Numblock => cop.ruby >= 2.7 && checked.kind() == .LocalVariableReadNode && checked.location().as_slice() == b"_1"
+        // Below Ruby 3.4 `it` is a method call in Parser, and the pattern needs
+        // an `lvar`.
+        .Itblock => cop.itblock && checked.kind() == .ItLocalVariableReadNode
+        .Block => checked.kind() == .LocalVariableReadNode && last_argument(block)? is .Some(last) && last.location().as_slice() == checked.location().as_slice()
+    }
+    .Ok(if matches { .Some(block.location().end()) } else { .None })
+}
+
+/// `reject_method_with_block_pass?`: `(call !nil? {:reject :reject!} (block_pass (sym :nil?)))`.
+priv fn passes_nil_check(call: prism.CallNode) -> bool {
+    if call.receiver().is_none() || call.arguments().is_some() { return false }
+    let .Some(block) = call.block() else { return false }
+    let .Some(argument) = block.as_block_argument_node() else { return false }
+    let .Some(expression) = argument.expression() else { return false }
+    expression.as_symbol_node() is .Some(symbol) && symbol.unescaped() == b"nil?"
+}
+
+/// `grep_v_with_nil?`: `(call _ :grep_v {(nil) (const {nil? cbase} :NilClass)})`.
+priv fn greps_nil(call: prism.CallNode) -> bool {
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return false }
+    let .Some(arguments) = call.arguments() else { return false }
+    if arguments.arguments().len() != 1 { return false }
+    let pattern = arguments.arguments().at(0)
+    pattern.kind() == .NilNode || rn.shapes.is_global_const(pattern, [b"NilClass"])
+}
+
+/// What the block asks `nil?` of (or `!nil?`, to select).
+priv fn nil_checked(block: prism.BlockNode, filter: Filter) -> Option<prism.Node> {
+    let body = block.body()?.as_statements_node()?.body()
+    if body.len() != 1 { return .None }
+    match filter {
+        .Reject => bare_call_receiver(body.at(0), b"nil?")
+        .Select => bare_call_receiver(bare_call_receiver(body.at(0), b"!")?, b"nil?")
+        .GrepV => .None
+    }
+}
+
+/// The receiver of a call of `name` without arguments or a block.
+priv fn bare_call_receiver(node: prism.Node, name: [u8]) -> Option<prism.Node> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != name || call.arguments().is_some() || call.block().is_some() { return .None }
+    call.receiver()
+}
+
+/// The block's last Parser argument, unless it is of a kind that is not written
+/// as a plain name. Upstream raises when there are no arguments.
+priv fn last_argument(block: prism.BlockNode) -> Result<Option<prism.Node>, str> {
+    let no_argument = "undefined method `source' for nil"
+    let .Some(node) = block.parameters() else { return .Err(move no_argument) }
+    let .Some(list) = node.as_block_parameters_node() else { return .Ok(.None) }
+    if !list.locals().is_empty() { return .Ok(list.locals().last()) }
+    let .Some(parameters) = list.parameters() else { return .Err(move no_argument) }
+    if parameters.block().is_some() || parameters.keyword_rest().is_some() || !parameters.keywords().is_empty() { return .Ok(.None) }
+    if !parameters.posts().is_empty() { return .Ok(parameters.posts().last()) }
+    if parameters.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { return .Ok(.None) }
+    if !parameters.optionals().is_empty() { return .Ok(.None) }
+    if parameters.requireds().is_empty() { return .Err(move no_argument) }
+    .Ok(parameters.requireds().last())
+}
+
+/// `AllowedReceivers#receiver_name`
+priv fn receiver_name(node: prism.Node, source: rn.source.SourceFile) -> str {
+    let receiver = if node.as_def_node() is .Some(def) { def.receiver() } else if node.as_call_node() is .Some(call) { call.receiver() } else { Option<prism.Node>.None }
+    if receiver is .Some(inner) && !rn.shapes.is_const(inner) { return receiver_name(inner, source) }
+    if node.as_call_node() is .Some(call) && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() {
+        let name = std.text.from_utf8_lossy(call.name().as_slice())
+        return match receiver {
+            .Some(constant) => "${receiver_name(constant, source)}.${name}"
+            .None => move name
+        }
+    }
+    source.text(node.location().start(), node.location().end())
+}
+
+/// Whether the node is a `to_enum` or `lazy` call: `Enumerator::Lazy#compact` is
+/// new in Ruby 3.1.
+priv fn is_enumerator(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    let name = call.name().as_slice()
+    (name == b"to_enum" || name == b"lazy") && rn.shapes.literal_block(call).is_none()
+}

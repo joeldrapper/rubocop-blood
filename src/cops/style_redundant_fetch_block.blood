@@ -1,0 +1,137 @@
+namespace rn.cops.style_redundant_fetch_block
+
+pub const COP_NAME: str = "Style/RedundantFetchBlock"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantFetchBlock), notes: "zero diffs: spec corpus, src+default repos, SafeForConstants/Safe/StringLiteralsFrozenByDefault/TargetRubyVersion 3.4 variants, magic-comment, `- 1` (2.7 vs 3.4) and ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), difftest -a/-A and specs -A" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRedundantFetchBlock(Box.new(Configured {
+        safe_for_constants: options.is_on("SafeForConstants"),
+        corrects_safely: options.corrects_safely(),
+        frozen_by_default: config.is_on_for_all_cops("StringLiteralsFrozenByDefault"),
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    safe_for_constants: bool
+    corrects_safely: bool
+    /// `StringLiteralsFrozenByDefault`, when no magic comment says.
+    frozen_by_default: bool
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer, rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    // `frozen_string_literals_enabled?`, once a string needs it.
+    let frozen: Option<bool> = .None
+    for (_, call) in file.nodes().calls_to([b"fetch"]) {
+        let .Some(fetch) = Fetch.of(call) else { continue }
+        if fetch.body is .Some(body) {
+            let .Some(default) = cop.default_of(body, file.source.raw) else { continue }
+            if default == .Constant && !cop.safe_for_constants { continue }
+            if default == .String {
+                if frozen.is_none() { frozen = .Some(rn.cops.mixins.frozen_string_literal.enabled(file, cop.frozen_by_default)) }
+                if frozen == .Some(false) { continue }
+            }
+        }
+        offenses.push(cop.offense(fetch, file.source))
+    }
+    move offenses
+}
+
+/// `fetch(key) { body }`, on anything but `Rails.cache`.
+@derive(Copy)
+struct Fetch {
+    selector: prism.Location
+    key: prism.Node
+    body: Option<prism.Node>
+    end: u64
+}
+
+priv fn Fetch.of(call: prism.CallNode) -> Option<Fetch> {
+    let block = rn.shapes.literal_block(call)?
+    if block.parameters() is .Some(parameters) {
+        let parameters = parameters.as_block_parameters_node()?
+        if parameters.parameters().is_some() || !parameters.locals().is_empty() { return .None }
+    }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || arguments.at(0).kind() is .SplatNode | .KeywordHashNode { return .None }
+    let body: Option<prism.Node> = .None
+    if block.body() is .Some(inner) {
+        let statements = inner.as_statements_node()?.body()
+        if statements.len() != 1 { return .None }
+        body = statements.first()
+    }
+    if call.receiver() is .Some(receiver) && is_rails_cache(receiver) { return .None }
+    .Some(Fetch { selector: call.message_loc()?, key: arguments.at(0), body, end: block.closing_loc().end() })
+}
+
+/// `(send (const _ :Rails) :cache)`
+priv fn is_rails_cache(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.name().as_slice() != b"cache" || call.is_safe_navigation() || call.arguments().is_some() || call.block().is_some() { return false }
+    call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Rails")
+}
+
+/// What a block returns that could be an argument instead.
+@derive(Copy, Eq)
+enum Default {
+    Literal
+    /// Only the same object each time when it is frozen.
+    String
+    Constant
+}
+
+/// `basic_literal?` or `const_type?` of the block's body.
+priv fn Configured.default_of(cop: Configured, body: prism.Node, raw: [u8]) -> Option<Default> {
+    match body.kind() {
+        .NilNode | .TrueNode | .FalseNode | .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceLineNode => .Some(.Literal)
+        // The Parser gem reads `- 1` as a literal.
+        .CallNode => if cop.whitequark && rn.cops.util.parser_eq.signed_numeric(body.as_call_node()?).is_some() { .Some(.Literal) } else { .None }
+        .SymbolNode => if rn.cops.util.parser_literal.is_dsym(body.as_symbol_node()?) { .None } else { .Some(.Literal) }
+        .SourceFileNode => .Some(.String)
+        .StringNode => if rn.cops.util.parser_literal.is_str(body.as_string_node()?) { .Some(.String) } else { .None }
+        .InterpolatedStringNode => if is_continued_heredoc(body.as_interpolated_string_node()?, raw) { .Some(.String) } else { .None }
+        .ConstantReadNode | .ConstantPathNode | .SourceEncodingNode => .Some(.Constant)
+        _ => .None
+    }
+}
+
+/// Whether the string is a heredoc that Prism splits at a line continuation
+/// (`a\` and a newline), where Parser joins the lines into one `str`.
+priv fn is_continued_heredoc(string: prism.InterpolatedStringNode, raw: [u8]) -> bool {
+    let .Some(opening) = string.opening_loc() else { return false }
+    let parts = string.parts()
+    if parts.is_empty() || !opening.as_slice().starts_with(b"<<") || !parts.all({ part => part.kind() == .StringNode }) { return false }
+    let content = raw[parts.at(0).location().start()..parts.at(parts.len() - 1).location().end()]
+    !rn.cops.util.parser_literal.splits_lines(content, true)
+}
+
+priv fn Configured.offense(cop: Configured, fetch: Fetch, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let key = fetch.key.location()
+    let shown_key = source.text(key.start(), key.end())
+    let default: str = "nil"
+    let block: str = "{}"
+    let replacement = b"fetch(".to_vec()
+    source.buffer_bytes(key.start(), key.end(), mut replacement)
+    replacement.push_bytes(b", ")
+    if fetch.body is .Some(body) {
+        let range = body.location()
+        default = source.text(range.start(), range.end())
+        block = "{ ${default} }"
+        source.buffer_bytes(range.start(), range.end(), mut replacement)
+    } else {
+        replacement.push_bytes(b"nil")
+    }
+    replacement.push(')')
+
+    let begin = fetch.selector.start()
+    let message = "Use `fetch(${shown_key}, ${default})` instead of `fetch(${shown_key}) ${block}`."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, fetch.end).corrected_by([rn.offense.Edit.replace(begin, fetch.end, move replacement)])
+    offense.correction_safe = cop.corrects_safely
+    move offense
+}

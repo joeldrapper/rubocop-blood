@@ -1,0 +1,87 @@
+namespace rn.cops.style_constant_visibility
+
+pub const COP_NAME: str = "Style/ConstantVisibility"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleConstantVisibility), status: rn.cops.Status.Verified, notes: "0 diffs: copdiff spec corpus+default+src, difftest corpus and --specs rubocop; IgnoreModules true/false/nil/'false' via -c on default repos and an edge file (splat/str/sym args, Struct/Class.new blocks, sclass, ::X, masgn, CRLF, latin-1/binary names) at 2.7 and 3.4 prism/whitequark; no autocorrect upstream" }
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let ignore_modules = options.is_on("IgnoreModules")
+    .Ok(.StyleConstantVisibility(Box.new(Configured { ignore_modules })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    ignore_modules: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), file.source, cop.ignore_modules) }
+
+priv fn check(nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile, ignore_modules: bool) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ClassNode) {
+        if nodes.node(id).as_class_node() is .Some(class) { check_scope(mut offenses, class.superclass(), class.body(), source, ignore_modules) }
+    }
+    for id in nodes.ids_of(.ModuleNode) {
+        if nodes.node(id).as_module_node() is .Some(module) { check_scope(mut offenses, .None, module.body(), source, ignore_modules) }
+    }
+    move offenses
+}
+
+/// A body of one statement is itself a child of the class or module, next to
+/// the superclass; several are the children of a `begin`.
+priv fn check_scope(mut offenses: Vec<rn.offense.Offense>, superclass: Option<prism.Node>, body: Option<prism.Node>, source: rn.source.SourceFile, ignore_modules: bool) {
+    let children: Vec<prism.Node> = []
+    if superclass is .Some(superclass) { children.push(superclass) }
+    if body is .Some(body) && body.as_statements_node() is .Some(statements) {
+        if statements.body().len() == 1 { children.push(statements.body().at(0)) } else { check_siblings(mut offenses, statements.body().iter(), source, ignore_modules) }
+    }
+    check_siblings(mut offenses, children, source, ignore_modules)
+}
+
+/// Checks the constants among these children of one Parser node. Parentheses
+/// among them are a `begin`, with siblings of its own.
+priv fn check_siblings(mut offenses: Vec<rn.offense.Offense>, siblings: [prism.Node], source: rn.source.SourceFile, ignore_modules: bool) {
+    for node in siblings {
+        if node.as_parentheses_node() is .Some(parentheses) {
+            if parentheses.body() is .Some(body) {
+                if body.as_statements_node() is .Some(statements) { check_siblings(mut offenses, statements.body().iter(), source, ignore_modules) } else { check_siblings(mut offenses, [body], source, ignore_modules) }
+            }
+        } else if check_constant(node, siblings, source, ignore_modules) is .Some(offense) { offenses.push(move offense) }
+    }
+}
+
+priv fn check_constant(node: prism.Node, siblings: [prism.Node], source: rn.source.SourceFile, ignore_modules: bool) -> Option<rn.offense.Offense> {
+    // `# shareable_constant_value:` wraps the write; Parser has a plain casgn.
+    if node.as_shareable_constant_node() is .Some(wrapper) { return check_constant(wrapper.write(), siblings, source, ignore_modules) }
+    if node.as_constant_write_node() is .Some(write) { return check_write(node, write.name(), write.name_loc(), write.value(), siblings, source, ignore_modules) }
+    let write = node.as_constant_path_write_node()?
+    check_write(node, write.target().name()?, write.target().name_loc(), write.value(), siblings, source, ignore_modules)
+}
+
+priv fn check_write(node: prism.Node, name: prism.ConstantId, name_range: prism.Location, value: prism.Node, siblings: [prism.Node], source: rn.source.SourceFile, ignore_modules: bool) -> Option<rn.offense.Offense> {
+    if ignore_modules && value.as_call_node() is .Some(call) && rn.shapes.is_class_constructor_send(call) { return .None }
+    if siblings.any({ sibling => declares_visibility(sibling, name.as_slice()) }) { return .None }
+    let quoted = source.quote(name_range.start(), name_range.end())
+    let message = "Explicitly make `${quoted.text}` public or private using either `#public_constant` or `#private_constant`."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, node.location().start(), node.location().end()).with_message_state(quoted.state(rn.rstring.State.FORMATTED_BINARY)))
+}
+
+/// Whether the node is a `public_constant` or `private_constant` call with this
+/// name, or with a splat that may hold it.
+priv fn declares_visibility(node: prism.Node, name: [u8]) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.name().as_slice() != b"public_constant" && call.name().as_slice() != b"private_constant" { return false }
+    if call.receiver().is_some() || rn.shapes.literal_block(call).is_some() { return false }
+    let .Some(arguments) = call.arguments() else { return false }
+    let names = arguments.arguments()
+    if names.at(0).as_splat_node() is .Some(splat) {
+        let .Some(list) = splat.expression() else { return true }
+        let .Some(array) = list.as_array_node() else { return true }
+        names = array.elements()
+    }
+    for argument in names.iter() {
+        if argument.as_symbol_node() is .Some(symbol) && symbol.unescaped() == name { return true }
+        if argument.as_string_node() is .Some(string) && string.unescaped() == name { return true }
+    }
+    false
+}

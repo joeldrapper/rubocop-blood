@@ -1,0 +1,808 @@
+namespace rn.cops.style_redundant_parentheses
+
+pub const COP_NAME: str = "Style/RedundantParentheses"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantParentheses), notes: "Verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, repos, spec suite, Ruby 2.5/2.7/3.3/3.4 x whitequark/prism, Ternary/ParenthesesAroundCondition configs, Latin-1/Shift_JIS/CRLF/binary (scope fragments forced to UTF-8); `children.one?` counts non-nil children; reparse emulates whitequark's `- 1` fold; `(Proc.new)` raises NoMethodError as upstream does" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let ternary = config.for_cop_owned("Style/TernaryParentheses")
+    // `config.fetch('Enabled')` raises without the key.
+    let .Some(is_ternary_enabled) = ternary.get("Enabled") else { return .Err("Style/TernaryParentheses has no Enabled") }
+    let ternary_required = is_ternary_enabled.truthy() && match ternary.str("EnforcedStyle") {
+        .Some("require_parentheses") | .Some("require_parentheses_when_complex") => true
+        _ => false
+    }
+    let condition = config.for_cop_owned("Style/ParenthesesAroundCondition")
+    let parser = rn.cops.mixins.reparsed_equivalence.Parser.for_config(config)
+    .Ok(.StyleRedundantParentheses(Box.new(Configured {
+        ternary_required,
+        multiline_allowed: condition.is_on("Enabled") && condition.is_on("AllowInMultilineConditions"),
+        ruby: config.target_ruby_version(),
+        it_variable: config.it_block() && !parser.whitequark,
+        parser,
+        safe: options.corrects_safely(),
+    })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    /// `ternary_parentheses_required?`
+    ternary_required: bool
+    /// `allow_in_multiline_conditions?`
+    multiline_allowed: bool
+    ruby: f64
+    /// `it` is an `lvar`. For the Parser gem it stays a `send`.
+    it_variable: bool
+    parser: rn.cops.mixins.reparsed_equivalence.Parser
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    let ids = nodes.ids_of_any([.ParenthesesNode, .PinnedExpressionNode])
+    if ids.is_empty() { return [] }
+    let buffer = rn.cops.util.parentheses_corrector.Buffer.of(file.source)
+    let checker = Checker { cop, nodes, source: file.source, buffer }
+    let messages: Vec<str> = []
+    let items: Vec<reparse.Item> = []
+    let ranges: Vec<(u64, u64)> = []
+    // The item of each parentheses node.
+    let registered: Map<u32, u64> = Map.new()
+    for id in ids {
+        let .Some(parens) = checker.parens_of(id) else { continue }
+        if checker.is_allowed(parens) { continue }
+        let start = parens.open.0
+        match checker.check(move parens) {
+            .Ok(.Some(found)) => {
+                // A range reports the parentheses around its own, which may
+                // have an offense already: the last message stays.
+                if registered.get_cloned(found.parens.id) is .Some(at) {
+                    messages[at] = found.message()
+                } else {
+                    registered.insert(found.parens.id, items.len())
+                    messages.push(found.message())
+                    ranges.push((found.parens.open.0, found.parens.close.1))
+                    items.push(reparse.Item { parentheses: buffer.parentheses(found.parens.open, found.parens.close, found.parens.last, checker.is_before_question(found.parens)), scope: checker.reparse_scope(found.parens) })
+                }
+            }
+            .Ok(.None) => {}
+            .Err(_) => {
+                let (line, column) = file.source.line_index().line_col(start)
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `braces?' for an instance of RuboCop::AST::SendNode" })
+            }
+        }
+    }
+    if items.is_empty() { return [] }
+
+    let offenses: Vec<rn.offense.Offense> = []
+    for i in reparse.verified(file.source, buffer, cop.parser, items) {
+        let offense = rn.offense.Offense.new(COP_NAME, messages[i].clone(), ranges[i].0, ranges[i].1)
+        offense.correctable = true
+        offense.correction_safe = cop.safe
+        let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+        if buffer.correct(mut corrector, items[i].parentheses).is_ok() { offense = offense.corrected_with(move corrector) }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+struct Checker {
+    cop: Configured
+    nodes: rn.cops.nodes.NodeIndex
+    source: view rn.source.SourceFile
+    buffer: view rn.cops.util.parentheses_corrector.Buffer
+}
+
+/// A Parser `begin` with parentheses that are not empty.
+struct Parens {
+    id: u32
+    open: (u64, u64)
+    close: (u64, u64)
+    first: prism.Node
+    last: prism.Node
+    /// The number of children.
+    count: u64
+    parent: Option<Parent>
+}
+
+/// The redundant parentheses and what is in them.
+struct Found {
+    parens: Parens
+    what: view str
+}
+
+priv fn Found.message(found: Found) -> str { "Don't use parentheses around ${found.what}." }
+
+priv fn Checker.parens_of(checker: Checker, id: u32) -> Option<Parens> {
+    let node = checker.nodes.node(id)
+    if node.as_pinned_expression_node() is .Some(pin) {
+        let (open, close, child) = (pin.lparen_loc(), pin.rparen_loc(), pin.expression())
+        return .Some(Parens { id, open: (open.start(), open.end()), close: (close.start(), close.end()), first: child, last: child, count: 1, parent: .Some(Parent { id, kind: .Pin, is_single: true, above: .Of(id) }) })
+    }
+    let parentheses = node.as_parentheses_node()?
+    // `def (a).b` has no `begin`.
+    if checker.is_def_receiver(id) { return .None }
+    let body = parentheses.body()?
+    let (first, last, count) = (body, body, 1u64)
+    if body.as_statements_node() is .Some(statements) {
+        let list = statements.body()
+        first = list.first()?
+        last = list.last()?
+        count = list.len()
+    }
+    let (open, close) = (parentheses.opening_loc(), parentheses.closing_loc())
+    .Some(Parens { id, open: (open.start(), open.end()), close: (close.start(), close.end()), first, last, count, parent: checker.parent_of(id) })
+}
+
+priv fn Checker.is_def_receiver(checker: Checker, id: u32) -> bool {
+    checker.nodes.parent_node(id) is .Some(parent) && parent.as_def_node() is .Some(def) && def.receiver() is .Some(receiver) && receiver.index() == id
+}
+
+/// The Parser types this cop tells apart.
+@derive(Copy, Eq)
+enum Type {
+    /// Parentheses or several statements.
+    Begin
+    /// The `begin` of a `#{}`.
+    Interpolation
+    Send
+    Csend
+    Super
+    Yield
+    /// `return`, `break` and `next`.
+    Jump
+    If
+    /// `while` and `until`.
+    While
+    /// `while_post` and `until_post`.
+    PostLoop
+    Case
+    CaseMatch
+    And
+    Or
+    /// `def` and `defs`.
+    Def
+    /// Another type that `keyword?` is true for.
+    Keyword
+    Block
+    /// What `assignment?` is true for.
+    Assignment
+    Range
+    Resbody
+    Pin
+    MatchWithLvasgn
+    Dstr
+    /// `splat` and `kwsplat`.
+    Splat
+    Array
+    Pair
+    Other
+}
+
+/// The Parser parent of a node.
+@derive(Copy)
+struct Parent {
+    /// The Prism node it is, or is part of.
+    id: u32
+    kind: Type
+    /// `children.one?`, which does not count `nil`s.
+    is_single: bool
+    above: Above
+}
+
+/// The parent of a [Parent].
+@derive(Copy)
+enum Above {
+    /// That of the Parser node which stands for this Prism node.
+    Of(u32)
+    Resbody
+    /// A node that Prism has no separate one for, not of a type asked for.
+    Elsewhere
+}
+
+/// The Parser parent of the node that stands for `id`; `None` at the top.
+priv fn Checker.parent_of(checker: Checker, id: u32) -> Option<Parent> {
+    let nodes = checker.nodes
+    let at = nodes.parent(id)?
+    let node = nodes.node(at)
+    match node.kind() {
+        .ProgramNode => .None
+        .ArgumentsNode => checker.parent_of(at)
+        .StatementsNode => {
+            if node.as_statements_node()?.body().len() < 2 { return checker.parent_of(at) }
+            let owner = nodes.parent(at)?
+            match nodes.kind(owner) {
+                .ParenthesesNode => .Some(Parent { id: owner, kind: .Begin, is_single: false, above: .Of(owner) })
+                .EmbeddedStatementsNode => .Some(Parent { id: owner, kind: .Interpolation, is_single: false, above: .Of(owner) })
+                .BeginNode => {
+                    let block = nodes.node(owner).as_begin_node()?
+                    if block.begin_keyword_loc().is_some() && block.rescue_clause().is_none() && block.ensure_clause().is_none() { return .Some(Parent { id: owner, kind: .Keyword, is_single: false, above: .Of(owner) }) }
+                    .Some(Parent { id: at, kind: .Begin, is_single: false, above: .Of(at) })
+                }
+                _ => .Some(Parent { id: at, kind: .Begin, is_single: false, above: .Of(at) })
+            }
+        }
+        .ParenthesesNode => if checker.is_def_receiver(at) { checker.parent_of(at) } else { .Some(Parent { id: at, kind: .Begin, is_single: true, above: .Of(at) }) }
+        .EmbeddedStatementsNode => .Some(Parent { id: at, kind: .Interpolation, is_single: true, above: .Of(at) })
+        .BeginNode => {
+            let block = node.as_begin_node()?
+            if block.rescue_clause().is_some() { return .Some(rescue_in(block)) }
+            if block.ensure_clause().is_some() { return .Some(ensure_in(block)) }
+            if block.begin_keyword_loc().is_some() { .Some(Parent { id: at, kind: .Keyword, is_single: true, above: .Of(at) }) } else { checker.parent_of(at) }
+        }
+        .ElseNode => {
+            let owner = nodes.parent(at)?
+            if nodes.node(owner).as_begin_node() is .Some(block) { .Some(rescue_in(block)) } else { checker.parent_at(owner, at) }
+        }
+        .RescueNode => {
+            // The body and the `=> target` are right in the `resbody`, the
+            // exceptions in an `array`.
+            let exceptions = node.as_rescue_node()?.exceptions()
+            if exceptions.any({ it => it.index() == id }) { .Some(Parent { id: at, kind: .Array, is_single: exceptions.len() == 1, above: .Resbody }) } else { .Some(Parent { id: at, kind: .Resbody, is_single: false, above: .Elsewhere }) }
+        }
+        .EnsureNode => .Some(ensure_in(nodes.parent_node(at)?.as_begin_node()?))
+        _ => checker.parent_at(at, id)
+    }
+}
+
+/// The `rescue` that Parser has in a body with a `rescue` clause.
+priv fn rescue_in(block: prism.BeginNode) -> Parent {
+    let id = block.as_node().index()
+    let is_wrapped = block.ensure_clause().is_some() || block.begin_keyword_loc().is_some()
+    Parent { id, kind: .Keyword, is_single: false, above: if is_wrapped { .Elsewhere } else { .Of(id) } }
+}
+
+/// The `ensure` that Parser has in a body with an `ensure` clause.
+priv fn ensure_in(block: prism.BeginNode) -> Parent {
+    let id = block.as_node().index()
+    let has_body = block.statements().is_some() || block.rescue_clause().is_some()
+    let has_cleanup = block.ensure_clause() is .Some(clause) && clause.statements().is_some()
+    Parent { id, kind: .Keyword, is_single: has_body != has_cleanup, above: if block.begin_keyword_loc().is_some() { .Elsewhere } else { .Of(id) } }
+}
+
+/// The Parser node that is the Prism node `id`, as the parent of its child node
+/// `child`.
+priv fn Checker.parent_at(checker: Checker, id: u32, child: u32) -> Option<Parent> {
+    let nodes = checker.nodes
+    let node = nodes.node(id)
+    let above = Above.Of(id)
+    let (kind, is_single): (Type, bool) = match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            if nodes.parent(id) is .Some(write) && nodes.kind(write) == .MatchWriteNode { return .Some(Parent { id, kind: .MatchWithLvasgn, is_single: false, above: .Of(write) }) }
+            // Above it is its `block`.
+            if rn.shapes.literal_block(call).is_some() { above = .Elsewhere }
+            (if call.is_safe_navigation() { Type.Csend } else { Type.Send }, false)
+        }
+        .CallOperatorWriteNode | .CallAndWriteNode | .CallOrWriteNode | .IndexOperatorWriteNode | .IndexAndWriteNode | .IndexOrWriteNode => {
+            // The value comes last. The rest is in a `send` of its own.
+            if nodes.end(child) == nodes.end(id) { return .Some(Parent { id, kind: .Assignment, is_single: false, above }) }
+            above = .Elsewhere
+            (Type.Send, false)
+        }
+        .CallTargetNode | .IndexTargetNode => (Type.Send, false)
+        .BlockNode => {
+            above = .Of(nodes.parent(id)?)
+            (Type.Block, false)
+        }
+        .LambdaNode => (Type.Block, false)
+        .SuperNode => {
+            let call = node.as_super_node()?
+            if rn.cops.util.blocks.block_of(node).is_some() { above = .Elsewhere }
+            (Type.Super, rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()).len() == 1)
+        }
+        .YieldNode => (Type.Yield, is_one(node.as_yield_node()?.arguments()))
+        .ReturnNode => (Type.Jump, is_one(node.as_return_node()?.arguments()))
+        .BreakNode => (Type.Jump, is_one(node.as_break_node()?.arguments()))
+        .NextNode => (Type.Jump, is_one(node.as_next_node()?.arguments()))
+        .AndNode => (Type.And, false)
+        .OrNode => (Type.Or, false)
+        .IfNode => {
+            let branch = node.as_if_node()?
+            let has_other = branch.subsequent() is .Some(other) && !(other.as_else_node() is .Some(clause) && clause.statements().is_none())
+            (Type.If, branch.statements().is_none() && !has_other)
+        }
+        .UnlessNode => {
+            let branch = node.as_unless_node()?
+            let has_other = branch.else_clause() is .Some(clause) && clause.statements().is_some()
+            (Type.If, branch.statements().is_none() && !has_other)
+        }
+        .WhileNode => {
+            let loop_ = node.as_while_node()?
+            (if loop_.is_begin_modifier() { Type.PostLoop } else { Type.While }, loop_.statements().is_none())
+        }
+        .UntilNode => {
+            let loop_ = node.as_until_node()?
+            (if loop_.is_begin_modifier() { Type.PostLoop } else { Type.While }, loop_.statements().is_none())
+        }
+        .CaseNode => (Type.Case, false)
+        .CaseMatchNode => (Type.CaseMatch, false)
+        .WhenNode => {
+            let clause = node.as_when_node()?
+            (Type.Keyword, clause.conditions().len() == 1 && clause.statements().is_none())
+        }
+        .DefNode => (Type.Def, false)
+        .ClassNode | .ModuleNode | .ForNode => (Type.Keyword, false)
+        .DefinedNode | .PostExecutionNode => (Type.Keyword, true)
+        .PreExecutionNode | .BlockArgumentNode => (Type.Other, true)
+        .SingletonClassNode => (Type.Other, node.as_singleton_class_node()?.body().is_none())
+        .ArrayNode => (Type.Array, node.as_array_node()?.elements().len() == 1)
+        .HashNode => (Type.Other, node.as_hash_node()?.elements().len() == 1)
+        .KeywordHashNode => (Type.Other, node.as_keyword_hash_node()?.elements().len() == 1)
+        .ArrayPatternNode => {
+            let pattern = node.as_array_pattern_node()?
+            (Type.Other, pattern.requireds().len() + pattern.posts().len() + (if pattern.rest().is_some() { 1u64 } else { 0u64 }) == 1)
+        }
+        .AssocNode => (Type.Pair, false)
+        .SplatNode | .AssocSplatNode => (Type.Splat, true)
+        .RangeNode => (Type.Range, false)
+        .InterpolatedStringNode => (Type.Dstr, false)
+        .RescueModifierNode => {
+            if child == id + 1 { return .Some(Parent { id, kind: .Keyword, is_single: false, above }) }
+            above = .Elsewhere
+            (Type.Resbody, false)
+        }
+        .PinnedExpressionNode => {
+            above = .Elsewhere
+            (Type.Begin, true)
+        }
+        .ConstantPathNode => {
+            // The scope of an assigned constant is right in the `casgn`.
+            if nodes.parent(id) is .Some(write) && write + 1 == id && nodes.kind(write) is .ConstantPathWriteNode | .ConstantPathOperatorWriteNode | .ConstantPathAndWriteNode | .ConstantPathOrWriteNode { return .Some(Parent { id: write, kind: .Assignment, is_single: false, above: .Of(write) }) }
+            (Type.Other, false)
+        }
+        kind => (if rn.cops.util.assignment.is_assignment(kind) { Type.Assignment } else { Type.Other }, false)
+    }
+    .Some(Parent { id, kind, is_single, above })
+}
+
+priv fn is_one(arguments: Option<prism.ArgumentsNode>) -> bool { arguments is .Some(list) && list.arguments().len() == 1 }
+
+/// The type of the parent's parent, if it is one that the cop asks for.
+priv fn Checker.type_above(checker: Checker, parent: Parent) -> Option<Type> {
+    match parent.above {
+        .Of(id) => .Some(checker.parent_of(id)?.kind)
+        .Resbody => .Some(.Resbody)
+        .Elsewhere => .None
+    }
+}
+
+priv fn Parent.is_call(parent: Parent) -> bool { parent.kind is .Send | .Csend }
+
+/// The `?` of a parent that is a ternary.
+priv fn Checker.question_of(checker: Checker, parent: Parent) -> Option<u64> {
+    if parent.kind != .If { return .None }
+    let branch = checker.nodes.node(parent.id).as_if_node()?
+    let question = branch.then_keyword_loc()?
+    if branch.if_keyword_loc().is_none() && question.as_slice() == b"?" { .Some(question.start()) } else { .None }
+}
+
+/// `parens_allowed?` or `ignore_syntax?`
+priv fn Checker.is_allowed(checker: Checker, parens: Parens) -> bool {
+    if parens.parent is .Some(parent) {
+        let is_allowed_in_parent = match parent.kind {
+            .Resbody | .Range | .PostLoop | .MatchWithLvasgn => true
+            .Pin => !checker.is_variable(parens.first)
+            .Send | .Csend => parens.first.kind() == .MatchPredicateNode || (parent.kind == .Send && checker.is_spaced_argument(parent))
+            .Super | .Yield => checker.is_spaced_argument(parent)
+            .Jump => checker.is_multiline(checker.nodes.node(parent.id))
+            .If => checker.cop.ternary_required && checker.question_of(parent).is_some()
+            _ => false
+        }
+        if is_allowed_in_parent || checker.type_above(parent) == .Some(.Resbody) { return true }
+        // `x = (a; b)`
+        if parens.count > 1 && !(parent.kind is .Begin | .Interpolation | .Def | .Block) { return true }
+        if checker.is_keyword(parent) && is_next_to_letter(parens, checker.source.raw) { return true }
+    }
+    // `disallowed_heredoc_position?`
+    if !rn.cops.util.parentheses_corrector.has_heredoc_before(checker.source.raw, parens.last, parens.close.0) { return false }
+    let after = rn.cops.util.parentheses_corrector.text_after(checker.buffer.text(), checker.buffer.from_raw(parens.close.1))
+    !after.is_empty() && !after.starts_with(b".") && !after.starts_with(b"&.") && !after.starts_with(b",")
+}
+
+/// `keyword?`
+priv fn Checker.is_keyword(checker: Checker, parent: Parent) -> bool {
+    match parent.kind {
+        .Keyword | .Super | .Yield | .Jump | .If | .While | .Case | .Def => true
+        .And | .Or => is_semantic_operator(checker.nodes.node(parent.id))
+        .Send => is_prefix_not(checker.nodes.node(parent.id))
+        _ => false
+    }
+}
+
+/// `and` or `or`.
+priv fn is_semantic_operator(node: prism.Node) -> bool {
+    if node.as_and_node() is .Some(both) { return both.operator_loc().as_slice() == b"and" }
+    node.as_or_node() is .Some(either) && either.operator_loc().as_slice() == b"or"
+}
+
+/// `prefix_not?`
+priv fn is_prefix_not(node: prism.Node) -> bool {
+    node.as_call_node() is .Some(call) && call.name().as_slice() == b"!" && call.message_loc() is .Some(selector) && selector.as_slice() == b"not"
+}
+
+/// `parens_required?`: `if(a)then`. Before the start of the file comes its last
+/// character, for Ruby's index -1.
+priv fn is_next_to_letter(parens: Parens, raw: [u8]) -> bool {
+    let (begin, end) = (parens.open.0, parens.close.1)
+    std.text.is_ascii_lower(raw[if begin == 0 { raw.len() - 1 } else { begin - 1 }]) || (end < raw.len() && std.text.is_ascii_lower(raw[end]))
+}
+
+/// Whether the only argument of a parent call without parentheses, `foo (1)`,
+/// is a parenthesized one.
+priv fn Checker.is_spaced_argument(checker: Checker, parent: Parent) -> bool {
+    let node = checker.nodes.node(parent.id)
+    if node.as_call_node() is .Some(call) { return is_parenthesized(call.arguments(), call.block()) && !is_paren(call.closing_loc()) && !rn.cops.util.nil_methods.operator_method(call.name().as_slice()) }
+    if node.as_super_node() is .Some(call) { return is_parenthesized(call.arguments(), call.block()) && !is_paren(call.rparen_loc()) }
+    node.as_yield_node() is .Some(call) && is_parenthesized(call.arguments(), .None) && !is_paren(call.rparen_loc())
+}
+
+/// Whether the arguments are one in parentheses.
+priv fn is_parenthesized(arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> bool {
+    if block is .Some(pass) && pass.kind() == .BlockArgumentNode { return false }
+    is_one(arguments) && arguments is .Some(list) && list.arguments().at(0).kind() == .ParenthesesNode
+}
+
+priv fn is_paren(closing: Option<prism.Location>) -> bool { closing is .Some(paren) && paren.as_slice() == b")" }
+
+priv fn Checker.is_multiline(checker: Checker, node: prism.Node) -> bool {
+    let (range, lines) = (node.location(), checker.source.line_index())
+    lines.line_of(range.start()) != lines.line_of(range.end())
+}
+
+/// `(Proc.new)`, where upstream calls `braces?` on a `send`.
+struct Raised {}
+
+/// `check`
+priv fn Checker.check(checker: Checker, move parens: Parens) -> Result<Option<Found>, Raised> needs { std.sys.Env } {
+    let node = parens.first
+    let what = checker.find_offense_message(parens)?
+    if what is .Some(what) {
+        if node.kind() != .RangeNode || what == "block body" || checker.is_call_argument(parens) { return .Ok(.Some(Found { parens, what })) }
+        // `begin_node = begin_node.parent`
+        let .Some(parent) = parens.parent else { return .Ok(.None) }
+        if parent.kind != .Begin { return .Ok(.None) }
+        let .Some(outer) = checker.parens_of(parent.id) else { return .Ok(.None) }
+        return .Ok(.Some(Found { parens: outer, what }))
+    }
+    if !checker.is_call_node(node) { return .Ok(.None) }
+    match checker.check_send(parens) {
+        .Some(what) => .Ok(.Some(Found { parens, what }))
+        .None => .Ok(.None)
+    }
+}
+
+/// `find_offense_message`
+priv fn Checker.find_offense_message(checker: Checker, parens: Parens) -> Result<Option<view str>, Raised> needs { std.sys.Env } {
+    let node = parens.first
+    let kind = node.kind()
+    let parent = parens.parent
+    let is_in_begin = parent is .Some(parent) && parent.kind is .Begin | .Interpolation
+    if is_redundant_keyword(node) { return .Ok(.Some("a keyword")) }
+    if checker.is_literal(node) && (kind != .RangeNode || (is_in_begin && parent is .Some(parent) && parent.is_single)) { return .Ok(.Some("a literal")) }
+    if checker.is_variable(node) { return .Ok(.Some("a variable")) }
+    if kind is .ConstantReadNode | .ConstantPathNode { return .Ok(.Some("a constant")) }
+    if (parent is .Some(parent) && parent.kind == .Block) || (is_in_begin && checker.is_body_range(parens)) { return .Ok(.Some("block body")) }
+    if rn.cops.util.assignment.is_assignment(kind) && (parent.is_none() || is_in_begin) { return .Ok(.Some("an assignment")) }
+    match lambda_or_proc(node) {
+        .Send => return .Err(Raised {})
+        .Block { braces: true } => return .Ok(.Some("an expression"))
+        _ => {}
+    }
+    if checker.is_disallowed_pattern_matching(parens) { return .Ok(.Some("a one-line pattern matching")) }
+    if is_in_begin && parent is .Some(parent) && checker.type_above(parent) == .Some(.Dstr) { return .Ok(.Some("an interpolated expression")) }
+    if checker.is_call_argument(parens) && !is_semantic_operator(node) { return .Ok(.Some("a method argument")) }
+    if checker.is_disallowed_rescue(parens) { return .Ok(.Some("a one-line rescue")) }
+    if is_chained(parens) { return .Ok(.None) }
+    if kind is .AndNode | .OrNode { return .Ok(if checker.is_disallowed_logical(parens) { .Some("a logical expression") } else { .None }) }
+    .Ok(if parent.is_none() && is_comparison(node) { .Some("a comparison expression") } else { .None })
+}
+
+/// `keyword_with_redundant_parentheses?`
+priv fn is_redundant_keyword(node: prism.Node) -> bool {
+    match node.kind() {
+        .SourceFileNode | .SourceLineNode | .SourceEncodingNode | .RetryNode | .RedoNode | .SelfNode => true
+        .ReturnNode => node.as_return_node() is .Some(jump) && has_redundant_arguments(jump.arguments(), false)
+        .BreakNode => node.as_break_node() is .Some(jump) && has_redundant_arguments(jump.arguments(), false)
+        .NextNode => node.as_next_node() is .Some(jump) && has_redundant_arguments(jump.arguments(), false)
+        .YieldNode => node.as_yield_node() is .Some(call) && has_redundant_arguments(call.arguments(), is_paren(call.rparen_loc()))
+        .SuperNode => {
+            let .Some(call) = node.as_super_node() else { return false }
+            if call.block() is .Some(block) {
+                // A `block`, or a `block_pass` among the arguments.
+                return block.kind() == .BlockArgumentNode && is_paren(call.rparen_loc())
+            }
+            has_redundant_arguments(call.arguments(), is_paren(call.rparen_loc()))
+        }
+        .ForwardingSuperNode => node.as_forwarding_super_node() is .Some(call) && call.block().is_none()
+        .DefinedNode => node.as_defined_node() is .Some(defined) && (defined.value().kind() == .ParenthesesNode || is_paren(defined.rparen_loc()))
+        .BeginNode => {
+            let .Some(block) = node.as_begin_node() else { return false }
+            if block.begin_keyword_loc().is_none() || block.rescue_clause().is_some() || block.ensure_clause().is_some() { return false }
+            block.statements() is .None || is_parenthesized_body(block.statements())
+        }
+        .PostExecutionNode => node.as_post_execution_node() is .Some(block) && is_parenthesized_body(block.statements())
+        .CallNode => is_prefix_not(node) && node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_none() && is_paren(call.closing_loc())
+        _ => false
+    }
+}
+
+/// `node.children.empty? || parentheses?(node)`, but for an only child that is a
+/// `begin` whether that has parentheses.
+priv fn has_redundant_arguments(arguments: Option<prism.ArgumentsNode>, has_parentheses: bool) -> bool { arguments.is_none() || has_parentheses || is_parenthesized(arguments, .None) }
+
+priv fn is_parenthesized_body(statements: Option<prism.StatementsNode>) -> bool {
+    statements is .Some(body) && body.body().len() == 1 && body.body().at(0).kind() == .ParenthesesNode
+}
+
+/// `literal?`
+priv fn Checker.is_literal(checker: Checker, node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => true
+        .SymbolNode | .InterpolatedSymbolNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode => true
+        .ArrayNode | .HashNode | .RangeNode | .TrueNode | .FalseNode | .NilNode => true
+        // The Parser gem reads `- 1` as one literal.
+        .CallNode => checker.cop.parser.whitequark && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some()
+        _ => false
+    }
+}
+
+/// `variable?`
+priv fn Checker.is_variable(checker: Checker, node: prism.Node) -> bool {
+    match node.kind() {
+        .LocalVariableReadNode => !checker.is_numbered_send(node)
+        .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode => true
+        .ItLocalVariableReadNode => checker.cop.it_variable
+        _ => false
+    }
+}
+
+/// Whether the node is `_1` to `_9` before Ruby 2.7, where it is a method call.
+/// Prism always has a variable.
+priv fn Checker.is_numbered_send(checker: Checker, node: prism.Node) -> bool {
+    if checker.cop.ruby >= 2.7 { return false }
+    let .Some(variable) = node.as_local_variable_read_node() else { return false }
+    let name = variable.name().as_slice()
+    name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9'
+}
+
+/// `begin_node.chained?`: the parentheses are a receiver, the first node in a
+/// call.
+priv fn is_chained(parens: Parens) -> bool { parens.parent is .Some(parent) && parent.is_call() && parens.id == parent.id + 1 }
+
+/// `body_range?` for parentheses in a `begin`: a beginless range that is its
+/// first child or an endless one that is its last.
+priv fn Checker.is_body_range(checker: Checker, parens: Parens) -> bool needs { std.sys.Env } {
+    let .Some(range) = parens.first.as_range_node() else { return false }
+    let is_open = (range.left().is_none(), range.right().is_none())
+    if !is_open.0 && !is_open.1 { return false }
+    let .Some(statements) = checker.nodes.parent_node(parens.id) else { return false }
+    let .Some(list) = statements.as_statements_node() else { return true }
+    (is_open.0 && list.body().first() is .Some(first) && checker.is_equal(first, parens)) || (is_open.1 && list.body().last() is .Some(last) && checker.is_equal(last, parens))
+}
+
+/// `node == begin_node`, which compares the Parser ASTs.
+priv fn Checker.is_equal(checker: Checker, node: prism.Node, parens: Parens) -> bool needs { std.sys.Env } {
+    if node.index() == parens.id { return true }
+    if node.kind() != .ParenthesesNode { return false }
+    let raw = checker.source.raw
+    rn.cops.util.parser_eq.parser_sexp(raw, node) == rn.cops.util.parser_eq.parser_sexp(raw, checker.nodes.node(parens.id))
+}
+
+@derive(Copy, Eq)
+enum LambdaOrProc {
+    No
+    /// A `block`. `braces` is also true for any `->`.
+    Block { braces: bool }
+    /// A bare `Proc.new`.
+    Send
+}
+
+/// `lambda_or_proc?`
+priv fn lambda_or_proc(node: prism.Node) -> LambdaOrProc {
+    if node.kind() == .LambdaNode { return .Block { braces: true } }
+    let .Some(call) = node.as_call_node() else { return .No }
+    if rn.shapes.has_parser_args(call) { return .No }
+    let name = call.name().as_slice()
+    let is_proc_new = name == b"new" && !call.is_safe_navigation() && call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"Proc"])
+    let is_function = call.receiver().is_none() && (name == b"lambda" || name == b"proc")
+    if !is_proc_new && !is_function { return .No }
+    let .Some(block) = rn.shapes.literal_block(call) else { return if is_proc_new { .Send } else { .No } }
+    if name != b"lambda" && rn.shapes.block_kind(block) != .Block { return .No }
+    .Block { braces: block.closing_loc().as_slice() == b"}" }
+}
+
+/// `disallowed_one_line_pattern_matching?`
+priv fn Checker.is_disallowed_pattern_matching(checker: Checker, parens: Parens) -> bool {
+    if !(parens.first.kind() is .MatchPredicateNode | .MatchRequiredNode) { return false }
+    if parens.parent is .Some(parent) {
+        if parent.kind == .Assignment { return false }
+        if parent.kind == .Def && checker.nodes.node(parent.id).as_def_node() is .Some(def) && def.equal_loc().is_some() { return false }
+    }
+    let above = checker.nodes.parent(parens.id)
+    while above is .Some(id) {
+        if checker.nodes.kind(id) is .AndNode | .OrNode { return false }
+        above = checker.nodes.parent(id)
+    }
+    true
+}
+
+/// `argument_of_parenthesized_method_call?`
+priv fn Checker.is_call_argument(checker: Checker, parens: Parens) -> bool needs { std.sys.Env } {
+    let .Some(parent) = parens.parent else { return false }
+    if !parent.is_call() || is_chained(parens) { return false }
+    let .Some(call) = checker.nodes.node(parent.id).as_call_node() else { return false }
+    if !is_paren(call.closing_loc()) || needs_parentheses(parens.first) { return false }
+    !(call.receiver() is .Some(receiver) && checker.is_equal(receiver, parens))
+}
+
+/// `basic_conditional?`, a `rescue` or `method_call_parentheses_required?`
+priv fn needs_parentheses(node: prism.Node) -> bool {
+    match node.kind() {
+        .IfNode | .UnlessNode | .RescueModifierNode => true
+        .WhileNode => node.as_while_node() is .Some(statement) && !statement.is_begin_modifier()
+        .UntilNode => node.as_until_node() is .Some(statement) && !statement.is_begin_modifier()
+        .CallNode => {
+            let .Some(call) = node.as_call_node() else { return false }
+            rn.shapes.literal_block(call).is_none() && (call.receiver().is_none() || call.call_operator_loc().is_some()) && rn.shapes.has_parser_args(call)
+        }
+        _ => false
+    }
+}
+
+/// `oneline_rescue_parentheses_required?`, which despite its name is true where
+/// they are not.
+priv fn Checker.is_disallowed_rescue(checker: Checker, parens: Parens) -> bool needs { std.sys.Env } {
+    if parens.first.kind() != .RescueModifierNode { return false }
+    let .Some(parent) = parens.parent else { return false }
+    match parent.kind {
+        .Send | .Csend | .Array | .Pair => false
+        .If | .While | .Case | .CaseMatch => checker.question_of(parent).is_none() && !(checker.condition_of(parent) is .Some(condition) && checker.is_equal(condition, parens))
+        _ => true
+    }
+}
+
+priv fn Checker.condition_of(checker: Checker, parent: Parent) -> Option<prism.Node> {
+    let node = checker.nodes.node(parent.id)
+    match node.kind() {
+        .IfNode => .Some(node.as_if_node()?.predicate())
+        .UnlessNode => .Some(node.as_unless_node()?.predicate())
+        .WhileNode => .Some(node.as_while_node()?.predicate())
+        .UntilNode => .Some(node.as_until_node()?.predicate())
+        .CaseNode => node.as_case_node()?.predicate()
+        .CaseMatchNode => node.as_case_match_node()?.predicate()
+        _ => .None
+    }
+}
+
+/// `disallowed_logical_expression?` for an `and` or `or` node.
+priv fn Checker.is_disallowed_logical(checker: Checker, parens: Parens) -> bool {
+    if checker.cop.multiline_allowed && checker.is_multiline(parens.first) { return false }
+    let .Some(parent) = parens.parent else { return true }
+    if is_semantic_operator(parens.first) { return false }
+    match parent.kind {
+        .Or | .Send | .Splat => false
+        .And => parens.first.kind() == .AndNode
+        .If => checker.question_of(parent).is_none()
+        _ => true
+    }
+}
+
+/// `node.respond_to?(:comparison_method?) && node.comparison_method?`
+priv fn is_comparison(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return rn.shapes.literal_block(call).is_none() && rn.cops.util.expression.is_comparison(call.name().as_slice()) }
+    node.as_def_node() is .Some(def) && rn.cops.util.expression.is_comparison(def.name().as_slice())
+}
+
+/// `call_node?`: a `send` or `csend`, or a block with braces that is no lambda
+/// or proc.
+priv fn Checker.is_call_node(checker: Checker, node: prism.Node) -> bool {
+    if rn.cops.util.blocks.block_of(node) is .Some(block) { return block.closing_loc().as_slice() == b"}" && lambda_or_proc(node) == .No }
+    node.kind() == .CallNode || checker.is_variable_send(node)
+}
+
+/// Whether Prism has a variable where Parser has a `send`.
+priv fn Checker.is_variable_send(checker: Checker, node: prism.Node) -> bool { (node.kind() == .ItLocalVariableReadNode && !checker.cop.it_variable) || checker.is_numbered_send(node) }
+
+/// `check_send`. The node of a block is its send.
+priv fn Checker.check_send(checker: Checker, parens: Parens) -> Option<view str> {
+    let node = parens.first
+    // The Parser gem reads `- 1.abs` as a call on `-1`.
+    if checker.cop.parser.whitequark && node.as_call_node() is .Some(sign) && rn.cops.util.parser_eq.signed_numeric_operand(sign) is .Some((operand, _)) { node = operand }
+    if is_unary(node) { return if checker.is_redundant_unary(parens, node) { .Some("a unary operation") } else { .None } }
+    if node.as_call_node() is .Some(call) && call.equal_loc().is_some() && parens.parent is .Some(parent) && parent.kind is .If | .While && checker.condition_of(parent) is .Some(condition) && condition.index() == parens.id { return .None }
+    if checker.is_redundant_call(parens, node) { .Some("a method call") } else { .None }
+}
+
+/// `unary_operation?`
+priv fn is_unary(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    rn.cops.util.nil_methods.operator_method(call.name().as_slice()) && call.message_loc() is .Some(selector) && selector.start() == node.location().start()
+}
+
+/// `check_unary`
+priv fn Checker.is_redundant_unary(checker: Checker, parens: Parens, node: prism.Node) -> bool {
+    if is_chained(parens) { return false }
+    let operand = node
+    // `node = node.children.first while suspect_unary?(node)`
+    while is_unary(operand) && !is_prefix_not(operand) && operand.as_call_node() is .Some(call) && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() && call.receiver() is .Some(receiver) { operand = receiver }
+    // Below the top a block is not taken for its send.
+    if operand.index() != node.index() && rn.cops.util.blocks.block_of(operand).is_some() { return false }
+    checker.is_redundant_call(parens, operand)
+}
+
+/// `method_call_with_redundant_parentheses?`
+priv fn Checker.is_redundant_call(checker: Checker, parens: Parens, node: prism.Node) -> bool {
+    let is_call = node.kind() is .CallNode | .SuperNode | .YieldNode | .DefinedNode || checker.is_variable_send(node)
+    if !is_call || is_prefix_not(node) { return false }
+    // `singular_parenthesized_parent?`
+    let .Some(parent) = parens.parent else { return true }
+    if parent.is_single && parent.kind != .Splat { return true }
+    match node.kind() {
+        .CallNode => {
+            let .Some(call) = node.as_call_node() else { return false }
+            !rn.shapes.has_parser_args(call) || is_paren(call.closing_loc()) || has_square_brackets(call)
+        }
+        .SuperNode => {
+            let .Some(call) = node.as_super_node() else { return false }
+            (call.arguments().is_none() && !(call.block() is .Some(block) && block.kind() == .BlockArgumentNode)) || is_paren(call.rparen_loc())
+        }
+        .YieldNode => node.as_yield_node() is .Some(call) && (call.arguments().is_none() || is_paren(call.rparen_loc()))
+        .DefinedNode => node.as_defined_node() is .Some(defined) && is_paren(defined.rparen_loc())
+        _ => true
+    }
+}
+
+/// `square_brackets?`: `` (send `{(send _recv _msg) str array hash const #variable?} :[] ...) ``
+priv fn has_square_brackets(call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || call.name().as_slice() != b"[]" { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    for id in receiver.index()..receiver.end() { if is_indexable(receiver.t.at(id)) { return true } }
+    false
+}
+
+/// Whether Parser has one of the nodes that `square_brackets?` looks for.
+priv fn is_indexable(node: prism.Node) -> bool {
+    match node.kind() {
+        .CallNode => node.as_call_node() is .Some(call) && !call.is_safe_navigation() && !rn.shapes.has_parser_args(call)
+        // The `lambda` of a `->`, and the `send`s that are assigned to.
+        .LambdaNode | .CallOperatorWriteNode | .CallAndWriteNode | .CallOrWriteNode | .CallTargetNode => true
+        .StringNode | .SourceFileNode | .ArrayNode | .HashNode | .KeywordHashNode | .ConstantReadNode | .ConstantPathNode => true
+        .LocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode | .ItLocalVariableReadNode => true
+        // Their content is a `str`.
+        .XStringNode => node.as_x_string_node() is .Some(string) && !string.content_loc().as_slice().is_empty()
+        .RegularExpressionNode => node.as_regular_expression_node() is .Some(regexp) && !regexp.content_loc().as_slice().is_empty()
+        .MatchLastLineNode => node.as_match_last_line_node() is .Some(regexp) && !regexp.content_loc().as_slice().is_empty()
+        _ => false
+    }
+}
+
+/// `ternary_condition? && next_char_is_question_mark?`, which compares the
+/// columns, not the lines.
+priv fn Checker.is_before_question(checker: Checker, parens: Parens) -> bool {
+    let lines = checker.source.line_index()
+    parens.parent is .Some(parent) && checker.question_of(parent) is .Some(question) && lines.line_col(parens.close.1).1 == lines.line_col(question).1
+}
+
+/// `reparse_scope`: the innermost `def`, class or module that is met going down
+/// from the root through nodes that contain the parentheses.
+priv fn Checker.reparse_scope(checker: Checker, parens: Parens) -> Option<(u64, u64)> {
+    let scope: Option<(u64, u64)> = .None
+    let above = checker.nodes.parent(parens.id)
+    while above is .Some(id) {
+        let node = checker.nodes.node(id)
+        let range = node.location()
+        if range.start() > parens.open.0 || range.end() < parens.close.1 {
+            // Not in a heredoc's range, for one. Parser has no node for these two.
+            if !(node.kind() is .StatementsNode | .ArgumentsNode) { scope = .None }
+        } else if scope.is_none() && node.kind() is .DefNode | .ClassNode | .ModuleNode | .SingletonClassNode {
+            scope = .Some((range.start(), range.end()))
+        }
+        above = checker.nodes.parent(id)
+    }
+    scope
+}

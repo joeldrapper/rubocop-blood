@@ -1,0 +1,72 @@
+namespace rn.cops.style_special_global_vars
+
+/// Each offense's source and corrected file, plus the error positions.
+priv fn run(src: str, style: Style) -> (Vec<(str, str)>, Vec<u64>) needs { prism.C, std.sys.Env } {
+    let result = prism.parse_latest(src)
+    assert result.errors().is_empty()
+    let nodes = rn.cops.nodes.NodeIndex.build(result.node())
+    let cop = Configured { style, require_english: true, correction_safe: false }
+    let (offenses, errors) = cop.check(std.bytes.of_str(src), nodes, .None)
+    let out: Vec<(str, str)> = []
+    for o in offenses {
+        let .Some(corrector) = o.corrector else { continue }
+        out.push((src[o.begin..o.end].clone(), std.text.from_utf8_lossy(corrector.rewrite(std.bytes.of_str(src)))))
+    }
+    (move out, move errors)
+}
+
+test "preferred names" {
+    let e = Style.English
+    assert preferred_names(e, "$$*") == Option<Vec<str>>.Some(["$$ARGV", "ARGV"])
+    assert preferred_names(e, "$$FS") == Option<Vec<str>>.Some(["$$FS"])
+    assert preferred_names(.Perl, "$$FS") == Option<Vec<str>>.Some(["$$;"])
+    let b = Style.BuiltinEnglish
+    assert preferred_names(b, "$$0") == Option<Vec<str>>.Some(["$$PROGRAM_NAME"])
+    assert preferred_names(b, "$$PROGRAM_NAME") == Option<Vec<str>>.Some(["$$PROGRAM_NAME"])
+    assert preferred_names(b, "$$ARGV") == Option<Vec<str>>.Some(["$$*"])
+    assert preferred_names(b, "$$stdout") == Option<Vec<str>>.None
+}
+
+test "messages" {
+    let e = Style.English
+    let .Some(star) = preferred_names(e, "$$*") else {
+        assert false
+        return
+    }
+    assert message(e, "$$*", star) == "Prefer `$$ARGV` from the stdlib 'English' module (don't forget to require it) or `ARGV` over `$$*`."
+    let .Some(colon) = preferred_names(e, "$$:") else {
+        assert false
+        return
+    }
+    assert message(e, "$$:", colon) == "Prefer `$$LOAD_PATH` over `$$:`."
+}
+
+test "corrections" {
+    provide { prism.C, std.sys.Host } {
+        let e = Style.English
+        let (o, _) = run("x = 1\nputs \"#{$$!} #$$; #{($$0)}\"\nrequire \"English\"\n", e)
+        assert o.len() == 3
+        assert o[0].1 == "require 'English'\nx = 1\nputs \"#{$$ERROR_INFO} #$$; #{($$0)}\"\n"
+        assert o[1].1 == "x = 1\nputs \"#{$$!} #{$$FIELD_SEPARATOR} #{($$0)}\"\nrequire \"English\"\n"
+        assert o[2].1 == "x = 1\nputs \"#{$$!} #$$; #{$$PROGRAM_NAME}\"\nrequire \"English\"\n"
+        let (o, _) = run("require 'English'\nputs $$!\n", e)
+        assert o[0].1 == "require 'English'\nputs $$ERROR_INFO\n"
+        let (o, _) = run("class Foo\n  $$!\nend\n", e)
+        assert o[0].1 == "require 'English'\nclass Foo\n  $$ERROR_INFO\nend\n"
+        let (o, _) = run("(($$!; foo))\n", e)
+        assert o[0].1 == "(require 'English'\n($$ERROR_INFO; foo))\n"
+        let (o, _) = run("def ($$0).foo; end\nalias $$a $$!\n:\"#{$$0}\"", e)
+        assert o.len() == 2
+        assert o[1].1 == "def ($$0).foo; end\nalias $$a $$!\n:\"$$PROGRAM_NAME\""
+        let (o, _) = run("puts \"#{$$LOAD_PATH}\"\n", .Perl)
+        assert o[0].1 == "puts \"#$$:\"\n"
+    }
+}
+
+test "clobbering" {
+    provide { prism.C, std.sys.Host } {
+        let (o, errors) = run("($$!)\n", .English)
+        assert o.is_empty()
+        assert errors == [1]
+    }
+}

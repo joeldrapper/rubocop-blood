@@ -1,0 +1,66 @@
+/// The `ConfigurableFormatting` mixin
+/// (`lib/rubocop/cop/mixin/configurable_formatting.rb`), which the naming and
+/// numbering cops share: `ConfigurableEnforcedStyle#style` and the class
+/// emitter half of `valid_name?`. The format half is in
+/// `configurable_naming` and `configurable_numbering`.
+namespace rn.cops.mixins.configurable_formatting
+
+/// `ConfigurableEnforcedStyle#style`: `EnforcedStyle`, which must be one of
+/// `SupportedStyles`. RuboCop raises otherwise, so the bridge takes over.
+pub fn enforced_style(cop_config: rn.config.config.CopConfig) -> Result<str, str> { configured_style(cop_config, "EnforcedStyle", "SupportedStyles") }
+
+/// The same for a style that the cop keeps under other keys.
+pub fn configured_style(cop_config: rn.config.config.CopConfig, key: str, supported_key: str) -> Result<str, str> {
+    let .Some(enforced) = cop_config.get(key) else { return .Err("no ${key}") }
+    let .Some(style) = name_of(enforced) else { return .Err("${key} is not a string") }
+    let .Some(.Array(supported)) = cop_config.get(supported_key) else { return .Err("${supported_key} is not an array") }
+    let is_supported = false
+    for value in supported {
+        // `map(&:to_sym)`
+        let .Some(name) = name_of(value) else { return .Err("${supported_key} holds a non-string") }
+        if name == style { is_supported = true }
+    }
+    if is_supported { .Ok(style.to_owned()) } else { .Err("Unknown style ${style} selected!") }
+}
+
+priv fn name_of(value: rn.config.value.Value) -> Option<view str> {
+    match value {
+        .Str(name) | .Sym(name) => .Some(name)
+        _ => .None
+    }
+}
+
+/// `class_emitter_method?(node, name)` for the `def` with this id:
+///
+/// ```ruby
+/// return false unless node.parent && node.defs_type?
+/// node = node.parent while node.parent.defs_type?
+/// node.parent.each_child_node(:class).any? { |c| c.loc.name.is?(name.to_s) }
+/// ```
+///
+/// `Err` where RuboCop raises `NoMethodError` (undefined method
+/// `defs_type?' for nil): a `defs` alone in a `defs` alone in the file.
+/// Statements are the one parent where a class and a singleton method sit
+/// side by side, and Parser has no node for a single statement: its parent is
+/// then the owner of the statements.
+pub fn class_emitter_method(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Result<bool, ()> {
+    let .Some(def) = nodes.node(id).as_def_node() else { return .Ok(false) }
+    if def.receiver().is_none() { return .Ok(false) }
+    let method = id
+    loop {
+        let .Some(parent) = nodes.parent(method) else { return .Ok(false) }
+        let .Some(statements) = nodes.node(parent).as_statements_node() else { return .Ok(false) }
+        if statements.body().len() > 1 { return .Ok(has_class_named(statements, def.name().as_slice())) }
+        let .Some(owner) = nodes.parent(parent) else { return .Ok(false) }
+        if nodes.kind(owner) == .ProgramNode { return if method == id { .Ok(false) } else { .Err(()) } }
+        let .Some(outer) = nodes.node(owner).as_def_node() else { return .Ok(false) }
+        if outer.receiver().is_none() { return .Ok(false) }
+        method = owner
+    }
+}
+
+priv fn has_class_named(statements: prism.StatementsNode, name: [u8]) -> bool {
+    statements.body().any({ node =>
+        node.as_class_node() is .Some(class) && class.constant_path().location().as_slice() == name
+    })
+}

@@ -1,0 +1,262 @@
+namespace rn.cops.naming_predicate_method
+
+pub const COP_NAME: str = "Naming/PredicateMethod"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingPredicateMethod), notes: "0 diffs: spec corpus (508), 5 repos with own and default config (2512), default repos with Mode aggressive, AllowedMethods [] and a custom list, AllowedPatterns strings, AllowBangMethods true; an edge-case file (returns, elsif/unless/case/in branches, while_post, super/zsuper, not(), literals) under conservative, aggressive and AllowBangMethods/WaywardPredicates/AllowedPatterns variants; default repos with WaywardPredicates [], a custom list, a combined Mode aggressive/regexp AllowedPatterns variant, and symbol Mode with IgnoredMethods and scalar WaywardPredicates. Non-string Mode goes to the bridge" }
+
+priv const MSG_PREDICATE: str = "Predicate method names should end with `?`."
+priv const MSG_NON_PREDICATE: str = "Non-predicate method names should not end with `?`."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    // `cop_config.fetch('Mode', :conservative).to_sym` raises for anything but
+    // a string or a symbol.
+    let conservative = match options.get("Mode") {
+        .None => true
+        .Some(.Str(mode)) => mode == "conservative"
+        .Some(.Sym(mode)) => mode == "conservative"
+        .Some(other) => return .Err("Mode: ${other.inspect()}")
+    }
+    let wayward_predicates: Vec<str> = []
+    if options.get("WaywardPredicates") is .Some(listed) {
+        // `include?(name.to_s)`: only strings can match.
+        for value in listed.to_array() {
+            if value is .Str(name) { wayward_predicates.push(name.clone()) }
+        }
+    }
+    .Ok(.NamingPredicateMethod(Box.new(Configured {
+        allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?,
+        conservative,
+        allow_bang_methods: options.is_on("AllowBangMethods"),
+        wayward_predicates,
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+pub struct Configured {
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    conservative: bool
+    allow_bang_methods: bool
+    wayward_predicates: Vec<str>
+    /// parser_whitequark: a spaced sign folds into the numeric literal
+    /// below any postfix calls (`- 1` is `(int -1)`, `- 1.abs` is `(send
+    /// (int -1) :abs)`), where Prism has a `-@`/`+@` call around the operand
+    /// (`util.parser_eq.signed_numeric_operand`).
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for (_, node) in nodes.of(.DefNode) {
+        if node.as_def_node() is .Some(def) && cop.check(def, nodes) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_def`.
+priv fn Configured.check(cop: Configured, def: prism.DefNode, nodes: rn.cops.nodes.NodeIndex) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    let body = def.body()?
+    let name = def.name().as_slice()
+    if cop.is_allowed(name) { return .None }
+    let values = cop.return_values(body, nodes)
+    if cop.conservative && (values.other_call || values.super_call) { return .None }
+
+    let message = if name.ends_with(b"?") {
+        // `potential_non_predicate?`
+        if !values.literal || (cop.conservative && values.boolean) { return .None }
+        MSG_NON_PREDICATE
+    } else {
+        // `all_return_values_boolean?`, which skips `super`.
+        if !values.boolean || values.literal || values.other_call || values.other { return .None }
+        MSG_PREDICATE
+    }
+    let selector = def.name_loc()
+    .Some(rn.offense.Offense.new(COP_NAME, message, selector.start(), selector.end()))
+}
+
+/// `allowed?`.
+priv fn Configured.is_allowed(cop: Configured, name: [u8]) -> bool needs { rx.Cache } {
+    name == b"initialize"
+        || (cop.allow_bang_methods && name.ends_with(b"!"))
+        || rn.cops.util.nil_methods.operator_method(name)
+        || cop.allowed.allowed(std.text.from_utf8_lossy(name))
+}
+
+/// Which kinds of value a method returns.
+@derive(Copy)
+struct ReturnValues {
+    /// `true`, `false` or a call of a method that returns one.
+    boolean: bool = false
+    /// Any other literal, `nil` included.
+    literal: bool = false
+    /// Any other call.
+    other_call: bool = false
+    super_call: bool = false
+    other: bool = false
+}
+
+/// `return_values(node.body)`: those of every `return` below (nested methods
+/// included), and the last expression's.
+priv fn Configured.return_values(cop: Configured, body: prism.Node, nodes: rn.cops.nodes.NodeIndex) -> ReturnValues {
+    let values = ReturnValues {}
+    let returns = nodes.ids_of(.ReturnNode)
+    let at = std.slice.partition_point(returns, { id => id < body.index() })
+    while at < returns.len() && returns[at] < body.end() {
+        if nodes.node(returns[at]).as_return_node() is .Some(returned) { cop.add_return(mut values, returned) }
+        at += 1
+    }
+    match body.as_statements_node() {
+        .Some(statements) => cop.add_last(mut values, .Some(statements))
+        .None => cop.add(mut values, body)
+    }
+    values
+}
+
+/// `extract_return_value` on a `return`. In `WrappedArguments#arguments` a
+/// `begin` first child stands for its children, and the others are dropped.
+priv fn Configured.add_return(cop: Configured, mut values: ReturnValues, returned: prism.ReturnNode) {
+    let .Some(arguments) = returned.arguments() else {
+        values.literal = true
+        return
+    }
+    let list = arguments.arguments()
+    if list.first() is .Some(first) && first.as_parentheses_node() is .Some(parentheses) {
+        match parentheses.body() {
+            .None => { values.literal = true }
+            .Some(body) => match body.as_statements_node() {
+                .Some(statements) => cop.add_only(mut values, statements.body())
+                .None => cop.add(mut values, body)
+            }
+        }
+        return
+    }
+    cop.add_only(mut values, list)
+}
+
+/// The value of `return` with these arguments: `nil` for none, an array for
+/// several.
+priv fn Configured.add_only(cop: Configured, mut values: ReturnValues, list: prism.NodeList) {
+    if list.len() == 1 { cop.add(mut values, list.at(0)) } else { values.literal = true }
+}
+
+/// `last_value` of a branch, `nil` when it is empty. A branch of several
+/// statements, or of one in parentheses, is a Parser `begin`.
+priv fn Configured.add_last(cop: Configured, mut values: ReturnValues, statements: Option<prism.StatementsNode>) {
+    let .Some(last) = last_expression(statements) else {
+        values.literal = true
+        return
+    }
+    match last.as_return_node() {
+        .Some(returned) => cop.add_return(mut values, returned)
+        .None => cop.add(mut values, last)
+    }
+}
+
+priv fn last_expression(statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let list = statements?.body()
+    let last = list.last()?
+    if list.len() > 1 { return .Some(last) }
+    let .Some(parentheses) = last.as_parentheses_node() else { return .Some(last) }
+    let body = parentheses.body()?
+    match body.as_statements_node() {
+        .Some(inner) => inner.body().last()
+        .None => .Some(body)
+    }
+}
+
+/// `process_return_values`: takes conditionals, `and` and `or` apart.
+priv fn Configured.add(cop: Configured, mut values: ReturnValues, node: prism.Node) {
+    match node.kind() {
+        .AndNode => if node.as_and_node() is .Some(clauses) {
+            cop.add(mut values, clauses.left())
+            cop.add(mut values, clauses.right())
+        }
+        .OrNode => if node.as_or_node() is .Some(clauses) {
+            cop.add(mut values, clauses.left())
+            cop.add(mut values, clauses.right())
+        }
+        .IfNode => if node.as_if_node() is .Some(conditional) { cop.add_if(mut values, conditional) }
+        .UnlessNode => if node.as_unless_node() is .Some(conditional) {
+            cop.add_last(mut values, conditional.statements())
+            cop.add_else(mut values, conditional.else_clause())
+        }
+        // `begin ... end while x` is not `conditional?`.
+        .WhileNode => if node.as_while_node() is .Some(loop_) {
+            if loop_.is_begin_modifier() { values.other = true } else { cop.add_last(mut values, loop_.statements()) }
+        }
+        .UntilNode => if node.as_until_node() is .Some(loop_) {
+            if loop_.is_begin_modifier() { values.other = true } else { cop.add_last(mut values, loop_.statements()) }
+        }
+        .CaseNode => if node.as_case_node() is .Some(case) {
+            let conditions = case.conditions()
+            for i in 0..conditions.len() {
+                if conditions.at(i).as_when_node() is .Some(branch) { cop.add_last(mut values, branch.statements()) }
+            }
+            cop.add_else(mut values, case.else_clause())
+        }
+        .CaseMatchNode => if node.as_case_match_node() is .Some(case) {
+            let conditions = case.conditions()
+            for i in 0..conditions.len() {
+                if conditions.at(i).as_in_node() is .Some(branch) { cop.add_last(mut values, branch.statements()) }
+            }
+            cop.add_else(mut values, case.else_clause())
+        }
+        _ => cop.add_simple(mut values, node)
+    }
+}
+
+/// An `if` without `else` can return `nil`, but rubocop-ast's
+/// `IfNode#branches` has no branch for the missing `else` of an `elsif`.
+priv fn Configured.add_if(cop: Configured, mut values: ReturnValues, conditional: prism.IfNode) {
+    if conditional.subsequent().is_none() { values.literal = true }
+    let branch = conditional
+    loop {
+        cop.add_last(mut values, branch.statements())
+        let .Some(next) = branch.subsequent() else { return }
+        let .Some(elsif) = next.as_if_node() else { return cop.add_else(mut values, next.as_else_node()) }
+        branch = elsif
+    }
+}
+
+priv fn Configured.add_else(cop: Configured, mut values: ReturnValues, clause: Option<prism.ElseNode>) {
+    cop.add_last(mut values, if clause is .Some(else_) { else_.statements() } else { .None })
+}
+
+/// A value that is neither a conditional nor `and` or `or`.
+priv fn Configured.add_simple(cop: Configured, mut values: ReturnValues, node: prism.Node) {
+    match node.kind() {
+        .TrueNode | .FalseNode => { values.boolean = true }
+        .NilNode | .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SourceFileNode
+        | .SourceLineNode | .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SymbolNode
+        | .InterpolatedSymbolNode | .ArrayNode | .HashNode | .KeywordHashNode | .RegularExpressionNode
+        | .InterpolatedRegularExpressionNode | .RangeNode => { values.literal = true }
+        .CallNode => if node.as_call_node() is .Some(call) { cop.add_call(mut values, call) }
+        .SuperNode => {
+            if node.as_super_node() is .Some(call) && !is_literal_block(call.block()) { values.super_call = true } else { values.other = true }
+        }
+        .ForwardingSuperNode => {
+            if node.as_forwarding_super_node() is .Some(call) && call.block().is_none() { values.super_call = true } else { values.other = true }
+        }
+        _ => { values.other = true }
+    }
+}
+
+/// `method_returning_boolean?`, and what other calls are.
+priv fn Configured.add_call(cop: Configured, mut values: ReturnValues, call: prism.CallNode) {
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((operand, _)) {
+        return cop.add_simple(mut values, operand)
+    }
+    if is_literal_block(call.block()) {
+        values.other = true
+        return
+    }
+    let name = call.name().as_slice()
+    let boolean = name.ends_with(b"?") || rn.cops.util.expression.is_comparison(name) || (name == b"!" && call.receiver().is_some())
+    if boolean && !cop.wayward_predicates.any({ wayward => wayward == std.text.from_utf8_lossy(name) }) {
+        values.boolean = true
+    } else {
+        values.other_call = true
+    }
+}
+
+priv fn is_literal_block(block: Option<prism.Node>) -> bool { block is .Some(node) && node.kind() == .BlockNode }

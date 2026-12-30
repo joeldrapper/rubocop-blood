@@ -1,0 +1,134 @@
+namespace rn.cops.style_redundant_current_directory_in_path
+
+pub const COP_NAME: str = "Style/RedundantCurrentDirectoryInPath"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantCurrentDirectoryInPath), notes: "Reproduces upstream's `ArgumentError` on a leading string broken in UTF-8 and `IndexError` when the removal range runs past the end of the source." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleRedundantCurrentDirectoryInPath(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"require_relative"]) {
+        if cop.check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(_cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    if call.is_safe_navigation() { return .None }
+    let argument = call.arguments()?.arguments().first()?
+    let index = current_directory_index(argument.location().as_slice())?
+    let path = leading_string(argument)?
+    let source = file.source
+    if is_broken(path, source) {
+        raise(file, call, "ArgumentError", "invalid byte sequence in UTF-8")
+        return .None
+    }
+    // The match at the start of the value is the same for its first line.
+    let length = redundant_path_length(path.node.unescaped())?
+    let begin = argument.location().start() + index
+    // `begin_pos + redundant_length` counts characters.
+    let lines = source.line_index()
+    let target = lines.char_offset(begin) + length
+    if target > lines.char_offset(source.raw.len()) {
+        // `corrector.remove` raises; `add_offense` runs the block only when
+        // the range's lines are enabled, and adds nothing.
+        if file.enabled_lines(COP_NAME, begin, source.raw.len()) {
+            raise(file, call, "IndexError", "The range ${lines.char_offset(begin)}...$target is outside the bounds of the source")
+        }
+        return .None
+    }
+    let end = rn.cops.util.byte_at_char(source, target)
+    .Some(rn.offense.Offense.new(COP_NAME, "Remove the redundant current directory path.", begin, end).corrected_by([rn.offense.Edit.remove(begin, end)]))
+}
+
+/// An exception `on_send` raises, reported at the call.
+priv fn raise(file: rn.cops.FileContext, call: prism.CallNode, class: str, move message: str) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(call.location().start())
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: class.clone(), message: move message })
+}
+
+/// The index of the first `%r{\./+}`.
+priv fn current_directory_index(text: [u8]) -> Option<u64> {
+    let index = std.bytes.find(text, 0, text.len(), b"./")
+    if index < text.len() { .Some(index) } else { .None }
+}
+
+/// The length of `\A\./+`.
+priv fn redundant_path_length(path: [u8]) -> Option<u64> {
+    if !path.starts_with(b"./") { return .None }
+    let length: u64 = 2
+    while length < path.len() && path[length] == '/' { length += 1 }
+    .Some(length)
+}
+
+/// The Parser `str` that `leading_path_content` reads.
+@derive(Copy)
+priv struct LeadingString {
+    /// The literal holding it.
+    node: prism.StringNode
+    /// Its own source, which ends with the literal's first line.
+    content: [u8]
+    /// Whether the content unescapes.
+    interpolating: bool
+}
+
+/// The argument itself, or the first part of a `dstr`.
+priv fn leading_string(argument: prism.Node) -> Option<LeadingString> {
+    if argument.as_string_node() is .Some(node) { return .Some(LeadingString { node, content: first_line(node, is_interpolating(node.opening_loc())), interpolating: is_interpolating(node.opening_loc()) }) }
+    let string = argument.as_interpolated_string_node()?
+    let node = string.parts().first()?.as_string_node()?
+    // A part with no opener is a piece of its parent's content (a `"...#{}"`, or
+    // a heredoc that Prism splits at an interpolation or a dedent).
+    let has_opening = node.opening_loc().is_some()
+    let interpolating = is_interpolating(if has_opening { node.opening_loc() } else { string.opening_loc() })
+    // A part with an opener (`"./\nb" 'c'`) that spans lines is a nested `dstr`.
+    if has_opening && rn.cops.style_percent_literal_delimiters.percent_literal.is_split(node.content_loc().as_slice(), interpolating) { return .None }
+    .Some(LeadingString { node, content: first_line(node, interpolating), interpolating })
+}
+
+/// Parser makes a `dstr` of the lines of a literal, so the first child of one
+/// with many lines is its first line.
+priv fn first_line(node: prism.StringNode, interpolating: bool) -> [u8] {
+    let content = node.content_loc().as_slice()
+    let (_, end) = rn.cops.style_percent_literal_delimiters.percent_literal.line_chunks(content, 0, content.len(), interpolating)[0]
+    content[..end]
+}
+
+/// Whether a literal with this opening unescapes (`\x..` and the like).
+priv fn is_interpolating(opening: Option<prism.Location>) -> bool {
+    let .Some(location) = opening else { return true }
+    let text = location.as_slice()
+    if text.starts_with(b"<<") { return !(text.starts_with(b"<<'") || text.starts_with(b"<<~'") || text.starts_with(b"<<-'")) }
+    !text.starts_with(b"'") && !text.starts_with(b"%q")
+}
+
+/// Whether Parser's value of the `str` is broken in its encoding, which `match`
+/// raises on. A binary source's strings are `ASCII-8BIT`; any other source is
+/// transcoded to UTF-8 before lexing, so only the bytes an escape spells can be
+/// invalid: the line is unescaped again as a double-quoted literal of its UTF-8
+/// text.
+priv fn is_broken(path: LeadingString, source: rn.source.SourceFile) -> bool needs { prism.C } {
+    if !path.interpolating || std.bytes.find_byte_opt(path.content, '\\').is_none() || source.encoding().is_binary() { return false }
+    let parsed = prism.parse_latest(double_quoted(source.decode_bytes(path.content)))
+    let .Some(program) = parsed.node().as_program_node() else { return false }
+    program.statements().body().first() is .Some(statement) && statement.as_string_node() is .Some(string) && !std.bytes.is_valid_utf8(string.unescaped())
+}
+
+/// The double-quoted literal of a text, its own escapes kept.
+priv fn double_quoted(text: str) -> Vec<u8> {
+    let literal = b"\"".to_vec()
+    let escaped = false
+    for byte in std.bytes.of_str(text) {
+        if byte == '"' && !escaped { literal.push('\\') }
+        literal.push(byte)
+        escaped = byte == '\\' && !escaped
+    }
+    literal.push('"')
+    move literal
+}

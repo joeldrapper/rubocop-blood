@@ -1,0 +1,105 @@
+namespace rn.cops.lint_duplicate_elsif_condition
+
+/// Where the offenses are at Ruby 3.4, for the Parser gem or Prism's translation.
+priv fn offsets(code: str, whitequark: bool) -> Vec<(u64, u64)> needs { prism.C } {
+    let cop = Configured { it_blocks: true, whitequark }
+    let offsets = [(offense.begin, offense.end) for offense in check(cop, prism.parse_latest(code))]
+    offsets.sort()
+    move offsets
+}
+
+priv fn is_duplicate(first: str, second: str) -> bool needs { prism.C } {
+    !offsets("if ${first}\nelsif ${second}\nend\n", false).is_empty()
+}
+
+priv fn is_whitequark_duplicate(first: str, second: str) -> bool needs { prism.C } {
+    !offsets("if ${first}\nelsif ${second}\nend\n", true).is_empty()
+}
+
+test "spaced signs fold under whitequark" {
+    provide { prism.C } {
+        assert is_whitequark_duplicate("x == - 1", "x == -1")
+        assert is_whitequark_duplicate("x == + 1.5", "x == 1.5")
+        assert is_whitequark_duplicate("x == - 1r", "x == -1r")
+        assert is_whitequark_duplicate("x == - 1.abs", "x == -1.abs")
+        assert !is_whitequark_duplicate("x == - 1", "x == 1")
+        assert !is_whitequark_duplicate("x == - -1", "x == 1")
+        assert !is_duplicate("x == - 1", "x == -1")
+        assert !is_duplicate("x == - 1.abs", "x == -1.abs")
+    }
+}
+
+test "repeated conditions" {
+    provide { prism.C } {
+        assert offsets("if x == 1\nelsif x == 2\nelsif x == 1\nelsif x == 2\nend\n", false) == [(29, 35), (42, 48)]
+        assert offsets("if x == 1\nelsif x == 1 && x == 2\nend\n", false).is_empty()
+    }
+}
+
+test "structural equality" {
+    provide { prism.C } {
+        assert is_duplicate("foo(a: 1)", "foo :a => 1")
+        assert is_duplicate("x and y", "x && y")
+        assert is_duplicate("'a'", "\"a\"")
+        assert is_duplicate("0x10", "16")
+        assert is_duplicate("1i", "1.0i")
+        assert !is_duplicate("(x)", "x")
+        assert !is_duplicate("__LINE__", "__LINE__")
+        assert !is_duplicate("1..2", "1...2")
+        assert !is_duplicate("(1..)", "(..1)")
+        assert is_duplicate("1..2", "1 .. 2 # c")
+        assert is_duplicate("lambda { b }", "-> { b }")
+        assert is_duplicate("lambda { |x| x }", "->(x) { x }")
+        assert is_duplicate("foo { |x| x }", "foo { |x,| x }")
+        assert is_duplicate("/a/mi", "%r{a}im")
+        assert is_duplicate("/\\//", "%r{/}")
+        assert is_duplicate("(a ? b : c)", "(if a then b else c end)")
+        assert is_duplicate("begin; a; end", "begin\n a\nend")
+        assert is_duplicate("yield(1)", "yield 1")
+    }
+}
+
+test "strings split per line" {
+    provide { prism.C } {
+        assert !is_duplicate("\"a\nb\"", "\"a\\nb\"")
+        assert is_duplicate("\"a\nb\"", "'a\nb'")
+        assert is_duplicate("\"a\\\nb\"", "\"ab\"")
+        assert !is_duplicate("'a\\\nb'", "'ab'")
+        assert is_duplicate("x == <<~A\n  a\n  b\nA", "x == <<-B\na\nb\nB")
+        assert !is_duplicate("x == \"a\nb\" \"c\"", "x == \"a\nbc\"")
+        assert is_duplicate("x == <<~A\n  foo\nA", "x == \"foo\\n\"")
+    }
+}
+
+test "else if continues the chain" {
+    provide { prism.C } {
+        assert offsets("if a\nelse\n  if a\n  end\nend\n", false).len() == 1
+        assert offsets("if a\nelse\n  b if a\nend\n", false).len() == 1
+        assert offsets("if a\nelse\n  b\n  b if a\nend\n", false).is_empty()
+        assert offsets("if a\nelse\n  a ? 1 : 2\nend\n", false).is_empty()
+        assert offsets("unless a\nelse\n  b if a\nend\n", false).is_empty()
+    }
+}
+
+/// Whether `first` and `second` are duplicates in an ISO-8859-1 file.
+priv fn is_latin1_duplicate(first: [u8], second: [u8]) -> bool needs { std.sys.Env, prism.C } {
+    let src: Vec<u8> = b"# encoding: iso-8859-1\nif ".to_vec()
+    src.push_bytes(first)
+    src.push_str("\nelsif ")
+    src.push_bytes(second)
+    src.push_str("\nend\n")
+    let file = rn.source.SourceFile.from_bytes("t.rb", src.clone())
+    let tree = prism.parse_latest(src)
+    file.add_buffer(mut tree)
+    !check(Configured { it_blocks: true, whitequark: false }, tree).is_empty()
+}
+
+test "strings of a transcoded source" {
+    provide { std.sys.Host, prism.C } {
+        assert is_latin1_duplicate(b"a == \"\xe9\"", b"a == \"\\u{e9}\"")
+        assert is_latin1_duplicate(b"a == '\xe9'", b"a == \"\\xC3\\xA9\"")
+        assert is_latin1_duplicate(b"a == :\xe9", b"a == :\"\\u{e9}\"")
+        assert !is_latin1_duplicate(b"a == \"\xe9\"", b"a == \"\\xE9\"")
+        assert is_latin1_duplicate(b"a == \"\\351\"", b"a == \"\\xE9\"")
+    }
+}

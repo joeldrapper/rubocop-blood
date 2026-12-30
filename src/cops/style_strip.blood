@@ -1,0 +1,59 @@
+namespace rn.cops.style_strip
+
+pub const COP_NAME: str = "Style/Strip"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleStrip), notes: "0 diffs: spec corpus, real repos (own and default config), edge cases (op-assign sends, blocks, block-pass, CRLF); -a/-A autocorrect. No options." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleStrip(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    // An attribute's op-assign reads it with a `send`.
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]) {
+        if on_send(file.source, nodes.node(id)) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn on_send(source: rn.source.SourceFile, node: prism.Node) -> Option<rn.offense.Offense> {
+    if node.as_call_node() is .Some(call) {
+        if rn.shapes.has_parser_args(call) { return .None }
+        let inner = inner_strip(call.name().as_slice(), call.receiver())?
+        return offense(source, inner, rn.shapes.send_range(call).1)
+    }
+    if node.as_call_operator_write_node() is .Some(write) {
+        let inner = inner_strip(write.read_name().as_slice(), write.receiver())?
+        return offense(source, inner, write.message_loc()?.end())
+    }
+    if node.as_call_or_write_node() is .Some(write) {
+        let inner = inner_strip(write.read_name().as_slice(), write.receiver())?
+        return offense(source, inner, write.message_loc()?.end())
+    }
+    let write = node.as_call_and_write_node()?
+    let inner = inner_strip(write.read_name().as_slice(), write.receiver())?
+    offense(source, inner, write.message_loc()?.end())
+}
+
+/// `lstrip_rstrip`: the selector of the receiver that does the other half of
+/// `name`'s stripping.
+priv fn inner_strip(name: [u8], receiver: Option<prism.Node>) -> Option<prism.Location> {
+    let other: [u8] = if name == b"lstrip" { b"rstrip" } else if name == b"rstrip" { b"lstrip" } else { return .None }
+    let inner = receiver?.as_call_node()?
+    if inner.name().as_slice() != other || rn.shapes.has_parser_args(inner) || rn.shapes.literal_block(inner).is_some() { return .None }
+    inner.message_loc()
+}
+
+priv fn offense(source: rn.source.SourceFile, selector: prism.Location, end: u64) -> Option<rn.offense.Offense> {
+    let begin = selector.start()
+    let message = "Use `strip` instead of `${source.text(begin, end)}`."
+    let edit = rn.offense.Edit.replace(begin, end, b"strip".to_vec())
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit]))
+}

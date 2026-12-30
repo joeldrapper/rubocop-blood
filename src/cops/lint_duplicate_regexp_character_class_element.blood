@@ -1,0 +1,187 @@
+namespace rn.cops.lint_duplicate_regexp_character_class_element
+
+pub const COP_NAME: str = "Lint/DuplicateRegexpCharacterClassElement"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintDuplicateRegexpCharacterClassElement), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (11 offenses), 5 repos own + default config (98+98), rubocop spec suite (18); autocorrect -a/-A 0 diffs on the repos and the spec mini corpus. No options. regexp_parser 2.13.4's set trees and errors reproduced natively (with OutOfRangeRegexpRef's `capture_counts` for errors outside sets), 0 mismatches against the gem on ~600k random UTF-8 patterns and ~550k with non-UTF-8 bytes (binary-encoded files: byte identity, byte positions, corrections checked -a/-A); the IndexError upstream raises when a shifted offset runs past the end of the file is reproduced. Verify pass (2026-12-05): copdiff spec corpus + 5 repos 207/207 0 diffs; difftest spec suite 18 and repos 0 diffs, -a/-A 0 diffs; ~30 edge files (interpolation, #@var, \\h \\p{} \\u \\x octal \\c \\M-, nested, &&, ranges, POSIX, /x comments, %r, flags incl. e/s, binary/Latin-1/SJIS/EUC-JP, BOM, CRLF) plus 3000 random patterns 0 diffs with -a/-A at TargetRubyVersion 2.7. At 3.4 the same edge files and fuzz corpus are 0 diffs incl. -a/-A since the syntax gate sends char-type-next-to-`-` classes (`/[\\d-a]/`, Onigmo rejects them) to the bridge (#391)." }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Duplicate element inside regexp character class"
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDuplicateRegexpCharacterClassElement(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let regexps = nodes.ids_of_any([.RegularExpressionNode, .MatchLastLineNode, .InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode])
+    // Without a `[` there is no character class.
+    regexps.retain({ id => std.slice.any(nodes.node(id).location().as_slice(), { byte => byte == '[' }) })
+    if regexps.is_empty() { return [] }
+
+    let binary = file.source.encoding().is_binary()
+    if file.source.buffer_source() is .Some((text, offsets)) {
+        check_regexps(regexps, Buffer { text, offsets: .Some(offsets), binary }, file)
+    } else {
+        check_regexps(regexps, Buffer { text: file.source.raw, offsets: .None, binary }, file)
+    }
+}
+
+priv fn check_regexps(regexps: [u32], buffer: Buffer, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    // `current_offense_locations`, in characters.
+    let locations: Vec<(u64, u64)> = []
+    for id in regexps {
+        if regexp_of(file.nodes().node(id)) is .Some(regexp) { check(mut offenses, mut locations, regexp, buffer, file) }
+    }
+    move offenses
+}
+
+@derive(Copy)
+struct Regexp {
+    node: prism.Node
+    /// The body's bytes in the file.
+    begin: u64
+    end: u64
+    parts: Option<prism.NodeList>
+    extended: bool
+}
+
+/// The regexp, unless it has an `e` or `s` flag.
+priv fn regexp_of(node: prism.Node) -> Option<Regexp> {
+    let (opening, closing, parts, extended, other_encoding) = if node.as_regular_expression_node() is .Some(regexp) {
+        (regexp.opening_loc(), regexp.closing_loc(), Option<prism.NodeList>.None, regexp.is_extended(), regexp.is_euc_jp() || regexp.is_windows_31j())
+    } else if node.as_match_last_line_node() is .Some(regexp) {
+        (regexp.opening_loc(), regexp.closing_loc(), Option<prism.NodeList>.None, regexp.is_extended(), regexp.is_euc_jp() || regexp.is_windows_31j())
+    } else if node.as_interpolated_regular_expression_node() is .Some(regexp) {
+        (regexp.opening_loc(), regexp.closing_loc(), Option.Some(regexp.parts()), regexp.is_extended(), regexp.is_euc_jp() || regexp.is_windows_31j())
+    } else {
+        let regexp = node.as_interpolated_match_last_line_node()?
+        (regexp.opening_loc(), regexp.closing_loc(), Option.Some(regexp.parts()), regexp.is_extended(), regexp.is_euc_jp() || regexp.is_windows_31j())
+    }
+    if other_encoding { .None } else { .Some(Regexp { node, begin: opening.end(), end: closing.start(), parts, extended }) }
+}
+
+/// Parser's `Buffer#source`: in UTF-8 with LF line ends, or the bytes of a
+/// binary file.
+@derive(Copy)
+struct Buffer {
+    text: [u8]
+    /// Where each byte is in the file, when the text is not the file's.
+    offsets: Option<[u32]>
+    binary: bool
+}
+
+/// The place in the text of a byte of the file.
+priv fn Buffer.at(buffer: Buffer, raw: u64) -> u64 {
+    let .Some(offsets) = buffer.offsets else { return raw }
+    std.slice.partition_point(offsets, { offset => offset.to_u64() < raw })
+}
+
+/// The byte of the file at a place in the text.
+priv fn Buffer.raw(buffer: Buffer, at: u64) -> u64 {
+    let .Some(offsets) = buffer.offsets else { return at }
+    offsets[std.num.min(at, offsets.len() - 1)].to_u64()
+}
+
+priv fn Buffer.starts_char(buffer: Buffer, at: u64) -> bool { buffer.binary || buffer.text[at] < 0x80 || buffer.text[at] >= 0xc0 }
+
+priv fn Buffer.char_len(buffer: Buffer, from: u64, to: u64) -> u64 {
+    let len: u64 = 0
+    for at in from..to {
+        if buffer.starts_char(at) { len += 1 }
+    }
+    len
+}
+
+/// The place `chars` characters after `from`, unless that is past the end.
+priv fn Buffer.advance(buffer: Buffer, from: u64, chars: u64) -> Option<u64> {
+    let (at, left) = (from, chars)
+    while at < buffer.text.len() {
+        if buffer.starts_char(at) {
+            if left == 0 { return .Some(at) }
+            left -= 1
+        }
+        at += 1
+    }
+    if left == 0 { .Some(at) } else { .None }
+}
+
+/// The source that upstream parses, and the characters of the regexp's body
+/// that its interpolations take up (`interpolation_locs`).
+struct Pattern {
+    source: Vec<u8>
+    blanks: Vec<(u64, u64)>
+}
+
+/// `with_interpolations_blanked`: a space for each character of a `#{}`. The
+/// `#` of a `#@var` is not in Parser's node, so upstream's pattern is without
+/// it, and every position after it is one off.
+priv fn blanked(regexp: Regexp, buffer: Buffer) -> Pattern {
+    let origin = buffer.at(regexp.begin)
+    let pattern = Pattern { source: [], blanks: [] }
+    let at = origin
+    if regexp.parts is .Some(parts) {
+        for part in parts.iter() {
+            if part.as_embedded_statements_node() is .Some(interpolation) {
+                let (begin, end) = (buffer.at(interpolation.location().start()), buffer.at(interpolation.location().end()))
+                let (from, len) = (buffer.char_len(origin, begin), buffer.char_len(begin, end))
+                pattern.source.push_bytes(buffer.text[at..begin])
+                for _ in 0..len { pattern.source.push(' ') }
+                pattern.blanks.push((from, from + len))
+                at = end
+            } else if part.as_embedded_variable_node() is .Some(variable) {
+                let begin = buffer.at(variable.operator_loc().start())
+                pattern.source.push_bytes(buffer.text[at..begin])
+                at = begin + 1
+            }
+        }
+    }
+    pattern.source.push_bytes(buffer.text[at..buffer.at(regexp.end)])
+    move pattern
+}
+
+/// `on_regexp`
+priv fn check(mut offenses: Vec<rn.offense.Offense>, mut locations: Vec<(u64, u64)>, regexp: Regexp, buffer: Buffer, file: rn.cops.FileContext) needs { rn.cops.Report } {
+    let origin = buffer.at(regexp.begin)
+    if !buffer.binary && !std.bytes.is_valid_utf8(buffer.text[origin..buffer.at(regexp.end)]) { return }
+    let pattern = blanked(regexp, buffer)
+    let units = rp.Units.new(move pattern.source)
+    let .Some(sets) = parse(units, regexp.extended) else { return }
+
+    let raw_len = file.source.raw.len()
+    let lines = file.source.line_index()
+    let first = lines.char_offset(regexp.begin)
+    for element in rp.repeated(units, sets, pattern.blanks) {
+        let (from, to) = (first + element.begin, first + element.end)
+        if locations.contains((from, to)) { continue }
+        locations.push((from, to))
+        let begin = if buffer.advance(origin, element.begin) is .Some(at) { buffer.raw(at) } else { raw_len }
+        if to <= lines.char_offset(raw_len) {
+            let end = if buffer.advance(origin, element.end) is .Some(at) { buffer.raw(at) } else { raw_len }
+            let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.remove(begin, end)]
+            offenses.push(rn.offense.Offense.warning(COP_NAME, MSG.clone(), begin, end).corrected_by(move edits))
+            continue
+        }
+        // A position that is off can be past the end of the file. There
+        // `corrector.remove` raises before the offense is added, unless the
+        // offense is disabled: then no corrector runs.
+        if file.enabled_lines(COP_NAME, begin, raw_len) {
+            let (line, column) = lines.line_col(regexp.node.location().start())
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "IndexError", message: "The range ${from}...${to} is outside the bounds of the source" })
+            return
+        }
+        offenses.push(rn.offense.Offense.warning(COP_NAME, MSG.clone(), begin, raw_len))
+    }
+}
+
+/// The elements of the sets in a pattern, or `None` when
+/// `Regexp::Parser.parse` raises. `Lint/OutOfRangeRegexpRef` knows of the errors
+/// outside sets, in conditionals, group names and the like.
+priv fn parse(units: rp.Units, extended: bool) -> Option<Vec<Vec<rp.Element>>> {
+    rn.cops.lint_out_of_range_regexp_ref.capture_counts(units.text(), extended)?
+    rp.set_children(units, extended)
+}

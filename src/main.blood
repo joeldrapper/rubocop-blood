@@ -1,0 +1,44 @@
+/// rubocop-native: a drop-in replacement for the `rubocop` command.
+///
+/// `rubocop-native [rubocop options] [files]` behaves as `rubocop` 1.92.3
+/// (see [rn.runner] for what is not supported yet).
+/// `RUBOCOP_NATIVE_DUMP_TOKENS=1 rubocop-native FILES` prints the files'
+/// tokens instead (bench/tokens/difftest.rb).
+namespace rubocop
+
+pub fn main() {
+    let status = provide {
+        std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks,
+        rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, rx.Cache,
+    } {
+        if (std.sys.Env.var("RUBOCOP_NATIVE_DUMP_TOKENS") ?? "") == "1" {
+            rn.tokens.dump_main(std.os.args())
+        } else {
+            // The tasks that inspect files leave deeply nested ones to the thread that runs this.
+            rn.deep_stack.run(Started { env: std.sys.Env.snapshot(), args: std.os.args_bytes() }, { move started => run(started) })
+        }
+    }
+    provide { std.sys.SystemProcess } { std.sys.Process.exit(status.to_u8()) }
+}
+
+/// What the program was started with.
+priv struct Started {
+    env: std.sys.EnvMap
+    args: Vec<std.bytes.Bytes>
+}
+
+/// Runs the command, with the layers a thread cannot take from another.
+priv fn run(started: Started) -> i32 needs { rn.runner.Stateless, rn.config.libyaml.C, std.tasks.Tasks } {
+    provide { StartedEnv(started.clone()), rn.config.helper.Ruby.Live, rn.cops.lint_shadowed_exception.Worlds.Live } {
+        rn.runner.run([arg.view_of().to_vec() for arg in started.args])
+    }
+}
+
+layer StartedEnv(started: Started): std.sys.Env {
+    fn var(name: str) -> Option<str> { started.env.get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { started.env.get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { started.env.entries_bytes() }
+    fn arg(i: u64) -> Option<str> { if i < started.args.len() { .Some(std.text.from_utf8_lossy(started.args[i].view_of())) } else { .None } }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { if i < started.args.len() { .Some(started.args[i].clone()) } else { .None } }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}

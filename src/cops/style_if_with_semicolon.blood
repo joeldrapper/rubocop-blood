@@ -1,0 +1,327 @@
+namespace rn.cops.style_if_with_semicolon
+
+pub const COP_NAME: str = "Style/IfWithSemicolon"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleIfWithSemicolon), notes: "0 diffs incl. -a/-A (alone and with all default cops): spec corpus (68), spec suite (223), 10 repo configs, adversarial (unless/then/elsif chains, nesting, paren-needing values, match_with_lvasgn, heredocs, comments, CRLF, Shift_JIS/Latin-1/EUC-JP/binary) on whitequark 2.7/3.3/3.4 and prism 3.3/3.4" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let prism = match config.parser_engine() {
+        "parser_prism" => true
+        "parser_whitequark" => false
+        engine => return .Err("unsupported ParserEngine ${engine}")
+    }
+    .Ok(.StyleIfWithSemicolon(Box.new(Configured { prism, legacy_regexps: !prism && config.target_ruby_version() < 3.3 })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `ParserEngine: parser_prism`
+    prism: bool
+    /// Whether a regexp that interpolates only plain strings is static, as for the
+    /// Parser gem below Ruby 3.3.
+    legacy_regexps: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(cop, file.nodes(), file.source) }
+
+priv fn check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        let .Some(offense) = cop.offense(nodes, nodes.node(id), source) else { continue }
+        // `ignore_node`: one inside another waits for the next pass.
+        if !offenses.any({ outer => outer.begin <= offense.begin && offense.end <= outer.end }) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_normal_if_unless`
+priv fn Configured.offense(cop: Configured, nodes: rn.cops.nodes.NodeIndex, node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (keyword, then) = if node.as_if_node() is .Some(conditional) {
+        let _ = conditional.end_keyword_loc()?
+        (conditional.if_keyword_loc()?, conditional.then_keyword_loc())
+    } else {
+        let conditional = node.as_unless_node()?
+        let _ = conditional.end_keyword_loc()?
+        (conditional.unless_keyword_loc(), conditional.then_keyword_loc())
+    }
+    if then.is_some() { return .None }
+    let conditional = conditional(node)?
+    let semicolon = rn.cops.util.semicolon.after(source.raw, conditional.predicate.location().end(), cop.prism)?
+    let place = cop.place(nodes, node.index())
+    if place == .InConditional { return .None }
+
+    let branches = conditional.branches()
+    let requires_newline = branches.any({ branch => branch.is_begin() || branch.returns_value() })
+    let assigns_or_iterates = branches.any({ branch => branch is .One(node) && (node.kind() == .MultiWriteNode || rn.cops.util.blocks.is_any_block(node)) })
+    let advice = if requires_newline { "a newline" } else if assigns_or_iterates || (conditional.else_branch is .Some(branch) && (branch.is_begin() || branch.nested().is_some())) { "`if/else`" } else { "a ternary operator" }
+    let message = "Do not use `${std.text.from_utf8_lossy(keyword.as_slice())} ${exact(conditional.predicate, source)};` - use ${advice} instead."
+    let (begin, end) = (node.location().start(), node.location().end())
+    let edit = if requires_newline || assigns_or_iterates {
+        rn.offense.Edit.replace(semicolon, semicolon + 1, std.bytes.of_str("\n"))
+    } else {
+        rn.offense.Edit.replace(begin, end, source.text_bytes(cop.replacement(conditional, place, source)))
+    }
+    let state = source.formatted_state(message)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([edit]).with_message_state(state))
+}
+
+/// `Range#source`, with the bytes of a binary source spelled.
+priv fn exact(node: prism.Node, source: rn.source.SourceFile) -> str { source.exact_text(node.location().start(), node.location().end()) }
+
+/// What Parser has for a branch with something in it.
+@derive(Copy)
+enum Branch {
+    One(prism.Node)
+    /// The range of a `begin` around several statements.
+    Several(u64, u64)
+}
+
+priv fn branch(statements: Option<prism.StatementsNode>) -> Option<Branch> {
+    let body = statements?.body()
+    if body.len() == 1 { return .Some(.One(body.at(0))) }
+    .Some(.Several(body.first()?.location().start(), body.last()?.location().end()))
+}
+
+priv fn Branch.text(branch: Branch, source: rn.source.SourceFile) -> str {
+    match branch {
+        .One(node) => exact(node, source)
+        .Several(begin, end) => source.exact_text(begin, end)
+    }
+}
+
+/// `begin_type?`
+priv fn Branch.is_begin(branch: Branch) -> bool {
+    match branch {
+        .One(node) => node.kind() == .ParenthesesNode
+        .Several(_, _) => true
+    }
+}
+
+/// Whether it is a `return` with an argument.
+priv fn Branch.returns_value(branch: Branch) -> bool { branch is .One(node) && node.as_return_node() is .Some(jump) && jump.arguments().is_some() }
+
+/// The conditional, ternaries included, that is all of the branch.
+priv fn Branch.nested(branch: Branch) -> Option<Conditional> {
+    let .One(node) = branch else { return .None }
+    conditional(node)
+}
+
+/// A Parser `if`. Its branches are as written, also for `unless`.
+@derive(Copy)
+struct Conditional {
+    is_unless: bool
+    is_elsif: bool
+    predicate: prism.Node
+    then_branch: Option<Branch>
+    /// An `elsif` is a branch like any other.
+    else_branch: Option<Branch>
+}
+
+priv fn conditional(node: prism.Node) -> Option<Conditional> {
+    if node.as_unless_node() is .Some(conditional) {
+        let else_branch: Option<Branch> = if conditional.else_clause() is .Some(clause) { branch(clause.statements()) } else { .None }
+        return .Some(Conditional { is_unless: true, is_elsif: false, predicate: conditional.predicate(), then_branch: branch(conditional.statements()), else_branch })
+    }
+    let conditional = node.as_if_node()?
+    let else_branch: Option<Branch> = if conditional.subsequent() is .Some(next) {
+        if next.as_else_node() is .Some(clause) { branch(clause.statements()) } else { .Some(.One(next)) }
+    } else { .None }
+    let is_elsif = conditional.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif"
+    .Some(Conditional { is_unless: false, is_elsif, predicate: conditional.predicate(), then_branch: branch(conditional.statements()), else_branch })
+}
+
+/// `IfNode#branches` without the empty ones: those of its `elsif`s too.
+priv fn Conditional.branches(conditional: Conditional) -> Vec<Branch> {
+    let found: Vec<Branch> = []
+    let link = conditional
+    loop {
+        if link.then_branch is .Some(branch) { found.push(branch) }
+        let .Some(rest) = link.else_branch else { break }
+        if rest.nested() is .Some(next) && next.is_elsif {
+            link = next
+        } else {
+            found.push(rest)
+            break
+        }
+    }
+    move found
+}
+
+/// Where a conditional is in Parser's tree.
+@derive(Copy, Eq)
+enum Place {
+    /// The condition or all of a branch of another
+    InConditional
+    /// `operand_of_parent?`: a ternary needs parentheses there
+    Operand
+    Elsewhere
+}
+
+priv fn Configured.place(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Place {
+    let .Some(parent) = nodes.parent_node(id) else { return .Elsewhere }
+    let is_first = id == parent.index() + 1
+    match parent.kind() {
+        .AndNode | .OrNode => .Operand
+        .IfNode | .UnlessNode => if rn.cops.util.conditional.is_guard(nodes, parent.index()) { .Elsewhere } else { .InConditional }
+        .StatementsNode => {
+            if parent.as_statements_node() is .Some(statements) && statements.body().len() > 1 { return .Elsewhere }
+            let owner = nodes.parent_node(parent.index())
+            if owner is .Some(clause) && clause.kind() == .ElseNode { owner = nodes.parent_node(clause.index()) }
+            let .Some(owner) = owner else { return .Elsewhere }
+            if (owner.kind() == .IfNode || owner.kind() == .UnlessNode) && !rn.cops.util.conditional.is_guard(nodes, owner.index()) { .InConditional } else { .Elsewhere }
+        }
+        .CallNode => if parent.as_call_node() is .Some(call) && cop.is_operand(call, true) { .Operand } else { .Elsewhere }
+        .ArgumentsNode => if nodes.parent_node(parent.index()) is .Some(owner) && owner.as_call_node() is .Some(call) && cop.is_operand(call, false) { .Operand } else { .Elsewhere }
+        .CallTargetNode | .IndexTargetNode => if is_first { .Operand } else { .Elsewhere }
+        // The receiver.
+        kind => if is_first && rn.cops.util.assignment.updates_call(kind) { .Operand } else { .Elsewhere }
+    }
+}
+
+
+/// Whether a ternary needs parentheses as the call's receiver, or as its argument.
+priv fn Configured.is_operand(cop: Configured, call: prism.CallNode, as_receiver: bool) -> bool {
+    if cop.assigns_captures(call) || is_negation(call, b"not") { return false }
+    let method = call.name().as_slice()
+    as_receiver || (rn.cops.util.nil_methods.operator_method(method) && method != b"[]" && method != b"[]=")
+}
+
+/// Whether Parser makes the call a `match_with_lvasgn`, as it does any `=~` on a static
+/// regexp, with named captures or not.
+priv fn Configured.assigns_captures(cop: Configured, call: prism.CallNode) -> bool {
+    call.name().as_slice() == b"=~" && call.call_operator_loc().is_none() && call.receiver() is .Some(receiver) && rn.shapes.static_regexp(receiver, cop.legacy_regexps)
+}
+
+/// `prefix_not?` or `prefix_bang?`, given how `!` is written.
+priv fn is_negation(call: prism.CallNode, operator: [u8]) -> bool {
+    call.receiver().is_some() && call.name().as_slice() == b"!" && call.message_loc() is .Some(selector) && selector.as_slice() == operator
+}
+
+/// `replacement`
+priv fn Configured.replacement(cop: Configured, conditional: Conditional, place: Place, source: rn.source.SourceFile) -> str {
+    if conditional.else_branch is .Some(branch) && branch.nested() is .Some(nested) {
+        let text: str = "if ${exact(conditional.predicate, source)}\n  ${text_or_nothing(conditional.then_branch, source)}\n"
+        push_else_branch(nested, source, mut text)
+        text.push("end")
+        return move text
+    }
+    let then_code = cop.branch_operand(conditional.then_branch, source)
+    let else_code = cop.branch_operand(conditional.else_branch, source)
+    if conditional.is_unless { std.mem.swap(mut then_code, mut else_code) }
+    let predicate = conditional.predicate
+    let condition = if cop.is_assignment(predicate) { "(${exact(predicate, source)})" } else { cop.operand(predicate, source) }
+    let ternary = "${condition} ? ${then_code} : ${else_code}"
+    if place == .Operand { "(${ternary})" } else { ternary }
+}
+
+priv fn text_or_nothing(branch: Option<Branch>, source: rn.source.SourceFile) -> str {
+    match branch {
+        .Some(branch) => branch.text(source)
+        .None => ""
+    }
+}
+
+/// `build_else_branch`, which makes an `elsif` of any conditional.
+priv fn push_else_branch(conditional: Conditional, source: rn.source.SourceFile, mut text: str) {
+    text.push("elsif ${exact(conditional.predicate, source)}\n  ${text_or_nothing(conditional.then_branch, source)}\n")
+    let .Some(branch) = conditional.else_branch else { return }
+    if branch.nested() is .Some(nested) {
+        push_else_branch(nested, source, mut text)
+    } else {
+        text.push("else\n  ${branch.text(source)}\n")
+    }
+}
+
+priv fn Configured.branch_operand(cop: Configured, branch: Option<Branch>, source: rn.source.SourceFile) -> str {
+    match branch {
+        .Some(.One(node)) => cop.operand(node, source)
+        .Some(branch) => branch.text(source)
+        .None => "nil"
+    }
+}
+
+/// `ternary_operand` and `build_expression`
+priv fn Configured.operand(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> str {
+    if cop.binds_looser_than_ternary(node) { return "(${exact(node, source)})" }
+    let location = node.location()
+    if cop.parser_send(node) is .Some(call) && needs_parentheses(call) && call.message_loc() is .Some(selector) && rn.cops.util.arguments.first(call) is .Some(first) {
+        return "${source.exact_text(location.start(), selector.end())}(${source.exact_text(first.location().start(), location.end())})"
+    }
+    exact(node, source)
+}
+
+
+/// The call, if Parser makes it a `send` or `csend`.
+priv fn Configured.parser_send(cop: Configured, node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if rn.shapes.literal_block(call).is_some() || cop.assigns_captures(call) { .None } else { .Some(call) }
+}
+
+/// `require_argument_parentheses?` of a `send`, whatever block it has.
+priv fn needs_parentheses(call: prism.CallNode) -> bool {
+    match std.text.from_utf8_lossy(call.name().as_slice()) {
+        "+" | "-" | "*" | "/" | "%" | "**" | "[]" | "[]=" => false
+        _ => call.equal_loc().is_none() && rn.shapes.has_parser_args(call) && !(call.closing_loc() is .Some(closing) && closing.as_slice() == b")")
+    }
+}
+
+/// `assignment?`
+priv fn Configured.is_assignment(cop: Configured, node: prism.Node) -> bool {
+    if cop.parser_send(node) is .Some(call) { return call.equal_loc().is_some() }
+    rn.cops.util.assignment.is_assignment(node.kind())
+}
+
+/// `lower_precedence_than_ternary?`
+priv fn Configured.binds_looser_than_ternary(cop: Configured, node: prism.Node) -> bool {
+    match node.kind() {
+        .AndNode | .OrNode | .IfNode | .UnlessNode | .WhileNode | .UntilNode | .RescueModifierNode | .MatchPredicateNode | .MatchRequiredNode => return true
+        _ => {}
+    }
+    if cop.parser_send(node) is .Some(call) && !call.is_safe_navigation() {
+        if is_negation(call, b"not") { return true }
+        // `prefix_bang_on_command?`
+        if is_negation(call, b"!") && call.receiver() is .Some(negated) {
+            if (cop.parser_send(negated) is .Some(command) && needs_parentheses(command)) || cop.binds_looser_than_ternary(negated) { return true }
+        }
+    }
+    cop.assigns_command(node) || is_keyword_command(node)
+}
+
+/// `command_assignment?`: `a = b c`
+priv fn Configured.assigns_command(cop: Configured, node: prism.Node) -> bool {
+    if !cop.is_assignment(node) { return false }
+    let assigned: Option<prism.Node> = if node.as_call_node() is .Some(call) {
+        if call.arguments() is .Some(arguments) { arguments.arguments().last() } else { .None }
+    } else { rn.cops.util.assignment.assigned_value(node) }
+    let .Some(value) = assigned else { return false }
+    if value.as_array_node() is .Some(array) && array.opening_loc().is_none() { return true }
+    if value.as_rescue_modifier_node() is .Some(modifier) { value = modifier.expression() }
+    cop.is_command(value)
+}
+
+/// `command_value?`
+priv fn Configured.is_command(cop: Configured, node: prism.Node) -> bool {
+    if rn.cops.util.blocks.is_any_block(node) {
+        // Of the call that has the block.
+        if node.as_call_node() is .Some(call) { return !is_binary_operation(call) && needs_parentheses(call) }
+        return node.as_super_node() is .Some(call) && call.lparen_loc().is_none() && call.arguments().is_some()
+    }
+    if cop.assigns_command(node) { return true }
+    if node.kind() == .DefinedNode { return false }
+    is_keyword_command(node) || (cop.parser_send(node) is .Some(call) && !is_binary_operation(call) && needs_parentheses(call))
+}
+
+
+/// `keyword_command?`: `yield`, `super` or `defined?` with arguments but no parentheses.
+priv fn is_keyword_command(node: prism.Node) -> bool {
+    if node.as_yield_node() is .Some(call) { return call.arguments().is_some() && call.lparen_loc().is_none() }
+    if node.as_super_node() is .Some(call) { return !rn.cops.util.blocks.is_any_block(node) && (call.arguments().is_some() || call.block().is_some()) && call.lparen_loc().is_none() }
+    node.as_defined_node() is .Some(call) && call.lparen_loc().is_none()
+}
+
+/// `binary_operator_call?`
+priv fn is_binary_operation(call: prism.CallNode) -> bool {
+    call.message_loc() is .Some(selector) && call.location().start() != selector.start() && call.call_operator_loc().is_none() && rn.cops.util.nil_methods.operator_method(call.name().as_slice())
+}

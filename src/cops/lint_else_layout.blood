@@ -1,0 +1,109 @@
+namespace rn.cops.lint_else_layout
+
+pub const COP_NAME: str = "Lint/ElseLayout"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintElseLayout), status: rn.cops.Status.Verified, notes: "a non-integer or negative `IndentationWidth`/`Width` goes to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Odd `else` layout detected. Did you mean to use `elsif`?"
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let engine = config.parser_engine()
+    if engine != "parser_prism" && engine != "parser_whitequark" { return .Err("unsupported ParserEngine") }
+    let width = rn.cops.util.options.indentation_width(options, config)?
+    .Ok(.LintElseLayout(Box.new(Configured { width, whitequark: engine == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `configured_indentation_width`
+    width: u64
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ElseNode) {
+        let .Some(clause) = nodes.node(id).as_else_node() else { continue }
+        let .Some(first) = first_else(clause) else { continue }
+        // `check_else`
+        let keyword = clause.else_keyword_loc()
+        if rn.cops.util.line0(file.source, first.start()) != rn.cops.util.line0(file.source, keyword.start()) { continue }
+        let .Some(parent) = nodes.parent_node(id) else { continue }
+        let .Some(owner) = conditional(parent) else { continue }
+        if cop.reaches_else(owner, clause, nodes, file.source) { offenses.push(cop.offense(owner, keyword, first, file.source)) }
+    }
+    move offenses
+}
+
+/// An `if`, `elsif` or `unless`, but no ternary or modifier.
+struct Conditional {
+    node: prism.Node
+    keyword: prism.Location
+    predicate: prism.Node
+    then_keyword: Option<prism.Location>
+}
+
+priv fn conditional(node: prism.Node) -> Option<Conditional> {
+    let found = if node.as_unless_node() is .Some(unless) {
+        Conditional { node, keyword: unless.unless_keyword_loc(), predicate: unless.predicate(), then_keyword: unless.then_keyword_loc() }
+    } else {
+        let branch = node.as_if_node()?
+        Conditional { node, keyword: branch.if_keyword_loc()?, predicate: branch.predicate(), then_keyword: branch.then_keyword_loc() }
+    }
+    if found.keyword.start() == node.location().start() { .Some(found) } else { .None }
+}
+
+/// Whether `on_if` comes to check `clause`, for the conditional that has it, or
+/// for the `if` that an `elsif` with it follows.
+priv fn Configured.reaches_else(cop: Configured, owner: Conditional, clause: prism.ElseNode, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile) -> bool {
+    let is_elsif = owner.keyword.as_slice() == b"elsif"
+    // Without an `end` of its own, an `elsif` ends with its last statement.
+    let end = if is_elsif { last_statement_end(clause) } else { owner.node.location().end() }
+    if (is_begin(clause) || !cop.has_then(owner)) && is_multiline(source, owner.keyword.start(), end) { return true }
+    if !is_elsif { return false }
+    let .Some(parent) = nodes.parent_node(owner.node.index()) else { return false }
+    let .Some(outer) = conditional(parent) else { return false }
+    outer.keyword.as_slice() == b"if" && !cop.has_then(outer) && is_multiline(source, outer.keyword.start(), parent.location().end())
+}
+
+/// `then?`. Parser has no `then` inside the condition.
+priv fn Configured.has_then(cop: Configured, owner: Conditional) -> bool {
+    let .Some(keyword) = owner.then_keyword else { return false }
+    keyword.as_slice() == b"then" && (!cop.whitequark || keyword.start() >= owner.predicate.location().end())
+}
+
+priv fn is_multiline(source: rn.source.SourceFile, begin: u64, end: u64) -> bool { rn.cops.util.line0(source, begin) != rn.cops.util.line0(source, end) }
+
+priv fn last_statement_end(clause: prism.ElseNode) -> u64 {
+    if clause.statements() is .Some(statements) && statements.body().last() is .Some(last) { last.location().end() } else { clause.else_keyword_loc().end() }
+}
+
+/// `else_branch.begin_type?`: several statements, or one in parentheses.
+priv fn is_begin(clause: prism.ElseNode) -> bool {
+    let .Some(statements) = clause.statements() else { return false }
+    statements.body().len() > 1 || (statements.body().first() is .Some(only) && only.kind() == .ParenthesesNode)
+}
+
+/// The first child of the `begin`, or else the one statement.
+priv fn first_else(clause: prism.ElseNode) -> Option<prism.Location> {
+    let statements = clause.statements()?.body()
+    let first = statements.first()?
+    if statements.len() == 1 && first.as_parentheses_node() is .Some(parens) {
+        let body = parens.body()?
+        first = if body.as_statements_node() is .Some(inner) { inner.body().first()? } else { body }
+    }
+    .Some(first.location())
+}
+
+/// The offense, corrected by a line break after the `else`.
+priv fn Configured.offense(cop: Configured, owner: Conditional, keyword: prism.Location, first: prism.Location, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let offense = rn.offense.Offense.warning(COP_NAME, MSG.clone(), first.start(), first.end())
+    let indentation = std.text.repeat(" ", rn.cops.util.column(source, owner.keyword.start()) + cop.width)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    if corrector.insert_after(keyword.start(), keyword.end(), "\n").is_err() { return move offense }
+    if corrector.replace(keyword.end(), first.start(), indentation).is_err() { return move offense }
+    offense.corrected_with(move corrector)
+}

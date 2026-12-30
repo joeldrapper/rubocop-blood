@@ -1,0 +1,136 @@
+namespace rn.cops.style_or_assignment
+
+pub const COP_NAME: str = "Style/OrAssignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleOrAssignment), notes: "Verified 2026-12-05 against 1.92.3: 0 diffs on offenses and on autocorrect -a/-A (spec corpus and full corpus), plus adversarial inputs at TargetRubyVersion 2.7 and 3.4 (unless/else swaps, elsif, multi-statement branches, nested offenses, CRLF, heredocs, `it`). An `elsif` offense ends at its else body (Parser has no `end` there). Ruby 3.4's bare `it` counts as `(lvar :it)`. Reproduces upstream `unless` quirk: `x = unless x then 1 else x end` corrects to `x ||= x`" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleOrAssignment(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), file.config.it_block()) }
+
+/// `it_is_lvar`: Ruby 3.4+, where Parser reads a bare `it` as `(lvar :it)`, a
+/// `send` before.
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, it_is_lvar: bool) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.LocalVariableWriteNode, .InstanceVariableWriteNode, .ClassVariableWriteNode, .GlobalVariableWriteNode, .IfNode, .UnlessNode]) {
+        let node = nodes.node(id)
+        let found = if nodes.kind(id) is .IfNode | .UnlessNode { guarded_assignment(node, it_is_lvar) } else { self_assignment(node, it_is_lvar) }
+        if found is .Some(default) { offenses.push(offense(node, default, source)) }
+    }
+    move offenses
+}
+
+/// What `name ||= value` replaces, up to `end`.
+@derive(Copy)
+struct Default {
+    end: u64
+    name: (u64, u64)
+    value: (u64, u64)
+}
+
+priv fn offense(node: prism.Node, default: Default, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let begin = node.location().start()
+    let replacement = "${source.text(default.name.0, default.name.1)} ||= ${source.text(default.value.0, default.value.1)}"
+    rn.offense.Offense.new(COP_NAME, "Use the double pipe equals operator `||=` instead.", begin, default.end).corrected_by([rn.offense.Edit.replace(begin, default.end, std.bytes.of_str(replacement))])
+}
+
+/// `ternary_assignment?`: `x = x ? x : value`, or with `if` or `unless`.
+priv fn self_assignment(node: prism.Node, it_is_lvar: bool) -> Option<Default> {
+    let assignment = Assignment.of(node)?
+    let conditional = Conditional.of(assignment.value)?
+    if variable_name(conditional.condition, it_is_lvar)? != assignment.name { return .None }
+    let kept = rn.shapes.only_statement(conditional.if_branch)?
+    if variable_name(kept, it_is_lvar)? != assignment.name { return .None }
+    let fallback = conditional.else_branch?.body()
+    if rn.shapes.only_statement(conditional.else_branch) is .Some(nested) && nested.kind() is .IfNode | .UnlessNode { return .None }
+    let value = (fallback.first()?.location().start(), fallback.last()?.location().end())
+    // Upstream's corrector takes `node.expression.else_branch`, which for
+    // `unless` is the branch holding the variable, not the captured one:
+    // `x = unless x then 1 else x end` becomes `x ||= x` (a quirk).
+    if conditional.is_unless { value = (kept.location().start(), kept.location().end()) }
+    .Some(Default { end: node.location().end(), name: assignment.name_range, value })
+}
+
+/// `unless_assignment?`: `x = value unless x`, or `if x else x = value end`.
+priv fn guarded_assignment(node: prism.Node, it_is_lvar: bool) -> Option<Default> {
+    let conditional = Conditional.of(node)?
+    let assignment = Assignment.of(rn.shapes.only_statement(conditional.else_branch)?)?
+    if conditional.if_branch is .Some(statements) && statements.body().len() > 0 { return .None }
+    if variable_name(conditional.condition, it_is_lvar)? != assignment.name { return .None }
+    let value = assignment.value.location()
+    // Parser's `elsif` node has no `end`: its expression stops at the else
+    // body (here the assignment), where Prism's runs to `end`.
+    let end = if conditional.is_elsif { value.end() } else { node.location().end() }
+    .Some(Default { end, name: assignment.name_range, value: (value.start(), value.end()) })
+}
+
+/// Parser's `(if condition if_branch else_branch)`. An `elsif` is left out of
+/// `else_branch`: neither pattern accepts one.
+struct Conditional {
+    condition: prism.Node
+    if_branch: Option<prism.StatementsNode>
+    else_branch: Option<prism.StatementsNode>
+    is_unless: bool
+    is_elsif: bool
+}
+
+priv fn Conditional.of(node: prism.Node) -> Option<Conditional> {
+    if node.as_unless_node() is .Some(branch) {
+        return .Some(Conditional { condition: branch.predicate(), if_branch: else_statements(branch.else_clause()), else_branch: branch.statements(), is_unless: true, is_elsif: false })
+    }
+    let branch = node.as_if_node()?
+    let is_elsif = branch.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif"
+    let else_clause: Option<prism.ElseNode> = if branch.subsequent() is .Some(next) { next.as_else_node() } else { .None }
+    .Some(Conditional { condition: branch.predicate(), if_branch: branch.statements(), else_branch: else_statements(else_clause), is_unless: false, is_elsif })
+}
+
+priv fn else_statements(clause: Option<prism.ElseNode>) -> Option<prism.StatementsNode> { clause?.statements() }
+
+
+/// The name `{lvar ivar cvar gvar}` reads.
+priv fn variable_name(node: prism.Node, it_is_lvar: bool) -> Option<[u8]> {
+    match node.kind() {
+        .LocalVariableReadNode => .Some(node.as_local_variable_read_node()?.name().as_slice())
+        .InstanceVariableReadNode => .Some(node.as_instance_variable_read_node()?.name().as_slice())
+        .ClassVariableReadNode => .Some(node.as_class_variable_read_node()?.name().as_slice())
+        .GlobalVariableReadNode => .Some(node.as_global_variable_read_node()?.name().as_slice())
+        .ItLocalVariableReadNode if it_is_lvar => .Some(b"it")
+        _ => .None
+    }
+}
+
+/// `{lvasgn ivasgn cvasgn gvasgn}`.
+@derive(Copy)
+struct Assignment {
+    name: [u8]
+    name_range: (u64, u64)
+    value: prism.Node
+}
+
+priv fn Assignment.of(node: prism.Node) -> Option<Assignment> {
+    let (name, range, value) = match node.kind() {
+        .LocalVariableWriteNode => {
+            let write = node.as_local_variable_write_node()?
+            (write.name().as_slice(), write.name_loc(), write.value())
+        }
+        .InstanceVariableWriteNode => {
+            let write = node.as_instance_variable_write_node()?
+            (write.name().as_slice(), write.name_loc(), write.value())
+        }
+        .ClassVariableWriteNode => {
+            let write = node.as_class_variable_write_node()?
+            (write.name().as_slice(), write.name_loc(), write.value())
+        }
+        .GlobalVariableWriteNode => {
+            let write = node.as_global_variable_write_node()?
+            (write.name().as_slice(), write.name_loc(), write.value())
+        }
+        _ => return .None
+    }
+    .Some(Assignment { name, name_range: (range.start(), range.end()), value })
+}

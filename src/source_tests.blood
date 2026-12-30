@@ -1,0 +1,188 @@
+namespace rn.source
+
+priv fn file(raw: [u8]) -> SourceFile needs { std.sys.Env } {
+    SourceFile.from_bytes("t.rb", raw.to_vec())
+}
+
+test "columns are characters" {
+    let src = "x = 'é'\ny"
+    let idx = LineIndex.new(src)
+    assert idx.line_col(src.len() - 1) == (2, 0)
+    assert idx.char_len(4, 8) == 3 // 'é' is 4 bytes, 3 chars
+}
+
+test "crlf counts as one character" {
+    provide { std.sys.Host } {
+        let src = "a = 1\r\nb"
+        let idx = LineIndex.new(src)
+        // Range over "1\r\n": Parser sees "1\n".
+        assert idx.char_len(4, 7) == 2
+        // Column of the position just before LF is the line length.
+        assert idx.line_col(6) == (1, 5)
+        assert idx.line_col(7) == (2, 0)
+        let f = file(src)
+        assert f.line_text(0) == "a = 1"
+        assert f.text(0, 8) == "a = 1\nb"
+    }
+}
+
+test "offsets past the end count the overflow" {
+    // Parser sees "a\nb\n" (4 characters); a range from "b" to 2 past the
+    // end of the raw bytes is 4 characters long.
+    let idx = LineIndex.new("a\r\nb\r\n")
+    assert idx.char_offset(6) == 4
+    assert idx.char_offset(8) == 6
+    assert idx.char_len(3, 8) == 4
+}
+
+test "a lone cr is a character" {
+    provide { std.sys.Host } {
+        let f = file("x = \"a\"\ry\n")
+        assert f.line_index().line_col(8) == (1, 8)
+        assert f.line_text(0) == "x = \"a\"\ry"
+        assert f.line_count() == 2
+        assert f.line_text(1) == ""
+    }
+}
+
+test "a bom is a character" {
+    provide { std.sys.Host } {
+        let f = file("\u{FEFF}x = 1\n")
+        assert f.line_index().line_col(3) == (1, 1)
+        assert f.line_text(0) == "\u{FEFF}x = 1"
+        assert f.encoding_error().is_none()
+    }
+}
+
+test "latin1" {
+    provide { std.sys.Host } {
+        let raw: Vec<u8> = []
+        raw.push_str("# encoding: iso-8859-1\nx = '")
+        raw.push(0xE9u8)
+        raw.push_str("'\n")
+        let f = file(raw)
+        assert f.encoding().name == "ISO-8859-1"
+        assert f.line_text(1) == "x = 'é'"
+        assert f.line_index().line_col(f.raw.len() - 1) == (2, 7)
+    }
+}
+
+test "shift_jis" {
+    provide { std.sys.Host } {
+        // 日本 is 93 FA 96 7B; 0x7B is '{' as a single byte.
+        let raw: Vec<u8> = []
+        raw.push_str("# encoding: shift_jis\nx = '")
+        let word: [u8; 4] = [0x93, 0xFA, 0x96, 0x7B]
+        raw.push_bytes(word)
+        raw.push_str("'\n")
+        let f = file(raw)
+        assert f.encoding_error().is_none()
+        assert f.line_text(1) == "x = '日本'"
+        let quote = f.raw.len() - 2
+        assert f.line_index().line_col(quote) == (2, 7)
+        assert f.byte_at(1, 7) == quote
+    }
+}
+
+test "binary counts bytes" {
+    provide { std.sys.Host } {
+        let f = file("# encoding: binary\nx = 'é'\n")
+        assert f.line_index().line_col(f.raw.len() - 2) == (2, 7)
+        assert f.line_bytes(1) == std.bytes.of_str("x = 'é'")
+    }
+}
+
+test "invalid utf8" {
+    provide { std.sys.Host } {
+        let raw: Vec<u8> = []
+        raw.push_str("x = \"")
+        raw.push(0xFFu8)
+        raw.push_str("\"\n")
+        let f = file(raw)
+        assert f.encoding_error() == .Some("invalid byte sequence in UTF-8")
+        assert f.line_text(0) == ""
+        let g = file("# encoding: nope\nx = 1\n")
+        assert g.encoding_error() == .Some("unknown encoding name - nope")
+    }
+}
+
+test "byte_at inverts line_col" {
+    provide { std.sys.Host } {
+        let f = file("aé\r\n日本x\n")
+        let offsets: [u64; 7] = [0, 1, 3, 5, 8, 11, 12]
+        for b in offsets {
+            let (l, c) = f.line_index().line_col(b)
+            assert f.byte_at(l - 1, c) == b
+        }
+    }
+}
+
+/// Differential check against upstream's ProcessedSource on the files
+/// ruby/test_source_positions.rb writes. Needs Ruby with RuboCop, so it only
+/// runs with `RN_UPSTREAM_POSITIONS=1` set.
+test "upstream positions" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("RN_UPSTREAM_POSITIONS").is_some() { check_upstream_positions()? }
+    }
+}
+
+priv fn get_number(v: std.json.Value) -> u64 { v.as_u64() ?? rn.testing.broken("a number") }
+
+priv fn get_string(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(s) => s.as_str()
+        .None => .None
+    }
+}
+
+priv fn check_upstream_positions() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, NotFound } {
+    let dir = std.test.TempDir.with_prefix("rubocop-native-pos")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let command = std.sys.command("ruby")
+    command.args.push("ruby/test_source_positions.rb")
+    command.args.push(dir.path().clone())
+    let out = std.sys.Process.run(command)?
+    let cases = std.json.Value.parse(out.stdout)?
+    let failures: Vec<str> = []
+    for i in 0..cases.len() {
+        let example = cases.at(i)?
+        let name = get_string(example, "name") ?? rn.testing.broken("a name")
+        let f = match SourceFile.read(dir.join(name)?) {
+            .Ok(f) => f.clone()
+            .Err(e) => fail e.clone()
+        }
+        if get_string(example, "error") is .Some(want) {
+            if !(f.encoding_error() == .Some(want.clone())) { failures.push("$name: wrong error ${f.encoding_error() ?? "none"}, want $want") }
+            continue
+        }
+        if f.encoding_error() is .Some(err) {
+            failures.push("$name: unexpected error $err")
+            continue
+        }
+        let lines = example.get("lines")?
+        if lines.len() != f.line_count() { failures.push("$name: ${f.line_count()} lines, want ${lines.len()}") }
+        for n in 0..lines.len() {
+            let line = lines.at(n)?
+            let want: Vec<u8> = []
+            for k in 0..line.len() { want.push(get_number(line.at(k)?).to_u8()) }
+            if !(f.line_bytes(n) == want) { failures.push("$name: line $n differs") }
+        }
+        let positions = example.get("positions")?
+        let prev: u64 = 0
+        for k in 0..positions.len() {
+            let p = positions.at(k)?
+            let byte = get_number(p.at(0)?)
+            let line = get_number(p.at(1)?)
+            let col = get_number(p.at(2)?)
+            if !(f.line_index().line_col(byte) == (line, col)) {
+                failures.push("$name: byte $byte: wrong line and column, want $line:$col")
+            }
+            if f.byte_at(line - 1, col) != byte && !std.bytes.ends_with(f.raw[prev..byte], "\r\n") {
+                failures.push("$name: byte_at($line, $col) != $byte")
+            }
+            prev = byte
+        }
+    }
+    for message in failures { std.sys.Stdio.eprintln(message) }
+    assert failures.is_empty()
+}

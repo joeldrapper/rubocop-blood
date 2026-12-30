@@ -1,0 +1,64 @@
+namespace rn.cops.style_hash_each_methods
+
+priv fn offenses(source: [u8]) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let cop = Configured { allowed: ["Thread.current"], correction_safe: false, it_is_lvar: true }
+    let tree = prism.parse_latest(source)
+    check(cop, rn.cops.nodes.NodeIndex.build(tree.node()), rn.source.SourceFile.from_bytes("t.rb", source.to_vec()))
+}
+
+/// The source and message of each offense.
+priv fn run(source: str) -> Vec<(str, str)> needs { prism.C, std.sys.Env } {
+    let found: Vec<(str, str)> = []
+    for offense in offenses(source) { found.push((source[offense.begin..offense.end].clone(), offense.message.clone())) }
+    move found
+}
+
+priv fn corrected(source: str) -> str needs { prism.C, std.sys.Env } { std.text.from_utf8_lossy(rn.testing.apply(source, offenses(source))) }
+
+test "keys each" {
+    provide { prism.C, std.sys.Host } {
+        assert run("foo.keys.each { |k| p k }") == [("keys.each", "Use `each_key` instead of `keys.each`.")]
+        assert corrected("foo&.values&.each { |v| p v }") == "foo&.each_value { |v| p v }"
+        assert corrected("foo.keys.each(&:bar)") == "foo.each_key(&:bar)"
+    }
+}
+
+test "unused args" {
+    provide { prism.C, std.sys.Host } {
+        assert corrected("foo.each { |k, unused| do_something(k) }") == "foo.each_key { |k| do_something(k) }"
+        assert corrected("foo.each { |unused, v| do_something(v) }") == "foo.each_value { |v| do_something(v) }"
+        assert run("foo.each { |k, (_, unused)| do_something(k) }")[0].1 == "Use `each_key` instead of `each` and remove the unused `(_, unused)` block argument."
+        // A lone lvar body is not its own descendant.
+        assert run("foo.each { |k, v| v }").is_empty()
+        assert run("foo.each { |k, v| v; k }").is_empty()
+        assert run("foo.each { |k, v| [v] }").len() == 1
+        assert run("v = 1; foo.each { |k, v| p(v:) }").len() == 1
+    }
+}
+
+test "not handleable" {
+    provide { prism.C, std.sys.Host } {
+        assert run("foo.sort.each { |k, v| p v }").is_empty()
+        assert run("[[1, 2]].each { |k, v| p v }").is_empty()
+        assert run("foo.keys.each { |k| foo[k] = 1 }").is_empty()
+        assert run("foo.keys.each { |k| a, foo[k] = 1, 2 }").is_empty()
+        assert run("foo.keys.each { |k| bar[k] = 1 }").len() == 1
+        assert run("foo('a').keys.each { |k| foo(\"a\")[k] = 1 }").is_empty()
+        assert run("foo.keys.each { |k| foo()[k] = 1 }").is_empty()
+        assert run("foo.keys.each { |k| self.foo[k] = 1 }").len() == 1
+        assert run("{}.keys.each { |k| p k }").len() == 1
+        assert run("Thread.current.keys.each { |k| p k }").is_empty()
+        // Falls through to the arguments check.
+        assert run("Thread.current.keys.each { |k, v| p k }").len() == 1
+        assert run("keys.each { |k, v| p k }").len() == 1
+    }
+}
+
+test "legacy encoding receiver is transcoded" {
+    provide { prism.C, std.sys.Host } {
+        let found = offenses(b"# encoding: iso-8859-1\ncaf\xe9.keys.each { |k| p k }\n")
+        assert found.len() == 1
+        assert found[0].message == "Use `each_key` instead of `keys.each`."
+        assert found[0].edits[0].replacement == std.bytes.of_str("caf\u{e9}.each_key")
+    }
+}

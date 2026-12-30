@@ -1,0 +1,223 @@
+namespace rn.cops.style_multiple_comparison
+
+pub const COP_NAME: str = "Style/MultipleComparison"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleMultipleComparison), status: rn.cops.Status.Verified, notes: "Verified 0 diffs: spec corpus, 5 default repos, AllowMethodComparison false, ComparisonsThreshold 1/3, Ruby 2.7/3.4 (signed literals, it/_1), edge files; acdiff -a/-A incl. variants." }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Avoid comparing a variable with multiple items in a conditional, use `Array#include?` instead."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config.fetch('AllowMethodComparison', true)`, used for its
+    // truthiness.
+    let allow_method_comparison = options.is_on_by_default("AllowMethodComparison")
+    // `cop_config.fetch('ComparisonsThreshold', 2)`, compared with
+    // `values.size <`; anything but a number raises upstream.
+    let threshold = match options.get("ComparisonsThreshold") {
+        .None => 2.0
+        .Some(.Int(count)) => count.to_f64()
+        .Some(.Float(count)) => count
+        .Some(other) => return .Err("unsupported ComparisonsThreshold ${other.inspect()}")
+    }
+    let safe = options.corrects_safely()
+    let engine = rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config)
+    .Ok(.StyleMultipleComparison(Box.new(Configured { allow_method_comparison, threshold, safe, engine })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    allow_method_comparison: bool
+    threshold: f64
+    safe: bool
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let eq = rn.cops.style_redundant_self_assignment.parser_eq.Options { source: file.source.raw, path: file.path, engine: cop.engine, forwarding: 0 }
+    let checker = Checker { cop, source: file.source, eq }
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of(.OrNode) {
+        // A chain's nested `or`s are not roots.
+        if nodes.parent(id) is .Some(parent) && nodes.kind(parent) == .OrNode { continue }
+        let node = nodes.node(id)
+        // Every leaf has to be an `==` call: a cheap test to make first.
+        if !is_chain_of_equalities(node) { continue }
+        checker.eq.forwarding = forwarding(nodes, id)
+        if checker.check(node) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn is_chain_of_equalities(node: prism.Node) -> bool {
+    match node.as_or_node() {
+        .Some(chain) => is_chain_of_equalities(chain.left()) && is_chain_of_equalities(chain.right())
+        .None => equality(node).is_some()
+    }
+}
+
+/// `forwarding` at node `id`: the anonymous parameters of the method whose
+/// body holds it, or none in a class, module or `class << self` body (a def's
+/// receiver and parameters, and a class's name and superclass, are outside the
+/// scope).
+priv fn forwarding(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
+    let child = id
+    while nodes.parent(child) is .Some(parent) {
+        let node = nodes.node(parent)
+        if node.as_def_node() is .Some(definition) {
+            if is_body(nodes.node(child), definition.body()) {
+                return rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(definition.parameters())
+            }
+        } else if node.as_class_node() is .Some(definition) {
+            if is_body(nodes.node(child), definition.body()) { return 0 }
+        } else if node.as_singleton_class_node() is .Some(definition) {
+            if is_body(nodes.node(child), definition.body()) { return 0 }
+        } else if node.kind() == .ModuleNode {
+            return 0
+        }
+        child = parent
+    }
+    0
+}
+
+priv fn is_body(node: prism.Node, body: Option<prism.Node>) -> bool {
+    let .Some(body) = body else { return false }
+    let (own, other) = (node.location(), body.location())
+    own.start() == other.start() && own.end() == other.end()
+}
+
+struct Checker {
+    cop: Configured
+    source: view rn.source.SourceFile
+    /// How variables are compared; `forwarding` follows the enclosing method.
+    eq: rn.cops.style_redundant_self_assignment.parser_eq.Options
+}
+
+/// What `find_offending_var` collects.
+struct Found {
+    /// `variables.first`.
+    variable: Option<prism.Node>
+    /// `variables.size > 1`.
+    diverged: bool
+    /// The collected values with their comparison's range.
+    values: Vec<(prism.Node, (u64, u64))>
+    /// Ranges of the skipped (method) comparisons.
+    skipped: Vec<(u64, u64)>
+}
+
+priv fn Checker.check(checker: Checker, node: prism.Node) -> Option<rn.offense.Offense> {
+    // `nested_comparison?`
+    if !checker.is_comparison(node) { return .None }
+    let found = Found { variable: .None, diverged: false, values: [], skipped: [] }
+    checker.collect(node, mut found)
+    let variable = found.variable?
+    if found.values.len().to_f64() < checker.cop.threshold { return .None }
+    let begin = found.values[0].1.0
+    let end = found.values[found.values.len() - 1].1.1
+    if found.skipped.any({ range => range.0 >= begin && range.1 <= end }) { return .None }
+
+    let replacement = std.bytes.of_str("[")
+    for i in 0..found.values.len() {
+        if i > 0 { replacement.push_bytes(b", ") }
+        checker.copy_source(found.values[i].0, mut replacement)
+    }
+    replacement.push_bytes(b"].include?(")
+    // An `lvar`'s name is its source.
+    checker.copy_source(variable, mut replacement)
+    replacement.push(')')
+    let edit = rn.offense.Edit.replace(begin, end, move replacement)
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([move edit])
+    offense.correction_safe = checker.cop.safe
+    .Some(move offense)
+}
+
+priv fn Checker.copy_source(checker: Checker, node: prism.Node, mut out: Vec<u8>) {
+    let location = node.location()
+    checker.source.buffer_bytes(location.start(), location.end(), mut out)
+}
+
+priv fn Checker.is_comparison(checker: Checker, node: prism.Node) -> bool {
+    if checker.simple_comparison(node) is .Some(_) { return true }
+    let .Some(chain) = node.as_or_node() else { return false }
+    checker.is_comparison(chain.left()) && checker.is_comparison(chain.right())
+}
+
+priv fn Checker.collect(checker: Checker, node: prism.Node, mut found: Found) {
+    if node.as_or_node() is .Some(chain) {
+        checker.collect(chain.left(), mut found)
+        checker.collect(chain.right(), mut found)
+        return
+    }
+    if checker.is_double_variable(node) { return }
+    let .Some((variable, value)) = checker.simple_comparison(node) else { return }
+    let .Some(call) = node.as_call_node() else { return }
+    let range = rn.shapes.send_range(call)
+    if checker.cop.allow_method_comparison && checker.kind(value) == .Call {
+        found.skipped.push(range)
+        return
+    }
+    match found.variable {
+        .None => found.variable = .Some(variable)
+        .Some(first) => {
+            if found.diverged { return }
+            if !rn.cops.style_redundant_self_assignment.parser_eq.equal(checker.eq, .Some(first), .Some(variable)) {
+                found.diverged = true
+                return
+            }
+        }
+    }
+    found.values.push((value, range))
+}
+
+/// The receiver and the one Parser argument of a `(send _ :== _)`.
+priv fn equality(node: prism.Node) -> Option<(prism.Node, prism.Node)> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"==" || call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return .None }
+    // `==` always has a receiver (`==(a)` is a syntax error).
+    .Some((call.receiver()?, rn.cops.util.arguments.only(call)?))
+}
+
+/// A node's Parser type, as far as the patterns care.
+@derive(Copy, Eq)
+enum Kind {
+    Lvar
+    Call
+    Other
+}
+
+priv fn Checker.kind(checker: Checker, node: prism.Node) -> Kind {
+    match node.kind() {
+        .LocalVariableReadNode => return .Lvar
+        .CallNode | .ItLocalVariableReadNode => {}
+        _ => return .Other
+    }
+    let .Node(lowered) = rn.cops.style_redundant_self_assignment.parser_eq.lower(checker.eq, node) else { return .Other }
+    match lowered.ty {
+        "lvar" => .Lvar
+        "send" | "csend" => .Call
+        _ => .Other
+    }
+}
+
+/// `simple_comparison`: `[var, obj]`.
+priv fn Checker.simple_comparison(checker: Checker, node: prism.Node) -> Option<(prism.Node, prism.Node)> {
+    let (receiver, argument) = equality(node)?
+    let variable = receiver
+    let value = argument
+    let kind = checker.kind(receiver)
+    if kind == .Other {
+        kind = checker.kind(argument)
+        if kind == .Other { return .None }
+        variable = argument
+        value = receiver
+    }
+    if kind == .Call && !checker.cop.allow_method_comparison { return .None }
+    .Some((variable, value))
+}
+
+/// `simple_double_comparison?`: `(send lvar :== lvar)`.
+priv fn Checker.is_double_variable(checker: Checker, node: prism.Node) -> bool {
+    let .Some((receiver, argument)) = equality(node) else { return false }
+    checker.kind(receiver) == .Lvar && checker.kind(argument) == .Lvar
+}

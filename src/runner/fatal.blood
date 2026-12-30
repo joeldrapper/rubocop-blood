@@ -1,0 +1,96 @@
+/// The errors that end a run.
+namespace rn.runner.fatal
+
+/// The backtrace `CLI#run` prints under an exception we foresee, from
+/// the raise up to `Runner#inspect_file` (rubocop 1.92.3).
+@derive(Copy, Eq)
+pub enum Backtrace {
+    None
+    /// The `NoMethodError` rubocop-md's `Document#corrected_source` raises on
+    /// a replacement that is not a string (`Preprocess.restore!` calls
+    /// `gsub!` on it; rubocop-md 3.0.0).
+    Markdown
+    /// The `Encoding::CompatibilityError` `TreeRewriter#process` raises in
+    /// `Array#join` ([rn.runner.correct.rewrite_encoding_error]; parser
+    /// 3.3.14.0).
+    Rewrite
+}
+
+/// An error as one of `CLI#run`'s rescues prints it.
+pub struct Fatal {
+    message: str
+    /// Printed in red (`ConfigNotFoundError`, `RuboCop::Error`, ...);
+    /// other exceptions print plainly.
+    red: bool = false
+    /// `message` is [rn.rstring.os_text]-spelled (it names a path that is
+    /// not valid UTF-8), and prints as the bytes it stands for.
+    spelled: bool = false
+    backtrace: Backtrace = .None
+    /// The run's exit status: 1 for an exception `CLI#run` does not rescue either.
+    status: i32 = 2
+    /// Ruby code called `exit`: there is nothing to print.
+    silent: bool = false
+}
+
+/// A `RuboCop::Error`: `Error: <message>` in red.
+pub fn Fatal.error(message: str) -> Fatal { Fatal { message: "Error: ${message}", red: true } }
+
+/// An exception upstream does not expect. Its message may name a path.
+pub fn Fatal.raised(error: rn.rstring.RubyError) -> Fatal { Fatal { message: error.message.clone(), spelled: true } }
+
+/// Ruby's end of a file nested too deeply, which nothing rescues.
+pub fn Fatal.stack_overflow() -> Fatal { Fatal { message: "stack level too deep (SystemStackError)", status: 1 } }
+
+pub fn Fatal.config(error: rn.config.error.ConfigError) -> Fatal {
+    match error.kind {
+        .NotFound => Fatal { message: error.message.clone(), red: true }
+        .Validation | .AmbiguousCopName => Fatal.error(error.message)
+        .Other(class) if class == "RuboCop::ConfigNotFoundError" => Fatal { message: error.message.clone(), red: true }
+        .Other(class) if class.starts_with("RuboCop::") => Fatal.error(error.message)
+        .Other("SystemExit") => Fatal { message: "", silent: true, status: error.status }
+        _ => Fatal { message: with_backtrace(error), status: error.status }
+    }
+}
+
+/// `warn e.message; warn e.backtrace`.
+priv fn with_backtrace(error: rn.config.error.ConfigError) -> str {
+    if error.backtrace.is_empty() { return error.message.clone() }
+    "${rn.cli.line(error.message)}${std.text.join(error.backtrace, "\n")}"
+}
+
+/// Prints it on stderr.
+pub fn Fatal.print(fatal: Fatal, color: bool) needs { std.sys.Stdio } {
+    if fatal.silent { return }
+    let text = rn.cli.line(rn.formatter.color.paint(color && fatal.red, fatal.message, .Red))
+    let _ = try std.sys.Stdio.write_err_bytes(if fatal.spelled { rn.rstring.path_bytes(text) } else { std.bytes.of_str(text) })
+}
+
+/// Adds the frames of its backtrace to the message.
+pub fn Fatal.trace(mut fatal: Fatal, store: rn.config.loader.ConfigStore) needs { rn.config.helper.Ruby, rn.config.context.Output, std.sys.Fs } {
+    let frames: Vec<str> = []
+    match fatal.backtrace {
+        .None => return
+        .Markdown => {
+            let .Some(gem) = store.gem_dir("rubocop-md") else { return }
+            frames = [
+                "${gem}/lib/rubocop/markdown/preprocess.rb:25:in `restore!'",
+                "${gem}/lib/rubocop/markdown/document.rb:44:in `block in corrected_source'",
+                "${gem}/lib/rubocop/markdown/document.rb:42:in `each'",
+                "${gem}/lib/rubocop/markdown/document.rb:42:in `corrected_source'",
+                "${gem}/lib/rubocop/markdown/rubocop_ext.rb:100:in `rewrite'",
+            ]
+        }
+        .Rewrite => {
+            let .Some(gem) = store.gem_dir("parser") else { return }
+            frames = [
+                "${gem}/lib/parser/source/tree_rewriter.rb:262:in `join'",
+                "${gem}/lib/parser/source/tree_rewriter.rb:262:in `process'",
+            ]
+        }
+    }
+    let .Some(gem) = store.gem_dir("rubocop") else { return }
+    frames.push("${gem}/lib/rubocop/cop/team.rb:170:in `autocorrect'")
+    frames.push("${gem}/lib/rubocop/cop/team.rb:136:in `investigate_fragments'")
+    frames.push("${gem}/lib/rubocop/runner.rb:579:in `inspect_file'")
+    for frame in frames { fatal.message.push("\n${frame}") }
+}

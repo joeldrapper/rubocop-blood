@@ -1,0 +1,173 @@
+namespace rn.cops.lint_self_assignment
+
+pub const COP_NAME: str = "Lint/SelfAssignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintSelfAssignment), notes: "0 diffs: spec corpus (91), corpus own/default config (22), AllowRBSInlineAnnotation: true on default repos (11) and RBS stress files; no autocorrect; RBS comment association replayed over Prism" }
+
+const MESSAGE: str = "Self-assignment detected."
+
+const KINDS: [prism.Kind; 25] = [
+    .CallNode, .IndexTargetNode, .MultiWriteNode, .LocalVariableWriteNode, .LocalVariableOrWriteNode,
+    .LocalVariableAndWriteNode, .InstanceVariableWriteNode, .InstanceVariableOrWriteNode, .InstanceVariableAndWriteNode,
+    .ClassVariableWriteNode, .ClassVariableOrWriteNode, .ClassVariableAndWriteNode, .GlobalVariableWriteNode,
+    .GlobalVariableOrWriteNode, .GlobalVariableAndWriteNode, .ConstantWriteNode, .ConstantOrWriteNode,
+    .ConstantAndWriteNode, .ConstantPathWriteNode, .ConstantPathOrWriteNode, .ConstantPathAndWriteNode,
+    .CallOrWriteNode, .CallAndWriteNode, .IndexOrWriteNode, .IndexAndWriteNode,
+]
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintSelfAssignment(Box.new(Configured { allows_annotated: options.is_on("AllowRBSInlineAnnotation") })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    allows_annotated: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    let annotations = if cop.allows_annotated { rn.cops.lint_self_assignment.annotations.of(file) } else { rn.cops.lint_self_assignment.annotations.none() }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(KINDS) {
+        let node = nodes.node(id)
+        if !assigns_itself(eq, node) || is_annotated(annotations, node) { continue }
+        let (begin, end) = if node.as_call_node() is .Some(call) { rn.shapes.send_range(call) } else { (node.location().start(), node.location().end()) }
+        offenses.push(rn.offense.Offense.warning(COP_NAME, MESSAGE.clone(), begin, end))
+    }
+    move offenses
+}
+
+priv fn assigns_itself(eq: rn.cops.util.parser_eq.ParserEq, node: prism.Node) -> bool needs { std.sys.Env } {
+    if node.as_call_node() is .Some(call) { return is_setter_of_itself(eq, call) }
+    if node.as_multi_write_node() is .Some(write) { return is_multiple_of_itself(write) }
+    if rn.cops.util.attribute_target.attribute_target(node) is .Some(target) {
+        let arguments = target.parser_arguments()
+        if target.value is .Some(value) { return is_reader(eq, target.receiver, target.safe_navigation, target.name, arguments, value) }
+        return is_key_of_itself(eq, target.receiver, arguments)
+    }
+    let .Some(value) = rn.cops.util.assignment.assigned_value(node) else { return false }
+    let first = node.t.at(node.index() + 1)
+    // Only a `Foo::Bar` target comes before the value.
+    if first.index() != value.index() { return is_same_path(eq, first, value) }
+    is_variable_read(value) && rn.cops.util.assignment.target_end(node) is .Some(end) && node.t.source()[node.location().start()..end] == value.location().as_slice()
+}
+
+/// Whether `node` reads a variable or a constant. Its sigil or capital tells which.
+priv fn is_variable_read(node: prism.Node) -> bool {
+    match node.kind() {
+        .LocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode | .ConstantReadNode => true
+        _ => false
+    }
+}
+
+/// `constant_self_assignment?` for `Foo::Bar = Foo::Bar`.
+priv fn is_same_path(eq: rn.cops.util.parser_eq.ParserEq, target: prism.Node, value: prism.Node) -> bool needs { std.sys.Env } {
+    let .Some(target) = target.as_constant_path_node() else { return false }
+    let .Some(value) = value.as_constant_path_node() else { return false }
+    let is_same_name = target.name() is .Some(a) && value.name() is .Some(b) && a.as_slice() == b.as_slice()
+    is_same_name && are_same(eq, target.parent(), value.parent())
+}
+
+priv fn are_same(eq: rn.cops.util.parser_eq.ParserEq, a: Option<prism.Node>, b: Option<prism.Node>) -> bool needs { std.sys.Env } {
+    if a is .Some(a) && b is .Some(b) { return eq.equal(a, b) }
+    a.is_none() && b.is_none()
+}
+
+priv fn are_all_same(eq: rn.cops.util.parser_eq.ParserEq, a: [prism.Node], b: [prism.Node]) -> bool needs { std.sys.Env } {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !eq.equal(a[i], b[i]) { return false } }
+    true
+}
+
+/// `on_send`: `a.b = a.b` or `a[b] = a[b]`.
+priv fn is_setter_of_itself(eq: rn.cops.util.parser_eq.ParserEq, call: prism.CallNode) -> bool needs { std.sys.Env } {
+    let name = call.name().as_slice()
+    if !rn.cops.util.assignment.is_setter(name) { return false }
+    let arguments = rn.cops.util.arguments.all(call)
+    if name == b"[]=" { return is_key_of_itself(eq, call.receiver(), arguments) }
+    if arguments.len() != 1 { return false }
+    let .Some(value) = arguments[0].as_call_node() else { return false }
+    let is_same_name = value.name().as_slice() == name[..name.len() - 1]
+    is_same_name && !rn.shapes.has_parser_args(value) && value.block().is_none() && are_same(eq, call.receiver(), value.receiver())
+}
+
+/// `handle_key_assignment`: `arguments` are the keys, then the value.
+priv fn is_key_of_itself(eq: rn.cops.util.parser_eq.ParserEq, receiver: Option<prism.Node>, arguments: [prism.Node]) -> bool needs { std.sys.Env } {
+    if arguments.is_empty() { return false }
+    let keys = arguments[..arguments.len() - 1]
+    let .Some(value) = arguments[arguments.len() - 1].as_call_node() else { return false }
+    if value.name().as_slice() != b"[]" || rn.shapes.literal_block(value).is_some() || std.slice.any(keys, { key => is_call(eq, key) }) { return false }
+    are_same(eq, receiver, value.receiver()) && are_all_same(eq, keys, rn.cops.util.parser_eq.parser_args(value.arguments(), value.block()))
+}
+
+/// `reader_self_assignment?`: whether `value` is the call that `||=` or `&&=` has as its
+/// target.
+priv fn is_reader(eq: rn.cops.util.parser_eq.ParserEq, receiver: Option<prism.Node>, is_safe: bool, name: [u8], arguments: [prism.Node], value: prism.Node) -> bool needs { std.sys.Env } {
+    let .Some(call) = value.as_call_node() else { return false }
+    if call.name().as_slice() != name || call.is_safe_navigation() != is_safe || rn.shapes.literal_block(call).is_some() { return false }
+    if std.slice.any(arguments, { key => is_call(eq, key) }) { return false }
+    are_same(eq, receiver, call.receiver()) && are_all_same(eq, arguments, rn.cops.util.arguments.all(call))
+}
+
+/// `call_type?`
+priv fn is_call(eq: rn.cops.util.parser_eq.ParserEq, node: prism.Node) -> bool {
+    if node.as_local_variable_read_node() is .Some(variable) {
+        // Before Ruby 2.7 `_1` is a method.
+        let name = variable.name().as_slice()
+        return !eq.numblock && name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9'
+    }
+    if node.kind() == .ItLocalVariableReadNode { return !eq.it_blocks }
+    let .Some(call) = node.as_call_node() else { return false }
+    if rn.shapes.literal_block(call).is_some() || (eq.fold_signed_numeric && rn.cops.util.parser_eq.signed_numeric(call).is_some()) { return false }
+    // A `match_with_lvasgn`
+    let is_match = call.name().as_slice() == b"=~" && call.call_operator_loc().is_none() && call.receiver() is .Some(receiver) && rn.shapes.static_regexp(receiver, eq.legacy_static_regexp)
+    !is_match
+}
+
+/// `multiple_self_assignment?`: `a, @b = a, @b`.
+priv fn is_multiple_of_itself(write: prism.MultiWriteNode) -> bool {
+    let .Some(array) = write.value().as_array_node() else { return false }
+    let values = array.elements()
+    let targets = rn.cops.lint_self_assignment.annotations.targets(write.as_node())
+    if targets.len() != values.len() { return false }
+    for i in 0..targets.len() {
+        if targets[i].kind() is .LocalVariableTargetNode | .InstanceVariableTargetNode | .ClassVariableTargetNode | .GlobalVariableTargetNode {
+            if !is_variable_read(values.at(i)) || targets[i].location().as_slice() != values.at(i).location().as_slice() { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// `rbs_inline_annotation?` of the node that the callback asks about.
+priv fn is_annotated(annotations: rn.cops.lint_self_assignment.annotations.Annotations, node: prism.Node) -> bool {
+    if annotations.nodes.is_empty() && annotations.targets.is_empty() { return false }
+    let kind = node.kind()
+    if rn.cops.util.assignment.is_or_write(kind) || rn.cops.util.assignment.is_and_write(kind) { return annotations.targets.contains(node.index()) }
+    let subject: Option<prism.Node> = if node.as_call_node() is .Some(call) {
+        call.receiver()
+    } else if node.as_index_target_node() is .Some(target) {
+        .Some(target.receiver())
+    } else if kind == .MultiWriteNode {
+        first_assignment(node)
+    } else {
+        rn.cops.util.assignment.assigned_value(node)
+    }
+    subject is .Some(subject) && annotations.nodes.contains(subject.index())
+}
+
+/// `MlhsNode#assignments.first`
+priv fn first_assignment(node: prism.Node) -> Option<prism.Node> {
+    let index = node.index()
+    loop {
+        let list = rn.cops.lint_self_assignment.annotations.targets(node.t.at(index))
+        if list.is_empty() { return .None }
+        index = list[0].index()
+        if list[0].kind() != .MultiTargetNode { break }
+    }
+    let first = node.t.at(index)
+    if first.as_splat_node() is .Some(splat) && splat.expression() is .Some(target) { return .Some(target) }
+    .Some(first)
+}

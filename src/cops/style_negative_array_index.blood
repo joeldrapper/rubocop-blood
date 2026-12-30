@@ -1,0 +1,230 @@
+namespace rn.cops.style_negative_array_index
+
+pub const COP_NAME: str = "Style/NegativeArrayIndex"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNegativeArrayIndex), notes: "verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.4 and Safe variants on 3 repos, -a/-A autocorrect, edge files (spaced signs, CRLF, BOM, heredocs, &., cop error)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleNegativeArrayIndex(Box.new(Configured { safe: options.corrects_safely(), whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (offenses, raised) = cop.check(file.nodes(), file.source)
+    for begin in raised {
+        let (line, column) = file.source.line_index().line_col(begin)
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `source' for nil" })
+    }
+    move offenses
+}
+
+/// The offenses, and where the sends start whose callback raises.
+fn Configured.check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile) -> (Vec<rn.offense.Offense>, Vec<u64>) {
+    let offenses: Vec<rn.offense.Offense> = []
+    let raised: Vec<u64> = []
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode]) {
+        let .Some(access) = access_of(nodes.node(id)) else { continue }
+        let .Some(range) = range_in(access.index) else {
+            if cop.check_index(access, source) is .Some(offense) { offenses.push(move offense) }
+            continue
+        }
+        match move cop.check_range(access, range, source) {
+            .Ok(.Some(offense)) => offenses.push(move offense)
+            .Ok(.None) => {}
+            .Err(_) => raised.push(access.array.location().start())
+        }
+    }
+    (move offenses, move raised)
+}
+
+/// `array[index]`, read or op-assigned.
+@derive(Copy)
+struct Access {
+    array: prism.Node
+    /// The first of its arguments.
+    index: prism.Node
+}
+
+priv fn access_of(node: prism.Node) -> Option<Access> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            if call.name().as_slice() == b"[]" { access(call.receiver(), call.arguments()) } else { .None }
+        }
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            access(write.receiver(), write.arguments())
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            access(write.receiver(), write.arguments())
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            access(write.receiver(), write.arguments())
+        }
+        _ => .None
+    }
+}
+
+priv fn access(array: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>) -> Option<Access> {
+    .Some(Access { array: array?, index: arguments?.arguments().first()? })
+}
+
+/// The range an index is, bare or first in parentheses.
+priv fn range_in(index: prism.Node) -> Option<prism.RangeNode> {
+    let .Some(parentheses) = index.as_parentheses_node() else { return index.as_range_node() }
+    let body = parentheses.body()?
+    let .Some(statements) = body.as_statements_node() else { return body.as_range_node() }
+    statements.body().first()?.as_range_node()
+}
+
+/// `handle_simple_index_pattern`: `array[array.length - 1]`.
+priv fn Configured.check_index(cop: Configured, access: Access, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let subtraction = cop.length_subtraction(access.index, source)?
+    if !is_same_array(subtraction.array, access.array, source) { return .None }
+    let array = text(access.array, source)
+    let message = "Use `${array}[-${subtraction.count}]` instead of `${array}[${text(access.index, source)}]`."
+    .Some(cop.offense(access.index, move message, access.index, std.bytes.of_str("-${subtraction.count}")))
+}
+
+/// `receivers_match_strict?` calls `source` on the `nil` receiver of a bare
+/// `length`.
+struct Raised {}
+
+/// `handle_range_pattern`: `array[0..(array.length - 1)]`.
+priv fn Configured.check_range(cop: Configured, access: Access, range: prism.RangeNode, source: rn.source.SourceFile) -> Result<Option<rn.offense.Offense>, Raised> {
+    let (.Some(first), .Some(last)) = (range.left(), range.right()) else { return .Ok(.None) }
+    let inner = only_child(last) ?? last
+    let .Some(subtraction) = cop.length_subtraction(inner, source) else { return .Ok(.None) }
+    if !is_preserving(first) || !is_preserving(access.array) { return .Ok(.None) }
+    let .Some(measured) = subtraction.array else { return .Err(Raised {}) }
+    if !is_same_source(measured, access.array, source) { return .Ok(.None) }
+
+    let dots = if range.is_exclude_end() { "..." } else { ".." }
+    let (open, close) = if access.index.kind() == .ParenthesesNode { ("(", ")") } else { ("", "") }
+    let replacement = std.bytes.of_str(open)
+    source.buffer_bytes(first.location().start(), first.location().end(), mut replacement)
+    replacement.push_str("${dots}-${subtraction.count}${close}")
+
+    let array = text(access.array, source)
+    let start = "${array}[${open}${text(first, source)}${dots}"
+    let end = text(if last.kind() == .ParenthesesNode { last } else { inner }, source)
+    let message = "Use `${start}-${subtraction.count}${close}]` instead of `${start}${end}${close}]`."
+    .Ok(.Some(cop.offense(last, move message, access.index, move replacement)))
+}
+
+priv fn Configured.offense(cop: Configured, at: prism.Node, move message: str, replaced: prism.Node, move replacement: Vec<u8>) -> rn.offense.Offense {
+    let (range, edited) = (at.location(), replaced.location())
+    let offense = rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end()).corrected_by([rn.offense.Edit.replace(edited.start(), edited.end(), move replacement)])
+    offense.correction_safe = cop.safe
+    move offense
+}
+
+priv fn text(node: prism.Node, source: rn.source.SourceFile) -> str { source.text(node.location().start(), node.location().end()) }
+
+/// `array.length - count`, with the receiver as `None` in a bare `length`.
+struct Subtraction {
+    array: Option<prism.Node>
+    count: str
+}
+
+/// `length_subtraction?`, when the count is positive.
+priv fn Configured.length_subtraction(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<Subtraction> {
+    let minus = node.as_call_node()?
+    if minus.name().as_slice() != b"-" || minus.is_safe_navigation() || minus.block().is_some() { return .None }
+    let length = minus.receiver()?.as_call_node()?
+    let method = length.name().as_slice()
+    if method != b"length" && method != b"size" && method != b"count" { return .None }
+    if length.is_safe_navigation() || length.arguments().is_some() || length.block().is_some() { return .None }
+    let arguments = minus.arguments()?.arguments()
+    if arguments.len() != 1 { return .None }
+    .Some(Subtraction { array: length.receiver(), count: cop.positive_integer(arguments.at(0), source)? })
+}
+
+/// The value of a Parser `int`, in decimal, if it is positive.
+priv fn Configured.positive_integer(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<str> {
+    if node.kind() == .SourceLineNode { return .Some("${rn.cops.util.line0(source, node.location().start()) + 1}") }
+    // The Parser gem reads `+ 1` as a literal.
+    if cop.whitequark && node.as_call_node() is .Some(sign) && sign.name().as_slice() == b"+@" { return positive_decimal(rn.cops.util.parser_eq.signed_numeric(sign)?) }
+    positive_decimal(node)
+}
+
+priv fn positive_decimal(node: prism.Node) -> Option<str> {
+    let value = rn.cops.style_redundant_self_assignment.parser_eq.Int.prism(node.as_integer_node()?.value())
+    if value.neg || value.mag.is_empty() { .None } else { .Some(value.to_str()) }
+}
+
+/// `receivers_match?`
+priv fn is_same_array(measured: Option<prism.Node>, array: prism.Node, source: rn.source.SourceFile) -> bool {
+    let .Some(measured) = measured else { return array.kind() == .SelfNode }
+    if !is_preserving(array) || !is_preserving(measured) { return false }
+    if is_same_source(measured, array, source) { return true }
+    base_receiver(array) is .Some(base) && is_same_source(base, base_receiver(measured) ?? measured, source)
+}
+
+/// `preserving_method?`: every call in the chain leaves the length as it is.
+priv fn is_preserving(node: prism.Node) -> bool {
+    let rest = node
+    while receiver_and_method(rest) is .Some((receiver, method)) {
+        if method != b"sort" && method != b"reverse" && method != b"shuffle" && method != b"rotate" { return false }
+        rest = receiver
+    }
+    true
+}
+
+/// `extract_base_receiver`
+priv fn base_receiver(node: prism.Node) -> Option<prism.Node> {
+    let (base, _) = receiver_and_method(node)?
+    while receiver_and_method(base) is .Some((receiver, _)) { base = receiver }
+    .Some(base)
+}
+
+/// What a node with a `receiver` has: a call, or the `def` of a singleton
+/// method.
+priv fn receiver_and_method(node: prism.Node) -> Option<(prism.Node, [u8])> {
+    if node.as_call_node() is .Some(call) { return .Some((call.receiver()?, call.name().as_slice())) }
+    let def = node.as_def_node()?
+    .Some((def.receiver()?, def.name().as_slice()))
+}
+
+/// `a.source == b.source`
+priv fn is_same_source(a: prism.Node, b: prism.Node, source: rn.source.SourceFile) -> bool {
+    let (left, right) = (a.location(), b.location())
+    if left.as_slice() == right.as_slice() { return true }
+    // The line endings may still differ.
+    let (x, y): (Vec<u8>, Vec<u8>) = ([], [])
+    source.buffer_bytes(left.start(), left.end(), mut x)
+    source.buffer_bytes(right.start(), right.end(), mut y)
+    x == y
+}
+
+/// `extract_inner_end`: the child of a Parser node that has just one.
+priv fn only_child(node: prism.Node) -> Option<prism.Node> {
+    match node.kind() {
+        .ParenthesesNode => rn.cops.util.parenthesized.only_child(node)
+        .BeginNode => {
+            let block = node.as_begin_node()?
+            if block.begin_keyword_loc().is_none() || block.rescue_clause().is_some() || block.else_clause().is_some() || block.ensure_clause().is_some() { return .None }
+            rn.shapes.only(block.statements()?.body())
+        }
+        .DefinedNode => .Some(node.as_defined_node()?.value())
+        .YieldNode => rn.shapes.only(node.as_yield_node()?.arguments()?.arguments())
+        .SuperNode => {
+            let call = node.as_super_node()?
+            if call.block().is_none() { rn.shapes.only(call.arguments()?.arguments()) } else { .None }
+        }
+        .ReturnNode => rn.shapes.only(node.as_return_node()?.arguments()?.arguments())
+        .BreakNode => rn.shapes.only(node.as_break_node()?.arguments()?.arguments())
+        .NextNode => rn.shapes.only(node.as_next_node()?.arguments()?.arguments())
+        .ArrayNode => rn.shapes.only(node.as_array_node()?.elements())
+        _ => .None
+    }
+}

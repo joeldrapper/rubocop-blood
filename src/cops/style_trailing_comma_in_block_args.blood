@@ -1,0 +1,82 @@
+namespace rn.cops.style_trailing_comma_in_block_args
+
+pub const COP_NAME: str = "Style/TrailingCommaInBlockArgs"
+
+priv const MSG: str = "Useless trailing comma present in block arguments."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleTrailingCommaInBlockArgs), notes: "0 diffs: spec corpus, 5 repos (default + src), stress corpus with trailing commas added to every block (Ruby 2.7/3.3/3.4, 3.4k-4.8k offenses), adversarial edge cases (nested mlhs/splats, pipes in receivers and heredocs, comments); -a/-A autocorrect 0 diffs; no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleTrailingCommaInBlockArgs(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let seen: Set<(u64, u64)> = Set.new()
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, .SuperNode, .ForwardingSuperNode]) {
+        let node = nodes.node(id)
+        let .Some(block) = rn.cops.util.blocks.block_of(node) else { continue }
+        if !takes_several_arguments(block) { continue }
+        let range = node.location()
+        let .Some(last) = last_argument_token(file.tokens(), range.start(), range.end()) else {
+            // `tokens[(begin_pos + 1)..(end_pos - 1)].last` is nil.
+            let (line, column) = file.source.line_index().line_col(range.start())
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `comma?' for nil" })
+            continue
+        }
+        if last.kind != rn.tokens.Kind.tCOMMA || !seen.insert((last.begin, last.end)) { continue }
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), last.begin, last.end)
+        offenses.push(offense.corrected_by([rn.offense.Edit.remove(last.begin, last.end)]))
+    }
+    move offenses
+}
+
+
+/// `node.arguments.each_descendant(:arg, :optarg, :kwoptarg).to_a.size > 1`.
+priv fn takes_several_arguments(block: prism.BlockNode) -> bool {
+    let .Some(parameters) = block.parameters() else { return false }
+    if parameters.kind() != .BlockParametersNode { return false }
+    let count: u64 = 0
+    let at = parameters.index() + 1
+    while at < parameters.end() && count < 2 {
+        let node = parameters.t.at(at)
+        at += 1
+        match node.kind() {
+            .RequiredParameterNode | .OptionalParameterNode | .OptionalKeywordParameterNode => count += 1
+            .SplatNode => {
+                // `|(a, *b)|`: Prism wraps the splatted target in a `SplatNode`
+                // around a `RequiredParameterNode`, but Parser's is a `restarg`,
+                // not counted.
+                if node.as_splat_node() is .Some(splat) && splat.expression() is .Some(e) && e.kind() == .RequiredParameterNode {
+                    at = node.end()
+                }
+            }
+            _ => {}
+        }
+    }
+    count > 1
+}
+
+/// `argument_tokens(node).last`: the last token between the first two `tPIPE`
+/// tokens within `begin..end`, which need not be this block's own. `None` when
+/// they are adjacent.
+priv fn last_argument_token(tokens: rn.tokens.Tokens, begin: u64, end: u64) -> Option<view rn.tokens.Token> {
+    let inside = false
+    let last = Option<view rn.tokens.Token>.None
+    for token in tokens.within(begin, end) {
+        if token.kind == rn.tokens.Kind.tPIPE {
+            if inside { return last }
+            inside = true
+        } else if inside {
+            last = .Some(token)
+        }
+    }
+    // A block with parameters has two pipes.
+    .None
+}

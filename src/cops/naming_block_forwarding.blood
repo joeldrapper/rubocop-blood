@@ -1,0 +1,180 @@
+namespace rn.cops.naming_block_forwarding
+
+pub const COP_NAME: str = "Naming/BlockForwarding"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingBlockForwarding), notes: "0 diffs: spec corpus; 5 repos own+default config; default repos at 3.1/3.4 anonymous, 3.1 explicit, 3.4 explicit BlockForwardingName blk, 3.3 anonymous and explicit with BlockForwardingName proc; -a/-A on rails/mastodon/discourse and spec corpus -A." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let anonymous = match options.str("EnforcedStyle") {
+        .Some("anonymous") => true
+        .Some("explicit") => false
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let name = match options.get("BlockForwardingName") {
+        .None => "block"
+        .Some(.Str(name)) => name.clone()
+        _ => return .Err("non-string BlockForwardingName")
+    }
+    .Ok(.NamingBlockForwarding(Box.new(Configured { anonymous, name, block_bug: config.target_ruby_version() <= 3.3, it_lvar: config.it_block() })))
+}
+
+pub struct Configured {
+    /// `EnforcedStyle`: `anonymous`, else `explicit`.
+    anonymous: bool
+    /// `BlockForwardingName`.
+    name: str
+    /// Whether an anonymous block passed in a block is a syntax error
+    /// (`invalidates_syntax?`).
+    block_bug: bool
+    /// Whether `it` without parameters is an `lvar`, and no method call.
+    it_lvar: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let search = Search { cop, nodes, src: file.source.raw }
+    let passes = nodes.ids_of(.BlockArgumentNode)
+    let first: u64 = 0
+    let seen: Set<u64> = Set.new()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        while first < passes.len() && passes[first] < id { first += 1 }
+        let last = first
+        while last < passes.len() && passes[last] < nodes.end(id) { last += 1 }
+        search.check(def, passes[first..last], mut seen, mut offenses)
+    }
+    move offenses
+}
+
+@derive(Copy)
+struct Search {
+    cop: view Configured
+    nodes: view rn.cops.nodes.NodeIndex
+    src: [u8]
+}
+
+/// `on_def`, given the `block_pass`es below the `def`. `seen` has the starts of
+/// the offenses so far: a pass in a nested `def` is checked for both.
+priv fn Search.check(search: Search, def: prism.DefNode, passes: [u32], mut seen: Set<u64>, mut offenses: Vec<rn.offense.Offense>) {
+    let cop = search.cop
+    let .Some(parameters) = def.parameters() else { return }
+    let .Some(last) = parameters.block() else { return }
+    let .Some(parameter) = last.as_block_parameter_node() else { return }
+    if parameter.name().is_some() != cop.anonymous { return }
+    let range = parameter.location()
+    let text = search.src[range.start()..range.end()]
+    if cop.anonymous && (has_keywords(parameters.as_node()) || cop.is_lvar_used(def.body(), text[1..])) { return }
+    if cop.block_bug && std.slice.any(passes, { id => is_in_block(search.nodes, id) }) { return }
+
+    let correctable = cop.anonymous || !cop.is_lvar_used(def.body(), std.bytes.of_str(cop.name))
+    for id in passes {
+        let pass = search.nodes.node(id).location()
+        if pass.as_slice() != text || !seen.insert(pass.start()) { continue }
+        let corrector = search.renamed(pass)
+        if cop.anonymous { search.parenthesize_call(id, mut corrector) }
+        offenses.push(cop.offense(pass, correctable, move corrector))
+    }
+    if !seen.insert(range.start()) { return }
+    let corrector = search.renamed(range)
+    if cop.anonymous && def.lparen_loc().is_none() { parenthesize(search.src, parameters.location(), mut corrector) }
+    offenses.push(cop.offense(range, correctable, move corrector))
+}
+
+priv fn Configured.offense(cop: Configured, range: prism.Location, correctable: bool, move corrector: rn.corrector.Corrector) -> rn.offense.Offense {
+    let style = if cop.anonymous { "anonymous" } else { "explicit" }
+    let offense = rn.offense.Offense.new(COP_NAME, "Use ${style} block forwarding.", range.start(), range.end())
+    if correctable { offense.corrected_with(move corrector) } else { move offense }
+}
+
+priv fn Search.renamed(search: Search, range: prism.Location) -> rn.corrector.Corrector {
+    let corrector = rn.corrector.Corrector.new(search.src.len())
+    let _ = corrector.replace(range.start(), range.end(), if search.cop.anonymous { "&" } else { "&${search.cop.name}" })
+    move corrector
+}
+
+/// `add_parentheses` for the call that a `block_pass` is an argument of. It
+/// takes the character after the selector for the space before the arguments.
+priv fn Search.parenthesize_call(search: Search, id: u32, mut corrector: rn.corrector.Corrector) {
+    let .Some((begin, end)) = open_arguments(search.nodes, id) else { return }
+    let src = search.src
+    let space_end = if begin < src.len() { std.num.min(begin + std.text.scalar_len(src[begin]), src.len()) } else { src.len() }
+    let _ = corrector.remove(begin, space_end)
+    let _ = corrector.insert_before(begin, space_end, "(")
+    let _ = corrector.insert_after(end, end, ")")
+}
+
+/// Where the selector and the whole `send` or `super` around a `block_pass` end,
+/// unless it has parentheses or brackets.
+priv fn open_arguments(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<(u64, u64)> {
+    let parent = nodes.parent_node(id)?
+    if parent.as_super_node() is .Some(call) {
+        return if call.lparen_loc().is_some() { .None } else { .Some((call.keyword_loc().end(), call.location().end())) }
+    }
+    let call = parent.as_call_node()?
+    if call.opening_loc() is .Some(opening) && opening.as_slice() == b"(" { return .None }
+    let method = call.name().as_slice()
+    if (method == b"[]" || method == b"[]=") && call.call_operator_loc().is_none() { return .None }
+    .Some((call.message_loc()?.end(), rn.shapes.send_range(call).1))
+}
+
+/// `add_parentheses` for the parameters of a `def`.
+priv fn parenthesize(src: [u8], range: prism.Location, mut corrector: rn.corrector.Corrector) {
+    let from = range.start()
+    while from > 0 && (src[from - 1] == ' ' || src[from - 1] == '\t') { from -= 1 }
+    while from > 0 && src[from - 1] == '\n' { from -= 1 }
+    let _ = corrector.replace(from, range.start(), "(")
+    let _ = corrector.insert_after(range.start(), range.end(), ")")
+}
+
+/// Whether an `any_block` is around the node: a call or `super` with a literal
+/// block (its receiver and arguments are in the `block` too), or a lambda.
+priv fn is_in_block(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        let found = match node.kind() {
+            .CallNode => node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some()
+            .SuperNode => node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode
+            .ForwardingSuperNode => node.as_forwarding_super_node() is .Some(call) && call.block().is_some()
+            .LambdaNode => true
+            _ => false
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// `any_kwarg?`, in default values too.
+priv fn has_keywords(parameters: prism.Node) -> bool {
+    for id in parameters.index()..parameters.end() {
+        let kind = parameters.t.at(id).kind()
+        if kind == .RequiredKeywordParameterNode || kind == .OptionalKeywordParameterNode { return true }
+    }
+    false
+}
+
+/// `use_block_argument_as_local_variable?`: an `lvar` or `lvasgn` with the name,
+/// other than passed as a block.
+priv fn Configured.is_lvar_used(cop: Configured, body: Option<prism.Node>, name: [u8]) -> bool {
+    body is .Some(body) && cop.uses(body, name, false)
+}
+
+priv fn Configured.uses(cop: Configured, node: prism.Node, name: [u8], in_pattern: bool) -> bool {
+    if node.as_match_write_node() is .Some(write) {
+        // The variables of `match_with_lvasgn` are only in the regexp.
+        return cop.uses(write.call().as_node(), name, in_pattern)
+    }
+    if node.kind() == .ItLocalVariableReadNode { return cop.it_lvar && name == b"it" }
+    if node.as_block_argument_node() is .Some(pass) && pass.expression() is .Some(value) && value.kind() == .LocalVariableReadNode { return false }
+    let binds = in_pattern && node.kind() == .LocalVariableTargetNode
+    if !binds && rn.cops.util.local_variable.name(node) is .Some(variable) && variable == name { return true }
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        if cop.uses(child, name, rn.cops.util.local_variable.in_pattern(node, at, in_pattern)) { return true }
+        at = child.end()
+    }
+    false
+}

@@ -1,0 +1,139 @@
+namespace rn.cops.style_struct_inheritance
+
+pub const COP_NAME: str = "Style/StructInheritance"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleStructInheritance), notes: "0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus), fixtures for SafeAutoCorrect true/false, TargetRubyVersion 2.6/3.3/3.4 (_1/it blocks), csend, ::Struct, Struct::new, brace/do/empty/one-line bodies, constant definitions (casgn, op-asgn, masgn, rescue/for targets, nested class/module), unparenthesized args (splat, kwargs, &blk, heredoc, xstr, dstr, %-literals), directives, CRLF, no final newline, ISO-8859-1 and Shift_JIS sources" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const MSG: str = "Don't extend an instance initialized by `Struct.new`. Use a block to customize the struct."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let numblock = config.target_ruby_version() >= 2.7
+    // `safe_autocorrect?`
+    let safe = options.corrects_safely()
+    .Ok(.StyleStructInheritance(Box.new(Configured { numblock, itblock: config.it_block(), safe })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    /// Parser emits `numblock` for `_1` blocks (target Ruby 2.7+).
+    numblock: bool
+    /// Parser emits `itblock` for `it` blocks (target Ruby 3.4+).
+    itblock: bool
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses = cop.check(file.source, file.nodes())
+    for offense in mut offenses { offense.correction_safe = cop.safe }
+    move offenses
+}
+
+pub fn Configured.check(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ClassNode) {
+        if nodes.node(id).as_class_node() is .Some(node) && cop.on_class(source, nodes, node) is .Some(offense) {
+            offenses.push(move offense)
+        }
+    }
+    move offenses
+}
+
+priv fn Configured.on_class(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, node: prism.ClassNode) -> Option<rn.offense.Offense> {
+    let parent = node.superclass()?
+    let call = parent.as_call_node()?
+    if !cop.struct_constructor(call) { return .None }
+    if node.body() is .Some(body) && defines_constants(nodes, body.index()) { return .None }
+    let loc = parent.location()
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), loc.start(), loc.end()).corrected_by([])
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    if correct(mut corrector, source, node, call).is_ok() { offense.corrector = .Some(move corrector) }
+    .Some(move offense)
+}
+
+/// `struct_constructor?`.
+priv fn Configured.struct_constructor(cop: Configured, call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || call.name().as_slice() != b"new" { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    if !rn.shapes.is_global_const(receiver, [b"Struct"]) { return false }
+    let .Some(block) = rn.shapes.literal_block(call) else { return true }
+    rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.numblock, cop.itblock)
+}
+
+/// `defines_constants?`: whether the body holds a Parser `casgn`, `class` or
+/// `module` node.
+priv fn defines_constants(nodes: rn.cops.nodes.NodeIndex, body: u32) -> bool {
+    for id in body..nodes.end(body) {
+        match nodes.kind(id) {
+            .ConstantWriteNode | .ConstantOrWriteNode | .ConstantAndWriteNode | .ConstantOperatorWriteNode | .ConstantTargetNode => return true
+            .ConstantPathWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode | .ConstantPathOperatorWriteNode | .ConstantPathTargetNode => return true
+            .ClassNode | .ModuleNode => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn correct(mut corrector: rn.corrector.Corrector, source: rn.source.SourceFile, node: prism.ClassNode, call: prism.CallNode) -> Result<(), rn.corrector.CorrectorError> {
+    let src = source.raw
+    let keyword = node.class_keyword_loc()
+    corrector.remove(keyword.start(), rn.cops.util.range_help.space_right(src, keyword.end(), false))?
+    if node.inheritance_operator_loc() is .Some(operator) { corrector.replace(operator.start(), operator.end(), "=")? }
+    if rn.shapes.literal_block(call) is .Some(block) {
+        let opening = block.opening_loc()
+        let closing = block.closing_loc()
+        if opening.as_slice() == b"{" {
+            let past = rn.cops.util.range_help.space_right(src, opening.end(), false)
+            if content_follows(src, past, closing.start()) {
+                corrector.replace(opening.start(), past, "do ")?
+            } else {
+                corrector.replace(opening.start(), opening.end(), "do")?
+            }
+        }
+        let begin = closing.start()
+        while begin > 0 && (src[begin - 1] == ' ' || src[begin - 1] == '\t') { begin -= 1 }
+        corrector.remove(begin, rn.cops.util.range_help.space_right(src, closing.end(), false))?
+    } else if node.body().is_none() {
+        let loc = node.location()
+        if std.bytes.count_byte(loc.as_slice(), '\n') == 0 {
+            corrector.remove(rn.shapes.send_range(call).1, loc.end())?
+        } else {
+            let end_keyword = node.end_keyword_loc()
+            let line = rn.shapes.whole_lines_removal(src, end_keyword.start(), end_keyword.end())
+            corrector.remove(line.begin, line.end)?
+        }
+    } else if unparenthesized_arguments(call) is .Some(arguments) && call.message_loc() is .Some(selector) {
+        // Each argument's `source`: re-encoded to UTF-8, CRLF as LF.
+        let text = b"(".to_vec()
+        for i in 0..arguments.len() {
+            if i > 0 { text.push_str(", ") }
+            let loc = arguments[i].location()
+            source.buffer_bytes(loc.start(), loc.end(), mut text)
+        }
+        text.push_str(") do")
+        corrector.replace(selector.end(), rn.shapes.send_range(call).1, text)?
+    } else {
+        let (begin, end) = rn.shapes.send_range(call)
+        corrector.insert_after(begin, end, " do")?
+    }
+    .Ok(())
+}
+
+/// `unparenthesized_struct_new?`: the Parser arguments (a `&blk` included) of
+/// a send without parentheses, when it has any.
+priv fn unparenthesized_arguments(call: prism.CallNode) -> Option<Vec<prism.Node>> {
+    if call.opening_loc().is_some() { return .None }
+    let arguments: Vec<prism.Node> = []
+    if call.arguments() is .Some(list) { arguments = list.arguments().iter() }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { arguments.push(block) }
+    if arguments.is_empty() { .None } else { .Some(move arguments) }
+}
+
+/// `block_content_follows?`: the range `{` + spaces does not reach the closing
+/// brace and does not end its line (Parser's buffer has `\n` for `\r\n`).
+priv fn content_follows(src: [u8], past: u64, closing: u64) -> bool {
+    if past == closing || past >= src.len() || src[past] == '\n' { return false }
+    !(src[past] == '\r' && past + 1 < src.len() && src[past + 1] == '\n')
+}

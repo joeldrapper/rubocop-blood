@@ -1,0 +1,69 @@
+namespace rn.cops.layout_space_inside_parens
+
+pub const COP_NAME: str = "Layout/SpaceInsideParens"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideParens), status: rn.cops.Status.Verified, notes: "Token-based (`sorted_tokens`). 0 diffs: spec corpus (81), 5 repos x {src, default}, rails+discourse x {space, compact} and x {no_space, space, compact} at TargetRubyVersion 2.7 (Parser-gem tokens), edge cases x 3 styles x {3.4, 2.7}; -a/-A 0 diffs (spec, rails, mastodon, discourse; space/compact/compact@2.7 on rails+mastodon; edge cases)" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const MSG: str = "Space inside parentheses detected."
+priv const MSG_SPACE: str = "No space inside parentheses detected."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "no_space" => .NoSpace
+        "space" => .Space
+        "compact" => .Compact
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    .Ok(.LayoutSpaceInsideParens(Box.new(Configured { style })))
+}
+
+@derive(Copy, Eq)
+enum Style { NoSpace, Space, Compact }
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let sorted = file.tokens().sorted()
+    let offenses: Vec<rn.offense.Offense> = []
+    for i in 1..sorted.len() {
+        let (left, right) = (sorted[i - 1], sorted[i])
+        if !left.left_parens() && !right.right_parens() { continue }
+        if cop.check(left, right, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// Checks two neighbouring tokens, the first a `(` or the second a `)`.
+priv fn Configured.check(cop: Configured, left: rn.tokens.Token, right: rn.tokens.Token, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    let gap = file.source.raw[left.end..right.begin]
+    if cop.style != .NoSpace && left.left_parens() && right.right_parens() {
+        return if gap.is_empty() { .None } else { .Some(extraneous_space(left.end, right.begin)) }
+    }
+    if cop.style == .Compact && ((left.left_parens() && right.left_parens()) || (left.right_parens() && right.right_parens())) {
+        return if gap == b" " { .Some(extraneous_space(left.end, right.begin)) } else { .None }
+    }
+    // A comment after `(` means a line break, which the rules for space don't
+    // apply to.
+    let tokens = file.tokens()
+    if right.comment() || tokens.line(left) != tokens.line(right) { return .None }
+    let has_space = tokens.space_after(left)
+    if cop.style == .NoSpace {
+        return if has_space { .Some(extraneous_space(left.end, right.begin)) } else { .None }
+    }
+    if has_space { .None } else { .Some(missing_space(left, right, file.source)) }
+}
+
+priv fn extraneous_space(begin: u64, end: u64) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([rn.offense.Edit.remove(begin, end)])
+}
+
+/// The offense is the `)`, or the one character after the `(`.
+priv fn missing_space(left: rn.tokens.Token, right: rn.tokens.Token, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let end = if left.left_parens() { rn.cops.util.byte_at_char(source, source.line_index().char_offset(right.begin) + 1) } else { right.end }
+    rn.offense.Offense.new(COP_NAME, MSG_SPACE.clone(), right.begin, end).corrected_by([rn.offense.Edit.insert(right.begin, b" ".to_vec())])
+}

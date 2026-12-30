@@ -1,0 +1,246 @@
+namespace rn.cops.style_one_line_conditional
+
+pub const COP_NAME: str = "Style/OneLineConditional"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleOneLineConditional), notes: "zero diffs: spec corpus, real-world corpus (own and default config), AlwaysCorrectToMultiline and Layout/IndentationWidth Width variants, autocorrect -a/-A (corpus, specs, edge-case stress files)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleOneLineConditional(Box.new(Configured {
+        always_multiline: options.is_on("AlwaysCorrectToMultiline")
+        width: rn.cops.util.options.indentation_width(options, config)?
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    always_multiline: bool
+    width: u64
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { cop.check(file.source, file.nodes(), .Some(file)) }
+
+/// `file` is what knows the disabled lines.
+fn Configured.check(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, file: Option<rn.cops.FileContext>) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    // The last corrected conditional: upstream ignores what is inside it.
+    let ignored: (u64, u64) = (0, 0)
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        let .Some(conditional) = Conditional.of(nodes.node(id)) else { continue }
+        let (begin, end) = conditional.range
+        if conditional.is_accepted() || rn.cops.util.line0(source, begin) != rn.cops.util.line0(source, end) { continue }
+        let is_multiline = cop.always_multiline || conditional.needs_lines()
+        let offense = rn.offense.Offense.new(COP_NAME, message(conditional.keyword, is_multiline), begin, end)
+        let is_ignored = ignored.0 <= begin && end <= ignored.1
+        if !is_ignored && rn.cops.enabled_in(file, COP_NAME, begin, end) {
+            let replacement: Vec<u8> = []
+            if is_multiline {
+                push_lines(conditional, rn.cops.util.column(source, begin), cop.width, source, mut replacement)
+            } else {
+                push_ternary(conditional, needs_parens(nodes, id), source, mut replacement)
+            }
+            offense = offense.corrected_by([rn.offense.Edit.replace(begin, end, move replacement)])
+            ignored = conditional.range
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+priv fn message(keyword: str, is_multiline: bool) -> str {
+    let advice = if is_multiline { "Favor multi-line `${keyword}`" } else { "Favor the ternary operator (`?:`)" }
+    "${advice} over single-line `${keyword}/then/else/end` constructs."
+}
+
+/// An `if`, `unless` or `elsif`, as rubocop-ast's `IfNode` sees it.
+struct Conditional {
+    range: (u64, u64)
+    keyword: str
+    predicate: prism.Node
+    /// The statements after the condition.
+    body: Option<prism.StatementsNode>
+    otherwise: Else
+    is_modifier: bool
+}
+
+@derive(Copy)
+enum Else {
+    /// No `else`, or an empty one (Parser's `nil`).
+    None
+    Body(prism.StatementsNode)
+    Elsif(prism.IfNode)
+}
+
+/// `None` for a ternary.
+priv fn Conditional.of(node: prism.Node) -> Option<Conditional> {
+    let range = (node.location().start(), node.location().end())
+    if node.as_unless_node() is .Some(branch) {
+        return .Some(Conditional { range, keyword: "unless", predicate: branch.predicate(), body: branch.statements(), otherwise: Else.of(branch.else_clause()), is_modifier: branch.end_keyword_loc().is_none() })
+    }
+    let branch = node.as_if_node()?
+    let is_elsif = branch.if_keyword_loc()?.as_slice() == b"elsif"
+    .Some(Conditional {
+        range
+        keyword: if is_elsif { "elsif" } else { "if" }
+        predicate: branch.predicate()
+        body: branch.statements()
+        otherwise: Else.after(branch)
+        is_modifier: !is_elsif && branch.end_keyword_loc().is_none()
+    })
+}
+
+priv fn Else.after(branch: prism.IfNode) -> Else {
+    let .Some(next) = branch.subsequent() else { return .None }
+    if next.as_if_node() is .Some(elsif) { .Elsif(elsif) } else { Else.of(next.as_else_node()) }
+}
+
+priv fn Else.of(clause: Option<prism.ElseNode>) -> Else {
+    if clause is .Some(node) && node.statements() is .Some(statements) && statements.body().len() > 0 { .Body(statements) } else { .None }
+}
+
+/// Whether the cop has nothing to say of the conditional, on however many
+/// lines.
+priv fn Conditional.is_accepted(conditional: Conditional) -> bool {
+    if conditional.is_modifier || conditional.keyword == "elsif" || conditional.otherwise is .None { return true }
+    // `if_branch&.begin_type?`
+    let .Some(statements) = conditional.body else { return false }
+    let body = statements.body()
+    body.len() >= 2 || body.first() is .Some(node) && node.kind() == .ParenthesesNode
+}
+
+/// `cannot_replace_to_ternary?`.
+priv fn Conditional.needs_lines(conditional: Conditional) -> bool {
+    match conditional.otherwise {
+        .None => false
+        .Elsif(_) => true
+        .Body(statements) => {
+            let body = statements.body()
+            body.len() >= 2 || body.first() is .Some(node) && node.as_parentheses_node() is .Some(parens) && child_count(parens) >= 2
+        }
+    }
+}
+
+/// The number of children of the Parser `begin` that the parentheses are.
+priv fn child_count(parens: prism.ParenthesesNode) -> u64 {
+    let .Some(body) = parens.body() else { return 0 }
+    if body.as_statements_node() is .Some(statements) { statements.body().len() } else { 1 }
+}
+
+/// `ternary_correction`: whether the ternary goes in parentheses, by the
+/// conditional's Parser parent.
+priv fn needs_parens(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    match nodes.kind(parent) {
+        .AndNode | .OrNode | .ConstantPathNode | .ConstantPathTargetNode => true
+        // The condition of a ternary.
+        .IfNode => parent + 1 == id && Conditional.of(nodes.node(parent)).is_none()
+        // The receiver of a call.
+        .CallNode => !is_match_with_lvasgn(nodes, parent)
+        .ArgumentsNode => nodes.parent(parent) is .Some(call) && is_operator_send(nodes, call)
+        _ => false
+    }
+}
+
+/// Parser's `match_with_lvasgn`, which is not a `send`.
+priv fn is_match_with_lvasgn(nodes: rn.cops.nodes.NodeIndex, call: u32) -> bool { nodes.parent(call) is .Some(parent) && nodes.kind(parent) == .MatchWriteNode }
+
+priv fn is_operator_send(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(call) = nodes.node(id).as_call_node() else { return false }
+    !call.is_safe_navigation() && rn.cops.util.nil_methods.operator_method(call.name().as_slice()) && !is_match_with_lvasgn(nodes, id)
+}
+
+priv fn push_ternary(conditional: Conditional, in_parens: bool, source: rn.source.SourceFile, mut out: Vec<u8>) {
+    let body = first_of(conditional.body)
+    let otherwise: Option<prism.Node> = if conditional.otherwise is .Body(statements) { statements.body().first() } else { .None }
+    let is_unless = conditional.keyword == "unless"
+    if in_parens { out.push('(') }
+    push_operand(.Some(conditional.predicate), source, mut out)
+    out.push_bytes(b" ? ")
+    push_operand(if is_unless { otherwise } else { body }, source, mut out)
+    out.push_bytes(b" : ")
+    push_operand(if is_unless { body } else { otherwise }, source, mut out)
+    if in_parens { out.push(')') }
+}
+
+priv fn first_of(statements: Option<prism.StatementsNode>) -> Option<prism.Node> { statements?.body().first() }
+
+/// `expr_replacement`.
+priv fn push_operand(operand: Option<prism.Node>, source: rn.source.SourceFile, mut out: Vec<u8>) {
+    let .Some(node) = operand else {
+        out.push_bytes(b"nil")
+        return
+    }
+    let in_parens = requires_parentheses(node)
+    if in_parens { out.push('(') }
+    source.buffer_bytes(node.location().start(), node.location().end(), mut out)
+    if in_parens { out.push(')') }
+}
+
+/// `IfThenCorrector#replacement`, indented by `column`.
+priv fn push_lines(conditional: Conditional, column: u64, width: u64, source: rn.source.SourceFile, mut out: Vec<u8>) {
+    let indentation = std.text.repeat(" ", column)
+    let body_indentation = std.text.repeat(" ", column + width)
+    if conditional.keyword == "elsif" { out.push_str(indentation) }
+    out.push_str("${conditional.keyword} ")
+    source.buffer_bytes(conditional.predicate.location().start(), conditional.predicate.location().end(), mut out)
+    out.push_str("\n${body_indentation}")
+    push_body(conditional.body, source, mut out)
+    out.push('\n')
+    // `rewrite_else_branch`, on Parser's `else_branch` (the else body for an
+    // `unless` too).
+    match conditional.otherwise {
+        .None => out.push_str("end")
+        .Elsif(branch) => {
+            if Conditional.of(branch.as_node()) is .Some(elsif) { push_lines(elsif, column, width, source, mut out) }
+        }
+        .Body(statements) => {
+            out.push_str("${indentation}else\n${body_indentation}")
+            push_body(.Some(statements), source, mut out)
+            out.push_str("\n${indentation}end")
+        }
+    }
+}
+
+/// The source of the Parser node for a body.
+priv fn push_body(statements: Option<prism.StatementsNode>, source: rn.source.SourceFile, mut out: Vec<u8>) {
+    if statements is .Some(node) && node.body().first() is .Some(first) && node.body().last() is .Some(last) {
+        source.buffer_bytes(first.location().start(), last.location().end(), mut out)
+    } else { out.push_bytes(b"nil") }
+}
+
+/// `requires_parentheses?`.
+priv fn requires_parentheses(node: prism.Node) -> bool {
+    match node.kind() {
+        .AndNode | .OrNode | .IfNode | .UnlessNode | .RescueModifierNode | .WhileNode | .UntilNode | .MatchRequiredNode | .MatchPredicateNode => true
+        .CallNode => node.as_call_node() is .Some(call) && call_requires_parentheses(call)
+        .SuperNode => node.as_super_node() is .Some(call) && call.lparen_loc().is_none() && !(call.block() is .Some(block) && block.kind() == .BlockNode)
+        .YieldNode => node.as_yield_node() is .Some(call) && call.arguments().is_some() && call.lparen_loc().is_none()
+        .DefinedNode => node.as_defined_node() is .Some(check) && check.lparen_loc().is_none()
+        .ReturnNode => node.as_return_node() is .Some(jump) && has_arguments(jump.arguments())
+        .BreakNode => node.as_break_node() is .Some(jump) && has_arguments(jump.arguments())
+        .NextNode => node.as_next_node() is .Some(jump) && has_arguments(jump.arguments())
+        .DefNode => node.as_def_node() is .Some(definition) && definition.parameters().is_some()
+        kind => rn.cops.util.assignment.is_assignment(kind)
+    }
+}
+
+priv fn call_requires_parentheses(call: prism.CallNode) -> bool {
+    if rn.shapes.literal_block(call).is_some() { return false }
+    // `assignment?` is `setter_method?` (`loc.operator`) on a send:
+    // `a.b = 1`, `a[0] = 1`.
+    if call.equal_loc().is_some() { return true }
+    let name = call.name().as_slice()
+    // `method_call_with_changed_precedence?`
+    let has_open_paren = call.opening_loc() is .Some(opening) && opening.as_slice() == b"("
+    if !has_open_paren && rn.shapes.has_parser_args(call) && !rn.cops.util.nil_methods.operator_method(name) { return true }
+    // `keyword?` is only `prefix_not?` for a send.
+    name == b"!" && call.message_loc() is .Some(selector) && selector.as_slice() == b"not"
+}
+
+/// `arguments?` of a `break`, `next` or `return` (`WrappedArguments`).
+priv fn has_arguments(arguments: Option<prism.ArgumentsNode>) -> bool {
+    let .Some(list) = arguments else { return false }
+    let .Some(first) = list.arguments().first() else { return false }
+    if first.as_parentheses_node() is .Some(parens) { child_count(parens) > 0 } else { true }
+}

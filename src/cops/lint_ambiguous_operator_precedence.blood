@@ -1,0 +1,74 @@
+namespace rn.cops.lint_ambiguous_operator_precedence
+
+pub const COP_NAME: str = "Lint/AmbiguousOperatorPrecedence"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintAmbiguousOperatorPrecedence), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, corpus (default config), enabled-only config, edge cases (CRLF, BOM, multibyte, heredocs, comments, `&.`, `and`/`or`, dotted operators); autocorrect -a/-A on the spec corpus and rails/mastodon/sinatra/discourse, edge cases, with Style/LineEndConcatenation" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Wrap expressions with varying precedence with parentheses to avoid ambiguity."
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintAmbiguousOperatorPrecedence(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .AndNode]) {
+        if !is_ambiguous(nodes, id) { continue }
+        let expression = nodes.node(id).location()
+        let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+        let _ = corrector.wrap(expression.start(), expression.end(), "(", ")")
+        offenses.push(rn.offense.Offense.warning(COP_NAME, MSG.clone(), expression.start(), expression.end()).corrected_with(move corrector))
+    }
+    move offenses
+}
+
+priv fn is_ambiguous(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(call) = nodes.node(id).as_call_node() else {
+        // `on_and`
+        return nodes.parent_node(id) is .Some(parent) && parent.kind() == .OrNode
+    }
+    // `on_send`: an operator with a dot is an ordinary call.
+    if call.call_operator_loc().is_some() { return false }
+    let .Some(own) = precedence(call.name().as_slice()) else { return false }
+    let .Some(outer) = parent_precedence(nodes, id) else { return false }
+    outer > own
+}
+
+/// The precedence of the operator that `id` is an operand of.
+priv fn parent_precedence(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u64> {
+    let parent = nodes.parent(id)?
+    if nodes.kind(parent) == .ArgumentsNode { parent = nodes.parent(parent)? }
+    let node = nodes.node(parent)
+    if node.as_call_node() is .Some(call) {
+        return if call.is_safe_navigation() { .None } else { precedence(call.name().as_slice()) }
+    }
+    if node.as_and_node() is .Some(both) { return precedence(both.operator_loc().as_slice()) }
+    precedence(node.as_or_node()?.operator_loc().as_slice())
+}
+
+/// `precedence`: the operator's index in `PRECEDENCE`, tightest first.
+priv fn precedence(operator: [u8]) -> Option<u64> {
+    if operator.len() == 1 {
+        return match operator[0] {
+            '*' | '/' | '%' => .Some(1)
+            '+' | '-' => .Some(2)
+            '&' => .Some(4)
+            '|' | '^' => .Some(5)
+            _ => .None
+        }
+    }
+    if operator.len() != 2 || operator[0] != operator[1] { return .None }
+    match operator[0] {
+        '*' => .Some(0)
+        '<' | '>' => .Some(3)
+        '&' => .Some(6)
+        '|' => .Some(7)
+        _ => .None
+    }
+}

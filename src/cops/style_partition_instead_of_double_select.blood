@@ -1,0 +1,298 @@
+namespace rn.cops.style_partition_instead_of_double_select
+
+pub const COP_NAME: str = "Style/PartitionInsteadOfDoubleSelect"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StylePartitionInsteadOfDoubleSelect), notes: "verified 0 diffs: spec corpus, 5 repos, rubocop spec suite, -a/-A (repos + mini corpus), edge/adversarial set at Ruby 2.6/2.7/3.3/3.4/parser_prism incl. ISO-8859-1/Shift_JIS/CRLF corrections (copied from the buffer text); the -A cop-error vs ClobberingError order matches since the runner fix (#294); no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StylePartitionInsteadOfDoubleSelect(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7 })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether `_1` blocks are Parser `numblock`s.
+    numblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    eq.file_path = .None
+    eq.legacy_static_regexp = false
+    eq.numblock = cop.numblock
+    let pass = Pass { file, eq }
+    for id in nodes.ids_of(.StatementsNode) {
+        let .Some(statements) = nodes.node(id).as_statements_node() else { continue }
+        let list = statements.body()
+        if list.len() < 2 || is_kwbegin_body(nodes, id) { continue }
+        for i in 1..list.len() { pass.check_statement(list.at(i), list.at(i - 1), mut offenses) }
+    }
+    move offenses
+}
+
+/// Whether the statements are a `kwbegin`'s own children, which have no
+/// `begin` parent.
+priv fn is_kwbegin_body(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    let .Some(begin) = parent.as_begin_node() else { return false }
+    begin.rescue_clause().is_none() && begin.ensure_clause().is_none()
+}
+
+/// A call with a literal block (`any_block`), or one whose last Parser
+/// argument is a `block_pass`, of one of the methods the cop knows.
+@derive(Copy)
+priv struct Candidate {
+    call: prism.CallNode
+    block: Option<prism.BlockNode>
+}
+
+priv fn candidate(node: prism.Node) -> Option<Candidate> {
+    let call = node.as_call_node()?
+    let block = call.block()?
+    let name = call.name().as_slice()
+    // `CANDIDATE_METHODS` and `RESTRICT_ON_SEND`.
+    if name != b"reject" && !is_select_name(name) { return .None }
+    .Some(Candidate { call, block: block.as_block_node() })
+}
+
+/// `SELECT_METHODS`.
+priv fn is_select_name(name: [u8]) -> bool { name == b"select" || name == b"filter" || name == b"find_all" }
+
+priv fn Candidate.name(candidate: Candidate) -> [u8] { candidate.call.name().as_slice() }
+
+priv fn Candidate.selects(candidate: Candidate) -> bool { is_select_name(candidate.name()) }
+
+/// `complementary_pair?(node1, node2)`.
+priv fn complementary(node: Candidate, sibling: Candidate) -> bool { node.selects() != sibling.selects() }
+
+/// `container.assignment?`: the value of an assignment other than a setter
+/// call.
+priv fn assignment_value(node: prism.Node) -> Option<prism.Node> {
+    match node.kind() {
+        .LocalVariableWriteNode => .Some(node.as_local_variable_write_node()?.value())
+        .InstanceVariableWriteNode => .Some(node.as_instance_variable_write_node()?.value())
+        .ClassVariableWriteNode => .Some(node.as_class_variable_write_node()?.value())
+        .GlobalVariableWriteNode => .Some(node.as_global_variable_write_node()?.value())
+        .ConstantWriteNode => .Some(node.as_constant_write_node()?.value())
+        .ConstantPathWriteNode => .Some(node.as_constant_path_write_node()?.value())
+        .MultiWriteNode => .Some(node.as_multi_write_node()?.value())
+        .LocalVariableOperatorWriteNode => .Some(node.as_local_variable_operator_write_node()?.value())
+        .InstanceVariableOperatorWriteNode => .Some(node.as_instance_variable_operator_write_node()?.value())
+        .ClassVariableOperatorWriteNode => .Some(node.as_class_variable_operator_write_node()?.value())
+        .GlobalVariableOperatorWriteNode => .Some(node.as_global_variable_operator_write_node()?.value())
+        .ConstantOperatorWriteNode => .Some(node.as_constant_operator_write_node()?.value())
+        .ConstantPathOperatorWriteNode => .Some(node.as_constant_path_operator_write_node()?.value())
+        .CallOperatorWriteNode => .Some(node.as_call_operator_write_node()?.value())
+        .IndexOperatorWriteNode => .Some(node.as_index_operator_write_node()?.value())
+        .LocalVariableOrWriteNode => .Some(node.as_local_variable_or_write_node()?.value())
+        .InstanceVariableOrWriteNode => .Some(node.as_instance_variable_or_write_node()?.value())
+        .ClassVariableOrWriteNode => .Some(node.as_class_variable_or_write_node()?.value())
+        .GlobalVariableOrWriteNode => .Some(node.as_global_variable_or_write_node()?.value())
+        .ConstantOrWriteNode => .Some(node.as_constant_or_write_node()?.value())
+        .ConstantPathOrWriteNode => .Some(node.as_constant_path_or_write_node()?.value())
+        .CallOrWriteNode => .Some(node.as_call_or_write_node()?.value())
+        .IndexOrWriteNode => .Some(node.as_index_or_write_node()?.value())
+        .LocalVariableAndWriteNode => .Some(node.as_local_variable_and_write_node()?.value())
+        .InstanceVariableAndWriteNode => .Some(node.as_instance_variable_and_write_node()?.value())
+        .ClassVariableAndWriteNode => .Some(node.as_class_variable_and_write_node()?.value())
+        .GlobalVariableAndWriteNode => .Some(node.as_global_variable_and_write_node()?.value())
+        .ConstantAndWriteNode => .Some(node.as_constant_and_write_node()?.value())
+        .ConstantPathAndWriteNode => .Some(node.as_constant_path_and_write_node()?.value())
+        .CallAndWriteNode => .Some(node.as_call_and_write_node()?.value())
+        .IndexAndWriteNode => .Some(node.as_index_and_write_node()?.value())
+        _ => .None
+    }
+}
+
+/// A setter `send` (`a.b = v`, `a[i] = v`, also with `&.`): `assignment?` is
+/// `setter_method?`.
+priv fn setter(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.is_attribute_write() { .Some(call) } else { .None }
+}
+
+/// `extract_candidate(container)`: the statement itself, or the last child of
+/// an assignment.
+priv fn extract_candidate(container: prism.Node) -> Option<Candidate> {
+    if setter(container) is .Some(call) {
+        let arguments = rn.cops.util.arguments.all(call)
+        if arguments.is_empty() { return candidate(call.receiver()?) }
+        return candidate(arguments[arguments.len() - 1])
+    }
+    candidate(assignment_value(container) ?? container)
+}
+
+/// What every comparison in a file reads.
+priv struct Pass {
+    file: view rn.cops.FileContext
+    eq: rn.cops.util.parser_eq.ParserEq
+}
+
+/// Checks a statement that has a left sibling: each child of an assignment
+/// that can hold a call, or the statement itself. One offense at most.
+priv fn Pass.check_statement(pass: Pass, container: prism.Node, previous: prism.Node, mut offenses: Vec<rn.offense.Offense>) needs { rn.cops.Report, std.sys.Env } {
+    let before = offenses.len()
+    if setter(container) is .Some(call) {
+        // Any child of a setter `send` can be the node.
+        if call.receiver() is .Some(receiver) { pass.check_child(receiver, container, previous, before, mut offenses) }
+        for argument in rn.cops.util.arguments.all(call) {
+            pass.check_child(argument, container, previous, before, mut offenses)
+        }
+        return
+    }
+    if container.as_constant_path_write_node() is .Some(write) && write.target().parent() is .Some(scope) {
+        // `(casgn scope :C value)`.
+        pass.check_child(scope, container, previous, before, mut offenses)
+    }
+    pass.check_child(assignment_value(container) ?? container, container, previous, before, mut offenses)
+}
+
+/// `on_block`/`on_send` then `find_and_register_offense(node)`.
+priv fn Pass.check_child(pass: Pass, child: prism.Node, container: prism.Node, previous: prism.Node, before: u64, mut offenses: Vec<rn.offense.Offense>) needs { rn.cops.Report, std.sys.Env } {
+    let .Some(node) = candidate(child) else { return }
+    let .Some(sibling) = extract_candidate(previous) else { return }
+    if pass.sexp(node.call.receiver()) != pass.sexp(sibling.call.receiver()) { return }
+    let matching = match pass.matching_pair(node, sibling) {
+        .Some(matching) => matching
+        .None => {
+            // `nil.sym_type?` in `block_matches_block_pass?`.
+            let at = node.call.location().start()
+            let source = pass.file.source
+            pass.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(rn.cops.util.line0(source, at) + 1), column: .Some(rn.cops.util.column(source, at)), class: "NoMethodError", message: "undefined method `sym_type?' for nil" })
+            false
+        }
+    }
+    // A second offense at the same container is not added.
+    if matching && offenses.len() == before { offenses.push(pass.offense(node, sibling, container, previous)) }
+}
+
+/// `matching_pair?(node, sibling)`; `None` where upstream raises.
+priv fn Pass.matching_pair(pass: Pass, node: Candidate, sibling: Candidate) -> Option<bool> needs { std.sys.Env } {
+    if complementary(node, sibling) && pass.equivalent_predicate(node, sibling)? { return .Some(true) }
+    .Some(node.name() == sibling.name() && pass.negated_predicate(node, sibling))
+}
+
+/// `equivalent_predicate?(node1, node2)`.
+priv fn Pass.equivalent_predicate(pass: Pass, node: Candidate, sibling: Candidate) -> Option<bool> needs { std.sys.Env } {
+    match (node.block, sibling.block) {
+        (.Some(block), .Some(other)) => .Some(pass.same_parameters(block, other) && pass.body(block) == pass.body(other))
+        (.Some(block), .None) => pass.matches_block_pass(block, sibling.call)
+        (.None, .Some(block)) => pass.matches_block_pass(block, node.call)
+        (.None, .None) => .Some(pass.sexp(node.call.block()) == pass.sexp(sibling.call.block()))
+    }
+}
+
+/// The same block type, and for a `block` the same `arguments`.
+priv fn Pass.same_parameters(pass: Pass, block: prism.BlockNode, other: prism.BlockNode) -> bool needs { std.sys.Env } {
+    let params = pass.eq.block_params(block.parameters())
+    let other_params = pass.eq.block_params(other.parameters())
+    match params {
+        .Args(_) => params == other_params
+        .Num(_) => other_params is .Num(_)
+        .It => other_params is .It
+    }
+}
+
+/// `block_matches_block_pass?(block_node, send_node)`.
+priv fn Pass.matches_block_pass(pass: Pass, block: prism.BlockNode, send: prism.CallNode) -> Option<bool> {
+    let .Some(method) = symbol_proc_method(block) else { return .Some(false) }
+    let .Some(passed) = send.block() else { return .Some(false) }
+    let .Some(argument) = passed.as_block_argument_node() else { return .Some(false) }
+    let expression = argument.expression()?
+    let .Some(symbol) = expression.as_symbol_node() else { return .Some(false) }
+    .Some(symbol.unescaped() == method)
+}
+
+/// `symbol_proc_method?`:
+/// `(block _ (args (arg _name)) (send (lvar _name) $_method_name))`.
+priv fn symbol_proc_method(block: prism.BlockNode) -> Option<[u8]> {
+    let name = rn.cops.util.block_argument.named(block)?
+    let call = rn.cops.util.blocks.only_statement(block)?.as_call_node()?
+    if call.is_safe_navigation() || call.arguments().is_some() || call.block().is_some() { return .None }
+    let receiver = call.receiver()?.as_local_variable_read_node()?
+    if receiver.name().as_slice() != name { return .None }
+    .Some(call.name().as_slice())
+}
+
+
+/// `negated_predicate?(node1, node2)`.
+priv fn Pass.negated_predicate(pass: Pass, node: Candidate, sibling: Candidate) -> bool needs { std.sys.Env } {
+    let (.Some(block), .Some(other)) = (node.block, sibling.block) else { return false }
+    pass.same_parameters(block, other) && (pass.negates(block, other) || pass.negates(other, block))
+}
+
+/// `negated_body?(body1, body2)`: `block`'s body is `(send X :!)` with `X`
+/// equal to `other`'s.
+priv fn Pass.negates(pass: Pass, block: prism.BlockNode, other: prism.BlockNode) -> bool needs { std.sys.Env } {
+    let .Some(statement) = rn.cops.util.blocks.only_statement(block) else { return false }
+    let .Some(call) = statement.as_call_node() else { return false }
+    if call.is_safe_navigation() || call.name().as_slice() != b"!" || rn.shapes.literal_block(call).is_some() { return false }
+    pass.sexp(call.receiver()) == pass.body(other)
+}
+
+/// Parser `==` of a node.
+priv fn Pass.sexp(pass: Pass, node: Option<prism.Node>) -> Option<Vec<u8>> needs { std.sys.Env } {
+    if node is .Some(node) { .Some(pass.eq.sexp(node)) } else { .None }
+}
+
+/// A block's `body` (`nil`, one statement, or a `begin`).
+priv fn Pass.body(pass: Pass, block: prism.BlockNode) -> Option<Vec<u8>> needs { std.sys.Env } {
+    if block.body().is_none() { return .None }
+    .Some(pass.eq.body_sexp(block.body()))
+}
+
+/// `register_offense` with the corrector block.
+priv fn Pass.offense(pass: Pass, node: Candidate, sibling: Candidate, container: prism.Node, previous: prism.Node) -> rn.offense.Offense needs { std.sys.Env } {
+    let location = container.location()
+    let (begin, end) = (location.start(), location.end())
+    let message = "Use `partition` instead of consecutive `${std.text.from_utf8_lossy(sibling.name())}` and `${std.text.from_utf8_lossy(node.name())}` calls."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+    // `both_lvasgn?`: otherwise the corrector stays empty.
+    if container.as_local_variable_write_node() is .Some(write) && previous.as_local_variable_write_node() is .Some(first) {
+        offense = offense.corrected_by(pass.correction(node, sibling, write, first))
+    }
+    // A `ClobberingError` from the correction is reported at the node the
+    // callback visited (the call or block, inside its container).
+    let at = node.call.location().start()
+    if at != begin { offense.visited_at = .Some(at) }
+    move offense
+}
+
+/// `autocorrect`: replace the sibling assignment, remove this one. Names and
+/// the call are copied as upstream's buffer has them (UTF-8, `\r\n` as `\n`).
+priv fn Pass.correction(pass: Pass, node: Candidate, sibling: Candidate, write: prism.LocalVariableWriteNode, first: prism.LocalVariableWriteNode) -> Vec<rn.offense.Edit> needs { std.sys.Env } {
+    // Which of the two variables gets the selected elements, and whose call
+    // becomes the `partition`.
+    let (selected_is_sibling, kept) = if complementary(node, sibling) {
+        // `complementary_variable_order` and `select_node_for`.
+        if sibling.selects() { (true, sibling) } else { (false, node) }
+    } else {
+        // `negation_partition_args`.
+        let negated = if node.block is .Some(block) && sibling.block is .Some(other) { pass.negates(block, other) } else { false }
+        (node.selects() == negated, if negated { sibling } else { node })
+    }
+    let (selected, rejected) = if selected_is_sibling { (first, write) } else { (write, first) }
+    let source = pass.file.source
+    let text: Vec<u8> = []
+    let name = selected.name_loc()
+    source.buffer_bytes(name.start(), name.end(), mut text)
+    text.push_str(", ")
+    let name = rejected.name_loc()
+    source.buffer_bytes(name.start(), name.end(), mut text)
+    text.push_str(" = ")
+    // `build_partition_call(node)`: the call's source with its selector
+    // replaced.
+    let call = kept.call.location()
+    if kept.call.message_loc() is .Some(selector) {
+        source.buffer_bytes(call.start(), selector.start(), mut text)
+        text.push_str("partition")
+        source.buffer_bytes(selector.end(), call.end(), mut text)
+    }
+    let replaced = first.as_node().location()
+    let removed = write.as_node().location()
+    let from = rn.cops.util.range_help.space_left(source.raw, removed.start())
+    [rn.offense.Edit.replace(replaced.start(), replaced.end(), move text), rn.offense.Edit.remove(from, removed.end())]
+}

@@ -1,0 +1,116 @@
+namespace rn.cops.style_each_with_object
+
+pub const COP_NAME: str = "Style/EachWithObject"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEachWithObject), notes: "No config options. 0 diffs (offenses and -a/-A) on the spec corpus, 5 repos src+default, difftest -a/-A, and an edge dir (block param shapes, numblock/itblock, comments, heredocs, CRLF, disable comments, Latin-1 params and literals) at TargetRubyVersion 2.7 and 3.4; swapped params are copied in buffer form (UTF-8, LF)." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleEachWithObject(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7 })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether `_1` makes a `numblock`. Before Ruby 2.7 it calls a method.
+    numblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"inject", b"reduce"]) {
+        if cop.check(file, call) is .Some(offense) { offenses.push(offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, call: prism.CallNode) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    let method = call.name().as_slice()
+    let block = rn.shapes.literal_block(call)?
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 { return .None }
+    let selector = call.message_loc()?
+    let parameters = block.parameters()?
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.replace(selector.start(), selector.end(), b"each_with_object".to_vec())]
+    if parameters.as_numbered_parameters_node() is .Some(numbered) {
+        if !cop.numblock || numbered.maximum() != 2 || returned_variable(block)?.name().as_slice() != b"_1" || is_basic_literal(file, arguments.at(0)) { return .None }
+        swap_numbered(file.nodes(), block.body()?, mut edits)
+    } else {
+        let parameters = rn.cops.util.block_parameter.all(parameters.as_block_parameters_node()?)
+        if parameters.len() != 2 { return .None }
+        let returned = returned_variable(block)?
+        let name = returned.name().as_slice()
+        if rn.cops.util.parameter_name.of(parameters[0])? != name || is_basic_literal(file, arguments.at(0)) || is_assigned(file.nodes(), block.body()?, name) { return .None }
+        edits.push(replace_with(file.source, parameters[0], parameters[1]))
+        edits.push(replace_with(file.source, parameters[1], parameters[0]))
+        edits.push(removal(file.source.raw, returned.location()))
+    }
+    let message = "Use `each_with_object` instead of `${std.text.from_utf8_lossy(method)}`."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, selector.start(), selector.end()).corrected_by(move edits))
+}
+
+/// `return_value`: the local variable that ends the block's body, perhaps in
+/// parentheses that are all there is.
+priv fn returned_variable(block: prism.BlockNode) -> Option<prism.LocalVariableReadNode> {
+    let body = block.body()?.as_statements_node()?.body()
+    if body.len() == 1 && body.at(0).as_parentheses_node() is .Some(parentheses) { return parentheses.body()?.as_statements_node()?.body().last()?.as_local_variable_read_node() }
+    body.last()?.as_local_variable_read_node()
+}
+
+/// `simple_method_arg?`: `basic_literal?` for the initial value.
+priv fn is_basic_literal(file: rn.cops.FileContext, node: prism.Node) -> bool needs { std.sys.Env } {
+    match node.kind() {
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .TrueNode | .FalseNode | .NilNode | .SourceFileNode | .SourceLineNode => true
+        // A symbol of several lines is a `dsym`.
+        .SymbolNode => {
+            let .Some(symbol) = node.as_symbol_node() else { return false }
+            let .Some(opening) = symbol.opening_loc() else { return true }
+            !rn.cops.util.parser_literal.splits_lines(symbol.content_loc().as_slice(), rn.cops.util.parser_literal.interpolates(opening.as_slice()))
+        }
+        // Not a `dstr`.
+        .StringNode | .InterpolatedStringNode => rn.cops.util.parser_eq.ParserEq.for_file(file).sexp(node)[..].starts_with(b"(str")
+        .CallNode => node.as_call_node() is .Some(call) && file.config.parser_engine() == "parser_whitequark" && rn.cops.util.parser_eq.signed_numeric(call).is_some()
+        _ => false
+    }
+}
+
+/// Whether an `lvasgn` of the variable is below the body. What a pattern or a
+/// named capture binds is none.
+priv fn is_assigned(nodes: rn.cops.nodes.NodeIndex, body: prism.Node, name: [u8]) -> bool {
+    for id in body.index()..body.end() {
+        let assigns = match nodes.kind(id) {
+            .LocalVariableWriteNode | .LocalVariableOperatorWriteNode | .LocalVariableOrWriteNode | .LocalVariableAndWriteNode => true
+            .LocalVariableTargetNode => !rn.cops.util.variable_assignment.is_pattern_variable(nodes, id)
+            _ => false
+        }
+        if assigns && rn.cops.util.local_variable.name(nodes.node(id)) == Option.Some(name) { return true }
+    }
+    false
+}
+
+/// The text of `other`, as the buffer has it, in the place of `node`.
+priv fn replace_with(source: rn.source.SourceFile, node: prism.Node, other: prism.Node) -> rn.offense.Edit {
+    let text: Vec<u8> = []
+    source.buffer_bytes(other.location().start(), other.location().end(), mut text)
+    rn.offense.Edit.replace(node.location().start(), node.location().end(), move text)
+}
+
+/// Removes the returned variable, with its line if nothing else is there.
+priv fn removal(src: [u8], range: prism.Location) -> rn.offense.Edit {
+    let line = rn.shapes.whole_lines_removal(src, range.start(), range.end())
+    if rn.cops.util.is_blank(src[line.begin..range.start()]) && rn.cops.util.is_blank(src[range.end()..line.end]) { return line }
+    rn.offense.Edit.remove(range.start(), range.end())
+}
+
+/// Puts `_2` for `_1` in the body, and `_1` for `_2`.
+priv fn swap_numbered(nodes: rn.cops.nodes.NodeIndex, body: prism.Node, mut edits: Vec<rn.offense.Edit>) {
+    for id in body.index()..body.end() {
+        if nodes.kind(id) != .LocalVariableReadNode { continue }
+        let read = nodes.node(id).location()
+        if read.as_slice() == b"_1" {
+            edits.push(rn.offense.Edit.replace(read.start(), read.end(), b"_2".to_vec()))
+        } else if read.as_slice() == b"_2" {
+            edits.push(rn.offense.Edit.replace(read.start(), read.end(), b"_1".to_vec()))
+        }
+    }
+}

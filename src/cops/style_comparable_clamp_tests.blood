@@ -1,0 +1,102 @@
+namespace rn.cops.style_comparable_clamp
+
+/// The source and message of each offense, the corrected source, and the line
+/// and column of each error.
+priv fn run(src: str) -> (Vec<(str, str)>, str, Vec<(u64, u64)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } { run_with("", src) }
+
+priv fn run_with(options: str, src: str) -> (Vec<(str, str)>, str, Vec<(u64, u64)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let found = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.3\nStyle/ComparableClamp:\n  Enabled: true\n${options}", COP_NAME, src)
+    rn.offense.sort(mut found.offenses)
+    let corrections = rn.corrector.Corrector.new(src.len())
+    for offense in found.offenses {
+        if offense.corrector is .Some(corrector) { assert corrections.merge(corrector).is_ok() }
+        for edit in offense.edits { assert corrections.replace(edit.begin, edit.end, edit.replacement).is_ok() }
+    }
+    let summary = [(src[offense.begin..offense.end].clone(), offense.message.clone()) for offense in found.offenses]
+    let errors = [(error.line ?? 0, error.column ?? 0) for error in found.errors]
+    (move summary, std.text.from_utf8_lossy(corrections.rewrite(src)), move errors)
+}
+
+/// [run] with an `IndentationWidth`.
+priv fn run_with_width(src: str, width: str) -> (Vec<(str, str)>, str, Vec<(u64, u64)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } { run_with("  IndentationWidth: ${width}\n", src) }
+
+test "if elsif else" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (o, fixed, errors) = run("if x < low\n  low\nelsif high < x\n  high\nelse\n  x\nend\n")
+        assert o.len() == 1
+        assert o[0].1 == "Use `x.clamp(low, high)` instead of `if/elsif/else`."
+        assert fixed == "x.clamp(low, high)\n"
+        assert errors.is_empty()
+    }
+}
+
+test "elsif and parentheses" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src: str = "if a\n  b\nelsif x > high\n  high\nelsif low > x\n  low\nelse\n  a + b\nend\n"
+        let (o, _, _) = run(src)
+        assert o.is_empty()
+        let src: str = "if a\n  b\nelsif a + b > high\n  high\nelsif low > a + b\n  low\nelse\n  a + b\nend\n"
+        let (o, fixed, _) = run(src)
+        assert o.len() == 1
+        assert o[0].0.starts_with("elsif") && o[0].0.ends_with("a + b")
+        assert fixed == "if a\n  b\nelse\n  (a + b).clamp(low, high)\nend\n"
+    }
+}
+
+test "operands compare structurally" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // Parser `==` ignores block delimiters and spacing.
+        let src: str = "if foo { 1 } < low\n  low\nelsif high < foo {  1  }\n  high\nelse\n  foo do 1 end\nend\n"
+        let (o, fixed, _) = run(src)
+        assert o.len() == 1
+        assert fixed == "foo do 1 end.clamp(high, low)\n"
+        let src: str = "if (a ? b : c) < low\n  low\nelsif high < (if a then b else c end)\n  high\nelse\n  (a ? b : c)\nend\n"
+        assert run(src).0.len() == 1
+        let src: str = "if foo { |x| x } < low\n  low\nelsif high < foo { |y| y }\n  high\nelse\n  foo { |x| x }\nend\n"
+        assert run(src).0.is_empty()
+    }
+}
+
+test "shapes upstream raises on" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (o, _, errors) = run("y = x < low ? low : high < x ? high : x\n")
+        assert o.is_empty()
+        assert errors == [(1, 4)]
+        let (_, _, errors) = run("unless x < low\n  if high < x then high else x end\nelse\n  low\nend\n")
+        assert errors == [(1, 0)]
+    }
+}
+
+test "min max" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (o, _, _) = run("[[x, low].max, high].min\n[low, [x, high].min].max { }\n[[x, low].max { }, high].min\n")
+        let got = [source.clone() for (source, _) in o]
+        assert got == ["[[x, low].max, high].min", "[low, [x, high].min].max"]
+        assert o[0].1 == MSG_MIN_MAX
+    }
+}
+
+test "min max read by operator assignment" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // Parser: `(or_asgn (send (array ...) :min) ...)`; `&.` is a csend.
+        let (o, _, _) = run("[[x, low].max, high].min ||= f\n[low, [x, high].min].max &&= f\n[[x, low].max, high].min += 1\n[[x, low].max, high]&.min ||= f\n")
+        let got = [source.clone() for (source, _) in o]
+        assert got == ["[[x, low].max, high].min", "[low, [x, high].min].max", "[[x, low].max, high].min"]
+    }
+}
+
+test "indentation widths" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src: str = "if c\n  1\nelsif v < 0\n  0\nelsif v > 9\n  9\nelse\n  v\nend\n"
+        assert run_with_width(src, "4").1 == "if c\n  1\nelse\n    v.clamp(0, 9)\nend\n"
+        assert run_with_width(src, "2.9").1 == "if c\n  1\nelse\n  v.clamp(0, 9)\nend\n"
+        assert run_with_width(src, "-0.5").1 == "if c\n  1\nelse\nv.clamp(0, 9)\nend\n"
+        assert run_with_width(src, "~").1 == "if c\n  1\nelse\n  v.clamp(0, 9)\nend\n"
+        for w in ["-1", "-1.5", "'4'", ":a", ".nan", "-.inf", "true", "[1]", "{a: 1}", "99999999999999999999"] {
+            let (o, fixed, errors) = run_with_width(src, w)
+            assert o.is_empty()
+            assert fixed == src
+            assert errors == [(3, 0)]
+        }
+    }
+}

@@ -1,0 +1,62 @@
+namespace rn.cops.lint_regexp_as_condition
+
+pub const COP_NAME: str = "Lint/RegexpAsCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRegexpAsCondition), notes: "Verified: spec corpus, 5 repos (own + default config), edge files at Ruby 2.7 and 3.4 (CRLF, Shift_JIS, binary, UTF-8; offenses and -a/-A output), autocorrect a/A on rails/mastodon/discourse and A on specs. No config options." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRegexpAsCondition(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    // `ignore_node`: a regexp interpolated into a flagged one is left alone.
+    let flagged_to: u32 = 0
+    for id in nodes.ids_of_any([.MatchLastLineNode, .InterpolatedMatchLastLineNode, .RegularExpressionNode, .InterpolatedRegularExpressionNode]) {
+        if id < flagged_to { continue }
+        let .Some(owner) = rn.cops.lint_require_range_parentheses.condition_owner(nodes, id) else { continue }
+        if rn.cops.util.conditional.is_guard(nodes, owner.index()) || !in_conditional(nodes, id) { continue }
+        flagged_to = nodes.end(id)
+        let regexp = nodes.node(id).location()
+        let negated = owner.kind() == .CallNode && nodes.parent(id) == .Some(owner.index())
+        let edit = correction(file.source, regexp, if negated { .Some(owner.location()) } else { .None })
+        offenses.push(rn.offense.Offense.warning(COP_NAME, "Do not use regexp literal as a condition. The regexp literal matches `$$_` implicitly.", regexp.start(), regexp.end()).corrected_by([edit]))
+    }
+    move offenses
+}
+
+
+/// Whether an ancestor is `conditional?`.
+priv fn in_conditional(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let above = nodes.parent_node(id)
+    while above is .Some(node) {
+        let conditional = match node.kind() {
+            .CaseNode | .CaseMatchNode => true
+            .IfNode | .UnlessNode => !rn.cops.util.conditional.is_guard(nodes, node.index())
+            // `begin ... end while` is a `while_post`.
+            .WhileNode => node.as_while_node() is .Some(statement) && !statement.is_begin_modifier()
+            .UntilNode => node.as_until_node() is .Some(statement) && !statement.is_begin_modifier()
+            _ => false
+        }
+        if conditional { return true }
+        above = nodes.parent_node(node.index())
+    }
+    false
+}
+
+/// `/x/` becomes `/x/ =~ $_`, and `!/x/` becomes `!(/x/ =~ $_)`.
+priv fn correction(source: rn.source.SourceFile, regexp: prism.Location, negation: Option<prism.Location>) -> rn.offense.Edit {
+    let replaced = negation ?? regexp
+    let text: Vec<u8> = []
+    if negation.is_some() { text.push_str("!(") }
+    source.buffer_bytes(regexp.start(), regexp.end(), mut text)
+    text.push_str(" =~ $$_")
+    if negation.is_some() { text.push(')') }
+    rn.offense.Edit.replace(replaced.start(), replaced.end(), move text)
+}

@@ -1,0 +1,123 @@
+namespace rn.cops.layout_dot_position
+
+pub const COP_NAME: str = "Layout/DotPosition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutDotPosition), notes: "Verified, 0 diffs: spec corpus (37 offenses), corpus own config (158), stress EnforcedStyle leading (85) and trailing (20071), Prism 3.4 (85); adversarial (CRLF, binary encoding, heredoc receivers, comments, &., op-assign/multi-assign/ rescue/for targets, l.(), lone-dot lines, directives; Ruby 2.0-3.4, both parsers). -a/-A identical on spec corpus, adversarial, sinatra and rubocop-rspec under both styles. Bridge: EnforcedStyle missing/unknown or not in SupportedStyles." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "leading" => .Ok(.LayoutDotPosition(Box.new(Configured { leading: true })))
+        "trailing" => .Ok(.LayoutDotPosition(Box.new(Configured { leading: false })))
+        style => .Err("unsupported EnforcedStyle ${style}")
+    }
+}
+
+@derive(Copy)
+pub struct Configured {
+    leading: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode, .CallTargetNode]) {
+        if cop.check(nodes.node(id), file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (receiver, dot, selector) = dotted(node)?
+    let receiver_end = receiver.location().end()
+    if !rn.cops.util.is_multiline(source.raw, receiver_end, selector.start()) { return .None }
+    let text = dot.as_slice()
+    if text != b"." && text != b"&." { return .None }
+
+    // `proper_dot_position?`
+    let index = source.line_index()
+    let (dot_line, selector_line) = (index.line_of(dot.start()), index.line_of(selector.start()))
+    if (dot_line == selector_line) == cop.leading { return .None }
+    // Something, a comment or a blank line, is between them.
+    if selector_line > std.num.max(receiver_end_line(receiver, source), dot_line) + 1 { return .None }
+
+    let place = if cop.leading { "next line, together with the method name" } else { "previous line, together with the method call receiver" }
+    let message = "Place the ${std.text.from_utf8_lossy(text)} on the ${place}."
+    let edit = if cop.leading { to_next_line(dot, selector.start(), source) } else { to_previous_line(dot, receiver_end, source) }
+    .Some(rn.offense.Offense.new(COP_NAME, move message, dot.start(), dot.end()).corrected_by([move edit]))
+}
+
+/// The receiver, dot and selector of a call that has all three. The `(` of
+/// `a.(1)` stands in for a selector.
+priv fn dotted(node: prism.Node) -> Option<(prism.Node, prism.Location, prism.Location)> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            let dot = call.call_operator_loc()?
+            let selector = match call.message_loc() {
+                .Some(name) => name
+                .None => call.opening_loc()?
+            }
+            .Some((call.receiver()?, dot, selector))
+        }
+        .CallOperatorWriteNode => {
+            let write = node.as_call_operator_write_node()?
+            .Some((write.receiver()?, write.call_operator_loc()?, write.message_loc()?))
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            .Some((write.receiver()?, write.call_operator_loc()?, write.message_loc()?))
+        }
+        .CallAndWriteNode => {
+            let write = node.as_call_and_write_node()?
+            .Some((write.receiver()?, write.call_operator_loc()?, write.message_loc()?))
+        }
+        .CallTargetNode => {
+            let target = node.as_call_target_node()?
+            .Some((target.receiver(), target.call_operator_loc(), target.message_loc()))
+        }
+        _ => .None
+    }
+}
+
+/// `receiver_end_line`: where the receiver's last line is, counting the bodies
+/// of heredocs that it is or has as arguments.
+priv fn receiver_end_line(receiver: prism.Node, source: rn.source.SourceFile) -> u64 {
+    let line = source.line_index().line_of(receiver.location().end())
+    let .Some(call) = receiver.as_call_node() else { return last_line(source, receiver) ?? line }
+    // With a literal block it is a `block` to Parser.
+    if rn.shapes.literal_block(call).is_some() { return line }
+    let .Some(arguments) = call.arguments() else { return line }
+    let last: Option<u64> = .None
+    for i in 0..arguments.arguments().len() {
+        if last_line(source, arguments.arguments().at(i)) is .Some(end) { last = .Some(std.num.max(last ?? 0, end)) }
+    }
+    last ?? line
+}
+
+/// The line of a heredoc's terminator.
+priv fn last_line(source: rn.source.SourceFile, node: prism.Node) -> Option<u64> {
+    .Some(source.line_index().line_of(rn.cops.util.heredoc.heredoc(node)?.closing.start()))
+}
+
+/// Moves a dot to just before the selector, and drops its line if it was alone
+/// there.
+priv fn to_next_line(dot: prism.Location, selector: u64, source: rn.source.SourceFile) -> rn.offense.Edit {
+    let line = rn.shapes.whole_lines_removal(source.raw, dot.start(), dot.end())
+    let alone = dot.as_slice() == b"."
+        && rn.cops.util.is_blank(source.raw[line.begin..dot.start()])
+        && rn.cops.util.is_blank(source.raw[dot.end()..line.end])
+    let removed = if alone { move line } else { rn.offense.Edit.remove(dot.start(), dot.end()) }
+    let text: Vec<u8> = []
+    source.buffer_bytes(removed.end, selector, mut text)
+    text.push_bytes(dot.as_slice())
+    rn.offense.Edit.replace(removed.begin, selector, move text)
+}
+
+/// Moves a dot to just after the receiver.
+priv fn to_previous_line(dot: prism.Location, receiver_end: u64, source: rn.source.SourceFile) -> rn.offense.Edit {
+    let text = dot.as_slice().to_vec()
+    source.buffer_bytes(receiver_end, dot.start(), mut text)
+    rn.offense.Edit.replace(receiver_end, dot.end(), move text)
+}

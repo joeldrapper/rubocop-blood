@@ -1,5 +1,8 @@
 # Project index (`AllCops: UseProjectIndex`)
 
+> Written before the project moved to Blood. Its plan to use the `rubydex`
+> crate needs revisiting (DECISIONS.md, 2026-12-30).
+
 Status: research and proposal, 2026-11-19. Nothing here is implemented yet.
 Pinned target: RuboCop 1.92.3 (see `DECISIONS.md`).
 

@@ -1,0 +1,49 @@
+namespace rn.cops.layout_first_array_element_indentation
+
+pub const COP_NAME: str = "Layout/FirstArrayElementIndentation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutFirstArrayElementIndentation), status: rn.cops.Status.Verified, notes: "0 offense or edit diffs against RuboCop 1.92.3 in plain, -a and -A runs across all 10 corpus variants and option tests. 56 spec examples, 699 corpus offenses, 12 edge configs covering all three styles, fixed array alignment, tabs and widths 0/4/7." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = rn.cops.mixins.multiline_element_indentation.Style.from_config(options, "align_brackets")?
+    let is_fixed = config.cop_enabled_in_config("Layout/ArrayAlignment") && rn.cops.mixins.alignment.other_cop_has(config, "Layout/ArrayAlignment", "EnforcedStyle", "with_fixed_indentation")
+    .Ok(.LayoutFirstArrayElementIndentation(Box.new(Configured { style, width: rn.cops.mixins.alignment.configured_indentation_width(options, config)?, is_fixed, blanks: rn.cops.mixins.alignment.blanks(config) })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: rn.cops.mixins.multiline_element_indentation.Style
+    width: i64
+    /// `enforce_first_argument_with_fixed_indentation?`.
+    is_fixed: bool
+    blanks: rn.cops.util.alignment_corrector.Blanks
+}
+
+/// `on_array` and `on_send`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    // `autocorrect_incompatible_with_other_cops?`.
+    if cop.is_fixed && cop.style != .Consistent { return [] }
+    let names = rn.cops.mixins.multiline_element_indentation.Names { literal: "an array", bracket: "bracket", first_bracket: "square bracket" }
+    let checker = rn.cops.mixins.multiline_element_indentation.Checker.new(file, COP_NAME, names, cop.style, cop.width, cop.blanks)
+    let nodes = file.nodes()
+    for id in nodes.ids_of(.ArrayNode) {
+        let .Some(array) = nodes.node(id).as_array_node() else { continue }
+        let (.Some(opening), .Some(closing)) = (array.opening_loc(), array.closing_loc()) else { continue }
+        let (open, close) = (opening.start(), closing.start())
+        let first: Option<prism.Location> = if array.elements().first() is .Some(element) { .Some(element.location()) } else { .None }
+        let inside = if first is .Some(element) { element.start() } else { close }
+        if std.bytes.find_byte(file.source.raw, open, inside, '\n') == inside { continue }
+
+        let literal = rn.cops.mixins.multiline_element_indentation.Literal { id, open, close, first: if first is .Some(element) { .Some(element.start()) } else { .None }, parenthesis: checker.parenthesis(id, open) }
+        // `Layout/ArrayAlignment` does not align single-element arrays.
+        if cop.is_fixed && array.elements().len() > 1 && checker.base(literal).1 != .LineStart { continue }
+        if first is .Some(element) && checker.first_element(literal, element.start(), 0) is .Some((message, delta)) {
+            let edits = checker.shifter.shift_node(element.start(), element.end(), delta)
+            checker.register(message, element.start(), element.end(), move edits)
+        }
+        checker.check_closing(literal)
+    }
+    checker.offenses
+}

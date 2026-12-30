@@ -1,0 +1,489 @@
+namespace rn.cops.style_redundant_self
+
+pub const COP_NAME: str = "Style/RedundantSelf"
+
+pub const MSG: str = "Redundant `self` detected."
+
+/// `Kernel.methods(false)` in the Ruby 3.3 that runs upstream.
+priv const KERNEL_METHODS: [str; 63] = ["Array", "Complex", "Float", "Hash", "Integer", "Pathname", "Rational", "String", "URI", "__callee__", "__dir__", "__method__", "`", "abort", "at_exit", "autoload", "autoload?", "binding", "block_given?", "caller", "caller_locations", "catch", "eval", "exec", "exit", "exit!", "fail", "fork", "format", "gets", "global_variables", "iterator?", "lambda", "load", "local_variables", "loop", "open", "p", "print", "printf", "proc", "putc", "puts", "raise", "rand", "readline", "readlines", "require", "require_relative", "select", "set_trace_func", "sleep", "spawn", "sprintf", "srand", "syscall", "system", "test", "throw", "trace_var", "trap", "untrace_var", "warn"]
+
+priv const KEYWORDS: [str; 39] = ["alias", "and", "begin", "break", "case", "class", "def", "defined?", "do", "else", "elsif", "end", "ensure", "false", "for", "if", "in", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "return", "self", "super", "then", "true", "undef", "unless", "until", "when", "while", "yield", "__FILE__", "__LINE__", "__ENCODING__"]
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantSelf), notes: "verified 2026-12-05: 0 diffs on spec corpus, 5 repos (default + src), full spec suite, -a/-A on repos + mini corpus, adversarial set (CRLF, Shift_JIS, binary, heredocs, &., numbered/it blocks) at Ruby 2.6/2.7/3.3/3.4 and parser_prism" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRedundantSelf(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Target Ruby >= 2.7: a Prism numbered-parameter block is a `numblock`.
+    numblock: bool
+    /// Target Ruby >= 3.4: a Prism `it` block is an `itblock`.
+    itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.parse.node(), cop) }
+
+/// Runs the cop over one parsed file.
+pub fn check(root: prism.Node, cop: Configured) -> Vec<rn.offense.Offense> {
+    let nodes = rn.cops.nodes.NodeIndex.build(root)
+    // Only a `self` receiver is ever reported.
+    if nodes.ids_of(.SelfNode).is_empty() { return [] }
+    let walker = Walker { cop, frames: [], scope: .None, pending: Map.new(), blocks: [], in_mlhs: false, offenses: [] }
+    walker.visit(nodes, root.index())
+    walker.offenses
+}
+
+/// What a Parser block is to `it_method_in_block?`.
+@derive(Copy, Eq)
+enum Block {
+    /// A `block` with no arguments and no delimiters.
+    Bare
+    /// Any other `block`.
+    Declared
+    /// A `numblock`/`itblock`, which `each_ancestor(:block)` skips.
+    Implicit
+}
+
+/// A send with a `self` receiver.
+@derive(Copy)
+struct Send {
+    name: [u8]
+    receiver: prism.Location
+    dot: Option<prism.Location>
+    setter: bool
+    implicit_call: bool
+    args_empty: bool
+    block_literal: bool
+}
+
+/// The walk in upstream's order, keeping its local variable name arrays.
+struct Walker {
+    cop: Configured
+    /// Upstream's name arrays, each owned by a node on the current path.
+    frames: Vec<Vec<Vec<u8>>>
+    /// The frame that names pushed at the current position land in: the
+    /// nearest `def`'s, else the outermost block's. `None` at the top level,
+    /// where a node's array is its own.
+    scope: Option<u64>
+    /// Names pushed to a node's own array before it is visited.
+    pending: Map<u32, Vec<Vec<u8>>>
+    /// Enclosing Parser blocks, innermost last.
+    blocks: Vec<Block>
+    /// Visiting the targets of a multiple assignment (`mlhs`).
+    in_mlhs: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Visits a node the way Prism's visitor's `visit` does: entering it opens
+/// its own name array, and leaving it drops what was opened inside.
+priv fn Walker.visit(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, id: u32) {
+    if nodes.node(id).is_leaf() {
+        walker.visit_direct(nodes, id)
+        return
+    }
+    let mark = walker.frames.len()
+    if !walker.pending.is_empty() && walker.pending.remove(id) is .Some(names) { walker.frames.push(names.clone()) }
+    walker.visit_direct(nodes, id)
+    walker.frames.truncate(mark)
+}
+
+priv fn Walker.visit_below(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, id: u32) {
+    let at = id + 1
+    let end = nodes.end(id)
+    while at < end {
+        if nodes.entered(at) { walker.visit(nodes, at) } else { walker.visit_direct(nodes, at) }
+        at = nodes.end(at)
+    }
+}
+
+priv fn Walker.visit_direct(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, id: u32) {
+    let node = nodes.node(id)
+    match node.kind() {
+        .CallNode => {
+            if node.as_call_node() is .Some(call) { walker.visit_call(nodes, id, call) }
+        }
+        .LambdaNode => {
+            if node.as_lambda_node() is .Some(lambda) { walker.visit_block(nodes, id, .Some(walker.block_of(lambda.parameters()))) }
+        }
+        .SuperNode => {
+            if node.as_super_node() is .Some(call) {
+                let block: Option<Block> = .None
+                if call.block() is .Some(argument) && argument.as_block_node() is .Some(literal) { block = .Some(walker.block_of(literal.parameters())) }
+                walker.visit_block(nodes, id, block)
+            }
+        }
+        .ForwardingSuperNode => {
+            if node.as_forwarding_super_node() is .Some(call) {
+                let block: Option<Block> = .None
+                if call.block() is .Some(literal) { block = .Some(walker.block_of(literal.parameters())) }
+                walker.visit_block(nodes, id, block)
+            }
+        }
+        // `on_def`: a new array for every descendant.
+        .DefNode => {
+            walker.frames.push([])
+            let outer = std.mem.replace(mut walker.scope, .Some(walker.frames.len() - 1))
+            walker.visit_below(nodes, id)
+            walker.scope = outer
+        }
+        .ParametersNode => {
+            if node.as_parameters_node() is .Some(parameters) {
+                let names: Vec<Vec<u8>> = []
+                parameter_names(parameters, mut names)
+                walker.declare(names)
+            }
+            walker.visit_below(nodes, id)
+        }
+        .BlockParametersNode => {
+            if node.as_block_parameters_node() is .Some(block) {
+                let names: Vec<Vec<u8>> = []
+                if block.parameters() is .Some(parameters) { parameter_names(parameters, mut names) }
+                parameter_list(block.locals(), mut names)
+                walker.declare(names)
+            }
+            walker.visit_below(nodes, id)
+        }
+        .LocalVariableWriteNode => {
+            if node.as_local_variable_write_node() is .Some(write) { walker.push_to_rhs(write.value(), [write.name().as_slice().to_vec()]) }
+            walker.visit_below(nodes, id)
+        }
+        .LocalVariableOrWriteNode => {
+            if node.as_local_variable_or_write_node() is .Some(write) { walker.push_to_rhs(write.value(), [write.name().as_slice().to_vec()]) }
+            walker.visit_below(nodes, id)
+        }
+        .LocalVariableAndWriteNode => {
+            if node.as_local_variable_and_write_node() is .Some(write) { walker.push_to_rhs(write.value(), [write.name().as_slice().to_vec()]) }
+            walker.visit_below(nodes, id)
+        }
+        .MultiWriteNode => {
+            if node.as_multi_write_node() is .Some(write) { walker.visit_multi_write(nodes, write) }
+        }
+        .MultiTargetNode => walker.visit_targets(nodes, id, true)
+        .CallTargetNode => {
+            // A target's send has no `loc.operator`, so it is not a setter.
+            if node.as_call_target_node() is .Some(target) && !walker.in_mlhs && !target.is_safe_navigation() && target.receiver().kind() == .SelfNode {
+                walker.on_send(Send { name: target.name().as_slice(), receiver: target.receiver().location(), dot: .Some(target.call_operator_loc()), setter: false, implicit_call: false, args_empty: true, block_literal: false })
+            }
+            walker.visit_targets(nodes, id, false)
+        }
+        .IndexTargetNode => walker.visit_targets(nodes, id, false)
+        .IfNode => {
+            if node.as_if_node() is .Some(branch) { walker.on_conditional(nodes, id, branch.predicate()) }
+            walker.visit_below(nodes, id)
+        }
+        .UnlessNode => {
+            if node.as_unless_node() is .Some(branch) { walker.on_conditional(nodes, id, branch.predicate()) }
+            walker.visit_below(nodes, id)
+        }
+        // `begin ... end while x` is a `while_post`, which has no callback.
+        .WhileNode => {
+            if node.as_while_node() is .Some(repeat) && !repeat.is_begin_modifier() { walker.on_conditional(nodes, id, repeat.predicate()) }
+            walker.visit_below(nodes, id)
+        }
+        .UntilNode => {
+            if node.as_until_node() is .Some(repeat) && !repeat.is_begin_modifier() { walker.on_conditional(nodes, id, repeat.predicate()) }
+            walker.visit_below(nodes, id)
+        }
+        .RescueNode => {
+            if node.as_rescue_node() is .Some(clause) { walker.visit_rescue(nodes, clause) }
+        }
+        .InNode => {
+            if node.as_in_node() is .Some(branch) { walker.visit_in(nodes, id, branch) }
+        }
+        _ => walker.visit_below(nodes, id)
+    }
+}
+
+priv fn Walker.visit_call(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode) {
+    let block = call.block()
+    let literal = rn.shapes.literal_block(call)
+    // `on_block`: descendants share the block's own array, which is the
+    // enclosing `def`'s or outermost block's when there is one.
+    let kind: Option<Block> = .None
+    if literal is .Some(literal) { kind = .Some(walker.block_of(literal.parameters())) }
+    let outer = walker.scope
+    if kind is .Some(kind) { walker.enter_block(kind) }
+    if call.receiver() is .Some(receiver) && receiver.kind() == .SelfNode && !call.is_safe_navigation() {
+        // A block pass (`&blk`) is an argument; a literal block is not.
+        let args_empty = call.arguments().is_none() && (block.is_none() || literal.is_some())
+        let name = call.name().as_slice()
+        let implicit_call = name == b"call" && call.message_loc().is_none()
+        walker.on_send(Send { name, receiver: receiver.location(), dot: call.call_operator_loc(), setter: call.is_attribute_write(), implicit_call, args_empty, block_literal: literal.is_some() })
+    }
+    let in_mlhs = walker.in_mlhs
+    walker.in_mlhs = false
+    walker.visit_below(nodes, id)
+    walker.in_mlhs = in_mlhs
+    if kind.is_some() { walker.leave_block(outer) }
+}
+
+priv fn Walker.visit_block(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, id: u32, kind: Option<Block>) {
+    let outer = walker.scope
+    if kind is .Some(kind) { walker.enter_block(kind) }
+    walker.visit_below(nodes, id)
+    if kind.is_some() { walker.leave_block(outer) }
+}
+
+priv fn Walker.enter_block(mut walker: Walker, kind: Block) {
+    walker.blocks.push(kind)
+    if walker.scope.is_none() {
+        walker.frames.push([])
+        walker.scope = .Some(walker.frames.len() - 1)
+    }
+}
+
+priv fn Walker.leave_block(mut walker: Walker, outer: Option<u64>) {
+    let _ = walker.blocks.try_pop()
+    walker.scope = outer
+}
+
+/// The Parser block type of a Prism block's parameters.
+priv fn Walker.block_of(walker: Walker, parameters: Option<prism.Node>) -> Block {
+    let .Some(node) = parameters else { return .Bare }
+    match node.kind() {
+        .NumberedParametersNode => if walker.cop.numblock { .Implicit } else { .Bare }
+        .ItParametersNode => if walker.cop.itblock { .Implicit } else { .Bare }
+        _ => .Declared
+    }
+}
+
+/// Parameter names count only inside a `def` or a block.
+priv fn Walker.declare(mut walker: Walker, names: [Vec<u8>]) {
+    if walker.scope is .Some(scope) {
+        for name in names { walker.frames[scope].push(name.clone()) }
+    }
+}
+
+priv fn Walker.visit_multi_write(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, write: prism.MultiWriteNode) {
+    // `add_masgn_lhs_variables`: `child.to_a.first` is a name only for the
+    // `lvasgn` children of the `mlhs`.
+    let names: Vec<Vec<u8>> = []
+    target_names(write.lefts(), mut names)
+    target_names(write.rights(), mut names)
+    walker.push_to_rhs(write.value(), names)
+    let in_mlhs = std.mem.replace(mut walker.in_mlhs, true)
+    walker.visit_list(nodes, write.lefts())
+    if write.rest() is .Some(rest) { walker.visit(nodes, rest.index()) }
+    walker.visit_list(nodes, write.rights())
+    walker.in_mlhs = false
+    walker.visit(nodes, write.value().index())
+    walker.in_mlhs = in_mlhs
+}
+
+priv fn Walker.visit_list(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, list: prism.NodeList) {
+    for i in 0..list.len() { walker.visit(nodes, list.at(i).index()) }
+}
+
+priv fn Walker.visit_targets(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, id: u32, in_mlhs: bool) {
+    let outer = std.mem.replace(mut walker.in_mlhs, in_mlhs)
+    walker.visit_below(nodes, id)
+    walker.in_mlhs = outer
+}
+
+/// `on_resbody`; the next clause is a sibling `resbody` in Parser.
+priv fn Walker.visit_rescue(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, clause: prism.RescueNode) {
+    let reference = clause.reference()
+    let names: Vec<Vec<u8>> = []
+    if reference is .Some(node) && node.as_local_variable_target_node() is .Some(target) { names.push(target.name().as_slice().to_vec()) }
+    let mark = walker.frames.len()
+    walker.push_here(move names)
+    let opened = walker.frames.len() > mark
+    walker.visit_list(nodes, clause.exceptions())
+    if reference is .Some(node) { walker.visit(nodes, node.index()) }
+    if clause.statements() is .Some(statements) { walker.visit_direct(nodes, statements.as_node().index()) }
+    if opened { let _ = walker.frames.try_pop() }
+    if clause.subsequent() is .Some(subsequent) { walker.visit_rescue(nodes, subsequent) }
+}
+
+/// `on_in_pattern`: every `match_var` below the node is visible in it. The
+/// pattern comes first, then its `if`/`unless` guard, which is not an `if`
+/// node.
+priv fn Walker.visit_in(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, id: u32, branch: prism.InNode) {
+    let names: Vec<Vec<u8>> = []
+    variables(nodes, id, true, mut names)
+    let mark = walker.frames.len()
+    walker.push_here(move names)
+    let opened = walker.frames.len() > mark
+    let pattern = branch.pattern()
+    if pattern.as_if_node() is .Some(guard) {
+        walker.visit_guard(nodes, guard.statements(), guard.predicate())
+    } else if pattern.as_unless_node() is .Some(guard) {
+        walker.visit_guard(nodes, guard.statements(), guard.predicate())
+    } else {
+        walker.visit(nodes, pattern.index())
+    }
+    if branch.statements() is .Some(statements) { walker.visit_direct(nodes, statements.as_node().index()) }
+    if opened { let _ = walker.frames.try_pop() }
+}
+
+priv fn Walker.visit_guard(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, pattern: Option<prism.StatementsNode>, condition: prism.Node) {
+    if pattern is .Some(statements) { walker.visit_direct(nodes, statements.as_node().index()) }
+    walker.visit(nodes, condition.index())
+}
+
+/// Pushes names to the current node's own array (`resbody`, `in_pattern`),
+/// opening a frame for it at the top level.
+priv fn Walker.push_here(mut walker: Walker, move names: Vec<Vec<u8>>) {
+    if names.is_empty() { return }
+    if walker.scope is .Some(scope) {
+        for name in names { walker.frames[scope].push(name.clone()) }
+    } else {
+        walker.frames.push(move names)
+    }
+}
+
+/// Pushes names to `node`'s array.
+priv fn Walker.push_names(mut walker: Walker, node: prism.Node, names: [Vec<u8>]) {
+    if walker.scope is .Some(scope) {
+        for name in names { walker.frames[scope].push(name.clone()) }
+        return
+    }
+    let list: Vec<Vec<u8>> = []
+    if walker.pending.remove(node.index()) is .Some(earlier) { list = earlier.clone() }
+    for name in names { list.push(name.clone()) }
+    walker.pending.insert(node.index(), move list)
+}
+
+/// `add_lhs_to_local_variables_scopes(rhs, lhs)`: to each argument of a
+/// Parser `send` (no literal block, no `&.`), else to `rhs` itself.
+priv fn Walker.push_to_rhs(mut walker: Walker, rhs: prism.Node, names: [Vec<u8>]) {
+    if names.is_empty() { return }
+    if rhs.as_call_node() is .Some(call) && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() {
+        let count: u64 = 0
+        if call.arguments() is .Some(arguments) {
+            let list = arguments.arguments()
+            for i in 0..list.len() { walker.push_names(list.at(i), names) }
+            count = list.len()
+        }
+        if call.block() is .Some(pass) {
+            walker.push_names(pass, names)
+            count += 1
+        }
+        if count > 0 { return }
+    }
+    walker.push_names(rhs, names)
+}
+
+/// `on_if` (also `while`/`until`): every `lvasgn` below the node makes its
+/// name visible to the condition.
+priv fn Walker.on_conditional(mut walker: Walker, nodes: rn.cops.nodes.NodeIndex, id: u32, condition: prism.Node) {
+    let names: Vec<Vec<u8>> = []
+    variables(nodes, id, false, mut names)
+    walker.push_to_rhs(condition, names)
+}
+
+/// `on_send` for a send whose receiver is `self`.
+priv fn Walker.on_send(mut walker: Walker, send: Send) {
+    let name = send.name
+    if send.setter || send.implicit_call || (name.len() > 0 && name[0] >= 'A' && name[0] <= 'Z') { return }
+    if rn.cops.util.nil_methods.operator_method(name) || listed(KEYWORDS, name) || listed(KERNEL_METHODS, name) { return }
+    if walker.frames.any({ frame => frame.any({ known => known == name }) }) { return }
+    // `it_method_in_block?`
+    if name == b"it" && send.args_empty && !send.block_literal && walker.enclosing_block() == Option.Some(.Bare) { return }
+    let begin = send.receiver.start()
+    let end = send.receiver.end()
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.remove(begin, end)]
+    if send.dot is .Some(dot) { edits.push(rn.offense.Edit.remove(dot.start(), dot.end())) }
+    walker.offenses.push(rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by(move edits))
+}
+
+/// `each_ancestor(:block).first`.
+priv fn Walker.enclosing_block(walker: Walker) -> Option<Block> {
+    for i in 0..walker.blocks.len() {
+        let block = walker.blocks[walker.blocks.len() - 1 - i]
+        if block != .Implicit { return .Some(block) }
+    }
+    .None
+}
+
+priv fn listed(list: [str], name: [u8]) -> bool {
+    std.slice.any(list, { word =>
+        let bytes: [u8] = word
+        bytes == name
+    })
+}
+
+/// The names of the Parser `match_var` nodes (`patterns`) or `lvasgn` nodes
+/// below the node numbered `top`.
+priv fn variables(nodes: rn.cops.nodes.NodeIndex, top: u32, patterns: bool, mut out: Vec<Vec<u8>>) {
+    for id in top..nodes.end(top) {
+        let node = nodes.node(id)
+        match node.kind() {
+            .LocalVariableTargetNode => {
+                // `match_with_lvasgn` has no `lvasgn` children.
+                let named_capture = nodes.parent(id) is .Some(parent) && nodes.kind(parent) == .MatchWriteNode
+                if !named_capture && in_pattern(nodes, id, top) == patterns && rn.cops.util.local_variable.name(node) is .Some(name) { out.push(name.to_vec()) }
+            }
+            .LocalVariableWriteNode | .LocalVariableOrWriteNode | .LocalVariableAndWriteNode | .LocalVariableOperatorWriteNode => {
+                if !patterns && rn.cops.util.local_variable.name(node) is .Some(name) { out.push(name.to_vec()) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the target numbered `id`, below `top`, is bound by a pattern. A
+/// guard's condition and a pinned expression are not part of one.
+priv fn in_pattern(nodes: rn.cops.nodes.NodeIndex, id: u32, top: u32) -> bool {
+    let child = id
+    while child != top && nodes.parent(child) is .Some(parent) {
+        let node = nodes.node(parent)
+        match node.kind() {
+            .InNode => {
+                if node.as_in_node() is .Some(branch) && branch.pattern().index() == child { return true }
+            }
+            .MatchPredicateNode => {
+                if node.as_match_predicate_node() is .Some(test_) && test_.pattern().index() == child { return true }
+            }
+            .MatchRequiredNode => {
+                if node.as_match_required_node() is .Some(assertion) && assertion.pattern().index() == child { return true }
+            }
+            .PinnedExpressionNode => return false
+            .IfNode | .UnlessNode => {
+                if child == parent + 1 && rn.cops.util.conditional.is_guard(nodes, parent) { return false }
+            }
+            _ => {}
+        }
+        child = parent
+    }
+    false
+}
+
+
+/// Names of the parameters an `args` node declares (`on_args`, recursing into
+/// `mlhs`).
+priv fn parameter_names(parameters: prism.ParametersNode, mut out: Vec<Vec<u8>>) {
+    parameter_list(parameters.requireds(), mut out)
+    parameter_list(parameters.posts(), mut out)
+    parameter_list(parameters.optionals(), mut out)
+    if parameters.rest() is .Some(rest) { parameter(rest, mut out) }
+    parameter_list(parameters.keywords(), mut out)
+    if parameters.keyword_rest() is .Some(rest) { parameter(rest, mut out) }
+    if parameters.block() is .Some(block) { parameter(block.as_node(), mut out) }
+}
+
+priv fn parameter_list(list: prism.NodeList, mut out: Vec<Vec<u8>>) {
+    for i in 0..list.len() { parameter(list.at(i), mut out) }
+}
+
+priv fn parameter(node: prism.Node, mut out: Vec<Vec<u8>>) {
+    if node.as_multi_target_node() is .Some(targets) {
+        parameter_list(targets.lefts(), mut out)
+        if targets.rest() is .Some(rest) { parameter(rest, mut out) }
+        parameter_list(targets.rights(), mut out)
+    } else if node.as_splat_node() is .Some(splat) {
+        if splat.expression() is .Some(inner) { parameter(inner, mut out) }
+    } else if rn.cops.util.parameter_name.of(node) is .Some(name) {
+        out.push(name.to_vec())
+    }
+}
+
+priv fn target_names(list: prism.NodeList, mut out: Vec<Vec<u8>>) {
+    for i in 0..list.len() {
+        if list.at(i).as_local_variable_target_node() is .Some(target) { out.push(target.name().as_slice().to_vec()) }
+    }
+}

@@ -1,0 +1,156 @@
+/// `FirstElementLineBreak`, shared by the `Layout/First*LineBreak` cops, and
+/// the Parser element lists they have in common with `Layout/Multiline*LineBreaks`.
+///
+/// The lines that count are those of an element's own range: a heredoc's is
+/// its opener, so its body never matters.
+namespace rn.cops.mixins.first_element_line_break
+
+/// What a cop checks with. `ignore_last` is `AllowMultilineFinalElement`.
+@derive(Copy)
+pub struct FirstElement {
+    cop: view str
+    message: view str
+    source: view rn.source.SourceFile
+    ignore_last: bool
+}
+
+/// `check_children_line_break` for the node starting at `start`, whose
+/// elements run from `first` to `last` in source order.
+pub fn FirstElement.check(elements: FirstElement, start: u64, first: prism.Node, last: prism.Node) -> Option<rn.offense.Offense> {
+    let lines = elements.source.line_index()
+    let line = lines.line_of(start)
+    if lines.line_of(first.location().start()) != line { return .None }
+    let last_range = last.location()
+    if lines.line_of(if elements.ignore_last { last_range.start() } else { last_range.end() }) == line { return .None }
+    .Some(break_before(elements.cop, elements.message, elements.source, first))
+}
+
+/// `check_method_line_break`: [FirstElement.check] for a call or definition
+/// whose elements are in parentheses (`method_uses_parens?`).
+pub fn FirstElement.check_method(elements: FirstElement, start: u64, first: prism.Node, last: prism.Node) -> Option<rn.offense.Offense> {
+    let offense = elements.check(start, first, last)?
+    if !line_prefix_ends_with(elements.source, start, first.location().start(), '(') { return .None }
+    .Some(move offense)
+}
+
+/// An offense at `element`, corrected by `EmptyLineCorrector.insert_before`.
+pub fn break_before(cop: str, message: str, source: rn.source.SourceFile, element: prism.Node) -> rn.offense.Offense {
+    let range = element.location()
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    // A node's range is always within the source.
+    let _ = corrector.insert_before(range.start(), range.end(), b"\n")
+    rn.offense.Offense.new(cop, message.clone(), range.start(), range.end()).corrected_with(move corrector)
+}
+
+/// Whether the line holding `node`, cut at the character column of `limit`
+/// (which may be on another line), ends with `char` and whitespace.
+pub fn line_prefix_ends_with(source: rn.source.SourceFile, node: u64, limit: u64, char: u8) -> bool {
+    let line = rn.cops.util.line0(source, node)
+    let start = source.line_index().line_start(line)
+    let end = source.byte_at(line, rn.cops.util.column(source, limit))
+    while end > start && rn.cops.util.is_space(source.raw[end - 1]) { end -= 1 }
+    end > start && source.raw[end - 1] == char
+}
+
+/// The nodes that have a Parser call's arguments.
+pub const CALL_KINDS: [prism.Kind; 6] = [.CallNode, .SuperNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .IndexTargetNode]
+
+/// A Parser `send`, `csend` or `super`, for its arguments.
+@derive(Copy)
+pub struct Call {
+    name: [u8]
+    arguments: Option<prism.NodeList>
+    /// The `&block`, the last argument in Parser.
+    block_pass: Option<prism.Node>
+}
+
+/// The call `node` is or, for `recv[...] op= value`, holds. The one inside
+/// `/(?<name>..)/ =~ value` is no `send` but a `match_with_lvasgn`.
+pub fn Call.of(node: prism.Node) -> Option<Call> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            let nodes = rn.cops.nodes.NodeIndex.of_tree(node.t)
+            if nodes.parent(node.index()) is .Some(parent) && nodes.kind(parent) == .MatchWriteNode { return .None }
+            .Some(Call.new(call.name().as_slice(), call.arguments(), call.block()))
+        }
+        .SuperNode => {
+            let call = node.as_super_node()?
+            .Some(Call.new(b"super", call.arguments(), call.block()))
+        }
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            .Some(Call.new(b"[]", write.arguments(), pass_node(write.block())))
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            .Some(Call.new(b"[]", write.arguments(), pass_node(write.block())))
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            .Some(Call.new(b"[]", write.arguments(), pass_node(write.block())))
+        }
+        .IndexTargetNode => {
+            let target = node.as_index_target_node()?
+            .Some(Call.new(b"[]=", target.arguments(), pass_node(target.block())))
+        }
+        _ => .None
+    }
+}
+
+priv fn Call.new(name: [u8], arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Call {
+    Call {
+        name,
+        arguments: arguments.map { move node => node.arguments() },
+        block_pass: block.filter { node => node.kind() == .BlockArgumentNode },
+    }
+}
+
+priv fn pass_node(block: Option<prism.BlockArgumentNode>) -> Option<prism.Node> { block.map { move pass => pass.as_node() } }
+
+/// The pairs that stand for a final hash without braces.
+priv fn Call.trailing_pairs(call: Call) -> Option<prism.NodeList> {
+    if call.block_pass.is_some() { return .None }
+    .Some(call.arguments?.last()?.as_keyword_hash_node()?.elements())
+}
+
+/// The first and last arguments.
+pub fn Call.argument_ends(call: Call) -> Option<(prism.Node, prism.Node)> {
+    let .Some(arguments) = call.arguments else {
+        let pass = call.block_pass?
+        return .Some((pass, pass))
+    }
+    if call.trailing_pairs() is .Some(pairs) {
+        return .Some((if arguments.len() == 1 { pairs.first()? } else { arguments.at(0) }, pairs.last()?))
+    }
+    .Some((arguments.first()?, call.block_pass ?? arguments.last()?))
+}
+
+/// Every argument, in order.
+pub fn Call.argument_list(call: Call) -> Vec<prism.Node> {
+    let list = if call.arguments is .Some(arguments) { arguments.iter() } else { [] }
+    if call.trailing_pairs() is .Some(pairs) {
+        let _ = list.try_pop()
+        for pair in pairs.iter() { list.push(pair) }
+    }
+    if call.block_pass is .Some(pass) { list.push(pass) }
+    move list
+}
+
+/// A definition's parameters (Parser's `args`).
+pub fn parameters(definition: prism.DefNode) -> Vec<prism.Node> {
+    if definition.parameters() is .Some(params) { parameter_nodes(params) } else { [] }
+}
+
+/// The parameters in source order, which is the order Ruby's grammar gives
+/// Prism's groups.
+pub fn parameter_nodes(params: prism.ParametersNode) -> Vec<prism.Node> {
+    let list = params.requireds().iter()
+    for node in params.optionals().iter() { list.push(node) }
+    if params.rest() is .Some(node) { list.push(node) }
+    for node in params.posts().iter() { list.push(node) }
+    for node in params.keywords().iter() { list.push(node) }
+    if params.keyword_rest() is .Some(node) { list.push(node) }
+    if params.block() is .Some(node) { list.push(node) }
+    move list
+}

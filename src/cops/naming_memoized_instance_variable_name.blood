@@ -1,0 +1,260 @@
+namespace rn.cops.naming_memoized_instance_variable_name
+
+pub const COP_NAME: str = "Naming/MemoizedInstanceVariableName"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.NamingMemoizedInstanceVariableName), notes: "0 diffs: specs, 5 repos (own/default), LeadingUnderscores required/optional, edge files (Ruby 2.6/2.7/3.4, all styles, invalid style); -a/-A on rails/mastodon/discourse and specs -A with native autocorrect" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(name) = options.str("EnforcedStyleForLeadingUnderscores") else { return .Err("EnforcedStyleForLeadingUnderscores: not a string") }
+    if !options.strings("SupportedStylesForLeadingUnderscores").any({ style => style == name }) { return .Err("Unknown style ${name} selected!") }
+    let style: Style = match name {
+        "disallowed" => .Disallowed
+        "required" => .Required
+        "optional" => .Optional
+        _ => return .Err("unsupported style ${name}")
+    }
+    .Ok(.NamingMemoizedInstanceVariableName(Box.new(Configured { style, numblocks: config.target_ruby_version() >= 2.7, itblocks: config.it_block() })))
+}
+
+/// Whether the variable's name may, or must, start with an underscore that the
+/// method's does not have.
+@derive(Copy, Eq)
+enum Style {
+    Disallowed
+    Required
+    Optional
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    /// Whether Parser gives blocks with numbered parameters, and with `it`, their
+    /// own types.
+    numblocks: bool
+    itblocks: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.InstanceVariableOrWriteNode, .DefinedNode]) {
+        let node = nodes.node(id)
+        if node.as_defined_node() is .Some(defined) {
+            cop.check_defined(defined, file, mut offenses)
+        } else if node.as_instance_variable_or_write_node() is .Some(assignment) {
+            cop.check_or_assignment(assignment, file, mut offenses)
+        }
+    }
+    move offenses
+}
+
+/// `on_or_asgn`: `@x ||= ...` as a method's whole body, or the end of it.
+priv fn Configured.check_or_assignment(cop: Configured, assignment: prism.InstanceVariableOrWriteNode, file: rn.cops.FileContext, mut offenses: Vec<rn.offense.Offense>) needs { rn.cops.Report, std.sys.Env } {
+    let .Some(method) = cop.enclosing_method(assignment.as_node(), file) else { return }
+    let .Some(body) = method.body else {
+        // The assignment is in a parameter's default.
+        if is_nameable(method.name) { report_missing_body(assignment.location().start(), file) }
+        return
+    }
+    let source = file.source.raw
+    if !is_same(body, assignment, source) && !(last_child(body) is .Some(last) && is_same(last, assignment, source)) { return }
+    cop.check_name(assignment.name().as_slice(), method, [assignment.name_loc()], mut offenses)
+}
+
+priv fn report_missing_body(at: u64, file: rn.cops.FileContext) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(at)
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `children' for nil" })
+}
+
+/// `node == assignment`, which another node with the same source is too.
+priv fn is_same(node: prism.Node, assignment: prism.InstanceVariableOrWriteNode, source: [u8]) -> bool needs { std.sys.Env } {
+    let .Some(other) = node.as_instance_variable_or_write_node() else { return false }
+    if node.index() == assignment.as_node().index() { return true }
+    if other.name().as_slice() != assignment.name().as_slice() { return false }
+    rn.cops.util.parser_eq.parser_sexp(source, other.value()) == rn.cops.util.parser_eq.parser_sexp(source, assignment.value())
+}
+
+/// `on_defined?`: `return @x if defined?(@x)` ... `@x = ...`.
+priv fn Configured.check_defined(cop: Configured, defined: prism.DefinedNode, file: rn.cops.FileContext, mut offenses: Vec<rn.offense.Offense>) {
+    let .Some(variable) = defined.value().as_instance_variable_read_node() else { return }
+    let name = variable.name().as_slice()
+    let .Some(method) = cop.enclosing_method(defined.as_node(), file) else { return }
+    let .Some(body) = method.body else { return }
+    let .Some(mentions) = defined_memoization(body, name) else { return }
+    cop.check_name(name, method, mentions, mut offenses)
+}
+
+/// `(begin (if (defined? $(ivar %1)) (return $(ivar %1)) nil?) ... $(ivasgn %1 _))`:
+/// where the variable is mentioned.
+priv fn defined_memoization(body: prism.Node, name: [u8]) -> Option<Vec<prism.Location>> {
+    let group = if body.as_parentheses_node() is .Some(parentheses) { parentheses.body()? } else { body }
+    let statements = group.as_statements_node()?.body()
+    if statements.len() < 2 { return .None }
+    let guard = statements.at(0).as_if_node()?
+    // A ternary has no keyword, and an `else` may only be an empty one.
+    if guard.if_keyword_loc().is_none() { return .None }
+    if guard.subsequent() is .Some(other) && other.as_else_node()?.statements().is_some() { return .None }
+    let tested = variable_read(guard.predicate().as_defined_node()?.value(), name)?
+    let returned = variable_read(rn.shapes.only(rn.shapes.only_statement(guard.statements())?.as_return_node()?.arguments()?.arguments())?, name)?
+    let assignment = statements.last()?.as_instance_variable_write_node()?
+    if assignment.name().as_slice() != name { return .None }
+    .Some([tested, returned, assignment.name_loc()])
+}
+
+
+priv fn variable_read(node: prism.Node, name: [u8]) -> Option<prism.Location> {
+    if node.as_instance_variable_read_node()?.name().as_slice() == name { .Some(node.location()) } else { .None }
+}
+
+/// A `def`, or a `define_method` with a block.
+@derive(Copy)
+struct Method {
+    name: [u8]
+    /// Whether `define_method` was given a string.
+    is_string: bool
+    body: Option<prism.Node>
+}
+
+/// `find_definition`: the innermost method around the node.
+priv fn Configured.enclosing_method(cop: Configured, node: prism.Node, file: rn.cops.FileContext) -> Option<Method> {
+    let nodes = file.nodes()
+    let above = nodes.parent_node(node.index())
+    while above is .Some(ancestor) {
+        if ancestor.as_def_node() is .Some(method) { return .Some(Method { name: method.name().as_slice(), is_string: false, body: parser_body(method.body()) }) }
+        if ancestor.as_call_node() is .Some(call) && cop.defined_method(call) is .Some(method) { return .Some(method) }
+        above = nodes.parent_node(ancestor.index())
+    }
+    .None
+}
+
+/// `(block (send _ {:define_method :define_singleton_method} ({sym str} $_)) ...)`.
+priv fn Configured.defined_method(cop: Configured, call: prism.CallNode) -> Option<Method> {
+    let block = rn.shapes.literal_block(call)?
+    let method = call.name().as_slice()
+    if (method != b"define_method" && method != b"define_singleton_method") || call.is_safe_navigation() { return .None }
+    if !rn.cops.util.blocks.is_plain_block(call.as_node(), cop.numblocks, cop.itblocks) { return .None }
+    let argument = rn.shapes.only(call.arguments()?.arguments())?
+    let body = parser_body(block.body())
+    if argument.as_symbol_node() is .Some(symbol) {
+        if rn.cops.util.parser_literal.is_dsym(symbol) { return .None }
+        return .Some(Method { name: symbol.unescaped(), is_string: false, body })
+    }
+    let string = argument.as_string_node()?
+    if !rn.cops.util.parser_literal.is_str(string) { return .None }
+    .Some(Method { name: string.unescaped(), is_string: true, body })
+}
+
+/// Parser's node for a body. A `StatementsNode` stands for the `begin` that Parser
+/// makes of several statements.
+priv fn parser_body(move body: Option<prism.Node>) -> Option<prism.Node> {
+    let .Some(list) = body?.as_statements_node() else { return body }
+    if list.body().len() == 1 { list.body().first() } else if list.body().is_empty() { .None } else { body }
+}
+
+priv fn parser_statements(move list: Option<prism.StatementsNode>) -> Option<prism.Node> { parser_body(.Some(list?.as_node())) }
+
+/// `node.children.last`, when it is a node that can be a `||=`.
+priv fn last_child(node: prism.Node) -> Option<prism.Node> {
+    match node.kind() {
+        .StatementsNode => node.as_statements_node()?.body().last()
+        .ParenthesesNode => {
+            let body = node.as_parentheses_node()?.body()?
+            if body.as_statements_node() is .Some(list) { list.body().last() } else { .Some(body) }
+        }
+        .BeginNode => {
+            let begin = node.as_begin_node()?
+            if begin.begin_keyword_loc().is_none() {
+                if begin.ensure_clause() is .Some(ensured) { return parser_statements(ensured.statements()) }
+                return parser_statements(begin.else_clause()?.statements())
+            }
+            if begin.rescue_clause().is_some() || begin.ensure_clause().is_some() { return .None }
+            begin.statements()?.body().last()
+        }
+        .IfNode => {
+            let other = node.as_if_node()?.subsequent()?
+            if other.as_else_node() is .Some(clause) { parser_statements(clause.statements()) } else { .Some(other) }
+        }
+        // Parser has the branches of an `unless` the other way round.
+        .UnlessNode => parser_statements(node.as_unless_node()?.statements())
+        .WhileNode => parser_statements(node.as_while_node()?.statements())
+        .UntilNode => parser_statements(node.as_until_node()?.statements())
+        .ForNode => parser_statements(node.as_for_node()?.statements())
+        .CaseNode => parser_statements(node.as_case_node()?.else_clause()?.statements())
+        .CaseMatchNode => parser_statements(node.as_case_match_node()?.else_clause()?.statements())
+        .CallNode => { let call = node.as_call_node()?; last_of_call(call.arguments(), call.block()) }
+        .SuperNode => { let call = node.as_super_node()?; last_of_call(call.arguments(), call.block()) }
+        .ForwardingSuperNode => parser_body(node.as_forwarding_super_node()?.block()?.body())
+        .YieldNode => node.as_yield_node()?.arguments()?.arguments().last()
+        .ReturnNode => node.as_return_node()?.arguments()?.arguments().last()
+        .NextNode => node.as_next_node()?.arguments()?.arguments().last()
+        .BreakNode => node.as_break_node()?.arguments()?.arguments().last()
+        .LambdaNode => parser_body(node.as_lambda_node()?.body())
+        .SingletonClassNode => parser_body(node.as_singleton_class_node()?.body())
+        .AndNode => .Some(node.as_and_node()?.right())
+        .OrNode => .Some(node.as_or_node()?.right())
+        .RangeNode => node.as_range_node()?.right()
+        .DefinedNode => .Some(node.as_defined_node()?.value())
+        .ArrayNode => node.as_array_node()?.elements().last()
+        .MatchWriteNode => node.as_match_write_node()?.call().arguments()?.arguments().last()
+        .PostExecutionNode => parser_statements(node.as_post_execution_node()?.statements())
+        .PreExecutionNode => parser_statements(node.as_pre_execution_node()?.statements())
+        _ => rn.cops.util.assignment.assigned_value(node)
+    }
+}
+
+priv fn last_of_call(move arguments: Option<prism.ArgumentsNode>, move block: Option<prism.Node>) -> Option<prism.Node> {
+    // A block-pass is no `||=`.
+    if block is .Some(block) { return parser_body(block.as_block_node()?.body()) }
+    arguments?.arguments().last()
+}
+
+/// Reports each mention of the variable unless its name matches the method's.
+priv fn Configured.check_name(cop: Configured, variable: [u8], method: Method, mentions: [prism.Location], mut offenses: Vec<rn.offense.Offense>) {
+    if !is_nameable(method.name) { return }
+    let expected = without_marks(method.name)
+    let name = variable[1..]
+    if (!method.is_string && is_initializer(method.name)) || cop.style.allows(name, expected) { return }
+
+    let underscore = if cop.style == .Required { "_" } else { "" }
+    let suggestion = "@${underscore}${std.text.from_utf8_lossy(expected)}"
+    let problem = if cop.style == .Required && !name.starts_with(b"_") {
+        "does not start with `_`"
+    } else {
+        "does not match method name `${std.text.from_utf8_lossy(method.name)}`"
+    }
+    let message = "Memoized variable `${std.text.from_utf8_lossy(variable)}` ${problem}. Use `${suggestion}` instead."
+    for mention in mentions {
+        let (begin, end) = (mention.start(), mention.end())
+        // A second `defined?` in the method finds the same guard.
+        if offenses.any({ offense => offense.begin == begin && offense.end == end }) { continue }
+        let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(suggestion))
+        offenses.push(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by([move edit]))
+    }
+}
+
+/// `nameable_method?`: `/\A[a-zA-Z_]\w*\z/`, whatever `!`, `?` and `=` there are.
+priv fn is_nameable(method: [u8]) -> bool {
+    let name = without_marks(method)
+    !name.is_empty() && !std.text.is_ascii_digit(name[0]) && std.slice.all(name, { b => b == '_' || std.text.is_ascii_alnum(b) })
+}
+
+priv fn without_marks(method: [u8]) -> Vec<u8> { [b for b in method if b != '!' && b != '?' && b != '='] }
+
+/// `INITIALIZE_METHODS`.
+priv fn is_initializer(method: [u8]) -> bool {
+    method == b"initialize" || method == b"initialize_clone" || method == b"initialize_copy" || method == b"initialize_dup"
+}
+
+/// Whether the variable's name is one of `variable_name_candidates`.
+priv fn Style.allows(style: Style, name: [u8], method: [u8]) -> bool {
+    let is_equal = name == method
+    let adds_underscore = name.starts_with(b"_") && name[1..] == method
+    let drops_underscore = method.starts_with(b"_") && method[1..] == name
+    match style {
+        .Required => adds_underscore || (is_equal && method.starts_with(b"_"))
+        .Disallowed => is_equal || drops_underscore
+        .Optional => is_equal || adds_underscore || drops_underscore
+    }
+}

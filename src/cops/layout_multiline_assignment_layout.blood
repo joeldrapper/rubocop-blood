@@ -1,0 +1,200 @@
+namespace rn.cops.layout_multiline_assignment_layout
+
+pub const COP_NAME: str = "Layout/MultilineAssignmentLayout"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutMultilineAssignmentLayout), notes: "0 diffs incl. -a/-A: spec corpus (8 groups), 5 default repos, both EnforcedStyles and SupportedTypes subsets (incl. array/hash/sclass/case_match, Ruby 3.4 itblock), edge cases (all write nodes, setters, CRLF, BOM, multibyte, heredocs); other SupportedTypes go to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+/// The nodes that can be a Parser assignment with a value.
+const ASSIGNMENTS: [prism.Kind; 32] = [
+    .CallNode, .MultiWriteNode, .LocalVariableWriteNode, .InstanceVariableWriteNode, .ClassVariableWriteNode,
+    .GlobalVariableWriteNode, .ConstantWriteNode, .ConstantPathWriteNode, .LocalVariableOperatorWriteNode,
+    .InstanceVariableOperatorWriteNode, .ClassVariableOperatorWriteNode, .GlobalVariableOperatorWriteNode,
+    .ConstantOperatorWriteNode, .ConstantPathOperatorWriteNode, .CallOperatorWriteNode, .IndexOperatorWriteNode,
+    .LocalVariableOrWriteNode, .InstanceVariableOrWriteNode, .ClassVariableOrWriteNode, .GlobalVariableOrWriteNode,
+    .ConstantOrWriteNode, .ConstantPathOrWriteNode, .CallOrWriteNode, .IndexOrWriteNode, .LocalVariableAndWriteNode,
+    .InstanceVariableAndWriteNode, .ClassVariableAndWriteNode, .GlobalVariableAndWriteNode, .ConstantAndWriteNode,
+    .ConstantPathAndWriteNode, .CallAndWriteNode, .IndexAndWriteNode,
+]
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let same_line = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "new_line" => false
+        "same_line" => true
+        style => return .Err("unsupported EnforcedStyle ${style}")
+    }
+    let .Some(.Array(names)) = options.get("SupportedTypes") else { return .Err("unsupported SupportedTypes") }
+    let types: Vec<Type> = []
+    for name in names {
+        let .Str(text) | .Sym(text) = name else { return .Err("unsupported SupportedTypes entry ${name.inspect()}") }
+        match text {
+            // `supported_types` expands `block` to every type of block.
+            "block" => types.append_copy([.Block, .Numblock, .Itblock])
+            "numblock" => types.push(.Numblock)
+            "itblock" => types.push(.Itblock)
+            "case" => types.push(.Case)
+            "class" => types.push(.Class)
+            "if" => types.push(.If)
+            "kwbegin" => types.push(.Kwbegin)
+            "module" => types.push(.Module)
+            "array" => types.push(.Array)
+            "hash" => types.push(.Hash)
+            "sclass" => types.push(.Sclass)
+            "case_match" => types.push(.CaseMatch)
+            _ => return .Err("unsupported SupportedTypes entry ${text}")
+        }
+    }
+    .Ok(.LayoutMultilineAssignmentLayout(Box.new(Configured { same_line, types: move types, ruby: config.target_ruby_version(), it_block: config.it_block() })))
+}
+
+/// The Parser types of a value this cop knows.
+@derive(Copy, Eq)
+priv enum Type {
+    Block
+    Numblock
+    Itblock
+    Case
+    Class
+    If
+    Kwbegin
+    Module
+    Array
+    Hash
+    Sclass
+    CaseMatch
+}
+
+pub struct Configured {
+    /// `EnforcedStyle: same_line`.
+    same_line: bool
+    /// `supported_types`.
+    types: Vec<Type>
+    ruby: f64
+    /// Whether Parser gives `it` blocks their own type (`Config#it_block`).
+    it_block: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(ASSIGNMENTS) {
+        if cop.check(nodes.node(id), file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `check_assignment`.
+priv fn Configured.check(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let value = assigned_value(node)?
+    let type = cop.type_of(value)?
+    if !cop.types.contains(type) { return .None }
+
+    let index = source.line_index()
+    let first_line = index.line_of(value.location().start())
+    let single_line = match block_lines(value, index) {
+        // `BlockNode#single_line?` compares the block's delimiters. Only a
+        // plain `block` is still checked when it opens on a later line.
+        .Some((open, close)) => open == close && (type != .Block || open == index.line_of(node.location().start()))
+        .None => first_line == index.line_of(value.location().end())
+    }
+    if single_line { return .None }
+
+    let operator = operator_of(node)?
+    if (index.line_of(operator.start()) == first_line) == cop.same_line { return .None }
+    let place = if cop.same_line { "not on" } else { "on" }
+    let message = "Right hand side of multi-line assignment is ${place} the same line as the assignment operator `=`."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, node.location().start(), node.location().end())
+    if cop.same_line {
+        return .Some(offense.corrected_by([rn.offense.Edit.replace(operator.end(), value.location().start(), std.bytes.of_str(" "))]))
+    }
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.insert_after(operator.start(), operator.end(), "\n")
+    .Some(offense.corrected_with(move corrector))
+}
+
+/// `extract_rhs`: a setter's last argument, or the last child of a write.
+priv fn assigned_value(node: prism.Node) -> Option<prism.Node> {
+    if node.as_call_node() is .Some(call) {
+        if call.is_safe_navigation() || call.equal_loc().is_none() { return .None }
+        return call.arguments()?.arguments().last()
+    }
+    rn.cops.util.assignment.assigned_value(node)
+}
+
+/// The value's Parser type, if it is one this cop knows.
+priv fn Configured.type_of(cop: Configured, value: prism.Node) -> Option<Type> {
+    match value.kind() {
+        .CallNode | .SuperNode | .ForwardingSuperNode | .LambdaNode => {
+            match block_parameters(value)? {
+                .Some(params) if params.kind() == .NumberedParametersNode && cop.ruby >= 2.7 => .Some(.Numblock)
+                .Some(params) if params.kind() == .ItParametersNode && cop.it_block => .Some(.Itblock)
+                _ => .Some(.Block)
+            }
+        }
+        .CaseNode => .Some(.Case)
+        .ClassNode => .Some(.Class)
+        .ModuleNode => .Some(.Module)
+        .IfNode | .UnlessNode => .Some(.If)
+        .ArrayNode => .Some(.Array)
+        .HashNode => .Some(.Hash)
+        .SingletonClassNode => .Some(.Sclass)
+        .CaseMatchNode => .Some(.CaseMatch)
+        .BeginNode => .Some(.Kwbegin)
+        _ => .None
+    }
+}
+
+/// A block's parameters; nothing when `value` is not a block at all.
+priv fn block_parameters(value: prism.Node) -> Option<Option<prism.Node>> {
+    if value.as_lambda_node() is .Some(lambda) { return .Some(lambda.parameters()) }
+    .Some(rn.cops.util.blocks.block_of(value)?.parameters())
+}
+
+/// The lines of a block's delimiters.
+priv fn block_lines(value: prism.Node, index: rn.source.LineIndex) -> Option<(u64, u64)> {
+    if value.as_lambda_node() is .Some(lambda) {
+        return .Some((index.line_of(lambda.opening_loc().start()), index.line_of(lambda.closing_loc().start())))
+    }
+    let block = rn.cops.util.blocks.block_of(value)?
+    .Some((index.line_of(block.opening_loc().start()), index.line_of(block.closing_loc().start())))
+}
+
+/// `node.loc.operator`.
+priv fn operator_of(node: prism.Node) -> Option<prism.Location> {
+    match node.kind() {
+        .CallNode => node.as_call_node()?.equal_loc()
+        .MultiWriteNode => .Some(node.as_multi_write_node()?.operator_loc())
+        .LocalVariableWriteNode => .Some(node.as_local_variable_write_node()?.operator_loc())
+        .InstanceVariableWriteNode => .Some(node.as_instance_variable_write_node()?.operator_loc())
+        .ClassVariableWriteNode => .Some(node.as_class_variable_write_node()?.operator_loc())
+        .GlobalVariableWriteNode => .Some(node.as_global_variable_write_node()?.operator_loc())
+        .ConstantWriteNode => .Some(node.as_constant_write_node()?.operator_loc())
+        .ConstantPathWriteNode => .Some(node.as_constant_path_write_node()?.operator_loc())
+        .LocalVariableOperatorWriteNode => .Some(node.as_local_variable_operator_write_node()?.binary_operator_loc())
+        .InstanceVariableOperatorWriteNode => .Some(node.as_instance_variable_operator_write_node()?.binary_operator_loc())
+        .ClassVariableOperatorWriteNode => .Some(node.as_class_variable_operator_write_node()?.binary_operator_loc())
+        .GlobalVariableOperatorWriteNode => .Some(node.as_global_variable_operator_write_node()?.binary_operator_loc())
+        .ConstantOperatorWriteNode => .Some(node.as_constant_operator_write_node()?.binary_operator_loc())
+        .ConstantPathOperatorWriteNode => .Some(node.as_constant_path_operator_write_node()?.binary_operator_loc())
+        .CallOperatorWriteNode => .Some(node.as_call_operator_write_node()?.binary_operator_loc())
+        .IndexOperatorWriteNode => .Some(node.as_index_operator_write_node()?.binary_operator_loc())
+        .LocalVariableOrWriteNode => .Some(node.as_local_variable_or_write_node()?.operator_loc())
+        .InstanceVariableOrWriteNode => .Some(node.as_instance_variable_or_write_node()?.operator_loc())
+        .ClassVariableOrWriteNode => .Some(node.as_class_variable_or_write_node()?.operator_loc())
+        .GlobalVariableOrWriteNode => .Some(node.as_global_variable_or_write_node()?.operator_loc())
+        .ConstantOrWriteNode => .Some(node.as_constant_or_write_node()?.operator_loc())
+        .ConstantPathOrWriteNode => .Some(node.as_constant_path_or_write_node()?.operator_loc())
+        .CallOrWriteNode => .Some(node.as_call_or_write_node()?.operator_loc())
+        .IndexOrWriteNode => .Some(node.as_index_or_write_node()?.operator_loc())
+        .LocalVariableAndWriteNode => .Some(node.as_local_variable_and_write_node()?.operator_loc())
+        .InstanceVariableAndWriteNode => .Some(node.as_instance_variable_and_write_node()?.operator_loc())
+        .ClassVariableAndWriteNode => .Some(node.as_class_variable_and_write_node()?.operator_loc())
+        .GlobalVariableAndWriteNode => .Some(node.as_global_variable_and_write_node()?.operator_loc())
+        .ConstantAndWriteNode => .Some(node.as_constant_and_write_node()?.operator_loc())
+        .ConstantPathAndWriteNode => .Some(node.as_constant_path_and_write_node()?.operator_loc())
+        .CallAndWriteNode => .Some(node.as_call_and_write_node()?.operator_loc())
+        .IndexAndWriteNode => .Some(node.as_index_and_write_node()?.operator_loc())
+        _ => .None
+    }
+}

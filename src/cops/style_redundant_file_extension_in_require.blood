@@ -1,0 +1,54 @@
+namespace rn.cops.style_redundant_file_extension_in_require
+
+pub const COP_NAME: str = "Style/RedundantFileExtensionInRequire"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantFileExtensionInRequire), notes: "no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite; `__FILE__` (a Parser `str` of the file path) and escaped extensions (`\"a.r\\u0062\"`) are reported on the last three characters before the node's end, as upstream does" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Redundant `.rb` file extension detected."
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRedundantFileExtensionInRequire(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"require", b"require_relative"]) {
+        if check(file, call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(file: rn.cops.FileContext, call: prism.CallNode) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    if call.receiver().is_some() || rn.cops.util.arguments.block_pass(call).is_some() { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 { return .None }
+    let argument = arguments.at(0)
+    let source = file.source.raw
+    let is_rb = if argument.as_string_node() is .Some(string) {
+        string.unescaped().ends_with(b".rb") && !rn.cops.util.parser_eq.parser_sexp(source, argument)[..].starts_with(b"(dstr")
+    } else {
+        argument.kind() == .SourceFileNode && file.path.ends_with(".rb")
+    }
+    if !is_rb { return .None }
+    let location = argument.location()
+    let (begin, end) = (location.end() - 4, location.end() - 1)
+    // `name_node.source[0...offset]`: a negative offset (a node shorter than
+    // four characters, e.g. a `<<A` heredoc opener) counts from the end of the
+    // source, as Ruby's `String#[]` does.
+    let text = source[location.start()..location.end()]
+    let prefix = if begin >= location.start() {
+        begin - location.start()
+    } else {
+        let short = location.start() - begin
+        if text.len() > short { text.len() - short } else { 0 }
+    }
+    if text[..prefix].ends_with(b"\\") { return .None }
+    let corrector = rn.corrector.Corrector.new(source.len())
+    let _ = corrector.remove(begin, end)
+    .Some(rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_with(move corrector))
+}

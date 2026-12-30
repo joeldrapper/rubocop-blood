@@ -1,0 +1,149 @@
+namespace rn.cops.nodes
+
+priv const SRC: str = "class A < B\n  def m(a, *b, &c) = a.foo(1, *b, &c)\n  x.y ||= z rescue nil\n  begin; 1; rescue E => e; 2; else 3; ensure 4; end\n  A::B = 1\n  for i in [1]; end\n  foo { |x; y| x }\nend\n"
+
+/// Every node (start, end, kind) in the order ruby-prism's plain `Visit`
+/// reaches it through `visit_branch_node_enter`/`visit_leaf_node_enter`.
+priv fn plain() -> Vec<(u64, u64, prism.Kind)> {
+    let out: Vec<(u64, u64, prism.Kind)> = [
+        (0, 178, prism.Kind.ProgramNode),
+        (0, 178, prism.Kind.ClassNode),
+        (6, 7, prism.Kind.ConstantReadNode),
+        (10, 11, prism.Kind.ConstantReadNode),
+        (14, 174, prism.Kind.StatementsNode),
+        (14, 49, prism.Kind.DefNode),
+        (20, 21, prism.Kind.RequiredParameterNode),
+        (23, 25, prism.Kind.RestParameterNode),
+        (27, 29, prism.Kind.BlockParameterNode),
+        (33, 49, prism.Kind.StatementsNode),
+        (33, 49, prism.Kind.CallNode),
+        (33, 34, prism.Kind.LocalVariableReadNode),
+        (39, 40, prism.Kind.IntegerNode),
+        (42, 44, prism.Kind.SplatNode),
+        (43, 44, prism.Kind.LocalVariableReadNode),
+        (46, 48, prism.Kind.BlockArgumentNode),
+        (47, 48, prism.Kind.LocalVariableReadNode),
+        (52, 72, prism.Kind.CallOrWriteNode),
+        (52, 53, prism.Kind.CallNode),
+        (60, 72, prism.Kind.RescueModifierNode),
+        (60, 61, prism.Kind.CallNode),
+        (69, 72, prism.Kind.NilNode),
+        (75, 124, prism.Kind.BeginNode),
+        (82, 83, prism.Kind.IntegerNode),
+        (92, 93, prism.Kind.ConstantReadNode),
+        (97, 98, prism.Kind.LocalVariableTargetNode),
+        (100, 101, prism.Kind.IntegerNode),
+        (108, 109, prism.Kind.IntegerNode),
+        (118, 119, prism.Kind.IntegerNode),
+        (127, 135, prism.Kind.ConstantPathWriteNode),
+        (127, 128, prism.Kind.ConstantReadNode),
+        (134, 135, prism.Kind.IntegerNode),
+        (138, 155, prism.Kind.ForNode),
+        (142, 143, prism.Kind.LocalVariableTargetNode),
+        (147, 150, prism.Kind.ArrayNode),
+        (148, 149, prism.Kind.IntegerNode),
+        (158, 174, prism.Kind.CallNode),
+        (162, 174, prism.Kind.BlockNode),
+        (164, 170, prism.Kind.BlockParametersNode),
+        (165, 166, prism.Kind.RequiredParameterNode),
+        (168, 169, prism.Kind.BlockLocalVariableNode),
+        (171, 172, prism.Kind.StatementsNode),
+        (171, 172, prism.Kind.LocalVariableReadNode),
+    ]
+    out
+}
+
+priv fn seen(idx: NodeIndex, id: u32) -> (u64, u64, prism.Kind) {
+    let l = idx.node(id).location()
+    (l.start(), l.end(), idx.kind(id))
+}
+
+test "preorder with parents and subtrees" {
+    provide { prism.C } {
+        let tree = prism.parse(SRC, .Latest)
+        let idx = NodeIndex.build(tree.node())
+        assert idx.kind(0) == .ProgramNode
+        assert idx.parent(0).is_none()
+        let want = plain()
+        // The index is a superset of what `visit_*_enter` sees, same order.
+        let next: u32 = 0
+        let total = idx.len().to_u32()
+        for w in want {
+            while next < total && !(seen(idx, next) == w) { next += 1 }
+            assert next < total
+            next += 1
+        }
+        // `entered` marks exactly the nodes the enter hooks see.
+        let entered: Vec<(u64, u64, prism.Kind)> = []
+        for id: u32 in 0..total {
+            if idx.entered(id) { entered.push(seen(idx, id)) }
+        }
+        assert entered == want
+        let unentered = false
+        for s in idx.ids_of(.StatementsNode) {
+            if !idx.entered(s) { unentered = true }
+        }
+        assert unentered
+        // Parents enclose children; subtrees are contiguous.
+        for id: u32 in 0..total {
+            if idx.parent(id) is .Some(p) {
+                let outer = idx.node(p).location()
+                let inner = idx.node(id).location()
+                assert outer.start() <= inner.start() && inner.end() <= outer.end()
+                assert idx.contains(p, id)
+                assert idx.end(id) <= idx.end(p)
+            }
+        }
+        // Typed-field nodes are there, with their Prism parent.
+        let args = idx.ids_of(.ArgumentsNode)
+        assert !args.is_empty()
+        for a in args {
+            let parent = idx.kind(rn.testing.some(idx.parent(a)))
+            assert parent == .CallNode || parent == .SuperNode
+        }
+        assert idx.ids_of(.EnsureNode).len() == 1
+        // Kind groups are in preorder and partition the nodes.
+        let sum: u64 = 0
+        for k in 0..prism.KIND_COUNT {
+            let ids = tree.by_kind[tree.starts[k].to_u64()..tree.starts[k + 1].to_u64()]
+            for i in 1..ids.len() { assert ids[i - 1] < ids[i] }
+            sum += ids.len()
+        }
+        assert sum == idx.len()
+        let merged = idx.ids_of_any([prism.Kind.CallNode, prism.Kind.DefNode])
+        for i in 1..merged.len() { assert merged[i - 1] < merged[i] }
+        assert merged.len() == idx.ids_of(.CallNode).len() + idx.ids_of(.DefNode).len()
+    }
+}
+
+/// `levels` conditionals, one in the body of the other.
+priv fn nested(levels: u64) -> prism.Tree needs { prism.C } { prism.parse_latest(std.bytes.of_str("${"if a\n".repeat(levels)}x\n${"end\n".repeat(levels)}")) }
+
+priv fn depth(src: str, in_force: bool) -> u32 needs { prism.C } {
+    let tree = prism.parse_latest(std.bytes.of_str(src))
+    NodeIndex.of_tree(tree).parser_depth(in_force)
+}
+
+test "deep trees" {
+    provide { prism.C } {
+        let (shallow, deep) = (nested(40), nested(210))
+        assert !NodeIndex.of_tree(shallow).is_deep()
+        assert NodeIndex.of_tree(deep).is_deep()
+        assert NodeIndex.of_tree(deep).parser_depth(false) == 211
+    }
+}
+
+test "depth in parser nodes" {
+    provide { prism.C } {
+        assert depth("x", false) == 1
+        assert depth("f(g(x))", false) == 3
+        // Several statements are a `begin`.
+        assert depth("if a\n  b\n  c\nend", false) == 3
+        // A `block` is around its call, and its body beside that.
+        assert depth("f { f { x } }", false) == 3
+        assert depth("f { f { x } }", true) == 3
+        // The force goes past an operator assignment to its value.
+        assert depth("a += b", false) == 2
+        assert depth("a += b", true) == 1
+    }
+}

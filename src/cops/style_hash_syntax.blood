@@ -1,0 +1,413 @@
+namespace rn.cops.style_hash_syntax
+
+pub const COP_NAME: str = "Style/HashSyntax"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleHashSyntax), notes: "all EnforcedStyle/EnforcedShorthandSyntax values native (an EnforcedStyle outside SupportedStyles goes to the bridge); 0 diffs: spec corpus + default/src copdiff, repos, full spec suite, 96 option configs (4 styles x 5 shorthand, symbol-value/non-alnum flags, Ruby 2.7/3.0/3.1/3.4, Prism engine) on CRLF/Shift_JIS/binary/heredoc/&./numblock/itblock edge files; autocorrect native (-a/-A on repos, mini spec corpus, edge files)" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG_19: str = "Use the new Ruby 1.9 hash syntax."
+
+const MSG_NO_MIXED_KEYS: str = "Don't mix styles in the same hash."
+
+const MSG_HASH_ROCKETS: str = "Use hash rockets syntax."
+
+const OMIT_HASH_VALUE_MSG: str = "Omit the hash value."
+
+const EXPLICIT_HASH_VALUE_MSG: str = "Include the hash value."
+
+const DO_NOT_MIX_OMIT_VALUE_MSG: str = "Do not mix explicit and implicit hash values. Omit the hash value."
+
+const DO_NOT_MIX_EXPLICIT_VALUE_MSG: str = "Do not mix explicit and implicit hash values. Include the hash value."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "ruby19" => Style.Ruby19
+        "hash_rockets" => Style.HashRockets
+        "no_mixed_keys" => Style.NoMixedKeys
+        "ruby19_no_mixed_keys" => Style.Ruby19NoMixedKeys
+        name => return .Err("unsupported EnforcedStyle ${name}")
+    }
+    // `fetch('EnforcedShorthandSyntax', 'always')`, where an unknown value acts as
+    // `never`.
+    let shorthand = match options.get("EnforcedShorthandSyntax") {
+        .None | .Some(.Str("always")) => Shorthand.Always
+        .Some(.Str("either")) => Shorthand.Either
+        .Some(.Str("consistent")) => Shorthand.Consistent
+        .Some(.Str("either_consistent")) => Shorthand.EitherConsistent
+        _ => Shorthand.Never
+    }
+    .Ok(.StyleHashSyntax(Box.new(Configured {
+        style,
+        shorthand,
+        rockets_with_symbol_values: options.is_on("UseHashRocketsWithSymbolValues"),
+        rockets_for_non_alnum_endings: options.is_on("PreferHashRocketsForNonAlnumEndingSymbols"),
+        target_ruby_version: config.target_ruby_version(),
+    })))
+}
+
+@derive(Copy, Eq)
+enum Style {
+    Ruby19
+    HashRockets
+    NoMixedKeys
+    Ruby19NoMixedKeys
+}
+
+/// `EnforcedShorthandSyntax`
+@derive(Copy, Eq)
+enum Shorthand {
+    Always
+    Never
+    Either
+    Consistent
+    EitherConsistent
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    shorthand: Shorthand
+    /// `UseHashRocketsWithSymbolValues`
+    rockets_with_symbol_values: bool
+    /// `PreferHashRocketsForNonAlnumEndingSymbols`
+    rockets_for_non_alnum_endings: bool
+    target_ruby_version: f64
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } { check(cop, file.nodes(), file.source) }
+
+priv fn check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.HashNode, .KeywordHashNode]) {
+        let hash = Hash.of(nodes.node(id))
+        if hash.pairs.is_empty() { continue }
+        cop.check_delimiters(nodes, hash, source, mut offenses)
+        cop.check_shorthand(nodes, hash, source, mut offenses)
+    }
+    move offenses
+}
+
+struct Hash {
+    node: prism.Node
+    /// Without any `**splat`.
+    pairs: Vec<Pair>
+}
+
+@derive(Copy)
+struct Pair {
+    begin: u64
+    end: u64
+    key: prism.Node
+    /// Without the colon of a label, unlike in Prism.
+    key_end: u64
+    /// The `=>`, or the label's colon.
+    operator_end: u64
+    has_rocket: bool
+    /// Not Prism's `ImplicitNode`, but what is in it.
+    value: prism.Node
+    /// `value_omission?`
+    is_omitted: bool
+}
+
+priv fn Hash.of(node: prism.Node) -> Hash {
+    let hash = Hash { node, pairs: [] }
+    let at = node.index() + 1
+    while at < node.end() {
+        let element = node.t.at(at)
+        if element.as_assoc_node() is .Some(assoc) {
+            let location = assoc.location()
+            let key_end = assoc.key().location().end()
+            let (operator_end, has_rocket) = if assoc.operator_loc() is .Some(rocket) { (rocket.end(), true) } else { (key_end, false) }
+            hash.pairs.push(Pair {
+                begin: location.start(),
+                end: location.end(),
+                key: assoc.key(),
+                key_end: if has_rocket { key_end } else { key_end - 1 },
+                operator_end,
+                has_rocket,
+                value: if assoc.value().as_implicit_node() is .Some(implicit) { implicit.value() } else { assoc.value() },
+                is_omitted: location.as_slice().ends_with(b":"),
+            })
+        }
+        at = element.end()
+    }
+    move hash
+}
+
+priv fn Hash.has_braces(hash: Hash) -> bool { hash.node.kind() == .HashNode }
+
+priv fn Hash.position(hash: Hash) -> parser_tree.Position { parser_tree.Position { id: hash.node.index(), inner: false } }
+
+priv fn Pair.key_source(pair: Pair, raw: [u8]) -> [u8] { raw[pair.begin..pair.key_end] }
+
+priv fn Pair.value_source(pair: Pair, raw: [u8]) -> [u8] {
+    let (begin, end) = pair.value_range()
+    raw[begin..end]
+}
+
+priv fn Pair.value_range(pair: Pair) -> (u64, u64) {
+    let value = pair.value.location()
+    // Prism has an omitted value where the key is, with the colon.
+    if value.start() == pair.begin { (pair.begin, pair.key_end) } else { (value.start(), value.end()) }
+}
+
+/// The key's value, if it is a `sym`.
+priv fn Pair.symbol(pair: Pair) -> Option<[u8]> {
+    let symbol = pair.key.as_symbol_node()?
+    if is_multiline(symbol) { .None } else { .Some(symbol.unescaped()) }
+}
+
+/// Whether Parser makes a quoted symbol a `dsym` because its content spans lines.
+priv fn is_multiline(symbol: prism.SymbolNode) -> bool {
+    if symbol.opening_loc().is_none() { return false }
+    let content = symbol.content_loc().as_slice()
+    std.bytes.find_byte_opt(content, '\n') is .Some(newline) && newline + 1 < content.len()
+}
+
+/// Whether the key is a Ruby keyword, which cannot be a value on its own.
+priv fn Pair.is_keyword(pair: Pair) -> bool {
+    let .Some(name) = pair.symbol() else { return false }
+    match std.text.from_utf8_lossy(name) {
+        "__ENCODING__" | "__FILE__" | "__LINE__" | "BEGIN" | "END" | "alias" | "and" | "begin" | "break" | "case" => true
+        "class" | "def" | "do" | "else" | "elsif" | "end" | "ensure" | "false" | "for" | "if" | "in" | "module" | "next" => true
+        "nil" | "not" | "or" | "redo" | "rescue" | "retry" | "return" | "self" | "super" | "then" | "true" | "undef" => true
+        "unless" | "until" | "when" | "while" | "yield" => true
+        _ => false
+    }
+}
+
+/// `on_hash`
+priv fn Configured.check_delimiters(cop: Configured, nodes: rn.cops.nodes.NodeIndex, hash: Hash, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) needs { rx.Cache } {
+    let .Some((rocket, message)) = cop.unwanted_delimiter(hash, source) else { return }
+    for i in 0..hash.pairs.len() {
+        let pair = hash.pairs[i]
+        if pair.has_rocket != rocket || (pair.is_omitted && pair.is_keyword()) { continue }
+        let edits = if rocket { with_label(nodes, hash, i, source) } else { with_rocket(pair, source) }
+        offenses.push(rn.offense.Offense.new(COP_NAME, message.clone(), pair.begin, pair.operator_end).corrected_by(move edits))
+    }
+}
+
+/// Whether the pairs to report are those with rockets, and the message.
+priv fn Configured.unwanted_delimiter(cop: Configured, hash: Hash, source: rn.source.SourceFile) -> Option<(bool, str)> needs { rx.Cache } {
+    if cop.forces_rockets(hash) { return .Some((false, MSG_HASH_ROCKETS)) }
+    match cop.style {
+        .Ruby19 => if hash.pairs.any({ pair => pair.has_rocket }) && cop.has_only_labels(hash, source) { .Some((true, MSG_19)) } else { .None }
+        .Ruby19NoMixedKeys => if cop.has_only_labels(hash, source) { .Some((true, MSG_19)) } else { .Some((false, MSG_NO_MIXED_KEYS)) }
+        // The first pair decides.
+        _ => .Some((cop.has_only_labels(hash, source) && !hash.pairs[0].has_rocket, MSG_NO_MIXED_KEYS))
+    }
+}
+
+/// Whether the style is `hash_rockets` or acts as it (`force_hash_rockets?`).
+priv fn Configured.forces_rockets(cop: Configured, hash: Hash) -> bool {
+    cop.style == .HashRockets || (cop.rockets_with_symbol_values && hash.pairs.any({ pair => pair.value.as_symbol_node() is .Some(symbol) && !is_multiline(symbol) }))
+}
+
+/// `sym_indices?`: whether every key can be a label.
+priv fn Configured.has_only_labels(cop: Configured, hash: Hash, source: rn.source.SourceFile) -> bool needs { rx.Cache } {
+    hash.pairs.all({ pair => cop.is_word_symbol(pair, source) })
+}
+
+/// `word_symbol_pair?` and `acceptable_19_syntax_symbol?`
+priv fn Configured.is_word_symbol(cop: Configured, pair: Pair, source: rn.source.SourceFile) -> bool needs { rx.Cache } {
+    if pair.key.kind() != .SymbolNode && pair.key.kind() != .InterpolatedSymbolNode { return false }
+    let text = source.text(pair.begin, pair.key_end)
+    let name = if text.starts_with(":") { text[1..] } else { text[..] }
+    if cop.rockets_for_non_alnum_endings && rx.ruby("[\\p{Alnum}\"']\\z", 0).find(name).is_none() { return false }
+    if rx.ruby("\\A[_a-z]\\w*[?!]?\\z", 1).find(name).is_some() { return true }
+    // Ruby 2.2 has `{ "a": 1 }`.
+    cop.target_ruby_version > 2.1 && ((name.starts_with("'") && name.ends_with("'")) || (name.starts_with("\"") && name.ends_with("\"")))
+}
+
+/// `autocorrect_ruby19`
+priv fn with_label(nodes: rn.cops.nodes.NodeIndex, hash: Hash, index: u64, source: rn.source.SourceFile) -> Vec<rn.offense.Edit> needs { rx.Cache } {
+    let pair = hash.pairs[index]
+    let begin = pair.begin
+    let end = rn.cops.util.range_help.space_right(source.raw, pair.operator_end, true)
+    let bytes: Vec<u8> = []
+    source.buffer_bytes(begin, end, mut bytes)
+    let text = std.text.from_utf8_lossy(bytes)
+    if rx.ruby("^:(.*\\S)\\s*=>\\s*$$", 0).captures(text) is .Some(groups) && groups.pos(0) is .Some(whole) && groups.pos(1) is .Some(key) {
+        let space = if touches_selector(nodes, hash) { " " } else { "" }
+        text = "${text[..whole.0]}${space}${text[key.0..key.1]}: ${text[whole.1..]}"
+    }
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(text))
+    if index > 0 || hash.has_braces() || !(hash.position().parent(nodes) is .Some(parent) && nodes.kind(parent.at.id) == .ReturnNode) { return [edit] }
+    // `return a: 1` is a syntax error.
+    let location = hash.node.location()
+    [rn.offense.Edit.insert(location.start(), std.bytes.of_str("{")), edit, rn.offense.Edit.insert(location.end(), std.bytes.of_str("}"))]
+}
+
+/// `argument_without_space?`: whether the hash comes right after the method's name,
+/// as in `puts:a => 1`.
+priv fn touches_selector(nodes: rn.cops.nodes.NodeIndex, hash: Hash) -> bool {
+    let .Some(arguments) = nodes.parent_node(hash.node.index()) else { return false }
+    let .Some(owner) = nodes.parent_node(arguments.index()) else { return false }
+    if arguments.kind() != .ArgumentsNode { return false }
+    owner.as_call_node() is .Some(call) && !call.is_safe_navigation() && call.message_loc() is .Some(selector) && selector.end() == hash.node.location().start()
+}
+
+/// `autocorrect_hash_rockets`
+priv fn with_rocket(pair: Pair, source: rn.source.SourceFile) -> Vec<rn.offense.Edit> {
+    let text = std.bytes.of_str(":")
+    source.buffer_bytes(pair.begin, pair.key_end, mut text)
+    text.push_str(" => ")
+    if pair.is_omitted { source.buffer_bytes(pair.begin, pair.key_end, mut text) }
+    let end = rn.cops.util.range_help.space_right(source.raw, pair.operator_end, !pair.is_omitted)
+    [rn.offense.Edit.replace(pair.begin, pair.key_end, move text), rn.offense.Edit.remove(pair.key_end, end)]
+}
+
+/// `HashShorthandSyntax`'s `on_pair` and `on_hash_for_mixed_shorthand`, for Ruby 3.1
+/// and up.
+priv fn Configured.check_shorthand(cop: Configured, nodes: rn.cops.nodes.NodeIndex, hash: Hash, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) needs { rx.Cache } {
+    if cop.shorthand == .Either || cop.target_ruby_version <= 3.0 || cop.enforces_rockets(hash, source) { return }
+    match cop.shorthand {
+        .Always => omit_values(nodes, hash, OMIT_HASH_VALUE_MSG, source, mut offenses)
+        .Never => include_values(hash, EXPLICIT_HASH_VALUE_MSG, source, mut offenses)
+        _ => {
+            if hash.pairs.any({ pair => !pair.is_omitted && needs_value(nodes, hash, pair, source.raw) }) {
+                include_values(hash, DO_NOT_MIX_EXPLICIT_VALUE_MSG, source, mut offenses)
+            } else if hash.pairs.any({ pair => pair.is_omitted }) {
+                omit_values(nodes, hash, DO_NOT_MIX_OMIT_VALUE_MSG, source, mut offenses)
+            } else if cop.shorthand == .Consistent { omit_values(nodes, hash, OMIT_HASH_VALUE_MSG, source, mut offenses) }
+        }
+    }
+}
+
+/// `hash_rockets_enforced?`: whether the hash is to have rockets, so no shorthand.
+priv fn Configured.enforces_rockets(cop: Configured, hash: Hash, source: rn.source.SourceFile) -> bool needs { rx.Cache } {
+    if cop.forces_rockets(hash) { return true }
+    match cop.style {
+        .NoMixedKeys => hash.pairs[0].has_rocket || !cop.has_only_labels(hash, source)
+        .Ruby19NoMixedKeys => !cop.has_only_labels(hash, source)
+        _ => false
+    }
+}
+
+/// Reports the values that could be left out.
+priv fn omit_values(nodes: rn.cops.nodes.NodeIndex, hash: Hash, message: str, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    for pair in hash.pairs {
+        if pair.is_omitted || needs_value(nodes, hash, pair, source.raw) { continue }
+        let replacement: Vec<u8> = []
+        source.buffer_bytes(pair.begin, pair.key_end, mut replacement)
+        replacement.push(':')
+        let missing: Option<(u64, u64, bool)> = if hash.has_braces() { .None } else { parentheses(nodes, hash, pair, source.raw) }
+        let edits: Vec<rn.offense.Edit> = []
+        if missing is .Some((open, first, _)) { edits.push(rn.offense.Edit.replace(open, first, std.bytes.of_str("("))) }
+        edits.push(rn.offense.Edit.replace(pair.begin, pair.end, move replacement))
+        if missing is .Some((_, _, true)) { edits.push(rn.offense.Edit.insert(hash.node.location().end(), std.bytes.of_str(")"))) }
+        let (begin, end) = pair.value_range()
+        offenses.push(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by(move edits))
+    }
+}
+
+/// Reports the values that are left out.
+priv fn include_values(hash: Hash, message: str, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    for pair in hash.pairs {
+        if !pair.is_omitted || pair.is_keyword() { continue }
+        let replacement: Vec<u8> = []
+        source.buffer_bytes(pair.begin, pair.key_end, mut replacement)
+        replacement.push_str(": ")
+        source.buffer_bytes(pair.begin, pair.key_end, mut replacement)
+        let (begin, end) = pair.value_range()
+        offenses.push(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by([rn.offense.Edit.replace(pair.begin, pair.end, move replacement)]))
+    }
+}
+
+/// `require_hash_value?`
+priv fn needs_value(nodes: rn.cops.nodes.NodeIndex, hash: Hash, pair: Pair, raw: [u8]) -> bool {
+    let key = pair.key_source(raw)
+    if pair.symbol().is_none() || !is_name(pair.value) || key != pair.value_source(raw) || key.ends_with(b"!") || key.ends_with(b"?") { return true }
+    is_in_modifier(nodes, hash)
+}
+
+/// Whether a value is a `send` or `lvar`.
+priv fn is_name(value: prism.Node) -> bool {
+    match value.kind() {
+        .LocalVariableReadNode | .ItLocalVariableReadNode => true
+        _ => value.as_call_node() is .Some(call) && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none()
+    }
+}
+
+/// `require_hash_value_for_around_hash_literal?`: whether the hash is an argument
+/// without parentheses in something with a modifier, whose keyword a last `a:` would
+/// take for its value.
+priv fn is_in_modifier(nodes: rn.cops.nodes.NodeIndex, hash: Hash) -> bool {
+    if hash.has_braces() { return false }
+    let .Some(at) = dispatch(nodes, hash) else { return false }
+    if at.is_parenthesized(nodes) { return false }
+    while at.parent(nodes) is .Some(parent) {
+        if parent.at.is_modifier(nodes) { return true }
+        at = parent.at
+    }
+    false
+}
+
+/// `find_ancestor_method_dispatch_node`: the call, `super` or `yield` that the hash is
+/// an argument of.
+priv fn dispatch(nodes: rn.cops.nodes.NodeIndex, hash: Hash) -> Option<parser_tree.Position> {
+    let at = hash.position().parent(nodes)?.at
+    match at.kind(nodes) {
+        .Call => {
+            let method = nodes.node(at.id).as_call_node()?.name().as_slice()
+            if method == b"[]" || method == b"[]=" { .None } else { .Some(at) }
+        }
+        .KeywordCall => .Some(at)
+        _ => .None
+    }
+}
+
+/// `def_node_that_require_parentheses`: where the parentheses go that the call needs
+/// once a value is left out: `(` over the space before the first argument, and
+/// whether `)` goes after the hash.
+priv fn parentheses(nodes: rn.cops.nodes.NodeIndex, hash: Hash, pair: Pair, raw: [u8]) -> Option<(u64, u64, bool)> {
+    let last = hash.pairs[hash.pairs.len() - 1]
+    if last.key_source(raw) != last.value_source(raw) { return .None }
+    let at = dispatch(nodes, hash)?
+    let node = nodes.node(at.id)
+    let (selector, arguments, passes_block) = if node.as_call_node() is .Some(call) {
+        if rn.cops.util.assignment.is_setter(call.name().as_slice()) { return .None }
+        (call.message_loc()?, call.arguments()?, rn.shapes.literal_block(call).is_none() && call.block().is_some())
+    } else if node.as_super_node() is .Some(call) {
+        (call.keyword_loc(), call.arguments()?, call.block() is .Some(block) && block.kind() == .BlockArgumentNode)
+    } else {
+        let call = node.as_yield_node()?
+        (call.keyword_loc(), call.arguments()?, false)
+    }
+    let args = arguments.arguments()
+    if passes_block || args.last()?.index() != hash.node.index() || at.is_parenthesized(nodes) { return .None }
+    let parent = at.parent(nodes)
+    if parent is .Some(parent) && parent.at.is_parenthesized(nodes) { return .None }
+    if is_last_expression(nodes, at) && !(parent is .Some(parent) && takes_parentheses(parent.at.kind(nodes))) { return .None }
+    .Some((selector.end(), args.at(0).location().start(), pair.begin == last.begin || is_same(pair, last, raw)))
+}
+
+
+/// `last_expression?`
+priv fn is_last_expression(nodes: rn.cops.nodes.NodeIndex, at: parser_tree.Position) -> bool {
+    let above = at.parent(nodes)
+    if above is .Some(parent) && parent.followed { return false }
+    while above is .Some(parent) {
+        if parent.at.kind(nodes) == .Assignment {
+            let .Some(around) = parent.at.parent(nodes) else { return true }
+            return if around.at.kind(nodes) == .Assignment { is_last_expression(nodes, around.at) } else { !around.followed }
+        }
+        above = parent.at.parent(nodes)
+    }
+    true
+}
+
+/// `requires_parentheses_context?` of a node whose parent has this kind.
+priv fn takes_parentheses(parent: parser_tree.Kind) -> bool {
+    match parent {
+        .Call | .KeywordCall | .Conditional => true
+        _ => false
+    }
+}
+
+/// Whether two pairs are `==`, one of them being `a: a`.
+priv fn is_same(a: Pair, b: Pair, raw: [u8]) -> bool {
+    let (.Some(x), .Some(y)) = (a.symbol(), b.symbol()) else { return false }
+    x == y && a.value.kind() == b.value.kind() && is_name(a.value) && is_name(b.value) && a.value_source(raw) == b.value_source(raw)
+}

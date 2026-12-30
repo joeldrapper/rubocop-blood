@@ -1,0 +1,122 @@
+namespace rn.cops.style_self_assignment
+
+pub const COP_NAME: str = "Style/SelfAssignment"
+
+pub const OPS: [[u8]; 11] = [b"+", b"-", b"*", b"**", b"/", b"%", b"^", b"<<", b">>", b"|", b"&"]
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSelfAssignment), notes: "no options; zero diffs: spec corpus, full corpus (src + default), autocorrect -a/-A incl. rubocop spec suite" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleSelfAssignment(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.LocalVariableWriteNode, prism.Kind.InstanceVariableWriteNode, prism.Kind.ClassVariableWriteNode]) {
+        if assignment(nodes.node(id)) is .Some(write) && check(write, file.source.raw) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// An `lvasgn`, `ivasgn` or `cvasgn`.
+@derive(Copy)
+struct Assignment {
+    node: prism.Location
+    name: [u8]
+    operator: prism.Location
+    value: prism.Node
+}
+
+priv fn assignment(node: prism.Node) -> Option<Assignment> {
+    match node.kind() {
+        .LocalVariableWriteNode => {
+            let write = node.as_local_variable_write_node()?
+            .Some(Assignment { node: node.location(), name: write.name().as_slice(), operator: write.operator_loc(), value: write.value() })
+        }
+        .InstanceVariableWriteNode => {
+            let write = node.as_instance_variable_write_node()?
+            .Some(Assignment { node: node.location(), name: write.name().as_slice(), operator: write.operator_loc(), value: write.value() })
+        }
+        _ => {
+            let write = node.as_class_variable_write_node()?
+            .Some(Assignment { node: node.location(), name: write.name().as_slice(), operator: write.operator_loc(), value: write.value() })
+        }
+    }
+}
+
+priv fn check(write: Assignment, src: [u8]) -> Option<rn.offense.Offense> {
+    let (op, operand) = shorthand(unparenthesized(write.value), write.name)?
+    let corrector = rn.corrector.Corrector.new(src.len())
+    let value = write.value.location()
+    let _ = corrector.insert_before(write.operator.start(), write.operator.end(), op)
+    let _ = corrector.replace(value.start(), value.end(), operand.as_slice())
+    let message = "Use self-assignment shorthand `${std.text.from_utf8_lossy(op)}=`."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, write.node.start(), write.node.end()).corrected_with(move corrector))
+}
+
+/// The operator and the other operand when `rhs` is `name <op> operand`.
+priv fn shorthand(rhs: prism.Node, name: [u8]) -> Option<([u8], prism.Location)> {
+    match rhs.kind() {
+        .CallNode => {
+            let call = rhs.as_call_node()?
+            let method = call.name().as_slice()
+            if call.is_safe_navigation() || !std.slice.any(OPS, { op => op == method }) { return .None }
+            if !reads(call.receiver()?, name) { return .None }
+            // Its only Parser argument, which may be a block pass.
+            let operand: Option<prism.Node> = if call.block() is .Some(block) {
+                if block.kind() != .BlockArgumentNode || call.arguments().is_some() { return .None }
+                .Some(block)
+            } else {
+                let list = call.arguments()?.arguments()
+                if list.len() != 1 { return .None }
+                .Some(list.at(0))
+            }
+            .Some((method, operand?.location()))
+        }
+        .AndNode => {
+            let both = rhs.as_and_node()?
+            let op = both.operator_loc().as_slice()
+            if op != b"&&" || !reads(both.left(), name) { return .None }
+            .Some((op, both.right().location()))
+        }
+        .OrNode => {
+            let either = rhs.as_or_node()?
+            let op = either.operator_loc().as_slice()
+            if op != b"||" || !reads(either.left(), name) { return .None }
+            .Some((op, either.right().location()))
+        }
+        _ => .None
+    }
+}
+
+/// `unparenthesized`: strips Parser `begin`s with exactly one child.
+priv fn unparenthesized(node: prism.Node) -> prism.Node {
+    let node = node
+    while node.as_parentheses_node() is .Some(parens) {
+        let .Some(body) = parens.body() else { break }
+        if body.as_statements_node() is .Some(statements) {
+            let list = statements.body()
+            if list.len() != 1 { break }
+            node = list.at(0)
+        } else {
+            node = body
+        }
+    }
+    node
+}
+
+/// Whether `node` reads the variable `name`, whose sigil tells its type.
+priv fn reads(node: prism.Node, name: [u8]) -> bool {
+    match node.kind() {
+        .LocalVariableReadNode => node.as_local_variable_read_node() is .Some(read) && read.name().as_slice() == name
+        .InstanceVariableReadNode => node.as_instance_variable_read_node() is .Some(read) && read.name().as_slice() == name
+        .ClassVariableReadNode => node.as_class_variable_read_node() is .Some(read) && read.name().as_slice() == name
+        _ => false
+    }
+}

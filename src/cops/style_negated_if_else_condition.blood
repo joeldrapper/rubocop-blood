@@ -1,0 +1,171 @@
+namespace rn.cops.style_negated_if_else_condition
+
+pub const COP_NAME: str = "Style/NegatedIfElseCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleNegatedIfElseCondition), status: rn.cops.Status.Verified, notes: "verified 0 diffs: spec corpus (28), 5 default repos (115), Enabled/TargetRubyVersion 2.7/3.4/SafeAutoCorrect:false variants on rails/discourse/mastodon, -a/-A acdiff on specs+rails/mastodon/sinatra+variants, edge files (CRLF, BOM, multibyte, tabs, heredocs, comments, &., _1/it, unless/then/;, begin unwrapping, directives); upstream NoMethodError/ClobberingError reproduced" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleNegatedIfElseCondition(Box.new(Configured { safe: options.corrects_safely() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `safe_autocorrect?`.
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let source = file.source
+    let offenses: Vec<rn.offense.Offense> = []
+    // `@corrected_nodes`: the end of the last one corrected, inside which
+    // nothing else is.
+    let corrected_to: u32 = 0
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        let .Some(branches) = Branches.of(nodes.node(id)) else { continue }
+        let .Some(negation) = Negation.of(branches.condition) else { continue }
+        let (begin, end) = (branches.begin, branches.end)
+        let message = "Invert the negated condition and swap the ${if branches.is_ternary { "ternary" } else { "if-else" }} branches."
+        let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+        offense.correction_safe = cop.safe
+        if id >= corrected_to && file.enabled_lines(COP_NAME, begin, end) {
+            let .Some(inverted) = negation.inverted(source) else {
+                raise(file, begin, "NoMethodError", "undefined method `source' for nil")
+                continue
+            }
+            let .Ok(corrector) = branches.autocorrect(negation.range, inverted, source) else {
+                raise(file, begin, "Parser::ClobberingError", "Parser::Source::TreeRewriter detected clobbering")
+                continue
+            }
+            offense = offense.corrected_with(move corrector)
+            corrected_to = nodes.end(id)
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// An exception raised by `on_if` for the node starting at `begin`.
+priv fn raise(file: rn.cops.FileContext, begin: u64, class: str, message: str) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(begin)
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: class.clone(), message: message.clone() })
+}
+
+/// An `if`, `unless` or ternary with an else branch.
+@derive(Copy)
+struct Branches {
+    begin: u64
+    end: u64
+    is_ternary: bool
+    condition: prism.Node
+    then: Option<prism.Location>
+    if_branch: Option<prism.Node>
+    /// `else`, or the `:` of a ternary.
+    else_keyword: prism.Location
+    else_branch: prism.Node
+    end_keyword: Option<prism.Location>
+}
+
+/// `if_else?`, without `elsif` and with something after the `else`.
+priv fn Branches.of(node: prism.Node) -> Option<Branches> {
+    let (begin, end) = (node.location().start(), node.location().end())
+    if node.as_unless_node() is .Some(n) {
+        let clause = n.else_clause()?
+        return .Some(Branches { begin, end, is_ternary: false, condition: n.predicate(), then: n.then_keyword_loc(), if_branch: first_of(n.statements()), else_keyword: clause.else_keyword_loc(), else_branch: first_of(clause.statements())?, end_keyword: n.end_keyword_loc() })
+    }
+    let n = node.as_if_node()?
+    let clause = n.subsequent()?.as_else_node()?
+    let is_ternary = n.if_keyword_loc().is_none()
+    if n.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif" { return .None }
+    .Some(Branches { begin, end, is_ternary, condition: n.predicate(), then: n.then_keyword_loc(), if_branch: first_of(n.statements()), else_keyword: clause.else_keyword_loc(), else_branch: first_of(clause.statements())?, end_keyword: n.end_keyword_loc() })
+}
+
+priv fn first_of(statements: Option<prism.StatementsNode>) -> Option<prism.Node> { statements?.body().first() }
+
+/// `!x`, `x != y` or `x !~ y`.
+@derive(Copy)
+struct Negation {
+    call: prism.CallNode
+    range: prism.Location
+}
+
+/// `negated_condition?`, but not `double_negation?`.
+priv fn Negation.of(condition: prism.Node) -> Option<Negation> {
+    let node = without_begin(condition)?
+    let call = rn.shapes.plain_send(node)?
+    let name = call.name().as_slice()
+    let count = rn.cops.util.arguments.count(call)
+    if count >= 2 { return .None }
+    if name == b"!" {
+        let operand = rn.shapes.plain_send(call.receiver()?)
+        if count == 0 && operand is .Some(inner) && inner.name().as_slice() == b"!" && rn.cops.util.arguments.count(inner) == 0 { return .None }
+    } else if name != b"!=" && name != b"!~" { return .None }
+    .Some(Negation { call, range: node.location() })
+}
+
+/// `unwrap_begin_nodes`: through `begin`/`kwbegin`, first child each time.
+priv fn without_begin(node: prism.Node) -> Option<prism.Node> {
+    let node = node
+    loop {
+        if node.as_parentheses_node() is .Some(parens) {
+            node = parens.body()?
+            if node.as_statements_node() is .Some(statements) { node = statements.body().first()? }
+        } else if node.as_begin_node() is .Some(body) {
+            // Prism wraps implicit rescues, which are no `kwbegin`; an explicit
+            // one holds a single `rescue` or `ensure`.
+            if body.begin_keyword_loc().is_none() || body.rescue_clause().is_some() || body.ensure_clause().is_some() { return .Some(node) }
+            node = first_of(body.statements())?
+        } else { return .Some(node) }
+    }
+}
+
+
+/// The condition without its negation; `None` for a comparison without an
+/// argument, on which upstream raises.
+priv fn Negation.inverted(negation: Negation, source: rn.source.SourceFile) -> Option<str> {
+    let call = negation.call
+    let receiver = match call.receiver() {
+        .Some(node) => text_of(node.location(), source)
+        .None => ""
+    }
+    let name = call.name().as_slice()
+    if name == b"!" { return .Some(move receiver) }
+    let argument = match call.arguments() {
+        .Some(arguments) => arguments.arguments().at(0)
+        .None => call.block()?
+    }
+    .Some("${receiver} ${if name == b"!=" { "==" } else { "=~" }} ${text_of(argument.location(), source)}")
+}
+
+priv fn text_of(range: prism.Location, source: rn.source.SourceFile) -> str { source.text(range.start(), range.end()).clone() }
+
+/// `correct_negated_condition` and `swap_branches`.
+priv fn Branches.autocorrect(branches: Branches, negated: prism.Location, inverted: str, source: rn.source.SourceFile) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    corrector.replace(negated.start(), negated.end(), inverted)?
+    let .Some(if_branch) = branches.if_branch else {
+        let removal = rn.shapes.whole_lines_removal(source.raw, branches.else_keyword.start(), branches.else_keyword.end())
+        corrector.remove(removal.begin, removal.end)?
+        return .Ok(move corrector)
+    }
+    let (first, second) = if branches.is_ternary {
+        ((if_branch.location().start(), if_branch.location().end()), (branches.else_branch.location().start(), branches.else_branch.location().end()))
+    } else {
+        ((branches.head_end(source.raw), branches.else_keyword.start()), (branches.else_keyword.end(), branches.body_end()))
+    }
+    corrector.replace(first.0, first.1, source.text(second.0, second.1))?
+    corrector.replace(second.0, second.1, source.text(first.0, first.1))?
+    .Ok(move corrector)
+}
+
+/// The end of `loc.begin` (`then`, or a `;` right after the condition), else of
+/// the condition.
+priv fn Branches.head_end(branches: Branches, raw: [u8]) -> u64 {
+    if branches.then is .Some(then) { return then.end() }
+    let end = branches.condition.location().end()
+    if rn.cops.util.semicolon.after(raw, end, false) is .Some(semicolon) { semicolon + 1 } else { end }
+}
+
+priv fn Branches.body_end(branches: Branches) -> u64 { if branches.end_keyword is .Some(keyword) { keyword.start() } else { branches.end } }

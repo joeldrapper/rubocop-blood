@@ -1,0 +1,97 @@
+namespace rn.cops.style_keyword_arguments_merging
+
+pub const COP_NAME: str = "Style/KeywordArgumentsMerging"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleKeywordArgumentsMerging), notes: "verified 0 diffs: spec corpus, 5 default repos, enabled config on 3 repos, -a/-A acdiff (spec + rails/mastodon/sinatra + config), edge files (CRLF/BOM/multibyte/tabs/heredoc/comments/&./_1/it/index forms/directives, Ruby 2.7 + 3.4)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleKeywordArgumentsMerging(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.AssocSplatNode) {
+        if merge_kwargs(nodes, id) is .Some(merge) && offense(merge, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+@derive(Copy)
+struct Merge {
+    call: prism.CallNode
+    /// The `**` that the correction replaces.
+    kwsplat: prism.Location
+}
+
+/// `merge_kwargs?`: the `merge` under the splat `id`, if that splat opens the last
+/// argument of a `send`.
+priv fn merge_kwargs(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Merge> {
+    let call = nodes.node(id).as_assoc_splat_node()?.value()?.as_call_node()?
+    if call.is_safe_navigation() || call.name().as_slice() != b"merge" || call.block().is_some() { return .None }
+    let hash = nodes.parent(id)?
+    let arguments = nodes.parent(hash)?
+    let send = nodes.parent(arguments)?
+    let opens_last = id == hash + 1 && nodes.end(hash) == nodes.end(arguments)
+    if !opens_last || nodes.kind(arguments) != .ArgumentsNode || !is_plain_send(nodes.node(send)) { return .None }
+
+    // `on_kwsplat` asks this of each `**` in a hash right below the send, the
+    // receiver included, and the first one gets the offense.
+    let kwsplat: Option<prism.Node> = .None
+    if arguments != send + 1 { kwsplat = first_kwsplat(nodes.node(send + 1)) }
+    let given = nodes.node(arguments).as_arguments_node()?.arguments()
+    for i in 0..given.len() {
+        if kwsplat.is_some() { break }
+        kwsplat = first_kwsplat(given.at(i))
+    }
+    .Some(Merge { call, kwsplat: kwsplat?.location() })
+}
+
+/// Whether Parser makes a `send` of the node (no `csend`), one without a `&block`
+/// after its arguments.
+priv fn is_plain_send(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return !call.is_safe_navigation() && (call.block().is_none() || rn.shapes.literal_block(call).is_some()) }
+    if node.as_index_operator_write_node() is .Some(write) { return !write.is_safe_navigation() && write.block().is_none() }
+    if node.as_index_and_write_node() is .Some(write) { return !write.is_safe_navigation() && write.block().is_none() }
+    if node.as_index_or_write_node() is .Some(write) { return !write.is_safe_navigation() && write.block().is_none() }
+    node.as_index_target_node() is .Some(target) && !target.is_safe_navigation() && target.block().is_none()
+}
+
+/// The first `kwsplat` of a hash. A nameless `**` is none.
+priv fn first_kwsplat(node: prism.Node) -> Option<prism.Node> {
+    let elements = if node.as_hash_node() is .Some(hash) { hash.elements() } else { node.as_keyword_hash_node()?.elements() }
+    elements.find { element => element.as_assoc_splat_node() is .Some(splat) && splat.value().is_some() }
+}
+
+priv fn offense(merge: Merge, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let (begin, end) = (merge.call.location().start(), merge.call.location().end())
+    let offense = rn.offense.Offense.new(COP_NAME, "Provide additional arguments directly rather than using `merge`.", begin, end)
+    if !file.enabled_lines(COP_NAME, begin, end) { return .Some(move offense) }
+
+    let source = file.source
+    let at = merge.kwsplat.start()
+    let .Some(receiver) = merge.call.receiver() else {
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(rn.cops.util.line0(source, at) + 1), column: .Some(rn.cops.util.column(source, at)), class: "NoMethodError", message: "undefined method `source' for nil" })
+        return .None
+    }
+    let text = "**${source.text(receiver.location().start(), receiver.location().end())}, "
+    if merge.call.arguments() is .Some(arguments) {
+        let list = arguments.arguments()
+        for i in 0..list.len() {
+            let argument = list.at(i)
+            let (from, to) = (argument.location().start(), argument.location().end())
+            if i > 0 { text.push(", ") }
+            match argument.kind() {
+                .HashNode => text.push(source.text(from + 1, to - 1))
+                .KeywordHashNode => text.push(source.text(from, to))
+                _ => text.push("**${source.text(from, to)}")
+            }
+        }
+    }
+    .Some((move offense).corrected_by([rn.offense.Edit.replace(at, merge.kwsplat.end(), std.bytes.of_str(text))]))
+}

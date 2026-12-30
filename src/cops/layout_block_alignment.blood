@@ -1,0 +1,311 @@
+namespace rn.cops.layout_block_alignment
+
+pub const COP_NAME: str = "Layout/BlockAlignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutBlockAlignment), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g14, 50 offenses), full spec suite (88), 10 corpus variants (218), start_of_block/start_of_line and TargetRubyVersion 3.4 on the default repos, edge cases under all 3 styles x Ruby 2.7/3.4 x IndentationStyle spaces/tabs (do/end and braces, chains, end.method, blocks as args/in brackets, every assignment/op-assign/masgn form, &., numblock/itblock, lambdas, super/zsuper, heredoc args, rescue/ensure, endless defs, CRLF, ISO-8859-1, Shift_JIS, binary, multibyte before the block)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let name = options.str("EnforcedStyleAlignWith") ?? "nil"
+    let style: Style = match name {
+        "either" => .Either
+        "start_of_block" => .StartOfBlock
+        "start_of_line" => .StartOfLine
+        _ => return .Err("unsupported EnforcedStyleAlignWith $name")
+    }
+    // `style` raises unless the style is in `SupportedStylesAlignWith`.
+    if !options.strings("SupportedStylesAlignWith").any({ supported => supported == name }) { return .Err("EnforcedStyleAlignWith $name not supported") }
+
+    .Ok(.LayoutBlockAlignment(Box.new(Configured { style, uses_tabs: rn.cops.mixins.alignment.using_tabs(config) })))
+}
+
+@derive(Copy, Eq)
+priv enum Style {
+    Either
+    StartOfBlock
+    StartOfLine
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    uses_tabs: bool
+}
+
+/// `on_block`, `on_numblock` and `on_itblock`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
+    let checker = Checker { cop, file, source: file.source, nodes: file.nodes() }
+    [offense for id in checker.nodes.ids_of_any([.BlockNode, .LambdaNode]) if checker.check(id) is .Some(offense)]
+}
+
+/// A block as Parser has it, around its call.
+@derive(Copy)
+priv struct Block {
+    id: u32
+    start: u64
+    /// `do` or `{`.
+    open: u64
+    /// `end` or `}`.
+    close: u64
+    close_end: u64
+}
+
+/// What an `end` is aligned with: a node, or the left-hand side of one.
+@derive(Copy)
+priv struct Start {
+    begin: u64
+    end: u64
+}
+
+@derive(Copy)
+priv struct Checker {
+    cop: view Configured
+    file: view rn.cops.FileContext
+    source: view rn.source.SourceFile
+    nodes: rn.cops.nodes.NodeIndex
+}
+
+priv fn Checker.block(checker: Checker, id: u32) -> Option<Block> {
+    let node = checker.nodes.node(id)
+    if node.as_lambda_node() is .Some(lambda) {
+        return .Some(Block { id, start: node.location().start(), open: lambda.opening_loc().start(), close: lambda.closing_loc().start(), close_end: lambda.closing_loc().end() })
+    }
+    let block = node.as_block_node()?
+    let call = checker.nodes.parent(id)?
+    .Some(Block { id: call, start: checker.nodes.node(call).location().start(), open: block.opening_loc().start(), close: block.closing_loc().start(), close_end: block.closing_loc().end() })
+}
+
+/// `check_block_alignment`.
+priv fn Checker.check(checker: Checker, id: u32) -> Option<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
+    let block = checker.block(id)?
+    let source = checker.source
+    if !rn.cops.util.begins_its_line(source, block.close) { return .None }
+    let style = checker.cop.style
+    let index = source.line_index()
+    let target = checker.end_align_target(block.id)
+    let start = if style == .StartOfLine { checker.start_of_line(target) } else { checker.start(target) }
+    let (line, column) = index.line_col(start.begin)
+    let (close_line, close_column) = index.line_col(block.close)
+    if column == close_column && style != .StartOfBlock { return .None }
+
+    // `compute_do_source_line_column`.
+    let anchor = checker.do_line_anchor(block)
+    let anchor_line = rn.cops.util.line_start_of(source, anchor)
+    let indentation = rn.cops.mixins.alignment.line_indentation(source, anchor)
+    if style != .StartOfLine && (close_column == indentation || (style == .Either && close_column == rn.cops.mixins.alignment.line_indentation(source, block.open))) { return .None }
+
+    let current = source.quote(block.close, block.close_end)
+    let do_line = source.quote(anchor_line + indentation, rn.cops.util.line_end_of(source.raw, anchor_line))
+    let do_line_number = index.line_col(anchor).0
+    let preferred = source.quote(start.begin, start.end)
+    let message = "`${current.text}` at $close_line, $close_column is not aligned with "
+    message.push(if style == .StartOfBlock { "`${do_line.text}` at $do_line_number, $indentation" } else { "`${preferred.text}` at $line, $column" })
+    // `alt_start_msg`.
+    let has_alternative = style == .Either && (line != do_line_number || column != indentation)
+    if has_alternative { message.push(" or `${do_line.text}` at $do_line_number, $indentation") }
+    message.push(".")
+    let quotes: Vec<rn.source.Quote> = [move current]
+    if style != .StartOfBlock { quotes.push(move preferred) }
+    if style == .StartOfBlock || has_alternative { quotes.push(move do_line) }
+    let state = rn.source.Quote.state_of(quotes, rn.rstring.State.FORMATTED_BINARY)
+    let offense = rn.offense.Offense.new(COP_NAME, message, block.close, block.close_end).with_message_state(state)
+
+    let corrector = if style == .StartOfBlock { checker.align_close(block, anchor, indentation) } else {
+        let begin = checker.start_of_line(target).begin
+        checker.align_close(block, begin, rn.cops.util.column(source, begin))
+    }
+    if corrector.is_empty() { .Some(move offense) } else { .Some(offense.corrected_with(move corrector)) }
+}
+
+/// `block_end_align_target`: the outermost node the block's value goes straight
+/// to, all starting on one line.
+priv fn Checker.end_align_target(checker: Checker, block: u32) -> u32 {
+    let at = block
+    while checker.align_target_around(at) is .Some(parent) {
+        let node = checker.nodes.node(parent)
+        if node.kind() != .MultiWriteNode && rn.cops.util.line0(checker.source, node.location().start()) != rn.cops.util.line0(checker.source, checker.nodes.node(at).location().start()) { break }
+        at = parent
+        // Parser has a block around this call, which is no target.
+        if has_literal_block(node) { break }
+    }
+    at
+}
+
+priv fn has_literal_block(node: prism.Node) -> bool { node.as_call_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode }
+
+/// The Parser parent of a node, if `block_end_align_target?`.
+priv fn Checker.align_target_around(checker: Checker, id: u32) -> Option<u32> {
+    let nodes = checker.nodes
+    let parent = nodes.parent(id)?
+    if nodes.kind(parent) == .StatementsNode {
+        // The only statement of a method is its body.
+        let owner = nodes.parent(parent)?
+        return if nodes.kind(owner) == .DefNode && nodes.end(parent + 1) == nodes.end(parent) { .Some(owner) } else { .None }
+    }
+    let is_argument = nodes.kind(parent) == .ArgumentsNode
+    if is_argument { parent = nodes.parent(parent)? }
+    let node = nodes.node(parent)
+    let is_target = match node.kind() {
+        .SplatNode | .AndNode | .OrNode => true
+        // The `=~` of a `match_with_lvasgn` is not entered.
+        .CallNode => {
+            let call = node.as_call_node()?
+            let name = call.name().as_slice()
+            nodes.entered(parent) && (call.is_attribute_write() || (!call.is_safe_navigation() && (name == b"<<" || (!is_argument && name != b"[]"))))
+        }
+        .CallTargetNode => !node.as_call_target_node()?.is_safe_navigation()
+        .IndexTargetNode => !is_argument && !node.as_index_target_node()?.is_safe_navigation()
+        .CallOperatorWriteNode => is_value(node, id) || !node.as_call_operator_write_node()?.is_safe_navigation()
+        .CallOrWriteNode => is_value(node, id) || !node.as_call_or_write_node()?.is_safe_navigation()
+        .CallAndWriteNode => is_value(node, id) || !node.as_call_and_write_node()?.is_safe_navigation()
+        _ => is_value(node, id)
+    }
+    if is_target { .Some(parent) } else { .None }
+}
+
+priv fn is_value(node: prism.Node, id: u32) -> bool { rn.cops.util.assignment.assigned_value(node) is .Some(value) && value.index() == id }
+
+/// `find_lhs_node`: the left-hand side of an `op_asgn` or `masgn`, or the node.
+/// Only its first line is wanted, which a block does not end on.
+priv fn Checker.start(checker: Checker, id: u32) -> Start {
+    let node = checker.nodes.node(id)
+    let begin = node.location().start()
+    let end = rn.cops.util.line_end_of(checker.source.raw, begin)
+    if left_hand_side_end(checker.source.raw, node) is .Some(side) { end = std.num.min(end, side) }
+    Start { begin, end }
+}
+
+priv fn left_hand_side_end(raw: [u8], node: prism.Node) -> Option<u64> {
+    if node.as_multi_write_node() is .Some(write) {
+        if write.rparen_loc() is .Some(close) { return .Some(close.end()) }
+        if write.rights().last() is .Some(target) { return .Some(target.location().end()) }
+        if write.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { return .Some(rest.location().end()) }
+        return .Some(write.lefts().last()?.location().end())
+    }
+    let assignment = rn.cops.util.assignment.Assignment.of(node)?
+    if !assignment.is_operation { return .None }
+    let end = assignment.operator.start()
+    while rn.cops.util.is_space(raw[end - 1]) || raw[end - 1] == '\\' { end -= 1 }
+    .Some(end)
+}
+
+/// `start_for_line_node`: the outermost node starting on the line of the target.
+priv fn Checker.start_of_line(checker: Checker, target: u32) -> Start {
+    let found = checker.start(target)
+    let line = rn.cops.util.line_start_of(checker.source, found.begin)
+    let child = target
+    while checker.nodes.parent(child) is .Some(parent) {
+        let around = checker.starts_around(parent, child)
+        if around.part is .Some(begin) {
+            if begin < line { return found }
+            found = Start { begin, end: rn.cops.util.line_end_of(checker.source.raw, begin) }
+        }
+        if around.is_node {
+            if checker.nodes.node(parent).location().start() < line { return found }
+            found = checker.start(parent)
+        }
+        child = parent
+    }
+    found
+}
+
+/// The nodes Parser has for a Prism parent and around the child: one for a part
+/// of it, starting here, and one for the parent itself.
+@derive(Copy)
+priv struct Around {
+    part: Option<u64>
+    is_node: bool
+}
+
+priv fn Checker.starts_around(checker: Checker, parent: u32, child: u32) -> Around {
+    let nodes = checker.nodes
+    let node = nodes.node(parent)
+    match node.kind() {
+        .ProgramNode | .ArgumentsNode | .ParametersNode | .BlockNode | .ElseNode | .EnsureNode | .ImplicitNode | .ShareableConstantNode => Around { part: .None, is_node: false }
+        // The `=~` of a `match_with_lvasgn`.
+        .CallNode => Around { part: .None, is_node: nodes.entered(parent) }
+        // Several statements are a `begin`.
+        .StatementsNode => Around { part: if nodes.end(parent + 1) != nodes.end(parent) && !checker.is_plain_body(parent) { .Some(node.location().start()) } else { .None }, is_node: false }
+        .BeginNode => {
+            let .Some(body) = node.as_begin_node() else { return Around { part: .None, is_node: true } }
+            // Its `rescue` and `ensure` nodes are around the statements.
+            let has_node = body.ensure_clause().is_some() || body.rescue_clause().is_some()
+            let first = if body.statements() is .Some(statements) { statements.location().start() } else if body.rescue_clause() is .Some(clause) { clause.keyword_loc().start() } else if body.ensure_clause() is .Some(clause) { clause.ensure_keyword_loc().start() } else { 0 }
+            Around { part: if has_node { .Some(first) } else { .None }, is_node: body.begin_keyword_loc().is_some() }
+        }
+        // Clauses are next to each other, not inside of the one before.
+        .RescueNode => Around { part: if nodes.kind(child) == .RescueNode { .None } else { .Some(node.location().start()) }, is_node: false }
+        .RescueModifierNode => {
+            let is_value = nodes.end(child) == nodes.end(parent)
+            Around { part: if is_value && node.as_rescue_modifier_node() is .Some(modifier) { .Some(modifier.keyword_loc().start()) } else { .None }, is_node: true }
+        }
+        _ => Around { part: .None, is_node: true }
+    }
+}
+
+/// Whether the statements belong to a node of Parser's that has several, as
+/// `(a; b)`, `#{a; b}` and a `begin` without clauses do.
+priv fn Checker.is_plain_body(checker: Checker, statements: u32) -> bool {
+    let .Some(owner) = checker.nodes.parent(statements) else { return false }
+    let node = checker.nodes.node(owner)
+    if node.as_begin_node() is .Some(body) { return body.begin_keyword_loc().is_some() && body.rescue_clause().is_none() && body.ensure_clause().is_none() && body.else_clause().is_none() }
+    node.kind() is .ParenthesesNode | .EmbeddedStatementsNode
+}
+
+/// `do_line_anchor_loc`: where the `do` is, or the selector when the line of the
+/// `do` begins inside an argument.
+priv fn Checker.do_line_anchor(checker: Checker, block: Block) -> u64 needs { rn.tokens.lex.Lexer } {
+    let line = rn.cops.util.line_start_of(checker.source, block.open)
+    let first = line + rn.cops.mixins.alignment.line_indentation(checker.source, line)
+    if first <= block.start || !checker.is_in_argument(block.id, first) || !checker.is_in_parentheses(block.start, first) { return block.open }
+    if checker.nodes.node(block.id).as_call_node() is .Some(call) && call.message_loc() is .Some(selector) { selector.start() } else { block.start }
+}
+
+priv fn Checker.is_in_argument(checker: Checker, id: u32, at: u64) -> bool {
+    let node = checker.nodes.node(id)
+    let arguments: Vec<prism.Node> = if node.as_call_node() is .Some(call) { list(call.arguments()) } else if node.as_super_node() is .Some(call) { list(call.arguments()) } else if node.as_lambda_node() is .Some(lambda) { parameters(lambda) } else { [] }
+    arguments.any({ argument => argument.location().start() <= at && at < argument.location().end() })
+}
+
+priv fn list(arguments: Option<prism.ArgumentsNode>) -> Vec<prism.Node> { if arguments is .Some(node) { node.arguments().iter() } else { [] } }
+
+priv fn parameters(lambda: prism.LambdaNode) -> Vec<prism.Node> {
+    let .Some(node) = lambda.parameters() else { return [] }
+    let .Some(block) = node.as_block_parameters_node() else { return [] }
+    let found = if block.parameters() is .Some(list) { rn.cops.mixins.first_element_line_break.parameter_nodes(list) } else { [] }
+    for local in block.locals().iter() { found.push(local) }
+    move found
+}
+
+/// `inside_parentheses?`: more `(` and `[` than `)` and `]` from the start of the
+/// block to here.
+priv fn Checker.is_in_parentheses(checker: Checker, start: u64, at: u64) -> bool needs { rn.tokens.lex.Lexer } {
+    let tokens = checker.file.tokens()
+    let depth: i64 = 0
+    for index in (tokens.first_index_of(start) ?? tokens.len())..tokens.len() {
+        let token = tokens.sorted_at(index)
+        if token.begin >= at { break }
+        if token.left_parens() || token.left_bracket() { depth += 1 } else if token.right_parens() || token.right_bracket() { depth -= 1 }
+    }
+    depth > 0
+}
+
+/// `autocorrect`: moves the `end` to a column or, with tabs, gives it the blanks
+/// of the anchor's line.
+priv fn Checker.align_close(checker: Checker, block: Block, anchor: u64, column: u64) -> rn.corrector.Corrector {
+    let source = checker.source
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let line = rn.cops.util.line_start_of(source, block.close)
+    if checker.cop.uses_tabs && (checker.cop.style == .StartOfBlock || rn.cops.util.begins_its_line(source, anchor)) {
+        let from = rn.cops.util.line_start_of(source, anchor)
+        let blanks: Vec<u8> = []
+        source.buffer_bytes(from, from + rn.cops.mixins.alignment.line_indentation(source, anchor), mut blanks)
+        if source.raw[line..block.close] != blanks[..] { let _ = corrector.replace(line, block.close, blanks) }
+        return move corrector
+    }
+    let actual = rn.cops.util.column(source, block.close)
+    if column > actual { let _ = corrector.insert_before(block.close, block.close_end, " ".repeat(column - actual)) }
+    if column < actual { let _ = corrector.remove(block.close - (actual - column), block.close) }
+    move corrector
+}

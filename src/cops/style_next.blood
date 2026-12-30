@@ -1,0 +1,262 @@
+namespace rn.cops.style_next
+
+pub const COP_NAME: str = "Style/Next"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleNext), status: rn.cops.Status.Verified, notes: "0 diffs: copdiff spec+repos (502), difftest repos and full spec suite, autocorrect -a/-A (repos, spec mini corpus); scratch configs MinBodyLength 1/2/5 (and nil/false/invalid) x EnforcedStyle both x AllowConsecutiveConditionals both, at Ruby 2.7 and 3.4 whitequark/prism, on repos and edge files (&., numblock/itblock, CRLF, multibyte, tabs, heredocs, nested reindent, disable directives); `unless` whose branch is a ternary raises NoMethodError upstream: reproduced as a cop error" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleNext(Box.new(Configured {
+        skips_modifiers: skips_modifiers(options)?
+        min_body_length: min_body_length(options)?
+        allows_consecutive: options.is_on("AllowConsecutiveConditionals")
+    })))
+}
+
+priv fn skips_modifiers(options: rn.config.config.CopConfig) -> Result<bool, str> {
+    match options.get("EnforcedStyle") {
+        .Some(.Str(style)) if style == "skip_modifier_ifs" => .Ok(true)
+        .Some(.Str(style)) if style == "always" => .Ok(false)
+        .Some(value) => .Err("unsupported EnforcedStyle ${value.inspect()}")
+        .None => .Err("no EnforcedStyle")
+    }
+}
+
+/// `cop_config['MinBodyLength'] || 1`, a positive Integer or a raise.
+priv fn min_body_length(options: rn.config.config.CopConfig) -> Result<u64, str> {
+    match options.get("MinBodyLength") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => .Ok(1)
+        .Some(.Int(length)) if length > 0 => .Ok(length.to_u64())
+        .Some(value) => .Err("unsupported MinBodyLength ${value.inspect()}")
+    }
+}
+
+@derive(Copy)
+pub struct Configured {
+    skips_modifiers: bool
+    min_body_length: u64
+    allows_consecutive: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let source = file.source
+    let offenses: Vec<rn.offense.Offense> = []
+    // `@reindented_lines`: how far earlier corrections moved each line.
+    let reindented: Map<u64, i64> = Map.new()
+    for id in nodes.ids_of_any([.CallNode, .WhileNode, .UntilNode, .ForNode]) {
+        let iteration = nodes.node(id)
+        let .Some(body) = loop_body(iteration) else { continue }
+        let .Some(condition) = cop.last_condition(body, source) else { continue }
+        let (begin, end) = (condition.begin, condition.predicate.location().end())
+        let offense = rn.offense.Offense.new(COP_NAME, "Use `next` to skip iteration.", begin, end)
+        offense.correctable = true
+        if file.enabled_lines(COP_NAME, begin, end) {
+            if condition.is_ternary {
+                raise(file, iteration, "NoMethodError", "undefined method `begin' for an instance of Parser::Source::Map::Ternary")
+                continue
+            }
+            match condition.autocorrect(source, mut reindented) {
+                .Ok(corrector) => { offense.corrector = .Some(move corrector) }
+                .Err(error) => {
+                    match error {
+                        .Clobbering => raise(file, iteration, "Parser::ClobberingError", "Parser::Source::TreeRewriter detected clobbering")
+                        .OutOfBounds => raise(file, iteration, "IndexError", "The range is outside the bounds of the source")
+                    }
+                    continue
+                }
+            }
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// An exception upstream's corrector block raises.
+priv fn raise(file: rn.cops.FileContext, iteration: prism.Node, class: str, message: str) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(iteration.location().start())
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: class.clone(), message: message.clone() })
+}
+
+/// The statements of a `while`, `until`, `for` or block of an enumerator.
+priv fn loop_body(node: prism.Node) -> Option<prism.NodeList> {
+    if node.as_call_node() is .Some(call) {
+        let block = rn.shapes.literal_block(call)?
+        if !is_enumerator_method(call.name().as_slice()) { return .None }
+        return .Some(block.body()?.as_statements_node()?.body())
+    }
+    if node.as_while_node() is .Some(n) { return if n.is_begin_modifier() { .None } else { .Some(n.statements()?.body()) } }
+    if node.as_until_node() is .Some(n) { return if n.is_begin_modifier() { .None } else { .Some(n.statements()?.body()) } }
+    .Some(node.as_for_node()?.statements()?.body())
+}
+
+const ENUMERATOR_METHODS: [[u8]; 20] = [b"collect", b"collect_concat", b"detect", b"downto", b"each", b"find", b"find_all", b"find_index", b"inject", b"loop", b"map!", b"map", b"reduce", b"reject", b"reject!", b"reverse_each", b"select", b"select!", b"times", b"upto"]
+
+/// `enumerator_method?`.
+priv fn is_enumerator_method(name: [u8]) -> bool { name.starts_with(b"each_") || ENUMERATOR_METHODS.any({ method => method == name }) }
+
+/// `ends_with_condition?`, and the `if` or `unless` to report for it.
+priv fn Configured.last_condition(cop: Configured, body: prism.NodeList, source: rn.source.SourceFile) -> Option<Condition> {
+    let body = body
+    let last = body.last()?
+    if body.len() == 1 {
+        if cop.simple_condition(last, source) is .Some(condition) {
+            // `*_, condition = *body`: the last child of an `unless` is its branch.
+            if condition.is_unless && rn.shapes.only_statement(condition.statements) is .Some(branch) && Condition.of(branch) is .Some(inner) { return .Some(inner) }
+            return .Some(condition)
+        }
+        // A Parser `begin`.
+        body = last.as_parentheses_node()?.body()?.as_statements_node()?.body()
+        last = body.last()?
+    }
+    let condition = cop.simple_condition(last, source)?
+    if cop.allows_consecutive && body.len() >= 2 && body.at(body.len() - 2).kind() is .IfNode | .UnlessNode { return .None }
+    .Some(condition)
+}
+
+/// `simple_if_without_break?`.
+priv fn Configured.simple_condition(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<Condition> {
+    let condition = Condition.of(node)?
+    if condition.is_ternary || condition.has_else || has_else(condition.predicate) { return .None }
+    // `allowed_modifier_if?` and `min_body_length?`
+    let is_allowed = match condition.end_keyword {
+        .None => cop.skips_modifiers
+        .Some(end) => rn.cops.util.line0(source, end.start()) - rn.cops.util.line0(source, condition.begin) <= cop.min_body_length
+    }
+    if is_allowed { return .None }
+    // `if_else_children?` and `exit_body_type?`
+    if rn.shapes.only_statement(condition.statements) is .Some(branch) && (has_else(branch) || branch.kind() is .BreakNode | .ReturnNode) { return .None }
+    .Some(condition)
+}
+
+priv fn has_else(node: prism.Node) -> bool { Condition.of(node) is .Some(condition) && condition.has_else }
+
+/// An `if`, `unless` or ternary as rubocop-ast's `IfNode` sees it.
+@derive(Copy)
+struct Condition {
+    begin: u64
+    end: u64
+    is_unless: bool
+    is_ternary: bool
+    /// `else?` (an `else` or `elsif`; never for a ternary).
+    has_else: bool
+    predicate: prism.Node
+    then: Option<prism.Location>
+    statements: Option<prism.StatementsNode>
+    /// `None` for a modifier or a ternary.
+    end_keyword: Option<prism.Location>
+}
+
+priv fn Condition.of(node: prism.Node) -> Option<Condition> {
+    let (begin, end) = (node.location().start(), node.location().end())
+    if node.as_unless_node() is .Some(n) {
+        return .Some(Condition { begin, end, is_unless: true, is_ternary: false, has_else: n.else_clause().is_some(), predicate: n.predicate(), then: n.then_keyword_loc(), statements: n.statements(), end_keyword: n.end_keyword_loc() })
+    }
+    let n = node.as_if_node()?
+    let is_ternary = n.if_keyword_loc().is_none()
+    .Some(Condition { begin, end, is_unless: false, is_ternary, has_else: !is_ternary && n.subsequent().is_some(), predicate: n.predicate(), then: n.then_keyword_loc(), statements: n.statements(), end_keyword: n.end_keyword_loc() })
+}
+
+
+priv fn Condition.autocorrect(condition: Condition, source: rn.source.SourceFile, mut reindented: Map<u64, i64>) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let (begin, end) = (condition.begin, condition.end)
+    let predicate = condition.predicate.location()
+    let inverse_keyword = if condition.is_unless { "if" } else { "unless" }
+    let next_code = "next ${inverse_keyword} ${source.text(predicate.start(), predicate.end())}"
+
+    let .Some(end_keyword) = condition.end_keyword else {
+        // `autocorrect_modifier`
+        corrector.insert_before(begin, end, "${next_code}\n${std.text.repeat(" ", rn.cops.util.column(source, begin))}")?
+        corrector.remove(condition.body_end(), end)?
+        return .Ok(move corrector)
+    }
+    // `autocorrect_block`
+    corrector.insert_before(begin, end, next_code)?
+    corrector.remove(begin, condition.head_end(source.raw))?
+    corrector.remove(start_of_end_line(source, end_keyword), end_keyword.end())?
+    reindent(source, condition.reindentable_lines(source, end_keyword), predicate.start(), mut reindented, mut corrector)?
+    .Ok(move corrector)
+}
+
+priv fn Condition.body_end(condition: Condition) -> u64 {
+    if condition.statements is .Some(statements) && statements.body().last() is .Some(last) { last.location().end() } else { condition.end }
+}
+
+/// `cond_range`'s end: after `loc.begin` (`then`, or the `;` of
+/// `if a; b`), else after the condition.
+priv fn Condition.head_end(condition: Condition, raw: [u8]) -> u64 {
+    if condition.then is .Some(then) { return then.end() }
+    let end = condition.predicate.location().end()
+    if rn.cops.util.semicolon.after(raw, end, false) is .Some(semicolon) { semicolon + 1 } else { end }
+}
+
+/// `end_range`'s start: that of `end`'s line, or the line break before it when
+/// only whitespace follows `end`.
+priv fn start_of_end_line(source: rn.source.SourceFile, end_keyword: prism.Location) -> u64 {
+    let raw = source.raw
+    let begin = rn.cops.util.line_start_of(source, end_keyword.start())
+    // `/\A\s*$/`
+    let at = rn.cops.util.skip_space_in_line(raw, end_keyword.end())
+    if begin == 0 || (at < raw.len() && raw[at] != '\n') { return begin }
+    // One character back: the `\n`, or a whole `\r\n`.
+    if raw[..begin].ends_with(b"\r\n") { begin - 2 } else { begin - 1 }
+}
+
+/// A line to move, and the width of its indentation.
+@derive(Copy)
+struct IndentedLine { number: u64, start: u64, indent: u64 }
+
+/// `reindentable_lines`: the lines between `if` and `end` that are not blank
+/// and do not start inside a string (`string_content_lines`).
+priv fn Condition.reindentable_lines(condition: Condition, source: rn.source.SourceFile, end_keyword: prism.Location) -> Vec<IndentedLine> {
+    let strings = rn.cops.util.string_literals.in_node(condition.predicate)
+    if condition.statements is .Some(statements) {
+        for literal in rn.cops.util.string_literals.in_node(statements.as_node()) { strings.push(literal) }
+    }
+    let index = source.line_index()
+    let lines: Vec<IndentedLine> = []
+    for number in index.line_of(condition.begin) + 1..index.line_of(end_keyword.start()) {
+        let start = index.line_start(number)
+        let .Some(indent) = indent_of(source.line_bytes(number)) else { continue }
+        if strings.any({ string => string.content_begin <= start && start < string.content_end }) { continue }
+        lines.push(IndentedLine { number, start, indent })
+    }
+    move lines
+}
+
+/// `source_line =~ /\S/`, or `None` for a blank line.
+priv fn indent_of(line: [u8]) -> Option<u64> { line.find_index({ byte => !rn.cops.util.is_space(byte) }) }
+
+/// `reindent`: moves the lines out to the indentation of the condition's, on
+/// top of what earlier corrections moved them.
+priv fn reindent(source: rn.source.SourceFile, lines: [IndentedLine], condition_at: u64, mut reindented: Map<u64, i64>, mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
+    if lines.is_empty() { return .Ok(()) }
+    let target = indent_of(source.line_bytes(rn.cops.util.line0(source, condition_at))) ?? 0
+    let actual = lines[0].indent
+    for line in lines { actual = std.num.min(actual, line.indent) }
+    for line in lines {
+        let adjustment = actual.to_i64() - target.to_i64() + (reindented.get_cloned(line.number) ?? 0)
+        let _ = reindented.insert(line.number, adjustment)
+        if adjustment > 0 { corrector.remove(line.start, advance(source.raw, line.start, adjustment.to_u64()))? }
+    }
+    .Ok(())
+}
+
+/// The byte offset `count` characters (as Parser's buffer counts them: UTF-8,
+/// CRLF as one) after `at`; past the end when there are too few.
+priv fn advance(raw: [u8], at: u64, count: u64) -> u64 {
+    let at = at
+    for _ in 0..count {
+        if at >= raw.len() { return at + 1 }
+        if raw[at..].starts_with(b"\r\n") {
+            at += 2
+            continue
+        }
+        let is_multibyte = raw[at] >= 0x80
+        at += 1
+        while is_multibyte && at < raw.len() && raw[at] & 0xc0 == 0x80 { at += 1 }
+    }
+    at
+}

@@ -1,0 +1,395 @@
+namespace rn.cops.style_symbol_array
+
+pub const COP_NAME: str = "Style/SymbolArray"
+
+priv const PERCENT_MSG: str = "Use `%i` or `%I` for an array of symbols."
+
+/// `SymbolArray.SPECIAL_GVARS`.
+priv const SPECIAL_GVARS: [str; 34] = ["$$!", "$$\"", "$$$$", "$$&", "$$'", "$$*", "$$+", "$$,", "$$/", "$$;", "$$:", "$$.", "$$<", "$$=", "$$>", "$$?", "$$@", "$$\\", "$$_", "$$`", "$$~", "$$0", "$$-0", "$$-F", "$$-I", "$$-K", "$$-W", "$$-a", "$$-d", "$$-i", "$$-l", "$$-p", "$$-v", "$$-w"]
+
+/// `SymbolArray.REDEFINABLE_OPERATORS`.
+priv const REDEFINABLE_OPERATORS: [str; 28] = ["|", "^", "&", "<=>", "==", "===", "=~", ">", ">=", "<", "<=", "<<", ">>", "+", "-", "*", "/", "%", "**", "~", "+@", "-@", "[]", "[]=", "`", "!", "!=", "!~"]
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSymbolArray), notes: "0 diffs: spec corpus (copdiff), 10 corpus variants (copdiff + difftest), -a/-A difftests on 10 corpus variants and the spec mini corpus; fixtures (offenses + -a/-A) for EnforcedStyle percent/brackets x MinSize 0/2/3, Preview (brackets), TargetRubyVersion 2.6/3.4, PreferredDelimiters %i/%I, default and 1-char pairs, bad configs (MinSize x/2.5, unknown style, bad/nil PreferredDelimiters); shapes: ambiguous block contexts (send/csend/receiver array), comments, disable directives, multi-line, CRLF, heredocs, _1/it, dsym/%I interpolation and #@ivar, escaped spaces/brackets, operator and gvar symbols, quotes, Latin-1, Shift_JIS, binary. Re-verified 12-05 on byte-capable messages (#181): `encoding: binary`/ascii-8bit edges whose brackets message quotes raw bytes (%i values, #{} and #@var sources, valid and invalid UTF-8, CRLF, multi-line), plus ISO-8859-1, Shift_JIS and UTF-8, percent/brackets x Parser (2.7) and Prism (3.4) paths, byte for byte in the default and json formatters and -a/-A: 0 diffs, including upstream's formatter crashes on such messages (progress `invalid byte sequence in UTF-8`, json `source sequence is illegal/malformed utf-8` or `partial character in source, but hit end`, exit 2, output so far kept; the runner omits upstream's backtrace lines). The message is a `format`ted binary string (FORMATTED_BINARY) built from the bracketed code's bytes. A MinSize that is not an Integer (nil, string, float) or an unusable PreferredDelimiters fails `configure`, so that config runs in the bridge, which raises as upstream does: the spec corpus's lint/redundant_cop_disable_directive g22/g23 (`MinSize: ~`, cop excluded on every file) need difftest's `--allow-bridged`." }
+
+pub const AUTOCORRECTS: bool = true
+
+@derive(Copy, Eq)
+pub enum Style {
+    Percent
+    Brackets
+}
+
+/// The cop with its configuration read.
+pub struct Config {
+    style: Style
+    min_size: i64
+    /// The `%i` and `%I` delimiters (`PreferredDelimiters#delimiters`),
+    /// needed by the `percent` style's correction only.
+    delimiters: [Vec<u32>; 2]
+}
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "percent" => .Percent
+        "brackets" => .Brackets
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    let .Some(min_size) = options.int("MinSize") else { return .Err("MinSize is not an integer") }
+    // The corrector block runs (and raises on a bad configuration) for every
+    // offense, corrections or not; brackets style never builds it.
+    let delimiters: [Vec<u32>; 2] = [[], []]
+    if style == .Percent {
+        delimiters = [percent_array.preferred_delimiters(config, "%i")?, percent_array.preferred_delimiters(config, "%I")?]
+    }
+    .Ok(.StyleSymbolArray(Box.new(Config { style, min_size, delimiters })))
+}
+
+pub fn Config.investigate(cfg: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    check(file.source, file.parse, file.nodes(), cfg)
+}
+
+/// Runs the cop over one parsed file.
+priv fn check(source: rn.source.SourceFile, parse: prism.Tree, nodes: rn.cops.nodes.NodeIndex, cfg: Config) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let encoding = percent_array.ValueEnc.of(source)
+    let comment_lines = percent_array.comment_lines(parse, source)
+    // Arrays in `invalid_percent_array_context?`.
+    let invalid_context: Set<u32> = Set.new()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .ArrayNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(call) {
+            note_ambiguous_arguments(call, source.raw, mut invalid_context)
+            continue
+        }
+        let .Some(array) = node.as_array_node() else { continue }
+        let .Some(opening) = array.opening_loc() else { continue }
+        let open = opening.as_slice()
+        let elements = array.elements()
+        let bracketed = open == b"[" && !elements.is_empty() && all_parser_syms(elements, source.raw)
+        if !bracketed && !open.starts_with(b"%i") && !open.starts_with(b"%I") { continue }
+        let .Some(elems) = parser_elements(source, encoding, array) else { continue }
+        let loc = node.location()
+        let (begin, end) = (loc.start(), loc.end())
+        if bracketed {
+            if complex_content(source, elems) { continue }
+            // `PercentArray#check_bracketed_array(node, 'i')`, from
+            // `allowed_bracket_array?`.
+            let lines = source.line_index()
+            if percent_array.comments_in_array(comment_lines, lines.line_of(begin), lines.line_of(end)) || elems.len().to_i64() < cfg.min_size || invalid_context.contains(id) { continue }
+            if cfg.style != .Percent { continue }
+            let replacement = percent_array.percent_literal_correction(source, (begin, end), words(elems, encoding), 'i', cfg.delimiters)
+            offenses.push(rn.offense.Offense.new(COP_NAME, PERCENT_MSG.clone(), begin, end).corrected_by([rn.offense.Edit.replace(begin, end, replacement)]))
+        } else {
+            // `PercentArray#check_percent_array`
+            let brackets_required = complex_content(source, elems)
+            if cfg.style != .Brackets && !brackets_required { continue }
+            let replacement = bracketed_array(source, encoding, array, elems)
+            let (prefer, state) = percent_array.preferred_array_code(replacement, encoding)
+            let offense = rn.offense.Offense.new(COP_NAME, "Use ${prefer} for an array of symbols.", begin, end).corrected_by([rn.offense.Edit.replace(begin, end, replacement)])
+            offense.message_state = state
+            offenses.push(move offense)
+        }
+    }
+    move offenses
+}
+
+/// A Parser `array` element.
+struct Elem {
+    begin: u64
+    end: u64
+    kind: ElemKind
+    /// A `sym` whose value Parser makes UTF-8 (see
+    /// [`percent_array.StrEnc.of_literal`]).
+    utf8: bool
+}
+
+priv enum ElemKind {
+    /// A `sym` and its value.
+    Sym(Vec<u8>)
+    /// A `dsym` and its children.
+    Dsym(Vec<percent_array.Part>)
+}
+
+priv fn span(node: prism.Node) -> (u64, u64) {
+    let loc = node.location()
+    (loc.start(), loc.end())
+}
+
+/// Whether a Prism element is a Parser `sym` (see the module docs).
+priv fn parser_sym(node: prism.Node, src: [u8]) -> bool {
+    let .Some(symbol) = node.as_symbol_node() else { return false }
+    // A `%i`/`%I` element has no opening.
+    let .Some(opening) = symbol.opening_loc() else { return true }
+    let open = opening.as_slice()
+    if open == b":" { return true }
+    if symbol.unescaped().is_empty() { return false }
+    let content = symbol.content_loc()
+    rn.cops.style_percent_literal_delimiters.percent_literal.line_chunks(src, content.start(), content.end(), open == b":\"").len() == 1
+}
+
+priv fn all_parser_syms(elements: prism.NodeList, src: [u8]) -> bool {
+    for i in 0..elements.len() {
+        if !parser_sym(elements.at(i), src) { return false }
+    }
+    true
+}
+
+/// The Parser elements of an array of `sym`/`dsym` nodes (Prism's `SymbolNode`
+/// and `InterpolatedSymbolNode`), without values re-encoded.
+priv fn elements_of(array: prism.ArrayNode) -> Option<Vec<Elem>> {
+    let list = array.elements()
+    let elems: Vec<Elem> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        let node = list.at(i)
+        let (begin, end) = span(node)
+        if node.as_symbol_node() is .Some(symbol) {
+            elems.push(Elem { begin, end, kind: .Sym(symbol.unescaped().to_vec()), utf8: symbol.is_forced_utf8_encoding() })
+        } else {
+            let symbol = node.as_interpolated_symbol_node()?
+            elems.push(Elem { begin, end, kind: .Dsym(dsym_parts(symbol.parts())?), utf8: false })
+        }
+    }
+    .Some(move elems)
+}
+
+priv fn dsym_parts(list: prism.NodeList) -> Option<Vec<percent_array.Part>> {
+    let parts: Vec<percent_array.Part> = []
+    for i in 0..list.len() {
+        let node = list.at(i)
+        let (begin, end) = span(node)
+        if node.as_string_node() is .Some(string) {
+            add_string_part(mut parts, string, begin, end)
+        } else if node.as_embedded_statements_node().is_some() {
+            parts.push(.Begin { begin, end })
+        } else {
+            let (begin, end) = span(node.as_embedded_variable_node()?.variable())
+            parts.push(.Var { begin, end })
+        }
+    }
+    .Some(move parts)
+}
+
+/// Appends a `str` child: Parser has one `str` where Prism may have several.
+priv fn add_string_part(mut parts: Vec<percent_array.Part>, string: prism.StringNode, begin: u64, end: u64) {
+    let forced = percent_array.forced_utf8(string)
+    if !parts.is_empty() && parts[parts.len() - 1] is percent_array.Part.Str { begin: from, end: until, value, utf8 } && until == begin {
+        let joined = value.clone()
+        joined.push_bytes(string.unescaped())
+        parts[parts.len() - 1] = .Str { begin: from, end, value: move joined, utf8: utf8 || forced }
+        return
+    }
+    parts.push(.Str { begin, end, value: string.unescaped().to_vec(), utf8: forced })
+}
+
+priv fn values_ascii(elems: [Elem]) -> bool {
+    for elem in elems {
+        match elem.kind {
+            .Sym(value) => { if !std.bytes.is_ascii(value) { return false } }
+            .Dsym(parts) => {
+                for part in parts {
+                    if part is .Str { value, .. } && !std.bytes.is_ascii(value) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The elements with Parser's (UTF-8) values: a source in another encoding has
+/// the array's re-encoded source parsed again.
+priv fn parser_elements(source: rn.source.SourceFile, encoding: percent_array.ValueEnc, array: prism.ArrayNode) -> Option<Vec<Elem>> needs { prism.C } {
+    let elems = elements_of(array)?
+    if encoding != .Transcoded || values_ascii(elems) { return .Some(move elems) }
+    let (begin, end) = span(array.as_node())
+    let result = prism.parse_latest(percent_array.buffer_bytes(source, begin, end))
+    let .Some(program) = result.node().as_program_node() else { return .Some(move elems) }
+    let .Some(first) = program.statements().body().first() else { return .Some(move elems) }
+    let .Some(again) = first.as_array_node() else { return .Some(move elems) }
+    let .Some(reparsed) = elements_of(again) else { return .Some(move elems) }
+    if !result.errors().is_empty() || reparsed.len() != elems.len() { return .Some(move elems) }
+    for i in 0..elems.len() {
+        match reparsed[i].kind {
+            .Sym(value) => { if elems[i].kind is .Sym(_) { elems[i].kind = .Sym(value.clone()) } }
+            .Dsym(new) => { if elems[i].kind is .Dsym(parts) && parts.len() == new.len() { elems[i].kind = .Dsym(with_values(parts, new)) } }
+        }
+    }
+    .Some(move elems)
+}
+
+/// `parts` with the value of each `str` whose counterpart in `new` is one.
+pub fn with_values(parts: [percent_array.Part], new: [percent_array.Part]) -> Vec<percent_array.Part> {
+    let out: Vec<percent_array.Part> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        if parts[i] is .Str { begin, end, utf8, .. } && new[i] is .Str { value, .. } {
+            out.push(.Str { begin, end, value: value.clone(), utf8 })
+        } else {
+            out.push(parts[i].clone())
+        }
+    }
+    move out
+}
+
+/// `complex_content?`
+priv fn complex_content(source: rn.source.SourceFile, elems: [Elem]) -> bool {
+    for elem in elems {
+        let written = percent_array.buffer_bytes(source, elem.begin, elem.end)
+        // `SymbolArray.DELIMITERS`
+        if written == b"[" || written == b"]" || written == b"(" || written == b")" { return false }
+        let content: Vec<u8> = []
+        match elem.kind {
+            .Sym(value) => content.push_bytes(value)
+            .Dsym(parts) => {
+                for part in parts {
+                    let (begin, end) = part.range()
+                    source.buffer_bytes(begin, end, mut content)
+                }
+            }
+        }
+        if std.bytes.count_byte(content, ' ') > 0 { return true }
+        for b in strip_delimiter_pairs(content) {
+            if b == '[' || b == ']' || b == '(' || b == ')' { return true }
+        }
+    }
+    false
+}
+
+/// The words of the `%i` literal replacing an array of `sym`s.
+priv fn words(elems: [Elem], encoding: percent_array.ValueEnc) -> Vec<percent_array.Word> {
+    let out: Vec<percent_array.Word> = Vec.with_capacity(elems.len())
+    for elem in elems {
+        let .Sym(value) = elem.kind else { continue }
+        out.push(percent_array.Word { begin: elem.begin, end: elem.end, value: value.clone(), enc: percent_array.StrEnc.of_sym(value, encoding, elem.utf8) })
+    }
+    move out
+}
+
+/// `SymbolArray#build_bracketed_array`.
+priv fn bracketed_array(source: rn.source.SourceFile, encoding: percent_array.ValueEnc, array: prism.ArrayNode, elems: [Elem]) -> Vec<u8> needs { std.sys.Env } {
+    if elems.is_empty() { return ['[', ']'] }
+    let symbols: Vec<Vec<u8>> = []
+    let ranges: Vec<(u64, u64)> = []
+    for elem in elems {
+        ranges.push((elem.begin, elem.end))
+        match elem.kind {
+            .Dsym(parts) => {
+                let symbol: Vec<u8> = [':']
+                symbol.push_bytes(percent_array.build_interpolated_string_literal(source, parts, encoding))
+                symbols.push(move symbol)
+            }
+            .Sym(value) => symbols.push(to_symbol_literal(value, percent_array.StrEnc.of_sym(value, encoding, elem.utf8)))
+        }
+    }
+    let open_end = if array.opening_loc() is .Some(opening) { opening.end() } else { 0 }
+    let close_start = if array.closing_loc() is .Some(closing) { closing.start() } else { 0 }
+    percent_array.build_bracketed_array_with_appropriate_whitespace(source, symbols, ranges, open_end, close_start)
+}
+
+/// `content.gsub(/(\[[^\s\[\]]*\])|(\([^\s()]*\))/, '')`.
+priv fn strip_delimiter_pairs(content: [u8]) -> Vec<u8> {
+    let n = content.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let open = content[i]
+        if open == '[' || open == '(' {
+            let close: u8 = if open == '[' { ']' } else { ')' }
+            let j = i + 1
+            while j < n && !rn.cops.util.is_space(content[j]) && content[j] != open && content[j] != close { j += 1 }
+            if j < n && content[j] == close {
+                i = j + 1
+                continue
+            }
+        }
+        out.push(open)
+        i += 1
+    }
+    move out
+}
+
+/// `SymbolArray#to_symbol_literal`.
+pub fn to_symbol_literal(value: [u8], enc: percent_array.StrEnc) -> Vec<u8> needs { std.sys.Env } {
+    let out: Vec<u8> = [':']
+    if symbol_without_quote(value) {
+        out.push_bytes(value)
+    } else {
+        out.push_bytes(percent_array.to_string_literal(value, enc))
+    }
+    move out
+}
+
+priv fn is_ident_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' }
+
+/// `\w*` to the end.
+priv fn all_word(bytes: [u8]) -> bool {
+    for b in bytes {
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+/// `/\A[a-zA-Z_]\w*\z/`
+priv fn identifier(bytes: [u8]) -> bool { !bytes.is_empty() && is_ident_start(bytes[0]) && all_word(bytes[1..]) }
+
+/// `SymbolArray#symbol_without_quote?`.
+priv fn symbol_without_quote(symbol: [u8]) -> bool {
+    if symbol.is_empty() { return false }
+    // `/\A[a-zA-Z_]\w*[!?]?\z/`
+    let last = symbol[symbol.len() - 1]
+    if identifier(if last == '!' || last == '?' { symbol[..symbol.len() - 1] } else { symbol }) { return true }
+    // `/\A@@?[a-zA-Z_]\w*\z/`
+    if symbol[0] == '@' {
+        let at: u64 = if symbol.len() > 1 && symbol[1] == '@' { 2 } else { 1 }
+        if identifier(symbol[at..]) { return true }
+    }
+    // `/\A\$[1-9]\d*\z/` and `/\A\$[a-zA-Z_]\w*\z/`
+    if symbol[0] == '$' && symbol.len() > 1 {
+        if identifier(symbol[1..]) || numbered(symbol[1..]) { return true }
+    }
+    listed(symbol, SPECIAL_GVARS) || listed(symbol, REDEFINABLE_OPERATORS)
+}
+
+priv fn numbered(digits: [u8]) -> bool {
+    if digits[0] < '1' || digits[0] > '9' { return false }
+    for b in digits {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn listed(symbol: [u8], names: [str]) -> bool {
+    for name in names {
+        let wanted: [u8] = name
+        if wanted == symbol { return true }
+    }
+    false
+}
+
+/// Parser's structural equality of two arrays of `sym` (`Node#==`).
+priv fn same_sym_array(a: prism.Node, b: prism.Node, src: [u8]) -> bool {
+    let .Some(first) = a.as_array_node() else { return false }
+    let .Some(second) = b.as_array_node() else { return false }
+    let (these, those) = (first.elements(), second.elements())
+    if these.len() != those.len() { return false }
+    for i in 0..these.len() {
+        let (x, y) = (these.at(i), those.at(i))
+        if !parser_sym(x, src) || !parser_sym(y, src) { return false }
+        let .Some(one) = x.as_symbol_node() else { return false }
+        let .Some(other) = y.as_symbol_node() else { return false }
+        if one.unescaped() != other.unescaped() { return false }
+    }
+    true
+}
+
+priv fn note_ambiguous_arguments(call: prism.CallNode, src: [u8], mut invalid_context: Set<u32>) {
+    if !percent_array.ambiguous_block_call(call) { return }
+    let .Some(list) = call.arguments() else { return }
+    let arguments = list.arguments().iter()
+    for argument in arguments {
+        if argument.kind() == .ArrayNode { let _ = invalid_context.insert(argument.index()) }
+    }
+    // `parent.arguments.include?(node)` compares structurally.
+    if call.receiver() is .Some(receiver) && receiver.kind() == .ArrayNode && arguments.any({ argument => same_sym_array(receiver, argument, src) }) {
+        let _ = invalid_context.insert(receiver.index())
+    }
+}

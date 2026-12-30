@@ -1,0 +1,104 @@
+namespace rn.cops.style_file_write
+
+pub const COP_NAME: str = "Style/FileWrite"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleFileWrite), notes: "zero diffs: spec corpus (48), 5 repos default + src (68), adversarial set at Ruby 2.7/3.3/3.4 (block params, splats, anonymous `*`, heredoc restoration), ISO-8859-1/Shift_JIS LF/CRLF; -a/-A byte-identical on rails/mastodon/discourse, spec corpus and fixtures" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MODES: [[u8]; 6] = [b"w", b"wt", b"wb", b"w+", b"w+t", b"w+b"]
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleFileWrite(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        let .Some(write) = Write.of(call) else { continue }
+        // An anonymous `*` is a `forwarded_restarg`, not a `splat`.
+        if write.content.as_splat_node() is .Some(splat) && splat.expression().is_some() { continue }
+        offenses.push(write.offense(file.source))
+    }
+    move offenses
+}
+
+/// A file opened only to write `content` to it.
+@derive(Copy)
+struct Write {
+    /// The start of `open`.
+    selector_begin: u64
+    filename: prism.Node
+    is_binary: bool
+    content: prism.Node
+    begin: u64
+    end: u64
+}
+
+priv fn Write.of(call: prism.CallNode) -> Option<Write> {
+    let method = call.name().as_slice()
+    if method == b"open" {
+        // `File.open(filename, 'w') { |file| file.write(content) }`
+        let block = rn.shapes.literal_block(call)?
+        let content = written(rn.cops.util.file_open.call_on_parameter(block)?)?
+        return write(call, move content, (call.location().start(), call.location().end()))
+    }
+    if method != b"write" { return .None }
+    let content = written(call)?
+    let range = rn.shapes.send_range(call)
+    // `File.open(filename, 'w').write(content)`
+    if call.receiver() is .Some(receiver) && write_without_block(receiver, content, range) is .Some(found) { return .Some(found) }
+    // Upstream asks only that the parent of the `open` is a `write`, so this may
+    // be its argument too.
+    write_without_block(content, content, range)
+}
+
+/// `(send _ :write $_)`
+priv fn written(call: prism.CallNode) -> Option<prism.Node> {
+    if call.is_safe_navigation() || call.name().as_slice() != b"write" { return .None }
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.len() == 1 { .Some(arguments[0]) } else { .None }
+}
+
+priv fn write_without_block(move node: prism.Node, move content: prism.Node, range: (u64, u64)) -> Option<Write> {
+    let open = node.as_call_node()?
+    if rn.shapes.literal_block(open).is_some() { .None } else { write(open, move content, range) }
+}
+
+/// `file_open?`
+priv fn write(open: prism.CallNode, move content: prism.Node, range: (u64, u64)) -> Option<Write> {
+    let found = rn.cops.util.file_open.FileOpen.of(open)?
+    let mode = found.mode?
+    if !std.slice.any(MODES, { m => m == mode }) || (found.block_method is .Some(method) && method != b"write") { return .None }
+    .Some(Write { selector_begin: open.message_loc()?.start(), filename: found.filename, is_binary: mode.ends_with(b"b"), content, begin: range.0, end: range.1 })
+}
+
+priv fn Write.offense(write: Write, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let method = if write.is_binary { "binwrite" } else { "write" }
+    let text = std.bytes.of_str("${method}(")
+    source.buffer_bytes(write.filename.location().start(), write.filename.location().end(), mut text)
+    text.push_bytes(b", ")
+    source.buffer_bytes(write.content.location().start(), write.content.location().end(), mut text)
+    text.push(')')
+    for heredoc in write.heredocs(source) {
+        text.push('\n')
+        // The first part may come after its indentation.
+        source.buffer_bytes(rn.cops.util.line_start_of(source, heredoc.body), heredoc.end(), mut text)
+    }
+    rn.offense.Offense.new(COP_NAME, "Use `File.${method}`.", write.begin, write.end).corrected_by([rn.offense.Edit.replace(write.selector_begin, write.end, move text)])
+}
+
+/// The heredocs that the correction would remove, in the order of their bodies.
+priv fn Write.heredocs(write: Write, source: rn.source.SourceFile) -> Vec<rn.cops.util.heredoc.Heredoc> {
+    let found: Vec<rn.cops.util.heredoc.Heredoc> = []
+    for argument in [write.filename, write.content] {
+        for at in argument.index()..argument.end() {
+            if rn.cops.util.heredoc.heredoc(argument.t.at(at)) is .Some(heredoc) && heredoc.end() <= write.end { found.push(heredoc) }
+        }
+    }
+    found.sort_by_key { heredoc => heredoc.body }
+    move found
+}

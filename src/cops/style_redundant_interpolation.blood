@@ -1,0 +1,161 @@
+namespace rn.cops.style_redundant_interpolation
+
+pub const COP_NAME: str = "Style/RedundantInterpolation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantInterpolation), notes: "0 diffs: spec corpus (31), 10 real-world runs (1090), SafeAutoCorrect/AutoCorrect/Safe variants, TargetRubyVersion 2.7/3.4 edge cases (void values, setters, line continuations, `%W`, concatenation, heredocs), ISO-8859-1/Shift_JIS/UTF-8 LF+CRLF; difftest -a/-A and spec -A byte-identical" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleRedundantInterpolation(Box.new(Configured { safe: options.corrects_safely(), ruby30: config.target_ruby_version() >= 3.0 }))) }
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+    /// `target_ruby_version >= 3.0`: `=>` is a void value.
+    ruby30: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { cop.check(file.source, file.nodes()) }
+
+fn Configured.check(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.InterpolatedStringNode) {
+        let .Some(string) = nodes.node(id).as_interpolated_string_node() else { continue }
+        let .Some(part) = single_part(string) else { continue }
+        if nodes.parent_node(id) is .Some(parent) && is_list(parent) { continue }
+        let .Some(edits) = cop.edits(string, part, source) else { continue }
+        let location = string.location()
+        let offense = rn.offense.Offense.new(COP_NAME, "Prefer `to_s` over string interpolation.", location.start(), location.end()).corrected_by(move edits)
+        offense.correction_safe = cop.safe
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// The one Parser child of the string, if it has exactly one. An empty content
+/// part with a line continuation in it is not a child (Parser emits no `str` for
+/// `"#{a}\` + newline + `"`, nor for `\u{}` next to a line continuation), while
+/// one that is only empty escapes (`"#{a}\u{}"`) is.
+priv fn single_part(string: prism.InterpolatedStringNode) -> Option<prism.Node> {
+    let parts = string.parts()
+    let single: Option<prism.Node> = .None
+    for i in 0..parts.len() {
+        let part = parts.at(i)
+        if part.as_string_node() is .Some(text) && text.opening_loc().is_none() && text.unescaped().is_empty() && has_line_continuation(text.content_loc().as_slice()) { continue }
+        if single.is_some() { return .None }
+        single = .Some(part)
+    }
+    single
+}
+
+/// Whether the content holds a backslash-newline (in an empty value, always a
+/// line continuation).
+priv fn has_line_continuation(content: [u8]) -> bool {
+    std.bytes.find(content, 0, content.len(), b"\\\n") < content.len() || std.bytes.find(content, 0, content.len(), b"\\\r\n") < content.len()
+}
+
+/// Whether the strings in the node are part of a `dstr`, or elements of a `%W`.
+priv fn is_list(node: prism.Node) -> bool {
+    if node.as_array_node() is .Some(array) { return array.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"%") }
+    node.kind() == .InterpolatedStringNode
+}
+
+priv fn Configured.edits(cop: Configured, string: prism.InterpolatedStringNode, part: prism.Node, source: rn.source.SourceFile) -> Option<Vec<rn.offense.Edit>> {
+    if part.as_embedded_variable_node() is .Some(embedded) {
+        // `autocorrect_variable_interpolation`
+        let (whole, variable) = (string.location(), embedded.variable().location())
+        let replacement: Vec<u8> = []
+        source.buffer_bytes(variable.start(), variable.end(), mut replacement)
+        replacement.push_str(".to_s")
+        return .Some([rn.offense.Edit.replace(whole.start(), whole.end(), move replacement)])
+    }
+    let embedded = part.as_embedded_statements_node()?
+    if cop.is_void_body(embedded.statements()) { return .None }
+    if rn.shapes.only_statement(embedded.statements()) is .Some(statement) && is_variable(statement) { return .Some(single_variable_edits(string, statement)) }
+    other_edits(string, embedded)
+}
+
+
+/// `variable_interpolation?`: a variable, a reference or a `send` of no operator.
+priv fn is_variable(node: prism.Node) -> bool {
+    match node.kind() {
+        .LocalVariableReadNode | .ItLocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode | .BackReferenceReadNode | .NumberedReferenceReadNode => true
+        _ => rn.shapes.plain_send(node) is .Some(call) && !rn.cops.util.nil_methods.operator_method(call.name().as_slice())
+    }
+}
+
+
+/// `autocorrect_single_variable_interpolation`
+priv fn single_variable_edits(string: prism.InterpolatedStringNode, variable: prism.Node) -> Vec<rn.offense.Edit> {
+    let (whole, inner) = (string.location(), variable.location())
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.remove(whole.start(), inner.start())]
+    if unparenthesized_gap(variable) is .Some((begin, end)) {
+        edits.push(rn.offense.Edit.replace(begin, end, b"(".to_vec()))
+        edits.push(rn.offense.Edit.replace(inner.end(), whole.end(), b").to_s".to_vec()))
+    } else {
+        edits.push(rn.offense.Edit.replace(inner.end(), whole.end(), b".to_s".to_vec()))
+    }
+    move edits
+}
+
+/// `require_parentheses?`: what is between the selector and the first argument
+/// of a `send` without parentheses.
+priv fn unparenthesized_gap(node: prism.Node) -> Option<(u64, u64)> {
+    let call = rn.shapes.plain_send(node)?
+    if call.opening_loc() is .Some(opening) && opening.as_slice() == b"(" { return .None }
+    .Some((call.message_loc()?.end(), rn.cops.util.arguments.first(call)?.location().start()))
+}
+
+
+/// `autocorrect_other`. Only a heredoc, an element of a `%W` or a concatenated
+/// string has no delimiters, and none of them gets here.
+priv fn other_edits(string: prism.InterpolatedStringNode, embedded: prism.EmbeddedStatementsNode) -> Option<Vec<rn.offense.Edit>> {
+    let (opening, closing) = (string.opening_loc()?, string.closing_loc()?)
+    let (inner_opening, inner_closing) = (embedded.opening_loc(), embedded.closing_loc())
+    .Some([
+        rn.offense.Edit.remove(opening.start(), opening.end()),
+        rn.offense.Edit.replace(inner_opening.start(), inner_opening.end(), b"(".to_vec()),
+        rn.offense.Edit.replace(inner_closing.start(), inner_closing.end(), b").to_s".to_vec()),
+        rn.offense.Edit.remove(closing.start(), closing.end()),
+    ])
+}
+
+/// `void_value?`
+priv fn Configured.is_void(cop: Configured, node: prism.Node) -> bool {
+    match node.kind() {
+        .ReturnNode | .BreakNode | .NextNode | .RedoNode | .RetryNode => true
+        .MatchRequiredNode => cop.ruby30
+        .StatementsNode => cop.is_void_body(node.as_statements_node())
+        .ParenthesesNode => node.as_parentheses_node() is .Some(parentheses) && parentheses.body() is .Some(body) && cop.is_void(body)
+        .BeginNode => node.as_begin_node() is .Some(begin) && cop.is_void_begin(begin)
+        .IfNode => node.as_if_node() is .Some(conditional) && conditional.subsequent() is .Some(other) && cop.is_void(other) && cop.is_void_body(conditional.statements())
+        .UnlessNode => node.as_unless_node() is .Some(conditional) && conditional.else_clause() is .Some(other) && cop.is_void_body(other.statements()) && cop.is_void_body(conditional.statements())
+        .ElseNode => node.as_else_node() is .Some(clause) && cop.is_void_body(clause.statements())
+        .RescueModifierNode => node.as_rescue_modifier_node() is .Some(rescued) && cop.is_void(rescued.expression()) && cop.is_void(rescued.rescue_expression())
+        _ => false
+    }
+}
+
+/// A body as Parser builds it: nil, the node, or a `begin`. All three come down
+/// to the last statement.
+priv fn Configured.is_void_body(cop: Configured, body: Option<prism.StatementsNode>) -> bool { body is .Some(statements) && statements.body().last() is .Some(last) && cop.is_void(last) }
+
+/// Of a `kwbegin` the last child counts: the `ensure`, else the `rescue`, else
+/// the last statement.
+priv fn Configured.is_void_begin(cop: Configured, begin: prism.BeginNode) -> bool {
+    let is_void = if begin.rescue_clause() is .Some(clause) { cop.is_void_rescue(begin, clause) } else { cop.is_void_body(begin.statements()) }
+    // `void_value?(node.children.first) || void_value?(node.branch)`
+    is_void || (begin.ensure_clause() is .Some(clause) && cop.is_void_body(clause.statements()))
+}
+
+/// `rescue_void_value?`
+priv fn Configured.is_void_rescue(cop: Configured, begin: prism.BeginNode, first: prism.RescueNode) -> bool {
+    if !cop.is_void_body(begin.statements()) { return false }
+    if begin.else_clause() is .Some(clause) { return cop.is_void_body(clause.statements()) }
+    let clause: Option<prism.RescueNode> = .Some(first)
+    while clause is .Some(rescue_clause) {
+        if !cop.is_void_body(rescue_clause.statements()) { return false }
+        clause = rescue_clause.subsequent()
+    }
+    true
+}

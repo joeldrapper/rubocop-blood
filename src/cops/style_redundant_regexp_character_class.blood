@@ -1,0 +1,113 @@
+namespace rn.cops.style_redundant_regexp_character_class
+
+pub const COP_NAME: str = "Style/RedundantRegexpCharacterClass"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantRegexpCharacterClass), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: copdiff spec corpus + 5 repos src/default (88 offenses), difftest 5 repos src/default, rubocop spec suite (102), -a/-A on the repos and the mini corpus; edge dirs at Ruby 2.7 and 3.4 (single-char classes incl. `[\\\\]`, `[.]`, `[#]` before `{`/`$$`/`@`, `[ ]` with/without x and `(?x)`, interpolation incl. `#@var`/`#$$var` offset quirk, `%r` delimiters, multiline/`\\`-newline, POSIX, `\\p{}`, `\\h`, `\\R`, octal/hex/unicode escapes and `\\u{..}` lists, multibyte, quantifiers, CRLF, ISO-8859-1, Shift_JIS, binary incl. the invalid-UTF-8 ArgumentError cop error); reuses style_redundant_regexp_escape::regexp_tree (regexp_parser 2.13.4) and its offset quirks." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleRedundantRegexpCharacterClass(Box.new(Configured { safe: options.corrects_safely() }))) }
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let bracketed = [id for id in nodes.ids_of_any(rn.cops.style_redundant_regexp_escape.regexp_source.KINDS) if std.bytes.find_byte_opt(nodes.node(id).location().as_slice(), '[').is_some()]
+    let offenses: Vec<rn.offense.Offense> = []
+    if bracketed.is_empty() { return move offenses }
+
+    let buffer = rn.cops.style_redundant_regexp_escape.regexp_source.Buffer.new(file.source)
+    // The offsets are off after `#@variable`, so two classes may share a range.
+    let seen: Set<(u64, u64)> = Set.new()
+    for id in bracketed {
+        let node = nodes.node(id)
+        let .Some(regexp) = rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.of(buffer, node) else { continue }
+        let .Some(tree) = regexp.parse() else { continue }
+        for set in tree.each_expression() {
+            match check(regexp, tree, set) {
+                .Needed => {}
+                .Redundant => {
+                    let .Some(offense) = offense(buffer, regexp, tree, set) else { continue }
+                    if !seen.insert((offense.begin, offense.end)) { continue }
+                    offense.correction_safe = cop.safe
+                    offenses.push(move offense)
+                }
+                .Invalid => {
+                    // `match?` on the (UTF-8) element raises, which ends this
+                    // `on_regexp` call.
+                    let at = node.location().start()
+                    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(rn.cops.util.line0(file.source, at) + 1), column: .Some(rn.cops.util.column(file.source, at)), class: "ArgumentError", message: "invalid byte sequence in UTF-8" })
+                    break
+                }
+            }
+        }
+    }
+    move offenses
+}
+
+@derive(Copy)
+priv enum Verdict {
+    Needed
+    Redundant
+    /// The element's text is not valid UTF-8.
+    Invalid
+}
+
+/// `redundant_single_element_character_class?`
+priv fn check(regexp: rn.cops.style_redundant_regexp_escape.regexp_source.Regexp, tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64) -> Verdict {
+    let set = tree.exprs[id]
+    if !set.kind.set_type() || set.children.len() != 1 || set.negative { return .Needed }
+    let element = tree.exprs[set.children[0]]
+    if element.kind.set_type() || element.kind is .PosixClass { .. } { return .Needed }
+    let text = tree.text(regexp.text, set.children[0])
+    if multiple_codepoints(element.kind, text) { return .Needed }
+    if !std.bytes.is_valid_utf8(text) { return .Invalid }
+    if redundant(regexp.flags.contains('x'), text) { .Redundant } else { .Needed }
+}
+
+/// `multiple_codepoints?`: a `\u{...}` list of two or more codepoints
+/// (`text.scan(/\h+/).count`).
+priv fn multiple_codepoints(kind: rn.cops.style_redundant_regexp_escape.regexp_tree.Kind, text: [u8]) -> bool {
+    if kind != .Escape || !text.starts_with(b"\\u{") { return false }
+    let runs: u64 = 0
+    for i in 1..text.len() {
+        if std.text.is_ascii_hexdigit(text[i]) && !std.text.is_ascii_hexdigit(text[i - 1]) { runs += 1 }
+    }
+    runs >= 2
+}
+
+/// Whether an element means the same outside a character class.
+priv fn redundant(extended: bool, element: [u8]) -> bool {
+    // `whitespace_in_free_space_mode?`
+    if extended && std.slice.any(element, { byte => std.bytes.is_space(byte) }) { return false }
+    // `backslash_b?` and `octal_requiring_char_class?`
+    if element.len() == 2 && element[0] == '\\' && (element[1] == 'b' || (element[1] >= '1' && element[1] <= '9')) { return false }
+    // `requires_escape_outside_char_class?`
+    element.len() != 1 || std.bytes.find_byte_opt(b".*+?{}()|$", element[0]).is_none()
+}
+
+/// The offense on the set's `loc.body`. The text is Parser's buffer's (UTF-8, LF
+/// line ends), which is also what upstream's corrector inserts.
+priv fn offense(buffer: rn.cops.style_redundant_regexp_escape.regexp_source.Buffer, regexp: rn.cops.style_redundant_regexp_escape.regexp_source.Regexp, tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64) -> Option<rn.offense.Offense> {
+    let set = tree.exprs[id]
+    // `full_length` (the source through the quantifier) minus the quantifier's
+    // text, so with any free space before it.
+    let set_end = if set.quantifier is .Some(quantifier) { quantifier.end - quantifier.text.len() } else { set.end }
+    let length = rn.cops.style_redundant_regexp_escape.regexp_tree.char_count(regexp.text[set.start..set_end])
+    let text = buffer.text()
+    let begin = regexp.pos(buffer, set.ts)
+    let end = buffer.advance(begin, length)
+    if end > text.len() || length == 0 { return .None }
+
+    // `without_character_class`: `[#]` becomes `\#`, others lose their first and
+    // last character.
+    let inner_begin = buffer.advance(begin, 1)
+    let inner_end = std.num.max(buffer.advance(begin, length - 1), inner_begin)
+    let replacement: [u8] = if text[begin..end] == b"[#]" { b"\\#" } else { text[inner_begin..inner_end] }
+    let message = "Redundant single-element character class, `${std.text.from_utf8_lossy(text[begin..end])}` can be replaced with `${std.text.from_utf8_lossy(replacement)}`."
+    let (raw_begin, raw_end) = (buffer.to_raw(begin), buffer.to_raw(end))
+    .Some(rn.offense.Offense.new(COP_NAME, move message, raw_begin, raw_end).corrected_by([rn.offense.Edit.replace(raw_begin, raw_end, replacement.to_vec())]))
+}

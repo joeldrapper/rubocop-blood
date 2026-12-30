@@ -1,0 +1,702 @@
+namespace rn.cops.naming_inclusive_language
+
+pub const COP_NAME: str = "Naming/InclusiveLanguage"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingInclusiveLanguage), notes: "Token-based. Native confirmed (offenses unchanged with a dead Ruby worker) for the default config, the 12 FlaggedTerms/Check* variants and the autocorrect config. 0 diffs: spec corpus (31), 5 repos src+default (72), the 12 variants and the autocorrect config on default repos (WholeWord, Regex, AllowedRegex incl. blank/regexp entries, Suggestions nil/''/[]/non-string, lookarounds, CheckFilepaths), a probe corpus of Ruby's per-Regexp US-ASCII/UTF-8 recompilation (WholeWord `[\\W_]` matching `ss`/`st`/`ff`/`fi`/`fl` after a non-ASCII token, binary files with UTF-8-like high bytes (`\\b`, `[\\W_]`, `\\w`, POSIX classes, fixed-encoding errors), non-ASCII paths, clobbering; Ruby 2.7 and 3.4, plain/-a/-A); difftest -a/-A (rails, mastodon, discourse; default and correctable terms, incl. in-cop ClobberingError) and rubocop specs -A. Bridged: custom patterns whose case-insensitive matching config::regex can't reproduce (check_faithful: letter, negated, nested or POSIX bracket classes, word/hex/property escapes, {n,m}, (?:...) and other (? groups but lookarounds, back-references, \\x/\\u/octal escapes). fixed_encoding follows re.c's scan (comments, (?x) scoping, classes, escapes; unit table + 280k fuzzed sources vs Ruby 3.3.6); 0 diffs on bridged edge configs hiding \\u/\\p in comments (UTF-8/binary/Latin-1, 2.7/3.4, plain/-a/-A)." }
+
+pub const AUTOCORRECTS: bool = true
+
+/// `[\W_]` under `i` in a lookbehind, as Onigmo compiles it for UTF-8: a
+/// non-word character, or (case-insensitively, `ſ` folding to `s`) the
+/// ASCII-ending full case fold of one (`ß`, `ﬅ`/`ﬆ`, `ﬀ`/`ﬁ`/`ﬂ`, `ŉ`;
+/// `ﬃ`/`ﬄ` end in `fi`/`fl`). One lookbehind per length: Oniguruma rejects
+/// alternatives of different lengths inside a group in a lookbehind.
+const FOLD_BEHIND: str = "(?<=(?-i:[\\W_]))|(?<=(?-i:[sSſ][sSſtT]|[fF][fFiIlL]|ʼ[nN]))"
+
+/// The same in a lookahead: the ASCII-starting full case folds (`ß`,
+/// `ﬅ`/`ﬆ`, `ﬀ`/`ﬁ`/`ﬂ`, `İ`, `ǰ`, `ẖ`, `ẗ`, `ẘ`, `ẙ`, `ẚ`).
+const FOLD_AHEAD: str = "(?-i:[\\W_]|[sSſ][sSſtT]|[fF][fFiIlL]|[iI]\u{307}|[jJ]\u{30C}|[hH]\u{331}|[tT]\u{308}|[wW]\u{30A}|[yY]\u{30A}|[aA]\u{2BE})"
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let allowed: Vec<str> = []
+    let sources: Vec<str> = []
+    let ascii: Vec<str> = []
+    let unicode: Vec<str> = []
+    let terms: Vec<Term> = []
+    match options.get("FlaggedTerms") {
+        .None | .Some(.Nil) => {}
+        .Some(.Hash(definitions)) => for (key, value) in definitions.entries() {
+            if value is .Nil { continue }
+            let .Hash(definition) = value else { return .Err("FlaggedTerms: unsupported term definition") }
+            push_allowed(rn.config.value.hget(definition, "AllowedRegex"), mut allowed)?
+            let .Str(name) = key else { return .Err("FlaggedTerms: non-string term") }
+            let source = source_of(name, definition)?
+            sources.push(source.ruby.clone())
+            ascii.push(source.ascii.clone())
+            unicode.push((source.unicode ?? source.ascii).clone())
+            let term = term(source, rn.config.value.hget(definition, "Suggestions"))?
+            // Upstream's hash has one entry for terms with the same regexp.
+            if terms.find_index({ other => other.source == term.source }) is .Some(i) { terms[i] = move term } else { terms.push(move term) }
+        }
+        _ => return .Err("FlaggedTerms: not a hash")
+    }
+    let flagged: Option<Pattern> = .None
+    if !terms.is_empty() {
+        let whole_word = terms.any({ term => term.pattern.unicode.is_some() })
+        flagged = .Some(Pattern {
+            ascii: rx.compile(std.text.join(ascii, "|"), IGNORECASE)?,
+            unicode: if whole_word { .Some(rx.compile(std.text.join(unicode, "|"), IGNORECASE)?) } else { .None },
+            fixed: fixed_encoding(std.text.join(sources, "|")),
+        })
+    }
+    let mask: Option<Pattern> = .None
+    if !allowed.is_empty() {
+        let source = std.text.join(allowed, "|")
+        mask = .Some(Pattern { ascii: rx.compile(source, IGNORECASE)?, unicode: .None, fixed: fixed_encoding(source) })
+    }
+    .Ok(.NamingInclusiveLanguage(Box.new(Configured {
+        identifiers: options.is_on("CheckIdentifiers"),
+        constants: options.is_on("CheckConstants"),
+        variables: options.is_on("CheckVariables"),
+        symbols: options.is_on("CheckSymbols"),
+        strings: options.is_on("CheckStrings"),
+        comments: options.is_on("CheckComments"),
+        filepaths: options.is_on("CheckFilepaths"),
+        flagged,
+        allowed: mask,
+        terms,
+    })))
+}
+
+const IGNORECASE: i64 = 1
+
+
+/// The regexp of a flagged term.
+struct Source {
+    /// Upstream's `regex_string`.
+    ruby: str
+    /// What Onigmo compiles that to. It differs only for `WholeWord`, whose
+    /// `[\W_]` is here in `(?-i:...)`: under `i`, Oniguruma case-folds a
+    /// bracketed `\W` (so `[\W_]` would match `s` and `k`, via U+017F and
+    /// U+212A), but Ruby's ASCII `\W` does not fold.
+    ascii: str
+    /// What it compiles that to for UTF-8, if something else.
+    unicode: Option<str>
+}
+
+priv fn source_of(term: str, definition: Map<rn.config.value.Value, rn.config.value.Value>) -> Result<Source, str> {
+    if rn.config.value.hget(definition, "Regex") is .Some(custom) && custom.truthy() {
+        let source = match custom {
+            .Regexp(regexp) => regexp.source.clone()
+            .Str(source) => source.clone()
+            _ => return .Err("FlaggedTerms: unsupported Regex")
+        }
+        check_faithful(source)?
+        return .Ok(Source { ruby: source.clone(), ascii: source, unicode: .None })
+    }
+    check_faithful(term)?
+    if rn.config.value.hget(definition, "WholeWord") is .Some(setting) && setting.truthy() {
+        return .Ok(Source {
+            ruby: "(?:\\b|(?<=[\\W_]))${term}(?:\\b|(?=[\\W_]))",
+            ascii: "(?:\\b|(?<=(?-i:[\\W_])))${term}(?:\\b|(?=(?-i:[\\W_])))",
+            unicode: .Some("(?:\\b|${FOLD_BEHIND})${term}(?:\\b|(?=${FOLD_AHEAD}))"),
+        })
+    }
+    .Ok(Source { ruby: term.clone(), ascii: term.clone(), unicode: .None })
+}
+
+priv fn term(source: Source, suggestions: Option<view rn.config.value.Value>) -> Result<Term, str> needs { rx.Cache } {
+    let unicode: Option<rx.Regex> = .None
+    if source.unicode is .Some(pattern) { unicode = .Some(rx.compile(pattern, IGNORECASE)?) }
+    let pattern = Pattern { ascii: rx.compile(source.ascii, IGNORECASE)?, unicode, fixed: fixed_encoding(source.ruby) }
+    let advice = ""
+    let replacement: Option<str> = .None
+    if suggestions is .Some(value) {
+        advice = suggestion(value)?
+        replacement = sole_term(value)
+    }
+    .Ok(Term { source: source.ruby.clone(), pattern, advice, replacement })
+}
+
+/// `process_allowed_regex`: `Array(allowed)`, each a regexp source.
+priv fn push_allowed(allowed: Option<view rn.config.value.Value>, mut out: Vec<str>) -> Result<(), str> {
+    match allowed {
+        .None | .Some(.Nil) => {}
+        .Some(.Hash(_)) => return .Err("AllowedRegex: hash")
+        .Some(.Array(list)) => for value in list { out.push(allowed_source(value)?) }
+        .Some(value) => out.push(allowed_source(value)?)
+    }
+    .Ok(())
+}
+
+priv fn allowed_source(value: rn.config.value.Value) -> Result<str, str> {
+    match value {
+        .Str(source) => {
+            check_faithful(source)?
+            // A blank string becomes `nil`, an empty alternative once joined.
+            .Ok(if rn.cops.util.is_blank(source) { "" } else { source.clone() })
+        }
+        .Regexp(regexp) => {
+            check_faithful(regexp.source)?
+            .Ok(regexp.source.clone())
+        }
+        .Nil => .Ok("")
+        .Int(_) | .Float(_) | .Bool(_) | .Sym(_) => .Ok(value.to_s())
+        _ => .Err("AllowedRegex: unsupported element")
+    }
+}
+
+/// `preprocess_suggestions` and `format_suggestions`.
+priv fn suggestion(value: rn.config.value.Value) -> Result<str, str> {
+    let quoted: Vec<str> = []
+    match value {
+        .Nil => {}
+        .Str(term) => if !rn.cops.util.is_blank(term) { quoted.push("'${term}'") }
+        .Array(list) => for term in list { quoted.push("'${term.to_s()}'") }
+        _ => return .Err("Suggestions: unsupported value")
+    }
+    let .Some(last) = quoted.try_pop() else { return .Ok("") }
+    .Ok(match quoted.len() {
+        0 => " with ${last}"
+        1 => " with ${quoted[0]} or ${last}"
+        _ => " with ${std.text.join(quoted, ", ")}, or ${last}"
+    })
+}
+
+/// `preferred_sole_term`.
+priv fn sole_term(value: rn.config.value.Value) -> Option<str> {
+    match value {
+        .Str(term) => .Some(term.clone())
+        // The one that is not nil need not be the first.
+        .Array(list) => if list.count({ term => term.truthy() }) == 1 { sole_term(list[0]) } else { .None }
+        _ => .None
+    }
+}
+
+pub struct Configured {
+    identifiers: bool
+    constants: bool
+    variables: bool
+    symbols: bool
+    strings: bool
+    comments: bool
+    filepaths: bool
+    /// Every term, as alternatives.
+    flagged: Option<Pattern>
+    /// Every `AllowedRegex`, as alternatives.
+    allowed: Option<Pattern>
+    terms: Vec<Term>
+}
+
+struct Term {
+    /// The hash key upstream has its regexp for.
+    source: str
+    pattern: Pattern
+    /// `SuggestionString`.
+    advice: str
+    /// What the term is corrected to.
+    replacement: Option<str>
+}
+
+/// A `Regexp` as Ruby compiles it for text in ASCII and, if that differs, in
+/// UTF-8.
+struct Pattern {
+    ascii: rx.Regex
+    unicode: Option<rx.Regex>
+    /// `Regexp#fixed_encoding?`.
+    fixed: bool
+}
+
+/// The encoding of a text, or the one that a `Regexp` is compiled for.
+@derive(Copy, Eq)
+pub enum Enc {
+    UsAscii
+    Utf8
+    Binary
+}
+
+/// Which encodings upstream's regexps, made anew for each file, are compiled
+/// for: matching another text recompiles one (`rb_reg_prepare_enc`), and it
+/// stays so.
+struct Compiled {
+    flagged: Enc
+    terms: Vec<Enc>
+}
+
+/// The regexp to match `text` with. `Err` is `Encoding::CompatibilityError`.
+priv fn Pattern.prepare(pattern: Pattern, mut compiled: Enc, enc: Enc, text: str) -> Result<view rx.Regex, rn.cops.CopError> {
+    if pattern.fixed {
+        if enc == .Binary && !std.bytes.is_ascii(text) {
+            return .Err(error("Encoding::CompatibilityError", "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)"))
+        }
+    } else if compiled != enc && (compiled != .UsAscii || !std.bytes.is_ascii(text)) {
+        compiled = enc
+    }
+    match pattern.unicode {
+        .Some(unicode) if pattern.fixed || compiled == .Utf8 => .Ok(unicode)
+        _ => .Ok(pattern.ascii)
+    }
+}
+
+priv fn error(class: str, message: str) -> rn.cops.CopError {
+    rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: class.clone(), message: message.clone() }
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer, rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let .Some(flagged) = cop.flagged else { return offenses }
+    let compiled = Compiled { flagged: .UsAscii, terms: [.UsAscii for _ in cop.terms] }
+    // An error ends the investigation, but keeps its offenses.
+    let result = cop.check_path(flagged, file, mut compiled, mut offenses)
+    if result.is_ok() { result = cop.check_tokens(flagged, file, mut compiled, mut offenses) }
+    if result is .Err(error) { file.cop_error(error) }
+    move offenses
+}
+
+/// `investigate_filepath`.
+priv fn Configured.check_path(cop: Configured, flagged: Pattern, file: rn.cops.FileContext, mut compiled: Compiled, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.cops.CopError> needs { rx.Cache } {
+    if !cop.filepaths { return .Ok(()) }
+    let enc: Enc = if file.has_utf8_path { .Utf8 } else { .Binary }
+    let words = cop.flagged_words(flagged, enc, if file.has_utf8_path { file.path.to_owned() } else { rn.cops.util.bytes_as_chars(std.bytes.of_str(file.path)) }, mut compiled)?
+    if words.is_empty() { return .Ok(()) }
+    let shown = words.map({ word => display(word, enc) })
+    let message = "Consider replacing '${std.text.join(shown, "', '")}' in file path with other terms."
+    if words.len() == 1 { message = "Consider replacing '${shown[0]}' in file path${cop.find_term(enc, words[0], mut compiled)?.suffix()}." }
+    offenses.push(rn.offense.Offense { global: true, ..rn.offense.Offense.new(COP_NAME, move message, 0, 0) })
+    .Ok(())
+}
+
+/// `investigate_tokens`.
+priv fn Configured.check_tokens(cop: Configured, flagged: Pattern, file: rn.cops.FileContext, mut compiled: Compiled, mut offenses: Vec<rn.offense.Offense>) -> Result<(), rn.cops.CopError> needs { rn.tokens.lex.Lexer, rx.Cache } {
+    let tokens = file.tokens()
+    let enc: Enc = if file.source.encoding().is_binary() { .Binary } else { .Utf8 }
+    let buffer: Option<Buffer> = .None
+    let seen: Set<(u64, u64)> = Set.new()
+    let corrections = rn.corrector.Corrector.new(file.source.raw.len())
+    for token in tokens.as_slice() {
+        if !cop.checks(token.kind) { continue }
+        let text = if enc == .Binary { rn.cops.util.bytes_as_chars(tokens.text(token)) } else { tokens.text_str(token) }
+        for word in cop.flagged_words(flagged, enc, text, mut compiled)? {
+            if buffer.is_none() { buffer = .Some(Buffer.new(file.source)) }
+            let .Some(source) = buffer else { break }
+            // `token.pos.source.index(word)`: the first in the token, even for
+            // a later match.
+            let .Some((begin, end)) = source.find(raw_bytes(word, enc), token) else { return .Err(error("TypeError", "nil can't be coerced into Integer")) }
+            let term = cop.find_term(enc, word, mut compiled)?
+            if !seen.insert((begin, end)) { continue }
+            let offense = rn.offense.Offense.new(COP_NAME, "Consider replacing '${display(word, enc)}'${term.suffix()}.", begin, end)
+            if term.replacement is .Some(replacement) && (begin != end || !replacement.is_empty()) {
+                // Upstream merges each correction into the cop's corrector: a
+                // word inside an earlier one's range (`admin` in
+                // `administrator`, found at the same index) clobbers it, and
+                // the error comes before the offense is added.
+                if file.autocorrect && file.enabled_lines(COP_NAME, begin, end) && !add_correction(mut corrections, begin, end, std.bytes.of_str(replacement)) {
+                    return .Err(error("Parser::ClobberingError", "Parser::Source::TreeRewriter detected clobbering"))
+                }
+                offense = (move offense).corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))])
+            }
+            offenses.push(move offense)
+        }
+    }
+    .Ok(())
+}
+
+priv fn add_correction(mut corrections: rn.corrector.Corrector, begin: u64, end: u64, text: [u8]) -> bool {
+    let correction = rn.corrector.Corrector.new(corrections.len)
+    correction.replace(begin, end, text).is_ok() && corrections.merge(correction).is_ok()
+}
+
+/// `check_token?`.
+priv fn Configured.checks(cop: Configured, kind: rn.tokens.Kind) -> bool {
+    match kind {
+        rn.tokens.Kind.tIDENTIFIER => cop.identifiers
+        rn.tokens.Kind.tCONSTANT => cop.constants
+        rn.tokens.Kind.tIVAR | rn.tokens.Kind.tCVAR | rn.tokens.Kind.tGVAR => cop.variables
+        rn.tokens.Kind.tSYMBOL => cop.symbols
+        rn.tokens.Kind.tSTRING | rn.tokens.Kind.tSTRING_CONTENT => cop.strings
+        rn.tokens.Kind.tCOMMENT => cop.comments
+        _ => false
+    }
+}
+
+/// `scan_for_words`, with what is allowed masked.
+priv fn Configured.flagged_words(cop: Configured, flagged: Pattern, enc: Enc, move text: str, mut compiled: Compiled) -> Result<Vec<str>, rn.cops.CopError> needs { rx.Cache } {
+    if cop.allowed is .Some(allowed) {
+        let regex = allowed.prepare(mut Enc.UsAscii, enc, text)?
+        let spans = regex.find_iter(text)
+        if !spans.is_empty() { text = mask(text, spans) }
+    }
+    let regex = flagged.prepare(mut compiled.flagged, enc, text)?
+    .Ok([text[begin..end].clone() for (begin, end) in regex.find_iter(text)])
+}
+
+/// `gsub(allowed) { |match| '*' * match.size }`
+priv fn mask(text: str, spans: [(u64, u64)]) -> str {
+    let out = ""
+    let last: u64 = 0
+    for (begin, end) in spans {
+        out.push(text[last..begin])
+        for _ in 0..text[begin..end].char_count() { out.push("*") }
+        last = end
+    }
+    out.push(text[last..])
+    move out
+}
+
+/// `find_flagged_term`. `Err` when no term matches the word by itself.
+priv fn Configured.find_term(cop: Configured, enc: Enc, word: str, mut compiled: Compiled) -> Result<view Term, rn.cops.CopError> needs { rx.Cache } {
+    for i in 0..cop.terms.len() {
+        let regex = cop.terms[i].pattern.prepare(mut compiled.terms[i], enc, word)?
+        if regex.is_match(word) { return .Ok(cop.terms[i]) }
+    }
+    .Err(error("NoMethodError", "undefined method `[]' for nil"))
+}
+
+priv fn Term.suffix(term: Term) -> str { if term.advice.is_empty() { " with another term" } else { term.advice.clone() } }
+
+/// The source as Parser's buffer has it.
+struct Buffer {
+    text: Vec<u8>
+    /// The raw offset of each byte, and of the end, unless they are the same.
+    offsets: Vec<u32>
+}
+
+priv fn Buffer.new(source: rn.source.SourceFile) -> Buffer {
+    match source.buffer_source() {
+        .Some((text, offsets)) => Buffer { text, offsets }
+        .None => Buffer { text: source.raw.clone(), offsets: [] }
+    }
+}
+
+/// The raw range of the first `word` in the token.
+priv fn Buffer.find(buffer: Buffer, word: [u8], token: rn.tokens.Token) -> Option<(u64, u64)> {
+    let (from, to) = (buffer.position(token.begin), buffer.position(token.end))
+    let begin = if word.is_empty() { from } else { std.bytes.find(buffer.text, from, to, word) }
+    if begin == to && !word.is_empty() { return .None }
+    .Some((buffer.raw_offset(begin), buffer.raw_offset(begin + word.len())))
+}
+
+priv fn Buffer.position(buffer: Buffer, raw: u64) -> u64 {
+    if buffer.offsets.is_empty() { raw } else { buffer.offsets[..].partition_point({ offset => offset.to_u64() < raw }) }
+}
+
+priv fn Buffer.raw_offset(buffer: Buffer, at: u64) -> u64 {
+    if buffer.offsets.is_empty() { at } else { buffer.offsets[std.num.min(at, buffer.offsets.len() - 1)].to_u64() }
+}
+
+/// The source bytes of matched text, undoing `bytes_as_chars`.
+pub fn raw_bytes(text: str, enc: Enc) -> Vec<u8> {
+    if enc != .Binary { return std.bytes.of_str(text) }
+    let out: Vec<u8> = []
+    for c in text.chars() {
+        if c >= rn.cops.util.HIGH_BYTE + 0x80 && c <= rn.cops.util.HIGH_BYTE + 0xFF { out.push((c - rn.cops.util.HIGH_BYTE).to_u8()) } else { out.push_str(std.text.from_scalar(c)) }
+    }
+    move out
+}
+
+/// A word for a message. Upstream's has the raw high bytes of an ASCII-8BIT
+/// word, which a message cannot; they become U+FFFD.
+priv fn display(word: str, enc: Enc) -> str { std.text.from_utf8_lossy(raw_bytes(word, enc)) }
+
+/// `Err` (the cop is bridged) unless Oniguruma is known to match the regexp as
+/// Onigmo does under `i`, which upstream gives every pattern. Two things
+/// differ:
+///
+/// * Oniguruma case-folds the ASCII classes that `\w`/`\W`/`\h`/`\H` are
+///   compiled to here, so a bracketed `\W` matches `s` (via U+017F) and `\w`
+///   matches U+017F and U+212A, where Onigmo matches neither; and Onigmo folds
+///   negated, nested and POSIX classes its own way.
+/// * Onigmo matches a multi-character fold (`ß` ~ `ss`, `ﬆ` ~ `st`) against
+///   a pattern's literal string as it optimises it, which Oniguruma does not
+///   follow: `ma[s]ter` and `pas{2}` match `maﬆer` and `paß` in Onigmo only,
+///   `ma(?:s)ter`, `ma\x73ter` and `master` in Oniguruma only.
+///
+/// So outside a bracket class only literals, `.`, `|`, capture groups,
+/// lookarounds, `?`/`*`/`+` (and their lazy/possessive forms), anchors,
+/// `\b`, `\B`, `\s`, `\S`, `\d`, `\D`, control escapes and escaped
+/// punctuation are accepted: no `{n,m}`, `(?:`/`(?i)`/`(?<name>`/`(?>`,
+/// back-references, `\x`/`\u`/octal escapes or `\w`/`\h`/`\p`/`\X`.
+priv fn check_faithful(source: str) -> Result<(), str> {
+    if is_faithful(std.bytes.of_str(source)) { .Ok(()) } else { .Err("/${source}/i is not matched natively") }
+}
+
+priv fn is_faithful(source: [u8]) -> bool {
+    let at: u64 = 0
+    while at < source.len() {
+        let rest = source[at..]
+        match rest[0] {
+            '\\' => {
+                if rest.len() < 2 || !(is_punctuation(rest[1]) || is_one_of(rest[1], b"tnrfvaesSdDbBAzZG")) { return false }
+                at += 2
+            }
+            '{' => return false
+            '(' => {
+                let lookaround = rest.starts_with(b"(?=") || rest.starts_with(b"(?!") || rest.starts_with(b"(?<=") || rest.starts_with(b"(?<!")
+                if rest.starts_with(b"(?") && !lookaround { return false }
+                at += if !lookaround { 1 } else if rest[2] == '<' { 4 } else { 3 }
+            }
+            '[' => {
+                let .Some(length) = faithful_class(rest) else { return false }
+                at += length
+            }
+            _ => { at += 1 }
+        }
+    }
+    true
+}
+
+/// The length of the bracket class that `source` starts with, if it is
+/// positive and holds only ASCII non-letters: characters, ranges of them that
+/// skip the letters, escaped punctuation, control escapes, `\s` and `\d`. The
+/// defaults' `[-_\s]` qualifies.
+priv fn faithful_class(source: [u8]) -> Option<u64> {
+    let at: u64 = 1
+    if source.starts_with(b"[^") { return .None }
+    if source.starts_with(b"[]") { at = 2 }
+    // The last plain character, which a `-` makes the start of a range.
+    let previous: Option<u8> = .None
+    while at < source.len() {
+        let b = source[at]
+        let next: u8 = if at + 1 < source.len() { source[at + 1] } else { 0 }
+        if b == ']' { return .Some(at + 1) }
+        if b == '[' || b >= 0x80 || std.text.is_ascii_alpha(b) || (b == '&' && next == '&') { return .None }
+        if b == '\\' {
+            if is_punctuation(next) { previous = .Some(next) } else if is_one_of(next, b"sdtnrfvae") { previous = .None } else { return .None }
+            at += 2
+        } else if b == '-' && next != ']' && previous is .Some(first) {
+            let is_plain = (is_punctuation(next) && next != '\\' && next != '[') || std.text.is_ascii_digit(next) || next == ' '
+            if !is_plain || next < first || (first < 'A' && next > 'Z') || (first < 'a' && next > 'z') { return .None }
+            previous = .None
+            at += 2
+        } else {
+            previous = .Some(b)
+            at += 1
+        }
+    }
+    .None
+}
+
+priv fn is_one_of(b: u8, set: [u8]) -> bool { std.slice.any(set, { other => other == b }) }
+
+priv fn is_punctuation(b: u8) -> bool { b > ' ' && b < 0x7F && !std.text.is_ascii_alnum(b) }
+
+/// `Regexp#fixed_encoding?` of `Regexp.new(source, Regexp::IGNORECASE)`, as
+/// Ruby 3.3's `unescape_nonascii0` (`re.c`) decides it: a non-ASCII character
+/// (in a comment too, unless escaped in a `(?#...)` one), or, outside
+/// comments, a `\u` escape of a non-ASCII code point, a `\p`/`\P` property, or
+/// a `\x`/octal/`\M-` escape of a high byte. Comments are `(?#...)` (where `\)`
+/// does not close it) and, in extended mode, `#` to the end of the line, both
+/// only outside a character class (a bare `[`/`]` depth counter, so `[]#]`
+/// closes at the first `]`).
+pub fn fixed_encoding(source: str) -> bool {
+    let scan = Scan { source: std.bytes.of_str(source), at: 0 }
+    scan.fixes_encoding(false, false)
+}
+
+struct Scan {
+    source: [u8]
+    at: u64
+}
+
+/// The byte `ahead` of the next one, 0 past the end.
+priv fn Scan.peek(scan: Scan, ahead: u64) -> u8 {
+    if scan.at + ahead < scan.source.len() { scan.source[scan.at + ahead] } else { 0 }
+}
+
+/// `unescape_nonascii0`. Extended mode follows `(?x)`/`(?-x)` (`(?x-x)` is
+/// off), which outside a scoped group lasts to the end of the source, past the
+/// enclosing group's `)`. A `(?x:` or `(?-x:` that changes the mode has its
+/// body scanned as `nested`, counting parentheses up to its `)`; one in there
+/// leaves its caller's count one too high, so the caller's mode then lasts past
+/// its own `)`. Ruby's errors (an invalid regexp) end the scan.
+priv fn Scan.fixes_encoding(mut scan: Scan, move extended: bool, nested: bool) -> bool {
+    let class_depth: u64 = 0
+    let parentheses: u64 = 1
+    while scan.at < scan.source.len() {
+        let b = scan.source[scan.at]
+        scan.at += 1
+        if b >= 0x80 { return true }
+        if b == '\\' {
+            let .Some(high) = scan.escape() else { return false }
+            if high { return true }
+        } else if b == '[' {
+            class_depth += 1
+        } else if class_depth > 0 {
+            if b == ']' { class_depth -= 1 }
+        } else if b == '#' && extended {
+            while scan.at < scan.source.len() && scan.peek(0) != '\n' {
+                if scan.peek(0) >= 0x80 { return true }
+                scan.at += 1
+            }
+        } else if b == ')' && nested {
+            parentheses -= 1
+            if parentheses == 0 { return false }
+        } else if b == '(' && scan.peek(0) == '?' && scan.peek(1) == '#' {
+            if scan.comment() { return true }
+        } else if b == '(' {
+            if nested { parentheses += 1 }
+            if scan.peek(0) != '?' { continue }
+            let .Some((mode, scoped)) = scan.options() else { continue }
+            if mode == extended { continue }
+            if !scoped { extended = mode } else if scan.fixes_encoding(mode, true) { return true }
+        }
+    }
+    false
+}
+
+/// Skips a `(?#...)` from its `?`; whether it has a non-ASCII character. An
+/// unterminated one is scanned as pattern (and Ruby then raises).
+priv fn Scan.comment(mut scan: Scan) -> bool {
+    let at = scan.at
+    while at < scan.source.len() {
+        let b = scan.source[at]
+        at += 1
+        if b >= 0x80 { return true }
+        if b == '\\' { at += if at < scan.source.len() { std.text.scalar_len(scan.source[at]) } else { 1 } }
+        if b == ')' {
+            scan.at = at
+            break
+        }
+    }
+    false
+}
+
+/// The extended mode that the options after a `(` set, and whether they are for
+/// a group (`(?x:`); `None` if they do not set it.
+priv fn Scan.options(scan: Scan) -> Option<(bool, bool)> {
+    let extended: Option<bool> = .None
+    let on = true
+    for b in scan.source[scan.at + 1..] {
+        match b {
+            'x' => { extended = .Some(on) }
+            '-' => { on = false }
+            'i' | 'm' | 'a' | 'd' | 'u' => {}
+            ':' | ')' => return .Some((extended?, b == ':'))
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Skips an escape after its backslash: whether it stands for a non-ASCII
+/// character, or `None` for Ruby's error.
+priv fn Scan.escape(mut scan: Scan) -> Option<bool> {
+    if scan.at == scan.source.len() { return .None }
+    let b = scan.peek(0)
+    scan.at += 1
+    if b == 'p' || b == 'P' || b >= 0x80 { return .Some(true) }
+    if b == 'u' { return scan.unicode_escape() }
+    // Digits up to 0177 may be a back-reference.
+    if b >= '1' && b <= '7' && octal(scan.source[scan.at - 1..]).0 <= 0o177 { return .Some(false) }
+    if (b >= '0' && b <= '7') || is_one_of(b, b"xcCM") {
+        scan.at -= 1
+        return .Some(scan.escaped_byte()? >= 0x80)
+    }
+    .Some(false)
+}
+
+/// `read_escaped_byte`, after the backslash.
+priv fn Scan.escaped_byte(mut scan: Scan) -> Option<u32> {
+    let (meta, control) = (false, false)
+    let code: u32 = 0
+    loop {
+        if scan.at >= scan.source.len() { return .None }
+        let b = scan.peek(0)
+        scan.at += 1
+        if b >= '0' && b <= '7' {
+            let (value, length) = octal(scan.source[scan.at - 1..])
+            scan.at += length - 1
+            code = value
+            break
+        }
+        match b {
+            '\\' => {
+                code = '\\'
+                break
+            }
+            // Control characters, whatever their code: all are ASCII.
+            'n' | 't' | 'r' | 'f' | 'v' | 'a' | 'e' => break
+            'x' => {
+                let (value, length) = hex(scan.source[scan.at..], 2)
+                if length == 0 { return .None }
+                scan.at += length
+                code = value
+                break
+            }
+            'M' => {
+                if meta || scan.peek(0) != '-' { return .None }
+                meta = true
+                scan.at += 1
+            }
+            'C' => {
+                if control || scan.peek(0) != '-' { return .None }
+                control = true
+                scan.at += 1
+            }
+            'c' => {
+                if control { return .None }
+                control = true
+            }
+            _ => return .None
+        }
+        // After `\M-`, `\C-` or `\c`: another escape, or the character.
+        if scan.at >= scan.source.len() { return .None }
+        scan.at += 1
+        if scan.source[scan.at - 1] != '\\' {
+            code = scan.source[scan.at - 1].to_u32()
+            break
+        }
+    }
+    if code > 0xFF { return .None }
+    if control { code = code & 0x1F }
+    .Some(if meta { code | 0x80 } else { code })
+}
+
+/// A `\u` escape after its `u`: `append_utf8` fixes the encoding only for a
+/// non-ASCII code point.
+priv fn Scan.unicode_escape(mut scan: Scan) -> Option<bool> {
+    if scan.peek(0) != '{' {
+        let (code, length) = hex(scan.source[scan.at..], 4)
+        if length < 4 || !is_scalar(code) { return .None }
+        scan.at += 4
+        return .Some(code >= 0x80)
+    }
+    scan.at += 1
+    let high: Option<bool> = .None
+    loop {
+        while rn.cops.util.is_space(scan.peek(0)) { scan.at += 1 }
+        let (code, length) = hex(scan.source[scan.at..], 7)
+        if length == 0 { break }
+        if length > 6 || !is_scalar(code) { return .None }
+        high = .Some(code >= 0x80 || high is .Some(true))
+        scan.at += length
+    }
+    if scan.peek(0) != '}' { return .None }
+    scan.at += 1
+    high
+}
+
+priv fn is_scalar(code: u32) -> bool { code <= 0x10FFFF && (code < 0xD800 || code > 0xDFFF) }
+
+/// The value and length of up to three octal digits (`scan_oct`).
+priv fn octal(digits: [u8]) -> (u32, u64) {
+    let value: u32 = 0
+    let length: u64 = 0
+    while length < 3 && length < digits.len() && digits[length] >= '0' && digits[length] <= '7' {
+        value = value * 8 + (digits[length] - '0').to_u32()
+        length += 1
+    }
+    (value, length)
+}
+
+/// The value and length of up to `most` hexadecimal digits.
+priv fn hex(digits: [u8], most: u64) -> (u32, u64) {
+    let value: u32 = 0
+    let length: u64 = 0
+    while length < most && length < digits.len() && std.text.is_ascii_hexdigit(digits[length]) {
+        let digit = digits[length]
+        value = value * 16 + (if digit <= '9' { digit - '0' } else { (digit | 0x20) - 'a' + 10 }).to_u32()
+        length += 1
+    }
+    (value, length)
+}

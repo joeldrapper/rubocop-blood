@@ -1,0 +1,87 @@
+namespace rn.cops.style_redundant_regexp_constructor
+
+pub const COP_NAME: str = "Style/RedundantRegexpConstructor"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantRegexpConstructor), notes: "Verified 0 diffs: copdiff spec dir, 5 default repos, src/ variant, edge files (CRLF, BOM, binary/Shift_JIS/EUC-JP/Latin-1, heredocs, comments, &., blocks, ambiguous `/ a/`, Ruby 2.7/3.4); -a/-A on spec dir, rails/mastodon/sinatra, discourse variant, edge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleRedundantRegexpConstructor(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls() {
+        let name = call.name().as_slice()
+        if name != b"new" && name != b"compile" { continue }
+        let .Some(regexp) = regexp_argument(call) else { continue }
+        let (begin, end) = rn.shapes.send_range(call)
+        let offense = rn.offense.Offense.new(COP_NAME, "Remove the redundant `Regexp.${std.text.from_utf8_lossy(name)}`.", begin, end)
+        if starts_ambiguous(regexp) && is_first_command_argument(nodes, id, begin) {
+            offenses.push(move offense)
+            continue
+        }
+        // `regexp.source`: like the unchanged parts of the corrected source, it
+        // is what Parser's buffer holds.
+        let source: Vec<u8> = []
+        file.source.buffer_bytes(regexp.location().start(), regexp.location().end(), mut source)
+        offenses.push(offense.corrected_by([rn.offense.Edit.replace(begin, end, move source)]))
+    }
+    move offenses
+}
+
+/// The literal of `Regexp.new(/regexp/)`.
+priv fn regexp_argument(call: prism.CallNode) -> Option<prism.Node> {
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || !(arguments.at(0).kind() is .RegularExpressionNode | .InterpolatedRegularExpressionNode) { return .None }
+    if call.is_safe_navigation() || !rn.shapes.is_global_const(call.receiver()?, [b"Regexp"]) { return .None }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+    .Some(arguments.at(0))
+}
+
+/// Whether Ruby may take the `/` of the literal for a division after a method
+/// name.
+priv fn starts_ambiguous(node: prism.Node) -> bool {
+    if node.as_regular_expression_node() is .Some(regexp) {
+        return regexp.opening_loc().as_slice() == b"/" && content_starts_ambiguous([regexp.content_loc().as_slice()])
+    }
+    let .Some(regexp) = node.as_interpolated_regular_expression_node() else { return false }
+    if regexp.opening_loc().as_slice() != b"/" { return false }
+    let parts: Vec<[u8]> = []
+    for part in regexp.parts().iter() {
+        if part.as_string_node() is .Some(string) { parts.push(string.content_loc().as_slice()) }
+    }
+    content_starts_ambiguous(parts)
+}
+
+/// `regexp.content.match?(/\A[\s=]/)` on Parser's `str` values, given the raw
+/// source of the regexp's string parts.
+priv fn content_starts_ambiguous(parts: [[u8]]) -> bool {
+    for part in parts {
+        let at: u64 = 0
+        // Line continuations have no value.
+        while part[at..].starts_with(b"\\\n") || part[at..].starts_with(b"\\\r\n") { at += if part[at + 1] == '\n' { 2 } else { 3 } }
+        if at < part.len() { return part[at] == '=' || std.bytes.is_space(part[at]) }
+    }
+    false
+}
+
+/// Whether what starts at `begin` is the first argument of a call without
+/// parentheses.
+priv fn is_first_command_argument(nodes: rn.cops.nodes.NodeIndex, id: u32, begin: u64) -> bool {
+    for ancestor in nodes.ancestors(id) {
+        if nodes.kind(ancestor) != .CallNode { continue }
+        let node = nodes.node(ancestor)
+        if first_argument_begin(node) == .Some(begin) && rn.cops.util.expression.is_command_call(node) { return true }
+    }
+    false
+}
+
+priv fn first_argument_begin(node: prism.Node) -> Option<u64> {
+    let call = node.as_call_node()?
+    if call.arguments() is .Some(arguments) { return .Some(arguments.arguments().first()?.location().start()) }
+    .Some(call.block()?.location().start())
+}

@@ -1,0 +1,84 @@
+namespace rn.cops.layout_space_inside_hash_literal_braces
+
+pub const COP_NAME: str = "Layout/SpaceInsideHashLiteralBraces"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideHashLiteralBraces), status: rn.cops.Status.Verified, notes: "Built on `SurroundingSpace` (`src/cops/mixins`). Native autocorrect. Every style and empty-braces style checked on the corpus and edge cases." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "space" => .Space
+        "no_space" => .NoSpace
+        "compact" => .Compact
+        other => return .Err("unsupported EnforcedStyle $other")
+    }
+    .Ok(.LayoutSpaceInsideHashLiteralBraces(Box.new(Configured { style, no_space_in_empty: options.str("EnforcedStyleForEmptyBraces") == .Some("no_space") })))
+}
+
+@derive(Copy, Eq)
+priv enum Style {
+    Space
+    NoSpace
+    Compact
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    /// `enforce_no_space_style_for_empty_braces?`.
+    no_space_in_empty: bool
+}
+
+/// `on_hash` and `on_hash_pattern`. A hash without braces is checked when it
+/// begins and ends with a brace all the same: `foo({} => {})`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses = rn.cops.mixins.surrounding_space.SpaceOffenses.new()
+    let source = file.source.raw
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.HashNode, .KeywordHashNode, .HashPatternNode]) {
+        let node = nodes.node(id)
+        let range = node.location()
+        if source[range.start()] != '{' || source[range.end() - 1] != '}' { continue }
+        let tokens = file.tokens().within(range.start(), range.end())
+        let count = tokens.len()
+        if count < 2 || !tokens[0].left_brace() || !tokens[count - 1].right_curly_brace() { continue }
+        cop.check(file, tokens[0], tokens[1], mut offenses)
+        if count > 2 { cop.check(file, tokens[count - 2], tokens[count - 1], mut offenses) }
+        if cop.no_space_in_empty && node.kind() != .KeywordHashNode { check_whitespace_only(file, range.start() + 1, range.end() - 1, mut offenses) }
+    }
+    offenses.found
+}
+
+/// `check` and `incorrect_style_detected`.
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, first: rn.tokens.Token, second: rn.tokens.Token, mut offenses: rn.cops.mixins.surrounding_space.SpaceOffenses) {
+    let tokens = file.tokens()
+    if tokens.line(first) < tokens.line(second) || second.comment() { return }
+    let empty = first.left_brace() && second.right_curly_brace()
+    let wants_space = if cop.style == .Compact && first.kind == second.kind { false } else if empty { !cop.no_space_in_empty } else { cop.style != .NoSpace }
+    if tokens.space_after(first) == wants_space { return }
+
+    let source = file.source.raw
+    let opening = first.left_brace()
+    let inside = if empty { "empty hash literal braces" } else if opening { "{" } else { "}" }
+    let brace = if opening { first } else { second }
+    // The corrections never overlap, so none of them fails.
+    if wants_space {
+        let _ = offenses.add(file, COP_NAME, brace.begin, brace.end, "Space inside $inside missing.", { corrector =>
+            if opening { corrector.insert_after(brace.begin, brace.end, " ") } else { corrector.insert_before(brace.begin, brace.end, " ") }
+        })
+        return
+    }
+    let (begin, end) = rn.cops.mixins.surrounding_space.side_space_range(source, brace.begin, brace.end, if opening { .Right } else { .Left }, false)
+    let _ = offenses.add(file, COP_NAME, begin, end, "Space inside $inside detected.", { corrector =>
+        // A form feed counts as space but is not in the range, and upstream
+        // then inserts a space.
+        if begin == end { corrector.insert_before(begin, end, " ") } else { corrector.remove(begin, end) }
+    })
+}
+
+/// `check_whitespace_only_hash`.
+priv fn check_whitespace_only(file: rn.cops.FileContext, begin: u64, end: u64, mut offenses: rn.cops.mixins.surrounding_space.SpaceOffenses) {
+    if begin >= end || !std.slice.all(file.source.raw[begin..end], { byte => rn.cops.util.is_space(byte) }) { return }
+    let _ = offenses.add(file, COP_NAME, begin, end, "Space inside empty hash literal braces detected.", { corrector => corrector.remove(begin, end) })
+}

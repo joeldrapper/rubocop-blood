@@ -1,0 +1,191 @@
+/// `Unicode::DisplayWidth.of` from unicode-display_width 3.3.0, which the
+/// clang-style formatters use to draw the caret line.
+///
+/// Default options: ambiguous characters are 1 column wide, no overwrites, and
+/// emoji sequences as `EmojiSupport.recommended` picks for the environment
+/// ([emoji_mode]). `ruby/gen_emoji_width.rb` generates the emoji tables; the
+/// `DISPLAY_WIDTH_CASES` test checks `:rgi` against the gem.
+namespace rn.formatter.display_width
+
+/// `EmojiSupport.recommended`.
+@derive(Copy, Eq)
+pub enum EmojiMode {
+    None
+    Rgi
+    RgiAt
+    All
+    AllNoVs16
+    Vs16
+}
+
+/// The mode the environment asks for.
+pub fn emoji_mode() -> EmojiMode needs { std.sys.Env } {
+    if std.sys.Env.var_bytes("CI").is_some() { return .Rgi }
+    match std.sys.Env.var("TERM_PROGRAM") ?? "" {
+        "iTerm.app" => return .All
+        "Apple_Terminal" => return .RgiAt
+        "WezTerm" => return .AllNoVs16
+        _ => {}
+    }
+    let term = std.sys.Env.var("TERM") ?? ""
+    if term == "contour" || term == "foot" {
+        .All
+    } else if term.contains("kitty") || std.sys.Env.var_bytes("WT_SESSION").is_some() {
+        .Vs16
+    } else {
+        .None
+    }
+}
+
+/// Display width of a string.
+pub fn of(text: str, mode: EmojiMode) -> u64 {
+    if mode != .None && !text.is_ascii() {
+        let characters: Vec<u32> = [character + 0u32 for character in text.chars()]
+        return std.num.max(emoji_width(characters, mode), 0).to_u64()
+    }
+    let width: i64 = 0
+    for character in text.chars() { width += character_width(character + 0u32) }
+    std.num.max(width, 0).to_u64()
+}
+
+/// Display width of a string that may be binary: the gem reads it as UTF-8 when
+/// it is valid UTF-8, else converts it with every byte from 0x80 up replaced by
+/// U+FFFD, 1 wide.
+pub fn of_bytes(bytes: [u8], mode: EmojiMode) -> u64 {
+    if (try bytes.to_str()) is .Ok(text) { return of(text, mode) }
+    let width: i64 = 0
+    for byte in bytes { width += if byte < 0x80 { character_width(byte.to_u32()) } else { 1 } }
+    std.num.max(width, 0).to_u64()
+}
+
+/// The width of one character: 0 or -1 for some control characters.
+priv fn character_width(character: u32) -> i64 {
+    // Everything up to the first ambiguous character is 1 wide.
+    if character >= 0x10 && character < 0x300 { return 1 }
+    let at = rn.formatter.display_width_table.WIDTHS.partition_point({ range => range.1 < character })
+    if at == rn.formatter.display_width_table.WIDTHS.len() { return 1 }
+    let (first, _, width) = rn.formatter.display_width_table.WIDTHS[at]
+    if first <= character { width.to_i64() } else { 1 }
+}
+
+priv fn in_ranges(ranges: [(u32, u32)], character: u32) -> bool {
+    let at = ranges.partition_point({ range => range.1 < character })
+    at < ranges.len() && ranges[at].0 <= character
+}
+
+priv const ZWJ: u32 = 0x200D
+priv const VS16: u32 = 0xFE0F
+priv const KEYCAP: u32 = 0x20E3
+
+priv fn is_modifier(character: u32) -> bool { character >= 0x1F3FB && character <= 0x1F3FF }
+
+priv fn is_keycap_base(character: u32) -> bool { character == '#' || character == '*' || (character >= '0' && character <= '9') }
+
+/// `DisplayWidth.emoji_width` plus the width of the characters around the emoji.
+priv fn emoji_width(text: [u32], mode: EmojiMode) -> i64 {
+    let width: i64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if candidate(text, at, mode != .Vs16, mode != .AllNoVs16) is .Some((end, kind)) {
+            width += candidate_width(text[at..end], kind, mode)
+            at = end
+        } else {
+            width += character_width(text[at])
+            at += 1
+        }
+    }
+    width
+}
+
+priv fn candidate_width(text: [u32], kind: Kind, mode: EmojiMode) -> i64 {
+    if mode != .Rgi && mode != .RgiAt { return 2 }
+    if is_rgi(text, kind) { return if mode == .RgiAt { character_width(text[0]) } else { 2 } }
+    // Under `:rgi` the VS16 sequences inside are 2 wide.
+    let width: i64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if mode == .Rgi && candidate(text, at, false, true) is .Some((end, _)) {
+            width += 2
+            at = end
+        } else {
+            width += character_width(text[at])
+            at += 1
+        }
+    }
+    width
+}
+
+/// Which alternative of the gem's candidate regexps matched.
+@derive(Copy, Eq)
+priv enum Kind {
+    /// `.[mod VS16]?(ZWJ .[mod VS16]?)+`
+    Zwj
+    /// `.[mod]`
+    Modified
+    /// `[#*0-9] VS16 U+20E3`
+    Keycap
+    /// A text-presentation character (not a keycap base), then VS16.
+    Vs16
+}
+
+/// The candidate at `at` for `REGEX_EMOJI_ALL_SEQUENCES` (`sequences`) and
+/// `REGEX_EMOJI_VS16` (`vs16`), alternatives in the gem's order: where it ends, and
+/// which it is.
+priv fn candidate(text: [u32], at: u64, sequences: bool, vs16: bool) -> Option<(u64, Kind)> {
+    // `.` does not match a newline.
+    if text[at] == '\n' { return .None }
+    let next: u32 = if at + 1 < text.len() { text[at + 1] } else { 0 }
+    if sequences {
+        let end = skip_variation(text, at + 1)
+        let joined = false
+        while end + 1 < text.len() && text[end] == ZWJ && text[end + 1] != '\n' {
+            end = skip_variation(text, end + 2)
+            joined = true
+        }
+        if joined { return .Some((end, .Zwj)) }
+        if is_modifier(next) { return .Some((at + 2, .Modified)) }
+    }
+    if next != VS16 { return .None }
+    if is_keycap_base(text[at]) {
+        return if at + 2 < text.len() && text[at + 2] == KEYCAP { .Some((at + 3, .Keycap)) } else { .None }
+    }
+    if vs16 && in_ranges(rn.formatter.emoji_table.TEXT_PRESENTATION, text[at]) { .Some((at + 2, .Vs16)) } else { .None }
+}
+
+/// `[mod VS16]?`
+priv fn skip_variation(text: [u32], at: u64) -> u64 {
+    if at < text.len() && (is_modifier(text[at]) || text[at] == VS16) { at + 1 } else { at }
+}
+
+/// `candidate == candidate[Unicode::Emoji::REGEX_INCLUDE_MQE_UQE]`
+priv fn is_rgi(text: [u32], kind: Kind) -> bool {
+    match kind {
+        .Keycap | .Vs16 => true
+        .Modified => in_ranges(rn.formatter.emoji_table.MODIFIER_BASES, text[0])
+        .Zwj => is_zwj_sequence(text)
+    }
+}
+
+/// Whether the sorted table of sequences has `text`.
+priv fn is_zwj_sequence(text: [u32]) -> bool {
+    let low: u64 = 0
+    let high = rn.formatter.emoji_table.ZWJ_STARTS.len() - 1
+    while low < high {
+        let middle = (low + high) / 2
+        let start = rn.formatter.emoji_table.ZWJ_STARTS[middle].to_u64()
+        let end = rn.formatter.emoji_table.ZWJ_STARTS[middle + 1].to_u64()
+        match cmp(rn.formatter.emoji_table.ZWJ_DATA[start..end], text) {
+            .Less => low = middle + 1
+            .Greater => high = middle
+            .Equal => return true
+        }
+    }
+    false
+}
+
+priv fn cmp(a: [u32], b: [u32]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    a.len().cmp(b.len())
+}

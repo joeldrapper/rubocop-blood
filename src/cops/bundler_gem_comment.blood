@@ -1,0 +1,417 @@
+namespace rn.cops.bundler_gem_comment
+
+pub const COP_NAME: str = "Bundler/GemComment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.BundlerGemComment), notes: "0 diffs (offenses and cop errors): spec corpus, 10 corpus variants, difftest --only; fixtures for OnlyFor ([], version_specifiers, restrictive_version_specifiers, option names, mixed, non-string/nil entries, nil/string/hash values), AllowedGems (array, string, non-string), Gemfile/gems.rb/*.gemfile/*.gemspec, comment association (blocks, rescue, if, heredocs, =begin, shebang/magic/encoding comments, directives), _1/it at Ruby 2.6/3.4, CRLF, UTF-8/latin-1/ windows-1252/binary sources (invalid-byte version strings raise ArgumentError like upstream, non-ASCII option symbols). No autocorrect." }
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(.Array(only)) = options.get("OnlyFor") else { return .Err("OnlyFor is not an array") }
+    .Ok(.BundlerGemComment(Box.new(Configured {
+        allowed: rn.cops.bundler_gem_comment.gem_declaration.string_values(options, "AllowedGems"),
+        checks_all: !only.any { entry => entry.truthy() },
+        only_for: rn.cops.bundler_gem_comment.gem_declaration.string_values(options, "OnlyFor"),
+    })))
+}
+
+pub struct Configured {
+    allowed: Vec<Vec<u8>>
+    /// `OnlyFor` is empty.
+    checks_all: bool
+    only_for: Vec<Vec<u8>>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let strings = rn.cops.bundler_gem_comment.gem_declaration.StrCtx { path: file.path, source: file.source }
+    let declarations: Vec<Declaration> = []
+    for (id, call) in file.nodes().calls() {
+        if !rn.cops.bundler_gem_comment.gem_declaration.is_gem_declaration(call) { continue }
+        let need = cop.need(call, strings)
+        if need != .Nothing { declarations.push(Declaration { id, call, need }) }
+    }
+    if declarations.is_empty() { return [] }
+
+    let comments = file.parse.comments()
+    let next = rn.cops.mixins.comment_association.directives(file.parse)
+    let walk = Walk { index: file.source.line_index(), comments, next, nodes: [], sends: Vec.filled(file.nodes().len(), 0) }
+    walk.visit(file.parse.node())
+    let offenses: Vec<rn.offense.Offense> = []
+    for declaration in declarations {
+        if walk.is_commented(walk.sends[declaration.id.to_u64()]) { continue }
+        let (begin, end) = rn.shapes.send_range(declaration.call)
+        if declaration.need == .Error {
+            rn.cops.bundler_gem_comment.gem_declaration.broken_string_error(file, COP_NAME, begin)
+        } else {
+            offenses.push(rn.offense.Offense.new(COP_NAME, "Missing gem description comment.", begin, end))
+        }
+    }
+    move offenses
+}
+
+/// A gem declaration that is fine only with a comment.
+@derive(Copy)
+struct Declaration {
+    id: u32
+    call: prism.CallNode
+    need: Need
+}
+
+@derive(Copy, Eq)
+enum Need {
+    Nothing
+    Comment
+    /// Without a comment, upstream raises: it matches `RESTRICTIVE_VERSION_PATTERN`
+    /// against a string that is broken in its encoding.
+    Error
+}
+
+/// All that `on_send` checks but the comments.
+priv fn Configured.need(cop: Configured, call: prism.CallNode, strings: rn.cops.bundler_gem_comment.gem_declaration.StrCtx) -> Need needs { prism.C } {
+    let arguments = rn.cops.util.arguments.all(call)
+    let .Some(name) = rn.cops.bundler_gem_comment.gem_declaration.parser_str_value(arguments[0], strings) else { return .Nothing }
+    if cop.allowed.any({ allowed => allowed == name }) { return .Nothing }
+    if cop.checks_all { return .Comment }
+    if arguments.len() > 1 && rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(arguments[1]) {
+        if cop.is_only_for(b"version_specifiers") { return .Comment }
+        if cop.is_only_for(b"restrictive_version_specifiers") {
+            let need = restriction(arguments[1..], strings)
+            if need != .Nothing { return need }
+        }
+    }
+    if cop.has_checked_option(arguments[arguments.len() - 1], strings) { .Comment } else { .Nothing }
+}
+
+priv fn Configured.is_only_for(cop: Configured, name: [u8]) -> bool { cop.only_for.any { only => only == name } }
+
+/// `restrictive_version_specified_gem?`
+priv fn restriction(versions: [prism.Node], strings: rn.cops.bundler_gem_comment.gem_declaration.StrCtx) -> Need needs { prism.C } {
+    for node in versions {
+        let .Some(version) = rn.cops.bundler_gem_comment.gem_declaration.parser_str_value(node, strings) else { continue }
+        if rn.cops.bundler_gem_comment.gem_declaration.is_broken(strings.source, version) { return .Error }
+        if is_restrictive(version) { return .Comment }
+    }
+    .Nothing
+}
+
+/// `RESTRICTIVE_VERSION_PATTERN`: `/\A\s*(?:<|~>|\d|=)/`.
+priv fn is_restrictive(version: [u8]) -> bool {
+    let rest = version[rn.cops.util.skip_space(version, 0)..]
+    if rest.is_empty() { return false }
+    rest[0] == '<' || rest[0] == '=' || std.text.is_ascii_digit(rest[0]) || rest.starts_with(b"~>")
+}
+
+/// `contains_checked_options?`: a key of the trailing hash is in `OnlyFor`.
+priv fn Configured.has_checked_option(cop: Configured, last: prism.Node, strings: rn.cops.bundler_gem_comment.gem_declaration.StrCtx) -> bool needs { prism.C } {
+    let .Some(elements) = rn.shapes.hash_elements(last) else { return false }
+    for i in 0..elements.len() {
+        let .Some(pair) = elements.at(i).as_assoc_node() else { continue }
+        let name = match pair.key().as_symbol_node() {
+            .Some(symbol) => Option.Some(rn.cops.bundler_gem_comment.gem_declaration.utf8_symbol_value(strings.source, symbol))
+            .None => rn.cops.bundler_gem_comment.gem_declaration.parser_str_value(pair.key(), strings)
+        }
+        if name is .Some(name) && cop.is_only_for(name) { return true }
+    }
+    false
+}
+
+/// `Comment::Associator`: a walk of the Parser tree that hands each comment to
+/// the first node it can belong to.
+struct Walk {
+    index: view rn.source.LineIndex
+    comments: Vec<prism.Comment>
+    /// The first comment not handed out yet.
+    next: u64
+    /// Parser's nodes, in preorder.
+    nodes: Vec<ParserNode>
+    /// Which of `nodes` the `send` of each Prism call is, by Prism number.
+    sends: Vec<u64>
+}
+
+@derive(Copy)
+struct ParserNode {
+    end: u64
+    first_line: u64
+    /// `commented?`: of the comments that start by the node's first line, the
+    /// last is on that line or the one above and is a whole-line comment.
+    commented: bool
+    /// One past the last of its descendants.
+    subtree_end: u64
+}
+
+/// `commented_any_descendant?`
+priv fn Walk.is_commented(walk: Walk, id: u64) -> bool {
+    std.slice.any(walk.nodes[id..walk.nodes[id].subtree_end], { node => node.commented })
+}
+
+/// Visits a node and hands it its comments.
+priv fn Walk.visit(mut walk: Walk, node: prism.Node) {
+    if rn.cops.mixins.comment_association.is_wrapper(node) {
+        walk.visit_children(node)
+        return
+    }
+    let range = node.location()
+    let id = walk.enter(range.start(), range.end(), rn.cops.mixins.comment_association.is_begin(node))
+    if node.kind() == .CallNode { walk.sends[node.index().to_u64()] = id }
+    walk.visit_children(node)
+    walk.leave(id)
+}
+
+/// Starts a node of the Parser tree: `process_leading_comments`, which a
+/// `begin` has none of.
+priv fn Walk.enter(mut walk: Walk, begin: u64, end: u64, is_begin: bool) -> u64 {
+    let id = walk.nodes.len()
+    walk.nodes.push(ParserNode { end, first_line: walk.index.line_of(begin), commented: false, subtree_end: id + 1 })
+    if !is_begin { while walk.next_ends_by(begin) { walk.take(id) } }
+    id
+}
+
+/// Ends it: `process_trailing_comments`, those inside it and then those on its
+/// last line.
+priv fn Walk.leave(mut walk: Walk, id: u64) {
+    let end = walk.nodes[id].end
+    while walk.next_ends_by(end) { walk.take(id) }
+    if walk.next < walk.comments.len() {
+        let last_line = walk.index.line_of(end)
+        while walk.next < walk.comments.len() && walk.next_line() == last_line { walk.take(id) }
+    }
+    walk.nodes[id].subtree_end = walk.nodes.len()
+}
+
+priv fn Walk.next_ends_by(walk: Walk, at: u64) -> bool {
+    walk.next < walk.comments.len() && walk.comments[walk.next].location().end() <= at
+}
+
+priv fn Walk.next_line(walk: Walk) -> u64 { walk.index.line_of(walk.comments[walk.next].location().start()) }
+
+/// Hands the next comment to a node.
+priv fn Walk.take(mut walk: Walk, id: u64) {
+    let line = walk.next_line()
+    let first_line = walk.nodes[id].first_line
+    if line <= first_line {
+        walk.nodes[id].commented = first_line - line <= 1 && is_comment_line(walk.comments[walk.next].text())
+    }
+    walk.next += 1
+}
+
+/// `comment_line?`: `/^\s*#/`, which a `=begin` block can match too.
+priv fn is_comment_line(comment: [u8]) -> bool {
+    let blank = true
+    for b in comment {
+        if b == '\n' { blank = true } else if blank && b == '#' { return true } else if !rn.cops.util.is_space(b) { blank = false }
+    }
+    false
+}
+
+/// Visits what is below a node, in the shape and order Parser has it.
+priv fn Walk.visit_children(mut walk: Walk, node: prism.Node) {
+    if node.as_statements_node() is .Some(statements) {
+        walk.visit_statements(statements, false)
+    } else if node.as_parentheses_node() is .Some(parentheses) {
+        if parentheses.body() is .Some(body) { walk.visit_inner_body(body) }
+    } else if node.as_embedded_statements_node() is .Some(embedded) {
+        if embedded.statements() is .Some(statements) { walk.visit_statements(statements, true) }
+    } else if node.as_begin_node() is .Some(body) {
+        walk.visit_begin(body)
+    } else if node.as_rescue_modifier_node() is .Some(rescue) {
+        walk.visit_rescue_modifier(rescue)
+    } else if node.as_call_node() is .Some(call) && rn.shapes.literal_block(call) is .Some(block) {
+        walk.visit_block_call(call, block)
+    } else if node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode {
+        walk.visit_block_super(call, block)
+    } else if node.as_forwarding_super_node() is .Some(call) {
+        if call.block() is .Some(block) {
+            walk.visit_leaf(call.keyword_loc())
+            walk.visit(block.as_node())
+        }
+    } else if node.as_lambda_node() is .Some(lambda) {
+        walk.visit_leaf(lambda.operator_loc())
+        walk.visit_optional(lambda.parameters())
+        walk.visit_optional(lambda.body())
+    } else if node.as_def_node() is .Some(def) {
+        walk.visit_def(def)
+    } else if node.as_if_node() is .Some(branch) {
+        walk.visit_conditional(branch.predicate(), branch.statements())
+        walk.visit_optional(branch.subsequent())
+    } else if node.as_unless_node() is .Some(branch) {
+        walk.visit_conditional(branch.predicate(), branch.statements())
+        if branch.else_clause() is .Some(clause) { walk.visit(clause.as_node()) }
+    } else if node.as_while_node() is .Some(body) {
+        walk.visit_conditional(body.predicate(), body.statements())
+    } else if node.as_until_node() is .Some(body) {
+        walk.visit_conditional(body.predicate(), body.statements())
+    } else {
+        walk.visit_fields(node)
+    }
+}
+
+/// Visits the nodes in a node's fields.
+priv fn Walk.visit_fields(mut walk: Walk, node: prism.Node) {
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        if child.entered() { walk.visit(child) } else { walk.visit_children(child) }
+        at = child.end()
+    }
+}
+
+priv fn Walk.visit_optional(mut walk: Walk, node: Option<prism.Node>) { if node is .Some(node) { walk.visit(node) } }
+
+/// A node that has nothing below it.
+priv fn Walk.visit_leaf(mut walk: Walk, range: prism.Location) {
+    let id = walk.enter(range.start(), range.end(), false)
+    walk.leave(id)
+}
+
+/// A body: one statement as it is, several in a `begin`, unless the node around
+/// them is one already (`in_begin`).
+priv fn Walk.visit_statements(mut walk: Walk, statements: prism.StatementsNode, in_begin: bool) {
+    let body = statements.body()
+    if in_begin || body.len() < 2 {
+        for i in 0..body.len() { walk.visit(body.at(i)) }
+        return
+    }
+    let range = statements.location()
+    let id = walk.enter(range.start(), range.end(), true)
+    for i in 0..body.len() { walk.visit(body.at(i)) }
+    walk.leave(id)
+}
+
+/// What parentheses hold.
+priv fn Walk.visit_inner_body(mut walk: Walk, body: prism.Node) {
+    match body.as_statements_node() {
+        .Some(statements) => walk.visit_statements(statements, true)
+        .None => walk.visit(body)
+    }
+}
+
+/// A condition and its body, which comes first in modifier form.
+priv fn Walk.visit_conditional(mut walk: Walk, predicate: prism.Node, statements: Option<prism.StatementsNode>) {
+    let .Some(body) = statements else {
+        walk.visit(predicate)
+        return
+    }
+    if body.location().start() < predicate.location().start() {
+        walk.visit(body.as_node())
+        walk.visit(predicate)
+    } else {
+        walk.visit(predicate)
+        walk.visit(body.as_node())
+    }
+}
+
+/// `begin ... end`, or the body of a `def`, block or the like with clauses:
+/// Parser's `ensure` node holds the `rescue` node, which holds the body.
+priv fn Walk.visit_begin(mut walk: Walk, node: prism.BeginNode) {
+    let .Some(ensure) = node.ensure_clause() else {
+        walk.visit_rescued(node, node.begin_keyword_loc().is_some())
+        return
+    }
+    let begin = body_start(node) ?? ensure.ensure_keyword_loc().start()
+    let end = match ensure.statements() {
+        .Some(statements) => statements.location().end()
+        .None => ensure.ensure_keyword_loc().end()
+    }
+    let id = walk.enter(begin, end, false)
+    walk.visit_rescued(node, false)
+    if ensure.statements() is .Some(statements) { walk.visit_statements(statements, false) }
+    walk.leave(id)
+}
+
+/// Where a body starts: at its statements or its first `rescue`.
+priv fn body_start(node: prism.BeginNode) -> Option<u64> {
+    if node.statements() is .Some(statements) { return .Some(statements.location().start()) }
+    .Some(node.rescue_clause()?.keyword_loc().start())
+}
+
+/// A body and its `rescue` and `else` clauses, if any.
+priv fn Walk.visit_rescued(mut walk: Walk, node: prism.BeginNode, in_begin: bool) {
+    let .Some(rescue) = node.rescue_clause() else {
+        if node.statements() is .Some(statements) { walk.visit_statements(statements, in_begin) }
+        return
+    }
+    let begin = body_start(node) ?? rescue.keyword_loc().start()
+    let id = walk.enter(begin, rescued_end(node, rescue), false)
+    if node.statements() is .Some(statements) { walk.visit_statements(statements, false) }
+    walk.visit_rescue(rescue)
+    if node.else_clause() is .Some(clause) && clause.statements() is .Some(statements) { walk.visit_statements(statements, false) }
+    walk.leave(id)
+}
+
+/// The end of the `else` body (or `else`), or of the last `resbody`.
+priv fn rescued_end(node: prism.BeginNode, rescue: prism.RescueNode) -> u64 {
+    if node.else_clause() is .Some(clause) {
+        return match clause.statements() {
+            .Some(statements) => statements.location().end()
+            .None => clause.else_keyword_loc().end()
+        }
+    }
+    let last = rescue
+    while last.subsequent() is .Some(next) { last = next }
+    resbody_end(last)
+}
+
+/// The end of a `resbody`: its body, variable, exceptions or keyword.
+priv fn resbody_end(rescue: prism.RescueNode) -> u64 {
+    if rescue.statements() is .Some(statements) { return statements.location().end() }
+    if rescue.reference() is .Some(variable) { return variable.location().end() }
+    if rescue.exceptions().last() is .Some(exception) { return exception.location().end() }
+    rescue.keyword_loc().end()
+}
+
+/// A `resbody` and those after it.
+priv fn Walk.visit_rescue(mut walk: Walk, rescue: prism.RescueNode) {
+    let id = walk.enter(rescue.keyword_loc().start(), resbody_end(rescue), false)
+    let exceptions = rescue.exceptions()
+    for i in 0..exceptions.len() { walk.visit(exceptions.at(i)) }
+    walk.visit_optional(rescue.reference())
+    if rescue.statements() is .Some(statements) { walk.visit_statements(statements, false) }
+    walk.leave(id)
+    if rescue.subsequent() is .Some(next) { walk.visit_rescue(next) }
+}
+
+/// `a rescue b`, whose `resbody` starts at the keyword.
+priv fn Walk.visit_rescue_modifier(mut walk: Walk, node: prism.RescueModifierNode) {
+    walk.visit(node.expression())
+    let id = walk.enter(node.keyword_loc().start(), node.rescue_expression().location().end(), false)
+    walk.visit(node.rescue_expression())
+    walk.leave(id)
+}
+
+/// A call with a literal block: the node itself is Parser's `block`, which
+/// holds the `send`.
+priv fn Walk.visit_block_call(mut walk: Walk, call: prism.CallNode, block: prism.BlockNode) {
+    let (begin, end) = rn.shapes.send_range(call)
+    let id = walk.enter(begin, end, false)
+    walk.sends[call.as_node().index().to_u64()] = id
+    walk.visit_optional(call.receiver())
+    if call.arguments() is .Some(arguments) { walk.visit_fields(arguments.as_node()) }
+    walk.leave(id)
+    walk.visit(block.as_node())
+}
+
+/// The same for `super(...) { }`.
+priv fn Walk.visit_block_super(mut walk: Walk, call: prism.SuperNode, block: prism.Node) {
+    let end = call.keyword_loc().end()
+    if call.arguments() is .Some(arguments) { end = arguments.location().end() }
+    if call.rparen_loc() is .Some(paren) { end = paren.end() }
+    let id = walk.enter(call.keyword_loc().start(), end, false)
+    if call.arguments() is .Some(arguments) { walk.visit_fields(arguments.as_node()) }
+    walk.leave(id)
+    walk.visit(block)
+}
+
+/// A `def`, whose `args` take in the parentheses.
+priv fn Walk.visit_def(mut walk: Walk, def: prism.DefNode) {
+    walk.visit_optional(def.receiver())
+    if arguments_range(def) is .Some((begin, end)) {
+        let id = walk.enter(begin, end, false)
+        if def.parameters() is .Some(parameters) { walk.visit_fields(parameters.as_node()) }
+        walk.leave(id)
+    }
+    walk.visit_optional(def.body())
+}
+
+priv fn arguments_range(def: prism.DefNode) -> Option<(u64, u64)> {
+    if def.lparen_loc() is .Some(open) && def.rparen_loc() is .Some(close) { return .Some((open.start(), close.end())) }
+    let range = def.parameters()?.location()
+    .Some((range.start(), range.end()))
+}

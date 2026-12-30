@@ -1,0 +1,133 @@
+namespace rn.cops.style_nil_comparison
+
+pub const COP_NAME: str = "Style/NilComparison"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNilComparison), notes: "0 diffs on the spec corpus, 5 real-world trees (own and default config) and EnforcedStyle: comparison (3434 offenses); -a/-A autocorrect 0 diffs on rails/mastodon/discourse (both styles) and the spec corpus; adversarial parent shapes and CRLF checked against upstream; ISO-8859-1 and Shift_JIS fixtures (LF, CRLF) 0 diffs and -A byte-identical in both styles" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "predicate" => .Ok(.StyleNilComparison(Box.new(Configured { style: .Predicate })))
+        "comparison" => .Ok(.StyleNilComparison(Box.new(Configured { style: .Comparison })))
+        style => .Err("unsupported EnforcedStyle ${style}")
+    }
+}
+
+@derive(Copy, Eq)
+enum EnforcedStyle {
+    Predicate
+    Comparison
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: EnforcedStyle
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), cop.style) }
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, style: EnforcedStyle) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    let checked = if style == .Predicate { nodes.calls_to([b"==", b"==="]) } else { nodes.calls_to([b"nil?"]) }
+    for (id, call) in checked {
+        // `on_send` only: a `csend` is never checked.
+        if call.is_safe_navigation() { continue }
+        let is_offense = if style == .Predicate { compares_with_nil(call) } else { is_nil_check(call) }
+        if !is_offense { continue }
+        let .Some(receiver) = call.receiver() else { continue }
+        let .Some(selector) = call.message_loc() else { continue }
+        if style == .Predicate {
+            let offense = rn.offense.Offense.new(COP_NAME, "Prefer the use of the `nil?` predicate.", selector.start(), selector.end())
+            offenses.push(offense.corrected_by([to_predicate(call, receiver, source)]))
+        } else if !has_comment_before_dot(call, receiver, nodes) {
+            let offense = rn.offense.Offense.new(COP_NAME, "Prefer the use of the `==` comparison.", selector.start(), selector.end())
+            offenses.push(offense.corrected_with(to_comparison(nodes, id, call, receiver, selector, source)))
+        }
+    }
+    move offenses
+}
+
+/// `(send _ {:== :===} nil)`, given the name.
+priv fn compares_with_nil(call: prism.CallNode) -> bool {
+    let .Some(arguments) = call.arguments() else { return false }
+    arguments.arguments().len() == 1 && arguments.arguments().at(0).kind() == .NilNode && rn.cops.util.arguments.block_pass(call).is_none()
+}
+
+/// `(send _ :nil?)`, given the name.
+priv fn is_nil_check(call: prism.CallNode) -> bool { !rn.shapes.has_parser_args(call) }
+
+/// `comment_before_dot?`: a comment starting on any line from the
+/// receiver's end through the dot (`contains_comment?` is line based).
+priv fn has_comment_before_dot(call: prism.CallNode, receiver: prism.Node, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    call.call_operator_loc() is .Some(dot) && rn.cops.mixins.comments_help.contains_comment(nodes.t, receiver.location().end(), dot.end())
+}
+
+/// `autocorrect_to_predicate`.
+priv fn to_predicate(call: prism.CallNode, receiver: prism.Node, source: rn.source.SourceFile) -> rn.offense.Edit {
+    let (begin, end) = rn.shapes.send_range(call)
+    let range = receiver.location()
+    if !is_operator_expression(receiver) { return rn.offense.Edit.replace(range.end(), end, b".nil?".to_vec()) }
+    let text = b"(".to_vec()
+    source.buffer_bytes(range.start(), range.end(), mut text)
+    text.push_bytes(b").nil?")
+    rn.offense.Edit.replace(begin, end, move text)
+}
+
+/// `autocorrect_to_comparison`.
+priv fn to_comparison(nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode, receiver: prism.Node, selector: prism.Location, source: rn.source.SourceFile) -> rn.corrector.Corrector {
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.replace(receiver.location().end(), selector.end(), " == nil")
+    // The Parser parent of a send with a literal block is the `block`.
+    if rn.shapes.literal_block(call).is_none() && parent_needs_parens(nodes, id) {
+        let (begin, end) = rn.shapes.send_range(call)
+        let _ = corrector.wrap(begin, end, "(", ")")
+    }
+    move corrector
+}
+
+/// `operator_expression?(node.parent) || receiver_of_parent?(node)`,
+/// with the Parser parent reconstructed from the Prism ancestors.
+priv fn parent_needs_parens(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let enclosing = [nodes.node(ancestor) for ancestor in nodes.ancestors(id) if nodes.entered(ancestor) || is_kept(nodes.kind(ancestor))]
+    if enclosing.is_empty() { return false }
+    let parent = enclosing[0]
+    let outer = if enclosing.len() > 1 { enclosing[1] } else { parent }
+    let outermost = if enclosing.len() > 2 { enclosing[2] } else { outer }
+    if parent.as_statements_node() is .Some(statements) {
+        // More than one statement is a Parser `begin`.
+        return statements.body().len() == 1 && (rn.cops.util.conditional.is_ternary(outer) || (outer.kind() == .ElseNode && rn.cops.util.conditional.is_ternary(outermost)))
+    }
+    if parent.kind() == .ArgumentsNode {
+        let .Some(call) = outer.as_call_node() else { return false }
+        return (is_operator_send(call) || call.equal_loc().is_some()) && outermost.kind() != .MatchWriteNode
+    }
+    if parent.kind() == .ConstantPathNode {
+        // `x.nil?::A = 1` (and the operator forms) is a `casgn`.
+        return parent.index() == outer.index() + 1 && outer.kind() is .ConstantPathWriteNode | .ConstantPathOperatorWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode
+    }
+    // A `CallNode` parent: the call is its receiver (`call_type?`).
+    parent.kind() is .CallNode | .CallTargetNode | .IndexTargetNode | .ConstantPathTargetNode || is_operator_expression(parent)
+}
+
+/// The kinds that count as ancestors though they fill a field of one type
+/// (`CallNode#arguments`, a constant path assignment's `target`); others there
+/// do not (`MatchWriteNode#call`).
+priv fn is_kept(kind: prism.Kind) -> bool { kind is .StatementsNode | .ArgumentsNode | .ConstantPathNode | .CallNode }
+
+
+/// `operator_send?` on the `send` itself (a literal block around it is the
+/// caller's concern).
+priv fn is_operator_send(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    !call.is_safe_navigation() && rn.cops.util.nil_methods.operator_method(name) && name != b"[]" && name != b"[]="
+}
+
+/// `operator_expression?` for the Parser node a Prism node stands for. The
+/// `assignment?` of a `send`/`csend` is `setter_method?`: `a.b = v`,
+/// `a&.b = v`, `a[i] = v`; not a multiple assignment target.
+priv fn is_operator_expression(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return call.equal_loc().is_some() || (is_operator_send(call) && rn.shapes.literal_block(call).is_none()) }
+    let kind = node.kind()
+    kind is .AndNode | .OrNode | .RangeNode | .FlipFlopNode || rn.cops.util.conditional.is_ternary(node) || rn.cops.util.assignment.is_assignment(kind)
+}

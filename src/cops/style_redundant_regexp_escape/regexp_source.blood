@@ -1,0 +1,185 @@
+namespace rn.cops.style_redundant_regexp_escape.regexp_source
+
+/// Parser's buffer source (CRLF as LF, transcoded to UTF-8), with a map
+/// of each of its bytes back to the raw source.
+pub struct Buffer {
+    /// The raw source, which is the buffer unless `map` is set.
+    raw: [u8]
+    /// The buffer when it differs from `raw` ([Buffer.text]).
+    own: Vec<u8>
+    /// `text` byte -> raw byte (one more entry for the end); `None` when
+    /// they are the same.
+    map: Option<Vec<u32>>
+    /// Binary sources count characters as bytes.
+    binary: bool
+}
+
+pub fn Buffer.new(source: rn.source.SourceFile) -> Buffer {
+    let binary = source.encoding().is_binary()
+    let .Some((own, map)) = source.buffer_source() else { return Buffer { raw: source.raw, own: [], map: .None, binary } }
+    Buffer { raw: source.raw, own, map: .Some(move map), binary }
+}
+
+pub fn Buffer.text(buffer: Buffer) -> [u8] { if buffer.map.is_some() { buffer.own[..] } else { buffer.raw } }
+
+/// The buffer offset of a raw one: the first buffer byte at or after it.
+fn Buffer.of_raw(buffer: Buffer, offset: u64) -> u64 {
+    match buffer.map {
+        .Some(map) => std.slice.partition_point(map, { raw => raw.to_u64() < offset })
+        .None => offset
+    }
+}
+
+/// The raw offset of a buffer offset.
+pub fn Buffer.to_raw(buffer: Buffer, offset: u64) -> u64 {
+    match buffer.map {
+        .Some(map) => map[std.num.min(offset, map.len() - 1)].to_u64()
+        .None => offset
+    }
+}
+
+/// The buffer's text at a location in the source.
+fn Buffer.at(buffer: Buffer, location: prism.Location) -> [u8] {
+    buffer.text()[buffer.of_raw(location.start())..buffer.of_raw(location.end())]
+}
+
+/// The buffer offset `count` characters after `offset`.
+pub fn Buffer.advance(buffer: Buffer, offset: u64, count: u64) -> u64 {
+    let length = buffer.text().len()
+    let at = offset
+    for _ in 0..count {
+        if at >= length { return at + 1 }
+        at += buffer.char_len(at)
+    }
+    at
+}
+
+/// Byte length of the buffer character at `at` (at least 1).
+fn Buffer.char_len(buffer: Buffer, at: u64) -> u64 {
+    if buffer.binary { return 1 }
+    rn.cops.style_redundant_regexp_escape.regexp_tree.utf8_len(buffer.text(), at) ?? 1
+}
+
+/// The nodes that are regexp literals.
+pub const KINDS: [prism.Kind; 4] = [.RegularExpressionNode, .MatchLastLineNode, .InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode]
+
+/// One regexp literal.
+pub struct Regexp {
+    /// `with_interpolations_blanked`: what regexp_parser parses.
+    text: Vec<u8>
+    /// The regopt flags (Prism's closing without its delimiter).
+    flags: Vec<u8>
+    /// Buffer offsets of `loc.begin.end_pos` and `loc.end.begin_pos`.
+    content_begin: u64
+    content_end: u64
+    /// The last byte of `loc.begin` and the first of `loc.end`.
+    open_delimiter: u8
+    close_delimiter: u8
+    /// The last [Regexp.pos] answer, (index, buffer offset), so that
+    /// increasing indexes cost linear time overall.
+    cursor: std.cell.Cell<(u64, u64)>
+}
+
+/// The regexp of a node, if it is one of `KINDS`.
+pub fn Regexp.of(buffer: Buffer, node: prism.Node) -> Option<Regexp> {
+    match node.kind() {
+        .RegularExpressionNode => {
+            let regexp = node.as_regular_expression_node()?
+            .Some(Regexp.literal(buffer, regexp.opening_loc(), regexp.content_loc(), regexp.closing_loc()))
+        }
+        .MatchLastLineNode => {
+            let regexp = node.as_match_last_line_node()?
+            .Some(Regexp.literal(buffer, regexp.opening_loc(), regexp.content_loc(), regexp.closing_loc()))
+        }
+        .InterpolatedRegularExpressionNode => {
+            let regexp = node.as_interpolated_regular_expression_node()?
+            .Some(Regexp.interpolated(buffer, regexp.opening_loc(), regexp.parts().iter(), regexp.closing_loc()))
+        }
+        _ => {
+            let regexp = node.as_interpolated_match_last_line_node()?
+            .Some(Regexp.interpolated(buffer, regexp.opening_loc(), regexp.parts().iter(), regexp.closing_loc()))
+        }
+    }
+}
+
+/// A regexp without interpolation.
+pub fn Regexp.literal(buffer: Buffer, opening: prism.Location, content: prism.Location, closing: prism.Location) -> Regexp {
+    let text: Vec<u8> = []
+    push_literal(mut text, buffer.at(content))
+    Regexp.new(buffer, opening, closing, move text)
+}
+
+/// A regexp with `#{}` or `#@var` parts.
+pub fn Regexp.interpolated(buffer: Buffer, opening: prism.Location, move parts: Vec<prism.Node>, closing: prism.Location) -> Regexp {
+    let text: Vec<u8> = []
+    for part in parts {
+        if part.as_embedded_variable_node() is .Some(embedded) {
+            text.push_bytes(buffer.at(embedded.variable().location()))
+        } else if part.kind() == .EmbeddedStatementsNode {
+            // A space for each character.
+            let (at, end) = (buffer.of_raw(part.location().start()), buffer.of_raw(part.location().end()))
+            while at < end {
+                text.push(' ')
+                at += buffer.char_len(at)
+            }
+        } else {
+            push_literal(mut text, buffer.at(part.location()))
+        }
+    }
+    Regexp.new(buffer, opening, closing, move text)
+}
+
+fn Regexp.new(buffer: Buffer, opening: prism.Location, closing: prism.Location, move text: Vec<u8>) -> Regexp {
+    let (open, close) = (opening.as_slice(), closing.as_slice())
+    let content_begin = buffer.of_raw(opening.end())
+    let flags: Vec<u8> = if close.is_empty() { [] } else { close[1..].to_vec() }
+    let open_delimiter = if open.is_empty() { '/' } else { open[open.len() - 1] }
+    let close_delimiter = if close.is_empty() { '/' } else { close[0] }
+    Regexp { text, flags, content_begin, content_end: buffer.of_raw(closing.start()), open_delimiter, close_delimiter, cursor: std.cell.Cell.new((0, content_begin)) }
+}
+
+/// Appends a literal part's source as Parser's `str` children, which it
+/// splits after each unescaped newline. One made only of `\`-newline
+/// continuations has an empty value and is dropped; only the last can be.
+priv fn push_literal(mut text: Vec<u8>, source: [u8]) {
+    let piece: u64 = 0
+    let has_value = false
+    let at: u64 = 0
+    while at < source.len() {
+        if source[at] == '\\' && at + 1 < source.len() {
+            if source[at + 1] != '\n' { has_value = true }
+            at += 2
+            continue
+        }
+        has_value = source[at] != '\n'
+        at += 1
+        if !has_value { piece = at }
+    }
+    text.push_bytes(if has_value { source } else { source[..piece] })
+}
+
+/// `node.parsed_tree`. `None` where regexp_parser raises, and where
+/// `RegexpNode#options` does: its `OPTIONS.fetch` knows no encoding flag but
+/// `n` and `u`.
+pub fn Regexp.parse(regexp: Regexp) -> Option<rn.cops.style_redundant_regexp_escape.regexp_tree.Tree> {
+    if regexp.flags.any({ flag => std.bytes.find_byte_opt(b"ximnuo", flag).is_none() }) { return .None }
+    rn.cops.style_redundant_regexp_escape.regexp_tree.parse(regexp.text, regexp.flags.contains('x'))
+}
+
+/// The buffer offset `index` characters after `loc.begin.end_pos`, resuming
+/// from the previous answer when `index` is not smaller.
+pub fn Regexp.pos(regexp: Regexp, buffer: Buffer, index: u64) -> u64 {
+    let (known, offset) = regexp.cursor.get()
+    let at = if index >= known { buffer.advance(offset, index - known) } else { buffer.advance(regexp.content_begin, index) }
+    if at <= buffer.text().len() { regexp.cursor.set((index, at)) }
+    at
+}
+
+/// The raw range of the `len` characters `index` characters into the
+/// contents (`loc.begin.end_pos + index`), as (begin, end).
+pub fn Regexp.char_range(regexp: Regexp, buffer: Buffer, index: u64, len: u64) -> Option<(u64, u64)> {
+    let begin = regexp.pos(buffer, index)
+    let end = buffer.advance(begin, len)
+    if end > buffer.text().len() { return .None }
+    .Some((buffer.to_raw(begin), buffer.to_raw(end)))
+}

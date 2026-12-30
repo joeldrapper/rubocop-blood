@@ -1,0 +1,57 @@
+namespace rn.cops.style_magic_comment_format
+
+priv fn cfg(kebab: bool, directive: Option<Capitalization>, value: Option<Capitalization>) -> Configured needs { rx.Cache } {
+    match move Configured.new(kebab, directive, value) {
+        .Ok(cop) => move cop
+        .Err(message) => rn.testing.broken(message)
+    }
+}
+
+/// The first line's offenses, as (raw source, replacement).
+priv fn run(raw: [u8], cop: Configured) -> Vec<(Vec<u8>, Vec<u8>)> needs { std.sys.Env, rx.Cache } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", raw.to_vec())
+    assert Comment.new(source, 0, std.bytes.find_byte(raw, 0, raw.len(), '\n')) is .Some(_)
+    let .Some(comment) = Comment.new(source, 0, std.bytes.find_byte(raw, 0, raw.len(), '\n')) else { return [] }
+    let offenses: Vec<rn.offense.Offense> = []
+    cop.check(source, comment, mut offenses)
+    let found: Vec<(Vec<u8>, Vec<u8>)> = []
+    for offense in offenses {
+        let edit = offense.edits[0]
+        assert (edit.begin, edit.end) == (offense.begin, offense.end)
+        found.push((raw[offense.begin..offense.end].to_vec(), edit.replacement.clone()))
+    }
+    move found
+}
+
+priv fn pairs(expected: [(view str, view str)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for (from, to) in expected { out.push((std.bytes.of_str("${from}"), std.bytes.of_str("${to}"))) }
+    move out
+}
+
+test "emacs directives and values" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let low = Option.Some(Capitalization.Lowercase)
+        let src: [u8; 62] = b"# -*- Frozen-String-Literal: TRUE; Encoding: UTF-8 -*-\nputs 1\n"
+        assert run(src, cfg(false, low, low)) == pairs([("Frozen-String-Literal", "frozen_string_literal"), ("Encoding", "encoding"), ("TRUE", "true"), ("UTF-8 -*-", "utf-8 -*-")])
+        assert run(src, cfg(true, .None, .None)).is_empty()
+    }
+}
+
+test "directive inside words and values" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let up = Option.Some(Capitalization.Uppercase)
+        // `fileencoding` holds `encoding`.
+        assert run(b"# vim: fileencoding=utf-8\n", cfg(true, up, .None)) == pairs([("encoding", "ENCODING")])
+        // A value at a directive offense's range is dropped.
+        let low = Option.Some(Capitalization.Lowercase)
+        assert run(b"# frozen_string_literal: Encoding\n", cfg(false, low, low)) == pairs([("Encoding", "encoding")])
+    }
+}
+
+test "latin1 offsets are raw bytes" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src: [u8; 64] = b"# -*- coding: iso-8859-1; x: \xe9; frozen-string-literal: true -*-\n"
+        assert run(src, cfg(false, .None, .None)) == pairs([("frozen-string-literal", "frozen_string_literal")])
+    }
+}

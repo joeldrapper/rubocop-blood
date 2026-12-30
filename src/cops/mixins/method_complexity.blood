@@ -1,0 +1,139 @@
+/// The `MethodComplexity` mixin shared by `Metrics/AbcSize`,
+/// `Metrics/CyclomaticComplexity` and `Metrics/PerceivedComplexity`
+/// (`lib/rubocop/cop/mixin/method_complexity.rb`).
+namespace rn.cops.mixins.method_complexity
+
+@derive(Copy, Eq)
+pub enum Kind {
+    AbcSize
+    Cyclomatic
+    Perceived
+}
+
+pub struct Configured {
+    kind: Kind
+    cop_name: str
+    max: Max
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    /// AbcSize: `!cop_config['CountRepeatedAttributes']`.
+    discount_attributes: bool
+    rules: rn.cops.util.ParserRules
+}
+
+enum Max {
+    /// The limit, and how a message shows it.
+    Limit(f64, str)
+    /// A value `complexity > max` raises `ArgumentError` on, as its message
+    /// names it.
+    Incomparable(str)
+}
+
+pub fn configure(kind: Kind, cop_name: str, options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.MethodComplexity(Box.new(Configured.new(kind, cop_name, options, rn.cops.util.ParserRules.from_config(config))?)))
+}
+
+fn Configured.new(kind: Kind, cop_name: str, options: rn.config.config.CopConfig, rules: rn.cops.util.ParserRules) -> Result<Configured, str> needs { rx.Cache } {
+    .Ok(Configured {
+        kind,
+        cop_name: cop_name.clone(),
+        max: Max.from_config(options, kind)?,
+        allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?,
+        discount_attributes: !options.is_on("CountRepeatedAttributes"),
+        rules,
+    })
+}
+
+priv fn Max.from_config(options: rn.config.config.CopConfig, kind: Kind) -> Result<Max, str> {
+    let .Some(value) = options.get("Max") else { return .Ok(.Incomparable("nil")) }
+    .Ok(match value {
+        .Int(max) if kind == .AbcSize => .Limit(max.to_f64(), rn.cops.util.ruby_float.format_g4(max.to_f64()))
+        .Int(max) => .Limit(max.to_f64(), "${max}")
+        .Float(max) if max.is_finite() && kind == .AbcSize => .Limit(max, rn.cops.util.ruby_float.format_g4(max))
+        // Shown with `%d`, which truncates.
+        .Float(max) if max < 1e15 && max > -1e15 => .Limit(max, "${max.to_i64()}")
+        .Nil => .Incomparable("nil")
+        .Bool(max) => .Incomparable("${max}")
+        .Str(_) => .Incomparable("String")
+        .Array(_) => .Incomparable("Array")
+        .Hash(_) => .Incomparable("Hash")
+        _ => return .Err("unsupported Max ${value.inspect()}")
+    })
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, rx.Cache } {
+    let (offenses, errors) = cop.check_methods(file.nodes(), file.source, file.path)
+    for (at, raised) in errors { raised.report(file, cop.cop_name, at) }
+    move offenses
+}
+
+/// Checks each `def` and `define_method`. Also returns what RuboCop raises,
+/// with the start of the method it does so for.
+fn Configured.check_methods(
+    cop: Configured, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile, path: str,
+) -> (Vec<rn.offense.Offense>, Vec<(u64, rn.cops.util.ruby_name.Raised)>) needs { prism.C, rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let errors: Vec<(u64, rn.cops.util.ruby_name.Raised)> = []
+    for id in nodes.definitions() {
+        let node = nodes.node(id)
+        let (name, body) = if node.as_def_node() is .Some(def) {
+            // The token: `~@`, where Prism's name is `~`.
+            (rn.cops.util.ruby_name.Name.in_buffer(def.name_loc().as_slice(), source), def.body())
+        } else if node.as_call_node() is .Some(call) && rn.shapes.literal_block(call) is .Some(block) {
+            let .Some(name) = cop.defined_name(call, source, path) else { continue }
+            (name, block.body())
+        } else {
+            continue
+        }
+        match cop.check(name, body) {
+            .Ok(.Some((message, message_state))) => {
+                let offense = rn.offense.Offense.new(cop.cop_name, message, node.location().start(), node.location().end())
+                offenses.push(rn.offense.Offense { severity: .Refactor, message_state, ..move offense })
+            }
+            .Ok(.None) => {}
+            .Err(raised) => errors.push((node.location().start(), raised))
+        }
+    }
+    (move offenses, move errors)
+}
+
+/// The name in `(send nil? :define_method ({sym str} $_))`.
+priv fn Configured.defined_name(cop: Configured, call: prism.CallNode, source: rn.source.SourceFile, path: str) -> Option<rn.cops.util.ruby_name.Name> needs { prism.C } {
+    if call.receiver().is_some() { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() == 1 { rn.cops.util.ruby_name.Name.of_literal(arguments.at(0), source, path, cop.rules) } else { .None }
+}
+
+/// `check_complexity`: the message for a method that is too complex. Whether
+/// the method is allowed comes first, as that can raise for an empty one too.
+priv fn Configured.check(
+    cop: Configured, name: rn.cops.util.ruby_name.Name, body: Option<prism.Node>,
+) -> Result<Option<(str, Option<rn.rstring.State>)>, rn.cops.util.ruby_name.Raised> needs { rx.Cache } {
+    if name.is_allowed(cop.allowed)? { return .Ok(.None) }
+    let .Some(body) = body else { return .Ok(.None) }
+    let (limit, shown) = match cop.max {
+        .Limit(limit, shown) => (limit, shown.clone())
+        .Incomparable(other) => {
+            let score = if cop.kind == .AbcSize { "Float" } else { "Integer" }
+            return .Err(rn.cops.util.ruby_name.Raised { class: "ArgumentError", message: "comparison of ${score} with ${other} failed" })
+        }
+    }
+    let walker = rn.cops.mixins.complexity_walk.Walker {
+        score: rn.cops.mixins.complexity_score.Score.new(cop.kind, cop.discount_attributes, cop.rules.it_block),
+        rules: cop.rules,
+    }
+    walker.visit(body)
+    let score = walker.score
+    let size = if cop.kind == .AbcSize { score.abc_size() } else { score.complexity.to_f64() }
+    if size <= limit { return .Ok(.None) }
+
+    let (quoted, state) = name.quote()
+    let message = match cop.kind {
+        .AbcSize => {
+            let vector = "<${score.assignments}, ${score.branches}, ${score.conditions}>"
+            "Assignment Branch Condition size for `${quoted}` is too high. [${vector} ${rn.cops.util.ruby_float.format_g4(size)}/${shown}]"
+        }
+        .Cyclomatic => "Cyclomatic complexity for `${quoted}` is too high. [${score.complexity}/${shown}]"
+        .Perceived => "Perceived complexity for `${quoted}` is too high. [${score.complexity}/${shown}]"
+    }
+    .Ok(.Some((message, state)))
+}

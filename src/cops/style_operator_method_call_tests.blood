@@ -1,0 +1,121 @@
+namespace rn.cops.style_operator_method_call
+
+/// Where each offense begins, with the source it alone corrects to.
+priv fn run(src: str, it_block: bool, whitequark: bool) -> Vec<(u64, str)> needs { prism.C, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let tree = prism.parse(source.raw, .Latest)
+    let cop = Configured { it_block, whitequark }
+    let corrections: Vec<(u64, str)> = []
+    for offense in cop.offenses(rn.cops.nodes.NodeIndex.of_tree(tree), source) {
+        assert offense.message == MSG
+        let corrected = if offense.corrector is .Some(corrector) { corrector.rewrite(source.raw) } else { [] }
+        corrections.push((offense.begin, std.text.from_utf8_lossy(corrected)))
+    }
+    move corrections
+}
+
+priv fn fixed(src: str) -> Vec<str> needs { prism.C, std.sys.Env } {
+    [corrected.clone() for (_, corrected) in run(src, false, false)]
+}
+
+/// The one offense of `src`, corrected.
+priv fn check(src: str, want: str) needs { prism.C, std.sys.Env } { assert fixed(src) == [want.clone()] }
+
+test "corrects like upstream" {
+    provide { prism.C, std.sys.Host } {
+        check("foo.+ bar", "foo + bar")
+        check("foo.+(bar)", "foo + (bar)")
+        check("foo./ (bar)", "foo / (bar)")
+        check("foo.+bar", "foo + bar")
+        check("foo::+(bar)", "foo + (bar)")
+        check("baz * foo.+(bar)", "baz * (foo + bar)")
+        check("baz && foo.+(bar)", "baz && foo + (bar)")
+        check("a[x] = foo.+(y)", "a[x] = (foo + y)")
+        check("a[foo.+(x)] = 1", "a[(foo + x)] = 1")
+        check("bar foo.+ x", "bar foo + x")
+        check("qux(1, foo.+(\n  y\n), 2)", "qux(1, (foo + y), 2)")
+    }
+}
+
+test "spaced sign folds under whitequark" {
+    provide { prism.C, std.sys.Host } {
+        // `(send (int -1) :+ (int 2))` has no `send` parent.
+        let got = run("- 1.+(2)", false, true)
+        assert got.len() == 1
+        assert got[0].1 == "- 1 + (2)"
+        let got = run("x = - 1.+(2)", false, true)
+        assert got.len() == 1
+        assert got[0].1 == "x = - 1 + (2)"
+        assert fixed("- 1.+(2)").is_empty()
+    }
+}
+
+test "parenthesized argument quirk" {
+    provide { prism.C, std.sys.Host } {
+        // `children.first` of the argument decides.
+        check("foo.+(bar).baz", "(foo + bar).baz")
+        check("foo.+(Bar).baz", "(foo + Bar).baz")
+        check("foo.+(nil).baz", "(foo + nil).baz")
+        assert fixed("foo.+(1..).baz").is_empty()
+        check("foo.+(..1).baz", "(foo + ..1).baz")
+        check("a[foo.+(x)] += 1", "a[foo + (x)] += 1")
+        let cases: [str; 12] = [
+            "foo.+(@bar).baz",
+            "foo.+(::Bar).baz",
+            "foo.+(x.y).baz",
+            "foo.+(bar { }).baz",
+            "foo.+(@x).b += 1",
+            "a[foo.+(@x)] += 1",
+            "a.b = foo.+(@x)",
+            "foo.+(\"\").baz",
+            "foo.+(:a).baz",
+            "foo.+(:\"a\").baz",
+            "foo.+(:'\\\n').baz",
+            "foo.+(%s(\\\n)).baz",
+        ]
+        for src in cases {
+            assert fixed(src).is_empty()
+        }
+        let flagged: [str; 5] = [
+            "foo.+(:\"\").baz",
+            "foo.+(:'').baz",
+            "foo.+(%s()).baz",
+            "foo.+(:\"\\\n\").baz",
+            "foo.+(\"\\\n\").baz",
+        ]
+        for src in flagged {
+            assert fixed(src).len() == 1
+        }
+        // whitequark: `"\<newline>"` is `(str "")`.
+        assert run("foo.+(\"\\\n\").baz", false, true).len() == 0
+        assert run("foo.+(:\"\\\n\").baz", false, true).len() == 1
+        check("foo.+(@x)&.b", "(foo + @x)&.b")
+        let it = "[1].map { foo.+(it).bar }"
+        assert run(it, false, false).len() == 1
+        assert run(it, true, false).len() == 0
+    }
+}
+
+test "ignores other shapes" {
+    provide { prism.C, std.sys.Host } {
+        let cases: [str; 13] = [
+            "foo&.+(bar)",
+            "Foo.+(bar)",
+            "__ENCODING__.+(1)",
+            "foo.!(bar)",
+            "foo.+(a, b)",
+            "foo.+(a, &b)",
+            "foo.+(*a)",
+            "foo.+(&b)",
+            "foo.==(**a)",
+            "foo.==({**a})",
+            "pool.<<([1, 2]) { foo }",
+            "foo + bar",
+            "/(?<n>x)/ =~ foo",
+        ]
+        for src in cases {
+            assert fixed(src).is_empty()
+        }
+        check("foo.==(a: 1, **b)", "foo == (a: 1, **b)")
+    }
+}

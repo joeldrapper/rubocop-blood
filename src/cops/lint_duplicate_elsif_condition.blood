@@ -1,0 +1,55 @@
+namespace rn.cops.lint_duplicate_elsif_condition
+
+pub const COP_NAME: str = "Lint/DuplicateElsifCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintDuplicateElsifCondition), notes: "structural `==` via a fingerprint of the Prism condition in Parser's shape" }
+
+const MSG: str = "Duplicate `elsif` condition detected."
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDuplicateElsifCondition(Box.new(Configured { it_blocks: config.it_block(), whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    it_blocks: bool
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(cop, file.parse) }
+
+priv fn check(cop: Configured, tree: prism.Tree) -> Vec<rn.offense.Offense> {
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    let offenses: Vec<rn.offense.Offense> = []
+    // Upstream starts again at each `elsif`, which finds nothing new.
+    let checked: Set<u32> = Set.new()
+    for id in nodes.ids_of(.IfNode) {
+        if checked.contains(id) { continue }
+        let conditions: Vec<prism.Node> = []
+        let next = nodes.node(id).as_if_node()
+        while next is .Some(conditional) && conditional.if_keyword_loc().is_some() {
+            if !conditions.is_empty() { checked.insert(conditional.as_node().index()) }
+            conditions.push(conditional.predicate())
+            next = else_if(conditional)
+        }
+        if rn.cops.util.quick_compare.all_differ(conditions) { continue }
+        let writer = rn.cops.lint_duplicate_elsif_condition.fingerprint.Fingerprinter.new(tree.node().in_buffer().t, cop.it_blocks, cop.whitequark)
+        let previous: Set<Vec<u8>> = Set.new()
+        for condition in conditions { if !previous.insert(writer.fingerprint(condition.in_buffer())) { offenses.push(offense(condition)) } }
+    }
+    move offenses
+}
+
+/// Parser's `else_branch`, if it is an `if`: an `elsif`, or all that an `else`
+/// has.
+priv fn else_if(conditional: prism.IfNode) -> Option<prism.IfNode> {
+    let subsequent = conditional.subsequent()?
+    if subsequent.as_if_node() is .Some(next) { return .Some(next) }
+    let body = subsequent.as_else_node()?.statements()?.body()
+    if body.len() == 1 { body.at(0).as_if_node() } else { .None }
+}
+
+priv fn offense(condition: prism.Node) -> rn.offense.Offense {
+    let location = condition.location()
+    rn.offense.Offense.warning(COP_NAME, MSG.clone(), location.start(), location.end())
+}

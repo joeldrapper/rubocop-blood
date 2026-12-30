@@ -1,0 +1,216 @@
+namespace rn.cops.layout_line_continuation_spacing
+
+pub const COP_NAME: str = "Layout/LineContinuationSpacing"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutLineContinuationSpacing), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (+ mini corpus for -a/-A), EnforcedStyle space/no_space on default repos at TargetRubyVersion 2.7 (Parser) and 3.4 (Prism), 16 corpus variants (848 files with line continuations rewritten to two spaces/no space/tab/CRLF, both styles, both target Rubies; 31760 offenses), edge cases (backslashes in str/dstr/dsym/regexp/xstr/%w/%i/%q/%s, heredocs incl. squiggly lines that dedent to nothing, comments, =begin, `$$\\`, __END__, no-token files, no final newline, tabs/VT/FF, CRLF, UTF-8, ISO-8859-1, Shift_JIS 0x5C trail bytes); ignored ranges follow the Parser AST, with `Prism::Translation::Parser` string and heredoc child splitting ported for `parser_prism`" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let spaced = match options.str("EnforcedStyle") {
+        .Some("space") => true
+        .Some("no_space") => false
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    .Ok(.LayoutLineContinuationSpacing(Box.new(Configured { spaced })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `EnforcedStyle: space`.
+    spaced: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let raw = file.source.raw
+    let offenses: Vec<rn.offense.Offense> = []
+    let ignored: Option<Vec<(u64, u64)>> = .None
+    let at = std.bytes.find_byte(raw, 0, raw.len(), '\\')
+    while at < raw.len() {
+        if cop.offensive_spacing(at, file.source) is .Some((begin, end)) {
+            if past_last_token(at, file) { break }
+            if ignored.is_none() { ignored = .Some(ignored_ranges(file)) }
+            if !(ignored is .Some(ranges) && ranges.any({ range => range.0 <= begin && end <= range.1 })) { offenses.push(cop.offense(begin, end)) }
+        }
+        at = std.bytes.find_byte(raw, at + 1, raw.len(), '\\')
+    }
+    move offenses
+}
+
+priv fn Configured.offense(cop: Configured, begin: u64, end: u64) -> rn.offense.Offense {
+    let spaces = if cop.spaced { "one space" } else { "zero spaces" }
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(if cop.spaced { " \\" } else { "\\" }))
+    rn.offense.Offense.new(COP_NAME, "Use ${spaces} in front of backslash.", begin, end).corrected_by([move edit])
+}
+
+/// `find_offensive_spacing` for the backslash at `at`: it and the spaces before
+/// it, if it ends its line and has the wrong number of them.
+priv fn Configured.offensive_spacing(cop: Configured, at: u64, source: rn.source.SourceFile) -> Option<(u64, u64)> {
+    let raw = source.raw
+    let ends_file = at + 1 == raw.len()
+    if !ends_file && raw[at + 1] != '\n' { return .None }
+    let begin = at
+    while begin > 0 && raw[begin - 1] != '\n' && rn.cops.util.is_space(raw[begin - 1]) { begin -= 1 }
+    let spaces = at - begin
+    if (if cop.spaced { spaces == 1 } else { spaces == 0 }) || !starts_char(at, source) { return .None }
+    // RuboCop allows for a line break that the last line may not have, which
+    // moves the range one character to the left.
+    .Some(if ends_file { (previous_char(begin, source), at) } else { (begin, at + 1) })
+}
+
+/// Whether a character of Parser's buffer starts at the byte: not a trail byte
+/// (a Shift_JIS one can be a backslash) nor the CR of a CRLF.
+priv fn starts_char(at: u64, source: rn.source.SourceFile) -> bool {
+    let index = source.line_index()
+    index.char_offset(at) != index.char_offset(at + 1)
+}
+
+priv fn previous_char(at: u64, source: rn.source.SourceFile) -> u64 {
+    if at == 0 { return 0 }
+    let start = at - 1
+    while start > 0 && !starts_char(start, source) { start -= 1 }
+    start
+}
+
+/// `last_line(processed_source)`: nothing after the last token's line counts.
+priv fn past_last_token(at: u64, file: rn.cops.FileContext) -> bool {
+    let tokens = file.tokens()
+    !tokens.is_empty() && file.source.line_index().line_of(at) >= tokens.line(tokens.as_slice()[tokens.len() - 1])
+}
+
+/// `ignored_ranges`: string literals, the text of regexps and commands,
+/// comments and `$\`, where a backslash is no line continuation. Those without
+/// a backslash are left out.
+priv fn ignored_ranges(file: rn.cops.FileContext) -> Vec<(u64, u64)> {
+    let raw = file.source.raw
+    let nodes = file.nodes()
+    let parser_gem = file.config.parser_engine() == "parser_whitequark"
+    let ranges: Vec<(u64, u64)> = []
+    for kind in [prism.Kind.StringNode, prism.Kind.InterpolatedStringNode] {
+        for id in nodes.ids_of(kind) {
+            let node = nodes.node(id)
+            let .Some(opening) = string_opening(node) else { continue }
+            if !opening.starts_with(b"<<") {
+                push_range(raw, node.location().start(), node.location().end(), mut ranges)
+            } else if heredoc_body(raw, node, opening, parser_gem) is .Some((begin, end)) {
+                push_range(raw, begin, end, mut ranges)
+            }
+        }
+    }
+    for kind in [prism.Kind.XStringNode, prism.Kind.InterpolatedXStringNode, prism.Kind.RegularExpressionNode, prism.Kind.MatchLastLineNode, prism.Kind.InterpolatedRegularExpressionNode, prism.Kind.InterpolatedMatchLastLineNode] {
+        for id in nodes.ids_of(kind) {
+            let node = nodes.node(id)
+            let .Some(opening) = pattern_opening(node) else { continue }
+            let children = if parser_gem {
+                rn.cops.layout_line_continuation_spacing.parser_gem.text_ranges(raw, opening, parts_of(node))
+            } else {
+                rn.cops.layout_line_continuation_spacing.translation.text_ranges(raw, opening, parts_of(node))
+            }
+            for (begin, end) in children { push_range(raw, begin, end, mut ranges) }
+        }
+    }
+    for id in nodes.ids_of(.ArrayNode) {
+        let range = nodes.node(id).location()
+        if raw[range.start()] == '%' { push_range(raw, range.start(), range.end(), mut ranges) }
+    }
+    for id in nodes.ids_of(.GlobalVariableReadNode) {
+        let range = nodes.node(id).location()
+        if range.as_slice() == b"$\\" { ranges.push((range.start(), range.end())) }
+    }
+    for comment in file.parse.comments() { push_range(raw, comment.location().start(), comment.location().end(), mut ranges) }
+    move ranges
+}
+
+/// Keeps a range with a backslash in it, or right after it: at the end of a
+/// file the offense lies before its backslash.
+priv fn push_range(raw: [u8], begin: u64, end: u64, mut ranges: Vec<(u64, u64)>) {
+    let limit = std.num.min(end + 1, raw.len())
+    if begin < limit && std.bytes.find_byte(raw, begin, limit, '\\') < limit { ranges.push((begin, end)) }
+}
+
+priv fn string_opening(node: prism.Node) -> Option<[u8]> {
+    if node.as_string_node() is .Some(string) { return .Some(string.opening_loc()?.as_slice()) }
+    .Some(node.as_interpolated_string_node()?.opening_loc()?.as_slice())
+}
+
+priv fn pattern_opening(node: prism.Node) -> Option<[u8]> {
+    let opening = match node.kind() {
+        .XStringNode => node.as_x_string_node()?.opening_loc()
+        .InterpolatedXStringNode => node.as_interpolated_x_string_node()?.opening_loc()
+        .RegularExpressionNode => node.as_regular_expression_node()?.opening_loc()
+        .MatchLastLineNode => node.as_match_last_line_node()?.opening_loc()
+        .InterpolatedRegularExpressionNode => node.as_interpolated_regular_expression_node()?.opening_loc()
+        _ => node.as_interpolated_match_last_line_node()?.opening_loc()
+    }
+    .Some(opening.as_slice())
+}
+
+/// `loc.heredoc_body` of a `str` or `dstr`.
+priv fn heredoc_body(raw: [u8], node: prism.Node, opening: [u8], parser_gem: bool) -> Option<(u64, u64)> {
+    let parts = parts_of(node)
+    if parser_gem {
+        if parts.is_empty() || (parts[0].text.is_some() && parts[0].begin == parts[0].end) { return .None }
+        let begin = rn.cops.util.line_start(raw, parts[0].begin)
+        let end = heredoc_end(node)
+        return if begin < end { .Some((begin, end)) } else { .None }
+    }
+    let children = rn.cops.layout_line_continuation_spacing.translation.heredoc_children(raw, opening, parts)
+    if children.is_empty() { return .None }
+    let last = children.len() - 1
+    .Some((std.num.min(children[0].begin, children[last].begin), std.num.max(children[0].end, children[last].end)))
+}
+
+/// Where the line of a heredoc's terminator starts.
+priv fn heredoc_end(node: prism.Node) -> u64 {
+    let closing: Option<prism.Location> = .None
+    if node.as_string_node() is .Some(string) { closing = string.closing_loc() }
+    if node.as_interpolated_string_node() is .Some(string) { closing = string.closing_loc() }
+    if closing is .Some(line) { line.start() } else { node.location().end() }
+}
+
+/// Text or an interpolation in a string-like literal.
+@derive(Copy)
+pub struct Part {
+    /// The text after unescaping; none for an interpolation.
+    text: Option<[u8]>
+    begin: u64
+    end: u64
+}
+
+/// The parts of an interpolated literal, or the one that is a plain literal's
+/// content.
+priv fn parts_of(node: prism.Node) -> Vec<Part> {
+    if plain_part(node) is .Some(part) { return [part] }
+    let parts: Vec<Part> = []
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        at = child.end()
+        let place = child.location()
+        parts.push(plain_part(child) ?? Part { text: .None, begin: place.start(), end: place.end() })
+    }
+    move parts
+}
+
+priv fn plain_part(node: prism.Node) -> Option<Part> {
+    let (text, content) = match node.kind() {
+        .StringNode => {
+            let string = node.as_string_node()?
+            (string.unescaped(), string.content_loc())
+        }
+        .XStringNode => {
+            let command = node.as_x_string_node()?
+            (command.unescaped(), command.content_loc())
+        }
+        .RegularExpressionNode => {
+            let regexp = node.as_regular_expression_node()?
+            (regexp.unescaped(), regexp.content_loc())
+        }
+        .MatchLastLineNode => {
+            let regexp = node.as_match_last_line_node()?
+            (regexp.unescaped(), regexp.content_loc())
+        }
+        _ => return .None
+    }
+    .Some(Part { text: .Some(text), begin: content.start(), end: content.end() })
+}

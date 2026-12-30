@@ -1,0 +1,189 @@
+namespace rn.cops.lint_misplaced_magic_comment
+
+pub const COP_NAME: str = "Lint/MisplacedMagicComment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LintMisplacedMagicComment), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (15 offenses), 30 edge-case files (BOM, CRLF, binary, shebang, Emacs/Vim, `=begin`, `__END__`; 41 offenses) at Ruby 2.7 and 3.4, src+default rails/mastodon/discourse/sinatra/rubocop-rspec (0 offenses); autocorrect -a/-A on rails/mastodon/discourse, specs -A (18 files corrected) and the edge files -A (35 corrected). No config options." }
+
+const ENCODING_MESSAGE: str = "The `encoding` magic comment is ignored unless placed on the first line (or below a shebang on the first line)."
+
+const TOP_BLOCK_MESSAGE: str = "The `frozen_string_literal` magic comment is ignored after any code."
+
+const SHEBANG_MESSAGE: str = "A magic comment above a shebang renders the shebang ineffective."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintMisplacedMagicComment(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer, rx.Cache, std.sys.Env } {
+    let comments = Comments { file, list: rn.directives.comments.comments(file.parse) }
+    let offenses: Vec<rn.offense.Offense> = []
+    let shebang = comments.misplaced_shebang()
+    if shebang is .Some(i) { offenses.push(comments.offense(i, SHEBANG_MESSAGE)) }
+    for i in 0..comments.list.len() {
+        let .Some(magic) = comments.magic(i) else { continue }
+        if !magic.valid() { continue }
+        let offense: Option<rn.offense.Offense> = .None
+        if magic.encoding() is .Some(encoding) {
+            if is_known_encoding(encoding) { offense = comments.encoding_offense(i) }
+        } else if magic.frozen_string_literal_specified() {
+            offense = comments.top_block_offense(i)
+        }
+        // `add_offense` drops a second one at the same range.
+        if offense is .Some(offense) && shebang != .Some(i) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+struct Comments {
+    file: view rn.cops.FileContext
+    list: Vec<rn.directives.comments.Comment>
+}
+
+/// The magic comment that comment `i` may be: `/\A#(?![^#]*#)/`, and every kind has
+/// a colon.
+priv fn Comments.magic(comments: Comments, i: u64) -> Option<rn.cops.util.magic_comment.MagicComment> needs { rx.Cache } {
+    let comment = comments.list[i]
+    if has_magic_shape(comments.file.source.raw[comment.begin..comment.end]) { .Some(parse(comments.file, comment.begin, comment.end)) } else { .None }
+}
+
+priv fn has_magic_shape(text: [u8]) -> bool {
+    text.starts_with(b"#") && std.bytes.find_byte(text, 1, text.len(), '#') == text.len() && std.bytes.find_byte(text, 1, text.len(), ':') < text.len()
+}
+
+priv fn parse(file: rn.cops.FileContext, begin: u64, end: u64) -> rn.cops.util.magic_comment.MagicComment needs { rx.Cache } {
+    if file.source.encoding().is_binary() { return rn.cops.util.magic_comment.MagicComment.parse(rn.cops.util.bytes_as_chars(file.source.raw[begin..end])) }
+    rn.cops.util.magic_comment.MagicComment.parse(file.source.text(begin, end))
+}
+
+/// Whether `Encoding.find` accepts the name.
+priv fn is_known_encoding(name: str) -> bool needs { std.sys.Env } { rn.source.encodings.Encoding.find(name).is_ok() }
+
+/// The name of the encoding that the comment asks for, if known.
+priv fn encoding_name(comment: rn.cops.util.magic_comment.MagicComment) -> Option<str> needs { rx.Cache, std.sys.Env } {
+    match rn.source.encodings.Encoding.find(comment.encoding()?) {
+        .Ok(.Some(encoding)) => .Some(encoding.name.clone())
+        _ => .None
+    }
+}
+
+priv fn Comments.offense(comments: Comments, i: u64, message: str) -> rn.offense.Offense {
+    rn.offense.Offense.warning(COP_NAME, message.clone(), comments.list[i].begin, comments.list[i].end)
+}
+
+priv fn Comments.line(comments: Comments, i: u64) -> u64 { comments.file.source.line_index().line_of(comments.list[i].begin) }
+
+/// `effective_encoding_line`: 0, or 1 below a shebang.
+priv fn Comments.encoding_line(comments: Comments) -> u64 { if comments.file.source.raw[..].starts_with(b"#!") { 1 } else { 0 } }
+
+/// Whether nothing but whitespace is before comment `i` on its line.
+priv fn Comments.starts_line(comments: Comments, i: u64) -> bool {
+    let source = comments.file.source
+    begins_with_comment(source.raw[source.line_index().line_start(comments.line(i))..])
+}
+
+/// `lstrip.start_with?('#')`
+priv fn begins_with_comment(text: [u8]) -> bool {
+    rn.cops.util.lstrip(text[..std.bytes.find_byte(text, 0, text.len(), '\n')]).starts_with(b"#")
+}
+
+/// `check_magic_comment_above_shebang`: the first shebang below the first line, if
+/// only magic comments are above it.
+priv fn Comments.misplaced_shebang(comments: Comments) -> Option<u64> needs { rx.Cache } {
+    let raw: [u8] = comments.file.source.raw
+    let i = std.slice.find_index(comments.list, { comment => raw[comment.begin..].starts_with(b"#!") && comment.begin > 0 && raw[comment.begin - 1] == '\n' })?
+    if comments.follows_only_magic(i) { .Some(i) } else { .None }
+}
+
+/// `preceded_only_by_magic_comments?`
+priv fn Comments.follows_only_magic(comments: Comments, i: u64) -> bool needs { rx.Cache } {
+    let source = comments.file.source
+    for line in 0..comments.line(i) {
+        let begin = source.line_index().line_start(line)
+        let text = source.raw[begin..]
+        if line == 0 && text.starts_with(b"#!") { continue }
+        if !text.starts_with(b"#") || !parse(comments.file, begin, rn.cops.util.line_end_of(source.raw, begin)).valid() { return false }
+    }
+    true
+}
+
+/// `misplaced_encoding_position?`
+priv fn Comments.is_misplaced_encoding(comments: Comments, i: u64) -> bool needs { rx.Cache } {
+    !(comments.line(i) == comments.encoding_line() && comments.starts_line(i)) && !comments.follows_only_magic(i)
+}
+
+/// `effective_encoding_comment`: the encoding comment where Ruby looks for it.
+priv fn Comments.effective_encoding(comments: Comments) -> Option<rn.cops.util.magic_comment.MagicComment> needs { rx.Cache } {
+    let line = comments.encoding_line()
+    let i = std.slice.find_index(comments.list, { comment => comments.file.source.line_index().line_of(comment.begin) == line })?
+    if !comments.starts_line(i) { return .None }
+    let magic = parse(comments.file, comments.list[i].begin, comments.list[i].end)
+    if magic.encoding().is_some() { .Some(move magic) } else { .None }
+}
+
+/// `check_encoding_comment`
+priv fn Comments.encoding_offense(comments: Comments, i: u64) -> Option<rn.offense.Offense> needs { rx.Cache, std.sys.Env } {
+    if !comments.is_misplaced_encoding(i) { return .None }
+    let offense = comments.offense(i, ENCODING_MESSAGE)
+    let .Some(effective) = comments.effective_encoding() else { return .Some(comments.moved(move offense, i, comments.encoding_line())) }
+    let comment = comments.list[i]
+    // A redundant one goes, a contradictory one stays.
+    if encoding_name(effective) != encoding_name(parse(comments.file, comment.begin, comment.end)) { return .Some(move offense) }
+    let corrector = rn.corrector.Corrector.new(comments.file.source.raw.len())
+    let (begin, end) = comments.removal_range(i)
+    match corrector.remove(begin, end) {
+        .Ok(_) => .Some((move offense).corrected_with(move corrector))
+        .Err(_) => .Some(move offense)
+    }
+}
+
+/// `check_top_block_comment`
+priv fn Comments.top_block_offense(comments: Comments, i: u64) -> Option<rn.offense.Offense> needs { rn.tokens.lex.Lexer, rx.Cache, std.sys.Env } {
+    let tokens = comments.file.tokens().sorted()
+    let code = std.slice.find_index(tokens, { token => !token.comment() })?
+    if comments.list[i].begin <= tokens[code].begin { return .None }
+    let offense = comments.offense(i, TOP_BLOCK_MESSAGE)
+    if comments.effective_encoding().is_some() { return .Some(comments.moved(move offense, i, comments.encoding_line() + 1)) }
+    // An encoding comment that moves there in this pass comes first.
+    for other in 0..comments.list.len() {
+        if comments.magic(other) is .Some(magic) && magic.encoding() is .Some(encoding) && is_known_encoding(encoding) && comments.is_misplaced_encoding(other) { return .Some(move offense) }
+    }
+    .Some(comments.moved(move offense, i, comments.encoding_line()))
+}
+
+/// The offense, corrected by moving comment `i` to the line `target`; or not where
+/// `move_comment` raises.
+priv fn Comments.moved(comments: Comments, move offense: rn.offense.Offense, i: u64, target: u64) -> rn.offense.Offense {
+    match comments.move_correction(i, target) {
+        .Some(corrector) => (move offense).corrected_with(move corrector)
+        .None => move offense
+    }
+}
+
+/// `move_comment`
+priv fn Comments.move_correction(comments: Comments, i: u64, target: u64) -> Option<rn.corrector.Corrector> {
+    let source = comments.file.source
+    if target >= source.line_index().line_count() { return .None }
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let (begin, end) = comments.removal_range(i)
+    if corrector.remove(begin, end).is_err() { return .None }
+    let is_below = comments.line(i) < target
+    let text: Vec<u8> = if is_below { ['\n'] } else { [] }
+    source.buffer_bytes(comments.list[i].begin, comments.list[i].end, mut text)
+    if !is_below { text.push('\n') }
+    let line_begin = source.line_index().line_start(target)
+    let line_end = rn.cops.util.line_end_of(source.raw, line_begin)
+    let inserted = if is_below { corrector.insert_after(line_begin, line_end, text) } else { corrector.insert_before(line_begin, line_end, text) }
+    if inserted.is_ok() { .Some(move corrector) } else { .None }
+}
+
+/// `comment_removal_range`: whole lines, or the comment and the space before it.
+priv fn Comments.removal_range(comments: Comments, i: u64) -> (u64, u64) {
+    let comment = comments.list[i]
+    let raw: [u8] = comments.file.source.raw
+    if !comments.starts_line(i) { return (rn.cops.util.range_help.space_left(raw, comment.begin), comment.end) }
+    let lines = rn.shapes.whole_lines_removal(raw, comment.begin, comment.end)
+    (lines.begin, lines.end)
+}

@@ -1,0 +1,131 @@
+namespace rn.cops.lint_implicit_string_concatenation
+
+pub const COP_NAME: str = "Lint/ImplicitStringConcatenation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintImplicitStringConcatenation), notes: "No options. 0 diffs: spec corpus (11 offenses), rails/mastodon/discourse/sinatra/rubocop-rspec own and default config (0 offenses), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus (54 offenses, 37 files corrected)." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintImplicitStringConcatenation(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.InterpolatedStringNode) {
+        let .Some(string) = nodes.node(id).as_interpolated_string_node() else { continue }
+        let parts = string.parts()
+        for i in 1..parts.len() {
+            let (left, right) = (parts.at(i - 1), parts.at(i))
+            if is_concatenation(left, right, file.source.raw) { offenses.push(offense(left, right, advice(nodes, id), file)) }
+        }
+    }
+    move offenses
+}
+
+/// `each_bad_cons`: whether two string literals follow each other on a line,
+/// the first ending in the quote it starts with.
+priv fn is_concatenation(left: prism.Node, right: prism.Node, raw: [u8]) -> bool {
+    if !is_string(left) || !is_string(right) { return false }
+    let text = left.location().as_slice()
+    if text.is_empty() || (text[0] != '\'' && text[0] != '"') || text[text.len() - 1] != text[0] { return false }
+    let (from, to) = (left.location().end(), right.location().start())
+    std.bytes.find_byte(raw, from, to, '\n') == to
+}
+
+priv fn is_string(node: prism.Node) -> bool { node.kind() is .StringNode | .InterpolatedStringNode }
+
+priv fn offense(left: prism.Node, right: prism.Node, advice: str, file: rn.cops.FileContext) -> rn.offense.Offense needs { std.sys.Env } {
+    let (first, second) = (display_str(left, file), display_str(right, file))
+    let message = "Combine ${first.text} and ${second.text} into a single string literal, rather than using implicit string concatenation.${advice}"
+    let (from, to) = (left.location(), right.location())
+    let edit = if is_empty(left) {
+        rn.offense.Edit.remove(from.start(), from.end())
+    } else if is_empty(right) {
+        rn.offense.Edit.remove(to.start(), to.end())
+    } else {
+        rn.offense.Edit.replace(from.end(), to.start(), b" + ".to_vec())
+    }
+    let offense = rn.offense.Offense.warning(COP_NAME, move message, from.start(), to.end()).corrected_by([move edit])
+    (move offense).with_message_state(rn.source.Quote.state_of([first, second], rn.rstring.State.FORMATTED_BINARY))
+}
+
+priv fn is_empty(node: prism.Node) -> bool {
+    let .Some(string) = node.as_string_node() else { return false }
+    string.unescaped().is_empty()
+}
+
+/// What to add to the message of a string among the elements of an array (the
+/// classes of a `rescue` are one), or the receiver or an argument of a `send`.
+priv fn advice(nodes: rn.cops.nodes.NodeIndex, string: u32) -> str {
+    let .Some(parent) = nodes.parent(string) else { return "" }
+    let call = parent
+    match nodes.kind(parent) {
+        .ArrayNode | .RescueNode => return " Or, if they were intended to be separate array elements, separate them with a comma."
+        .ArgumentsNode => {
+            let .Some(outer) = nodes.parent(parent) else { return "" }
+            call = outer
+        }
+        // What an assignment assigns is not its receiver, the first child.
+        _ if string != parent + 1 => return ""
+        _ => {}
+    }
+    if is_send(nodes, call) { " Or, if they were intended to be separate method arguments, separate them with a comma." } else { "" }
+}
+
+/// Whether Parser has a `send` for the call or the target of an assignment,
+/// rather than a `csend` or a `match_with_lvasgn`.
+priv fn is_send(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    if nodes.parent_node(id) is .Some(parent) && parent.kind() == .MatchWriteNode { return false }
+    is_safe_navigation(nodes.node(id)) is .Some(false)
+}
+
+priv fn is_safe_navigation(node: prism.Node) -> Option<bool> {
+    match node.kind() {
+        .CallNode => .Some(node.as_call_node()?.is_safe_navigation())
+        .CallOperatorWriteNode => .Some(node.as_call_operator_write_node()?.is_safe_navigation())
+        .CallOrWriteNode => .Some(node.as_call_or_write_node()?.is_safe_navigation())
+        .CallAndWriteNode => .Some(node.as_call_and_write_node()?.is_safe_navigation())
+        .CallTargetNode => .Some(node.as_call_target_node()?.is_safe_navigation())
+        .IndexOperatorWriteNode => .Some(node.as_index_operator_write_node()?.is_safe_navigation())
+        .IndexOrWriteNode => .Some(node.as_index_or_write_node()?.is_safe_navigation())
+        .IndexAndWriteNode => .Some(node.as_index_and_write_node()?.is_safe_navigation())
+        .IndexTargetNode => .Some(node.as_index_target_node()?.is_safe_navigation())
+        _ => .None
+    }
+}
+
+/// `display_str`: the literal's source, or its value inspected when it takes
+/// several lines.
+priv fn display_str(node: prism.Node, file: rn.cops.FileContext) -> rn.source.Quote needs { std.sys.Env } {
+    let range = node.location()
+    if std.bytes.find_byte_opt(range.as_slice(), '\n').is_none() { return file.source.quote(range.start(), range.end()) }
+    let encoding = rn.cops.util.ruby_inspect.ValueEncoding.of(file.source)
+    let inspected = rn.cops.util.ruby_inspect.str_inspect(str_content(node, file), encoding)
+    rn.source.Quote { text: std.text.from_utf8_lossy(inspected), binary: false }
+}
+
+/// `str_content`: the values of all the `str`s in `node`, joined. In a regexp
+/// those are its source.
+priv fn str_content(node: prism.Node, file: rn.cops.FileContext) -> Vec<u8> {
+    let nodes = file.nodes()
+    let content: Vec<u8> = []
+    for id in node.index()..node.end() {
+        let part = nodes.node(id)
+        if part.as_string_node() is .Some(string) {
+            let in_regexp = nodes.parent_node(id) is .Some(parent) && parent.kind() is .InterpolatedRegularExpressionNode | .InterpolatedMatchLastLineNode
+            content.push_bytes(if in_regexp { part.location().as_slice() } else { string.unescaped() })
+        } else if part.as_x_string_node() is .Some(string) {
+            content.push_bytes(string.unescaped())
+        } else if part.as_regular_expression_node() is .Some(regexp) {
+            content.push_bytes(regexp.content_loc().as_slice())
+        } else if part.as_match_last_line_node() is .Some(regexp) {
+            content.push_bytes(regexp.content_loc().as_slice())
+        } else if part.kind() == .SourceFileNode {
+            content.push_bytes(file.path)
+        }
+    }
+    move content
+}

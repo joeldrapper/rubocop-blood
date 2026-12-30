@@ -1,0 +1,148 @@
+namespace rn.cops.style_return_nil_in_predicate_method_definition
+
+pub const COP_NAME: str = "Style/ReturnNilInPredicateMethodDefinition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleReturnNilInPredicateMethodDefinition), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (AllowedMethods, AllowedPatterns), 13 corpus dirs, real-world and spec difftests, AllowedMethods/AllowedPatterns/deprecated IgnoredMethods/ExcludedMethods/IgnoredPatterns (string, regexp, symbol, scalar, nil entries)/SafeAutoCorrect variants on the default repos and edge cases (return in &&/and/ternary/args/blocks/numblock/itblock/lambdas/nested defs, return(nil), rescue/ensure/kwbegin bodies, elsif/unless/ternary/parenthesised branches, endless defs, heredocs, CRLF, Latin-1/Shift_JIS names vs allow lists, Ruby 2.7/3.4); non-string/invalid patterns go to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Return `false` instead of `nil` in predicate methods."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let allowed = rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?
+    let safe = options.corrects_safely()
+    .Ok(.StyleReturnNilInPredicateMethodDefinition(Box.new(Configured { allowed, safe })))
+}
+
+pub struct Configured {
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of(.DefNode) {
+        if nodes.node(id).as_def_node() is .Some(definition) { cop.on_def(file, definition, mut offenses) }
+    }
+    move offenses
+}
+
+priv fn Configured.on_def(cop: Configured, file: rn.cops.FileContext, definition: prism.DefNode, mut offenses: Vec<rn.offense.Offense>) needs { rx.Cache } {
+    let bytes = definition.name().as_slice()
+    if !bytes.ends_with(b"?") { return }
+    // Parser's buffer is UTF-8: a name in a Latin-1/Shift_JIS file is compared
+    // with `AllowedMethods`/`AllowedPatterns` re-encoded.
+    if cop.allowed.allowed(file.source.decode_bytes(bytes)) { return }
+    let .Some(body) = definition.body() else { return }
+
+    // `(return {nil (nil)})` descendants. A single statement is the Parser
+    // body itself, which `each_descendant` skips.
+    let single: Option<prism.Node> = match body.as_statements_node() {
+        .Some(statements) => if statements.body().len() == 1 { statements.body().first() } else { .None }
+        .None => .Some(body)
+    }
+    let skipped: Option<u64> = .None
+    if single is .Some(node) && node.kind() == .ReturnNode { skipped = .Some(node.location().start()) }
+    // Starts of returns whose Parser parent is `&&`/`||` or a ternary, found
+    // before the walk reaches them.
+    let parenthesized: Vec<u64> = []
+    let nodes = file.nodes()
+    for id in body.index()..body.end() {
+        let node = nodes.node(id)
+        if node.as_and_node() is .Some(both) {
+            if both.operator_loc().as_slice() == b"&&" {
+                mark(both.left(), mut parenthesized)
+                mark(both.right(), mut parenthesized)
+            }
+        } else if node.as_or_node() is .Some(either) {
+            if either.operator_loc().as_slice() == b"||" {
+                mark(either.left(), mut parenthesized)
+                mark(either.right(), mut parenthesized)
+            }
+        } else if node.as_if_node() is .Some(ternary) {
+            if ternary.if_keyword_loc().is_none() {
+                mark(ternary.predicate(), mut parenthesized)
+                mark_only(ternary.statements(), mut parenthesized)
+                if ternary.subsequent() is .Some(subsequent) && subsequent.as_else_node() is .Some(clause) {
+                    mark_only(clause.statements(), mut parenthesized)
+                }
+            }
+        } else if node.as_return_node() is .Some(statement) {
+            let location = node.location()
+            let start = location.start()
+            if skipped == .Some(start) || !returns_nil(statement) { continue }
+            let replacement = if parenthesized.contains(start) { "(return false)" } else { "return false" }
+            cop.report(start, location.end(), replacement, mut offenses)
+        }
+    }
+
+    let value: Option<prism.Node> = match body.as_statements_node() {
+        .Some(statements) => value_of(.Some(statements))
+        .None => if body.kind() == .BeginNode { .None } else { unwrapped(body) }
+    }
+    cop.implicit(value, mut offenses)
+}
+
+priv fn mark(node: prism.Node, mut returns: Vec<u64>) {
+    if node.kind() == .ReturnNode { returns.push(node.location().start()) }
+}
+
+priv fn mark_only(statements: Option<prism.StatementsNode>, mut returns: Vec<u64>) {
+    if statements is .Some(statements) && statements.body().len() == 1 { mark(statements.body().at(0), mut returns) }
+}
+
+priv fn returns_nil(statement: prism.ReturnNode) -> bool {
+    let .Some(arguments) = statement.arguments() else { return true }
+    let arguments = arguments.arguments()
+    arguments.len() == 1 && arguments.at(0).kind() == .NilNode
+}
+
+priv fn Configured.report(cop: Configured, begin: u64, end: u64, replacement: str, mut offenses: Vec<rn.offense.Offense>) {
+    // `current_offense_locations`.
+    if offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([move edit])
+    offense.correction_safe = cop.safe
+    offenses.push(move offense)
+}
+
+/// `handle_implicit_return_values`: `last_node_of_type(node, :if)` and
+/// `last_node_of_type(node, :nil)` are both the node itself, or the last child
+/// of a Parser `begin`.
+priv fn Configured.implicit(cop: Configured, node: Option<prism.Node>, mut offenses: Vec<rn.offense.Offense>) {
+    let .Some(node) = node else { return }
+    // `handle_if`: both branches (`unless` swaps them; both are handled).
+    if node.as_if_node() is .Some(conditional) {
+        cop.implicit(value_of(conditional.statements()), mut offenses)
+        let .Some(subsequent) = conditional.subsequent() else { return }
+        match subsequent.as_else_node() {
+            .Some(clause) => cop.implicit(value_of(clause.statements()), mut offenses)
+            .None => cop.implicit(.Some(subsequent), mut offenses)
+        }
+    } else if node.as_unless_node() is .Some(conditional) {
+        cop.implicit(value_of(conditional.statements()), mut offenses)
+        if conditional.else_clause() is .Some(clause) { cop.implicit(value_of(clause.statements()), mut offenses) }
+    } else if node.kind() == .NilNode {
+        let location = node.location()
+        cop.report(location.start(), location.end(), "false", mut offenses)
+    }
+}
+
+/// The node a statements slot's value comes from: the only statement, or the
+/// last child of the `begin` several make.
+priv fn value_of(statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let statements = statements?.body()
+    let last = statements.last()?
+    if statements.len() == 1 { unwrapped(last) } else { .Some(last) }
+}
+
+/// `node`, or the last child of the `begin` it is when parentheses.
+priv fn unwrapped(move node: prism.Node) -> Option<prism.Node> {
+    let .Some(parentheses) = node.as_parentheses_node() else { return .Some(node) }
+    let body = parentheses.body()?
+    match body.as_statements_node() {
+        .Some(statements) => statements.body().last()
+        .None => .Some(body)
+    }
+}

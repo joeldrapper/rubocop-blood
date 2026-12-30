@@ -1,0 +1,71 @@
+namespace rn.cops.security_json_load
+
+pub const COP_NAME: str = "Security/JSONLoad"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.SecurityJsonLoad), notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A difftests (corpus + spec mini corpus), fixtures at TargetRubyVersion 2.6/3.4 with -a/-A and SafeAutoCorrect true/Enabled false: ::JSON/JSON::load/Foo::JSON, csend, &blk, splats, **opts, forwarding, shorthand/string/quoted/%s/dsym keys, nested pairs, hash patterns (key:, \"key\":), lambdas/blocks, dstr/xstr/heredoc args, directives, CRLF, ISO-8859-1" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.SecurityJsonLoad(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls_to([b"load", b"restore"]) {
+        if !is_insecure(call, nodes) { continue }
+        let .Some(selector) = call.message_loc() else { continue }
+        let (begin, end) = (selector.start(), selector.end())
+        let message = "Prefer `JSON.parse` over `JSON.${std.text.from_utf8_lossy(call.name().as_slice())}`."
+        offenses.push(rn.offense.Offense.warning(COP_NAME, move message, begin, end).corrected_by([rn.offense.Edit.replace(begin, end, b"parse".to_vec())]))
+    }
+    move offenses
+}
+
+/// `insecure_json_load`: `JSON.load` or `JSON.restore` with arguments that do
+/// not say `create_additions:`, or with a second argument that is a hash.
+priv fn is_insecure(call: prism.CallNode, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    if call.is_safe_navigation() { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    if !rn.shapes.is_global_const(receiver, [b"JSON"]) { return false }
+
+    let count: u64 = 0
+    let last: Option<prism.Node> = .None
+    if call.arguments() is .Some(arguments) {
+        count = arguments.arguments().len()
+        last = arguments.arguments().last()
+    }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode {
+        count += 1
+        last = .Some(block)
+    }
+    match last {
+        .Some(last) => (count == 2 && is_hash(last)) || !has_create_additions(last, nodes)
+        .None => false
+    }
+}
+
+/// A Parser `hash`.
+priv fn is_hash(node: prism.Node) -> bool { node.kind() is .HashNode | .KeywordHashNode }
+
+/// Whether there is a `(pair (sym :create_additions) _)` anywhere in `node`.
+priv fn has_create_additions(node: prism.Node, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    for id in node.index()..node.end() {
+        if nodes.node(id).as_assoc_node() is .Some(pair) && names_create_additions(pair) { return true }
+    }
+    false
+}
+
+priv fn names_create_additions(pair: prism.AssocNode) -> bool {
+    let .Some(key) = pair.key().as_symbol_node() else { return false }
+    if key.unescaped() != b"create_additions" { return false }
+    // A hash pattern's `key:` is Parser's `match_var`, not a `pair`.
+    match pair.value().as_implicit_node() {
+        .Some(implicit) => implicit.value().kind() != .LocalVariableTargetNode
+        .None => true
+    }
+}

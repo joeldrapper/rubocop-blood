@@ -1,0 +1,199 @@
+namespace rn.cops.layout_space_inside_block_braces
+
+pub const COP_NAME: str = "Layout/SpaceInsideBlockBraces"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideBlockBraces), status: rn.cops.Status.Verified, notes: "Blocks of calls, `super` and lambdas; `single_line?` is the braces' (`BlockNode`). Measured on the CRLF-normalised buffer source. Upstream's `SurroundingSpace` include is unused, so the shared mixin is not needed." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let no_space = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "space" => false
+        "no_space" => true
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    let space_in_empty = match options.str("EnforcedStyleForEmptyBraces") {
+        .Some("space") => true
+        .Some("no_space") => false
+        _ => return .Err("unknown EnforcedStyleForEmptyBraces")
+    }
+    let space_before_params = options.is_on("SpaceBeforeBlockParameters")
+    .Ok(.LayoutSpaceInsideBlockBraces(Box.new(Configured { no_space, space_in_empty, space_before_params })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `EnforcedStyle: no_space` (otherwise `space`).
+    no_space: bool
+    /// `EnforcedStyleForEmptyBraces: space` (otherwise `no_space`).
+    space_in_empty: bool
+    space_before_params: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let checker = Checker { cop, source: file.source }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.BlockNode, .LambdaNode]) {
+        if block_at(nodes, id) is .Some(block) { checker.check(block, mut offenses) }
+    }
+    move offenses
+}
+
+/// A Parser block as `on_block` sees it.
+struct Block {
+    /// Where the call (or `super`, or lambda) with the block starts.
+    begin: u64
+    left: prism.Location
+    right: prism.Location
+    has_body: bool
+    /// The `|` that opens the parameters.
+    pipe: Option<prism.Location>
+}
+
+priv fn block_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Block> {
+    let node = nodes.node(id)
+    if node.as_lambda_node() is .Some(lambda) {
+        return .Some(Block { begin: lambda.location().start(), left: lambda.opening_loc(), right: lambda.closing_loc(), has_body: lambda.body().is_some(), pipe: opening_pipe(lambda.parameters()) })
+    }
+    let block = node.as_block_node()?
+    let call = nodes.parent_node(id)?
+    .Some(Block { begin: call.location().start(), left: block.opening_loc(), right: block.closing_loc(), has_body: block.body().is_some(), pipe: opening_pipe(block.parameters()) })
+}
+
+priv fn opening_pipe(params: Option<prism.Node>) -> Option<prism.Location> {
+    let opening = params?.as_block_parameters_node()?.opening_loc()?
+    if opening.as_slice() == b"|" { .Some(opening) } else { .None }
+}
+
+@derive(Copy)
+struct Checker {
+    cop: Configured
+    source: view rn.source.SourceFile
+}
+
+/// `on_block`.
+priv fn Checker.check(checker: Checker, block: Block, mut offenses: Vec<rn.offense.Offense>) {
+    let (left, right) = (block.left, block.right)
+    if left.as_slice() == b"do" { return }
+    if left.end() == right.start() {
+        if checker.cop.space_in_empty { offenses.push(checker.offense("Space missing inside empty braces.", left.start(), right.end(), .Replace("{ }"))) }
+        return
+    }
+    // `BlockNode#multiline?`: the braces are on different lines.
+    let index = checker.source.line_index()
+    let multiline = index.line_of(left.start()) != index.line_of(right.start())
+    if multiline && !block.has_body { return }
+    let inner = checker.source.raw[left.end()..right.start()]
+    if inner.all({ byte => rn.cops.util.is_space(byte) }) {
+        if !checker.cop.space_in_empty { offenses.push(checker.offense("Space inside empty braces detected.", left.end(), right.start(), .Remove)) }
+        return
+    }
+    if checker.check_left_brace(block, rn.cops.util.is_space(inner[0])) is .Some(offense) { offenses.push(move offense) }
+    if checker.check_right_brace(block, inner, multiline) is .Some(offense) { offenses.push(move offense) }
+}
+
+priv fn Checker.check_left_brace(checker: Checker, block: Block, has_space: bool) -> Option<rn.offense.Offense> {
+    let inside = block.left.end()
+    if block.pipe is .Some(pipe) {
+        if has_space == checker.cop.space_before_params { return .None }
+        return if has_space {
+            .Some(checker.offense("Space between { and | detected.", inside, pipe.start(), .Remove))
+        } else {
+            .Some(checker.offense("Space between { and | missing.", block.left.start(), pipe.end(), .Replace("{ |")))
+        }
+    }
+    if has_space { return if checker.cop.no_space { checker.space_inside_left_brace(inside) } else { .None } }
+    if checker.cop.no_space { return .None }
+    // The offense is the one character after the brace.
+    let next = rn.cops.util.byte_at_char(checker.source, checker.source.line_index().char_offset(inside) + 1)
+    .Some(checker.offense("Space missing inside {.", inside, next, .InsertSpace))
+}
+
+/// `space_inside_left_brace` without parameters: a line break or a comment
+/// after the space excuses it.
+priv fn Checker.space_inside_left_brace(checker: Checker, inside: u64) -> Option<rn.offense.Offense> {
+    let source: [u8] = checker.source.raw
+    let end = inside
+    while source[end] == ' ' || source[end] == '\t' { end += 1 }
+    if end == inside || source[end] == '\n' || source[end] == '#' || source[end..].starts_with(b"\r\n") { return .None }
+    .Some(checker.offense("Space inside { detected.", inside, end, .Remove))
+}
+
+priv fn Checker.check_right_brace(checker: Checker, block: Block, inner: [u8], multiline: bool) -> Option<rn.offense.Offense> {
+    let brace = block.right
+    if !multiline && !rn.cops.util.is_space(inner[inner.len() - 1]) {
+        if checker.cop.no_space { return .None }
+        return .Some(checker.offense("Space missing inside }.", brace.start(), brace.end(), .InsertSpace))
+    }
+    if !checker.cop.no_space { return .None }
+    let column = rn.cops.util.column(checker.source, block.begin)
+    if multiline && checker.is_aligned(block, inner, column) { return .None }
+    let (begin, end) = checker.space_before_right_brace(brace.start(), inner, column)
+    if begin < end { .Some(checker.offense("Space inside } detected.", begin, end, .Remove)) } else { .None }
+}
+
+/// `aligned_braces?`: `column` is that of the call with the block.
+priv fn Checker.is_aligned(checker: Checker, block: Block, inner: [u8], column: u64) -> bool {
+    let source = checker.source
+    let brace = block.right.start()
+    let brace_column = rn.cops.util.column(source, brace)
+    if column == brace_column || column == inner_last_space_count(inner) { return true }
+    if !rn.cops.util.begins_its_line(source, brace) { return false }
+    let line = rn.cops.util.line_start_of(source, block.left.start())
+    brace_column == rn.cops.util.skip_space(source.raw, line) - line
+}
+
+/// The range `space_inside_right_brace` reports. When the space holds a
+/// newline, it is what the brace is indented beyond `column`.
+priv fn Checker.space_before_right_brace(checker: Checker, brace: u64, inner: [u8], column: u64) -> (u64, u64) {
+    let source: [u8] = checker.source.raw
+    if closing_bracket_on_own_line(inner) {
+        let end = brace - 1
+        return (end + column - inner_last_space_count(inner), end)
+    }
+    let begin = brace
+    while source[begin - 1] == ' ' || source[begin - 1] == '\t' { begin -= 1 }
+    if source[begin - 1] == '\n' { begin = brace + column - rn.cops.util.column(checker.source, brace) }
+    (begin, brace)
+}
+
+/// `inner.split("\n").last.count(' ')`, where empty lines at the end don't
+/// count as lines.
+priv fn inner_last_space_count(inner: [u8]) -> u64 {
+    let end = inner.len()
+    while end > 0 && inner[end - 1] == '\n' {
+        end -= 1
+        if end > 0 && inner[end - 1] == '\r' { end -= 1 }
+    }
+    std.bytes.count_byte(last_line(inner[..end]), ' ')
+}
+
+/// `inner[/[^\n]*\z/].match?(/\A\s*\]\z/)`.
+priv fn closing_bracket_on_own_line(inner: [u8]) -> bool {
+    let last = last_line(inner)
+    last.ends_with(b"]") && last[..last.len() - 1].all({ byte => rn.cops.util.is_space(byte) })
+}
+
+priv fn last_line(text: [u8]) -> [u8] {
+    match std.bytes.rfind_byte(text, '\n') {
+        .Some(newline) => text[newline + 1..]
+        .None => text
+    }
+}
+
+enum Fix {
+    Remove
+    Replace(str)
+    InsertSpace
+}
+
+priv fn Checker.offense(checker: Checker, message: str, begin: u64, end: u64, fix: Fix) -> rn.offense.Offense {
+    let corrector = rn.corrector.Corrector.new(checker.source.raw.len())
+    let _ = match fix {
+        .Remove => corrector.remove(begin, end)
+        .Replace(text) => corrector.replace(begin, end, text)
+        .InsertSpace => corrector.insert_before(begin, end, " ")
+    }
+    rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_with(move corrector)
+}

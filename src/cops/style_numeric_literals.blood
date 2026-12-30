@@ -1,0 +1,279 @@
+namespace rn.cops.style_numeric_literals
+
+pub const COP_NAME: str = "Style/NumericLiterals"
+
+const MSG: str = "Use underscores(_) as thousands separator and separate every 3 digits with them."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNumericLiterals), notes: "zero diffs: spec corpus, real-world corpus (own and default config), MinDigits/Strict/AllowedNumbers/AllowedPatterns variants, parser_whitequark and parser_prism sign shapes; autocorrect -a/-A on repos and specs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.StyleNumericLiterals(Box.new(Configured {
+        min_digits: MinDigits.of(options)?
+        is_strict: options.is_on("Strict")
+        allowed_numbers: allowed_numbers(options)?
+        allowed_patterns: allowed_patterns(options)?
+        is_whitequark: config.parser_engine() == "parser_whitequark"
+    })))
+}
+
+pub struct Configured {
+    min_digits: MinDigits
+    is_strict: bool
+    allowed_numbers: Vec<str>
+    allowed_patterns: Vec<rn.config.value.Regexp>
+    is_whitequark: bool
+}
+
+@derive(Copy)
+enum MinDigits {
+    Int(i64)
+    Float(f64)
+}
+
+priv fn MinDigits.of(options: rn.config.config.CopConfig) -> Result<MinDigits, str> {
+    match options.get("MinDigits") {
+        .Some(.Int(count)) => .Ok(.Int(count))
+        .Some(.Float(count)) if !count.is_nan() => .Ok(.Float(count))
+        .Some(value) => .Err("unsupported MinDigits ${value.inspect()}")
+        .None => .Err("unsupported MinDigits nil")
+    }
+}
+
+priv fn MinDigits.reached(min_digits: MinDigits, size: u64) -> bool {
+    match min_digits {
+        .Int(count) => count < 0 || size >= count.to_u64()
+        .Float(count) => size.to_f64() >= count
+    }
+}
+
+/// `cop_config.fetch('AllowedNumbers', []).map(&:to_s)`.
+priv fn allowed_numbers(options: rn.config.config.CopConfig) -> Result<Vec<str>, str> {
+    match options.get("AllowedNumbers") {
+        .None => .Ok([])
+        .Some(.Array(numbers)) => .Ok([number.to_s() for number in numbers])
+        .Some(value) => .Err("unsupported AllowedNumbers ${value.inspect()}")
+    }
+}
+
+/// `AllowedPattern#allowed_patterns`, each then interpolated into
+/// `/\A#{regexp}\z/`.
+priv fn allowed_patterns(options: rn.config.config.CopConfig) -> Result<Vec<rn.config.value.Regexp>, str> needs { rx.Cache } {
+    let values = array(options, ["AllowedPatterns", "IgnoredPatterns"])
+    let deprecated = array(options, ["IgnoredMethods", "ExcludedMethods"])
+    if deprecated.any({ value => value is .Regexp(_) }) {
+        for value in move deprecated { values.push(move value) }
+    }
+    let patterns: Vec<rn.config.value.Regexp> = Vec.with_capacity(values.len())
+    for value in values {
+        let pattern = rn.config.value.Regexp.new("\\A${value.to_s()}\\z", 0)
+        if pattern.compiled().is_none() { return .Err("invalid allowed pattern /${pattern.source}/") }
+        patterns.push(move pattern)
+    }
+    .Ok(move patterns)
+}
+
+/// `Array(cop_config.fetch(key, []))` for each key, joined.
+priv fn array(options: rn.config.config.CopConfig, keys: [str]) -> Vec<rn.config.value.Value> {
+    let values: Vec<rn.config.value.Value> = []
+    for key in keys {
+        let .Some(value) = options.get(key) else { continue }
+        for item in move value.to_array() { values.push(move item) }
+    }
+    move values
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IntegerNode, .FloatNode]) {
+        // `1i` is a Parser `complex`, with no `int` or `float` child.
+        if nodes.parent(id) is .Some(parent) && nodes.kind(parent) == .ImaginaryNode { continue }
+        let range = nodes.node(id).location()
+        let begin = if cop.is_whitequark { whitequark_begin(nodes, id, file.source.raw) } else { range.start() }
+        if !cop.min_digits.reached(range.end() - begin) { continue }
+        let number = file.source.text(begin, range.end())
+        if cop.is_badly_grouped(integer_part(number)) && offense(file, number, begin, range.end()) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// Where whitequark's `int` or `float` begins: with the sign of a prefix `-`
+/// or `+` that the literal is the leftmost receiver of, and without its own
+/// `+` when a `**` raises it.
+priv fn whitequark_begin(nodes: rn.cops.nodes.NodeIndex, id: u32, raw: [u8]) -> u64 {
+    let start = nodes.node(id).location().start()
+    let child = id
+    while nodes.parent(child) is .Some(parent) {
+        let .Some(call) = nodes.node(parent).as_call_node() else { return start }
+        if child == id && call.name().as_slice() == b"**" && call.call_operator_loc().is_none() {
+            return if raw[start] == '+' { start + 1 } else { start }
+        }
+        let outer = call.location().start()
+        if outer < start { return if is_unary_sign(call) && std.text.is_ascii_digit(raw[start]) { outer } else { start } }
+        child = parent
+    }
+    start
+}
+
+/// A prefix `-x` or `+x`.
+priv fn is_unary_sign(call: prism.CallNode) -> bool {
+    (call.name().as_slice() == b"-@" || call.name().as_slice() == b"+@") && call.call_operator_loc().is_none()
+}
+
+/// `IntegerNode#integer_part`:
+/// `source.sub(/^[+-]/, '').split(/[eE.]/, 2).first`.
+priv fn integer_part(source: str) -> str {
+    let bytes = std.bytes.of_str(source)
+    let sign: u64 = 0
+    while sign < bytes.len() && !((sign == 0 || bytes[sign - 1] == '\n') && (bytes[sign] == '+' || bytes[sign] == '-')) { sign += 1 }
+    let unsigned = if sign < source.len() { "${source[..sign]}${source[sign + 1..]}" } else { source.clone() }
+    unsigned[..integer_end(unsigned)].clone()
+}
+
+/// Where the first `/[eE.]/` of `number` is.
+priv fn integer_end(number: str) -> u64 { std.bytes.of_str(number).find_index({ byte => byte is 'e' | 'E' | '.' }) ?? number.len() }
+
+priv fn Configured.is_badly_grouped(cop: Configured, int: str) -> bool needs { rx.Cache } {
+    if int.starts_with("0") || !cop.min_digits.reached(int.char_count()) { return false }
+    if !(all_digits_line(int) || has_four_digits(int) || short_group(int, cop.is_strict)) { return false }
+    !cop.allowed_numbers.any({ number => number == int }) && !cop.allowed_patterns.any({ pattern => pattern.is_match(int) })
+}
+
+/// `/^\d+$/`: some line of `int` is all digits.
+priv fn all_digits_line(int: str) -> bool {
+    let line_is_digits = true
+    let len: u64 = 0
+    for byte in std.bytes.of_str(int) {
+        if byte == '\n' {
+            if line_is_digits && len > 0 { return true }
+            line_is_digits = true
+            len = 0
+            continue
+        }
+        if !std.text.is_ascii_digit(byte) { line_is_digits = false }
+        len += 1
+    }
+    line_is_digits && len > 0
+}
+
+/// `/\d{4}/`.
+priv fn has_four_digits(int: str) -> bool {
+    let run: u64 = 0
+    for byte in std.bytes.of_str(int) {
+        run = if std.text.is_ascii_digit(byte) { run + 1 } else { 0 }
+        if run == 4 { return true }
+    }
+    false
+}
+
+/// `short_group_regex`: `/_\d{1,2}_/`, or `/_\d{1,2}(_|$)/` when strict.
+priv fn short_group(int: str, is_strict: bool) -> bool {
+    let bytes = std.bytes.of_str(int)
+    for at in 0..bytes.len() {
+        if bytes[at] != '_' { continue }
+        let end = at + 1
+        while end < bytes.len() && std.text.is_ascii_digit(bytes[end]) { end += 1 }
+        let digits = end - at - 1
+        if digits != 1 && digits != 2 { continue }
+        let is_line_end = end == bytes.len() || bytes[end] == '\n'
+        if is_line_end && is_strict || !is_line_end && bytes[end] == '_' { return true }
+    }
+    false
+}
+
+/// The offense of `number`, unless correcting it raises.
+priv fn offense(file: rn.cops.FileContext, number: str, begin: u64, end: u64) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end)
+    match format_number(number) {
+        .Ok(formatted) => .Some(offense.corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(formatted))]))
+        // Upstream skips the corrector block of a disabled offense.
+        .Err(_) if !file.enabled_lines(COP_NAME, begin, end) => .Some(move offense)
+        .Err(message) => {
+            let (line, column) = (rn.cops.util.line0(file.source, begin) + 1, rn.cops.util.column(file.source, begin))
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "ArgumentError", message: move message })
+            .None
+        }
+    }
+}
+
+/// `format_number`: `Err` holds the message of the `ArgumentError` that
+/// `Integer()` raises.
+priv fn format_number(source: str) -> Result<str, str> {
+    let compact = std.text.from_utf8_lossy([byte for byte in std.bytes.of_str(source) if !rn.cops.util.is_space(byte)])
+    let end = integer_end(compact)
+    let .Some((is_negative, digits)) = ruby_integer(compact[..end]) else {
+        return .Err("invalid value for Integer(): ${rn.config.value.inspect_str(compact[..end])}")
+    }
+    let formatted = std.text.with_capacity(compact.len() + digits.len() / 3 + 1)
+    if is_negative { formatted.push("-") }
+    // The first group has one to three digits.
+    let from: u64 = 0
+    let to = (digits.len() - 1) % 3 + 1
+    while from < digits.len() {
+        if from > 0 { formatted.push("_") }
+        formatted.push(digits[from..to])
+        from = to
+        to += 3
+    }
+    formatted.push(compact[end..])
+    .Ok(move formatted)
+}
+
+/// `Integer(text)` for a text without whitespace: whether the value is
+/// negative, and its absolute value in decimal. `None` where it raises.
+priv fn ruby_integer(text: str) -> Option<(bool, str)> {
+    let bytes = std.bytes.of_str(text)
+    let is_signed = text.starts_with("-") || text.starts_with("+")
+    let (base, digits) = base_of(bytes[if is_signed { 1u64 } else { 0u64 }..])
+    if digits.len() == 0 || digits[digits.len() - 1] == '_' { return .None }
+    // The value's decimal digits, the last one first.
+    let decimal: Vec<u32> = [0]
+    let after_underscore = true
+    for byte in digits {
+        if byte == '_' {
+            if after_underscore { return .None }
+            after_underscore = true
+            continue
+        }
+        after_underscore = false
+        let carry = digit_value(byte)
+        if carry >= base { return .None }
+        for place in 0..decimal.len() {
+            let sum = decimal[place] * base + carry
+            decimal[place] = sum % 10
+            carry = sum / 10
+        }
+        while carry > 0 {
+            decimal.push(carry % 10)
+            carry /= 10
+        }
+    }
+    let count = decimal.len()
+    while count > 1 && decimal[count - 1] == 0 { count -= 1 }
+    let shown = std.text.with_capacity(count)
+    for place in 0..count { shown.push("${decimal[count - 1 - place]}") }
+    .Some((text.starts_with("-") && shown != "0", move shown))
+}
+
+/// The base a literal's prefix names, and the digits after the prefix.
+priv fn base_of(number: [u8]) -> (u32, [u8]) {
+    if number.len() == 0 || number[0] != '0' { return (10, number) }
+    if number.len() == 1 { return (8, number) }
+    match number[1] {
+        'x' | 'X' => (16, number[2..])
+        'b' | 'B' => (2, number[2..])
+        'o' | 'O' => (8, number[2..])
+        'd' | 'D' => (10, number[2..])
+        _ => (8, number)
+    }
+}
+
+/// What a digit counts for; more than any base when it is not one.
+priv fn digit_value(byte: u8) -> u32 {
+    if std.text.is_ascii_digit(byte) { return (byte - '0').to_u32() }
+    if byte >= 'a' && byte <= 'f' { return (byte - 'a').to_u32() + 10 }
+    if byte >= 'A' && byte <= 'F' { return (byte - 'A').to_u32() + 10 }
+    99
+}

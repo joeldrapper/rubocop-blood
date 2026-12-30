@@ -1,0 +1,129 @@
+namespace rn.cops.layout_case_indentation
+
+pub const COP_NAME: str = "Layout/CaseIndentation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutCaseIndentation), notes: "0 diffs incl. edits: spec corpus (g01-g13, 34 offenses) and 35 edge configs at Ruby 2.7/3.3/3.4 (Prism), and all 10 corpus variants plain, -a and -A." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let follows_end = match options.get("EnforcedStyle") {
+        .Some(.Str("case")) => false
+        .Some(.Str("end")) => true
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    // `alternative_style`, which the corrector asks for, needs exactly these.
+    let .Some(.Array(supported)) = options.get("SupportedStyles") else { return .Err("unsupported SupportedStyles") }
+    let names = options.strings("SupportedStyles")
+    names.sort()
+    if names != ["case", "end"] || !supported.all({ name => name is .Str(_) }) { return .Err("unsupported SupportedStyles") }
+
+    let steps = options.is_on("IndentOneStep")
+    let tabs = rn.cops.mixins.alignment.using_tabs(config)
+    let width = if !steps { 0 } else if tabs { 1 } else { rn.cops.mixins.alignment.configured_indentation_width(options, config)? }
+    if width < 0 { return .Err("unsupported indentation width") }
+    .Ok(.LayoutCaseIndentation(Box.new(Configured { follows_end, steps, tabs, width: width.to_u64() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// The style is `end`, not `case`.
+    follows_end: bool
+    /// `IndentOneStep`
+    steps: bool
+    /// `using_tabs?`
+    tabs: bool
+    /// `indentation_width`: how much deeper a branch goes, in columns.
+    width: u64
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CaseNode, .CaseMatchNode]) {
+        let .Some(case) = case_of(nodes.node(id)) else { continue }
+        if !rn.cops.util.is_multiline(file.source.raw, case.keyword, case.end_keyword) { continue }
+        if cop.follows_end && case.ends_on_last_branch(file.source.raw) { continue }
+        for i in 0..case.branches.len() {
+            let .Some(keyword) = branch_keyword(case.branches.at(i)) else { continue }
+            if cop.check(keyword, if cop.follows_end { case.end_keyword } else { case.keyword }, file.source) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+/// A `case` with `when` or `in` branches.
+@derive(Copy)
+struct Case {
+    /// Where its keywords start.
+    keyword: u64
+    else_keyword: Option<u64>
+    end_keyword: u64
+    branches: prism.NodeList
+}
+
+priv fn case_of(node: prism.Node) -> Option<Case> {
+    if node.as_case_node() is .Some(case) {
+        return .Some(Case { keyword: case.case_keyword_loc().start(), else_keyword: else_start(case.else_clause()), end_keyword: case.end_keyword_loc().start(), branches: case.conditions() })
+    }
+    let case = node.as_case_match_node()?
+    .Some(Case { keyword: case.case_keyword_loc().start(), else_keyword: else_start(case.else_clause()), end_keyword: case.end_keyword_loc().start(), branches: case.conditions() })
+}
+
+priv fn else_start(clause: Option<prism.ElseNode>) -> Option<u64> { .Some(clause?.else_keyword_loc().start()) }
+
+priv fn branch_keyword(branch: prism.Node) -> Option<prism.Location> {
+    if branch.as_when_node() is .Some(when) { return .Some(when.when_keyword_loc()) }
+    .Some(branch.as_in_node()?.in_keyword_loc())
+}
+
+/// `end_and_last_conditional_same_line?`
+priv fn Case.ends_on_last_branch(case: Case, source: [u8]) -> bool {
+    let last = case.else_keyword
+    if last.is_none() && case.branches.last() is .Some(branch) { last = then_start(branch, source) }
+    last is .Some(start) && !rn.cops.util.is_multiline(source, start, case.end_keyword)
+}
+
+/// `loc.begin` of a branch: its `then`, or the `;` Parser takes for one.
+priv fn then_start(branch: prism.Node, source: [u8]) -> Option<u64> {
+    if branch.as_when_node() is .Some(when) {
+        if when.then_keyword_loc() is .Some(keyword) { return .Some(keyword.start()) }
+        return semicolon_after(source, when.conditions().last()?.location().end())
+    }
+    let branch = branch.as_in_node()?
+    if branch.then_keyword_loc() is .Some(keyword) { return .Some(keyword.start()) }
+    semicolon_after(source, branch.pattern().location().end())
+}
+
+/// The start of a `;` that is the first token from `from` on. Parser gives one
+/// after a `\`-newline no location, so neither does this.
+priv fn semicolon_after(source: [u8], from: u64) -> Option<u64> {
+    let i = rn.cops.util.skip_space_in_line(source, from)
+    if i < source.len() && source[i] == ';' { .Some(i) } else { .None }
+}
+
+/// `check_when`, for the branch with this keyword in a case whose keyword to
+/// follow starts at `base`.
+priv fn Configured.check(cop: Configured, keyword: prism.Location, base: u64, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let base_column = rn.cops.util.column(source, base)
+    if rn.cops.util.column(source, keyword.start()) == base_column + cop.width { return .None }
+    let depth = if cop.steps { "one step more than" } else { "as deep as" }
+    let message = "Indent `${std.text.from_utf8_lossy(keyword.as_slice())}` ${depth} `${if cop.follows_end { "end" } else { "case" }}`."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, keyword.start(), keyword.end())
+    let line_start = rn.cops.util.line_start_of(source, keyword.start())
+    if rn.cops.util.is_blank(source.raw[line_start..keyword.start()]) && cop.indentation(base, base_column, source) is .Some(indentation) {
+        offense = (move offense).corrected_by([rn.offense.Edit.replace(line_start, keyword.start(), move indentation)])
+    }
+    .Some(move offense)
+}
+
+/// `replacement`: with tabs, what the base's line starts with and one more, if
+/// the base comes first on it.
+priv fn Configured.indentation(cop: Configured, base: u64, base_column: u64, source: rn.source.SourceFile) -> Option<Vec<u8>> {
+    if !cop.tabs { return .Some(Vec.filled(base_column + cop.width, ' ')) }
+    if !rn.cops.util.begins_its_line(source, base) { return .None }
+    let indentation: Vec<u8> = []
+    source.buffer_bytes(rn.cops.util.line_start_of(source, base), base, mut indentation)
+    for _ in 0..cop.width { indentation.push('\t') }
+    .Some(move indentation)
+}

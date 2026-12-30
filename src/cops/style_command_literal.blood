@@ -1,0 +1,84 @@
+namespace rn.cops.style_command_literal
+
+pub const COP_NAME: str = "Style/CommandLiteral"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleCommandLiteral), notes: "verified 12-05, all 3 EnforcedStyles native, 0 diffs: spec corpus + default/* + src/* copdiff, 5-repo difftest, spec suite (79), autocorrect -a/-A on repos + mini corpus, stress of every EnforcedStyle x AllowInnerBackticks (true/false/nil/string) x PreferredDelimiters `%x`/default (brackets, 1/0/3 chars, nil/false `%x`) under Ruby 2.7/3.4 and both parser engines, edge files (CRLF, Shift_JIS backtick trail bytes, binary, heredocs, nested/escaped backticks, interpolation, line continuations, numbered/it blocks, `&.`); an EnforcedStyle outside SupportedStyles, or a Style/PercentLiteralDelimiters PreferredDelimiters that is not a hash with an ASCII string for `%x`/`default`, goes to the bridge" }
+
+const MSG_USE_BACKTICKS: str = "Use backticks around command string."
+
+const MSG_USE_PERCENT_X: str = "Use `%x` around command string."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "backticks" => .Backticks
+        "mixed" => .Mixed
+        "percent_x" => .PercentX
+        name => return .Err("unsupported EnforcedStyle ${name}")
+    }
+    let allow_inner_backticks = options.is_on("AllowInnerBackticks")
+    // `preferred_delimiter`, read in the corrector block (which runs for every
+    // offense).
+    let literal_options = config.for_cop_owned("Style/PercentLiteralDelimiters")
+    let .Some(.Hash(delimiters)) = literal_options.get("PreferredDelimiters") else { return .Err("PreferredDelimiters is not a hash") }
+    let preferred = match rn.config.value.hget(delimiters, "%x") {
+        .Some(value) if value.truthy() => Option.Some(value)
+        _ => rn.config.value.hget(delimiters, "default")
+    }
+    let .Some(.Str(pair)) = preferred else { return .Err("PreferredDelimiters for %x is not a string") }
+    if !std.bytes.is_ascii(pair) { return .Err("unsupported PreferredDelimiters \"${pair}\"") }
+    let percent_open = "%x${if pair.is_empty() { "" } else { pair[..1] }}"
+    let percent_close = if pair.len() < 2 { "" } else { "${pair[1..2]}" }
+    .Ok(.StyleCommandLiteral(Box.new(Configured { style, allow_inner_backticks, percent_open, percent_close })))
+}
+
+@derive(Copy, Eq)
+enum Style {
+    Backticks
+    Mixed
+    PercentX
+}
+
+pub struct Configured {
+    style: Style
+    allow_inner_backticks: bool
+    percent_open: str
+    percent_close: str
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.XStringNode) {
+        if nodes.node(id).as_x_string_node() is .Some(node) && cop.check(node.location(), node.opening_loc(), node.closing_loc(), file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    for id in nodes.ids_of(.InterpolatedXStringNode) {
+        if nodes.node(id).as_interpolated_x_string_node() is .Some(node) && cop.check(node.location(), node.opening_loc(), node.closing_loc(), file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, node: prism.Location, opening: prism.Location, closing: prism.Location, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    if opening.as_slice().starts_with(b"<<") { return .None }
+    let is_backticks = opening.as_slice() == b"`"
+    let has_inner = has_backtick(source, opening.end(), closing.start())
+    let wants_backticks = match cop.style {
+        .Backticks => cop.allow_inner_backticks || !has_inner
+        .Mixed => (cop.allow_inner_backticks || !has_inner) && std.bytes.find_byte(source.raw, node.start(), node.end(), '\n') == node.end()
+        .PercentX => false
+    }
+    if is_backticks == wants_backticks { return .None }
+    let message = if is_backticks { MSG_USE_PERCENT_X.clone() } else { MSG_USE_BACKTICKS.clone() }
+    let offense = rn.offense.Offense.new(COP_NAME, move message, node.start(), node.end())
+    if has_inner { return .Some(move offense) }
+    let (open, close) = if is_backticks { (cop.percent_open.clone(), cop.percent_close.clone()) } else { ("`", "`") }
+    .Some(offense.corrected_by([
+        rn.offense.Edit.replace(opening.start(), opening.end(), std.bytes.of_str(open)),
+        rn.offense.Edit.replace(closing.start(), closing.end(), std.bytes.of_str(close)),
+    ]))
+}
+
+/// `node_body(node).include?('`')`. In Shift_JIS the byte can be the second of
+/// a character, so a hit is looked up in the UTF-8 text.
+priv fn has_backtick(source: rn.source.SourceFile, begin: u64, end: u64) -> bool { std.bytes.find_byte(source.raw, begin, end, '`') < end && source.text(begin, end).contains("`") }

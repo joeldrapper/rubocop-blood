@@ -1,0 +1,97 @@
+namespace rn.cops.style_nested_ternary_operator
+
+pub const COP_NAME: str = "Style/NestedTernaryOperator"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNestedTernaryOperator), notes: "no options; 0 diffs: spec corpus (16), stress file (34), real repos src+default (656), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; only the first enabled offense per outer ternary corrects (`ignore_node` in the corrector block), as upstream" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleNestedTernaryOperator(Box.new(Configured {})))
+}
+
+/// The cop has no options.
+@derive(Copy)
+pub struct Configured {}
+
+/// Upstream reports each nested ternary once, for the outermost ternary around
+/// it, and corrects that one with the first offense on enabled lines.
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    let outermost: u32 = 0
+    let outermost_end: u32 = 0
+    let is_corrected = false
+    for id in nodes.ids_of(.IfNode) {
+        if !rn.cops.util.conditional.is_ternary(nodes.node(id)) { continue }
+        if id >= outermost_end {
+            outermost = id
+            outermost_end = nodes.end(id)
+            is_corrected = false
+            continue
+        }
+        let (begin, end) = (nodes.node(id).location().start(), nodes.node(id).location().end())
+        let offense = rn.offense.Offense.new(COP_NAME, "Ternary operators must not be nested. Prefer `if` or `else` constructs instead.", begin, end)
+        if !is_corrected && file.enabled_lines(COP_NAME, begin, end) && autocorrect(nodes, outermost, file.source.raw) is .Some(corrector) {
+            offense = offense.corrected_with(move corrector)
+            is_corrected = true
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+
+/// The ternary as an `if`; `None` when it holds a heredoc.
+priv fn autocorrect(nodes: rn.cops.nodes.NodeIndex, id: u32, raw: [u8]) -> Option<rn.corrector.Corrector> {
+    let node = nodes.node(id)
+    let ternary = node.as_if_node()?
+    if rn.cops.util.string_literals.in_node(node).any({ literal => literal.is_heredoc }) { return .None }
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let (begin, end) = with_surrounding_space(raw, ternary.then_keyword_loc()?)
+    let _ = corrector.replace(begin, end, "\n")
+    let (begin, end) = with_surrounding_space(raw, ternary.subsequent()?.as_else_node()?.else_keyword_loc())
+    let _ = corrector.replace(begin, end, "\nelse\n")
+    // `remove_parentheses`
+    if parens_of(ternary) is .Some(parens) {
+        let _ = corrector.remove(parens.opening_loc().start(), parens.opening_loc().end())
+        let _ = corrector.remove(parens.closing_loc().start(), parens.closing_loc().end())
+    }
+    let (before, after) = if is_in_modifier_position(nodes, id) { ("(if ", "\nend)") } else { ("if ", "\nend") }
+    let _ = corrector.wrap(node.location().start(), node.location().end(), before, after)
+    .Some(move corrector)
+}
+
+/// `range_with_surrounding_space(range:, whitespace: true)`: with
+/// `newlines: true` and no continuations, every `\s` on both sides.
+priv fn with_surrounding_space(raw: [u8], range: prism.Location) -> (u64, u64) {
+    (rn.cops.util.space_begin(raw, range.start()), rn.cops.util.skip_space(raw, range.end()))
+}
+
+/// The parentheses around the `if` branch.
+priv fn parens_of(ternary: prism.IfNode) -> Option<prism.ParenthesesNode> {
+    let body = ternary.statements()?.body()
+    if body.len() == 1 { body.at(0).as_parentheses_node() } else { .None }
+}
+
+/// Whether the `if` would read as a modifier: it follows a keyword, or is the
+/// first argument of a call without parentheses.
+priv fn is_in_modifier_position(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    let node = nodes.node(parent)
+    // `prefix_not?`: `not x`.
+    if node.as_call_node() is .Some(call) { return call.name().as_slice() == b"!" && call.message_loc() is .Some(selector) && selector.as_slice() == b"not" && !is_paren(call.closing_loc()) }
+    if node.as_defined_node() is .Some(defined) { return !is_paren(defined.rparen_loc()) }
+    if node.kind() != .ArgumentsNode { return false }
+    let .Some(owner) = nodes.parent_node(parent) else { return false }
+    if owner.kind() is .ReturnNode | .BreakNode | .NextNode { return true }
+    if id != parent + 1 { return false }
+    if owner.as_call_node() is .Some(call) { return !is_paren(call.closing_loc()) }
+    if owner.as_super_node() is .Some(call) { return !is_paren(call.rparen_loc()) }
+    if owner.as_yield_node() is .Some(call) { return !is_paren(call.rparen_loc()) }
+    // Parser's `op_asgn`/`or_asgn`/`and_asgn` and `mlhs` hold a plain
+    // `send :[]` / `send :[]=` here, whose `]` is not a `)`.
+    owner.kind() is .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode | .IndexTargetNode
+}
+
+priv fn is_paren(closing: Option<prism.Location>) -> bool { closing is .Some(location) && location.as_slice() == b")" }

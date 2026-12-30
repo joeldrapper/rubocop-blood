@@ -1,0 +1,213 @@
+namespace rn.cops.style_redundant_double_splat_hash_braces
+
+pub const COP_NAME: str = "Style/RedundantDoubleSplatHashBraces"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantDoubleSplatHashBraces), notes: "0 diffs: spec corpus (15), 5 default repos + src (17), Enabled: true variant, edge files (merge/merge! chains, &., heredocs, comments, CRLF/BOM/tabs, Ruby 2.7/3.4); -a/-A 0 diffs incl. discourse; receiverless `merge` NoMethodError reproduced" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleRedundantDoubleSplatHashBraces(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    if nodes.ids_of(.AssocSplatNode).is_empty() { return [] }
+    let offenses: Vec<rn.offense.Offense> = []
+    // The double splats reported, each of them once: `current_offense_locations`.
+    let seen: Set<u32> = Set.new()
+    for id in nodes.ids_of(.HashNode) {
+        let .Some(hash) = nodes.node(id).as_hash_node() else { continue }
+        if !is_mergeable_hash(nodes, hash) { continue }
+        let .Some(splat) = enclosing_splat(nodes, id) else { continue }
+        if is_allowed_receiver(splat) || !seen.insert(splat.as_node().index()) { continue }
+        if cop.offense(hash, splat, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.offense(_cop: Configured, hash: prism.HashNode, splat: prism.AssocSplatNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let location = splat.location()
+    let (begin, end) = (location.start(), location.end())
+    let offense = rn.offense.Offense.new(COP_NAME, "Remove the redundant double splat and braces, use keyword arguments directly.", begin, end)
+    if !file.enabled_lines(COP_NAME, begin, end) {
+        offense.correctable = true
+        return .Some(move offense)
+    }
+    let merges = merges(file, splat)
+    if !merges.is_empty() && merges[merges.len() - 1].dot.is_none() {
+        raise(file, hash, "NoMethodError", "undefined method `begin' for nil")
+        return .None
+    }
+    match corrector(file.source.raw.len(), hash, splat, merges) {
+        .Ok(corrector) => .Some(offense.corrected_with(move corrector))
+        .Err(_) => {
+            raise(file, hash, "Parser::ClobberingError", "Parser::Source::TreeRewriter detected clobbering")
+            .None
+        }
+    }
+}
+
+/// An exception the correction raises, reported at the hash.
+priv fn raise(file: rn.cops.FileContext, hash: prism.HashNode, class: str, message: str) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(hash.location().start())
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: class.clone(), message: message.clone() })
+}
+
+priv fn corrector(len: u64, hash: prism.HashNode, splat: prism.AssocSplatNode, merges: [Merge]) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(len)
+    let (operator, elements) = (splat.operator_loc(), hash.elements())
+    corrector.remove(operator.start(), operator.end())?
+    corrector.remove(hash.opening_loc().start(), elements.at(0).location().start())?
+    corrector.remove(elements.at(elements.len() - 1).location().end(), hash.closing_loc().end())?
+    if merges.is_empty() { return .Ok(move corrector) }
+    // The merges come outermost first, their arguments go innermost first.
+    let arguments = ""
+    for i in 0..merges.len() {
+        arguments.push(", ")
+        arguments.push(merges[merges.len() - 1 - i].arguments)
+    }
+    let (from, to) = (merges[merges.len() - 1].dot ?? 0, merges[0].end)
+    corrector.replace(std.num.min(from, to), std.num.max(from, to), arguments)?
+    .Ok(move corrector)
+}
+
+/// Whether the hash has pairs, all of them `key: value`, and is splatted or the
+/// receiver or an argument of a `merge`.
+priv fn is_mergeable_hash(nodes: rn.cops.nodes.NodeIndex, hash: prism.HashNode) -> bool {
+    let elements = hash.elements()
+    if !elements.any({ element => element.kind() == .AssocNode }) || elements.any(is_rocket) { return false }
+    match parser_parent(nodes, hash.as_node().index()) {
+        .Call(id) => is_mergeable(nodes, id)
+        .Reader { merge } => merge
+        .Splat => true
+        .Other => false
+    }
+}
+
+priv fn is_rocket(element: prism.Node) -> bool { element.as_assoc_node() is .Some(pair) && pair.operator_loc().is_some() }
+
+priv fn is_merge(name: [u8]) -> bool { name == b"merge" || name == b"merge!" }
+
+/// `mergeable?` for the `send` of a `CallNode`.
+priv fn is_mergeable(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(call) = nodes.node(id).as_call_node() else { return false }
+    if !is_merge(call.name().as_slice()) { return false }
+    // The parent of a call with a literal block is the `block`.
+    if rn.shapes.literal_block(call).is_some() { return true }
+    match parser_parent(nodes, id) {
+        .Call(parent) => is_mergeable(nodes, parent)
+        .Reader { merge } => merge
+        .Splat | .Other => true
+    }
+}
+
+/// The Parser parent of a node, as far as this cop looks at it.
+priv enum Parent {
+    /// The `send` or `csend` of the `CallNode` with this id.
+    Call(u32)
+    /// A `send` with no Prism node of its own: the reader of an op-assignment,
+    /// or an index or attribute target.
+    Reader { merge: bool }
+    Splat
+    Other
+}
+
+/// The Parser parent of a node that is no call with a literal block.
+priv fn parser_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Parent {
+    let .Some(parent) = enclosing(nodes, id) else { return .Other }
+    let node = nodes.node(parent)
+    match node.kind() {
+        .CallNode => .Call(parent)
+        .AssocSplatNode => .Splat
+        .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode => {
+            if rn.cops.util.attribute_write.any(node) is .Some(write) && write.receiver.index() == id { return .Reader { merge: is_merge(write.name) } }
+            .Other
+        }
+        .IndexOperatorWriteNode => if node.as_index_operator_write_node() is .Some(write) && write.value().index() == id { .Other } else { .Reader { merge: false } }
+        .IndexOrWriteNode => if node.as_index_or_write_node() is .Some(write) && write.value().index() == id { .Other } else { .Reader { merge: false } }
+        .IndexAndWriteNode => if node.as_index_and_write_node() is .Some(write) && write.value().index() == id { .Other } else { .Reader { merge: false } }
+        .IndexTargetNode | .CallTargetNode => .Reader { merge: false }
+        _ => .Other
+    }
+}
+
+/// The nearest ancestor that is no mere list of arguments or statements: one
+/// that the visitor reaches through a generic field.
+priv fn enclosing(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
+    let parent = nodes.entered_parent(id)?
+    while nodes.kind(parent) == .ArgumentsNode { parent = nodes.entered_parent(parent)? }
+    .Some(parent)
+}
+
+priv fn enclosing_splat(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.AssocSplatNode> {
+    let ancestor = nodes.parent(id)?
+    while nodes.kind(ancestor) != .AssocSplatNode { ancestor = nodes.parent(ancestor)? }
+    nodes.node(ancestor).as_assoc_splat_node()
+}
+
+/// `allowed_double_splat_receiver?`
+priv fn is_allowed_receiver(splat: prism.AssocSplatNode) -> bool {
+    let .Some(value) = splat.value() else { return false }
+    if rn.cops.util.blocks.is_any_block(value) { return true }
+    if value.kind() != .CallNode { return false }
+    !(root_receiver(value) is .Some(root) && (root.kind() == .HashNode || root.kind() == .KeywordHashNode))
+}
+
+
+/// `root_receiver`: `Node#receiver`, over and over.
+priv fn root_receiver(node: prism.Node) -> Option<prism.Node> {
+    let receiver = node.as_call_node()?.receiver()?
+    while receiver.as_call_node() is .Some(call) && call.receiver() is .Some(next) { receiver = next }
+    .Some(receiver)
+}
+
+/// A mergeable `send` under the double splat.
+priv struct Merge {
+    /// `loc.dot.begin_pos`
+    dot: Option<u64>
+    /// `source_range.end_pos`
+    end: u64
+    /// `convert_to_new_arguments`
+    arguments: str
+}
+
+/// `kwsplat.each_descendant(:call).select { mergeable? }`
+priv fn merges(file: rn.cops.FileContext, splat: prism.AssocSplatNode) -> Vec<Merge> {
+    let nodes = file.nodes()
+    let node = splat.as_node()
+    let merges: Vec<Merge> = []
+    for id in node.index() + 1..node.end() {
+        let descendant = nodes.node(id)
+        if descendant.as_call_node() is .Some(call) {
+            if is_mergeable(nodes, id) { merges.push(Merge { dot: start(call.call_operator_loc()), end: rn.shapes.send_range(call).1, arguments: new_arguments(call, file.source) }) }
+        } else if rn.cops.util.attribute_write.any(descendant) is .Some(write) && is_merge(write.name) {
+            merges.push(Merge { dot: start(write.operator), end: write.selector.end(), arguments: "" })
+        }
+    }
+    move merges
+}
+
+priv fn start(location: Option<prism.Location>) -> Option<u64> { .Some(location?.start()) }
+
+priv fn new_arguments(call: prism.CallNode, source: rn.source.SourceFile) -> str {
+    let texts: Vec<str> = []
+    if call.arguments() is .Some(list) {
+        for argument in list.arguments().iter() { texts.push(new_argument(argument, source)) }
+    }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { texts.push(new_argument(block, source)) }
+    std.text.join(texts, ", ")
+}
+
+priv fn new_argument(argument: prism.Node, source: rn.source.SourceFile) -> str {
+    // `hash_argument_source`: the pairs only.
+    if argument.as_hash_node() is .Some(hash) { return std.text.join([text(element, source) for element in hash.elements().iter() if element.kind() == .AssocNode], ", ") }
+    if argument.kind() == .KeywordHashNode { return text(argument, source) }
+    "**${text(argument, source)}"
+}
+
+priv fn text(node: prism.Node, source: rn.source.SourceFile) -> str {
+    let location = node.location()
+    source.text(location.start(), location.end()).clone()
+}

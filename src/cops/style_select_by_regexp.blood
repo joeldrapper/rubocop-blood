@@ -1,0 +1,199 @@
+namespace rn.cops.style_select_by_regexp
+
+pub const COP_NAME: str = "Style/SelectByRegexp"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSelectByRegexp), status: rn.cops.Status.Verified, notes: "0 diffs: copdiff spec+default+src (295), difftest repos/specs, autocorrect -a/-A repos+minicorpus (474); default/* at Ruby 2.2 and 3.4 parser_prism; edge file (negations, block-arg shapes, numblock/itblock, hash/ENV receivers, heredoc, CRLF, multibyte) at Ruby 2.0-3.4, prism, SafeAutoCorrect true" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let safe = rn.runner.correct.safe_autocorrect(cop_config)
+    .Ok(.StyleSelectByRegexp(Box.new(Configured { ruby: config.target_ruby_version(), itblock: config.it_block(), safe })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    ruby: f64
+    /// `Config#it_block`: `it` blocks are `itblock`s.
+    itblock: bool
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(cop, file.source, file.nodes()) }
+
+pub fn check(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls_to([b"select", b"filter", b"find_all", b"reject"]) {
+        if cop.on_send(call, source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.on_send(cop: Configured, node: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let method = node.name().as_slice()
+    let selects = method == b"select" || method == b"filter" || method == b"find_all"
+    let selector = node.message_loc()?
+    if cop.ruby < 2.6 && method == b"filter" { return .None }
+    let block = rn.shapes.literal_block(node)?
+    if body_is_begin(block) { return .None }
+    if node.receiver() is .Some(receiver) && cop.receiver_allowed(receiver) { return .None }
+    let kind = rn.cops.util.blocks.kind_of(block, cop.ruby >= 2.7, cop.itblock)
+    let argument = block_argument(block, kind)?
+    let matched = match_body(single_body(block)?)?
+    if !calls_variable(matched.regexp, argument) { return .None }
+    let negated = matched.bang || match matched.regexp {
+        .Send(call) => call.name().as_slice() == b"!~"
+        .Lvasgn(_, _) => false
+    }
+    if matched.regexp is .Send(call) && call.name().as_slice() == b"match?" && call.receiver().is_none() { return .None }
+    let replacement = if selects != negated { "grep" } else { "grep_v" }
+    if cop.ruby <= 2.2 && replacement == "grep_v" { return .None }
+    let range = node.location()
+    let edits: Vec<rn.offense.Edit> = []
+    if find_regexp(matched.regexp, kind, argument) is .Some(regexp) {
+        let text = std.bytes.of_str("${replacement}(")
+        source.buffer_bytes(regexp.start(), regexp.end(), mut text)
+        text.push(')')
+        edits.push(rn.offense.Edit.replace(selector.start(), range.end(), move text))
+    }
+    let message = "Prefer `${replacement}` to `${std.text.from_utf8_lossy(method)}` with a regexp match."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end()).corrected_by(move edits)
+    offense.correction_safe = cop.safe
+    .Some(move offense)
+}
+
+/// The regexp match inside an optional negation: a Parser `send` or a
+/// `match-with-lvasgn` (`regexp`, `arg`).
+@derive(Copy)
+enum Match {
+    Send(prism.CallNode)
+    Lvasgn(prism.Node, prism.Node)
+}
+
+/// What `regexp_match?` captured: the inner match and whether it sits under a
+/// `!` send.
+@derive(Copy)
+struct Matched {
+    regexp: Match
+    bang: bool
+}
+
+priv fn match_body(body: prism.Node) -> Option<Matched> {
+    if regexp_send(body, [b"match?", b"=~", b"!~"]) is .Some(regexp) { return .Some(Matched { regexp, bang: false }) }
+    if match_lvasgn(body) is .Some(regexp) { return .Some(Matched { regexp, bang: false }) }
+    let negated = bang_receiver(body)?
+    if negated.as_parentheses_node() is .Some(parens) {
+        let list = parens.body()?.as_statements_node()?.body()
+        if list.len() != 1 { return .None }
+        negated = list.at(0)
+    }
+    if regexp_send(negated, [b"match?", b"=~"]) is .Some(regexp) { return .Some(Matched { regexp, bang: true }) }
+    .Some(Matched { regexp: match_lvasgn(negated)?, bang: true })
+}
+
+/// `match-with-lvasgn`: `MatchWriteNode`, or `/re/ =~ x` with a regexp literal
+/// receiver and the operator form.
+priv fn match_lvasgn(node: prism.Node) -> Option<Match> {
+    let call = if node.as_match_write_node() is .Some(write) { write.call() } else { node.as_call_node()? }
+    if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() { return .None }
+    let receiver = call.receiver()?
+    if receiver.kind() != .RegularExpressionNode { return .None }
+    .Some(.Lvasgn(receiver, rn.cops.util.arguments.only(call)?))
+}
+
+/// A `send` of one of `methods` with one argument, unless it is a
+/// `match-with-lvasgn`.
+priv fn regexp_send(node: prism.Node, methods: [[u8]]) -> Option<Match> {
+    let call = node.as_call_node()?
+    if match_lvasgn(node).is_some() { return .None }
+    let name = call.name().as_slice()
+    if call.is_safe_navigation() || !std.slice.any(methods, { method => method == name }) { return .None }
+    if rn.cops.util.arguments.count(call) != 1 || rn.shapes.literal_block(call).is_some() { return .None }
+    .Some(.Send(call))
+}
+
+
+/// `(send X :!)` with no arguments and no block: `X`.
+priv fn bang_receiver(node: prism.Node) -> Option<prism.Node> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"!" || call.is_safe_navigation() || call.arguments().is_some() || call.block().is_some() { return .None }
+    call.receiver()
+}
+
+/// The block's body when it is a single expression that is not a Parser
+/// `begin` (several statements, or one parenthesized statement).
+priv fn single_body(block: prism.BlockNode) -> Option<prism.Node> {
+    let body = block.body()?
+    // A body with `rescue`/`ensure`: a Parser `rescue`/`ensure`.
+    let .Some(statements) = body.as_statements_node() else { return .Some(body) }
+    let list = statements.body()
+    if list.len() == 1 { .Some(list.at(0)) } else { .None }
+}
+
+/// Whether the block body is a Parser `begin`.
+priv fn body_is_begin(block: prism.BlockNode) -> bool {
+    let .Some(body) = block.body() else { return false }
+    let .Some(statements) = body.as_statements_node() else { return false }
+    let list = statements.body()
+    list.len() >= 2 || (list.len() == 1 && list.at(0).kind() == .ParenthesesNode)
+}
+
+
+/// `receiver_allowed?`: a hash literal, `creates_hash?` or `ENV`.
+priv fn Configured.receiver_allowed(cop: Configured, node: prism.Node) -> bool {
+    if node.kind() == .HashNode || rn.shapes.is_global_const(node, [b"ENV"]) { return true }
+    let .Some(call) = node.as_call_node() else { return false }
+    let name = call.name().as_slice()
+    if rn.shapes.literal_block(call) is .Some(block) {
+        return name == b"new" && rn.cops.util.blocks.kind_of(block, cop.ruby >= 2.7, cop.itblock) == .Block && call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Hash")
+    }
+    name == b"to_h" || name == b"to_hash" || ((name == b"new" || name == b"[]") && call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Hash"))
+}
+
+
+/// The name of the variable holding the block's only argument.
+priv fn block_argument(block: prism.BlockNode, kind: rn.shapes.BlockKind) -> Option<[u8]> {
+    match kind {
+        .Block => rn.cops.util.block_argument.named(block)
+        .Numblock => {
+            if block.parameters()?.as_numbered_parameters_node()?.maximum() != 1 { return .None }
+            .Some(b"_1")
+        }
+        .Itblock => .Some(b"it")
+    }
+}
+
+/// `(lvar name)`, where Prism's `it` reads count as `lvar`s named `it`.
+priv fn reads(node: Option<prism.Node>, name: [u8]) -> bool {
+    let .Some(node) = node else { return false }
+    if node.as_local_variable_read_node() is .Some(read) { return read.name().as_slice() == name }
+    node.kind() == .ItLocalVariableReadNode && name == b"it"
+}
+
+priv fn is_variable(node: prism.Node) -> bool {
+    node.kind() == .LocalVariableReadNode || node.kind() == .ItLocalVariableReadNode
+}
+
+/// `calls_lvar?`.
+priv fn calls_variable(regexp: Match, name: [u8]) -> bool {
+    match regexp {
+        .Send(call) => reads(call.receiver(), name) || reads(rn.cops.util.arguments.only(call), name)
+        .Lvasgn(_, argument) => reads(.Some(argument), name)
+    }
+}
+
+/// `find_regexp`: the side of the match that is not the block's variable. In a
+/// numblock or itblock, any variable receiver is taken for it.
+priv fn find_regexp(regexp: Match, kind: rn.shapes.BlockKind, name: [u8]) -> Option<prism.Location> {
+    let call = match regexp {
+        .Lvasgn(literal, _) => return .Some(literal.location())
+        .Send(call) => call
+    }
+    let argument = rn.cops.util.arguments.only(call)
+    let receiver = call.receiver()
+    if receiver is .Some(node) && is_variable(node) && (kind != .Block || node.location().as_slice() == name) {
+        return .Some(argument?.location())
+    }
+    if argument is .Some(node) && is_variable(node) { return .Some(receiver?.location()) }
+    .None
+}

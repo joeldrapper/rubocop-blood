@@ -1,0 +1,167 @@
+namespace rn.cops.style_empty_class_definition
+
+pub const COP_NAME: str = "Style/EmptyClassDefinition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleEmptyClassDefinition), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (16), 5 repos own+default (163), default repos with class_new (1041; also TargetRubyVersion 3.4), class_definition (82), AllowedParentClasses array (30) and with class_new (568), string AllowedParentClasses with class_new (602); difftest -a/-A (rails, mastodon, discourse), -A also under class_new and class_new + string AllowedParentClasses, specs -A; ~85 hand-written edge cases incl. -A under every style" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "class_keyword" | "class_definition" => .ClassKeyword
+        "class_new" => .ClassNew
+        _ => .Other
+    }
+    let allowed = match options.get("AllowedParentClasses") {
+        .None => Allowed.List([])
+        .Some(.Array(names)) => Allowed.List([name.to_owned() for value in names if value.as_str() is .Some(name)])
+        .Some(.Str(names)) => Allowed.Substring(names.clone())
+        .Some(value) => return .Err("unsupported AllowedParentClasses ${value.inspect()}")
+    }
+    .Ok(.StyleEmptyClassDefinition(Box.new(Configured { style, allowed })))
+}
+
+
+@derive(Copy, Eq)
+enum Style {
+    /// `class_keyword`, or the deprecated `class_definition`.
+    ClassKeyword
+    ClassNew
+    /// A style of `SupportedStyles` that the cop does not know, under which it
+    /// reports nothing.
+    Other
+}
+
+/// `AllowedParentClasses`.
+enum Allowed {
+    List(Vec<str>)
+    /// A string instead of an array: `include?` is then a substring test.
+    Substring(str)
+}
+
+pub struct Configured {
+    style: Style
+    allowed: Allowed
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    match cop.style {
+        .ClassKeyword => cop.check_assignments(file)
+        .ClassNew => cop.check_classes(file)
+        .Other => []
+    }
+}
+
+/// `on_casgn`.
+priv fn Configured.check_assignments(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.ConstantWriteNode, .ConstantPathWriteNode]) {
+        let node = nodes.node(id)
+        let .Some((name_end, value)) = constant_assignment(node) else { continue }
+        let .Some(parent) = class_new_parent(value) else { continue }
+        if cop.is_allowed(file.source, parent.location()) { continue }
+        let (begin, end) = (node.location().start(), value.location().end())
+        let text = b"class ".to_vec()
+        file.source.buffer_bytes(begin, name_end, mut text)
+        text.push_bytes(b" < ")
+        file.source.buffer_bytes(parent.location().start(), parent.location().end(), mut text)
+        text.push('\n')
+        for _ in 0..rn.cops.util.column(file.source, begin) { text.push(' ') }
+        text.push_bytes(b"end")
+        offenses.push(offense("Use the `class` keyword instead of `Class.new` to define an empty class.", begin, end, move text))
+    }
+    move offenses
+}
+
+/// The end of the name that a constant assignment assigns, and the value.
+priv fn constant_assignment(node: prism.Node) -> Option<(u64, prism.Node)> {
+    if node.as_constant_write_node() is .Some(write) { return .Some((write.name_loc().end(), write.value())) }
+    let write = node.as_constant_path_write_node()?
+    .Some((write.target().location().end(), write.value()))
+}
+
+/// `(send (const _ :Class) :new $const)`.
+priv fn class_new_parent(value: prism.Node) -> Option<prism.Node> {
+    let call = value.as_call_node()?
+    if call.name().as_slice() != b"new" || call.is_safe_navigation() || call.block().is_some() || !rn.shapes.is_const_named(call.receiver()?, b"Class") { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 { return .None }
+    let parent = arguments.at(0)
+    // Parser makes `__ENCODING__` the constant `Encoding::UTF_8`.
+    if rn.shapes.is_const(parent) || parent.kind() == .SourceEncodingNode { .Some(parent) } else { .None }
+}
+
+
+/// `on_class`.
+priv fn Configured.check_classes(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ClassNode) {
+        let .Some(node) = nodes.node(id).as_class_node() else { continue }
+        let .Some(parent) = node.superclass() else { continue }
+        if !is_empty_body(node.body()) || cop.is_allowed(file.source, parent.location()) { continue }
+        let name = node.constant_path().location()
+        let text: Vec<u8> = []
+        file.source.buffer_bytes(name.start(), name.end(), mut text)
+        text.push_bytes(b" = Class.new(")
+        file.source.buffer_bytes(parent.location().start(), parent.location().end(), mut text)
+        text.push(')')
+        offenses.push(offense("Use `Class.new` instead of the `class` keyword to define an empty class.", node.location().start(), node.location().end(), move text))
+    }
+    move offenses
+}
+
+priv fn offense(message: str, begin: u64, end: u64, move text: Vec<u8>) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move text)])
+}
+
+/// Whether the parent class is one of `AllowedParentClasses`, by its source in
+/// the buffer (UTF-8).
+priv fn Configured.is_allowed(cop: Configured, source: rn.source.SourceFile, parent: prism.Location) -> bool {
+    let name = source.text(parent.start(), parent.end())
+    match cop.allowed {
+        .List(names) => names.contains(name)
+        .Substring(names) => names.contains(name)
+    }
+}
+
+/// `node.body.children.empty?`, which a body of one node without children
+/// passes too: `class Foo < Bar; nil; end`.
+priv fn is_empty_body(body: Option<prism.Node>) -> bool {
+    let .Some(body) = body else { return true }
+    let .Some(statements) = body.as_statements_node() else { return false }
+    match statements.body().len() {
+        0 => true
+        1 => is_childless(statements.body().at(0))
+        _ => false
+    }
+}
+
+/// Whether Parser's node has no children.
+priv fn is_childless(node: prism.Node) -> bool {
+    match node.kind() {
+        .NilNode | .TrueNode | .FalseNode | .SelfNode | .RedoNode | .RetryNode => true
+        .ParenthesesNode => node.as_parentheses_node() is .Some(parens) && parens.body().is_none()
+        .BeginNode => node.as_begin_node() is .Some(block) && block.statements().is_none() && block.rescue_clause().is_none() && block.else_clause().is_none() && block.ensure_clause().is_none()
+        .ArrayNode => node.as_array_node() is .Some(array) && array.elements().is_empty()
+        .HashNode => node.as_hash_node() is .Some(hash) && hash.elements().is_empty()
+        .XStringNode => node.as_x_string_node() is .Some(command) && command.content_loc().as_slice().is_empty()
+        .SymbolNode => node.as_symbol_node() is .Some(symbol) && symbol.content_loc().as_slice().is_empty() && symbol.opening_loc() is .Some(opening) && is_dsym_opening(opening.as_slice())
+        .StringNode => node.as_string_node() is .Some(string) && string.content_loc().as_slice().is_empty() && string.opening_loc() is .Some(opening) && !is_str_opening(opening.as_slice())
+        .SuperNode => node.as_super_node() is .Some(call) && call.arguments().is_none() && call.block().is_none()
+        .ForwardingSuperNode => node.as_forwarding_super_node() is .Some(call) && call.block().is_none()
+        .YieldNode => node.as_yield_node() is .Some(call) && call.arguments().is_none()
+        .BreakNode => node.as_break_node() is .Some(jump) && jump.arguments().is_none()
+        .NextNode => node.as_next_node() is .Some(jump) && jump.arguments().is_none()
+        .ReturnNode => node.as_return_node() is .Some(jump) && jump.arguments().is_none()
+        _ => false
+    }
+}
+
+/// An empty quoted symbol is a `dsym` without children.
+priv fn is_dsym_opening(opening: [u8]) -> bool { opening.starts_with(b":\"") || opening.starts_with(b":'") || opening.starts_with(b"%s") }
+
+/// An empty string with one of these is a `str`, any other a `dstr` without
+/// children.
+priv fn is_str_opening(opening: [u8]) -> bool { opening == b"\"" || opening == b"'" || opening == b"?" }

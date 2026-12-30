@@ -1,0 +1,59 @@
+namespace rn.cops.style_multiline_block_chain
+
+pub const COP_NAME: str = "Style/MultilineBlockChain"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMultilineBlockChain), notes: "no options; zero diffs: spec corpus and full real-world corpus (default and own configs); reproduces the walk into the send's arguments" }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMultilineBlockChain(Box.new(Configured {})))
+}
+
+/// The cop has no options.
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .SuperNode]) {
+        let node = nodes.node(id)
+        let .Some(block) = rn.cops.util.blocks.block_of(node) else { continue }
+        let .Some(begin) = end_of_chained_block(nodes, id, block.as_node().index(), file.source.raw) else { continue }
+        let end = send_end(node)
+        if offenses.any({ offense => offense.begin == begin && offense.end == end }) { continue }
+        offenses.push(rn.offense.Offense.new(COP_NAME, "Avoid multi-line chains of blocks.", begin, end))
+    }
+    move offenses
+}
+
+/// `send_node.each_node(:call)`: where the first multi-line block that some
+/// call among `from..to` (a call, its receiver and its arguments) is made on
+/// closes.
+priv fn end_of_chained_block(nodes: rn.cops.nodes.NodeIndex, from: u32, to: u32, raw: [u8]) -> Option<u64> {
+    for id in from..to {
+        let .Some(receiver) = receiver_of(nodes.node(id)) else { continue }
+        let .Some((opening, closing)) = rn.cops.util.blocks.delimiters_of(receiver) else { continue }
+        // `BlockNode#multiline?`: `loc.begin` and `loc.end` on different lines.
+        if std.bytes.find_byte(raw, opening.start(), closing.start(), '\n') < closing.start() { return .Some(closing.start()) }
+    }
+    .None
+}
+
+priv fn receiver_of(node: prism.Node) -> Option<prism.Node> {
+    match node.kind() {
+        .CallNode => node.as_call_node()?.receiver()
+        // These always have a receiver, and it is their first child.
+        prism.Kind.CallOperatorWriteNode | .CallAndWriteNode | .CallOrWriteNode | .CallTargetNode => .Some(node.t.at(node.index() + 1))
+        prism.Kind.IndexOperatorWriteNode | .IndexAndWriteNode | .IndexOrWriteNode | .IndexTargetNode => .Some(node.t.at(node.index() + 1))
+        _ => .None
+    }
+}
+
+/// The end of the call without its block.
+priv fn send_end(node: prism.Node) -> u64 {
+    if node.as_call_node() is .Some(call) { return rn.shapes.send_range(call).1 }
+    let .Some(call) = node.as_super_node() else { return node.location().end() }
+    if call.rparen_loc() is .Some(paren) { return paren.end() }
+    if call.arguments() is .Some(arguments) { return arguments.location().end() }
+    call.keyword_loc().end()
+}

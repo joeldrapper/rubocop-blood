@@ -1,0 +1,245 @@
+namespace rn.cops.style_accessor_grouping
+
+pub const COP_NAME: str = "Style/AccessorGrouping"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleAccessorGrouping), notes: "verified 12-05, both EnforcedStyles native, 0 diffs: spec corpus + default/* + src/* copdiff, 5-repo difftest, spec suite (37), autocorrect -a/-A on repos + mini corpus, separated on src/* (offenses and -a/-A), Ruby 2.7/3.4 + parser_prism, edge files (visibility, comments/YARD, `#:` annotations, sigs, sclass, Struct.new/Class.new blocks, splat/string args, modifier if, CRLF, Shift_JIS). Upstream NoMethodError when an accessor's left sibling is a Symbol/Integer child reproduced as a cop error; processed_source[-1] read for a send on line 1; structural `arg == first_argument`; separated correction to a trailing argument comment swallows a closing `)`/`]`/`end`, as upstream" }
+
+pub const AUTOCORRECTS: bool = true
+
+const ACCESSORS: [[u8]; 4] = [b"attr_reader", b"attr_writer", b"attr_accessor", b"attr"]
+
+const VISIBILITIES: [[u8]; 3] = [b"private", b"protected", b"public"]
+
+const ACCESS_MODIFIERS: [[u8]; 4] = [b"public", b"protected", b"private", b"module_function"]
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let grouped = match options.str("EnforcedStyle") {
+        .Some("grouped") => true
+        .Some("separated") => false
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    .Ok(.StyleAccessorGrouping(Box.new(Configured { grouped, numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    grouped: bool
+    /// Whether Parser has `numblock`s, and `itblock`s.
+    numblock: bool
+    itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    let calls: Vec<u32> = [id for (id, call) in nodes.calls() if call.receiver().is_none() && is_any_of(call.name().as_slice(), ACCESSORS)]
+    if calls.is_empty() { return [] }
+    let check = Check { cop, file, comments: rn.directives.comments.comments(file.parse) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.ClassNode, .ModuleNode, .SingletonClassNode]) {
+        let next = std.slice.partition_point(calls, { call => call < id })
+        if next == calls.len() || calls[next] >= nodes.end(id) { continue }
+        let class = nodes.node(id)
+        let .Some(siblings) = rn.cops.style_accessor_grouping.siblings.of_class(class, cop, rn.cops.util.parser_eq.ParserEq.for_file(file)) else { continue }
+        if check.siblings(siblings, mut offenses) is .Some(receiver) {
+            // The class's offenses up to here stay.
+            let (line, column) = file.source.line_index().line_col(class.location().start())
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `block_type?' for an instance of ${receiver}" })
+        }
+    }
+    move offenses
+}
+
+struct Check {
+    cop: Configured
+    file: view rn.cops.FileContext
+    comments: Vec<rn.directives.comments.Comment>
+}
+
+/// An accessor macro with arguments: `attribute_accessor?`.
+@derive(Copy)
+struct Accessor {
+    /// Its place among the siblings.
+    at: u64
+    call: prism.CallNode
+    send: rn.cops.style_accessor_grouping.siblings.Send
+    visibility: [u8]
+    is_after_comment: bool
+    placement: Placement
+}
+
+/// `groupable_accessor?`.
+@derive(Copy)
+enum Placement {
+    Groupable
+    Apart
+    /// A `NoMethodError`: what comes before is no node but one of this class.
+    Raises(view str)
+}
+
+/// `on_class` for the children of one Parser node. Returns the class that it
+/// raises an error for, if it does.
+priv fn Check.siblings(check: Check, siblings: rn.cops.style_accessor_grouping.siblings.Siblings, mut offenses: Vec<rn.offense.Offense>) -> Option<str> needs { std.sys.Env } {
+    let accessors = check.accessors(siblings)
+    for accessor in accessors {
+        if accessor.at < siblings.first_checked || accessor.is_after_comment { continue }
+        match accessor.placement {
+            .Groupable => {}
+            .Apart => continue
+            .Raises(class) => return .Some(class.to_owned())
+        }
+        if !check.cop.grouped {
+            let arguments = rn.cops.util.parser_eq.parser_args(accessor.call.arguments(), accessor.call.block())
+            if arguments.len() > 1 { offenses.push(check.separate(accessor, arguments)) }
+            continue
+        }
+        // `groupable_sibling_accessors`.
+        let group: Vec<Accessor> = []
+        for other in accessors {
+            if other.send.name != accessor.send.name || other.visibility != accessor.visibility { continue }
+            match other.placement {
+                .Groupable => { if !other.is_after_comment { group.push(other) } }
+                .Apart => {}
+                .Raises(class) => return .Some(class.to_owned())
+            }
+        }
+        if group.len() > 1 { offenses.push(check.group(accessor, group, siblings)) }
+    }
+    .None
+}
+
+priv fn Check.accessors(check: Check, siblings: rn.cops.style_accessor_grouping.siblings.Siblings) -> Vec<Accessor> {
+    let accessors: Vec<Accessor> = []
+    // `node_visibility`.
+    let visibility: [u8] = b"public"
+    for at in 0..siblings.children.len() {
+        let .Some(send) = siblings.children[at].send() else { continue }
+        if is_accessor(send) && send.call is .Some(call) {
+            accessors.push(Accessor { at, call, send, visibility, is_after_comment: check.is_after_comment(send), placement: check.placement(siblings, at, send) })
+        } else if !send.has_receiver && is_any_of(send.name, VISIBILITIES) && !has_arguments(send) {
+            visibility = send.name
+        }
+    }
+    move accessors
+}
+
+priv fn is_accessor(send: rn.cops.style_accessor_grouping.siblings.Send) -> bool { !send.has_receiver && is_any_of(send.name, ACCESSORS) && has_arguments(send) }
+
+priv fn has_arguments(send: rn.cops.style_accessor_grouping.siblings.Send) -> bool { send.call is .Some(call) && rn.cops.util.arguments.count(call) > 0 }
+
+priv fn is_any_of(name: [u8], names: [[u8]]) -> bool { std.slice.any(names, { known => known == name }) }
+
+/// `previous_line_comment?`: `comment_line?(processed_source[node.first_line - 2])`,
+/// which is the last line for a node on the first.
+priv fn Check.is_after_comment(check: Check, send: rn.cops.style_accessor_grouping.siblings.Send) -> bool {
+    let source = check.file.source
+    let line = source.line_index().line_of(send.begin)
+    if line == 0 { line = if check.file.parse.data_loc() is .Some(data) { source.line_index().line_of(data.start()) } else { source.line_count() } }
+    if line == 0 { return false }
+    let bytes = source.line_bytes(line - 1)
+    for i in 0..bytes.len() {
+        if !rn.cops.util.is_space(bytes[i]) { return bytes[i] == '#' }
+    }
+    false
+}
+
+priv fn Check.placement(check: Check, siblings: rn.cops.style_accessor_grouping.siblings.Siblings, at: u64, send: rn.cops.style_accessor_grouping.siblings.Send) -> Placement {
+    if at == 0 { return .Groupable }
+    let before = siblings.children[at - 1]
+    if before is .Value(class) { return .Raises(class) }
+    let .Some(previous) = before.leading_send(check.cop) else { return .Groupable }
+    let lines = check.file.source.line_index()
+    if check.is_annotated(lines.line_of(previous.begin)) { return .Apart }
+    let is_modifier = !previous.has_receiver && is_any_of(previous.name, ACCESS_MODIFIERS) && siblings.is_in_macro_scope(at - 1)
+    if is_accessor(previous) || is_modifier || lines.line_of(send.begin) > lines.line_of(previous.end) + 1 { .Groupable } else { .Apart }
+}
+
+/// Whether the line has an annotation of RBS::Inline.
+priv fn Check.is_annotated(check: Check, line: u64) -> bool {
+    let source = check.file.source
+    let begin = source.line_index().line_start(line)
+    let at = std.slice.partition_point(check.comments, { comment => comment.begin < begin })
+    while at < check.comments.len() && source.line_index().line_of(check.comments[at].begin) == line {
+        if check.comments[at].text(source.raw).starts_with(b"#:") { return true }
+        at += 1
+    }
+    false
+}
+
+/// Reports an accessor of a group. The first of the group takes the names of
+/// all and the others go, but where a constant comes between them, which a later
+/// accessor may need, the last does.
+priv fn Check.group(check: Check, accessor: Accessor, group: [Accessor], siblings: rn.cops.style_accessor_grouping.siblings.Siblings) -> rn.offense.Offense {
+    let send = accessor.send
+    let first = group[0].at
+    let takes_all = !is_split_after(accessor.at, group, siblings) && (first == accessor.at || is_split_after(first, group, siblings))
+    let source = check.file.source
+    let edit = if takes_all {
+        rn.offense.Edit.replace(send.begin, send.end, grouped_source(group, source))
+    } else {
+        rn.offense.Edit.remove(rn.cops.util.range_help.space_left(source.raw, send.begin), send.end)
+    }
+    let message = "Group together all `${std.text.from_utf8_lossy(send.name)}` attributes."
+    rn.offense.Offense.new(COP_NAME, move message, send.begin, send.end).corrected_by([move edit])
+}
+
+/// `skip_for_grouping?`: whether both a constant and one of the group come
+/// after the sibling.
+priv fn is_split_after(at: u64, group: [Accessor], siblings: rn.cops.style_accessor_grouping.siblings.Siblings) -> bool {
+    if group[group.len() - 1].at <= at { return false }
+    for i in at + 1..siblings.children.len() {
+        if siblings.children[i] is .Node(node) && (node.kind() == .ConstantWriteNode || node.kind() == .ConstantPathWriteNode) { return true }
+    }
+    false
+}
+
+priv fn grouped_source(group: [Accessor], source: rn.source.SourceFile) -> Vec<u8> {
+    let names: Vec<Vec<u8>> = []
+    for accessor in group {
+        for argument in rn.cops.util.parser_eq.parser_args(accessor.call.arguments(), accessor.call.block()) {
+            let name: Vec<u8> = []
+            source.buffer_bytes(argument.location().start(), argument.location().end(), mut name)
+            if !names.any({ other => other == name }) { names.push(move name) }
+        }
+    }
+    let out = group[0].send.name.to_vec()
+    for i in 0..names.len() {
+        out.push_str(if i == 0 { " " } else { ", " })
+        out.push_bytes(names[i])
+    }
+    move out
+}
+
+/// Reports an accessor with several arguments, which become one accessor each.
+priv fn Check.separate(check: Check, accessor: Accessor, arguments: [prism.Node]) -> rn.offense.Offense needs { std.sys.Env } {
+    let send = accessor.send
+    let source = check.file.source
+    let comments = rn.cops.style_accessor_grouping.argument_comments.of(check.file, check.comments, send.begin, send.end, arguments)
+    let end = send.end
+    // `trailing_argument_comment`: the comments move, so this one goes as well.
+    for list in comments {
+        if list.is_empty() || list[list.len() - 1].begin < send.end { continue }
+        end = std.num.max(end, list[list.len() - 1].end)
+        break
+    }
+
+    let first = rn.cops.util.parser_eq.parser_sexp(source.raw, arguments[0])
+    let indentation: Vec<u8> = Vec.filled(rn.cops.util.column(source, send.begin), ' ')
+    let replacement: Vec<u8> = []
+    for i in 0..arguments.len() {
+        // Upstream finds the first argument with `==`, so its repeats are not
+        // indented either.
+        let is_first = i == 0 || rn.cops.util.parser_eq.parser_sexp(source.raw, arguments[i]) == first
+        if i > 0 { replacement.push('\n') }
+        for comment in comments[i] {
+            if !is_first { replacement.push_bytes(indentation) }
+            source.buffer_bytes(comment.begin, comment.end, mut replacement)
+            replacement.push('\n')
+        }
+        if !is_first { replacement.push_bytes(indentation) }
+        replacement.push_bytes(send.name)
+        replacement.push(' ')
+        source.buffer_bytes(arguments[i].location().start(), arguments[i].location().end(), mut replacement)
+    }
+    let message = "Use one attribute per `${std.text.from_utf8_lossy(send.name)}`."
+    rn.offense.Offense.new(COP_NAME, move message, send.begin, send.end).corrected_by([rn.offense.Edit.replace(send.begin, end, move replacement)])
+}

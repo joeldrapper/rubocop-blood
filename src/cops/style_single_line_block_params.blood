@@ -1,0 +1,155 @@
+namespace rn.cops.style_single_line_block_params
+
+pub const COP_NAME: str = "Style/SingleLineBlockParams"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSingleLineBlockParams), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A difftests (corpus + spec mini corpus), fixtures under default and custom Methods (extra methods, one-name and empty lists) at TargetRubyVersion 2.6/2.7/3.4 with -a/-A: procarg0 and trailing-comma params, csend, ::Const receiver, multi-line receiver, do..end, mlhs/rest/opt/kw/block/shadow params, _1/it blocks, underscore params, nested shadowing blocks, shorthand hash values, op-assign, heredoc/xstr/%w interpolation, disable directive, CRLF, binary and iso-8859-1 encodings." }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const BAD_METHODS: str = "unsupported Methods"
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(methods) = preferred_names(options) else { return .Err(BAD_METHODS) }
+    .Ok(.StyleSingleLineBlockParams(Box.new(Configured { methods })))
+}
+
+/// `Methods`: an array of hashes; each hash's first key (a string) is a method
+/// name, and its value an array of strings. Anything else is left to the
+/// bridge (upstream raises on most of it).
+priv fn preferred_names(options: rn.config.config.CopConfig) -> Option<Vec<(str, Vec<str>)>> {
+    let value = options.get("Methods")?
+    let list = value.as_array()?
+    let methods: Vec<(str, Vec<str>)> = []
+    for entry in list {
+        let hash = entry.as_hash()?
+        if hash.len() == 0 { return .None }
+        let name = match hash.keys_view()[0] {
+            rn.config.value.Value.Str(name) => name.clone()
+            _ => return .None
+        }
+        let items = hash.values_view()[0].as_array()?
+        let names: Vec<str> = []
+        for item in items {
+            match item {
+                rn.config.value.Value.Str(item) => names.push(item.clone())
+                _ => return .None
+            }
+        }
+        methods.push((move name, move names))
+    }
+    .Some(move methods)
+}
+
+pub struct Configured {
+    methods: Vec<(str, Vec<str>)>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    cop.check(file.source, file.nodes())
+}
+
+pub fn Configured.check(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls() {
+        if cop.on_block(source, nodes, id, call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.on_block(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    let block = rn.shapes.literal_block(call)?
+    // `BlockNode#single_line?`: the block's own delimiters (`{`/`do` and
+    // `}`/`end`) share a line; the receiver may span several.
+    let lines = source.line_index()
+    if lines.line_of(block.opening_loc().start()) != lines.line_of(block.closing_loc().start()) { return .None }
+    // `eligible_method?`
+    if call.receiver().is_none() { return .None }
+    // `eligible_arguments?`: numbered and `it` parameters are never eligible.
+    let parameters = block.parameters()?.as_block_parameters_node()?
+    let arguments = plain_arguments(parameters)?
+
+    let method = source.decode_bytes(call.name().as_slice())
+    let preferred = cop.preferred(method)?
+    if arguments.len() > preferred.len() { return .None }
+    let names = [source.text(a.start(), a.end()) for a in arguments]
+    // `args_match?`: there are no more arguments than preferred names.
+    let matching = true
+    for i in 0..names.len() {
+        if !matches_name(names[i], preferred[i]) {
+            matching = false
+            break
+        }
+    }
+    if matching { return .None }
+
+    // `build_preferred_arguments_map`: insertion-ordered, later wins.
+    let renames: Vec<(str, str)> = []
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let wanted = if name.starts_with("_") { "_${preferred[i]}" } else { preferred[i].clone() }
+        match position(renames, name) {
+            .Some(at) => { renames[at].1 = move wanted }
+            .None => renames.push((move name, move wanted))
+        }
+    }
+    let joined = ""
+    for i in 0..renames.len() {
+        if i > 0 { joined.push(", ") }
+        joined.push(renames[i].1)
+    }
+
+    let range = parameters.location()
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.replace(range.start(), range.end(), std.bytes.of_str("|${joined}|"))]
+    // Parser's `lvar`s under the block node.
+    for node_id in id + 1..nodes.end(id) {
+        let kind = nodes.kind(node_id)
+        if kind != .LocalVariableReadNode && kind != .ItLocalVariableReadNode { continue }
+        let loc = nodes.node(node_id).location()
+        let end = loc.end()
+        // `foo(a:)`: Prism's read spans `a:`, Parser's `lvar` only `a`.
+        if loc.as_slice().ends_with(b":") && nodes.parent_node(node_id) is .Some(parent) && parent.kind() == .ImplicitNode { end -= 1 }
+        if position(renames, source.text(loc.start(), end)) is .Some(at) {
+            edits.push(rn.offense.Edit.replace(loc.start(), end, std.bytes.of_str(renames[at].1)))
+        }
+    }
+    // The JSON lists a corrector's edits in source order (the receiver's
+    // `lvar`s, on an earlier line, come before the parameter list).
+    edits.sort_by_key { e => e.begin }
+    let message = "Name `${method}` block params `|${joined}|`."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end()).corrected_by(move edits))
+}
+
+priv fn Configured.preferred(cop: Configured, method: str) -> Option<[str]> {
+    for i in 0..cop.methods.len() {
+        if cop.methods[i].0 == method { return .Some(cop.methods[i].1[..]) }
+    }
+    .None
+}
+
+/// The parameters' locations, when they are all plain required ones.
+priv fn plain_arguments(parameters: prism.BlockParametersNode) -> Option<Vec<prism.Location>> {
+    if !parameters.locals().is_empty() { return .None }
+    let inner = parameters.parameters()?
+    if inner.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { return .None }
+    let others = inner.optionals().len() + inner.posts().len() + inner.keywords().len()
+    if others > 0 || inner.keyword_rest().is_some() || inner.block().is_some() { return .None }
+    let requireds = inner.requireds()
+    if requireds.is_empty() || !requireds.all({ r => r.kind() == .RequiredParameterNode }) { return .None }
+    .Some([r.location() for r in requireds.iter()])
+}
+
+/// Whether `name`, without its leading underscores, is `preferred`.
+priv fn matches_name(name: str, preferred: str) -> bool {
+    let bytes: [u8] = name
+    let start: u64 = 0
+    while start < bytes.len() && bytes[start] == '_' { start += 1 }
+    let wanted: [u8] = preferred
+    bytes[start..] == wanted
+}
+
+priv fn position(renames: [(str, str)], name: str) -> Option<u64> {
+    for i in 0..renames.len() {
+        if renames[i].0 == name { return .Some(i) }
+    }
+    .None
+}

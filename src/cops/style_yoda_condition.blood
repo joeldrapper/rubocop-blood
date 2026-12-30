@@ -1,0 +1,175 @@
+namespace rn.cops.style_yoda_condition
+
+pub const COP_NAME: str = "Style/YodaCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleYodaCondition), notes: "0 diffs (offenses, -a, -A): spec corpus (all 4 styles), full corpus, default repos under each non-default style, edge file (heredoc, CRLF, multibyte, &., numblock/itblock, block pass) under all styles at 2.7/3.4 and parser_prism" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = rn.cops.mixins.configurable_formatting.enforced_style(options)?
+    let enforce_yoda = style == "require_for_all_comparison_operators" || style == "require_for_equality_operators_only"
+    let equality_only = style == "forbid_for_equality_operators_only" || style == "require_for_equality_operators_only"
+    // `Safe: false` by default.
+    let safe = options.corrects_safely()
+    .Ok(.StyleYodaCondition(Box.new(Configured { enforce_yoda, equality_only, safe })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    enforce_yoda: bool
+    equality_only: bool
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if cop.check(call, file.source, whitequark) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, source: rn.source.SourceFile, whitequark: bool) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    // `RESTRICT_ON_SEND` less `===` (`NONCOMMUTATIVE_OPERATORS`).
+    let method = call.name().as_slice()
+    let reverse = reversed(method)?
+    let equality = method == b"==" || method == b"!="
+    if (cop.equality_only && !equality) || call.is_safe_navigation() { return .None }
+    let lhs = call.receiver()?
+    let rhs = rn.cops.util.arguments.first(call)?
+    if equality && compares_file_with_program_name(call, lhs, rhs) { return .None }
+    // `valid_yoda?`.
+    let constant_left = is_constant(lhs, whitequark)
+    let constant_right = is_constant(rhs, whitequark)
+    if constant_left == constant_right || cop.enforce_yoda == constant_left || is_interpolation(lhs, source) { return .None }
+
+    let (begin, end) = rn.shapes.send_range(call)
+    let receiver = lhs.location()
+    let argument = rhs.location()
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    if constant_right {
+        // `move_argument_to_front`.
+        let front = "${source.text(argument.start(), argument.end())} ${reverse} "
+        let _ = corrector.insert_before(receiver.start(), receiver.end(), front)
+        let _ = corrector.remove(receiver.end(), end)
+    } else {
+        // `move_receiver_to_back`.
+        let _ = corrector.remove(begin, argument.start())
+        let back = " ${reverse} ${source.text(receiver.start(), receiver.end())}"
+        let _ = corrector.insert_after(argument.start(), argument.end(), back)
+    }
+    let message = "Reverse the order of the operands `${source.text(begin, end)}`."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_with(move corrector)
+    offense.correction_safe = cop.safe
+    .Some(move offense)
+}
+
+/// The comparison operator with its operands swapped.
+priv fn reversed(method: [u8]) -> Option<str> {
+    if method.len() == 1 {
+        return match method[0] {
+            '<' => .Some(">")
+            '>' => .Some("<")
+            _ => .None
+        }
+    }
+    if method.len() != 2 || method[1] != '=' { return .None }
+    match method[0] {
+        '<' => .Some(">=")
+        '>' => .Some("<=")
+        '=' => .Some("==")
+        '!' => .Some("!=")
+        _ => .None
+    }
+}
+
+/// `(send #source_file_path_constant? {:== :!=} (gvar #program_name?))`.
+priv fn compares_file_with_program_name(call: prism.CallNode, lhs: prism.Node, rhs: prism.Node) -> bool {
+    if lhs.location().as_slice() != b"__FILE__" || rn.cops.util.arguments.count(call) != 1 { return false }
+    let .Some(global) = rhs.as_global_variable_read_node() else { return false }
+    let name = global.name().as_slice()
+    name == b"$0" || name == b"$PROGRAM_NAME"
+}
+
+/// `constant_portion?`: `recursive_literal?` or `const_type?`.
+priv fn is_constant(node: prism.Node, whitequark: bool) -> bool {
+    node.kind() is .ConstantReadNode | .ConstantPathNode | .SourceEncodingNode || is_recursive_literal(node, whitequark)
+}
+
+/// `interpolation?`: a `dstr`, or a `regexp` with a `begin` child.
+priv fn is_interpolation(node: prism.Node, source: rn.source.SourceFile) -> bool needs { std.sys.Env } {
+    match node.kind() {
+        .InterpolatedStringNode => true
+        .StringNode => rn.cops.util.parser_eq.parser_sexp(source.raw, node)[..].starts_with(b"(dstr")
+        .InterpolatedRegularExpressionNode => node.as_interpolated_regular_expression_node() is .Some(regexp)
+            && regexp.parts().any({ part => part.kind() == .EmbeddedStatementsNode })
+        _ => false
+    }
+}
+
+/// rubocop-ast's `recursive_literal?` on the Parser node for `node`.
+priv fn is_recursive_literal(node: prism.Node, whitequark: bool) -> bool {
+    match node.kind() {
+        .StringNode | .XStringNode | .RegularExpressionNode | .SymbolNode | .IntegerNode | .FloatNode | .RationalNode
+        | .ImaginaryNode | .TrueNode | .FalseNode | .NilNode | .SourceFileNode | .SourceLineNode => true
+        .CallNode => node.as_call_node() is .Some(call) && is_literal_operation(call, whitequark)
+        .AndNode => node.as_and_node() is .Some(both)
+            && is_recursive_literal(both.left(), whitequark) && is_recursive_literal(both.right(), whitequark)
+        .OrNode => node.as_or_node() is .Some(either)
+            && is_recursive_literal(either.left(), whitequark) && is_recursive_literal(either.right(), whitequark)
+        .InterpolatedStringNode => node.as_interpolated_string_node() is .Some(string) && are_literal_parts(string.parts(), whitequark)
+        .InterpolatedSymbolNode => node.as_interpolated_symbol_node() is .Some(symbol) && are_literal_parts(symbol.parts(), whitequark)
+        .InterpolatedXStringNode => node.as_interpolated_x_string_node() is .Some(string) && are_literal_parts(string.parts(), whitequark)
+        .InterpolatedRegularExpressionNode => node.as_interpolated_regular_expression_node() is .Some(regexp)
+            && are_literal_parts(regexp.parts(), whitequark)
+        .ArrayNode => node.as_array_node() is .Some(array) && are_literals(array.elements(), whitequark)
+        .HashNode => node.as_hash_node() is .Some(hash) && are_literals(hash.elements(), whitequark)
+        .KeywordHashNode => node.as_keyword_hash_node() is .Some(hash) && are_literals(hash.elements(), whitequark)
+        .AssocNode => node.as_assoc_node() is .Some(pair)
+            && is_recursive_literal(pair.key(), whitequark) && is_recursive_literal(pair.value(), whitequark)
+        .RangeNode => {
+            let .Some(range) = node.as_range_node() else { return false }
+            if range.left() is .Some(low) && !is_recursive_literal(low, whitequark) { return false }
+            if range.right() is .Some(high) && !is_recursive_literal(high, whitequark) { return false }
+            true
+        }
+        .ParenthesesNode => {
+            let .Some(parentheses) = node.as_parentheses_node() else { return false }
+            let .Some(body) = parentheses.body() else { return true }
+            match body.as_statements_node() {
+                .Some(statements) => are_literals(statements.body(), whitequark)
+                .None => is_recursive_literal(body, whitequark)
+            }
+        }
+        _ => false
+    }
+}
+
+/// A literal's comparison, `*`, `!` or `<=>` with literals.
+priv fn is_literal_operation(call: prism.CallNode, whitequark: bool) -> bool {
+    if whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return true }
+    let method = call.name().as_slice()
+    let operator = reversed(method).is_some() || method == b"===" || method == b"*" || method == b"!" || method == b"<=>"
+    if !operator || call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    call.receiver() is .Some(receiver) && is_recursive_literal(receiver, whitequark)
+        && std.slice.all(rn.cops.util.arguments.all(call), { a => is_recursive_literal(a, whitequark) })
+}
+
+priv fn are_literals(nodes: prism.NodeList, whitequark: bool) -> bool {
+    nodes.all({ node => is_recursive_literal(node, whitequark) })
+}
+
+/// The parts of an interpolated literal.
+priv fn are_literal_parts(parts: prism.NodeList, whitequark: bool) -> bool {
+    parts.all({ part =>
+        if part.kind() == .StringNode { return true }
+        if part.as_embedded_statements_node() is .Some(embedded) {
+            let .Some(statements) = embedded.statements() else { return true }
+            return are_literals(statements.body(), whitequark)
+        }
+        // `#@a` is the variable itself.
+        part.kind() != .EmbeddedVariableNode && is_recursive_literal(part, whitequark)
+    })
+}

@@ -1,0 +1,232 @@
+namespace rn.cops.lint_unreachable_loop
+
+pub const COP_NAME: str = "Lint/UnreachableLoop"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnreachableLoop), notes: "0 diffs: spec corpus, 5 repos (own/default config), AllowedPatterns [] / string patterns / IgnoredPatterns on default repos, 66-offense edge corpus (siblings, or/next, unless, in guards, kwbegin, parens, each_*, &., Kernel)" }
+
+/// The methods `loop_method?` knows by name: `enumerable_method?`
+/// (`Enumerable.instance_methods + [:each]` on Ruby 3.3),
+/// `enumerator_method?` and `loop`. It takes any `each_*` too.
+const LOOP_METHODS: [[u8]; 69] = [
+    b"all?", b"any?", b"chain", b"chunk", b"chunk_while", b"collect", b"collect_concat", b"compact", b"count", b"cycle", b"detect", b"downto",
+    b"drop", b"drop_while", b"each", b"each_cons", b"each_entry", b"each_slice", b"each_with_index", b"each_with_object", b"entries", b"filter",
+    b"filter_map", b"find", b"find_all", b"find_index", b"first", b"flat_map", b"grep", b"grep_v", b"group_by", b"include?", b"inject", b"lazy",
+    b"loop", b"map", b"map!", b"max", b"max_by", b"member?", b"min", b"min_by", b"minmax", b"minmax_by", b"none?", b"one?", b"partition",
+    b"reduce", b"reject", b"reject!", b"reverse_each", b"select", b"select!", b"slice_after", b"slice_before", b"slice_when", b"sort",
+    b"sort_by", b"sum", b"take", b"take_while", b"tally", b"times", b"to_a", b"to_h", b"to_set", b"uniq", b"upto", b"zip",
+]
+
+const FLOW_COMMANDS: [[u8]; 6] = [b"raise", b"fail", b"throw", b"exit", b"exit!", b"abort"]
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.LintUnreachableLoop(Box.new(Configured { allowed: rn.cops.util.allowed_patterns(options)? })))
+}
+
+pub struct Configured {
+    /// `AllowedPatterns`, matched against a loop method's call.
+    allowed: Vec<rn.config.value.Regexp>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let nodes = file.nodes()
+    let search = Search { cop, source: file.source }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.WhileNode, .UntilNode, .ForNode, .CallNode]) {
+        let node = nodes.node(id)
+        if search.runs_once(node) {
+            let range = node.location()
+            offenses.push(rn.offense.Offense.warning(COP_NAME, "This loop will have at most one iteration.", range.start(), range.end()))
+        }
+    }
+    move offenses
+}
+
+@derive(Copy)
+struct Search {
+    cop: view Configured
+    source: view rn.source.SourceFile
+}
+
+/// `check`: whether the body always leaves the loop, with no `next` or `redo`
+/// before it does.
+priv fn Search.runs_once(search: Search, node: prism.Node) -> bool needs { rx.Cache } {
+    let .Some(body) = loop_body(node) else { return false }
+    let statements = body.body()
+    let alone = statements.len() == 1
+    // A parenthesized body is a `begin`, whose children upstream checks.
+    if alone && statements.at(0).as_parentheses_node() is .Some(group) {
+        let .Some(inner) = group.body() else { return false }
+        let .Some(list) = inner.as_statements_node() else { return false }
+        statements = list.body()
+        alone = false
+    }
+    let .Some(exit) = search.first_break(statements) else { return false }
+    if node.as_call_node() is .Some(call) && !search.is_loop_method(call) { return false }
+    // The left siblings of a body that is one statement are the other children
+    // of the loop.
+    let continues = if alone { search.head_continues(node) } else { search.any_continues(statements, exit) }
+    !continues && !ends_in_continue_keyword(statements.at(exit))
+}
+
+priv fn loop_body(node: prism.Node) -> Option<prism.StatementsNode> {
+    match node.kind() {
+        .WhileNode => node.as_while_node()?.statements()
+        .UntilNode => node.as_until_node()?.statements()
+        .ForNode => node.as_for_node()?.statements()
+        _ => rn.shapes.literal_block(node.as_call_node()?)?.body()?.as_statements_node()
+    }
+}
+
+/// `loop_method?`.
+priv fn Search.is_loop_method(search: Search, call: prism.CallNode) -> bool needs { rx.Cache } {
+    if rn.shapes.literal_block(call).is_none() { return false }
+    let method = call.name().as_slice()
+    if !method.starts_with(b"each_") && !std.slice.any(LOOP_METHODS, { name => name == method }) { return false }
+    if search.cop.allowed.is_empty() { return true }
+    let (begin, end) = rn.shapes.send_range(call)
+    let text = search.source.text(begin, end)
+    !search.cop.allowed.any({ pattern => pattern.is_match(text) })
+}
+
+/// The index of the first statement for which `break_statement?` holds.
+priv fn Search.first_break(search: Search, statements: prism.NodeList) -> Option<u64> needs { rx.Cache } {
+    for i in 0..statements.len() { if search.breaks(statements.at(i)) { return .Some(i) } }
+    .None
+}
+
+/// `break_statement?`.
+priv fn Search.breaks(search: Search, node: prism.Node) -> bool needs { rx.Cache } {
+    match node.kind() {
+        .ReturnNode | .BreakNode => true
+        .CallNode => node.as_call_node() is .Some(call) && is_flow_command(call)
+        .StatementsNode => search.body_breaks(node.as_statements_node())
+        .ParenthesesNode => node.as_parentheses_node() is .Some(group) && group.body() is .Some(body) && search.breaks(body)
+        .BeginNode => {
+            let .Some(group) = node.as_begin_node() else { return false }
+            if group.begin_keyword_loc().is_none() || group.rescue_clause().is_some() || group.ensure_clause().is_some() { return false }
+            search.body_breaks(group.statements())
+        }
+        .IfNode => node.as_if_node() is .Some(branch) && branch.subsequent() is .Some(other) && search.breaks(other) && search.body_breaks(branch.statements())
+        .ElseNode => search.else_breaks(node.as_else_node())
+        .UnlessNode => node.as_unless_node() is .Some(branch) && search.else_breaks(branch.else_clause()) && search.body_breaks(branch.statements())
+        .CaseNode => node.as_case_node() is .Some(branches) && search.else_breaks(branches.else_clause()) && search.all_break(branches.conditions())
+        .CaseMatchNode => node.as_case_match_node() is .Some(branches) && search.else_breaks(branches.else_clause()) && search.all_break(branches.conditions())
+        _ => false
+    }
+}
+
+/// Whether one of the statements breaks and none before it continues.
+priv fn Search.body_breaks(search: Search, body: Option<prism.StatementsNode>) -> bool needs { rx.Cache } {
+    let .Some(statements) = body else { return false }
+    let list = statements.body()
+    search.first_break(list) is .Some(exit) && !search.any_continues(list, exit)
+}
+
+priv fn Search.else_breaks(search: Search, clause: Option<prism.ElseNode>) -> bool needs { rx.Cache } {
+    clause is .Some(clause) && search.body_breaks(clause.statements())
+}
+
+/// Whether every `when` or `in` breaks.
+priv fn Search.all_break(search: Search, branches: prism.NodeList) -> bool needs { rx.Cache } {
+    for i in 0..branches.len() {
+        let branch = branches.at(i)
+        let body: Option<prism.StatementsNode> = if branch.as_when_node() is .Some(clause) {
+            clause.statements()
+        } else if branch.as_in_node() is .Some(clause) {
+            clause.statements()
+        } else {
+            .None
+        }
+        if !search.body_breaks(body) { return false }
+    }
+    true
+}
+
+/// The `send` branch of `break_command?`.
+priv fn is_flow_command(call: prism.CallNode) -> bool {
+    let method = call.name().as_slice()
+    if !std.slice.any(FLOW_COMMANDS, { name => name == method }) { return false }
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    match call.receiver() {
+        .Some(receiver) => rn.shapes.is_global_const(receiver, [b"Kernel"])
+        .None => true
+    }
+}
+
+/// `preceded_by_continue_statement?` of the statement at `exit`.
+priv fn Search.any_continues(search: Search, statements: prism.NodeList, exit: u64) -> bool needs { rx.Cache } {
+    for i in 0..exit { if search.continues(statements.at(i)) { return true } }
+    false
+}
+
+/// The same for the children of the loop that come before its body.
+priv fn Search.head_continues(search: Search, node: prism.Node) -> bool needs { rx.Cache } {
+    if node.as_while_node() is .Some(head) { return search.continues(head.predicate()) }
+    if node.as_until_node() is .Some(head) { return search.continues(head.predicate()) }
+    if node.as_for_node() is .Some(head) { return search.continues(head.index()) || search.continues(head.collection()) }
+    let .Some(call) = node.as_call_node() else { return false }
+    // The block's first child is the whole `send`, no loop by itself.
+    if call.receiver() is .Some(receiver) && holds_continue(receiver) { return true }
+    if call.arguments() is .Some(arguments) && holds_continue(arguments.as_node()) { return true }
+    rn.shapes.literal_block(call) is .Some(block) && block.parameters() is .Some(list) && list.kind() == .BlockParametersNode && search.continues(list)
+}
+
+/// Whether a left sibling has a `next` or `redo` below it that is not of a loop
+/// of its own.
+priv fn Search.continues(search: Search, node: prism.Node) -> bool needs { rx.Cache } {
+    match node.kind() {
+        .WhileNode | .UntilNode | .ForNode => false
+        .NextNode => node.as_next_node() is .Some(jump) && jump.arguments() is .Some(value) && holds_continue(value.as_node())
+        .RedoNode => false
+        .CallNode => holds_continue(node) && !(node.as_call_node() is .Some(call) && search.is_loop_method(call))
+        _ => holds_continue(node)
+    }
+}
+
+/// Whether `node` is or contains a `next` or `redo`.
+priv fn holds_continue(node: prism.Node) -> bool {
+    for id in node.index()..node.end() {
+        let kind = node.t.at(id).kind()
+        if kind == .NextNode || kind == .RedoNode { return true }
+    }
+    false
+}
+
+/// `conditional_continue_keyword?`: whether the last `or` in `node`, in
+/// Parser's order, has a `next` or `redo` on its right.
+priv fn ends_in_continue_keyword(node: prism.Node) -> bool {
+    let last: Option<prism.OrNode> = .None
+    find_last_or(node, mut last)
+    let .Some(choice) = last else { return false }
+    let kind = choice.right().kind()
+    kind == .NextNode || kind == .RedoNode
+}
+
+priv fn find_last_or(node: prism.Node, mut last: Option<prism.OrNode>) {
+    if node.as_or_node() is .Some(choice) {
+        last = .Some(choice)
+    } else if node.as_unless_node() is .Some(branch) {
+        // Parser's `(if condition else_body then_body)`.
+        find_last_or(branch.predicate(), mut last)
+        if branch.else_clause() is .Some(clause) { find_last_or(clause.as_node(), mut last) }
+        if branch.statements() is .Some(body) { find_last_or(body.as_node(), mut last) }
+        return
+    } else if node.as_in_node() is .Some(branch) && is_guarded(branch.pattern()) {
+        // Prism puts the pattern in its guard's `if` or `unless`, after the
+        // condition. Parser has the pattern, the guard, then the body.
+        let guard = branch.pattern()
+        let condition = guard.t.at(guard.index() + 1)
+        if condition.end() < guard.end() { find_last_or(guard.t.at(condition.end()), mut last) }
+        find_last_or(condition, mut last)
+        if branch.statements() is .Some(body) { find_last_or(body.as_node(), mut last) }
+        return
+    }
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        find_last_or(child, mut last)
+        at = child.end()
+    }
+}
+
+priv fn is_guarded(pattern: prism.Node) -> bool { pattern.kind() == .IfNode || pattern.kind() == .UnlessNode }

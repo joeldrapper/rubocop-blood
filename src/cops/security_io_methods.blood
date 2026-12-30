@@ -1,0 +1,125 @@
+namespace rn.cops.security_io_methods
+
+pub const COP_NAME: str = "Security/IoMethods"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.SecurityIoMethods), notes: "0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec minicorpus), fixtures for csend/::IO/Foo::IO/op-asgn/block-pass/heredocs/dstr/?|/CRLF/_1/it/directives, invalid UTF-8/ISO-8859-1/binary strings (cop errors match)" }
+
+pub const AUTOCORRECTS: bool = true
+
+const METHODS: [[u8]; 6] = [b"read", b"binread", b"write", b"binwrite", b"foreach", b"readlines"]
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.SecurityIoMethods(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls() {
+        let .Some(receiver) = call.receiver() else { continue }
+        if call.is_safe_navigation() || !is_io_method(receiver, call.name().as_slice()) { continue }
+        let (begin, end) = rn.shapes.send_range(call)
+        if rn.cops.util.arguments.first(call) is .Some(argument) {
+            match opens_pipe(file.source, argument) {
+                .Ok(true) => continue
+                .Ok(false) => {}
+                .Err(class) => {
+                    let (line, column) = file.source.line_index().line_col(begin)
+                    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: class.clone(), message: "invalid byte sequence in UTF-8" })
+                    continue
+                }
+            }
+        }
+        offenses.push(offense(receiver, call.name().as_slice(), begin, end))
+    }
+    for kind in rn.cops.util.attribute_write.KINDS {
+        for id in nodes.ids_of(kind) {
+            let .Some(write) = rn.cops.util.attribute_write.of(nodes.node(id)) else { continue }
+            if is_io_method(write.receiver, write.name) { offenses.push(offense(write.receiver, write.name, write.receiver.location().start(), write.selector.end())) }
+        }
+    }
+    move offenses
+}
+
+priv fn is_io_method(receiver: prism.Node, method: [u8]) -> bool {
+    std.slice.any(METHODS, { known => known == method }) && receiver.location().as_slice() == b"IO"
+}
+
+priv fn offense(receiver: prism.Node, method: [u8], begin: u64, end: u64) -> rn.offense.Offense {
+    let name = std.text.from_utf8_lossy(method)
+    let class = receiver.location()
+    let edit = rn.offense.Edit.replace(class.start(), class.end(), b"File")
+    rn.offense.Offense.warning(COP_NAME, "`File.${name}` is safer than `IO.${name}`.", begin, end).corrected_by([move edit])
+}
+
+/// Whether the argument is a string that names a command, as [starts_with_pipe].
+priv fn opens_pipe(source: rn.source.SourceFile, argument: prism.Node) -> Result<bool, str> needs { prism.C, std.sys.Env } {
+    let .Some(string) = argument.as_string_node() else { return .Ok(false) }
+    let encoding = source.encoding()
+    if !encoding.is_binary() && encoding.name != "UTF-8" && !std.bytes.is_ascii(string.content_loc().as_slice()) { return transcoded_opens_pipe(source, string) }
+    if is_dstr(source.raw, argument) { return .Ok(false) }
+    starts_with_pipe(string.unescaped(), !encoding.is_binary())
+}
+
+/// A literal over several lines is a `dstr`, which upstream does not look into.
+priv fn is_dstr(source: [u8], node: prism.Node) -> bool needs { std.sys.Env } {
+    rn.cops.util.parser_eq.parser_sexp(source, node).view_of().starts_with(b"(dstr")
+}
+
+/// `value.strip.start_with?('|')`, or the class of what `strip` raises for a
+/// string that is not valid UTF-8.
+priv fn starts_with_pipe(value: [u8], utf8: bool) -> Result<bool, str> {
+    let rest = rn.cops.util.lstrip(value)
+    if utf8 && !std.bytes.is_valid_utf8(rest) { return .Err(if starts_with_character(rest) { "Encoding::CompatibilityError" } else { "ArgumentError" }) }
+    .Ok(rest.starts_with(b"|"))
+}
+
+priv fn starts_with_character(bytes: [u8]) -> bool {
+    for len in 1..=std.num.min(4, bytes.len()) {
+        if std.bytes.is_valid_utf8(bytes[..len]) { return true }
+    }
+    false
+}
+
+/// [opens_pipe] in a file that Parser transcodes to UTF-8, for a literal with
+/// non-ASCII characters. The transcoded literal is parsed again, delimiters and
+/// all: its characters are then valid UTF-8, its escaped bytes stay as they are,
+/// and the second byte of a Shift_JIS `ソ` (0x83 0x5C) is no backslash.
+priv fn transcoded_opens_pipe(source: rn.source.SourceFile, string: prism.StringNode) -> Result<bool, str> needs { prism.C, std.sys.Env } {
+    let content = string.content_loc()
+    let literal: Vec<u8> = []
+    if string.opening_loc() is .Some(opening) {
+        literal.push_bytes(opening.as_slice())
+        if opening.as_slice().starts_with(b"<<") { literal.push('\n') }
+    }
+    literal.push_str(source.text(content.start(), content.end()))
+    if string.closing_loc() is .Some(closing) { literal.push_bytes(closing.as_slice()) }
+
+    let tree = prism.parse_latest(literal)
+    if tree.node().as_program_node() is .Some(program) && program.statements().body().len() == 1 {
+        let node = program.statements().body().at(0)
+        if node.as_string_node() is .Some(parsed) {
+            if is_dstr(literal, node) { return .Ok(false) }
+            return starts_with_pipe(parsed.unescaped(), true)
+        }
+    }
+    // It did not parse back to one string: any character stands for another.
+    if is_dstr(source.raw, string.as_node()) { return .Ok(false) }
+    starts_with_pipe(with_placeholders(string.unescaped()), true)
+}
+
+/// The value with an `é` for each run of non-ASCII bytes.
+priv fn with_placeholders(value: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(value.len())
+    for i in 0..value.len() {
+        if value[i] < 0x80 {
+            out.push(value[i])
+        } else if i == 0 || value[i - 1] < 0x80 {
+            out.push_str("\u{e9}")
+        }
+    }
+    move out
+}

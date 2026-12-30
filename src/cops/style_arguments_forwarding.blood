@@ -1,0 +1,517 @@
+namespace rn.cops.style_arguments_forwarding
+
+pub const COP_NAME: str = "Style/ArgumentsForwarding"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleArgumentsForwarding), notes: "native; 0 diffs: spec corpus (385), 5 repos own+default config (4879), default repos + edge files at TargetRubyVersion 2.7/3.0/3.1/3.2/3.3/3.4, UseAnonymousForwarding false, AllowOnlyRestArgument false (2.7, 3.1), custom and empty Redundant*ArgumentNames, Naming/BlockForwarding explicit; difftest -a/-A (rails, mastodon, discourse) and specs -A; edge-file -a/-A per variant" }
+
+pub const AUTOCORRECTS: bool = true
+
+const FORWARDING_MSG: str = "Use shorthand syntax `...` for arguments forwarding."
+
+const ARGS_MSG: str = "Use anonymous positional arguments forwarding (`*`)."
+
+const KWARGS_MSG: str = "Use anonymous keyword arguments forwarding (`**`)."
+
+const BLOCK_MSG: str = "Use anonymous block arguments forwarding (`&`)."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let naming = config.for_cop_owned("Naming/BlockForwarding")
+    .Ok(.StyleArgumentsForwarding(Box.new(Configured {
+        ruby: config.target_ruby_version(),
+        use_anonymous: options.is_on("UseAnonymousForwarding"),
+        allow_only_rest: options.is_on_by_default("AllowOnlyRestArgument"),
+        rest_names: redundant_names(options, "RedundantRestArgumentNames", "*")?,
+        kwrest_names: redundant_names(options, "RedundantKeywordRestArgumentNames", "**")?,
+        block_names: redundant_names(options, "RedundantBlockArgumentNames", "&")?,
+        explicit_block_name: config.cop_enabled_in_config("Naming/BlockForwarding") && naming.str("EnforcedStyle") is .Some("explicit"),
+    })))
+}
+
+/// `cop_config.fetch(name, []).map { |name| "#{keyword}#{name}" } << keyword`.
+priv fn redundant_names(options: rn.config.config.CopConfig, key: str, keyword: str) -> Result<Vec<str>, str> {
+    let names: Vec<str> = []
+    if options.get(key) is .Some(value) {
+        let .Array(list) = value else { return .Err("unsupported ${key}") }
+        for name in list {
+            match name {
+                .Str(text) | .Sym(text) => names.push("${keyword}${text}")
+                .Int(number) => names.push("${keyword}${number}")
+                _ => return .Err("unsupported ${key} element")
+            }
+        }
+    }
+    names.push(keyword.clone())
+    .Ok(move names)
+}
+
+pub struct Configured {
+    ruby: f64
+    use_anonymous: bool
+    allow_only_rest: bool
+    /// The redundant parameters, as they are in the source.
+    rest_names: Vec<str>
+    kwrest_names: Vec<str>
+    block_names: Vec<str>
+    /// Whether Naming/BlockForwarding wants a name.
+    explicit_block_name: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let check = Check { cop, file, offenses: [], places: Set.new(), parenthesized: Set.new() }
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        let .Some(forwardable) = cop.forwardable_parameters(def, file.source) else { continue }
+        let uses = Uses { forwardable, sends: [], referenced: [], in_body: false, lone_statement: .None }
+        uses.visit_def(def, nodes.ancestors(id).any { ancestor => rn.cops.util.blocks.is_any_block(nodes.node(ancestor)) })
+        check.definition(def, uses)
+    }
+    check.offenses
+}
+
+/// A `*rest`, `**options` or `&block` parameter with a redundant name.
+struct Parameter {
+    begin: u64
+    end: u64
+    /// Empty for an anonymous one.
+    name: [u8]
+}
+
+/// `extract_forwardable_args` and `redundant_forwardable_named_args`.
+struct Forwardable {
+    rest: Option<Parameter>
+    kwrest: Option<Parameter>
+    block: Option<Parameter>
+}
+
+priv fn Configured.forwardable_parameters(cop: Configured, def: prism.DefNode, source: rn.source.SourceFile) -> Option<Forwardable> {
+    if def.body().is_none() { return .None }
+    let parameters = def.parameters()?
+    let rest = redundant_parameter(parameters.rest(), .RestParameterNode, cop.rest_names, source)
+    let kwrest = redundant_parameter(parameters.keyword_rest(), .KeywordRestParameterNode, cop.kwrest_names, source)
+    let block = redundant_parameter(parameters.block(), .BlockParameterNode, cop.block_names, source)
+    // Without any of them there is nothing to forward but what is anonymous already.
+    if rest.is_none() && kwrest.is_none() && block.is_none() { return .None }
+    .Some(Forwardable { rest, kwrest, block })
+}
+
+priv fn redundant_parameter(parameter: Option<prism.Node>, kind: prism.Kind, names: [str], source: rn.source.SourceFile) -> Option<Parameter> {
+    let node = parameter?
+    if node.kind() != kind { return .None }
+    let (begin, end) = (node.location().start(), node.location().end())
+    let text = source.text(begin, end)
+    if !std.slice.any(names, { name => name == text }) { return .None }
+    .Some(Parameter { begin, end, name: rn.cops.util.parameter_name.of(node)? })
+}
+
+/// A `send`, `csend`, `super` or `yield` that passes on something that could be
+/// a parameter of the method.
+struct Send {
+    begin: u64
+    end: u64
+    is_send: bool
+    arguments: Vec<prism.Node>
+    in_block: bool
+    has_block: bool
+    /// The end of the method's name, after which parentheses may be missing.
+    unparenthesized_from: Option<u64>
+}
+
+/// What a method does with its parameters.
+struct Uses {
+    forwardable: Forwardable
+    /// In the order of Parser's nodes.
+    sends: Vec<Send>
+    /// The variables of the body that it does more with than pass them on.
+    referenced: Vec<[u8]>
+    in_body: bool
+    /// The body, if it is one variable or assignment. It is no descendant of
+    /// itself, so upstream does not see it.
+    lone_statement: Option<u32>
+}
+
+priv fn Uses.visit_def(mut uses: Uses, def: prism.DefNode, in_block: bool) {
+    if def.receiver() is .Some(receiver) { uses.visit(receiver, in_block, false) }
+    if def.parameters() is .Some(parameters) { uses.visit(parameters.as_node(), in_block, false) }
+    let .Some(body) = def.body() else { return }
+    if body.as_statements_node() is .Some(statements) && statements.body().len() == 1 { uses.lone_statement = .Some(statements.body().at(0).index()) }
+    uses.in_body = true
+    uses.visit(body, in_block, false)
+}
+
+priv fn Uses.visit(mut uses: Uses, node: prism.Node, in_block: bool, in_pattern: bool) {
+    let in_block = in_block || rn.cops.util.blocks.is_any_block(node)
+    match node.kind() {
+        .CallNode | .SuperNode | .YieldNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode | .IndexTargetNode => uses.send(node, in_block)
+        .LocalVariableReadNode | .LocalVariableWriteNode => { if uses.lone_statement != .Some(node.index()) { uses.reference(node) } }
+        .LocalVariableOperatorWriteNode | .LocalVariableOrWriteNode | .LocalVariableAndWriteNode => uses.reference(node)
+        .LocalVariableTargetNode => { if !in_pattern { uses.reference(node) } }
+        .SplatNode | .AssocSplatNode | .BlockArgumentNode => { if forwarded_variable(node).is_some() { return } }
+        // Parser has a `match_with_lvasgn`, which neither sends nor assigns.
+        .MatchWriteNode => { if node.as_match_write_node() is .Some(matcher) { return uses.visit_children(matcher.call().as_node(), in_block, in_pattern) } }
+        .UnlessNode => {
+            // Parser puts the `else` branch first.
+            if node.as_unless_node() is .Some(conditional) && conditional.else_clause() is .Some(branch) {
+                uses.visit(conditional.predicate(), in_block, in_pattern)
+                uses.visit(branch.as_node(), in_block, in_pattern)
+                if conditional.statements() is .Some(statements) { uses.visit(statements.as_node(), in_block, in_pattern) }
+                return
+            }
+        }
+        _ => {}
+    }
+    uses.visit_children(node, in_block, in_pattern)
+}
+
+priv fn Uses.visit_children(mut uses: Uses, node: prism.Node, in_block: bool, in_pattern: bool) {
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        uses.visit(child, in_block, rn.cops.util.local_variable.in_pattern(node, at, in_pattern))
+        at = child.end()
+    }
+}
+
+priv fn Uses.reference(mut uses: Uses, node: prism.Node) {
+    if !uses.in_body { return }
+    let .Some(name) = rn.cops.util.local_variable.name(node) else { return }
+    uses.referenced.push(name)
+}
+
+priv fn Uses.is_referenced(uses: Uses, parameter: Option<Parameter>) -> bool {
+    parameter is .Some(own) && uses.referenced.any({ name => name == own.name })
+}
+
+/// The name of a parameter that is only passed on.
+priv fn Uses.forwarded_name(uses: Uses, parameter: Option<Parameter>) -> Option<[u8]> {
+    let own = parameter?
+    if own.name.is_empty() || uses.is_referenced(parameter) { .None } else { .Some(own.name) }
+}
+
+priv fn Uses.send(mut uses: Uses, node: prism.Node, in_block: bool) {
+    let .Some(send) = forwarding_send(node, in_block) else { return }
+    uses.sends.push(move send)
+}
+
+priv fn forwarding_send(node: prism.Node, in_block: bool) -> Option<Send> {
+    if node.as_call_node() is .Some(call) {
+        let arguments = forwarding_arguments(call.arguments(), call.block())?
+        let (begin, end) = rn.shapes.send_range(call)
+        let is_operator = rn.cops.util.nil_methods.operator_method(call.name().as_slice()) && call.call_operator_loc().is_none()
+        let is_complete = is_operator || call.equal_loc().is_some() || call.closing_loc() is .Some(closing) && closing.as_slice() == b")"
+        let selector_end: Option<u64> = .None
+        if !is_complete && call.message_loc() is .Some(selector) { selector_end = .Some(selector.end()) }
+        return .Some(Send { begin, end, is_send: !call.is_safe_navigation(), arguments, in_block, has_block: rn.shapes.literal_block(call).is_some(), unparenthesized_from: selector_end })
+    }
+    let begin = node.location().start()
+    if node.as_super_node() is .Some(call) {
+        let arguments = forwarding_arguments(call.arguments(), call.block())?
+        let keyword_end = call.keyword_loc().end()
+        let has_block = call.block() is .Some(block) && block.kind() == .BlockNode
+        if call.rparen_loc() is .Some(closing) { return .Some(Send { begin, end: closing.end(), is_send: false, arguments, in_block, has_block, unparenthesized_from: .None }) }
+        let end = arguments[arguments.len() - 1].location().end()
+        return .Some(Send { begin, end, is_send: false, arguments, in_block, has_block, unparenthesized_from: .Some(keyword_end) })
+    }
+    if node.as_yield_node() is .Some(call) {
+        let arguments = forwarding_arguments(call.arguments(), .None)?
+        let from: Option<u64> = .None
+        if call.rparen_loc().is_none() { from = .Some(call.keyword_loc().end()) }
+        return .Some(Send { begin, end: node.location().end(), is_send: false, arguments, in_block, has_block: false, unparenthesized_from: from })
+    }
+    if node.as_index_target_node() is .Some(target) { return index_send(begin, target.arguments(), target.block(), target.closing_loc().end(), true, in_block) }
+    if node.as_index_operator_write_node() is .Some(write) { return index_send(begin, write.arguments(), write.block(), write.closing_loc().end(), !write.is_safe_navigation(), in_block) }
+    if node.as_index_or_write_node() is .Some(write) { return index_send(begin, write.arguments(), write.block(), write.closing_loc().end(), !write.is_safe_navigation(), in_block) }
+    let write = node.as_index_and_write_node()?
+    index_send(begin, write.arguments(), write.block(), write.closing_loc().end(), !write.is_safe_navigation(), in_block)
+}
+
+/// The `send` of `[]` that an assignment to an index has as its target.
+priv fn index_send(begin: u64, list: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, end: u64, is_send: bool, in_block: bool) -> Option<Send> {
+    let passed: Option<prism.Node> = .None
+    if block is .Some(argument) { passed = .Some(argument.as_node()) }
+    .Some(Send { begin, end, is_send, arguments: forwarding_arguments(list, passed)?, in_block, has_block: false, unparenthesized_from: .None })
+}
+
+/// Parser's arguments of a call, if one of them [is_forwarding].
+priv fn forwarding_arguments(list: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Option<Vec<prism.Node>> {
+    let forwards = list is .Some(arguments) && arguments.arguments().any(is_forwarding) || block is .Some(passed) && is_forwarding(passed)
+    if forwards { .Some(rn.cops.util.parser_eq.parser_args(list, block)) } else { .None }
+}
+
+/// The name of the variable in `*name`, `**name` or `&name`, empty for an
+/// anonymous one.
+priv fn forwarded_variable(node: prism.Node) -> Option<[u8]> {
+    let value: Option<prism.Node> = match node.kind() {
+        .SplatNode => node.as_splat_node()?.expression()
+        .AssocSplatNode => node.as_assoc_splat_node()?.value()
+        .BlockArgumentNode => node.as_block_argument_node()?.expression()
+        _ => return .None
+    }
+    let .Some(variable) = value else { return .Some(b"") }
+    .Some(variable.as_local_variable_read_node()?.name().as_slice())
+}
+
+
+/// Whether the argument is or has a [forwarded_variable].
+priv fn is_forwarding(argument: prism.Node) -> bool {
+    if rn.shapes.hash_elements(argument) is .Some(elements) { return elements.any { element => forwarded_variable(element).is_some() } }
+    forwarded_variable(argument).is_some()
+}
+
+priv fn is_anonymous(node: prism.Node) -> bool { forwarded_variable(node) is .Some(name) && name.is_empty() }
+
+struct Check {
+    cop: view Configured
+    file: view rn.cops.FileContext
+    offenses: Vec<rn.offense.Offense>
+    /// The ranges of the offenses. A method in a method is looked at twice.
+    places: Set<(u64, u64)>
+    /// The ranges of the definitions and calls that a correction gave parentheses.
+    parenthesized: Set<(u64, u64)>
+}
+
+/// What `SendNodeClassifier#classification` says of a call.
+@derive(Copy, Eq)
+enum Classification {
+    AllAnonymous
+    All
+    RestOrKwrest
+}
+
+/// A call that passes on parameters.
+@derive(Copy)
+struct Forwarding {
+    /// Its place in [Uses.sends].
+    send: u64
+    classification: Classification
+    /// The ranges of the arguments that do.
+    rest: Option<(u64, u64)>
+    kwrest: Option<(u64, u64)>
+    block: Option<(u64, u64)>
+}
+
+/// `on_def`.
+priv fn Check.definition(mut check: Check, def: prism.DefNode, uses: Uses) {
+    let forwardings: Vec<Forwarding> = []
+    // `non_splat_or_block_pass_lvar_references` or anonymous arguments in the
+    // other calls rule out `...`.
+    let forwards_all = true
+    for i in 0..uses.sends.len() {
+        if check.cop.classify(def, uses, i) is .Some(forwarding) {
+            if forwarding.classification == .RestOrKwrest { forwards_all = false }
+            forwardings.push(forwarding)
+        } else if uses.sends[i].arguments.any(has_anonymous_splat) {
+            forwards_all = false
+        }
+    }
+    if forwardings.is_empty() { return }
+    if forwards_all {
+        check.forward_all(def, uses, forwardings)
+    } else if check.cop.ruby >= 3.2 {
+        check.forward_anonymously(def, uses, forwardings)
+    }
+}
+
+priv fn has_anonymous_splat(argument: prism.Node) -> bool {
+    if rn.shapes.hash_elements(argument) is .Some(elements) { return elements.any(is_anonymous) }
+    argument.kind() == .SplatNode && is_anonymous(argument)
+}
+
+priv fn Configured.classify(cop: Configured, def: prism.DefNode, uses: Uses, at: u64) -> Option<Forwarding> {
+    let send = uses.sends[at]
+    let forwardable = uses.forwardable
+    let rest_name = uses.forwarded_name(forwardable.rest)
+    let kwrest_name = uses.forwarded_name(forwardable.kwrest)
+    let block_name = uses.forwarded_name(forwardable.block)
+    let is_block_referenced = uses.is_referenced(forwardable.block)
+    let rest_at: Option<u64> = .None
+    let rest: Option<(u64, u64)> = .None
+    let kwrest: Option<(u64, u64)> = .None
+    let block: Option<(u64, u64)> = .None
+    let has_other_keywords = false
+    for i in 0..send.arguments.len() {
+        let argument = send.arguments[i]
+        if rn.shapes.hash_elements(argument) is .Some(elements) {
+            if kwrest.is_some() || kwrest_name.is_none() { continue }
+            if elements.find({ element => forwarded_variable(element) == kwrest_name }) is .Some(splat) {
+                kwrest = .Some(range(splat))
+                has_other_keywords = elements.len() > 1
+            }
+        } else if forwarded_variable(argument) is .Some(name) {
+            if argument.kind() == .BlockArgumentNode {
+                if !is_block_referenced && (name.is_empty() || block_name == .Some(name)) { block = .Some(range(argument)) }
+            } else if rest.is_none() && rest_name == .Some(name) {
+                rest = .Some(range(argument))
+                rest_at = .Some(i)
+            }
+        }
+    }
+    if rest.is_none() && kwrest.is_none() && block.is_none() { return .None }
+
+    // Whether `...` could stand for what the call passes.
+    let is_only_forwarding = !uses.is_referenced(forwardable.rest) && !uses.is_referenced(forwardable.kwrest) && !is_block_referenced
+    let passes_block = if forwardable.block.is_some() { block.is_some() } else { !cop.allow_only_rest }
+    let is_ruby_fit = !(cop.ruby <= 3.0 && has_optional_parameter(def)) && !(cop.ruby >= 3.2 && (rest.is_none() || kwrest.is_none()))
+    let can_forward_all = is_only_forwarding && is_ruby_fit && !send.has_block && passes_block && !has_keyword_parameter(def) && !has_other_keywords
+    let classification = if !send.in_block && send.is_send && is_all_anonymous(def, forwardable) && ends_all_anonymous(send.arguments) {
+        Classification.AllAnonymous
+    } else if can_forward_all && (has_no_other_arguments(def, uses, send, rest, kwrest) || cop.ruby >= 3.0 && has_nothing_after_rest(send.arguments, rest_at)) {
+        Classification.All
+    } else {
+        Classification.RestOrKwrest
+    }
+    .Some(Forwarding { send: at, classification, rest, kwrest, block })
+}
+
+priv fn range(node: prism.Node) -> (u64, u64) { (node.location().start(), node.location().end()) }
+
+priv fn has_optional_parameter(def: prism.DefNode) -> bool { def.parameters() is .Some(parameters) && !parameters.optionals().is_empty() }
+
+priv fn has_keyword_parameter(def: prism.DefNode) -> bool { def.parameters() is .Some(parameters) && !parameters.keywords().is_empty() }
+
+/// `def_all_anonymous_args?`: `(def _ (args ... (restarg) (kwrestarg) (blockarg nil?)) _)`.
+priv fn is_all_anonymous(def: prism.DefNode, forwardable: Forwardable) -> bool {
+    let .Some(parameters) = def.parameters() else { return false }
+    if def.receiver().is_some() || !parameters.posts().is_empty() || !parameters.keywords().is_empty() { return false }
+    forwardable.rest is .Some(rest) && rest.name.is_empty() && forwardable.kwrest is .Some(kwrest) && kwrest.name.is_empty() && forwardable.block is .Some(block) && block.name.is_empty()
+}
+
+/// `send_all_anonymous_args?`: `*, **, &`.
+priv fn ends_all_anonymous(arguments: [prism.Node]) -> bool {
+    let count = arguments.len()
+    if count < 3 || arguments[count - 1].kind() != .BlockArgumentNode || arguments[count - 3].kind() != .SplatNode { return false }
+    is_anonymous(arguments[count - 1]) && is_anonymous(arguments[count - 3]) && rn.shapes.hash_elements(arguments[count - 2]) is .Some(elements) && elements.len() == 1 && is_anonymous(elements.at(0))
+}
+
+/// `no_additional_args?`.
+priv fn has_no_other_arguments(def: prism.DefNode, uses: Uses, send: Send, rest: Option<(u64, u64)>, kwrest: Option<(u64, u64)>) -> bool {
+    let forwardable = uses.forwardable
+    if rest.is_none() && uses.forwarded_name(forwardable.rest).is_some() || kwrest.is_none() && uses.forwarded_name(forwardable.kwrest).is_some() { return false }
+    let count: u64 = 0
+    if forwardable.rest.is_some() { count += 1 }
+    if forwardable.kwrest.is_some() { count += 1 }
+    if forwardable.block.is_some() { count += 1 }
+    parameter_count(def) == count && send.arguments.len() == count
+}
+
+priv fn parameter_count(def: prism.DefNode) -> u64 {
+    let .Some(parameters) = def.parameters() else { return 0 }
+    let count = parameters.requireds().len() + parameters.optionals().len() + parameters.posts().len() + parameters.keywords().len()
+    if parameters.rest().is_some() { count += 1 }
+    if parameters.keyword_rest().is_some() { count += 1 }
+    if parameters.block().is_some() { count += 1 }
+    count
+}
+
+/// `no_post_splat_args?`.
+priv fn has_nothing_after_rest(arguments: [prism.Node], rest_at: Option<u64>) -> bool {
+    let .Some(at) = rest_at else { return true }
+    at + 1 == arguments.len() || arguments[at + 1].kind() is .KeywordHashNode | .HashNode | .BlockArgumentNode
+}
+
+/// `add_forward_all_offenses`.
+priv fn Check.forward_all(mut check: Check, def: prism.DefNode, uses: Uses, forwardings: [Forwarding]) {
+    for forwarding in forwardings {
+        let send = uses.sends[forwarding.send]
+        let first = if forwarding.rest.is_some() { forwarding.rest } else { forwarding.kwrest }
+        if forwarding.classification == .AllAnonymous && first.is_none() { first = .Some(range(send.arguments[send.arguments.len() - 3])) }
+        let .Some((begin, _)) = first else {
+            // Only the block is passed on. Upstream returns here, whatever the
+            // other calls do.
+            if check.is_allowed_in_block(send) { check.block_offenses(def, uses, forwarding, true) }
+            return
+        }
+        check.add(begin, send.arguments[send.arguments.len() - 1].location().end(), FORWARDING_MSG, "...", .Some(send_site(send)))
+    }
+    let .Some(parameters) = def.parameters() else { return }
+    let end = parameters.as_node().location().end()
+    if uses.forwardable.rest is .Some(rest) {
+        check.add(rest.begin, end, FORWARDING_MSG, "...", .Some(.Definition(def)))
+    } else if uses.forwardable.kwrest is .Some(kwrest) {
+        check.add(kwrest.begin, end, FORWARDING_MSG, "...", .Some(.Definition(def)))
+    }
+}
+
+/// `add_post_ruby_32_offenses`.
+priv fn Check.forward_anonymously(mut check: Check, def: prism.DefNode, uses: Uses, forwardings: [Forwarding]) {
+    if !check.cop.use_anonymous || check.cop.ruby < 3.4 && forwardings.any({ forwarding => uses.sends[forwarding.send].in_block }) { return }
+    for forwarding in forwardings {
+        let send = uses.sends[forwarding.send]
+        if !check.is_allowed_in_block(send) { continue }
+        if forwarding.rest is .Some((begin, end)) && uses.forwardable.rest is .Some(rest) {
+            check.add(rest.begin, rest.end, ARGS_MSG, "*", .Some(.Definition(def)))
+            check.add(begin, end, ARGS_MSG, "*", .Some(send_site(send)))
+        }
+        // The correction for the rest argument adds the parentheses.
+        let adds_parentheses = forwarding.rest.is_none()
+        if forwarding.kwrest is .Some((begin, end)) && uses.forwardable.kwrest is .Some(kwrest) {
+            check.add(kwrest.begin, kwrest.end, KWARGS_MSG, "**", if adds_parentheses { Option.Some(Site.Definition(def)) } else { Option.None })
+            check.add(begin, end, KWARGS_MSG, "**", if adds_parentheses { Option.Some(send_site(send)) } else { Option.None })
+        }
+        check.block_offenses(def, uses, forwarding, adds_parentheses)
+    }
+}
+
+/// Ruby 3.3 has a bug with anonymous arguments in blocks.
+priv fn Check.is_allowed_in_block(check: Check, send: Send) -> bool { check.cop.ruby >= 3.4 || !send.in_block }
+
+/// `register_forward_block_arg_offense`, for the parameter and the argument.
+priv fn Check.block_offenses(mut check: Check, def: prism.DefNode, uses: Uses, forwarding: Forwarding, adds_parentheses: bool) {
+    if check.cop.ruby <= 3.0 || check.cop.explicit_block_name { return }
+    let .Some((begin, end)) = forwarding.block else { return }
+    if uses.forwardable.block is .Some(block) && !block.name.is_empty() {
+        check.add(block.begin, block.end, BLOCK_MSG, "&", if adds_parentheses { Option.Some(Site.Definition(def)) } else { Option.None })
+    }
+    if check.file.source.raw[begin..end] != b"&" {
+        let site = send_site(uses.sends[forwarding.send])
+        check.add(begin, end, BLOCK_MSG, "&", if adds_parentheses { Option.Some(site) } else { Option.None })
+    }
+}
+
+/// Where a correction may have to add parentheses.
+@derive(Copy)
+enum Site {
+    Definition(prism.DefNode)
+    Send { begin: u64, end: u64, unparenthesized_from: Option<u64> }
+}
+
+priv fn send_site(send: Send) -> Site { .Send { begin: send.begin, end: send.end, unparenthesized_from: send.unparenthesized_from } }
+
+priv fn Check.add(mut check: Check, begin: u64, end: u64, message: str, replacement: str, site: Option<Site>) {
+    if !check.places.insert((begin, end)) { return }
+    let offense = rn.offense.Offense.new(COP_NAME, message.clone(), begin, end)
+    // Upstream corrects only where the cop is enabled, so only that puts a
+    // definition or call among the parenthesized.
+    if check.file.enabled_lines(COP_NAME, begin, end) {
+        let corrector = rn.corrector.Corrector.new(check.file.source.raw.len())
+        if site is .Some(place) && check.parenthesize(place, mut corrector) {
+            let _ = corrector.replace(begin, end, replacement)
+            offense = (move offense).corrected_with(move corrector)
+        } else {
+            offense = (move offense).corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))])
+        }
+    }
+    check.offenses.push(move offense)
+}
+
+/// `add_parentheses` for a definition or call that has none yet.
+priv fn Check.parenthesize(mut check: Check, site: Site, mut corrector: rn.corrector.Corrector) -> bool {
+    match site {
+        .Definition(def) => {
+            let .Some(parameters) = def.parameters() else { return false }
+            let range = def.location()
+            if def.lparen_loc().is_some() || !check.parenthesized.insert((range.start(), range.end())) { return false }
+            let (first, last) = (parameters.as_node().location().start(), parameters.as_node().location().end())
+            let _ = corrector.replace(rn.cops.util.range_help.space_left(check.file.source.raw, first), first, "(")
+            let _ = corrector.insert_after(first, last, ")")
+        }
+        .Send { begin, end, unparenthesized_from } => {
+            let .Some(from) = unparenthesized_from else { return false }
+            if !check.parenthesized.insert((begin, end)) { return false }
+            let _ = corrector.remove(from, from + 1)
+            let _ = corrector.insert_before(from, from + 1, "(")
+            let _ = corrector.insert_after(end, end, ")")
+        }
+    }
+    true
+}

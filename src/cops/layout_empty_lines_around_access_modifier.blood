@@ -1,0 +1,317 @@
+namespace rn.cops.layout_empty_lines_around_access_modifier
+
+pub const COP_NAME: str = "Layout/EmptyLinesAroundAccessModifier"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutEmptyLinesAroundAccessModifier), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, real repos (own and default config), EnforcedStyle only_before and Layout/EmptyLinesAroundBlockBody empty_lines / disabled variants, TargetRubyVersion 3.4, ISO-8859-1 and Shift_JIS fixtures (LF and CRLF), difftest -a/-A on repos and specs. Upstream's stale class/block line state, structural node comparison, one-character blank-line removal and `NoMethodError`s reproduced." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let only_before = match options.str("EnforcedStyle") {
+        .Some("around") => false
+        .Some("only_before") => true
+        style => return .Err("unsupported EnforcedStyle ${style ?? "nil"}")
+    }
+    let cop = Configured { only_before, block_body: .Any }
+    let block_body = "Layout/EmptyLinesAroundBlockBody"
+    if config.cop_enabled_in_config(block_body) {
+        match config.for_cop_owned(block_body).str("EnforcedStyle") {
+            .Some("empty_lines") => { cop.block_body = .EmptyLines }
+            .Some("no_empty_lines") => { cop.block_body = .NoEmptyLines }
+            _ => {}
+        }
+    }
+    .Ok(.LayoutEmptyLinesAroundAccessModifier(Box.new(cop)))
+}
+
+/// What `Layout/EmptyLinesAroundBlockBody` enforces, if it is enabled.
+@derive(Copy, Eq)
+enum BlockBody { Any, EmptyLines, NoEmptyLines }
+
+@derive(Copy)
+pub struct Configured {
+    only_before: bool
+    block_body: BlockBody
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    if !std.slice.any(nodes.ids_of(.CallNode), { id => is_bare_modifier(nodes.node(id)) }) { return [] }
+    let lines = file.source.line_index()
+    let checker = Checker { cop, file, nodes, line_count: rn.cops.util.processed_lines_len(file), class_first_line: .None, class_last_line: .None, block_line: .None }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in in_parser_order(nodes) {
+        let node = nodes.node(id)
+        if !is_bare_modifier(node) {
+            checker.enter(node)
+        } else if rn.cops.util.macro_scope.in_macro_scope(file, id) {
+            match move checker.check(id) {
+                .Ok(.Some(offense)) => offenses.push(move offense)
+                .Ok(.None) => {}
+                .Err(raised) => {
+                    let (line, column) = lines.line_col(node.location().start())
+                    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `${raised.method}' for nil" })
+                }
+            }
+        }
+    }
+    move offenses
+}
+
+/// `(send nil? {:public :protected :private :module_function})`
+priv fn is_bare_modifier(node: prism.Node) -> bool { node.as_call_node() is .Some(call) && call.block().is_none() && rn.shapes.is_bare_access_modifier_declaration(call) }
+
+/// The calls, classes and lambdas in the order upstream visits them, which is
+/// Prism's but for the `else` of an `unless`: Parser has it before the body.
+priv fn in_parser_order(nodes: rn.cops.nodes.NodeIndex) -> Vec<u32> {
+    let sorted = nodes.ids_of_any([.CallNode, .SuperNode, .ForwardingSuperNode, .LambdaNode, .ClassNode, .ModuleNode, .SingletonClassNode])
+    let unlesses = nodes.ids_of(.UnlessNode)
+    if unlesses.is_empty() { return move sorted }
+    let order = sorted.clone()
+    // From the inside out, so that what moves with an outer one is in order.
+    for i in 0..unlesses.len() {
+        let .Some(branch) = nodes.node(unlesses[unlesses.len() - 1 - i]).as_unless_node() else { continue }
+        let (.Some(body), .Some(other)) = (branch.statements(), branch.else_clause()) else { continue }
+        let (from, to) = (body.as_node().index(), other.as_node().index())
+        let end = nodes.end(to)
+        std.slice.rotate(mut order, position(sorted, from), position(sorted, to), position(sorted, end))
+    }
+    move order
+}
+
+/// The place of the first of the sorted `ids` that is `id` or more.
+priv fn position(ids: [u32], id: u32) -> u64 { std.slice.partition_point(ids, { it => it < id }) }
+
+struct Checker {
+    cop: Configured
+    file: rn.cops.FileContext
+    nodes: rn.cops.nodes.NodeIndex
+    /// `processed_source.lines.size`
+    line_count: u64
+    /// The lines (1-based) of the class and the block entered last. Upstream
+    /// does not restore them when it leaves one.
+    class_first_line: Option<u64>
+    class_last_line: Option<u64>
+    block_line: Option<u64>
+}
+
+/// `on_class`, `on_module`, `on_sclass` and `on_block`.
+priv fn Checker.enter(mut checker: Checker, node: prism.Node) {
+    let range = node.location()
+    let first = range.start()
+    match node.kind() {
+        .CallNode | .SuperNode | .ForwardingSuperNode => {
+            if rn.cops.util.blocks.block_of(node).is_some() { checker.block_line = .Some(checker.line_of(first)) }
+            return
+        }
+        .LambdaNode => {
+            checker.block_line = .Some(checker.line_of(first))
+            return
+        }
+        .ClassNode => if node.as_class_node() is .Some(class) && class.superclass() is .Some(superclass) { first = superclass.location().start() }
+        .SingletonClassNode => if node.as_singleton_class_node() is .Some(class) { first = class.expression().location().start() }
+        _ => {}
+    }
+    checker.class_first_line = .Some(checker.line_of(first))
+    checker.class_last_line = .Some(checker.line_of(range.end()))
+}
+
+/// The 1-based line of a byte.
+priv fn Checker.line_of(checker: Checker, byte: u64) -> u64 { rn.cops.util.line0(checker.file.source, byte) + 1 }
+
+/// Where upstream raises: the method it calls on `nil`.
+struct Raised { method: view str }
+
+/// The Parser parent of a modifier.
+@derive(Copy)
+enum Parent {
+    /// The modifier is the whole file.
+    None
+    /// A `begin` (several statements, or parentheses), maybe right in a block.
+    /// `first`, `last`: the modifier is `==` to that child.
+    Begin { in_block: bool, first: bool, last: bool }
+    Block
+    Other
+}
+
+/// A bare access modifier. The lines are 1-based.
+struct Modifier {
+    call: prism.CallNode
+    parent: Parent
+    sibling: Option<rn.cops.util.right_sibling.Sibling>
+    first_line: u64
+    last_line: u64
+}
+
+/// `on_send`
+priv fn Checker.check(checker: Checker, id: u32) -> Result<Option<rn.offense.Offense>, Raised> {
+    let .Some(call) = checker.nodes.node(id).as_call_node() else { return .Ok(.None) }
+    let range = call.location()
+    let modifier = Modifier {
+        call,
+        parent: parent_of(checker.nodes, id),
+        sibling: rn.cops.util.right_sibling.of(checker.nodes, id),
+        first_line: checker.line_of(range.start()),
+        last_line: checker.line_of(range.end()),
+    }
+    if modifier.sibling is .Some(next) && checker.line_of(next.start) == modifier.first_line { return .Ok(.None) }
+    if checker.has_expected_lines(modifier)? { return .Ok(.None) }
+
+    let offense = rn.offense.Offense.new(COP_NAME, checker.message(modifier)?, range.start(), range.end())
+    offense.correctable = true
+    if checker.file.enabled_line(COP_NAME, modifier.first_line - 1) {
+        let corrector = checker.autocorrect(modifier)?
+        offense.correctable = !corrector.is_empty()
+        if offense.correctable { offense.corrector = .Some(move corrector) }
+    }
+    .Ok(.Some(move offense))
+}
+
+priv fn parent_of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Parent {
+    let (.Some(list), .Some(call)) = (nodes.parent_node(id), nodes.node(id).as_call_node()) else { return .Other }
+    let (.Some(statements), .Some(owner)) = (list.as_statements_node(), nodes.parent_node(list.index())) else { return .Other }
+    let body = statements.body()
+    let in_block = is_block(owner)
+    if owner.kind() == .ParenthesesNode {
+        in_block = is_all_of_block(nodes, owner.index())
+    } else if owner.kind() == .BeginNode {
+        return .Other
+    } else if body.len() == 1 {
+        return if in_block { .Block } else if owner.kind() == .ProgramNode { .None } else { .Other }
+    }
+    let name = call.name().as_slice()
+    .Begin { in_block, first: is_same_modifier(body.at(0), name), last: is_same_modifier(body.at(body.len() - 1), name) }
+}
+
+priv fn is_block(node: prism.Node) -> bool { node.kind() is .BlockNode | .LambdaNode }
+
+/// Whether node `id` is the only statement in a block.
+priv fn is_all_of_block(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(list) = nodes.parent_node(id) else { return false }
+    list.as_statements_node() is .Some(statements) && statements.body().len() == 1 && nodes.parent_node(list.index()) is .Some(owner) && is_block(owner)
+}
+
+priv fn is_same_modifier(node: prism.Node, name: [u8]) -> bool { is_bare_modifier(node) && node.as_call_node() is .Some(call) && call.name().as_slice() == name }
+
+/// `expected_empty_lines?`
+priv fn Checker.has_expected_lines(checker: Checker, modifier: Modifier) -> Result<bool, Raised> {
+    if !checker.cop.only_before { return .Ok(checker.is_previous_line_empty(modifier.first_line) && checker.is_next_line_empty(modifier.last_line)?) }
+    // `allowed_only_before_style?`
+    let text = modifier.call.location().as_slice()
+    let is_special = text == b"private" || text == b"protected"
+    if is_special && checker.has_removable_line_after(modifier)? { return .Ok(false) }
+    .Ok(checker.is_previous_line_empty(modifier.first_line))
+}
+
+priv fn Checker.message(checker: Checker, modifier: Modifier) -> Result<str, Raised> {
+    let name = std.text.from_utf8_lossy(modifier.call.name().as_slice())
+    if checker.cop.only_before { return .Ok(if checker.has_removable_line_after(modifier)? { "Remove a blank line after `${name}`." } else { "Keep a blank line before `${name}`." }) }
+    .Ok(if checker.starts_body(modifier.first_line) { "Keep a blank line after `${name}`." } else { "Keep a blank line before and after `${name}`." })
+}
+
+/// `block_start?(line) || class_def?(line)`
+priv fn Checker.starts_body(checker: Checker, line: u64) -> bool { checker.block_line == .Some(line - 1) || checker.class_first_line == .Some(line - 1) }
+
+/// `previous_line_empty?`: also when there is no line before but comments.
+priv fn Checker.is_previous_line_empty(checker: Checker, line: u64) -> bool {
+    if checker.starts_body(line) { return true }
+    // `processed_source[0..(line - 2)]` is all of the file for line 1.
+    let at = if line >= 2 { std.num.min(line - 1, checker.line_count) } else { checker.line_count }
+    while at > 0 {
+        at -= 1
+        let text = checker.line(at)
+        if !is_comment(text) { return rn.cops.util.is_blank(text) }
+    }
+    true
+}
+
+/// `next_line_empty?`
+priv fn Checker.is_next_line_empty(checker: Checker, line: u64) -> Result<bool, Raised> {
+    // `body_end?`
+    if checker.class_last_line == .Some(line + 1) { return .Ok(true) }
+    if line >= checker.line_count { return .Err(Raised { method: "blank?" }) }
+    .Ok(rn.cops.util.is_blank(checker.line(line)))
+}
+
+/// `removable_blank_line_after?`
+priv fn Checker.has_removable_line_after(checker: Checker, modifier: Modifier) -> Result<bool, Raised> {
+    // `followed_by_access_modifier?`
+    if modifier.sibling is .Some(next) && next.id is .Some(id) && is_bare_modifier(checker.nodes.node(id)) { return .Ok(false) }
+    // `trailing_in_block_with_empty_lines?`
+    if modifier.sibling.is_none() && checker.cop.block_body == .EmptyLines && (is_inside_block(modifier.parent) ?? false) { return .Ok(false) }
+    // `next_line_blank_and_exists?`
+    let line = modifier.last_line
+    if line >= checker.line_count { return .Err(Raised { method: "blank?" }) }
+    while line < checker.line_count {
+        if !rn.cops.util.is_blank(checker.line(line)) { return .Ok(line > modifier.last_line) }
+        line += 1
+    }
+    .Ok(false)
+}
+
+/// `inside_block?`: `None` where it raises.
+priv fn is_inside_block(parent: Parent) -> Option<bool> {
+    match parent {
+        .None => .None
+        .Begin { in_block, .. } => .Some(in_block)
+        .Block => .Some(true)
+        .Other => .Some(false)
+    }
+}
+
+/// The text of a 0-based line.
+priv fn Checker.line(checker: Checker, line: u64) -> [u8] {
+    let raw = checker.file.source.raw
+    let start = checker.file.source.line_index().line_start(line)
+    raw[start..rn.cops.util.line_end_of(raw, start)]
+}
+
+/// `comment_line?`: `/^\s*#/`
+priv fn is_comment(line: [u8]) -> bool {
+    let first = std.slice.find_index(line, { b => !rn.cops.util.is_space(b) }) ?? line.len()
+    first < line.len() && line[first] == '#'
+}
+
+/// The corrector block of `on_send`. Where a removal has swallowed the line an
+/// insertion belongs to, upstream drops the insertion too.
+priv fn Checker.autocorrect(checker: Checker, modifier: Modifier) -> Result<rn.corrector.Corrector, Raised> {
+    let raw = checker.file.source.raw
+    let lines = checker.file.source.line_index()
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let begin = lines.line_start(modifier.first_line - 1)
+    let end = checker.chomped_end(modifier.last_line - 1)
+    let .Some(inside_block) = is_inside_block(modifier.parent) else { return .Err(Raised { method: "any_block_type?" }) }
+    // The lines at the ends of a block's body are for another cop.
+    let (leave_before, leave_after) = if inside_block && checker.cop.block_body == .NoEmptyLines { ends_of(modifier.parent) } else { (false, false) }
+
+    // `should_insert_line_before?`
+    if !leave_before && !checker.is_previous_line_empty(modifier.first_line) { let _ = corrector.insert_before(begin, end, "\n") }
+    if leave_after { return .Ok(move corrector) }
+    // `correct_next_line_if_denied_style`
+    if !checker.cop.only_before {
+        if !checker.is_next_line_empty(modifier.last_line)? { let _ = corrector.insert_after(begin, end, "\n") }
+    } else if checker.has_removable_line_after(modifier)? {
+        // One character, whatever else is on the blank line.
+        let at = lines.line_start(modifier.last_line)
+        let _ = corrector.remove(at, at + if raw[at..].starts_with(b"\r\n") { 2u64 } else { 1u64 })
+    }
+    .Ok(move corrector)
+}
+
+/// Whether the modifier is the first and the last child in a block's body. One on
+/// its own only counts as last.
+priv fn ends_of(parent: Parent) -> (bool, bool) {
+    match parent {
+        .Begin { first, last, .. } => (first, last)
+        .Block => (false, true)
+        .None | .Other => (false, false)
+    }
+}
+
+/// The end of a 0-based line, before the line break and the CR `chomp!` drops.
+priv fn Checker.chomped_end(checker: Checker, line: u64) -> u64 {
+    let raw = checker.file.source.raw
+    let start = checker.file.source.line_index().line_start(line)
+    let end = rn.cops.util.line_end_of(raw, start)
+    if end > start && raw[end - 1] == '\r' { end - 1 } else { end }
+}

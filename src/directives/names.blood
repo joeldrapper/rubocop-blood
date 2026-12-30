@@ -1,0 +1,244 @@
+/// Cop name handling: `Registry#qualified_cop_name` (as directives call it:
+/// `correct_namespace: false`, warnings on) and
+/// `NameSimilarity.find_similar_name` (Ruby's `DidYouMean::SpellChecker`).
+namespace rn.directives.names
+
+/// The error `Registry#qualified_cop_name` raises for a bare name that
+/// several departments have. Upstream it aborts the run (exit 2) with
+/// `Error: <message>`.
+@derive(Eq)
+pub struct AmbiguousCopName {
+    message: str
+}
+
+/// `Cop::Registry.qualified_cop_name(name, path, correct_namespace: false)`.
+/// Warnings (printed upstream as `<smart path>: Warning: <text>`) are pushed
+/// to `warnings`.
+pub fn qualified_cop_name(registry: rn.directives.registry.CopIndex, name: str, path: str, mut warnings: Vec<str>) -> Result<str, AmbiguousCopName> {
+    let badge = rn.config.registry.Badge.parse(name)
+    if badge.qualified() { return .Ok(name.clone()) }
+    if is_unqualified_name(registry, name) {
+        let fix = if path.ends_with(".rb") { " Run `rubocop -a --only Migration/DepartmentName` to fix." } else { "" }
+        warnings.push("no department given for ${name}.${fix}")
+    }
+    if registry.cop_exists(badge.cop_name) { return .Ok(name.clone()) }
+    let everywhere = ["${department}/${badge.cop_name}" for department in registry.departments()]
+    let potential = [cop.clone() for cop in everywhere if registry.cop_exists(cop)]
+    match potential.len() {
+        0 => .Ok(name.clone())
+        1 => .Ok(potential[0].clone())
+        _ => {
+            let options = std.text.join(potential, " or ")
+            .Err(AmbiguousCopName { message: "Ambiguous cop name `${badge.cop_name}` used in ${path} needs department qualifier. Did you mean ${options}?" })
+        }
+    }
+}
+
+/// `Registry#unqualified_cop_names.include?(name)`.
+priv fn is_unqualified_name(registry: rn.directives.registry.CopIndex, name: str) -> bool {
+    name == "RedundantCopDisableDirective" || registry.cop_names().any({ cop => base_name(cop) == name })
+}
+
+/// The part of a cop name after its last `/`.
+priv fn base_name(name: str) -> str from { name } {
+    let start = std.bytes.rfind_byte(name, '/').map_or(0, { move slash => slash + 1 })
+    name[start..]
+}
+
+/// `RedundantCopDisableDirective`'s suggestion for an unknown cop: a
+/// registered cop with the same base name, else the closest name by
+/// `DidYouMean::SpellChecker`.
+pub fn similar_cop_name(registry: rn.directives.registry.CopIndex, cop: str) -> Option<str> {
+    let ending = "/${base_name(cop)}"
+    for name in registry.cop_names() {
+        if name.ends_with(ending) { return .Some(name.clone()) }
+    }
+    find_similar_name(cop, registry.cop_names())
+}
+
+/// `NameSimilarity.find_similar_name`.
+///
+/// Upstream sorts candidates with Ruby's unstable `sort_by!`, reproduced by
+/// [ruby_sort_by_float], so candidates with exactly equal Jaro-Winkler
+/// distances come out in Ruby's order (`Style/Fo` suggests `Style/For`, not
+/// `Style/Not`).
+pub fn find_similar_name(target: str, names: [str]) -> Option<str> {
+    let found = find_similar_names(target, names)
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// `NameSimilarity.find_similar_names`: every correction, best first
+/// (`DidYouMean::SpellChecker#correct` over the names other than `target`).
+pub fn find_similar_names(target: str, names: [str]) -> Vec<str> {
+    let input = normalize(target)
+    let threshold = if input.len() > 3 { 0.834 } else { 0.77 }
+    let words: Vec<(f64, u64)> = []
+    for i in 0..names.len() {
+        if names[i] == target || jaro_winkler(normalize(names[i]), input) < threshold { continue }
+        words.push((jaro_winkler([c + 0u32 for c in names[i].chars()], input), i))
+    }
+    ruby_sort_by_float(mut words)
+    words.reverse()
+
+    // Corrections of misspelled words, or else the best mistyped one.
+    let misspelled = [names[i].clone() for (_, i) in words if levenshtein(normalize(names[i]), input) <= (input.len() + 3) / 4]
+    if !misspelled.is_empty() { return misspelled }
+    for (_, i) in words {
+        let word = normalize(names[i])
+        if levenshtein(word, input) < std.num.min(input.len(), word.len()) { return [names[i].clone()] }
+    }
+    []
+}
+
+priv fn normalize(s: str) -> Vec<u32> { [c + 0u32 for c in s.lower().chars() if c != '@'] }
+
+// ---- Ruby's sort_by ----
+
+/// Ruby 3.3's `sort_by`/`sort_by!` when every key is a Float (or Fixnum):
+/// `rb_uniform_intro_sort_2` in `enum.c`, an unstable introsort. Equal keys
+/// end up exactly where Ruby puts them. Keys must not be NaN.
+pub fn ruby_sort_by_float<T: std.Copy>(mut v: Vec<(f64, T)>) {
+    let sorted = true
+    for i in 1..v.len() { sorted = sorted && v[i - 1].0 <= v[i].0 }
+    if sorted { return }
+    // Twice floor(log2(n)).
+    let depth: u64 = 0
+    let rest = v.len()
+    while rest > 1 {
+        rest /= 2
+        depth += 2
+    }
+    quicksort_intro(mut v, 0, v.len(), depth)
+}
+
+/// `rb_uniform_quicksort_intro_2` on `v[begin..end]`.
+priv fn quicksort_intro<T: std.Copy>(mut v: Vec<(f64, T)>, begin: u64, end: u64, depth: u64) {
+    if end - begin <= 16 {
+        insertionsort(mut v, begin, end)
+        return
+    }
+    if depth == 0 {
+        heapsort(mut v, begin, end)
+        return
+    }
+    let pivot = median(v[begin].0, v[begin + (end - begin) / 2].0, v[end - 1].0)
+    let i = begin.to_i64()
+    let j = end.to_i64() - 1
+    while i <= j {
+        while v[i.to_u64()].0 < pivot { i += 1 }
+        while pivot < v[j.to_u64()].0 { j -= 1 }
+        if i <= j {
+            v.swap(i.to_u64(), j.to_u64())
+            i += 1
+            j -= 1
+        }
+    }
+    let upper = (j + 1).to_u64()
+    let lower = i.to_u64()
+    if end - upper > 1 { quicksort_intro(mut v, upper, end, depth - 1) }
+    if lower - begin > 1 { quicksort_intro(mut v, begin, lower, depth - 1) }
+}
+
+/// `med3_val`
+priv fn median(a: f64, b: f64, c: f64) -> f64 {
+    if a < b { return if b < c { b } else if c < a { a } else { c } }
+    if c < b { b } else if a < c { a } else { c }
+}
+
+priv fn entry<T: std.Copy>(v: Vec<(f64, T)>, i: u64) -> (f64, T) { (v[i].0, v[i].1) }
+
+/// `rb_uniform_insertionsort_2`
+priv fn insertionsort<T: std.Copy>(mut v: Vec<(f64, T)>, begin: u64, end: u64) {
+    for index in begin + 1..end {
+        let moved = entry(v, index)
+        let j = index
+        while j > begin && moved.0 < v[j - 1].0 {
+            v[j] = entry(v, j - 1)
+            j -= 1
+        }
+        v[j] = moved
+    }
+}
+
+/// `rb_uniform_heapsort_2`
+priv fn heapsort<T: std.Copy>(mut v: Vec<(f64, T)>, begin: u64, end: u64) {
+    let last = end - begin - 1
+    let offset = (end - begin) / 2
+    while offset > 0 {
+        offset -= 1
+        heap_down(mut v, begin, offset, last)
+    }
+    while last > 0 {
+        v.swap(begin, begin + last)
+        last -= 1
+        heap_down(mut v, begin, 0, last)
+    }
+}
+
+/// `rb_uniform_heap_down_2`
+priv fn heap_down<T: std.Copy>(mut v: Vec<(f64, T)>, begin: u64, from: u64, last: u64) {
+    let offset = from
+    let moved = entry(v, begin + offset)
+    while offset * 2 + 1 <= last {
+        let child = offset * 2 + 1
+        if child < last && v[begin + child].0 < v[begin + child + 1].0 { child += 1 }
+        if moved.0 >= v[begin + child].0 { break }
+        v[begin + offset] = entry(v, begin + child)
+        offset = child
+    }
+    v[begin + offset] = moved
+}
+
+// ---- distances ----
+
+/// `DidYouMean::JaroWinkler.distance`
+priv fn jaro_winkler(a: [u32], b: [u32]) -> f64 {
+    let distance = jaro(a, b)
+    if distance <= 0.7 { return distance }
+    let prefix: u64 = 0
+    while prefix < a.len() && prefix < b.len() && prefix < 4 && a[prefix] == b[prefix] { prefix += 1 }
+    distance + (prefix.to_f64() * 0.1 * (1.0 - distance))
+}
+
+/// `DidYouMean::Jaro.distance`
+priv fn jaro(a: [u32], b: [u32]) -> f64 {
+    if a.len() > b.len() { return jaro(b, a) }
+    let range = if b.len() / 2 > 0 { b.len() / 2 - 1 } else { 0 }
+    let used: Vec<bool> = Vec.filled(b.len(), false)
+    // The characters of `a` that match one of `b` in range.
+    let matched: Vec<u32> = []
+    for i in 0..a.len() {
+        for j in i.saturating_sub(range)..std.num.min(i + range + 1, b.len()) {
+            if b[j] == a[i] && !used[j] {
+                used[j] = true
+                matched.push(a[i])
+                break
+            }
+        }
+    }
+    if matched.is_empty() { return 0.0 }
+    let transposed: u64 = 0
+    let k: u64 = 0
+    for j in 0..b.len() {
+        if !used[j] { continue }
+        if b[j] != matched[k] { transposed += 1 }
+        k += 1
+    }
+    let m = matched.len().to_f64()
+    (m / a.len().to_f64() + m / b.len().to_f64() + (m - (transposed / 2).to_f64()) / m) / 3.0
+}
+
+/// `DidYouMean::Levenshtein.distance`
+priv fn levenshtein(a: [u32], b: [u32]) -> u64 {
+    let row = [j for j in 0..=b.len()]
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let substituted = if a[i] == b[j] { diagonal } else { diagonal + 1 }
+            diagonal = row[j + 1]
+            row[j + 1] = std.num.min(substituted, std.num.min(row[j], row[j + 1]) + 1)
+        }
+    }
+    row[b.len()]
+}

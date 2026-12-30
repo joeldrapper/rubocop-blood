@@ -1,0 +1,95 @@
+namespace rn.cops.layout_leading_comment_space
+
+pub const COP_NAME: str = "Layout/LeadingCommentSpace"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutLeadingCommentSpace), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (28), 10 repo dirs (648), each Allow* option alone, all together and non-boolean truthy values on 2 repos + edge files; edge cases (shebangs and shebang continuations incl. after a disabled offense, config.ru #\\, Gemfile vs Gemfile.rb/gems.rb/.gemspec, #: #[..] #| #$$ #* #- #-- #++ #=, =begin, heredocs, __END__, CRLF, BOM, Latin-1, multibyte, tabs, \\v/\\f, it)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutLeadingCommentSpace(Box.new(Configured {
+        doxygen: options.is_on("AllowDoxygenCommentStyle"),
+        gemfile_ruby: options.is_on("AllowGemfileRubyComment"),
+        rbs_inline: options.is_on("AllowRBSInlineAnnotation"),
+        steep: options.is_on("AllowSteepAnnotation"),
+        yard_separator: options.is_on("AllowYARDCommentBlockSeparator"),
+    })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    doxygen: bool
+    gemfile_ruby: bool
+    rbs_inline: bool
+    steep: bool
+    yard_separator: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let raw = file.source.raw
+    let offenses: Vec<rn.offense.Offense> = []
+    // A `#!` is allowed on the first line, and on a line whose predecessor
+    // has an allowed one: how many lines that covers so far.
+    let shebang_lines: u64 = 0
+    for comment in rn.directives.comments.comments(file.parse) {
+        let text = comment.text(raw)
+        if !missing_space(text) { continue }
+        if text[1] == '!' {
+            if file.source.line_index().line_of(comment.begin) == shebang_lines {
+                shebang_lines += 1
+                continue
+            }
+        } else if cop.allows(text, file) || rackup_options(text, comment.begin, file) {
+            continue
+        }
+        let corrector = rn.corrector.Corrector.new(raw.len())
+        let _ = corrector.insert_after(comment.begin, comment.begin + 1, " ")
+        let offense = rn.offense.Offense.new(COP_NAME, "Missing space after `#`.", comment.begin, comment.end)
+        offenses.push(offense.corrected_with(move corrector))
+    }
+    move offenses
+}
+
+/// `/\A(?!#\+\+|#--)(#+[^#\s=])/`.
+priv fn missing_space(text: [u8]) -> bool {
+    if text.starts_with(b"#++") || text.starts_with(b"#--") { return false }
+    let hashes: u64 = 0
+    while hashes < text.len() && text[hashes] == '#' { hashes += 1 }
+    hashes > 0 && hashes < text.len() && text[hashes] != '=' && !rn.cops.util.is_space(text[hashes])
+}
+
+/// Whether an `Allow*` option accepts the comment.
+priv fn Configured.allows(cop: Configured, text: [u8], file: rn.cops.FileContext) -> bool {
+    match text[1] {
+        '*' => cop.doxygen
+        'r' => cop.gemfile_ruby && text.starts_with(b"#ruby") && is_named(file.path, "Gemfile")
+        ':' => cop.rbs_inline || cop.steep
+        '|' => cop.rbs_inline
+        '[' => cop.rbs_inline && rbs_type_arguments(text, file.source)
+        '$' => cop.steep
+        '-' => cop.yard_separator && std.slice.all(text[2..], { b => rn.cops.util.is_space(b) })
+        _ => false
+    }
+}
+
+/// `/#\[.+\]/`: a `]` with at least one character before it.
+///
+/// Upstream matches the comment in UTF-8, so a multibyte character of another
+/// encoding (Windows-31J `ゾ` is `83 5D`) never counts as a `]`.
+priv fn rbs_type_arguments(text: [u8], source: rn.source.SourceFile) -> bool {
+    if text.len() < 4 || std.bytes.find_byte_opt(text[3..], ']').is_none() { return false }
+    if std.bytes.is_ascii(text) || !source.encoding().transcodes() { return true }
+    let decoded: [u8] = source.decode_bytes(text)
+    std.bytes.find_byte_opt(decoded[3..], ']').is_some()
+}
+
+/// `rackup_config_file?`: `#\ -p 3000` on the first line of config.ru.
+priv fn rackup_options(text: [u8], begin: u64, file: rn.cops.FileContext) -> bool {
+    text[1] == '\\' && is_named(file.path, "config.ru") && file.source.line_index().line_of(begin) == 0
+}
+
+/// `File.basename(path) == name`.
+priv fn is_named(path: str, name: str) -> bool {
+    path.ends_with(name) && (path.len() == name.len() || path.byte(path.len() - name.len() - 1) == '/')
+}

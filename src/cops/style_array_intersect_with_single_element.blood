@@ -1,0 +1,242 @@
+namespace rn.cops.style_array_intersect_with_single_element
+
+pub const COP_NAME: str = "Style/ArrayIntersectWithSingleElement"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleArrayIntersectWithSingleElement), notes: "Verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.0/3.4 and Prism 3.3 variants, -a/-A acdiff (spec, rails, mastodon, sinatra, edge files: CRLF, BOM, multibyte, ISO-8859-1/binary, tabs, heredocs, comments, `&.`, numbered/it blocks, `[*]`, `%w`/`%i`/`%I`, nested clobbering); upstream has no Ruby-version gate, never reports `&.`, raises on an interpolated `%I` word." }
+
+const MSG: str = "Use `include?(element)` instead of `intersect?([element])`."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleArrayIntersectWithSingleElement(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Upstream parses with the Parser gem (not Prism's translation).
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"intersect?"]) {
+        if cop.check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
+    let (array, element) = single_element(call)?
+    let selector = call.message_loc()?
+    let (send_begin, end) = rn.shapes.send_range(call)
+    let begin = selector.start()
+    let word = Word { source: file.source, encoding: .of(file.source), whitequark: cop.whitequark, array, element }
+    let edits: Vec<rn.offense.Edit> = match word.replacement() {
+        .Text(text) => [
+            rn.offense.Edit.replace(begin, selector.end(), b"include?".to_vec()),
+            rn.offense.Edit.replace(array.location().start(), array.location().end(), move text),
+        ]
+        .Raise { class, message } => {
+            if file.enabled_lines(COP_NAME, begin, end) {
+                let (line, column) = file.source.line_index().line_col(send_begin)
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class, message })
+                return .None
+            }
+            // The corrector block, which raises, is not run where the cop is
+            // disabled.
+            []
+        }
+    }
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by(move edits)
+    // A `ClobberingError` from this correction (a nested
+    // `intersect?([x.intersect?([y])])`) is reported at the visited `send`, not
+    // at the selector the offense starts at.
+    offense.visited_at = .Some(send_begin)
+    .Some(move offense)
+}
+
+/// `single_element_intersect?`: the array and its element.
+priv fn single_element(call: prism.CallNode) -> Option<(prism.ArrayNode, prism.Node)> {
+    if call.is_safe_navigation() || call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 { return .None }
+    let array = arguments.at(0).as_array_node()?
+    if array.elements().len() != 1 { return .None }
+    let element = array.elements().at(0)
+    if element.as_splat_node() is .Some(splat) && splat.expression().is_some() { return .None }
+    .Some((array, element))
+}
+
+/// What the correction puts in place of the array.
+enum Replacement {
+    Text(Vec<u8>)
+    /// The corrector block raises this.
+    Raise { class: str, message: str }
+}
+
+/// The element of a one-element array.
+@derive(Copy)
+struct Word {
+    source: view rn.source.SourceFile
+    encoding: rn.cops.util.ruby_inspect.ValueEncoding
+    whitequark: bool
+    array: prism.ArrayNode
+    element: prism.Node
+}
+
+/// `array.percent_literal? ? element.value.inspect : element.source`.
+priv fn Word.replacement(word: Word) -> Replacement needs { prism.C, std.sys.Env } {
+    let percent = word.array.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"%")
+    if !percent { return .Text(word.buffer_text(word.element.location())) }
+    if word.element.as_symbol_node() is .Some(symbol) {
+        return .Text(word.value(symbol.unescaped(), symbol.is_forced_utf8_encoding(), symbol.content_loc(), 0).sym_inspect())
+    }
+    if word.element.as_string_node() is .Some(string) { return .Text(word.string_value(string, 0).inspect()) }
+    if word.element.as_interpolated_string_node() is .Some(string) {
+        return match word.interpolated_value(string) {
+            .Ok(value) => .Text(value.inspect())
+            .Err(message) => .Raise { class: "Encoding::CompatibilityError", message }
+        }
+    }
+    // `element.value` on a `dsym`.
+    .Raise { class: "NoMethodError", message: "undefined method `value' for an instance of RuboCop::AST::Node" }
+}
+
+/// A `str` or `sym` value as upstream's Ruby string holds it.
+struct Value {
+    bytes: Vec<u8>
+    /// ASCII-8BIT (else UTF-8).
+    binary: bool
+}
+
+priv fn Value.encoding(value: Value) -> rn.cops.util.ruby_inspect.ValueEncoding { if value.binary { .Binary } else { .Utf8 } }
+
+priv fn Value.inspect(value: Value) -> Vec<u8> needs { std.sys.Env } { rn.cops.util.ruby_inspect.str_inspect(value.bytes, value.encoding()) }
+
+/// `inspect` of the value of a `sym`.
+priv fn Value.sym_inspect(value: Value) -> Vec<u8> needs { std.sys.Env } { rn.cops.util.ruby_inspect.sym_inspect(value.bytes, value.encoding()) }
+
+/// `DstrNode#value`: the `value` of each `str` child and the source of any
+/// other (in the buffer's encoding), `join`ed.
+priv fn Word.interpolated_value(word: Word, string: prism.InterpolatedStringNode) -> Result<Value, str> needs { prism.C } {
+    let joined: Option<Value> = .None
+    let index: u64 = 0
+    for part in string.parts().iter() {
+        let value = match part.as_string_node() {
+            .Some(string) => {
+                index += 1
+                word.string_value(string, index - 1)
+            }
+            .None => Value { bytes: word.buffer_text(interpolation_range(part)), binary: word.is_binary() }
+        }
+        joined = .Some(match joined {
+            .Some(before) => join(move before, move value)?
+            .None => move value
+        })
+    }
+    .Ok(joined ?? Value { bytes: [], binary: word.is_binary() })
+}
+
+/// Parser's child of `#@x` is the variable itself.
+priv fn interpolation_range(part: prism.Node) -> prism.Location {
+    match part.as_embedded_variable_node() {
+        .Some(embedded) => embedded.variable().location()
+        .None => part.location()
+    }
+}
+
+/// `before << value` as `Array#join` appends: the result keeps the encoding of
+/// `before` unless only `value` has non-ASCII bytes; both having them in
+/// different encodings raises.
+priv fn join(move before: Value, move value: Value) -> Result<Value, str> {
+    let joined = move before
+    if joined.binary != value.binary && !std.bytes.is_ascii(value.bytes) {
+        if !std.bytes.is_ascii(joined.bytes) {
+            return .Err("incompatible character encodings: ${encoding_name(joined.binary)} and ${encoding_name(value.binary)}")
+        }
+        joined.binary = value.binary
+    }
+    joined.bytes.push_bytes(value.bytes)
+    .Ok(move joined)
+}
+
+priv fn encoding_name(binary: bool) -> str { if binary { "ASCII-8BIT" } else { "UTF-8" } }
+
+/// `Range#source` as upstream's buffer holds it.
+priv fn Word.buffer_text(word: Word, range: prism.Location) -> Vec<u8> {
+    let text: Vec<u8> = []
+    word.source.buffer_bytes(range.start(), range.end(), mut text)
+    move text
+}
+
+priv fn Word.is_binary(word: Word) -> bool { word.source.encoding().is_binary() }
+
+priv fn Word.string_value(word: Word, string: prism.StringNode, index: u64) -> Value needs { prism.C } {
+    word.value(string.unescaped(), string.is_forced_utf8_encoding(), string.content_loc(), index)
+}
+
+/// The value of the element's `index`th `str` part (0 for a plain word), which
+/// Prism unescapes to `unescaped` from `content`.
+priv fn Word.value(word: Word, unescaped: [u8], forced_utf8: bool, content: prism.Location, index: u64) -> Value needs { prism.C } {
+    if std.bytes.is_ascii(unescaped) { return Value { bytes: unescaped.to_vec(), binary: word.is_binary() } }
+    match word.encoding {
+        .Utf8 => Value { bytes: unescaped.to_vec(), binary: false }
+        // The Parser gem's `\u` escape appends a UTF-8 string to the (so far
+        // ASCII-only) binary buffer.
+        .Binary => Value { bytes: unescaped.to_vec(), binary: !(word.whitequark && forced_utf8) }
+        .Transcoded(_) => Value { bytes: word.transcoded(unescaped, forced_utf8, content, index), binary: false }
+    }
+}
+
+priv fn Word.transcoded(word: Word, unescaped: [u8], forced_utf8: bool, content: prism.Location, index: u64) -> Vec<u8> needs { prism.C } {
+    let raw = content.as_slice()
+    // No escapes: the characters, transcoded.
+    if raw == unescaped { return word.utf8_text(content) }
+    // Every non-ASCII byte is an escape's (Ruby allows a `\u` escape only
+    // beside ASCII characters here).
+    if forced_utf8 || std.bytes.is_ascii(raw) { return unescaped.to_vec() }
+    word.reparse(index) ?? std.bytes.of_str(word.source.decode_bytes(unescaped))
+}
+
+priv fn Word.utf8_text(word: Word, range: prism.Location) -> Vec<u8> { std.bytes.of_str(word.source.text(range.start(), range.end())) }
+
+/// The value of a `str` part with both literal non-ASCII characters and byte
+/// escapes (`%W[é\xE9]` in ISO-8859-1): Parser unescapes the word's UTF-8
+/// buffer text, as Prism does when it parses (as UTF-8) the whole word, each
+/// interpolation emptied to `#{}`, in the array's delimiters. A part alone would
+/// not do: nested delimiters pair up across the word (`%W[[#{x}]é\xE9]`).
+priv fn Word.reparse(word: Word, index: u64) -> Option<Vec<u8>> needs { prism.C } {
+    let text = word.array.opening_loc()?.as_slice().to_vec()
+    if word.element.as_interpolated_string_node() is .Some(string) {
+        for part in string.parts().iter() {
+            match part.as_string_node() {
+                .Some(part) => text.push_bytes(word.utf8_text(part.content_loc()))
+                .None => text.push_bytes(b"#{}")
+            }
+        }
+    } else if word.element.as_string_node() is .Some(string) {
+        text.push_bytes(word.utf8_text(string.content_loc()))
+    } else {
+        text.push_bytes(word.utf8_text(word.element.as_symbol_node()?.content_loc()))
+    }
+    text.push_bytes(word.array.closing_loc()?.as_slice())
+
+    let parse = prism.parse_latest(text)
+    if !parse.errors().is_empty() { return .None }
+    let elements = parse.node().as_program_node()?.statements().body().first()?.as_array_node()?.elements()
+    if elements.len() != 1 { return .None }
+    let element = elements.at(0)
+    if element.as_interpolated_string_node() is .Some(string) {
+        let skip = index
+        for part in string.parts().iter() {
+            let .Some(part) = part.as_string_node() else { continue }
+            if skip == 0 { return .Some(part.unescaped().to_vec()) }
+            skip -= 1
+        }
+        return .None
+    }
+    if index != 0 { return .None }
+    if element.as_string_node() is .Some(string) { return .Some(string.unescaped().to_vec()) }
+    .Some(element.as_symbol_node()?.unescaped().to_vec())
+}

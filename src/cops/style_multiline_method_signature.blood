@@ -1,0 +1,119 @@
+namespace rn.cops.style_multiline_method_signature
+
+pub const COP_NAME: str = "Style/MultilineMethodSignature"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMultilineMethodSignature), notes: "Native offenses and autocorrect; 0 diffs on repos, spec suite, -a/-A (repos + mini corpus) and Layout/LineLength Max/Enabled configs (int, float, nil, false, disabled, pending)." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMultilineMethodSignature(Box.new(Configured { max_line_length: max_line_length(config)? })))
+}
+
+/// `max_line_length`: `nil` when `Layout/LineLength` is disabled.
+priv fn max_line_length(config: rn.config.config.Config) -> Result<Option<f64>, str> {
+    if !config.cop_enabled_in_config("Layout/LineLength") { return .Ok(.None) }
+    match config.for_cop_owned("Layout/LineLength").get("Max") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => .Ok(.Some(120.0))
+        .Some(.Int(max)) => .Ok(.Some(max.to_f64()))
+        .Some(.Float(max)) if max.is_finite() => .Ok(.Some(max))
+        .Some(other) => .Err("unsupported Layout/LineLength Max ${other.inspect()}")
+    }
+}
+
+@derive(Copy)
+pub struct Configured {
+    max_line_length: Option<f64>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(signature) = Signature.multiline(nodes.node(id), file.source) else { continue }
+        if cop.max_line_length is .Some(max) && signature.corrected_width().to_f64() > max { continue }
+        let offense = rn.offense.Offense.new(COP_NAME, "Avoid multi-line method signatures.", signature.begin, nodes.node(id).location().end())
+        offense.correctable = true
+        if signature.autocorrect() is .Ok(corrector) { offense = offense.corrected_with(move corrector) }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// The head of a def whose parenthesized parameters span lines, though no
+/// single parameter does.
+struct Signature {
+    source: view rn.source.SourceFile
+    begin: u64
+    keyword_end: u64
+    open: prism.Location
+    close: prism.Location
+    /// In source order.
+    parameters: Vec<prism.Location>
+}
+
+priv fn Signature.multiline(node: prism.Node, source: rn.source.SourceFile) -> Option<Signature> {
+    let method = node.as_def_node()?
+    let parameters = method.parameters()?
+    let (open, close) = (method.lparen_loc()?, method.rparen_loc()?)
+    let begin = node.location().start()
+    let lines = source.line_index()
+    if lines.line_of(begin) == lines.line_of(close.end()) { return .None }
+    let locations = child_locations(parameters.as_node())
+    if locations.is_empty() || locations.any({ at => lines.line_of(at.start()) != lines.line_of(at.end()) }) { return .None }
+    .Some(Signature { source, begin, keyword_end: method.def_keyword_loc().end(), open, close, parameters: move locations })
+}
+
+priv fn child_locations(node: prism.Node) -> Vec<prism.Location> {
+    let locations: Vec<prism.Location> = []
+    let at = node.index() + 1
+    while at < node.end() {
+        locations.push(node.t.at(at).location())
+        at = node.t.at(at).end()
+    }
+    move locations
+}
+
+/// Where the one-line signature would end: its column, and the length of
+/// `definition_width`'s `gsub(/\s+/, ' ')`.
+priv fn Signature.corrected_width(signature: Signature) -> u64 {
+    let text = signature.source.text(signature.begin, signature.close.end())
+    let width = rn.cops.util.column(signature.source, signature.begin)
+    let after_space = false
+    for byte in std.bytes.of_str(text) {
+        let is_space = rn.cops.util.is_space(byte)
+        let is_continuation = byte & 0xc0 == 0x80
+        if !is_continuation && !(is_space && after_space) { width += 1 }
+        after_space = is_space
+    }
+    width
+}
+
+priv fn Signature.autocorrect(signature: Signature) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let source = signature.source
+    let (open, close) = (signature.open, signature.close)
+    let lines = source.line_index()
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let joined = std.text.join([source.text(at.start(), at.end()).clone() for at in signature.parameters], ", ")
+
+    let close_line = lines.line_of(close.end())
+    let last_line = strip(source.line_text(close_line))
+    if last_line.starts_with(")") {
+        joined.push(last_line)
+        let next_line = if close_line + 1 < lines.line_count() { lines.line_start(close_line + 1) } else { source.raw.len() }
+        corrector.remove(lines.line_start(close_line), next_line)?
+    }
+
+    let begin = rn.cops.util.range_help.space_left(source.raw, signature.parameters[0].start())
+    let end = signature.parameters[signature.parameters.len() - 1].end()
+    if lines.line_of(begin) != lines.line_of(signature.begin) {
+        let name = strip(source.text(signature.keyword_end, open.start()))
+        corrector.replace(signature.keyword_end, open.start(), " ${name}")?
+    }
+    corrector.remove(begin, end)?
+    corrector.insert_after(open.start(), open.end(), joined)?
+    .Ok(move corrector)
+}
+
+/// Ruby's `String#strip` (whitespace and NUL at both ends).
+priv fn strip(text: str) -> str { std.text.trim_bytes(text, { byte => rn.cops.util.is_space(byte) || byte == 0 }) }

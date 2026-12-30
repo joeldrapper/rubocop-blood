@@ -1,0 +1,616 @@
+namespace rn.cops.lint_duplicate_methods
+
+pub const COP_NAME: str = "Lint/DuplicateMethods"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintDuplicateMethods), notes: "one pass over Prism with the Parser ancestors and parents rebuilt; `def Const.x` s-expression keys from the shared Parser lowering; names transcoded like Parser's UTF-8 buffer (raw bytes in binary sources); UseProjectIndex and non-array DelegatingMethods go to the bridge. Verified 0 diffs: spec corpus (328 offenses), 5 repos own and default config, 8 option variants (ActiveSupportExtensionsEnabled, DelegatingMethods custom/empty/without AS, AllowedCrossFilePaths, TargetRubyVersion 3.4, parser_prism 3.3), stdlib and installed gems, every corpus file doubled (rails, discourse, mastodon, stdlib, gems; about 142k offenses each at 2.7, 3.4, 3.4 with AS and parser_prism 3.3), and edge files at 2.7, 3.3 (both engines) and 3.4 (alias/alias_method, attr_*, def_delegator(s), delegate to:/prefix:, visibility wrappers, self. and class << self, reopened and :: nested scopes, if/unless/case/rescue/ensure, anonymous Class/Module.new scope ids, numblock/itblock, ~@/!@ names, CRLF, BOM, Latin-1, Shift_JIS, CP1252 and EUC-JP names as transcoded UTF-8, binary-source names as raw bytes, US-ASCII and UTF-8 locales)" }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    if config.is_on_for_all_cops("UseProjectIndex") { return .Err("AllCops: UseProjectIndex") }
+    let engine = rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config)
+    .Ok(.LintDuplicateMethods(Box.new(Configured {
+        delegating: if config.is_on_for_all_cops("ActiveSupportExtensionsEnabled") { delegating_methods(options)? } else { [] },
+        engine,
+        whitequark: config.parser_engine() == "parser_whitequark",
+        has_numblocks: config.target_ruby_version() >= 2.7,
+        has_itblocks: config.it_block(),
+    })))
+}
+
+
+priv fn delegating_methods(options: rn.config.config.CopConfig) -> Result<Vec<str>, str> {
+    match options.get("DelegatingMethods") {
+        .None => .Ok(["delegate"])
+        .Some(.Array(items)) => {
+            let methods: Vec<str> = []
+            for item in items { if item.as_str() is .Some(method) { methods.push(method.to_owned()) } }
+            .Ok(move methods)
+        }
+        .Some(_) => .Err("DelegatingMethods is not an array")
+    }
+}
+
+pub struct Configured {
+    /// `DelegatingMethods`, which only count with Active Support's extensions.
+    delegating: Vec<str>
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+    whitequark: bool
+    /// Whether a block with `_1` is a `numblock`, and one with `it` an `itblock`.
+    has_numblocks: bool
+    has_itblocks: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let nodes = file.nodes()
+    let known = Known { first: Map.new(), in_rescue: Set.new(), in_ensure: Set.new(), offenses: [] }
+    let scope = cop.scope(nodes, 0, file.source)
+    for id in nodes.ids_of_any([.DefNode, .AliasMethodNode, .CallNode]) {
+        let node = nodes.node(id)
+        let .Some(definition) = cop.definition(node, file.source) else { continue }
+        // Upstream sees the `block` of a macro call as an ancestor of its `send`.
+        let innermost = if cop.is_plain_block(node) { id } else { nodes.parent(id) ?? 0 }
+        if scope.innermost != innermost { scope = cop.scope(nodes, innermost, file.source) }
+        if scope.is_conditional && !definition.is_accessor { continue }
+        if definition.receiver is .Some(receiver) {
+            if cop.receiver_owner(scope, receiver, node, file) is .Some(owner) { known.add(scope, owner, definition, file) }
+        } else if scope.instance is .Some(owner) {
+            known.add(scope, owner, definition, file)
+        }
+    }
+    move known.offenses
+}
+
+/// A node that defines methods.
+struct Definition {
+    names: Vec<str>
+    /// The receiver of a `defs`.
+    receiver: Option<prism.Node>
+    /// Whether it is an `attr_reader` or the like, which counts in a condition too.
+    is_accessor: bool
+    begin: u64
+    end: u64
+}
+
+priv fn Configured.definition(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<Definition> needs { prism.C } {
+    if node.as_call_node() is .Some(call) {
+        if call.receiver().is_some() || call.is_safe_navigation() { return .None }
+        let method = call.name().as_slice()
+        if !is_macro(method) && !cop.is_delegating(method) { return .None }
+        let names = cop.macro_names(method, rn.cops.util.arguments.all(call), source)
+        if names.is_empty() { return .None }
+        let (begin, end) = rn.shapes.send_range(call)
+        return .Some(Definition { names, receiver: .None, is_accessor: is_accessor(method), begin, end })
+    }
+    if node.as_def_node() is .Some(method) {
+        let name = method.name_loc()
+        return .Some(Definition { names: [text(name.as_slice(), source)], receiver: method.receiver(), is_accessor: false, begin: method.def_keyword_loc().start(), end: name.end() })
+    }
+    let alias_node = node.as_alias_method_node()?
+    let name = cop.alias_name(alias_node.new_name(), source)?
+    if name == cop.alias_name(alias_node.old_name(), source)? { return .None }
+    .Some(Definition { names: [name], receiver: .None, is_accessor: false, begin: node.location().start(), end: node.location().end() })
+}
+
+/// Source text as upstream holds it, in UTF-8. The bytes of a binary source are
+/// spelled, so that different names stay different.
+priv fn text(bytes: [u8], source: rn.source.SourceFile) -> str {
+    if source.encoding().transcodes() { source.decode_bytes(bytes).clone() } else { rn.rstring.spell(bytes) }
+}
+
+/// The name in an `alias`. The Parser gem keeps a bare `~@` or `!@` as written,
+/// where Prism names it `~` or `!`.
+priv fn Configured.alias_name(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<str> needs { prism.C } {
+    if cop.whitequark && node.as_symbol_node() is .Some(name) && name.opening_loc().is_none() { return .Some(text(name.content_loc().as_slice(), source)) }
+    symbol_value(node, source)
+}
+
+/// The value of a Parser `sym`.
+priv fn symbol_value(node: prism.Node, source: rn.source.SourceFile) -> Option<str> needs { prism.C } {
+    let symbol = node.as_symbol_node()?
+    if rn.cops.util.parser_literal.is_dsym(symbol) { return .None }
+    .Some(rn.rstring.spell(rn.cops.util.parser_literal.literal_value(node, symbol.unescaped(), source)))
+}
+
+/// `({sym str} $_)`
+priv fn literal_name(node: prism.Node, source: rn.source.SourceFile) -> Option<str> needs { prism.C } {
+    let .Some(string) = node.as_string_node() else { return symbol_value(node, source) }
+    if !rn.cops.util.parser_literal.is_str(string) { return .None }
+    .Some(rn.rstring.spell(rn.cops.util.parser_literal.literal_value(node, string.unescaped(), source)))
+}
+
+priv fn literal_names(nodes: [prism.Node], source: rn.source.SourceFile) -> Option<Vec<str>> needs { prism.C } {
+    let names: Vec<str> = []
+    for node in nodes { names.push(literal_name(node, source)?) }
+    .Some(move names)
+}
+
+priv fn is_macro(method: [u8]) -> bool { method == b"alias_method" || is_accessor(method) || is_delegator(method) || is_delegators(method) }
+
+priv fn is_accessor(method: [u8]) -> bool { method == b"attr_reader" || method == b"attr_writer" || method == b"attr_accessor" || method == b"attr" }
+
+priv fn is_delegator(method: [u8]) -> bool { method == b"def_delegator" || method == b"def_instance_delegator" }
+
+priv fn is_delegators(method: [u8]) -> bool { method == b"def_delegators" || method == b"def_instance_delegators" }
+
+priv fn Configured.is_delegating(cop: Configured, method: [u8]) -> bool {
+    for name in cop.delegating { if std.bytes.of_str(name) == method { return true } }
+    false
+}
+
+/// The names of the methods that a macro with these arguments defines.
+priv fn Configured.macro_names(cop: Configured, method: [u8], arguments: [prism.Node], source: rn.source.SourceFile) -> Vec<str> needs { prism.C } {
+    let count = arguments.len()
+    if count == 0 { return [] }
+    if is_accessor(method) { return accessor_names(method, arguments, source) }
+    if method == b"alias_method" && count == 2 && symbol_value(arguments[0], source) is .Some(name) && symbol_value(arguments[1], source) is .Some(original) {
+        return if name == original { [] } else { [name] }
+    }
+    if cop.is_delegating(method) && delegated_names(arguments, source) is .Some(names) { return move names }
+    if is_delegator(method) && (count == 2 || count == 3) && literal_names(arguments, source) is .Some(names) { return [names[count - 1].clone()] }
+    if is_delegators(method) && count >= 2 && literal_names(arguments, source) is .Some(names) { return [name.clone() for name in names[1..]] }
+    []
+}
+
+priv fn accessor_names(method: [u8], arguments: [prism.Node], source: rn.source.SourceFile) -> Vec<str> needs { prism.C } {
+    // `attr :name, true` defines a writer too.
+    let is_attr = method == b"attr"
+    let is_writable = if is_attr { arguments.len() == 2 && arguments[1].kind() == .TrueNode } else { method != b"attr_reader" }
+    let names: Vec<str> = []
+    for argument in if is_attr { arguments[..1] } else { arguments } {
+        let .Some(name) = symbol_value(argument, source) else { continue }
+        if method != b"attr_writer" { names.push(name.clone()) }
+        if is_writable { names.push("${name}=") }
+    }
+    move names
+}
+
+/// `delegate_args`, `(send nil? _ ({sym str} $_)+ (hash <(pair (sym :to) {sym str}) ...>))`,
+/// with the prefix.
+priv fn delegated_names(arguments: [prism.Node], source: rn.source.SourceFile) -> Option<Vec<str>> needs { prism.C } {
+    let last = arguments.len() - 1
+    if last == 0 { return .None }
+    let options = rn.shapes.hash_elements(arguments[last])?
+    if ![value for value in option_values(options, "to", source) if literal_name(value, source).is_some()].is_empty() {
+        let names = literal_names(arguments[..last], source)?
+        let .Some(prefix) = delegate_prefix(options, source) else { return .Some(move names) }
+        return .Some(["${prefix}_${name}" for name in names])
+    }
+    .None
+}
+
+/// `delegate_prefix`
+priv fn delegate_prefix(options: prism.NodeList, source: rn.source.SourceFile) -> Option<str> needs { prism.C } {
+    let prefixes = option_values(options, "prefix", source)
+    if prefixes.is_empty() { return .None }
+    if prefixes[0].kind() == .TrueNode { literal_name(option_values(options, "to", source)[0], source) } else { literal_name(prefixes[0], source) }
+}
+
+priv fn option_values(options: prism.NodeList, key: str, source: rn.source.SourceFile) -> Vec<prism.Node> needs { prism.C } {
+    let values: Vec<prism.Node> = []
+    for option in options.iter() { if option.as_assoc_node() is .Some(pair) && symbol_value(pair.key(), source) is .Some(name) && name == key { values.push(pair.value()) } }
+    move values
+}
+
+/// Where definitions are: those with the same innermost ancestor share it.
+struct Scope {
+    innermost: u32
+    /// The ancestors of the definitions, innermost first.
+    ancestors: Vec<prism.Node>
+    is_conditional: bool
+    /// The name of the method that the definitions are in, with a dot.
+    method: str
+    /// Whose methods a `def` and a `def self.` define, where upstream can tell.
+    instance: Option<Owner>
+    singleton: Option<Owner>
+}
+
+struct Owner {
+    /// What comes before the name of a method: `A::B#`.
+    prefix: str
+    /// What tells an anonymous class from others, in the key of a method.
+    suffix: str
+}
+
+priv fn Configured.scope(cop: Configured, nodes: rn.cops.nodes.NodeIndex, innermost: u32, source: rn.source.SourceFile) -> Scope {
+    let ancestors: Vec<prism.Node> = []
+    if is_visible(nodes, innermost) { ancestors.push(nodes.node(innermost)) }
+    for id in nodes.ancestors(innermost) { if is_visible(nodes, id) { ancestors.push(nodes.node(id)) } }
+    let is_conditional = false
+    let method: Option<str> = .None
+    for ancestor in ancestors {
+        match ancestor.kind() {
+            .IfNode | .UnlessNode | .CaseNode | .CaseMatchNode => { is_conditional = true }
+            .DefNode => { if method.is_none() && ancestor.as_def_node() is .Some(def_node) { method = .Some("${text(def_node.name_loc().as_slice(), source)}.") } }
+            _ => {}
+        }
+    }
+    let (instance, singleton) = cop.owners(ancestors, source)
+    Scope { innermost, ancestors, is_conditional, method: method ?? "", instance, singleton }
+}
+
+/// Whether the node may be Parser's too, or lists the nodes that are.
+priv fn is_visible(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    nodes.entered(id) || nodes.kind(id) == .StatementsNode || nodes.kind(id) == .ArgumentsNode
+}
+
+/// The owners of the methods that `def x` and `def self.x` define.
+priv fn Configured.owners(cop: Configured, ancestors: [prism.Node], source: rn.source.SourceFile) -> (Option<Owner>, Option<Owner>) {
+    if cop.parent_module_name(ancestors, source) is .Some(name) { return (.Some(owner(humanize_scope(name))), .Some(owner("${name}."))) }
+    let singleton_class: Option<prism.SingletonClassNode> = .None
+    for ancestor in ancestors {
+        singleton_class = ancestor.as_singleton_class_node()
+        if singleton_class.is_some() { break }
+    }
+    if cop.anonymous_class_block(ancestors) is .Some(i) {
+        let name = qualified_name(cop.parent_module_name(ancestors[i + 1..], source), "Object")
+        let suffix = match cop.anonymous_block_id(ancestors, i, source) {
+            .Some(id) => "@${id}"
+            .None => ""
+        }
+        let instance = if singleton_class.is_some() { "#<Class:${name}>" } else { name.clone() }
+        return (.Some(Owner { prefix: humanize_scope(instance), suffix: suffix.clone() }), .Some(Owner { prefix: "${name}.", suffix }))
+    }
+    // `found_sclass_method`: the subject is a `send`.
+    if singleton_class is .Some(class) && class.expression().as_call_node() is .Some(subject) && !subject.is_safe_navigation() && rn.shapes.literal_block(subject).is_none() {
+        return (.Some(owner("${text(subject.name().as_slice(), source)}.")), .None)
+    }
+    (.None, .None)
+}
+
+priv fn owner(move prefix: str) -> Owner { Owner { prefix, suffix: "" } }
+
+/// `qualified_name`, where the namespace of `name` is part of it.
+priv fn qualified_name(enclosing: Option<str>, name: str) -> str {
+    let enclosing = enclosing ?? ""
+    if enclosing == "Object" { name.clone() } else { "${enclosing}::${name}" }
+}
+
+/// `humanize_scope`: the first match of
+/// `/(?:(?<name>.*)::)#<Class:\k<name>>|#<Class:(?<name>.*)>(?:::)?/` becomes
+/// `name.`, and a scope that does not end with a dot gets a `#`.
+priv fn humanize_scope(scope: str) -> str {
+    let name = if scope.contains("#<Class:") { without_singleton(scope) } else { scope.clone() }
+    if name.ends_with(".") { name } else { "${name}#" }
+}
+
+priv fn without_singleton(scope: str) -> str {
+    let begin: u64 = 0
+    while begin < scope.len() {
+        let line_end = begin
+        while line_end < scope.len() && scope.byte(line_end) != '\n' { line_end += 1 }
+        for back in 0..=line_end - begin {
+            let end = line_end - back
+            if !scope.matches_at(end, "::#<Class:") { continue }
+            let name = scope[begin..end]
+            if scope.matches_at(end + 10, "${name}>") { return "${scope[..end]}.${scope[end + 11 + name.len()..]}" }
+        }
+        if scope.matches_at(begin, "#<Class:") && std.bytes.rfind_byte(scope[begin + 8..line_end], '>') is .Some(length) {
+            let end = begin + 8 + length
+            return "${scope[..begin]}${scope[begin + 8..end]}.${scope[if scope.matches_at(end + 1, "::") { end + 3 } else { end + 1 }..]}"
+        }
+        begin += 1
+        while begin < scope.len() && scope.byte(begin) & 0xc0 == 0x80 { begin += 1 }
+    }
+    scope.clone()
+}
+
+/// `Node#parent_module_name` of a node with these ancestors.
+priv fn Configured.parent_module_name(cop: Configured, ancestors: [prism.Node], source: rn.source.SourceFile) -> Option<str> {
+    let names: Vec<str> = []
+    for i in 0..ancestors.len() {
+        let node = ancestors[i]
+        if cop.defined_module(node) is .Some(module) {
+            names.push(module.full_name(source))
+        } else if node.as_singleton_class_node() is .Some(class) {
+            let subject = class.expression()
+            if const_name(subject, source) is .Some(name) {
+                names.push("#<Class:${name}>")
+            } else if subject.kind() == .SelfNode {
+                names.push("#<Class:${cop.parent_module_name(ancestors[i + 1..], source) ?? ""}>")
+            } else {
+                return .None
+            }
+        } else if cop.is_plain_block(node) {
+            if node.as_call_node() is .Some(call) && call.name().as_slice() == b"class_eval" {
+                if call.receiver() is .Some(receiver) { names.push(const_name(receiver, source)?) }
+            } else if !cop.is_assigned_module_block(ancestors, i) {
+                return .None
+            }
+        }
+    }
+    if names.is_empty() { return .Some("Object") }
+    names.reverse()
+    .Some(std.text.join(names, "::"))
+}
+
+/// The constant that a `class`, `module` or `casgn` defines as a module.
+@derive(Copy)
+struct Module {
+    name: [u8]
+    /// The constant, if it has a namespace, which may be the `cbase`.
+    path: Option<prism.ConstantPathNode>
+}
+
+/// `defined_module0`
+priv fn Configured.defined_module(cop: Configured, node: prism.Node) -> Option<Module> {
+    match node.kind() {
+        .ClassNode => module(node.as_class_node()?.constant_path())
+        .ModuleNode => module(node.as_module_node()?.constant_path())
+        .ConstantWriteNode => {
+            let write = node.as_constant_write_node()?
+            if cop.is_new_module(write.value()) { .Some(Module { name: write.name().as_slice(), path: .None }) } else { .None }
+        }
+        .ConstantPathWriteNode => {
+            let write = node.as_constant_path_write_node()?
+            if cop.is_new_module(write.value()) { module(write.target().as_node()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn module(constant: prism.Node) -> Option<Module> {
+    if constant.as_constant_read_node() is .Some(constant) { return .Some(Module { name: constant.name().as_slice(), path: .None }) }
+    let path = constant.as_constant_path_node()?
+    .Some(Module { name: short_name(path), path: .Some(path) })
+}
+
+priv fn short_name(path: prism.ConstantPathNode) -> [u8] {
+    match path.name() {
+        .Some(name) => name.as_slice()
+        .None => b""
+    }
+}
+
+priv fn Module.full_name(module: Module, source: rn.source.SourceFile) -> str {
+    match module.path {
+        .Some(path) => path_name(path, source)
+        .None => text(module.name, source)
+    }
+}
+
+/// `Node#const_name`
+priv fn const_name(node: prism.Node, source: rn.source.SourceFile) -> Option<str> {
+    if node.as_constant_read_node() is .Some(constant) { return .Some(text(constant.name().as_slice(), source)) }
+    .Some(path_name(node.as_constant_path_node()?, source))
+}
+
+priv fn path_name(path: prism.ConstantPathNode, source: rn.source.SourceFile) -> str {
+    let name = text(short_name(path), source)
+    match path.parent() {
+        .Some(parent) => "${const_name(parent, source) ?? ""}::${name}"
+        .None => name
+    }
+}
+
+/// Whether the value of a constant is `Class.new` or `Module.new`, with or
+/// without a `block`.
+priv fn Configured.is_new_module(cop: Configured, value: prism.Node) -> bool {
+    let .Some(call) = value.as_call_node() else { return false }
+    if call.is_safe_navigation() || call.name().as_slice() != b"new" { return false }
+    if !(call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"Class", b"Module"])) { return false }
+    rn.shapes.literal_block(call).is_none() || cop.is_plain_block(value)
+}
+
+priv fn Configured.is_plain_block(cop: Configured, node: prism.Node) -> bool { rn.cops.util.blocks.is_plain_block(node, cop.has_numblocks, cop.has_itblocks) }
+
+/// `(block (send (const _ {:Class :Module}) :new ...) ...)`
+priv fn Configured.is_new_module_block(cop: Configured, node: prism.Node) -> bool { cop.new_block_class(node) is .Some(name) && (name == b"Class" || name == b"Module") }
+
+/// The name of the constant whose `new` the node calls with a `block`.
+priv fn Configured.new_block_class(cop: Configured, node: prism.Node) -> Option<[u8]> {
+    let call = node.as_call_node()?
+    if call.is_safe_navigation() || call.name().as_slice() != b"new" || !cop.is_plain_block(node) { return .None }
+    .Some(module(call.receiver()?)?.name)
+}
+
+/// `new_class_or_module_block?`: `^(casgn _ _ (block (send (const _ {:Class :Module}) :new) ...))`
+priv fn Configured.is_assigned_module_block(cop: Configured, ancestors: [prism.Node], i: u64) -> bool {
+    cop.is_new_module_block(ancestors[i]) && ancestors[i].as_call_node() is .Some(call) && call.arguments().is_none() && parser_parent(ancestors, i) is .ConstantAssignment
+}
+
+/// `anonymous_class_block`: which ancestor is the `Class.new` or `Module.new` block
+/// that the definitions are in.
+priv fn Configured.anonymous_class_block(cop: Configured, ancestors: [prism.Node]) -> Option<u64> {
+    let i = ancestors.find_index({ ancestor => cop.is_plain_block(ancestor) })?
+    if !cop.is_new_module_block(ancestors[i]) || parser_parent(ancestors, i) is .LocalAssignment { return .None }
+    for ancestor in ancestors { if ancestor.as_singleton_class_node() is .Some(class) && class.expression().kind() != .SelfNode { return .None } }
+    .Some(i)
+}
+
+/// `anon_block_scope_id`
+priv fn Configured.anonymous_block_id(cop: Configured, ancestors: [prism.Node], i: u64, source: rn.source.SourceFile) -> Option<str> {
+    let block = ancestors[i]
+    let start = "\0${block.location().start()}"
+    match parser_parent(ancestors, i) {
+        .Other | .LocalAssignment | .Begin { in_block: false } => .None
+        .Begin { in_block: true } | .ConstantAssignment | .InstanceAssignment => .Some(start)
+        .Method { receiver, name, is_call } => {
+            let is_class_argument = is_call && cop.new_block_class(block) is .Some(class) && class == b"Class"
+            if !is_class_argument && receiver is .Some(receiver) && !cop.is_new_module_block(receiver) {
+                return .Some("${text(receiver.location().as_slice(), source)}.${text(name, source)}")
+            }
+            .Some(start)
+        }
+    }
+}
+
+/// The parent that Parser has for a node.
+@derive(Copy)
+enum Parent {
+    Other
+    LocalAssignment
+    InstanceAssignment
+    ConstantAssignment
+    /// A `begin`, and whether its own parent is a block.
+    Begin { in_block: bool }
+    /// A block, by its call, a `send` or a `def`.
+    Method { receiver: Option<prism.Node>, name: [u8], is_call: bool }
+}
+
+/// The Parser parent of `ancestors[i]`.
+priv fn parser_parent(ancestors: [prism.Node], i: u64) -> Parent {
+    if i + 1 >= ancestors.len() { return .Other }
+    let parent = ancestors[i + 1]
+    match parent.kind() {
+        .StatementsNode => statements_parent(ancestors, i + 1)
+        .ArgumentsNode => if i + 2 < ancestors.len() { call_parent(ancestors[i + 2]) } else { .Other }
+        .CallNode => if parent.as_call_node() is .Some(call) && call.receiver() is .Some(receiver) && receiver.index() == ancestors[i].index() { call_parent(parent) } else { .Other }
+        .LocalVariableWriteNode => .LocalAssignment
+        .InstanceVariableWriteNode => .InstanceAssignment
+        .ConstantWriteNode | .ConstantPathWriteNode => .ConstantAssignment
+        .DefNode => def_parent(parent)
+        _ => .Other
+    }
+}
+
+priv fn call_parent(node: prism.Node) -> Parent {
+    let .Some(call) = node.as_call_node() else { return .Other }
+    .Method { receiver: call.receiver(), name: call.name().as_slice(), is_call: true }
+}
+
+priv fn def_parent(node: prism.Node) -> Parent {
+    let .Some(method) = node.as_def_node() else { return .Other }
+    .Method { receiver: method.receiver(), name: method.name_loc().as_slice(), is_call: false }
+}
+
+/// The Parser parent of what is in the statements `ancestors[i]`: a `begin` if
+/// they are several, or else what they are in.
+priv fn statements_parent(ancestors: [prism.Node], i: u64) -> Parent {
+    if i + 1 >= ancestors.len() { return .Other }
+    let is_list = ancestors[i].as_statements_node() is .Some(statements) && statements.body().len() > 1
+    let owner = ancestors[i + 1]
+    match owner.kind() {
+        .BlockNode | .LambdaNode => if is_list { .Begin { in_block: true } } else { block_parent(ancestors, i + 1) }
+        .DefNode => if is_list { .Begin { in_block: false } } else { def_parent(owner) }
+        .ParenthesesNode => .Begin { in_block: is_in_block(ancestors, i + 1) }
+        .EmbeddedStatementsNode => .Begin { in_block: false }
+        .BeginNode => {
+            let .Some(begin_node) = owner.as_begin_node() else { return .Other }
+            // The `kwbegin` holds them itself, unless it has a `rescue` or `ensure`.
+            let is_plain = begin_node.rescue_clause().is_none() && begin_node.ensure_clause().is_none()
+            if is_list && !is_plain { .Begin { in_block: false } } else { .Other }
+        }
+        _ => if is_list { .Begin { in_block: false } } else { .Other }
+    }
+}
+
+priv fn block_parent(ancestors: [prism.Node], i: u64) -> Parent {
+    if ancestors[i].kind() == .LambdaNode { return .Method { receiver: .None, name: b"lambda", is_call: false } }
+    if ancestors[i + 1].as_call_node() is .Some(call) { return .Method { receiver: call.receiver(), name: call.name().as_slice(), is_call: false } }
+    .Method { receiver: .None, name: b"super", is_call: false }
+}
+
+/// Whether the Parser parent of `ancestors[i]` is a block.
+priv fn is_in_block(ancestors: [prism.Node], i: u64) -> bool {
+    if i + 2 >= ancestors.len() || ancestors[i + 1].kind() != .StatementsNode { return false }
+    let owner = ancestors[i + 2].kind()
+    (owner == .BlockNode || owner == .LambdaNode) && ancestors[i + 1].as_statements_node() is .Some(statements) && statements.body().len() == 1
+}
+
+/// The owner of `def receiver.x`, if the receiver is a constant or `self`.
+priv fn Configured.receiver_owner(cop: Configured, scope: Scope, receiver: prism.Node, method: prism.Node, file: rn.cops.FileContext) -> Option<Owner> needs { std.sys.Env } {
+    let receiver = without_parentheses(receiver)
+    if receiver.kind() == .SelfNode {
+        let singleton = scope.singleton?
+        return .Some(Owner { prefix: singleton.prefix.clone(), suffix: singleton.suffix.clone() })
+    }
+    let constant = module(receiver)?
+    if cop.lookup_constant(scope.ancestors, constant.name, file.source) is .Some(name) { return .Some(owner("${name}.")) }
+    // Upstream gets no name but the `defs` itself, and so its `to_s`.
+    let parser = rn.cops.style_redundant_self_assignment.parser_eq.Options { source: file.source.raw, path: file.path, engine: cop.engine, forwarding: 0 }
+    .Some(owner("${rn.cops.util.node_to_s.to_s(method, parser, file.source)}."))
+}
+
+/// `def (Foo).x` is a `defs` on `Foo`.
+priv fn without_parentheses(receiver: prism.Node) -> prism.Node {
+    let .Some(parentheses) = receiver.as_parentheses_node() else { return receiver }
+    let .Some(body) = parentheses.body() else { return receiver }
+    let .Some(statements) = body.as_statements_node() else { return body }
+    if statements.body().len() == 1 { statements.body().at(0) } else { receiver }
+}
+
+/// `lookup_constant`: the full name of the nearest module around the definition
+/// that has `name` in its own.
+priv fn Configured.lookup_constant(cop: Configured, ancestors: [prism.Node], name: [u8], source: rn.source.SourceFile) -> Option<str> {
+    for i in 0..ancestors.len() {
+        let next = cop.defined_module(ancestors[i])
+        while next is .Some(module) {
+            if module.name == name { return .Some(qualified_name(cop.parent_module_name(ancestors[i + 1..], source), module.relative_name(source))) }
+            next = module.namespace()
+        }
+    }
+    .None
+}
+
+/// The name with the namespace, which is empty if it is the `cbase`.
+priv fn Module.relative_name(module: Module, source: rn.source.SourceFile) -> str {
+    let name = module.full_name(source)
+    if module.path is .Some(path) && path.parent().is_none() { "::${name}" } else { name }
+}
+
+priv fn Module.namespace(inner: Module) -> Option<Module> { module(inner.path?.parent()?) }
+
+/// The methods defined so far.
+struct Known {
+    /// Where each was first defined.
+    first: Map<str, u64>
+    /// Those defined again in a `rescue` or `ensure`.
+    in_rescue: Set<str>
+    in_ensure: Set<str>
+    offenses: Vec<rn.offense.Offense>
+}
+
+priv fn Known.add(mut known: Known, scope: Scope, owner: Owner, definition: Definition, file: rn.cops.FileContext) {
+    for name in definition.names {
+        let method = "${owner.prefix}${name}"
+        let key = "${scope.method}${method}${owner.suffix}"
+        let .Some(first) = known.first.get_cloned(key) else {
+            known.first.insert(move key, definition.begin)
+            continue
+        }
+        // The first definition in a `rescue` or `ensure` is no redefinition.
+        let is_allowed = match clause(scope.ancestors, definition.begin) {
+            .Some(.Rescue) => known.in_rescue.insert(key.clone())
+            .Some(.Ensure) => known.in_ensure.insert(key.clone())
+            .None => false
+        }
+        if is_allowed {
+            known.first.insert(move key, definition.begin)
+        } else if known.offenses.is_empty() || known.offenses[known.offenses.len() - 1].begin != definition.begin {
+            // A node has one offense, whatever it defines.
+            known.offenses.push(offense(method, first, definition, file))
+        }
+    }
+}
+
+@derive(Copy)
+enum Clause {
+    Rescue
+    Ensure
+}
+
+/// The nearest `rescue` or `ensure` around a definition.
+priv fn clause(ancestors: [prism.Node], begin: u64) -> Option<Clause> {
+    for ancestor in ancestors {
+        if ancestor.kind() == .RescueModifierNode { return .Some(.Rescue) }
+        let .Some(begin_node) = ancestor.as_begin_node() else { continue }
+        let ensure_clause = begin_node.ensure_clause()
+        if ensure_clause is .Some(clause) && begin >= clause.location().start() { return .Some(.Ensure) }
+        if begin_node.rescue_clause().is_some() { return .Some(.Rescue) }
+        if ensure_clause.is_some() { return .Some(.Ensure) }
+    }
+    .None
+}
+
+priv fn shown_path(env: rn.config.pathutil.Env, path: str) -> str { "${env.smart_path(path)}" }
+
+priv fn offense(method: str, first: u64, definition: Definition, file: rn.cops.FileContext) -> rn.offense.Offense {
+    let source = file.source
+    let bytes = rn.rstring.unspell(method)
+    let is_binary = source.encoding().is_binary()
+    let quote = if is_binary { source.quote_bytes(bytes) } else { rn.source.Quote { text: rn.rstring.spell(bytes), binary: false } }
+    // An escape in a symbol can break the UTF-8 of a name.
+    let state: Option<rn.rstring.State> = if !is_binary && !std.bytes.is_valid_utf8(bytes) { .Some(rn.rstring.State { enc: .Utf8, cr: .None }) } else { quote.state(rn.rstring.State.FORMATTED_BINARY) }
+    let path = shown_path(file.config.env(), file.path)
+    let message = "Method `${quote.text}` is defined at both ${path}:${rn.cops.util.line0(source, first) + 1} and ${path}:${rn.cops.util.line0(source, definition.begin) + 1}."
+    rn.offense.Offense.warning(COP_NAME, move message, definition.begin, definition.end).with_message_state(state)
+}

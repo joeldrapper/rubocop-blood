@@ -1,0 +1,72 @@
+namespace rn.cops.style_env_home
+
+pub const COP_NAME: str = "Style/EnvHome"
+
+pub const MSG: str = "Use `Dir.home` instead."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleEnvHome), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, full rubocop spec suite (4 offenses), Safe/SafeAutoCorrect true and TargetRubyVersion 2.7/3.4 variants, edge cases (`&.` skipped, `::ENV`/`Foo::ENV`, fetch with nil/default/block-pass/splat/kwargs/3 args, literal/numbered/`it` blocks, escaped and adjacent strings, heredoc, `Index*WriteNode` sends like `ENV['HOME'] ||= x`, CRLF, ISO-8859-1, Shift_JIS)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleEnvHome(Box.new(Configured { safe: options.corrects_safely() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `Offense#correction_safe`
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .IndexOrWriteNode, .IndexAndWriteNode, .IndexOperatorWriteNode]) {
+        let .Some((begin, end)) = home_read(nodes.node(id)) else { continue }
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str("Dir.home"))])
+        offense.correction_safe = cop.safe
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// The range of the `send` reading `ENV['HOME']` that `node` is, or holds as
+/// an `Index*WriteNode` (`ENV['HOME'] ||= x`).
+priv fn home_read(node: prism.Node) -> Option<(u64, u64)> {
+    if node.as_call_node() is .Some(call) {
+        if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return .None }
+        let name = call.name().as_slice()
+        if name != b"[]" && name != b"fetch" { return .None }
+        if !reads_home(call.receiver(), rn.cops.util.arguments.all(call)) { return .None }
+        return .Some(rn.shapes.send_range(call))
+    }
+    if node.as_index_or_write_node() is .Some(write) {
+        return index_read(write.is_safe_navigation(), write.receiver(), write.arguments(), write.block(), write.closing_loc())
+    }
+    if node.as_index_and_write_node() is .Some(write) {
+        return index_read(write.is_safe_navigation(), write.receiver(), write.arguments(), write.block(), write.closing_loc())
+    }
+    let write = node.as_index_operator_write_node()?
+    index_read(write.is_safe_navigation(), write.receiver(), write.arguments(), write.block(), write.closing_loc())
+}
+
+priv fn index_read(
+    safe_navigation: bool, receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>,
+    block: Option<prism.BlockArgumentNode>, closing: prism.Location,
+) -> Option<(u64, u64)> {
+    if safe_navigation { return .None }
+    let block_pass: Option<prism.Node> = match block {
+        .Some(pass) => .Some(pass.as_node())
+        .None => .None
+    }
+    if !reads_home(receiver, rn.cops.util.parser_eq.parser_args(arguments, block_pass)) { return .None }
+    .Some((receiver?.location().start(), closing.end()))
+}
+
+/// `(send (const {nil? cbase} :ENV) _ (str "HOME") nil?)`
+priv fn reads_home(receiver: Option<prism.Node>, arguments: [prism.Node]) -> bool {
+    let .Some(receiver) = receiver else { return false }
+    if !rn.shapes.is_global_const(receiver, [b"ENV"]) || arguments.len() == 0 { return false }
+    let .Some(key) = arguments[0].as_string_node() else { return false }
+    key.unescaped() == b"HOME" && (arguments.len() != 2 || arguments[1].kind() == .NilNode)
+}

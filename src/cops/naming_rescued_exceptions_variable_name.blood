@@ -1,0 +1,239 @@
+namespace rn.cops.naming_rescued_exceptions_variable_name
+
+pub const COP_NAME: str = "Naming/RescuedExceptionsVariableName"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingRescuedExceptionsVariableName), notes: "0 diffs: spec corpus, real repos (own and default config), PreferredName err/error/ex/exception/_err/\u{e9} on default repos, Ruby 3.4 implicit `it` edge cases, non-UTF-8 sources (ISO-8859-1, Windows-1252, Shift_JIS, binary, CRLF, BOM) at no target, 2.7, 3.4, 3.4 parser_prism and 3.4 parser_whitequark incl. -a/-A (with a non-ASCII PreferredName: offenses, and -a/-A on UTF-8 sources only), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let preferred = match options.get("PreferredName") {
+        .None => "e"
+        .Some(.Str(name)) => name.clone()
+        _ => return .Err("PreferredName is not a string")
+    }
+    .Ok(.NamingRescuedExceptionsVariableName(Box.new(Configured { preferred, it_lvar: config.it_block() })))
+}
+
+pub struct Configured {
+    /// `PreferredName`.
+    preferred: str
+    /// Whether `it` without parameters is an `lvar`, and no method call.
+    it_lvar: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RescueNode) {
+        if is_nested(nodes, id) { continue }
+        let .Some(clause) = nodes.node(id).as_rescue_node() else { continue }
+        let .Some(variable) = clause.reference() else { continue }
+        let .Some(name) = target_name(variable) else { continue }
+        let preferred = if name.starts_with(b"_") { "_${cop.preferred}" } else { cop.preferred.clone() }
+        if is_name(name, preferred, file.source) || cop.is_preferred_read(clause, file.source) { continue }
+        let range = variable.location()
+        if file.source.encoding().is_binary() && !std.bytes.is_ascii(name) && !std.bytes.is_ascii(preferred) {
+            // `format` raises on the binary name after the UTF-8 one.
+            let (line, column) = file.source.line_index().line_col(clause.location().start())
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "Encoding::CompatibilityError", message: "incompatible character encodings: UTF-8 and ASCII-8BIT" })
+            continue
+        }
+        let message = "Use `${preferred}` instead of `${file.source.decode_bytes(name)}`."
+        let offense = rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end())
+        if following_nodes(nodes, id) is .Some(following) {
+            let renamer = Renamer { name, preferred, it_lvar: cop.it_lvar, edits: [rn.offense.Edit.replace(range.start(), range.end(), std.bytes.of_str(preferred))] }
+            let assigned = clause.statements() is .Some(body) && renamer.visit(body.as_node(), false)
+            for node in following { assigned = assigned || renamer.visit(node, false) }
+            // Upstream's corrector reports its replacements in source order.
+            renamer.edits.sort_by_key({ edit => edit.begin })
+            offense = (move offense).corrected_by(move renamer.edits)
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// Whether the `resbody` is inside another one, or in what a `rescue` modifier
+/// falls back to.
+priv fn is_nested(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let child = id
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        // Prism nests the later clauses in the first.
+        if node.kind() == .RescueNode && nodes.kind(child) != .RescueNode { return true }
+        if node.as_rescue_modifier_node() is .Some(modifier) && modifier.rescue_expression().index() == child { return true }
+        child = ancestor
+    }
+    false
+}
+
+/// `variable_name`: the name that a `rescue =>` assigns.
+priv fn target_name(target: prism.Node) -> Option<[u8]> {
+    match target.kind() {
+        .LocalVariableTargetNode => .Some(target.as_local_variable_target_node()?.name().as_slice())
+        .InstanceVariableTargetNode => .Some(target.as_instance_variable_target_node()?.name().as_slice())
+        .ClassVariableTargetNode => .Some(target.as_class_variable_target_node()?.name().as_slice())
+        .GlobalVariableTargetNode => .Some(target.as_global_variable_target_node()?.name().as_slice())
+        .ConstantTargetNode => .Some(target.as_constant_target_node()?.name().as_slice())
+        .ConstantPathTargetNode => .Some(target.as_constant_path_target_node()?.name()?.as_slice())
+        _ => .None
+    }
+}
+
+/// Whether a name in the source encoding is `text`, from the config. Parser
+/// transcodes names to UTF-8, but in a binary source they are binary strings,
+/// and a non-ASCII one never equals a UTF-8 string.
+priv fn is_name(name: [u8], text: str, source: rn.source.SourceFile) -> bool {
+    if std.bytes.is_ascii(name) { return name == std.bytes.of_str(text) }
+    !source.encoding().is_binary() && source.decode_bytes(name) == text
+}
+
+/// `shadowed_variable_name?`: whether the clause, without the later ones that
+/// Prism nests in it, reads a variable with the preferred name.
+priv fn Configured.is_preferred_read(cop: Configured, clause: prism.RescueNode, source: rn.source.SourceFile) -> bool {
+    let node = clause.as_node()
+    let end = if clause.subsequent() is .Some(next) { next.as_node().index() } else { node.end() }
+    for id in node.index() + 1..end {
+        if read_name(node.t.at(id), cop.it_lvar) is .Some(name) && is_name(name, cop.preferred, source) { return true }
+    }
+    false
+}
+
+/// The variable of an `lvar`.
+priv fn read_name(node: prism.Node, it_lvar: bool) -> Option<[u8]> {
+    if node.kind() == .ItLocalVariableReadNode { return if it_lvar { .Some(b"it") } else { .None } }
+    .Some(node.as_local_variable_read_node()?.name().as_slice())
+}
+
+/// The right siblings of the `kwbegin` around the clause, in which upstream
+/// renames the variable too. `None`, for no correction, when the `kwbegin` is
+/// the receiver or an argument of a `send`: the siblings then include a symbol
+/// or number, or are none of its business.
+priv fn following_nodes(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Vec<prism.Node>> {
+    for ancestor in nodes.ancestors(id) {
+        if nodes.node(ancestor).as_begin_node() is .Some(group) && group.begin_keyword_loc().is_some() { return right_siblings(nodes, ancestor) }
+    }
+    .Some([])
+}
+
+priv fn right_siblings(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Vec<prism.Node>> {
+    let .Some(parent) = nodes.parent_node(id) else { return .Some([]) }
+    let siblings = children_after(parent, id)
+    let .Some(outer) = nodes.parent_node(parent.index()) else { return .Some(move siblings) }
+    match parent.kind() {
+        // A lone statement is no `begin`, but stands for itself.
+        .StatementsNode => if parent.as_statements_node() is .Some(list) && list.body().len() == 1 { return right_siblings(nodes, parent.index()) }
+        // `match_with_lvasgn` is no `send`.
+        .CallNode => return if outer.kind() == .MatchWriteNode { .Some([]) } else { .None }
+        .CallTargetNode | .IndexTargetNode => return .None
+        // Anything but the value is a child of a `send`.
+        .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => {
+            if !siblings.is_empty() { return .None }
+        }
+        .ArgumentsNode => match outer.kind() {
+            .CallNode => return if nodes.parent_node(outer.index()) is .Some(node) && node.kind() == .MatchWriteNode { .Some([]) } else { .None }
+            .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode | .IndexTargetNode => return .None
+            _ => if outer.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockArgumentNode { siblings.push(block) }
+        }
+        // `(ensure (rescue body resbody else) ensure_body)`
+        .BeginNode => if parent.as_begin_node() is .Some(group) && group.rescue_clause().is_some() && group.ensure_clause().is_some() { let _ = siblings.try_pop() }
+        // Parser's `(if condition else_body then_body)`.
+        .UnlessNode => if parent.as_unless_node() is .Some(branch) {
+            if branch.predicate().index() == id { siblings.reverse() } else { siblings.clear() }
+        }
+        .ElseNode => if outer.as_unless_node() is .Some(branch) && branch.statements() is .Some(body) { siblings.push(body.as_node()) }
+        // `begin ... end::Foo = value` is `(casgn (kwbegin) :Foo value)`.
+        .ConstantPathNode => if outer.as_constant_path_write_node() is .Some(write) && write.target().as_node().index() == parent.index() { siblings.push(write.value()) }
+        _ => {}
+    }
+    .Some(move siblings)
+}
+
+priv fn children_after(parent: prism.Node, id: u32) -> Vec<prism.Node> {
+    let children: Vec<prism.Node> = []
+    let at = parent.t.at(id).end()
+    while at < parent.end() {
+        let child = parent.t.at(at)
+        children.push(child)
+        at = child.end()
+    }
+    move children
+}
+
+/// `correct_node`: renames the `lvar`s, in Parser's order, up to where the
+/// variable is assigned.
+struct Renamer {
+    name: [u8]
+    preferred: str
+    it_lvar: bool
+    edits: Vec<rn.offense.Edit>
+}
+
+/// Returns whether `node` assigns the variable.
+priv fn Renamer.visit(mut renamer: Renamer, node: prism.Node, in_pattern: bool) -> bool {
+    if shorthand(node) is .Some((colon, name)) {
+        if name == renamer.name { renamer.edits.push(rn.offense.Edit.replace(colon.start(), colon.end(), std.bytes.of_str(": ${renamer.preferred}"))) }
+        return false
+    }
+    if read_name(node, renamer.it_lvar) is .Some(name) {
+        let range = node.location()
+        if name == renamer.name { renamer.edits.push(rn.offense.Edit.replace(range.start(), range.end(), std.bytes.of_str(renamer.preferred))) }
+        return false
+    }
+    if renamer.is_target(node, in_pattern) {
+        // Upstream still corrects the value of an `lvasgn`, but not that of an
+        // `op_asgn`.
+        if node.as_local_variable_write_node() is .Some(write) { let _ = renamer.visit(write.value(), false) }
+        return true
+    }
+    if node.as_multi_write_node() is .Some(write) && renamer.is_assigned(node, false) {
+        let _ = renamer.visit(write.value(), false)
+        return true
+    }
+    if node.as_unless_node() is .Some(branch) && !in_pattern {
+        // Parser's `(if condition else_body then_body)`.
+        return renamer.visit(branch.predicate(), false)
+            || (branch.else_clause() is .Some(clause) && renamer.visit(clause.as_node(), false))
+            || (branch.statements() is .Some(body) && renamer.visit(body.as_node(), false))
+    }
+    let parent = without_match_targets(node)
+    let at = parent.index() + 1
+    while at < parent.end() {
+        let child = node.t.at(at)
+        if renamer.visit(child, rn.cops.util.local_variable.in_pattern(parent, at, in_pattern)) { return true }
+        at = child.end()
+    }
+    false
+}
+
+/// The value omitted in `{ name: }`, and the colon.
+priv fn shorthand(node: prism.Node) -> Option<(prism.Location, [u8])> {
+    let pair = node.as_assoc_node()?
+    let read = pair.value().as_implicit_node()?.value().as_local_variable_read_node()?
+    .Some((pair.key().as_symbol_node()?.closing_loc()?, read.name().as_slice()))
+}
+
+/// Whether the node is an `lvasgn` of the variable.
+priv fn Renamer.is_target(renamer: Renamer, node: prism.Node, in_pattern: bool) -> bool {
+    if node.kind() == .LocalVariableReadNode || (in_pattern && node.kind() == .LocalVariableTargetNode) { return false }
+    rn.cops.util.local_variable.name(node) is .Some(name) && name == renamer.name
+}
+
+/// Whether there is an `lvasgn` of the variable in `node`.
+priv fn Renamer.is_assigned(renamer: Renamer, node: prism.Node, in_pattern: bool) -> bool {
+    if renamer.is_target(node, in_pattern) { return true }
+    let parent = without_match_targets(node)
+    let at = parent.index() + 1
+    while at < parent.end() {
+        let child = node.t.at(at)
+        if renamer.is_assigned(child, rn.cops.util.local_variable.in_pattern(parent, at, in_pattern)) { return true }
+        at = child.end()
+    }
+    false
+}
+
+/// The call of a `match_with_lvasgn`, whose variables are only in the regexp.
+priv fn without_match_targets(node: prism.Node) -> prism.Node {
+    if node.as_match_write_node() is .Some(write) { write.call().as_node() } else { node }
+}

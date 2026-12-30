@@ -1,0 +1,216 @@
+namespace rn.cops.lint_debugger
+
+pub const COP_NAME: str = "Lint/Debugger"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintDebugger), notes: "0 diffs: spec corpus, 10 real-world runs, 6 option variants on default repos (DebuggerMethods custom hash group + scalar group, array incl. non-strings/operators, `=~`/`!`/`lambda`/`-@`; DebuggerRequires custom group and array; every default group disabled with nil), edge cases (Ruby 2.7, 3.3 parser_whitequark, 3.4 parser_prism and prism engines); no autocorrect" }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let methods = strings(options, "DebuggerMethods")?
+    let last_names: Set<str> = Set.new()
+    for method in methods {
+        let start = match std.bytes.rfind_byte(method, '.') {
+            .Some(dot) => dot + 1
+            .None => 0
+        }
+        last_names.insert(method[start..].clone())
+    }
+    .Ok(.LintDebugger(Box.new(Configured {
+        methods: set_of(move methods),
+        last_names,
+        libraries: set_of(strings(options, "DebuggerRequires")?),
+        whitequark: config.parser_engine() == "parser_whitequark",
+        rules: rn.cops.util.ParserRules.from_config(config),
+    })))
+}
+
+pub struct Configured {
+    /// `DebuggerMethods`
+    methods: Set<str>
+    /// What follows the last dot of each method.
+    last_names: Set<str>
+    /// `DebuggerRequires`
+    libraries: Set<str>
+    /// The Parser gem folds the sign of `- 1` into the literal.
+    whitequark: bool
+    rules: rn.cops.util.ParserRules
+}
+
+/// The strings in an array, or in the values of a hash and the arrays in them.
+priv fn strings(options: rn.config.config.CopConfig, key: str) -> Result<Vec<str>, str> {
+    let strings: Vec<str> = []
+    match options.get(key) {
+        .None => {}
+        .Some(.Array(items)) => { for item in items { if item.as_str() is .Some(text) { strings.push(text.to_owned()) } } }
+        .Some(.Hash(groups)) => { for group in groups.values_view() { add_strings(mut strings, group) } }
+        .Some(other) => return .Err("${key} is neither an array nor a hash: ${other.to_s()}")
+    }
+    .Ok(move strings)
+}
+
+priv fn add_strings(mut strings: Vec<str>, value: rn.config.value.Value) {
+    if value.as_str() is .Some(text) { strings.push(text.to_owned()) }
+    if value.as_array() is .Some(items) { for item in items { add_strings(mut strings, item) } }
+}
+
+priv fn set_of(move strings: Vec<str>) -> Set<str> {
+    let set: Set<str> = Set.new()
+    for text in move strings { set.insert(text) }
+    move set
+}
+
+/// What Parser has a `send` for, or for a part of.
+const KINDS: [prism.Kind; 10] = [.CallNode, .LambdaNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode, .CallTargetNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .IndexTargetNode]
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(KINDS) { if cop.check(nodes, id, file.source) is .Some(offense) { offenses.push(offense) } }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let node = nodes.node(id)
+    if node.as_call_node() is .Some(call) && !cop.is_candidate(call.name().as_slice()) { return .None }
+    let send = cop.send(nodes, node)?
+    if !cop.is_debugger(send) && !cop.is_debugger_require(send) { return .None }
+    if send.arguments.is_empty() && cop.is_assumed_usage_context(nodes, node) { return .None }
+    let quote = source.quote(send.begin, send.end)
+    let message = "Remove debugger entry point `${quote.text}`."
+    .Some(rn.offense.Offense.warning(COP_NAME, move message, send.begin, send.end).with_message_state(quote.state(rn.rstring.State.FORMATTED_BINARY)))
+}
+
+/// Whether a method of this name may be an offense, whatever its receiver.
+priv fn Configured.is_candidate(cop: Configured, name: [u8]) -> bool { name == b"require" || cop.last_names.contains_bytes(name) }
+
+/// A Parser `send`.
+struct Send {
+    name: [u8]
+    receiver: Option<prism.Node>
+    arguments: Vec<prism.Node>
+    begin: u64
+    end: u64
+}
+
+/// The `send` that Parser has for the node or, in an assignment, for what it
+/// reads or writes.
+priv fn Configured.send(cop: Configured, nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> Option<Send> {
+    match node.kind() {
+        .CallNode => cop.call_send(nodes, node.as_call_node()?)
+        .LambdaNode => {
+            let operator = node.as_lambda_node()?.operator_loc()
+            .Some(Send { name: b"lambda", receiver: .None, arguments: [], begin: operator.start(), end: operator.end() })
+        }
+        _ => {
+            let target = rn.cops.util.attribute_target.attribute_target(node)?
+            if target.safe_navigation { return .None }
+            .Some(Send { name: target.name, receiver: target.receiver, arguments: target.parser_arguments(), begin: node.location().start(), end: target.end })
+        }
+    }
+}
+
+priv fn Configured.call_send(cop: Configured, nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode) -> Option<Send> {
+    if call.is_safe_navigation() || cop.rules.is_match_with_lvasgn(call) { return .None }
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return .None }
+    let (begin, end) = rn.shapes.send_range(call)
+    // The node of `{ pry: }` has the colon too.
+    if nodes.parent_node(call.as_node().index()) is .Some(parent) && parent.kind() == .ImplicitNode && call.message_loc() is .Some(selector) { end = selector.end() }
+    .Some(Send { name: call.name().as_slice(), receiver: call.receiver(), arguments: rn.cops.util.arguments.all(call), begin, end })
+}
+
+/// `debugger_method?`
+priv fn Configured.is_debugger(cop: Configured, send: Send) -> bool {
+    if !cop.last_names.contains_bytes(send.name) { return false }
+    let name: Vec<u8> = []
+    cop.push_chained_name(mut name, send.name, send.receiver)
+    cop.methods.contains_bytes(name)
+}
+
+/// `chained_method_name`: `Kernel.binding.irb`. A receiver that is neither a
+/// constant nor a `send` has an empty name.
+priv fn Configured.push_chained_name(cop: Configured, mut out: Vec<u8>, name: [u8], receiver: Option<prism.Node>) {
+    match receiver {
+        .Some(receiver) => {
+            cop.push_receiver_name(mut out, receiver)
+            out.push('.')
+        }
+        // The receiver of `not()` is an empty `begin`.
+        .None => { if name == b"!" { out.push('.') } }
+    }
+    out.push_bytes(name)
+}
+
+priv fn Configured.push_receiver_name(cop: Configured, mut out: Vec<u8>, receiver: prism.Node) {
+    let .Some(call) = receiver.as_call_node() else { return push_const_name(mut out, receiver) }
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return }
+    if !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() { return cop.push_chained_name(mut out, call.name().as_slice(), call.receiver()) }
+    // A `csend` or `block` has no name, but a receiver.
+    if call.receiver() is .Some(next) {
+        cop.push_receiver_name(mut out, next)
+        out.push('.')
+    }
+}
+
+/// `const_name`
+priv fn push_const_name(mut out: Vec<u8>, node: prism.Node) {
+    if node.as_constant_read_node() is .Some(constant) { return out.push_bytes(constant.name().as_slice()) }
+    let .Some(path) = node.as_constant_path_node() else { return }
+    if path.parent() is .Some(parent) {
+        push_const_name(mut out, parent)
+        out.push_str("::")
+    }
+    if path.name() is .Some(name) { out.push_bytes(name.as_slice()) }
+}
+
+/// `debugger_require?`
+priv fn Configured.is_debugger_require(cop: Configured, send: Send) -> bool {
+    send.name == b"require" && send.arguments.len() == 1 && send.arguments[0].as_string_node() is .Some(library) && cop.libraries.contains_bytes(library.unescaped())
+}
+
+/// `assumed_usage_context?` of a `send` without arguments: it is an operand of a
+/// call, but not in a block that is one, where it may well be a debugger.
+priv fn Configured.is_assumed_usage_context(cop: Configured, nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> bool {
+    // The parent of the `send` is its `block`.
+    if is_block(node) { return false }
+    let is_operand = false
+    let is_in_block = false
+    let child = node.index()
+    for id in nodes.ancestors(child) {
+        let ancestor = nodes.node(id)
+        if cop.has_operand(ancestor, nodes.node(child)) { is_operand = true }
+        if is_block(ancestor) { is_in_block = true }
+        child = id
+    }
+    is_operand && (!is_in_block || cop.is_assumed_argument(nodes, node))
+}
+
+/// Whether Parser has an `any_block` or `kwbegin` for the node, or around it.
+priv fn is_block(node: prism.Node) -> bool {
+    match node.kind() {
+        .BlockNode | .LambdaNode => true
+        .BeginNode => node.as_begin_node() is .Some(begin_node) && begin_node.begin_keyword_loc().is_some()
+        _ => rn.cops.util.blocks.block_of(node).is_some()
+    }
+}
+
+/// Whether `child` is the receiver or holds the arguments of the `call` that
+/// Parser has for `node`.
+priv fn Configured.has_operand(cop: Configured, node: prism.Node, child: prism.Node) -> bool {
+    match node.kind() {
+        .CallNode => child.kind() != .BlockNode && node.as_call_node() is .Some(call) && !cop.rules.is_match_with_lvasgn(call)
+        .CallTargetNode | .IndexTargetNode => true
+        // The assigned value comes last.
+        _ => rn.cops.util.assignment.updates_call(node.kind()) && child.end() != node.end()
+    }
+}
+
+/// `assumed_argument?`: whether Parser's parent is a `call`, a literal or a `pair`.
+priv fn Configured.is_assumed_argument(cop: Configured, nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> bool {
+    let .Some(parent) = nodes.parent_node(node.index()) else { return false }
+    match parent.kind() {
+        .AssocNode | .ImplicitNode | .ArrayNode | .RangeNode => true
+        .ArgumentsNode => nodes.parent_node(parent.index()) is .Some(call) && cop.has_operand(call, parent)
+        // The exceptions are an `array`.
+        .RescueNode => parent.as_rescue_node() is .Some(clause) && clause.exceptions().any { exception => exception.index() == node.index() }
+        _ => cop.has_operand(parent, node)
+    }
+}

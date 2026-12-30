@@ -1,0 +1,98 @@
+namespace rn.cops.lint_suppressed_exception
+
+pub const COP_NAME: str = "Lint/SuppressedException"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintSuppressedException), notes: "0 diffs: spec corpus, 5 repos own/default config, AllowComments/AllowNil false (and non-boolean values), `rescue` ranges under both parser engines; other `ParserEngine`s go to the bridge" }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let engine = config.parser_engine()
+    if engine != "parser_whitequark" && engine != "parser_prism" { return .Err("unsupported ParserEngine") }
+    .Ok(.LintSuppressedException(Box.new(Configured { allow_comments: options.is_on("AllowComments"), allow_nil: options.is_on("AllowNil") })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    allow_comments: bool
+    allow_nil: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RescueNode) {
+        let .Some(clause) = nodes.node(id).as_rescue_node() else { continue }
+        let begin = clause.keyword_loc().start()
+        if !cop.suppresses(body_of(clause)) || (cop.allow_comments && comment_until_end(file, id, begin)) { continue }
+        let end = rn.cops.lint_rescue_exception.resbody_end(file, id, clause)
+        offenses.push(rn.offense.Offense.warning(COP_NAME, "Do not suppress exceptions.", begin, end))
+    }
+    for id in nodes.ids_of(.RescueModifierNode) {
+        let .Some(modifier) = nodes.node(id).as_rescue_modifier_node() else { continue }
+        let begin = modifier.keyword_loc().start()
+        let value = modifier.rescue_expression()
+        if !cop.suppresses(if value.kind() == .NilNode { .Nil } else { .Code }) || (cop.allow_comments && comment_until_end(file, id, begin)) { continue }
+        offenses.push(rn.offense.Offense.warning(COP_NAME, "Do not suppress exceptions.", begin, value.location().end()))
+    }
+    move offenses
+}
+
+/// What a `rescue` does with the exception.
+@derive(Copy)
+enum Body {
+    Empty
+    Nil
+    Code
+}
+
+priv fn body_of(clause: prism.RescueNode) -> Body {
+    let .Some(statements) = clause.statements() else { return .Empty }
+    let body = statements.body()
+    if body.is_empty() { return .Empty }
+    if body.len() == 1 && body.at(0).kind() == .NilNode { .Nil } else { .Code }
+}
+
+priv fn Configured.suppresses(cop: Configured, body: Body) -> bool {
+    match body {
+        .Empty => true
+        .Nil => !cop.allow_nil
+        .Code => false
+    }
+}
+
+/// `comment_between_rescue_and_end?`: a line with only a comment after the
+/// `rescue` at `from`, up to the end of the `begin`, `def` or block around it.
+priv fn comment_until_end(file: rn.cops.FileContext, id: u32, from: u64) -> bool {
+    let .Some(end) = enclosing_end(file.nodes(), id) else { return false }
+    let raw = file.source.raw
+    let lines = file.source.line_index()
+    for line in lines.line_of(from) + 1..=lines.line_of(end) {
+        let at = rn.cops.util.skip_space_in_line(raw, lines.line_start(line))
+        if at < raw.len() && raw[at] == '#' { return true }
+    }
+    false
+}
+
+/// A byte on the last line of `node.each_ancestor(:kwbegin, :any_def,
+/// :any_block).first`. Parser's block node starts at its call, so the call's
+/// receiver and arguments are inside it.
+priv fn enclosing_end(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u64> {
+    let above = nodes.parent_node(id)
+    while above is .Some(node) {
+        match node.kind() {
+            .BeginNode => {
+                let block = node.as_begin_node()?
+                if block.begin_keyword_loc().is_some() { return .Some(block.end_keyword_loc()?.start()) }
+            }
+            .DefNode => {
+                let def = node.as_def_node()?
+                return if def.end_keyword_loc() is .Some(keyword) { .Some(keyword.start()) } else { .Some(def.location().end() - 1) }
+            }
+            .LambdaNode => return .Some(node.as_lambda_node()?.closing_loc().start())
+            .BlockNode => return .Some(node.as_block_node()?.closing_loc().start())
+            _ => if rn.cops.util.blocks.block_of(node) is .Some(block) { return .Some(block.closing_loc().start()) }
+        }
+        above = nodes.parent_node(node.index())
+    }
+    .None
+}

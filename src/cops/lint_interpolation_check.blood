@@ -1,0 +1,293 @@
+namespace rn.cops.lint_interpolation_check
+
+pub const COP_NAME: str = "Lint/InterpolationCheck"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintInterpolationCheck), notes: "0 diffs: spec corpus, 10 corpus runs (own/default config), edge cases (quotes, juxtaposed parts, heredocs, CRLF, version-gated syntax) on targets 2.7-3.4 (parser) and 3.4/4.0 (parser_prism, prism); autocorrect -a/-A on rails, mastodon, discourse and -A on the rubocop specs; the re-parse emulates Parser below Ruby 3.3 on Prism" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let is_parser_gem = match config.parser_engine() {
+        "parser_whitequark" => true
+        "parser_prism" | "prism" => false
+        engine => return .Err("parser engine ${engine}")
+    }
+    let target = config.target_ruby_version()
+    let tenths = (target * 10.0).round().to_i64()
+    // The versions upstream can parse the correction for. Prism stands in for
+    // the parser gem below Ruby 3.3.
+    let version: prism.Version = match tenths {
+        33 => .CRuby3_3
+        34 => .CRuby3_4
+        27 | 30 | 31 | 32 if is_parser_gem => .CRuby3_3
+        35 | 40 if !is_parser_gem => .CRuby4_0
+        41 if !is_parser_gem => .CRuby4_1
+        _ => return .Err("target Ruby ${target} with this parser engine")
+    }
+    .Ok(.LintInterpolationCheck(Box.new(Configured { version, parser_gem: if is_parser_gem { .Some(tenths) } else { .None }, joins_embedded: config.parser_engine() != "prism" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    version: prism.Version
+    /// The target Ruby in tenths, when the parser gem parses it.
+    parser_gem: Option<i64>
+    /// Whether a regexp with only strings in its `#{}` counts as static, as it
+    /// does in Parser and in Prism's translation to it.
+    joins_embedded: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rx.Cache } {
+    if !contains(file.source.raw, b"#{") { return [] }
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.StringNode) {
+        let .Some(string) = nodes.node(id).as_string_node() else { continue }
+        if string.opening_loc() is .Some(opening) && opening.as_slice() == b"'" && string.closing_loc().is_some() {
+            if cop.check(id, string.location(), file) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+priv fn contains(text: [u8], wanted: [u8]) -> bool { std.bytes.find(text, 0, text.len(), wanted) < text.len() }
+
+priv fn Configured.check(cop: Configured, id: u32, range: prism.Location, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { prism.C, rx.Cache } {
+    if !contains(range.as_slice(), b"#{") { return .None }
+    let source = node_source(range, file.source)
+    if !has_interpolation(source) { return .None }
+    let nodes = file.nodes()
+    let in_def = false
+    let ancestor = nodes.parent(id)
+    while ancestor is .Some(outer) {
+        if rn.cops.util.heredoc.is_heredoc(nodes.node(outer)) { return .None }
+        if nodes.kind(outer) == .DefNode { in_def = true }
+        ancestor = nodes.parent(outer)
+    }
+    let replacement = interpolated_source(source, is_continued(id, nodes))
+    if !cop.is_valid_syntax(replacement, in_def) { return .None }
+    let edit = rn.offense.Edit.replace(range.start(), range.end(), move replacement)
+    .Some(rn.offense.Offense.warning(COP_NAME, "Interpolation in single quoted string detected. Use double quoted strings if you need interpolation.", range.start(), range.end()).corrected_by([move edit]))
+}
+
+/// `node.source`, which has the bytes of a binary source as they are.
+priv fn node_source(range: prism.Location, source: rn.source.SourceFile) -> Vec<u8> {
+    if !source.encoding().is_binary() { return std.bytes.of_str(source.text(range.start(), range.end())) }
+    let bytes: Vec<u8> = []
+    source.buffer_bytes(range.start(), range.end(), mut bytes)
+    move bytes
+}
+
+/// `/(?<!\\)#\{.*\}/`
+priv fn has_interpolation(source: [u8]) -> bool {
+    let at = std.bytes.find(source, 0, source.len(), b"#{")
+    while at < source.len() {
+        let line_end = std.bytes.find_byte(source, at, source.len(), '\n')
+        if (at == 0 || source[at - 1] != '\\') && std.bytes.find_byte(source, at, line_end, '}') < line_end { return true }
+        at = std.bytes.find(source, at + 1, source.len(), b"#{")
+    }
+    false
+}
+
+/// Whether the string follows another one that it is joined to: `'a' 'b'`.
+priv fn is_continued(id: u32, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    nodes.parent(id) is .Some(parent) && nodes.kind(parent) == .InterpolatedStringNode && id != parent + 1
+}
+
+/// `interpolated_source`
+priv fn interpolated_source(source: [u8], continued: bool) -> Vec<u8> {
+    let content = source[1..source.len() - 1]
+    let out: Vec<u8> = Vec.with_capacity(source.len() + 1)
+    let has_quote = std.bytes.find_byte_opt(content, '"').is_some()
+    if has_quote && !continued {
+        out.push_bytes(b"%{")
+        out.push_bytes(content)
+        out.push('}')
+        return move out
+    }
+    out.push('"')
+    if has_quote { push_escaped(mut out, content) } else { out.push_bytes(content) }
+    out.push('"')
+    move out
+}
+
+/// Escapes the double quotes that have no backslash yet:
+/// `gsub(/\\.|"/) { |match| match == '"' ? '\\"' : match }`.
+priv fn push_escaped(mut out: Vec<u8>, content: [u8]) {
+    let i: u64 = 0
+    while i < content.len() {
+        if content[i] == '"' { out.push('\\') }
+        out.push(content[i])
+        if content[i] == '\\' && i + 1 < content.len() && content[i + 1] != '\n' {
+            i += 1
+            out.push(content[i])
+        }
+        i += 1
+    }
+}
+
+/// `valid_syntax?`: the correction is an interpolated string, without a
+/// `yield` where there is no method.
+priv fn Configured.is_valid_syntax(cop: Configured, replacement: [u8], in_def: bool) -> bool needs { prism.C, rx.Cache } {
+    let options = prism.Options.default().version(cop.version).partial_script(true).build()
+    let parse = prism.parse_with_options(replacement, options)
+    for error in parse.errors() {
+        if !cop.is_accepted_by_parser_gem(error.message()) { return false }
+    }
+    let .Some(program) = parse.node().as_program_node() else { return false }
+    let statements = program.statements().body()
+    if statements.len() != 1 || statements.at(0).kind() != .InterpolatedStringNode { return false }
+    let string = statements.at(0)
+    for id in string.index()..string.end() {
+        let node = string.t.at(id)
+        if (node.kind() == .YieldNode && !in_def) || cop.has_invalid_regexp(node) || cop.is_rejected_by_parser_gem(node) { return false }
+    }
+    true
+}
+
+/// How the errors of Prism start that the parser gem does not have.
+const PRISM_ONLY_ERRORS: [[u8]; 5] = [b"Invalid retry ", b"numbered parameter is already used in ", b"'it' is not allowed when ", b"numbered parameters are not allowed when 'it' is already used", b"variable capture in alternative pattern"]
+
+/// Whether the parser gem accepts what Prism reports with `message`.
+priv fn Configured.is_accepted_by_parser_gem(cop: Configured, message: [u8]) -> bool {
+    let .Some(target) = cop.parser_gem else { return false }
+    for prefix in PRISM_ONLY_ERRORS {
+        if message.starts_with(prefix) { return true }
+    }
+    target < 30 && message.ends_with(b" is reserved for numbered parameters")
+}
+
+/// Whether the node is a regexp that `Regexp.new` raises for. Parser makes one
+/// of each static regexp (`Builder#static_regexp`).
+priv fn Configured.has_invalid_regexp(cop: Configured, node: prism.Node) -> bool needs { rx.Cache } {
+    if node.as_regular_expression_node() is .Some(regexp) { return is_invalid_regexp(regexp.unescaped(), regexp.is_extended(), regexp.is_ascii_8bit()) }
+    if node.as_match_last_line_node() is .Some(regexp) { return is_invalid_regexp(regexp.unescaped(), regexp.is_extended(), regexp.is_ascii_8bit()) }
+    let text: Vec<u8> = []
+    if node.as_interpolated_regular_expression_node() is .Some(regexp) { return cop.push_static(regexp.parts(), mut text) && is_invalid_regexp(text, regexp.is_extended(), regexp.is_ascii_8bit()) }
+    node.as_interpolated_match_last_line_node() is .Some(regexp) && cop.push_static(regexp.parts(), mut text) && is_invalid_regexp(text, regexp.is_extended(), regexp.is_ascii_8bit())
+}
+
+/// `Builder#static_string`: adds the value of `nodes` to `out`, or returns
+/// false if they are not all strings.
+priv fn Configured.push_static(cop: Configured, nodes: prism.NodeList, mut out: Vec<u8>) -> bool {
+    for node in nodes.iter() {
+        if node.as_string_node() is .Some(string) {
+            out.push_bytes(string.unescaped())
+        } else if node.as_embedded_statements_node() is .Some(embedded) {
+            if !cop.joins_embedded || (embedded.statements() is .Some(statements) && !cop.push_static(statements.body(), mut out)) { return false }
+        } else {
+            let .Some(parentheses) = node.as_parentheses_node() else { return false }
+            let .Some(body) = parentheses.body() else { continue }
+            let .Some(statements) = body.as_statements_node() else { return false }
+            if !cop.push_static(statements.body(), mut out) { return false }
+        }
+    }
+    true
+}
+
+priv fn is_invalid_regexp(source: [u8], extended: bool, binary: bool) -> bool needs { rx.Cache } {
+    // `encode(Encoding::BINARY)` raises `UndefinedConversionError`.
+    if binary && !std.bytes.is_ascii(source) { return true }
+    let .Some(text) = (try source.to_str()).ok() else { return true }
+    has_inverted_interval(source) || rx.compile(text, if extended { 2 } else { 0 }).is_err()
+}
+
+/// Whether there is an `{n,m}` with `n > m` outside a character class. Ruby
+/// rejects it ("upper is smaller than lower in repeat range"), Oniguruma does
+/// not.
+priv fn has_inverted_interval(regexp: [u8]) -> bool {
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < regexp.len() {
+        match regexp[i] {
+            '\\' => { i += 1 }
+            '[' => { depth += 1 }
+            ']' if depth > 0 => { depth -= 1 }
+            '{' if depth == 0 => { if is_inverted_interval(regexp[i + 1..]) is .Some(true) { return true } }
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether `n > m` in `text` if it starts with `n,m}`.
+priv fn is_inverted_interval(text: [u8]) -> Option<bool> {
+    let (lower, comma) = leading_number(text, 0)?
+    if comma == text.len() || text[comma] != ',' { return .None }
+    let (upper, brace) = leading_number(text, comma + 1)?
+    .Some(brace < text.len() && text[brace] == '}' && lower > upper)
+}
+
+/// The number at `begin` and where it ends.
+priv fn leading_number(text: [u8], begin: u64) -> Option<(u64, u64)> {
+    let number: u64 = 0
+    let end = begin
+    while end < text.len() && std.text.is_ascii_digit(text[end]) {
+        number = number.saturating_mul(10).saturating_add((text[end] - '0').to_u64())
+        end += 1
+    }
+    if end > begin { .Some((number, end)) } else { .None }
+}
+
+/// Whether the node is syntax that is too new for the parser gem at the target
+/// version. Prism reads it with a later version's grammar.
+priv fn Configured.is_rejected_by_parser_gem(cop: Configured, node: prism.Node) -> bool {
+    let .Some(target) = cop.parser_gem else { return false }
+    match node.kind() {
+        .DefNode => target < 33 && node.as_def_node() is .Some(def) && def.equal_loc().is_some() && (target < 30 || is_rejected_endless_body(def, target))
+        .MatchRequiredNode | .FindPatternNode => target < 30
+        .PinnedExpressionNode => target < 31
+        .PinnedVariableNode => target < 31 && node.as_pinned_variable_node() is .Some(pin) && pin.variable().kind() != .LocalVariableReadNode
+        .BlockArgumentNode => target < 31 && node.as_block_argument_node() is .Some(block) && block.expression().is_none()
+        .BlockParameterNode => target < 31 && node.as_block_parameter_node() is .Some(block) && block.name().is_none()
+        .ArgumentsNode => target < 32 && node.as_arguments_node() is .Some(list) && list.arguments().any({ argument => is_anonymous_splat(argument) })
+        .ArrayNode => target < 32 && node.as_array_node() is .Some(array) && array.elements().any({ element => is_anonymous_splat(element) })
+        .HashNode => target < 32 && node.as_hash_node() is .Some(hash) && hash.elements().any({ element => is_new_hash_element(element, target) })
+        .KeywordHashNode => target < 32 && node.as_keyword_hash_node() is .Some(hash) && hash.elements().any({ element => is_new_hash_element(element, target) })
+        // Ruby 3.4 allows a default value that reads its own parameter. The
+        // parser gem still reports it.
+        .OptionalParameterNode => target >= 34 && node.as_optional_parameter_node() is .Some(parameter) && reads_local(parameter.value(), parameter.name().as_slice())
+        .OptionalKeywordParameterNode => target >= 34 && node.as_optional_keyword_parameter_node() is .Some(parameter) && reads_local(parameter.value(), parameter.name().as_slice())
+        _ => false
+    }
+}
+
+/// Whether `def a = body` has a body that came later than the syntax itself: a
+/// command call in Ruby 3.1, `not` in 3.3.
+priv fn is_rejected_endless_body(def: prism.DefNode, target: i64) -> bool {
+    let .Some(body) = def.body() else { return false }
+    if body.as_statements_node() is .Some(statements) && statements.body().len() == 1 { body = statements.body().at(0) }
+    (target < 31 && is_command_call(body)) || (body.as_call_node() is .Some(call) && call.message_loc() is .Some(selector) && selector.as_slice() == b"not")
+}
+
+/// A call with arguments but no parentheses.
+priv fn is_command_call(node: prism.Node) -> bool {
+    if node.as_yield_node() is .Some(call) { return call.arguments().is_some() && call.lparen_loc().is_none() }
+    if node.as_super_node() is .Some(call) { return call.arguments().is_some() && call.lparen_loc().is_none() }
+    let .Some(call) = node.as_call_node() else { return false }
+    let .Some(selector) = call.message_loc() else { return false }
+    let first = selector.as_slice()[0]
+    // An operator takes its operand without parentheses too.
+    let is_named = first == '_' || first >= 0x80 || std.text.is_ascii_lower(first) || std.text.is_ascii_upper(first)
+    is_named && call.arguments().is_some() && call.opening_loc().is_none() && !call.is_attribute_write()
+}
+
+priv fn is_anonymous_splat(node: prism.Node) -> bool { node.as_splat_node() is .Some(splat) && splat.expression().is_none() }
+
+/// `**` came in Ruby 3.2, `key:` in 3.1.
+priv fn is_new_hash_element(element: prism.Node, target: i64) -> bool {
+    if element.as_assoc_splat_node() is .Some(splat) { return splat.value().is_none() }
+    target < 31 && element.as_assoc_node() is .Some(pair) && pair.value().kind() == .ImplicitNode
+}
+
+/// Whether `value` reads the local variable `name`, methods in it aside.
+priv fn reads_local(value: prism.Node, name: [u8]) -> bool {
+    let id = value.index()
+    while id < value.end() {
+        let node = value.t.at(id)
+        if node.as_local_variable_read_node() is .Some(read) && read.name().as_slice() == name { return true }
+        id = if node.kind() == .DefNode { node.end() } else { id + 1 }
+    }
+    false
+}

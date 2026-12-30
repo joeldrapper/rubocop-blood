@@ -1,0 +1,132 @@
+namespace rn.cops.style_redundant_percent_q
+
+pub const COP_NAME: str = "Style/RedundantPercentQ"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantPercentQ), notes: "zero diffs: spec corpus (incl. Lint/RedundantCopDisableDirective groups naming it), 5 repos (own + default config, and --only), autocorrect -a/-A --only on repos and spec corpus; edge fixtures (every delimiter, #{ in %q, escapes, multi-line, CRLF, lone CR, ISO-8859-1, binary, Shift_JIS, EUC-JP, BOM, heredoc-adjacent, &., numblock/itblock) at TargetRubyVersion 2.7 and 3.4 incl. edits and -a/-A; no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleRedundantPercentQ(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes()) }
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.StringNode, .InterpolatedStringNode]) {
+        if percent_q(nodes.node(id)) is .Some(literal) && literal.check(source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+@derive(Copy)
+priv struct PercentQ {
+    opening: prism.Location
+    closing: prism.Location
+    /// Whether it is `%Q`.
+    capital: bool
+    /// The content, if Prism makes a `StringNode` of the literal.
+    content: Option<(u64, u64)>
+}
+
+priv fn percent_q(node: prism.Node) -> Option<PercentQ> {
+    if node.as_string_node() is .Some(string) {
+        let content = string.content_loc()
+        return delimited(string.opening_loc(), string.closing_loc(), .Some((content.start(), content.end())))
+    }
+    let string = node.as_interpolated_string_node()?
+    delimited(string.opening_loc(), string.closing_loc(), .None)
+}
+
+priv fn delimited(opening: Option<prism.Location>, closing: Option<prism.Location>, content: Option<(u64, u64)>) -> Option<PercentQ> {
+    let opening = opening?
+    let text = opening.as_slice()
+    if !text.starts_with(b"%q") && !text.starts_with(b"%Q") { return .None }
+    .Some(PercentQ { opening, closing: closing?, capital: text[1] == 'Q', content })
+}
+
+/// Every test is a regexp on `node.source`, so on the buffer's text (UTF-8, with
+/// LF for CRLF): the raw bytes have the `\r` of `\r\n` and, in Shift_JIS, a `\`
+/// that is the second byte of a character.
+priv fn PercentQ.check(literal: PercentQ, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (opening, closing) = (literal.opening, literal.closing)
+    let text: Vec<u8> = []
+    source.buffer_bytes(opening.start(), closing.end(), mut text)
+    let has_single = std.bytes.find_byte_opt(text, '\'').is_some()
+    let quotes = double_quotes(text)
+    // `interpolated_quotes?`
+    if has_single && quotes.any() { return .None }
+    if literal.capital {
+        // `acceptable_capital_q?`
+        if quotes.any() && ((quotes.escaped && quotes.unescaped) || interpolation_like(text) || (rn.cops.style_string_literals.double_quotes_required(text) && literal.is_str(source))) { return .None }
+    } else if escaped_non_backslash(text) || (has_single && interpolation_like(text)) {
+        // `acceptable_q?`
+        return .None
+    }
+    // `double_quotes_delimiter?`: `/\A%Q[^"]+\z|'/`, or a `%Q` with an escaped `"`.
+    let delimiter = if has_single || (literal.capital && (quotes.escaped || !quotes.any())) { b"\"" } else { b"'" }
+    let message = if literal.capital { "Use `%Q` only for strings that contain both single quotes and double quotes, or for dynamic strings that contain double quotes." } else { "Use `%q` only for strings that contain both single quotes and double quotes." }
+    .Some(rn.offense.Offense.new(COP_NAME, message, opening.start(), closing.end()).corrected_by([
+        rn.offense.Edit.replace(opening.start(), opening.end(), delimiter.to_vec()),
+        rn.offense.Edit.replace(closing.start(), closing.end(), delimiter.to_vec()),
+    ]))
+}
+
+/// `str_type?`: Parser splits a static literal of many lines into a `dstr`.
+priv fn PercentQ.is_str(literal: PercentQ, source: rn.source.SourceFile) -> bool {
+    let .Some((begin, end)) = literal.content else { return false }
+    let content: Vec<u8> = []
+    source.buffer_bytes(begin, end, mut content)
+    !rn.cops.style_percent_literal_delimiters.percent_literal.is_split(content, literal.capital)
+}
+
+/// Whether there is a `"` after a maximal run of backslashes of odd length
+/// (`ESCAPED_QUOTE`), and one after a run of even length (`UNESCAPED_QUOTE`).
+@derive(Copy)
+priv struct DoubleQuotes {
+    escaped: bool
+    unescaped: bool
+}
+
+priv fn DoubleQuotes.any(quotes: DoubleQuotes) -> bool { quotes.escaped || quotes.unescaped }
+
+priv fn double_quotes(text: [u8]) -> DoubleQuotes {
+    let quotes = DoubleQuotes { escaped: false, unescaped: false }
+    let backslashes: u64 = 0
+    for byte in text {
+        if byte == '"' {
+            if backslashes % 2 == 1 { quotes.escaped = true } else { quotes.unescaped = true }
+        }
+        backslashes = if byte == '\\' { backslashes + 1 } else { 0 }
+    }
+    quotes
+}
+
+/// `STRING_INTERPOLATION_REGEXP` (`/#\{.+\}/`): a `#{` followed, on the same line,
+/// by at least one character and then a `}`.
+priv fn interpolation_like(text: [u8]) -> bool {
+    let at = std.bytes.find(text, 0, text.len(), b"#{")
+    while at < text.len() {
+        let line_end = std.bytes.find_byte(text, at, text.len(), '\n')
+        if at + 3 < line_end && std.bytes.find_byte(text, at + 3, line_end, '}') < line_end { return true }
+        at = std.bytes.find(text, at + 2, text.len(), b"#{")
+    }
+    false
+}
+
+/// `src.scan(/\\./).any?(ESCAPED_NON_BACKSLASH)`: a backslash pair (scanned left
+/// to right, `.` not matching a newline) whose second character is not a
+/// backslash.
+priv fn escaped_non_backslash(text: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text[i] == '\\' && text[i + 1] != '\n' {
+            if text[i + 1] != '\\' { return true }
+            i += 1
+        }
+        i += 1
+    }
+    false
+}

@@ -1,0 +1,153 @@
+namespace rn.cops.layout_line_end_string_concatenation_indentation
+
+pub const COP_NAME: str = "Layout/LineEndStringConcatenationIndentation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutLineEndStringConcatenationIndentation), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A: spec corpus (g01-g08, 31 offenses), 5 default repos (479), aligned/indented x IndentationWidth 4/Width 3/tabs on 3 repos (~2.5k), edge cases (parents, numblock/itblock, CRLF, BOM, tabs, heredocs, multibyte)" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const ALIGN_MESSAGE: str = "Align parts of a string concatenated with backslash."
+priv const INDENT_MESSAGE: str = "Indent the first part of a string concatenated with backslash."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let is_aligned = match options.str("EnforcedStyle") {
+        .Some("aligned") => true
+        .Some("indented") => false
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    .Ok(.LayoutLineEndStringConcatenationIndentation(Box.new(Configured {
+        is_aligned,
+        width: rn.cops.mixins.alignment.configured_indentation_width(options, config)?,
+        types: rn.cops.mixins.multiline_expression_indentation.BlockTypes.from_config(config),
+        blanks: rn.cops.mixins.alignment.blanks(config),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    is_aligned: bool
+    width: i64
+    /// `numblock` and `itblock` are not among `PARENT_TYPES_FOR_INDENTED`.
+    types: rn.cops.mixins.multiline_expression_indentation.BlockTypes
+    blanks: rn.cops.util.alignment_corrector.Blanks
+}
+
+/// `on_dstr`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let checker = Checker { source: file.source, shifter: rn.cops.util.alignment_corrector.Shifter.new(file, cop.blanks), offenses: [] }
+    let nodes = file.nodes()
+    for id in nodes.ids_of(.InterpolatedStringNode) {
+        let .Some(string) = nodes.node(id).as_interpolated_string_node() else { continue }
+        if string.opening_loc().is_some() { continue }
+        let parts = concatenated_parts(file.source, string)
+        if parts.is_empty() { continue }
+        let parent = cop.parent(nodes, id)
+        if cop.is_aligned && parent != .Indented {
+            checker.check_aligned(parts, 1, parts[0].column)
+            continue
+        }
+        // `base_column`.
+        let base = if parent is .Pair(start) { rn.cops.util.column(file.source, start) } else { rn.cops.mixins.alignment.line_indentation(file.source, parts[0].begin) }
+        let column = base.to_i64() + cop.width
+        if parts[1].column != column { checker.register(parts[1..2], INDENT_MESSAGE, column - parts[1].column) }
+        checker.check_aligned(parts, 2, column)
+    }
+    checker.offenses
+}
+
+/// A literal of the concatenation.
+@derive(Copy)
+priv struct Part {
+    begin: u64
+    end: u64
+    column: i64
+}
+
+/// `strings_concatenated_with_backslash?`: literals over several lines, each of
+/// them on one. Empty for any other string.
+priv fn concatenated_parts(source: rn.source.SourceFile, string: prism.InterpolatedStringNode) -> Vec<Part> {
+    let range = string.location()
+    if rn.cops.util.line0(source, range.start()) == rn.cops.util.line0(source, range.end()) { return [] }
+    let parts: Vec<Part> = []
+    for part in string.parts().iter() {
+        let is_literal = match part.kind() {
+            .StringNode => part.as_string_node() is .Some(literal) && literal.opening_loc().is_some()
+            .InterpolatedStringNode => part.as_interpolated_string_node() is .Some(literal) && literal.opening_loc().is_some()
+            _ => false
+        }
+        let (begin, end) = (part.location().start(), part.location().end())
+        if !is_literal || rn.cops.util.line0(source, begin) != rn.cops.util.line0(source, end) { return [] }
+        parts.push(Part { begin, end, column: rn.cops.util.column(source, begin).to_i64() })
+    }
+    move parts
+}
+
+/// The parent a string has in Parser.
+@derive(Copy, Eq)
+priv enum Parent {
+    /// One of `PARENT_TYPES_FOR_INDENTED`.
+    Indented
+    /// The pair starting here.
+    Pair(u64)
+    Other
+}
+
+priv fn Configured.parent(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Parent {
+    let .Some(parent) = nodes.parent(id) else { return .Indented }
+    match nodes.kind(parent) {
+        .StatementsNode => cop.body_parent(nodes, parent)
+        .ParenthesesNode => .Indented
+        .IfNode | .UnlessNode => if rn.cops.util.conditional.is_guard(nodes, parent) { .Other } else { .Indented }
+        .AssocNode => .Pair(nodes.node(parent).location().start())
+        _ => .Other
+    }
+}
+
+priv fn Configured.body_parent(cop: Configured, nodes: rn.cops.nodes.NodeIndex, statements: u32) -> Parent {
+    let .Some(owner) = nodes.parent(statements) else { return .Indented }
+    let node = nodes.node(owner)
+    if nodes.end(statements + 1) != nodes.end(statements) {
+        // Several statements are a `begin`, but for those directly in a
+        // `begin ... end`, a `kwbegin`.
+        return if node.as_begin_node() is .Some(body) && body.rescue_clause().is_none() && body.ensure_clause().is_none() { .Other } else { .Indented }
+    }
+    match node.kind() {
+        .ProgramNode | .DefNode | .ParenthesesNode | .EmbeddedStatementsNode => .Indented
+        .IfNode | .UnlessNode => if rn.cops.util.conditional.is_guard(nodes, owner) { .Other } else { .Indented }
+        .ElseNode => if nodes.parent(owner) is .Some(branch) && nodes.kind(branch) is .IfNode | .UnlessNode { .Indented } else { .Other }
+        .BlockNode => if node.as_block_node() is .Some(block) && cop.types.is_plain(block.parameters()) { .Indented } else { .Other }
+        .LambdaNode => if node.as_lambda_node() is .Some(lambda) && cop.types.is_plain(lambda.parameters()) { .Indented } else { .Other }
+        _ => .Other
+    }
+}
+
+priv struct Checker {
+    source: view rn.source.SourceFile
+    shifter: rn.cops.util.alignment_corrector.Shifter
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `check_aligned`: a run of parts in one column (`same_column_runs`) is one
+/// offense, unless it is where the part above it is.
+priv fn Checker.check_aligned(mut checker: Checker, parts: [Part], start: u64, column: i64) {
+    let above = parts[start - 1].column
+    let at = start
+    while at < parts.len() {
+        let actual = parts[at].column
+        let end = at + 1
+        while end < parts.len() && parts[end].column == actual { end += 1 }
+        if actual != above && actual != column { checker.register(parts[at..end], ALIGN_MESSAGE, column - actual) }
+        above = actual
+        at = end
+    }
+}
+
+/// An offense for the first of the parts that corrects them all.
+priv fn Checker.register(mut checker: Checker, parts: [Part], message: str, delta: i64) {
+    let edits: Vec<rn.offense.Edit> = []
+    for part in parts {
+        for edit in move checker.shifter.shift_node(part.begin, part.end, delta) { edits.push(move edit) }
+    }
+    let offense = rn.offense.Offense.new(COP_NAME, message.clone(), parts[0].begin, parts[0].end)
+    checker.offenses.push(rn.cops.util.alignment_corrector.corrected(move offense, checker.source.raw, move edits))
+}

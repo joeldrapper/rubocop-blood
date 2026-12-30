@@ -1,0 +1,245 @@
+namespace rn.cops.lint_useless_setter_call
+
+pub const COP_NAME: str = "Lint/UselessSetterCall"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessSetterCall), notes: "spec corpus, 5 repos (own and default config) and autocorrect -a/-A on rails, mastodon, discourse and the spec corpus: 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUselessSetterCall(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        if nodes.node(id).as_def_node() is .Some(def) && check(def, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(def: prism.DefNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let body = def.body()?
+    if returns_nothing(def) { return .None }
+    let call = last_expression(body)?.as_call_node()?
+    if !call.is_attribute_write() || call.is_safe_navigation() { return .None }
+    let variable = call.receiver()?.as_local_variable_read_node()?
+    let tracker = Tracker { fresh: [] }
+    tracker.visit(body)
+    if !tracker.is_fresh(variable.name().as_slice()) { return .None }
+
+    let range = variable.location()
+    let name = source.text(range.start(), range.end())
+    let setter = call.location()
+    let line = b"\n".to_vec()
+    for _ in 0..rn.cops.util.column(source, setter.start()) { line.push(' ') }
+    line.push_bytes(name)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.insert_after(setter.start(), setter.end(), line)
+    let message = "Useless setter call to local variable `${name}`."
+    let offense = rn.offense.Offense.warning(COP_NAME, move message, range.start(), range.end())
+    .Some(offense.corrected_with(move corrector))
+}
+
+/// `DefNode#void_context?`: `initialize` or a setter.
+priv fn returns_nothing(def: prism.DefNode) -> bool {
+    let name = def.name().as_slice()
+    if name == b"initialize" { return def.receiver().is_none() }
+    rn.cops.util.assignment.is_setter(name)
+}
+
+/// `last_expression`: a body that is one parenthesized group is a `begin`, and
+/// its last child counts.
+priv fn last_expression(body: prism.Node) -> Option<prism.Node> {
+    let .Some(statements) = body.as_statements_node() else { return .Some(body) }
+    let list = statements.body()
+    if list.len() > 1 { return list.last() }
+    let only = list.first()?
+    let .Some(group) = only.as_parentheses_node() else { return .Some(only) }
+    let inner = group.body()?
+    match inner.as_statements_node() {
+        .Some(statements) => statements.body().last()
+        .None => .Some(inner)
+    }
+}
+
+/// `MethodVariableTracker`: the variables that hold an object made in the
+/// method. An argument, or an object from elsewhere, outlives the call.
+struct Tracker {
+    fresh: Vec<[u8]>
+}
+
+priv fn Tracker.is_fresh(tracker: Tracker, name: [u8]) -> bool { tracker.fresh.any { known => known == name } }
+
+priv fn Tracker.set(mut tracker: Tracker, name: [u8], fresh: bool) {
+    if !fresh {
+        tracker.fresh.retain({ known => known != name })
+    } else if !tracker.is_fresh(name) {
+        tracker.fresh.push(name)
+    }
+}
+
+/// `process_assignment`: a variable is as fresh as the one assigned to it.
+priv fn Tracker.assign(mut tracker: Tracker, name: [u8], value: prism.Node) {
+    let fresh = match variable_name(value) {
+        .Some(other) => tracker.is_fresh(other)
+        .None => is_constructor(value)
+    }
+    tracker.set(name, fresh)
+}
+
+/// The assignments of the method in Parser's order. `scan` goes into the value
+/// of a plain assignment only.
+priv fn Tracker.visit(mut tracker: Tracker, node: prism.Node) {
+    if node.as_multi_write_node() is .Some(write) { return tracker.assign_all(write) }
+    if operator_target(node) is .Some(name) { return tracker.set(name, true) }
+    if logical_write(node) is .Some((name, value)) { return tracker.assign(name, value) }
+    if plain_write(node) is .Some((name, value)) { tracker.assign(name, value) }
+    if node.as_unless_node() is .Some(branch) {
+        // Parser's `(if condition else_body then_body)`.
+        tracker.visit(branch.predicate())
+        if branch.else_clause() is .Some(clause) { tracker.visit(clause.as_node()) }
+        if branch.statements() is .Some(body) { tracker.visit(body.as_node()) }
+        return
+    }
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        tracker.visit(child)
+        at = child.end()
+    }
+}
+
+/// `process_multiple_assignment`: pairs targets and values by position, however
+/// a splat among them shifts the rest.
+priv fn Tracker.assign_all(mut tracker: Tracker, write: prism.MultiWriteNode) {
+    let values = write.value().as_array_node()
+    let lefts = write.lefts()
+    for i in 0..lefts.len() { tracker.assign_nth(lefts.at(i), values, i) }
+    let position = lefts.len()
+    if write.rest() is .Some(rest) && rest.kind() == .SplatNode { position += 1 }
+    let rights = write.rights()
+    for i in 0..rights.len() { tracker.assign_nth(rights.at(i), values, position + i) }
+}
+
+priv fn Tracker.assign_nth(mut tracker: Tracker, target: prism.Node, values: Option<prism.ArrayNode>, i: u64) {
+    let .Some(name) = target_name(target) else { return }
+    if values is .Some(array) && i < array.elements().len() {
+        tracker.assign(name, array.elements().at(i))
+    } else {
+        tracker.set(name, true)
+    }
+}
+
+/// `constructor?`: a literal or `Foo.new`.
+priv fn is_constructor(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) {
+        return call.name().as_slice() == b"new" && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none()
+    }
+    is_literal(node.kind())
+}
+
+/// `Node#literal?`.
+priv fn is_literal(kind: prism.Kind) -> bool {
+    match kind {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode => true
+        .SymbolNode | .InterpolatedSymbolNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => true
+        .ArrayNode | .HashNode | .RangeNode => true
+        .TrueNode | .FalseNode | .NilNode | .SourceFileNode | .SourceLineNode => true
+        _ => false
+    }
+}
+
+/// `variable?`: the variable the node reads.
+priv fn variable_name(node: prism.Node) -> Option<[u8]> {
+    if node.as_local_variable_read_node() is .Some(read) { return .Some(read.name().as_slice()) }
+    if node.as_instance_variable_read_node() is .Some(read) { return .Some(read.name().as_slice()) }
+    if node.as_class_variable_read_node() is .Some(read) { return .Some(read.name().as_slice()) }
+    .Some(node.as_global_variable_read_node()?.name().as_slice())
+}
+
+/// The variable a target of a multiple assignment names.
+priv fn target_name(node: prism.Node) -> Option<[u8]> {
+    if node.as_local_variable_target_node() is .Some(target) { return .Some(target.name().as_slice()) }
+    if node.as_instance_variable_target_node() is .Some(target) { return .Some(target.name().as_slice()) }
+    if node.as_class_variable_target_node() is .Some(target) { return .Some(target.name().as_slice()) }
+    .Some(node.as_global_variable_target_node()?.name().as_slice())
+}
+
+/// The variable and value of `a = b`.
+priv fn plain_write(node: prism.Node) -> Option<([u8], prism.Node)> {
+    match node.kind() {
+        .LocalVariableWriteNode => {
+            let write = node.as_local_variable_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        .InstanceVariableWriteNode => {
+            let write = node.as_instance_variable_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        .ClassVariableWriteNode => {
+            let write = node.as_class_variable_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        .GlobalVariableWriteNode => {
+            let write = node.as_global_variable_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        _ => .None
+    }
+}
+
+/// The variable and value of `a ||= b` or `a &&= b`.
+priv fn logical_write(node: prism.Node) -> Option<([u8], prism.Node)> {
+    match node.kind() {
+        .LocalVariableOrWriteNode => {
+            let write = node.as_local_variable_or_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        .LocalVariableAndWriteNode => {
+            let write = node.as_local_variable_and_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        .InstanceVariableOrWriteNode => {
+            let write = node.as_instance_variable_or_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        .InstanceVariableAndWriteNode => {
+            let write = node.as_instance_variable_and_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        .ClassVariableOrWriteNode => {
+            let write = node.as_class_variable_or_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        .ClassVariableAndWriteNode => {
+            let write = node.as_class_variable_and_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        .GlobalVariableOrWriteNode => {
+            let write = node.as_global_variable_or_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        .GlobalVariableAndWriteNode => {
+            let write = node.as_global_variable_and_write_node()?
+            .Some((write.name().as_slice(), write.value()))
+        }
+        _ => .None
+    }
+}
+
+/// The variable of `a += b`.
+priv fn operator_target(node: prism.Node) -> Option<[u8]> {
+    match node.kind() {
+        .LocalVariableOperatorWriteNode => .Some(node.as_local_variable_operator_write_node()?.name().as_slice())
+        .InstanceVariableOperatorWriteNode => .Some(node.as_instance_variable_operator_write_node()?.name().as_slice())
+        .ClassVariableOperatorWriteNode => .Some(node.as_class_variable_operator_write_node()?.name().as_slice())
+        .GlobalVariableOperatorWriteNode => .Some(node.as_global_variable_operator_write_node()?.name().as_slice())
+        _ => .None
+    }
+}

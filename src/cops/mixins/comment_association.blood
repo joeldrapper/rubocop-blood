@@ -1,0 +1,76 @@
+/// Which nodes Parser's `Comment::Associator` gives comments to, and which
+/// comments it gives them (`processed_source.ast_with_comments`). The cops
+/// walk the nodes themselves, each as far as it needs to.
+namespace rn.cops.mixins.comment_association
+
+/// Whether Parser has no node of its own for this one.
+pub fn is_wrapper(node: prism.Node) -> bool {
+    match node.kind() {
+        .ProgramNode | .StatementsNode | .ArgumentsNode | .ParametersNode | .BlockNode | .ElseNode | .RescueNode | .EnsureNode => true
+        .ImplicitNode | .ImplicitRestNode | .NumberedParametersNode | .ItParametersNode | .EmbeddedVariableNode => true
+        .BeginNode => node.as_begin_node() is .Some(body) && body.begin_keyword_loc().is_none()
+        _ => false
+    }
+}
+
+/// Whether Parser has a `begin` for the node, which gets no leading comments.
+pub fn is_begin(node: prism.Node) -> bool { node.kind() == .ParenthesesNode || node.kind() == .EmbeddedStatementsNode }
+
+/// The comments that go to a node: all but the `directives`.
+pub fn associable(parse: prism.Tree) -> Vec<rn.directives.comments.Comment> { rn.directives.comments.comments(parse)[directives(parse)..].to_vec() }
+
+/// How many comments at the top of the file go to no node: a shebang, a magic
+/// comment and an encoding comment, in that order
+/// (`advance_through_directive_comments`).
+pub fn directives(parse: prism.Tree) -> u64 {
+    let count = parse.comment_list.len()
+    let skip: u64 = 0
+    if skip < count && text_of(parse, skip).starts_with(b"#!") { skip += 1 }
+    if skip < count && is_magic(text_of(parse, skip)) { skip += 1 }
+    if skip < count && names_encoding(text_of(parse, skip)) { skip += 1 }
+    skip
+}
+
+priv fn text_of(parse: prism.Tree, i: u64) -> [u8] from { parse } { rn.directives.comments.at(parse, i).text(parse.source()) }
+
+/// Parser's `MAGIC_COMMENT_RE`:
+/// `/^#\s*(-\*-|)\s*(frozen_string_literal|warn_indent|warn_past_scope):.*\1$/`.
+priv fn is_magic(text: [u8]) -> bool {
+    let line: u64 = 0
+    while line < text.len() {
+        if text[line] == '#' && has_magic_key(text, line + 1) { return true }
+        line = std.bytes.find_byte(text, line, text.len(), '\n') + 1
+    }
+    false
+}
+
+priv fn has_magic_key(text: [u8], from: u64) -> bool {
+    let i = rn.cops.util.skip_space(text, from)
+    let emacs = text[i..].starts_with(b"-*-")
+    if emacs { i = rn.cops.util.skip_space(text, i + 3) }
+    let rest = text[i..]
+    let known = rest.starts_with(b"frozen_string_literal:") || rest.starts_with(b"warn_indent:") || rest.starts_with(b"warn_past_scope:")
+    known && (!emacs || text[i..rn.cops.util.line_end_of(text, i)].ends_with(b"-*-"))
+}
+
+/// Parser's `Buffer::ENCODING_RE`: `/[\s#](en)?coding\s*[:=]\s*(name)/`, where
+/// a name is at least one of `[A-Za-z0-9_-]`.
+priv fn names_encoding(text: [u8]) -> bool {
+    let n = text.len()
+    let at = std.bytes.find(text, 0, n, b"coding")
+    while at < n {
+        let word = if text[..at].ends_with(b"en") && at > 2 && opens_word(text[at - 3]) { at - 2 } else { at }
+        if word > 0 && opens_word(text[word - 1]) && has_encoding_value(text, at + 6) { return true }
+        at = std.bytes.find(text, at + 1, n, b"coding")
+    }
+    false
+}
+
+priv fn opens_word(b: u8) -> bool { b == '#' || rn.cops.util.is_space(b) }
+
+priv fn has_encoding_value(text: [u8], from: u64) -> bool {
+    let i = rn.cops.util.skip_space(text, from)
+    if i == text.len() || (text[i] != ':' && text[i] != '=') { return false }
+    i = rn.cops.util.skip_space(text, i + 1)
+    i < text.len() && (std.text.is_ascii_alnum(text[i]) || text[i] == '_' || text[i] == '-')
+}

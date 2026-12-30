@@ -1,0 +1,180 @@
+namespace rn.cops.style_multiline_if_modifier
+
+pub const COP_NAME: str = "Style/MultilineIfModifier"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMultilineIfModifier), notes: "verified 0 diffs: spec corpus, 5 default repos, IndentationWidth 3 / Layout/IndentationWidth Width 0 and 4 on 3 repos, edge cases (CRLF, BOM, multibyte, tabs, heredocs, comments, &., numbered/it blocks, Ruby 2.7/3.4); -a/-A 0 diffs on spec+rails/mastodon/sinatra, Width 4 and edge variants; a non-integer or negative width goes to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMultilineIfModifier(Box.new(Configured { width: rn.cops.util.options.indentation_width(options, config)? })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    width: u64
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), cop.width) }
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, width: u64) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in conditionals(nodes) {
+        let .Some(modifier) = Modifier.of(nodes.node(id)) else { continue }
+        if !is_multiline(modifier.body, source) { continue }
+        let (begin, end) = (modifier.begin, modifier.end)
+        // `part_of_ignored_node?`
+        if offenses.any({ offense => offense.begin <= begin && offense.end >= end }) { continue }
+        let message = "Favor a normal ${modifier.keyword}-statement over a modifier clause in a multiline statement."
+        offenses.push(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by(modifier.autocorrect(source, width)))
+    }
+    move offenses
+}
+
+/// The `if` and `unless` nodes in the order upstream visits them.
+priv fn conditionals(nodes: rn.cops.nodes.NodeIndex) -> Vec<u32> {
+    let ids = nodes.ids_of_any([.IfNode, .UnlessNode])
+    if !ids.any({ id => rn.cops.util.conditional.is_guard(nodes, id) }) { return move ids }
+    let ordered: Vec<u32> = []
+    push_conditionals(nodes, 0, nodes.end(0), mut ordered)
+    move ordered
+}
+
+/// The guard of an `in` clause is no `if` in Parser, and its condition comes
+/// after the pattern, which Prism has as the body.
+priv fn push_conditionals(nodes: rn.cops.nodes.NodeIndex, from: u32, to: u32, mut ordered: Vec<u32>) {
+    let id = from
+    while id < to {
+        if rn.cops.util.conditional.is_guard(nodes, id) {
+            let (condition, end) = (id + 1, nodes.end(id))
+            push_conditionals(nodes, nodes.end(condition), end, mut ordered)
+            push_conditionals(nodes, condition, nodes.end(condition), mut ordered)
+            id = end
+            continue
+        }
+        if nodes.kind(id) is .IfNode | .UnlessNode { ordered.push(id) }
+        id += 1
+    }
+}
+
+/// `body if predicate`.
+struct Modifier {
+    begin: u64
+    end: u64
+    keyword: str
+    predicate: prism.Node
+    body: prism.Node
+}
+
+priv fn Modifier.of(node: prism.Node) -> Option<Modifier> {
+    let (begin, end) = (node.location().start(), node.location().end())
+    if node.as_unless_node() is .Some(n) {
+        if n.end_keyword_loc().is_some() { return .None }
+        return .Some(Modifier { begin, end, keyword: "unless", predicate: n.predicate(), body: n.statements()?.body().first()? })
+    }
+    let n = node.as_if_node()?
+    if n.end_keyword_loc().is_some() || n.if_keyword_loc()?.as_slice() != b"if" { return .None }
+    .Some(Modifier { begin, end, keyword: "if", predicate: n.predicate(), body: n.statements()?.body().first()? })
+}
+
+/// `multiline?`: a block compares the lines of its delimiters, not the
+/// expression's.
+priv fn is_multiline(body: prism.Node, source: rn.source.SourceFile) -> bool {
+    let (begin, end) = match rn.cops.util.blocks.delimiters_of(body) {
+        .Some((open, close)) => (open.start(), close.start())
+        .None => (body.location().start(), body.location().end())
+    }
+    rn.cops.util.line0(source, begin) != rn.cops.util.line0(source, end)
+}
+
+/// Rewrites the statement, moving the heredoc bodies below it to follow the
+/// line that opens them.
+priv fn Modifier.autocorrect(modifier: Modifier, source: rn.source.SourceFile, width: u64) -> Vec<rn.offense.Edit> {
+    let column = rn.cops.util.column(source, modifier.begin)
+    let condition = modifier.predicate.location()
+    let edits: Vec<rn.offense.Edit> = []
+    let text = "${modifier.keyword} ${source.exact_text(condition.start(), condition.end())}"
+    if modifier.heredocs_after(modifier.predicate, source) is .Some(lines) {
+        text.push("\n${chomped(source.exact_text(lines.begin, lines.end))}")
+        edits.push(move lines)
+    }
+    text.push("\n${indented(modifier.body, column, width, source)}")
+    if modifier.heredocs_after(modifier.body, source) is .Some(lines) {
+        text.push("\n${chomped(source.exact_text(lines.begin, lines.end))}")
+        edits.push(move lines)
+    }
+    text.push("\n${std.text.repeat(" ", column)}end")
+    edits.push(rn.offense.Edit.replace(modifier.begin, modifier.end, source.text_bytes(text)))
+    edits.sort_by_key({ edit => edit.begin })
+    move edits
+}
+
+/// `heredoc_after`: the whole lines of the heredoc bodies of `part` that start
+/// after the statement's last line, as their removal.
+priv fn Modifier.heredocs_after(modifier: Modifier, part: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Edit> {
+    let last_line = rn.cops.util.line0(source, modifier.end)
+    let (begin, end) = (source.raw.len(), 0u64)
+    for literal in rn.cops.util.string_literals.in_node(part) {
+        if !literal.is_heredoc || rn.cops.util.line0(source, literal.content_begin) <= last_line { continue }
+        begin = std.num.min(begin, literal.content_begin)
+        end = std.num.max(end, literal.content_end)
+    }
+    if end == 0 { .None } else { .Some(rn.shapes.whole_lines_removal(source.raw, begin, end)) }
+}
+
+/// Ruby's `String#chomp`.
+priv fn chomped(text: str) -> str {
+    let end = text.len()
+    if end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+    if end > 0 && text.byte(end - 1) == '\r' { end -= 1 }
+    text[..end].clone()
+}
+
+/// `indented_body`: the lines of `body`, one level deeper.
+priv fn indented(body: prism.Node, column: u64, width: u64, source: rn.source.SourceFile) -> str {
+    let range = body.location()
+    let text = "${std.text.repeat(" ", column)}${source.exact_text(range.start(), range.end())}"
+    let indentation = std.text.repeat(" ", column + width)
+    let verbatim = verbatim_lines(body, source)
+    let out = std.text.with_capacity(text.len() + indentation.len())
+    let number = rn.cops.util.line0(source, range.start())
+    let at: u64 = 0
+    while at < text.len() {
+        let end = line_after(text, at)
+        // `line.sub(/^\s{column}/, indentation(node))`: `\s` is ASCII, so
+        // `column` characters are `column` bytes.
+        let is_kept = text[at..end] == "\n" || !starts_with_spaces(text[at..end], column) || verbatim.any({ lines => lines.0 <= number && number <= lines.1 })
+        if !is_kept {
+            out.push(indentation)
+            at += column
+        }
+        out.push(text[at..end])
+        at = end
+        number += 1
+    }
+    move out
+}
+
+/// Where the line after the one at `from` starts.
+priv fn line_after(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    std.num.min(end + 1, text.len())
+}
+
+priv fn starts_with_spaces(line: str, count: u64) -> bool { line.len() >= count && std.bytes.of_str(line[..count]).all({ byte => rn.cops.util.is_space(byte) }) }
+
+/// `verbatim_lines_in`: the first and last lines of each string's text that
+/// indentation would change.
+priv fn verbatim_lines(body: prism.Node, source: rn.source.SourceFile) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    for literal in rn.cops.util.string_literals.in_node(body) {
+        if literal.is_squiggly { continue }
+        if literal.is_heredoc {
+            lines.push((rn.cops.util.line0(source, literal.content_begin), rn.cops.util.line0(source, literal.content_end)))
+        } else {
+            lines.push((rn.cops.util.line0(source, literal.begin) + 1, rn.cops.util.line0(source, literal.end)))
+        }
+    }
+    move lines
+}

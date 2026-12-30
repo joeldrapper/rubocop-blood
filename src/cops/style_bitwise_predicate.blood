@@ -1,0 +1,89 @@
+namespace rn.cops.style_bitwise_predicate
+
+pub const COP_NAME: str = "Style/BitwisePredicate"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleBitwisePredicate), notes: "zero diffs: copdiff spec+default+src (27), difftest repos and rubocop specs, -a/-A repos+mini; -c runs at 2.4/2.7/3.3/3.4 x parser_whitequark/parser_prism, Safe/SafeAutoCorrect/AutoCorrect false; edge files (signed literals, &., numblock/itblock, CRLF, iso-8859-1, binary); binary source keeps bytes, message binary as upstream" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleBitwisePredicate(Box.new(Configured { safe: options.corrects_safely() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `Offense#correction_safe`
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let eq = rn.cops.util.parser_eq.ParserEq { numblock: true, ..rn.cops.util.parser_eq.ParserEq.for_file(file) }
+    let offenses = check(file.source, file.nodes(), eq)
+    for offense in mut offenses { offense.correction_safe = cop.safe }
+    move offenses
+}
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, eq: rn.cops.util.parser_eq.ParserEq) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls_to([b"positive?", b"zero?", b"==", b"!=", b">", b">="]) {
+        if check_call(call, source, eq) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check_call(call: prism.CallNode, source: rn.source.SourceFile, eq: rn.cops.util.parser_eq.ParserEq) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    let name = call.name().as_slice()
+    let predicate = name == b"positive?" || name == b"zero?"
+    let equality = name == b"=="
+    if call.is_safe_navigation() { return .None }
+    let (operation, in_begin) = bit_operation(call.receiver()?)?
+    let arguments = rn.cops.util.arguments.all(call)
+    let lhs = operation.receiver()?
+    let rhs = rn.cops.util.arguments.all(operation)[0]
+    let method: str = if predicate {
+        if arguments.len() != 0 { return .None }
+        if name == b"zero?" { "nobits?" } else { "anybits?" }
+    } else {
+        if arguments.len() != 1 { return .None }
+        // Parser node `==`, not `eql?`: `1i == 1.0i`.
+        if equality && in_begin && (eq.equal(rhs, arguments[0]) || eq.equal(lhs, arguments[0])) {
+            "allbits?"
+        } else {
+            let wanted: i64 = if name == b">=" { 1 } else { 0 }
+            if rn.cops.util.integer.value(arguments[0], eq.fold_signed_numeric, source) != .Some(wanted) { return .None }
+            if equality { "nobits?" } else { "anybits?" }
+        }
+    }
+    let left = node_text(source, lhs)
+    let right = node_text(source, rhs)
+    let preferred = if method == "allbits?" && left == node_text(source, arguments[0]) {
+        "${right}.allbits?(${left})"
+    } else {
+        "${left}.${method}(${right})"
+    }
+    let (begin, end) = rn.shapes.send_range(call)
+    let message = "Replace with `${preferred}` for comparison with bit flags."
+    let state = source.formatted_state(message)
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end).with_message_state(state)
+    .Some(offense.corrected_by([rn.offense.Edit.replace(begin, end, source.text_bytes(preferred))]))
+}
+
+/// The `(send _ :& _)` of a bit operation, and whether it was in a `begin`.
+priv fn bit_operation(node: prism.Node) -> Option<(prism.CallNode, bool)> {
+    if node.kind() == .ParenthesesNode { return .Some((and_send(rn.cops.util.parenthesized.only_child(node)?)?, true)) }
+    .Some((and_send(node)?, false))
+}
+
+/// `(send _ :& _)`.
+priv fn and_send(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"&" || call.is_safe_navigation() || call.receiver().is_none() { return .None }
+    if rn.shapes.literal_block(call).is_some() || rn.cops.util.arguments.count(call) != 1 { return .None }
+    .Some(call)
+}
+
+/// The node's source as upstream's `Range#source`; a binary source's non-ASCII
+/// bytes are spelled, to come back as bytes through `text_bytes`.
+priv fn node_text(source: rn.source.SourceFile, node: prism.Node) -> str {
+    source.exact_text(node.location().start(), node.location().end())
+}

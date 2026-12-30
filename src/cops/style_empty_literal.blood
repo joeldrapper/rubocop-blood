@@ -1,0 +1,192 @@
+namespace rn.cops.style_empty_literal
+
+pub const COP_NAME: str = "Style/EmptyLiteral"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEmptyLiteral), notes: "0 diffs: spec corpus, 5 default + 4 src repos, scratch configs (StringLiterals double_quotes/disabled, StringLiteralsFrozenByDefault true/false, FrozenStringLiteralComment off, Ruby 2.7/3.4, magic comments, CRLF, heredocs, &., it/_1 blocks); native -a/-A 0 diffs on specs, full corpus and scratch configs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let frozen_by_default: Option<bool> = .None
+    if config.all_cops("StringLiteralsFrozenByDefault") is .Some(value) && !value.is_nil() { frozen_by_default = .Some(value.truthy()) }
+    .Ok(.StyleEmptyLiteral(Box.new(Configured {
+        double_quotes: rn.cops.util.quote_style.enforce_double_quotes(config),
+        frozen_by_default,
+        wants_frozen_comment: config.cop_enabled_in_config("Style/FrozenStringLiteralComment"),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    double_quotes: bool
+    /// `AllCops: StringLiteralsFrozenByDefault`.
+    frozen_by_default: Option<bool>
+    /// Whether `Style/FrozenStringLiteralComment` is enabled.
+    wants_frozen_comment: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer, rx.Cache } {
+    let nodes = file.nodes()
+    let has_frozen_strings: Option<bool> = .None
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode]) {
+        let .Some(found) = Constructor.of(nodes.node(id)) else { continue }
+        if found.literal == .String {
+            let is_frozen = has_frozen_strings ?? cop.has_frozen_strings(file)
+            has_frozen_strings = .Some(is_frozen)
+            if is_frozen { continue }
+        }
+        if cop.check(nodes, id, found, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+@derive(Copy, Eq)
+enum Literal { Array, Hash, String }
+
+/// A `send` that makes an empty array, hash or string.
+@derive(Copy)
+struct Constructor {
+    literal: Literal
+    /// `Array.new`, not `Array[]` or `Array([])`: a block gives it a meaning.
+    is_new: bool
+    begin: u64
+    end: u64
+}
+
+priv fn Constructor.of(node: prism.Node) -> Option<Constructor> {
+    let begin = node.location().start()
+    if node.as_call_node() is .Some(call) {
+        let method = call.name().as_slice()
+        if call.is_safe_navigation() || (method != b"new" && method != b"[]" && method != b"Array" && method != b"Hash") { return .None }
+        let given = Given.of(call)
+        let receiver = call.receiver()
+        let (_, end) = rn.shapes.send_range(call)
+        if receiver is .Some(class) { return constructor(class, method, given, begin, end) }
+        // `Array([])` and `Hash([])`
+        if given != .EmptyArray { return .None }
+        if method == b"Array" { return .Some(Constructor { literal: .Array, is_new: false, begin, end }) }
+        return if method == b"Hash" { .Some(Constructor { literal: .Hash, is_new: false, begin, end }) } else { .None }
+    }
+    if rn.cops.util.attribute_write.of(node) is .Some(write) { return constructor(write.receiver, write.name, .Nothing, begin, write.selector.end()) }
+    let (class, end) = indexed_write(node)?
+    constructor(class, b"[]", .Nothing, begin, end)
+}
+
+/// The receiver of `receiver[] += value` and its like, and the end of the `[]`.
+priv fn indexed_write(node: prism.Node) -> Option<(prism.Node, u64)> {
+    if node.as_index_operator_write_node() is .Some(write) {
+        if write.is_safe_navigation() || write.arguments().is_some() || write.block().is_some() { return .None }
+        return .Some((write.receiver()?, write.closing_loc().end()))
+    }
+    if node.as_index_or_write_node() is .Some(write) {
+        if write.is_safe_navigation() || write.arguments().is_some() || write.block().is_some() { return .None }
+        return .Some((write.receiver()?, write.closing_loc().end()))
+    }
+    let write = node.as_index_and_write_node()?
+    if write.is_safe_navigation() || write.arguments().is_some() || write.block().is_some() { return .None }
+    .Some((write.receiver()?, write.closing_loc().end()))
+}
+
+/// `(send (const {nil? cbase} :Array) :new (array)?)`, `(... :Hash) :new)`,
+/// `(... :String) :new)`, and `[]` of the first two.
+priv fn constructor(class: prism.Node, method: [u8], given: Given, begin: u64, end: u64) -> Option<Constructor> {
+    let is_new = method == b"new"
+    if !is_new && method != b"[]" { return .None }
+    if rn.shapes.is_global_const(class, [b"Array"]) {
+        return if given == .Nothing || (is_new && given == .EmptyArray) { .Some(Constructor { literal: .Array, is_new, begin, end }) } else { .None }
+    }
+    if given != .Nothing { return .None }
+    if rn.shapes.is_global_const(class, [b"Hash"]) { return .Some(Constructor { literal: .Hash, is_new, begin, end }) }
+    if is_new && rn.shapes.is_global_const(class, [b"String"]) { .Some(Constructor { literal: .String, is_new, begin, end }) } else { .None }
+}
+
+/// What the patterns ask about the arguments of a call. A `&block` is one.
+@derive(Copy, Eq)
+enum Given { Nothing, EmptyArray, Other }
+
+priv fn Given.of(call: prism.CallNode) -> Given {
+    if !rn.shapes.has_parser_args(call) { return .Nothing }
+    let .Some(arguments) = call.arguments() else { return .Other }
+    let list = arguments.arguments()
+    let is_alone = list.len() == 1 && (call.block().is_none() || rn.shapes.literal_block(call).is_some())
+    if is_alone && list.at(0).as_array_node() is .Some(array) && array.elements().is_empty() { .EmptyArray } else { .Other }
+}
+
+/// `frozen_strings?`
+priv fn Configured.has_frozen_strings(cop: Configured, file: rn.cops.FileContext) -> bool needs { rn.tokens.lex.Lexer, rx.Cache } {
+    if rn.cops.mixins.frozen_string_literal.enabled(file, cop.frozen_by_default ?? false) { return true }
+    if !cop.wants_frozen_comment || cop.frozen_by_default.is_some() { return false }
+    // `frozen_string_literals_disabled?`
+    for line0 in 0..rn.cops.mixins.frozen_string_literal.leading_comment_lines(file) {
+        if rn.cops.mixins.frozen_string_literal.comment_at(file, line0).frozen_string_literal_setting() is .Some(setting) && setting is .Bool(false) { return false }
+    }
+    true
+}
+
+/// `on_send`.
+priv fn Configured.check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32, found: Constructor, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    if found.literal == .String {
+        let literal = rn.cops.util.quote_style.empty_string(cop.double_quotes)
+        return .Some(offense("Use string literal `${literal}` instead of `String.new`.", found, found.begin, found.end, literal))
+    }
+    let is_array = found.literal == .Array
+    if found.is_new && has_default_block(nodes, id, found.literal) { return .None }
+    let call = source.text(found.begin, found.end)
+    if is_array { return .Some(offense("Use array literal `[]` instead of `${call}`.", found, found.begin, found.end, "[]")) }
+
+    let message = "Use hash literal `{}` instead of `${call}`."
+    let .Some(arguments) = command_arguments(nodes, id) else { return .Some(offense(message, found, found.begin, found.end, "{}")) }
+    // `{}` would open a block here: the arguments get parentheses.
+    let text = "({}"
+    for i in 1..arguments.len() {
+        let argument = arguments[i].location()
+        text.push(", ")
+        text.push(source.text(argument.start(), argument.end()))
+    }
+    text.push(")")
+    .Some(offense(message, found, found.begin - 1, arguments[arguments.len() - 1].location().end(), text))
+}
+
+priv fn offense(message: str, found: Constructor, begin: u64, end: u64, text: str) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, message.clone(), found.begin, found.end).corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(text))])
+}
+
+/// `array_with_block` and `hash_with_block`: whether the call without arguments
+/// has a block, or is all there is in the block of another such call (which
+/// upstream's pattern, looking at the parent, takes for its own).
+priv fn has_default_block(nodes: rn.cops.nodes.NodeIndex, id: u32, literal: Literal) -> bool {
+    let .Some(call) = nodes.node(id).as_call_node() else { return false }
+    if rn.shapes.literal_block(call).is_some() { return is_bare_new(call, literal) }
+    enclosing_block_call(nodes, id) is .Some(outer) && is_bare_new(outer, literal)
+}
+
+/// The call whose block has the node `id` for its whole body.
+priv fn enclosing_block_call(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.CallNode> {
+    let statements = nodes.parent_node(id)?.as_statements_node()?
+    if statements.body().len() != 1 { return .None }
+    let block = nodes.parent_node(statements.as_node().index())?.as_block_node()?
+    nodes.parent_node(block.as_node().index())?.as_call_node()
+}
+
+priv fn is_bare_new(call: prism.CallNode, literal: Literal) -> bool {
+    if call.is_safe_navigation() || rn.shapes.has_parser_args(call) || call.name().as_slice() != b"new" { return false }
+    let .Some(class) = call.receiver() else { return false }
+    if literal == .Array { rn.shapes.is_global_const(class, [b"Array"]) } else { rn.shapes.is_global_const(class, [b"Hash"]) }
+}
+
+/// `first_argument_unparenthesized?`: the arguments of the call or `super`
+/// without parentheses whose first argument is the call `id`.
+priv fn command_arguments(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Vec<prism.Node>> {
+    if rn.shapes.literal_block(nodes.node(id).as_call_node()?).is_some() { return .None }
+    let arguments = nodes.parent_node(id)?.as_arguments_node()?
+    if arguments.arguments().at(0).index() != id { return .None }
+    let owner = nodes.parent_node(arguments.as_node().index())?
+    if owner.as_super_node() is .Some(call) {
+        return if call.rparen_loc().is_none() { .Some(rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())) } else { .None }
+    }
+    let call = owner.as_call_node()?
+    let is_operator = rn.cops.util.nil_methods.operator_method(call.name().as_slice()) && call.call_operator_loc().is_none()
+    if call.is_safe_navigation() || is_operator || (call.closing_loc() is .Some(closing) && closing.as_slice() == b")") { return .None }
+    .Some(rn.cops.util.arguments.all(call))
+}

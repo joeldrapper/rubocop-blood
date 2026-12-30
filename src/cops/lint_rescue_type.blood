@@ -1,0 +1,65 @@
+namespace rn.cops.lint_rescue_type
+
+pub const COP_NAME: str = "Lint/RescueType"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRescueType), notes: "Verified against 1.92.3: 0 diffs on offenses, -a and -A for the spec corpus (73 offenses, 73 files corrected) and the 10 corpus variants (0 offenses); spaced signed numerics (`- 1`, `+ 1.5`, `- 1r`, `- 1i`) at 2.7, 3.3/3.4 parser_whitequark and 3.4 parser_prism; edge files at Ruby 2.7 and 3.4 incl. CRLF, ISO-8859-1, Shift_JIS and UTF-8, and `# encoding: binary`/ascii-8bit sources whose message quotes raw non-UTF-8 bytes (a binary `format`ted message, 7-bit flagged), byte for byte in the default and json formatters with -a/-A, including upstream's crashes (progress raises `invalid byte sequence in UTF-8` on such a message, json `source sequence is illegal/malformed utf-8` on such a correction: exit 2); no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRescueType(Box.new(Configured { whitequark: config.parser_engine() != "parser_prism" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RescueNode) {
+        if nodes.node(id).as_rescue_node() is .Some(clause) && cop.offense(file, clause) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.offense(cop: Configured, file: rn.cops.FileContext, clause: prism.RescueNode) -> Option<rn.offense.Offense> {
+    let exceptions = clause.exceptions()
+    let invalid: Vec<rn.source.Quote> = []
+    let names = ""
+    // `correction`: the valid exceptions, after a space unless none remain.
+    let valid: Vec<u8> = []
+    for i in 0..exceptions.len() {
+        let exception = exceptions.at(i)
+        let (begin, end) = (exception.location().start(), exception.location().end())
+        if cop.is_invalid(exception) {
+            let quote = file.source.quote(begin, end)
+            if !invalid.is_empty() { names.push(", ") }
+            names.push(quote.text)
+            invalid.push(move quote)
+        } else {
+            valid.push_str(if valid.is_empty() { " " } else { ", " })
+            file.source.buffer_bytes(begin, end, mut valid)
+        }
+    }
+    if invalid.is_empty() { return .None }
+    let keyword = clause.keyword_loc()
+    let end = exceptions.last()?.location().end()
+    let message = "Rescuing from `${names}` will raise a `TypeError` instead of catching the actual exception."
+    // `join` of binary sources stays binary, and `format` flags it 7-bit.
+    let state = rn.source.Quote.state_of(invalid, rn.rstring.State.FORMATTED_BINARY)
+    .Some(rn.offense.Offense.warning(COP_NAME, move message, keyword.start(), end).with_message_state(state).corrected_by([rn.offense.Edit.replace(keyword.end(), end, move valid)]))
+}
+
+/// `INVALID_TYPES`, of which parser_whitequark's `- 1` is one.
+priv fn Configured.is_invalid(cop: Configured, exception: prism.Node) -> bool {
+    match exception.kind() {
+        .ArrayNode | .HashNode | .StringNode | .InterpolatedStringNode | .SourceFileNode => true
+        .SymbolNode => rn.cops.util.parser_literal.is_sym(exception)
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceLineNode => true
+        .NilNode | .TrueNode | .FalseNode => true
+        .CallNode => cop.whitequark && exception.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some()
+        _ => false
+    }
+}

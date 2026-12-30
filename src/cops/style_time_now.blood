@@ -1,0 +1,62 @@
+namespace rn.cops.style_time_now
+
+pub const COP_NAME: str = "Style/TimeNow"
+
+priv const MSG: str = "Prefer `Time.now` over `Time.new` to retrieve the current time."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleTimeNow), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus); no options; fixtures at TargetRubyVersion 2.6/3.4 with -a/-A: &., ::Time, Time::new, Foo::Time, new(), multiline dot, blocks incl. _1/it, block-pass, op/or/and-asgn, index/multi-assign targets, .(), dstr/xstr/heredoc interpolation, %w, `new ()`, endless def, lambda, rescue modifier, disable directive, CRLF, Latin-1; pending enablement with/without NewCops" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleTimeNow(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes()) }
+
+/// `on_send` and `on_csend`: a call, or the `send` that `Time.new += 1` reads.
+priv fn check(nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for kind in [prism.Kind.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode] {
+        for id in nodes.ids_of(kind) {
+            if check_node(nodes.node(id)) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+priv fn check_node(node: prism.Node) -> Option<rn.offense.Offense> {
+    if node.as_call_node() is .Some(call) {
+        if call.name().as_slice() != b"new" || rn.shapes.has_parser_args(call) { return .None }
+        let receiver = call.receiver()?
+        let selector = call.message_loc()?
+        let (begin, end) = rn.shapes.send_range(call)
+        return offense(receiver, selector.start(), begin, end)
+    }
+    if node.as_call_operator_write_node() is .Some(write) {
+        return check_target(write.receiver(), write.read_name().as_slice(), write.message_loc())
+    }
+    if node.as_call_or_write_node() is .Some(write) {
+        return check_target(write.receiver(), write.read_name().as_slice(), write.message_loc())
+    }
+    let write = node.as_call_and_write_node()?
+    check_target(write.receiver(), write.read_name().as_slice(), write.message_loc())
+}
+
+/// The `send` of an operator assignment spans its receiver and selector.
+priv fn check_target(receiver: Option<prism.Node>, name: [u8], selector: Option<prism.Location>) -> Option<rn.offense.Offense> {
+    if name != b"new" { return .None }
+    let target = receiver?
+    let word = selector?
+    offense(target, word.start(), target.location().start(), word.end())
+}
+
+/// Replaces the selector, and any empty parentheses after it, with `now`.
+priv fn offense(receiver: prism.Node, selector: u64, begin: u64, end: u64) -> Option<rn.offense.Offense> {
+    if !rn.shapes.is_global_const(receiver, [b"Time"]) { return .None }
+    let edit = rn.offense.Edit.replace(selector, end, std.bytes.of_str("now"))
+    .Some(rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([move edit]))
+}

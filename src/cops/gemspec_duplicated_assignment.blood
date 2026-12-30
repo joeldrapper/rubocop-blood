@@ -1,0 +1,435 @@
+namespace rn.cops.gemspec_duplicated_assignment
+
+pub const COP_NAME: str = "Gemspec/DuplicatedAssignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.GemspecDuplicatedAssignment), notes: "0 diffs: spec corpus (g01-g02), 10 corpus variants (copdiff), difftest --only; fixtures (default, TargetRubyVersion 2.6/3.4, parser_prism 3.3, Include override, Severity override) for duplicate attrs/`[]=`/masgn/csend, separate/identical/nested spec blocks, first-block variable name, non-spec `_1`/`it` blocks, every literal key kind (str/dstr/xstr/sym/dsym/%w/array/hash/range/regexp/rational/negative/float/nil/true/heredoc/__FILE__), squiggly heredoc keys/values, multi-line nodes (odd ranges), CRLF, ISO-8859-1, disable directives; no autocorrect upstream" }
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.GemspecDuplicatedAssignment(Box.new(Configured {
+        options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options.from_config(config),
+        stale_heredoc_hash: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options
+    stale_heredoc_hash: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let help = rn.cops.gemspec_attribute_assignment.gemspec_help.GemspecHelp.new(file.nodes(), cop.options)
+    let assignments = [send for send in help.assignment_method_declarations() if rn.cops.util.assignment.is_setter(send.name)]
+    let indexed = help.indexed_assignment_method_declarations()
+    if assignments.len() < 2 && indexed.len() < 2 { return [] }
+
+    let hasher = Hasher { source: file.source, path: file.path, options: cop.options, stale_heredoc_hash: cop.stale_heredoc_hash }
+    let specifications = Specifications.new(file.nodes(), hasher)
+    let index = file.source.line_index()
+    let offenses: Vec<rn.offense.Offense> = []
+    let first_lines: Map<(Option<u64>, Vec<u8>), u64> = Map.new()
+    for send in assignments {
+        let key = (specifications.around(send.id), send.name.to_vec())
+        match first_lines.get_cloned(key) {
+            .Some(line) => add(mut offenses, file.source, send.begin, send.end, std.text.from_utf8_lossy(send.name), line)
+            .None => { let _ = first_lines.insert(move key, index.line_of(send.begin) + 1) }
+        }
+    }
+    first_lines.clear()
+    for assignment in indexed {
+        let target = assignment.attribute.to_vec()
+        target.push('[')
+        hasher.write(assignment.key, mut target)
+        let key = (specifications.around(assignment.id), move target)
+        match first_lines.get_cloned(key) {
+            .Some(line) => {
+                let range = assignment.key.location()
+                let name = "${std.text.from_utf8_lossy(assignment.attribute)}[${file.source.text(range.start(), range.end())}]="
+                add(mut offenses, file.source, assignment.begin, assignment.end, name, line)
+            }
+            .None => { let _ = first_lines.insert(move key, index.line_of(assignment.begin) + 1) }
+        }
+    }
+    move offenses
+}
+
+/// `register_offense`. Upstream makes the range from the node's first line and
+/// its first and last columns, so for one over several lines it ends oddly.
+priv fn add(mut offenses: Vec<rn.offense.Offense>, source: rn.source.SourceFile, begin: u64, end: u64, name: str, first_line: u64) {
+    let index = source.line_index()
+    let (_, column) = index.line_col(begin)
+    let (_, last_column) = index.line_col(end)
+    let length = if last_column > column { last_column - column } else { 0 }
+    let stop = rn.cops.util.byte_at_char(source, index.char_offset(begin) + length)
+    if offenses.any({ other => other.begin == begin && other.end == stop }) { return }
+    offenses.push(rn.offense.Offense.new(COP_NAME, "`${name}` method calls already given on line ${first_line} of the gemspec.", begin, stop))
+}
+
+/// The gemspec blocks of a file. Upstream groups assignments by the block's
+/// node, so blocks with equal nodes are one.
+struct Specifications {
+    nodes: rn.cops.nodes.NodeIndex
+    /// Each block's call, in preorder, and the number of the first equal one.
+    blocks: Vec<(u32, u64)>
+}
+
+priv fn Specifications.new(nodes: rn.cops.nodes.NodeIndex, hasher: Hasher) -> Specifications {
+    let ids: Vec<u32> = []
+    for (id, call) in nodes.calls() {
+        if rn.cops.gemspec_attribute_assignment.gemspec_help.gem_specification_call(call).is_some() { ids.push(id) }
+    }
+    if ids.len() < 2 { return Specifications { nodes, blocks: [(id, 0) for id in ids] } }
+    let hashes: Map<Vec<u8>, u64> = Map.new()
+    let blocks: Vec<(u32, u64)> = []
+    for id in ids {
+        let hash: Vec<u8> = []
+        hasher.write(nodes.node(id), mut hash)
+        let next = hashes.len()
+        let group = hashes.get_cloned(hash) ?? next
+        if group == next { let _ = hashes.insert(move hash, next) }
+        blocks.push((id, group))
+    }
+    Specifications { nodes, blocks: move blocks }
+}
+
+/// `enclosing_specification`: the innermost block around a node.
+priv fn Specifications.around(specifications: Specifications, id: u32) -> Option<u64> {
+    let innermost: Option<u64> = .None
+    for (block, group) in specifications.blocks {
+        if block != id && specifications.nodes.contains(block, id) { innermost = .Some(group) }
+    }
+    innermost
+}
+
+/// Writes nodes so that two read the same if Parser's nodes are equal, which
+/// leaves out where they are.
+struct Hasher {
+    source: view rn.source.SourceFile
+    /// The buffer's name, the value of `__FILE__`.
+    path: [u8]
+    options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options
+    /// `parser_whitequark` dedents a `<<~` heredoc's strings after their nodes
+    /// cached `hash`, so `group_by` also tells apart heredocs whose text
+    /// differed before that.
+    stale_heredoc_hash: bool
+}
+
+priv fn Hasher.write(hasher: Hasher, node: prism.Node, mut out: Vec<u8>) {
+    if hasher.write_number(node, mut out) || hasher.write_text(node, mut out) || hasher.write_name(node, mut out) || hasher.write_collection(node, mut out) { return }
+    match node.kind() {
+        .SelfNode => out.push_bytes(b"self")
+        .NilNode => out.push_bytes(b"nil")
+        .TrueNode => out.push_bytes(b"true")
+        .FalseNode => out.push_bytes(b"false")
+        _ => match node.as_call_node() {
+            .Some(call) => hasher.write_call(call, mut out)
+            .None => hasher.write_source(node, mut out)
+        }
+    }
+}
+
+/// A value after its length, so that no two run together.
+priv fn write_value(tag: [u8], value: [u8], mut out: Vec<u8>) {
+    out.push_bytes(tag)
+    out.push('(')
+    out.push_u64_le(value.len())
+    out.push_bytes(value)
+    out.push(')')
+}
+
+priv fn Hasher.write_optional(hasher: Hasher, node: Option<prism.Node>, mut out: Vec<u8>) {
+    match node {
+        .Some(node) => hasher.write(node, mut out)
+        .None => out.push_bytes(b"nil")
+    }
+}
+
+priv fn Hasher.write_list(hasher: Hasher, tag: [u8], nodes: prism.NodeList, mut out: Vec<u8>) {
+    out.push_bytes(tag)
+    out.push('(')
+    hasher.write_items(nodes, mut out)
+    out.push(')')
+}
+
+priv fn Hasher.write_items(hasher: Hasher, nodes: prism.NodeList, mut out: Vec<u8>) {
+    for i in 0..nodes.len() {
+        out.push(' ')
+        hasher.write(nodes.at(i), mut out)
+    }
+}
+
+/// A numeric literal, if it is one.
+priv fn Hasher.write_number(hasher: Hasher, node: prism.Node, mut out: Vec<u8>) -> bool {
+    if !hasher.options.spaced_signed_numbers { return write_number(node, false, mut out) }
+    match rn.cops.gemspec_attribute_assignment.gemspec_help.signed_number(node) {
+        .Some(number) => write_number(number, node.as_call_node() is .Some(call) && call.name().as_slice() == b"-@", mut out)
+        .None => write_number(node, false, mut out)
+    }
+}
+
+priv fn write_number(node: prism.Node, negated: bool, mut out: Vec<u8>) -> bool {
+    if node.as_integer_node() is .Some(integer) {
+        write_integer(integer.value(), negated, mut out)
+    } else if node.as_float_node() is .Some(float) {
+        let value = if negated { -float.value() } else { float.value() }
+        // 0.0 == -0.0
+        if value == 0.0 { value = 0.0 }
+        out.push_bytes(b"float(")
+        out.push_u64_le(value.to_bits())
+        out.push(')')
+    } else if node.as_rational_node() is .Some(rational) {
+        out.push_bytes(b"rational(")
+        write_integer(rational.numerator(), negated, mut out)
+        write_integer(rational.denominator(), false, mut out)
+        out.push(')')
+    } else if node.as_imaginary_node() is .Some(imaginary) {
+        out.push_bytes(b"complex(")
+        let _ = write_number(imaginary.numeric(), negated, mut out)
+        out.push(')')
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn write_integer(integer: prism.Integer, negated: bool, mut out: Vec<u8>) {
+    let digits = integer.digits()
+    let len = digits.len()
+    while len > 0 && digits[len - 1] == 0 { len -= 1 }
+    out.push_bytes(b"int(")
+    out.push(if len > 0 && integer.negative != negated { '-' } else { '+' })
+    for digit in digits[..len] { out.push_u32_le(digit) }
+    out.push(')')
+}
+
+/// A string, symbol, regexp or the like, if it is one.
+priv fn Hasher.write_text(hasher: Hasher, node: prism.Node, mut out: Vec<u8>) -> bool {
+    if node.as_string_node() is .Some(string) {
+        let value = rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(hasher.source, string.unescaped(), string.is_forced_utf8_encoding())
+        write_string(string.content_loc().as_slice(), value, mut out)
+        hasher.write_stale(string.opening_loc(), string.content_loc().as_slice(), value, mut out)
+    } else if node.as_x_string_node() is .Some(string) {
+        let value = rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(hasher.source, string.unescaped(), string.is_forced_utf8_encoding())
+        out.push_bytes(b"xstr(")
+        write_string(string.content_loc().as_slice(), value, mut out)
+        out.push(')')
+        hasher.write_stale(.Some(string.opening_loc()), string.content_loc().as_slice(), value, mut out)
+    } else if node.as_symbol_node() is .Some(symbol) {
+        write_value(b"sym", rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(hasher.source, symbol.unescaped(), symbol.is_forced_utf8_encoding()), mut out)
+    } else if node.as_interpolated_string_node() is .Some(string) {
+        hasher.write_list(b"dstr", string.parts(), mut out)
+        hasher.write_stale(string.opening_loc(), hasher.text_of(string.parts()), b"", mut out)
+    } else if node.as_interpolated_x_string_node() is .Some(string) {
+        hasher.write_list(b"xstr", string.parts(), mut out)
+        hasher.write_stale(.Some(string.opening_loc()), hasher.text_of(string.parts()), b"", mut out)
+    } else if node.as_interpolated_symbol_node() is .Some(symbol) {
+        hasher.write_list(b"dsym", symbol.parts(), mut out)
+    } else if node.as_regular_expression_node() is .Some(regexp) {
+        let options = regexp.closing_loc().as_slice()[1..].to_vec()
+        options.sort()
+        options.dedup()
+        write_value(b"regexp", regexp.content_loc().as_slice(), mut out)
+        write_value(b"regopt", options, mut out)
+    } else if node.kind() == .SourceFileNode {
+        write_value(b"str", hasher.path, mut out)
+    } else {
+        return false
+    }
+    true
+}
+
+/// A `str`, or a `dstr` of its lines when it has several.
+priv fn write_string(content: [u8], value: [u8], mut out: Vec<u8>) {
+    if std.bytes.find_byte(content, 0, content.len(), '\n') + 1 >= content.len() {
+        write_value(b"str", value, mut out)
+        return
+    }
+    out.push_bytes(b"dstr(")
+    let start: u64 = 0
+    while start < value.len() {
+        let end = std.num.min(std.bytes.find_byte(value, start, value.len(), '\n') + 1, value.len())
+        // As [Hasher.write_items] does for an `InterpolatedStringNode`.
+        out.push(' ')
+        write_value(b"str", value[start..end], mut out)
+        start = end
+    }
+    out.push(')')
+}
+
+/// What a string's stale hash saw: the source of a `<<~` heredoc, or the value
+/// of another string.
+priv fn Hasher.write_stale(hasher: Hasher, opening: Option<prism.Location>, content: [u8], value: [u8], mut out: Vec<u8>) {
+    if !hasher.stale_heredoc_hash { return }
+    let squiggly = opening is .Some(opening) && opening.as_slice().starts_with(b"<<~")
+    write_value(b"raw", if squiggly { content } else { value }, mut out)
+}
+
+priv fn Hasher.text_of(hasher: Hasher, parts: prism.NodeList) -> [u8] {
+    let (.Some(first), .Some(last)) = (parts.first(), parts.last()) else { return b"" }
+    let begin = first.location().start()
+    hasher.source.raw[begin..std.num.max(begin, last.location().end())]
+}
+
+/// A variable or constant, if it is one.
+priv fn Hasher.write_name(hasher: Hasher, node: prism.Node, mut out: Vec<u8>) -> bool {
+    if node.as_local_variable_read_node() is .Some(variable) {
+        write_value(b"lvar", variable.name().as_slice(), mut out)
+    } else if node.kind() == .ItLocalVariableReadNode {
+        write_value(b"lvar", b"it", mut out)
+    } else if node.as_instance_variable_read_node() is .Some(variable) {
+        write_value(b"ivar", variable.name().as_slice(), mut out)
+    } else if node.as_class_variable_read_node() is .Some(variable) {
+        write_value(b"cvar", variable.name().as_slice(), mut out)
+    } else if node.as_global_variable_read_node() is .Some(variable) {
+        write_value(b"gvar", variable.name().as_slice(), mut out)
+    } else if node.as_local_variable_write_node() is .Some(write) {
+        write_value(b"lvasgn", write.name().as_slice(), mut out)
+        hasher.write(write.value(), mut out)
+    } else if node.as_constant_read_node() is .Some(constant) {
+        out.push_bytes(b"const(nil")
+        write_value(b"", constant.name().as_slice(), mut out)
+        out.push(')')
+    } else if node.as_constant_path_node() is .Some(path) {
+        out.push_bytes(b"const(")
+        match path.parent() {
+            .Some(parent) => hasher.write(parent, mut out)
+            .None => out.push_bytes(b"cbase")
+        }
+        if path.name() is .Some(name) { write_value(b"", name.as_slice(), mut out) }
+        out.push(')')
+    } else {
+        return false
+    }
+    true
+}
+
+/// A node that only holds others, if it is one.
+priv fn Hasher.write_collection(hasher: Hasher, node: prism.Node, mut out: Vec<u8>) -> bool {
+    if node.as_array_node() is .Some(array) {
+        hasher.write_list(b"array", array.elements(), mut out)
+    } else if rn.shapes.hash_elements(node) is .Some(elements) {
+        hasher.write_list(b"hash", elements, mut out)
+    } else if node.as_assoc_node() is .Some(pair) && pair.value().kind() != .ImplicitNode {
+        hasher.write_pair(b"pair", .Some(pair.key()), .Some(pair.value()), mut out)
+    } else if node.as_range_node() is .Some(range) {
+        hasher.write_pair(if range.is_exclude_end() { b"erange" } else { b"irange" }, range.left(), range.right(), mut out)
+    } else if node.as_assoc_splat_node() is .Some(splat) {
+        hasher.write_one(b"kwsplat", splat.value(), mut out)
+    } else if node.as_splat_node() is .Some(splat) {
+        hasher.write_one(b"splat", splat.expression(), mut out)
+    } else if node.as_block_argument_node() is .Some(block) {
+        hasher.write_one(b"block_pass", block.expression(), mut out)
+    } else if node.as_embedded_variable_node() is .Some(embedded) {
+        hasher.write(embedded.variable(), mut out)
+    } else if node.as_embedded_statements_node() is .Some(embedded) {
+        hasher.write_begin(embedded.statements(), mut out)
+    } else if node.as_parentheses_node() is .Some(parentheses) {
+        match parentheses.body() {
+            .Some(body) if body.kind() != .StatementsNode => hasher.write_one(b"begin", .Some(body), mut out)
+            .Some(body) => hasher.write_begin(body.as_statements_node(), mut out)
+            .None => hasher.write_begin(.None, mut out)
+        }
+    } else if node.as_statements_node() is .Some(statements) {
+        // One statement is itself, several are a `begin`.
+        if statements.body().len() == 1 { hasher.write(statements.body().at(0), mut out) } else { hasher.write_begin(.Some(statements), mut out) }
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn Hasher.write_one(hasher: Hasher, tag: [u8], node: Option<prism.Node>, mut out: Vec<u8>) {
+    out.push_bytes(tag)
+    out.push_bytes(b"( ")
+    hasher.write_optional(node, mut out)
+    out.push(')')
+}
+
+priv fn Hasher.write_pair(hasher: Hasher, tag: [u8], left: Option<prism.Node>, right: Option<prism.Node>, mut out: Vec<u8>) {
+    out.push_bytes(tag)
+    out.push('(')
+    hasher.write_optional(left, mut out)
+    out.push(' ')
+    hasher.write_optional(right, mut out)
+    out.push(')')
+}
+
+priv fn Hasher.write_begin(hasher: Hasher, statements: Option<prism.StatementsNode>, mut out: Vec<u8>) {
+    out.push_bytes(b"begin(")
+    if statements is .Some(statements) { hasher.write_items(statements.body(), mut out) }
+    out.push(')')
+}
+
+priv fn Hasher.write_call(hasher: Hasher, call: prism.CallNode, mut out: Vec<u8>) {
+    out.push_str(if call.is_safe_navigation() { "csend(" } else { "send(" })
+    hasher.write_optional(call.receiver(), mut out)
+    write_value(b"name", call.name().as_slice(), mut out)
+    if call.arguments() is .Some(arguments) { hasher.write_items(arguments.arguments(), mut out) }
+    if call.block() is .Some(argument) && argument.kind() == .BlockArgumentNode {
+        out.push(' ')
+        hasher.write(argument, mut out)
+    }
+    out.push(')')
+    if rn.shapes.literal_block(call) is .Some(block) {
+        out.push_bytes(b" block(")
+        hasher.write_parameters(block.parameters(), mut out)
+        out.push(' ')
+        hasher.write_optional(block.body(), mut out)
+        out.push(')')
+    }
+}
+
+/// A block's parameters: plain required ones by name, others by their source.
+priv fn Hasher.write_parameters(hasher: Hasher, parameters: Option<prism.Node>, mut out: Vec<u8>) {
+    let .Some(node) = parameters else {
+        out.push_bytes(b"args()")
+        return
+    }
+    if node.as_numbered_parameters_node() is .Some(numbered) {
+        out.push_bytes(b"numargs(")
+        out.push(numbered.maximum())
+        out.push(')')
+    } else if node.kind() == .ItParametersNode {
+        out.push_bytes(b"itargs")
+    } else if required_names(node) is .Some(names) {
+        out.push_bytes(b"args(")
+        for name in names { write_value(b"arg", name, mut out) }
+        out.push(')')
+    } else {
+        hasher.write_source(node, mut out)
+    }
+}
+
+/// The names of block parameters that are all plain and required.
+priv fn required_names(node: prism.Node) -> Option<Vec<[u8]>> {
+    let list = node.as_block_parameters_node()?
+    let parameters = list.parameters()?
+    if !list.locals().is_empty() || !rn.cops.util.block_argument.only_requireds(parameters) { return .None }
+    let names: Vec<[u8]> = []
+    for parameter in parameters.requireds().iter() { names.push(parameter.as_required_parameter_node()?.name().as_slice()) }
+    .Some(move names)
+}
+
+/// Any other node by its source, or by its place when that does not tell what
+/// the node is: with a heredoc, whose body is elsewhere, or `__LINE__`.
+priv fn Hasher.write_source(hasher: Hasher, node: prism.Node, mut out: Vec<u8>) {
+    if is_opaque(node) {
+        out.push_bytes(b"unique(")
+        out.push_u64_le(node.location().start())
+        out.push(')')
+    } else {
+        write_value(b"src", node.location().as_slice(), mut out)
+    }
+}
+
+priv fn is_opaque(node: prism.Node) -> bool {
+    for id in node.index()..node.end() {
+        let inner = node.t.at(id)
+        match inner.kind() {
+            .SourceLineNode => return true
+            .StringNode | .XStringNode | .InterpolatedStringNode | .InterpolatedXStringNode if inner.location().as_slice().starts_with(b"<<") => return true
+            _ => {}
+        }
+    }
+    false
+}

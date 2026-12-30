@@ -1,0 +1,289 @@
+namespace rn.cops.layout_redundant_line_break
+
+pub const COP_NAME: str = "Layout/RedundantLineBreak"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutRedundantLineBreak), notes: "0 diffs incl. -a/-A: spec corpus (67 offenses), 5 default repos (28,187 offenses), InspectBlocks/LineLength Max/disabled/SingleLineBlockChain/tab width variants, edge cases (CRLF, BOM, encodings, heredocs, __LINE__); reparsed equivalence on Prism trees" }
+
+pub const AUTOCORRECTS: bool = true
+
+/// `to_single_line`'s patterns for a backslash between two string literals,
+/// with what it puts there: the literals are joined, or added when their quotes
+/// differ.
+const LITERAL_BREAKS: [(str, str); 3] = [
+    ("\" *\\\\\\n[ \\t\\n\\x0B\\x0C\\r]*'", "\" + '")
+    ("' *\\\\\\n[ \\t\\n\\x0B\\x0C\\r]*\"", "' + \"")
+    ("([\"']) *\\\\\\n[ \\t\\n\\x0B\\x0C\\r]*\\1", "")
+]
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.LayoutRedundantLineBreak(Box.new(Configured {
+        max_line_length: rn.cops.util.options.max_line_length(config)?,
+        tab_width: rn.cops.util.options.tab_width(options, config)?,
+        inspect_blocks: options.is_on("InspectBlocks"),
+        single_line_block_chain: config.cop_enabled_in_config("Layout/SingleLineBlockChain"),
+        literal_breaks: [(rx.ruby(pattern, 0), replacement.clone()) for (pattern, replacement) in LITERAL_BREAKS],
+    })))
+}
+
+
+pub struct Configured {
+    /// `Layout/LineLength`'s `Max`, when that cop is enabled.
+    max_line_length: Option<i64>
+    tab_width: i64
+    inspect_blocks: bool
+    /// `single_line_block_chain_enabled?`.
+    single_line_block_chain: bool
+    /// [LITERAL_BREAKS], compiled.
+    literal_breaks: Vec<(rx.Regex, str)>
+}
+
+/// 1-based, inclusive.
+@derive(Copy)
+struct Lines {
+    first: u64
+    last: u64
+}
+
+struct Inspection {
+    cop: view Configured
+    file: view rn.cops.FileContext
+    nodes: Vec<rn.cops.layout_redundant_line_break.tree.Node>
+    /// The 1-based lines comments start on, in order.
+    comment_lines: Vec<u64>
+    /// What `offense?` said of a node, and `verified_by_reparse`: neither changes,
+    /// and every `send` in an expression climbs to the same node.
+    candidates: Map<u64, bool>
+    verified: Map<u64, bool>
+    reparser: rn.cops.layout_redundant_line_break.reparse.Reparser
+    /// `ignored_nodes`.
+    ignored: Vec<u64>
+    /// `@offense_line_ranges`.
+    corrected_lines: Vec<Lines>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rx.Cache } {
+    let lines = file.source.line_index()
+    let inspection = Inspection {
+        cop,
+        file,
+        nodes: rn.cops.layout_redundant_line_break.tree.build(file.source, file.parse.node()),
+        comment_lines: [lines.line_of(comment.start.to_u64()) + 1 for comment in file.parse.comment_list],
+        candidates: Map.new(),
+        verified: Map.new(),
+        reparser: rn.cops.layout_redundant_line_break.reparse.Reparser.new(file),
+        ignored: [],
+        corrected_lines: [],
+        offenses: [],
+    }
+    let skips_locals = ends_with_percent_blank(file.source.raw)
+    for id in 0..inspection.nodes.len() {
+        match inspection.nodes[id].kind {
+            .Send(_) => inspection.check(inspection.whole_expression(id))
+            .LocalAssignment if !skips_locals => inspection.check(id)
+            .Assignment => inspection.check(id)
+            _ => {}
+        }
+    }
+    move inspection.offenses
+}
+
+/// `end_with_percent_blank_string?`: Parser's buffer ends with `%\n\n`.
+priv fn ends_with_percent_blank(raw: [u8]) -> bool {
+    let end = raw.len()
+    for _ in 0..2 {
+        if end == 0 || raw[end - 1] != '\n' { return false }
+        end -= 1
+        if end > 0 && raw[end - 1] == '\r' { end -= 1 }
+    }
+    end > 0 && raw[end - 1] == '%'
+}
+
+/// The node `on_send` climbs to.
+priv fn Inspection.whole_expression(inspection: Inspection, id: u64) -> u64 {
+    let nodes = inspection.nodes.view_of()
+    let node = id
+    while node > 0 {
+        let parent = nodes[node].parent
+        let climbs = match nodes[parent].kind {
+            .Send(send) => !send.safe
+            .Logical { .. } => true
+            // `convertible_block?`: the send node of a block, called with
+            // parentheses or without arguments.
+            .Block { .. } => parent + 1 == node && nodes[node].kind is .Send(send) && (send.parenthesized || !send.arguments)
+            _ => false
+        }
+        if !climbs { break }
+        node = parent
+    }
+    node
+}
+
+/// `check_assignment`, and the rest of `on_send`.
+priv fn Inspection.check(mut inspection: Inspection, id: u64) needs { prism.C, rx.Cache } {
+    let known = inspection.candidates.get_cloned(id)
+    let candidate = known ?? inspection.is_offense(id)
+    if known.is_none() { inspection.candidates.insert(id, candidate) }
+    if candidate && !inspection.is_part_of_ignored(id) { inspection.register(id) }
+}
+
+/// `part_of_ignored_node?`.
+priv fn Inspection.is_part_of_ignored(inspection: Inspection, id: u64) -> bool {
+    let nodes = inspection.nodes.view_of()
+    let node = nodes[id]
+    std.slice.any(inspection.ignored, { other => nodes[other].begin <= node.begin && nodes[other].end >= node.end })
+}
+
+/// `register_offense`.
+priv fn Inspection.register(mut inspection: Inspection, id: u64) needs { prism.C, rx.Cache } {
+    let joined = inspection.joined_lines(id)
+    if inspection.is_too_long(joined) { return }
+    if inspection.verified.get_cloned(id) == .Some(false) { return }
+
+    let (begin, end) = (inspection.nodes[id].begin, inspection.nodes[id].end)
+    let line = inspection.cop.to_single_line(inspection.reparser.text(begin, end))
+        let replacement = rn.cops.util.strip(line).to_vec()
+    let verified = inspection.reparser.verifies(begin, end, replacement)
+    inspection.verified.insert(id, verified)
+    if !verified { return }
+
+    let edit = rn.offense.Edit.replace(begin, end, move replacement)
+    inspection.offenses.push(rn.offense.Offense.new(COP_NAME, "Redundant line break detected.", begin, end).corrected_by([move edit]))
+    inspection.ignored.push(id)
+    inspection.corrected_lines.retain({ lines => lines.first < joined.first || lines.last > joined.last })
+    inspection.corrected_lines.push(joined)
+}
+
+/// `joined_line_range`: offenses registered on a line the node shares get joined
+/// onto that line too.
+priv fn Inspection.joined_lines(inspection: Inspection, id: u64) -> Lines {
+    let lines = inspection.lines(id)
+    let joined = lines
+    for other in inspection.corrected_lines {
+        if other.first > lines.last || lines.first > other.last { continue }
+        joined.first = std.num.min(joined.first, other.first)
+        joined.last = std.num.max(joined.last, other.last)
+    }
+    joined
+}
+
+priv fn Inspection.lines(inspection: Inspection, id: u64) -> Lines {
+    let index = inspection.file.source.line_index()
+    let node = inspection.nodes[id]
+    Lines { first: index.line_of(node.begin) + 1, last: index.line_of(node.end) + 1 }
+}
+
+/// `offense?`, with the line length, which is the most work, last.
+priv fn Inspection.is_offense(inspection: Inspection, id: u64) -> bool needs { rx.Cache } {
+    let node = inspection.nodes[id]
+    let lines = inspection.lines(id)
+    let multiline = match node.kind {
+        .Block { multiline } => multiline
+        _ => lines.first != lines.last
+    }
+    // `safe_to_split?` and `comment_within?`
+    if !multiline || node.holds_bar || inspection.has_comment(lines) { return false }
+    let inspected = match node.kind {
+        // `require_backslash?`
+        .Logical { operator } => {
+            let line = inspection.file.source.line_index().line_of(operator)
+            inspection.file.source.line_text(line).ends_with("\\")
+        }
+        .Send(send) if send.index_chained => false
+        _ => inspection.is_inspected(node)
+    }
+    inspected && !inspection.is_too_long(lines)
+}
+
+priv fn Inspection.has_comment(inspection: Inspection, lines: Lines) -> bool {
+    let next = std.slice.partition_point(inspection.comment_lines, { line => line < lines.first })
+    next < inspection.comment_lines.len() && inspection.comment_lines[next] <= lines.last
+}
+
+/// Not `configured_to_not_be_inspected?`.
+priv fn Inspection.is_inspected(inspection: Inspection, node: rn.cops.layout_redundant_line_break.tree.Node) -> bool {
+    // `other_cop_takes_precedence?`
+    if inspection.cop.single_line_block_chain && node.holds_chained_block { return false }
+    inspection.cop.inspect_blocks || !(node.kind is .Block { .. } || node.holds_multiline_block)
+}
+
+/// `too_long_as_single_line?`.
+priv fn Inspection.is_too_long(inspection: Inspection, lines: Lines) -> bool needs { rx.Cache } {
+    let .Some(max) = inspection.cop.max_line_length else { return false }
+    let source = inspection.file.source
+    let text: Vec<u8> = []
+    for number in lines.first..std.num.min(lines.last, source.line_count()) + 1 {
+        if number > lines.first { text.push('\n') }
+        text.append_move(source.line_bytes(number - 1))
+    }
+    inspection.cop.line_length(inspection.cop.to_single_line(text), source.encoding().is_binary()) > max
+}
+
+/// `line_length`: characters (bytes in a binary file), with the tabs in the
+/// indentation expanded. A line of nothing but tabs has no indentation.
+priv fn Configured.line_length(cop: Configured, line: [u8], binary: bool) -> i64 {
+    let length = if binary { line.len() } else { std.text.from_utf8_lossy(line).char_count() }
+    let tabs: u64 = 0
+    while tabs < line.len() && line[tabs] == '\t' { tabs += 1 }
+    if tabs == line.len() { tabs = 0 }
+    length.to_i64() + tabs.to_i64() * (cop.tab_width - 1)
+}
+
+/// `to_single_line`.
+priv fn Configured.to_single_line(cop: Configured, source: [u8]) -> Vec<u8> needs { rx.Cache } {
+    if std.bytes.find(source, 0, source.len(), b"\\\n") == source.len() { return join_lines(join_method_chains(source)) }
+    let text = source.to_vec()
+    for (pattern, replacement) in cop.literal_breaks { text = replace_all(pattern, text, replacement) }
+    join_lines(join_method_chains(text))
+}
+
+priv fn replace_all(pattern: rx.Regex, text: [u8], replacement: [u8]) -> Vec<u8> needs { rx.Cache } {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let copied: u64 = 0
+    for (begin, end) in pattern.find_iter(text) {
+        out.push_bytes(text[copied..begin])
+        out.push_bytes(replacement)
+        copied = end
+    }
+    out.push_bytes(text[copied..])
+    move out
+}
+
+/// `gsub(/\n\s*(?=(&)?\.\w)/, '')`: the space before a call in a method chain.
+priv fn join_method_chains(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let copied: u64 = 0
+    let newline = std.bytes.find_byte(text, 0, text.len(), '\n')
+    while newline < text.len() {
+        let next = rn.cops.util.skip_space(text, newline)
+        let dot = if next < text.len() && text[next] == '&' { next + 1 } else { next }
+        if dot + 1 < text.len() && text[dot] == '.' && rn.cops.util.is_word(text[dot + 1]) {
+            out.push_bytes(text[copied..newline])
+            copied = next
+        }
+        newline = std.bytes.find_byte(text, next, text.len(), '\n')
+    }
+    out.push_bytes(text[copied..])
+    move out
+}
+
+/// `gsub(/\s*\\?\n\s*/, ' ')`: any other line break, with or without a
+/// backslash.
+priv fn join_lines(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let copied: u64 = 0
+    let newline = std.bytes.find_byte(text, 0, text.len(), '\n')
+    while newline < text.len() {
+        let escaped = newline > copied && text[newline - 1] == '\\'
+        let begin = if escaped { newline - 1 } else { newline }
+        while begin > copied && rn.cops.util.is_space(text[begin - 1]) { begin -= 1 }
+        out.push_bytes(text[copied..begin])
+        out.push(' ')
+        copied = rn.cops.util.skip_space(text, newline)
+        // After a plain newline the match goes on past one with a backslash.
+        if !escaped && text[copied..].starts_with(b"\\\n") { copied = rn.cops.util.skip_space(text, copied + 1) }
+        newline = std.bytes.find_byte(text, copied, text.len(), '\n')
+    }
+    out.push_bytes(text[copied..])
+    move out
+}

@@ -1,0 +1,262 @@
+/// State shared by every configuration a `ConfigStore` resolves: options,
+/// the process environment, and RuboCop's global state (the default
+/// configuration, the cop registry, obsoletion rules, loaded plugins and
+/// features; see [rn.config.tables.Tables]), which plugins and required
+/// features can change mid-run.
+namespace rn.config.context
+
+/// Where text upstream would print goes.
+@derive(Copy, Eq)
+pub enum Stream { Stdout, Stderr }
+
+/// The color upstream gives the text with Rainbow (shown only when color is
+/// enabled).
+@derive(Copy, Eq)
+pub enum Color { None, Yellow, Red }
+
+/// Receives everything configuration loading prints (warnings, debug
+/// output), in order. Text includes the trailing newline Ruby's `warn` or
+/// `puts` would add.
+pub service Output default Output.Plain {
+    fn text(stream: Stream, color: Color, text: str)
+}
+
+/// Prints without color.
+pub layer Output.Plain: Output needs { std.sys.Stdio } {
+    fn text(stream: Stream, _color: Color, text: str) {
+        let _ = match stream {
+            .Stdout => (try std.sys.Stdio.write_out(text)).is_ok()
+            .Stderr => (try std.sys.Stdio.write_err_bytes(text)).is_ok()
+        }
+    }
+}
+
+/// One text [Output.Captured] received.
+pub struct Printed { stream: Stream, color: Color, text: str }
+
+/// Keeps what would be printed.
+pub layer Output.Captured(log: view Mutex<Vec<Printed>>): Output {
+    fn text(stream: Stream, color: Color, text: str) {
+        log.with { mut l => l.push(Printed { stream, color, text: text.clone() }) }
+    }
+}
+
+/// How to run `ruby/config_helper.rb`.
+pub struct RubyCommand {
+    ruby: str
+    script: str
+}
+
+pub fn RubyCommand.default() -> RubyCommand needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let script = std.sys.Env.var("RUBOCOP_NATIVE_CONFIG_HELPER") ?? "${package_dir()}/ruby/config_helper.rb"
+    RubyCommand { ruby: std.sys.Env.var("RUBOCOP_NATIVE_RUBY") ?? "ruby", script }
+}
+
+/// The rubocop-native package's directory: the one above the running
+/// program, or else above the working directory, that holds
+/// `ruby/config_helper.rb`. Empty when neither does.
+pub fn package_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let starts: Vec<str> = []
+    if (try std.sys.Process.self_path()) is .Ok(exe) { starts.push(exe) }
+    if (try std.sys.Fs.resolve(".")) is .Ok(cwd) { starts.push("${cwd}/.") }
+    for s in starts {
+        let dir = rn.config.pathutil.dirname(s)
+        loop {
+            if exists("${dir}/ruby/config_helper.rb") { return dir }
+            if dir == "/" || dir == "." { break }
+            dir = rn.config.pathutil.dirname(dir)
+        }
+    }
+    ""
+}
+
+/// The options that affect configuration loading (`ConfigLoader`'s
+/// accessors, `ConfigStore#apply_options!`) and the environment.
+pub struct ConfigOptions {
+    /// `Dir.pwd`, which upstream caches for the run (`PathUtil.pwd`), as a
+    /// [rn.rstring.os_text] spelling, like every other path here.
+    cwd: str
+    /// `$HOME` (`None` when unset).
+    home: Option<str>
+    /// `$XDG_CONFIG_HOME`.
+    xdg_config_home: Option<str>
+    /// `$RUBOCOP_TARGET_RUBY_VERSION`.
+    target_ruby_version_env: Option<str>
+    /// `-c FILE`, as given.
+    config_file: Option<str>
+    force_default_config: bool
+    debug: bool
+    ignore_parent_exclusion: bool
+    ignore_unrecognized_cops: bool
+    disable_pending_cops: bool
+    enable_pending_cops: bool
+    /// `--enable-all-cops`.
+    enable_all_cops: bool
+    /// `--disable-all-cops`.
+    disable_all_cops: bool
+    /// `--preview` / `--no-preview`.
+    preview: Option<bool>
+    /// `ConfigStore#unvalidated`.
+    validate: bool
+    /// `FileFinder.root_level`: upward searches stop here (tests only).
+    root_level: Option<str>
+    /// The directory standing in for RuboCop's gem root (`RUBOCOP_HOME`):
+    /// `config/default.yml` under it is the default configuration's path.
+    rubocop_home: str
+    ruby: RubyCommand
+}
+
+/// Options for a plain run in `cwd`, reading `HOME`, `XDG_CONFIG_HOME`
+/// and `RUBOCOP_TARGET_RUBY_VERSION` from the process environment.
+pub fn ConfigOptions.new(cwd: str) -> ConfigOptions needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home: Option<str> = match std.sys.Env.var_bytes("HOME") {
+        .Some(b) => .Some(rn.rstring.os_text(b.view_of()))
+        .None => .None
+    }
+    ConfigOptions {
+        cwd: cwd.clone(), home, xdg_config_home: std.sys.Env.var("XDG_CONFIG_HOME"),
+        target_ruby_version_env: std.sys.Env.var("RUBOCOP_TARGET_RUBY_VERSION"), config_file: .None,
+        force_default_config: false, debug: false, ignore_parent_exclusion: false, ignore_unrecognized_cops: false,
+        disable_pending_cops: false, enable_pending_cops: false, enable_all_cops: false, disable_all_cops: false,
+        preview: .None, validate: true, root_level: .None,
+        rubocop_home: std.sys.Env.var("RUBOCOP_NATIVE_RUBOCOP_HOME") ?? "${package_dir()}/vendor/rubocop",
+        ruby: RubyCommand.default(),
+    }
+}
+
+/// What a store resolves its configurations with.
+pub struct Context {
+    options: ConfigOptions
+    /// RuboCop's process-wide state, and every configuration resolved so far.
+    tables: rn.config.tables.Tables
+    /// The outer option: whether it has been looked for.
+    project_root: Option<Option<str>>
+    lockfiles: Map<str, Option<Vec<rn.config.lockfile.Spec>>>
+    /// Target Ruby versions found in files, by base directory and loaded path.
+    target_rubies: Map<str, Result<rn.config.target_ruby.TargetRuby, rn.config.error.ConfigError>>
+    /// Which Ruby helper this store uses ([rn.config.helper.Ruby.open]).
+    ruby: u64
+}
+
+pub fn Context.new(move options: ConfigOptions) -> Context needs { rn.config.helper.Ruby, rn.config.libyaml.C, rx.Cache } {
+    let env = rn.config.pathutil.Env { cwd: options.cwd.clone(), home: options.home.clone() }
+    let tables = rn.config.tables.Tables.new(move env, rn.config.registry.Registry.core(), rn.config.obsoletion.Obsoletion.core())
+    Context { options, tables, project_root: .None, lockfiles: Map.new(), target_rubies: Map.new(), ruby: rn.config.helper.Ruby.open() }
+}
+
+pub fn Context.default_file(context: Context) -> str { "${context.options.rubocop_home}/config/default.yml" }
+
+// ---- printing ----
+
+/// Ruby's `warn`: adds a newline unless the text ends with one.
+pub fn Context.warn(_context: Context, color: Color, text: str) needs { Output } { Output.text(.Stderr, color, line(text)) }
+
+/// Ruby's `puts`, under `--debug` only.
+pub fn Context.debug(context: Context, text: str) needs { Output } {
+    if context.options.debug { Output.text(.Stdout, .None, line(text)) }
+}
+
+/// Ruby's `print`, under `--debug` only.
+pub fn Context.debug_part(context: Context, text: str) needs { Output } {
+    if context.options.debug { Output.text(.Stdout, .None, text) }
+}
+
+priv fn line(text: str) -> str { if text.ends_with("\n") { text.clone() } else { "${text}\n" } }
+
+// ---- files ----
+
+/// Whether a spelled path names something.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(rn.rstring.fs_path(path))).is_ok() }
+
+/// Whether a spelled path names a regular file.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(rn.rstring.fs_path(path))) is .Ok(found) && found.kind == .File
+}
+
+/// Whether a spelled path names a directory.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(rn.rstring.fs_path(path))) is .Ok(found) && found.kind == .Dir
+}
+
+/// A file's text, invalid UTF-8 replaced; `None` when it can't be read.
+pub fn read_lossy(path: str) -> Option<str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_os(rn.rstring.fs_path(path))) is .Ok(bytes) { .Some(std.text.from_utf8_lossy(bytes)) } else { .None }
+}
+
+/// `FileFinder#traverse_directories_upwards`: `start` expanded, then each
+/// parent, stopping after `stop` or the root level.
+pub fn Context.ascend(context: Context, start: str, stop: Option<str>) -> Vec<str> {
+    let dir = context.tables.env.expand(start)
+    let out = [dir.clone()]
+    while dir != "/" && !(stop is .Some(s) && s == dir) && !(context.options.root_level is .Some(s) && s == dir) {
+        dir = rn.config.pathutil.dirname(dir)
+        out.push(dir.clone())
+    }
+    out
+}
+
+/// `FileFinder#find_file_upwards`.
+pub fn Context.find_file_upwards(context: Context, name: str, start: str, stop: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    first_in(context.ascend(start, stop), name)
+}
+
+/// `FileFinder#find_last_file_upwards`.
+pub fn Context.find_last_file_upwards(context: Context, name: str, start: str, stop: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let dirs = context.ascend(start, stop)
+    dirs.reverse()
+    first_in(dirs, name)
+}
+
+priv fn first_in(dirs: [str], name: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in dirs {
+        let path = rn.config.pathutil.join(dir, name)
+        if exists(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// `ConfigFinder.project_root`: the directory of the topmost `Gemfile`
+/// (or `gems.rb`) above the working directory.
+pub fn Context.project_root(mut context: Context) -> Option<str> needs { std.sys.Fs } {
+    if context.project_root is .Some(found) { return found.clone() }
+    let root: Option<str> = .None
+    for name in ["Gemfile", "gems.rb"] {
+        if context.find_last_file_upwards(name, context.tables.env.cwd, .None) is .Some(path) {
+            root = .Some(rn.config.pathutil.dirname(path))
+            break
+        }
+    }
+    context.project_root = .Some(root.clone())
+    root
+}
+
+/// `Config#base_dir_for_path_parameters` for a loaded path.
+pub fn Context.base_dir_for(context: Context, loaded_path: Option<str>) -> str {
+    if loaded_path is .Some(path) && rn.config.pathutil.basename(path).starts_with(".rubocop") && !context.is_home_config(path) {
+        return context.tables.env.expand(rn.config.pathutil.dirname(path))
+    }
+    context.tables.env.cwd.clone()
+}
+
+priv fn Context.is_home_config(context: Context, path: str) -> bool {
+    context.tables.env.home is .Some(home) && path == rn.config.pathutil.join(home, ".rubocop.yml")
+}
+
+/// `Config#bundler_lock_file_path`.
+pub fn Context.lock_path(context: Context, loaded_path: Option<str>, base_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if loaded_path.is_none() { return .None }
+    for name in ["Gemfile.lock", "gems.locked"] {
+        if context.find_file_upwards(name, base_dir, .None) is .Some(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// The specs of a lockfile: `None` when it can't be read, empty when
+/// Bundler can't parse it.
+pub fn Context.lockfile_specs(mut context: Context, path: str) -> Option<Vec<rn.config.lockfile.Spec>> needs { rx.Cache, std.sys.Fs } {
+    if context.lockfiles.get_view(path) is .Some(found) { return found.to_owned() }
+    let specs: Option<Vec<rn.config.lockfile.Spec>> = .None
+    if read_lossy(path) is .Some(text) { specs = .Some(rn.config.lockfile.parse(text) ?? []) }
+    context.lockfiles.insert(path.clone(), specs.clone())
+    specs
+}

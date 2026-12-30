@@ -1,0 +1,161 @@
+namespace rn.cops.style_concat_array_literals
+
+pub const COP_NAME: str = "Style/ConcatArrayLiterals"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleConcatArrayLiterals), notes: "zero diffs (offenses, -a, -A): spec corpus, 5 repos src/default (copdiff, difftest), rubocop spec suite and its mini corpus; no options. Edge cases at Ruby 2.7 (Parser), 3.3 parser_whitequark and 3.4 (Prism), compared in the offenses/json/emacs/progress formatters and by corrected file bytes: one/several literals, %w/%i/%W/%I with interpolation and escapes, splats, nested, mixed args, &blk, &., no receiver, empty arrays, multi-line with/without parens and trailing commas, comments inside, heredocs, block/numblock/itblock, chained calls, directives, =begin, __END__, CRLF, BOM, ISO-8859-1, Shift_JIS, US-ASCII, invalid UTF-8. Under `# encoding: binary` the message is a `format`ted binary string (FORMATTED_BINARY) holding the raw source bytes, and upstream's formatter crashes on it (emacs/progress `invalid byte sequence in UTF-8`, json `partial character in source, but hit end`) match, exit 2 included" }
+
+const OPENING: str = "push("
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleConcatArrayLiterals(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"concat"]) {
+        if array_arguments(call) is .Some(arrays) && check(call, arrays, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// The arguments, if there are some and all are array literals.
+priv fn array_arguments(call: prism.CallNode) -> Option<Vec<prism.ArrayNode>> {
+    let arguments = call.arguments()?.arguments()
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+    let arrays: Vec<prism.ArrayNode> = []
+    for argument in arguments.iter() { arrays.push(argument.as_array_node()?) }
+    if arrays.is_empty() { .None } else { .Some(move arrays) }
+}
+
+priv fn check(call: prism.CallNode, arrays: [prism.ArrayNode], file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+    let begin = call.message_loc()?.start()
+    let (_, end) = rn.shapes.send_range(call)
+    // A binary source's bytes stay as they are (spelled), as in upstream's
+    // binary `Range#source`.
+    let current = file.source.exact_text(begin, end)
+    let has_percent_literal = arrays.any({ array => is_percent_literal(array) })
+    if has_percent_literal && arrays.any({ array => is_percent_literal(array) && !has_basic_elements(array) }) {
+        let message = "Use `push` with elements as arguments without array brackets instead of `${current}`."
+        let state = file.source.formatted_state(message)
+        return .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).with_message_state(state))
+    }
+    let preferred = preferred_method(arrays, file)
+    let message = "Use `${rn.source.Quote.of_bytes(preferred, file.source.encoding().is_binary()).text}` instead of `${current}`."
+    let state = file.source.formatted_state(message)
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end).with_message_state(state)
+    let correction = if has_percent_literal || arrays.any({ array => array.elements().is_empty() }) {
+        rebuild_call(begin, end, preferred, file)
+    } else { remove_brackets(call, arrays, end, file) }
+    if correction is .Some(corrector) { return .Some(offense.corrected_with(move corrector)) }
+    .Some(move offense)
+}
+
+priv fn is_percent_literal(array: prism.ArrayNode) -> bool { array.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"%") }
+
+priv fn has_basic_elements(array: prism.ArrayNode) -> bool {
+    for element in array.elements().iter() {
+        if element.kind() != .StringNode && element.kind() != .SymbolNode { return false }
+    }
+    true
+}
+
+/// `preferred_method`: `push(...)` with every element, those of a percent
+/// literal as `value.inspect`, others as their source.
+priv fn preferred_method(arrays: [prism.ArrayNode], file: rn.cops.FileContext) -> Vec<u8> needs { prism.C, std.sys.Env } {
+    let encoding = rn.cops.util.ruby_inspect.ValueEncoding.of(file.source)
+    // In a binary source the Parser gem (target Ruby < 3.3) makes a word with a
+    // `\u` escape UTF-8, which Prism's translation does not reproduce.
+    let forces_utf8 = file.source.encoding().is_binary() && file.config.parser_engine() == "parser_whitequark"
+    let out = std.bytes.of_str(OPENING)
+    for array in arrays {
+        if !is_percent_literal(array) {
+            push_elements(mut out, array, .None, encoding, forces_utf8, file.source)
+            continue
+        }
+        let (begin, end) = (array.location().start(), array.location().end())
+        if encoding is .Transcoded(_) && !std.bytes.is_ascii(file.source.raw[begin..end]) {
+            // RuboCop transcodes the source to UTF-8 before parsing it, so the
+            // values are those of the decoded literal.
+            let decoded = prism.parse_latest(file.source.text(begin, end))
+            push_elements(mut out, array, only_array(decoded), encoding, false, file.source)
+        } else {
+            push_elements(mut out, array, .Some(array), encoding, forces_utf8, file.source)
+        }
+    }
+    out.push(')')
+    move out
+}
+
+priv fn only_array(parse: prism.Tree) -> Option<prism.ArrayNode> { parse.node().as_program_node()?.statements().body().first()?.as_array_node() }
+
+/// Adds the elements of `array`, inspecting those that have a value in
+/// `literal`.
+priv fn push_elements(mut out: Vec<u8>, array: prism.ArrayNode, literal: Option<prism.ArrayNode>, encoding: rn.cops.util.ruby_inspect.ValueEncoding, forces_utf8: bool, source: rn.source.SourceFile) needs { std.sys.Env } {
+    for i in 0..array.elements().len() {
+        if out.len() > OPENING.len() { out.push_str(", ") }
+        if literal is .Some(literal) && i < literal.elements().len() {
+            let element = literal.elements().at(i)
+            if element.as_string_node() is .Some(string) {
+                out.push_bytes(rn.cops.util.ruby_inspect.str_inspect(string.unescaped(), if forces_utf8 && string.is_forced_utf8_encoding() { rn.cops.util.ruby_inspect.ValueEncoding.Utf8 } else { encoding }))
+                continue
+            }
+            if element.as_symbol_node() is .Some(symbol) {
+                out.push_bytes(rn.cops.util.ruby_inspect.sym_inspect(symbol.unescaped(), if forces_utf8 && symbol.is_forced_utf8_encoding() { rn.cops.util.ruby_inspect.ValueEncoding.Utf8 } else { encoding }))
+                continue
+            }
+        }
+        let element = array.elements().at(i).location()
+        source.buffer_bytes(element.start(), element.end(), mut out)
+    }
+}
+
+/// Replaces the call, unless there is a comment in it.
+priv fn rebuild_call(begin: u64, end: u64, replacement: [u8], file: rn.cops.FileContext) -> Option<rn.corrector.Corrector> {
+    for comment in file.parse.comments() {
+        if comment.location().start() >= begin && comment.location().end() <= end { return .None }
+    }
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = corrector.replace(begin, end, replacement)
+    .Some(move corrector)
+}
+
+/// Turns `concat([a], [b])` into `push(a, b)` in place, unless there is more
+/// than commas between an array's last element and its closing bracket.
+priv fn remove_brackets(call: prism.CallNode, arrays: [prism.ArrayNode], end: u64, file: rn.cops.FileContext) -> Option<rn.corrector.Corrector> needs { rn.tokens.lex.Lexer } {
+    let source = file.source
+    let selector = call.message_loc()?
+    let last = arrays.len() - 1
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    if call.opening_loc().is_some() || is_on_one_line(rn.shapes.send_range(call).0, end, source) {
+        let _ = corrector.replace(selector.start(), selector.end(), "push")
+    } else {
+        let _ = corrector.replace(selector.start(), arrays[0].location().start(), OPENING)
+        let closing = arrays[last].closing_loc()?
+        let _ = corrector.insert_after(closing.start(), closing.end(), ")")
+    }
+    for i in 0..arrays.len() {
+        let (opening, closing) = (arrays[i].opening_loc()?, arrays[i].closing_loc()?)
+        let from = closing.start()
+        if i < last || has_trailing_comma(call, arrays[last], end, file) { from = arrays[i].elements().last()?.location().end() }
+        if !std.slice.all(source.raw[from..closing.start()], { byte => byte == ',' || rn.cops.util.is_space(byte) }) { return .None }
+        let _ = corrector.remove(opening.start(), opening.end())
+        let _ = corrector.remove(from, closing.end())
+    }
+    .Some(move corrector)
+}
+
+priv fn is_on_one_line(begin: u64, end: u64, source: rn.source.SourceFile) -> bool { source.line_index().line_of(begin) == source.line_index().line_of(end) }
+
+/// `trailing_comma?`: whether a comma follows the last argument in the
+/// parentheses.
+priv fn has_trailing_comma(call: prism.CallNode, last: prism.ArrayNode, end: u64, file: rn.cops.FileContext) -> bool needs { rn.tokens.lex.Lexer } {
+    if call.opening_loc().is_none() { return false }
+    let tokens = file.tokens()
+    let (.Some(token), .Some(stop)) = (tokens.last_index_of(last.location().end()), tokens.last_index_of(end)) else { return false }
+    token < stop && tokens.sorted_at(token + 1).comma()
+}

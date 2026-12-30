@@ -1,0 +1,450 @@
+namespace rn.cops.lint_ambiguous_regexp_literal
+
+pub const COP_NAME: str = "Lint/AmbiguousRegexpLiteral"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintAmbiguousRegexpLiteral), notes: "0 diffs: spec corpus, corpus (own/default config), default repos at whitequark 3.1/3.4 and parser_prism 3.3/4.0/4.1, edge files; -a/-A via the bridge. native_autocorrect off: natively, whitequark <3.2 `_1 /x/i.foo` gets no correction (upstream `_1(/x/i.foo)`); `prism` engine bridges" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Ambiguous regexp literal. Parenthesize the method arguments if it's surely a regexp literal, or add a whitespace to the right of the `/` if it should be a division."
+const PRISM_WARNING: str = "ambiguous `/`; wrap regexp in parentheses or add a space after `/` operator"
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let target = config.target_ruby_version()
+    let engine = config.parser_engine()
+    let whitequark = engine == "parser_whitequark"
+    if !whitequark && engine != "parser_prism" { return .Err("unsupported ParserEngine ${engine}") }
+    .Ok(.LintAmbiguousRegexpLiteral(Box.new(Configured {
+        version: if whitequark { .Some(.CRuby4_0) } else { prism_version(target) },
+        numbered_commands: whitequark && target < 3.2,
+        rules: rn.cops.util.ParserRules.from_config(config),
+    })))
+}
+
+/// The version that the translation parses as, if it is one that warns.
+priv fn prism_version(target: f64) -> Option<prism.Version> {
+    if target >= 4.1 { return .None }
+    if target >= 4.0 { return .Some(.CRuby4_0) }
+    if target >= 3.4 { return .Some(.CRuby3_4) }
+    .Some(.CRuby3_3)
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// The Prism version whose warnings stand for the parser's diagnostics, if the
+    /// parser has any.
+    version: Option<prism.Version>
+    /// The Parser gem below 3.2 lexes a numbered parameter as a method name, so
+    /// `_1 /x/i` is a command with a regexp, where Prism sees a division.
+    numbered_commands: bool
+    rules: rn.cops.util.ParserRules
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for diagnostic in cop.diagnostics(file) {
+        let slash = diagnostic.slash
+        let offense = rn.offense.Offense.warning(COP_NAME, MSG.clone(), slash, slash + 1)
+        offense.correctable = true
+        let correction = cop.correction(diagnostic, file)
+        // `find_offense_node` comes before `add_offense`.
+        let is_raised_early = correction is .Err(failure) && (failure == .NoRegexp || failure == .NoParent)
+        if is_raised_early || file.enabled_lines(COP_NAME, slash, slash + 1) {
+            match move correction {
+                .Ok(corrector) => { offense.corrector = .Some(move corrector) }
+                .Err(failure) => {
+                    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "NoMethodError", message: failure.message() })
+                    return move offenses
+                }
+            }
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// The parser's `ambiguous_regexp` diagnostic.
+@derive(Copy)
+struct Diagnostic {
+    slash: u64
+    /// The `_1` before the slash, where Prism has no regexp.
+    numbered: Option<prism.Location>
+}
+
+priv fn Configured.diagnostics(cop: Configured, file: rn.cops.FileContext) -> Vec<Diagnostic> needs { prism.C } {
+    let .Some(version) = cop.version else { return [] }
+    let source = file.source.raw
+    let nodes = file.nodes()
+    let diagnostics: Vec<Diagnostic> = []
+    // The runner's parse is for the latest version, which no longer warns, so
+    // parse again for one that does, but only if something may be ambiguous.
+    if nodes.ids_of_any(REGEXPS).any({ id => may_be_ambiguous(source, nodes.node(id).location().start()) }) {
+        let tree = prism.parse_with_options(source, prism.Options.default().version(version).build())
+        for warning in tree.warnings() {
+            let slash = warning.location().start()
+            if warning.message() == PRISM_WARNING && !diagnostics.any({ known => known.slash == slash }) { diagnostics.push(Diagnostic { slash, numbered: .None }) }
+        }
+    }
+    if !cop.numbered_commands { return move diagnostics }
+    for id in nodes.ids_of(.CallNode) {
+        let .Some(diagnostic) = numbered_command(nodes.node(id), source) else { continue }
+        diagnostics.push(diagnostic)
+    }
+    diagnostics.sort_by_key({ diagnostic => diagnostic.slash })
+    move diagnostics
+}
+
+/// Regexps, those of `if /x/` included: Parser wraps them in a
+/// `match_current_line`.
+const REGEXPS: [prism.Kind; 4] = [.RegularExpressionNode, .InterpolatedRegularExpressionNode, .MatchLastLineNode, .InterpolatedMatchLastLineNode]
+
+/// Whether the regexp at `start` may be the one of a command (`foo /x/`), as far
+/// as the text before it tells: it opens with a `/` after whitespace and before
+/// none, and what is before that is no operator, opening bracket, comma or
+/// keyword that a value follows.
+priv fn may_be_ambiguous(source: [u8], start: u64) -> bool {
+    if source[start] != '/' || start == 0 || !rn.cops.util.is_space(source[start - 1]) || rn.cops.util.is_space(source[start + 1]) { return false }
+    let end = before_space(source, start)
+    if end == 0 { return false }
+    let begin = end
+    if is_value_operator(source[end - 1]) {
+        while begin > 0 && (is_value_operator(source[begin - 1]) || source[begin - 1] == '!' || source[begin - 1] == '<') { begin -= 1 }
+    } else {
+        while begin > 0 && is_name_byte(source[begin - 1]) { begin -= 1 }
+        if !VALUE_KEYWORDS.any({ keyword => source[begin..end] == keyword }) { return true }
+    }
+    // After a dot either is a method's name, and after `:`, `@` or `$` part of
+    // one.
+    let before = before_space(source, begin)
+    before > 0 && (source[before - 1] == '.' || source[before - 1] == ':' || begin == before && (source[before - 1] == '@' || source[before - 1] == '$'))
+}
+
+/// The keywords after which a value starts.
+const VALUE_KEYWORDS: [[u8]; 9] = [b"when", b"if", b"unless", b"elsif", b"and", b"or", b"in", b"while", b"until"]
+
+priv fn is_value_operator(b: u8) -> bool { b is ',' | '(' | '[' | '{' | '=' | '~' | '>' | '|' | '&' }
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b is '_' | '?' | '!' || b >= 0x80 }
+
+/// The end of what is before the whitespace that ends at `at`.
+priv fn before_space(source: [u8], at: u64) -> u64 {
+    let end = at
+    while end > 0 && rn.cops.util.is_space(source[end - 1]) { end -= 1 }
+    end
+}
+
+/// Prism's `_1 / x` where the Parser gem's lexer (below 3.2) takes the `/` for an
+/// ambiguous regexp: `w_space+ '/' (c_any - c_space_nl - '=')` in `expr_arg`.
+priv fn numbered_command(node: prism.Node, source: [u8]) -> Option<Diagnostic> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"/" || call.call_operator_loc().is_some() { return .None }
+    let receiver = call.receiver()?.as_local_variable_read_node()?
+    if !is_numbered_parameter(receiver.name().as_slice()) { return .None }
+    let slash = call.message_loc()?.start()
+    let after_space = false
+    let at = receiver.location().end()
+    while at < slash {
+        let length = space_length(source, at)
+        if length == 0 { return .None }
+        at += length
+        after_space = true
+    }
+    if !after_space || slash + 1 >= source.len() || rn.cops.util.is_space(source[slash + 1]) || source[slash + 1] == '=' { return .None }
+    .Some(Diagnostic { slash, numbered: .Some(receiver.location()) })
+}
+
+priv fn is_numbered_parameter(name: [u8]) -> bool { name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9' }
+
+/// The length of a `w_space` at `at`: a space, or a backslash and line break.
+priv fn space_length(source: [u8], at: u64) -> u64 {
+    if source[at] == '\\' {
+        if source[at + 1..].starts_with(b"\n") { return 2 }
+        return if source[at + 1..].starts_with(b"\r\n") { 3 } else { 0 }
+    }
+    if source[at] != '\n' && rn.cops.util.is_space(source[at]) { 1 } else { 0 }
+}
+
+/// A `NoMethodError` that upstream raises where it would correct the offense.
+@derive(Copy, Eq)
+enum Failure {
+    NoRegexp
+    NoParent
+    NoSelector
+    KeywordMap
+    CollectionMap
+}
+
+priv fn Failure.message(failure: Failure) -> str {
+    match failure {
+        .NoRegexp => "undefined method `parent' for nil"
+        .NoParent => "undefined method `call_type?' for nil"
+        .NoSelector => "undefined method `end' for nil"
+        .KeywordMap => "undefined method `selector' for an instance of Parser::Source::Map::Keyword"
+        .CollectionMap => "undefined method `selector' for an instance of Parser::Source::Map::Collection"
+    }
+}
+
+priv fn Configured.correction(cop: Configured, diagnostic: Diagnostic, file: rn.cops.FileContext) -> Result<rn.corrector.Corrector, Failure> needs { std.sys.Env } {
+    let source = file.source.raw
+    if diagnostic.numbered is .Some(parameter) { return parenthesize_numbered_command(source, diagnostic.slash, parameter) }
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any(REGEXPS) {
+        let regexp = nodes.node(id)
+        if regexp.location().start() != diagnostic.slash { continue }
+        let ancestors = cop.parser_ancestors(nodes, regexp)
+        if ancestors.is_empty() { return .Err(.NoParent) }
+        return add_parentheses(source, offense_node(ancestors, regexp, source))
+    }
+    .Err(.NoRegexp)
+}
+
+/// A Parser ancestor of the regexp, as `find_offense_node` and `add_parentheses`
+/// see it.
+@derive(Copy)
+struct Ancestor {
+    role: Role
+    begin: u64
+    end: u64
+    /// `node.receiver`
+    receiver: Option<prism.Node>
+    /// `first_argument_is_regexp?`
+    takes_regexp: bool
+    parentheses: Parentheses
+}
+
+@derive(Copy, Eq)
+enum Role {
+    Call
+    Pair
+    Hash
+    BracelessHash
+    Other
+}
+
+/// How `add_parentheses` treats a node.
+@derive(Copy)
+enum Parentheses {
+    /// It has no `arguments`, so they go around it.
+    Around
+    /// Its `arguments` are empty.
+    Empty
+    /// They go around the arguments, after its selector, or raise where it has none.
+    After(Result<u64, Failure>)
+}
+
+/// A node without `arguments` or a receiver.
+priv fn other(node: prism.Node) -> Ancestor {
+    Ancestor { role: .Other, begin: node.location().start(), end: node.location().end(), receiver: .None, takes_regexp: false, parentheses: .Around }
+}
+
+/// A `block`, `numblock` or `itblock`: its `arguments` are its parameters (none
+/// for `_1` and `it`), and it has no selector.
+priv fn block(node: prism.Node, move receiver: Option<prism.Node>, parameters: Option<prism.Node>) -> Ancestor {
+    let has_parameters = parameters is .Some(parameters) && parameters.as_block_parameters_node() is .Some(list) && (list.parameters().is_some() || !list.locals().is_empty())
+    Ancestor { receiver, parentheses: if has_parameters { .After(.Err(.CollectionMap)) } else { .Empty }, ..other(node) }
+}
+
+/// The Parser ancestors of the regexp, parent first.
+priv fn Configured.parser_ancestors(cop: Configured, nodes: rn.cops.nodes.NodeIndex, regexp: prism.Node) -> Vec<Ancestor> {
+    let ancestors: Vec<Ancestor> = []
+    if is_match_last_line(regexp) { ancestors.push(other(regexp)) }
+    // The lists that are typed fields in Prism are no nodes of Parser's.
+    let enclosing = [nodes.node(id) for id in nodes.ancestors(regexp.index()) if nodes.entered(id)]
+    let child = regexp
+    for i in 0..enclosing.len() {
+        let node = enclosing[i]
+        match node.kind() {
+            .ArgumentsNode | .ProgramNode | .ElseNode | .BlockNode => {}
+            .StatementsNode => { if is_begin(node, enclosing[i + 1..]) { ancestors.push(other(node)) } }
+            .CallNode => cop.push_call(mut ancestors, node, child)
+            .SuperNode => push_super(mut ancestors, node, child)
+            .ForwardingSuperNode => push_zsuper(mut ancestors, node, child)
+            .YieldNode => push_yield(mut ancestors, node)
+            .DefinedNode => ancestors.push(Ancestor { parentheses: .After(.Err(.KeywordMap)), ..other(node) })
+            .LambdaNode => { if node.as_lambda_node() is .Some(lambda) { ancestors.push(block(node, .None, lambda.parameters())) } }
+            .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => {
+                if write_target(node, child) is .Some(target) { ancestors.push(target) }
+                ancestors.push(other(node))
+            }
+            .AssocNode => ancestors.push(Ancestor { role: .Pair, ..other(node) })
+            .HashNode => ancestors.push(Ancestor { role: .Hash, ..other(node) })
+            .KeywordHashNode => ancestors.push(Ancestor { role: .BracelessHash, ..other(node) })
+            _ => ancestors.push(other(node))
+        }
+        child = node
+    }
+    move ancestors
+}
+
+priv fn is_match_last_line(regexp: prism.Node) -> bool { regexp.kind() == .MatchLastLineNode || regexp.kind() == .InterpolatedMatchLastLineNode }
+
+/// Whether Parser has a `begin` for the statements: they are several, and what
+/// they are in is not a `begin` itself.
+priv fn is_begin(node: prism.Node, enclosing: [prism.Node]) -> bool {
+    if node.as_statements_node() is .Some(statements) && statements.body().len() < 2 { return false }
+    if enclosing.is_empty() { return true }
+    match enclosing[0].kind() {
+        .ParenthesesNode | .EmbeddedStatementsNode | .BeginNode => false
+        _ => true
+    }
+}
+
+/// The `send` of a call, unless the regexp is in its block, and the `block`.
+priv fn Configured.push_call(cop: Configured, mut ancestors: Vec<Ancestor>, node: prism.Node, child: prism.Node) {
+    let .Some(call) = node.as_call_node() else { return }
+    if cop.rules.is_match_with_lvasgn(call) { return ancestors.push(other(node)) }
+    if child.kind() != .BlockNode {
+        let (begin, end) = rn.shapes.send_range(call)
+        let selector: Result<u64, Failure> = match call.message_loc() {
+            .Some(selector) => .Ok(selector.end())
+            .None => .Err(.NoSelector)
+        }
+        let parentheses: Parentheses = if rn.shapes.has_parser_args(call) { .After(selector) } else { .Empty }
+        ancestors.push(Ancestor { role: .Call, begin, end, receiver: call.receiver(), takes_regexp: takes_regexp(call.arguments()), parentheses })
+    }
+    if rn.shapes.literal_block(call) is .Some(literal) { ancestors.push(block(node, call.receiver(), literal.parameters())) }
+}
+
+priv fn takes_regexp(arguments: Option<prism.ArgumentsNode>) -> bool { arguments is .Some(list) && list.arguments().first() is .Some(first) && is_regexp(first) }
+
+priv fn is_regexp(node: prism.Node) -> bool { node.kind() == .RegularExpressionNode || node.kind() == .InterpolatedRegularExpressionNode }
+
+priv fn push_super(mut ancestors: Vec<Ancestor>, node: prism.Node, child: prism.Node) {
+    let .Some(call) = node.as_super_node() else { return }
+    let keyword = call.keyword_loc()
+    let literal: Option<prism.BlockNode> = .None
+    if call.block() is .Some(given) { literal = given.as_block_node() }
+    if child.kind() != .BlockNode {
+        let end = keyword.end()
+        for parenthesis in [call.lparen_loc(), call.rparen_loc()] { if parenthesis is .Some(parenthesis) { end = std.num.max(end, parenthesis.end()) } }
+        if call.arguments() is .Some(arguments) { end = std.num.max(end, arguments.location().end()) }
+        if literal.is_none() && call.block() is .Some(pass) { end = std.num.max(end, pass.location().end()) }
+        let is_empty = call.arguments().is_none() && (call.block().is_none() || literal.is_some())
+        ancestors.push(Ancestor { end, parentheses: if is_empty { .Empty } else { .After(.Ok(keyword.end())) }, ..other(node) })
+    }
+    if literal is .Some(literal) { ancestors.push(block(node, .None, literal.parameters())) }
+}
+
+priv fn push_zsuper(mut ancestors: Vec<Ancestor>, node: prism.Node, child: prism.Node) {
+    let .Some(call) = node.as_forwarding_super_node() else { return }
+    if child.kind() != .BlockNode { ancestors.push(Ancestor { end: call.keyword_loc().end(), parentheses: .Empty, ..other(node) }) }
+    if call.block() is .Some(literal) { ancestors.push(block(node, .None, literal.parameters())) }
+}
+
+priv fn push_yield(mut ancestors: Vec<Ancestor>, node: prism.Node) {
+    let .Some(call) = node.as_yield_node() else { return }
+    ancestors.push(Ancestor { parentheses: if call.arguments().is_none() { .Empty } else { .After(.Ok(call.keyword_loc().end())) }, ..other(node) })
+}
+
+/// The `send` that `a.b ||= c` or `a[b] ||= c` reads, if the regexp is in it.
+priv fn write_target(node: prism.Node, child: prism.Node) -> Option<Ancestor> {
+    let target = rn.cops.util.attribute_target.attribute_target(node)?
+    let is_in_receiver = target.receiver is .Some(receiver) && is_same_range(receiver, child)
+    let is_only_argument = target.arguments is .Some(arguments) && is_same_range(arguments.as_node(), child)
+    if !is_in_receiver && !is_only_argument { return .None }
+    .Some(Ancestor {
+        role: .Call,
+        begin: node.location().start(),
+        end: target.end,
+        receiver: target.receiver,
+        takes_regexp: takes_regexp(target.arguments),
+        parentheses: if target.arguments.is_none() { .Empty } else { .After(.Ok(target.end)) },
+    })
+}
+
+priv fn is_same_range(node: prism.Node, other_node: prism.Node) -> bool {
+    let (first, second) = (node.location(), other_node.location())
+    first.start() == second.start() && first.end() == second.end()
+}
+
+/// `find_offense_node(regexp.parent, regexp)`
+priv fn offense_node(ancestors: [Ancestor], regexp: prism.Node, source: [u8]) -> Ancestor needs { std.sys.Env } {
+    let i: u64 = 0
+    while i + 1 < ancestors.len() && !ancestors[i].takes_regexp {
+        let (node, parent) = (ancestors[i], ancestors[i + 1])
+        let is_receiver = parent.role == .Call && node.receiver.is_some()
+        let is_in_hash = node.role == .Pair || parent.role == .Pair || node.role == .BracelessHash
+        if !is_receiver && !is_in_hash && !is_method_chain_to_regexp_receiver(ancestors[i + 1..], regexp, source) { break }
+        i += 1
+    }
+    ancestors[i]
+}
+
+/// `method_chain_to_regexp_receiver?`, given the ancestors from the parent on.
+priv fn is_method_chain_to_regexp_receiver(ancestors: [Ancestor], regexp: prism.Node, source: [u8]) -> bool needs { std.sys.Env } {
+    if ancestors.len() < 2 { return false }
+    let .Some(receiver) = ancestors[0].receiver else { return false }
+    // A call with a block has the receiver of the `block`, which is the same.
+    let .Some(call) = receiver.as_call_node() else { return false }
+    let .Some(first) = call.receiver() else { return false }
+    if is_same_range(first, regexp) { return true }
+    is_regexp(first) && !is_match_last_line(regexp) && rn.cops.util.parser_eq.parser_sexp(source, first) == rn.cops.util.parser_eq.parser_sexp(source, regexp)
+}
+
+/// `Util#add_parentheses`
+priv fn add_parentheses(source: [u8], node: Ancestor) -> Result<rn.corrector.Corrector, Failure> {
+    let corrector = rn.corrector.Corrector.new(source.len())
+    match node.parentheses {
+        .Around => { let _ = corrector.wrap(node.begin, node.end, "(", ")") }
+        .Empty => { let _ = corrector.insert_after(node.begin, node.end, "()") }
+        .After(selector_end) => {
+            // `selector.end.resize(1)`: the character after the selector.
+            let begin = selector_end?
+            let end = std.num.min(begin + 1, source.len())
+            while end < source.len() && source[end] & 0xc0 == 0x80 { end += 1 }
+            let _ = corrector.remove(begin, end)
+            let _ = corrector.insert_before(begin, end, "(")
+            let _ = corrector.insert_after(node.begin, node.end, ")")
+        }
+    }
+    .Ok(move corrector)
+}
+
+/// The correction of `_1 /x/i`, a `(send nil :_1 (regexp ...))` to the Parser gem:
+/// `_1(/x/i)`. How far the arguments go is only known where the regexp ends the
+/// command and has no interpolation; elsewhere nothing is corrected.
+priv fn parenthesize_numbered_command(source: [u8], slash: u64, parameter: prism.Location) -> Result<rn.corrector.Corrector, Failure> {
+    let .Some(end) = regexp_end(source, slash) else { return .Ok(rn.corrector.Corrector.new(source.len())) }
+    if !is_command_end(source, end) { return .Ok(rn.corrector.Corrector.new(source.len())) }
+    add_parentheses(source, Ancestor { role: .Call, begin: parameter.start(), end, receiver: .None, takes_regexp: true, parentheses: .After(.Ok(parameter.end())) })
+}
+
+/// Where the regexp that opens at `slash` ends, options included, if it has no
+/// interpolation.
+priv fn regexp_end(source: [u8], slash: u64) -> Option<u64> {
+    let at = slash + 1
+    while at < source.len() && source[at] != '/' {
+        if source[at..].starts_with(b"#{") { return .None }
+        at += if source[at] == '\\' { 2 } else { 1 }
+    }
+    if at >= source.len() { return .None }
+    at += 1
+    while at < source.len() && std.text.is_ascii_alpha(source[at]) { at += 1 }
+    .Some(at)
+}
+
+/// Whether nothing of the command follows `at`.
+priv fn is_command_end(source: [u8], at: u64) -> bool {
+    let at = at
+    while at < source.len() && (source[at] == ' ' || source[at] == '\t') { at += 1 }
+    if at == source.len() { return true }
+    match source[at] {
+        '\n' | '\r' | ';' | '}' | ')' | ']' | '#' => true
+        _ => is_modifier_at(source[at..])
+    }
+}
+
+/// Keywords that go on from a finished command.
+const MODIFIERS: [[u8]; 7] = [b"if", b"unless", b"while", b"until", b"rescue", b"and", b"or"]
+
+priv fn is_modifier_at(text: [u8]) -> bool {
+    for keyword in MODIFIERS { if is_word_at(text, keyword) { return true } }
+    false
+}
+
+priv fn is_word_at(text: [u8], word: [u8]) -> bool {
+    if !text.starts_with(word) { return false }
+    if text.len() == word.len() { return true }
+    let next = text[word.len()]
+    !rn.cops.util.is_word(next) && next < 0x80
+}

@@ -1,0 +1,61 @@
+namespace rn.cops.lint_redundant_string_coercion
+
+pub const COP_NAME: str = "Lint/RedundantStringCoercion"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRedundantStringCoercion), notes: "0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec (own and default config); autocorrect -a/-A on rails, mastodon, discourse and the spec suite (no options)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRedundantStringCoercion(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.EmbeddedStatementsNode, .CallNode]) {
+        let node = nodes.node(id)
+        if node.as_embedded_statements_node() is .Some(interpolation) {
+            if interpolation.statements() is .Some(statements) && statements.body().last() is .Some(last) { cop.check(file, last, "interpolation", mut offenses) }
+        } else if node.as_call_node() is .Some(call) && is_output(call) && call.arguments() is .Some(arguments) {
+            let context = "`${std.text.from_utf8_lossy(call.name().as_slice())}`"
+            let list = arguments.arguments()
+            for i in 0..list.len() { cop.check(file, list.at(i), context, mut offenses) }
+        }
+    }
+    move offenses
+}
+
+/// `RESTRICT_ON_SEND`, without a receiver.
+priv fn is_output(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    (name == b"print" || name == b"puts" || name == b"warn") && call.receiver().is_none()
+}
+
+/// Reports `node` if it is a `to_s_without_args?`.
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, node: prism.Node, context: str, mut offenses: Vec<rn.offense.Offense>) {
+    let .Some(call) = node.as_call_node() else { return }
+    let begin = node.location().start()
+    // `- 1.to_s` is a `to_s` of `- 1`.
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((operand, _)) {
+        let .Some(inner) = operand.as_call_node() else { return }
+        call = inner
+    }
+    if call.name().as_slice() != b"to_s" || call.arguments().is_some() || call.block().is_some() { return }
+    let .Some(selector) = call.message_loc() else { return }
+    let advice = "Use `self` instead of"
+    let text: Vec<u8> = []
+    if call.receiver() is .Some(receiver) {
+        advice = "Redundant use of"
+        file.source.buffer_bytes(begin, receiver.location().end(), mut text)
+    } else {
+        text.push_str("self")
+    }
+    let message = "${advice} `Object#to_s` in ${context}."
+    offenses.push(rn.offense.Offense.warning(COP_NAME, move message, selector.start(), selector.end()).corrected_by([rn.offense.Edit.replace(begin, call.location().end(), move text)]))
+}

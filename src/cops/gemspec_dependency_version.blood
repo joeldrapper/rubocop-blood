@@ -1,0 +1,73 @@
+namespace rn.cops.gemspec_dependency_version
+
+pub const COP_NAME: str = "Gemspec/DependencyVersion"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.GemspecDependencyVersion), notes: "0 diffs: spec corpus g01-g04, 10 corpus variants (copdiff + difftest), fixtures (emacs output incl. cop errors) for EnforcedStyle required/forbidden, AllowedGems [] / string scalar / [~] / ~ / mixed [1, true, strs, non-ASCII], Include override (*.rb, Gemfile), TargetRubyVersion 2.6/3.4 (`_1`/`it` receivers), csend, `::Const`, dstr/sym/splat/block-pass/`**opts` args, %q/%w/xstr/?1/adjacent strs, heredocs, `__FILE__`, commit refs (branch/ref/tag, braced, str/sym/dstr values), second Gem::Specification block, directives, CRLF, ISO-8859-1, no-argument/`||=` NoMethodError; not correctable" }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let required = match options.str("EnforcedStyle") {
+        .Some("required") => true
+        .Some("forbidden") => false
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let allows_nil = false
+    match options.get("AllowedGems") {
+        .Some(.Array(gems)) => { allows_nil = gems.any { gem => gem.is_nil() } }
+        .None | .Some(.Nil | .Str(_) | .Int(_) | .Float(_) | .Bool(_)) => {}
+        .Some(_) => return .Err("unsupported AllowedGems")
+    }
+    .Ok(.GemspecDependencyVersion(Box.new(Configured {
+        help: rn.cops.gemspec_attribute_assignment.gemspec_help.Options.from_config(config),
+        required,
+        allowed: rn.cops.bundler_gem_comment.gem_declaration.string_values(options, "AllowedGems"),
+        allows_nil,
+    })))
+}
+
+pub struct Configured {
+    help: rn.cops.gemspec_attribute_assignment.gemspec_help.Options
+    required: bool
+    allowed: Vec<Vec<u8>>
+    /// `AllowedGems` includes `nil`, which is the name of a gem whose first
+    /// argument is no `str`.
+    allows_nil: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let help = rn.cops.gemspec_attribute_assignment.gemspec_help.GemspecHelp.new(file.nodes(), cop.help)
+    if help.block_var.is_none() { return [] }
+    let offenses: Vec<rn.offense.Offense> = []
+    for send in help.assignment_method_declarations() {
+        if !rn.cops.gemspec_attribute_assignment.gemspec_help.adds_dependency(send.name) { continue }
+        if !help.is_block_variable(send.receiver) { continue }
+        let arguments: Vec<prism.Node> = []
+        if file.nodes().node(send.id).as_call_node() is .Some(call) { arguments = rn.cops.util.arguments.all(call) }
+        if arguments.is_empty() {
+            // `allowed_gem?` calls `nil.str_content`.
+            let (line, column) = file.source.line_index().line_col(send.begin)
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `str_content' for nil" })
+        } else if cop.is_offensive(arguments, file) {
+            offenses.push(rn.offense.Offense.new(COP_NAME, "Dependency version specification is ${if cop.required { "required" } else { "forbidden" }}.", send.begin, send.end))
+        }
+    }
+    move offenses
+}
+
+priv fn Configured.is_offensive(cop: Configured, arguments: [prism.Node], file: rn.cops.FileContext) -> bool needs { prism.C } {
+    let strings = rn.cops.bundler_gem_comment.gem_declaration.StrCtx { path: file.path, source: file.source }
+    let allowed = match rn.cops.bundler_gem_comment.gem_declaration.parser_str_value(arguments[0], strings) {
+        .Some(name) => cop.allowed.any { allowed => allowed == name }
+        .None => cop.allows_nil
+    }
+    !allowed && is_versioned(arguments, strings) != cop.required
+}
+
+/// `version_specification?` or `commit_reference?`
+priv fn is_versioned(arguments: [prism.Node], strings: rn.cops.bundler_gem_comment.gem_declaration.StrCtx) -> bool needs { prism.C } {
+    for argument in arguments {
+        if rn.cops.bundler_gem_comment.gem_declaration.is_commit_reference(argument) { return true }
+        let .Some(text) = rn.cops.bundler_gem_comment.gem_declaration.parser_str_value(argument, strings) else { continue }
+        if rn.cops.bundler_gem_comment.gem_declaration.is_version_specification(text) { return true }
+    }
+    false
+}

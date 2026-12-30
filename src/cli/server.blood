@@ -1,0 +1,101 @@
+/// `RuboCop::Server::CLI#run`, which `exe/rubocop` runs before `RuboCop::CLI`: it
+/// takes the server flags out of `ARGV` (exact spellings only), checks their
+/// combination and decides whether the process ends after the server command.
+namespace rn.cli.server
+
+@derive(Copy, Eq)
+pub enum ServerCommand {
+    /// Start a server unless one runs, then inspect through it.
+    Server
+    /// Stop a running server, then inspect in process.
+    NoServer
+    RestartServer
+    StartServer
+    StopServer
+    ServerStatus
+}
+
+/// `server_cli.exit?`: whether `RuboCop::CLI` never runs.
+pub fn ServerCommand.exits(command: ServerCommand) -> bool { command != .Server && command != .NoServer }
+
+/// What the server pass decided.
+@derive(Eq)
+pub struct ServerArgs {
+    pub command: Option<ServerCommand> = .None
+    /// False with `--no-detach`: run the server in the foreground.
+    pub detach: bool = false
+    /// `Cache.cache_root_path` as read from a `--cache-root` argument.
+    pub cache_root: Option<str> = .None
+}
+
+pub fn ServerArgs.default() -> ServerArgs { ServerArgs {} }
+
+/// `SERVER_OPTIONS`, less `--no-detach`, in the order errors list them.
+priv const COMMANDS: [(str, ServerCommand); 6] = [
+    ("--server", .Server)
+    ("--no-server", .NoServer)
+    ("--server-status", .ServerStatus)
+    ("--restart-server", .RestartServer)
+    ("--start-server", .StartServer)
+    ("--stop-server", .StopServer)
+]
+
+/// Removes every server flag from `argv` and checks them.
+pub fn preprocess(mut argv: Vec<str>, env: rn.cli.ParseEnv) -> Result<ServerArgs, rn.cli.CliExit> needs { std.sys.Fs } {
+    let cache_root = cache_root_of(argv)
+    let command: Option<ServerCommand> = .None
+    let given: Vec<str> = []
+    for (flag, named) in COMMANDS {
+        if remove(mut argv, flag) {
+            given.push(flag.clone())
+            command = .Some(named)
+        }
+    }
+    let detach = !remove(mut argv, "--no-detach")
+    if given.len() >= 2 {
+        return .Err(rn.cli.CliExit.argument_error("${std.text.join(given, ", ")} cannot be specified together.", env.color))
+    }
+    let flag = std.text.join(given, "")
+    let detaches = command == .Some(.Server) || command == .Some(.StartServer) || command == .Some(.RestartServer)
+    if !detach && !detaches {
+        return .Err(rn.cli.CliExit.argument_error("${flag} cannot be combined with --no-detach.", env.color))
+    }
+    let allowed: u64 = if cache_root.is_some() { 2 } else { 1 }
+    if command is .Some(found) && found.exits() && argv.len() > allowed {
+        return .Err(rn.cli.CliExit.argument_error("${flag} cannot be combined with ${argv[0]}.", env.color))
+    }
+    if command.is_none() && server_by_default(env)? { command = .Some(.Server) }
+    .Ok(ServerArgs { command, detach, cache_root: move cache_root })
+}
+
+/// Whether `Array#delete` finds `flag`.
+priv fn remove(mut argv: Vec<str>, flag: str) -> bool {
+    let before = argv.len()
+    argv.retain({ word => word != flag })
+    argv.len() < before
+}
+
+/// Whether the default arguments ask for a server. Nothing rescues an error in
+/// them here.
+priv fn server_by_default(env: rn.cli.ParseEnv) -> Result<bool, rn.cli.CliExit> needs { std.sys.Fs } {
+    if (try rn.cli.default_args.from_env(env)).map_err(uncaught)?.contains("--server") { return .Ok(true) }
+    .Ok((try rn.cli.default_args.from_file(env)).map_err(uncaught)?.contains("--server"))
+}
+
+priv fn uncaught(move error: rn.rstring.RubyError) -> rn.cli.CliExit { rn.cli.CliExit.uncaught(error) }
+
+/// `fetch_cache_root_path_from(arguments)`.
+priv fn cache_root_of(argv: [str]) -> Option<str> {
+    for i in 0..argv.len() {
+        if !argv[i].starts_with("--cache-root") { continue }
+        if argv[i].starts_with("--cache-root=") {
+            // `split('=')[1]`: an empty value is dropped, or kept before another
+            // field.
+            let given = argv[i]["--cache-root=".len()..].clone()
+            if given.trim_matches("=").is_empty() { return .None }
+            return .Some(given.split("=")[0].clone())
+        }
+        return if i + 1 < argv.len() { .Some(argv[i + 1].clone()) } else { .None }
+    }
+    .None
+}

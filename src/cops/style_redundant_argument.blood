@@ -1,0 +1,199 @@
+namespace rn.cops.style_redundant_argument
+
+pub const COP_NAME: str = "Style/RedundantArgument"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: .Some(.StyleRedundantArgument), status: .Verified, notes: "0 diffs vs 1.92.3: copdiff specs+default+src (199), difftest repos + rubocop specs (26), autocorrect -a/-A repos + minicorpus (47); Methods with custom str/sym/int/float/nil/bool values, [], TargetRubyVersion 2.7/3.4, parser_prism vs parser_whitequark (`- 0`), Enabled: true without --only, heredoc/CRLF/binary/multibyte/&./numblock/itblock edge file" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { std.sys.Env } {
+    let .Some(.Hash(methods)) = options.get("Methods") else { return .Err("Methods is not a hash") }
+    let defaults: Vec<Default> = []
+    for key in methods.keys_view() {
+        // `fetch(method_name.to_s)` finds string keys only.
+        let .Str(method) = key else { continue }
+        let .Some(value) = methods.get_view(key) else { continue }
+        defaults.push(Default { method: std.bytes.of_str(method), argument: inspect(value)? })
+    }
+    .Ok(.StyleRedundantArgument(Box.new(Configured { defaults })))
+}
+
+/// `value.inspect`.
+priv fn inspect(value: rn.config.value.Value) -> Result<Vec<u8>, str> needs { std.sys.Env } {
+    match value {
+        .Nil => .Ok(b"nil".to_vec())
+        .Bool(value) => .Ok(std.bytes.of_str("${value}"))
+        .Int(value) => .Ok(std.bytes.of_str("${value}"))
+        .Float(value) => .Ok(std.bytes.of_str(rn.config.value.ruby_float_to_s(value)))
+        .Str(value) => .Ok(rn.cops.util.ruby_inspect.str_inspect(std.bytes.of_str(value), .Utf8))
+        .Sym(value) => .Ok(rn.cops.util.ruby_inspect.sym_inspect(std.bytes.of_str(value), .Utf8))
+        _ => .Err("unsupported Methods value ${value.inspect()}")
+    }
+}
+
+/// The argument that a method implies, as `inspect` prints it.
+struct Default {
+    method: Vec<u8>
+    argument: Vec<u8>
+}
+
+pub struct Configured {
+    defaults: Vec<Default>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let literals = Literals { file, encoding: rn.cops.util.ruby_inspect.ValueEncoding.of(file.source), folds_signs: file.config.parser_engine() == "parser_whitequark" }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .IndexTargetNode]) {
+        let .Some(send) = one_argument_send(nodes.node(id)) else { continue }
+        let .Some(default) = std.slice.find_index(cop.defaults, { default => default.method == send.name }) else { continue }
+        if send.name == b"=~" && is_match_with_lvasgn(nodes, id) { continue }
+        if !(literals.inspect(send.argument) is .Some(argument) && argument == cop.defaults[default].argument) { continue }
+
+        let (begin, end) = send.argument_range(file.source.raw)
+        let argument = send.argument.location()
+        let source = literals.source(argument.start(), argument.end())
+        let message = "Argument ${std.text.from_utf8_lossy(source)} is redundant because it is implied by default."
+        offenses.push(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([rn.offense.Edit.remove(begin, end)]))
+    }
+    move offenses
+}
+
+/// A Parser `send` with one argument.
+@derive(Copy)
+struct Send {
+    name: [u8]
+    argument: prism.Node
+    parentheses: Option<(u64, u64)>
+}
+
+priv fn one_argument_send(node: prism.Node) -> Option<Send> {
+    if node.as_call_node() is .Some(call) {
+        let argument = only_argument(call.arguments(), call.block())?
+        let name = call.name().as_slice()
+        if call.receiver().is_none() && name != b"exit" && name != b"exit!" { return .None }
+        let parentheses: Option<(u64, u64)> = .None
+        if call.opening_loc() is .Some(opening) && opening.as_slice() == b"(" && call.closing_loc() is .Some(closing) { parentheses = .Some((opening.start(), closing.end())) }
+        return .Some(Send { name, argument, parentheses })
+    }
+    let target = rn.cops.util.attribute_target.attribute_target(node)?
+    if target.receiver.is_none() { return .None }
+    let block: Option<prism.Node> = if target.block is .Some(block) { .Some(block.as_node()) } else { .None }
+    .Some(Send { name: target.name, argument: only_argument(target.arguments, block)?, parentheses: .None })
+}
+
+priv fn only_argument(move arguments: Option<prism.ArgumentsNode>, move block: Option<prism.Node>) -> Option<prism.Node> {
+    let passed: Option<prism.Node> = if block is .Some(node) && node.kind() == .BlockArgumentNode { block } else { .None }
+    let .Some(arguments) = arguments else { return passed }
+    if passed.is_some() || arguments.arguments().len() != 1 { return .None }
+    arguments.arguments().first()
+}
+
+/// `/re/ =~ x`, which is no `send` in Parser.
+priv fn is_match_with_lvasgn(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    if nodes.parent_node(id) is .Some(parent) && parent.kind() == .MatchWriteNode { return true }
+    let .Some(call) = nodes.node(id).as_call_node() else { return false }
+    call.call_operator_loc().is_none() && call.receiver() is .Some(receiver) && receiver.kind() == .RegularExpressionNode
+}
+
+/// `argument_range`: the parentheses, or the argument and the spaces around it.
+priv fn Send.argument_range(send: Send, source: [u8]) -> (u64, u64) {
+    if send.parentheses is .Some(range) { return range }
+    let location = send.argument.location()
+    (rn.cops.mixins.surrounding_space.space_start(source, location.start(), false), rn.cops.mixins.surrounding_space.space_end(source, location.end(), false))
+}
+
+/// Reads the values of a file's literals.
+struct Literals {
+    file: view rn.cops.FileContext
+    encoding: rn.cops.util.ruby_inspect.ValueEncoding
+    /// Whether the parser reads `- 0` as an integer.
+    folds_signs: bool
+}
+
+/// What `argument_matched?` compares: `value.inspect` for a node that has a value,
+/// or else the source. `None` for a rational or a complex, whose `(...)` no
+/// configured value has.
+priv fn Literals.inspect(literals: Literals, node: prism.Node) -> Option<Vec<u8>> needs { std.sys.Env } {
+    let location = node.location()
+    match node.kind() {
+        .IntegerNode | .FloatNode => number(node, false)
+        .SourceLineNode => .Some(std.bytes.of_str("${rn.cops.util.line0(literals.file.source, location.start()) + 1}"))
+        .RationalNode | .ImaginaryNode => .None
+        .SourceFileNode => {
+            let path = std.bytes.of_str(literals.file.path)
+            .Some(rn.cops.util.ruby_inspect.str_inspect(path, if rn.cops.util.ruby_inspect.utf8_external() { .Utf8 } else { .Binary }))
+        }
+        .StringNode | .InterpolatedStringNode => {
+            let value: Vec<u8> = []
+            literals.push_value(node, mut value)
+            .Some(rn.cops.util.ruby_inspect.str_inspect(value, literals.encoding))
+        }
+        .XStringNode => {
+            let command = node.as_x_string_node()?
+            if command.unescaped().is_empty() { return .Some(b"nil".to_vec()) }
+            .Some(literals.first_line(command.content_loc()))
+        }
+        .InterpolatedXStringNode => {
+            // The value of an `xstr` is its first child.
+            let .Some(first) = node.as_interpolated_x_string_node()?.parts().first() else { return .Some(b"nil".to_vec()) }
+            if first.as_string_node() is .Some(string) { return .Some(literals.first_line(string.content_loc())) }
+            let value: Vec<u8> = []
+            literals.push_value(first, mut value)
+            .Some(move value)
+        }
+        .SymbolNode => {
+            let symbol = node.as_symbol_node()?
+            if rn.cops.util.parser_literal.is_dsym(symbol) { return .Some(literals.source(location.start(), location.end())) }
+            .Some(rn.cops.util.ruby_inspect.sym_inspect(literals.decoded(symbol.content_loc(), symbol.unescaped()), literals.encoding))
+        }
+        .CallNode if literals.folds_signs => {
+            let call = node.as_call_node()?
+            if rn.cops.util.parser_eq.signed_numeric(call) is .Some(literal) { return number(literal, call.name().as_slice() == b"-@") }
+            .Some(literals.source(location.start(), location.end()))
+        }
+        _ => .Some(literals.source(location.start(), location.end()))
+    }
+}
+
+priv fn number(node: prism.Node, negate: bool) -> Option<Vec<u8>> {
+    if node.as_integer_node() is .Some(integer) {
+        let (is_negative, digits) = integer.value().to_u32_digits()
+        return .Some(std.bytes.of_str(rn.cops.util.integer.to_s(is_negative != negate, digits)))
+    }
+    let value = node.as_float_node()?.value()
+    .Some(std.bytes.of_str(rn.config.value.ruby_float_to_s(if negate { -value } else { value })))
+}
+
+/// Appends the value of a `str` or `dstr`, which has the source of whatever is
+/// interpolated.
+priv fn Literals.push_value(literals: Literals, node: prism.Node, mut value: Vec<u8>) {
+    if node.as_string_node() is .Some(string) {
+        value.append_move(literals.decoded(string.content_loc(), string.unescaped()))
+    } else if node.as_interpolated_string_node() is .Some(string) {
+        for part in string.parts().iter() { literals.push_value(part, mut value) }
+    } else {
+        let location = if node.as_embedded_variable_node() is .Some(embedded) { embedded.variable().location() } else { node.location() }
+        literals.file.source.buffer_bytes(location.start(), location.end(), mut value)
+    }
+}
+
+/// A literal's value in the encoding that upstream has it in.
+priv fn Literals.decoded(literals: Literals, content: prism.Location, value: [u8]) -> Vec<u8> {
+    if !(literals.encoding is .Transcoded(_)) || std.bytes.is_ascii(value) { return value.to_vec() }
+    if content.as_slice() == value { return literals.source(content.start(), content.end()) }
+    std.bytes.of_str(std.text.from_utf8_lossy(value))
+}
+
+/// The first `str` of an `xstr`, which has one per line.
+priv fn Literals.first_line(literals: Literals, content: prism.Location) -> Vec<u8> {
+    let lines = rn.cops.style_string_literals.line_chunks(literals.file.source.raw, content.start(), content.end(), true)
+    literals.source(lines[0].0, lines[0].1)
+}
+
+priv fn Literals.source(literals: Literals, begin: u64, end: u64) -> Vec<u8> {
+    let text: Vec<u8> = []
+    literals.file.source.buffer_bytes(begin, end, mut text)
+    move text
+}

@@ -1,0 +1,221 @@
+namespace rn.cops.style_alias
+
+pub const COP_NAME: str = "Style/Alias"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleAlias), notes: "0 diffs: cargo test, clippy, spec corpus (both styles), src+default repos, prefer_alias_method on default repos, autocorrect -a/-A on rails/mastodon/discourse and -A on specs; `alias_method` corrects to `alias :new :old` (a second pass drops the colons), as upstream" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG_ALIAS: str = "Use `alias_method` instead of `alias`."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match options.get("EnforcedStyle") {
+        .None => .PreferAlias
+        .Some(value) => match value.as_str() {
+            .Some("prefer_alias") => .PreferAlias
+            .Some("prefer_alias_method") => .PreferAliasMethod
+            _ => return .Err("unsupported EnforcedStyle ${value.to_s()}")
+        }
+    }
+    .Ok(.StyleAlias(Box.new(Configured { style })))
+}
+
+@derive(Copy, Eq)
+enum Style {
+    PreferAlias
+    PreferAliasMethod
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), cop.style) }
+
+priv fn check(nodes: rn.cops.nodes.NodeIndex, style: Style) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    if style == .PreferAlias {
+        for (id, call) in nodes.calls_to([b"alias_method"]) {
+            if alias_method_offense(nodes, id, call) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    for id in nodes.ids_of(.AliasMethodNode) {
+        if nodes.node(id).as_alias_method_node() is .Some(alias) && alias_offense(nodes, id, alias, style) is .Some(offense) {
+            offenses.push(move offense)
+        }
+    }
+    move offenses
+}
+
+/// `on_send`.
+priv fn alias_method_offense(nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    if call.receiver().is_some() { return .None }
+    if scope_type(nodes, id) == .Dynamic { return .None }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 2 { return .None }
+    let (new, old) = (arguments.at(0), arguments.at(1))
+    if parser_sym(new).is_none() || parser_sym(old).is_none() || is_value_used(nodes, id) { return .None }
+    let selector = call.message_loc()?
+
+    let replacement = b"alias ".to_vec()
+    push_identifier(mut replacement, new)
+    replacement.push(' ')
+    push_identifier(mut replacement, old)
+    let (begin, end) = rn.shapes.send_range(call)
+    let message = "Use `alias` instead of `alias_method` ${lexical_scope(nodes, id)}."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, selector.start(), selector.end()).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)]))
+}
+
+/// `on_alias`.
+priv fn alias_offense(nodes: rn.cops.nodes.NodeIndex, id: u32, alias: prism.AliasMethodNode, style: Style) -> Option<rn.offense.Offense> {
+    let scope_ = scope_type(nodes, id)
+    if scope_ == .InstanceEval || is_in_def(nodes, id) { return .None }
+    let (new, old) = (alias.new_name(), alias.old_name())
+    if scope_ == .Dynamic || style == .PreferAliasMethod {
+        let replacement = b"alias_method ".to_vec()
+        push_identifier(mut replacement, new)
+        replacement.push_bytes(b", ")
+        push_identifier(mut replacement, old)
+        let range = alias.location()
+        let keyword = alias.keyword_loc()
+        let edit = rn.offense.Edit.replace(range.start(), range.end(), move replacement)
+        return .Some(rn.offense.Offense.new(COP_NAME, MSG_ALIAS.clone(), keyword.start(), keyword.end()).corrected_by([move edit]))
+    }
+    if is_bareword(new) || is_bareword(old) { return .None }
+    let new_name = bareword_symbol(new)?
+    let old_name = bareword_symbol(old)?
+    let (new_range, old_range) = (new.location(), old.location())
+    let preferred = "${std.text.from_utf8_lossy(new_name)} ${std.text.from_utf8_lossy(old_name)}"
+    let current = "${std.text.from_utf8_lossy(new_range.as_slice())} ${std.text.from_utf8_lossy(old_range.as_slice())}"
+    let message = "Use `alias ${preferred}` instead of `alias ${current}`."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, new_range.start(), old_range.end()).corrected_by([
+        rn.offense.Edit.replace(new_range.start(), new_range.end(), new_name.to_vec()),
+        rn.offense.Edit.replace(old_range.start(), old_range.end(), old_name.to_vec()),
+    ]))
+}
+
+@derive(Copy, Eq)
+enum Scope {
+    Lexical
+    Dynamic
+    InstanceEval
+}
+
+/// `scope_type`. A call's own literal block is its Parser parent, so the node
+/// itself is looked at too.
+priv fn scope_type(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Scope {
+    let at: Option<u32> = .Some(id)
+    while at is .Some(current) {
+        let node = nodes.node(current)
+        match node.kind() {
+            .ClassNode | .ModuleNode => return .Lexical
+            .DefNode | .LambdaNode => return .Dynamic
+            _ => if block_scope(node) is .Some(found) { return found }
+        }
+        at = nodes.parent(current)
+    }
+    .Lexical
+}
+
+/// The scope a call's literal block makes.
+priv fn block_scope(node: prism.Node) -> Option<Scope> {
+    if node.as_call_node() is .Some(call) {
+        rn.shapes.literal_block(call)?
+        return .Some(if call.name().as_slice() == b"instance_eval" { .InstanceEval } else { .Dynamic })
+    }
+    if node.as_super_node() is .Some(call) {
+        return if call.block()?.kind() == .BlockNode { .Some(.Dynamic) } else { .None }
+    }
+    node.as_forwarding_super_node()?.block()?
+    .Some(.Dynamic)
+}
+
+/// `lexical_scope_type`.
+priv fn lexical_scope(nodes: rn.cops.nodes.NodeIndex, id: u32) -> str {
+    for ancestor in nodes.ancestors(id) {
+        match nodes.kind(ancestor) {
+            .ClassNode => return "in a class body"
+            .ModuleNode => return "in a module body"
+            _ => {}
+        }
+    }
+    "at the top level"
+}
+
+/// `node.each_ancestor(:def).any?` (a `defs` is not a `def`).
+priv fn is_in_def(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    for ancestor in nodes.ancestors(id) {
+        if nodes.node(ancestor).as_def_node() is .Some(def) && def.receiver().is_none() { return true }
+    }
+    false
+}
+
+/// `alias_method_value_used?`: an argument, or what is assigned.
+priv fn is_value_used(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    if nodes.kind(parent) == .ArgumentsNode {
+        return match nodes.parent_node(parent) {
+            .Some(owner) => passes_arguments(owner)
+            .None => false
+        }
+    }
+    let node = nodes.node(parent)
+    // A setter (`foo.bar = v`, `foo[k] = v`, `&.` too) is `assignment?`
+    // (`setter_method?`), so its receiver counts as well.
+    if node.as_call_node() is .Some(call) { return call.equal_loc().is_some() }
+    match rn.cops.util.assignment.assigned_value(node) {
+        .Some(value) => value.index() == id
+        .None => false
+    }
+}
+
+/// Whether the arguments below `owner` are those of a Parser `send`.
+priv fn passes_arguments(owner: prism.Node) -> bool {
+    if owner.as_call_node() is .Some(call) { return call.equal_loc().is_some() || !call.is_safe_navigation() }
+    if owner.as_index_operator_write_node() is .Some(write) { return !write.is_safe_navigation() }
+    if owner.as_index_or_write_node() is .Some(write) { return !write.is_safe_navigation() }
+    if owner.as_index_and_write_node() is .Some(write) { return !write.is_safe_navigation() }
+    // `[]=` in an `mlhs` is a `send`.
+    owner.kind() == .IndexTargetNode
+}
+
+/// The Parser `sym` (not a `dsym`) the node is, if it is one.
+priv fn parser_sym(node: prism.Node) -> Option<prism.SymbolNode> {
+    let symbol = node.as_symbol_node()?
+    if rn.cops.util.parser_literal.is_dsym(symbol) { .None } else { .Some(symbol) }
+}
+
+/// `bareword?`: the source does not start with `:`, or a `dsym`.
+priv fn is_bareword(node: prism.Node) -> bool {
+    !node.location().as_slice().starts_with(b":") || parser_sym(node).is_none()
+}
+
+/// The value of a symbol that is a `bareword_symbol?`.
+priv fn bareword_symbol(node: prism.Node) -> Option<[u8]> {
+    let value = parser_sym(node)?.unescaped()
+    if is_identifier(value) { return .Some(value) }
+    let source = node.location().as_slice()
+    if source.starts_with(b":\"") || source.starts_with(b":'") || value.starts_with(b"@") || value.starts_with(b"$") { return .None }
+    .Some(value)
+}
+
+/// `identifier`: `:value` for a bareword symbol, else the source.
+priv fn push_identifier(mut out: Vec<u8>, node: prism.Node) {
+    match bareword_symbol(node) {
+        .Some(value) => {
+            out.push(':')
+            out.push_bytes(value)
+        }
+        .None => out.push_bytes(node.location().as_slice())
+    }
+}
+
+/// `/\A[A-Za-z_]\w*[?!=]?\z/` (`\w` is ASCII here).
+priv fn is_identifier(name: [u8]) -> bool {
+    if name.is_empty() || !rn.cops.util.is_word(name[0]) || std.text.is_ascii_digit(name[0]) { return false }
+    let last = name[name.len() - 1]
+    let end = if last == '?' || last == '!' || last == '=' { name.len() - 1 } else { name.len() }
+    std.slice.all(name[..end], { byte => rn.cops.util.is_word(byte) })
+}

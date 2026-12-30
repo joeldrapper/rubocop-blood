@@ -1,0 +1,161 @@
+namespace rn.cops.style_non_nil_check
+
+pub const COP_NAME: str = "Style/NonNilCheck"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNonNilCheck), notes: "zero diffs: spec corpus, real-world corpus (own and default config), IncludeSemanticChanges true, NilComparison comparison (enabled/disabled, with and without IncludeSemanticChanges), repo autocorrect -a/-A, spec-corpus -A, cargo test, clippy; reproduces the `unless a.nil?; b.nil?; end` quirk" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let is_semantic = options.is_on("IncludeSemanticChanges")
+    .Ok(.StyleNonNilCheck(Box.new(Configured { is_semantic, is_disabled: !is_semantic && prefers_comparison(config) })))
+}
+
+/// `nil_comparison_style == 'comparison'`.
+priv fn prefers_comparison(config: rn.config.config.Config) -> bool {
+    let .Some(options) = config.for_cop("Style/NilComparison") else { return false }
+    options.is_on("Enabled") && options.str("EnforcedStyle") is .Some(style) && style == "comparison"
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `include_semantic_changes?`.
+    is_semantic: bool
+    is_disabled: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if cop.is_disabled { return [] }
+    let nodes = file.nodes()
+    let ignored = predicate_results(nodes)
+    let offenses: Vec<rn.offense.Offense> = []
+    if !cop.is_semantic {
+        for (id, call) in nodes.calls_to([b"!="]) {
+            if not_nil_operand(call) is .Some(operand) && !ignored.contains(id) { offenses.push(prefer_predicate(call, operand, file.source)) }
+        }
+        return move offenses
+    }
+    for id in nodes.ids_of_any([.CallNode, .UnlessNode]) {
+        if nodes.node(id).as_unless_node() is .Some(branch) {
+            for check in nil_checks_of(branch) {
+                if !ignored.contains(check.as_node().index()) { offenses.push(prefer_if(branch, check, file.source)) }
+            }
+        } else if nodes.node(id).as_call_node() is .Some(call) && !ignored.contains(id) && redundant_check(call, file.source) is .Some(offense) {
+            offenses.push(move offense)
+        }
+    }
+    move offenses
+}
+
+/// `on_def`: the plain sends that end the body of a predicate method, which
+/// are ignored.
+priv fn predicate_results(nodes: rn.cops.nodes.NodeIndex) -> Set<u32> {
+    let results: Set<u32> = Set.new()
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(method) = nodes.node(id).as_def_node() else { continue }
+        if !method.name().as_slice().ends_with(b"?") { continue }
+        if last_expression(method) is .Some(node) && rn.shapes.plain_send(node).is_some() { let _ = results.insert(node.index()) }
+    }
+    move results
+}
+
+/// The last child of the Parser body; Parser's `begin` for a lone pair of
+/// parentheses has its own.
+priv fn last_expression(method: prism.DefNode) -> Option<prism.Node> {
+    let body = method.body()?
+    let .Some(statements) = body.as_statements_node() else { return .Some(body) }
+    let last = statements.body().last()?
+    if statements.body().len() > 1 { return .Some(last) }
+    let .Some(parens) = last.as_parentheses_node() else { return .Some(last) }
+    let inner = parens.body()?
+    if inner.as_statements_node() is .Some(list) { list.body().last() } else { .Some(inner) }
+}
+
+
+/// `not_equal_to_nil?`: the `x` of `x != nil`.
+priv fn not_nil_operand(call: prism.CallNode) -> Option<prism.Node> {
+    if call.name().as_slice() != b"!=" || call.is_safe_navigation() { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || arguments.at(0).kind() != .NilNode || rn.cops.util.arguments.block_pass(call).is_some() { return .None }
+    call.receiver()
+}
+
+priv fn prefer_predicate(call: prism.CallNode, operand: prism.Node, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let (begin, end) = rn.shapes.send_range(call)
+    let has_parens = is_operator_expression(operand)
+    let replacement = b"!".to_vec()
+    if has_parens { replacement.push('(') }
+    replacement.push_bytes(source_of(operand, source))
+    if has_parens { replacement.push(')') }
+    replacement.push_bytes(b".nil?")
+    let message = "Prefer `${std.text.from_utf8_lossy(replacement)}` over `${source.text(begin, end)}`."
+    rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)])
+}
+
+/// `operator_expression?`: `node.operator_keyword? || (send_type? &&
+/// operator_method?) || ternary || range/flip-flop || assignment?`.
+priv fn is_operator_expression(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return rn.shapes.plain_send(node).is_some() && rn.cops.util.nil_methods.operator_method(call.name().as_slice()) }
+    if node.as_if_node() is .Some(branch) { return branch.if_keyword_loc().is_none() }
+    node.kind() is .AndNode | .OrNode | .RangeNode | .FlipFlopNode || rn.cops.util.assignment.is_assignment(node.kind())
+}
+
+/// `x != nil` or `!x.nil?` where `x` will do.
+priv fn redundant_check(call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (begin, end) = rn.shapes.send_range(call)
+    let replacement = match not_nil_operand(call) {
+        .Some(operand) => source_of(operand, source)
+        .None => {
+            if call.name().as_slice() != b"!" || call.is_safe_navigation() || rn.shapes.has_parser_args(call) { return .None }
+            receiver_source(nil_check(call.receiver()?)?, source)
+        }
+    }
+    .Some(redundancy(begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)]))
+}
+
+priv fn redundancy(begin: u64, end: u64) -> rn.offense.Offense { rn.offense.Offense.new(COP_NAME, "Explicit non-nil checks are usually redundant.", begin, end) }
+
+/// `nil_check?`: `(send _ :nil?)`.
+priv fn nil_check(node: prism.Node) -> Option<prism.CallNode> {
+    let call = rn.shapes.plain_send(node)?
+    if call.name().as_slice() == b"nil?" && !rn.shapes.has_parser_args(call) { .Some(call) } else { .None }
+}
+
+priv fn receiver_source(call: prism.CallNode, source: rn.source.SourceFile) -> Vec<u8> {
+    match call.receiver() {
+        .Some(receiver) => source_of(receiver, source)
+        .None => b"self".to_vec()
+    }
+}
+
+priv fn source_of(node: prism.Node, source: rn.source.SourceFile) -> Vec<u8> {
+    let text: Vec<u8> = []
+    source.buffer_bytes(node.location().start(), node.location().end(), mut text)
+    move text
+}
+
+/// `unless_and_nil_check?` for the `nil?` sends whose Parser parent is
+/// this `unless`: its condition and each branch's sole statement.
+priv fn nil_checks_of(branch: prism.UnlessNode) -> Vec<prism.CallNode> {
+    let checks: Vec<prism.CallNode> = []
+    let .Some(condition) = nil_check(branch.predicate()) else { return [] }
+    checks.push(condition)
+    if sole_nil_check(branch.statements()) is .Some(check) { checks.push(check) }
+    if branch.else_clause() is .Some(clause) && sole_nil_check(clause.statements()) is .Some(check) { checks.push(check) }
+    move checks
+}
+
+priv fn sole_nil_check(statements: Option<prism.StatementsNode>) -> Option<prism.CallNode> {
+    let body = statements?.body()
+    if body.len() == 1 { nil_check(body.at(0)) } else { .None }
+}
+
+/// `unless x.nil?` as `if x`.
+priv fn prefer_if(branch: prism.UnlessNode, check: prism.CallNode, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let (keyword, range) = (branch.unless_keyword_loc(), check.location())
+    let edits: Vec<rn.offense.Edit> = [
+        rn.offense.Edit.replace(keyword.start(), keyword.end(), b"if".to_vec()),
+        rn.offense.Edit.replace(range.start(), range.end(), receiver_source(check, source)),
+    ]
+    redundancy(range.start(), range.end()).corrected_by(move edits)
+}

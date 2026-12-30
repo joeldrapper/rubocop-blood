@@ -1,0 +1,317 @@
+namespace rn.cops.style_for
+
+pub const COP_NAME: str = "Style/For"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleFor), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 5 src + 5 default repos; EnforcedStyle for (Ruby 2.6/2.7/3.3 parser_whitequark/3.4, SafeAutoCorrect) and each (2.7/3.4) on default repos, spec corpus and a scratch edge dir (multiple/splat/nested targets, ranges/operators needing parens, do/one-line, csend, unparenthesized calls, comments, heredocs, CRLF, Latin-1, disable comments, numbered/it blocks, non-lvar targets, leaked variables); -a/-A output identical under each variant" }
+
+pub const AUTOCORRECTS: bool = true
+
+/// What no local variable but an implicit block parameter is called.
+const IMPLICIT_PARAMETERS: [[u8]; 10] = [b"_1", b"_2", b"_3", b"_4", b"_5", b"_6", b"_7", b"_8", b"_9", b"it"]
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "each" => .Each
+        "for" => .For
+        _ => .Other
+    }
+    .Ok(.StyleFor(Box.new(Configured {
+        style,
+        corrects_safely: options.corrects_safely(),
+        has_numblock: config.target_ruby_version() >= 2.7,
+        has_itblock: config.it_block(),
+    })))
+}
+
+@derive(Copy, Eq)
+enum Style {
+    Each
+    For
+    /// Another of `SupportedStyles`: upstream reports nothing.
+    Other
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    corrects_safely: bool
+    /// Whether a block with `_1` is a `numblock`, not a `block`.
+    has_numblock: bool
+    /// Whether a block with `it` is an `itblock`, and `it` an `lvar`, not a call.
+    has_itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    match cop.style {
+        .Each => {
+            for id in nodes.ids_of(.ForNode) {
+                if nodes.node(id).as_for_node() is .Some(node) { offenses.push(for_offense(node, file.source)) }
+            }
+        }
+        .For => {
+            for (_, call) in nodes.calls_to([b"each"]) {
+                if cop.each_offense(nodes, call, file.source) is .Some(offense) { offenses.push(move offense) }
+            }
+        }
+        .Other => {}
+    }
+    for offense in mut offenses { offense.correction_safe = cop.corrects_safely }
+    move offenses
+}
+
+
+priv fn is_scope(node: prism.Node) -> bool { node.kind() is .DefNode | .ClassNode | .ModuleNode | .SingletonClassNode }
+
+// ---- for to each ----
+
+/// `on_for`
+priv fn for_offense(node: prism.ForNode, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let range = node.location()
+    let offense = rn.offense.Offense.new(COP_NAME, "Prefer `each` over `for`.", range.start(), range.end())
+    if is_convertible_to_each(node) { (move offense).corrected_with(for_to_each(node, source)) } else { move offense }
+}
+
+/// `convertible_to_each?`: not when the loop assigns anything but local
+/// variables, or reads the implicit parameter of a block around it.
+priv fn is_convertible_to_each(node: prism.ForNode) -> bool {
+    let variable = node.index()
+    for at in variable.index()..variable.end() {
+        if !(variable.t.at(at).kind() is .LocalVariableTargetNode | .ImplicitRestNode | .SplatNode | .MultiTargetNode) { return false }
+    }
+    !(node.statements() is .Some(body) && reads_implicit_parameter(body.as_node()))
+}
+
+priv fn reads_implicit_parameter(body: prism.Node) -> bool {
+    let at = body.index()
+    while at < body.end() {
+        let node = body.t.at(at)
+        if rn.cops.util.blocks.is_any_block(node) {
+            at = node.end()
+            continue
+        }
+        if node.kind() == .ItLocalVariableReadNode { return true }
+        if node.as_local_variable_read_node() is .Some(variable) && is_implicit_parameter(variable.name().as_slice()) { return true }
+        // Without a block around it, `_1` is a call.
+        if node.as_call_node() is .Some(call) && call.receiver().is_none() && !rn.shapes.has_parser_args(call) && is_implicit_parameter(call.name().as_slice()) { return true }
+        at += 1
+    }
+    false
+}
+
+priv fn is_implicit_parameter(name: [u8]) -> bool { std.slice.any(IMPLICIT_PARAMETERS, { parameter => parameter == name }) }
+
+/// `ForToEachCorrector`
+priv fn for_to_each(node: prism.ForNode, source: rn.source.SourceFile) -> rn.corrector.Corrector {
+    let collection = node.collection()
+    let range = collection.location()
+    let has_parens = needs_parentheses(collection)
+    let text: Vec<u8> = []
+    if has_parens { text.push(')') }
+    // `a&.b` may be nil.
+    let is_csend = collection.as_call_node() is .Some(call) && call.is_safe_navigation() && !rn.cops.util.blocks.is_any_block(collection)
+    text.push_bytes(if is_csend { "&.each do |" } else { ".each do |" })
+    let (begin, end) = variable_range(node.index())
+    source.buffer_bytes(begin, end, mut text)
+    text.push('|')
+
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let head_end = if node.do_keyword_loc() is .Some(keyword) { keyword.end() } else { range.end() }
+    let _ = corrector.replace(node.location().start(), range.start(), if has_parens { "(" } else { "" })
+    let _ = corrector.replace(range.end(), head_end, text)
+    move corrector
+}
+
+/// `requires_parentheses?`
+priv fn needs_parentheses(node: prism.Node) -> bool {
+    if node.kind() is .RangeNode | .AndNode | .OrNode { return true }
+    node.as_call_node() is .Some(call) && !call.is_safe_navigation() && !rn.cops.util.blocks.is_any_block(node) && rn.cops.util.nil_methods.operator_method(call.name().as_slice())
+}
+
+/// The loop variable. Parser's `mlhs` without parentheses leaves out a trailing
+/// comma.
+priv fn variable_range(node: prism.Node) -> (u64, u64) {
+    if node.as_multi_target_node() is .Some(list) && list.lparen_loc().is_none() {
+        let targets = parser_children(node)
+        if !targets.is_empty() { return (targets[0].location().start(), targets[targets.len() - 1].location().end()) }
+    }
+    (node.location().start(), node.location().end())
+}
+
+/// The children of a list of parameters or targets. Parser has none for the end
+/// of `a,`.
+priv fn parser_children(list: prism.Node) -> Vec<prism.Node> {
+    [child for child in rn.cops.util.children(list) if child.kind() != .ImplicitRestNode]
+}
+
+// ---- each to for ----
+
+/// `on_block`
+priv fn Configured.each_offense(cop: Configured, nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    // `suspect_enumerable?`
+    if call.arguments().is_some() { return .None }
+    let block = rn.shapes.literal_block(call)?
+    let receiver = call.receiver()?
+    let (opening, closing) = (block.opening_loc(), block.closing_loc())
+    if std.bytes.find_byte(source.raw, opening.start(), closing.start(), '\n') == closing.start() || !cop.is_plain_block(block) { return .None }
+
+    let parameters = parameters_of(block)
+    if parameters is .Some(list) && !are_convertible(list) { return .None }
+    if has_rescue_body(block) || has_do_end_block(receiver) { return .None }
+    let node = call.as_node()
+    if leaks_variable(nodes, node, variables(nodes, block), cop.has_itblock) { return .None }
+
+    let (begin, end) = (node.location().start(), node.location().end())
+    let selector = call.message_loc()?.start()
+    // `offense_range`
+    if rn.cops.util.line0(source, selector) != rn.cops.util.line0(source, begin) {
+        begin = rn.cops.util.skip_space(source.raw, rn.cops.util.line_start_of(source, selector))
+    }
+    .Some(rn.offense.Offense.new(COP_NAME, "Prefer `for` over `each`.", begin, end).corrected_with(each_to_for(node, block, receiver, parameters, source)))
+}
+
+priv fn Configured.is_plain_block(cop: Configured, block: prism.BlockNode) -> bool {
+    rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.has_numblock, cop.has_itblock)
+}
+
+/// The block's parameters, if it has any.
+priv fn parameters_of(block: prism.BlockNode) -> Option<prism.BlockParametersNode> {
+    let list = block.parameters()?.as_block_parameters_node()?
+    if list.parameters().is_none() && list.locals().is_empty() { .None } else { .Some(list) }
+}
+
+/// `convertible_to_for?`: only required ones and a splat, but not just that.
+priv fn are_convertible(list: prism.BlockParametersNode) -> bool {
+    if !list.locals().is_empty() { return false }
+    let .Some(parameters) = list.parameters() else { return false }
+    let children = parser_children(parameters.as_node())
+    if !children.all({ child => child.kind() is .RequiredParameterNode | .MultiTargetNode | .RestParameterNode }) { return false }
+    children.len() != 1 || children[0].kind() != .RestParameterNode
+}
+
+/// `rescue_or_ensure_body?`. A lone `rescue` modifier is a `rescue` too.
+priv fn has_rescue_body(block: prism.BlockNode) -> bool {
+    let .Some(body) = block.body() else { return false }
+    if body.as_statements_node() is .Some(statements) { return statements.body().len() == 1 && statements.body().at(0).kind() == .RescueModifierNode }
+    body.as_begin_node() is .Some(begin) && begin.begin_keyword_loc().is_none() && (begin.rescue_clause().is_some() || begin.ensure_clause().is_some())
+}
+
+/// `do_end_block_in_collection?`
+priv fn has_do_end_block(receiver: prism.Node) -> bool {
+    for at in receiver.index()..receiver.end() {
+        let node = receiver.t.at(at)
+        if node.as_block_node() is .Some(block) && block.opening_loc().as_slice() == b"do" { return true }
+        if node.as_lambda_node() is .Some(lambda) && lambda.opening_loc().as_slice() == b"do" { return true }
+    }
+    false
+}
+
+/// The names of the block's parameters and of the variables it assigns itself,
+/// not in a block or scope of its own.
+priv fn variables(nodes: rn.cops.nodes.NodeIndex, block: prism.BlockNode) -> Vec<[u8]> {
+    let names: Vec<[u8]> = []
+    if block.parameters() is .Some(list) {
+        for at in list.index()..list.end() {
+            if rn.cops.util.parameter_name.of(list.t.at(at)) is .Some(name) && !name.is_empty() { names.push(name) }
+        }
+    }
+    let .Some(body) = block.body() else { return move names }
+    let at = body.index()
+    while at < body.end() {
+        let node = body.t.at(at)
+        if rn.cops.util.blocks.is_any_block(node) || is_scope(node) {
+            at = node.end()
+            continue
+        }
+        if rn.cops.util.variable_assignment.local(nodes, node.index()) is .Some(name) { names.push(name) }
+        at += 1
+    }
+    move names
+}
+
+/// Whether a call after the loop, without parentheses and in the same block and
+/// scope, has the name of a variable: `for` would leave the variable there, and
+/// the call would read it.
+priv fn leaks_variable(nodes: rn.cops.nodes.NodeIndex, loop_: prism.Node, names: [[u8]], has_itblock: bool) -> bool {
+    if names.is_empty() { return false }
+    let outer = enclosing(nodes, loop_)
+    let at = outer.index() + 1
+    while at < outer.end() {
+        let node = nodes.node(at)
+        if is_scope(node) {
+            at = node.end()
+            continue
+        }
+        if node.location().start() >= loop_.location().end() && called_name(node, has_itblock) is .Some(called) && std.slice.any(names, { name => name == called }) { return true }
+        at += 1
+    }
+    false
+}
+
+/// The innermost block or scope around a node, or the whole program.
+priv fn enclosing(nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> prism.Node {
+    let outer = node
+    while nodes.parent_node(outer.index()) is .Some(parent) {
+        outer = parent
+        if rn.cops.util.blocks.is_any_block(outer) || is_scope(outer) { break }
+    }
+    outer
+}
+
+priv fn called_name(node: prism.Node, has_itblock: bool) -> Option<[u8]> {
+    if node.kind() == .ItLocalVariableReadNode && !has_itblock { return .Some(b"it") }
+    let call = node.as_call_node()?
+    if call.receiver().is_some() || (call.opening_loc() is .Some(opening) && opening.as_slice() == b"(") { .None } else { .Some(call.name().as_slice()) }
+}
+
+/// `EachToForCorrector`
+priv fn each_to_for(call: prism.Node, block: prism.BlockNode, receiver: prism.Node, parameters: Option<prism.BlockParametersNode>, source: rn.source.SourceFile) -> rn.corrector.Corrector {
+    let raw = source.raw
+    let head = b"for ".to_vec()
+    let head_end = block.opening_loc().end()
+    if parameters is .Some(list) {
+        head_end = list.as_node().location().end()
+        if list.parameters() is .Some(given) { push_variables(parser_children(given.as_node()), source, mut head) }
+        if trailing_comma(list.as_node().location().as_slice()) { head.push(',') }
+    } else {
+        head.push('_')
+    }
+    head.push_bytes(b" in ")
+
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let _ = corrector.insert_before(call.location().start(), call.location().end(), head)
+    let _ = corrector.replace(receiver.location().end(), head_end, if rn.cops.util.is_space(raw[head_end]) { " do" } else { " do " })
+    if block.opening_loc().as_slice() == b"{" {
+        let closing = block.closing_loc()
+        let _ = corrector.replace(closing.start(), closing.end(), if rn.cops.util.is_space(raw[closing.start() - 1]) { "end" } else { " end" })
+    }
+    move corrector
+}
+
+priv fn push_variables(list: [prism.Node], source: rn.source.SourceFile, mut text: Vec<u8>) {
+    for i in 0..list.len() {
+        if i > 0 { text.push_bytes(b", ") }
+        push_variable(list[i], source, mut text)
+    }
+}
+
+/// `loop_variable`. `(a)` unpacks an element for a block, but not for `for`.
+priv fn push_variable(node: prism.Node, source: rn.source.SourceFile, mut text: Vec<u8>) {
+    if node.kind() != .MultiTargetNode {
+        source.buffer_bytes(node.location().start(), node.location().end(), mut text)
+        return
+    }
+    let children = parser_children(node)
+    text.push('(')
+    push_variables(children, source, mut text)
+    if children.len() == 1 && children[0].kind() != .SplatNode { text.push(',') }
+    text.push(')')
+}
+
+/// `/,\s*\|\z/` on the source of the parameters.
+priv fn trailing_comma(text: [u8]) -> bool {
+    if !text.ends_with(b"|") { return false }
+    let end = rn.cops.util.space_begin(text, text.len() - 1)
+    end > 0 && text[end - 1] == ','
+}

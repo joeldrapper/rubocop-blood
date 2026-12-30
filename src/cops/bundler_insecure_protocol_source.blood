@@ -1,0 +1,47 @@
+namespace rn.cops.bundler_insecure_protocol_source
+
+pub const COP_NAME: str = "Bundler/InsecureProtocolSource"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.BundlerInsecureProtocolSource), notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (difftest + spec mini corpus + fixtures), fixtures for AllowHttpProtocol true/false/nil/0/'no', Include (Gemfile/gems.rb/*.gemfile/override), TargetRubyVersion 2.6/3.4, sym spellings (:\"x\", %s, escapes, dsym), str spellings (dq/%q/escapes/continuation/dstr/heredoc), block/&blk/extra args/splat/receiver/csend, directives, CRLF, non-UTF-8/magic encoding" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allows_http = options.is_on_by_default("AllowHttpProtocol")
+    .Ok(.BundlerInsecureProtocolSource(Box.new(Configured { allows_http })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    allows_http: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if cop.check(call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    if call.receiver().is_some() || call.name().as_slice() != b"source" { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+    let source = arguments.at(0)
+    let message = cop.insecure(source)?
+    let range = source.location()
+    let edit = rn.offense.Edit.replace(range.start(), range.end(), b"'https://rubygems.org'".to_vec())
+    .Some(rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end()).corrected_by([move edit]))
+}
+
+/// What to say about a source that goes over HTTP.
+priv fn Configured.insecure(cop: Configured, source: prism.Node) -> Option<str> {
+    if source.as_symbol_node() is .Some(symbol) {
+        let name = symbol.unescaped()
+        if name != b"gemcutter" && name != b"rubygems" && name != b"rubyforge" { return .None }
+        return .Some("The source `:${std.text.from_utf8_lossy(name)}` is deprecated because HTTP requests are insecure. Please change your source to 'https://rubygems.org' if possible, or 'http://rubygems.org' if not.")
+    }
+    if cop.allows_http || source.as_string_node()?.unescaped() != b"http://rubygems.org" { return .None }
+    .Some("Use `https://rubygems.org` instead of `http://rubygems.org`.")
+}

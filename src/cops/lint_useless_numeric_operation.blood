@@ -1,0 +1,100 @@
+namespace rn.cops.lint_useless_numeric_operation
+
+pub const COP_NAME: str = "Lint/UselessNumericOperation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessNumericOperation), notes: "Verified: spec corpus (20), 5 real repos own and default config (3), autocorrect -a/-A difftest on rails/mastodon/discourse, -a/-A on the spec corpus plus edge cases (37 corrections). No config options. Reproduces Parser's `__LINE__` as `int` (`x * __LINE__` on line 1)." }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Do not apply inconsequential numeric operations to variables."
+
+const OPERATOR_WRITES: [prism.Kind; 6] = [.LocalVariableOperatorWriteNode, .InstanceVariableOperatorWriteNode, .ClassVariableOperatorWriteNode, .GlobalVariableOperatorWriteNode, .ConstantOperatorWriteNode, .ConstantPathOperatorWriteNode]
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUselessNumericOperation(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls() {
+        if cop.check_call(call, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    for kind in OPERATOR_WRITES {
+        for id in nodes.ids_of(kind) {
+            if cop.check_operator_write(nodes.node(id), file.source) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+/// `x + 0`.
+priv fn Configured.check_call(cop: Configured, call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let identity = identity_of(call.name().as_slice())?
+    let receiver = call.receiver()?
+    if !is_variable(receiver) || call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || !cop.is_number(arguments.at(0), identity, source) { return .None }
+    let (begin, end) = rn.shapes.send_range(call)
+    .Some(offense(begin, end, receiver.location().as_slice().to_vec()))
+}
+
+/// `x += 0`, which becomes `x = x`.
+priv fn Configured.check_operator_write(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let write = operator_write(node)?
+    if !cop.is_number(write.value, identity_of(write.operator.as_slice())?, source) { return .None }
+    let replacement = write.target.as_slice().to_vec()
+    replacement.push_str(" = ")
+    replacement.push_bytes(write.target.as_slice())
+    let range = node.location()
+    .Some(offense(range.start(), range.end(), move replacement))
+}
+
+priv fn offense(begin: u64, end: u64, move replacement: Vec<u8>) -> rn.offense.Offense {
+    let edit = rn.offense.Edit.replace(begin, end, move replacement)
+    rn.offense.Offense.warning(COP_NAME, MSG.clone(), begin, end).corrected_by([move edit])
+}
+
+/// The number that makes no difference to the operator.
+priv fn identity_of(operator: [u8]) -> Option<i64> {
+    if operator == b"+" || operator == b"-" { return .Some(0) }
+    if operator == b"*" || operator == b"/" || operator == b"**" { return .Some(1) }
+    .None
+}
+
+/// `(int number)`, which `__LINE__` is too on the first line.
+priv fn Configured.is_number(cop: Configured, node: prism.Node, number: i64, source: rn.source.SourceFile) -> bool {
+    rn.cops.util.integer.value(node, cop.whitequark, source) is .Some(value) && value == number
+}
+
+/// `{lvar ivar cvar gvar const (send nil? _)}`.
+priv fn is_variable(node: prism.Node) -> bool {
+    match node.kind() {
+        .LocalVariableReadNode | .ItLocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode | .ConstantReadNode | .ConstantPathNode => true
+        .CallNode => node.as_call_node() is .Some(call) && call.receiver().is_none() && call.arguments().is_none() && call.block().is_none()
+        _ => false
+    }
+}
+
+@derive(Copy)
+struct OperatorWrite {
+    target: prism.Location
+    operator: prism.ConstantId
+    value: prism.Node
+}
+
+/// A node of one of [OPERATOR_WRITES].
+priv fn operator_write(node: prism.Node) -> Option<OperatorWrite> {
+    if node.as_local_variable_operator_write_node() is .Some(write) { return .Some(OperatorWrite { target: write.name_loc(), operator: write.binary_operator(), value: write.value() }) }
+    if node.as_instance_variable_operator_write_node() is .Some(write) { return .Some(OperatorWrite { target: write.name_loc(), operator: write.binary_operator(), value: write.value() }) }
+    if node.as_class_variable_operator_write_node() is .Some(write) { return .Some(OperatorWrite { target: write.name_loc(), operator: write.binary_operator(), value: write.value() }) }
+    if node.as_global_variable_operator_write_node() is .Some(write) { return .Some(OperatorWrite { target: write.name_loc(), operator: write.binary_operator(), value: write.value() }) }
+    if node.as_constant_operator_write_node() is .Some(write) { return .Some(OperatorWrite { target: write.name_loc(), operator: write.binary_operator(), value: write.value() }) }
+    let write = node.as_constant_path_operator_write_node()?
+    .Some(OperatorWrite { target: write.target().location(), operator: write.binary_operator(), value: write.value() })
+}

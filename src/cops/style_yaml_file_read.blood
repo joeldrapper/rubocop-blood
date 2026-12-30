@@ -1,0 +1,63 @@
+namespace rn.cops.style_yaml_file_read
+
+pub const COP_NAME: str = "Style/YAMLFileRead"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleYamlFileRead), notes: "0 diffs vs 1.92.3: copdiff (spec+default+src, 18 offenses), difftest real-world + rubocop specs, autocorrect a/A on corpus and minicorpus; no options; edge file (blocks/numblock/itblock, &., heredoc, CRLF, multibyte, splats) at Ruby 2.7/3.4 and parser_prism" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleYamlFileRead(Box.new(Configured { skip_safe_load: config.target_ruby_version() <= 2.7 })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `target_ruby_version <= 2.7`: `safe_load` is not checked.
+    skip_safe_load: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source, file.nodes(), cop.skip_safe_load)
+}
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, skip_safe_load: bool) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.CallNode) {
+        let .Some(call) = nodes.node(id).as_call_node() else { continue }
+        let name = call.name().as_slice()
+        if name != b"load" && name != b"parse" && (name != b"safe_load" || skip_safe_load) { continue }
+        if check_call(source, call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `YAML.load(File.read(path), ...)`, which is `YAML.load_file(path, ...)`.
+priv fn check_call(source: rn.source.SourceFile, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    if call.is_safe_navigation() || !rn.shapes.is_global_const(call.receiver()?, [b"YAML"]) { return .None }
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.is_empty() { return .None }
+    let read = arguments[0].as_call_node()?
+    if read.name().as_slice() != b"read" || read.is_safe_navigation() || rn.shapes.literal_block(read).is_some() { return .None }
+    if !rn.shapes.is_global_const(read.receiver()?, [b"File"]) { return .None }
+    let path = rn.cops.util.arguments.all(read)
+    if path.len() != 1 { return .None }
+    let selector = call.message_loc()?
+
+    let preferred = call.name().as_slice().to_vec()
+    preferred.push_str("_file(")
+    let location = path[0].location()
+    source.buffer_bytes(location.start(), location.end(), mut preferred)
+    for i in 1..arguments.len() {
+        preferred.push_str(", ")
+        let location = arguments[i].location()
+        source.buffer_bytes(location.start(), location.end(), mut preferred)
+    }
+    preferred.push(')')
+    // The edit keeps the source's bytes (binary files may hold non-UTF-8
+    // bytes); only the message is lossy.
+    let message = "Use `${std.text.from_utf8_lossy(preferred)}` instead."
+    let begin = selector.start()
+    let end = rn.shapes.send_range(call).1
+    let edit = rn.offense.Edit.replace(begin, end, move preferred)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit]))
+}

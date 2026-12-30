@@ -1,0 +1,122 @@
+namespace rn.cops.lint_mixed_case_range
+
+pub const COP_NAME: str = "Lint/MixedCaseRange"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintMixedCaseRange), notes: "0 diffs incl. -a/-A corrections: spec corpus (14), 5 repos src/default (24), rubocop spec suite -A, edge set at TargetRubyVersion 2.7/3.4 (POSIX classes, \\p{}, escaped bounds, nested sets, && intersections, #{}/#@var interpolation quirks, /x /i /e /s /n flags, unicode, CRLF, binary, Shift_JIS/EUC-JP/Windows-31J/ISO-8859-1/5/15 sources, string ranges with non-letters, flip-flops, patterns); uses the shared regexp_tree emulation" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintMixedCaseRange(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RangeNode) {
+        if nodes.node(id).as_range_node() is .Some(range) && is_unsafe(range, file) { offenses.push(offense(nodes.node(id).location().start(), nodes.node(id).location().end(), .None)) }
+    }
+
+    let regexps = nodes.ids_of_any([.RegularExpressionNode, .MatchLastLineNode, .InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode])
+    if regexps.is_empty() { return move offenses }
+    let buffer = rn.cops.style_redundant_regexp_escape.regexp_source.Buffer.new(file.source)
+    for id in regexps {
+        // Only a set with a range can be wrong, which most regexps lack.
+        let text = nodes.node(id).location().as_slice()
+        if std.bytes.find_byte_opt(text, '[').is_none() || std.bytes.find_byte_opt(text, '-').is_none() { continue }
+        if regexp_of(nodes.node(id), buffer) is .Some(regexp) { check_regexp(regexp, buffer, mut offenses) }
+    }
+    move offenses
+}
+
+priv fn offense(begin: u64, end: u64, move edits: Option<Vec<rn.offense.Edit>>) -> rn.offense.Offense {
+    let message = "Ranges from upper to lower case ASCII letters may include unintended characters. Instead of `A-z` (which also includes several symbols) specify each range individually: `A-Za-z` and individually specify any symbols."
+    rn.offense.Offense.warning(COP_NAME, message, begin, end).corrected_by_any(move edits)
+}
+
+/// `unsafe_range?` for a range of two strings.
+priv fn is_unsafe(range: prism.RangeNode, file: rn.cops.FileContext) -> bool needs { prism.C } {
+    let (.Some(left), .Some(right)) = (range.left(), range.right()) else { return false }
+    let (.Some(first), .Some(last)) = (left.as_string_node(), right.as_string_node()) else { return false }
+    let (.Some(first), .Some(last)) = (single_character(first, file), single_character(last, file)) else { return false }
+    range_for(first) != range_for(last)
+}
+
+/// The string's value when its length is 1.
+priv fn single_character(string: prism.StringNode, file: rn.cops.FileContext) -> Option<Vec<u8>> needs { prism.C } {
+    let value = rn.cops.bundler_gem_comment.gem_declaration.utf8_value(file.source, string)
+    // The value is binary only in a binary source, and even there the Parser gem
+    // (but not Prism's translation) makes one with a Unicode escape UTF-8.
+    let binary = file.source.encoding().is_binary() && !(string.is_forced_utf8_encoding() && file.config.parser_engine() == "parser_whitequark")
+    if length(value, binary) == 1 { .Some(move value) } else { .None }
+}
+
+priv fn length(text: [u8], binary: bool) -> u64 { if binary { text.len() } else { rn.cops.style_redundant_regexp_escape.regexp_tree.char_count(text) } }
+
+/// The bounds of the one of `RANGES` that includes the string.
+priv fn range_for(text: [u8]) -> Option<(u8, u8)> {
+    if text.len() != 1 { return .None }
+    if std.text.is_ascii_lower(text[0]) { .Some(('a', 'z')) } else if std.text.is_ascii_upper(text[0]) { .Some(('A', 'Z')) } else { .None }
+}
+
+priv fn regexp_of(node: prism.Node, buffer: rn.cops.style_redundant_regexp_escape.regexp_source.Buffer) -> Option<rn.cops.style_redundant_regexp_escape.regexp_source.Regexp> {
+    match node.kind() {
+        .RegularExpressionNode => {
+            let regexp = node.as_regular_expression_node()?
+            .Some(rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.literal(buffer, regexp.opening_loc(), regexp.content_loc(), regexp.closing_loc()))
+        }
+        .MatchLastLineNode => {
+            let regexp = node.as_match_last_line_node()?
+            .Some(rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.literal(buffer, regexp.opening_loc(), regexp.content_loc(), regexp.closing_loc()))
+        }
+        .InterpolatedRegularExpressionNode => {
+            let regexp = node.as_interpolated_regular_expression_node()?
+            .Some(rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.interpolated(buffer, regexp.opening_loc(), regexp.parts().iter(), regexp.closing_loc()))
+        }
+        _ => {
+            let regexp = node.as_interpolated_match_last_line_node()?
+            .Some(rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.interpolated(buffer, regexp.opening_loc(), regexp.parts().iter(), regexp.closing_loc()))
+        }
+    }
+}
+
+/// `each_unsafe_regexp_range`
+priv fn check_regexp(regexp: rn.cops.style_redundant_regexp_escape.regexp_source.Regexp, buffer: rn.cops.style_redundant_regexp_escape.regexp_source.Buffer, mut offenses: Vec<rn.offense.Offense>) {
+    let .Some(tree) = regexp.parse() else { return }
+    for set in tree.exprs {
+        if set.kind != .Set { continue }
+        for child in set.children {
+            // Upstream takes any part of the set with two children for a range.
+            let part = tree.exprs[child]
+            if !part.kind.set_type() || part.children.len() < 2 { continue }
+            let (first, last) = (part.children[0], part.children[1])
+            if tree.exprs[first].kind != .Literal || tree.exprs[last].kind != .Literal { continue }
+            let last_length = length(tree.text(regexp.text, last), buffer.binary)
+            if last_length != 1 || length(tree.text(regexp.text, first), buffer.binary) != 1 { continue }
+            if range_for(tree.text(regexp.text, first)) == range_for(tree.text(regexp.text, last)) { continue }
+
+            // The offsets are off after `#@variable`, so the text may be another.
+            let begin = regexp.pos(buffer, tree.exprs[first].ts)
+            let end = regexp.pos(buffer, tree.exprs[last].ts + last_length)
+            if end > buffer.text().len() || end < begin { continue }
+            let .Some(replacement) = regexp_range(buffer.text()[begin..end]) else { continue }
+            let (raw_begin, raw_end) = (buffer.to_raw(begin), buffer.to_raw(end))
+            offenses.push(offense(raw_begin, raw_end, .Some([rn.offense.Edit.replace(raw_begin, raw_end, move replacement)])))
+        }
+    }
+}
+
+/// `regexp_range`: `A-Za-z` for `A-z`. `None` unless the first two fields of
+/// `source.split('-')` are ASCII letters.
+priv fn regexp_range(source: [u8]) -> Option<Vec<u8>> {
+    if source.len() < 3 || source[1] != '-' || (source.len() > 3 && source[3] != '-') { return .None }
+    let (first, last) = (source[0], source[2])
+    let (_, first_end) = range_for([first])?
+    let (last_begin, _) = range_for([last])?
+    let ranges: Vec<u8> = [first]
+    if first != first_end { ranges.push_bytes(['-', first_end]) }
+    ranges.push(last_begin)
+    if last != last_begin { ranges.push_bytes(['-', last]) }
+    .Some(move ranges)
+}

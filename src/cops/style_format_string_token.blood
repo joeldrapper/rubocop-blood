@@ -1,0 +1,552 @@
+namespace rn.cops.style_format_string_token
+
+pub const COP_NAME: str = "Style/FormatStringToken"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleFormatStringToken), notes: "verified 2026-12-05, 0 diffs: offenses + -a/-A on repos, spec suite (mini corpus for -a/-A), styles x Mode x MaxUnannotated 0/1/100 x AllowedMethods/Patterns, Ruby 2.7/3.4/Prism, heredocs/dstr/CRLF/Shift_JIS/binary/__END__; `pub mod format_string` ports `Utils::FormatString`" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let style: rn.cops.style_format_string_token.format_string.Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "annotated" => .Annotated
+        "template" => .Template
+        "unannotated" => .Unannotated
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    // `detections.size <= nil` and the like raise upstream.
+    let .Some(max_unannotated) = options.int("MaxUnannotatedPlaceholdersAllowed") else { return .Err("MaxUnannotatedPlaceholdersAllowed is not an integer") }
+    // `cop_config.fetch('Mode', :aggressive).to_sym`.
+    let conservative = match options.get("Mode") {
+        .None => false
+        .Some(rn.config.value.Value.Str(s)) | .Some(rn.config.value.Value.Sym(s)) => s == "conservative"
+        .Some(other) => return .Err("Mode ${other.inspect()} has no to_sym")
+    }
+    let allowed = rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?
+    .Ok(.StyleFormatStringToken(Box.new(Configured { style, max_unannotated, conservative, allowed: move allowed })))
+}
+
+
+pub struct Configured {
+    style: rn.cops.style_format_string_token.format_string.Style
+    max_unannotated: i64
+    conservative: bool
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let source = file.source.raw
+    if std.bytes.find_byte_opt(source, '%').is_none() || !may_have_sequence(file.nodes()) { return [] }
+    let walker = Walker { cop, source, typical: Set.new(), seen: Set.new(), offenses: [] }
+    walker.visit(file.parse.node(), Above { send: .None, dstr: false })
+    let Walker { offenses, .. } = move walker
+    move offenses
+}
+
+/// Whether a literal's text has a `%`, which starts every format sequence. The
+/// cop walks the tree for its `send` and `dstr` context only then.
+priv fn may_have_sequence(nodes: rn.cops.nodes.NodeIndex) -> bool {
+    for id in nodes.ids_of(.StringNode) {
+        let .Some(string) = nodes.node(id).as_string_node() else { continue }
+        // What is scanned starts at the delimiter of a `%q%a%`.
+        if has_percent_byte(string.content_loc().as_slice()) || string.opening_loc() is .Some(opening) && opening.as_slice().ends_with(b"%") { return true }
+    }
+    std.slice.any(nodes.ids_of(.SymbolNode), { id => nodes.node(id).as_symbol_node() is .Some(symbol) && has_percent_byte(symbol.location().as_slice()) })
+}
+
+/// What a node's ancestors say about it.
+@derive(Copy)
+struct Above {
+    /// The method name of the innermost Parser `send` ancestor.
+    send: Option<[u8]>
+    /// Whether a `dstr` ancestor is in a typical format context.
+    dstr: bool
+}
+
+/// A Parser `str` node, as `on_str` sees it.
+@derive(Copy)
+struct Str {
+    /// `str_contents(node.loc)`.
+    begin: u64
+    end: u64
+    /// `node.value.include?('%')`.
+    has_percent: bool
+    /// `format_string_in_typical_context?(node)`.
+    typical: bool
+}
+
+struct Walker {
+    cop: view Configured
+    source: [u8]
+    /// Ranges of nodes that are in a typical format context.
+    typical: Set<(u64, u64)>
+    /// Ranges already reported.
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+priv fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+priv fn has_percent_byte(text: [u8]) -> bool { std.slice.any(text, { b => b == '%' }) }
+
+priv fn Walker.visit(mut walker: Walker, node: prism.Node, above: Above) needs { rx.Cache } {
+    match node.kind() {
+        .StringNode => { if node.as_string_node() is .Some(string) { walker.string(string, above) } }
+        .InterpolatedStringNode => { if node.as_interpolated_string_node() is .Some(string) { walker.interpolated_string(string, above) } }
+        .SymbolNode => { if node.as_symbol_node() is .Some(symbol) { walker.symbol(symbol, above) } }
+        .InterpolatedSymbolNode => { if node.as_interpolated_symbol_node() is .Some(symbol) { walker.interpolated_symbol(symbol, above) } }
+        // `__FILE__` is a `str` upstream skips, and nothing below a regexp or
+        // an xstr is checked.
+        .SourceFileNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode | .MatchLastLineNode
+        | .InterpolatedMatchLastLineNode | .XStringNode | .InterpolatedXStringNode => {}
+        .CallNode => { if node.as_call_node() is .Some(call) { walker.call(call, above) } }
+        .CallOperatorWriteNode => {
+            if node.as_call_operator_write_node() is .Some(write) {
+                let inner = sending(above, write.is_safe_navigation(), write.read_name().as_slice())
+                walker.visit_optional(write.receiver(), inner)
+                walker.visit(write.value(), above)
+            }
+        }
+        .CallOrWriteNode => {
+            if node.as_call_or_write_node() is .Some(write) {
+                let inner = sending(above, write.is_safe_navigation(), write.read_name().as_slice())
+                walker.visit_optional(write.receiver(), inner)
+                walker.visit(write.value(), above)
+            }
+        }
+        .CallAndWriteNode => {
+            if node.as_call_and_write_node() is .Some(write) {
+                let inner = sending(above, write.is_safe_navigation(), write.read_name().as_slice())
+                walker.visit_optional(write.receiver(), inner)
+                walker.visit(write.value(), above)
+            }
+        }
+        .IndexOperatorWriteNode => {
+            if node.as_index_operator_write_node() is .Some(write) {
+                let inner = sending(above, write.is_safe_navigation(), b"[]")
+                walker.index_read(write.receiver(), write.arguments(), write.block(), inner)
+                walker.visit(write.value(), above)
+            }
+        }
+        .IndexOrWriteNode => {
+            if node.as_index_or_write_node() is .Some(write) {
+                let inner = sending(above, write.is_safe_navigation(), b"[]")
+                walker.index_read(write.receiver(), write.arguments(), write.block(), inner)
+                walker.visit(write.value(), above)
+            }
+        }
+        .IndexAndWriteNode => {
+            if node.as_index_and_write_node() is .Some(write) {
+                let inner = sending(above, write.is_safe_navigation(), b"[]")
+                walker.index_read(write.receiver(), write.arguments(), write.block(), inner)
+                walker.visit(write.value(), above)
+            }
+        }
+        .CallTargetNode => {
+            if node.as_call_target_node() is .Some(target) {
+                walker.visit(target.receiver(), sending(above, target.is_safe_navigation(), target.name().as_slice()))
+            }
+        }
+        .IndexTargetNode => {
+            if node.as_index_target_node() is .Some(target) {
+                walker.visit_children(node, sending(above, target.is_safe_navigation(), b"[]="))
+            }
+        }
+        .MatchWriteNode => {
+            // `match_with_lvasgn`: no `send` around the regexp and the value.
+            if node.as_match_write_node() is .Some(write) {
+                let call = write.call()
+                walker.visit_optional(call.receiver(), above)
+                if call.arguments() is .Some(arguments) { walker.visit(arguments.as_node(), above) }
+            }
+        }
+        _ => walker.visit_children(node, above)
+    }
+}
+
+priv fn Walker.visit_children(mut walker: Walker, node: prism.Node, above: Above) needs { rx.Cache } {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        walker.visit(child, above)
+        at = child.end()
+    }
+}
+
+priv fn Walker.visit_optional(mut walker: Walker, node: Option<prism.Node>, above: Above) needs { rx.Cache } {
+    if node is .Some(node) { walker.visit(node, above) }
+}
+
+/// The context below a send of `name`; a `csend` is no `send` ancestor.
+priv fn sending(above: Above, safe_navigation: bool, name: [u8]) -> Above {
+    if safe_navigation { return above }
+    Above { send: .Some(name), dstr: above.dstr }
+}
+
+priv fn Walker.index_read(mut walker: Walker, receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, above: Above) needs { rx.Cache } {
+    walker.visit_optional(receiver, above)
+    if arguments is .Some(arguments) { walker.visit(arguments.as_node(), above) }
+    if block is .Some(block) { walker.visit(block.as_node(), above) }
+}
+
+priv fn Walker.call(mut walker: Walker, call: prism.CallNode, above: Above) needs { rx.Cache } {
+    let name = call.name().as_slice()
+    let block_pass: Option<prism.Node> = match call.block() {
+        .Some(b) if b.kind() == .BlockArgumentNode => .Some(b)
+        _ => .None
+    }
+    if !call.is_safe_navigation() { walker.note_typical(call, name, block_pass.is_some()) }
+    let inner = sending(above, call.is_safe_navigation(), name)
+    walker.visit_optional(call.receiver(), inner)
+    if call.arguments() is .Some(arguments) { walker.visit(arguments.as_node(), inner) }
+    walker.visit_optional(block_pass, inner)
+    if call.block() is .Some(block) && block.kind() == .BlockNode { walker.visit(block, above) }
+}
+
+/// Remembers the format string of `format`, `sprintf`, `printf` and `%`.
+priv fn Walker.note_typical(mut walker: Walker, call: prism.CallNode, name: [u8], block_pass: bool) {
+    if name == b"format" || name == b"sprintf" || name == b"printf" {
+        if call.arguments() is .Some(arguments) && arguments.arguments().len() > 0 {
+            let _ = walker.typical.insert(range(arguments.arguments().at(0).location()))
+        }
+    } else if name == b"%" {
+        let count: u64 = if block_pass { 1 } else { 0 }
+        if call.arguments() is .Some(arguments) { count += arguments.arguments().len() }
+        if count == 1 && call.receiver() is .Some(receiver) { let _ = walker.typical.insert(range(receiver.location())) }
+    }
+}
+
+priv fn Walker.string(mut walker: Walker, node: prism.StringNode, above: Above) needs { rx.Cache } {
+    let loc = node.location()
+    let typical = walker.typical.contains(range(loc))
+    let .Some(opening) = node.opening_loc() else {
+        // A `%w`/`%W` word.
+        walker.on_str(Str { begin: loc.start(), end: loc.end(), has_percent: has_percent_byte(node.unescaped()), typical }, above)
+        return
+    }
+    let opening = opening.as_slice()
+    // `?x`: the contents (without the first and last character) are empty.
+    if opening.starts_with(b"?") { return }
+    let interpolates = interpolating(opening)
+    let content = node.content_loc()
+    let lines = split_lines(walker.source, content.start(), content.end(), interpolates)
+    if lines.len() <= 1 {
+        let (begin, end) = if opening.starts_with(b"<<") { (content.start(), content.end()) } else { (loc.start() + 1, loc.end() - 1) }
+        walker.on_str(Str { begin, end, has_percent: has_percent_byte(node.unescaped()), typical }, above)
+        return
+    }
+    walker.text_strs(lines, interpolates, Above { send: above.send, dstr: above.dstr || typical })
+}
+
+priv fn Walker.interpolated_string(mut walker: Walker, node: prism.InterpolatedStringNode, above: Above) needs { rx.Cache } {
+    let typical = walker.typical.contains(range(node.location()))
+    let words = node.opening_loc().is_none()
+    let interpolates = match node.opening_loc() {
+        .Some(opening) => interpolating(opening.as_slice())
+        .None => true
+    }
+    let parts = node.parts()
+    // A heredoc body of one Parser line (no interpolation) is a `str` scanned
+    // on the heredoc body.
+    if node.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<") && contiguous_text(parts) {
+        let begin = parts.at(0).location().start()
+        let end = parts.at(parts.len() - 1).location().end()
+        if split_lines(walker.source, begin, end, interpolates).len() == 1 {
+            let has_percent = parts.any { part => match part.as_string_node() {
+                .Some(s) => has_percent_byte(s.unescaped())
+                .None => false
+            } }
+            walker.on_str(Str { begin, end, has_percent, typical }, above)
+            return
+        }
+    }
+    walker.parts(parts, interpolates, words, Above { send: above.send, dstr: above.dstr || typical })
+}
+
+/// Whether `parts` are all literal text, each starting where the last ended.
+priv fn contiguous_text(parts: prism.NodeList) -> bool {
+    for i in 0..parts.len() {
+        let part = parts.at(i)
+        let .Some(string) = part.as_string_node() else { return false }
+        if string.opening_loc().is_some() { return false }
+        if i > 0 && parts.at(i - 1).location().end() != part.location().start() { return false }
+    }
+    !parts.is_empty()
+}
+
+priv fn Walker.symbol(mut walker: Walker, node: prism.SymbolNode, above: Above) needs { rx.Cache } {
+    let .Some(opening) = node.opening_loc() else { return }
+    let interpolates = interpolating(opening.as_slice())
+    let content = node.content_loc()
+    let lines = split_lines(walker.source, content.start(), content.end(), interpolates)
+    // Over several lines it is a `dsym` of `str`s.
+    if lines.len() > 1 { walker.text_strs(lines, interpolates, above) }
+}
+
+priv fn Walker.interpolated_symbol(mut walker: Walker, node: prism.InterpolatedSymbolNode, above: Above) needs { rx.Cache } {
+    let words = node.opening_loc().is_none()
+    let interpolates = match node.opening_loc() {
+        .Some(opening) => interpolating(opening.as_slice())
+        .None => true
+    }
+    walker.parts(node.parts(), interpolates, words, above)
+}
+
+/// The parts of an interpolated string or symbol: adjacent text parts are
+/// merged and split at Parser's line boundaries (unless `words`).
+priv fn Walker.parts(mut walker: Walker, parts: prism.NodeList, interpolates: bool, words: bool, above: Above) needs { rx.Cache } {
+    // The text parts `first..i`, which cover `begin..end`.
+    let first: u64 = 0
+    let begin: u64 = 0
+    let end: u64 = 0
+    for i in 0..parts.len() {
+        let part = parts.at(i)
+        let loc = part.location()
+        let text = part.as_string_node() is .Some(s) && s.opening_loc().is_none()
+        if i > first && (!text || loc.start() != end) {
+            walker.run(parts, first, i, begin, end, interpolates, words, above)
+            first = i
+        }
+        if text {
+            if i == first { begin = loc.start() }
+            end = loc.end()
+        } else {
+            walker.visit(part, above)
+            first = i + 1
+        }
+    }
+    if first < parts.len() { walker.run(parts, first, parts.len(), begin, end, interpolates, words, above) }
+}
+
+priv fn Walker.run(mut walker: Walker, parts: prism.NodeList, first: u64, last: u64, begin: u64, end: u64, interpolates: bool, words: bool, above: Above) needs { rx.Cache } {
+    let lines: Vec<(u64, u64)> = if words { [(begin, end)] } else { split_lines(walker.source, begin, end, interpolates) }
+    for (b, e) in lines {
+        // A line that is exactly one Prism part has Prism's value.
+        let whole: Option<prism.StringNode> = .None
+        for i in first..last {
+            if range(parts.at(i).location()) == (b, e) {
+                whole = parts.at(i).as_string_node()
+                break
+            }
+        }
+        let has_percent = match whole {
+            .Some(part) => has_percent_byte(part.unescaped())
+            .None => value_has_percent(walker.source[b..e], interpolates)
+        }
+        walker.on_str(Str { begin: b, end: e, has_percent, typical: false }, above)
+    }
+}
+
+/// The `str` children of a Parser `dstr`/`dsym` made from literal text.
+priv fn Walker.text_strs(mut walker: Walker, lines: [(u64, u64)], interpolates: bool, above: Above) needs { rx.Cache } {
+    for (begin, end) in lines {
+        let has_percent = value_has_percent(walker.source[begin..end], interpolates)
+        walker.on_str(Str { begin, end, has_percent, typical: false }, above)
+    }
+}
+
+priv fn Walker.on_str(mut walker: Walker, node: Str, above: Above) needs { rx.Cache } {
+    if !node.has_percent { return }
+    if above.send is .Some(name) && walker.cop.allowed.allowed(std.text.from_utf8_lossy(name)) { return }
+    let string = rn.cops.style_format_string_token.format_string.FormatString.new(walker.source[node.begin..node.end])
+    let sequences = string.format_sequences()
+    // Indices into `sequences`.
+    let detections: Vec<u64> = []
+    let all_unannotated = true
+    for i in 0..sequences.len() {
+        if sequences[i].is_percent() { continue }
+        let unannotated = sequences[i].style() == .Unannotated
+        if (unannotated || walker.cop.conservative) && !node.typical { continue }
+        if !unannotated { all_unannotated = false }
+        detections.push(i)
+    }
+    if detections.is_empty() { return }
+    // `allowed_unannotated?`
+    if all_unannotated {
+        if detections.len().to_i64() <= walker.cop.max_unannotated { return }
+        for i in detections {
+            if !walker.correctable_type(sequences[i].type_byte()) { return }
+        }
+    }
+    let context = node.typical || above.dstr
+    for i in detections { walker.report(sequences[i], node.begin, context) }
+}
+
+priv fn Walker.correctable_type(walker: Walker, ty: Option<u8>) -> bool {
+    ty == Option.Some('s') || walker.cop.style != .Template
+}
+
+priv fn Walker.report(mut walker: Walker, sequence: rn.cops.style_format_string_token.format_string.FormatSequence, base: u64, context: bool) {
+    let detected = sequence.style()
+    if detected == walker.cop.style || !walker.correctable_type(sequence.type_byte()) { return }
+    let begin = base + sequence.begin_pos
+    let end = base + sequence.end_pos
+    if !walker.seen.insert((begin, end)) { return }
+    let message = "Prefer ${tokens_named(walker.cop.style)} over ${tokens_named(detected)}."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+    if context && correction(sequence, walker.cop.style) is .Some(text) {
+        let edit = rn.offense.Edit.replace(begin, end, text.clone())
+        walker.offenses.push(offense.corrected_by([move edit]))
+        return
+    }
+    walker.offenses.push(move offense)
+}
+
+priv fn tokens_named(style: rn.cops.style_format_string_token.format_string.Style) -> str {
+    match style {
+        .Annotated => "annotated tokens (like `%<foo>s`)"
+        .Template => "template tokens (like `%{foo}`)"
+        .Unannotated => "unannotated tokens (like `%s`)"
+    }
+}
+
+/// `autocorrect_sequence`'s replacement, if it makes one.
+priv fn correction(sequence: rn.cops.style_format_string_token.format_string.FormatSequence, style: rn.cops.style_format_string_token.format_string.Style) -> Option<Vec<u8>> {
+    let .Some(name) = sequence.name else { return .None }
+    let out: Vec<u8> = ['%']
+    match style {
+        .Unannotated => return .None
+        .Annotated => {
+            out.push('<')
+            out.push_bytes(name)
+            out.push('>')
+            push_modifiers(mut out, sequence)
+            if sequence.style() == .Template {
+                out.push('s')
+            } else if sequence.ty is .Some(ty) {
+                out.push_bytes(ty)
+            }
+        }
+        .Template => {
+            push_modifiers(mut out, sequence)
+            out.push('{')
+            out.push_bytes(name)
+            out.push('}')
+        }
+    }
+    .Some(move out)
+}
+
+priv fn push_modifiers(mut out: Vec<u8>, sequence: rn.cops.style_format_string_token.format_string.FormatSequence) {
+    out.push_bytes(sequence.flags)
+    if sequence.width is .Some(width) { out.push_bytes(width) }
+    if sequence.precision is .Some(precision) { out.push_bytes(precision) }
+}
+
+/// Whether a literal opening (`"`, `%q(`, `<<~'EOS'`, `:"`, ...) is an
+/// interpolating one, as far as `\`-newline continuations go.
+priv fn interpolating(opening: [u8]) -> bool {
+    if opening.starts_with(b"<<") { return !std.slice.any(opening, { c => c == '\'' }) }
+    !(opening.starts_with(b"'") || opening.starts_with(b":'") || opening.starts_with(b"%q") || opening.starts_with(b"%w") || opening.starts_with(b"%i") || opening.starts_with(b"%s"))
+}
+
+/// Parser's `str` ranges for literal text `begin..end`: one per physical line,
+/// each ending after its newline (an empty last line is no `str`). An escaped
+/// newline does not end a line in an interpolating literal.
+priv fn split_lines(source: [u8], begin: u64, end: u64, interpolates: bool) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    let start = begin
+    for j in begin..end {
+        if source[j] != '\n' || (interpolates && continued(source[begin..j])) { continue }
+        lines.push((start, j + 1))
+        start = j + 1
+    }
+    if start < end { lines.push((start, end)) }
+    move lines
+}
+
+/// Whether the newline after `before` is escaped.
+priv fn continued(before: [u8]) -> bool {
+    let end = before.len()
+    if end > 0 && before[end - 1] == '\r' { end -= 1 }
+    let first = end
+    while first > 0 && before[first - 1] == '\\' { first -= 1 }
+    (end - first) % 2 == 1
+}
+
+/// Whether the value of literal text (an interpolating literal's when
+/// `interpolates`) contains a `%`.
+priv fn value_has_percent(text: [u8], interpolates: bool) -> bool {
+    if !interpolates { return has_percent_byte(text) }
+    let i: u64 = 0
+    while i < text.len() {
+        match text[i] {
+            '%' => return true
+            '\\' => {
+                let (next, percent) = escape(text, i + 1)
+                if percent { return true }
+                i = next
+            }
+            _ => { i += 1 }
+        }
+    }
+    false
+}
+
+/// The escape whose character (after the `\`) is at `j`: the index after it,
+/// and whether it stands for a `%`.
+priv fn escape(s: [u8], j: u64) -> (u64, bool) {
+    if j >= s.len() { return (j, false) }
+    let c = s[j]
+    match c {
+        'x' => {
+            let (end, value) = number_at(s, j + 1, 2, 16)
+            (end, end > j + 1 && value == 0x25)
+        }
+        'u' if j + 1 < s.len() && s[j + 1] == '{' => code_points(s, j + 2)
+        'u' => {
+            let (end, value) = number_at(s, j + 1, 4, 16)
+            (end, end == j + 5 && value == 0x25)
+        }
+        'c' | 'C' | 'M' => {
+            let k = j + 1
+            if c != 'c' && k < s.len() && s[k] == '-' { k += 1 }
+            if k >= s.len() { return (k, false) }
+            if s[k] != '\\' { return (k + 1, false) }
+            let (end, _) = escape(s, k + 1)
+            (end, false)
+        }
+        '%' => (j + 1, true)
+        _ => {
+            if c < '0' || c > '7' { return (j + 1, false) }
+            let (end, value) = number_at(s, j, 3, 8)
+            (end, value & 0xff == 0x25)
+        }
+    }
+}
+
+/// `\u{...}`, from after its brace.
+priv fn code_points(s: [u8], from: u64) -> (u64, bool) {
+    let k = from
+    let percent = false
+    while k < s.len() && s[k] != '}' {
+        let start = k
+        let value: u32 = 0
+        while k < s.len() && digit_value(s[k]) < 16 {
+            value = value * 16 + digit_value(s[k])
+            k += 1
+        }
+        if k > start && value == 0x25 { percent = true }
+        if k == start { k += 1 }
+    }
+    (k + 1, percent)
+}
+
+/// Up to `most` digits of `radix` from `from`: where they end, and their value.
+priv fn number_at(s: [u8], from: u64, most: u64, radix: u32) -> (u64, u32) {
+    let k = from
+    let value: u32 = 0
+    while k < s.len() && k < from + most && digit_value(s[k]) < radix {
+        value = value * radix + digit_value(s[k])
+        k += 1
+    }
+    (k, value)
+}
+
+/// The value of a hexadecimal digit; 16 for any other byte.
+priv fn digit_value(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u32() + 10 }
+    16
+}

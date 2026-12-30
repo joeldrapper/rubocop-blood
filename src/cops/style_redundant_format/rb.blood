@@ -1,0 +1,1233 @@
+/// The part of `Kernel#format` the cop evaluates, with the values and the
+/// conversions it takes, as Ruby computes them.
+namespace rn.cops.style_redundant_format.rb
+
+/// An exception upstream does not rescue.
+@derive(Eq)
+pub struct Crash {
+    class: str
+    message: str
+}
+
+pub fn Crash.new(class: str, move message: str) -> Crash { Crash { class: class.clone(), message: move message } }
+
+@derive(Eq)
+pub enum FmtErr {
+    /// `ArgumentError` (rescued by the cop).
+    Arg
+    /// Any other exception.
+    Raise(Crash)
+    /// Something that is not evaluated here.
+    Unsupported
+}
+
+priv fn raise<T>(class: str, move message: str) -> Result<T, FmtErr> { .Err(.Raise(Crash.new(class, move message))) }
+
+/// A part of a `Complex` (`Complex()` of a literal's source).
+@derive(Eq)
+pub enum Num {
+    Int(std.bigint.BigInt)
+    Float(f64)
+}
+
+@derive(Eq)
+pub enum Val {
+    Nil
+    /// `true`/`false`. The cop passes their source text, a String; these are
+    /// for the unit tests of `format`.
+    True
+    False
+    Str(Vec<u8>)
+    Sym(Vec<u8>)
+    /// A UTF-8 string or symbol of a binary source (one with a `\u` escape),
+    /// not ASCII; the others are in the source's encoding.
+    UStr(Vec<u8>)
+    USym(Vec<u8>)
+    Int(std.bigint.BigInt)
+    Float(f64)
+    /// Numerator and positive denominator, reduced.
+    Rational(std.bigint.BigInt, std.bigint.BigInt)
+    Complex(Num, Num)
+    Hash(Vec<(Val, Val)>)
+    /// A value that is not modelled.
+    Opaque
+}
+
+/// `Hash` key equality (`eql?`) for literal keys.
+pub fn hash_key_eq(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Float(x), .Float(y)) => x.to_bits() == y.to_bits() || (x == 0.0 && y == 0.0)
+        (.Opaque, _) | (_, .Opaque) => false
+        _ => a == b
+    }
+}
+
+// Parsing: `Integer`, `Float`, `String#to_r` and `Complex`.
+
+priv fn skip_spaces(s: [u8], mut i: u64) {
+    i = rn.cops.util.skip_space(s, i)
+}
+
+/// A sign at `i`, taken; whether it is `-`.
+priv fn take_sign(s: [u8], mut i: u64) -> bool {
+    if i >= s.len() || (s[i] != '+' && s[i] != '-') { return false }
+    i += 1
+    s[i - 1] == '-'
+}
+
+priv fn has_nul(s: [u8]) -> bool { std.bytes.find_byte(s, 0, s.len(), 0) != s.len() }
+
+priv fn digit_value(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'z' { return .Some((b - 'a').to_u32() + 10) }
+    if b >= 'A' && b <= 'Z' { return .Some((b - 'A').to_u32() + 10) }
+    .None
+}
+
+priv fn is_digit_at(s: [u8], i: u64, base: u32) -> bool {
+    if i >= s.len() { return false }
+    if digit_value(s[i]) is .Some(value) { return value < base }
+    false
+}
+
+/// The number `digits` spell in `base`. They are digits of it.
+priv fn number_of(digits: [u8], base: u32) -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(std.text.from_utf8_lossy(digits), base) catch { _ => std.bigint.BigInt.zero() }
+}
+
+/// `Integer(str)` (`rb_str_to_inum(str, 0, TRUE)`), `None` where it raises.
+pub fn parse_integer(s: [u8]) -> Option<std.bigint.BigInt> {
+    if has_nul(s) { return .None }
+    let n = s.len()
+    let i: u64 = 0
+    skip_spaces(s, mut i)
+    let negative = take_sign(s, mut i)
+    let base: u32 = 10
+    if i + 1 < n && s[i] == '0' {
+        let prefix = s[i + 1]
+        if prefix == 'x' || prefix == 'X' { base = 16 }
+        else if prefix == 'b' || prefix == 'B' { base = 2 }
+        else if prefix == 'o' || prefix == 'O' { base = 8 }
+        else if prefix != 'd' && prefix != 'D' { base = 8 }
+        if base != 8 || prefix == 'o' || prefix == 'O' { i += 2 }
+    }
+    // Squeeze preceding zeros (and single underscores between them).
+    if i < n && s[i] == '0' && n - i != 1 {
+        let underscores: u64 = 0
+        let j = i + 1
+        while j < n {
+            if s[j] == '_' {
+                underscores += 1
+                if underscores >= 2 { break }
+            } else {
+                underscores = 0
+                if s[j] != '0' { break }
+            }
+            j += 1
+        }
+        if j >= n || rn.cops.util.is_space(s[j]) { j -= 1 }
+        i = j
+    }
+    if !is_digit_at(s, i, base) { return .None }
+    let digits: Vec<u8> = []
+    let underscore = false
+    while i < n {
+        if s[i] == '_' {
+            if underscore { return .None }
+            underscore = true
+        } else if is_digit_at(s, i, base) {
+            digits.push(s[i])
+            underscore = false
+        } else {
+            break
+        }
+        i += 1
+    }
+    if underscore { return .None }
+    skip_spaces(s, mut i)
+    if i != n { return .None }
+    let value = number_of(digits, base)
+    .Some(if negative { value.neg() } else { move value })
+}
+
+/// Digits of `base` with single underscores between them, taken from `i`.
+priv fn take_digits(s: [u8], mut i: u64, base: u32) -> Option<Vec<u8>> {
+    if !is_digit_at(s, i, base) { return .None }
+    let digits: Vec<u8> = []
+    while i < s.len() {
+        if is_digit_at(s, i, base) {
+            digits.push(s[i])
+        } else if !(s[i] == '_' && is_digit_at(s, i + 1, base)) {
+            break
+        }
+        i += 1
+    }
+    .Some(move digits)
+}
+
+priv fn power_of_two(e: i64) -> f64 { f64.from_bits(((0x3ff + e).to_u64()) << 52) }
+
+/// `ldexp(x, n)`: exact, except for one round-half-even step where the result
+/// is subnormal (musl's `scalbn`).
+priv fn ldexp(x: f64, n: i64) -> f64 {
+    let x = x
+    let n = n
+    if n > 1023 {
+        x *= power_of_two(1023)
+        n -= 1023
+        if n > 1023 {
+            x *= power_of_two(1023)
+            n = std.num.min(n - 1023, 1023)
+        }
+    } else if n < -1022 {
+        // Stay normal (the extra 2**53) so that only the last step rounds.
+        x *= power_of_two(-1022) * power_of_two(53)
+        n += 1022 - 53
+        if n < -1022 {
+            x *= power_of_two(-1022) * power_of_two(53)
+            n = std.num.max(n + 1022 - 53, -1022)
+        }
+    }
+    x * power_of_two(n)
+}
+
+/// `Float(str)` (`rb_cstr_to_dbl(str, TRUE)`), `None` where it raises.
+pub fn parse_float(s: [u8]) -> Option<f64> {
+    if has_nul(s) { return .None }
+    let n = s.len()
+    let i: u64 = 0
+    skip_spaces(s, mut i)
+    let negative = take_sign(s, mut i)
+    let hex = i + 1 < n && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X')
+    if hex { i += 2 }
+    let value = if hex { hex_float(s, mut i)? } else { decimal_float(s, mut i)? }
+    skip_spaces(s, mut i)
+    if i != n { return .None }
+    .Some(if negative { -value } else { value })
+}
+
+/// `ruby_strtod`'s hex branch: the digits are summed into a double one at a
+/// time (each addition rounding), then scaled by `ldexp`, which rounds once
+/// more where the result is subnormal.
+priv fn hex_float(s: [u8], mut i: u64) -> Option<f64> {
+    let n = s.len()
+    let integral = take_digits(s, mut i, 16)?
+    let sum = 0.0
+    let weight = 1.0
+    let exponent: i64 = -4
+    let lead: u64 = 0
+    while lead < integral.len() && integral[lead] == '0' { lead += 1 }
+    for b in integral[lead..] {
+        sum += weight * digit_value(b)?.to_f64()
+        exponent += 4
+        weight /= 16.0
+    }
+    let has_fraction = i < n && s[i] == '.'
+    if has_fraction {
+        i += 1
+        let fraction = take_digits(s, mut i, 16)?
+        let from: u64 = 0
+        if exponent < 0 {
+            while from < fraction.len() && fraction[from] == '0' { from += 1 }
+            exponent -= 4 * from.to_i64()
+        }
+        for b in fraction[from..] {
+            sum += weight * digit_value(b)?.to_f64()
+            weight /= 16.0
+            if weight == 0.0 { break }
+        }
+    }
+    if i < n && (s[i] == 'p' || s[i] == 'P') {
+        i += 1
+        let negative = take_sign(s, mut i)
+        let sign: i64 = if negative { -1 } else { 1 }
+        // The exponent stops growing once it is out of range.
+        let power: i64 = 0
+        for digit in take_digits(s, mut i, 10)? {
+            power = power * 10 + (digit - '0').to_i64()
+            if power + sign * exponent > 2095 { break }
+        }
+        exponent += power * sign
+    } else if has_fraction {
+        return .None
+    }
+    .Some(ldexp(sum, exponent))
+}
+
+priv fn decimal_float(s: [u8], mut i: u64) -> Option<f64> {
+    let n = s.len()
+    let text: Vec<u8> = []
+    if i < n && s[i] == '.' { text.push('0') } else { text.push_bytes(take_digits(s, mut i, 10)?) }
+    if i < n && s[i] == '.' {
+        i += 1
+        text.push('.')
+        text.push_bytes(take_digits(s, mut i, 10)?)
+    }
+    if i < n && (s[i] == 'e' || s[i] == 'E') {
+        i += 1
+        text.push('e')
+        if i < n && (s[i] == '+' || s[i] == '-') {
+            text.push(s[i])
+            i += 1
+        }
+        text.push_bytes(take_digits(s, mut i, 10)?)
+    }
+    double_of(text)
+}
+
+priv fn double_of(text: [u8]) -> Option<f64> {
+    (try std.num.parse_f64(std.text.from_utf8_lossy(text))).ok()
+}
+
+/// `10**n`, for an `n` the callers keep far below the limit on a big integer.
+priv fn power_of_ten(n: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(n.to_u32()) }
+
+priv fn quotient(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    a.div(b) catch { _ => std.bigint.BigInt.zero() }
+}
+
+priv fn remainder(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    a.rem(b) catch { _ => std.bigint.BigInt.zero() }
+}
+
+priv fn gcd(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    let x = a.clone()
+    let y = b.clone()
+    while !y.is_zero() {
+        let r = remainder(x, y)
+        x = move y
+        y = move r
+    }
+    move x
+}
+
+/// `read_num` of `String#to_r`: digits, `.digits` and an exponent, as
+/// `number * 10**exponent`.
+priv fn take_decimal(s: [u8], mut i: u64) -> Option<(std.bigint.BigInt, i64)> {
+    let n = s.len()
+    let digits: Vec<u8> = []
+    let exponent: i64 = 0
+    if i < n && s[i] != '.' { digits.push_bytes(take_digits(s, mut i, 10)?) }
+    if i < n && s[i] == '.' {
+        i += 1
+        if take_digits(s, mut i, 10) is .Some(fraction) {
+            digits.push_bytes(fraction)
+            exponent -= fraction.len().to_i64()
+        } else {
+            return .Some((number_of(digits, 10), exponent))
+        }
+    }
+    if digits.is_empty() { return .None }
+    if i + 1 < n && (s[i] == 'e' || s[i] == 'E') {
+        i += 1
+        let negative = take_sign(s, mut i)
+        if take_digits(s, mut i, 10) is .Some(power) {
+            let text = std.text.from_utf8_lossy(power)
+            let magnitude = (try std.num.parse_i64(text)).ok() ?? 100_000
+            exponent += if negative { -magnitude } else { magnitude }
+        }
+    }
+    .Some((number_of(digits, 10), exponent))
+}
+
+/// `String#to_r`.
+pub fn str_to_r(s: [u8]) -> Result<(std.bigint.BigInt, std.bigint.BigInt), Crash> {
+    let n = s.len()
+    let i: u64 = 0
+    skip_spaces(s, mut i)
+    let negative = take_sign(s, mut i)
+    let one = std.bigint.BigInt.from_u64(1)
+    let .Some((num, exponent)) = take_decimal(s, mut i) else { return .Ok((std.bigint.BigInt.zero(), move one)) }
+    let den = std.bigint.BigInt.from_u64(1)
+    if i < n && s[i] == '/' {
+        i += 1
+        if take_decimal(s, mut i) is .Some((divisor, divisor_exponent)) {
+            if divisor.is_zero() { return .Err(Crash.new("ZeroDivisionError", "divided by 0")) }
+            den = divisor.clone()
+            exponent -= divisor_exponent
+        }
+    }
+    if exponent > 0 {
+        num = num.mul(power_of_ten(std.num.min(exponent, 100_000).to_u64()))
+    } else if exponent < 0 {
+        den = den.mul(power_of_ten(std.num.min(-exponent, 100_000).to_u64()))
+    }
+    let common = gcd(num, den)
+    if !common.is_zero() && common != one {
+        num = quotient(num, common)
+        den = quotient(den, common)
+    }
+    if num.is_zero() { den = move one }
+    let signed = if negative { num.neg() } else { num.clone() }
+    .Ok((move signed, move den))
+}
+
+priv fn is_imaginary_unit(b: u8) -> bool { b == 'i' || b == 'I' || b == 'j' || b == 'J' }
+
+priv fn take_part(s: [u8], mut i: u64) -> Option<Num> {
+    let n = s.len()
+    let negative = take_sign(s, mut i)
+    let text = take_digits(s, mut i, 10)?
+    let float = false
+    if i < n && s[i] == '.' {
+        i += 1
+        let fraction = take_digits(s, mut i, 10)?
+        text.push('.')
+        text.push_bytes(fraction)
+        float = true
+    }
+    if i < n && (s[i] == 'e' || s[i] == 'E') {
+        let j = i + 1
+        let power: Vec<u8> = ['e']
+        if j < n && (s[j] == '+' || s[j] == '-') {
+            power.push(s[j])
+            j += 1
+        }
+        if take_digits(s, mut j, 10) is .Some(digits) {
+            text.push_bytes(power)
+            text.push_bytes(digits)
+            i = j
+            float = true
+        }
+    }
+    if float {
+        let value = double_of(text)?
+        return .Some(.Float(if negative { -value } else { value }))
+    }
+    let value = number_of(text, 10)
+    .Some(.Int(if negative { value.neg() } else { move value }))
+}
+
+/// The real and imaginary parts, when all of `s` is one complex number.
+priv fn complex_parts(s: [u8]) -> Option<(Num, Num)> {
+    let n = s.len()
+    let i: u64 = 0
+    skip_spaces(s, mut i)
+    let first = take_part(s, mut i)?
+    let re: Num = .Int(std.bigint.BigInt.zero())
+    let im: Num = .Int(std.bigint.BigInt.zero())
+    if i < n && is_imaginary_unit(s[i]) {
+        i += 1
+        im = move first
+    } else {
+        re = move first
+        if i < n && (s[i] == '+' || s[i] == '-') {
+            im = take_part(s, mut i)?
+            if !(i < n && is_imaginary_unit(s[i])) { return .None }
+            i += 1
+        }
+    }
+    skip_spaces(s, mut i)
+    if i != n { return .None }
+    .Some((move re, move im))
+}
+
+/// `Kernel#Complex(str)` for the sources of complex literals and
+/// `int + complex` sends.
+pub fn kernel_complex(s: [u8]) -> Result<Val, Crash> {
+    if complex_parts(s) is .Some((re, im)) { return .Ok(.Complex(re.clone(), im.clone())) }
+    .Err(Crash.new("ArgumentError", "invalid value for convert(): ${std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.quoted(s, .Utf8, true))}"))
+}
+
+// `to_s` and `inspect`.
+
+priv fn num_to_s(n: Num) -> str {
+    match n {
+        .Int(i) => i.to_str()
+        .Float(f) => rn.config.value.ruby_float_to_s(f)
+    }
+}
+
+priv fn is_sign_negative(f: f64) -> bool { f.to_bits() >> 63 == 1 }
+
+priv fn complex_to_s(re: Num, im: Num) -> str {
+    let negative = false
+    let magnitude = ""
+    let suffix = ""
+    match im {
+        .Int(i) => {
+            negative = i.is_neg()
+            magnitude = i.abs().to_str()
+        }
+        .Float(f) => {
+            negative = is_sign_negative(f)
+            magnitude = rn.config.value.ruby_float_to_s(f.abs())
+            if !f.is_finite() { suffix = "*" }
+        }
+    }
+    "${num_to_s(re)}${if negative { "-" } else { "+" }}${magnitude}${suffix}i"
+}
+
+priv fn power_of_two_integer(n: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(1).shl(n) }
+
+priv fn zeros(n: u64) -> str { "0".repeat(n) }
+
+/// `#inspect`.
+priv fn inspect(v: Val) -> Result<Vec<u8>, FmtErr> {
+    .Ok(match v {
+        .Nil => b"nil".to_vec()
+        .Str(s) | .UStr(s) => rn.cops.util.ruby_inspect.quoted(s, .Utf8, true)
+        .Sym(s) | .USym(s) => rn.cops.util.ruby_inspect.symbol(s, .Utf8, true)
+        .Rational(n, d) => std.bytes.of_str("(${n.to_str()}/${d.to_str()})")
+        .Complex(re, im) => std.bytes.of_str("(${complex_to_s(re, im)})")
+        .Hash(pairs) => {
+            let out: Vec<u8> = ['{']
+            for k in 0..pairs.len() {
+                if k > 0 { out.push_str(", ") }
+                out.push_bytes(inspect(pairs[k].0)?)
+                out.push_str("=>")
+                out.push_bytes(inspect(pairs[k].1)?)
+            }
+            out.push('}')
+            move out
+        }
+        _ => to_s(v)?
+    })
+}
+
+/// `rb_obj_as_string`.
+priv fn to_s(v: Val) -> Result<Vec<u8>, FmtErr> {
+    .Ok(match v {
+        .Nil => []
+        .True => b"true".to_vec()
+        .False => b"false".to_vec()
+        .Str(s) | .Sym(s) | .UStr(s) | .USym(s) => s.clone()
+        .Int(i) => std.bytes.of_str(i.to_str())
+        .Float(f) => std.bytes.of_str(rn.config.value.ruby_float_to_s(f))
+        .Rational(n, d) => std.bytes.of_str("${n.to_str()}/${d.to_str()}")
+        .Complex(re, im) => std.bytes.of_str(complex_to_s(re, im))
+        .Hash(_) => inspect(v)?
+        .Opaque => return .Err(.Unsupported)
+    })
+}
+
+// Numeric conversions.
+
+priv fn class_name(v: Val) -> str {
+    match v {
+        .Nil => "nil"
+        .True => "true"
+        .False => "false"
+        .Str(_) | .UStr(_) => "String"
+        .Sym(_) | .USym(_) => "Symbol"
+        .Int(_) => "Integer"
+        .Float(_) => "Float"
+        .Rational(_, _) => "Rational"
+        .Complex(_, _) => "Complex"
+        .Hash(_) => "Hash"
+        .Opaque => "Object"
+    }
+}
+
+priv fn is_exact_zero(n: Num) -> bool {
+    if n is .Int(i) { return i.is_zero() }
+    false
+}
+
+/// `Float#to_i` of a finite float.
+priv fn truncate(f: f64) -> std.bigint.BigInt {
+    let t = f.trunc()
+    if t == 0.0 { return std.bigint.BigInt.zero() }
+    let bits = t.abs().to_bits()
+    let exponent = ((bits >> 52) & 0x7ff).to_i64() - 1075
+    let mantissa = std.bigint.BigInt.from_u64((bits & ((1u64 << 52) - 1)) | (1u64 << 52))
+    let magnitude = if exponent >= 0 {
+        mantissa.mul(power_of_two_integer(exponent.to_u64()))
+    } else {
+        mantissa.shr(std.num.min(-exponent, 63).to_u64())
+    }
+    if t < 0.0 { magnitude.neg() } else { move magnitude }
+}
+
+priv fn float_to_int(f: f64) -> Result<std.bigint.BigInt, FmtErr> {
+    if f.is_finite() { .Ok(truncate(f)) } else { raise("FloatDomainError", rn.config.value.ruby_float_to_s(f)) }
+}
+
+/// `rb_Integer` as `%d` and `Integer(v, exception: false)` see it.
+pub fn to_integer(v: Val) -> Result<std.bigint.BigInt, FmtErr> {
+    match v {
+        .Int(i) => .Ok(i.clone())
+        .Float(f) => float_to_int(f)
+        .Str(s) | .UStr(s) => match parse_integer(s) {
+            .Some(value) => .Ok(value.clone())
+            .None => .Err(.Arg)
+        }
+        // Towards zero.
+        .Rational(n, d) => .Ok(quotient(n, d))
+        .Complex(re, im) => {
+            if !is_exact_zero(im) { return raise("RangeError", "can't convert ${complex_to_s(re, im)} into Integer") }
+            match re {
+                .Int(i) => .Ok(i.clone())
+                .Float(f) => float_to_int(f)
+            }
+        }
+        .Opaque => .Err(.Unsupported)
+        _ => raise("TypeError", "can't convert ${class_name(v)} into Integer")
+    }
+}
+
+/// The nearest double, through the decimal digits.
+priv fn to_double(i: std.bigint.BigInt) -> f64 {
+    let magnitude = double_of(std.bytes.of_str(i.abs().to_str())) ?? f64.INFINITY
+    if i.is_neg() { -magnitude } else { magnitude }
+}
+
+/// `rb_Float` (`Float(v, exception: false)` for the gate).
+pub fn to_float(v: Val) -> Result<f64, FmtErr> {
+    match v {
+        .Float(f) => .Ok(f)
+        .Int(i) => .Ok(to_double(i))
+        .Str(s) | .UStr(s) => match parse_float(s) {
+            .Some(value) => .Ok(value)
+            .None => .Err(.Arg)
+        }
+        .Rational(n, d) => .Ok(to_double(n) / to_double(d))
+        .Complex(re, im) => {
+            if !is_exact_zero(im) { return raise("RangeError", "can't convert ${complex_to_s(re, im)} into Float") }
+            match re {
+                .Int(i) => .Ok(to_double(i))
+                .Float(f) => .Ok(f)
+            }
+        }
+        .Opaque => .Err(.Unsupported)
+        _ => raise("TypeError", "can't convert ${class_name(v)} into Float")
+    }
+}
+
+/// `NUM2INT`.
+priv fn num2int(v: Val) -> Result<i64, FmtErr> {
+    let value = match v {
+        .Int(i) => i.clone()
+        .Float(f) => {
+            if !f.is_finite() || f.abs() >= 2147483648.0 {
+                return raise("RangeError", "float ${rn.config.value.ruby_float_to_s(f)} out of range of integer")
+            }
+            truncate(f)
+        }
+        .Rational(n, d) => quotient(n, d)
+        .Complex(_, _) => to_integer(v)?
+        .Nil => return raise("TypeError", "no implicit conversion from nil to integer")
+        .Opaque => return .Err(.Unsupported)
+        _ => return raise("TypeError", "no implicit conversion of ${class_name(v)} into Integer")
+    }
+    let low = std.bigint.BigInt.from_i64(i32.MIN.to_i64())
+    let high = std.bigint.BigInt.from_i64(i32.MAX.to_i64())
+    if value.cmp(low) == .Less || value.cmp(high) == .Greater {
+        return raise("RangeError", "integer ${value.to_str()} too big to convert to 'int'")
+    }
+    .Ok(value.to_i64_wrapping())
+}
+
+// `format`.
+
+priv const SHARP: u32 = 1
+priv const MINUS: u32 = 2
+priv const PLUS: u32 = 4
+priv const ZERO: u32 = 8
+priv const SPACE: u32 = 16
+priv const WIDTH: u32 = 32
+priv const PRECISION: u32 = 64
+/// A `.` has been read, whether or not it left a precision.
+priv const DOT: u32 = 128
+
+/// The state of one call.
+priv struct Formatter {
+    /// -1 once a `N$` argument is used, -2 once a named one is, else the
+    /// last argument taken in turn.
+    position: i64
+    next: u64
+    /// The hash argument of the named references has been found.
+    has_hash: bool
+    /// The strings are `ASCII-8BIT`: a character is a byte.
+    binary: bool
+    /// With `binary`: the result's encoding so far (UTF-8 or `ASCII-8BIT`).
+    utf8: bool
+    /// Whether Ruby has the result flagged 7-bit, which it keeps for a binary
+    /// format string (ASCII or not) and binary arguments whatever their bytes.
+    seven: bool
+    out: Vec<u8>
+}
+
+priv fn Formatter.new(binary: bool, format_is_utf8: bool) -> Formatter {
+    Formatter { position: 0, next: 1, has_hash: false, binary, utf8: format_is_utf8, seven: !format_is_utf8, out: [] }
+}
+
+/// `Kernel#format(fmt, *args)`.
+pub fn format(f: [u8], args: [Val]) -> Result<Vec<u8>, FmtErr> {
+    let formatter = Formatter.new(false, false)
+    formatter.run(f, args)?
+    .Ok(formatter.out.clone())
+}
+
+/// [format] with the strings in `ASCII-8BIT` (a binary source) when `binary`,
+/// in UTF-8 otherwise; `fmt_utf8`: the format string of a binary source is
+/// UTF-8 (a `\u` escape) and not ASCII. Also returns whether the result is
+/// UTF-8.
+pub fn format_in(f: [u8], args: [Val], binary: bool, fmt_utf8: bool) -> Result<(Vec<u8>, bool), FmtErr> {
+    let formatter = Formatter.new(binary, fmt_utf8)
+    formatter.run(f, args)?
+    let utf8 = !binary || formatter.utf8
+    .Ok((formatter.out.clone(), utf8))
+}
+
+priv fn Formatter.run(mut formatter: Formatter, f: [u8], args: [Val]) -> Result<(), FmtErr> {
+    let end = f.len()
+    let p: u64 = 0
+    while p < end {
+        let percent = std.bytes.find_byte(f, p, end, '%')
+        if percent + 1 == end { return .Err(.Arg) }
+        formatter.out.push_bytes(f[p..percent])
+        if percent >= end { break }
+        p = percent + 1
+        formatter.directive(f, mut p, args)?
+        p += 1
+    }
+    .Ok(())
+}
+
+priv fn byte_at(f: [u8], p: u64) -> u8 { if p < f.len() { f[p] } else { 0 } }
+
+priv fn utf8_length(lead: u8) -> u64 {
+    if lead >= 0xf0 && lead <= 0xf7 { return 4 }
+    if lead >= 0xe0 && lead <= 0xef { return 3 }
+    if lead >= 0xc0 && lead <= 0xdf { return 2 }
+    1
+}
+
+/// One directive, from the byte after its `%`; leaves `p` at its last byte.
+priv fn Formatter.directive(mut formatter: Formatter, f: [u8], mut p: u64, args: [Val]) -> Result<(), FmtErr> {
+    let end = f.len()
+    let width: i64 = -1
+    let precision: i64 = -1
+    let flags: u32 = 0
+    // The argument a `N$` or a name picks.
+    let picked: Option<u64> = .None
+    let named: Option<u64> = .None
+    let has_name = false
+    loop {
+        let c = byte_at(f, p)
+        match c {
+            ' ' | '#' | '+' | '-' | '0' => {
+                if flags & (WIDTH | DOT) != 0 { return .Err(.Arg) }
+                flags |= match c {
+                    ' ' => SPACE
+                    '#' => SHARP
+                    '+' => PLUS
+                    '-' => MINUS
+                    _ => ZERO
+                }
+                p += 1
+            }
+            '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => {
+                let number = take_number(f, mut p)?
+                if f[p] == '$' {
+                    if picked.is_some() || named.is_some() { return .Err(.Arg) }
+                    picked = .Some(formatter.positional(number, args.len())?)
+                    p += 1
+                    continue
+                }
+                if flags & (WIDTH | DOT) != 0 { return .Err(.Arg) }
+                width = number
+                flags |= WIDTH
+            }
+            '<' | '{' => {
+                let start = p
+                let close: u8 = if c == '<' { '>' } else { '}' }
+                while p < end && f[p] != close {
+                    p += if formatter.binary { 1 } else { std.num.min(utf8_length(f[p]), end - p) }
+                }
+                if p >= end { return .Err(.Arg) }
+                if has_name || formatter.position > 0 || formatter.position == -1 { return .Err(.Arg) }
+                has_name = true
+                formatter.position = -2
+                if !formatter.has_hash {
+                    if args.len() != 1 { return .Err(.Arg) }
+                    if args[0] is .Opaque { return .Err(.Unsupported) }
+                    if !(args[0] is .Hash(_)) { return .Err(.Arg) }
+                    formatter.has_hash = true
+                }
+                named = key_index(args[0], f[start + 1..p])
+                if named.is_none() { return raise("KeyError", "key${std.text.from_utf8_lossy(f[start..=p])} not found") }
+                if close == '}' {
+                    if args[0] is .Hash(pairs) && named is .Some(pair) { formatter.string(pairs[pair].1, flags, width, precision)? }
+                    return .Ok(())
+                }
+                p += 1
+            }
+            '*' => {
+                if flags & (WIDTH | DOT) != 0 { return .Err(.Arg) }
+                flags |= WIDTH
+                width = formatter.star(f, mut p, args)?
+                if width < 0 {
+                    flags |= MINUS
+                    width = -width
+                    if width > i32.MAX.to_i64() { return .Err(.Arg) }
+                }
+                p += 1
+            }
+            '.' => {
+                if flags & DOT != 0 { return .Err(.Arg) }
+                flags |= PRECISION | DOT
+                precision = 0
+                p += 1
+                if byte_at(f, p) == '*' {
+                    precision = formatter.star(f, mut p, args)?
+                    if precision < 0 { flags &= 0xffff_ffff ^ PRECISION }
+                    p += 1
+                    continue
+                }
+                precision = take_number(f, mut p)?
+            }
+            '\n' | 0 | '%' => {
+                if c != '%' { p -= 1 }
+                if flags != 0 { return .Err(.Arg) }
+                formatter.out.push('%')
+                return .Ok(())
+            }
+            's' | 'd' | 'i' | 'u' | 'f' => {
+                if named is .Some(pair) && args[0] is .Hash(pairs) {
+                    return formatter.convert(c, pairs[pair].1, flags, width, precision)
+                }
+                if picked is .Some(index) { return formatter.convert(c, args[index], flags, width, precision) }
+                let index = formatter.in_turn(args.len())?
+                return formatter.convert(c, args[index], flags, width, precision)
+            }
+            'c' | 'p' | 'o' | 'x' | 'X' | 'b' | 'B' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => return .Err(.Unsupported)
+            _ => return .Err(.Arg)
+        }
+    }
+    .Ok(())
+}
+
+/// The pair of a hash argument whose key is the symbol `name`.
+priv fn key_index(hash: Val, name: [u8]) -> Option<u64> {
+    if hash is .Hash(pairs) {
+        for i in 0..pairs.len() {
+            if pairs[i].0 is .Sym(key) && key == name { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// The index of argument `number` (from 1) of `count`.
+priv fn argument_index(number: u64, count: u64) -> Result<u64, FmtErr> {
+    if number > count { return .Err(.Arg) }
+    .Ok(number - 1)
+}
+
+priv fn Formatter.in_turn(mut formatter: Formatter, count: u64) -> Result<u64, FmtErr> {
+    if formatter.position == -1 || formatter.position == -2 { return .Err(.Arg) }
+    formatter.position = formatter.next.to_i64()
+    formatter.next += 1
+    argument_index(formatter.position.to_u64(), count)
+}
+
+priv fn Formatter.positional(mut formatter: Formatter, number: i64, count: u64) -> Result<u64, FmtErr> {
+    if formatter.position > 0 || formatter.position == -2 || number < 1 { return .Err(.Arg) }
+    formatter.position = -1
+    argument_index(number.to_u64(), count)
+}
+
+/// `get_num`: digits from `p` into an `int`.
+priv fn take_number(f: [u8], mut p: u64) -> Result<i64, FmtErr> {
+    let n: i64 = 0
+    while p < f.len() && f[p] >= '0' && f[p] <= '9' {
+        n = n * 10 + (f[p] - '0').to_i64()
+        if n > i32.MAX.to_i64() { return .Err(.Arg) }
+        p += 1
+    }
+    if p >= f.len() { return .Err(.Arg) }
+    .Ok(n)
+}
+
+/// `GETASTER`: `p` is at the `*`; leaves it at the `$` or the `*`.
+priv fn Formatter.star(mut formatter: Formatter, f: [u8], mut p: u64, args: [Val]) -> Result<i64, FmtErr> {
+    let star = p
+    p += 1
+    let number = take_number(f, mut p)?
+    if f[p] == '$' {
+        let index = formatter.positional(number, args.len())?
+        return num2int(args[index])
+    }
+    let index = formatter.in_turn(args.len())?
+    p = star
+    num2int(args[index])
+}
+
+priv fn Formatter.convert(mut formatter: Formatter, conversion: u8, v: Val, flags: u32, width: i64, precision: i64) -> Result<(), FmtErr> {
+    match conversion {
+        's' => formatter.string(v, flags, width, precision)
+        'f' => formatter.fixed_point(v, flags, width, precision)
+        _ => formatter.integer(v, flags, width, precision)
+    }
+}
+
+priv fn Formatter.fill(mut formatter: Formatter, c: u8, n: i64) {
+    let i: i64 = 0
+    while i < n {
+        formatter.out.push(c)
+        i += 1
+    }
+}
+
+priv fn encoding_name(utf8: bool) -> str { if utf8 { "UTF-8" } else { "ASCII-8BIT" } }
+
+/// `rb_enc_check(result, str)` for a `%s` of a binary source: the result takes
+/// a non-ASCII string's encoding while it is flagged 7-bit, and two non-ASCII
+/// strings of different encodings raise. Returns whether the result is UTF-8
+/// from here (characters, not bytes, for the width and precision).
+priv fn Formatter.check_encoding(mut formatter: Formatter, v: Val, s: [u8]) -> Result<bool, FmtErr> {
+    if !formatter.binary { return .Ok(true) }
+    if std.bytes.is_ascii(s) { return .Ok(formatter.utf8) }
+    let utf8 = v is .UStr(_) || v is .USym(_)
+    if formatter.seven {
+        formatter.utf8 = utf8
+        formatter.seven = !utf8
+    } else if formatter.utf8 != utf8 {
+        return raise("Encoding::CompatibilityError", "incompatible character encodings: ${encoding_name(formatter.utf8)} and ${encoding_name(utf8)}")
+    }
+    .Ok(formatter.utf8)
+}
+
+/// `%s`.
+priv fn Formatter.string(mut formatter: Formatter, v: Val, flags: u32, width: i64, precision: i64) -> Result<(), FmtErr> {
+    let s = to_s(v)?
+    let utf8 = formatter.check_encoding(v, s)?
+    let take = s.len()
+    let pad: i64 = 0
+    if flags & (PRECISION | WIDTH) != 0 {
+        // Characters, and the byte where the one past the precision starts.
+        let count: i64 = 0
+        for i in 0..s.len() {
+            if utf8 && s[i] & 0xc0 == 0x80 { continue }
+            if flags & PRECISION != 0 && count == precision {
+                take = i
+                break
+            }
+            count += 1
+        }
+        if flags & WIDTH != 0 && width > count { pad = width - count }
+    }
+    if flags & MINUS == 0 { formatter.fill(' ', pad) }
+    formatter.out.push_bytes(s[..take])
+    if flags & MINUS != 0 { formatter.fill(' ', pad) }
+    .Ok(())
+}
+
+priv fn sign_of(negative: bool, flags: u32) -> Option<u8> {
+    if negative { return .Some('-') }
+    if flags & PLUS != 0 { return .Some('+') }
+    if flags & SPACE != 0 { return .Some(' ') }
+    .None
+}
+
+/// `%d`.
+priv fn Formatter.integer(mut formatter: Formatter, v: Val, flags: u32, width: i64, precision: i64) -> Result<(), FmtErr> {
+    let value = to_integer(v)?
+    let digits = std.bytes.of_str(value.abs().to_str())
+    let sign = sign_of(value.is_neg(), flags)
+    let width = if sign.is_some() { width - 1 } else { width }
+    let precision = precision
+    let length = digits.len().to_i64()
+    if flags & (ZERO | MINUS | PRECISION) == ZERO {
+        precision = width
+        width = 0
+    } else {
+        if precision < length {
+            if precision == 0 && length == 1 && digits[0] == '0' { length = 0 }
+            precision = length
+        }
+        width -= precision
+    }
+    if flags & MINUS == 0 {
+        formatter.fill(' ', width)
+        width = 0
+    }
+    if sign is .Some(c) { formatter.out.push(c) }
+    if precision > length && flags & (MINUS | PRECISION) != MINUS { formatter.fill('0', precision - length) }
+    formatter.out.push_bytes(digits[..length.to_u64()])
+    formatter.fill(' ', width)
+    .Ok(())
+}
+
+/// `%f`: exact for an Integer or a Rational.
+priv fn Formatter.fixed_point(mut formatter: Formatter, v: Val, flags: u32, width: i64, precision: i64) -> Result<(), FmtErr> {
+    let negative = false
+    let integral = false
+    let magnitude = std.bigint.BigInt.zero()
+    let den = std.bigint.BigInt.from_u64(1)
+    match v {
+        .Int(i) => {
+            negative = i.is_neg()
+            magnitude = i.abs()
+            integral = true
+        }
+        .Rational(n, d) => {
+            negative = n.is_neg()
+            magnitude = n.abs()
+            den = d.clone()
+            integral = d.cmp(std.bigint.BigInt.from_u64(1)) == .Equal
+        }
+        _ => {
+            formatter.float(to_float(v)?, flags, width, precision)
+            return .Ok(())
+        }
+    }
+    let precision = if flags & PRECISION == 0 { 6 } else { precision }
+    let sign = sign_of(negative, flags)
+    // The digits of an integer are followed by `zeros` implied ones.
+    let zeros: i64 = 0
+    let digits: Vec<u8> = []
+    if integral {
+        if precision >= 0 { zeros = precision }
+        digits = std.bytes.of_str(magnitude.to_str())
+    } else {
+        digits = rational_digits(magnitude, den, std.num.max(precision, 0).to_u64())
+    }
+    let count = digits.len().to_i64()
+    let length = count + zeros
+    if precision >= length { length = precision + 1 }
+    if sign.is_some() { length += 1 }
+    if precision > 0 { length += 1 }
+    let pad = if width > length { width - length } else { 0 }
+    if flags & (MINUS | ZERO) == 0 { formatter.fill(' ', pad) }
+    if sign is .Some(c) { formatter.out.push(c) }
+    if flags & (MINUS | ZERO) == ZERO { formatter.fill('0', pad) }
+    let length = count + zeros
+    if length > precision {
+        formatter.out.push_bytes(digits[..std.num.min(length - precision, count).to_u64()])
+    } else {
+        formatter.out.push('0')
+    }
+    if precision > 0 { formatter.out.push('.') }
+    if zeros > 0 {
+        formatter.fill('0', zeros)
+    } else if precision > length {
+        formatter.fill('0', precision - length)
+        formatter.out.push_bytes(digits)
+    } else if precision > 0 {
+        formatter.out.push_bytes(digits[(length - precision).to_u64()..])
+    }
+    if flags & MINUS != 0 { formatter.fill(' ', pad) }
+    .Ok(())
+}
+
+/// The decimal digits of `(magnitude * 10**precision + den / 2) / den` (what
+/// `sprintf.c` computes for a Rational), by long division so that a large
+/// precision stays linear in the number of digits.
+priv fn rational_digits(magnitude: std.bigint.BigInt, den: std.bigint.BigInt, precision: u64) -> Vec<u8> {
+    let whole = quotient(magnitude, den)
+    let r = remainder(magnitude, den)
+    let out: Vec<u8> = []
+    if !whole.is_zero() { out.push_str(whole.to_str()) }
+    let ten = std.bigint.BigInt.from_u64(10)
+    for _ in 0..precision {
+        let scaled = r.mul(ten)
+        out.push('0' + quotient(scaled, den).to_u64_wrapping().to_u8())
+        r = remainder(scaled, den)
+    }
+    if r.add(quotient(den, std.bigint.BigInt.from_u64(2))).cmp(den) != .Less { carry(mut out) }
+    let zeros: u64 = 0
+    while zeros < out.len() && out[zeros] == '0' { zeros += 1 }
+    if zeros == out.len() { return ['0'] }
+    out[zeros..].to_vec()
+}
+
+/// Adds one to a string of decimal digits.
+priv fn carry(mut digits: Vec<u8>) {
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        if digits[i] != '9' {
+            digits[i] += 1
+            return
+        }
+        digits[i] = '0'
+    }
+    let longer: Vec<u8> = ['1']
+    longer.push_bytes(digits)
+    digits = move longer
+}
+
+/// `%f` of a Float, as `BSD_vfprintf` writes it.
+priv fn Formatter.float(mut formatter: Formatter, f: f64, flags: u32, width: i64, precision: i64) {
+    let width = if flags & WIDTH != 0 { width } else { 0 }
+    let body: Vec<u8> = []
+    let sign: Option<u8> = .None
+    let zero_padded = false
+    if !f.is_finite() {
+        sign = sign_of(!f.is_nan() && f < 0.0, flags)
+        body.push_str(if f.is_nan() { "NaN" } else { "Inf" })
+    } else {
+        let precision = if flags & PRECISION != 0 { precision } else { 6 }
+        sign = sign_of(is_sign_negative(f), flags)
+        body.push_str(fixed(f.abs(), precision.to_u64()))
+        if precision == 0 && flags & SHARP != 0 { body.push('.') }
+        zero_padded = flags & ZERO != 0
+    }
+    let pad = width - body.len().to_i64() - (if sign.is_some() { 1i64 } else { 0i64 })
+    if flags & MINUS == 0 && !zero_padded { formatter.fill(' ', pad) }
+    if sign is .Some(c) { formatter.out.push(c) }
+    if flags & MINUS == 0 && zero_padded { formatter.fill('0', pad) }
+    formatter.out.push_bytes(body)
+    if flags & MINUS != 0 { formatter.fill(' ', pad) }
+}
+
+/// `BSD__dtoa(d, 3, ndigits)` of Ruby's `util.c` as `%f` prints it: correctly
+/// rounded, except where Gay's floating-point quick path (`ilim <= Quick_max`)
+/// cannot decide the last digit (the rest is within `eps` of a half). Ruby's
+/// version then rounds half to even on the digits it has instead of falling
+/// back to exact arithmetic, so `format('%.2f', 2.675)` is `"2.68"` and
+/// `format('%.1f', 0.45)` is `"0.4"`.
+priv fn fixed(d: f64, precision: u64) -> str {
+    if d == 0.0 { return if precision == 0 { "0" } else { "0.${zeros(precision)}" } }
+    let .Some((digits, point)) = quick_digits(d, precision.to_i64()) else {
+        // Past 1100 fractional digits a double is exact: only zeros follow.
+        if precision > 1100 { return "${exact_fixed(d, 1100)}${zeros(precision - 1100)}" }
+        return exact_fixed(d, precision)
+    }
+    let whole: str = ""
+    let fraction: str = ""
+    for i in 0..digits.len() {
+        let at = i.to_i64() - point
+        if at < 0 {
+            whole.push_scalar(digits[i].to_u32())
+        } else {
+            while (fraction.len().to_i64()) < at { fraction.push_scalar('0') }
+            fraction.push_scalar(digits[i].to_u32())
+        }
+    }
+    while (whole.len().to_i64()) < point { whole.push_scalar('0') }
+    if whole.is_empty() { whole.push_scalar('0') }
+    while fraction.len() < precision { fraction.push_scalar('0') }
+    if precision == 0 { move whole } else { "${whole}.${fraction}" }
+}
+
+/// The exact value of a finite `d > 0` to `precision` places, rounded half to
+/// even.
+priv fn exact_fixed(d: f64, precision: u64) -> str {
+    let bits = d.to_bits()
+    let biased = ((bits >> 52) & 0x7ff).to_i64()
+    let fraction = bits & 0x000f_ffff_ffff_ffff
+    let (mantissa, e) = if biased == 0 { (fraction, -1074i64) } else { (fraction | 1u64 << 52, biased - 1075) }
+    let scaled = std.bigint.BigInt.from_u64(mantissa).mul(power_of_ten(precision))
+    let n = std.bigint.BigInt.zero()
+    if e >= 0 {
+        n = scaled.mul(power_of_two_integer(e.to_u64()))
+    } else {
+        let den = power_of_two_integer((-e).to_u64())
+        n = quotient(scaled, den)
+        let r = remainder(scaled, den)
+        let half = r.add(r).cmp(den)
+        let odd = !remainder(n, std.bigint.BigInt.from_u64(2)).is_zero()
+        if half == .Greater || (half == .Equal && odd) { n = n.add(std.bigint.BigInt.from_u64(1)) }
+    }
+    let digits = n.to_str()
+    if precision == 0 { return move digits }
+    let pad = if digits.len() <= precision { zeros(precision + 1 - digits.len()) } else { "" }
+    let all = "${pad}${digits}"
+    "${all[..all.len() - precision]}.${all[all.len() - precision..]}"
+}
+
+priv const TENS: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+priv const BIG_TENS: [f64; 5] = [1e16, 1e32, 1e64, 1e128, 1e256]
+
+/// Gay's quick path for mode 3 (`leftright == 0`), as Ruby has it: the digits
+/// (trailing zeros stripped) and the decimal point position, or `None` where
+/// the exact path runs. Gay's constants are kept exactly (`log10(2)` among
+/// them).
+priv fn quick_digits(d: f64, ndigits: i64) -> Option<(Vec<u8>, i64)> {
+    let bits = d.to_bits()
+    let biased = ((bits >> 52) & 0x7ff).to_i64()
+    let (d2, i) = if biased != 0 {
+        (f64.from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52)), biased - 1023)
+    } else {
+        let m = bits & 0x000f_ffff_ffff_ffff
+        let length = 64 - m.leading_zeros().to_i64()
+        let top = ((m << (64 - length).to_u64()) >> 32).to_u32()
+        (top.to_f64() / 2147483648.0, length - 1074 - 1)
+    }
+    let ds = (d2 - 1.5) * 0.289529654602168 + 0.1760912590558 + i.to_f64() * 0.301029995663981
+    let k = ds.to_i64()
+    if ds < 0.0 && ds != k.to_f64() { k -= 1 }
+    let check_k = true
+    if k >= 0 && k <= 22 {
+        if d < TENS[k.to_u64()] { k -= 1 }
+        check_k = false
+    }
+    let ilim = ndigits + k + 1
+    let ilim1 = ilim - 1
+    if ilim < 0 || ilim > 14 { return .None }
+    let u = d
+    let ieps: i64 = 2
+    if k > 0 {
+        let divisor = TENS[(k & 0xf).to_u64()]
+        let j = k >> 4
+        if j & 0x10 != 0 {
+            j &= 0x10 - 1
+            u /= BIG_TENS[4]
+            ieps += 1
+        }
+        let index: u64 = 0
+        while j != 0 {
+            if j & 1 != 0 {
+                ieps += 1
+                divisor *= BIG_TENS[index]
+            }
+            j >>= 1
+            index += 1
+        }
+        u /= divisor
+    } else if k < 0 {
+        u *= TENS[((-k) & 0xf).to_u64()]
+        let j = (-k) >> 4
+        let index: u64 = 0
+        while j != 0 {
+            if j & 1 != 0 {
+                ieps += 1
+                u *= BIG_TENS[index]
+            }
+            j >>= 1
+            index += 1
+        }
+    }
+    if check_k && u < 1.0 && ilim > 0 {
+        if ilim1 <= 0 { return .None }
+        ilim = ilim1
+        k -= 1
+        u *= 10.0
+        ieps += 1
+    }
+    let eps = ieps.to_f64() * u + 7.0
+    eps = f64.from_bits(eps.to_bits() - (52u64 << 52))
+    // Decided or not, the exact path agrees here.
+    if ilim == 0 { return .None }
+    eps *= TENS[(ilim - 1).to_u64()]
+    let digits: Vec<u8> = []
+    let index: i64 = 1
+    loop {
+        let l = u.to_i64()
+        u -= l.to_f64()
+        if u == 0.0 { ilim = index }
+        digits.push('0' + l.to_u8())
+        if index == ilim {
+            if u > 0.5 + eps { break }
+            // Half to even where `eps` cannot decide.
+            if !(u < 0.5 - eps) && (digits[digits.len() - 1] - '0') & 1 == 1 { break }
+            while !digits.is_empty() && digits[digits.len() - 1] == '0' { let _ = digits.try_pop() }
+            return .Some((move digits, k + 1))
+        }
+        index += 1
+        u *= 10.0
+    }
+    // Round up.
+    while !digits.is_empty() && digits[digits.len() - 1] == '9' { let _ = digits.try_pop() }
+    if digits.is_empty() {
+        k += 1
+        digits.push('1')
+    } else {
+        digits[digits.len() - 1] += 1
+    }
+    .Some((move digits, k + 1))
+}

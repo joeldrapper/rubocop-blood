@@ -1,0 +1,163 @@
+namespace rn.cops.style_keyword_parameters_order
+
+pub const COP_NAME: str = "Style/KeywordParametersOrder"
+
+pub const MSG: str = "Place optional keyword parameters at the end of the parameters list."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleKeywordParametersOrder), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A: spec corpus, 5 repos own + default config, TargetRubyVersion 2.7/3.2/3.4, Severity, AutoCorrect: false, edge cases (CRLF, BOM, Latin-1, `__END__`, heredoc/multibyte defaults, lambdas, block locals, `_`-duplicated kwoptargs, comments, no-paren defs)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleKeywordParametersOrder(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+/// The parameters of a `def`, block or lambda, as the children of Parser's
+/// `args`.
+struct Parameters {
+    node: prism.ParametersNode
+    /// The block-local variables.
+    locals: Vec<prism.Node>
+    /// A `def` without parentheses.
+    bare: bool
+}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.DefNode, .BlockNode, .LambdaNode]) {
+        if parameters_of(nodes.node(id)) is .Some(parameters) { check(parameters, file, mut offenses) }
+    }
+    move offenses
+}
+
+priv fn parameters_of(node: prism.Node) -> Option<Parameters> {
+    if node.as_def_node() is .Some(def) {
+        return .Some(Parameters { node: def.parameters()?, locals: [], bare: def.rparen_loc().is_none() })
+    }
+    let written = if node.as_block_node() is .Some(block) { block.parameters()? } else { node.as_lambda_node()?.parameters()? }
+    let block = written.as_block_parameters_node()?
+    let locals = block.locals()
+    .Some(Parameters { node: block.parameters()?, locals: locals.iter(), bare: false })
+}
+
+priv fn check(parameters: Parameters, file: rn.cops.FileContext, mut offenses: Vec<rn.offense.Offense>) needs { std.sys.Env } {
+    let keywords = parameters.node.keywords()
+    let first_optional: Option<prism.Node> = .None
+    let last_optional: Option<prism.Node> = .None
+    for i in 0..keywords.len() {
+        let keyword = keywords.at(i)
+        if keyword.kind() != .OptionalKeywordParameterNode { continue }
+        if first_optional.is_none() { first_optional = .Some(keyword) }
+        last_optional = .Some(keyword)
+    }
+    let .Some(first_optional) = first_optional else { return }
+    let .Some(last_optional) = last_optional else { return }
+    // The required keywords after each optional one.
+    let misplaced = false
+    let required_seen = false
+    for i in 0..keywords.len() {
+        let kind = keywords.at(keywords.len() - 1 - i).kind()
+        if kind == .RequiredKeywordParameterNode { required_seen = true } else if required_seen { misplaced = true }
+    }
+    if !misplaced { return }
+
+    let children = rn.cops.util.children.of(parameters.node.as_node())
+    for local in parameters.locals { children.push(local) }
+    let (start, end) = (children[0].location().start(), children[0].location().end())
+    let last_is_required_keyword = children[0].kind() == .RequiredKeywordParameterNode
+    for child in children {
+        let location = child.location()
+        start = std.num.min(start, location.start())
+        if location.end() > end {
+            end = location.end()
+            last_is_required_keyword = child.kind() == .RequiredKeywordParameterNode
+        }
+    }
+    let source = file.source
+    let lines = source.line_index()
+    let (first_line, last_line) = (lines.line_of(start), lines.line_of(end))
+    let commented = file.parse.comments().any({ comment =>
+        let line = lines.line_of(comment.location().start())
+        first_line <= line && line <= last_line
+    })
+    let eq = rn.cops.util.parser_eq.ParserEq { legacy_static_regexp: false, numblock: true, ..rn.cops.util.parser_eq.ParserEq.for_file(file) }
+    let first_sexp = optional_sexp(eq, first_optional)
+
+    for i in 0..keywords.len() {
+        let keyword = keywords.at(i)
+        if keyword.kind() != .OptionalKeywordParameterNode { continue }
+        let required: Vec<prism.Node> = []
+        for j in i + 1..keywords.len() {
+            if keywords.at(j).kind() == .RequiredKeywordParameterNode { required.push(keywords.at(j)) }
+        }
+        if required.is_empty() { continue }
+        let (begin, stop) = (keyword.location().start(), keyword.location().end())
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, stop)
+        // `node == first`: only the first optional keyword, and those equal to
+        // it, are corrected.
+        if !commented && optional_sexp(eq, keyword) == first_sexp {
+            // Only a `def` without parentheses whose last parameter is a
+            // `kwarg` gets the newline back.
+            let newline_after: Option<prism.Node> = if parameters.bare && last_is_required_keyword { .Some(last_optional) } else { .None }
+            if move_before(source, keyword, required, newline_after) is .Ok(corrector) && !corrector.is_empty() {
+                offense = offense.corrected_with(move corrector)
+            }
+        }
+        offenses.push(move offense)
+    }
+}
+
+/// Moves the required keywords before the optional one.
+priv fn move_before(
+    source: rn.source.SourceFile, keyword: prism.Node, required: [prism.Node], newline_after: Option<prism.Node>,
+) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let moved = [source.text(node.location().start(), node.location().end()).clone() for node in required]
+    let location = keyword.location()
+    if corrector.insert_before(location.start(), location.end(), "${std.text.join(moved, ", ")}, ") is .Err(error) { return .Err(error) }
+    if newline_after is .Some(last) && corrector.insert_after(last.location().start(), last.location().end(), "\n") is .Err(error) {
+        return .Err(error)
+    }
+    for node in required {
+        let (begin, end) = removal_range(source.raw, node.location().start(), node.location().end())
+        if corrector.remove(begin, end) is .Err(error) { return .Err(error) }
+    }
+    .Ok(move corrector)
+}
+
+/// Parser's `(kwoptarg :name default)` for structural `==`.
+priv fn optional_sexp(eq: rn.cops.util.parser_eq.ParserEq, node: prism.Node) -> Vec<u8> needs { std.sys.Env } {
+    let .Some(parameter) = node.as_optional_keyword_parameter_node() else { return [] }
+    let sexp: Vec<u8> = []
+    sexp.push_bytes(parameter.name().as_slice())
+    sexp.push(' ')
+    sexp.push_bytes(eq.sexp(parameter.value())[..])
+    move sexp
+}
+
+/// `range_with_surrounding_comma(range_with_surrounding_space(
+/// range_with_surrounding_space(kwarg, side: :left, whitespace: true),
+/// side: :right), :left)`
+priv fn removal_range(raw: [u8], from: u64, to: u64) -> (u64, u64) {
+    let (begin, end) = (from, to)
+    // Left: `[ \t]*`, `\n*`, then `\s*`: all of `\s` (a CRLF's `\r` is `\s`).
+    while begin > 0 && rn.cops.util.is_space(raw[begin - 1]) { begin -= 1 }
+    // Right: `[ \t]*`, then newlines (a CRLF is one in Parser's buffer).
+    while end < raw.len() && (raw[end] == ' ' || raw[end] == '\t') { end += 1 }
+    loop {
+        if end < raw.len() && raw[end] == '\n' {
+            end += 1
+        } else if end + 1 < raw.len() && raw[end] == '\r' && raw[end + 1] == '\n' {
+            end += 2
+        } else {
+            break
+        }
+    }
+    // Left commas.
+    while begin > 0 && raw[begin - 1] == ',' { begin -= 1 }
+    (begin, end)
+}

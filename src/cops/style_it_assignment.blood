@@ -1,0 +1,59 @@
+namespace rn.cops.style_it_assignment
+
+pub const COP_NAME: str = "Style/ItAssignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleItAssignment), notes: "0 diffs: spec corpus (g01-g03), 10 corpus variants (copdiff + difftest --only), fixtures at TargetRubyVersion 2.6/2.7/3.0/3.3/3.4/3.5 (emacs output incl. errors): lvasgn incl. op/or/and-assign, masgn (nested, splat, trailing comma), for, rescue =>, interpolation/heredoc/xstr/%W, BEGIN, while/if modifiers, def/defs/endless params of all kinds, block/lambda/numblock/it-block params (procarg0, destructured, shadowargs), patterns (match_var, pin, guards, =>/in), named captures, self./@/$$/const/::Const/index/attr assignment, csend, disable directives, CRLF, binary/invalid UTF-8/multibyte, syntax errors; no options, no autocorrect" }
+
+/// Every node that names a local variable it assigns.
+const KINDS: [prism.Kind; 12] = [
+    .LocalVariableWriteNode, .LocalVariableOperatorWriteNode, .LocalVariableOrWriteNode, .LocalVariableAndWriteNode, .LocalVariableTargetNode,
+    .RequiredParameterNode, .OptionalParameterNode, .RestParameterNode, .BlockParameterNode, .RequiredKeywordParameterNode,
+    .OptionalKeywordParameterNode, .KeywordRestParameterNode,
+]
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleItAssignment(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(KINDS) {
+        let node = nodes.node(id)
+        if !is_named_it(node) || (node.kind() == .LocalVariableTargetNode && is_match_var(nodes, id)) { continue }
+        if name_start(node) is .Some(begin) { offenses.push(rn.offense.Offense.new(COP_NAME, "`it` is the default block parameter; consider another name.", begin, begin + 2)) }
+    }
+    move offenses
+}
+
+priv fn is_named_it(node: prism.Node) -> bool {
+    if rn.cops.util.parameter_name.of(node) is .Some(name) { return name == b"it" }
+    rn.cops.util.local_variable.name(node) is .Some(name) && name == b"it"
+}
+
+priv fn name_start(node: prism.Node) -> Option<u64> {
+    match node.kind() {
+        .RestParameterNode => .Some(node.as_rest_parameter_node()?.name_loc()?.start())
+        .KeywordRestParameterNode => .Some(node.as_keyword_rest_parameter_node()?.name_loc()?.start())
+        .BlockParameterNode => .Some(node.as_block_parameter_node()?.name_loc()?.start())
+        _ => .Some(node.location().start())
+    }
+}
+
+/// Whether the target `id` is a pattern's, Parser's `match_var` and no `lvasgn`,
+/// or a regexp's named capture, which is not a Parser node at all.
+priv fn is_match_var(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    if nodes.parent_node(id) is .Some(parent) && parent.kind() == .MatchWriteNode { return true }
+    let child = id
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        if rn.cops.util.local_variable.in_pattern(node, child, false) { return true }
+        // Code inside a pattern: a pinned expression, a guard's condition.
+        if !rn.cops.util.local_variable.in_pattern(node, child, true) { return false }
+        child = ancestor
+    }
+    false
+}

@@ -1,0 +1,148 @@
+namespace rn.cops.style_select_by_range
+
+pub const COP_NAME: str = "Style/SelectByRange"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSelectByRange), status: rn.cops.Status.Verified, notes: "0 diffs (re-verified 2026-12-05): spec corpus (88 offenses; -a/-A), real-world corpus src+default (offenses, -a/-A; no offenses there), edge cases (block/numblock/itblock, csend, hash receivers, negations, CRLF, UTF-8, heredocs, nested clobbering) under Ruby 2.6/2.7/3.3/3.4 targets; `between?` accepts any two Parser arguments (splats, block passes, keyword hashes), whose sources build the corrected range, as upstream; `it` blocks are itblocks only for Ruby >= 3.4 under parser_prism (Parser reads `it` as a call); the correction keeps a binary file's bytes" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleSelectByRange(Box.new(Configured { ruby: config.target_ruby_version(), it_block: config.it_block() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    ruby: f64
+    /// `it` blocks are `itblock`s only for Ruby >= 3.4 under Prism; the Parser
+    /// gem reads `it` as a method call, so the block is a plain one without
+    /// arguments.
+    it_block: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"select", b"filter", b"find_all", b"find", b"detect", b"reject"]) {
+        if cop.check(call, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let method = call.name().as_slice()
+    let selects = method == b"select" || method == b"filter" || method == b"find_all"
+    let finds = method == b"find" || method == b"detect"
+    let block = rn.shapes.literal_block(call)?
+    if call.receiver() is .Some(receiver) && cop.is_hash(receiver) { return .None }
+    let selector = call.message_loc()?
+    let check = cop.range_check(block)?
+
+    let grep = if (selects || finds) != check.negated { "grep" } else { "grep_v" }
+    let suffix = if finds { ".first" } else { "" }
+    let replacement: str = if finds { "${grep}(...)${suffix}" } else { grep.clone() }
+    let message = "Prefer `${replacement}` to `${std.text.from_utf8_lossy(method)}` with a range check."
+    let text = std.bytes.of_str("${grep}(")
+    copy_range(source, check.inner, mut text)
+    text.push_str(")${suffix}")
+    let range = call.location()
+    let edit = rn.offense.Edit.replace(selector.start(), block.location().end(), move text)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end()).corrected_by([move edit]))
+}
+
+/// `receiver_allowed?`: `hash_type? || creates_hash? || env_const?`.
+priv fn Configured.is_hash(cop: Configured, node: prism.Node) -> bool {
+    if node.kind() == .HashNode || rn.shapes.is_global_const(node, [b"ENV"]) { return true }
+    let .Some(call) = node.as_call_node() else { return false }
+    let method = call.name().as_slice()
+    if rn.shapes.literal_block(call) is .Some(block) {
+        return method == b"new" && rn.cops.util.blocks.kind_of(block, cop.ruby >= 2.7, cop.it_block) == .Block && call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Hash")
+    }
+    method == b"to_h" || method == b"to_hash" || ((method == b"new" || method == b"[]") && call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Hash"))
+}
+
+
+
+/// A block's range check of its argument.
+@derive(Copy)
+struct RangeCheck {
+    negated: bool
+    /// The `between?` or `cover?`/`include?` send (negation unwrapped).
+    inner: prism.CallNode
+}
+
+/// `extract_send_node`: the range check, possibly negated (`(send X :!)` with
+/// `X` the check or `(begin check)`).
+priv fn Configured.range_check(cop: Configured, block: prism.BlockNode) -> Option<RangeCheck> {
+    // A body that is a Parser `begin` (several statements or `(expr)`) never
+    // matches; `rescue`/`ensure` bodies are a `BeginNode`.
+    let statements = block.body()?.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let body = statements.at(0)
+    // `(lvar :it)` is what Parser has in an `itblock`.
+    let name: [u8] = match rn.cops.util.blocks.kind_of(block, cop.ruby >= 2.7, cop.it_block) {
+        .Numblock => {
+            if block.parameters()?.as_numbered_parameters_node()?.maximum() != 1 { return .None }
+            b"_1"
+        }
+        .Itblock => b"it"
+        .Block => rn.cops.util.block_parameter.only(block)?.as_required_parameter_node()?.name().as_slice()
+    }
+    if range_call(body, name) is .Some(inner) { return .Some(RangeCheck { negated: false, inner }) }
+    let not = rn.shapes.plain_send(body)?
+    if not.name().as_slice() != b"!" || rn.cops.util.arguments.count(not) != 0 { return .None }
+    let operand = not.receiver()?
+    if operand.kind() == .ParenthesesNode { operand = parenthesized(operand)? }
+    .Some(RangeCheck { negated: true, inner: range_call(operand, name)? })
+}
+
+
+/// The single child of a Parser `begin` for parentheses: `(expr)`.
+priv fn parenthesized(node: prism.Node) -> Option<prism.Node> {
+    let body = node.as_parentheses_node()?.body()?
+    let .Some(statements) = body.as_statements_node() else { return .Some(body) }
+    let statements = statements.body()
+    if statements.len() != 1 { return .None }
+    statements.first()
+}
+
+/// `(send (lvar name) :between? _ _)` or
+/// `(send {range (begin range)} {:cover? :include?} (lvar name))`.
+priv fn range_call(node: prism.Node, name: [u8]) -> Option<prism.CallNode> {
+    let call = rn.shapes.plain_send(node)?
+    let receiver = call.receiver()?
+    let method = call.name().as_slice()
+    let matches = if method == b"between?" {
+        rn.cops.util.arguments.count(call) == 2 && reads(receiver, name)
+    } else if method == b"cover?" || method == b"include?" {
+        let range = if receiver.kind() == .ParenthesesNode { parenthesized(receiver)? } else { receiver }
+        range.kind() == .RangeNode && rn.cops.util.arguments.only(call) is .Some(argument) && reads(argument, name)
+    } else {
+        false
+    }
+    if matches { .Some(call) } else { .None }
+}
+
+/// `(lvar name)`.
+priv fn reads(node: prism.Node, name: [u8]) -> bool {
+    if node.kind() == .ItLocalVariableReadNode { return name == b"it" }
+    rn.cops.util.block_parameter.reads(node, name)
+}
+
+/// `find_range`: `min..max` from `between?`'s arguments, or the range
+/// receiver's source (parentheses unwrapped). The source goes back as upstream
+/// writes it: a binary file's bytes as they are.
+priv fn copy_range(source: rn.source.SourceFile, call: prism.CallNode, mut out: Vec<u8>) {
+    if call.name().as_slice() == b"between?" {
+        let bounds = rn.cops.util.arguments.all(call)
+        copy(source, bounds[0], mut out)
+        out.push_bytes(b"..")
+        copy(source, bounds[1], mut out)
+        return
+    }
+    let .Some(receiver) = call.receiver() else { return }
+    copy(source, parenthesized(receiver) ?? receiver, mut out)
+}
+
+priv fn copy(source: rn.source.SourceFile, node: prism.Node, mut out: Vec<u8>) {
+    let location = node.location()
+    source.buffer_bytes(location.start(), location.end(), mut out)
+}

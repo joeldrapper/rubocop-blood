@@ -1,0 +1,220 @@
+namespace rn.cops.lint_redundant_safe_navigation
+
+pub const COP_NAME: str = "Lint/RedundantSafeNavigation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRedundantSafeNavigation), notes: "AllowedMethods, InferNonNilReceiver on/off, AdditionalNilMethods, Ruby 3.4 `it`, -a/-A" }
+
+const MESSAGE: str = "Redundant safe navigation detected, use `.` instead."
+
+const LITERAL_MESSAGE: str = "Redundant safe navigation with default literal detected."
+
+const NON_NIL_MESSAGE: str = "Redundant safe navigation on non-nil receiver (detected by analyzing previous code/method invocations)."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let infers = options.is_on("InferNonNilReceiver")
+    .Ok(.LintRedundantSafeNavigation(Box.new(Configured {
+        allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?,
+        infers,
+        nil_methods: if infers { additional_nil_methods(options)? } else { Set.new() },
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+/// `AdditionalNilMethods`, as symbols.
+priv fn additional_nil_methods(options: rn.config.config.CopConfig) -> Result<Set<Vec<u8>>, str> {
+    let names: Set<Vec<u8>> = Set.new()
+    match options.get("AdditionalNilMethods") {
+        .None => {}
+        .Some(.Array(items)) => {
+            for item in items {
+                match item {
+                    .Str(name) | .Sym(name) => names.insert(std.bytes.of_str(name))
+                    other => return .Err("AdditionalNilMethods: ${other.inspect()}")
+                }
+            }
+        }
+        .Some(.Hash(hash)) if hash.is_empty() => {}
+        .Some(other) => return .Err("AdditionalNilMethods: ${other.inspect()}")
+    }
+    .Ok(move names)
+}
+
+pub struct Configured {
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    /// `InferNonNilReceiver`
+    infers: bool
+    nil_methods: Set<Vec<u8>>
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let raw: [u8] = file.source.raw
+    // Every offense has one.
+    if std.bytes.find(raw, 0, raw.len(), b"&.") == raw.len() { return [] }
+    let nodes = file.nodes()
+    let tree: Option<rn.cops.lint_redundant_safe_navigation.parser_tree.ParserTree> = if cop.infers { .Some(rn.cops.lint_redundant_safe_navigation.parser_tree.ParserTree.of(file)) } else { .None }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.OrNode, .CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .CallTargetNode]) {
+        let node = nodes.node(id)
+        if node.as_or_node() is .Some(alternatives) {
+            if conversion_with_default(alternatives, cop.whitequark) is .Some(dot) {
+                let (end, left_end) = (node.location().end(), alternatives.left().location().end())
+                offenses.push(rn.offense.Offense.warning(COP_NAME, LITERAL_MESSAGE.clone(), dot.start(), end).corrected_by([use_dot(dot), rn.offense.Edit.remove(left_end, end)]))
+            }
+            continue
+        }
+        let .Some((receiver, dot)) = safe_navigation(node) else { continue }
+        let is_non_nil = tree is .Some(tree) && rn.cops.lint_redundant_safe_navigation.non_nil.cant_be_nil(file, tree, id, cop.nil_methods)
+        if is_non_nil || !cop.may_be_nil(file, node, receiver) {
+            let message = if is_non_nil { NON_NIL_MESSAGE } else { MESSAGE }
+            offenses.push(rn.offense.Offense.warning(COP_NAME, message.clone(), dot.start(), dot.end()).corrected_by([use_dot(dot)]))
+        }
+    }
+    move offenses
+}
+
+
+priv fn use_dot(dot: prism.Location) -> rn.offense.Edit { rn.offense.Edit.replace(dot.start(), dot.end(), ['.']) }
+
+/// The receiver and the `&.` of a `csend`.
+priv fn safe_navigation(node: prism.Node) -> Option<(prism.Node, prism.Location)> {
+    let (receiver, dot): (Option<prism.Node>, Option<prism.Location>) = match node.kind() {
+        .CallNode => if node.as_call_node() is .Some(call) { (call.receiver(), call.call_operator_loc()) } else { (.None, .None) }
+        .CallOperatorWriteNode => if node.as_call_operator_write_node() is .Some(write) { (write.receiver(), write.call_operator_loc()) } else { (.None, .None) }
+        .CallOrWriteNode => if node.as_call_or_write_node() is .Some(write) { (write.receiver(), write.call_operator_loc()) } else { (.None, .None) }
+        .CallAndWriteNode => if node.as_call_and_write_node() is .Some(write) { (write.receiver(), write.call_operator_loc()) } else { (.None, .None) }
+        .IndexOperatorWriteNode => if node.as_index_operator_write_node() is .Some(write) { (write.receiver(), write.call_operator_loc()) } else { (.None, .None) }
+        .IndexOrWriteNode => if node.as_index_or_write_node() is .Some(write) { (write.receiver(), write.call_operator_loc()) } else { (.None, .None) }
+        .IndexAndWriteNode => if node.as_index_and_write_node() is .Some(write) { (write.receiver(), write.call_operator_loc()) } else { (.None, .None) }
+        .CallTargetNode => if node.as_call_target_node() is .Some(target) { (.Some(target.receiver()), .Some(target.call_operator_loc())) } else { (.None, .None) }
+        _ => (.None, .None)
+    }
+    let dot = dot?
+    if dot.as_slice() == b"&." { .Some((receiver?, dot)) } else { .None }
+}
+
+/// `guarded_by_nil_receiver?`
+priv fn Configured.may_be_nil(cop: Configured, file: rn.cops.FileContext, node: prism.Node, receiver: prism.Node) -> bool needs { std.sys.Env } {
+    if is_instance(receiver) || is_converted(receiver) { return false }
+    let .Some(call) = node.as_call_node() else { return true }
+    is_nil_check(call) || !cop.is_condition(file, call)
+}
+
+/// `assume_receiver_instance_exists?`
+priv fn is_instance(node: prism.Node) -> bool {
+    match node.kind() {
+        .ConstantReadNode => node.as_constant_read_node() is .Some(constant) && !is_snake_case(constant.name().as_slice())
+        .ConstantPathNode => node.as_constant_path_node() is .Some(path) && !(path.name() is .Some(name) && is_snake_case(name.as_slice()))
+        .SelfNode => true
+        // `literal? && !nil_type?`
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SymbolNode | .InterpolatedSymbolNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceFileNode | .SourceLineNode | .TrueNode | .FalseNode => true
+        .ArrayNode | .HashNode | .RangeNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode => true
+        _ => false
+    }
+}
+
+/// `SNAKE_CASE`: `/\A[[:digit:][:upper:]_]+\z/`
+priv fn is_snake_case(name: [u8]) -> bool {
+    let .Ok(text) = (try name.to_str()) else { return false }
+    for c in text.chars() {
+        if c != '_' && !rn.unicode.is_digit(c) && !rn.unicode.is_upper(c) { return false }
+    }
+    !text.is_empty()
+}
+
+/// `guaranteed_instance?`: a call of a method that never returns nil.
+priv fn is_converted(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    let name = call.name().as_slice()
+    !call.is_safe_navigation() && (name == b"to_s" || name == b"to_i" || name == b"to_f" || name == b"to_a" || name == b"to_h")
+}
+
+/// `(csend _ :respond_to? (sym %NIL_METHODS))`
+priv fn is_nil_check(call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"respond_to?" || rn.cops.util.arguments.block_pass(call).is_some() { return false }
+    let .Some(arguments) = call.arguments() else { return false }
+    arguments.arguments().len() == 1 && arguments.arguments().at(0).as_symbol_node() is .Some(symbol) && rn.cops.util.nil_methods.is_nil_method(symbol.unescaped())
+}
+
+/// `check?`: whether an allowed method is called for a condition, where nil does as
+/// well as false.
+priv fn Configured.is_condition(cop: Configured, file: rn.cops.FileContext, call: prism.CallNode) -> bool needs { std.sys.Env } {
+    let allowed = match try call.name().as_slice().to_str() {
+        .Ok(name) => cop.allowed.allowed_method(name)
+        .Err(_) => false
+    }
+    if !allowed || rn.shapes.literal_block(call).is_some() { return false }
+    let node = call.as_node()
+    let .Some(parent) = parser_parent(file.nodes(), node.index()) else { return false }
+    if parent.as_call_node() is .Some(negation) { return negation.name().as_slice() == b"!" && !negation.is_safe_navigation() && negation.receiver().is_some() }
+    if parent.kind() == .AndNode || parent.kind() == .OrNode { return true }
+    // `node.parent.condition == node`, which a branch can be too.
+    let .Some(condition) = condition(parent) else { return false }
+    if condition.index() == node.index() { return true }
+    condition.kind() == .CallNode && rn.cops.util.parser_eq.ParserEq.for_file(file).equal(condition, node)
+}
+
+/// The parent in Parser's tree, as far as [is_condition] needs it: None for some that
+/// are no condition's, call's or operator's.
+priv fn parser_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.Node> {
+    let at = id
+    loop {
+        let parent = nodes.parent(at)?
+        let node = nodes.node(parent)
+        match node.kind() {
+            .StatementsNode => { if !(node.as_statements_node() is .Some(statements) && statements.body().len() == 1) { return .None } }
+            .ElseNode | .ArgumentsNode => {}
+            // An `if_guard`
+            .IfNode | .UnlessNode => return if rn.cops.util.conditional.is_guard(nodes, parent) { .None } else { .Some(node) }
+            _ => return .Some(node)
+        }
+        at = parent
+    }
+}
+
+priv fn condition(node: prism.Node) -> Option<prism.Node> {
+    if node.as_if_node() is .Some(statement) { return .Some(statement.predicate()) }
+    if node.as_unless_node() is .Some(statement) { return .Some(statement.predicate()) }
+    if node.as_while_node() is .Some(statement) { return .Some(statement.predicate()) }
+    if node.as_until_node() is .Some(statement) { return .Some(statement.predicate()) }
+    if node.as_case_node() is .Some(statement) { return statement.predicate() }
+    node.as_case_match_node()?.predicate()
+}
+
+/// `conversion_with_default?`: the `&.` of `foo&.to_h || {}` and its like. Under
+/// parser_whitequark `- 0` is a literal too.
+priv fn conversion_with_default(alternatives: prism.OrNode, whitequark: bool) -> Option<prism.Location> {
+    let call = alternatives.left().as_call_node()?
+    if !call.is_safe_navigation() || call.arguments().is_some() { return .None }
+    let name = call.name().as_slice()
+    // Only `to_h` may have a block.
+    if call.block() is .Some(block) && (name != b"to_h" || block.kind() == .BlockArgumentNode) { return .None }
+    let default = alternatives.right()
+    if whitequark && default.as_call_node() is .Some(sign) && rn.cops.util.parser_eq.signed_numeric(sign) is .Some(number) { default = number }
+    if is_default(name, default, whitequark) { call.call_operator_loc() } else { .None }
+}
+
+/// Whether the conversion `name` makes `node` of nil.
+priv fn is_default(name: [u8], node: prism.Node, whitequark: bool) -> bool {
+    match node.kind() {
+        .HashNode => name == b"to_h" && node.as_hash_node() is .Some(hash) && hash.elements().is_empty()
+        .ArrayNode => name == b"to_a" && node.as_array_node() is .Some(array) && array.elements().is_empty()
+        .IntegerNode => name == b"to_i" && node.as_integer_node() is .Some(integer) && std.slice.all(integer.value().to_u32_digits().1, { digit => digit == 0 })
+        .FloatNode => name == b"to_f" && node.as_float_node() is .Some(float) && float.value() == 0.0
+        .StringNode => name == b"to_s" && node.as_string_node() is .Some(string) && is_empty_string(string, whitequark)
+        _ => false
+    }
+}
+
+/// `(str empty?)`: an empty heredoc or percent literal is a `dstr`, and under
+/// parser_prism `"\<newline>"` is too.
+priv fn is_empty_string(string: prism.StringNode, whitequark: bool) -> bool {
+    if !string.unescaped().is_empty() { return false }
+    let .Some(opening) = string.opening_loc() else { return false }
+    let quote = opening.as_slice()
+    let content = string.content_loc().as_slice()
+    (quote.starts_with(b"'") || quote.starts_with(b"\"")) && (whitequark || std.bytes.find_byte(content, 0, content.len(), '\n') == content.len())
+}

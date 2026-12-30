@@ -1,0 +1,212 @@
+/// The `OrderedGemNode` mixin and its corrector, which `Bundler/OrderedGems`
+/// and `Gemspec/OrderedDependencies` share.
+namespace rn.cops.bundler_ordered_gems.ordered_gem_node
+
+@derive(Copy)
+pub struct Options {
+    /// `TreatCommentsAsGroupSeparators`.
+    comments_as_separators: bool
+    /// `ConsiderPunctuation`.
+    consider_punctuation: bool
+}
+
+pub fn Options.from_config(options: rn.config.config.CopConfig) -> Options {
+    Options {
+        comments_as_separators: options.is_on("TreatCommentsAsGroupSeparators"),
+        consider_punctuation: options.is_on("ConsiderPunctuation"),
+    }
+}
+
+
+/// The value of `node` if it is a Parser `str`; `path` is that of `__FILE__`.
+pub fn parser_str(source: rn.source.SourceFile, node: prism.Node, path: [u8]) -> Option<Vec<u8>> needs { prism.C } {
+    rn.cops.bundler_gem_comment.gem_declaration.parser_str_value(node, rn.cops.bundler_gem_comment.gem_declaration.StrCtx { path, source })
+}
+
+/// A call that declares a gem, named by its first argument.
+struct Declaration {
+    id: u32
+    call: prism.CallNode
+    /// The range of its Parser `send`.
+    begin: u64
+    end: u64
+    name: Vec<u8>
+}
+
+/// `on_new_investigation` of a cop that wants the gems which the calls `declares`
+/// picks declare in order. `message(first, second)` says which of two gems goes
+/// first.
+pub fn check(file: rn.cops.FileContext, options: Options, cop: str, declares: prism.CallNode -> bool, message: (str, str) -> str) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let declarations = declarations(file, declares)
+    if declarations.len() < 2 { return [] }
+    let comments = if options.comments_as_separators { Comments.none(file) } else { Comments.new(file) }
+    let index = file.source.line_index()
+    let offenses: Vec<rn.offense.Offense> = []
+    for i in 1..declarations.len() {
+        let previous = declarations[i - 1]
+        let current = declarations[i]
+        let begin = comments.first_of(current) ?? current.begin
+        if index.line_of(previous.end) + 1 != index.line_of(begin) { continue }
+        let (.Some(name), .Some(previous_name)) = (options.canonical_name(file, current.name), options.canonical_name(file, previous.name)) else {
+            let message = if options.consider_punctuation { "input string invalid" } else { "invalid byte sequence in UTF-8" }
+            file.cop_error(rn.cops.CopError { cop: cop.clone(), line: .None, column: .None, class: "ArgumentError", message })
+            break
+        }
+        if name >= previous_name || current.call.name().as_slice() != previous.call.name().as_slice() { continue }
+        let text = message(std.text.from_utf8_lossy(current.name), std.text.from_utf8_lossy(previous.name))
+        let corrector = move_lines(file.source, begin, current.end, comments.first_of(previous) ?? previous.begin)
+        offenses.push(rn.offense.Offense.new(cop, move text, current.begin, current.end).corrected_with(move corrector))
+    }
+    move offenses
+}
+
+priv fn declarations(file: rn.cops.FileContext, declares: prism.CallNode -> bool) -> Vec<Declaration> needs { prism.C } {
+    let found: Vec<Declaration> = []
+    for (id, call) in file.nodes().calls() {
+        if !declares(call) { continue }
+        let .Some(arguments) = call.arguments() else { continue }
+        let .Some(name) = parser_str(file.source, arguments.arguments().at(0), file.path) else { continue }
+        let (begin, end) = rn.shapes.send_range(call)
+        found.push(Declaration { id, call, begin, end, name: move name })
+    }
+    move found
+}
+
+/// `gem_canonical_name`, or `.None` where upstream raises on a name that is not
+/// valid UTF-8.
+priv fn Options.canonical_name(options: Options, file: rn.cops.FileContext, name: [u8]) -> Option<Vec<u8>> {
+    let kept = if options.consider_punctuation { name.to_vec() } else { [b for b in name if b != '-' && b != '_'] }
+    if file.source.encoding().is_binary() || std.bytes.is_ascii(kept) { return .Some([std.text.ascii_lower(b) for b in kept]) }
+    if !std.bytes.is_valid_utf8(kept) { return .None }
+    // `String#downcase` maps each character without regard to its place in the
+    // word (no final sigma); only U+0130 becomes two.
+    let lower: Vec<u8> = []
+    for c in std.text.from_utf8_lossy(kept).chars() {
+        if c == 0x130 { lower.push_str("i\u{307}") } else { let _ = lower.push_scalar(std.text.lower_char(c)) }
+    }
+    .Some(move lower)
+}
+
+/// `OrderedGemCorrector.correct`: moves the lines of a declaration, from the one
+/// `begin` is on, above those of the previous one, which end just before them.
+priv fn move_lines(source: rn.source.SourceFile, begin: u64, end: u64, previous: u64) -> rn.corrector.Corrector {
+    let index = source.line_index()
+    let size = source.raw.len()
+    let start = index.line_start(index.line_of(begin))
+    let last_line = index.line_of(end)
+    let stop = if last_line + 1 < index.line_count() { index.line_start(last_line + 1) } else { size }
+    let lines: Vec<u8> = []
+    source.buffer_bytes(start, stop, mut lines)
+    if !lines.view_of().ends_with(b"\n") { lines.push('\n') }
+    let corrector = rn.corrector.Corrector.new(size)
+    let _ = corrector.insert_before(index.line_start(index.line_of(previous)), start, lines)
+    let _ = corrector.remove(start, stop)
+    move corrector
+}
+
+/// The comments of a file and what decides which of them Parser associates with
+/// a declaration.
+struct Comments {
+    file: view rn.cops.FileContext
+    list: Vec<prism.Comment>
+    /// How many at the start go to no node.
+    directives: u64
+    /// Where each Parser node ends, in ascending order.
+    ends: Vec<u64>
+}
+
+priv fn Comments.none(file: rn.cops.FileContext) -> Comments { Comments { file, list: [], directives: 0, ends: [] } }
+
+priv fn Comments.new(file: rn.cops.FileContext) -> Comments {
+    let list = file.parse.comments()
+    let directives = rn.cops.mixins.comment_association.directives(file.parse)
+    if directives == list.len() { return Comments.none(file) }
+    let ends = node_ends(file.nodes())
+    std.slice.sort_u64(mut ends)
+    Comments { file, list: move list, directives, ends: move ends }
+}
+
+priv fn node_ends(nodes: rn.cops.nodes.NodeIndex) -> Vec<u64> {
+    let ends: Vec<u64> = Vec.with_capacity(nodes.len())
+    for (id, node) in nodes.iter() {
+        let kind = node.kind()
+        // A call with a literal block is two nodes in Parser.
+        if node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some() { ends.push(rn.shapes.send_range(call).1) }
+        if !nodes.entered(id) || kind == .NumberedParametersNode || kind == .ItParametersNode || kind == .ImplicitRestNode { continue }
+        ends.push(node.location().end())
+        if node.as_def_node() is .Some(def) && def.rparen_loc() is .Some(close) { ends.push(close.end()) }
+    }
+    move ends
+}
+
+/// The start of the first comment associated with a declaration, where its
+/// lines start unless comments are separators.
+priv fn Comments.first_of(comments: Comments, declaration: Declaration) -> Option<u64> {
+    if comments.list.is_empty() { return .None }
+    if comments.first_leading(declaration) is .Some(at) { return .Some(at) }
+    comments.first_trailing(declaration)
+}
+
+priv fn Comments.line_of(comments: Comments, at: u64) -> u64 { comments.file.source.line_index().line_of(at) }
+
+/// The first comment before the declaration that neither a node around it nor
+/// the previous node takes, which gets the ones on its last line as well.
+priv fn Comments.first_leading(comments: Comments, declaration: Declaration) -> Option<u64> {
+    let from = surrounding_start(comments.file.nodes(), declaration)
+    let before = std.slice.partition_point(comments.ends, { end => end <= declaration.begin })
+    let previous_line: Option<u64> = .None
+    if before > 0 {
+        let previous_end = comments.ends[before - 1]
+        from = std.num.max(from, previous_end)
+        previous_line = .Some(comments.line_of(previous_end))
+    }
+    let i = std.num.max(comments.directives, std.slice.partition_point(comments.list, { comment => comment.location().end() <= from }))
+    while i < comments.list.len() && comments.list[i].location().end() <= declaration.begin {
+        let start = comments.list[i].location().start()
+        if previous_line != .Some(comments.line_of(start)) { return .Some(start) }
+        i += 1
+    }
+    .None
+}
+
+/// The latest start of a Parser node around the declaration. A `begin` takes no
+/// leading comments.
+priv fn surrounding_start(nodes: rn.cops.nodes.NodeIndex, declaration: Declaration) -> u64 {
+    if rn.shapes.literal_block(declaration.call).is_some() { return declaration.begin }
+    let latest: u64 = 0
+    let child = declaration.id
+    while nodes.parent(child) is .Some(id) {
+        let node = nodes.node(id)
+        if nodes.entered(id) && node.kind() != .RescueNode && !rn.cops.mixins.comment_association.is_wrapper(node) && !rn.cops.mixins.comment_association.is_begin(node) {
+            latest = std.num.max(latest, node.location().start())
+        }
+        // Parser's `rescue` and `ensure` nodes start at the body.
+        if node.as_begin_node() is .Some(body) && (body.rescue_clause().is_some() || body.ensure_clause().is_some()) {
+            if body.statements() is .Some(statements) && statements.as_node().index() == child {
+                latest = std.num.max(latest, statements.location().start())
+            }
+        }
+        child = id
+    }
+    latest
+}
+
+/// The first comment after the last argument that is not on its line, up to the
+/// end of the declaration's last line.
+priv fn Comments.first_trailing(comments: Comments, declaration: Declaration) -> Option<u64> {
+    let arguments_end = declaration.end
+    let arguments = rn.cops.util.arguments.all(declaration.call)
+    if !arguments.is_empty() { arguments_end = arguments[arguments.len() - 1].location().end() }
+    let arguments_line = comments.line_of(arguments_end)
+    let last_line = comments.line_of(declaration.end)
+    let i = std.num.max(comments.directives, std.slice.partition_point(comments.list, { comment => comment.location().start() < arguments_end }))
+    while i < comments.list.len() {
+        let range = comments.list[i].location()
+        let line = comments.line_of(range.start())
+        let inside = range.end() <= declaration.end
+        if !inside && line > last_line { return .None }
+        if line != arguments_line && (inside || line == last_line) { return .Some(range.start()) }
+        i += 1
+    }
+    .None
+}

@@ -1,0 +1,126 @@
+namespace rn.cops.lint_missing_cop_enable_directive
+
+pub const COP_NAME: str = "Lint/MissingCopEnableDirective"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintMissingCopEnableDirective), notes: "Verified 0 diffs: spec corpus, corpus own config, MaxRangeSize 0/1/2/2.0/3.0/5 stress, Prism 3.4, adversarial (CRLF, binary, push/pop, enable-next, departments), multi-cop --only lists x --safe/--enable-pending-cops/--disable-pending-cops/--preview. `registry.enabled?` uses the run's options (file.registry). No autocorrect. Non-numeric MaxRangeSize -> bridge" }
+
+const STYLE_DIRECTIVE_COP: str = "Style/DisableCopsWithinSourceCodeDirective"
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let (max_range, shown_range) = max_range_size(options)?
+    let names = config.registry_names()
+    let run = rn.config.config.RegistryOptions.default()
+    let style_guide_only = config.is_on_for_all_cops("StyleGuideCopsOnly")
+    let not_enabled: Set<str> = Set.new()
+    let disabled_names: Vec<str> = []
+    for name in names {
+        if config.cop_enabled(name, run) { continue }
+        not_enabled.insert(name.clone())
+        let in_style_guide = config.for_cop(name) is .Some(cop) && cop.is_on("StyleGuide")
+        if !name.starts_with("Test/") && !config.missing_default_config_for(name) && (in_style_guide || !style_guide_only) { disabled_names.push(name.clone()) }
+    }
+    let style_cop_enabled = config.get(STYLE_DIRECTIVE_COP) is .Some(settings) && settings.get("Enabled") is .Some(.Bool(true))
+    .Ok(.LintMissingCopEnableDirective(Box.new(Configured { max_range, shown_range, index: rn.directives.registry.CopIndex.new(move names), disabled_names, not_enabled, style_cop_enabled })))
+}
+
+/// `MaxRangeSize`, and how Ruby prints it.
+priv fn max_range_size(options: rn.config.config.CopConfig) -> Result<(f64, str), str> {
+    match options.get("MaxRangeSize") {
+        .Some(.Int(size)) => .Ok((size.to_f64(), "${size}"))
+        .Some(.Float(size)) => {
+            if size == f64.INFINITY { return .Ok((size, "Infinity")) }
+            if size.is_finite() && size.fract() == 0.0 && size.abs() < 1e15 { .Ok((size, "${size.to_i64()}.0")) } else { .Err("unsupported MaxRangeSize ${size}") }
+        }
+        .Some(other) => .Err("unsupported MaxRangeSize ${other.inspect()}")
+        .None => .Err("no MaxRangeSize")
+    }
+}
+
+pub struct Configured {
+    max_range: f64
+    shown_range: str
+    index: rn.directives.registry.CopIndex
+    /// `registry.disabled_names(config)`, for a run with default options.
+    disabled_names: Vec<str>
+    /// The registered cops for which `registry.enabled?` is false, likewise.
+    not_enabled: Set<str>
+    /// Whether [STYLE_DIRECTIVE_COP] has `Enabled: true`.
+    style_cop_enabled: bool
+}
+
+/// What building the disabled ranges asks about.
+impl rn.directives.registry.DirectiveConfig for Configured {
+    fn config_disabled_cops(cop: Configured) -> Vec<str> { cop.disabled_names.clone() }
+
+    fn enabled_set_to_true(cop: Configured, name: str) -> bool { cop.style_cop_enabled && name == STYLE_DIRECTIVE_COP }
+
+    fn cop_enabled(cop: Configured, name: str) -> bool { !cop.not_enabled.contains(name) }
+
+    // The ranges do not depend on these.
+    fn pending_not_enabled(_cop: Configured, _name: str) -> bool { false }
+
+    fn disabled_by_preview(_cop: Configured, _name: str) -> bool { false }
+
+    fn cop_excluded_for_file(_cop: Configured, _name: str) -> bool { false }
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let raw = file.source.raw
+    // Without a directive nothing is disabled (`CommentConfig#analyze`).
+    if std.bytes.find(raw, 0, raw.len(), b"rubocop") == raw.len() { return [] }
+    // The runner's directives know the cops of this run (`--only` changes
+    // which ones the configuration disables).
+    if file.comment_config is .Some(directives) { return cop.check(file, directives) }
+    let comments = rn.directives.comments.comments(file.parse)
+    let path: str = file.path.to_owned()
+    match rn.directives.comment_config.CommentConfig.new(raw, file.parse, comments, path, cop.index, cop) {
+        .Ok(directives) => cop.check(file, directives)
+        .Err(_) => []
+    }
+}
+
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, directives: rn.directives.comment_config.CommentConfig) -> Vec<rn.offense.Offense> from {} needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for disabled in directives.cop_disabled_line_ranges() {
+        for range in disabled.ranges {
+            let directive = directives.directive(range.directive)
+            // These end by themselves.
+            if directive.disable_next() || directive.next() { continue }
+            if cop.is_acceptable(file, disabled.cop, range.begin, range.end) { continue }
+            // The directive for a cop the configuration disables has no comment,
+            // so upstream raises, but keeps the offenses it has.
+            let (.Comment(_), .Some(comment)) = (range.directive, directive.comment) else { return move offenses }
+            if offenses.any({ offense => offense.begin == comment.begin && offense.end == comment.end }) { continue }
+            offenses.push(rn.offense.Offense.warning(COP_NAME, cop.message(disabled.cop, directive), comment.begin, comment.end))
+        }
+    }
+    move offenses
+}
+
+/// `acceptable_range?` for the lines a directive disables `name` on.
+priv fn Configured.is_acceptable(cop: Configured, file: rn.cops.FileContext, name: str, first: i64, last: i64) -> bool needs { rx.Cache } {
+    let from_start = first == rn.directives.comment_config.NEG_INF
+    let to_end = last == rn.directives.comment_config.POS_INF
+    if !from_start && !to_end && (last - first).to_f64() < cop.max_range + 2.0 { return true }
+    if !cop.index.cop_exists(name) || from_start { return true }
+    to_end && !cop.is_enabled(file, name)
+}
+
+/// `registry.enabled?`, with the options of the run when the runner has any.
+priv fn Configured.is_enabled(cop: Configured, file: rn.cops.FileContext, name: str) -> bool needs { rx.Cache } {
+    match file.registry {
+        .Some(run) => file.config.cop_enabled(name, run)
+        .None => !cop.not_enabled.contains(name)
+    }
+}
+
+priv fn Configured.message(cop: Configured, name: str, directive: rn.directives.directive.DirectiveComment) -> str {
+    let subject = "${name} cop"
+    if directive.in_directive_department(cop.index, name) {
+        let department = std.text.split_views(name, "/")[0]
+        subject = "${department} department"
+    }
+    if cop.max_range != f64.INFINITY { return "Re-enable ${subject} within ${cop.shown_range} lines after disabling it." }
+    let enabling = if directive.push() { "# rubocop:pop" } else { "# rubocop:enable" }
+    "Re-enable ${subject} with `${enabling}` after disabling it."
+}

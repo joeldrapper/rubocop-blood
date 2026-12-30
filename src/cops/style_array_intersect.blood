@@ -1,0 +1,122 @@
+namespace rn.cops.style_array_intersect
+
+pub const COP_NAME: str = "Style/ArrayIntersect"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleArrayIntersect), notes: "0 diffs: spec corpus, corpus (own/default config), ActiveSupportExtensionsEnabled, TargetRubyVersion 3.0/3.4, parser_prism/parser_whitequark, -a/-A, ISO-8859-1/Shift_JIS LF/CRLF fixtures" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleArrayIntersect(Box.new(Configured {
+        active_support: config.is_on_for_all_cops("ActiveSupportExtensionsEnabled"),
+        ruby: config.target_ruby_version(),
+        it_block: config.it_block(),
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    active_support: bool
+    ruby: f64
+    it_block: bool
+    /// Whether spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        let found = if rn.shapes.literal_block(call) is .Some(block) { cop.check_block(file, call, block) } else { cop.check_send(file, call) }
+        if found is .Some(offense) { offenses.push(offense) }
+    }
+    move offenses
+}
+
+/// `on_send`: `(a & b).any?`, `a.intersection(b).size > 0` and the like.
+priv fn Configured.check_send(cop: Configured, file: rn.cops.FileContext, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    let name = call.name().as_slice()
+    // The call on the intersection itself.
+    let outer = call
+    if cop.is_predicate(name) {
+        if rn.shapes.has_parser_args(call) { return .None }
+    } else {
+        if !compares_with_zero(call, name, cop.whitequark) { return .None }
+        outer = call.receiver()?.as_call_node()?
+        let size = outer.name().as_slice()
+        if size != b"count" && size != b"length" && size != b"size" || rn.shapes.has_parser_args(outer) || rn.shapes.literal_block(outer).is_some() { return .None }
+    }
+    let (receiver, argument) = intersection(outer.receiver()?)?
+    let dot = outer.call_operator_loc()?
+    let negated = name == b"empty?" || name == b"none?" || name == b"blank?" || name == b"==" || name == b"zero?"
+    if negated && dot.as_slice() == b"&." { return .None }
+    .Some(offense(file.source, call, negated, receiver, dot, argument))
+}
+
+priv fn Configured.is_predicate(cop: Configured, name: [u8]) -> bool {
+    name == b"any?" || name == b"empty?" || name == b"none?" || cop.active_support && (name == b"present?" || name == b"blank?")
+}
+
+priv fn compares_with_zero(call: prism.CallNode, name: [u8], whitequark: bool) -> bool {
+    if name == b"positive?" || name == b"zero?" { return !rn.shapes.has_parser_args(call) }
+    if name != b">" && name != b"==" && name != b"!=" { return false }
+    rn.cops.util.arguments.only(call) is .Some(argument) && rn.cops.util.integer.literal(argument, whitequark) == Option.Some(0)
+}
+
+/// The two arrays of `(a & b)`, in parentheses, or `a.intersection(b)`.
+priv fn intersection(node: prism.Node) -> Option<(prism.Node, prism.Node)> {
+    if node.kind() == .ParenthesesNode {
+        let call = rn.cops.util.parenthesized.only_child(node)?.as_call_node()?
+        if call.name().as_slice() != b"&" || call.is_safe_navigation() { return .None }
+        return operands(call)
+    }
+    let call = node.as_call_node()?
+    if call.name().as_slice() == b"intersection" { operands(call) } else { .None }
+}
+
+priv fn operands(call: prism.CallNode) -> Option<(prism.Node, prism.Node)> {
+    if rn.shapes.literal_block(call).is_some() { return .None }
+    .Some((call.receiver()?, rn.cops.util.arguments.only(call)?))
+}
+
+/// `"#{bang}#{receiver.source}#{dot}intersect?(#{argument.source})"`.
+priv fn offense(source: rn.source.SourceFile, call: prism.CallNode, negated: bool, receiver: prism.Node, dot: prism.Location, argument: prism.Node) -> rn.offense.Offense {
+    let replacement: Vec<u8> = []
+    if negated { replacement.push('!') }
+    source.buffer_bytes(receiver.location().start(), receiver.location().end(), mut replacement)
+    replacement.push_bytes(dot.as_slice())
+    replacement.push_str("intersect?(")
+    source.buffer_bytes(argument.location().start(), argument.location().end(), mut replacement)
+    replacement.push(')')
+    let range = call.location()
+    let message = "Use `${std.text.from_utf8_lossy(replacement)}` instead of `${source.text(range.start(), range.end())}`."
+    rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end()).corrected_by([rn.offense.Edit.replace(range.start(), range.end(), move replacement)])
+}
+
+/// `on_block`: `a.any? { |x| b.member?(x) }` and `[1].none? { [2].include?(it) }`.
+priv fn Configured.check_block(cop: Configured, file: rn.cops.FileContext, call: prism.CallNode, block: prism.BlockNode) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let none = call.name().as_slice() == b"none?"
+    if !none && call.name().as_slice() != b"any?" || call.arguments().is_some() { return .None }
+    let argument = searched_array(block, rn.cops.util.block_argument.name(block, cop.ruby, cop.it_block)?)?
+    // `uncorrectable_block_intersection?`
+    if none && call.is_safe_navigation() { return .None }
+    if call.receiver() is .Some(receiver) && call.call_operator_loc() is .Some(dot) { return .Some(offense(file.source, call, none, receiver, dot, argument)) }
+    // Upstream's `node.send_node.loc.dot.source` raises without a receiver.
+    let (line, column) = file.source.line_index().line_col(call.location().start())
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `source' for nil" })
+    .None
+}
+
+/// The array in which the block only looks up its argument. `include?` counts
+/// for an array literal alone, as a string or range has it too.
+priv fn searched_array(block: prism.BlockNode, name: [u8]) -> Option<prism.Node> {
+    let body = block.body()?.as_statements_node()?.body()
+    if body.len() != 1 { return .None }
+    let lookup = body.at(0).as_call_node()?
+    if lookup.is_safe_navigation() || lookup.block().is_some() { return .None }
+    let sought = lookup.arguments()?.arguments()
+    if sought.len() != 1 || !rn.cops.util.block_argument.is_read(sought.at(0), name) { return .None }
+    let array = lookup.receiver()?
+    let method = lookup.name().as_slice()
+    if method == b"member?" || method == b"include?" && array.kind() == .ArrayNode { .Some(array) } else { .None }
+}

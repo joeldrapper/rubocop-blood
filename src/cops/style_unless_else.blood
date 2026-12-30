@@ -1,0 +1,81 @@
+namespace rn.cops.style_unless_else
+
+pub const COP_NAME: str = "Style/UnlessElse"
+
+priv const MSG: str = "Do not use `unless` with `else`. Rewrite these with the positive case first."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleUnlessElse), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus); fixtures with -a/-A at TargetRubyVersion 2.6/3.3/3.4 (parser_prism and parser_whitequark), Enabled/AutoCorrect false: `then`/`;`/newline/backslash-newline/comment before the body (engine-specific `loc.begin`), empty bodies, nested and directive-disabled outer nodes, heredocs, xstr/%-literals/dstr, `_1`/`it` blocks, csend, `::Const`, endless def, pattern guards, CRLF, ISO-8859-1, invalid UTF-8, syntax errors" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let prism = match config.parser_engine() {
+        "parser_whitequark" => false
+        "parser_prism" | "prism" => true
+        other => return .Err("unsupported ParserEngine ${other}")
+    }
+    .Ok(.StyleUnlessElse(Box.new(Configured { prism })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether upstream parses with Prism's Parser translation.
+    prism: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source, file.nodes(), cop.prism)
+}
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, prism_engine: bool) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    // `ignored_nodes`, as byte ranges.
+    let ignored: Vec<(u64, u64)> = []
+    for id in nodes.ids_of(.UnlessNode) {
+        let .Some(conditional) = nodes.node(id).as_unless_node() else { continue }
+        let .Some(else_clause) = conditional.else_clause() else { continue }
+        let .Some(end_keyword) = conditional.end_keyword_loc() else { continue }
+        let range = conditional.location()
+        let (begin, end) = (range.start(), range.end())
+        // `part_of_ignored_node?`: a nested one is reported, not corrected.
+        let nested = ignored.any({ outer => outer.0 <= begin && outer.1 >= end })
+        let edits: Vec<rn.offense.Edit> = []
+        if !nested {
+            let keyword = conditional.unless_keyword_loc()
+            let else_keyword = else_clause.else_keyword_loc()
+            let predicate_end = conditional.predicate().location().end()
+            let body_begin = then_end(source.raw, conditional, prism_engine) ?? predicate_end
+            let body: Vec<u8> = []
+            source.buffer_bytes(body_begin, else_keyword.start(), mut body)
+            let other: Vec<u8> = []
+            source.buffer_bytes(else_keyword.end(), end_keyword.start(), mut other)
+            edits.push(rn.offense.Edit.replace(keyword.start(), keyword.end(), std.bytes.of_str("if")))
+            edits.push(rn.offense.Edit.replace(body_begin, else_keyword.start(), move other))
+            edits.push(rn.offense.Edit.replace(else_keyword.end(), end_keyword.start(), move body))
+        }
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end)
+        offense.correctable = !nested
+        offense.edits = move edits
+        offenses.push(move offense)
+        ignored.push((begin, end))
+    }
+    move offenses
+}
+
+/// The end of Parser's `loc.begin` (`then`, or a `;` right after the
+/// condition), if any. Prism's translation takes `\A\s*;`.
+priv fn then_end(src: [u8], conditional: prism.UnlessNode, prism_engine: bool) -> Option<u64> {
+    if conditional.then_keyword_loc() is .Some(then) { return .Some(then.end()) }
+    let i = conditional.predicate().location().end()
+    while i < src.len() {
+        match src[i] {
+            ' ' | '\t' | '\x0c' | '\x0b' | '\r' => i += 1
+            '\n' if prism_engine => i += 1
+            '\\' if !prism_engine && src[i + 1..].starts_with(b"\n") => i += 2
+            '\\' if !prism_engine && src[i + 1..].starts_with(b"\r\n") => i += 3
+            ';' => return .Some(i + 1)
+            _ => return .None
+        }
+    }
+    .None
+}

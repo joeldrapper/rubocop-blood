@@ -1,0 +1,77 @@
+namespace rn.cops.lint_nested_method_definition
+
+pub const COP_NAME: str = "Lint/NestedMethodDefinition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNestedMethodDefinition), notes: "Verified on the spec corpus and real repos (own and default config), with AllowedMethods and AllowedPatterns exercised." }
+
+const MESSAGE: str = "Method definitions must not be nested. Use `lambda` instead."
+
+/// `eval_call?` and `exec_call?`
+const EVAL_METHODS: [str; 6] = ["instance_eval", "class_eval", "module_eval", "instance_exec", "class_exec", "module_exec"]
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.LintNestedMethodDefinition(Box.new(Configured { allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)? })))
+}
+
+pub struct Configured {
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let node = nodes.node(id)
+        if node.as_def_node() is .Some(definition) && cop.is_nested(file, id) && !has_allowed_subject(definition) {
+            offenses.push(rn.offense.Offense.warning(COP_NAME, MESSAGE.clone(), node.location().start(), node.location().end()))
+        }
+    }
+    move offenses
+}
+
+/// Whether a `def` is in another, and in nothing that gives it a scope.
+priv fn Configured.is_nested(cop: Configured, file: rn.cops.FileContext, id: u32) -> bool needs { rx.Cache } {
+    let nodes = file.nodes()
+    let is_nested = false
+    let at = id
+    while nodes.parent(at) is .Some(parent) {
+        let node = nodes.node(parent)
+        if node.kind() == .DefNode { is_nested = true } else if cop.is_scope(file, node) { return false }
+        at = parent
+    }
+    is_nested
+}
+
+/// `scoping_method_call?` for a block, or a `class << self`.
+priv fn Configured.is_scope(cop: Configured, file: rn.cops.FileContext, node: prism.Node) -> bool needs { rx.Cache } {
+    match node.kind() {
+        .SingletonClassNode => true
+        .LambdaNode => cop.allowed.allowed("lambda")
+        .SuperNode => node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode && cop.allowed.allowed("super")
+        .ForwardingSuperNode => node.as_forwarding_super_node() is .Some(call) && call.block().is_some() && cop.allowed.allowed("super")
+        .CallNode => node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some() && cop.is_scoping_call(file, call)
+        _ => false
+    }
+}
+
+priv fn Configured.is_scoping_call(cop: Configured, file: rn.cops.FileContext, call: prism.CallNode) -> bool needs { rx.Cache } {
+    if rn.shapes.is_class_constructor_send(call) { return true }
+    let name = call.name().as_slice()
+    if !call.is_safe_navigation() && std.slice.any(EVAL_METHODS, { method => std.bytes.of_str(method) == name }) { return true }
+    match try name.to_str() {
+        .Ok(name) => cop.allowed.allowed(name)
+        .Err(_) => call.message_loc() is .Some(selector) && cop.allowed.allowed(file.source.text(selector.start(), selector.end()))
+    }
+}
+
+/// `allowed_subject_type?`: the receiver of `def receiver.name` is a variable, a
+/// constant or a call.
+priv fn has_allowed_subject(definition: prism.DefNode) -> bool {
+    let .Some(receiver) = definition.receiver() else { return false }
+    let subject = rn.cops.util.parenthesized.only_child(receiver) ?? receiver
+    match subject.kind() {
+        .LocalVariableReadNode | .ItLocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode => true
+        .ConstantReadNode | .ConstantPathNode | .CallNode => true
+        _ => false
+    }
+}

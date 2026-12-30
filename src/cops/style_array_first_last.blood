@@ -1,0 +1,93 @@
+namespace rn.cops.style_array_first_last
+
+pub const COP_NAME: str = "Style/ArrayFirstLast"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleArrayFirstLast), notes: "0 diffs: spec corpus, 5 repos own + default config, ~100 edge cases (CRLF, csend chains, blocks, index assignments, signed/large ints) under both parser engines; autocorrect native (-a/-A on rails/mastodon/discourse, -A on spec corpus). No options." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleArrayFirstLast(Box.new(Configured { fold: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// parser_whitequark folds `- 1` into one literal.
+    fold: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    // The ranges of the nodes whose Parser parent is a `send` of `[]`/`[]=`.
+    let indexed: Set<(u64, u64)> = Set.new()
+    let reported: Set<(u64, u64)> = Set.new()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .IndexTargetNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(call) {
+            let name = call.name().as_slice()
+            if (name == b"[]" || name == b"[]=") && !call.is_safe_navigation() { mark(mut indexed, call.receiver(), call.arguments()) }
+            if name == b"[]" && cop.check(call, indexed) is .Some(offense) && reported.insert((offense.begin, offense.end)) {
+                offenses.push(move offense)
+            }
+        } else if node.as_index_operator_write_node() is .Some(write) {
+            if !write.is_safe_navigation() { mark(mut indexed, write.receiver(), write.arguments()) }
+        } else if node.as_index_or_write_node() is .Some(write) {
+            if !write.is_safe_navigation() { mark(mut indexed, write.receiver(), write.arguments()) }
+        } else if node.as_index_and_write_node() is .Some(write) {
+            if !write.is_safe_navigation() { mark(mut indexed, write.receiver(), write.arguments()) }
+        } else if node.as_index_target_node() is .Some(target) {
+            mark(mut indexed, .Some(target.receiver()), target.arguments())
+        }
+    }
+    move offenses
+}
+
+priv fn mark(mut indexed: Set<(u64, u64)>, receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>) {
+    if receiver is .Some(node) { let _ = indexed.insert(range(node)) }
+    if arguments is .Some(list) {
+        let items = list.arguments()
+        for i in 0..items.len() { let _ = indexed.insert(range(items.at(i))) }
+    }
+}
+
+priv fn range(node: prism.Node) -> (u64, u64) { (node.location().start(), node.location().end()) }
+
+/// A Parser `send` (not `csend`, not wrapped in a `block`) of `[]`.
+priv fn index_send(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"[]" || call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return .None }
+    .Some(call)
+}
+
+/// `on_send` for a call of `[]`.
+priv fn Configured.check(cop: Configured, call: prism.CallNode, indexed: Set<(u64, u64)>) -> Option<rn.offense.Offense> {
+    if rn.cops.util.arguments.block_pass(call).is_some() { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 { return .None }
+    let preferred = match rn.cops.util.integer.literal(arguments.at(0), cop.fold)? {
+        0 => "first"
+        -1 => "last"
+        _ => return .None
+    }
+    // `innermost_braces_node`
+    let node = call
+    let depth: u64 = 0
+    while node.receiver() is .Some(receiver) && index_send(receiver) is .Some(inner) {
+        node = inner
+        depth += 1
+    }
+    let skip = match depth {
+        0 => rn.shapes.literal_block(node).is_none() && indexed.contains(range(node.as_node()))
+        1 => !call.is_safe_navigation()
+        _ => true
+    }
+    if skip { return .None }
+    let selector = node.message_loc()?
+    let dotted = node.call_operator_loc().is_some()
+    let begin = selector.start()
+    let end = if dotted { rn.shapes.send_range(node).1 } else { selector.end() }
+    let replacement = if dotted { std.bytes.of_str(preferred) } else { std.bytes.of_str(".${preferred}") }
+    let offense = rn.offense.Offense.new(COP_NAME, "Use `${preferred}`.", begin, end)
+    .Some(offense.corrected_by([rn.offense.Edit.replace(begin, end, move replacement)]))
+}

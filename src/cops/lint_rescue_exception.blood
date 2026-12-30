@@ -1,0 +1,91 @@
+namespace rn.cops.lint_rescue_exception
+
+pub const COP_NAME: str = "Lint/RescueException"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRescueException), notes: "0 diffs: spec corpus, 10 corpus dirs, default repos at Ruby 3.4 (parser_prism), resbody-range stress (`;`/`then`/empty bodies/CRLF, Ruby 2.7 and 3.4)" }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRescueException(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RescueNode) {
+        let .Some(clause) = nodes.node(id).as_rescue_node() else { continue }
+        if !clause.exceptions().any({ class => targets_exception(class) }) { continue }
+        let begin = clause.keyword_loc().start()
+        let end = resbody_end(file, id, clause)
+        offenses.push(rn.offense.Offense.warning(COP_NAME, "Avoid rescuing the `Exception` class. Perhaps you meant to rescue `StandardError`?", begin, end))
+    }
+    move offenses
+}
+
+/// `node.const_name == 'Exception'`. `const_name` also names a `casgn`:
+/// `rescue Exception = x`.
+priv fn targets_exception(node: prism.Node) -> bool {
+    if node.as_constant_write_node() is .Some(write) { return write.name().as_slice() == b"Exception" }
+    if node.as_constant_path_write_node() is .Some(write) { return targets_exception(write.target().as_node()) }
+    rn.shapes.is_global_const(node, [b"Exception"])
+}
+
+/// Where the range of the `resbody` that Parser makes of a clause ends.
+pub fn resbody_end(file: rn.cops.FileContext, id: u32, clause: prism.RescueNode) -> u64 {
+    if clause.statements() is .Some(body) && !body.body().is_empty() { return body.location().end() }
+    if file.config.parser_engine() == "parser_prism" { empty_clause_end(file, id, clause) } else { empty_clause_end_in_parser(file.source.raw, clause) }
+}
+
+/// The end of what a `rescue` line holds.
+priv fn head_end(clause: prism.RescueNode) -> u64 {
+    if clause.reference() is .Some(variable) { return variable.location().end() }
+    match clause.exceptions().last() {
+        .Some(class) => class.location().end()
+        .None => clause.keyword_loc().end()
+    }
+}
+
+/// Where Prism's translation ends a `resbody` with no body: after the first
+/// `;` when only space comes before it, looking no further than whatever
+/// follows the clause.
+priv fn empty_clause_end(file: rn.cops.FileContext, id: u32, clause: prism.RescueNode) -> u64 {
+    let raw = file.source.raw
+    let head = head_end(clause)
+    let stop = std.num.min(next_clause(file.nodes(), id, clause) ?? head + 1, raw.len())
+    if rn.cops.util.semicolon.after(raw[..stop], head, true) is .Some(semicolon) { semicolon + 1 } else { head }
+}
+
+/// The start of the next `rescue`, the `else`, the `ensure` or the `end`.
+priv fn next_clause(nodes: rn.cops.nodes.NodeIndex, id: u32, clause: prism.RescueNode) -> Option<u64> {
+    if clause.subsequent() is .Some(next) { return .Some(next.location().start()) }
+    let owner = nodes.parent_node(id)?
+    while owner.kind() == .RescueNode { owner = nodes.parent_node(owner.index())? }
+    let block = owner.as_begin_node()?
+    if block.else_clause() is .Some(next) { return .Some(next.location().start()) }
+    if block.ensure_clause() is .Some(next) { return .Some(next.location().start()) }
+    .Some(block.end_keyword_loc()?.start())
+}
+
+/// Where the Parser gem ends it: after `then`, or after a `;` on the same
+/// line.
+priv fn empty_clause_end_in_parser(raw: [u8], clause: prism.RescueNode) -> u64 {
+    if clause.then_keyword_loc() is .Some(keyword) { return keyword.end() }
+    let head = head_end(clause)
+    let at = head
+    while at < raw.len() {
+        let rest = raw[at..]
+        if rest[0] == ';' { return at + 1 }
+        if rest.starts_with(b"\\\n") {
+            at += 2
+        } else if rest.starts_with(b"\\\r\n") {
+            at += 3
+        } else if rest[0] == ' ' || rest[0] == '\t' || rest[0] == 0x0b || rest[0] == 0x0c {
+            at += 1
+        } else {
+            break
+        }
+    }
+    head
+}

@@ -1,0 +1,147 @@
+/// Regexes, compiled and matched by Oniguruma as Ruby does it. A regex is
+/// compiled once for each source and options, whoever asks.
+namespace rx
+
+/// The compiled regexes (src/regex/cache.c).
+shareable extern service Cache {
+    fn find(source: [u8], options: i64) -> u64 = "rn_regex_find"
+    fn add(source: [u8], options: i64, translated: [u8]) -> u64 = "rn_regex_add"
+    fn error(handle: u64, mut out: [u8]) -> u64 = "rn_regex_error"
+    fn groups(handle: u64) -> i32 = "rn_regex_groups"
+    fn name(handle: u64, name: [u8]) -> i32 = "rn_regex_name"
+    fn search(handle: u64, text: [u8], from: u64, range: u64, mut spans: [i64]) -> i32 = "rn_regex_search"
+}
+
+/// A compiled regex: a handle that lives as long as the process.
+@derive(Copy, Eq)
+pub struct Regex { handle: u64 }
+
+/// One match and its groups. `spans` holds a start and an end for each group,
+/// -1 where the group took no part.
+pub struct Captures { regex: Regex, spans: Vec<i64> }
+
+// An option above Ruby's own, which keeps sources in Oniguruma's syntax apart.
+priv const RAW: i64 = 1 << 33
+
+/// Compiles a Ruby regexp source with `Regexp#options` bits, or explains why
+/// it can't.
+pub fn compile(source: str, options: i64) -> Result<Regex, str> needs { Cache } { ruby(source, options).checked() }
+
+/// A Ruby regexp known to compile.
+pub fn ruby(source: str, options: i64) -> Regex needs { Cache } {
+    cached(source, options, { => rn.config.regex.translate(source, options & 1 != 0, options & 2 != 0) })
+}
+
+/// A pattern in Oniguruma's own Ruby syntax, taken as it is.
+pub fn raw(source: str) -> Regex needs { Cache } { cached(source, RAW, { => source.clone() }) }
+
+priv fn cached(source: str, options: i64, translate: () -> str) -> Regex needs { Cache } {
+    let handle = Cache.find(source, options)
+    Regex { handle: if handle != 0 { handle } else { Cache.add(source, options, translate()) } }
+}
+
+/// The regex, or Oniguruma's message when it did not compile.
+priv fn Regex.checked(regex: Regex) -> Result<Regex, str> needs { Cache } {
+    let message = [0u8; 256]
+    let length = Cache.error(regex.handle, mut message)
+    if length > 0 { .Err(std.text.from_utf8_lossy(message[..length])) } else { .Ok(regex) }
+}
+
+pub fn Regex.is_match(regex: Regex, text: [u8]) -> bool needs { Cache } {
+    let none: [i64; 0] = []
+    Cache.search(regex.handle, text, 0, text.len(), mut none) != 0
+}
+
+/// The span of the first match.
+pub fn Regex.find(regex: Regex, text: [u8]) -> Option<(u64, u64)> needs { Cache } { regex.find_at(text, 0) }
+
+/// The span of the first match at or after an offset.
+priv fn Regex.find_at(regex: Regex, text: [u8], from: u64) -> Option<(u64, u64)> needs { Cache } {
+    let spans: [i64; 2] = [0, 0]
+    if from > text.len() || Cache.search(regex.handle, text, from, text.len(), mut spans) == 0 { return .None }
+    .Some((spans[0].to_u64(), spans[1].to_u64()))
+}
+
+/// The spans of all matches, left to right.
+pub fn Regex.find_iter(regex: Regex, text: [u8]) -> Vec<(u64, u64)> needs { Cache } {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while regex.find_at(text, at) is .Some(span) {
+        out.push(span)
+        at = after(text, span)
+    }
+    out
+}
+
+/// The first match with its groups.
+pub fn Regex.captures(regex: Regex, text: [u8]) -> Option<Captures> needs { Cache } { regex.captures_at(text, 0) }
+
+priv fn Regex.captures_at(regex: Regex, text: [u8], from: u64) -> Option<Captures> needs { Cache } {
+    if from > text.len() { return .None }
+    let spans: Vec<i64> = Vec.filled(Cache.groups(regex.handle).to_u64() * 2 + 2, -1)
+    if Cache.search(regex.handle, text, from, text.len(), mut spans) == 0 { return .None }
+    .Some(Captures { regex, spans })
+}
+
+/// All matches with their groups, left to right.
+pub fn Regex.captures_iter(regex: Regex, text: [u8]) -> Vec<Captures> needs { Cache } {
+    let out: Vec<Captures> = []
+    let at: u64 = 0
+    while regex.captures_at(text, at) is .Some(captures) {
+        at = after(text, captures.pos(0) ?? (at, at))
+        out.push(captures)
+    }
+    out
+}
+
+/// Where the next search starts after a match, past an empty one.
+priv fn after(text: [u8], match_: (u64, u64)) -> u64 {
+    let (start, end) = match_
+    if end > start { return end }
+    let at = end + 1
+    while at < text.len() && text[at] & 0xc0 == 0x80 { at += 1 }
+    at
+}
+
+/// The text with each match replaced by what `with` makes of its groups.
+pub fn Regex.replace_all(regex: Regex, text: str, with: (Captures) -> str) -> str needs { Cache } {
+    let out = ""
+    let copied: u64 = 0
+    for captures in regex.captures_iter(text) {
+        let (start, end) = captures.pos(0) ?? (copied, copied)
+        out.push(text.get_view(copied, start) ?? "")
+        out.push(with(captures))
+        copied = end
+    }
+    out.push(text.get_view(copied, text.len()) ?? "")
+    out
+}
+
+/// `Regexp.escape`: `text` as a pattern that matches it literally.
+pub fn escape(text: str) -> str {
+    let out = ""
+    for scalar in text.chars() {
+        match scalar {
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            '\x0c' => out.push("\\f")
+            '\x0b' => out.push("\\v")
+            ' ' | '[' | ']' | '{' | '}' | '(' | ')' | '|' | '-' | '*' | '.' | '\\' | '?' | '+' | '^' | '$' | '#' => {
+                out.push_scalar('\\')
+                out.push_scalar(scalar)
+            }
+            _ => out.push_scalar(scalar)
+        }
+    }
+    move out
+}
+
+/// The number of groups, the whole match included.
+pub fn Captures.len(captures: Captures) -> u64 { captures.spans.len() / 2 }
+
+/// The span of a group that took part in the match.
+pub fn Captures.pos(captures: Captures, group: u64) -> Option<(u64, u64)> {
+    if group >= captures.len() || captures.spans[group * 2] < 0 { return .None }
+    .Some((captures.spans[group * 2].to_u64(), captures.spans[group * 2 + 1].to_u64()))
+}

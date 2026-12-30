@@ -1,0 +1,373 @@
+namespace rn.cops.layout_indentation_width
+
+pub const COP_NAME: str = "Layout/IndentationWidth"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutIndentationWidth), status: rn.cops.Status.Verified, notes: "0 diffs: full harness (10 repo variants, 4 spec suites) and 4 repos x 4 option sets (relative_to_receiver, Width, AllowedPatterns, tabs, indented_internal_methods, outdent modifiers, EndAlignment/DefEndAlignment styles). Under -a, nested offenses lose their correction (autocorrect flag in FileContext): check once milestone 2 lands" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let style = options.str("EnforcedStyleAlignWith") ?? ""
+    if style != "start_of_line" && style != "relative_to_receiver" { return .Err("unsupported EnforcedStyleAlignWith $style") }
+    let width = rn.cops.mixins.alignment.configured_indentation_width(options, config)?
+    // Upstream divides by it for its message about tabs.
+    if width == 0 { return .Err("indentation width 0") }
+    .Ok(.LayoutIndentationWidth(Box.new(Configured {
+        aligns_with_receiver: style == "relative_to_receiver",
+        width,
+        patterns: rn.cops.util.allowed_patterns(options)?,
+        blanks: rn.cops.mixins.alignment.blanks_with_tabs(config)?,
+        indents_internal_methods: rn.cops.mixins.alignment.other_cop_has(config, "Layout/IndentationConsistency", "EnforcedStyle", "indented_internal_methods"),
+        outdents_modifiers: rn.cops.mixins.alignment.other_cop_has(config, "Layout/AccessModifierIndentation", "EnforcedStyle", "outdent"),
+        aligns_end_with_variable: rn.cops.layout_else_alignment.aligns_with_variable(config)?,
+        aligns_end_with_def: rn.cops.mixins.alignment.other_cop_has(config, "Layout/DefEndAlignment", "EnforcedStyleAlignWith", "def"),
+    })))
+}
+
+pub struct Configured {
+    /// `EnforcedStyleAlignWith: relative_to_receiver`, not `start_of_line`.
+    priv aligns_with_receiver: bool
+    priv width: i64
+    /// `AllowedPatterns`, for the line a body is indented from.
+    priv patterns: Vec<rn.config.value.Regexp>
+    priv blanks: rn.cops.util.alignment_corrector.Blanks
+    /// `Layout/IndentationConsistency` with `indented_internal_methods`.
+    priv indents_internal_methods: bool
+    /// `Layout/AccessModifierIndentation` with `outdent`.
+    priv outdents_modifiers: bool
+    /// `Layout/EndAlignment` with anything but `keyword`.
+    priv aligns_end_with_variable: bool
+    /// `Layout/DefEndAlignment` with `def`.
+    priv aligns_end_with_def: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache, std.sys.Env } {
+    let checker = Checker { cop, file, nodes: file.nodes(), shifter: rn.cops.util.alignment_corrector.Shifter.new(file, cop.blanks), corrected: [], offenses: [] }
+    for id in checker.nodes.ids_of_any(CHECKED) { checker.check_node(id, checker.nodes.node(id)) }
+    checker.offenses
+}
+
+priv const CHECKED: [prism.Kind; 18] = [
+    .ClassNode, .ModuleNode, .SingletonClassNode, .DefNode, .BlockNode, .LambdaNode, .BeginNode, .RescueNode, .RescueModifierNode,
+    .ParenthesesNode, .PinnedExpressionNode, .IfNode, .UnlessNode, .WhileNode, .UntilNode, .ForNode, .CaseNode, .CaseMatchNode,
+]
+
+priv struct Checker {
+    cop: view Configured
+    file: view rn.cops.FileContext
+    nodes: rn.cops.nodes.NodeIndex
+    shifter: rn.cops.util.alignment_corrector.Shifter
+    /// `@offense_ranges`: with autocorrection, the bodies that are moved.
+    corrected: Vec<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+priv fn Checker.check_node(mut checker: Checker, id: u32, move node: prism.Node) needs { rx.Cache, std.sys.Env } {
+    let source = checker.file.source
+    let start = node.location().start()
+    match node.kind() {
+        .ClassNode => if node.as_class_node() is .Some(class) { checker.check_definition(start, class.body()) }
+        .ModuleNode => if node.as_module_node() is .Some(module_) { checker.check_definition(start, module_.body()) }
+        .SingletonClassNode => if node.as_singleton_class_node() is .Some(class) { checker.check_definition(start, class.body()) }
+        .DefNode => if node.as_def_node() is .Some(definition) { checker.check(checker.definition_base(id), body(definition.body())) }
+        .BlockNode => if node.as_block_node() is .Some(block) { checker.check_block(id, block.closing_loc(), block.body()) }
+        .LambdaNode => if node.as_lambda_node() is .Some(lambda) { checker.check_block(id, lambda.closing_loc(), lambda.body()) }
+        .BeginNode => if node.as_begin_node() is .Some(block) { checker.check_begin(block) }
+        .RescueNode => if node.as_rescue_node() is .Some(clause) { checker.check(start, statements_body(clause.statements())) }
+        .RescueModifierNode => if node.as_rescue_modifier_node() is .Some(modifier) {
+            checker.check(modifier.keyword_loc().start(), .Some(expression_body(modifier.rescue_expression())))
+        }
+        .ParenthesesNode => if node.as_parentheses_node() is .Some(group) && group.body() is .Some(content) && rn.cops.util.begins_its_line(source, group.closing_loc().start()) {
+            checker.check(opening_line_start(source, start), .Some(expression_body(first_statement(content))))
+        }
+        // `^(expr)` has a `begin` in it too.
+        .PinnedExpressionNode => if node.as_pinned_expression_node() is .Some(pin) && rn.cops.util.begins_its_line(source, pin.rparen_loc().start()) {
+            checker.check(opening_line_start(source, pin.lparen_loc().start()), .Some(expression_body(pin.expression())))
+        }
+        .IfNode => if node.as_if_node() is .Some(conditional) && conditional.if_keyword_loc() is .Some(keyword) {
+            // A modifier, unlike an `elsif`, has no `end`.
+            if conditional.end_keyword_loc().is_none() && keyword.as_slice() == b"if" { return }
+            checker.check(checker.conditional_base(id, start), statements_body(conditional.statements()))
+            if conditional.subsequent() is .Some(next) { checker.check_else(next.as_else_node()) }
+        }
+        .UnlessNode => if node.as_unless_node() is .Some(conditional) && conditional.end_keyword_loc().is_some() {
+            checker.check(checker.conditional_base(id, start), statements_body(conditional.statements()))
+            checker.check_else(conditional.else_clause())
+        }
+        .WhileNode => if node.as_while_node() is .Some(loop_) && !loop_.is_begin_modifier() { checker.check_loop(id, loop_.while_keyword_loc(), loop_.predicate(), loop_.statements()) }
+        .UntilNode => if node.as_until_node() is .Some(loop_) && !loop_.is_begin_modifier() { checker.check_loop(id, loop_.until_keyword_loc(), loop_.predicate(), loop_.statements()) }
+        .ForNode => if node.as_for_node() is .Some(loop_) { checker.check(start, statements_body(loop_.statements())) }
+        .CaseNode => if node.as_case_node() is .Some(case) { checker.check_case(case.conditions(), case.else_clause()) }
+        .CaseMatchNode => if node.as_case_match_node() is .Some(case) { checker.check_case(case.conditions(), case.else_clause()) }
+        _ => {}
+    }
+}
+
+/// `opening_line_start`.
+priv fn opening_line_start(source: rn.source.SourceFile, at: u64) -> u64 { rn.cops.util.line_start_of(source, at) + rn.cops.mixins.alignment.line_indentation(source, at) }
+
+/// A body as the Parser node it is.
+@derive(Copy)
+priv struct Body {
+    /// Where it starts, and the end of what is moved: only the first of several
+    /// statements.
+    begin: u64
+    end: u64
+    /// The first child of a `begin`.
+    leader: Option<prism.Node>
+}
+
+/// The body of a definition or block. Nothing when there is none, or one with a
+/// `rescue` or `ensure` but nothing before that.
+priv fn body(move node: Option<prism.Node>) -> Option<Body> {
+    let content = node?
+    if content.as_statements_node() is .Some(statements) { return statements_body(.Some(statements)) }
+    if content.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_none() { return rescued_body(block) }
+    .Some(expression_body(content))
+}
+
+priv fn statements_body(move statements: Option<prism.StatementsNode>) -> Option<Body> {
+    let list = statements?.body()
+    let first = list.first()?
+    let body = expression_body(first)
+    if list.len() > 1 { body.leader = .Some(first) }
+    .Some(body)
+}
+
+priv fn expression_body(move node: prism.Node) -> Body {
+    let leader: Option<prism.Node> = if node.as_parentheses_node() is .Some(group) && group.body() is .Some(content) { .Some(first_statement(content)) } else { .None }
+    Body { begin: node.location().start(), end: node.location().end(), leader }
+}
+
+priv fn first_statement(move content: prism.Node) -> prism.Node { if content.as_statements_node() is .Some(statements) && statements.body().first() is .Some(first) { first } else { content } }
+
+/// The `rescue` or `ensure` of a body, unless it has no code before it.
+priv fn rescued_body(move block: prism.BeginNode) -> Option<Body> {
+    let begin = block.statements()?.body().first()?.location().start()
+    let end = if block.ensure_clause() is .Some(clause) {
+        statements_end(clause.statements()) ?? clause.ensure_keyword_loc().end()
+    } else if block.else_clause() is .Some(clause) {
+        statements_end(clause.statements()) ?? clause.else_keyword_loc().end()
+    } else {
+        last_rescue_end(block.rescue_clause()?)
+    }
+    .Some(Body { begin, end, leader: .None })
+}
+
+priv fn statements_end(move statements: Option<prism.StatementsNode>) -> Option<u64> { .Some(statements?.body().last()?.location().end()) }
+
+priv fn last_rescue_end(move clause: prism.RescueNode) -> u64 {
+    while clause.subsequent() is .Some(next) { clause = next }
+    if statements_end(clause.statements()) is .Some(end) { return end }
+    if clause.then_keyword_loc() is .Some(then_) { return then_.end() }
+    if clause.reference() is .Some(variable) { return variable.location().end() }
+    if clause.exceptions().last() is .Some(exception) { return exception.location().end() }
+    clause.keyword_loc().end()
+}
+
+/// `on_class`.
+priv fn Checker.check_definition(mut checker: Checker, keyword: u64, move content: Option<prism.Node>) needs { rx.Cache, std.sys.Env } {
+    let .Some(node) = content else { return }
+    // The range of a body with a `rescue` begins with the class.
+    let .Some(members) = body(.Some(node)) else { return }
+    if rn.cops.util.line0(checker.file.source, members.begin) != rn.cops.util.line0(checker.file.source, keyword) { checker.check_members(keyword, node) }
+}
+
+/// `on_block`.
+priv fn Checker.check_block(mut checker: Checker, id: u32, move closing: prism.Location, move content: Option<prism.Node>) needs { rx.Cache, std.sys.Env } {
+    let end = closing.start()
+    if !rn.cops.util.begins_its_line(checker.file.source, end) { return }
+    let .Some(node) = content else { return }
+    let base = if checker.cop.aligns_with_receiver { checker.receiver_base(id) ?? end } else { end }
+    checker.check(base, body(.Some(node)))
+    if !checker.cop.indents_internal_methods { return }
+    // `contains_access_modifier?`.
+    let .Some(children) = rn.shapes.parser_begin_children(node) else { return }
+    for child in children { if rn.cops.util.macro_scope.is_bare_access_modifier(checker.file, child) { return checker.check_members(end, node) } }
+}
+
+/// `block_body_indentation_base`: the dot or the name of a call that has it on
+/// a line after its receiver.
+priv fn Checker.receiver_base(checker: Checker, block: u32) -> Option<u64> {
+    let call = checker.nodes.parent_node(block)?.as_call_node()?
+    let dot = call.call_operator_loc()?.start()
+    let last_line = rn.cops.util.line0(checker.file.source, call.receiver()?.location().end())
+    if last_line < rn.cops.util.line0(checker.file.source, dot) { return .Some(dot) }
+    let name = call.message_loc()?.start()
+    if last_line < rn.cops.util.line0(checker.file.source, name) { .Some(name) } else { .None }
+}
+
+/// `check_members`.
+priv fn Checker.check_members(mut checker: Checker, base: u64, move node: prism.Node) needs { rx.Cache, std.sys.Env } {
+    let children = rn.shapes.parser_begin_children(node) ?? []
+    // `select_check_member`.
+    if first_modifier(checker.file, node, children) is .Some((begin, end)) {
+        if !checker.cop.outdents_modifiers { checker.check(base, .Some(Body { begin, end, leader: .None })) }
+    } else {
+        checker.check(base, body(.Some(node)))
+    }
+    if !checker.cop.indents_internal_methods {
+        for child in children { if !rn.cops.util.macro_scope.is_bare_access_modifier(checker.file, child) { checker.check(base, .Some(expression_body(child))) } }
+        return
+    }
+    let modifier: Option<u64> = .None
+    for child in children {
+        if is_special_modifier(checker.file, child) {
+            modifier = .Some(child.location().start())
+        } else if modifier is .Some(start) {
+            checker.check_styled(start, .Some(expression_body(child)), " indented_internal_methods")
+            modifier = .None
+        }
+    }
+}
+
+/// The access modifier a body has as its first child, which the `private` of a
+/// lone `private do ... end` is too.
+priv fn first_modifier(file: rn.cops.FileContext, node: prism.Node, children: [prism.Node]) -> Option<(u64, u64)> needs { std.sys.Env } {
+    if !children.is_empty() {
+        let range = children[0].location()
+        return if rn.cops.util.macro_scope.is_bare_access_modifier(file, children[0]) { .Some((range.start(), range.end())) } else { .None }
+    }
+    let statements = node.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let only = statements.first()?
+    let call = only.as_call_node()?
+    if call.block()?.kind() != .BlockNode || !rn.shapes.is_bare_access_modifier_declaration(call) || !rn.cops.util.macro_scope.in_macro_scope(file, only.index()) { return .None }
+    let end = if call.closing_loc() is .Some(parenthesis) { parenthesis.end() } else { call.message_loc()?.end() }
+    .Some((only.location().start(), end))
+}
+
+/// `special_modifier?`: `private` or `protected`, without parentheses.
+priv fn is_special_modifier(file: rn.cops.FileContext, move node: prism.Node) -> bool needs { std.sys.Env } {
+    let source = node.location().as_slice()
+    (source == b"private" || source == b"protected") && rn.cops.util.macro_scope.is_bare_access_modifier(file, node)
+}
+
+/// What a `def`'s body is indented from. After a modifier (`on_send`), that is
+/// the first of the calls around it, unless `end`s are aligned with `def`s.
+priv fn Checker.definition_base(checker: Checker, id: u32) -> u64 {
+    let nodes = checker.nodes
+    let at = id
+    if !checker.cop.aligns_end_with_def && has_adjacent_modifier(nodes, id) {
+        while nodes.parent(at) is .Some(parent) {
+            let outer = if nodes.kind(parent) == .ArgumentsNode { nodes.parent(parent) ?? parent } else { parent }
+            if !(nodes.node(outer).as_call_node() is .Some(call)) || call.is_safe_navigation() { break }
+            at = outer
+        }
+    }
+    nodes.node(at).location().start()
+}
+
+/// `adjacent_def_modifier?`: the `def` is all a call without a receiver has.
+priv fn has_adjacent_modifier(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    nodes.parent(id) is .Some(arguments) && nodes.kind(arguments) == .ArgumentsNode && arguments + 1 == id && nodes.end(id) == nodes.end(arguments)
+        && nodes.parent_node(arguments) is .Some(node) && node.as_call_node() is .Some(call) && call.receiver().is_none() && !call.is_safe_navigation()
+        && !(call.block() is .Some(block) && block.kind() == .BlockArgumentNode)
+}
+
+/// `on_kwbegin`, `on_ensure` and `on_rescue`.
+priv fn Checker.check_begin(mut checker: Checker, move block: prism.BeginNode) needs { rx.Cache, std.sys.Env } {
+    let is_rescued = block.rescue_clause().is_some() || block.ensure_clause().is_some()
+    if block.begin_keyword_loc().is_some() && block.end_keyword_loc() is .Some(end) && rn.cops.util.begins_its_line(checker.file.source, end.start()) {
+        if is_rescued { checker.check(end.start(), rescued_body(block)) } else if block.statements() is .Some(statements) && statements.body().first() is .Some(first) { checker.check(end.start(), .Some(expression_body(first))) }
+    }
+    if block.ensure_clause() is .Some(clause) { checker.check(clause.ensure_keyword_loc().start(), statements_body(clause.statements())) }
+    if block.rescue_clause().is_some() { checker.check_else(block.else_clause()) }
+}
+
+priv fn Checker.check_else(mut checker: Checker, move clause: Option<prism.ElseNode>) needs { rx.Cache, std.sys.Env } {
+    if clause is .Some(clause) { checker.check(clause.else_keyword_loc().start(), statements_body(clause.statements())) }
+}
+
+/// What the body of a conditional or loop is indented from: the assignment it
+/// is in (`check_assignment`), where `end`s are aligned with that.
+priv fn Checker.conditional_base(checker: Checker, id: u32, start: u64) -> u64 {
+    if !checker.cop.aligns_end_with_variable { return start }
+    let .Some(outer) = rn.cops.mixins.check_assignment.checked_for(checker.nodes, id) else { return start }
+    let assignment = checker.nodes.node(outer).location().start()
+    if rn.cops.util.line0(checker.file.source, start) > rn.cops.util.line0(checker.file.source, assignment) { start } else { assignment }
+}
+
+/// `on_while`, for a `single_line_condition?`.
+priv fn Checker.check_loop(mut checker: Checker, id: u32, move keyword: prism.Location, move condition: prism.Node, move statements: Option<prism.StatementsNode>) needs { rx.Cache, std.sys.Env } {
+    if rn.cops.util.line0(checker.file.source, keyword.start()) != rn.cops.util.line0(checker.file.source, condition.location().start()) { return }
+    checker.check(checker.conditional_base(id, checker.nodes.node(id).location().start()), statements_body(statements))
+}
+
+/// `on_case` and `on_case_match`.
+priv fn Checker.check_case(mut checker: Checker, move branches: prism.NodeList, move otherwise: Option<prism.ElseNode>) needs { rx.Cache, std.sys.Env } {
+    for branch in branches.iter() {
+        let statements = if branch.as_when_node() is .Some(when) { when.statements() } else if branch.as_in_node() is .Some(pattern) { pattern.statements() } else { continue }
+        checker.check(branch.location().start(), statements_body(statements))
+    }
+    // The `else` is indented from the last branch.
+    if branches.last() is .Some(last) && otherwise is .Some(clause) { checker.check(last.location().start(), statements_body(clause.statements())) }
+}
+
+/// `check_indentation`.
+priv fn Checker.check(mut checker: Checker, base: u64, move body: Option<Body>) needs { rx.Cache, std.sys.Env } { checker.check_styled(base, body, "") }
+
+priv fn Checker.check_styled(mut checker: Checker, base: u64, move body: Option<Body>, style: str) needs { rx.Cache, std.sys.Env } {
+    let .Some(body) = body else { return }
+    let source = checker.file.source
+    if !rn.cops.util.begins_its_line(source, body.begin) { return }
+    let indentation = checker.column_offset(body.begin, base)
+    if indentation == checker.cop.width || rn.cops.util.line0(source, body.begin) == rn.cops.util.line0(source, base) || checker.is_allowed_line(base) { return }
+    // `starts_with_access_modifier?`.
+    if body.leader is .Some(first) && rn.cops.util.macro_scope.is_bare_access_modifier(checker.file, first) { return }
+    checker.register(body, indentation, style)
+}
+
+/// `column_offset_between`, for which a tab is as wide as an indentation.
+priv fn Checker.column_offset(checker: Checker, at: u64, base: u64) -> i64 {
+    let source = checker.file.source
+    if checker.cop.blanks is .TabsOf(_) {
+        let (tabs, spaces) = blanks_before(source, at)
+        let (base_tabs, base_spaces) = blanks_before(source, base)
+        if tabs + base_tabs > 0 { return (tabs - base_tabs) * checker.cop.width + spaces - base_spaces }
+    }
+    rn.cops.mixins.alignment.effective_column(source, at) - rn.cops.mixins.alignment.effective_column(source, base)
+}
+
+/// The tabs and the spaces on the line before `at`.
+priv fn blanks_before(source: rn.source.SourceFile, at: u64) -> (i64, i64) {
+    let tabs: i64 = 0
+    let spaces: i64 = 0
+    for byte in source.raw[rn.cops.util.line_start_of(source, at)..at] {
+        if byte == '\t' { tabs += 1 }
+        if byte == ' ' { spaces += 1 }
+    }
+    (tabs, spaces)
+}
+
+priv fn Checker.is_allowed_line(checker: Checker, at: u64) -> bool needs { rx.Cache } {
+    if checker.cop.patterns.is_empty() { return false }
+    let line = checker.file.source.line_text(rn.cops.util.line0(checker.file.source, at))
+    checker.cop.patterns.any({ pattern => pattern.is_match(line) })
+}
+
+/// `offense`.
+priv fn Checker.register(mut checker: Checker, body: Body, indentation: i64, style: str) {
+    let width = checker.cop.width
+    // Two corrections of the same lines would get in each other's way.
+    let is_corrected = !checker.file.autocorrect || !checker.corrected.any({ range => body.begin >= range.0 && body.end <= range.1 })
+    if checker.file.autocorrect && is_corrected { checker.corrected.push((body.begin, body.end)) }
+    let (begin, end) = offending_range(checker.file.source, body.begin, indentation, checker.cop.blanks)
+    if checker.offenses.any({ offense => offense.begin == begin && offense.end == end }) { return }
+    let message = if checker.cop.blanks is .TabsOf(_) { "Use 1 (not ${floored_quotient(indentation, width)}) tabs for$style indentation." } else { "Use $width (not $indentation) spaces for$style indentation." }
+    let edits = if is_corrected { checker.shifter.shift_node(body.begin, body.end, width - indentation) } else { [] }
+    checker.offenses.push(rn.cops.util.alignment_corrector.corrected(rn.offense.Offense.new(COP_NAME, message, begin, end), checker.file.source.raw, move edits))
+}
+
+/// `offending_range`: the indentation, or what is missing of it.
+priv fn offending_range(source: rn.source.SourceFile, at: u64, indentation: i64, blanks: rn.cops.util.alignment_corrector.Blanks) -> (u64, u64) {
+    if blanks is .TabsOf(_) { return (rn.cops.util.line_start_of(source, at), at) }
+    let from = rn.cops.util.byte_at_char(source, std.num.max(source.line_index().char_offset(at).to_i64() - indentation, 0).to_u64())
+    (std.num.min(from, at), std.num.max(from, at))
+}
+
+/// Ruby's `Integer#/`.
+priv fn floored_quotient(dividend: i64, divisor: i64) -> i64 {
+    let quotient = dividend / divisor
+    if dividend % divisor != 0 && (dividend < 0) != (divisor < 0) { quotient - 1 } else { quotient }
+}

@@ -1,0 +1,198 @@
+namespace rn.cops.style_trailing_method_end_statement
+
+pub const COP_NAME: str = "Style/TrailingMethodEndStatement"
+
+priv const MSG: str = "Place the end statement of a multi-line method on its own line."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleTrailingMethodEndStatement), status: rn.cops.Status.Verified, notes: "0 diffs v1.92.3: copdiff spec+default+src (8), difftest repos+specs (15), -a/-A repos+mini (8); no options; edge file (heredoc, rescue then/;, ensure, &., numblock/itblock, tabs, CRLF/BOM/multibyte) at 2.7/3.4/parser_prism incl. -A" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let whitequark = match config.parser_engine() {
+        "parser_whitequark" => true
+        "parser_prism" | "prism" => false
+        other => return .Err("unsupported ParserEngine ${other}")
+    }
+    .Ok(.StyleTrailingMethodEndStatement(Box.new(Configured { whitequark })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `ParserEngine: parser_whitequark` (the Parser gem builds the AST).
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source.raw, file.source.line_index(), file.nodes(), cop.whitequark)
+}
+
+priv fn check(src: [u8], lines: rn.source.LineIndex, nodes: rn.cops.nodes.NodeIndex, whitequark: bool) -> Vec<rn.offense.Offense> {
+    let checker = Checker { src, lines, nodes, whitequark, heredocs: .None }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        if checker.check_def(def) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv struct Checker {
+    src: [u8]
+    lines: view rn.source.LineIndex
+    nodes: rn.cops.nodes.NodeIndex
+    whitequark: bool
+    /// Heredoc bodies as (body start, end of the terminator line), for
+    /// skipping them while looking for Parser's `then` token.
+    heredocs: Option<Vec<(u64, u64)>>
+}
+
+/// `on_def`.
+priv fn Checker.check_def(mut checker: Checker, def: prism.DefNode) -> Option<rn.offense.Offense> {
+    // `node.endless?`
+    let end = def.end_keyword_loc()?
+    let body = def.body()?
+    // `node.multiline?`
+    let range = def.location()
+    let end_line = checker.lines.line_of(end.end())
+    if checker.lines.line_of(range.start()) == checker.lines.line_of(range.end()) { return .None }
+    let body_end = checker.body_end(body)?
+    if checker.lines.line_of(body_end) != end_line { return .None }
+
+    let column = checker.lines.line_col(def.def_keyword_loc().start()).1
+    let line_break = "\n${std.text.repeat(" ", column)}"
+    let corrector = rn.corrector.Corrector.new(checker.src.len())
+    if corrector.insert_before(end.start(), end.end(), line_break).is_err() { return .None }
+    .Some(rn.offense.Offense.new(COP_NAME, MSG.clone(), end.start(), end.end()).corrected_with(move corrector))
+}
+
+/// End offset of the Parser node for a `def` body.
+priv fn Checker.body_end(mut checker: Checker, body: prism.Node) -> Option<u64> {
+    if body.as_statements_node() is .Some(statements) { return last_end(.Some(statements)) }
+    if body.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_none() { return checker.begin_body_end(block) }
+    .Some(body.location().end())
+}
+
+priv fn last_end(statements: Option<prism.StatementsNode>) -> Option<u64> {
+    .Some(statements?.body().last()?.location().end())
+}
+
+/// `begin_body` / `eh_keyword_map`: where the `ensure`, `rescue` or (`else`
+/// without `rescue`) `begin` node ends.
+priv fn Checker.begin_body_end(mut checker: Checker, block: prism.BeginNode) -> Option<u64> {
+    if block.ensure_clause() is .Some(ensure) {
+        return .Some(last_end(ensure.statements()) ?? ensure.ensure_keyword_loc().end())
+    }
+    if block.else_clause() is .Some(other) {
+        return .Some(last_end(other.statements()) ?? other.else_keyword_loc().end())
+    }
+    if block.rescue_clause() is .Some(first) {
+        let clause = first
+        while clause.subsequent() is .Some(next) { clause = next }
+        return .Some(checker.resbody_end(block, clause))
+    }
+    last_end(block.statements())
+}
+
+/// `rescue_body_map`'s end for the last rescue clause (no `else` or `ensure`
+/// follows it).
+priv fn Checker.resbody_end(mut checker: Checker, block: prism.BeginNode, clause: prism.RescueNode) -> u64 {
+    if last_end(clause.statements()) is .Some(end) { return end }
+    let start = if clause.reference() is .Some(reference) {
+        reference.location().end()
+    } else if clause.exceptions().last() is .Some(exception) {
+        exception.location().end()
+    } else {
+        clause.keyword_loc().end()
+    }
+    if checker.whitequark { return checker.whitequark_then(start) ?? start }
+    // `srange_semicolon(find_start_offset, find_end_offset)`: no statements,
+    // subsequent, else or ensure here.
+    let closing: u64 = if block.end_keyword_loc() is .Some(end) { end.start() } else { start + 1 }
+    let clause_text = checker.src[..std.num.min(closing, checker.src.len())]
+    if rn.cops.util.semicolon.after(clause_text, start, true) is .Some(semicolon) { semicolon + 1 } else { start }
+}
+
+/// The end of the Parser gem's `then` token after `start`: a `;`, or a `then`
+/// keyword after a `;` or a newline.
+priv fn Checker.whitequark_then(mut checker: Checker, start: u64) -> Option<u64> {
+    if checker.heredocs.is_none() { checker.heredocs = .Some(heredoc_bodies(checker.nodes)) }
+    let src = checker.src
+    let semicolon: Option<u64> = .None
+    let newline = false
+    let i = start
+    while i < src.len() {
+        match src[i] {
+            ' ' | '\t' | 0x0b | 0x0c | '\r' => i += 1
+            '\\' if src[i + 1..].starts_with(b"\n") => i += 2
+            '\\' if src[i + 1..].starts_with(b"\r\n") => i += 3
+            '#' => i = std.bytes.find_byte(src, i, src.len(), '\n')
+            '\n' => {
+                if semicolon.is_none() { newline = true }
+                i = checker.after_heredocs(i + 1)
+                if marker_at(src, i, b"=begin") { i = comment_end(src, i) }
+            }
+            ';' if semicolon.is_none() && !newline => {
+                i += 1
+                semicolon = .Some(i)
+            }
+            't' if src[i..].starts_with(b"then") && !(i + 4 < src.len() && is_word_byte(src[i + 4])) => return .Some(i + 4)
+            _ => break
+        }
+    }
+    semicolon
+}
+
+/// Pending heredoc bodies start on the line at `i`; where code resumes.
+priv fn Checker.after_heredocs(checker: Checker, i: u64) -> u64 {
+    let at = i
+    if checker.heredocs is .Some(bodies) {
+        let moved = true
+        while moved {
+            moved = false
+            for body in bodies {
+                if body.0 == at {
+                    at = body.1
+                    moved = true
+                    break
+                }
+            }
+        }
+    }
+    at
+}
+
+priv fn line_end(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len() && src[i] != '\n' { i += 1 }
+    i
+}
+
+/// Whether `marker` is at `i`, followed by space or the end of the source.
+priv fn marker_at(src: [u8], i: u64, marker: [u8]) -> bool {
+    let after = i + marker.len()
+    after <= src.len() && src[i..after] == marker && (after == src.len() || rn.cops.util.is_space(src[after]))
+}
+
+/// The end of the `=end` line of the `=begin` comment at `from`.
+priv fn comment_end(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len() {
+        i = line_end(src, i)
+        if i == src.len() { break }
+        i += 1
+        if marker_at(src, i, b"=end") { break }
+    }
+    line_end(src, i)
+}
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 0x80 }
+
+priv fn heredoc_bodies(nodes: rn.cops.nodes.NodeIndex) -> Vec<(u64, u64)> {
+    let bodies: Vec<(u64, u64)> = []
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        let .Some(heredoc) = rn.cops.util.heredoc.heredoc(nodes.node(id)) else { continue }
+        bodies.push((std.num.min(heredoc.body, heredoc.closing.start()), heredoc.closing.end()))
+    }
+    move bodies
+}

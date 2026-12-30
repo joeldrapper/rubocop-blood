@@ -1,0 +1,132 @@
+namespace rn.cops.layout_closing_heredoc_indentation
+
+pub const COP_NAME: str = "Layout/ClosingHeredocIndentation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutClosingHeredocIndentation), notes: "0 diffs incl. edits: spec corpus (11 files, 2 offenses), 4 edge files (43 offenses incl. CRLF, Latin-1, op-assign/csend/match_with_lvasgn parents) and all 10 corpus variants (858 offenses); -a/-A native autocorrect 0 diffs (edge and corpus)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let folds_regexps = config.parser_engine() == "parser_whitequark" && config.target_ruby_version() < 3.3
+    .Ok(.LayoutClosingHeredocIndentation(Box.new(Configured { folds_regexps })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// The Parser gem below Ruby 3.3 takes `/#{"a"}/` for a static regexp.
+    folds_regexps: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        if cop.check(id, nodes, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, id: u32, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let heredoc = rn.cops.util.heredoc.heredoc(nodes.node(id))?
+    let opening = heredoc.opening
+    if is_simple(opening.as_slice()) { return .None }
+    let closing_indent = indent_level(source, heredoc.closing.start())
+    let opening_indent = indent_level(source, opening.start())
+    if closing_indent == opening_indent { return .None }
+
+    let parent = cop.parent_send(id, nodes)
+    let is_argument = parent is .Some(send) && !send.from_receiver && !is_csend(nodes.node(send.id))
+    if parent is .Some(send) && (is_argument || send.from_receiver) {
+        let outermost = cop.outermost_send(send.id, nodes)
+        if indent_level(source, nodes.node(outermost).location().start()) == closing_indent { return .None }
+    }
+
+    let (begin, end) = heredoc.terminator()
+    let suffix = if is_argument { " or beginning of method definition" } else { "" }
+    let message = "`${stripped_line(source, begin)}` is not aligned with `${stripped_line(source, opening.start())}`${suffix}."
+    let replacement: Vec<u8> = Vec.filled(opening_indent, ' ')
+    source.buffer_bytes(begin + closing_indent, end, mut replacement)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)]))
+}
+
+/// `heredoc_type(node) == SIMPLE_HEREDOC`, where the type is what
+/// `/(<<[~-]?)['"`]?([^'"`]+)['"`]?/` captures first: `<<~''` is simple too, and
+/// `<<""`, which does not match, is not.
+priv fn is_simple(opening: [u8]) -> bool {
+    let squiggly = opening.len() > 2 && (opening[2] == '~' || opening[2] == '-')
+    has_name(opening, 2) && !(squiggly && has_name(opening, 3))
+}
+
+/// `/\G['"`]?[^'"`]/`
+priv fn has_name(opening: [u8], at: u64) -> bool {
+    if at >= opening.len() { return false }
+    if !is_quote(opening[at]) { return true }
+    at + 1 < opening.len() && !is_quote(opening[at + 1])
+}
+
+priv fn is_quote(b: u8) -> bool { b == '\'' || b == '"' || b == '`' }
+
+/// `indent_level` of the line that `byte` is on: its leading spaces.
+priv fn indent_level(source: rn.source.SourceFile, byte: u64) -> u64 {
+    let start = rn.cops.util.line_start_of(source, byte)
+    let end = start
+    while end < source.raw.len() && source.raw[end] == ' ' { end += 1 }
+    end - start
+}
+
+priv fn stripped_line(source: rn.source.SourceFile, byte: u64) -> str {
+    let line = rn.cops.util.line_at(source, rn.cops.util.line0(source, byte))
+    source.decode_bytes(rn.cops.util.lstrip(rn.cops.util.rstrip(line)))
+}
+
+/// The Prism node that holds a Parser `send` or `csend`.
+@derive(Copy)
+struct Send {
+    id: u32
+    /// The child it was found from is its receiver, not an argument.
+    from_receiver: bool
+}
+
+/// The `send` or `csend` that is a node's parent in Parser's tree.
+priv fn Configured.parent_send(cop: Configured, child: u32, nodes: rn.cops.nodes.NodeIndex) -> Option<Send> {
+    let id = nodes.parent(child)?
+    let in_arguments = nodes.kind(id) == .ArgumentsNode
+    if in_arguments { id = nodes.parent(id)? }
+    let node = nodes.node(id)
+    if node.as_call_node() is .Some(call) {
+        if cop.is_match_with_lvasgn(call) { return .None }
+        return .Some(Send { id, from_receiver: !in_arguments })
+    }
+    let writes = node.kind() is .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode | .CallTargetNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode | .IndexTargetNode
+    // The value of `a.b += 1` belongs to the assignment, the rest to `a.b`.
+    if writes && (in_arguments || child == id + 1) { .Some(Send { id, from_receiver: !in_arguments }) } else { .None }
+}
+
+/// Whether Parser has a `match_with_lvasgn` for the call: `=~` on a static
+/// regexp literal.
+priv fn Configured.is_match_with_lvasgn(cop: Configured, call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() { return false }
+    call.receiver() is .Some(receiver) && rn.shapes.static_regexp(receiver, cop.folds_regexps)
+}
+
+/// Climbs from a `send` as long as its parent is one.
+priv fn Configured.outermost_send(cop: Configured, id: u32, nodes: rn.cops.nodes.NodeIndex) -> u32 {
+    let outermost = id
+    // The parent of a call with a literal block is the `block`, and that of
+    // `a.b` in `a.b += 1` the assignment.
+    while nodes.node(outermost).as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_none() {
+        let .Some(parent) = cop.parent_send(outermost, nodes) else { break }
+        if is_csend(nodes.node(parent.id)) { break }
+        outermost = parent.id
+    }
+    outermost
+}
+
+/// Whether the `send` that a call, or an assignment to one, holds is a `csend`.
+pub fn is_csend(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return call.is_safe_navigation() }
+    if node.as_call_target_node() is .Some(target) { return target.is_safe_navigation() }
+    if node.as_call_operator_write_node() is .Some(write) { return write.is_safe_navigation() }
+    if node.as_call_or_write_node() is .Some(write) { return write.is_safe_navigation() }
+    node.as_call_and_write_node() is .Some(write) && write.is_safe_navigation()
+}

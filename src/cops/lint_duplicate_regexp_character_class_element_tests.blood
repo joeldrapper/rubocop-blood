@@ -1,0 +1,121 @@
+namespace rn.cops.lint_duplicate_regexp_character_class_element
+
+/// The repeated set members that `Regexp::Parser.parse(pattern, options:)`
+/// gives (`to_s`, `ts`, `ts + full_length`), or `None` when it raises.
+priv fn dups(pattern: [u8], extended: bool = false) -> Option<Vec<(Vec<u8>, u64, u64)>> {
+    let units = rp.Units.new(pattern.to_vec())
+    let sets = parse(units, extended)?
+    let found: Vec<(Vec<u8>, u64, u64)> = [(units.slice(it.from, it.to).to_vec(), it.begin, it.end) for it in rp.repeated(units, sets, [])]
+    found.sort_by_key({ element => (element.1, element.2) })
+    .Some(move found)
+}
+
+priv fn some(members: [([u8], u64, u64)]) -> Option<Vec<(Vec<u8>, u64, u64)>> { .Some([(it.0.to_vec(), it.1, it.2) for it in members]) }
+
+// Patterns of binary files, checked against the gem on binary strings.
+test "bytes that are not utf8" {
+    // Distinct lone bytes differ; equal ones repeat.
+    assert dups(b"[\xff\xfe]") == some([])
+    assert dups(b"[\xff\xff]a") == some([(b"\xff", 2, 3)])
+    // A UTF-8 sequence is one character...
+    assert dups(b"[\xc3\xa9\xc3\xa9]") == some([(b"\xc3\xa9", 2, 3)])
+    // ... a scanner character that is not UTF-8 counts its bytes.
+    assert dups(b"[\xed\xa0\x80\xed\xa0\x80a]") == some([(b"\xed\xa0\x80", 4, 7)])
+    // A lone byte outside a set is a scan error.
+    assert dups(b"\xff[aa]") == .None
+    assert dups(b"\\\xff[aa]") == some([(b"a", 4, 5)])
+    // A quantified literal run that is not UTF-8 raises.
+    assert dups(b"\xed\xa0\x80[aa]") == some([(b"a", 5, 6)])
+    assert dups(b"\xed\xa0\x80*[aa]") == .None
+    assert dups(b"[\\c\xff]") == .None
+    assert dups(b"(?<\xff>a)[aa]") == .None
+    // Supplementary-plane characters are characters like any other, and U+FFFD
+    // differs from a byte that is not UTF-8.
+    assert dups("[aa]\u{F0000}") == some([(b"a", 2, 3)])
+    assert dups("[\u{F0000}\u{F0000}]") == some([(b"\xf3\xb0\x80\x80", 2, 3)])
+    assert dups("[\u{F0000}\u{F0001}]") == some([])
+    assert dups("\u{F0000}*[aa]") == some([(b"a", 4, 5)])
+    assert dups(b"[\xef\xbf\xbd\xff]") == some([])
+    assert dups(b"[\xff\xef\xbf\xbd\xef\xbf\xbd]") == some([(b"\xef\xbf\xbd", 3, 4)])
+}
+
+test "basics" {
+    assert dups("[xyx]") == some([(b"x", 3, 4)])
+    assert dups("[0-9x0-9]") == some([(b"0-9", 5, 8)])
+    assert dups("[a-a]") == some([(b"a", 3, 4)])
+    assert dups("[aa&&b]") == some([])
+    assert dups("[\\0\\08]") == some([(b"\\0", 3, 5)])
+    assert dups("[[:foo:]]") == .None
+    assert dups("[\\p{Foo}aa]") == .None
+    assert dups("[\\p{Hira}aa]") == some([(b"a", 10, 11)])
+    // A quantified codepoint list shifts later offsets by 3.
+    assert dups("\\u{61 62}*[oo]") == some([(b"o", 15, 16)])
+    assert dups("a(?i)*[bb]") == .None
+    assert dups("(?im#[a-])[aa]") == some([(b"a", 12, 13)])
+    assert dups("\\k<-1>[aa]") == .None
+    assert dups("(a)\\k<-1>[aa]") == some([(b"a", 11, 12)])
+    assert dups("[\\x{41}aa]") == .None
+    assert dups("[\\C-\u{e9}aa]") == .None
+}
+
+// Random patterns, checked against regexp_parser 2.13.4.
+test "matches regexp parser" {
+    let cases: [(view str, bool, Option<[(view str, u64, u64)]>)] = [
+        ("\\081\\ey[:alpha]xbあxb--\\z", true, .Some([("a", 13, 14)])),
+        ("[\\K\\^xxx\\^\\p{^Greek}]", false, .Some([("x", 6, 7), ("x", 7, 8), ("\\^", 8, 10)])),
+        ("-a[:word:]a", false, .Some([(":", 8, 9)])),
+        ("[1\\u{41 42}a\\k<n>\\p{a!}\\&\\w\\p{^Greek}\\A\\p{Alpha}]", false, .Some([("a", 20, 21)])),
+        ("[\\p{In_Basic_Latin}\\C-a(?!(?#c)]", true, .Some([("(", 26, 27), ("?", 27, 28)])),
+        ("[-(?x:2-\\M-\\caa\\-ax\\c{}\\P{l}-^]", false, .Some([("a", 17, 18), ("x", 18, 19)])),
+        ("b-- \\[c1-y\\n[\\p{Alpha}a", false, .None),
+        ("[\\p{L}\\u{41 42}(?<>b\\c\\M-ac2\\M-\\ca\\B", false, .None),
+        ("2c{}y\\. bb[:alpha]ca1b", false, .Some([("a", 16, 17)])),
+        ("^b]aaé[:word:]xya*?y\\u0041b]", false, .Some([(":", 12, 13)])),
+        ("b\\k<1>[:alpha]]", false, .Some([("a", 12, 13)])),
+        ("\\M-\\ca[:^digit:]\\p{^Greek}]", false, .Some([("i", 12, 13), (":", 14, 15)])),
+        ("[\\07\\M-\\C-a\\ea(?x:a{12]", false, .Some([("a", 18, 19)])),
+        ("[あ\\u{41}cxc(?:x]", false, .Some([("c", 10, 11), ("x", 14, 15)])),
+        ("[[:word:]-[[:alpha:]\\k<n>++\\x4\\K-{a😀{}]", false, .None),
+        ("-\\M-\\ca^(?=-&&", true, .None),
+        ("(?#c)[a-z0-9a-z]", false, .Some([("a-z", 12, 15)])),
+        ("(?x)[\\w\\w]\\ \\C-a{,}(?-x)a-b\\k<n>é](?<!a)", false, .Some([("\\w", 7, 9)])),
+        ("[a\\-a]a-\\u{62}\\9", true, .Some([("a", 4, 5)])),
+        ("[\\]](?=)[a-b-c]{,2}[aa]", true, .Some([("a", 21, 22)])),
+        ("[\\n\\n]?[a-z0-9a-z]#c\\n)\\xE3\\x81\\x82(?(<1>)(", true, .Some([("\\n", 3, 5), ("a-z", 14, 17)])),
+        ("[\\-\\-]é", true, .Some([("\\-", 3, 5)])),
+        ("\\#\\ [", false, .None),
+        ("\\R(?('n')]\\uZZ(?'n'\\g<n>(?('n')(?-x)", true, .None),
+        ("{é😀(?a)[\\d\\d]\\t", false, .Some([("\\d", 10, 12)])),
+        ("\\cA(?#)][ああ]&&]", true, .Some([("あ", 10, 11)])),
+        ("\\0[aa]", true, .Some([("a", 4, 5)])),
+        ("[éé]\\x7Fa-\\u{62}[[a][a]]", true, .Some([("é", 2, 3), ("[a]", 20, 23)])),
+        ("[aa]a-b\\p{Hira}", false, .Some([("a", 2, 3)])),
+        ("[aa](?-x)\\G", false, .Some([("a", 2, 3)])),
+        ("\\h(?(0)\\u{61 62 63}{2}(?(+1)", false, .None),
+        ("(?-x)(?<1n>\\(?<-n>(?(-1)", true, .None),
+        ("[\\B\\s|\\p{L}]?-[:^alpha:]\\S\\1", true, .Some([("a", 21, 22), (":", 22, 23)])),
+        ("[\\A{2}\\u{61}\\[\\]\\u0061(?-x:{2}^|]", true, .Some([("{", 27, 28), ("2", 28, 29), ("}", 29, 30)])),
+        ("[\\.\\t\\K[\\@\\A]\\t)]", false, .Some([("\\t", 13, 15)])),
+        ("[\\X\\X]", false, .Some([("\\X", 3, 5)])),
+        ("[:^alpha:]-]あ[:alpha:]\\1\\z&\\01]]", false, .Some([("a", 7, 8), (":", 8, 9), ("a", 19, 20), (":", 20, 21)])),
+        ("[:alpha:]#\\n\\u{61 62}*\\q\\é\\\\\\a\\u{61 62}\\-?&&]\\.[:alpha:]", true, .Some([("a", 6, 7), (":", 7, 8)])),
+        ("(?x:[]\\t\\é[:alpha:]]", true, .None),
+        ("\\x61\\K[[\\r[^]\\R[\\h ]", false, .None),
+        ("[-]\\u0061[:alpha:][:alpha:]\\A", false, .Some([("a", 15, 16), (":", 16, 17), ("a", 24, 25), (":", 25, 26)])),
+        ("[)\\X\\.-][:alpha:]]]", true, .Some([("a", 14, 15), (":", 15, 16)])),
+        ("[\\G\\-$$^\\[\\[\\véb\\z\\X]", false, .Some([("\\[", 9, 11)])),
+        ("#\\b\\f[:alpha:]-é+", false, .Some([("a", 11, 12), (":", 12, 13)])),
+        ("[\\[$$\\v\\\\\\p{L} \\p{L}\\S\\S(\\v[^]][^]]\\X]", false, .Some([("\\p{L}", 14, 19), ("\\S", 21, 23), ("\\v", 24, 26)])),
+        ("[[]\\d(?x:[:alpha:](?x)\\e(?x:\\M-aa\\\\\\t😀+\\01 &]", true, .Some([("(", 18, 19), ("?", 19, 20), ("x", 20, 21), ("(", 24, 25), ("?", 25, 26), ("x", 26, 27), (":", 27, 28)])),
+        ("[\\@(?x:\\u{61 62}&&](?x:\n\\R[:alpha:]\\b[:^alpha:]]", true, .None),
+        ("[\\]\\1](\\té{2}?(?-x:[]\\b]", true, .None),
+    ]
+    for (pattern, extended, expected) in cases {
+        let found = dups(pattern, extended)
+        let .Some(members) = expected else {
+            assert found.is_none()
+            continue
+        }
+        assert found == .Some([(std.bytes.of_str(it.0), it.1, it.2) for it in members])
+    }
+}

@@ -1,0 +1,649 @@
+/// What upstream's parser makes of a file, as far as Prism's parse and the
+/// text tell: whether it reads the file as Prism does, and whether it
+/// accepts it. A doubt sends the file to the Ruby bridge.
+namespace rn.runner.syntax
+
+/// Whether the Parser gem's grammar for the target version may read `raw`
+/// into a different tree than Prism's, so that native cops would not see
+/// what upstream's cops see. The file then runs every cop in the bridge.
+///
+/// Below Ruby 3.2, Parser reads a numbered parameter followed by a space
+/// and `[` (`_1 [0]`) as a call of a method `_1` with an array argument,
+/// where Prism (and Parser from 3.2) reads an index into the parameter.
+/// A textual match is enough: a false positive only costs a bridge call.
+///
+/// Under the Parser gem (`parser_whitequark`, at any target version),
+/// a constant has an ASCII uppercase initial: a name Prism reads as a
+/// constant because it starts with a non-ASCII uppercase letter (`Ñ`,
+/// `A::Ñ`, `rescue => Ñ`, `class Ñ`) is an identifier to Parser, a local
+/// variable or a method call (or a syntax error). See
+/// [non_ascii_constant].
+///
+/// The Parser gem's lexer also starts the data section only at an
+/// `__END__` line that no line continuation reaches: after `foo` and a
+/// backslash, it reads `__END__` as a method call and keeps parsing, where
+/// Prism stops.
+///
+/// And it reads `#$-1` (`$-` and a digit) in a string, symbol, regexp or
+/// command as an interpolated global variable, where Prism keeps the text
+/// ([dash_digit_global]).
+pub fn parser_reads_differently(plan: rn.runner.selection.ConfigPlan, raw: [u8], parse: prism.Tree) -> bool {
+    (plan.target_ruby < 3.2 && spaced_numbered_param_index(raw))
+        || (plan.whitequark && (non_ascii_constant(raw, parse) || continued_end_marker(raw) || dash_digit_global(raw)))
+}
+
+/// Where `needle` next is, from `from` on.
+priv fn find(raw: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    let at = std.bytes.find(raw, from, raw.len(), needle)
+    if at < raw.len() { .Some(at) } else { .None }
+}
+
+/// `#$-` and a digit anywhere (in a single-quoted string or a comment too,
+/// which only sends a file to the bridge that didn't need it).
+pub fn dash_digit_global(raw: [u8]) -> bool {
+    let from: u64 = 0
+    while find(raw, from, b"#\x24-") is .Some(at) {
+        from = at + 3
+        if from < raw.len() && std.text.is_ascii_digit(raw[from]) { return true }
+    }
+    false
+}
+
+const CONSTANTS: [prism.Kind; 8] = [
+    prism.Kind.ConstantReadNode, prism.Kind.ConstantWriteNode, prism.Kind.ConstantTargetNode, prism.Kind.ConstantOperatorWriteNode,
+    prism.Kind.ConstantAndWriteNode, prism.Kind.ConstantOrWriteNode, prism.Kind.ConstantPathNode, prism.Kind.ConstantPathTargetNode,
+]
+
+/// Whether Prism's tree for `raw` has a constant whose name starts with a
+/// non-ASCII character. A name's bytes are in the file's own encoding,
+/// and in every encoding a Ruby file may have (ASCII-compatible, UTF-8,
+/// Latin-1, Shift_JIS, ...) a non-ASCII character starts with a byte from
+/// 0x80 up. Only Prism's constants matter: a name with a non-ASCII initial
+/// that Prism calls a local variable or method (`é`) is one to Parser too.
+/// The tree, not the text, decides, since such names may be in strings
+/// or comments; a file without any byte from 0x80 up has none.
+pub fn non_ascii_constant(raw: [u8], parse: prism.Tree) -> bool {
+    if std.bytes.find_non_ascii(raw, 0, raw.len()) == raw.len() { return false }
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(parse)
+    for id in nodes.ids_of_any(CONSTANTS) {
+        if constant_name(nodes.node(id)) is .Some(name) {
+            let bytes = name.as_slice()
+            if !bytes.is_empty() && bytes[0] >= 0x80 { return true }
+        }
+    }
+    false
+}
+
+priv fn constant_name(node: prism.Node) -> Option<prism.ConstantId> {
+    if node.as_constant_read_node() is .Some(n) { return .Some(n.name()) }
+    if node.as_constant_write_node() is .Some(n) { return .Some(n.name()) }
+    if node.as_constant_target_node() is .Some(n) { return .Some(n.name()) }
+    if node.as_constant_operator_write_node() is .Some(n) { return .Some(n.name()) }
+    if node.as_constant_and_write_node() is .Some(n) { return .Some(n.name()) }
+    if node.as_constant_or_write_node() is .Some(n) { return .Some(n.name()) }
+    if node.as_constant_path_node() is .Some(n) { return n.name() }
+    if node.as_constant_path_target_node() is .Some(n) { return n.name() }
+    .None
+}
+
+/// An `__END__` line right after a line ending in a backslash.
+pub fn continued_end_marker(raw: [u8]) -> bool {
+    let from: u64 = 0
+    while find(raw, from, b"\n__END__") is .Some(at) {
+        from = at + 1
+        let rest = raw[at + 8..]
+        let ends_line = rest.is_empty() || std.bytes.starts_with(rest, b"\n") || std.bytes.starts_with(rest, b"\r\n")
+        if ends_line && (std.bytes.ends_with(raw[..at], b"\\") || std.bytes.ends_with(raw[..at], b"\\\r")) { return true }
+    }
+    false
+}
+
+priv fn word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 0x80 }
+
+/// `_1`..`_9` (not part of a longer name), then Parser's horizontal
+/// whitespace (space, tab, CR, form feed, vertical tab) or
+/// backslash-newlines, then `[`.
+pub fn spaced_numbered_param_index(raw: [u8]) -> bool {
+    let n = raw.len()
+    let from: u64 = 0
+    while std.bytes.find_byte_opt(raw[from..], '_') is .Some(off) {
+        let at = from + off
+        from = at + 1
+        if at > 0 && (word(raw[at - 1]) || raw[at - 1] == '$' || raw[at - 1] == '@') { continue }
+        if at + 1 >= n || raw[at + 1] < '1' || raw[at + 1] > '9' { continue }
+        let j = at + 2
+        if j < n && word(raw[j]) { continue }
+        let start = j
+        while j < n {
+            let c = raw[j]
+            if c == ' ' || c == '\t' || c == '\r' || c == 12 || c == 11 {
+                j += 1
+            } else if std.bytes.starts_with(raw[j..], b"\\\n") {
+                j += 2
+            } else if std.bytes.starts_with(raw[j..], b"\\\r\n") {
+                j += 3
+            } else {
+                break
+            }
+        }
+        if j > start && j < n && raw[j] == '[' { return true }
+    }
+    false
+}
+
+/// What upstream's parser (Prism, at the config's target version) makes of
+/// a file, when the runner can tell.
+pub enum SyntaxVerdict {
+    /// No syntax errors: upstream runs every cop.
+    Clean
+    /// Prism's errors, as `Lint/Syntax` reports them (byte ranges into the
+    /// raw source): upstream runs no other cop.
+    Invalid(Vec<rn.cops.lint_syntax.SyntaxOffense>)
+    /// Upstream's parser decides (the bridge), for the reason given (shown
+    /// by `RUBOCOP_NATIVE_STATS`).
+    Unknown(str)
+}
+
+/// Parses the file as upstream's parser does when that is Prism. Only for
+/// a plain Ruby file: with a plugin or required feature loaded, only `.rb`
+/// files count (`core_ruby`), since a plugin may turn other files into Ruby
+/// first (rubocop-md does). `tree` is the file's parse for the newest Ruby,
+/// which serves when an older one cannot differ.
+pub fn prism_syntax(plan: rn.runner.selection.ConfigPlan, core_ruby: bool, src: rn.source.SourceFile, tree: prism.Tree, mut profile: rn.runner.profile.Profile) -> SyntaxVerdict needs { prism.C, rx.Cache, std.sys.Clock, std.sys.Env } {
+    let old_target: Option<u32> = .None
+    if plan.prism_version.is_none() {
+        match old_syntax_target(plan) {
+            .Ok(t) => { old_target = .Some(t) }
+            .Err(why) => return .Unknown(why.clone())
+        }
+    }
+    let version = plan.prism_version ?? prism.Version.CRuby3_3
+    if plan.extensions && !core_ruby { return .Unknown("a plugin may preprocess the file") }
+    // Parser's buffer re-encodes a file by its encoding magic comment
+    // (`recognize_encoding`: the first line, or the second after a
+    // shebang). A comment naming UTF-8 itself (`# encoding: utf-8`, a BOM)
+    // changes nothing: the buffer stays the same bytes and Prism gets the
+    // same options. Other encodings: `other_encoding_syntax`.
+    match rn.source.encodings.recognize_encoding(src.raw) {
+        .Ok(.None) => {}
+        .Ok(.Some(e)) => {
+            if e != rn.source.encodings.Encoding.UTF_8 {
+                if old_target.is_some() { return .Unknown("the Parser gem reads it in the encoding its magic comment names") }
+                return other_encoding_syntax(version, src.raw, e, mut profile)
+            }
+        }
+        .Err(_) => return .Unknown("its magic comment names an unknown encoding")
+    }
+    if src.encoding() != rn.source.encodings.Encoding.UTF_8 { return .Unknown("its source isn't UTF-8") }
+    // Prism parses Parser's `Buffer#source`, with CRLF turned into LF.
+    let normalized = src.buffer_source()
+    if normalized.is_none() && parses_alike(tree, src.raw) { return clean_verdict(tree, src.raw, old_target) }
+    let buffer: [u8] = match normalized { .Some(n) => n.0, .None => src.raw }
+    // `Prism::Translation::Parser#prism_options` (and rubocop-ast's
+    // `PrismParser`): UTF-8 source, `partial_script: true`.
+    let t0 = profile.start()
+    let result = prism.parse_with_options(buffer, prism.Options.default().version(version).encoding("UTF-8").encoding_locked(true).partial_script(true).build())
+    profile.charge(PARSE, t0)
+    if !result.error_list.is_empty() {
+        if old_target.is_some() { return .Unknown("Prism rejects it at Ruby 3.3") }
+        if rn.cops.lint_syntax.prism_offenses(buffer, version, plan.target_ruby) is .Some(offenses) {
+            if !offenses.is_empty() {
+                if normalized is .Some(n) {
+                    return .Invalid([rn.cops.lint_syntax.SyntaxOffense { begin: n.1[o.begin].to_u64(), end: n.1[o.end].to_u64(), message: o.message.clone() } for o in offenses])
+                }
+                return .Invalid(offenses.clone())
+            }
+        }
+        return .Unknown("Prism reports a syntax error the runner can't word natively")
+    }
+    clean_verdict(result, buffer, old_target)
+}
+
+/// The verdict on a file Prism accepts, at `old_target` when the Parser gem
+/// reads it.
+priv fn clean_verdict(tree: prism.Tree, raw: [u8], old_target: Option<u32>) -> SyntaxVerdict needs { rx.Cache } {
+    if old_target is .Some(target) {
+        match rn.runner.old_syntax.required(tree.node(), raw) {
+            .Ok(version) => if version > target { return .Unknown("it has syntax newer than the target Ruby") }
+            .Err(why) => return .Unknown(why.clone())
+        }
+    }
+    regexp_verdict(tree, false)
+}
+
+/// Whether Prism, having made `tree` of `raw` as the newest Ruby without an
+/// error, makes the same of it as Ruby 3.3 and up. Newer Rubies mostly reject
+/// more; here is all that they accept or read otherwise, with some of what
+/// looks like it:
+///
+/// - `it` (3.4) and circular default arguments, `def f(a = a)` (3.4);
+/// - a line starting with `&&`, `||`, `and` or `or` (4.0);
+/// - an endless method whose body is a command, as an argument (4.0);
+/// - a trailing comma in a method's parameters, and `&nil` (4.1);
+/// - a `begin` with `rescue` and `else` as a value (4.1).
+pub fn parses_alike(tree: prism.Tree, raw: [u8]) -> bool {
+    if !tree.utf8 || !tree.error_list.is_empty() { return false }
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    for kind in ONLY_NEWER { if !nodes.ids_of(kind).is_empty() { return false } }
+    !std.slice.any(nodes.ids_of(.AndNode), { id => nodes.node(id).as_and_node() is .Some(node) && starts_line(raw, node.operator_loc().start()) })
+        && !std.slice.any(nodes.ids_of(.OrNode), { id => nodes.node(id).as_or_node() is .Some(node) && starts_line(raw, node.operator_loc().start()) })
+        && !std.slice.any(nodes.ids_of(.DefNode), { id => nodes.node(id).as_def_node() is .Some(node) && (node.equal_loc().is_some() || ends_in_comma(raw, node)) })
+        && !std.slice.any(nodes.ids_of(.BeginNode), { id => nodes.node(id).as_begin_node() is .Some(node) && node.rescue_clause().is_some() && node.else_clause().is_some() })
+        && !std.slice.any(nodes.ids_of(.OptionalParameterNode), { id => nodes.node(id).as_optional_parameter_node() is .Some(node) && mentions(node.value(), node.name()) })
+        && !std.slice.any(nodes.ids_of(.OptionalKeywordParameterNode), { id => nodes.node(id).as_optional_keyword_parameter_node() is .Some(node) && mentions(node.value(), node.name()) })
+}
+
+const ONLY_NEWER: [prism.Kind; 3] = [prism.Kind.ItLocalVariableReadNode, prism.Kind.ItParametersNode, prism.Kind.NoBlockParameterNode]
+
+priv fn starts_line(raw: [u8], at: u64) -> bool {
+    let i = at
+    while i > 0 && raw[i - 1] != '\n' && rn.cops.util.is_space(raw[i - 1]) { i -= 1 }
+    i == 0 || raw[i - 1] == '\n'
+}
+
+/// Whether a comma follows the last of a method's parameters. A comment after
+/// them may hold one too, which only costs a parse.
+priv fn ends_in_comma(raw: [u8], def: prism.DefNode) -> bool {
+    if def.parameters() is .Some(parameters) && def.rparen_loc() is .Some(closing) {
+        return std.bytes.find_byte_opt(raw[parameters.location().end()..closing.start()], ',').is_some()
+    }
+    false
+}
+
+priv fn mentions(value: prism.Node, name: prism.ConstantId) -> bool { find(value.location().as_slice(), 0, name.as_slice()).is_some() }
+
+const PARSE: str = "(Prism parse for Lint/Syntax)"
+
+/// The target (see [rn.runner.old_syntax]) when upstream parses with the
+/// Parser gem at a target this runner decides syntax for natively.
+priv fn old_syntax_target(plan: rn.runner.selection.ConfigPlan) -> Result<u32, str> {
+    if !plan.whitequark { return .Err("upstream parses with an engine the runner doesn't check") }
+    let target = rn.runner.old_syntax.target(plan.target_ruby)
+    if target < rn.runner.old_syntax.OLDEST || target >= 33 {
+        return .Err("upstream parses with the Parser gem at a target the runner doesn't check")
+    }
+    .Ok(target)
+}
+
+/// `Clean` unless [tree_doubt] doubts a regexp or symbol in the tree.
+priv fn regexp_verdict(tree: prism.Tree, binary: bool) -> SyntaxVerdict needs { rx.Cache } {
+    match tree_doubt(tree, binary) {
+        .None => .Clean
+        .Some(why) => .Unknown(why.clone())
+    }
+}
+
+priv fn without_crlf(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        if b[i] == '\r' && i + 1 < b.len() && b[i + 1] == '\n' { continue }
+        out.push(b[i])
+    }
+    out
+}
+
+/// [prism_syntax] for a file whose magic comment names an encoding other
+/// than UTF-8. Parser's buffer (`reencode_string`) transcodes it to UTF-8,
+/// except a binary one, which stays binary; Prism then parses the UTF-8
+/// buffer with its encoding locked, or the binary one reading the magic
+/// comment itself (`prism_options` passes `encoding: false` only for
+/// non-binary buffers). The same parse here answers only `Clean`: the error
+/// positions of a transcoded buffer would need mapping back, so a file with
+/// errors goes to Ruby, as does one in an encoding native code can't
+/// transcode exactly (UTF8-MAC, UTF-16, ...) and, for binary files, one with
+/// any regexp or symbol (they compile in the source's encoding upstream).
+priv fn other_encoding_syntax(version: prism.Version, raw: [u8], enc: rn.source.encodings.Encoding, mut profile: rn.runner.profile.Profile) -> SyntaxVerdict needs { prism.C, rx.Cache, std.sys.Clock } {
+    let options = prism.Options.default().version(version).partial_script(true)
+    let buffer: Vec<u8> = []
+    if enc.is_binary() {
+        buffer = without_crlf(raw)
+    } else if enc.transcodes() {
+        let .Some(utf8) = enc.to_utf8(raw) else {
+            return .Unknown("its magic comment names ${enc.name}, and the file isn't valid ${enc.name}")
+        }
+        buffer = without_crlf(utf8)
+        options = options.encoding("UTF-8").encoding_locked(true)
+    } else {
+        return .Unknown("its magic comment names ${enc.name}, which the runner can't transcode")
+    }
+    let t0 = profile.start()
+    let result = prism.parse_with_options(buffer, options.build())
+    profile.charge(PARSE, t0)
+    if !result.error_list.is_empty() {
+        return .Unknown("its magic comment names ${enc.name}, and Prism reports a syntax error")
+    }
+    match tree_doubt(result, enc.is_binary()) {
+        .Some(why) => .Unknown("its magic comment names ${enc.name}, and ${why}")
+        .None => .Clean
+    }
+}
+
+const REGEXPS: [prism.Kind; 2] = [prism.Kind.RegularExpressionNode, prism.Kind.MatchLastLineNode]
+
+/// rubocop-ast's `PrismCompiler#check_regexp`: a regexp literal without
+/// interpolation that `Regexp.new` rejects is a syntax error (`Lint/Syntax`)
+/// although Prism accepts it. Only a doubt is needed here, since the file
+/// then goes to the bridge and upstream's parser decides: escapes Ruby
+/// preprocesses before Onigmo sees the source (`\M-`, `\C-`, `\c`, bytes
+/// over 0x7F, octal escapes from `\200` up, which include the invalid
+/// `\400`-`\777`, an escaped multibyte character), `\p{...}` properties
+/// and look-behinds (Onigmo's rules and tables differ from Oniguruma's),
+/// and any regexp with the `n`, `e` or `s` flag count as doubts.
+///
+/// A regexp whose interpolations are all string literals is compiled by
+/// upstream's parsers too (`/#{"("}/` is a syntax error), which can't be
+/// checked here.
+///
+/// Not a regexp, but a doubt of the same kind: a symbol whose value is not
+/// valid UTF-8 that Prism accepts (an element of `%I[\xe9]`) makes the AST
+/// builder's `String#to_sym` raise `EncodingError`, which upstream reports
+/// as `Lint/Syntax` ("Invalid symbol in encoding utf-8 ..."). (Prism itself
+/// rejects `:"\xe9"`.)
+///
+/// In a `binary` source every regexp and symbol is a doubt. Returns the
+/// first one found, worded for `RUBOCOP_NATIVE_STATS`.
+pub fn tree_doubt(tree: prism.Tree, binary: bool) -> Option<str> needs { rx.Cache } {
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    for id in nodes.ids_of_any(REGEXPS) {
+        if binary { return .Some("a regexp in a binary file compiles in that encoding") }
+        let node = nodes.node(id)
+        if node.as_regular_expression_node() is .Some(n) {
+            let doubt = regexp_doubt(n.content_loc().as_slice(), n.is_extended(), n.is_ascii_8bit() || n.is_euc_jp() || n.is_windows_31j())
+            if doubt.is_some() { return doubt }
+        } else if node.as_match_last_line_node() is .Some(n) {
+            let doubt = regexp_doubt(n.content_loc().as_slice(), n.is_extended(), n.is_ascii_8bit() || n.is_euc_jp() || n.is_windows_31j())
+            if doubt.is_some() { return doubt }
+        }
+    }
+    for id in nodes.ids_of(prism.Kind.InterpolatedRegularExpressionNode) {
+        if nodes.node(id).as_interpolated_regular_expression_node() is .Some(n) && rn.runner.old_syntax.only_literals(n.parts().iter()) {
+            return .Some("a regexp interpolating only literals")
+        }
+    }
+    for id in nodes.ids_of(prism.Kind.InterpolatedMatchLastLineNode) {
+        if nodes.node(id).as_interpolated_match_last_line_node() is .Some(n) && rn.runner.old_syntax.only_literals(n.parts().iter()) {
+            return .Some("a regexp interpolating only literals")
+        }
+    }
+    for id in nodes.ids_of(prism.Kind.SymbolNode) {
+        if binary { return .Some("a symbol in a binary file") }
+        if nodes.node(id).as_symbol_node() is .Some(n) && !std.bytes.is_valid_utf8(n.unescaped()) {
+            return .Some("a symbol that isn't valid UTF-8")
+        }
+    }
+    .None
+}
+
+/// Whether a range operator, not a `-` ending the class, is at `at`.
+priv fn dash_follows(content: [u8], at: u64) -> bool {
+    at < content.len() && content[at] == '-' && !(at + 1 < content.len() && content[at + 1] == ']') && !std.bytes.starts_with(content[at + 1..], b"&&")
+}
+
+/// Why Ruby might reject a regexp literal Oniguruma accepts, if it might.
+priv fn regexp_doubt(content: [u8], extended: bool, other_encoding: bool) -> Option<str> needs { rx.Cache } {
+    // The `n`, `e` and `s` flags change the encoding Ruby compiles in
+    // (an escaped `é` in a `/n` regexp is an error); Oniguruma is never
+    // told, so any such regexp is a doubt.
+    if other_encoding { return .Some("a regexp with the n, e or s flag") }
+    if lookbehind_doubt(content, extended, inline_extended(content)) { return .Some("a regexp with a look-behind Ruby may reject") }
+    let doubt = class_doubt(content)
+    if doubt.is_some() { return doubt }
+    let .Ok(text) = try std.text.from_utf8_slice(content) else { return .Some("a regexp that isn't valid UTF-8") }
+    if inverted_interval(content) || rx.compile(text, if extended { 2 } else { 0 }).is_err() {
+        return .Some("a regexp Oniguruma rejects, which Ruby's Onigmo may accept")
+    }
+    .None
+}
+
+const TYPE_IN_RANGE: str = "a regexp with a character type as a range end"
+
+/// A doubt about an escape or a character class.
+///
+/// Onigmo rejects a character type (`\w`, `\p{L}`, `[:alpha:]`) as
+/// either end of a range: `[\w-a]` and `[a-\w]` are errors, `[\w-]`
+/// and `[-\w]` are not. Oniguruma accepts some of these. A nested class
+/// counts too (Onigmo takes most, but a doubt only costs a bridge trip).
+priv fn class_doubt(content: [u8]) -> Option<str> {
+    // How many classes are open, whether the next item is the innermost
+    // one's first (where `]` and `-` are literal), and whether the item
+    // before was a `-` that can start a range.
+    let depth: u64 = 0
+    let first = false
+    let after_dash = false
+    let i: u64 = 0
+    while i < content.len() {
+        let c = content[i]
+        if c == '\\' {
+            let escape = match read_escape(content, i) {
+                .Ok(read) => read
+                .Err(doubt) => return .Some(doubt.clone())
+            }
+            if depth > 0 && escape.is_type && (after_dash || dash_follows(content, escape.end)) { return .Some(TYPE_IN_RANGE) }
+            after_dash = false
+            first = false
+            i = escape.end
+            continue
+        }
+        i += 1
+        if c == '[' {
+            if depth > 0 && after_dash { return .Some(TYPE_IN_RANGE) }
+            depth += 1
+            if i < content.len() && content[i] == '^' { i += 1 }
+            first = true
+            after_dash = false
+        } else if depth > 0 {
+            if c == ']' && !first {
+                depth -= 1
+                if depth > 0 && dash_follows(content, i) { return .Some(TYPE_IN_RANGE) }
+                after_dash = false
+            } else {
+                after_dash = c == '-' && !first
+            }
+            first = false
+        }
+    }
+    .None
+}
+
+/// An escape in a regexp.
+@derive(Copy)
+priv struct Escape {
+    /// Where it ends.
+    end: u64
+    /// It stands for a character type (`\w`, `\p{L}`).
+    is_type: bool
+}
+
+/// The escape at `content[i]`, or a doubt about it.
+priv fn read_escape(content: [u8], i: u64) -> Result<Escape, str> {
+    let end = i + 2
+    if end > content.len() { return .Ok(Escape { end, is_type: false }) }
+    let b = content[i + 1]
+    if b >= 0x80 { return .Err("a regexp escaping a non-ASCII character") }
+    let digits = content[end..]
+    match b {
+        'M' | 'C' | 'c' => .Err("a regexp with a control or meta escape")
+        // Oniguruma's Unicode tables are newer than Ruby's, so it knows
+        // property names Ruby rejects; only long-standing names count as
+        // known.
+        'p' | 'P' => match known_property_end(content, i) {
+            .Some(close) => .Ok(Escape { end: close, is_type: true })
+            .None => .Err("a regexp with a \\p{...} property Ruby may not know")
+        }
+        'x' if !digits.is_empty() && std.text.is_ascii_hexdigit(digits[0]) && digits[0] >= '8' => .Err("a regexp with a \\x escape over 0x7F")
+        _ if b >= '2' && b <= '7' && digits.len() >= 2 && is_octal(digits[0]) && is_octal(digits[1]) => .Err("a regexp with an octal escape over 0x7F")
+        'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'h' | 'H' => .Ok(Escape { end, is_type: true })
+        _ => .Ok(Escape { end, is_type: false })
+    }
+}
+
+priv fn is_octal(b: u8) -> bool { b >= '0' && b <= '7' }
+
+priv fn number(re: [u8], mut i: u64) -> Option<u64> {
+    let start = i
+    let n: u64 = 0
+    while i < re.len() && std.text.is_ascii_digit(re[i]) {
+        n = std.num.min(n, 1000000000000) * 10 + (re[i] - '0').to_u64()
+        i += 1
+    }
+    if i > start { .Some(n) } else { .None }
+}
+
+/// A `{n,m}` quantifier with `n > m` outside a character class, which
+/// Onigmo rejects ("upper is smaller than lower in repeat range") and
+/// Oniguruma accepts.
+priv fn inverted_interval(re: [u8]) -> bool {
+    let i: u64 = 0
+    let class: u64 = 0
+    while i < re.len() {
+        let c = re[i]
+        if c == '\\' {
+            i += 1
+        } else if c == '[' {
+            class += 1
+        } else if c == ']' && class > 0 {
+            class -= 1
+        } else if c == '{' && class == 0 {
+            let j = i + 1
+            if number(re, mut j) is .Some(low) && j < re.len() && re[j] == ',' {
+                j += 1
+                if number(re, mut j) is .Some(up) && j < re.len() && re[j] == '}' && low > up { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Properties Ruby has known for long, as [known_property_end] spells them.
+const KNOWN_PROPERTIES: str = " l lu ll lt lm lo lc m mn mc me n nd nl no p pc pd ps pe pi pf po s sm sc sk so z zs zl zp c cc cf cs co cn letter uppercaseletter lowercaseletter titlecaseletter modifierletter otherletter casedletter mark nonspacingmark spacingmark enclosingmark combiningmark number decimalnumber letternumber othernumber punctuation connectorpunctuation dashpunctuation openpunctuation closepunctuation initialpunctuation finalpunctuation otherpunctuation symbol mathsymbol currencysymbol modifiersymbol othersymbol separator spaceseparator lineseparator paragraphseparator other control format surrogate privateuse unassigned alnum alpha ascii blank cntrl digit graph lower print punct space upper xdigit word any assigned alphabetic lowercase uppercase whitespace math emoji latin greek cyrillic armenian hebrew arabic syriac thaana devanagari bengali gurmukhi gujarati oriya tamil telugu kannada malayalam sinhala thai lao tibetan myanmar georgian hangul ethiopic cherokee canadianaboriginal ogham runic khmer mongolian hiragana katakana bopomofo han yi common inherited unknown "
+
+/// For `\p{name}` or `\P{name}` at `content[i]`, the index after the `}`
+/// when Ruby has known the property for long (general categories, POSIX
+/// classes, a few binary properties and the oldest scripts), spelled any
+/// way Onigmo accepts (case, spaces, `_` and `-` ignored; `^` negates).
+priv fn known_property_end(content: [u8], i: u64) -> Option<u64> {
+    if i + 2 >= content.len() || content[i + 2] != '{' { return .None }
+    let .Some(size) = std.bytes.find_byte_opt(content[i + 3..], '}') else { return .None }
+    let close = i + 3 + size
+    let from = i + 3
+    if from < close && content[from] == '^' { from += 1 }
+    if from == close || content[from] == ' ' || content[close - 1] == ' ' { return .None }
+    let norm: Vec<u8> = [' ']
+    for b in content[from..close] {
+        if b == ' ' || b == '_' || b == '-' { continue }
+        if !std.text.is_ascii_alnum(b) { return .None }
+        norm.push(std.text.ascii_lower(b))
+    }
+    if norm.len() == 1 { return .None }
+    norm.push(' ')
+    if find(KNOWN_PROPERTIES, 0, norm).is_some() { .Some(close + 1) } else { .None }
+}
+
+/// Onigmo only takes a look-behind (`(?<=...)`, `(?<!...)`) whose
+/// alternatives each match a fixed number of characters, with fewer
+/// constructs than Oniguruma allows (`(?<=a*)` and `(?<=\z)` are errors in
+/// Ruby). A look-behind made only of plain characters, character classes,
+/// character types and anchors other than `\z`/`\Z`, without groups or
+/// quantifiers, is one Onigmo takes; any other is a doubt. In a regexp
+/// with the `x` flag, whitespace and `#` comments are skipped; one with an
+/// option group naming `x` (`(?x)`, `(?-x:...)`) makes every look-behind a
+/// doubt, since which parts are extended isn't tracked. The search for
+/// `(?<=` ignores escapes: a doubt only costs a bridge trip.
+priv fn lookbehind_doubt(content: [u8], extended: bool, inline_x: bool) -> bool {
+    let from: u64 = 0
+    while find(content, from, b"(?<") is .Some(at) {
+        from = at + 3
+        if from >= content.len() || (content[from] != '=' && content[from] != '!') { continue }
+        if inline_x || !fixed_length(content, from + 1, extended) { return true }
+    }
+    false
+}
+
+/// Whether the look-behind whose body starts at `from` is surely one Onigmo
+/// takes.
+priv fn fixed_length(content: [u8], from: u64, extended: bool) -> bool {
+    let j = from
+    while j < content.len() {
+        let c = content[j]
+        // Extended mode (the `x` flag, no option group naming `x`):
+        // whitespace and `#` comments outside a class are not part of the
+        // pattern.
+        if extended && (c == ' ' || (c >= 9 && c <= 13)) {
+            j += 1
+        } else if extended && c == '#' {
+            j += std.bytes.find_byte_opt(content[j..], '\n') ?? content.len() - j
+        } else if c == ')' {
+            return true
+        } else if c == '(' || c == '*' || c == '+' || c == '?' || c == '{' || c >= 0x80 {
+            return false
+        } else if c == '\\' {
+            if j + 1 >= content.len() { return false }
+            let b = content[j + 1]
+            if b == 'p' || b == 'P' {
+                let .Some(end) = known_property_end(content, j) else { return false }
+                j = end
+            } else if std.bytes.find_byte_opt(b"wWdDsShHbBAGntrfvea", b).is_some() || is_punctuation(b) {
+                j += 2
+            } else {
+                return false
+            }
+        } else if c == '[' {
+            let .Some(end) = ascii_class_end(content, j) else { return false }
+            j = end
+        } else {
+            j += 1
+        }
+    }
+    false
+}
+
+priv fn is_punctuation(b: u8) -> bool { b > ' ' && b < 0x7F && !std.text.is_ascii_alnum(b) }
+
+/// Whether an inline option group turns extended mode on somewhere
+/// (`(?x)`, `(?mx:...)`, `(?x-i)`); an `x` after a `-` turns it off, but
+/// counting that too only costs a bridge trip.
+priv fn inline_extended(content: [u8]) -> bool {
+    let from: u64 = 0
+    while find(content, from, b"(?") is .Some(at) {
+        from = at + 2
+        let j = from
+        while j < content.len() && ((content[j] >= 'a' && content[j] <= 'z') || content[j] == '-') {
+            if content[j] == 'x' { return true }
+            j += 1
+        }
+    }
+    false
+}
+
+/// The index after the `]` closing the class that opens at `content[i]`,
+/// if the class (nested ones included) is ASCII throughout.
+priv fn ascii_class_end(content: [u8], i: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let j = i
+    let first = false
+    while j < content.len() {
+        let c = content[j]
+        if c >= 0x80 { return .None }
+        if c == '\\' {
+            if j + 1 >= content.len() || content[j + 1] >= 0x80 { return .None }
+            j += 2
+            first = false
+            continue
+        }
+        if c == '[' {
+            depth += 1
+            j += 1
+            if j < content.len() && content[j] == '^' { j += 1 }
+            first = true
+            continue
+        }
+        if c == ']' && !first {
+            depth -= 1
+            if depth == 0 { return .Some(j + 1) }
+        }
+        first = false
+        j += 1
+    }
+    .None
+}

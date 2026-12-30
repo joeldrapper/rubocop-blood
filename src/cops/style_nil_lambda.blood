@@ -1,0 +1,99 @@
+namespace rn.cops.style_nil_lambda
+
+pub const COP_NAME: str = "Style/NilLambda"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleNilLambda), status: rn.cops.Status.Verified, notes: "zero diffs (offenses and -a/-A): spec corpus, 5 repos src/default, rubocop spec suite (--only) and its mini corpus; no options; edge cases at 2.7 (Parser) and 3.4 (Prism): lambda/stabby/proc/Proc.new/::Proc.new with receivers, &., arguments, numblock/it blocks, return/next/break nil, rescue/ensure bodies, kwbegin, nesting, interpolation, heredocs, comments, directives, CRLF, BOM, Latin-1, Shift_JIS, binary, __END__, no final newline" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleNilLambda(Box.new(Configured {})))
+}
+
+/// The cop has no options.
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .LambdaNode]) {
+        let node = nodes.node(id)
+        let .Some(block) = Block.of(node) else { continue }
+        let .Some(result) = block.nil_result() else { continue }
+        let message = "Use an empty ${if block.is_lambda { "lambda" } else { "proc" }} instead of always returning nil."
+        let offense = rn.offense.Offense.new(COP_NAME, move message, node.location().start(), node.location().end())
+        offenses.push(offense.corrected_by([block.removal(result, file.source)]))
+    }
+    move offenses
+}
+
+/// A `lambda_or_proc?` block, without numbered parameters or `it`.
+@derive(Copy)
+struct Block {
+    is_lambda: bool
+    body: Option<prism.Node>
+    open: prism.Location
+    close: prism.Location
+}
+
+priv fn Block.of(node: prism.Node) -> Option<Block> {
+    if node.as_lambda_node() is .Some(lambda) {
+        if lambda.parameters() is .Some(parameters) && parameters.kind() is .NumberedParametersNode | .ItParametersNode { return .None }
+        return .Some(Block { is_lambda: true, body: lambda.body(), open: lambda.opening_loc(), close: lambda.closing_loc() })
+    }
+    let call = node.as_call_node()?
+    let block = rn.shapes.literal_block(call)?
+    let is_lambda = call.name().as_slice() == b"lambda"
+    if !(is_lambda || is_proc(call)) || rn.shapes.block_kind(block) != .Block { return .None }
+    .Some(Block { is_lambda, body: block.body(), open: block.opening_loc(), close: block.closing_loc() })
+}
+
+/// `proc?` on the block's `send`: `proc` or `Proc.new`/`::Proc.new`,
+/// without arguments or `&.`.
+priv fn is_proc(call: prism.CallNode) -> bool {
+    if call.arguments().is_some() || call.is_safe_navigation() { return false }
+    let .Some(receiver) = call.receiver() else { return call.name().as_slice() == b"proc" }
+    call.name().as_slice() == b"new" && rn.shapes.is_global_const(receiver, [b"Proc"])
+}
+
+/// `nil_return?`: `{ ({return next break} nil) (nil) }` as the whole body. A
+/// `return` in a proc leaves the method around it.
+priv fn Block.nil_result(block: Block) -> Option<prism.Location> {
+    let statements = block.body?.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let result = statements.at(0)
+    let is_nil = match result.kind() {
+        .NilNode => true
+        .ReturnNode => block.is_lambda && is_lone_nil(result.as_return_node()?.arguments())
+        .NextNode => is_lone_nil(result.as_next_node()?.arguments())
+        .BreakNode => is_lone_nil(result.as_break_node()?.arguments())
+        _ => false
+    }
+    if is_nil { .Some(result.location()) } else { .None }
+}
+
+priv fn is_lone_nil(arguments: Option<prism.ArgumentsNode>) -> bool {
+    let .Some(list) = arguments else { return false }
+    list.arguments().len() == 1 && list.arguments().at(0).kind() == .NilNode
+}
+
+priv fn Block.removal(block: Block, body: prism.Location, source: rn.source.SourceFile) -> rn.offense.Edit {
+    let raw = source.raw
+    let (begin, end) = (body.start(), body.end())
+    if rn.cops.util.line0(source, block.open.start()) == rn.cops.util.line0(source, block.close.start()) {
+        let kept = if block.close.as_slice() == b"}" { [] } else { b" ".to_vec() }
+        return rn.offense.Edit.replace(rn.cops.util.range_help.space_left(raw, begin), rn.cops.util.range_help.space_right(raw, end, true), move kept)
+    }
+    if has_own_lines(source, begin, end) { return rn.shapes.whole_lines_removal(raw, begin, end) }
+    // `range_with_surrounding_space` without newlines, on one side.
+    if rn.cops.util.begins_its_line(source, begin) { return rn.offense.Edit.remove(begin, rn.cops.util.range_help.space_right(raw, end, false)) }
+    while begin > 0 && (raw[begin - 1] == ' ' || raw[begin - 1] == '\t') { begin -= 1 }
+    rn.offense.Edit.remove(begin, end)
+}
+
+/// `own_lines?`: the body's whole lines, `strip`ped, are just the body.
+priv fn has_own_lines(source: rn.source.SourceFile, begin: u64, end: u64) -> bool {
+    let line_end = std.num.max(rn.cops.util.line_end_of(source.raw, end), end)
+    rn.cops.util.is_blank(source.raw[rn.cops.util.line_start_of(source, begin)..begin]) && rn.cops.util.is_blank(source.raw[end..line_end])
+}

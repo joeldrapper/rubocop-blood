@@ -1,0 +1,91 @@
+namespace rn.discovery
+
+test "hidden paths" {
+    assert hidden_file_in_dir("/r/.a/b.rb", "/r")
+    assert hidden_file_in_dir("/r/a/.b.rb", "/r/")
+    assert !hidden_file_in_dir("/r/a/b.rb", "/r")
+    assert is_hidden_dir("/r/.git")
+    assert !is_hidden_dir("/r/.")
+}
+
+test "escapes glob characters" {
+    assert escape_glob("/a/{b}[c]*?") == "/a/\\{b\\}\\[c\\]\\*\\?"
+}
+
+test "locale encodings" {
+    assert external_of("") == .Ascii
+    assert external_of("POSIX") == .Ascii
+    assert external_of("en_US.UTF-8") == .Utf8
+    assert external_of("en_US.ISO8859-1") == .Other
+}
+
+// Expected lists are `rubocop _1.92.3_ -L` in the fixture.
+test "lists a directory like upstream" {
+    provide { std.sys.Host, rn.config.libyaml.C, rx.Cache, rn.config.context.Output.Plain, rn.config.helper.Ruby.Live, prism.C } {
+        let found = list([], DiscoveryOptions {})
+        assert found == [".hidden/h.rb", "app/controllers/c.rb", "app/models/m.rb", "bin/tool", "config.ru", "keep/skip/k.rb", "other/skip/s.rb", "tasks/t.rake"]
+    }
+}
+
+test "lists explicit paths like upstream" {
+    provide { std.sys.Host, rn.config.libyaml.C, rx.Cache, rn.config.context.Output.Plain, rn.config.helper.Ruby.Live, prism.C } {
+        let args = ["bin/tool", "bin/shell", "README.md", "tasks/*", ".hidden", "other/skip/s.rb"]
+        let found = list(args, DiscoveryOptions {})
+        assert found == ["bin/tool", "bin/shell", "README.md", "tasks/t.rake", ".hidden/h.rb", "other/skip/s.rb"]
+        let args = ["bin/tool", "bin/shell", "README.md", "tasks/*", "vendor/v.rb", "other/skip/s.rb"]
+        let found = list(args, DiscoveryOptions { force_exclusion: true })
+        assert found == ["bin/tool", "tasks/t.rake", "other/skip/s.rb"]
+    }
+}
+
+/// The target files in the `globs` fixture, relative to it.
+priv fn list(args: [str], options: DiscoveryOptions) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    let root = (try std.sys.Fs.resolve("tests/fixtures/config/globs")).ok() ?? ""
+    let config_options = rn.config.context.ConfigOptions.new(root)
+    config_options.home = .None
+    let store = rn.testing.ok(rn.config.loader.ConfigStore.new(move config_options))
+    let found = rn.testing.ok(find_targets(mut store, args, options))
+    assert !store.started_ruby()
+    assert found.files.all { file => file.starts_with("${root}/") }
+    [file[root.len() + 1..].clone() for file in found.files]
+}
+
+// Differential harness, run by hand: lists the target files for
+// `$RN_LIST_ROOT` and the arguments in `$RN_LIST_ARGS` (newline separated)
+// into `$RN_LIST_OUT`, relative to the working directory as `rubocop -L`
+// prints them. Options from `RN_FORCE_EXCLUSION`,
+// `RN_IGNORE_PARENT_EXCLUSION`, `RN_ONLY_RECOGNIZED`. Does nothing unless
+// both paths are set.
+test "list target files" {
+    provide { std.sys.Host, rn.config.libyaml.C, rx.Cache, rn.config.context.Output.Plain, rn.config.helper.Ruby.Live, prism.C } {
+        let root = std.sys.Env.var("RN_LIST_ROOT") ?? ""
+        let out = std.sys.Env.var("RN_LIST_OUT") ?? ""
+        if root.is_empty() || out.is_empty() {
+            std.sys.Stdio.eprintln("set RN_LIST_ROOT and RN_LIST_OUT")
+            return
+        }
+        let raw = std.sys.Env.var("RN_LIST_ARGS") ?? ""
+        let args = [arg.clone() for arg in raw.split("\n") if !arg.is_empty()]
+        let options = DiscoveryOptions {
+            force_exclusion: std.sys.Env.var("RN_FORCE_EXCLUSION").is_some(),
+            ignore_parent_exclusion: std.sys.Env.var("RN_IGNORE_PARENT_EXCLUSION").is_some(),
+            only_recognized_file_types: std.sys.Env.var("RN_ONLY_RECOGNIZED").is_some(),
+        }
+        let text = match listing(root, args, options) {
+            .Ok(text) => text.clone()
+            .Err(e) => "ERROR ${e.message}\n"
+        }
+        assert (try std.sys.Fs.write(out, std.bytes.of_str(text))).is_ok()
+    }
+}
+
+priv fn listing(root: str, args: [str], options: DiscoveryOptions) -> Result<str, rn.config.error.ConfigError> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, rn.config.libyaml.C, rx.Cache, rn.config.context.Output, rn.config.helper.Ruby, prism.C } {
+    let config_options = rn.config.context.ConfigOptions.new(root)
+    config_options.ignore_parent_exclusion = options.ignore_parent_exclusion
+    let store = rn.config.loader.ConfigStore.new(move config_options)?
+    let found = find_targets(mut store, args, options)?
+    let env = rn.config.pathutil.Env { cwd: root.clone(), home: .None }
+    let text = ""
+    for file in found.files { text.push("${env.relative_to_pwd(file)}\n") }
+    .Ok(move text)
+}

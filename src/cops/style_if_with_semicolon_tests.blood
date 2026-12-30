@@ -1,0 +1,62 @@
+namespace rn.cops.style_if_with_semicolon
+
+/// Each offense's source and message, and the source it corrects to.
+priv fn run_with(source: str, prism_engine: bool) -> Vec<(str, str, str)> needs { prism.C, std.sys.Env } {
+    let tree = prism.parse_latest(source)
+    let cop = Configured { prism: prism_engine, legacy_regexps: !prism_engine }
+    let offenses = check(cop, rn.cops.nodes.NodeIndex.build(tree.node()), rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(source)))
+    let found: Vec<(str, str, str)> = []
+    for i in 0..offenses.len() {
+        let offense = offenses[i]
+        found.push((source[offense.begin..offense.end].clone(), offense.message.clone(), std.text.from_utf8_lossy(rn.testing.apply(source, offenses[i..i + 1]))))
+    }
+    move found
+}
+
+priv fn run(source: str) -> Vec<(str, str, str)> needs { prism.C, std.sys.Env } { run_with(source, false) }
+
+priv fn corrected(source: str) -> str needs { prism.C, std.sys.Env } {
+    let found = run(source)
+    assert found.len() == 1
+    found[0].2.clone()
+}
+
+test "ternary" {
+    provide { prism.C, std.sys.Host } {
+        assert run("if cond; run else dont end\n") == [("if cond; run else dont end", "Do not use `if cond;` - use a ternary operator instead.", "cond ? run : dont\n")]
+        assert corrected("if a = b; run else dont end\n") == "(a = b) ? run : dont\n"
+        assert corrected("unless cond; run end\n") == "cond ? nil : run\n"
+        assert corrected("if cond;do_something arg end\n") == "cond ? do_something(arg) : nil\n"
+        assert corrected("x = if cond; foo else bar end.baz\n") == "x = (cond ? foo : bar).baz\n"
+        assert corrected("x = not(if cond; bar else baz end)\n") == "x = not(cond ? bar : baz)\n"
+        assert corrected("if cond; x = foo a do end else y = bar a rescue nil end\n") == "cond ? (x = foo a do end) : (y = bar a rescue nil)\n"
+        // `=~` on a regexp literal is `match_with_lvasgn`, not a send.
+        assert corrected("if /x/ =~ a; c end\n") == "/x/ =~ a ? c : nil\n"
+        assert corrected("/x/ =~ if a; b end\n") == "/x/ =~ a ? b : nil\n"
+        assert corrected("x =~ if a; b end\n") == "x =~ (a ? b : nil)\n"
+        assert corrected("if !foo(a); !bar[b] else dont end\n") == "!foo(a) ? !bar[b] : dont\n"
+    }
+}
+
+test "newline and elsif" {
+    provide { prism.C, std.sys.Host } {
+        assert corrected("if cond; run elsif cond2; run2 else dont end\n") == "if cond\n  run\nelsif cond2\n  run2\nelse\n  dont\nend\n"
+        assert corrected("if cond; return value end\n") == "if cond\n return value end\n"
+        assert run("if foo; bar, baz = qux else quux end\n")[0].1 == "Do not use `if foo;` - use `if/else` instead."
+    }
+}
+
+test "skips" {
+    provide { prism.C, std.sys.Host } {
+        assert run("if a then b end\n").is_empty()
+        assert run("if a\n b end\n").is_empty()
+        assert run("a if b\n").is_empty()
+        assert run("if a; if b; c end end\n").len() == 1
+        // A newline before the `;` only counts for Prism's translator.
+        assert run("if a\n; b end\n").is_empty()
+        assert run_with("if a\n; b end\n", true).len() == 1
+        // A line continuation only for the Parser gem.
+        assert run("if a \\\n; b end\n").len() == 1
+        assert run_with("if a \\\n; b end\n", true).is_empty()
+    }
+}

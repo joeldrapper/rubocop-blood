@@ -1,0 +1,77 @@
+namespace rn.cops.style_block_delimiters
+
+/// An offense's start, its message and the replacements that correct it.
+struct Found {
+    begin: u64
+    message: str
+    replacements: Vec<(u64, u64, str)>
+}
+
+priv fn run(source: str, style: str) -> Vec<Found> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let run = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\nStyle/BlockDelimiters:\n  EnforcedStyle: ${style}\n", COP_NAME, std.bytes.of_str(source))
+    let found: Vec<Found> = []
+    for offense in run.offenses {
+        let replacements: Vec<(u64, u64, str)> = []
+        if offense.corrector is .Some(corrector) {
+            for (begin, end, text) in corrector.as_replacements() { replacements.push((begin, end, std.text.from_utf8_lossy(text).clone())) }
+        }
+        found.push(Found { begin: offense.begin, message: offense.message.clone(), replacements })
+    }
+    found.sort_by_key({ offense => offense.begin })
+    move found
+}
+
+test "line count based" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let found = run("foo.map {|x|\n  x}.join # hi\n", "line_count_based")
+        assert found.len() == 1
+        assert found[0].replacements == [(0, 0, "# hi\n"), (8, 9, "do"), (9, 9, " "), (16, 16, " "), (16, 17, "end"), (22, 22, "\n"), (22, 23, ""), (23, 28, "")]
+        let found = run("bar do |x| x end\n", "line_count_based")
+        assert found[0].replacements == [(4, 6, "{"), (13, 16, "}")]
+    }
+}
+
+test "ignores blocks in unparenthesized arguments" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        assert run("foo bar {\n  x\n}\n", "line_count_based").is_empty()
+        assert run("foo(bar {\n  x\n})\n", "line_count_based").len() == 1
+        // Inner blocks of a reported block are not reported.
+        assert run("a {\n b do c end\n}\n", "line_count_based").len() == 1
+    }
+}
+
+test "begin wrap for rescue" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let found = run("baz do\n  a\nrescue\n  b\nend\n", "always_braces")
+        assert found[0].replacements == [(4, 6, "{"), (9, 9, "begin\n"), (21, 21, "\nend"), (22, 25, "}")]
+    }
+}
+
+test "semantic" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        assert run("x = foo do |a| a end\n", "semantic").len() == 1
+        assert run("foo do |a| a end\n", "semantic").is_empty()
+        assert run("foo { |a| a }\nbar\n", "semantic").len() == 1
+        assert run("def x\n  foo { |a| a }\nend\n", "semantic").is_empty()
+        // `parent.children.last == node` is structural: a block equal to the
+        // last statement counts as the scope's return value.
+        assert run("bar { y }\nbar do y end\n", "semantic").is_empty()
+        assert run("baz { |q| q }\nbaz { | q | q }\n", "semantic").is_empty()
+        assert run("v { (1) }\nv { 1 }\n", "semantic").len() == 1
+    }
+}
+
+test "braces for chaining" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        assert run("foo do\n  x\nend.bar\n", "braces_for_chaining")[0].message == "Prefer `{...}` over `do...end` for multi-line chained blocks."
+        assert run("foo {\n  x\n}.bar\n", "braces_for_chaining").is_empty()
+    }
+}
+
+test "loop condition is not corrected" {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let found = run("while foo {\n  x\n}\n  y\nend\n", "line_count_based")
+        assert found.len() == 1
+        assert found[0].replacements.is_empty()
+    }
+}

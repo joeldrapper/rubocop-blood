@@ -1,0 +1,94 @@
+/// How `Layout/LineLength` corrects a long endless method.
+namespace rn.cops.layout_line_length.endless
+
+pub fn rewrite(cop: rn.cops.layout_line_length.Configured, source: rn.source.SourceFile, heredocs: rn.cops.layout_line_length.heredocs.Heredocs, method: prism.DefNode) -> Option<rn.offense.Edit> needs { std.sys.Env } {
+    let body = only_statement(method.body()?)
+    let indent = rn.cops.util.display_column(source, method.location().start())
+    if cop.endless_methods { return multiline_block(source, heredocs, body, indent) }
+    .Some(multiline_method(source, method, body, indent, cop.indent))
+}
+
+/// The Parser node for a body: Prism wraps even a lone expression in a
+/// `StatementsNode`.
+priv fn only_statement(body: prism.Node) -> prism.Node {
+    if body.as_statements_node() is .Some(statements) && statements.body().len() == 1 { return statements.body().at(0) }
+    body
+}
+
+/// `correct_to_multiline`: `def ... end` in place of `def ... = ...`.
+priv fn multiline_method(source: rn.source.SourceFile, method: prism.DefNode, body: prism.Node, indent: u64, width: i64) -> rn.offense.Edit {
+    let text = std.bytes.of_str("def ")
+    // The receiver, stripped, its dot and the name.
+    let head = method.def_keyword_loc().end()
+    while rn.cops.util.is_strippable(source.raw[head]) { head += 1 }
+    source.buffer_bytes(head, method.name_loc().end(), mut text)
+    if method.parameters().is_some() && method.lparen_loc() is .Some(open) && method.rparen_loc() is .Some(close) {
+        source.buffer_bytes(open.start(), close.end(), mut text)
+    }
+    push_line(mut text, std.num.max(indent.to_i64() + width, 0).to_u64())
+    push_source(source, body.location(), mut text)
+    push_line(mut text, indent)
+    text.push_str("end")
+    let range = method.location()
+    rn.offense.Edit.replace(range.start(), range.end(), move text)
+}
+
+/// `correct_endless_method_block_to_multiline`, when the body is a `{ }` block
+/// on one line with a body (`correctable_endless_method_block?`).
+priv fn multiline_block(source: rn.source.SourceFile, heredocs: rn.cops.layout_line_length.heredocs.Heredocs, node: prism.Node, indent: u64) -> Option<rn.offense.Edit> {
+    let block = Block.of(node)?
+    let lines = source.line_index()
+    if block.closing.as_slice() != b"}" || lines.line_of(block.opening.start()) != lines.line_of(block.closing.start()) { return .None }
+    let body = block.body?
+    // `receiver_contains_heredoc?`
+    if block.receiver is .Some(receiver) && heredocs.within(receiver.location().start(), receiver.location().end()).is_some() { return .None }
+
+    let text: Vec<u8> = []
+    source.buffer_bytes(block.head.0, block.head.1, mut text)
+    text.push_str(" do")
+    if block.parameters is .Some(parameters) && has_arguments(parameters) {
+        text.push(' ')
+        push_source(source, parameters.location(), mut text)
+    }
+    push_line(mut text, indent + 2)
+    push_source(source, body.location(), mut text)
+    push_line(mut text, indent)
+    text.push_str("end")
+    .Some(rn.offense.Edit.replace(node.location().start(), node.location().end(), move text))
+}
+
+/// A Parser block: a call with a literal block, or a lambda.
+@derive(Copy)
+struct Block {
+    /// The range of `send_node`.
+    head: (u64, u64)
+    receiver: Option<prism.Node>
+    parameters: Option<prism.Node>
+    opening: prism.Location
+    closing: prism.Location
+    body: Option<prism.Node>
+}
+
+priv fn Block.of(node: prism.Node) -> Option<Block> {
+    if node.as_lambda_node() is .Some(lambda) {
+        let arrow = lambda.operator_loc()
+        return .Some(Block { head: (arrow.start(), arrow.end()), receiver: .None, parameters: lambda.parameters(), opening: lambda.opening_loc(), closing: lambda.closing_loc(), body: lambda.body() })
+    }
+    let call = node.as_call_node()?
+    let block = rn.shapes.literal_block(call)?
+    .Some(Block { head: rn.shapes.send_range(call), receiver: call.receiver(), parameters: block.parameters(), opening: block.opening_loc(), closing: block.closing_loc(), body: block.body() })
+}
+
+/// `arguments?`: numbered parameters and `it` are none.
+pub fn has_arguments(parameters: prism.Node) -> bool {
+    parameters.as_block_parameters_node() is .Some(list) && (list.parameters().is_some() || !list.locals().is_empty())
+}
+
+priv fn push_source(source: rn.source.SourceFile, range: prism.Location, mut text: Vec<u8>) {
+    source.buffer_bytes(range.start(), range.end(), mut text)
+}
+
+priv fn push_line(mut text: Vec<u8>, indent: u64) {
+    text.push('\n')
+    text.push_str(" ".repeat(indent))
+}

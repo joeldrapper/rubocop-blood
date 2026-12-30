@@ -1,0 +1,327 @@
+namespace rn.cops.style_string_concatenation
+
+pub const COP_NAME: str = "Style/StringConcatenation"
+
+priv const MSG: str = "Prefer string interpolation to string concatenation."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleStringConcatenation), status: rn.cops.Status.Verified, notes: "0 diffs vs 1.92.3: copdiff/difftest (repos + full spec suite), -a/-A on repos and mini spec corpus; Mode aggressive/conservative on repos and an edge file (CRLF, Latin-1, binary, multibyte, &., blocks/numblock/itblock, heredocs, __FILE__, #{/#@ escaping, no-arg + NoMethodError) at 2.7, 3.4, parser_prism and parser_whitequark 3.4." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config['Mode'].to_sym`: only `:conservative` is special; a value
+    // that is not a string goes to the bridge.
+    let .Some(mode) = options.str("Mode") else { return .Err("Mode is not a string") }
+    // `Offense#correction_safe` is `safe_autocorrect?` (`Safe: false` by
+    // default).
+    let safe = options.corrects_safely()
+    .Ok(.StyleStringConcatenation(Box.new(Configured { conservative: mode == "conservative", safe })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    conservative: bool
+    safe: bool
+}
+
+/// The `string_concatenation?` chain below a topmost `+` send.
+struct Chain {
+    /// Some descendant is a heredoc.
+    heredoc: bool
+    /// The numbers of `collect_parts`' parts; `None` where it returns nil.
+    parts: Option<Vec<u32>>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    // Chains are read once per topmost send.
+    let chains: Vec<Chain> = []
+    let slots: Map<u32, u64> = Map.new()
+    // `current_offense_locations` and `@corrected_nodes`, by topmost send.
+    let reported: Set<u32> = Set.new()
+    let corrected: Set<u32> = Set.new()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls() {
+        if !is_plus(call) || !string_concatenation(call) || line_end_concatenation(file.source, call) { continue }
+        let top = topmost_plus(nodes, id)
+        let .Some(send) = nodes.node(top).as_call_node() else { continue }
+        if !slots.contains(top) {
+            let _ = slots.insert(top, chains.len())
+            chains.push(chain(nodes, top, send))
+        }
+        let .Some(slot) = slots.lookup(top) else { continue }
+        if chains[slot].heredoc { continue }
+        if cop.conservative {
+            let .Some(parts) = chains[slot].parts else {
+                no_method(file, call, "undefined method `first' for nil")
+                continue
+            }
+            if parts.is_empty() || !is_parser_str(nodes.node(parts[0])) { continue }
+        }
+        if !reported.insert(top) { continue }
+        let (begin, end) = rn.shapes.send_range(send)
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end)
+        // The corrector block does not run for a disabled line.
+        if file.enabled_lines(COP_NAME, begin, end) {
+            let .Some(parts) = chains[slot].parts else {
+                no_method(file, call, "undefined method `none?' for nil")
+                continue
+            }
+            let uncorrectable = parts.any({ part => multiline(file.source, part_span(nodes, part)) || has_descendant_block(nodes, part) })
+            if !uncorrectable && !corrected_ancestor(nodes, top, corrected) {
+                let _ = corrected.insert(top)
+                offense = (move offense).corrected_by([rn.offense.Edit.replace(begin, end, replacement(file, nodes, parts))])
+            }
+        }
+        offense.correction_safe = cop.safe
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+priv fn no_method(file: rn.cops.FileContext, call: prism.CallNode, message: str) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(call.location().start())
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: message.clone() })
+}
+
+/// `plus_node?`: a `send` (not `csend`) of `+`.
+priv fn is_plus(call: prism.CallNode) -> bool { call.name().as_slice() == b"+" && !call.is_safe_navigation() }
+
+/// The number of the `+` send of which node `id` is, in Parser's tree, the
+/// receiver or an argument.
+priv fn plus_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
+    let parent = nodes.parent(id)?
+    if nodes.kind(parent) == .ArgumentsNode { parent = nodes.parent(parent)? }
+    let call = nodes.node(parent).as_call_node()?
+    if !is_plus(call) { return .None }
+    if call.block() is .Some(block) && block.kind() == .BlockNode && block.index() == id { return .None }
+    .Some(parent)
+}
+
+/// The topmost send of the chain holding `id`. A send with a literal block is
+/// wrapped in a `block` node, so it chains to nothing above it.
+priv fn topmost_plus(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u32 {
+    let top = id
+    while nodes.node(top).as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_none() {
+        let .Some(parent) = plus_parent(nodes, top) else { break }
+        top = parent
+    }
+    top
+}
+
+/// `corrected_ancestor?`: the `+` sends above the topmost one.
+priv fn corrected_ancestor(nodes: rn.cops.nodes.NodeIndex, top: u32, corrected: Set<u32>) -> bool {
+    let child = top
+    for ancestor in nodes.ancestors(top) {
+        // What is in a send's literal block is not its descendant in Parser.
+        if corrected.contains(ancestor) && nodes.kind(child) != .BlockNode { return true }
+        child = ancestor
+    }
+    false
+}
+
+priv fn is_str(node: Option<prism.Node>) -> bool {
+    if node is .Some(node) { is_parser_str(node) } else { false }
+}
+
+/// `(send {str_type? :+ _} | {_ :+ str_type?})`.
+priv fn string_concatenation(call: prism.CallNode) -> bool {
+    rn.cops.util.arguments.count(call) == 1 && (is_str(call.receiver()) || is_str(rn.cops.util.arguments.first(call)))
+}
+
+/// `str_type?` on a Prism node.
+priv fn is_parser_str(node: prism.Node) -> bool {
+    if node.kind() == .SourceFileNode { return true }
+    let .Some(string) = node.as_string_node() else { return false }
+    let opening = string.opening_loc()
+    // Single-line heredocs are `str`, others `dstr`; either way the chain is
+    // exempt.
+    if opening is .Some(opening) && opening.as_slice().starts_with(b"<<") { return true }
+    rn.cops.util.parser_literal.is_str(string)
+}
+
+/// `/\+\s*\n/`.
+priv fn plus_before_newline(src: [u8]) -> bool {
+    let after_plus = false
+    for b in src {
+        if after_plus && b == '\n' { return true }
+        after_plus = b == '+' || (after_plus && rn.cops.util.is_space(b))
+    }
+    false
+}
+
+priv fn multiline(source: rn.source.SourceFile, range: (u64, u64)) -> bool {
+    let lines = source.line_index()
+    lines.line_of(range.0) != lines.line_of(range.1)
+}
+
+priv fn part_span(nodes: rn.cops.nodes.NodeIndex, id: u32) -> (u64, u64) {
+    let loc = nodes.node(id).location()
+    (loc.start(), loc.end())
+}
+
+priv fn line_end_concatenation(source: rn.source.SourceFile, call: prism.CallNode) -> bool {
+    if !is_str(call.receiver()) || !is_str(rn.cops.util.arguments.first(call)) { return false }
+    let (begin, end) = rn.shapes.send_range(call)
+    multiline(source, (begin, end)) && plus_before_newline(source.raw[begin..end])
+}
+
+/// `collect_parts` from the topmost send. It is a `send` even when it has a
+/// literal block (the block is its parent), so its receiver and argument are
+/// always split; below it, a call with a literal block is a `block` node, an
+/// opaque part. `false` where upstream returns nil.
+priv fn collect_top_parts(top: prism.CallNode, mut parts: Vec<u32>) -> bool {
+    if top.receiver() is .Some(receiver) { let _ = collect_parts(receiver, mut parts) }
+    let .Some(argument) = rn.cops.util.arguments.first(top) else { return false }
+    collect_parts(argument, mut parts)
+}
+
+priv fn collect_parts(node: prism.Node, mut parts: Vec<u32>) -> bool {
+    if node.as_call_node() is .Some(call) && is_plus(call) && rn.shapes.literal_block(call).is_none() {
+        return collect_top_parts(call, mut parts)
+    }
+    parts.push(node.index())
+    true
+}
+
+priv fn chain(nodes: rn.cops.nodes.NodeIndex, top: u32, send: prism.CallNode) -> Chain {
+    // A heredoc anywhere under the send, its literal block aside.
+    let block: (u32, u32) = if rn.shapes.literal_block(send) is .Some(literal) {
+        let own = literal.as_node().index()
+        (own, nodes.end(own))
+    } else {
+        (0, 0)
+    }
+    for id in top + 1..nodes.end(top) {
+        if (id < block.0 || id >= block.1) && rn.cops.util.heredoc.is_heredoc(nodes.node(id)) { return Chain { heredoc: true, parts: .None } }
+    }
+    let parts: Vec<u32> = []
+    let split = collect_top_parts(send, mut parts)
+    Chain { heredoc: false, parts: if split { Option.Some(move parts) } else { Option<Vec<u32>>.None } }
+}
+
+/// `part.each_descendant(:any_block).any?`: a block or lambda under the part
+/// (the part's own, when it is a `block` node, does not count).
+priv fn has_descendant_block(nodes: rn.cops.nodes.NodeIndex, part: u32) -> bool {
+    for id in part + 1..nodes.end(part) {
+        let kind = nodes.kind(id)
+        if kind == .LambdaNode { return true }
+        if kind == .BlockNode && nodes.parent(id) != .Some(part) { return true }
+    }
+    false
+}
+
+/// The interpolated string that replaces the chain.
+priv fn replacement(file: rn.cops.FileContext, nodes: rn.cops.nodes.NodeIndex, parts: [u32]) -> Vec<u8> needs { std.sys.Env } {
+    let writer = Writer {
+        source: file.source
+        encoding: rn.cops.util.ruby_inspect.ValueEncoding.of(file.source)
+        utf8_external: rn.cops.util.ruby_inspect.utf8_external()
+    }
+    let result: Vec<u8> = ['"']
+    for part in parts {
+        let text: Vec<u8> = []
+        writer.part(nodes.node(part), mut text)
+        // `handle_quotes`
+        if text == b"\"" {
+            result.push_bytes(b"\\\"")
+            continue
+        }
+        // `interpolation_formed?`: the result so far ends with a `#` after an
+        // even number of backslashes.
+        if !text.is_empty() && (text[0] == '{' || text[0] == '@' || text[0] == '$') && result.len() > 1 && result[result.len() - 1] == '#' {
+            let slashes: u64 = 0
+            while slashes + 2 < result.len() && result[result.len() - 2 - slashes] == '\\' { slashes += 1 }
+            if slashes % 2 == 0 {
+                let _ = result.try_pop()
+                result.push_bytes(b"\\#")
+            }
+        }
+        result.push_bytes(text)
+    }
+    result.push('"')
+    move result
+}
+
+/// What turning a part into a piece of the new literal reads.
+struct Writer {
+    source: view rn.source.SourceFile
+    encoding: rn.cops.util.ruby_inspect.ValueEncoding
+    utf8_external: bool
+}
+
+/// `adjust_str`.
+priv fn Writer.part(writer: Writer, part: prism.Node, mut out: Vec<u8>) {
+    if part.as_string_node() is .Some(string) { return writer.literal(string, mut out) }
+    if part.as_interpolated_string_node() is .Some(string) { return writer.each(string.parts(), mut out) }
+    if part.as_parentheses_node() is .Some(parens) {
+        let .Some(body) = parens.body() else { return }
+        if body.as_statements_node() is .Some(statements) { return writer.each(statements.body(), mut out) }
+        return writer.part(body, mut out)
+    }
+    if part.as_embedded_statements_node() is .Some(embedded) {
+        if embedded.statements() is .Some(statements) { writer.each(statements.body(), mut out) }
+        return
+    }
+    if part.as_embedded_variable_node() is .Some(embedded) { return writer.part(embedded.variable(), mut out) }
+    // `"\#{#{part.source}}"`. Includes `__FILE__` (`file_keyword?`: its parent
+    // is never a `dstr`).
+    let loc = part.location()
+    out.push_bytes(b"#{")
+    writer.source.buffer_bytes(loc.start(), loc.end(), mut out)
+    out.push('}')
+}
+
+priv fn Writer.each(writer: Writer, parts: prism.NodeList, mut out: Vec<u8>) {
+    for i in 0..parts.len() { writer.part(parts.at(i), mut out) }
+}
+
+/// `adjust_str_literal`.
+priv fn Writer.literal(writer: Writer, string: prism.StringNode, mut out: Vec<u8>) {
+    let content = string.content_loc()
+    let (begin, end) = (content.start(), content.end())
+    let quote: u8 = if string.opening_loc() is .Some(opening) && !opening.as_slice().is_empty() { opening.as_slice()[0] } else { 0 }
+    if quote == '"' { return writer.source.buffer_bytes(begin, end, mut out) }
+    if quote == '\'' {
+        // `part.value.gsub(/(\\|"|#\{|#@|#\$)/, '\\\\\&')`
+        let text: Vec<u8> = []
+        writer.source.buffer_bytes(begin, end, mut text)
+        let value = single_quoted_value(text)
+        for i in 0..value.len() {
+            let b = value[i]
+            let interpolates = b == '#' && i + 1 < value.len() && (value[i + 1] == '{' || value[i + 1] == '@' || value[i + 1] == '$')
+            if b == '\\' || b == '"' || interpolates { out.push('\\') }
+            out.push(b)
+        }
+        return
+    }
+    let value = string.unescaped()
+    match writer.encoding {
+        .Binary => rn.cops.util.ruby_inspect.push_binary(mut out, value)
+        .Utf8 => rn.cops.util.ruby_inspect.push_utf8(mut out, value, writer.utf8_external)
+        .Transcoded(_) => {
+            if std.bytes.is_ascii(value) || std.bytes.count_byte(content.as_slice(), '\\') > 0 {
+                rn.cops.util.ruby_inspect.push_utf8(mut out, value, writer.utf8_external)
+                return
+            }
+            // The value is the content, decoded.
+            let text: Vec<u8> = []
+            writer.source.buffer_bytes(begin, end, mut text)
+            rn.cops.util.ruby_inspect.push_utf8(mut out, text, writer.utf8_external)
+        }
+    }
+}
+
+/// The value of a single-quoted literal from its content: `\\` and `\'` lose
+/// their backslash.
+priv fn single_quoted_value(content: [u8]) -> Vec<u8> {
+    let value: Vec<u8> = Vec.with_capacity(content.len())
+    let i: u64 = 0
+    while i < content.len() {
+        if content[i] == '\\' && i + 1 < content.len() && (content[i + 1] == '\\' || content[i + 1] == '\'') { i += 1 }
+        value.push(content[i])
+        i += 1
+    }
+    move value
+}

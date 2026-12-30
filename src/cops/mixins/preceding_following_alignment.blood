@@ -1,0 +1,266 @@
+/// `PrecedingFollowingAlignment`, for the cops that allow extra spacing which
+/// lines something up with a line above or below.
+///
+/// Lines are 0-based. Columns are in characters, so two places are compared by
+/// column and the bytes found there.
+namespace rn.cops.mixins.preceding_following_alignment
+
+/// The questions about any range. Making one costs nothing but the number of
+/// lines.
+@derive(Copy)
+pub struct Alignment {
+    source: view rn.source.SourceFile
+    tokens: view rn.tokens.Tokens
+    /// `processed_source.lines.size`.
+    pub line_count: u64
+}
+
+pub fn Alignment.new(file: rn.cops.FileContext) -> Alignment {
+    Alignment { source: file.source, tokens: file.tokens(), line_count: rn.cops.util.processed_lines_len(file) }
+}
+
+/// A range compared with other lines.
+@derive(Copy)
+priv struct Place {
+    begin: u64
+    end: u64
+    line: u64
+    column: u64
+    last_column: u64
+}
+
+priv fn Alignment.place(alignment: Alignment, begin: u64, end: u64) -> Place {
+    let index = alignment.source.line_index()
+    let (line, column) = index.line_col(begin)
+    let (_, last_column) = index.line_col(end)
+    Place { begin, end, line: line - 1, column, last_column }
+}
+
+/// `aligned_with_something?`.
+pub fn Alignment.aligned_with_something(alignment: Alignment, begin: u64, end: u64) -> bool {
+    let place = alignment.place(begin, end)
+    alignment.aligned_with_adjacent_line(place, { line => alignment.starts_word(place, line) || alignment.has_identical(place, line) || alignment.has_aligned_operator(place, line) })
+}
+
+/// `aligned_with_operator?`.
+pub fn Alignment.aligned_with_operator(alignment: Alignment, begin: u64, end: u64) -> bool {
+    let place = alignment.place(begin, end)
+    alignment.aligned_with_adjacent_line(place, { line => alignment.has_identical(place, line) || alignment.has_aligned_operator(place, line) })
+}
+
+/// `aligned_with_adjacent_line?`: tries the nearest lines above and below,
+/// then the nearest ones as indented as the range's own.
+priv fn Alignment.aligned_with_adjacent_line(alignment: Alignment, place: Place, is_aligned: u64 -> bool) -> bool {
+    if alignment.nearest_line(place.line, true, .None) is .Some(line) && is_aligned(line) { return true }
+    if alignment.nearest_line(place.line, false, .None) is .Some(line) && is_aligned(line) { return true }
+    let .Some(text) = alignment.first_character(place.line) else { return false }
+    let indentation: Option<u64> = .Some(text - alignment.source.line_index().line_start(place.line))
+    if alignment.nearest_line(place.line, true, indentation) is .Some(line) && is_aligned(line) { return true }
+    alignment.nearest_line(place.line, false, indentation) is .Some(line) && is_aligned(line)
+}
+
+/// The line `aligned_with_line?` yields: the next one that is neither blank
+/// nor a comment, and with `indentation` the next one that has it before the
+/// enclosing block ends.
+priv fn Alignment.nearest_line(alignment: Alignment, from: u64, upwards: bool, indentation: Option<u64>) -> Option<u64> {
+    let line = from
+    loop {
+        if upwards {
+            if line == 0 { return .None }
+            line -= 1
+        } else {
+            line += 1
+            if line >= alignment.line_count { return .None }
+        }
+        let .Some(text) = alignment.first_character(line) else { continue }
+        if alignment.is_comment(text) { continue }
+        let .Some(wanted) = indentation else { return .Some(line) }
+        let found = text - alignment.source.line_index().line_start(line)
+        if found == wanted { return .Some(line) }
+        if found < wanted { return .None }
+    }
+}
+
+/// The offset of `line =~ /\S/`.
+priv fn Alignment.first_character(alignment: Alignment, line: u64) -> Option<u64> {
+    if line >= alignment.line_count { return .None }
+    let raw = alignment.source.raw
+    let at = alignment.source.line_index().line_start(line)
+    while at < raw.len() && raw[at] != '\n' {
+        if !rn.cops.util.is_space(raw[at]) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// `processed_source.line_indentation`, or `None` for a `blank?` line (which
+/// may hold NULs).
+pub fn Alignment.indentation(alignment: Alignment, line: u64) -> Option<u64> {
+    let text = alignment.first_character(line)?
+    if alignment.source.raw[text] == 0 && rn.cops.util.is_blank(alignment.source.raw[text..alignment.line_end(line)]) { return .None }
+    .Some(text - alignment.source.line_index().line_start(line))
+}
+
+/// Where `line` ends in `processed_source.lines`: before its line break and
+/// one more CR.
+pub fn Alignment.line_end(alignment: Alignment, line: u64) -> u64 {
+    let raw = alignment.source.raw
+    let start = alignment.source.line_index().line_start(line)
+    rn.cops.util.chomped_line_end(raw, start, raw.len())
+}
+
+/// `aligned_comment_lines.include?(line)`.
+pub fn Alignment.is_comment_line(alignment: Alignment, line: u64) -> bool {
+    if alignment.first_character(line) is .Some(text) { alignment.is_comment(text) } else { false }
+}
+
+/// Whether a comment begins at `text`.
+priv fn Alignment.is_comment(alignment: Alignment, text: u64) -> bool {
+    let first = alignment.source.raw[text]
+    if first != '#' && first != '=' { return false }
+    let .Some(index) = alignment.tokens.first_index_of(text) else { return false }
+    let tokens = alignment.tokens.sorted()
+    while index < tokens.len() && tokens[index].begin == text {
+        if tokens[index].kind == .tCOMMENT { return true }
+        index += 1
+    }
+    false
+}
+
+/// The first half of `aligned_words?`: a word starts at the same column.
+priv fn Alignment.starts_word(alignment: Alignment, place: Place, line: u64) -> bool {
+    if place.column == 0 { return false }
+    let raw = alignment.source.raw
+    let before = alignment.source.byte_at(line, place.column - 1)
+    before + 1 < alignment.line_end(line) && rn.cops.util.is_space(raw[before]) && !rn.cops.util.is_space(raw[before + 1])
+}
+
+/// `aligned_identical?`.
+priv fn Alignment.has_identical(alignment: Alignment, place: Place, line: u64) -> bool {
+    let raw = alignment.source.raw
+    let at = alignment.source.byte_at(line, place.column)
+    let end = at + (place.end - place.begin)
+    end <= alignment.line_end(line) && raw[at..end] == raw[place.begin..place.end]
+}
+
+/// `aligned_equals_operator?`: the first assignment or comparison on `line`
+/// ends at the same column, and both end with `=` or one is `<<` and the
+/// other an assignment.
+priv fn Alignment.has_aligned_operator(alignment: Alignment, place: Place, line: u64) -> bool {
+    let raw = alignment.source.raw
+    let ends_with_equals = place.end > place.begin && raw[place.end - 1] == '='
+    if !ends_with_equals && raw[place.begin..place.end] != b"<<" { return false }
+    let index = alignment.source.line_index()
+    let start = index.line_start(line)
+    for token in alignment.tokens.within(start, rn.cops.util.line_end_of(raw, start)) {
+        if !is_assignment_or_comparison(token.kind) { continue }
+        let (_, last_column) = index.line_col(token.end)
+        return last_column == place.last_column && (ends_with_equals || is_assignment(token.kind))
+    }
+    false
+}
+
+/// `ASSIGNMENT_OR_COMPARISON_TOKENS`.
+pub fn is_assignment_or_comparison(kind: rn.tokens.Kind) -> bool { kind is .tEQL | .tEQ | .tEQQ | .tNEQ | .tLEQ | .tGEQ | .tOP_ASGN | .tLSHFT }
+
+/// `Token#equal_sign?`.
+priv fn is_assignment(kind: rn.tokens.Kind) -> bool { kind is .tEQL | .tOP_ASGN }
+
+/// `relevant_lines`: hands `visit` the lines from `from` on that are indented
+/// as it is, until one is less indented, a blank line follows one of them,
+/// `is_boundary` says so (never of `from`), or `visit` returns false.
+pub fn Alignment.each_line_alike(alignment: Alignment, from: u64, upwards: bool, is_boundary: u64 -> bool, visit: u64 -> bool) {
+    let .Some(wanted) = alignment.indentation(from) else { return }
+    let at_level = true
+    let line = from
+    loop {
+        if line != from && is_boundary(line) { return }
+        if alignment.indentation(line) is .Some(found) {
+            if found < wanted || (found == wanted && !visit(line)) { return }
+            at_level = found == wanted
+        } else if at_level {
+            return
+        }
+        if upwards {
+            if line == 0 { return }
+            line -= 1
+        } else {
+            line += 1
+            if line >= alignment.line_count { return }
+        }
+    }
+}
+
+/// The questions about assignments, which need every `=` that belongs to a
+/// `def`.
+pub struct Assignments {
+    alignment: Alignment
+    /// Where the `=` of each optional argument and endless method begins.
+    in_definitions: Set<u64>
+}
+
+pub fn Assignments.new(file: rn.cops.FileContext) -> Assignments {
+    let nodes = file.nodes()
+    let in_definitions: Set<u64> = Set.new()
+    for id in nodes.ids_of(.OptionalParameterNode) {
+        if nodes.node(id).as_optional_parameter_node() is .Some(parameter) { let _ = in_definitions.insert(parameter.operator_loc().start()) }
+    }
+    for id in nodes.ids_of(.DefNode) {
+        // `def self.x = 1` is a `defs`, which upstream forgets.
+        if nodes.node(id).as_def_node() is .Some(def) && def.receiver().is_none() && def.equal_loc() is .Some(operator) { let _ = in_definitions.insert(operator.start()) }
+    }
+    Assignments { alignment: Alignment.new(file), in_definitions }
+}
+
+/// The token of `assignment_tokens` on `line`: its first assignment or
+/// comparison, if that is an assignment.
+pub fn Assignments.on_line(assignments: Assignments, line: u64) -> Option<rn.tokens.Token> {
+    let first = assignments.alignment.first_operator(line)?
+    if assignments.assigns(first) { .Some(first) } else { .None }
+}
+
+/// `assignment_tokens.include?(token)`.
+pub fn Assignments.includes(assignments: Assignments, token: rn.tokens.Token) -> bool {
+    if !assignments.assigns(token) { return false }
+    let first = assignments.alignment.first_operator(assignments.alignment.source.line_index().line_of(token.begin))
+    first is .Some(operator) && operator.begin == token.begin
+}
+
+priv fn Assignments.assigns(assignments: Assignments, token: rn.tokens.Token) -> bool { is_assignment(token.kind) && !assignments.in_definitions.contains(token.begin) }
+
+/// `first_operator_on_line`.
+priv fn Alignment.first_operator(alignment: Alignment, line: u64) -> Option<rn.tokens.Token> {
+    let index = alignment.source.line_index()
+    let tokens = alignment.tokens.sorted()
+    let end = if line + 1 < index.line_count() { index.line_start(line + 1) } else { alignment.source.raw.len() }
+    let next = alignment.tokens.first_index_of(index.line_start(line))?
+    while next < tokens.len() && tokens[next].begin < end {
+        if is_assignment_or_comparison(tokens[next].kind) { return .Some(tokens[next]) }
+        next += 1
+    }
+    .None
+}
+
+/// `relevant_assignment_lines`: hands `visit` the assignments above or below,
+/// from `line` on, until it returns false.
+pub fn Assignments.each_from(assignments: Assignments, line: u64, upwards: bool, visit: rn.tokens.Token -> bool) {
+    let alignment = assignments.alignment
+    alignment.each_line_alike(line, upwards, { other => alignment.first_operator(other) is .Some(operator) && !assignments.assigns(operator) }, { other => if assignments.on_line(other) is .Some(token) { visit(token) } else { true } })
+}
+
+/// `aligned_with_equals_sign` for the operator `begin..end` and the second
+/// assignment above it (`aligned_with_preceding_equals_operator`) or below it
+/// (`aligned_with_subsequent_equals_operator`), its own line's being the
+/// first. `None` is `:none`.
+pub fn Assignments.aligned_with_neighbour(assignments: Assignments, begin: u64, end: u64, upwards: bool) -> Option<bool> {
+    let alignment = assignments.alignment
+    let place = alignment.place(begin, end)
+    let seen: u64 = 0
+    let neighbour: Option<u64> = .None
+    assignments.each_from(place.line, upwards, { token =>
+        seen += 1
+        if seen == 2 { neighbour = .Some(alignment.source.line_index().line_of(token.begin)) }
+        seen < 2
+    })
+    .Some(alignment.has_aligned_operator(place, neighbour?))
+}

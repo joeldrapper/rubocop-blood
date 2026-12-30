@@ -1,0 +1,131 @@
+namespace rn.cops.lint_suppressed_exception_in_number_conversion
+
+pub const COP_NAME: str = "Lint/SuppressedExceptionInNumberConversion"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintSuppressedExceptionInNumberConversion), notes: "0 diffs: spec corpus, 5 repos (own + default config), edge cases at TargetRubyVersion 2.5/2.6/3.3; autocorrect a/A on rails, mastodon, discourse and the spec corpus" }
+
+pub const AUTOCORRECTS: bool = true
+
+const EXPECTED_EXCEPTION_CLASSES: [[u8]; 4] = [b"ArgumentError", b"TypeError", b"::ArgumentError", b"::TypeError"]
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintSuppressedExceptionInNumberConversion(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.BeginNode, .RescueModifierNode]) {
+        let suppressed = if nodes.node(id).as_begin_node() is .Some(begin) { rescued_begin(begin) } else { rescue_modifier(nodes, id) }
+        if suppressed is .Some(found) && !has_exception_option(found.conversion) { offenses.push(offense(found)) }
+    }
+    move offenses
+}
+
+/// A number conversion, and the range of what rescues its exceptions.
+@derive(Copy)
+struct Suppressed {
+    conversion: prism.CallNode
+    begin: u64
+    end: u64
+}
+
+priv fn offense(found: Suppressed) -> rn.offense.Offense {
+    let conversion = found.conversion
+    let preferred: Vec<u8> = []
+    if conversion.receiver() is .Some(receiver) {
+        preferred.push_bytes(receiver.location().as_slice())
+        if conversion.call_operator_loc() is .Some(dot) { preferred.push_bytes(dot.as_slice()) }
+    }
+    preferred.push_bytes(conversion.name().as_slice())
+    preferred.push('(')
+    for argument in rn.cops.util.parser_eq.parser_args(conversion.arguments(), conversion.block()) {
+        preferred.push_bytes(argument.location().as_slice())
+        preferred.push_str(", ")
+    }
+    preferred.push_str("exception: false)")
+    let message = "Use `${std.text.from_utf8_lossy(preferred)}` instead."
+    let edit = rn.offense.Edit.replace(found.begin, found.end, move preferred)
+    rn.offense.Offense.warning(COP_NAME, move message, found.begin, found.end).corrected_by([move edit])
+}
+
+/// `Integer(x) rescue nil`, with the `begin` and `end` round it if it is all
+/// they hold.
+priv fn rescue_modifier(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Suppressed> {
+    let modifier = nodes.node(id).as_rescue_modifier_node()?
+    if modifier.rescue_expression().kind() != .NilNode { return .None }
+    let conversion = numeric_constructor(modifier.expression())?
+    let range = modifier.location()
+    if nodes.parent(id) is .Some(statements) && nodes.parent_node(statements) is .Some(above) && holds_only_statement(above) { range = above.location() }
+    .Some(Suppressed { conversion, begin: range.start(), end: range.end() })
+}
+
+/// Whether the node is a `begin` with one statement and no clauses.
+priv fn holds_only_statement(node: prism.Node) -> bool {
+    let .Some(begin) = node.as_begin_node() else { return false }
+    begin.begin_keyword_loc().is_some() && begin.rescue_clause().is_none() && begin.else_clause().is_none() && begin.ensure_clause().is_none() && rn.shapes.only_statement(begin.statements()).is_some()
+}
+
+/// A lone conversion with a `rescue` clause that comes to `nil`.
+priv fn rescued_begin(begin: prism.BeginNode) -> Option<Suppressed> {
+    let rescue = begin.rescue_clause()?
+    if rescue.subsequent().is_some() || rescue.reference().is_some() { return .None }
+    let statement = rn.shapes.only_statement(begin.statements())?
+    let conversion = numeric_constructor(statement)?
+    // Parser has no node for an empty `else`.
+    if begin.else_clause() is .Some(clause) && clause.statements().is_some() { return .None }
+
+    if begin.begin_keyword_loc().is_some() && begin.ensure_clause().is_none() {
+        if rescue.statements().is_some() && !is_nil(rescue.statements()) || !rescue.exceptions().all(is_expected_exception) { return .None }
+        let range = begin.location()
+        return .Some(Suppressed { conversion, begin: range.start(), end: range.end() })
+    }
+    if !rescue.exceptions().is_empty() || !is_nil(rescue.statements()) { return .None }
+    let end = match begin.else_clause() {
+        .Some(clause) => clause.else_keyword_loc().end()
+        .None => rescue.location().end()
+    }
+    .Some(Suppressed { conversion, begin: statement.location().start(), end })
+}
+
+priv fn is_expected_exception(class: prism.Node) -> bool {
+    std.slice.any(EXPECTED_EXCEPTION_CLASSES, { expected => expected == class.location().as_slice() })
+}
+
+
+priv fn is_nil(statements: Option<prism.StatementsNode>) -> bool {
+    rn.shapes.only_statement(statements) is .Some(statement) && statement.kind() == .NilNode
+}
+
+/// `numeric_method?`: the call, if it converts to a number.
+priv fn numeric_constructor(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    let method = call.name().as_slice()
+    let takes_option = method == b"Integer" || method == b"BigDecimal" || method == b"Complex" || method == b"Rational"
+    if !takes_option && method != b"Float" { return .None }
+    let count = rn.cops.util.arguments.count(call)
+    if count != 1 && !(takes_option && count == 2) || rn.shapes.literal_block(call).is_some() { return .None }
+    if call.receiver() is .Some(receiver) && !rn.shapes.is_global_const(receiver, [b"Kernel"]) { return .None }
+    .Some(call)
+}
+
+/// Whether the call passes `exception:` already.
+priv fn has_exception_option(call: prism.CallNode) -> bool {
+    let .Some(arguments) = call.arguments() else { return false }
+    arguments.arguments().any { argument =>
+        if argument.as_hash_node() is .Some(hash) {
+            hash.elements().any(is_exception_pair)
+        } else if argument.as_keyword_hash_node() is .Some(hash) {
+            hash.elements().any(is_exception_pair)
+        } else {
+            false
+        }
+    }
+}
+
+priv fn is_exception_pair(element: prism.Node) -> bool {
+    element.as_assoc_node() is .Some(pair) && pair.key().as_symbol_node() is .Some(key) && key.unescaped() == b"exception"
+}

@@ -1,0 +1,203 @@
+namespace rn.cops.lint_percent_string_array
+
+pub const COP_NAME: str = "Lint/PercentStringArray"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintPercentStringArray), notes: "0 diffs: spec corpus, corpus (own/default config), edge cases (multi-byte, CRLF, escaped newlines, interpolation); autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; no options. The array-literal re-parse uses Prism for every engine" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let version: prism.Version = match (config.target_ruby_version() * 10.0).round().to_i64() {
+        34 => .CRuby3_4
+        35 | 40 => .CRuby4_0
+        41 => .CRuby4_1
+        target => if target < 34 { .CRuby3_3 } else { .Latest }
+    }
+    .Ok(.LintPercentStringArray(Box.new(Configured { version })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// The syntax a correction must be valid in.
+    version: prism.Version
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ArrayNode) {
+        let .Some(array) = nodes.node(id).as_array_node() else { continue }
+        if array.opening_loc() is .Some(opening) && (opening.as_slice().starts_with(b"%w") || opening.as_slice().starts_with(b"%W")) {
+            if cop.check(array, file.source) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, array: prism.ArrayNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { prism.C } {
+    let range = array.location()
+    if splits_quoted_string(array.elements()) {
+        let edits: Option<Vec<rn.offense.Edit>> = .None
+        if cop.array_literal(array, source) is .Some(literal) { edits = .Some([rn.offense.Edit.replace(range.start(), range.end(), move literal)]) }
+        return .Some(rn.offense.Offense.warning(COP_NAME, "Within `%w`/`%W`, quoted strings are split at whitespace; use an array literal instead.", range.start(), range.end()).corrected_by_any(move edits))
+    }
+    if !contains_quotes_or_commas(array, source) { return .None }
+    let offense = rn.offense.Offense.warning(COP_NAME, "Within `%w`/`%W`, quotes and ',' are unnecessary and may be unwanted in the resulting strings.", range.start(), range.end())
+    let corrector = quotes_and_commas_removal(array.elements(), source)
+    // A correction without a change is none (`Base#correct`).
+    .Some(if corrector.is_empty() { move offense } else { (move offense).corrected_with(move corrector) })
+}
+
+/// `split_quoted_string?`: whether an element opens a quote that a later one
+/// closes, as in `%w('foo bar')`.
+priv fn splits_quoted_string(elements: prism.NodeList) -> bool {
+    for i in 0..elements.len() {
+        let text = without_comma(elements.at(i))
+        // `unclosed_quote`
+        if text.len() < 2 || !is_quote(text[0]) || text[text.len() - 1] == text[0] { continue }
+        for j in i + 1..elements.len() {
+            if closes_quote(without_comma(elements.at(j)), text[0]) { return true }
+        }
+    }
+    false
+}
+
+priv fn without_comma(element: prism.Node) -> [u8] {
+    let text = element.location().as_slice()
+    if text.ends_with(b",") { text[..text.len() - 1] } else { text }
+}
+
+priv fn is_quote(byte: u8) -> bool { byte == '\'' || byte == '"' }
+
+/// `closing_quote?`
+priv fn closes_quote(text: [u8], quote: u8) -> bool {
+    !text.is_empty() && text[text.len() - 1] == quote && (text.len() == 1 || text[0] != quote)
+}
+
+/// `array_literal_source`: the elements between brackets, when that is an
+/// array of quoted strings.
+priv fn Configured.array_literal(cop: Configured, array: prism.ArrayNode, source: rn.source.SourceFile) -> Option<Vec<u8>> needs { prism.C } {
+    let literal: Vec<u8> = ['[']
+    source.buffer_bytes(array.opening_loc()?.end(), array.closing_loc()?.start(), mut literal)
+    literal.push(']')
+    let options = prism.Options.default().version(cop.version).partial_script(true).build()
+    let tree = prism.parse_with_options(literal, options)
+    if !tree.errors().is_empty() || !tree.comments().is_empty() { return .None }
+    let statements = tree.node().as_program_node()?.statements().body()
+    if statements.len() != 1 || !statements.at(0).as_array_node()?.elements().all({ element => is_quoted_string(element) }) { return .None }
+    .Some(move literal)
+}
+
+priv fn is_quoted_string(node: prism.Node) -> bool {
+    let opening: Option<prism.Location> = if node.as_string_node() is .Some(string) { string.opening_loc() } else if node.as_interpolated_string_node() is .Some(string) { string.opening_loc() } else { .None }
+    opening is .Some(delimiter) && !delimiter.as_slice().starts_with(b"<<")
+}
+
+/// `contains_quotes_or_commas?`
+priv fn contains_quotes_or_commas(array: prism.ArrayNode, source: rn.source.SourceFile) -> bool needs { prism.C } {
+    let elements = array.elements()
+    for i in 0..elements.len() {
+        let .Some(string) = elements.at(i).as_string_node() else { continue }
+        let value = string.unescaped()
+        if std.bytes.find_byte3(value, 0, value.len(), '\'', '"', ',') == value.len() { continue }
+        let value = element_value(array, elements.at(i), value, source)
+        if has_quotes_or_comma(value) && has_alphanumeric(value, source) { return true }
+    }
+    false
+}
+
+/// `QUOTES_AND_COMMAS`: `/^(['"]).*\1$/` and `/,$/`, on any line.
+priv fn has_quotes_or_comma(value: [u8]) -> bool {
+    let begin: u64 = 0
+    while begin < value.len() {
+        let end = std.bytes.find_byte(value, begin, value.len(), '\n')
+        if end > begin {
+            let last = value[end - 1]
+            if last == ',' || (is_quote(last) && end - begin > 1 && value[begin] == last) { return true }
+        }
+        begin = end + 1
+    }
+    false
+}
+
+/// The value Parser gives an element of a percent literal array that Prism
+/// reads as `unescaped`. Parser reads the source with LF line breaks, and
+/// converts it to UTF-8 before it handles escapes, not after.
+pub fn element_value(array: prism.ArrayNode, element: prism.Node, unescaped: [u8], source: rn.source.SourceFile) -> Vec<u8> needs { prism.C } {
+    let range = element.location()
+    let text = range.as_slice()
+    let encoding = source.encoding()
+    if !encoding.is_binary() && encoding.name != "UTF-8" && !std.bytes.is_ascii(unescaped) {
+        let value = if std.bytes.find_byte_opt(text, '\\').is_none() { std.bytes.of_str(source.text(range.start(), range.end())) } else { reparsed_value(array, range, source) ?? unescaped.to_vec() }
+        return move value
+    }
+    if std.bytes.find(text, 0, text.len(), b"\r\n") == text.len() { return unescaped.to_vec() }
+    let value: Vec<u8> = Vec.with_capacity(unescaped.len())
+    for i in 0..unescaped.len() {
+        if unescaped[i] != '\r' || i + 1 == unescaped.len() || unescaped[i + 1] != '\n' { value.push(unescaped[i]) }
+    }
+    move value
+}
+
+/// The value of the element at `range`, parsed as UTF-8 in an array of its own.
+priv fn reparsed_value(array: prism.ArrayNode, range: prism.Location, source: rn.source.SourceFile) -> Option<Vec<u8>> needs { prism.C } {
+    let (opening, closing) = (array.opening_loc()?, array.closing_loc()?)
+    let literal = "${source.text(opening.start(), opening.end())}${source.text(range.start(), range.end())}${source.text(closing.start(), closing.end())}"
+    let tree = prism.parse_latest(literal)
+    if !tree.errors().is_empty() { return .None }
+    let elements = tree.node().as_program_node()?.statements().body().first()?.as_array_node()?.elements()
+    if elements.len() != 1 { return .None }
+    if elements.at(0).as_symbol_node() is .Some(symbol) { return .Some(symbol.unescaped().to_vec()) }
+    .Some(elements.at(0).as_string_node()?.unescaped().to_vec())
+}
+
+/// Whether `/[[:alnum:]]/` matches the value (`non_alphanumeric_literal?` is
+/// false).
+pub fn has_alphanumeric(value: [u8], source: rn.source.SourceFile) -> bool {
+    if std.slice.any(value, { byte => std.text.is_ascii_alnum(byte) }) { return true }
+    if source.encoding().is_binary() || std.bytes.is_ascii(value) { return false }
+    for char in std.text.chars(std.text.from_utf8_lossy(value)) {
+        if rn.unicode.is_alnum(char) { return true }
+    }
+    false
+}
+
+/// `register_quotes_or_commas`: strips every element.
+priv fn quotes_and_commas_removal(elements: prism.NodeList, source: rn.source.SourceFile) -> rn.corrector.Corrector {
+    let lines = source.line_index()
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    for element in elements.iter() {
+        let (begin, end) = (element.location().start(), element.location().end())
+        let text: Vec<u8> = []
+        source.buffer_bytes(begin, end, mut text)
+        // These cannot clobber each other: both only remove.
+        let trailing = character_start(source, lines.char_offset(end) - trailing_length(text))
+        let _ = corrector.remove(std.num.clamp(trailing, begin, end), end)
+        if starts_line_with_quote(text) {
+            let second = character_start(source, lines.char_offset(begin) + 1)
+            let _ = corrector.remove(begin, std.num.clamp(second, begin, end))
+        }
+    }
+    move corrector
+}
+
+/// The length of the first match of `/['"]?,?$/`, which may be on a line before
+/// the last. Upstream takes that much off the end all the same.
+priv fn trailing_length(text: [u8]) -> u64 {
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    if end == 0 { return 0 }
+    if text[end - 1] == ',' { return if end > 1 && is_quote(text[end - 2]) { 2 } else { 1 } }
+    if is_quote(text[end - 1]) { 1 } else { 0 }
+}
+
+/// `/^['"]/`
+priv fn starts_line_with_quote(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        if is_quote(text[i]) && (i == 0 || text[i - 1] == '\n') { return true }
+    }
+    false
+}
+
+/// The byte where the character at offset `chars` starts. (`byte_at_char` gives
+/// the byte after the start of the character before, when that takes several.)
+priv fn character_start(source: rn.source.SourceFile, chars: u64) -> u64 { rn.cops.util.byte_at_char(source, chars + 1).saturating_sub(1) }

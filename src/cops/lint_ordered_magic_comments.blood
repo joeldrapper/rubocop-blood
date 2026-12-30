@@ -1,0 +1,89 @@
+namespace rn.cops.lint_ordered_magic_comments
+
+pub const COP_NAME: str = "Lint/OrderedMagicComments"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintOrderedMagicComments), notes: "0 diffs: spec corpus, src/default corpus repos, edge-case files (Emacs/Vim/simple formats, =begin, __END__, CRLF, BOM, target 2.7 and 3.4); autocorrect -a/-A native, 0 diffs" }
+
+const MESSAGE: str = "The encoding magic comment should precede all other magic comments."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintOrderedMagicComments(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer, rx.Cache } {
+    let source = file.source
+    if source.raw.is_empty() { return [] }
+    let .Some((encoding_line, other_line)) = misordered_lines(source) else { return [] }
+    if encoding_line >= leading_comment_lines_len(file) { return [] }
+    let (begin, end) = line_range(source, encoding_line)
+    let (other_begin, other_end) = line_range(source, other_line)
+    let encoding: Vec<u8> = []
+    let other: Vec<u8> = []
+    source.buffer_bytes(begin, end, mut encoding)
+    source.buffer_bytes(other_begin, other_end, mut other)
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.replace(other_begin, other_end, move encoding), rn.offense.Edit.replace(begin, end, move other)]
+    [rn.offense.Offense.warning(COP_NAME, MESSAGE.clone(), begin, end).corrected_by(move edits)]
+}
+
+/// `magic_comment_lines`, when the encoding comes second: the lines of the first
+/// encoding comment, and of the last other magic comment above it.
+priv fn misordered_lines(source: rn.source.SourceFile) -> Option<(u64, u64)> needs { rx.Cache } {
+    for line in 0..comment_lines_end(source) {
+        let text = source.line_text(line)
+        if !text.ascii_lower_str().contains("coding") || !rn.cops.util.magic_comment.MagicComment.parse(text).encoding_specified() { continue }
+        for i in 1..=line {
+            let above = source.line_text(line - i)
+            if above.starts_with("#") && rn.cops.util.magic_comment.MagicComment.parse(above).valid() { return .Some((line, line - i)) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// A line that the leading comments end by, found without the tokens. It is the
+/// first with code, or the end when the lexer may see the file differently.
+priv fn comment_lines_end(source: rn.source.SourceFile) -> u64 {
+    let count = source.line_count()
+    let in_document = false
+    for i in 0..count {
+        let line = source.line_text(i)
+        // Parser takes `=beginfoo` and `=endfoo` for these markers, Prism does not.
+        let marker = if in_document { "=end" } else { "=begin" }
+        if line.starts_with(marker) {
+            if line.len() > marker.len() && !rn.cops.util.is_space(std.bytes.of_str(line)[marker.len()]) { return count }
+            in_document = !in_document
+            continue
+        }
+        if in_document || is_blank_or_comment(line) { continue }
+        // The lexer may stop at one of these.
+        if std.slice.any(std.bytes.of_str(line), { byte => byte == 0 || byte == 0x04 || byte == 0x1a }) { return count }
+        return i
+    }
+    count
+}
+
+priv fn is_blank_or_comment(line: str) -> bool {
+    let bytes: [u8] = line
+    let i: u64 = 0
+    loop {
+        if i < bytes.len() && rn.cops.util.is_space(bytes[i]) { i += 1 } else if bytes[i..].starts_with(b"\xEF\xBB\xBF") { i += 3 } else { break }
+    }
+    i == bytes.len() || bytes[i] == '#' || bytes[i] == '\\'
+}
+
+/// `leading_comment_lines.size`
+priv fn leading_comment_lines_len(file: rn.cops.FileContext) -> u64 needs { rn.tokens.lex.Lexer } {
+    let lines = rn.cops.util.processed_lines_len(file)
+    let tokens = file.tokens()
+    for token in tokens.as_slice() { if !token.comment() { return std.num.min(tokens.line(token) - 1, lines) } }
+    lines
+}
+
+/// `buffer.line_range`
+priv fn line_range(source: rn.source.SourceFile, line: u64) -> (u64, u64) {
+    let begin = source.line_index().line_start(line)
+    (begin, rn.cops.util.line_end_of(source.raw, begin))
+}

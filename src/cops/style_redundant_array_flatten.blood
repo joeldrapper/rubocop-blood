@@ -1,0 +1,59 @@
+namespace rn.cops.style_redundant_array_flatten
+
+pub const COP_NAME: str = "Style/RedundantArrayFlatten"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantArrayFlatten), notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default (12 offenses), rubocop spec suite, Safe/SafeAutoCorrect variants (default unsafe, Safe true, SafeAutoCorrect true/false), edge cases at TargetRubyVersion 2.7 and 3.4 (`&.`/`::`, op-assigns on `join`, blocks/numblock/itblock on `flatten` and `join`, `&blk`/splat/forwarded args, `join(nil)`, heredoc args, directives, CRLF, Latin-1, Shift_JIS, binary)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleRedundantArrayFlatten(Box.new(Configured { safe: options.corrects_safely() }))) }
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { [cop.offense(begin, end) for (begin, end) in check(file.nodes())] }
+
+priv fn Configured.offense(cop: Configured, begin: u64, end: u64) -> rn.offense.Offense {
+    let offense = rn.offense.Offense.new(COP_NAME, "Remove the redundant `flatten`.", begin, end).corrected_by([rn.offense.Edit.remove(begin, end)])
+    offense.correction_safe = cop.safe
+    move offense
+}
+
+/// The range of every redundant `.flatten`.
+priv fn check(nodes: rn.cops.nodes.NodeIndex) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]) {
+        if joined(nodes.node(id)) is .Some(receiver) && flatten_range(receiver) is .Some(range) { ranges.push(range) }
+    }
+    move ranges
+}
+
+/// The receiver of a `join` without a separator.
+priv fn joined(node: prism.Node) -> Option<prism.Node> {
+    if node.as_call_node() is .Some(call) { return if call.name().as_slice() == b"join" && is_plain_join(call) { call.receiver() } else { .None } }
+    let write = rn.cops.util.attribute_write.any(node)?
+    if write.name == b"join" { .Some(write.receiver) } else { .None }
+}
+
+/// `:join (nil)?`: no Parser arguments (a `&blk` is one), or a literal `nil`.
+priv fn is_plain_join(call: prism.CallNode) -> bool {
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return false }
+    let .Some(list) = call.arguments() else { return true }
+    let arguments = list.arguments()
+    arguments.len() == 1 && arguments.at(0).kind() == .NilNode
+}
+
+/// `node.loc.dot.begin.join(node.source_range.end)` of the `join`'s receiver,
+/// when it is `(call !nil? :flatten _?)`.
+priv fn flatten_range(node: prism.Node) -> Option<(u64, u64)> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"flatten" || call.receiver().is_none() { return .None }
+    // A literal block makes the Parser parent a `block`.
+    if rn.shapes.literal_block(call).is_some() { return .None }
+    let arguments: u64 = if call.block().is_some() { 1 } else { 0 }
+    if call.arguments() is .Some(list) { arguments += list.arguments().len() }
+    if arguments > 1 { return .None }
+    .Some((call.call_operator_loc()?.start(), rn.shapes.send_range(call).1))
+}

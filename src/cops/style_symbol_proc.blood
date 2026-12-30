@@ -1,0 +1,283 @@
+namespace rn.cops.style_symbol_proc
+
+pub const COP_NAME: str = "Style/SymbolProc"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSymbolProc), notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g12, 41 offenses), 10 corpus variants (685 offenses), AllowMethodsWithArguments/AllowComments/AllowedMethods/AllowedPatterns/ActiveSupportExtensionsEnabled/TargetRubyVersion 3.4 variants on default repos, edge cases (numblock/itblock, lambdas in patterns and guards, super/zsuper, trailing commas, heredoc args, directives, CRLF, Shift_JIS, Ruby 2.6/2.7/3.4)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let allowed = rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?
+    let ruby = config.target_ruby_version()
+    let active_support = config.is_on_for_all_cops("ActiveSupportExtensionsEnabled")
+    .Ok(.StyleSymbolProc(Box.new(Configured {
+        allowed: move allowed,
+        allow_methods_with_arguments: options.is_on("AllowMethodsWithArguments"),
+        allow_comments: options.is_on("AllowComments"),
+        active_support,
+        numblock: ruby >= 2.7,
+        itblock: config.it_block(),
+    })))
+}
+
+
+pub struct Configured {
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    allow_methods_with_arguments: bool
+    allow_comments: bool
+    active_support: bool
+    numblock: bool
+    itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    // `visit_branch_node_enter`: the nodes the visitor's enter hook saw.
+    for id in nodes.ids_of_any([.CallNode, .LambdaNode, .SuperNode, .ForwardingSuperNode]) {
+        if !nodes.entered(id) { continue }
+        if cop.on_block(file, id) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// The send part of a Parser block node.
+@derive(Copy)
+priv enum Dispatch {
+    Call(prism.CallNode)
+    Lambda
+    Super(prism.SuperNode)
+    ZSuper
+}
+
+/// A Parser `block`/`numblock`/`itblock` node.
+@derive(Copy)
+priv struct BlockLike {
+    dispatch: Dispatch
+    /// The block node's range.
+    range: (u64, u64)
+    open: prism.Location
+    close: prism.Location
+    params: Option<prism.Node>
+    body: Option<prism.Node>
+}
+
+priv fn block_like(node: prism.Node) -> Option<BlockLike> {
+    let location = node.location()
+    let range = (location.start(), location.end())
+    let dispatch: Dispatch = .ZSuper
+    let block: Option<prism.BlockNode> = .None
+    if node.as_call_node() is .Some(call) {
+        dispatch = .Call(call)
+        block = rn.shapes.literal_block(call)
+    } else if node.as_lambda_node() is .Some(lambda) {
+        return .Some(BlockLike { dispatch: .Lambda, range, open: lambda.opening_loc(), close: lambda.closing_loc(), params: lambda.parameters(), body: lambda.body() })
+    } else if node.as_super_node() is .Some(call) {
+        dispatch = .Super(call)
+        block = call.block()?.as_block_node()
+    } else {
+        block = node.as_forwarding_super_node()?.block()
+    }
+    let block = block?
+    .Some(BlockLike { dispatch, range, open: block.opening_loc(), close: block.closing_loc(), params: block.parameters(), body: block.body() })
+}
+
+priv fn Dispatch.name(dispatch: Dispatch) -> [u8] {
+    match dispatch {
+        .Call(call) => call.name().as_slice()
+        .Lambda => b"lambda"
+        .Super(_) | .ZSuper => b"super"
+    }
+}
+
+priv fn Dispatch.arguments(dispatch: Dispatch) -> Option<prism.ArgumentsNode> {
+    match dispatch {
+        .Call(call) => call.arguments()
+        .Super(call) => call.arguments()
+        .Lambda | .ZSuper => .None
+    }
+}
+
+/// `send_node.loc.begin` when `parenthesized?`.
+priv fn Dispatch.open_paren(dispatch: Dispatch) -> Option<u64> {
+    match dispatch {
+        .Call(call) => {
+            if call.closing_loc()?.as_slice() != b")" { return .None }
+            .Some(call.opening_loc()?.start())
+        }
+        .Super(call) => {
+            if call.rparen_loc().is_none() { return .None }
+            .Some(call.lparen_loc()?.start())
+        }
+        .Lambda | .ZSuper => .None
+    }
+}
+
+/// What `symbol_proc?` captures, besides the dispatch node.
+priv struct SymbolProc {
+    /// The body's method name.
+    method: str
+    /// The `args` node's range, for a `block` (not a numblock/itblock).
+    args: Option<(u64, u64)>
+}
+
+priv fn Configured.symbol_proc(cop: Configured, source: rn.source.SourceFile, block: BlockLike) -> Option<SymbolProc> {
+    let body = block.body?.as_statements_node()?.body()
+    if body.len() != 1 { return .None }
+    let call = body.at(0).as_call_node()?
+    if call.is_safe_navigation() || call.arguments().is_some() || call.block().is_some() { return .None }
+    let receiver = call.receiver()?
+    let params = block.params?
+    let args: Option<(u64, u64)> = .None
+    match params.kind() {
+        .BlockParametersNode => {
+            let name = rn.cops.util.block_parameter.only_of(params.as_block_parameters_node()?)?.as_required_parameter_node()?.name().as_slice()
+            if receiver.as_local_variable_read_node()?.name().as_slice() != name { return .None }
+            let location = params.location()
+            args = .Some((location.start(), location.end()))
+        }
+        .NumberedParametersNode => {
+            if !cop.numblock || params.as_numbered_parameters_node()?.maximum() != 1 { return .None }
+            if receiver.as_local_variable_read_node()?.name().as_slice() != b"_1" { return .None }
+        }
+        .ItParametersNode => {
+            if !cop.itblock || receiver.kind() != .ItLocalVariableReadNode { return .None }
+        }
+        _ => return .None
+    }
+    .Some(SymbolProc { method: name_text(source, call.name().as_slice(), call.message_loc()), args })
+}
+
+
+priv fn Configured.on_block(cop: Configured, file: rn.cops.FileContext, id: u32) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    let block = block_like(file.nodes().node(id))?
+    let found = cop.symbol_proc(file.source, block)?
+    let name = block.dispatch.name()
+    if cop.active_support {
+        if block.dispatch is .Call(call) && is_proc_new(call) { return .None }
+        if name == b"lambda" || name == b"proc" { return .None }
+    }
+    if block.dispatch is .Lambda && in_pattern(file.nodes(), id) { return .None }
+    if block.dispatch is .Call(call) && call.receiver() is .Some(receiver) {
+        // `unsafe_hash_usage?` / `unsafe_array_usage?`
+        if receiver.kind() == .HashNode && (name == b"reject" || name == b"select") { return .None }
+        if receiver.kind() == .ArrayNode && (name == b"min" || name == b"max") { return .None }
+    }
+    let block_method = match block.dispatch {
+        .Call(call) => name_text(file.source, name, call.message_loc())
+        _ => file.source.quote_bytes(name).text
+    }
+    if cop.allowed.allowed(block_method) { return .None }
+    if cop.allow_methods_with_arguments && block.dispatch.arguments().is_some() { return .None }
+    if found.args is .Some((begin, end)) && std.bytes.find_byte(file.source.raw, begin, end, ',') != end { return .None }
+    if cop.allow_comments && rn.cops.mixins.comments_help.is_excused(file, COP_NAME, block.range.0, block.close.start()) { return .None }
+    .Some(offense(file.source, block, found.method, block_method))
+}
+
+/// `proc_node?`: `(send (const {nil? cbase} :Proc) :new)`.
+priv fn is_proc_new(call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || call.name().as_slice() != b"new" || call.arguments().is_some() { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    rn.shapes.is_global_const(receiver, [b"Proc"])
+}
+
+/// `PatternMatchingHelp#in_pattern?` over the ancestors the visitor's enter
+/// hook saw.
+priv fn in_pattern(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    // Innermost first.
+    let ancestors: Vec<prism.Node> = []
+    for ancestor in nodes.ancestors(id) {
+        if nodes.entered(ancestor) { ancestors.push(nodes.node(ancestor)) }
+    }
+    let child = range(nodes.node(id))
+    for i in 0..ancestors.len() {
+        let node = ancestors[i]
+        if node.as_in_node() is .Some(clause) { return range(clause.pattern()) == child }
+        if node.as_match_required_node() is .Some(match_) { return range(match_.pattern()) == child }
+        if node.as_match_predicate_node() is .Some(match_) { return range(match_.pattern()) == child }
+        match node.kind() {
+            .StatementsNode => {}
+            .ArrayPatternNode | .FindPatternNode | .HashPatternNode | .AssocNode | .AlternationPatternNode
+            | .CapturePatternNode | .ParenthesesNode => { child = range(node) }
+            _ => {
+                // `in pat if cond`: the guard holds the pattern in its statements.
+                let predicate = if node.as_if_node() is .Some(guard) {
+                    guard.predicate()
+                } else if node.as_unless_node() is .Some(guard) {
+                    guard.predicate()
+                } else {
+                    return false
+                }
+                if i + 1 >= ancestors.len() { return false }
+                let .Some(clause) = ancestors[i + 1].as_in_node() else { return false }
+                return range(clause.pattern()) == range(node) && range(predicate) != child
+            }
+        }
+    }
+    false
+}
+
+priv fn range(node: prism.Node) -> (u64, u64) {
+    let location = node.location()
+    (location.start(), location.end())
+}
+
+priv fn offense(source: rn.source.SourceFile, block: BlockLike, method: str, block_method: str) -> rn.offense.Offense {
+    let lambda = block.dispatch is .Lambda
+    let (begin, end) = if lambda { block.range } else { (block.open.start(), block.close.end()) }
+    let message = if lambda {
+        let lines = source.line_index()
+        let original = if lines.line_of(block.open.start()) == lines.line_of(block.close.start()) {
+            "`${source.exact_text(block.range.0, block.range.1)}`"
+        } else {
+            "a lambda literal with a block"
+        }
+        "Use `lambda(&:${method})` instead of ${original}."
+    } else {
+        "Pass `&:${method}` as an argument to `${block_method}` instead of a block."
+    }
+    let state = source.formatted_state(message)
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end).with_message_state(state)
+    offense.correctable = true
+    if block.dispatch.arguments() is .Some(args) {
+        if correct_with_args(source, block, args, method) is .Some(corrector) { offense.corrector = .Some(move corrector) }
+    } else if lambda {
+        offense.edits = [rn.offense.Edit.replace(block.range.0, block.range.1, source.text_bytes("lambda(&:${method})"))]
+    } else {
+        let (from, to) = block_range_with_space(source.raw, block)
+        offense.edits = [rn.offense.Edit.replace(from, to, source.text_bytes("(&:${method})"))]
+    }
+    move offense
+}
+
+priv fn correct_with_args(source: rn.source.SourceFile, block: BlockLike, args: prism.ArgumentsNode, method: str) -> Option<rn.corrector.Corrector> {
+    let raw = source.raw
+    let (begin, end) = range(args.arguments().last()?)
+    // `range_with_surrounding_comma(arg_range, :right)`
+    while end < raw.len() && raw[end] == ',' { end += 1 }
+    let replacement = if source.text(begin, end).ends_with(",") { " &:${method}" } else { ", &:${method}" }
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    if corrector.insert_after(begin, end, source.text_bytes(replacement)).is_err() { return .None }
+    let (from, to) = block_range_with_space(raw, block)
+    if corrector.remove(from, to).is_err() { return .None }
+    .Some(move corrector)
+}
+
+/// `block_range_with_space`: from `begin_pos_for_replacement` to the block's
+/// end, widened left over spaces/tabs, then newlines.
+priv fn block_range_with_space(raw: [u8], block: BlockLike) -> (u64, u64) {
+    let begin = match block.dispatch.open_paren() {
+        .Some(paren) if block.dispatch.arguments().is_none() => paren
+        _ => block.open.start()
+    }
+    (rn.cops.util.range_help.space_left(raw, begin), block.close.end())
+}
+
+/// A method name as upstream's `Symbol#to_s` gives it in a message (UTF-8):
+/// the selector's text when it spells the name (decoded from the source's
+/// encoding; a binary source's bytes spelled, see `SourceFile.exact_text`),
+/// otherwise the name itself (operators such as `-@`).
+priv fn name_text(source: rn.source.SourceFile, name: [u8], selector: Option<prism.Location>) -> str {
+    if selector is .Some(location) && location.as_slice() == name { return source.exact_text(location.start(), location.end()) }
+    source.quote_bytes(name).text
+}

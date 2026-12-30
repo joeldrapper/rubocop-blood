@@ -1,0 +1,53 @@
+namespace rn.cops.lint_constant_definition_in_block
+
+pub const COP_NAME: str = "Lint/ConstantDefinitionInBlock"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintConstantDefinitionInBlock), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 real-repo runs (src+default), AllowedMethods, IgnoredMethods/ExcludedMethods (strings, symbol entry, regexp entry), Ruby 3.4 it/numblock, adversarial edge files (parens, rescue/ensure bodies, lambda/super/csend/index blocks, op/or/multi-assign, scoped casgn)." }
+
+const MSG: str = "Do not define constants this way within a block."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    match move rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options) {
+        .Ok(allowed) => .Ok(.LintConstantDefinitionInBlock(Box.new(Configured { allowed: move allowed })))
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+pub struct Configured {
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for kind in [prism.Kind.ConstantWriteNode, .ClassNode, .ModuleNode] {
+        for id in nodes.ids_of(kind) {
+            let .Some(method) = method_of_block(nodes, id) else { continue }
+            if cop.allowed.allowed_method(std.text.from_utf8_lossy(method)) { continue }
+            let location = nodes.node(id).location()
+            offenses.push(rn.offense.Offense.warning(COP_NAME, MSG.clone(), location.start(), location.end()))
+        }
+    }
+    move offenses
+}
+
+/// The method whose block has `id` directly in its body, or in parentheses that
+/// are all of its body: Parser's `begin` for both.
+priv fn method_of_block(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<[u8]> {
+    let body = nodes.parent(id)?
+    if nodes.kind(body) != .StatementsNode { return .None }
+    let block = nodes.parent(body)?
+    if nodes.kind(block) == .ParenthesesNode {
+        body = nodes.parent(block)?
+        if nodes.node(body).as_statements_node()?.body().len() != 1 { return .None }
+        block = nodes.parent(body)?
+    }
+    match nodes.kind(block) {
+        .LambdaNode => .Some(b"lambda")
+        .BlockNode => {
+            let owner = nodes.parent_node(block)?
+            if owner.as_call_node() is .Some(call) { .Some(call.name().as_slice()) } else { .Some(b"super") }
+        }
+        _ => .None
+    }
+}

@@ -1,0 +1,731 @@
+/// Tests of the built program, run as a user runs it. They need
+/// `target/release/rubocop-native` under the working directory, or the path
+/// in `RUBOCOP_NATIVE_BIN`. Skip them with `blood test --skip-tag integration`.
+namespace rn.integration
+
+const BUILT: str = "target/release/rubocop-native"
+
+/// What running the program takes.
+layer Shell = { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Process }
+
+/// The program under test, as an absolute path.
+priv fn program() -> str needs { std.test.Asserts, std.sys.Env, std.sys.Fs } {
+    let named = std.sys.Env.var("RUBOCOP_NATIVE_BIN") ?? BUILT
+    if (try std.sys.Fs.resolve(named)) is .Ok(found) { return found.clone() }
+    std.test.fail_msg("no program to test at ${named}: build it (blood build --release -o ${BUILT}), or set RUBOCOP_NATIVE_BIN")
+    named
+}
+
+/// A directory to run the program in.
+priv struct Project { dir: str }
+
+/// A new empty one with no hidden component, as a canonical path: `**` in an
+/// `Exclude` pattern skips hidden directories.
+priv fn Project.new(name: str) -> Project needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    if (try base.split_once("/.")) is .Ok(parts) { base = parts.before.clone() }
+    let hidden = std.r#test.TempDir.keep(std.r#test.TempDir.new_in(base, "rubocop-native-${name}-")?)
+    let shown = std.text.replace(hidden, "/.rubocop-native-", "/rubocop-native-")
+    std.sys.Fs.rename(hidden, shown)?
+    Project { dir: std.sys.Fs.resolve(shown)? }
+}
+
+/// One with the configuration `config`.
+priv fn Project.configured(name: str, config: str) -> Project needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let project = Project.new(name)?
+    project.put(".rubocop.yml", config)?
+    project
+}
+
+priv fn Project.drop(project: Project) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(project.dir) }
+
+/// The path of the file `name`, in any bytes.
+priv fn Project.path(project: Project, name: [u8]) -> std.path.OsPath { std.path.OsPath.from_bytes(joined("${project.dir}/", name)) }
+
+priv fn Project.put(project: Project, name: [u8], content: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_os(project.path(name), content.to_vec())? }
+
+/// What a run of the program did.
+priv struct Run {
+    status: i64
+    stdout: Vec<u8>
+    stderr: Vec<u8>
+}
+
+priv fn Run.out(run: Run) -> str { std.text.from_utf8_lossy(run.stdout) }
+
+priv fn Run.err(run: Run) -> str { std.text.from_utf8_lossy(run.stderr) }
+
+/// The variables that change what the program does, and those that name the
+/// locale.
+const OWN_VARIABLES: [str; 3] = ["RUBOCOP_OPTS", "RUBOCOP_NATIVE_BRIDGE_ONLY", "RUBOCOP_NATIVE_EXPECT_NATIVE"]
+
+const LOCALE: [str; 3] = ["LANG", "LC_ALL", "LC_CTYPE"]
+
+/// Has every call to the Ruby bridge fail.
+const NO_WORKER: (str, str) = ("RUBOCOP_NATIVE_WORKER", "/nonexistent/worker.rb")
+
+/// Runs the program with `args`, separated by spaces, in the environment of
+/// this process less `OWN_VARIABLES` and `unset`, plus `set`.
+priv fn Project.run(project: Project, args: [u8], unset: [str], set: [(str, str)]) -> Run needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    let command: Vec<std.bytes.Bytes> = [word(program())]
+    command.append_move(words(args))
+    project.execute(move command, unset, set)?
+}
+
+/// [Project.run] for a command line that names its own program.
+priv fn Project.execute(project: Project, move command_line: Vec<std.bytes.Bytes>, unset: [str], set: [(str, str)]) -> Run needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    let env = std.sys.Env.snapshot()
+    for name in OWN_VARIABLES { env = std.sys.EnvMap.unset(move env, name) }
+    for name in unset { env = std.sys.EnvMap.unset(move env, name) }
+    for (name, value) in set { env = std.sys.EnvMap.set(move env, name, value)? }
+    let command = std.sys.RawCommand.new(move command_line)
+    command.in_dir(project.dir)
+    command.env = .Some(move env)
+    let results = std.sys.run_bytes_batch([move command], 1)?
+    if results[0].spawn is .Some(failure) { std.test.fail_msg("cannot run the program: ${failure.kind}") }
+    let status: i64 = if results[0].status is .Code { code } { code.to_i64() } else { -1 }
+    Run { status, stdout: results[0].stdout.clone(), stderr: results[0].stderr.clone() }
+}
+
+/// A native-only run without a locale, whose paths are relative to the
+/// project.
+priv fn Project.run_plain(project: Project, args: [u8]) -> Run needs { Shell } fails { std.sys.IoError, std.Malformed } { project.run_two_cops(args, [NO_WORKER])? }
+
+priv fn Project.run_two_cops(project: Project, args: [u8], set: [(str, str)]) -> Run needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    let run = project.run(joined("--cache false --only Layout/ExtraSpacing,Style/StringLiterals ", args), LOCALE, set)?
+    run.stdout = without(run.stdout, "${project.dir}/")
+    run
+}
+
+priv fn word(bytes: [u8]) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(bytes.to_vec()) }
+
+priv fn words(line: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let from: u64 = 0
+    while from < line.len() {
+        let end = std.bytes.find_byte(line, from, line.len(), ' ')
+        out.push(word(line[from..end]))
+        from = end + 1
+    }
+    out
+}
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    out.push_bytes(b)
+    out
+}
+
+/// `bytes` without any occurrence of `part`.
+priv fn without(bytes: [u8], part: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    while from < bytes.len() {
+        let at = std.bytes.find(bytes, from, bytes.len(), part)
+        out.push_bytes(bytes[from..at])
+        from = at + part.len()
+    }
+    out
+}
+
+/// Checks bytes that may not be text.
+priv fn same(got: [u8], wanted: [u8]) needs { std.test.Asserts } {
+    std.test.assert_msg(got == wanted, "got:\n${std.text.from_utf8_lossy(got)}\nwanted:\n${std.text.from_utf8_lossy(wanted)}")
+}
+
+// Error order: what a native-only run prints on stderr where upstream's
+// order is not the order of positions: cop errors as upstream's
+// `Commissioner` collects them, and the cops of an infinite correction
+// loop in team order.
+
+/// Runs on `a.rb`; returns stderr with the project's directory replaced by
+/// `DIR`.
+priv fn Project.errors(project: Project, args: str) -> str needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    let run = project.run("--cache false --format emacs ${args} a.rb", [], [NO_WORKER])?
+    std.text.replace(run.err(), project.dir, "DIR")
+}
+
+/// The lines before the first empty one that start with `prefix`.
+priv fn error_lines(errors: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in errors.lines_views() {
+        if line.is_empty() { break }
+        if line.starts_with(prefix) { out.push(line.to_owned()) }
+    }
+    out
+}
+
+/// The force's error first, then the walk's by node, cops interleaved.
+@tag("integration")
+test "cop errors come out in commissioner order" {
+    provide { std.sys.Host } {
+        let project = Project.configured("error-order", "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("a.rb", "def m(x)\n  for (a, b), c in x; end\nend\ngrep_v(nil)\nwhile true; end\nout = []\n[1].each { |e| out.push(e) }\n[2].reduce(0) { |a, b| () }\n")?
+        let errors = project.errors("--only Lint/UnmodifiedReduceAccumulator,Lint/UselessAssignment,Style/CollectionCompact,Style/InfiniteLoop,Style/MapIntoArray")?
+        let wanted: Vec<str> = [
+            "An error occurred while Lint/UselessAssignment cop was inspecting DIR/a.rb.",
+            "An error occurred while Style/CollectionCompact cop was inspecting DIR/a.rb:4:0.",
+            "An error occurred while Style/InfiniteLoop cop was inspecting DIR/a.rb:5:0.",
+            "An error occurred while Style/MapIntoArray cop was inspecting DIR/a.rb:7:0.",
+            "An error occurred while Lint/UnmodifiedReduceAccumulator cop was inspecting DIR/a.rb:8:0.",
+        ]
+        std.test.assert_msg(error_lines(errors, "An error occurred") == wanted, errors)
+    }
+}
+
+/// `Layout/LineLength` corrects nothing, but its offense at line 1 is one
+/// of the last iteration's, listed after the team's earlier cops.
+@tag("integration")
+test "an infinite loop names the cops in team order" {
+    provide { std.sys.Host } {
+        let project = Project.configured("loop-order", "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\nLayout/EmptyLineBetweenDefs:\n  NumberOfEmptyLines: 2\n")?
+        defer project.drop()
+        project.put("a.rb", "# ${"x".repeat(130)}\ndef a\nend\n\n\ndef b\nend\n\ndef c\nend\n")?
+        let errors = project.errors("-a --only Layout/EmptyLineBetweenDefs,Layout/EmptyLines,Layout/LineLength")?
+        std.test.assert_msg(errors.starts_with("Infinite loop detected in DIR/a.rb and caused by Layout/EmptyLines -> Layout/EmptyLineBetweenDefs, Layout/LineLength\n"), errors)
+    }
+}
+
+/// An error from `on_investigation_end` (no node) comes after the walk's:
+/// `Layout/LineLength`'s binary-line `Encoding::CompatibilityError` after
+/// its `NoMethodError` past the `__END__` cut.
+@tag("integration")
+test "investigation end errors come after the walk" {
+    provide { std.sys.Host } {
+        let project = Project.configured("end-error-order", "AllCops: {NewCops: disable, TargetRubyVersion: 3.4}\nLayout/LineLength:\n  Max: 20\n  AllowedPatterns: [!ruby/regexp \"/\u{e9}/\"]\n")?
+        defer project.drop()
+        project.put("a.rb", b"# encoding: binary\nx = \"\xff aaaaaaaaaaaaaaaaaaaaaaaaaa\"\nfoo(<<~X)\n__END__\n#{bar(aaaaaaaaaaaaaaaaaa, bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)}\nX\n")?
+        let errors = project.errors("--only Layout/LineLength")?
+        let wanted: Vec<str> = [
+            "An error occurred while Layout/LineLength cop was inspecting DIR/a.rb:5:2.",
+            "An error occurred while Layout/LineLength cop was inspecting DIR/a.rb.",
+        ]
+        std.test.assert_msg(error_lines(errors, "An error occurred while Layout") == wanted, errors)
+    }
+}
+
+// System errors: what upstream prints on stderr, less its backtrace, and the
+// exit status. (Recorded from `rubocop _1.92.3_`.)
+
+/// Checks what a run on the project prints on stderr, with the project's
+/// directory as `DIR`, and its status.
+priv fn Project.fails_with(project: Project, args: str, set: [(str, str)], stderr: str, status: i64) needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    let run = project.run("--only Style/StringLiterals --format files ${args}", ["RUBOCOP_CACHE_ROOT", "XDG_CACHE_HOME"], set)?
+    let got = std.text.replace(run.err(), project.dir, "DIR")
+    std.test.assert_msg(got == stderr && run.status == status, "${args}: exit ${run.status}, wanted ${status}\ngot:    ${got}\nwanted: ${stderr}")
+}
+
+@tag("integration")
+test "system errors read as upstream's" {
+    provide { std.sys.Host } {
+        let project = Project.configured("system-errors", "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("a.rb", "x = 'a'\n")?
+        std.sys.Fs.create_dir("${project.dir}/d")?
+        std.sys.Fs.symlink("l.rb", "${project.dir}/l.rb")?
+        project.fails_with("--cache false --color --out a.rb/x/y a.rb", [], "File exists @ dir_s_mkdir - a.rb\n", 2)?
+        project.fails_with("--cache false --out d a.rb", [], "Is a directory @ rb_sysopen - d\n", 2)?
+        project.fails_with("--cache false --color l.rb", [], "Too many levels of symbolic links @ rb_sysopen - DIR/l.rb\n", 2)?
+        project.fails_with("--cache false a.rb/b.rb", [], "Not a directory @ rb_sysopen - DIR/a.rb/b.rb\n", 2)?
+        // An empty argument.
+        project.fails_with("--cache false  ", [], "Is a directory @ io_fread - DIR\n", 2)?
+        project.fails_with("--cache false --config d a.rb", [], "Is a directory @ io_fread - DIR/d\n", 2)?
+        project.fails_with("--cache false --config a.rb/c.yml a.rb", [], "Not a directory @ rb_sysopen - DIR/a.rb/c.yml\n", 2)?
+        project.fails_with("--cache-root a.rb a.rb", [], "File exists @ dir_s_mkdir - a.rb\n", 2)?
+        project.fails_with("a.rb", [("RUBOCOP_CACHE_ROOT", "/dev/null")], "File exists @ dir_s_mkdir - /dev/null\n", 2)?
+        project.fails_with("a.rb", [("HOME", "/nonexistent/home")], "No such file or directory @ rb_check_realpath_internal - /nonexistent/home\n", 2)?
+        project.put("bytes.yml", b"AllCops:\n  NewCops: \xff\n")?
+        project.fails_with("--cache false --config bytes.yml a.rb", [], "(DIR/bytes.yml): invalid leading UTF-8 octet at line 1 column 1\n", 2)?
+        std.sys.Fs.remove("${project.dir}/.rubocop.yml")?
+        std.sys.Fs.symlink(".rubocop.yml", "${project.dir}/.rubocop.yml")?
+        project.fails_with("--init", [], "Too many levels of symbolic links @ rb_sysopen - .rubocop.yml\n", 2)?
+    }
+}
+
+/// `Options#parse` reads stdin, after `--require` and before any configuration.
+@tag("integration")
+test "a directory on stdin comes before other errors" {
+    provide { std.sys.Host } {
+        let project = Project.configured("stdin-directory", "AllCops: [\n")?
+        defer project.drop()
+        std.sys.Fs.create_dir("${project.dir}/d")?
+        project.put("raise.rb", "raise 'boom'\n")?
+        for args in ["a.rb", "a.rb -v", "a.rb --init", "a.rb --config none.yml"] {
+            let run = project.run_on_directory("--stdin ${args}")?
+            std.test.assert_msg(run.err() == "Is a directory @ io_fread - <STDIN>\n" && run.status == 2, "${args}: exit ${run.status}\n${run.err()}")
+        }
+        let run = project.run_on_directory("--require ./raise.rb --stdin a.rb")?
+        std.test.assert_msg(run.err().starts_with("boom\n") && run.status == 2, "exit ${run.status}\n${run.err()}")
+    }
+}
+
+/// Runs the program with the directory `d` on stdin.
+priv fn Project.run_on_directory(project: Project, args: str) -> Run needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    let command: Vec<std.bytes.Bytes> = [word("/bin/sh"), word("-c"), word("exec \"$$0\" \"$$@\" < d"), word(program())]
+    command.append_move(words(args))
+    project.execute(move command, [], [])?
+}
+
+/// The frames of the required file; upstream's own are left out.
+@tag("integration")
+test "exceptions in a required file read as upstream's" {
+    provide { std.sys.Host } {
+        let project = Project.configured("required", "AllCops:\n  NewCops: enable\n")?
+        defer project.drop()
+        project.put("a.rb", "x = 'a'\n")?
+        project.put("raise.rb", "[1].each do\n  raise ArgumentError, 'boom'\nend\n")?
+        for args in ["--require ./raise.rb a.rb", "--require ./raise.rb --init"] {
+            let run = project.run(args, [], [])?
+            std.test.assert_msg(run.status == 2 && run.err().starts_with("boom\n${project.dir}/raise.rb:2:in ") && !run.err().contains("config_helper"), "exit ${run.status}\n${run.err()}")
+        }
+        project.put("exit.rb", "exit 3\n")?
+        project.fails_with("--require ./exit.rb a.rb", [], "", 3)?
+        project.put("abort.rb", "abort 'bye'\n")?
+        project.fails_with("--require ./abort.rb a.rb", [], "bye\n", 1)?
+        project.put("interrupt.rb", "raise Interrupt\n")?
+        project.fails_with("--require ./interrupt.rb a.rb", [], "\nExiting...\n", 130)?
+        project.put("missing.rb", "raise NotImplementedError, 'later'\n")?
+        let run = project.run("--require ./missing.rb a.rb", [], [])?
+        std.test.assert_msg(run.status == 1 && run.err().starts_with("${project.dir}/missing.rb:1:in ") && run.err().contains(": later (NotImplementedError)\n"), "exit ${run.status}\n${run.err()}")
+        project.put(".rubocop.yml", "require: ./raise.rb\n")?
+        let run = project.run("a.rb", [], [])?
+        std.test.assert_msg(run.status == 2 && run.err().starts_with("boom\n${project.dir}/raise.rb:2:in "), "exit ${run.status}\n${run.err()}")
+    }
+}
+
+/// A cop only Ruby runs needs the worker script, which is not in the cache then.
+@tag("integration")
+test "the bridge runs without a cache directory" {
+    provide { std.sys.Host } {
+        let project = Project.configured("no-cache-directory", "AllCops:\n  NewCops: disable\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("a.rb", "x = 'a'\n")?
+        let run = project.run("--cache false --only Style/StringLiterals,Layout/LineLength --format files a.rb", ["RUBOCOP_CACHE_ROOT"], [("RUBOCOP_NATIVE_BRIDGE_ONLY", "1"), ("XDG_CACHE_HOME", "/dev/null")])?
+        std.test.assert_msg(run.err().is_empty() && run.status == 0, "exit ${run.status}\n${run.err()}")
+    }
+}
+
+/// Files without permissions, which root reads and writes all the same.
+@tag("integration")
+test "denied files read as upstream's" {
+    if std.os.current_euid() == .Some(0) { return }
+    provide { std.sys.Host } {
+        let project = Project.configured("denied", "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("a.rb", "x = \"a\"\n")?
+        project.put("b.rb", "x = 'a'\n")?
+        project.put("c.yml", "")?
+        project.forbid("a.rb", 0o444u32)?
+        project.fails_with("--cache false -a a.rb", [], "Permission denied @ rb_sysopen - DIR/a.rb\n", 2)?
+        project.forbid("b.rb", 0u32)?
+        project.forbid("c.yml", 0u32)?
+        project.fails_with("--cache false b.rb", [], "Permission denied @ rb_sysopen - DIR/b.rb\n", 2)?
+        project.fails_with("--cache false --config c.yml a.rb", [], "Permission denied @ rb_sysopen - DIR/c.yml\n", 2)?
+        project.fails_with("--cache false --out b.rb a.rb", [], "Permission denied @ rb_sysopen - b.rb\n", 2)?
+        std.sys.Fs.create_dir_mode("${project.dir}/ro", 0o555u32)?
+        project.fails_with("--cache-root ro a.rb", [], "Couldn't create cache directory. Continuing without cache.\n  Permission denied @ dir_s_mkdir - ro/rubocop_cache\n", 1)?
+        std.sys.Fs.create_dir("${project.dir}/kept")?
+        std.sys.Fs.create_dir_mode("${project.dir}/kept/rubocop_cache", 0o555u32)?
+        project.fails_with("--cache-root kept a.rb", [], "Couldn't create cache directory. Continuing without cache.\n  Permission denied @ dir_s_mkdir - kept/rubocop_cache\n", 1)?
+        project.fails_with("--cache-root kept --cache false a.rb", [], "", 1)?
+        // Results may be there.
+        std.sys.Fs.create_dir("${project.dir}/used")?
+        std.sys.Fs.create_dir("${project.dir}/used/rubocop_cache")?
+        std.sys.Fs.create_dir("${project.dir}/used/rubocop_cache/${"0".repeat(40)}")?
+        project.forbid("used/rubocop_cache", 0o555u32)?
+        project.fails_with("--cache-root used a.rb", [], "", 1)?
+        project.forbid("used/rubocop_cache", 0o755u32)?
+        project.put(".rubocop", "--color\n")?
+        project.forbid(".rubocop", 0u32)?
+        project.fails_with("a.rb", [], "Permission denied @ rb_sysopen - .rubocop (Errno::EACCES)\n", 1)?
+    }
+}
+
+/// `require 'bundler'` reads the lockfile to choose Bundler's version.
+@tag("integration")
+test "an unreadable lockfile ends the run" {
+    if std.os.current_euid() == .Some(0) { return }
+    provide { std.sys.Host } {
+        let project = Project.configured("denied-lockfile", "AllCops:\n  NewCops: enable\n")?
+        defer project.drop()
+        project.put("a.rb", "x = \"a\"\n")?
+        project.put("Gemfile.lock", "")?
+        project.forbid("Gemfile.lock", 0u32)?
+        // Without a Gemfile, RubyGems does not look for it.
+        project.fails_without_bundler("a.rb", [], "", 1)?
+        project.put("Gemfile", "")?
+        for args in ["a.rb", "--nope", "-v"] {
+            project.fails_without_bundler(args, [], "Permission denied @ rb_sysopen - DIR/Gemfile.lock (Errno::EACCES)\n", 1)?
+        }
+        project.fails_without_bundler("a.rb", [("BUNDLE_GEMFILE", "Gemfile")], "Permission denied @ rb_sysopen - Gemfile.lock (Errno::EACCES)\n", 1)?
+        project.fails_without_bundler("a.rb", [("BUNDLE_GEMFILE", "none")], "", 1)?
+        project.fails_without_bundler("a.rb", [("BUNDLER_VERSION", "2.0")], "", 1)?
+        project.put(".rubocop", "'")?
+        project.fails_without_bundler("a.rb", [], "Unmatched quote: \"'\" (ArgumentError)\n", 1)?
+        std.sys.Fs.remove("${project.dir}/.rubocop")?
+        // `gems.rb` is looked for first, and its lockfile under the wrong name.
+        project.put("gems.rb", "")?
+        project.put("gems.locked", "")?
+        project.forbid("gems.locked", 0u32)?
+        project.fails_without_bundler("a.rb", [], "", 1)?
+    }
+}
+
+/// [Project.fails_with] outside of `bundle exec`.
+priv fn Project.fails_without_bundler(project: Project, args: str, set: [(str, str)], stderr: str, status: i64) needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    let run = project.run("--cache false --only Style/StringLiterals --format files ${args}", ["BUNDLE_GEMFILE", "BUNDLER_VERSION"], set)?
+    let got = std.text.replace(run.err(), project.dir, "DIR")
+    std.test.assert_msg(got == stderr && run.status == status, "${args}: exit ${run.status}, wanted ${status}\ngot:    ${got}\nwanted: ${stderr}")
+}
+
+priv fn Project.forbid(project: Project, name: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } { rn.runner.correct.set_mode(project.path(name), .Read, mode)? }
+
+// Native only: a run whose cops are all native never starts a Ruby worker:
+// with the worker script pointing nowhere, any bridge call would show up as
+// an "An error occurred ... in the Ruby bridge" line and a non-zero
+// "workers started" count.
+
+/// Runs with `RUBOCOP_NATIVE_STATS`, and checks that no Ruby worker started.
+priv fn Project.run_native(project: Project, args: str) -> Run needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    let run = project.run(args, [], [NO_WORKER, ("RUBOCOP_NATIVE_STATS", "1")])?
+    let printed = "${run.out()}\n${run.err()}"
+    std.test.assert_msg(!printed.contains("Ruby bridge"), "a native-only run used the bridge (exit ${run.status}):\n${printed}")
+    std.test.assert_msg(run.err().contains("bridge: 0 workers started"), "a native-only run started a Ruby worker (exit ${run.status}):\n${printed}")
+    run
+}
+
+@tag("integration")
+test "a native only run never starts a worker" {
+    provide { std.sys.Host } {
+        let project = Project.configured("native-only", "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("a.rb", "class Foo  \n  def bar(x)\n    y = 'a' + \"b\"\n    x.map { |v| v*2 }\n  end\n\n  def camelCase\n    /a(?<n>b)/ =~ \"ab\"\n    n\n  end\nend\n")?
+        project.put("b.rb", "# frozen_string_literal: true\n\nputs 1\n")?
+
+        let run = project.run_native("--only Layout/TrailingWhitespace,Layout/IndentationWidth,Layout/SpaceAroundOperators,Style/StringLiterals,Style/RedundantReturn,Style/HashSyntax,Lint/AmbiguousOperatorPrecedence,Naming/MethodName --format simple")?
+        assert run.status == 1
+        std.test.assert_msg(run.out().contains("Layout/TrailingWhitespace"), run.out())
+
+        // `-a` with a cop whose corrections are native.
+        let _ = project.run_native("-a --only Layout/TrailingWhitespace --format simple")?
+        let corrected = std.sys.Fs.read_os(project.path("a.rb"))?
+        assert !std.text.from_utf8_lossy(corrected).contains("Foo  \n")
+    }
+}
+
+/// `RUBOCOP_NATIVE_EXPECT_NATIVE` (bench/copdiff.rb, bench/difftest.rb):
+/// a listed cop that would run in the bridge stops the run.
+@tag("integration")
+test "expect native stops a bridged run" {
+    provide { std.sys.Host } {
+        let project = Project.configured("expect-native", "AllCops:\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("a.rb", "x = 1  \n")?
+        let run = project.run("--only Layout/TrailingWhitespace", [], [NO_WORKER, ("RUBOCOP_NATIVE_BRIDGE_ONLY", "1"), ("RUBOCOP_NATIVE_EXPECT_NATIVE", "TrailingWhitespace")])?
+        std.test.assert_msg(run.status == 2, run.err())
+        std.test.assert_msg(run.err().contains("RUBOCOP_NATIVE_EXPECT_NATIVE: Layout/TrailingWhitespace would run in the Ruby bridge"), run.err())
+    }
+}
+
+/// A file the Parser gem reads differently from Prism runs every cop in the
+/// bridge: with `RUBOCOP_NATIVE_EXPECT_NATIVE` the run says so (and goes on).
+@tag("integration")
+test "expect native warns about a bridged file" {
+    provide { std.sys.Host } {
+        let project = Project.configured("expect-native-file", "AllCops:\n  TargetRubyVersion: 3.1\n")?
+        defer project.drop()
+        project.put("a.rb", "x.map { _1 [0] }  \n")?
+        let run = project.run("--only Layout/TrailingWhitespace a.rb", [], [("RUBOCOP_NATIVE_EXPECT_NATIVE", "Layout/TrailingWhitespace")])?
+        std.test.assert_msg(run.err().contains("Layout/TrailingWhitespace ran in the Ruby bridge"), run.err())
+        std.test.assert_msg(run.status != 2, run.err())
+    }
+}
+
+/// A magic comment naming UTF-8 leaves Parser's buffer as it is, so the
+/// syntax check stays native at Prism targets, offense included.
+@tag("integration")
+test "a utf8 magic comment keeps the syntax check native" {
+    provide { std.sys.Host } {
+        let project = Project.configured("utf8-magic", "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 4.0\n")?
+        defer project.drop()
+        project.put("a.rb", "# encoding: utf-8\n# frozen_string_literal: true\n\nputs '\u{e9}'\n")?
+        project.put("b.rb", "#!/usr/bin/env ruby\n# -*- coding: UTF-8 -*-\ndef foo(\n  bar\nend\n")?
+        let out = project.run_native("--format emacs --only Lint/Syntax")?.out()
+        std.test.assert_msg(out.contains("b.rb:5:1: F: Lint/Syntax: unexpected 'end'"), out)
+        std.test.assert_msg(!out.contains("a.rb"), out)
+    }
+}
+
+/// Other encodings Parser transcodes exactly, and regexps whose character
+/// types, properties and look-behinds Ruby's Onigmo takes, keep the syntax
+/// check native too.
+@tag("integration")
+test "transcoded files and common regexps keep the syntax check native" {
+    provide { std.sys.Host } {
+        let project = Project.configured("other-encodings", "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("a.rb", b"# encoding: iso-8859-1\nA = \"caf\xe9\"\n")?
+        project.put("b.rb", "# encoding: us-ascii\nclass B\nend\n")?
+        project.put("c.rb", "# encoding: binary\nC = \"\\xff\"\n")?
+        project.put("d.rb", "D = [/\\A\\d{4}-\\d{2}\\z/, /[\\w-]+/, /[\\p{Alnum}_\\-]+/, /(?<!::)\\w/, /(?<=a|bc)d/]\n")?
+        assert project.run_native("--format emacs --only Lint/Syntax")?.out() == ""
+    }
+}
+
+// Files and directories whose names are not valid UTF-8: found, read,
+// configured and reported with their exact bytes, as upstream does. The
+// expected outputs are `rubocop _1.92.3_`'s (no `LANG`). macOS cannot make
+// such names, so the tests that need them run on Linux.
+
+/// A project with `bad\xff.rb`, `a\xff.gemfile` (where the system can make
+/// them) and `good.rb`.
+priv fn Project.raw_names(name: str) -> Project needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let project = Project.configured(name, "AllCops: {NewCops: disable, TargetRubyVersion: 3.4}\n")?
+    if std.os.linux() {
+        project.put(b"bad\xff.rb", "x  = 1\n")?
+        project.put(b"a\xff.gemfile", "source \"x\"\n")?
+    }
+    project.put("good.rb", "y = 'ok'\n")?
+    project
+}
+
+const GEMFILE_OFFENSE: str = ":1:8: C: [Correctable] Style/StringLiterals: Prefer single-quoted strings when you don't need string interpolation or special symbols.\n"
+
+const BAD_OFFENSE: str = ":1:2: C: [Correctable] Layout/ExtraSpacing: Unnecessary spacing detected.\n"
+
+priv fn gemfile_offense() -> Vec<u8> { joined(b"a\xff.gemfile", GEMFILE_OFFENSE) }
+
+priv fn bad_offense() -> Vec<u8> { joined(b"bad\xff.rb", BAD_OFFENSE) }
+
+@tag("integration")
+@target(os: "linux")
+test "discovery finds and reports raw names" {
+    provide { std.sys.Host } {
+        let project = Project.raw_names("raw-discovery")?
+        defer project.drop()
+        let run = project.run_plain("--format emacs")?
+        std.test.assert_msg(run.status == 1, run.err())
+        same(run.stdout, joined(gemfile_offense(), bad_offense()))
+        let listed = project.run_plain("-L")?
+        assert listed.status == 0
+        same(listed.stdout, b"a\xff.gemfile\nbad\xff.rb\ngood.rb\n")
+        // `Pathname#relative_path_from` raises on the UTF-8 string upstream
+        // holds for a name it found below `.`; `finished` still runs.
+        let walked = project.run_plain("--format worst .")?
+        assert walked.status == 2
+        same(walked.stdout, b"\n--\n0  Total in 0 files\n\n")
+        same(walked.stderr, b"invalid byte sequence in UTF-8\n")
+        // Outside a UTF-8 locale, `Dir.pwd` (no arguments) and `ARGV` are
+        // binary, and so are the paths found from them: no error.
+        let plain = project.run_plain("--format worst")?
+        std.test.assert_msg(plain.status == 1, plain.err())
+        same(plain.stdout, b"\n1  a\xff.gemfile\n1  bad\xff.rb\n--\n2  Total in 2 files\n\n")
+        let named = project.run_plain(b"--format worst bad\xff.rb")?
+        std.test.assert_msg(named.status == 1, named.err())
+        same(named.stdout, b"\n1  bad\xff.rb\n--\n1  Total in 1 file\n\n")
+    }
+}
+
+@tag("integration")
+@target(os: "linux")
+test "explicit raw names are inspected" {
+    provide { std.sys.Host } {
+        let project = Project.raw_names("raw-explicit")?
+        defer project.drop()
+        let run = project.run_plain(b"--format emacs bad\xff.rb a\xff.gemfile")?
+        std.test.assert_msg(run.status == 1, run.err())
+        same(run.stdout, joined(bad_offense(), gemfile_offense()))
+    }
+}
+
+@tag("integration")
+@target(os: "linux")
+test "a raw directory has its own config" {
+    provide { std.sys.Host, std.os.Libc } {
+        let project = Project.configured("raw-dir", "AllCops: {NewCops: disable, TargetRubyVersion: 3.4}\n")?
+        defer project.drop()
+        std.os.mkdir_bytes(joined("${project.dir}/", b"dir\xfe"), 0o755)?
+        project.put(b"dir\xfe/.rubocop.yml", "inherit_from: ../.rubocop.yml\nStyle/StringLiterals:\n  EnforcedStyle: double_quotes\n")?
+        project.put(b"dir\xfe/in.rb", "w = 'a'\n")?
+        let wanted = joined(b"dir\xfe", "/in.rb:1:5: C: [Correctable] Style/StringLiterals: Prefer double-quoted strings unless you need single quotes to avoid extra backslashes for escaping.\n")
+        let run = project.run_plain(b"--format emacs dir\xfe/in.rb")?
+        std.test.assert_msg(run.status == 1, run.err())
+        same(run.stdout, wanted)
+        // Outside a UTF-8 locale `ARGV` is binary, so upstream walks the
+        // directory without complaint.
+        let walked = project.run_plain(b"--format emacs dir\xfe")?
+        std.test.assert_msg(walked.status == 1, walked.err())
+        same(walked.stdout, wanted)
+        // Below an ASCII base, upstream's directory names are UTF-8 strings,
+        // and escaping glob characters in one that is not valid UTF-8 raises.
+        let dot = project.run_plain(".")?
+        assert dot.status == 2
+        same(dot.stdout, b"")
+        same(dot.stderr, b"invalid byte sequence in UTF-8\n")
+    }
+}
+
+/// Names holding private-use characters in U+F700..U+F7FF (valid UTF-8;
+/// raw bytes are spelled in that range) are read, and match `Exclude`
+/// globs and regexps written with those characters.
+@tag("integration")
+test "private use names match config patterns" {
+    provide { std.sys.Host } {
+        for (tag, c) in [("f701", "\u{F701}"), ("f7ff", "\u{F7FF}")] {
+            let project = Project.new("private-use-${tag}")?
+            defer project.drop()
+            let name = "icon${c}.rb"
+            project.put(name, "x  = 1\n")?
+            project.put("other.rb", "y  = 1\n")?
+            let unexcluded = project.report("AllCops: {NewCops: disable}\n")?
+            std.test.assert_msg(unexcluded.contains("${name}:1:2:"), unexcluded)
+            same(project.run_plain("-L")?.stdout, "${name}\nother.rb\n")
+            for exclude in ["['**/${name}']", "['**/icon?.rb']", "['**/icon[${c}].rb']", "[!ruby/regexp '/icon${c}\\.rb$$/']"] {
+                let out = project.report("AllCops: {NewCops: disable, Exclude: ${exclude}}\n")?
+                std.test.assert_msg(!out.contains(name), "${exclude}: ${out}")
+                std.test.assert_msg(out.contains("other.rb"), "${exclude}: ${out}")
+            }
+        }
+    }
+}
+
+/// What a run under `config` prints.
+priv fn Project.report(project: Project, config: str) -> str needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    project.put(".rubocop.yml", config)?
+    project.run_plain("--format emacs")?.out()
+}
+
+/// [Project.run_plain] with `--format emacs`. Without a locale the Ruby helper
+/// reads the ERB below as US-ASCII, and the `json` gem of some Rubies (3.4
+/// here) refuses it; macOS, which has no raw-byte names here, is given one.
+priv fn Project.run_erb(project: Project) -> Run needs { Shell } fails { std.sys.IoError, std.Malformed } {
+    if std.os.linux() { return project.run_plain("--format emacs")? }
+    project.run_two_cops("--format emacs", [NO_WORKER, ("LC_CTYPE", "en_US.UTF-8")])?
+}
+
+/// A project directory holding a private-use character: relative `Exclude`
+/// entries and `inherit_from` names with one still resolve.
+@tag("integration")
+test "a private use project directory" {
+    provide { std.sys.Host } {
+        let parent = Project.new("private-use-project")?
+        defer parent.drop()
+        let project = Project { dir: "${parent.dir}/w\u{F7FF}" }
+        std.sys.Fs.make_dir_all(project.dir)?
+        project.put("base\u{F701}.yml", "AllCops: {NewCops: disable, Exclude: ['skip.rb']}\n")?
+        // ERB, which runs in the config's directory.
+        project.put(".rubocop.yml", "inherit_from: base\u{F701}.yml\n<% File.read('base\u{F701}.yml') %>\n")?
+        project.put("skip.rb", "x  = 1\n")?
+        project.put("keep.rb", "y  = 1\n")?
+        let run = project.run_erb()?
+        std.test.assert_msg(run.status == 1, run.err())
+        std.test.assert_msg(run.out().starts_with("keep.rb:1:2:"), run.out())
+        std.test.assert_msg(!run.out().contains("skip.rb"), run.out())
+        // A raw-byte name inside it is found and read.
+        if std.os.linux() {
+            project.put(b"bad\xfe.rb", "z  = 1\n")?
+            let found = project.run_erb()?
+            std.test.assert_msg(found.status == 1, found.err())
+            std.test.assert_msg(std.bytes.starts_with(found.stdout, b"bad\xfe.rb:1:2:"), found.out())
+            let named = project.run_plain(b"--format emacs bad\xfe.rb")?
+            std.test.assert_msg(named.status == 1, named.err())
+            std.test.assert_msg(std.bytes.starts_with(named.stdout, b"bad\xfe.rb:1:2:"), named.out())
+            std.sys.Fs.remove_os(project.path(b"bad\xfe.rb"))?
+        }
+        // Walking down into it from an ASCII base is fine too: the name is
+        // valid UTF-8, whatever bytes U+F7FF also spells.
+        parent.put(".rubocop.yml", "AllCops: {NewCops: disable}\n")?
+        let above = parent.run_erb()?
+        std.test.assert_msg(above.status == 1, above.err())
+        std.test.assert_msg(above.out().contains("w\u{F7FF}/keep.rb:1:2:"), above.out())
+    }
+}
+
+/// In a UTF-8 locale `ARGV` holds UTF-8 strings, and OptionParser raises on
+/// one that is not valid.
+@tag("integration")
+test "a raw argument in a utf8 locale is an error" {
+    provide { std.sys.Host } {
+        let project = Project.raw_names("raw-utf8-argv")?
+        defer project.drop()
+        let run = project.run(b"--cache false bad\xff.rb", LOCALE, [NO_WORKER, ("LANG", "C.UTF-8")])?
+        assert run.status == 2
+        same(run.stdout, b"")
+        same(run.stderr, b"invalid byte sequence in UTF-8\n")
+    }
+}
+
+/// A `--stdin` name that doesn't exist and holds U+F7FF (valid UTF-8) is
+/// reported as given, not as the raw byte U+F7FF also spells.
+@tag("integration")
+test "a stdin name with a private use character" {
+    provide { std.sys.Host } {
+        let project = Project.raw_names("stdin-private-use")?
+        defer project.drop()
+        project.put("stdin.txt", "x  = 1\n")?
+        let command: Vec<std.bytes.Bytes> = [word("/bin/sh"), word("-c"), word("exec \"$$0\" \"$$@\" < stdin.txt"), word(program())]
+        command.append_move(words("--cache false --only Layout/ExtraSpacing --format emacs --stdin icon\u{F7FF}.rb"))
+        let run = project.execute(move command, LOCALE, [NO_WORKER])?
+        same(run.stdout, "${project.dir}/icon\u{F7FF}.rb:1:2: C: [Correctable] Layout/ExtraSpacing: Unnecessary spacing detected.\n")
+    }
+}
+
+const BINARY_PATH: str = """
+    DIR/dî/é.rb:1:1: C: Naming/FileName: The name of this source file (`é.rb`) should use snake_case.
+    DIR/dî/é.rb:2:1: C: [Correctable] Style/RedundantFormat: Use `'DIR/dî/é.rb'` directly instead of `format`.
+
+    """
+
+const UTF8_PATH: str = """
+    DIR/dî/é.rb:1:1: W: [Correctable] Lint/RequireRelativeSelfPath: Remove the `require_relative` that requires itself.
+    DIR/dî/é.rb:1:1: C: Naming/InclusiveLanguage: Consider replacing 'dî' in file path with another term.
+    DIR/dî/é.rb:2:1: C: [Correctable] Style/RedundantFormat: Use `'DIR/dî/é.rb'` directly instead of `format`.
+
+    """
+
+/// In the C locale a path that is not ASCII is a UTF-8 string upstream if it
+/// was found below a directory named by an argument, and binary otherwise.
+@tag("integration")
+test "paths in the C locale" {
+    provide { std.sys.Host } {
+        let project = Project.configured("c-locale-paths", "Naming/InclusiveLanguage:\n  Enabled: true\n  CheckFilepaths: true\n  FlaggedTerms:\n    dî: {}\n")?
+        defer project.drop()
+        std.sys.Fs.create_dir("${project.dir}/dî")?
+        project.put("dî/é.rb", "require_relative 'é'\nformat('%s', __FILE__)\n")?
+        for (args, offenses) in [("", BINARY_PATH), (" dî", BINARY_PATH), (" dî/é.rb", BINARY_PATH), (" .", UTF8_PATH)] {
+            let run = project.run("--cache false --only Naming/FileName,Naming/InclusiveLanguage,Lint/RequireRelativeSelfPath,Style/RedundantFormat --format emacs${args}", LOCALE, [NO_WORKER, ("LC_ALL", "C")])?
+            let got = std.text.replace(run.out(), project.dir, "DIR")
+            std.test.assert_msg(got == offenses, "${args}:\n${got}\n${run.err()}")
+        }
+    }
+}
+
+/// A file that nests deeply is inspected as any other.
+@tag("integration")
+test "deeply nested files" {
+    provide { std.sys.Host } {
+        let project = Project.configured("deep", "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("a.rb", "x  = 1\n")?
+        project.put("ifs.rb", "${"if a\n".repeat(1000)}x\n${"end\n".repeat(1000)}")?
+        project.put("ternaries.rb", "${"a ? b : (".repeat(300)}x${")".repeat(300)}\n")?
+        let run = project.run_native("--cache false --format emacs --only Layout/ExtraSpacing,Style/RedundantCondition,Lint/DuplicateBranch,Style/IdenticalConditionalBranches")?
+        assert run.status == 1
+        assert run.out().ends_with("a.rb:1:2: C: [Correctable] Layout/ExtraSpacing: Unnecessary spacing detected.\n")
+    }
+}
+
+/// One that overflows Ruby's stack ends the run, as it does upstream's.
+@tag("integration")
+test "a file nested too deeply" {
+    provide { std.sys.Host } {
+        let project = Project.configured("too-deep", "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\n")?
+        defer project.drop()
+        project.put("ifs.rb", "${"if a\n".repeat(3000)}x\n${"end\n".repeat(3000)}")?
+        let run = project.run("--cache false --format emacs --only Layout/ExtraSpacing", [], [NO_WORKER])?
+        assert run.status == 1
+        assert run.out() == ""
+        assert run.err().contains("stack level too deep (SystemStackError)")
+    }
+}

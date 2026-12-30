@@ -1,0 +1,214 @@
+/// The `HashSubset` mixin: `select`, `filter` and `reject` blocks that only
+/// compare the key, which `Hash#except` or `Hash#slice` says directly.
+namespace rn.cops.style_hash_except.hash_subset
+
+/// Which cop: `semantically_except_method?` or its negation.
+@derive(Copy, Eq)
+pub enum Subset {
+    Except
+    /// For `Style/HashSlice`, which shares this mixin.
+    Slice
+}
+
+pub struct Configured {
+    cop_name: str
+    subset: Subset
+    /// `AllCops: ActiveSupportExtensionsEnabled`.
+    active_support: bool
+    /// `parser_whitequark` folds `- 1` into one (literal) numeric.
+    whitequark: bool
+}
+
+pub fn Configured.new(cop_name: str, subset: Subset, config: rn.config.config.Config) -> Configured {
+    let active_support = config.is_on_for_all_cops("ActiveSupportExtensionsEnabled")
+    Configured { cop_name: cop_name.clone(), subset, active_support, whitequark: config.parser_engine() == "parser_whitequark" }
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"reject", b"select", b"filter"]) {
+        if cop.check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let method = call.name().as_slice()
+    let block = rn.shapes.literal_block(call)?
+    if call.arguments().is_some() { return .None }
+    let found = key_test(block)?
+    let source = file.source
+    let compared = found.send.name().as_slice()
+    // `extracts_hash_subset?`
+    if !cop.is_supported(compared) { return .None }
+    let .Some(range) = range_include(found.send, found.argument) else {
+        let start = call.location().start()
+        file.cop_error(rn.cops.CopError {
+            cop: cop.cop_name.clone(),
+            line: .Some(rn.cops.util.line0(source, start) + 1),
+            column: .Some(rn.cops.util.column(source, start)),
+            class: "NoMethodError",
+            message: "undefined method `begin_type?' for nil",
+        })
+        return .None
+    }
+    if range { return .None }
+    // The range check raised unless there is a receiver.
+    let receiver = found.send.receiver()?
+    // `slices_key?`: no read of the value on either side, and the receiver
+    // (`in?`) or the argument has the key's source.
+    let slices = compared == b"include?" || compared == b"exclude?" || compared == b"in?"
+    if slices {
+        if is_local(receiver, found.value) || is_local(found.argument, found.value) { return .None }
+        let searched = if compared == b"in?" { receiver } else { found.argument }
+        if searched.location().as_slice() != found.key { return .None }
+    }
+    // `except_key`: the side of the comparison whose source is not the key
+    // argument's (the argument when both are).
+    let key = if receiver.location().as_slice() == found.key { found.argument } else { receiver }
+    // `==`/`!=` (the block's body itself, not under `!`) need a `sym` or `str` key.
+    if !found.negated && (compared == b"==" || compared == b"!=") && !is_sym_or_str(key, source.raw) { return .None }
+    let except = if method == b"reject" {
+        compared == b"==" || compared == b"eql?" || is_inclusion(compared, found.negated)
+    } else {
+        compared == b"!=" || is_inclusion(compared, !found.negated)
+    }
+    if except != (cop.subset == .Except) { return .None }
+    let selector = call.message_loc()?
+    let (begin, end) = (selector.start(), block.closing_loc().end())
+    let preferred = match cop.subset {
+        .Except => "except(${cop.key_source(key, source)})"
+        .Slice => "slice(${cop.key_source(key, source)})"
+    }
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(preferred))
+    let offense = rn.offense.Offense.new(cop.cop_name, "Use `${preferred}` instead.", begin, end)
+    .Some(offense.corrected_by([move edit]))
+}
+
+priv fn Configured.is_supported(cop: Configured, method: [u8]) -> bool {
+    method == b"==" || method == b"!=" || method == b"eql?" || method == b"include?" ||
+        (cop.active_support && (method == b"in?" || method == b"exclude?"))
+}
+
+priv fn is_inclusion(method: [u8], negated: bool) -> bool {
+    if negated { method == b"exclude?" } else { method == b"include?" || method == b"in?" }
+}
+
+/// A block body that tests the key: the comparison `send`, its argument, and
+/// whether a `!` wraps it.
+@derive(Copy)
+struct KeyTest {
+    key: [u8]
+    value: [u8]
+    send: prism.CallNode
+    argument: prism.Node
+    negated: bool
+}
+
+/// The block's Parser shape (`block_with_first_arg_check?`).
+priv fn key_test(block: prism.BlockNode) -> Option<KeyTest> {
+    if rn.shapes.block_kind(block) != .Block { return .None }
+    let outer = block.parameters()?.as_block_parameters_node()?
+    if !outer.locals().is_empty() { return .None }
+    let params = outer.parameters()?
+    if params.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { return .None }
+    if !params.optionals().is_empty() || !params.posts().is_empty() || !params.keywords().is_empty() { return .None }
+    if params.keyword_rest().is_some() || params.block().is_some() || params.requireds().len() != 2 { return .None }
+    let key = params.requireds().at(0).as_required_parameter_node()?.name().as_slice()
+    let value = params.requireds().at(1).as_required_parameter_node()?.name().as_slice()
+    let statements = block.body()?.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let body = rn.shapes.plain_send(statements.at(0))?
+    if key_comparison(body, key) is .Some(argument) { return .Some(KeyTest { key, value, send: body, argument, negated: false }) }
+    if body.name().as_slice() != b"!" || rn.cops.util.arguments.count(body) != 0 { return .None }
+    let inner = rn.shapes.plain_send(body.receiver()?)?
+    .Some(KeyTest { key, value, send: inner, argument: key_comparison(inner, key)?, negated: true })
+}
+
+
+/// `{(send (lvar _key) _ $_) (send $_ _ (lvar _key))}`: the only argument, when
+/// it or the receiver reads the key.
+priv fn key_comparison(call: prism.CallNode, key: [u8]) -> Option<prism.Node> {
+    if rn.cops.util.arguments.count(call) != 1 { return .None }
+    let argument = rn.cops.util.arguments.all(call)[0]
+    let on_key = call.receiver() is .Some(receiver) && is_local(receiver, key)
+    if on_key || is_local(argument, key) { .Some(argument) } else { .None }
+}
+
+priv fn is_local(node: prism.Node, name: [u8]) -> bool {
+    node.as_local_variable_read_node() is .Some(local) && local.name().as_slice() == name
+}
+
+/// `range_include?`: a range argument, or a range receiver inside any number of
+/// `begin`s (each replaced by its first child). `None` where upstream raises
+/// NoMethodError (`nil.begin_type?`).
+priv fn range_include(send: prism.CallNode, argument: prism.Node) -> Option<bool> {
+    if argument.kind() == .RangeNode { return .Some(true) }
+    let receiver = send.receiver()?
+    while receiver.as_parentheses_node() is .Some(parentheses) {
+        let body = parentheses.body()?
+        receiver = match body.as_statements_node() {
+            .Some(statements) => statements.body().first()?
+            .None => body
+        }
+    }
+    .Some(receiver.kind() == .RangeNode)
+}
+
+priv fn is_sym_or_str(node: prism.Node, src: [u8]) -> bool needs { std.sys.Env } {
+    match node.kind() {
+        .SymbolNode => std.bytes.starts_with(rn.cops.util.parser_eq.parser_sexp(src, node), b"(sym")
+        .SourceFileNode => true
+        .StringNode => std.bytes.starts_with(rn.cops.util.parser_eq.parser_sexp(src, node), b"(str")
+        _ => false
+    }
+}
+
+/// `except_key_source`
+priv fn Configured.key_source(cop: Configured, key: prism.Node, source: rn.source.SourceFile) -> str needs { std.sys.Env } {
+    if key.as_array_node() is .Some(array) {
+        let percent = array.opening_loc() is .Some(opening) && std.bytes.starts_with(opening.as_slice(), b"%")
+        let elements = array.elements()
+        let parts: Vec<str> = []
+        for i in 0..elements.len() {
+            let element = elements.at(i)
+            parts.push(if percent { decorated_source(element, source) } else { text_of(element, source) })
+        }
+        return std.text.join(parts, ", ")
+    }
+    if cop.is_literal(key) { text_of(key, source) } else { "*${text_of(key, source)}" }
+}
+
+priv fn text_of(node: prism.Node, source: rn.source.SourceFile) -> str {
+    source.text(node.location().start(), node.location().end()).clone()
+}
+
+/// `Node#literal?`
+priv fn Configured.is_literal(cop: Configured, node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SourceFileNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceLineNode => true
+        .SymbolNode | .InterpolatedSymbolNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode => true
+        .ArrayNode | .HashNode | .KeywordHashNode | .RangeNode | .TrueNode | .FalseNode | .NilNode => true
+        .CallNode => cop.whitequark && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some()
+        _ => false
+    }
+}
+
+/// `decorate_source`, for an element of a percent literal.
+priv fn decorated_source(node: prism.Node, source: rn.source.SourceFile) -> str needs { std.sys.Env } {
+    let kind = node.kind()
+    let text = text_of(node, source)
+    let parsed: Vec<u8> = if kind == .SymbolNode || kind == .StringNode { rn.cops.util.parser_eq.parser_sexp(source.raw, node) } else { [] }
+    if kind == .InterpolatedSymbolNode || std.bytes.starts_with(parsed, b"(dsym") { return ":\"${text}\"" }
+    if kind == .InterpolatedStringNode || std.bytes.starts_with(parsed, b"(dstr") { return "\"${text}\"" }
+    if kind == .SymbolNode { return ":${text}" }
+    let .Some(string) = node.as_string_node() else { return "'${text}'" }
+    let quoted = "'"
+    for c in source.decode_bytes(string.unescaped()).chars() {
+        if c == '\'' || c == '\\' { quoted.push_scalar('\\') }
+        quoted.push_scalar(c + 0u32)
+    }
+    quoted.push_scalar('\'')
+    move quoted
+}

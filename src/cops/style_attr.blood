@@ -1,0 +1,81 @@
+namespace rn.cops.style_attr
+
+pub const COP_NAME: str = "Style/Attr"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleAttr), notes: "zero diffs: spec corpus, real-world corpus (own and default config), edge cases at Ruby 2.7 and 3.4 (numblock/itblock), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus; no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleAttr(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block() })))
+}
+
+/// Which Prism blocks are Parser `numblock`s and `itblock`s for the target Ruby.
+@derive(Copy)
+pub struct Configured {
+    numblock: bool
+    itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), cop) }
+
+priv fn check(nodes: rn.cops.nodes.NodeIndex, cop: Configured) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls_to([b"attr"]) {
+        if call.receiver().is_some() || !rn.shapes.has_parser_args(call) { continue }
+        if !cop.allowed_context(nodes, id) && attr_offense(call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn attr_offense(call: prism.CallNode) -> Option<rn.offense.Offense> {
+    let selector = call.message_loc()?
+    let (begin, end) = (selector.start(), selector.end())
+    let replacement = "attr_reader"
+    let setter: Option<rn.offense.Edit> = .None
+    if call.arguments() is .Some(arguments) {
+        let names = arguments.arguments()
+        let passes_block = call.block() is .Some(block) && block.kind() == .BlockArgumentNode
+        if !passes_block && names.at(names.len() - 1).kind() == .TrueNode { replacement = "attr_accessor" }
+        if names.len() > 1 && names.at(1).kind() is .TrueNode | .FalseNode {
+            setter = .Some(.remove(names.at(0).location().end(), names.at(1).location().end()))
+        }
+    }
+    let edits: Vec<rn.offense.Edit> = [.replace(begin, end, std.bytes.of_str(replacement))]
+    if setter is .Some(edit) { edits.push(move edit) }
+    .Some(rn.offense.Offense.new(COP_NAME, "Do not use `attr`. Use `${replacement}` instead.", begin, end).corrected_by(move edits))
+}
+
+/// `allowed_context?` of the innermost Parser `class` or `block` at or around
+/// the call (its own block wraps it): any block that is not a `class_eval`, and
+/// a class or `class_eval` that defines an `attr` of its own.
+priv fn Configured.allowed_context(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let at: Option<u32> = .Some(id)
+    while at is .Some(current) {
+        let node = nodes.node(current)
+        if node.kind() == .ClassNode { return defines_attr(nodes, current) }
+        if rn.cops.util.blocks.is_plain_block(node, cop.numblock, cop.itblock) { return !is_class_eval(node) || defines_attr(nodes, current) }
+        at = nodes.parent(current)
+    }
+    false
+}
+
+
+
+
+/// `class_eval?`: `(block (send _ {:class_eval :module_eval}) ...)`.
+priv fn is_class_eval(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    let name = call.name().as_slice()
+    (name == b"class_eval" || name == b"module_eval") && !call.is_safe_navigation() && call.arguments().is_none()
+}
+
+/// `define_attr_method?`: whether `(def :attr ...)` is anywhere inside.
+priv fn defines_attr(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let end = nodes.end(id)
+    std.slice.any(nodes.ids_of(.DefNode), { def => def > id && def < end && is_attr_def(nodes.node(def)) })
+}
+
+priv fn is_attr_def(node: prism.Node) -> bool {
+    node.as_def_node() is .Some(def) && def.receiver().is_none() && def.name().as_slice() == b"attr"
+}

@@ -1,0 +1,107 @@
+namespace rn.cops.naming_binary_operator_parameter_name
+
+pub const COP_NAME: str = "Naming/BinaryOperatorParameterName"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingBinaryOperatorParameterName), notes: "0 diffs: spec corpus (7), rails/mastodon/discourse/sinatra/rubocop-rspec own and default config (36), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; hand-checked renames in patterns, guards, pins, masgn, rescue, for, op-asgn, shorthand hashes, shadowing blocks/lambdas, nested defs; no options." }
+
+pub const AUTOCORRECTS: bool = true
+
+/// The methods that take `other` though named with a word, and those that do
+/// not though named with an operator.
+const OP_LIKE_METHODS: [[u8]; 2] = [b"eql?", b"equal?"]
+const EXCLUDED: [[u8]; 8] = [b"+@", b"-@", b"[]", b"[]=", b"<<", b"===", b"`", b"=~"]
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.NamingBinaryOperatorParameterName(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        if nodes.node(id).as_def_node() is .Some(def) && check(def, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check(def: prism.DefNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let method = def.name().as_slice()
+    if def.receiver().is_some() || !is_operator(method, source) { return .None }
+    let parameter = only_parameter(def.parameters()?)?
+    let name = parameter.name().as_slice()
+    if name == b"other" || name == b"_other" { return .None }
+
+    let begin = parameter.location().start()
+    let edits: Vec<rn.offense.Edit> = [rename(begin, name)]
+    if def.body() is .Some(body) { rename_all(body, name, false, mut edits) }
+    // Upstream's corrector reports its replacements in source order.
+    edits.sort_by_key({ edit => edit.begin })
+    let message = "When defining the `${source.decode_bytes(method)}` operator, name its argument `other`."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, begin + name.len()).corrected_by(move edits))
+}
+
+/// `op_method?`: whether the name does not start with a word character.
+priv fn is_operator(name: [u8], source: rn.source.SourceFile) -> bool {
+    if std.slice.any(EXCLUDED, { method => method == name }) { return false }
+    if name[0] >= 0x80 { return !rn.unicode.is_word(std.text.scalar_at(source.decode_bytes(name), 0)) }
+    !rn.unicode.is_ascii_word(name[0].to_u32()) || std.slice.any(OP_LIKE_METHODS, { method => method == name })
+}
+
+/// `(args $(arg _))`
+priv fn only_parameter(list: prism.ParametersNode) -> Option<prism.RequiredParameterNode> {
+    let only = list.requireds().first()?
+    if only.end() != list.as_node().end() { return .None }
+    only.as_required_parameter_node()
+}
+
+priv fn rename(begin: u64, name: [u8]) -> rn.offense.Edit { rn.offense.Edit.replace(begin, begin + name.len(), b"other") }
+
+/// Renames each `lvar` and `lvasgn` outside the blocks that declare the name
+/// anew.
+priv fn rename_all(node: prism.Node, name: [u8], in_pattern: bool, mut edits: Vec<rn.offense.Edit>) {
+    if node.as_match_write_node() is .Some(write) {
+        // The variables of `match_with_lvasgn` are only in the regexp.
+        return rename_all(write.call().as_node(), name, in_pattern, mut edits)
+    }
+    if block_parameters(node) is .Some(list) && declares(list, name) { return }
+    let binds = in_pattern && node.kind() == .LocalVariableTargetNode
+    if !binds && rn.cops.util.local_variable.name(node) is .Some(variable) && variable == name { edits.push(rename(node.location().start(), name)) }
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        rename_all(child, name, rn.cops.util.local_variable.in_pattern(node, at, in_pattern), mut edits)
+        at = child.end()
+    }
+}
+
+/// The parameters of the `block` that a call or lambda is in Parser.
+priv fn block_parameters(node: prism.Node) -> Option<prism.BlockParametersNode> {
+    let list = match node.kind() {
+        .CallNode => rn.shapes.literal_block(node.as_call_node()?)?.parameters()
+        .SuperNode => node.as_super_node()?.block()?.as_block_node()?.parameters()
+        .ForwardingSuperNode => node.as_forwarding_super_node()?.block()?.parameters()
+        .LambdaNode => node.as_lambda_node()?.parameters()
+        _ => return .None
+    }
+    list?.as_block_parameters_node()
+}
+
+/// Whether one of the parameters or block-local variables, not counting those
+/// in a destructured one, has the name.
+priv fn declares(list: prism.BlockParametersNode, name: [u8]) -> bool {
+    if list.parameters() is .Some(parameters) && any_child_named(parameters.as_node(), name) { return true }
+    any_child_named(list.as_node(), name)
+}
+
+priv fn any_child_named(node: prism.Node, name: [u8]) -> bool {
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        if rn.cops.util.parameter_name.of(child) is .Some(declared) && declared == name { return true }
+        at = child.end()
+    }
+    false
+}

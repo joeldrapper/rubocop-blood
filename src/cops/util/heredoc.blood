@@ -1,0 +1,110 @@
+/// Heredocs, which four Prism node kinds can be.
+namespace rn.cops.util.heredoc
+
+@derive(Copy)
+pub struct Heredoc {
+    opening: prism.Location
+    /// The terminator's line.
+    closing: prism.Location
+    /// Where the body's first part starts, or the terminator if it is empty.
+    body: u64
+}
+
+/// `loc.heredoc_end.end_pos`: Prism's terminator has the line break after it.
+pub fn Heredoc.end(heredoc: Heredoc) -> u64 {
+    let terminator = heredoc.closing.as_slice()
+    heredoc.closing.end() - if terminator.ends_with(b"\r\n") { 2u64 } else if terminator.ends_with(b"\n") { 1u64 } else { 0u64 }
+}
+
+/// `loc.heredoc_end`: the whole line of the terminator, but not its line break.
+pub fn Heredoc.terminator(heredoc: Heredoc) -> (u64, u64) { (heredoc.closing.start(), heredoc.end()) }
+
+/// The kinds [heredoc] answers for.
+pub const KINDS: [prism.Kind; 4] = [.StringNode, .XStringNode, .InterpolatedStringNode, .InterpolatedXStringNode]
+
+pub fn heredoc(node: prism.Node) -> Option<Heredoc> {
+    let opening = opening_of(node)?
+    if !opening.as_slice().starts_with(b"<<") { return .None }
+    match node.kind() {
+        .StringNode => {
+            let string = node.as_string_node()?
+            .Some(Heredoc { opening, closing: string.closing_loc()?, body: string.content_loc().start() })
+        }
+        .XStringNode => {
+            let command = node.as_x_string_node()?
+            .Some(Heredoc { opening, closing: command.closing_loc(), body: command.content_loc().start() })
+        }
+        .InterpolatedStringNode => {
+            let string = node.as_interpolated_string_node()?
+            let closing = string.closing_loc()?
+            .Some(Heredoc { opening, closing, body: first_start(string.parts()) ?? closing.start() })
+        }
+        _ => {
+            let command = node.as_interpolated_x_string_node()?
+            let closing = command.closing_loc()
+            .Some(Heredoc { opening, closing, body: first_start(command.parts()) ?? closing.start() })
+        }
+    }
+}
+
+priv fn first_start(parts: prism.NodeList) -> Option<u64> { .Some(parts.first()?.location().start()) }
+
+/// The opening of a string or command literal, heredoc or not.
+pub fn opening_of(node: prism.Node) -> Option<prism.Location> {
+    match node.kind() {
+        .StringNode => node.as_string_node()?.opening_loc()
+        .XStringNode => .Some(node.as_x_string_node()?.opening_loc())
+        .InterpolatedStringNode => node.as_interpolated_string_node()?.opening_loc()
+        .InterpolatedXStringNode => .Some(node.as_interpolated_x_string_node()?.opening_loc())
+        _ => .None
+    }
+}
+
+/// `heredoc?`
+pub fn is_heredoc(node: prism.Node) -> bool { opening_of(node) is .Some(opening) && opening.as_slice().starts_with(b"<<") }
+
+/// Whether the node is a heredoc or has one in it.
+pub fn contains_heredoc(node: prism.Node) -> bool {
+    for id in node.index()..node.end() {
+        if is_heredoc(node.t.at(id)) { return true }
+    }
+    false
+}
+
+/// The [Heredoc.terminator] that comes last of those in the node.
+pub fn last_terminator(node: prism.Node) -> Option<(u64, u64)> {
+    let last: Option<(u64, u64)> = .None
+    for id in node.index()..node.end() {
+        let .Some(found) = heredoc(node.t.at(id)) else { continue }
+        if last is .Some(before) && found.end() <= before.1 { continue }
+        last = .Some(found.terminator())
+    }
+    last
+}
+
+/// The `<<~` heredocs in the node that are no commands.
+pub fn squiggly_heredocs(node: prism.Node) -> Vec<prism.Node> {
+    let found: Vec<prism.Node> = []
+    for id in node.index()..node.end() {
+        let inner = node.t.at(id)
+        if inner.kind() is .StringNode | .InterpolatedStringNode && opening_of(inner) is .Some(opening) && opening.as_slice().starts_with(b"<<~") { found.push(inner) }
+    }
+    move found
+}
+
+/// Whether Parser makes the node a `str` heredoc: text alone, and one line of it
+/// but for escaped line breaks.
+pub fn is_str_heredoc(node: prism.Node) -> bool {
+    if node.kind() is .XStringNode | .InterpolatedXStringNode { return false }
+    let .Some(heredoc) = heredoc(node) else { return false }
+    // Prism splits a `<<~` heredoc where lines are joined.
+    if node.as_interpolated_string_node() is .Some(string) && !string.parts().all({ part => part.kind() == .StringNode }) { return false }
+    let raw: [u8] = node.t.source()
+    let content = raw[heredoc.body..std.num.max(heredoc.body, heredoc.closing.start())]
+    let is_raw = std.bytes.find_byte_opt(heredoc.opening.as_slice(), '\'').is_some()
+    let lines: u64 = 0
+    for at in 0..content.len() {
+        if content[at] == '\n' && (is_raw || !rn.cops.bundler_gem_comment.gem_declaration.is_escaped_break(content, at)) { lines += 1 }
+    }
+    lines == 1
+}

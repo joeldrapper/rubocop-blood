@@ -1,0 +1,115 @@
+namespace rn.cops.style_sample
+
+pub const COP_NAME: str = "Style/Sample"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSample), notes: "0 diffs on the spec corpus, 5 real-world trees (own and default config) and adversarial inputs (op-assign sends, block-pass, literal blocks, `- 1` under both parser engines, `__LINE__`, bignums, CRLF); autocorrect -a/-A 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleSample(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source, file.nodes(), file.config.parser_engine() == "parser_whitequark")
+}
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, whitequark: bool) -> Vec<rn.offense.Offense> {
+    let checker = Checker { source, whitequark }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(rn.cops.util.send.KINDS) {
+        let .Some(send) = rn.cops.util.send.of(nodes.node(id)) else { continue }
+        if checker.offense(send) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+struct Checker {
+    source: view rn.source.SourceFile
+    whitequark: bool
+}
+
+@derive(Copy, Eq)
+enum Method {
+    First
+    Last
+    Index
+    At
+    Slice
+}
+
+priv fn method_named(name: [u8]) -> Option<Method> {
+    match name.len() {
+        2 => if name == b"[]" { .Some(.Index) } else if name == b"at" { .Some(.At) } else { .None }
+        4 => if name == b"last" { .Some(.Last) } else { .None }
+        5 => if name == b"first" { .Some(.First) } else if name == b"slice" { .Some(.Slice) } else { .None }
+        _ => .None
+    }
+}
+
+/// `on_send`.
+priv fn Checker.offense(checker: Checker, send: rn.cops.util.send.Send) -> Option<rn.offense.Offense> {
+    let method = method_named(send.name)?
+    let shuffle = send.receiver?.as_call_node()?
+    if shuffle.name().as_slice() != b"shuffle" || rn.shapes.literal_block(shuffle).is_some() { return .None }
+    let selector = shuffle.message_loc()?
+    let arguments = send.arguments()
+    // `offensive?` and the size `sample` takes.
+    let size: Option<str> = match method {
+        .First | .Last => if arguments.is_empty() { .None } else { .Some(checker.text(arguments[0])) }
+        .Index | .Slice => checker.sample_size(arguments)?
+        .At => {
+            let _ = checker.sample_size(arguments)?
+            .None
+        }
+    }
+    let shuffle_arguments = rn.cops.util.parser_eq.parser_args(shuffle.arguments(), shuffle.block())
+    let parts: Vec<str> = []
+    if size is .Some(size) { parts.push(size.clone()) }
+    if !shuffle_arguments.is_empty() { parts.push(checker.text(shuffle_arguments[0])) }
+    let correction: str = if parts.is_empty() { "sample" } else { "sample(${std.text.join(parts, ", ")})" }
+
+    let source = checker.source
+    let (begin, end) = (selector.start(), send.end)
+    let message = "Use `${correction}` instead of `${source.exact_text(begin, end)}`."
+    let state = source.formatted_state(message)
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end).with_message_state(state)
+    if !shuffle_arguments.is_empty() { return .Some(move offense) }
+    .Some(offense.corrected_by([rn.offense.Edit.replace(begin, end, source.text_bytes(correction))]))
+}
+
+priv fn Checker.text(checker: Checker, node: prism.Node) -> str {
+    let location = node.location()
+    checker.source.exact_text(location.start(), location.end())
+}
+
+priv fn Checker.int(checker: Checker, node: prism.Node) -> Option<std.bigint.BigInt> {
+    rn.cops.util.integer.big_value(node, checker.source.raw, checker.whitequark)
+}
+
+/// `sample_size`: `None` when the arguments pick something other than a
+/// random sample, `Some(None)` when `sample` takes no size.
+priv fn Checker.sample_size(checker: Checker, arguments: [prism.Node]) -> Option<Option<str>> {
+    if arguments.len() == 1 {
+        if arguments[0].as_range_node() is .Some(range) {
+            return .Some(.Some(checker.range_size(range)?.to_str()))
+        }
+        let index = checker.int(arguments[0])?
+        let picks_one = index.is_zero() || index == std.bigint.BigInt.one().neg()
+        return if picks_one { .Some(.None) } else { .None }
+    }
+    if arguments.len() != 2 { return .Some(.None) }
+    if !checker.int(arguments[0])?.is_zero() { return .None }
+    .Some(.Some(checker.int(arguments[1])?.to_str()))
+}
+
+/// The size of a slice from the start.
+priv fn Checker.range_size(checker: Checker, range: prism.RangeNode) -> Option<std.bigint.BigInt> {
+    if range.left() is .Some(low) && !checker.int(low)?.is_zero() { return .None }
+    let high = checker.int(range.right()?)?
+    if high.is_neg() { return .None }
+    .Some(if range.is_exclude_end() { high } else { high.add(std.bigint.BigInt.one()) })
+}

@@ -1,0 +1,74 @@
+namespace rn.cops.lint_raise_exception
+
+pub const COP_NAME: str = "Lint/RaiseException"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRaiseException), notes: "Verified: spec corpus, 5 repos own + default config, AllowedImplicitNamespaces (default, custom lists, [], String substring), autocorrect a/A" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let namespaces: Namespaces = match options.get("AllowedImplicitNamespaces") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => .Listed([])
+        .Some(.Array(names)) => .Listed([name.to_s() for name in names if name is .Str(_)])
+        .Some(.Str(names)) => .Substring(names.clone())
+        .Some(_) => return .Err("AllowedImplicitNamespaces is not an Array")
+    }
+    .Ok(.LintRaiseException(Box.new(Configured { namespaces: move namespaces })))
+}
+
+pub struct Configured {
+    namespaces: Namespaces
+}
+
+/// `AllowedImplicitNamespaces`: upstream only asks it to `include?` a name.
+enum Namespaces {
+    Listed(Vec<str>)
+    /// A String, whose `include?` finds any part of it.
+    Substring(str)
+}
+
+priv fn Namespaces.include(namespaces: Namespaces, name: [u8]) -> bool {
+    match namespaces {
+        .Listed(names) => names.any { listed => std.bytes.of_str(listed) == name }
+        .Substring(names) => name.is_empty() || std.bytes.find(names, 0, names.len(), name) < names.len()
+    }
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls_to([b"raise", b"fail"]) {
+        let .Some(class) = raised_exception(call) else { continue }
+        let rooted = class.kind() == .ConstantPathNode
+        if !rooted && cop.implicit_namespace(nodes, id) { continue }
+        let range = class.location()
+        let edit = rn.offense.Edit.replace(range.start(), range.end(), if rooted { b"::StandardError" } else { b"StandardError" })
+        offenses.push(rn.offense.Offense.warning(COP_NAME, "Use `StandardError` over `Exception`.", range.start(), range.end()).corrected_by([edit]))
+    }
+    move offenses
+}
+
+/// `exception?` and `exception_new_with_message?`: the `Exception` of
+/// `raise Exception, ...` or `raise Exception.new(...)`.
+priv fn raised_exception(call: prism.CallNode) -> Option<prism.Node> {
+    if call.receiver().is_some() { return .None }
+    let arguments = call.arguments()?.arguments()
+    let first = arguments.at(0)
+    if rn.shapes.is_global_const(first, [b"Exception"]) { return .Some(first) }
+
+    if arguments.len() != 1 || call.block().is_some() && rn.shapes.literal_block(call).is_none() { return .None }
+    let constructor = first.as_call_node()?
+    if constructor.name().as_slice() != b"new" || constructor.is_safe_navigation() || rn.shapes.literal_block(constructor).is_some() { return .None }
+    let class = constructor.receiver()?
+    if rn.shapes.is_global_const(class, [b"Exception"]) { .Some(class) } else { .None }
+}
+
+/// `implicit_namespace?`: an allowed `module` encloses the node.
+priv fn Configured.implicit_namespace(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let above = nodes.parent(id)
+    while above is .Some(ancestor) {
+        if nodes.node(ancestor).as_module_node() is .Some(definition) && cop.namespaces.include(definition.constant_path().location().as_slice()) { return true }
+        above = nodes.parent(ancestor)
+    }
+    false
+}

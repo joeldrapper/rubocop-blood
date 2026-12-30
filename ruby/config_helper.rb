@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # The parts of RuboCop's configuration loading that need Ruby, for
-# rubocop-native's Rust config resolution (src/config/helper.rs). The Rust
+# rubocop-native's config resolution (src/config/helper.blood). The native
 # side starts this only when a configuration needs it: ERB with Ruby code in
 # it, `inherit_gem`, `require`, `plugins` (or `--require`/`--plugin`).
 #
@@ -9,13 +9,13 @@
 #   ruby ruby/config_helper.rb --registry # print vendor/rubocop/registry.json
 #
 # Requests are JSON lines on stdin; each gets one JSON line on stdout:
-# `{"ok":true,...}` or `{"ok":false,"error":{"class":...,"message":...}}`.
+# `{"ok":true,...}` or `{"ok":false,"error":{"class":...,"message":...,"backtrace":[...],"status":...}}`.
 # Everything RuboCop writes to $stderr/$stdout during a request is captured
 # and returned in "output" as [stream, text] pairs in write order, so the
-# Rust side can print it in order.
+# native side can print it in order.
 #
 # Requests that can change RuboCop's global state (plugins, requires) return
-# that state afterwards, so the Rust side can mirror it: the default
+# that state afterwards, so the native side can mirror it: the default
 # configuration (plugins merge their defaults into it), the cop registry and
 # the obsoletion rule files. Values are encoded as ruby/dump_config.rb
 # encodes them, except that every hash is `{"!h": [[key, value], ...]}`.
@@ -151,19 +151,10 @@ module RuboCopNativeConfigHelper
       end
       state
     when 'cli_require'
-      # Options#require_feature
-      file = req['feature']
-      if RuboCop::Plugin.plugin_capable?(file)
-        warn Rainbow(<<~MESSAGE).yellow
-          #{file} gem supports plugin, use `--plugin` instead of `--require`.
-        MESSAGE
-        RuboCop::ConfigLoaderResolver.new.resolve_plugins(RuboCop::Config.new, file)
-      else
-        require file
-      end
+      RuboCop::Options.new.send(:require_feature, req['feature'])
       state
     when 'cli_plugin'
-      RuboCop::ConfigLoaderResolver.new.resolve_plugins(RuboCop::Config.new, req['feature'])
+      RuboCop::Options.new.send(:plugin_feature, req['feature'])
       state
     when 'state'
       state
@@ -211,6 +202,30 @@ module RuboCopNativeConfigHelper
     raise Gem::LoadError, "Unable to find gem #{gem_name}; is the gem installed? #{e}"
   end
 
+  # What CLI#run prints of an exception, and the status it leaves. The
+  # backtrace stops where this file comes in: from there on upstream's frames
+  # are its own.
+  def failure(error)
+    backtrace = (error.backtrace || []).take_while { |frame| !frame.start_with?("#{__FILE__}:") }
+    ending =
+      case error
+      when StandardError, SyntaxError, LoadError
+        { 'message' => text(error.message), 'backtrace' => backtrace.map { |frame| text(frame) } }
+      when SystemExit then { 'status' => error.status }
+      when Interrupt then { 'message' => "\nExiting...", 'status' => 130 }
+      else
+        # Nothing rescues it.
+        error.set_backtrace(backtrace)
+        { 'message' => text(error.full_message(highlight: false, order: :top)), 'status' => 1 }
+      end
+    { 'class' => error.class.name, **ending }
+  end
+
+  # JSON takes only valid UTF-8.
+  def text(string)
+    string.dup.force_encoding(Encoding::UTF_8).scrub
+  end
+
   # A stream that records each write, tagged with its stream name, in one
   # list shared by $stdout and $stderr, so output keeps its write order.
   class OrderedCapture < StringIO
@@ -244,7 +259,7 @@ module RuboCopNativeConfigHelper
       begin
         resp = { 'ok' => true }.merge(handle(req))
       rescue Exception => e # rubocop:disable Lint/RescueException
-        resp = { 'ok' => false, 'error' => { 'class' => e.class.name, 'message' => e.message } }
+        resp = { 'ok' => false, 'error' => failure(e) }
       ensure
         $stderr = saved_err
         $stdout = saved_out

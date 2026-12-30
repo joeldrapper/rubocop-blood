@@ -1,0 +1,71 @@
+namespace rn.cops.layout_empty_comment
+
+pub const COP_NAME: str = "Layout/EmptyComment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: .Some(.LayoutEmptyComment), status: .Verified, notes: "0 diffs (offenses, -a, -A): spec corpus, all corpus repos (src, default), rubocop spec suite (--only) and its mini corpus; AllowBorderComment/AllowMarginComment true/false (separately and together) on rails, discourse, mastodon (offenses, TargetRubyVersion 2.7 and 3.4) and on repos + mini corpus under -a/-A; edge files (consecutive/inline chunks, `#` with trailing spaces/tabs/NUL, `=begin`, shebang/magic comments, CRLF, lone CR, BOM, ISO-8859-1/Shift_JIS/binary, heredocs, `__END__`, `&.`, numblock/`it`, directives, no final newline) under all four option sets at 2.7 and 3.4, offenses and corrected bytes" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const MESSAGE: str = "Source code comment is empty."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutEmptyComment(Box.new(Configured {
+        allows_border: options.is_on("AllowBorderComment"),
+        allows_margin: options.is_on("AllowMarginComment"),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    allows_border: bool
+    allows_margin: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let source = file.source
+    let comments = rn.directives.comments.comments(file.parse)
+    if !comments.any({ comment => cop.is_empty(comment.text(source.raw)) }) { return [] }
+    let offenses: Vec<rn.offense.Offense> = []
+    let start: u64 = 0
+    while start < comments.len() {
+        let end = if cop.allows_margin { chunk_end(comments, start, source) } else { start + 1 }
+        if std.slice.all(comments[start..end], { comment => cop.is_empty(comment.text(source.raw)) }) {
+            for comment in comments[start..end] {
+                offenses.push(rn.offense.Offense.new(COP_NAME, MESSAGE.clone(), comment.begin, comment.end).corrected_by([removal(comment, source)]))
+            }
+        }
+        start = end
+    }
+    move offenses
+}
+
+/// `empty_comment_only?` of one comment: a `#`, or a whole border of them if
+/// those are not allowed.
+priv fn Configured.is_empty(cop: Configured, comment: [u8]) -> bool {
+    let text = rn.cops.util.rstrip(rn.cops.util.lstrip(comment))
+    if cop.allows_border { text == b"#" } else { std.slice.all(text, { b => b == '#' }) }
+}
+
+/// One past the comments that follow `start` in the same column, each on the
+/// next line (`concat_consecutive_comments`).
+priv fn chunk_end(comments: [rn.directives.comments.Comment], start: u64, source: rn.source.SourceFile) -> u64 {
+    let (line, column) = source.line_index().line_col(comments[start].begin)
+    let end = start + 1
+    while end < comments.len() && source.line_index().line_col(comments[end].begin) == (line + end - start, column) { end += 1 }
+    end
+}
+
+/// A comment after code goes with the space around it, any other with its line.
+priv fn removal(comment: rn.directives.comments.Comment, source: rn.source.SourceFile) -> rn.offense.Edit {
+    let raw = source.raw
+    let begin = rn.cops.util.line_start_of(source, comment.begin)
+    if rn.cops.util.is_blank(raw[begin..comment.begin]) {
+        let end = rn.cops.util.chomped_line_end(raw, begin, raw.len())
+        return rn.offense.Edit.remove(begin, rn.cops.util.char_end(raw, end))
+    }
+    begin = comment.begin
+    let end = comment.end
+    while raw[begin - 1] == ' ' || raw[begin - 1] == '\t' { begin -= 1 }
+    while end < raw.len() && (raw[end] == ' ' || raw[end] == '\t') { end += 1 }
+    rn.offense.Edit.remove(begin, end)
+}

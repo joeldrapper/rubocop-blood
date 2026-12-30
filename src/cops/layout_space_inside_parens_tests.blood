@@ -1,0 +1,94 @@
+namespace rn.cops.layout_space_inside_parens
+
+// Spot checks; expectations taken from upstream RuboCop 1.92.3.
+
+/// (line, 1-based column, length, "Sp"/"No" message prefix) per offense,
+/// and the source with every offense's edits applied.
+priv struct Run { offenses: Vec<(u64, u64, u64, str)>, corrected: Vec<u8> }
+
+priv const SRC: str = "g( ( ( 3 + 5 ) * f) ** x, 5 )\nfoo ( 1 )\ny( )\np(é)\nfoo( # c\n  1 )\n"
+
+priv const SRC2: str = "def m( a, b )\n  foo(<<~EOS )\n    x ( y )\n  EOS\nend\nfoo ((1))\nx = ((a ))\nbar(\n  1 )\nbaz( (1), 2 )\n"
+
+priv fn run(src: [u8], style: str) -> Run needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let got = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\nLayout/SpaceInsideParens:\n  EnforcedStyle: ${style}\n", COP_NAME, src)
+    let source = rn.source.SourceFile.from_bytes("t.rb", src.to_vec())
+    let lines = source.line_index()
+    got.offenses.sort_by_key { o => o.begin }
+    let offenses: Vec<(u64, u64, u64, str)> = []
+    for o in got.offenses {
+        let (line, column) = lines.line_col(o.begin)
+        offenses.push((line, column + 1, lines.char_len(o.begin, o.end), if o.message == MSG { "Sp" } else { "No" }))
+    }
+    Run { offenses, corrected: rn.testing.apply(src, got.offenses) }
+}
+
+test "no space" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // The `(` of `foo (` is a tLPAREN_ARG: only its `)` is checked.
+        let r1 = run(std.bytes.of_str(SRC), "no_space")
+        let want1: Vec<(u64, u64, u64, str)> = [(1, 3, 1, "Sp"), (1, 5, 1, "Sp"), (1, 7, 1, "Sp"), (1, 13, 1, "Sp"), (1, 28, 1, "Sp"), (2, 8, 1, "Sp"), (3, 3, 1, "Sp"), (6, 4, 1, "Sp")]
+        assert r1.offenses == want1
+        assert std.text.from_utf8_lossy(r1.corrected) == "g(((3 + 5) * f) ** x, 5)\nfoo ( 1)\ny()\np(é)\nfoo( # c\n  1)\n"
+    }
+}
+
+test "space" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let r1 = run(std.bytes.of_str(SRC), "space")
+        let want1: Vec<(u64, u64, u64, str)> = [(1, 19, 1, "No"), (3, 3, 1, "Sp"), (4, 3, 1, "No"), (4, 4, 1, "No")]
+        assert r1.offenses == want1
+        assert std.text.from_utf8_lossy(r1.corrected) == "g( ( ( 3 + 5 ) * f ) ** x, 5 )\nfoo ( 1 )\ny()\np( é )\nfoo( # c\n  1 )\n"
+    }
+}
+
+test "compact" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let r1 = run(std.bytes.of_str(SRC), "compact")
+        let want1: Vec<(u64, u64, u64, str)> = [(1, 3, 1, "Sp"), (1, 5, 1, "Sp"), (1, 19, 1, "No"), (3, 3, 1, "Sp"), (4, 3, 1, "No"), (4, 4, 1, "No")]
+        assert r1.offenses == want1
+        assert std.text.from_utf8_lossy(r1.corrected) == "g((( 3 + 5 ) * f ) ** x, 5 )\nfoo ( 1 )\ny()\np( é )\nfoo( # c\n  1 )\n"
+        // Only a single space between two parens is removed: the two spaces
+        // stay, and only the inner `(a)` gets its spaces.
+        let r2 = run(b"x = (  (a)  )\n", "compact")
+        let want2: Vec<(u64, u64, u64, str)> = [(1, 9, 1, "No"), (1, 10, 1, "No")]
+        assert r2.offenses == want2
+    }
+}
+
+test "crlf source" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src: [u8] = b"foo( 1 )\r\nbaz(\r\n)\r\n"
+        // `(\n)` is not `()`: the line break is removed.
+        let r1 = run(src, "space")
+        let want1: Vec<(u64, u64, u64, str)> = [(2, 5, 1, "Sp")]
+        assert r1.offenses == want1
+        assert r1.corrected.view_of().eq(b"foo( 1 )\r\nbaz()\r\n")
+        let r2 = run(src, "no_space")
+        let want2: Vec<(u64, u64, u64, str)> = [(1, 5, 1, "Sp"), (1, 7, 1, "Sp")]
+        assert r2.offenses == want2
+        assert r2.corrected.view_of().eq(b"foo(1)\r\nbaz(\r\n)\r\n")
+    }
+}
+
+/// `def` params, a heredoc argument (its body is not looked at past the
+/// opener's line), a `tLPAREN_ARG` holding a `tLPAREN`, `((` and a `)` on
+/// the line after its `(`.
+test "heredoc def and lparen arg" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let r1 = run(std.bytes.of_str(SRC2), "no_space")
+        let want1: Vec<(u64, u64, u64, str)> = [(1, 7, 1, "Sp"), (1, 12, 1, "Sp"), (2, 13, 1, "Sp"), (7, 8, 1, "Sp"), (9, 4, 1, "Sp"), (10, 5, 1, "Sp"), (10, 12, 1, "Sp")]
+        assert r1.offenses == want1
+        assert std.text.from_utf8_lossy(r1.corrected) == "def m(a, b)\n  foo(<<~EOS)\n    x ( y )\n  EOS\nend\nfoo ((1))\nx = ((a))\nbar(\n  1)\nbaz((1), 2)\n"
+        let r2 = run(std.bytes.of_str(SRC2), "space")
+        let want2: Vec<(u64, u64, u64, str)> = [(2, 7, 1, "No"), (6, 7, 1, "No"), (6, 8, 1, "No"), (6, 9, 1, "No"), (7, 6, 1, "No"), (7, 7, 1, "No"), (7, 10, 1, "No"), (10, 7, 1, "No"), (10, 8, 1, "No")]
+        assert r2.offenses == want2
+        assert std.text.from_utf8_lossy(r2.corrected) == "def m( a, b )\n  foo( <<~EOS )\n    x ( y )\n  EOS\nend\nfoo (( 1 ) )\nx = ( ( a ) )\nbar(\n  1 )\nbaz( ( 1 ), 2 )\n"
+        // The `tLPAREN_ARG`/`tLPAREN` pair of `foo ((` is neither left parens
+        // nor checked for a missing space.
+        let r3 = run(std.bytes.of_str(SRC2), "compact")
+        let want3: Vec<(u64, u64, u64, str)> = [(2, 7, 1, "No"), (6, 7, 1, "No"), (6, 8, 1, "No"), (7, 7, 1, "No"), (10, 5, 1, "Sp"), (10, 7, 1, "No"), (10, 8, 1, "No")]
+        assert r3.offenses == want3
+        assert std.text.from_utf8_lossy(r3.corrected) == "def m( a, b )\n  foo( <<~EOS )\n    x ( y )\n  EOS\nend\nfoo (( 1 ))\nx = (( a ))\nbar(\n  1 )\nbaz(( 1 ), 2 )\n"
+    }
+}

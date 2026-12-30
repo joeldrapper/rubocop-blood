@@ -1,0 +1,91 @@
+namespace rn.cops.layout_condition_position
+
+pub const COP_NAME: str = "Layout/ConditionPosition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutConditionPosition), notes: "0 diffs incl. edits: spec corpus (9 offenses), 75 edge cases (Parser and Prism engines, CRLF, Latin-1) and all 10 corpus variants plain/-a/-A (none offend there); native autocorrect on" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    if config.parser_engine() != "parser_prism" && config.parser_engine() != "parser_whitequark" { return .Err("unsupported ParserEngine") }
+    .Ok(.LayoutConditionPosition(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(CONDITIONALS) {
+        if check(nodes.node(id), file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+pub const CONDITIONALS: [prism.Kind; 4] = [.IfNode, .UnlessNode, .WhileNode, .UntilNode]
+
+/// An `if`, `elsif`, `unless`, `while` or `until`; not a ternary.
+@derive(Copy)
+pub struct Conditional {
+    /// The start of the node.
+    begin: u64
+    keyword: prism.Location
+    condition: prism.Node
+    body: Option<prism.StatementsNode>
+}
+
+pub fn conditional(node: prism.Node) -> Option<Conditional> {
+    let begin = node.location().start()
+    match node.kind() {
+        .IfNode => {
+            let branch = node.as_if_node()?
+            .Some(Conditional { begin, keyword: branch.if_keyword_loc()?, condition: branch.predicate(), body: branch.statements() })
+        }
+        .UnlessNode => {
+            let branch = node.as_unless_node()?
+            .Some(Conditional { begin, keyword: branch.unless_keyword_loc(), condition: branch.predicate(), body: branch.statements() })
+        }
+        .WhileNode => {
+            let cycle = node.as_while_node()?
+            .Some(Conditional { begin, keyword: cycle.while_keyword_loc(), condition: cycle.predicate(), body: cycle.statements() })
+        }
+        .UntilNode => {
+            let cycle = node.as_until_node()?
+            .Some(Conditional { begin, keyword: cycle.until_keyword_loc(), condition: cycle.predicate(), body: cycle.statements() })
+        }
+        _ => .None
+    }
+}
+
+/// `modifier_form?`: the body comes before the keyword.
+pub fn Conditional.is_modifier(conditional: Conditional) -> bool { conditional.keyword.start() != conditional.begin }
+
+priv fn check(node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let conditional = conditional(node)?
+    let keyword = conditional.keyword
+    let (begin, end) = (conditional.condition.location().start(), conditional.condition.location().end())
+    if conditional.is_modifier() || !rn.cops.util.is_multiline(source.raw, keyword.end(), begin) { return .None }
+
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let moved = b" ".to_vec()
+    source.buffer_bytes(begin, end, mut moved)
+    let _ = corrector.insert_after(keyword.start(), keyword.end(), moved)
+    let removed = removal(conditional, source.raw)
+    let _ = corrector.remove(removed.begin, removed.end)
+    let message = "Place the condition on the same line as `${std.text.from_utf8_lossy(keyword.as_slice())}`."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_with(move corrector)
+    offense.visited_at = .Some(keyword.start())
+    .Some(move offense)
+}
+
+/// `removal_range`: up to a body on the condition's last line, or else whole
+/// lines.
+priv fn removal(conditional: Conditional, source: [u8]) -> rn.offense.Edit {
+    let range = conditional.condition.location()
+    if conditional.body is .Some(body) {
+        let start = body.location().start()
+        if !rn.cops.util.is_multiline(source, range.end(), start) { return rn.offense.Edit.remove(range.start(), start) }
+    }
+    rn.shapes.whole_lines_removal(source, range.start(), range.end())
+}

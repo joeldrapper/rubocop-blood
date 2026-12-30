@@ -1,0 +1,385 @@
+namespace rn.cops.layout_extra_spacing
+
+pub const COP_NAME: str = "Layout/ExtraSpacing"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutExtraSpacing), status: rn.cops.Status.Verified, notes: "Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). 0 diffs incl. -a/-A: spec corpus (325), 5 repos src+default, rails+discourse x {AllowForAlignment: false, AllowBeforeTrailingComments, ForceEqualSignAlignment, all three, TargetRubyVersion 2.7 plain and forced}, -A with ForceEqualSignAlignment (rails+discourse), edge cases (patterns, multibyte, CRLF, tabs, directives, binary)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutExtraSpacing(Box.new(Configured {
+        allow_for_alignment: options.is_on("AllowForAlignment"),
+        allow_before_trailing_comments: options.is_on("AllowBeforeTrailingComments"),
+        equal_signs: if options.is_on("ForceEqualSignAlignment") { .Some(EqualSigns.from_config(options, config)?) } else { .None },
+    })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    allow_for_alignment: bool
+    allow_before_trailing_comments: bool
+    /// With `ForceEqualSignAlignment`.
+    equal_signs: Option<EqualSigns>
+}
+
+/// How long a line may get by aligning its `=`.
+@derive(Copy)
+priv struct EqualSigns {
+    /// `max_line_length`, if `Layout/LineLength` is enabled.
+    max: Option<i64>
+    /// `tab_indentation_width`.
+    tab_width: i64
+}
+
+priv fn EqualSigns.from_config(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<EqualSigns, str> {
+    .Ok(EqualSigns { max: rn.cops.util.options.max_line_length(config)?, tab_width: rn.cops.util.options.tab_width(options, config)? })
+}
+
+
+/// `on_new_investigation`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if file.parse.node().as_program_node() is .Some(program) && program.statements().body().is_empty() { return [] }
+    let alignment = rn.cops.mixins.preceding_following_alignment.Alignment.new(file)
+    let checker = Checker {
+        cop, file, alignment,
+        assignments: if cop.equal_signs.is_some() { .Some(rn.cops.mixins.preceding_following_alignment.Assignments.new(file)) } else { .None },
+        corrected: Set.new(), gaps: Gaps.new(file, alignment), aligned_comments: .None, pairs: .None, offenses: [],
+    }
+    let tokens = file.tokens().as_slice()
+    for i in 1..tokens.len() {
+        if tokens[i].kind == .tNL { continue }
+        if checker.assignments is .Some(assignments) && assignments.includes(tokens[i]) { checker.check_assignment(tokens[i]) } else { checker.check_gap(tokens[i - 1], tokens[i]) }
+    }
+    checker.offenses
+}
+
+priv struct Checker {
+    cop: Configured
+    file: view rn.cops.FileContext
+    alignment: rn.cops.mixins.preceding_following_alignment.Alignment
+    /// With `ForceEqualSignAlignment`.
+    assignments: Option<rn.cops.mixins.preceding_following_alignment.Assignments>
+    /// `@corrected`, by where the `=` begins.
+    corrected: Set<u64>
+    gaps: Gaps
+    aligned_comments: Option<Set<u64>>
+    /// `ignored_ranges`, sorted.
+    pairs: Option<Vec<(u64, u64)>>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `check_assignment`.
+priv fn Checker.check_assignment(mut checker: Checker, token: rn.tokens.Token) {
+    let .Some(assignments) = checker.assignments else { return }
+    let .Some(limits) = checker.cop.equal_signs else { return }
+    if assignments.aligned_with_neighbour(token.begin, token.end, true) != .Some(false) { return }
+    let index = checker.file.source.line_index()
+    let line = index.line_of(token.begin)
+    // `equal_sign_alignment`.
+    let group: Vec<Sign> = []
+    assignments.each_from(line, true, { other =>
+        group.push(Sign.of(checker.file.source, other))
+        true
+    })
+    assignments.each_from(line, false, { other =>
+        if other.begin != token.begin { group.push(Sign.of(checker.file.source, other)) }
+        true
+    })
+    let column: u64 = 0
+    for sign in group { column = std.num.max(column, sign.last_column - sign.spaces + 1) }
+    if limits.max is .Some(max) && std.slice.any(group, { sign => sign.last_column < column && checker.line_length(sign.begin, limits.tab_width) + (column - sign.last_column).to_i64() > max }) { return }
+
+    let offense = rn.offense.Offense.new(COP_NAME, "`=` is not aligned with the preceding assignment.", token.begin, token.end)
+    // `add_offense` leaves the corrections to the next offense when this one is
+    // disabled.
+    if checker.file.enabled_line(COP_NAME, line) {
+        let corrector = rn.corrector.Corrector.new(checker.file.source.raw.len())
+        for sign in group { if checker.corrected.insert(sign.begin) { sign.align(column, mut corrector) } }
+        if !corrector.is_empty() { offense = offense.corrected_with(move corrector) }
+    }
+    checker.offenses.push(move offense)
+}
+
+/// An assignment that is lined up with others.
+@derive(Copy)
+priv struct Sign {
+    begin: u64
+    end: u64
+    last_column: u64
+    /// How many spaces precede it.
+    spaces: u64
+}
+
+priv fn Sign.of(source: rn.source.SourceFile, token: rn.tokens.Token) -> Sign {
+    let spaces: u64 = 0
+    while spaces < token.begin && source.raw[token.begin - spaces - 1] == ' ' { spaces += 1 }
+    Sign { begin: token.begin, end: token.end, last_column: rn.cops.util.column(source, token.end), spaces }
+}
+
+/// `align_equal_sign`. There is one sign per line, so the corrections never
+/// clash.
+priv fn Sign.align(sign: Sign, column: u64, mut corrector: rn.corrector.Corrector) {
+    let _ = if column >= sign.last_column {
+        let padding: Vec<u8> = Vec.filled(column - sign.last_column, ' ')
+        corrector.insert_before(sign.begin, sign.end, padding)
+    } else {
+        corrector.remove(sign.begin - (sign.last_column - column), sign.begin)
+    }
+}
+
+/// `line_length` of the line `byte` is on.
+priv fn Checker.line_length(checker: Checker, byte: u64, tab_width: i64) -> i64 {
+    let index = checker.file.source.line_index()
+    let line = index.line_of(byte)
+    let start = index.line_start(line)
+    let tabs = start
+    while checker.file.source.raw[tabs] == '\t' { tabs += 1 }
+    index.char_len(start, checker.alignment.line_end(line)).to_i64() + (tabs - start).to_i64() * (tab_width - 1)
+}
+
+/// `check_other` and `extra_space_range`.
+priv fn Checker.check_gap(mut checker: Checker, previous: rn.tokens.Token, token: rn.tokens.Token) {
+    if token.begin <= previous.end + 1 { return }
+    let source = checker.file.source
+    let index = source.line_index()
+    if index.char_len(previous.end, token.begin) < 2 || index.line_of(previous.begin) != index.line_of(token.begin) { return }
+    if checker.cop.allow_before_trailing_comments && checker.file.tokens().text(token).starts_with(b"#") { return }
+    if checker.cop.allow_for_alignment && checker.is_aligned(previous, token) { return }
+    if checker.is_pair_gap(previous.end) { return }
+    let end = character_before(checker.file.source, token.begin)
+    checker.offenses.push(rn.offense.Offense.new(COP_NAME, "Unnecessary spacing detected.", previous.end, end).corrected_by([rn.offense.Edit.remove(previous.end, end)]))
+}
+
+/// Where the character before `byte` begins.
+priv fn character_before(source: rn.source.SourceFile, byte: u64) -> u64 {
+    if source.raw[byte - 1] < 0x80 { return byte - 1 }
+    let (line, column) = source.line_index().line_col(byte)
+    source.byte_at(line - 1, column - 1)
+}
+
+/// `aligned_tok?`.
+priv fn Checker.is_aligned(mut checker: Checker, previous: rn.tokens.Token, token: rn.tokens.Token) -> bool {
+    if token.kind == .tCOMMENT { return checker.is_aligned_comment(token.begin) }
+    if !checker.alignment.aligned_with_something(token.begin, token.end) { return false }
+    if rn.cops.mixins.preceding_following_alignment.is_assignment_or_comparison(token.kind) { return true }
+    checker.gaps.varies(previous, token)
+}
+
+/// `@aligned_comments.include?`.
+priv fn Checker.is_aligned_comment(mut checker: Checker, begin: u64) -> bool {
+    if checker.aligned_comments.is_none() { checker.aligned_comments = .Some(aligned_comment_lines(checker.file)) }
+    checker.aligned_comments is .Some(lines) && lines.contains(rn.cops.util.line0(checker.file.source, begin))
+}
+
+/// `aligned_locations`: the lines of the comments that start in the column of
+/// the comment before or after. The parser finds the comments in a heredoc
+/// before the one on its opening line, so they are not in source order.
+priv fn aligned_comment_lines(file: rn.cops.FileContext) -> Set<u64> {
+    let aligned: Set<u64> = Set.new()
+    let comments = file.parse.comment_list
+    let index = file.source.line_index()
+    for i in 1..comments.len() {
+        let (line, column) = index.line_col(comments[i - 1].start.to_u64())
+        let (next_line, next_column) = index.line_col(comments[i].start.to_u64())
+        if column != next_column { continue }
+        aligned.insert(line - 1)
+        aligned.insert(next_line - 1)
+    }
+    move aligned
+}
+
+/// `ignored_range?`: whether `start` is between the key and the value of a
+/// pair, which `Layout/HashAlignment` looks after.
+priv fn Checker.is_pair_gap(mut checker: Checker, start: u64) -> bool {
+    if checker.pairs.is_none() { checker.pairs = .Some(pair_gaps(checker.file)) }
+    let .Some(pairs) = checker.pairs else { return false }
+    let next = std.slice.partition_point(pairs, { pair => pair.0 <= start })
+    next > 0 && start < pairs[next - 1].1
+}
+
+/// From the key to the value of every pair in a hash or hash pattern that
+/// spans lines.
+priv fn pair_gaps(file: rn.cops.FileContext) -> Vec<(u64, u64)> {
+    let gaps: Vec<(u64, u64)> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.HashNode, .KeywordHashNode, .HashPatternNode]) {
+        let .Some((begin, end, elements)) = hash(nodes.node(id)) else { continue }
+        if rn.cops.util.line0(file.source, begin) == rn.cops.util.line0(file.source, end) { continue }
+        for i in 0..elements.len() {
+            if elements.at(i).as_assoc_node() is .Some(pair) { gaps.push((pair.key().location().end(), pair.value().location().start())) }
+        }
+    }
+    gaps.sort_by_key({ gap => gap.0 })
+    move gaps
+}
+
+/// The range and the elements of Parser's `hash` or `hash_pattern`.
+priv fn hash(node: prism.Node) -> Option<(u64, u64, prism.NodeList)> {
+    let range = node.location()
+    if node.as_hash_node() is .Some(literal) { return .Some((range.start(), range.end(), literal.elements())) }
+    if node.as_keyword_hash_node() is .Some(keywords) { return .Some((range.start(), range.end(), keywords.elements())) }
+    let pattern = node.as_hash_pattern_node()?
+    let elements = pattern.elements()
+    if pattern.constant().is_none() { return .Some((range.start(), range.end(), elements)) }
+    // In `Foo(a: 1)` it spans the elements and `**rest` alone.
+    let last = if pattern.rest() is .Some(rest) { rest } else { elements.last()? }
+    .Some((elements.first()?.location().start(), last.location().end(), elements))
+}
+
+/// A token as `spacing_varies?` sees it.
+@derive(Copy)
+priv struct Spot {
+    line: u64
+    column: u64
+    kind: rn.tokens.Kind
+    /// How far it is from the token before it on its line; none for the first.
+    spacing: Option<i64>
+}
+
+/// What tells columns from evenly spaced words: the spacing of all tokens,
+/// worked out for the first token that asks.
+priv struct Gaps {
+    file: view rn.cops.FileContext
+    alignment: rn.cops.mixins.preceding_following_alignment.Alignment
+    index: view rn.source.LineIndex
+    /// `@tokens_by_line`, one line after the other.
+    spots: Vec<Spot>
+    boundaries: Set<u64>
+    /// `@alignment_lines_by_line`: the number of the group a line is in.
+    group_of: Map<u64, u64>
+    /// `@group_profiles`: the tokens of each group by column.
+    groups: Vec<Map<u64, Vec<Spot>>>
+    /// `@alignment_verdicts`, by group, column and token kind.
+    verdicts: Map<(u64, u64, rn.tokens.Kind), bool>
+}
+
+priv fn Gaps.new(file: rn.cops.FileContext, alignment: rn.cops.mixins.preceding_following_alignment.Alignment) -> Gaps {
+    Gaps { file, alignment, index: file.source.line_index(), spots: [], boundaries: Set.new(), group_of: Map.new(), groups: [], verdicts: Map.new() }
+}
+
+priv fn Gaps.fill(mut gaps: Gaps) {
+    gaps.spots = spots(gaps.file)
+    gaps.boundaries = definition_boundary_lines(gaps.file)
+}
+
+priv fn spots(file: rn.cops.FileContext) -> Vec<Spot> {
+    let index = file.source.line_index()
+    let tokens = file.tokens().as_slice().to_vec()
+    // A heredoc's tokens come before the rest of its opening line.
+    tokens.sort_by_key({ token => index.line_of(token.begin) })
+    let found: Vec<Spot> = Vec.with_capacity(tokens.len())
+    for i in 0..tokens.len() {
+        let (line, column) = index.line_col(tokens[i].begin)
+        let spacing: Option<i64> = if i > 0 && found[i - 1].line == line - 1 { .Some(spacing_between(index, tokens[i - 1], tokens[i])) } else { .None }
+        found.push(Spot { line: line - 1, column, kind: tokens[i].kind, spacing })
+    }
+    move found
+}
+
+priv fn spacing_between(index: rn.source.LineIndex, previous: rn.tokens.Token, token: rn.tokens.Token) -> i64 {
+    index.char_offset(token.begin).to_i64() - index.char_offset(previous.end).to_i64()
+}
+
+/// `spacing_varies?`.
+priv fn Gaps.varies(mut gaps: Gaps, previous: rn.tokens.Token, token: rn.tokens.Token) -> bool {
+    if gaps.spots.is_empty() { gaps.fill() }
+    let (line, column) = gaps.index.line_col(token.begin)
+    let group = gaps.group(line - 1)
+    if gaps.verdicts.get_cloned((group, column, token.kind)) is .Some(verdict) { return verdict }
+    let below: [Spot] = if gaps.groups[group].get_view(column) is .Some(spots) { spots[..] } else { [] }
+    let alike = [spot for spot in below if spot.kind == token.kind]
+    if alike.len() > 1 {
+        let verdict = differ(alike) || differ([spot for spot in below if spot.spacing > .Some(0)]) || gaps.aligned_on_other_column(group, column, alike)
+        gaps.verdicts.insert((group, column, token.kind), verdict)
+        return verdict
+    }
+    if below.len() > 1 { return differ(below) }
+    // `nearest_spacing_varies?`.
+    let spacing = spacing_between(gaps.index, previous, token)
+    gaps.nearest_differs(line - 1, true, column, spacing) || gaps.nearest_differs(line - 1, false, column, spacing)
+}
+
+/// Whether the spacings are not all the same.
+priv fn differ(spots: [Spot]) -> bool { spots.len() > 1 && std.slice.any(spots[1..], { spot => spot.spacing != spots[0].spacing }) }
+
+priv fn definition_boundary_lines(file: rn.cops.FileContext) -> Set<u64> {
+    let lines: Set<u64> = Set.new()
+    let nodes = file.nodes()
+    for id in nodes.ids_of(.DefNode) {
+        let range = nodes.node(id).location()
+        lines.insert(rn.cops.util.line0(file.source, range.start()))
+        lines.insert(rn.cops.util.line0(file.source, range.end()))
+    }
+    move lines
+}
+
+/// `alignment_lines` and `group_profile`: the number of the group `line` is
+/// in. A line can move to the group of a later one, as upstream's cache lets
+/// it.
+priv fn Gaps.group(mut gaps: Gaps, line: u64) -> u64 {
+    if gaps.group_of.get_cloned(line) is .Some(group) { return group }
+    let lines: Vec<u64> = []
+    let add = gaps.lines_like(line, true)
+    for i in 0..add.len() { lines.push(add[add.len() - 1 - i]) }
+    for other in gaps.lines_like(line, false) { if other != line { lines.push(other) } }
+
+    let group = gaps.groups.len()
+    let columns: Map<u64, Vec<Spot>> = Map.new()
+    for other in lines {
+        gaps.group_of.insert(other, group)
+        for spot in gaps.on_line(other) { if spot.spacing.is_some() { columns.update_or_insert(spot.column, { => [spot] }, { mut spots => spots.push(spot) }) } }
+    }
+    gaps.groups.push(move columns)
+    group
+}
+
+/// The lines `alignment_line_ranges` has on one side of `line`, with it.
+priv fn Gaps.lines_like(gaps: Gaps, line: u64, upwards: bool) -> Vec<u64> {
+    let lines: Vec<u64> = []
+    gaps.alignment.each_line_alike(line, upwards, { other => gaps.boundaries.contains(other) }, { other =>
+        if !gaps.alignment.is_comment_line(other) { lines.push(other) }
+        true
+    })
+    move lines
+}
+
+/// The tokens that begin on `line`.
+priv fn Gaps.on_line(gaps: Gaps, line: u64) -> [Spot] {
+    let first = std.slice.partition_point(gaps.spots, { spot => spot.line < line })
+    let end = first
+    while end < gaps.spots.len() && gaps.spots[end].line == line { end += 1 }
+    gaps.spots[first..end]
+}
+
+/// `aligned_on_other_column?`: whether the spacing before another column
+/// varies on the lines of `alike`.
+priv fn Gaps.aligned_on_other_column(gaps: Gaps, group: u64, column: u64, alike: [Spot]) -> bool {
+    let lines: Set<u64> = Set.new()
+    for spot in alike { lines.insert(spot.line) }
+    for other in gaps.groups[group].keys_view() {
+        if other != column && gaps.groups[group].get_view(other) is .Some(spots) && differ([spot for spot in spots if lines.contains(spot.line)]) { return true }
+    }
+    false
+}
+
+/// `nearest_spacing_differs?`.
+priv fn Gaps.nearest_differs(gaps: Gaps, from: u64, upwards: bool, column: u64, spacing: i64) -> bool {
+    let line = from
+    loop {
+        if upwards {
+            if line == 0 { return false }
+            line -= 1
+        } else {
+            line += 1
+            if line >= gaps.alignment.line_count { return false }
+        }
+        if gaps.boundaries.contains(line) { return false }
+        if gaps.alignment.is_comment_line(line) { continue }
+        for spot in gaps.on_line(line) {
+            if spot.column != column { continue }
+            if spot.spacing is .Some(other) { return other != spacing }
+            break
+        }
+    }
+}

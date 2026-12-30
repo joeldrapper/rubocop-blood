@@ -1,0 +1,103 @@
+namespace rn.cops.style_safe_navigation_chain_length
+
+pub const COP_NAME: str = "Style/SafeNavigationChainLength"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSafeNavigationChainLength), status: rn.cops.Status.Verified, notes: "0 diffs (verified against 1.92.3): spec corpus (26 offenses), 5 repos src+default at default Max and at Max 1, edge cases (op-asgn/rescue/for targets, attribute writes, args, blocks, numblock/itblock, block-pass, splat, parens) at Max 1/2/3/nil/false under Ruby 2.7 and 3.4; Max 0, 2.5, '2' go to the bridge; no autocorrect upstream" }
+
+pub fn configure(cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let max = match cop_config.get("Max") {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => 2
+        .Some(rn.config.value.Value.Int(i)) if i >= 1 => i
+        .Some(v) => return .Err("unsupported Max: ${v.inspect()}")
+    }
+    .Ok(.StyleSafeNavigationChainLength(Box.new(Configured { max })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    max: i64
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), cop.max) }
+
+/// The offenses for a parsed file with the given `Max` (at least 1).
+pub fn check(nodes: rn.cops.nodes.NodeIndex, max: i64) -> Vec<rn.offense.Offense> {
+    let checker = Checker { max, children: Set.new(), offenses: [] }
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallTargetNode]) { checker.on_node(nodes.node(id)) }
+    checker.offenses
+}
+
+struct Checker {
+    max: i64
+    /// Numbers of the `csend`s whose Parser parent is a `csend`: not outermost.
+    children: Set<u32>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A safe-navigation call, or an assignment to one, which Parser makes a
+/// `csend` running from the receiver through the method name.
+priv fn Checker.on_node(mut checker: Checker, node: prism.Node) {
+    match node.kind() {
+        .CallNode => {
+            if node.as_call_node() is .Some(call) && call.is_safe_navigation() {
+                checker.outermost(node.index(), rn.shapes.send_range(call), csend_children(call))
+            }
+        }
+        .CallOperatorWriteNode => {
+            if node.as_call_operator_write_node() is .Some(write) && write.is_safe_navigation() { checker.target(node, write.receiver(), write.message_loc()) }
+        }
+        .CallOrWriteNode => {
+            if node.as_call_or_write_node() is .Some(write) && write.is_safe_navigation() { checker.target(node, write.receiver(), write.message_loc()) }
+        }
+        .CallAndWriteNode => {
+            if node.as_call_and_write_node() is .Some(write) && write.is_safe_navigation() { checker.target(node, write.receiver(), write.message_loc()) }
+        }
+        _ => {
+            if node.as_call_target_node() is .Some(target) && target.is_safe_navigation() { checker.target(node, .Some(target.receiver()), .Some(target.message_loc())) }
+        }
+    }
+}
+
+priv fn Checker.target(mut checker: Checker, node: prism.Node, receiver: Option<prism.Node>, selector: Option<prism.Location>) {
+    let range = node.location()
+    let end = if selector is .Some(location) { location.end() } else { range.end() }
+    let children: Vec<prism.CallNode> = []
+    if receiver is .Some(node) && child_csend(node) is .Some(call) { children.push(call) }
+    checker.outermost(node.index(), (range.start(), end), move children)
+}
+
+/// Reports the `csend` numbered `id` unless it is a child of another.
+priv fn Checker.outermost(mut checker: Checker, id: u32, range: (u64, u64), move children: Vec<prism.CallNode>) {
+    for child in children { let _ = checker.children.insert(child.as_node().index()) }
+    if checker.children.contains(id) || height(children) < checker.max { return }
+    let message = "Avoid safe navigation chains longer than ${checker.max} calls."
+    checker.offenses.push(rn.offense.Offense.new(COP_NAME, move message, range.0, range.1))
+}
+
+/// A node that is a Parser `csend` as a child of another node: a
+/// safe-navigation call without a literal block.
+priv fn child_csend(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if !call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return .None }
+    .Some(call)
+}
+
+/// The `csend` children of a call: receiver and positional arguments.
+priv fn csend_children(call: prism.CallNode) -> Vec<prism.CallNode> {
+    let out: Vec<prism.CallNode> = []
+    if call.receiver() is .Some(receiver) && child_csend(receiver) is .Some(child) { out.push(child) }
+    if call.arguments() is .Some(arguments) {
+        let list = arguments.arguments()
+        for i in 0..list.len() {
+            if child_csend(list.at(i)) is .Some(child) { out.push(child) }
+        }
+    }
+    move out
+}
+
+/// Number of `csend` levels below a node with these `csend` children.
+priv fn height(children: [prism.CallNode]) -> i64 {
+    let tallest: i64 = 0
+    for child in children { tallest = std.num.max(tallest, 1 + height(csend_children(child))) }
+    tallest
+}

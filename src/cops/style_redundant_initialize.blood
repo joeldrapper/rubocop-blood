@@ -1,0 +1,190 @@
+namespace rn.cops.style_redundant_initialize
+
+pub const COP_NAME: str = "Style/RedundantInitialize"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantInitialize), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, default/src repos, rubocop spec suite, -a/-A on repos and mini corpus; scratch configs AllowComments true/false/nil, Safe/SafeAutoCorrect/AutoCorrect false, TargetRubyVersion 2.7/3.4, CRLF, Latin-1, Shift_JIS, directives inside/around the def, endless defs, `super` argument shapes (`:a`, `a = 1`, `def a`, `&b`, splats), defs as call/array/hash/ternary/`and` operands; native autocorrect; `find_end_line` quirks reproduced (comments after the last statement of a multi-statement body or in `private def initialize` never count)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allow_comments = options.is_on("AllowComments")
+    .Ok(.StyleRedundantInitialize(Box.new(Configured { allow_comments, safe: options.corrects_safely() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    allow_comments: bool
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(definition) = nodes.node(id).as_def_node() else { continue }
+        let .Some(message) = message(definition) else { continue }
+        let location = definition.location()
+        let (begin, end) = (location.start(), location.end())
+        if cop.allow_comments && rn.cops.mixins.comments_help.is_excused(file, COP_NAME, begin, end_line_at(nodes, id)) { continue }
+        let offense = rn.offense.Offense.new(COP_NAME, message.to_owned(), begin, end).corrected_by([rn.shapes.whole_lines_removal(file.source.raw, begin, end)])
+        offense.correction_safe = cop.safe
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// What to say of the definition, if it is a redundant `initialize`.
+priv fn message(definition: prism.DefNode) -> Option<view str> from {} {
+    if definition.name().as_slice() != b"initialize" || definition.receiver().is_some() { return .None }
+    // Any other parameter, `*rest`, `**rest` and `...` among them, changes what
+    // the class accepts.
+    let parameters = definition.parameters()
+    if parameters is .Some(parameters) && !rn.cops.util.block_argument.only_requireds(parameters) { return .None }
+    let .Some(body) = definition.body() else { return if parameters.is_none() || parameters?.requireds().is_empty() { .Some("Remove unnecessary empty `initialize` method.") } else { .None } }
+    let statements = body.as_statements_node()?.body()
+    if statements.len() == 1 && is_forwarding(statements.at(0), parameters) { .Some("Remove unnecessary `initialize` method.") } else { .None }
+}
+
+/// `initialize_forwards?`, for `(args $arg*)`: required parameters only.
+priv fn is_forwarding(statement: prism.Node, parameters: Option<prism.ParametersNode>) -> bool {
+    if parameters is .Some(parameters) && !parameters.requireds().all({ parameter => parameter.kind() == .RequiredParameterNode }) { return false }
+    if statement.as_forwarding_super_node() is .Some(call) { return call.block().is_none() }
+    let .Some(call) = statement.as_super_node() else { return false }
+    // A `&block` is an argument no parameter matches.
+    if call.block().is_some() { return false }
+    let .Some(list) = call.arguments() else { return parameters.is_none() || (parameters is .Some(parameters) && parameters.requireds().is_empty()) }
+    parameters is .Some(parameters) && passes(list.arguments(), parameters.requireds())
+}
+
+/// Whether the arguments are the parameters, in order.
+priv fn passes(arguments: prism.NodeList, parameters: prism.NodeList) -> bool {
+    if arguments.len() != parameters.len() { return false }
+    for i in 0..arguments.len() {
+        let .Some(parameter) = parameters.at(i).as_required_parameter_node() else { return false }
+        if first_child(arguments.at(i)) != .Some(parameter.name().as_slice()) { return false }
+    }
+    true
+}
+
+/// `node.children[0]` when it is a Symbol that could name a parameter: that of
+/// `lvar`, `lvasgn`, `sym` and `def` (`super(a)`, `super(a = 1)`, `super(:a)`,
+/// `super(def a; end)`).
+priv fn first_child(node: prism.Node) -> Option<[u8]> {
+    if node.as_local_variable_read_node() is .Some(read) { return .Some(read.name().as_slice()) }
+    if node.as_local_variable_write_node() is .Some(write) { return .Some(write.name().as_slice()) }
+    if node.as_symbol_node() is .Some(symbol) { return .Some(symbol.unescaped()) }
+    let definition = node.as_def_node()?
+    if definition.receiver().is_none() { .Some(definition.name().as_slice()) } else { .None }
+}
+
+/// `CommentsHelp#find_end_line`, as an offset on that line: that of the node's
+/// Parser right sibling, else of its parent's `end`, else of its parent, else
+/// (there is no parent) of the node's own end.
+priv fn end_line_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u64 {
+    let location = nodes.node(id).location()
+    let .Some(parent) = nodes.parent_node(id) else { return location.end() - 1 }
+    if parent.as_statements_node() is .Some(statements) { return end_line_in_body(nodes, id, statements) }
+    if parent.as_array_node() is .Some(array) { return next_start(array.elements(), id) ?? start_of(array.closing_loc(), parent) }
+    let owner = if parent.kind() == .ArgumentsNode { nodes.parent_node(parent.index()) ?? parent } else { parent }
+    if owner.as_call_node() is .Some(call) { return next_argument(parent, id, call.block()) ?? start_of(call.closing_loc(), owner) }
+    if owner.as_super_node() is .Some(call) { return next_argument(parent, id, call.block()) ?? start_of(call.rparen_loc(), owner) }
+    owner.location().start()
+}
+
+/// Where the keyword or bracket is, or else the node.
+priv fn start_of(location: Option<prism.Location>, node: prism.Node) -> u64 {
+    if location is .Some(location) { return location.start() }
+    node.location().start()
+}
+
+/// Where the node after `id` in the list starts.
+priv fn next_start(list: prism.NodeList, id: u32) -> Option<u64> {
+    for i in 1..list.len() {
+        if list.at(i - 1).index() == id { return .Some(list.at(i).location().start()) }
+    }
+    .None
+}
+
+/// Where the argument after `id` starts, a `&block` included.
+priv fn next_argument(parent: prism.Node, id: u32, block: Option<prism.Node>) -> Option<u64> {
+    let list = parent.as_arguments_node()?.arguments()
+    if next_start(list, id) is .Some(start) { return .Some(start) }
+    if block is .Some(block) && block.kind() == .BlockArgumentNode { .Some(block.location().start()) } else { .None }
+}
+
+/// [end_line_at] of one of the statements of a body.
+priv fn end_line_in_body(nodes: rn.cops.nodes.NodeIndex, id: u32, statements: prism.StatementsNode) -> u64 {
+    let body = statements.as_node()
+    let list = statements.body()
+    if next_start(list, id) is .Some(start) { return start }
+    let .Some(owner) = nodes.parent_node(body.index()) else { return body.location().start() }
+    // More than one statement are a `begin` without an `end`, unless they are the
+    // children of a `begin` that has one.
+    if list.len() > 1 && !is_delimited(owner) { return body.location().start() }
+    match owner.kind() {
+        .ProgramNode => nodes.node(id).location().end() - 1
+        .BeginNode => if owner.as_begin_node() is .Some(begin) { end_line_of_begin(begin, id, nodes) } else { 0 }
+        .ElseNode => end_line_of_else(owner, nodes.parent_node(owner.index()) ?? owner)
+        .EnsureNode => if nodes.parent_node(owner.index()) is .Some(outer) && rescue_start(outer) is .Some(start) { start } else { owner.location().start() }
+        .IfNode => end_line_of_if(owner)
+        _ => end_keyword_start(owner)
+    }
+}
+
+/// `kwbegin`, `(...)` or `#{...}`
+priv fn is_delimited(node: prism.Node) -> bool {
+    if node.as_begin_node() is .Some(begin) { return begin.begin_keyword_loc().is_some() && begin.rescue_clause().is_none() && begin.ensure_clause().is_none() }
+    node.kind() == .ParenthesesNode || node.kind() == .EmbeddedStatementsNode
+}
+
+/// The next clause is the right sibling of the body of a `begin`. An empty
+/// `ensure` body is nil: the parent `ensure` starts at the `def`.
+priv fn end_line_of_begin(begin: prism.BeginNode, id: u32, nodes: rn.cops.nodes.NodeIndex) -> u64 {
+    if begin.rescue_clause() is .Some(clause) { return clause.as_node().location().start() }
+    if begin.ensure_clause() is .Some(clause) { return body_start(clause.statements()) ?? nodes.node(id).location().start() }
+    start_of(begin.end_keyword_loc(), begin.as_node())
+}
+
+/// `outer` is the node with the `else`. In a `begin` its body is the last child
+/// of the `rescue` node.
+priv fn end_line_of_else(clause: prism.Node, outer: prism.Node) -> u64 {
+    match outer.kind() {
+        .BeginNode => rescue_start(outer) ?? clause.location().start()
+        // Parser's `unless` has the `else` body before the `then` body.
+        .UnlessNode => if outer.as_unless_node() is .Some(conditional) && body_start(conditional.statements()) is .Some(start) { start } else { end_keyword_start(outer) }
+        _ => end_keyword_start(outer)
+    }
+}
+
+priv fn end_line_of_if(node: prism.Node) -> u64 {
+    if node.as_if_node() is .Some(conditional) && conditional.subsequent() is .Some(subsequent) {
+        let .Some(clause) = subsequent.as_else_node() else { return subsequent.location().start() }
+        if body_start(clause.statements()) is .Some(start) { return start }
+    }
+    end_keyword_start(node)
+}
+
+/// Where the `rescue` node of a `begin` starts: at its body, else at the first
+/// `rescue`; for a `begin` without one, where its body does.
+priv fn rescue_start(node: prism.Node) -> Option<u64> {
+    let begin = node.as_begin_node()?
+    if body_start(begin.statements()) is .Some(start) { return .Some(start) }
+    .Some(begin.rescue_clause()?.as_node().location().start())
+}
+
+priv fn body_start(statements: Option<prism.StatementsNode>) -> Option<u64> { .Some(statements?.body().first()?.location().start()) }
+
+/// Where Parser's `loc.end` is, or else the node starts.
+priv fn end_keyword_start(node: prism.Node) -> u64 {
+    match node.kind() {
+        .IfNode => if node.as_if_node() is .Some(conditional) && !(conditional.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif") { start_of(conditional.end_keyword_loc(), node) } else { node.location().start() }
+        .UnlessNode => if node.as_unless_node() is .Some(conditional) { start_of(conditional.end_keyword_loc(), node) } else { 0 }
+        .WhileNode => if node.as_while_node() is .Some(loop_) { start_of(loop_.end_keyword_loc(), node) } else { 0 }
+        .UntilNode => if node.as_until_node() is .Some(loop_) { start_of(loop_.end_keyword_loc(), node) } else { 0 }
+        .DefNode => if node.as_def_node() is .Some(definition) { start_of(definition.end_keyword_loc(), node) } else { 0 }
+        // These end with their `end` or bracket.
+        .ForNode | .CaseNode | .CaseMatchNode | .ClassNode | .ModuleNode | .SingletonClassNode => node.location().end() - 1
+        .BlockNode | .LambdaNode | .ParenthesesNode | .EmbeddedStatementsNode | .PostExecutionNode | .PreExecutionNode => node.location().end() - 1
+        _ => node.location().start()
+    }
+}

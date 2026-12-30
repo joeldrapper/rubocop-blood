@@ -1,0 +1,184 @@
+namespace rn.cops.lint_duplicate_set_element
+
+pub const COP_NAME: str = "Lint/DuplicateSetElement"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintDuplicateSetElement), notes: "0 diffs (native-confirmed, no options): spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; difftest -a and -A on rails/mastodon/discourse and the rubocop spec suite, plus a plain spec-suite difftest; edge files (op-assign, csend, blocks and `&blk`, numerics and `- 1`, heredocs, `it`/`_1`, non-ASCII constants and their assignment scopes (under parser_whitequark the runner bridges such files since #407; the cop's own handling is unit-tested against upstream's offsets), CRLF, BOM, ISO-8859-1) at TargetRubyVersion 2.6, 2.7 and 3.4, parser_prism at 3.3 and 3.4 and parser_whitequark at 3.4, offenses and -a/-A output; elements compared with util::ParserEq; a stale-hash `<<~` heredoc pair upstream reports in ~1 run in 256 (8-bit hash hint) is never reported" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDuplicateSetElement(Box.new(Configured {
+        whitequark: config.parser_engine() == "parser_whitequark",
+        it_variable: config.it_block(),
+        numbered_variables: config.target_ruby_version() >= 2.7,
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// parser_whitequark: a constant whose name starts with a non-ASCII
+    /// character is an identifier, so a `send`, or an `lvar` once assigned.
+    whitequark: bool
+    /// Whether `it` is `(lvar :it)` rather than `(send nil :it)`.
+    it_variable: bool
+    /// Whether `_1` is `(lvar :_1)`: Parser before Ruby 2.7 has a `send`.
+    numbered_variables: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    eq.stale_heredoc_hash = cop.whitequark
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]) {
+        let .Some(set) = set_of(nodes.node(id)) else { continue }
+        if set.elements.len() < 2 { continue }
+        let seen: Set<Vec<u8>> = Set.new()
+        for i in 0..set.elements.len() {
+            let element = set.elements[i]
+            if !cop.is_checked(nodes, element) || seen.insert(eq.sexp(element)) { continue }
+            let end = element.location().end()
+            let message = "Remove the duplicate element in ${std.text.from_utf8_lossy(set.class)}."
+            offenses.push(
+                rn.offense.Offense.warning(COP_NAME, move message, element.location().start(), end)
+                    // The first element is never a duplicate.
+                    .corrected_by([rn.offense.Edit.remove(set.elements[i - 1].location().end(), end)]),
+            )
+        }
+    }
+    move offenses
+}
+
+/// A set written out: its class's name and its elements.
+struct SetLiteral {
+    class: [u8]
+    elements: Vec<prism.Node>
+}
+
+/// `Set[...]`, `Set.new([...])` (or `SortedSet`) and `[...].to_set`, or an operator
+/// assignment that calls one of them to read.
+priv fn set_of(node: prism.Node) -> Option<SetLiteral> {
+    if node.as_call_node() is .Some(call) {
+        let method = call.name().as_slice()
+        if method == b"to_set" { return if rn.shapes.has_parser_args(call) { .None } else { converted_array(call.receiver()) } }
+        if (method != b"[]" && method != b"new") || call.is_safe_navigation() { return .None }
+        if method == b"[]" { return bracketed_set(call.receiver(), call.arguments(), call.block()) }
+        let class = set_class(call.receiver()?)?
+        let arguments = rn.cops.util.arguments.all(call)
+        if arguments.len() != 1 { return .None }
+        return .Some(SetLiteral { class, elements: arguments[0].as_array_node()?.elements().iter() })
+    }
+    if node.as_index_operator_write_node() is .Some(write) { return if write.is_safe_navigation() { .None } else { bracketed_set(write.receiver(), write.arguments(), pass(write.block())) } }
+    if node.as_index_or_write_node() is .Some(write) { return if write.is_safe_navigation() { .None } else { bracketed_set(write.receiver(), write.arguments(), pass(write.block())) } }
+    if node.as_index_and_write_node() is .Some(write) { return if write.is_safe_navigation() { .None } else { bracketed_set(write.receiver(), write.arguments(), pass(write.block())) } }
+    if node.as_call_operator_write_node() is .Some(write) { return if write.read_name().as_slice() == b"to_set" { converted_array(write.receiver()) } else { .None } }
+    if node.as_call_or_write_node() is .Some(write) { return if write.read_name().as_slice() == b"to_set" { converted_array(write.receiver()) } else { .None } }
+    let write = node.as_call_and_write_node()?
+    if write.read_name().as_slice() == b"to_set" { converted_array(write.receiver()) } else { .None }
+}
+
+priv fn bracketed_set(receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Option<SetLiteral> {
+    .Some(SetLiteral { class: set_class(receiver?)?, elements: rn.cops.util.parser_eq.parser_args(arguments, block) })
+}
+
+priv fn converted_array(receiver: Option<prism.Node>) -> Option<SetLiteral> {
+    .Some(SetLiteral { class: b"Set", elements: receiver?.as_array_node()?.elements().iter() })
+}
+
+priv fn pass(block: Option<prism.BlockArgumentNode>) -> Option<prism.Node> { .Some(block?.as_node()) }
+
+/// The name of `(const {nil? cbase} {:Set :SortedSet})`.
+priv fn set_class(node: prism.Node) -> Option<[u8]> {
+    if rn.shapes.is_global_const(node, [b"Set"]) { return .Some(b"Set") }
+    if rn.shapes.is_global_const(node, [b"SortedSet"]) { return .Some(b"SortedSet") }
+    .None
+}
+
+/// Whether upstream compares the element: `literal?`, `const_type?` or
+/// `variable?` of its Parser node.
+priv fn Configured.is_checked(cop: Configured, nodes: rn.cops.nodes.NodeIndex, node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode => true
+        .SymbolNode | .InterpolatedSymbolNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => true
+        .ArrayNode | .HashNode | .KeywordHashNode | .RangeNode | .TrueNode | .FalseNode | .NilNode => true
+        // `__ENCODING__` is the constant `Encoding::UTF_8`.
+        .SourceFileNode | .SourceLineNode | .SourceEncodingNode => true
+        .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode => true
+        .ItLocalVariableReadNode => cop.it_variable
+        .LocalVariableReadNode => cop.numbered_variables || !reads_numbered_parameter(node)
+        .CallNode => cop.whitequark && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some()
+        .ConstantReadNode => !cop.whitequark || !is_identifier(node.location().as_slice()) || is_assigned(nodes, node)
+        .ConstantPathNode => !cop.whitequark || !(node.as_constant_path_node() is .Some(path) && path.name() is .Some(name) && is_identifier(name.as_slice()))
+        _ => false
+    }
+}
+
+/// `_1` to `_9`: Prism has no other variable of such a name.
+priv fn reads_numbered_parameter(node: prism.Node) -> bool {
+    let name = node.location().as_slice()
+    name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9'
+}
+
+/// Whether Parser lexes a constant's name as an identifier: it does not start
+/// with an ASCII character.
+priv fn is_identifier(name: [u8]) -> bool { !name.is_empty() && name[0] >= 0x80 }
+
+/// Whether parser_whitequark has an `lvar` for such a constant: an assignment
+/// precedes it in its scope or an enclosing block's.
+priv fn is_assigned(nodes: rn.cops.nodes.NodeIndex, constant: prism.Node) -> bool {
+    let name = constant.location().as_slice()
+    let position = constant.location().start()
+    let scopes: Vec<u32> = []
+    let at = constant.index()
+    while true {
+        at = enclosing_scope(nodes, at)
+        scopes.push(at)
+        let kind = nodes.kind(at)
+        if kind != .BlockNode && kind != .LambdaNode { break }
+    }
+    nodes.ids_of_any([.ConstantWriteNode, .ConstantOrWriteNode, .ConstantAndWriteNode, .ConstantOperatorWriteNode, .ConstantTargetNode]).any({ id =>
+        let write = nodes.node(id)
+        write.location().start() < position && assigned_name(write) == name && scopes.contains(enclosing_scope(nodes, id))
+    })
+}
+
+priv fn assigned_name(node: prism.Node) -> [u8] {
+    if node.as_constant_write_node() is .Some(write) { return write.name().as_slice() }
+    if node.as_constant_or_write_node() is .Some(write) { return write.name().as_slice() }
+    if node.as_constant_and_write_node() is .Some(write) { return write.name().as_slice() }
+    if node.as_constant_operator_write_node() is .Some(write) { return write.name().as_slice() }
+    node.location().as_slice()
+}
+
+/// The block, definition or program whose static environment node `id` is in.
+/// Parser opens a new one after a `def`'s receiver, a superclass and the
+/// expression of a `class <<`.
+priv fn enclosing_scope(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u32 {
+    let child = id
+    while nodes.parent(child) is .Some(parent) {
+        let node = nodes.node(parent)
+        let opens = match node.kind() {
+            .BlockNode | .LambdaNode => true
+            .DefNode => !(node.as_def_node() is .Some(definition) && definition.receiver() is .Some(receiver) && receiver.index() == child)
+            .ClassNode | .ModuleNode | .SingletonClassNode => is_body(node, child)
+            _ => false
+        }
+        if opens { return parent }
+        child = parent
+    }
+    child
+}
+
+priv fn is_body(node: prism.Node, child: u32) -> bool {
+    let body: Option<prism.Node> = if node.as_class_node() is .Some(class) {
+        class.body()
+    } else if node.as_module_node() is .Some(module) {
+        module.body()
+    } else if node.as_singleton_class_node() is .Some(class) {
+        class.body()
+    } else {
+        .None
+    }
+    body is .Some(body) && body.index() == child
+}

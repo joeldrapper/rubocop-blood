@@ -1,0 +1,90 @@
+namespace rn.cops.style_single_argument_dig
+
+pub const COP_NAME: str = "Style/SingleArgumentDig"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSingleArgumentDig), notes: "0 diffs: spec corpus, real repos (own and default config), `Style/DigChain` false/true, `NewCops: enable`, `Style` department disabled; autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus, cargo test, clippy. Reproduces upstream's correction of a call with a literal block (`x.dig(k) { }` to `x[k] { }`)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleSingleArgumentDig(Box.new(Configured { dig_chain: config.cop_enabled_in_config("Style/DigChain") })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `DigHelp#dig_chain_enabled?`.
+    dig_chain: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source, file.nodes(), cop.dig_chain)
+}
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, dig_chain: bool) -> Vec<rn.offense.Offense> {
+    let checker = Checker { dig_chain, dig_children: Set.new(), reported: [], offenses: [] }
+    for (_, call) in nodes.calls() { checker.on_send(source, call) }
+    let Checker { offenses, .. } = move checker
+    move offenses
+}
+
+priv struct Checker {
+    dig_chain: bool
+    /// The numbers of the calls whose Parser parent is a `dig`.
+    dig_children: Set<u32>
+    /// Send ranges of the nodes reported so far (`ignore_node`).
+    reported: Vec<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+priv fn Checker.on_send(mut checker: Checker, source: rn.source.SourceFile, call: prism.CallNode) {
+    if !dig_send(call) { return }
+    let .Some(arguments) = call.arguments() else { return }
+    let arguments = arguments.arguments()
+    if checker.dig_chain {
+        if call.receiver() is .Some(receiver) && bare_call(receiver) { let _ = checker.dig_children.insert(receiver.index()) }
+        for i in 0..arguments.len() {
+            let argument = arguments.at(i)
+            if bare_call(argument) { let _ = checker.dig_children.insert(argument.index()) }
+        }
+    }
+
+    if call.is_safe_navigation() || arguments.len() != 1 { return }
+    let .Some(receiver) = call.receiver() else { return }
+    let argument = arguments.at(0)
+    if argument.kind() == .SplatNode || argument.kind() == .ForwardingArgumentsNode { return }
+    if checker.dig_chain && (dig_node(receiver) || checker.dig_children.contains(call.as_node().index())) { return }
+
+    let (begin, end) = rn.shapes.send_range(call)
+    let (receiver_loc, argument_loc) = (receiver.location(), argument.location())
+    let access = "${source.text(receiver_loc.start(), receiver_loc.end())}[${source.text(argument_loc.start(), argument_loc.end())}]"
+    let message = "Use `${access}` instead of `${source.text(begin, end)}`."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+    // Only the outermost of nested offenses is corrected.
+    if !checker.reported.any({ range => range.0 <= begin && range.1 >= end }) {
+        offense = (move offense).corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(access))])
+    }
+    checker.offenses.push(move offense)
+    checker.reported.push((begin, end))
+}
+
+/// `(call _ :dig !{hash block_pass}+)` on the Parser `send` of `call` (its
+/// literal block, if any, aside).
+priv fn dig_send(call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"dig" { return false }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return false }
+    let .Some(arguments) = call.arguments() else { return false }
+    let arguments = arguments.arguments()
+    !arguments.is_empty() && arguments.all({ n => n.kind() != .HashNode && n.kind() != .KeywordHashNode })
+}
+
+/// `dig?` on a node: a call with a literal block is a Parser `block`.
+priv fn dig_node(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    rn.shapes.literal_block(call).is_none() && dig_send(call)
+}
+
+/// A call that is a Parser `send` rather than a `block`.
+priv fn bare_call(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    rn.shapes.literal_block(call).is_none()
+}

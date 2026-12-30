@@ -1,0 +1,74 @@
+namespace rn.cops.lint_redundant_with_index
+
+pub const COP_NAME: str = "Lint/RedundantWithIndex"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRedundantWithIndex), notes: "0 diffs: spec corpus, 5 repos (own + default config), edge cases at TargetRubyVersion 2.6/3.3/3.4 and parser_prism, autocorrect -a/-A on rails, mastodon, discourse and specs." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRedundantWithIndex(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7 })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether Parser gives `_1` blocks their own type.
+    numblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"with_index", b"each_with_index"]) {
+        if cop.check(call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    let method = call.name().as_slice()
+    let with_index = method == b"with_index"
+    let block = rn.shapes.literal_block(call)?
+    let receiver = call.receiver()?
+    if with_index && !has_receiver(receiver) { return .None }
+    if !cop.ignores_index(block) { return .None }
+
+    let selector = call.message_loc()?
+    let (_, end) = rn.shapes.send_range(call)
+    if !with_index {
+        let edit = rn.offense.Edit.replace(selector.start(), selector.end(), b"each")
+        return .Some(rn.offense.Offense.warning(COP_NAME, "Use `each` instead of `each_with_index`.", selector.start(), end).corrected_by([edit]))
+    }
+    // Upstream removes the call before the dot, but its corrector lists edits
+    // in source order.
+    let edits: Vec<rn.offense.Edit> = []
+    if call.call_operator_loc() is .Some(dot) { edits.push(rn.offense.Edit.remove(dot.start(), dot.end())) }
+    edits.push(rn.offense.Edit.remove(selector.start(), end))
+    .Some(rn.offense.Offense.warning(COP_NAME, "Remove redundant `with_index`.", selector.start(), end).corrected_by(move edits))
+}
+
+/// `node.receiver`, which rubocop-ast gives calls and `def`s.
+priv fn has_receiver(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return call.receiver().is_some() }
+    if node.as_def_node() is .Some(def) { return def.receiver().is_some() }
+    false
+}
+
+/// The parameters of `redundant_with_index?`: at most one plain argument, or
+/// `_1` or `it` alone.
+priv fn Configured.ignores_index(cop: Configured, block: prism.BlockNode) -> bool {
+    let .Some(parameters) = block.parameters() else { return true }
+    if parameters.as_numbered_parameters_node() is .Some(numbered) { return !cop.numblock || numbered.maximum() == 1 }
+    if parameters.kind() == .ItParametersNode { return true }
+    let .Some(outer) = parameters.as_block_parameters_node() else { return false }
+    if !outer.locals().is_empty() { return false }
+    match outer.parameters() {
+        .Some(inner) => takes_one_argument(inner)
+        .None => true
+    }
+}
+
+/// `(args (arg _))`: `|x|` or `|x,|`.
+pub fn takes_one_argument(parameters: prism.ParametersNode) -> bool {
+    let required = parameters.requireds()
+    required.len() == 1 && required.at(0).kind() == .RequiredParameterNode && rn.cops.util.block_argument.only_requireds(parameters)
+}

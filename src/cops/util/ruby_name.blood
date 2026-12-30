@@ -1,0 +1,112 @@
+/// Method names as the Ruby strings RuboCop has, and the exceptions it raises
+/// on some of them.
+namespace rn.cops.util.ruby_name
+
+/// An exception RuboCop raises in a node's callback.
+pub struct Raised {
+    class: str
+    message: str
+}
+
+/// Reports the exception as an error of `cop` at the node that starts at `at`.
+pub fn Raised.report(raised: Raised, file: rn.cops.FileContext, cop: str, at: u64) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(at)
+    file.cop_error(rn.cops.CopError {
+        cop: cop.clone(),
+        line: .Some(line),
+        column: .Some(column),
+        class: raised.class.clone(),
+        message: raised.message.clone(),
+    })
+}
+
+/// A name: ASCII-8BIT when `binary`, else UTF-8, which an escape such as
+/// `"\xE9"` can leave broken.
+pub struct Name {
+    bytes: Vec<u8>
+    binary: bool
+}
+
+/// The name spelled by a piece of source, in Parser's buffer: UTF-8, or the
+/// bytes as they are in a binary file.
+pub fn Name.in_buffer(token: [u8], source: rn.source.SourceFile) -> Name {
+    let binary = source.encoding().is_binary()
+    let same = binary || std.bytes.is_ascii(token)
+    Name { bytes: if same { token.to_vec() } else { std.bytes.of_str(source.decode_bytes(token)) }, binary }
+}
+
+/// The value of a Parser `sym` or `str`, `__FILE__` included. In a binary
+/// file it is ASCII-8BIT, except that the Parser gem makes a literal with a
+/// unicode escape UTF-8 (Prism's translation does not).
+pub fn Name.of_literal(node: prism.Node, source: rn.source.SourceFile, path: str, rules: rn.cops.util.ParserRules) -> Option<Name> needs { prism.C } {
+    let (value, has_unicode_escape) = if node.as_symbol_node() is .Some(symbol) {
+        if rn.cops.util.parser_literal.is_dsym(symbol) { return .None }
+        (symbol.unescaped(), symbol.is_forced_utf8_encoding())
+    } else if node.as_string_node() is .Some(string) {
+        if !rn.cops.util.parser_literal.is_str(string) { return .None }
+        (string.unescaped(), string.is_forced_utf8_encoding())
+    } else if node.kind() == .SourceFileNode {
+        return .Some(Name { bytes: std.bytes.of_str(path), binary: false })
+    } else {
+        return .None
+    }
+    .Some(Name {
+        bytes: rn.cops.util.parser_literal.literal_value(node, value, source),
+        binary: source.encoding().is_binary() && (rules.prism || !has_unicode_escape),
+    })
+}
+
+/// `allowed_method?(name) || matches_allowed_pattern?(name)`.
+pub fn Name.is_allowed(name: Name, allowed: rn.cops.mixins.allowed_methods.AllowedMethods) -> Result<bool, Raised> needs { rx.Cache } {
+    if !allowed.methods().is_empty() && !name.is_broken() && allowed.allowed_method(name.text()) { return .Ok(true) }
+    name.any_match(allowed.patterns())
+}
+
+pub fn Name.is_broken(name: Name) -> bool { !name.binary && !std.bytes.is_valid_utf8(name.bytes) }
+
+/// Whether Ruby only takes the name for a binary string.
+priv fn Name.has_binary_bytes(name: Name) -> bool { name.binary && !std.bytes.is_ascii(name.bytes) }
+
+/// The name as text to match. Each high byte of a binary string is a
+/// character of its own, one that no configured name or pattern has.
+pub fn Name.text(name: Name) -> str {
+    if !name.has_binary_bytes() { return std.text.from_utf8_lossy(name.bytes) }
+    let text = str.with_capacity(3 * name.bytes.len())
+    for b in name.bytes { text.push_scalar(if b < 0x80 { b.to_u32() } else { rn.rstring.RAW_BYTE_BASE + b.to_u32() }) }
+    move text
+}
+
+/// The name as a message built with `format` quotes it, and that message's
+/// state.
+pub fn Name.quote(name: Name) -> (str, Option<rn.rstring.State>) {
+    if name.has_binary_bytes() { return (rn.rstring.spell(name.bytes), .Some(rn.rstring.State.FORMATTED_BINARY)) }
+    if name.is_broken() { return (rn.rstring.spell(name.bytes), .Some(rn.rstring.State { enc: .Utf8, cr: .None })) }
+    (std.text.from_utf8_lossy(name.bytes), .None)
+}
+
+/// `regexps.any? { _1.match?(name) }`, which raises on a broken name, and on
+/// a binary one when a regexp has a fixed (UTF-8) encoding.
+pub fn Name.any_match(name: Name, regexps: [rn.config.value.Regexp]) -> Result<bool, Raised> needs { rx.Cache } {
+    if regexps.is_empty() { return .Ok(false) }
+    if name.is_broken() { return .Err(Raised { class: "ArgumentError", message: "invalid byte sequence in UTF-8" }) }
+    let binary = name.has_binary_bytes()
+    let text = name.text()
+    for regexp in regexps {
+        if binary && fixed_utf8(regexp) {
+            return .Err(Raised {
+                class: "Encoding::CompatibilityError",
+                message: "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)",
+            })
+        }
+        if regexp.is_match(text) { return .Ok(true) }
+    }
+    .Ok(false)
+}
+
+/// Whether Ruby gives the regexp a fixed (UTF-8) encoding. Decided from the
+/// source as Ruby does, skipping comments, rather than from the loader's
+/// `FIXEDENCODING` bit, which doesn't skip them.
+priv fn fixed_utf8(regexp: rn.config.value.Regexp) -> bool {
+    regexp.options & rn.config.value.Regexp.NOENCODING == 0
+        && rn.cops.util.fixed_utf8(regexp.source, regexp.options & rn.config.value.Regexp.EXTENDED != 0)
+}

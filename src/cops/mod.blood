@@ -1,0 +1,224 @@
+namespace rn.cops
+
+/// What a cop sees of the file it inspects. Every field is a borrow or a flag,
+/// so a context is passed around by value.
+@derive(Copy)
+pub struct FileContext {
+    /// The path upstream gives the cop (`processed_source.file_path`):
+    /// absolute, as target discovery found it.
+    path: view str
+    /// Whether that is a UTF-8 string. If not, it is a binary one.
+    has_utf8_path: bool = true
+    source: view rn.source.SourceFile
+    /// Prism's parse of `source.raw`, without errors.
+    parse: view prism.Tree
+    config: view rn.config.config.Config
+    /// `processed_source.tokens` ([Self.tokens]), empty unless one of the
+    /// cops that run reads it.
+    token_list: view rn.tokens.Tokens
+    /// `processed_source.lines.size` ([rn.cops.util.processed_lines_len]).
+    line_count: u64
+    /// The Parser-shaped tree `force_run` walked, empty when it is `None`.
+    force_tree: view rn.cops.mixins.variable_force.Tree
+    /// The walk the `VariableForce` cops share, if one of them runs
+    /// ([FileContext.variable_force]).
+    force_run: Option<view rn.cops.mixins.variable_force.VariableForce>
+    /// The file's directives (`processed_source.comment_config`), even with
+    /// `--ignore-disable-comments`. Cops that ask whether a cop is enabled
+    /// use [FileContext.enabled_line], [FileContext.enabled_lines] or
+    /// [FileContext.cop_enabled_at_line]; this is for cops that inspect the
+    /// directives themselves.
+    comment_config: Option<view rn.directives.comment_config.CommentConfig>
+    /// `--ignore-disable-comments`: upstream's `enabled_line?` is then true
+    /// for every line.
+    ignore_disable_comments: bool
+    /// Whether autocorrection runs (upstream's `autocorrect?`). A few cops
+    /// (`Layout/IndentationWidth`) offer fewer corrections when it does.
+    autocorrect: bool
+    /// `--stdin` (upstream's `@options.key?(:stdin)`, which
+    /// `Lint/ScriptPermission` checks).
+    stdin: bool
+    /// Whether upstream inspects this run's files in parallel
+    /// (`Runner#run_in_parallel?`), which loads `concurrent-ruby` into the
+    /// process (`Lint/ShadowedException` resolves constants in it).
+    parallel: bool
+    /// The run's registry options (`--only`, `--safe`, pending and preview
+    /// flags), for cops that ask `processed_source.registry.enabled?` about
+    /// another cop. `None` outside a run: default options.
+    registry: Option<view rn.config.config.RegistryOptions>
+    /// The cops of `variable_force.JOINING_COPS` that share upstream's one
+    /// `VariableForce` with the cop being run on this file (the native cops of
+    /// its `Commissioner`: correcting or not), in team order.
+    force_cops: [str]
+}
+
+/// A correction tied to no offense ([FileContext.correct]).
+pub struct CorrectionOnly { visited_at: u64, corrector: rn.corrector.Corrector }
+
+/// An exception upstream's cop raises on this file, which the runner reports
+/// as RuboCop does ("An error occurred while ... cop was inspecting ...").
+pub struct CopError {
+    cop: str, line: Option<u64>, column: Option<u64>, class: str, message: str,
+    /// Reported by [Report.error_at_end].
+    at_end: bool = false
+}
+
+/// Where cops leave what is not an offense. The runner drains it after each cop.
+pub service Report {
+    /// Records an upstream cop error.
+    fn error(move e: CopError)
+    /// The same for an exception raised in `on_investigation_end`, which
+    /// upstream reports after every error of the walk.
+    fn error_at_end(move e: CopError)
+    fn correction(move c: CorrectionOnly)
+    /// Takes everything reported so far: errors in order, then corrections.
+    fn drain() -> (Vec<CopError>, Vec<CorrectionOnly>)
+    /// Where `Lint/UselessAssignment`'s hook raises on this file, once known.
+    fn force_abort() -> Option<Option<u64>>
+    fn set_force_abort(at: Option<u64>)
+    /// Forgets the last file.
+    fn next_file()
+}
+
+struct ReportState { errors: Vec<CopError>, corrections: Vec<CorrectionOnly>, force_abort: Option<Option<u64>> }
+
+priv fn new_report_state() -> Shared<Mutex<ReportState>> {
+    Shared.new_mutex(ReportState { errors: [], corrections: [], force_abort: .None })
+}
+
+priv fn end_report(move state: Shared<Mutex<ReportState>>) { Shared.release_mutex(move state) }
+
+/// Keeps what the cops of one inspecting thread report.
+pub layer Report.Live(): Report {
+    let state: Shared<Mutex<ReportState>> = new_report_state()
+    // Most cops report nothing: draining them only reads this.
+    let dirty: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    defer end_report(move state)
+    fn error(move e: CopError) {
+        dirty.set(true)
+        Shared.with_mutex(state) { mut s => s.errors.push(e.clone()) }
+    }
+    fn error_at_end(move e: CopError) {
+        dirty.set(true)
+        Shared.with_mutex(state) { mut s => s.errors.push(CopError { at_end: true, ..e.clone() }) }
+    }
+    fn correction(move c: CorrectionOnly) {
+        dirty.set(true)
+        Shared.with_mutex(state) { mut s => s.corrections.push(c.clone()) }
+    }
+    fn drain() -> (Vec<CopError>, Vec<CorrectionOnly>) {
+        if !dirty.get() { return ([], []) }
+        dirty.set(false)
+        Shared.with_mutex(state) { mut s => (std.mem.replace(mut s.errors, []), std.mem.replace(mut s.corrections, [])) }
+    }
+    fn force_abort() -> Option<Option<u64>> { Shared.with_mutex(state) { mut s => s.force_abort } }
+    fn set_force_abort(at: Option<u64>) { Shared.with_mutex(state) { mut s => { s.force_abort = .Some(at) } } }
+    fn next_file() {
+        dirty.set(false)
+        Shared.with_mutex(state) { mut s =>
+            s.errors = []
+            s.corrections = []
+            s.force_abort = .None
+        }
+    }
+}
+
+/// Upstream's `Base#correct(range) { |corrector| ... }` outside
+/// `add_offense`: when the cop autocorrects, `corrector` joins the cop's
+/// corrections in the order given, with no directive check and no offense.
+/// Otherwise it is dropped, as is an empty one (upstream's `corrector.empty?`).
+pub fn FileContext.correct(file: FileContext, visited_at: u64, move corrector: rn.corrector.Corrector) needs { Report } {
+    if file.autocorrect && !corrector.is_empty() { Report.correction(CorrectionOnly { visited_at, corrector }) }
+}
+
+/// Upstream's `Base#enabled_lines?` for an offense of `cop` at bytes
+/// `begin..end`: whether no directive disables `cop` on any of its lines
+/// (always true with `--ignore-disable-comments`).
+pub fn FileContext.enabled_lines(file: FileContext, cop: str, begin: u64, end: u64) -> bool {
+    if file.ignore_disable_comments { return true }
+    !(file.comment_config is .Some(directives) && directives.offense_disabled(cop, begin, end))
+}
+
+/// [FileContext.enabled_lines], or true when there is no file (a unit test).
+pub fn enabled_in(file: Option<FileContext>, cop: str, begin: u64, end: u64) -> bool {
+    !(file is .Some(file) && !file.enabled_lines(cop, begin, end))
+}
+
+pub fn FileContext.cop_error(_file: FileContext, move error: CopError) needs { Report } { Report.error(move error) }
+pub fn FileContext.cop_error_at_end(_file: FileContext, move error: CopError) needs { Report } { Report.error_at_end(move error) }
+
+/// Upstream's `Base#enabled_line?` for `cop` at the 0-based `line0`:
+/// whether no directive disables it there (always true with
+/// `--ignore-disable-comments`).
+pub fn FileContext.enabled_line(file: FileContext, cop: str, line0: u64) -> bool {
+    file.ignore_disable_comments || file.cop_enabled_at_line(cop, line0)
+}
+
+/// `processed_source.comment_config.cop_enabled_at_line?` for `cop` at the
+/// 0-based `line0`, which upstream cops call directly about another cop.
+/// Unlike [FileContext.enabled_line] it reads the directives even with
+/// `--ignore-disable-comments`.
+pub fn FileContext.cop_enabled_at_line(file: FileContext, cop: str, line0: u64) -> bool {
+    match file.comment_config {
+        .Some(directives) => directives.cop_enabled_at_line(cop, line0)
+        .None => true
+    }
+}
+
+/// The file's nodes by kind and position.
+pub fn FileContext.nodes(file: FileContext) -> rn.cops.nodes.NodeIndex { rn.cops.nodes.NodeIndex.of_tree(file.parse) }
+
+/// The file's tokens as upstream's cops see them (Parser gem types and texts,
+/// upstream's order). See `docs/tokens.md`.
+pub fn FileContext.tokens(file: FileContext) -> view rn.tokens.Tokens {
+    // Trapped? The file was lexed for no cop: the cop's `COP` needs `tokens: true`.
+    assert file.token_list.built
+    file.token_list
+}
+
+/// The file's local variables, for the cops in `variable_force.JOINING_COPS`.
+pub fn FileContext.variable_force(file: FileContext) -> view rn.cops.mixins.variable_force.VariableForce {
+    // Trapped? The file was walked for no cop: add the cop to `JOINING_COPS`.
+    assert file.force_run.is_some()
+    match file.force_run {
+        .Some(force) => force
+        .None => file.variable_force()
+    }
+}
+
+/// Where a cop's port stands, as `COPS.md` reports it.
+@derive(Copy, Eq)
+pub enum Status {
+    /// Runs in the Ruby bridge.
+    Bridge
+    /// Claimed by a port in progress; runs wherever `native` says.
+    Porting
+    /// Native, with zero diffs on the harness.
+    Ported
+    /// Native, with zero diffs on the full corpus, options exercised.
+    Verified
+}
+
+/// One cop's entry, defined as `COP` in the cop's own file.
+pub struct Cop {
+    status: Status
+    /// The native implementation; `None` sends the cop to the bridge.
+    native: Option<NativeCop>
+    /// Shown in `COPS.md`: diffs, caveats, links.
+    notes: str
+    /// The cop reads [FileContext.tokens], directly or through a shared
+    /// helper: the runner lexes a file only for such cops.
+    tokens: bool = false
+}
+
+/// A cop with no native implementation.
+pub const Cop.BRIDGE: Cop = Cop { status: .Bridge, native: .None, notes: "" }
+
+/// Whether `name` is a native cop that reads the file's tokens.
+pub fn reads_tokens(name: str) -> bool { position(name) is .Some(i) && ALL[i].1.tokens }
+
+/// The native implementation of `name`, if any.
+pub fn find(name: str) -> Option<NativeCop> { ALL[position(name)?].1.native }
+
+/// Where `name` is in `ALL`, which is sorted.
+priv fn position(name: str) -> Option<u64> { (try std.slice.binary_search_by(ALL, { entry => entry.0.cmp(name) })).ok() }

@@ -1,0 +1,85 @@
+namespace rn.cops.lint_duplicate_require
+
+pub const COP_NAME: str = "Lint/DuplicateRequire"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintDuplicateRequire), notes: "0 diffs: spec corpus, 10 real-repo runs (own/default config, no offenses), autocorrect a/A on rails/mastodon/discourse and A on the spec corpus; no options; argument key via util::ParserEq (block arguments by its block serialization)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDuplicateRequire(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.StatementsNode) {
+        let .Some(statements) = nodes.node(id).as_statements_node() else { continue }
+        let list = statements.body()
+        let calls: Vec<prism.CallNode> = []
+        for i in 0..list.len() {
+            if list.at(i).as_call_node() is .Some(call) && is_require(call) { calls.push(call) }
+        }
+        if calls.len() > 1 { cop.check(file, calls, mut offenses) }
+    }
+    move offenses
+}
+
+/// `require_call?`
+priv fn is_require(call: prism.CallNode) -> bool {
+    let method = call.name().as_slice()
+    if method != b"require" && method != b"require_relative" { return false }
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    call.receiver() is .None || (call.receiver() is .Some(receiver) && rn.shapes.is_const_named(receiver, b"Kernel"))
+}
+
+
+/// Reports each of a body's `requires` that repeats an earlier one.
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, calls: [prism.CallNode], mut offenses: Vec<rn.offense.Offense>) needs { std.sys.Env } {
+    let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    let seen: Set<(str, Vec<u8>, Vec<bool>)> = Set.new()
+    for call in calls {
+        let arguments = rn.cops.util.arguments.all(call)
+        if arguments.len() != 1 { continue }
+        let method = std.text.from_utf8_lossy(call.name().as_slice())
+        let key = (method.clone(), eq.sexp(arguments[0]), cop.zero_signs(arguments[0]))
+        if seen.insert(move key) { continue }
+        let range = call.location()
+        offenses.push(
+            rn.offense.Offense.warning(COP_NAME, "Duplicate `${method}` detected.", range.start(), range.end())
+                .corrected_by([statement_removal(file.source, range.start(), range.end())]),
+        )
+    }
+}
+
+/// Whether each zero float literal in `node` is negative as Parser builds it.
+/// Upstream compares `Node#to_s`, which tells `-0.0` from `0.0`; the S-expression
+/// does not.
+priv fn Configured.zero_signs(cop: Configured, node: prism.Node) -> Vec<bool> {
+    let signs: Vec<bool> = []
+    let negated_until: u32 = 0
+    for index: u32 in node.index()..node.end() {
+        let part = node.t.at(index)
+        if part.as_float_node() is .Some(float) && float.value() == 0.0 {
+            signs.push((float.value().to_bits() >> 63 == 1) != (index < negated_until))
+        } else if cop.whitequark && part.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some() && call.name().as_slice() == b"-@" {
+            negated_until = part.end()
+        }
+    }
+    move signs
+}
+
+/// `range_for_statement_removal`: the lines of a statement that has them to
+/// itself but for a comment, or else the statement and the spaces after it.
+priv fn statement_removal(source: rn.source.SourceFile, begin: u64, end: u64) -> rn.offense.Edit {
+    let raw: [u8] = source.raw
+    let next = rn.cops.util.skip_space_in_line(raw, end)
+    let ends_line = next == raw.len() || raw[next] == '\n' || raw[next] == '#'
+    if ends_line && rn.cops.util.begins_its_line(source, begin) { return rn.shapes.whole_lines_removal(raw, begin, end) }
+    rn.offense.Edit.remove(begin, rn.cops.util.range_help.space_right(raw, end, false))
+}

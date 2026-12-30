@@ -1,0 +1,53 @@
+namespace rn.cops.style_array_join
+
+pub const COP_NAME: str = "Style/ArrayJoin"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleArrayJoin), notes: "Verified: 0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture" }
+
+const MSG: str = "Favor `Array#join` over `Array#*`."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleArrayJoin(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes()) }
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls() {
+        if join_offense(call, source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn join_offense(call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (array, separator) = join_candidate(call)?
+    let selector = call.message_loc()?
+    let (begin, end) = rn.shapes.send_range(call)
+    let replacement: Vec<u8> = []
+    source.buffer_bytes(array.location().start(), array.location().end(), mut replacement)
+    replacement.push_bytes(b".join(")
+    source.buffer_bytes(separator.location().start(), separator.location().end(), mut replacement)
+    replacement.push(')')
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), selector.start(), selector.end()).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)])
+    // Upstream reports a `ClobberingError` from this correction (a nested join
+    // under `-a`) at the visited `send`, not at the selector.
+    offense.visited_at = .Some(begin)
+    .Some(move offense)
+}
+
+/// `join_candidate?`: the array and the `str` it is multiplied by.
+priv fn join_candidate(call: prism.CallNode) -> Option<(prism.Node, prism.Node)> {
+    if call.name().as_slice() != b"*" || call.is_safe_navigation() { return .None }
+    let receiver = call.receiver()?
+    if receiver.kind() != .ArrayNode { return .None }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 || !rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(arguments.at(0)) { return .None }
+    .Some((receiver, arguments.at(0)))
+}

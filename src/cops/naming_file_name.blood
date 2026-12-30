@@ -1,0 +1,341 @@
+namespace rn.cops.naming_file_name
+
+pub const COP_NAME: str = "Naming/FileName"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.NamingFileName), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, corpus (own and default config), ExpectMatchingDefinition, CheckDefinitionPathHierarchy(+Roots, empty Roots), Regex (string and regexp), IgnoreExecutableScripts, AllowedAcronyms, AllCops/cop Include/Exclude; NoMethodError on odd namespaces reproduced" }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let roots: Vec<str> = []
+    match options.get("CheckDefinitionPathHierarchyRoots") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => {}
+        .Some(.Array(list)) => for root in list { if root.as_str() is .Some(name) { roots.push(name.to_owned()) } }
+        .Some(other) => return .Err("CheckDefinitionPathHierarchyRoots: ${other.inspect()}")
+    }
+    let acronyms: Vec<(str, str)> = []
+    match options.get("AllowedAcronyms") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => {}
+        .Some(.Array(list)) => for value in list {
+            let .Str(acronym) = value else { return .Err("AllowedAcronyms: ${value.inspect()}") }
+            acronyms.push((acronym.clone(), capitalize(acronym, true)))
+        }
+        .Some(other) => return .Err("AllowedAcronyms: ${other.inspect()}")
+    }
+    .Ok(.NamingFileName(Box.new(Configured {
+        ignore_executable_scripts: options.is_on("IgnoreExecutableScripts"),
+        expect_matching_definition: options.is_on("ExpectMatchingDefinition"),
+        check_definition_path_hierarchy: options.is_on("CheckDefinitionPathHierarchy"),
+        roots,
+        acronyms,
+        custom: custom_pattern(options)?,
+        snake_case: rx.ruby("^[\\d[[:lower:]]_.?!]+$$", 0),
+        extension: rx.ruby("\\.[^.]+$$", 0),
+        numblock: config.target_ruby_version() >= 2.7,
+        itblock: config.it_block(),
+    })))
+}
+
+
+/// `Regex`, and how `format('%s')` prints it.
+priv fn custom_pattern(options: rn.config.config.CopConfig) -> Result<Option<(rn.config.value.Regexp, str)>, str> needs { rx.Cache } {
+    let (pattern, shown) = match options.get("Regex") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => return .Ok(.None)
+        .Some(.Str(source)) => (rn.config.value.Regexp.new(source.clone(), 0), source.clone())
+        .Some(value) => {
+            let .Regexp(regexp) = value else { return .Err("Regex: ${value.inspect()}") }
+            // `Regexp#to_s` folds a source that is one `(?...)` group and
+            // escapes `/` and unprintable characters.
+            let printable = std.slice.all(std.bytes.of_str(regexp.source), { b => b >= ' ' && b <= '~' && b != '/' })
+            if !printable || regexp.source.starts_with("(?") { return .Err("Regex: ${value.inspect()}") }
+            (rn.config.value.Regexp.new(regexp.source.clone(), regexp.options), value.to_s())
+        }
+    }
+    if pattern.compiled().is_none() { return .Err("Regex: invalid regexp ${shown}") }
+    .Ok(.Some((move pattern, move shown)))
+}
+
+pub struct Configured {
+    ignore_executable_scripts: bool
+    expect_matching_definition: bool
+    check_definition_path_hierarchy: bool
+    /// `CheckDefinitionPathHierarchyRoots`.
+    roots: Vec<str>
+    /// `AllowedAcronyms`, each with its capitalized form.
+    acronyms: Vec<(str, str)>
+    /// `Regex`, and how a message shows it.
+    custom: Option<(rn.config.value.Regexp, str)>
+    /// `SNAKE_CASE`.
+    snake_case: rx.Regex
+    /// What `filename_good?` drops from the end of a name.
+    extension: rx.Regex
+    /// Whether Parser gives `_1` blocks and `it` blocks their own type.
+    numblock: bool
+    itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    let basename = if (try file.path.rfind("/")) is .Ok(slash) { file.path[slash + 1..].clone() } else { file.path.to_owned() }
+    let is_good = is_plain(basename) && cop.custom.is_none() || cop.is_good_name(basename, file.has_utf8_path)
+    if is_good && !cop.expect_matching_definition { return [] }
+    if file.config.file_to_exclude(file.path) || file.config.allowed_camel_case_file(file.path) { return [] }
+    match cop.message(file, basename, is_good) {
+        .Ok(.Some(message)) => [rn.offense.Offense { global: true, ..rn.offense.Offense.new(COP_NAME, move message, 0, 0) }]
+        .Ok(.None) => []
+        .Err(class) => {
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "NoMethodError", message: "undefined method `cbase_type?' for an instance of ${class}" })
+            []
+        }
+    }
+}
+
+/// Whether `SNAKE_CASE` accepts a name at a glance, as it does most.
+priv fn is_plain(basename: [u8]) -> bool {
+    !basename.is_empty() && basename[0] != '.' && std.slice.all(basename, { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '.' })
+}
+
+/// `for_bad_filename`. `Err` is the class of the value that upstream sends
+/// `cbase_type?` to, which raises.
+priv fn Configured.message(cop: Configured, file: rn.cops.FileContext, basename: str, is_good: bool) -> Result<Option<str>, str> {
+    if !is_good {
+        if cop.ignore_executable_scripts && file.source.raw[..].starts_with(b"#!") { return .Ok(.None) }
+        if cop.custom is .Some((_, shown)) { return .Ok(.Some("`${basename}` should match `${shown}`.")) }
+        return .Ok(.Some("The name of this source file (`${basename}`) should use snake_case."))
+    }
+    if !cop.expect_matching_definition { return .Ok(.None) }
+    if cop.check_definition_path_hierarchy {
+        let names = cop.to_namespace(file.path, file.has_utf8_path)
+        if !cop.is_defined(file, names)? { return .Ok(.Some(no_definition(basename, names))) }
+    }
+    let names = cop.to_namespace(basename, file.has_utf8_path)
+    .Ok(if cop.is_defined(file, names)? { .None } else { .Some(no_definition(basename, names)) })
+}
+
+priv fn no_definition(basename: str, names: Vec<str>) -> str {
+    "`${basename}` should define a class or module called `${std.text.join(names, "::")}`."
+}
+
+/// `filename_good?`. In a path that is not UTF-8, no byte of a non-ASCII
+/// character is `[[:lower:]]`.
+priv fn Configured.is_good_name(cop: Configured, basename: str, utf8: bool) -> bool needs { rx.Cache } {
+    let name = if basename.starts_with(".") { basename[1..].clone() } else { basename.clone() }
+    if cop.extension.find(name) is .Some((begin, end)) { name = "${name[..begin]}${name[end..]}" }
+    // `sub('+', '_')`: the first only.
+    if (try name.find("+")) is .Ok(plus) { name = "${name[..plus]}_${name[plus + 1..]}" }
+    if cop.custom is .Some((pattern, _)) { return pattern.is_match(name) }
+    (utf8 || std.bytes.is_ascii(name)) && cop.snake_case.is_match(name)
+}
+
+/// `to_namespace`: the module names for the path after the last root, or for
+/// its last component without one.
+priv fn Configured.to_namespace(cop: Configured, path: str, utf8: bool) -> Vec<str> {
+    let names: Vec<str> = []
+    let below_root = false
+    for component in path.split("/") {
+        if component.is_empty() { continue }
+        if (utf8 || std.bytes.is_ascii(component)) && cop.roots.any({ root => root == component }) {
+            below_root = true
+            names.clear()
+            continue
+        }
+        if !below_root { names.clear() }
+        names.push(to_module_name(component, utf8))
+    }
+    move names
+}
+
+/// `to_module_name`.
+priv fn to_module_name(component: str, utf8: bool) -> str {
+    // `sub(/\..*/, '')`, whose `.` stops at a line break.
+    let stem = component.clone()
+    if (try component.find(".")) is .Ok(dot) {
+        let rest = component[dot..]
+        stem = component[..dot].clone()
+        if (try rest.find("\n")) is .Ok(line_end) { stem.push(rest[line_end..]) }
+    }
+    let name = ""
+    for word in stem.split("_") { name.push(capitalize(word, utf8)) }
+    move name
+}
+
+/// `find_class_or_module`.
+priv fn Configured.is_defined(cop: Configured, file: rn.cops.FileContext, names: [str]) -> Result<bool, str> {
+    if names.is_empty() { return .Ok(false) }
+    let name = names[names.len() - 1]
+    // A name from a path that is not UTF-8 never equals a constant's, unless
+    // both are ASCII.
+    if !file.has_utf8_path && !std.bytes.is_ascii(name) { return .Ok(false) }
+    // Upstream pops what a definition's namespace matches from the same array
+    // for every definition.
+    let expected = [if file.has_utf8_path || std.bytes.is_ascii(outer) { outer.clone() } else { "" } for outer in names[..names.len() - 1]]
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.ClassNode, .ModuleNode, .ConstantWriteNode, .ConstantPathWriteNode]) {
+        let .Some(definition) = cop.definition(nodes.node(id)) else { continue }
+        if !cop.is_name(name, definition.name, file.source) { continue }
+        if expected.is_empty() || cop.is_in_namespace(nodes, id, definition, file.source, mut expected)? { return .Ok(true) }
+    }
+    .Ok(false)
+}
+
+/// The `(const scope name)` that a node defines a module as.
+@derive(Copy)
+struct Definition {
+    name: [u8]
+    scope: Option<prism.Node>
+    /// Whether it is a `Struct.new`, no `defined_module` for what is in it.
+    is_struct: bool
+}
+
+priv fn Configured.definition(cop: Configured, node: prism.Node) -> Option<Definition> {
+    if node.as_class_node() is .Some(class) { return definition_at(class.constant_path()) }
+    if node.as_module_node() is .Some(module) { return definition_at(module.constant_path()) }
+    if node.as_constant_write_node() is .Some(write) {
+        return .Some(Definition { name: write.name().as_slice(), scope: .None, is_struct: cop.constructs_struct(write.value())? })
+    }
+    let write = node.as_constant_path_write_node()?
+    let target = write.target()
+    .Some(Definition { name: target.name()?.as_slice(), scope: target.parent(), is_struct: cop.constructs_struct(write.value())? })
+}
+
+priv fn definition_at(path: prism.Node) -> Option<Definition> {
+    if path.as_constant_read_node() is .Some(constant) { return .Some(Definition { name: constant.name().as_slice(), scope: .None, is_struct: false }) }
+    let constant = path.as_constant_path_node()?
+    .Some(Definition { name: constant.name()?.as_slice(), scope: constant.parent(), is_struct: false })
+}
+
+/// `Struct.new`, or else `Class.new` or `Module.new`; `None` for another value.
+priv fn Configured.constructs_struct(cop: Configured, value: prism.Node) -> Option<bool> {
+    let call = value.as_call_node()?
+    if call.name().as_slice() != b"new" || call.is_safe_navigation() { return .None }
+    if rn.shapes.literal_block(call) is .Some(block) {
+        // The patterns have no `numblock` or `itblock`.
+        if !rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.numblock, cop.itblock) { return .None }
+    }
+    let receiver = call.receiver()?
+    if rn.shapes.is_global_const(receiver, [b"Struct"]) { return .Some(true) }
+    if rn.shapes.is_global_const(receiver, [b"Class", b"Module"]) { .Some(false) } else { .None }
+}
+
+/// `namespace_matches?`: whether the definition's scope and the modules around
+/// it are the `expected` ones, from the inside out.
+priv fn Configured.is_in_namespace(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32, definition: Definition, source: rn.source.SourceFile, mut expected: Vec<str>) -> Result<bool, str> {
+    cop.match_scope(definition.scope, source, mut expected)?
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        if node.kind() == .SingletonClassNode { return .Ok(false) }
+        let .Some(outer) = cop.definition(node) else { continue }
+        if outer.is_struct { continue }
+        cop.match_name(outer.name, source, mut expected)
+        cop.match_scope(outer.scope, source, mut expected)?
+    }
+    .Ok(expected.is_empty() || expected == ["Object"])
+}
+
+/// `partial_matcher!`.
+priv fn Configured.match_name(cop: Configured, name: [u8], source: rn.source.SourceFile, mut expected: Vec<str>) {
+    if !expected.is_empty() && cop.is_name(expected[expected.len() - 1], name, source) { let _ = expected.try_pop() }
+}
+
+/// Matches the names of a constant's scope. Upstream takes any node there for
+/// `(const scope name)`: `namespace, name = *node`.
+priv fn Configured.match_scope(cop: Configured, scope: Option<prism.Node>, source: rn.source.SourceFile, mut expected: Vec<str>) -> Result<(), str> {
+    let at = scope
+    while at is .Some(node) {
+        if node.as_constant_read_node() is .Some(constant) {
+            cop.match_name(constant.name().as_slice(), source, mut expected)
+            break
+        }
+        if node.as_constant_path_node() is .Some(constant) {
+            if constant.name() is .Some(name) { cop.match_name(name.as_slice(), source, mut expected) }
+            at = constant.parent()
+        } else if node.as_call_node() is .Some(call) {
+            cop.match_name(call.name().as_slice(), source, mut expected)
+            at = call.receiver()
+        } else if first_value(node) is .Some(class) {
+            return .Err(class)
+        } else {
+            at = first_node(node)
+        }
+    }
+    .Ok(())
+}
+
+/// The class of a Parser node's first child, when that is a value and not a
+/// node.
+priv fn first_value(node: prism.Node) -> Option<str> {
+    match node.kind() {
+        .LocalVariableReadNode | .InstanceVariableReadNode | .GlobalVariableReadNode | .ClassVariableReadNode => .Some("Symbol")
+        .BackReferenceReadNode => .Some("Symbol")
+        .SourceFileNode => .Some("String")
+        // One that spans lines is a `(dstr (str ...) ...)` or `(dsym (str ...)
+        // ...)`; an empty one like `%()` or `:""` has no children.
+        .StringNode => {
+            let string = node.as_string_node()?
+            if string.unescaped().is_empty() && !rn.cops.util.parser_literal.is_str(string) { .None } else { .Some("String") }
+        }
+        .SymbolNode => {
+            let symbol = node.as_symbol_node()?
+            if !rn.cops.util.parser_literal.is_dsym(symbol) { return .Some("Symbol") }
+            if symbol.unescaped().is_empty() { .None } else { .Some("String") }
+        }
+        .IntegerNode | .NumberedReferenceReadNode | .SourceLineNode => .Some("Integer")
+        .FloatNode => .Some("Float")
+        .RationalNode => .Some("Rational")
+        .ImaginaryNode => .Some("Complex")
+        // `(xstr (str ...))`, or `(xstr)` when empty.
+        .XStringNode => if node.as_x_string_node()?.unescaped().is_empty() { .None } else { .Some("String") }
+        .RegularExpressionNode => {
+            // `(regexp (str ...) (regopt ...))`: the `str` unless empty, then
+            // the `regopt`, whose first option is a symbol.
+            let regexp = node.as_regular_expression_node()?
+            if !regexp.unescaped().is_empty() { return .Some("String") }
+            if regexp.closing_loc().as_slice().len() > 1 { .Some("Symbol") } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// A Parser node's first child, when that is a node. `None` for `self`, `nil`,
+/// `(hash)` and so on, and (an approximation) for odder expressions.
+priv fn first_node(node: prism.Node) -> Option<prism.Node> {
+    match node.kind() {
+        .ParenthesesNode => {
+            let body = node.as_parentheses_node()?.body()?
+            match body.as_statements_node() {
+                .Some(statements) => statements.body().first()
+                .None => .Some(body)
+            }
+        }
+        // `"#{a}"` has a `(begin a)`.
+        .EmbeddedStatementsNode => node.as_embedded_statements_node()?.statements()?.body().first()
+        .EmbeddedVariableNode => .Some(node.as_embedded_variable_node()?.variable())
+        .ArrayNode => node.as_array_node()?.elements().first()
+        .HashNode => node.as_hash_node()?.elements().first()
+        .AssocNode => .Some(node.as_assoc_node()?.key())
+        .SplatNode => node.as_splat_node()?.expression()
+        .AssocSplatNode => node.as_assoc_splat_node()?.value()
+        .RangeNode => node.as_range_node()?.left()
+        .AndNode => .Some(node.as_and_node()?.left())
+        .OrNode => .Some(node.as_or_node()?.left())
+        .DefinedNode => .Some(node.as_defined_node()?.value())
+        .InterpolatedStringNode => node.as_interpolated_string_node()?.parts().first()
+        .InterpolatedSymbolNode => node.as_interpolated_symbol_node()?.parts().first()
+        .InterpolatedXStringNode => node.as_interpolated_x_string_node()?.parts().first()
+        .InterpolatedRegularExpressionNode => node.as_interpolated_regular_expression_node()?.parts().first()
+        _ => .None
+    }
+}
+
+/// Whether a constant's name is the expected one, or with the acronyms in it
+/// capitalized (`match_acronym?`).
+priv fn Configured.is_name(cop: Configured, expected: str, name: [u8], source: rn.source.SourceFile) -> bool {
+    let name = source.decode_bytes(name)
+    if name == expected { return true }
+    for (acronym, capitalized) in cop.acronyms { if name.contains(acronym) { name = name.replace(acronym, capitalized) } }
+    name == expected
+}
+
+/// `String#capitalize`, of only the ASCII letters unless `unicode`.
+pub fn capitalize(text: str, unicode: bool) -> str {
+    if unicode || text.is_empty() { return rn.cops.util.letter_case.capitalize(text) }
+    let first = text.decode_char(0).len
+    "${std.text.ascii_upper_str(text[..first].clone())}${std.text.ascii_lower_str(text[first..].clone())}"
+}

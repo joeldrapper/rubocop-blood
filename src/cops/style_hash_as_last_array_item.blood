@@ -1,0 +1,76 @@
+namespace rn.cops.style_hash_as_last_array_item
+
+pub const COP_NAME: str = "Style/HashAsLastArrayItem"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleHashAsLastArrayItem), notes: "0 diffs: spec corpus; src+default corpus; EnforcedStyle no_braces; TargetRubyVersion 3.4 (parser_prism) both styles; parser_whitequark 3.3; adversarial + ISO-8859-1/Shift_JIS LF/CRLF fixtures (offenses and -a/-A output byte-identical); difftest -a/-A repos and -A specs 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG_BRACES: str = "Wrap hash in `{` and `}`."
+const MSG_NO_BRACES: str = "Omit the braces around the hash."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let braces = match options.str("EnforcedStyle") {
+        .Some("braces") => true
+        .Some("no_braces") => false
+        .Some(other) => return .Err("unsupported EnforcedStyle ${other}")
+        .None => return .Err("EnforcedStyle is not a string")
+    }
+    .Ok(.StyleHashAsLastArrayItem(Box.new(Configured { braces })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `EnforcedStyle: braces`, else `no_braces`.
+    braces: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ArrayNode) {
+        if nodes.node(id).as_array_node() is .Some(array) && cop.check(array, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, array: prism.ArrayNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let elements = array.elements()
+    let last = elements.last()?
+    let wrong_kind: prism.Kind = if cop.braces { .KeywordHashNode } else { .HashNode }
+    if last.kind() != wrong_kind || array.opening_loc()?.as_slice() != b"[" { return .None }
+    if elements.len() > 1 && is_hash(elements.at(elements.len() - 2)) { return .None }
+    let first_pair = first_element(last)
+    if first_pair is .Some(pair) && pair.kind() == .AssocSplatNode { return .None }
+    if cop.braces { return .Some(add_braces(array, last, source)) }
+    if first_pair.is_none() { return .None }
+    .Some(remove_braces(last, source.raw))
+}
+
+priv fn is_hash(node: prism.Node) -> bool { node.kind() == .HashNode || node.kind() == .KeywordHashNode }
+
+priv fn first_element(hash: prism.Node) -> Option<prism.Node> {
+    if hash.as_hash_node() is .Some(braced) { return braced.elements().first() }
+    hash.as_keyword_hash_node()?.elements().first()
+}
+
+priv fn add_braces(array: prism.ArrayNode, hash: prism.Node, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let (begin, end) = (hash.location().start(), hash.location().end())
+    let first_line = rn.cops.util.line0(source, begin)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    if first_line == rn.cops.util.line0(source, end) || first_line == rn.cops.util.line0(source, array.location().start()) {
+        let _ = corrector.wrap(begin, end, "{", "}")
+    } else {
+        let indent = " ".repeat(rn.cops.util.column(source, begin))
+        let _ = corrector.wrap(begin, end, "{\n${indent}", "\n${indent}}")
+    }
+    rn.offense.Offense.new(COP_NAME, MSG_BRACES.clone(), begin, end).corrected_with(move corrector)
+}
+
+priv fn remove_braces(hash: prism.Node, raw: [u8]) -> rn.offense.Offense {
+    let (begin, end) = (hash.location().start(), hash.location().end())
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.remove(begin, begin + 1), rn.offense.Edit.remove(end - 1, end)]
+    let comma = rn.cops.util.range_help.space_right(raw, end, true)
+    if comma < raw.len() && raw[comma] == ',' { edits.push(rn.offense.Edit.remove(comma, comma + 1)) }
+    rn.offense.Offense.new(COP_NAME, MSG_NO_BRACES.clone(), begin, end).corrected_by(move edits)
+}

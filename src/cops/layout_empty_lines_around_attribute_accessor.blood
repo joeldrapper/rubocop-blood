@@ -1,0 +1,157 @@
+namespace rn.cops.layout_empty_lines_around_attribute_accessor
+
+pub const COP_NAME: str = "Layout/EmptyLinesAroundAttributeAccessor"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutEmptyLinesAroundAttributeAccessor), status: rn.cops.Status.Verified, notes: "Parser `right_sibling` rebuilt from Prism; upstream's `NoMethodError`s (lone top-level accessor, block without `|...|`) reproduced. 0 diffs: spec corpus, 10 repo dirs, AllowAliasSyntax/AllowedMethods variants, edge files, autocorrect a/A." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let allow_alias_syntax = options.is_on_by_default("AllowAliasSyntax")
+    .Ok(.LayoutEmptyLinesAroundAttributeAccessor(Box.new(Configured {
+        allow_alias_syntax,
+        allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?,
+        numblocks: config.target_ruby_version() >= 2.7,
+        itblocks: config.it_block(),
+    })))
+}
+
+pub struct Configured {
+    allow_alias_syntax: bool
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    /// Parser has `numblock`s (Ruby 2.7) and `itblock`s.
+    numblocks: bool
+    itblocks: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.CallNode) {
+        let .Some(call) = nodes.node(id).as_call_node() else { continue }
+        if is_accessor(call) && cop.check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `attribute_accessor?`
+priv fn is_accessor(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    if name != b"attr" && name != b"attr_reader" && name != b"attr_writer" && name != b"attr_accessor" { return false }
+    call.receiver().is_none() && rn.shapes.has_parser_args(call)
+}
+
+/// `on_send`
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let raw = file.source.raw
+    let lines = file.source.line_index()
+    let (begin, end) = rn.shapes.send_range(call)
+    let last = lines.line_of(end)
+    if is_blank(file, last + 1) { return .None }
+    let directive = enable_directive(file, last + 1)
+    if directive.is_some() && is_blank(file, last + 2) { return .None }
+
+    match cop.next_line_node(call, file.nodes()) {
+        .Nothing => return .None
+        .Raises(method) => {
+            let (line, column) = lines.line_col(begin)
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `${method}' for nil" })
+            return .None
+        }
+        // `node.left_sibling.last_line == node.first_line`
+        .Node(next) => if lines.line_of(next.start) == last || cop.is_exempt(next, file.nodes()) { return .None }
+    }
+
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let line = (lines.line_start(lines.line_of(begin)), rn.cops.util.line_end_of(raw, lines.line_start(last)))
+    let (from, to) = directive ?? line
+    // The insertion cannot clobber anything.
+    let _ = corrector.insert_after(from, to, "\n")
+    .Some(rn.offense.Offense.new(COP_NAME, "Add an empty line after attribute accessor.", begin, end).corrected_with(move corrector))
+}
+
+/// `processed_source[line].nil? || processed_source[line].blank?`
+priv fn is_blank(file: rn.cops.FileContext, line: u64) -> bool {
+    let end = if file.parse.data_loc() is .Some(data) { rn.cops.util.line0(file.source, data.start()) } else { file.source.line_count() }
+    line >= end || rn.cops.util.is_blank(line_of(file.source, line))
+}
+
+priv fn line_of(source: rn.source.SourceFile, line: u64) -> [u8] {
+    let start = source.line_index().line_start(line)
+    source.raw[start..rn.cops.util.line_end_of(source.raw, start)]
+}
+
+/// `next_line_enable_directive_comment?`: the range of that comment.
+priv fn enable_directive(file: rn.cops.FileContext, line: u64) -> Option<(u64, u64)> {
+    let text = line_of(file.source, line)
+    if std.bytes.find_byte_opt(text, '#').is_none() { return .None }
+    let start = file.source.line_index().line_start(line)
+    for comment in rn.directives.comments.comments(file.parse) {
+        if comment.begin < start { continue }
+        if comment.begin >= start + text.len() { break }
+        let directive = rn.directives.directive.DirectiveComment.new(.Some(comment), comment.text(file.source.raw).to_vec(), line.to_i64() + 1)
+        return if directive.enabled() { .Some((comment.begin, comment.end)) } else { .None }
+    }
+    .None
+}
+
+@derive(Copy)
+enum Next {
+    /// No node, or one an accessor may stand right before.
+    Nothing
+    Node(rn.cops.util.right_sibling.Sibling)
+    /// Upstream calls this method on `nil`.
+    Raises(view str)
+}
+
+/// `next_line_node`
+priv fn Configured.next_line_node(cop: Configured, call: prism.CallNode, nodes: rn.cops.nodes.NodeIndex) -> Next {
+    // The right sibling of a `block`'s send is the block's parameters.
+    if rn.shapes.literal_block(call) is .Some(block) {
+        // An `args` that is not in the source has no line.
+        let .Some(parameters) = block.parameters() else { return .Raises("line") }
+        return match parameters.kind() {
+            .NumberedParametersNode => if cop.numblocks { Next.Nothing } else { Next.Raises("line") }
+            .ItParametersNode => if cop.itblocks { Next.Nothing } else { Next.Raises("line") }
+            _ => Next.Node(rn.cops.util.right_sibling.Sibling { start: parameters.location().start(), id: .None })
+        }
+    }
+    let id = call.as_node().index()
+    if is_whole_file(nodes, id) { return .Raises("if_type?") }
+    if is_in_conditional(nodes, id) { return .Nothing }
+    match rn.cops.util.right_sibling.of(nodes, id) {
+        .Some(next) => Next.Node(next)
+        .None => Next.Nothing
+    }
+}
+
+/// Whether node `id` is the program's only statement, which has no parent.
+priv fn is_whole_file(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool { id == 2 && nodes.end(1) == nodes.end(2) && nodes.kind(1) == .StatementsNode }
+
+/// Whether the Parser parent is an `if`: the node is its condition or all there
+/// is in a branch.
+priv fn is_in_conditional(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    if nodes.kind(parent) == .StatementsNode {
+        if parent + 1 != id || nodes.end(parent) != nodes.end(id) { return false }
+        parent = nodes.parent(parent) ?? parent
+        if nodes.kind(parent) == .ElseNode { parent = nodes.parent(parent) ?? parent }
+    }
+    nodes.kind(parent) is .IfNode | .UnlessNode
+}
+
+/// Whether the next node may follow without a blank line: an alias if they are
+/// allowed, another accessor or an allowed method.
+priv fn Configured.is_exempt(cop: Configured, next: rn.cops.util.right_sibling.Sibling, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    let .Some(id) = next.id else { return false }
+    let node = nodes.node(id)
+    match node.kind() {
+        .AliasMethodNode | .AliasGlobalVariableNode => cop.allow_alias_syntax
+        .CallNode => {
+            let .Some(call) = node.as_call_node() else { return false }
+            if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+            is_accessor(call) || cop.allowed.allowed_method(std.text.from_utf8_lossy(call.name().as_slice()))
+        }
+        _ => false
+    }
+}

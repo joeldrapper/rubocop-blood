@@ -1,0 +1,81 @@
+namespace rn.cops.style_module_member_existence_check
+
+pub const COP_NAME: str = "Style/ModuleMemberExistenceCheck"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleModuleMemberExistenceCheck), notes: "0 diffs: spec corpus, real repos (default and own config), edge cases (argument-send double offense, forwarded `*`/`...`, block-pass, kwargs, blocks, `&.`, CRLF, BOM, multibyte, heredoc); -a/-A autocorrect. No options." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleModuleMemberExistenceCheck(Box.new(Configured {})))
+}
+
+/// The cop has no options.
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, test_call) in file.nodes().calls_to([b"include?", b"member?"]) {
+        let .Some((receiver, member)) = member_test(test_call) else { continue }
+        // `on_send` runs for every send, and asks only whether its parent is
+        // such a test: the argument can be one of the methods as well.
+        if offense_for(receiver, test_call, member, file.source) is .Some(offense) { offenses.push(move offense) }
+        if rn.shapes.unwrapped_call(member) is .Some(argument) && offense_for(argument, test_call, member, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `module_member_inclusion?`: `Foo.instance_methods.include?(member)`, as the
+/// call listing the members and the one looked for.
+priv fn member_test(call: prism.CallNode) -> Option<(prism.CallNode, prism.Node)> {
+    let receiver = rn.shapes.unwrapped_call(call.receiver()?)?
+    let members = receiver.name().as_slice()
+    if replacement_method(members).is_none() || rn.cops.util.arguments.count(receiver) > most_arguments(members) { return .None }
+    if rn.cops.util.arguments.count(call) != 1 || !has_simple_arguments(call) { return .None }
+    .Some((receiver, call.arguments()?.arguments().at(0)))
+}
+
+
+/// `METHOD_REPLACEMENTS` (the keys are `RESTRICT_ON_SEND`).
+priv fn replacement_method(name: [u8]) -> Option<str> {
+    if name == b"class_variables" { return .Some("class_variable_defined?") }
+    if name == b"instance_methods" { return .Some("method_defined?") }
+    if name == b"private_instance_methods" { return .Some("private_method_defined?") }
+    if name == b"protected_instance_methods" { return .Some("protected_method_defined?") }
+    if name == b"public_instance_methods" { return .Some("public_method_defined?") }
+    .None
+}
+
+/// All but `METHODS_WITHOUT_INHERIT_PARAM` take `inherit`.
+priv fn most_arguments(name: [u8]) -> u64 { if name == b"class_variables" { 0 } else { 1 } }
+
+/// `simple_method_argument?`: no splat, no block-pass and no leading hash.
+priv fn has_simple_arguments(call: prism.CallNode) -> bool {
+    if rn.cops.util.arguments.block_pass(call).is_some() { return false }
+    let .Some(arguments) = call.arguments() else { return true }
+    let list = arguments.arguments()
+    if list.first() is .Some(first) && first.kind() is .HashNode | .KeywordHashNode { return false }
+    !list.any({ node => node.as_splat_node() is .Some(splat) && splat.expression().is_some() })
+}
+
+/// `on_send` for `listing`, once its parent is known to be a `member_test`.
+priv fn offense_for(listing: prism.CallNode, test_call: prism.CallNode, member: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let method = replacement_method(listing.name().as_slice())?
+    if !has_simple_arguments(listing) { return .None }
+    let begin = listing.message_loc()?.start()
+    let (_, end) = rn.shapes.send_range(test_call)
+    let replacement = "${method}(${text_of(member, source)}${inherit_argument(listing, source)})"
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))
+    .Some(rn.offense.Offense.new(COP_NAME, "Use `${replacement}` instead.", begin, end).corrected_by([move edit]))
+}
+
+/// The `inherit` argument to carry over: `true` is the default.
+priv fn inherit_argument(listing: prism.CallNode, source: rn.source.SourceFile) -> str {
+    if most_arguments(listing.name().as_slice()) == 0 { return "" }
+    let .Some(arguments) = listing.arguments() else { return "" }
+    let inherit = arguments.arguments().at(0)
+    if inherit.kind() == .TrueNode { "" } else { ", ${text_of(inherit, source)}" }
+}
+
+priv fn text_of(node: prism.Node, source: rn.source.SourceFile) -> str { source.text(node.location().start(), node.location().end()).clone() }

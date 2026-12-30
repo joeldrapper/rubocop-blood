@@ -1,0 +1,74 @@
+namespace rn.cops.layout_trailing_empty_lines
+
+pub const COP_NAME: str = "Layout/TrailingEmptyLines"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutTrailingEmptyLines), status: rn.cops.Status.Verified, notes: "Works on the buffer source (CRLF as LF). Quirk kept: any `__END__` anywhere in the source (string, comment) skips the file." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "final_newline" => .FinalNewline
+        "final_blank_line" => .FinalBlankLine
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    .Ok(.LayoutTrailingEmptyLines(Box.new(Configured { style })))
+}
+
+@derive(Copy, Eq)
+enum Style { FinalNewline, FinalBlankLine }
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if check(file.source, cop.style) is .Some(offense) { [move offense] } else { [] }
+}
+
+priv fn check(source: rn.source.SourceFile, style: Style) -> Option<rn.offense.Offense> {
+    let raw: [u8] = source.raw
+    // `buffer.source[/\s*\Z/]`
+    let space = rn.cops.util.space_begin(raw, raw.len())
+    let newlines = std.bytes.count_byte(raw[space..], '\n')
+    let wanted: u64 = if style == .FinalNewline { 1 } else { 2 }
+    if newlines == wanted || raw.is_empty() || ends_in_blank_percent_string(raw) || holds_end_marker(source) { return .None }
+
+    // The offense leaves out the first character of the space, which can be a
+    // whole CRLF.
+    let begin = if raw[space..].starts_with(b"\r\n") { space + 2 } else { std.num.min(space + 1, raw.len()) }
+    let edit = rn.offense.Edit.replace(space, raw.len(), Vec.filled(wanted, '\n'))
+    .Some(rn.offense.Offense.new(COP_NAME, message(newlines, wanted), begin, raw.len()).corrected_by([move edit]))
+}
+
+/// `end_with_percent_blank_string?`: the file ends with `%\n\n`, a string.
+priv fn ends_in_blank_percent_string(source: [u8]) -> bool {
+    let end = source.len()
+    for _ in 0..2 {
+        if end == 0 || source[end - 1] != '\n' { return false }
+        end -= 1
+        if end > 0 && source[end - 1] == '\r' { end -= 1 }
+    }
+    end > 0 && source[end - 1] == '%'
+}
+
+/// `ends_in_end?`, which matches `__END__` anywhere in the file, even in a
+/// string or a comment.
+priv fn holds_end_marker(source: rn.source.SourceFile) -> bool {
+    let size = source.raw.len()
+    if std.bytes.find(source.raw, 0, size, b"__END__") == size { return false }
+    // The byte of the first `_` can end a Shift_JIS character.
+    source.text(0, size).contains("__END__")
+}
+
+priv fn message(newlines: u64, wanted: u64) -> str {
+    match newlines {
+        0 => "Final newline missing."
+        1 => "Trailing blank line missing."
+        _ => {
+            let instead_of = if wanted == 1 { "" } else { "instead of 1 " }
+            "${newlines - 1} trailing blank lines ${instead_of}detected."
+        }
+    }
+}

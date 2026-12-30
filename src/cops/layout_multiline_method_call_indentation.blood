@@ -1,0 +1,385 @@
+namespace rn.cops.layout_multiline_method_call_indentation
+
+pub const COP_NAME: str = "Layout/MultilineMethodCallIndentation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutMultilineMethodCallIndentation), status: rn.cops.Status.Verified, notes: "0 diffs (offenses, -a, -A): spec corpus g01-g15, 10 repo variants, rubocop spec suite (--only and its minicorpus); EnforcedStyle indented / indented_relative_to_receiver (IndentationWidth 3/4, Width 3) -a/-A on the 5 default repos; 32 option combos (3 styles x own IndentationWidth x Layout/IndentationWidth Width 2/3/nil x IndentationStyle tabs x Ruby 2.7/3.4, AllCops Preview) on edge files: leading/trailing dots, &., ::, .(), chains in assignments/op-asgn/masgn, conditions/keywords, hash pairs (key and value), args/splats, do/brace/numblock/it blocks, lambdas, heredoc receivers, endless defs, CRLF, BOM, multibyte, tabs, ISO-8859-1/Shift_JIS/binary messages and corrections, directives, __END__; nil Width with indented, SupportedStyles of 2 or fewer and validate_config errors go to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let name = options.str("EnforcedStyle") ?? "aligned"
+    let style: Style = match name {
+        "aligned" => .Aligned
+        "indented" => .Indented
+        "indented_relative_to_receiver" => .RelativeToReceiver
+        _ => return .Err("unsupported EnforcedStyle $name")
+    }
+    // `style` raises unless the style is supported, and with two styles or fewer
+    // a correction goes through the `alternative_style`, which changes the cop.
+    let supported = options.strings("SupportedStyles")
+    if supported.len() <= 2 || !supported.any({ other => other == name }) { return .Err("unsupported SupportedStyles") }
+    .Ok(.LayoutMultilineMethodCallIndentation(Box.new(Configured {
+        style,
+        widths: rn.cops.mixins.multiline_expression_indentation.Widths.from_config(options, config, name)?,
+        types: rn.cops.mixins.multiline_expression_indentation.BlockTypes.from_config(config),
+        blanks: rn.cops.mixins.alignment.blanks(config),
+    })))
+}
+
+@derive(Copy, Eq)
+priv enum Style {
+    Aligned
+    Indented
+    RelativeToReceiver
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    widths: rn.cops.mixins.multiline_expression_indentation.Widths
+    types: rn.cops.mixins.multiline_expression_indentation.BlockTypes
+    blanks: rn.cops.util.alignment_corrector.Blanks
+}
+
+/// `on_send` and `on_csend`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let source = file.source
+    let checker = Checker { cop, tree: rn.cops.mixins.multiline_expression_indentation.Tree.new(file, cop.types, cop.widths), pair_column: .None }
+    let shifter = rn.cops.util.alignment_corrector.Shifter.new(file, cop.blanks)
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.CallNode, .CallTargetNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]) {
+        if nodes.node(id).as_call_node() is .Some(call) && call.call_operator_loc().is_none() { continue }
+        let node = checker.tree.call_at(id)
+        let .Some(send) = checker.tree.send(node) else { continue }
+        let .Some(receiver) = send.receiver else { continue }
+        let .Some(right) = right_hand_side(source, send) else { continue }
+        if send.name == b"[]" || !rn.cops.mixins.multiline_expression_indentation.begins_line(source.raw, right.begin) { continue }
+
+        let left = checker.tree.left_hand_side(receiver)
+        let .Some(expected) = checker.expected(node, left, right) else { continue }
+        let delta = expected.column - checker.tree.column(right.begin)
+        if delta == 0 { continue }
+        let (message, state) = checker.message(node, left, right, expected.base)
+        let edits: Vec<rn.offense.Edit> = []
+        for range in checker.ranges_to_correct(node, right) {
+            for edit in move shifter.shift_range(range.begin, range.end, delta) { edits.push(move edit) }
+        }
+        let offense = rn.offense.Offense.new(COP_NAME, message, right.begin, right.end).with_message_state(state)
+        offenses.push(rn.cops.util.alignment_corrector.corrected(move offense, source.raw, move edits))
+    }
+    move offenses
+}
+
+/// `right_hand_side`: the selector, with the dot when that is on its line.
+priv fn right_hand_side(source: rn.source.SourceFile, send: rn.cops.mixins.multiline_expression_indentation.Send) -> Option<rn.cops.mixins.multiline_expression_indentation.Range> {
+    let dot = send.dot?
+    let .Some(selector) = send.selector else { return send.dot_with_name() }
+    let is_dot = source.raw[dot.begin] != ':'
+    if is_dot && rn.cops.util.line0(source, dot.begin) == rn.cops.util.line0(source, selector.begin) { send.dot_with_name() } else { .Some(selector) }
+}
+
+/// Where a call should be, and `@base`, what it is lined up with.
+@derive(Copy)
+priv struct Expected {
+    column: i64
+    base: Option<rn.cops.mixins.multiline_expression_indentation.Range>
+}
+
+priv struct Checker {
+    cop: view Configured
+    tree: rn.cops.mixins.multiline_expression_indentation.Tree
+    /// `@hash_pair_base_column`, which is never reset within a file.
+    pair_column: Option<i64>
+}
+
+/// `offending_range`. None where the cop has no opinion, or raises.
+priv fn Checker.expected(mut checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node, left: rn.cops.mixins.multiline_expression_indentation.Node, right: rn.cops.mixins.multiline_expression_indentation.Range) -> Option<Expected> {
+    let tree = checker.tree
+    let width = checker.cop.widths.own
+    if checker.pair_around(node) is .Some(pair) {
+        if checker.cop.style == .Aligned { return checker.expected_in_pair(node, left, right, pair) }
+        if checker.cop.style == .Indented && tree.kind(tree.base_receiver(node)) == .Hash {
+            // `check_hash_pair_indented_style`, from the key, which starts the pair.
+            let column = tree.column(tree.range(pair).begin) + width
+            checker.pair_column = .Some(column)
+            return .Some(Expected { column: column + width, base: .None })
+        }
+        if checker.is_in_chained_call(pair) { return .None }
+    } else if tree.is_anywhere_in_parentheses(node) { return .None }
+
+    // `check_regular_indentation`.
+    let base: Option<rn.cops.mixins.multiline_expression_indentation.Range> = match checker.cop.style {
+        .Aligned => checker.aligned_base(node, right)
+        .RelativeToReceiver => .Some(checker.receiver_base(node)?)
+        .Indented => .None
+    }
+    let .Some(range) = base else { return .Some(Expected { column: tree.indentation(left) + tree.correct_indentation(node), base }) }
+    let column = tree.column(range.begin)
+    if checker.cop.style == .RelativeToReceiver { column += checker.extra_indentation(node) }
+    .Some(Expected { column, base })
+}
+
+/// `find_pair_ancestor`: the pair the node is in the key or value of.
+priv fn Checker.pair_around(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node) -> Option<rn.cops.mixins.multiline_expression_indentation.Node> {
+    let tree = checker.tree
+    let child = node
+    while tree.parent(child) is .Some(ancestor) {
+        if tree.is_in_parentheses(node, ancestor) { return .None }
+        // `inside_body?`.
+        match tree.kind(ancestor) {
+            .Pair => return .Some(ancestor)
+            .If | .Kwbegin | .Loop | .For => return .None
+            .Block | .ParameterlessBlock => if tree.without_block(ancestor) != child { return .None }
+            _ => {}
+        }
+        child = ancestor
+    }
+    .None
+}
+
+/// `check_hash_pair_indentation`.
+priv fn Checker.expected_in_pair(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node, left: rn.cops.mixins.multiline_expression_indentation.Node, right: rn.cops.mixins.multiline_expression_indentation.Range, pair: rn.cops.mixins.multiline_expression_indentation.Node) -> Option<Expected> {
+    let tree = checker.tree
+    let first = checker.first_call_with_dot(node)?
+    let first_send = tree.send(first)?
+    let has_dot = checker.starts_with_dot(right)
+    let base = if tree.kind(tree.base_receiver(node)) == .Hash { first_send.dot_with_name()? } else {
+        if checker.is_in_chained_call(pair) { return .None }
+        let aligned: Option<rn.cops.mixins.multiline_expression_indentation.Range> = if has_dot && first != node { checker.first_dot_base(node, first, first_send) } else { .None }
+        aligned ?? tree.range(left)
+    }
+    // `aligned_with_first_line_dot?`.
+    if has_dot && !(tree.receiver(node) is .Some(receiver) && receiver == first) {
+        let dot = first_send.dot?
+        if tree.line(dot.begin) == tree.line(tree.range(node).begin) && tree.column(dot.begin) == tree.column(right.begin) { return .None }
+    }
+    .Some(Expected { column: tree.column(base.begin), base: .Some(base) })
+}
+
+/// `first_dot_alignment_base`.
+priv fn Checker.first_dot_base(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node, first: rn.cops.mixins.multiline_expression_indentation.Node, send: rn.cops.mixins.multiline_expression_indentation.Send) -> Option<rn.cops.mixins.multiline_expression_indentation.Range> {
+    let tree = checker.tree
+    // `after_multiline_block_base`.
+    if tree.block_of(first) is .Some(block) && tree.is_multiline_block(block) && tree.parent(block) is .Some(after) && after != node && tree.send(after) is .Some(next) && next.dot.is_some() { return next.dot_with_name() }
+    if tree.line(send.dot?.begin) == tree.line(tree.range(send.receiver?).begin) { send.dot_with_name() } else { .None }
+}
+
+/// `inside_multiline_chain_arg?`: in the arguments of a call with a dot whose
+/// receiver starts on another line.
+priv fn Checker.is_in_chained_call(checker: Checker, pair: rn.cops.mixins.multiline_expression_indentation.Node) -> bool {
+    let tree = checker.tree
+    let .Some(hash) = tree.parent(pair) else { return false }
+    let .Some(call) = tree.parent(hash) else { return false }
+    let .Some(send) = tree.send(call) else { return false }
+    let .Some(receiver) = send.receiver else { return false }
+    if send.dot.is_none() || receiver == hash { return false }
+    let .Some(selector) = send.selector else { return true }
+    tree.line(selector.begin) != tree.line(tree.range(receiver).begin)
+}
+
+/// `rhs.source.start_with?('.', '&.')`.
+priv fn Checker.starts_with_dot(checker: Checker, right: rn.cops.mixins.multiline_expression_indentation.Range) -> bool {
+    let text = checker.tree.source.raw[right.begin..right.end]
+    text.starts_with(b".") || text.starts_with(b"&.")
+}
+
+/// `first_call_has_a_dot`.
+priv fn Checker.first_call_with_dot(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node) -> Option<rn.cops.mixins.multiline_expression_indentation.Node> {
+    let call = checker.tree.parent(checker.tree.base_receiver(node))?
+    while !checker.has_dot(call) { call = checker.tree.parent(call)? }
+    .Some(call)
+}
+
+priv fn Checker.has_dot(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node) -> bool { checker.tree.send(node) is .Some(send) && send.dot.is_some() }
+
+/// `extra_indentation`: the star of a splat counts.
+priv fn Checker.extra_indentation(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node) -> i64 {
+    let tree = checker.tree
+    let width = checker.cop.widths.own
+    let around = if tree.block_of(node) is .Some(block) { tree.parent(block) } else { tree.parent(node) }
+    let .Some(parent) = around else { return width }
+    match tree.kind(parent) {
+        .Splat => width - 1
+        .Kwsplat => width - 2
+        _ => width
+    }
+}
+
+/// `receiver_alignment_base`.
+priv fn Checker.receiver_base(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node) -> Option<rn.cops.mixins.multiline_expression_indentation.Range> {
+    let tree = checker.tree
+    // `find_hash_method_base_in_receiver_chain`. Raises for a call on a hash that
+    // has no dot.
+    let call = tree.without_block(tree.receiver(node)?)
+    while tree.send(call) is .Some(send) && send.receiver is .Some(receiver) {
+        let base = tree.without_block(receiver)
+        if tree.kind(base) == .Hash || checker.follows(send, base, .Parentheses) { return send.dot_with_name() }
+        call = base
+    }
+    .Some(tree.range(tree.receiver(checker.first_call_with_dot(node)?)?))
+}
+
+/// `method_on_receiver_last_line?`.
+priv fn Checker.follows(checker: Checker, send: rn.cops.mixins.multiline_expression_indentation.Send, base: rn.cops.mixins.multiline_expression_indentation.Node, kind: rn.cops.mixins.multiline_expression_indentation.Kind) -> bool {
+    let tree = checker.tree
+    send.dot is .Some(dot) && tree.kind(base) == kind && tree.line(dot.begin) == tree.line(tree.range(base).end)
+}
+
+/// `semantic_alignment_base` or `syntactic_alignment_base`.
+priv fn Checker.aligned_base(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node, right: rn.cops.mixins.multiline_expression_indentation.Range) -> Option<rn.cops.mixins.multiline_expression_indentation.Range> {
+    let tree = checker.tree
+    if checker.starts_with_dot(right) && tree.call_with_argument(node, true).is_none() && checker.call_to_align_with(node) is .Some(call) && tree.send(call) is .Some(send) && send.selector.is_some() && send.dot.is_some() { return send.dot_with_name() }
+    if tree.keyword_around(node) is .Some(keyword) { return .Some(tree.range(keyword.expression)) }
+    if tree.assigned_value(node) is .Some(value) { return .Some(tree.range(value)) }
+    checker.operand_around(node)
+}
+
+/// `operation_rhs`: the right operand of the nearest operation with the node in
+/// it.
+priv fn Checker.operand_around(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node) -> Option<rn.cops.mixins.multiline_expression_indentation.Range> {
+    let tree = checker.tree
+    let at = node
+    while tree.parent(at) is .Some(ancestor) {
+        at = ancestor
+        if tree.kind(ancestor) != .Send { continue }
+        let found = tree.nodes.node(ancestor.id)
+        let arguments: Option<prism.ArgumentsNode> = if found.as_call_node() is .Some(call) { if rn.cops.util.nil_methods.operator_method(call.name().as_slice()) { call.arguments() } else { .None } } else if found.as_index_target_node() is .Some(target) { target.arguments() } else if found.as_index_operator_write_node() is .Some(write) { write.arguments() } else if found.as_index_or_write_node() is .Some(write) { write.arguments() } else if found.as_index_and_write_node() is .Some(write) { write.arguments() } else { .None }
+        let .Some(list) = arguments else { continue }
+        let .Some(operand) = list.arguments().first() else { continue }
+        if tree.nodes.contains(operand.index(), node.id) { return .Some(tree.range(rn.cops.mixins.multiline_expression_indentation.Node.whole(operand.index()))) }
+    }
+    .None
+}
+
+/// `semantic_alignment_node`.
+priv fn Checker.call_to_align_with(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node) -> Option<rn.cops.mixins.multiline_expression_indentation.Node> {
+    if checker.call_right_above(node) is .Some(call) { return .Some(call) }
+    if checker.call_before_block(node) is .Some(call) { return .Some(call) }
+    // `first_call_alignment_node`.
+    let tree = checker.tree
+    let first = checker.first_call_with_dot(node)?
+    let send = tree.send(first)?
+    let base = tree.base_receiver(first)
+    if checker.follows(send, base, .Array) { return .Some(first) }
+    if tree.line(send.dot?.begin) != tree.line(tree.range(first).begin) || checker.follows(send, base, .Parentheses) { return .None }
+    .Some(first)
+}
+
+/// `get_dot_right_above`.
+priv fn Checker.call_right_above(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node) -> Option<rn.cops.mixins.multiline_expression_indentation.Node> {
+    let tree = checker.tree
+    let dot = tree.send(node)?.dot?
+    let (line, column) = (tree.line(dot.begin), tree.column(dot.begin))
+    let at = node
+    while tree.parent(at) is .Some(ancestor) {
+        // Parser gives `a.b ||= c` the dot of its call.
+        let call = if tree.kind(ancestor) == .Assignment { tree.call_at(ancestor.id) } else { ancestor }
+        if tree.send(call) is .Some(send) && send.dot is .Some(above) && tree.line(above.begin) + 1 == line && tree.column(above.begin) == column { return .Some(call) }
+        at = ancestor
+    }
+    .None
+}
+
+/// `find_multiline_block_chain_node`.
+priv fn Checker.call_before_block(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node) -> Option<rn.cops.mixins.multiline_expression_indentation.Node> {
+    let tree = checker.tree
+    let receiver = tree.receiver(node)?
+    if tree.kind(receiver).is_any_block() && !tree.is_multiline_block(receiver) { return .Some(checker.leftmost_call_on_line(receiver)) }
+    if tree.block_of(node) is .Some(block) {
+        // `find_continuation_node`.
+        let send = tree.send(receiver)?
+        let base = send.receiver?
+        let dot = send.dot?
+        if tree.kind(base) == .Parentheses && !tree.is_multiline_block(block) { return .Some(receiver) }
+        return if tree.line(dot.begin) > tree.line(tree.range(base).end) { .Some(receiver) } else { .None }
+    }
+    // `handle_descendant_block`.
+    let block = checker.first_block_inside(node)?
+    if !tree.is_multiline_block(block) { return .None }
+    if tree.send(receiver).is_some() { .Some(receiver) } else { tree.parent(block) }
+}
+
+priv fn Checker.leftmost_call_on_line(checker: Checker, block: rn.cops.mixins.multiline_expression_indentation.Node) -> rn.cops.mixins.multiline_expression_indentation.Node {
+    let tree = checker.tree
+    let leftmost = tree.without_block(block)
+    while tree.send(leftmost) is .Some(send) && send.dot is .Some(dot) && send.receiver is .Some(receiver) {
+        let call = tree.without_block(receiver)
+        if !(tree.send(call) is .Some(before) && before.dot is .Some(earlier) && tree.line(earlier.begin) == tree.line(dot.begin)) { break }
+        leftmost = call
+    }
+    leftmost
+}
+
+/// The first block of the node's descendants. The value of `a.b += value` is not
+/// one of the call's.
+priv fn Checker.first_block_inside(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node) -> Option<rn.cops.mixins.multiline_expression_indentation.Node> {
+    let tree = checker.tree
+    let end = if rn.cops.util.assignment.assigned_value(tree.nodes.node(node.id)) is .Some(value) { value.index() } else { tree.nodes.end(node.id) }
+    for id in node.id + 1..end {
+        let inside = rn.cops.mixins.multiline_expression_indentation.Node.whole(id)
+        if tree.nodes.kind(id) is .CallNode | .SuperNode | .ForwardingSuperNode | .LambdaNode && tree.kind(inside).is_any_block() { return .Some(inside) }
+    }
+    .None
+}
+
+/// The message, with its state when it quotes binary source.
+priv fn Checker.message(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node, left: rn.cops.mixins.multiline_expression_indentation.Node, right: rn.cops.mixins.multiline_expression_indentation.Range, aligned_with: Option<rn.cops.mixins.multiline_expression_indentation.Range>) -> (str, Option<rn.rstring.State>) {
+    let tree = checker.tree
+    let width = checker.cop.widths.own
+    if aligned_with is .Some(base) {
+        let name = tree.source.quote(right.begin, right.end)
+        let quote = tree.source.quote(base.begin, std.num.min(base.end, rn.cops.util.line_end_of(tree.source.raw, base.begin)))
+        let line = tree.line(base.begin) + 1
+        let message = if checker.cop.style == .RelativeToReceiver { "Indent `${name.text}` $width spaces more than `${quote.text}` on line $line." } else { "Align `${name.text}` with `${quote.text}` on line $line." }
+        return (message, rn.source.Quote.state_of([name, quote], rn.rstring.State.BINARY))
+    }
+    let column = tree.column(right.begin)
+    let (used, expected) = if checker.pair_column is .Some(start) { (column - start, width) } else { (column - tree.indentation(left), tree.correct_indentation(node)) }
+    ("Use $expected (not $used) spaces for indenting ${tree.description(node)} spanning multiple lines.", .None)
+}
+
+/// `autocorrect`: the call, or with a block the lines of its selector, of the
+/// block's body and of its end.
+priv fn Checker.ranges_to_correct(checker: Checker, node: rn.cops.mixins.multiline_expression_indentation.Node, right: rn.cops.mixins.multiline_expression_indentation.Range) -> Vec<rn.cops.mixins.multiline_expression_indentation.Range> {
+    let tree = checker.tree
+    let block: Option<prism.BlockNode> = if tree.nodes.node(node.id).as_call_node() is .Some(call) { rn.shapes.literal_block(call) } else { .None }
+    let .Some(literal) = block else { return [right] }
+    let selector_line = tree.line(right.begin)
+    let end_line = tree.line(literal.closing_loc().start())
+    let lines: Vec<u64> = [selector_line]
+    if literal.body() is .Some(body) {
+        let range = body_range(body)
+        for line in tree.line(range.begin)..=tree.line(range.end) { if line != selector_line { lines.push(line) } }
+    }
+    if !lines.contains(end_line) { lines.push(end_line) }
+
+    let ranges: Vec<rn.cops.mixins.multiline_expression_indentation.Range> = []
+    for line in lines {
+        let begin = tree.source.line_index().line_start(line)
+        let end = rn.cops.util.line_end_of(tree.source.raw, begin)
+        if begin < end { ranges.push(rn.cops.mixins.multiline_expression_indentation.Range { begin, end }) }
+    }
+    move ranges
+}
+
+/// The range of a block's body in Parser. With a `rescue` or an `ensure`, Prism's
+/// reaches to the block's own keywords.
+priv fn body_range(node: prism.Node) -> rn.cops.mixins.multiline_expression_indentation.Range {
+    let (begin, end) = (node.location().start(), node.location().end())
+    let .Some(body) = node.as_begin_node() else { return rn.cops.mixins.multiline_expression_indentation.Range { begin, end } }
+    if body.begin_keyword_loc().is_some() { return rn.cops.mixins.multiline_expression_indentation.Range { begin, end } }
+    if body.ensure_clause() is .Some(clause) {
+        begin = clause.ensure_keyword_loc().start()
+        end = if clause.statements() is .Some(statements) { statements.location().end() } else { clause.ensure_keyword_loc().end() }
+    } else if body.else_clause() is .Some(clause) {
+        end = if clause.statements() is .Some(statements) { statements.location().end() } else { clause.else_keyword_loc().end() }
+    } else if body.rescue_clause() is .Some(clause) {
+        let last = clause
+        while last.subsequent() is .Some(next) { last = next }
+        end = last.location().end()
+    }
+    if body.rescue_clause() is .Some(clause) { begin = clause.keyword_loc().start() }
+    if body.statements() is .Some(statements) { begin = statements.location().start() }
+    rn.cops.mixins.multiline_expression_indentation.Range { begin, end }
+}

@@ -1,0 +1,66 @@
+namespace rn.cops.style_each_for_simple_loop
+
+pub const COP_NAME: str = "Style/EachForSimpleLoop"
+
+pub const MSG: str = "Use `Integer#times` for a simple loop which iterates a fixed number of times."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEachForSimpleLoop), notes: "zero diffs (2026-12-05): spec corpus, repos, spec suite, -a/-A, edge files (CRLF, SJIS/binary, `&.`, numbered/it blocks, signs, bignums) on Ruby 2.0-3.5, both engines" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let whitequark = config.parser_engine() == "parser_whitequark"
+    .Ok(.StyleEachForSimpleLoop(Box.new(Configured { ruby27: config.target_ruby_version() >= 2.7, ruby34: config.it_block(), whitequark })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Target Ruby 2.7 or later: `_1` makes a `numblock`.
+    ruby27: bool
+    /// Target Ruby 3.4 or later under parser_prism: `it` makes an `itblock`.
+    ruby34: bool
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    cop.check(file.source.raw, file.nodes())
+}
+
+pub fn Configured.check(cop: Configured, src: [u8], nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls_to([b"each"]) {
+        if cop.check_call(call, src) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check_call(cop: Configured, call: prism.CallNode, src: [u8]) -> Option<rn.offense.Offense> {
+    if call.arguments().is_some() { return .None }
+    let block = rn.shapes.literal_block(call)?
+    if !cop.takes_no_arguments(block.parameters()) { return .None }
+    let receiver = call.receiver()?
+    let body = receiver.as_parentheses_node()?.body()?.as_statements_node()?.body()
+    if body.len() != 1 { return .None }
+    let range = body.at(0).as_range_node()?
+    let min = rn.cops.util.integer.big_value(range.left()?, src, cop.whitequark)?
+    let count = rn.cops.util.integer.big_value(range.right()?, src, cop.whitequark)?.sub(min)
+    if range.operator_loc().as_slice() == b".." { count = count.add(std.bigint.BigInt.one()) }
+    let begin = receiver.location().start()
+    let end = (call.closing_loc() ?? call.message_loc()?).end()
+    let replacement = std.bytes.of_str("${count.to_str()}.times")
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end)
+    .Some(offense.corrected_by([rn.offense.Edit.replace(begin, end, move replacement)]))
+}
+
+/// Whether the block's parameters are Parser's empty `args` of a `block`.
+priv fn Configured.takes_no_arguments(cop: Configured, parameters: Option<prism.Node>) -> bool {
+    let .Some(parameters) = parameters else { return true }
+    match parameters.kind() {
+        .NumberedParametersNode => !cop.ruby27
+        .ItParametersNode => !cop.ruby34
+        .BlockParametersNode => parameters.as_block_parameters_node() is .Some(block) &&
+            block.parameters().is_none() && block.locals().is_empty()
+        _ => false
+    }
+}

@@ -1,0 +1,57 @@
+namespace rn.cops.lint_boolean_symbol
+
+pub const COP_NAME: str = "Lint/BooleanSymbol"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintBooleanSymbol), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus runs (own/default config), adversarial edges (escaped/quoted/%s symbols, labels, %i/%I, alias/undef, hash-pattern shorthand keys, CRLF, Shift_JIS; Ruby 2.7/3.3/3.4); no options; autocorrect a/A on rails/mastodon/discourse and A on the spec corpus" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintBooleanSymbol(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.SymbolNode) {
+        let .Some(symbol) = nodes.node(id).as_symbol_node() else { continue }
+        let is_boolean = symbol.unescaped() == b"true" || symbol.unescaped() == b"false"
+        if !is_boolean { continue }
+        let parent = nodes.parent_node(id)
+        if parent is .Some(outer) && (is_symbol_array(outer) || is_shorthand_pattern(outer)) { continue }
+
+        let (begin, end) = (symbol.location().start(), symbol.location().end())
+        let is_label = symbol.closing_loc() is .Some(closing) && closing.as_slice().ends_with(b":")
+        if is_label { end -= 1 }
+        // `pair_type? && parent.key == node`
+        let is_key = parent is .Some(outer) && outer.kind() == .AssocNode && id == outer.index() + 1
+        let text: Vec<u8> = []
+        file.source.buffer_bytes(begin, end, mut text)
+        let edits: Vec<rn.offense.Edit> = if is_key && is_label {
+            text.push_str(" =>")
+            [rn.offense.Edit.replace(begin, end, move text), rn.offense.Edit.remove(end, end + 1)]
+        } else {
+            text.retain({ byte => byte != ':' })
+            [rn.offense.Edit.replace(begin, end, move text)]
+        }
+        offenses.push(rn.offense.Offense.warning(COP_NAME, "Symbol with a boolean name - you probably meant to use `${std.text.from_utf8_lossy(symbol.unescaped())}`.", begin, end).corrected_by(move edits))
+    }
+    move offenses
+}
+
+/// `%i[]`, whose elements are not checked.
+priv fn is_symbol_array(node: prism.Node) -> bool {
+    let .Some(array) = node.as_array_node() else { return false }
+    let .Some(opening) = array.opening_loc() else { return false }
+    opening.as_slice().starts_with(b"%i") || opening.as_slice().starts_with(b"%I")
+}
+
+/// `in { true: }`, which binds a variable: Parser has no symbol there.
+priv fn is_shorthand_pattern(node: prism.Node) -> bool {
+    let .Some(pair) = node.as_assoc_node() else { return false }
+    let .Some(implicit) = pair.value().as_implicit_node() else { return false }
+    implicit.value().kind() == .LocalVariableTargetNode
+}

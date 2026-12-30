@@ -1,0 +1,505 @@
+namespace rn.cops.style_redundant_begin
+
+pub const COP_NAME: str = "Style/RedundantBegin"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantBegin), notes: "verified 2026-12-05: 0 diffs on spec corpus, 5 repos (default + src), rubocop spec suite, autocorrect -a/-A (repos + mini corpus), edge files (def/defs/blocks incl. numbered/it, assignments, post-loops, ternaries, heredocs, comments, CRLF, Shift_JIS) on Ruby 2.4/2.5/2.7/3.4, Prism, LineLength/SpaceInsideParens/MultilineMemoization variants; reproduces setter csend parents counting as `assignment?` and the ClobberingError of a modifier-if `end` sharing its statement's line" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let cop = Configured { blocks: config.target_ruby_version() >= 2.5, line_max: .None, space_inside_parens: false, memoization: config.cop_enabled_in_config("Style/MultilineMemoization") }
+    if config.cop_enabled_in_config("Layout/LineLength") {
+        let line_length = config.for_cop_owned("Layout/LineLength")
+        cop.line_max = line_length.int("Max")
+        if cop.line_max.is_none() && line_length.get("Max") is .Some(max) && !max.is_nil() { return .Err("unsupported Layout/LineLength Max") }
+    }
+    if config.cop_enabled_in_config("Layout/SpaceInsideParens") && config.for_cop_owned("Layout/SpaceInsideParens").str("EnforcedStyle") is .Some(style) { cop.space_inside_parens = style == "space" || style == "compact" }
+    .Ok(.StyleRedundantBegin(Box.new(cop)))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Target Ruby >= 2.5: `do ... end` blocks are checked.
+    blocks: bool
+    /// `config.for_enabled_cop('Layout/LineLength')['Max']`
+    line_max: Option<i64>
+    /// `Layout/SpaceInsideParens` is enabled with `space` or `compact`.
+    space_inside_parens: bool
+    /// `Style/MultilineMemoization` is enabled.
+    memoization: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    if !std.slice.any(nodes.ids_of(.BeginNode), { id => is_kwbegin(nodes.node(id)) }) { return [] }
+    let checker = Checker { cop, nodes, source: file.source }
+    let callers: Vec<u32> = []
+    checker.find_callers(0, nodes.len().to_u32(), mut callers)
+    let blocks = [KeywordBegin { id, redundant: checker.is_redundant(id) } for id in callers if is_kwbegin(nodes.node(id))]
+    let offenses: Vec<rn.offense.Offense> = []
+    let registered: Set<u32> = Set.new()
+    let next_block: u64 = 0
+    for id in callers {
+        let targets: Vec<u32> = []
+        if is_kwbegin(nodes.node(id)) {
+            if last_redundant(nodes, blocks[next_block..]) is .Some(target) { targets.push(target) }
+            next_block += 1
+        } else {
+            find_bodies(nodes.node(id), mut targets)
+        }
+        for target in targets {
+            if !registered.insert(target) { continue }
+            let .Some(block) = nodes.node(target).as_begin_node() else { continue }
+            let parent = parser_parent(nodes, target)
+            let .Some((begin, end)) = checker.offense_range(block, parent) else { continue }
+            let offense = rn.offense.Offense.new(COP_NAME, "Redundant `begin` block detected.", begin, end)
+            match checker.corrector(block, parent) {
+                .Ok(corrector) => offenses.push(offense.corrected_with(move corrector))
+                .Err(_) => {
+                    if file.enabled_lines(COP_NAME, begin, end) {
+                        // A `block` starts where its call does.
+                        let start = if nodes.kind(id) == .BlockNode { nodes.parent(id) ?? id } else { id }
+                        raise(file, nodes.node(start))
+                        break
+                    }
+                    offenses.push(move offense)
+                }
+            }
+        }
+    }
+    move offenses
+}
+
+/// The exception a correction raises, reported at the node whose callback it
+/// ends.
+priv fn raise(file: rn.cops.FileContext, node: prism.Node) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(node.location().start())
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
+}
+
+@derive(Copy)
+priv struct KeywordBegin {
+    id: u32
+    /// Not `allowable_kwbegin?`.
+    redundant: bool
+}
+
+/// `on_kwbegin`'s target: the last redundant `kwbegin` in the first one, itself
+/// included.
+priv fn last_redundant(nodes: rn.cops.nodes.NodeIndex, blocks: [KeywordBegin]) -> Option<u32> {
+    let last: Option<u32> = .None
+    for block in blocks {
+        if !nodes.contains(blocks[0].id, block.id) { break }
+        if block.redundant { last = .Some(block.id) }
+    }
+    last
+}
+
+/// A Parser `kwbegin`, rather than the `begin` Prism puts round a body with a
+/// `rescue`.
+priv fn is_kwbegin(node: prism.Node) -> bool { node.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_some() }
+
+/// Whether the only Parser child is a `rescue` or `ensure`.
+priv fn has_handler(block: prism.BeginNode) -> bool { block.rescue_clause().is_some() || block.ensure_clause().is_some() }
+
+/// The number of Parser children.
+priv fn child_count(block: prism.BeginNode) -> u64 {
+    if has_handler(block) { return 1 }
+    if block.statements() is .Some(statements) { statements.body().len() } else { 0 }
+}
+
+/// The first Parser child, unless it is a `rescue` or `ensure` clause.
+priv fn first_statement(block: prism.BeginNode) -> Option<prism.Node> { if has_handler(block) { .None } else { block.statements()?.body().first() } }
+
+/// `contain_rescue_or_ensure?`, which a `rescue` modifier is too.
+priv fn is_rescuing(block: prism.BeginNode) -> bool {
+    has_handler(block) || (first_statement(block) is .Some(first) && first.kind() == .RescueModifierNode)
+}
+
+/// `low_precedence_statement?`
+priv fn is_low_precedence(node: prism.Node) -> bool {
+    if node.as_if_node() is .Some(conditional) { return is_modifier_if(conditional) }
+    if node.as_unless_node() is .Some(conditional) { return conditional.end_keyword_loc().is_none() }
+    if node.as_while_node() is .Some(loop_) { return !loop_.is_begin_modifier() && loop_.end_keyword_loc().is_none() }
+    if node.as_until_node() is .Some(loop_) { return !loop_.is_begin_modifier() && loop_.end_keyword_loc().is_none() }
+    if node.as_and_node() is .Some(operation) { return operation.operator_loc().as_slice() == b"and" }
+    if node.as_or_node() is .Some(operation) { return operation.operator_loc().as_slice() == b"or" }
+    if node.as_call_node() is .Some(call) { return call.name().as_slice() == b"!" && !call.is_safe_navigation() && call.receiver().is_some() && call.message_loc() is .Some(selector) && selector.as_slice() == b"not" }
+    false
+}
+
+priv fn is_modifier_if(conditional: prism.IfNode) -> bool {
+    conditional.end_keyword_loc().is_none() && conditional.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"if"
+}
+
+/// Pushes the `kwbegin`s that the callback of any other node registers: those
+/// that are the whole of one of its bodies.
+priv fn find_bodies(node: prism.Node, mut bodies: Vec<u32>) {
+    if node.as_def_node() is .Some(definition) {
+        if definition.equal_loc().is_none() { push_body(definition.body(), mut bodies) }
+    } else if node.as_block_node() is .Some(block) {
+        push_body(block.body(), mut bodies)
+    } else if node.as_if_node() is .Some(conditional) {
+        if !is_modifier_if(conditional) { find_if_branches(conditional, mut bodies) }
+    } else if node.as_unless_node() is .Some(conditional) {
+        if conditional.end_keyword_loc().is_none() { return }
+        push_branch(conditional.statements(), false, mut bodies)
+        push_else(conditional.else_clause(), false, mut bodies)
+    } else if node.as_case_node() is .Some(cases) {
+        for branch in cases.conditions().iter() {
+            if branch.as_when_node() is .Some(branch) { push_branch(branch.statements(), false, mut bodies) }
+        }
+        push_else(cases.else_clause(), false, mut bodies)
+    } else if node.as_case_match_node() is .Some(cases) {
+        for branch in cases.conditions().iter() {
+            if branch.as_in_node() is .Some(branch) { push_branch(branch.statements(), false, mut bodies) }
+        }
+        push_else(cases.else_clause(), false, mut bodies)
+    } else if node.as_while_node() is .Some(loop_) {
+        if !loop_.is_begin_modifier() && loop_.end_keyword_loc().is_some() { push_branch(loop_.statements(), false, mut bodies) }
+    } else if node.as_until_node() is .Some(loop_) {
+        if !loop_.is_begin_modifier() && loop_.end_keyword_loc().is_some() { push_branch(loop_.statements(), false, mut bodies) }
+    }
+}
+
+/// `IfNode#branches`
+priv fn find_if_branches(conditional: prism.IfNode, mut bodies: Vec<u32>) {
+    let is_ternary = conditional.if_keyword_loc().is_none()
+    push_branch(conditional.statements(), is_ternary, mut bodies)
+    let .Some(subsequent) = conditional.subsequent() else { return }
+    if subsequent.as_if_node() is .Some(elsif) {
+        find_if_branches(elsif, mut bodies)
+    } else {
+        push_else(subsequent.as_else_node(), is_ternary, mut bodies)
+    }
+}
+
+priv fn push_else(clause: Option<prism.ElseNode>, is_ternary: bool, mut bodies: Vec<u32>) {
+    if clause is .Some(clause) { push_branch(clause.statements(), is_ternary, mut bodies) }
+}
+
+/// `inspect_branches` of one branch.
+priv fn push_branch(branch: Option<prism.StatementsNode>, is_ternary: bool, mut bodies: Vec<u32>) {
+    if sole_kwbegin(branch) is .Some(block) && !is_rescuing(block) && !(is_ternary && ternary_requires(block)) { bodies.push(block.as_node().index()) }
+}
+
+priv fn push_body(body: Option<prism.Node>, mut bodies: Vec<u32>) {
+    if body is .Some(body) && sole_kwbegin(body.as_statements_node()) is .Some(block) { bodies.push(block.as_node().index()) }
+}
+
+/// The only statement, if it is a `kwbegin`.
+priv fn sole_kwbegin(statements: Option<prism.StatementsNode>) -> Option<prism.BeginNode> {
+    let list = statements?.body()
+    if list.len() != 1 || !is_kwbegin(list.at(0)) { return .None }
+    list.at(0).as_begin_node()
+}
+
+/// `ternary_operand_requiring_begin?` of an operand of a ternary.
+priv fn ternary_requires(block: prism.BeginNode) -> bool {
+    if has_handler(block) { return false }
+    child_count(block) != 1 || (first_statement(block) is .Some(statement) && is_low_precedence(statement))
+}
+
+/// What the Parser parent of a node makes of it.
+@derive(Copy, Eq)
+priv enum Role {
+    /// It has no parent.
+    Root
+    /// One of the statements of a body.
+    Statement
+    /// The body of a modifier `if` or `unless`.
+    ModifierBody
+    EndlessBody
+    /// `assignment?`: the value, or the operand of a setter `csend`.
+    Assignment { is_or: bool }
+    /// An operand of a setter `send`, which is an `assignment?` too.
+    Setter
+    /// An operand of a `send`, `and` or `or`, or part of a `while_post`.
+    Operand
+    /// Of a `return`, `next` or `break`.
+    Value
+    /// Of an `optarg` or `kwoptarg`.
+    Default
+    /// Any part of a ternary.
+    Ternary
+    Other
+}
+
+priv fn Role.is_assignment(role: Role) -> bool { role is .Assignment { .. } || role is .Setter }
+
+/// `statement_position?`
+priv fn Role.is_statement(role: Role) -> bool {
+    match role {
+        .Root | .Statement | .ModifierBody | .EndlessBody => true
+        _ => false
+    }
+}
+
+@derive(Copy)
+priv struct Parent {
+    role: Role
+    /// The Prism node that stands for the parent.
+    id: u32
+}
+
+priv fn parser_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Parent {
+    let child = id
+    while nodes.parent(child) is .Some(parent) {
+        if role_in(nodes, parent, child) is .Some(role) { return Parent { role, id: parent } }
+        child = parent
+    }
+    Parent { role: .Root, id: 0 }
+}
+
+/// The role of `child` in its Prism parent; `None` for a parent that has no node
+/// in Parser.
+priv fn role_in(nodes: rn.cops.nodes.NodeIndex, parent: u32, child: u32) -> Option<Role> {
+    let node = nodes.node(parent)
+    match node.kind() {
+        .StatementsNode => if node.as_statements_node() is .Some(statements) && statements.body().len() > 1 { .Some(.Statement) } else { .None }
+        .ElseNode | .ArgumentsNode => .None
+        .ProgramNode => .Some(.Root)
+        .BeginNode | .EnsureNode | .RescueModifierNode | .ParenthesesNode | .EmbeddedStatementsNode => .Some(.Statement)
+        .BlockNode | .LambdaNode | .ClassNode | .ModuleNode | .SingletonClassNode => .Some(.Statement)
+        .DefNode => .Some(if node.as_def_node() is .Some(definition) && definition.equal_loc().is_some() { .EndlessBody } else { .Statement })
+        .RescueNode | .WhenNode | .InNode | .ForNode => .Some(if is_body(node, child) { .Statement } else { .Other })
+        .IfNode | .UnlessNode => .Some(role_in_conditional(node, child))
+        .CaseNode => .Some(if node.as_case_node() is .Some(cases) && is_at(cases.predicate(), child) { .Other } else { .Statement })
+        .CaseMatchNode => .Some(if node.as_case_match_node() is .Some(cases) && is_at(cases.predicate(), child) { .Other } else { .Statement })
+        .WhileNode => .Some(if node.as_while_node() is .Some(loop_) { role_in_loop(loop_.is_begin_modifier(), loop_.predicate(), child) } else { .Other })
+        .UntilNode => .Some(if node.as_until_node() is .Some(loop_) { role_in_loop(loop_.is_begin_modifier(), loop_.predicate(), child) } else { .Other })
+        .AndNode | .OrNode => .Some(.Operand)
+        .ReturnNode | .NextNode | .BreakNode => .Some(.Value)
+        .OptionalParameterNode | .OptionalKeywordParameterNode => .Some(.Default)
+        .CallNode => .Some(if nodes.parent_node(parent) is .Some(outer) && outer.kind() == .MatchWriteNode { .Other } else { role_in_call(node) })
+        .CallTargetNode => .Some(if node.as_call_target_node() is .Some(target) && target.is_safe_navigation() { .Other } else { .Operand })
+        .IndexTargetNode => .Some(if node.as_index_target_node() is .Some(target) && target.is_safe_navigation() { .Other } else { .Operand })
+        .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => .Some(role_in_write(node, child))
+        .MultiWriteNode => .Some(if node.as_multi_write_node() is .Some(write) && write.value().index() == child { .Assignment { is_or: false } } else { .Other })
+        .LocalVariableOrWriteNode | .InstanceVariableOrWriteNode | .ClassVariableOrWriteNode | .GlobalVariableOrWriteNode | .ConstantOrWriteNode | .ConstantPathOrWriteNode => .Some(.Assignment { is_or: true })
+        _ => .Some(if rn.cops.util.expression.is_assignment(node) { .Assignment { is_or: false } } else { .Other })
+    }
+}
+
+priv fn is_at(node: Option<prism.Node>, id: u32) -> bool { node is .Some(node) && node.index() == id }
+
+/// Whether the child is the body, or the next `rescue`, rather than a condition
+/// or a target.
+priv fn is_body(node: prism.Node, child: u32) -> bool {
+    let kind = node.t.at(child).kind()
+    kind == .StatementsNode || kind == .RescueNode
+}
+
+priv fn role_in_conditional(node: prism.Node, child: u32) -> Role {
+    if node.as_if_node() is .Some(conditional) {
+        if conditional.if_keyword_loc().is_none() { return .Ternary }
+        if conditional.predicate().index() == child { return .Other }
+        return if is_modifier_if(conditional) { .ModifierBody } else { .Statement }
+    }
+    let .Some(conditional) = node.as_unless_node() else { return .Other }
+    if conditional.predicate().index() == child { return .Other }
+    if conditional.end_keyword_loc().is_none() { .ModifierBody } else { .Statement }
+}
+
+priv fn role_in_loop(is_post: bool, predicate: prism.Node, child: u32) -> Role {
+    if is_post { return .Operand }
+    if predicate.index() == child { .Other } else { .Statement }
+}
+
+priv fn role_in_call(node: prism.Node) -> Role {
+    let .Some(call) = node.as_call_node() else { return .Other }
+    if call.is_attribute_write() { return if call.is_safe_navigation() { .Assignment { is_or: false } } else { .Setter } }
+    if call.is_safe_navigation() { .Other } else { .Operand }
+}
+
+/// The role in an `op_asgn`, `or_asgn` or `and_asgn` of a `send`, or in that
+/// `send`.
+priv fn role_in_write(node: prism.Node, child: u32) -> Role {
+    if node.as_call_operator_write_node() is .Some(write) { return write_role(write.value(), write.is_safe_navigation(), false, child) }
+    if node.as_call_or_write_node() is .Some(write) { return write_role(write.value(), write.is_safe_navigation(), true, child) }
+    if node.as_call_and_write_node() is .Some(write) { return write_role(write.value(), write.is_safe_navigation(), false, child) }
+    if node.as_index_operator_write_node() is .Some(write) { return write_role(write.value(), write.is_safe_navigation(), false, child) }
+    if node.as_index_or_write_node() is .Some(write) { return write_role(write.value(), write.is_safe_navigation(), true, child) }
+    if node.as_index_and_write_node() is .Some(write) { return write_role(write.value(), write.is_safe_navigation(), false, child) }
+    .Other
+}
+
+priv fn write_role(value: prism.Node, safe_navigation: bool, is_or: bool, child: u32) -> Role {
+    if value.index() == child { return .Assignment { is_or } }
+    if safe_navigation { .Other } else { .Operand }
+}
+
+@derive(Copy)
+priv struct Checker {
+    cop: Configured
+    nodes: rn.cops.nodes.NodeIndex
+    source: view rn.source.SourceFile
+}
+
+/// Pushes the nodes among `from..to` that have a callback, in the order in which
+/// the callbacks run.
+priv fn Checker.find_callers(checker: Checker, from: u32, to: u32, mut callers: Vec<u32>) {
+    let nodes = checker.nodes
+    let id = from
+    while id < to {
+        let node = nodes.node(id)
+        if checker.has_callback(node) { callers.push(id) }
+        if node.as_unless_node() is .Some(conditional) && conditional.else_clause() is .Some(clause) {
+            // Parser's `unless` has the `else` body before the `then` body.
+            checker.find_callers(id + 1, conditional.predicate().end(), mut callers)
+            checker.find_callers(clause.as_node().index(), clause.as_node().end(), mut callers)
+            if conditional.statements() is .Some(body) { checker.find_callers(body.as_node().index(), body.as_node().end(), mut callers) }
+            id = nodes.end(id)
+        } else {
+            id += 1
+        }
+    }
+}
+
+priv fn Checker.has_callback(checker: Checker, node: prism.Node) -> bool {
+    match node.kind() {
+        .DefNode | .IfNode | .UnlessNode | .CaseNode | .CaseMatchNode | .WhileNode | .UntilNode => true
+        .BeginNode => is_kwbegin(node)
+        // `on_block` of a `do ... end` block.
+        .BlockNode => checker.cop.blocks && node.as_block_node() is .Some(block) && block.opening_loc().as_slice() != b"{"
+        _ => false
+    }
+}
+
+/// Not `allowable_kwbegin?`.
+priv fn Checker.is_redundant(checker: Checker, id: u32) -> bool {
+    let .Some(block) = checker.nodes.node(id).as_begin_node() else { return false }
+    let count = child_count(block)
+    if count == 0 || is_rescuing(block) { return false }
+    let role = parser_parent(checker.nodes, id).role
+    if role == .Root { return true }
+    if count > 1 { return false }
+    let .Some(statement) = first_statement(block) else { return false }
+    match role {
+        .Operand | .Setter => false
+        .Assignment { is_or } => !checker.is_too_long_when_joined(block, statement) && !(is_or && checker.cop.memoization && is_low_precedence(statement) && checker.is_multiline(statement.location()))
+        .Ternary => !is_low_precedence(statement)
+        _ => true
+    }
+}
+
+priv fn Checker.is_multiline(checker: Checker, location: prism.Location) -> bool {
+    let lines = checker.source.line_index()
+    lines.line_of(location.start()) != lines.line_of(location.end())
+}
+
+/// `too_long_when_joined?`
+priv fn Checker.is_too_long_when_joined(checker: Checker, block: prism.BeginNode, statement: prism.Node) -> bool {
+    let .Some(max) = checker.cop.line_max else { return false }
+    let location = statement.location()
+    if checker.is_multiline(location) { return false }
+    let width = rn.cops.util.column(checker.source, block.location().start()) + checker.source.text(location.start(), location.end()).char_count()
+    if is_low_precedence(statement) { width += if checker.cop.space_inside_parens { 4 } else { 2 } }
+    width.to_i64() > max
+}
+
+/// The range of the offense: the `begin`. `None` when
+/// `end_cannot_join_statement_line?`.
+priv fn Checker.offense_range(checker: Checker, block: prism.BeginNode, parent: Parent) -> Option<(u64, u64)> {
+    let (keyword, end_keyword) = (block.begin_keyword_loc()?, block.end_keyword_loc()?)
+    if checker.has_code_after(end_keyword) && !checker.becomes_modifier(block, parent) && rn.cops.util.range_help.space_left(checker.source.raw, end_keyword.start()) != content_end(block, keyword.end()) { return .None }
+    .Some((keyword.start(), keyword.end()))
+}
+
+/// Whether the condition of a modifier has to move to the statement's end.
+priv fn Checker.becomes_modifier(checker: Checker, block: prism.BeginNode, parent: Parent) -> bool { parent.role == .ModifierBody && checker.is_multiline(block.location()) }
+
+/// `code_after_end_on_its_own_line?`
+priv fn Checker.has_code_after(checker: Checker, end_keyword: prism.Location) -> bool {
+    if !rn.cops.util.begins_its_line(checker.source, end_keyword.start()) { return false }
+    let raw = checker.source.raw
+    let rest = raw[end_keyword.end()..rn.cops.util.line_end_of(raw, end_keyword.end())]
+    for byte in rest {
+        if !rn.cops.util.is_strippable(byte) { return byte != '#' }
+    }
+    false
+}
+
+/// Where the last Parser child ends, or the keyword when there is none.
+priv fn content_end(block: prism.BeginNode, keyword_end: u64) -> u64 {
+    if block.ensure_clause() is .Some(clause) { return last_end(clause.statements()) ?? clause.ensure_keyword_loc().end() }
+    if block.rescue_clause() is .Some(clause) {
+        if block.else_clause() is .Some(otherwise) { return last_end(otherwise.statements()) ?? otherwise.else_keyword_loc().end() }
+        return rescue_end(clause)
+    }
+    last_end(block.statements()) ?? keyword_end
+}
+
+/// Where the last of the `rescue` clauses ends.
+priv fn rescue_end(first: prism.RescueNode) -> u64 {
+    let clause = first
+    while clause.subsequent() is .Some(next) { clause = next }
+    if last_end(clause.statements()) is .Some(end) { return end }
+    if clause.then_keyword_loc() is .Some(keyword) { return keyword.end() }
+    if clause.reference() is .Some(reference) { return reference.location().end() }
+    if clause.exceptions().last() is .Some(exception) { return exception.location().end() }
+    clause.keyword_loc().end()
+}
+
+priv fn last_end(statements: Option<prism.StatementsNode>) -> Option<u64> { .Some(statements?.body().last()?.location().end()) }
+
+/// The correction of `register_offense`.
+priv fn Checker.corrector(checker: Checker, block: prism.BeginNode, parent: Parent) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let raw = checker.source.raw
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let (.Some(keyword), .Some(end_keyword)) = (block.begin_keyword_loc(), block.end_keyword_loc()) else { return .Err(.OutOfBounds) }
+    if parent.role.is_assignment() || parent.role == .Value || parent.role == .Default {
+        checker.replace_with_statement(block, keyword, parent, mut corrector)?
+    } else if parent.role == .EndlessBody {
+        corrector.remove(rn.cops.util.range_help.space_left(raw, keyword.start()), rn.cops.util.range_help.space_right(raw, keyword.end(), true))?
+    } else {
+        corrector.remove(keyword.start(), keyword.end())?
+    }
+    if checker.becomes_modifier(block, parent) {
+        let .Some(statement) = first_statement(block) else { return .Err(.OutOfBounds) }
+        let (begin, end) = condition_range(checker.nodes.node(parent.id))
+        let at = statement.location().end()
+        corrector.insert_after(at, at, " ${checker.source.text(begin, end)}")?
+        let lines = rn.shapes.whole_lines_removal(raw, begin, end)
+        corrector.remove(lines.begin, lines.end)?
+    } else if checker.has_code_after(end_keyword) {
+        corrector.remove(rn.cops.util.range_help.space_left(raw, end_keyword.start()), end_keyword.end())?
+    } else {
+        corrector.remove(end_keyword.start(), end_keyword.end())?
+    }
+    .Ok(move corrector)
+}
+
+/// `replace_begin_with_statement`, which moves the comments between them to
+/// before the parent.
+priv fn Checker.replace_with_statement(checker: Checker, block: prism.BeginNode, keyword: prism.Location, parent: Parent, mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
+    let .Some(statement) = first_statement(block) else { return .Err(.OutOfBounds) }
+    let source = checker.source
+    let (begin, end) = (statement.location().start(), statement.location().end())
+    if checker.requires_parentheses(statement, parent) {
+        corrector.replace(keyword.start(), keyword.end(), "(${source.text(begin, end)})")?
+    } else {
+        corrector.replace(keyword.start(), keyword.end(), source.text(begin, end))?
+    }
+    corrector.remove(keyword.end(), end)?
+    if rn.cops.util.is_blank(source.raw[keyword.end()..begin]) { return .Ok(()) }
+    let outer = checker.nodes.node(parent.id).location()
+    corrector.insert_before(outer.start(), outer.end(), source.text(keyword.end(), begin))
+}
+
+/// `parentheses_required?`
+priv fn Checker.requires_parentheses(checker: Checker, statement: prism.Node, parent: Parent) -> bool {
+    if is_low_precedence(statement) { return true }
+    if !rn.cops.util.expression.is_command_call(statement) { return false }
+    if !parent.role.is_assignment() { return parent.role == .Default }
+    let outer = parent
+    while outer.role.is_assignment() { outer = parser_parent(checker.nodes, outer.id) }
+    !outer.role.is_statement()
+}
+
+/// `condition_range` of a modifier `if` or `unless`: the keyword and condition.
+priv fn condition_range(node: prism.Node) -> (u64, u64) {
+    if node.as_if_node() is .Some(conditional) && conditional.if_keyword_loc() is .Some(keyword) { return (keyword.start(), conditional.predicate().location().end()) }
+    let .Some(conditional) = node.as_unless_node() else { return (0, 0) }
+    (conditional.unless_keyword_loc().start(), conditional.predicate().location().end())
+}

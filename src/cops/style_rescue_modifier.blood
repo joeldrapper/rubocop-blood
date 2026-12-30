@@ -1,0 +1,134 @@
+namespace rn.cops.style_rescue_modifier
+
+pub const COP_NAME: str = "Style/RescueModifier"
+
+pub const MSG: str = "Avoid using `rescue` in its modifier form."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRescueModifier), status: rn.cops.Status.Verified, notes: "0 diffs vs 1.92.3: copdiff 4 spec groups + 10 repo dirs (379 offenses), difftest repos (379) and full spec suite (123), autocorrect -a/-A on repos (67+2+1 files) and minicorpus (144 offenses, 136 files); IndentationWidth 0/3/false/'4', Layout/IndentationWidth Width 4/nil, targets 2.7/3.3/3.4, parser_prism and parser_whitequark on scratch edge cases (parens incl. heredoc/comment before `)`, ternary `?`, orphaned comma, CRLF, multibyte, tabs, &., numblock/itblock, endless def, nested rescues); TargetRubyVersion < 2.7 runs in the bridge (Parser wraps a rescued masgn there)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    if config.target_ruby_version() < 2.7 { return .Err("Parser wraps a rescued masgn below Ruby 2.7") }
+    let width = rn.cops.util.options.indentation_width(cop_config, config)?
+    if width > 1 << 16 { return .Err("indentation width ${width}") }
+    .Ok(.StyleRescueModifier(Box.new(Configured { width })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    /// `configured_indentation_width`.
+    width: u64
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    // Upstream's `on_resbody` runs after the walk of the rescued expression (the
+    // node's first child): order the rescues by where that subtree ends.
+    let rescues = [(nodes.end(id + 1), id) for id in nodes.ids_of(.RescueModifierNode)]
+    rescues.sort()
+    let offenses: Vec<rn.offense.Offense> = []
+    // The rescue expressions of corrected rescues, which are ignored nodes: id
+    // ranges. Each runs from the end of the rescued expression to the end of
+    // the node.
+    let ignored: Vec<(u32, u32)> = []
+    for (expression_end, id) in rescues {
+        let within_ignored = ignored.any({ range => id >= range.0 && id < range.1 })
+        let (offense, corrected) = cop.on_resbody(file, nodes, id, within_ignored)
+        if offense is .Some(offense) { offenses.push(offense.clone()) }
+        if corrected { ignored.push((expression_end, nodes.end(id))) }
+    }
+    move offenses
+}
+
+/// The offense for the `rescue` modifier numbered `id`, and whether the node
+/// is ignored afterwards.
+priv fn Configured.on_resbody(cop: Configured, file: rn.cops.FileContext, nodes: rn.cops.nodes.NodeIndex, id: u32, within_ignored: bool) -> (Option<rn.offense.Offense>, bool) needs { rn.cops.Report } {
+    let .Some(node) = nodes.node(id).as_rescue_modifier_node() else { return (.None, false) }
+    let range = node.location()
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), range.start(), range.end())
+    // `add_offense` runs the block only on enabled lines.
+    let runs = file.enabled_lines(COP_NAME, range.start(), range.end()) && !within_ignored && rn.cops.util.heredoc.last_terminator(node.rescue_expression()).is_none()
+    if !runs { return (.Some(move offense), false) }
+    match cop.correct(file.source, nodes, id, node) {
+        .Ok(corrector) => {
+            if corrector.is_empty() { return (.Some(move offense), true) }
+            (.Some(offense.corrected_with(move corrector)), true)
+        }
+        // The corrector raised: upstream's callback stops before the offense
+        // is added. The error is at the resbody node.
+        .Err(error) => {
+            let (line, column) = file.source.line_index().line_col(node.keyword_loc().start())
+            let class = match error {
+                .Clobbering => "Parser::ClobberingError"
+                .OutOfBounds => "IndexError"
+            }
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class, message: "corrector failed" })
+            (.None, false)
+        }
+    }
+}
+
+/// The corrector block, past its `next`s.
+priv fn Configured.correct(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, id: u32, node: prism.RescueModifierNode) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let src = source.raw
+    let corrector = rn.corrector.Corrector.new(src.len())
+    let parentheses = enclosing_parentheses(nodes, id)
+    // `correct_rescue_block`. Inside parentheses, both lose a column.
+    let column = rn.cops.util.column(source, node.location().start())
+    let lost: u64 = if parentheses.is_some() { 1 } else { 0 }
+    let offset = std.text.repeat(" ", std.u64.saturating_sub(column, lost))
+    let indentation = std.text.repeat(" ", std.u64.saturating_sub(column + cop.width, lost))
+    let operation = node.expression()
+    let begin = operation.location().start()
+    let end = operation.location().end()
+    if operation.as_array_node() is .Some(array) && array.opening_loc().is_none() { corrector.wrap(begin, end, "[", "]")? }
+    corrector.remove(end, node.location().end())?
+    corrector.insert_before(begin, end, "begin\n${indentation}")?
+    let after = rn.cops.util.heredoc.last_terminator(operation) ?? (begin, end)
+    let rescued = node.rescue_expression().location()
+    let clause: Vec<u8> = []
+    clause.push_bytes(std.bytes.of_str("\n${offset}rescue\n${indentation}"))
+    clause.push_bytes(src[rescued.start()..rescued.end()])
+    clause.push_bytes(std.bytes.of_str("\n${offset}end"))
+    corrector.insert_after(after.0, after.1, clause)?
+    if parentheses is .Some(group) { correct_parentheses(source, nodes, group, mut corrector)? }
+    .Ok(move corrector)
+}
+
+/// The Parser parent of the node, skipping a `StatementsNode` (Parser has none
+/// unless it holds several statements, and then only in a `begin`), when that
+/// is a `ParenthesesNode`.
+priv fn enclosing_parentheses(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
+    let parent = nodes.entered_parent(id)?
+    if nodes.kind(parent) == .StatementsNode { parent = nodes.entered_parent(parent)? }
+    if nodes.kind(parent) == .ParenthesesNode { .Some(parent) } else { .None }
+}
+
+/// `ParenthesesCorrector.correct(corrector, node)` for the `ParenthesesNode`
+/// numbered `id`.
+priv fn correct_parentheses(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, id: u32, mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
+    let .Some(node) = nodes.node(id).as_parentheses_node() else { return .Ok(()) }
+    let .Some(last) = node.body() else { return .Ok(()) }
+    if last.as_statements_node() is .Some(statements) && statements.body().last() is .Some(statement) { last = statement }
+    let (open, close) = (node.opening_loc(), node.closing_loc())
+    // A ternary condition followed directly by `?`, by the columns.
+    let lines = source.line_index()
+    let before_question = ternary_question(nodes, id) is .Some(question) && lines.line_col(close.end()).1 == lines.line_col(question).1
+    let buffer = rn.cops.util.parentheses_corrector.Buffer.of(source)
+    buffer.correct(mut corrector, buffer.parentheses((open.start(), open.end()), (close.start(), close.end()), last, before_question))
+}
+
+/// The `?` of the ternary that is the Parser parent of the node.
+priv fn ternary_question(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u64> {
+    let parent = nodes.entered_parent(id)?
+    if nodes.kind(parent) == .StatementsNode {
+        parent = nodes.entered_parent(parent)?
+        if nodes.kind(parent) == .ElseNode { parent = nodes.entered_parent(parent)? }
+    }
+    let branch = nodes.node(parent).as_if_node()?
+    if branch.if_keyword_loc().is_some() { return .None }
+    let question = branch.then_keyword_loc()?
+    if question.as_slice() == b"?" { .Some(question.start()) } else { .None }
+}

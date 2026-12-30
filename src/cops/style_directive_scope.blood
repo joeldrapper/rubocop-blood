@@ -1,0 +1,280 @@
+namespace rn.cops.style_directive_scope
+
+pub const COP_NAME: str = "Style/DirectiveScope"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleDirectiveScope), status: rn.cops.Status.Verified, notes: "Reads the runner's CommentConfig. 0 diffs: spec corpus (6), 5 repos own+default config (76), Enabled: true and TargetRubyVersion 3.4 variants (118 incl. edge fixtures: pairs, push/pop +/-, nesting, all, departments, unknown cops, enable-next, =begin, CRLF, reasons), ISO-8859-1/Shift_JIS/UTF-8 LF+CRLF fixtures (-A byte-identical); difftest -a/-A rails/mastodon/discourse and -A rubocop specs (47) 0 diffs; upstream ClobberingError abort reproduced. Not reproduced: the stderr 'no department given' warning upstream's `qualified_name` prints again for a bare cop name in an `enable`/`disable` pair" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.StyleDirectiveScope(Box.new(Configured {
+        cops: rn.directives.registry.CopIndex.new(config.registry_names()),
+        disable: rx.raw("\\bdisable\\b"),
+        todo: rx.raw("\\btodo\\b"),
+        enable: rx.raw("\\benable\\b"),
+    })))
+}
+
+pub struct Configured {
+    cops: rn.directives.registry.CopIndex
+    disable: rx.Regex
+    todo: rx.Regex
+    enable: rx.Regex
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    let .Some(config) = file.comment_config else { return [] }
+    let directives = config.directives()
+    let candidates = [i for i in 0..directives.len() if is_candidate(config, directives[i])]
+    if candidates.is_empty() { return [] }
+
+    let lines = [directives[i].line for i in candidates]
+    let scopes = config.statement_scopes_after(file.parse, lines)
+    let checker = Checker { cop, config, source: file.source, path: file.path.to_owned(), comments: rn.directives.comments.comments(file.parse) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for n in 0..candidates.len() {
+        let directive = directives[candidates[n]]
+        let offense = if is_plain_disable(directive) {
+            checker.check_pair(candidates[n], directive, scopes[n])
+        } else if is_signed_push(directive) {
+            checker.check_push_pop(directive, scopes[n])
+        } else {
+            checker.check_enable_pair(directive, scopes[n])
+        }
+        if offense is .Some(offense) { offenses.push(offense.clone()) }
+    }
+    if file.autocorrect { stop_at_clobbering(file, mut offenses) }
+    move offenses
+}
+
+/// `on_new_investigation`: a directive alone on its line that one of the three
+/// checks looks at.
+priv fn is_candidate(config: rn.directives.comment_config.CommentConfig, directive: rn.directives.directive.DirectiveComment) -> bool {
+    if directive.line < 1 || !config.comment_only_line0((directive.line - 1).to_u64()) { return false }
+    is_plain_disable(directive) || is_signed_push(directive) || is_plain_enable(directive)
+}
+
+/// `plain_disable?`.
+priv fn is_plain_disable(directive: rn.directives.directive.DirectiveComment) -> bool { directive.disabled() && !directive.disable_next() }
+
+/// `plain_enable?`.
+priv fn is_plain_enable(directive: rn.directives.directive.DirectiveComment) -> bool {
+    directive.enabled() && !directive.enable_next() && !directive.all_cops()
+}
+
+/// `signed_push?`.
+priv fn is_signed_push(directive: rn.directives.directive.DirectiveComment) -> bool { directive.push() && !directive.signed_args().is_empty() }
+
+/// What the checks read.
+priv struct Checker {
+    cop: view Configured
+    config: view rn.directives.comment_config.CommentConfig
+    source: view rn.source.SourceFile
+    /// `processed_source.file_path`.
+    path: str
+    comments: Vec<rn.directives.comments.Comment>
+}
+
+/// `check_pair`, for the `index`th directive. `scope` is the first and last line
+/// of the statement below it.
+priv fn Checker.check_pair(checker: Checker, index: u64, directive: rn.directives.directive.DirectiveComment, scope: Option<(i64, i64)>) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    // `single_statement_closing_directive`.
+    let closing_line = checker.single_closing_line(index)?
+    if !wraps_single_statement(directive, scope, closing_line) { return .None }
+    let closing = checker.directive_at_line(closing_line)?
+    if !closing.enabled() || !has_same_cops(closing, directive) { return .None }
+
+    let is_todo = directive.mode is .Some(.Todo)
+    let mode = if is_todo { "todo" } else { "disable" }
+    let pattern = if is_todo { checker.cop.todo } else { checker.cop.disable }
+    let message = "Use `${mode}-next` instead of a `${mode}`/`enable` pair around a single statement."
+    checker.offense(directive, move message, checker.next_mode_edit(directive, pattern, "${mode}-next")?, closing)
+}
+
+/// `single_closing_line`: the one finite line every range the `index`th
+/// directive opens ends on.
+priv fn Checker.single_closing_line(checker: Checker, index: u64) -> Option<i64> {
+    let line: Option<i64> = .None
+    for cop in checker.config.cop_disabled_line_ranges() {
+        for range in cop.ranges {
+            if range.directive != .Comment(index) { continue }
+            if line is .Some(line) && line != range.end { return .None }
+            line = .Some(range.end)
+        }
+    }
+    if line == .Some(rn.directives.comment_config.POS_INF) { .None } else { line }
+}
+
+/// `wraps_single_statement?`.
+priv fn wraps_single_statement(directive: rn.directives.directive.DirectiveComment, scope: Option<(i64, i64)>, closing_line: i64) -> bool {
+    scope is .Some((begin, end)) && begin == directive.line + 1 && end + 1 == closing_line
+}
+
+priv fn has_same_cops(a: rn.directives.directive.DirectiveComment, b: rn.directives.directive.DirectiveComment) -> bool {
+    let names = a.raw_cop_names()
+    let others = b.raw_cop_names()
+    names.sort()
+    others.sort()
+    names == others
+}
+
+/// `check_push_pop`.
+priv fn Checker.check_push_pop(checker: Checker, directive: rn.directives.directive.DirectiveComment, scope: Option<(i64, i64)>) -> Option<rn.offense.Offense> {
+    let pop_line = checker.balancing_pop_line(directive)?
+    if !checker.is_comment_only(pop_line) || !wraps_single_statement(directive, scope, pop_line) { return .None }
+    let pop = checker.directive_at_line(pop_line)?
+    let comment = directive.comment?
+    let edit = rn.offense.Edit.replace(comment.begin, comment.end, push_replacement(checker.buffer_directive(comment, directive.line)))
+    checker.offense(directive, "Use `${replacement_mode(directive)}` instead of `push`/`pop` around a single statement.", move edit, pop)
+}
+
+/// `balancing_pop_line`.
+priv fn Checker.balancing_pop_line(checker: Checker, push: rn.directives.directive.DirectiveComment) -> Option<i64> {
+    let depth: u64 = 0
+    for directive in checker.config.directives() {
+        if directive.line <= push.line { continue }
+        if directive.push() {
+            depth += 1
+        } else if directive.pop() {
+            if depth == 0 { return .Some(directive.line) }
+            depth -= 1
+        }
+    }
+    .None
+}
+
+/// `replacement_mode`.
+priv fn replacement_mode(directive: rn.directives.directive.DirectiveComment) -> str from {} {
+    let signed = directive.signed_args()
+    if signed.len() != 1 { return "next" }
+    if signed[0].0 == '-' { "disable-next" } else { "enable-next" }
+}
+
+/// `push_replacement`. The reason is spliced in as the buffer's bytes, which
+/// are not UTF-8 in a binary source.
+priv fn push_replacement(push: rn.directives.directive.DirectiveComment) -> Vec<u8> {
+    let mode = replacement_mode(push)
+    let cops = if mode == "next" { push.cops.clone() ?? "" } else { std.text.join(push.signed_args()[0].1, ", ") }
+    let text = std.bytes.of_str("# rubocop:${mode} ${cops}")
+    if push.reason() is .Some(reason) {
+        text.push_str(" -- ")
+        push_reason(push, reason, mut text)
+    }
+    move text
+}
+
+/// Appends the bytes of `push.text` that `reason` was read from.
+/// [`DirectiveComment.reason`] decodes them lossily; the text after the
+/// directive is the reason with only ASCII (blanks and the `--` marker) around
+/// it, and ASCII decodes to itself, so the reason's place in that decoded tail
+/// gives its place in the bytes.
+priv fn push_reason(push: rn.directives.directive.DirectiveComment, reason: str, mut out: Vec<u8>) {
+    let .Some((_, end)) = push.matched else { return }
+    let tail = push.text[end..]
+    let decoded = std.text.from_utf8_lossy(tail)
+    let .Some(at) = (try decoded.rfind(reason)).ok() else { return }
+    out.push_bytes(tail[at..tail.len() - (decoded.len() - at - reason.len())])
+}
+
+/// `check_enable_pair`.
+priv fn Checker.check_enable_pair(checker: Checker, directive: rn.directives.directive.DirectiveComment, scope: Option<(i64, i64)>) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    // `enable_pair_closing`.
+    let (begin, end) = scope?
+    if begin != directive.line + 1 { return .None }
+    let closing = checker.re_disable_below(directive, end + 1)?
+    if !checker.closed_open_disables(directive, closing) { return .None }
+    let message = "Use `enable-next` instead of an `enable`/`disable` pair around a single statement."
+    checker.offense(directive, move message, checker.next_mode_edit(directive, checker.cop.enable, "enable-next")?, closing)
+}
+
+/// `re_disable_below`.
+priv fn Checker.re_disable_below(checker: Checker, directive: rn.directives.directive.DirectiveComment, line: i64) -> Option<rn.directives.directive.DirectiveComment> {
+    if !checker.is_comment_only(line) { return .None }
+    let closing = checker.directive_at_line(line)?
+    if is_plain_disable(closing) && has_same_cops(closing, directive) { .Some(move closing) } else { .None }
+}
+
+/// `closed_open_disables?`: for each cop, whether a range ends at the `enable`
+/// and another starts at the `disable`.
+priv fn Checker.closed_open_disables(checker: Checker, directive: rn.directives.directive.DirectiveComment, closing: rn.directives.directive.DirectiveComment) -> bool {
+    let index = checker.config.directives().find_index({ other => other.comment == closing.comment })
+    let .Some(index) = index else { return false }
+    let warnings: Vec<str> = []
+    for cop in directive.cop_names(checker.cop.cops) {
+        let .Ok(name) = rn.directives.names.qualified_cop_name(checker.cop.cops, cop.trim(), checker.path, mut warnings) else { return false }
+        let .Some(ranges) = checker.config.disabled_ranges_for(name) else { return false }
+        if !ranges.any({ range => range.end == directive.line }) { return false }
+        if !ranges.any({ range => range.directive == .Comment(index) }) { return false }
+    }
+    true
+}
+
+priv fn Checker.is_comment_only(checker: Checker, line: i64) -> bool { line < 1 || checker.config.comment_only_line0((line - 1).to_u64()) }
+
+/// `DirectiveComment.new(processed_source.comment_at_line(line))`: the last
+/// comment to start on the line.
+priv fn Checker.directive_at_line(checker: Checker, line: i64) -> Option<rn.directives.directive.DirectiveComment> {
+    let lines = checker.source.line_index()
+    if line < 1 || line.to_u64() > lines.line_count() { return .None }
+    let begin = lines.line_start(line.to_u64() - 1)
+    let end = if line.to_u64() == lines.line_count() { checker.source.raw.len() + 1 } else { lines.line_start(line.to_u64()) }
+    let after = checker.comments.view_of().partition_point({ comment => comment.begin < end })
+    if after == 0 || checker.comments[after - 1].begin < begin { return .None }
+    .Some(checker.buffer_directive(checker.comments[after - 1], line))
+}
+
+/// `DirectiveComment.new(comment)`, whose text is as Parser's buffer holds it.
+priv fn Checker.buffer_directive(checker: Checker, comment: rn.directives.comments.Comment, line: i64) -> rn.directives.directive.DirectiveComment {
+    let text: Vec<u8> = []
+    checker.source.buffer_bytes(comment.begin, comment.end, mut text)
+    rn.directives.directive.DirectiveComment.new(.Some(comment), move text, line)
+}
+
+/// `corrector.replace(directive.comment, text.sub(mode, next_mode))`.
+priv fn Checker.next_mode_edit(checker: Checker, directive: rn.directives.directive.DirectiveComment, mode: rx.Regex, next_mode: str) -> Option<rn.offense.Edit> needs { rx.Cache } {
+    let comment = directive.comment?
+    let text: Vec<u8> = []
+    checker.source.buffer_bytes(comment.begin, comment.end, mut text)
+    let replacement: Vec<u8> = []
+    let from: u64 = 0
+    if mode.find(text) is .Some((begin, end)) {
+        replacement.push_bytes(text[..begin])
+        replacement.push_str(next_mode)
+        from = end
+    }
+    replacement.push_bytes(text[from..])
+    .Some(rn.offense.Edit.replace(comment.begin, comment.end, move replacement))
+}
+
+/// The offense on `directive`, corrected by `edit` and by removing the line of
+/// `closing`.
+priv fn Checker.offense(checker: Checker, directive: rn.directives.directive.DirectiveComment, move message: str, move edit: rn.offense.Edit, closing: rn.directives.directive.DirectiveComment) -> Option<rn.offense.Offense> {
+    let comment = directive.comment?
+    let last = closing.comment?
+    let edits: Vec<rn.offense.Edit> = [move edit, rn.shapes.whole_lines_removal(checker.source.raw, last.begin, last.end)]
+    .Some(rn.offense.Offense.new(COP_NAME, move message, comment.begin, comment.end).corrected_by(move edits))
+}
+
+/// Upstream merges each offense's corrector into the cop's as it adds the
+/// offense (`add_offense` -> `apply_correction` -> `merge!`), skipping offenses
+/// a directive disables. A merge that clobbers (an `enable` both closing one
+/// pair and opening the next) raises `ClobberingError` out of
+/// `on_new_investigation`: that offense and every later one are lost, and the
+/// Commissioner reports the error with no node location.
+priv fn stop_at_clobbering(file: rn.cops.FileContext, mut offenses: Vec<rn.offense.Offense>) needs { rn.cops.Report } {
+    let len = file.source.raw.len()
+    let merged = rn.corrector.Corrector.new(len)
+    for n in 0..offenses.len() {
+        if !file.enabled_lines(COP_NAME, offenses[n].begin, offenses[n].end) { continue }
+        let corrector = rn.corrector.Corrector.new(len)
+        for edit in offenses[n].edits {
+            // An offense's own edits never overlap.
+            let _ = corrector.replace(edit.begin, edit.end, edit.replacement)
+        }
+        if merged.merge(corrector).is_err() {
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
+            offenses.truncate(n)
+            return
+        }
+    }
+}

@@ -1,0 +1,1123 @@
+namespace rn.cops.style_if_unless_modifier
+
+pub const COP_NAME: str = "Style/IfUnlessModifier"
+
+priv const LINE_LENGTH: str = "Layout/LineLength"
+
+priv const MSG_USE_NORMAL_SUFFIX: str = "` makes the line too long."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleIfUnlessModifier), notes: "Re-verified 2026-12-06 after fixing Parser/Prism node-type mismatches: `/re/ =~ x` on a static regexp is a match_with_lvasgn (named capture as the condition, not a send parent or defined? argument; legacy /#{\"x\"}/ folding under parser_whitequark < 3.3), op-asgn/masgn/for/rescue call and index targets are send parents, rescue exceptions an array, left_siblings for defined? (x ||= / for / rescue => / case / when / ensure / return args), structural `sibling != node`. 0 diffs: hand-written edge files (offenses, -a, -A; default 2.7 Parser path and TargetRubyVersion 3.4 Prism path, each also with Layout/LineLength Max 20), spec corpus and full corpus offenses and -a/-A. Earlier verification (PR 403): CRLF, binary/Latin-1/Shift_JIS, multibyte, tabs, heredocs, comments, directives, URIs, csend/numblock/itblock and every Layout/LineLength option. AllowedPatterns run natively only when plainly ASCII; others bridge (upstream's encoding behaviour, CompatibilityError included, is not emulated)." }
+
+pub const AUTOCORRECTS: bool = true
+
+/// The configuration the cop reads, mostly `Layout/LineLength`'s.
+pub struct Configured {
+    settings: rn.cops.mixins.statement_modifier.Settings
+    /// Plain-ASCII patterns only ([`plain_ascii_pattern`]).
+    allowed_patterns: Vec<rx.Regex>
+    allow_cop_directives: bool
+    /// For `AllowURI`.
+    uri: Option<rn.cops.layout_line_length.uri.UriMatcher>
+    /// The Parser gem (`parser_whitequark`), for Parser node equality.
+    whitequark: bool
+    /// The Parser gem below Ruby 3.3 also takes a regexp interpolating only
+    /// string literals (`/#{"x"}/`) as static, so `=~` on it is a
+    /// `match_with_lvasgn` ([`util.ParserEq.legacy_static_regexp`]).
+    legacy_static_regexp: bool
+    /// `itblock`s and `it` as an `lvar` (`config.it_block()`).
+    it_blocks: bool
+    numblock: bool
+}
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let line_length = config.for_cop_owned(LINE_LENGTH)
+    let settings = rn.cops.mixins.statement_modifier.settings(options, config)?
+    let allowed_patterns = allowed_patterns(line_length)?
+    let allow_cop_directives = match line_length.get("IgnoreCopDirectives") {
+        .Some(rn.config.value.Value.Bool(b)) => b
+        _ => line_length.is_on("AllowCopDirectives")
+    }
+    let whitequark = config.parser_engine() == "parser_whitequark"
+    let ruby = config.target_ruby_version()
+    .Ok(.StyleIfUnlessModifier(Box.new(Configured {
+        settings,
+        allowed_patterns: move allowed_patterns,
+        allow_cop_directives,
+        uri: if line_length.is_on("AllowURI") { .Some(rn.cops.layout_line_length.uri.UriMatcher.new(line_length.get("URISchemes"))?) } else { .None },
+        whitequark,
+        legacy_static_regexp: whitequark && ruby < 3.3,
+        it_blocks: config.it_block(),
+        numblock: ruby >= 2.7,
+    })))
+}
+
+priv fn allowed_patterns(line_length: rn.config.config.CopConfig) -> Result<Vec<rx.Regex>, str> needs { rx.Cache } {
+    let configured = match line_length.get("AllowedPatterns") {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => line_length.get("IgnoredPatterns")
+        value => value
+    }
+    let patterns: Vec<rx.Regex> = []
+    match configured {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => {}
+        .Some(rn.config.value.Value.Array(items)) => {
+            for item in items { patterns.push(allowed_pattern(item)?) }
+        }
+        .Some(v) => return .Err("AllowedPatterns ${v.inspect()}")
+    }
+    .Ok(move patterns)
+}
+
+priv fn allowed_pattern(item: rn.config.value.Value) -> Result<rx.Regex, str> needs { rx.Cache } {
+    let compiled = match item {
+        .Str(source) => {
+            if !plain_ascii_pattern(source) { return .Err("AllowedPatterns ${rn.config.value.inspect_str(source)} not plain ASCII") }
+            rx.compile(source.clone(), 0)
+        }
+        .Regexp(regexp) => {
+            // Only the `i`, `x` and `m` flags are modelled (plus the fixed
+            // encoding the loader derives): an `n` regexp is ASCII-8BIT and
+            // matches bytewise, so it bridges.
+            let modelled = rn.config.value.Regexp.IGNORECASE | rn.config.value.Regexp.EXTENDED | rn.config.value.Regexp.MULTILINE | rn.config.value.Regexp.FIXEDENCODING
+            if (regexp.options | modelled) != modelled { return .Err("AllowedPatterns regexp options ${regexp.options} (/n) not modelled") }
+            if !plain_ascii_pattern(regexp.source) { return .Err("AllowedPatterns /${regexp.source}/ not plain ASCII") }
+            rx.compile(regexp.source.clone(), regexp.options)
+        }
+        v => return .Err("AllowedPatterns entry ${v.inspect()}")
+    }
+    match compiled {
+        .Ok(regex) => .Ok(move regex)
+        .Err(e) => .Err("AllowedPatterns: ${e}")
+    }
+}
+
+/// Whether an `AllowedPatterns` source is plainly ASCII, so that Ruby builds a
+/// US-ASCII regexp that matches UTF-8 and binary lines alike without raising.
+/// Conservatively false for anything that could give it a fixed or non-ASCII
+/// encoding, or that the matcher may treat differently: a non-ASCII character,
+/// `\p`/`\P`, the u-escape, `\x` of 0x80 or more, `\o{..}`, an octal escape of
+/// `\200` or more, `\M-`, `\C-`, `\c` and `\N`. Escapes are found even inside
+/// regexp comments (bridging is always safe).
+fn plain_ascii_pattern(source: str) -> bool {
+    if !std.text.is_ascii(source) { return false }
+    let b = std.bytes.of_str(source)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\\' {
+            i += 1
+            continue
+        }
+        if i + 1 >= b.len() { break }
+        match b[i + 1] {
+            'p' | 'P' | 'u' | 'o' | 'M' | 'C' | 'c' | 'N' => return false
+            'x' => {
+                if i + 2 < b.len() && b[i + 2] == '{' { return false }
+                // Two digits reach 0x80 when the first is 8 or more.
+                if i + 3 < b.len() && std.text.is_ascii_hexdigit(b[i + 2]) && std.text.is_ascii_hexdigit(b[i + 3])
+                    && !(b[i + 2] >= '0' && b[i + 2] <= '7') { return false }
+            }
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                let value: u32 = 0
+                let j = i + 1
+                while j < b.len() && j < i + 4 && b[j] >= '0' && b[j] <= '7' {
+                    value = value * 8 + (b[j] - '0').to_u32()
+                    j += 1
+                }
+                if value >= 128 { return false }
+            }
+            _ => {}
+        }
+        i += 2
+    }
+    true
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache, std.sys.Env } {
+    check_nodes(file.source, file.parse, file.nodes(), cop, file.comment_config, file.ignore_disable_comments)
+}
+
+/// Runs the cop over a parsed file. `comment_config` is the file's directives,
+/// `ignore_disable_comments` upstream's option of that name.
+fn check_nodes(source: rn.source.SourceFile, parse: prism.Tree, nodes: rn.cops.nodes.NodeIndex, cop: Configured, comment_config: Option<view rn.directives.comment_config.CommentConfig>, ignore_disable_comments: bool) -> Vec<rn.offense.Offense> needs { rx.Cache, std.sys.Env } {
+    let ids = nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode])
+    if ids.is_empty() { return [] }
+    let checker = Checker {
+        cop,
+        source,
+        nodes,
+        comment_config,
+        ignore_disable_comments,
+        comments: rn.cops.mixins.statement_modifier.Comments.new(source, parse),
+        ignored: [],
+        offenses: [],
+    }
+    for id in ids {
+        if nodes.entered(id) { checker.on_if(id) }
+    }
+    let Checker { offenses, .. } = move checker
+    move offenses
+}
+
+struct Checker {
+    cop: view Configured
+    source: view rn.source.SourceFile
+    nodes: rn.cops.nodes.NodeIndex
+    /// `processed_source.comment_config`.
+    comment_config: Option<view rn.directives.comment_config.CommentConfig>
+    ignore_disable_comments: bool
+    comments: rn.cops.mixins.statement_modifier.Comments
+    ignored: Vec<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// An `if` or `unless` node of any form.
+@derive(Copy)
+struct Conditional {
+    node: prism.Node
+    unless: bool
+    /// `None` for a ternary.
+    keyword: Option<prism.Location>
+    end_keyword: Option<prism.Location>
+    predicate: prism.Node
+    /// The `if_branch` (normalized for `unless`).
+    statements: Option<prism.StatementsNode>
+    /// `else?` (an `elsif` counts).
+    has_else: bool
+}
+
+priv fn conditional(node: prism.Node) -> Option<Conditional> {
+    if node.as_if_node() is .Some(n) {
+        return .Some(Conditional { node, unless: false, keyword: n.if_keyword_loc(), end_keyword: n.end_keyword_loc(), predicate: n.predicate(), statements: n.statements(), has_else: n.subsequent().is_some() })
+    }
+    let n = node.as_unless_node()?
+    .Some(Conditional { node, unless: true, keyword: .Some(n.unless_keyword_loc()), end_keyword: n.end_keyword_loc(), predicate: n.predicate(), statements: n.statements(), has_else: n.else_clause().is_some() })
+}
+
+/// `if?` or `unless?` (not a ternary or an `elsif`).
+priv fn Conditional.if_or_unless(c: Conditional) -> bool {
+    let .Some(keyword) = c.keyword else { return false }
+    let text = keyword.as_slice()
+    text == b"if" || text == b"unless"
+}
+
+/// `modifier_form?`.
+priv fn Conditional.modifier(c: Conditional) -> bool { c.if_or_unless() && c.end_keyword.is_none() }
+
+priv fn Conditional.ternary(c: Conditional) -> bool { !c.unless && c.keyword.is_none() }
+
+priv fn range(node: prism.Node) -> (u64, u64) {
+    let loc = node.location()
+    (loc.start(), loc.end())
+}
+
+/// Whether `wanted` picks out `root` or a node below it.
+priv fn any_node(root: prism.Node, wanted: prism.Node -> bool) -> bool {
+    if wanted(root) { return true }
+    for id in root.index() + 1..root.end() {
+        let node = root.t.at(id)
+        if rn.cops.mixins.statement_modifier.is_on_stack(node) && wanted(node) { return true }
+    }
+    false
+}
+
+/// The `send` that is the target of an `op_asgn`/`or_asgn`/`and_asgn` on an
+/// attribute or element (`a.b += 1`, `a[i] ||= 1`).
+priv fn op_asgn_target(node: prism.Node) -> Option<rn.cops.util.attribute_target.AttributeTarget> {
+    let target = rn.cops.util.attribute_target.attribute_target(node)?
+    if target.value.is_none() { .None } else { .Some(target) }
+}
+
+/// How a Prism node on the path stands for a Parser node.
+@derive(Copy, Eq)
+enum Sub {
+    Plain
+    /// A call/`super` with a literal block, as its `send`/`super` part.
+    Send
+    /// A call/`super` with a literal block, as the Parser `block`.
+    Block
+    /// `a.b += 1`, `a[i] ||= 1` (`Call`/`Index` `*WriteNode`s): the Parser
+    /// `send` (`a.b`, `a[i]`) that is the `op_asgn`'s target. A receiver, index
+    /// or block argument of the node is its child; the value is the
+    /// `op_asgn`'s.
+    Target
+    /// A `RescueNode`'s exceptions as the Parser `array` that is the
+    /// `resbody`'s first child.
+    Exceptions
+}
+
+/// A Parser node: a place on the path and how to read it. The path is an
+/// `if` and its ancestors, outermost first.
+@derive(Copy)
+struct Ref {
+    i: u64
+    sub: Sub
+}
+
+@derive(Copy, Eq)
+enum Type {
+    Begin
+    KwBegin
+    If { ternary: bool }
+    Def { endless: bool }
+    Call
+    Block
+    Array
+    Pair
+    Hash
+    And
+    Or
+    Assign
+    Yield
+    Super
+    While
+    Other
+}
+
+priv fn Checker.path_to(checker: Checker, id: u32) -> Vec<prism.Node> {
+    let ancestors = checker.nodes.ancestors(id)
+    let path: Vec<prism.Node> = Vec.with_capacity(ancestors.len() + 1)
+    for i in 0..ancestors.len() {
+        let node = checker.nodes.node(ancestors[ancestors.len() - 1 - i])
+        if rn.cops.mixins.statement_modifier.is_on_stack(node) && (node.entered() || !repeats(path, node)) { path.push(node) }
+    }
+    path.push(checker.nodes.node(id))
+    move path
+}
+
+priv fn repeats(path: [prism.Node], node: prism.Node) -> bool {
+    if path.len() == 0 { return false }
+    let top = path[path.len() - 1]
+    top.kind() == node.kind() && range(top) == range(node)
+}
+
+priv fn Checker.on_if(mut checker: Checker, id: u32) needs { rx.Cache, std.sys.Env } {
+    let node = checker.nodes.node(id)
+    let .Some(c) = conditional(node) else { return }
+    // Ternaries and `elsif`s never get a message; guards aren't `if`s.
+    if !c.if_or_unless() || rn.cops.util.conditional.is_guard(checker.nodes, id) { return }
+    let .Some(keyword) = c.keyword else { return }
+    // A modifier can only be too long; a block `if` can only be written as
+    // one. Rule out most before looking around the node.
+    let modifier = c.modifier()
+    let worth_a_look = if modifier { checker.too_long(c) } else { checker.could_be_modifier(c) }
+    if !worth_a_look { return }
+    if rn.shapes.only_statement(c.statements) is .Some(body) && body.as_def_node() is .Some(def) && def.equal_loc().is_some() { return }
+    let path = checker.path_to(id)
+    let k = path.len() - 1
+    if std.slice.any(path[..k], { a => a.kind() == .InterpolatedStringNode }) { return }
+    if checker.undefined_in_defined(path, c.predicate) || pattern_matching(c.predicate) { return }
+    let kw = std.text.from_utf8_lossy(keyword.as_slice())
+    let message = if modifier {
+        if checker.another_statement_on_same_line(path) || checker.modifier_sharing_line_in_logical_operator(path) { return }
+        "Modifier form of `${kw}${MSG_USE_NORMAL_SUFFIX}"
+    } else {
+        if !checker.single_line_as_modifier(path, c) { return }
+        if checker.parenthesize(path) {
+            "Favor modifier `${kw}` usage when having a single-line body. Wrap the expression in parentheses to keep the current behavior, as it is part of a larger expression."
+        } else {
+            "Favor modifier `${kw}` usage when having a single-line body. Another good alternative is the usage of control flow `&&`/`||`."
+        }
+    }
+    let offense = rn.offense.Offense.new(COP_NAME, move message, keyword.start(), keyword.end())
+    // `enabled_lines?(range)`: whether the corrector block runs.
+    if !checker.ignore_disable_comments && checker.comment_config is .Some(cc) && cc.offense_disabled(COP_NAME, keyword.start(), keyword.end()) {
+        checker.offenses.push(move offense)
+        return
+    }
+    let (begin, end) = range(node)
+    if std.slice.any(checker.ignored, { r => r.0 <= begin && end <= r.1 }) || checker.another_modifier_if_on_same_line(path) {
+        checker.offenses.push(move offense)
+        return
+    }
+    let edits = checker.autocorrect(path, c)
+    checker.ignored.push((begin, end))
+    checker.offenses.push(offense.corrected_by(move edits))
+}
+
+/// The line-length and body tests a block `if` must pass before its
+/// surroundings matter.
+priv fn Checker.could_be_modifier(checker: Checker, c: Conditional) -> bool {
+    let .Some(body) = rn.shapes.only_statement(c.statements) else { return false }
+    if c.has_else || body.kind() == .ParenthesesNode { return false }
+    let (begin, end) = range(c.node)
+    if rn.cops.mixins.statement_modifier.nonempty_lines_over_3(checker.source.raw, (begin, end)) || checker.comments.at(checker.line(end)).is_some() { return false }
+    let (from, to) = range(body)
+    !checker.comments.in_lines(checker.line(from), checker.line(to))
+}
+
+/// `too_long_due_to_modifier?`, but for what follows on the line.
+priv fn Checker.too_long(checker: Checker, c: Conditional) -> bool needs { rx.Cache } {
+    let (begin, end) = range(c.node)
+    let line0 = checker.line(begin)
+    if line0 != checker.line(end) { return false }
+    !checker.acceptable_line_length(checker.measured_line(line0), line0)
+}
+
+priv fn Checker.line(checker: Checker, pos: u64) -> u64 { checker.source.line_index().line_of(pos) }
+
+priv fn Checker.col(checker: Checker, pos: u64) -> u64 { checker.source.line_index().line_col(pos).1 }
+
+/// Line `line0` as upstream measures it: [`SourceFile.line_text`], except
+/// that a binary (ASCII-8BIT) source's lines are byte strings, so each
+/// non-ASCII byte is one character, as in `Layout/LineLength`.
+priv fn Checker.measured_line(checker: Checker, line0: u64) -> str {
+    if checker.source.encoding().is_binary() { rn.cops.util.bytes_as_chars(checker.source.line_bytes(line0)) } else { checker.source.line_text(line0) }
+}
+
+/// The source of `begin..end`, measured as [`Checker.measured_line`] measures.
+priv fn Checker.measured_text(checker: Checker, begin: u64, end: u64) -> str {
+    if !checker.source.encoding().is_binary() { return checker.source.text(begin, end) }
+    rn.cops.util.bytes_as_chars(checker.buffer(begin, end))
+}
+
+priv fn Checker.buffer(checker: Checker, begin: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    checker.source.buffer_bytes(begin, end, mut out)
+    move out
+}
+
+/// Where the character `n` of `text` starts, or its length.
+priv fn char_offset(text: str, n: u64) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let count: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] & 0xc0 == 0x80 { continue }
+        if count == n { return i }
+        count += 1
+    }
+    bytes.len()
+}
+
+/// Whether a call is Parser's `match_with_lvasgn` rather than a `send`: infix
+/// `=~` on a static regexp literal (`match_op`), named captures or not.
+priv fn Checker.match_op(checker: Checker, call: prism.CallNode) -> bool {
+    let rules = rn.cops.util.ParserRules { it_block: checker.cop.it_blocks, prism: !checker.cop.whitequark, legacy_static_regexp: checker.cop.legacy_static_regexp }
+    rules.is_match_with_lvasgn(call)
+}
+
+/// Parser node `==` (structural).
+priv fn Checker.parser_equal(checker: Checker, a: prism.Node, b: prism.Node) -> bool needs { std.sys.Env } {
+    let eq = rn.cops.util.parser_eq.ParserEq.plain(checker.source.raw)
+    eq.file_path = .Some(checker.source.path)
+    eq.fold_signed_numeric = checker.cop.whitequark
+    eq.legacy_static_regexp = checker.cop.legacy_static_regexp
+    eq.it_blocks = checker.cop.it_blocks
+    eq.numblock = checker.cop.numblock
+    eq.equal(a, b)
+}
+
+/// Whether the `StatementsNode` at `j` is a Parser `begin`.
+priv fn begin_statements(path: [prism.Node], j: u64) -> bool {
+    let .Some(statements) = path[j].as_statements_node() else { return false }
+    if statements.body().len() < 2 { return false }
+    if j == 0 { return true }
+    match path[j - 1].kind() {
+        .ParenthesesNode | .EmbeddedStatementsNode => false
+        .BeginNode => !pure_kwbegin(path[j - 1])
+        _ => true
+    }
+}
+
+priv fn pure_kwbegin(node: prism.Node) -> bool {
+    let .Some(begin) = node.as_begin_node() else { return false }
+    begin.begin_keyword_loc().is_some() && begin.rescue_clause().is_none() && begin.ensure_clause().is_none()
+}
+
+/// The Parser parent of `r`.
+priv fn parent_of(path: [prism.Node], r: Ref) -> Option<Ref> {
+    match r.sub {
+        .Send => return .Some(Ref { i: r.i, sub: .Block })
+        .Target | .Exceptions => return .Some(Ref { i: r.i, sub: .Plain })
+        .Plain | .Block => {}
+    }
+    let j = r.i
+    loop {
+        if j == 0 { return .None }
+        j -= 1
+        let p = path[j]
+        // The child of `p` on the way down.
+        let below = range(path[j + 1])
+        match p.kind() {
+            .StatementsNode => {
+                if begin_statements(path, j) { return .Some(Ref { i: j, sub: .Plain }) }
+            }
+            .ArgumentsNode | .ElseNode | .ProgramNode | .MatchWriteNode => {}
+            // The owner call (or `super`) is the Parser block.
+            .BlockNode => return if j == 0 { .None } else { .Some(Ref { i: j - 1, sub: .Block }) }
+            _ => {
+                if rn.cops.util.blocks.block_of(p).is_some() { return .Some(Ref { i: j, sub: .Send }) }
+                if op_asgn_target(p) is .Some(target) {
+                    let value = target.value is .Some(v) && range(v) == below
+                    return .Some(Ref { i: j, sub: if value { Sub.Plain } else { Sub.Target } })
+                }
+                if p.as_rescue_node() is .Some(rescue) && (rescue.exceptions().any { e => range(e) == below }) {
+                    return .Some(Ref { i: j, sub: .Exceptions })
+                }
+                return .Some(Ref { i: j, sub: .Plain })
+            }
+        }
+    }
+}
+
+priv fn Checker.type_of(checker: Checker, path: [prism.Node], r: Ref) -> Type {
+    let n = path[r.i]
+    match r.sub {
+        .Block => return .Block
+        .Target => return .Call
+        .Exceptions => return .Array
+        .Send => return match n.kind() {
+            .CallNode => Type.Call
+            .SuperNode => Type.Super
+            _ => Type.Other
+        }
+        .Plain => {}
+    }
+    match n.kind() {
+        .StatementsNode | .ParenthesesNode | .EmbeddedStatementsNode => .Begin
+        .BeginNode => if pure_kwbegin(n) { Type.KwBegin } else { Type.Other }
+        .IfNode | .UnlessNode => {
+            if r.i > 0 && rn.cops.util.conditional.is_guard(checker.nodes, n.index()) { return .Other }
+            Type.If { ternary: rn.cops.util.conditional.is_ternary(n) }
+        }
+        .DefNode => Type.Def { endless: n.as_def_node() is .Some(def) && def.equal_loc().is_some() }
+        // `/re/ =~ x` is a `match_with_lvasgn`, not a `send`.
+        .CallNode => if n.as_call_node() is .Some(call) && checker.match_op(call) { Type.Other } else { Type.Call }
+        // `a.b, c = ...`, `rescue => a[i]`: Parser `send`s.
+        .CallTargetNode | .IndexTargetNode => Type.Call
+        .LambdaNode => Type.Block
+        .ArrayNode => Type.Array
+        .AssocNode => Type.Pair
+        .HashNode | .KeywordHashNode => Type.Hash
+        .AndNode => Type.And
+        .OrNode => Type.Or
+        .YieldNode => Type.Yield
+        .SuperNode => Type.Super
+        .WhileNode | .UntilNode => Type.While
+        kind => if rn.cops.util.assignment.is_assignment(kind) { Type.Assign } else { Type.Other }
+    }
+}
+
+/// The source range of the Parser node `r`.
+priv fn range_of(path: [prism.Node], r: Ref) -> (u64, u64) {
+    let n = path[r.i]
+    match r.sub {
+        .Send => match n.as_call_node() {
+            .Some(call) => rn.shapes.send_range(call)
+            .None => range(n)
+        }
+        .Target => match op_asgn_target(n) {
+            .Some(target) => (n.location().start(), target.end)
+            .None => range(n)
+        }
+        .Exceptions => {
+            let .Some(rescue) = n.as_rescue_node() else { return range(n) }
+            let exceptions = rescue.exceptions()
+            if exceptions.is_empty() { return range(n) }
+            (exceptions.at(0).location().start(), exceptions.at(exceptions.len() - 1).location().end())
+        }
+        _ => range(n)
+    }
+}
+
+priv fn push_all(mut out: Vec<prism.Node>, list: prism.NodeList) {
+    for i in 0..list.len() { out.push(list.at(i)) }
+}
+
+priv fn push_arguments(mut out: Vec<prism.Node>, arguments: Option<prism.ArgumentsNode>) {
+    if arguments is .Some(a) { push_all(mut out, a.arguments()) }
+}
+
+priv fn push_some(mut out: Vec<prism.Node>, node: Option<prism.Node>) {
+    if node is .Some(n) { out.push(n) }
+}
+
+/// Pushes the Parser node of a branch: nothing, the statement, or the `begin`
+/// of several.
+priv fn push_branch(mut out: Vec<prism.Node>, statements: Option<prism.StatementsNode>) {
+    let .Some(statements) = statements else { return }
+    let body = statements.body()
+    if body.len() == 1 { out.push(body.at(0)) } else if body.len() > 1 { out.push(statements.as_node()) }
+}
+
+priv fn push_else(mut out: Vec<prism.Node>, otherwise: Option<prism.ElseNode>) {
+    if otherwise is .Some(e) { push_branch(mut out, e.statements()) }
+}
+
+priv fn push_block_pass(mut out: Vec<prism.Node>, block: Option<prism.Node>) {
+    if block is .Some(b) && b.kind() == .BlockArgumentNode { out.push(b) }
+}
+
+/// The Parser children of `r` that are nodes, for the kinds the cop looks
+/// into (empty for the others).
+priv fn Checker.children(checker: Checker, path: [prism.Node], r: Ref) -> Vec<prism.Node> {
+    let n = path[r.i]
+    let out: Vec<prism.Node> = []
+    if r.sub == .Target {
+        if op_asgn_target(n) is .Some(target) {
+            push_some(mut out, target.receiver)
+            push_arguments(mut out, target.arguments)
+            if target.block is .Some(b) { out.push(b.as_node()) }
+        }
+        return move out
+    }
+    if r.sub == .Exceptions {
+        if n.as_rescue_node() is .Some(rescue) { push_all(mut out, rescue.exceptions()) }
+        return move out
+    }
+    match checker.type_of(path, r) {
+        .Begin => {
+            if n.as_statements_node() is .Some(s) {
+                push_all(mut out, s.body())
+            } else if n.as_parentheses_node() is .Some(p) {
+                if p.body() is .Some(body) {
+                    match body.as_statements_node() {
+                        .Some(s) => push_all(mut out, s.body())
+                        .None => out.push(body)
+                    }
+                }
+            } else if n.as_embedded_statements_node() is .Some(e) && e.statements() is .Some(s) {
+                push_all(mut out, s.body())
+            }
+        }
+        .KwBegin => {
+            if n.as_begin_node() is .Some(b) && b.statements() is .Some(s) { push_all(mut out, s.body()) }
+        }
+        .If { .. } => {
+            if n.as_if_node() is .Some(i) {
+                out.push(i.predicate())
+                push_branch(mut out, i.statements())
+                if i.subsequent() is .Some(next) {
+                    match next.as_else_node() {
+                        .Some(e) => push_branch(mut out, e.statements())
+                        .None => out.push(next)
+                    }
+                }
+            } else if n.as_unless_node() is .Some(u) {
+                out.push(u.predicate())
+                push_else(mut out, u.else_clause())
+                push_branch(mut out, u.statements())
+            }
+        }
+        .While => {
+            if n.as_while_node() is .Some(w) {
+                out.push(w.predicate())
+                push_branch(mut out, w.statements())
+            } else if n.as_until_node() is .Some(w) {
+                out.push(w.predicate())
+                push_branch(mut out, w.statements())
+            }
+        }
+        .And => {
+            if n.as_and_node() is .Some(a) {
+                out.push(a.left())
+                out.push(a.right())
+            }
+        }
+        .Or => {
+            if n.as_or_node() is .Some(a) {
+                out.push(a.left())
+                out.push(a.right())
+            }
+        }
+        .Array => { if n.as_array_node() is .Some(a) { push_all(mut out, a.elements()) } }
+        .Hash => {
+            if n.as_hash_node() is .Some(h) {
+                push_all(mut out, h.elements())
+            } else if n.as_keyword_hash_node() is .Some(h) {
+                push_all(mut out, h.elements())
+            }
+        }
+        .Call => {
+            if n.as_call_target_node() is .Some(c) {
+                out.push(c.receiver())
+            } else if n.as_index_target_node() is .Some(c) {
+                out.push(c.receiver())
+                push_arguments(mut out, c.arguments())
+                if c.block() is .Some(b) { out.push(b.as_node()) }
+            } else if n.as_call_node() is .Some(c) {
+                push_some(mut out, c.receiver())
+                push_arguments(mut out, c.arguments())
+                push_block_pass(mut out, c.block())
+            }
+        }
+        .Yield => { if n.as_yield_node() is .Some(y) { push_arguments(mut out, y.arguments()) } }
+        .Super => {
+            if n.as_super_node() is .Some(s) {
+                push_arguments(mut out, s.arguments())
+                push_block_pass(mut out, s.block())
+            }
+        }
+        .Pair => {
+            if n.as_assoc_node() is .Some(p) {
+                out.push(p.key())
+                out.push(p.value())
+            }
+        }
+        .Other => other_children(mut out, path, r.i)
+        _ => {}
+    }
+    move out
+}
+
+priv fn other_children(mut out: Vec<prism.Node>, path: [prism.Node], i: u64) {
+    let n = path[i]
+    if n.as_case_node() is .Some(c) {
+        push_some(mut out, c.predicate())
+        push_all(mut out, c.conditions())
+        push_else(mut out, c.else_clause())
+    } else if n.as_case_match_node() is .Some(c) {
+        push_some(mut out, c.predicate())
+        push_all(mut out, c.conditions())
+        push_else(mut out, c.else_clause())
+    } else if n.as_when_node() is .Some(w) {
+        push_all(mut out, w.conditions())
+        push_branch(mut out, w.statements())
+    } else if n.as_rescue_node() is .Some(rescue) {
+        // `(resbody (array ...) (lvasgn :e) body)`.
+        push_some(mut out, rescue.reference())
+        push_branch(mut out, rescue.statements())
+    } else if n.as_for_node() is .Some(f) {
+        out.push(f.index())
+        out.push(f.collection())
+        push_branch(mut out, f.statements())
+    } else if n.as_begin_node() is .Some(b) {
+        // `(rescue body resbody... else)`, or `(ensure body ...)` whose
+        // ensure part is the `EnsureNode`'s.
+        push_branch(mut out, b.statements())
+        let clause = b.rescue_clause()
+        while clause is .Some(rescue) {
+            out.push(rescue.as_node())
+            clause = rescue.subsequent()
+        }
+        push_else(mut out, b.else_clause())
+    } else if n.as_ensure_node() is .Some(e) {
+        // `(ensure body-or-rescue ensure_body)`.
+        if i > 0 && path[i - 1].as_begin_node() is .Some(b) {
+            if b.rescue_clause().is_some() { out.push(b.as_node()) } else { push_branch(mut out, b.statements()) }
+        }
+        push_branch(mut out, e.statements())
+    } else if n.as_return_node() is .Some(x) {
+        push_arguments(mut out, x.arguments())
+    } else if n.as_next_node() is .Some(x) {
+        push_arguments(mut out, x.arguments())
+    } else if n.as_break_node() is .Some(x) {
+        push_arguments(mut out, x.arguments())
+    }
+}
+
+/// The index of the Parser node `child` among `siblings`.
+priv fn index_among(siblings: [prism.Node], target: (u64, u64)) -> Option<u64> {
+    for i in 0..siblings.len() {
+        if range(siblings[i]) == target { return .Some(i) }
+    }
+    .None
+}
+
+/// `pattern_matching_nodes(condition).any?`.
+priv fn pattern_matching(condition: prism.Node) -> bool {
+    any_node(condition, { n => n.kind() == .MatchPredicateNode || n.kind() == .MatchRequiredNode })
+}
+
+/// Parser `if` nodes at or below `root`: Prism's `IfNode`/`UnlessNode` but
+/// guards.
+priv fn Checker.is_parser_if(checker: Checker, node: prism.Node, root: prism.Node) -> bool {
+    if node.kind() != .IfNode && node.kind() != .UnlessNode { return false }
+    node.index() == root.index() || !rn.cops.util.conditional.is_guard(checker.nodes, node.index())
+}
+
+/// `nested_conditional?`: an `if` (not an `elsif`) in the body.
+priv fn Checker.nested_conditional(checker: Checker, c: Conditional) -> bool {
+    let .Some(statements) = c.statements else { return false }
+    let root = statements.as_node()
+    any_node(root, { n => checker.is_parser_if(n, root) && !is_elsif(n) })
+}
+
+priv fn is_elsif(node: prism.Node) -> bool {
+    let .Some(i) = node.as_if_node() else { return false }
+    let .Some(keyword) = i.if_keyword_loc() else { return false }
+    keyword.as_slice() == b"elsif"
+}
+
+/// `defined_nodes(condition).any? { defined_argument_is_undefined? }`.
+priv fn Checker.undefined_in_defined(checker: Checker, path: [prism.Node], condition: prism.Node) -> bool {
+    let left: Option<Vec<Vec<u8>>> = .None
+    any_node(condition, { n => checker.undefined_defined(n, path, mut left) })
+}
+
+priv fn Checker.undefined_defined(checker: Checker, node: prism.Node, path: [prism.Node], mut left: Option<Vec<Vec<u8>>>) -> bool {
+    let .Some(defined) = node.as_defined_node() else { return false }
+    let value = defined.value()
+    // An `lvar` in Prism's translation for 3.4 (an `itblock`'s), and a `send`
+    // (`it` called) otherwise: either way no `lvasgn` sibling can be named
+    // `it`.
+    if value.kind() == .ItLocalVariableReadNode { return true }
+    // A `send`: `node_parts[0]` is its receiver, never a name.
+    if value.as_call_node() is .Some(call) {
+        return !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() && !checker.match_op(call)
+    }
+    let .Some(local) = value.as_local_variable_read_node() else { return false }
+    if left.is_none() { left = .Some(checker.left_lvasgn_names(path)) }
+    let .Some(names) = left else { return false }
+    let name = local.name().as_slice()
+    !std.slice.any(names, { l => l[..] == name })
+}
+
+/// The names of the `lvasgn`s among `if_node.left_siblings`.
+priv fn Checker.left_lvasgn_names(checker: Checker, path: [prism.Node]) -> Vec<Vec<u8>> {
+    let me = Ref { i: path.len() - 1, sub: .Plain }
+    let names: Vec<Vec<u8>> = []
+    let .Some(parent) = parent_of(path, me) else { return move names }
+    let n = path[parent.i]
+    // `x += if ...`: `(op_asgn (lvasgn :x) :+ (if ...))`.
+    let assigned: Option<prism.ConstantId> = if n.as_local_variable_operator_write_node() is .Some(w) {
+        .Some(w.name())
+    } else if n.as_local_variable_or_write_node() is .Some(w) {
+        .Some(w.name())
+    } else if n.as_local_variable_and_write_node() is .Some(w) {
+        .Some(w.name())
+    } else {
+        .None
+    }
+    if assigned is .Some(name) {
+        names.push(name.as_slice().to_vec())
+        return move names
+    }
+    let siblings = checker.children(path, parent)
+    let .Some(at) = index_among(siblings, range_of(path, me)) else { return move names }
+    for sibling in siblings[..at] {
+        if sibling.as_local_variable_write_node() is .Some(w) {
+            names.push(w.name().as_slice().to_vec())
+        } else if sibling.as_local_variable_target_node() is .Some(t) {
+            // A `for` variable or `rescue => e`.
+            names.push(t.name().as_slice().to_vec())
+        }
+    }
+    move names
+}
+
+priv fn Checker.single_line_as_modifier(checker: Checker, path: [prism.Node], c: Conditional) -> bool needs { rx.Cache } {
+    let .Some(body) = rn.shapes.only_statement(c.statements) else { return false }
+    // `named_capture_in_condition?`: a `match_with_lvasgn`, with named
+    // captures (`MatchWriteNode`) or without (`match_op`).
+    if c.predicate.kind() == .MatchWriteNode || (c.predicate.as_call_node() is .Some(call) && checker.match_op(call)) { return false }
+    if checker.first_line_comment(path) is .Some(_) && checker.code_after(c) is .Some(_) { return false }
+    if checker.chained(path) || checker.nested_conditional(c) || checker.multiline_inside_collection(path, c) { return false }
+    if rn.cops.mixins.statement_modifier.non_eligible_condition(checker.nodes, c.predicate) { return false }
+    checker.modifier_fits_on_single_line(path, c, body)
+}
+
+/// `first_line_comment`: the comment on the node's first line unless it
+/// disables this cop.
+priv fn Checker.first_line_comment(checker: Checker, path: [prism.Node]) -> Option<rn.directives.comments.Comment> needs { rx.Cache } {
+    let comment = checker.comments.at(checker.line(path[path.len() - 1].location().start()))?
+    let disables = rx.ruby("#\\s*rubocop\\s*:\\s*(disable|todo)\\s*([^,],)*\\s*(all|Style/IfUnlessModifier)", 0)
+    if disables.is_match(checker.source.text(comment.begin, comment.end)) { .None } else { .Some(comment) }
+}
+
+/// `code_after`: the text after the `end` keyword on its line.
+priv fn Checker.code_after(checker: Checker, c: Conditional) -> Option<str> {
+    let end = c.end_keyword?.end()
+    let line = checker.measured_line(checker.line(end))
+    let from = char_offset(line, checker.col(end))
+    if from >= line.len() { .None } else { .Some(line[from..].clone()) }
+}
+
+/// `chained?`: the receiver of a call.
+priv fn Checker.chained(checker: Checker, path: [prism.Node]) -> bool {
+    let k = path.len() - 1
+    let .Some(parent) = parent_of(path, Ref { i: k, sub: .Plain }) else { return false }
+    if checker.type_of(path, parent) != .Call { return false }
+    // `equal?(parent.receiver)`: identity.
+    let n = path[parent.i]
+    let receiver: Option<prism.Node> = if parent.sub == .Target {
+        match op_asgn_target(n) {
+            .Some(target) => target.receiver
+            .None => .None
+        }
+    } else if n.as_call_node() is .Some(c) {
+        c.receiver()
+    } else if n.as_call_target_node() is .Some(c) {
+        .Some(c.receiver())
+    } else if n.as_index_target_node() is .Some(c) {
+        .Some(c.receiver())
+    } else {
+        .None
+    }
+    let .Some(receiver) = receiver else { return false }
+    range(receiver) == range(path[k])
+}
+
+/// `find_containing_collection`.
+priv fn Checker.containing_collection(checker: Checker, path: [prism.Node]) -> Option<Ref> {
+    let parent = parent_of(path, Ref { i: path.len() - 1, sub: .Plain })?
+    let collection = if checker.type_of(path, parent) == .Begin { parent_of(path, parent)? } else { parent }
+    match checker.type_of(path, collection) {
+        .Array | .Call | .And | .Or => .Some(collection)
+        .Pair => parent_of(path, collection)
+        _ => .None
+    }
+}
+
+priv fn Checker.multiline_inside_collection(checker: Checker, path: [prism.Node], c: Conditional) -> bool {
+    let .Some(collection) = checker.containing_collection(path) else { return false }
+    let first = checker.line(c.node.location().start())
+    let last: Option<u64> = match c.end_keyword {
+        .Some(loc) => .Some(checker.line(loc.start()))
+        .None => .None
+    }
+    for child in checker.children(path, collection) {
+        let .Some(inner) = unwrap_begin(child) else { continue }
+        let .Some(inner) = conditional(inner) else { continue }
+        if inner.ternary() { continue }
+        if last == Option.Some(checker.line(inner.node.location().start())) { return true }
+        if inner.end_keyword is .Some(loc) && checker.line(loc.start()) == first { return true }
+    }
+    false
+}
+
+/// `unwrap_begin`: a pair's value, a `begin`'s first child.
+priv fn unwrap_begin(child: prism.Node) -> Option<prism.Node> {
+    let node = match child.as_assoc_node() {
+        .Some(pair) => pair.value()
+        .None => child
+    }
+    let .Some(parentheses) = node.as_parentheses_node() else { return .Some(node) }
+    let body = parentheses.body()?
+    match body.as_statements_node() {
+        .Some(statements) => statements.body().first()
+        .None => .Some(body)
+    }
+}
+
+priv fn Checker.modifier_sharing_line_in_logical_operator(checker: Checker, path: [prism.Node]) -> bool needs { std.sys.Env } {
+    let .Some(collection) = checker.containing_collection(path) else { return false }
+    let joined = checker.type_of(path, collection)
+    if joined != .And && joined != .Or { return false }
+    checker.another_modifier_if_on_same_line(path)
+}
+
+priv fn Checker.another_modifier_if_on_same_line(checker: Checker, path: [prism.Node]) -> bool needs { std.sys.Env } {
+    let .Some(collection) = checker.containing_collection(path) else { return false }
+    let me = path[path.len() - 1]
+    let n = path[collection.i]
+    let roots: Vec<prism.Node> = []
+    match collection.sub {
+        .Target | .Exceptions => roots = checker.children(path, collection)
+        .Send => {
+            if n.as_call_node() is .Some(c) {
+                push_some(mut roots, c.receiver())
+                if c.arguments() is .Some(a) { roots.push(a.as_node()) }
+            } else if n.as_super_node() is .Some(s) && s.arguments() is .Some(a) {
+                roots.push(a.as_node())
+            }
+        }
+        // The collection itself is never an `if`; its own guard status
+        // doesn't matter.
+        _ => roots.push(n)
+    }
+    let line = checker.line(me.location().start())
+    for root in roots {
+        if checker.modifier_sibling_on(root, me, line) { return true }
+    }
+    false
+}
+
+/// Whether a modifier `if` other than `me` starts on `line` at or below
+/// `root`.
+priv fn Checker.modifier_sibling_on(checker: Checker, root: prism.Node, me: prism.Node, line: u64) -> bool needs { std.sys.Env } {
+    for id in root.index()..root.end() {
+        let node = root.t.at(id)
+        if id != root.index() && !rn.cops.mixins.statement_modifier.is_on_stack(node) { continue }
+        if !checker.is_parser_if(node, root) { continue }
+        let .Some(sibling) = conditional(node) else { continue }
+        let (begin, end) = range(node)
+        if !sibling.modifier() || checker.line(begin) != line || range(node) == range(me) { continue }
+        // `sibling != node` compares structure.
+        if checker.source.raw[begin..end] != me.location().as_slice() && !checker.parser_equal(node, me) { return true }
+    }
+    false
+}
+
+/// `parenthesize?`.
+priv fn Checker.parenthesize(checker: Checker, path: [prism.Node]) -> bool {
+    let .Some(parent) = parent_of(path, Ref { i: path.len() - 1, sub: .Plain }) else { return false }
+    match checker.type_of(path, parent) {
+        .Assign | .And | .Or | .Array | .Pair | .Call | .Yield | .Super => true
+        .If { ternary } => ternary
+        .Def { endless } => endless
+        _ => false
+    }
+}
+
+priv fn Checker.modifier_fits_on_single_line(checker: Checker, path: [prism.Node], c: Conditional, body: prism.Node) -> bool needs { rx.Cache } {
+    let .Some(max) = checker.cop.settings.max else { return true }
+    let parens = checker.parenthesize(path)
+    let .Some(keyword) = c.keyword else { return true }
+    let before = checker.measured_line(checker.line(keyword.start()))
+    let line = before[..char_offset(before, checker.col(keyword.start()))].clone()
+    let form = rn.cops.mixins.statement_modifier.to_modifier_form(keyword, c.predicate, body, parens, checker.first_line_comment(path), { b, e => std.bytes.of_str(checker.measured_text(b, e)) })
+    line.push(std.text.from_utf8_lossy(form))
+    if checker.code_after(c) is .Some(after) { line.push(after) }
+    let length = rn.cops.mixins.line_length_help.line_length(line, checker.cop.settings.tab_width)
+    if parens && checker.cop.settings.space_inside_parens { length += 2 }
+    length <= max
+}
+
+/// `acceptable_line_length?`.
+priv fn Checker.acceptable_line_length(checker: Checker, line: str, line0: u64) -> bool needs { rx.Cache } {
+    let .Some(max) = checker.cop.settings.max else { return true }
+    if rn.cops.mixins.line_length_help.line_length(line, checker.cop.settings.tab_width) <= max { return true }
+    // `processed_source.comment_config.cop_enabled_at_line?`, directives
+    // honoured even under `--ignore-disable-comments`.
+    if checker.comment_config is .Some(cc) && !cc.cop_enabled_at_line(LINE_LENGTH, line0) { return true }
+    // `matches_allowed_pattern?`. The patterns are plain ASCII, so they match
+    // a binary line too (its high bytes as stand-ins).
+    if checker.cop.allowed_patterns.any({ re => re.find(line).is_some() }) { return true }
+    if checker.cop.allow_cop_directives && checker.directive_on_line(line0) {
+        return rn.cops.util.char_count(rn.cops.util.rstrip(rn.directives.directive.before_comment(line)), false).to_i64() <= max
+    }
+    checker.allowed_by_uri(line, max)
+}
+
+priv fn Checker.directive_on_line(checker: Checker, line0: u64) -> bool {
+    let .Some(comment) = checker.comments.at(line0) else { return false }
+    let text = comment.text(checker.source.raw).to_vec()
+    rn.directives.directive.DirectiveComment.new(.Some(comment), move text, line0.to_i64() + 1).is_directive()
+}
+
+/// `allowed_uri?`: the last URI on the line starts before `max` and runs to
+/// the line's end.
+priv fn Checker.allowed_by_uri(checker: Checker, line: str, max: i64) -> bool needs { rx.Cache } {
+    let .Some(uris) = checker.cop.uri else { return false }
+    let .Some((from, to)) = uris.last_match(line) else { return false }
+    let difference = rn.cops.mixins.line_length_help.indentation_difference(line, checker.cop.settings.tab_width)
+    let begin = line[..from].char_count().to_i64() + difference
+    let end = line[..rn.cops.layout_line_length.uri.extended_end(line, to)].char_count().to_i64() + difference
+    if begin < max && end < max { return false }
+    begin < max && end == rn.cops.mixins.line_length_help.line_length(line, checker.cop.settings.tab_width)
+}
+
+priv fn Checker.another_statement_on_same_line(checker: Checker, path: [prism.Node]) -> bool {
+    let k = path.len() - 1
+    let last_line = checker.line(path[k].location().end())
+    let current = Ref { i: k, sub: .Plain }
+    loop {
+        let .Some(parent) = parent_of(path, current) else { return false }
+        if checker.type_of(path, parent) == .Begin {
+            let siblings = checker.children(path, parent)
+            let .Some(i) = index_among(siblings, range_of(path, current)) else { return false }
+            return i + 1 < siblings.len() && checker.line(siblings[i + 1].location().start()) == last_line
+        }
+        current = parent
+    }
+}
+
+priv fn Checker.autocorrect(checker: Checker, path: [prism.Node], c: Conditional) -> Vec<rn.offense.Edit> needs { rx.Cache } {
+    let edits: Vec<rn.offense.Edit> = []
+    let .Some(body) = rn.shapes.only_statement(c.statements) else { return move edits }
+    let (begin, end) = range(c.node)
+    let replacement = if c.modifier() {
+        checker.block_form(c, body, mut edits)
+    } else {
+        let .Some(keyword) = c.keyword else { return move edits }
+        rn.cops.mixins.statement_modifier.to_modifier_form(keyword, c.predicate, body, checker.parenthesize(path), checker.first_line_comment(path), { b, e => checker.buffer(b, e) })
+    }
+    edits.push(rn.offense.Edit.replace(begin, end, move replacement))
+    edits.sort_by_key { e => (e.begin, e.end) }
+    move edits
+}
+
+/// A too long modifier rewritten as a block, the removals it needs elsewhere
+/// pushed onto `edits`.
+priv fn Checker.block_form(checker: Checker, c: Conditional, body: prism.Node, mut edits: Vec<rn.offense.Edit>) -> Vec<u8> {
+    let raw = checker.source.raw
+    let start = c.node.location().start()
+    let keyword: [u8] = if c.unless { b"unless" } else { b"if" }
+    let indent: Vec<u8> = Vec.filled(checker.col(start), ' ')
+    let (body_begin, body_end) = range(body)
+    let (condition_begin, condition_end) = range(c.predicate)
+    let comment = checker.comments.at(checker.line(start))
+    let heredocs = checker.heredoc_ranges(c.node)
+
+    let head = keyword.to_vec()
+    head.push(' ')
+    head.push_bytes(checker.buffer(condition_begin, condition_end))
+
+    if comment is .Some(comment) && checker.too_long_due_to_comment_after_modifier(start, comment) {
+        let from = comment.begin
+        while from > 0 && (raw[from - 1] == ' ' || raw[from - 1] == '\t') { from -= 1 }
+        while from > 0 && raw[from - 1] == '\n' { from -= 1 }
+        edits.push(rn.offense.Edit.remove(from, comment.end))
+        let out = checker.buffer(comment.begin, comment.end)
+        out.push('\n')
+        out.push_bytes(indent)
+        out.push_bytes(checker.buffer(body_begin, body_end))
+        out.push(' ')
+        out.push_bytes(head)
+        return move out
+    }
+
+    let out = move head
+    if !heredocs.is_empty() {
+        for (b, e) in heredocs { edits.push(rn.shapes.whole_lines_removal(raw, b, e)) }
+        for (b, e) in checker.heredoc_ranges(c.predicate) {
+            out.push('\n')
+            out.push_bytes(checker.buffer(b, e))
+        }
+    }
+    out.push('\n')
+    out.push_bytes(indent)
+    out.push_bytes(b"  ")
+    out.push_bytes(checker.buffer(body_begin, body_end))
+    if !heredocs.is_empty() {
+        for (b, e) in checker.heredoc_ranges(body) {
+            out.push('\n')
+            out.push_bytes(checker.buffer(b, e))
+        }
+    }
+    out.push('\n')
+    out.push_bytes(indent)
+    out.push_bytes(b"end")
+    move out
+}
+
+priv fn Checker.too_long_due_to_comment_after_modifier(checker: Checker, start: u64, comment: rn.directives.comments.Comment) -> bool {
+    let .Some(max) = checker.cop.settings.max else { return false }
+    let source_length = checker.measured_line(checker.line(start)).char_count().to_i64()
+    let comment_length = checker.measured_text(comment.begin, comment.end).char_count().to_i64()
+    source_length - comment_length <= max && max <= source_length
+}
+
+/// The body of a heredoc literal through its terminator, as whole lines (no
+/// final newline).
+priv fn Checker.heredoc_range(checker: Checker, node: prism.Node) -> Option<(u64, u64)> {
+    let heredoc = rn.cops.util.heredoc.heredoc(node)?
+    let close_start = heredoc.closing.start()
+    let start = std.num.min(heredoc.body, close_start)
+    let index = checker.source.line_index()
+    let begin = index.line_start(index.line_of(start))
+    // The end of the terminator's line, before its line break.
+    let raw = checker.source.raw
+    let end = close_start
+    while end < raw.len() && raw[end] != '\n' { end += 1 }
+    if end > close_start && raw[end - 1] == '\r' && end < raw.len() { end -= 1 }
+    .Some((begin, end))
+}
+
+/// `heredoc_ranges_in(node)`: each heredoc's range at or below `root`, minus
+/// those inside another.
+priv fn Checker.heredoc_ranges(checker: Checker, root: prism.Node) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    for id in root.index()..root.end() {
+        let node = root.t.at(id)
+        if id != root.index() && !rn.cops.mixins.statement_modifier.is_on_stack(node) { continue }
+        if checker.heredoc_range(node) is .Some(found) { ranges.push(found) }
+    }
+    [r for r in ranges if !std.slice.any(ranges, { o => inside(r, o) })]
+}
+
+priv fn inside(r: (u64, u64), o: (u64, u64)) -> bool {
+    let score = sign(r.0.to_i64() - o.0.to_i64()) + sign(o.1.to_i64() - r.1.to_i64())
+    score >= (if r.0 == r.1 { 2 } else { 1 })
+}
+
+priv fn sign(x: i64) -> i64 { if x > 0 { 1 } else if x < 0 { -1 } else { 0 } }

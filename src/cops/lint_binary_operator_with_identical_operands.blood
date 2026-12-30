@@ -1,0 +1,62 @@
+namespace rn.cops.lint_binary_operator_with_identical_operands
+
+pub const COP_NAME: str = "Lint/BinaryOperatorWithIdenticalOperands"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintBinaryOperatorWithIdenticalOperands), notes: "0 diffs: spec corpus, corpus (own/default config), edge fixtures (Ruby 2.7 parser_whitequark and 3.4 Prism: complex literal ==, static regexp =~, heredocs, &&/and/||/or); no config options, no autocorrect; Parser node == via util::ParserEq::equal" }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintBinaryOperatorWithIdenticalOperands(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let parser = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .AndNode, .OrNode]) {
+        let .Some(operation) = operation(nodes.node(id), parser.legacy_static_regexp) else { continue }
+        if rn.cops.util.quick_compare.differ(operation.left, operation.right) || !parser.equal(operation.left, operation.right) { continue }
+        let message = "Binary operator `${std.text.from_utf8_lossy(operation.operator)}` has identical operands."
+        offenses.push(rn.offense.Offense.warning(COP_NAME, move message, operation.begin, operation.end))
+    }
+    move offenses
+}
+
+@derive(Copy)
+struct Operation {
+    left: prism.Node
+    operator: [u8]
+    right: prism.Node
+    begin: u64
+    end: u64
+}
+
+priv fn operation(node: prism.Node, legacy_static_regexp: bool) -> Option<Operation> {
+    let location = node.location()
+    if node.as_and_node() is .Some(and_node) {
+        return .Some(Operation { left: and_node.left(), operator: and_node.operator_loc().as_slice(), right: and_node.right(), begin: location.start(), end: location.end() })
+    }
+    if node.as_or_node() is .Some(or_node) {
+        return .Some(Operation { left: or_node.left(), operator: or_node.operator_loc().as_slice(), right: or_node.right(), begin: location.start(), end: location.end() })
+    }
+    let call = node.as_call_node()?
+    let operator = call.name().as_slice()
+    if !is_operator(operator) || call.is_safe_navigation() { return .None }
+    let left = call.receiver()?
+    let right = call.arguments()?.arguments().first()?
+    // Only the infix form is a `match_with_lvasgn`; `/a/.=~(/a/)` stays a `send`.
+    if operator == b"=~" && call.call_operator_loc().is_none() && rn.shapes.static_regexp(left, legacy_static_regexp) { return .None }
+    let (begin, end) = rn.shapes.send_range(call)
+    .Some(Operation { left, operator, right, begin, end })
+}
+
+priv fn is_operator(name: [u8]) -> bool {
+    match name.len() {
+        1 => name == b">" || name == b"<" || name == b"|" || name == b"^"
+        2 => name == b"==" || name == b"!=" || name == b"=~" || name == b">=" || name == b"<="
+        3 => name == b"===" || name == b"<=>"
+        _ => false
+    }
+}

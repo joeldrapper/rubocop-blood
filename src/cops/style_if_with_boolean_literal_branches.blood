@@ -1,0 +1,182 @@
+namespace rn.cops.style_if_with_boolean_literal_branches
+
+pub const COP_NAME: str = "Style/IfWithBooleanLiteralBranches"
+
+pub const MSG_FOR_ELSIF: str = "Use `else` instead of redundant `elsif` with boolean literal branches."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleIfWithBooleanLiteralBranches), notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (70 offenses), AllowedMethods variants (default, [], operators/predicates/`!`) on the default repos, -a/-A on the repos and the spec mini corpus, edge cases (elsif single/multiple/nested, unless, ternaries, `&.`, blocks/numblock/itblock/`&blk`, `!!`/`not not`, and/or/parens, heredoc conditions, comments, CRLF, ISO-8859-1, Shift_JIS); quirks kept: `(a; b)` checks only `a`, `&&` checks only its rhs, an `if` that is a direct child of an `elsif` is skipped" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let allowed = match rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options) {
+        .Ok(allowed) => allowed
+        .Err(error) => return .Err(error)
+    }
+    let names = [std.bytes.of_str(name) for name in allowed.methods()]
+    .Ok(.StyleIfWithBooleanLiteralBranches(Box.new(Configured { allowed: move names })))
+}
+
+pub struct Configured {
+    allowed: Vec<Vec<u8>>
+}
+
+/// An `if`, `unless` or ternary as Parser has it.
+struct Conditional {
+    /// The Parser node's range.
+    begin: u64
+    end: u64
+    condition: prism.Node
+    /// Parser's `if_branch` (the body of an `unless`) and the `else` branch,
+    /// when they are one node.
+    body: Option<prism.Node>
+    other: Option<prism.Node>
+    /// `None` for a ternary.
+    keyword: Option<prism.Location>
+    unless: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    // The ranges of the `if`-type nodes whose Parser parent is an `elsif`.
+    let elsif_children: Set<(u64, u64)> = Set.new()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        let node = nodes.node(id)
+        let .Some(conditional) = Conditional.of(node) else { continue }
+        if conditional.is_elsif() && node.as_if_node() is .Some(elsif) { mark_children(elsif, mut elsif_children) }
+        if elsif_children.contains((conditional.begin, conditional.end)) { continue }
+        if cop.check(conditional, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Conditional.of(node: prism.Node) -> Option<Conditional> {
+    let location = node.location()
+    let (begin, end) = (location.start(), location.end())
+    if node.as_unless_node() is .Some(conditional) {
+        let other = match conditional.else_clause() {
+            .Some(clause) => rn.shapes.only_statement(clause.statements())
+            .None => Option<prism.Node>.None
+        }
+        return .Some(Conditional {
+            begin, end, condition: conditional.predicate(), body: rn.shapes.only_statement(conditional.statements()), other,
+            keyword: .Some(conditional.unless_keyword_loc()), unless: true,
+        })
+    }
+    let conditional = node.as_if_node()?
+    let found = Conditional {
+        begin, end, condition: conditional.predicate(), body: rn.shapes.only_statement(conditional.statements()),
+        other: else_branch(conditional), keyword: conditional.if_keyword_loc(), unless: false,
+    }
+    // An `elsif`'s Parser range ends with the else branch (or the body).
+    if found.is_elsif() && found.other is .Some(last) { found.end = last.location().end() }
+    .Some(found)
+}
+
+priv fn Conditional.is_elsif(conditional: Conditional) -> bool {
+    conditional.keyword is .Some(keyword) && keyword.as_slice() == b"elsif"
+}
+
+priv fn else_branch(conditional: prism.IfNode) -> Option<prism.Node> {
+    rn.shapes.only_statement(conditional.subsequent()?.as_else_node()?.statements())
+}
+
+
+/// Records the `if`-type nodes whose Parser parent is the `elsif` node.
+priv fn mark_children(node: prism.IfNode, mut children: Set<(u64, u64)>) {
+    mark(node.predicate(), mut children)
+    if rn.shapes.only_statement(node.statements()) is .Some(body) { mark(body, mut children) }
+    let .Some(subsequent) = node.subsequent() else { return }
+    if subsequent.as_else_node() is .Some(clause) {
+        if rn.shapes.only_statement(clause.statements()) is .Some(other) { mark(other, mut children) }
+    } else {
+        mark(subsequent, mut children)
+    }
+}
+
+priv fn mark(node: prism.Node, mut children: Set<(u64, u64)>) {
+    if Conditional.of(node) is .Some(conditional) { let _ = children.insert((conditional.begin, conditional.end)) }
+}
+
+priv fn boolean(node: Option<prism.Node>) -> Option<bool> {
+    match node?.kind() {
+        .TrueNode => .Some(true)
+        .FalseNode => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn Configured.check(cop: Configured, conditional: Conditional, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let body_value = boolean(conditional.body)?
+    let other_value = boolean(conditional.other)?
+    if body_value == other_value || !cop.returns_boolean(conditional.condition) { return .None }
+    let elsif = conditional.is_elsif()
+    let (begin, end) = (conditional.begin, conditional.end)
+    let (from, to, message) = match conditional.keyword {
+        .None => (conditional.condition.location().end(), end, "Remove redundant ternary operator with boolean literal branches.")
+        .Some(keyword) => {
+            let message = if elsif {
+                MSG_FOR_ELSIF.clone()
+            } else {
+                "Remove redundant `${std.text.from_utf8_lossy(keyword.as_slice())}` with boolean literal branches."
+            }
+            (keyword.start(), keyword.end(), move message)
+        }
+    }
+    // `opposite_condition?`
+    let opposite = if conditional.unless { body_value } else { !body_value }
+    let replacement = replacement(conditional.condition, opposite, source)
+    let offense = rn.offense.Offense.new(COP_NAME, move message, from, to)
+    if !elsif { return .Some(offense.corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))])) }
+    let column = rn.cops.util.column(source, conditional.body?.location().start())
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.insert_before(begin, end, "else\n")
+    let _ = corrector.replace(begin, end, "${std.text.repeat(" ", column)}${replacement}")
+    .Some(offense.corrected_with(move corrector))
+}
+
+/// `return_boolean_value?`
+priv fn Configured.returns_boolean(cop: Configured, condition: prism.Node) -> bool {
+    match condition.kind() {
+        // Only the first of `(a; b)` is looked at.
+        .ParenthesesNode => {
+            let .Some(parentheses) = condition.as_parentheses_node() else { return false }
+            let .Some(body) = parentheses.body() else { return false }
+            let .Some(statements) = body.as_statements_node() else { return cop.returns_boolean(body) }
+            statements.body().first() is .Some(first) && cop.returns_boolean(first)
+        }
+        .OrNode => condition.as_or_node() is .Some(either) && cop.returns_boolean(either.left()) && cop.returns_boolean(either.right())
+        // Only the right side of an `and`.
+        .AndNode => condition.as_and_node() is .Some(both) && cop.returns_boolean(both.right())
+        _ => cop.assumes_boolean(condition)
+    }
+}
+
+priv fn Configured.assumes_boolean(cop: Configured, condition: prism.Node) -> bool {
+    let .Some(call) = rn.shapes.plain_send(condition) else { return false }
+    let name = call.name().as_slice()
+    if cop.allowed.any({ allowed => allowed[..] == name }) { return false }
+    rn.cops.util.expression.is_comparison(name) || std.bytes.ends_with(name, b"?") || is_double_negative(call)
+}
+
+
+/// `(send (send _ :!) :!)`
+priv fn is_double_negative(call: prism.CallNode) -> bool {
+    if !is_negation(call) { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    rn.shapes.plain_send(receiver) is .Some(inner) && is_negation(inner)
+}
+
+priv fn is_negation(call: prism.CallNode) -> bool { call.name().as_slice() == b"!" && rn.cops.util.arguments.count(call) == 0 }
+
+/// `replacement_condition`
+priv fn replacement(condition: prism.Node, opposite: bool, source: rn.source.SourceFile) -> str {
+    let text = source.text(condition.location().start(), condition.location().end())
+    if !opposite { return text.clone() }
+    let wrap = match condition.kind() {
+        .AndNode | .OrNode => true
+        _ => rn.shapes.plain_send(condition) is .Some(call) && rn.cops.util.expression.is_comparison(call.name().as_slice())
+    }
+    if wrap { "!(${text})" } else { "!${text}" }
+}

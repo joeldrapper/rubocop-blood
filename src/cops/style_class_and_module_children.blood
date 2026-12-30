@@ -1,0 +1,422 @@
+namespace rn.cops.style_class_and_module_children
+
+pub const COP_NAME: str = "Style/ClassAndModuleChildren"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleClassAndModuleChildren), notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; every EnforcedStyle / EnforcedStyleForClasses / EnforcedStyleForModules combination on the default repos and spec corpus; `UseProjectIndex` goes to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    if config.is_on_for_all_cops("UseProjectIndex") { return .Err("UseProjectIndex") }
+    let .Some(style) = options.get("EnforcedStyle") else { return .Err("no EnforcedStyle") }
+    let style = style_of(style)?
+    .Ok(.StyleClassAndModuleChildren(Box.new(Configured {
+        classes: style_or(options, "EnforcedStyleForClasses", style)?,
+        modules: style_or(options, "EnforcedStyleForModules", style)?,
+        width: rn.cops.util.options.indentation_width(options, config)?,
+        blanks: rn.cops.mixins.alignment.blanks_with_tabs(config)?,
+    })))
+}
+
+priv fn style_or(options: rn.config.config.CopConfig, name: str, default: Style) -> Result<Style, str> {
+    match options.get(name) {
+        .None | .Some(.Nil) => .Ok(default)
+        .Some(value) => style_of(value)
+    }
+}
+
+priv fn style_of(value: rn.config.value.Value) -> Result<Style, str> {
+    match value {
+        .Str(name) | .Sym(name) if name == "nested" => .Ok(Style.Nested)
+        .Str(name) | .Sym(name) if name == "compact" => .Ok(Style.Compact)
+        _ => .Err("unsupported style ${value.to_s()}")
+    }
+}
+
+@derive(Copy, Eq)
+enum Style {
+    Nested
+    Compact
+}
+
+@derive(Copy)
+pub struct Configured {
+    classes: Style
+    modules: Style
+    /// `configured_indentation_width`.
+    width: u64
+    /// What `AlignmentCorrector` goes by.
+    blanks: rn.cops.util.alignment_corrector.Blanks
+}
+
+priv fn Configured.style_for(cop: Configured, is_class: bool) -> Style { if is_class { cop.classes } else { cop.modules } }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    // The definitions that `ignore_node` was called on.
+    let compacted: Vec<u32> = []
+    let shifter = rn.cops.util.alignment_corrector.Shifter.new(file, cop.blanks)
+    for id in nodes.ids_of_any([.ClassNode, .ModuleNode]) {
+        let .Some(def) = definition(nodes.node(id)) else { continue }
+        let style = cop.style_for(def.is_class)
+        if style == .Compact && def.superclass.is_some() || !is_constant_name(def.name) || is_only_child(nodes, id) { continue }
+        let range = def.name.location()
+        // Upstream runs its corrector, `ignore_node` and all, only where no
+        // directive disables the cop.
+        let is_enabled = file.enabled_lines(COP_NAME, range.start(), range.end())
+        let edits: Vec<rn.offense.Edit> = []
+        let message: str = ""
+        if style == .Nested {
+            let .Some(path) = def.name.as_constant_path_node() else { continue }
+            message = "Use nested module/class definitions instead of compact style."
+            if is_enabled { cop.nest(file, id, def, path, mut edits) }
+        } else {
+            let .Some(inner) = only_child(def) else { continue }
+            message = "Use compact module/class definition instead of nested style."
+            if is_enabled && cop.style_for(inner.is_class) == .Compact && !nodes.ancestors(id).any({ ancestor => compacted.contains(ancestor) }) {
+                compacted.push(id)
+                cop.compact(file, def, inner, mut shifter, mut edits)
+            }
+        }
+        let offense = rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end())
+        offenses.push(if edits.is_empty() { move offense } else { (move offense).corrected_by(move edits) })
+    }
+    move offenses
+}
+
+/// A `class` or `module`.
+@derive(Copy)
+struct Definition {
+    is_class: bool
+    keyword: prism.Location
+    name: prism.Node
+    superclass: Option<prism.Node>
+    body: Option<prism.Node>
+    end_keyword: prism.Location
+}
+
+priv fn definition(node: prism.Node) -> Option<Definition> {
+    if node.as_class_node() is .Some(class) {
+        return .Some(Definition { is_class: true, keyword: class.class_keyword_loc(), name: class.constant_path(), superclass: class.superclass(), body: class.body(), end_keyword: class.end_keyword_loc() })
+    }
+    let module = node.as_module_node()?
+    .Some(Definition { is_class: false, keyword: module.module_keyword_loc(), name: module.constant_path(), superclass: .None, body: module.body(), end_keyword: module.end_keyword_loc() })
+}
+
+/// The definition that is all of this one's body (`needs_compacting?`).
+priv fn only_child(def: Definition) -> Option<Definition> {
+    let body = def.body?.as_statements_node()?.body()
+    if body.len() == 1 { definition(body.at(0)) } else { .None }
+}
+
+/// Whether the definition is all of the body of another
+/// (`node.parent&.type?(:class, :module)`).
+priv fn is_only_child(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    let .Some(statements) = parent.as_statements_node() else { return false }
+    statements.body().len() == 1 && nodes.parent_node(parent.index()) is .Some(outer) && outer.kind() is .ClassNode | .ModuleNode
+}
+
+/// Whether a definition's name is neither `::Foo` nor below something other than
+/// a constant, as `foo::Bar` is.
+priv fn is_constant_name(name: prism.Node) -> bool {
+    let .Some(path) = name.as_constant_path_node() else { return true }
+    path.parent() is .Some(namespace_node) && is_constant(namespace_node)
+}
+
+/// `const_namespace?`
+priv fn is_constant(node: prism.Node) -> bool {
+    if node.kind() == .ConstantReadNode { return true }
+    let .Some(path) = node.as_constant_path_node() else { return false }
+    match path.parent() {
+        .Some(parent) => is_constant(parent)
+        .None => true
+    }
+}
+
+/// `nest_definition`: `class A::B` becomes `module A` around `class B`.
+priv fn Configured.nest(cop: Configured, file: rn.cops.FileContext, id: u32, def: Definition, path: prism.ConstantPathNode, mut edits: Vec<rn.offense.Edit>) {
+    let .Some(namespace_node) = path.parent() else { return }
+    let is_class = is_known_class(file.nodes(), id, namespace_node)
+    if cop.style_for(is_class) == .Compact { return }
+    let source = file.source
+    let begin = def.keyword.start()
+    let leading = leading_space(source, begin)
+    let padding: Vec<u8> = Vec.filled(rn.cops.util.column(source, begin) + cop.width, ' ')
+    padding.push_bytes(leading)
+
+    let keyword: str = if is_class { "class" } else { "module" }
+    edits.push(rn.offense.Edit.replace(begin, def.keyword.end(), std.bytes.of_str(keyword)))
+
+    let split = b"\n".to_vec()
+    split.push_bytes(padding)
+    split.push_bytes(def.keyword.as_slice())
+    split.push(' ')
+    let delimiter = path.delimiter_loc()
+    edits.push(rn.offense.Edit.replace(delimiter.start(), delimiter.end(), move split))
+
+    // The padding without the first run of as many spaces as there are before the
+    // `end`, which stay where they are.
+    let present: Vec<u8> = Vec.filled(rn.cops.util.column(source, def.end_keyword.start()), ' ')
+    let at = std.bytes.find(padding, 0, padding.len(), present)
+    let ends: Vec<u8> = padding[..at].to_vec()
+    if at < padding.len() { ends.push_bytes(padding[at + present.len()..]) }
+    ends.push_str("end\n")
+    ends.push_bytes(leading)
+    ends.push_str("end")
+    edits.push(rn.offense.Edit.replace(def.end_keyword.start(), def.end_keyword.end(), move ends))
+}
+
+/// `node.source_range.source_line[/\A\s*/]`
+priv fn leading_space(source: rn.source.SourceFile, at: u64) -> [u8] {
+    let begin = rn.cops.util.line_start_of(source, at)
+    let end = begin
+    while end < at && rn.cops.util.is_space(source.raw[end]) { end += 1 }
+    source.raw[begin..end]
+}
+
+/// `heuristic_namespace_keyword`: whether a `class` with the name of the
+/// namespace is defined in the node before the definition `id`.
+priv fn is_known_class(nodes: rn.cops.nodes.NodeIndex, id: u32, name: prism.Node) -> bool {
+    let (from, to) = left_sibling(nodes, id)
+    for at in from..to {
+        if nodes.node(at).as_class_node() is .Some(class) && is_same_constant(class.constant_path(), name) { return true }
+    }
+    false
+}
+
+/// Parser's `==` for constants.
+priv fn is_same_constant(a: prism.Node, b: prism.Node) -> bool {
+    if a.as_constant_read_node() is .Some(a) { return b.as_constant_read_node() is .Some(b) && a.name().as_slice() == b.name().as_slice() }
+    let (.Some(a), .Some(b)) = (a.as_constant_path_node(), b.as_constant_path_node()) else { return false }
+    let (.Some(a_name), .Some(b_name)) = (a.name(), b.name()) else { return false }
+    if a_name.as_slice() != b_name.as_slice() { return false }
+    match (a.parent(), b.parent()) {
+        (.None, .None) => true
+        (.Some(a), .Some(b)) => is_same_constant(a, b)
+        _ => false
+    }
+}
+
+/// The ids of all that Parser's `node.left_sibling` holds: none if there is no
+/// such node.
+priv fn left_sibling(nodes: rn.cops.nodes.NodeIndex, id: u32) -> (u32, u32) {
+    let nothing: (u32, u32) = (0, 0)
+    let .Some(parent) = nodes.parent_node(id) else { return nothing }
+    let .Some(statements) = parent.as_statements_node() else { return nothing }
+    if statements.body().len() > 1 {
+        return match statements.body().find({ node => node.end() == id }) {
+            .Some(before) => (before.index(), id)
+            .None => nothing
+        }
+    }
+    let .Some(owner) = nodes.parent_node(parent.index()) else { return nothing }
+    let before = left_sibling_in(owner)
+    if owner.kind() is .ElseNode | .EnsureNode {
+        let .Some(outer) = nodes.parent_node(owner.index()) else { return nothing }
+        if owner.kind() == .ElseNode {
+            before = left_sibling_of_else(outer)
+        } else if outer.kind() == .BeginNode {
+            // The `rescue` it follows, with all in it.
+            return (outer.index() + 1, owner.index())
+        }
+    }
+    match before {
+        .Some(node) => (node.index(), node.end())
+        .None => nothing
+    }
+}
+
+/// What comes before the only statement of `owner`.
+priv fn left_sibling_in(owner: prism.Node) -> Option<prism.Node> {
+    match owner.kind() {
+        .IfNode => .Some(owner.as_if_node()?.predicate())
+        // `(if condition else_body body)`
+        .UnlessNode => .Some(owner.as_unless_node()?.else_clause()?.statements()?.as_node())
+        .WhileNode => .Some(owner.as_while_node()?.predicate())
+        .UntilNode => .Some(owner.as_until_node()?.predicate())
+        .WhenNode => owner.as_when_node()?.conditions().last()
+        .ForNode => .Some(owner.as_for_node()?.collection())
+        .SingletonClassNode => .Some(owner.as_singleton_class_node()?.expression())
+        .RescueNode => owner.as_rescue_node()?.reference()
+        .BlockNode => owner.as_block_node()?.parameters()
+        .LambdaNode => owner.as_lambda_node()?.parameters()
+        .DefNode => .Some(owner.as_def_node()?.parameters()?.as_node())
+        _ => .None
+    }
+}
+
+/// What comes before the only statement of the `else` of `owner`.
+priv fn left_sibling_of_else(owner: prism.Node) -> Option<prism.Node> {
+    match owner.kind() {
+        .IfNode => .Some(owner.as_if_node()?.statements()?.as_node())
+        .UnlessNode => .Some(owner.as_unless_node()?.predicate())
+        .CaseNode => owner.as_case_node()?.conditions().last()
+        .CaseMatchNode => owner.as_case_match_node()?.conditions().last()
+        .BeginNode => {
+            let begin = owner.as_begin_node()?
+            let .Some(last) = begin.rescue_clause() else { return .Some(begin.statements()?.as_node()) }
+            while last.subsequent() is .Some(next) { last = next }
+            .Some(last.as_node())
+        }
+        _ => .None
+    }
+}
+
+/// `compact_definition`: `module A` around `class B` becomes `class A::B`.
+priv fn Configured.compact(cop: Configured, file: rn.cops.FileContext, def: Definition, inner: Definition, mut shifter: rn.cops.util.alignment_corrector.Shifter, mut edits: Vec<rn.offense.Edit>) {
+    let source = file.source
+    let text = comments_before(file, def, inner)
+    text.push_str(if inner.is_class { "class " } else { "module " })
+    push_constant(source, def.name, mut text)
+    text.push_str("::")
+    push_constant(source, inner.name, mut text)
+    edits.push(rn.offense.Edit.replace(def.keyword.start(), inner.name.location().end(), move text))
+    cop.unindent(file, def, inner, mut shifter, mut edits)
+    edits.push(end_removal(source, inner.end_keyword))
+}
+
+/// `const_name`, as Parser's buffer has it. It is empty for what is no constant.
+priv fn push_constant(source: rn.source.SourceFile, node: prism.Node, mut out: Vec<u8>) {
+    let name = node.location()
+    if node.as_constant_path_node() is .Some(path) {
+        if path.parent() is .Some(parent) {
+            push_constant(source, parent, mut out)
+            out.push_str("::")
+        }
+        name = path.name_loc()
+    } else if node.kind() != .ConstantReadNode { return }
+    source.buffer_bytes(name.start(), name.end(), mut out)
+}
+
+/// The lines of `processed_source.ast_with_comments[node.body]`. Parser's
+/// associator gives the inner definition the comments between it and the line
+/// of the outer name, and those in it after its last child or on its last line.
+priv fn comments_before(file: rn.cops.FileContext, def: Definition, inner: Definition) -> Vec<u8> {
+    let source = file.source
+    let name_end = def.name.location().end()
+    let name_line = rn.cops.util.line0(source, name_end)
+    let inner_end = inner.end_keyword.end()
+    let inner_line = rn.cops.util.line0(source, inner_end)
+    let child_end = if inner.body is .Some(body) { body_end(body) } else if inner.superclass is .Some(superclass) { superclass.location().end() } else { inner.name.location().end() }
+    let child_line = rn.cops.util.line0(source, child_end)
+    let text: Vec<u8> = []
+    let comments = file.parse.comments()
+    for i in rn.cops.mixins.comment_association.directives(file.parse)..comments.len() {
+        let comment = comments[i].location()
+        if comment.start() < name_end { continue }
+        if comment.start() > inner_end && rn.cops.util.line0(source, comment.start()) > inner_line { break }
+        let line = rn.cops.util.line0(source, comment.start())
+        let is_before = comment.end() <= inner.keyword.start()
+        let is_last = comment.start() >= child_end && line != child_line && (comment.end() <= inner_end || line == inner_line)
+        if line == name_line || !is_before && !is_last { continue }
+        source.buffer_bytes(comment.start(), comment.end(), mut text)
+        while text[..].ends_with(b"\r") { let _ = text.try_pop() }
+        text.push('\n')
+    }
+    move text
+}
+
+/// Where Parser's node for the body of a definition ends.
+priv fn body_end(body: prism.Node) -> u64 {
+    let .Some(begin) = body.as_begin_node() else { return body.location().end() }
+    if begin.ensure_clause() is .Some(ensure) { return clause_end(ensure.statements(), ensure.ensure_keyword_loc()) }
+    if begin.else_clause() is .Some(clause) { return clause_end(clause.statements(), clause.else_keyword_loc()) }
+    let .Some(last) = begin.rescue_clause() else { return clause_end(begin.statements(), body.location()) }
+    while last.subsequent() is .Some(next) { last = next }
+    if last.statements() is .Some(statements) { return statements.location().end() }
+    if last.reference() is .Some(reference) { return reference.location().end() }
+    if last.exceptions().last() is .Some(exception) { return exception.location().end() }
+    last.keyword_loc().end()
+}
+
+priv fn clause_end(statements: Option<prism.StatementsNode>, otherwise: prism.Location) -> u64 {
+    match statements {
+        .Some(statements) => statements.location().end()
+        .None => otherwise.end()
+    }
+}
+
+/// Where Parser's node for the body of a definition starts.
+priv fn body_start(body: prism.Node) -> Option<u64> {
+    let .Some(begin) = body.as_begin_node() else { return .Some(body.location().start()) }
+    if begin.statements() is .Some(statements) { return .Some(statements.location().start()) }
+    if begin.rescue_clause() is .Some(clause) { return .Some(clause.location().start()) }
+    if begin.else_clause() is .Some(clause) { return .Some(clause.location().start()) }
+    .Some(begin.ensure_clause()?.location().start())
+}
+
+/// `unindent`: moves the inner body to where the compact definition has it.
+priv fn Configured.unindent(cop: Configured, file: rn.cops.FileContext, def: Definition, inner: Definition, mut shifter: rn.cops.util.alignment_corrector.Shifter, mut edits: Vec<rn.offense.Edit>) {
+    let source = file.source
+    let .Some(body) = inner.body else { return }
+    let .Some(start) = body_start(body) else { return }
+    let delta = cop.indentation_size(source, def.keyword.start()) + cop.width.to_i64() - cop.indentation_size(source, start)
+    if delta >= 0 { return }
+    let first = rn.cops.util.line0(source, inner.name.location().start()) + 1
+    let last = rn.cops.util.line0(source, inner.end_keyword.start())
+    if first >= last { return }
+    let lines = source.line_index()
+    let begin = lines.line_start(first)
+    let end = rn.cops.util.line_end_of(source.raw, lines.line_start(last - 1))
+    for edit in move shifter.shift_range(begin, end, delta) { edits.push(move edit) }
+}
+
+/// `spaces_size(leading_spaces(node))`
+priv fn Configured.indentation_size(cop: Configured, source: rn.source.SourceFile, at: u64) -> i64 {
+    let size: u64 = 0
+    for b in leading_space(source, at) { size += if b == '\t' { cop.width } else { 1 } }
+    size.to_i64()
+}
+
+/// `remove_end`: the `end` of the inner definition, with its line if it starts
+/// one, else with a `;` before it.
+priv fn end_removal(source: rn.source.SourceFile, keyword: prism.Location) -> rn.offense.Edit {
+    let src = source.raw
+    let (begin, end) = (keyword.start(), keyword.end())
+    if rn.cops.util.begins_its_line(source, begin) {
+        // Upstream takes one more character, whichever it is.
+        let after = end
+        if after < src.len() { after += if src[after..].starts_with(b"\r\n") { 2 } else { character_len(src[after]) } }
+        return rn.offense.Edit.remove(rn.cops.util.line_start_of(source, begin), std.num.min(after, src.len()))
+    }
+    if std.bytes.find(src, 0, src.len(), b"\r\n") < src.len() { return rn.offense.Edit.remove(misplaced_begin(source, begin), end) }
+    while begin > 0 && src[begin - 1] == ' ' { begin -= 1 }
+    if begin > 0 && src[begin - 1] == ';' { begin -= 1 }
+    rn.offense.Edit.remove(begin, end)
+}
+
+/// `inline_end_range` in a file with CRLFs: upstream looks for the `;` with a
+/// position in the buffer, where a CRLF is one character, in the raw source,
+/// where it is two.
+priv fn misplaced_begin(source: rn.source.SourceFile, keyword: u64) -> u64 {
+    let starts = character_starts(source)
+    let at = source.line_index().char_offset(keyword)
+    while at > 0 && at <= starts.len() && source.raw[starts[at - 1]] == ' ' { at -= 1 }
+    if at > 0 && at <= starts.len() && source.raw[starts[at - 1]] == ';' { at -= 1 }
+    rn.cops.util.byte_at_char(source, at)
+}
+
+/// Where each character of `processed_source.raw_source` starts. The string is
+/// in the source's encoding, and each byte of a broken UTF-8 sequence is a
+/// character to Ruby.
+priv fn character_starts(source: rn.source.SourceFile) -> Vec<u64> {
+    let src = source.raw
+    let is_utf8 = source.encoding().name == "UTF-8"
+    let starts: Vec<u64> = Vec.with_capacity(src.len())
+    let at: u64 = 0
+    while at < src.len() {
+        starts.push(at)
+        if is_utf8 {
+            let len = character_len(src[at])
+            at += if at + len <= src.len() && std.bytes.is_valid_utf8(src[at..at + len]) { len } else { 1 }
+        } else {
+            at += source.char_len_at(src, at)
+        }
+    }
+    move starts
+}
+
+/// The length of the UTF-8 sequence that starts with `b`.
+priv fn character_len(b: u8) -> u64 { if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 } }

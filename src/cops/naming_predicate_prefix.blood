@@ -1,0 +1,228 @@
+namespace rn.cops.naming_predicate_prefix
+
+pub const COP_NAME: str = "Naming/PredicatePrefix"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingPredicatePrefix), notes: "zero diffs (all confirmed native with no Ruby worker): spec corpus (12), 10 real-world runs (own and default config, 2237), NamePrefix/ForbiddenPrefixes (incl. regexp metacharacters and an empty prefix, 86683), AllowedMethods plus deprecated IgnoredMethods/ExcludedMethods, MethodDefinitionMacros as an array and as a string (substring test), UseSorbetSigs variants, adversarial sig/left-sibling shapes (flip-flops, pattern guards, case/when, rescue/ensure, call/array/hash/return arguments) with `_1`/`it` sigs at target Ruby 2.6/2.7/3.3/3.4 under whitequark and parser_prism, and macro symbols that are Parser dsyms (multiline, empty) or carry escapes in UTF-8, ISO-8859-1, EUC-JP and binary files (with non-ASCII AllowedMethods, both engines); no autocorrect; misconfigured ForbiddenPrefixes and UseProjectIndex go to the bridge" }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    if config.is_on_for_all_cops("UseProjectIndex") { return .Err("AllCops: UseProjectIndex") }
+    let names = string_list(options, "NamePrefix")?
+    let forbidden = string_list(options, "ForbiddenPrefixes")?
+    // `validate_config` raises.
+    for prefix in forbidden {
+        if !names.contains(prefix) { return .Err("ForbiddenPrefixes ${prefix} not in NamePrefix") }
+    }
+    let prefixes: Vec<Prefix> = []
+    for text in names {
+        let .Ok(regexp) = rx.compile("^${text}[^0-9]", 0) else { return .Err("invalid NamePrefix ${text}") }
+        prefixes.push(Prefix { text: text.clone(), regexp, forbidden: forbidden.contains(text) })
+    }
+    let prism_engine = config.parser_engine() == "parser_prism"
+    .Ok(.NamingPredicatePrefix(Box.new(Configured {
+        prefixes,
+        macros: Macros.from_config(options)?,
+        use_sorbet_sigs: options.is_on("UseSorbetSigs"),
+        allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?,
+        numblock: prism_engine || config.target_ruby_version() >= 2.7,
+        itblock: config.it_block(),
+        binary_utf8_escapes: !prism_engine,
+    })))
+}
+
+/// An array of strings, or `Err` for anything else.
+priv fn string_list(options: rn.config.config.CopConfig, key: str) -> Result<Vec<str>, str> {
+    let .Some(.Array(values)) = options.get(key) else { return .Err("${key} is not an array") }
+    let strings: Vec<str> = []
+    for value in values {
+        let .Str(string) = value else { return .Err("${key} item ${value.inspect()}") }
+        strings.push(string.clone())
+    }
+    .Ok(move strings)
+}
+
+struct Prefix {
+    text: str
+    /// `/^#{prefix}[^0-9]/`.
+    regexp: rx.Regex
+    /// Listed in `ForbiddenPrefixes`.
+    forbidden: bool
+}
+
+/// `cop_config['MethodDefinitionMacros']`, whose `include?(name)` is
+/// element equality for an array and a substring test for a string.
+enum Macros {
+    List(Vec<str>)
+    Substring(str)
+}
+
+priv fn Macros.from_config(options: rn.config.config.CopConfig) -> Result<Macros, str> {
+    match options.get("MethodDefinitionMacros") {
+        .Some(.Array(values)) => {
+            let names: Vec<str> = []
+            for value in values {
+                if value is .Str(name) { names.push(name.clone()) }
+            }
+            .Ok(.List(move names))
+        }
+        .Some(.Str(names)) => .Ok(.Substring(names.clone()))
+        // A hash's key test or nil's `NoMethodError`.
+        _ => .Err("MethodDefinitionMacros is neither an array nor a string")
+    }
+}
+
+priv fn Macros.include(macros: Macros, name: str) -> bool {
+    match macros {
+        .List(names) => names.any({ macro => macro == name })
+        .Substring(names) => names.contains(name)
+    }
+}
+
+pub struct Configured {
+    prefixes: Vec<Prefix>
+    macros: Macros
+    use_sorbet_sigs: bool
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    /// Parser builds `numblock`s (whitequark from target Ruby 2.7; Prism's
+    /// translation always, as it needs 3.3+).
+    numblock: bool
+    /// Parser builds `itblock`s: only Prism's translation, from target Ruby
+    /// 3.4 (whitequark's Ruby34 keeps `it` a method call).
+    itblock: bool
+    /// whitequark's Parser makes a symbol with a `\u` escape UTF-8 in a
+    /// binary file; Prism's translation keeps it binary.
+    binary_utf8_escapes: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rx.Cache } {
+    cop.check(file.nodes(), file.source)
+}
+
+fn Configured.check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile) -> Vec<rn.offense.Offense> needs { prism.C, rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, node) in nodes.of(.DefNode) {
+        if node.as_def_node() is .Some(def)
+            && cop.check_def(def, source) is .Some(offense)
+            && (!cop.use_sorbet_sigs || cop.returns_boolean(nodes, id)) {
+            offenses.push(move offense)
+        }
+    }
+    for (_, call) in nodes.calls() {
+        if cop.check_macro(call, source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_def`. Parser's `method_name` is the name token (`~@`, `!@`), which
+/// Prism's `name` normalizes (`~`, `!`).
+priv fn Configured.check_def(cop: Configured, def: prism.DefNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    let selector = def.name_loc()
+    cop.check_name(source.decode_bytes(selector.as_slice()), selector, source.encoding().is_binary())
+}
+
+/// `on_send`, for `define_method(:name)` and the other macros.
+priv fn Configured.check_macro(cop: Configured, call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { prism.C, rx.Cache } {
+    if call.receiver().is_some() { return .None }
+    let argument = call.arguments()?.arguments().first()?
+    let symbol = argument.as_symbol_node()?
+    if !cop.macros.include(source.decode_bytes(call.name().as_slice())) || rn.cops.util.parser_literal.is_dsym(symbol) { return .None }
+    let name = std.text.from_utf8_lossy(rn.cops.util.parser_literal.literal_value(argument, symbol.unescaped(), source))
+    let utf8 = symbol.is_forced_utf8_encoding() && cop.binary_utf8_escapes
+    cop.check_name(name, argument.location(), source.encoding().is_binary() && !utf8)
+}
+
+/// Reports the first prefix the name should not have. A `binary` name is an
+/// ASCII-8BIT string, which equals no non-ASCII (UTF-8) entry of
+/// `AllowedMethods`.
+priv fn Configured.check_name(cop: Configured, name: str, location: prism.Location, binary: bool) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    for prefix in cop.prefixes {
+        // `allowed_method_name?`
+        if !name.starts_with(prefix.text) || name.ends_with("=") || !prefix.regexp.is_match(name) { continue }
+        let expected = prefix.expected_name(name)
+        if name == expected || (cop.allowed.allowed_method(name) && !(binary && !name.is_ascii())) { continue }
+        return .Some(rn.offense.Offense.new(COP_NAME, "Rename `${name}` to `${expected}`.", location.start(), location.end()))
+    }
+    .None
+}
+
+/// `expected_name(method_name, prefix)`, for a name that starts with it.
+priv fn Prefix.expected_name(prefix: Prefix, name: str) -> str {
+    let expected = if prefix.forbidden { name[prefix.text.len()..].clone() } else { name.clone() }
+    if !name.ends_with("?") { expected.push("?") }
+    move expected
+}
+
+/// `sorbet_sig?(node, return_type: 'T::Boolean')`: whether the node to the
+/// left of the `def` is `sig { returns(T::Boolean) }`.
+priv fn Configured.returns_boolean(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    left_sibling(nodes, id) is .Some(node) && cop.sig_return_type(node) is .Some(type_) && type_.location().as_slice() == b"T::Boolean"
+}
+
+/// `sorbet_return_type`: the argument of `returns` in a `sig` block.
+priv fn Configured.sig_return_type(cop: Configured, node: prism.Node) -> Option<prism.Node> {
+    let sig = node.as_call_node()?
+    if sig.name().as_slice() != b"sig" || sig.receiver().is_some() || sig.arguments().is_some() { return .None }
+    let block = rn.shapes.literal_block(sig)?
+    // Below the Ruby versions that introduced them, `_1` and `it` are
+    // ordinary method calls.
+    let plain = rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.numblock, cop.itblock)
+    if !plain { return .None }
+    let returns = rn.shapes.only_statement(block.body()?.as_statements_node())?.as_call_node()?
+    if returns.name().as_slice() != b"returns" || returns.is_safe_navigation() || returns.block().is_some() { return .None }
+    let arguments = returns.arguments()?.arguments()
+    if arguments.len() == 1 { arguments.first() } else { .None }
+}
+
+/// `node.left_sibling` of the `def` with this id: the Parser node before it
+/// under the same parent.
+priv fn left_sibling(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.Node> {
+    let parent = nodes.parent(id)?
+    match nodes.kind(parent) {
+        .StatementsNode => {
+            // Parser has no node for a single statement: its siblings are
+            // those of the statements.
+            let alone = id == parent + 1 && nodes.end(id) == nodes.end(parent)
+            if alone { left_of_body(nodes, parent) } else { previous_child(nodes, id) }
+        }
+        .ArgumentsNode => match nodes.kind(nodes.parent(parent)?) {
+            .CallNode | .SuperNode | .YieldNode | .ReturnNode | .NextNode | .BreakNode => previous_child(nodes, id)
+            _ => .None
+        }
+        .AndNode | .OrNode | .ArrayNode | .AssocNode | .RangeNode | .FlipFlopNode | .WhenNode | .RescueNode => previous_child(nodes, id)
+        _ => .None
+    }
+}
+
+/// The Parser node before a body of one statement.
+priv fn left_of_body(nodes: rn.cops.nodes.NodeIndex, statements: u32) -> Option<prism.Node> {
+    let owner = nodes.parent(statements)?
+    match nodes.kind(owner) {
+        // `(if condition then else)`, `(when conditions... body)`, ...
+        .IfNode | .WhileNode | .UntilNode | .ForNode | .WhenNode | .ClassNode | .SingletonClassNode => previous_child(nodes, statements)
+        // `(if condition else then)`.
+        .UnlessNode => rn.shapes.only_statement(nodes.node(owner).as_unless_node()?.else_clause()?.statements())
+        .ElseNode => {
+            let conditional = nodes.node(nodes.parent(owner)?)
+            match conditional.kind() {
+                .IfNode => rn.shapes.only_statement(conditional.as_if_node()?.statements())
+                .UnlessNode => .Some(conditional.as_unless_node()?.predicate())
+                _ => .None
+            }
+        }
+        // Without a `rescue`, `(ensure body ensure_body)`.
+        .EnsureNode => {
+            let begin = nodes.node(nodes.parent(owner)?).as_begin_node()?
+            if begin.rescue_clause().is_some() { .None } else { rn.shapes.only_statement(begin.statements()) }
+        }
+        _ => .None
+    }
+}
+
+priv fn previous_child(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.Node> {
+    let previous: Option<prism.Node> = .None
+    let at = nodes.parent(id)? + 1
+    while at < id {
+        previous = .Some(nodes.node(at))
+        at = nodes.end(at)
+    }
+    previous
+}

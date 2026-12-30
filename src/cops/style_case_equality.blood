@@ -1,0 +1,147 @@
+namespace rn.cops.style_case_equality
+
+pub const COP_NAME: str = "Style/CaseEquality"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleCaseEquality), notes: "zero diffs: spec corpus and 5 repos (src + default config) under default, AllowOnConstant, AllowOnSelfClass, both, truthy non-boolean values and TargetRubyVersion 2.6; edge cases (comments, heredocs, CRLF, directives, nested ===, ISO-8859-1, non-ASCII constants under parser_whitequark and parser_prism) offenses and -a/-A output, incl. ClobberingError reports" }
+
+const MSG: str = "Avoid the use of the case equality operator `===`."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleCaseEquality(Box.new(Configured {
+        allow_on_constant: options.is_on("AllowOnConstant"),
+        allow_on_self_class: options.is_on("AllowOnSelfClass"),
+        cover_semantics: config.target_ruby_version() >= 2.7,
+        whitequark: config.parser_engine() != "parser_prism",
+    })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    allow_on_constant: bool
+    allow_on_self_class: bool
+    /// `target_ruby_version >= 2.7`.
+    cover_semantics: bool
+    /// parser_whitequark lexes a constant whose name starts with a non-ASCII
+    /// letter (`Ñandú`, `Foo.ÑA`) as a method call.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), cop) }
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cop: Configured) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls_to([b"==="]) {
+        if cop.case_equality(call, source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.case_equality(cop: Configured, call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    if call.is_safe_navigation() { return .None }
+    let left = call.receiver()?
+    let right = rn.cops.util.arguments.only(call)?
+    if left.kind() is .RegularExpressionNode | .InterpolatedRegularExpressionNode { return .None }
+    let constant = cop.is_const(left)
+    if constant && (cop.allow_on_constant || !is_module_name(left, source)) { return .None }
+    let self_class = is_self_class(left)
+    if self_class && cop.allow_on_self_class { return .None }
+
+    let selector = call.message_loc()?
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), selector.start(), selector.end())
+    let replacement = if constant || self_class { Option.Some(class_check(left, right, source)) } else { cop.range_check(left, right, source) }
+    if replacement is .Some(text) {
+        let (begin, end) = rn.shapes.send_range(call)
+        offense = offense.corrected_by([rn.offense.Edit.replace(begin, end, move text)])
+    }
+    // A `ClobberingError` (nested `===` corrections) is reported at the visited
+    // `send`, not at the selector.
+    offense.visited_at = .Some(call.location().start())
+    .Some(move offense)
+}
+
+
+/// A Parser `const` node. `__ENCODING__` is `Encoding.UTF_8`.
+priv fn Configured.is_const(cop: Configured, node: prism.Node) -> bool {
+    if node.kind() == .SourceEncodingNode { return true }
+    let .Some(name) = short_name(node) else { return false }
+    !cop.whitequark || name.as_slice()[0] < 0x80u8
+}
+
+/// The short name of a constant.
+priv fn short_name(node: prism.Node) -> Option<prism.Location> {
+    if node.kind() == .ConstantReadNode { return .Some(node.location()) }
+    .Some(node.as_constant_path_node()?.name_loc())
+}
+
+/// `ConstantNode#module_name?`: the short name has a `[[:lower:]]`.
+/// `__ENCODING__` (`UTF_8`) has none.
+priv fn is_module_name(node: prism.Node, source: rn.source.SourceFile) -> bool {
+    let .Some(name) = short_name(node) else { return false }
+    for c in source.text(name.start(), name.end()).chars() {
+        if rn.unicode.is_lower(c) { return true }
+    }
+    false
+}
+
+/// `self_class?`: `(send (self) :class)`.
+priv fn is_self_class(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.name().as_slice() != b"class" || !is_send(call) || rn.shapes.has_parser_args(call) { return false }
+    call.receiver() is .Some(receiver) && receiver.kind() == .SelfNode
+}
+
+/// A Parser `send`: not `&.`, and not wrapped in a block.
+priv fn is_send(call: prism.CallNode) -> bool { !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() }
+
+/// `const_replacement` and `send_replacement`.
+priv fn class_check(left: prism.Node, right: prism.Node, source: rn.source.SourceFile) -> Vec<u8> {
+    let text: Vec<u8> = []
+    let parenthesize = requires_parentheses(right)
+    if parenthesize { text.push('(') }
+    push_source(mut text, right, source)
+    if parenthesize { text.push(')') }
+    text.push_bytes(b".is_a?(")
+    push_source(mut text, left, source)
+    text.push(')')
+    move text
+}
+
+priv fn push_source(mut text: Vec<u8>, node: prism.Node, source: rn.source.SourceFile) {
+    source.buffer_bytes(node.location().start(), node.location().end(), mut text)
+}
+
+/// `requires_parentheses?`.
+priv fn requires_parentheses(node: prism.Node) -> bool {
+    match node.kind() {
+        .AndNode | .OrNode | .IfNode | .UnlessNode | .RangeNode => return true
+        _ => {}
+    }
+    let .Some(call) = node.as_call_node() else { return rn.cops.util.assignment.is_assignment(node.kind()) }
+    // `assignment?` is true of a setter, `&.` included, and `unary_operation?`
+    // implies `operator_method?`.
+    call.is_attribute_write() || (is_send(call) && rn.cops.util.nil_methods.operator_method(call.name().as_slice()))
+}
+
+/// `begin_replacement`: `left` is a `begin` whose first child is a range.
+priv fn Configured.range_check(cop: Configured, left: prism.Node, right: prism.Node, source: rn.source.SourceFile) -> Option<Vec<u8>> {
+    let first = left.as_parentheses_node()?.body()?
+    if first.as_statements_node() is .Some(statements) { first = statements.body().first()? }
+    let range = first.as_range_node()?
+    let numeric = is_numeric(range.left()) && is_numeric(range.right())
+    let text: Vec<u8> = []
+    push_source(mut text, left, source)
+    text.push_str(if cop.cover_semantics && !numeric { ".cover?(" } else { ".include?(" })
+    push_source(mut text, right, source)
+    text.push(')')
+    .Some(move text)
+}
+
+/// Whether a range's end, if it has one, is of Parser's numeric literal types.
+priv fn is_numeric(end: Option<prism.Node>) -> bool {
+    let .Some(node) = end else { return true }
+    // `__LINE__` is an `int`.
+    node.kind() is .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceLineNode
+}

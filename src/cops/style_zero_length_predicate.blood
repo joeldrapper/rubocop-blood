@@ -1,0 +1,143 @@
+namespace rn.cops.style_zero_length_predicate
+
+pub const COP_NAME: str = "Style/ZeroLengthPredicate"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleZeroLengthPredicate), status: rn.cops.Status.Verified, notes: "no options but Safe/SafeAutoCorrect; 0 diffs on main 2026-12-05: copdiff spec corpus + default/src (713), difftest repos and rubocop spec suite, -a/-A on repos and mini corpus, Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect true, edge file (`&.`, `__LINE__`, `- 0`, block-pass/literal blocks, File/Tempfile/StringIO exceptions, heredoc, CRLF, multibyte, numblock/itblock); reproduces the `x.length&.==(0)` -> `!x.empty?` bug" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `Safe: false` by default.
+    let safe = options.corrects_safely()
+    .Ok(.StyleZeroLengthPredicate(Box.new(Configured { safe, fold_signed: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+    /// parser_whitequark (every target version) lexes `- 0` (a sign, then
+    /// space) as one literal, `(int 0)`.
+    fold_signed: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"zero?", b"==", b"<", b">", b"!="]) {
+        let .Some(offense) = cop.check(call, file.source) else { continue }
+        if offenses.any({ o => o.begin == offense.begin && o.end == offense.end }) { continue }
+        offense.correction_safe = cop.safe
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// A comparison of a length with 0 or 1.
+struct Comparison {
+    /// The `length`/`size` call.
+    length: prism.CallNode
+    /// Whether it asks for emptiness.
+    empty: bool
+    /// The two sides, as the message shows them.
+    left: str
+    right: str
+}
+
+priv fn Configured.check(cop: Configured, parent: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let method = parent.name().as_slice()
+    if method == b"zero?" {
+        if rn.cops.util.arguments.count(parent) != 0 { return .None }
+        let length = length_call(parent.receiver()?)?
+        if is_non_polymorphic_collection(parent) { return .None }
+        return predicate(parent, length, source)
+    }
+    let comparison = cop.comparison(parent, source, method)?
+    // `check_nonzero_length_comparison` only runs from `on_send`.
+    if !comparison.empty && comparison.length.is_safe_navigation() { return .None }
+    if is_non_polymorphic_collection(parent) { return .None }
+    let verb = if comparison.empty { "empty?" } else { "!empty?" }
+    let message = "Use `${verb}` instead of `${comparison.left} ${std.text.from_utf8_lossy(method)} ${comparison.right}`."
+    replacement(parent, comparison, source, move message)
+}
+
+/// The `(lhs, opr, rhs)` of the matchers, with the length call on either side.
+priv fn Configured.comparison(cop: Configured, parent: prism.CallNode, source: rn.source.SourceFile, method: [u8]) -> Option<Comparison> {
+    let receiver = parent.receiver()?
+    let argument = rn.cops.util.arguments.only(parent)?
+    if length_call(receiver) is .Some(length) {
+        let value = cop.small_int(argument, source)?
+        let empty = (method == b"==" && value == 0) || (method == b"<" && value == 1)
+        if !empty && !((method == b">" || method == b"!=") && value == 0) { return .None }
+        return .Some(Comparison { length, empty, left: name_of(length), right: "${value}" })
+    }
+    let length = length_call(argument)?
+    let value = cop.small_int(receiver, source)?
+    let empty = (method == b"==" && value == 0) || (method == b">" && value == 1)
+    if !empty && !((method == b"<" || method == b"!=") && value == 0) { return .None }
+    .Some(Comparison { length, empty, left: "${value}", right: name_of(length) })
+}
+
+priv fn name_of(call: prism.CallNode) -> str { std.text.from_utf8_lossy(call.name().as_slice()) }
+
+/// The value of `(int N)` when `node` is one with N 0 or 1.
+priv fn Configured.small_int(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<u64> {
+    match rn.cops.util.integer.value(node, cop.fold_signed, source)? {
+        0 => .Some(0)
+        1 => .Some(1)
+        _ => .None
+    }
+}
+
+
+/// `(call (...) {:length :size})`: a `length`/`size` call with a receiver and
+/// no arguments.
+priv fn length_call(node: prism.Node) -> Option<prism.CallNode> {
+    let call = rn.shapes.unwrapped_call(node)?
+    let name = call.name().as_slice()
+    if name != b"length" && name != b"size" { return .None }
+    if call.receiver().is_none() || rn.cops.util.arguments.count(call) != 0 { return .None }
+    .Some(call)
+}
+
+
+priv fn predicate(parent: prism.CallNode, length: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let begin = length.message_loc()?.start()
+    let end = rn.shapes.send_range(parent).1
+    let message = "Use `empty?` instead of `${source.text(begin, end)}`."
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str("empty?"))
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit]))
+}
+
+priv fn replacement(parent: prism.CallNode, comparison: Comparison, source: rn.source.SourceFile, move message: str) -> Option<rn.offense.Offense> {
+    let (begin, end) = rn.shapes.send_range(parent)
+    let length = comparison.length
+    let text: Vec<u8> = []
+    // `zero_length_node` matches only a `send` parent of a zero comparison;
+    // otherwise `other_length_node` finds the same call and the replacement is
+    // negated.
+    if !comparison.empty || parent.is_safe_navigation() { text.push('!') }
+    let receiver = length.receiver()?.location()
+    source.buffer_bytes(receiver.start(), receiver.end(), mut text)
+    if length.call_operator_loc() is .Some(dot) { source.buffer_bytes(dot.start(), dot.end(), mut text) }
+    text.push_bytes(b"empty?")
+    let edit = rn.offense.Edit.replace(begin, end, move text)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit]))
+}
+
+/// `non_polymorphic_collection?`: `File.stat(_)`, `File`/`Tempfile`/`StringIO`
+/// `.new`/`.open(...)` or `File.Stat.new(...)` as the receiver of the length
+/// call that is the parent's receiver, all plain `send`s.
+priv fn is_non_polymorphic_collection(parent: prism.CallNode) -> bool {
+    if parent.is_safe_navigation() { return false }
+    let .Some(receiver) = parent.receiver() else { return false }
+    let .Some(length) = rn.shapes.plain_send(receiver) else { return false }
+    let .Some(receiver) = length.receiver() else { return false }
+    let .Some(made) = rn.shapes.plain_send(receiver) else { return false }
+    let .Some(constant) = made.receiver() else { return false }
+    let method = made.name().as_slice()
+    if method == b"stat" { return rn.shapes.is_global_const(constant, [b"File"]) && rn.cops.util.arguments.count(made) == 1 }
+    if method != b"new" && method != b"open" { return false }
+    if rn.shapes.is_global_const(constant, [b"File", b"Tempfile", b"StringIO"]) { return true }
+    let .Some(path) = constant.as_constant_path_node() else { return false }
+    method == b"new" && path.name() is .Some(name) && name.as_slice() == b"Stat"
+        && path.parent() is .Some(scope) && rn.shapes.is_global_const(scope, [b"File"])
+}

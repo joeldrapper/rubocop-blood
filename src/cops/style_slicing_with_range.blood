@@ -1,0 +1,178 @@
+namespace rn.cops.style_slicing_with_range
+
+pub const COP_NAME: str = "Style/SlicingWithRange"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSlicingWithRange), notes: "0 diffs vs 1.92.3: spec corpus (16 offenses), 5 repos src+default (308), TargetRubyVersion 2.5/2.6/3.3/3.4 and 3.4 with parser_whitequark on the default repos, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), difftest -a/-A (rails, mastodon, discourse) and -A on the spec corpus; `- 1` is `(int -1)` on the Parser engine only" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleSlicingWithRange(Box.new(Configured { ruby27: config.target_ruby_version() >= 2.7, whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `target_ruby_version >= 2.7`: beginless ranges are suggested.
+    ruby27: bool
+    /// The Parser gem's AST (`parser_whitequark`): `- 1` is `(int -1)`.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    cop.check_file(file.source, file.nodes())
+}
+
+fn Configured.check_file(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode]) {
+        let .Some(slice) = slice_of(nodes.node(id)) else { continue }
+        if cop.check(source, slice) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A Parser `send` of `[]` with a range for its only argument.
+@derive(Copy)
+priv struct Slice {
+    range: prism.RangeNode
+    /// Where `loc.dot` starts.
+    dot: Option<u64>
+    /// `loc.selector` of the index form.
+    selector: (u64, u64)
+    /// End of the `send`'s `source_range`.
+    end: u64
+    /// `parenthesized?`: `loc.end` is `)`.
+    parenthesized: bool
+}
+
+priv fn slice_of(node: prism.Node) -> Option<Slice> {
+    if node.as_call_node() is .Some(call) {
+        if call.name().as_slice() != b"[]" { return .None }
+        let range = only_range(call.arguments(), rn.shapes.literal_block(call).is_none() && call.block().is_some())?
+        let selector: (u64, u64) = if call.opening_loc() is .Some(opening) && call.closing_loc() is .Some(closing) {
+            (opening.start(), closing.end())
+        } else if call.message_loc() is .Some(message) {
+            (message.start(), message.end())
+        } else {
+            (0, 0)
+        }
+        let dot: Option<u64> = .None
+        if call.call_operator_loc() is .Some(operator) { dot = .Some(operator.start()) }
+        let parenthesized = if call.closing_loc() is .Some(closing) { closing.as_slice() == b")" } else { false }
+        return .Some(Slice { range, dot, selector, end: rn.shapes.send_range(call).1, parenthesized })
+    }
+    if node.as_index_operator_write_node() is .Some(write) {
+        return index_write(only_range(write.arguments(), write.block().is_some()), write.opening_loc(), write.closing_loc())
+    }
+    if node.as_index_or_write_node() is .Some(write) {
+        return index_write(only_range(write.arguments(), write.block().is_some()), write.opening_loc(), write.closing_loc())
+    }
+    let write = node.as_index_and_write_node()?
+    index_write(only_range(write.arguments(), write.block().is_some()), write.opening_loc(), write.closing_loc())
+}
+
+priv fn index_write(range: Option<prism.RangeNode>, opening: prism.Location, closing: prism.Location) -> Option<Slice> {
+    .Some(Slice { range: range?, dot: .None, selector: (opening.start(), closing.end()), end: closing.end(), parenthesized: false })
+}
+
+/// The range when it is Parser's only argument (a `&blk` is one too).
+priv fn only_range(arguments: Option<prism.ArgumentsNode>, block_pass: bool) -> Option<prism.RangeNode> {
+    let list = arguments?.arguments()
+    if block_pass || list.len() != 1 { return .None }
+    list.at(0).as_range_node()
+}
+
+/// What the cop does with a matching range.
+@derive(Copy, Eq)
+priv enum Kind {
+    Useless
+    Endless
+    Beginless
+}
+
+priv fn Configured.check(cop: Configured, source: rn.source.SourceFile, slice: Slice) -> Option<rn.offense.Offense> {
+    let range = slice.range
+    let kind = cop.kind(range)?
+    let (begin, end) = match slice.dot {
+        .Some(dot) => (dot, slice.end)
+        .None => slice.selector
+    }
+    let removed = match kind {
+        .Useless => (begin, end)
+        .Endless => span(range.right()?.location())
+        .Beginless => span(range.left()?.location())
+    }
+    // Making the range beginless or endless changes the meaning of an
+    // unparenthesized method-form call.
+    if kind != .Useless && slice.dot.is_some() && !slice.parenthesized { return .None }
+    let message = if kind == .Useless {
+        "Remove the useless `${source.text(begin, end)}`."
+    } else {
+        let operator = text_of(source, range.operator_loc())
+        let prefer = if kind == .Endless {
+            "${text_of(source, range.left()?.location())}${operator}"
+        } else {
+            "${operator}${text_of(source, range.right()?.location())}"
+        }
+        if slice.dot.is_some() {
+            "Prefer `${prefer}` over `${text_of(source, range.location())}`."
+        } else {
+            "Prefer `[${prefer}]` over `${source.text(begin, end)}`."
+        }
+    }
+    let edit = rn.offense.Edit.remove(removed.0, removed.1)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit]))
+}
+
+priv fn span(location: prism.Location) -> (u64, u64) { (location.start(), location.end()) }
+
+priv fn text_of(source: rn.source.SourceFile, location: prism.Location) -> str {
+    source.text(location.start(), location.end()).clone()
+}
+
+/// A side of a range as the patterns see it.
+@derive(Copy, Eq)
+priv enum Side {
+    /// Missing (`nil` in a pattern).
+    Absent
+    /// A `nil` literal.
+    Nil
+    /// `(int 0)`.
+    Zero
+    /// `(int -1)`.
+    MinusOne
+    Other
+}
+
+/// `offense_message_with_removal_range`'s choice of pattern.
+priv fn Configured.kind(cop: Configured, range: prism.RangeNode) -> Option<Kind> {
+    let exclusive = range.is_exclude_end()
+    let (from, to) = (cop.side(range.left()), cop.side(range.right()))
+    let to_the_end = to == .Nil || (!exclusive && to == .MinusOne)
+    if from == .Zero && to_the_end { return .Some(.Useless) }
+    if from != .Absent && to_the_end { return .Some(.Endless) }
+    if !exclusive && from == .Nil && to != .Absent && cop.ruby27 { return .Some(.Beginless) }
+    .None
+}
+
+priv fn Configured.side(cop: Configured, node: Option<prism.Node>) -> Side {
+    let .Some(node) = node else { return .Absent }
+    if node.kind() == .NilNode { return .Nil }
+    if node.as_integer_node() is .Some(integer) { return integer_side(integer, false) }
+    // `- 1` is one literal to the Parser gem.
+    if cop.whitequark && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call) is .Some(literal)
+        && literal.as_integer_node() is .Some(integer) {
+        return integer_side(integer, call.name().as_slice() == b"-@")
+    }
+    .Other
+}
+
+priv fn integer_side(integer: prism.IntegerNode, negate: bool) -> Side {
+    let value = integer.value()
+    let (negative, digits) = value.to_u32_digits()
+    let length = digits.len()
+    while length > 0 && digits[length - 1] == 0 { length -= 1 }
+    if length == 0 { return .Zero }
+    if negative != negate && length == 1 && digits[0] == 1 { return .MinusOne }
+    .Other
+}

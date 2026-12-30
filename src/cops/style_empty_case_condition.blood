@@ -1,0 +1,144 @@
+namespace rn.cops.style_empty_case_condition
+
+pub const COP_NAME: str = "Style/EmptyCaseCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleEmptyCaseCondition), status: rn.cops.Status.Verified, notes: "0 diffs: copdiff spec+default+src (52), difftest repos, full rubocop spec suite (30), -a/-A repos and mini spec corpus (41); no options; edge files (send/csend/index/op-asgn/masgn parents, match_with_lvasgn, return/break/next/yield/super, nested/root/paren case, then/; joins, heredoc, comments, CRLF, multibyte, iso-8859-1) at 2.7, 3.4 parser_prism and parser_whitequark." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleEmptyCaseCondition(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.CaseNode) {
+        let .Some(node) = nodes.node(id).as_case_node() else { continue }
+        if node.predicate().is_some() || has_unsupported_parent(nodes, id) || returns_from_branch(nodes, node) { continue }
+        let keyword = node.case_keyword_loc()
+        let offense = rn.offense.Offense.new(COP_NAME, "Do not use empty `case` condition, instead use an `if` expression.", keyword.start(), keyword.end())
+        offense.correctable = true
+        offense.corrector = correction(file, node)
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// `NOT_SUPPORTED_PARENT_TYPES`: the case is the receiver or an argument of a
+/// call, `super` or `yield`, or what `return`, `break` or `next` takes.
+priv fn has_unsupported_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    match parent.kind() {
+        .CallTargetNode | .IndexTargetNode => true
+        .CallNode => !is_match_write_call(nodes, parent)
+        .ArgumentsNode => !(nodes.parent_node(parent.index()) is .Some(owner) && is_match_write_call(nodes, owner))
+        .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode => rn.cops.util.assignment.assigned_value(parent) is .Some(value) && value.index() != id
+        .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => rn.cops.util.assignment.assigned_value(parent) is .Some(value) && value.index() != id
+        _ => false
+    }
+}
+
+/// `/(?<name>..)/ =~ value`, a `match_with_lvasgn` and no `send`.
+priv fn is_match_write_call(nodes: rn.cops.nodes.NodeIndex, call: prism.Node) -> bool {
+    nodes.parent_node(call.index()) is .Some(parent) && parent.kind() == .MatchWriteNode
+}
+
+/// Whether a `return` is anywhere in a branch.
+priv fn returns_from_branch(nodes: rn.cops.nodes.NodeIndex, node: prism.CaseNode) -> bool {
+    let returns = nodes.ids_of(.ReturnNode)
+    if returns.is_empty() { return false }
+    let whens = node.conditions()
+    for i in 0..whens.len() {
+        if whens.at(i).as_when_node() is .Some(branch) && holds_any(branch.statements(), returns) { return true }
+    }
+    node.else_clause() is .Some(clause) && holds_any(clause.statements(), returns)
+}
+
+priv fn holds_any(body: Option<prism.StatementsNode>, ids: [u32]) -> bool {
+    let .Some(statements) = body else { return false }
+    let node = statements.as_node()
+    std.slice.any(ids, { id => id > node.index() && id < node.end() })
+}
+
+priv fn correction(file: rn.cops.FileContext, node: prism.CaseNode) -> Option<rn.corrector.Corrector> {
+    let source = file.source
+    let whens = [w.as_when_node()? for w in node.conditions().iter()]
+    if whens.is_empty() { return .None }
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+
+    // `correct_case_when`
+    let begin = node.case_keyword_loc().start()
+    let end = whens[0].when_keyword_loc().end()
+    corrector.replace(begin, end, "if").ok()?
+    corrector.insert_before(rn.cops.util.line_start_of(source, begin), end, comments_between(file, begin, end)).ok()?
+    for i in 1..whens.len() {
+        let keyword = whens[i].when_keyword_loc()
+        corrector.replace(keyword.start(), keyword.end(), "elsif").ok()?
+    }
+
+    // `correct_when_conditions`
+    let is_root = is_whole_program(file.parse, node.as_node())
+    for branch in whens {
+        let conditions = branch.conditions()
+        let (.Some(first), .Some(last)) = (conditions.first(), conditions.last()) else { continue }
+        // Upstream asks for a grandparent, which the root's branches lack.
+        if !is_root && branch.then_keyword_loc() is .Some(then) { corrector.replace(last.location().end(), then.end(), "\n").ok()? }
+        if conditions.len() > 1 { corrector.replace(first.location().start(), last.location().end(), disjunction(source, conditions)).ok()? }
+    }
+    .Some(move corrector)
+}
+
+priv fn is_whole_program(tree: prism.Tree, node: prism.Node) -> bool {
+    let .Some(program) = tree.node().as_program_node() else { return false }
+    let statements = program.statements().body()
+    statements.len() == 1 && statements.at(0).index() == node.index()
+}
+
+/// `keep_first_when_comment`: the comments between `case` and the line of the
+/// first `when`, each on a line of its own at the indentation of the `case`.
+priv fn comments_between(file: rn.cops.FileContext, begin: u64, when_end: u64) -> Vec<u8> {
+    let source = file.source
+    let when_line = rn.cops.util.line_start_of(source, when_end)
+    let column = rn.cops.util.column(source, begin)
+    let text: Vec<u8> = []
+    for comment in file.parse.comment_list {
+        let start = comment.start.to_u64()
+        if start < begin || start >= when_line { continue }
+        let end = start + comment.len.to_u64()
+        // Parser's buffer has no CR before a LF.
+        if source.raw[end - 1] == '\r' && end < source.raw.len() && source.raw[end] == '\n' { end -= 1 }
+        for _ in 0..column { text.push(' ') }
+        source.buffer_bytes(start, end, mut text)
+        text.push('\n')
+    }
+    move text
+}
+
+/// The conditions of a `when`, joined with `||`.
+priv fn disjunction(source: rn.source.SourceFile, conditions: prism.NodeList) -> Vec<u8> {
+    let text: Vec<u8> = []
+    for i in 0..conditions.len() {
+        let condition = conditions.at(i)
+        if i > 0 { text.push_bytes(b" || ") }
+        let is_wrapped = needs_parens(condition)
+        if is_wrapped { text.push('(') }
+        source.buffer_bytes(condition.location().start(), condition.location().end(), mut text)
+        if is_wrapped { text.push(')') }
+    }
+    move text
+}
+
+/// `condition.assignment? || condition.type?(:if, :and, :or, :range)`. For a
+/// call, `assignment?` is `assignment_method?`.
+priv fn needs_parens(condition: prism.Node) -> bool {
+    if condition.as_call_node() is .Some(call) { return rn.cops.util.assignment.is_setter(call.name().as_slice()) }
+    match condition.kind() {
+        .IfNode | .UnlessNode | .AndNode | .OrNode | .RangeNode => true
+        kind => rn.cops.util.assignment.is_assignment(kind)
+    }
+}

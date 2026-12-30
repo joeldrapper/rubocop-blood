@@ -1,0 +1,64 @@
+namespace rn.cops.lint_unexpected_block_arity
+
+pub const COP_NAME: str = "Lint/UnexpectedBlockArity"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnexpectedBlockArity), notes: "0 diffs: spec corpus (11), 10 real-repo dirs own/default config (18), two Methods variants (13034 and 307 offenses; added keys, arity 0/1/3, a symbol key), edge files at TargetRubyVersion 2.6/2.7/3.3/3.4 (_1/_2/it, |a,|, |*|, mlhs, optarg, shadowarg, kwargs, &., no receiver, nested); no autocorrect" }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(.Hash(methods)) = options.get("Methods") else { return .Err("Methods is not a hash") }
+    let expected: Vec<(Vec<u8>, i64)> = []
+    for (key, value) in methods.entries() {
+        let .Str(name) = key else { continue }
+        let .Int(arity) = value else { return .Err("Methods[${name}] is not an integer") }
+        expected.push((std.bytes.of_str(name), arity))
+    }
+    .Ok(.LintUnexpectedBlockArity(Box.new(Configured { expected: move expected, numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block() })))
+}
+
+pub struct Configured {
+    /// The methods of `Methods` and the arity each expects. A key that is
+    /// not a string never equals a method's name.
+    expected: Vec<(Vec<u8>, i64)>
+    /// Whether Parser gives `_1` blocks and `it` blocks their own type.
+    numblock: bool
+    itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if cop.check(call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    let block = rn.shapes.literal_block(call)?
+    if call.receiver().is_none() { return .None }
+    let method = call.name().as_slice()
+    let expected = cop.expected_arity(method)?
+    let actual = cop.arity(block)?
+    if actual >= expected { return .None }
+    let range = call.location()
+    let message = "`${std.text.from_utf8_lossy(method)}` expects at least ${expected} positional arguments, got ${actual}."
+    .Some(rn.offense.Offense.warning(COP_NAME, move message, range.start(), range.end()))
+}
+
+priv fn Configured.expected_arity(cop: Configured, method: [u8]) -> Option<i64> {
+    for (name, arity) in cop.expected { if name == method { return .Some(arity) } }
+    .None
+}
+
+/// `arg_count`: the positional parameters, or `None` with a splat
+/// (`Float::INFINITY`).
+priv fn Configured.arity(cop: Configured, block: prism.BlockNode) -> Option<i64> {
+    let .Some(parameters) = block.parameters() else { return .Some(0) }
+    if parameters.as_numbered_parameters_node() is .Some(numbered) {
+        return .Some(if cop.numblock { numbered.maximum().to_i64() } else { 0 })
+    }
+    if parameters.kind() == .ItParametersNode { return .Some(if cop.itblock { 1 } else { 0 }) }
+    let .Some(list) = parameters.as_block_parameters_node()?.parameters() else { return .Some(0) }
+    // The `|a,|` of an implicit rest is not a splat.
+    if list.rest() is .Some(rest) && rest.kind() == .RestParameterNode { return .None }
+    .Some((list.requireds().len() + list.optionals().len() + list.posts().len()).to_i64())
+}

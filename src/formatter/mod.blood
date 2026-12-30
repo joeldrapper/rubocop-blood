@@ -1,0 +1,427 @@
+/// Output formatters, byte-identical to RuboCop 1.92.3's
+/// (lib/rubocop/formatter/*.rb), as streaming writers.
+///
+/// The runner builds a [FormatterSet] from the `-f`/`-o` pairs and calls its
+/// methods in target-file order. Formatters only append to their [Output]; the
+/// set moves that to stdout, stderr or the file after each call.
+namespace rn.formatter
+
+/// What upstream's formatters read from the CLI options and the environment.
+pub struct FormatterOptions {
+    /// `--color` / `--no-color`.
+    pub color: Option<bool> = .None
+    /// [global_color]: for text that upstream colors with the global `Rainbow()`
+    /// rather than the formatter's own.
+    pub global_color: bool = false
+    /// `-a`: the summary then says "can be corrected with `rubocop -A`".
+    pub safe_autocorrect: bool = false
+    /// `--display-style-guide`: `offenses` then appends the link.
+    pub display_style_guide: bool = false
+    /// `PathUtil.pwd`: paths under it are shown relative to it.
+    pub pwd: str
+    /// JSON `metadata`.
+    pub metadata: rn.formatter.json.Metadata = rn.formatter.json.Metadata {}
+    /// `Severity.minimum_to_fail`: `github` reports offenses below it as warnings.
+    pub minimum_severity_to_fail: rn.offense.Severity = .Refactor
+    /// For `offenses`: the cops that support autocorrect, each with whether that
+    /// is safe. `OffenseCountFormatter#cop_information` instantiates the cop without
+    /// the project's configuration, so both come from the default one.
+    pub cop_autocorrect: Map<str, bool> = []
+    /// Target files that are not valid UTF-8 but that upstream holds as binary
+    /// strings (`discovery.find_targets`).
+    pub binary_paths: Set<str> = []
+    /// Which emoji sequences count as one wide character.
+    pub emoji_mode: rn.formatter.display_width.EmojiMode = .None
+    /// `COLUMNS`: the terminal's width for `pacman`.
+    pub columns: Option<str> = .None
+}
+
+/// Where the bytes of an [Output] go.
+pub enum Sink {
+    /// Nowhere: they stay until [Output.take].
+    Buffer
+    /// The set's [StdStream], shared by every formatter writing to it.
+    Stream
+    /// A file, already created.
+    File(str)
+}
+
+/// How much is held back before it is written out.
+const FLUSH_AT: u64 = 65536
+
+/// Where a formatter writes.
+pub struct Output {
+    /// Whole pieces to write before `buf`.
+    priv pieces: Vec<std.bytes.Bytes> = []
+    pub buf: std.bytes.Bytes
+    pub sink: Sink
+    /// `output.tty?`: color defaults on only for terminals.
+    pub tty: bool
+    /// Nothing else writes to this stream, so output that upstream writes all
+    /// at once (`json`) may be streamed.
+    pub exclusive: bool
+}
+
+pub fn Output.new(move sink: Sink, tty: bool, exclusive: bool) -> Output { Output { buf: std.bytes.Bytes.new(), sink: move sink, tty, exclusive } }
+
+/// An in-memory output.
+pub fn Output.buffer() -> Output { Output.new(.Buffer, false, true) }
+
+/// Writes a large piece without copying it into `buf` first.
+pub fn Output.push_piece(mut out: Output, move piece: std.bytes.Bytes) {
+    if out.sink is .Buffer {
+        out.buf.push_bytes(piece.view_of())
+        return
+    }
+    if out.buf.len() > 0 { out.pieces.push(std.mem.replace(mut out.buf, std.bytes.Bytes.new())) }
+    out.pieces.push(move piece)
+}
+
+/// Takes what an in-memory output holds.
+pub fn Output.take(mut out: Output) -> Vec<u8> { std.bytes.Bytes.into_vec(std.mem.replace(mut out.buf, std.bytes.Bytes.new())) }
+
+/// Standard output or error, shared by every formatter writing to it, so that
+/// their output interleaves in call order as upstream's does. Buffered, but
+/// flushed after every write to a terminal, as Ruby does, so progress marks
+/// show as files finish.
+pub struct StdStream {
+    priv buf: std.bytes.Bytes
+    pub tty: bool
+    /// Warnings go to stderr too, so no formatter has it to itself.
+    pub stderr: bool
+}
+
+pub fn StdStream.stdout() -> StdStream needs { std.sys.Stdio } { StdStream { buf: std.bytes.Bytes.new(), tty: std.sys.Stdio.is_tty(1), stderr: false } }
+
+/// `--stderr`: upstream sets `$stdout = $stderr`.
+pub fn StdStream.stderr() -> StdStream needs { std.sys.Stdio } { StdStream { buf: std.bytes.Bytes.new(), tty: std.sys.Stdio.is_tty(2), stderr: true } }
+
+pub fn StdStream.write_all(mut stream: StdStream, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if bytes.len() >= FLUSH_AT {
+        stream.flush()?
+        stream.write_through(bytes)?
+        return
+    }
+    stream.buf.push_bytes(bytes)
+    if stream.tty || stream.buf.len() >= FLUSH_AT { stream.flush()? }
+}
+
+pub fn StdStream.flush(mut stream: StdStream) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if stream.buf.len() == 0 { return }
+    stream.write_through(stream.buf.view_of())?
+    stream.buf.clear()
+}
+
+priv fn StdStream.write_through(stream: StdStream, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if stream.stderr { std.sys.Stdio.write_err_bytes(bytes)? } else { std.sys.Stdio.write_out(bytes)? }
+}
+
+/// Why a formatter could not be created.
+@derive(Eq)
+pub enum FormatterError {
+    /// No built-in formatter matches. `suggestion` is DidYouMean's.
+    NotFound { name: str, suggestion: Option<str> }
+    /// A formatter of upstream's, or a custom class, that is not implemented.
+    NotImplemented(str)
+    /// The file of `-o FILE` could not be created.
+    Io(str)
+}
+
+/// Upstream's message (before the CLI colors it red).
+pub fn FormatterError.to_string(error: FormatterError) -> str {
+    match error {
+        .NotFound { name, suggestion: .Some(similar) } => "Formatter \"${name}\" not found. Did you mean? \"${similar}\""
+        .NotFound { name, .. } => "Formatter \"${name}\" not found."
+        .NotImplemented(name) => "Formatter \"${name}\" is not implemented"
+        .Io(message) => message.clone()
+    }
+}
+
+/// The formatters implemented here.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// A mark per file, then the `clang` listing at the end.
+    Progress
+    /// A `== file ==` header, then `C:  1:  5: message` lines.
+    Simple
+    /// `file:1:5: C: message`, the source line and carets.
+    Clang
+    /// `simple` without the summary when there are no offenses.
+    Quiet
+    /// A line of dots eaten file by file, the `clang` listing as it goes.
+    Pacman
+    Json
+    Emacs
+    Files
+    Offenses
+    Worst
+    GitHub
+}
+
+/// `FormatterSet::BUILTIN_FORMATTERS_FOR_KEYS`: short key and name.
+const BUILTIN: [(str, str, Option<Kind>); 18] = [
+    ("a", "autogenconf", .None)
+    ("c", "clang", .Some(.Clang))
+    ("e", "emacs", .Some(.Emacs))
+    ("fi", "files", .Some(.Files))
+    ("fu", "fuubar", .None)
+    ("g", "github", .Some(.GitHub))
+    ("h", "html", .None)
+    ("j", "json", .Some(.Json))
+    ("ju", "junit", .None)
+    ("m", "markdown", .None)
+    ("o", "offenses", .Some(.Offenses))
+    ("pa", "pacman", .Some(.Pacman))
+    ("p", "progress", .Some(.Progress))
+    ("q", "quiet", .Some(.Quiet))
+    ("sa", "sarif", .None)
+    ("s", "simple", .Some(.Simple))
+    ("t", "tap", .None)
+    ("w", "worst", .Some(.Worst))
+]
+
+/// The formatter a `-f` key names (`FormatterSet#builtin_formatter_class`) by its
+/// short key or full name.
+pub fn find(key: str) -> Kind fails { FormatterError } {
+    let class_name = key.starts_with("::") || (!key.is_empty() && std.text.is_ascii_upper(key.byte(0)))
+    if class_name { fail .NotImplemented(key.clone()) }
+    for (short, name, kind) in BUILTIN {
+        if key == short || key == name { return kind ?? (fail .NotImplemented(name.clone())) }
+    }
+    let names = [name.clone() for (_, name, _) in BUILTIN]
+    fail .NotFound { name: key.clone(), suggestion: rn.directives.names.find_similar_name(key, names) }
+}
+
+/// The formatter API (upstream's `BaseFormatter`): one formatter and its output.
+/// A formatter uses at most one of the states; the others stay empty.
+pub struct Formatter {
+    priv kind: Kind
+    priv text: rn.formatter.text.TextFormatter
+    priv json: rn.formatter.json.JsonFormatter
+    priv offenses: rn.formatter.others.OffenseCountFormatter
+    priv worst: rn.formatter.others.WorstOffendersFormatter
+    priv github: rn.formatter.others.GitHubActionsFormatter
+    pub out: Output
+}
+
+/// Creates the formatter that writes to `output`.
+pub fn Formatter.new(kind: Kind, move output: Output, options: FormatterOptions) -> Formatter {
+    Formatter {
+        kind
+        text: rn.formatter.text.TextFormatter.new(kind, options, output.tty)
+        json: rn.formatter.json.JsonFormatter.new(options)
+        offenses: rn.formatter.others.OffenseCountFormatter.new(options)
+        worst: rn.formatter.others.WorstOffendersFormatter.new(options)
+        github: rn.formatter.others.GitHubActionsFormatter.new(options)
+        out: move output
+    }
+}
+
+pub fn Formatter.started(mut formatter: Formatter, target_files: [str]) {
+    match formatter.kind {
+        .Progress | .Pacman => formatter.text.started(mut formatter.out, target_files.len())
+        .Json => formatter.json.started(target_files.len())
+        _ => {}
+    }
+}
+
+pub fn Formatter.file_started(mut formatter: Formatter) {
+    if formatter.kind == .Pacman { formatter.text.file_started(mut formatter.out) }
+}
+
+/// Errors and warnings the runner collected for a file (cop errors, infinite
+/// loops ...), uncolored, before `file_finished`. Only `json` reports them.
+pub fn Formatter.file_problems(mut formatter: Formatter, path: str, errors: [str], warnings: [str]) needs { std.sys.Fs } {
+    if formatter.kind == .Json { formatter.json.file_problems(path, errors, warnings) }
+}
+
+pub fn Formatter.file_finished(mut formatter: Formatter, path: str, source: rn.source.SourceFile, offenses: [rn.offense.Offense]) needs { std.sys.Fs } fails { rn.rstring.RubyError } {
+    match formatter.kind {
+        .Progress | .Simple | .Clang | .Quiet | .Pacman => formatter.text.file_finished(mut formatter.out, path, source, offenses)?
+        .Json => formatter.json.file_finished(mut formatter.out, path, source, offenses)
+        .Emacs => rn.formatter.others.emacs_file_finished(mut formatter.out.buf, path, source, offenses)?
+        .Files => rn.formatter.others.files_file_finished(mut formatter.out.buf, path, offenses)
+        .Offenses => formatter.offenses.file_finished(offenses)?
+        .Worst => formatter.worst.file_finished(path, offenses)?
+        .GitHub => formatter.github.file_finished(path, source, offenses)
+    }
+}
+
+pub fn Formatter.finished(mut formatter: Formatter, inspected_files: [str]) fails { rn.rstring.RubyError } {
+    match formatter.kind {
+        .Progress | .Simple | .Clang | .Quiet | .Pacman => formatter.text.finished(mut formatter.out, inspected_files.len())?
+        .Json => formatter.json.finished(mut formatter.out, inspected_files.len())?
+        .Emacs | .Files => {}
+        .Offenses => formatter.offenses.finished(mut formatter.out.buf)
+        .Worst => formatter.worst.finished(mut formatter.out.buf)
+        .GitHub => formatter.github.finished(mut formatter.out)?
+    }
+}
+
+/// Several formatters fed the same events, as upstream's `FormatterSet`. The
+/// methods fail with what a formatter raises; a failure to write is ignored.
+pub struct FormatterSet {
+    priv formatters: Vec<Formatter> = []
+    /// What the outputs with [Sink.Stream] write to.
+    pub stream: StdStream
+}
+
+/// Builds the set from the `-f KEY [-o FILE]` pairs in command-line order. A pair
+/// without a file writes to `stream`; a file is created empty, and its directory
+/// if need be.
+pub fn FormatterSet.from_specs(specs: [rn.cli.options.FormatterSpec], options: FormatterOptions, move stream: StdStream) -> FormatterSet needs { std.sys.Fs } fails { FormatterError } {
+    let on_stream: u64 = 0
+    for spec in specs { if spec.output.is_none() { on_stream += 1 } }
+    let alone = on_stream == 1 && !stream.stderr
+    let set = FormatterSet { stream: move stream }
+    for spec in specs {
+        // An unknown key fails before its file is created.
+        let kind = find(spec.key)?
+        let output = if spec.output is .Some(path) {
+            create_file(path)?
+            Output.new(.File(path.clone()), false, true)
+        } else {
+            Output.new(.Stream, set.stream.tty, alone)
+        }
+        set.add(Formatter.new(kind, move output, options))
+    }
+    move set
+}
+
+priv fn create_file(path: str) needs { std.sys.Fs } fails { FormatterError } {
+    (try rn.fileutils.mkdir_p(rn.config.pathutil.dirname(path))).map_err({ move error => FormatterError.Io(error.message.clone()) })?
+    (try rn.runner.correct.write_file(rn.rstring.fs_path(path), [])).map_err({ move error => FormatterError.Io(rn.errno.raised(error.kind, "rb_sysopen", path).message) })?
+}
+
+pub fn FormatterSet.add(mut set: FormatterSet, move formatter: Formatter) { set.formatters.push(move formatter) }
+
+/// Whether a formatter prints the edits of the offenses.
+pub fn FormatterSet.prints_edits(set: FormatterSet) -> bool { set.formatters.any({ formatter => formatter.kind == .Json }) }
+
+pub fn FormatterSet.started(mut set: FormatterSet, target_files: [str]) needs { std.sys.Stdio, std.sys.Fs } {
+    for i in 0..set.formatters.len() {
+        set.formatters[i].started(target_files)
+        let _ = try set.drain(i)
+    }
+}
+
+pub fn FormatterSet.file_started(mut set: FormatterSet) needs { std.sys.Stdio, std.sys.Fs } {
+    for i in 0..set.formatters.len() {
+        set.formatters[i].file_started()
+        let _ = try set.drain(i)
+    }
+}
+
+pub fn FormatterSet.file_problems(mut set: FormatterSet, path: str, errors: [str], warnings: [str]) needs { std.sys.Fs } {
+    for formatter in mut set.formatters { formatter.file_problems(path, errors, warnings) }
+}
+
+pub fn FormatterSet.file_finished(mut set: FormatterSet, path: str, source: rn.source.SourceFile, offenses: [rn.offense.Offense]) needs { std.sys.Stdio, std.sys.Fs } fails { rn.rstring.RubyError } {
+    for i in 0..set.formatters.len() {
+        let result = try set.formatters[i].file_finished(path, source, offenses)
+        let _ = try set.drain(i)
+        result?
+    }
+}
+
+pub fn FormatterSet.finished(mut set: FormatterSet, inspected_files: [str]) needs { std.sys.Stdio, std.sys.Fs } fails { rn.rstring.RubyError } {
+    for i in 0..set.formatters.len() {
+        let result = try set.formatters[i].finished(inspected_files)
+        let _ = try set.flush(i)
+        result?
+    }
+}
+
+/// Flushes every output (upstream closes `-o` files at exit).
+pub fn FormatterSet.close(mut set: FormatterSet) needs { std.sys.Stdio, std.sys.Fs } {
+    for i in 0..set.formatters.len() { let _ = try set.flush(i) }
+    let _ = try set.stream.flush()
+}
+
+/// Moves what formatter `i` wrote towards its sink. A file gets it once there is
+/// enough.
+priv fn FormatterSet.drain(mut set: FormatterSet, i: u64) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let pieces = std.mem.replace(mut set.formatters[i].out.pieces, [])
+    match set.formatters[i].out.sink {
+        .Buffer => {}
+        .Stream => {
+            for piece in pieces { set.stream.write_all(piece.view_of())? }
+            if set.formatters[i].out.buf.len() > 0 {
+                set.stream.write_all(set.formatters[i].out.buf.view_of())?
+                set.formatters[i].out.buf.clear()
+            }
+        }
+        .File(path) => {
+            for piece in pieces { append(path, piece.view_of())? }
+            if set.formatters[i].out.buf.len() >= FLUSH_AT { set.write_file(i)? }
+        }
+    }
+}
+
+/// Writes out everything formatter `i` wrote.
+priv fn FormatterSet.flush(mut set: FormatterSet, i: u64) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    set.drain(i)?
+    match set.formatters[i].out.sink {
+        .Buffer => {}
+        .Stream => set.stream.flush()?
+        .File(_) => if set.formatters[i].out.buf.len() > 0 { set.write_file(i)? }
+    }
+}
+
+priv fn FormatterSet.write_file(mut set: FormatterSet, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if set.formatters[i].out.sink is .File(path) { append(path, set.formatters[i].out.buf.view_of())? }
+    set.formatters[i].out.buf.clear()
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    let written = try std.sys.Fs.write_all(file, bytes)
+    std.sys.Fs.close(move file)?
+    written?
+}
+
+/// `TextUtil.pluralize`.
+pub fn pluralize(count: u64, thing: str) -> str { if count == 1 { "1 ${thing}" } else { "${count} ${thing}s" } }
+
+/// (1-based line, 0-based column) of an offense; 1:0 for a global one.
+pub fn position(offense: rn.offense.Offense, source: rn.source.SourceFile) -> (u64, u64) {
+    if offense.global { (1, 0) } else { source.of_pass(offense.source).line_index().line_col(offense.begin) }
+}
+
+/// The label text formatters put before the message, and its color.
+pub fn status_label(offense: rn.offense.Offense) -> (str, rn.formatter.color.Color) {
+    if offense.disabled {
+        ("[Suppressed] ", .Magenta)
+    } else if offense.corrected_with_todo {
+        ("[Todo] ", .Green)
+    } else if offense.is_corrected() {
+        ("[Corrected] ", .Green)
+    } else if offense.is_correctable() {
+        ("[Correctable] ", .Yellow)
+    } else {
+        ("", .Yellow)
+    }
+}
+
+/// The bytes `printf` writes for `message` when its `%s` follows those of `before`,
+/// or what it raises.
+pub fn printf(before: [[u8]], move message: rn.rstring.RStr) -> Vec<u8> fails { rn.rstring.RubyError } {
+    let arguments = [rn.rstring.RStr.utf8(argument) for argument in before]
+    arguments.push(message.clone())
+    rn.rstring.RStr.check_printf(arguments)?
+    message.bytes.clone()
+}
+
+/// What a formatter that reports in `finished` has to write, collected as files
+/// finish: up to the offense whose message upstream raises on, if any.
+pub struct Listing {
+    pub text: std.bytes.Bytes
+    pub error: Option<rn.rstring.RubyError> = .None
+}
+
+pub fn Listing.new() -> Listing { Listing { text: std.bytes.Bytes.new() } }
+
+pub fn Listing.write(mut listing: Listing, mut out: Output) fails { rn.rstring.RubyError } {
+    out.push_piece(std.mem.replace(mut listing.text, std.bytes.Bytes.new()))
+    if listing.error is .Some(error) { fail error.clone() }
+}

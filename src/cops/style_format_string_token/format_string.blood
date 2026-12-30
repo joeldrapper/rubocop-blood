@@ -1,0 +1,342 @@
+/// `RuboCop::Cop::Utils::FormatString`: the format sequences of a string.
+namespace rn.cops.style_format_string_token.format_string
+
+@derive(Copy, Eq)
+pub enum Style {
+    Annotated
+    Template
+    Unannotated
+}
+
+/// `FormatString::FormatSequence`.
+pub struct FormatSequence {
+    /// The matched text (`match[0]`).
+    source: Vec<u8>
+    begin_pos: u64
+    end_pos: u64
+    /// `flags` and `more_flags`, concatenated.
+    flags: Vec<u8>
+    width: Option<Vec<u8>>
+    /// Without its `.`.
+    precision: Option<Vec<u8>>
+    name: Option<Vec<u8>>
+    /// `type` (`%` for `%%`; `None` for a template token).
+    ty: Option<Vec<u8>>
+    arg_number: Option<Vec<u8>>
+}
+
+pub fn FormatSequence.is_percent(sequence: FormatSequence) -> bool { sequence.ty == Option.Some(b"%") }
+
+pub fn FormatSequence.type_byte(sequence: FormatSequence) -> Option<u8> {
+    match sequence.ty {
+        .Some(ty) if ty.len() > 0 => .Some(ty[0])
+        _ => .None
+    }
+}
+
+pub fn FormatSequence.is_annotated(sequence: FormatSequence) -> bool { sequence.name.is_some() && sequence.source.contains('<') }
+
+pub fn FormatSequence.is_template(sequence: FormatSequence) -> bool { sequence.name.is_some() && sequence.source.contains('{') }
+
+pub fn FormatSequence.style(sequence: FormatSequence) -> Style {
+    if sequence.is_annotated() { .Annotated } else if sequence.is_template() { .Template } else { .Unannotated }
+}
+
+/// `variable_width_argument_number`: `None` unless the width is a `*`.
+pub fn FormatSequence.variable_width_argument_number(sequence: FormatSequence) -> Option<u64> {
+    let .Some(width) = sequence.width else { return .None }
+    if !width[..].starts_with(b"*") { return .None }
+    if width.len() == 1 { return .Some(1) }
+    // `width.match(DIGIT_DOLLAR)['arg_number'].to_i`
+    .Some(first_digit_dollar(width))
+}
+
+/// The number of the first `(\d+)\$` in `s`, as `to_i` reads it
+/// (saturating), or 0.
+priv fn first_digit_dollar(s: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let length = digits(s, i)
+        if length > 0 && byte_at(s, i + length, '$') {
+            let number: u64 = 0
+            for digit in s[i..i + length] { number = number.saturating_mul(10).saturating_add((digit - '0').to_u64()) }
+            return number
+        }
+        i += std.num.max(length, 1)
+    }
+    0
+}
+
+/// `FormatString`.
+pub struct FormatString {
+    sequences: Vec<FormatSequence>
+}
+
+pub fn FormatString.new(source: [u8]) -> FormatString {
+    let sequences: Vec<FormatSequence> = []
+    let i: u64 = 0
+    while i < source.len() {
+        if source[i] == '%' && sequence_at(source, i, false) is .Some((end, captures)) {
+            sequences.push(sequence(source, i, end, captures))
+            i = end
+            continue
+        }
+        i += 1
+    }
+    FormatString { sequences: move sequences }
+}
+
+pub fn FormatString.format_sequences(string: FormatString) -> [FormatSequence] { string.sequences }
+
+/// Whether the whole of `s` is one format sequence (`/\A#{SEQUENCE}\z/`).
+pub fn is_sequence(s: [u8]) -> bool { sequence_at(s, 0, true).is_some() }
+
+/// A byte range of the string, as a capture group.
+@derive(Copy)
+struct Span {
+    from: u64
+    to: u64
+}
+
+/// The capture groups of `SEQUENCE` that the sequence reads.
+@derive(Copy)
+struct Captures {
+    flags_end: u64 = 0
+    width: Option<Span> = .None
+    precision: Option<Span> = .None
+    name: Option<Span> = .None
+    more_flags: Option<Span> = .None
+    ty: Option<Span> = .None
+    /// `arg_number` captured in `flags`, `more_flags`, `width` and
+    /// `precision`; `match[:arg_number]` is the last of them that took part.
+    flags_number: Option<Span> = .None
+    more_number: Option<Span> = .None
+    width_number: Option<Span> = .None
+    precision_number: Option<Span> = .None
+}
+
+priv fn sequence(s: [u8], begin: u64, end: u64, captures: Captures) -> FormatSequence {
+    // Empty for `%%`, whose `flags_end` is `begin + 1`.
+    let flags = s[begin + 1..captures.flags_end].to_vec()
+    if captures.more_flags is .Some(more) { flags.push_bytes(s[more.from..more.to]) }
+    let number = captures.flags_number
+    for later in [captures.more_number, captures.width_number, captures.precision_number] {
+        if later.is_some() { number = later }
+    }
+    FormatSequence {
+        source: s[begin..end].to_vec(),
+        begin_pos: begin,
+        end_pos: end,
+        flags: move flags,
+        width: captured(s, captures.width),
+        precision: captured(s, captures.precision),
+        name: captured(s, captures.name),
+        ty: captured(s, captures.ty),
+        arg_number: captured(s, number),
+    }
+}
+
+priv fn captured(s: [u8], span: Option<Span>) -> Option<Vec<u8>> {
+    match span {
+        .Some(span) => .Some(s[span.from..span.to].to_vec())
+        .None => .None
+    }
+}
+
+priv fn byte_at(s: [u8], p: u64, wanted: u8) -> bool { p < s.len() && s[p] == wanted }
+
+/// The number of digits at `p`.
+priv fn digits(s: [u8], p: u64) -> u64 {
+    let i = p
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' { i += 1 }
+    i - p
+}
+
+priv fn word_len(s: [u8], p: u64) -> u64 {
+    let i = p
+    while i < s.len() && rn.cops.util.is_word(s[i]) { i += 1 }
+    i - p
+}
+
+/// The first match of `SEQUENCE` at `i`; with `whole`, the first that ends at
+/// the end of `s`. The search backtracks in Onigmo's order.
+priv fn sequence_at(s: [u8], i: u64, whole: bool) -> Option<(u64, Captures)> {
+    if !byte_at(s, i, '%') { return .None }
+    // `% (?<type>%)`
+    if byte_at(s, i + 1, '%') && accepts(s, i + 2, whole) {
+        return .Some((i + 2, Captures { flags_end: i + 1, ty: .Some(Span { from: i + 1, to: i + 2 }) }))
+    }
+    // `% (?<flags>FLAG*) (...)`
+    let failed: Set<u64> = Set.new()
+    flag_star(s, i + 1, Captures {}, .None, mut failed, whole)
+}
+
+priv fn accepts(s: [u8], end: u64, whole: bool) -> bool { !whole || end == s.len() }
+
+/// `FLAG*` (greedy) from `p`, then what follows it: the body, or, when these
+/// are the `more_flags` after a name ending at `after_name`, the rest of that
+/// alternative. `failed` remembers the positions from which the rest cannot
+/// match.
+priv fn flag_star(s: [u8], p: u64, captures: Captures, after_name: Option<u64>, mut failed: Set<u64>, whole: bool) -> Option<(u64, Captures)> {
+    if failed.contains(p) { return .None }
+    if p < s.len() && is_flag(s[p]) {
+        let found = flag_star(s, p + 1, captures, after_name, mut failed, whole)
+        if found.is_some() { return found }
+    }
+    let length = digits(s, p)
+    if length > 0 && byte_at(s, p + length, '$') {
+        let numbered = captures
+        let number: Option<Span> = .Some(Span { from: p, to: p + length })
+        if after_name.is_some() { numbered.more_number = number } else { numbered.flags_number = number }
+        let found = flag_star(s, p + length + 1, numbered, after_name, mut failed, whole)
+        if found.is_some() { return found }
+    }
+    let rest = captures
+    let found = match after_name {
+        .Some(from) => {
+            rest.more_flags = .Some(Span { from, to: p })
+            width_precision_type(s, p, rest, whole)
+        }
+        .None => {
+            rest.flags_end = p
+            body(s, p, rest, whole)
+        }
+    }
+    if found.is_none() { let _ = failed.insert(p) }
+    found
+}
+
+priv fn is_flag(b: u8) -> bool {
+    match b {
+        ' ' | '#' | '0' | '+' | '-' => true
+        _ => false
+    }
+}
+
+/// The alternatives after the flags.
+priv fn body(s: [u8], p: u64, captures: Captures, whole: bool) -> Option<(u64, Captures)> {
+    let widths = opt_width(s, p, captures)
+    // WIDTH? PRECISION? NAME? TYPE
+    for (w, after_width) in widths {
+        for (e, after_precision) in opt_precision(s, w, after_width) {
+            if name(s, e, after_precision) is .Some((n, named)) {
+                let found = conversion(s, n, named, whole)
+                if found.is_some() { return found }
+            }
+            let found = conversion(s, e, after_precision, whole)
+            if found.is_some() { return found }
+        }
+    }
+    // WIDTH? NAME PRECISION? TYPE
+    for (w, after_width) in widths {
+        if name(s, w, after_width) is .Some((n, named)) {
+            for (e, after_precision) in opt_precision(s, n, named) {
+                let found = conversion(s, e, after_precision, whole)
+                if found.is_some() { return found }
+            }
+        }
+    }
+    // NAME (?<more_flags>FLAG*) WIDTH? PRECISION? TYPE
+    if name(s, p, captures) is .Some((n, named)) {
+        let failed: Set<u64> = Set.new()
+        let found = flag_star(s, n, named, .Some(n), mut failed, whole)
+        if found.is_some() { return found }
+    }
+    // WIDTH? PRECISION? TEMPLATE_NAME
+    for (w, after_width) in widths {
+        for (e, after_precision) in opt_precision(s, w, after_width) {
+            let found = template_name(s, e, after_precision, whole)
+            if found.is_some() { return found }
+        }
+    }
+    .None
+}
+
+/// `(?<!\#)\{(?<name>\w+)\}`
+priv fn template_name(s: [u8], p: u64, captures: Captures, whole: bool) -> Option<(u64, Captures)> {
+    if (p > 0 && s[p - 1] == '#') || !byte_at(s, p, '{') { return .None }
+    let length = word_len(s, p + 1)
+    if length == 0 || !byte_at(s, p + 1 + length, '}') || !accepts(s, p + length + 2, whole) { return .None }
+    let named = captures
+    named.name = .Some(Span { from: p + 1, to: p + 1 + length })
+    .Some((p + length + 2, named))
+}
+
+priv fn width_precision_type(s: [u8], p: u64, captures: Captures, whole: bool) -> Option<(u64, Captures)> {
+    for (w, after_width) in opt_width(s, p, captures) {
+        for (e, after_precision) in opt_precision(s, w, after_width) {
+            let found = conversion(s, e, after_precision, whole)
+            if found.is_some() { return found }
+        }
+    }
+    .None
+}
+
+/// `NUMBER`: `\d+ | \*(?:\d+\$)? | \#\{.*?\}`, each end with its
+/// `arg_number`, in Onigmo's order.
+priv fn number(s: [u8], p: u64) -> Vec<(u64, Option<Span>)> {
+    let ends: Vec<(u64, Option<Span>)> = []
+    let length = digits(s, p)
+    for back in 0..length { ends.push((p + length - back, .None)) }
+    if byte_at(s, p, '*') {
+        let length = digits(s, p + 1)
+        if length > 0 && byte_at(s, p + 1 + length, '$') { ends.push((p + length + 2, .Some(Span { from: p + 1, to: p + 1 + length }))) }
+        ends.push((p + 1, .None))
+    }
+    if byte_at(s, p, '#') && byte_at(s, p + 1, '{') {
+        let j = p + 2
+        while j < s.len() && s[j] != '\n' {
+            if s[j] == '}' { ends.push((j + 1, .None)) }
+            j += 1
+        }
+    }
+    move ends
+}
+
+priv fn opt_width(s: [u8], p: u64, captures: Captures) -> Vec<(u64, Captures)> {
+    let choices: Vec<(u64, Captures)> = []
+    for (e, numbered) in number(s, p) {
+        let with_width = captures
+        with_width.width = .Some(Span { from: p, to: e })
+        with_width.width_number = numbered
+        choices.push((e, with_width))
+    }
+    choices.push((p, captures))
+    move choices
+}
+
+priv fn opt_precision(s: [u8], p: u64, captures: Captures) -> Vec<(u64, Captures)> {
+    let choices: Vec<(u64, Captures)> = []
+    if byte_at(s, p, '.') {
+        let from = p + 1
+        for (e, numbered) in number(s, from) {
+            let with_precision = captures
+            with_precision.precision = .Some(Span { from, to: e })
+            with_precision.precision_number = numbered
+            choices.push((e, with_precision))
+        }
+        let empty = captures
+        empty.precision = .Some(Span { from, to: from })
+        choices.push((from, empty))
+    }
+    choices.push((p, captures))
+    move choices
+}
+
+/// `<(?<name>\w+)>`
+priv fn name(s: [u8], p: u64, captures: Captures) -> Option<(u64, Captures)> {
+    if !byte_at(s, p, '<') { return .None }
+    let length = word_len(s, p + 1)
+    if length == 0 || !byte_at(s, p + 1 + length, '>') { return .None }
+    let named = captures
+    named.name = .Some(Span { from: p + 1, to: p + 1 + length })
+    .Some((p + length + 2, named))
+}
+
+/// `(?<type>[bBdiouxXeEfgGaAcps])`
+priv fn conversion(s: [u8], p: u64, captures: Captures, whole: bool) -> Option<(u64, Captures)> {
+    if p >= s.len() || !std.slice.any(b"bBdiouxXeEfgGaAcps", { t => t == s[p] }) || !accepts(s, p + 1, whole) { return .None }
+    let typed = captures
+    typed.ty = .Some(Span { from: p, to: p + 1 })
+    .Some((p + 1, typed))
+}

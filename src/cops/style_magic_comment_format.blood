@@ -1,0 +1,232 @@
+namespace rn.cops.style_magic_comment_format
+
+pub const COP_NAME: str = "Style/MagicCommentFormat"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMagicCommentFormat), notes: "0 diffs (offenses, -a, -A): spec corpus (g01-g07); real-world corpus own + default config and --only (cop finds 0 there at defaults); copdiff on the default repos for kebab_case, DirectiveCapitalization uppercase/nil, ValueCapitalization lowercase/uppercase and kebab+upper+upper (up to 41463 offenses), plus -A under kebab+upper+upper (20.7k files corrected); edge cases vs upstream JSON under 9 configs at no TargetRubyVersion, 2.7, 3.3 and 3.4: Emacs -*- -*- (values running through -*-, text after it), Vim set/fileencoding, several directives per line and per comment, value holding a directive, frozen_string_literal, encoding/coding, shareable_constant_value, typed, warn_indent, rbs_inline, shebang, magic comments after code / blank lines / =begin, comment-only and empty files, __END__, CRLF, ISO-8859-1, Shift_JIS, binary, invalid UTF-8, disable directives (same-line and range), clobbering directive+value corrections and infinite-loop errors. Not reproduced: a Latin-1 magic comment with non-ASCII bytes under ValueCapitalization and -a grows every pass; upstream never finishes (OOM), native hits Oniguruma's retry limit and panics" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let kebab = match options.str("EnforcedStyle") {
+        .Some("snake_case") => false
+        .Some("kebab_case") => true
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let directive = capitalization(options, "DirectiveCapitalization")?
+    let value = capitalization(options, "ValueCapitalization")?
+    .Ok(.StyleMagicCommentFormat(Box.new(Configured.new(kebab, directive, value)?)))
+}
+
+@derive(Copy, Eq)
+enum Capitalization {
+    Lowercase
+    Uppercase
+}
+
+priv fn Capitalization.name(capitalization: Capitalization) -> str from {} {
+    match capitalization {
+        .Lowercase => "lowercase"
+        .Uppercase => "uppercase"
+    }
+}
+
+/// `replace_capitalization`.
+priv fn Capitalization.apply(capitalization: Capitalization, text: str) -> str {
+    match capitalization {
+        .Lowercase => rn.cops.util.letter_case.downcase(text)
+        .Uppercase => rn.cops.util.letter_case.upcase(text)
+    }
+}
+
+/// `directive_capitalization` / `value_capitalization`: `nil`, or a
+/// `SupportedCapitalizations` entry upstream knows how to apply.
+priv fn capitalization(options: rn.config.config.CopConfig, key: str) -> Result<Option<Capitalization>, str> {
+    let name = match options.get(key) {
+        .None | .Some(.Nil) => return .Ok(.None)
+        .Some(.Str(s) | .Sym(s)) => s
+        .Some(other) => return .Err("unsupported ${key} ${other.to_s()}")
+    }
+    let capitalization: Capitalization = match name {
+        "lowercase" => .Lowercase
+        "uppercase" => .Uppercase
+        _ => return .Err("unsupported ${key} ${name}")
+    }
+    // `valid_capitalization?` raises unless it is supported.
+    let supported = match options.get("SupportedCapitalizations") {
+        .Some(.Array(entries)) => entries.any({ entry => match entry {
+            .Str(s) | .Sym(s) => s == name
+            _ => false
+        } })
+        _ => false
+    }
+    if !supported { return .Err("${key} ${name} is not in SupportedCapitalizations") }
+    .Ok(.Some(capitalization))
+}
+
+pub struct Configured {
+    kebab: bool
+    directive: Option<Capitalization>
+    value: Option<Capitalization>
+    /// `format(MSG, style: expected_style)`.
+    directive_message: str
+    /// `CommentRange.DIRECTIVE_REGEXP`.
+    directive_regexp: rx.Regex
+    /// `CommentRange.VALUE_REGEXP`.
+    value_regexp: rx.Regex
+}
+
+fn Configured.new(kebab: bool, directive: Option<Capitalization>, value: Option<Capitalization>) -> Result<Configured, str> needs { rx.Cache } {
+    // `[directive_capitalization, style].compact.join(' ').gsub(/_?case\b/, '')`.
+    let prefix = match directive {
+        .None => ""
+        .Some(.Lowercase) => "lower "
+        .Some(.Uppercase) => "upper "
+    }
+    let style = if kebab { "kebab" } else { "snake" }
+    let keywords: Vec<str> = []
+    for keyword in rn.cops.util.magic_comment.KEYWORDS { keywords.push("(?i:${keyword})") }
+    let union = std.text.join(keywords, "|")
+    .Ok(Configured {
+        kebab,
+        directive,
+        value,
+        directive_message: "Prefer ${prefix}${style} case for magic comments.",
+        directive_regexp: compile(union)?,
+        value_regexp: compile("(?:(?:${union}): *)(.*?)(?=;|$$)")?,
+    })
+}
+
+priv fn compile(pattern: str) -> Result<rx.Regex, str> needs { rx.Cache } {
+    match move rx.compile(pattern, 0) {
+        .Ok(regexp) => .Ok(move regexp)
+        .Err(_) => .Err("unsupported magic comment keyword")
+    }
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer, rx.Cache } {
+    // `processed_source.blank?`.
+    let .Some(program) = file.parse.node().as_program_node() else { return [] }
+    if program.statements().body().is_empty() { return [] }
+    let source = file.source
+    let comments = rn.directives.comments.comments(file.parse)
+    let offenses: Vec<rn.offense.Offense> = []
+    let first_code: Option<u64> = .None
+    for i in 0..comments.len() {
+        let line = source.line_index().line_of(comments[i].begin)
+        // `comment_index` keeps the last comment starting on each line.
+        if i + 1 < comments.len() && source.line_index().line_of(comments[i + 1].begin) == line { continue }
+        let .Some(comment) = Comment.new(source, comments[i].begin, comments[i].end) else { continue }
+        if !rn.cops.util.magic_comment.MagicComment.parse(comment.text).valid() { continue }
+        // `0...first_non_comment_token.line`.
+        if first_code is .None { first_code = .Some(first_code_line(file.tokens())) }
+        if line + 1 >= (first_code ?? std.u64.MAX) { break }
+        cop.check(source, comment, mut offenses)
+    }
+    if file.autocorrect { stop_at_clobbering(file, mut offenses) }
+    move offenses
+}
+
+priv fn first_code_line(tokens: rn.tokens.Tokens) -> u64 {
+    for token in tokens.as_slice() {
+        if !token.comment() { return tokens.line(token) }
+    }
+    std.u64.MAX
+}
+
+/// How a comment's offsets map back to the raw source.
+enum Offsets {
+    /// The text is the raw bytes (UTF-8, or ASCII).
+    Raw
+    /// A binary source with non-ASCII bytes (`bytes_as_chars`):
+    /// character offsets are byte offsets.
+    Binary
+    /// Transcoded to UTF-8: character offsets, from the comment's column.
+    Transcoded { line0: u64, col: u64 }
+}
+
+/// A comment's text as upstream's Ruby string.
+struct Comment {
+    begin: u64
+    text: str
+    offsets: Offsets
+}
+
+fn Comment.new(source: rn.source.SourceFile, begin: u64, end: u64) -> Option<Comment> {
+    let bytes = source.raw[begin..end]
+    let encoding = source.encoding()
+    if std.bytes.is_ascii(bytes) || (!encoding.is_binary() && encoding.name == "UTF-8") {
+        let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return .None }
+        return .Some(Comment { begin, text: move text, offsets: .Raw })
+    }
+    if encoding.is_binary() {
+        return .Some(Comment { begin, text: rn.cops.util.bytes_as_chars(bytes), offsets: .Binary })
+    }
+    let (line, col) = source.line_index().line_col(begin)
+    .Some(Comment { begin, text: source.text(begin, end).clone(), offsets: .Transcoded { line0: line - 1, col } })
+}
+
+/// The raw byte offset of the text's byte offset `at`.
+priv fn Comment.raw(comment: Comment, source: rn.source.SourceFile, at: u64) -> u64 {
+    match comment.offsets {
+        .Raw => comment.begin + at
+        .Binary => comment.begin + comment.text[..at].char_count()
+        .Transcoded { line0, col } => source.byte_at(line0, col + comment.text[..at].char_count())
+    }
+}
+
+/// The offense replacing `from..to` of the comment's text with `replacement`,
+/// unless that range already has one.
+priv fn Comment.report(comment: Comment, source: rn.source.SourceFile, from: u64, to: u64, message: str, replacement: str, mut offenses: Vec<rn.offense.Offense>) {
+    let (begin, end) = (comment.raw(source, from), comment.raw(source, to))
+    if offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    // The replacement is written back in the buffer's encoding.
+    let bytes = match comment.offsets {
+        .Binary => rn.cops.util.chars_as_bytes(replacement)
+        _ => std.bytes.of_str(replacement)
+    }
+    let edit = rn.offense.Edit.replace(begin, end, move bytes)
+    offenses.push(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by([move edit]))
+}
+
+fn Configured.check(cop: Configured, source: rn.source.SourceFile, comment: Comment, mut offenses: Vec<rn.offense.Offense>) needs { rx.Cache } {
+    let text = comment.text
+    let (wrong, right) = if cop.kebab { ("_", "-") } else { ("-", "_") }
+    for found in cop.directive_regexp.find_iter(text) {
+        let directive: str = "${text[found.0..found.1]}"
+        let cased = match cop.directive {
+            .Some(capitalization) => capitalization.apply(directive)
+            .None => directive.clone()
+        }
+        if !directive.contains(wrong) && cased == directive { continue }
+        comment.report(source, found.0, found.1, cop.directive_message, std.text.replace(cased, wrong, right), mut offenses)
+    }
+    let .Some(capitalization) = cop.value else { return }
+    let message = "Prefer ${capitalization.name()} for magic comment values."
+    for captures in cop.value_regexp.captures_iter(text) {
+        let .Some((from, to)) = captures.pos(1) else { continue }
+        let value: str = "${text[from..to]}"
+        let cased = capitalization.apply(value)
+        if cased != value { comment.report(source, from, to, message, cased, mut offenses) }
+    }
+}
+
+/// With autocorrect, `add_offense` merges each correction into the cop's
+/// corrector, and a directive and a value correction can overlap (a value
+/// holding a directive keyword). The `ClobberingError` then escapes
+/// `on_new_investigation`: that offense is lost, the error is reported
+/// without a location, and nothing after it is added.
+priv fn stop_at_clobbering(file: rn.cops.FileContext, mut offenses: Vec<rn.offense.Offense>) needs { rn.cops.Report } {
+    let length = file.source.raw.len()
+    let merged = rn.corrector.Corrector.new(length)
+    for i in 0..offenses.len() {
+        if !file.enabled_lines(COP_NAME, offenses[i].begin, offenses[i].end) { continue }
+        let own = rn.corrector.Corrector.new(length)
+        // One replacement per offense: it can't clobber on its own.
+        for edit in offenses[i].edits { let _ = own.replace(edit.begin, edit.end, edit.replacement) }
+        if merged.merge(own).is_ok() { continue }
+        offenses.truncate(i)
+        // Raised from `on_new_investigation`: no node, so no location.
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
+        return
+    }
+}

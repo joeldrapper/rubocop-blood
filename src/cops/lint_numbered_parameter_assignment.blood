@@ -1,0 +1,77 @@
+namespace rn.cops.lint_numbered_parameter_assignment
+
+pub const COP_NAME: str = "Lint/NumberedParameterAssignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNumberedParameterAssignment), notes: "0 diffs: spec corpus, 5 repos own+default config, edge files (op/or/and-asgn, masgn/splat/nested mlhs, for, rescue =>, patterns, named captures, args, `_01`/`_0`/bignum, CRLF, EUC-JP, binary, invalid UTF-8, `_1 = x`) at TargetRubyVersion 2.7, 3.3, 3.4, 4.0" }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintNumberedParameterAssignment(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.LocalVariableWriteNode, .LocalVariableOperatorWriteNode, .LocalVariableOrWriteNode, .LocalVariableAndWriteNode, .LocalVariableTargetNode]) {
+        let .Some((name, range)) = assignment(nodes.node(id)) else { continue }
+        let .Some(message) = message_for(name) else { continue }
+        if nodes.kind(id) == .LocalVariableTargetNode && !is_lvasgn(nodes, id) { continue }
+        offenses.push(rn.offense.Offense.warning(COP_NAME, move message, range.start(), range.end()))
+    }
+    move offenses
+}
+
+/// The name an assignment gives a value to, and the range of its `lvasgn`.
+priv fn assignment(node: prism.Node) -> Option<([u8], prism.Location)> {
+    match node.kind() {
+        .LocalVariableWriteNode => .Some((node.as_local_variable_write_node()?.name().as_slice(), node.location()))
+        .LocalVariableTargetNode => .Some((node.as_local_variable_target_node()?.name().as_slice(), node.location()))
+        .LocalVariableOperatorWriteNode => {
+            let write = node.as_local_variable_operator_write_node()?
+            .Some((write.name().as_slice(), write.name_loc()))
+        }
+        .LocalVariableOrWriteNode => {
+            let write = node.as_local_variable_or_write_node()?
+            .Some((write.name().as_slice(), write.name_loc()))
+        }
+        _ => {
+            let write = node.as_local_variable_and_write_node()?
+            .Some((write.name().as_slice(), write.name_loc()))
+        }
+    }
+}
+
+/// The message when `name` is `_` and digits.
+priv fn message_for(name: [u8]) -> Option<str> {
+    if name.len() < 2 || name[0] != '_' || !std.slice.all(name[1..], { c => std.text.is_ascii_digit(c) }) { return .None }
+    // Upstream prints the number, so without leading zeros.
+    let first: u64 = 1
+    while first + 1 < name.len() && name[first] == '0' { first += 1 }
+    let number = std.text.from_utf8_lossy(name[first..])
+    if number.len() == 1 && number != "0" {
+        .Some("`_${number}` is reserved for numbered parameter; consider another name.")
+    } else {
+        .Some("`_${number}` is similar to numbered parameter; consider another name.")
+    }
+}
+
+/// Whether Parser has an `lvasgn` for a target: in a multiple assignment, a
+/// `for` or a `rescue`, but not in a pattern.
+priv fn is_lvasgn(nodes: rn.cops.nodes.NodeIndex, target: u32) -> bool {
+    let .Some(outer) = visited_parent(nodes, target) else { return false }
+    match nodes.kind(outer) {
+        .MultiWriteNode | .MultiTargetNode | .RescueNode | .ForNode => true
+        .SplatNode => match visited_parent(nodes, outer) {
+            .Some(list) => nodes.kind(list) is .MultiWriteNode | .MultiTargetNode
+            .None => false
+        }
+        _ => false
+    }
+}
+
+/// The nearest ancestor Prism's visitor enters, or a `rescue`.
+priv fn visited_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
+    let outer = nodes.parent(id)?
+    while !nodes.entered(outer) && nodes.kind(outer) != .RescueNode { outer = nodes.parent(outer)? }
+    .Some(outer)
+}

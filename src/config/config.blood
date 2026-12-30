@@ -1,0 +1,531 @@
+/// `RuboCop::Config`: a resolved configuration and what is derived from it
+/// (per-cop configuration and enablement, Include/Exclude matching, target
+/// Ruby and Rails versions, the lockfile's gems). Everything but path and
+/// version comparisons is worked out when the configuration is built.
+namespace rn.config.config
+
+/// A cop's configuration: `Config#for_cop` (the cop's own section with
+/// `Enabled` resolved) or `Config#for_badge` (merged onto its department's
+/// section, which is what `Cop::Base#cop_config` returns).
+pub struct CopConfig {
+    name: str
+    params: Map<rn.config.value.Value, rn.config.value.Value>
+}
+
+pub fn CopConfig.get(cop: CopConfig, key: str) -> Option<view rn.config.value.Value> { rn.config.value.hget(cop.params, key) }
+
+/// The resolved `Enabled` value: `true`, `false`, `"pending"`,
+/// `"preview"`, ...
+pub fn CopConfig.enabled(cop: CopConfig) -> rn.config.value.Value { rn.config.value.copied(cop.get("Enabled")) }
+
+pub fn CopConfig.str(cop: CopConfig, key: str) -> Option<view str> { cop.get(key)?.as_str() }
+
+pub fn CopConfig.bool(cop: CopConfig, key: str) -> Option<bool> { cop.get(key)?.as_bool() }
+
+pub fn CopConfig.int(cop: CopConfig, key: str) -> Option<i64> { if cop.get(key) is .Some(.Int(i)) { .Some(i) } else { .None } }
+
+pub fn CopConfig.strings(cop: CopConfig, key: str) -> Vec<str> {
+    match cop.get(key) {
+        .Some(value) => [item.to_s() for item in value.to_array()]
+        .None => []
+    }
+}
+
+/// Whether `cop_config[key]` is truthy: off unless set.
+pub fn CopConfig.is_on(cop: CopConfig, key: str) -> bool { cop.get(key) is .Some(value) && value.truthy() }
+
+/// Whether `cop_config.fetch(key, true)` is truthy: on unless set to `false` or
+/// `nil`.
+pub fn CopConfig.is_on_by_default(cop: CopConfig, key: str) -> bool { !(cop.get(key) is .Some(value) && !value.truthy()) }
+
+/// An integer that can be left out: `.None` where Ruby's `||` would move on to
+/// the next setting, `Err` for a value of another type.
+pub fn CopConfig.integer(cop: CopConfig, key: str) -> Result<Option<i64>, str> {
+    match cop.get(key) {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => .Ok(.None)
+        .Some(.Int(value)) => .Ok(.Some(value))
+        .Some(other) => .Err("unsupported ${key} ${other.inspect()}")
+    }
+}
+
+/// `AutocorrectLogic#safe_autocorrect?`, which `Offense#correction_safe` says.
+pub fn CopConfig.corrects_safely(cop: CopConfig) -> bool { cop.is_on_by_default("Safe") && cop.is_on_by_default("SafeAutoCorrect") }
+
+/// `Registry` options that change which cops are enabled.
+pub struct RegistryOptions {
+    /// `--only`, qualified.
+    only: Option<Vec<str>>
+    /// `--safe`.
+    safe: bool
+    disable_pending_cops: bool
+    enable_pending_cops: bool
+    /// `--preview` / `--no-preview`.
+    preview: Option<bool>
+}
+
+pub fn RegistryOptions.default() -> RegistryOptions {
+    RegistryOptions { only: .None, safe: false, disable_pending_cops: false, enable_pending_cops: false, preview: .None }
+}
+
+/// A cop's Include and Exclude, interned so that a file is matched once
+/// against each distinct pair.
+pub struct PathPatterns {
+    /// Distinct for each distinct pair of a run.
+    pub id: u64
+    /// `None` includes every file.
+    include: Option<Vec<rn.config.value.Value>>
+    exclude: Vec<rn.config.value.Value>
+}
+
+pub fn PathPatterns.new(id: u64, include: rn.config.value.Value, exclude: rn.config.value.Value) -> PathPatterns {
+    PathPatterns { id, include: if include.is_nil() { .None } else { .Some(include.to_array()) }, exclude: exclude.to_array() }
+}
+
+/// The path-independent parts of `Cop::Base#relevant_file?` and
+/// `Team#roundup_relevant_cops` for a cop.
+pub struct CopFilter {
+    filter: rn.config.tables.Filter
+    lent: Option<view PathPatterns>
+    /// The patterns of a cop neither registered nor configured.
+    own: Vec<PathPatterns>
+}
+
+/// Whether the cop's class supports the target Ruby and Rails versions.
+pub fn CopFilter.supports_targets(filter: CopFilter) -> bool { filter.filter.ruby_ok && filter.filter.rails_ok }
+
+/// Whether the target satisfies the cop's `requires_gem` declarations.
+pub fn CopFilter.gems_ok(filter: CopFilter) -> bool { filter.filter.gems_ok }
+
+/// Its Include/Exclude, when it has either.
+pub fn CopFilter.paths(filter: CopFilter) -> Option<view PathPatterns> {
+    match filter.lent {
+        .Some(patterns) => .Some(patterns)
+        .None => filter.own.get_view(0)
+    }
+}
+
+/// A resolved configuration: a view of one in a store's tables, which stay
+/// as they are while it is read, so any number of threads may.
+pub struct Config {
+    /// The tables of a configuration that is no store's.
+    own: Vec<rn.config.tables.Tables>
+    /// The store's tables.
+    lent: Option<view rn.config.tables.Tables>
+    index: u64
+}
+
+/// A configuration for tests, with these cop sections as they are.
+pub fn Config.stand_in(ruby_version: f64, engine: str, move sections: Vec<CopConfig>) -> Config {
+    let cops = [bare_cop(section.name) for section in sections]
+    let env = rn.config.pathutil.Env { cwd: "/", home: .None }
+    let registry = rn.config.registry.Registry.from_parts([], move cops)
+    let tables = rn.config.tables.Tables.new(move env, move registry, rn.config.obsoletion.Obsoletion.empty())
+    let config = rn.config.tables.Resolved.empty()
+    for section in move sections {
+        let id = tables.add_section(move section)
+        tables.append(mut config.layout, id)
+    }
+    config.base_dir = "/"
+    config.ruby_version = ruby_version
+    config.parser_engine = engine.clone()
+    config.cops = config.layout.slots.clone()
+    config.badges = config.layout.slots.clone()
+    tables.configs.push(move config)
+    Config { own: [move tables], lent: .None, index: 0 }
+}
+
+priv fn bare_cop(name: str) -> rn.config.registry.CopMeta {
+    rn.config.registry.CopMeta { name: name.clone(), min_ruby: .None, max_ruby: .None, gems: [], min_rails: .None, lazy: false }
+}
+
+priv fn Config.tables(config: Config) -> view rn.config.tables.Tables {
+    match config.lent {
+        .Some(tables) => tables
+        .None => config.own[0]
+    }
+}
+
+priv fn Config.resolved(config: Config) -> view rn.config.tables.Resolved {
+    match config.lent {
+        .Some(tables) => tables.configs[config.index]
+        .None => config.own[0].configs[config.index]
+    }
+}
+
+// ---- the hash ----
+
+/// `Config#to_h`: the resolved hash, built anew.
+pub fn Config.to_h(config: Config) -> Map<rn.config.value.Value, rn.config.value.Value> { config.tables().to_hash(config.resolved().layout) }
+
+/// The value under a key, copied.
+pub fn Config.get(config: Config, key: str) -> Option<rn.config.value.Value> {
+    let tables = config.tables()
+    match config.resolved().layout.at(tables.number_of(key)) {
+        0 => .None
+        id => .Some(tables.value(id))
+    }
+}
+
+/// The hash under a key.
+pub fn Config.section(config: Config, key: str) -> Option<view Map<rn.config.value.Value, rn.config.value.Value>> from { config } {
+    config.tables().section(config.resolved().layout, key)
+}
+
+/// `Config#for_all_cops[key]`.
+pub fn Config.all_cops(config: Config, key: str) -> Option<view rn.config.value.Value> from { config } {
+    let section = config.section("AllCops")?
+    rn.config.value.hget(section, key)
+}
+
+/// Whether `AllCops` sets `key` to something truthy.
+pub fn Config.is_on_for_all_cops(config: Config, key: str) -> bool { config.all_cops(key) is .Some(value) && value.truthy() }
+
+pub fn Config.loaded_path(config: Config) -> Option<str> { config.resolved().loaded_path.clone() }
+
+pub fn Config.smart_loaded_path(config: Config) -> str {
+    match config.resolved().loaded_path {
+        .Some(path) => config.env().smart_path(path)
+        .None => ""
+    }
+}
+
+pub fn Config.env(config: Config) -> view rn.config.pathutil.Env { config.tables().env }
+
+/// `Config#base_dir_for_path_parameters`.
+pub fn Config.base_dir_for_path_parameters(config: Config) -> view str { config.resolved().base_dir }
+
+// ---- the registry ----
+
+/// The global cop registry (plugins loaded so far included).
+pub fn Config.registry(config: Config) -> view rn.config.registry.Registry { config.tables().registry }
+
+/// Every cop the registry knows, in registration order.
+pub fn Config.registry_names(config: Config) -> Vec<str> { config.registry().names() }
+
+// ---- per-cop configuration ----
+
+/// `Config#for_cop`: the cop's section with `Enabled` resolved from its
+/// department and `AllCops`. `None` only for names neither registered
+/// nor configured; use [Config.for_cop_owned] for those.
+pub fn Config.for_cop(config: Config, cop: str) -> Option<view CopConfig> from { config } {
+    listed(config.tables(), config.resolved().cops, cop)
+}
+
+/// `Config#for_badge`: the cop's configuration merged onto its
+/// department's (`Cop::Base#cop_config`).
+pub fn Config.for_badge(config: Config, cop: str) -> Option<view CopConfig> from { config } {
+    listed(config.tables(), config.resolved().badges, cop)
+}
+
+/// The section in one of a configuration's lists by cop name.
+priv fn listed(tables: rn.config.tables.Tables, sections: [u32], cop: str) -> Option<view CopConfig> from { tables } {
+    let n = tables.number_of(cop).to_u64()
+    if n == 0 || n >= sections.len() || sections[n] == 0 { return .None }
+    tables.cop(sections[n])
+}
+
+/// `Config#for_cop` for any name.
+pub fn Config.for_cop_owned(config: Config, cop: str) -> CopConfig {
+    if config.for_cop(cop) is .Some(section) { return section.to_owned() }
+    let tables = config.tables()
+    let layout = config.resolved().layout
+    rn.config.tables.compute_for_cop(tables, layout, rn.config.tables.disabled_by_default(tables, layout), cop)
+}
+
+/// `Config#for_badge` for any name.
+pub fn Config.for_badge_owned(config: Config, cop: str) -> CopConfig {
+    if config.for_badge(cop) is .Some(section) { return section.to_owned() }
+    let tables = config.tables()
+    let layout = config.resolved().layout
+    rn.config.tables.compute_for_badge(tables, layout, rn.config.tables.disabled_by_default(tables, layout), cop)
+}
+
+// ---- which cops run ----
+
+/// `Config#cop_enabled?`.
+pub fn Config.cop_enabled_in_config(config: Config, cop: str) -> bool {
+    match config.for_cop(cop) {
+        .Some(section) => rn.config.tables.truthy_param(section.params, "Enabled").is_some()
+        .None => config.for_cop_owned(cop).enabled().truthy()
+    }
+}
+
+/// `Config#missing_default_config_for?`: the default configuration has
+/// the cop but this configuration does not (a plugin this configuration
+/// doesn't load).
+pub fn Config.missing_default_config_for(config: Config, cop: str) -> bool {
+    let tables = config.tables()
+    let n = tables.number_of(cop)
+    if n == 0 || config.resolved().layout.at(n) != 0 { return false }
+    tables.default_config is .Some(defaults) && defaults.at(n) != 0
+}
+
+/// `Registry#enabled?` (`enabled_cop_name?`) for this configuration.
+pub fn Config.cop_enabled(config: Config, cop: str, options: RegistryOptions) -> bool needs { rx.Cache } {
+    if options.only is .Some(only) && only.contains(cop) { return true }
+    match config.for_cop(cop) {
+        .Some(section) => config.section_enabled(section, options)
+        .None => config.section_enabled(config.for_cop_owned(cop), options)
+    }
+}
+
+priv fn Config.section_enabled(config: Config, section: CopConfig, options: RegistryOptions) -> bool needs { rx.Cache } {
+    let on = match section.get("Enabled") {
+        .Some(.Bool(b)) => b
+        .Some(.Str(s)) if s == "pending" =>
+            !options.disable_pending_cops && (options.enable_pending_cops || config.enabled_new_cop(section.name))
+        .Some(.Str(s)) => s == "preview" && config.preview(options.preview)
+        _ => false
+    }
+    on && (!options.safe || !(section.get("Safe") is .Some(safe) && !safe.truthy()))
+}
+
+/// The cops a run with these options mobilizes, in registry order:
+/// `Registry.global.filter_by_badge { !Test && !missing_default_config_for? }.enabled(config)`.
+pub fn Config.enabled_cops(config: Config, options: RegistryOptions) -> Vec<str> needs { rx.Cache } {
+    let out: Vec<str> = []
+    for cop in config.registry().cops {
+        if cop.name.starts_with("Test/") || config.missing_default_config_for(cop.name) { continue }
+        if config.cop_enabled(cop.name, options) { out.push(cop.name.clone()) }
+    }
+    out
+}
+
+/// `ConfigLoader.default_configuration[cop]['Preview']['Enabled'] == false`.
+pub fn Config.default_preview_disabled(config: Config, cop: str) -> bool {
+    config.tables().default_section(.Str(cop.clone())) is .Some(section)
+        && rn.config.value.hget(section, "Preview") is .Some(preview)
+        && preview.get("Enabled") is .Some(.Bool(false))
+}
+
+/// `Config#preview?`.
+pub fn Config.preview(config: Config, option: Option<bool>) -> bool { option ?? config.all_cops("Preview") is .Some(.Bool(true)) }
+
+pub fn Config.disabled_new_cops(config: Config) -> bool { config.all_cops("NewCops") is .Some(.Str(s)) && s == "disable" }
+
+pub fn Config.enabled_new_cops(config: Config) -> bool { config.all_cops("NewCops") is .Some(.Str(s)) && s == "enable" }
+
+/// `Config#enabled_new_cop?`.
+pub fn Config.enabled_new_cop(config: Config, cop: str) -> bool needs { rx.Cache } {
+    let setting = config.new_cops_setting_for(cop)
+    setting == "enable" || config.version_covers(setting, cop)
+}
+
+/// The `NewCops` of a cop's department, or else of `AllCops`.
+priv fn Config.new_cops_setting_for(config: Config, cop: str) -> str {
+    if config.department_of(cop) is .Some(department) && rn.config.tables.truthy_param(department, "NewCops") is .Some(own) { return own.to_s() }
+    if config.all_cops("NewCops") is .Some(value) { value.to_s() } else { "" }
+}
+
+priv fn Config.department_of(config: Config, cop: str) -> Option<view Map<rn.config.value.Value, rn.config.value.Value>> from { config } {
+    rn.config.tables.department_section(config.tables(), config.resolved().layout, cop)
+}
+
+/// Whether `NewCops` is a version, and the cop is no newer.
+priv fn Config.version_covers(config: Config, setting: str, cop: str) -> bool needs { rx.Cache } {
+    let .Some(covered) = comparable(setting) else { return false }
+    let .Some(section) = config.section(cop) else { return false }
+    let .Some(value) = rn.config.value.hget(section, "VersionAdded") else { return false }
+    comparable(value.to_s()) is .Some(added) && added <= covered
+}
+
+priv fn comparable(version: str) -> Option<rn.config.version.GemVersion> needs { rx.Cache } {
+    if version.is_empty() || !std.text.is_ascii_digit(version.byte(0)) { return .None }
+    rn.config.version.GemVersion.new(version)
+}
+
+/// `Config#pending_cops`: names of pending cops not covered by a
+/// `NewCops` setting, outside disabled departments.
+pub fn Config.pending_cops(config: Config) -> Vec<str> needs { rx.Cache } {
+    let tables = config.tables()
+    let out: Vec<str> = []
+    for id in config.resolved().layout.entries {
+        let .Some(cop) = tables.cop(id) else { continue }
+        if !(cop.get("Enabled") is .Some(.Str(s)) && s == "pending") { continue }
+        if config.department_of(cop.name) is .Some(d) && rn.config.value.hget(d, "Enabled") is .Some(.Bool(false)) { continue }
+        if config.new_cops_setting_for(cop.name) != "disable" && !config.enabled_new_cop(cop.name) { out.push(cop.name.clone()) }
+    }
+    out
+}
+
+// ---- files ----
+
+/// `Config#possibly_include_hidden?`.
+pub fn Config.possibly_include_hidden(config: Config) -> bool { config.resolved().include.any({ pattern => may_match_hidden(pattern) }) }
+
+priv fn may_match_hidden(pattern: rn.config.value.Value) -> bool {
+    match pattern {
+        .Regexp(_) => true
+        .Str(s) => s.starts_with(".") || s.contains("/.")
+        .Sym(s) => s.starts_with(".") || s.contains("/.")
+        _ => false
+    }
+}
+
+/// `Config#file_to_include?`.
+pub fn Config.file_to_include(config: Config, path: str) -> bool needs { rx.Cache } { config.included(path, false) }
+
+/// `Config#allowed_camel_case_file?`.
+pub fn Config.allowed_camel_case_file(config: Config, path: str) -> bool needs { rx.Cache } {
+    rn.config.pathutil.extname(path) == ".gemspec" || config.included(path, true)
+}
+
+/// Whether an `AllCops: Include` pattern, only those with a capital letter
+/// if `camel`, matches the file.
+priv fn Config.included(config: Config, file: str, camel: bool) -> bool needs { rx.Cache } {
+    let relative = config.path_relative_to_config(file)
+    let outside = relative.starts_with("..")
+    if relative.starts_with(".") && !outside && !config.possibly_include_hidden() { return false }
+    let absolute = config.env().expand(file)
+    for pattern in config.resolved().include {
+        if camel && !has_capital(pattern.to_s()) { continue }
+        let path = if outside || names_outside(pattern) { absolute } else { relative }
+        if rn.config.pathutil.match_path(config.env(), pattern, path) { return true }
+    }
+    false
+}
+
+/// `Config#path_relative_to_config`.
+priv fn Config.path_relative_to_config(config: Config, path: str) -> str { config.env().relative_path(path, config.resolved().base_dir) }
+
+priv fn has_capital(s: str) -> bool { s.find_byte_from(0, { c => std.text.is_ascii_upper(c) }).is_some() }
+
+/// Whether a pattern is matched against the absolute path: it is absolute
+/// itself, or goes up from the configuration's directory.
+priv fn names_outside(pattern: rn.config.value.Value) -> bool {
+    match pattern {
+        .Str(s) => s.starts_with("..") || rn.config.pathutil.is_absolute(s)
+        .Sym(s) => s.starts_with("..") || rn.config.pathutil.is_absolute(s)
+        _ => false
+    }
+}
+
+/// `Config#file_to_exclude?`.
+pub fn Config.file_to_exclude(config: Config, path: str) -> bool needs { rx.Cache } {
+    let file = config.env().expand(path)
+    for pattern in config.resolved().exclude {
+        if rn.config.pathutil.match_path(config.env(), pattern, file) { return true }
+    }
+    false
+}
+
+/// `Cop::Base#relevant_file?` for `cop` (Include/Exclude of its badge
+/// configuration, and its `requires_gem` declarations).
+pub fn Config.cop_relevant_file(config: Config, cop: str, path: str) -> bool needs { rx.Cache } {
+    config.filter_relevant_file(config.cop_filter(cop), path)
+}
+
+/// What decides whether a cop inspects a file, apart from the file.
+pub fn Config.cop_filter(config: Config, cop: str) -> CopFilter from { config } {
+    let tables = config.tables()
+    let filters = config.resolved().filters
+    let n = tables.number_of(cop).to_u64()
+    if config.for_badge(cop).is_some() && n < filters.len() {
+        let filter = filters[n]
+        return CopFilter { filter, lent: if filter.paths == 0 { .None } else { tables.patterns.get_view(filter.paths.to_u64()) }, own: [] }
+    }
+    let params = config.for_badge_owned(cop).params
+    let include = rn.config.value.copied(rn.config.tables.truthy_param(params, "Include"))
+    let exclude = rn.config.value.copied(rn.config.tables.truthy_param(params, "Exclude"))
+    let own: Vec<PathPatterns> = []
+    if !include.is_nil() || !exclude.is_nil() { own.push(PathPatterns.new(std.u64.MAX, include, exclude)) }
+    CopFilter { filter: rn.config.tables.Filter.ANY, lent: .None, own }
+}
+
+/// [Config.cop_relevant_file] for a cop's [Config.cop_filter], for
+/// callers asking it of many files.
+pub fn Config.filter_relevant_file(config: Config, filter: CopFilter, file: str) -> bool needs { rx.Cache } {
+    if !filter.gems_ok() { return false }
+    match filter.paths() {
+        .Some(patterns) => config.paths_select(patterns, file)
+        .None => true
+    }
+}
+
+/// Whether a cop with these Include/Exclude patterns inspects `file`.
+pub fn Config.paths_select(config: Config, patterns: PathPatterns, file: str) -> bool needs { rx.Cache } {
+    if file == "(string)" { return true }
+    let relative = config.path_relative_to_config(file)
+    if patterns.include is .Some(include) && !config.any_includes(include, file, relative) { return false }
+    !config.any_matches(patterns.exclude, relative) && !config.any_matches(patterns.exclude, file)
+}
+
+priv fn Config.any_includes(config: Config, patterns: [rn.config.value.Value], file: str, relative: str) -> bool needs { rx.Cache } {
+    if config.any_matches(patterns, relative) { return true }
+    if relative.starts_with("..") { return config.any_matches(patterns, file) }
+    let outside = [p.clone() for p in patterns if names_outside(p)]
+    if outside.is_empty() { return false }
+    let absolute = if rn.config.pathutil.is_absolute(file) { file.clone() } else { config.env().expand(file) }
+    for pattern in outside {
+        if rn.config.pathutil.match_path(config.env(), pattern, absolute) { return true }
+    }
+    false
+}
+
+priv fn Config.any_matches(config: Config, patterns: [rn.config.value.Value], path: str) -> bool needs { rx.Cache } {
+    for pattern in patterns {
+        let hit = match pattern {
+            .Str(s) if !rn.config.fnmatch.may_match(s, path) && !s.starts_with("..") => false
+            .Str(s) if !rn.config.pathutil.is_glob(s) => s == path
+            _ => rn.config.pathutil.match_path(config.env(), pattern, path)
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// Whether the cop's class supports the target Ruby version
+/// (`minimum_target_ruby_version` / `maximum_target_ruby_version`), as
+/// `Team#roundup_relevant_cops` checks.
+pub fn Config.cop_supports_target_ruby(config: Config, cop: str) -> bool { config.cop_filter(cop).filter.ruby_ok }
+
+/// Whether the cop's class supports the target Rails version.
+pub fn Config.cop_supports_target_rails(config: Config, cop: str) -> bool { config.cop_filter(cop).filter.rails_ok }
+
+// ---- versions and extensions ----
+
+/// `Config#target_ruby_version` (the default, 2.7, when detection
+/// failed; the error itself is reported while loading).
+pub fn Config.target_ruby_version(config: Config) -> f64 { config.resolved().ruby_version }
+
+/// `Config#parser_engine`, normalised as `ProcessedSource` does
+/// (`default` means `parser_whitequark` below Ruby 3.3).
+pub fn Config.parser_engine(config: Config) -> view str { config.resolved().parser_engine }
+
+/// Whether upstream's AST has Ruby 3.4's `itblock` and `it` lvar: target
+/// Ruby 3.4 or later under a Prism engine. Parser's `Ruby34` grammar
+/// (`parser_whitequark`) has neither: there `x.each { it }` is a plain
+/// `block` with empty args and `it` is `(send nil :it)`, as before 3.4.
+pub fn Config.it_block(config: Config) -> bool { config.target_ruby_version() >= 3.4 && config.parser_engine() != "parser_whitequark" }
+
+/// `Config#gem_versions_in_target`: the lockfile's gem versions (`None`
+/// without a lockfile, empty when Bundler can't parse it).
+pub fn Config.gem_versions_in_target(config: Config) -> Option<Vec<(str, str)>> { config.resolved().gem_versions.clone() }
+
+/// `Config#path_sourced_gems_in_target`.
+pub fn Config.path_sourced_gems_in_target(config: Config) -> Option<Vec<str>> { config.resolved().path_sourced.clone() }
+
+/// `Config#target_rails_version`.
+pub fn Config.target_rails_version(config: Config) -> f64 { config.resolved().rails_version }
+
+/// `ConfigLoader.loaded_features`, resolved as `FeatureLoader` resolves
+/// them, for the bridge worker to require.
+pub fn Config.requires_(config: Config) -> Vec<str> { config.tables().feature_targets.clone() }
+
+/// `ConfigLoader.loaded_plugins` (their names), for the bridge worker to
+/// integrate as `Plugin.integrate_plugins` does: their cops register
+/// and their defaults join `ConfigLoader.default_configuration`, which
+/// cops read through `default_cop_config`.
+pub fn Config.plugins(config: Config) -> Vec<str> { config.tables().loaded_plugins.clone() }
+
+/// Whether any plugin or required feature is loaded so far. Both are
+/// process-wide and grow as configurations load.
+pub fn Config.extensions_loaded(config: Config) -> bool {
+    !config.tables().feature_targets.is_empty() || !config.tables().loaded_plugins.is_empty()
+}
+
+/// Whether the plugin or required feature `gem` is loaded so far
+/// (process-wide, like [Config.extensions_loaded]).
+pub fn Config.extension_loaded(config: Config, gem: str) -> bool {
+    config.tables().loaded_plugins.contains(gem) || config.tables().feature_targets.contains(gem)
+}

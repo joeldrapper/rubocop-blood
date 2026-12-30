@@ -126,3 +126,23 @@ cop thread time was the same walk repeated. After converting 326 default cops
 (PR 477): rails 6.9 s → 3.6 s cold, corpus total 14.0 s → 8.4 s, index build
 0.08 s per rails run. Cops with scope machines or a visit order that isn't
 preorder keep their own walk, some behind an exact early exit.
+
+## 2026-12-30: The project is written in Blood, not Rust (asked for by Joel, 2026-12-30)
+
+The whole program moved from Rust to Blood in one change. RuboCop's output is
+still the fixed contract; how the program is built is not. Everywhere above,
+"Rust" now reads "the native program", and `src/**/*.rs` paths are the
+`.blood` files of the same name.
+
+- **Parsing:** Prism 2.1.0's C sources are vendored and called directly.
+  `src/prism/flat.c` writes the tree straight into the node index, so the
+  `ruby-prism` crate and its separate walk are gone.
+- **Regexps:** the same Oniguruma 6.9.10, vendored. Patterns that used Rust's
+  `regex` crate run on it too (`src/regex/`).
+- **YAML:** libyaml, vendored.
+- **C in the project:** six small files outside `vendor/`, listed in
+  `package.blood`; the rest of the program is Blood.
+- **rubydex (decision of 2026-11-19) needs revisiting before Phase B.** It
+  chose a Rust crate. From Blood the index can come from `rubydex`'s C
+  interface (which needs a Rust toolchain to build) or be our own. Open until
+  Phase B starts.

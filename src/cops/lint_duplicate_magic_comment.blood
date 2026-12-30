@@ -1,0 +1,115 @@
+namespace rn.cops.lint_duplicate_magic_comment
+
+pub const COP_NAME: str = "Lint/DuplicateMagicComment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: .Some(.LintDuplicateMagicComment), status: .Verified, notes: "No config options. Native-confirmed (worker disabled). 0 diffs: copdiff spec corpus (6), src/default repos (0 offenses), edge files (Emacs/Vim/simple, =begin, __END__, CRLF, CR CR LF, BOM, binary, EUC-JP, ^D/^Z/NUL; targets 2.7, 3.4, 3.4 and 3.3 parser_prism; 169); difftest repos src/default and --specs rubocop (9); autocorrect -a/-A native, 0 diffs (rails/mastodon/discourse, --specs rubocop, edge files byte for byte)" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Duplicate magic comment detected."
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDuplicateMagicComment(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer, rx.Cache } {
+    let source = file.source
+    let encodings: Vec<u64> = []
+    let frozen: Vec<u64> = []
+    for line in 0..scan_limit(source) {
+        let text = line_text(source, line)
+        if !is_plausible(text) { continue }
+        let comment = rn.cops.util.magic_comment.MagicComment.parse(text)
+        if comment.encoding_specified() { encodings.push(line) } else if comment.frozen_string_literal_specified() { frozen.push(line) }
+    }
+    if encodings.len() < 2 && frozen.len() < 2 { return [] }
+    let leading = leading_line_count(file)
+    let offenses: Vec<rn.offense.Offense> = []
+    for lines in [encodings, frozen] {
+        for i in 1..std.num.max(lines.len(), 1) { if lines[i] < leading { offenses.push(offense(source, lines[i])) } }
+    }
+    move offenses
+}
+
+/// How many lines to look for magic comments in, without asking for tokens: at
+/// least all the leading comment lines. It stops before the first line that has
+/// code for certain.
+priv fn scan_limit(source: rn.source.SourceFile) -> u64 {
+    let count = source.line_count()
+    let in_document = false
+    for i in 0..count {
+        let line = source.line_text(i)
+        let marker = if in_document { "=end" } else { "=begin" }
+        if line.starts_with(marker) {
+            // `=beginfoo` starts a document in Parser but not in Prism.
+            if line.len() > marker.len() && !std.text.is_ascii_space(line.byte(marker.len())) { return count }
+            in_document = !in_document
+            continue
+        }
+        if !in_document && is_code(line) {
+            // The lexer may stop at one of these.
+            return if line.find_byte_from(0, { byte => byte == 0 || byte == 0x04 || byte == 0x1a }).is_some() { count } else { i }
+        }
+    }
+    count
+}
+
+/// Whether the line is not blank, a comment or continued from the last.
+priv fn is_code(line: str) -> bool {
+    let at: u64 = 0
+    while at < line.len() {
+        if line.matches_at(at, "\u{feff}") {
+            at += 3
+        } else if rn.cops.util.is_space(line.byte(at)) {
+            at += 1
+        } else {
+            return line.byte(at) != '#' && line.byte(at) != '\\'
+        }
+    }
+    false
+}
+
+/// A line as `processed_source.lines` holds it, with bytes of a binary file that
+/// are not ASCII as characters that no magic comment has.
+priv fn line_text(source: rn.source.SourceFile, line: u64) -> str {
+    if !source.encoding().is_binary() { return source.line_text(line) }
+    let text = ""
+    for byte in source.line_bytes(line) { text.push_scalar(if byte < 0x80 { byte.to_u32() } else { 0xfffd }) }
+    move text
+}
+
+/// Whether the line names a magic comment that this cop knows, in any case.
+priv fn is_plausible(line: str) -> bool {
+    for at in 0..line.len() {
+        for word in ["coding", "frozen"] { if at + word.len() <= line.len() && std.bytes.eq_ignore_ascii_case(line, at, at + word.len(), word) { return true } }
+    }
+    false
+}
+
+/// `leading_comment_lines.size`
+priv fn leading_line_count(file: rn.cops.FileContext) -> u64 needs { rn.tokens.lex.Lexer } {
+    let count = rn.cops.util.processed_lines_len(file)
+    let tokens = file.tokens()
+    for token in tokens.as_slice() { if !token.comment() { return std.num.min(tokens.line(token) - 1, count) } }
+    count
+}
+
+/// The offense on a line and the removal of the line, as `range_by_whole_lines`
+/// has it. The removal adds a character for the line break, unless the range ends
+/// in a CR, which `source_lines` chomps too (`"a\r\r\n"`).
+priv fn offense(source: rn.source.SourceFile, line: u64) -> rn.offense.Offense {
+    let index = source.line_index()
+    let begin = index.line_start(line)
+    let end = source.raw.len()
+    let removed_to = end
+    if line + 1 < index.line_count() {
+        removed_to = index.line_start(line + 1)
+        end = removed_to - 1
+        if end > begin && source.raw[end - 1] == '\r' { end -= 1 }
+        if end > begin && source.raw[end - 1] == '\r' { removed_to = end }
+    }
+    rn.offense.Offense.warning(COP_NAME, MSG.clone(), begin, end).corrected_by([rn.offense.Edit.remove(begin, removed_to)])
+}

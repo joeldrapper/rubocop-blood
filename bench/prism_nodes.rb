@@ -1,0 +1,558 @@
+# frozen_string_literal: true
+
+# Generates src/prism/nodes.blood from vendor/prism/config.json: one Copy
+# handle per Prism node type with the accessors the ruby-prism crate had, and
+# the schema tables; and src/prism/flat.c, which writes Prism's tree straight
+# into the flat arrays those handles read.
+#
+#   ruby bench/prism_nodes.rb          # write the file
+#   ruby bench/prism_nodes.rb --check  # fail when it is out of date
+
+require 'json'
+
+ROOT = File.expand_path('..', __dir__)
+OUT = File.join(ROOT, 'src/prism/nodes.blood')
+FLAT = File.join(ROOT, 'src/prism/flat.c')
+CONFIG = JSON.parse(File.read(File.join(ROOT, 'vendor/prism/config.json')))
+FLAGS = CONFIG['flags'].to_h { |f| [f['name'], f['values'].map { |v| v['name'] }] }
+UNTYPED = ['non-void expression', 'pattern expression', 'Node', nil].freeze
+# Words of a node's record before its fields: kind, flags, start, length and
+# the node's number in preorder.
+HEADER = 5
+# type => [schema code, words]
+CODES = {
+  'node' => [1, 1], 'node?' => [1, 1], 'node[]' => [2, 2],
+  'string' => [3, 2], 'constant' => [4, 1], 'constant?' => [4, 1],
+  'constant[]' => [5, 2], 'location' => [6, 2], 'location?' => [7, 2],
+  'uint8' => [8, 1], 'uint32' => [9, 1], 'integer' => [10, 3], 'double' => [11, 2]
+}.freeze
+
+def snake(name) = name.gsub(/(?<!^)([A-Z])/) { "_#{$1}" }.downcase
+
+def typed(field)
+  kind = field['kind']
+  kind.is_a?(String) && !UNTYPED.include?(kind) ? kind : nil
+end
+
+def accessor(owner, field, at)
+  name = field['name']
+  sig = "pub fn #{owner}.#{name}(n: #{owner})"
+  kind = typed(field)
+  case field['type']
+  when 'node'
+    "#{sig} -> #{kind || 'Node'} { #{kind || 'Node'} { t: n.t, id: n.t.word(n.id, #{at}) } }"
+  when 'node?'
+    <<~BLOOD.chomp
+      #{sig} -> Option<#{kind || 'Node'}> {
+          let id = n.t.word(n.id, #{at})
+          if id == 0 { .None } else { .Some(#{kind || 'Node'} { t: n.t, id }) }
+      }
+    BLOOD
+  when 'node[]' then "#{sig} -> NodeList { NodeList { t: n.t, at: n.t.word(n.id, #{at}), size: n.t.word(n.id, #{at + 1}) } }"
+  when 'string' then "#{sig} -> [u8] { n.t.bytes(n.t.word(n.id, #{at}), n.t.word(n.id, #{at + 1})) }"
+  when 'constant' then "#{sig} -> ConstantId { ConstantId { t: n.t, id: n.t.word(n.id, #{at}) } }"
+  when 'constant?'
+    <<~BLOOD.chomp
+      #{sig} -> Option<ConstantId> {
+          let id = n.t.word(n.id, #{at})
+          if id == 0 { .None } else { .Some(ConstantId { t: n.t, id }) }
+      }
+    BLOOD
+  when 'constant[]' then "#{sig} -> ConstantList { ConstantList { t: n.t, at: n.t.word(n.id, #{at}), size: n.t.word(n.id, #{at + 1}) } }"
+  when 'location' then "#{sig} -> Location { n.t.location(n.id, #{at}) }"
+  when 'location?'
+    <<~BLOOD.chomp
+      #{sig} -> Option<Location> {
+          if n.t.word(n.id, #{at + 1}) == 0 { .None } else { .Some(n.t.location(n.id, #{at})) }
+      }
+    BLOOD
+  when 'uint8' then "#{sig} -> u8 { n.t.word(n.id, #{at}).to_u8() }"
+  when 'uint32' then "#{sig} -> u32 { n.t.word(n.id, #{at}) }"
+  when 'integer'
+    "#{sig} -> Integer { Integer { t: n.t, at: n.t.word(n.id, #{at}), size: n.t.word(n.id, #{at + 1}), negative: n.t.word(n.id, #{at + 2}) != 0 } }"
+  when 'double' then "#{sig} -> f64 { n.t.double(n.id, #{at}) }"
+  end
+end
+
+# C statements that fill words `at`.. of the record `w` from `field`.
+def store(field, at)
+  name = field['name']
+  case CODES.fetch(field['type'])[0]
+  when 1, 2 then nil
+  when 3 then "string(f, &n->#{name}, w + #{at});"
+  when 4, 8, 9 then "w[#{at}] = n->#{name};"
+  when 5 then "constants(f, &n->#{name}, w + #{at});"
+  when 6, 7 then "w[#{at}] = n->#{name}.start; w[#{at + 1}] = n->#{name}.length;"
+  when 10 then "integer(f, &n->#{name}, w + #{at});"
+  when 11 then "memcpy(w + #{at}, &n->#{name}, 8);"
+  end
+end
+
+# C statements that queue a field's children; fields are queued last first.
+def queue(field, at)
+  name = field['name']
+  entered = typed(field) ? 'id' : 'id | ENTERED'
+  case CODES.fetch(field['type'])[0]
+  when 1 then "child(f, (const pm_node_t *) n->#{name}, at + #{at}, #{entered}, w + #{at});"
+  when 2 then "children(f, &n->#{name}, id | ENTERED, w + #{at});"
+  end
+end
+
+def flat_case(node)
+  at = HEADER
+  placed = (node['fields'] || []).map { |f| [f, at].tap { at += CODES.fetch(f['type'])[1] } }
+  body = placed.filter_map { |f, i| store(f, i) } + placed.reverse.filter_map { |f, i| queue(f, i) }
+  type = snake(node['name'])
+  lines = ["case PM_#{type.upcase}: {"]
+  lines << "    const pm_#{type}_t *n = (const pm_#{type}_t *) node;" unless body.empty?
+  lines << "    uint32_t *w = record(f, node, id, #{at});"
+  lines << '    (void) w;' if body.empty?
+  (lines + body.map { |l| "    #{l}" } + ['    break;', '}']).map { |l| "            #{l}" }.join("\n")
+end
+
+def receiver_case(name, field)
+  type = snake("#{name}Node")
+  "        case PM_#{type.upcase}: return (pm_node_t *) ((const pm_#{type}_t *) node)->#{field};"
+end
+
+nodes = CONFIG['nodes']
+out = +<<~BLOOD
+  // Generated by bench/prism_nodes.rb from vendor/prism/config.json. Do not edit.
+  namespace prism
+
+  /// The type of a Prism node.
+  @derive(Copy, Eq, Ord, Hash, Show)
+  @repr(u8)
+  pub enum Kind {
+  #{nodes.map { |n| "    #{n['name']}" }.join("
+")}
+  }
+
+  pub const KIND_COUNT: u64 = #{nodes.size}
+
+  /// Every kind, in Prism's type order (type 1 first).
+  pub const KINDS: [Kind; #{nodes.size}] = [
+  #{nodes.map { |n| "    Kind.#{n['name']}," }.join("
+")}
+  ]
+BLOOD
+
+leaves = nodes.map { |n| (n['fields'] || []).none? { |f| %w[node node? node[]].include?(f['type']) } }
+out << "\n/// Whether nodes of each kind can have no children.\npub const LEAVES: [bool; #{nodes.size}] = [\n"
+leaves.each_slice(12) { |s| out << "    #{s.join(', ')},\n" }
+out << "]\n"
+out << "\n/// A kind's position in KINDS.\n@inline\npub fn Kind.index(k: Kind) -> u64 {\n    match k {\n"
+nodes.each_with_index { |n, i| out << "        .#{n['name']} => #{i}\n" }
+out << "    }\n}\n"
+
+starts = [0]
+table = []
+nodes.each do |node|
+  (node['fields'] || []).each do |f|
+    code = CODES.fetch(f['type'])[0]
+    # Children behind a typed field are walked without the generic enter hook.
+    code += 16 if typed(f) && f['type'].start_with?('node') && f['type'] != 'node[]'
+    table << code
+  end
+  starts << table.size
+end
+out << "
+/// Field codes of every kind, back to back (see load.blood).
+"
+out << "pub const FIELDS: [u8; #{table.size}] = [
+"
+table.each_slice(20) { |s| out << "    #{s.join(', ')},
+" }
+out << "]
+
+/// Where each kind's codes start in FIELDS.
+pub const FIELD_STARTS: [u16; #{starts.size}] = [
+"
+starts.each_slice(16) { |s| out << "    #{s.join(', ')},
+" }
+out << "]
+"
+
+nodes.each_with_index do |node, i|
+  name = node['name']
+  out << <<~BLOOD
+
+    @derive(Copy)
+    pub struct #{name} {
+        t: view Tree
+        id: u32
+    }
+
+    pub fn Node.as_#{snake(name)}(n: Node) -> Option<#{name}> {
+        if n.t.word(n.id, 0) == #{i} { .Some(#{name} { t: n.t, id: n.id }) } else { .None }
+    }
+    pub fn #{name}.as_node(n: #{name}) -> Node { Node { t: n.t, id: n.id } }
+    pub fn #{name}.location(n: #{name}) -> Location { n.t.location(n.id, 2) }
+    pub fn #{name}.flags(n: #{name}) -> u32 { n.t.word(n.id, 1) }
+  BLOOD
+  if node['flags']
+    FLAGS.fetch(node['flags']).each_with_index do |flag, bit|
+      # The first two bits are the flags every node has.
+      out << "pub fn #{name}.is_#{flag.downcase}(n: #{name}) -> bool { n.t.word(n.id, 1) & #{1 << (bit + 2)} != 0 }
+"
+    end
+  end
+  at = HEADER
+  (node['fields'] || []).each do |f|
+    out << accessor(name, f, at) << "
+"
+    at += CODES.fetch(f['type'])[1]
+  end
+end
+
+# The accessors are small and read everywhere.
+out.gsub!(/^(?:@inline\n)?pub fn /, "@inline(always)\npub fn ")
+
+flat = <<~C
+  // Generated by bench/prism_nodes.rb from vendor/prism/config.json. Do not edit.
+  //
+  // Parses a file with Prism and writes its tree into the flat arrays that
+  // src/prism/load.blood keeps: one record of words per node, in preorder.
+  #include <stdlib.h>
+  #include <string.h>
+  #include "prism.h"
+  #include "prism/internal/arena.h"
+  #include "prism/internal/buffer.h"
+  #include "prism/internal/options.h"
+  #include "prism/internal/parser.h"
+  #include "prism/internal/serialize.h"
+  #include "prism/internal/stringy.h"
+
+  #define ENTERED 0x80000000u
+  #define NO_PARENT 0x7fffffffu
+  // A string's offset is into the source rather than the buffer.
+  #define IN_SOURCE 0x80000000u
+  // A slot is in `lists` rather than `words`.
+  #define IN_LISTS 0x80000000u
+
+  typedef struct { uint32_t *data; size_t size, capacity; } words_t;
+  typedef struct { const pm_node_t *node; uint32_t slot, parent; } entry_t;
+  typedef struct {
+      const uint8_t *source;
+      size_t length;
+      pm_buffer_t buffer;
+      words_t words, lists, records, parents, tokens;
+      entry_t *stack;
+      size_t depth, stack_capacity;
+      uint32_t names;
+      pm_parser_t *parser;
+      bool like_parser;
+  } flat_t;
+
+  static void reserve(words_t *w, size_t capacity) {
+      w->data = malloc(capacity * sizeof(uint32_t));
+      if (w->data == NULL) abort();
+      w->capacity = capacity;
+  }
+
+  static inline uint32_t *extend(words_t *w, size_t count) {
+      if (w->size + count > w->capacity) {
+          while (w->size + count > w->capacity) w->capacity = w->capacity ? w->capacity * 2 : 1024;
+          w->data = realloc(w->data, w->capacity * sizeof(uint32_t));
+          if (w->data == NULL) abort();
+      }
+      uint32_t *at = w->data + w->size;
+      w->size += count;
+      return at;
+  }
+
+  static inline void push(flat_t *f, const pm_node_t *node, uint32_t slot, uint32_t parent) {
+      if (f->depth == f->stack_capacity) {
+          f->stack_capacity = f->stack_capacity ? f->stack_capacity * 2 : 256;
+          f->stack = realloc(f->stack, f->stack_capacity * sizeof(entry_t));
+          if (f->stack == NULL) abort();
+      }
+      f->stack[f->depth++] = (entry_t) { node, slot, parent };
+  }
+
+  static inline uint32_t *record(flat_t *f, const pm_node_t *node, uint32_t id, size_t count) {
+      uint32_t *w = extend(&f->words, count);
+      w[0] = (uint32_t) node->type - 1;
+      w[1] = node->flags;
+      w[2] = node->location.start;
+      w[3] = node->location.length;
+      w[4] = id;
+      return w;
+  }
+
+  static inline void child(flat_t *f, const pm_node_t *node, uint32_t slot, uint32_t parent, uint32_t *w) {
+      w[0] = 0;
+      if (node != NULL) push(f, node, slot, parent);
+  }
+
+  static inline void children(flat_t *f, const pm_node_list_t *list, uint32_t parent, uint32_t *w) {
+      uint32_t at = (uint32_t) f->lists.size;
+      w[0] = at;
+      w[1] = (uint32_t) list->size;
+      extend(&f->lists, list->size);
+      for (size_t i = list->size; i > 0; i--) push(f, list->nodes[i - 1], (at + (uint32_t) i - 1) | IN_LISTS, parent);
+  }
+
+  static inline void string(flat_t *f, const pm_string_t *string, uint32_t *w) {
+      const uint8_t *start = pm_string_source(string);
+      size_t length = pm_string_length(string);
+      if (start >= f->source && start + length <= f->source + f->length) {
+          w[0] = (uint32_t) (start - f->source) | IN_SOURCE;
+      } else {
+          w[0] = (uint32_t) f->buffer.length;
+          if (length > 0) pm_buffer_append_bytes(&f->buffer, start, length);
+      }
+      w[1] = (uint32_t) length;
+  }
+
+  static inline void constants(flat_t *f, const pm_constant_id_list_t *list, uint32_t *w) {
+      w[0] = (uint32_t) f->lists.size;
+      w[1] = (uint32_t) list->size;
+      if (list->size > 0) memcpy(extend(&f->lists, list->size), list->ids, list->size * sizeof(uint32_t));
+  }
+
+  static inline void integer(flat_t *f, const pm_integer_t *integer, uint32_t *w) {
+      size_t count = integer->values == NULL ? 1 : integer->length;
+      w[0] = (uint32_t) f->lists.size;
+      w[1] = (uint32_t) count;
+      w[2] = integer->negative;
+      memcpy(extend(&f->lists, count), integer->values == NULL ? &integer->value : integer->values, count * sizeof(uint32_t));
+  }
+
+  static bool is_numeric(const pm_node_t *node) {
+      return node->type == PM_INTEGER_NODE || node->type == PM_FLOAT_NODE || node->type == PM_RATIONAL_NODE || node->type == PM_IMAGINARY_NODE;
+  }
+
+  static void start_at(pm_node_t *node, uint32_t start) {
+      node->location.length += node->location.start - start;
+      node->location.start = start;
+  }
+
+  // Extends a number to a sign at `start`, before it.
+  static void sign_number(pm_node_t *number, uint32_t start, bool negative) {
+      start_at(number, start);
+      switch (number->type) {
+          case PM_INTEGER_NODE: ((pm_integer_node_t *) number)->value.negative = negative; break;
+          case PM_FLOAT_NODE: if (negative) ((pm_float_node_t *) number)->value *= -1; break;
+          case PM_RATIONAL_NODE: ((pm_rational_node_t *) number)->numerator.negative = negative; break;
+          default: sign_number(((pm_imaginary_node_t *) number)->numeric, start, negative);
+      }
+  }
+
+  // The node that `node` begins with when it is a call, a constant path or an
+  // assignment to one.
+  static pm_node_t *receiver_of(const pm_node_t *node) {
+      switch (node->type) {
+  #{%w[Call CallAndWrite CallOperatorWrite CallOrWrite IndexAndWrite IndexOperatorWrite IndexOrWrite].map { |name| receiver_case(name, 'receiver') }.join("\n")}
+  #{receiver_case('ConstantPath', 'parent')}
+  #{%w[ConstantPathWrite ConstantPathAndWrite ConstantPathOperatorWrite ConstantPathOrWrite].map { |name| receiver_case(name, 'target') }.join("\n")}
+          default: return NULL;
+      }
+  }
+
+  // Whether `node` is a prefix operator and its operand.
+  static bool is_prefix(const pm_node_t *node) {
+      const pm_call_node_t *call = (const pm_call_node_t *) node;
+      return node->type == PM_CALL_NODE && call->receiver != NULL && call->message_loc.start == node->location.start
+          && call->message_loc.length == 1 && call->receiver->location.start > node->location.start;
+  }
+
+  // Whether `node` is `left ** right`.
+  static bool is_power(const flat_t *f, const pm_node_t *node) {
+      const pm_call_node_t *call = (const pm_call_node_t *) node;
+      return node->type == PM_CALL_NODE && call->receiver != NULL && call->call_operator_loc.length == 0
+          && call->message_loc.length == 2 && f->source[call->message_loc.start] == '*';
+  }
+
+  // The Parser gem reads a sign, any space and an unsigned number as one
+  // literal: `- 1.abs` is `(send (int -1) :abs)`, where Prism has `-@` around
+  // `1.abs`. Returns the operand of such a sign, the sign now part of its
+  // number, and any other prefix call as it is.
+  static pm_node_t *fold_sign(const flat_t *f, pm_call_node_t *call) {
+      pm_node_t *operand = call->receiver;
+      uint32_t start = call->base.location.start;
+      uint8_t sign = f->source[start];
+      uint8_t first = f->source[operand->location.start];
+      if ((sign != '-' && sign != '+') || first < '0' || first > '9') return &call->base;
+      pm_node_t *number = operand;
+      while (!is_numeric(number)) {
+          pm_node_t *receiver = receiver_of(number);
+          // The sign of `- 2 ** 2` is that of the power.
+          if (receiver == NULL || (is_power(f, number) && is_numeric(receiver))) return &call->base;
+          number = receiver;
+      }
+      for (pm_node_t *node = operand; node != number; node = receiver_of(node)) start_at(node, start);
+      sign_number(number, start, sign == '-');
+      operand->flags |= call->base.flags & PM_NODE_FLAG_NEWLINE;
+      return operand;
+  }
+
+  // And a sign before the number that a `**` raises applies to the power:
+  // `+1 ** 2` is `(send (send (int 1) :** (int 2)) :+@)` to the Parser gem.
+  // Prism agrees on `-1 ** 2` only, and raises the `+1`, or all of `!+1`.
+  static pm_node_t *lower_power(flat_t *f, pm_call_node_t *power) {
+      pm_node_t *outer = power->receiver;
+      pm_call_node_t *prefix = NULL;
+      pm_node_t *number = outer;
+      while (is_prefix(number)) {
+          prefix = (pm_call_node_t *) number;
+          number = prefix->receiver;
+      }
+      if (!is_numeric(number)) return &power->base;
+      uint32_t start = number->location.start;
+      if (f->source[start] == '+') {
+          pm_call_node_t *plus = pm_arena_zalloc(f->parser->arena, sizeof(pm_call_node_t), _Alignof(pm_call_node_t));
+          plus->base = (pm_node_t) { .type = PM_CALL_NODE, .location = number->location };
+          plus->message_loc = (pm_location_t) { .start = start, .length = 1 };
+          plus->name = pm_constant_pool_insert_constant(&f->parser->metadata_arena, &f->parser->constant_pool, (const uint8_t *) "+@", 2);
+          if (prefix == NULL) outer = &plus->base;
+          else prefix->receiver = &plus->base;
+          prefix = plus;
+          start_at(number, start + 1);
+          if (number->type == PM_IMAGINARY_NODE) start_at(((pm_imaginary_node_t *) number)->numeric, start + 1);
+      } else if (prefix == NULL || f->source[prefix->base.location.start] != '+') {
+          return &power->base;
+      }
+      uint32_t end = power->base.location.start + power->base.location.length;
+      outer->flags |= power->base.flags & PM_NODE_FLAG_NEWLINE;
+      prefix->receiver = &power->base;
+      power->receiver = number;
+      start_at(&power->base, number->location.start);
+      for (pm_node_t *node = outer; node != &power->base; node = ((pm_call_node_t *) node)->receiver) node->location.length = end - node->location.start;
+      return outer;
+  }
+
+  // The call as the Parser gem has it.
+  static const pm_node_t *as_parser(flat_t *f, const pm_node_t *node) {
+      if (is_power(f, node)) node = lower_power(f, (pm_call_node_t *) node);
+      return is_prefix(node) ? fold_sign(f, (pm_call_node_t *) node) : node;
+  }
+
+  static void flatten(flat_t *f, const pm_node_t *root) {
+      push(f, root, 0, NO_PARENT | ENTERED);
+      while (f->depth > 0) {
+          entry_t entry = f->stack[--f->depth];
+          const pm_node_t *node = entry.node;
+          if (f->like_parser && node->type == PM_CALL_NODE) node = as_parser(f, node);
+          uint32_t id = (uint32_t) f->records.size;
+          uint32_t at = (uint32_t) f->words.size;
+          *extend(&f->records, 1) = at;
+          *extend(&f->parents, 1) = entry.parent;
+          // Slot 0 is the root's, which nothing reads.
+          if (entry.slot & IN_LISTS) f->lists.data[entry.slot & ~IN_LISTS] = at;
+          else f->words.data[entry.slot] = at;
+          switch (node->type) {
+  #{nodes.map { |n| flat_case(n) }.join("\n")}
+              default:
+                  abort();
+          }
+      }
+  }
+
+  // Keeps a token as it is lexed: type, start, end and the lexer's state.
+  static void on_token(pm_parser_t *parser, pm_token_t *token, void *data) {
+      flat_t *f = data;
+      ptrdiff_t start = token->start - f->source;
+      ptrdiff_t end = token->end - f->source;
+      if (start < 0) start = 0;
+      if (end < start) end = start;
+      uint32_t *w = extend(&f->tokens, 4);
+      w[0] = token->type; w[1] = (uint32_t) start; w[2] = (uint32_t) end; w[3] = (uint32_t) parser->lex_state;
+  }
+
+  // Appends where each constant's text is to the lists, and returns where
+  // they start.
+  static uint32_t names(flat_t *f, const pm_constant_pool_t *pool) {
+      uint32_t at = (uint32_t) f->lists.size;
+      uint32_t *w = extend(&f->lists, (size_t) pool->size * 2);
+      for (uint32_t i = 0; i < pool->size; i++) {
+          const pm_constant_t *constant = &pool->constants[i];
+          if (constant->start >= f->source && constant->start + constant->length <= f->source + f->length) {
+              w[i * 2] = (uint32_t) (constant->start - f->source) | IN_SOURCE;
+          } else {
+              w[i * 2] = (uint32_t) f->buffer.length;
+              pm_buffer_append_bytes(&f->buffer, constant->start, constant->length);
+          }
+          w[i * 2 + 1] = (uint32_t) constant->length;
+      }
+      return at;
+  }
+
+  // `lex` keeps the tokens, `like_parser` gives signs the shape they have in the
+  // Parser gem's tree.
+  void *rn_prism_parse(const uint8_t *source, size_t length, const char *data, int32_t lex, int32_t like_parser) {
+      flat_t *f = calloc(1, sizeof(flat_t));
+      if (f == NULL) abort();
+      f->source = source;
+      f->length = length;
+      reserve(&f->words, length * 2 + 64);
+      reserve(&f->records, length / 5 + 16);
+      reserve(&f->parents, length / 5 + 16);
+      pm_options_t options = { 0 };
+      pm_options_read(&options, data);
+      pm_arena_t arena = { 0 };
+      pm_parser_t parser;
+      pm_parser_init(&arena, &parser, source, length, &options);
+      f->parser = &parser;
+      f->like_parser = like_parser;
+      if (lex) {
+          reserve(&f->tokens, length + 32);
+          pm_parser_lex_callback_set(&parser, on_token, f);
+      }
+      pm_node_t *root = pm_parse(&parser);
+      // Prism's serializer writes everything but the tree and the constants:
+      // a lone `nil` and an empty pool stand in for them.
+      pm_nil_node_t nil = { .base = { .type = PM_NIL_NODE } };
+      pm_constant_pool_t pool = parser.constant_pool;
+      parser.constant_pool.size = 0;
+      parser.constant_pool.capacity = 0;
+      pm_serialize_content(&parser, (pm_node_t *) &nil, &f->buffer);
+      parser.constant_pool = pool;
+      extend(&f->words, 1)[0] = 0;
+      flatten(f, root);
+      f->names = names(f, &parser.constant_pool);
+      pm_parser_cleanup(&parser);
+      pm_arena_cleanup(&arena);
+      pm_options_cleanup(&options);
+      return f;
+  }
+
+  // The lengths of the arrays rn_prism_take fills.
+  void rn_prism_sizes(const void *handle, uint32_t *out) {
+      const flat_t *f = handle;
+      out[0] = (uint32_t) f->buffer.length;
+      out[1] = (uint32_t) f->words.size;
+      out[2] = (uint32_t) f->lists.size;
+      out[3] = (uint32_t) f->records.size;
+      out[4] = (uint32_t) f->tokens.size / 4;
+      out[5] = f->names;
+  }
+
+  // Copies the arrays out and frees the handle.
+  void rn_prism_take(void *handle, uint8_t *buffer, uint32_t *words, uint32_t *lists, uint32_t *records, uint32_t *parents, uint32_t *tokens) {
+      flat_t *f = handle;
+      memcpy(buffer, f->buffer.value, f->buffer.length);
+      memcpy(words, f->words.data, f->words.size * sizeof(uint32_t));
+      if (f->lists.size > 0) memcpy(lists, f->lists.data, f->lists.size * sizeof(uint32_t));
+      memcpy(records, f->records.data, f->records.size * sizeof(uint32_t));
+      memcpy(parents, f->parents.data, f->parents.size * sizeof(uint32_t));
+      if (f->tokens.size > 0) memcpy(tokens, f->tokens.data, f->tokens.size * sizeof(uint32_t));
+      pm_buffer_cleanup(&f->buffer);
+      free(f->words.data);
+      free(f->lists.data);
+      free(f->records.data);
+      free(f->parents.data);
+      free(f->tokens.data);
+      free(f->stack);
+      free(f);
+  }
+C
+
+if ARGV.include?('--check')
+  { OUT => out, FLAT => flat }.each do |path, text|
+    abort "#{path} is out of date: run ruby bench/prism_nodes.rb" unless File.exist?(path) && File.read(path) == text
+  end
+else
+  File.write(OUT, out)
+  File.write(FLAT, flat)
+end

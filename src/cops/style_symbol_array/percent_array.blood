@@ -1,0 +1,403 @@
+namespace rn.cops.style_symbol_array.percent_array
+
+/// What upstream's Ruby strings for node values are.
+@derive(Copy, Eq)
+pub enum ValueEnc {
+    /// UTF-8 (the source is UTF-8 or US-ASCII).
+    Utf8
+    /// UTF-8 once the source is re-encoded: values come from parsing
+    /// re-encoded text again (Prism's are in the source's encoding).
+    Transcoded
+    /// ASCII-8BIT: values keep their bytes.
+    Binary
+}
+
+pub fn ValueEnc.of(source: rn.source.SourceFile) -> ValueEnc {
+    let encoding = source.encoding()
+    if encoding.is_binary() { return .Binary }
+    if encoding.name == "UTF-8" || encoding.name == "US-ASCII" { .Utf8 } else { .Transcoded }
+}
+
+/// The encoding of a Ruby string upstream inspects.
+@derive(Copy, Eq)
+pub enum StrEnc {
+    Utf8
+    /// An ASCII-only `Symbol#to_s` (Ruby interns those as US-ASCII).
+    UsAscii
+    Binary
+}
+
+/// A `str` value's, where `forced_utf8` is Prism's flag for a literal with a
+/// `\u` escape: in a binary source Parser makes those values UTF-8, as Ruby
+/// does.
+pub fn StrEnc.of_literal(enc: ValueEnc, forced_utf8: bool) -> StrEnc {
+    if enc == .Binary && !forced_utf8 { .Binary } else { .Utf8 }
+}
+
+/// A `sym` value's `to_s`.
+pub fn StrEnc.of_sym(value: [u8], enc: ValueEnc, forced_utf8: bool) -> StrEnc {
+    if std.bytes.is_ascii(value) { .UsAscii } else { StrEnc.of_literal(enc, forced_utf8) }
+}
+
+/// Whether Parser makes `s`'s value UTF-8 in a binary source: it has a `\u`
+/// escape of a non-ASCII character. Prism's flag for it is missing on the parts
+/// of an interpolated symbol (ruby-prism 2.1), so a part without its own quotes
+/// (an interpolated part) also has its source scanned.
+pub fn forced_utf8(s: prism.StringNode) -> bool {
+    if s.is_forced_utf8_encoding() { return true }
+    if s.opening_loc().is_some() { return false }
+    let src = s.content_loc().as_slice()
+    let i: u64 = 0
+    while i < src.len() {
+        if src[i] != '\\' {
+            i += 1
+            continue
+        }
+        if i + 1 < src.len() && src[i + 1] == 'u' && non_ascii_escape(src[i + 2..]) { return true }
+        i += 2
+    }
+    false
+}
+
+/// Whether the text after `\u` names a character above ASCII: four hex digits,
+/// or several code points in braces.
+priv fn non_ascii_escape(rest: [u8]) -> bool {
+    if rest.is_empty() || rest[0] != '{' { return rest.len() >= 4 && above_ascii(rest[..4]) }
+    let close = std.bytes.find_byte_opt(rest, '}') ?? rest.len()
+    let from: u64 = 1
+    for i in 1..close {
+        if rn.cops.util.is_space(rest[i]) {
+            if above_ascii(rest[from..i]) { return true }
+            from = i + 1
+        }
+    }
+    above_ascii(rest[from..close])
+}
+
+/// Whether `digits` are a hex number above 0x7F.
+priv fn above_ascii(digits: [u8]) -> bool {
+    let value: u64 = 0
+    for b in digits {
+        let digit: u8 = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            return false
+        }
+        value = std.num.min(value * 16 + digit.to_u64(), 0x1_0000_0000)
+    }
+    value > 0x7f && value < 0x1_0000_0000
+}
+
+/// `raw[begin..end]` as Parser's buffer holds it.
+pub fn buffer_bytes(source: rn.source.SourceFile, begin: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    source.buffer_bytes(begin, end, mut out)
+    move out
+}
+
+priv const DELIMITER_TYPES: [str; 11] = ["%", "%i", "%I", "%q", "%Q", "%r", "%s", "%w", "%W", "%x", "default"]
+
+/// `PreferredDelimiters.new(type, config, nil).delimiters`: the `chars` of
+/// `Style/PercentLiteralDelimiters`' `PreferredDelimiters` for `ty`. `Err`
+/// where upstream raises (an invalid key, no string for the type).
+pub fn preferred_delimiters(config: rn.config.config.Config, ty: str) -> Result<Vec<u32>, str> {
+    let own = config.for_cop_owned("Style/PercentLiteralDelimiters")
+    let .Some(rn.config.value.Value.Hash(preferred)) = own.get("PreferredDelimiters") else { return .Err("PreferredDelimiters is not a hash") }
+    for key in preferred.keys_view() {
+        let known = if key is rn.config.value.Value.Str(name) { delimiter_type(name) } else { false }
+        if !known { return .Err("Invalid preferred delimiter config key: ${key.inspect()}") }
+    }
+    let of_type = preferred.get_view(rn.config.value.Value.Str(ty.clone()))
+    let chosen = match preferred.get_view(rn.config.value.Value.Str("default")) {
+        .Some(fallback) => match of_type {
+            .Some(value) if value.truthy() => value
+            _ => fallback
+        }
+        .None => match of_type {
+            .Some(value) => value
+            .None => return .Err("PreferredDelimiters for ${ty} is not a string")
+        }
+    }
+    let .Some(rn.config.value.Value.Str(text)) = .Some(chosen) else { return .Err("PreferredDelimiters for ${ty} is not a string") }
+    let chars: Vec<u32> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = text.decode_char(at)
+        chars.push(decoded.c + 0u32)
+        at += decoded.len
+    }
+    .Ok(move chars)
+}
+
+priv fn delimiter_type(name: str) -> bool {
+    for ty in DELIMITER_TYPES {
+        if ty == name { return true }
+    }
+    false
+}
+
+/// Whether `call` is a Parser `send` (not `csend`) without `)` and with a
+/// literal block: its array arguments are in
+/// `invalid_percent_array_context?`.
+pub fn ambiguous_block_call(call: prism.CallNode) -> bool {
+    if call.call_operator_loc() is .Some(dot) && dot.as_slice() == b"&." { return false }
+    if call.closing_loc() is .Some(paren) && paren.as_slice() == b")" { return false }
+    rn.shapes.literal_block(call).is_some()
+}
+
+/// The 0-based lines of the file's comments, sorted.
+pub fn comment_lines(parse: prism.Tree, source: rn.source.SourceFile) -> Vec<u64> {
+    let index = source.line_index()
+    let lines: Vec<u64> = []
+    for comment in parse.comments() { lines.push(index.line_of(comment.location().start())) }
+    std.slice.sort_unstable(mut lines[..])
+    move lines
+}
+
+/// `comments_in_array?`: a comment on the array's first line up to, but not
+/// including, its last.
+pub fn comments_in_array(comment_lines: [u64], first_line: u64, last_line: u64) -> bool {
+    let i = std.slice.partition_point(comment_lines, { line => line < first_line })
+    i < comment_lines.len() && comment_lines[i] < last_line
+}
+
+/// The `%<prefer>s` of `build_message_for_bracketed_array`, and the state of
+/// the message `format` makes with it: a binary source's code is a binary
+/// string.
+pub fn preferred_array_code(code: [u8], enc: ValueEnc) -> (str, Option<rn.rstring.State>) {
+    if std.bytes.count_byte(code, '\n') > 0 {
+        return ("an array literal `[...]`", Option<rn.rstring.State>.None)
+    }
+    let quoted = rn.source.Quote.of_bytes(code, enc == .Binary)
+    ("`${quoted.text}`", quoted.state(rn.rstring.State.FORMATTED_BINARY))
+}
+
+/// A `dstr`/`dsym` child.
+pub enum Part {
+    /// A `str` with its value; `utf8` for a value Parser makes UTF-8 whatever
+    /// the source's encoding (see [`StrEnc.of_literal`]).
+    Str { begin: u64, end: u64, value: Vec<u8>, utf8: bool }
+    /// A `#{}`.
+    Begin { begin: u64, end: u64 }
+    /// A variable interpolated without braces, without its `#`.
+    Var { begin: u64, end: u64 }
+}
+
+pub fn Part.range(part: Part) -> (u64, u64) {
+    match part {
+        .Str { begin, end, .. } | .Begin { begin, end } | .Var { begin, end } => (begin, end)
+    }
+}
+
+/// `build_interpolated_string_literal`.
+pub fn build_interpolated_string_literal(source: rn.source.SourceFile, parts: [Part], enc: ValueEnc) -> Vec<u8> needs { std.sys.Env } {
+    let out: Vec<u8> = ['"']
+    for part in parts {
+        match part {
+            .Str { value, utf8, .. } => {
+                let shown = inspect(value, StrEnc.of_literal(enc, utf8))
+                out.push_bytes(shown[1..shown.len() - 1])
+            }
+            .Begin { begin, end } => source.buffer_bytes(begin, end, mut out)
+            .Var { begin, end } => {
+                out.push_bytes(b"#{")
+                source.buffer_bytes(begin, end, mut out)
+                out.push('}')
+            }
+        }
+    }
+    out.push('"')
+    move out
+}
+
+/// `build_bracketed_array_with_appropriate_whitespace`: `elements` joined as
+/// upstream does, with the whitespace of the percent array whose elements span
+/// `ranges` (Prism's ranges, which start at the `#` of a `#@var`, as
+/// `element_begin` does), between `open_end` (after `%i[`) and `close_start`.
+pub fn build_bracketed_array_with_appropriate_whitespace(source: rn.source.SourceFile, elements: [Vec<u8>], ranges: [(u64, u64)], open_end: u64, close_start: u64) -> Vec<u8> {
+    let between: Vec<u8> = if ranges.len() >= 2 { buffer_bytes(source, ranges[0].1, ranges[1].0) } else { [' '] }
+    let out: Vec<u8> = ['[']
+    source.buffer_bytes(open_end, ranges[0].0, mut out)
+    for i in 0..elements.len() {
+        if i > 0 {
+            out.push(',')
+            out.push_bytes(between)
+        }
+        out.push_bytes(elements[i])
+    }
+    source.buffer_bytes(ranges[ranges.len() - 1].1, close_start, mut out)
+    out.push(']')
+    move out
+}
+
+/// A word of `PercentLiteralCorrector`: its range and the value of its
+/// `str`/`sym` node (`children.first.to_s`).
+pub struct Word {
+    begin: u64
+    end: u64
+    value: Vec<u8>
+    /// The value's encoding.
+    enc: StrEnc
+}
+
+/// `PercentLiteralCorrector#correct(corrector, node, char)`: the text that
+/// replaces the bracketed array at `node`. `delimiters` are those of
+/// `%<char>` and `%<CHAR>`.
+pub fn percent_literal_correction(source: rn.source.SourceFile, node: (u64, u64), words: [Word], char: u8, delimiters: [Vec<u32>; 2]) -> Vec<u8> needs { std.sys.Env } {
+    let escape = false
+    for word in words {
+        if needs_escaping(word.value, word.enc) {
+            escape = true
+            break
+        }
+    }
+    let delims: Vec<u32> = if escape { delimiters[1].clone() } else { delimiters[0].clone() }
+    let out: Vec<u8> = ['%', if escape { std.text.ascii_upper(char) } else { char }]
+    if !delims.is_empty() { out.push_bytes(utf8_of(delims[0])) }
+    let lines = source.line_index()
+    if lines.line_of(node.0) == lines.line_of(node.1) {
+        for i in 0..words.len() {
+            if i > 0 { out.push(' ') }
+            out.push_bytes(fix_escaped_content(words[i].value, escape, delims, words[i].enc))
+        }
+    } else {
+        multiline_contents(source, node, words, escape, delims, mut out)
+    }
+    if delims.len() > 1 { out.push_bytes(utf8_of(delims[1])) }
+    move out
+}
+
+/// The words of a multi-line literal, with the array's line breaks.
+priv fn multiline_contents(source: rn.source.SourceFile, node: (u64, u64), words: [Word], escape: bool, delims: [u32], mut out: Vec<u8>) needs { std.sys.Env } {
+    let lines = source.line_index()
+    let written = buffer_bytes(source, node.0, node.1)
+    // The range of each line of the array's source.
+    let rows: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 0..written.len() {
+        if written[i] == '\n' {
+            rows.push((from, i))
+            from = i + 1
+        }
+    }
+    rows.push((from, written.len()))
+    let base = lines.line_of(node.0)
+    let previous = base
+    for index in 0..words.len() {
+        let line = lines.line_of(words[index].begin)
+        // `line_breaks`
+        if line == previous {
+            if index != 0 || line != base { out.push(' ') }
+        } else {
+            out.push('\n')
+            let first = previous - base + 1
+            let limit = std.num.min(line - base + 1, rows.len())
+            if first < limit {
+                let between = written[rows[first].0..rows[limit - 1].1]
+                let word = buffer_bytes(source, words[index].begin, words[index].end)
+                out.push_bytes(between[..find(between, word) ?? between.len()])
+            }
+        }
+        previous = lines.line_of(words[index].end)
+        out.push_bytes(fix_escaped_content(words[index].value, escape, delims, words[index].enc))
+    }
+    // `end_content`
+    let last = written[rows[rows.len() - 1].0..]
+    let indent = rn.cops.util.skip_space(last, 0)
+    if indent < last.len() && last[indent] == ']' {
+        out.push('\n')
+        out.push_bytes(last[..indent])
+    }
+}
+
+priv fn find(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() { return .Some(0) }
+    let at = std.bytes.find(hay, 0, hay.len(), needle)
+    if at < hay.len() { .Some(at) } else { .None }
+}
+
+/// `String#gsub` of a fixed string.
+priv fn replace(s: [u8], from: [u8], to: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if !from.is_empty() && s[i..].starts_with(from) {
+            out.push_bytes(to)
+            i += from.len()
+        } else {
+            out.push(s[i])
+            i += 1
+        }
+    }
+    move out
+}
+
+/// `String#scan`'s count of a fixed, non-empty string.
+priv fn count(s: [u8], needle: [u8]) -> u64 {
+    let found: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i..].starts_with(needle) {
+            found += 1
+            i += needle.len()
+        } else {
+            i += 1
+        }
+    }
+    found
+}
+
+priv fn utf8_of(c: u32) -> Vec<u8> {
+    let text = ""
+    text.push_scalar(c)
+    std.bytes.of_str(text)
+}
+
+/// `fix_escaped_content` with `substitute_escaped_delimiters`.
+priv fn fix_escaped_content(value: [u8], escape: bool, delims: [u32], enc: StrEnc) -> Vec<u8> needs { std.sys.Env } {
+    let content = if escape { escape_string(value, enc) } else { value.to_vec() }
+    // Balanced bracket delimiters need no escaping.
+    if !delims.is_empty() && delims[0] != delims[delims.len() - 1] {
+        if count(content, utf8_of(delims[0])) == count(content, utf8_of(delims[delims.len() - 1])) { return move content }
+    }
+    for c in delims {
+        let delimiter = utf8_of(c)
+        let escaped: Vec<u8> = ['\\']
+        escaped.push_bytes(delimiter)
+        content = replace(content, delimiter, escaped)
+    }
+    move content
+}
+
+/// `Util#escape_string`: `inspect[1..-2]` with `\"` as `"`.
+priv fn escape_string(value: [u8], enc: StrEnc) -> Vec<u8> needs { std.sys.Env } {
+    let shown = inspect(value, enc)
+    replace(shown[1..shown.len() - 1], b"\\\"", b"\"")
+}
+
+/// `Util#needs_escaping?`.
+priv fn needs_escaping(value: [u8], enc: StrEnc) -> bool needs { std.sys.Env } {
+    rn.cops.style_string_literals.double_quotes_required(escape_string(value, enc))
+}
+
+/// `Util#to_string_literal`.
+pub fn to_string_literal(value: [u8], enc: StrEnc) -> Vec<u8> needs { std.sys.Env } {
+    let utf8 = std.bytes.is_valid_utf8(value)
+    if enc == .Utf8 && !utf8 { return inspect(value, enc) }
+    // `compatible_external_encoding_for?` (on a copy).
+    let compatible = if rn.cops.util.ruby_inspect.utf8_external() { utf8 } else { std.bytes.is_ascii(value) }
+    if needs_escaping(value, enc) && compatible { return inspect(value, enc) }
+    let out: Vec<u8> = ['\'']
+    out.push_bytes(replace(replace(value, b"\\", b"\\\\"), b"\\\"", b"\""))
+    out.push('\'')
+    move out
+}
+
+/// `String#inspect` of a value.
+pub fn inspect(value: [u8], enc: StrEnc) -> Vec<u8> needs { std.sys.Env } {
+    rn.cops.util.ruby_inspect.str_inspect(value, if enc == .Utf8 { .Utf8 } else { .Binary })
+}

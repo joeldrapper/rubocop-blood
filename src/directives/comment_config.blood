@@ -1,0 +1,492 @@
+/// `RuboCop::CommentConfig` (with its `DisableNext` and `PushPop` parts):
+/// which cops `# rubocop:` directives disable on which lines.
+///
+/// Lines are 1-based inside this module, as upstream counts them; methods
+/// that say so take 0-based lines. Disabled ranges use `NEG_INF` and
+/// `POS_INF` for upstream's `-Float::INFINITY` and `Float::INFINITY`.
+///
+/// Upstream quirks reproduced:
+/// - `# rubocop:disable Syntax` (unqualified) disables `Lint/Syntax`: the
+///   `Lint/Syntax` exclusion happens before names are qualified.
+/// - A directive that follows other comment text (`# note # rubocop:disable
+///   X`) counts, but only for its own line (`single_line?`); so does one
+///   inside a `=begin` block, for the block's first line.
+/// - Snake-case bare names are camel-cased and qualified
+///   (`line_length` -> `Layout/LineLength`), while a qualified name is used
+///   exactly as written (`layout/line_length` matches no cop).
+/// - Bare names emit "no department given" warnings, once per lookup; a bare
+///   name that two departments share (`MultipleComparison`) is an error that
+///   aborts upstream's run.
+/// - No directive is honoured in a file whose source doesn't contain
+///   `rubocop`, and then config-disabled cops get no disabled ranges either.
+namespace rn.directives.comment_config
+
+pub const NEG_INF: i64 = std.i64.MIN
+pub const POS_INF: i64 = std.i64.MAX
+
+/// Which directive opened a disabled range.
+@derive(Copy, Eq)
+pub enum DirRef {
+    /// Index into `CommentConfig.directives`.
+    Comment(u64)
+    /// The configuration, which disables the cop.
+    Config
+}
+
+/// `CommentConfig::DirectiveRange`: disabled lines `begin..=end` (1-based).
+@derive(Copy, Eq)
+pub struct DirectiveRange {
+    begin: i64
+    end: i64
+    directive: DirRef
+}
+
+/// A cop and its disabled ranges.
+pub struct CopRanges {
+    cop: str
+    ranges: Vec<DirectiveRange>
+}
+
+/// An `enable` comment and the names it enables needlessly.
+pub struct ExtraEnabled {
+    comment: rn.directives.comments.Comment
+    names: Vec<str>
+}
+
+/// The per-file directive state. Build it once per file with `new`.
+pub struct CommentConfig {
+    /// Every comment that matches the directive pattern, in source order.
+    comments: Vec<rn.directives.directive.DirectiveComment>
+    config_directive: rn.directives.directive.DirectiveComment
+    /// Empty when the file doesn't mention `rubocop`.
+    lines: rn.directives.lines.SourceLines
+    disabled: Disabled
+    opt_in: Set<str>
+    extra_enabled: Vec<ExtraEnabled>
+    messages: Vec<str>
+}
+
+/// Parses the directives of one file. `src` is the file's raw bytes,
+/// `parse` Prism's parse of it, `comments` from `comments(parse)`,
+/// `path` the file path as upstream names it in messages
+/// (`processed_source.file_path`).
+///
+/// On a file with syntax errors the Parser gem sometimes has no AST (then
+/// a `disable-next` directive scopes to its code line alone) and
+/// sometimes a partial one; this always uses Prism's tree. Only
+/// `Lint/Syntax` reports on such files, so it makes no difference.
+pub fn CommentConfig.new<C: rn.directives.registry.DirectiveConfig>(
+    src: [u8],
+    parse: prism.Tree,
+    comments: [rn.directives.comments.Comment],
+    path: str,
+    registry: rn.directives.registry.CopIndex,
+    config: C,
+) -> Result<CommentConfig, rn.directives.names.AmbiguousCopName> {
+    CommentConfig.with_token_comments(src, parse, comments, comments, path, registry, config)
+}
+
+/// `new` for a source whose `ProcessedSource#comments` are not its
+/// comment tokens (rubocop-md narrows a `<!-- # rubocop:... -->` prose
+/// comment to the directive): directives come from `comments`, which
+/// lines hold only comments from `tokens`.
+pub fn CommentConfig.with_token_comments<C: rn.directives.registry.DirectiveConfig>(
+    src: [u8],
+    parse: prism.Tree,
+    comments: [rn.directives.comments.Comment],
+    tokens: [rn.directives.comments.Comment],
+    path: str,
+    registry: rn.directives.registry.CopIndex,
+    config: C,
+) -> Result<CommentConfig, rn.directives.names.AmbiguousCopName> {
+    let file = CommentConfig {
+        comments: []
+        config_directive: rn.directives.directive.DirectiveComment.config_disabled()
+        lines: rn.directives.lines.SourceLines.empty()
+        disabled: Disabled.empty()
+        opt_in: Set.new()
+        extra_enabled: []
+        messages: []
+    }
+    if !mentions_rubocop(src) { return .Ok(file) }
+
+    file.lines = rn.directives.lines.SourceLines.new(src, tokens, parse.data.map({ move data => data.start.to_u64() }))
+    for comment in comments {
+        let text = comment.text(src)
+        if !mentions_rubocop(text) { continue }
+        let directive = rn.directives.directive.DirectiveComment.new(.Some(comment), text.to_vec(), file.lines.line_of(comment.begin))
+        if directive.is_directive() { file.comments.push(directive) }
+    }
+    // Upstream computes the opt-ins first (when the team rounds up its
+    // cops), then the disabled ranges (on the first offense).
+    let names = Names { path: path.clone(), warnings: [], ambiguous: .None }
+    file.opt_in = names.opt_ins(registry, file.comments)
+    let config_disabled = config.config_disabled_cops()
+    let prevented = config.enabled_set_to_true(rn.directives.directive.STYLE_DISABLE_COPS_DIRECTIVE_COP)
+    file.disabled = disabled_ranges(file.comments, file.lines, parse, config_disabled, prevented, registry, mut names)
+    if move names.ambiguous is .Some(e) { return .Err(e) }
+    file.extra_enabled = extra_enabled(file.comments, file.lines, config_disabled, registry)
+    file.messages = names.warnings
+    .Ok(file)
+}
+
+priv fn mentions_rubocop(text: [u8]) -> bool { std.bytes.find(text, 0, text.len(), "rubocop") < text.len() }
+
+/// Warnings upstream prints as `<smart path>: Warning: <text>`, in order.
+pub fn CommentConfig.warnings(file: CommentConfig) -> [str] { file.messages.view_of() }
+
+/// The directive comments of the file, in source order.
+pub fn CommentConfig.directives(file: CommentConfig) -> [rn.directives.directive.DirectiveComment] { file.comments.view_of() }
+
+/// The directive behind a disabled range.
+pub fn CommentConfig.directive(file: CommentConfig, from: DirRef) -> view rn.directives.directive.DirectiveComment {
+    match from {
+        .Comment(i) => file.comments[i]
+        .Config => file.config_directive
+    }
+}
+
+/// `cop_disabled_line_ranges`, in upstream's hash order. Lines 1-based.
+pub fn CommentConfig.cop_disabled_line_ranges(file: CommentConfig) -> [CopRanges] { file.disabled.cops.view_of() }
+
+pub fn CommentConfig.disabled_ranges_for(file: CommentConfig, cop: str) -> Option<[DirectiveRange]> from { file } {
+    let .Some(i) = file.disabled.index.lookup(cop) else { return .None }
+    .Some(file.disabled.cops[i].ranges.view_of())
+}
+
+/// `detached_next_directives`: indices into `directives()`.
+pub fn CommentConfig.detached_next_directives(file: CommentConfig) -> [u64] { file.disabled.detached_next.view_of() }
+
+/// `cop_enabled_at_line?` for a 0-based line.
+pub fn CommentConfig.cop_enabled_at_line(file: CommentConfig, cop: str, line0: u64) -> bool {
+    let line = line0.to_i64() + 1
+    file.disabling_range(cop, line, line).is_none()
+}
+
+/// Whether an offense of `cop` at bytes `begin..end` is disabled, as
+/// `Cop::Base#add_offense` decides (`enabled_lines?`): any disabled range
+/// of the cop overlapping the offense's first through last line (the
+/// line of `end`). A disabled offense gets no correction.
+pub fn CommentConfig.offense_disabled(file: CommentConfig, cop: str, begin: u64, end: u64) -> bool {
+    // Most cops have no directive in the file: their offenses need no lines.
+    file.disabled.index.contains(cop) && file.disabling_range(cop, file.lines.line_of(begin), file.lines.line_of(end)).is_some()
+}
+
+/// The `--` reason of the directive that disables an offense (its
+/// `justification`), if it has one.
+pub fn CommentConfig.suppression_reason(file: CommentConfig, cop: str, begin: u64, end: u64) -> Option<str> {
+    let range = file.disabling_range(cop, file.lines.line_of(begin), file.lines.line_of(end))?
+    file.directive(range.directive).reason()
+}
+
+/// The first disabled range of `cop` that overlaps the lines.
+priv fn CommentConfig.disabling_range(file: CommentConfig, cop: str, first: i64, last: i64) -> Option<DirectiveRange> {
+    for range in file.disabled_ranges_for(cop)? {
+        if range.end >= first && range.begin <= last { return .Some(range) }
+    }
+    .None
+}
+
+/// `cop_opted_in?`: an `enable` directive (or a `+` argument) names the
+/// cop, so it runs on this file even if the config disables it.
+pub fn CommentConfig.cop_opted_in(file: CommentConfig, cop: str) -> bool { file.opt_in.contains(cop) }
+
+/// `opt_in_cops`
+pub fn CommentConfig.opt_in_cops(file: CommentConfig) -> view Set<str> { file.opt_in }
+
+/// `extra_enabled_comments`: `enable` directives with nothing to enable,
+/// and the names they enable needlessly (`all` for `enable all`).
+pub fn CommentConfig.extra_enabled_comments(file: CommentConfig) -> [ExtraEnabled] { file.extra_enabled.view_of() }
+
+/// `comment_only_line?` for a 0-based line of a file with directives.
+pub fn CommentConfig.comment_only_line0(file: CommentConfig, line0: u64) -> bool { file.lines.comment_only_line(line0.to_i64() + 1) }
+
+/// `statement_scope_after(line)` for each of `lines` (1-based), in
+/// order, for cops that ask it (`Style/DirectiveScope`). The statement
+/// index is built at most once per call.
+pub fn CommentConfig.statement_scopes_after(file: CommentConfig, parse: prism.Tree, lines: [i64]) -> Vec<Option<(i64, i64)>> {
+    statement_scopes(file.lines, parse, lines)
+}
+
+/// `statement_scopes_after` for a file given by its line facts.
+pub fn statement_scopes(source: rn.directives.lines.SourceLines, parse: prism.Tree, lines: [i64]) -> Vec<Option<(i64, i64)>> {
+    let scopes = Scopes { lines: source, parse, statements: .None }
+    let out: Vec<Option<(i64, i64)>> = []
+    for line in lines { out.push(scopes.after(line)) }
+    out
+}
+
+// ---- cop names ----
+
+/// Resolves the names directives use, collecting the warnings.
+priv struct Names {
+    path: str
+    warnings: Vec<str>
+    /// The first error, which makes everything else moot.
+    ambiguous: Option<rn.directives.names.AmbiguousCopName>
+}
+
+priv fn Names.qualify(mut names: Names, registry: rn.directives.registry.CopIndex, name: str) -> str {
+    let stripped = std.text.from_utf8_lossy(rn.directives.directive.strip(name))
+    match move rn.directives.names.qualified_cop_name(registry, stripped, names.path, mut names.warnings) {
+        .Ok(cop) => cop
+        .Err(e) => {
+            if names.ambiguous.is_none() { names.ambiguous = .Some(e) }
+            stripped
+        }
+    }
+}
+
+/// The directive's cops, qualified.
+priv fn Names.cops(mut names: Names, registry: rn.directives.registry.CopIndex, directive: rn.directives.directive.DirectiveComment) -> Vec<str> {
+    [names.qualify(registry, name) for name in directive.cop_names(registry)]
+}
+
+/// `resolve_push_cops`: the `+`/`-` arguments, with departments expanded
+/// and names qualified.
+priv fn Names.signed_cops(mut names: Names, registry: rn.directives.registry.CopIndex, directive: rn.directives.directive.DirectiveComment) -> Vec<(u32, Vec<str>)> {
+    [(sign, names.expand(registry, args)) for (sign, args) in directive.signed_args()]
+}
+
+/// `expand_cop_name` for each of `args`.
+priv fn Names.expand(mut names: Names, registry: rn.directives.registry.CopIndex, args: [str]) -> Vec<str> {
+    let cops: Vec<str> = []
+    for arg in args {
+        if !registry.department_exists(arg) {
+            cops.push(names.qualify(registry, arg))
+            continue
+        }
+        for cop in registry.cops_in_department(arg) { cops.push(names.qualify(registry, cop)) }
+    }
+    cops
+}
+
+/// `opt_in_cops`: the cops that `enable` directives and `+` arguments name.
+priv fn Names.opt_ins(mut names: Names, registry: rn.directives.registry.CopIndex, directives: [rn.directives.directive.DirectiveComment]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for directive in directives {
+        let cops: Vec<str> = []
+        if directive.push() || directive.next() {
+            // Names after `-` are not looked up here, so they don't warn twice.
+            for (sign, args) in directive.signed_args() {
+                if sign == '+' { cops = names.expand(registry, args) }
+            }
+        } else if directive.enable_next() && !directive.all_cops() {
+            cops = directive.cop_names(registry)
+        } else if directive.enabled() && !directive.all_cops() {
+            cops = directive.raw_cop_names()
+        }
+        for cop in cops { let _ = out.insert(cop.clone()) }
+    }
+    out
+}
+
+// ---- disabled ranges ----
+
+/// The disabled ranges of each cop (`CopAnalysis`, for all of them).
+priv struct Disabled {
+    cops: Vec<CopRanges>
+    /// Where each cop is in `cops`.
+    index: Map<str, u64>
+    /// For each of `cops`, the line and directive its open range began with.
+    open: Vec<Option<(i64, DirRef)>>
+    detached_next: Vec<u64>
+}
+
+priv fn Disabled.empty() -> Disabled { Disabled { cops: [], index: Map.new(), open: [], detached_next: [] } }
+
+/// `analyze`. `prevented` is whether `Style/DisableCopsWithinSourceCodeDirective`
+/// is enabled, which directives then cannot disable.
+priv fn disabled_ranges(
+    directives: [rn.directives.directive.DirectiveComment],
+    lines: rn.directives.lines.SourceLines,
+    parse: prism.Tree,
+    config_disabled: [str],
+    prevented: bool,
+    registry: rn.directives.registry.CopIndex,
+    mut names: Names,
+) -> Disabled {
+    let found = Disabled.empty()
+    let scopes = Scopes { lines, parse, statements: .None }
+    // What was open at each `push` not yet popped.
+    let saved: Vec<Vec<Option<(i64, DirRef)>>> = []
+    for cop in config_disabled {
+        let at = found.position(cop)
+        found.open[at] = .Some((NEG_INF, .Config))
+    }
+    for i in 0..directives.len() {
+        let directive = directives[i]
+        if directive.push() {
+            saved.push(found.open.clone())
+            found.push_cops(names.signed_cops(registry, directive), directive.line, .Comment(i))
+        } else if directive.pop() {
+            if (try saved.pop()).ok() is .Some(open) { found.restore(open, directive.line) }
+        } else if directive.disable_next() || directive.next() || directive.enable_next() {
+            found.add_next(directive, i, registry, mut names, mut scopes)
+        } else {
+            let own_line = lines.comment_only_line(directive.line) && !directive.single_line()
+            for cop in names.cops(registry, directive) { found.analyze_cop(cop, directive, .Comment(i), own_line) }
+        }
+    }
+    for at in 0..found.cops.len() { found.close(at, POS_INF) }
+    if prevented { found.forget(rn.directives.directive.STYLE_DISABLE_COPS_DIRECTIVE_COP) }
+    found
+}
+
+/// Where `cop` is in `cops`, added when new, as a Ruby `Hash` with a
+/// default block does.
+priv fn Disabled.position(mut found: Disabled, cop: str) -> u64 {
+    if found.index.lookup(cop) is .Some(at) { return at }
+    let at = found.cops.len()
+    found.index.insert(cop.clone(), at)
+    found.cops.push(CopRanges { cop: cop.clone(), ranges: [] })
+    found.open.push(.None)
+    at
+}
+
+/// Adds the cop's open range, if any, as ending on `line`.
+priv fn Disabled.close(mut found: Disabled, at: u64, line: i64) {
+    let .Some((begin, directive)) = found.open[at] else { return }
+    if line >= begin { found.cops[at].ranges.push(DirectiveRange { begin, end: line, directive }) }
+}
+
+/// `analyze_cop`
+priv fn Disabled.analyze_cop(mut found: Disabled, cop: str, directive: rn.directives.directive.DirectiveComment, from: DirRef, own_line: bool) {
+    let at = found.position(cop)
+    let line = directive.line
+    if own_line {
+        found.close(at, line)
+        found.open[at] = if directive.disabled() { .Some((line, from)) } else { .None }
+    } else if directive.disabled() {
+        found.cops[at].ranges.push(DirectiveRange { begin: line, end: line, directive: from })
+    }
+}
+
+/// `push` with arguments: `-` disables cops, `+` enables them.
+priv fn Disabled.push_cops(mut found: Disabled, args: [(u32, Vec<str>)], line: i64, from: DirRef) {
+    for (sign, cops) in args {
+        for cop in cops {
+            let at = found.position(cop)
+            if sign == '-' {
+                if found.open[at].is_none() { found.open[at] = .Some((line, from)) }
+            } else {
+                found.close(at, line)
+                found.open[at] = .None
+            }
+        }
+    }
+}
+
+/// `pop`: what was open at the `push` is open again from here. Cops added
+/// since come after those saved.
+priv fn Disabled.restore(mut found: Disabled, saved: [Option<(i64, DirRef)>], line: i64) {
+    for at in 0..found.cops.len() {
+        found.close(at, line - 1)
+        found.open[at] = if at < saved.len() && saved[at] is .Some((_, from)) { .Some((line, from)) } else { .None }
+    }
+}
+
+/// `disable-next`, `enable-next` and `next`, for the statement that follows.
+priv fn Disabled.add_next(
+    mut found: Disabled,
+    directive: rn.directives.directive.DirectiveComment,
+    i: u64,
+    registry: rn.directives.registry.CopIndex,
+    mut names: Names,
+    mut scopes: Scopes,
+) {
+    let args = if directive.next() { names.signed_cops(registry, directive) } else { [] }
+    let .Some((first, last)) = scopes.after(directive.line) else {
+        found.detached_next.push(i)
+        return
+    }
+    if !directive.next() { args.push((if directive.enable_next() { '+' } else { '-' }, names.cops(registry, directive))) }
+    for (sign, cops) in args {
+        for cop in cops {
+            let at = found.position(cop)
+            if sign == '-' {
+                found.cops[at].ranges.push(DirectiveRange { begin: first, end: last, directive: .Comment(i) })
+            } else if found.open[at] is .Some((_, from)) {
+                // `suspend_disable`: a hole in the cop's open disable.
+                found.close(at, first - 1)
+                found.open[at] = .Some((last + 1, from))
+            }
+        }
+    }
+}
+
+priv fn Disabled.forget(mut found: Disabled, cop: str) {
+    if !found.index.contains(cop) { return }
+    found.cops.retain({ entry => entry.cop != cop })
+    found.index = Map.new()
+    for at in 0..found.cops.len() { found.index.insert(found.cops[at].cop.clone(), at) }
+}
+
+/// Finds the statements that `next` directives apply to.
+priv struct Scopes {
+    lines: view rn.directives.lines.SourceLines
+    parse: view prism.Tree
+    /// Built on first use.
+    statements: Option<rn.directives.lines.StatementIndex>
+}
+
+/// `statement_scope_after`
+priv fn Scopes.after(mut scopes: Scopes, line: i64) -> Option<(i64, i64)> {
+    if !scopes.lines.comment_only_line(line) { return .None }
+    let code_line = scopes.attached_code_line(line)?
+    if scopes.statements.is_none() { scopes.statements = .Some(rn.directives.lines.StatementIndex.new(scopes.parse)) }
+    let .Some(statements) = scopes.statements else { return .None }
+    .Some(statements.bounds_at(code_line))
+}
+
+/// `attached_code_line`: the next line with code, through comment-only
+/// lines, unless a blank line comes first.
+priv fn Scopes.attached_code_line(scopes: Scopes, directive_line: i64) -> Option<i64> {
+    for line in directive_line + 1..=scopes.lines.lines_count() {
+        if !scopes.lines.comment_only_line(line) { return .Some(line) }
+        if scopes.lines.blank(line) { return .None }
+    }
+    .None
+}
+
+// ---- needless enables ----
+
+/// `extra_enabled_comments`, counting how often each cop is disabled.
+priv fn extra_enabled(
+    directives: [rn.directives.directive.DirectiveComment],
+    lines: rn.directives.lines.SourceLines,
+    config_disabled: [str],
+    registry: rn.directives.registry.CopIndex,
+) -> Vec<ExtraEnabled> {
+    let extras: Vec<ExtraEnabled> = []
+    let disabled: Map<str, u64> = Map.new()
+    for cop in config_disabled { count_up(mut disabled, cop) }
+    for directive in directives {
+        if directive.disable_next() || directive.enable_next() || directive.next() || directive.push() || directive.pop() { continue }
+        let .Some(comment) = directive.comment else { continue }
+        if !lines.comment_only_line(directive.line) { continue }
+        let needless: Vec<str> = []
+        if directive.enabled_all() {
+            let enabled = false
+            for cop in disabled.keys() { enabled = count_down(mut disabled, cop) || enabled }
+            if !enabled { needless.push("all") }
+        } else if directive.disabled() {
+            for cop in directive.cop_names(registry) { count_up(mut disabled, cop) }
+        } else {
+            for cop in directive.cop_names(registry) {
+                if !count_down(mut disabled, cop) { needless.push(cop.clone()) }
+            }
+        }
+        if !needless.is_empty() { extras.push(ExtraEnabled { comment, names: needless }) }
+    }
+    extras
+}
+
+priv fn count_up(mut counts: Map<str, u64>, cop: str) { let _ = counts.update_or_insert(cop.clone(), { => 1 }, { mut n => n += 1 }) }
+
+/// Whether the count was above zero.
+priv fn count_down(mut counts: Map<str, u64>, cop: str) -> bool {
+    let count = counts.lookup(cop) ?? 0
+    if count > 0 { counts.insert(cop.clone(), count - 1) }
+    count > 0
+}

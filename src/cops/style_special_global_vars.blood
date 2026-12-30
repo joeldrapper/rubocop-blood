@@ -1,0 +1,290 @@
+namespace rn.cops.style_special_global_vars
+
+pub const COP_NAME: str = "Style/SpecialGlobalVars"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSpecialGlobalVars), notes: "0 diffs: spec corpus (4 groups), 10 corpus variants (copdiff + difftest), -a/-A difftests (corpus + spec mini corpus), fixtures for all 3 EnforcedStyles x RequireEnglish true/false x TargetRubyVersion 2.6/3.4 with -a/-A (every perl/English name, ARGV/$$ARGV, dstr/xstr/regexp/%W/dsym/heredoc interpolation incl. #$$x and #{($$x)}, require 'English' before/after/Kernel./::Kernel., nested require, paren-root ClobberingError, alias/assignment/defined?, csend, _1/it blocks, def ($$0).foo, disable/enable directives, CRLF, binary and euc-jp encodings), invalid EnforcedStyle, SafeAutoCorrect true, --preview" }
+
+pub const AUTOCORRECTS: bool = true
+
+/// `ENGLISH_VARS`: each Perl-style variable with its one or two `English`
+/// names (`""`: no second one).
+priv const VARS: [(str, str, str); 18] = [("$$:", "$$LOAD_PATH", ""), ("$$\"", "$$LOADED_FEATURES", ""), ("$$0", "$$PROGRAM_NAME", ""), ("$$!", "$$ERROR_INFO", ""), ("$$@", "$$ERROR_POSITION", ""), ("$$;", "$$FIELD_SEPARATOR", "$$FS"), ("$$,", "$$OUTPUT_FIELD_SEPARATOR", "$$OFS"), ("$$/", "$$INPUT_RECORD_SEPARATOR", "$$RS"), ("$$\\", "$$OUTPUT_RECORD_SEPARATOR", "$$ORS"), ("$$.", "$$INPUT_LINE_NUMBER", "$$NR"), ("$$_", "$$LAST_READ_LINE", ""), ("$$>", "$$DEFAULT_OUTPUT", ""), ("$$<", "$$DEFAULT_INPUT", ""), ("$$$$", "$$PROCESS_ID", "$$PID"), ("$$?", "$$CHILD_STATUS", ""), ("$$~", "$$LAST_MATCH_INFO", ""), ("$$=", "$$IGNORECASE", ""), ("$$*", "$$ARGV", "ARGV")]
+
+/// `NON_ENGLISH_VARS`: names that need no `English`.
+priv const NON_ENGLISH: [str; 4] = ["$$LOAD_PATH", "$$LOADED_FEATURES", "$$PROGRAM_NAME", "ARGV"]
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match options.str("EnforcedStyle") {
+        .Some("use_english_names") => .English
+        .Some("use_perl_names") => Style.Perl
+        .Some("use_builtin_english_names") => Style.BuiltinEnglish
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let require_english = options.is_on("RequireEnglish")
+    let correction_safe = options.corrects_safely()
+    .Ok(.StyleSpecialGlobalVars(Box.new(Configured { style, require_english, correction_safe })))
+}
+
+
+@derive(Copy, Eq)
+pub enum Style {
+    English
+    Perl
+    BuiltinEnglish
+}
+
+/// `preferred_names(global)` (`STYLE_VARS_MAP[style][global]`).
+priv fn preferred_names(style: Style, global: str) -> Option<Vec<str>> {
+    for (perl, first, second) in VARS {
+        if perl == global {
+            let names: Vec<str> = [perl.clone()]
+            match style {
+                .English => {
+                    names = [first.clone()]
+                    if !second.is_empty() { names.push(second.clone()) }
+                }
+                .BuiltinEnglish => { if builtin(first) { names = [first.clone()] } }
+                .Perl => {}
+            }
+            return .Some(move names)
+        }
+        if first != global && (second.is_empty() || second != global) { continue }
+        let keeps = style == .English || (style == .BuiltinEnglish && global == first && builtin(first))
+        return .Some([if keeps { global.clone() } else { perl.clone() }])
+    }
+    .None
+}
+
+priv fn builtin(name: str) -> bool {
+    for other in NON_ENGLISH {
+        if name == other { return true }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    require_english: bool
+    correction_safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (offenses, errors) = cop.check(file.source.raw, file.nodes(), .Some(file))
+    let lines = file.source.line_index()
+    for begin in errors {
+        let (line, column) = lines.line_col(begin)
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
+    }
+    move offenses
+}
+
+/// The offenses, and the start of each `gvar` whose correction raised
+/// `Parser::ClobberingError` (upstream adds no offense for those). `file` says
+/// whether the cop is enabled on an offense's lines; without one it always is.
+pub fn Configured.check(cop: Configured, src: [u8], nodes: rn.cops.nodes.NodeIndex, file: Option<rn.cops.FileContext>) -> (Vec<rn.offense.Offense>, Vec<u64>) {
+    let offenses: Vec<rn.offense.Offense> = []
+    let errors: Vec<u64> = []
+    // `@required_english`.
+    let required = false
+    for id in nodes.ids_of(.GlobalVariableReadNode) {
+        // `alias $$ARGV $$*` names the variables, it does not read them.
+        if nodes.parent(id) is .Some(parent) && nodes.kind(parent) == .AliasGlobalVariableNode { continue }
+        let node = nodes.node(id)
+        let loc = node.location()
+        let name = std.text.from_utf8_lossy(loc.as_slice())
+        let .Some(preferred) = preferred_names(cop.style, name) else { continue }
+        if contains(preferred, name) { continue }
+        let (begin, end) = (loc.start(), loc.end())
+        let enabled = match file {
+            .Some(file) => file.enabled_lines(COP_NAME, begin, end)
+            .None => true
+        }
+        let corrector = rn.corrector.Corrector.new(src.len())
+        if !enabled {
+            // `:disabled`: the block does not run, and the runner drops the
+            // correction.
+            let _ = corrector.replace(begin, end, preferred[0])
+        } else {
+            let adds_require = cop.style == .English && cop.require_english && !required && !builtin(preferred[0])
+            if cop.correct(mut corrector, src, nodes, id, preferred[0], adds_require).is_err() {
+                errors.push(begin)
+                continue
+            }
+            if adds_require { required = true }
+        }
+        let offense = rn.offense.Offense.new(COP_NAME, message(cop.style, name, preferred), begin, end).corrected_with(move corrector)
+        offense.correction_safe = cop.correction_safe
+        offenses.push(move offense)
+    }
+    (move offenses, move errors)
+}
+
+priv fn contains(names: [str], wanted: str) -> bool {
+    for name in names {
+        if name == wanted { return true }
+    }
+    false
+}
+
+/// `autocorrect(corrector, node, global_var)`.
+priv fn Configured.correct(cop: Configured, mut corrector: rn.corrector.Corrector, src: [u8], nodes: rn.cops.nodes.NodeIndex, id: u32, name: str, adds_require: bool) -> Result<(), rn.corrector.CorrectorError> {
+    let target = replaced(nodes, id)
+    let loc = nodes.node(target.node).location()
+    let range = (loc.start(), loc.end())
+    if adds_require { require_english(mut corrector, src, nodes, id, range)? }
+    let replacement = if !target.interpolated {
+        name.clone()
+    } else if cop.style != .English {
+        "#${name}"
+    } else if target.node != id {
+        "#{${name}}"
+    } else {
+        "{${name}}"
+    }
+    corrector.replace(range.0, range.1, replacement)?
+    .Ok(())
+}
+
+/// What the correction replaces: the `gvar`, or the outermost `begin` with one
+/// child around it, and whether its parent is a `dstr`, `xstr` or `regexp`.
+@derive(Copy)
+struct Target {
+    node: u32
+    interpolated: bool
+}
+
+priv fn replaced(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Target {
+    let node = id
+    while parser_parent(nodes, node) is .Some(parent) {
+        let shape = nodes.node(parent)
+        let statements: Option<prism.StatementsNode> = if shape.as_parentheses_node() is .Some(parentheses) {
+            match parentheses.body() {
+                .Some(body) => body.as_statements_node()
+                .None => .None
+            }
+        } else if shape.as_embedded_statements_node() is .Some(embedded) {
+            embedded.statements()
+        } else {
+            let holder = parent
+            if shape.kind() == .EmbeddedVariableNode && parser_parent(nodes, parent) is .Some(outer) { holder = outer }
+            let interpolated = match nodes.kind(holder) {
+                .InterpolatedStringNode | .InterpolatedXStringNode | .InterpolatedRegularExpressionNode | .InterpolatedMatchLastLineNode => true
+                _ => false
+            }
+            return Target { node, interpolated }
+        }
+        let single = if statements is .Some(statements) { statements.body().len() == 1 } else { false }
+        if !single { break }
+        node = parent
+    }
+    Target { node, interpolated: false }
+}
+
+/// The nearest ancestor that is not a `StatementsNode`.
+priv fn parser_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
+    let parent = nodes.parent(id)?
+    if nodes.kind(parent) == .StatementsNode { nodes.parent(parent) } else { .Some(parent) }
+}
+
+/// `ensure_required(corrector, node, 'English')`, for the node at `range`: the
+/// `gvar` `id`, or a `begin` around it.
+priv fn require_english(mut corrector: rn.corrector.Corrector, src: [u8], nodes: rn.cops.nodes.NodeIndex, id: u32, range: (u64, u64)) -> Result<(), rn.corrector.CorrectorError> {
+    let .Some(program) = nodes.node(0).as_program_node() else { return .Ok(()) }
+    let statements = program.statements().body()
+    let .Some(first) = statements.first() else { return .Ok(()) }
+    let .Some(last) = statements.last() else { return .Ok(()) }
+    let root = (first.location().start(), last.location().end())
+    // Parser's root is a `begin` when there are several statements, or when
+    // the only one is parenthesized.
+    let parentheses: Option<prism.ParenthesesNode> = if statements.len() == 1 { first.as_parentheses_node() } else { .None }
+    let in_parentheses: Vec<prism.Node> = []
+    let is_begin = statements.len() > 1
+    if parentheses is .Some(parentheses) {
+        if parentheses.body() is .Some(body) {
+            if body.as_statements_node() is .Some(inner) {
+                in_parentheses = inner.body().iter()
+                is_begin = true
+            }
+        } else {
+            is_begin = true
+        }
+    }
+    if !is_begin {
+        corrector.insert_before(root.0, root.1, REQUIRE)?
+        return .Ok(())
+    }
+    let children = if parentheses is .Some(_) { in_parentheses } else { statements.iter() }
+    if children.is_empty() { return .Ok(()) }
+    let head = children[0].location()
+    if parentheses is .Some(_) && range == root {
+        corrector.insert_before(head.start(), head.end(), REQUIRE)?
+        return .Ok(())
+    }
+    // The root's child the node is in: its outermost ancestor (or itself) that
+    // is one. Not found by position, because a heredoc's body lies outside its
+    // statement's range.
+    let .Some(at) = child_holding(nodes, id, children) else { return .Ok(()) }
+    for i in 0..at {
+        if requires_english(children[i]) { return .Ok(()) }
+    }
+    for i in at + 1..children.len() {
+        if requires_english(children[i]) {
+            let loc = children[i].location()
+            let line = rn.shapes.whole_lines_removal(src, loc.start(), loc.end())
+            corrector.remove(line.begin, line.end)?
+        }
+    }
+    corrector.insert_before(head.start(), head.end(), REQUIRE)?
+    .Ok(())
+}
+
+priv const REQUIRE: str = "require 'English'\n"
+
+priv fn child_holding(nodes: rn.cops.nodes.NodeIndex, id: u32, children: [prism.Node]) -> Option<u64> {
+    let path = nodes.ancestors(id)
+    path.reverse()
+    path.push(id)
+    for node in path {
+        let loc = nodes.node(node).location()
+        for i in 0..children.len() {
+            let child = children[i].location()
+            if child.start() == loc.start() && child.end() == loc.end() { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// `require_library_name?(node, 'English')`: `(send {(const {nil? cbase}
+/// :Kernel) nil?} :require (str "English"))`.
+priv fn requires_english(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.name().as_slice() != b"require" || call.block().is_some() || call.is_safe_navigation() { return false }
+    if call.receiver() is .Some(receiver) && !rn.shapes.is_global_const(receiver, [b"Kernel"]) { return false }
+    let .Some(arguments) = call.arguments() else { return false }
+    let arguments = arguments.arguments()
+    if arguments.len() != 1 { return false }
+    let .Some(library) = arguments.at(0).as_string_node() else { return false }
+    library.unescaped() == b"English"
+}
+
+priv fn message(style: Style, global: str, preferred: [str]) -> str {
+    if style != .English { return "Prefer `${preferred[0]}` over `${global}`." }
+    let regular = ""
+    let english = ""
+    for name in preferred {
+        if builtin(name) { add_name(mut regular, name) } else { add_name(mut english, name) }
+    }
+    if regular.is_empty() {
+        "Prefer `${english}` from the stdlib 'English' module (don't forget to require it) over `${global}`."
+    } else if english.is_empty() {
+        "Prefer `${regular}` over `${global}`."
+    } else {
+        "Prefer `${english}` from the stdlib 'English' module (don't forget to require it) or `${regular}` over `${global}`."
+    }
+}
+
+priv fn add_name(mut list: str, name: str) {
+    if !list.is_empty() { list.push("` or `") }
+    list.push(name)
+}

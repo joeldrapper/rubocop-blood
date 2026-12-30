@@ -1,0 +1,107 @@
+namespace rn.cops.lint_require_range_parentheses
+
+pub const COP_NAME: str = "Lint/RequireRangeParentheses"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRequireRangeParentheses), notes: "0 diffs: spec corpus, 10 repo dirs, TargetRubyVersion 3.2/3.4 and disabled variants, edge files (CRLF, BOM, tabs, heredoc, multibyte, __END__, flip-flop conditions, begin/kwbegin parents, defined?, pins); no upstream autocorrect (difftest a/A 0 diffs)" }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRequireRangeParentheses(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RangeNode) {
+        let .Some(range) = nodes.node(id).as_range_node() else { continue }
+        if check(file, id, range.left(), range.operator_loc(), range.right()) is .Some(offense) { offenses.push(move offense) }
+    }
+    for id in nodes.ids_of(.FlipFlopNode) {
+        let .Some(range) = nodes.node(id).as_flip_flop_node() else { continue }
+        if check(file, id, range.left(), range.operator_loc(), range.right()) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A range whose end is on the line after its operator.
+priv fn check(file: rn.cops.FileContext, id: u32, left: Option<prism.Node>, operator: prism.Location, right: Option<prism.Node>) -> Option<rn.offense.Offense> {
+    let begin = left?.location()
+    let source = file.source
+    if rn.cops.util.line0(source, operator.start()) == rn.cops.util.line0(source, right?.location().start()) { return .None }
+    let nodes = file.nodes()
+    if in_begin(nodes, id) || condition_owner(nodes, id).is_some() { return .None }
+    let message = "Wrap the range literal `${source.text(begin.start(), begin.end())}${source.text(operator.start(), operator.end())}` in parentheses to avoid confusion with an endless range."
+    let whole = nodes.node(id).location()
+    .Some(rn.offense.Offense.warning(COP_NAME, move message, whole.start(), whole.end()))
+}
+
+/// `node.parent&.begin_type?`: Parser's `begin` is parentheses, `#{}` or
+/// several statements together.
+priv fn in_begin(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    match parent.kind() {
+        .ParenthesesNode | .PinnedExpressionNode => true
+        // `defined?` followed by a parenthesis on the next line.
+        .DefinedNode => match parent.as_defined_node() {
+            .Some(defined) => {
+                let keyword = defined.keyword_loc()
+                defined.lparen_loc() is .Some(paren) && paren.start_line() > keyword.end_line()
+            }
+            .None => false
+        }
+        .StatementsNode => {
+            let .Some(owner) = nodes.parent_node(parent.index()) else { return false }
+            match owner.kind() {
+                .ParenthesesNode | .EmbeddedStatementsNode => true
+                _ => holds_several(parent) && !is_bare_kwbegin(owner)
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn holds_several(node: prism.Node) -> bool {
+    match node.as_statements_node() {
+        .Some(statements) => statements.body().len() > 1
+        .None => false
+    }
+}
+
+/// `begin ... end` without clauses, a `kwbegin` that holds its statements
+/// itself.
+priv fn is_bare_kwbegin(node: prism.Node) -> bool {
+    let .Some(block) = node.as_begin_node() else { return false }
+    block.begin_keyword_loc().is_some() && block.rescue_clause().is_none() && block.else_clause().is_none() && block.ensure_clause().is_none()
+}
+
+/// The branch, loop or `!` from whose condition the builder's
+/// `check_condition` reaches a node: a range becomes a flip-flop there, and a
+/// regexp a `match_current_line`.
+pub fn condition_owner(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.Node> {
+    let child = id
+    loop {
+        let parent = nodes.parent_node(child)?
+        let condition: Option<prism.Node> = match parent.kind() {
+            .IfNode => .Some(parent.as_if_node()?.predicate())
+            .UnlessNode => .Some(parent.as_unless_node()?.predicate())
+            .WhileNode => .Some(parent.as_while_node()?.predicate())
+            .UntilNode => .Some(parent.as_until_node()?.predicate())
+            .CallNode => .Some(negated(parent.as_call_node()?)?)
+            .StatementsNode => {
+                if holds_several(parent) || nodes.kind(nodes.parent(parent.index())?) != .ParenthesesNode { return .None }
+                .None
+            }
+            .AndNode | .OrNode | .RangeNode | .FlipFlopNode | .ParenthesesNode => .None
+            _ => return .None
+        }
+        if condition is .Some(predicate) { return if predicate.index() == child { .Some(parent) } else { .None } }
+        child = parent.index()
+    }
+}
+
+/// What a prefix `!` or `not` negates.
+priv fn negated(call: prism.CallNode) -> Option<prism.Node> {
+    if call.name().as_slice() == b"!" && call.call_operator_loc().is_none() { call.receiver() } else { .None }
+}

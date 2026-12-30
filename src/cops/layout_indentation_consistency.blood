@@ -1,0 +1,144 @@
+namespace rn.cops.layout_indentation_consistency
+
+pub const COP_NAME: str = "Layout/IndentationConsistency"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutIndentationConsistency), status: rn.cops.Status.Verified, notes: "0 diffs: full harness (10 repo variants, 4 spec suites) and 5 repos x {default, indented_internal_methods, tabs}; reproduces upstream's `display_column` NoMethodError on interpolations after a heredoc `__END__` line" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const MESSAGE: str = "Inconsistent indentation detected."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = options.str("EnforcedStyle") ?? ""
+    if style != "normal" && style != "indented_internal_methods" { return .Err("unsupported EnforcedStyle $style") }
+    .Ok(.LayoutIndentationConsistency(Box.new(Configured {
+        divides_at_modifiers: style == "indented_internal_methods",
+        checks_width: config.for_cop("Layout/IndentationWidth") is .Some(width) && width.is_on("Enabled"),
+        blanks: rn.cops.mixins.alignment.blanks(config),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `EnforcedStyle: indented_internal_methods`, not `normal`: what comes
+    /// after an access modifier has an indentation of its own.
+    priv divides_at_modifiers: bool
+    /// Whether `Layout/IndentationWidth` is enabled.
+    priv checks_width: bool
+    priv blanks: rn.cops.util.alignment_corrector.Blanks
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let checker = rn.cops.mixins.alignment.AlignmentChecker.new(file, COP_NAME, MESSAGE, cop.blanks)
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.StatementsNode, .BeginNode, .ParenthesesNode, .EmbeddedStatementsNode]) {
+        let children = begin_children(nodes, id)
+        if children.is_empty() || checker.is_settled(children[0].location().start(), children[children.len() - 1].location().end(), .FirstItem) { continue }
+        if cop.divides_at_modifiers { cop.check_sections(file, mut checker, id, move children) } else { cop.check_children(file, mut checker, id, move children) }
+    }
+    checker.offenses
+}
+
+/// The children of the node as a `begin` or `kwbegin` of Parser, if it is one.
+priv fn begin_children(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Vec<prism.Node> {
+    let node = nodes.node(id)
+    match node.kind() {
+        .StatementsNode => {
+            let .Some(statements) = node.as_statements_node() else { return [] }
+            if statements.body().len() < 2 || nodes.parent_node(id) is .Some(owner) && has_statements_as_children(owner) { return [] }
+            statements.body().iter()
+        }
+        .BeginNode => {
+            let .Some(block) = node.as_begin_node() else { return [] }
+            if block.begin_keyword_loc().is_none() { return [] }
+            if has_statements_as_children(node) { return statements_of(block.statements()) }
+            // One child, the `rescue` or `ensure`, starting where the body does.
+            if block.statements() is .Some(statements) && statements.body().first() is .Some(first) { return [first] }
+            if block.rescue_clause() is .Some(clause) { return [clause.as_node()] }
+            if block.ensure_clause() is .Some(clause) { return [clause.as_node()] }
+            []
+        }
+        .ParenthesesNode => {
+            let .Some(parentheses) = node.as_parentheses_node() else { return [] }
+            let .Some(body) = parentheses.body() else { return [] }
+            if body.kind() == .StatementsNode { statements_of(body.as_statements_node()) } else { [body] }
+        }
+        _ => {
+            let .Some(interpolation) = node.as_embedded_statements_node() else { return [] }
+            statements_of(interpolation.statements())
+        }
+    }
+}
+
+priv fn statements_of(move statements: Option<prism.StatementsNode>) -> Vec<prism.Node> { if statements is .Some(list) { list.body().iter() } else { [] } }
+
+priv fn has_statements_as_children(move node: prism.Node) -> bool {
+    if node.as_begin_node() is .Some(block) { return block.begin_keyword_loc().is_some() && block.rescue_clause().is_none() && block.ensure_clause().is_none() }
+    node.kind() is .ParenthesesNode | .EmbeddedStatementsNode
+}
+
+/// `check_normal_style`: access modifiers are left to
+/// `Layout/AccessModifierIndentation`.
+priv fn Configured.check_children(cop: Configured, file: rn.cops.FileContext, mut checker: rn.cops.mixins.alignment.AlignmentChecker, id: u32, move children: Vec<prism.Node>) needs { rn.cops.Report, std.sys.Env } {
+    let at = file.nodes().node(id).location().start()
+    let items = [child for child in children if !rn.cops.util.macro_scope.is_bare_access_modifier(file, child)]
+    if items.len() == children.len() || !rn.cops.util.macro_scope.is_bare_access_modifier(file, children[0]) { return cop.check_items(file, mut checker, at, move items) }
+    // `base_column_for_normal_style`: a first modifier has the column, unless
+    // it is outdented to that of the class.
+    let .Some(column) = checker.display_column(at, children[0].location().start()) else { return }
+    if parser_parent(file.nodes(), id) is .Some(parent) {
+        let .Some(outer) = checker.display_column(at, parent) else { return }
+        if column <= outer { return cop.check_items(file, mut checker, at, move items) }
+    }
+    checker.check(at, move items, column)
+}
+
+/// `check_indented_internal_methods_style`.
+priv fn Configured.check_sections(cop: Configured, file: rn.cops.FileContext, mut checker: rn.cops.mixins.alignment.AlignmentChecker, id: u32, move children: Vec<prism.Node>) needs { rn.cops.Report, std.sys.Env } {
+    let at = file.nodes().node(id).location().start()
+    let section: Vec<prism.Node> = []
+    for child in children {
+        if rn.cops.util.macro_scope.is_bare_access_modifier(file, child) {
+            cop.check_items(file, mut checker, at, move section)
+            section = []
+        } else {
+            section.push(child)
+        }
+    }
+    cop.check_items(file, mut checker, at, move section)
+}
+
+/// Lines the items up with the first, or where `Layout/IndentationWidth` is
+/// disabled for that, the first it does check (`governed_base_column`).
+priv fn Configured.check_items(cop: Configured, file: rn.cops.FileContext, mut checker: rn.cops.mixins.alignment.AlignmentChecker, at: u64, move items: Vec<prism.Node>) needs { rn.cops.Report, std.sys.Env } {
+    if items.is_empty() { return }
+    let base = items[0].location().start()
+    if cop.checks_width {
+        for item in items {
+            let start = item.location().start()
+            if !file.cop_enabled_at_line("Layout/IndentationWidth", rn.cops.util.line0(file.source, start)) { continue }
+            base = start
+            break
+        }
+    }
+    if checker.display_column(at, base) is .Some(column) { checker.check(at, move items, column) }
+}
+
+/// Where the Parser parent of a `begin` starts.
+priv fn parser_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u64> {
+    let start = nodes.node(id).location().start()
+    let at = id
+    while nodes.parent(at) is .Some(parent) {
+        let node = nodes.node(parent)
+        match node.kind() {
+            .ProgramNode => return .None
+            // A `rescue` or `ensure`, which starts with its body.
+            .BeginNode if at == id => return .Some(start)
+            .StatementsNode => if !begin_children(nodes, parent).is_empty() { return .Some(node.location().start()) }
+            .BlockNode | .ElseNode | .ArgumentsNode => {}
+            _ => return .Some(node.location().start())
+        }
+        at = parent
+    }
+    .None
+}

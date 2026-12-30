@@ -1,0 +1,370 @@
+/// What RuboCop's options need of Ruby's OptionParser (optparse 0.4.0, Ruby
+/// 3.3): abbreviated long options, `--no-` forms, attached short values,
+/// `--opt=value`, combined short flags, `--`, `POSIXLY_CORRECT`, error
+/// messages with "Did you mean?", `--help`, and the completion switches it adds
+/// on its own (`--*-completion-bash`, `--*-completion-zsh`).
+///
+/// Upstream quirks:
+/// - A short option that is not defined is completed against the *long*
+///   options, case-sensitively: `-h` is `--help`, `-e` is ambiguous.
+/// - `-f=j` gives the formatter `=j`: the `=` is only special for long
+///   options.
+/// - A required argument takes the next word even when it looks like an
+///   option: `-f -v` is the formatter `-v`.
+namespace rn.cli.optparse
+
+/// A switch on the command line: one of [rn.cli.table.FLAGS], or one that
+/// OptionParser adds.
+@derive(Copy, Eq)
+pub enum Switch {
+    Flag(u64)
+    /// The `--no-` form of a `--[no-]` flag.
+    Negated(u64)
+    Help
+    CompletionBash
+    CompletionZsh
+    Version
+    /// `--`, or an abbreviation of nothing.
+    Terminator
+}
+
+@derive(Copy, Eq)
+priv enum Argument {
+    Never
+    Required
+    /// Only when attached: `--name=value`.
+    Attached
+    /// Attached, or the next word unless that looks like an option.
+    Optional
+}
+
+priv fn Switch.argument(switch: Switch) -> Argument {
+    match switch {
+        .Flag(i) => {
+            let placeholder = rn.cli.table.FLAGS[i].argument
+            if placeholder.is_empty() { .Never } else if placeholder.starts_with("[") { .Optional } else { .Required }
+        }
+        .CompletionBash => .Required
+        .CompletionZsh | .Version => .Attached
+        .Negated(_) | .Help | .Terminator => .Never
+    }
+}
+
+/// The value without an argument.
+priv fn Switch.default_value(switch: Switch) -> rn.cli.options.Value {
+    match switch {
+        .Flag(i) if rn.cli.table.FLAGS[i].argument.is_empty() => .Bool(!rn.cli.table.FLAGS[i].long.starts_with("no-"))
+        .Negated(_) => .Bool(false)
+        _ => .Nil
+    }
+}
+
+/// A switch found on the command line, with the value of its argument.
+pub struct Hit {
+    pub switch: Switch
+    pub value: rn.cli.options.Value
+    /// The word it came from.
+    word: str
+    /// Whether that word held a value too.
+    attached: bool
+}
+
+/// The `ParseError` a switch's block raises.
+pub fn Hit.error(hit: Hit, reason: str, detail: Option<str>) -> rn.cli.CliExit { parse_error(reason, hit.word, hit.attached, detail) }
+
+/// `ParseError#set_option` and `#message`, as the CLI prints them: the word at
+/// fault, then the argument unless the word holds it.
+priv fn parse_error(reason: str, word: str, attached: bool, detail: Option<str>) -> rn.cli.CliExit {
+    if !attached && detail is .Some(argument) { return usage_error("${reason}: ${word} ${argument}") }
+    usage_error("${reason}: ${word}")
+}
+
+priv fn usage_error(message: str) -> rn.cli.CliExit {
+    rn.cli.CliExit { stderr: "${message}\nFor usage information, use --help\n", status: 2 }
+}
+
+/// A command line being parsed.
+pub struct Scan {
+    /// The words still to read, the next one last.
+    unread: Vec<str>
+    paths: Vec<str> = []
+    /// `$POSIXLY_CORRECT`: options end at the first other word.
+    posixly_correct: bool
+}
+
+pub fn Scan.new(move words: Vec<str>, posixly_correct: bool) -> Scan {
+    words.reverse()
+    Scan { unread: move words, posixly_correct }
+}
+
+/// The words that are not options, once the switches have been read or
+/// `--` ended them.
+pub fn Scan.finish(move scan: Scan) -> Vec<str> {
+    let Scan { unread, paths, .. } = move scan
+    unread.reverse()
+    paths.append_move(move unread)
+    move paths
+}
+
+/// `parse!` up to the next switch; `None` at the end.
+pub fn Scan.next(mut scan: Scan) -> Option<Hit> fails { rn.cli.CliExit } {
+    while !scan.unread.is_empty() {
+        let word = scan.unread.pop() ?? ""
+        if word.starts_with("--") { return .Some(scan.long_switch(move word)?) }
+        if word.starts_with("-") && word.len() >= 2 { return .Some(scan.short_switch(move word)?) }
+        if scan.posixly_correct {
+            scan.unread.push(move word)
+            break
+        }
+        scan.paths.push(move word)
+    }
+    .None
+}
+
+/// `/\A--([^=]*)(?:=(.*))?/m`
+priv fn Scan.long_switch(mut scan: Scan, move word: str) -> Hit fails { rn.cli.CliExit } {
+    let end = word.find_byte_in(2, word.len(), '=')
+    let attached: Option<str> = if end < word.len() { .Some(word[end + 1..].clone()) } else { .None }
+    let has_value = attached.is_some()
+    let typed = word[2..end].clone().replace("_", "-")
+    let switch = complete_long(typed, true, word)?
+    let value = scan.value_of(switch, move attached, word, has_value)?
+    Hit { switch, value: move value, word: move word, attached: has_value }
+}
+
+/// `/\A-(.)((=).*|.+)?/m`
+priv fn Scan.short_switch(mut scan: Scan, move word: str) -> Hit fails { rn.cli.CliExit } {
+    let letter_end = 1 + word.decode_char(1).len
+    let letter = word[1..letter_end]
+    let rest = word[letter_end..]
+    let has_rest = !rest.is_empty()
+    let attached: Option<str> = if has_rest { .Some(rest.clone()) } else { .None }
+    // `=` after a flag that takes no argument is an error; other letters are
+    // more flags.
+    let strict = rest.starts_with("=")
+    let switch = if short_switch(letter) is .Some(found) {
+        found
+    } else {
+        strict = strict || !has_rest
+        complete_long(letter, false, word)?
+    }
+    if has_rest && !strict && switch.argument() == .Never {
+        let from = rest.skip_bytes(0, { b => b == '-' })
+        if from < rest.len() { scan.unread.push("-${rest[from..]}") }
+        attached = .None
+    }
+    let value = scan.value_of(switch, move attached, word, has_rest)?
+    Hit { switch, value: move value, word: move word, attached: has_rest }
+}
+
+/// `Switch#parse`: the value of `switch`, from the argument attached to its word
+/// or the next word.
+priv fn Scan.value_of(mut scan: Scan, switch: Switch, move attached: Option<str>, word: str, has_value: bool) -> rn.cli.options.Value fails { rn.cli.CliExit } {
+    let kind = switch.argument()
+    if move attached is .Some(text) {
+        if kind == .Never { fail parse_error("needless argument", word, true, .None) }
+        return convert(switch, move text, word, has_value)?
+    }
+    let takes_next = match kind {
+        .Never | .Attached => false
+        .Required => {
+            if scan.unread.is_empty() { fail parse_error("missing argument", word, has_value, .None) }
+            true
+        }
+        .Optional => !scan.unread.is_empty() && !looks_like_option(scan.unread[scan.unread.len() - 1])
+    }
+    if !takes_next { return switch.default_value() }
+    convert(switch, scan.unread.pop() ?? "", word, has_value)?
+}
+
+priv fn looks_like_option(word: str) -> bool { word.len() >= 2 && word.starts_with("-") && word.byte(1) != '\n' }
+
+/// `conv_arg`: the severity `--fail-level` names, any other argument as it is.
+priv fn convert(switch: Switch, move text: str, word: str, attached: bool) -> rn.cli.options.Value fails { rn.cli.CliExit } {
+    if !(switch is .Flag(i) && rn.cli.table.FLAGS[i].effect == .FailLevel) { return .Text(move text) }
+    match complete(FAIL_LEVELS, text, false) {
+        .Found(level) => .Level(level)
+        .Nothing => fail parse_error("invalid argument", word, attached, .Some(move text))
+        .Ambiguous => fail parse_error("ambiguous argument", word, attached, .Some(move text))
+    }
+}
+
+/// `Severity::NAMES + [:autocorrect]` and `CODE_TABLE.merge(A: :autocorrect)`.
+priv const FAIL_LEVELS: [(str, rn.cli.options.FailLevel); 14] = [
+    ("info", .Severity(.Info)), ("refactor", .Severity(.Refactor)), ("convention", .Severity(.Convention)), ("warning", .Severity(.Warning)),
+    ("error", .Severity(.Error)), ("fatal", .Severity(.Fatal)), ("autocorrect", .Autocorrect),
+    ("I", .Severity(.Info)), ("R", .Severity(.Refactor)), ("C", .Severity(.Convention)), ("W", .Severity(.Warning)),
+    ("E", .Severity(.Error)), ("F", .Severity(.Fatal)), ("A", .Autocorrect),
+]
+
+priv fn short_switch(letter: str) -> Option<Switch> {
+    for i in 0..rn.cli.table.FLAGS.len() {
+        if rn.cli.table.FLAGS[i].short == letter && !letter.is_empty() { return .Some(.Flag(i)) }
+    }
+    .None
+}
+
+/// The long names of the flags, in the order OptionParser holds them.
+priv fn flag_names() -> Vec<(str, Switch)> {
+    let names: Vec<(str, Switch)> = []
+    for i in 0..rn.cli.table.FLAGS.len() {
+        let long = rn.cli.table.FLAGS[i].long
+        if long.starts_with("[no-]") {
+            names.push((long[5..].clone(), .Flag(i)))
+            names.push(("no-${long[5..]}", .Negated(i)))
+        } else {
+            names.push((long.clone(), .Flag(i)))
+        }
+    }
+    move names
+}
+
+/// The switches OptionParser adds.
+priv const OWN_NAMES: [(str, Switch); 4] = [("help", .Help), ("*-completion-bash", .CompletionBash), ("*-completion-zsh", .CompletionZsh), ("version", .Version)]
+
+/// `OptionParser#complete(:long, name, ignore_case)`: the switch named `name`, or
+/// the one it abbreviates.
+priv fn complete_long(name: str, ignore_case: bool, word: str) -> Switch fails { rn.cli.CliExit } {
+    let names = flag_names()
+    if exact(names, name) is .Some(switch) { return switch }
+    if exact(OWN_NAMES, name) is .Some(switch) { return switch }
+    if name.is_empty() { return .Terminator }
+    let reason = "invalid option"
+    match complete(names, name, ignore_case) {
+        .Found(switch) => return switch
+        .Ambiguous => { reason = "ambiguous option" }
+        .Nothing => match complete(OWN_NAMES, name, ignore_case) {
+            .Found(switch) => return switch
+            .Ambiguous => { reason = "ambiguous option" }
+            .Nothing => {}
+        }
+    }
+    fail usage_error("${reason}: ${word}${did_you_mean(name, names)}")
+}
+
+priv fn exact(names: [(str, Switch)], name: str) -> Option<Switch> {
+    for (candidate, switch) in names {
+        if candidate == name { return .Some(switch) }
+    }
+    .None
+}
+
+/// The corrections, in definition order.
+priv fn did_you_mean(name: str, names: [(str, Switch)]) -> str {
+    let known: Vec<str> = [candidate.clone() for (candidate, _) in names]
+    for (own, _) in OWN_NAMES {
+        if own != "version" { known.push(own.clone()) }
+    }
+    known.push("")
+    let similar = rn.directives.names.find_similar_names(name, known)
+    known.retain({ candidate => similar.contains(candidate) })
+    message_for(known)
+}
+
+/// `DidYouMean::Formatter.message_for`.
+priv fn message_for(corrections: Vec<str>) -> str {
+    if corrections.is_empty() { "" } else { "\nDid you mean?  ${std.text.join(corrections, "\n               ")}" }
+}
+
+priv enum Completion<T> {
+    Found(T)
+    Ambiguous
+    Nothing
+}
+
+/// `Completion#complete`: the value of the names `key` abbreviates, if they agree
+/// on it or all extend the shortest of them.
+priv fn complete<T: std.Copy + std.Eq>(names: [(str, T)], key: str, ignore_case: bool) -> Completion<T> {
+    let shortest: Option<u64> = .None
+    for i in 0..names.len() {
+        if completion_match(key, names[i].0, ignore_case) && (shortest is .None || names[i].0.len() < names[shortest ?? 0].0.len()) { shortest = .Some(i) }
+    }
+    let .Some(at) = shortest else { return .Nothing }
+    let (name, value) = names[at]
+    for (other, stands_for) in names {
+        if stands_for != value && !other.starts_with(name) && completion_match(key, other, ignore_case) { return .Ambiguous }
+    }
+    .Found(value)
+}
+
+/// `Completion.regexp(key, ignore_case) === candidate`: more word characters may
+/// follow each run of them in `key`, and anything the whole.
+priv fn completion_match(key: str, candidate: str, ignore_case: bool) -> bool {
+    let at: u64 = 0
+    for i in 0..key.len() {
+        // The end of a run of word characters.
+        if i > 0 && is_word(key.byte(i - 1)) && !is_word(key.byte(i)) { at = candidate.skip_bytes(at, is_word) }
+        if at == candidate.len() || !same(key.byte(i), candidate.byte(at), ignore_case) { return false }
+        at += 1
+    }
+    true
+}
+
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn same(a: u8, b: u8, ignore_case: bool) -> bool {
+    a == b || (ignore_case && std.text.ascii_lower(a) == std.text.ascii_lower(b))
+}
+
+/// `OptionParser#help`.
+pub fn help(rainbow: bool) -> str {
+    let out = rn.formatter.color.paint(rainbow, "Usage: rubocop [options] [file1, file2, ...]", .Bright)
+    out.push("\n")
+    for i in 0..rn.cli.table.FLAGS.len() {
+        let flag = rn.cli.table.FLAGS[i]
+        if !flag.section.is_empty() { out.push("\n${rn.formatter.color.paint(rainbow, flag.section, .Bright)}:\n") }
+        summarize(mut out, flag)
+    }
+    move out
+}
+
+/// `Switch#summarize`: the option and the first line of its help side by side
+/// when the option is at most 32 wide.
+priv fn summarize(mut out: str, flag: rn.cli.table.Flag) {
+    let option = if flag.short.is_empty() { "    " } else { "-${flag.short}, " }
+    option.push("--${flag.long}")
+    if !flag.argument.is_empty() { option.push(" ${flag.argument}") }
+    if option.len() > 32 {
+        out.push("    ${option}\n")
+        option = ""
+    }
+    for line in flag.help.lines_views() {
+        out.push("    ")
+        out.push_pad_end(option, 32, std.text.Char(' '))
+        out.push(" ${line}\n")
+        option = ""
+    }
+}
+
+/// `OptionParser#candidate(word)`, behind `--*-completion-bash=WORD`: the options
+/// `word` may become, one to a line.
+pub fn candidates(word: str) -> str {
+    let long = word == "-" || word.starts_with("--")
+    let short = word.starts_with("-") && !word.starts_with("--")
+    let key = if long { word[..word.find_byte_in(0, word.len(), '=')] } else { word }
+    let out = ""
+    for i in 0..rn.cli.table.FLAGS.len() {
+        let flag = rn.cli.table.FLAGS[i]
+        if long && completion_match(key, "--${flag.long}", true) { out.push("--${flag.long}\n") }
+        if short && !flag.short.is_empty() && completion_match(key, "-${flag.short}", long) { out.push("-${flag.short}\n") }
+    }
+    move out
+}
+
+/// `OptionParser#compsys(to, name)`, behind `--*-completion-zsh`.
+pub fn zsh_completion(name: str) -> str {
+    let out = "#compdef ${name}\n\ntypeset -A opt_args\nlocal context state line\n\n_arguments -s -S \\\n"
+    for i in 0..rn.cli.table.FLAGS.len() {
+        let flag = rn.cli.table.FLAGS[i]
+        let help = flag.help.replace("\n", "").replace("[", "\\[").replace("]", "\\]")
+        if !flag.short.is_empty() { out.push("  \"-${flag.short}[${help}]\" \\\n") }
+        if flag.long.starts_with("[no-]") {
+            out.push("  \"--${flag.long[5..]}[${help}]\" \\\n")
+            out.push("  \"--no-${flag.long[5..]}[${help}]\" \\\n")
+        } else {
+            out.push("  \"--${flag.long}[${help}]\" \\\n")
+        }
+    }
+    out.push("  '*:file:_files' && return 0\n")
+    move out
+}

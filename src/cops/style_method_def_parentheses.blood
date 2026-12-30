@@ -1,0 +1,107 @@
+namespace rn.cops.style_method_def_parentheses
+
+pub const COP_NAME: str = "Style/MethodDefParentheses"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMethodDefParentheses), notes: "zero diffs: spec corpus, 5 repos (src + default), all three EnforcedStyle values; autocorrect -a/-A on rails/mastodon/discourse (every style) and the spec corpus" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG_PRESENT: str = "Use def without parentheses."
+const MSG_MISSING: str = "Use def with parentheses when there are parameters."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "require_parentheses" => Style.Parentheses
+        "require_no_parentheses" => Style.NoParentheses
+        "require_no_parentheses_except_multiline" => Style.NoParenthesesExceptMultiline
+        other => return .Err("unknown EnforcedStyle ${other}")
+    }
+    .Ok(.StyleMethodDefParentheses(Box.new(Configured { style })))
+}
+
+@derive(Copy, Eq)
+enum Style {
+    Parentheses
+    NoParentheses
+    NoParenthesesExceptMultiline
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        if nodes.node(id).as_def_node() is .Some(def) && cop.check(def, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_def`
+priv fn Configured.check(cop: Configured, def: prism.DefNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let parameters = def.parameters()
+    let parenthesized = def.lparen_loc().is_some()
+    // `args.source_range`
+    let (begin, end) = if parenthesized { (def.lparen_loc()?.start(), def.rparen_loc()?.end()) } else { (parameters?.location().start(), parameters?.location().end()) }
+    let required = match cop.style {
+        .Parentheses => true
+        .NoParentheses => false
+        .NoParenthesesExceptMultiline => rn.cops.util.line0(source, begin) != rn.cops.util.line0(source, end)
+    }
+    if required == parenthesized { return .None }
+    if required { return .Some(missing_parentheses(def, begin, end, source.raw)) }
+    if is_forced(def, begin, source) { return .None }
+    .Some(unwanted_parentheses(begin, end, source.raw))
+}
+
+priv fn missing_parentheses(def: prism.DefNode, begin: u64, end: u64, raw: [u8]) -> rn.offense.Offense {
+    // `range_before_arguments`: from the name to the first argument, cut before
+    // its last line break.
+    let name_end = def.name_loc().end()
+    let gap_end = begin
+    if std.bytes.rfind_byte(raw[name_end..begin], '\n') is .Some(at) {
+        gap_end = name_end + at
+        if at > 0 && raw[gap_end - 1] == '\r' { gap_end -= 1 }
+    }
+    let offense = rn.offense.Offense.new(COP_NAME, MSG_MISSING.clone(), begin, end)
+    offense.correctable = true
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    if corrector.replace(name_end, gap_end, "(").is_ok() && corrector.insert_after(begin, end, ")").is_ok() { offense.corrector = .Some(move corrector) }
+    move offense
+}
+
+/// `forced_parentheses?`, for parentheses that open at `opening`.
+priv fn is_forced(def: prism.DefNode, opening: u64, source: rn.source.SourceFile) -> bool {
+    if def.equal_loc().is_some() { return true }
+    let .Some(parameters) = def.parameters() else { return false }
+    if parameters.requireds().first() is .Some(first) && first.kind() == .MultiTargetNode { return true }
+    has_anonymous_argument(parameters) || rn.cops.util.line0(source, opening) != rn.cops.util.line0(source, parameters.location().start())
+}
+
+/// `anonymous_arguments?`: `...`, or a `*`, `**` or `&` without a name.
+priv fn has_anonymous_argument(parameters: prism.ParametersNode) -> bool { is_anonymous(parameters.rest()) || is_anonymous(parameters.keyword_rest()) || is_anonymous(parameters.block()) }
+
+priv fn is_anonymous(parameter: Option<prism.Node>) -> bool {
+    parameter is .Some(node) && rn.cops.util.parameter_name.of(node) is .Some(name) && name.is_empty()
+}
+
+priv fn unwanted_parentheses(begin: u64, end: u64, raw: [u8]) -> rn.offense.Offense {
+    let closing = if has_code_after(raw, end) { ";" } else { "" }
+    rn.offense.Offense.new(COP_NAME, MSG_PRESENT.clone(), begin, end).corrected_by([
+        rn.offense.Edit.replace(begin, begin + 1, std.bytes.of_str(" ")),
+        rn.offense.Edit.replace(end - 1, end, std.bytes.of_str(closing)),
+    ])
+}
+
+/// `code_after_arguments?`: whether the rest of the line, stripped as
+/// `String#strip` does, is neither empty nor starts with a `;` or `#`.
+priv fn has_code_after(raw: [u8], at: u64) -> bool {
+    for byte in raw[at..] {
+        if byte == '\n' { return false }
+        if byte != '\0' && !rn.cops.util.is_space(byte) { return byte != ';' && byte != '#' }
+    }
+    false
+}

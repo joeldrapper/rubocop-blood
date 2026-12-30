@@ -1,0 +1,50 @@
+namespace rn.cops.layout_array_alignment
+
+pub const COP_NAME: str = "Layout/ArrayAlignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutArrayAlignment), status: rn.cops.Status.Verified, notes: "Verified 0 diffs: spec corpus (21), corpus src+default own config (1073), src under with_fixed_indentation (default width, IndentationWidth 4, Layout/IndentationWidth 3 + tabs), with_first_element + IndentationWidth 4 + tabs, Prism 3.4 both styles; adversarial (CRLF, multibyte, binary, heredocs, &., it/_1, directives, nesting, rescue lists, unbracketed rhs) at 2.7/3.0/3.3/3.4; -a/-A identical on spec, adversarial, sinatra and mastodon. Non-integer widths go to the bridge. Reproduces upstream's `display_column` NoMethodError on arrays in interpolations after a heredoc `__END__` line." }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const FIRST_ELEMENT_MESSAGE: str = "Align the elements of an array literal if they span more than one line."
+priv const FIXED_INDENTATION_MESSAGE: str = "Use one level of indentation for elements following the first line of a multi-line array."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutArrayAlignment(Box.new(Configured { style: rn.cops.mixins.alignment.Style.from_config(options, config)?, blanks: rn.cops.mixins.alignment.blanks(config) })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: rn.cops.mixins.alignment.Style
+    blanks: rn.cops.util.alignment_corrector.Blanks
+}
+
+/// `on_array`. The exceptions of a `rescue` are an array in Parser.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let message = if cop.style is .FirstItem { FIRST_ELEMENT_MESSAGE } else { FIXED_INDENTATION_MESSAGE }
+    let checker = rn.cops.mixins.alignment.AlignmentChecker.new(file, COP_NAME, message, cop.blanks)
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.ArrayNode, .RescueNode]) {
+        let node = nodes.node(id)
+        let elements = if node.as_array_node() is .Some(array) { array.elements() } else if node.as_rescue_node() is .Some(clause) { clause.exceptions() } else { continue }
+        if elements.len() < 2 { continue }
+        let first = elements.at(0).location().start()
+        if checker.is_settled(first, elements.at(elements.len() - 1).location().end(), cop.style) { continue }
+        if node.kind() == .RescueNode {
+            checker.check_list(first, elements.iter(), node.location().start(), cop.style)
+            continue
+        }
+        let parent = parent(nodes, id)
+        if parent is .Some(assignment) && assignment.kind() == .MultiWriteNode { continue }
+        // `target_method_lineno`: without brackets, the line of the parent.
+        let is_bracketed = node.as_array_node() is .Some(array) && array.opening_loc().is_some()
+        let owner = if !is_bracketed && parent is .Some(outer) { outer } else { node }
+        checker.check_list(node.location().start(), elements.iter(), owner.location().start(), cop.style)
+    }
+    checker.offenses
+}
+
+/// The node's parent, but for the lists Parser has no node for.
+priv fn parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.Node> {
+    .Some(nodes.node(nodes.entered_parent(id)?))
+}

@@ -1,0 +1,276 @@
+/// The Ruby side of configuration loading: one `ruby/config_helper.rb`
+/// process per `ConfigStore`, started on first need. It is needed only for
+/// ERB that contains Ruby code (`<%`), `inherit_gem`, `require`, `plugins`
+/// and `--require`/`--plugin`; a plain or default configuration never
+/// starts Ruby.
+namespace rn.config.helper
+
+/// How to start a helper.
+pub struct Start {
+    command: rn.config.context.RubyCommand
+    cwd: str
+    /// The first request, which sets the options.
+    init: str
+}
+
+/// The helper process. A layer runs one: a request from another store ends
+/// it and starts that store's own, so stores used in turns need a layer
+/// each. The process ends with its layer.
+pub service Ruby default Ruby.Live {
+    /// A new store's number, for the other operations.
+    fn open() -> u64
+    /// Whether the store's helper was started.
+    fn started(store: u64) -> bool
+    /// Sends one line of JSON, starting the helper if needed, and returns
+    /// the line it answers with.
+    fn request(store: u64, start: Start, line: str) -> Result<str, rn.config.error.ConfigError>
+}
+
+priv struct State {
+    opened: u64
+    /// The store the child belongs to.
+    owner: u64
+    child: Option<std.sys.IoChild>
+    /// What the child wrote after the last answer.
+    unread: std.bytes.Bytes
+}
+
+pub layer Ruby.Live: Ruby needs { std.sys.Process } {
+    let state: Shared<Mutex<State>> = Shared.new_mutex(State { opened: 0, owner: 0, child: .None, unread: std.bytes.Bytes.new() })
+    defer end_helper(move state)
+    fn open() -> u64 {
+        Shared.with_mutex(state) { mut s =>
+            s.opened += 1
+            s.opened
+        }
+    }
+    fn started(store: u64) -> bool { Shared.with_mutex(state) { mut s => s.owner == store && s.child.is_some() } }
+    fn request(store: u64, start: Start, line: str) -> Result<str, rn.config.error.ConfigError> {
+        Shared.with_mutex(state) { mut s => answer(mut s, store, start, line) }
+    }
+}
+
+priv fn end_helper(move state: Shared<Mutex<State>>) needs { std.sys.Process } {
+    Shared.release_mutex_with(move state) { move s =>
+        let State { opened: _, owner: _, child, unread: _ } = move s
+        end_child(move child)
+    }
+}
+
+priv fn end_child(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c)
+        .None => {}
+    }
+}
+
+priv fn answer(mut s: State, store: u64, start: Start, line: str) -> Result<str, rn.config.error.ConfigError> needs { std.sys.Process } {
+    if s.owner != store || s.child.is_none() { launch(mut s, store, start)? }
+    exchange(mut s, line)
+}
+
+/// Starts a store's helper in place of the running one.
+priv fn launch(mut s: State, store: u64, start: Start) -> Result<(), rn.config.error.ConfigError> needs { std.sys.Process } {
+    end_child(std.mem.replace(mut s.child, .None))
+    s.unread = std.bytes.Bytes.new()
+    let command = std.sys.command(start.command.ruby)
+    std.sys.arg(mut command, start.command.script)
+    command.cwd = start.cwd.clone()
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: false }
+    match move (try std.sys.spawn_io(command, options)) {
+        .Ok(child) => end_child(std.mem.replace(mut s.child, .Some(move child)))
+        .Err(e) => {
+            let message = "could not start the Ruby configuration helper (${start.command.ruby}): ${rn.errno.message(e.kind)}"
+            return .Err(rn.config.error.ConfigError.other("Errno::ENOENT", message))
+        }
+    }
+    s.owner = store
+    let _ = exchange(mut s, start.init)?
+    .Ok(())
+}
+
+/// One request and its answer.
+priv fn exchange(mut s: State, line: str) -> Result<str, rn.config.error.ConfigError> needs { std.sys.Process } {
+    let text = "${line}\n"
+    let from: u64 = 0
+    loop {
+        // The child, taken out so that `s` can change with it.
+        let .Some(child) = move std.mem.replace(mut s.child, .None) else { return .Err(gone()) }
+        let sent: Result<(), std.sys.IoError> = if text.is_empty() { .Ok(()) } else { try child.write_all(text) }
+        text = ""
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_some(mut s.unread)
+        end_child(std.mem.replace(mut s.child, .Some(move child)))
+        if sent is .Err(e) { return .Err(io_error(e)) }
+        let read = match got {
+            .Ok(n) => n
+            .Err(e) => return .Err(io_error(e))
+        }
+        let unread = s.unread.view_of()
+        let end = std.bytes.find_byte(unread, from, unread.len(), '\n')
+        if end < unread.len() || read == 0 && unread.len() > 0 {
+            let answer = std.text.from_utf8_lossy(unread[..end])
+            let rest = unread[std.num.min(end + 1, unread.len())..].to_vec()
+            s.unread = std.bytes.Bytes.new()
+            s.unread.push_bytes(rest)
+            return .Ok(answer)
+        }
+        if read == 0 { return .Err(gone()) }
+        from = unread.len()
+    }
+}
+
+priv fn gone() -> rn.config.error.ConfigError { rn.config.error.ConfigError.other("IOError", "the Ruby configuration helper exited unexpectedly") }
+
+priv fn io_error(e: std.sys.IoError) -> rn.config.error.ConfigError { rn.config.error.ConfigError.other("IOError", "Ruby configuration helper: ${rn.errno.message(e.kind)}") }
+
+// ---- requests ----
+
+/// A JSON object.
+pub fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for (key, value) in fields { out.push(key, value) }
+    out.finish()
+}
+
+pub fn string(s: str) -> std.json.Value { .Str(s.clone()) }
+
+/// A JSON array.
+pub fn list(move values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(value.clone()) }
+    .List { items }
+}
+
+/// Sends a request to the store's helper (starting it if needed), prints
+/// what Ruby printed while handling it, and returns the response or the
+/// exception Ruby raised.
+pub fn call(context: rn.config.context.Context, request: std.json.Value) -> Result<std.json.Value, rn.config.error.ConfigError> needs { Ruby, rn.config.context.Output, std.sys.Fs } {
+    let answer = Ruby.request(context.ruby, start_of(context.options), request.encode())?
+    let parsed: Option<std.json.Value> = (try std.json.Value.parse(answer)).ok()
+    let .Some(response) = move parsed else {
+        return .Err(rn.config.error.ConfigError.other("JSON::ParserError", "Ruby configuration helper: unexpected output"))
+    }
+    // [stream, text] pairs, in the order Ruby wrote them.
+    if response.get_view("output") is .Some(.List { items }) {
+        for i in 0..items.len() { print_event(items.get(i)) }
+    }
+    if response.get_view("ok") is .Some(.Bool(true)) { return .Ok(move response) }
+    .Err(if response.get_view("error") is .Some(error) { raised(error) } else { rn.config.error.ConfigError.other("StandardError", "") })
+}
+
+/// The exception a response reports.
+priv fn raised(json: std.json.Value) -> rn.config.error.ConfigError {
+    let error = rn.config.error.ConfigError.other(text_field(json, "class") ?? "StandardError", text_field(json, "message") ?? "")
+    if json.get_view("backtrace") is .Some(frames) { error.backtrace = rn.config.registry.json_strings(frames) }
+    if json.get_view("status") is .Some(status) { error.status = (status.as_i64() ?? 2).to_i32() }
+    error
+}
+
+priv fn start_of(options: rn.config.context.ConfigOptions) -> Start needs { std.sys.Fs } {
+    let init = object([
+        ("op", string("init"))
+        ("debug", .Bool(options.debug))
+        ("ignore_parent_exclusion", .Bool(options.ignore_parent_exclusion))
+        ("ignore_unrecognized_cops", .Bool(options.ignore_unrecognized_cops))
+        ("disable_pending_cops", .Bool(options.disable_pending_cops))
+        ("enable_pending_cops", .Bool(options.enable_pending_cops))
+        ("enabled_by_default", if options.enable_all_cops { .Bool(true) } else { .Null })
+        ("disabled_by_default", if options.disable_all_cops { .Bool(true) } else { .Null })
+        ("preview", if options.preview is .Some(preview) { .Bool(preview) } else { .Null })
+    ])
+    // A directory whose name is not UTF-8 can only be inherited.
+    let cwd = if rn.rstring.path_is_raw(options.cwd) { "" } else { options.cwd.clone() }
+    Start { command: options.ruby.clone(), cwd, init: init.encode() }
+}
+
+priv fn print_event(event: std.json.Value) needs { rn.config.context.Output } {
+    if event.at_view(1) is .Some(.Str(text)) && !text.is_empty() {
+        let to_stdout = event.at_view(0) is .Some(.Str(stream)) && stream == "stdout"
+        rn.config.context.Output.text(if to_stdout { .Stdout } else { .Stderr }, .None, text.clone())
+    }
+}
+
+/// A string field of a JSON object.
+pub fn text_field(json: std.json.Value, key: str) -> Option<str> { json.get_view(key)?.as_str() }
+
+// ---- the helper's state ----
+
+/// Mirrors the global state the helper returned: the default
+/// configuration, registry, obsoletion rules and loaded plugins.
+pub fn apply_state(mut context: rn.config.context.Context, response: std.json.Value) needs { rn.config.libyaml.C, rx.Cache, std.sys.Fs } {
+    if response.get_view("default_config") is .Some(json) {
+        let decoded = decode(json)
+        if decoded.take_hash() is .Some(defaults) { context.tables.set_default(defaults) }
+    }
+    if response.get_view("registry") is .Some(json) && rn.config.registry.Registry.from_json(json) is .Some(registry) { context.tables.registry = registry }
+    if response.get_view("obsoletion_files") is .Some(files) && files.is_array() {
+        context.tables.obsoletion = rn.config.obsoletion.Obsoletion.from_files(obsoletion_texts(rn.config.registry.json_strings(files)))
+    }
+    if response.get_view("loaded_plugins") is .Some(plugins) && plugins.is_array() {
+        context.tables.loaded_plugins = rn.config.registry.json_strings(plugins)
+    }
+    context.tables.generation += 1
+}
+
+/// The files' texts, RuboCop's own from the vendored copy.
+priv fn obsoletion_texts(files: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for path in files {
+        if path.ends_with("/config/obsoletion.yml") && path.contains("rubocop-1.") {
+            out.push(rn.config.vendored.OBSOLETION_YML.clone())
+            continue
+        }
+        let read: Option<str> = try std.sys.Fs.read_text(path)
+        if read is .Some(text) { out.push(text) }
+    }
+    out
+}
+
+/// Decodes a value in ruby/dump_config.rb's tagged JSON encoding (plus
+/// config_helper.rb's ordered `!h` hashes).
+priv fn decode(json: std.json.Value) -> rn.config.value.Value {
+    match json {
+        .Null => .Nil
+        .Bool(b) => .Bool(b)
+        .Number(_) => if json.as_i64() is .Some(i) { .Int(i) } else { .Float(json.as_f64() ?? 0.0) }
+        .Str(s) => .Str(s.clone())
+        .List { items } => .Array([decode(items.get(i)) for i in 0..items.len()])
+        .Object { keys, values } => {
+            if keys.len() <= 2 && tagged(json) is .Some(value) { return value }
+            let hash: Map<rn.config.value.Value, rn.config.value.Value> = Map.with_capacity(keys.len())
+            for i in 0..keys.len() { hash.insert(.Str(keys.get(i).clone()), decode(values.get(i))) }
+            .Hash(move hash)
+        }
+    }
+}
+
+priv fn tagged(json: std.json.Value) -> Option<rn.config.value.Value> {
+    if json.len() == 1 && json.get_view("!h") is .Some(pairs) && pairs.is_array() { return .Some(decode_pairs(pairs)) }
+    if text_field(json, "!sym") is .Some(name) { return .Some(.Sym(name)) }
+    if text_field(json, "!regexp") is .Some(source) {
+        let options: i64 = if json.get_view("options") is .Some(bits) { bits.as_i64() ?? 0 } else { 0 }
+        return .Some(.Regexp(rn.config.value.Regexp.new(source, options)))
+    }
+    if text_field(json, "!float") is .Some(name) { return .Some(.Float(decode_float(name))) }
+    if json.get_view("!hash") is .Some(pairs) && pairs.is_array() { return .Some(decode_pairs(pairs)) }
+    .None
+}
+
+priv fn decode_float(name: str) -> f64 {
+    match name {
+        "Infinity" => std.f64.INFINITY
+        "-Infinity" => std.f64.NEG_INFINITY
+        "NaN" => std.f64.NAN
+        _ => std.num.parse_f64(name) ?? 0.0
+    }
+}
+
+priv fn decode_pairs(pairs: std.json.Value) -> rn.config.value.Value {
+    let hash: Map<rn.config.value.Value, rn.config.value.Value> = Map.with_capacity(pairs.len())
+    for i in 0..pairs.len() {
+        let .Some(pair) = pairs.at_view(i) else { continue }
+        if !pair.is_array() || pair.len() != 2 { continue }
+        if pair.at_view(0) is .Some(key) && pair.at_view(1) is .Some(value) { hash.insert(decode(key), decode(value)) }
+    }
+    .Hash(move hash)
+}

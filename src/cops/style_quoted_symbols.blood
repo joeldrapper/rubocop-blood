@@ -1,0 +1,143 @@
+namespace rn.cops.style_quoted_symbols
+
+pub const COP_NAME: str = "Style/QuotedSymbols"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleQuotedSymbols), notes: "0 diffs: spec corpus, 5 repos default config, 3 EnforcedStyles x 3 StringLiterals settings (single/double/disabled) + Preview on 3 repos, -a/-A on spec corpus + 3 repos + 3 variants, edge cases (CRLF, BOM, binary, Shift_JIS, multibyte, labels, patterns, dsym-shaped multi-line, `{a: :\"a\"}` hash_key? quirk)" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const MSG_SINGLE: str = "Prefer single-quoted symbols when you don't need string interpolation or special symbols."
+priv const MSG_DOUBLE: str = "Prefer double-quoted symbols unless you need single quotes to avoid extra backslashes for escaping."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: rn.cops.style_string_literals.EnforcedStyle = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "single_quotes" => .SingleQuotes
+        "double_quotes" => .DoubleQuotes
+        "same_as_string_literals" => string_literals_style(config)?
+        style => return .Err("unsupported EnforcedStyle $style")
+    }
+    .Ok(.StyleQuotedSymbols(Box.new(Configured { style })))
+}
+
+/// The style of `Style/StringLiterals`, or single quotes when that is disabled.
+priv fn string_literals_style(config: rn.config.config.Config) -> Result<rn.cops.style_string_literals.EnforcedStyle, str> {
+    if !config.cop_enabled_in_config("Style/StringLiterals") { return .Ok(.SingleQuotes) }
+    let options = config.for_cop_owned("Style/StringLiterals")
+    match options.str("EnforcedStyle") {
+        .Some("single_quotes") => .Ok(.SingleQuotes)
+        .Some("double_quotes") => .Ok(.DoubleQuotes)
+        other => .Err("unsupported Style/StringLiterals EnforcedStyle ${other ?? "nil"}")
+    }
+}
+
+@derive(Copy)
+pub struct Configured { style: rn.cops.style_string_literals.EnforcedStyle }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.SymbolNode) {
+        if cop.check(nodes, id, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_sym`
+priv fn Configured.check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    let symbol = nodes.node(id).as_symbol_node()?
+    let (begin, end) = (symbol.location().start(), symbol.location().end())
+    // A label's `sym` ends before the `:`.
+    if symbol.closing_loc() is .Some(closing) && closing.as_slice().ends_with(b":") { end -= 1 }
+    if !is_quoted(source.raw[begin..end]) || !is_parser_sym(symbol) { return .None }
+    let role = role_of(nodes, id, symbol)?
+
+    let text: Vec<u8> = []
+    source.buffer_bytes(begin, end, mut text)
+    // `wrong_quotes?` looks at the whole source of a hash key, but leaves out the
+    // `:` of another symbol.
+    let checked = if role.is_hash_key { text[..] } else { text[1..] }
+    if !rn.cops.style_string_literals.wrong_quotes(checked, cop.style) && (cop.style == .SingleQuotes || needs_double_quotes(text)) { return .None }
+
+    let replacement: Vec<u8> = []
+    // `autocorrect` strips the leading `:` and the quotes.
+    let content = 1u64
+    if !role.is_hash_key || !role.in_colon_pair {
+        replacement.push(':')
+        content = 2
+    }
+    if content < text.len() { replacement.push_bytes(cop.correct_quotes(text[content..text.len() - 1], source.encoding().is_binary())) }
+    let message = if cop.style == .SingleQuotes { MSG_SINGLE } else { MSG_DOUBLE }
+    .Some(rn.offense.Offense.new(COP_NAME, message, begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)]))
+}
+
+/// `quoted?`: `/\A:?(['"]).*?\1\z/m`
+priv fn is_quoted(text: [u8]) -> bool {
+    let start: u64 = if text.starts_with(b":") { 1 } else { 0 }
+    text.len() >= start + 2 && (text[start] == '\'' || text[start] == '"') && text[text.len() - 1] == text[start]
+}
+
+/// Whether Parser makes a `sym` of the symbol, not a `dsym`.
+priv fn is_parser_sym(symbol: prism.SymbolNode) -> bool {
+    let interpolating = symbol.opening_loc() is .Some(opening) && std.bytes.find_byte_opt(opening.as_slice(), '"').is_some()
+    !symbol.unescaped().is_empty() && !rn.cops.style_percent_literal_delimiters.percent_literal.is_split(symbol.content_loc().as_slice(), interpolating)
+}
+
+/// What a symbol is to the pair it belongs to.
+@derive(Copy)
+struct Role {
+    /// `SymbolHelp#hash_key?`
+    is_hash_key: bool
+    /// `pair.colon?`
+    in_colon_pair: bool
+}
+
+/// `None` for the key of a hash pattern without a value, no `sym` but a
+/// `match_var` in Parser.
+priv fn role_of(nodes: rn.cops.nodes.NodeIndex, id: u32, symbol: prism.SymbolNode) -> Option<Role> {
+    let none = Role { is_hash_key: false, in_colon_pair: false }
+    let .Some(parent) = nodes.parent_node(id) else { return .Some(none) }
+    let .Some(pair) = parent.as_assoc_node() else { return .Some(none) }
+    let in_colon_pair = pair.operator_loc().is_none()
+    if pair.key().index() == id {
+        if pair.value().kind() == .ImplicitNode { return .None }
+        return .Some(Role { is_hash_key: true, in_colon_pair })
+    }
+    // `node.parent.key == node` compares by value, so that the value of
+    // `a: :"a"` is a hash key too.
+    let equals_key = pair.key().as_symbol_node() is .Some(key) && is_parser_sym(key) && key.unescaped() == symbol.unescaped()
+    .Some(Role { is_hash_key: equals_key, in_colon_pair })
+}
+
+/// The reverse of `invalid_double_quotes?`:
+/// `/" | (?<!\\)\\[aAbcdefkMnprsStuUxzZ0-7] | \#[@{$]/x`
+priv fn needs_double_quotes(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        if text[i] == '"' { return true }
+        if i + 1 == text.len() { break }
+        let next = text[i + 1]
+        if text[i] == '#' && (next == '@' || next == '{' || next == '$') { return true }
+        if text[i] == '\\' && (i == 0 || text[i - 1] != '\\') && std.bytes.find_byte_opt(b"aAbcdefkMnprsStuUxzZ01234567", next).is_some() { return true }
+    }
+    false
+}
+
+/// `correct_quotes`
+priv fn Configured.correct_quotes(cop: Configured, content: [u8], binary: bool) -> Vec<u8> needs { std.sys.Env } {
+    let encoding: rn.cops.style_symbol_array.percent_array.StrEnc = if binary { .Binary } else { .Utf8 }
+    if cop.style == .SingleQuotes { return gsub(gsub(rn.cops.style_symbol_array.percent_array.to_string_literal(content, encoding), b"\\\\", b"\\"), b"\\\"", b"\"") }
+    gsub(rn.cops.style_symbol_array.percent_array.inspect(gsub(content, b"\\'", b"'"), encoding), b"\\\\", b"\\")
+}
+
+/// `String#gsub` with plain text.
+priv fn gsub(text: [u8], pattern: [u8], replacement: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.bytes.find(text, at, text.len(), pattern)
+        out.push_bytes(text[at..next])
+        if next == text.len() { break }
+        out.push_bytes(replacement)
+        at = next + pattern.len()
+    }
+    move out
+}

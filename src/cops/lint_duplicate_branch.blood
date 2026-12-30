@@ -1,0 +1,216 @@
+namespace rn.cops.lint_duplicate_branch
+
+pub const COP_NAME: str = "Lint/DuplicateBranch"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintDuplicateBranch), notes: "zero diffs: spec corpus, 5 repos src/default, the rubocop spec suite, each of IgnoreLiteralBranches/IgnoreConstantBranches/IgnoreDuplicateElseBranch and all on the default repos, all 8 option combinations on adversarial inputs under Ruby 2.7 and 3.4 (if/elsif/unless/ternary/case/in/rescue, comments, whitespace, heredocs, literals, consts, __FILE__, &., numblock/itblock, anonymous forwarding, CRLF, Latin-1, Shift_JIS, EUC-JP, binary); no autocorrect upstream" }
+
+const MSG: str = "Duplicate branch body detected."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDuplicateBranch(Box.new(Configured {
+        ignore_literal: options.is_on("IgnoreLiteralBranches"),
+        ignore_constant: options.is_on("IgnoreConstantBranches"),
+        ignore_duplicate_else: options.is_on("IgnoreDuplicateElseBranch"),
+        engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config),
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    ignore_literal: bool
+    ignore_constant: bool
+    ignore_duplicate_else: bool
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    cop.comparison(file).check(file.nodes())
+}
+
+/// What it takes to compare the branches in a source.
+struct Comparison {
+    cop: Configured
+    parser: rn.cops.style_redundant_self_assignment.parser_eq.Options
+    stale: Option<rn.cops.util.parser_eq.ParserEq>
+    /// The Parser gem on a binary source: a value made with a Unicode escape is
+    /// UTF-8, and not `eql?` to the same bytes made otherwise.
+    utf8_tags: bool
+}
+
+priv fn Configured.comparison(cop: Configured, file: rn.cops.FileContext) -> Comparison {
+    Comparison {
+        cop,
+        parser: rn.cops.style_redundant_self_assignment.parser_eq.Options { source: file.source.raw, path: file.path, engine: cop.engine, forwarding: 0 },
+        stale: rn.cops.util.eql.stale_hashes(file),
+        utf8_tags: cop.whitequark && file.source.encoding().is_binary(),
+    }
+}
+
+priv fn Comparison.check(comparison: Comparison, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode, .CaseNode, .CaseMatchNode, .BeginNode]) {
+        let branches = branches(nodes.node(id))
+        if rn.cops.util.quick_compare.all_differ([branch.body for branch in branches]) { continue }
+        for i in comparison.duplicates(branches, rn.cops.style_redundant_self_assignment.parser_eq.forwarding_at(nodes, id)) {
+            offenses.push(rn.offense.Offense.warning(COP_NAME, MSG.clone(), branches[i].begin, branches[i].end))
+        }
+    }
+    move offenses
+}
+
+/// A branch that is not empty, and where its offense goes.
+@derive(Copy)
+struct Branch {
+    body: prism.Node
+    begin: u64
+    end: u64
+    /// `parent.respond_to?(:else?) && parent.else?`
+    has_else: bool
+}
+
+/// `node.branches`, without the empty ones. An `elsif` belongs to the outermost
+/// conditional.
+priv fn branches(node: prism.Node) -> Vec<Branch> {
+    let branches: Vec<Branch> = []
+    if node.as_if_node() is .Some(conditional) {
+        match conditional.if_keyword_loc() {
+            .Some(keyword) => { if keyword.as_slice() != b"elsif" { add_if_branches(mut branches, conditional, node.location().end()) } }
+            .None => add_ternary_branches(mut branches, conditional)
+        }
+    } else if node.as_unless_node() is .Some(conditional) {
+        add_unless_branches(mut branches, conditional)
+    } else if node.as_case_node() is .Some(case) {
+        for clause in case.conditions().iter() { if clause.as_when_node() is .Some(clause) { add_clause(mut branches, clause.location().start(), clause.statements()) } }
+        add_else(mut branches, case.else_clause())
+    } else if node.as_case_match_node() is .Some(case) {
+        for clause in case.conditions().iter() { if clause.as_in_node() is .Some(clause) { add_clause(mut branches, clause.location().start(), clause.statements()) } }
+        add_else(mut branches, case.else_clause())
+    } else if node.as_begin_node() is .Some(begin_node) && begin_node.rescue_clause().is_some() {
+        let clause = begin_node.rescue_clause()
+        while clause is .Some(current) {
+            add_clause(mut branches, current.keyword_loc().start(), current.statements())
+            clause = current.subsequent()
+        }
+        add_else(mut branches, begin_node.else_clause())
+    }
+    move branches
+}
+
+priv fn add(mut branches: Vec<Branch>, statements: Option<prism.StatementsNode>, begin: u64, end: u64, has_else: bool) {
+    if statements is .Some(statements) && !statements.body().is_empty() { branches.push(Branch { body: statements.as_node(), begin, end, has_else }) }
+}
+
+/// A `when`, `in` or `rescue`, reported from its keyword to the end of its body.
+priv fn add_clause(mut branches: Vec<Branch>, begin: u64, statements: Option<prism.StatementsNode>) {
+    if statements is .Some(body) { add(mut branches, statements, begin, body.location().end(), false) }
+}
+
+/// The body of an `else`, reported at the keyword.
+priv fn add_else(mut branches: Vec<Branch>, clause: Option<prism.ElseNode>) {
+    let .Some(clause) = clause else { return }
+    let keyword = clause.else_keyword_loc()
+    add(mut branches, clause.statements(), keyword.start(), keyword.end(), true)
+}
+
+priv fn add_ternary_branches(mut branches: Vec<Branch>, conditional: prism.IfNode) {
+    let location = conditional.location()
+    add(mut branches, conditional.statements(), location.start(), location.end(), false)
+    if conditional.subsequent() is .Some(other) && other.as_else_node() is .Some(other) && other.statements() is .Some(body) {
+        add(mut branches, other.statements(), body.location().start(), body.location().end(), false)
+    }
+}
+
+/// The branches of an `if` or `elsif` that ends at `end`, and those after it.
+priv fn add_if_branches(mut branches: Vec<Branch>, conditional: prism.IfNode, end: u64) {
+    let subsequent = conditional.subsequent()
+    add(mut branches, conditional.statements(), conditional.location().start(), end, subsequent.is_some())
+    let .Some(subsequent) = subsequent else { return }
+    if subsequent.as_if_node() is .Some(next) { add_if_branches(mut branches, next, elsif_end(next)) } else { add_else(mut branches, subsequent.as_else_node()) }
+}
+
+/// Parser has an `unless` as an `if` with its branches swapped, so the `else` comes
+/// first and each is reported where the other is.
+priv fn add_unless_branches(mut branches: Vec<Branch>, conditional: prism.UnlessNode) {
+    let (begin, end) = (conditional.location().start(), conditional.location().end())
+    if conditional.else_clause() is .Some(clause) {
+        add(mut branches, clause.statements(), begin, end, true)
+        let keyword = clause.else_keyword_loc()
+        add(mut branches, conditional.statements(), keyword.start(), keyword.end(), true)
+    } else {
+        add(mut branches, conditional.statements(), begin, end, false)
+    }
+}
+
+/// Where Parser's expression of an `elsif` ends, which has no `end`: after the body
+/// or keyword of the last clause.
+priv fn elsif_end(conditional: prism.IfNode) -> u64 {
+    if conditional.subsequent() is .Some(subsequent) {
+        if subsequent.as_if_node() is .Some(next) { return elsif_end(next) }
+        if subsequent.as_else_node() is .Some(clause) { return body_end(clause.statements()) ?? clause.else_keyword_loc().end() }
+    }
+    if body_end(conditional.statements()) is .Some(end) { return end }
+    match conditional.then_keyword_loc() {
+        .Some(keyword) => keyword.end()
+        .None => conditional.predicate().location().end()
+    }
+}
+
+priv fn body_end(statements: Option<prism.StatementsNode>) -> Option<u64> {
+    let statements = statements?
+    if statements.body().is_empty() { .None } else { .Some(statements.location().end()) }
+}
+
+/// The indexes of the branches that an earlier one is equal to, as upstream's
+/// `Set` has it, leaving out those it is told to ignore.
+priv fn Comparison.duplicates(comparison: Comparison, branches: [Branch], forwarding: u8) -> Vec<u64> needs { std.sys.Env } {
+    let parser = rn.cops.style_redundant_self_assignment.parser_eq.Options { forwarding, ..comparison.parser }
+    let asts: Vec<rn.cops.style_redundant_self_assignment.parser_eq.Val> = Vec.with_capacity(branches.len())
+    let previous: Vec<u64> = []
+    let duplicates: Vec<u64> = []
+    for i in 0..branches.len() {
+        let body = branches[i].body
+        asts.push(if comparison.utf8_tags { rn.cops.style_redundant_self_assignment.parser_eq.lower_utf8_tagged(parser, body) } else { rn.cops.style_redundant_self_assignment.parser_eq.lower(parser, body) })
+        let is_last_else = branches.len() > 2 && i == branches.len() - 1 && branches[i].has_else
+        if comparison.cop.ignore_duplicate_else && is_last_else || comparison.cop.is_ignored(asts[i]) { continue }
+        if previous.any({ p => rn.cops.util.eql.is_eql(asts[p], asts[i]) && rn.cops.util.eql.has_same_hash(branches[p].body, body, comparison.stale) }) { duplicates.push(i) } else { previous.push(i) }
+    }
+    move duplicates
+}
+
+priv fn Configured.is_ignored(cop: Configured, branch: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> bool {
+    let .Some(type_name) = branch.ty() else { return false }
+    if cop.ignore_constant && type_name == "const" { return true }
+    cop.ignore_literal && cop.is_literal_branch(type_name, branch)
+}
+
+/// `literal_branch?`
+priv fn Configured.is_literal_branch(cop: Configured, type_name: str, branch: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> bool {
+    if is_basic_literal(type_name) { return true }
+    match type_name {
+        "dstr" | "dsym" | "array" | "hash" | "irange" | "erange" | "regexp" => has_literal_descendants(branch, cop.ignore_constant)
+        _ => false
+    }
+}
+
+/// rubocop-ast's `BASIC_LITERALS`
+priv fn is_basic_literal(type_name: str) -> bool {
+    match type_name {
+        "str" | "int" | "float" | "sym" | "true" | "false" | "nil" | "complex" | "rational" | "regopt" => true
+        _ => false
+    }
+}
+
+/// Whether all the descendants of a node are basic literals, pairs or, if they
+/// are ignored, constants.
+priv fn has_literal_descendants(node: rn.cops.style_redundant_self_assignment.parser_eq.Val, constants: bool) -> bool {
+    let .Node(parent) = node else { return true }
+    for child in parent.children {
+        let .Some(type_name) = child.ty() else { continue }
+        if !is_basic_literal(type_name) && type_name != "pair" && !(constants && type_name == "const") { return false }
+        if !has_literal_descendants(child, constants) { return false }
+    }
+    true
+}

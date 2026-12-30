@@ -1,0 +1,161 @@
+namespace rn.cops.style_documentation
+
+priv const KEYWORDS: [str; 6] = ["TODO", "FIXME", "OPTIMIZE", "HACK", "REVIEW", "NOTE"]
+
+/// The cop as it is by default, but for its `AllowedConstants`.
+priv fn allowing(move constants: Vec<str>) -> Configured needs { rx.Cache } {
+    Configured.new(move constants, rn.testing.ok(rn.cops.mixins.documentation_comment.Patterns.new(KEYWORDS)), false)
+}
+
+/// Runs the cop on `src`: its offenses, and where it raises.
+priv fn run(cop: Configured, src: str) -> (Vec<rn.offense.Offense>, Vec<Raised>) needs { prism.C, rx.Cache, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let parse = prism.parse_latest(source.raw)
+    let tree = rn.cops.mixins.variable_force.Tree.new(parse, true)
+    cop.check(tree, parse, source)
+}
+
+priv fn offenses(src: str) -> Vec<(u64, u64, str)> needs { prism.C, rx.Cache, std.sys.Env } {
+    let (offenses, _) = run(allowing([]), src)
+    [(offense.begin, offense.end, offense.message.clone()) for offense in offenses]
+}
+
+priv fn messages(src: str) -> Vec<str> needs { prism.C, rx.Cache, std.sys.Env } { [offense.2.clone() for offense in offenses(src)] }
+
+test "reports undocumented class" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        let v = offenses("class MyClass\n  def method\n  end\nend\n")
+        assert v == [(0, 13, "Missing top-level documentation comment for `class MyClass`.")]
+    }
+}
+
+test "documentation and annotations" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        assert messages("# Does fooing.\nclass Foo\n  def x; end\nend\n").is_empty()
+        assert messages("# OPTIMIZE: faster.\nclass Foo\n  def x; end\nend\n").len() == 1
+        assert messages("# rubocop:disable Style/For\nclass Foo\n  def x; end\nend\n").len() == 1
+        // Separated by a blank line.
+        assert messages("# Copyright\n\nclass Foo\n  def x; end\nend\n").len() == 1
+        // A comment after `begin` is the class's (no node consumes it).
+        assert messages("begin # doc\n  class Foo\n    def x; end\n  end\nend\n").is_empty()
+        // A comment after `do` decorates the send.
+        assert messages("foo do # doc\n  class Foo\n    def x; end\n  end\nend\n").len() == 1
+    }
+}
+
+test "rescue node takes the comment" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        let src = "begin\n  # doc\n  class Foo\n    def x; end\n  end\nrescue\nend\n"
+        assert messages(src).len() == 1
+    }
+}
+
+test "namespaces and includes" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        assert messages("module Foo\n  class A; end\n  B = 1\n  private_constant :B\nend\n").is_empty()
+        assert messages("module Foo\n  include Bar\n  extend Baz\nend\n").is_empty()
+        assert messages("class Foo\n  class << self\n    include Bar\n  end\nend\n").is_empty()
+        assert messages("module Foo\n  include Bar, Baz\nend\n").len() == 1
+        assert messages("class Foo\n  nil\nend\n").is_empty()
+        for empty in ["%()", "%q()", "%w()", "%i()", "%x()", ":\"\"", "%s()", "<<A\nA", "[]", "{}", "[%()]"] { assert messages("class Foo\n  ${empty}\nend\n").is_empty() }
+        for value in ["''", "\"\"", "%( )", "//i", "[\"\"]", "?a"] { assert messages("class Foo\n  ${value}\nend\n").len() == 1 }
+        assert messages("module Foo\n  private_constant ''\nend\n").len() == 1
+        assert messages("module Foo\n  private_constant %()\nend\n").len() == 1
+        assert messages("class Foo\n  //\nend\n").is_empty()
+        assert messages("class Test\n  if //\n  end\nend\n").len() == 1
+    }
+}
+
+test "nodoc" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        assert messages("class Test #:nodoc:\n  def x; end\nend\n").is_empty()
+        assert messages("class A::B::Test #:nodoc:\n  def x; end\nend\n").is_empty()
+        assert messages("module A #:nodoc: all\n  module B\n    T = 1\n    class C < P\n      T = 1\n    end\n  end\nend\n").is_empty()
+        // `\s` in a double-quoted string is a space: a tab does not count.
+        assert messages("module A #:nodoc:\tall\n  class C\n    def x; end\n  end\nend\n").len() == 1
+    }
+}
+
+test "identifiers" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        assert messages("module A\n  class ::B\n    def x; end\n  end\nend\n") == ["Missing top-level documentation comment for `class A::::B`."]
+        assert messages("class obj&.m::C\n  def x; end\nend\n") == ["Missing top-level documentation comment for `class obj&.m::C`."]
+        assert messages("class __ENCODING__::C\n  def x; end\nend\n") == ["Missing top-level documentation comment for `class Encoding::UTF_8::C`."]
+        // Upstream raises on a namespace it cannot qualify.
+        assert messages("class (A)::B\n  def x; end\nend\n").is_empty()
+    }
+}
+
+/// The nodes upstream raises at, with the class `namespace` is called on.
+priv fn raised(src: str) -> Vec<(u64, str)> needs { prism.C, rx.Cache, std.sys.Env } {
+    let (_, raised) = run(allowing([]), src)
+    [(error.at, error.class.clone()) for error in raised]
+}
+
+priv fn unqualifiable(ns: str, class: str) needs { prism.C, rx.Cache, std.sys.Env } {
+    let src = "class ${ns}::C\n  def x; end\nend\n"
+    let found = raised(src)
+    assert found == [(0, class.clone())]
+    assert messages(src).is_empty()
+}
+
+test "unqualifiable namespaces raise" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        unqualifiable("(A)", "Node")
+        unqualifiable("1", "IntNode")
+        unqualifiable("__LINE__", "IntNode")
+        unqualifiable("1i", "ComplexNode")
+        unqualifiable("\"s\"", "StrNode")
+        unqualifiable("\"a\" \"b\"", "DstrNode")
+        unqualifiable("`x`", "StrNode")
+        unqualifiable(":\"s#{x}\"", "Node")
+        unqualifiable(":\"a\nb\"", "Node")
+        unqualifiable("%s(a\nb)", "Node")
+        unqualifiable(":\"a\\\nb\"", "SymbolNode")
+        unqualifiable("[1]", "ArrayNode")
+        unqualifiable("nil", "Node")
+        unqualifiable("foo {}", "BlockNode")
+        unqualifiable("-> {}", "BlockNode")
+        unqualifiable("super", "SuperNode")
+        unqualifiable("begin; A; end", "KeywordBeginNode")
+        unqualifiable("class << self; end", "SelfClassNode")
+        // The identifier includes every enclosing class's name.
+        assert raised("class (A)::B\n  module C\n    def x; end\n  end\nend\n") == [(15, "Node")]
+        // Pre-order: the class before the module in its name.
+        assert raised("class (module X; end)::C\n  def x; end\nend\n") == [(0, "Node"), (7, "Node")]
+        // Only a class the cop would report raises.
+        assert raised("# Doc.\nclass (A)::B\n  def x; end\nend\n").is_empty()
+        assert raised("class (A)::B\nend\n").is_empty()
+        assert raised("class (A)::B\n  include C\nend\n").is_empty()
+    }
+}
+
+test "allowed constants" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        let (offenses, _) = run(allowing(["ClassMethods"]), "module A\n  module ClassMethods\n    def x; end\n  end\nend\n")
+        assert offenses.is_empty()
+    }
+}
+
+// Prism's own parser stops at a depth of about 5000.
+test "deep nesting" {
+    provide { prism.C, rx.Cache, std.sys.Host, std.sys.Threads.Live } {
+        let cop = Configured.new([], rn.testing.ok(rn.cops.mixins.documentation_comment.Patterns.new([])), false)
+        for depth in [150u64, 500, 3000] {
+            for kind in 0..3u64 {
+                let body = match kind {
+                    0 => "${"[".repeat(depth)}${"]".repeat(depth)}"
+                    1 => "X = a${" + a".repeat(depth - 1)}"
+                    _ => "x${".a".repeat(depth)}"
+                }
+                let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str("class Foo\n  ${body}\nend\n"))
+                let found = rn.deep_stack.run((cop.clone(), move source), { move job =>
+                    let parse = prism.parse_latest(job.1.raw)
+                    let (offenses, _) = job.0.check(rn.cops.mixins.variable_force.Tree.new(parse, true), parse, job.1)
+                    offenses.len()
+                })
+                assert found == (if kind == 2 { 1u64 } else { 0u64 })
+            }
+        }
+    }
+}

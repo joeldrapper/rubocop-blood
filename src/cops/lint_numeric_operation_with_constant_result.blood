@@ -1,0 +1,83 @@
+namespace rn.cops.lint_numeric_operation_with_constant_result
+
+pub const COP_NAME: str = "Lint/NumericOperationWithConstantResult"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNumericOperationWithConstantResult), notes: "0 diffs: spec corpus, 5 repos own + default config, adversarial edge files (2.7 whitequark, 3.3 parser_prism, 3.4: `it`, `- 0`, blocks, block-pass, lvar vs vcall, op-asgn); difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus; no config options" }
+
+const MESSAGE: str = "Numeric operation with a constant result detected."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintNumericOperationWithConstantResult(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark", it_blocks: config.it_block() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether `- 0` is one literal.
+    whitequark: bool
+    /// Whether `it` is a local variable, not a call.
+    it_blocks: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .LocalVariableOperatorWriteNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(call) {
+            if cop.operation_result(call) is .Some(result) {
+                let (begin, end) = rn.shapes.send_range(call)
+                offenses.push(offense(begin, end, std.bytes.of_str(result)))
+            }
+        } else if node.as_local_variable_operator_write_node() is .Some(write) {
+            let name = write.name().as_slice()
+            if cop.constant_result(write.binary_operator().as_slice(), name, write.value(), cop.variable(write.value())) is .Some(result) {
+                let assignment = name.to_vec()
+                assignment.push_str(" = ${result}")
+                offenses.push(offense(node.location().start(), node.location().end(), move assignment))
+            }
+        }
+    }
+    move offenses
+}
+
+priv fn offense(begin: u64, end: u64, move replacement: Vec<u8>) -> rn.offense.Offense {
+    rn.offense.Offense.warning(COP_NAME, MESSAGE.clone(), begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)])
+}
+
+/// `(send (call nil? $_lhs) $_operation ({int | call nil?} $_rhs))`
+priv fn Configured.operation_result(cop: Configured, call: prism.CallNode) -> Option<str> {
+    let operator = call.name().as_slice()
+    if operator != b"*" && operator != b"/" && operator != b"**" { return .None }
+    if call.is_safe_navigation() || rn.cops.util.arguments.block_pass(call).is_some() { return .None }
+    let name = cop.bare_call(call.receiver()?)?
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 { return .None }
+    let operand = arguments.first()?
+    cop.constant_result(operator, name, operand, cop.bare_call(operand))
+}
+
+/// `constant_result?` of `name operator operand`, where the operand may have a name.
+priv fn Configured.constant_result(cop: Configured, operator: [u8], name: [u8], operand: prism.Node, operand_name: Option<[u8]>) -> Option<str> {
+    if operator == b"/" { return if operand_name is .Some(other) && other == name { .Some("1") } else { .None } }
+    if !cop.is_zero(operand) { return .None }
+    if operator == b"*" { .Some("0") } else if operator == b"**" { .Some("1") } else { .None }
+}
+
+/// The name of a call without a receiver or arguments.
+priv fn Configured.bare_call(cop: Configured, node: prism.Node) -> Option<[u8]> {
+    if node.kind() == .ItLocalVariableReadNode && !cop.it_blocks { return .Some(b"it") }
+    let call = node.as_call_node()?
+    if call.receiver().is_none() && call.arguments().is_none() && call.block().is_none() { .Some(call.name().as_slice()) } else { .None }
+}
+
+/// The name of an `lvar`.
+priv fn Configured.variable(cop: Configured, node: prism.Node) -> Option<[u8]> {
+    if node.kind() == .ItLocalVariableReadNode && cop.it_blocks { return .Some(b"it") }
+    .Some(node.as_local_variable_read_node()?.name().as_slice())
+}
+
+priv fn Configured.is_zero(cop: Configured, node: prism.Node) -> bool {
+    rn.cops.util.integer.literal(node, cop.whitequark) == Option.Some(0)
+}

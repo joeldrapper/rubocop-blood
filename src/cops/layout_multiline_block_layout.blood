@@ -1,0 +1,194 @@
+namespace rn.cops.layout_multiline_block_layout
+
+pub const COP_NAME: str = "Layout/MultilineBlockLayout"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutMultilineBlockLayout), notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g04, 24 offenses), all 5 default repos (6), LineLength disabled / Max 40 / Max nil variants, edge cases (CRLF+BOM, multibyte, tabs, heredocs, numbered/it blocks, lambdas, rescue/ensure bodies, comments after |args|)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutMultilineBlockLayout(Box.new(Configured { max_line_length: rn.cops.util.options.max_line_length(config)? })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    max_line_length: Option<i64>
+}
+
+/// A Parser block as the cop sees it.
+@derive(Copy)
+priv struct Block {
+    /// Where the call or `->` starts.
+    begin: u64
+    opening: prism.Location
+    closing: prism.Location
+    /// `node.arguments`, when there are any. Numbered and `it` parameters
+    /// are none.
+    arguments: Option<prism.BlockParametersNode>
+    body: Option<prism.Node>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.BlockNode) {
+        let .Some(block) = nodes.node(id).as_block_node() else { continue }
+        let .Some(call) = nodes.parent_node(id) else { continue }
+        let begin = call.location().start()
+        cop.check(Block { begin, opening: block.opening_loc(), closing: block.closing_loc(), arguments: arguments_of(block.parameters()), body: block.body() }, file.source, mut offenses)
+    }
+    for id in nodes.ids_of(.LambdaNode) {
+        let .Some(lambda) = nodes.node(id).as_lambda_node() else { continue }
+        let begin = lambda.location().start()
+        cop.check(Block { begin, opening: lambda.opening_loc(), closing: lambda.closing_loc(), arguments: arguments_of(lambda.parameters()), body: lambda.body() }, file.source, mut offenses)
+    }
+    move offenses
+}
+
+priv fn arguments_of(parameters: Option<prism.Node>) -> Option<prism.BlockParametersNode> {
+    let list = parameters?.as_block_parameters_node()?
+    if list.parameters().is_none() && list.locals().is_empty() { .None } else { .Some(list) }
+}
+
+/// `on_block`.
+priv fn Configured.check(cop: Configured, block: Block, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    let index = source.line_index()
+    let first_line = index.line_of(block.opening.start())
+    if first_line == index.line_of(block.closing.start()) { return }
+
+    // The arguments, when they do not end on the block's first line.
+    let straying = block.arguments
+    if straying is .Some(arguments) && index.line_of(arguments.location().end()) == first_line { straying = .None }
+
+    if straying is .Some(arguments) && !cop.line_break_necessary(block.begin, arguments, source) {
+        let range = arguments.location()
+        let offense = rn.offense.Offense.new(COP_NAME, "Block argument expression is not on the same line as the block start.", range.start(), range.end())
+        offenses.push(correct(move offense, block, straying, source))
+    }
+    let .Some(body) = block.body else { return }
+    let begin = body_begin(body)
+    if index.line_of(begin) != first_line { return }
+    let offense = rn.offense.Offense.new(COP_NAME, "Block body expression is on the same line as the block start.", begin, body_end(body))
+    offenses.push(correct(move offense, block, straying, source))
+}
+
+/// `line_break_necessary_in_args?`: the arguments would make the block's first
+/// line too long.
+priv fn Configured.line_break_necessary(cop: Configured, begin: u64, arguments: prism.BlockParametersNode, source: rn.source.SourceFile) -> bool {
+    let .Some(max) = cop.max_line_length else { return false }
+    let line_end = rn.cops.util.line_end_of(source.raw, begin)
+    // `characters_needed_for_space_and_pipes`
+    let extra: u64 = if source.raw[line_end - 1] == '|' { 1 } else { 3 }
+    let needed = rn.cops.util.column(source, begin) + source.line_index().char_len(begin, line_end) + extra + arguments_text(arguments, source).char_count()
+    needed.to_i64() > max
+}
+
+/// `autocorrect`: moves `straying` arguments up and the body down.
+priv fn correct(move offense: rn.offense.Offense, block: Block, straying: Option<prism.BlockParametersNode>, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let raw = source.raw
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let before_body = block.opening.start()
+    if straying is .Some(arguments) {
+        before_body = arguments.location().end()
+        let end = before_body
+        while end < raw.len() && (raw[end] == ' ' || raw[end] == '\t') { end += 1 }
+        let _ = corrector.replace(block.opening.end(), end, " |${arguments_text(arguments, source)}|")
+    }
+    if block.body is .Some(body) && rn.cops.util.line0(source, before_body) == rn.cops.util.line0(source, body_begin(body)) {
+        // `autocorrect_body`: of several statements only the first counts.
+        let end = body_end(body)
+        if body.as_statements_node() is .Some(statements) { end = statements.body().at(0).location().end() }
+        let _ = corrector.insert_before(body_begin(body), end, "\n  ${" ".repeat(rn.cops.util.column(source, block.begin))}")
+    }
+    if corrector.is_empty() { move offense } else { offense.corrected_with(move corrector) }
+}
+
+/// `block_arg_string(node, node.arguments)`.
+priv fn arguments_text(arguments: prism.BlockParametersNode, source: rn.source.SourceFile) -> str {
+    let trailing_comma = has_trailing_comma(arguments)
+    let parts: Vec<str> = []
+    if arguments.parameters() is .Some(parameters) { push_arguments(parameters.as_node(), trailing_comma, source, mut parts) }
+    for local in arguments.locals().iter() { parts.push(source.text(local.location().start(), local.location().end())) }
+    let text = std.text.join(parts, ", ")
+    if trailing_comma { text.push(",") }
+    move text
+}
+
+/// The source of each argument in `list`, destructured ones (`mlhs`) rebuilt
+/// in parentheses. RuboCop repeats a trailing comma inside those.
+priv fn push_arguments(list: prism.Node, trailing_comma: bool, source: rn.source.SourceFile, mut parts: Vec<str>) {
+    let at = list.index() + 1
+    while at < list.end() {
+        let argument = list.t.at(at)
+        at = argument.end()
+        match argument.kind() {
+            .ImplicitRestNode => {}
+            .MultiTargetNode => {
+                let inner: Vec<str> = []
+                push_arguments(argument, trailing_comma, source, mut inner)
+                let comma = if trailing_comma { "," } else { "" }
+                parts.push("(${std.text.join(inner, ", ")}${comma})")
+            }
+            _ => parts.push(source.text(argument.location().start(), argument.location().end()))
+        }
+    }
+}
+
+/// `include_trailing_comma?`: the source has a `,` but only one argument,
+/// counting those of blocks in default values.
+priv fn has_trailing_comma(arguments: prism.BlockParametersNode) -> bool {
+    if std.bytes.find_byte_opt(arguments.location().as_slice(), ',').is_none() { return false }
+    let list = arguments.as_node()
+    let count: u64 = 0
+    for id in list.index()..list.end() {
+        let node = list.t.at(id)
+        match node.kind() {
+            .RequiredParameterNode | .OptionalParameterNode | .RestParameterNode | .RequiredKeywordParameterNode
+            | .OptionalKeywordParameterNode | .KeywordRestParameterNode | .BlockParameterNode | .ForwardingParameterNode
+            | .BlockLocalVariableNode => count += 1
+            // The unnamed `*` of a destructured argument.
+            .SplatNode => if node.end() == id + 1 && is_argument(node) { count += 1 }
+            _ => {}
+        }
+    }
+    count == 1
+}
+
+/// Whether a target is part of a destructured argument, not of an assignment.
+priv fn is_argument(target: prism.Node) -> bool {
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(target.t)
+    let parent = nodes.parent_node(target.index())
+    while parent is .Some(list) && list.kind() == .MultiTargetNode { parent = nodes.parent_node(list.index()) }
+    parent is .Some(list) && list.kind() == .ParametersNode
+}
+
+/// Where the body starts. Prism starts one with a `rescue` or `ensure` at the
+/// block's opening, Parser at its first part.
+priv fn body_begin(body: prism.Node) -> u64 {
+    let first = if body.kind() == .BeginNode && body.end() > body.index() + 1 { body.t.at(body.index() + 1) } else { body }
+    first.location().start()
+}
+
+/// Where Parser ends the body: for one with a `rescue` or `ensure`, after the
+/// last clause's own last part (`Builder#eh_keyword_map`), not at the block's
+/// `end`.
+priv fn body_end(body: prism.Node) -> u64 {
+    let .Some(begin) = body.as_begin_node() else { return body.location().end() }
+    if begin.ensure_clause() is .Some(clause) { return statements_end(clause.statements()) ?? clause.ensure_keyword_loc().end() }
+    let .Some(rescue) = begin.rescue_clause() else { return statements_end(begin.statements()) ?? body.location().end() }
+    if begin.else_clause() is .Some(clause) { return statements_end(clause.statements()) ?? clause.else_keyword_loc().end() }
+    while rescue.subsequent() is .Some(next) { rescue = next }
+    rescue_end(rescue)
+}
+
+/// `Builder#rescue_body_map`'s end.
+priv fn rescue_end(rescue: prism.RescueNode) -> u64 {
+    if statements_end(rescue.statements()) is .Some(end) { return end }
+    if rescue.then_keyword_loc() is .Some(then) { return then.end() }
+    if rescue.reference() is .Some(variable) { return variable.location().end() }
+    if rescue.exceptions().last() is .Some(exception) { return exception.location().end() }
+    rescue.keyword_loc().end()
+}
+
+priv fn statements_end(statements: Option<prism.StatementsNode>) -> Option<u64> { .Some(statements?.location().end()) }

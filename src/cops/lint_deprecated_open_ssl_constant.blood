@@ -1,0 +1,202 @@
+namespace rn.cops.lint_deprecated_open_ssl_constant
+
+pub const COP_NAME: str = "Lint/DeprecatedOpenSSLConstant"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintDeprecatedOpenSslConstant), notes: "0 diffs: spec corpus, 10 real-repo runs, adversarial edge cases (2.7/3.4), autocorrect a/A on rails/mastodon/discourse and A on the spec corpus; upstream NoMethodErrors reproduced as cop errors; Rust Unicode case mapping" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDeprecatedOpenSslConstant(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]) {
+        let .Some(send) = send(nodes.node(id)) else { continue }
+        let .Some(algorithm) = algorithm(send.receiver, whitequark) else { continue }
+        if send.arguments.any({ argument => is_dynamic(argument, whitequark) }) { continue }
+        match replacement(send, algorithm, file) {
+            .Ok(arguments) => offenses.push(offense(send, algorithm, arguments, file.source))
+            .Err(failure) => {
+                let (line, column) = file.source.line_index().line_col(send.begin)
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: failure.class, message: failure.message })
+            }
+        }
+    }
+    move offenses
+}
+
+/// A Parser `send` of `new` or `digest`.
+struct Send {
+    receiver: prism.Node
+    dot: prism.Location
+    selector: prism.Location
+    arguments: Vec<prism.Node>
+    begin: u64
+    end: u64
+}
+
+priv fn send(node: prism.Node) -> Option<Send> {
+    if node.as_call_node() is .Some(call) {
+        if !is_constructor(call.name().as_slice()) || call.is_safe_navigation() { return .None }
+        let (begin, end) = rn.shapes.send_range(call)
+        let arguments = rn.cops.util.arguments.all(call)
+        return .Some(Send { receiver: call.receiver()?, dot: call.call_operator_loc()?, selector: call.message_loc()?, arguments, begin, end })
+    }
+    // What `a.new ||= 1` reads.
+    let write = rn.cops.util.attribute_write.of(node)?
+    if !is_constructor(write.name) { return .None }
+    .Some(Send { receiver: write.receiver, dot: dot(node)?, selector: write.selector, arguments: [], begin: node.location().start(), end: write.selector.end() })
+}
+
+priv fn is_constructor(name: [u8]) -> bool { name == b"new" || name == b"digest" }
+
+priv fn dot(write: prism.Node) -> Option<prism.Location> {
+    match write.kind() {
+        .CallOperatorWriteNode => write.as_call_operator_write_node()?.call_operator_loc()
+        .CallOrWriteNode => write.as_call_or_write_node()?.call_operator_loc()
+        _ => write.as_call_and_write_node()?.call_operator_loc()
+    }
+}
+
+/// `algorithm_const`: `$(const (const (const {nil? cbase} :OpenSSL) {:Cipher :Digest}) _)`,
+/// but not `digest_const?`.
+priv fn algorithm(receiver: prism.Node, whitequark: bool) -> Option<prism.ConstantPathNode> {
+    let algorithm = receiver.as_constant_path_node()?
+    let parent = algorithm.parent()?.as_constant_path_node()?
+    let class = parent.name()?.as_slice()
+    if class != b"Cipher" && class != b"Digest" { return .None }
+    if !rn.shapes.is_global_const(parent.parent()?, [b"OpenSSL"]) { return .None }
+    if algorithm.name() is .Some(name) {
+        if name.as_slice() == b"Digest" { return .None }
+        // The Parser gem reads `::Éx`, a name that starts with a character that
+        // is not ASCII, as a method call.
+        if whitequark && name.as_slice()[0] >= 0x80 { return .None }
+    }
+    .Some(algorithm)
+}
+
+/// Whether an argument is a variable, a `send` or a constant. The Parser gem
+/// folds the sign of `- 1` into the literal.
+priv fn is_dynamic(argument: prism.Node, whitequark: bool) -> bool {
+    match argument.kind() {
+        .LocalVariableReadNode | .ItLocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode => true
+        .ConstantReadNode | .ConstantPathNode | .SourceEncodingNode => true
+        .CallNode => argument.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_none() && !(whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some())
+        _ => false
+    }
+}
+
+priv fn offense(send: Send, algorithm: prism.ConstantPathNode, arguments: str, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let call = "${text(send.selector, source)}(${arguments})"
+    let message = "Use `${openssl_class(algorithm, source)}.${call}` instead of `${source.exact_text(send.begin, send.end)}`."
+    let state = source.formatted_state(message)
+    let (separator, name) = (algorithm.delimiter_loc(), algorithm.name_loc())
+    rn.offense.Offense.warning(COP_NAME, move message, send.begin, send.end).with_message_state(state).corrected_by([
+        rn.offense.Edit.remove(separator.start(), separator.end()),
+        rn.offense.Edit.remove(name.start(), name.end()),
+        rn.offense.Edit.replace(send.dot.end(), send.end, source.text_bytes(call)),
+    ])
+}
+
+priv fn text(location: prism.Location, source: rn.source.SourceFile) -> str { source.exact_text(location.start(), location.end()) }
+
+/// `openssl_class`: the source of the constant that the algorithm is in.
+priv fn openssl_class(algorithm: prism.ConstantPathNode, source: rn.source.SourceFile) -> str {
+    match algorithm.parent() {
+        .Some(parent) => text(parent.location(), source)
+        .None => ""
+    }
+}
+
+/// An exception that upstream raises.
+struct Failure {
+    class: str
+    message: str
+}
+
+const NO_ARGUMENT: Failure = Failure { class: "NoMethodError", message: "undefined method `source' for nil" }
+const NO_ALGORITHM: Failure = Failure { class: "NoMethodError", message: "undefined method `upcase' for nil" }
+const BROKEN_STRING: Failure = Failure { class: "ArgumentError", message: "invalid byte sequence in UTF-8" }
+
+/// `replacement_args`
+priv fn replacement(send: Send, algorithm: prism.ConstantPathNode, file: rn.cops.FileContext) -> Result<str, Failure> needs { prism.C } {
+    let source = file.source
+    if text(algorithm.location(), source) == "OpenSSL::Cipher::Cipher" {
+        if send.arguments.is_empty() { return .Err(NO_ARGUMENT) }
+        return .Ok(text(send.arguments[0].location(), source))
+    }
+    let name = text(algorithm.name_loc(), source)
+    if openssl_class(algorithm, source) == "OpenSSL::Cipher" { return cipher_arguments(name, send.arguments, file) }
+    let arguments: Vec<str> = ["'${name}'"]
+    for argument in send.arguments { arguments.push(text(argument.location(), source)) }
+    .Ok(std.text.join(arguments, ", "))
+}
+
+/// `build_cipher_arguments`: `AES128.new(:GCM)` is `'aes-128-gcm'`.
+priv fn cipher_arguments(name: str, arguments: [prism.Node], file: rn.cops.FileContext) -> Result<str, Failure> needs { prism.C } {
+    let binary = file.source.encoding().is_binary()
+    let parts = dashed_parts(lower(if takes_no_arguments(name) { name.clone() } else { in_threes(name) }, binary))
+    let options: Vec<str> = []
+    for argument in arguments {
+        let option = str_value(argument, file)? ?? text(argument.location(), file.source)
+        for part in dashed_parts(option.replace(":", "").replace("'", "")) { options.push(lower(part, binary)) }
+    }
+    if parts.is_empty() { return .Err(NO_ALGORITHM) }
+    if arguments.is_empty() && takes_no_arguments(upper(parts[0], binary)) { return .Ok("'${parts[0]}'") }
+    if options.is_empty() { options.push("cbc") }
+    parts.append_move(move options)
+    parts.truncate(3)
+    .Ok("'${std.text.join(parts, "-")}'")
+}
+
+/// `NO_ARG_ALGORITHM`
+priv fn takes_no_arguments(algorithm: str) -> bool { algorithm == "BF" || algorithm == "DES" || algorithm == "IDEA" || algorithm == "RC4" }
+
+/// `scan(/.{3}/).join('-')`
+priv fn in_threes(name: str) -> str {
+    let groups: Vec<str> = []
+    let group = ""
+    let size: u64 = 0
+    for character in name.chars() {
+        group.push_char(character)
+        size += 1
+        if size % 3 == 0 { groups.push(std.mem.take(mut group)) }
+    }
+    std.text.join(groups, "-")
+}
+
+/// `split('-')`, which drops empty strings at the end.
+priv fn dashed_parts(text: str) -> Vec<str> {
+    let parts = text.split("-")
+    while !parts.is_empty() && parts[parts.len() - 1].is_empty() { let _ = parts.try_pop() }
+    move parts
+}
+
+/// `String#downcase`, which knows only ASCII in a binary source.
+priv fn lower(text: str, binary: bool) -> str { if binary { text.ascii_lower_str() } else { text.lower() } }
+
+priv fn upper(text: str, binary: bool) -> str { if binary { text.ascii_upper_str() } else { text.upper() } }
+
+/// The value of an argument that is a `str` in Parser. Upstream calls `tr` on it,
+/// which raises for broken UTF-8.
+priv fn str_value(argument: prism.Node, file: rn.cops.FileContext) -> Result<Option<str>, Failure> needs { prism.C } {
+    if !rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(argument) { return .Ok(.None) }
+    let .Some(string) = argument.as_string_node() else { return .Ok(.Some(file.path.to_owned())) }
+    if file.source.encoding().is_binary() { return .Ok(.Some(rn.rstring.spell(string.unescaped()))) }
+    let value = string.unescaped().to_vec()
+    if !std.bytes.is_ascii(value) { value = rn.cops.bundler_gem_comment.gem_declaration.utf8_value(file.source, string) }
+    if !std.bytes.is_valid_utf8(value) { return .Err(BROKEN_STRING) }
+    // Parser's buffer has no CRLF, which can end the line of a heredoc.
+    if value[..].ends_with(b"\r\n") && string.content_loc().as_slice().ends_with(b"\r\n") {
+        value.truncate(value.len() - 2)
+        value.push('\n')
+    }
+    .Ok(.Some(std.text.from_utf8_lossy(value)))
+}

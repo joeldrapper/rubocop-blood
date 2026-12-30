@@ -1,0 +1,182 @@
+namespace rn.cops.layout_block_end_newline
+
+pub const COP_NAME: str = "Layout/BlockEndNewline"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutBlockEndNewline), notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g02, 27 offenses), all 10 corpus variants (54), rubocop spec suite (67; -a/-A on a 506-file mini corpus, 94), edge cases (32 files + 2 binary, 224-231 offenses per config) at TargetRubyVersion 2.7/3.3/3.4 and ParserEngine parser_prism on 3.3 (do/brace/lambda/super/zsuper, &., numblock/itblock, empty and `;` bodies incl. upstream NoMethodError, rescue/else/ensure with then/`;`/line continuations, heredoc arguments incl. nested blocks and comments, CRLF, Latin-1, Shift_JIS, binary); other ParserEngine values go to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    match config.parser_engine() {
+        "parser_prism" => .Ok(.LayoutBlockEndNewline(Box.new(Configured { prism: true })))
+        "parser_whitequark" => .Ok(.LayoutBlockEndNewline(Box.new(Configured { prism: false })))
+        _ => .Err("unsupported ParserEngine")
+    }
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `ParserEngine: parser_prism`, not `parser_whitequark`.
+    prism: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .SuperNode, .ForwardingSuperNode, .LambdaNode]) {
+        if block_of(nodes.node(id)) is .Some(block) && cop.check(block, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A Parser `block`, `numblock` or `itblock`.
+@derive(Copy)
+pub struct Block {
+    /// The call, `super` or lambda with the block.
+    node: prism.Node
+    /// The start of its `{` or `do`.
+    opening: u64
+    /// Its `}` or `end`.
+    closing: prism.Location
+    parameters: Option<prism.Node>
+    body: Option<prism.Node>
+}
+
+pub fn block_of(node: prism.Node) -> Option<Block> {
+    match node.kind() {
+        .CallNode => .Some(literal(node, node.as_call_node()?.block()?.as_block_node()?))
+        .SuperNode => .Some(literal(node, node.as_super_node()?.block()?.as_block_node()?))
+        .ForwardingSuperNode => .Some(literal(node, node.as_forwarding_super_node()?.block()?))
+        .LambdaNode => {
+            let lambda = node.as_lambda_node()?
+            .Some(Block { node, opening: lambda.opening_loc().start(), closing: lambda.closing_loc(), parameters: lambda.parameters(), body: lambda.body() })
+        }
+        _ => .None
+    }
+}
+
+priv fn literal(node: prism.Node, block: prism.BlockNode) -> Block {
+    Block { node, opening: block.opening_loc().start(), closing: block.closing_loc(), parameters: block.parameters(), body: block.body() }
+}
+
+priv fn Configured.check(cop: Configured, block: Block, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let source = file.source
+    if !ends_mid_line(block, source) { return .None }
+    let index = source.line_index()
+    let closing = block.closing
+    let .Some(code_end) = cop.last_child_end(block, source.raw) else {
+        let (line, column) = index.line_col(block.node.location().start())
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `end' for nil" })
+        return .None
+    }
+    let rest = rn.cops.util.lstrip(source.raw[code_end..closing.end()])
+    if rest.starts_with(b";") { return .None }
+
+    let (line, column) = index.line_col(closing.start())
+    let offense = rn.offense.Offense.new(COP_NAME, "Expression at ${line}, ${column + 1} should be on its own line.", closing.start(), closing.end())
+    if overlaps_inner_heredoc_correction(block, source) { return .Some(move offense) }
+    if heredoc_after(block) is .Some(at) { return .Some((move offense).corrected_with(move_past(at, code_end, closing.end(), file))) }
+    let text = b"\n".to_vec()
+    source.buffer_bytes(closing.end() - rest.len(), closing.end(), mut text)
+    .Some((move offense).corrected_by([rn.offense.Edit.replace(code_end, closing.end(), move text)]))
+}
+
+/// Whether a block over several lines has its end after something else on a line.
+priv fn ends_mid_line(block: Block, source: rn.source.SourceFile) -> bool {
+    rn.cops.util.is_multiline(source.raw, block.opening, block.closing.start()) && !rn.cops.util.begins_its_line(source, block.closing.start())
+}
+
+/// The end of `node.children.compact.last`; `.None` for `args` without a place
+/// in the source.
+priv fn Configured.last_child_end(cop: Configured, block: Block, source: [u8]) -> Option<u64> {
+    let .Some(body) = block.body else { return .Some(block.parameters?.location().end()) }
+    let .Some(clauses) = body.as_begin_node() else { return .Some(body.location().end()) }
+    if clauses.begin_keyword_loc().is_some() { return .Some(body.location().end()) }
+    if clauses.ensure_clause() is .Some(ensure) { return .Some(clause_end(ensure.statements(), ensure.ensure_keyword_loc())) }
+    if clauses.else_clause() is .Some(clause) { return .Some(clause_end(clause.statements(), clause.else_keyword_loc())) }
+    let rescue = clauses.rescue_clause()?
+    while rescue.subsequent() is .Some(next) { rescue = next }
+    .Some(cop.resbody_end(rescue, source))
+}
+
+priv fn clause_end(statements: Option<prism.StatementsNode>, keyword: prism.Location) -> u64 {
+    match statements {
+        .Some(body) => body.location().end()
+        .None => keyword.end()
+    }
+}
+
+/// The end of a block's last `resbody`, which without a body takes in a `then`
+/// or `;` after its header.
+priv fn Configured.resbody_end(cop: Configured, rescue: prism.RescueNode, source: [u8]) -> u64 {
+    if rescue.statements() is .Some(body) { return body.location().end() }
+    let end = rescue.keyword_loc().end()
+    if rescue.exceptions().last() is .Some(exception) { end = exception.location().end() }
+    if rescue.reference() is .Some(variable) { end = variable.location().end() }
+    if !cop.prism && rescue.then_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"then" { return keyword.end() }
+    let i = if cop.prism { rn.cops.util.skip_space(source, end) } else { rn.cops.util.skip_to_token(source, end) }
+    if i < source.len() && source[i] == ';' { i + 1 } else { end }
+}
+
+/// `overlaps_inner_heredoc_correction?`
+priv fn overlaps_inner_heredoc_correction(block: Block, source: rn.source.SourceFile) -> bool {
+    let close = block.closing.start()
+    for id in (block.node.index() + 1)..block.node.end() {
+        let .Some(inner) = block_of(block.node.t.at(id)) else { continue }
+        let end = inner.closing.start()
+        if rn.cops.util.is_multiline(source.raw, std.num.min(end, close), std.num.max(end, close)) { continue }
+        if ends_mid_line(inner, source) && heredoc_after(inner).is_some() { return true }
+    }
+    false
+}
+
+/// `heredoc_argument_after_block_end`: the end of the last heredoc of the call
+/// that is the block's body, if that comes after the block's own end.
+priv fn heredoc_after(block: Block) -> Option<u64> {
+    let statements = block.body?.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let (begin, end) = last_heredoc_argument(statements.at(0))?
+    if begin > block.closing.start() { .Some(end) } else { .None }
+}
+
+/// `last_heredoc_argument`: the `heredoc_end` of the last `str` heredoc among
+/// a `send`'s arguments, or else its receiver's.
+priv fn last_heredoc_argument(node: prism.Node) -> Option<(u64, u64)> {
+    let call = node.as_call_node()?
+    if rn.shapes.literal_block(call).is_some() { return .None }
+    if call.arguments() is .Some(arguments) {
+        let list = arguments.arguments()
+        for i in 0..list.len() {
+            let argument = list.at(list.len() - 1 - i)
+            if rn.cops.util.heredoc.is_str_heredoc(argument) && rn.cops.util.heredoc.heredoc(argument) is .Some(heredoc) { return .Some(heredoc.terminator()) }
+        }
+    }
+    last_heredoc_argument(call.receiver()?)
+}
+
+/// Moves the code from `code_end` on, with the block's end, to a line after the
+/// heredoc that ends at `heredoc_end`.
+priv fn move_past(heredoc_end: u64, code_end: u64, block_end: u64, file: rn.cops.FileContext) -> rn.corrector.Corrector {
+    let source = file.source
+    let end = code_end_on_line(code_end, block_end, file)
+    let code = source.raw[code_end..end]
+    let start = end - rn.cops.util.lstrip(code).len()
+    let moved = b"\n".to_vec()
+    source.buffer_bytes(start, std.num.max(start, code_end + rn.cops.util.rstrip(code).len()), mut moved)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.remove(code_end, end)
+    let _ = corrector.insert_after(heredoc_end, heredoc_end, moved)
+    move corrector
+}
+
+/// `code_end_pos`: the end of the line that `end` is on, or of the code before
+/// its comment.
+priv fn code_end_on_line(begin: u64, end: u64, file: rn.cops.FileContext) -> u64 {
+    let raw = file.source.raw
+    let line_end = rn.cops.util.line_end_of(raw, end)
+    for comment in file.parse.comments() {
+        let start = comment.location().start()
+        if start >= end && start < line_end { return begin + rn.cops.util.rstrip(raw[begin..start]).len() }
+    }
+    line_end
+}

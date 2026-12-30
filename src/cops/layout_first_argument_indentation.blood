@@ -1,0 +1,273 @@
+namespace rn.cops.layout_first_argument_indentation
+
+pub const COP_NAME: str = "Layout/FirstArgumentIndentation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutFirstArgumentIndentation), status: rn.cops.Status.Verified, notes: "0 diffs incl. edits: spec corpus (g01-g26, 91 offenses), spec corpus also at Ruby 3.4 (Prism), 20 style/config edge variants x Ruby 2.7/3.3/3.4/3.4+parser_whitequark incl. `it`-block `==` climbs, plain/-a/-A, and all 10 corpus variants (334 offenses), plain/-a/-A; `find_top_level_send` `==` via util::ParserEq" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match options.str("EnforcedStyle") {
+        .Some("consistent") => .Consistent
+        .Some("consistent_relative_to_receiver") => .RelativeToReceiver
+        .Some("special_for_inner_method_call") => .SpecialForInnerCall
+        .Some("special_for_inner_method_call_in_parentheses") => .SpecialInParentheses
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let is_fixed = config.cop_enabled_in_config("Layout/ArgumentAlignment") && rn.cops.mixins.alignment.other_cop_has(config, "Layout/ArgumentAlignment", "EnforcedStyle", "with_fixed_indentation")
+    let breaks_lines = config.cop_enabled_in_config("Layout/FirstMethodArgumentLineBreak")
+    .Ok(.LayoutFirstArgumentIndentation(Box.new(Configured {
+        style,
+        width: rn.cops.mixins.alignment.configured_indentation_width(options, config)?,
+        is_fixed,
+        breaks_lines,
+        separator: is_fixed && breaks_lines && rn.cops.layout_argument_alignment.enforces_separator(config)?,
+        blanks: rn.cops.mixins.alignment.blanks(config),
+    })))
+}
+
+@derive(Copy, Eq)
+priv enum Style {
+    Consistent
+    RelativeToReceiver
+    SpecialForInnerCall
+    SpecialInParentheses
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    width: i64
+    /// `enforce_first_argument_with_fixed_indentation?`.
+    is_fixed: bool
+    /// `enable_layout_first_method_argument_line_break?`.
+    breaks_lines: bool
+    /// `enforce_hash_argument_with_separator?`.
+    separator: bool
+    blanks: rn.cops.util.alignment_corrector.Blanks
+}
+
+/// `on_send`, `on_csend` and `on_super`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    if cop.is_fixed && !cop.breaks_lines { return [] }
+    let source = file.source
+    let checker = Checker { cop, file, source }
+    let shifter = rn.cops.util.alignment_corrector.Shifter.new(file, cop.blanks)
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.CallNode, .SuperNode]) {
+        let .Some(send) = send(nodes, id) else { continue }
+        // The call starts before its first argument, so on an earlier line.
+        if !rn.cops.util.begins_its_line(source, send.first) || (cop.is_fixed && checker.conflicts_with_fixed_indentation(send)) { continue }
+        let delta = checker.base_indentation(send) + cop.width - rn.cops.util.display_column(source, send.first).to_i64()
+        if delta == 0 { continue }
+
+        let (begin, end) = (send.first, nodes.node(send.argument).location().end())
+        // `register_offense`: inside an earlier offense, without a correction.
+        if offenses.any({ earlier => begin >= earlier.begin && end <= earlier.end }) {
+            offenses.push(rn.offense.Offense.new(COP_NAME, "Bad indentation of the first argument.", begin, end))
+            continue
+        }
+        let (from, until) = checker.range_to_correct(send, delta)
+        let offense = rn.offense.Offense.new(COP_NAME, checker.message(send), begin, end)
+        offenses.push(rn.cops.util.alignment_corrector.corrected(move offense, source.raw, shifter.shift_node(from, until, delta)))
+    }
+    move offenses
+}
+
+/// A call with arguments, or a `super`.
+@derive(Copy)
+priv struct Send {
+    id: u32
+    start: u64
+    /// The first argument, and where it starts.
+    argument: u32
+    first: u64
+}
+
+/// The call the cop checks at this node (`should_check?`).
+priv fn send(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Send> {
+    let node = nodes.node(id)
+    let argument: prism.Node = if node.as_call_node() is .Some(call) {
+        let argument = rn.cops.util.arguments.first_of(call.arguments(), call.block())?
+        // `bare_operator?` and `setter_method?`.
+        let has_dot = call.call_operator_loc() is .Some(operator) && operator.as_slice() == b"."
+        if (!has_dot && rn.cops.util.nil_methods.operator_method(call.name().as_slice())) || call.equal_loc().is_some() { return .None }
+        argument
+    } else {
+        let call = node.as_super_node()?
+        rn.cops.util.arguments.first_of(call.arguments(), call.block())?
+    }
+    .Some(Send { id, start: node.location().start(), argument: argument.index(), first: argument.location().start() })
+}
+
+
+@derive(Copy)
+priv struct Checker {
+    cop: view Configured
+    file: view rn.cops.FileContext
+    source: view rn.source.SourceFile
+}
+
+/// `conflicts_with_fixed_indentation_alignment?`.
+priv fn Checker.conflicts_with_fixed_indentation(checker: Checker, send: Send) -> bool needs { std.sys.Env } {
+    if !checker.is_special_inner_call(send) || !checker.aligns_arguments(send) { return false }
+    let .Some(call) = checker.file.nodes().node(send.id).as_call_node() else { return false }
+    // `indentation_of_method_line`.
+    let method = if call.message_loc() is .Some(selector) { selector.start() } else if call.opening_loc() is .Some(open) { open.start() } else { send.start }
+    checker.base_indentation(send) != rn.cops.mixins.alignment.line_indentation(checker.source, method).to_i64()
+}
+
+/// `argument_alignment_applies?`.
+priv fn Checker.aligns_arguments(checker: Checker, send: Send) -> bool {
+    let nodes = checker.file.nodes()
+    let .Some(call) = nodes.node(send.id).as_call_node() else { return false }
+    if call.name().as_slice() == b"[]=" { return false }
+    let has_block_pass = call.block() is .Some(block) && block.kind() == .BlockArgumentNode
+    if call.arguments() is .Some(arguments) && arguments.arguments().len() + (if has_block_pass { 1 } else { 0 }) >= 2 { return true }
+    let argument = nodes.node(send.argument)
+    let elements = if argument.as_keyword_hash_node() is .Some(hash) { hash.elements() } else if argument.as_hash_node() is .Some(hash) { hash.elements() } else { return false }
+    elements.count({ element => element.kind() == .AssocNode }) >= 2
+}
+
+/// `base_indentation`.
+priv fn Checker.base_indentation(checker: Checker, send: Send) -> i64 needs { std.sys.Env } {
+    if !checker.is_special_inner_call(send) { return checker.code_line_indentation(rn.cops.util.line0(checker.source, send.first) - 1) }
+    // `column_of`.
+    let (begin, end) = checker.base_range(send)
+    let last_line = rn.cops.util.line0(checker.source, end)
+    if last_line == rn.cops.util.line0(checker.source, begin) { rn.cops.util.display_column(checker.source, begin).to_i64() } else { checker.code_line_indentation(last_line) }
+}
+
+/// `special_inner_call_indentation?`.
+priv fn Checker.is_special_inner_call(checker: Checker, send: Send) -> bool {
+    match checker.cop.style {
+        .Consistent => false
+        .RelativeToReceiver => true
+        // Not for the first part of a chain, which starts where the call does.
+        .SpecialForInnerCall => checker.outer_send(send.id) is .Some(outer) && !is_index_assignment(outer) && send.start > outer.location().start()
+        .SpecialInParentheses => checker.outer_send(send.id) is .Some(outer) && !is_index_assignment(outer) && is_parenthesized(outer) && send.start > outer.location().start()
+    }
+}
+
+/// The parent of a call in Parser, when that is a `send`. The parent of a call
+/// with a literal block is the `block`.
+priv fn Checker.outer_send(checker: Checker, id: u32) -> Option<prism.Node> {
+    let nodes = checker.file.nodes()
+    let node = nodes.node(id)
+    let block = if node.as_call_node() is .Some(call) { call.block() } else { node.as_super_node()?.block() }
+    if block is .Some(literal) && literal.kind() == .BlockNode { return .None }
+    let parent = nodes.parent(id)?
+    let is_argument = nodes.kind(parent) == .ArgumentsNode
+    if is_argument { parent = nodes.parent(parent)? }
+    let outer = nodes.node(parent)
+    match outer.kind() {
+        // The `=~` of a `match_with_lvasgn` is not entered.
+        .CallNode => if nodes.entered(parent) && !outer.as_call_node()?.is_safe_navigation() { .Some(outer) } else { .None }
+        .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => if is_argument { .Some(outer) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn is_index_assignment(node: prism.Node) -> bool { node.as_call_node() is .Some(call) && call.name().as_slice() == b"[]=" }
+
+/// `parenthesized?`.
+priv fn is_parenthesized(node: prism.Node) -> bool { node.as_call_node() is .Some(call) && call.closing_loc() is .Some(close) && close.as_slice() == b")" }
+
+/// `base_range`, stripped: from the call, or the splat it is in, to before its
+/// first argument.
+priv fn Checker.base_range(checker: Checker, send: Send) -> (u64, u64) {
+    let nodes = checker.file.nodes()
+    let begin = send.start
+    if nodes.parent_node(send.id) is .Some(parent) && parent.kind() is .SplatNode | .AssocSplatNode && rn.cops.util.blocks.block_of(nodes.node(send.id)).is_none() { begin = parent.location().start() }
+    let end = send.first
+    while rn.cops.util.is_strippable(checker.source.raw[end - 1]) { end -= 1 }
+    (begin, end)
+}
+
+/// `previous_code_line`: the indentation of the line, or of the last one before
+/// it that is neither blank nor a comment.
+priv fn Checker.code_line_indentation(checker: Checker, line: u64) -> i64 {
+    let raw: [u8] = checker.source.raw
+    let line = line
+    loop {
+        let start = checker.source.line_index().line_start(line)
+        let end = rn.cops.util.line_end_of(raw, start)
+        let text = start
+        while text < end && rn.cops.util.is_strippable(raw[text]) { text += 1 }
+        if text < end && !checker.is_comment(text) { return rn.cops.mixins.alignment.line_indentation(checker.source, start).to_i64() }
+        line -= 1
+    }
+}
+
+priv fn Checker.is_comment(checker: Checker, at: u64) -> bool {
+    let comments = checker.file.parse.comment_list
+    let index = std.slice.partition_point(comments, { comment => comment.start.to_u64() < at })
+    index < comments.len() && comments[index].start.to_u64() == at
+}
+
+/// `autocorrect`: what is moved with the first argument.
+priv fn Checker.range_to_correct(checker: Checker, send: Send, delta: i64) -> (u64, u64) needs { std.sys.Env } {
+    if checker.chain_to_correct(send, delta) is .Some(chain) { return chain }
+    let nodes = checker.file.nodes()
+    let range = nodes.node(send.argument).location()
+    // `hash_elements_aligned_by_argument_alignment?`.
+    if checker.cop.is_fixed && !checker.cop.separator && nodes.kind(send.argument) == .KeywordHashNode && checker.aligns_arguments(send) { range = nodes.node(send.argument + 1).location() }
+    (range.start(), range.end())
+}
+
+/// `should_correct_entire_chain?`, with the range of `top_level_send`.
+priv fn Checker.chain_to_correct(checker: Checker, send: Send, delta: i64) -> Option<(u64, u64)> needs { std.sys.Env } {
+    if checker.cop.style != .SpecialInParentheses || delta > 0 || rn.cops.util.display_column(checker.source, send.start).to_i64() >= delta.abs() { return .None }
+    let nodes = checker.file.nodes()
+    let top = checker.top_level_send(send.id)
+    // `inner_call?`.
+    if !is_parenthesized(checker.outer_send(top)?) { return .None }
+    let node = nodes.node(top)
+    if top == send.id && !rn.cops.util.begins_its_line(checker.source, closing_parenthesis(node)?) { return .None }
+    .Some(send_range(node))
+}
+
+/// `find_top_level_send`. It compares with `==`, so that an argument equal to
+/// the receiver is taken for it.
+priv fn Checker.top_level_send(checker: Checker, id: u32) -> u32 needs { std.sys.Env } {
+    let top = id
+    while checker.outer_send(top) is .Some(outer) {
+        let .Some(call) = outer.as_call_node() else { break }
+        let .Some(receiver) = call.receiver() else { break }
+        if call.call_operator_loc().is_none() { break }
+        if receiver.index() != top {
+            let equality = rn.cops.util.parser_eq.ParserEq.for_file(checker.file)
+            if equality.sexp(receiver) != equality.sexp(checker.file.nodes().node(top)) { break }
+        }
+        top = outer.index()
+    }
+    top
+}
+
+priv fn closing_parenthesis(node: prism.Node) -> Option<u64> {
+    let close = if node.as_call_node() is .Some(call) { call.closing_loc()? } else { node.as_super_node()?.rparen_loc()? }
+    if close.as_slice() == b")" { .Some(close.start()) } else { .None }
+}
+
+/// The range of a call in Parser, without its literal block.
+pub fn send_range(node: prism.Node) -> (u64, u64) {
+    if node.as_call_node() is .Some(call) { return rn.shapes.send_range(call) }
+    let end = node.location().end()
+    if node.as_forwarding_super_node() is .Some(call) { end = call.keyword_loc().end() }
+    if node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode {
+        end = if call.rparen_loc() is .Some(close) { close.end() } else if call.arguments() is .Some(arguments) { arguments.location().end() } else { call.keyword_loc().end() }
+    }
+    (node.location().start(), end)
+}
+
+priv fn Checker.message(checker: Checker, send: Send) -> str {
+    let source = checker.source
+    let (begin, end) = checker.base_range(send)
+    let is_single_line = rn.cops.util.line0(source, begin) == rn.cops.util.line0(source, end)
+    if is_single_line && checker.is_special_inner_call(send) { return "Indent the first argument one step more than `${source.text(begin, end)}`." }
+    let line = rn.cops.util.line_start_of(source, end)
+    let is_after_comment = !is_single_line && source.raw[line + rn.cops.mixins.alignment.line_indentation(source, line)] == '#'
+    let aside = if is_after_comment { " (not counting the comment)" } else { "" }
+    "Indent the first argument one step more than the start of the previous line$aside."
+}

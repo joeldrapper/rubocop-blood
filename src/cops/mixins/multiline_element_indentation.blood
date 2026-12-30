@@ -1,0 +1,173 @@
+/// `MultilineElementIndentation`: the first element and the closing bracket of
+/// an array or hash literal.
+namespace rn.cops.mixins.multiline_element_indentation
+
+/// `EnforcedStyle`.
+@derive(Copy, Eq)
+pub enum Style {
+    SpecialInsideParentheses
+    Consistent
+    /// `brace_alignment_style`.
+    AlignBrackets
+}
+
+/// `align_brackets` is the cop's own name for that style.
+pub fn Style.from_config(options: rn.config.config.CopConfig, align_brackets: str) -> Result<Style, str> {
+    match options.str("EnforcedStyle") {
+        .Some("special_inside_parentheses") => .Ok(.SpecialInsideParentheses)
+        .Some("consistent") => .Ok(.Consistent)
+        .Some(name) if name == align_brackets => .Ok(.AlignBrackets)
+        _ => .Err("unsupported EnforcedStyle")
+    }
+}
+
+/// A literal with its brackets.
+@derive(Copy)
+pub struct Literal {
+    id: u32
+    open: u64
+    close: u64
+    /// Where the first element starts.
+    first: Option<u64>
+    /// `left_parenthesis`.
+    parenthesis: Option<u64>
+}
+
+/// What an indentation starts from (`indent_base_type`).
+@derive(Copy, Eq)
+pub enum Base {
+    Bracket
+    AfterParenthesis
+    ParentKey
+    LineStart
+}
+
+/// How the messages name a kind of literal.
+@derive(Copy)
+pub struct Names {
+    literal: view str
+    bracket: view str
+    first_bracket: view str
+}
+
+pub struct Checker {
+    file: view rn.cops.FileContext
+    cop: view str
+    names: Names
+    style: Style
+    width: i64
+    pub shifter: rn.cops.util.alignment_corrector.Shifter
+    pub offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Checker.new(file: rn.cops.FileContext, cop: str, names: Names, style: Style, width: i64, blanks: rn.cops.util.alignment_corrector.Blanks) -> Checker {
+    Checker { file, cop, names, style, width, shifter: rn.cops.util.alignment_corrector.Shifter.new(file, blanks), offenses: [] }
+}
+
+/// The parenthesis of the call that checks the literal in `each_argument_node`:
+/// the outermost one on the line of the literal's bracket, with no `send`
+/// between the two. Only one style asks for it.
+pub fn Checker.parenthesis(checker: Checker, literal: u32, open: u64) -> Option<u64> {
+    if checker.style != .SpecialInsideParentheses { return .None }
+    let nodes = checker.file.nodes()
+    let line_start = rn.cops.util.line_start_of(checker.file.source, open)
+    let found: Option<u64> = .None
+    let child = literal
+    // Around a node from an earlier line there is no parenthesis on this one.
+    while nodes.node(child).location().start() >= line_start {
+        let .Some(parent) = nodes.parent(child) else { break }
+        if nodes.node(parent).as_call_node() is .Some(call) {
+            if nodes.kind(child) is .ArgumentsNode | .BlockArgumentNode && call.opening_loc() is .Some(opening) && opening.as_slice() == b"(" && opening.start() >= line_start {
+                found = .Some(opening.start())
+            }
+        }
+        if hides_from_outer_calls(nodes, parent, child) { break }
+        child = parent
+    }
+    found
+}
+
+/// `on_node(type, argument, :send)` does not look into a `send`. The block of a
+/// call and the value of `a.b += value` are outside of theirs.
+priv fn hides_from_outer_calls(nodes: rn.cops.nodes.NodeIndex, parent: u32, child: u32) -> bool {
+    let node = nodes.node(parent)
+    let is_safe_navigation = match node.kind() {
+        .CallNode => {
+            if nodes.kind(child) == .BlockNode || !nodes.entered(parent) { return false }
+            node.as_call_node() is .Some(call) && call.is_safe_navigation()
+        }
+        .CallTargetNode => node.as_call_target_node() is .Some(target) && target.is_safe_navigation()
+        .IndexTargetNode => node.as_index_target_node() is .Some(target) && target.is_safe_navigation()
+        .CallOperatorWriteNode => node.as_call_operator_write_node() is .Some(write) && write.is_safe_navigation()
+        .CallAndWriteNode => node.as_call_and_write_node() is .Some(write) && write.is_safe_navigation()
+        .CallOrWriteNode => node.as_call_or_write_node() is .Some(write) && write.is_safe_navigation()
+        .IndexOperatorWriteNode => node.as_index_operator_write_node() is .Some(write) && write.is_safe_navigation()
+        .IndexAndWriteNode => node.as_index_and_write_node() is .Some(write) && write.is_safe_navigation()
+        .IndexOrWriteNode => node.as_index_or_write_node() is .Some(write) && write.is_safe_navigation()
+        _ => return false
+    }
+    let is_value = !(node.kind() is .CallNode | .CallTargetNode | .IndexTargetNode) && nodes.end(child) == nodes.end(parent)
+    !is_safe_navigation && !is_value
+}
+
+/// `indent_base`.
+pub fn Checker.base(checker: Checker, literal: Literal) -> (i64, Base) {
+    let source = checker.file.source
+    if checker.style == .AlignBrackets { return (rn.cops.util.column(source, literal.open).to_i64(), .Bracket) }
+    if literal.first.is_some() && checker.parent_key(literal.id) is .Some(key) { return (rn.cops.util.column(source, key).to_i64(), .ParentKey) }
+    if literal.parenthesis is .Some(parenthesis) && checker.style == .SpecialInsideParentheses { return (rn.cops.util.column(source, parenthesis).to_i64() + 1, .AfterParenthesis) }
+    (rn.cops.mixins.alignment.line_indentation(source, literal.open).to_i64(), .LineStart)
+}
+
+/// The start of the pair the literal is in, when its key and value begin on one
+/// line and the next pair on a line after it.
+priv fn Checker.parent_key(checker: Checker, literal: u32) -> Option<u64> {
+    let nodes = checker.file.nodes()
+    let source = checker.file.source
+    let parent = nodes.parent(literal)?
+    let pair = nodes.node(parent).as_assoc_node()?
+    let start = pair.location().start()
+    let sibling = nodes.end(parent)
+    if sibling >= nodes.end(nodes.parent(parent)?) { return .None }
+    let is_key_beside_value = rn.cops.util.line0(source, start) == rn.cops.util.line0(source, pair.value().location().start())
+    let is_sibling_below = rn.cops.util.line0(source, pair.location().end()) < rn.cops.util.line0(source, nodes.node(sibling).location().start())
+    if is_key_beside_value && is_sibling_below { .Some(start) } else { .None }
+}
+
+/// `check_first`: the message for an element at `at` and how far it is off.
+pub fn Checker.first_element(checker: Checker, literal: Literal, at: u64, offset: i64) -> Option<(str, i64)> {
+    let (column, base) = checker.base(literal)
+    let delta = column + checker.width + offset - rn.cops.util.column(checker.file.source, at).to_i64()
+    if delta == 0 { return .None }
+    let description = match base {
+        .Bracket => "the position of the opening ${checker.names.bracket}"
+        .AfterParenthesis => "the first position after the preceding left parenthesis"
+        .ParentKey => "the parent hash key"
+        .LineStart => "the start of the line where the left ${checker.names.first_bracket} is"
+    }
+    .Some(("Use ${checker.width} spaces for indentation in ${checker.names.literal}, relative to $description.", delta))
+}
+
+/// `check_right_bracket` and `check_right_brace`: a closing bracket after
+/// something else on its line is fine.
+pub fn Checker.check_closing(mut checker: Checker, literal: Literal) {
+    if !rn.cops.util.begins_its_line(checker.file.source, literal.close) { return }
+    let (column, base) = checker.base(literal)
+    let delta = column - rn.cops.util.column(checker.file.source, literal.close).to_i64()
+    if delta == 0 { return }
+    let bracket = checker.names.bracket
+    let description = match base {
+        .Bracket => "the left $bracket"
+        .AfterParenthesis => "the first position after the preceding left parenthesis"
+        .ParentKey => "the parent hash key"
+        .LineStart => "the start of the line where the left $bracket is"
+    }
+    let message = "Indent the right $bracket the same as $description."
+    let edits = checker.shifter.shift_range(literal.close, literal.close + 1, delta)
+    checker.register(message, literal.close, literal.close + 1, move edits)
+}
+
+pub fn Checker.register(mut checker: Checker, move message: str, begin: u64, end: u64, move edits: Vec<rn.offense.Edit>) {
+    let offense = rn.offense.Offense.new(checker.cop.to_owned(), message, begin, end)
+    checker.offenses.push(rn.cops.util.alignment_corrector.corrected(move offense, checker.file.source.raw, move edits))
+}

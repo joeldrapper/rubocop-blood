@@ -1,0 +1,171 @@
+namespace rn.cops.layout_empty_lines_around_exception_handling_keywords
+
+pub const COP_NAME: str = "Layout/EmptyLinesAroundExceptionHandlingKeywords"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutEmptyLinesAroundExceptionHandlingKeywords), status: rn.cops.Status.Verified, notes: "zero diffs (offenses, -a, -A): spec corpus, 5 repos src/default, rubocop spec suite and its mini corpus; Layout/EmptyLinesAroundBlockBody EnforcedStyle empty_lines (enabled, disabled, pending, pending+NewCops) on the default repos and edge files, at 2.7 (Parser) and 3.4 (Prism); edge files: rescue/else/ensure in begin, def, defs, do blocks (params, numblock, it), lambdas, super/zsuper blocks, class/module/sclass bodies (unchecked), modifier rescue, endless defs, keywords sharing the end line, comments, =begin docs, directives, whitespace-only lines, CRLF, BOM, Latin-1, Shift_JIS, binary, heredocs, __END__; upstream's NoMethodError on keywords past a heredoc __END__ line is reproduced" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let block_body = "Layout/EmptyLinesAroundBlockBody"
+    let padded_blocks = config.cop_enabled_in_config(block_body) && config.for_cop_owned(block_body).str("EnforcedStyle") == .Some("empty_lines")
+    .Ok(.LayoutEmptyLinesAroundExceptionHandlingKeywords(Box.new(Configured { padded_blocks })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `block_body_with_empty_lines_style?`, for a block.
+    padded_blocks: bool
+}
+
+/// `on_def`, `on_block` and `on_kwbegin`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let source = file.source
+    let checker = rn.cops.mixins.empty_lines_around_body.BodyChecker.new(file, COP_NAME, "", .NoEmptyLines)
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.DefNode, .BeginNode, .BlockNode, .LambdaNode]) {
+        let node = nodes.node(id)
+        let .Some(construct) = Construct.of(node) else { continue }
+        // Parser's block begins where the call does.
+        let begin = if node.kind() == .BlockNode { (nodes.parent_node(id) ?? node).location().start() } else { node.location().start() }
+        let padded_from: Option<u64> = if cop.padded_blocks { construct.block_start_line(source) } else { .None }
+        if check(mut checker, source, construct, rn.cops.mixins.empty_lines_around_body.line_at(source, begin), padded_from) is .Err(raised) { checker.raise(begin, raised) }
+    }
+    checker.offenses
+}
+
+/// `check_body`. `padded_from` is `block_body_start_line`, for a block whose
+/// first and last lines are left to `Layout/EmptyLinesAroundBlockBody`.
+priv fn check(mut checker: rn.cops.mixins.empty_lines_around_body.BodyChecker, source: rn.source.SourceFile, construct: Construct, opening_line: u64, padded_from: Option<u64>) -> Result<(), rn.cops.mixins.empty_lines_around_body.NilLine> {
+    let end_line = rn.cops.mixins.empty_lines_around_body.line_at(source, construct.end)
+    // `last_body_and_end_on_same_line?`.
+    if rn.cops.mixins.empty_lines_around_body.line_at(source, construct.handler.last) == end_line { return .Ok(()) }
+    for (begin, keyword) in construct.handler.keywords {
+        let line = rn.cops.mixins.empty_lines_around_body.line_at(source, begin)
+        if line == opening_line { continue }
+        if (padded_from.is_none() || !only_blank_until(checker, source, line, end_line)?) && checker.is_empty(line)? {
+            checker.report_extra(line, "Extra empty line detected after the `$keyword`.")
+        }
+        if padded_from is .Some(start_line) && only_blank_since(checker, source, line, start_line)? { continue }
+        if checker.is_empty(line - 2)? { checker.report_extra(line - 2, "Extra empty line detected before the `$keyword`.") }
+    }
+    .Ok(())
+}
+
+/// `only_empty_lines_until_end?`.
+priv fn only_blank_until(checker: rn.cops.mixins.empty_lines_around_body.BodyChecker, source: rn.source.SourceFile, keyword_line: u64, end_line: u64) -> Result<bool, rn.cops.mixins.empty_lines_around_body.NilLine> {
+    for line in keyword_line + 1..=end_line {
+        if !is_blank(checker, source, line)? { return .Ok(line == end_line) }
+    }
+    .Ok(false)
+}
+
+/// `only_empty_lines_since_beginning?`.
+priv fn only_blank_since(checker: rn.cops.mixins.empty_lines_around_body.BodyChecker, source: rn.source.SourceFile, keyword_line: u64, start_line: u64) -> Result<bool, rn.cops.mixins.empty_lines_around_body.NilLine> {
+    let line = keyword_line
+    while line > start_line {
+        line -= 1
+        if !is_blank(checker, source, line)? { return .Ok(line == start_line) }
+    }
+    .Ok(false)
+}
+
+/// `processed_source.lines[line - 1].strip.empty?`.
+priv fn is_blank(checker: rn.cops.mixins.empty_lines_around_body.BodyChecker, source: rn.source.SourceFile, line: u64) -> Result<bool, rn.cops.mixins.empty_lines_around_body.NilLine> {
+    if line > checker.line_count { return .Err(rn.cops.mixins.empty_lines_around_body.NilLine { method: "strip" }) }
+    .Ok(rn.cops.util.is_blank(rn.cops.util.line_at(source, line - 1)))
+}
+
+/// Parser's `rescue` or `ensure`, in offsets.
+priv struct Handler {
+    /// `keyword_locations`: where each keyword begins, and what it is.
+    keywords: Vec<(u64, view str)>
+    /// On the line `last_body_and_end_on_same_line?` compares with the `end`.
+    last: u64
+}
+
+/// A method, a `begin` or a block whose body is a [Handler].
+priv struct Construct {
+    handler: Handler
+    /// Where its `end` begins.
+    end: u64
+    /// The opening and the parameters of a block.
+    block: Option<(prism.Location, Option<prism.Node>)>
+}
+
+priv fn Construct.of(node: prism.Node) -> Option<Construct> {
+    match node.kind() {
+        .DefNode => {
+            let def = node.as_def_node()?
+            // An endless method has none.
+            let end = def.end_keyword_loc()?.start()
+            .Some(Construct { handler: Handler.of_body(def.body()?)?, end, block: .None })
+        }
+        .BeginNode => {
+            let begin = node.as_begin_node()?
+            if begin.begin_keyword_loc().is_none() { return .None }
+            .Some(Construct { handler: Handler.of_begin(begin, true)?, end: begin.end_keyword_loc()?.start(), block: .None })
+        }
+        .BlockNode => {
+            let block = node.as_block_node()?
+            .Some(Construct { handler: Handler.of_body(block.body()?)?, end: block.closing_loc().start(), block: .Some((block.opening_loc(), block.parameters())) })
+        }
+        _ => {
+            let lambda = node.as_lambda_node()?
+            .Some(Construct { handler: Handler.of_body(lambda.body()?)?, end: lambda.closing_loc().start(), block: .Some((lambda.opening_loc(), lambda.parameters())) })
+        }
+    }
+}
+
+/// `block_body_start_line`; `None` when it is not a block.
+priv fn Construct.block_start_line(construct: Construct, source: rn.source.SourceFile) -> Option<u64> {
+    let (opening, parameters) = construct.block?
+    .Some(rn.cops.mixins.empty_lines_around_body.block_start_line(source, opening, parameters))
+}
+
+priv fn Handler.of_body(body: prism.Node) -> Option<Handler> {
+    if body.as_begin_node() is .Some(begin) {
+        if begin.begin_keyword_loc().is_some() { return .None }
+        return Handler.of_begin(begin, false)
+    }
+    Handler.of_modifier(rn.shapes.only_statement(body.as_statements_node())?)
+}
+
+/// The `ensure` or `rescue` that is the body, or the first child of an
+/// `explicit` `begin`.
+priv fn Handler.of_begin(begin: prism.BeginNode, explicit: bool) -> Option<Handler> {
+    let rescue = Handler.of_rescue(begin, explicit)
+    let .Some(ensure) = begin.ensure_clause() else { return move rescue }
+    let keyword = ensure.ensure_keyword_loc().start()
+    let keywords: Vec<(u64, view str)> = [(keyword, "ensure")]
+    if rescue is .Some(inner) { for location in inner.keywords { keywords.push(location) } }
+    let last = if ensure.statements() is .Some(statements) && statements.body().last() is .Some(node) { node.location().end() } else { keyword }
+    .Some(Handler { keywords: move keywords, last })
+}
+
+priv fn Handler.of_rescue(begin: prism.BeginNode, explicit: bool) -> Option<Handler> {
+    let .Some(clause) = begin.rescue_clause() else {
+        let statements = begin.statements()?
+        // Parser wraps the statements before an `ensure` in a `begin` when there
+        // are several; those of a `begin` are its children.
+        return Handler.of_modifier(if explicit && begin.ensure_clause().is_none() { statements.body().first()? } else { rn.shapes.only(statements.body())? })
+    }
+    let keywords: Vec<(u64, view str)> = []
+    let last = clause.keyword_loc().start()
+    let alternative = begin.else_clause()
+    if alternative is .Some(otherwise) { keywords.push((otherwise.else_keyword_loc().start(), "else")) }
+    let next: Option<prism.RescueNode> = .Some(clause)
+    while next is .Some(current) {
+        last = current.keyword_loc().start()
+        keywords.push((last, "rescue"))
+        next = current.subsequent()
+    }
+    if alternative is .Some(otherwise) { last = otherwise.else_keyword_loc().start() }
+    .Some(Handler { keywords: move keywords, last })
+}
+
+/// `a rescue b` is a `rescue` too.
+priv fn Handler.of_modifier(node: prism.Node) -> Option<Handler> {
+    let keyword = node.as_rescue_modifier_node()?.keyword_loc().start()
+    .Some(Handler { keywords: [(keyword, "rescue")], last: keyword })
+}

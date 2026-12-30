@@ -1,0 +1,199 @@
+namespace rn.cops.lint_redundant_splat_expansion
+
+pub const COP_NAME: str = "Lint/RedundantSplatExpansion"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRedundantSplatExpansion), notes: "0 diffs: spec corpus, 5 repos (own + default config), AllowPercentLiteralArrayArgument: false, edge files at Ruby 2.7 and 3.4, CRLF and Latin-1/Shift_JIS/binary files; autocorrect -a/-A on rails/mastodon/discourse and -A on specs" }
+
+const MESSAGE: str = "Replace splat expansion with comma separated values."
+
+const ARRAY_MESSAGE: str = "Pass array contents as separate arguments."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allows_percent_literal = options.is_on_by_default("AllowPercentLiteralArrayArgument")
+    .Ok(.LintRedundantSplatExpansion(Box.new(Configured {
+        allows_percent_literal,
+        whitequark: config.parser_engine() != "parser_prism",
+        numblocks: config.target_ruby_version() >= 2.7,
+        it_blocks: config.it_block(),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    allows_percent_literal: bool
+    whitequark: bool
+    /// Whether a block that reads `_1` is a `numblock`.
+    numblocks: bool
+    it_blocks: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.SplatNode) {
+        let .Some(splat) = nodes.node(id).as_splat_node() else { continue }
+        let .Some(expanded) = splat.expression() else { continue }
+        let .Some(kind) = cop.expansion(expanded) else { continue }
+        let context = context(nodes, id)
+        match kind {
+            .ArrayNew { has_block } => { if new_array_offense(file, splat, expanded, has_block, context) is .Some(offense) { offenses.push(move offense) } }
+            .Literal => {
+                let is_bare = context.array is .Some(array) && !array.is_bracketed
+                let text: Vec<u8> = if is_bare { ['['] } else { [] }
+                file.source.buffer_bytes(expanded.location().start(), expanded.location().end(), mut text)
+                if is_bare { text.push(']') }
+                offenses.push(offense(splat, MESSAGE).corrected_by([rn.offense.Edit.replace(splat.location().start(), splat.location().end(), move text)]))
+            }
+            .Array => { if expanded.as_array_node() is .Some(array) && cop.array_offense(file, splat, array, context) is .Some(offense) { offenses.push(move offense) } }
+        }
+    }
+    move offenses
+}
+
+priv fn offense(splat: prism.SplatNode, message: str) -> rn.offense.Offense {
+    rn.offense.Offense.warning(COP_NAME, message.clone(), splat.location().start(), splat.location().end())
+}
+
+/// What `literal_expansion` captures.
+@derive(Copy)
+enum Expansion {
+    /// A `str`, `dstr`, `int` or `float`.
+    Literal
+    Array
+    /// `Array.new`
+    ArrayNew { has_block: bool }
+}
+
+priv fn Configured.expansion(cop: Configured, node: prism.Node) -> Option<Expansion> {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .SourceFileNode | .IntegerNode | .FloatNode | .SourceLineNode => return .Some(.Literal)
+        .ArrayNode => return .Some(.Array)
+        _ => {}
+    }
+    let call = node.as_call_node()?
+    // `*- 1`
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric(call) is .Some(number) && (number.kind() == .IntegerNode || number.kind() == .FloatNode) { return .Some(.Literal) }
+    if call.is_safe_navigation() || call.name().as_slice() != b"new" || !rn.shapes.is_global_const(call.receiver()?, [b"Array"]) { return .None }
+    let .Some(block) = rn.shapes.literal_block(call) else { return .Some(.ArrayNew { has_block: false }) }
+    let is_block = rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.numblocks, cop.it_blocks)
+    if is_block { .Some(.ArrayNew { has_block: true }) } else { .None }
+}
+
+/// What the splat is in.
+@derive(Copy)
+struct Context {
+    /// The Parser `array`, which the exceptions of a `rescue` are too.
+    array: Option<Siblings>
+    is_method_argument: bool
+    is_when: bool
+    /// Whether the splat's parent is the child of a `resbody`.
+    in_resbody: bool
+}
+
+@derive(Copy)
+struct Siblings {
+    begin: u64
+    end: u64
+    count: u64
+    is_bracketed: bool
+    /// Whether the array is assigned, or the whole program.
+    is_value: bool
+}
+
+priv fn context(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Context {
+    let context = Context { array: .None, is_method_argument: false, is_when: false, in_resbody: false }
+    let .Some(parent) = nodes.parent(id) else { return context }
+    let node = nodes.node(parent)
+    if node.as_array_node() is .Some(array) {
+        context.array = .Some(Siblings { begin: node.location().start(), end: node.location().end(), count: array.elements().len(), is_bracketed: array.opening_loc().is_some() && array.closing_loc().is_some(), is_value: is_value(nodes, parent) })
+        context.in_resbody = is_resbody_child(nodes, parent)
+    } else if node.as_rescue_node() is .Some(clause) {
+        let exceptions = clause.exceptions()
+        if exceptions.first() is .Some(first) && exceptions.last() is .Some(last) {
+            context.array = .Some(Siblings { begin: first.location().start(), end: last.location().end(), count: exceptions.len(), is_bracketed: false, is_value: false })
+        }
+        context.in_resbody = true
+    } else if node.kind() == .WhenNode {
+        context.is_when = true
+    } else if node.kind() == .ArgumentsNode {
+        let .Some(owner) = nodes.parent(parent) else { return context }
+        match nodes.kind(owner) {
+            .CallNode | .IndexTargetNode | .IndexOperatorWriteNode | .IndexAndWriteNode | .IndexOrWriteNode => context.is_method_argument = true
+            _ => context.in_resbody = is_resbody_child(nodes, owner)
+        }
+    } else {
+        context.in_resbody = is_resbody_child(nodes, parent)
+    }
+    context
+}
+
+/// Whether Parser has nothing or an assignment (`ASSIGNMENT_TYPES`) as the parent.
+priv fn is_value(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return true }
+    match nodes.kind(parent) {
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode => true
+        .StatementsNode => is_only_statement_of(nodes, parent, .ProgramNode)
+        _ => false
+    }
+}
+
+priv fn is_resbody_child(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    if nodes.node(parent).as_rescue_modifier_node() is .Some(modifier) { return modifier.rescue_expression().index() == id }
+    nodes.kind(parent) == .StatementsNode && is_only_statement_of(nodes, parent, .RescueNode)
+}
+
+priv fn is_only_statement_of(nodes: rn.cops.nodes.NodeIndex, statements: u32, owner: prism.Kind) -> bool {
+    nodes.node(statements).as_statements_node() is .Some(list) && list.body().len() == 1 && nodes.parent_node(statements) is .Some(parent) && parent.kind() == owner
+}
+
+/// `*Array.new(foo)`, unless `redundant_array_new_splat?`. Replaces the whole array.
+priv fn new_array_offense(file: rn.cops.FileContext, splat: prism.SplatNode, call: prism.Node, has_block: bool, context: Context) -> Option<rn.offense.Offense> {
+    let array = context.array?
+    if !array.is_value || (!has_block && array.count > 1) { return .None }
+    let text: Vec<u8> = []
+    file.source.buffer_bytes(call.location().start(), call.location().end(), mut text)
+    .Some(offense(splat, MESSAGE).corrected_by([rn.offense.Edit.replace(array.begin, array.end, move text)]))
+}
+
+priv fn Configured.array_offense(cop: Configured, file: rn.cops.FileContext, splat: prism.SplatNode, array: prism.ArrayNode, context: Context) -> Option<rn.offense.Offense> {
+    if array.elements().is_empty() { return .None }
+    if cop.allows_percent_literal && context.is_method_argument && is_percent_literal(array) { return .None }
+    let is_list_item = context.is_method_argument || (context.array is .Some(outer) && outer.is_bracketed)
+    // `redundant_brackets?`
+    let edit = if is_list_item || context.is_when || context.in_resbody {
+        rn.offense.Edit.replace(splat.location().start(), splat.location().end(), without_brackets(file, array))
+    } else {
+        rn.offense.Edit.remove(splat.operator_loc().start(), splat.operator_loc().end())
+    }
+    .Some(offense(splat, if is_list_item { ARRAY_MESSAGE } else { MESSAGE }).corrected_by([move edit]))
+}
+
+priv fn is_percent_literal(array: prism.ArrayNode) -> bool {
+    let .Some(opening) = array.opening_loc() else { return false }
+    let text = opening.as_slice()
+    text.len() >= 2 && text[0] == '%' && (text[1] == 'w' || text[1] == 'W' || text[1] == 'i' || text[1] == 'I')
+}
+
+/// `remove_brackets`: the elements, quoted as the percent literal implies.
+priv fn without_brackets(file: rn.cops.FileContext, array: prism.ArrayNode) -> Vec<u8> {
+    let kind: u8 = if is_percent_literal(array) && array.opening_loc() is .Some(opening) { opening.as_slice()[1] } else { ' ' }
+    let (prefix, suffix) = match kind {
+        'w' => ("'", "'")
+        'W' => ("\"", "\"")
+        'i' => (":", "")
+        'I' => (":\"", "\"")
+        _ => ("", "")
+    }
+    let text: Vec<u8> = []
+    let elements = array.elements()
+    for i in 0..elements.len() {
+        if i > 0 { text.push_str(", ") }
+        text.push_str(prefix)
+        file.source.buffer_bytes(elements.at(i).location().start(), elements.at(i).location().end(), mut text)
+        text.push_str(suffix)
+    }
+    move text
+}

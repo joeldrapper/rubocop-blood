@@ -1,0 +1,276 @@
+namespace rn.cops.layout_empty_line_after_guard_clause
+
+pub const COP_NAME: str = "Layout/EmptyLineAfterGuardClause"
+
+priv const MSG: str = "Add empty line after guard clause."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutEmptyLineAfterGuardClause), notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g02, 21 offenses), 10 corpus variants (6616 offenses), rubocop spec suite (219; -a/-A mini corpus 240), --preview disabling it; edge cases at TargetRubyVersion 2.7 and 3.4 (heredoc guards in args/receivers/blocks/parens/conditions, and/or guards, directive and simplecov comments, ternaries, numblock/itblock, &., __END__, CRLF, ISO-8859-1, Shift_JIS, binary, NoMethodError on a branchless nested if); no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutEmptyLineAfterGuardClause(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        let .Some(parent) = nodes.parent(id) else { continue }
+        // The right sibling comes right after the subtree.
+        let next = nodes.end(id)
+        if nodes.kind(parent) != .StatementsNode || next >= nodes.end(parent) { continue }
+        let node = nodes.node(id)
+        match check(file, node, nodes.node(next)) {
+            .Ok(.Some(offense)) => if !offenses.any({ other => other.begin == offense.begin && other.end == offense.end }) { offenses.push(move offense) }
+            .Ok(.None) => {}
+            .Err(raised) => raised.report(file, COP_NAME, node.location().start())
+        }
+    }
+    move offenses
+}
+
+/// `on_if`
+priv fn check(file: rn.cops.FileContext, node: prism.Node, sibling: prism.Node) -> Result<Option<rn.offense.Offense>, rn.cops.util.ruby_name.Raised> {
+    let source = file.source
+    if !is_guard_clause(source, if_branch(node)) || (is_conditional(sibling) && contains_guard_clause(source, sibling)) { return .Ok(.None) }
+    let (begin, end) = (node.location().start(), node.location().end())
+    let last_line = rn.cops.util.line0(source, end) + 1
+    // `multiple_statements_on_line?`
+    if rn.cops.util.line0(source, sibling.location().start()) + 1 == last_line { return .Ok(.None) }
+
+    let keywords = Keywords.of(node)
+    if keywords.is_modifier() && last_heredoc_argument(.Some(node))? is .Some(heredoc) {
+        let close = heredoc.closing.start()
+        let height = rn.cops.util.line0(source, close) - rn.cops.util.line0(source, heredoc.body)
+        if is_followed_by_empty_line(file, last_line + height + 1)? { return .Ok(.None) }
+        return .Ok(.Some(offense(file, (close, heredoc.end()), rn.cops.util.line_start_of(source, heredoc.body), close)))
+    }
+    if is_followed_by_empty_line(file, last_line)? { return .Ok(.None) }
+    let range = (begin, end)
+    if keywords.keyword.is_some() && keywords.end is .Some(keyword) { range = (keyword.start(), keyword.end()) }
+    .Ok(.Some(offense(file, range, rn.cops.util.line_start_of(source, begin), end)))
+}
+
+/// The offense, corrected with a line break after the lines `begin..end`, or
+/// after a directive on the line below them.
+priv fn offense(file: rn.cops.FileContext, range: (u64, u64), begin: u64, end: u64) -> rn.offense.Offense {
+    let lines_end = rn.cops.util.line_end_of(file.source.raw, end)
+    let directive = allowed_directive(file, rn.cops.util.line0(file.source, lines_end) + 2)
+    let above = directive ?? rn.directives.comments.Comment { begin, end: lines_end }
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = corrector.insert_after(above.begin, above.end, b"\n")
+    rn.offense.Offense.new(COP_NAME, MSG.clone(), range.0, range.1).corrected_with(move corrector)
+}
+
+// ---- the conditional ----
+
+priv fn is_conditional(node: prism.Node) -> bool { node.kind() is .IfNode | .UnlessNode }
+
+/// `if_branch`
+priv fn if_branch(node: prism.Node) -> Option<prism.Node> {
+    if node.as_if_node() is .Some(conditional) { return body_of(conditional.statements()) }
+    body_of(node.as_unless_node()?.statements())
+}
+
+/// Parser's node for a list of statements: the only one, or for more of them
+/// the `StatementsNode`, a `begin` in Parser.
+priv fn body_of(statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let statements = statements?
+    if statements.body().len() > 1 { .Some(statements.as_node()) } else { statements.body().first() }
+}
+
+/// `guard_clause?`
+priv fn is_guard_clause(source: rn.source.SourceFile, branch: Option<prism.Node>) -> bool {
+    let .Some(node) = branch else { return false }
+    let guard = node
+    if node.as_and_node() is .Some(operation) { guard = operation.right() }
+    if node.as_or_node() is .Some(operation) { guard = operation.right() }
+    is_exit(guard) && rn.cops.util.line0(source, guard.location().start()) == rn.cops.util.line0(source, guard.location().end())
+}
+
+/// `{(send nil? {:raise :fail} ...) return break next}`
+priv fn is_exit(node: prism.Node) -> bool {
+    if node.kind() is .ReturnNode | .BreakNode | .NextNode { return true }
+    let .Some(call) = node.as_call_node() else { return false }
+    let name = call.name().as_slice()
+    (name == b"raise" || name == b"fail") && call.receiver().is_none() && rn.shapes.literal_block(call).is_none()
+}
+
+/// `contains_guard_clause?`, where the clause may span lines.
+priv fn contains_guard_clause(source: rn.source.SourceFile, node: prism.Node) -> bool {
+    let branch = if_branch(node)
+    is_guard_clause(source, branch) || (branch is .Some(only) && is_exit(only))
+}
+
+/// The `if`, `elsif` or `unless` of a conditional, which a ternary has not,
+/// and its `end`.
+@derive(Copy)
+struct Keywords {
+    keyword: Option<prism.Location>
+    end: Option<prism.Location>
+}
+
+priv fn Keywords.of(node: prism.Node) -> Keywords {
+    if node.as_if_node() is .Some(conditional) { return Keywords { keyword: conditional.if_keyword_loc(), end: conditional.end_keyword_loc() } }
+    if node.as_unless_node() is .Some(conditional) { return Keywords { keyword: .Some(conditional.unless_keyword_loc()), end: conditional.end_keyword_loc() } }
+    Keywords { keyword: .None, end: .None }
+}
+
+/// `modifier_form?`
+priv fn Keywords.is_modifier(keywords: Keywords) -> bool {
+    keywords.end.is_none() && keywords.keyword is .Some(keyword) && keyword.as_slice() != b"elsif"
+}
+
+// ---- the heredoc of a guard clause ----
+
+/// `last_heredoc_argument`: the heredoc in a node, its arguments or its
+/// receiver. A conditional stands for the part of it that may have one.
+priv fn last_heredoc_argument(node: Option<prism.Node>) -> Result<Option<rn.cops.util.heredoc.Heredoc>, rn.cops.util.ruby_name.Raised> {
+    let current = node
+    if node is .Some(conditional) && is_conditional(conditional) { current = heredoc_holder(conditional)? }
+    while current is .Some(group) && group.kind() is .StatementsNode | .ParenthesesNode { current = children_of(group).get_cloned(0) }
+    let .Some(found) = current else { return .Ok(.None) }
+    if rn.cops.util.heredoc.heredoc(found) is .Some(heredoc) { return .Ok(.Some(heredoc)) }
+    let .Some(arguments) = arguments_of(found) else { return .Ok(.None) }
+    for argument in arguments {
+        if last_heredoc_argument(.Some(argument))? is .Some(heredoc) { return .Ok(.Some(heredoc)) }
+    }
+    let receiver: Option<prism.Node> = .None
+    if found.as_call_node() is .Some(call) { receiver = call.receiver() }
+    if found.as_def_node() is .Some(def) { receiver = def.receiver() }
+    last_heredoc_argument(receiver)
+}
+
+/// `last_heredoc_argument_node` of a conditional: what is left of `and` in its
+/// branch, its condition if a heredoc is in it, or the branch's last child.
+priv fn heredoc_holder(conditional: prism.Node) -> Result<Option<prism.Node>, rn.cops.util.ruby_name.Raised> {
+    let .Some(branch) = if_branch(conditional) else {
+        return .Err(rn.cops.util.ruby_name.Raised { class: "NoMethodError", message: "undefined method `and_type?' for nil" })
+    }
+    if branch.as_and_node() is .Some(operation) { return .Ok(.Some(operation.left())) }
+    if condition_of(conditional) is .Some(condition) && rn.cops.util.heredoc.contains_heredoc(condition) { return .Ok(.Some(condition)) }
+    .Ok(last_child(branch))
+}
+
+priv fn condition_of(node: prism.Node) -> Option<prism.Node> {
+    if node.as_if_node() is .Some(conditional) { return .Some(conditional.predicate()) }
+    .Some(node.as_unless_node()?.predicate())
+}
+
+/// The children of a Parser `begin`: statements, or what is in parentheses.
+priv fn children_of(move group: prism.Node) -> Vec<prism.Node> {
+    let body = group
+    if group.as_parentheses_node() is .Some(parentheses) {
+        let .Some(inner) = parentheses.body() else { return [] }
+        body = inner
+    }
+    if body.as_statements_node() is .Some(statements) { statements.body().iter() } else { [body] }
+}
+
+/// `arguments`, for the nodes that have the method.
+priv fn arguments_of(node: prism.Node) -> Option<Vec<prism.Node>> {
+    // The arguments of a Parser `block` are its parameters.
+    if rn.cops.util.blocks.block_of(node).is_some() { return .Some([]) }
+    match node.kind() {
+        .CallNode | .SuperNode | .YieldNode => .Some(passed_to(node))
+        .ForwardingSuperNode | .LambdaNode | .DefNode => .Some([])
+        .DefinedNode => .Some([node.as_defined_node()?.value()])
+        // `WrappedArguments#arguments`: parentheses round the first are not
+        // among them.
+        .ReturnNode | .BreakNode | .NextNode => {
+            let passed = passed_to(node)
+            if passed.get_cloned(0) is .Some(first) && first.kind() == .ParenthesesNode { .Some(children_of(first)) } else { .Some(move passed) }
+        }
+        _ => .None
+    }
+}
+
+/// The arguments of a call or of a keyword that takes some, a `&block` last.
+priv fn passed_to(node: prism.Node) -> Vec<prism.Node> {
+    let arguments: Option<prism.ArgumentsNode> = .None
+    if node.as_call_node() is .Some(call) { return rn.cops.util.arguments.all(call) }
+    if node.as_super_node() is .Some(call) { return rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) }
+    if node.as_yield_node() is .Some(jump) { arguments = jump.arguments() }
+    if node.as_return_node() is .Some(jump) { arguments = jump.arguments() }
+    if node.as_break_node() is .Some(jump) { arguments = jump.arguments() }
+    if node.as_next_node() is .Some(jump) { arguments = jump.arguments() }
+    rn.cops.util.parser_eq.parser_args(arguments, .None)
+}
+
+priv fn last_of(move nodes: Vec<prism.Node>) -> Option<prism.Node> { nodes.try_pop() }
+
+/// `children.last` of a Parser node, where that can lead to a heredoc.
+priv fn last_child(move node: prism.Node) -> Option<prism.Node> {
+    if rn.cops.util.blocks.block_of(node) is .Some(block) { return body_node(block.body()) }
+    if rn.cops.util.assignment.assigned_value(node) is .Some(value) { return .Some(value) }
+    match node.kind() {
+        .StatementsNode | .ParenthesesNode => last_of(children_of(node))
+        .CallNode | .SuperNode | .YieldNode | .ReturnNode | .BreakNode | .NextNode => last_of(passed_to(node))
+        .DefinedNode => .Some(node.as_defined_node()?.value())
+        .AndNode => .Some(node.as_and_node()?.right())
+        .OrNode => .Some(node.as_or_node()?.right())
+        .IfNode => {
+            let next = node.as_if_node()?.subsequent()?
+            if next.as_else_node() is .Some(alternative) { body_of(alternative.statements()) } else { .Some(next) }
+        }
+        // Parser has the branches of an `unless` the other way round.
+        .UnlessNode => if_branch(node)
+        .ArrayNode => node.as_array_node()?.elements().last()
+        .WhileNode => body_of(node.as_while_node()?.statements())
+        .UntilNode => body_of(node.as_until_node()?.statements())
+        .LambdaNode => body_node(node.as_lambda_node()?.body())
+        .DefNode => body_node(node.as_def_node()?.body())
+        _ => .None
+    }
+}
+
+/// Parser's node for a body, which with a `rescue` or `ensure` is a `BeginNode`.
+priv fn body_node(body: Option<prism.Node>) -> Option<prism.Node> {
+    let body = body?
+    if body.as_statements_node() is .Some(statements) { body_of(.Some(statements)) } else { .Some(body) }
+}
+
+// ---- the lines after the guard clause ----
+
+/// `next_line_empty_or_allowed_directive_comment?`, given the 1-based line of
+/// the guard clause's end.
+priv fn is_followed_by_empty_line(file: rn.cops.FileContext, line: u64) -> Result<bool, rn.cops.util.ruby_name.Raised> {
+    if is_empty_line(file, line)? { return .Ok(true) }
+    if allowed_directive(file, line + 1).is_none() { return .Ok(false) }
+    is_empty_line(file, line + 1)
+}
+
+/// `processed_source[line].blank?` for a 0-based line. There are no lines after
+/// `__END__`.
+priv fn is_empty_line(file: rn.cops.FileContext, line: u64) -> Result<bool, rn.cops.util.ruby_name.Raised> {
+    let count = file.source.line_count()
+    if file.parse.data_loc() is .Some(data) { count = rn.cops.util.line0(file.source, data.start()) }
+    if line >= count { return .Err(rn.cops.util.ruby_name.Raised { class: "NoMethodError", message: "undefined method `blank?' for nil" }) }
+    .Ok(rn.cops.util.is_blank(rn.cops.util.line_at(file.source, line)))
+}
+
+/// `next_line_allowed_directive_comment?`: the comment on the 1-based line when
+/// it is a `rubocop:enable` or belongs to SimpleCov.
+priv fn allowed_directive(file: rn.cops.FileContext, line: u64) -> Option<rn.directives.comments.Comment> {
+    let comment = rn.directives.comments.on_line(file.parse, file.source.line_index(), line - 1)?
+    let text = file.source.text(comment.begin, comment.end)
+    if is_simplecov_directive(text) || rn.directives.directive.DirectiveComment.new(.Some(comment), std.bytes.of_str(text), line.to_i64()).enabled() { .Some(comment) } else { .None }
+}
+
+/// `SIMPLECOV_COMMENT_PATTERN`:
+/// `/\A#\s*(?::nocov:|simplecov\s*:\s*(?:disable|enable)\b)/`
+priv fn is_simplecov_directive(text: str) -> bool {
+    if !text.starts_with("#") { return false }
+    let at = rn.cops.util.skip_space(text, 1)
+    if text[at..].starts_with(":nocov:") { return true }
+    if !text[at..].starts_with("simplecov") { return false }
+    at = rn.cops.util.skip_space(text, at + 9)
+    if !text[at..].starts_with(":") { return false }
+    at = rn.cops.util.skip_space(text, at + 1)
+    let end = at + if text[at..].starts_with("disable") { 7u64 } else if text[at..].starts_with("enable") { 6u64 } else { return false }
+    rn.unicode.at_word_boundary(text, end)
+}

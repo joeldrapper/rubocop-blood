@@ -1,0 +1,250 @@
+namespace rn.tokens
+
+priv fn file(src: str) -> rn.source.SourceFile needs { std.sys.Env } {
+    rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+}
+
+/// Every token as 'type begin end text|'.
+priv fn show(t: Tokens) -> str {
+    let out = ""
+    for k in t.as_slice() {
+        out.push("${k.kind.name()} ${k.begin} ${k.end} ${t.text_str(k)}|")
+    }
+    move out
+}
+
+priv fn dump(src: str) -> str needs { rn.tokens.lex.Lexer, std.sys.Env } {
+    let f = file(src)
+    let t = Tokens.new(f)
+    show(t)
+}
+
+priv fn kinds_of(t: Tokens) -> str {
+    let out = ""
+    for k in t.as_slice() {
+        if !out.is_empty() { out.push(" ") }
+        out.push(k.kind.name())
+    }
+    move out
+}
+
+priv fn kinds(src: str) -> str needs { rn.tokens.lex.Lexer, std.sys.Env } {
+    let f = file(src)
+    let t = Tokens.new(f)
+    kinds_of(t)
+}
+
+priv fn count(src: str) -> u64 needs { rn.tokens.lex.Lexer, std.sys.Env } {
+    let f = file(src)
+    let t = Tokens.new(f)
+    t.len()
+}
+
+priv fn whitequark_kinds(src: str) -> str needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+    let f = file(src)
+    let tree = prism.parse(f.raw, .Latest)
+    let t = Tokens.whitequark(f, tree.node())
+    kinds_of(t)
+}
+
+priv fn whitequark_dump(src: str) -> str needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+    let f = file(src)
+    let tree = prism.parse(f.raw, .Latest)
+    let t = Tokens.whitequark(f, tree.node())
+    show(t)
+}
+
+/// 'type begin' of every token.
+priv fn whitequark_starts(src: str) -> str needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+    let f = file(src)
+    let tree = prism.parse(f.raw, .Latest)
+    let t = Tokens.whitequark(f, tree.node())
+    let out = ""
+    for k in t.as_slice() { out.push("${k.kind.name()} ${k.begin}|") }
+    move out
+}
+
+priv fn nth(t: Tokens, i: u64) -> str {
+    let k = t.as_slice()[i]
+    "${k.kind.name()} ${k.begin} ${k.end} ${t.text_str(k)}"
+}
+
+test "a basic call" {
+    provide { rn.tokens.lex.Lexer, std.sys.Host } {
+        assert dump("foo(1, :a) # c\n") == "tIDENTIFIER 0 3 foo|tLPAREN2 3 4 (|tINTEGER 4 5 1|tCOMMA 5 6 ,|tSYMBOL 7 9 a|tRPAREN 9 10 )|tCOMMENT 11 14 # c|tNL 14 15 |"
+    }
+}
+
+test "strings and heredocs" {
+    provide { rn.tokens.lex.Lexer, std.sys.Host } {
+        assert kinds("x = 'a'\n") == "tIDENTIFIER tEQL tSTRING tNL"
+        assert kinds("x = \"a#{b}c\"\n") == "tIDENTIFIER tEQL tSTRING_BEG tSTRING_CONTENT tSTRING_DBEG tIDENTIFIER tSTRING_DEND tSTRING_CONTENT tSTRING_END tNL"
+        let f = file("x = <<~E\n  a\n E\n")
+        let t = Tokens.new(f)
+        assert nth(t, 2) == "tSTRING_BEG 4 8 <<\""
+        assert nth(t, 3) == "tSTRING_CONTENT 9 13 a\n"
+        assert nth(t, 4) == "tSTRING_END 13 15 E"
+        assert t.as_slice()[5].kind == .tNL
+    }
+}
+
+test "CRLF offsets are raw" {
+    provide { rn.tokens.lex.Lexer, std.sys.Host } {
+        let f = file("a = 1 # c\r\nb\r\n")
+        let t = Tokens.new(f)
+        assert nth(t, 3) == "tCOMMENT 6 9 # c"
+        // The newline token covers the whole CRLF.
+        assert nth(t, 4) == "tNL 9 11 "
+        assert nth(t, 5) == "tIDENTIFIER 11 12 b"
+    }
+}
+
+test "within and sorted" {
+    provide { rn.tokens.lex.Lexer, std.sys.Host } {
+        let f = file("foo(<<~A, b)\n  x\nA\nc\n")
+        let t = Tokens.new(f)
+        let sorted = t.sorted()
+        assert sorted.len() == t.len()
+        for i in 1..sorted.len() { assert sorted[i - 1].begin <= sorted[i].begin }
+        let w = t.within(0, 3)
+        assert w.len() == 1
+        assert w[0].kind == .tIDENTIFIER
+    }
+}
+
+test "legacy encodings lex UTF-8 text at raw offsets" {
+    provide { rn.tokens.lex.Lexer, std.sys.Host } {
+        // "# encoding: iso-8859-1\nx = 'é'\n" with é as the single byte 0xE9.
+        let raw = std.bytes.of_str("# encoding: iso-8859-1\nx = '")
+        raw.push(0xe9)
+        raw.push_bytes(b"'\n")
+        let f = rn.source.SourceFile.from_bytes("t.rb", move raw)
+        let t = Tokens.new(f)
+        let found = false
+        for s in t.as_slice() {
+            if s.kind != .tSTRING { continue }
+            assert s.begin == 27
+            assert s.end == 30
+            assert t.text_str(s) == "é"
+            found = true
+            break
+        }
+        assert found
+    }
+}
+
+test "whitequark: non-ASCII constants are identifiers" {
+    provide { prism.C, rn.tokens.lex.Lexer, std.sys.Host } {
+        let src = "Été::Ça.new\nx.Ça\n"
+        assert whitequark_kinds(src) == "tIDENTIFIER tCOLON2 tIDENTIFIER tDOT tIDENTIFIER tNL tIDENTIFIER tDOT tIDENTIFIER tNL"
+        // Prism-based tokens keep them as constants, as PrismLexer does.
+        assert kinds(src).starts_with("tCONSTANT ")
+    }
+}
+
+test "whitequark: an end marker before CR is an identifier" {
+    provide { prism.C, rn.tokens.lex.Lexer, std.sys.Host } {
+        let src = "x = 1\n__END__\r\r\ndata  \n"
+        let f = file(src)
+        let tree = prism.parse(f.raw, .Latest)
+        let t = Tokens.whitequark(f, tree.node())
+        let got = ""
+        let all = t.as_slice()
+        for i in 4..all.len() { got.push("${all[i].kind.name()} ${all[i].begin} ${all[i].end}|") }
+        assert got == "tIDENTIFIER 6 13|tNL 14 16|tIDENTIFIER 16 20|tNL 22 23|"
+        // Prism reads the data marker, as upstream's Prism lexer does.
+        assert count(src) == 4
+    }
+}
+
+test "whitequark: an indented end marker ends the file" {
+    provide { prism.C, rn.tokens.lex.Lexer, std.sys.Host } {
+        assert whitequark_kinds("x\n  __END__\nfoo\n") == "tIDENTIFIER tNL"
+        assert whitequark_kinds("# c\n\t__END__") == "tCOMMENT"
+        assert whitequark_kinds("  __END__\r\nfoo\n") == ""
+        assert whitequark_kinds("\u{feff}__END__\nx\n") == ""
+        assert whitequark_kinds("x\n \x0c\x0b\r\t__END__\ndata\n") == "tIDENTIFIER tNL"
+        // Not at a line start for Parser, or not alone on its line.
+        assert whitequark_kinds("[\n  __END__\n]\n").split(" ").len() == 5
+        assert whitequark_kinds("x\n  __END__ \nfoo\n").split(" ").len() == 6
+        // Prism-based tokens read an identifier.
+        assert count("x\n  __END__\nfoo\n") == 6
+    }
+}
+
+test "whitequark: a comment keeps CR before CRLF" {
+    provide { prism.C, rn.tokens.lex.Lexer, std.sys.Host } {
+        // A raw CR CR LF is CR LF in the buffer source: Parser's comment keeps
+        // the CR, Prism's lexer (via PrismLexer) chomps it.
+        let src = "a = 1 # x\r\r\nb\n"
+        let f = file(src)
+        let tree = prism.parse(f.raw, .Latest)
+        let wq = Tokens.whitequark(f, tree.node())
+        assert nth(wq, 3) == "tCOMMENT 6 10 # x\r"
+        assert nth(wq, 4) == "tNL 10 12 "
+        let prism_tokens = Tokens.new(f)
+        assert nth(prism_tokens, 3) == "tCOMMENT 6 9 # x"
+        // A lone CR at the end of the file too.
+        assert whitequark_dump("# x\r") == "tCOMMENT 0 4 # x\r|"
+        assert dump("# x\r") == "tCOMMENT 0 3 # x|"
+    }
+}
+
+priv fn third_of(src: str) -> str needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+    let f = file(src)
+    let tree = prism.parse(f.raw, .Latest)
+    let t = Tokens.whitequark(f, tree.node())
+    nth(t, 2)
+}
+
+test "whitequark: an embdoc at the end of the file" {
+    provide { prism.C, rn.tokens.lex.Lexer, std.sys.Host } {
+        // Without a final newline, Parser's range ends two characters past
+        // the end of the buffer.
+        assert third_of("x\n=begin\nfoo\n=end") == "tCOMMENT 2 19 =begin\nfoo\n=end"
+        let f = file("x\n=begin\nfoo\n=end")
+        let t = Tokens.new(f)
+        assert t.as_slice()[2].end == 17
+        // CRLF: raw offsets, still two past the end.
+        assert third_of("x\r\n=begin\r\nfoo\r\n=end") == "tCOMMENT 3 22 =begin\nfoo\n=end"
+        // With a final newline the range is the comment's.
+        assert third_of("x\n=begin\nfoo\n=end\n") == "tCOMMENT 2 18 =begin\nfoo\n=end\n"
+        assert third_of("x\r\n=begin\r\nfoo\r\n=end\r\n").starts_with("tCOMMENT 3 22 ")
+    }
+}
+
+test "whitequark: the newline before a comment at the end of the file" {
+    provide { prism.C, rn.tokens.lex.Lexer, std.sys.Host } {
+        // Parser's lookahead past comment lines needs a newline after each
+        // one: the deferred newline comes out before a comment that ends the
+        // file.
+        assert whitequark_starts("a\n# y") == "tIDENTIFIER 0|tNL 1|tCOMMENT 2|"
+        assert whitequark_starts("a\n# y\n  # z") == "tIDENTIFIER 0|tCOMMENT 2|tNL 1|tCOMMENT 8|"
+        // ... and before an =begin comment.
+        assert whitequark_starts("a\n# y\n=begin\n=end\n") == "tIDENTIFIER 0|tCOMMENT 2|tNL 1|tCOMMENT 6|"
+        // With a final newline it is deferred past the run.
+        assert whitequark_starts("a\n# y\n") == "tIDENTIFIER 0|tCOMMENT 2|tNL 1|"
+        // Prism-based tokens defer it past the run either way.
+        let f = file("a\n# y")
+        let t = Tokens.new(f)
+        assert t.as_slice()[1].kind == .tCOMMENT
+    }
+}
+
+priv fn from_rparen(src: str) -> str needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+    let all = whitequark_kinds(src)
+    let .Ok(at) = try all.find("tRPAREN") else { return "" }
+    all[at..].clone()
+}
+
+test "whitequark: a heredoc's empty lines do not stop the comment lookahead" {
+    provide { prism.C, rn.tokens.lex.Lexer, std.sys.Host } {
+        // The lexer resumes after the heredoc's body: an empty line inside it
+        // (in its text or in an interpolation) is not between the newline and
+        // the comment, so the newline still follows the comment.
+        assert from_rparen("foo(<<~X)\nx\n\ny\nX\n# c\n") == "tRPAREN tCOMMENT tNL"
+        assert from_rparen("foo(<<~X)\n#{a\n\n}\nX\n# c\n") == "tRPAREN tCOMMENT tNL"
+        // An empty line after the body does stop it.
+        assert from_rparen("foo(<<~X)\nx\n\nX\n\n# c\n") == "tRPAREN tNL tCOMMENT"
+    }
+}

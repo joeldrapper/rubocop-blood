@@ -1,0 +1,85 @@
+namespace rn.cops.layout_empty_lines
+
+pub const COP_NAME: str = "Layout/EmptyLines"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: .Some(.LayoutEmptyLines), status: .Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (23 offenses), 10 repo dirs src/default (264), TargetRubyVersion 2.7, 81 edge-case files (121) (CRLF, `\\r\\r\\n`, BOM, multibyte, binary, heredocs, `=begin`, `__END__`, directives, syntax errors), also under 2.7; no options. Upstream's `NoMethodError` (a heredoc on the last token's line holding `__END__` before blank lines in an interpolation) reproduced as a cop error." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutEmptyLines(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer } {
+    if !may_have_extra_lines(file.source.raw) { return [] }
+    let (offenses, raised) = check(file.source, file.tokens())
+    if raised {
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "NoMethodError", message: "undefined method `empty?' for nil" })
+    }
+    move offenses
+}
+
+/// `processed_source.raw_source.include?("\n\n\n")`, with CRLF read as LF.
+priv fn may_have_extra_lines(source: [u8]) -> bool {
+    let n = source.len()
+    let at = std.bytes.find_byte(source, 0, n, '\n')
+    while at < n {
+        let second = skip_break(source, at + 1)
+        if second > at + 1 && skip_break(source, second) > second { return true }
+        at = std.bytes.find_byte(source, at + 1, n, '\n')
+    }
+    false
+}
+
+/// Past the line break at `at`, or `at` if there is none.
+priv fn skip_break(source: [u8], at: u64) -> u64 {
+    if source[at..].starts_with(b"\n") { at + 1 } else if source[at..].starts_with(b"\r\n") { at + 2 } else { at }
+}
+
+/// The offenses among the lines between tokens, and whether upstream raises
+/// after adding them.
+priv fn check(source: rn.source.SourceFile, tokens: rn.tokens.Tokens) -> (Vec<rn.offense.Offense>, bool) {
+    let offenses: Vec<rn.offense.Offense> = []
+    let list = tokens.as_slice()
+    if list.is_empty() { return (move offenses, false) }
+    // Which 1-based lines a token starts on.
+    let has_token: Vec<bool> = Vec.filled(source.line_count() + 2, false)
+    for token in list { has_token[tokens.line(token)] = true }
+    let count = processed_line_count(source, tokens.line(list[list.len() - 1]))
+    let previous: u64 = 1
+    for line in 1..has_token.len() {
+        if !has_token[line] { continue }
+        if line > previous + 2 {
+            for extra in (previous + 1)..line {
+                // Upstream asks both lines, past the end of `lines` as well.
+                if extra - 2 >= count { return (move offenses, true) }
+                if !is_empty(source, extra - 2) { continue }
+                if extra - 1 >= count { return (move offenses, true) }
+                if is_empty(source, extra - 1) { offenses.push(offense(source, extra - 1)) }
+            }
+        }
+        previous = line
+    }
+    (move offenses, false)
+}
+
+/// `processed_source.lines.size`: `lines` stops at the first `__END__` at or
+/// after the last token's line, which can be one in a heredoc.
+priv fn processed_line_count(source: rn.source.SourceFile, last_token_line: u64) -> u64 {
+    let count = source.line_count()
+    for line in last_token_line..count {
+        if rn.cops.util.line_at(source, line) == b"__END__" { return line }
+    }
+    count
+}
+
+priv fn is_empty(source: rn.source.SourceFile, line: u64) -> bool { rn.cops.util.line_at(source, line).is_empty() }
+
+priv fn offense(source: rn.source.SourceFile, line: u64) -> rn.offense.Offense {
+    let begin = source.line_index().line_start(line)
+    let end = rn.cops.util.char_end(source.raw, begin)
+    rn.offense.Offense.new(COP_NAME, "Extra blank line detected.", begin, end).corrected_by([rn.offense.Edit.remove(begin, end)])
+}

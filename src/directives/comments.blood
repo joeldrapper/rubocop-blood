@@ -1,0 +1,56 @@
+/// The comment list RuboCop gets from its parser, from Prism's.
+///
+/// Upstream (both the Parser gem for target Ruby < 3.3 and Prism's
+/// translation layer for >= 3.3) lists every `#` comment, shebang and magic
+/// comments included, and every `=begin`/`=end` block as one comment that
+/// runs through the newline after `=end`. Nothing after `__END__` is a
+/// comment, and `#` inside strings and heredocs is not one. Prism agrees on
+/// all of that; the only adjustment is CRLF: Parser's source buffer turns
+/// every `\r\n` into `\n`, so a `#` comment never ends with `\r`, while
+/// Prism's (on raw bytes) may.
+///
+/// Files with syntax errors (upstream behaviour): the Parser gem returns the
+/// comments it lexed before the parser gave up, which is often only a
+/// prefix of the file, and none at all when the parser raises (e.g. a
+/// `RegexpError`); Prism's translation layer returns all of them. Only
+/// `Lint/Syntax` reports on such files and it can't be disabled by name, so
+/// this hardly matters (see `CommentConfig` for the one exception); this
+/// always returns Prism's full list.
+namespace rn.directives.comments
+
+/// Byte range of one comment in the file's raw bytes.
+@derive(Copy, Eq, Hash)
+pub struct Comment {
+    begin: u64
+    end: u64
+}
+
+pub fn Comment.text(comment: Comment, src: [u8]) -> [u8] from { src } { src[comment.begin..comment.end] }
+
+/// The comments of a parsed file, as Parser lists them: in source order, but
+/// for one in a heredoc, which comes before one after the heredoc's opening.
+pub fn comments(parse: prism.Tree) -> Vec<Comment> {
+    [comment_of(parse.source(), record) for record in parse.comment_list]
+}
+
+/// The `i`th of them.
+pub fn at(parse: prism.Tree, i: u64) -> Comment { comment_of(parse.source(), parse.comment_list[i]) }
+
+priv fn comment_of(src: [u8], record: prism.CommentRecord) -> Comment {
+    let begin = record.start.to_u64()
+    let end = begin + record.len.to_u64()
+    if record.kind == .InlineComment && end > begin && src[end - 1] == '\r' && end < src.len() && src[end] == '\n' { end -= 1 }
+    Comment { begin, end }
+}
+
+/// The comment that starts on the 0-based `line`, if there is one.
+pub fn on_line(parse: prism.Tree, lines: rn.source.LineIndex, line: u64) -> Option<Comment> {
+    if line >= lines.line_count() { return .None }
+    let src = parse.source()
+    let begin = lines.line_start(line)
+    let end = std.bytes.find_byte(src, begin, src.len(), '\n')
+    // Most lines have none, which is cheap to tell.
+    if std.bytes.find_byte(src, begin, end, '#') == end && !src[begin..end].starts_with(b"=begin") { return .None }
+    let record = parse.comment_list.find({ record => record.start.to_u64() >= begin && record.start.to_u64() < end })?
+    .Some(comment_of(src, record))
+}

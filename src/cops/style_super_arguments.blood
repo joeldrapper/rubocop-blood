@@ -1,0 +1,270 @@
+namespace rn.cops.style_super_arguments
+
+pub const COP_NAME: str = "Style/SuperArguments"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.StyleSuperArguments), notes: "0 diffs incl. -a/-A corrections (pending cop, run with --only; no options): spec corpus (g01-g03), 5 repos src/default, rubocop spec suite, edge cases at TargetRubyVersion 2.7 and 3.4 (anonymous `*`/`**`/`&`/`...` and leading-arg `...`, shorthand hashes, literal/numblock/itblock blocks on super, super in blocks/lambdas/define_method/instance_exec, nested super blocks, block-arg reassignment via ||=/+=/for/rescue/patterns, mlhs params, endless defs, heredoc args, CRLF, Latin-1, Shift_JIS, binary)" }
+
+const MSG: str = "Call `super` without arguments and parentheses when the signature is identical."
+const MSG_INLINE_BLOCK: str = "Call `super` without arguments and parentheses when all positional and keyword arguments are forwarded."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleSuperArguments(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for found in check(file.source.raw, file.nodes()) {
+        match found {
+            .Offense(offense) => offenses.push(offense.clone())
+            .Raised { at, method } => {
+                let (line, column) = file.source.line_index().line_col(at)
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `${method}' for nil" })
+            }
+        }
+    }
+    move offenses
+}
+
+/// What upstream makes of a `super`.
+enum Found {
+    Offense(rn.offense.Offense)
+    /// It asks a missing argument for `method`.
+    Raised { at: u64, method: str }
+}
+
+priv fn check(source: [u8], nodes: rn.cops.nodes.NodeIndex) -> Vec<Found> needs { std.sys.Env } {
+    let all: Vec<Found> = []
+    for id in nodes.ids_of(.SuperNode) {
+        let .Some(call) = nodes.node(id).as_super_node() else { continue }
+        if enclosing_def(source, nodes, call) is .Some(method) && check_super(nodes, call, method) is .Some(found) { all.push(move found) }
+    }
+    move all
+}
+
+/// `find_def_node`: the method that the `super` is in. A block hides it, unless
+/// the call that the block belongs to holds an equal `super`.
+priv fn enclosing_def(source: [u8], nodes: rn.cops.nodes.NodeIndex, call: prism.SuperNode) -> Option<prism.DefNode> needs { std.sys.Env } {
+    for id in nodes.ancestors(call.as_node().index()) {
+        let ancestor = nodes.node(id)
+        match ancestor.kind() {
+            .DefNode => return ancestor.as_def_node()
+            .LambdaNode => return .None
+            .BlockNode => if !sends_to_super(source, nodes, nodes.parent(id)?, id, call) { return .None }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// `block_sends_to_super?` of the block `block` of `owner`, whose receiver and
+/// arguments come before it.
+priv fn sends_to_super(source: [u8], nodes: rn.cops.nodes.NodeIndex, owner: u32, block: u32, call: prism.SuperNode) -> bool needs { std.sys.Env } {
+    for id in owner..block {
+        if nodes.node(id).as_super_node() is .Some(other) && has_equal_arguments(source, other, call) { return true }
+    }
+    false
+}
+
+priv fn has_equal_arguments(source: [u8], left: prism.SuperNode, right: prism.SuperNode) -> bool needs { std.sys.Env } {
+    let ours = rn.cops.util.parser_eq.parser_args(left.arguments(), left.block())
+    let theirs = rn.cops.util.parser_eq.parser_args(right.arguments(), right.block())
+    if ours.len() != theirs.len() { return false }
+    for i in 0..ours.len() {
+        if rn.cops.util.parser_eq.parser_sexp(source, ours[i]) != rn.cops.util.parser_eq.parser_sexp(source, theirs[i]) { return false }
+    }
+    true
+}
+
+priv fn check_super(nodes: rn.cops.nodes.NodeIndex, call: prism.SuperNode, method: prism.DefNode) -> Option<Found> {
+    let parameters: Vec<Parameter> = []
+    if method.parameters() is .Some(list) {
+        if destructures(list) { return .None }
+        parameters = argument_list(nodes, list)
+    }
+    let arguments = super_arguments(call)
+    let has_block = has_literal_block(nodes, call)
+    let ignores_block = has_block && parameters.any({ parameter => parameter is .Block(_) })
+    if parameters.len() != arguments.len() + (if ignores_block { 1u64 } else { 0u64 }) { return .None }
+    for i in 0..parameters.len() {
+        if has_block && parameters[i] is .Block(_) { continue }
+        // A `&b` in a default value counts as the block of the method, so the
+        // last parameter is compared with `nil`.
+        if i == arguments.len() { return .Some(.Raised { at: call.location().start(), method: parameters[i].asks()? }) }
+        if !is_forwarded(nodes, method, parameters[i], arguments[i]) { return .None }
+    }
+    let message = if parameters.len() == arguments.len() { MSG } else { MSG_INLINE_BLOCK }
+    let (begin, end) = (call.location().start(), super_end(call))
+    .Some(.Offense(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by([rn.offense.Edit.replace(begin, end, b"super".to_vec())])))
+}
+
+/// Whether a parameter of the method itself is a `(a, b)`.
+priv fn destructures(parameters: prism.ParametersNode) -> bool {
+    for parameter in parameters.requireds().iter() { if parameter.kind() == .MultiTargetNode { return true } }
+    for parameter in parameters.posts().iter() { if parameter.kind() == .MultiTargetNode { return true } }
+    false
+}
+
+@derive(Copy)
+enum Parameter {
+    Positional([u8])
+    Rest(Option<[u8]>)
+    Keyword([u8])
+    KeywordRest(Option<[u8]>)
+    Block(Option<[u8]>)
+    /// `...`
+    Forward
+    /// A block-local variable.
+    Shadow
+}
+
+/// The first method that upstream calls on the argument to compare the
+/// parameter with, if it looks at the argument at all.
+priv fn Parameter.asks(parameter: Parameter) -> Option<str> {
+    match parameter {
+        .Positional(_) => .Some("lvar_type?")
+        .Rest(name) => .Some(if name.is_some() { "splat_type?" } else { "forwarded_restarg_type?" })
+        .Keyword(_) => .Some("pair_type?")
+        .KeywordRest(name) => .Some(if name.is_some() { "kwsplat_type?" } else { "forwarded_kwrestarg_type?" })
+        .Forward => .Some("forwarded_args_type?")
+        .Block(_) | .Shadow => .None
+    }
+}
+
+/// `def_node.argument_list`, which upstream collects from all descendants: the
+/// parameters of a block in a default value are among them.
+priv fn argument_list(nodes: rn.cops.nodes.NodeIndex, parameters: prism.ParametersNode) -> Vec<Parameter> {
+    let list: Vec<Parameter> = []
+    let root = parameters.as_node()
+    for id in root.index()..root.end() {
+        if parameter_at(nodes, id) is .Some(parameter) { list.push(parameter) }
+    }
+    move list
+}
+
+priv fn parameter_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Parameter> {
+    let node = nodes.node(id)
+    match node.kind() {
+        .RequiredParameterNode => {
+            // The name of the `*b` in `(a, *b)`.
+            if nodes.kind(nodes.parent(id)?) == .SplatNode { return .None }
+            .Some(.Positional(node.as_required_parameter_node()?.name().as_slice()))
+        }
+        .SplatNode => {
+            if !is_in_destructuring(nodes, id) { return .None }
+            let name = node.as_splat_node()?.expression()
+            .Some(.Rest(if name is .Some(name) { .Some(name.as_required_parameter_node()?.name().as_slice()) } else { .None }))
+        }
+        .OptionalParameterNode => .Some(.Positional(node.as_optional_parameter_node()?.name().as_slice()))
+        .RestParameterNode => .Some(.Rest(name_of(node.as_rest_parameter_node()?.name())))
+        .RequiredKeywordParameterNode => .Some(.Keyword(node.as_required_keyword_parameter_node()?.name().as_slice()))
+        .OptionalKeywordParameterNode => .Some(.Keyword(node.as_optional_keyword_parameter_node()?.name().as_slice()))
+        .KeywordRestParameterNode => .Some(.KeywordRest(name_of(node.as_keyword_rest_parameter_node()?.name())))
+        .BlockParameterNode => .Some(.Block(name_of(node.as_block_parameter_node()?.name())))
+        .ForwardingParameterNode => .Some(.Forward)
+        .BlockLocalVariableNode => .Some(.Shadow)
+        _ => .None
+    }
+}
+
+priv fn name_of(name: Option<prism.ConstantId>) -> Option<[u8]> { .Some(name?.as_slice()) }
+
+/// Whether a `*` is of a parameter like `(a, *b)`, not of an assignment.
+priv fn is_in_destructuring(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let parent = nodes.parent(id)
+    while parent is .Some(target) && nodes.kind(target) == .MultiTargetNode { parent = nodes.parent(target) }
+    parent is .Some(list) && nodes.kind(list) == .ParametersNode
+}
+
+/// The arguments with those of a hash without braces (`preprocess_super_args`)
+/// and the `&block`.
+priv fn super_arguments(call: prism.SuperNode) -> Vec<prism.Node> {
+    let list: Vec<prism.Node> = []
+    for argument in rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) {
+        if argument.as_keyword_hash_node() is .Some(hash) {
+            for element in hash.elements().iter() { list.push(element) }
+        } else {
+            list.push(argument)
+        }
+    }
+    move list
+}
+
+/// `block_sends_to_super?(super_node)`, which also holds for a `super` that is
+/// all the body of a block, as the method is only found through a block that
+/// sends to an equal one.
+priv fn has_literal_block(nodes: rn.cops.nodes.NodeIndex, call: prism.SuperNode) -> bool {
+    if call.block() is .Some(block) && block.kind() == .BlockNode { return true }
+    let .Some(parent) = nodes.parent_node(call.as_node().index()) else { return false }
+    parent.as_statements_node() is .Some(body) && body.body().len() == 1
+        && nodes.parent_node(parent.index()) is .Some(owner) && owner.kind() == .BlockNode
+}
+
+/// The end of Parser's `super` node, which has no literal block.
+priv fn super_end(call: prism.SuperNode) -> u64 {
+    if call.rparen_loc() is .Some(paren) { return paren.end() }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return block.location().end() }
+    if call.arguments() is .Some(arguments) { return arguments.location().end() }
+    call.keyword_loc().end()
+}
+
+/// Whether the argument passes on the parameter.
+priv fn is_forwarded(nodes: rn.cops.nodes.NodeIndex, method: prism.DefNode, parameter: Parameter, argument: prism.Node) -> bool {
+    match parameter {
+        .Positional(name) => rn.cops.util.block_parameter.reads(argument, name)
+        .Rest(name) => argument.as_splat_node() is .Some(splat) && is_named(splat.expression(), name)
+        .Keyword(name) => argument.as_assoc_node() is .Some(pair) && is_label(pair.key(), name) && rn.cops.util.block_parameter.reads(written_out(pair.value()), name)
+        .KeywordRest(name) => argument.as_assoc_splat_node() is .Some(splat) && is_named(splat.value(), name)
+        .Block(name) => argument.as_block_argument_node() is .Some(pass) && passes_block(nodes, method, pass, name)
+        .Forward => argument.kind() == .ForwardingArgumentsNode
+        .Shadow => false
+    }
+}
+
+/// Whether the variable has the name, or both are left out.
+priv fn is_named(variable: Option<prism.Node>, name: Option<[u8]>) -> bool {
+    let .Some(name) = name else { return variable.is_none() }
+    variable is .Some(variable) && rn.cops.util.block_parameter.reads(variable, name)
+}
+
+/// Whether the key is written `name:`.
+priv fn is_label(key: prism.Node, name: [u8]) -> bool {
+    key.as_symbol_node() is .Some(symbol) && symbol.opening_loc().is_none()
+        && symbol.closing_loc() is .Some(closing) && closing.as_slice() == b":" && symbol.content_loc().as_slice() == name
+}
+
+/// The value that a pair like `name:` stands for.
+priv fn written_out(value: prism.Node) -> prism.Node { if value.as_implicit_node() is .Some(implicit) { implicit.value() } else { value } }
+
+/// Whether `&expression` passes the block parameter. Upstream compares the name
+/// with `block_pass.children.first.children.first`, which `&:name` has too, and
+/// which for an anonymous block is `nil` as it is for any expression that lacks
+/// a first child.
+priv fn passes_block(nodes: rn.cops.nodes.NodeIndex, method: prism.DefNode, pass: prism.BlockArgumentNode, name: Option<[u8]>) -> bool {
+    let .Some(expression) = pass.expression() else { return name.is_none() }
+    let .Some(name) = name else { return has_no_first_child(expression) }
+    let has_name = rn.cops.util.block_parameter.reads(expression, name) || expression.as_symbol_node() is .Some(symbol) && symbol.unescaped() == name
+    has_name && !is_reassigned(nodes, method.as_node(), name)
+}
+
+/// Whether the first child of Parser's node is `nil` or missing.
+priv fn has_no_first_child(node: prism.Node) -> bool {
+    match node.kind() {
+        .CallNode => node.as_call_node() is .Some(call) && call.receiver().is_none() && call.block().is_none()
+        .ConstantReadNode | .SelfNode | .NilNode | .TrueNode | .FalseNode => true
+        .ForwardingSuperNode | .YieldNode | .ArrayNode | .HashNode | .ParenthesesNode => node.end() == node.index() + 1
+        _ => false
+    }
+}
+
+/// `block_reassigned?`
+priv fn is_reassigned(nodes: rn.cops.nodes.NodeIndex, method: prism.Node, name: [u8]) -> bool {
+    for id in method.index()..method.end() {
+        if rn.cops.util.variable_assignment.local(nodes, id) is .Some(assigned) && assigned == name { return true }
+    }
+    false
+}

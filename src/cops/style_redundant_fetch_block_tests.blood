@@ -1,0 +1,123 @@
+namespace rn.cops.style_redundant_fetch_block
+
+priv const RUBY_34: str = "AllCops:\n  TargetRubyVersion: 3.4\n"
+
+priv const RUBY_32: str = "AllCops:\n  TargetRubyVersion: 3.2\n"
+
+/// The source and message of each offense.
+priv fn run(src: str, yml: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let found = rn.testing.run_cop(yml, COP_NAME, src)
+    rn.offense.sort(mut found.offenses)
+    [(src[o.begin..o.end].clone(), o.message.clone()) for o in found.offenses]
+}
+
+priv fn count(src: str, yml: str) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } { run(src, yml).len() }
+
+/// The number of offenses for a block that returns `body` in a file with frozen strings.
+priv fn count_frozen(body: str) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    count("# frozen_string_literal: true\nh.fetch(:k) { ${body}", RUBY_34)
+}
+
+priv fn setting(comment: str) -> Option<str> needs { rx.Cache } { rn.cops.util.magic_comment.MagicComment.parse(comment).frozen_string_literal() }
+
+test "magic comments" {
+    provide { rx.Cache } {
+        assert setting("# frozen_string_literal: true") == .Some("true")
+        assert setting("  #  Frozen-String_LITERAL:  TRUE  ") == .Some("TRUE")
+        assert setting("# frozen_string_literal: yes") == .Some("yes")
+        assert setting("# frozen_string_literal: true # x") == .None
+        assert setting("# frozen_string_literal:") == .None
+        assert setting("x # frozen_string_literal: true") == .None
+        assert setting("# -*- coding: utf-8; frozen_string_literal: TRUE -*-") == .Some("true")
+        assert setting("# -*- Frozen_string_literal: true -*-") == .None
+        assert setting("# vim: frozen_string_literal: true") == .None
+        assert setting("# frozen_ſtring_literal: true") == .Some("true")
+    }
+}
+
+test "emacs" {
+    provide { rx.Cache } {
+        assert rn.cops.util.magic_comment.MagicComment.parse("-*- a -*-").tokens == ["a"]
+        assert rn.cops.util.magic_comment.MagicComment.parse("-*--*-").format == .Simple
+        assert rn.cops.util.magic_comment.MagicComment.parse("-*-a-*-b-*-").tokens == ["a-*-b"]
+        assert rn.cops.util.magic_comment.MagicComment.parse("x").format == .Simple
+    }
+}
+
+test "literals" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let r = run("h.fetch(:k) { 5 }\nh&.fetch(:k) do end\n", RUBY_34)
+        assert r == [("fetch(:k) { 5 }", "Use `fetch(:k, 5)` instead of `fetch(:k) { 5 }`."), ("fetch(:k) do end", "Use `fetch(:k, nil)` instead of `fetch(:k) {}`.")]
+        assert count("h.fetch(:k) { || -1r }", RUBY_34) == 1
+        assert count("h.fetch(:k) { |;a| 1 }", RUBY_34) == 0
+        assert count("h.fetch(:k) { _1 }", RUBY_34) == 0
+        assert count("h.fetch(:k) { 1; 2 }", RUBY_34) == 0
+        assert count("h.fetch(:k) { (1) }", RUBY_34) == 0
+        assert count("h.fetch(:k, 1) { 1 }", RUBY_34) == 0
+        assert count("h.fetch { 1 }", RUBY_34) == 0
+        assert count("h.fetch(:k) { - 1 }", RUBY_34) == 0
+        assert count("h.fetch(:k) { - 1 }", RUBY_32) == 1
+        assert count("h.fetch(:k) { :a }", RUBY_34) == 1
+        assert count("h.fetch(:k) { :\"a\" }", RUBY_34) == 1
+        assert count("h.fetch(:k) { :\"\" }", RUBY_34) == 0
+        assert count("h.fetch(:k) { :'a\nb' }", RUBY_34) == 0
+        assert count("h.fetch(:k) { :\"a\\\nb\" }", RUBY_34) == 1
+        assert count("h.fetch(:k) { :'a\\\nb' }", RUBY_34) == 0
+        assert count("h.fetch(:k) { %s() }", RUBY_34) == 0
+        assert count("h.fetch(:k) { %s(a\n) }", RUBY_34) == 1
+        assert count("h.fetch(:k) { :\"#{a}\" }", RUBY_34) == 0
+        assert count("h.fetch(:k) { __LINE__ }", RUBY_34) == 1
+    }
+}
+
+test "skipped receivers and arguments" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert count("Rails.cache.fetch(:k) { 1 }", RUBY_34) == 0
+        assert count("::Rails.cache.fetch(:k) { 1 }", RUBY_34) == 0
+        assert count("Rails&.cache.fetch(:k) { 1 }", RUBY_34) == 1
+        assert count("Rails.cache(1).fetch(:k) { 1 }", RUBY_34) == 1
+        assert count("h.fetch(*a) { 1 }", RUBY_34) == 0
+        assert count("h.fetch(**a) { 1 }", RUBY_34) == 0
+        assert count("h.fetch(a: 1) { 1 }", RUBY_34) == 0
+        assert count("h.fetch({ a: 1 }) { 1 }", RUBY_34) == 1
+    }
+}
+
+test "constants" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let safe: str = "AllCops:\n  TargetRubyVersion: 3.4\nStyle/RedundantFetchBlock:\n  SafeForConstants: true\n"
+        assert count("h.fetch(:k) { A }", RUBY_34) == 0
+        assert count("h.fetch(:k) { A::B }", safe) == 1
+        assert count("h.fetch(:k) { __ENCODING__ }", safe) == 1
+    }
+}
+
+test "strings" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let fsl: str = "# frozen_string_literal: true\nh.fetch(:k) { 'a' }\n"
+        assert count(fsl, RUBY_34) == 1
+        assert count("h.fetch(:k) { 'a' }\n", RUBY_34) == 0
+        assert count("# frozen_string_literal: false\nh.fetch(:k) { 'a' }\n", RUBY_34) == 0
+        let by_default: str = "AllCops:\n  TargetRubyVersion: 3.4\n  StringLiteralsFrozenByDefault: true\n"
+        assert count("h.fetch(:k) { 'a' }\n", by_default) == 1
+        assert count("# frozen_string_literal: no\nh.fetch(:k) { 'a' }\n", by_default) == 0
+        assert count_frozen("?a }") == 1
+        assert count_frozen("__FILE__ }") == 1
+        assert count_frozen("\"\" }") == 1
+        assert count_frozen("'a\n' }") == 1
+        assert count_frozen("'a\nb' }") == 0
+        assert count_frozen("\"a\\\nb\" }") == 1
+        assert count_frozen("'a\\\nb' }") == 0
+        assert count_frozen("%q(a\nb) }") == 0
+        assert count_frozen("<<~X }\nX\n") == 0
+        assert count_frozen("<<X }\nX\n") == 0
+        assert count_frozen("<<~X }\n\nX\n") == 1
+        assert count_frozen("<<-X }\n\nX\n") == 1
+        assert count_frozen("<<-X }\n a\nX\n") == 1
+        assert count_frozen("<<'X' }\n a\\\n b\nX\n") == 0
+        assert count_frozen("<<~X }\n  a\\\n  b\nX\n") == 1
+        assert count_frozen("<<~X }\n  a\n\n  b\nX\n") == 0
+        assert count_frozen("\"#{a}\" }") == 0
+        assert count_frozen("'a' 'b' }") == 0
+    }
+}

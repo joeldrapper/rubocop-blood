@@ -1,0 +1,270 @@
+namespace rn.cops.lint_constant_reassignment
+
+pub const COP_NAME: str = "Lint/ConstantReassignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintConstantReassignment), notes: "Parser ancestors rebuilt over Prism (simple assignment, unconditional class/module, namespaces, remove_const); UseProjectIndex goes to the bridge. 0 diffs: spec corpus (27), 5 repos own+default (14; src/rubocop-rspec sets UseProjectIndex, so bridged, and also run natively with it off), default repos at Ruby 3.4 and 3.3 parser_prism, ~440 edge files (contexts, op-assign, masgn/splat, ::Const and nested/compact/absolute namespaces, self::, dynamic paths, remove_const sym/str/dstr/heredoc/self/csend/block-pass/blocks, CRLF, BOM, EUC-JP/Shift_JIS/Latin-1) at default 2.7, 2.7, 3.4, 3.4 and 3.3 parser_prism, plus UseProjectIndex bridged; native-confirmed with RUBOCOP_NATIVE_WORKER=/nonexistent.rb" }
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    if config.is_on_for_all_cops("UseProjectIndex") { return .Err("AllCops: UseProjectIndex") }
+    .Ok(.LintConstantReassignment(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    check(file.source, file.nodes())
+}
+
+/// The definitions seen so far, and what redefines one.
+struct Walk {
+    definitions: Set<str>
+    offenses: Vec<rn.offense.Offense>
+}
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let walk = Walk { definitions: Set.new(), offenses: [] }
+    for id in nodes.ids_of_any([.ClassNode, .ModuleNode, .ConstantWriteNode, .ConstantPathWriteNode, .ConstantTargetNode, .ConstantPathTargetNode, .CallNode]) {
+        let node = nodes.node(id)
+        match node.kind() {
+            .CallNode => {
+                let .Some(call) = node.as_call_node() else { continue }
+                if call.name().as_slice() == b"remove_const" { walk.remove_const(call, enclosing_names(nodes, id, source), source) }
+            }
+            .ClassNode | .ModuleNode => walk.scope_definition(nodes, id, source)
+            _ => {
+                if is_simple_assignment(nodes, id) { walk.casgn(node, enclosing_names(nodes, id, source), source) }
+            }
+        }
+    }
+    move walk.offenses
+}
+
+/// What a Prism node is as a Parser ancestor.
+@derive(Copy)
+enum Role {
+    /// No Parser node (or one that changes nothing here).
+    Transparent
+    /// `begin`: allowed by both predicates.
+    Begin
+    /// `class`/`module`.
+    Scope
+    /// Literal, `casgn`, `masgn`, `mlhs`, `send :freeze`: simple only.
+    SimpleOnly
+    Other
+}
+
+priv fn role(node: prism.Node) -> Role {
+    match node.kind() {
+        .ProgramNode | .StatementsNode | .ArgumentsNode | .ElseNode | .ShareableConstantNode => .Transparent
+        .ParenthesesNode | .EmbeddedStatementsNode => .Begin
+        .ClassNode | .ModuleNode => .Scope
+        .ArrayNode | .HashNode | .KeywordHashNode | .RangeNode => .SimpleOnly
+        .InterpolatedStringNode | .InterpolatedSymbolNode | .InterpolatedXStringNode | .InterpolatedRegularExpressionNode => .SimpleOnly
+        .ConstantWriteNode | .ConstantPathWriteNode | .ConstantPathTargetNode | .MultiWriteNode | .MultiTargetNode => .SimpleOnly
+        .CallNode => if is_freeze(node) { .SimpleOnly } else { .Other }
+        _ => .Other
+    }
+}
+
+priv fn is_freeze(node: prism.Node) -> bool {
+    node.as_call_node() is .Some(call) && call.name().as_slice() == b"freeze" && !call.is_safe_navigation() &&
+        rn.shapes.literal_block(call).is_none()
+}
+
+/// `simple_assignment?`: every ancestor up to the nearest `class`/`module` is
+/// allowed.
+priv fn is_simple_assignment(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    for ancestor in nodes.ancestors(id) {
+        if !nodes.entered(ancestor) { continue }
+        match role(nodes.node(ancestor)) {
+            .Scope => return true
+            .Other => return false
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether every ancestor is a `begin`, `class` or `module`.
+priv fn is_unconditional(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    for ancestor in nodes.ancestors(id) {
+        if !nodes.entered(ancestor) { continue }
+        match role(nodes.node(ancestor)) {
+            .SimpleOnly | .Other => return false
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The identifier of a `class`/`module`.
+priv fn identifier_of(node: prism.Node) -> Option<prism.Node> {
+    if node.as_class_node() is .Some(class) { return .Some(class.constant_path()) }
+    .Some(node.as_module_node()?.constant_path())
+}
+
+/// `ancestor_namespaces` of the node: those of its enclosing `class`/`module`
+/// nodes, outermost first. (An identifier or superclass is inside its node.)
+priv fn enclosing_names(nodes: rn.cops.nodes.NodeIndex, id: u32, source: rn.source.SourceFile) -> Vec<str> {
+    let ancestors = nodes.ancestors(id)
+    let names: Vec<str> = []
+    for i in 0..ancestors.len() {
+        if identifier_of(nodes.node(ancestors[ancestors.len() - 1 - i])) is .Some(identifier) {
+            let _ = append_namespaces(mut names, identifier, source)
+        }
+    }
+    move names
+}
+
+/// A constant's path (`ConstantNode#each_path`).
+struct Path {
+    /// Starts at the `cbase`.
+    absolute: bool
+    /// Made of constants and `self` only.
+    fixed: bool
+    names: Vec<str>
+}
+
+priv fn Path.new() -> Path { Path { absolute: false, fixed: true, names: [] } }
+
+/// The path of a namespace node, outermost first.
+priv fn Path.add(mut path: Path, scope: prism.Node, source: rn.source.SourceFile) {
+    if scope.as_constant_read_node() is .Some(constant) {
+        path.names.push(text(source, constant.name().as_slice()))
+    } else if scope.as_constant_path_node() is .Some(constant) {
+        match constant.parent() {
+            .Some(parent) => path.add(parent, source)
+            .None => path.absolute = true
+        }
+        path.names.push(name_of(constant.name(), source))
+    } else if scope.kind() != .SelfNode {
+        // Anything else ends the path.
+        path.fixed = false
+    }
+}
+
+priv fn text(source: rn.source.SourceFile, bytes: [u8]) -> str { source.decode_bytes(bytes).clone() }
+
+priv fn name_of(name: Option<prism.ConstantId>, source: rn.source.SourceFile) -> str {
+    match name {
+        .Some(name) => text(source, name.as_slice())
+        .None => ""
+    }
+}
+
+priv fn qualified(outer: [str], constant: str) -> str {
+    let key = ""
+    for name in outer {
+        key.push("::")
+        key.push(name)
+    }
+    key.push("::")
+    key.push(constant)
+    move key
+}
+
+/// `append_namespaces` for a `class`/`module` identifier.
+priv fn append_namespaces(mut namespaces: Vec<str>, identifier: prism.Node, source: rn.source.SourceFile) -> bool {
+    let path = Path.new()
+    let short = if identifier.as_constant_read_node() is .Some(constant) {
+        text(source, constant.name().as_slice())
+    } else if identifier.as_constant_path_node() is .Some(constant) {
+        match constant.parent() {
+            .Some(parent) => path.add(parent, source)
+            .None => path.absolute = true
+        }
+        name_of(constant.name(), source)
+    } else {
+        // Not a constant (only in code Prism rejects).
+        return false
+    }
+    if path.absolute { namespaces.clear() }
+    for name in path.names { namespaces.push(name.clone()) }
+    namespaces.push(move short)
+    true
+}
+
+/// `on_class`/`on_module`.
+priv fn Walk.scope_definition(mut walk: Walk, nodes: rn.cops.nodes.NodeIndex, id: u32, source: rn.source.SourceFile) {
+    let .Some(identifier) = identifier_of(nodes.node(id)) else { return }
+    if !is_unconditional(nodes, id) { return }
+    let names = enclosing_names(nodes, id, source)
+    if append_namespaces(mut names, identifier, source) {
+        let last = names.len() - 1
+        let _ = walk.definitions.insert(qualified(names[..last], names[last]))
+    }
+}
+
+/// `on_casgn`: a constant write or target.
+priv fn Walk.casgn(mut walk: Walk, node: prism.Node, namespaces: Vec<str>, source: rn.source.SourceFile) {
+    let path = Path.new()
+    // The source of the namespace, when there is one.
+    let written_scope: Option<prism.Location> = .None
+    let short = if node.as_constant_write_node() is .Some(write) {
+        text(source, write.name().as_slice())
+    } else if node.as_constant_target_node() is .Some(target) {
+        text(source, target.name().as_slice())
+    } else {
+        let (parent, name) = if node.as_constant_path_write_node() is .Some(write) {
+            let target = write.target()
+            (target.parent(), name_of(target.name(), source))
+        } else {
+            let .Some(target) = node.as_constant_path_target_node() else { return }
+            (target.parent(), name_of(target.name(), source))
+        }
+        match parent {
+            .Some(parent) => {
+                written_scope = .Some(parent.location())
+                path.add(parent, source)
+            }
+            .None => path.absolute = true
+        }
+        move name
+    }
+    if !path.fixed { return }
+    let key: str = if path.absolute {
+        // `"#{namespace}::#{name}"` with the namespace's source when it is a
+        // `const`, nothing when it is the `cbase`.
+        let written: str = if path.names.is_empty() {
+            ""
+        } else {
+            let .Some(location) = written_scope else { return }
+            source.text(location.start(), location.end()).clone()
+        }
+        "${written}::${short}"
+    } else {
+        let all = namespaces.clone()
+        for name in path.names { all.push(name.clone()) }
+        qualified(all, short)
+    }
+    if walk.definitions.contains(key) {
+        let display = path.names.clone()
+        display.push(move short)
+        let location = node.location()
+        let message = "Constant `${std.text.join(display, "::")}` is already assigned in this namespace."
+        let offense = rn.offense.Offense.warning(COP_NAME, move message, location.start(), location.end())
+        walk.offenses.push(offense)
+        return
+    }
+    let _ = walk.definitions.insert(move key)
+}
+
+/// `on_send` for `remove_const`.
+priv fn Walk.remove_const(mut walk: Walk, call: prism.CallNode, namespaces: Vec<str>, source: rn.source.SourceFile) needs { std.sys.Env } {
+    if call.is_safe_navigation() || namespaces.is_empty() { return }
+    if call.receiver() is .Some(receiver) && receiver.kind() != .SelfNode { return }
+    if rn.cops.util.arguments.block_pass(call).is_some() { return }
+    let .Some(arguments) = call.arguments() else { return }
+    if arguments.arguments().len() != 1 { return }
+    let argument = arguments.arguments().at(0)
+    let value = if argument.as_symbol_node() is .Some(symbol) {
+        symbol.unescaped()
+    } else {
+        let .Some(string) = argument.as_string_node() else { return }
+        // A string literal spanning lines is a `dstr` in Parser.
+        if !std.bytes.starts_with(rn.cops.util.parser_eq.parser_sexp(source.raw, argument), b"(str") { return }
+        string.unescaped()
+    }
+    let _ = walk.definitions.remove(qualified(namespaces, text(source, value)))
+}

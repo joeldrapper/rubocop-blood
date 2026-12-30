@@ -1,0 +1,55 @@
+namespace rn.cops.style_nested_parenthesized_calls
+
+priv fn offenses_in(src: str, allowed: [str]) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let result = prism.parse_latest(src)
+    assert result.errors().is_empty()
+    let file = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let methods = [std.bytes.of_str(name) for name in allowed]
+    check(file, rn.cops.nodes.NodeIndex.build(result.node()), methods)
+}
+
+/// (offense source, corrected source) for each offense.
+priv fn run(src: str, allowed: [str]) -> Vec<(str, str)> needs { prism.C, std.sys.Env } {
+    let offenses = offenses_in(src, allowed)
+    offenses.sort_by_key { o => o.begin }
+    let found: Vec<(str, str)> = []
+    for o in offenses {
+        if o.corrector is .Some(corrector) { found.push((src[o.begin..o.end].clone(), std.text.from_utf8_lossy(corrector.rewrite(src)))) }
+    }
+    move found
+}
+
+test "registers and corrects" {
+    provide { prism.C, std.sys.Host } {
+        let c = ["be"]
+        assert run("puts(compute something)\n", c) == [("compute something", "puts(compute(something))\n")]
+        assert run("puts(receiver&.compute something)\n", c) == [("receiver&.compute something", "puts(receiver&.compute(something))\n")]
+        assert run("puts(nex \\\n     5)\n", c) == [("nex \\\n     5", "puts(nex(5))\n")]
+        assert run("foo(bar x, &b)\n", c) == [("bar x, &b", "foo(bar(x, &b))\n")]
+        assert run("foo(bar\"x\")\n", c) == [("bar\"x\"", "foo(bar(\"x\"))\n")]
+    }
+}
+
+test "allowed cases" {
+    provide { prism.C, std.sys.Host } {
+        let c = ["be"]
+        for src in ["puts 1, 2", "puts", "puts(compute(something))", "puts(compute)", "method(obj[1])", "method(block_taker { another_method 1 })", "expect(obj).to(be true)", "expect(object1.attr = 1).to eq 1", "foo[bar baz]", "foo(a + b)"] {
+            assert run(src, c).is_empty()
+        }
+        // Not allowed: the parent or the nested call has two arguments.
+        assert run("expect(obj).to(be x, y)", c).len() == 1
+        assert run("expect(obj).to(be x, &b)", c).len() == 1
+    }
+}
+
+test "crlf continuation" {
+    provide { prism.C, std.sys.Host } {
+        let src = "puts(nex \\\r\n  5)\r\n"
+        let offs = offenses_in(src, [])
+        assert offs.len() == 1
+        assert offs[0].message == "Add parentheses to nested method call `nex \\\n  5`."
+        let reps = rn.testing.some(offs[0].corrector.clone()).as_replacements()
+        assert reps[0] == (8, 14, b"(".to_vec())
+        assert reps[1] == (15, 15, b")".to_vec())
+    }
+}

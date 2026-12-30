@@ -1,0 +1,45 @@
+namespace rn.cops.style_map_into_array
+
+priv fn run(src: str) -> Vec<rn.offense.Offense> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let run = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n", COP_NAME, src)
+    assert(run.errors.is_empty())
+    run.offenses.clone()
+}
+
+priv fn corrected(src: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let offenses = run(src)
+    assert(offenses.len()) == 1
+    match offenses[0].corrector {
+        .Some(corrector) => std.text.from_utf8_lossy(corrector.rewrite(src))
+        .None => "no correction"
+    }
+}
+
+test "offenses" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert(run("dest = []\nsrc.each { |e| dest << e * 2 }\ndest\n").len()) == 1
+        assert(run("dest = []\nsrc.each { |e| dest << e; puts e }\n").len()) == 0
+        assert(run("dest = [1]\nsrc.each { |e| dest << e }\n").len()) == 0
+        assert(run("dest = []\nsrc.each { |e| dest << dest }\n").len()) == 0
+        assert(run("dest = []\nsrc&.each { |e| dest << e }\n").len()) == 0
+        assert(run("dest = []\nself.each { |e| dest << e }\n").len()) == 0
+        assert(run("dest = []\nsrc.each { |e| dest.push(*e) }\n").len()) == 0
+        assert(run("[].tap { |dest| src.each { |e| dest << e } }\n").len()) == 1
+        assert(run("[].tap { |dest| src.each { |e| dest << e }; x }\n").len()) == 0
+        assert(run("def f\n  dest = []\n  src.each { |e| dest << e }\nend\n").len()) == 1
+        assert(run("dest = Array.new\nsrc.each { dest << _1 }\n").len()) == 1
+        // `binding` with a childless first argument references every
+        // accessible variable.
+        assert(run("dest = []\nbinding(nil)\nsrc.each { |e| dest << e }\n1\n").len()) == 0
+    }
+}
+
+test "corrections" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert(corrected("dest = []\nsrc.each { |e| dest << e * 2 }\ndest\n")) == "dest = src.map { |e| e * 2 }\n"
+        assert(corrected("[].tap do |dest|\n  src.each { |e| dest.push(a: e) }\nend\n")) == "dest = src.map { |e| { a: e } }\n"
+        // The value of the last statement of a method is used.
+        let offenses = run("def f\n  dest = []\n  src.each { |e| dest << e }\nend\n")
+        assert(!offenses[0].correctable)
+    }
+}

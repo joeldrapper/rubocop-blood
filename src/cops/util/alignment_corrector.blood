@@ -1,0 +1,180 @@
+/// `AlignmentCorrector`: moves the lines of a range sideways, but not the
+/// insides of its strings and heredocs.
+///
+/// Only blanks at line starts are inserted and removed, so offsets into the
+/// raw source give the edits upstream makes to its decoded buffer.
+namespace rn.cops.util.alignment_corrector
+
+/// What lines are indented with, and whether a cop corrects them.
+@derive(Copy, Eq)
+pub enum Blanks {
+    Spaces
+    /// `Layout/IndentationStyle: tabs`, which most cops leave alone.
+    Tabs
+    /// The same for a cop passing `tab_indentation: true`, with the width of
+    /// a tab.
+    TabsOf(i64)
+}
+
+pub struct Shifter {
+    raw: [u8]
+    tree: view prism.Tree
+    blanks: Blanks
+    /// The strings that span lines, by where their nodes start. Found when the
+    /// first correction needs them.
+    strings: Vec<StringBody>
+    has_strings: bool
+}
+
+/// `inside_string_range` of a `str`, `dstr` or `xstr`.
+@derive(Copy)
+priv struct StringBody {
+    node: u64
+    begin: u64
+    end: u64
+}
+
+pub fn Shifter.new(file: rn.cops.FileContext, blanks: Blanks) -> Shifter {
+    Shifter { raw: file.source.raw, tree: file.parse, blanks, strings: [], has_strings: false }
+}
+
+/// `AlignmentCorrector.correct` for the node at `begin..end`: its own strings
+/// keep their content.
+pub fn Shifter.shift_node(mut shifter: Shifter, begin: u64, end: u64, delta: i64) -> Vec<rn.offense.Edit> {
+    if !shifter.is_correctable(begin, end) { return [] }
+    shifter.find_strings()
+    let from = std.slice.partition_point(shifter.strings, { string => string.node < begin })
+    let until = std.slice.partition_point(shifter.strings, { string => string.node < end })
+    shifter.shift(begin, end, delta, shifter.strings[from..until])
+}
+
+/// `AlignmentCorrector.correct` for a range, where every string of the file
+/// keeps its content (`source_string_ranges`).
+pub fn Shifter.shift_range(mut shifter: Shifter, begin: u64, end: u64, delta: i64) -> Vec<rn.offense.Edit> {
+    if !shifter.is_correctable(begin, end) { return [] }
+    shifter.find_strings()
+    shifter.shift(begin, end, delta, shifter.strings[..])
+}
+
+/// Not with tabs, nor around a `=begin` comment (`block_comment_within?`).
+priv fn Shifter.is_correctable(shifter: Shifter, begin: u64, end: u64) -> bool {
+    if shifter.blanks == .Tabs { return false }
+    !std.slice.any(shifter.tree.comment_list, { comment => comment.kind == .EmbDocComment && comment.start.to_u64() >= begin && comment.start.to_u64() + comment.len.to_u64() <= end })
+}
+
+priv fn Shifter.find_strings(mut shifter: Shifter) {
+    if shifter.has_strings { return }
+    shifter.strings = strings_spanning_lines(shifter.raw, shifter.tree)
+    shifter.has_strings = true
+}
+
+priv fn strings_spanning_lines(raw: [u8], tree: prism.Tree) -> Vec<StringBody> {
+    let strings: Vec<StringBody> = []
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        if string_body(raw, nodes.node(id)) is .Some(string) { strings.push(string) }
+    }
+    strings.sort_by_key({ string => string.node })
+    move strings
+}
+
+priv fn string_body(raw: [u8], node: prism.Node) -> Option<StringBody> {
+    let start = node.location().start()
+    if rn.cops.util.heredoc.heredoc(node) is .Some(heredoc) {
+        // A squiggly heredoc's first part may start after its indentation.
+        return .Some(StringBody { node: start, begin: rn.cops.util.line_start(raw, heredoc.body), end: heredoc.end() })
+    }
+    let (open, close): (prism.Location, prism.Location) = match node.kind() {
+        .StringNode => {
+            let string = node.as_string_node()?
+            (string.opening_loc()?, string.closing_loc()?)
+        }
+        .InterpolatedStringNode => {
+            let string = node.as_interpolated_string_node()?
+            (string.opening_loc()?, string.closing_loc()?)
+        }
+        .XStringNode => {
+            let string = node.as_x_string_node()?
+            (string.opening_loc(), string.closing_loc())
+        }
+        _ => {
+            let string = node.as_interpolated_x_string_node()?
+            (string.opening_loc(), string.closing_loc())
+        }
+    }
+    if !std.slice.any(raw[open.start()..close.end()], { byte => byte == '\n' }) { return .None }
+    .Some(StringBody { node: start, begin: open.end(), end: close.start() })
+}
+
+/// `each_line` of the range, the first where the range begins.
+priv fn Shifter.shift(shifter: Shifter, begin: u64, end: u64, delta: i64, strings: [StringBody]) -> Vec<rn.offense.Edit> {
+    let edits: Vec<rn.offense.Edit> = []
+    let at = begin
+    loop {
+        let edit = if shifter.blanks is .TabsOf(width) { retab(shifter.raw, at, delta, width, strings) } else { respace(shifter.raw, at, delta, strings) }
+        if edit is .Some(edit) { edits.push(move edit) }
+        if at + 1 >= end { break }
+        let line_break = std.bytes.find_byte(shifter.raw, at, end - 1, '\n')
+        if line_break == end - 1 { break }
+        at = line_break + 1
+    }
+    move edits
+}
+
+/// `autocorrect_line`.
+priv fn respace(raw: [u8], at: u64, delta: i64, strings: [StringBody]) -> Option<rn.offense.Edit> {
+    if delta > 0 {
+        if raw[at..].starts_with(b"\n") || raw[at..].starts_with(b"\r\n") || is_inside(strings, at, at) { return .None }
+        return .Some(rn.offense.Edit.insert(at, Vec.filled(delta.to_u64(), ' ')))
+    }
+    // `calculate_range`: the blanks after `at`, or those before it.
+    let width = delta.abs().to_u64()
+    let begin = if at < raw.len() && raw[at] == ' ' { at } else if width <= at { at - width } else { return .None }
+    let end = begin + width
+    if width == 0 || end > raw.len() || !std.slice.all(raw[begin..end], { byte => byte == ' ' || byte == '\t' }) || is_inside(strings, begin, end) { return .None }
+    .Some(rn.offense.Edit.remove(begin, end))
+}
+
+/// `autocorrect_line_with_tabs`: indents the line with whole tabs only.
+priv fn retab(raw: [u8], at: u64, delta: i64, width: i64, strings: [StringBody]) -> Option<rn.offense.Edit> {
+    if width <= 0 { return .None }
+    let start = rn.cops.util.line_start(raw, at)
+    let end = start
+    let column: i64 = 0
+    while end < raw.len() && (raw[end] == ' ' || raw[end] == '\t') {
+        column += if raw[end] == '\t' { width } else { 1 }
+        end += 1
+    }
+    if end == rn.cops.util.line_end_of(raw, start) || is_inside(strings, start, end) { return .None }
+    let tabs: Vec<u8> = Vec.filled((std.num.max(column + delta, 0) / width).to_u64(), '\t')
+    if raw[start..end] == tabs[..] { return .None }
+    .Some(rn.offense.Edit.replace(start, end, move tabs))
+}
+
+priv fn is_inside(strings: [StringBody], begin: u64, end: u64) -> bool { std.slice.any(strings, { string => begin >= string.begin && end <= string.end }) }
+
+/// The offense with a shift's edits, made as the corrector calls upstream
+/// makes, so that the indentation two cops add to a line adds up.
+pub fn corrected(move offense: rn.offense.Offense, raw: [u8], move edits: Vec<rn.offense.Edit>) -> rn.offense.Offense {
+    if edits.is_empty() { return move offense }
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    for edit in edits {
+        let made = if edit.begin == edit.end { corrector.insert_before(edit.begin, edit.end, edit.replacement) } else { corrector.replace(edit.begin, edit.end, edit.replacement) }
+        if made.is_err() { return offense.corrected_by(move edits) }
+    }
+    offense.corrected_with(move corrector)
+}
+
+/// `AlignmentCorrector.align_end`: puts the `end` at `at` in `column`, on a
+/// line of its own. Nothing when there is nothing to change.
+pub fn align_end(source: rn.source.SourceFile, at: u64, column: u64, blanks: Blanks) -> Option<rn.corrector.Corrector> {
+    let start = rn.cops.util.line_start_of(source, at)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let blank: u8 = if blanks == .Spaces { ' ' } else { '\t' }
+    // `strip` drops NULs too.
+    let is_first = rn.cops.util.is_blank(source.raw[start..at])
+    let text: Vec<u8> = if is_first { [] } else { ['\n'] }
+    for _ in 0..column { text.push(blank) }
+    let made = if is_first { corrector.replace(start, at, text) } else { corrector.insert_after(start, at, text) }
+    if made.is_err() || corrector.is_empty() { .None } else { .Some(move corrector) }
+}

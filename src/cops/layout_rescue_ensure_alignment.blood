@@ -1,0 +1,269 @@
+namespace rn.cops.layout_rescue_ensure_alignment
+
+pub const COP_NAME: str = "Layout/RescueEnsureAlignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutRescueEnsureAlignment), notes: "0 diffs incl. edits: spec corpus (g01-g16, 56 offenses), all 10 corpus variants (56), BeginEndAlignment begin/disabled and IndentationStyle tabs variants on 3 repos, CRLF/BOM/tabs/heredoc/setter/access-modifier edge cases; difftest -a/-A 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const ALTERNATIVE_ACCESS_MODIFIERS: [[u8]; 2] = [b"public_class_method", b"private_class_method"]
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let is_enabled = config.for_cop("Layout/BeginEndAlignment") is .Some(options) && options.is_on("Enabled")
+    .Ok(.LayoutRescueEnsureAlignment(Box.new(Configured {
+        aligns_with_line: is_enabled && rn.cops.mixins.alignment.other_cop_has(config, "Layout/BeginEndAlignment", "EnforcedStyleAlignWith", "start_of_line")
+        uses_tabs: rn.cops.mixins.alignment.using_tabs(config)
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `Layout/BeginEndAlignment` is enabled with `start_of_line`.
+    aligns_with_line: bool
+    uses_tabs: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.BeginNode) {
+        let .Some(body) = nodes.node(id).as_begin_node() else { continue }
+        if body.rescue_clause().is_none() && body.ensure_clause().is_none() { continue }
+        let .Some(alignment) = alignment_of(file, id, body) else { continue }
+        let block = block_with_body(nodes, id, body)
+        for clause in clauses_of(body) {
+            if block is .Some(block) && is_aligned_with_line_break_method(file.source, block, clause.keyword.start()) { continue }
+            if cop.check(file, clause, alignment) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+/// The call or lambda whose block has the body.
+priv fn block_with_body(nodes: rn.cops.nodes.NodeIndex, id: u32, body: prism.BeginNode) -> Option<prism.Node> {
+    if body.begin_keyword_loc().is_some() { return .None }
+    let owner = nodes.parent(id)?
+    match nodes.kind(owner) {
+        .BlockNode => .Some(nodes.node(nodes.parent(owner)?))
+        .LambdaNode => .Some(nodes.node(owner))
+        _ => .None
+    }
+}
+
+/// A `rescue` or `ensure`.
+@derive(Copy)
+priv struct Clause {
+    keyword: prism.Location
+    /// Where its Parser node starts: an `ensure` holds the body before it.
+    start: u64
+}
+
+priv fn clauses_of(body: prism.BeginNode) -> Vec<Clause> {
+    let clauses: Vec<Clause> = []
+    let next = body.rescue_clause()
+    while next is .Some(rescue) {
+        clauses.push(Clause { keyword: rescue.keyword_loc(), start: rescue.keyword_loc().start() })
+        next = rescue.subsequent()
+    }
+    if body.ensure_clause() is .Some(ensure) {
+        let keyword = ensure.ensure_keyword_loc()
+        let start = if body.statements() is .Some(statements) { statements.location().start() } else if body.rescue_clause() is .Some(rescue) { rescue.keyword_loc().start() } else { keyword.start() }
+        clauses.push(Clause { keyword, start })
+    }
+    move clauses
+}
+
+/// `alignment_node`: what a clause has to line up with.
+priv struct Alignment {
+    start: u64
+    end: End
+    /// The call or lambda whose `block` it is.
+    block: Option<prism.Node>
+}
+
+/// Where `alignment_source` ends: at `loc.name`, `loc.begin` or the like.
+priv enum End {
+    At(u64)
+    /// The class of a `Parser::Source::Map` that has no `name`, on which
+    /// upstream raises.
+    Nameless(str)
+}
+
+/// The alignment node for the clauses of a body: its `begin`, or the method,
+/// class or block that it is the body of, unless that is assigned or passed to
+/// an access modifier.
+priv fn alignment_of(file: rn.cops.FileContext, id: u32, body: prism.BeginNode) -> Option<Alignment> needs { std.sys.Env } {
+    if body.begin_keyword_loc() is .Some(keyword) { return .Some(Alignment { start: keyword.start(), end: .At(keyword.end()), block: .None }) }
+    let nodes = file.nodes()
+    let owner = nodes.parent(id)?
+    if nodes.kind(owner) == .BlockNode { owner = nodes.parent(owner)? }
+    let node = nodes.node(owner)
+    let start = node.location().start()
+    let line = rn.cops.util.line0(file.source, start)
+    if assignment(nodes, owner) is .Some(assignment) && rn.cops.util.line0(file.source, assignment.start) == line { return .Some(move assignment) }
+    match node.kind() {
+        .DefNode => .Some(access_modifier(file, owner) ?? named(start, node.as_def_node()?.name_loc()))
+        .ClassNode => .Some(named(start, node.as_class_node()?.constant_path().location()))
+        .ModuleNode => .Some(named(start, node.as_module_node()?.constant_path().location()))
+        .SingletonClassNode => .Some(named(start, node.as_singleton_class_node()?.expression().location()))
+        _ => block(move node)
+    }
+}
+
+priv fn named(start: u64, name: prism.Location) -> Alignment { Alignment { start, end: .At(name.end()), block: .None } }
+
+/// The alignment node of a block starts at its call and is read up to `do`.
+priv fn block(move node: prism.Node) -> Option<Alignment> {
+    let (opening, _) = rn.cops.util.blocks.delimiters_of(node)?
+    .Some(Alignment { start: node.location().start(), end: .At(opening.end()), block: .Some(node) })
+}
+
+/// `assignment_node`: the assignment that is the Parser parent of the node.
+priv fn assignment(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Alignment> {
+    let parent = nodes.parent(id)?
+    if nodes.kind(parent) == .ArgumentsNode { parent = nodes.parent(parent)? }
+    let node = nodes.node(parent)
+    let start = node.location().start()
+    if node.as_call_node() is .Some(call) {
+        // A setter counts, whichever of its children the node is, and is read
+        // up to its receiver.
+        return if call.is_attribute_write() { .Some(named(start, call.receiver()?.location())) } else { .None }
+    }
+    if rn.cops.util.assignment.assigned_value(node)?.index() != id { return .None }
+    let end = if node.as_multi_write_node() is .Some(write) { targets_end(write) } else { rn.cops.util.assignment.target_end(node)? }
+    .Some(Alignment { start, end: .At(end), block: .None })
+}
+
+/// Where the `mlhs` ends: after its last target, which the comma of `a, = b`
+/// is not.
+priv fn targets_end(write: prism.MultiWriteNode) -> u64 {
+    if write.rparen_loc() is .Some(paren) { return paren.end() }
+    if write.rights().last() is .Some(target) { return target.location().end() }
+    if write.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { return rest.location().end() }
+    if write.lefts().last() is .Some(target) { target.location().end() } else { write.location().start() }
+}
+
+/// `access_modifier_node`: the Parser parent of a `def`, when that is an access
+/// modifier, or has the name of one that takes a class method.
+priv fn access_modifier(file: rn.cops.FileContext, def: u32) -> Option<Alignment> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let parent = nodes.parent(def)?
+    if nodes.node(parent).as_statements_node() is .Some(statements) {
+        return if statements.body().len() == 1 { only_statement_modifier(nodes, nodes.parent(parent)?) } else { .None }
+    }
+    if nodes.kind(parent) == .ArgumentsNode { parent = nodes.parent(parent)? }
+    let call = nodes.node(parent).as_call_node()?
+    let name = call.name().as_slice()
+    let start = call.location().start()
+    let is_modifier = call.receiver().is_none() && rn.shapes.BARE_ACCESS_MODIFIERS.any({ modifier => modifier == name }) && rn.cops.util.macro_scope.in_macro_scope(file, parent)
+    if !is_modifier && !ALTERNATIVE_ACCESS_MODIFIERS.any({ modifier => modifier == name }) { return .None }
+    // `child_nodes.first.loc.name`
+    if call.receiver() is .Some(receiver) { return .Some(named(start, receiver.location())) }
+    .Some(Alignment { start, end: name_end(call.arguments()?.arguments().first()?), block: .None })
+}
+
+/// The method or block that has the `def` for its only statement, whose Parser
+/// parent it is, if it has the name of an access modifier.
+priv fn only_statement_modifier(nodes: rn.cops.nodes.NodeIndex, owner: u32) -> Option<Alignment> {
+    let node = nodes.node(owner)
+    if node.as_def_node() is .Some(def) {
+        let name = def.name().as_slice()
+        return if ALTERNATIVE_ACCESS_MODIFIERS.any({ modifier => modifier == name }) { .Some(named(node.location().start(), def.name_loc())) } else { .None }
+    }
+    if node.kind() != .BlockNode { return .None }
+    let call = nodes.parent_node(owner)?
+    let name = call.as_call_node()?.name().as_slice()
+    if ALTERNATIVE_ACCESS_MODIFIERS.any({ modifier => modifier == name }) { block(move call) } else { .None }
+}
+
+/// `loc.name.end_pos`
+priv fn name_end(node: prism.Node) -> End {
+    match node.kind() {
+        .DefNode => if node.as_def_node() is .Some(def) { return .At(def.name_loc().end()) }
+        .ClassNode => if node.as_class_node() is .Some(class) { return .At(class.constant_path().location().end()) }
+        .ModuleNode => if node.as_module_node() is .Some(module) { return .At(module.constant_path().location().end()) }
+        .LocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode => return .At(node.location().end())
+        .ConstantReadNode | .ConstantPathNode => return .At(node.location().end())
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode => {
+            if rn.cops.util.assignment.target_end(node) is .Some(end) { return .At(end) }
+        }
+        .SymbolNode | .InterpolatedSymbolNode | .StringNode | .InterpolatedStringNode => return .Nameless("Parser::Source::Map::Collection")
+        .ArrayNode | .HashNode | .KeywordHashNode => return .Nameless("Parser::Source::Map::Collection")
+        .IntegerNode | .FloatNode => return .Nameless("Parser::Source::Map::Operator")
+        .CallNode => return .Nameless("Parser::Source::Map::Send")
+        _ => {}
+    }
+    .Nameless("Parser::Source::Map")
+}
+
+/// `aligned_with_line_break_method?`: whether the clause is in the column of the
+/// dot or the method name on the line of the `do`. A lambda or a `super` has
+/// its start for those.
+priv fn is_aligned_with_line_break_method(source: rn.source.SourceFile, block: prism.Node, keyword: u64) -> bool {
+    let .Some((opening, _)) = rn.cops.util.blocks.delimiters_of(block) else { return false }
+    let line = rn.cops.util.line0(source, opening.start())
+    let column = rn.cops.util.column(source, keyword)
+    let .Some(call) = block.as_call_node() else { return is_at(source, block.location(), line, column) }
+    (call.call_operator_loc() is .Some(dot) && is_at(source, dot, line, column))
+        || (call.message_loc() is .Some(selector) && is_at(source, selector, line, column))
+}
+
+priv fn is_at(source: rn.source.SourceFile, location: prism.Location, line: u64, column: u64) -> bool {
+    rn.cops.util.line0(source, location.start()) == line && rn.cops.util.column(source, location.start()) == column
+}
+
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, clause: Clause, alignment: Alignment) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let lines = file.source.line_index()
+    let begin = clause.keyword.start()
+    let at = cop.alignment_location(file.source, alignment)
+    let (line, column) = lines.line_col(begin)
+    let (at_line, at_column) = lines.line_col(at)
+    if column == at_column || line == at_line { return .None }
+    match alignment.end {
+        .At(end) => {
+            let keyword = file.source.quote(begin, clause.keyword.end())
+            let beginning = file.source.quote(at, end)
+            let message = "`${keyword.text}` at ${line}, ${column} is not aligned with `${beginning.text}` at ${at_line}, ${at_column}."
+            let state = rn.source.Quote.state_of([move keyword, move beginning], rn.rstring.State.FORMATTED_BINARY)
+            let offense = rn.offense.Offense.new(COP_NAME, move message, begin, clause.keyword.end()).with_message_state(state)
+            let .Some(indentation) = cop.indentation(file.source, begin, at) else { return .Some(move offense) }
+            .Some(offense.corrected_by([rn.offense.Edit.replace(lines.line_start(line - 1), begin, move indentation)]))
+        }
+        .Nameless(class) => {
+            let (line, column) = lines.line_col(clause.start)
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `name' for an instance of ${class}" })
+            .None
+        }
+    }
+}
+
+/// `alignment_location`: the text on the line of the node or, for a block, on
+/// the line where its call ends.
+priv fn Configured.alignment_location(cop: Configured, source: rn.source.SourceFile, alignment: Alignment) -> u64 {
+    if cop.aligns_with_line { return line_text(source, alignment.start) }
+    if alignment.block is .Some(block) { line_text(source, send_end(block)) } else { alignment.start }
+}
+
+/// Where the text of the line that holds `at` starts.
+priv fn line_text(source: rn.source.SourceFile, at: u64) -> u64 { rn.cops.util.line_start_of(source, at) + rn.cops.mixins.alignment.line_indentation(source, at) }
+
+/// Where the call, `super` or `->` of a block ends.
+priv fn send_end(node: prism.Node) -> u64 {
+    if node.as_call_node() is .Some(call) { return rn.shapes.send_range(call).1 }
+    if node.as_lambda_node() is .Some(lambda) { return lambda.operator_loc().end() }
+    if node.as_forwarding_super_node() is .Some(call) { return call.keyword_loc().end() }
+    let .Some(call) = node.as_super_node() else { return node.location().end() }
+    if call.rparen_loc() is .Some(paren) { return paren.end() }
+    if call.arguments() is .Some(arguments) { arguments.as_node().location().end() } else { call.keyword_loc().end() }
+}
+
+/// What should stand before the clause at `keyword` to line it up with `at`,
+/// unless something else does.
+priv fn Configured.indentation(cop: Configured, source: rn.source.SourceFile, keyword: u64, at: u64) -> Option<Vec<u8>> {
+    // `String#strip` takes `\0` too.
+    let before = source.raw[rn.cops.util.line_start_of(source, keyword)..keyword]
+    if !rn.cops.util.is_blank(before) { return .None }
+    if !cop.uses_tabs { return .Some(Vec.filled(rn.cops.util.column(source, at), ' ')) }
+    let line_start = rn.cops.util.line_start_of(source, at)
+    if line_text(source, at) == at { .Some(source.raw[line_start..at].to_vec()) } else { .None }
+}

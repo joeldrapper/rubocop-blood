@@ -1,0 +1,83 @@
+namespace rn.cops.lint_useless_rescue
+
+pub const COP_NAME: str = "Lint/UselessRescue"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessRescue), notes: "0 diffs: spec corpus (5), 5 real repos own and default config (2), and ensure/modifier/block-pass/`{e:}`/`it` edge cases on Ruby 2.7 and 3.4. No config options; upstream does not autocorrect." }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUselessRescue(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.BeginNode) {
+        if check(nodes, id) is .Some(offense) { offenses.push(move offense) }
+    }
+    for id in nodes.ids_of(.RescueModifierNode) {
+        let .Some(node) = nodes.node(id).as_rescue_modifier_node() else { continue }
+        let body = node.rescue_expression()
+        if reraises(body, .None) { offenses.push(offense(node.keyword_loc(), body)) }
+    }
+    move offenses
+}
+
+priv fn offense(keyword: prism.Location, body: prism.Node) -> rn.offense.Offense {
+    rn.offense.Offense.warning(COP_NAME, "Useless `rescue` detected.", keyword.start(), body.location().end())
+}
+
+/// `on_rescue`: only the last clause matters.
+priv fn check(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<rn.offense.Offense> {
+    let clause = nodes.node(id).as_begin_node()?.rescue_clause()?
+    while clause.subsequent() is .Some(next) { clause = next }
+    let body = clause.statements()?.body()
+    if body.len() != 1 || !reraises(body.at(0), clause.reference()) { return .None }
+    if clause.reference() is .Some(variable) && is_read_in_ensure(nodes, id, variable) { return .None }
+    .Some(offense(clause.keyword_loc(), body.at(0)))
+}
+
+/// `only_reraising?` for a clause's only statement: `raise`, alone or with
+/// the exception just rescued.
+priv fn reraises(statement: prism.Node, variable: Option<prism.Node>) -> bool {
+    let .Some(call) = statement.as_call_node() else { return false }
+    if call.name().as_slice() != b"raise" || call.receiver().is_some() || call.block().is_some() { return false }
+    let .Some(arguments) = call.arguments() else { return true }
+    let list = arguments.arguments()
+    if list.len() > 1 { return false }
+    let raised = list.at(0).location().as_slice()
+    raised == b"$!" || raised == b"$ERROR_INFO" || (variable is .Some(rescued) && rescued.location().as_slice() == raised)
+}
+
+/// `use_exception_variable_in_ensure?`: whether the `ensure` of the innermost
+/// `begin` that has one, from `id` out, reads the variable.
+priv fn is_read_in_ensure(nodes: rn.cops.nodes.NodeIndex, id: u32, variable: prism.Node) -> bool {
+    let .Some(clause) = enclosing_ensure(nodes, id) else { return false }
+    let .Some(body) = clause.statements() else { return false }
+    // Upstream searches the descendants of the `ensure` branch, and a lone
+    // statement is the branch itself.
+    if body.body().len() == 1 && local_name(body.body().at(0)).is_some() { return false }
+    let name = variable.location().as_slice()
+    let statements = body.as_node()
+    for inner in statements.index()..statements.end() {
+        if local_name(nodes.node(inner)) is .Some(read) && read == name { return true }
+    }
+    false
+}
+
+priv fn enclosing_ensure(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.EnsureNode> {
+    let at: Option<u32> = .Some(id)
+    while at is .Some(outer) {
+        if nodes.node(outer).as_begin_node() is .Some(node) && node.ensure_clause() is .Some(clause) { return .Some(clause) }
+        at = nodes.parent(outer)
+    }
+    .None
+}
+
+/// The name of the local variable the node reads.
+priv fn local_name(node: prism.Node) -> Option<[u8]> {
+    if node.as_local_variable_read_node() is .Some(local) { return .Some(local.name().as_slice()) }
+    if node.kind() == .ItLocalVariableReadNode { .Some(b"it") } else { .None }
+}

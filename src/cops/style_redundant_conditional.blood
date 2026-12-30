@@ -1,0 +1,91 @@
+namespace rn.cops.style_redundant_conditional
+
+pub const COP_NAME: str = "Style/RedundantConditional"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantConditional), notes: "zero diffs: spec corpus (8 offenses), real-world corpus own and default config, IndentationWidth / Layout/IndentationWidth Width variants and TargetRubyVersion 3.4 (edge fixtures incl. elsif, unless, ternary, csend, block-pass), ISO-8859-1 and Shift_JIS LF/CRLF -A byte-identical, autocorrect -a/-A on rails/mastodon/discourse and rubocop spec suite (53 offenses, 53 corrected)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRedundantConditional(Box.new(Configured { width: rn.cops.util.options.indentation_width(options, config)? })))
+}
+
+
+
+@derive(Copy)
+pub struct Configured {
+    /// The indentation width.
+    width: u64
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        let node = nodes.node(id)
+        let found = if node.as_if_node() is .Some(conditional) { of_if(conditional) } else { of_unless(node) }
+        if found is .Some(redundant) { offenses.push(cop.offense(redundant, file.source)) }
+    }
+    move offenses
+}
+
+/// A conditional that returns what its condition does, or its negation.
+@derive(Copy)
+priv struct Redundant {
+    condition: prism.Location
+    inverted: bool
+    range: (u64, u64)
+    is_elsif: bool
+}
+
+priv fn Configured.offense(cop: Configured, redundant: Redundant, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let (begin, end) = redundant.range
+    let (open, close) = if redundant.inverted { ("!(", ")") } else { ("", "") }
+    let prefix = if redundant.is_elsif { "else\n${" ".repeat(rn.cops.util.column(source, begin) + cop.width)}" } else { "" }
+    let (from, to) = (redundant.condition.start(), redundant.condition.end())
+    // `node.condition.source`: the message takes the decoded text, the
+    // correction the buffer's bytes.
+    let message = "This conditional expression can just be replaced by `${if redundant.is_elsif { "\n" } else { "" }}$prefix$open${source.text(from, to)}$close`."
+    let replacement = std.bytes.of_str("$prefix$open")
+    source.buffer_bytes(from, to, mut replacement)
+    replacement.push_str(close)
+    rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)])
+}
+
+/// A modifier has no `else`, so it never matches.
+priv fn of_if(conditional: prism.IfNode) -> Option<Redundant> {
+    let condition = conditional.predicate()
+    if !is_comparison(condition) { return .None }
+    let other = rn.shapes.only_statement(conditional.subsequent()?.as_else_node()?.statements())?
+    let inverted = is_inverted(rn.shapes.only_statement(conditional.statements())?, other)?
+    let location = conditional.location()
+    // Parser ends an `elsif` at its last branch.
+    let is_elsif = conditional.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif"
+    let end = if is_elsif { other.location().end() } else { location.end() }
+    .Some(Redundant { condition: condition.location(), inverted, range: (location.start(), end), is_elsif })
+}
+
+/// Parser's `(if condition else_body unless_body)`.
+priv fn of_unless(node: prism.Node) -> Option<Redundant> {
+    let conditional = node.as_unless_node()?
+    let condition = conditional.predicate()
+    if !is_comparison(condition) { return .None }
+    let inverted = is_inverted(rn.shapes.only_statement(conditional.else_clause()?.statements())?, rn.shapes.only_statement(conditional.statements())?)?
+    let location = conditional.location()
+    .Some(Redundant { condition: condition.location(), inverted, range: (location.start(), location.end()), is_elsif: false })
+}
+
+/// `(send _ COMPARISON_OPERATOR _)`
+priv fn is_comparison(condition: prism.Node) -> bool {
+    let .Some(call) = condition.as_call_node() else { return false }
+    if !rn.cops.util.expression.is_comparison(call.name().as_slice()) || call.is_safe_navigation() { return false }
+    rn.shapes.literal_block(call).is_none() && rn.cops.util.arguments.count(call) == 1
+}
+
+
+/// Whether the branches are `false` and `true` rather than `true` and `false`.
+priv fn is_inverted(if_branch: prism.Node, else_branch: prism.Node) -> Option<bool> {
+    if if_branch.kind() == .TrueNode && else_branch.kind() == .FalseNode { return .Some(false) }
+    if if_branch.kind() == .FalseNode && else_branch.kind() == .TrueNode { return .Some(true) }
+    .None
+}

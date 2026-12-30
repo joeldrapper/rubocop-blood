@@ -1,0 +1,94 @@
+namespace rn.cops.gemspec_deprecated_attribute_assignment
+
+pub const COP_NAME: str = "Gemspec/DeprecatedAttributeAssignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.GemspecDeprecatedAttributeAssignment), notes: "0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus), fixtures for Include override, TargetRubyVersion 2.6/3.4 (_1/it blocks, nil first_argument errors), cbase, op-asgn/||=, csend, masgn targets, unless/else order, heredoc, CRLF, non-UTF-8/magic encoding, shadow args, directives" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.GemspecDeprecatedAttributeAssignment(Box.new(Configured { options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options.from_config(config) })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if !rn.cops.gemspec_attribute_assignment.gemspec_help.is_specification_new(call) { continue }
+        if rn.shapes.literal_block(call) is .Some(block) && cop.has_arguments(block) && check(call, block, file) is .Some(offense) {
+            // A gemspec block in another finds the same assignment.
+            if !offenses.any({ other => other.begin == offense.begin && other.end == offense.end }) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+/// Whether it is a `block` in Parser, not a `numblock` or `itblock`.
+priv fn Configured.has_arguments(cop: Configured, block: prism.BlockNode) -> bool {
+    rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.options.numbered_parameters, cop.options.it_parameter)
+}
+
+priv fn check(call: prism.CallNode, block: prism.BlockNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let .Some(parameter) = first_argument(block) else {
+        let (line, column) = file.source.line_index().line_col(call.location().start())
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `source' for nil" })
+        return .None
+    }
+    let send = first_deprecated(block.as_node(), parameter.as_slice())?
+    let attribute = if send.name.ends_with(b"=") { send.name[..send.name.len() - 1] } else { send.name }
+    let message = "Do not set `${std.text.from_utf8_lossy(attribute)}` in gemspec."
+    let edit = rn.shapes.whole_lines_removal(file.source.raw, send.begin, send.end)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, send.begin, send.end).corrected_by([move edit]))
+}
+
+/// The block's `first_argument`, block-local variables included.
+priv fn first_argument(block: prism.BlockNode) -> Option<prism.Location> {
+    let list = block.parameters()?.as_block_parameters_node()?
+    if list.parameters() is .Some(parameters) {
+        let at = parameters.as_node().index() + 1
+        while at < parameters.as_node().end() {
+            let parameter = block.as_node().t.at(at)
+            if !parameter.location().as_slice().is_empty() { return .Some(parameter.location()) }
+            at = parameter.end()
+        }
+    }
+    .Some(list.locals().first()?.location())
+}
+
+/// The first descendant, in Parser's order, for which `use_deprecated_attributes?`
+/// holds of the block parameter named `parameter`.
+priv fn first_deprecated(node: prism.Node, parameter: [u8]) -> Option<rn.cops.gemspec_attribute_assignment.gemspec_help.Send> {
+    if deprecated(node, parameter) is .Some(send) { return .Some(send) }
+    if node.as_unless_node() is .Some(branch) && branch.else_clause() is .Some(clause) {
+        // Parser has `(if condition else_body body)`.
+        if first_deprecated(branch.predicate(), parameter) is .Some(send) { return .Some(send) }
+        if first_deprecated(clause.as_node(), parameter) is .Some(send) { return .Some(send) }
+        return first_deprecated(branch.statements()?.as_node(), parameter)
+    }
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        if first_deprecated(child, parameter) is .Some(send) { return .Some(send) }
+        at = child.end()
+    }
+    .None
+}
+
+/// `parameter.date = ...` and the like, or all of `parameter.test_files += ...`.
+priv fn deprecated(node: prism.Node, parameter: [u8]) -> Option<rn.cops.gemspec_attribute_assignment.gemspec_help.Send> {
+    if !(node.kind() is .CallNode | .CallTargetNode | .CallOperatorWriteNode) { return .None }
+    let send = rn.cops.gemspec_attribute_assignment.gemspec_help.send_of(node)?
+    let operator = node.kind() == .CallOperatorWriteNode
+    if send.safe || !is_deprecated(send.name, operator) || send.receiver.location().as_slice() != parameter { return .None }
+    if operator { send.end = node.location().end() }
+    .Some(send)
+}
+
+priv fn is_deprecated(name: [u8], operator: bool) -> bool {
+    if operator { return name == b"test_files" }
+    name == b"test_files=" || name == b"date=" || name == b"specification_version=" || name == b"rubygems_version="
+}

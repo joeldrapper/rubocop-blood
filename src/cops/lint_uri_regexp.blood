@@ -1,0 +1,53 @@
+namespace rn.cops.lint_uri_regexp
+
+pub const COP_NAME: str = "Lint/UriRegexp"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUriRegexp), notes: "spec corpus, 5 repos (own and default config), TargetRubyVersion 3.3/3.4, -a/-A autocorrect" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUriRegexp(Box.new(Configured { rfc2396_parser: config.target_ruby_version() >= 3.4 })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether `URI::DEFAULT_PARSER` is no longer the RFC 2396 one.
+    rfc2396_parser: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls_to([b"regexp"]) {
+        if call.is_safe_navigation() { continue }
+        let (.Some(receiver), .Some(selector)) = (call.receiver(), call.message_loc()) else { continue }
+        if !rn.shapes.is_global_const(receiver, [b"URI"]) { continue }
+        let (_, end) = rn.shapes.send_range(call)
+        offenses.push(cop.offense(file.source, receiver, selector, rn.cops.util.arguments.first(call), end))
+    }
+    for id in nodes.ids_of_any(rn.cops.util.attribute_write.KINDS) {
+        let .Some(target) = rn.cops.util.attribute_write.of(nodes.node(id)) else { continue }
+        if target.name != b"regexp" || !rn.shapes.is_global_const(target.receiver, [b"URI"]) { continue }
+        offenses.push(cop.offense(file.source, target.receiver, target.selector, .None, target.selector.end()))
+    }
+    move offenses
+}
+
+/// The offense of the `send` from `receiver` to `end`.
+priv fn Configured.offense(cop: Configured, source: rn.source.SourceFile, receiver: prism.Node, selector: prism.Location, argument: Option<prism.Node>, end: u64) -> rn.offense.Offense {
+    let begin = receiver.location().start()
+    let parser = if cop.rfc2396_parser { "RFC2396_PARSER" } else { "DEFAULT_PARSER" }
+    let preferred = "${text(source, receiver)}::${parser}.make_regexp"
+    if argument is .Some(argument) { preferred.push("(${text(source, argument)})") }
+    let message = "`${source.text(begin, end)}` is obsolete and should not be used. Instead, use `${preferred}`."
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(preferred))
+    let offense = rn.offense.Offense.warning(COP_NAME, move message, selector.start(), selector.end())
+    offense.corrected_by([move edit])
+}
+
+
+priv fn text(source: rn.source.SourceFile, node: prism.Node) -> str {
+    let range = node.location()
+    source.text(range.start(), range.end())
+}

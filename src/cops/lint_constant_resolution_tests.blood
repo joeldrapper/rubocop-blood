@@ -1,0 +1,84 @@
+namespace rn.cops.lint_constant_resolution
+
+priv const NONE: [str; 0] = []
+
+/// The constants flagged at a target Ruby, with their offsets. Parser's own
+/// lexer reads the constants up to Ruby 3.2.
+priv fn run(code: str, only: [str], ignore: [str], ruby: f64) -> Vec<str> needs { prism.C, std.sys.Env } {
+    let cop = Configured {
+        only: if only.is_empty() { .None } else { .Some(only.to_vec()) }, ignore: ignore.to_vec(),
+        numblock: ruby >= 2.7, itblock: ruby >= 3.4, ascii_constants: ruby < 3.3,
+    }
+    found(code, cop)
+}
+
+priv fn found(code: str, cop: Configured) -> Vec<str> needs { prism.C, std.sys.Env } {
+    let tree = prism.parse_latest(code)
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(code))
+    let offenses = check(source, rn.cops.nodes.NodeIndex.of_tree(tree), cop)
+    offenses.sort_by_key({ offense => offense.begin })
+    ["${code[it.begin..it.end]}@${it.begin}" for it in offenses]
+}
+
+test "unqualified only" {
+    provide { prism.C, std.sys.Host } {
+        assert run("Foo::Bar::Baz\n::Qux::Q\nx::Y\n", [], [], 3.4) == ["Foo@0"]
+        assert run("defined?(Z)\nA = B\nC::D = 1\n", [], [], 3.4) == ["Z@9", "B@16", "C@18"]
+        assert run("A, B::C = 1, 2\nx = __ENCODING__\n", [], [], 3.4) == ["B@3"]
+    }
+}
+
+test "shorthand pair values drop the colon" {
+    provide { prism.C, std.sys.Host } {
+        let code: str = "x = {Foo:}\ncall(Bar:)\ny = {Baz: 1}\n"
+        assert run(code, [], [], 3.4) == ["Foo@5", "Bar@16"]
+        assert run(code, [], ["Foo"], 3.4) == ["Bar@16"]
+        assert run(code, ["Foo"], [], 3.4) == ["Foo@5"]
+    }
+}
+
+test "class and module parents" {
+    provide { prism.C, std.sys.Host } {
+        let code: str = "class A < B\n  C\nend\nclass D::E < F::G\n  H\n  I\nend\nmodule M; N; end\nclass << S; T; end\nclass J; K; rescue; end\n"
+        assert run(code, [], [], 3.4) == ["D@26", "F@33", "H@40", "I@44", "S@76", "T@79", "K@95"]
+    }
+}
+
+test "casgn with class new" {
+    provide { prism.C, std.sys.Host } {
+        assert run("A::B = Class.new\n", [], [], 3.4) == ["Class@7"]
+        assert run("A::B = ::Module.new do\nend\n", [], [], 3.4) == NONE
+        assert run("A::B = Class::new(&b)\n", [], [], 3.4) == ["Class@7"]
+        assert run("A::B = Class&.new\n", [], [], 3.4) == ["A@0", "Class@7"]
+        assert run("A::B ||= Class.new\n", [], [], 3.4) == ["A@0", "Class@9"]
+        assert run("A::B = Class.new { _1 }\n", [], [], 3.4) == ["A@0", "Class@7"]
+        assert run("A::B = Class.new { _1 }\n", [], [], 2.6) == ["Class@7"]
+        assert run("A::B = Class.new { it }\n", [], [], 3.3) == ["Class@7"]
+        assert run("A::B = Class.new { it }\n", [], [], 3.4) == ["A@0", "Class@7"]
+    }
+}
+
+test "non ascii constants by engine" {
+    provide { prism.C, std.sys.Host } {
+        let code: str = "\u{c9}t::X\nFoo\n"
+        assert run(code, [], [], 3.4) == ["\u{c9}t@0", "Foo@7"]
+        assert run(code, [], [], 2.7) == ["Foo@7"]
+        assert run(code, ["\u{c9}t"], [], 3.4) == ["\u{c9}t@0"]
+    }
+}
+
+test "only and ignore" {
+    provide { prism.C, std.sys.Host } {
+        let code: str = "Foo\nBar\nFoo::Bar\n"
+        assert run(code, ["Bar"], [], 3.4) == ["Bar@4"]
+        assert run(code, [], ["Foo"], 3.4) == ["Bar@4"]
+        assert run(code, ["Foo"], ["Foo"], 3.4) == NONE
+    }
+}
+
+test "only without string names matches nothing" {
+    provide { prism.C, std.sys.Host } {
+        // `Only: [1]` has no string names, but it is not empty either.
+        assert found("Foo\n", Configured { only: .Some([]), ignore: [], numblock: true, itblock: true, ascii_constants: false }) == NONE
+    }
+}

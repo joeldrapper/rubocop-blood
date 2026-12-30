@@ -1,0 +1,194 @@
+/// The tests of `runner/inspect.blood` and `runner/syntax.blood`.
+namespace rn.runner.inspect
+
+test "finds an interpolated dash digit global" {
+    assert rn.runner.syntax.dash_digit_global(b"x = \"a#$-1b\"\n")
+    assert rn.runner.syntax.dash_digit_global(b"/#$-9/")
+    assert !rn.runner.syntax.dash_digit_global(b"x = \"a#$-wb\"\n")
+    assert !rn.runner.syntax.dash_digit_global(b"x = \"#$-\"")
+    assert !rn.runner.syntax.dash_digit_global(b"$-1")
+}
+
+test "finds an end marker after a line continuation" {
+    assert rn.runner.syntax.continued_end_marker(b"foo \\\n__END__\nx")
+    assert rn.runner.syntax.continued_end_marker(b"foo \\\r\n__END__\r\nx")
+    assert rn.runner.syntax.continued_end_marker(b"foo \\\n__END__")
+    assert !rn.runner.syntax.continued_end_marker(b"foo\n__END__\nx")
+    assert !rn.runner.syntax.continued_end_marker(b"foo \\\n__END__x\n")
+    assert !rn.runner.syntax.continued_end_marker(b"__END__\n")
+}
+
+test "finds a numbered parameter indexed after a space" {
+    assert rn.runner.syntax.spaced_numbered_param_index(b"[1].each { _1 [0] }")
+    assert rn.runner.syntax.spaced_numbered_param_index(b"x { _9\t[a] }")
+    assert rn.runner.syntax.spaced_numbered_param_index(b"x { _1\x0c[a] }")
+    assert rn.runner.syntax.spaced_numbered_param_index(b"x { _1 \\\n [a] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { _1[0] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { a_1 [0] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { _12 [0] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { $_1 [0] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { _0 [0] }")
+    assert !rn.runner.syntax.spaced_numbered_param_index(b"x { _1 }\n[0]")
+}
+
+priv fn alike(source: [u8]) -> bool needs { prism.C } {
+    let tree = prism.parse_with_options(source, prism.Options.default().partial_script(true).build())
+    assert tree.is_success()
+    rn.runner.syntax.parses_alike(tree, source)
+}
+
+test "what only newer Rubies accept or read otherwise" {
+    provide { prism.C } {
+        assert alike(b"def f(a, b = 1, c: a)\n  a && b\nrescue E\n  [c].each { |x,| x }\nend\n")
+        assert !alike(b"[1].each { it }\n")
+        assert !alike(b"def f(a = a); end\n")
+        assert !alike(b"def f(a: a); end\n")
+        assert !alike(b"a\n  && b\n")
+        assert !alike(b"a\n  or b\n")
+        assert !alike(b"private def f = puts \"a\"\n")
+        assert !alike(b"def f(a,); end\n")
+        assert !alike(b"def f(&nil); end\n")
+        assert !alike(b"x = begin; a; rescue; return; else; b; end\n")
+    }
+}
+
+priv fn non_ascii(source: [u8]) -> bool needs { prism.C } { rn.runner.syntax.non_ascii_constant(source, prism.parse(source, .Latest)) }
+
+test "finds constants with a non ascii initial" {
+    provide { prism.C } {
+        assert std.text.join([source.clone() for source in [
+            "Ñame",
+            "A::Ñame",
+            "::Ñ",
+            "A::Ñ::B",
+            "Ñ::B",
+            "Ñ = 1",
+            "Ñ += 1",
+            "Ñ &&= 1",
+            "Ñ ||= 1",
+            "A::Ñ = 1",
+            "A::Ñ += 1",
+            "A::Ñ &&= 1",
+            "A::Ñ ||= 1",
+            "Ñ, a = 1",
+            "A::Ñ, a = 1",
+            "begin; rescue => Ñ; end",
+            "begin; rescue A::Ñ => e; end",
+            "class Ñ; end",
+            "class A < Ñ; end",
+            "module A::Ñ; end",
+            "case x; in Ñ then 1; end",
+            "case x; in Ñ(a) then 1; end",
+            "for Ñ in x; end",
+            "defined?(Ñ)",
+            "Ñ.new",
+        ] if !non_ascii(source)], ", ") == ""
+        // Latin-1 upper-case N with tilde (0xD1).
+        assert non_ascii(b"# encoding: iso-8859-1\n\xd1 = 1\n")
+    }
+}
+
+test "ignores other non ascii names and text" {
+    provide { prism.C } {
+        assert std.text.join([source.clone() for source in ["Name", "A::Bñ", "Añ = 1", "é = 1; é", "Ñ()", "A::Ñ()", "x.Ñ", ":Ñ", "x = 'Ñ'", "# Ñ\nx", "def Ñ; end", "{ Ñ: 1 }"] if non_ascii(source)], ", ") == ""
+    }
+}
+
+/// Whether nothing in the source is a doubt.
+priv fn taken(source: [u8]) -> bool needs { prism.C, rx.Cache } {
+    let tree = prism.parse(source, .Latest)
+    assert tree.errors().is_empty()
+    rn.runner.syntax.tree_doubt(tree, false).is_none()
+}
+
+test "doubts char type escapes as range ends" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        assert std.text.join([source.clone() for source in ["/[\\s-a]/", "/[\\d-a]/", "/[\\s-\\#]/", "/[\\d-\\h]/", "/[\\t-\\d]/", "/[)-\\d]/", "/[#-\\w]/", "/[aa-\\d]/"] if taken(source)], ", ") == ""
+        assert taken("/[a-z\\d]/")
+        assert std.text.join([source.clone() for source in ["/[\\p{L}-a]/", "/[[:alpha:]-a]/", "/[a-[:alpha:]]/", "/[a&&\\w-b]/"] if taken(source)], ", ") == ""
+        // Onigmo takes these: a `-` ending the class or starting it, and
+        // character types outside a class.
+        assert std.text.join([source.clone() for source in [
+            "/\\A\\d{4}-\\d{2}-\\d{2}\\z/",
+            "/\\A[\\w-]+\\z/",
+            "/[^\\d-]+/",
+            "/^\\/?[-\\w]+\\/[-\\w\\/]+$/",
+            "/[\\d-&&a]/",
+            "/[\\w\\-.]/",
+            "/[a\\-\\w]/",
+            "/[\\p{Alnum}\\p{M}._-]/",
+        ] if !taken(source)], ", ") == ""
+    }
+}
+
+test "knows long standing properties only" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        assert std.text.join([source.clone() for source in ["/\\p{Alnum}/", "/\\P{L}/", "/\\p{^Han}/", "/\\p{lowercase_letter}/", "/\\p{Lowercase Letter}/", "/[\\p{Cc}\\p{Cf}\\p{Co}\\p{Cn}\\p{Z}]/"] if !taken(source)], ", ") == ""
+        assert std.text.join([source.clone() for source in ["/\\p{In Variation Selectors}/", "/\\pL/", "/\\p{ L }/", "/\\p{Adlam}/", "/\\p{L/"] if taken(source)], ", ") == ""
+    }
+}
+
+test "takes fixed length lookbehinds" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        assert std.text.join([source.clone() for source in [
+            "/(?<=\\.org)/",
+            "/:(?<!::)([a-zA-Z]\\w*)/",
+            "/(?<=[A-Z])(?=[A-Z][a-z])|(?<=[a-z\\d])(?=[A-Z])/",
+            "/(?<![^\\\\]\\\\)\\\\\"/",
+            "/(?<=active|action)/",
+            "/(?<![^\\p{Space}\\p{P}\\p{S}])@(\\w[\\w.-]{0,58}[^\\W_]|\\w)/",
+            "/(?<=^)a/",
+            "/(?<=\\A)a/",
+            "/(?<=a # c\n)/x",
+            "/\n  (?<!\\[)      # not inside a link\n  (\\d+)\n  (?=\\s(?<!\\[)11\\.\\d+\\s+[A-Z\\[]|\\z)\n/x",
+            "/(?:\\boops!\\s*)?\\bpage\\s+not\\s+found\\b|(?<![\\w.\\/(-])(?:404(?:\\s+error)?|error\\s+404)(?![\\w.\\/)-])/i",
+            "/(?:\\A|[_-]|(?<=[a-z]))(?i:i?tin|ein)(?=[A-Z_-]|\\z)/",
+        ] if !taken(source)], ", ") == ""
+        assert std.text.join([source.clone() for source in [
+            "/(?<=a*)b/",
+            "/(?<=ab?)/",
+            "/(?<=a{2})/",
+            "/(?<=\\z)/",
+            "/(?<=\\Z)/",
+            "/(?<=\\X)/",
+            "/(?<=\\R)/",
+            "/(?<=(a))/",
+            "/(?<=\\1)(a)/",
+            "/(?<=\\p{In Variation Selectors})/",
+            "/(?<=é)/",
+            "/(?<=[é])/",
+            "/(?<=a # )\n b*)/x",
+            "/(?-x:(?<=#)a)/x",
+            "/(?x)(?<=#)\na*)b/",
+            "/(?mx:(?<=#)\na*))b/",
+        ] if taken(source)], ", ") == ""
+    }
+}
+
+test "doubts symbols that are not utf8" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        assert !taken(b"%I[\\xe9]")
+        assert !taken(b"%I[a \\xe9 b]")
+        assert taken(b"%I[\\xc3\\xa9]")
+        assert taken(b"%i[\\xe9]")
+        assert taken(b"%s(\\xe9)")
+        assert taken(b"x = 1; :\"#{x}\\xe9\"")
+        assert taken(b"\"\\xe9\"")
+    }
+}
+
+test "names and extensions from the default include" {
+    let files = RubyFiles.core()
+    assert std.text.join([path.clone() for path in ["a.rb", "x/.irbrc", ".pryrc", "Gemfile", "Rakefile", "config.ru", "lib/tasks/a.rake", "a.gemspec"] if !files.include(path)], ", ") == ""
+    assert std.text.join([path.clone() for path in ["README.md", "a.erb", "bin/rails", ".rb", "Gemfile.lock"] if files.include(path)], ", ") == ""
+}
+
+test "migrations up to the schema version are migrated" {
+    let version = b"20240101000000"
+    assert migrated_by(b"20230101000000_create_a.rb", version)
+    assert migrated_by(b"20240101000000_create_a.rb", version)
+    assert !migrated_by(b"20240101000001_create_a.rb", version)
+    assert !migrated_by(b"2023_create_a.rb", version)
+    assert migrated_by(b"v2_202301010000009.rb", version)
+    assert !migrated_by(b"20230101000000_create_a.rb", b"")
+}

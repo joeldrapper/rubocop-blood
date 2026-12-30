@@ -1,0 +1,150 @@
+namespace rn.cops.layout_empty_line_after_magic_comment
+
+// Expectations are upstream RuboCop 1.92.3's.
+
+priv fn config(number: Option<i64>) -> str {
+    let option = match number { .Some(n) => "  NumberOfEmptyLines: ${n}\n", .None => "" }
+    "AllCops:\n  TargetRubyVersion: 3.4\n${COP_NAME}:\n  Enabled: true\n${option}"
+}
+
+/// (line, 1-based column, char length, message) of each offense, and the
+/// source with the corrections applied.
+priv fn run(source: [u8], number: Option<i64>) -> (Vec<(u64, u64, u64, str)>, Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let run = rn.testing.run_cop(config(number), COP_NAME, source)
+    let file = rn.source.SourceFile.from_bytes("t.rb", source.to_vec())
+    let index = file.line_index()
+    let corrected = source.to_vec()
+    let found: Vec<(u64, u64, u64, str)> = []
+    for offense in run.offenses {
+        if offense.corrector is .Some(corrector) { corrected = corrector.rewrite(file.raw) }
+        let (line, column) = index.line_col(offense.begin)
+        found.push((line, column + 1, index.char_len(offense.begin, offense.end), offense.message.clone()))
+    }
+    (move found, move corrected)
+}
+
+priv fn msg(expected: u64, actual: u64) -> str {
+    let lines = if expected == 1 { "line" } else { "lines" }
+    "Expected at least ${expected} empty ${lines} after magic comments; found ${actual}."
+}
+
+priv fn offense_at(src: [u8], line: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let (offenses, _) = run(src, .None)
+    let want: Vec<(u64, u64, u64, str)> = [(line, 1, 1, msg(1, 0))]
+    assert offenses == want
+}
+
+priv fn no_offense(src: [u8]) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let (offenses, _) = run(src, .None)
+    assert offenses.is_empty()
+}
+
+test "recognizes magic comment styles" {
+    provide { rx.Cache } {
+        for text in [
+            "# frozen_string_literal: true",
+            "# FROZEN-STRING-LITERAL: TRUE",
+            "# frozen_string_literal: yes",
+            "# encoding: utf-8",
+            "# coding: utf-8 extra",
+            "# rbs_inline: enabled",
+            "# warn_indent: true",
+            "# shareable_constant_value: literal",
+            "# typed: \u{fc}",
+            "# -*- encoding: utf-8; frozen_string_literal: true -*-",
+            "# vim: ft=ruby, fileencoding=utf-8",
+            "#vim: a=b, fileencoding=x",
+        ] {
+            assert rn.cops.util.magic_comment.MagicComment.parse(text).any()
+        }
+        for text in [
+            "# rbs_inline: maybe",
+            "# vim: fileencoding=utf-8",
+            "# vim: fileencoding=x, ",
+            "# -*- ; ; -*- frozen_string_literal: true",
+            "# frozen_string_literal: true # x",
+            "# typed: \u{fffd}",
+            "# rubocop:disable Foo",
+        ] {
+            assert !rn.cops.util.magic_comment.MagicComment.parse(text).any()
+        }
+    }
+}
+
+test "shebang and several magic comments" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offenses, out) = run(b"#!/usr/bin/env ruby\n# frozen_string_literal: true\nclass A; end\n", .None)
+        let want: Vec<(u64, u64, u64, str)> = [(3, 1, 1, msg(1, 0))]
+        assert offenses == want
+        assert out == b"#!/usr/bin/env ruby\n# frozen_string_literal: true\n\nclass A; end\n"
+        no_offense(b"#!/usr/bin/env ruby\nclass A; end\n")
+        offense_at(b"# encoding: utf-8\n# frozen_string_literal: true\n# typed: true\nx = 1\n", 4)
+        offense_at(b"# -*- coding: utf-8 -*-\n# typed: strict\n# not magic\n\nx\n", 3)
+    }
+}
+
+test "magic comment followed by a normal comment" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        offense_at(b"# frozen_string_literal: true\n# Some doc\nclass A; end\n", 2)
+        offense_at(b"# frozen_string_literal: true\n# \xe6\x97\xa5\nx = 1\n", 2)
+    }
+}
+
+test "begin end blocks" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        no_offense(b"=begin\n# frozen_string_literal: true\n=end\nx = 1\n")
+        // Unanchored editor patterns match inside the block; counting starts
+        // at the block's first line.
+        offense_at(b"=begin\n-*- coding: utf-8 -*-\n=end\nx = 1\n", 2)
+        offense_at(b"=begin\n# vim: ft=ruby, fileencoding=utf-8\n=end\nx = 1\n", 2)
+        offense_at(b"# typed: true\n=begin\nfoo\n=end\nx\n", 2)
+    }
+}
+
+test "blank lines and magic only files" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        no_offense(b"# frozen_string_literal: true\n\nx = 1\n")
+        no_offense(b"# frozen_string_literal: true\n   \t\nx\n")
+        no_offense(b"# frozen_string_literal: true\n\0\nx\n")
+        no_offense(b"# frozen_string_literal: true\n")
+        no_offense(b"# frozen_string_literal: true")
+        no_offense(b"# frozen_string_literal: true\n\n\n")
+        // `processed_source.lines` ends at `__END__`.
+        no_offense(b"# frozen_string_literal: true\n__END__\nfoo\n")
+        no_offense(b"# frozen_string_literal: true\n\n__END__\n")
+        offense_at(b"# frozen_string_literal: true\nx\n# typed: true\n", 2)
+        no_offense(b"x = 1 # frozen_string_literal: true\ny = 2\n")
+    }
+}
+
+test "crlf and bom" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offenses, out) = run(b"# frozen_string_literal: true\r\nx = 1\r\n", .None)
+        let want: Vec<(u64, u64, u64, str)> = [(2, 1, 1, msg(1, 0))]
+        assert offenses == want
+        assert out == b"# frozen_string_literal: true\r\n\nx = 1\r\n"
+        offense_at(b"\xef\xbb\xbf# frozen_string_literal: true\nx = 1\n", 2)
+        no_offense(b"\xef\xbb\xbf# frozen_string_literal: true\r\n\r\nx = 1\r\n")
+    }
+}
+
+test "number of empty lines" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src = b"# frozen_string_literal: true\r\n\r\nx = 1\r\n"
+        let (offenses, out) = run(src, .Some(2))
+        let want: Vec<(u64, u64, u64, str)> = [(2, 1, 1, msg(2, 1))]
+        assert offenses == want
+        assert out == b"# frozen_string_literal: true\r\n\n\r\nx = 1\r\n"
+        let (offenses, out) = run(b"# typed: true\nx\n", .Some(3))
+        let want: Vec<(u64, u64, u64, str)> = [(2, 1, 1, msg(3, 0))]
+        assert offenses == want
+        assert out == b"# typed: true\n\n\n\nx\n"
+    }
+}
+
+test "rejects invalid number" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let found = rn.testing.try_named("${COP_NAME}:\n  NumberOfEmptyLines: 0\n", COP_NAME, "t.rb", b"")
+        assert found.bridged.is_some()
+    }
+}

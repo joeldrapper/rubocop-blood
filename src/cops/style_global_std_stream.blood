@@ -1,0 +1,62 @@
+namespace rn.cops.style_global_std_stream
+
+pub const COP_NAME: str = "Style/GlobalStdStream"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleGlobalStdStream), notes: "0 diffs (offenses, -a, -A): spec corpus, spec suite, 5 repos src/default, Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect, adversarial inputs (CRLF, Shift_JIS, binary, heredocs, `{STDOUT:}`). Upstream's Symbol replacement (`gvar_name.to_sym`) makes rubocop-md's `rewrite` raise (`gsub!` on a Symbol) under -A on a Markdown file, aborting the run (exit 2, rails src); reproduced via #375." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleGlobalStdStream(Box.new(Configured { corrects_safely: options.corrects_safely() })))
+}
+
+@derive(Copy)
+pub struct Configured { corrects_safely: bool }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.ConstantReadNode, .ConstantPathNode]) {
+        let node = nodes.node(id)
+        let .Some(name) = global_name(node) else { continue }
+        let .Some(global) = global_for(name) else { continue }
+        if nodes.parent_node(id) is .Some(parent) && is_accepted(parent, node, global) { continue }
+        let begin = node.location().start()
+        // In `{STDOUT:}` the location has the colon too.
+        let end = if node.kind() == .ConstantReadNode { begin + name.len() } else { node.location().end() }
+        // Upstream replaces with a Symbol.
+        let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+        let _ = corrector.replace_symbol(begin, end, global)
+        let offense = rn.offense.Offense.new(COP_NAME, "Use `${global}` instead of `${std.text.from_utf8_lossy(name)}`.", begin, end).corrected_with(move corrector)
+        offense.correction_safe = cop.corrects_safely
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// The name of `(const {nil? cbase} _)`.
+priv fn global_name(node: prism.Node) -> Option<[u8]> {
+    if node.as_constant_read_node() is .Some(constant) { return .Some(constant.name().as_slice()) }
+    let path = node.as_constant_path_node()?
+    if path.parent().is_some() { .None } else { .Some(path.name()?.as_slice()) }
+}
+
+/// The global variable for a standard stream's constant.
+priv fn global_for(name: [u8]) -> Option<str> {
+    if !name.starts_with(b"STD") { return .None }
+    if name == b"STDIN" { return .Some("$$stdin") }
+    if name == b"STDOUT" { return .Some("$$stdout") }
+    if name == b"STDERR" { .Some("$$stderr") } else { .None }
+}
+
+/// Whether the constant is the target of an assignment (a `casgn`, not a
+/// `const`), or the value of `$stdout = STDOUT`.
+priv fn is_accepted(parent: prism.Node, constant: prism.Node, global: str) -> bool {
+    match parent.kind() {
+        .ConstantPathWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode | .ConstantPathOperatorWriteNode => constant.kind() == .ConstantPathNode && constant.index() == parent.index() + 1
+        .GlobalVariableWriteNode => constant.kind() == .ConstantReadNode && parent.as_global_variable_write_node() is .Some(write) && is_named(write.name(), global)
+        _ => false
+    }
+}
+
+priv fn is_named(id: prism.ConstantId, name: [u8]) -> bool { id.as_slice() == name }

@@ -1,0 +1,51 @@
+namespace rn.cops.lint_percent_symbol_array
+
+pub const COP_NAME: str = "Lint/PercentSymbolArray"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintPercentSymbolArray), notes: "zero diffs (offenses + edits, -a/-A) on the spec corpus, 5 repos x default/own config (no offenses there), and adversarial inputs (binary, ISO-8859-1, Shift_JIS, CRLF, escapes, dsym elements, non-ASCII alnum); no config options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintPercentSymbolArray(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } { check(file.source, file.nodes()) }
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ArrayNode) {
+        let .Some(array) = nodes.node(id).as_array_node() else { continue }
+        let .Some(opening) = array.opening_loc() else { continue }
+        if !opening.as_slice().starts_with(b"%i") && !opening.as_slice().starts_with(b"%I") { continue }
+        if contains_colons_or_commas(array, source) { offenses.push(offense(array)) }
+    }
+    move offenses
+}
+
+/// `contains_colons_or_commas?`
+priv fn contains_colons_or_commas(array: prism.ArrayNode, source: rn.source.SourceFile) -> bool needs { prism.C } {
+    let elements = array.elements()
+    for i in 0..elements.len() {
+        let .Some(symbol) = elements.at(i).as_symbol_node() else { continue }
+        let value = symbol.unescaped()
+        if !value.starts_with(b":") && !value.ends_with(b",") { continue }
+        let value = rn.cops.lint_percent_string_array.element_value(array, elements.at(i), value, source)
+        if rn.cops.lint_percent_string_array.has_alphanumeric(value, source) { return true }
+    }
+    false
+}
+
+priv fn offense(array: prism.ArrayNode) -> rn.offense.Offense {
+    let edits: Vec<rn.offense.Edit> = []
+    for element in array.elements().iter() {
+        let range = element.location()
+        if range.as_slice().starts_with(b":") { edits.push(rn.offense.Edit.remove(range.start(), range.start() + 1)) }
+        if range.as_slice().ends_with(b",") { edits.push(rn.offense.Edit.remove(range.end() - 1, range.end())) }
+    }
+    let range = array.location()
+    let message = "Within `%i`/`%I`, ':' and ',' are unnecessary and may be unwanted in the resulting symbols."
+    let offense = rn.offense.Offense.warning(COP_NAME, message, range.start(), range.end())
+    if edits.is_empty() { move offense } else { offense.corrected_by(move edits) }
+}

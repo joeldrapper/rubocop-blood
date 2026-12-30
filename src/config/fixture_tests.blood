@@ -1,0 +1,270 @@
+/// Spot checks on the hand-made fixtures in `tests/fixtures/config/`, whose
+/// full resolution was compared with upstream by the differential harness
+/// (`difftest_tests.blood`). These pin a few facts per fixture so a
+/// regression shows up in a plain `blood test`, without Ruby. Only fixtures
+/// that need no Ruby are resolved here.
+namespace rn.config.fixture_tests
+
+priv fn end_log(move log: Mutex<Vec<rn.config.context.Printed>>) { let _ = Mutex.into_inner(move log) }
+
+priv fn fixture(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } { "${rn.config.context.package_dir()}/tests/fixtures/config/${name}" }
+
+priv fn store(name: str) -> rn.config.loader.ConfigStore needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let opts = rn.config.context.ConfigOptions.new(fixture(name))
+    opts.home = .None
+    opts.xdg_config_home = .None
+    rn.testing.ok(rn.config.loader.ConfigStore.new(move opts))
+}
+
+/// A fixture directory's store and the configuration's number in it.
+struct Found {
+    store: rn.config.loader.ConfigStore
+    id: rn.config.loader.ConfigId
+}
+
+priv fn Found.config(found: Found) -> rn.config.config.Config from { found } {
+    rn.config.config.Config { own: [], lent: .Some(found.store.context.tables), index: found.id.index }
+}
+
+priv fn found(name: str, dir: str) -> Found needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let s = store(name)
+    let id = rn.testing.ok(s.for_dir(rn.config.pathutil.join(fixture(name), dir)))
+    assert !s.started_ruby()
+    Found { store: move s, id }
+}
+
+priv fn error(name: str) -> str needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let s = store(name)
+    match s.for_dir(fixture(name)) {
+        .Ok(_) => "no error"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn int(config: rn.config.config.Config, cop: str, key: str) -> Option<i64> { config.for_cop(cop)?.int(key) }
+
+priv fn strings(config: rn.config.config.Config, cop: str, key: str) -> Vec<str> {
+    let .Some(options) = config.for_cop(cop) else { return [] }
+    options.strings(key)
+}
+
+priv fn string(config: rn.config.config.Config, cop: str, key: str) -> str {
+    let .Some(options) = config.for_cop(cop) else { return "" }
+    let .Some(value) = options.str(key) else { return "" }
+    value.to_owned()
+}
+
+test "inherit_chain" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        let main = found("inherit_chain", ".")
+        let root = main.config()
+        // Later inherit_from entries win; the file's own settings win over both.
+        assert int(root, "Layout/LineLength", "Max") == .Some(120)
+        assert int(root, "Metrics/MethodLength", "Max") == .Some(20)
+        let base = fixture("inherit_chain")
+        // Paths in an inherited file not named `.rubocop*` are relative to the
+        // working directory (here the fixture root), not to that file.
+        let exclude = strings(root, "Layout/LineLength", "Exclude")
+        let parent = rn.config.pathutil.dirname(base)
+        assert exclude == ["${parent}/legacy/**/*"]
+        assert root.file_to_exclude("${base}/tmp/e.rb")
+        assert root.cop_relevant_file("Metrics/MethodLength", "${base}/lib/a.rb")
+        assert !root.cop_relevant_file("Metrics/MethodLength", "${base}/lib/long/b.rb")
+
+        let below = found("inherit_chain", "spec")
+        let spec = below.config()
+        assert string(spec, "Style/StringLiterals", "EnforcedStyle") == "single_quotes"
+        assert !spec.cop_relevant_file("Metrics/BlockLength", "${base}/spec/support/helper.rb")
+
+        let alone = found("inherit_chain", "standalone/nested")
+        let standalone = alone.config()
+        assert standalone.target_ruby_version() == 3.1
+        assert !standalone.cop_enabled_in_config("Style/Documentation")
+    }
+}
+
+test "inherit_mode" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        let main = found("inherit_mode", ".")
+        let root = main.config()
+        let base = fixture("inherit_mode")
+        assert strings(root, "Metrics/BlockLength", "AllowedMethods") == ["refine", "context", "describe"]
+        // Per-cop override drops the inherited Exclude.
+        assert strings(root, "Style/SymbolArray", "Exclude") == ["${base}/only_this.rb"]
+        // Not listed in inherit_mode: the file's own value replaces the inherited one.
+        assert strings(root, "Naming/MethodName", "AllowedPatterns") == ["\\Atest_"]
+
+        let below = found("inherit_mode", "sub")
+        let sub = below.config()
+        // The parent's `merge: AllowedMethods` still applies: the file-level
+        // inherit_mode is the merge of both files' settings, and for it upstream
+        // (`should_union?`) checks only `merge`, never `override`.
+        assert strings(sub, "Metrics/BlockLength", "AllowedMethods") == ["refine", "context", "describe", "it"]
+    }
+}
+
+test "departments" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        let main = found("departments", ".")
+        let root = main.config()
+        let opts = rn.config.config.RegistryOptions.default()
+        assert !root.cop_enabled("Style/Documentation", opts)
+        assert root.cop_enabled("Style/StringLiterals", opts)
+        assert !root.cop_enabled("Layout/LineLength", opts)
+        assert !root.cop_enabled("Metrics/AbcSize", opts)
+        assert root.cop_enabled("Metrics/MethodLength", opts)
+
+        let below = found("departments", "nested")
+        let nested = below.config()
+        assert nested.cop_enabled("Layout/LineLength", opts)
+        assert !nested.cop_enabled("Layout/IndentationWidth", opts)
+    }
+}
+
+test "new_cops" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        let opts = rn.config.config.RegistryOptions.default()
+        let main = found("new_cops_enable", ".")
+        let on = main.config()
+        assert on.cop_enabled("Style/RedundantLineContinuation", opts)
+        assert !on.cop_enabled("Style/ArrayIntersect", opts)
+        let below = found("new_cops_enable", "off")
+        let off = below.config()
+        assert !off.cop_enabled("Style/RedundantLineContinuation", opts)
+
+        let other = found("new_cops_pending", ".")
+        let pending = other.config()
+        assert pending.cop_enabled("Lint/AmbiguousRange", opts)
+        assert !pending.cop_enabled("Style/RedundantLineContinuation", opts)
+        let enable_pending = rn.config.config.RegistryOptions.default()
+        enable_pending.enable_pending_cops = true
+        assert pending.cop_enabled("Style/RedundantLineContinuation", enable_pending)
+    }
+}
+
+test "disabled_and_enabled_by_default" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        let opts = rn.config.config.RegistryOptions.default()
+        let one = found("disabled_by_default", ".")
+        let disabled = one.config()
+        assert disabled.cop_enabled("Style/StringLiterals", opts)
+        assert disabled.cop_enabled("Lint/UselessAssignment", opts)
+        assert !disabled.cop_enabled("Style/Documentation", opts)
+        assert disabled.cop_enabled("Layout/IndentationWidth", opts)
+
+        let other = found("enabled_by_default", ".")
+        let enabled = other.config()
+        assert enabled.cop_enabled("Style/Send", opts)
+        assert !enabled.cop_enabled("Style/Copyright", opts)
+        assert !enabled.cop_enabled("Layout/LineLength", opts)
+    }
+}
+
+test "yaml_plain_erb_does_not_start_ruby" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        let main = found("yaml_plain_erb", ".")
+        assert int(main.config(), "Layout/LineLength", "Max") == .Some(99)
+    }
+}
+
+test "target_versions" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        assert target_ruby("target_ruby_version_file") == 3.2
+        assert target_ruby("target_ruby_gemspec") == 3.0
+        assert target_ruby("target_ruby_tool_versions") == 3.3
+        let main = found("target_ruby_config", ".")
+        let c = main.config()
+        assert c.target_ruby_version() == 3.4
+        assert c.target_rails_version() == 7.2
+        assert c.parser_engine() == "parser_prism"
+        let locked = found("target_ruby_version_file", ".")
+        assert locked.config().target_rails_version() == 7.1
+    }
+}
+
+test "errors" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        assert error("error_unknown_cop").starts_with("unrecognized cop or department Style/NoSuchCop found in .rubocop.yml")
+        assert error("error_renamed_cop").starts_with("The `Style/MethodMissing` cop has been split")
+        assert error("error_bad_style").contains("backticks")
+        assert error("error_bad_target_ruby").starts_with("RuboCop found unsupported Ruby version 1.9")
+        assert error("error_yaml_class") == "Tried to load unspecified class: Object"
+        assert error("error_empty_section").starts_with("empty section")
+        assert error("error_not_hash").starts_with("Malformed configuration in ")
+        assert error("error_missing_inherit").contains("nope.yml")
+    }
+}
+
+test "globs_and_enabled_nil" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        let main = found("globs", ".")
+        let c = main.config()
+        let base = fixture("globs")
+        assert c.file_to_include("${base}/tasks/t.rake")
+        assert c.file_to_include("${base}/config.ru")
+        assert c.file_to_exclude("${base}/vendor/v.rb")
+        // Ruby's FNM_EXTGLOB is brace expansion only: `!(keep)` is literal.
+        assert !c.file_to_exclude("${base}/other/skip/s.rb")
+        assert c.cop_relevant_file("Style/Documentation", "${base}/app/models/m.rb")
+        assert !c.cop_relevant_file("Style/Documentation", "${base}/tasks/t.rake")
+
+        let other = found("enabled_nil", ".")
+        let config = other.config()
+        // `Enabled: ~` merged over the default leaves the default's `true`.
+        assert rn.testing.some(config.for_cop("Style/StringLiterals")).enabled() is .Bool(true)
+    }
+}
+
+test "warnings" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        let s = store("warnings")
+        let id = rn.testing.ok(s.for_dir(fixture("warnings")))
+        let err = ""
+        log.with { mut l =>
+            for p in l { err.push(p.text) }
+        }
+        assert err.contains(".rubocop.yml:6: `Max` is concealed by line 8")
+        assert err.contains("Warning: no department given for LineLength.")
+        assert err.contains("AllCops/Excludes was renamed to AllCops/Exclude")
+        assert err.contains("Style/StringLiterals does not support Bogus parameter.")
+        assert int(s.config(id), "Layout/LineLength", "Max") == .Some(120)
+    }
+}
+
+priv fn target_ruby(name: str) -> f64 needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let main = found(name, ".")
+    main.config().target_ruby_version()
+}
+
+priv fn doubled(c: rn.config.config.Config, n: u64) -> u64 { if c.for_cop("Layout/LineLength").is_some() { n * 2 } else { 0 } }
+
+test "store_and_config_are_shareable_across_threads" {
+    let log: Mutex<Vec<rn.config.context.Printed>> = Mutex.new([])
+    defer end_log(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, rx.Cache, rn.config.libyaml.C, prism.C, rn.config.context.Output.Captured(log), rn.config.helper.Ruby.Live } {
+        let f = found("globs", ".")
+        let c = f.config()
+        let xs: Vec<u64> = [1, 2, 3]
+        assert std.tasks.par_map(xs, { x => doubled(c, x) }) == [2, 4, 6]
+    }
+}

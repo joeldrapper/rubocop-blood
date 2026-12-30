@@ -1,0 +1,240 @@
+namespace rn.cops.naming_method_name
+
+pub const COP_NAME: str = "Naming/MethodName"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingMethodName), notes: "zero diffs: spec corpus (157/157), 5 repos src/default (896), difftest repos and rubocop spec suite (157/157); EnforcedStyle camelCase, AllowedPatterns+ForbiddenIdentifiers+ForbiddenPatterns (incl. non-ASCII entries), camelCase+patterns, empty ForbiddenIdentifiers+IgnoredPatterns on spec corpus+rails+discourse+mastodon; adversarial files (def/defs/endless, operators, alias/alias_method, define_method/define_singleton_method, attr_*, Struct.new/Data.define members, &., numblock/it, heredocs, __FILE__, __END__, directives, CRLF+BOM, Latin-1, Shift_JIS, binary with high bytes, invalid escapes) x 13 configs at TargetRubyVersion 2.7/3.3/3.4, json and emacs output, exit codes and errors; binary forbidden names carry raw bytes (formatter crashes match); -a/-A on edge files (no autocorrect)" }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let allowed_patterns = rn.cops.util.allowed_patterns(options)?
+    let forbidden_patterns = rn.cops.mixins.forbidden_pattern.forbidden_patterns(options)?
+    let forbids_identifiers = options.get("ForbiddenIdentifiers") is .Some(.Array(names)) && !names.is_empty()
+    .Ok(.NamingMethodName(Box.new(Configured {
+        style: rn.cops.mixins.configurable_naming.NamingStyle.from_config(options)?,
+        forbidden_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers.from_config(options, "ForbiddenIdentifiers")?,
+        string_op_first: !allowed_patterns.is_empty() || !forbidden_patterns.is_empty() || forbids_identifiers,
+        allowed_patterns,
+        forbidden_patterns,
+        binary_utf8_escapes: config.target_ruby_version() < 3.3,
+    })))
+}
+
+pub struct Configured {
+    style: rn.cops.mixins.configurable_naming.NamingStyle
+    allowed_patterns: Vec<rn.config.value.Regexp>
+    forbidden_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers
+    forbidden_patterns: Vec<rn.config.value.Regexp>
+    /// Whether `handle_method_name` runs a string operation on the name
+    /// before `name.to_sym`: a regexp of `AllowedPatterns` or
+    /// `ForbiddenPatterns`, or `ForbiddenIdentifiers`' `delete` (each only
+    /// when its list is not empty).
+    string_op_first: bool
+    /// Whether a literal with a `\u` escape is UTF-8 in a binary file
+    /// (`TargetRubyVersion` below 3.3).
+    binary_utf8_escapes: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, rx.Cache } {
+    let nodes = file.nodes()
+    let check = Check { cop, file, binary: file.source.encoding().is_binary(), offenses: [], seen: Set.new() }
+    for id in nodes.ids_of_any([.DefNode, .AliasMethodNode, .CallNode]) {
+        let node = nodes.node(id)
+        if move check.visit(node, id) is .Err(raised) { raised.report(file, COP_NAME, node.location().start()) }
+    }
+    move check.offenses
+}
+
+struct Check {
+    cop: view Configured
+    file: view rn.cops.FileContext
+    /// The source is ASCII-8BIT, and so are the names in it.
+    binary: bool
+    offenses: Vec<rn.offense.Offense>
+    /// Ranges already reported (`Base#add_offense` drops repeats).
+    seen: Set<(u64, u64)>
+}
+
+priv fn Check.visit(mut check: Check, node: prism.Node, id: u32) -> Result<(), rn.cops.util.ruby_name.Raised> needs { prism.C, rx.Cache } {
+    if node.as_call_node() is .Some(call) { return check.on_send(call) }
+    if node.as_def_node() is .Some(def) { return check.on_def(def, id) }
+    if node.as_alias_method_node() is .Some(alias)
+        && alias.new_name().kind() == .SymbolNode
+        && check.literal(alias.new_name()) is .Some(name) {
+        return check.handle_method_name(name, name.begin, name.end)
+    }
+    .Ok(())
+}
+
+/// `on_def` and `on_defs`.
+priv fn Check.on_def(mut check: Check, def: prism.DefNode, id: u32) -> Result<(), rn.cops.util.ruby_name.Raised> needs { rx.Cache } {
+    let token = def.name().as_slice()
+    if rn.cops.util.nil_methods.operator_method(token) { return .Ok(()) }
+    let name = rn.cops.util.ruby_name.Name.in_buffer(token, check.file.source)
+    let range = def.name_loc()
+    match check.judge(name)? {
+        .Fine => {}
+        .Forbidden => check.add_forbidden(name, range.start(), range.end())
+        .WrongStyle => match rn.cops.mixins.configurable_formatting.class_emitter_method(check.file.nodes(), id) {
+            .Ok(true) => {}
+            .Ok(false) => check.add_style(range.start(), range.end())
+            .Err(()) => return .Err(rn.cops.util.ruby_name.Raised { class: "NoMethodError", message: "undefined method `defs_type?' for nil" })
+        }
+    }
+    .Ok(())
+}
+
+/// `on_send`, which has no `on_csend` alias.
+priv fn Check.on_send(mut check: Check, call: prism.CallNode) -> Result<(), rn.cops.util.ruby_name.Raised> needs { prism.C, rx.Cache } {
+    if call.is_safe_navigation() { return .Ok(()) }
+    let method = call.name().as_slice()
+    if method == b"new" {
+        if call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"Struct"]) { return check.on_struct(call) }
+    } else if method == b"define" {
+        if call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"Data"]) {
+            for argument in rn.cops.util.arguments.all(call) {
+                if check.literal(argument) is .Some(name) { check.handle_method_name(name, name.begin, name.end)? }
+            }
+        }
+    } else if method == b"define_method" || method == b"define_singleton_method" {
+        if call.arguments() is .Some(arguments)
+            && arguments.arguments().first() is .Some(argument)
+            && check.literal(argument) is .Some(name) {
+            let (begin, end) = range_position(call)
+            return check.handle_method_name(name, begin, end)
+        }
+    } else if method == b"alias_method" {
+        let arguments = rn.cops.util.arguments.all(call)
+        if arguments.len() == 2 && check.literal(arguments[0]) is .Some(name) {
+            return check.handle_method_name(name, name.begin, name.end)
+        }
+    } else if method == b"attr" || method == b"attr_reader" || method == b"attr_writer" || method == b"attr_accessor" {
+        if call.receiver().is_none() { return check.handle_attr_accessor(call) }
+    }
+    .Ok(())
+}
+
+/// The members of `Struct.new`, after the class name if a string gives one.
+priv fn Check.on_struct(mut check: Check, call: prism.CallNode) -> Result<(), rn.cops.util.ruby_name.Raised> needs { prism.C, rx.Cache } {
+    let first = true
+    for argument in rn.cops.util.arguments.all(call) {
+        if check.literal(argument) is .Some(name) && !(first && name.is_string) {
+            check.handle_method_name(name, name.begin, name.end)?
+        }
+        first = false
+    }
+    .Ok(())
+}
+
+priv fn Check.handle_attr_accessor(mut check: Check, call: prism.CallNode) -> Result<(), rn.cops.util.ruby_name.Raised> needs { prism.C, rx.Cache } {
+    let arguments = rn.cops.util.arguments.all(call)
+    for argument in arguments {
+        let .Some(literal) = check.literal(argument) else { continue }
+        match check.judge(literal.name)? {
+            .Fine => {}
+            .Forbidden => {
+                // `register_forbidden_name(send)` names the last argument,
+                // whichever is forbidden.
+                let last = arguments[arguments.len() - 1]
+                let name = rn.cops.util.ruby_name.Name { bytes: [], binary: false }
+                if check.literal(last) is .Some(found) { name = found.name }
+                check.add_forbidden(name, last.location().start(), last.location().end())
+            }
+            .WrongStyle => {
+                let (begin, end) = range_position(call)
+                check.add_style(begin, end)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// `handle_method_name`: a forbidden name is reported at the literal, one
+/// in the wrong style at `begin..end`.
+priv fn Check.handle_method_name(mut check: Check, literal: Literal, begin: u64, end: u64) -> Result<(), rn.cops.util.ruby_name.Raised> needs { rx.Cache } {
+    let name = literal.name
+    if !check.cop.string_op_first && name.is_broken() {
+        // `name.to_sym` is then the first to look at the characters.
+        let inspected = std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.quoted(name.bytes, .Utf8, true))
+        return .Err(rn.cops.util.ruby_name.Raised { class: "EncodingError", message: "invalid symbol in encoding UTF-8 :${inspected}" })
+    }
+    match check.judge(name)? {
+        .Fine => {}
+        .Forbidden => check.add_forbidden(name, literal.begin, literal.end)
+        .WrongStyle => if !rn.cops.util.nil_methods.operator_method(name.bytes) { check.add_style(begin, end) }
+    }
+    .Ok(())
+}
+
+@derive(Copy)
+enum Verdict {
+    Fine
+    Forbidden
+    WrongStyle
+}
+
+/// What the configuration makes of a name, tried in RuboCop's order: allowed
+/// patterns, forbidden identifiers and patterns, then the format.
+priv fn Check.judge(check: Check, name: rn.cops.util.ruby_name.Name) -> Result<Verdict, rn.cops.util.ruby_name.Raised> needs { rx.Cache } {
+    if name.is_broken() { return .Err(rn.cops.util.ruby_name.Raised { class: "ArgumentError", message: "invalid byte sequence in UTF-8" }) }
+    let cop = check.cop
+    let text = name.text()
+    if name.any_match(cop.allowed_patterns)? { return .Ok(.Fine) }
+    if cop.forbidden_identifiers.include(text) || name.any_match(cop.forbidden_patterns)? { return .Ok(.Forbidden) }
+    // The format is anchored with `^` and `$`, so any line may match.
+    let styled = if text.contains("\n") { text.split("\n").any({ line => cop.style.matches(line) }) } else { cop.style.matches(text) }
+    .Ok(if styled { .Fine } else { .WrongStyle })
+}
+
+/// A Parser `sym` or `str`.
+struct Literal {
+    name: rn.cops.util.ruby_name.Name
+    is_string: bool
+    begin: u64
+    end: u64
+}
+
+priv fn Check.literal(check: Check, node: prism.Node) -> Option<Literal> needs { prism.C } {
+    let range = node.location()
+    let (value, utf8_escape, is_string) = if node.as_symbol_node() is .Some(symbol) {
+        if rn.cops.util.parser_literal.is_dsym(symbol) { return .None }
+        // Prism carries a `\u` escape's forced UTF-8 over to a bare `alias`
+        // name after it; such a name holds no escape.
+        (symbol.unescaped(), symbol.is_forced_utf8_encoding() && symbol.opening_loc().is_some(), false)
+    } else if node.as_string_node() is .Some(string) {
+        if !rn.cops.util.parser_literal.is_str(string) { return .None }
+        (string.unescaped(), string.is_forced_utf8_encoding(), true)
+    } else if node.kind() == .SourceFileNode {
+        let name = rn.cops.util.ruby_name.Name { bytes: std.bytes.of_str(check.file.path), binary: check.binary }
+        return .Some(Literal { name, is_string: true, begin: range.start(), end: range.end() })
+    } else {
+        return .None
+    }
+    let name = rn.cops.util.ruby_name.Name {
+        bytes: rn.cops.util.parser_literal.literal_value(node, value, check.file.source),
+        binary: check.binary && !(utf8_escape && check.cop.binary_utf8_escapes),
+    }
+    .Some(Literal { name, is_string, begin: range.start(), end: range.end() })
+}
+
+
+/// `range_position(node)`: from one character past the selector to the end
+/// of the `send`.
+priv fn range_position(call: prism.CallNode) -> (u64, u64) {
+    let (begin, end) = rn.shapes.send_range(call)
+    let selector_end = if call.message_loc() is .Some(selector) { selector.end() } else { begin }
+    (std.num.min(selector_end + 1, end), end)
+}
+
+/// `register_forbidden_name`. RuboCop writes a binary name's bytes as they are.
+priv fn Check.add_forbidden(mut check: Check, name: rn.cops.util.ruby_name.Name, begin: u64, end: u64) {
+    let (quoted, state) = name.quote()
+    let message = "`${quoted}` is forbidden, use another method name instead."
+    check.add(rn.offense.Offense.new(COP_NAME, message, begin, end).with_message_state(state))
+}
+
+priv fn Check.add_style(mut check: Check, begin: u64, end: u64) {
+    check.add(rn.offense.Offense.new(COP_NAME, "Use ${check.cop.style.name()} for method names.", begin, end))
+}
+
+priv fn Check.add(mut check: Check, move offense: rn.offense.Offense) {
+    if check.seen.insert((offense.begin, offense.end)) { check.offenses.push(move offense) }
+}

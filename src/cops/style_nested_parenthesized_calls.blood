@@ -1,0 +1,111 @@
+namespace rn.cops.style_nested_parenthesized_calls
+
+pub const COP_NAME: str = "Style/NestedParenthesizedCalls"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNestedParenthesizedCalls), notes: "0 diffs: spec corpus, 9 default/src trees, AllowedMethods (custom/empty) and deprecated IgnoredMethods/ExcludedMethods (incl. regexp) scratch dirs, each at default and TargetRubyVersion 3.4, with adversarial inputs (CRLF, multibyte, continuations, heredocs, &., block-pass, numbered/it blocks); native autocorrect -a/-A on specs, full corpus and scratch dirs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleNestedParenthesizedCalls(Box.new(Configured { allowed_methods: allowed_methods(options) })))
+}
+
+/// `AllowedMethods#allowed_methods`, keeping only the strings: the mixin
+/// compares each entry with `name.to_s`, so nothing else ever matches. The
+/// deprecated lists count as patterns once they hold a regexp.
+priv fn allowed_methods(options: rn.config.config.CopConfig) -> Vec<Vec<u8>> {
+    let methods = names_in(options, "AllowedMethods")
+    if has_regexp(options, "IgnoredMethods") || has_regexp(options, "ExcludedMethods") { return move methods }
+    for name in names_in(options, "IgnoredMethods") { methods.push(name.clone()) }
+    for name in names_in(options, "ExcludedMethods") { methods.push(name.clone()) }
+    move methods
+}
+
+priv fn names_in(options: rn.config.config.CopConfig, key: str) -> Vec<Vec<u8>> {
+    let names: Vec<Vec<u8>> = []
+    let .Some(list) = options.get(key) else { return [] }
+    for value in list.to_array() {
+        if value.as_str() is .Some(name) { names.push(std.bytes.of_str(name)) }
+    }
+    move names
+}
+
+priv fn has_regexp(options: rn.config.config.CopConfig, key: str) -> bool {
+    let .Some(list) = options.get(key) else { return false }
+    list.to_array().any({ value => value is .Regexp(_) })
+}
+
+pub struct Configured {
+    allowed_methods: Vec<Vec<u8>>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), cop.allowed_methods) }
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, allowed_methods: [Vec<u8>]) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, outer) in nodes.calls() {
+        if !is_parenthesized(outer) { continue }
+        if outer.receiver() is .Some(receiver) && needs_parens(receiver, outer, allowed_methods) is .Some(nested) { offenses.push(offense(nested, source)) }
+        let .Some(arguments) = outer.arguments() else { continue }
+        for at in 0..arguments.arguments().len() {
+            if needs_parens(arguments.arguments().at(at), outer, allowed_methods) is .Some(nested) { offenses.push(offense(nested, source)) }
+        }
+    }
+    move offenses
+}
+
+/// `parenthesized?`: `loc.end` is `)`.
+priv fn is_parenthesized(call: prism.CallNode) -> bool { call.closing_loc() is .Some(closing) && closing.as_slice() == b")" }
+
+/// `node`, a child of `outer`, as a call that is no `allowed_omission?`.
+priv fn needs_parens(node: prism.Node, outer: prism.CallNode, allowed_methods: [Vec<u8>]) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    // A call with a literal block is a Parser `block` node.
+    if !rn.shapes.has_parser_args(call) || is_parenthesized(call) || rn.shapes.literal_block(call).is_some() { return .None }
+    let name = call.name().as_slice()
+    if call.is_attribute_write() || call.equal_loc().is_some() || rn.cops.util.nil_methods.operator_method(name) { return .None }
+    let is_allowed = allowed_methods.any({ method => method == name }) && rn.cops.util.arguments.count(outer) == 1 && rn.cops.util.arguments.count(call) == 1
+    if is_allowed { .None } else { .Some(call) }
+}
+
+priv fn offense(nested: prism.CallNode, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let range = nested.location()
+    let (first, last) = outer_arguments(nested)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.replace(space_before(source.raw, first.start()), first.start(), "(")
+    let _ = corrector.insert_after(last.start(), last.end(), ")")
+    let message = "Add parentheses to nested method call `${source.text(range.start(), range.end())}`."
+    rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end()).corrected_with(move corrector)
+}
+
+/// The first and last Parser arguments.
+priv fn outer_arguments(call: prism.CallNode) -> (prism.Location, prism.Location) {
+    let first = call.location()
+    let last = call.location()
+    if rn.cops.util.arguments.block_pass(call) is .Some(block) {
+        first = block.location()
+        last = block.location()
+    }
+    if call.arguments() is .Some(arguments) {
+        let list = arguments.arguments()
+        first = list.at(0).location()
+        if rn.cops.util.arguments.block_pass(call).is_none() { last = list.at(list.len() - 1).location() }
+    }
+    (first, last)
+}
+
+/// The begin of `range_with_surrounding_space(at, side: :left,
+/// whitespace: true, continuations: true)`, on the raw bytes. Upstream walks
+/// the CRLF-normalized source: `[ \t]*`, then `\\\n` repeatedly, then `\n*`
+/// and `\s*` (the last subsumes the `\n` step).
+priv fn space_before(raw: [u8], at: u64) -> u64 {
+    let at = at
+    while at > 0 && (raw[at - 1] == ' ' || raw[at - 1] == '\t') { at -= 1 }
+    loop {
+        if raw[..at].ends_with(b"\\\n") { at -= 2 }
+        else if raw[..at].ends_with(b"\\\r\n") { at -= 3 }
+        else { break }
+    }
+    while at > 0 && rn.cops.util.is_space(raw[at - 1]) { at -= 1 }
+    at
+}

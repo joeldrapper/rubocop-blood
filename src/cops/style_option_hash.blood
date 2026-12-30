@@ -1,0 +1,97 @@
+namespace rn.cops.style_option_hash
+
+pub const COP_NAME: str = "Style/OptionHash"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleOptionHash), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 5 repos default config, SuspiciousParamNames/Allowlist variants (lists, strings, nil, non-string items, Ruby 2.7/3.3/3.4), edge files; no autocorrect" }
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let suspicious = match options.get("SuspiciousParamNames") {
+        .None => Names.List([])
+        .Some(value) => Names.of(value)?
+    }
+    // `cop_config['Allowlist'] || []`.
+    let allowed = match options.get("Allowlist") {
+        .Some(value) if value.truthy() => Names.of(value)?
+        _ => Names.List([])
+    }
+    .Ok(.StyleOptionHash(Box.new(Configured { suspicious, allowed })))
+}
+
+/// A configured list of names, by what `include?(name)` does on it.
+enum Names {
+    /// `Array#include?`, which only a string element satisfies.
+    List(Vec<str>)
+    /// `String#include?`, a substring test.
+    Substring(str)
+}
+
+/// Anything else raises or behaves oddly upstream: the bridge reproduces that.
+priv fn Names.of(value: rn.config.value.Value) -> Result<Names, str> {
+    match value {
+        .Array(items) => {
+            let names: Vec<str> = []
+            for item in items {
+                if item is .Str(name) { names.push(name.clone()) }
+            }
+            .Ok(.List(move names))
+        }
+        .Str(text) => .Ok(.Substring(text.clone()))
+        _ => .Err("unsupported name list")
+    }
+}
+
+priv fn Names.include(names: Names, name: str) -> bool {
+    match names {
+        .List(list) => list.any({ item => item == name })
+        .Substring(text) => text.contains(name)
+    }
+}
+
+pub struct Configured {
+    suspicious: Names
+    allowed: Names
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.OptionalParameterNode) {
+        let .Some(parameter) = nodes.node(id).as_optional_parameter_node() else { continue }
+        if !(parameter.value().as_hash_node() is .Some(hash) && hash.elements().len() == 0) { continue }
+        if !cop.suspicious.include(std.text.from_utf8_lossy(parameter.name().as_slice())) { continue }
+        let .Some(owner) = owner_of_last(nodes, id) else { continue }
+        if cop.allowed.include(method_name(nodes.node(owner))) || uses_super(nodes, owner) { continue }
+        let range = parameter.location()
+        offenses.push(rn.offense.Offense.new(COP_NAME, "Prefer keyword arguments to options hashes.", range.start(), range.end()))
+    }
+    move offenses
+}
+
+/// The `def`, lambda or call with a block whose last parameter this is.
+priv fn owner_of_last(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
+    let parameters = nodes.parent(id)?
+    if nodes.kind(parameters) != .ParametersNode || nodes.end(id) != nodes.end(parameters) { return .None }
+    let owner = nodes.parent(parameters)?
+    if nodes.kind(owner) == .DefNode { return .Some(owner) }
+    // Block-local variables come after the parameters in Parser's `args`.
+    if nodes.node(owner).as_block_parameters_node()?.locals().len() > 0 { return .None }
+    let block = nodes.parent(owner)?
+    if nodes.kind(block) == .LambdaNode { return .Some(block) }
+    let call = nodes.parent(block)?
+    if nodes.kind(call) == .CallNode { .Some(call) } else { .None }
+}
+
+/// `method_name` of a `def` or block.
+priv fn method_name(owner: prism.Node) -> str {
+    if owner.as_def_node() is .Some(definition) { return std.text.from_utf8_lossy(definition.name().as_slice()) }
+    if owner.as_call_node() is .Some(call) { return std.text.from_utf8_lossy(call.name().as_slice()) }
+    "lambda"
+}
+
+/// `super_used?`.
+priv fn uses_super(nodes: rn.cops.nodes.NodeIndex, owner: u32) -> bool {
+    for id in owner..nodes.end(owner) {
+        if nodes.kind(id) is .SuperNode | .ForwardingSuperNode { return true }
+    }
+    false
+}

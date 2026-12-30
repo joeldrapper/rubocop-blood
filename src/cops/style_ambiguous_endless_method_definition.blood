@@ -1,0 +1,118 @@
+namespace rn.cops.style_ambiguous_endless_method_definition
+
+pub const COP_NAME: str = "Style/AmbiguousEndlessMethodDefinition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleAmbiguousEndlessMethodDefinition), status: rn.cops.Status.Verified, notes: "Verified 0 diffs (offenses + -a/-A): spec corpus (13), corpus src/default and repo difftest with --only, spec-suite difftest (13), -a/-A difftests (repos + mini corpus, 26); adversarial (defs in conditions / right of and/or, &&, heredocs, CRLF, multibyte, binary, Shift_JIS, tabs, receivers, operator names, rescue, line continuations, _1/it, &.) at TargetRubyVersion 3.0-3.2 whitequark, 3.3/3.4 prism, 3.4 whitequark, IndentationWidth variants; -a/-A with all default cops x Style/EndlessMethod styles match upstream except where other cops diverge (native == bridged for this cop)" }
+
+const OPERATIONS: [prism.Kind; 6] = [.IfNode, .UnlessNode, .WhileNode, .UntilNode, .AndNode, .OrNode]
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let width = rn.cops.util.options.indentation_width(options, config)?
+    .Ok(.StyleAmbiguousEndlessMethodDefinition(Box.new(Configured { width })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    width: u64
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    if nodes.ids_of(.DefNode).is_empty() { return [] }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(OPERATIONS) {
+        let node = nodes.node(id)
+        if operation(node) is .Some(found) && cop.check(node, move found, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A modifier or a logical operation, with its operands in Parser's order.
+struct Operation {
+    keyword: str
+    first: prism.Node
+    second: prism.Node
+    /// The operand that has to be a `def`: the body or the left side.
+    method: prism.Node
+}
+
+priv fn operation(node: prism.Node) -> Option<Operation> {
+    if node.as_if_node() is .Some(node) {
+        if node.if_keyword_loc()?.as_slice() != b"if" || node.end_keyword_loc().is_some() { return .None }
+        let body = rn.shapes.only_statement(node.statements())?
+        return .Some(Operation { keyword: "if", first: node.predicate(), second: body, method: body })
+    }
+    if node.as_unless_node() is .Some(node) {
+        if node.end_keyword_loc().is_some() { return .None }
+        let body = rn.shapes.only_statement(node.statements())?
+        return .Some(Operation { keyword: "unless", first: node.predicate(), second: body, method: body })
+    }
+    if node.as_while_node() is .Some(node) {
+        if node.end_keyword_loc().is_some() || node.is_begin_modifier() { return .None }
+        let body = rn.shapes.only_statement(node.statements())?
+        return .Some(Operation { keyword: "while", first: node.predicate(), second: body, method: body })
+    }
+    if node.as_until_node() is .Some(node) {
+        if node.end_keyword_loc().is_some() || node.is_begin_modifier() { return .None }
+        let body = rn.shapes.only_statement(node.statements())?
+        return .Some(Operation { keyword: "until", first: node.predicate(), second: body, method: body })
+    }
+    if node.as_and_node() is .Some(node) {
+        return .Some(Operation { keyword: std.text.from_utf8_lossy(node.operator_loc().as_slice()), first: node.left(), second: node.right(), method: node.left() })
+    }
+    let node = node.as_or_node()?
+    .Some(Operation { keyword: std.text.from_utf8_lossy(node.operator_loc().as_slice()), first: node.left(), second: node.right(), method: node.left() })
+}
+
+priv fn Configured.check(cop: Configured, node: prism.Node, move operation: Operation, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    if operation.method.kind() != .DefNode { return .None }
+    // Upstream also looks at a `def` on the other side; both would be reported
+    // at the same range, so only the first is.
+    let def = ambiguous_def(operation.first) ?? ambiguous_def(operation.second)?
+    let range = node.location()
+    .Some(rn.offense.Offense.new(COP_NAME, "Avoid using `${operation.keyword}` statements with endless methods.", range.start(), range.end()).corrected_by([cop.correct_to_multiline(def, source)]))
+}
+
+/// The node as an endless method without a heredoc in its body.
+priv fn ambiguous_def(node: prism.Node) -> Option<prism.DefNode> {
+    let def = node.as_def_node()?
+    if def.equal_loc().is_none() || def.body() is .Some(body) && rn.cops.util.heredoc.contains_heredoc(body) { return .None }
+    .Some(def)
+}
+
+/// Built from the buffer's bytes (`Range#source` of a binary or re-encoded
+/// source), not from lossy UTF-8 text.
+priv fn Configured.correct_to_multiline(cop: Configured, def: prism.DefNode, source: rn.source.SourceFile) -> rn.offense.Edit {
+    let range = def.location()
+    let name = def.name_loc()
+    let column = rn.cops.util.column(source, range.start())
+    let text = b"def ".to_vec()
+    let selector = if def.receiver().is_some() { receiver_start(source.raw, def.def_keyword_loc().end()) } else { name.start() }
+    source.buffer_bytes(selector, name.end(), mut text)
+    if def.parameters() is .Some(parameters) {
+        match (def.lparen_loc(), def.rparen_loc()) {
+            (.Some(open), .Some(close)) => source.buffer_bytes(open.start(), close.end(), mut text)
+            _ => source.buffer_bytes(parameters.location().start(), parameters.location().end(), mut text)
+        }
+    }
+    text.push('\n')
+    push_spaces(mut text, column + cop.width)
+    if def.body() is .Some(body) { source.buffer_bytes(body.location().start(), body.location().end(), mut text) }
+    text.push('\n')
+    push_spaces(mut text, column)
+    text.push_bytes(b"end")
+    rn.offense.Edit.replace(range.start(), range.end(), move text)
+}
+
+/// The first byte after the `def` that `String#strip` would keep.
+priv fn receiver_start(source: [u8], def_end: u64) -> u64 {
+    let at = def_end
+    while rn.cops.util.is_strippable(source[at]) { at += 1 }
+    at
+}
+
+priv fn push_spaces(mut text: Vec<u8>, count: u64) {
+    for _ in 0..count { text.push(' ') }
+}

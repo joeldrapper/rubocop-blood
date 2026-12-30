@@ -1,0 +1,69 @@
+namespace rn.cops.lint_lambda_without_literal_block
+
+pub const COP_NAME: str = "Lint/LambdaWithoutLiteralBlock"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintLambdaWithoutLiteralBlock), notes: "Verified: spec corpus, 5 real repos (own and default config), -a/-A autocorrect on rails/mastodon/discourse and the spec corpus. No options." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintLambdaWithoutLiteralBlock(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block() })))
+}
+
+/// Whether the target Ruby gives blocks that use `_1` and `it` their own types
+/// in Parser.
+@derive(Copy)
+pub struct Configured {
+    numblock: bool
+    itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls_to([b"lambda"]) {
+        if call.is_safe_navigation() || cop.has_plain_block(nodes, id, call) { continue }
+        if check(call, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `node.parent&.block_type?`, which also holds for a call that is the whole
+/// body of some other block.
+priv fn Configured.has_plain_block(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode) -> bool {
+    if rn.shapes.literal_block(call) is .Some(block) && cop.is_plain(block.parameters()) { return true }
+    let .Some(body) = nodes.parent(id) else { return false }
+    let .Some(statements) = nodes.node(body).as_statements_node() else { return false }
+    if statements.body().len() != 1 { return false }
+    let .Some(outer) = nodes.parent_node(body) else { return false }
+    if outer.as_block_node() is .Some(block) { return cop.is_plain(block.parameters()) }
+    outer.as_lambda_node() is .Some(lambda) && cop.is_plain(lambda.parameters())
+}
+
+/// Whether Parser calls a block with these parameters a `block`.
+priv fn Configured.is_plain(cop: Configured, parameters: Option<prism.Node>) -> bool {
+    rn.cops.util.blocks.has_plain_parameters(parameters, cop.numblock, cop.itblock)
+}
+
+priv fn check(call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (begin, end) = first_argument(call)?
+    let (call_begin, call_end) = rn.shapes.send_range(call)
+    let text: Vec<u8> = []
+    source.buffer_bytes(begin, end, mut text)
+    let edit = rn.offense.Edit.replace(call_begin, call_end, move text)
+    .Some(rn.offense.Offense.warning(COP_NAME, "lambda without a literal block is deprecated; use the proc without lambda instead.", call_begin, call_end).corrected_by([move edit]))
+}
+
+/// The range of what replaces the call: its first argument, or the proc after
+/// the `&` when that is the only one. `None` for `lambda(&:symbol)`
+/// (`lambda_with_symbol_proc?`).
+priv fn first_argument(call: prism.CallNode) -> Option<(u64, u64)> {
+    if call.arguments() is .Some(arguments) {
+        let range = arguments.arguments().first()?.location()
+        return .Some((range.start(), range.end()))
+    }
+    let argument = call.block()?.as_block_argument_node()?
+    if call.receiver().is_none() && argument.expression() is .Some(expression) && rn.cops.util.parser_literal.is_sym(expression) { return .None }
+    let range = argument.location()
+    .Some((range.start() + 1, range.end()))
+}

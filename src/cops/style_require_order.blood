@@ -1,0 +1,731 @@
+namespace rn.cops.style_require_order
+
+pub const COP_NAME: str = "Style/RequireOrder"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRequireOrder), notes: "Verified 0 diffs vs 1.92.3: copdiff (spec+src+default, 5882), difftest native/specs, -a/-A on corpus+mini; no options; edge file (CRLF, multibyte, heredoc, &., numblock/itblock, modifier if/unless, rescue) at Ruby 2.7/3.3/3.4, parser_prism and parser_whitequark, and Enabled-only config without --only" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRequireOrder(Box.new(Configured { it_block: config.it_block() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether Parser gives `it` blocks their own type (`Config#it_block`).
+    it_block: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    if !may_have_two_requires(file) { return move offenses }
+    let tree = Tree { nodes: [], root: file.parse.node(), it_block: cop.it_block }
+    let program = tree.program(file.parse.node())
+    // `associate`'s answer, worked out on first use.
+    let first_comments: Vec<Option<u64>> = []
+    for node in 0..tree.nodes.len() {
+        let .Some(call) = tree.plain_call(node) else { continue }
+        let name = call.name().as_slice()
+        // Upstream defines only `on_send`, so `&.require` is never checked.
+        if call.is_safe_navigation() || !is_require(name) { continue }
+        let .Some(older) = tree.previous_older_sibling(file, node, call) else { continue }
+        let .Some((begin, end)) = tree.nodes[node].range else { continue }
+        let search = tree.search_node(node)
+        let offense = rn.offense.Offense.new(COP_NAME, "Sort `${std.text.from_utf8_lossy(name)}` in alphabetical order.", begin, end)
+        if tree.on_own_lines(file.source, older) && tree.on_own_lines(file.source, search) {
+            if first_comments.is_empty() { first_comments = associate(file, tree, program) }
+            if tree.swap(file.source, first_comments, search, older) is .Some(corrector) {
+                offense = offense.corrected_with(move corrector)
+            }
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+priv fn is_require(name: [u8]) -> bool { name == b"require" || name == b"require_relative" }
+
+/// An offense needs two `require`s (or `require_relative`s) without `&.`: the
+/// call and an older sibling. The tree is not built when there are fewer.
+priv fn may_have_two_requires(file: rn.cops.FileContext) -> bool {
+    let src = file.source.raw
+    if std.bytes.find(src, 0, src.len(), b"require") == src.len() { return false }
+    let nodes = file.nodes()
+    let (plain, relative) = (0u32, 0u32)
+    for id in nodes.ids_of(.CallNode) {
+        let .Some(call) = nodes.node(id).as_call_node() else { continue }
+        if call.is_safe_navigation() { continue }
+        let name = call.name().as_slice()
+        if name == b"require" { plain += 1 }
+        if name == b"require_relative" { relative += 1 }
+        if plain > 1 || relative > 1 { return true }
+    }
+    false
+}
+
+/// What a node of the [Tree] is, as far as the cop cares.
+priv enum NodeKind {
+    /// `send`/`csend`. A receiver is the first child; `call` is Prism's node,
+    /// which an assignment target does not have.
+    Send { has_receiver: bool, call: Option<u32> }
+    Begin
+    If { modifier: bool, then: Option<u64>, otherwise: Option<u64> }
+    Other
+}
+
+priv struct TreeNode {
+    kind: NodeKind
+    /// `loc.expression`.
+    range: Option<(u64, u64)>
+    parent: Option<u64>
+    children: Vec<u64>
+    /// `if`/`while`/`until`/`masgn`: the associator visits children in source
+    /// order.
+    postfix: bool
+    heredoc: bool
+}
+
+/// The Parser gem's tree of a file.
+priv struct Tree {
+    nodes: Vec<TreeNode>
+    /// The Prism root, which a send's `call` indexes into.
+    root: prism.Node
+    it_block: bool
+}
+
+/// The call of a Parser `send`/`csend` with a Prism call.
+priv fn Tree.plain_call(tree: Tree, node: u64) -> Option<prism.CallNode> {
+    let .Send { call, .. } = tree.nodes[node].kind else { return .None }
+    tree.root.t.at(call?).as_call_node()
+}
+
+priv fn Tree.arguments(tree: Tree, node: u64) -> [u64] {
+    match tree.nodes[node].kind {
+        .Send { has_receiver: true, .. } => tree.nodes[node].children[1..]
+        _ => tree.nodes[node].children.view_of()
+    }
+}
+
+/// The `if` a modifier `require` sits in, else the node itself.
+priv fn Tree.search_node(tree: Tree, node: u64) -> u64 {
+    if tree.nodes[node].parent is .Some(parent) && tree.nodes[parent].kind is .If { .. } { return parent }
+    node
+}
+
+/// `(send nil? {:require :require_relative} _)`.
+priv fn Tree.is_single_require(tree: Tree, node: u64) -> bool {
+    let .Some(call) = tree.plain_call(node) else { return false }
+    !call.is_safe_navigation() && call.receiver().is_none() && is_require(call.name().as_slice()) && tree.arguments(node).len() == 1
+}
+
+/// `sibling_node`.
+priv fn Tree.sibling_node(tree: Tree, node: u64) -> Option<u64> {
+    let .If { modifier, then, otherwise } = tree.nodes[node].kind else { return .Some(node) }
+    if !modifier { return .None }
+    if otherwise is .Some(branch) && tree.is_single_require(branch) { return .Some(branch) }
+    if then is .Some(branch) && tree.is_single_require(branch) { return .Some(branch) }
+    .None
+}
+
+/// The oldest left sibling that `node`, a `require`, should come before.
+priv fn Tree.previous_older_sibling(tree: Tree, file: rn.cops.FileContext, node: u64, call: prism.CallNode) -> Option<u64> needs { prism.C } {
+    let parent = tree.nodes[node].parent?
+    if tree.arguments(node).is_empty() { return .None }
+    if tree.nodes[parent].kind is .If { modifier: false, .. } { return .None }
+    let search = tree.search_node(node)
+    // An `if` without a parent has no siblings.
+    let above = tree.nodes[search].parent?
+    let siblings = tree.nodes[above].children.view_of()
+    let position: u64 = 0
+    while position < siblings.len() && siblings[position] != search { position += 1 }
+    if position == siblings.len() { return .None }
+    let name = call.name().as_slice()
+    let feature = first_string(file, call)?
+    let end = tree.nodes[node].range?.1
+    let oldest: Option<u64> = .None
+    while position > 0 {
+        position -= 1
+        let sibling = siblings[position]
+        let .Some(required) = tree.sibling_node(sibling) else { break }
+        let .Some(other) = tree.plain_call(required) else { break }
+        if other.is_safe_navigation() || other.name().as_slice() != name { break }
+        if tree.arguments(required).is_empty() || other.receiver().is_some() { break }
+        let .Some((from, to)) = tree.nodes[required].range else { break }
+        if !in_same_section(file.source.raw, std.num.min(from, end), std.num.max(to, end)) { break }
+        let .Some(other_feature) = first_string(file, other) else { break }
+        if feature < other_feature { oldest = .Some(sibling) }
+    }
+    oldest
+}
+
+/// The value of the call's first argument, when it is a string.
+priv fn first_string(file: rn.cops.FileContext, call: prism.CallNode) -> Option<Vec<u8>> needs { prism.C } {
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.is_empty() { return .None }
+    rn.cops.bundler_ordered_gems.ordered_gem_node.parser_str(file.source, arguments[0], file.path)
+}
+
+/// `!source.include?("\n\n")` on the buffer source (CRLF is LF there).
+priv fn in_same_section(src: [u8], begin: u64, end: u64) -> bool {
+    let section = src[begin..end]
+    std.bytes.find(section, 0, section.len(), b"\n\n") == section.len()
+        && std.bytes.find(section, 0, section.len(), b"\n\r\n") == section.len()
+}
+
+/// `own_lines?`: the node begins its line and only whitespace or a comment
+/// follows it on its last line.
+priv fn Tree.on_own_lines(tree: Tree, source: rn.source.SourceFile, node: u64) -> bool {
+    let .Some((begin, end)) = tree.nodes[node].range else { return false }
+    if !rn.cops.util.begins_its_line(source, begin) { return false }
+    let src = source.raw
+    let at = end
+    while at < src.len() && (src[at] == ' ' || src[at] == '\t' || src[at] == '\r' || src[at] == '\x0b' || src[at] == '\x0c') { at += 1 }
+    at == src.len() || src[at] == '\n' || src[at] == '#'
+}
+
+/// `range_with_comments_and_lines(node)` as raw byte offsets.
+priv fn Tree.lines_with_comments(tree: Tree, src: [u8], first_comments: [Option<u64>], node: u64) -> Option<(u64, u64)> {
+    let (begin, end) = tree.nodes[node].range?
+    if first_comments[node] is .Some(comment) { begin = std.num.min(begin, comment) }
+    let removal = rn.shapes.whole_lines_removal(src, begin, end)
+    .Some((removal.begin, removal.end))
+}
+
+/// Moves the lines of `node` above those of `older`.
+priv fn Tree.swap(tree: Tree, source: rn.source.SourceFile, first_comments: [Option<u64>], node: u64, older: u64) -> Option<rn.corrector.Corrector> {
+    let src = source.raw
+    let (into, _) = tree.lines_with_comments(src, first_comments, older)?
+    let (from, to) = tree.lines_with_comments(src, first_comments, node)?
+    let moved: Vec<u8> = []
+    source.buffer_bytes(from, to, mut moved)
+    // The last line has no newline: take the one before it instead.
+    if !moved[..].ends_with(b"\n") {
+        moved.push('\n')
+        if from == 0 { return .None }
+        from -= 1
+        if src[from] == '\n' && from > 0 && src[from - 1] == '\r' { from -= 1 }
+    }
+    let corrector = rn.corrector.Corrector.new(src.len())
+    if corrector.remove(from, to).is_err() { return .None }
+    if corrector.insert_before(into, into, moved).is_err() { return .None }
+    .Some(move corrector)
+}
+
+/// Parser's comment association, as far as the cop needs it.
+priv struct Association {
+    file: view rn.cops.FileContext
+    tree: view Tree
+    comments: Vec<rn.directives.comments.Comment>
+    next: u64
+    /// Where the first comment given to each node starts.
+    first_comments: Vec<Option<u64>>
+}
+
+priv fn associate(file: rn.cops.FileContext, tree: Tree, program: Option<u64>) -> Vec<Option<u64>> needs { rx.Cache } {
+    let association = Association { file, tree, comments: rn.cops.mixins.comment_association.associable(file.parse), next: 0, first_comments: Vec.filled(tree.nodes.len(), Option<u64>.None) }
+    if program is .Some(root) && tree.nodes[root].range.is_some() { association.visit(root) }
+    association.first_comments
+}
+
+priv fn Association.line(association: Association, at: u64) -> u64 { association.file.source.line_index().line_of(at) }
+
+/// Gives the next comment to `node`.
+priv fn Association.take(mut association: Association, node: u64) {
+    if association.first_comments[node].is_none() { association.first_comments[node] = .Some(association.comments[association.next].begin) }
+    association.next += 1
+}
+
+/// Gives `node` the comments that end by `limit`.
+priv fn Association.take_until(mut association: Association, node: u64, limit: u64) {
+    while association.next < association.comments.len() && association.comments[association.next].end <= limit { association.take(node) }
+}
+
+priv fn Association.visit(mut association: Association, node: u64) {
+    let .Some((begin, end)) = association.tree.nodes[node].range else { return }
+    if !(association.tree.nodes[node].kind is .Begin) { association.take_until(node, begin) }
+    if association.next >= association.comments.len() { return }
+    let last = association.line(end)
+    if association.line(association.comments[association.next].begin) > last && !association.tree.nodes[node].heredoc { return }
+    let children: Vec<u64> = []
+    for child in association.tree.nodes[node].children {
+        if association.tree.nodes[child].range.is_some() { children.push(child) }
+    }
+    if association.tree.nodes[node].postfix {
+        children.sort_by_key({ child => if association.tree.nodes[child].range is .Some(found) { found.0 } else { 0 } })
+    }
+    for child in children { association.visit(child) }
+    association.take_until(node, end)
+    // Then those trailing on the last line.
+    while association.next < association.comments.len() && association.line(association.comments[association.next].begin) == last {
+        association.take(node)
+    }
+}
+
+priv fn span_of(location: prism.Location) -> (u64, u64) { (location.start(), location.end()) }
+
+priv fn expression(node: prism.Node) -> Option<(u64, u64)> { .Some(span_of(node.location())) }
+
+priv fn statements_node(statements: Option<prism.StatementsNode>) -> Option<prism.Node> { .Some(statements?.as_node()) }
+
+priv fn else_body(clause: Option<prism.ElseNode>) -> Option<prism.Node> { statements_node(clause?.statements()) }
+
+/// Adds a node whose children are `children`.
+priv fn Tree.push(mut tree: Tree, move kind: NodeKind, range: Option<(u64, u64)>, move children: Vec<u64>) -> u64 {
+    let node = tree.nodes.len()
+    for child in children { tree.nodes[child].parent = .Some(node) }
+    tree.nodes.push(TreeNode { kind, range, parent: .None, children: move children, postfix: false, heredoc: false })
+    node
+}
+
+priv fn Tree.other(mut tree: Tree, range: Option<(u64, u64)>, move children: Vec<u64>) -> u64 { tree.push(.Other, range, move children) }
+
+/// The span of some nodes' ranges and `extra`.
+priv fn Tree.span(tree: Tree, nodes: [u64], extra: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let out = extra
+    for node in nodes {
+        let .Some((begin, end)) = tree.nodes[node].range else { continue }
+        out = if out is .Some((from, to)) { .Some((std.num.min(from, begin), std.num.max(to, end))) } else { .Some((begin, end)) }
+    }
+    out
+}
+
+priv fn Tree.program(mut tree: Tree, root: prism.Node) -> Option<u64> {
+    let program = root.as_program_node()?
+    tree.body(.Some(program.statements().as_node()))
+}
+
+/// A body slot: `nil`, its one statement, or a `begin`.
+priv fn Tree.body(mut tree: Tree, node: Option<prism.Node>) -> Option<u64> {
+    let node = node?
+    let .Some(statements) = node.as_statements_node() else { return tree.convert(node) }
+    let list = statements.body()
+    if list.is_empty() { return .None }
+    if list.len() == 1 { return tree.convert(list.at(0)) }
+    let children: Vec<u64> = []
+    tree.add_list(list, mut children)
+    let range = tree.span(children, .None)
+    .Some(tree.push(.Begin, range, move children))
+}
+
+/// Converts `node` as a child, splicing nodes Parser does not have. Returns
+/// the last child added.
+priv fn Tree.add(mut tree: Tree, node: prism.Node, mut children: Vec<u64>) -> Option<u64> {
+    if node.as_arguments_node() is .Some(arguments) {
+        let before = children.len()
+        tree.add_list(arguments.arguments(), mut children)
+        if children.len() == before { return .None }
+        return .Some(children[children.len() - 1])
+    }
+    let added = tree.convert(node)?
+    children.push(added)
+    .Some(added)
+}
+
+priv fn Tree.add_optional(mut tree: Tree, node: Option<prism.Node>, mut children: Vec<u64>) -> Option<u64> {
+    tree.add(node?, mut children)
+}
+
+priv fn Tree.add_body(mut tree: Tree, node: Option<prism.Node>, mut children: Vec<u64>) {
+    if tree.body(node) is .Some(added) { children.push(added) }
+}
+
+priv fn Tree.add_list(mut tree: Tree, list: prism.NodeList, mut children: Vec<u64>) {
+    for i in 0..list.len() { let _ = tree.add(list.at(i), mut children) }
+}
+
+/// Converts the direct child nodes of a Prism node, in Prism's order.
+priv fn Tree.add_parts(mut tree: Tree, node: prism.Node, mut children: Vec<u64>) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { let _ = tree.add(child, mut children) } else { tree.add_parts(child, mut children) }
+        at = child.end()
+    }
+}
+
+/// The Parser node of `node`, if it has one.
+priv fn Tree.convert(mut tree: Tree, node: prism.Node) -> Option<u64> {
+    let children: Vec<u64> = []
+    match node.kind() {
+        .StatementsNode => return tree.body(.Some(node))
+        .CallNode => return .Some(tree.call(node.as_call_node()?))
+        .ParenthesesNode => {
+            if node.as_parentheses_node()?.body() is .Some(body) {
+                if body.as_statements_node() is .Some(statements) {
+                    tree.add_list(statements.body(), mut children)
+                } else {
+                    let _ = tree.add(body, mut children)
+                }
+            }
+            return .Some(tree.push(.Begin, expression(node), move children))
+        }
+        .EmbeddedStatementsNode => {
+            if node.as_embedded_statements_node()?.statements() is .Some(statements) { tree.add_list(statements.body(), mut children) }
+            return .Some(tree.push(.Begin, expression(node), move children))
+        }
+        .EmbeddedVariableNode => return tree.convert(node.as_embedded_variable_node()?.variable())
+        .ImplicitNode => return tree.convert(node.as_implicit_node()?.value())
+        .ShareableConstantNode => return tree.convert(node.as_shareable_constant_node()?.write())
+        .BeginNode => return .Some(tree.begin(node.as_begin_node()?))
+        .IfNode => {
+            let conditional = node.as_if_node()?
+            let _ = tree.add(conditional.predicate(), mut children)?
+            let then = tree.body(statements_node(conditional.statements()))
+            if then is .Some(branch) { children.push(branch) }
+            let otherwise: Option<u64> = .None
+            if conditional.subsequent() is .Some(subsequent) {
+                otherwise = if subsequent.as_else_node() is .Some(clause) {
+                    tree.body(statements_node(clause.statements()))
+                } else {
+                    tree.convert(subsequent)
+                }
+            }
+            if otherwise is .Some(branch) { children.push(branch) }
+            let modifier = if conditional.if_keyword_loc() is .Some(keyword) {
+                keyword.as_slice() == b"if" && conditional.end_keyword_loc().is_none()
+            } else {
+                false
+            }
+            return .Some(tree.conditional(node, modifier, then, otherwise, move children))
+        }
+        .UnlessNode => {
+            let conditional = node.as_unless_node()?
+            let _ = tree.add(conditional.predicate(), mut children)?
+            let then = tree.body(else_body(conditional.else_clause()))
+            if then is .Some(branch) { children.push(branch) }
+            let otherwise = tree.body(statements_node(conditional.statements()))
+            if otherwise is .Some(branch) { children.push(branch) }
+            return .Some(tree.conditional(node, conditional.end_keyword_loc().is_none(), then, otherwise, move children))
+        }
+        .CaseNode => {
+            let case = node.as_case_node()?
+            let _ = tree.add_optional(case.predicate(), mut children)
+            tree.add_list(case.conditions(), mut children)
+            tree.add_body(else_body(case.else_clause()), mut children)
+        }
+        .CaseMatchNode => {
+            let case = node.as_case_match_node()?
+            let _ = tree.add_optional(case.predicate(), mut children)
+            tree.add_list(case.conditions(), mut children)
+            if case.else_clause() is .Some(clause) {
+                if clause.statements() is .Some(statements) {
+                    tree.add_body(.Some(statements.as_node()), mut children)
+                } else {
+                    children.push(tree.other(.Some(span_of(clause.else_keyword_loc())), []))
+                }
+            }
+        }
+        .WhenNode => {
+            let when = node.as_when_node()?
+            tree.add_list(when.conditions(), mut children)
+            tree.add_body(statements_node(when.statements()), mut children)
+        }
+        .InNode => {
+            let clause = node.as_in_node()?
+            tree.add_pattern(clause.pattern(), mut children)
+            tree.add_body(statements_node(clause.statements()), mut children)
+        }
+        .WhileNode => {
+            let repeat = node.as_while_node()?
+            return .Some(tree.repeat(node, repeat.predicate(), repeat.statements()))
+        }
+        .UntilNode => {
+            let repeat = node.as_until_node()?
+            return .Some(tree.repeat(node, repeat.predicate(), repeat.statements()))
+        }
+        .RescueModifierNode => {
+            let modifier = node.as_rescue_modifier_node()?
+            let _ = tree.add(modifier.expression(), mut children)
+            let handler: Vec<u64> = []
+            let _ = tree.add(modifier.rescue_expression(), mut handler)
+            let range = tree.span(handler, .Some(span_of(modifier.keyword_loc())))
+            children.push(tree.other(range, move handler))
+        }
+        .ConstantPathWriteNode => {
+            let write = node.as_constant_path_write_node()?
+            let _ = tree.add_optional(write.target().parent(), mut children)
+            let _ = tree.add(write.value(), mut children)
+        }
+        .CallOperatorWriteNode => {
+            let write = node.as_call_operator_write_node()?
+            let send = tree.call_target(node, write.receiver(), write.message_loc())
+            return .Some(tree.operator_write(node, send, write.value()))
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            let send = tree.call_target(node, write.receiver(), write.message_loc())
+            return .Some(tree.operator_write(node, send, write.value()))
+        }
+        .CallAndWriteNode => {
+            let write = node.as_call_and_write_node()?
+            let send = tree.call_target(node, write.receiver(), write.message_loc())
+            return .Some(tree.operator_write(node, send, write.value()))
+        }
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            let range: Option<(u64, u64)> = .Some((node.location().start(), write.closing_loc().end()))
+            let send = tree.target_send(write.receiver(), write.arguments(), write.block(), range)
+            return .Some(tree.operator_write(node, send, write.value()))
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            let range: Option<(u64, u64)> = .Some((node.location().start(), write.closing_loc().end()))
+            let send = tree.target_send(write.receiver(), write.arguments(), write.block(), range)
+            return .Some(tree.operator_write(node, send, write.value()))
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            let range: Option<(u64, u64)> = .Some((node.location().start(), write.closing_loc().end()))
+            let send = tree.target_send(write.receiver(), write.arguments(), write.block(), range)
+            return .Some(tree.operator_write(node, send, write.value()))
+        }
+        .CallTargetNode => {
+            let target = node.as_call_target_node()?
+            return .Some(tree.target_send(.Some(target.receiver()), .None, .None, expression(node)))
+        }
+        .IndexTargetNode => {
+            let target = node.as_index_target_node()?
+            return .Some(tree.target_send(.Some(target.receiver()), target.arguments(), target.block(), expression(node)))
+        }
+        .MultiWriteNode => return .Some(tree.multiple_assignment(node, node.as_multi_write_node()?))
+        .MatchWriteNode => {
+            let call = node.as_match_write_node()?.call()
+            let _ = tree.add_optional(call.receiver(), mut children)
+            if call.arguments() is .Some(arguments) { let _ = tree.add(arguments.as_node(), mut children) }
+        }
+        .LambdaNode => {
+            let lambda = node.as_lambda_node()?
+            children.push(tree.other(.Some(span_of(lambda.operator_loc())), []))
+            tree.add_parameters(lambda.parameters(), mut children)
+            tree.add_body(lambda.body(), mut children)
+        }
+        .SuperNode => return .Some(tree.super_call(node, node.as_super_node()?))
+        .ForwardingSuperNode => {
+            if node.as_forwarding_super_node()?.block() is .Some(block) {
+                let start = node.location().start()
+                let send = tree.other(.Some((start, start + 5)), [])
+                return .Some(tree.block(node, send, block))
+            }
+        }
+        .DefNode => {
+            let definition = node.as_def_node()?
+            let _ = tree.add_optional(definition.receiver(), mut children)
+            let parameters: Vec<u64> = []
+            let range: Option<(u64, u64)> = .None
+            if definition.parameters() is .Some(list) {
+                tree.add_parts(list.as_node(), mut parameters)
+                range = expression(list.as_node())
+            }
+            if definition.lparen_loc() is .Some(open) && definition.rparen_loc() is .Some(close) { range = .Some((open.start(), close.end())) }
+            children.push(tree.other(range, move parameters))
+            tree.add_body(definition.body(), mut children)
+        }
+        .ClassNode => {
+            let class = node.as_class_node()?
+            let _ = tree.add(class.constant_path(), mut children)
+            let _ = tree.add_optional(class.superclass(), mut children)
+            tree.add_body(class.body(), mut children)
+        }
+        .ModuleNode => {
+            let module_ = node.as_module_node()?
+            let _ = tree.add(module_.constant_path(), mut children)
+            tree.add_body(module_.body(), mut children)
+        }
+        .SingletonClassNode => {
+            let class = node.as_singleton_class_node()?
+            let _ = tree.add(class.expression(), mut children)
+            tree.add_body(class.body(), mut children)
+        }
+        .RescueNode => return .Some(tree.rescue_body(node.as_rescue_node()?))
+        // Everything else keeps Prism's children.
+        _ => {
+            tree.add_parts(node, mut children)
+            let added = tree.other(expression(node), move children)
+            tree.nodes[added].heredoc = rn.cops.util.heredoc.is_heredoc(node)
+            return .Some(added)
+        }
+    }
+    .Some(tree.other(expression(node), move children))
+}
+
+priv fn Tree.conditional(mut tree: Tree, node: prism.Node, modifier: bool, then: Option<u64>, otherwise: Option<u64>, move children: Vec<u64>) -> u64 {
+    let added = tree.push(.If { modifier, then, otherwise }, expression(node), move children)
+    tree.nodes[added].postfix = true
+    added
+}
+
+priv fn Tree.repeat(mut tree: Tree, node: prism.Node, predicate: prism.Node, statements: Option<prism.StatementsNode>) -> u64 {
+    let children: Vec<u64> = []
+    let _ = tree.add(predicate, mut children)
+    tree.add_body(statements_node(statements), mut children)
+    let added = tree.other(expression(node), move children)
+    tree.nodes[added].postfix = true
+    added
+}
+
+/// `in pattern if guard`: `(in_pattern pattern (if_guard guard) body)`, but
+/// Prism wraps the pattern in the guard.
+priv fn Tree.add_pattern(mut tree: Tree, pattern: prism.Node, mut children: Vec<u64>) {
+    if pattern.as_if_node() is .Some(guard) {
+        tree.add_body(statements_node(guard.statements()), mut children)
+        tree.add_guard(guard.predicate(), guard.if_keyword_loc(), mut children)
+    } else if pattern.as_unless_node() is .Some(guard) {
+        tree.add_body(statements_node(guard.statements()), mut children)
+        tree.add_guard(guard.predicate(), .Some(guard.unless_keyword_loc()), mut children)
+    } else {
+        let _ = tree.add(pattern, mut children)
+    }
+}
+
+priv fn Tree.add_guard(mut tree: Tree, predicate: prism.Node, keyword: Option<prism.Location>, mut children: Vec<u64>) {
+    let guard: Vec<u64> = []
+    let _ = tree.add(predicate, mut guard)
+    let extra: Option<(u64, u64)> = .None
+    if keyword is .Some(location) { extra = .Some(span_of(location)) }
+    let range = tree.span(guard, extra)
+    children.push(tree.other(range, move guard))
+}
+
+/// An operator assignment (`op_asgn`/`or_asgn`/`and_asgn`) of a send.
+priv fn Tree.operator_write(mut tree: Tree, node: prism.Node, send: u64, value: prism.Node) -> u64 {
+    let children: Vec<u64> = [send]
+    let _ = tree.add(value, mut children)
+    tree.other(expression(node), move children)
+}
+
+/// The `send` of `a.b += v`, from the start to the method name.
+priv fn Tree.call_target(mut tree: Tree, node: prism.Node, receiver: Option<prism.Node>, message: Option<prism.Location>) -> u64 {
+    let range: Option<(u64, u64)> = .None
+    if message is .Some(location) { range = .Some((node.location().start(), location.end())) }
+    tree.target_send(receiver, .None, .None, range)
+}
+
+/// The `send` Parser makes of an assignment target.
+priv fn Tree.target_send(mut tree: Tree, receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, block_pass: Option<prism.BlockArgumentNode>, range: Option<(u64, u64)>) -> u64 {
+    let children: Vec<u64> = []
+    let has_receiver = tree.add_optional(receiver, mut children).is_some()
+    if arguments is .Some(arguments) { let _ = tree.add(arguments.as_node(), mut children) }
+    if block_pass is .Some(passed) { let _ = tree.add(passed.as_node(), mut children) }
+    let span = if range.is_some() { range } else { tree.span(children, .None) }
+    tree.push(.Send { has_receiver, call: .None }, span, move children)
+}
+
+priv fn Tree.call(mut tree: Tree, call: prism.CallNode) -> u64 {
+    let children: Vec<u64> = []
+    let has_receiver = tree.add_optional(call.receiver(), mut children).is_some()
+    if call.arguments() is .Some(arguments) { let _ = tree.add(arguments.as_node(), mut children) }
+    if call.block() is .Some(passed) && passed.kind() == .BlockArgumentNode { let _ = tree.add(passed, mut children) }
+    let send = tree.push(.Send { has_receiver, call: .Some(call.as_node().index()) }, .Some(rn.shapes.send_range(call)), move children)
+    if rn.shapes.literal_block(call) is .Some(block) { return tree.block(call.as_node(), send, block) }
+    send
+}
+
+priv fn Tree.super_call(mut tree: Tree, node: prism.Node, call: prism.SuperNode) -> u64 {
+    let children: Vec<u64> = []
+    if call.arguments() is .Some(arguments) { let _ = tree.add(arguments.as_node(), mut children) }
+    let .Some(block) = call.block() else { return tree.other(expression(node), move children) }
+    if block.kind() == .BlockArgumentNode { let _ = tree.add(block, mut children) }
+    let .Some(block) = block.as_block_node() else { return tree.other(expression(node), move children) }
+    let range = tree.span(children, .Some(span_of(call.keyword_loc())))
+    if call.rparen_loc() is .Some(paren) && range is .Some((from, to)) {
+        range = .Some((std.num.min(from, paren.start()), std.num.max(to, paren.end())))
+    }
+    let send = tree.other(range, move children)
+    tree.block(node, send, block)
+}
+
+/// A block's `args` child: none for numbered parameters (and `it` from Ruby
+/// 3.4, an `itblock`), an empty `(args)` without parameters.
+priv fn Tree.add_parameters(mut tree: Tree, parameters: Option<prism.Node>, mut children: Vec<u64>) {
+    let .Some(list) = parameters else {
+        children.push(tree.other(.None, []))
+        return
+    }
+    match list.kind() {
+        .NumberedParametersNode => {}
+        .ItParametersNode => { if !tree.it_block { children.push(tree.other(.None, [])) } }
+        _ => {
+            let parts: Vec<u64> = []
+            tree.add_parts(list, mut parts)
+            children.push(tree.other(expression(list), move parts))
+        }
+    }
+}
+
+/// A call (`send`, `super`, `zsuper`) with its literal block.
+priv fn Tree.block(mut tree: Tree, node: prism.Node, send: u64, block: prism.BlockNode) -> u64 {
+    let children: Vec<u64> = [send]
+    tree.add_parameters(block.parameters(), mut children)
+    tree.add_body(block.body(), mut children)
+    tree.other(expression(node), move children)
+}
+
+/// `a, b = c`.
+priv fn Tree.multiple_assignment(mut tree: Tree, node: prism.Node, write: prism.MultiWriteNode) -> u64 {
+    let targets: Vec<u64> = []
+    tree.add_list(write.lefts(), mut targets)
+    if write.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { let _ = tree.add(rest, mut targets) }
+    tree.add_list(write.rights(), mut targets)
+    let range: Option<(u64, u64)> = if write.lparen_loc() is .Some(open) && write.rparen_loc() is .Some(close) {
+        .Some((open.start(), close.end()))
+    } else {
+        tree.span(targets, .None)
+    }
+    let children: Vec<u64> = [tree.other(range, move targets)]
+    let _ = tree.add(write.value(), mut children)
+    let added = tree.other(expression(node), move children)
+    tree.nodes[added].postfix = true
+    added
+}
+
+/// A `begin` block: a `kwbegin`, or (implicit) its `rescue`/`ensure`.
+priv fn Tree.begin(mut tree: Tree, begin: prism.BeginNode) -> u64 {
+    let explicit = begin.begin_keyword_loc().is_some()
+    let node = begin.as_node()
+    if explicit && begin.rescue_clause().is_none() && begin.ensure_clause().is_none() && begin.else_clause().is_none() {
+        let children: Vec<u64> = []
+        if begin.statements() is .Some(statements) { tree.add_list(statements.body(), mut children) }
+        return tree.other(expression(node), move children)
+    }
+    let inner = tree.body(statements_node(begin.statements()))
+    if begin.rescue_clause().is_some() || begin.else_clause().is_some() {
+        let children: Vec<u64> = []
+        if inner is .Some(body) { children.push(body) }
+        let clause = begin.rescue_clause()
+        while clause is .Some(rescue) {
+            children.push(tree.rescue_body(rescue))
+            clause = rescue.subsequent()
+        }
+        tree.add_body(else_body(begin.else_clause()), mut children)
+        let range = tree.span(children, .None)
+        inner = .Some(tree.other(range, move children))
+    }
+    if begin.ensure_clause() is .Some(clause) {
+        let children: Vec<u64> = []
+        if inner is .Some(body) { children.push(body) }
+        tree.add_body(statements_node(clause.statements()), mut children)
+        let range = tree.span(children, .Some(span_of(clause.ensure_keyword_loc())))
+        inner = .Some(tree.other(range, move children))
+    }
+    // Only a compound `begin` reaches here, so there is an inner node.
+    match inner {
+        .Some(body) if !explicit => body
+        .Some(body) => tree.other(expression(node), [body])
+        .None => tree.other(expression(node), [])
+    }
+}
+
+priv fn Tree.rescue_body(mut tree: Tree, rescue: prism.RescueNode) -> u64 {
+    let exceptions: Vec<u64> = []
+    tree.add_list(rescue.exceptions(), mut exceptions)
+    let children: Vec<u64> = []
+    if !exceptions.is_empty() {
+        let range = tree.span(exceptions, .None)
+        children.push(tree.other(range, move exceptions))
+    }
+    let _ = tree.add_optional(rescue.reference(), mut children)
+    tree.add_body(statements_node(rescue.statements()), mut children)
+    let range = tree.span(children, .Some(span_of(rescue.keyword_loc())))
+    tree.other(range, move children)
+}

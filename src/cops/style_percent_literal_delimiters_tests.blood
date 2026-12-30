@@ -1,0 +1,89 @@
+namespace rn.cops.style_percent_literal_delimiters
+
+priv fn hash(pairs: [(str, str)]) -> rn.config.value.Value {
+    let map: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    for pair in pairs { map.insert(.str(pair.0), .str(pair.1)) }
+    rn.config.value.Value.hash(move map)
+}
+
+priv fn cop(pairs: [(str, str)]) -> Configured {
+    let option = hash(pairs)
+    match move preferred_delimiters(.Some(option)) {
+        .Ok(delimiters) => Configured { delimiters: move delimiters }
+        .Err(why) => rn.testing.broken(why)
+    }
+}
+
+priv fn rejects(key: str, move value: rn.config.value.Value) -> bool {
+    let map: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    map.insert(.str(key), move value)
+    let option = rn.config.value.Value.hash(move map)
+    preferred_delimiters(.Some(option)).is_err()
+}
+
+priv fn run(src: str, cop: Configured) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let tree = prism.parse_latest(src)
+    assert(tree.errors().is_empty())
+    let nodes = rn.cops.nodes.NodeIndex.build(tree.node())
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(rn.cops.style_percent_literal_delimiters.percent_literal.KINDS) {
+        if cop.check(nodes.node(id), source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn sources(src: str, cop: Configured) -> Vec<str> needs { prism.C, std.sys.Env } { [src[offense.begin..offense.end].clone() for offense in run(src, cop)] }
+
+test "config resolution" {
+    let configured = cop([("default", "[]"), ("%", "()")])
+    assert(configured.delimiters_for(b"%w")) == b"[]"
+    assert(configured.delimiters_for(b"%")) == b"()"
+
+    // `config[type] || config['default']`
+    let with_nil: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    with_nil.insert(.str("default"), .str("{}"))
+    with_nil.insert(.str("%w"), .Nil)
+    let option = rn.config.value.Value.hash(move with_nil)
+    let delimiters = preferred_delimiters(.Some(option))
+    assert(delimiters is .Ok(found) && found[7] == b"{}")
+
+    assert(rejects("foobar", .str("()")))
+    assert(rejects("%w", .str("[]")))
+    assert(rejects("default", .str("[")))
+    assert(rejects("default", .str("«»")))
+    assert(rejects("default", .Int(1)))
+    assert(preferred_delimiters(.None).is_err())
+}
+
+test "offenses and corrections" {
+    provide { prism.C, std.sys.Host } {
+        let src = "%w(a b)\n%r(.*)i\n%(#{[1].first})\n"
+        let offenses = run(src, cop([("default", "[]")]))
+        let found: Vec<(str, str)> = [(src[offense.begin..offense.end].clone(), offense.message.clone()) for offense in offenses]
+        assert found == [
+            ("%w(a b)", "`%w`-literals should be delimited by `[` and `]`."),
+            ("%r(.*)i", "`%r`-literals should be delimited by `[` and `]`."),
+            ("%(#{[1].first})", "`%`-literals should be delimited by `[` and `]`."),
+        ]
+        assert(std.text.from_utf8_lossy(rn.testing.apply(src, offenses))) == "%w[a b]\n%r[.*]i\n%[#{[1].first}]\n"
+    }
+}
+
+test "parser ast corner cases" {
+    provide { prism.C, std.sys.Host } {
+        let cop = cop([("default", "[]")])
+        // The value of a str counts, but the source of a dstr's lines. (A trailing
+        // newline alone does not split.)
+        assert(sources("%(\\x5b)\n%(\\x5b\n)\n", cop).is_empty())
+        assert(sources("%(\\x5b\na)\n", cop)) == ["%(\\x5b\na)"]
+        // Multi-line or empty %s is a dsym, never inspected.
+        assert(sources("%s(a\nb)\n%s()\n%s(a)\n", cop)) == ["%s(a)"]
+        // Interpolated %W elements (dstr) do not count.
+        assert(sources("%W([x]#{1})\n%W([x] y)\n", cop)) == ["%W([x]#{1})"]
+        // Escaped delimiters: only %q, %s, %r keep theirs; %i checks children.
+        assert(sources("%q!a\\!b!\n%!a\\!b!\n%i(\\(\\) a)\n%I(\\(\\) a)\n", cop)) == ["%!a\\!b!", "%I(\\(\\) a)"]
+        // A regexp in a condition is still a regexp.
+        assert(sources("if %r(a)\nend\n", cop)) == ["%r(a)"]
+    }
+}

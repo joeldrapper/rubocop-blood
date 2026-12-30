@@ -1,0 +1,68 @@
+namespace rn.cops.lint_data_define_override
+
+priv fn run(source: [u8]) -> rn.testing.Run needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let run = rn.testing.try_named("", COP_NAME, "t.rb", source)
+    assert run.bridged.is_none()
+    move run
+}
+
+/// The source and message of each offense.
+priv fn offenses(code: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let run = run(code)
+    [(code[it.begin..it.end].clone(), it.message.clone()) for it in run.offenses]
+}
+
+test "flags symbol and string members" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert offenses("Bad = Data.define(:members, \"clone\", :id, :to_s)\n") == [
+            (":members", "`:members` member overrides `Data#members` and it may be unexpected."),
+            ("\"clone\"", "`\"clone\"` member overrides `Data#clone` and it may be unexpected."),
+            (":to_s", "`:to_s` member overrides `Data#to_s` and it may be unexpected."),
+        ]
+    }
+}
+
+test "receivers and call shapes" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert offenses("::Data.define(:hash) do\nend\n").len() == 1
+        assert offenses("Data::define(:hash)\n").len() == 1
+        assert offenses("Data.define :==, :then\n").len() == 2
+        assert offenses("Data&.define(:hash)\n").is_empty()
+        assert offenses("Foo::Data.define(:hash)\n").is_empty()
+        assert offenses("define(:hash)\nStruct.new(:hash)\n").is_empty()
+        assert offenses("Data.define\nData.define(*x, to_s: 1, &b)\n").is_empty()
+        // Nested calls are each checked.
+        assert offenses("Data.define(:a, Data.define(:dup))\n").len() == 1
+    }
+}
+
+test "parser str and sym shapes" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // `:"..."`, `%s()`, escapes and line continuations are `sym` and `str`.
+        assert offenses("Data.define(:\"to_s\", %s(dup), \"to\\x5fs\", \"to_\\\ns\", :\"to_\\\ns\")\n").len() == 5
+        // Interpolated, concatenated and multi-line literals are not.
+        assert offenses("Data.define(:\"#{x}\", \"a\" \"b\", 'to_\\\ns', \"#{1}to_s\")\n").is_empty()
+    }
+}
+
+test "invalid utf8 value is a cop error" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let run = run(b"Data.define(:to_s, \"\\xff\", :inspect)\n::Data.define(:dup)\n")
+        assert run.offenses.len() == 2
+        assert run.errors.len() == 1
+        assert run.errors[0].line == .Some(1)
+        assert run.errors[0].column == .Some(0)
+        assert run.errors[0].message == "invalid symbol in encoding UTF-8 :\"\\xFF\""
+    }
+}
+
+test "transcoded literal and escape is a cop error" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // EUC-JP `"あ\xff"`: Parser's value is UTF-8 `あ` and a raw 0xFF.
+        let run = run(b"# encoding: euc-jp\nData.define(:to_s, \"\xa4\xa2\\xff\", :hash)\nData.define(\"\xa4\xa2\", :dup)\n")
+        assert run.offenses.len() == 2
+        assert run.errors.len() == 1
+        assert run.errors[0].line == .Some(2)
+        assert run.errors[0].message.ends_with("\\xFF\"")
+    }
+}

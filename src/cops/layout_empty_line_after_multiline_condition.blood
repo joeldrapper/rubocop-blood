@@ -1,0 +1,100 @@
+namespace rn.cops.layout_empty_line_after_multiline_condition
+
+pub const COP_NAME: str = "Layout/EmptyLineAfterMultilineCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutEmptyLineAfterMultilineCondition), notes: "0 diffs incl. -a/-A: spec corpus (9 offenses), 5 default repos default + enabled config (1097), edge cases (all node shapes and parents, block/lambda conditions, heredocs, comments, tabs, CRLF, BOM, multibyte, __END__; 65); no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutEmptyLineAfterMultilineCondition(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode, .WhileNode, .UntilNode, .WhenNode, .RescueNode]) {
+        let node = nodes.node(id)
+        let found = match node.kind() {
+            .WhenNode => check_when(node, file.source)
+            .RescueNode => check_rescue(node, file.source)
+            _ => check_conditional(node, nodes, file.source)
+        }
+        if move found is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_if`, `on_while` and `on_until`
+priv fn check_conditional(node: prism.Node, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let conditional = rn.cops.layout_condition_position.conditional(node)?
+    let range = conditional.condition.location()
+    if !is_multiline(conditional.condition, source.raw) { return .None }
+    // What follows a modifier is the next statement, if it has one.
+    let next = if conditional.is_modifier() { next_statement(node, nodes) } else { start_of(conditional.body) }
+    if conditional.is_modifier() && next.is_none() { return .None }
+    if !needs_empty_line(range.end(), next, source) { return .None }
+    .Some(offense(range.start(), range.end(), range, source))
+}
+
+/// The start of the statement after this one.
+priv fn next_statement(node: prism.Node, nodes: rn.cops.nodes.NodeIndex) -> Option<u64> {
+    let parent = nodes.parent_node(node.index())?
+    if parent.kind() != .StatementsNode || node.end() == parent.end() { return .None }
+    .Some(nodes.node(node.end()).location().start())
+}
+
+/// `multiline?`, which for a block or lambda compares the lines of its ends.
+priv fn is_multiline(node: prism.Node, source: [u8]) -> bool {
+    if rn.cops.layout_block_end_newline.block_of(node) is .Some(block) {
+        return rn.cops.util.is_multiline(source, block.opening, block.closing.start())
+    }
+    rn.cops.util.is_multiline(source, node.location().start(), node.location().end())
+}
+
+/// One `when` of `on_case`.
+priv fn check_when(node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let when = node.as_when_node()?
+    let conditions = when.conditions()
+    let last = conditions.last()?.location()
+    if !rn.cops.util.is_multiline(source.raw, conditions.at(0).location().start(), last.end()) { return .None }
+    if !needs_empty_line(last.end(), start_of(when.statements()), source) { return .None }
+    .Some(offense(when.when_keyword_loc().start(), end_of(when.statements()) ?? last.end(), last, source))
+}
+
+/// One `rescue` of `on_rescue`.
+priv fn check_rescue(node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let rescue = node.as_rescue_node()?
+    let exceptions = rescue.exceptions()
+    if exceptions.len() < 2 { return .None }
+    let last = exceptions.at(exceptions.len() - 1).location()
+    if !rn.cops.util.is_multiline(source.raw, exceptions.at(0).location().start(), last.end()) { return .None }
+    if !needs_empty_line(last.end(), start_of(rescue.statements()), source) { return .None }
+    // Without a body, the `resbody` ends at its `then` or variable.
+    let end = last.end()
+    if rescue.reference() is .Some(variable) { end = variable.location().end() }
+    if rescue.then_keyword_loc() is .Some(keyword) { end = keyword.end() }
+    .Some(offense(rescue.keyword_loc().start(), end_of(rescue.statements()) ?? end, last, source))
+}
+
+priv fn start_of(body: Option<prism.StatementsNode>) -> Option<u64> { .Some(body?.location().start()) }
+
+priv fn end_of(body: Option<prism.StatementsNode>) -> Option<u64> { .Some(body?.location().end()) }
+
+/// Neither `next_line_empty?` nor `body_on_line?` after a condition that ends
+/// at `end`, with `next` the start of what comes after it.
+priv fn needs_empty_line(end: u64, next: Option<u64>, source: rn.source.SourceFile) -> bool {
+    let line = source.line_index().line_of(end)
+    if next is .Some(start) && source.line_index().line_of(start) == line { return false }
+    line + 1 < source.line_count() && !rn.cops.util.is_blank(rn.cops.util.line_at(source, line + 1))
+}
+
+/// `autocorrect` adds the empty line after the lines of `condition`.
+priv fn offense(begin: u64, end: u64, condition: prism.Location, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.insert_after(rn.cops.util.line_start_of(source, condition.start()), rn.cops.util.line_end_of(source.raw, condition.end()), "\n")
+    rn.offense.Offense.new(COP_NAME, "Use empty line after multiline condition.", begin, end).corrected_with(move corrector)
+}

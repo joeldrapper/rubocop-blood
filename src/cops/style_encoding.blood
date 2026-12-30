@@ -1,0 +1,63 @@
+namespace rn.cops.style_encoding
+
+pub const COP_NAME: str = "Style/Encoding"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEncoding), notes: "line-based; private port of MagicComment (Emacs/Vim/simple); 0 diffs: spec corpus, src+default repos, ISO-8859-1/Shift_JIS/binary LF+CRLF fixtures (-A byte-identical), difftest -a/-A repos and -A specs; no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleEncoding(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let source = file.source
+    let is_binary = source.encoding().is_binary()
+    let offenses: Vec<rn.offense.Offense> = []
+    for line0 in 0..source.line_count() {
+        let text = if is_binary { rn.cops.util.bytes_as_chars(source.line_bytes(line0)) } else { source.line_text(line0) }
+        if text.starts_with("#!") { continue }
+        let comment = rn.cops.util.magic_comment.MagicComment.parse(text)
+        if !comment.valid() { break }
+        if comment.encoding() is .Some(encoding) && encoding.eq_ignore_ascii_case("utf-8") {
+            let begin = source.line_index().line_start(line0)
+            let end = rn.cops.util.line_end_of(source.raw, begin)
+            let rest = without_encoding(comment, text)
+            let edit = if rest.is_empty() {
+                rn.offense.Edit.remove(begin, rn.cops.util.range_help.space_right(source.raw, end, true))
+            } else {
+                rn.offense.Edit.replace(begin, end, if is_binary { rn.cops.util.chars_as_bytes(rest) } else { std.bytes.of_str(rest) })
+            }
+            offenses.push(rn.offense.Offense.new(COP_NAME, "Unnecessary utf-8 encoding comment.", begin, end).corrected_by([move edit]))
+        }
+    }
+    move offenses
+}
+
+/// `MagicComment#without(:encoding)`: what remains of the comment.
+priv fn without_encoding(comment: rn.cops.util.magic_comment.MagicComment, text: str) -> str {
+    match comment.format {
+        .Simple => if starts_with_encoding(text) { "" } else { text.clone() }
+        .Emacs => {
+            let rest = [t.clone() for t in comment.tokens if !t.starts_with("coding") && !t.starts_with("encoding")]
+            if rest.is_empty() { "" } else { "# -*- ${std.text.join(rest, ";")} -*-" }
+        }
+        .Vim => {
+            let rest = [t.clone() for t in comment.tokens if !t.starts_with("fileencoding")]
+            if rest.is_empty() { "" } else { "# vim: ${std.text.join(rest, ", ")}" }
+        }
+    }
+}
+
+/// `/\A#\s*(?:en)?coding/i`
+priv fn starts_with_encoding(text: str) -> bool {
+    let bytes: [u8] = text
+    if !bytes.starts_with(b"#") { return false }
+    let at = rn.cops.util.skip_space(bytes, 1)
+    let end = bytes.len()
+    (end - at >= 6 && std.bytes.eq_ignore_ascii_case(bytes, at, at + 6, "coding")) || (end - at >= 8 && std.bytes.eq_ignore_ascii_case(bytes, at, at + 8, "encoding"))
+}

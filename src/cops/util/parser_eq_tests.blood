@@ -1,0 +1,676 @@
+namespace rn.cops.util.parser_eq
+
+priv fn parsed(src: [u8]) -> prism.Tree needs { prism.C } { prism.parse(src, .Latest) }
+
+/// The top-level statements (of the method, if the file is one `def`).
+priv fn statements(tree: view prism.Tree) -> Vec<prism.Node> {
+    let .Some(program) = tree.node().as_program_node() else { return [] }
+    let top = program.statements().body()
+    if top.len() == 1 && top.at(0).as_def_node() is .Some(def) && def.body() is .Some(body) && body.as_statements_node() is .Some(inner) {
+        return inner.body().iter()
+    }
+    top.iter()
+}
+
+priv fn two_lines(a: [u8], b: [u8]) -> Vec<u8> {
+    let src = a.to_vec()
+    src.push('\n')
+    src.push_bytes(b)
+    src.push('\n')
+    move src
+}
+
+/// `code` as a file, in a method when it calls `yield` or `super`, which only
+/// parse there (constant assignments only parse outside).
+priv fn wrap(code: [u8]) -> Vec<u8> {
+    if !contains(code, b"yield") && !contains(code, b"super") { return code.to_vec() }
+    let src: Vec<u8> = b"def m\n".to_vec()
+    src.push_bytes(code)
+    src.push_str("\nend\n")
+    move src
+}
+
+priv fn contains(text: [u8], part: [u8]) -> bool {
+    for i in 0..text.len() { if text[i..].starts_with(part) { return true } }
+    false
+}
+
+priv fn same_with(eq: ParserEq, a: prism.Node, b: prism.Node) -> bool needs { std.sys.Env } { eq.sexp(a) == eq.sexp(b) }
+
+test "finds conditions equal to a branch" {
+    provide { std.sys.Host, prism.C } {
+        let yes: Vec<str> = [
+            "if private then private end",
+            "if private then a else private end",
+            "unless private then private() end",
+            "unless private then a else private end",
+            "private if private",
+            "private ? a : private",
+            "if (a; b) then a; b end",
+        ]
+        let no: Vec<str> = [
+            "if private then public end",
+            "if private then private; a end",
+            "if private then (private) end",
+            "if private then a elsif private then b end",
+            "if private then end",
+            "while private do private end",
+        ]
+        for src in yes { assert ParserEq.plain(src).condition_is_branch(statements(parsed(src))[0]) }
+        for src in no { assert !ParserEq.plain(src).condition_is_branch(statements(parsed(src))[0]) }
+    }
+}
+
+/// Whether `a` and `b` serialize alike.
+priv fn same_blocks(a: str, b: str, it_blocks: bool) -> bool needs { std.sys.Env, prism.C } {
+    let src = two_lines(a, b)
+    let tree = parsed(src)
+    let nodes = statements(tree)
+    assert nodes.len() == 2
+    same_with(ParserEq { it_blocks, ..ParserEq.plain(src) }, nodes[0], nodes[1])
+}
+
+test "it blocks follow the parser" {
+    provide { std.sys.Host, prism.C } {
+        // `==` of the Parser nodes: parser_whitequark 2.7/3.3 and
+        // parser_prism 3.3 (`block`, `send :it`), parser_prism 3.4
+        // (`itblock`, `lvar :it`).
+        let cases: Vec<(str, str, bool, bool)> = [
+            ("proc { it }", "proc { it() }", true, false),
+            ("proc { it }", "proc { it }", true, true),
+            ("-> { it }", "lambda { it }", true, true),
+            ("-> { it }", "-> { it() }", true, false),
+            ("proc { it + 1 }", "proc {it+1}", true, true),
+            ("proc { [it, proc { it }] }", "proc { [it, proc { it }] }", true, true),
+            ("proc { it }", "proc { |it| it }", false, false),
+        ]
+        for (a, b, before, after) in cases {
+            assert same_blocks(a, b, false) == before
+            assert same_blocks(a, b, true) == after
+        }
+    }
+}
+
+test "compares literal blocks structurally" {
+    provide { std.sys.Host, prism.C } {
+        // `==` of the two Parser nodes, from `RuboCop::AST::ProcessedSource`
+        // (alike for parser_whitequark 3.3 and parser_prism 3.3/3.4).
+        let pairs: Vec<(str, str)> = [
+            ("proc { __LINE__ }", "proc { __LINE__ }"),
+            ("proc {1}", "proc { 1 }"),
+            ("proc { 1 }", "proc do 1 end"),
+            ("proc { |a| a }", "proc { |a,| a }"),
+            ("proc { |a| a }", "proc { |b| b }"),
+            ("proc { _1 + _2 }", "proc { _1+_2 }"),
+            ("proc { _2 }", "proc { _1 }"),
+            ("proc { it }", "proc {it}"),
+            ("-> { 1 }", "lambda { 1 }"),
+            ("->(x) { x }", "lambda { |x| x }"),
+            ("-> x do x end", "->(x) { x }"),
+            ("-> { _1 }", "lambda { _1 }"),
+            ("-> { __LINE__ }", "-> { __LINE__ }"),
+            ("a { b { __LINE__ } }", "a { b { __LINE__ } }"),
+            ("a { b { 1 } }", "a {b {1}}"),
+            ("(x ? __LINE__ : 1)", "(x ? __LINE__ : 1)"),
+            (
+                "proc { |a, b = 1, *c, d:, e: 2, **f, &g| }",
+                "proc{|a,b=1,*c,d:,e:2,**f,&g|}",
+            ),
+            (
+                "proc { |a, b = 1, *c, d:, e: 2, **f, &g| }",
+                "proc { |a, b = 1, *c, d:, e: 3, **f, &g| }",
+            ),
+            ("proc { |(a, *b), c; d| }", "proc { |( a, *b ), c;d|}"),
+            ("proc { |(a, *b), c; d| }", "proc { |(a, b), c; d| }"),
+            ("proc { |(a, *), b| }", "proc { |(a, *c), b| }"),
+            ("proc { |a, *b, c| }", "proc { |a, *b, c| nil; }"),
+            ("proc { 1; 2 }", "proc do\n  1\n  2\nend"),
+            ("proc { }", "proc { nil }"),
+            ("proc { |a| }", "proc { || }"),
+            ("proc { }", "proc { || }"),
+            ("proc { |;a| }", "proc { |a| }"),
+            ("a&.b { 1 }", "a.b { 1 }"),
+            ("proc do 1 rescue 2 end", "proc do 1 rescue 2 end"),
+            (
+                "proc do __LINE__ rescue 2 end",
+                "proc do __LINE__ rescue 2 end",
+            ),
+            ("x ? <<~A : 1\n  foo\nA", "x ? <<~A : 1\n  bar\nA"),
+            ("x ? <<~A : 1\n  foo\nA", "x ? <<~A : 1\n  foo\nA"),
+            ("proc { |a = __LINE__| }", "proc { |a = __LINE__| }"),
+            ("foo(1) { |x| x }", "foo(1) do |x| x end"),
+            ("foo(1) { |x| x }", "foo(2) { |x| x }"),
+            ("proc { |**nil| }", "proc { |**k| }"),
+            ("proc { |k:| }", "proc { |k: 1| }"),
+            ("proc { |&b| }", "proc { |b| }"),
+            ("{ a: proc { __LINE__ } }", "{ a: proc { __LINE__ } }"),
+            ("{ a: proc { 1 } }", "{a: proc {1}}"),
+            ("proc { proc { _1 } }", "proc { proc { _1 } }"),
+            ("proc { |x| proc { x } }", "proc { |x| proc { x } }"),
+        ]
+        let expected = b"FTTTFTFTTTTTFFTFTFTFFFTFFTFFTFFTFTFFFFFTTT"
+        assert pairs.len() == expected.len()
+        for i in 0..pairs.len() {
+            let (a, b) = pairs[i]
+            assert same_blocks(a, b, false) == (expected[i] == 'T')
+        }
+    }
+}
+
+/// Whether `src`, a call, folds as a signed literal.
+priv fn folds(src: str) -> bool needs { prism.C } {
+    let tree = parsed(src)
+    let .Some(call) = statements(tree)[0].as_call_node() else { return false }
+    signed_numeric(call).is_some()
+}
+
+test "folds a sign into an unsigned literal" {
+    provide { prism.C } {
+        assert folds("- 1")
+        assert folds("+ 1.5")
+        assert folds("- 2r")
+    }
+}
+
+test "keeps a sign before a signed literal" {
+    provide { prism.C } {
+        // Parser: (send (int -1) :-@), (send (float -1.0) :-@).
+        assert !folds("- -1")
+        assert !folds("- -1.0")
+        assert !folds("+ -1")
+        assert !folds("-(1)")
+    }
+}
+
+/// Whether `src`, a call, folds as a signed literal under a postfix chain,
+/// with these operand and literal sources.
+priv fn operand_is(src: str, operand: [u8], literal: [u8]) -> bool needs { prism.C } {
+    let tree = parsed(src)
+    let .Some(call) = statements(tree)[0].as_call_node() else { return false }
+    let .Some((found, start)) = signed_numeric_operand(call) else { return false }
+    found.location().as_slice() == operand && start.location().as_slice() == literal
+}
+
+priv fn operand_none(src: str) -> bool needs { prism.C } {
+    let tree = parsed(src)
+    let .Some(call) = statements(tree)[0].as_call_node() else { return true }
+    signed_numeric_operand(call).is_none()
+}
+
+test "folds a sign through a postfix chain" {
+    provide { prism.C } {
+        assert operand_is("- 1", "1", "1")
+        assert operand_is("- 1.times { }", "1.times { }", "1")
+        assert operand_is("+ 1.5.abs.to_s", "1.5.abs.to_s", "1.5")
+        assert operand_is("- 1[0]", "1[0]", "1")
+        assert operand_is("- 1.**(2)", "1.**(2)", "1")
+        assert operand_none("- 2 ** 2")
+        assert operand_none("- -1.abs")
+        assert operand_none("-(1).abs")
+        assert operand_none("-1.abs")
+        assert operand_none("- x.abs")
+    }
+}
+
+/// Whether the last two statements of `a` and `b` (one per line)
+/// serialize alike.
+priv fn same(a: str, b: str) -> bool needs { std.sys.Env, prism.C } {
+    let src = wrap(two_lines(a, b))
+    let tree = parsed(src)
+    assert tree.is_success()
+    let body = statements(tree)
+    assert body.len() >= 2
+    parser_sexp(src, body[body.len() - 2]) == parser_sexp(src, body[body.len() - 1])
+}
+
+/// Expectations from upstream (`==` of the Parser nodes, alike for
+/// parser_whitequark and parser_prism).
+test "structural equality matches parser" {
+    provide { std.sys.Host, prism.C } {
+        let equal: Vec<(str, str)> = [
+            ("foo { 1 }", "foo do 1 end"),
+            ("foo { 1 }", "foo {  1  }"),
+            ("foo { |x| x }", "foo do |x| x end"),
+            ("foo { |x| }", "foo { |x,| }"),
+            ("foo { || }", "foo { }"),
+            ("foo { |a; b| }", "foo { |a;b| }"),
+            ("foo { |(a, *b), c| }", "foo {|(a,*b),c|}"),
+            (
+                "foo { |a = 1, *r, k:, o: 2, **kw, &blk| }",
+                "foo {|a=1,*r,k:,o:2,**kw,&blk|}",
+            ),
+            ("foo { _1 + _2 }", "foo {  _1 + _2 }"),
+            ("foo { it }", "foo {  it  }"),
+            ("foo { _1 }", "foo { _1; }"),
+            ("foo { |a| }", "foo { |a,| }"),
+            ("foo do |x|\n  x.bar(1)\nend", "foo { |x| x.bar 1 }"),
+            ("foo { |x| [x, 1] }", "foo {|x|[x,1]}"),
+            // A heredoc body follows the block; `<<~` compares dedented.
+            ("foo { <<~T }\n  a\nT", "foo { <<~T }\n    a\nT"),
+            ("foo { <<~T }\n  a\nT", "foo do <<~T end\n  a\nT"),
+            ("foo { it }", "foo do it end"),
+            ("a.b { |x| x }.c", "a.b do |x| x end.c"),
+            ("->(x) { x }", "lambda { |x| x }"),
+            ("-> { 1 }", "lambda { 1 }"),
+            ("-> do 1 end", "-> { 1 }"),
+            ("-> { _1 }", "lambda { _1 }"),
+            ("super { 1 }", "super do 1 end"),
+            ("super(1) { }", "super(1) do end"),
+            ("a ? b : c", "if a then b else c end"),
+            ("b if a", "if a; b; end"),
+            ("b unless a", "if a; else b; end"),
+            ("unless a; b; else c; end", "if a; c; else b; end"),
+            (
+                "if a; b; elsif c; d; end",
+                "if a; b; else; if c; d; end; end",
+            ),
+            ("x if /x/", "if /x/ then x end"),
+            ("!a", "not a"),
+            ("a && b", "a and b"),
+            ("case x; when 1 then a; b; end", "case x; when 1; a; b; end"),
+            ("case a; when 1; end", "case a; when 1; else; end"),
+            ("while a; b; end", "b while a"),
+            ("until a; b; end", "b until a"),
+            ("begin; a; b; end", "begin a; b end"),
+            ("yield(1)", "yield 1"),
+            ("loop { break 1, 2 }", "loop do break 1, 2 end"),
+            ("return if a", "if a then return end"),
+            ("x = 1; x += 1", "x  +=  1"),
+            ("@x ||= 1", "@x  ||=  1"),
+            ("a rescue b", "a  rescue  b"),
+            ("begin; a; rescue; b; end", "begin\n a\nrescue\n b\nend"),
+            (
+                "begin; a; rescue A, B => e; b; end",
+                "begin a; rescue A,B=>e then b end",
+            ),
+            ("begin; a; rescue; else; end", "begin; a; rescue; end"),
+            ("begin; a; ensure; end", "begin a ensure end"),
+            ("foo do; a; rescue; b; end", "foo { a rescue b }"),
+            ("foo do; ensure; end", "foo do ensure end"),
+            ("begin a end while b", "begin; a; end while b"),
+            ("a, b = 1, 2", "a,b=1,2"),
+            ("a, b = 1, 2", "(a, b) = [1, 2]"),
+            ("a.b, c[1] = d", "a.b,c[1]=d"),
+            ("A += 1", "A  +=  1"),
+            ("A::B ||= 1", "A::B||=1"),
+            ("a.b += 1", "a.b+=1"),
+            ("a[1] ||= 2", "a[1]||=2"),
+            ("a::b += 1", "a.b += 1"),
+            ("A::B = 1", "A::B=1"),
+            ("super(1, 2)", "super 1, 2"),
+            ("case x; in 1 then a; end", "case x\nin 1\n  a\nend"),
+            ("case x; in [a, *b]; end", "case x; in a, *b; end"),
+            ("case x; in {a: 1}; end", "case x; in a: 1; end"),
+            ("case x; in Foo(a); end", "case x; in Foo[a]; end"),
+            (
+                "case x; in Integer => n if n > 0; end",
+                "case x; in Integer=>n if n>0 then end",
+            ),
+            ("case x; in 1; else; end", "case x; in 1; else\nend"),
+            ("x => {a:}", "x => {a: }"),
+            ("case x; in [a,]; end", "case x; in a,; end"),
+            (
+                "a = 1\ncase x; in ^a | ^(a); end",
+                "case x; in ^a|^(a) then end",
+            ),
+            ("case x; in [*, 1, *r]; end", "case x; in [*,1,*r]; end"),
+            (
+                "case x; in {a: 1, **nil}; end",
+                "case x; in {a: 1,**nil}; end",
+            ),
+            ("foo { it }", "foo {it}"),
+            ("foo do 1; rescue; 2 end", "foo do\n 1\nrescue\n 2\nend"),
+            ("begin; 1; rescue; 2; end", "begin 1 rescue 2 end"),
+            ("b while a", "while a do b end"),
+            ("a, b = 1, 2", "(a, b) = 1, 2"),
+            ("(a rescue # c\n b)", "(a rescue b)"),
+            ("case a\nwhen 1 # c\n 2\nend", "case a\nwhen 1\n 2\nend"),
+            ("class A # c\nend", "class A\nend"),
+            ("def f() end", "def f; end"),
+            ("def f(a) = a", "def f(a); a; end"),
+            ("def f; 1; rescue; 2; end", "def f\n1\nrescue\n2\nend"),
+            ("def (a).b; end", "def a.b; end"),
+            ("def f(...) = g(...)", "def f(...); g(...); end"),
+            (
+                "def self.f(a, b = 1, *c, d, e:, f: 2, **g, &h) = 1",
+                "def self.f a, b=1, *c, d, e:, f:2, **g, &h; 1 end",
+            ),
+        ]
+        let different: Vec<(str, str)> = [
+            ("foo { |x| x }", "foo { |y| y }"),
+            ("foo { |x| }", "foo { |x; y| }"),
+            ("foo { |(a)| }", "foo { |a| }"),
+            ("foo { |a = 1| }", "foo { |a = 2| }"),
+            ("foo { |&| }", "foo { |&b| }"),
+            ("foo { |**nil| }", "foo { |**| }"),
+            ("foo { _1 }", "foo { _2 }"),
+            ("foo { _2 }", "foo { |a, b| }"),
+            ("foo { it }", "foo { |it| it }"),
+            ("foo { it.a }", "foo { it.b }"),
+            ("foo { |a| }", "foo { |(a)| }"),
+            ("foo { |a,| }", "foo { |(a)| }"),
+            ("foo { |a| }", "foo { |a, b| }"),
+            ("foo { |a,| }", "foo { |a, b| }"),
+            ("foo { _1 }", "foo { |a| a }"),
+            ("foo { it }", "foo { |a| a }"),
+            ("foo { _1 }", "foo { it }"),
+            ("foo { <<~T }\n  a\nT", "foo { <<~T }\n  b\nT"),
+            (
+                "foo { bar(<<~T) }\n  a\n  #{x}\nT",
+                "foo { bar(<<~T) }\n  a\n  #{y}\nT",
+            ),
+            ("a&.b { }", "a.b { }"),
+            ("foo { begin; a; end }", "foo { a }"),
+            ("super { }", "super() { }"),
+            ("if a; b; elsif c; d; end", "a ? b : (c ? d : nil)"),
+            ("if a then end", "a ? nil : nil"),
+            ("if a; nil; end", "if a; end"),
+            ("if a...b then end", "if a..b then end"),
+            ("begin; a; b; end", "(a; b)"),
+            ("begin; a; end", "a"),
+            ("begin; b; end while a", "b while a"),
+            ("return 1, 2", "return [1, 2]"),
+            ("return nil", "return"),
+            ("loop { next }", "loop { next() }"),
+            ("yield [1]", "yield 1"),
+            ("super", "super()"),
+            ("x = 1; x += 1", "x -= 1"),
+            ("x = 1; x += 1", "x = x + 1"),
+            ("@x ||= 1", "@x &&= 1"),
+            ("a rescue b", "a rescue c"),
+            ("x = a rescue b", "x = (a rescue b)"),
+            ("begin; a; rescue; b; end", "begin; a; rescue A; b; end"),
+            (
+                "begin; a; rescue A => e; end",
+                "begin; a; rescue A => f; end",
+            ),
+            ("begin; a; rescue; else; b; end", "begin; a; rescue; b; end"),
+            ("begin; a; ensure; b; end", "begin; a; rescue; b; end"),
+            ("begin; a; ensure; end", "begin; a; end"),
+            ("begin a end while b", "begin a end until b"),
+            ("a, = 1", "a, * = 1"),
+            ("a, b = c", "b, a = c"),
+            ("(a, b), c = d", "a, b, c = d"),
+            ("A += 1", "A -= 1"),
+            ("A ||= 1", "::A ||= 1"),
+            ("a.b += 1", "a&.b += 1"),
+            ("a[1] += 2", "a[2] += 2"),
+            ("a.b ||= 1", "a.b &&= 1"),
+            ("case x; in 1; else; end", "case x; in 1; end"),
+            ("case x; in [a]; end", "case x; in [a,]; end"),
+            ("case x; in a if b; end", "case x; in a unless b; end"),
+            (
+                "case x; in Integer => n; end",
+                "case x; in Integer => m; end",
+            ),
+            ("x in a", "x => a"),
+            ("case x; in {a:}; end", "case x; in {a: a}; end"),
+            ("case x; in [*, a, *]; end", "case x; in [*, a]; end"),
+            ("case x; in {a: 1}; end", "case x; in {a: 1, **nil}; end"),
+            ("begin; a; rescue => e; end", "begin; a; rescue => @e; end"),
+            ("A::B = 1", "A::C = 1"),
+            (
+                "begin; a; rescue A; rescue B; end",
+                "begin; a; rescue A, B; end",
+            ),
+            ("def f(a); end", "def f(b); end"),
+            ("def f; 1; end", "def f; 2; end"),
+            ("def self.f; end", "def f; end"),
+            ("def f(a = 1); end", "def f(a = 2); end"),
+            ("def f(*a); end", "def f(a); end"),
+            ("def f(&a); end", "def f(&); end"),
+            ("class A; 1 end", "class A; 2 end"),
+        ]
+        for (a, b) in equal { assert same(a, b) }
+        for (a, b) in different { assert !same(a, b) }
+    }
+}
+
+/// parser_whitequark folds a spaced sign into the literal under a postfix
+/// chain; Prism's translation keeps the `-@` send (upstream under 3.2
+/// and 3.4).
+test "signed literal under a chain folds under whitequark" {
+    provide { std.sys.Host, prism.C } {
+        // (a, b, parser_whitequark, parser_prism)
+        let pairs: Vec<(str, str, bool, bool)> = [
+            ("- 1.abs", "-1.abs", true, false),
+            ("- 1.abs.to_s", "-1.abs.to_s", true, false),
+            ("- 1.times {}", "-1.times {}", true, false),
+            ("- 2 ** 2", "-2 ** 2", true, true),
+            ("- 1.abs", "- 2.abs", false, false),
+        ]
+        for (a, b, whitequark, translation) in pairs {
+            let src = two_lines(a, b)
+            let tree = parsed(src)
+            let nodes = statements(tree)
+            assert same_with(ParserEq { fold_signed_numeric: true, ..ParserEq.plain(src) }, nodes[0], nodes[1]) == whitequark
+            assert same_with(ParserEq.plain(src), nodes[0], nodes[1]) == translation
+        }
+    }
+}
+
+/// The first statement, or the first key if it is a hash.
+priv fn first_sexp(src: str) -> Vec<u8> needs { std.sys.Env, prism.C } {
+    let tree = parsed(src)
+    let node = statements(tree)[0]
+    if node.as_hash_node() is .Some(hash) && hash.elements().at(0).as_assoc_node() is .Some(pair) { node = pair.key() }
+    parser_sexp(src, node)
+}
+
+/// Parser makes a `dsym` (one `str` per source line) of a quoted symbol
+/// or label spanning lines; checked against upstream under both engines.
+test "multi line symbols are dsym" {
+    provide { std.sys.Host, prism.C } {
+        let dsyms: Vec<str> = [
+            ":\"a\nb\"",
+            ":'a\nb'",
+            "%s(a\nb)",
+            ":\"\na\"",
+            "{\"a\nb\": 1}",
+            "{'a\nb': 1}",
+        ]
+        let syms: Vec<str> = [
+            "%s(a\n)",
+            ":\"a\\nb\"",
+            ":\"a\\\nb\"",
+            ":a",
+            "{a: 1}",
+            "{\"a\": 1}",
+        ]
+        for src in dsyms { assert first_sexp(src)[..].starts_with(b"(dsym (str") }
+        for src in syms { assert first_sexp(src)[..].starts_with(b"(sym ") }
+        let quoted = first_sexp(":\"a\nb\"")
+        assert quoted == first_sexp("%s(a\nb)")
+        assert quoted == first_sexp("{\"a\nb\": 1}")
+        assert quoted != first_sexp(":\"a\\nb\"")
+    }
+}
+
+/// Whether `a` and `b`, statements of an ISO-8859-1 file, are equal.
+priv fn latin1_equal(a: [u8], b: [u8]) -> bool needs { std.sys.Env, prism.C } {
+    let src: Vec<u8> = b"# encoding: iso-8859-1\n".to_vec()
+    src.push_bytes(two_lines(a, b))
+    let file = rn.source.SourceFile.from_bytes("t.rb", src.clone())
+    let tree = parsed(src)
+    file.add_buffer(mut tree)
+    let nodes = statements(tree)
+    ParserEq { fold_signed_numeric: true, ..ParserEq.plain(src) }.equal(nodes[0], nodes[1])
+}
+
+test "the parse of a transcoded source has its signs where the raw one has" {
+    provide { std.sys.Host, prism.C } {
+        let src: [u8] = b"# encoding: iso-8859-1\n\"\xe9\"\n\"\\u{e9}\"\n- 1.a { }\n"
+        let file = rn.source.SourceFile.from_bytes("t.rb", src.to_vec())
+        let tree = prism.parse_with_options(file.raw, prism.Options.default().like_parser(true).build())
+        file.add_buffer(mut tree)
+        let nodes = statements(tree)
+        assert ParserEq { fold_signed_numeric: true, ..ParserEq.plain(src) }.equal(nodes[0], nodes[1])
+    }
+}
+
+test "transcoded strings compare as parser reencodes them" {
+    provide { std.sys.Host, prism.C } {
+        assert latin1_equal(b"\"\xe9\"", b"\"\\u00e9\"")
+        assert latin1_equal(b"'\xe9'", b"\"\\u{e9}\"")
+        assert latin1_equal(b"\"\xe9\"", b"\"\\xC3\\xA9\"")
+        assert !latin1_equal(b"\"\xe9\"", b"\"\\xE9\"")
+        assert !latin1_equal(b"\"\xe9\"", b"\"\\351\"")
+        assert latin1_equal(b"\"\\xE9\"", b"\"\\351\"")
+        assert !latin1_equal(b"\"\xe9\\M-\\n\"", b"\"\xe9\\n\"")
+        assert !latin1_equal(b"\"\xe9\\n\"", b"\"\xc3\xa9\n\"")
+        assert latin1_equal(b"\"\xe9\n\"", b"\"\xe9\n\"")
+        assert !latin1_equal(b"%w(\xe9\\n)", b"[\"\xe9\\n\"]")
+        assert latin1_equal(b"%w(\xe9\\n)", b"%w(\xe9\\n)")
+        assert latin1_equal(b"%W(\xe9\\n)", b"[\"\xe9\\n\"]")
+        assert latin1_equal(b":\xe9", b":\"\\u00e9\"")
+        assert latin1_equal(b"%i(\xe9)", b"[:\"\\u00e9\"]")
+        assert !latin1_equal(b":\xe9", b":\"\\xE9\"")
+        assert latin1_equal(b"%I(\xe9\\n)", b"[:\"\xe9\\n\"]")
+        assert !latin1_equal(b"%i(\xe9\\n)", b"[:\"\xe9\\n\"]")
+        assert !latin1_equal(b"%s(\xe9\\))", b":'\xe9\\)'")
+        assert !latin1_equal(b"%q(\xe9\\)\n)", b"'\xe9\\)\n'")
+    }
+}
+
+priv fn engine_sexp(src: str, whitequark: bool) -> Vec<u8> needs { std.sys.Env, prism.C } {
+    let tree = parsed(src)
+    ParserEq { fold_signed_numeric: whitequark, ..ParserEq.plain(src) }.sexp(statements(tree)[0])
+}
+
+/// A raw line's line-end escapes: the Parser gem decodes every escape,
+/// Prism's translation counts only `\n` (and drops the unescaped lines
+/// its count leaves over).
+test "line end escapes split by engine" {
+    provide { std.sys.Host, prism.C } {
+        // (source, parser_whitequark, parser_prism)
+        let cases: Vec<(str, str, str)> = [
+            (
+                "\"\\x0a\nb\"",
+                "(dstr (str 2:\n\n) (str 1:b))",
+                "(dstr (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"\\u{a}\\012\nb\"",
+                "(dstr (str 3:\n\n\n) (str 1:b))",
+                "(dstr (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"\\cj\nb\"",
+                "(dstr (str 2:\n\n) (str 1:b))",
+                "(dstr (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"\\n\nb\"",
+                "(dstr (str 2:\n\n) (str 1:b))",
+                "(dstr (str 2:\n\n) (str 1:b))",
+            ),
+            (
+                ":\"\\x0a\nb\"",
+                "(dsym (str 2:\n\n) (str 1:b))",
+                "(dsym (str 1:\n) (str 1:\n))",
+            ),
+            (
+                "\"a\\\nb\nc\"",
+                "(dstr (str 3:ab\n) (str 1:c))",
+                "(dstr (str 3:ab\n) (str 1:c))",
+            ),
+            (
+                ":\"a\r\nb\"",
+                "(dsym (str 2:a\n) (str 1:b))",
+                "(dsym (str 2:a\n) (str 1:b))",
+            ),
+            (
+                "'a\r\nb\r\nc'",
+                "(dstr (str 2:a\n) (str 2:b\n) (str 1:c))",
+                "(dstr (str 2:a\n) (str 2:b\n) (str 1:c))",
+            ),
+            (
+                "\"a\\\r\nb\nc\"",
+                "(dstr (str 3:ab\n) (str 1:c))",
+                "(dstr (str 3:ab\n) (str 1:c))",
+            ),
+        ]
+        for (src, whitequark, translation) in cases {
+            assert engine_sexp(src, true) == std.bytes.of_str(whitequark)
+            assert engine_sexp(src, false) == std.bytes.of_str(translation)
+        }
+    }
+}
+
+/// The node kinds serialized structurally, not by Prism kind and text.
+test "serializes clauses assignments and patterns structurally" {
+    provide { std.sys.Host, prism.C } {
+        let kinds: Vec<str> = [
+            "a rescue b",
+            "begin; a; rescue A, *B => e.f; b; rescue => c[1]; else; d; ensure; e; end",
+            "begin; a; rescue => B::C; end",
+            "foo do; a; rescue; b; end",
+            "begin; a; end until b",
+            "a, (b, *c), *, D::E, @f = g",
+            "A::B ||= 1",
+            "a&.b += 1",
+            "a[1, 2] &&= 3",
+            "super(1, &b)",
+            "case x; in [1, *] | {b: [*, 1, *]} => c if d; in Foo(e:, **nil); else f; end",
+            "x in ^(1)",
+        ]
+        for code in kinds {
+            let src = wrap(code)
+            let tree = parsed(src)
+            assert tree.is_success()
+            // [Writer.generic] writes a Prism kind (`(kind..`).
+            assert !contains(parser_sexp(src, statements(tree)[0]), b"(kind")
+        }
+    }
+}
+
+priv fn same_at(a: str, b: str, numblock: bool, it_blocks: bool) -> bool needs { std.sys.Env, prism.C } {
+    let src = two_lines(a, b)
+    let tree = parsed(src)
+    let nodes = statements(tree)
+    same_with(ParserEq { numblock, it_blocks, ..ParserEq.plain(src) }, nodes[0], nodes[1])
+}
+
+/// Upstream under Ruby 2.6 (both off), 3.3 (`it_blocks` off) and 3.4.
+test "numbered and it blocks follow the target" {
+    provide { std.sys.Host, prism.C } {
+        // (a, b, 2.6, 3.3, 3.4)
+        let pairs: Vec<(str, str, bool, bool, bool)> = [
+            ("foo { _1 }", "foo { _1() }", true, false, false),
+            ("-> { _1 }", "lambda { _1() }", true, false, false),
+            ("foo { it }", "foo { it() }", true, true, false),
+            ("foo { _2 }", "foo { _1 }", false, false, false),
+        ]
+        for (a, b, v26, v33, v34) in pairs {
+            assert same_at(a, b, false, false) == v26
+            assert same_at(a, b, true, false) == v33
+            assert same_at(a, b, true, true) == v34
+        }
+    }
+}
+
+test "converts big integers to the nearest double" {
+    assert digits_to_f64([]) == 0.0
+    assert digits_to_f64([7]) == 7.0
+    assert digits_to_f64([1, 1]) == 4_294_967_297.0
+    // 2^64 + 2^11 is halfway to the next double, and rounds to even.
+    assert digits_to_f64([2048, 0, 1]) == 18_446_744_073_709_551_616.0
+    assert digits_to_f64([2049, 0, 1]) == 18_446_744_073_709_555_712.0
+}
+
+test "takes the backslash off a regexp's escaped delimiter" {
+    provide { std.sys.Host, prism.C } {
+        for (a, b, same) in [
+            ("/\\//", "%r{/}", true),
+            ("/a\\/#{b}\\//", "%r{a/#{b}/}", true),
+            ("%r!\\!!", "/!/", true),
+            ("%r{\\{}", "/{/", false),
+            ("/\\\\/", "%r{\\\\}", true),
+        ] {
+            let source = two_lines(std.bytes.of_str(a), std.bytes.of_str(b))
+            let tree = parsed(source)
+            let nodes = statements(tree)
+            assert ParserEq.plain(source).equal(nodes[0], nodes[1]) == same
+        }
+    }
+}

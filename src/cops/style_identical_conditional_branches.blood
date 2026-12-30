@@ -1,0 +1,509 @@
+namespace rn.cops.style_identical_conditional_branches
+
+pub const COP_NAME: str = "Style/IdenticalConditionalBranches"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.StyleIdenticalConditionalBranches), notes: "zero diffs (offenses, -a, -A): spec corpus, 5 repos src/default, rubocop spec suite (-a/-A on its minicorpus); no options of its own, Safe/SafeAutoCorrect/AutoCorrect and TargetRubyVersion 3.4 on rails/discourse; adversarial inputs at 2.7 and 3.4 (if/elsif/else, unless, ternary, case/when, case/in, subject-less case, heads/tails, var/ivar/setter/index/op/multi/constant assignments in branches, assigned conditionals, heredocs, comments, `;` separators, directives, jump hoisting, blocks/numblock/it, rescue/ensure, CRLF, BOM, Latin-1, Shift_JIS, binary, __END__); subject-less `case` NoMethodError and whitequark stale `<<~` hash reproduced" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleIdenticalConditionalBranches(Box.new(Configured {
+        safe: options.corrects_safely(),
+        engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    let checker = Checker { cop, file, nodes, stale: rn.cops.util.eql.stale_hashes(file) }
+    let findings = Findings { seen: Set.new(), offenses: [] }
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode, .CaseNode, .CaseMatchNode]) {
+        let node = nodes.node(id)
+        let .Some(branches) = branches_of(node) else { continue }
+        if checker.check(node, branches, mut findings) is .Err(raised) { raised.report(file, COP_NAME, node.location().start()) }
+    }
+    move findings.offenses
+}
+
+@derive(Copy)
+struct Checker {
+    cop: Configured
+    file: view rn.cops.FileContext
+    nodes: rn.cops.nodes.NodeIndex
+    stale: Option<rn.cops.util.parser_eq.ParserEq>
+}
+
+struct Findings {
+    /// `current_offense_locations`
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A branch that is not empty.
+@derive(Copy)
+struct Branch {
+    /// The first and the last expression, which `()` has none of.
+    head: Option<prism.Node>
+    tail: Option<prism.Node>
+    /// `single_child_branch?`
+    is_single: bool
+}
+
+/// The branches of a conditional that has an `else`, none of them empty. An
+/// `elsif` belongs to its `if`.
+priv fn branches_of(node: prism.Node) -> Option<Vec<Branch>> {
+    let branches: Vec<Branch> = []
+    match node.kind() {
+        .IfNode => {
+            let conditional = node.as_if_node()?
+            if conditional.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif" { return .None }
+            let otherwise = conditional.subsequent()?
+            branches.push(branch(conditional.statements())?)
+            add_else(mut branches, otherwise)?
+        }
+        .UnlessNode => {
+            let conditional = node.as_unless_node()?
+            let otherwise = conditional.else_clause()?
+            branches.push(branch(conditional.statements())?)
+            add_expanded(mut branches, otherwise.statements())?
+        }
+        .CaseNode => {
+            let case = node.as_case_node()?
+            let otherwise = case.else_clause()?
+            for clause in case.conditions().iter() { branches.push(branch(clause.as_when_node()?.statements())?) }
+            branches.push(branch(otherwise.statements())?)
+        }
+        // An empty `else` is a node of its own here, one that is like no other
+        // branch, so nothing comes of it either.
+        _ => {
+            let case = node.as_case_match_node()?
+            let otherwise = case.else_clause()?
+            for clause in case.conditions().iter() { branches.push(branch(clause.as_in_node()?.statements())?) }
+            branches.push(branch(otherwise.statements())?)
+        }
+    }
+    .Some(move branches)
+}
+
+/// `expand_elses`: the branches of an `elsif` or `else`, and of an `if` or `unless`
+/// that is all there is in an `else`.
+priv fn add_else(mut branches: Vec<Branch>, otherwise: prism.Node) -> Option<()> {
+    if otherwise.as_else_node() is .Some(clause) { return add_expanded(mut branches, clause.statements()) }
+    add_conditional(mut branches, otherwise)
+}
+
+priv fn add_expanded(mut branches: Vec<Branch>, statements: Option<prism.StatementsNode>) -> Option<()> {
+    let body = statements?.body()
+    if body.len() == 1 && body.at(0).kind() is .IfNode | .UnlessNode { return add_conditional(mut branches, body.at(0)) }
+    branches.push(branch(statements)?)
+    .Some(())
+}
+
+priv fn add_conditional(mut branches: Vec<Branch>, node: prism.Node) -> Option<()> {
+    if node.as_if_node() is .Some(conditional) {
+        branches.push(branch(conditional.statements())?)
+        return add_else(mut branches, conditional.subsequent()?)
+    }
+    // Parser has an `unless` as an `if` with its branches swapped.
+    let conditional = node.as_unless_node()?
+    branches.push(branch(conditional.else_clause()?.statements())?)
+    add_expanded(mut branches, conditional.statements())
+}
+
+priv fn branch(statements: Option<prism.StatementsNode>) -> Option<Branch> {
+    let body = statements?.body()
+    if body.is_empty() { return .None }
+    if body.len() == 1 && body.at(0).as_parentheses_node() is .Some(parens) {
+        let expressions = rn.cops.util.children.in_parser(parens.as_node())
+        if expressions.is_empty() { return .Some(Branch { head: .None, tail: .None, is_single: false }) }
+        return .Some(Branch { head: .Some(expressions[0]), tail: .Some(expressions[expressions.len() - 1]), is_single: expressions.len() == 1 })
+    }
+    .Some(Branch { head: .Some(body.at(0)), tail: .Some(body.at(body.len() - 1)), is_single: body.len() == 1 })
+}
+
+@derive(Copy, Eq)
+enum Side {
+    Before
+    After
+}
+
+/// `check_branches`
+priv fn Checker.check(checker: Checker, node: prism.Node, branches: [Branch], mut findings: Findings) -> Result<(), rn.cops.util.ruby_name.Raised> needs { std.sys.Env } {
+    let tails = [branch.tail for branch in branches]
+    if checker.is_duplicated(node, tails)? { checker.report(node, tails, .After, mut findings) }
+
+    let heads = [branch.head for branch in branches]
+    if std.slice.any(branches, { branch => branch.is_single }) && checker.is_last_child(node) { return .Ok(()) }
+    if !checker.is_duplicated(node, heads)? { return .Ok(()) }
+    let .Some(condition) = condition_of(node) else { return .Err(undefined_on_nil("call_type?")) }
+    if heads[0] is .Some(head) && condition_value(condition) is .Some(value) && checker.assigns_to(head, value) { return .Ok(()) }
+    checker.report(node, heads, .Before, mut findings)
+    .Ok(())
+}
+
+priv fn condition_of(node: prism.Node) -> Option<prism.Node> {
+    match node.kind() {
+        .IfNode => .Some(node.as_if_node()?.predicate())
+        .UnlessNode => .Some(node.as_unless_node()?.predicate())
+        .CaseNode => node.as_case_node()?.predicate()
+        _ => node.as_case_match_node()?.predicate()
+    }
+}
+
+/// What becomes of a `case` without a subject.
+priv fn undefined_on_nil(method: str) -> rn.cops.util.ruby_name.Raised {
+    rn.cops.util.ruby_name.Raised { class: "NoMethodError", message: "undefined method `$method' for nil" }
+}
+
+/// `duplicated_expressions?`: whether the expressions, leaving out those there are
+/// none of, are all the same, and do not assign a variable of the condition.
+priv fn Checker.is_duplicated(checker: Checker, node: prism.Node, expressions: [Option<prism.Node>]) -> Result<bool, rn.cops.util.ruby_name.Raised> needs { std.sys.Env } {
+    let present = present(expressions)
+    if present.is_empty() { return .Ok(false) }
+    for i in 1..present.len() { if rn.cops.util.quick_compare.differ(present[0], present[i]) { return .Ok(false) } }
+    if present.len() > 1 {
+        let options = checker.parser_options(node)
+        let first = checker.lower(options, present[0])
+        for i in 1..present.len() {
+            if !rn.cops.util.eql.is_eql(first, checker.lower(options, present[i])) || !rn.cops.util.eql.has_same_hash(present[0], present[i], checker.stale) { return .Ok(false) }
+        }
+    }
+
+    let .Some(expression) = expressions[0] else { return .Ok(true) }
+    if !is_assignment(expression) { return .Ok(true) }
+    let .Some(condition) = condition_of(node) else { return .Err(undefined_on_nil("child_nodes")) }
+    let .Some(assigned) = first_child_source(expression) else { return .Ok(true) }
+    .Ok(!rn.cops.util.children.in_parser(condition).any({ child => is_variable(child) && child.location().as_slice() == assigned }))
+}
+
+priv fn present(expressions: [Option<prism.Node>]) -> Vec<prism.Node> {
+    let present: Vec<prism.Node> = Vec.with_capacity(expressions.len())
+    for expression in expressions { if expression is .Some(node) { present.push(node) } }
+    move present
+}
+
+priv fn Checker.parser_options(checker: Checker, node: prism.Node) -> rn.cops.style_redundant_self_assignment.parser_eq.Options {
+    rn.cops.style_redundant_self_assignment.parser_eq.Options {
+        source: checker.file.source.raw,
+        path: checker.file.path,
+        engine: checker.cop.engine,
+        forwarding: rn.cops.style_redundant_self_assignment.parser_eq.forwarding_at(checker.nodes, node.index()),
+    }
+}
+
+/// Parser's AST. In a binary file the Parser gem makes a value with a Unicode
+/// escape UTF-8, which is not equal to the same bytes made otherwise.
+priv fn Checker.lower(checker: Checker, options: rn.cops.style_redundant_self_assignment.parser_eq.Options, node: prism.Node) -> rn.cops.style_redundant_self_assignment.parser_eq.Val {
+    if checker.stale.is_some() && checker.file.source.encoding().is_binary() { return rn.cops.style_redundant_self_assignment.parser_eq.lower_utf8_tagged(options, node) }
+    rn.cops.style_redundant_self_assignment.parser_eq.lower(options, node)
+}
+
+/// `assignment?`
+priv fn is_assignment(node: prism.Node) -> bool { rn.cops.util.assignment.is_assignment(node.kind()) || is_setter(node) }
+
+/// Whether the node is a call like `a.b = 1` or `a[1] = 2`.
+priv fn is_setter(node: prism.Node) -> bool { node.as_call_node() is .Some(call) && call.equal_loc().is_some() && rn.shapes.literal_block(call).is_none() }
+
+/// `variable?`
+priv fn is_variable(node: prism.Node) -> bool {
+    node.kind() is .LocalVariableReadNode | .ItLocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode
+}
+
+/// `child_nodes.first.source` of an assignment: for `a = b` that is `b`. .None
+/// where no variable is written like it.
+priv fn first_child_source(node: prism.Node) -> Option<[u8]> {
+    match node.kind() {
+        .CallNode => .Some(node.as_call_node()?.receiver()?.location().as_slice())
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode => {
+            .Some(rn.cops.util.assignment.assigned_value(node)?.location().as_slice())
+        }
+        .ConstantPathWriteNode => .Some(node.as_constant_path_write_node()?.target().parent()?.location().as_slice())
+        .MultiWriteNode => .None
+        _ => target_source(node)
+    }
+}
+
+/// The source of the target of an assignment.
+priv fn target_source(node: prism.Node) -> Option<[u8]> {
+    let length = rn.cops.util.assignment.target_end(node)? - node.location().start()
+    .Some(node.location().as_slice()[..length])
+}
+
+/// `assignable_condition_value`
+priv fn condition_value(condition: prism.Node) -> Option<[u8]> {
+    if condition.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_none() {
+        return .Some((call.receiver() ?? condition).location().as_slice())
+    }
+    if is_variable(condition) { .Some(condition.location().as_slice()) } else { .None }
+}
+
+/// Whether the expression assigns to `value`, as upstream has it: by the
+/// receiver's source for a `send`, else by `node_parts[0].to_s`, a variable's name
+/// or a node.
+priv fn Checker.assigns_to(checker: Checker, expression: prism.Node, value: [u8]) -> bool needs { std.sys.Env } {
+    if !is_assignment(expression) { return false }
+    if expression.as_call_node() is .Some(call) && !call.is_safe_navigation() { return call.receiver() is .Some(receiver) && receiver.location().as_slice() == value }
+    if expression.kind() is .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode {
+        return target_source(expression) is .Some(name) && name == value
+    }
+    value.starts_with(b"(") && rn.cops.util.node_to_s.first_child_to_s(expression, checker.parser_options(expression), checker.file.source) is .Some(text) && std.bytes.of_str(text) == value
+}
+
+/// `last_child_of_parent?`, which compares by `==`.
+priv fn Checker.is_last_child(checker: Checker, node: prism.Node) -> bool {
+    let .Some(last) = checker.last_sibling(node) else { return false }
+    if last.index() == node.index() { return true }
+    if !(last.kind() is .IfNode | .UnlessNode | .CaseNode | .CaseMatchNode) { return false }
+    let options = checker.parser_options(node)
+    checker.lower(options, last) == checker.lower(options, node)
+}
+
+/// A child in Parser of a node that Prism has several fields for.
+@derive(Copy)
+enum Part {
+    Nothing
+    Node(prism.Node)
+    /// One that Prism has no node for.
+    Other
+}
+
+/// The last child that the conditional's parent has in Parser, or .None if Prism
+/// has no node for it.
+priv fn Checker.last_sibling(checker: Checker, move node: prism.Node) -> Option<prism.Node> {
+    let parent = checker.nodes.parent_node(node.index())?
+    let is_statement = parent.kind() == .StatementsNode
+    if is_statement && parent.end() - parent.index() > node.end() - node.index() + 1 { return last_child(parent) }
+    let owner = parent
+    while owner.kind() is .StatementsNode | .ElseNode | .ArgumentsNode { owner = checker.nodes.parent_node(owner.index())? }
+    match owner.kind() {
+        .IfNode => {
+            if rn.cops.util.conditional.is_guard(checker.nodes, owner.index()) { return .Some(node) }
+            let conditional = owner.as_if_node()?
+            last_part([.Node(conditional.predicate()), body(conditional.statements()), else_part(conditional.subsequent())])
+        }
+        .UnlessNode => {
+            if rn.cops.util.conditional.is_guard(checker.nodes, owner.index()) { return .Some(node) }
+            let conditional = owner.as_unless_node()?
+            last_part([.Node(conditional.predicate()), else_body(conditional.else_clause()), body(conditional.statements())])
+        }
+        .CaseNode => last_part([.Other, else_body(owner.as_case_node()?.else_clause())])
+        .CaseMatchNode => {
+            let otherwise = owner.as_case_match_node()?.else_clause()
+            // An empty `else` is a node too.
+            if otherwise.is_some() && !is_statement { return only_node(else_body(otherwise)) }
+            last_part([.Other, else_body(otherwise)])
+        }
+        .WhenNode => {
+            let clause = owner.as_when_node()?
+            last_part([.Node(clause.conditions().last()?), body(clause.statements())])
+        }
+        .WhileNode => last_part([.Node(owner.as_while_node()?.predicate()), body(owner.as_while_node()?.statements())])
+        .UntilNode => last_part([.Node(owner.as_until_node()?.predicate()), body(owner.as_until_node()?.statements())])
+        .ForNode => last_part([.Node(owner.as_for_node()?.collection()), body(owner.as_for_node()?.statements())])
+        .BeginNode => {
+            let block = owner.as_begin_node()?
+            if block.rescue_clause().is_some() {
+                last_part([.Other, else_body(block.else_clause())])
+            } else {
+                let ensured: Part = if block.ensure_clause() is .Some(clause) { body(clause.statements()) } else { .Nothing }
+                last_part([body(block.statements()), ensured])
+            }
+        }
+        // The `rescue` has a node of its own.
+        .RescueModifierNode => if node.index() == owner.index() + 1 { .None } else { .Some(node) }
+        .RescueNode => if is_statement { .Some(node) } else { owner.as_rescue_node()?.exceptions().last() }
+        .ClassNode | .SingletonClassNode => {
+            let last = last_child(owner)?
+            if last.kind() == .StatementsNode { only_node(sole(last)) } else if last.kind() == .BeginNode { .None } else { .Some(last) }
+        }
+        _ => {
+            let is_last = is_statement || rn.cops.util.assignment.assigned_value(owner) is .Some(value) && value.index() == node.index()
+            if is_last { .Some(node) } else { last_argument(owner) }
+        }
+    }
+}
+
+priv fn last_part(move parts: Vec<Part>) -> Option<prism.Node> {
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if !(parts[i] is .Nothing) { return only_node(parts[i]) }
+    }
+    .None
+}
+
+priv fn only_node(part: Part) -> Option<prism.Node> { if part is .Node(node) { .Some(node) } else { .None } }
+
+priv fn body(statements: Option<prism.StatementsNode>) -> Part { if statements is .Some(statements) { sole(statements.as_node()) } else { .Nothing } }
+
+priv fn else_body(clause: Option<prism.ElseNode>) -> Part { if clause is .Some(clause) { body(clause.statements()) } else { .Nothing } }
+
+/// The `elsif` or the body of the `else` of an `if`.
+priv fn else_part(subsequent: Option<prism.Node>) -> Part {
+    let .Some(subsequent) = subsequent else { return .Nothing }
+    if subsequent.kind() == .IfNode { .Node(subsequent) } else { else_body(subsequent.as_else_node()) }
+}
+
+/// A list of statements as one node.
+priv fn sole(statements: prism.Node) -> Part {
+    let list = rn.cops.util.children.of(statements)
+    match list.len() {
+        0 => .Nothing
+        1 => .Node(list[0])
+        _ => .Other
+    }
+}
+
+priv fn last_child(node: prism.Node) -> Option<prism.Node> {
+    let children = rn.cops.util.children.of(node)
+    if children.is_empty() { .None } else { .Some(children[children.len() - 1]) }
+}
+
+/// The last child of a call, of the target of an assignment or of another node,
+/// among them the arguments but not a literal block or an assigned value.
+priv fn last_argument(owner: prism.Node) -> Option<prism.Node> {
+    let children = rn.cops.util.children.of(owner)
+    if rn.cops.util.blocks.block_of(owner).is_some() || rn.cops.util.assignment.is_assignment(owner.kind()) { let _ = children.try_pop() }
+    if children.is_empty() { return .None }
+    let last = children[children.len() - 1]
+    if last.kind() == .ArgumentsNode { last_child(last) } else { .Some(last) }
+}
+
+/// `check_expressions`
+priv fn Checker.report(checker: Checker, node: prism.Node, expressions: [Option<prism.Node>], side: Side, mut findings: Findings) needs { std.sys.Env } {
+    let present = present(expressions)
+    if present.len() < expressions.len() { return }
+    let assignment = checker.parent_assignment(node)
+    let is_hoistable = !is_inline(node) && checker.is_statement(assignment ?? node)
+    let is_value = side == .After && (assignment.is_some() || checker.is_value_of_sequence(node))
+    let is_moved = false
+    for expression in present {
+        let (begin, end) = (expression.location().start(), expression.location().end())
+        if !findings.seen.insert((begin, end)) { continue }
+        let quote = checker.file.source.quote(begin, end)
+        let offense = rn.offense.Offense.new(COP_NAME, "Move `${quote.text}` out of the conditional.", begin, end).with_message_state(quote.state(rn.rstring.State.FORMATTED_BINARY))
+        offense.correction_safe = checker.cop.safe
+        // A jump has no value to move to where one is used.
+        if is_hoistable && checker.file.enabled_lines(COP_NAME, begin, end) && !(is_value && jumps(expression)) {
+            let corrector = rn.corrector.Corrector.new(checker.file.source.raw.len())
+            let (from, to) = checker.removal_range(begin, end)
+            let _ = corrector.remove(from, to)
+            // The first one is moved, the others go.
+            if !is_moved { checker.move_out(mut corrector, node, assignment, expression, side) }
+            is_moved = true
+            offense = offense.corrected_with(move corrector)
+        }
+        findings.offenses.push(move offense)
+    }
+}
+
+/// The assignment, if any, that the conditional is a child of. Of an operator
+/// assignment that is the value, the target being a child of its own.
+priv fn Checker.parent_assignment(checker: Checker, node: prism.Node) -> Option<prism.Node> {
+    let parent = checker.nodes.parent_node(node.index())?
+    if rn.cops.util.assignment.assigned_value(parent) is .Some(value) { return if value.index() == node.index() { .Some(parent) } else { .None } }
+    if parent.kind() == .ArgumentsNode { parent = checker.nodes.parent_node(parent.index())? }
+    if is_setter(parent) { .Some(parent) } else { .None }
+}
+
+/// `ternary? || then?`
+priv fn is_inline(node: prism.Node) -> bool {
+    if node.as_if_node() is .Some(conditional) { return conditional.if_keyword_loc().is_none() || is_then(conditional.then_keyword_loc()) }
+    node.as_unless_node() is .Some(conditional) && is_then(conditional.then_keyword_loc())
+}
+
+priv fn is_then(keyword: Option<prism.Location>) -> bool { keyword is .Some(keyword) && keyword.as_slice() == b"then" }
+
+/// `statement?`: whether another expression can stand before or after the node.
+priv fn Checker.is_statement(checker: Checker, node: prism.Node) -> bool {
+    let .Some(statements) = checker.nodes.parent_node(node.index()) else { return true }
+    if statements.kind() != .StatementsNode { return false }
+    let .Some(owner) = checker.nodes.parent_node(statements.index()) else { return true }
+    match owner.kind() {
+        .DefNode => owner.as_def_node() is .Some(method) && method.equal_loc().is_none()
+        .IfNode | .UnlessNode | .WhileNode | .UntilNode => !is_modifier(owner) && rn.cops.util.statement_position.holds_statements(checker.nodes, owner)
+        _ => rn.cops.util.statement_position.holds_statements(checker.nodes, owner)
+    }
+}
+
+priv fn is_modifier(node: prism.Node) -> bool {
+    if node.as_if_node() is .Some(conditional) { return conditional.end_keyword_loc().is_none() && conditional.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"if" }
+    if node.as_unless_node() is .Some(conditional) { return conditional.end_keyword_loc().is_none() }
+    if node.as_while_node() is .Some(repeated) { return repeated.end_keyword_loc().is_none() }
+    node.as_until_node() is .Some(repeated) && repeated.end_keyword_loc().is_none()
+}
+
+/// Whether the conditional is in parentheses, an interpolation or a `begin`, and
+/// its value is used.
+priv fn Checker.is_value_of_sequence(checker: Checker, node: prism.Node) -> bool {
+    let .Some(parent) = checker.nodes.parent_node(node.index()) else { return false }
+    let .Some(owner) = checker.nodes.parent_node(parent.index()) else { return false }
+    let is_sequence = owner.kind() is .ParenthesesNode | .EmbeddedStatementsNode
+        || owner.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_some() && block.rescue_clause().is_none() && block.ensure_clause().is_none()
+    if !is_sequence { return false }
+    let path = rn.cops.util.parser_parent.path_to(checker.nodes, node.index())
+    rn.cops.util.parser_parent.value_used(path, path.len() - 1)
+}
+
+/// Whether the expression has a `return`, `break`, `next`, `redo` or `retry` that is
+/// not in a block or a method.
+priv fn jumps(expression: prism.Node) -> bool {
+    let at = expression.index()
+    while at < expression.end() {
+        let node = expression.t.at(at)
+        match node.kind() {
+            .ReturnNode | .BreakNode | .NextNode | .RedoNode | .RetryNode => return true
+            .DefNode | .LambdaNode => at = node.end()
+            _ => at = if rn.cops.util.blocks.block_of(node).is_some() { node.end() } else { at + 1 }
+        }
+    }
+    false
+}
+
+/// `correct_assignment` and `correct_no_assignment`: puts the expression before or
+/// after the conditional. After `a = if ...`, the `a = ` goes with it.
+priv fn Checker.move_out(checker: Checker, mut corrector: rn.corrector.Corrector, node: prism.Node, assignment: Option<prism.Node>, expression: prism.Node, side: Side) {
+    let source = checker.file.source
+    let outer = (assignment ?? node).location()
+    let begin = node.location().start()
+    let indent = " ".repeat(rn.cops.util.column(source, outer.start()))
+    let text: Vec<u8> = []
+    if side == .Before {
+        source.buffer_bytes(expression.location().start(), expression.location().end(), mut text)
+        text.push('\n')
+        text.push_str(indent)
+        let _ = corrector.insert_before(outer.start(), outer.end(), text)
+        return
+    }
+    text.push('\n')
+    text.push_str(indent)
+    source.buffer_bytes(outer.start(), begin, mut text)
+    source.buffer_bytes(expression.location().start(), expression.location().end(), mut text)
+    let _ = corrector.remove(outer.start(), begin)
+    let _ = corrector.insert_after(begin, node.location().end(), text)
+}
+
+/// `removal_range`: the lines of the expression if there is nothing else on them,
+/// else the expression with a `;` after or before it, or the space after it.
+priv fn Checker.removal_range(checker: Checker, begin: u64, end: u64) -> (u64, u64) {
+    let raw = checker.file.source.raw
+    let lines = rn.shapes.whole_lines_removal(raw, begin, end)
+    if rn.cops.util.strip(raw[lines.begin..lines.end]) == raw[begin..end] { return (lines.begin, lines.end) }
+    let after = rn.cops.util.range_help.space_right(raw, end, false)
+    if after < raw.len() && raw[after] == ';' { return (begin, rn.cops.util.range_help.space_right(raw, after + 1, false)) }
+    let before = blanks_left(raw, begin)
+    if before > 0 && raw[before - 1] == ';' { return (blanks_left(raw, before - 1), end) }
+    (begin, after)
+}
+
+priv fn blanks_left(raw: [u8], at: u64) -> u64 {
+    let at = at
+    while at > 0 && (raw[at - 1] == ' ' || raw[at - 1] == '\t') { at -= 1 }
+    at
+}

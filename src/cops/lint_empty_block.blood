@@ -1,0 +1,74 @@
+namespace rn.cops.lint_empty_block
+
+pub const COP_NAME: str = "Lint/EmptyBlock"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintEmptyBlock), status: rn.cops.Status.Verified, notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, AllowComments/AllowEmptyLambdas true/false/non-boolean on the default repos and on adversarial inputs under Ruby 2.7 and 3.4 (disable/todo/enable directives on the first/last line, with Lint/RedundantCopDisableDirective, =begin comments, heredocs, &., super, stabby/lambda/proc/Proc.new shapes, numblock/itblock, CRLF, Latin-1, Shift_JIS); no autocorrect upstream (-A leaves files unchanged on both sides)" }
+
+const MSG: str = "Empty block detected."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintEmptyBlock(Box.new(Configured {
+        allow_comments: options.is_on("AllowComments"),
+        allow_empty_lambdas: options.is_on("AllowEmptyLambdas"),
+        registry: rn.directives.registry.CopIndex.new(config.registry_names()),
+    })))
+}
+
+pub struct Configured {
+    allow_comments: bool
+    allow_empty_lambdas: bool
+    /// `Cop::Registry.global`, for the cops that a directive names.
+    registry: rn.directives.registry.CopIndex
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let empty: Vec<u32> = []
+    // A `numblock` or `itblock`, which the cop leaves alone, is never empty.
+    for id in nodes.ids_of(.BlockNode) {
+        if nodes.node(id).as_block_node() is .Some(block) && block.body().is_none() && nodes.parent(id) is .Some(owner) { empty.push(owner) }
+    }
+    for id in nodes.ids_of(.LambdaNode) {
+        if nodes.node(id).as_lambda_node() is .Some(lambda) && lambda.body().is_none() { empty.push(id) }
+    }
+    // Both blocks of `a { }.b { }` start at `a`, and of offenses at one place
+    // only the first counts: that of the outer block, visited first.
+    empty.sort()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in empty {
+        let block = nodes.node(id)
+        cop.check(mut offenses, block, block.kind() == .LambdaNode || block.as_call_node() is .Some(call) && is_lambda_or_proc(call), file)
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, mut offenses: Vec<rn.offense.Offense>, block: prism.Node, is_lambda: bool, file: rn.cops.FileContext) {
+    if cop.allow_empty_lambdas && is_lambda { return }
+    let location = block.location()
+    if cop.allow_comments && cop.has_allowed_comment(location, file) { return }
+    offenses.push(rn.offense.Offense.warning(COP_NAME, MSG.clone(), location.start(), location.end()))
+}
+
+/// `allow_comment?`: there is a comment, and the one on the block's first line
+/// does not disable this cop.
+priv fn Configured.has_allowed_comment(cop: Configured, block: prism.Location, file: rn.cops.FileContext) -> bool {
+    if !rn.cops.mixins.comments_help.contains_comment(file.parse, block.start(), block.end()) { return false }
+    let line0 = rn.cops.util.line0(file.source, block.start())
+    let on_line = [it for it in rn.directives.comments.comments(file.parse) if rn.cops.util.line0(file.source, it.begin) == line0]
+    if on_line.is_empty() { return true }
+    let comment = on_line[on_line.len() - 1]
+    let directive = rn.directives.directive.DirectiveComment.new(.Some(comment), comment.text(file.source.raw).to_vec(), line0.to_i64() + 1)
+    !directive.disabled() || !directive.cop_names(cop.registry).contains(COP_NAME)
+}
+
+/// `lambda_or_proc?` of a call with a block.
+priv fn is_lambda_or_proc(call: prism.CallNode) -> bool { call.name().as_slice() == b"lambda" || is_proc(call) }
+
+/// `proc?`
+priv fn is_proc(call: prism.CallNode) -> bool {
+    if call.arguments().is_some() { return false }
+    match call.receiver() {
+        .None => call.name().as_slice() == b"proc"
+        .Some(receiver) => call.name().as_slice() == b"new" && !call.is_safe_navigation() && rn.shapes.is_global_const(receiver, [b"Proc"])
+    }
+}

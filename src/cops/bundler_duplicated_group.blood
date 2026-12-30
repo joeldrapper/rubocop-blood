@@ -1,0 +1,140 @@
+namespace rn.cops.bundler_duplicated_group
+
+pub const COP_NAME: str = "Bundler/DuplicatedGroup"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.BundlerDuplicatedGroup), notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only; fixtures for Include (Gemfile, gems.rb, *.gemfile, other .rb), source/git/platforms/path keys, block/numblock/itblock at TargetRubyVersion 2.6/3.4, cbase/csend receivers, disable directive, CRLF, magic encoding, hash/kwargs/kwsplat/&blk args, numerics (signed, rational, complex, under parser_whitequark and parser_prism), __FILE__/__LINE__, heredocs, dstr, and xstr first-child s-expressions (multi-line, escapes, <<~ dedent with tabs/blank lines/continuations/interpolation, interpolated variables, back-refs below/at 3.3, sends, blocks, if/unless, literals). No autocorrect upstream." }
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.BundlerDuplicatedGroup(Box.new(Configured {
+        engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config),
+        whitequark: config.parser_engine() == "parser_whitequark",
+        has_numblocks: config.target_ruby_version() >= 2.7,
+        has_itblocks: config.it_block(),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+    whitequark: bool
+    /// Whether a block with `_1` is a `numblock`, and one with `it` an `itblock`.
+    has_numblocks: bool
+    has_itblocks: bool
+}
+
+/// The declarations of a group of gems.
+struct Group {
+    line: u64
+    calls: Vec<prism.CallNode>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let nodes = file.nodes()
+    let source = file.source
+    let declarations = [(id, call) for (id, call) in nodes.calls() if call.name().as_slice() == b"group" && call.receiver().is_none()]
+    if declarations.len() < 2 { return [] }
+
+    let groups: Vec<Group> = []
+    let indexes: Map<Vec<u8>, u64> = Map.new()
+    for (id, call) in declarations {
+        let key = cop.source_key(nodes, id)
+        let attributes = [cop.attribute(argument, file) for argument in rn.cops.util.arguments.all(call)]
+        attributes.sort()
+        for attribute in attributes { key.push_bytes(attribute) }
+        match indexes.get_cloned(key) {
+            .Some(i) => groups[i].calls.push(call)
+            .None => {
+                indexes.insert(move key, groups.len())
+                groups.push(Group { line: rn.cops.util.line0(source, call.location().start()) + 1, calls: [call] })
+            }
+        }
+    }
+    let offenses: Vec<rn.offense.Offense> = []
+    for group in groups {
+        for call in group.calls[1..] {
+            let name = name(call, source)
+            let message = "Gem group `${name.text}` already defined on line ${group.line} of the Gemfile."
+            let (begin, end) = rn.cops.bundler_duplicated_gem.range(call, source.line_index(), source)
+            offenses.push(rn.offense.Offense.new(COP_NAME, move message, begin, end).with_message_state(name.state(rn.rstring.State.FORMATTED_BINARY)))
+        }
+    }
+    move offenses
+}
+
+/// `node.arguments.map(&:source).join(', ')`
+priv fn name(call: prism.CallNode, source: rn.source.SourceFile) -> rn.source.Quote {
+    let quotes = [source.quote(argument.location().start(), argument.location().end()) for argument in rn.cops.util.arguments.all(call)]
+    rn.source.Quote { text: std.text.join([quote.text.clone() for quote in quotes], ", "), binary: quotes.any({ quote => quote.binary }) }
+}
+
+/// `find_source_key`: the method and first argument of the nearest block around
+/// the group that chooses a source.
+priv fn Configured.source_key(cop: Configured, nodes: rn.cops.nodes.NodeIndex, group: u32) -> Vec<u8> {
+    for id in nodes.ancestors(group) {
+        let node = nodes.node(id)
+        let .Some(call) = node.as_call_node() else { continue }
+        let name = call.name().as_slice()
+        if name != b"source" && name != b"git" && name != b"platforms" && name != b"path" { continue }
+        if !rn.cops.util.blocks.is_plain_block(node, cop.has_numblocks, cop.has_itblocks) { continue }
+        let key = name.to_vec()
+        if call.arguments() is .Some(arguments) { key.push_bytes(arguments.arguments().at(0).location().as_slice()) }
+        return move key
+    }
+    []
+}
+
+/// `group_attributes`: the pairs of a hash, the value of a node that has one, or
+/// the source of another.
+priv fn Configured.attribute(cop: Configured, argument: prism.Node, file: rn.cops.FileContext) -> Vec<u8> needs { prism.C, std.sys.Env } {
+    let .Some(elements) = rn.shapes.hash_elements(argument) else { return cop.value(argument, file) ?? argument.location().as_slice().to_vec() }
+    let pairs = [element.location().as_slice().to_vec() for element in elements.iter() if element.kind() == .AssocNode]
+    pairs.sort()
+    let joined: Vec<u8> = []
+    for i in 0..pairs.len() {
+        if i > 0 { joined.push_str(", ") }
+        joined.push_bytes(pairs[i])
+    }
+    move joined
+}
+
+/// `node.value.to_s`, if the node responds to `value`.
+priv fn Configured.value(cop: Configured, node: prism.Node, file: rn.cops.FileContext) -> Option<Vec<u8>> needs { prism.C, std.sys.Env } {
+    let parser = rn.cops.style_redundant_self_assignment.parser_eq.Options { source: file.source.raw, path: file.path, engine: cop.engine, forwarding: 0 }
+    match node.kind() {
+        .StringNode => .Some(rn.cops.bundler_gem_comment.gem_declaration.utf8_value(file.source, node.as_string_node()?))
+        .SymbolNode => .Some(rn.cops.bundler_gem_comment.gem_declaration.utf8_symbol_value(file.source, node.as_symbol_node()?))
+        .InterpolatedStringNode => .Some(cop.parts_value(node.as_interpolated_string_node()?.parts(), file))
+        // The value of an `xstr` is its first child.
+        .XStringNode | .InterpolatedXStringNode => .Some(std.bytes.of_str(rn.cops.util.node_to_s.first_child_to_s(node, parser, file.source) ?? ""))
+        .SourceFileNode => .Some(std.bytes.of_str(file.path))
+        .SourceLineNode => .Some(std.bytes.of_str("${rn.cops.util.line0(file.source, node.location().start()) + 1}"))
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => .Some(std.bytes.of_str(rn.cops.util.node_to_s.number_to_s(node, parser)?))
+        .CallNode => {
+            if !cop.whitequark || rn.cops.util.parser_eq.signed_numeric(node.as_call_node()?).is_none() { return .None }
+            .Some(std.bytes.of_str(rn.cops.util.node_to_s.number_to_s(node, parser)?))
+        }
+        _ => .None
+    }
+}
+
+/// `DstrNode#value`: the values of the parts, or their source if they have none.
+priv fn Configured.parts_value(cop: Configured, parts: prism.NodeList, file: rn.cops.FileContext) -> Vec<u8> needs { prism.C, std.sys.Env } {
+    let value: Vec<u8> = []
+    for part in parts.iter() {
+        if part.as_string_node() is .Some(string) && string.opening_loc().is_none() {
+            value.push_bytes(part_value(string, file.source))
+        } else if part.as_embedded_variable_node() is .Some(embedded) {
+            value.push_bytes(embedded.variable().location().as_slice())
+        } else {
+            value.push_bytes(cop.value(part, file) ?? part.location().as_slice().to_vec())
+        }
+    }
+    move value
+}
+
+/// The value of the text around an interpolation.
+priv fn part_value(part: prism.StringNode, source: rn.source.SourceFile) -> Vec<u8> {
+    let value = part.unescaped()
+    if source.encoding().transcodes() && !std.bytes.is_ascii(value) && rn.cops.lint_symbol_conversion.segment_value(source, part.content_loc().as_slice(), value) is .Some(value) { return move value }
+    rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(source, value, part.is_forced_utf8_encoding())
+}

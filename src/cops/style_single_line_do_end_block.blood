@@ -1,0 +1,365 @@
+namespace rn.cops.style_single_line_do_end_block
+
+pub const COP_NAME: str = "Style/SingleLineDoEndBlock"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSingleLineDoEndBlock), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), autocorrect -a/-A (corpus + rubocop spec mini corpus); fixtures with -a/-A under 13 configs: default, Layout/RedundantLineBreak InspectBlocks on/off/department disabled, LineLength Max 20/200/nil/disabled, IndentationStyle IndentationWidth, IndentationWidth Width, cop IndentationWidth, cop disabled, TargetRubyVersion 2.6/3.3/3.4; shapes: heredocs (before do, in body, receiver, x-heredoc, trailing code/comment after end, preceding argument), numblock/itblock, csend, ::Const, super/zsuper, lambdas, block params/locals, rescue/ensure bodies, dstr/xstr/%w/dsym/regexp, string continuations, tab indentation, directives, CRLF, binary/latin-1/invalid UTF-8; single_line? is do/end on one line (a chained block spanning lines counts)" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const MSG: str = "Prefer multiline `do`...`end` block."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `@config.for_enabled_cop('Layout/RedundantLineBreak')['InspectBlocks']`
+    let preferred = config.cop_enabled_in_config("Layout/RedundantLineBreak") && config.for_cop_owned("Layout/RedundantLineBreak").is_on("InspectBlocks")
+    let suitability: Option<Suitability> = if preferred { .Some(suitability(options, config)?) } else { .None }
+    .Ok(.StyleSingleLineDoEndBlock(Box.new(Configured { suitability })))
+}
+
+/// `CheckSingleLineSuitability`'s settings.
+priv fn suitability(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<Suitability, str> {
+    .Ok(Suitability { max: rn.cops.util.options.max_line_length(config)?, tab_width: rn.cops.util.options.tab_width(options, config)? })
+}
+
+pub struct Configured {
+    /// The settings for `suitable_as_single_line?`, when
+    /// `single_line_blocks_preferred?`.
+    suitability: Option<Suitability>
+}
+
+@derive(Copy)
+struct Suitability {
+    /// `max_line_length` (`None` when `Layout/LineLength` is disabled).
+    max: Option<i64>
+    tab_width: i64
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let nodes = file.nodes()
+    let blocks: Vec<Block> = []
+    for id in nodes.ids_of_any([.CallNode, .SuperNode, .ForwardingSuperNode, .LambdaNode]) {
+        if single_line_block(file.source, nodes.node(id), id) is .Some(block) { blocks.push(block) }
+    }
+    if blocks.is_empty() { return [] }
+
+    let lines = file.source.line_index()
+    let comment_lines: Set<u64> = Set.new()
+    for comment in file.parse.comments() { let _ = comment_lines.insert(lines.line_of(comment.location().start())) }
+    let context = Context { source: file.source, nodes, heredocs: heredocs(file.source, nodes), comment_lines }
+
+    let offenses: Vec<rn.offense.Offense> = []
+    for block in blocks {
+        if cop.suitability is .Some(settings) && context.suitable_as_single_line(block, settings) { continue }
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), block.begin, block.closing.1)
+        let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+        if context.correct(mut corrector, block) is .Ok(true) { offense = (move offense).corrected_with(move corrector) }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// The parts of a Parser block the cop reads.
+@derive(Copy)
+struct Block {
+    /// The number of the node holding the whole block (call, super, lambda).
+    id: u32
+    begin: u64
+    opening: (u64, u64)
+    closing: (u64, u64)
+    /// `do_line`.
+    do_line: (u64, u64)
+    body: Option<prism.Node>
+}
+
+/// `node`'s block, when it is a `do`...`end` on one line
+/// (`BlockNode#single_line?`).
+priv fn single_line_block(source: rn.source.SourceFile, node: prism.Node, id: u32) -> Option<Block> {
+    if node.as_lambda_node() is .Some(lambda) {
+        let (opening, closing) = delimiters(source, lambda.opening_loc(), lambda.closing_loc())?
+        return .Some(Block { id, begin: node.location().start(), opening, closing, do_line: opening, body: lambda.body() })
+    }
+    let block: prism.BlockNode = if node.as_call_node() is .Some(call) {
+        rn.shapes.literal_block(call)?
+    } else if node.as_super_node() is .Some(zuper) {
+        zuper.block()?.as_block_node()?
+    } else {
+        node.as_forwarding_super_node()?.block()?
+    }
+    let (opening, closing) = delimiters(source, block.opening_loc(), block.closing_loc())?
+    let do_line = opening
+    if block.parameters() is .Some(parameters) && parameters.as_block_parameters_node() is .Some(written) && !empty_parameters(written) {
+        do_line = (written.location().start(), written.location().end())
+    }
+    .Some(Block { id, begin: node.location().start(), opening, closing, do_line, body: block.body() })
+}
+
+priv fn delimiters(source: rn.source.SourceFile, opening: prism.Location, closing: prism.Location) -> Option<((u64, u64), (u64, u64))> {
+    if opening.as_slice() == b"{" { return .None }
+    let lines = source.line_index()
+    if lines.line_of(opening.start()) != lines.line_of(closing.start()) { return .None }
+    .Some(((opening.start(), opening.end()), (closing.start(), closing.end())))
+}
+
+priv fn empty_parameters(written: prism.BlockParametersNode) -> bool {
+    if !written.locals().is_empty() { return false }
+    let .Some(inner) = written.parameters() else { return true }
+    let positional = inner.requireds().len() + inner.optionals().len() + inner.posts().len() + inner.keywords().len()
+    positional == 0 && inner.rest().is_none() && inner.keyword_rest().is_none() && inner.block().is_none()
+}
+
+/// A heredoc: its opener's range, the end of its terminator line (without the
+/// line break) and that line.
+@derive(Copy)
+struct Heredoc {
+    begin: u64
+    end: u64
+    end_pos: u64
+    end_line: u64
+}
+
+priv fn heredocs(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<Heredoc> {
+    let found: Vec<Heredoc> = []
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        if !nodes.entered(id) { continue }
+        let .Some(heredoc) = rn.cops.util.heredoc.heredoc(nodes.node(id)) else { continue }
+        let end_pos = heredoc.end()
+        found.push(Heredoc { begin: heredoc.opening.start(), end: heredoc.opening.end(), end_pos, end_line: source.line_index().line_of(end_pos) })
+    }
+    move found
+}
+
+/// What judging and correcting a block reads, computed once per file.
+struct Context {
+    source: view rn.source.SourceFile
+    nodes: rn.cops.nodes.NodeIndex
+    heredocs: Vec<Heredoc>
+    comment_lines: Set<u64>
+}
+
+priv fn Context.suitable_as_single_line(context: Context, block: Block, settings: Suitability) -> bool needs { rx.Cache } {
+    let lines = context.source.line_index()
+    let first = lines.line_of(block.begin)
+    let last = lines.line_of(block.closing.1)
+    // `too_long_as_single_line?`
+    if settings.max is .Some(max) && rn.cops.mixins.line_length_help.line_length(to_single_line(context.joined_lines(first, last)), settings.tab_width) > max { return false }
+    // `comment_within?`
+    for line in first..=last {
+        if context.comment_lines.contains(line) { return false }
+    }
+    context.safe_to_split(block.id)
+}
+
+/// Lines `first..=last` joined with newlines.
+priv fn Context.joined_lines(context: Context, first: u64, last: u64) -> str {
+    // A binary file's lines are `ASCII-8BIT` strings: one byte, one character
+    // (each byte stands in for one char here).
+    let binary = context.source.encoding().is_binary()
+    let joined = ""
+    for line in first..=last {
+        if line > first { joined.push_scalar('\n') }
+        if binary {
+            for b in context.source.line_bytes(line) { joined.push_scalar(b.to_u32()) }
+        } else {
+            joined.push(context.source.line_text(line))
+        }
+    }
+    joined
+}
+
+priv fn Context.multiline(context: Context, node: prism.Node) -> bool {
+    let lines = context.source.line_index()
+    let loc = node.location()
+    lines.line_of(loc.start()) != lines.line_of(loc.end())
+}
+
+priv fn Context.is_heredoc(context: Context, begin: u64) -> bool {
+    for one in context.heredocs {
+        if one.begin == begin { return true }
+    }
+    false
+}
+
+/// `safe_to_split?`'s descendant checks: whether nothing under the node makes
+/// it false.
+priv fn Context.safe_to_split(context: Context, id: u32) -> bool {
+    let nodes = context.nodes
+    for child in id..nodes.end(id) {
+        let kind = nodes.kind(child)
+        // Bodies of several statements (Parser `begin`s).
+        if kind == .StatementsNode {
+            let node = nodes.node(child)
+            if node.as_statements_node() is .Some(statements) && statements.body().len() >= 2 && context.multiline(node) { return false }
+            continue
+        }
+        if kind == .StringNode && nodes.parent(child) is .Some(parent) && (nodes.kind(parent) == .InterpolatedRegularExpressionNode || nodes.kind(parent) == .InterpolatedMatchLastLineNode) {
+            // A regexp's string part keeps its source in Parser: it holds a
+            // newline only when the source does.
+            if std.bytes.count_byte(nodes.node(child).location().as_slice(), '\n') > 0 { return false }
+            continue
+        }
+        // Children Prism's visitor reaches through a typed field are not
+        // looked at.
+        if (child == id || nodes.entered(child)) && context.unsplittable(child) { return false }
+    }
+    true
+}
+
+priv fn Context.unsplittable(context: Context, id: u32) -> bool {
+    let node = context.nodes.node(id)
+    match node.kind() {
+        .IfNode | .UnlessNode => !guard(context.nodes, id)
+        .CaseNode | .DefNode | .RescueModifierNode => true
+        .BeginNode => {
+            let .Some(begin) = node.as_begin_node() else { return false }
+            begin.begin_keyword_loc().is_some() || begin.rescue_clause().is_some() || begin.ensure_clause().is_some()
+        }
+        .InterpolatedStringNode => context.is_heredoc(node.location().start())
+        .ParenthesesNode | .EmbeddedStatementsNode | .SymbolNode => context.multiline(node)
+        .StringNode => {
+            let .Some(string) = node.as_string_node() else { return false }
+            std.bytes.count_byte(string.unescaped(), '\n') > 0 || context.is_heredoc(node.location().start())
+        }
+        .XStringNode => {
+            let .Some(string) = node.as_x_string_node() else { return false }
+            std.bytes.count_byte(string.unescaped(), '\n') > 0
+        }
+        .RegularExpressionNode => {
+            let .Some(regexp) = node.as_regular_expression_node() else { return false }
+            std.bytes.count_byte(regexp.content_loc().as_slice(), '\n') > 0
+        }
+        .MatchLastLineNode => {
+            let .Some(regexp) = node.as_match_last_line_node() else { return false }
+            std.bytes.count_byte(regexp.content_loc().as_slice(), '\n') > 0
+        }
+        _ => false
+    }
+}
+
+/// `in pattern if guard`: Parser's `if_guard`, not an `if`.
+priv fn guard(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    let .Some(branch) = nodes.node(parent).as_in_node() else { return false }
+    branch.pattern().index() == id
+}
+
+/// Returns whether the block can be corrected.
+priv fn Context.correct(context: Context, mut corrector: rn.corrector.Corrector, block: Block) -> Result<bool, rn.corrector.CorrectorError> {
+    let line = context.source.line_index().line_of(block.begin)
+    let body: Option<(u64, u64)> = if block.body is .Some(node) { .Some(body_range(node)) } else { .None }
+    let trailing: Option<Heredoc> = if body is .Some(range) { context.trailing_heredoc(range) } else { .None }
+    let (closing_begin, closing_end) = block.closing
+    if context.heredoc_opened_before_do(line, block.opening.0) is .Some(opened) {
+        if context.code_after_end(closing_end) { return .Ok(false) }
+        // `move_body_after_heredoc`
+        corrector.remove(block.do_line.1, closing_end)?
+        if body is .Some(range) {
+            // `body.source`: the buffer's bytes (raw in a binary file).
+            let text: Vec<u8> = ['\n']
+            context.source.buffer_bytes(range.0, range.1, mut text)
+            corrector.insert_after(opened.end_pos, opened.end_pos, text)?
+        }
+        let after = (trailing ?? opened).end_pos
+        corrector.insert_after(after, after, "\nend")?
+    } else {
+        // `break_block_body`
+        corrector.insert_after(block.do_line.0, block.do_line.1, "\n")?
+        if trailing is .Some(one) {
+            corrector.remove(closing_begin, closing_end)?
+            corrector.insert_after(one.end_pos, one.end_pos, "\nend")?
+        } else {
+            corrector.insert_before(closing_begin, closing_end, "\n")?
+        }
+    }
+    .Ok(true)
+}
+
+/// The heredoc opened on `line` before `do` whose body ends lowest.
+priv fn Context.heredoc_opened_before_do(context: Context, line: u64, do_begin: u64) -> Option<Heredoc> {
+    let lines = context.source.line_index()
+    let lowest: Option<Heredoc> = .None
+    for one in context.heredocs {
+        if lines.line_of(one.begin) == line && one.end <= do_begin && below(one, lowest) { lowest = .Some(one) }
+    }
+    lowest
+}
+
+/// `trailing_heredoc(body)`: the body's heredoc ending lowest.
+priv fn Context.trailing_heredoc(context: Context, body: (u64, u64)) -> Option<Heredoc> {
+    let lowest: Option<Heredoc> = .None
+    for one in context.heredocs {
+        if one.begin >= body.0 && one.end <= body.1 && below(one, lowest) { lowest = .Some(one) }
+    }
+    lowest
+}
+
+priv fn below(one: Heredoc, lowest: Option<Heredoc>) -> bool {
+    if lowest is .Some(other) { one.end_line > other.end_line } else { true }
+}
+
+/// `code_after_end?`: the rest of `end`'s line, stripped, is neither empty nor
+/// a comment.
+priv fn Context.code_after_end(context: Context, end: u64) -> bool {
+    let raw = context.source.raw
+    for i in end..raw.len() {
+        let b = raw[i]
+        if b == '\n' { break }
+        if b != 0 && !rn.cops.util.is_space(b) { return b != '#' }
+    }
+    false
+}
+
+priv fn span(node: prism.Node) -> (u64, u64) {
+    let loc = node.location()
+    (loc.start(), loc.end())
+}
+
+/// The statements' location, unless there are none.
+priv fn statements_span(statements: Option<prism.StatementsNode>) -> Option<(u64, u64)> {
+    let statements = statements?
+    if statements.body().is_empty() { return .None }
+    .Some(span(statements.as_node()))
+}
+
+/// The Parser range of a block's body (`begin_body`).
+priv fn body_range(body: prism.Node) -> (u64, u64) {
+    let .Some(begin) = body.as_begin_node() else { return span(body) }
+    let compound = statements_span(begin.statements())
+    let result = compound
+    if begin.rescue_clause() is .Some(first) {
+        let first_begin = first.keyword_loc().start()
+        let last = first
+        while last.subsequent() is .Some(next) { last = next }
+        let from = if compound is .Some(range) { range.0 } else { first_begin }
+        let to = if begin.else_clause() is .Some(otherwise) {
+            if statements_span(otherwise.statements()) is .Some(range) { range.1 } else { otherwise.else_keyword_loc().end() }
+        } else {
+            resbody_end(last)
+        }
+        result = .Some((from, to))
+    }
+    if begin.ensure_clause() is .Some(clause) {
+        let keyword = clause.ensure_keyword_loc()
+        let from = if result is .Some(range) { range.0 } else { keyword.start() }
+        let to = if statements_span(clause.statements()) is .Some(range) { range.1 } else { keyword.end() }
+        result = .Some((from, to))
+    }
+    result ?? span(body)
+}
+
+priv fn resbody_end(clause: prism.RescueNode) -> u64 {
+    if statements_span(clause.statements()) is .Some(range) { return range.1 }
+    if clause.then_keyword_loc() is .Some(keyword) { return keyword.end() }
+    if clause.reference() is .Some(variable) { return variable.location().end() }
+    if clause.exceptions().last() is .Some(exception) { return exception.location().end() }
+    clause.keyword_loc().end()
+}
+
+/// `CheckSingleLineSuitability#to_single_line` (`\s` and `\w` spelled out:
+/// Ruby's are ASCII-only).
+priv fn to_single_line(source: str) -> str needs { rx.Cache } {
+    let s = "[ \\t\\n\\v\\f\\r]"
+    let out = rx.raw("\" *\\\\\\n${s}*'").replace_all(source, { _ => "\" + '" })
+    let out = rx.raw("' *\\\\\\n${s}*\"").replace_all(out, { _ => "' + \"" })
+    let out = rx.raw("([\"']) *\\\\\\n${s}*\\1").replace_all(out, { _ => "" })
+    let out = rx.raw("\\n[ \\t\\n\\v\\f\\r]*(?=(&)?\\.[a-zA-Z0-9_])").replace_all(out, { _ => "" })
+    rx.raw("${s}*\\\\?\\n${s}*").replace_all(out, { _ => " " })
+}

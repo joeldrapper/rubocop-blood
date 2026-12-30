@@ -1,0 +1,90 @@
+namespace rn.cops.lint_erb_new_arguments
+
+pub const COP_NAME: str = "Lint/ErbNewArguments"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintErbNewArguments), notes: "0 diffs: spec corpus (15), 10 real-repo dirs own/default config (no offenses), edge files (ERB/::ERB/ERB::new, &., Foo::ERB, 1-6 args, hash/keyword-hash in each position, label/quoted-label/rocket keys, shorthand values, kwsplat, splats, block pass, anonymous */**/&/..., literal blocks, heredocs, CRLF, ISO-8859-1, TargetRubyVersion 2.5/2.6/2.7/3.4); autocorrect -a/-A on rails/mastodon/discourse, the spec corpus (7 files corrected) and the edge files; no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintErbNewArguments(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"new"]) { check(call, file.source, mut offenses) }
+    move offenses
+}
+
+priv fn check(call: prism.CallNode, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    if call.is_safe_navigation() { return }
+    let .Some(receiver) = call.receiver() else { return }
+    if !rn.shapes.is_global_const(receiver, [b"ERB"]) { return }
+    let arguments = rn.cops.util.arguments.all(call)
+    // `correct_arguments?`
+    if arguments.len() < 2 || (arguments.len() == 2 && is_hash(arguments[1])) { return }
+
+    let edit = correction(arguments, source)
+    for i in 1..std.num.min(arguments.len(), 4) {
+        if is_hash(arguments[i]) { continue }
+        let range = arguments[i].location()
+        let offense = rn.offense.Offense.warning(COP_NAME, message(i, source.text(range.start(), range.end())), range.start(), range.end()).corrected_by([edit.clone()])
+        offenses.push(move offense)
+    }
+}
+
+/// The message for a positional argument at `index`.
+priv fn message(index: u64, value: str) -> str {
+    match index {
+        1 => "Passing safe_level with the 2nd argument of `ERB.new` is deprecated. Do not use it, and specify other arguments as keyword arguments."
+        2 => "Passing trim_mode with the 3rd argument of `ERB.new` is deprecated. Use keyword argument like `ERB.new(str, trim_mode: ${value})` instead."
+        _ => "Passing eoutvar with the 4th argument of `ERB.new` is deprecated. Use keyword argument like `ERB.new(str, eoutvar: ${value})` instead."
+    }
+}
+
+priv fn is_hash(node: prism.Node) -> bool { node.kind() is .HashNode | .KeywordHashNode }
+
+/// `autocorrect`: the template, then the options as keywords. Every offense
+/// of the call gets this same correction.
+priv fn correction(arguments: [prism.Node], source: rn.source.SourceFile) -> rn.offense.Edit {
+    let template = arguments[0].location()
+    let text: Vec<u8> = []
+    source.buffer_bytes(template.start(), template.end(), mut text)
+    if value_of(arguments, 2, b"trim_mode") is .Some((begin, end)) {
+        text.push_str(", trim_mode: ")
+        source.buffer_bytes(begin, end, mut text)
+    }
+    if value_of(arguments, 3, b"eoutvar") is .Some((begin, end)) {
+        text.push_str(", eoutvar: ")
+        source.buffer_bytes(begin, end, mut text)
+    }
+    rn.offense.Edit.replace(template.start(), arguments[arguments.len() - 1].location().end(), move text)
+}
+
+/// The range of an option's value: the argument at `index`, which beats a
+/// keyword (`override_by_legacy_args`), or what the last argument calls `name`.
+priv fn value_of(arguments: [prism.Node], index: u64, name: [u8]) -> Option<(u64, u64)> {
+    if index < arguments.len() && !is_hash(arguments[index]) {
+        let range = arguments[index].location()
+        return .Some((range.start(), range.end()))
+    }
+    keyword(arguments[arguments.len() - 1], name)
+}
+
+/// The range of the value the hash `options` gives the key written `name`
+/// (the last one, as in Ruby).
+priv fn keyword(options: prism.Node, name: [u8]) -> Option<(u64, u64)> {
+    let elements = if options.as_hash_node() is .Some(hash) { hash.elements() } else { options.as_keyword_hash_node()?.elements() }
+    let found: Option<(u64, u64)> = .None
+    for element in elements.iter() {
+        let .Some(pair) = element.as_assoc_node() else { continue }
+        let key = pair.key().location()
+        if key.as_slice().ends_with(b":") { key = key.chop() }
+        if key.as_slice() != name { continue }
+        // `trim_mode:` alone stands for `trim_mode: trim_mode`.
+        let value = if pair.value().kind() == .ImplicitNode { key } else { pair.value().location() }
+        found = .Some((value.start(), value.end()))
+    }
+    found
+}

@@ -1,0 +1,204 @@
+/// The shared walk: every node of a file in preorder, which every native cop
+/// reads instead of walking the tree itself. The arrays are the tree's own
+/// (src/prism/load.blood); this is the handle cops use them through.
+namespace rn.cops.nodes
+
+@derive(Copy)
+pub struct NodeIndex { t: view prism.Tree }
+
+@inline(always)
+pub fn NodeIndex.of_tree(t: prism.Tree) -> NodeIndex { NodeIndex { t } }
+@inline(always)
+pub fn NodeIndex.len(x: NodeIndex) -> u64 { x.t.records.len() }
+@inline(always)
+pub fn NodeIndex.node(x: NodeIndex, id: u32) -> prism.Node { prism.Node { t: x.t, id: x.t.records[id.to_u64()] } }
+@inline(always)
+pub fn NodeIndex.kind(x: NodeIndex, id: u32) -> prism.Kind { x.node(id).kind() }
+
+/// One past the last node of `id`'s subtree, which is `id..end`.
+@inline(always)
+pub fn NodeIndex.end(x: NodeIndex, id: u32) -> u32 { x.t.ends[id.to_u64()] }
+
+/// Whether `other` is `id` or one of its descendants.
+@inline(always)
+pub fn NodeIndex.contains(x: NodeIndex, id: u32, other: u32) -> bool { other >= id && other < x.end(id) }
+
+/// Whether Prism's visitor reaches the node through a generic field, calling
+/// its enter hooks, rather than through a typed one.
+@inline(always)
+pub fn NodeIndex.entered(x: NodeIndex, id: u32) -> bool { x.t.parents[id.to_u64()] & prism.ENTERED != 0 }
+
+@inline(always)
+pub fn NodeIndex.parent(x: NodeIndex, id: u32) -> Option<u32> {
+    let p = x.t.parents[id.to_u64()] & prism.NO_PARENT
+    if p == prism.NO_PARENT { .None } else { .Some(p) }
+}
+
+/// The nearest ancestor that [entered] holds for.
+pub fn NodeIndex.entered_parent(x: NodeIndex, id: u32) -> Option<u32> {
+    let parent = x.parent(id)?
+    while !x.entered(parent) { parent = x.parent(parent)? }
+    .Some(parent)
+}
+
+/// The ids of every node of a kind, in preorder.
+@inline(always)
+pub fn NodeIndex.ids_of(x: NodeIndex, k: prism.Kind) -> [u32] {
+    let i = k.index()
+    x.t.by_kind[x.t.starts[i].to_u64()..x.t.starts[i + 1].to_u64()]
+}
+
+/// The ids of every node of any of these kinds, merged in preorder.
+pub fn NodeIndex.ids_of_any(x: NodeIndex, kinds: [prism.Kind]) -> Vec<u32> {
+    let total: u64 = 0
+    let largest: u64 = 0
+    for i in 0..kinds.len() {
+        total += x.ids_of(kinds[i]).len()
+        if x.ids_of(kinds[i]).len() > x.ids_of(kinds[largest]).len() { largest = i }
+    }
+    let out: Vec<u32> = Vec.with_capacity(total)
+    if total == 0 { return move out }
+    // The largest group last, so that its nodes move only once.
+    for i in 0..kinds.len() {
+        let kind = kinds[i]
+        if x.ids_of(kind).is_empty() || kind == kinds[largest] || std.slice.any(kinds[..i], { earlier => earlier == kind }) { continue }
+        merge(mut out, x.ids_of(kind))
+    }
+    merge(mut out, x.ids_of(kinds[largest]))
+    move out
+}
+
+/// Merges two lists that are in order, from the back.
+priv fn merge(mut out: Vec<u32>, group: [u32]) {
+    let kept = out.len()
+    let left = group.len()
+    for id in group { out.push(id) }
+    if kept == 0 || left == 0 || out[kept - 1] < group[0] { return }
+    let at = out.len()
+    while left > 0 {
+        at -= 1
+        if kept > 0 && out[kept - 1] > group[left - 1] {
+            kept -= 1
+            out[at] = out[kept]
+        } else {
+            left -= 1
+            out[at] = group[left]
+        }
+    }
+}
+
+/// The index of the tree `root` is the root of.
+@inline(always)
+pub fn NodeIndex.build(root: prism.Node) -> NodeIndex { NodeIndex { t: root.t } }
+@inline(always)
+pub fn NodeIndex.root(_x: NodeIndex) -> u32 { 0 }
+
+@inline(always)
+pub fn NodeIndex.parent_node(x: NodeIndex, id: u32) -> Option<prism.Node> {
+    match x.parent(id) {
+        .Some(p) => .Some(x.node(p))
+        .None => .None
+    }
+}
+
+/// `id`'s ancestors, innermost first.
+pub fn NodeIndex.ancestors(x: NodeIndex, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let p = x.t.parents[id.to_u64()] & prism.NO_PARENT
+    while p != prism.NO_PARENT {
+        out.push(p)
+        p = x.t.parents[p.to_u64()] & prism.NO_PARENT
+    }
+    move out
+}
+
+/// Every node of a kind with its id, in preorder.
+pub fn NodeIndex.of(x: NodeIndex, k: prism.Kind) -> Vec<(u32, prism.Node)> {
+    let ids = x.ids_of(k)
+    let out: Vec<(u32, prism.Node)> = Vec.with_capacity(ids.len())
+    for id in ids { out.push((id, x.node(id))) }
+    move out
+}
+
+/// Every `CallNode` with its id, in preorder (upstream's `on_send` and
+/// `on_csend`, and the `send` of a `block`).
+pub fn NodeIndex.calls(x: NodeIndex) -> Vec<(u32, prism.CallNode)> {
+    let ids = x.ids_of(.CallNode)
+    let out: Vec<(u32, prism.CallNode)> = Vec.with_capacity(ids.len())
+    for id in ids { out.push((id, prism.CallNode { t: x.t, id: x.t.records[id.to_u64()] })) }
+    move out
+}
+
+/// The calls of any of these methods, each named once, likewise.
+pub fn NodeIndex.calls_to(x: NodeIndex, methods: [[u8]]) -> Vec<(u32, prism.CallNode)> {
+    let ids: Vec<u32> = []
+    for method in methods { merge(mut ids, x.t.calls_of(method)) }
+    [(id, prism.CallNode { t: x.t, id: x.t.records[id.to_u64()] }) for id in ids]
+}
+
+/// The `def`s and the calls of `define_method`, in preorder.
+pub fn NodeIndex.definitions(x: NodeIndex) -> Vec<u32> {
+    let out = x.ids_of(.DefNode).to_vec()
+    merge(mut out, x.t.calls_of(b"define_method"))
+    move out
+}
+
+/// Whether there is a call of any of these methods.
+pub fn NodeIndex.has_call_to(x: NodeIndex, methods: [[u8]]) -> bool { std.slice.any(methods, { method => !x.t.calls_of(method).is_empty() }) }
+
+/// Every node with its id, in preorder.
+pub fn NodeIndex.iter(x: NodeIndex) -> Vec<(u32, prism.Node)> {
+    let out: Vec<(u32, prism.Node)> = Vec.with_capacity(x.len())
+    for id: u32 in 0..x.len().to_u32() { out.push((id, x.node(id))) }
+    move out
+}
+
+const DEEP: u64 = 100
+
+/// Whether the tree may nest too deeply for cops to recurse over it on the
+/// stack of a task. True of every tree over twice [DEEP] levels deep, and of
+/// none under [DEEP]: in one that deep, the node [DEEP] levels down holds
+/// [DEEP] nodes with consecutive ids, so one id in [DEEP] is enough to look at.
+pub fn NodeIndex.is_deep(x: NodeIndex) -> bool {
+    let id = DEEP
+    while id < x.len() {
+        let depth: u64 = 0
+        let ancestor = x.parent(id.to_u32())
+        while ancestor is .Some(parent) {
+            depth += 1
+            if depth == DEEP { return true }
+            ancestor = x.parent(parent)
+        }
+        id += DEEP
+    }
+    false
+}
+
+/// How many levels of Parser nodes the tree has, give or take one or two. With
+/// `in_force`, at least how many of them `VariableForce` recurses over: it takes
+/// a shorter way to the value of an operator assignment, and from a block to
+/// its call.
+pub fn NodeIndex.parser_depth(x: NodeIndex, in_force: bool) -> u32 {
+    let deepest: u32 = 0
+    let depths: Vec<u32> = Vec.filled(x.len(), 0)
+    for id: u32 in 1..x.len().to_u32() {
+        let node = x.node(id)
+        let parent = x.parent(id) ?? 0
+        let above = depths[parent.to_u64()]
+        let depth = match node.kind() {
+            .ArgumentsNode | .BlockParametersNode | .ElseNode | .ImplicitNode => above
+            // Several statements are a `begin`, unless their parent is one.
+            .StatementsNode => {
+                let is_begin = node.as_statements_node() is .Some(list) && list.body().len() > 1 && !(x.node(parent).kind() is .ParenthesesNode | .EmbeddedStatementsNode | .BeginNode)
+                if is_begin { above + 1 } else { above }
+            }
+            // A `block` is around its call.
+            .CallNode => if !in_force && node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some() { above + 2 } else { above + 1 }
+            .BlockNode => if !in_force && x.node(parent).kind() == .CallNode { above - 1 } else { above }
+            _ => if in_force && rn.cops.util.operator_write.OperatorWrite.of(node).is_some() { above } else { above + 1 }
+        }
+        depths[id.to_u64()] = depth
+        deepest = std.num.max(deepest, depth)
+    }
+    deepest
+}

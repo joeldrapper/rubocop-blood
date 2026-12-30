@@ -1,0 +1,55 @@
+namespace rn.cops.lint_nested_percent_literal
+
+pub const COP_NAME: str = "Lint/NestedPercentLiteral"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNestedPercentLiteral), notes: "spec corpus, 5 repos own and default config: 0 diffs; no options, no autocorrect" }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.LintNestedPercentLiteral(Box.new(Configured { format_sequence: format_sequence() })))
+}
+
+pub struct Configured {
+    format_sequence: rx.Regex
+}
+
+/// `/\A#{FormatString::SEQUENCE}\z/`
+priv fn format_sequence() -> rx.Regex needs { rx.Cache } {
+    let flags = "(?:[ #0+-]|\\d+\\$$)*"
+    let number = "(?:\\d+|\\*(?:\\d+\\$$)?|#\\{.*?\\})"
+    let size = "${number}?(?:\\.${number}?)?"
+    let name = "<\\w+>"
+    let typed = "(?:${size}(?:${name})?|${number}?${name}(?:\\.${number}?)?|${name}${flags}${size})[bBdiouxXeEfgGaAcps]"
+    let template = "${size}(?<!#)\\{\\w+\\}"
+    rx.ruby("\\A(?:%%|%${flags}(?:${typed}|${template}))\\z", 0)
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ArrayNode) {
+        let .Some(array) = nodes.node(id).as_array_node() else { continue }
+        if array.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"%") && cop.contains_percent_literal(array) {
+            let range = array.location()
+            offenses.push(rn.offense.Offense.warning(COP_NAME, "Within percent literals, nested percent literals do not function and may be unwanted in the result.", range.start(), range.end()))
+        }
+    }
+    move offenses
+}
+
+/// `contains_percent_literals?`
+priv fn Configured.contains_percent_literal(cop: Configured, array: prism.ArrayNode) -> bool needs { rx.Cache } {
+    let elements = array.elements()
+    for i in 0..elements.len() {
+        let element = elements.at(i)
+        let text = if element.as_string_node() is .Some(string) { string.unescaped() } else if element.as_symbol_node() is .Some(symbol) { symbol.unescaped() } else { continue }
+        if starts_with_percent_literal(text) && !cop.format_sequence.is_match(std.text.from_utf8_lossy(text)) { return true }
+    }
+    false
+}
+
+/// `REGEXES`: `%` or a longer percent literal type, then a non-word character.
+priv fn starts_with_percent_literal(text: [u8]) -> bool {
+    if text.len() < 2 || text[0] != '%' { return false }
+    if !rn.cops.util.is_word(text[1]) { return true }
+    text.len() > 2 && std.bytes.find_byte_opt(b"iIqQrswWx", text[1]).is_some() && !rn.cops.util.is_word(text[2])
+}

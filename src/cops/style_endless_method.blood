@@ -1,0 +1,202 @@
+namespace rn.cops.style_endless_method
+
+pub const COP_NAME: str = "Style/EndlessMethod"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEndlessMethod), notes: "zero diffs (12-05 recheck after the two-sided ambiguous_operation fix): copdiff spec corpus 29 groups + 5 repos src/default (79 offenses), spec suite 114, mini corpus -a/-A; repos -a/-A default and -a require_always/require_single_line/disallow; 191 adversarial files x 5 styles at 3.0/3.2/3.4 prism/3.4 whitequark (modifier if/unless/while/until, ternary, elsif, and/or/&&/||, nested defs, receivers, operators, heredocs, comments, CRLF, multibyte, binary), offenses and -a/-A" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match options.str("EnforcedStyle") {
+        .Some("allow_single_line") => .AllowSingleLine
+        .Some("allow_always") => .AllowAlways
+        .Some("disallow") => .Disallow
+        .Some("require_single_line") => .RequireSingleLine
+        .Some("require_always") => .RequireAlways
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let pads_parens = config.for_cop("Layout/SpaceInsideParens") is .Some(shared) && shared.enabled().truthy() && !(shared.str("EnforcedStyle") is .Some("no_space"))
+    .Ok(.StyleEndlessMethod(Box.new(Configured {
+        style,
+        indentation_width: rn.cops.util.options.indentation_width(options, config)?,
+        tab_width: rn.cops.util.options.tab_width(options, config)?,
+        max_line_length: rn.cops.util.options.max_line_length(config)?,
+        pads_parens,
+        ruby: config.target_ruby_version(),
+    })))
+}
+
+@derive(Copy, Eq)
+enum Style { AllowSingleLine, AllowAlways, Disallow, RequireSingleLine, RequireAlways }
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    indentation_width: u64
+    tab_width: i64
+    /// `None` when `Layout/LineLength` is disabled.
+    max_line_length: Option<i64>
+    /// `space_inside_parens?`
+    pads_parens: bool
+    ruby: f64
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if cop.style == .AllowAlways { return [] }
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        if cop.check(def, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_def`.
+priv fn Configured.check(cop: Configured, def: prism.DefNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    let source = file.source
+    if is_endless(def) {
+        let is_multiline = is_multiline(source, def)
+        let message = match cop.style {
+            .Disallow => "Avoid endless method definitions."
+            .AllowSingleLine | .RequireSingleLine if is_multiline => "Avoid endless method definitions with multiple lines."
+            _ => return .None
+        }
+        if is_exempt(def) { return .None }
+        let offense = offense(def, message)
+        return .Some(if cop.is_nested_in_correction(def, file) { move offense } else { (move offense).corrected_by([cop.multiline_edit(source, def)]) })
+    }
+
+    if cop.style != .RequireSingleLine && cop.style != .RequireAlways { return .None }
+    let body = rn.cops.style_endless_method.body.only_statement(def)?
+    if has_discarded_comment(file.parse, def, body) || is_exempt(def) { return .None }
+    let place = rn.cops.style_endless_method.body.Place.of(file.nodes(), def)
+    if place.is_ambiguous || !rn.cops.style_endless_method.body.is_allowed(body, place, cop.ruby) { return .None }
+    let replacement = cop.endless_replacement(source, def, body)
+    if cop.is_too_long(source, def, replacement) { return .None }
+    if cop.style == .RequireAlways { return .Some(offense(def, "Use endless method definitions.").corrected_by(endless_edits(def, body))) }
+    if std.bytes.find_byte_opt(replacement, '\n').is_some() { return .None }
+    let offense = offense(def, "Use endless method definitions for single line methods.")
+    .Some(if cop.is_nested_in_correction(def, file) { move offense } else { (move offense).corrected_by(endless_edits(def, body)) })
+}
+
+priv fn offense(def: prism.DefNode, message: str) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, message.clone(), def.location().start(), def.location().end())
+}
+
+priv fn is_endless(def: prism.DefNode) -> bool { def.end_keyword_loc().is_none() }
+
+priv fn is_multiline(source: rn.source.SourceFile, def: prism.DefNode) -> bool {
+    rn.cops.util.line0(source, def.location().start()) != rn.cops.util.line0(source, def.location().end())
+}
+
+/// A setter, or a method with a heredoc in it.
+priv fn is_exempt(def: prism.DefNode) -> bool {
+    rn.cops.util.assignment.is_setter(def.name().as_slice()) || rn.cops.style_endless_method.body.uses_heredoc(def)
+}
+
+/// `nested_in_multiline_correction?`: whether an enclosing endless method is
+/// rewritten too.
+priv fn Configured.is_nested_in_correction(cop: Configured, def: prism.DefNode, file: rn.cops.FileContext) -> bool {
+    let nodes = file.nodes()
+    let node = def.as_node()
+    while nodes.parent_node(node.index()) is .Some(parent) {
+        if parent.as_def_node() is .Some(outer) && is_endless(outer) {
+            let is_corrected = cop.style == .Disallow || (cop.style != .RequireAlways && is_multiline(file.source, outer))
+            if is_corrected && !rn.cops.style_endless_method.body.uses_heredoc(outer) { return true }
+        }
+        node = parent
+    }
+    false
+}
+
+// ---- to a method with an `end` ----
+
+/// `correct_to_multiline`.
+priv fn Configured.multiline_edit(cop: Configured, source: rn.source.SourceFile, def: prism.DefNode) -> rn.offense.Edit {
+    let range = def.location()
+    let column = rn.cops.util.column(source, range.start())
+    let text = cop.signature(source, def)
+    text.push('\n')
+    for _ in 0..column + cop.indentation_width { text.push(' ') }
+    if def.body() is .Some(body) { source.buffer_bytes(body.location().start(), body.location().end(), mut text) }
+    text.push('\n')
+    for _ in 0..column { text.push(' ') }
+    text.push_bytes(b"end")
+    rn.offense.Edit.replace(range.start(), range.end(), move text)
+}
+
+/// `def receiver.name(arguments)`
+priv fn Configured.signature(cop: Configured, source: rn.source.SourceFile, def: prism.DefNode) -> Vec<u8> {
+    let text = b"def ".to_vec()
+    if def.receiver().is_some() {
+        let begin = def.def_keyword_loc().end()
+        while rn.cops.util.is_strippable(source.raw[begin]) { begin += 1 }
+        source.buffer_bytes(begin, def.name_loc().start(), mut text)
+    }
+    source.buffer_bytes(def.name_loc().start(), def.name_loc().end(), mut text)
+
+    let .Some(params) = def.parameters() else { return move text }
+    if def.lparen_loc() is .Some(opening) && def.rparen_loc() is .Some(closing) {
+        source.buffer_bytes(opening.start(), closing.end(), mut text)
+        return move text
+    }
+    let padding = if cop.pads_parens { " " } else { "" }
+    text.push('(')
+    text.push_str(padding)
+    source.buffer_bytes(params.location().start(), params.location().end(), mut text)
+    text.push_str(padding)
+    text.push(')')
+    move text
+}
+
+// ---- to an endless method ----
+
+/// `comment_in_discarded_range?`: whether a comment lies between the signature
+/// and the body, or between the body and the end.
+priv fn has_discarded_comment(tree: prism.Tree, def: prism.DefNode, body: prism.Node) -> bool {
+    let (signature_end, end) = (signature_end(def), def.location().end())
+    let range = body.location()
+    tree.comment_list.any({ comment =>
+        let (from, to) = (comment.start.to_u64(), comment.start.to_u64() + comment.len.to_u64())
+        (from >= signature_end && to <= range.start()) || (from >= range.end() && to <= end)
+    })
+}
+
+priv fn signature_end(def: prism.DefNode) -> u64 {
+    if def.parameters() is .Some(params) {
+        return if def.rparen_loc() is .Some(closing) { closing.end() } else { params.location().end() }
+    }
+    def.name_loc().end()
+}
+
+/// `endless_replacement`.
+priv fn Configured.endless_replacement(cop: Configured, source: rn.source.SourceFile, def: prism.DefNode, body: prism.Node) -> Vec<u8> {
+    let text = cop.signature(source, def)
+    text.push_bytes(b" = ")
+    source.buffer_bytes(body.location().start(), body.location().end(), mut text)
+    text.truncate(rn.cops.util.rstrip(text).len())
+    move text
+}
+
+/// `too_long_when_made_endless?`, with what else is on the first and last line.
+priv fn Configured.is_too_long(cop: Configured, source: rn.source.SourceFile, def: prism.DefNode, replacement: [u8]) -> bool {
+    let .Some(max) = cop.max_line_length else { return false }
+    let (begin, end) = (def.location().start(), def.location().end())
+    let line = "${source.text(rn.cops.util.line_start_of(source, begin), begin)}${std.text.from_utf8_lossy(replacement)}${source.text(end, rn.cops.util.line_end_of(source.raw, end))}"
+    rn.cops.mixins.line_length_help.line_length(line, cop.tab_width) > max
+}
+
+/// `correct_to_endless`.
+priv fn endless_edits(def: prism.DefNode, body: prism.Node) -> Vec<rn.offense.Edit> {
+    let edits: Vec<rn.offense.Edit> = []
+    let is_bare = def.lparen_loc().is_none()
+    if is_bare && def.parameters() is .Some(params) {
+        edits.push(rn.offense.Edit.replace(def.name_loc().end(), params.location().start(), b"(".to_vec()))
+        edits.push(rn.offense.Edit.replace(signature_end(def), body.location().start(), b") = ".to_vec()))
+    } else {
+        edits.push(rn.offense.Edit.replace(signature_end(def), body.location().start(), b" = ".to_vec()))
+    }
+    edits.push(rn.offense.Edit.remove(body.location().end(), def.location().end()))
+    move edits
+}

@@ -1,0 +1,349 @@
+/// `SimpleTextFormatter` and its subclasses `ClangStyleFormatter`,
+/// `ProgressFormatter` (the default), `QuietFormatter` and `PacmanFormatter`.
+namespace rn.formatter.text
+
+pub struct TextFormatter {
+    priv kind: rn.formatter.Kind
+    priv look: Look
+    priv safe_autocorrect: bool
+    priv totals: Totals = Totals {}
+    /// `progress`: the offenses, written by `finished`.
+    priv listing: rn.formatter.Listing
+    priv pacman: Pacman
+}
+
+/// How offenses are shown.
+priv struct Look {
+    /// `Colorizable#rainbow`.
+    color: bool
+    pwd: str
+    emoji_mode: rn.formatter.display_width.EmojiMode
+}
+
+@derive(Copy)
+priv struct Totals { offenses: u64 = 0, corrected: u64 = 0, correctable: u64 = 0 }
+
+/// `tty`: whether the output is a terminal. `--color` and `--no-color` override it.
+pub fn TextFormatter.new(kind: rn.formatter.Kind, options: rn.formatter.FormatterOptions, tty: bool) -> TextFormatter {
+    TextFormatter {
+        kind
+        look: Look { color: options.color ?? (tty && options.global_color), pwd: options.pwd.clone(), emoji_mode: options.emoji_mode }
+        safe_autocorrect: options.safe_autocorrect
+        listing: rn.formatter.Listing.new()
+        pacman: Pacman.new(options, tty)
+    }
+}
+
+pub fn TextFormatter.started(mut formatter: TextFormatter, mut out: rn.formatter.Output, target_files: u64) {
+    let files = rn.formatter.pluralize(target_files, "file")
+    if formatter.kind == .Progress { out.buf.push_str("Inspecting ${files}\n") }
+    if formatter.kind == .Pacman {
+        out.buf.push_str("Eating ${files}\n")
+        formatter.pacman.total_files = target_files
+        formatter.pacman.refill()
+    }
+}
+
+/// `pacman` moves on.
+pub fn TextFormatter.file_started(mut formatter: TextFormatter, mut out: rn.formatter.Output) {
+    let pacman = formatter.pacman.pacman.clone()
+    formatter.pacman.step(mut out.buf, pacman)
+}
+
+pub fn TextFormatter.file_finished(mut formatter: TextFormatter, mut out: rn.formatter.Output, path: str, source: rn.source.SourceFile, offenses: [rn.offense.Offense]) needs { std.sys.Fs } fails { rn.rstring.RubyError } {
+    formatter.totals.add(offenses)
+    match formatter.kind {
+        .Progress => {
+            // The listing stops where upstream's `finished` raises.
+            if formatter.listing.error.is_none() {
+                formatter.listing.error = (try formatter.look.report_file(mut formatter.listing.text, path, offenses, source)).err()
+            }
+            formatter.look.push_mark(mut out.buf, offenses)
+        }
+        .Pacman => {
+            // The ghost takes the last offense's color.
+            let mark = if offenses.is_empty() { "." } else { rn.formatter.color.paint(formatter.look.color, GHOST, severity_color(offenses[offenses.len() - 1].severity)) }
+            formatter.pacman.step(mut out.buf, mark)
+            formatter.look.report_file(mut out.buf, path, offenses, source)?
+        }
+        .Simple | .Quiet => formatter.look.report_file_simply(mut out.buf, path, offenses, source)?
+        _ => formatter.look.report_file(mut out.buf, path, offenses, source)?
+    }
+}
+
+pub fn TextFormatter.finished(mut formatter: TextFormatter, mut out: rn.formatter.Output, inspected_files: u64) fails { rn.rstring.RubyError } {
+    if formatter.kind == .Progress {
+        out.buf.push_byte('\n')
+        if formatter.totals.offenses > 0 { out.buf.push_str("\nOffenses:\n\n") }
+        formatter.listing.write(mut out)?
+    }
+    if formatter.kind == .Quiet && formatter.totals.offenses == 0 { return }
+    out.buf.push_byte('\n')
+    out.buf.push_str(formatter.totals.summary(inspected_files, formatter.look.color, formatter.safe_autocorrect))
+    out.buf.push_byte('\n')
+}
+
+/// `SimpleTextFormatter#count_stats`.
+priv fn Totals.add(mut totals: Totals, offenses: [rn.offense.Offense]) {
+    let corrected: u64 = 0
+    let correctable: u64 = 0
+    for offense in offenses {
+        if offense.is_corrected() { corrected += 1 }
+        if offense.is_correctable() { correctable += 1 }
+    }
+    totals.offenses += offenses.len()
+    totals.corrected += corrected
+    // A corrected offense is always correctable.
+    totals.correctable += correctable.saturating_sub(corrected)
+}
+
+/// `SimpleTextFormatter::Report#summary`.
+priv fn Totals.summary(totals: Totals, files: u64, color: bool, safe_autocorrect: bool) -> str {
+    let detected = if totals.offenses == 0 { "no offenses" } else { rn.formatter.pluralize(totals.offenses, "offense") }
+    let out = "${rn.formatter.pluralize(files, "file")} inspected, ${rn.formatter.color.paint(color, detected, if totals.offenses == 0 { .Green } else { .Red })} detected"
+    if totals.corrected > 0 {
+        let corrections = rn.formatter.pluralize(totals.corrected, "offense")
+        out.push(", ${rn.formatter.color.paint(color, corrections, if totals.corrected == totals.offenses { .Green } else { .Cyan })} corrected")
+    }
+    if totals.correctable > 0 && safe_autocorrect {
+        out.push(", ${rn.formatter.color.paint(color, rn.formatter.pluralize(totals.correctable, "more offense"), .Yellow)} can be corrected with `rubocop -A`")
+    } else if totals.correctable > 0 {
+        out.push(", ${rn.formatter.color.paint(color, rn.formatter.pluralize(totals.correctable, "offense"), .Yellow)} autocorrectable")
+    }
+    move out
+}
+
+/// `SimpleTextFormatter::COLOR_FOR_SEVERITY`.
+priv fn severity_color(severity: rn.offense.Severity) -> rn.formatter.color.Color {
+    match severity {
+        .Info => .Gray
+        .Refactor | .Convention => .Yellow
+        .Warning => .Magenta
+        .Error | .Fatal => .Red
+    }
+}
+
+priv fn Look.push_severity(look: Look, mut out: std.bytes.Bytes, severity: rn.offense.Severity) {
+    rn.formatter.color.push(mut out, look.color, severity.code(), severity_color(severity))
+}
+
+/// `ProgressFormatter#report_file_as_mark`: the worst severity, or a dot.
+priv fn Look.push_mark(look: Look, mut out: std.bytes.Bytes, offenses: [rn.offense.Offense]) {
+    if offenses.is_empty() {
+        rn.formatter.color.push(mut out, look.color, ".", .Green)
+        return
+    }
+    let worst = offenses[0].severity
+    for offense in offenses {
+        if offense.severity > worst { worst = offense.severity }
+    }
+    look.push_severity(mut out, worst)
+}
+
+/// `SimpleTextFormatter#report_file`. Nothing is written for an offense whose
+/// message upstream raises on, nor after it; so too in [Look.report_file].
+priv fn Look.report_file_simply(look: Look, mut out: std.bytes.Bytes, path: str, offenses: [rn.offense.Offense], source: rn.source.SourceFile) needs { std.sys.Fs } fails { rn.rstring.RubyError } {
+    if offenses.is_empty() { return }
+    let header = std.bytes.Bytes.new()
+    header.push_str("== ")
+    header.push_bytes(rn.formatter.path.smart_path(path, look.pwd))
+    header.push_str(" ==")
+    rn.formatter.color.push(mut out, look.color, header.view_of(), .Yellow)
+    out.push_byte('\n')
+    for offense in offenses {
+        let (line, column) = rn.formatter.position(offense, source)
+        let severity = std.bytes.Bytes.new()
+        look.push_severity(mut severity, offense.severity)
+        let message = look.message(offense, [severity.view_of()])?
+        out.push_bytes(severity.view_of())
+        out.push_byte(':')
+        push_right(mut out, line)
+        out.push_byte(':')
+        push_right(mut out, column + 1)
+        out.push_str(": ")
+        out.push_bytes(message)
+        out.push_byte('\n')
+    }
+}
+
+/// `%3d`
+priv fn push_right(mut out: std.bytes.Bytes, number: u64) {
+    if number < 100 { out.push_byte(' ') }
+    if number < 10 { out.push_byte(' ') }
+    out.push_u64(number)
+}
+
+/// `SimpleTextFormatter#message`, as `printf` writes it after `before`: the status
+/// and the message with its backquoted parts highlighted.
+priv fn Look.message(look: Look, offense: rn.offense.Offense, before: [[u8]]) -> Vec<u8> fails { rn.rstring.RubyError } {
+    let (label, color) = rn.formatter.status_label(offense)
+    let status = std.bytes.Bytes.new()
+    if !label.is_empty() { rn.formatter.color.push(mut status, look.color, label, color) }
+    if offense.message_state.is_none() {
+        look.push_annotated(mut status, offense.message)
+        return std.bytes.Bytes.into_vec(move status)
+    }
+    let message = offense.message_rstr()
+    // `gsub` checks the string first.
+    message.check_regexp()?
+    let annotated = std.bytes.Bytes.new()
+    look.push_annotated(mut annotated, message.bytes)
+    let parts = [rn.rstring.RStr.utf8(status.view_of()), message.rewritten(std.bytes.Bytes.into_vec(move annotated))]
+    rn.formatter.printf(before, rn.rstring.RStr.interp(parts)?)?
+}
+
+/// `annotate_message`: `message.gsub(/`(.*?)`/m, yellow('\1'))`.
+priv fn Look.push_annotated(look: Look, mut out: std.bytes.Bytes, message: [u8]) {
+    let at: u64 = 0
+    loop {
+        let open = std.bytes.find_byte(message, at, message.len(), '`')
+        if open == message.len() { break }
+        let close = std.bytes.find_byte(message, open + 1, message.len(), '`')
+        if close == message.len() { break }
+        out.push_bytes(message[at..open])
+        rn.formatter.color.push(mut out, look.color, message[open + 1..close], .Yellow)
+        at = close + 1
+    }
+    out.push_bytes(message[at..])
+}
+
+/// `ClangStyleFormatter#report_file`.
+priv fn Look.report_file(look: Look, mut out: std.bytes.Bytes, path: str, offenses: [rn.offense.Offense], source: rn.source.SourceFile) needs { std.sys.Fs } fails { rn.rstring.RubyError } {
+    if offenses.is_empty() { return }
+    let shown = std.bytes.Bytes.new()
+    rn.formatter.color.push(mut shown, look.color, rn.formatter.path.smart_path(path, look.pwd), .Cyan)
+    for offense in offenses {
+        look.report_offense(mut out, shown.view_of(), offense, source.of_pass(offense.source))?
+    }
+}
+
+/// `ClangStyleFormatter#report_offense`. `source` is the one the offense is in.
+priv fn Look.report_offense(look: Look, mut out: std.bytes.Bytes, path: [u8], offense: rn.offense.Offense, source: rn.source.SourceFile) fails { rn.rstring.RubyError } {
+    let start: (u64, u64) = if offense.global { (1, 0) } else { source.line_index().line_col(offense.begin) }
+    let (line, column) = start
+    let severity = std.bytes.Bytes.new()
+    look.push_severity(mut severity, offense.severity)
+    let message = look.message(offense, [path, severity.view_of()])?
+    out.push_bytes(path)
+    out.push_byte(':')
+    out.push_u64(line)
+    out.push_byte(':')
+    out.push_u64(column + 1)
+    out.push_str(": ")
+    out.push_bytes(severity.view_of())
+    out.push_str(": ")
+    out.push_bytes(message)
+    out.push_byte('\n')
+    if offense.global { return }
+
+    let text = source.line_bytes(line - 1)
+    if is_blank(text) { return }
+    let (last_line, last_column) = source.line_index().line_col(offense.end)
+    out.push_bytes(text)
+    if last_line != line {
+        out.push_byte(' ')
+        rn.formatter.color.push(mut out, look.color, "...", .Yellow)
+    }
+    out.push_byte('\n')
+    let binary = source.encoding().is_binary()
+    let from = byte_of(text, column, binary)
+    let to = if last_line == line { byte_of(text, std.num.max(last_column, column), binary) } else { text.len() }
+    look.push_carets(mut out, text, from, to)
+}
+
+/// `ClangStyleFormatter#report_highlighted_area`: the tabs before the offense
+/// first, then a space for each column of the rest.
+priv fn Look.push_carets(look: Look, mut out: std.bytes.Bytes, line: [u8], from: u64, to: u64) {
+    let untabbed: Vec<u8> = Vec.with_capacity(from)
+    for byte in line[..from] {
+        if byte == '\t' { out.push_byte('\t') } else { untabbed.push(byte) }
+    }
+    for _ in 0..rn.formatter.display_width.of_bytes(untabbed, look.emoji_mode) { out.push_byte(' ') }
+    for _ in 0..rn.formatter.display_width.of_bytes(line[from..to], look.emoji_mode) { out.push_byte('^') }
+    out.push_byte('\n')
+}
+
+/// The offset of a column, or the end of the line. A binary line has a column
+/// for each byte.
+priv fn byte_of(line: [u8], column: u64, binary: bool) -> u64 {
+    if binary { return std.num.min(column, line.len()) }
+    let seen: u64 = 0
+    for i in 0..line.len() {
+        if line[i] & 0xC0 == 0x80 { continue }
+        if seen == column { return i }
+        seen += 1
+    }
+    line.len()
+}
+
+/// RuboCop's `String#blank?`: nothing is left after `lstrip`, which strips NULs too.
+priv fn is_blank(line: [u8]) -> bool { line.all({ byte => byte == 0 || std.text.is_ascii_space(byte) }) }
+
+priv const GHOST: str = "\u{15E3}"
+
+/// `PacmanFormatter`'s progress line.
+priv struct Pacman {
+    line: str = ""
+    total_files: u64 = 0
+    /// How many lines have been eaten.
+    repetitions: u64 = 0
+    columns: u64
+    /// `PACMAN` and `PACDOT`, in the global Rainbow's color.
+    pacman: str
+    pacdot: str
+}
+
+priv fn Pacman.new(options: rn.formatter.FormatterOptions, tty: bool) -> Pacman {
+    Pacman {
+        columns: if tty { terminal_width(options.columns) } else { 80 }
+        pacman: bright_yellow(options.global_color, "\u{15E7}")
+        pacdot: bright_yellow(options.global_color, "\u{2022}")
+    }
+}
+
+/// `PacmanFormatter#cols`: the terminal's width, else 80.
+///
+/// Not reproduced: upstream asks the terminal (`IO#winsize`); this reads
+/// `COLUMNS`.
+priv fn terminal_width(columns: Option<str>) -> u64 {
+    let width: Option<u64> = try std.num.parse_u64(columns ?? "")
+    if width is .Some(given) && given > 0 { given } else { 80 }
+}
+
+/// `Rainbow(text).yellow.bright`
+priv fn bright_yellow(color: bool, text: str) -> str {
+    rn.formatter.color.paint(color, rn.formatter.color.paint(color, text, .Yellow), .Bright)
+}
+
+/// `PacmanFormatter#update_progress_line`
+priv fn Pacman.refill(mut pacman: Pacman) {
+    let total = pacman.total_files
+    let dots = if total <= pacman.columns {
+        total
+    } else if total / pacman.columns != pacman.repetitions {
+        pacman.columns
+    } else {
+        total - pacman.columns * pacman.repetitions
+    }
+    pacman.line = pacman.pacdot.repeat(dots)
+}
+
+/// `PacmanFormatter#step`: the first pacman or dot becomes `mark`.
+priv fn Pacman.step(mut pacman: Pacman, mut out: std.bytes.Bytes, mark: str) {
+    let end = pacman.line.len()
+    let eater = pacman.line.find_sub_in(0, end, pacman.pacman) ?? end
+    let dot = pacman.line.find_sub_in(0, end, pacman.pacdot) ?? end
+    let at = std.num.min(eater, dot)
+    if at < end {
+        let after = at + (if eater < dot { pacman.pacman.len() } else { pacman.pacdot.len() })
+        pacman.line = "${pacman.line[..at]}${mark}${pacman.line[after..]}"
+    }
+    out.push_str(pacman.line)
+    out.push_byte('\r')
+    // Upstream tests the last character, so a colored ghost, which ends in an
+    // escape sequence, never ends a line.
+    if !pacman.line.ends_with(GHOST) && !pacman.line.ends_with(".") { return }
+    pacman.repetitions += 1
+    out.push_byte('\n')
+    pacman.refill()
+}

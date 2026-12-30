@@ -1,0 +1,125 @@
+namespace rn.cops.lint_non_deterministic_require_order
+
+pub const COP_NAME: str = "Lint/NonDeterministicRequireOrder"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNonDeterministicRequireOrder), notes: "0 diffs: spec corpus, 5 repos own+default config, default repos at TargetRubyVersion 2.7 and 2.6 (max_ruby 2.7), block/numblock/itblock and &method(:require) fixtures at 2.0/2.6/2.7/3.0/3.4; -a/-A difftest on repos and specs; upstream NoMethodError for Dir.glob(&method(:require)) reproduced." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintNonDeterministicRequireOrder(Box.new(Configured { numblocks: config.target_ruby_version() >= 2.7 })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether the target Ruby has numbered parameters.
+    numblocks: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if cop.check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let block = call.block()?
+    let globs = is_dir_call(call, b"glob")
+    if !globs && !is_each_file(call) { return .None }
+    if block.as_block_node() is .Some(literal) {
+        if cop.requires_parameter(literal, file.nodes()) { .Some(sort_block(call, globs, file.source)) } else { .None }
+    } else {
+        if passes_require(block)? { sort_block_pass(call, block, globs, file) } else { .None }
+    }
+}
+
+/// `(send (const {nil? cbase} :Dir) method ...)`
+priv fn is_dir_call(call: prism.CallNode, method: [u8]) -> bool {
+    call.name().as_slice() == method && !call.is_safe_navigation() && call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"Dir"])
+}
+
+/// `unsorted_dir_each?`: `Dir[...].each` or `Dir.glob(...).each`.
+priv fn is_each_file(call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"each" || call.is_safe_navigation() || call.arguments().is_some() { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    let .Some(files) = receiver.as_call_node() else { return false }
+    (is_dir_call(files, b"[]") || is_dir_call(files, b"glob")) && rn.shapes.literal_block(files).is_none()
+}
+
+/// `var_is_required?`: whether the block requires a file it is given.
+priv fn Configured.requires_parameter(cop: Configured, block: prism.BlockNode, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    let .Some(body) = block.body() else { return false }
+    let calls = nodes.ids_of(.CallNode)
+    for at in std.slice.partition_point(calls, { id => id < body.index() })..calls.len() {
+        if calls[at] >= body.end() { break }
+        if nodes.node(calls[at]).as_call_node() is .Some(call) && required_local(call) is .Some(name) && cop.is_parameter(block, name) { return true }
+    }
+    false
+}
+
+/// The local variable in `require file` or `require_relative file`.
+priv fn required_local(call: prism.CallNode) -> Option<[u8]> {
+    if !is_require(call.name().as_slice()) || call.receiver().is_some() { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 { return .None }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+    .Some(arguments.at(0).as_local_variable_read_node()?.name().as_slice())
+}
+
+priv fn is_require(method: [u8]) -> bool { method == b"require" || method == b"require_relative" }
+
+/// Whether `name` is the block's only parameter, or one of its numbered ones.
+priv fn Configured.is_parameter(cop: Configured, block: prism.BlockNode, name: [u8]) -> bool {
+    let .Some(parameters) = block.parameters() else { return false }
+    if parameters.as_numbered_parameters_node() is .Some(numbered) {
+        return cop.numblocks && name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '0' + numbered.maximum()
+    }
+    parameters.as_block_parameters_node() is .Some(outer) && rn.cops.util.block_parameter.only_of(outer) is .Some(only)
+        && only.as_required_parameter_node() is .Some(parameter) && parameter.name().as_slice() == name
+}
+
+
+/// `method_require?`: whether the argument is `&method(:require)`.
+priv fn passes_require(block: prism.Node) -> Option<bool> {
+    let call = block.as_block_argument_node()?.expression()?.as_call_node()?
+    if call.name().as_slice() != b"method" || call.receiver().is_some() || call.block().is_some() { return .None }
+    let arguments = call.arguments()?.arguments()
+    .Some(arguments.len() == 1 && is_require(arguments.at(0).as_symbol_node()?.unescaped()))
+}
+
+priv fn offense(begin: u64, end: u64, move edits: Option<Vec<rn.offense.Edit>>) -> rn.offense.Offense {
+    rn.offense.Offense.warning(COP_NAME, "Sort files before requiring them.", begin, end).corrected_by_any(move edits)
+}
+
+/// `correct_block`
+priv fn sort_block(call: prism.CallNode, globs: bool, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let (begin, end) = rn.shapes.send_range(call)
+    let files_end = end
+    if !globs && call.receiver() is .Some(files) { files_end = files.location().end() }
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str("${source.text(begin, files_end)}.sort.each"))
+    offense(begin, end, .Some([move edit]))
+}
+
+/// `correct_block_pass`
+priv fn sort_block_pass(call: prism.CallNode, block: prism.Node, globs: bool, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let (begin, end) = rn.shapes.send_range(call)
+    if !globs {
+        let selector = call.message_loc()?
+        return .Some(offense(begin, end, .Some([rn.offense.Edit.replace(selector.start(), selector.end(), b"sort.each".to_vec())])))
+    }
+    let argument = block.location()
+    let .Some(others) = call.arguments() else {
+        // Upstream moves the block after the argument before it, and raises
+        // without one. It only gets that far where the cop is not disabled.
+        if !file.enabled_lines(COP_NAME, begin, end) { return .Some(offense(begin, end, .None)) }
+        let (line, column) = file.source.line_index().line_col(argument.start())
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `source_range' for nil" })
+        return .None
+    }
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    corrector.remove(others.location().end(), argument.end()).ok()?
+    corrector.insert_after(begin, end, ".sort.each(${file.source.text(argument.start(), argument.end())})").ok()?
+    .Some(offense(begin, end, .None).corrected_with(move corrector))
+}

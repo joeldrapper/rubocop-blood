@@ -1,0 +1,64 @@
+namespace rn.cops.style_regexp_literal
+
+priv fn cfg(style: Style, allow: bool, preferred: str, omit: bool) -> Configured {
+    let bytes: [u8] = preferred
+    Configured { style, allow_inner_slashes: allow, preferred: (bytes[0], bytes[1]), omit_parentheses: omit }
+}
+
+/// (source, message) of each offense, and the corrected source.
+priv fn run(src: str, cop: Configured) -> (Vec<(str, str)>, str) needs { prism.C, std.sys.Env } {
+    let file = rn.source.SourceFile.from_bytes("x.rb", std.bytes.of_str(src))
+    let result = prism.parse_latest(src)
+    assert result.errors().is_empty()
+    let offenses = check(file, rn.cops.nodes.NodeIndex.build(result.node()), cop)
+    offenses.sort_by { a, b => a.begin.cmp(b.begin) }
+    let out = std.text.from_utf8_lossy(rn.testing.apply(std.bytes.of_str(src), offenses))
+    ([(src[o.begin..o.end].clone(), o.message.clone()) for o in offenses], move out)
+}
+
+test "slashes" {
+    provide { prism.C, std.sys.Host } {
+        let c = cfg(Style.Slashes, false, "{}", false)
+        let (offs, out) = run("a = /home\\//\nb = %r{a}\nc = %r{a/}\n", c)
+        assert offs == ([("/home\\//", MSG_USE_PERCENT_R), ("%r{a}", MSG_USE_SLASHES)])
+        assert out == "a = %r{home/}\nb = /a/\nc = %r{a/}\n"
+        // Unbalanced braces keep the slashes.
+        assert run("x = /{\\//\n", c).0.is_empty()
+    }
+}
+
+test "escaped delimiters" {
+    provide { prism.C, std.sys.Host } {
+        let c = cfg(Style.Slashes, false, "{}", false)
+        assert run("foo = %r#a\\#{b}#x\n", c).1 == "foo = /a#\\{b}/x\n"
+        assert run("foo = %r#a\\#{b}#\n", c).1 == "foo = /a\\#{b}/\n"
+        assert run("foo = %r-[a\\-z]-\n", c).1 == "foo = /[a-z]/\n"
+    }
+}
+
+test "method arguments" {
+    provide { prism.C, std.sys.Host } {
+        let c = cfg(Style.Slashes, false, "{}", false)
+        assert run("do_something %r/ regexp/\n", c).0.is_empty()
+        assert run("do_something %r{\n  regexp\n}x\n", c).0.is_empty()
+        assert run("do_something(%r{\n  a\n}x)\n", c).0.len() == 1
+        assert run("foo =~ %r{\n  a\n}x\n", c).0.len() == 1
+        // `match_with_lvasgn` and `match_current_line` are no calls.
+        assert run("%r{ a} =~ x\n", c).0.len() == 1
+        assert run("x if !%r{ a}\n", c).0.len() == 1
+        assert run("%r{ a}.match(x)\n", c).0.is_empty()
+        assert run("a[%r{ a}] += 1\n", c).0.is_empty()
+        let omit = cfg(Style.Slashes, false, "{}", true)
+        assert run("foo&.do_something %r/regexp/\n", omit).0.is_empty()
+        assert run("%r/regexp/\n", omit).0.len() == 1
+    }
+}
+
+test "crlf and mixed" {
+    provide { prism.C, std.sys.Host } {
+        let c = cfg(Style.Mixed, false, "{}", false)
+        let (offs, out) = run("foo = /\r\n  a\\/\r\n/x\r\n", c)
+        assert offs.len() == 1
+        assert out == "foo = %r{\r\n  a/\r\n}x\r\n"
+    }
+}

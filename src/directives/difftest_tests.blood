@@ -1,0 +1,318 @@
+// Differential check against upstream's directive state.
+//
+// `DIRECTIVES_DIFF=<file.jsonl> blood test -k 'directives differential' --show-output`
+// where the JSON lines come from `difftest/dump.rb` (`ruby dump.rb LIST OUT.jsonl`,
+// `TARGET=3.4` for Prism's translation layer, `MODE=bounds` for comments
+// and statement scopes only), which runs RuboCop 1.92.3's
+// `ProcessedSource#comment_config`, all default cops (with disable
+// comments ignored) and `Lint/RedundantCopDisableDirective` on each file,
+// with the default configuration. Each record: `path`, `comments`
+// (`[line, col, text]`), `comment_only` (lines), `bounds` (`[line, begin,
+// end]` for `statement_scope_after(line - 1)`), and in full mode `ranges`,
+// `detached`, `opt_in`, `extra`, `raw` offenses (`[cop, line, col,
+// last_line, last_col, disabled]`), `redundant` (`[message, line, col,
+// last_line, last_col, status]`) and `corrected` (source after the pass's
+// corrections). Without `DIRECTIVES_DIFF` the test does nothing.
+//
+// Inputs used so far: the `<<~RUBY` sources of upstream's
+// comment_config_spec.rb, directive_comment_spec.rb and
+// redundant_cop_disable_directive_spec.rb (`difftest/extract.rb`), the
+// corpus files containing `rubocop:`, random corpus files (`MODE=bounds`),
+// and `difftest/fixtures/` (CRLF, BOM, multibyte, next-statement
+// directives, quirks). `difftest/gen_cops.rb` regenerates
+// `cops_1_92_3.blood`.
+
+namespace rn.directives
+
+/// An environment variable's value, if it is set.
+fn difftest_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(value) => .Some(std.text.from_utf8_lossy(value))
+        .None => .None
+    }
+}
+
+fn difftest_line_starts(src: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..src.len() {
+        if src[i] == '\n' { out.push(i + 1) }
+    }
+    out
+}
+
+/// Byte offset `chars` characters after `from` (a CRLF is one character).
+fn advance_chars(src: [u8], from: u64, chars: i64) -> u64 {
+    let at = from
+    for _ in 0..chars {
+        if at >= src.len() { break }
+        at += if src[at..].starts_with("\r\n") { 2 } else { 1 }
+        while at < src.len() && (src[at] & 0xC0) == 0x80 { at += 1 }
+    }
+    at
+}
+
+/// Characters of `src[from..to]` in Parser's CRLF-normalized buffer.
+fn difftest_chars(src: [u8], from: u64, to: u64) -> i64 {
+    let chars: i64 = 0
+    for i in from..to {
+        if (src[i] & 0xC0) != 0x80 { chars += 1 }
+        if src[i] == '\r' && i + 1 < to && src[i + 1] == '\n' { chars -= 1 }
+    }
+    chars
+}
+
+/// The Parser position (1-based line, character column) of a byte offset.
+priv fn line_col(src: [u8], line_starts: [u64], byte: u64) -> (i64, i64) {
+    let line = std.slice.partition_point(line_starts, { start => start <= byte })
+    (line.to_i64(), difftest_chars(src, line_starts[line - 1], byte))
+}
+
+// ---- JSON ----
+
+fn item(value: std.json.Value, i: u64) -> std.json.Value {
+    match value.at_view(i) {
+        .Some(found) => found.to_owned()
+        .None => .Null
+    }
+}
+
+fn field(value: std.json.Value, key: str) -> std.json.Value {
+    match value.get_view(key) {
+        .Some(found) => found.to_owned()
+        .None => .Null
+    }
+}
+
+fn string(value: std.json.Value) -> str { value.as_str() ?? "" }
+
+fn quoted(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+priv fn number(value: std.json.Value) -> i64 { value.as_i64() ?? 0 }
+
+/// A line number, which may be infinite.
+priv fn line_number(value: std.json.Value) -> i64 {
+    match string(value) {
+        "inf" => rn.directives.comment_config.POS_INF
+        "-inf" => rn.directives.comment_config.NEG_INF
+        _ => number(value)
+    }
+}
+
+/// The elements of an array (none for anything else).
+priv fn items(value: std.json.Value) -> Vec<std.json.Value> { if value.is_array() { [item(value, i) for i in 0..value.len()] } else { [] } }
+
+priv fn list_text(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+/// An array of JSON as text, to compare with `list_text`.
+priv fn array_text(value: std.json.Value) -> str { list_text([it.encode() for it in items(value)]) }
+
+// ---- the check ----
+
+/// Per kind of check: how many were made and how many differed.
+priv struct Stats {
+    checks: Map<str, (u64, u64)>
+}
+
+priv fn Stats.check(mut stats: Stats, what: str, ok: bool, path: str, detail: str) needs { std.sys.Stdio } {
+    let (checked, bad) = stats.checks.get_cloned_str(what) ?? (0, 0)
+    if !ok {
+        bad += 1
+        if bad <= 8 { std.sys.Stdio.eprintln("MISMATCH ${what} ${path}: ${detail}") }
+    }
+    stats.checks.insert(what.clone(), (checked + 1, bad))
+}
+
+/// Checks that two texts are the same.
+priv fn Stats.compare(mut stats: Stats, what: str, path: str, mine: str, theirs: str) needs { std.sys.Stdio } {
+    stats.check(what, mine == theirs, path, "\n  mine   ${mine}\n  theirs ${theirs}")
+}
+
+priv fn check_record(record: std.json.Value, registry: rn.directives.registry.CopIndex, config: rn.directives.registry.StaticConfig, mut stats: Stats) needs { prism.C, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = string(field(record, "path"))
+    if record.get_view("error") is .Some(error) {
+        std.sys.Stdio.eprintln("upstream error ${path}: ${error.encode()}")
+        return
+    }
+    if !(field(record, "valid").as_bool() ?? true) {
+        // Only `Lint/Syntax` reports on such files, and the Parser gem's
+        // comment list is cut short where it gave up.
+        stats.check("skipped (syntax error)", true, path, "")
+        return
+    }
+    let src = std.sys.Fs.read(path)?
+    let line_starts = difftest_line_starts(src)
+    let parse = prism.parse(src, prism.Version.Latest)
+    let comments = rn.directives.comments.comments(parse)
+    check_comments(record, src, line_starts, comments, path, mut stats)
+    check_lines(record, src, parse, comments, path, mut stats)
+    match rn.directives.comment_config.CommentConfig.new(src, parse, comments, path, registry, config) {
+        .Err(e) => stats.check("build", false, path, e.message)
+        .Ok(file) => {
+            if !field(record, "ranges").is_array() { return }
+            check_directives(record, file, path, mut stats)
+            check_offenses(record, src, line_starts, file, registry, config, path, mut stats)
+        }
+    }
+}
+
+priv fn normalized(text: [u8]) -> str { std.text.from_utf8_lossy(text).replace("\r\n", "\n") }
+
+priv fn check_comments(record: std.json.Value, src: [u8], line_starts: [u64], comments: [rn.directives.comments.Comment], path: str, mut stats: Stats) needs { std.sys.Stdio } {
+    let mine: Vec<str> = []
+    for comment in comments {
+        let (line, col) = line_col(src, line_starts, comment.begin)
+        mine.push("[${line},${col},${quoted(normalized(comment.text(src)))}]")
+    }
+    stats.compare("comments", path, list_text(mine), array_text(field(record, "comments")))
+}
+
+/// Which lines hold only comments, and the statements after them.
+priv fn check_lines(record: std.json.Value, src: [u8], parse: prism.Tree, comments: [rn.directives.comments.Comment], path: str, mut stats: Stats) needs { std.sys.Stdio } {
+    let lines = rn.directives.lines.SourceLines.new(src, comments, parse.data.map({ move data => data.start.to_u64() }))
+    let comment_lines: Set<i64> = Set.new()
+    for comment in items(field(record, "comments")) { let _ = comment_lines.insert(number(item(comment, 0))) }
+    let only: Set<i64> = Set.new()
+    for line in items(field(record, "comment_only")) { let _ = only.insert(number(line)) }
+    // The lines that matter: comment lines, and lines after a comment-only
+    // line.
+    let differ: Vec<str> = []
+    for line in 1..=number(field(record, "lines")) {
+        let matters = comment_lines.contains(line) || only.contains(line - 1)
+        if matters && only.contains(line) != lines.comment_only_line(line) { differ.push("${line}") }
+    }
+    stats.check("comment_only", differ.is_empty(), path, "lines ${list_text(differ)}")
+
+    if !field(record, "bounds").is_array() { return }
+    let wrong: Vec<str> = []
+    for bound in items(field(record, "bounds")) {
+        let line = number(item(bound, 0))
+        // Only lines after a comment can follow a directive.
+        if !comment_lines.contains(line - 1) { continue }
+        let want = (number(item(bound, 1)), number(item(bound, 2)))
+        match rn.directives.comment_config.statement_scopes(lines, parse, [line - 1])[0] {
+            .Some(got) => if got != want { wrong.push("${line}: (${want.0}, ${want.1}) got (${got.0}, ${got.1})") }
+            .None => wrong.push("${line}: (${want.0}, ${want.1}) got none")
+        }
+    }
+    stats.check("bounds", wrong.is_empty(), path, list_text(wrong))
+}
+
+priv fn check_directives(record: std.json.Value, file: rn.directives.comment_config.CommentConfig, path: str, mut stats: Stats) needs { std.sys.Stdio } {
+    let ranges: Vec<str> = []
+    for entry in file.cop_disabled_line_ranges() {
+        ranges.push("[${quoted(entry.cop)},${list_text(["[${it.begin},${it.end}]" for it in entry.ranges])}]")
+    }
+    let their_ranges: Vec<str> = []
+    for entry in items(field(record, "ranges")) {
+        let lines = ["[${line_number(item(it, 0))},${line_number(item(it, 1))}]" for it in items(item(entry, 1))]
+        their_ranges.push("[${quoted(string(item(entry, 0)))},${list_text(lines)}]")
+    }
+    stats.compare("ranges", path, list_text(ranges), list_text(their_ranges))
+
+    let detached = ["${file.directives()[i].line}" for i in file.detached_next_directives()]
+    stats.compare("detached", path, list_text(detached), array_text(field(record, "detached")))
+
+    let opt_ins = [cop.clone() for cop in file.opt_in_cops().items_view()]
+    opt_ins.sort()
+    stats.compare("opt_in", path, list_text([quoted(cop) for cop in opt_ins]), array_text(field(record, "opt_in")))
+
+    let extra: Vec<str> = []
+    for entry in file.extra_enabled_comments() {
+        extra.push("[${file.lines.line_of(entry.comment.begin)},${list_text([quoted(name) for name in entry.names])}]")
+    }
+    stats.compare("extra", path, list_text(extra), array_text(field(record, "extra")))
+}
+
+/// Which offenses are disabled, and the redundant-directive pass.
+priv fn check_offenses(
+    record: std.json.Value,
+    src: [u8],
+    line_starts: [u64],
+    file: rn.directives.comment_config.CommentConfig,
+    registry: rn.directives.registry.CopIndex,
+    config: rn.directives.registry.StaticConfig,
+    path: str,
+    mut stats: Stats,
+) needs { std.sys.Stdio } {
+    let raw: Vec<rn.offense.Offense> = []
+    let wrong: Vec<str> = []
+    for entry in items(field(record, "raw")) {
+        let offense = rn.offense.Offense.default()
+        offense.cop_name = string(item(entry, 0))
+        offense.severity = .Convention
+        offense.begin = advance_chars(src, line_starts[(number(item(entry, 1)) - 1).to_u64()], number(item(entry, 2)))
+        offense.end = advance_chars(src, line_starts[(number(item(entry, 3)) - 1).to_u64()], number(item(entry, 4)))
+        let disabled = item(entry, 5).as_bool() ?? false
+        if file.offense_disabled(offense.cop_name, offense.begin, offense.end) != disabled {
+            let (line, col) = line_col(src, line_starts, offense.begin)
+            wrong.push("${offense.cop_name} at (${line}, ${col}) upstream disabled=${disabled}")
+        }
+        raw.push(offense)
+    }
+    stats.check("disabled", wrong.is_empty(), path, list_text(wrong))
+
+    let options = rn.directives.redundant.RedundantOptions.default()
+    let result = rn.directives.redundant.redundant_disables(src, file, registry, config, options, raw)
+    if result.error is .Some(e) { stats.check("redundant_error", false, path, e) }
+    let mine: Vec<str> = []
+    let edits: Vec<rn.offense.Edit> = []
+    for found in result.offenses {
+        let (line, col) = line_col(src, line_starts, found.offense.begin)
+        let (last_line, last_col) = line_col(src, line_starts, found.offense.end)
+        mine.push("[${quoted(found.offense.message)},${line},${col},${last_line},${last_col},${found.disabled}]")
+        if found.disabled { continue }
+        for edit in found.offense.edits { edits.push(rn.offense.Edit { begin: edit.begin, end: edit.end, replacement: edit.replacement.clone() }) }
+    }
+    let theirs: Vec<str> = []
+    for entry in items(field(record, "redundant")) {
+        // Upstream's messages are annotated with the cop name.
+        let message = string(item(entry, 0)).replace("Lint/RedundantCopDisableDirective: ", "")
+        let position = std.text.join(["${number(item(entry, i))}" for i in 1..=4], ",")
+        theirs.push("[${quoted(message)},${position},${string(item(entry, 5)) == "disabled"}]")
+    }
+    stats.compare("redundant", path, list_text(mine), list_text(theirs))
+    let corrected = normalized(apply_edits(src, edits))
+    stats.compare("corrected", path, corrected, field(record, "corrected").as_str() ?? normalized(src))
+}
+
+priv fn apply_edits(src: [u8], edits: [rn.offense.Edit]) -> Vec<u8> {
+    // The range and index of each edit, by range.
+    let order = [(edits[i].begin, edits[i].end, i) for i in 0..edits.len()]
+    order.sort()
+    let out: Vec<u8> = []
+    let done: u64 = 0
+    let deletes = false
+    for (begin, end, i) in order {
+        let is_deletion = edits[i].replacement.is_empty()
+        // Overlapping deletions merge (TreeRewriter accepts them).
+        if begin < done && deletes && is_deletion {
+            done = std.num.max(done, end)
+            continue
+        }
+        out.push_bytes(src[done..begin])
+        out.push_bytes(edits[i].replacement)
+        done = end
+        deletes = is_deletion
+    }
+    out.push_bytes(src[done..])
+    out
+}
+
+@tag("integration")
+test "directives differential" {
+    provide { std.sys.Host, prism.C } {
+        match difftest_env("DIRECTIVES_DIFF") {
+            .None => std.sys.Stdio.eprintln("set DIRECTIVES_DIFF")
+            .Some(input) => {
+                let registry = rn.directives.registry.CopIndex.rubocop_1_92_3()
+                let config = rn.directives.registry.StaticConfig.rubocop_1_92_3()
+                let stats = Stats { checks: Map.new() }
+                for line in std.sys.Fs.read_text(input)?.lines() { check_record(std.json.Value.parse(line)?, registry, config, mut stats)? }
+                for what in stats.checks.keys() {
+                    let (checked, bad) = stats.checks.get_cloned_str(what) ?? (0, 0)
+                    std.sys.Stdio.eprintln("${what}: ${checked} checked, ${bad} mismatches")
+                }
+            }
+        }
+    }
+}

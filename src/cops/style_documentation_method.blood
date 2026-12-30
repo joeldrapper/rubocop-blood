@@ -1,0 +1,126 @@
+namespace rn.cops.style_documentation_method
+
+pub const COP_NAME: str = "Style/DocumentationMethod"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleDocumentationMethod), notes: "Parser comment association rebuilt on Prism (as Style/Documentation). Verified 0 diffs: spec corpus (6 groups, 44 offenses; also -a/-A), difftest 5 repos src + default, the same with --only (130,321 offenses) and --only -a/-A; copdiff on the default repos for RequireForNonPublicMethods true/false, AllowedMethods, and AllowedMethods with RequireForNonPublicMethods, at detected Ruby, 3.4 and (default, AllowedMethods + non-public) 2.7; edge cases at TargetRubyVersion 2.7 (Parser) and 3.4 (Prism) under each option: def/defs, endless defs, private/protected/public sections, `private def`, `private :foo`, module_function and ruby2_keywords (inline and bare), private_class_method, class << self, `def obj.foo`, operator names, comments above vs after a blank line, annotation-only and directive-only comments, magic and encoding comments, :nodoc: (def, class, all), =begin/=end, initialize, defs in blocks/if/begin/rescue, __END__, CRLF, ISO-8859-1 (names in AllowedMethods), invalid UTF-8, encoding: binary, disable directives" }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let allowed_methods = rn.cops.mixins.documentation_comment.names(options, "AllowedMethods")?
+    let require_for_non_public = options.is_on("RequireForNonPublicMethods")
+    let patterns = rn.cops.mixins.documentation_comment.Patterns.configure(config)?
+    .Ok(.StyleDocumentationMethod(Box.new(Configured { allowed_methods, require_for_non_public, patterns })))
+}
+
+pub struct Configured {
+    allowed_methods: Vec<str>
+    require_for_non_public: bool
+    patterns: rn.cops.mixins.documentation_comment.Patterns
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    if file.nodes().ids_of(.DefNode).is_empty() { return [] }
+    if file.force_tree.len() > 0 { return cop.check(file.force_tree, file.parse, file.source) }
+    cop.check(rn.cops.mixins.variable_force.Tree.for_file(file), file.parse, file.source)
+}
+
+fn Configured.check(cop: Configured, tree: rn.cops.mixins.variable_force.Tree, parse: prism.Tree, source: rn.source.SourceFile) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let candidates: Vec<u64> = []
+    for n in 1..tree.len() {
+        if !tree.kind(n).is_def() { continue }
+        // Two methods may be arguments of one modifier.
+        if cop.wants_documentation(tree, source, n) is .Some(node) && (node == n || !candidates.contains(node)) { candidates.push(node) }
+    }
+    if candidates.is_empty() { return [] }
+
+    let comments = rn.cops.mixins.documentation_comment.Comments.associate(cop.patterns, tree, parse, source)
+    let offenses: Vec<rn.offense.Offense> = []
+    for n in candidates {
+        if comments.document(n) { continue }
+        let (begin, end) = tree.range(n)
+        offenses.push(rn.offense.Offense.new(COP_NAME, "Missing method documentation comment.", begin, end))
+    }
+    move offenses
+}
+
+/// `on_def`: the node that needs a documentation comment, the method or the
+/// modifier it is an argument of.
+priv fn Configured.wants_documentation(cop: Configured, tree: rn.cops.mixins.variable_force.Tree, source: rn.source.SourceFile, n: u64) -> Option<u64> {
+    let name = tree.name(n)
+    if name == b"initialize" { return .None }
+    if !cop.allowed_methods.is_empty() && cop.allowed_methods.contains(source.decode_bytes(name)) { return .None }
+
+    // `modifier_node?`.
+    let node = n
+    if tree.parent(n) is .Some(parent) && is_bare_call(tree, parent, [b"module_function", b"ruby2_keywords"]) { node = parent }
+    if !cop.require_for_non_public && is_non_public(tree, source, node) { return .None }
+    .Some(node)
+}
+
+/// `(send nil? {methods} ...)`.
+priv fn is_bare_call(tree: rn.cops.mixins.variable_force.Tree, n: u64, methods: [[u8]]) -> bool {
+    tree.kind(n) == .Send && methods.any({ method => method == tree.name(n) }) && tree.child(n, 0).is_none()
+}
+
+/// The argument of a call that has just one.
+priv fn only_argument(tree: rn.cops.mixins.variable_force.Tree, call: u64) -> Option<u64> {
+    if tree.slots(call) == 3 { tree.child(call, 2) } else { .None }
+}
+
+/// `non_public?`.
+priv fn is_non_public(tree: rn.cops.mixins.variable_force.Tree, source: rn.source.SourceFile, n: u64) -> bool {
+    let .Some(parent) = tree.parent(n) else { return false }
+    // `non_public_modifier?`.
+    if is_bare_call(tree, parent, [b"private", b"protected", b"private_class_method"]) && only_argument(tree, parent) is .Some(argument) && tree.kind(argument).is_def() { return true }
+    // `node_visibility`.
+    let visibility = inline_visibility(tree, source, parent, n) ?? section_visibility(tree, parent, n) ?? b"public"
+    visibility != b"public"
+}
+
+/// `VisibilityHelp::VISIBILITY_SCOPES`.
+priv const VISIBILITIES: [[u8]; 3] = [b"private", b"protected", b"public"]
+
+/// `node_visibility_from_visibility_inline`: from `private def foo`, or the last
+/// `private :foo` after the method.
+priv fn inline_visibility(tree: rn.cops.mixins.variable_force.Tree, source: rn.source.SourceFile, parent: u64, n: u64) -> Option<[u8]> {
+    if tree.kind(n) != .Def { return .None }
+    if is_bare_call(tree, parent, VISIBILITIES) && only_argument(tree, parent) is .Some(argument) && tree.kind(argument) == .Def { return .Some(tree.name(parent)) }
+    let found: Option<[u8]> = .None
+    let sibling = tree.end(n)
+    while sibling < tree.end(parent) {
+        if is_bare_call(tree, sibling, VISIBILITIES) && has_name_argument(tree, source, sibling, tree.name(n)) { found = .Some(tree.name(sibling)) }
+        sibling = tree.end(sibling)
+    }
+    found
+}
+
+/// Whether an argument of `call` is the symbol of a method's name.
+priv fn has_name_argument(tree: rn.cops.mixins.variable_force.Tree, source: rn.source.SourceFile, call: u64, name: [u8]) -> bool {
+    let argument = call + 1
+    while argument < tree.end(call) {
+        if tree.prism(argument) is .Some(node) && node.as_symbol_node() is .Some(symbol) && is_named(symbol, source, name) { return true }
+        argument = tree.end(argument)
+    }
+    false
+}
+
+/// Whether `symbol` is `name`, both as in Parser's buffer: in UTF-8, as a symbol
+/// with a `\u` escape already is.
+priv fn is_named(symbol: prism.SymbolNode, source: rn.source.SourceFile, name: [u8]) -> bool {
+    if rn.cops.util.parser_literal.is_dsym(symbol) { return false }
+    let value = symbol.unescaped()
+    if std.bytes.is_ascii(value) && std.bytes.is_ascii(name) { return value == name }
+    let text = if symbol.is_forced_utf8_encoding() { std.text.from_utf8_lossy(value) } else { source.decode_bytes(value) }
+    text == source.decode_bytes(name)
+}
+
+/// `node_visibility_from_visibility_block`: from the last `private` on its own
+/// before the method.
+priv fn section_visibility(tree: rn.cops.mixins.variable_force.Tree, parent: u64, n: u64) -> Option<[u8]> {
+    let found: Option<[u8]> = .None
+    let sibling = parent + 1
+    while sibling < n {
+        if tree.slots(sibling) == 2 && is_bare_call(tree, sibling, VISIBILITIES) { found = .Some(tree.name(sibling)) }
+        sibling = tree.end(sibling)
+    }
+    found
+}

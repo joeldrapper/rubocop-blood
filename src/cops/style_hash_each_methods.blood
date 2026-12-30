@@ -1,0 +1,242 @@
+namespace rn.cops.style_hash_each_methods
+
+pub const COP_NAME: str = "Style/HashEachMethods"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleHashEachMethods), notes: "0 diffs (2026-12-05): spec corpus, 10 repo runs, rubocop spec suite, autocorrect -a/-A (repos, mini corpus, edge files); AllowedReceivers as array/[]/non-strings; Ruby 2.7/3.3/3.4, parser_whitequark and parser_prism; Safe/SafeAutoCorrect; a non-array AllowedReceivers (string, hash, nil) goes to the bridge (0 diffs)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config.fetch('AllowedReceivers', []).include?(name)`: a string would
+    // match substrings and `nil` would raise.
+    let allowed: Vec<str> = []
+    if options.get("AllowedReceivers") is .Some(value) {
+        let .Some(names) = value.as_array() else { return .Err("unsupported AllowedReceivers ${value.inspect()}") }
+        for name in names { if name.as_str() is .Some(name) { allowed.push(name.to_owned()) } }
+    }
+    .Ok(.StyleHashEachMethods(Box.new(Configured {
+        allowed: move allowed,
+        correction_safe: options.corrects_safely(),
+        it_is_lvar: config.it_block(),
+    })))
+}
+
+
+pub struct Configured {
+    /// `AllowedReceivers`
+    allowed: Vec<str>
+    /// `safe_autocorrect?`
+    correction_safe: bool
+    /// Whether Parser makes an implicit `it` an `lvar` rather than a `send`.
+    it_is_lvar: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(cop, file.nodes(), file.source) }
+
+priv fn check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, each) in nodes.calls_to([b"each"]) {
+        if each.arguments().is_some() { continue }
+        if cop.offense(each, source) is .Some(offense) {
+            offense.correction_safe = cop.correction_safe
+            offenses.push(move offense)
+        }
+    }
+    move offenses
+}
+
+priv fn Configured.offense(cop: Configured, each: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let receiver = each.receiver()?
+    let block = each.block()?
+    let list = cop.keys_or_values(receiver)
+    if block.as_block_node() is .Some(block) {
+        if !is_handleable(each, receiver) { return .None }
+        if list is .Some(list) && list.receiver() is .Some(hash) { return each_of_list(each, list, hash, source) }
+        return cop.unused_argument(each, block, source)
+    }
+    // `(call $(call _ ${:keys :values}) :each (block_pass (sym _)))`
+    if !rn.cops.util.parser_literal.is_sym(block.as_block_argument_node()?.expression()?) || list?.receiver().is_none() { return .None }
+    let (begin, end) = (list?.message_loc()?.start(), each.message_loc()?.end())
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(preferred(list?)))
+    .Some(rn.offense.Offense.new(COP_NAME, list_message(list?, source.text(begin, end)), begin, end).corrected_by([edit]))
+}
+
+/// `(call _ {:keys :values})`, unless its receiver is an allowed one.
+priv fn Configured.keys_or_values(cop: Configured, node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    let name = call.name().as_slice()
+    if (name != b"keys" && name != b"values") || call.arguments().is_some() || call.block().is_some() { return .None }
+    if call.receiver() is .Some(hash) && cop.is_allowed(hash) { return .None }
+    .Some(call)
+}
+
+priv fn preferred(list: prism.CallNode) -> str { if list.name().as_slice() == b"keys" { "each_key" } else { "each_value" } }
+
+priv fn list_message(list: prism.CallNode, current: str) -> str { "Use `${preferred(list)}` instead of `${current}`." }
+
+/// `register_kv_offense`: `hash.keys.each { .. }`.
+priv fn each_of_list(each: prism.CallNode, list: prism.CallNode, hash: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (begin, each_end) = rn.shapes.send_range(each)
+    let list_begin = list.message_loc()?.start()
+    let replacement: Vec<u8> = []
+    source.buffer_bytes(hash.location().start(), hash.location().end(), mut replacement)
+    if each.call_operator_loc() is .Some(dot) { replacement.push_bytes(dot.as_slice()) }
+    replacement.push_str(preferred(list))
+    let message = list_message(list, source.text(list_begin, each_end))
+    .Some(rn.offense.Offense.new(COP_NAME, move message, list_begin, each.message_loc()?.end()).corrected_by([rn.offense.Edit.replace(begin, each_end, move replacement)]))
+}
+
+/// `check_unused_block_args`: `(block (call _ :each) (args $_key $_value) ...)`.
+priv fn Configured.unused_argument(cop: Configured, each: prism.CallNode, block: prism.BlockNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let body = block.body()?
+    let args = rn.cops.util.block_parameter.all(block.parameters()?.as_block_parameters_node()?)
+    if args.len() != 2 { return .None }
+    let (key, value) = (args[0].location(), args[1].location())
+    let value_unused = !cop.uses(body, args[1])
+    if value_unused != cop.uses(body, args[0]) { return .None }
+    let (method, unused, begin, end) = if value_unused { ("each_key", value, key.end(), value.end()) } else { ("each_value", key, key.start(), value.start()) }
+    let selector = each.message_loc()?
+    let message = "Use `${method}` instead of `each` and remove the unused `${source.text(unused.start(), unused.end())}` block argument."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, each.location().start(), each.location().end()).corrected_by([
+        rn.offense.Edit.replace(selector.start(), selector.end(), std.bytes.of_str(method)),
+        rn.offense.Edit.remove(begin, end),
+    ]))
+}
+
+/// Whether the body reads the argument, or any name in a destructuring one.
+priv fn Configured.uses(cop: Configured, body: prism.Node, arg: prism.Node) -> bool {
+    if arg.kind() != .MultiTargetNode {
+        let source = arg.location().as_slice()
+        return cop.reads(body, if source.starts_with(b"*") { source[1..] } else { source })
+    }
+    for at in arg.index()..arg.end() {
+        if arg.t.at(at).as_required_parameter_node() is .Some(param) && cop.reads(body, param.name().as_slice()) { return true }
+    }
+    false
+}
+
+/// `node.body.each_descendant(:lvar)`: a body that is nothing but a variable is
+/// not its own descendant.
+priv fn Configured.reads(cop: Configured, body: prism.Node, name: [u8]) -> bool {
+    if body.as_statements_node() is .Some(statements) && statements.body().len() == 1 && cop.is_read(statements.body().at(0), name) { return false }
+    for at in body.index()..body.end() { if cop.is_read(body.t.at(at), name) { return true } }
+    false
+}
+
+priv fn Configured.is_read(cop: Configured, node: prism.Node, name: [u8]) -> bool {
+    match node.kind() {
+        // Prism's location for the variable of `{v:}` covers the label's colon.
+        .LocalVariableReadNode => rn.cops.util.block_parameter.reads(node, name)
+        .ItLocalVariableReadNode => cop.it_is_lvar && name == b"it"
+        _ => false
+    }
+}
+
+/// `handleable?`
+priv fn is_handleable(each: prism.CallNode, receiver: prism.Node) -> bool {
+    if receiver.as_call_node() is .Some(call) && converts_to_array(call.name().as_slice()) { return false }
+    let root = receiver
+    while rn.cops.util.expression.receiver_of(root) is .Some(next) { root = next }
+    (root.kind() == .HashNode || !is_literal(root.kind())) && !mutates(each.as_node(), root)
+}
+
+/// `ARRAY_CONVERTER_METHODS`
+priv fn converts_to_array(method: [u8]) -> bool {
+    method == b"assoc" || method == b"chunk" || method == b"flatten" || method == b"rassoc" || method == b"sort" || method == b"sort_by" || method == b"to_a"
+}
+
+
+/// `Node#literal?`
+priv fn is_literal(kind: prism.Kind) -> bool {
+    match kind {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SymbolNode | .InterpolatedSymbolNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceFileNode | .SourceLineNode => true
+        .ArrayNode | .HashNode | .RangeNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode => true
+        .TrueNode | .FalseNode | .NilNode => true
+        _ => false
+    }
+}
+
+/// `hash_mutated?`: whether `(send %root :[]= ...)` is anywhere in `node`.
+priv fn mutates(node: prism.Node, root: prism.Node) -> bool {
+    for at in node.index()..node.end() {
+        let inner = node.t.at(at)
+        let target = if inner.as_call_node() is .Some(call) {
+            if call.name().as_slice() != b"[]=" || call.is_safe_navigation() { continue }
+            call.receiver()
+        } else if inner.as_index_target_node() is .Some(target) { Option.Some(target.receiver()) } else { continue }
+        if target is .Some(target) && same(target, root) { return true }
+    }
+    false
+}
+
+/// Parser's `==` (type and children) as far as receivers need it: variables,
+/// constants, plain strings and calls by structure, the rest by source.
+priv fn same(a: prism.Node, b: prism.Node) -> bool {
+    if a.kind() != b.kind() { return false }
+    if a.as_call_node() is .Some(x) && b.as_call_node() is .Some(y) { return same_call(x, y) }
+    if a.as_constant_path_node() is .Some(x) && b.as_constant_path_node() is .Some(y) {
+        return x.name_loc().as_slice() == y.name_loc().as_slice() && same_or_none(x.parent(), y.parent())
+    }
+    // `'a'` and `"a"` are both `(str "a")`, `:a` and `:"a"` both `(sym :a)`.
+    if a.as_string_node() is .Some(x) && b.as_string_node() is .Some(y) { return x.unescaped() == y.unescaped() }
+    if a.as_symbol_node() is .Some(x) && b.as_symbol_node() is .Some(y) { return x.unescaped() == y.unescaped() }
+    a.location().as_slice() == b.location().as_slice()
+}
+
+priv fn same_call(a: prism.CallNode, b: prism.CallNode) -> bool {
+    if a.name().as_slice() != b.name().as_slice() || a.is_safe_navigation() != b.is_safe_navigation() || !same_or_none(a.receiver(), b.receiver()) { return false }
+    if !same_arguments(a.arguments(), b.arguments()) { return false }
+    match (a.block(), b.block()) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => {
+            if x.as_block_argument_node() is .Some(x) && y.as_block_argument_node() is .Some(y) { return same_or_none(x.expression(), y.expression()) }
+            same(x, y)
+        }
+        _ => false
+    }
+}
+
+priv fn same_arguments(a: Option<prism.ArgumentsNode>, b: Option<prism.ArgumentsNode>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => {
+            let (xs, ys) = (x.arguments(), y.arguments())
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { if !same(xs.at(i), ys.at(i)) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn same_or_none(a: Option<prism.Node>, b: Option<prism.Node>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => same(x, y)
+        _ => false
+    }
+}
+
+priv fn Configured.is_allowed(cop: Configured, receiver: prism.Node) -> bool {
+    if cop.allowed.is_empty() { return false }
+    let name = receiver_name(receiver)
+    cop.allowed.any({ allowed => std.bytes.of_str(allowed) == name })
+}
+
+/// `AllowedReceivers#receiver_name`: `Thread.current` for a call on a constant,
+/// otherwise the root of the chain.
+priv fn receiver_name(node: prism.Node) -> Vec<u8> {
+    let node = node
+    while rn.cops.util.expression.receiver_of(node) is .Some(next) && !rn.shapes.is_const(next) { node = next }
+    if node.as_call_node() is .Some(call) && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() {
+        let name: Vec<u8> = []
+        if call.receiver() is .Some(constant) {
+            name.push_bytes(constant.location().as_slice())
+            name.push('.')
+        }
+        name.push_bytes(call.name().as_slice())
+        return move name
+    }
+    node.location().as_slice().to_vec()
+}

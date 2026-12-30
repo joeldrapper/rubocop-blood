@@ -1,0 +1,75 @@
+namespace rn.cops.security_eval
+
+pub const COP_NAME: str = "Security/Eval"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.SecurityEval), notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), fixtures at TargetRubyVersion 2.6/default/3.4 and ParserEngine parser_prism (recursive_literal? shapes: operators, csend, !/not on regexp and ranges, flip-flops, xstr, dsym, %-literals, heredocs, __FILE__/__LINE__/__ENCODING__, splat/kwsplat/block-pass, binding(&b)/binding(), cbase/scoped Kernel, _1/it, directives), CRLF, magic encoding, invalid UTF-8; no autocorrect" }
+
+/// `LITERAL_RECURSIVE_METHODS`.
+const RECURSIVE_METHODS: [[u8]; 10] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<", b"*", b"!", b"<=>"]
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.SecurityEval(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"eval"]) {
+        if !cop.is_risky(call) { continue }
+        let .Some(selector) = call.message_loc() else { continue }
+        offenses.push(rn.offense.Offense.warning(COP_NAME, "The use of `eval` is a serious security risk.", selector.start(), selector.end()))
+    }
+    move offenses
+}
+
+/// `eval?`, for a string that is not made of literals alone.
+priv fn Configured.is_risky(cop: Configured, call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || call.receiver() is .Some(receiver) && !is_binding(receiver) && !rn.shapes.is_global_const(receiver, [b"Kernel"]) { return false }
+    let .Some(code) = rn.cops.util.arguments.first(call) else { return false }
+    match code.kind() {
+        .StringNode | .SourceFileNode => false
+        .InterpolatedStringNode => !cop.is_recursive_literal(code)
+        _ => true
+    }
+}
+
+/// `(send nil? :binding)`.
+priv fn is_binding(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    call.name().as_slice() == b"binding" && call.receiver().is_none() && call.arguments().is_none() && call.block().is_none()
+}
+
+/// `recursive_literal?` of Parser's node.
+priv fn Configured.is_recursive_literal(cop: Configured, node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode | .SourceFileNode | .SourceLineNode | .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SymbolNode | .TrueNode | .FalseNode | .NilNode | .XStringNode | .RegularExpressionNode => true
+        .CallNode => node.as_call_node() is .Some(call) && cop.is_recursive_call(call)
+        // Every child has to be one, whether Parser has a node for it or not.
+        .InterpolatedStringNode | .InterpolatedXStringNode | .InterpolatedSymbolNode | .InterpolatedRegularExpressionNode | .EmbeddedStatementsNode | .ParenthesesNode | .StatementsNode | .ArrayNode | .HashNode | .KeywordHashNode | .AssocNode | .RangeNode | .AndNode | .OrNode => {
+            let at = node.index() + 1
+            while at < node.end() {
+                let child = node.t.at(at)
+                if !cop.is_recursive_literal(child) { return false }
+                at = child.end()
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn Configured.is_recursive_call(cop: Configured, call: prism.CallNode) -> bool {
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((operand, _)) { return cop.is_recursive_literal(operand) }
+    if call.is_safe_navigation() || call.block().is_some() || !std.slice.any(RECURSIVE_METHODS, { method => method == call.name().as_slice() }) { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    if !cop.is_recursive_literal(receiver) { return false }
+    match call.arguments() {
+        .Some(arguments) => arguments.arguments().all { argument => cop.is_recursive_literal(argument) }
+        .None => true
+    }
+}

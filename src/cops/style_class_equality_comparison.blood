@@ -1,0 +1,156 @@
+namespace rn.cops.style_class_equality_comparison
+
+pub const COP_NAME: str = "Style/ClassEqualityComparison"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleClassEqualityComparison), notes: "0 diffs on the spec corpus, 10 real-world trees, AllowedMethods/AllowedPatterns/IgnoredMethods variants and adversarial inputs (Ruby 2.7 and 3.4, CRLF, heredocs, empty and multi-line literals, block-pass, literal blocks, csend); -a/-A autocorrect 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.StyleClassEqualityComparison(Box.new(Configured {
+        allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?,
+        whitequark: config.parser_engine() != "parser_prism",
+    })))
+}
+
+pub struct Configured {
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    /// Whether spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in file.nodes().calls_to([b"==", b"equal?", b"eql?"]) {
+        if cop.check(file, id, call) is .Some(offense) { offenses.push(offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, id: u32, call: prism.CallNode) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    if call.is_safe_navigation() { return .None }
+    let receiver = call.receiver()?.as_call_node()?
+    // `var.class.name == 'Foo'`, or `to_s` or `inspect`.
+    let by_name = !is_plain_send(receiver, b"class")
+    if by_name {
+        if !is_class_name_method(receiver.name().as_slice()) || !is_plain_send(receiver, receiver.name().as_slice()) { return .None }
+        receiver = receiver.receiver()?.as_call_node()?
+        if !is_plain_send(receiver, b"class") { return .None }
+    }
+    let class = rn.cops.util.arguments.only(call)?
+    if is_dstr(class, file.source.raw) || cop.is_in_allowed_method(file.nodes(), id) { return .None }
+
+    let begin = receiver.message_loc()?.start()
+    let end = rn.shapes.send_range(call).1
+    let .Some(class_name) = cop.class_name(file, id, class, by_name) else {
+        return .Some(rn.offense.Offense.new(COP_NAME, "Use `instance_of?` instead of comparing classes.", begin, end))
+    }
+    let message = "Use `instance_of?(${class_name})` instead of comparing classes."
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str("instance_of?(${class_name})"))
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit]))
+}
+
+/// `(send _ name)`.
+priv fn is_plain_send(call: prism.CallNode, name: [u8]) -> bool {
+    call.name().as_slice() == name && !call.is_safe_navigation() && call.block().is_none() && call.arguments().is_none()
+}
+
+/// `class_name_method?`
+priv fn is_class_name_method(name: [u8]) -> bool { name == b"name" || name == b"to_s" || name == b"inspect" }
+
+/// Whether the innermost `def` around the call has an allowed name.
+priv fn Configured.is_in_allowed_method(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool needs { rx.Cache } {
+    let at = nodes.parent(id)
+    while at is .Some(ancestor) {
+        if nodes.node(ancestor).as_def_node() is .Some(def) { return cop.allowed.allowed(std.text.from_utf8_lossy(def.name().as_slice())) }
+        at = nodes.parent(ancestor)
+    }
+    false
+}
+
+/// `dstr_type?`
+priv fn is_dstr(node: prism.Node, src: [u8]) -> bool {
+    if node.as_interpolated_string_node() is .Some(string) { return !is_joined_heredoc(string, src) }
+    node.as_string_node() is .Some(string) && is_split_string(string)
+}
+
+/// Whether the parts Prism has for a `<<~` heredoc without interpolation are
+/// one line to Parser, for the line continuations between them.
+priv fn is_joined_heredoc(string: prism.InterpolatedStringNode, src: [u8]) -> bool {
+    let .Some(opening) = string.opening_loc() else { return false }
+    // `<<~'X'` has no line continuations.
+    if !opening.as_slice().starts_with(b"<<~") || !rn.cops.util.parser_literal.interpolates(opening.as_slice()) { return false }
+    let parts = string.parts()
+    if !parts.all({ part => part.kind() == .StringNode }) { return false }
+    let (.Some(first), .Some(last)) = (parts.first(), parts.last()) else { return false }
+    !rn.cops.util.parser_literal.splits_lines(src[first.location().start()..last.location().end()], true)
+}
+
+/// Whether Parser has a `dstr` for a string without interpolation: one of
+/// several lines, or an empty one other than `''` and `""`.
+priv fn is_split_string(string: prism.StringNode) -> bool {
+    let .Some(opening) = string.opening_loc() else { return false }
+    let opening = opening.as_slice()
+    let content = string.content_loc().as_slice()
+    if content.is_empty() { return opening != b"'" && opening != b"\"" }
+    if opening.starts_with(b"<<~") {
+        let lines = line_count(content)
+        return lines > 1 && lines == line_count(string.unescaped())
+    }
+    rn.cops.util.parser_literal.splits_lines(content, rn.cops.util.parser_literal.interpolates(opening))
+}
+
+priv fn line_count(text: [u8]) -> u64 {
+    let count: u64 = if text.is_empty() || text.ends_with(b"\n") { 0 } else { 1 }
+    for b in text {
+        if b == '\n' { count += 1 }
+    }
+    count
+}
+
+/// `class_name`: the argument to give `instance_of?`, if that can be known.
+priv fn Configured.class_name(cop: Configured, file: rn.cops.FileContext, id: u32, node: prism.Node, by_name: bool) -> Option<str> {
+    let is_string = node.kind() is .StringNode | .SourceFileNode | .InterpolatedStringNode
+    if by_name {
+        if named_receiver(node) is .Some(class) { return .Some(text_of(file.source, class)) }
+        if is_string { return .Some(constant_name(text_of(file.source, node), is_in_class(file.nodes(), id))) }
+        if cop.is_variable_or_call(node) { return .None }
+    } else if is_string {
+        // `var.class == 'Foo'` compares a class with a string.
+        return .None
+    }
+    .Some(text_of(file.source, node))
+}
+
+priv fn text_of(source: rn.source.SourceFile, node: prism.Node) -> str { source.text(node.location().start(), node.location().end()).clone() }
+
+/// The `Foo` of `Foo.name`. rubocop-ast has a receiver and a method name for
+/// a `def foo.name` too.
+priv fn named_receiver(node: prism.Node) -> Option<prism.Node> {
+    if node.as_def_node() is .Some(def) { return if is_class_name_method(def.name().as_slice()) { def.receiver() } else { .None } }
+    let call = node.as_call_node()?
+    if is_class_name_method(call.name().as_slice()) { call.receiver() } else { .None }
+}
+
+/// The constant that a string literal names, from the top level when it is used
+/// below another.
+priv fn constant_name(literal: str, in_class: bool) -> str {
+    let name: str = ""
+    for c in literal.chars() {
+        if c != '"' && c != '\'' { name.push_scalar(c) }
+    }
+    if in_class && !name.starts_with("::") { "::${name}" } else { name }
+}
+
+priv fn is_in_class(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    nodes.ancestors(id).any({ ancestor => nodes.kind(ancestor) is .ClassNode | .ModuleNode })
+}
+
+/// `unable_to_determine_type?`
+priv fn Configured.is_variable_or_call(cop: Configured, node: prism.Node) -> bool {
+    match node.kind() {
+        .LocalVariableReadNode | .ItLocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode => true
+        .CallNode => node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_none() && !(cop.whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some())
+        _ => false
+    }
+}

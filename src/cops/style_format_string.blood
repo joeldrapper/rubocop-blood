@@ -1,0 +1,204 @@
+namespace rn.cops.style_format_string
+
+pub const COP_NAME: str = "Style/FormatString"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleFormatString), notes: "verified 0 diffs: copdiff on spec corpus, 5 src + 5 default repos (default config), and EnforcedStyle format/sprintf/percent on default repos + spec corpus + edge dir under Ruby 2.7, 3.4 and 3.3 with parser_prism (and Preview: true); -a/-A trees identical per style on the edge dir (CRLF, iso-8859-1, multibyte, heredocs, multiline/parenthesized args, splats, anonymous forwarding, blocks, csend, Kernel.format, disable comments, nested calls), spec corpus and corpus files; reproduces the `'%s'.%()` NoMethodError and the broken percent correction of calls with a block or block-pass" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match options.str("EnforcedStyle") {
+        .Some("format") => .Format
+        .Some("sprintf") => .Sprintf
+        .Some("percent") => .Percent
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    .Ok(.StyleFormatString(Box.new(Configured { style, fold_signed: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy, Eq)
+enum Style {
+    Format
+    Sprintf
+    Percent
+}
+
+/// `method_name(style)`, as the message prints it.
+priv fn Style.method_name(style: Style) -> str {
+    match style {
+        .Format => "format"
+        .Sprintf => "sprintf"
+        .Percent => "String#%"
+    }
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    fold_signed: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    // The calls already corrected; those inside them are left alone.
+    let corrected: Vec<(u64, u64)> = []
+    for (_, call) in file.nodes().calls_to([b"%", b"format", b"sprintf"]) {
+        if cop.check(call, file, mut corrected) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_send`
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext, mut corrected: Vec<(u64, u64)>) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let detected = detected_style(call)?
+    if detected == cop.style { return .None }
+    let selector = call.message_loc()?
+    let (begin, end) = (selector.start(), selector.end())
+    let message = "Favor `${cop.style.method_name()}` over `${detected.method_name()}`."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+    if !file.enabled_lines(COP_NAME, begin, end) { return .Some(move offense) }
+    match cop.autocorrect(call, file, mut corrected) {
+        .Ok(.Some(edit)) => .Some(offense.corrected_by([move edit]))
+        .Ok(.None) => .Some(move offense)
+        .Err(()) => .None
+    }
+}
+
+/// `formatter(node)`: the style the call is in.
+priv fn detected_style(call: prism.CallNode) -> Option<Style> {
+    if call.is_safe_navigation() { return .None }
+    let name = call.name().as_slice()
+    if name == b"%" {
+        let receiver = call.receiver()?
+        if is_str_or_dstr(receiver) { return .Some(.Percent) }
+        if rn.cops.util.arguments.count(call) != 1 { return .None }
+        return match rn.cops.util.arguments.all(call)[0].kind() {
+            .ArrayNode | .HashNode | .KeywordHashNode => .Some(.Percent)
+            _ => .None
+        }
+    }
+    if call.receiver().is_some() || rn.cops.util.arguments.count(call) < 2 { return .None }
+    .Some(if name == b"format" { .Format } else { .Sprintf })
+}
+
+/// `autocorrect`: `Ok(None)` when the corrector stays empty, `Err` when upstream
+/// raised (the error is recorded).
+priv fn Configured.autocorrect(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext, mut corrected: Vec<(u64, u64)>) -> Result<Option<rn.offense.Edit>, ()> needs { rn.cops.Report } {
+    let percent = call.name().as_slice() == b"%"
+    let arguments = rn.cops.util.arguments.all(call)
+    // `variable_argument?`
+    if percent && arguments.len() == 1 && call.receiver() is .Some(receiver) && is_str_or_dstr(receiver) && !cop.is_autocorrectable(arguments[0]) {
+        return .Ok(.None)
+    }
+    let (begin, end) = rn.shapes.send_range(call)
+    if corrected.any({ range => range.0 <= begin && end <= range.1 }) { return .Ok(.None) }
+    corrected.push((begin, end))
+    let source = file.source
+    if percent {
+        if arguments.is_empty() {
+            // `percent_rhs.type` on nil.
+            file.cop_error(rn.cops.CopError {
+                cop: COP_NAME,
+                line: .Some(rn.cops.util.line0(source, begin) + 1),
+                column: .Some(rn.cops.util.column(source, begin)),
+                class: "NoMethodError",
+                message: "undefined method `type' for nil",
+            })
+            return .Err(())
+        }
+        let receiver = call.receiver()
+        let .Some(receiver) = receiver else { return .Ok(.None) }
+        let format = if cop.style == .Format { "format" } else { "sprintf" }
+        let text = "${format}(${text_of(receiver, source)}, ${percent_arguments(arguments[0], source)})"
+        return .Ok(.Some(rn.offense.Edit.replace(begin, end, std.bytes.of_str(text))))
+    }
+    if cop.style != .Percent {
+        let .Some(selector) = call.message_loc() else { return .Ok(.None) }
+        let format = if cop.style == .Format { "format" } else { "sprintf" }
+        return .Ok(.Some(rn.offense.Edit.replace(selector.start(), selector.end(), std.bytes.of_str(format))))
+    }
+    let parameters = arguments[1..]
+    let rhs = if parameters.len() == 1 {
+        cop.single_parameter(parameters[0], source)
+    } else {
+        "[${std.text.join([text_of(parameter, source) for parameter in parameters], ", ")}]"
+    }
+    let text = "${text_of(arguments[0], source)} % ${rhs}"
+    .Ok(.Some(rn.offense.Edit.replace(begin, end, std.bytes.of_str(text))))
+}
+
+/// The arguments `format` takes for the right side of `%`.
+priv fn percent_arguments(rhs: prism.Node, source: rn.source.SourceFile) -> str {
+    let elements = if rhs.as_array_node() is .Some(array) {
+        array.elements()
+    } else if rhs.as_hash_node() is .Some(hash) {
+        hash.elements()
+    } else {
+        let .Some(hash) = rhs.as_keyword_hash_node() else { return text_of(rhs, source) }
+        hash.elements()
+    }
+    let parts: Vec<str> = []
+    for i in 0..elements.len() { parts.push(text_of(elements.at(i), source)) }
+    std.text.join(parts, ", ")
+}
+
+priv fn text_of(node: prism.Node, source: rn.source.SourceFile) -> str {
+    source.text(node.location().start(), node.location().end()).clone()
+}
+
+/// A Parser `str` or `dstr`.
+priv fn is_str_or_dstr(node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .SourceFileNode => true
+        _ => false
+    }
+}
+
+/// `- 1` folded into an `int` literal (parser_whitequark).
+priv fn Configured.is_signed_literal(cop: Configured, node: prism.Node) -> bool {
+    cop.fold_signed && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call).is_some()
+}
+
+/// `autocorrectable?`: a literal, or a known conversion call.
+priv fn Configured.is_autocorrectable(cop: Configured, node: prism.Node) -> bool {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SourceFileNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode | .SourceLineNode => true
+        .SymbolNode | .InterpolatedSymbolNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode => true
+        .ArrayNode | .HashNode | .KeywordHashNode | .RangeNode | .TrueNode | .FalseNode | .NilNode => true
+        .CallNode => {
+            let .Some(call) = node.as_call_node() else { return false }
+            if cop.is_signed_literal(node) { return true }
+            let name = call.name().as_slice()
+            rn.shapes.literal_block(call).is_none() &&
+                (name == b"to_d" || name == b"to_f" || name == b"to_h" || name == b"to_i" || name == b"to_r" || name == b"to_s" || name == b"to_sym")
+        }
+        _ => false
+    }
+}
+
+priv fn Configured.single_parameter(cop: Configured, argument: prism.Node, source: rn.source.SourceFile) -> str {
+    // An anonymous `*` is Parser's `forwarded_restarg`, not a `splat`.
+    if argument.as_splat_node() is .Some(splat) && splat.expression() is .Some(inner) {
+        if inner.kind() == .HashNode || inner.kind() == .KeywordHashNode { return "${text_of(inner, source)}.to_a" }
+        return cop.single_parameter(inner, source)
+    }
+    let text = text_of(argument, source)
+    if argument.kind() == .KeywordHashNode { return "{ ${text} }" }
+    if cop.requires_parentheses(argument) { "(${text})" } else { move text }
+}
+
+/// `requires_parentheses?`
+priv fn Configured.requires_parentheses(cop: Configured, argument: prism.Node) -> bool {
+    match argument.kind() {
+        .IfNode | .UnlessNode | .AndNode | .OrNode | .RangeNode => return true
+        _ => {}
+    }
+    // `assignment?`: on a `send`/`csend`, `setter_method?` (it has an `=`
+    // operator: `a.b = 1`, `a&.b = 1`, `a[1] = 2`).
+    let .Some(call) = argument.as_call_node() else { return rn.cops.util.expression.is_assignment(argument) }
+    if call.equal_loc().is_some() { return true }
+    if cop.is_signed_literal(argument) || call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    if call.closing_loc() is .Some(closing) && closing.as_slice() == b")" { return false }
+    rn.cops.util.nil_methods.operator_method(call.name().as_slice())
+}

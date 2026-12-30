@@ -1,0 +1,104 @@
+namespace rn.cops.style_comment_annotation
+
+pub const COP_NAME: str = "Style/CommentAnnotation"
+
+pub const MSG_COLON_STYLE: str = "Annotation keywords like `%<keyword>s` should be all upper case, followed by a colon, and a space, then a note describing the problem."
+
+pub const MSG_SPACE_STYLE: str = "Annotation keywords like `%<keyword>s` should be all upper case, followed by a space, then a note describing the problem."
+
+pub const MISSING_NOTE: str = "Annotation comment, with keyword `%<keyword>s`, is missing a note."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleCommentAnnotation), notes: "zero diffs: spec corpus, 5 repos (src + default), RequireColon: false and custom/non-ASCII/empty Keywords on default repos and an adversarial set (=begin, CRLF, Latin-1); -a/-A autocorrect on rails/mastodon/discourse and specs; invalid Keywords go to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    // `cop_config['Keywords']`: `sort_by` needs an array, and `Regexp.union`
+    // strings (anything else raises upstream).
+    let .Some(value) = options.get("Keywords") else { return .Err("Keywords missing") }
+    let .Array(items) = value else { return .Err("Keywords ${value.inspect()}") }
+    let keywords: Vec<str> = []
+    for item in items {
+        let .Str(keyword) = item else { return .Err("Keywords item ${item.inspect()}") }
+        keywords.push(keyword.clone())
+    }
+    let annotation = rn.cops.mixins.annotation_comment.AnnotationComment.new(keywords)?
+    let require_colon = options.is_on("RequireColon")
+    .Ok(.StyleCommentAnnotation(Box.new(Configured { require_colon, annotation })))
+}
+
+pub struct Configured {
+    /// `cop_config['RequireColon']` (truthiness).
+    require_colon: bool
+    annotation: rn.cops.mixins.annotation_comment.AnnotationComment
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    cop.check(file.source, file.parse)
+}
+
+/// `on_new_investigation`
+pub fn Configured.check(cop: Configured, source: rn.source.SourceFile, parse: prism.Tree) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let lines = source.line_index()
+    let offenses: Vec<rn.offense.Offense> = []
+    let previous_line: Option<u64> = .None
+    for comment in rn.directives.comments.comments(parse) {
+        let line = lines.line_of(comment.begin)
+        // `first_comment_line?(comments, index) || inline_comment?(comment)`
+        let first = match previous_line {
+            .Some(previous) => previous + 1 < line
+            .None => true
+        }
+        previous_line = .Some(line)
+        if !first && is_comment_line(source.line_text(line)) { continue }
+        let text = source.text(comment.begin, comment.end)
+        if cop.annotation_offense(text, comment.begin, comment.end, lines) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.annotation_offense(cop: Configured, text: str, comment_begin: u64, comment_end: u64, lines: rn.source.LineIndex) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    let parts = cop.annotation.split(text)?
+    if !parts.is_annotation() { return .None }
+    // `correct?(colon:)`
+    let upcased = rn.cops.util.letter_case.upcase(parts.keyword)
+    if parts.space.is_some() && parts.has_note && parts.keyword == upcased && parts.colon.is_some() == cop.require_colon { return .None }
+    // `bounds`: character offsets from the comment's start.
+    let start = lines.char_offset(comment_begin) + parts.margin
+    let length = parts.keyword.char_count() + (parts.colon ?? 0) + (parts.space ?? 0)
+    let begin = byte_of_char(lines, comment_begin, comment_end, start)
+    let end = byte_of_char(lines, comment_begin, comment_end, start + length)
+    let template = if !parts.has_note {
+        MISSING_NOTE
+    } else if cop.require_colon {
+        MSG_COLON_STYLE
+    } else {
+        MSG_SPACE_STYLE
+    }
+    let message = std.text.replace(template, "%<keyword>s", parts.keyword)
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+    if !parts.has_note { return .Some(move offense) }
+    let replacement = if cop.require_colon { "${upcased}: " } else { "${upcased} " }
+    .Some(offense.corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))]))
+}
+
+/// `Util#comment_line?`: `/^\s*#/` on the comment's source line (one line, so
+/// `^` is its start).
+priv fn is_comment_line(line: str) -> bool {
+    for c in line.chars() {
+        let scalar = c + 0u32
+        if scalar != ' ' && !(scalar >= '\t' && scalar <= '\r') { return scalar == '#' }
+    }
+    false
+}
+
+/// The byte in `begin..=end` at which the `char`th character of the buffer starts
+/// (the first such byte; `end` when it is past the comment).
+priv fn byte_of_char(lines: rn.source.LineIndex, begin: u64, end: u64, char: u64) -> u64 {
+    let (low, high) = (begin, end)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if lines.char_offset(middle) < char { low = middle + 1 } else { high = middle }
+    }
+    low
+}

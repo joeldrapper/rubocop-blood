@@ -1,0 +1,96 @@
+namespace rn.cops.style_multiline_if_then
+
+pub const COP_NAME: str = "Style/MultilineIfThen"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMultilineIfThen), notes: "verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.4 (Parser/Prism) on rails/mastodon/sinatra, edge files (CRLF, BOM, multibyte, tabs, heredoc, comments, Prism borrowed elsif then), acdiff -a/-A" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMultilineIfThen(Box.new(Configured {})))
+}
+
+/// The cop has no options.
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source, file.nodes(), file.config.parser_engine() != "parser_whitequark")
+}
+
+/// `borrows_then`: the Prism translator builds the tree, and gives an `elsif`
+/// without a `then` the one before it.
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, borrows_then: bool) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        let .Some(branch) = Branch.of(nodes.node(id), borrows_then) else { continue }
+        if !branch.is_offense(source) { continue }
+        let (begin, end) = (branch.then.start(), branch.then.end())
+        // `current_offense_locations`: a borrowed `then` is reported once.
+        if offenses.any({ offense => offense.begin == begin && offense.end == end }) { continue }
+        let message = "Do not use `then` for multi-line `${std.text.from_utf8_lossy(branch.keyword.as_slice())}`."
+        let edit = rn.offense.Edit.remove(rn.cops.util.range_help.space_left(source.raw, begin), end)
+        offenses.push(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([move edit]))
+    }
+    move offenses
+}
+
+/// An `if`, `elsif` or `unless` with a `then`.
+@derive(Copy)
+struct Branch {
+    keyword: prism.Location
+    then: prism.Location
+    /// The range of its Parser node.
+    begin: u64
+    end: u64
+    statements: Option<prism.StatementsNode>
+}
+
+priv fn Branch.of(node: prism.Node, borrows_then: bool) -> Option<Branch> {
+    if node.as_unless_node() is .Some(n) {
+        let (keyword, then) = (n.unless_keyword_loc(), n.then_keyword_loc()?)
+        if then.as_slice() != b"then" { return .None }
+        return .Some(Branch { keyword, then, begin: keyword.start(), end: n.end_keyword_loc()?.end(), statements: n.statements() })
+    }
+    let n = node.as_if_node()?
+    let (keyword, then) = (n.if_keyword_loc()?, n.then_keyword_loc()?)
+    // `then?`: the location can also be a ternary's `?`.
+    if then.as_slice() != b"then" { return .None }
+    let (begin, end) = if keyword.as_slice() == b"elsif" { elsif_range(n, borrows_then)? } else { (keyword.start(), n.end_keyword_loc()?.end()) }
+    .Some(Branch { keyword, then, begin, end, statements: n.statements() })
+}
+
+/// The expression of an `elsif`: `condition_map`'s `keyword.join(end_l)`.
+priv fn elsif_range(node: prism.IfNode, borrows_then: bool) -> Option<(u64, u64)> {
+    let keyword = node.if_keyword_loc()?
+    let (begin, end) = last_range(node, keyword, borrows_then)?
+    .Some((std.num.min(keyword.start(), begin), std.num.max(keyword.end(), end)))
+}
+
+/// `end_l`: the last part of an `elsif`.
+priv fn last_range(node: prism.IfNode, keyword: prism.Location, borrows_then: bool) -> Option<(u64, u64)> {
+    if node.subsequent() is .Some(next) {
+        if next.as_if_node() is .Some(clause) { return elsif_range(clause, borrows_then) }
+        let .Some(clause) = next.as_else_node() else { return .Some(range(next.location())) }
+        return match clause.statements() {
+            .Some(statements) => .Some(range(statements.location()))
+            .None => .Some(range(clause.else_keyword_loc()))
+        }
+    }
+    if node.statements() is .Some(statements) { return .Some(range(statements.location())) }
+    // The Parser gem's `loc.begin` is the clause's own `then`.
+    if node.then_keyword_loc() is .Some(then) && (borrows_then || then.start() >= keyword.start()) { return .Some(range(then)) }
+    .Some(range(node.predicate().location()))
+}
+
+priv fn range(location: prism.Location) -> (u64, u64) { (location.start(), location.end()) }
+
+/// `non_modifier_then?` for a `then` the expression contains.
+priv fn Branch.is_offense(branch: Branch, source: rn.source.SourceFile) -> bool {
+    if branch.then.start() < branch.begin || branch.then.end() > branch.end { return false }
+    let lines = source.line_index()
+    if lines.line_of(branch.begin) == lines.line_of(branch.end) { return false }
+    let .Some(statements) = branch.statements else { return true }
+    let .Some(first) = statements.body().first() else { return true }
+    lines.line_of(first.location().start()) != lines.line_of(branch.then.start())
+}

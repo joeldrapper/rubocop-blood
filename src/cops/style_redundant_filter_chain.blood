@@ -1,0 +1,59 @@
+namespace rn.cops.style_redundant_filter_chain
+
+pub const COP_NAME: str = "Style/RedundantFilterChain"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantFilterChain), notes: "Verified vs 1.92.3: 0 diffs copdiff (spec+default/src, 34 offenses), difftest repos+rubocop specs (32), -a/-A repos+minicorpus (64); ActiveSupportExtensionsEnabled false/true x Ruby 2.7/3.3/3.4 x parser_whitequark/parser_prism, Enabled-only .rubocop.yml w/o --only; edges: &., block-pass/anon &, numblock/itblock, heredoc, CRLF, multibyte, comments in chain. Upstream quirk kept: select(&b).any?() -> any?(&b)()." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let active_support = config.is_on_for_all_cops("ActiveSupportExtensionsEnabled")
+    .Ok(.StyleRedundantFilterChain(Box.new(Configured { active_support })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    active_support: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if cop.check(call, file.source.raw.len()) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, len: u64) -> Option<rn.offense.Offense> {
+    let predicate = call.name().as_slice()
+    let preferred = cop.replacement(predicate)?
+    if call.arguments().is_some() || call.block().is_some() { return .None }
+    let filter = call.receiver()?.as_call_node()?
+    if !is_filter(filter) { return .None }
+    let (selector, end) = (filter.message_loc()?, call.message_loc()?.end())
+    let message = "Use `$preferred` instead of `${std.text.from_utf8_lossy(filter.name().as_slice())}.${std.text.from_utf8_lossy(predicate)}`."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, selector.start(), end).corrected_by([
+        rn.offense.Edit.replace(selector.start(), selector.end(), std.bytes.of_str(preferred)),
+        rn.offense.Edit.remove(filter.location().end(), end),
+    ])
+    // The values of `REPLACEMENT_METHODS` are Symbols (the removal is a String).
+    offense.corrector = rn.shapes.symbol_corrector(len, offense.edits, { edit => !edit.replacement.is_empty() })
+    .Some(move offense)
+}
+
+/// `REPLACEMENT_METHODS`, without `RAILS_METHODS` unless Active Support is on.
+priv fn Configured.replacement(cop: Configured, predicate: [u8]) -> Option<view str> from {} {
+    if predicate == b"any?" { return .Some("any?") }
+    if predicate == b"empty?" || predicate == b"none?" { return .Some("none?") }
+    if predicate == b"one?" { return .Some("one?") }
+    if cop.active_support && predicate == b"many?" { return .Some("many?") }
+    if cop.active_support && predicate == b"present?" { return .Some("any?") }
+    .None
+}
+
+/// `select`, `filter` or `find_all` with a literal block, or with a block-pass
+/// as its only argument.
+priv fn is_filter(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    (name == b"select" || name == b"filter" || name == b"find_all") && call.arguments().is_none() && call.block().is_some()
+}

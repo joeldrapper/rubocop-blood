@@ -1,0 +1,141 @@
+namespace rn.cops.style_date_time
+
+pub const COP_NAME: str = "Style/DateTime"
+
+priv const CLASS_MSG: str = "Prefer `Time` over `DateTime`."
+
+priv const COERCION_MSG: str = "Do not use `#to_datetime`."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleDateTime), notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, AllowCoercion false/true/nil/\"no\" (true also on the default and src repos), -a/-A on the repos, the spec mini corpus and edge cases; adversarial inputs (CRLF, Latin-1, Shift_JIS, heredocs, &., numblock/itblock, ::DateTime, op-assign and multiple-assignment targets, which are Parser sends too, historic Date::X second argument)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allow_coercion = options.is_on("AllowCoercion")
+    .Ok(.StyleDateTime(Box.new(Configured { allow_coercion })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    allow_coercion: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(cop.allow_coercion, file.nodes()) }
+
+/// Every kind Parser makes a `send` of. For `a.b += c` that is the reader.
+priv const SEND_KINDS: [prism.Kind; 9] = [
+    .CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode, .IndexOperatorWriteNode, .IndexOrWriteNode,
+    .IndexAndWriteNode, .CallTargetNode, .IndexTargetNode,
+]
+
+priv fn check(allow_coercion: bool, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(SEND_KINDS) {
+        let .Some(send) = send_of(nodes.node(id)) else { continue }
+        let coercion = send.is_to_datetime()
+        if !send.is_on_date_time() && (!coercion || allow_coercion) { continue }
+        if send.is_historic_date() { continue }
+        let begin = send.receiver.location().start()
+        let end = send.end()
+        if offenses.any({ offense => offense.begin == begin && offense.end == end }) { continue }
+        offenses.push(if coercion {
+            rn.offense.Offense.new(COP_NAME, COERCION_MSG.clone(), begin, end)
+        } else {
+            let name = rn.shapes.const_name_loc(send.receiver)
+            rn.offense.Offense.new(COP_NAME, CLASS_MSG.clone(), begin, end).corrected_by([rn.offense.Edit.replace(name.start(), name.end(), b"Time".to_vec())])
+        })
+    }
+    move offenses
+}
+
+/// The parts of a Parser `send`/`csend` the matchers read. One without a
+/// receiver matches neither.
+@derive(Copy)
+priv struct Send {
+    node: prism.Node
+    receiver: prism.Node
+    /// Whether it calls `to_datetime`.
+    is_named_to_datetime: bool
+    arguments: Option<prism.ArgumentsNode>
+    has_block_argument: bool
+}
+
+priv fn send_of(node: prism.Node) -> Option<Send> {
+    if node.as_call_node() is .Some(call) {
+        let receiver = call.receiver()?
+        let has_block_argument = call.block() is .Some(block) && block.kind() == .BlockArgumentNode
+        return .Some(Send { node, receiver, is_named_to_datetime: call.name().as_slice() == b"to_datetime", arguments: call.arguments(), has_block_argument })
+    }
+    if node.as_call_target_node() is .Some(target) { return reader(node, .Some(target.receiver()), target.name()) }
+    if node.as_call_operator_write_node() is .Some(write) { return reader(node, write.receiver(), write.read_name()) }
+    if node.as_call_or_write_node() is .Some(write) { return reader(node, write.receiver(), write.read_name()) }
+    if node.as_call_and_write_node() is .Some(write) { return reader(node, write.receiver(), write.read_name()) }
+    // An index is `[]` or `[]=`, never `to_datetime`.
+    let send = Send { node, receiver: index_receiver(node)?, is_named_to_datetime: false, arguments: .None, has_block_argument: false }
+    if node.as_index_target_node() is .Some(target) {
+        send.arguments = target.arguments()
+        send.has_block_argument = target.block().is_some()
+    } else if node.as_index_operator_write_node() is .Some(write) {
+        send.arguments = write.arguments()
+        send.has_block_argument = write.block().is_some()
+    } else if node.as_index_or_write_node() is .Some(write) {
+        send.arguments = write.arguments()
+        send.has_block_argument = write.block().is_some()
+    } else if node.as_index_and_write_node() is .Some(write) {
+        send.arguments = write.arguments()
+        send.has_block_argument = write.block().is_some()
+    }
+    .Some(send)
+}
+
+priv fn index_receiver(node: prism.Node) -> Option<prism.Node> {
+    if node.as_index_target_node() is .Some(target) { return .Some(target.receiver()) }
+    if node.as_index_operator_write_node() is .Some(write) { return write.receiver() }
+    if node.as_index_or_write_node() is .Some(write) { return write.receiver() }
+    node.as_index_and_write_node()?.receiver()
+}
+
+priv fn reader(node: prism.Node, receiver: Option<prism.Node>, name: prism.ConstantId) -> Option<Send> {
+    .Some(Send { node, receiver: receiver?, is_named_to_datetime: name.as_slice() == b"to_datetime", arguments: .None, has_block_argument: false })
+}
+
+/// `(call !nil? :to_datetime)`.
+priv fn Send.is_to_datetime(send: Send) -> bool { send.is_named_to_datetime && send.arguments.is_none() && !send.has_block_argument }
+
+/// `(call (const {nil? (cbase)} :DateTime) ...)`.
+priv fn Send.is_on_date_time(send: Send) -> bool { rn.shapes.is_global_const(send.receiver, [b"DateTime"]) }
+
+/// `(call _ _ _ (const (const {nil? (cbase)} :Date) _))`.
+priv fn Send.is_historic_date(send: Send) -> bool {
+    let .Some(arguments) = send.arguments else { return false }
+    let list = arguments.arguments()
+    if send.has_block_argument || list.len() != 2 { return false }
+    if list.at(1).as_constant_path_node() is .Some(path) && path.parent() is .Some(parent) {
+        return rn.shapes.is_global_const(parent, [b"Date"])
+    }
+    false
+}
+
+/// Where the `send` ends: before a literal block or an assignment's operator.
+priv fn Send.end(send: Send) -> u64 {
+    let node = send.node
+    if node.as_call_node() is .Some(call) { return rn.shapes.send_range(call).1 }
+    let last = selector_or_bracket(node)
+    match last {
+        .Some(location) => location.end()
+        .None => send.receiver.location().start()
+    }
+}
+
+/// The method name of an attribute's target, or an index's closing bracket.
+priv fn selector_or_bracket(node: prism.Node) -> Option<prism.Location> {
+    if node.as_call_target_node() is .Some(target) { return .Some(target.message_loc()) }
+    if node.as_call_operator_write_node() is .Some(write) { return write.message_loc() }
+    if node.as_call_or_write_node() is .Some(write) { return write.message_loc() }
+    if node.as_call_and_write_node() is .Some(write) { return write.message_loc() }
+    if node.as_index_target_node() is .Some(target) { return .Some(target.closing_loc()) }
+    if node.as_index_operator_write_node() is .Some(write) { return .Some(write.closing_loc()) }
+    if node.as_index_or_write_node() is .Some(write) { return .Some(write.closing_loc()) }
+    .Some(node.as_index_and_write_node()?.closing_loc())
+}

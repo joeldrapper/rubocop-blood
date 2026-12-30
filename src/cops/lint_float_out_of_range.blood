@@ -1,0 +1,148 @@
+namespace rn.cops.lint_float_out_of_range
+
+pub const COP_NAME: str = "Lint/FloatOutOfRange"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintFloatOutOfRange), notes: "0 diffs: spec corpus, 5 repos (own + default config), stress files under parser_whitequark and parser_prism (Ruby's Float() digit truncation reproduced, fuzzed against Ruby 3.3). No options, no autocorrect." }
+
+pub const MSG: str = "Float out of range."
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintFloatOutOfRange(Box.new(Configured {
+        prism: config.parser_engine() == "parser_prism",
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Prism computes the values itself; the Parser gem calls `Float()`.
+    prism: bool
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.FloatNode) {
+        let .Some(float) = nodes.node(id).as_float_node() else { continue }
+        let range = float.location()
+        let source = range.as_slice()
+        if is_small(source) || !cop.is_out_of_range(float.value(), source) { continue }
+        // A `complex` is no `float`.
+        if nodes.parent_node(id) is .Some(parent) && parent.kind() == .ImaginaryNode { continue }
+        let begin = range.start()
+        if cop.whitequark && rn.cops.util.folded_sign.above(nodes, id) is .Some(sign) { begin = sign.location().start() }
+        offenses.push(rn.offense.Offense.warning(COP_NAME, MSG.clone(), begin, range.end()))
+    }
+    move offenses
+}
+
+/// Too short to be out of range, or for Ruby to drop any of it: no exponent
+/// and no more characters than [MANTISSA].
+priv fn is_small(source: [u8]) -> bool {
+    source.len() <= MANTISSA && !std.slice.any(source, { byte => byte == 'e' || byte == 'E' })
+}
+
+priv fn Configured.is_out_of_range(cop: Configured, parsed: f64, source: [u8]) -> bool {
+    let unsigned = if source[0] == '-' || source[0] == '+' { source[1..] } else { source }
+    let value = if cop.prism { parsed } else { ruby_float(unsigned) }
+    value.is_infinite() || (value == 0.0 && std.slice.any(source, { byte => byte >= '1' && byte <= '9' }))
+}
+
+/// `DBL_DIG * 4` in Ruby's `object.c` and `dtoa.c`: how much of a mantissa counts.
+const MANTISSA: u64 = 60
+
+/// Ruby's `Float(literal)` (`rb_cstr_to_dbl_raise`) for a float literal without a
+/// sign. `strtod` stops at an underscore; then Ruby copies the literal without
+/// underscores into `char buf[DBL_DIG * 4 + 10]`, keeping only 60 characters of the
+/// mantissa, and starts again.
+priv fn ruby_float(literal: [u8]) -> f64 {
+    let underscore = std.bytes.find_byte(literal, 0, literal.len(), '_')
+    if underscore == literal.len() { return ruby_strtod(literal) }
+    let buffer: Vec<u8> = []
+    let i = copy_zeros(literal, 0, mut buffer)
+    while i < underscore && buffer.len() < MANTISSA {
+        buffer.push(literal[i])
+        i += 1
+    }
+    let room = MANTISSA
+    while i < literal.len() {
+        let byte = literal[i]
+        i += 1
+        if room == MANTISSA && (byte == 'e' || byte == 'E') {
+            room = MANTISSA + 9
+            buffer.push(byte)
+            if at(literal, i) == '+' || at(literal, i) == '-' {
+                buffer.push(literal[i])
+                i += 1
+            }
+            i = copy_zeros(literal, i, mut buffer)
+        } else if byte != '_' && buffer.len() < room {
+            buffer.push(byte)
+        }
+    }
+    ruby_strtod(buffer)
+}
+
+/// Copies the zeros from `i` on as one, and returns where they end.
+priv fn copy_zeros(literal: [u8], i: u64, mut buffer: Vec<u8>) -> u64 {
+    let end = skip_zeros(literal, i)
+    if end > i { buffer.push('0') }
+    end
+}
+
+/// Ruby's `ruby_strtod` (`missing/dtoa.c`) on a decimal number, up to any
+/// underscore. Fraction digits after the first 61 significant ones are ignored,
+/// and the exponent is capped at 19999.
+priv fn ruby_strtod(text: [u8]) -> f64 {
+    let digits: Vec<u8> = []
+    let i = skip_zeros(text, 0)
+    while std.text.is_ascii_digit(at(text, i)) {
+        digits.push(text[i])
+        i += 1
+    }
+    // How many of `digits` follow the point.
+    let fraction: i64 = 0
+    if at(text, i) == '.' {
+        // Zeros count once a digit follows them.
+        let zeros: i64 = 0
+        i += 1
+        while std.text.is_ascii_digit(at(text, i)) {
+            let digit = text[i]
+            i += 1
+            if digit == '0' || digits.len() > MANTISSA {
+                zeros += 1
+                continue
+            }
+            if !digits.is_empty() { for _ in 0..zeros { digits.push('0') } }
+            digits.push(digit)
+            fraction += zeros + 1
+            zeros = 0
+        }
+    }
+    if digits.is_empty() { return 0.0 }
+    std.num.parse_f64("${std.text.from_utf8_lossy(digits)}e${exponent(text, i) - fraction}") catch { _ => 0.0 }
+}
+
+/// The value of the exponent at `i`, if there is one.
+priv fn exponent(text: [u8], i: u64) -> i64 {
+    if at(text, i) != 'e' && at(text, i) != 'E' { return 0 }
+    let i = i + 1
+    let negative = at(text, i) == '-'
+    if negative || at(text, i) == '+' { i += 1 }
+    let value: i64 = 0
+    i = skip_zeros(text, i)
+    while std.text.is_ascii_digit(at(text, i)) {
+        value = std.num.min(value * 10 + (text[i] - '0').to_i64(), 19999)
+        i += 1
+    }
+    if negative { -value } else { value }
+}
+
+priv fn skip_zeros(text: [u8], i: u64) -> u64 {
+    let i = i
+    while at(text, i) == '0' { i += 1 }
+    i
+}
+
+priv fn at(text: [u8], i: u64) -> u8 { if i < text.len() { text[i] } else { 0 } }

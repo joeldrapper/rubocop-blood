@@ -1,0 +1,91 @@
+namespace rn.cops.style_negated_if.negative_conditional
+
+/// `EnforcedStyle` (`both`, `prefix`, `postfix`). A style the cop's
+/// `SupportedStyles` lists but the cop does not know makes
+/// `correct_style?` false for every node, as `both` does.
+@derive(Copy, Eq)
+pub enum Style {
+    Both
+    Prefix
+    Postfix
+}
+
+pub fn Style.of(options: rn.config.config.CopConfig) -> Result<Style, str> {
+    match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "prefix" => .Ok(.Prefix)
+        "postfix" => .Ok(.Postfix)
+        _ => .Ok(.Both)
+    }
+}
+
+/// Whether `correct_style?` is false, so that the node is looked at.
+pub fn Style.checks(style: Style, is_modifier: bool) -> bool {
+    match style {
+        .Prefix => !is_modifier
+        .Postfix => is_modifier
+        .Both => true
+    }
+}
+
+/// `check_negative_conditional` for the statement at `range`, led by
+/// `keyword`: its offense, or the exception upstream raises.
+pub fn check(cop: str, source: rn.source.SourceFile, range: prism.Location, keyword: prism.Location, inverse: str, condition: prism.Node, has_else: bool) -> Result<Option<rn.offense.Offense>, rn.cops.CopError> {
+    let innermost = match innermost_condition(condition) {
+        .Condition(node) => node
+        .Empty => return .Ok(.None)
+        .Nil => return .Err(begin_type_error(cop, source, range.start()))
+    }
+    let .Some(call) = single_negative(innermost) else { return .Ok(.None) }
+    if has_else { return .Ok(.None) }
+    // `ConditionCorrector.correct_negative_condition`
+    let positive: Vec<u8> = []
+    if call.receiver() is .Some(receiver) { source.buffer_bytes(receiver.location().start(), receiver.location().end(), mut positive) }
+    let edits: Vec<rn.offense.Edit> = [
+        rn.offense.Edit.replace(keyword.start(), keyword.end(), std.bytes.of_str(inverse)),
+        rn.offense.Edit.replace(call.location().start(), call.location().end(), move positive),
+    ]
+    let message = "Favor `${inverse}` over `${std.text.from_utf8_lossy(keyword.as_slice())}` for negative conditions."
+    .Ok(.Some(rn.offense.Offense.new(cop, move message, range.start(), range.end()).corrected_by(move edits)))
+}
+
+enum Innermost {
+    Condition(prism.Node)
+    /// `empty_condition?`: `()`.
+    Empty
+    /// Empty parentheses inside others.
+    Nil
+}
+
+/// `condition = condition.children.last while condition.begin_type?`.
+priv fn innermost_condition(condition: prism.Node) -> Innermost {
+    if condition.as_parentheses_node() is .Some(parens) && parens.body().is_none() { return .Empty }
+    let node = condition
+    while node.as_parentheses_node() is .Some(parens) {
+        let .Some(last) = last_child(parens) else { return .Nil }
+        node = last
+    }
+    .Condition(node)
+}
+
+priv fn last_child(parens: prism.ParenthesesNode) -> Option<prism.Node> {
+    let body = parens.body()?
+    if body.as_statements_node() is .Some(statements) { statements.body().last() } else { .Some(body) }
+}
+
+/// `(send !(send _ :!) :!)`.
+priv fn single_negative(node: prism.Node) -> Option<prism.CallNode> {
+    let call = bare_not(node)?
+    if call.receiver() is .Some(receiver) && bare_not(receiver).is_some() { .None } else { .Some(call) }
+}
+
+/// `(send _ :!)`: a `!` send with no arguments, not `&.` nor a block.
+priv fn bare_not(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() == b"!" && !call.is_safe_navigation() && call.arguments().is_none() && call.block().is_none() { .Some(call) } else { .None }
+}
+
+/// `begin_type?` on the `nil` in nested empty parentheses.
+priv fn begin_type_error(cop: str, source: rn.source.SourceFile, begin: u64) -> rn.cops.CopError {
+    let (line, column) = source.line_index().line_col(begin)
+    rn.cops.CopError { cop: cop.clone(), line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `begin_type?' for nil" }
+}

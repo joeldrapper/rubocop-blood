@@ -1,0 +1,106 @@
+namespace rn.cops.style_empty_else
+
+pub const COP_NAME: str = "Style/EmptyElse"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleEmptyElse), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (89), 10 real-world runs (148), default repos x EnforcedStyle empty/nil, AllowComments, nil+AllowComments, Style/MissingElse both/if/case, SafeAutoCorrect false; scratch edge cases (unless/elsif/case-in/ternary/modifier, =begin, comment lines, MissingElse pending/department-disabled), ISO-8859-1/Shift_JIS LF/CRLF; difftest -a/-A rails/mastodon/discourse and spec corpus -A" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let (flags_empty, flags_nil) = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "empty" => (true, false)
+        "nil" => (false, true)
+        "both" => (true, true)
+        name => return .Err("unsupported EnforcedStyle ${name}")
+    }
+    let missing = missing_else_style(config)?
+    .Ok(.StyleEmptyElse(Box.new(Configured {
+        flags_empty,
+        flags_nil,
+        allow_comments: options.is_on("AllowComments"),
+        keeps_if_else: missing == "if" || missing == "both",
+        keeps_case_else: missing == "case" || missing == "both",
+        safe: options.corrects_safely(),
+    })))
+}
+
+/// `missing_else_style`: the style of an enabled `Style/MissingElse`, else empty.
+priv fn missing_else_style(config: rn.config.config.Config) -> Result<str, str> {
+    let .Some(missing) = config.for_cop("Style/MissingElse") else { return .Ok("") }
+    if !missing.enabled().truthy() { return .Ok("") }
+    match missing.get("EnforcedStyle") {
+        .None => .Ok("")
+        .Some(.Nil) => .Ok("")
+        .Some(.Str(style)) => .Ok(style.clone())
+        .Some(value) => .Err("unsupported MissingElse style ${value.inspect()}")
+    }
+}
+
+@derive(Copy)
+pub struct Configured {
+    flags_empty: bool
+    /// Whether `else; nil` is an offense.
+    flags_nil: bool
+    allow_comments: bool
+    /// `autocorrect_forbidden?`: `Style/MissingElse` would ask for the `else` of
+    /// an `if` or `case` again.
+    keeps_if_else: bool
+    keeps_case_else: bool
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ElseNode) {
+        let .Some(clause) = nodes.node(id).as_else_node() else { continue }
+        if !cop.is_flagged(clause.statements()) { continue }
+        let .Some(owner) = Owner.of(nodes, clause) else { continue }
+        let has_comment = rn.cops.mixins.comments_help.contains_comment(file.parse, owner.first_else, owner.end)
+        if has_comment && cop.allow_comments { continue }
+        let keyword = clause.else_keyword_loc()
+        let offense = rn.offense.Offense.new(COP_NAME, "Redundant `else`-clause.", keyword.start(), keyword.end())
+        let is_kept = if owner.is_case { cop.keeps_case_else } else { cop.keeps_if_else }
+        if !has_comment && !is_kept { offense = offense.corrected_by([rn.offense.Edit.remove(keyword.start(), owner.end_keyword)]) }
+        offense.correction_safe = cop.safe
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+priv fn Configured.is_flagged(cop: Configured, statements: Option<prism.StatementsNode>) -> bool {
+    let .Some(statements) = statements else { return cop.flags_empty }
+    let body = statements.body()
+    if body.is_empty() { return cop.flags_empty }
+    cop.flags_nil && body.len() == 1 && body.at(0).kind() == .NilNode
+}
+
+/// The `if`, `unless` or `case` that an `else` belongs to: for one after an
+/// `elsif`, the `if` that starts the chain.
+@derive(Copy)
+struct Owner {
+    is_case: bool
+    /// Its own `else` or first `elsif`, where `comment_in_else?` starts looking.
+    first_else: u64
+    end_keyword: u64
+    end: u64
+}
+
+priv fn Owner.of(nodes: rn.cops.nodes.NodeIndex, clause: prism.ElseNode) -> Option<Owner> {
+    let first_else = clause.as_node()
+    let node = nodes.parent_node(first_else.index())?
+    while node.as_if_node() is .Some(branch) && branch.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif" {
+        first_else = node
+        node = nodes.parent_node(node.index())?
+    }
+    let end_keyword = if node.as_if_node() is .Some(owner) {
+        // A ternary has no keyword.
+        owner.if_keyword_loc()?
+        owner.end_keyword_loc()?
+    } else if node.as_unless_node() is .Some(owner) {
+        owner.end_keyword_loc()?
+    } else {
+        node.as_case_node()?.end_keyword_loc()
+    }
+    .Some(Owner { is_case: node.kind() == .CaseNode, first_else: first_else.location().start(), end_keyword: end_keyword.start(), end: node.location().end() })
+}

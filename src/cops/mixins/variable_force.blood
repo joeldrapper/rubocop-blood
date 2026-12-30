@@ -1,0 +1,556 @@
+/// Upstream's `VariableForce`: a walk of a file's Parser-shaped tree
+/// (variable_force/tree.blood) that records every local variable with its
+/// assignments and references. Upstream calls the cops that join it as it goes;
+/// here they read the finished record, which holds what each hook would have
+/// seen, since nothing about a scope changes once the force has left it.
+namespace rn.cops.mixins.variable_force
+
+pub struct VariableForce {
+    pub tree: view Tree
+    pub scopes: Vec<Scope>
+    /// In the order they were declared.
+    pub variables: Vec<Variable>
+    /// The scopes in the order the force left them (`after_leaving_scope`).
+    pub left: Vec<u64>
+    /// `VariableTable#scope_stack`.
+    priv stack: Vec<u64>
+}
+
+/// `VariableForce::Scope`.
+pub struct Scope {
+    /// The node that opens it, or the root of a file that is none
+    /// (`naked_top_level?`).
+    pub node: u64
+    pub variables: Vec<u64>
+    /// How many variables the file had declared when the force left it.
+    priv declared: u64
+}
+
+/// `VariableForce::Variable`.
+pub struct Variable {
+    pub name: [u8]
+    pub declaration: u64
+    pub declared_in: u64
+    /// The variable of the same name in reach when this one was declared.
+    pub shadowed: Option<u64>
+    pub assignments: Vec<Assignment>
+    pub references: Vec<Reference>
+    pub captured_by_block: bool
+}
+
+/// `VariableForce::Assignment`: an `lvasgn`, or a `match_with_lvasgn`.
+@derive(Copy)
+pub struct Assignment {
+    pub node: u64
+    pub referenced: bool = false
+    priv reassigned: bool = false
+}
+
+/// `VariableForce::Reference`: an `lvar`, an operator assignment, or a `zsuper`
+/// or `binding`, which read every variable in reach.
+@derive(Copy)
+pub struct Reference {
+    pub node: u64
+    /// It may read what one of the assignments wrote.
+    pub reads_assignment: bool = false
+}
+
+/// `investigate`.
+pub fn VariableForce.of(tree: view Tree) -> VariableForce needs { std.sys.Env } {
+    let force = VariableForce { tree, scopes: [], variables: [], left: [], stack: [] }
+    if tree.root() is .Some(root) {
+        force.enter(root)
+        force.visit(tree, root)
+        force.leave()
+    }
+    move force
+}
+
+// ---- the cops that share it ----
+
+/// The cops that join upstream's force, in registry order. Upstream runs one
+/// force for those in a team (per `Commissioner`: under `-a`/`-A` the correcting
+/// cops and the others get one each), so an exception in one cop's hook stops
+/// it for all. The runner keeps them together, all native or all in the bridge,
+/// and tells each native one which share its force
+/// ([rn.cops.FileContext.force_cops]).
+pub const JOINING_COPS: [str; 8] = [
+    "Lint/ShadowedArgument",
+    "Lint/ShadowingOuterLocalVariable",
+    "Lint/UnderscorePrefixedVariableName",
+    "Lint/UnusedBlockArgument",
+    "Lint/UnusedMethodArgument",
+    "Lint/UselessAssignment",
+    "Style/InfiniteLoop",
+    "Style/MapIntoArray",
+]
+
+/// The scopes `cop` hears that the force left: all of them, unless
+/// `Lint/UselessAssignment` stops it.
+pub fn VariableForce.left_for(force: VariableForce, cop: str, file: rn.cops.FileContext) -> [u64] from { force } needs { rn.cops.Report, std.sys.Env } {
+    force.left_by(stop_for(force, cop, file))
+}
+
+fn VariableForce.left_by(force: VariableForce, stop: Option<Stop>) -> [u64] from { force } {
+    match stop {
+        .Some(stop) => force.left[..if stop.heard { stop.leaving } else { stop.leaving - 1 }]
+        .None => force.left
+    }
+}
+
+/// The variables `cop` hears declared, likewise.
+pub fn VariableForce.declared_for(force: VariableForce, cop: str, file: rn.cops.FileContext) -> [Variable] from { force } needs { rn.cops.Report, std.sys.Env } {
+    force.declared_by(stop_for(force, cop, file))
+}
+
+fn VariableForce.declared_by(force: VariableForce, stop: Option<Stop>) -> [Variable] from { force } {
+    match stop {
+        .Some(stop) => force.variables[..force.scopes[force.left[stop.leaving - 1]].declared]
+        .None => force.variables
+    }
+}
+
+/// The force stops while telling the cops it leaves a scope, the `leaving`-th.
+/// The cops of the team up to the raising one have heard of that scope.
+@derive(Copy)
+struct Stop { leaving: u64, heard: bool }
+
+/// Where `Lint/UselessAssignment`'s `NoMethodError` (a `Force::HookError`)
+/// stops the force for `cop`, if both are in the team.
+priv fn stop_for(force: VariableForce, cop: str, file: rn.cops.FileContext) -> Option<Stop> needs { rn.cops.Report, std.sys.Env } {
+    let own = position(file.force_cops, cop)?
+    let raiser = position(file.force_cops, rn.cops.lint_useless_assignment.COP_NAME)?
+    let leaving: Option<u64> = .None
+    if rn.cops.Report.force_abort() is .Some(known) {
+        leaving = known
+    } else {
+        leaving = rn.cops.lint_useless_assignment.raising_scope(force, file)
+        rn.cops.Report.set_force_abort(leaving)
+    }
+    .Some(Stop { leaving: leaving?, heard: own <= raiser })
+}
+
+priv fn position(names: [str], name: str) -> Option<u64> { names.find_index { n => n == name } }
+
+// ---- scopes ----
+
+priv fn VariableForce.enter(mut force: VariableForce, node: u64) {
+    force.stack.push(force.scopes.len())
+    force.scopes.push(Scope { node, variables: [], declared: 0 })
+}
+
+priv fn VariableForce.leave(mut force: VariableForce) {
+    let .Some(scope_id) = force.stack.try_pop() else { return }
+    force.scopes[scope_id].declared = force.variables.len()
+    force.left.push(scope_id)
+}
+
+/// `Scope#body_node`.
+pub fn VariableForce.body_of(force: VariableForce, scope_id: u64) -> Option<u64> {
+    let node = force.scopes[scope_id].node
+    match force.tree.kind(node) {
+        .Module | .Sclass => force.tree.child(node, 1)
+        .Def | .Class | .Block | .Numblock | .Itblock => force.tree.child(node, 2)
+        .Defs => force.tree.child(node, 3)
+        _ => .Some(node)
+    }
+}
+
+/// `Scope#each_node`, preorder: a scope inside this one adds only the children
+/// that are outside its own body, such as a block's call.
+pub fn VariableForce.nodes_of(force: VariableForce, scope_id: u64) -> Vec<u64> {
+    let node = force.scopes[scope_id].node
+    let out: Vec<u64> = []
+    let from: u32 = 0
+    if force.tree.kind(node).is_scope() { from = force.tree.kind(node).outer_children() } else { out.push(node) }
+    collect(force.tree, node, from, 0xffffffff, mut out)
+    move out
+}
+
+/// The children of `n` in slots `from..to`, with what each brings along.
+priv fn collect(tree: Tree, n: u64, from: u32, to: u32, mut out: Vec<u64>) {
+    let child = n + 1
+    while child < tree.end(n) {
+        let slot = tree.nodes[child].slot
+        if slot >= from && slot < to {
+            out.push(child)
+            let kind = tree.kind(child)
+            collect(tree, child, 0, if kind.is_scope() { kind.outer_children() } else { 0xffffffff }, mut out)
+        }
+        child = tree.end(child)
+    }
+}
+
+// ---- variables ----
+
+priv fn VariableForce.declare(mut force: VariableForce, name: [u8], declaration: u64, shadowed: Option<u64>) {
+    let id = force.variables.len()
+    let declared_in = force.stack[force.stack.len() - 1]
+    force.variables.push(Variable { name, declaration, declared_in, shadowed, assignments: [], references: [], captured_by_block: false })
+    // A second `_` in one parameter list takes the first one's place.
+    if shadowed is .Some(old) && force.variables[old].declared_in == declared_in {
+        for i in 0..force.scopes[declared_in].variables.len() {
+            if force.scopes[declared_in].variables[i] == old { force.scopes[declared_in].variables[i] = id }
+        }
+    } else {
+        force.scopes[declared_in].variables.push(id)
+    }
+}
+
+/// Declares what an assignment writes, unless it is in reach already.
+priv fn VariableForce.declare_target(mut force: VariableForce, name: [u8], node: u64) {
+    if force.find(name).is_none() { force.declare(name, node, .None) }
+}
+
+/// `VariableTable#find_variable`: blocks see the variables around them.
+priv fn VariableForce.find(force: VariableForce, name: [u8]) -> Option<u64> {
+    let at = force.stack.len()
+    while at > 0 {
+        at -= 1
+        for id in force.scopes[force.stack[at]].variables {
+            if force.variables[id].name == name { return .Some(id) }
+        }
+        if !force.tree.kind(force.scopes[force.stack[at]].node).is_block() { return .None }
+    }
+    .None
+}
+
+/// `VariableTable#accessible_variables`.
+priv fn VariableForce.accessible(force: VariableForce) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = force.stack.len()
+    while at > 0 {
+        at -= 1
+        for id in force.scopes[force.stack[at]].variables { out.push(id) }
+        if !force.tree.kind(force.scopes[force.stack[at]].node).is_block() { break }
+    }
+    move out
+}
+
+/// `mark_variable_as_captured_by_block_if_so`. Scopes are the same when their
+/// nodes are, as when a file is a single block.
+priv fn VariableForce.note_capture(mut force: VariableForce, id: u64) {
+    let node = force.scopes[force.stack[force.stack.len() - 1]].node
+    if force.tree.kind(node).is_block() && force.scopes[force.variables[id].declared_in].node != node {
+        force.variables[id].captured_by_block = true
+    }
+}
+
+/// `Variable#assign`.
+priv fn VariableForce.assign(mut force: VariableForce, name: [u8], node: u64) {
+    let .Some(id) = force.find(name) else { return }
+    force.note_capture(id)
+    let count = force.variables[id].assignments.len()
+    // `mark_last_as_reassigned!`
+    if count > 0 && !force.variables[id].captured_by_block {
+        let last = force.variables[id].assignments[count - 1]
+        if !last.referenced && force.tree.branch(last.node) == force.tree.branch(node) {
+            force.variables[id].assignments[count - 1].reassigned = true
+        }
+    }
+    force.variables[id].assignments.push(Assignment { node })
+}
+
+priv fn VariableForce.reference(mut force: VariableForce, name: [u8], node: u64) {
+    let .Some(id) = force.find(name) else { return }
+    force.note_capture(id)
+    force.refer(force.tree, id, node)
+}
+
+/// `Variable#reference!`: marks the assignments whose value the reference may
+/// read, from the last back to one that always runs before it.
+priv fn VariableForce.refer(mut force: VariableForce, tree: view Tree, id: u64, node: u64) {
+    let here = tree.branch(node)
+    let reads_assignment = false
+    let consumed: Vec<u64> = []
+    let at = force.variables[id].assignments.len()
+    while at > 0 {
+        at -= 1
+        let assigned = force.variables[id].assignments[at].node
+        let branch = tree.branch(assigned)
+        if branch is .Some(b) && consumed.contains(b) { continue }
+        let may_read = !tree.exclusive(branch, here)
+        if may_read {
+            force.variables[id].assignments[at].referenced = true
+            reads_assignment = true
+        }
+        if in_modified_body(tree, assigned, node) { continue }
+        let .Some(b) = branch else { break }
+        if branch == here { break }
+        if !tree.may_run_incompletely(b) && !exception_may_reach(tree, b, node) { consumed.push(b) }
+    }
+    force.variables[id].references.push(Reference { node, reads_assignment })
+}
+
+/// `in_modifier_conditional?`: an assignment in the condition of a modifier
+/// `if`, `while` or `until` whose body holds the reference, which comes first
+/// in the source.
+priv fn in_modified_body(tree: Tree, assigned: u64, reference: u64) -> bool {
+    if !tree.nodes[assigned].under_modifier { return false }
+    let conditional = tree.ancestor(assigned) { n => tree.nodes[n].modifier && tree.covers(n + 1, assigned) }
+    let .Some(n) = conditional else { return false }
+    tree.covers(n, reference) && !tree.covers(n + 1, reference)
+}
+
+/// Whether an exception in a `rescue` or `ensure` body around `branch` may lead
+/// to the reference with the branch only partly run.
+priv fn exception_may_reach(tree: Tree, branch: u64, reference: u64) -> bool {
+    let outer = tree.outer_branch(branch)
+    while outer is .Some(b) {
+        let control = tree.nodes[b].parent.to_u64()
+        if tree.may_run_incompletely(b) && !tree.covers(b, reference) && (tree.kind(control) == .Rescue || tree.covers(control, reference)) { return true }
+        outer = tree.outer_branch(b)
+    }
+    false
+}
+
+// ---- predicates ----
+
+/// `Assignment#used?`.
+pub fn Variable.uses(variable: Variable, assignment: Assignment) -> bool {
+    assignment.referenced || !assignment.reassigned && variable.captured_by_block && variable.is_referenced()
+}
+
+/// `Variable#referenced?`.
+pub fn Variable.is_referenced(variable: Variable) -> bool { !variable.references.is_empty() }
+
+/// `Variable#should_be_unused?`.
+pub fn Variable.should_be_unused(variable: Variable) -> bool { variable.name.starts_with(b"_") }
+
+/// `Variable#method_argument?`.
+pub fn VariableForce.is_method_argument(force: VariableForce, variable: Variable) -> bool {
+    force.tree.kind(variable.declaration).is_argument() && force.scope_kind(variable).is_def()
+}
+
+/// `Variable#block_argument?`: not for a `numblock` or `itblock`.
+pub fn VariableForce.is_block_argument(force: VariableForce, variable: Variable) -> bool {
+    force.tree.kind(variable.declaration).is_argument() && force.scope_kind(variable) == .Block
+}
+
+priv fn VariableForce.scope_kind(force: VariableForce, variable: Variable) -> Kind { force.tree.kind(force.scopes[variable.declared_in].node) }
+
+/// `Variable#keyword_argument?`.
+pub fn VariableForce.is_keyword_argument(force: VariableForce, variable: Variable) -> bool {
+    force.tree.kind(variable.declaration) is .Kwarg | .Kwoptarg
+}
+
+/// `Reference#explicit?`: not a `zsuper` or `binding`.
+pub fn VariableForce.is_explicit(force: VariableForce, reference: Reference) -> bool { !(force.tree.kind(reference.node) is .Zsuper | .Send) }
+
+/// `Assignment#exception_assignment?`: `rescue => name`.
+pub fn Tree.is_exception_assignment(tree: Tree, n: u64) -> bool { tree.slot(n) == 1 && tree.parent_is(n, .Resbody) }
+
+/// `Assignment#meta_assignment_node`: the operator, multiple, rest or `for`
+/// assignment that `n` is a target of.
+pub fn Tree.meta_assignment(tree: Tree, n: u64) -> Option<u64> {
+    let parent = tree.parent(n)?
+    match tree.kind(parent) {
+        .OpAsgn | .OrAsgn | .AndAsgn => if tree.slot(n) == 0 { .Some(parent) } else { .None }
+        .Splat => .Some(tree.multiple_assignment(tree.parent(parent)) ?? parent)
+        .Mlhs => if tree.parent_is(parent, .For) { tree.parent(parent) } else { tree.multiple_assignment(.Some(parent)) }
+        .For => .Some(parent)
+        _ => .None
+    }
+}
+
+/// The `masgn` around an `mlhs`, through any it is nested in directly.
+priv fn Tree.multiple_assignment(tree: Tree, mlhs: Option<u64>) -> Option<u64> {
+    let n = mlhs?
+    if tree.kind(n) != .Mlhs { return .None }
+    while tree.kind(n) == .Mlhs { n = tree.parent(n)? }
+    if tree.kind(n) == .Masgn { .Some(n) } else { .None }
+}
+
+// ---- the walk ----
+
+priv fn VariableForce.visit(mut force: VariableForce, tree: view Tree, n: u64) needs { std.sys.Env } {
+    let name = tree.name(n)
+    match tree.kind(n) {
+        .Lvar => force.reference(name, n)
+        .Lvasgn => {
+            force.declare_target(name, n)
+            force.visit_children(tree, n)
+            force.assign(name, n)
+        }
+        .OpAsgn | .OrAsgn | .AndAsgn => force.visit_operator_assignment(tree, n)
+        .Masgn => {
+            force.visit_child(tree, n, 1)
+            force.visit_child(tree, n, 0)
+        }
+        .MatchWithLvasgn => force.visit_named_captures(tree, n)
+        .MatchVar => force.declare_target(name, n)
+        .Arg | .Optarg | .Restarg | .Kwarg | .Kwoptarg | .Kwrestarg | .Blockarg | .Shadowarg => {
+            if !name.is_empty() { force.declare(name, n, force.find(name)) }
+            force.visit_children(tree, n)
+        }
+        .Send => {
+            if name == b"binding" && passes_nothing(tree, n) {
+                for id in force.accessible() { force.refer(tree, id, n) }
+            }
+            force.visit_children(tree, n)
+        }
+        .Zsuper => for id in force.accessible() {
+            if force.is_method_argument(force.variables[id]) { force.refer(tree, id, n) }
+        }
+        .Block | .Numblock | .Itblock | .Class | .Sclass | .Defs | .Module | .Def => force.visit_scope(tree, n)
+        .While | .Until => force.visit_loop(tree, n)
+        .WhilePost | .UntilPost => {
+            force.visit_child(tree, n, 1)
+            force.visit_child(tree, n, 0)
+            force.reference_in_loop(tree, n)
+        }
+        .For => {
+            force.visit_child(tree, n, 1)
+            force.visit_child(tree, n, 0)
+            force.visit_child(tree, n, 2)
+            force.reference_in_loop(tree, n)
+        }
+        // A `rescue` that retries is a loop.
+        .Rescue => if retries(tree, n) { force.visit_loop(tree, n) } else { force.visit_children(tree, n) }
+        _ => force.visit_children(tree, n)
+    }
+}
+
+priv fn VariableForce.visit_children(mut force: VariableForce, tree: view Tree, n: u64) needs { std.sys.Env } {
+    force.visit_all(tree, n + 1, tree.end(n))
+}
+
+/// Visits sibling nodes and what is below them: `from..to`. Where only the
+/// children matter, they are simply the next nodes.
+priv fn VariableForce.visit_all(mut force: VariableForce, tree: view Tree, from: u64, to: u64) needs { std.sys.Env } {
+    let at = from
+    while at < to {
+        if tree.only_children_matter(at) {
+            at += 1
+            continue
+        }
+        force.visit(tree, at)
+        at = tree.end(at)
+    }
+}
+
+/// Whether [VariableForce.visit] does nothing for a node but visit its children.
+priv fn Tree.only_children_matter(tree: Tree, n: u64) -> bool {
+    match tree.kind(n) {
+        .Other | .Begin | .Kwbegin | .Args | .Array | .Hash | .Csend | .BlockPass | .If | .And | .Or | .Splat | .Ivasgn | .Casgn | .Yield | .Super => true
+        .Send => tree.name(n) != b"binding"
+        _ => false
+    }
+}
+
+priv fn VariableForce.visit_child(mut force: VariableForce, tree: view Tree, n: u64, slot: u64) needs { std.sys.Env } {
+    if tree.child(n, slot) is .Some(child) { force.visit(tree, child) }
+}
+
+/// The children outside the scope come before it: a call before its block, a
+/// superclass before the class.
+priv fn VariableForce.visit_scope(mut force: VariableForce, tree: view Tree, n: u64) needs { std.sys.Env } {
+    let outer: u64 = match tree.kind(n) {
+        .Def => 0
+        .Class => 2
+        _ => 1
+    }
+    let child = n + 1
+    while child < tree.end(n) && tree.slot(child) < outer {
+        force.visit(tree, child)
+        child = tree.end(child)
+    }
+    force.enter(n)
+    force.visit_all(tree, child, tree.end(n))
+    force.leave()
+}
+
+priv fn VariableForce.visit_operator_assignment(mut force: VariableForce, tree: view Tree, n: u64) needs { std.sys.Env } {
+    // The target is the first child, so the next node.
+    let target = n + 1
+    if tree.kind(target) != .Lvasgn { return force.visit_children(tree, n) }
+    let name = tree.name(target)
+    force.declare_target(name, target)
+    force.reference(name, n)
+    force.visit_child(tree, n, tree.slots(n) - 1)
+    force.assign(name, target)
+}
+
+/// `/(?<name>.)/ =~ value`.
+priv fn VariableForce.visit_named_captures(mut force: VariableForce, tree: view Tree, n: u64) needs { std.sys.Env } {
+    let i: u64 = 0
+    while capture_name(tree, n, i) is .Some(name) {
+        force.declare_target(name, n)
+        i += 1
+    }
+    force.visit_child(tree, n, 1)
+    force.visit_child(tree, n, 0)
+    i = 0
+    while capture_name(tree, n, i) is .Some(name) {
+        force.assign(name, n)
+        i += 1
+    }
+}
+
+/// The `i`th of a regexp's captures that are variables, which Prism lists as
+/// upstream's `regexp_captured_names` does.
+priv fn capture_name(tree: Tree, n: u64, i: u64) -> Option<[u8]> from { tree } {
+    let targets = tree.prism(n)?.as_match_write_node()?.targets()
+    if i >= targets.len() { return .None }
+    .Some(targets.at(i).as_local_variable_target_node()?.name().as_slice())
+}
+
+/// Whether a call has no arguments, or a first one without children: upstream
+/// asks `args.children.empty?` of the first argument, not of a list.
+priv fn passes_nothing(tree: Tree, call: u64) -> bool {
+    match tree.child(call, 2) {
+        .Some(argument) => tree.is_childless(argument)
+        .None => true
+    }
+}
+
+priv fn retries(tree: Tree, rescue: u64) -> bool {
+    let child = rescue + 1
+    while child < tree.end(rescue) {
+        if tree.kind(child) == .Resbody && tree.any_node(child, { n => tree.kind(n) == .Retry }) { return true }
+        child = tree.end(child)
+    }
+    false
+}
+
+priv fn VariableForce.visit_loop(mut force: VariableForce, tree: view Tree, n: u64) needs { std.sys.Env } {
+    force.visit_children(tree, n)
+    force.reference_in_loop(tree, n)
+}
+
+/// `mark_assignments_as_referenced_in_loop`: what the loop assigns, its next
+/// turn may read.
+priv fn VariableForce.reference_in_loop(mut force: VariableForce, tree: view Tree, n: u64) needs { std.sys.Env } {
+    let read: Vec<u64> = []
+    let assigned: Vec<u64> = []
+    for at in n + 1..tree.end(n) {
+        let name = tree.name(at)
+        match tree.kind(at) {
+            .Lvasgn => {
+                assigned.push(at)
+                continue
+            }
+            .Lvar => {}
+            .OpAsgn | .OrAsgn | .AndAsgn if tree.kind(at + 1) == .Lvasgn => name = tree.name(at + 1)
+            _ => continue
+        }
+        if force.find(name) is .Some(id) && !read.contains(id) { read.push(id) }
+    }
+    if assigned.is_empty() { return }
+    for id in read { force.reference_assignments(tree, id, assigned) }
+}
+
+/// Marks the assignments of a variable that equal one of `assigned`: the last,
+/// and any that may not run. Upstream finds them with `Array#include?`, so one
+/// before the loop counts when the loop has an equal one.
+priv fn VariableForce.reference_assignments(mut force: VariableForce, tree: view Tree, id: u64, assigned: [u64]) needs { std.sys.Env } {
+    let last: Option<u64> = .None
+    for i in 0..force.variables[id].assignments.len() {
+        let node = force.variables[id].assignments[i].node
+        if !assigned.any({ n => n == node }) && !assigned.any({ n => tree.equal(n, node) }) { continue }
+        last = .Some(i)
+        let conditional = tree.ancestor(node) { n => tree.kind(n) is .If | .Case | .CaseMatch | .Rescue }
+        if conditional.is_some() { force.variables[id].assignments[i].referenced = true }
+    }
+    if last is .Some(i) { force.variables[id].assignments[i].referenced = true }
+}

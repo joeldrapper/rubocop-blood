@@ -1,0 +1,65 @@
+namespace rn.cops.lint_unified_integer
+
+pub const COP_NAME: str = "Lint/UnifiedInteger"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnifiedInteger), notes: "0 diffs: spec corpus, 5 repos (own + default config), -a/-A on rails/mastodon/discourse and the rubocop spec corpus, TargetRubyVersion 2.3 (uncorrectable) vs 3.4, `{Fixnum:}` shorthand and `::Fixnum = 1`-style casgn targets. No options." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUnifiedInteger(Box.new(Configured { corrects: config.target_ruby_version() > 2.3 })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether the target Ruby has the unified `Integer`.
+    corrects: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ConstantReadNode) {
+        let node = nodes.node(id)
+        let .Some(constant) = node.as_constant_read_node() else { continue }
+        let name = constant.name().as_slice()
+        if !is_obsolete(name) { continue }
+        let range = node.location()
+        // The value of a `{Fixnum:}` pair is its label: Prism's constant
+        // includes the colon, Parser's does not.
+        let shorthand = nodes.parent_node(id) is .Some(parent) && parent.kind() == .ImplicitNode
+        let end = if shorthand { range.end() - 1 } else { range.end() }
+        offenses.push(cop.offense(name, range.start(), end, range.start()))
+    }
+    for id in nodes.ids_of(.ConstantPathNode) {
+        let node = nodes.node(id)
+        let .Some(path) = node.as_constant_path_node() else { continue }
+        if path.parent().is_some() || is_assigned(nodes, id) { continue }
+        if path.name() is .Some(name) && is_obsolete(name.as_slice()) {
+            let range = node.location()
+            offenses.push(cop.offense(name.as_slice(), range.start(), range.end(), path.name_loc().start()))
+        }
+    }
+    move offenses
+}
+
+priv fn is_obsolete(name: [u8]) -> bool { name == b"Fixnum" || name == b"Bignum" }
+
+/// The offense at the constant `begin..end`, whose `name` starts at `name_at`.
+priv fn Configured.offense(cop: Configured, name: [u8], begin: u64, end: u64, name_at: u64) -> rn.offense.Offense {
+    let message = "Use `Integer` instead of `${std.text.from_utf8_lossy(name)}`."
+    let offense = rn.offense.Offense.warning(COP_NAME, move message, begin, end)
+    if !cop.corrects { return offense }
+    offense.corrected_by([rn.offense.Edit.replace(name_at, end, b"Integer".to_vec())])
+}
+
+/// Whether the path is the target of an assignment (`::Fixnum = 1`), which
+/// Parser makes a `casgn`. A target is its assignment's first child.
+priv fn is_assigned(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    if id != parent + 1 { return false }
+    match nodes.kind(parent) {
+        .ConstantPathWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode | .ConstantPathOperatorWriteNode => true
+        _ => false
+    }
+}

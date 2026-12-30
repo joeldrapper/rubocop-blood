@@ -1,0 +1,62 @@
+namespace rn.cops.lint_redundant_with_object
+
+pub const COP_NAME: str = "Lint/RedundantWithObject"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRedundantWithObject), notes: "spec corpus, 5 repos own + default config (no options); numblock/itblock by target Ruby; -a/-A difftest; receiverless `with_object` TypeError reproduced" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRedundantWithObject(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether Parser gives `_1` blocks their own type.
+    numblock: bool
+    /// Whether it gives `it` blocks one (`Config#it_block`).
+    itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"with_object", b"each_with_object"]) {
+        if cop.check(call, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, call: prism.CallNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let method = call.name().as_slice()
+    let with_object = method == b"with_object"
+    if call.arguments()?.arguments().len() != 1 || !cop.ignores_object(rn.shapes.literal_block(call)?) { return .None }
+
+    let begin = call.message_loc()?.start()
+    let (start, end) = rn.shapes.send_range(call)
+    if !with_object {
+        let edit = rn.offense.Edit.replace(begin, end, b"each")
+        return .Some(rn.offense.Offense.warning(COP_NAME, "Use `each` instead of `each_with_object`.", begin, end).corrected_by([edit]))
+    }
+    let edits: Vec<rn.offense.Edit> = []
+    if call.call_operator_loc() is .Some(dot) {
+        edits.push(rn.offense.Edit.remove(dot.start(), dot.end()))
+    } else if file.enabled_lines(COP_NAME, begin, end) {
+        // `corrector.remove(send.loc.dot)` with no dot raises.
+        let (line, column) = file.source.line_index().line_col(start)
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "TypeError", message: "Expected a Parser::Source::Range, Comment or RuboCop::AST::Node, got NilClass" })
+        return .None
+    }
+    edits.push(rn.offense.Edit.remove(begin, end))
+    .Some(rn.offense.Offense.warning(COP_NAME, "Remove redundant `with_object`.", begin, end).corrected_by(move edits))
+}
+
+/// The parameters of `redundant_with_object?`: one plain argument, `_1` or
+/// `it`.
+priv fn Configured.ignores_object(cop: Configured, block: prism.BlockNode) -> bool {
+    let .Some(parameters) = block.parameters() else { return false }
+    if parameters.as_numbered_parameters_node() is .Some(numbered) { return cop.numblock && numbered.maximum() == 1 }
+    if parameters.kind() == .ItParametersNode { return cop.itblock }
+    let .Some(outer) = parameters.as_block_parameters_node() else { return false }
+    let .Some(inner) = outer.parameters() else { return false }
+    outer.locals().is_empty() && rn.cops.lint_redundant_with_index.takes_one_argument(inner)
+}

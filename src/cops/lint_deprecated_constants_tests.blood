@@ -1,0 +1,81 @@
+namespace rn.cops.lint_deprecated_constants
+
+priv fn entries(target: f64) -> Map<str, Entry> {
+    let constants: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    constants.insert(.Str("NIL"), entry(.Some("nil"), .Some(.Str("2.4"))))
+    constants.insert(.Str("Random::DEFAULT"), entry(.Some("Random.new"), .Some(.Str("3.0"))))
+    constants.insert(.Str("No::Alt"), entry(.None, .Some(.Float(2.4))))
+    constants.insert(.Str("No::Ver"), entry(.Some("V"), .None))
+    constants.insert(.Str("Int::Ver"), entry(.None, .Some(.Int(3))))
+    constants.insert(.Str("__ENCODING__"), entry(.Some("E"), .None))
+    constants.insert(.Str("Gone"), .Nil)
+    let read = read_entries(constants, target)
+    assert read.is_ok()
+    read.ok() ?? Map.new()
+}
+
+priv fn entry(move alternative: Option<str>, move version: Option<rn.config.value.Value>) -> rn.config.value.Value {
+    let entry: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    if move alternative is .Some(constant) { let _ = entry.insert(.Str("Alternative"), .Str(move constant)) }
+    if move version is .Some(number) { let _ = entry.insert(.Str("DeprecatedVersion"), move number) }
+    .Hash(move entry)
+}
+
+struct Found { constant: str, message: str, correctable: bool }
+
+priv fn run(code: str, target: f64) -> Vec<Found> needs { prism.C, std.sys.Env } {
+    let tree = prism.parse_latest(code)
+    assert tree.errors().is_empty()
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(code))
+    let offenses = check(entries(target), source, rn.cops.nodes.NodeIndex.of_tree(tree))
+    offenses.sort_by_key({ offense => offense.begin })
+    [Found { constant: code[it.begin..it.end].clone(), message: it.message.clone(), correctable: it.correctable } for it in offenses]
+}
+
+priv fn constants(code: str) -> Vec<str> needs { prism.C, std.sys.Env } { [it.constant.clone() for it in run(code, 3.4)] }
+
+test "messages and versions" {
+    provide { prism.C, std.sys.Host } {
+        let nil = run("NIL", 2.7)
+        assert nil.len() == 1
+        assert nil[0].constant == "NIL"
+        assert nil[0].message == "Use `nil` instead of `NIL`, deprecated since Ruby 2.4."
+        assert nil[0].correctable
+        assert run("::Random::DEFAULT", 3.0)[0].message == "Use `Random.new` instead of `::Random::DEFAULT`, deprecated since Ruby 3.0."
+        assert run("Random::DEFAULT", 2.7).is_empty()
+        let no_alternative = run("No::Alt", 2.7)
+        assert no_alternative[0].constant == "No::Alt"
+        assert no_alternative[0].message == "Do not use `No::Alt`, deprecated since Ruby 2.4."
+        assert !no_alternative[0].correctable
+        assert run("No::Ver", 2.0)[0].message == "Use `V` instead of `No::Ver`."
+        assert run("Int::Ver", 3.4)[0].message == "Do not use `Int::Ver`, deprecated since Ruby 3."
+        assert run("x = __ENCODING__", 3.4)[0].constant == "__ENCODING__"
+        assert run("Gone", 3.4).is_empty()
+    }
+}
+
+test "const shapes" {
+    provide { prism.C, std.sys.Host } {
+        assert constants("NIL::Foo") == ["NIL"]
+        assert constants("Foo::NIL").is_empty()
+        assert constants("NIL.foo") == ["NIL"]
+        assert constants("NIL::Foo = 1") == ["NIL"]
+        assert constants("NIL::Foo ||= 1") == ["NIL"]
+        assert constants("NIL = 1").is_empty()
+        assert constants("No::Ver = 1").is_empty()
+        assert constants("No::Ver::X = 1") == ["No::Ver"]
+        assert constants("No::Ver::X, a = 1") == ["No::Ver"]
+        assert constants("class No::Ver; end") == ["No::Ver"]
+        assert constants("No:: Ver").is_empty()
+        assert constants("x = {NIL:}") == ["NIL"]
+        assert constants("foo(NIL:)") == ["NIL"]
+    }
+}
+
+test "to f" {
+    assert string_to_f("2.4") == .Some(2.4)
+    assert string_to_f("3") == .Some(3.0)
+    assert string_to_f("3.0.1") == .Some(3.0)
+    assert string_to_f("abc") == .None
+    assert string_to_f("") == .None
+}

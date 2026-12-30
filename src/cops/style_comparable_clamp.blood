@@ -1,0 +1,263 @@
+namespace rn.cops.style_comparable_clamp
+
+pub const COP_NAME: str = "Style/ComparableClamp"
+
+priv const MSG_MIN_MAX: str = "Use `Comparable#clamp` instead."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleComparableClamp), notes: "0 diffs (offenses, -a, -A): spec corpus, real-world corpus, rubocop spec suite, minicorpus; edge files (all 8 min/max nestings and non-matches, `&.`, blocks/numblock/`it`, operator assignment, 8 if/elsif orders, ternary/unless/nested-if NoMethodError shapes, parenthesized receivers, heredocs, `__END__`, directives, CRLF, BOM, ISO-8859-1, Shift_JIS, `# encoding: binary` messages) at 2.3 (no offenses), 2.4, 2.7, 3.3 (both engines) and 3.4. IndentationWidth/Layout Width: ints, floats, negatives, NaN/Inf, bignum, strings, symbols, true, arrays, hashes, nil, false natively (upstream's String#* exceptions reproduced); widths over 65536 or floats beyond long go to the bridge." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleComparableClamp(Box.new(Configured { width: indentation_width(options, config)?, whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+pub struct Configured {
+    width: Width
+    whitequark: bool
+}
+
+/// `' ' * configured_indentation_width`: a width, or the exception that
+/// `String#*` raises for it.
+enum Width {
+    Spaces(u64)
+    Raises(rn.cops.util.ruby_name.Raised)
+}
+
+/// Widths past this go to the bridge: Ruby would build (or fail to allocate) a
+/// string that large.
+priv const MAX_WIDTH: i64 = 1 << 16
+
+/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`
+priv fn indentation_width(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<Width, str> {
+    if options.get("IndentationWidth") is .Some(value) && value.truthy() { return width_of(value) }
+    if config.for_cop("Layout/IndentationWidth") is .Some(shared) && shared.get("Width") is .Some(value) && value.truthy() { return width_of(value) }
+    .Ok(.Spaces(2))
+}
+
+/// The conversion of `NUM2LONG`.
+priv fn width_of(value: rn.config.value.Value) -> Result<Width, str> {
+    match value {
+        .Int(width) if width < 0 => .Ok(raises("ArgumentError", "negative argument"))
+        .Int(width) if width <= MAX_WIDTH => .Ok(.Spaces(width.to_u64()))
+        .BigInt(_) => .Ok(raises("RangeError", "bignum too big to convert into `long'"))
+        .Float(width) if width.is_nan() => .Ok(raises("RangeError", "float NaN out of range of integer"))
+        .Float(width) if width.is_infinite() => .Ok(raises("RangeError", "float ${if width < 0.0 { "-" } else { "" }}Inf out of range of integer"))
+        .Float(width) if width <= -1.0 && width > -9.0e18 => .Ok(raises("ArgumentError", "negative argument"))
+        .Float(width) if width > -1.0 && width < 65537.0 => .Ok(.Spaces(width.trunc().to_u64()))
+        .Str(_) => .Ok(no_integer("String"))
+        .Sym(_) => .Ok(no_integer("Symbol"))
+        .Bool(true) => .Ok(no_integer("true"))
+        .Array(_) => .Ok(no_integer("Array"))
+        .Hash(_) => .Ok(no_integer("Hash"))
+        .Regexp(_) => .Ok(no_integer("Regexp"))
+        other => .Err("unsupported indentation width ${other.to_s()}")
+    }
+}
+
+priv fn raises(class: str, message: str) -> Width { .Raises(rn.cops.util.ruby_name.Raised { class: class.clone(), message: message.clone() }) }
+
+priv fn no_integer(class: str) -> Width { raises("TypeError", "no implicit conversion of ${class} into Integer") }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        if cop.check_conditional(file, nodes.node(id)) is .Some(offense) { offenses.push(move offense) }
+    }
+    for (_, call) in nodes.calls() {
+        if call.is_safe_navigation() || rn.shapes.has_parser_args(call) || !clamps(call.receiver(), call.name().as_slice()) { continue }
+        let (begin, end) = rn.shapes.send_range(call)
+        offenses.push(rn.offense.Offense.new(COP_NAME, MSG_MIN_MAX.clone(), begin, end))
+    }
+    // `recv.min ||= v` reads `recv.min`, a `send` in Parser.
+    for id in nodes.ids_of_any(rn.cops.util.attribute_write.KINDS) {
+        let .Some(read) = rn.cops.util.attribute_write.of(nodes.node(id)) else { continue }
+        if clamps(.Some(read.receiver), read.name) { offenses.push(rn.offense.Offense.new(COP_NAME, MSG_MIN_MAX.clone(), read.receiver.location().start(), read.selector.end())) }
+    }
+    move offenses
+}
+
+// ---- `[[x, low].max, high].min` ----
+
+/// Whether `method` on the receiver is the `min` of a pair with a `max` of a
+/// pair in it, or the other way round.
+priv fn clamps(receiver: Option<prism.Node>, method: [u8]) -> bool {
+    let is_min = method == b"min"
+    if !is_min && method != b"max" { return false }
+    let .Some(receiver) = receiver else { return false }
+    let .Some(array) = receiver.as_array_node() else { return false }
+    let pair = array.elements()
+    pair.len() == 2 && pair.any({ element => is_pair_call(element, if is_min { b"max" } else { b"min" }) })
+}
+
+/// `(send (array _ _) method)`
+priv fn is_pair_call(node: prism.Node, method: [u8]) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.name().as_slice() != method || call.is_safe_navigation() || call.block().is_some() || call.arguments().is_some() { return false }
+    call.receiver() is .Some(receiver) && receiver.as_array_node() is .Some(array) && array.elements().len() == 2
+}
+
+// ---- `if x < low then low elsif high < x then high else x end` ----
+
+/// Parser's `(if condition first second)`, where an `unless` has its branches
+/// the other way round. A branch is a `StatementsNode`, or an `elsif`'s `IfNode`.
+@derive(Copy)
+struct Conditional {
+    condition: prism.Node
+    first: Option<prism.Node>
+    second: Option<prism.Node>
+}
+
+priv fn Conditional.of(node: prism.Node) -> Option<Conditional> {
+    if node.as_if_node() is .Some(branch) {
+        let second = branch.subsequent()
+        if second is .Some(next) && next.as_else_node() is .Some(alternative) { second = body_of(alternative.statements()) }
+        return .Some(Conditional { condition: branch.predicate(), first: body_of(branch.statements()), second })
+    }
+    let branch = node.as_unless_node()?
+    let first: Option<prism.Node> = .None
+    if branch.else_clause() is .Some(alternative) { first = body_of(alternative.statements()) }
+    .Some(Conditional { condition: branch.predicate(), first, second: body_of(branch.statements()) })
+}
+
+priv fn body_of(statements: Option<prism.StatementsNode>) -> Option<prism.Node> { .Some(statements?.as_node()) }
+
+/// The only node of a branch.
+priv fn only(branch: prism.Node) -> Option<prism.Node> {
+    let .Some(statements) = branch.as_statements_node() else { return .Some(branch) }
+    if statements.body().len() == 1 { statements.body().first() } else { .None }
+}
+
+/// `left < right` or `left > right`
+@derive(Copy)
+struct Comparison {
+    left: prism.Node
+    right: prism.Node
+    is_less: bool
+}
+
+priv fn Comparison.of(node: prism.Node) -> Option<Comparison> {
+    let call = node.as_call_node()?
+    let method = call.name().as_slice()
+    if (method != b"<" && method != b">") || call.is_safe_navigation() || rn.cops.util.arguments.count(call) != 1 { return .None }
+    if rn.shapes.literal_block(call).is_some() { return .None }
+    let right = if call.arguments() is .Some(arguments) { arguments.arguments().first()? } else { call.block()? }
+    .Some(Comparison { left: call.receiver()?, right, is_less: method == b"<" })
+}
+
+/// The value and the bound of a check for the minimum (`x < min`, `min > x`) or
+/// the maximum (`max < x`, `x > max`).
+priv fn Comparison.read(comparison: Comparison, is_minimum: bool) -> (prism.Node, prism.Node) {
+    if comparison.is_less == is_minimum { (comparison.left, comparison.right) } else { (comparison.right, comparison.left) }
+}
+
+/// `on_if`
+priv fn Configured.check_conditional(cop: Configured, file: rn.cops.FileContext, node: prism.Node) -> Option<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let outer = Conditional.of(node)?
+    let check = Comparison.of(outer.condition)?
+    let inner = Conditional.of(only(outer.second?)?)?
+    if !is_clamp(file, outer, check, inner) { return .None }
+
+    let begin = node.location().start()
+    // `branches` has three only when the inner conditional is an `elsif`, and
+    // goes on through a further one.
+    let value: Option<prism.Node> = .None
+    if outer.second?.kind() == .IfNode && node.kind() == .IfNode { value = if inner.second?.kind() == .IfNode { Conditional.of(inner.second?)?.first } else { inner.second } }
+    let .Some(value) = value else {
+        rn.cops.util.ruby_name.Raised { class: "NoMethodError", message: "undefined method `source' for nil" }.report(file, COP_NAME, begin)
+        return .None
+    }
+    let is_elsif = node.as_if_node() is .Some(branch) && branch.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif"
+    let end = if is_elsif { end_of(inner.second?) } else { node.location().end() }
+    let preferred = cop.preferred(file.source, check, value, outer.first?, inner.first?)
+
+    let text = b"Use `".to_vec()
+    text.push_bytes(preferred)
+    text.push_bytes(b"` instead of `if/elsif/else`.")
+    let message = rn.source.Quote.of_bytes(text, file.source.encoding().is_binary())
+    let state = message.state(rn.rstring.State.FORMATTED_BINARY)
+    let offense = rn.offense.Offense.new(COP_NAME, message.text.clone(), begin, end).with_message_state(state)
+    if !is_elsif { return .Some((move offense).corrected_by([rn.offense.Edit.replace(begin, end, move preferred)])) }
+    .Some((move offense).corrected_with(cop.else_corrector(file, begin, end, preferred)?))
+}
+
+/// `if_elsif_else_condition?`: the checks are of one value, for a minimum and a
+/// maximum in either order; each branch returns its bound, and the last the value.
+priv fn is_clamp(file: rn.cops.FileContext, outer: Conditional, check: Comparison, inner: Conditional) -> bool needs { std.sys.Env } {
+    let .Some(other) = Comparison.of(inner.condition) else { return false }
+    let .Some(first) = outer.first else { return false }
+    let .Some(second) = inner.first else { return false }
+    let .Some(last) = inner.second else { return false }
+    let parser = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    for minimum_first in [true, false] {
+        let (value, bound) = check.read(minimum_first)
+        let (other_value, other_bound) = other.read(!minimum_first)
+        if parser.equals_body(bound, first) && parser.equals_body(other_bound, second) && parser.equal(value, other_value) && parser.equals_body(value, last) { return true }
+    }
+    false
+}
+
+/// Where the last branch of an `elsif` ends, which has no `end` of its own.
+priv fn end_of(branch: prism.Node) -> u64 {
+    if branch.kind() == .IfNode && Conditional.of(branch) is .Some(conditional) {
+        if conditional.second is .Some(last) { return end_of(last) }
+        if conditional.first is .Some(last) { return last.location().end() }
+    }
+    branch.location().end()
+}
+
+/// `value.clamp(min, max)`. Upstream compares sources to tell the bounds apart,
+/// though equal nodes can have different ones.
+priv fn Configured.preferred(cop: Configured, source: rn.source.SourceFile, check: Comparison, value: prism.Node, first: prism.Node, second: prism.Node) -> Vec<u8> {
+    let text = text_of(source, value)
+    let is_minimum = (check.is_less && text_of(source, check.left) == text) || (!check.is_less && text_of(source, check.right) == text)
+    let needs_parentheses = cop.needs_parentheses(value)
+    let preferred: Vec<u8> = []
+    if needs_parentheses { preferred.push('(') }
+    preferred.push_bytes(text)
+    if needs_parentheses { preferred.push(')') }
+    preferred.push_bytes(b".clamp(")
+    preferred.push_bytes(text_of(source, if is_minimum { first } else { second }))
+    preferred.push_bytes(b", ")
+    preferred.push_bytes(text_of(source, if is_minimum { second } else { first }))
+    preferred.push(')')
+    move preferred
+}
+
+/// The source as Parser's buffer has it.
+priv fn text_of(source: rn.source.SourceFile, node: prism.Node) -> Vec<u8> {
+    let text: Vec<u8> = []
+    source.buffer_bytes(node.location().start(), node.location().end(), mut text)
+    move text
+}
+
+/// `parenthesize_if_needed`
+priv fn Configured.needs_parentheses(cop: Configured, value: prism.Node) -> bool {
+    let .Some(node) = only(value) else { return false }
+    if node.kind() is .AndNode | .OrNode | .IfNode | .UnlessNode | .RangeNode || rn.cops.util.assignment.is_assignment(node.kind()) { return true }
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    if cop.whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return false }
+    rn.cops.util.nil_methods.operator_method(call.name().as_slice())
+}
+
+/// Makes an `elsif` the `else` of the conditional before it. `None` where
+/// upstream raises.
+priv fn Configured.else_corrector(cop: Configured, file: rn.cops.FileContext, begin: u64, end: u64, preferred: [u8]) -> Option<rn.corrector.Corrector> needs { rn.cops.Report } {
+    let indentation = rn.cops.util.column(file.source, begin)
+    match cop.width {
+        .Spaces(width) => indentation += width
+        // The correction is only built for an offense that is not disabled.
+        .Raises(raised) => if file.enabled_lines(COP_NAME, begin, end) {
+            raised.report(file, COP_NAME, begin)
+            return .None
+        }
+    }
+    let text: Vec<u8> = Vec.filled(indentation, ' ')
+    text.push_bytes(preferred)
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = corrector.insert_before(begin, end, b"else\n")
+    let _ = corrector.replace(begin, end, text)
+    .Some(move corrector)
+}

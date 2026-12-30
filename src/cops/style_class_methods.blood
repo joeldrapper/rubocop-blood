@@ -1,0 +1,56 @@
+namespace rn.cops.style_class_methods
+
+pub const COP_NAME: str = "Style/ClassMethods"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleClassMethods), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 real-world runs (own + default config; no options), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus; edge cases (`def (Foo).x`, `def ((Foo)).x`, `::Foo`, `self::K`, lone parenthesized body, `rescue` body, nested classes)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleClassMethods(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.ClassNode, .ModuleNode]) {
+        let node = nodes.node(id)
+        if node.as_class_node() is .Some(class) {
+            check_body(class.constant_path(), class.body(), file.source.raw, mut offenses)
+        } else if node.as_module_node() is .Some(module) {
+            check_body(module.constant_path(), module.body(), file.source.raw, mut offenses)
+        }
+    }
+    move offenses
+}
+
+/// `on_class`/`on_module`: the singleton methods that are children of the body.
+priv fn check_body(name: prism.Node, body: Option<prism.Node>, src: [u8], mut offenses: Vec<rn.offense.Offense>) needs { std.sys.Env } {
+    let .Some(body) = body else { return }
+    let .Some(statements) = body.as_statements_node() else { return }
+    // A lone `(...)` body is a Parser `begin`.
+    let members = rn.shapes.parser_begin_children(body) ?? statements.body().iter()
+    for member in members {
+        if member.as_def_node() is .Some(def) && check_def(name, def, src) is .Some(offense) { offenses.push(move offense) }
+    }
+}
+
+priv fn check_def(name: prism.Node, def: prism.DefNode, src: [u8]) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    // Parser's grammar drops one level of parentheses around a singleton.
+    let receiver = def.receiver()?
+    if receiver.kind() == .ParenthesesNode { receiver = rn.cops.util.parenthesized.only_child(receiver)? }
+    let at = if receiver.as_constant_read_node() is .Some(constant) {
+        constant.location()
+    } else {
+        receiver.as_constant_path_node()?.name_loc()
+    }
+    if rn.cops.util.parser_eq.parser_sexp(src, name) != rn.cops.util.parser_eq.parser_sexp(src, receiver) { return .None }
+    let method = std.text.from_utf8_lossy(def.name().as_slice())
+    let message = "Use `self.${method}` instead of `${std.text.from_utf8_lossy(name.location().as_slice())}.${method}`."
+    let location = receiver.location()
+    let offense = rn.offense.Offense.new(COP_NAME, move message, at.start(), at.end())
+    .Some(offense.corrected_by([rn.offense.Edit.replace(location.start(), location.end(), std.bytes.of_str("self"))]))
+}

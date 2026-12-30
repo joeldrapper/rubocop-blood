@@ -1,0 +1,96 @@
+/// The parts of `Bundler::LockfileParser` (Bundler 4.0) that RuboCop's
+/// `Lockfile` reads: the locked specs, sorted by full name, and their
+/// source types.
+namespace rn.config.lockfile
+
+@derive(Copy, Eq)
+pub enum SourceType { Git, Gem, Path, Plugin }
+
+pub struct Spec {
+    name: str
+    version: str
+    platform: Option<str>
+    source: SourceType
+}
+
+priv const NAME_VERSION: str = r"^( {2}| {4}| {6})(?! )(.*?)(?: \(([^-]*)(?:-(.*))?\))?(!)?(?: ([^ ]+))?$"
+priv const CONFLICT: str = r"<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|"
+
+/// Parses a lockfile; `None` where Bundler raises a `BundlerError` (which
+/// RuboCop's `Lockfile#parser` rescues to nil).
+pub fn parse(contents: str) -> Option<Vec<Spec>> needs { rx.Cache } {
+    if rx.ruby(CONFLICT, 0).is_match(contents) { return .None }
+    let name_version = rx.ruby(NAME_VERSION, 0)
+    let by_full_name: Map<str, Spec> = Map.new()
+    // The source whose section this is, and whether its specs have begun.
+    let section: Option<SourceType> = .None
+    let in_specs = false
+    for line in contents.lines_views() {
+        if line.trim_view().is_empty() { continue }
+        // Text at the margin starts a section, of a source or not.
+        if !(line.byte(0) is ' ' | '\t') {
+            section = source_header(line)
+            in_specs = false
+            continue
+        }
+        let .Some(source) = section else { continue }
+        if line == "  specs:" {
+            in_specs = true
+            continue
+        }
+        if !in_specs || is_option(line) { continue }
+        let .Some(captures) = name_version.captures(line) else { continue }
+        // Two spaces indent an option, six a dependency.
+        if captures.pos(1) != .Some((0, 4)) { continue }
+        let version = rn.config.version.GemVersion.new(group(line, captures, 3) ?? "")?
+        let spec = Spec {
+            name: group(line, captures, 2) ?? ""
+            version: version.string.clone()
+            platform: group(line, captures, 4)
+            source
+        }
+        by_full_name.insert(spec.full_name(), move spec)
+    }
+    let specs = by_full_name.into_entries()
+    specs.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    .Some([spec for (_, spec) in move specs])
+}
+
+priv fn source_header(line: str) -> Option<SourceType> {
+    match line {
+        "GIT" => .Some(.Git)
+        "GEM" => .Some(.Gem)
+        "PATH" => .Some(.Path)
+        "PLUGIN SOURCE" => .Some(.Plugin)
+        _ => .None
+    }
+}
+
+/// Whether the line is a source's option: `  word: value`.
+priv fn is_option(line: str) -> bool {
+    if !line.starts_with("  ") || !line.contains(": ") { return false }
+    let end = line.skip_bytes(2, { c => std.text.is_ascii_alpha(c) })
+    end > 2 && end < line.len() && line.byte(end) == ':'
+}
+
+priv fn group(line: str, captures: rx.Captures, n: u64) -> Option<str> {
+    let (from, to) = captures.pos(n)?
+    .Some(line[from..to].clone())
+}
+
+priv fn Spec.full_name(spec: Spec) -> str {
+    match spec.platform {
+        .Some(platform) if platform != "ruby" => "${spec.name}-${spec.version}-${platform}"
+        _ => "${spec.name}-${spec.version}"
+    }
+}
+
+/// `Lockfile#gem_versions`: name and version string, in spec order.
+pub fn gem_versions(specs: [Spec]) -> Vec<(str, str)> {
+    let by_name: Map<str, str> = Map.new()
+    for spec in specs { by_name.insert(spec.name.clone(), spec.version.clone()) }
+    by_name.into_entries()
+}
+
+/// `Lockfile#path_sourced_gem_names`.
+pub fn path_sourced_gem_names(specs: [Spec]) -> Vec<str> { [s.name.clone() for s in specs if s.source == .Path] }

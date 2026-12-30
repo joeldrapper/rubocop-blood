@@ -1,0 +1,110 @@
+namespace rn.cops.style_random_with_offset
+
+pub const COP_NAME: str = "Style/RandomWithOffset"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRandomWithOffset), notes: "Verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.4 variants, edge files (CRLF, BOM, multibyte, spaced signs at 2.7 and 3.4, __LINE__, &., blocks); -a/-A acdiff 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Prefer ranges when generating random numbers instead of integers with offsets."
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRandomWithOffset(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source.raw, file.nodes(), file.config.parser_engine() == "parser_whitequark")
+}
+
+priv fn check(source: [u8], nodes: rn.cops.nodes.NodeIndex, whitequark: bool) -> Vec<rn.offense.Offense> {
+    let checker = Checker { source, whitequark }
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls_to([b"+", b"-", b"succ", b"pred", b"next"]) {
+        if checker.offense(call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+struct Checker {
+    source: [u8]
+    whitequark: bool
+}
+
+/// A `rand` call's prefix (`Random.`, `::Kernel.` or none) and the range of
+/// its results.
+struct Random {
+    prefix: str
+    low: std.bigint.BigInt
+    high: std.bigint.BigInt
+}
+
+priv fn Checker.offense(checker: Checker, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    let name = call.name().as_slice()
+    let operator = name == b"+" || name == b"-"
+    // No `&.` and no `&blk` (one more Parser argument). A literal block is
+    // fine: `on_send` still sees the `send` it wraps.
+    if call.is_safe_navigation() || rn.cops.util.arguments.block_pass(call).is_some() { return .None }
+    let receiver = call.receiver()?
+    let random = if operator {
+        checker.shifted(receiver, rn.cops.util.arguments.only(call)?, name == b"+")?
+    } else {
+        if call.arguments().is_some() { return .None }
+        let random = checker.rand_call(receiver)?
+        let step = if name == b"pred" { std.bigint.BigInt.one().neg() } else { std.bigint.BigInt.one() }
+        Random { low: random.low.add(step), high: random.high.add(step), prefix: random.prefix.clone() }
+    }
+    let (begin, end) = rn.shapes.send_range(call)
+    let replacement = "${random.prefix}rand(${random.low.to_str()}..${random.high.to_str()})"
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))
+    .Some(rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([move edit]))
+}
+
+/// `integer_op_rand` and `rand_op_integer`.
+priv fn Checker.shifted(checker: Checker, left: prism.Node, right: prism.Node, plus: bool) -> Option<Random> {
+    if checker.int(left) is .Some(offset) && checker.rand_call(right) is .Some(random) {
+        let (low, high) = if plus {
+            (offset.add(random.low), offset.add(random.high))
+        } else {
+            (offset.sub(random.high), offset.sub(random.low))
+        }
+        return .Some(Random { prefix: random.prefix.clone(), low, high })
+    }
+    let random = checker.rand_call(left)?
+    let offset = checker.int(right)?
+    let (low, high) = if plus {
+        (random.low.add(offset), random.high.add(offset))
+    } else {
+        (random.low.sub(offset), random.high.sub(offset))
+    }
+    .Some(Random { prefix: random.prefix.clone(), low, high })
+}
+
+priv fn Checker.int(checker: Checker, node: prism.Node) -> Option<std.bigint.BigInt> {
+    rn.cops.util.integer.big_value(node, checker.source, checker.whitequark)
+}
+
+/// `RAND` and `boundaries_from_random_node`: a plain `rand` of one bound.
+priv fn Checker.rand_call(checker: Checker, node: prism.Node) -> Option<Random> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"rand" || call.block().is_some() || call.is_safe_navigation() { return .None }
+    let prefix: str = match call.receiver() {
+        .None => ""
+        .Some(receiver) => {
+            if !rn.shapes.is_global_const(receiver, [b"Random", b"Kernel"]) { return .None }
+            "${std.text.from_utf8_lossy(receiver.location().as_slice())}."
+        }
+    }
+    let bound = rn.cops.util.arguments.only(call)?
+    let one = std.bigint.BigInt.one()
+    if bound.as_range_node() is .Some(range) {
+        let low = checker.int(range.left()?)?
+        let high = checker.int(range.right()?)?
+        if range.operator_loc().as_slice() == b"..." { high = high.sub(one) }
+        return .Some(Random { prefix, low, high })
+    }
+    let count = checker.int(bound)?
+    .Some(Random { prefix, low: std.bigint.BigInt.zero(), high: count.sub(one) })
+}

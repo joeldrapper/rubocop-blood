@@ -1,0 +1,126 @@
+namespace rn.cops.lint_missing_super
+
+pub const COP_NAME: str = "Lint/MissingSuper"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintMissingSuper), notes: "Verified: spec corpus, 5 repos (own and default config), AllowedParentClasses. No project index (no rubydex)." }
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `STATELESS_CLASSES`, then the configured ones.
+    let stateless: Vec<str> = ["BasicObject", "Object"]
+    match options.get("AllowedParentClasses") {
+        .None => {}
+        .Some(.Array(names)) => {
+            for item in names {
+                let .Str(name) = item else { return .Err("AllowedParentClasses: non-string entry") }
+                stateless.push(name.clone())
+            }
+        }
+        .Some(_) => return .Err("AllowedParentClasses: not an array")
+    }
+    .Ok(.LintMissingSuper(Box.new(Configured { stateless })))
+}
+
+pub struct Configured {
+    /// The parent classes whose constructor need not be called.
+    stateless: Vec<str>
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(def) = nodes.node(id).as_def_node() else { continue }
+        let message = if def.name().as_slice() == b"initialize" {
+            if def.receiver().is_some() || !cop.has_stateful_parent(nodes, id) { continue }
+            "Call `super` to initialize state of the parent class."
+        } else {
+            if !is_callback(def.name().as_slice()) || !in_class_or_module(nodes, id) { continue }
+            "Call `super` to invoke callback defined in the parent class."
+        }
+        if calls_super(nodes, id) { continue }
+        let range = def.location()
+        offenses.push(rn.offense.Offense.warning(COP_NAME, message, range.start(), range.end()))
+    }
+    move offenses
+}
+
+/// `CALLBACKS`
+priv fn is_callback(method: [u8]) -> bool {
+    method == b"inherited" || method == b"method_added" || method == b"method_removed" || method == b"method_undefined" || method == b"singleton_method_added" || method == b"singleton_method_removed" || method == b"singleton_method_undefined"
+}
+
+priv fn in_class_or_module(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let outer = nodes.parent(id)
+    while outer is .Some(ancestor) {
+        if nodes.kind(ancestor) is .ClassNode | .ModuleNode | .SingletonClassNode { return true }
+        outer = nodes.parent(ancestor)
+    }
+    false
+}
+
+/// `contains_super?`
+priv fn calls_super(nodes: rn.cops.nodes.NodeIndex, def: u32) -> bool {
+    has_descendant(nodes, def, .SuperNode) || has_descendant(nodes, def, .ForwardingSuperNode)
+}
+
+priv fn has_descendant(nodes: rn.cops.nodes.NodeIndex, id: u32, kind: prism.Kind) -> bool {
+    let ids = nodes.ids_of(kind)
+    let next = std.slice.partition_point(ids, { other => other < id })
+    next < ids.len() && nodes.contains(id, ids[next])
+}
+
+/// `inside_class_with_stateful_parent?`: the nearest block decides when there
+/// is one (only `Class.new(parent) { }` has a parent), and the nearest class
+/// otherwise.
+priv fn Configured.has_stateful_parent(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let class: Option<prism.ClassNode> = .None
+    let outer = nodes.parent(id)
+    while outer is .Some(ancestor) {
+        let node = nodes.node(ancestor)
+        match node.kind() {
+            .ClassNode => if class.is_none() { class = node.as_class_node() }
+            .LambdaNode => return false
+            .SuperNode => if node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode { return false }
+            .ForwardingSuperNode => if node.as_forwarding_super_node() is .Some(call) && call.block().is_some() { return false }
+            .CallNode => if node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some() {
+                return parent_of_new_class(call) is .Some(parent) && !cop.is_stateless(parent)
+            }
+            _ => {}
+        }
+        outer = nodes.parent(ancestor)
+    }
+    class is .Some(definition) && definition.superclass() is .Some(parent) && !cop.is_stateless(parent)
+}
+
+/// `class_new_block`
+priv fn parent_of_new_class(call: prism.CallNode) -> Option<prism.Node> {
+    if call.name().as_slice() != b"new" || call.is_safe_navigation() { return .None }
+    if !rn.shapes.is_global_const(call.receiver()?, [b"Class"]) { return .None }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() == 1 { .Some(arguments.at(0)) } else { .None }
+}
+
+/// `allowed_class?`
+priv fn Configured.is_stateless(cop: Configured, class: prism.Node) -> bool {
+    let .Some(name) = const_name(class) else { return false }
+    cop.stateless.contains(name)
+}
+
+/// rubocop-ast's `Node#const_name`: `::Foo` is `Foo`, and a scope that is not
+/// a constant is empty.
+priv fn const_name(node: prism.Node) -> Option<str> {
+    match node.kind() {
+        .ConstantReadNode => .Some(std.text.from_utf8_lossy(node.as_constant_read_node()?.name().as_slice()))
+        .ConstantWriteNode => .Some(std.text.from_utf8_lossy(node.as_constant_write_node()?.name().as_slice()))
+        .ConstantPathWriteNode => const_name(node.as_constant_path_write_node()?.target().as_node())
+        .ConstantPathNode => {
+            let path = node.as_constant_path_node()?
+            let name = std.text.from_utf8_lossy(path.name()?.as_slice())
+            match path.parent() {
+                .Some(scope) => .Some("${const_name(scope) ?? ""}::${name}")
+                .None => .Some(move name)
+            }
+        }
+        _ => .None
+    }
+}

@@ -4,7 +4,7 @@ Many upstream cops (most of `Layout`, some of `Style` and `Lint`) walk
 `processed_source.tokens` instead of the AST. `src/tokens` gives native cops
 the same stream: Parser gem token types (`tCOMMA`, `kEND`, ...), ranges,
 texts and order. A cop gets it with `FileContext::tokens()`, built once per
-file on first use; the API is documented in `src/tokens/mod.rs`.
+file on first use; the API is documented in `src/tokens/mod.blood`.
 
 ## How upstream builds tokens
 

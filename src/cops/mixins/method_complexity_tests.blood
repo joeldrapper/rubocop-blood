@@ -1,0 +1,67 @@
+namespace rn.cops.mixins.method_complexity
+
+/// Ruby 2.7 under the Parser gem, the default without a `.rubocop.yml`.
+priv const RUBY_27: rn.cops.util.ParserRules = rn.cops.util.ParserRules { it_block: false, prism: false, legacy_static_regexp: true }
+
+priv const INT_0: rn.config.value.Value = .Int(0)
+
+/// The messages `kind` has for `source` with this `Max` and these
+/// `AllowedMethods`.
+priv fn messages(
+    kind: Kind, max: rn.config.value.Value, allowed: [str], rules: rn.cops.util.ParserRules, source: [u8],
+) -> Vec<str> needs { prism.C, rx.Cache, std.sys.Env } {
+    let params: Map<rn.config.value.Value, rn.config.value.Value> = Map.new()
+    params.insert(.Str("Max"), max.clone())
+    params.insert(.Str("AllowedMethods"), .Array([rn.config.value.Value.Str(name.clone()) for name in allowed]))
+    let .Ok(cop) = Configured.new(kind, "Metrics/Test", rn.config.config.CopConfig { name: "Metrics/Test", params }, rules) else {
+        assert false
+        return []
+    }
+    let file = rn.source.SourceFile.from_bytes("/t.rb", source.to_vec())
+    let tree = prism.parse_latest(file.raw)
+    let (offenses, errors) = cop.check_methods(rn.cops.nodes.NodeIndex.of_tree(tree), file, "/t.rb")
+    assert errors.is_empty()
+    [offense.message.clone() for offense in offenses]
+}
+
+test "static regexp matches in abc size" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        let source = b"def f(s); /#{\"a\"}/ =~ s; x ||= /#{(\"b\")}/ =~ s; end"
+        let ruby_33 = rn.cops.util.ParserRules { legacy_static_regexp: false, ..RUBY_27 }
+        let prism_33 = rn.cops.util.ParserRules { prism: true, ..ruby_33 }
+        for (rules, expected) in [(RUBY_27, "<1, 0, 1> 1.41"), (ruby_33, "<2, 2, 1> 3"), (prism_33, "<2, 2, 1> 3")] {
+            assert messages(.AbcSize, INT_0, [], rules, source) == ["Assignment Branch Condition size for `f` is too high. [${expected}/0]"]
+        }
+    }
+}
+
+/// Parser's buffer is UTF-8 whatever the source encoding: `def lat\xE9` in a
+/// Latin-1 file is named `laté`.
+test "latin1 method names" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        let source = b"# encoding: iso-8859-1\ndef lat\xe9\n  a if b\nend\n"
+        let cases: [(Kind, rn.config.value.Value, str); 7] = [
+            (.AbcSize, .Int(0), "Assignment Branch Condition size for `laté` is too high. [<0, 2, 1> 2.24/0]"),
+            (.AbcSize, .Int(-1), "Assignment Branch Condition size for `laté` is too high. [<0, 2, 1> 2.24/-1]"),
+            (.AbcSize, .Float(-0.0), "Assignment Branch Condition size for `laté` is too high. [<0, 2, 1> 2.24/-0]"),
+            (.Cyclomatic, .Int(0), "Cyclomatic complexity for `laté` is too high. [2/0]"),
+            (.Cyclomatic, .Int(-1), "Cyclomatic complexity for `laté` is too high. [2/-1]"),
+            (.Perceived, .Int(0), "Perceived complexity for `laté` is too high. [2/0]"),
+            (.Perceived, .Int(-1), "Perceived complexity for `laté` is too high. [2/-1]"),
+        ]
+        for (kind, max, expected) in cases { assert messages(kind, max, [], RUBY_27, source) == [expected.clone()] }
+    }
+}
+
+/// A `define_method` name is a literal's value: its source characters are
+/// transcoded, its escapes are not decoded again (a unicode escape of é is é,
+/// not mojibake), and `AllowedMethods` sees the same name.
+test "latin1 define_method names" {
+    provide { std.sys.Host, prism.C, rx.Cache } {
+        let source = b"# encoding: iso-8859-1\ndefine_method(\"\x5cu00e9\") { a if b }\ndefine_method(:\xe9x) { a if b }\ndefine_method(\"\x5cu00e9y\") { a if b }\ndefine_method('\xe9z') { a if b }\n"
+        assert messages(.Cyclomatic, INT_0, [], RUBY_27, source) == [too_complex("é"), too_complex("éx"), too_complex("éy"), too_complex("éz")]
+        assert messages(.Cyclomatic, INT_0, ["é", "éx"], RUBY_27, source) == [too_complex("éy"), too_complex("éz")]
+    }
+}
+
+priv fn too_complex(name: str) -> str { "Cyclomatic complexity for `${name}` is too high. [2/0]" }

@@ -1,0 +1,82 @@
+namespace rn.cops.style_ip_addresses
+
+pub const COP_NAME: str = "Style/IpAddresses"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleIpAddresses), notes: "zero diffs: spec corpus, spec suite, repos; AllowedAddresses covered; no autocorrect upstream" }
+
+/// `IPV6_MAX_SIZE`: IPv4-mapped IPv6 is the longest.
+const IPV6_MAX_SIZE: u64 = 45
+
+/// `Resolv::IPv4::Regex` (Ruby 3.3.6), its `x` whitespace removed.
+const IPV4: str = "\\A((?x-mi:0|1(?:[0-9][0-9]?)?|2(?:[0-4][0-9]?|5[0-5]?|[6-9])?|[3-9][0-9]?))\\.((?x-mi:0|1(?:[0-9][0-9]?)?|2(?:[0-4][0-9]?|5[0-5]?|[6-9])?|[3-9][0-9]?))\\.((?x-mi:0|1(?:[0-9][0-9]?)?|2(?:[0-4][0-9]?|5[0-5]?|[6-9])?|[3-9][0-9]?))\\.((?x-mi:0|1(?:[0-9][0-9]?)?|2(?:[0-4][0-9]?|5[0-5]?|[6-9])?|[3-9][0-9]?))\\z"
+
+/// `Resolv::IPv6::Regex` (Ruby 3.3.6), its `x` whitespace removed.
+const IPV6: str = "(?:(?x-mi:\\A(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}\\z))|(?:(?x-mi:\\A((?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?)::((?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?)\\z))|(?:(?x-mi:\\A((?:[0-9A-Fa-f]{1,4}:){6,6})(\\d+)\\.(\\d+)\\.(\\d+)\\.(\\d+)\\z))|(?:(?x-mi:\\A((?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?)::((?:[0-9A-Fa-f]{1,4}:)*)(\\d+)\\.(\\d+)\\.(\\d+)\\.(\\d+)\\z))|(?:(?x-mi:\\A[Ff][Ee]80(?::[0-9A-Fa-f]{1,4}){7}%[-0-9A-Za-z._~]+\\z))|(?:(?x-mi:\\A[Ff][Ee]80:(?:((?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?)::((?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?)|:((?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?))?:[0-9A-Fa-f]{1,4}%[-0-9A-Za-z._~]+\\z))"
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    // `Array(cop_config['AllowedAddresses']).map(&:downcase)`: anything but
+    // strings and symbols raises, which the bridge reproduces. A symbol never
+    // equals a string.
+    let allowed: Vec<str> = []
+    if options.get("AllowedAddresses") is .Some(addresses) {
+        for address in addresses.to_array() {
+            match address {
+                .Str(text) => allowed.push(text.lower())
+                .Sym(_) => {}
+                _ => return .Err("AllowedAddresses entry is not a string")
+            }
+        }
+    }
+    .Ok(.StyleIpAddresses(Box.new(configured(move allowed))))
+}
+
+pub struct Configured {
+    /// `allowed_addresses`, downcased.
+    allowed: Vec<str>
+    ipv4: rx.Regex
+    ipv6: rx.Regex
+}
+
+priv fn configured(move allowed: Vec<str>) -> Configured needs { rx.Cache } {
+    Configured { allowed: move allowed, ipv4: rx.ruby(IPV4, 0), ipv6: rx.ruby(IPV6, 0) }
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } { check(cop, file.nodes(), file.source.raw) }
+
+/// `on_str`
+priv fn check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, raw: [u8]) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.StringNode) {
+        let .Some(string) = nodes.node(id).as_string_node() else { continue }
+        let .Some(opening) = string.opening_loc() else { continue }
+        if opening.as_slice().starts_with(b"<<") { continue }
+        let (begin, end) = (string.location().start(), string.location().end())
+        // `node.source[1...-1]`: the opening is one ASCII character, and the last
+        // character is ASCII too unless the whole is no address.
+        if end - begin < 3 || raw[end - 1] >= 0x80 || !cop.is_address(raw[begin + 1..end - 1]) || in_regexp(nodes, id, begin, end) { continue }
+        offenses.push(rn.offense.Offense.new(COP_NAME, "Do not hardcode IP addresses.", begin, end))
+    }
+    move offenses
+}
+
+/// `offense?`
+priv fn Configured.is_address(cop: Configured, text: [u8]) -> bool needs { rx.Cache } {
+    if text.len() > IPV6_MAX_SIZE || !(std.text.is_ascii_hexdigit(text[0]) || text[0] == ':') || !std.bytes.is_ascii(text) { return false }
+    let colon = std.bytes.find_byte_opt(text, ':').is_some()
+    let matches = if colon { cop.ipv6.is_match(text) } else { cop.ipv4.is_match(text) }
+    matches && !cop.allowed.any({ address => std.bytes.eq_ignore_ascii_case(text, 0, text.len(), address) })
+}
+
+/// `ignore_node`: whether an interpolated regexp visited before the string holds
+/// its range. The body of a heredoc opened in the regexp may be outside it.
+priv fn in_regexp(nodes: rn.cops.nodes.NodeIndex, string: u32, begin: u64, end: u64) -> bool {
+    let kinds: [prism.Kind; 2] = [.InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode]
+    for kind in kinds {
+        for regexp in nodes.ids_of(kind) {
+            if regexp > string { break }
+            let range = nodes.node(regexp).location()
+            if range.start() <= begin && range.end() >= end { return true }
+        }
+    }
+    false
+}

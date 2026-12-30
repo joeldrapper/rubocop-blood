@@ -1,0 +1,70 @@
+namespace rn.cops.style_hash_like_case
+
+pub const COP_NAME: str = "Style/HashLikeCase"
+
+priv const MSG: str = "Consider replacing `case-when` with a hash lookup."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleHashLikeCase), notes: "0 diffs: spec corpus, 10 corpus dirs (src + default), MinBranchesCount 1/2/3/4/10/nil/false/0x2/1_0 and invalid values (0, -1, 2.0, true, '3': bridge, as upstream raises) on edge files + 2 repos, TargetRubyVersion 2.7/3.3/3.4 (Parser vs Prism translation: signed numerics `- 1`, `+3.0`, `- 2i`), str/dstr/sym/dsym conditions and bodies (multi-line, adjacent, heredocs, `__FILE__`, `?a`, `%s`, line continuations), composite and operator bodies (`!`/`not`, `==`/`<=>`/`*`, `&.`, literal blocks, `and`/`or`, ranges, regexp/xstr/dsym interpolation, splats, `**`, shorthand hash), empty/comment-only/`nil` else, numbered params/`it`/safe navigation, disable directives, CRLF, BOM, tabs, multibyte, `__END__`, Shift_JIS/ISO-8859-1/binary; no autocorrect upstream" }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let min_branches: u64 = match options.get("MinBranchesCount") {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => 3
+        .Some(rn.config.value.Value.Int(i)) if i > 0 => i.to_u64()
+        .Some(v) => return .Err("MinBranchesCount: ${v.inspect()}")
+    }
+    .Ok(.StyleHashLikeCase(Box.new(Configured { min_branches, fold: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    min_branches: u64
+    /// parser_whitequark reads `- 1` as one literal.
+    fold: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of(.CaseNode) {
+        if nodes.node(id).as_case_node() is .Some(node) && cop.hash_like(file.source.raw, node) {
+            let loc = node.location()
+            offenses.push(rn.offense.Offense.new(COP_NAME, MSG.clone(), loc.start(), loc.end()))
+        }
+    }
+    move offenses
+}
+
+/// Whether every `when` of `node` maps one literal of a type to a literal of
+/// a type, and there is no `else` to speak of.
+fn Configured.hash_like(cop: Configured, source: [u8], node: prism.CaseNode) -> bool needs { std.sys.Env } {
+    let whens = node.conditions()
+    if whens.len() < cop.min_branches || whens.len() == 0 { return false }
+    if node.else_clause() is .Some(otherwise) && otherwise.statements().is_some() { return false }
+    let first_condition = ""
+    let first_body = ""
+    for i in 0..whens.len() {
+        let .Some(branch) = whens.at(i).as_when_node() else { return false }
+        let conditions = branch.conditions()
+        if conditions.len() != 1 { return false }
+        let condition = rn.cops.style_hash_like_case.literal.parser_type(source, conditions.at(0), cop.fold)
+        if condition != "str" && condition != "sym" { return false }
+        let body = cop.body_type(source, branch.statements())
+        if body == "" { return false }
+        if i == 0 {
+            first_condition = condition
+            first_body = body
+        } else if condition != first_condition || body != first_body {
+            return false
+        }
+    }
+    true
+}
+
+/// The Parser type of a `when` body made of literals, else "".
+priv fn Configured.body_type(cop: Configured, source: [u8], statements: Option<prism.StatementsNode>) -> str from {} needs { std.sys.Env } {
+    let .Some(statements) = statements else { return "" }
+    let body = statements.body()
+    if body.is_empty() || !(body.all { one => rn.cops.style_hash_like_case.literal.recursive_basic_literal(one, cop.fold) }) { return "" }
+    if body.len() > 1 { return "begin" }
+    rn.cops.style_hash_like_case.literal.parser_type(source, body.at(0), cop.fold)
+}

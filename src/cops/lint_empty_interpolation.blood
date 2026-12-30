@@ -1,0 +1,56 @@
+namespace rn.cops.lint_empty_interpolation
+
+pub const COP_NAME: str = "Lint/EmptyInterpolation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintEmptyInterpolation), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (9), 10 real-repo runs (src+default), autocorrect a/A on rails/mastodon/discourse and A on rubocop specs (28), adversarial edges (nil/''/\"\" mixes, comments, %()/%q(), heredocs, %W/%I and implicit/rescue arrays, &., _1/it, regexp/xstr/dsym, CRLF, multibyte) under parser_whitequark (2.7, 3.3) and parser_prism (3.3, 3.4), incl. `\"\\<newline>\"` kept under Prism's translator" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Empty interpolation detected."
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintEmptyInterpolation(Box.new(Configured { prism: config.parser_engine() == "parser_prism" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `ParserEngine: parser_prism`
+    prism: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.EmbeddedStatementsNode) {
+        let .Some(embedded) = nodes.node(id).as_embedded_statements_node() else { continue }
+        if embedded.statements() is .Some(statements) && !statements.body().all({ node => cop.is_nothing(node) }) { continue }
+        if in_percent_literal_array(nodes, id) { continue }
+        let (begin, end) = (embedded.location().start(), embedded.location().end())
+        let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.remove(begin, end)]
+        offenses.push(rn.offense.Offense.warning(COP_NAME, MSG.clone(), begin, end).corrected_by(move edits))
+    }
+    move offenses
+}
+
+/// `nil` or an empty string.
+priv fn Configured.is_nothing(cop: Configured, node: prism.Node) -> bool {
+    if node.kind() == .NilNode { return true }
+    let .Some(string) = node.as_string_node() else { return false }
+    let .Some(opening) = string.opening_loc() else { return false }
+    if !string.unescaped().is_empty() || (opening.as_slice() != b"'" && opening.as_slice() != b"\"") { return false }
+    // Prism's translator makes a `dstr` of a line continuation.
+    !cop.prism || std.bytes.count_byte(string.content_loc().as_slice(), '\n') == 0
+}
+
+/// `in_percent_literal_array?`: whether the nearest array is a percent literal.
+/// Parser also has an `array` for the exceptions of a `rescue`.
+priv fn in_percent_literal_array(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let child = id
+    while nodes.parent(child) is .Some(parent) {
+        let node = nodes.node(parent)
+        if node.as_array_node() is .Some(array) { return array.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"%") }
+        if node.as_rescue_node() is .Some(clause) && clause.exceptions().any({ exception => exception.index() == child }) { return false }
+        child = parent
+    }
+    false
+}

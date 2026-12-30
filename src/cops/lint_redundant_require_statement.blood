@@ -1,0 +1,115 @@
+namespace rn.cops.lint_redundant_require_statement
+
+pub const COP_NAME: str = "Lint/RedundantRequireStatement"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRedundantRequireStatement), notes: "0 diffs: spec corpus, corpus (own/default config), TargetRubyVersion 2.0/3.2/4.0 variants, -a/-A autocorrect (repos and specs); 2.0-4.0 edge cases incl. CRLF/BOM" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRedundantRequireStatement(Box.new(Configured { ruby: config.target_ruby_version() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    ruby: f64
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls_to([b"require"]) {
+        if !cop.redundant(call) { continue }
+        let role = role_of(nodes, id)
+        if role is .Value { continue }
+        let range = call.location()
+        let edits: Vec<rn.offense.Edit> = if role is .Statement { [statement_removal(file.source, range)] } else { [] }
+        let offense = rn.offense.Offense.warning(COP_NAME, "Remove unnecessary `require` statement.", range.start(), range.end()).corrected_by(move edits)
+        if role is .ModifierBody(statement) { offense.corrector = .Some(modifier_correction(file.source.raw, range, statement)) }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// `redundant_require_statement?`: `(send nil? :require (str #redundant_feature?))`.
+priv fn Configured.redundant(cop: Configured, call: prism.CallNode) -> bool {
+    if call.receiver().is_some() || call.block().is_some() { return false }
+    let .Some(arguments) = call.arguments() else { return false }
+    if arguments.arguments().len() != 1 { return false }
+    match arguments.arguments().at(0).as_string_node() {
+        .Some(feature) => cop.redundant_feature(feature.unescaped())
+        .None => false
+    }
+}
+
+/// `redundant_feature?`: a feature the target Ruby has already loaded.
+priv fn Configured.redundant_feature(cop: Configured, name: [u8]) -> bool {
+    name == b"enumerator"
+        || (cop.ruby >= 2.1 && name == b"thread")
+        || (cop.ruby >= 2.2 && (name == b"rational" || name == b"complex"))
+        || (cop.ruby >= 2.7 && name == b"ruby2_keywords")
+        || (cop.ruby >= 3.1 && name == b"fiber")
+        || (cop.ruby >= 3.2 && name == b"set")
+        || (cop.ruby >= 4.0 && name == b"pathname")
+}
+
+/// What a `require` is to its parent.
+@derive(Copy)
+enum Role {
+    /// Its value is used: `statement?` is false.
+    Value
+    Statement
+    /// The body of a `modifier_form?`, whose range this is.
+    ModifierBody(prism.Location)
+}
+
+/// `statement?`.
+priv fn role_of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Role {
+    let .Some(parent) = nodes.parent_node(id) else { return .Value }
+    let .Some(statements) = parent.as_statements_node() else {
+        return if parent.kind() == .ParenthesesNode || parent.kind() == .PinnedExpressionNode { .Statement } else { .Value }
+    }
+    // Several statements are a `begin`, whatever holds them.
+    if statements.body().len() > 1 { return .Statement }
+    let .Some(owner) = nodes.parent_node(parent.index()) else { return .Statement }
+    if ends_with_body(owner) { return .ModifierBody(owner.location()) }
+    match owner.kind() {
+        .PreExecutionNode | .PostExecutionNode => .Value
+        .DefNode => if owner.as_def_node() is .Some(def) && def.equal_loc().is_some() { .Value } else { .Statement }
+        .IfNode => if rn.cops.util.conditional.is_ternary(owner) { .Value } else { .Statement }
+        .ElseNode => if nodes.parent_node(owner.index()) is .Some(branch) && rn.cops.util.conditional.is_ternary(branch) { .Value } else { .Statement }
+        _ => .Statement
+    }
+}
+
+/// `modifier_form?`.
+priv fn ends_with_body(node: prism.Node) -> bool {
+    if node.as_if_node() is .Some(statement) {
+        // An `elsif` has no `end` of its own either.
+        return statement.end_keyword_loc().is_none() && statement.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"if"
+    }
+    if node.as_unless_node() is .Some(statement) { return statement.end_keyword_loc().is_none() }
+    if node.as_while_node() is .Some(statement) { return statement.end_keyword_loc().is_none() }
+    if node.as_until_node() is .Some(statement) { return statement.end_keyword_loc().is_none() }
+    false
+}
+
+
+/// `range_for_statement_removal`: the whole line when nothing but a comment
+/// shares it.
+priv fn statement_removal(source: rn.source.SourceFile, range: prism.Location) -> rn.offense.Edit {
+    let raw = source.raw
+    let next = rn.cops.util.skip_space_in_line(raw, range.end())
+    let alone = (next == raw.len() || raw[next] == '\n' || raw[next] == '#') && rn.cops.util.begins_its_line(source, range.start())
+    if alone { return rn.shapes.whole_lines_removal(raw, range.start(), range.end()) }
+    rn.offense.Edit.remove(range.start(), rn.cops.util.range_help.space_right(raw, range.end(), false))
+}
+
+/// Removing the body of a modifier leaves its condition, which needs an
+/// `end`.
+priv fn modifier_correction(raw: [u8], range: prism.Location, statement: prism.Location) -> rn.corrector.Corrector {
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    let _ = corrector.insert_after(statement.start(), statement.end(), b"\nend")
+    let _ = corrector.remove(range.start(), rn.cops.util.range_help.space_right(raw, range.end(), true))
+    move corrector
+}

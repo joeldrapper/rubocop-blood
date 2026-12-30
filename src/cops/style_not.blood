@@ -1,0 +1,87 @@
+namespace rn.cops.style_not
+
+pub const COP_NAME: str = "Style/Not"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleNot), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 5 repos src/default, -a/-A on both; scratch edge cases under Ruby 2.7 (Parser) and 3.4 (Prism translation): explicit setter calls (`a.b=(1)`), index/attr/const/op assignments, `a.!`/`a.~`/`a.[](1)` (binary by selector position), csend and literal-block receivers, `match_with_lvasgn`, `not(x)` vs `not (x)`, `not not a`, CRLF, comment or `\\` after `not`" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleNot(Box.new(Configured { engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config) })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.nodes(), rn.cops.style_redundant_self_assignment.parser_eq.Options { source: file.source.raw, path: file.path, engine: cop.engine, forwarding: 0 })
+}
+
+/// `options` is how to build Parser's tree of the file.
+priv fn check(nodes: rn.cops.nodes.NodeIndex, options: rn.cops.style_redundant_self_assignment.parser_eq.Options) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls_to([b"!"]) {
+        // `prefix_not?`
+        let .Some(keyword) = call.message_loc() else { continue }
+        let .Some(operand) = call.receiver() else { continue }
+        if keyword.as_slice() != b"not" { continue }
+        let offense = rn.offense.Offense.new(COP_NAME, "Use `!` instead of `not`.", keyword.start(), keyword.end())
+        if autocorrect(call, keyword, operand, options) is .Ok(corrector) { offense = offense.corrected_with(move corrector) }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+priv fn autocorrect(call: prism.CallNode, keyword: prism.Location, operand: prism.Node, options: rn.cops.style_redundant_self_assignment.parser_eq.Options) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(options.source.len())
+    let (begin, end) = (keyword.start(), rn.cops.util.range_help.space_right(options.source, keyword.end(), true))
+    if operand.as_call_node() is .Some(comparison) && opposite_method(comparison.name().as_slice()) is .Some(opposite) && comparison.message_loc() is .Some(selector) && is_send(comparison, options) {
+        corrector.remove(begin, end)?
+        corrector.replace(selector.start(), selector.end(), opposite)?
+    } else if requires_parens(operand, options) {
+        corrector.replace(begin, end, "!(")?
+        corrector.insert_after(call.location().end(), call.location().end(), ")")?
+    } else { corrector.replace(begin, end, "!")? }
+    .Ok(move corrector)
+}
+
+/// `OPPOSITE_METHODS`.
+priv fn opposite_method(name: [u8]) -> Option<str> {
+    if name == b"==" { return .Some("!=") }
+    if name == b"!=" { return .Some("==") }
+    if name == b"<=" { return .Some(">") }
+    if name == b">" { return .Some("<=") }
+    if name == b"<" { return .Some(">=") }
+    if name == b">=" { return .Some("<") }
+    .None
+}
+
+/// Whether the call is a Parser `send` node.
+priv fn is_send(call: prism.CallNode, options: rn.cops.style_redundant_self_assignment.parser_eq.Options) -> bool {
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    // `match_op`: `/re/ =~ x` is a `match_with_lvasgn`.
+    if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() { return true }
+    let .Some(receiver) = call.receiver() else { return true }
+    if !(receiver.kind() is .RegularExpressionNode | .InterpolatedRegularExpressionNode) { return true }
+    rn.cops.style_redundant_self_assignment.parser_eq.lower(options, call.as_node()).ty() != .Some("match_with_lvasgn")
+}
+
+/// `requires_parens?`.
+priv fn requires_parens(operand: prism.Node, options: rn.cops.style_redundant_self_assignment.parser_eq.Options) -> bool {
+    // `assignment?` is `MethodDispatchNode#setter_method?` on a
+    // `send`/`csend`: an `operator` (`=`) location, i.e. an
+    // attribute or index write (`a.b = 1`, `a&.b = 1`).
+    if operand.as_call_node() is .Some(call) { return call.equal_loc().is_some() || is_operator_requiring_parens(call, options) }
+    if operand.as_if_node() is .Some(branch) { return branch.if_keyword_loc().is_none() }
+    operand.kind() is .AndNode | .OrNode | .RangeNode | .FlipFlopNode || rn.cops.util.assignment.is_assignment(operand.kind())
+}
+
+/// `operator_method_requiring_parens?`: a binary operator, or `~`.
+priv fn is_operator_requiring_parens(call: prism.CallNode, options: rn.cops.style_redundant_self_assignment.parser_eq.Options) -> bool {
+    let name = call.name().as_slice()
+    let .Some(selector) = call.message_loc() else { return false }
+    if !rn.cops.util.nil_methods.operator_method(name) || !is_send(call, options) { return false }
+    name == b"~" || call.location().start() != selector.start()
+}

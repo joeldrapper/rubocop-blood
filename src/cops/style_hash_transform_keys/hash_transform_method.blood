@@ -1,0 +1,310 @@
+/// `HashTransformMethod`, which is all of `Style/HashTransformKeys` and
+/// `Style/HashTransformValues`.
+namespace rn.cops.style_hash_transform_keys.hash_transform_method
+
+pub fn configured(cop_name: str, side: Side, options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Configured {
+    let ruby = config.target_ruby_version()
+    Configured {
+        cop_name: cop_name.clone(),
+        side,
+        correction_safe: options.corrects_safely(),
+        to_h_takes_block: ruby >= 2.6,
+        numblocks: ruby >= 2.7,
+        itblocks: config.it_block(),
+        engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config),
+    }
+}
+
+
+/// Which half of each pair the cop transforms.
+@derive(Copy, Eq)
+pub enum Side {
+    Keys
+    Values
+}
+
+pub struct Configured {
+    pub cop_name: str
+    pub side: Side
+    /// `safe_autocorrect?`
+    pub correction_safe: bool
+    /// Ruby 2.6
+    pub to_h_takes_block: bool
+    /// Whether Parser makes a block that reads `_1` or `it` a `numblock` or
+    /// `itblock`, rather than a `block` without arguments.
+    pub numblocks: bool
+    pub itblocks: bool
+    pub engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(cop, file.nodes(), file.source, file.path) }
+
+/// `path` is the value of `__FILE__`.
+pub fn check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile, path: [u8]) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([
+        .CallNode,
+        .CallOperatorWriteNode,
+        .CallOrWriteNode,
+        .CallAndWriteNode,
+        .IndexOperatorWriteNode,
+        .IndexOrWriteNode,
+        .IndexAndWriteNode,
+    ]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(call) && cop.block_offense(nodes, call, source) is .Some(offense) { offenses.push(move offense) }
+        if cop.brackets_offense(node, source) is .Some(offense) { offenses.push(move offense) }
+        if cop.to_h_offense(nodes, node, source, path) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A block that builds pairs out of the pairs it is given.
+@derive(Copy)
+struct Transformation {
+    /// The call with the block.
+    call: prism.CallNode
+    parameters: prism.Location
+    body: prism.Location
+    /// The parameter for the side that changes, and what it becomes.
+    parameter: prism.Node
+    expression: prism.Node
+    /// The parameter for the other side.
+    other: [u8]
+}
+
+/// `on_block`: `hash.each_with_object({}) { |(k, v), h| h[k] = foo(v) }` and
+/// `hash.to_h { |k, v| [k, foo(v)] }`.
+priv fn Configured.block_offense(cop: Configured, nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let method = call.name().as_slice()
+    let (begin, end) = (call.location().start(), call.location().end())
+    if method == b"each_with_object" { return cop.offense(cop.each_with_object(nodes, call)?, "each_with_object", begin, end, .None, .None, source) }
+    if method != b"to_h" || !cop.to_h_takes_block || call.arguments().is_some() { return .None }
+    cop.offense(cop.pairs(call.as_node())?, "to_h {...}", begin, end, .None, .None, source)
+}
+
+/// `on_bad_hash_brackets_map`: `Hash[hash.map { |k, v| [k, foo(v)] }]`, which
+/// `Hash[..] += 1` calls too.
+priv fn Configured.brackets_offense(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (safe, receiver, arguments, passes_block, end) = if node.as_call_node() is .Some(call) {
+        if call.name().as_slice() != b"[]" { return .None }
+        (call.is_safe_navigation(), call.receiver(), call.arguments(), call.block() is .Some(block) && block.kind() == .BlockArgumentNode, rn.shapes.send_range(call).1)
+    } else if node.as_index_operator_write_node() is .Some(write) {
+        (write.is_safe_navigation(), write.receiver(), write.arguments(), write.block().is_some(), write.closing_loc().end())
+    } else if node.as_index_or_write_node() is .Some(write) {
+        (write.is_safe_navigation(), write.receiver(), write.arguments(), write.block().is_some(), write.closing_loc().end())
+    } else {
+        let write = node.as_index_and_write_node()?
+        (write.is_safe_navigation(), write.receiver(), write.arguments(), write.block().is_some(), write.closing_loc().end())
+    }
+    if safe || !rn.shapes.is_const_named(receiver?, b"Hash") || passes_block { return .None }
+    let args = arguments?.arguments()
+    if args.len() != 1 { return .None }
+    let found = cop.mapped(args.at(0))?
+    // `strip_prefix_and_suffix(node, 'Hash['.length, ']'.length)`, whatever the
+    // constant's scope.
+    let begin = node.location().start()
+    let prefix_end = rn.cops.util.byte_at_char(source, source.line_index().char_offset(begin) + 5)
+    cop.offense(found, "Hash[_.map {...}]", begin, end, .Some((begin, prefix_end)), .Some((end - 1, end)), source)
+}
+
+/// `on_bad_map_to_h`: `hash.map { |k, v| [k, foo(v)] }.to_h`, which `.to_h ||= 1`
+/// calls too.
+priv fn Configured.to_h_offense(cop: Configured, nodes: rn.cops.nodes.NodeIndex, node: prism.Node, source: rn.source.SourceFile, path: [u8]) -> Option<rn.offense.Offense> {
+    let (name, receiver, end) = if node.as_call_node() is .Some(call) {
+        if has_args(call) { return .None }
+        (call.name(), call.receiver(), rn.shapes.send_range(call).1)
+    } else if node.as_call_operator_write_node() is .Some(write) {
+        (write.read_name(), write.receiver(), write.message_loc()?.end())
+    } else if node.as_call_or_write_node() is .Some(write) {
+        (write.read_name(), write.receiver(), write.message_loc()?.end())
+    } else {
+        let write = node.as_call_and_write_node()?
+        (write.read_name(), write.receiver(), write.message_loc()?.end())
+    }
+    if name.as_slice() != b"to_h" { return .None }
+    let found = cop.mapped(receiver?)?
+    let suffix: Option<(u64, u64)> = if node.as_call_node() is .Some(call) && cop.parent_block_calls(nodes, call, source, path) { .None } else { .Some((found.call.location().end(), end)) }
+    cop.offense(found, "map {...}.to_h", node.location().start(), end, .None, suffix, source)
+}
+
+/// `node.parent&.block_type? && node.parent.send_node == node`. The comparison is
+/// by structure, so it also holds for the body of a block on an equal call.
+priv fn Configured.parent_block_calls(cop: Configured, nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode, source: rn.source.SourceFile, path: [u8]) -> bool {
+    if rn.shapes.literal_block(call).is_some() { return cop.block(call).is_some() }
+    let node = call.as_node()
+    let .Some(body) = nodes.parent_node(node.index()) else { return false }
+    let .Some(block) = nodes.parent_node(body.index()) else { return false }
+    let .Some(outer) = nodes.parent_node(block.index()) else { return false }
+    if !(body.as_statements_node() is .Some(statements) && statements.body().len() == 1) || block.kind() != .BlockNode { return false }
+    if !(outer.as_call_node() is .Some(to_h) && to_h.name().as_slice() == b"to_h" && !has_args(to_h) && cop.block(to_h).is_some()) { return false }
+    let options = rn.cops.style_redundant_self_assignment.parser_eq.Options { source: source.raw, path, engine: cop.engine, forwarding: forwarding(nodes, node.index()) }
+    let .Node(lowered) = rn.cops.style_redundant_self_assignment.parser_eq.lower(options, outer) else { return false }
+    // `(block send args body)`
+    !lowered.children.is_empty() && lowered.children[0] == rn.cops.style_redundant_self_assignment.parser_eq.lower(options, node)
+}
+
+/// What the method around the node forwards.
+priv fn forwarding(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
+    for ancestor in nodes.ancestors(id) {
+        if nodes.node(ancestor).as_def_node() is .Some(method) { return rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(method.parameters()) }
+    }
+    0
+}
+
+/// `(block (call #hash_receiver? {:map :collect}) (args (arg _) (arg _)) (array _ _))`
+priv fn Configured.mapped(cop: Configured, node: prism.Node) -> Option<Transformation> {
+    let call = node.as_call_node()?
+    let method = call.name().as_slice()
+    if (method != b"map" && method != b"collect") || call.arguments().is_some() { return .None }
+    cop.pairs(node)
+}
+
+/// A block on a hash that makes a pair of its two parameters.
+priv fn Configured.pairs(cop: Configured, node: prism.Node) -> Option<Transformation> {
+    let call = node.as_call_node()?
+    let block = cop.block(call)?
+    let params = required_only(block)?
+    let body = rn.cops.util.blocks.only_statement(block)?
+    let array = body.as_array_node()?
+    if params.len() != 2 || array.elements().len() != 2 || !cop.is_hash(call.receiver()?) { return .None }
+    cop.transformation(move call, move block, move body, (params.at(0), params.at(1)), (array.elements().at(0), array.elements().at(1)))
+}
+
+/// `on_bad_each_with_object`:
+/// `(args (mlhs (arg _) (arg _)) (arg _)) (send (lvar _) :[]= _ _)`
+priv fn Configured.each_with_object(cop: Configured, nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode) -> Option<Transformation> {
+    let block = cop.block(call)?
+    if !takes_empty_hash(call) || !cop.is_hash(call.receiver()?) { return .None }
+    let params = required_only(block)?
+    if params.len() != 2 { return .None }
+    let memo = params.at(1).as_required_parameter_node()?.name().as_slice()
+    let pair = params.at(0).as_multi_target_node()?
+    if pair.lefts().len() != 2 || pair.rest().is_some() || !pair.rights().is_empty() { return .None }
+    let body = rn.cops.util.blocks.only_statement(block)?
+    let store = body.as_call_node()?
+    let args = store.arguments()?.arguments()
+    if store.name().as_slice() != b"[]=" || store.block().is_some() || args.len() != 2 || !rn.cops.util.block_parameter.reads(store.receiver()?, memo) { return .None }
+    let found = cop.transformation(move call, move block, move body, (pair.lefts().at(0), pair.lefts().at(1)), (args.at(0), args.at(1)))?
+    if mentions(nodes, found.expression, memo) { .None } else { .Some(found) }
+}
+
+/// The transformation, if the other side of the pair stays as it is.
+priv fn Configured.transformation(cop: Configured, move call: prism.CallNode, move block: prism.BlockNode, move body: prism.Node, move params: (prism.Node, prism.Node), move pair: (prism.Node, prism.Node)) -> Option<Transformation> {
+    let (key, value) = params
+    let (key_expression, value_expression) = pair
+    let (parameter, expression, other, kept) = if cop.side == .Keys { (key, key_expression, value, value_expression) } else { (value, value_expression, key, key_expression) }
+    let _ = parameter.as_required_parameter_node()?
+    let other = other.as_required_parameter_node()?.name().as_slice()
+    if !rn.cops.util.block_parameter.reads(kept, other) { return .None }
+    .Some(Transformation { call, parameters: block.parameters()?.location(), body: body.location(), parameter, expression, other })
+}
+
+/// The call's literal block, if Parser makes it a `block`.
+priv fn Configured.block(cop: Configured, call: prism.CallNode) -> Option<prism.BlockNode> {
+    let block = rn.shapes.literal_block(call)?
+    let plain = rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.numblocks, cop.itblocks)
+    if plain { .Some(block) } else { .None }
+}
+
+
+/// The block's parameters, if it has only required ones.
+priv fn required_only(block: prism.BlockNode) -> Option<prism.NodeList> {
+    let outer = block.parameters()?.as_block_parameters_node()?
+    let params = outer.parameters()?
+    if outer.locals().is_empty() && rn.cops.util.block_argument.only_requireds(params) { .Some(params.requireds()) } else { .None }
+}
+
+/// `hash_receiver?`
+priv fn Configured.is_hash(cop: Configured, node: prism.Node) -> bool {
+    if node.kind() == .HashNode { return true }
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.is_safe_navigation() { return false }
+    let method = std.text.from_utf8_lossy(call.name().as_slice())
+    if rn.shapes.literal_block(call).is_none() {
+        return match method {
+            "to_h" | "to_hash" | "merge" | "merge!" | "update" | "invert" | "except" | "tally" => true
+            _ => false
+        }
+    }
+    if cop.block(call).is_none() { return false }
+    match method {
+        "group_by" | "to_h" | "tally" | "transform_keys" | "transform_keys!" | "transform_values" | "transform_values!" => call.arguments().is_none()
+        "each_with_object" => takes_empty_hash(call)
+        _ => false
+    }
+}
+
+/// Whether the call's only argument is `{}`.
+priv fn takes_empty_hash(call: prism.CallNode) -> bool {
+    let .Some(arguments) = call.arguments() else { return false }
+    let args = arguments.arguments()
+    args.len() == 1 && args.at(0).as_hash_node() is .Some(hash) && hash.elements().is_empty()
+}
+
+/// Whether the call has arguments in Parser, where a `&block` is one.
+priv fn has_args(call: prism.CallNode) -> bool { rn.shapes.has_parser_args(call) }
+
+
+/// `handle_possible_offense`. The correction removes `prefix` and `suffix`.
+priv fn Configured.offense(cop: Configured, found: Transformation, old: str, begin: u64, end: u64, prefix: Option<(u64, u64)>, suffix: Option<(u64, u64)>, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let expression = found.expression
+    let name = found.parameter.as_required_parameter_node()?.name().as_slice()
+    // `noop_transformation?`, `transformation_uses_both_args?` and
+    // `use_transformed_argname?`
+    if rn.cops.util.block_parameter.reads(expression, name) || reads_below(expression, found.other) || !reads_below(expression, name) { return .None }
+    if expression.kind() == .SplatNode { return .None }
+
+    let method = if cop.side == .Keys { "transform_keys" } else { "transform_values" }
+    let edits: Vec<rn.offense.Edit> = []
+    if prefix is .Some((from, to)) { edits.push(rn.offense.Edit.remove(from, to)) }
+    let selector = found.call.message_loc()?
+    let selector_end = if found.call.closing_loc() is .Some(closing) { closing.end() } else { selector.end() }
+    edits.push(rn.offense.Edit.replace(selector.start(), selector_end, std.bytes.of_str(method)))
+    edits.push(rn.offense.Edit.replace(found.parameters.start(), found.parameters.end(), wrapped("|", found.parameter.location(), "|", source)))
+    // A hash without braces needs them outside the array.
+    let (open, close) = if expression.kind() == .KeywordHashNode { ("{ ", " }") } else { ("", "") }
+    edits.push(rn.offense.Edit.replace(found.body.start(), found.body.end(), wrapped(open, expression.location(), close, source)))
+    if suffix is .Some((from, to)) && to > from { edits.push(rn.offense.Edit.remove(from, to)) }
+    let offense = rn.offense.Offense.new(cop.cop_name, "Prefer `${method}` over `${old}`.", begin, end).corrected_by(move edits)
+    offense.correction_safe = cop.correction_safe
+    .Some(move offense)
+}
+
+priv fn wrapped(open: str, inner: prism.Location, close: str, source: rn.source.SourceFile) -> Vec<u8> {
+    let text = std.bytes.of_str(open)
+    source.buffer_bytes(inner.start(), inner.end(), mut text)
+    text.push_str(close)
+    move text
+}
+
+/// Whether `node` is or contains `(lvar name)`.
+priv fn reads_below(node: prism.Node, name: [u8]) -> bool {
+    for at in node.index()..node.end() { if rn.cops.util.block_parameter.reads(node.t.at(at), name) { return true } }
+    false
+}
+
+/// `NodePattern`'s `` `name ``: whether any node here has the symbol among its
+/// children.
+priv fn mentions(nodes: rn.cops.nodes.NodeIndex, node: prism.Node, name: [u8]) -> bool {
+    for at in node.index()..node.end() {
+        // Parser's `match_with_lvasgn` does not hold the names it captures.
+        if nodes.kind(at) == .LocalVariableTargetNode && nodes.parent_node(at) is .Some(parent) && parent.kind() == .MatchWriteNode { continue }
+        if symbol(nodes.node(at)) is .Some(symbol) && symbol == name { return true }
+    }
+    false
+}
+
+/// The symbol a Parser node has as a child.
+priv fn symbol(node: prism.Node) -> Option<[u8]> {
+    match node.kind() {
+        .SymbolNode => .Some(node.as_symbol_node()?.unescaped())
+        .CallNode => .Some(node.as_call_node()?.name().as_slice())
+        .CallTargetNode => .Some(node.as_call_target_node()?.name().as_slice())
+        .CallOperatorWriteNode => .Some(node.as_call_operator_write_node()?.read_name().as_slice())
+        .CallOrWriteNode => .Some(node.as_call_or_write_node()?.read_name().as_slice())
+        .CallAndWriteNode => .Some(node.as_call_and_write_node()?.read_name().as_slice())
+        .DefNode => .Some(node.as_def_node()?.name().as_slice())
+        _ => if rn.cops.util.local_variable.name(node) is .Some(name) { .Some(name) } else { rn.cops.util.parameter_name.of(node) }
+    }
+}

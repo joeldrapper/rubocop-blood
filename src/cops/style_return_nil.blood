@@ -1,0 +1,170 @@
+namespace rn.cops.style_return_nil
+
+pub const COP_NAME: str = "Style/ReturnNil"
+
+pub const RETURN_MSG: str = "Use `return` instead of `return nil`."
+
+pub const RETURN_NIL_MSG: str = "Use `return nil` instead of `return`."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleReturnNil), notes: "0 diffs: copdiff/difftest repos+full rubocop spec suite, -a/-A on repos+minicorpus, EnforcedStyle return+return_nil on repos and an edge file (&., numblock/itblock, lambda/define_method, ternary/&&/or, heredoc, CRLF, multibyte) at Ruby 2.6/2.7/3.3/3.4 x parser_whitequark/parser_prism, enabled without --only; itblock only under parser_prism" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(cop_config)? {
+        "return" => .Return
+        "return_nil" => .ReturnNil
+        name => return .Err("unsupported EnforcedStyle ${name}")
+    }
+    .Ok(.StyleReturnNil(Box.new(Configured { style, numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block() })))
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    Return
+    ReturnNil
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    numblock: bool
+    itblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of(.ReturnNode) {
+        if cop.check(nodes, id) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<rn.offense.Offense> {
+    let node = nodes.node(id).as_return_node()?
+    let wrong = match cop.style {
+        .Return => node.arguments() is .Some(arguments) && arguments.arguments().len() == 1 && arguments.arguments().at(0).kind() == .NilNode
+        .ReturnNil => node.arguments().is_none()
+    }
+    if !wrong { return .None }
+    let place = cop.place(nodes, id)
+    if place == .Suppressed { return .None }
+    let (message, replacement) = match cop.style {
+        .Return => (RETURN_MSG, "return")
+        .ReturnNil => {
+            if place == .TopLevel { return .None }
+            (RETURN_NIL_MSG, if is_operand(nodes, id) { "(return nil)" } else { "return nil" })
+        }
+    }
+    let range = node.location()
+    let edit = rn.offense.Edit.replace(range.start(), range.end(), std.bytes.of_str(replacement))
+    .Some(rn.offense.Offense.new(COP_NAME, message.clone(), range.start(), range.end()).corrected_by([move edit]))
+}
+
+/// What the `block`/`any_def` ancestors make of a `return`.
+@derive(Copy, Eq)
+enum Place {
+    /// No block or method around it.
+    TopLevel
+    Inside
+    /// Inside a block with arguments on a `send` with a receiver.
+    Suppressed
+}
+
+/// What one `block`/`any_def` ancestor does to the walk.
+@derive(Copy)
+enum Frame {
+    /// A `def`/`defs`, a lambda block, or a `define_method` block.
+    Stop
+    /// A block without arguments, a block whose send is not a receiver
+    /// `send`, or a numblock/itblock (not visited by the walk): go on.
+    Skip
+    /// A block with arguments on a `send` with a receiver: no offense.
+    Suppress
+}
+
+priv fn Configured.place(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Place {
+    let current = id
+    let place: Place = .TopLevel
+    while nodes.parent(current) is .Some(parent) {
+        current = parent
+        if cop.frame(nodes.node(parent)) is .Some(frame) {
+            match frame {
+                .Stop => return .Inside
+                .Skip => place = .Inside
+                .Suppress => return .Suppressed
+            }
+        }
+    }
+    place
+}
+
+priv fn Configured.frame(cop: Configured, node: prism.Node) -> Option<Frame> {
+    match node.kind() {
+        .DefNode => .Some(.Stop)
+        .LambdaNode => .Some(if cop.special_block(node.as_lambda_node()?.parameters()) { Frame.Skip } else { Frame.Stop })
+        .CallNode => {
+            let call = node.as_call_node()?
+            .Some(cop.block_frame(call, rn.shapes.literal_block(call)?))
+        }
+        .SuperNode => {
+            if node.as_super_node()?.block()?.kind() != .BlockNode { return .None }
+            .Some(.Skip)
+        }
+        .ForwardingSuperNode => {
+            let _ = node.as_forwarding_super_node()?.block()?
+            .Some(.Skip)
+        }
+        _ => .None
+    }
+}
+
+/// Whether Parser makes a block with these parameters a `numblock`/`itblock`.
+priv fn Configured.special_block(cop: Configured, parameters: Option<prism.Node>) -> bool {
+    let .Some(node) = parameters else { return false }
+    match node.kind() {
+        .NumberedParametersNode => cop.numblock
+        .ItParametersNode => cop.itblock
+        _ => false
+    }
+}
+
+priv fn Configured.block_frame(cop: Configured, call: prism.CallNode, block: prism.BlockNode) -> Frame {
+    if cop.special_block(block.parameters()) { return .Skip }
+    let name = call.name().as_slice()
+    if name == b"lambda" { return .Stop }
+    let defines = !call.is_safe_navigation() && (name == b"define_method" || name == b"define_singleton_method")
+    if defines && call.arguments() is .Some(arguments) && arguments.arguments().len() == 1 { return .Stop }
+    if !has_arguments(block.parameters()) { return .Skip }
+    if call.receiver().is_some() && !call.is_safe_navigation() { .Suppress } else { .Skip }
+}
+
+/// Whether Parser's `args` node of a plain block has children.
+priv fn has_arguments(parameters: Option<prism.Node>) -> bool {
+    let .Some(node) = parameters else { return false }
+    if node.kind() == .NumberedParametersNode || node.kind() == .ItParametersNode { return false }
+    let .Some(outer) = node.as_block_parameters_node() else { return true }
+    if !outer.locals().is_empty() { return true }
+    let .Some(p) = outer.parameters() else { return false }
+    !p.requireds().is_empty() || !p.optionals().is_empty() || p.rest().is_some() || !p.posts().is_empty() || !p.keywords().is_empty() || p.keyword_rest().is_some() || p.block().is_some()
+}
+
+/// Whether the node's Parser parent is `&&`/`||` or a ternary.
+priv fn is_operand(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    let node = nodes.node(parent)
+    match node.kind() {
+        .AndNode => node.as_and_node() is .Some(both) && both.operator_loc().as_slice() == b"&&"
+        .OrNode => node.as_or_node() is .Some(either) && either.operator_loc().as_slice() == b"||"
+        .IfNode => rn.cops.util.conditional.is_ternary(node)
+        // The only statement of a ternary's branch.
+        .StatementsNode => {
+            if node.as_statements_node() is .Some(statements) && statements.body().len() != 1 { return false }
+            let .Some(above) = nodes.parent(parent) else { return false }
+            if nodes.kind(above) != .ElseNode { return rn.cops.util.conditional.is_ternary(nodes.node(above)) }
+            nodes.parent_node(above) is .Some(branch) && rn.cops.util.conditional.is_ternary(branch)
+        }
+        _ => false
+    }
+}

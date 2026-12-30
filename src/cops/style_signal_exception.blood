@@ -1,0 +1,132 @@
+namespace rn.cops.style_signal_exception
+
+pub const COP_NAME: str = "Style/SignalException"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSignalException), status: rn.cops.Status.Verified, notes: "0 diffs vs 1.92.3: copdiff spec dirs + 10 repo runs (137), difftest repos (113) + full spec suite (82); repos with only_fail (8050) / semantic (7254) / semantic+parser_prism 3.4; edge file (all 3 styles x whitequark 2.7/3.4, prism 3.4; nested rescue/else/ensure, modifiers, numblock/itblock, heredoc, CRLF, multibyte, &., Kernel op-assigns, def fail) incl. -a/-A, Safe/SafeAutoCorrect/AutoCorrect false; autocorrect a/A 0 diffs on repos and mini spec corpus" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const FAIL_MSG: str = "Use `fail` instead of `raise` to signal exceptions."
+
+priv const RAISE_MSG: str = "Use `raise` instead of `fail` to rethrow exceptions."
+
+priv const ONLY_RAISE_MSG: str = "Always use `raise` to signal exceptions."
+
+priv const ONLY_FAIL_MSG: str = "Always use `fail` to signal exceptions."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match options.get("EnforcedStyle") {
+        .None => .OnlyRaise
+        .Some(value) => match value.as_str() {
+            .Some("only_raise") => Style.OnlyRaise
+            .Some("only_fail") => Style.OnlyFail
+            .Some("semantic") => Style.Semantic
+            _ => return .Err("unsupported EnforcedStyle ${value.to_s()}")
+        }
+    }
+    // `Offense#correction_safe` is `safe_autocorrect?`.
+    let safe = options.corrects_safely()
+    .Ok(.StyleSignalException(Box.new(Configured { style, safe })))
+}
+
+
+@derive(Copy, Eq)
+pub enum Style {
+    OnlyRaise
+    OnlyFail
+    Semantic
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses = check(file.nodes(), cop.style)
+    for offense in mut offenses { offense.correction_safe = cop.safe }
+    move offenses
+}
+
+priv fn check(nodes: rn.cops.nodes.NodeIndex, style: Style) -> Vec<rn.offense.Offense> {
+    // `custom_fail_defined?`: `{(def :fail ...) (defs _ :fail ...)}`
+    if style == .OnlyRaise {
+        for id in nodes.ids_of(.DefNode) {
+            if nodes.node(id).as_def_node() is .Some(definition) && definition.name().as_slice() == b"fail" { return [] }
+        }
+    }
+    let offenses: Vec<rn.offense.Offense> = []
+    // An attribute's op-assign reads it with a `send`.
+    for id in nodes.ids_of_any([.CallNode, .CallOrWriteNode, .CallAndWriteNode, .CallOperatorWriteNode]) {
+        if signal(nodes.node(id)) is .Some(found) && judge(found, style, nodes, id) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A `command_or_kernel_call?` of `raise` or `fail`.
+@derive(Copy)
+struct Signal {
+    raise: bool
+    selector: prism.Location
+}
+
+priv fn signal(node: prism.Node) -> Option<Signal> {
+    if node.as_call_node() is .Some(call) {
+        return signal_send(call.name().as_slice(), call.receiver(), call.is_safe_navigation(), call.message_loc())
+    }
+    if node.as_call_or_write_node() is .Some(write) {
+        return signal_send(write.read_name().as_slice(), write.receiver(), write.is_safe_navigation(), write.message_loc())
+    }
+    if node.as_call_and_write_node() is .Some(write) {
+        return signal_send(write.read_name().as_slice(), write.receiver(), write.is_safe_navigation(), write.message_loc())
+    }
+    let write = node.as_call_operator_write_node()?
+    signal_send(write.read_name().as_slice(), write.receiver(), write.is_safe_navigation(), write.message_loc())
+}
+
+priv fn signal_send(name: [u8], receiver: Option<prism.Node>, safe_navigation: bool, selector: Option<prism.Location>) -> Option<Signal> {
+    let raise = name == b"raise"
+    if safe_navigation || (!raise && name != b"fail") { return .None }
+    if receiver is .Some(receiver) && !rn.shapes.is_global_const(receiver, [b"Kernel"]) { return .None }
+    .Some(Signal { raise, selector: selector? })
+}
+
+priv fn judge(found: Signal, style: Style, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<rn.offense.Offense> {
+    let rethrow = style == .Semantic && in_resbody(nodes, id)
+    let (message, replacement) = match style {
+        .OnlyRaise if !found.raise => (ONLY_RAISE_MSG, "raise")
+        .OnlyFail if found.raise => (ONLY_FAIL_MSG, "fail")
+        .Semantic if found.raise && !rethrow => (FAIL_MSG, "fail")
+        .Semantic if !found.raise && rethrow => (RAISE_MSG, "raise")
+        _ => return .None
+    }
+    let (begin, end) = (found.selector.start(), found.selector.end())
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))
+    .Some(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by([move edit]))
+}
+
+/// Whether the nearest enclosing Parser `rescue` node (a `begin` with a rescue
+/// clause, or a rescue modifier) holds the node in a `resbody` rather than in
+/// its body. A `rescue`'s `else` is neither, and its `ensure` belongs to the
+/// outer one.
+priv fn in_resbody(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let child = id
+    while nodes.parent(child) is .Some(parent) {
+        match nodes.kind(parent) {
+            .BeginNode => {
+                let rescues = match nodes.node(parent).as_begin_node() {
+                    .Some(begin) => begin.rescue_clause().is_some()
+                    .None => false
+                }
+                if rescues && (nodes.kind(child) == .StatementsNode || nodes.kind(child) == .ElseNode) { return false }
+            }
+            .RescueNode => { if nodes.kind(child) != .RescueNode { return true } }
+            // The expression comes first, then what rescues it.
+            .RescueModifierNode => return child != parent + 1
+            _ => {}
+        }
+        child = parent
+    }
+    false
+}

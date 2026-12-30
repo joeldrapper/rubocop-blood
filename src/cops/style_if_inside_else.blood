@@ -1,0 +1,271 @@
+namespace rn.cops.style_if_inside_else
+
+pub const COP_NAME: str = "Style/IfInsideElse"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleIfInsideElse), notes: "0 diffs: spec corpus, corpus (src/default), autocorrect -a/-A; `range_with_comments` association rebuilt for the nested `if` branch only; upstream quirks kept: a trailing comment a descendant takes is dropped (`foo(1) # c`), `else# c` is not a comment between. Verified: native path for AllowIfModifier true/false; copdiff spec+default+src 225/225; difftest spec, repos and -a/-A 0 diffs; edges (CRLF, binary/Latin-1/Shift_JIS incl. then/modifier forms, multibyte, shebang+magic, heredocs, comments, numblock/itblock/csend bodies, nested/then/modifier/unless/ternary/parenthesized shapes, disable directive) 0 diffs at TargetRubyVersion 2.7/3.3/3.4 for both option values, offenses and -a/-A; fixed corrections copying source via lossy UTF-8 (binary bytes became U+FFFD), now `buffer_bytes`" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG: str = "Convert `if` nested inside `else` to `elsif`."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleIfInsideElse(Box.new(Configured { allow_if_modifier: options.is_on("AllowIfModifier") })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `AllowIfModifier`
+    allow_if_modifier: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let nodes = file.nodes()
+    // Corrected conditionals (`ignore_node`): one inside them waits for the next pass.
+    let corrected: Vec<(u64, u64)> = []
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.IfNode) {
+        let node = nodes.node(id)
+        let .Some(nested) = nested_if(node) else { continue }
+        if is_modifier(nested.inner) {
+            if cop.allow_if_modifier { continue }
+        } else if nested.follows_comment(file.parse) { continue }
+
+        let keyword = nested.keyword
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), keyword.start(), keyword.end())
+        let (begin, end) = (node.location().start(), node.location().end())
+        if file.enabled_lines(COP_NAME, keyword.start(), keyword.end()) && !corrected.any({ outer => outer.0 <= begin && end <= outer.1 }) && !shares_lines_with_other_code(nested.inner, file) {
+            corrected.push((begin, end))
+            if correction(nested, file) is .Ok(corrector) { offense = (move offense).corrected_with(move corrector) }
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// An `if` that is all there is in an `else`.
+@derive(Copy)
+struct Nested {
+    else_keyword: prism.Location
+    inner: prism.IfNode
+    keyword: prism.Location
+}
+
+priv fn nested_if(node: prism.Node) -> Option<Nested> {
+    let outer = node.as_if_node()?
+    // A ternary has none.
+    let _ = outer.if_keyword_loc()?
+    let clause = outer.subsequent()?.as_else_node()?
+    let body = clause.statements()?.body()
+    if body.len() != 1 { return .None }
+    let inner = body.at(0).as_if_node()?
+    let keyword = inner.if_keyword_loc()?
+    if keyword.as_slice() != b"if" { return .None }
+    .Some(Nested { else_keyword: clause.else_keyword_loc(), inner, keyword })
+}
+
+/// Whether there is a comment between `else` and `if`. One right after `else`, without a
+/// space, does not count.
+priv fn Nested.follows_comment(nested: Nested, tree: prism.Tree) -> bool {
+    tree.comment_list.any({ comment => comment.start.to_u64() > nested.else_keyword.end() && comment.start.to_u64() < nested.keyword.start() })
+}
+
+priv fn is_modifier(node: prism.IfNode) -> bool { node.end_keyword_loc().is_none() }
+
+/// `then?`
+priv fn has_then(node: prism.IfNode) -> bool { node.then_keyword_loc() is .Some(then) && then.as_slice() == b"then" }
+
+/// The range of a branch, a Parser `begin` if it has several statements.
+priv fn body_range(statements: Option<prism.StatementsNode>) -> Option<(u64, u64)> {
+    let body = statements?.body()
+    .Some((body.first()?.location().start(), body.last()?.location().end()))
+}
+
+/// `shares_lines_with_other_code?`: whether what the correction moves is not on lines
+/// of its own.
+priv fn shares_lines_with_other_code(inner: prism.IfNode, file: rn.cops.FileContext) -> bool needs { rx.Cache } {
+    if has_then(inner) { return false }
+    let begin = inner.as_node().location().start()
+    let .Some(closing) = inner.end_keyword_loc() else { return !rn.cops.util.begins_its_line(file.source, begin) }
+    if !has_own_lines(begin, inner.predicate().location().end(), file.source) || !has_own_lines(closing.start(), closing.end(), file.source) { return true }
+    branch_with_comments(inner, file) is .Some((from, to)) && !has_own_lines(from, to, file.source)
+}
+
+/// `begins_its_line?` and `ends_its_line?`, which a comment may follow.
+priv fn has_own_lines(begin: u64, end: u64, source: rn.source.SourceFile) -> bool {
+    if !rn.cops.util.begins_its_line(source, begin) { return false }
+    let raw = source.raw
+    let at = rn.cops.util.skip_space_in_line(raw, end)
+    at == raw.len() || raw[at] == '\n' || raw[at] == '#'
+}
+
+/// `range_with_comments` of the inner `if`'s branch, with the comments that
+/// `ast_with_comments` gives it: those before it, and the one at its end.
+priv fn branch_with_comments(inner: prism.IfNode, file: rn.cops.FileContext) -> Option<(u64, u64)> needs { rx.Cache } {
+    let body = inner.statements()?.body()
+    let (begin, end) = body_range(inner.statements())?
+    // A `begin` never gets a comment before its first child does, or after its last.
+    if body.len() > 1 { return .Some((begin, end)) }
+    let node = body.at(0)
+    let lines = file.source.line_index()
+    let (condition_end, last_line) = (inner.predicate().location().end(), lines.line_of(end))
+    let comments = rn.cops.mixins.comment_association.associable(file.parse)
+    let index: u64 = 0
+    while index < comments.len() && comments[index].begin < condition_end { index += 1 }
+    if node.kind() != .ParenthesesNode {
+        // The first one on a line after the condition.
+        let first = index
+        while first < comments.len() && lines.line_of(comments[first].begin) == lines.line_of(condition_end) { first += 1 }
+        if first < comments.len() && comments[first].begin < begin { begin = comments[first].begin }
+    }
+    while index < comments.len() && comments[index].begin < end { index += 1 }
+    if index < comments.len() && lines.line_of(comments[index].begin) == last_line && !has_descendant_ending_on(node, last_line, lines) { end = comments[index].end }
+    .Some((begin, end))
+}
+
+/// Whether a Parser descendant of `root` ends on `line`, and so gets a comment there
+/// before `root` does.
+priv fn has_descendant_ending_on(root: prism.Node, line: u64, lines: rn.source.LineIndex) -> bool {
+    if has_late_part(root) { return true }
+    for at in root.index()..root.end() {
+        let node = root.t.at(at)
+        if at != root.index() {
+            if !node.entered() || is_transparent(node) { continue }
+            if lines.line_of(parser_end(node)) == line { return true }
+        }
+        if folded_end(node) is .Some(end) && lines.line_of(end) == line { return true }
+    }
+    false
+}
+
+/// Whether Parser has a child of `root` that Prism has no node for and that ends on its
+/// last line, or starts after a comment on its first: the part of a string for each
+/// line, the `str` of an `xstr` or the `regopt` of a regexp.
+priv fn has_late_part(root: prism.Node) -> bool {
+    match root.kind() {
+        .RegularExpressionNode | .InterpolatedRegularExpressionNode | .MatchLastLineNode | .InterpolatedMatchLastLineNode => true
+        .StringNode => root.as_string_node() is .Some(string) && has_several_lines(string.content_loc().as_slice())
+        .SymbolNode => root.as_symbol_node() is .Some(symbol) && has_several_lines(symbol.content_loc().as_slice())
+        .XStringNode => root.as_x_string_node() is .Some(string) && !string.content_loc().as_slice().is_empty()
+        // The first part of a heredoc gets the comment on the line that opens it.
+        .InterpolatedStringNode => root.as_interpolated_string_node() is .Some(string) && !string.parts().is_empty() && string.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<")
+        .InterpolatedXStringNode => root.as_interpolated_x_string_node() is .Some(string) && !string.parts().is_empty() && string.opening_loc().as_slice().starts_with(b"<<")
+        _ => false
+    }
+}
+
+priv fn has_several_lines(content: [u8]) -> bool { std.bytes.find_byte_opt(content, '\n') is .Some(newline) && newline + 1 < content.len() }
+
+/// Whether Parser has no node for this one, or gives it another range. Its children
+/// count.
+priv fn is_transparent(node: prism.Node) -> bool {
+    match node.kind() {
+        .StatementsNode | .ArgumentsNode | .BlockNode | .ElseNode | .EnsureNode | .RescueNode | .NumberedParametersNode | .ItParametersNode => true
+        _ => node.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_none()
+    }
+}
+
+/// The end of the `send` that Parser has inside a `block`, which Prism folds into one node.
+priv fn folded_end(node: prism.Node) -> Option<u64> {
+    match node.kind() {
+        .LambdaNode => .Some(node.as_lambda_node()?.operator_loc().end())
+        .CallNode => {
+            let call = node.as_call_node()?
+            let _ = rn.shapes.literal_block(call)?
+            .Some(rn.shapes.send_range(call).1)
+        }
+        .SuperNode => {
+            let call = node.as_super_node()?
+            let _ = call.block()?.as_block_node()?
+            if call.rparen_loc() is .Some(paren) { return .Some(paren.end()) }
+            if call.arguments() is .Some(arguments) { return .Some(arguments.location().end()) }
+            .Some(call.keyword_loc().end())
+        }
+        .ForwardingSuperNode => {
+            let _ = node.as_forwarding_super_node()?.block()?
+            .Some(node.location().start() + 5)
+        }
+        _ => .None
+    }
+}
+
+/// Where a node ends for Parser: an `elsif` does not take in the `end`.
+priv fn parser_end(node: prism.Node) -> u64 {
+    let end = node.location().end()
+    let .Some(last) = node.as_if_node() else { return end }
+    if !(last.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif") { return end }
+    while last.subsequent() is .Some(next) {
+        if next.as_else_node() is .Some(clause) { return if body_range(clause.statements()) is .Some(body) { body.1 } else { clause.else_keyword_loc().end() } }
+        let .Some(link) = next.as_if_node() else { break }
+        last = link
+    }
+    if body_range(last.statements()) is .Some(body) { return body.1 }
+    if last.then_keyword_loc() is .Some(then) { return then.end() }
+    last.predicate().location().end()
+}
+
+/// `autocorrect`
+priv fn correction(nested: Nested, file: rn.cops.FileContext) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> needs { rx.Cache } {
+    let (inner, source) = (nested.inner, file.source)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let node = inner.as_node().location()
+    if has_then(inner) {
+        // `IfThenCorrector` puts it on several lines first.
+        let text: Vec<u8> = []
+        push_multiline(inner, " ".repeat(rn.cops.util.column(source, node.start())), source, mut text)
+        corrector.replace(node.start(), node.end(), text)?
+        return .Ok(move corrector)
+    }
+    let condition = inner.predicate().location()
+    let clause = std.bytes.of_str("elsif ")
+    source.buffer_bytes(condition.start(), condition.end(), mut clause)
+    corrector.replace(nested.else_keyword.start(), nested.else_keyword.end(), clause)?
+
+    let .Some(closing) = inner.end_keyword_loc() else {
+        if body_range(inner.statements()) is .Some(body) { corrector.remove(body.1, condition.end())? }
+        return .Ok(move corrector)
+    }
+    let emptied = (node.start(), condition.end())
+    if branch_with_comments(inner, file) is .Some((begin, end)) {
+        let branch: Vec<u8> = []
+        source.buffer_bytes(begin, end, mut branch)
+        corrector.replace(node.start(), condition.end(), branch)?
+        emptied = (begin, end)
+    }
+    remove_lines(mut corrector, emptied.0, emptied.1, source.raw)?
+    corrector.remove(condition.start(), condition.end())?
+    remove_lines(mut corrector, closing.start(), closing.end(), source.raw)?
+    .Ok(move corrector)
+}
+
+priv fn remove_lines(mut corrector: rn.corrector.Corrector, begin: u64, end: u64, raw: [u8]) -> Result<(), rn.corrector.CorrectorError> {
+    let lines = rn.shapes.whole_lines_removal(raw, begin, end)
+    corrector.remove(lines.begin, lines.end)
+}
+
+/// `IfThenCorrector#replacement`, without any indentation of the branches.
+priv fn push_multiline(node: prism.IfNode, indent: str, source: rn.source.SourceFile, mut out: Vec<u8>) {
+    let .Some(keyword) = node.if_keyword_loc() else { return }
+    let condition = node.predicate().location()
+    if keyword.as_slice() == b"elsif" { out.push_str(indent) }
+    out.push_bytes(keyword.as_slice())
+    out.push(' ')
+    source.buffer_bytes(condition.start(), condition.end(), mut out)
+    out.push('\n')
+    out.push_str(indent)
+    if body_range(node.statements()) is .Some((begin, end)) { source.buffer_bytes(begin, end, mut out) } else { out.push_str("nil") }
+    out.push('\n')
+    let .Some(next) = node.subsequent() else {
+        out.push_str("end")
+        return
+    }
+    if next.as_if_node() is .Some(link) { return push_multiline(link, indent, source, mut out) }
+    if next.as_else_node() is .Some(clause) && body_range(clause.statements()) is .Some((begin, end)) {
+        out.push_str(indent)
+        out.push_str("else\n")
+        out.push_str(indent)
+        source.buffer_bytes(begin, end, mut out)
+        out.push('\n')
+        out.push_str(indent)
+    }
+    out.push_str("end")
+}

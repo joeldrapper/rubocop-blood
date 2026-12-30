@@ -1,0 +1,230 @@
+/// The `GemspecHelp` mixin: the block of a gemspec and what is called on its
+/// variable.
+namespace rn.cops.gemspec_attribute_assignment.gemspec_help
+
+/// What Parser's shapes depend on in the target Ruby.
+@derive(Copy)
+pub struct Options {
+    /// `_1` is `(lvar :_1)`: from Ruby 2.7.
+    numbered_parameters: bool
+    /// `it` in a block without parameters is `(lvar :it)`: from Ruby 3.4.
+    it_parameter: bool
+    /// A sign, blanks and a number (`- 1`, `+ 1.5`) are one literal: before
+    /// Ruby 3.3. After, they are `(send (int 1) :-@)`, as in Prism.
+    spaced_signed_numbers: bool
+}
+
+pub fn Options.from_config(config: rn.config.config.Config) -> Options {
+    let ruby = config.target_ruby_version()
+    Options { numbered_parameters: ruby >= 2.7, it_parameter: config.it_block(), spaced_signed_numbers: ruby < 3.3 }
+}
+
+/// The name of the Parser `lvar` a node is.
+pub fn Options.local_name(options: Options, node: prism.Node) -> Option<[u8]> {
+    if node.kind() == .ItLocalVariableReadNode && options.it_parameter { return .Some(b"it") }
+    let name = node.as_local_variable_read_node()?.name().as_slice()
+    let numbered = name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9'
+    if numbered && !options.numbered_parameters { .None } else { .Some(name) }
+}
+
+/// A `Gem::Specification.new do |spec| ... end`.
+@derive(Copy)
+pub struct GemSpecification {
+    call: prism.CallNode
+    block: prism.BlockNode
+    /// The name of the block's parameter.
+    block_var: [u8]
+}
+
+/// `gem_specification?` of the call that has the block.
+pub fn gem_specification_call(call: prism.CallNode) -> Option<GemSpecification> {
+    if !is_specification_new(call) { return .None }
+    let block = rn.shapes.literal_block(call)?
+    let parameters = block.parameters()?.as_block_parameters_node()?
+    if !parameters.locals().is_empty() { return .None }
+    .Some(GemSpecification { call, block, block_var: only_required(parameters.parameters()?)? })
+}
+
+/// `(send (const (const {cbase nil?} :Gem) :Specification) :new)`.
+pub fn is_specification_new(call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"new" || call.is_safe_navigation() || rn.shapes.has_parser_args(call) { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    let .Some(path) = receiver.as_constant_path_node() else { return false }
+    let (.Some(name), .Some(parent)) = (path.name(), path.parent()) else { return false }
+    name.as_slice() == b"Specification" && rn.shapes.is_global_const(parent, [b"Gem"])
+}
+
+/// The name of the only parameter, a plain required one (`|x|` or `|x,|`).
+priv fn only_required(parameters: prism.ParametersNode) -> Option<[u8]> {
+    if parameters.requireds().len() != 1 || !rn.cops.util.block_argument.only_requireds(parameters) { return .None }
+    .Some(parameters.requireds().at(0).as_required_parameter_node()?.name().as_slice())
+}
+
+/// The names of the methods that declare a dependency.
+pub fn adds_dependency(name: [u8]) -> bool {
+    name == b"add_dependency" || name == b"add_runtime_dependency" || name == b"add_development_dependency"
+}
+
+
+/// rubocop-ast's `Node#literal?`. `__FILE__` and `__LINE__` are a `str` and an
+/// `int` in Parser, but `__ENCODING__` is a `const` and `(1)` a `begin`.
+pub fn is_literal(node: prism.Node, options: Options) -> bool {
+    match node.kind() {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SymbolNode | .InterpolatedSymbolNode => true
+        .RegularExpressionNode | .InterpolatedRegularExpressionNode | .ArrayNode | .HashNode | .KeywordHashNode | .RangeNode => true
+        .TrueNode | .FalseNode | .NilNode | .SourceFileNode | .SourceLineNode => true
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => true
+        .CallNode => options.spaced_signed_numbers && signed_number(node).is_some()
+        _ => false
+    }
+}
+
+/// The number in `- 1` or `+ 1`, which Prism calls `-@` or `+@` on; not in
+/// `- -1` or `1.-@`.
+pub fn signed_number(node: prism.Node) -> Option<prism.Node> {
+    let call = node.as_call_node()?
+    let sign = call.name().as_slice()
+    if sign != b"-@" && sign != b"+@" { return .None }
+    if call.call_operator_loc().is_some() || call.arguments().is_some() || call.block().is_some() { return .None }
+    let number = call.receiver()?
+    let numeric = number.kind() is .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode
+    if numeric && std.text.is_ascii_digit(number.location().as_slice()[0]) { .Some(number) } else { .None }
+}
+
+/// A Parser `send` or `csend` with a receiver, which is not always a call in Prism: a target
+/// like `a.b` in `a.b, c = 1` is `b=` without arguments, and `a.b += 1` holds the
+/// read of `a.b`.
+@derive(Copy)
+pub struct Send {
+    /// The Prism node's number.
+    id: u32
+    receiver: prism.Node
+    /// It is a `csend`.
+    safe: bool
+    name: [u8]
+    begin: u64
+    end: u64
+}
+
+const SENDS: [prism.Kind; 9] = [.CallNode, .CallTargetNode, .IndexTargetNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode]
+
+pub fn send_of(node: prism.Node) -> Option<Send> {
+    let begin = node.location().start()
+    let end = node.location().end()
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            .Some(Send { id: node.index(), receiver: call.receiver()?, safe: call.is_safe_navigation(), name: call.name().as_slice(), begin, end: rn.shapes.send_range(call).1 })
+        }
+        .CallTargetNode => {
+            let target = node.as_call_target_node()?
+            .Some(Send { id: node.index(), receiver: target.receiver(), safe: target.is_safe_navigation(), name: target.name().as_slice(), begin, end })
+        }
+        .IndexTargetNode => .Some(Send { id: node.index(), receiver: node.as_index_target_node()?.receiver(), safe: false, name: b"[]=", begin, end })
+        .CallOperatorWriteNode => {
+            let write = node.as_call_operator_write_node()?
+            .Some(Send { id: node.index(), receiver: write.receiver()?, safe: write.is_safe_navigation(), name: write.read_name().as_slice(), begin, end: read_end(write.message_loc(), end) })
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            .Some(Send { id: node.index(), receiver: write.receiver()?, safe: write.is_safe_navigation(), name: write.read_name().as_slice(), begin, end: read_end(write.message_loc(), end) })
+        }
+        .CallAndWriteNode => {
+            let write = node.as_call_and_write_node()?
+            .Some(Send { id: node.index(), receiver: write.receiver()?, safe: write.is_safe_navigation(), name: write.read_name().as_slice(), begin, end: read_end(write.message_loc(), end) })
+        }
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            .Some(Send { id: node.index(), receiver: write.receiver()?, safe: write.is_safe_navigation(), name: b"[]", begin, end: write.closing_loc().end() })
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            .Some(Send { id: node.index(), receiver: write.receiver()?, safe: write.is_safe_navigation(), name: b"[]", begin, end: write.closing_loc().end() })
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            .Some(Send { id: node.index(), receiver: write.receiver()?, safe: write.is_safe_navigation(), name: b"[]", begin, end: write.closing_loc().end() })
+        }
+        _ => .None
+    }
+}
+
+/// Where the read in `a.b += 1` ends: at `b`.
+priv fn read_end(selector: Option<prism.Location>, fallback: u64) -> u64 {
+    match selector {
+        .Some(range) => range.end()
+        .None => fallback
+    }
+}
+
+/// `spec.<attribute>[key] = value`.
+@derive(Copy)
+pub struct IndexedAssignment {
+    id: u32
+    attribute: [u8]
+    /// A literal.
+    key: prism.Node
+    begin: u64
+    end: u64
+}
+
+/// The mixin on one file.
+@derive(Copy)
+pub struct GemspecHelp {
+    options: Options
+    nodes: rn.cops.nodes.NodeIndex
+    /// The variable of the file's first gemspec block.
+    block_var: Option<[u8]>
+}
+
+pub fn GemspecHelp.new(nodes: rn.cops.nodes.NodeIndex, options: Options) -> GemspecHelp {
+    for id in nodes.ids_of(.CallNode) {
+        if nodes.node(id).as_call_node() is .Some(call) && gem_specification_call(call) is .Some(specification) {
+            return GemspecHelp { options, nodes, block_var: .Some(specification.block_var) }
+        }
+    }
+    GemspecHelp { options, nodes, block_var: .None }
+}
+
+/// `(lvar {#match_block_variable_name? :_1 :it})`
+priv fn GemspecHelp.is_specification(help: GemspecHelp, node: prism.Node) -> bool {
+    help.options.local_name(node) is .Some(name) && (name == b"_1" || name == b"it" || help.block_var == .Some(name))
+}
+
+/// `(lvar #match_block_variable_name?)`
+pub fn GemspecHelp.is_block_variable(help: GemspecHelp, node: prism.Node) -> bool {
+    help.options.local_name(node) is .Some(name) && help.block_var == .Some(name)
+}
+
+/// `assignment_method_declarations` (every `send` to the gemspec, in fact, for
+/// callers to pick from), in preorder.
+pub fn GemspecHelp.assignment_method_declarations(help: GemspecHelp) -> Vec<Send> {
+    let sends: Vec<Send> = []
+    for id in help.nodes.ids_of_any(SENDS) {
+        let .Some(send) = send_of(help.nodes.node(id)) else { continue }
+        if !send.safe && help.is_specification(send.receiver) { sends.push(send) }
+    }
+    move sends
+}
+
+/// `indexed_assignment_method_declarations`:
+/// `(send (send (lvar ...) _) :[]= literal? _)`, in preorder.
+pub fn GemspecHelp.indexed_assignment_method_declarations(help: GemspecHelp) -> Vec<IndexedAssignment> {
+    let assignments: Vec<IndexedAssignment> = []
+    for id in help.nodes.ids_of(.CallNode) {
+        if help.nodes.node(id).as_call_node() is .Some(call) && help.indexed_assignment(id, call) is .Some(assignment) { assignments.push(assignment) }
+    }
+    move assignments
+}
+
+priv fn GemspecHelp.indexed_assignment(help: GemspecHelp, id: u32, call: prism.CallNode) -> Option<IndexedAssignment> {
+    if call.name().as_slice() != b"[]=" || call.is_safe_navigation() { return .None }
+    let read = call.receiver()?.as_call_node()?
+    if read.is_safe_navigation() || read.arguments().is_some() || read.block().is_some() || !help.is_specification(read.receiver()?) { return .None }
+    let arguments = call.arguments()?.arguments()
+    let count = arguments.len()
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { count += 1 }
+    if count != 2 || !is_literal(arguments.at(0), help.options) { return .None }
+    let (begin, end) = rn.shapes.send_range(call)
+    .Some(IndexedAssignment { id, attribute: read.name().as_slice(), key: arguments.at(0), begin, end })
+}

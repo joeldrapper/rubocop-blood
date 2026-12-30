@@ -1,0 +1,97 @@
+namespace rn.cops.style_string_hash_keys
+
+pub const COP_NAME: str = "Style/StringHashKeys"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.StyleStringHashKeys), notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A difftests (corpus + spec mini corpus), fixtures for every env-hash method (IO.popen, Open3.*, pipeline grandchildren, spawn/system, Kernel, ::cbase, csend, gsub/gsub!), str shapes (heredoc, dstr, %q()/%(), ?a, __FILE__, multiline), Symbol#inspect (bare names, control chars, US-ASCII vs UTF-8 escapes, astral), Latin-1/binary/US-ASCII/Shift_JIS/invalid UTF-8, CRLF, _1/it at Ruby 2.6 and 3.4, directives, Enabled/Safe config with -a/-A" }
+
+const MSG: str = "Prefer symbols instead of strings as hash keys."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleStringHashKeys(Box.new(Configured {
+        safe: options.corrects_safely(),
+        rules: rn.cops.util.ParserRules.from_config(config),
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+    rules: rn.cops.util.ParserRules
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    // Found once there is a key to report.
+    let environments: Option<Set<u32>> = .None
+    for id in nodes.ids_of(.AssocNode) {
+        let (.Some(pair), .Some(hash)) = (nodes.node(id).as_assoc_node(), nodes.parent(id)) else { continue }
+        let key = pair.key()
+        if !is_str(key) || !is_hash(nodes.node(hash)) { continue }
+        let .Some(value) = rn.cops.util.ruby_name.Name.of_literal(key, file.source, file.path, cop.rules) else { continue }
+        // `valid_encoding?`
+        if value.is_broken() { continue }
+        if environments.is_none() { environments = .Some(environment_hashes(nodes)) }
+        if environments is .Some(hashes) && hashes.contains(hash) { continue }
+        let (begin, end) = (key.location().start(), key.location().end())
+        let symbol = rn.cops.util.ruby_inspect.sym_inspect(value.bytes, if value.binary { .Binary } else { .Utf8 })
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move symbol)])
+        offense.correction_safe = cop.safe
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// Whether Parser has the key as a `str`, and it is not a heredoc.
+priv fn is_str(key: prism.Node) -> bool {
+    let .Some(string) = key.as_string_node() else { return key.kind() == .SourceFileNode }
+    if string.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<") { return false }
+    rn.cops.util.parser_literal.is_str(string)
+}
+
+priv fn is_hash(node: prism.Node) -> bool { node.kind() is .HashNode | .KeywordHashNode }
+
+/// `receive_environments_method?`: the hashes that hold environment variables, or
+/// the replacements of a `gsub`.
+priv fn environment_hashes(nodes: rn.cops.nodes.NodeIndex) -> Set<u32> {
+    let hashes: Set<u32> = Set.new()
+    for (_, call) in nodes.calls() {
+        if call.is_safe_navigation() { continue }
+        let is_pipeline = starts_pipeline(call)
+        if !is_pipeline && !takes_environment(call) { continue }
+        for child in send_children(call) {
+            if !is_pipeline {
+                if is_hash(child) { let _ = hashes.insert(child.index()) }
+                continue
+            }
+            // Each command of a pipeline is an array that holds its own.
+            for grandchild in rn.cops.util.children.in_parser(child) { if is_hash(grandchild) { let _ = hashes.insert(grandchild.index()) } }
+        }
+    }
+    move hashes
+}
+
+priv fn takes_environment(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    if name == b"gsub" || name == b"gsub!" { return true }
+    if name == b"spawn" || name == b"system" { return call.receiver().is_none() || is_on(call, b"Kernel") }
+    if name == b"popen" { return is_on(call, b"IO") }
+    is_one_of(name, [b"capture2", b"capture2e", b"capture3", b"popen2", b"popen2e", b"popen3"]) && is_on(call, b"Open3")
+}
+
+priv fn starts_pipeline(call: prism.CallNode) -> bool {
+    is_one_of(call.name().as_slice(), [b"pipeline", b"pipeline_r", b"pipeline_rw", b"pipeline_start", b"pipeline_w"]) && is_on(call, b"Open3")
+}
+
+priv fn is_one_of(name: [u8], names: [[u8]]) -> bool { std.slice.any(names, { other => other == name }) }
+
+/// Whether the call's receiver is the constant.
+priv fn is_on(call: prism.CallNode, constant: [u8]) -> bool { call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [constant]) }
+
+priv fn send_children(call: prism.CallNode) -> Vec<prism.Node> {
+    let children = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    if call.receiver() is .Some(receiver) { children.push(receiver) }
+    move children
+}

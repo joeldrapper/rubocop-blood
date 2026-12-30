@@ -1,0 +1,134 @@
+namespace rn.cops.style_identical_conditional_branches
+
+/// The source of each offense and whether it can be corrected, and the source with
+/// the corrections made in one pass.
+priv fn run(src: str, ruby: str) -> (Vec<(str, bool)>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let run = rn.testing.try_named("AllCops:\n  TargetRubyVersion: ${ruby}\n", COP_NAME, "t.rb", std.bytes.of_str(src))
+    assert run.bridged.is_none()
+    let offenses = run.offenses.clone()
+    rn.offense.sort(mut offenses)
+    let corrector = rn.corrector.Corrector.new(src.len())
+    for offense in offenses { if offense.corrector is .Some(correction) { let _ = corrector.merge(correction) } }
+    ([(src[offense.begin..offense.end].clone(), offense.correctable) for offense in offenses], std.text.from_utf8_lossy(corrector.rewrite(std.bytes.of_str(src))))
+}
+
+test "trailing and leading" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offs, fixed) = run("def m\n  if c\n    a\n    x\n  else\n    b\n    x\n  end\nend\n", "3.4")
+        assert offs == [("x", true), ("x", true)]
+        assert fixed == "def m\n  if c\n    a\n  else\n    b\n  end\n  x\nend\n"
+        let (_, fixed) = run("if c\n  z\n  a\nelse\n  z\n  b\nend\nq\n", "3.4")
+        assert fixed == "z\nif c\n  a\nelse\n  b\nend\nq\n"
+    }
+}
+
+test "assignment parent" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (_, fixed) = run("x = if c\n  a\n  y\nelse\n  b\n  y\nend\n", "3.4")
+        assert fixed == "if c\n  a\nelse\n  b\nend\nx = y\n"
+    }
+}
+
+test "not hoistable" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offs, _) = run("foo(if c\n  y\nelse\n  y\nend)\n", "3.4")
+        assert offs == [("y", false), ("y", false)]
+        let (offs, _) = run("c ? y : y\n", "3.4")
+        assert offs == [("y", false), ("y", false)]
+    }
+}
+
+test "condition variable" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offs, _) = run("if h[:k]\n  h[:k] = 1\n  a\nelse\n  h[:k] = 1\n  b\nend\nq\n", "3.4")
+        assert offs.is_empty()
+        // `child_nodes.first` of `x = y` is `y`.
+        let (offs, _) = run("if x.nil?\n  x = 1\nelse\n  x = 1\nend\n", "3.4")
+        assert offs.len() == 2
+    }
+}
+
+test "stale heredoc hash" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src: str = "if c\n  x = <<~A\n    hi\n  A\nelse\n  x = <<~A\n      hi\n  A\nend\n"
+        assert run(src, "2.7").0.len() == 0
+        assert run(src, "3.4").0.len() == 2
+    }
+}
+
+// `node_parts[0].to_s` as upstream prints it (rubocop-ast 1.53.0, no locale).
+test "node parts sexp" {
+    provide { std.sys.Host, prism.C } {
+        let cases: [(view str, bool, view str)] = [
+            ("é, b = 1", false, "(mlhs\n  (lvasgn :\"\\u00E9\")\n  (lvasgn :b))"),
+            ("((a, b)), = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"),
+            ("((a, b)), = 1", true, "(mlhs\n  (mlhs\n    (mlhs\n      (lvasgn :a)\n      (lvasgn :b))))"),
+            ("a, *, b = 1", true, "(mlhs\n  (lvasgn :a)\n  (splat)\n  (lvasgn :b))"),
+            ("((a, b)) = 1", false, "(mlhs\n  (lvasgn :a)\n  (lvasgn :b))"),
+            ("(((a, b))) = 1", false, "(mlhs\n  (lvasgn :a)\n  (lvasgn :b))"),
+            ("(((a, b))) = 1", true, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"),
+            ("(((a, b))), c = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b))\n  (lvasgn :c))"),
+            ("(((a, b))), c = 1", true, "(mlhs\n  (mlhs\n    (mlhs\n      (mlhs\n        (lvasgn :a)\n        (lvasgn :b))))\n  (lvasgn :c))"),
+            ("((a, b),), c = 1", false, "(mlhs\n  (mlhs\n    (mlhs\n      (lvasgn :a)\n      (lvasgn :b)))\n  (lvasgn :c))"),
+            ("((a, b),) = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"),
+            ("(((a, b)),) = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b)))"),
+            ("(((a, b)), c), = 1", false, "(mlhs\n  (mlhs\n    (mlhs\n      (lvasgn :a)\n      (lvasgn :b))\n    (lvasgn :c)))"),
+            ("((a, *b)), = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (splat\n      (lvasgn :b))))"),
+            ("((a, b)), ((c, d)) = 1", false, "(mlhs\n  (mlhs\n    (lvasgn :a)\n    (lvasgn :b))\n  (mlhs\n    (lvasgn :c)\n    (lvasgn :d)))"),
+            ("c[\"é\", 1.5, 2r, 3i], d = 1", true, "(mlhs\n  (send\n    (send nil :c) :[]=\n    (str \"\\u00E9\")\n    (float 1.5)\n    (rational (2/1))\n    (complex (0+3i)))\n  (lvasgn :d))"),
+            ("c.d, e = 1", true, "(mlhs\n  (send\n    (send nil :c) :d=)\n  (lvasgn :e))"),
+            ("x += 1", true, "(lvasgn :x)"),
+            ("A::B = 1", true, "(const nil :A)"),
+            ("A::B ||= 1", true, "(casgn\n  (const nil :A) :B)"),
+            ("foo::B ||= 1", true, "(casgn\n  (send nil :foo) :B)"),
+            ("c[1] += 2", true, "(send\n  (send nil :c) :[]\n  (int 1))"),
+            ("c&.d ||= 2", true, "(csend\n  (send nil :c) :d)"),
+            ("::C = 1", true, "(cbase)"),
+            ("@@a, $$b, C, D::E, ::F = 1", false, "(mlhs\n  (cvasgn :@@a)\n  (gvasgn :$$b)\n  (casgn nil :C)\n  (casgn\n    (const nil :D) :E)\n  (casgn\n    (cbase) :F))"),
+        ]
+        for (src, is_prism, want) in cases { assert first_child(src, is_prism) == .Some(want.to_owned()) }
+    }
+}
+
+priv fn first_child(src: str, is_prism: bool) -> Option<str> needs { prism.C, std.sys.Env } {
+    let bytes = std.bytes.of_str(src)
+    let result = prism.parse_latest(src)
+    let statement = result.node().as_program_node()?.statements().body().first()?
+    let engine = if is_prism { rn.cops.style_redundant_self_assignment.parser_eq.Engine.Translation { it_blocks: true } } else { rn.cops.style_redundant_self_assignment.parser_eq.Engine.Whitequark(2.7) }
+    let options = rn.cops.style_redundant_self_assignment.parser_eq.Options { source: bytes, path: b"t.rb", engine, forwarding: 0 }
+    rn.cops.util.node_to_s.first_child(statement, options, rn.source.SourceFile.from_bytes("t.rb", bytes.clone()), false)
+}
+
+test "inspect like ruby" {
+    for (number, want) in [(1e14f64, "100000000000000.0"), (1e15, "1.0e+15"), (123456789012345.6, "123456789012345.6"), (1234567890123456.7, "1234567890123456.8"), (0.001, "0.001"), (0.0001, "0.0001"), (0.00012, "0.00012"), (1.5e-5, "1.5e-05"), (12345678901234567.0, "1.2345678901234568e+16"), (9.999e15, "9.999e+15"), (100.0, "100.0"), (1e20, "1.0e+20")] { assert rn.config.value.ruby_float_to_s(number) == want }
+    for (name, is_simple) in [("[]=", true), ("b=", true), ("a?", true), ("a?=", false), ("$$-w", true), ("$$-ww", false), ("@@a", true), ("@1", false), ("=", false), ("!=", true), ("foo!=", false), ("a=b", false), ("$$1", true), ("$$~", true), ("$$12a", false), ("&.", false), ("[]?", false), ("_1", true), ("9a", false), ("", false), ("é", false)] {
+        assert (rn.cops.util.ruby_inspect.symbol(std.bytes.of_str(name), .Utf8, false) == std.bytes.of_str(":$name")) == is_simple
+    }
+    assert rn.cops.util.ruby_inspect.quoted(std.bytes.of_str("#{x} #$$x #@x #x # é\0\u{7f}\u{200b}\u{1F600}\"\\"), .Utf8, false) == std.bytes.of_str("\"\\#{x} \\#$$x \\#@x #x # \\u00E9\\u0000\\u007F\\u200B\\u{1F600}\\\"\\\\\"")
+}
+
+test "strip like ruby" {
+    assert rn.cops.util.strip(b"\0 a \t\r\n") == b"a"
+    assert rn.cops.util.strip(b"  ") == b""
+}
+
+/// How many offenses an `if` in an ISO-8859-1 file has whose branches are
+/// `first` and `second`.
+priv fn latin1_offenses(first: [u8], second: [u8]) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let src: Vec<u8> = b"# encoding: iso-8859-1\nif c\n  ".to_vec()
+    src.push_bytes(first)
+    src.push_str("\nelse\n  ")
+    src.push_bytes(second)
+    src.push_str("\nend\n")
+    let run = rn.testing.try_named("AllCops:\n  TargetRubyVersion: 3.4\n", COP_NAME, "t.rb", src)
+    run.offenses.len()
+}
+
+test "strings of a transcoded source" {
+    provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        assert latin1_offenses(b"f(\"\xe9\")", b"f(\"\\u{e9}\")") == 2
+        assert latin1_offenses(b"f('\xe9')", b"f(\"\\xC3\\xA9\")") == 2
+        assert latin1_offenses(b"f(\"\xe9\")", b"f(\"\\xE9\")") == 0
+        assert latin1_offenses(b"f(\"\\351\")", b"f(\"\\xE9\")") == 2
+    }
+}

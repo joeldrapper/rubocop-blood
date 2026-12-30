@@ -1,0 +1,52 @@
+namespace rn.cops.layout_first_parameter_indentation
+
+pub const COP_NAME: str = "Layout/FirstParameterIndentation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutFirstParameterIndentation), status: rn.cops.Status.Verified, notes: "0 diffs incl. edits: spec corpus (g01-g09, 7 offenses), 5 edge configs (both styles, IndentationWidth, ParameterAlignment fixed on/off, tabs, CRLF; 46 offenses, -a/-A identical) and all 10 corpus variants plain/-a/-A (no offenses there); cargo test and clippy clean" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let align_parentheses = match options.str("EnforcedStyle") {
+        .Some("consistent") => false
+        .Some("align_parentheses") => true
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    let is_fixed = config.cop_enabled_in_config("Layout/ParameterAlignment") && rn.cops.mixins.alignment.other_cop_has(config, "Layout/ParameterAlignment", "EnforcedStyle", "with_fixed_indentation")
+    .Ok(.LayoutFirstParameterIndentation(Box.new(Configured { align_parentheses, width: rn.cops.mixins.alignment.configured_indentation_width(options, config)?, conflicts: align_parentheses && is_fixed, blanks: rn.cops.mixins.alignment.blanks(config) })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    align_parentheses: bool
+    width: i64
+    /// Whether `Layout/ParameterAlignment` would undo the corrections of
+    /// definitions with several parameters
+    /// (`autocorrect_incompatible_with_other_cops?`).
+    conflicts: bool
+    blanks: rn.cops.util.alignment_corrector.Blanks
+}
+
+/// `on_def` and `on_defs`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let source = file.source
+    let shifter = rn.cops.util.alignment_corrector.Shifter.new(file, cop.blanks)
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(definition) = nodes.node(id).as_def_node() else { continue }
+        let (.Some(parameters), .Some(parenthesis)) = (definition.parameters(), definition.lparen_loc()) else { continue }
+        if rn.cops.util.line0(source, parenthesis.start()) == rn.cops.util.line0(source, parameters.location().start()) { continue }
+        let list = rn.cops.mixins.first_element_line_break.parameter_nodes(parameters)
+        if list.is_empty() || (cop.conflicts && list.len() > 1) { continue }
+
+        let first = list[0].location()
+        let base = if cop.align_parentheses { rn.cops.util.column(source, parenthesis.start()) } else { rn.cops.mixins.alignment.line_indentation(source, parenthesis.start()) }
+        let delta = base.to_i64() + cop.width - rn.cops.util.column(source, first.start()).to_i64()
+        if delta == 0 { continue }
+        let description = if cop.align_parentheses { "the position of the opening parenthesis" } else { "the start of the line where the left parenthesis is" }
+        let offense = rn.offense.Offense.new(COP_NAME, "Use ${cop.width} spaces for indentation in method args, relative to ${description}.", first.start(), first.end())
+        offenses.push(rn.cops.util.alignment_corrector.corrected(move offense, source.raw, shifter.shift_node(first.start(), first.end(), delta)))
+    }
+    move offenses
+}

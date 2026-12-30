@@ -1,0 +1,269 @@
+namespace rn.cops.style_invertible_unless_condition
+
+pub const COP_NAME: str = "Style/InvertibleUnlessCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleInvertibleUnlessCondition), status: rn.cops.Status.Verified, notes: "zero diffs (offenses + corrections, -a/-A): spec corpus, 5 repos src/default, rubocop spec suite, Markdown (rubocop-md); InverseMethods with symbol/string keys and values, `:it` key (Ruby 3.3/3.4), parser_whitequark, Safe/SafeAutoCorrect, Ruby 2.7/3.3/3.4, adversarial inputs (CRLF, Latin-1, Shift_JIS, heredoc args, `&.`, numblock/itblock, `in ... unless` guards). `x.<` and selector-less sends (`x.()`) crash upstream: same cop errors. A Symbol `InverseMethods` value is a Symbol replacement: with rubocop-md, correcting a Markdown file with one aborts the run (`gsub!` on a Symbol), as upstream. Non-symbol/string values and `:it` where `it` is a send go to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(value) = options.get("InverseMethods") else { return .Err("unsupported InverseMethods") }
+    let .Some(hash) = value.as_hash() else { return .Err("unsupported InverseMethods") }
+    let inverses: Vec<Inverse> = []
+    for key in hash.keys_view() {
+        // Only a symbol key can equal `node.method_name`.
+        let .Sym(method) = key else { continue }
+        let .Some(value) = hash.get_view(key) else { continue }
+        let (inverse, symbol) = match value {
+            .Sym(name) => (name.clone(), true)
+            .Str(name) => (name.clone(), false)
+            _ => return .Err("unsupported InverseMethods value ${value.inspect()}")
+        }
+        inverses.push(Inverse { method: std.bytes.of_str(method), inverse: move inverse, symbol })
+    }
+    // Where a parameterless block's `it` is Parser `(send nil :it)` (the Parser
+    // gem, or Prism below Ruby 3.4), an `:it` entry would make it invertible;
+    // that shape is not modelled natively, so the bridge runs such a
+    // configuration.
+    if !config.it_block() && inverses.any({ entry => entry.method[..] == b"it" }) {
+        return .Err("InverseMethods with :it (implicit it as a send)")
+    }
+    let whitequark = config.parser_engine() == "parser_whitequark"
+    .Ok(.StyleInvertibleUnlessCondition(Box.new(Configured {
+        inverses: move inverses,
+        safe: options.corrects_safely(),
+        legacy_static_regexp: whitequark && config.target_ruby_version() < 3.3,
+        whitequark,
+    })))
+}
+
+/// An entry of `InverseMethods`.
+struct Inverse {
+    method: Vec<u8>
+    inverse: str
+    /// The value is a Symbol, not a String.
+    symbol: bool
+}
+
+pub struct Configured {
+    inverses: Vec<Inverse>
+    safe: bool
+    /// Parser `@parser.version < 33` (static-regexp rule).
+    legacy_static_regexp: bool
+    /// `ParserEngine: parser_whitequark` (non-ASCII constant names).
+    whitequark: bool
+}
+
+/// A Parser condition shape this cop distinguishes.
+@derive(Copy)
+enum Shape {
+    /// `begin` with exactly one child.
+    Begin(prism.Node)
+    Send(prism.CallNode)
+    /// `and`/`or`: whether it is `or`, lhs, rhs, the operator.
+    Logical(bool, prism.Node, prism.Node, prism.Location)
+    /// Anything else, a `begin` of zero or several children included.
+    Other
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, node) in nodes.of(.UnlessNode) {
+        // An `in` pattern's guard is Parser's `unless_guard`, not an `if` node.
+        if rn.cops.util.conditional.is_guard(nodes, id) { continue }
+        let .Some(conditional) = node.as_unless_node() else { continue }
+        if cop.check(conditional, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, node: prism.UnlessNode, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let condition = node.predicate()
+    let (begin, end) = (node.location().start(), node.location().end())
+    let .Some(invertible) = cop.is_invertible(condition) else {
+        report(file, begin, "NoMethodError", "undefined method `const_type?' for nil")
+        return .None
+    }
+    if !invertible { return .None }
+    let source = file.source
+    let message = "Prefer `if ${cop.preferred(condition, source)}` over `unless ${text_of(condition, source)}`."
+    let keyword = node.unless_keyword_loc()
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let built = corrector.replace(keyword.start(), keyword.end(), "if").is_ok() && cop.autocorrect(mut corrector, condition)
+    // `corrector.replace(nil, ...)`: the corrector block runs only on enabled
+    // lines, and the offense is lost with the exception.
+    if !built && file.enabled_lines(COP_NAME, begin, end) {
+        report(file, begin, "TypeError", "Expected a Parser::Source::Range, Comment or RuboCop::AST::Node, got NilClass")
+        return .None
+    }
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+    offense.correction_safe = cop.safe
+    offense.correctable = true
+    if built { offense.corrector = .Some(move corrector) }
+    .Some(move offense)
+}
+
+priv fn report(file: rn.cops.FileContext, at: u64, class: str, message: str) needs { rn.cops.Report } {
+    let (line, column) = file.source.line_index().line_col(at)
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: class.clone(), message: message.clone() })
+}
+
+priv fn Configured.shape(cop: Configured, node: prism.Node) -> Shape {
+    if node.kind() == .ParenthesesNode {
+        return match rn.cops.util.parenthesized.only_child(node) {
+            .Some(child) => .Begin(child)
+            .None => .Other
+        }
+    }
+    if node.as_call_node() is .Some(call) {
+        if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return .Other }
+        // The Parser gem lexes `- 1` as one numeric literal.
+        if cop.whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return .Other }
+        // `=~` with a static regexp receiver is Parser's `match_with_lvasgn`,
+        // not a `send`, whether or not it has named captures.
+        if call.name().as_slice() == b"=~" && call.call_operator_loc().is_none() &&
+            call.receiver() is .Some(receiver) && rn.shapes.static_regexp(receiver, cop.legacy_static_regexp) {
+            return .Other
+        }
+        return .Send(call)
+    }
+    if node.as_and_node() is .Some(both) { return .Logical(false, both.left(), both.right(), both.operator_loc()) }
+    if node.as_or_node() is .Some(either) { return .Logical(true, either.left(), either.right(), either.operator_loc()) }
+    .Other
+}
+
+/// `invertible?`; `None` where upstream raises NoMethodError.
+priv fn Configured.is_invertible(cop: Configured, node: prism.Node) -> Option<bool> {
+    match cop.shape(node) {
+        .Begin(child) => cop.is_invertible(child)
+        .Send(call) => {
+            if is_inheritance_check(call, cop.whitequark)? { return .Some(false) }
+            let name = call.name().as_slice()
+            .Some(name == b"!" || cop.inverses.any({ entry => entry.method[..] == name }))
+        }
+        .Logical(_, lhs, rhs, _) => if cop.is_invertible(lhs)? { cop.is_invertible(rhs) } else { .Some(false) }
+        .Other => .Some(false)
+    }
+}
+
+/// `x < Const`, for a constant that is not all capitals.
+priv fn is_inheritance_check(call: prism.CallNode, whitequark: bool) -> Option<bool> {
+    if call.name().as_slice() != b"<" { return .Some(false) }
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.is_empty() { return .None }
+    let .Some(name) = const_name(arguments[0], whitequark) else { return .Some(false) }
+    let name = std.text.from_utf8_lossy(name)
+    .Some(rn.cops.util.letter_case.upcase(name) != name)
+}
+
+/// The name of a Parser `const` node, if `node` is one.
+priv fn const_name(node: prism.Node, whitequark: bool) -> Option<[u8]> {
+    let name = if node.as_constant_read_node() is .Some(constant) {
+        constant.name().as_slice()
+    } else {
+        node.as_constant_path_node()?.name()?.as_slice()
+    }
+    // The Parser gem lexes a name starting with a non-ASCII letter as a method
+    // call; Prism (`parser_prism`) keeps it a constant.
+    if whitequark && (name.len() == 0 || name[0] >= 0x80) { return .None }
+    .Some(name)
+}
+
+/// `Node#source` as Parser's buffer holds it (UTF-8, CRLF as LF).
+priv fn text_of(node: prism.Node, source: rn.source.SourceFile) -> str {
+    let bytes: Vec<u8> = []
+    source.buffer_bytes(node.location().start(), node.location().end(), mut bytes)
+    std.text.from_utf8_lossy(bytes).clone()
+}
+
+priv fn inverse_operator(operator: prism.Location) -> str {
+    let written = operator.as_slice()
+    if written == b"&&" {
+        "||"
+    } else if written == b"||" {
+        "&&"
+    } else if written == b"and" {
+        "or"
+    } else {
+        "and"
+    }
+}
+
+/// `InverseMethods[name]`, which [Configured.is_invertible] has found.
+priv fn Configured.inverse_of(cop: Configured, name: [u8]) -> Option<u64> {
+    std.slice.find_index(cop.inverses[..], { entry => entry.method[..] == name })
+}
+
+/// `preferred_condition`
+priv fn Configured.preferred(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> str {
+    match cop.shape(node) {
+        .Begin(child) => "(${cop.preferred(child, source)})"
+        .Send(call) => cop.preferred_send(call, source)
+        .Logical(is_or, lhs, rhs, operator) => {
+            let left = cop.preferred_operand(is_or, lhs, source)
+            let right = cop.preferred_operand(is_or, rhs, source)
+            "${left} ${inverse_operator(operator)} ${right}"
+        }
+        .Other => ""
+    }
+}
+
+priv fn Configured.preferred_operand(cop: Configured, is_or: bool, operand: prism.Node, source: rn.source.SourceFile) -> str {
+    let preferred = cop.preferred(operand, source)
+    if is_or && operand.kind() == .AndNode { "(${preferred})" } else { move preferred }
+}
+
+priv fn Configured.preferred_send(cop: Configured, call: prism.CallNode, source: rn.source.SourceFile) -> str {
+    let receiver: Option<str> = match call.receiver() {
+        .Some(node) => .Some(text_of(node, source))
+        .None => .None
+    }
+    let name = call.name().as_slice()
+    if name == b"!" { return receiver ?? "" }
+    let dotted: str = match receiver {
+        .Some(text) => "${text}."
+        .None => ""
+    }
+    let .Some(found) = cop.inverse_of(name) else { return "" }
+    let inverse = cop.inverses[found].inverse.clone()
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.is_empty() { return "${dotted}${inverse}" }
+    let list = std.text.join([text_of(argument, source) for argument in arguments], ", ")
+    if rn.cops.util.nil_methods.operator_method(name) {
+        return "${receiver ?? ""} ${inverse} ${list}"
+    }
+    if call.opening_loc() is .Some(opening) && opening.as_slice() == b"(" { return "${dotted}${inverse}(${list})" }
+    "${dotted}${inverse} ${list}"
+}
+
+/// Upstream's `autocorrect`; false where `corrector.replace(nil, ...)` raises.
+priv fn Configured.autocorrect(cop: Configured, mut corrector: rn.corrector.Corrector, node: prism.Node) -> bool {
+    match cop.shape(node) {
+        .Begin(child) => cop.autocorrect(mut corrector, child)
+        .Send(call) => {
+            let .Some(selector) = call.message_loc() else { return false }
+            let (begin, end) = (selector.start(), selector.end())
+            let name = call.name().as_slice()
+            if name == b"!" { return corrector.remove(begin, end).is_ok() }
+            let .Some(found) = cop.inverse_of(name) else { return false }
+            let inverse = std.bytes.of_str(cop.inverses[found].inverse)
+            if cop.inverses[found].symbol {
+                corrector.replace_symbol(begin, end, inverse).is_ok()
+            } else {
+                corrector.replace(begin, end, inverse).is_ok()
+            }
+        }
+        .Logical(is_or, lhs, rhs, operator) => {
+            if !corrector.replace(operator.start(), operator.end(), inverse_operator(operator)).is_ok() { return false }
+            for operand in [lhs, rhs] {
+                if !cop.autocorrect(mut corrector, operand) { return false }
+                if is_or && operand.kind() == .AndNode && !corrector.wrap(operand.location().start(), operand.location().end(), "(", ")").is_ok() {
+                    return false
+                }
+            }
+            true
+        }
+        .Other => true
+    }
+}

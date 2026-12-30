@@ -1,0 +1,85 @@
+namespace rn.cops.lint_send_with_mixin_argument
+
+pub const COP_NAME: str = "Lint/SendWithMixinArgument"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintSendWithMixinArgument), notes: "0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A (repos, specs), statement? edge cases; no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintSendWithMixinArgument(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls_to([b"send", b"public_send", b"__send__"]) {
+        let .Some(mixin) = sent_mixin(call) else { continue }
+        let .Some(selector) = call.message_loc() else { continue }
+        let arguments = mixin.arguments
+        let modules: Vec<u8> = []
+        for i in 1..arguments.len() {
+            if i > 1 { modules.push_str(", ") }
+            let constant = arguments.at(i).location()
+            file.source.buffer_bytes(constant.start(), constant.end(), mut modules)
+        }
+        let begin = selector.start()
+        let (_, end) = rn.shapes.send_range(call)
+        let method = std.text.from_utf8_lossy(mixin.method)
+        let message = "Use `${method} ${std.text.from_utf8_lossy(modules)}` instead of `${file.source.text(begin, end)}`."
+        let command = call.block().is_none() && is_statement(nodes, id)
+        let text = mixin.method.to_vec()
+        text.push(if command { ' ' } else { '(' })
+        text.push_bytes(modules)
+        if !command { text.push(')') }
+        offenses.push(rn.offense.Offense.warning(COP_NAME, move message, begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move text)]))
+    }
+    move offenses
+}
+
+/// `include`, `prepend` or `extend` as the first of `arguments`, and constants
+/// after it.
+@derive(Copy)
+struct Mixin {
+    method: [u8]
+    arguments: prism.NodeList
+}
+
+/// `send_with_mixin_argument?`.
+priv fn sent_mixin(call: prism.CallNode) -> Option<Mixin> {
+    if call.is_safe_navigation() { return .None }
+    if call.receiver() is .Some(receiver) && receiver.kind() != .SelfNode && !rn.shapes.is_const(receiver) { return .None }
+    if call.block().is_some() && rn.shapes.literal_block(call).is_none() { return .None }
+
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() < 2 { return .None }
+    for i in 1..arguments.len() {
+        if !rn.shapes.is_const(arguments.at(i)) { return .None }
+    }
+    let first = arguments.at(0)
+    let method = if first.as_symbol_node() is .Some(symbol) { symbol.unescaped() } else { first.as_string_node()?.unescaped() }
+    if method == b"include" || method == b"prepend" || method == b"extend" { .Some(Mixin { method, arguments }) } else { .None }
+}
+
+/// Whether the call stands alone, where a command call can replace it.
+priv fn is_statement(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    let .Some(statements) = parent.as_statements_node() else { return parent.kind() == .ParenthesesNode || parent.kind() == .PinnedExpressionNode }
+    if statements.body().len() > 1 { return true }
+    let .Some(owner) = nodes.parent_node(parent.index()) else { return false }
+    match owner.kind() {
+        .ProgramNode | .ParenthesesNode | .EmbeddedStatementsNode => true
+        .ClassNode | .ModuleNode | .SingletonClassNode | .BlockNode | .LambdaNode | .UnlessNode => true
+        .BeginNode => owner.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_some() && block.rescue_clause().is_none() && block.ensure_clause().is_none()
+        .DefNode => owner.as_def_node() is .Some(def) && def.equal_loc().is_none()
+        .IfNode => has_keyword(owner)
+        .ElseNode => nodes.parent_node(owner.index()) is .Some(branch) && (branch.kind() == .UnlessNode || has_keyword(branch))
+        _ => false
+    }
+}
+
+/// An `if` that is no ternary.
+priv fn has_keyword(node: prism.Node) -> bool { node.as_if_node() is .Some(branch) && branch.if_keyword_loc().is_some() }

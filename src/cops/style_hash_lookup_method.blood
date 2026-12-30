@@ -1,0 +1,254 @@
+namespace rn.cops.style_hash_lookup_method
+
+pub const COP_NAME: str = "Style/HashLookupMethod"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleHashLookupMethod), status: rn.cops.Status.Verified, notes: "both styles, `AllowedReceivers` and the `Style/FetchEnvVar` check (with the run's registry options) native; heredoc-range `ignore_node` and same-line comment quirks reproduced. Verified against 1.92.3: native path (no worker) for brackets/fetch with and without AllowedReceivers; copdiff spec+default+src 2679/2679, difftest spec 37/37 and repos 0 diffs; edge dir (CRLF, binary/Latin-1/Shift_JIS, multibyte, comments, heredocs, csend/numblock/itblock, nested lookups, `...`/`*`/`**`/`&` forwarding, ENV with FetchEnvVar on/off and --enable-pending-cops) 0 diffs at TargetRubyVersion 2.7/3.3/3.4 for both styles. Fixed: an `itblock` receiver (`foo.bar { it }.fetch(k)`) has rubocop-ast's `BlockNode#receiver` like `block`/`numblock`, so `AllowedReceivers: [foo.bar]` matches it at 3.4. Fixed: `compound_assignment_target?` compares the op-asgn target with Parser node `==`, so under `fetch` a value equal to its index target (`h[k] ||= h[k]`, `h[k] += h.[](k)`) is skipped like the target (ParserEq, it-blocks per `Config::it_block`). native_autocorrect on: the corrections are upstream's single `replace` each (`edits`, text from `buffer_bytes`); difftest --autocorrect a and A 0 diffs on the spec corpus and all repos for brackets and fetch (`-c` fetch config: spec 1661/1688 offenses, 912 files corrected under -A; repos 0 diffs), offenses spec difftest 0 diffs both styles; edge dir -a/-A files and output identical to upstream at 2.7 (Parser) and 3.4 (Prism) for both styles, also with Style/FetchEnvVar in the run, disabled, pending and with --enable-pending-cops; -A corrects with RUBOCOP_NATIVE_WORKER unset to a missing file" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const BRACKET_MSG: str = "Use `Hash#[]` instead of `Hash#fetch`."
+
+priv const FETCH_MSG: str = "Use `Hash#fetch` instead of `Hash#[]`."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigurableEnforcedStyle#style` raises for anything else.
+    let enforced: Option<view str> = match options.get("EnforcedStyle") {
+        .Some(value) => value.as_str()
+        .None => .None
+    }
+    let fetch_style = match enforced {
+        .Some("brackets") => false
+        .Some("fetch") => true
+        other => return .Err("unsupported EnforcedStyle ${other ?? "nil"}")
+    }
+    // `cop_config.fetch('AllowedReceivers', []).include?(name)`: only an array
+    // behaves like a list, and only its strings can match.
+    let allowed: Vec<Vec<u8>> = []
+    if options.get("AllowedReceivers") is .Some(value) {
+        let .Some(items) = value.as_array() else { return .Err("unsupported AllowedReceivers ${value.inspect()}") }
+        for item in items {
+            if item.as_str() is .Some(name) { allowed.push(std.bytes.of_str(name)) }
+        }
+    }
+    let correction_safe = options.corrects_safely()
+    .Ok(.StyleHashLookupMethod(Box.new(Configured { fetch_style, allowed: move allowed, correction_safe })))
+}
+
+pub struct Configured {
+    /// `EnforcedStyle: fetch`.
+    fetch_style: bool
+    /// `AllowedReceivers`.
+    allowed: Vec<Vec<u8>>
+    correction_safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache, std.sys.Env } {
+    let checker = Checker { cop, file, comment_lines: .None, copies_of_target: Set.new(), ignored: [], offenses: [] }
+    let nodes = file.nodes()
+    if cop.fetch_style {
+        // In preorder, so an op-assign is seen before its value.
+        for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.IndexOperatorWriteNode]) {
+            checker.visit(nodes.node(id))
+        }
+    } else {
+        for id in nodes.ids_of(.CallNode) { checker.visit(nodes.node(id)) }
+    }
+    let Checker { offenses, .. } = move checker
+    move offenses
+}
+
+struct Checker {
+    cop: view Configured
+    file: rn.cops.FileContext
+    /// The 0-based lines on which a comment starts, once one is asked about.
+    comment_lines: Option<Set<u64>>
+    /// Ranges of the `[]` sends that are the value of an index
+    /// `op_asgn`/`or_asgn`/`and_asgn` and `==` its target.
+    copies_of_target: Set<(u64, u64)>
+    /// `ignored_nodes`, as the ranges `part_of_ignored_node?` compares.
+    ignored: Vec<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The Parser target of an index `op_asgn`/`or_asgn`/`and_asgn`:
+/// `(send recv :[] args...)` (`csend` after `&.`).
+@derive(Copy)
+struct IndexTarget {
+    receiver: Option<prism.Node>
+    safe_navigation: bool
+    arguments: Option<prism.ArgumentsNode>
+    block: Option<prism.BlockArgumentNode>
+}
+
+priv fn Checker.visit(mut checker: Checker, node: prism.Node) needs { rx.Cache, std.sys.Env } {
+    match node.kind() {
+        .CallNode => {
+            if node.as_call_node() is .Some(call) {
+                if checker.cop.fetch_style { checker.check_brackets_use(call) } else { checker.check_fetch_use(call) }
+            }
+        }
+        .IndexOrWriteNode => {
+            if node.as_index_or_write_node() is .Some(write) {
+                checker.note_copy(IndexTarget { receiver: write.receiver(), safe_navigation: write.is_safe_navigation(), arguments: write.arguments(), block: write.block() }, write.value())
+            }
+        }
+        .IndexAndWriteNode => {
+            if node.as_index_and_write_node() is .Some(write) {
+                checker.note_copy(IndexTarget { receiver: write.receiver(), safe_navigation: write.is_safe_navigation(), arguments: write.arguments(), block: write.block() }, write.value())
+            }
+        }
+        _ => {
+            if node.as_index_operator_write_node() is .Some(write) {
+                checker.note_copy(IndexTarget { receiver: write.receiver(), safe_navigation: write.is_safe_navigation(), arguments: write.arguments(), block: write.block() }, write.value())
+            }
+        }
+    }
+}
+
+/// `compound_assignment_target?` compares `node.parent.children.first == node`
+/// by Parser node equality, so a value that is a copy of the target
+/// (`h[k] ||= h[k]`) counts as the target and is skipped too.
+priv fn Checker.note_copy(mut checker: Checker, target: IndexTarget, value: prism.Node) needs { std.sys.Env } {
+    let .Some(call) = value.as_call_node() else { return }
+    // A call with a literal block is a `block` node in Parser: its send's
+    // parent is the block.
+    if call.name().as_slice() != b"[]" || rn.shapes.literal_block(call).is_some() || call.is_safe_navigation() != target.safe_navigation { return }
+    let block: Option<prism.Node> = match target.block {
+        .Some(b) => .Some(b.as_node())
+        .None => .None
+    }
+    let ours = rn.cops.util.arguments.all(call)
+    let theirs = rn.cops.util.parser_eq.parser_args(target.arguments, block)
+    if ours.len() != theirs.len() { return }
+    let eq = rn.cops.util.parser_eq.ParserEq.for_file(checker.file)
+    match (call.receiver(), target.receiver) {
+        (.None, .None) => {}
+        (.Some(a), .Some(b)) => { if !eq.equal(a, b) { return } }
+        _ => return
+    }
+    for i in 0..ours.len() {
+        if !eq.equal(ours[i], theirs[i]) { return }
+    }
+    let _ = checker.copies_of_target.insert((call.location().start(), rn.shapes.send_range(call).1))
+}
+
+/// `fetch(k)` where `[k]` would do.
+priv fn Checker.check_fetch_use(mut checker: Checker, call: prism.CallNode) needs { rx.Cache } {
+    if call.name().as_slice() != b"fetch" || call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return }
+    let .Some(receiver) = call.receiver() else { return }
+    let .Some(key) = rn.cops.util.arguments.only(call) else { return }
+    let (begin, end) = rn.shapes.send_range(call)
+    if forwarded_or_splatted(key) || checker.part_of_ignored_node(begin, end) || checker.allowed_receiver(receiver) { return }
+    if checker.comment_before_dot(call, receiver) || checker.env_fetch_preferred(receiver) { return }
+    checker.ignore_node(key)
+    let .Some(selector) = call.message_loc() else { return }
+    let text = b"[".to_vec()
+    checker.file.source.buffer_bytes(key.location().start(), key.location().end(), mut text)
+    text.push(']')
+    let edit = rn.offense.Edit.replace(receiver.location().end(), end, move text)
+    checker.add(BRACKET_MSG, selector.start(), selector.end(), move edit)
+}
+
+/// `[k]` where `fetch(k)` is enforced.
+priv fn Checker.check_brackets_use(mut checker: Checker, call: prism.CallNode) {
+    if call.name().as_slice() != b"[]" { return }
+    let .Some(key) = rn.cops.util.arguments.only(call) else { return }
+    if call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"Array", b"Hash"]) { return }
+    let (begin, end) = rn.shapes.send_range(call)
+    // Compound assignment targets are `Index*WriteNode`s in Prism and never
+    // get here; a value `==` to its target does.
+    if checker.copies_of_target.contains((begin, end)) || checker.part_of_ignored_node(begin, end) { return }
+    if call.receiver() is .Some(receiver) && checker.allowed_receiver(receiver) { return }
+    checker.ignore_node(key)
+    let dot = call.call_operator_loc().is_some()
+    let selector: Option<prism.Location> = if dot { call.message_loc() } else { call.opening_loc() }
+    let from = match selector {
+        .Some(loc) => loc.start()
+        .None => begin
+    }
+    let text = if dot { b"fetch(".to_vec() } else { b".fetch(".to_vec() }
+    checker.file.source.buffer_bytes(key.location().start(), key.location().end(), mut text)
+    text.push(')')
+    let edit = rn.offense.Edit.replace(from, end, move text)
+    checker.add(FETCH_MSG, begin, end, move edit)
+}
+
+priv fn Checker.add(mut checker: Checker, message: str, begin: u64, end: u64, move edit: rn.offense.Edit) {
+    let offense = rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_by([move edit])
+    offense.correction_safe = checker.cop.correction_safe
+    checker.offenses.push(move offense)
+}
+
+/// `forwarded_or_splatted?` on the Parser argument: `forwarded_args`
+/// (`...`), `forwarded_restarg` (`*`), `splat`, `block_pass` (`&`, `&blk`),
+/// or an unbraced hash with a `kwsplat` or `forwarded_kwrestarg`.
+priv fn forwarded_or_splatted(arg: prism.Node) -> bool {
+    match arg.kind() {
+        .ForwardingArgumentsNode | .SplatNode | .BlockArgumentNode => true
+        .KeywordHashNode => match arg.as_keyword_hash_node() {
+            .Some(hash) => hash.elements().any { e => e.kind() == .AssocSplatNode }
+            .None => false
+        }
+        _ => false
+    }
+}
+
+/// `IgnoredNode#ignore_node`: a heredoc's range runs to the end of its
+/// terminator (`heredoc_end`).
+priv fn Checker.ignore_node(mut checker: Checker, node: prism.Node) {
+    let loc = node.location()
+    let end = if rn.cops.util.heredoc.heredoc(node) is .Some(heredoc) { heredoc.end() } else { loc.end() }
+    checker.ignored.push((loc.start(), end))
+}
+
+priv fn Checker.part_of_ignored_node(checker: Checker, begin: u64, end: u64) -> bool {
+    checker.ignored.any({ range => range.0 <= begin && range.1 >= end })
+}
+
+/// `processed_source.contains_comment?(receiver.end.join(loc.dot))`.
+priv fn Checker.comment_before_dot(mut checker: Checker, call: prism.CallNode, receiver: prism.Node) -> bool {
+    let .Some(dot) = call.call_operator_loc() else { return false }
+    let index = checker.file.source.line_index()
+    let first = index.line_of(receiver.location().end())
+    let last = index.line_of(dot.end())
+    if checker.comment_lines.is_none() {
+        let lines: Set<u64> = Set.new()
+        for comment in checker.file.parse.comments() { let _ = lines.insert(index.line_of(comment.location().start())) }
+        checker.comment_lines = .Some(move lines)
+    }
+    let .Some(lines) = checker.comment_lines else { return false }
+    for line in first..=last {
+        if lines.contains(line) { return true }
+    }
+    false
+}
+
+priv fn Checker.env_fetch_preferred(checker: Checker, receiver: prism.Node) -> bool needs { rx.Cache } {
+    if !rn.shapes.is_global_const(receiver, [b"ENV"]) { return false }
+    // `registry.enabled?(Style::FetchEnvVar, config)`.
+    let defaults = rn.config.config.RegistryOptions.default()
+    checker.file.config.cop_enabled("Style/FetchEnvVar", checker.file.registry ?? defaults)
+}
+
+priv fn Checker.allowed_receiver(checker: Checker, receiver: prism.Node) -> bool {
+    if checker.cop.allowed.is_empty() { return false }
+    let name = checker.receiver_name(receiver)
+    std.slice.any(checker.cop.allowed, { allowed => allowed[..] == name[..] })
+}
+
+/// `AllowedReceivers#receiver_name`.
+priv fn Checker.receiver_name(checker: Checker, node: prism.Node) -> Vec<u8> {
+    let receiver = rn.cops.util.expression.receiver_of(node)
+    if receiver is .Some(r) && !rn.shapes.is_const(r) { return checker.receiver_name(r) }
+    if node.as_call_node() is .Some(call) && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none() {
+        let name = call.name().as_slice()
+        let .Some(r) = receiver else { return name.to_vec() }
+        let out = checker.receiver_name(r)
+        out.push('.')
+        out.push_bytes(name)
+        return move out
+    }
+    let out: Vec<u8> = []
+    checker.file.source.buffer_bytes(node.location().start(), node.location().end(), mut out)
+    move out
+}

@@ -1,0 +1,340 @@
+namespace rn.cops.lint_unmodified_reduce_accumulator
+
+pub const COP_NAME: str = "Lint/UnmodifiedReduceAccumulator"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnmodifiedReduceAccumulator), notes: "0 diffs: spec corpus (38), 10 real-repo dirs own/default config (2), 46-case edge files (index/attr op-asgn, masgn/for/rescue targets, patterns, named captures, casgn scopes, csend, lambdas, next/break through def/while/blocks/unless, numblocks, destructured/anonymous params, heredocs); no options, no autocorrect" }
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUnmodifiedReduceAccumulator(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7 })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether `_1` is a parameter. Below Ruby 2.7 it is a method call, and the
+    /// block has no arguments.
+    numblock: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls_to([b"reduce", b"inject"]) {
+        let method = call.name().as_slice()
+        let .Some(block) = rn.shapes.literal_block(call) else { continue }
+        let .Some(body) = block.body() else { continue }
+        let .Some((accumulator, element)) = cop.arguments(nodes, block) else { continue }
+        let .Some(values) = return_values(body) else {
+            // `expression_values(nil)`: upstream's `on_block` raises.
+            let (line, column) = file.source.line_index().line_col(call.location().start())
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `each_node' for nil" })
+            continue
+        }
+        let method = std.text.from_utf8_lossy(method)
+        if values.find({ value => is_accumulator_element(value, accumulator, element) }) is .Some(value) {
+            offenses.push(offense(value, "Do not return an element of the accumulator in `${method}`."))
+            continue
+        }
+        if values.any({ value => is_lvar_used(value, accumulator) }) || is_element_modified(body, element) { continue }
+        for value in values {
+            if is_acceptable(value, element) { continue }
+            offenses.push(offense(value, "Ensure the accumulator `${std.text.from_utf8_lossy(accumulator)}` will be modified by `${method}`."))
+        }
+    }
+    move offenses
+}
+
+priv fn offense(value: prism.Node, move message: str) -> rn.offense.Offense {
+    let (begin, end) = range(value)
+    rn.offense.Offense.warning(COP_NAME, move message, begin, end)
+}
+
+/// The names of the block's first two arguments, if it has as many: empty for
+/// one without a name, which no variable has. `argument_list` flattens
+/// destructuring, and goes into default values.
+priv fn Configured.arguments(cop: Configured, nodes: rn.cops.nodes.NodeIndex, block: prism.BlockNode) -> Option<([u8], [u8])> {
+    let list = block.parameters()?
+    if list.as_numbered_parameters_node() is .Some(numbered) {
+        return if cop.numblock && numbered.maximum() >= 2 { .Some((b"_1", b"_2")) } else { .None }
+    }
+    let first: Option<[u8]> = .None
+    for id in list.index()..list.end() {
+        let .Some(name) = argument_name(nodes, id) else { continue }
+        if first is .Some(accumulator) { return .Some((accumulator, name)) }
+        first = .Some(name)
+    }
+    .None
+}
+
+priv fn argument_name(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<[u8]> {
+    let node = nodes.node(id)
+    if node.as_splat_node() is .Some(splat) {
+        // `(a, *)`: an anonymous `restarg`.
+        return if splat.expression().is_none() && nodes.kind(nodes.parent(id)?) == .MultiTargetNode { .Some(b"") } else { .None }
+    }
+    rn.cops.util.parameter_name.of(node)
+}
+
+/// `return_values(block.body)`: the last expression, then the first argument of
+/// every `next` and `break` in the block. `None` for the body `()`, whose last
+/// expression is nil.
+priv fn return_values(body: prism.Node) -> Option<Vec<prism.Node>> {
+    // A body with `rescue` or `ensure` is its own last expression.
+    let last = body
+    if body.as_statements_node() is .Some(statements) {
+        let list = statements.body()
+        last = list.last()?
+        if list.len() == 1 {
+            if last.as_parentheses_node() is .Some(group) {
+                last = group.body()?
+                if last.as_statements_node() is .Some(statements) { last = statements.body().last()? }
+            } else if last.kind() == .NextNode || last.kind() == .BreakNode {
+                // The statement is the body itself: only what is below counts.
+                let values: Vec<prism.Node> = [last]
+                collect_below(last, mut values)
+                return .Some(move values)
+            }
+        }
+    }
+    let values: Vec<prism.Node> = [last]
+    collect_jumps(body, mut values)
+    .Some(move values)
+}
+
+/// The values of the jumps in `node` that leave the block, in Parser's order.
+priv fn collect_jumps(node: prism.Node, mut values: Vec<prism.Node>) {
+    match node.kind() {
+        .LambdaNode | .BlockNode => return
+        .CallNode => if node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_some() { return }
+        .SuperNode => if node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode { return }
+        .ForwardingSuperNode => return
+        .NextNode => if node.as_next_node() is .Some(jump) && jump_value(jump.arguments()) is .Some(value) { values.push(value) }
+        .BreakNode => if node.as_break_node() is .Some(jump) && jump_value(jump.arguments()) is .Some(value) { values.push(value) }
+        .UnlessNode => {
+            // Parser's `(if condition else_body then_body)`.
+            let .Some(branch) = node.as_unless_node() else { return }
+            collect_jumps(branch.predicate(), mut values)
+            if branch.else_clause() is .Some(clause) { collect_jumps(clause.as_node(), mut values) }
+            if branch.statements() is .Some(body) { collect_jumps(body.as_node(), mut values) }
+            return
+        }
+        _ => {}
+    }
+    collect_below(node, mut values)
+}
+
+priv fn collect_below(node: prism.Node, mut values: Vec<prism.Node>) {
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        collect_jumps(child, mut values)
+        at = child.end()
+    }
+}
+
+/// `first_argument`. `WrappedArguments` replaces a leading `begin` with its
+/// children.
+priv fn jump_value(arguments: Option<prism.ArgumentsNode>) -> Option<prism.Node> {
+    let first = arguments?.arguments().first()?
+    let .Some(group) = first.as_parentheses_node() else { return .Some(first) }
+    let inner = group.body()?
+    match inner.as_statements_node() {
+        .Some(statements) => statements.body().first()
+        .None => .Some(inner)
+    }
+}
+
+/// The value's range in Parser, where a body with clauses is a `rescue` or
+/// `ensure` node, without the block's `end`.
+priv fn range(value: prism.Node) -> (u64, u64) {
+    let range = value.location()
+    let .Some(body) = value.as_begin_node() else { return (range.start(), range.end()) }
+    if body.begin_keyword_loc().is_some() { return (range.start(), range.end()) }
+    (clauses_start(body) ?? range.start(), clauses_end(body) ?? range.end())
+}
+
+priv fn clauses_start(body: prism.BeginNode) -> Option<u64> {
+    if body.statements() is .Some(statements) { return .Some(statements.location().start()) }
+    if body.rescue_clause() is .Some(clause) { return .Some(clause.keyword_loc().start()) }
+    .Some(body.ensure_clause()?.ensure_keyword_loc().start())
+}
+
+priv fn clauses_end(body: prism.BeginNode) -> Option<u64> {
+    if body.ensure_clause() is .Some(clause) {
+        return .Some(if clause.statements() is .Some(statements) { statements.location().end() } else { clause.ensure_keyword_loc().end() })
+    }
+    if body.else_clause() is .Some(clause) {
+        return .Some(if clause.statements() is .Some(statements) { statements.location().end() } else { clause.else_keyword_loc().end() })
+    }
+    let clause = body.rescue_clause()?
+    while clause.subsequent() is .Some(next) { clause = next }
+    if clause.statements() is .Some(statements) { return .Some(statements.location().end()) }
+    if clause.reference() is .Some(variable) { return .Some(variable.location().end()) }
+    if clause.exceptions().last() is .Some(exception) { return .Some(exception.location().end()) }
+    .Some(clause.keyword_loc().end())
+}
+
+
+priv fn reads(node: prism.Node, name: [u8]) -> bool {
+    node.as_local_variable_read_node() is .Some(read) && read.name().as_slice() == name
+}
+
+/// `accumulator_index?`, and the condition around it: `acc[key] = value`, or
+/// `acc[key]` where the key is not the element.
+priv fn is_accumulator_element(value: prism.Node, accumulator: [u8], element: [u8]) -> bool {
+    let .Some(call) = rn.shapes.plain_send(value) else { return false }
+    if !(call.receiver() is .Some(receiver) && reads(receiver, accumulator)) { return false }
+    let method = call.name().as_slice()
+    if method == b"[]=" { return true }
+    if method != b"[]" { return false }
+    let .Some(keys) = call.arguments() else { return true }
+    let list = keys.arguments()
+    for i in 0..list.len() { if is_lvar_used(list.at(i), element) { return false } }
+    true
+}
+
+/// `lvar_used?`: `name`, `name = value`, `name << value` or `"#{name}"`.
+priv fn is_lvar_used(node: prism.Node, name: [u8]) -> bool {
+    if reads(node, name) { return true }
+    if node.as_local_variable_write_node() is .Some(write) { return write.name().as_slice() == name }
+    if rn.shapes.plain_send(node) is .Some(call) {
+        return call.name().as_slice() == b"<<" && call.receiver() is .Some(receiver) && reads(receiver, name)
+    }
+    let .Some(text) = node.as_interpolated_string_node() else { return false }
+    if text.parts().len() != 1 { return false }
+    let .Some(part) = text.parts().at(0).as_embedded_statements_node() else { return false }
+    let .Some(statements) = part.statements() else { return false }
+    statements.body().len() == 1 && reads(statements.body().at(0), name)
+}
+
+/// `element_modified?`, anywhere in the body.
+priv fn is_element_modified(body: prism.Node, element: [u8]) -> bool {
+    for id in body.index()..body.end() { if modifies(body.t.at(id), element) { return true } }
+    false
+}
+
+priv fn modifies(node: prism.Node, element: [u8]) -> bool {
+    match node.kind() {
+        .CallNode => {
+            let .Some(call) = node.as_call_node() else { return false }
+            if call.is_safe_navigation() { return false }
+            let method = call.name().as_slice()
+            // `(send _ !{:[] :[]=} <`(lvar element) `_ ...>)`
+            if method != b"[]" && method != b"[]=" && passes_with_others(call, element) { return true }
+            call.receiver() is .Some(receiver) && calls_with_variable(receiver, call.arguments(), element)
+        }
+        .IndexOperatorWriteNode => {
+            let .Some(write) = node.as_index_operator_write_node() else { return false }
+            !write.is_safe_navigation() && write.receiver() is .Some(receiver) && calls_with_variable(receiver, write.arguments(), element)
+        }
+        .IndexOrWriteNode => {
+            let .Some(write) = node.as_index_or_write_node() else { return false }
+            !write.is_safe_navigation() && write.receiver() is .Some(receiver) && calls_with_variable(receiver, write.arguments(), element)
+        }
+        .IndexAndWriteNode => {
+            let .Some(write) = node.as_index_and_write_node() else { return false }
+            !write.is_safe_navigation() && write.receiver() is .Some(receiver) && calls_with_variable(receiver, write.arguments(), element)
+        }
+        .IndexTargetNode => {
+            let .Some(target) = node.as_index_target_node() else { return false }
+            !target.is_safe_navigation() && calls_with_variable(target.receiver(), target.arguments(), element)
+        }
+        .LocalVariableWriteNode => node.as_local_variable_write_node() is .Some(write) && write.name().as_slice() == element
+        .LocalVariableOperatorWriteNode => node.as_local_variable_operator_write_node() is .Some(write) && write.name().as_slice() == element
+        .LocalVariableOrWriteNode => node.as_local_variable_or_write_node() is .Some(write) && write.name().as_slice() == element
+        .LocalVariableAndWriteNode => node.as_local_variable_and_write_node() is .Some(write) && write.name().as_slice() == element
+        _ => false
+    }
+}
+
+/// Whether the call has two or more arguments, a block pass included, and the
+/// element is read in one.
+priv fn passes_with_others(call: prism.CallNode, element: [u8]) -> bool {
+    let count: u64 = 0
+    let found = false
+    if call.arguments() is .Some(arguments) {
+        count = arguments.arguments().len()
+        found = holds_read(arguments.as_node(), element)
+    }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode {
+        count += 1
+        found = found || holds_read(block, element)
+    }
+    found && count >= 2
+}
+
+priv fn holds_read(node: prism.Node, name: [u8]) -> bool {
+    for id in node.index()..node.end() { if reads(node.t.at(id), name) { return true } }
+    false
+}
+
+/// `(send (lvar element) _ <{ivar gvar cvar lvar send} ...>)`
+priv fn calls_with_variable(receiver: prism.Node, arguments: Option<prism.ArgumentsNode>, element: [u8]) -> bool {
+    if !reads(receiver, element) { return false }
+    let .Some(arguments) = arguments else { return false }
+    let list = arguments.arguments()
+    for i in 0..list.len() {
+        let argument = list.at(i)
+        if argument.kind() is .InstanceVariableReadNode | .GlobalVariableReadNode | .ClassVariableReadNode | .LocalVariableReadNode { return true }
+        if rn.shapes.plain_send(argument).is_some() { return true }
+    }
+    false
+}
+
+/// `acceptable_return?`: `expression_values` captures nothing, or something
+/// other than the element.
+priv fn is_acceptable(value: prism.Node, element: [u8]) -> bool {
+    let reads_element = false
+    captures_other(value, element, false, mut reads_element) || !reads_element
+}
+
+/// Whether `expression_values` captures something other than the element in
+/// `node`. What a pattern binds is a `match_var`, which it does not capture.
+priv fn captures_other(node: prism.Node, element: [u8], in_pattern: bool, mut reads_element: bool) -> bool {
+    let parent = node
+    if node.as_match_write_node() is .Some(write) {
+        // `match_with_lvasgn` has no `lvasgn` children, and is no `send`.
+        parent = write.call().as_node()
+    } else if captured_name(node, in_pattern) is .Some(name) {
+        if name != element { return true }
+        reads_element = true
+    } else if is_other_value(node) {
+        return true
+    }
+    let at = parent.index() + 1
+    while at < parent.end() {
+        let child = node.t.at(at)
+        if captures_other(child, element, rn.cops.util.local_variable.in_pattern(parent, at, in_pattern), mut reads_element) { return true }
+        at = child.end()
+    }
+    false
+}
+
+priv fn captured_name(node: prism.Node, in_pattern: bool) -> Option<[u8]> {
+    if node.kind() == .ItLocalVariableReadNode { return .Some(b"it") }
+    if node.kind() == .LocalVariableTargetNode && in_pattern { return .None }
+    rn.cops.util.local_variable.name(node)
+}
+
+/// The rest of what `expression_values` captures: other variables, and a `send`
+/// without arguments, which an attribute or index write reads too.
+priv fn is_other_value(node: prism.Node) -> bool {
+    match node.kind() {
+        .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode => true
+        .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode => true
+        .InstanceVariableOperatorWriteNode | .ClassVariableOperatorWriteNode | .GlobalVariableOperatorWriteNode => true
+        .InstanceVariableOrWriteNode | .ClassVariableOrWriteNode | .GlobalVariableOrWriteNode => true
+        .InstanceVariableAndWriteNode | .ClassVariableAndWriteNode | .GlobalVariableAndWriteNode => true
+        .InstanceVariableTargetNode | .ClassVariableTargetNode | .GlobalVariableTargetNode => true
+        // `(send nil :lambda)`, `masgn`'s `mlhs`, and a `casgn`'s scope.
+        .LambdaNode | .MultiWriteNode => true
+        .ConstantPathWriteNode | .ConstantPathOperatorWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode | .ConstantPathTargetNode => true
+        .CallNode => node.as_call_node() is .Some(call) && !call.is_safe_navigation() && !rn.shapes.has_parser_args(call)
+        .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode => rn.cops.util.attribute_write.of(node).is_some()
+        .CallTargetNode => node.as_call_target_node() is .Some(target) && !target.is_safe_navigation()
+        .IndexOperatorWriteNode => node.as_index_operator_write_node() is .Some(write) && !write.is_safe_navigation() && write.arguments().is_none() && write.block().is_none()
+        .IndexOrWriteNode => node.as_index_or_write_node() is .Some(write) && !write.is_safe_navigation() && write.arguments().is_none() && write.block().is_none()
+        .IndexAndWriteNode => node.as_index_and_write_node() is .Some(write) && !write.is_safe_navigation() && write.arguments().is_none() && write.block().is_none()
+        .IndexTargetNode => node.as_index_target_node() is .Some(target) && !target.is_safe_navigation() && target.arguments().is_none() && target.block().is_none()
+        _ => false
+    }
+}

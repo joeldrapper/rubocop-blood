@@ -1,0 +1,163 @@
+namespace rn.cops.lint_heredoc_method_call_position
+
+pub const COP_NAME: str = "Lint/HeredocMethodCallPosition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintHeredocMethodCallPosition), notes: "0 diffs (offenses and -a/-A corrections) on the rubocop spec corpus, the src/default repos and an edge-case set (block-wrapped chains, xstr, trailing comma, op-assign/masgn targets, CRLF); no options." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintHeredocMethodCallPosition(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let heredocs: Vec<(u32, u64)> = []
+    for kind in rn.cops.util.heredoc.KINDS {
+        for id in nodes.ids_of(kind) {
+            if rn.cops.util.heredoc.heredoc(nodes.node(id)) is .Some(heredoc) { heredocs.push((id, heredoc.end())) }
+        }
+    }
+    heredocs.sort_by_key { heredoc => heredoc.0 }
+
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, end) in heredocs {
+        if check(nodes, id, end, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A Parser `send`, without its literal block.
+@derive(Copy)
+struct Send {
+    begin: u64
+    end: u64
+    /// From the first argument through the last.
+    arguments: Option<(u64, u64)>
+}
+
+/// Checks the longest chain of calls on the heredoc: only one of its calls
+/// can get the offense, and that one encloses the others.
+priv fn check(nodes: rn.cops.nodes.NodeIndex, heredoc: u32, heredoc_end: u64, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let calls = calls_on(nodes, heredoc)
+    if calls.is_empty() { return .None }
+    let last = calls[calls.len() - 1]
+    if heredoc_end > last.end { return .None }
+
+    let begin = after_character(source.raw, heredoc_end)
+    let end = after_character(source.raw, begin)
+    let offense = rn.offense.Offense.warning(COP_NAME, "Put a method call with a HEREDOC receiver on the same line as the HEREDOC opening.", begin, end)
+    match correction(calls, heredoc_end, source) {
+        .Some(corrector) => .Some((move offense).corrected_with(move corrector))
+        .None => .Some(move offense)
+    }
+}
+
+/// The sends that have the heredoc at the start of their receiver, innermost
+/// first. A call with a literal block ends the chain, since its receiver is
+/// then a `block`.
+priv fn calls_on(nodes: rn.cops.nodes.NodeIndex, heredoc: u32) -> Vec<Send> {
+    let calls: Vec<Send> = []
+    let receiver = heredoc
+    while nodes.parent(receiver) is .Some(parent) {
+        // A receiver is its call's first child.
+        if receiver != parent + 1 { break }
+        let Some(call) = send_of(nodes.node(parent)) else { break }
+        calls.push(call)
+        if nodes.node(parent).as_call_node() is .Some(node) && rn.shapes.literal_block(node).is_none() { receiver = parent } else { break }
+    }
+    move calls
+}
+
+/// The `send` a node with a receiver is in Parser: a call, or the target of
+/// an assignment to an attribute or an index.
+priv fn send_of(node: prism.Node) -> Option<Send> {
+    let begin = node.location().start()
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            let (_, end) = rn.shapes.send_range(call)
+            let block = call.block()
+            if rn.shapes.literal_block(call).is_some() { block = .None }
+            .Some(Send { begin, end, arguments: argument_range(call.arguments(), block) })
+        }
+        .CallOperatorWriteNode => .Some(Send { begin, end: node.as_call_operator_write_node()?.message_loc()?.end(), arguments: .None })
+        .CallOrWriteNode => .Some(Send { begin, end: node.as_call_or_write_node()?.message_loc()?.end(), arguments: .None })
+        .CallAndWriteNode => .Some(Send { begin, end: node.as_call_and_write_node()?.message_loc()?.end(), arguments: .None })
+        .CallTargetNode => .Some(Send { begin, end: node.as_call_target_node()?.message_loc().end(), arguments: .None })
+        .IndexOperatorWriteNode => {
+            let index = node.as_index_operator_write_node()?
+            .Some(index_send(begin, index.arguments(), index.block(), index.closing_loc()))
+        }
+        .IndexOrWriteNode => {
+            let index = node.as_index_or_write_node()?
+            .Some(index_send(begin, index.arguments(), index.block(), index.closing_loc()))
+        }
+        .IndexAndWriteNode => {
+            let index = node.as_index_and_write_node()?
+            .Some(index_send(begin, index.arguments(), index.block(), index.closing_loc()))
+        }
+        .IndexTargetNode => {
+            let index = node.as_index_target_node()?
+            .Some(index_send(begin, index.arguments(), index.block(), index.closing_loc()))
+        }
+        _ => .None
+    }
+}
+
+priv fn index_send(begin: u64, arguments: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, closing: prism.Location) -> Send {
+    let block: Option<prism.Node> = if block is .Some(argument) { .Some(argument.as_node()) } else { .None }
+    Send { begin, end: closing.end(), arguments: argument_range(arguments, block) }
+}
+
+priv fn argument_range(arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Option<(u64, u64)> {
+    let last = if block is .Some(node) { node.location() } else { arguments?.location() }
+    let first = if arguments is .Some(node) { node.location() } else { last }
+    .Some((first.start(), last.end()))
+}
+
+/// The end of the character at `at`. Parser reads a CRLF as one.
+priv fn after_character(raw: [u8], at: u64) -> u64 {
+    if at >= raw.len() { return at }
+    let lead = raw[at]
+    let size: u64 = if lead >= 0xf0 { 4 } else if lead >= 0xe0 { 3 } else if lead >= 0xc0 { 2 } else { 1 }
+    if lead == '\r' && at + 1 < raw.len() && raw[at + 1] == '\n' { size = 2 }
+    std.num.min(at + size, raw.len())
+}
+
+/// Moves the calls to the end of the line the heredoc opens on.
+priv fn correction(calls: [Send], heredoc_end: u64, source: rn.source.SourceFile) -> Option<rn.corrector.Corrector> {
+    if on_multiple_lines(calls, source) { return .None }
+    let last = calls[calls.len() - 1]
+    let end = range_end_to_reposition(last, heredoc_end, source)?
+    let line = rn.cops.util.line_start_of(source, last.begin)
+    let line_end = rn.cops.util.line_end_of(source.raw, last.begin)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    corrector.remove(heredoc_end, end).ok()?
+    corrector.insert_after(line, line_end, rn.cops.util.strip(source.raw[heredoc_end..end])).ok()?
+    .Some(move corrector)
+}
+
+/// `calls_on_multiple_lines?`: whether the calls end on different lines, or
+/// the arguments of one take more than a line.
+priv fn on_multiple_lines(calls: [Send], source: rn.source.SourceFile) -> bool {
+    let lines = source.line_index()
+    let last_line = lines.line_of(calls[calls.len() - 1].end)
+    for call in calls {
+        if lines.line_of(call.end) != last_line { return true }
+        if call.arguments is .Some((begin, end)) && lines.line_of(begin) != lines.line_of(end) { return true }
+    }
+    false
+}
+
+/// `call_range_to_safely_reposition`: the end of what to move, which must be
+/// alone on its line but for a trailing comma.
+priv fn range_end_to_reposition(call: Send, heredoc_end: u64, source: rn.source.SourceFile) -> Option<u64> {
+    let raw = source.raw
+    let text = rn.cops.util.strip(raw[heredoc_end..call.end])
+    let line = rn.cops.util.strip(raw[rn.cops.util.line_start_of(source, call.end)..rn.cops.util.line_end_of(raw, call.end)])
+    if !line.starts_with(text) { return .None }
+    if line.len() == text.len() { return .Some(call.end) }
+    if line[text.len()..] == b"," { .Some(call.end + 1) } else { .None }
+}

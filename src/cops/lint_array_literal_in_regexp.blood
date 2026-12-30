@@ -1,0 +1,169 @@
+namespace rn.cops.lint_array_literal_in_regexp
+
+pub const COP_NAME: str = "Lint/ArrayLiteralInRegexp"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintArrayLiteralInRegexp), notes: "0 diffs: copdiff (spec corpus 28, default/src repos), --only difftest (5 repos x2 configs, rubocop spec suite 29), -a/-A difftests (repos and minicorpus, 18 corrected under -A). Edge cases at 2.7, 3.3 (whitequark and prism) and 3.4: CRLF, BOM, ISO-8859-1, Shift_JIS, binary with raw/escaped high bytes, invalid bytes, heredocs, __END__, &., it/numblocks, match_current_line, directives, comments; stdout, stderr, exit status and file bytes. A binary file mixing a UTF-8 (forced by \\u) replacement with other non-ASCII binary text aborts -A with Encoding::CompatibilityError (exit 2, earlier passes written), via the corrector's encoding tag. No options." }
+
+const MSG_CHARACTER_CLASS: str = "Use a character class instead of interpolating an array in a regexp."
+const MSG_ALTERNATION: str = "Use alternation instead of interpolating an array in a regexp."
+const MSG_UNKNOWN: str = "Use alternation or a character class instead of interpolating an array in a regexp."
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintArrayLiteralInRegexp(Box.new(Configured { rules: rn.cops.util.ParserRules.from_config(config) })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    rules: rn.cops.util.ParserRules
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode]) {
+        let node = nodes.node(id)
+        let .Some(parts) = parts_of(node) else { continue }
+        for part in parts.iter() {
+            let .Some(array) = interpolated_array(part) else { continue }
+            match cop.check(part.location(), array, file) {
+                .Ok(offense) => offenses.push(move offense)
+                // The exception ends the callback, so the later parts of the
+                // regexp go unchecked.
+                .Err(raised) => {
+                    raised.report(file, COP_NAME, node.location().start())
+                    break
+                }
+            }
+        }
+    }
+    move offenses
+}
+
+priv fn parts_of(node: prism.Node) -> Option<prism.NodeList> {
+    if node.as_interpolated_regular_expression_node() is .Some(regexp) { return .Some(regexp.parts()) }
+    .Some(node.as_interpolated_match_last_line_node()?.parts())
+}
+
+/// The array that `#{...}` interpolates.
+priv fn interpolated_array(part: prism.Node) -> Option<prism.ArrayNode> {
+    let statements = part.as_embedded_statements_node()?.statements()?.body()
+    if statements.is_empty() { return .None }
+    statements.at(statements.len() - 1).as_array_node()
+}
+
+priv fn Configured.check(cop: Configured, interpolation: prism.Location, array: prism.ArrayNode, file: rn.cops.FileContext) -> Result<rn.offense.Offense, rn.cops.util.ruby_name.Raised> needs { prism.C } {
+    let (begin, end) = (interpolation.start(), interpolation.end())
+    let values: Vec<rn.cops.util.ruby_name.Name> = Vec.with_capacity(array.elements().len())
+    for element in array.elements().iter() {
+        let .Some(value) = cop.literal_value(element, file) else {
+            return .Ok(rn.offense.Offense.warning(COP_NAME, MSG_UNKNOWN.clone(), begin, end))
+        }
+        values.push(move value)
+    }
+
+    let encoding = joined_encoding(values)?
+    let is_class = values.all({ value => length(value) == 1 })
+    let replacement = if is_class { b"[".to_vec() } else { b"(?:".to_vec() }
+    for i in 0..values.len() {
+        if i > 0 && !is_class { replacement.push('|') }
+        replacement.push_bytes(regexp_escape(values[i].bytes))
+    }
+    replacement.push(if is_class { ']' } else { ')' })
+
+    // The encoding matters in a binary file, where a UTF-8 replacement makes
+    // upstream's `TreeRewriter#process` raise beside other non-ASCII text.
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = match encoding {
+        .Some(encoding) => corrector.replace_encoded(begin, end, replacement, encoding)
+        .None => corrector.replace(begin, end, replacement)
+    }
+    let message = if is_class { MSG_CHARACTER_CLASS } else { MSG_ALTERNATION }
+    .Ok(rn.offense.Offense.warning(COP_NAME, message.clone(), begin, end).corrected_with(move corrector))
+}
+
+/// `value.to_s` of an element that is a literal, as upstream's
+/// `LITERAL_TYPES` has it.
+priv fn Configured.literal_value(cop: Configured, element: prism.Node, file: rn.cops.FileContext) -> Option<rn.cops.util.ruby_name.Name> needs { prism.C } {
+    match element.kind() {
+        .StringNode => {
+            if !rn.cops.util.parser_literal.is_str(element.as_string_node()?) { return .None }
+            rn.cops.util.ruby_name.Name.of_literal(element, file.source, file.path, cop.rules)
+        }
+        .SymbolNode | .SourceFileNode => rn.cops.util.ruby_name.Name.of_literal(element, file.source, file.path, cop.rules)
+        .SourceLineNode => ascii("${rn.cops.util.line0(file.source, element.location().start()) + 1}")
+        .IntegerNode => ascii(rn.cops.style_redundant_self_assignment.parser_eq.Int.prism(element.as_integer_node()?.value()).to_str())
+        .FloatNode => ascii(rn.config.value.ruby_float_to_s(element.as_float_node()?.value()))
+        // The Parser gem has a signed number (`- 1`) as one literal.
+        .CallNode => if cop.rules.prism { .None } else { signed_number(element.as_call_node()?) }
+        .TrueNode => ascii("true")
+        .FalseNode => ascii("false")
+        .NilNode => ascii("nil")
+        _ => .None
+    }
+}
+
+priv fn ascii(text: str) -> Option<rn.cops.util.ruby_name.Name> { .Some(rn.cops.util.ruby_name.Name { bytes: std.bytes.of_str(text), binary: false }) }
+
+priv fn signed_number(call: prism.CallNode) -> Option<rn.cops.util.ruby_name.Name> {
+    let number = rn.cops.util.parser_eq.signed_numeric(call)?
+    let minus = call.name().as_slice() == b"-@"
+    if number.as_integer_node() is .Some(integer) {
+        let (negative, digits) = integer.value().to_u32_digits()
+        return ascii(rn.cops.style_redundant_self_assignment.parser_eq.Int.new(negative != minus, digits).to_str())
+    }
+    let float = number.as_float_node()?.value()
+    ascii(rn.config.value.ruby_float_to_s(if minus { -float } else { float }))
+}
+
+/// The encoding of the values joined, unless they are all ASCII: that of the
+/// first that is not. `Array#join` cannot append one in another encoding.
+priv fn joined_encoding(values: [rn.cops.util.ruby_name.Name]) -> Result<Option<rn.corrector.RubyEncoding>, rn.cops.util.ruby_name.Raised> {
+    let joined: Option<rn.corrector.RubyEncoding> = .None
+    for value in values {
+        if std.bytes.is_ascii(value.bytes) { continue }
+        let encoding: rn.corrector.RubyEncoding = if value.binary { .Binary } else { .Utf8 }
+        let first = joined ?? encoding
+        if first != encoding {
+            return .Err(rn.cops.util.ruby_name.Raised {
+                class: "Encoding::CompatibilityError",
+                message: "incompatible character encodings: ${first.name()} and ${encoding.name()}",
+            })
+        }
+        joined = .Some(first)
+    }
+    .Ok(joined)
+}
+
+/// `String#length`: an invalid byte counts as a character.
+priv fn length(value: rn.cops.util.ruby_name.Name) -> u64 {
+    if value.binary { return value.bytes.len() }
+    let (count, at) = (0u64, 0u64)
+    while at < value.bytes.len() {
+        at += (try std.bytes.utf8_step(value.bytes, at)).ok() ?? 1
+        count += 1
+    }
+    count
+}
+
+/// `Regexp.escape`. It escapes ASCII characters only, so others and invalid
+/// bytes stay.
+priv fn regexp_escape(value: [u8]) -> Vec<u8> {
+    let escaped: Vec<u8> = Vec.with_capacity(value.len())
+    for b in value {
+        match b {
+            '[' | ']' | '{' | '}' | '(' | ')' | '|' | '-' | '*' | '.' | '\\' | '?' | '+' | '^' | '$' | '#' | ' ' => {
+                escaped.push('\\')
+                escaped.push(b)
+            }
+            '\t' => escaped.push_bytes(b"\\t")
+            '\n' => escaped.push_bytes(b"\\n")
+            '\r' => escaped.push_bytes(b"\\r")
+            0x0c => escaped.push_bytes(b"\\f")
+            0x0b => escaped.push_bytes(b"\\v")
+            _ => escaped.push(b)
+        }
+    }
+    move escaped
+}

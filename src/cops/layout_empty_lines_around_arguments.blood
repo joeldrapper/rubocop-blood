@@ -1,0 +1,99 @@
+namespace rn.cops.layout_empty_lines_around_arguments
+
+pub const COP_NAME: str = "Layout/EmptyLinesAroundArguments"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutEmptyLinesAroundArguments), notes: "Verified, 0 diffs: spec corpus (13 offenses, also at 3.4/Prism), corpus src+default with own configs (8), src under stress (Severity: warning), Ruby 2.7 and 3.4/Prism configs (4 each), adversarial set (62: CRLF, multibyte, binary encoding, heredocs, comments, &., numbered/it blocks, index writes, directives, odd whitespace) at default/2.7/3.0/3.3/3.4-Prism; -a/-A identical on specs, adversarial and two repos. No options; nothing goes to the bridge." }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutEmptyLinesAroundArguments(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode, .IndexTargetNode]) {
+        // Parser has no `send` for the `=~` of a `match_with_lvasgn`.
+        if nodes.parent_node(id) is .Some(parent) && parent.kind() == .MatchWriteNode { continue }
+        let node = nodes.node(id)
+        if !splits_receiver(node, file.source.raw) { check(node, nodes, file.source, mut offenses) }
+    }
+    move offenses
+}
+
+/// `receiver_and_method_call_on_different_lines?`, which `a.(1)`, without a
+/// selector, always is.
+priv fn splits_receiver(node: prism.Node, source: [u8]) -> bool {
+    let .Some((receiver, selector)) = receiver_and_selector(node) else { return false }
+    let end = receiver.location().end()
+    match selector {
+        // The receiver of `!a` comes last.
+        .Some(name) => name.start() > end && rn.cops.util.is_multiline(source, end, name.start())
+        .None => true
+    }
+}
+
+/// The receiver, if there is one. The selector of `a[1]` is its brackets.
+priv fn receiver_and_selector(node: prism.Node) -> Option<(prism.Node, Option<prism.Location>)> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            .Some((call.receiver()?, call.message_loc()))
+        }
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            .Some((write.receiver()?, .Some(write.opening_loc())))
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            .Some((write.receiver()?, .Some(write.opening_loc())))
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            .Some((write.receiver()?, .Some(write.opening_loc())))
+        }
+        .IndexTargetNode => {
+            let target = node.as_index_target_node()?
+            .Some((target.receiver(), .Some(target.opening_loc())))
+        }
+        _ => .None
+    }
+}
+
+/// Checks before each argument, a `&block`, and a closing parenthesis.
+priv fn check(node: prism.Node, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    let has_arguments = false
+    let child = node.index() + 1
+    while child < node.end() {
+        if nodes.kind(child) == .BlockArgumentNode {
+            has_arguments = true
+            check_before(nodes.node(child).location().start(), source, mut offenses)
+        } else if nodes.node(child).as_arguments_node() is .Some(arguments) {
+            has_arguments = true
+            for i in 0..arguments.arguments().len() { check_before(arguments.arguments().at(i).location().start(), source, mut offenses) }
+        }
+        child = nodes.end(child)
+    }
+    if has_arguments && node.as_call_node() is .Some(call) && call.closing_loc() is .Some(closing) && closing.as_slice() == b")" {
+        check_before(closing.start(), source, mut offenses)
+    }
+}
+
+/// `empty_range_for_starting_point`: reports the last of the empty lines before
+/// `start`.
+priv fn check_before(start: u64, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    let breaks: u64 = 0
+    let i = start
+    while i > 0 && breaks < 2 && rn.cops.util.is_space(source.raw[i - 1]) {
+        i -= 1
+        if source.raw[i] == '\n' { breaks += 1 }
+    }
+    if breaks < 2 { return }
+    let line = source.line_index().line_of(start)
+    let (begin, end) = (source.line_index().line_start(line - 1), source.line_index().line_start(line))
+    offenses.push(rn.offense.Offense.new(COP_NAME, "Empty line detected around arguments.", begin, end).corrected_by([rn.offense.Edit.remove(begin, end)]))
+}

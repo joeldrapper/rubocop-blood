@@ -1,0 +1,117 @@
+namespace rn.cops.style_trailing_comma_in_arguments
+
+pub const COP_NAME: str = "Style/TrailingCommaInArguments"
+
+priv const KIND: rn.cops.style_trailing_comma_in_arguments.trailing_comma.Kind = rn.cops.style_trailing_comma_in_arguments.trailing_comma.Kind {
+    cop_name: "Style/TrailingCommaInArguments",
+    one: "parameter of a method call",
+    multiline: "parameter of a multiline method call",
+}
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleTrailingCommaInArguments), notes: "verified 2026-12-05: 0 diffs offenses + -a/-A on spec corpus, 5 repos default/src, spec suite (mini for -a/-A), 4 styles x Ruby 2.7/3.4 x both parser engines, adversarial inputs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = rn.cops.style_trailing_comma_in_arguments.trailing_comma.configured_style(options)?
+    .Ok(.StyleTrailingCommaInArguments(Box.new(Configured { style })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: rn.cops.style_trailing_comma_in_arguments.trailing_comma.Style
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source.raw, file.source.line_index(), file.nodes(), cop.style)
+}
+
+/// `on_send` and `on_csend`, including the `send` that `a[1] += 2` reads.
+priv fn check(
+    src: [u8],
+    lines: rn.source.LineIndex,
+    nodes: rn.cops.nodes.NodeIndex,
+    style: rn.cops.style_trailing_comma_in_arguments.trailing_comma.Style,
+) -> Vec<rn.offense.Offense> {
+    let commas = rn.cops.style_trailing_comma_in_arguments.trailing_comma.Commas { src, lines, style }
+    let offenses: Vec<rn.offense.Offense> = []
+    // `add_offense` drops a second offense at the same range.
+    let seen: Set<(u64, u64)> = Set.new()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, .IndexOperatorWriteNode, .IndexAndWriteNode, .IndexOrWriteNode]) {
+        let node = nodes.node(id)
+        let found = if node.as_call_node() is .Some(call) { check_call(commas, call) } else { check_index_write(commas, node) }
+        let .Some(offense) = move found else { continue }
+        if seen.insert((offense.begin, offense.end)) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A call whose arguments are in parentheses, or in the brackets of `[]`.
+priv fn check_call(
+    commas: rn.cops.style_trailing_comma_in_arguments.trailing_comma.Commas,
+    call: prism.CallNode,
+) -> Option<rn.offense.Offense> {
+    let closing = call.closing_loc()
+    let parenthesis: Option<u64> = if closing is .Some(c) && c.as_slice() == b")" { .Some(c.start()) } else { .None }
+    if parenthesis.is_none() && call.name().as_slice() != b"[]" { return .None }
+    let block: Option<prism.Node> = if call.block() is .Some(b) && b.kind() == .BlockArgumentNode { .Some(b) } else { .None }
+    let arguments = call.arguments()
+    let last = if block is .Some(b) { b } else { arguments?.arguments().last()? }
+    let begin = call.location().start()
+    let last_end = last.location().end()
+    let end = if closing is .Some(c) { c.end() } else { last_end }
+    let node = rn.cops.style_trailing_comma_in_arguments.trailing_comma.Subject {
+        begin,
+        end,
+        end_loc: parenthesis ?? last_char(commas.lines, begin, end),
+        selector: .Some(if call.message_loc() is .Some(m) { m.start() } else { begin }),
+    }
+    if !commas.may_offend(node, last_end, end) { return .None }
+    commas.check(node, items(arguments, block), end, KIND)
+}
+
+/// The `(send recv :[] ...)` target of an index operator-write.
+priv fn check_index_write(
+    commas: rn.cops.style_trailing_comma_in_arguments.trailing_comma.Commas,
+    write: prism.Node,
+) -> Option<rn.offense.Offense> {
+    let (receiver, opening, arguments, closing, block) = if write.as_index_operator_write_node() is .Some(w) {
+        (w.receiver(), w.opening_loc(), w.arguments(), w.closing_loc(), w.block())
+    } else if write.as_index_and_write_node() is .Some(w) {
+        (w.receiver(), w.opening_loc(), w.arguments(), w.closing_loc(), w.block())
+    } else if write.as_index_or_write_node() is .Some(w) {
+        (w.receiver(), w.opening_loc(), w.arguments(), w.closing_loc(), w.block())
+    } else {
+        return .None
+    }
+    let block: Option<prism.Node> = if block is .Some(b) { .Some(b.as_node()) } else { .None }
+    let last = if block is .Some(b) { b } else { arguments?.arguments().last()? }
+    let begin = if receiver is .Some(r) { r.location().start() } else { write.location().start() }
+    let end = closing.end()
+    let node = rn.cops.style_trailing_comma_in_arguments.trailing_comma.Subject {
+        begin,
+        end,
+        end_loc: last_char(commas.lines, begin, end),
+        selector: .Some(opening.start()),
+    }
+    if !commas.may_offend(node, last.location().end(), end) { return .None }
+    commas.check(node, items(arguments, block), end, KIND)
+}
+
+/// Parser's arguments of a call: the `ArgumentsNode`'s, then a block pass.
+priv fn items(arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Vec<prism.Node> {
+    let out: Vec<prism.Node> = []
+    if arguments is .Some(a) {
+        let list = a.arguments()
+        for i in 0..list.len() { out.push(list.at(i)) }
+    }
+    if block is .Some(b) { out.push(b) }
+    move out
+}
+
+/// `node_end_location` for a node without `loc.end`: its last character.
+priv fn last_char(lines: rn.source.LineIndex, begin: u64, end: u64) -> u64 {
+    let at = if end > 0 { end - 1 } else { 0 }
+    while at > begin && lines.char_len(at, end) == 0 { at -= 1 }
+    at
+}

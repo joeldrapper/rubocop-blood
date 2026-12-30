@@ -1,0 +1,77 @@
+namespace rn.cops.style_unless_logical_operators
+
+pub const COP_NAME: str = "Style/UnlessLogicalOperators"
+
+priv const FORBID_MIXED_LOGICAL_OPERATORS: str = "Do not use mixed logical operators in an `unless`."
+
+priv const FORBID_LOGICAL_OPERATORS: str = "Do not use any logical operator in an `unless`."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleUnlessLogicalOperators), notes: "0 diffs (no autocorrect upstream): copdiff spec+default+src, difftest real-world+spec, both EnforcedStyles on default repos and edge file (CRLF, heredoc, multibyte, &., numblock/itblock, guards) at 2.7 and 3.4 parser_prism; parenthesized whole condition missed as upstream" }
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "forbid_mixed_logical_operators" => .ForbidMixed
+        "forbid_logical_operators" => .ForbidAny
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    .Ok(.StyleUnlessLogicalOperators(Box.new(Configured { style })))
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    ForbidMixed
+    ForbidAny
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.nodes(), cop.style)
+}
+
+priv fn check(nodes: rn.cops.nodes.NodeIndex, style: Style) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.UnlessNode) {
+        // A guard (`in x unless y`, the `InNode`'s pattern) is Parser's
+        // `unless_guard`, not an `if` node.
+        if rn.cops.util.conditional.is_guard(nodes, id) { continue }
+        let .Some(conditional) = nodes.node(id).as_unless_node() else { continue }
+        let condition = conditional.predicate()
+        let message = match style {
+            .ForbidMixed => {
+                if !mixes_operators(condition) { continue }
+                FORBID_MIXED_LOGICAL_OPERATORS
+            }
+            .ForbidAny => {
+                if condition.kind() != .AndNode && condition.kind() != .OrNode { continue }
+                FORBID_LOGICAL_OPERATORS
+            }
+        }
+        let range = conditional.location()
+        offenses.push(rn.offense.Offense.new(COP_NAME, message.clone(), range.start(), range.end()))
+    }
+    move offenses
+}
+
+/// `mixed_logical_operator?`: an `or` holding an `and` or the reverse, or two
+/// spellings of one operator, anywhere in the condition.
+priv fn mixes_operators(condition: prism.Node) -> bool {
+    let and_symbol = false
+    let and_word = false
+    let or_symbol = false
+    let or_word = false
+    for at in condition.index()..condition.end() {
+        let node = condition.t.at(at)
+        if node.as_and_node() is .Some(both) {
+            if both.operator_loc().as_slice() == b"&&" { and_symbol = true } else { and_word = true }
+        } else if node.as_or_node() is .Some(either) {
+            if either.operator_loc().as_slice() == b"||" { or_symbol = true } else { or_word = true }
+        }
+    }
+    (condition.kind() == .OrNode && (and_symbol || and_word))
+        || (condition.kind() == .AndNode && (or_symbol || or_word))
+        || (and_symbol && and_word) || (or_symbol && or_word)
+}

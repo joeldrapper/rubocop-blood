@@ -1,0 +1,795 @@
+/// One file through the pipeline: `Runner#file_offenses` without the result
+/// cache.
+///
+/// The file goes through `do_inspection_loop`: each pass is
+/// `Team#investigate_with_corrector` on the current source. With
+/// autocorrect, the correcting cops (native and bridged) run first; their
+/// correctors are collated in team order (`correct.blood`) and, if anything
+/// changed, the corrected source is inspected again, keeping only the
+/// corrected offenses of the pass before, until a pass corrects nothing
+/// (or the source repeats: an infinite loop). Without autocorrect that is
+/// one pass. The steps of a pass:
+///
+/// 1. Parse with Prism; build the `CommentConfig`.
+/// 2. Pick the cops (`Team#roundup_relevant_cops`): the config's team plus
+///    cops opted in by `# rubocop:enable`. Native cops run here
+///    ([rn.runner.native]); the rest go to one bridge request
+///    ([rn.runner.bridged]). A file Prism rejects (or can't decode) goes to
+///    the bridge with every cop, so upstream's own parser decides; a file
+///    the worker's parser rejects keeps only the worker's offenses
+///    (`Lint/Syntax`), as upstream runs no other cop on it. When upstream's
+///    parser is Prism and every cop but `Lint/Syntax` is native, a file
+///    Prism parses cleanly at the target version skips the bridge; and when
+///    every cop is a core one, a file Prism rejects at the target version
+///    gets `Lint/Syntax`'s offenses from Prism's errors
+///    ([rn.cops.lint_syntax]) and skips the bridge too. At targets 2.7 to
+///    3.2, where upstream parses with the Parser gem, a file [rn.runner.old_syntax]
+///    finds that gem accepts skips the bridge as well.
+/// 3. `Severity`/`AutoCorrect` overrides for native offenses; annotation of
+///    every message; directives mark disabled offenses. For a file a plugin
+///    turns into Ruby (rubocop-md), the directives are re-read from the Ruby
+///    the worker returns ([rn.runner.processed]).
+/// 4. On the last pass, `Lint/RedundantCopDisableDirective`
+///    ([rn.runner.redundant]; when it corrects, the corrected
+///    source goes through the loop once more). Then drop disabled offenses
+///    and sort as upstream (`Offense#<=>`).
+namespace rn.runner.inspect
+
+/// What the inspecting threads share. Only read while they run.
+pub struct RunContext {
+    plans: view Vec<rn.runner.selection.ConfigPlan>
+    selection: view rn.runner.selection.Selection
+    pool: view rn.bridge.pool.Pool
+    annotate: rn.runner.annotate.AnnotateOptions
+    stdin: Option<Vec<u8>>
+    debug: bool
+    ignore_disable_comments: bool
+    display_suppressed: bool
+    editor_mode: bool
+    color: bool
+    /// A formatter prints the edits of the offenses (only `json` does).
+    prints_edits: bool
+    env: rn.config.pathutil.Env
+    /// Upstream's `Runner#run_in_parallel?`: `-P` (given or by default) and
+    /// more than one file. Its `Parallel.each` loads `concurrent-ruby` (and
+    /// with it `timeout`) in the parent before forking, which
+    /// `Lint/ShadowedException`'s `const_get` can see.
+    parallel: bool
+    utf8_locale: bool
+    /// The files whose paths are UTF-8 all the same
+    /// ([rn.discovery.Targets.utf8]).
+    utf8_paths: view Set<str>
+    ruby_files: RubyFiles
+    /// The cop sets sent to the bridge, by plan and names: the number of each
+    /// is its place.
+    set_ids: view Mutex<Map<str, ()>>
+}
+
+/// Nothing printed yet.
+pub fn RunContext.printed(context: RunContext) -> rn.runner.report.Printed { rn.runner.report.Printed { color: context.color, debug: context.debug } }
+
+/// One inspecting thread's own state.
+pub struct Worker {
+    profile: rn.runner.profile.Profile
+    registered: rn.runner.bridged.Registered = rn.runner.bridged.Registered {}
+    /// Whether its stack is large enough for deeply nested files.
+    takes_deep: bool = false
+}
+
+pub fn Worker.new(mode: rn.runner.profile.Mode) -> Worker { Worker { profile: rn.runner.profile.Profile.new(mode) } }
+
+/// How many levels of Parser nodes upstream takes before Ruby's stack
+/// overflows (3.4.13, with the default stack size): in `Node#complete!`, which
+/// it calls on every file it has parsed, and in `VariableForce`, which most runs
+/// have a cop for. Fewer in `VariableForce` where they are scopes, 1,372 at the
+/// least; those files get their offenses here.
+const DEEPEST: u32 = 2901
+const DEEPEST_IN_FORCE: u32 = 1836
+
+/// Inspects one file. With `may_defer`, a file that needs a Ruby worker
+/// while none is free comes back `deferred` instead of waiting for one, so
+/// the thread can inspect native files while workers boot or are busy; the
+/// runner inspects it again at the end, without `may_defer`. One that nests too
+/// deeply for a worker without `takes_deep` comes back `too_deep`.
+pub fn inspect_file(context: RunContext, mut worker: Worker, path: str, plan: rn.runner.selection.ConfigPlan, may_defer: bool) -> rn.runner.report.FileReport needs { rn.runner.Inspecting } {
+    let printed = context.printed()
+    if context.debug { printed.stdout.push("Scanning ${rn.runner.report.shown_path(path)}\n") }
+    let report = rn.runner.report.FileReport { source: rn.source.SourceFile.from_bytes(path, []), printed: move printed }
+    let inspection = Inspection { context, plan, path: path.clone(), may_defer }
+    if context.stdin is .Some(bytes) {
+        inspection.run(mut worker, rn.source.SourceFile.from_bytes(path, bytes.clone()), mut report)
+        return report
+    }
+    match rn.source.SourceFile.read(path) {
+        .Ok(source) => inspection.run(mut worker, move source, mut report)
+        .Err(error) => {
+            report.fatal = .Some(if error.kind == .NotFound {
+                rn.runner.fatal.Fatal { spelled: true, ..rn.runner.fatal.Fatal.error("No such file or directory: ${path}") }
+            } else {
+                rn.runner.fatal.Fatal.raised(rn.errno.unreadable(error.kind, path))
+            })
+        }
+    }
+    report
+}
+
+/// A file being inspected.
+priv struct Inspection {
+    context: view RunContext
+    plan: view rn.runner.selection.ConfigPlan
+    path: str
+    may_defer: bool
+}
+
+/// `Runner#file_offenses` (and `process_file`'s rescue of an infinite
+/// correction loop), then the write `finalize_corrections` does.
+priv fn Inspection.run(inspection: Inspection, mut worker: Worker, move source: rn.source.SourceFile, mut report: rn.runner.report.FileReport) needs { rn.runner.Inspecting } {
+    let .Some(first) = inspection.converge(mut worker, move source, mut report, true) else { return }
+    let Converged { offenses, source, changed, infinite, redundant } = move first
+    let rn.runner.redundant.Redundant { offenses: directives, corrector } = move redundant
+    // `add_redundant_disables`: its offenses join the loop's; when it
+    // corrected, the corrected source goes through the loop again and
+    // only the corrected offenses from before are kept.
+    if !directives.is_empty() {
+        offenses.append_move(move directives)
+        offenses = sorted(move offenses, source, false)
+    }
+    if corrector is .Some(corrector) {
+        source.replace_with(rn.source.SourceFile.from_bytes(inspection.path, rn.runner.correct.corrected_source(source, corrector)))
+        offenses.retain({ offense => offense.is_corrected() })
+        keep_source(mut offenses, source)
+        let .Some(second) = inspection.converge(mut worker, move source, mut report, false) else { return }
+        let Converged { offenses: again, source: last, infinite: loops, .. } = move second
+        source = move last
+        changed = true
+        infinite = move loops
+        if infinite.is_some() {
+            offenses = move again
+        } else {
+            offenses.append_move(move again)
+            offenses = sorted(move offenses, source, true)
+        }
+    }
+    if infinite is .Some(message) {
+        // `process_file`: the error, and the offenses so far as they are.
+        report.printed.error(message)
+    } else if !inspection.context.display_suppressed {
+        offenses.retain({ offense => !offense.disabled })
+    }
+    report.offenses = move offenses
+    report.source = move source
+    if inspection.plan.autocorrect.is_some() {
+        report.corrected_stdin = inspection.context.stdin.is_some()
+        report.write_back = changed && !report.corrected_stdin
+    }
+}
+
+/// What `do_inspection_loop` leaves.
+priv struct Converged {
+    /// `offenses_by_iteration.flatten.uniq`, sorted. Those of the last pass
+    /// have no `source` of their own.
+    offenses: Vec<rn.offense.Offense>
+    /// The source of the last pass.
+    source: rn.source.SourceFile
+    /// A pass corrected the source.
+    changed: bool
+    /// `InfiniteCorrectionLoop#message`, when the loop ended in one.
+    infinite: Option<str> = .None
+    redundant: rn.runner.redundant.Redundant = rn.runner.redundant.Redundant {}
+}
+
+/// `Runner#do_inspection_loop` / `iterate_until_no_changes`. `None` on a
+/// fatal error, or when the file is put back (in `report`).
+priv fn Inspection.converge(inspection: Inspection, mut worker: Worker, move given: rn.source.SourceFile, mut report: rn.runner.report.FileReport, with_redundant: bool) -> Option<Converged> needs { rn.runner.Inspecting } {
+    let source = given
+    // Where this loop's sources start among the earlier ones.
+    let base = source.earlier.len()
+    // The offenses of the passes that corrected something.
+    let passes: Vec<Vec<rn.offense.Offense>> = []
+    loop {
+        let changed = !passes.is_empty()
+        if loop_start(source, base) is .Some(start) {
+            let cops: Vec<Vec<str>> = [inspection.cops_in_team_order(offenses) for offenses in passes]
+            let message = rn.runner.correct.infinite_loop_message(rn.runner.report.shown_path(inspection.path), cops, start)
+            return .Some(Converged { offenses: sorted(flattened(move passes), source, true), source: move source, changed, infinite: .Some(message) })
+        }
+        // `inspect_and_correct`: the offenses that weren't corrected will
+        // be found again.
+        if changed { passes[passes.len() - 1].retain({ offense => offense.is_corrected() }) }
+        let .Some(pass) = inspection.pass(mut worker, source, mut report, with_redundant, passes) else {
+            // An exception: `do_inspection_loop`'s `ensure`
+            // (`finalize_corrections`) still writes the source the failing
+            // pass inspected when an earlier pass corrected it, and the
+            // second loop starts from a source `add_redundant_disables`
+            // already wrote.
+            if report.fatal.is_some() && (changed || !with_redundant) && inspection.plan.autocorrect.is_some() && inspection.context.stdin.is_none() {
+                report.source = move source
+                report.write_back = true
+            }
+            return .None
+        }
+        let Pass { offenses, corrector, redundant } = move pass
+        if corrector is .Some(corrector) {
+            source.replace_with(rn.source.SourceFile.from_bytes(inspection.path, rn.runner.correct.corrected_source(source, corrector)))
+            keep_source(mut offenses, source)
+            passes.push(move offenses)
+            continue
+        }
+        if changed {
+            passes.push(move offenses)
+            offenses = sorted(flattened(move passes), source, true)
+        }
+        return .Some(Converged { offenses: move offenses, source: move source, changed, redundant: move redundant })
+    }
+}
+
+/// `check_for_infinite_loop`: the pass that inspected this source already, of
+/// those since `base`; or the last one after too many.
+priv fn loop_start(source: rn.source.SourceFile, base: u64) -> Option<u64> {
+    let passes = source.earlier.len() - base
+    for i in 0..passes {
+        if source.earlier[base + i].raw == source.raw { return .Some(i) }
+    }
+    if passes >= rn.runner.correct.MAX_ITERATIONS { .Some(passes - 1) } else { .None }
+}
+
+/// The cops of a pass's offenses. Upstream's iteration lists its offenses cop
+/// by cop, in the Commissioner's (team) order, where a pass's are sorted by
+/// position; an opted-in standby cop comes after the team.
+priv fn Inspection.cops_in_team_order(inspection: Inspection, offenses: [rn.offense.Offense]) -> Vec<str> {
+    let plan = inspection.plan
+    let placed: Vec<(u64, str)> = []
+    for offense in offenses {
+        let position = plan.positions.lookup(offense.cop_name) ?? std.u64.MAX
+        let in_team = position < plan.cops.len() && plan.cops[position].enabled
+        placed.push((if in_team { position } else { std.u64.MAX }, offense.cop_name.clone()))
+    }
+    placed.sort_by_key({ entry => entry.0 })
+    [cop.clone() for (_, cop) in placed]
+}
+
+/// Has offenses found in the source before `current` refer to that one.
+priv fn keep_source(mut offenses: Vec<rn.offense.Offense>, current: rn.source.SourceFile) {
+    let found_in = current.earlier.len() - 1
+    for i in 0..offenses.len() {
+        if offenses[i].source.is_none() { offenses[i].source = .Some(found_in) }
+    }
+}
+
+priv fn flattened(move passes: Vec<Vec<rn.offense.Offense>>) -> Vec<rn.offense.Offense> {
+    let all: Vec<rn.offense.Offense> = []
+    for offenses in move passes { all.append_move(move offenses) }
+    all
+}
+
+/// One pass's results.
+priv struct Pass {
+    offenses: Vec<rn.offense.Offense>
+    /// The team's corrector, when it corrects anything.
+    corrector: Option<rn.corrector.Corrector>
+    redundant: rn.runner.redundant.Redundant = rn.runner.redundant.Redundant {}
+}
+
+/// One pass of the team over `source` (`Team#investigate_with_corrector`),
+/// and on the last pass (`with_redundant`, nothing corrected)
+/// `Lint/RedundantCopDisableDirective`. `earlier` holds the corrected offenses
+/// of the passes before. `None` on a fatal error, or when the file is put
+/// back (in `report`).
+priv fn Inspection.pass(inspection: Inspection, mut worker: Worker, source: rn.source.SourceFile, mut report: rn.runner.report.FileReport, with_redundant: bool, earlier: [Vec<rn.offense.Offense>]) -> Option<Pass> needs { rn.runner.Inspecting } {
+    let context = inspection.context
+    let plan = inspection.plan
+    let path = inspection.path
+    // `partial_script`, as upstream's parsers: a template's top-level
+    // `yield` (`.builder`, `.rabl`) or `break` is no error.
+    let parse_start = worker.profile.start()
+    let tree = prism.parse_with_tokens(source.raw, prism.Options.default().partial_script(true).like_parser(plan.whitequark).build(), plan.reads_tokens)
+    source.add_buffer(mut tree)
+    worker.profile.charge("(Prism parse)", parse_start)
+    let reading = Reading {
+        decodable: source.encoding_error().is_none(),
+        parsed: tree.error_list.is_empty(),
+        core_ruby: !plan.extensions || context.ruby_files.include(path),
+        parser_differs: rn.runner.syntax.parser_reads_differently(plan, source.raw, tree),
+    }
+    inspection.warn_about_bridge(reading, mut report.printed)
+
+    // Upstream has no comments for a file it can't decode.
+    let directives_start = worker.profile.start()
+    let own_directives: Option<rn.directives.comment_config.CommentConfig> = .None
+    if reading.decodable {
+        match rn.directives.comment_config.CommentConfig.new(source.raw, tree, rn.directives.comments.comments(tree), rn.runner.report.shown_path(path), plan.index, rn.runner.selection.FileDirectiveConfig { plan }) {
+            .Ok(read) => { own_directives = .Some(move read) }
+            .Err(error) => {
+                report.fatal = .Some(rn.runner.fatal.Fatal.error(error.message))
+                return .None
+            }
+        }
+    }
+    worker.profile.charge("(directives)", directives_start)
+    let directives = lent(own_directives)
+
+    let team = inspection.team(directives)
+    let nodes = rn.cops.nodes.NodeIndex.of_tree(tree)
+    if nodes.is_deep() {
+        let has_force = reading.parsed && team.any({ member => member.cop.joining })
+        if nodes.parser_depth(false) > DEEPEST || has_force && nodes.parser_depth(true) > DEEPEST_IN_FORCE {
+            report.fatal = .Some(rn.runner.fatal.Fatal.stack_overflow())
+            return .None
+        }
+        // As with `deferred`, only on the first pass.
+        if !worker.takes_deep && with_redundant && earlier.is_empty() {
+            report.too_deep = true
+            return .None
+        }
+    }
+    let split = inspection.split(team, source, reading.is_native())
+    let syntax = Syntax {}
+    if !split.bridged.is_empty() {
+        syntax = inspection.check_syntax(mut worker.profile, source, tree, reading, team, split.bridged, directives)
+        if syntax.settled { split.bridged = [] }
+        if syntax.offenses.is_some() { split = Split {} }
+    }
+    if !split.bridged.is_empty() {
+        if worker.profile.stats_on() { rn.runner.bridged.note(mut worker.profile, plan, path, split.bridged, reading.bridge_reason(), syntax.unknown) }
+        // Only the first pass may be put back ([inspect_file]): nothing has
+        // been reported or corrected yet.
+        if inspection.may_defer && with_redundant && earlier.is_empty() && !context.pool.idle_now() {
+            context.pool.note_deferred()
+            report.deferred = true
+            return .None
+        }
+    }
+
+    let no_tokens = rn.tokens.Tokens.empty(source)
+    let no_tree = rn.cops.mixins.variable_force.Tree.empty()
+    // Upstream's cops read `processed_source.comment_config` even under
+    // `--ignore-disable-comments`.
+    let file = rn.cops.FileContext {
+        path,
+        has_utf8_path: context.utf8_locale || context.utf8_paths.contains(path),
+        source,
+        parse: tree,
+        config: plan.config,
+        token_list: no_tokens,
+        line_count: source.line_count(),
+        force_tree: no_tree,
+        force_run: .None,
+        comment_config: directives,
+        ignore_disable_comments: context.ignore_disable_comments,
+        // `Base#autocorrect?` is per cop: true only for the correcting ones.
+        autocorrect: true,
+        stdin: context.stdin.is_some(),
+        parallel: context.parallel,
+        registry: .Some(context.selection.registry),
+        force_cops: [],
+    }
+    rn.cops.Report.next_file()
+
+    // Correcting native cops first: whether they corrected anything decides
+    // whether the bridge runs its non-correcting cops.
+    let native = rn.runner.native.Found { printed: context.printed() }
+    if !split.correcting.is_empty() { native = rn.runner.native.investigate(context, mut worker.profile, plan, file, split.correcting, true) }
+    let offenses: Vec<rn.offense.Offense> = []
+    let corrections: Vec<rn.runner.correct.CopCorrection> = []
+    let valid = reading.is_ruby()
+    if syntax.offenses is .Some(found) {
+        valid = false
+        offenses = found.clone()
+    }
+    let processed: Option<rn.bridge.pool.ProcessedRuby> = .None
+    let bridge_printed = context.printed()
+    if !split.bridged.is_empty() {
+        let start = std.sys.Clock.now()
+        let answer = rn.runner.bridged.investigate(context, mut worker.registered, plan, path, source, split.bridged, directives, !native.corrections.is_empty())
+        report.bridge_us += (std.sys.Clock.now() - start) / 1000
+        if answer.crash is .Some(crash) {
+            report.fatal = .Some(crash.clone())
+            let rn.runner.native.Found { printed, .. } = move native
+            report.printed.append(move printed)
+            return .None
+        }
+        valid = answer.valid ?? valid
+        let rn.runner.bridged.Answer { found, processed: ruby, .. } = move answer
+        let rn.runner.native.Found { offenses: found_offenses, corrections: found_corrections, printed } = move found
+        offenses = move found_offenses
+        corrections = move found_corrections
+        bridge_printed = move printed
+        processed = move ruby
+    }
+
+    // Native cops count unless upstream's parser rejects the file: it runs
+    // none then. Those that don't correct run only when nothing was corrected
+    // (the next pass finds their offenses otherwise).
+    let native_counts = reading.is_native() && valid
+    if native_counts {
+        let effects = rn.runner.native.Found { offenses: std.mem.replace(mut native.offenses, []), printed: context.printed() }
+        effects.apply_effects(path)
+        let rn.runner.native.Found { corrections: native_corrections, printed: native_printed, .. } = move native
+        let rn.runner.native.Found { offenses: native_offenses, printed: effects_printed, .. } = move effects
+        report.printed.append(move native_printed)
+        report.printed.append(move bridge_printed)
+        report.printed.append(move effects_printed)
+        offenses.append_move(move native_offenses)
+        corrections.append_move(move native_corrections)
+    } else {
+        report.printed.append(move bridge_printed)
+    }
+    let corrector: Option<rn.corrector.Corrector> = if plan.autocorrect.is_some() { rn.runner.correct.collate(source.raw.len(), move corrections) } else { .None }
+    if corrector is .Some(merged) && rewrite_failure(path, plan.config, source, merged, processed.is_some(), report.printed.stderr) is .Some(fatal) {
+        report.fatal = .Some(move fatal)
+        return .None
+    }
+    if native_counts && corrector.is_none() && !split.others.is_empty() {
+        let found = rn.runner.native.investigate(context, mut worker.profile, plan, rn.cops.FileContext { autocorrect: false, ..file }, split.others, false)
+        let rn.runner.native.Found { offenses: others, printed, .. } = move found
+        offenses.append_move(move others)
+        report.printed.append(move printed)
+    }
+
+    // The directives of a preprocessed file are those of its Ruby.
+    let map: Option<rn.runner.processed.LineMap> = .None
+    let ruby_directives: Option<rn.directives.comment_config.CommentConfig> = .None
+    if processed is .Some(ruby) {
+        map = .Some(rn.runner.processed.LineMap.new(source.raw, ruby.source))
+        if reading.decodable {
+            match inspection.processed_directives(ruby) {
+                .Ok(read) => { ruby_directives = .Some(move read) }
+                .Err(message) => {
+                    report.fatal = .Some(rn.runner.fatal.Fatal.error(message))
+                    return .None
+                }
+            }
+        }
+    }
+    let directed: Option<rn.runner.redundant.Directed> = .None
+    if ruby_directives is .Some(read) {
+        directed = .Some(rn.runner.redundant.Directed { directives: read, source: ruby_of(processed, source.raw), map: lent(map) })
+    } else if own_directives is .Some(read) {
+        directed = .Some(rn.runner.redundant.Directed { directives: read, source: ruby_of(processed, source.raw), map: lent(map) })
+    }
+    if directed is .Some(directed) {
+        for warning in directed.directives.warnings() { report.printed.stderr.push("${context.env.smart_path(rn.runner.report.shown_path(path))}: Warning: ${warning}\n") }
+        if !context.ignore_disable_comments { mark_disabled(mut offenses, directed) }
+    }
+    offenses = sorted(move offenses, source, true)
+
+    // On the source the loop ended with.
+    let redundant = rn.runner.redundant.Redundant {}
+    if with_redundant && corrector.is_none() && directed is .Some(directed) {
+        redundant = if earlier.is_empty() {
+            rn.runner.redundant.investigate(context, plan, path, source.raw.len(), directed, offenses, valid, mut report.printed)
+        } else {
+            rn.runner.redundant.investigate(context, plan, path, source.raw.len(), directed, not_in(offenses, earlier, source), valid, mut report.printed)
+        }
+    }
+    .Some(Pass { offenses: move offenses, corrector: move corrector, redundant: move redundant })
+}
+
+/// What the runner's own parse says about a file.
+@derive(Copy)
+priv struct Reading {
+    decodable: bool
+    /// Without errors.
+    parsed: bool
+    /// No plugin turns the file into other Ruby first. (rubocop-md comments
+    /// out a Markdown file's prose, so native cops, which read the file
+    /// itself, would lint the wrong source.) Files core RuboCop already treats
+    /// as Ruby (`Gemfile`, `*.rake`, ...) are left alone.
+    core_ruby: bool
+    /// The Parser gem's tree is not Prism's.
+    parser_differs: bool
+}
+
+priv fn Reading.is_ruby(reading: Reading) -> bool { reading.decodable && reading.parsed }
+
+/// Whether native cops, which see Prism's tree of the file, see what
+/// upstream's cops do. Otherwise every cop runs in the bridge.
+priv fn Reading.is_native(reading: Reading) -> bool { reading.is_ruby() && reading.core_ruby && !reading.parser_differs }
+
+/// Why the file sends every cop to the bridge; empty when it doesn't.
+priv fn Reading.bridge_reason(reading: Reading) -> str {
+    if !reading.decodable {
+        "the file can't be decoded"
+    } else if !reading.parsed {
+        "Prism can't parse the file"
+    } else if !reading.core_ruby {
+        "a plugin may preprocess the file"
+    } else if reading.parser_differs {
+        "the Parser gem reads the file differently from Prism"
+    } else {
+        ""
+    }
+}
+
+/// Says, for the harnesses, which of the cops `RUBOCOP_NATIVE_EXPECT_NATIVE`
+/// lists run in the bridge for this file. Not fatal: they have to.
+priv fn Inspection.warn_about_bridge(inspection: Inspection, reading: Reading, mut printed: rn.runner.report.Printed) {
+    let expected = inspection.context.selection.expect_native
+    if expected.is_empty() || !reading.is_ruby() || reading.is_native() { return }
+    let why = if reading.core_ruby { "the Parser gem reads it differently from Prism" } else { "a plugin may preprocess it" }
+    for cop in inspection.plan.cops {
+        if cop.enabled && cop.native.is_some() && rn.runner.selection.expects(expected, cop.name) {
+            printed.stderr.push("rubocop-native: RUBOCOP_NATIVE_EXPECT_NATIVE: ${cop.name} ran in the Ruby bridge for ${rn.runner.report.shown_path(inspection.path)}: ${why}\n")
+        }
+    }
+}
+
+/// The cops for this file, in order.
+priv fn Inspection.team(inspection: Inspection, directives: Option<view rn.directives.comment_config.CommentConfig>) -> Vec<rn.runner.native.Member> {
+    let plan = inspection.plan
+    let indexes = plan.team.clone()
+    if directives is .Some(read) { indexes.append_copy(plan.standby_opt_ins(read.opt_in_cops())) }
+    [rn.runner.native.Member { place, cop: plan.cops[indexes[place]] } for place in 0..indexes.len()]
+}
+
+/// A team by where its cops run.
+priv struct Split {
+    /// The native cops that correct in this run.
+    correcting: Vec<rn.runner.native.Member> = []
+    /// The other native ones.
+    others: Vec<rn.runner.native.Member> = []
+    bridged: Vec<rn.runner.native.Member> = []
+}
+
+priv fn Inspection.split(inspection: Inspection, team: [rn.runner.native.Member], source: rn.source.SourceFile, native_file: bool) -> Split from { team } needs { rn.runner.Inspecting } {
+    let config = inspection.plan.config
+    let split = Split {}
+    for member in team {
+        let cop = member.cop
+        if cop.expected_bridged && config.filter_relevant_file(cop.filter, inspection.path) { rn.runner.selection.expected_native_failed(cop.name, cop.bridged_because, config) }
+        let native = native_file && cop.native is .Some(configured) && !configured.bridges_file(source.raw)
+        if !native {
+            split.bridged.push(member)
+        } else if cop.corrects {
+            split.correcting.push(member)
+        } else {
+            split.others.push(member)
+        }
+    }
+    split
+}
+
+/// What the runner found out about a file's syntax without the bridge.
+priv struct Syntax {
+    /// The bridge has nothing left to do.
+    settled: bool = false
+    /// `Lint/Syntax`'s offenses on a file upstream's parser rejects: no other
+    /// cop runs.
+    offenses: Option<Vec<rn.offense.Offense>> = .None
+    /// Why `Lint/Syntax` still goes to Ruby, for `RUBOCOP_NATIVE_STATS`.
+    unknown: str = ""
+}
+
+/// `Lint/Syntax` alone would send every file to the bridge, for an
+/// offense only a file with syntax errors gets. When upstream parses
+/// with Prism, a file Prism parses cleanly at the target version has
+/// none, and upstream runs every cop on it; on a file Prism rejects,
+/// upstream runs `Lint/Syntax` alone (no other core cop has an
+/// `on_other_file`), whose offenses are Prism's errors.
+priv fn Inspection.check_syntax(inspection: Inspection, mut profile: rn.runner.profile.Profile, source: rn.source.SourceFile, tree: prism.Tree, reading: Reading, team: [rn.runner.native.Member], bridged: [rn.runner.native.Member], directives: Option<view rn.directives.comment_config.CommentConfig>) -> Syntax needs { rn.runner.Inspecting } {
+    let selection = inspection.context.selection
+    let decides = if reading.is_ruby() {
+        bridged.all({ member => member.cop.name == rn.runner.selection.SYNTAX_COP })
+    } else {
+        reading.decodable && !selection.bridge_only && !selection.disables_uncorrectable() && team.all({ member => member.cop.core })
+    }
+    if !decides { return Syntax {} }
+    match rn.runner.syntax.prism_syntax(inspection.plan, reading.core_ruby, source, tree, mut profile) {
+        // Not when the Parser gem reads the file differently: its verdict may
+        // differ too.
+        .Clean => Syntax { settled: reading.is_ruby() && !reading.parser_differs }
+        .Unknown(why) => Syntax { unknown: why.clone() }
+        .Invalid(errors) => Syntax { settled: true, offenses: .Some(inspection.syntax_offenses(team, directives, errors)) }
+    }
+}
+
+/// `Lint/Syntax`'s offenses on a file Prism rejects, when the team runs it
+/// on the file (`Team#roundup_relevant_cops`): severity `fatal` whatever
+/// the config says (`Lint::Syntax#find_severity`), annotated as any
+/// offense.
+priv fn Inspection.syntax_offenses(inspection: Inspection, team: [rn.runner.native.Member], directives: Option<view rn.directives.comment_config.CommentConfig>, errors: [rn.cops.lint_syntax.SyntaxOffense]) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let name = rn.runner.selection.SYNTAX_COP
+    let config = inspection.plan.config
+    let .Some(at) = team.find_index({ member => member.cop.name == name }) else { return [] }
+    let cop = team[at].cop
+    let opted_in = directives is .Some(read) && read.cop_opted_in(name)
+    if already_migrated(config, inspection.path) || !config.filter_relevant_file(cop.filter, inspection.path) || !opted_in && !cop.filter.supports_targets() { return [] }
+    let annotator = rn.runner.annotate.Annotator.new(config, name, cop.config(), inspection.context.annotate)
+    [rn.offense.Offense.new(name, annotator.annotate(error.message), error.begin, error.end).with_severity(.Fatal) for error in errors]
+}
+
+/// The exception that ends the run when upstream's corrector can't write the
+/// corrected source, if it can't.
+priv fn rewrite_failure(path: str, config: rn.config.config.Config, source: rn.source.SourceFile, corrector: rn.corrector.Corrector, processed: bool, printed: str) -> Option<rn.runner.fatal.Fatal> {
+    // `Team#autocorrect` rewrites a Markdown file through rubocop-md's
+    // `Document#corrected_source`, which calls `gsub!` on each replacement:
+    // one a cop gave as a Symbol raises, and nothing rescues that.
+    if (processed || is_markdown_document(path, config)) && corrector.object_replacement() is .Some(class) {
+        return .Some(rn.runner.fatal.Fatal { message: "undefined method `gsub!' for an instance of ${class}", backtrace: .Markdown })
+    }
+    // `TreeRewriter#process` joins a replacement a cop tagged with an
+    // encoding that clashes with the source's (or another one's): the
+    // `Encoding::CompatibilityError` ends the run. It is raised once the
+    // pass's investigation is over, so upstream has already printed what the
+    // file's passes printed (cop errors): the runner prints a fatal report's
+    // `stderr` not at all, so it goes before the message here.
+    let message = rn.runner.correct.rewrite_encoding_error(source, corrector)?
+    .Some(rn.runner.fatal.Fatal { message: "${printed}${message}", backtrace: .Rewrite })
+}
+
+/// `RuboCop::Markdown::MARKDOWN_EXTENSIONS` (rubocop-md 3.0.0).
+const MARKDOWN_EXTENSIONS: [str; 11] = ["md", "livemd", "markdown", "mdown", "mdwn", "mkd", "mkdn", "mkdown", "ronn", "scd", "workbook"]
+
+/// Whether upstream reads `path` as a Markdown document: rubocop-md is
+/// loaded (it patches `ProcessedSource` for the whole process) and
+/// `Markdown.markdown_file?` (`File.extname`, case-sensitive).
+priv fn is_markdown_document(path: str, config: rn.config.config.Config) -> bool {
+    let .Some(extension) = std.path.extension_view_in(.Posix, path) else { return false }
+    MARKDOWN_EXTENSIONS.any({ known => known == extension }) && config.extension_loaded("rubocop-md")
+}
+
+/// The directives of the Ruby a plugin made of the file, or the error's
+/// message.
+priv fn Inspection.processed_directives(inspection: Inspection, ruby: rn.bridge.pool.ProcessedRuby) -> Result<rn.directives.comment_config.CommentConfig, str> needs { prism.C } {
+    let plan = inspection.plan
+    let tree = prism.parse(ruby.source, .Latest)
+    let comments: Vec<rn.directives.comments.Comment> = [rn.directives.comments.Comment { begin, end } for (begin, end) in ruby.comments]
+    rn.directives.comment_config.CommentConfig.with_token_comments(ruby.source, tree, comments, rn.directives.comments.comments(tree), rn.runner.report.shown_path(inspection.path), plan.index, rn.runner.selection.FileDirectiveConfig { plan }).map_err({ move error => error.message.clone() })
+}
+
+/// The Ruby a plugin made of a file, or the file's bytes.
+priv fn ruby_of(processed: Option<rn.bridge.pool.ProcessedRuby>, raw: [u8]) -> [u8] from { processed, raw } {
+    match processed {
+        .Some(ruby) => ruby.source.view_of()
+        .None => raw
+    }
+}
+
+priv fn lent<T>(owned: Option<T>) -> Option<view T> from { owned } {
+    match owned {
+        .Some(value) => .Some(value)
+        .None => .None
+    }
+}
+
+/// Marks the offenses on lines where a directive disables their cop
+/// (`Cop::Base#enabled_lines?`).
+priv fn mark_disabled(mut offenses: Vec<rn.offense.Offense>, directed: rn.runner.redundant.Directed) {
+    let directives = directed.directives
+    if directives.cop_disabled_line_ranges().is_empty() { return }
+    for i in 0..offenses.len() {
+        let begin = directed.offset(offenses[i].begin)
+        let end = directed.offset(offenses[i].end)
+        let global = offenses[i].global
+        let disabled = if global { !directives.cop_enabled_at_line(offenses[i].cop_name, 0) } else { directives.offense_disabled(offenses[i].cop_name, begin, end) }
+        if !disabled { continue }
+        if !global { offenses[i].justification = directives.suppression_reason(offenses[i].cop_name, begin, end) }
+        offenses[i].disabled = true
+        offenses[i].edits = []
+    }
+}
+
+/// `offenses_to_check`: `offenses_by_iteration.flatten.uniq` without the
+/// corrected ones. The earlier passes left only their corrected offenses, and
+/// `uniq` drops an offense of this pass equal to one of those (an offense a
+/// `# rubocop:todo` now disables, say).
+priv fn not_in(offenses: [rn.offense.Offense], earlier: [Vec<rn.offense.Offense>], source: rn.source.SourceFile) -> Vec<rn.offense.Offense> {
+    let seen: Set<str> = Set.new()
+    for found in earlier {
+        for offense in found { seen.insert(identity(offense, source)) }
+    }
+    [offense.clone() for offense in offenses if !seen.contains(identity(offense, source))]
+}
+
+/// What `Offense#==` compares (`COMPARISON_ATTRIBUTES`): line, column, cop
+/// name, message, severity, each offense located in the source it was found in.
+priv fn identity(offense: rn.offense.Offense, source: rn.source.SourceFile) -> str {
+    let (line, column) = position(offense, source)
+    "${line}:${column}:${offense.severity.name()}:${offense.cop_name}\n${offense.message}"
+}
+
+priv fn position(offense: rn.offense.Offense, source: rn.source.SourceFile) -> (u64, u64) {
+    if offense.global { return (1, 0) }
+    source.of_pass(offense.source).line_index().line_col(offense.begin)
+}
+
+/// The offense at index `at` of those to sort, and where it is in the source.
+@derive(Copy)
+priv struct Placed { line: u64, column: u64, at: u64 }
+
+/// Sorts as `Offense#<=>`: line, column, cop name, message, severity, each
+/// offense located in the source it was found in (autocorrect reports offenses
+/// of every pass). With `unique`, only the first of equal ones stays
+/// (`Array#uniq`): `Offense#==` compares the same, so offenses that differ
+/// only in where they end are equal.
+priv fn sorted(move offenses: Vec<rn.offense.Offense>, source: rn.source.SourceFile, unique: bool) -> Vec<rn.offense.Offense> {
+    if offenses.len() < 2 { return offenses }
+    let placed: Vec<Placed> = Vec.with_capacity(offenses.len())
+    for at in 0..offenses.len() {
+        let (line, column) = position(offenses[at], source)
+        placed.push(Placed { line, column, at })
+    }
+    placed.sort_by({ a, b => compare(a, b, offenses) })
+    if unique { placed.dedup_by({ a, b => compare(a, b, offenses) == .Equal }) }
+    // Offenses are large: each moves only once its place is known.
+    let slots: Vec<Option<rn.offense.Offense>> = Vec.with_capacity(offenses.len())
+    for offense in move offenses { slots.push(.Some(move offense)) }
+    let out: Vec<rn.offense.Offense> = Vec.with_capacity(placed.len())
+    for each in placed {
+        if std.mem.replace(mut slots[each.at], .None) is .Some(offense) { out.push(move offense) }
+    }
+    out
+}
+
+priv fn compare(a: Placed, b: Placed, offenses: [rn.offense.Offense]) -> Ordering {
+    let order = a.line.cmp(b.line)
+    if order == .Equal { order = a.column.cmp(b.column) }
+    if order != .Equal { return order }
+    let first = offenses[a.at]
+    let second = offenses[b.at]
+    order = first.cop_name.cmp(second.cop_name)
+    if order == .Equal { order = compare_messages(first, second) }
+    if order == .Equal { order = first.severity.cmp(second.severity) }
+    order
+}
+
+priv fn compare_messages(a: rn.offense.Offense, b: rn.offense.Offense) -> Ordering {
+    if a.message_state.is_none() && b.message_state.is_none() { return a.message.cmp(b.message) }
+    a.message_bytes().cmp(b.message_bytes())
+}
+
+/// `MigrationFileSkippable#already_migrated_file?`: rubocop-rails prepends
+/// it to `Cop::Base`, where it drops every offense (core cops' too) in a
+/// migration whose timestamp is not after `AllCops: MigratedSchemaVersion`
+/// (its default config sets that to 19700101000000).
+pub fn already_migrated(config: rn.config.config.Config, path: str) -> bool {
+    let .Some(version) = config.all_cops("MigratedSchemaVersion") else { return false }
+    if !version.truthy() { return false }
+    let .Some(name) = std.path.file_name_view_in(.Posix, path) else { return false }
+    migrated_by(rn.rstring.path_bytes(name), version.to_s()) && config.extension_loaded("rubocop-rails")
+}
+
+/// Whether the first `/\d{14}/` in a file name is at most `version`,
+/// compared as strings.
+priv fn migrated_by(name: [u8], version: [u8]) -> bool {
+    let digits: u64 = 0
+    for i in 0..name.len() {
+        digits = if std.text.is_ascii_digit(name[i]) { digits + 1 } else { 0 }
+        if digits == 14 { return name[i - 13..i + 1].cmp(version) != .Greater }
+    }
+    false
+}
+
+/// What core RuboCop's default `AllCops: Include` names as Ruby files, by
+/// extension (`**/*.rake`) and by file name (`**/Gemfile`).
+pub struct RubyFiles { extensions: Set<str> = Set.new(), names: Set<str> = Set.new() }
+
+pub fn RubyFiles.core() -> RubyFiles {
+    let files = RubyFiles {}
+    let in_all_cops = false
+    let in_include = false
+    for line in rn.config.vendored.DEFAULT_YML.lines_views() {
+        if !in_include {
+            if line == "AllCops:" { in_all_cops = true }
+            if in_all_cops && line == "  Include:" { in_include = true }
+            continue
+        }
+        if line.trim_view().starts_with("#") { continue }
+        if !line.starts_with("    - ") { break }
+        let pattern = line["    - ".len()..].trim_view().trim_bytes({ byte => byte == '\'' })
+        if (try pattern.strip_prefix("**/*.")) is .Ok(extension) {
+            files.extensions.insert(extension.clone())
+        } else if (try pattern.strip_prefix("**/")) is .Ok(name) {
+            files.names.insert(name.clone())
+        }
+    }
+    files
+}
+
+/// Whether `path` is one of them: what `TargetFinder#ruby_file?` reads from
+/// the default, before any plugin adds patterns.
+pub fn RubyFiles.include(files: RubyFiles, path: str) -> bool {
+    let .Some(name) = std.path.file_name_view_in(.Posix, path) else { return false }
+    if files.names.contains_str(name) { return true }
+    (try name.rsplit_once(".")) is .Ok(parts) && !parts.before.is_empty() && files.extensions.contains_str(parts.after)
+}

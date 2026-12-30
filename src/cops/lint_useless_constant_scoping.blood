@@ -1,0 +1,182 @@
+namespace rn.cops.lint_useless_constant_scoping
+
+pub const COP_NAME: str = "Lint/UselessConstantScoping"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessConstantScoping), notes: "Spec corpus (8) and real repos, own and default config (454), at 0 diffs; no options, no autocorrect; reproduces the NoMethodError on numeric/xstr `private_constant` arguments and the structural `if` condition quirk." }
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUselessConstantScoping(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let nodes = file.nodes()
+    if nodes.ids_of(.ConstantWriteNode).is_empty() && nodes.ids_of(.ConstantPathWriteNode).is_empty() { return [] }
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls_to([b"private"]) {
+        if call.receiver().is_some() || call.arguments().is_some() { continue }
+        let siblings = right_siblings(nodes, id, call)
+        if !siblings.any(is_constant_assignment) || !rn.cops.util.macro_scope.in_macro_scope(file, id) { continue }
+        for i in 0..siblings.len() {
+            if is_access_modifier(siblings[i]) { break }
+            if check(file, siblings[i], siblings[i + 1..]) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+/// What follows a `private` below the same Parser node. Branches and bodies of
+/// one statement are that statement, so a `private` in one branch of an `if`
+/// comes before what is in the next.
+priv fn right_siblings(nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode) -> Vec<prism.Node> {
+    if call.block() is .Some(block) {
+        // `private { FOO = 1 }`: the `send` is the `block`'s first child.
+        return if block.as_block_node() is .Some(literal) { only(literal.body()) } else { [] }
+    }
+    let .Some(parent) = nodes.parent_node(id) else { return [] }
+    match parent.kind() {
+        .StatementsNode => after_statement(nodes, parent, id)
+        // `Class.new(private, FOO = 1)`.
+        .ArgumentsNode => if parent.as_arguments_node() is .Some(arguments) { after(arguments.arguments(), id) } else { [] }
+        .ClassNode => if parent.as_class_node() is .Some(class) { only(class.body()) } else { [] }
+        .SingletonClassNode => if parent.as_singleton_class_node() is .Some(class) { only(class.body()) } else { [] }
+        .IfNode | .UnlessNode => after_condition(parent)
+        _ => []
+    }
+}
+
+priv fn after_statement(nodes: rn.cops.nodes.NodeIndex, node: prism.Node, id: u32) -> Vec<prism.Node> {
+    let .Some(statements) = node.as_statements_node() else { return [] }
+    if statements.body().len() > 1 { return after(statements.body(), id) }
+    let .Some(owner) = nodes.parent_node(node.index()) else { return [] }
+    let conditional = if owner.kind() == .ElseNode { nodes.parent_node(owner.index()) ?? owner } else { owner }
+    let .Some((first, second)) = branches(conditional) else { return [] }
+    if first is .Some(branch) && branch.index() == node.index() { only(second) } else { [] }
+}
+
+/// What comes after a `private` that is the condition of an `if` or `unless`.
+/// It is in macro scope only where a branch is the same call, as
+/// `(if _condition <%0 _>)` compares by structure, and that has to be the last
+/// one for the first to hold a constant.
+priv fn after_condition(node: prism.Node) -> Vec<prism.Node> {
+    let .Some((first, second)) = branches(node) else { return [] }
+    let last = only(second)
+    if last.len() == 1 && is_access_modifier(last[0]) && is_private(last[0]) { only(first) } else { [] }
+}
+
+/// The branches of an `if` with an `else`, or an `unless`, in Parser's order.
+priv fn branches(node: prism.Node) -> Option<(Option<prism.Node>, Option<prism.Node>)> {
+    if node.as_if_node() is .Some(conditional) {
+        return .Some((as_node(conditional.statements()), as_node(conditional.subsequent()?.as_else_node()?.statements())))
+    }
+    let conditional = node.as_unless_node()?
+    .Some((as_node(conditional.else_clause()?.statements()), as_node(conditional.statements())))
+}
+
+priv fn as_node(statements: Option<prism.StatementsNode>) -> Option<prism.Node> { .Some(statements?.as_node()) }
+
+/// The statement of a body with only one.
+priv fn only(body: Option<prism.Node>) -> Vec<prism.Node> {
+    if body is .Some(node) && node.as_statements_node() is .Some(statements) && statements.body().len() == 1 { statements.body().iter() } else { [] }
+}
+
+priv fn after(list: prism.NodeList, id: u32) -> Vec<prism.Node> { [list.at(i) for i in 0..list.len() if list.at(i).index() > id] }
+
+/// `bare_access_modifier?`, as far as the call itself goes.
+priv fn is_access_modifier(node: prism.Node) -> bool {
+    node.as_call_node() is .Some(call) && call.block().is_none() && rn.shapes.is_bare_access_modifier_declaration(call)
+}
+
+priv fn is_private(node: prism.Node) -> bool { node.as_call_node() is .Some(call) && call.name().as_slice() == b"private" }
+
+priv fn is_constant_assignment(node: prism.Node) -> bool { node.kind() == .ConstantWriteNode || node.kind() == .ConstantPathWriteNode }
+
+/// `on_casgn` past `after_private_modifier?`, given what follows the constant.
+priv fn check(file: rn.cops.FileContext, node: prism.Node, right: [prism.Node]) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let (name, value) = constant_assignment(node)?
+    let range = node.location()
+    let made_private = false
+    for sibling in right {
+        for argument in private_constant_arguments(sibling) {
+            match converted(argument) {
+                .Name(private_name) => { if private_name == name { made_private = true } }
+                .Skip => {}
+                .Crash(receiver) => {
+                    let (line, column) = file.source.line_index().line_col(range.start())
+                    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `to_sym' for ${receiver}" })
+                    return .None
+                }
+            }
+        }
+    }
+    if made_private || value.as_call_node() is .Some(call) && rn.shapes.is_class_constructor_send(call) { return .None }
+    .Some(rn.offense.Offense.warning(COP_NAME, "Useless `private` access modifier for constant scope.", range.start(), range.end()))
+}
+
+/// The name and value of a Parser `casgn`.
+priv fn constant_assignment(node: prism.Node) -> Option<([u8], prism.Node)> {
+    if node.as_constant_write_node() is .Some(write) { return .Some((write.name().as_slice(), write.value())) }
+    let write = node.as_constant_path_write_node()?
+    .Some((write.target().name()?.as_slice(), write.value()))
+}
+
+/// The arguments of a `(send nil? :private_constant ...)`.
+priv fn private_constant_arguments(node: prism.Node) -> Vec<prism.Node> {
+    let .Some(call) = node.as_call_node() else { return [] }
+    if call.name().as_slice() != b"private_constant" || call.receiver().is_some() || rn.shapes.literal_block(call).is_some() { return [] }
+    rn.cops.util.arguments.all(call)
+}
+
+/// What `constant.value.to_sym if constant.respond_to?(:value)` gives for an
+/// argument of `private_constant`.
+enum Converted {
+    Name(Vec<u8>)
+    Skip
+    /// A `NoMethodError`, for this receiver.
+    Crash(view str)
+}
+
+priv fn converted(node: prism.Node) -> Converted {
+    match node.kind() {
+        .SymbolNode => if node.as_symbol_node() is .Some(symbol) { .Name(symbol.unescaped().to_vec()) } else { .Skip }
+        .StringNode => if node.as_string_node() is .Some(string) { .Name(string.unescaped().to_vec()) } else { .Skip }
+        .InterpolatedStringNode => {
+            let name: Vec<u8> = []
+            if node.as_interpolated_string_node() is .Some(string) { push_value(string.parts(), mut name) }
+            .Name(move name)
+        }
+        .IntegerNode | .SourceLineNode => .Crash("an instance of Integer")
+        .FloatNode => .Crash("an instance of Float")
+        .RationalNode => .Crash("an instance of Rational")
+        .ImaginaryNode => .Crash("an instance of Complex")
+        // The `value` of an `xstr` is its first part, if it has any.
+        .XStringNode => .Crash(if node.as_x_string_node() is .Some(command) && command.unescaped().is_empty() { "nil" } else { "an instance of RuboCop::AST::StrNode" })
+        .InterpolatedXStringNode => .Crash(if node.as_interpolated_x_string_node() is .Some(command) && command.parts().first() is .Some(part) { part_class(part) } else { "nil" })
+        // `__FILE__` is a `str` that holds a path, never a constant's name.
+        _ => .Skip
+    }
+}
+
+/// `DstrNode#value`.
+priv fn push_value(parts: prism.NodeList, mut out: Vec<u8>) {
+    for i in 0..parts.len() {
+        let part = parts.at(i)
+        if part.as_string_node() is .Some(string) {
+            out.push_bytes(string.unescaped())
+        } else if part.as_interpolated_string_node() is .Some(string) {
+            push_value(string.parts(), mut out)
+        } else if part.as_embedded_variable_node() is .Some(embedded) {
+            out.push_bytes(embedded.variable().location().as_slice())
+        } else {
+            out.push_bytes(part.location().as_slice())
+        }
+    }
+}
+
+priv fn part_class(part: prism.Node) -> view str from {} {
+    if part.kind() == .StringNode { return "an instance of RuboCop::AST::StrNode" }
+    if part.as_embedded_variable_node() is .Some(embedded) && embedded.variable().kind() is .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode { return "an instance of RuboCop::AST::VarNode" }
+    "an instance of RuboCop::AST::Node"
+}

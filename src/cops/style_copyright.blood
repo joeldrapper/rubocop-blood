@@ -1,0 +1,170 @@
+namespace rn.cops.style_copyright
+
+pub const COP_NAME: str = "Style/Copyright"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleCopyright), notes: "zero diffs: spec corpus, rubocop spec suite, 5 repos src/default, Notice variants on the default repos, 72 Notice/AutocorrectNotice configs at TargetRubyVersion 2.7 and 3.4 on adversarial inputs (shebang/encoding placement, CRLF, BOM, blank/comment-only/__END__ files, =begin, multiline notices, ISO-8859-1, Shift_JIS), nil Notice (upstream's NoMethodError); forced-native -a/-A match upstream's corrections byte for byte when AutocorrectNotice matches Notice. Non-string Notice, Notice Onigmo rejects, or Notice with escapes Ruby reads differently (\\x{}, \\M-, \\o{}, \\y, high octal) go to the bridge. Corrects in the bridge: upstream raises RuboCop::Warning when correcting with an empty (default) or non-matching AutocorrectNotice, which the runner can't report natively" }
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let idle = Configured { notice: "", is_nil: false, pattern: .None, insertion: .None }
+    let notice = match options.get("Notice") {
+        .Some(.Str(notice)) => notice.clone()
+        .None | .Some(.Nil) => return .Ok(.StyleCopyright(Box.new(Configured { is_nil: true, ..move idle })))
+        .Some(_) => return .Err("Notice is not a string")
+    }
+    if notice.is_empty() { return .Ok(.StyleCopyright(Box.new(move idle))) }
+
+    let source = without_comment_prefix(notice)
+    if unsupported_escape(source) is .Some(escape) { return .Err("Notice: Ruby reads the escape `${escape}` differently") }
+    let pattern = match rx.compile(source, 0) {
+        .Ok(pattern) => pattern
+        .Err(error) => return .Err("Notice: ${error}")
+    }
+    let insertion: Option<str> = match options.get("AutocorrectNotice") {
+        .Some(.Str(text)) => insertion(text, pattern)
+        _ => .None
+    }
+    .Ok(.StyleCopyright(Box.new(Configured { notice: notice.clone(), is_nil: false, pattern: .Some(pattern), insertion: move insertion })))
+}
+
+pub struct Configured {
+    /// `Notice`, for the message.
+    notice: str
+    /// `Notice` is nil: `notice.empty?` raises.
+    is_nil: bool
+    /// `notice_regexp`; `None` when `Notice` is empty (the cop does nothing).
+    pattern: Option<rx.Regex>
+    /// `normalized_autocorrect_notice` and its newline; `None` when
+    /// `verify_autocorrect_notice!` would raise.
+    insertion: Option<str>
+}
+
+/// `notice_regexp`'s source: the notice without the comment marker it may
+/// start with.
+priv fn without_comment_prefix(notice: str) -> str needs { rx.Cache } {
+    match rx.ruby("\\A(?:\\\\A|\\^)?#(?:\\\\s[*+?]?|\\s)*", 0).find(notice) {
+        .Some((begin, end)) => "${notice[..begin]}${notice[end..]}"
+        .None => notice.clone()
+    }
+}
+
+/// An escape in a regexp source that Ruby's regexp preprocessing reads
+/// differently from Oniguruma's Ruby syntax (`rn.config.regex`), so that
+/// `Regexp.new` raises, builds a binary regexp that raises on a UTF-8 match,
+/// or matches something else: `\x{..}` and `\x` without a hex digit (invalid
+/// hex escape), `\M-` meta escapes and octal escapes of 0o200 and up (binary),
+/// `\o{..}` and `\y` (literal letters in Ruby).
+priv fn unsupported_escape(source: str) -> Option<str> {
+    let bytes: [u8] = source
+    let at: u64 = 0
+    while at + 1 < bytes.len() {
+        if bytes[at] != '\\' {
+            at += 1
+            continue
+        }
+        let differs = match bytes[at + 1] {
+            'x' => at + 2 == bytes.len() || !std.text.is_ascii_hexdigit(bytes[at + 2])
+            'M' | 'o' | 'y' => true
+            '2' | '3' => at + 4 <= bytes.len() && is_octal(bytes[at + 2]) && is_octal(bytes[at + 3])
+            _ => false
+        }
+        if differs { return .Some(source[at..at + 2].clone()) }
+        at += 2
+    }
+    .None
+}
+
+priv fn is_octal(byte: u8) -> bool { byte >= '0' && byte <= '7' }
+
+/// The line to insert, unless `verify_autocorrect_notice!` raises
+/// `RuboCop::Warning` for it (such runs correct in the bridge).
+priv fn insertion(notice: str, pattern: rx.Regex) -> Option<str> needs { rx.Cache } {
+    if notice.is_empty() { return .None }
+    let normalized = normalize(notice)
+    let bare = rx.ruby("^# *", 0).replace_all(normalized, { _ => "" })
+    if !pattern.is_match(bare) { return .None }
+    .Some("${normalized}\n")
+}
+
+/// `normalized_autocorrect_notice`: every line a comment.
+priv fn normalize(notice: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < notice.len() {
+        let end = std.num.min(std.bytes.find_byte(notice, at, notice.len(), '\n') + 1, notice.len())
+        let line = notice[at..end]
+        if line.starts_with("#") {
+            out.push(line)
+        } else if line == "\n" || line == "\r\n" || line == "\r" {
+            out.push("#\n")
+        } else {
+            out.push("# ")
+            out.push(line)
+        }
+        at = end
+    }
+    out
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer, rx.Cache } {
+    if cop.is_nil {
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "NoMethodError", message: "undefined method `empty?' for nil" })
+        return []
+    }
+    let .Some(pattern) = cop.pattern else { return [] }
+    let tokens = file.tokens()
+    if notice_found(tokens, pattern) { return [] }
+
+    let message = "Include a copyright notice matching /${cop.notice}/ before any code."
+    if is_blank(file.parse) {
+        return [rn.offense.Offense { global: true, ..rn.offense.Offense.new(COP_NAME, move message, 0, 0) }]
+    }
+    let offense = rn.offense.Offense.new(COP_NAME, move message, 0, first_character_end(file.source))
+    if file.autocorrect && cop.insertion is .Some(insertion) {
+        let (begin, end) = insertion_point(tokens)
+        let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+        if corrector.insert_before(begin, end, insertion).is_ok() { return [offense.corrected_with(move corrector)] }
+    }
+    [move offense]
+}
+
+/// `notice_found?`: whether the comments at the top hold the notice, up to
+/// the first that matches by itself.
+priv fn notice_found(tokens: rn.tokens.Tokens, pattern: rx.Regex) -> bool needs { rx.Cache } {
+    let notice = ""
+    for token in tokens.as_slice() {
+        if !token.comment() { break }
+        let text = tokens.text_str(token)
+        let from: u64 = 0
+        if text.starts_with("#") {
+            from = 1
+            while from < text.len() && text.byte(from) == ' ' { from += 1 }
+        }
+        notice.push(text[from..])
+        notice.push("\n")
+        if pattern.is_match(text) { break }
+    }
+    pattern.is_match(notice)
+}
+
+priv fn is_blank(tree: prism.Tree) -> bool {
+    match tree.node().as_program_node() {
+        .Some(program) => program.statements().body().is_empty()
+        .None => false
+    }
+}
+
+/// The end of `source_range(buffer, 1, 0)`: the first character, or the line
+/// break when line 1 is empty.
+priv fn first_character_end(source: rn.source.SourceFile) -> u64 {
+    let raw = source.raw.view_of()
+    if raw.starts_with(b"\r\n") { 2 } else if raw.starts_with(b"\n") { 1 } else { source.byte_at(0, 1) }
+}
+
+/// `insert_notice_before`: the token after any shebang and encoding comment.
+priv fn insertion_point(tokens: rn.tokens.Tokens) -> (u64, u64) needs { rx.Cache } {
+    let list = tokens.as_slice()
+    let at: u64 = 0
+    if at < list.len() && list[at].comment() && tokens.text(list[at]).starts_with(b"#!") { at += 1 }
+    if at < list.len() && list[at].comment() && rx.ruby("\\A#.*coding\\s?[:=]\\s?(?:UTF|utf)-8", 0).is_match(tokens.text_str(list[at])) { at += 1 }
+    if at < list.len() { (list[at].begin, list[at].end) } else { (0, 0) }
+}

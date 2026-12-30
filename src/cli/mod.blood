@@ -1,0 +1,134 @@
+/// The `rubocop` command line as RuboCop 1.92.3 parses it.
+///
+/// Upstream runs two passes over `ARGV` before inspecting anything:
+///
+/// 1. `RuboCop::Server::CLI` ([rn.cli.server]) removes the exact spellings of
+///    the server flags and may end the process.
+/// 2. `RuboCop::Options#parse` ([rn.cli.options]) puts the words of the
+///    `.rubocop` file in the working directory and of `$RUBOCOP_OPTS` before
+///    the given ones, then runs OptionParser ([rn.cli.optparse]) and
+///    `OptionsValidator`.
+///
+/// [parse_with] does both. It returns the options, or what upstream prints and
+/// its exit status (`--help`, errors). It does not read stdin for `--stdin` and
+/// does not run the exiting commands (`-v`, `--show-cops`, ...), which upstream
+/// only reaches after loading the configuration: see
+/// `Options.exiting_command`.
+///
+/// Known differences from upstream:
+/// - An unmatched quote in `RUBOCOP_OPTS` or `.rubocop` prints Ruby's message
+///   without its backtrace.
+/// - `--plugin` and `--require` are recorded, not loaded, so their load errors
+///   and warnings come later.
+/// - Arguments that are not valid UTF-8 are matched as spelled; paths keep
+///   their original bytes.
+namespace rn.cli
+
+/// The process ends here: print `stdout` and `stderr`, exit with `status`.
+@derive(Eq)
+pub struct CliExit {
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub status: i32 = 0
+}
+
+/// Ruby's `warn(message)`, then status 2.
+pub fn CliExit.error(message: str) -> CliExit { CliExit { stderr: line(message), status: 2 } }
+
+/// `rescue OptionArgumentError => e; warn Rainbow(e.message).red; STATUS_ERROR`.
+pub fn CliExit.argument_error(message: str, color: bool) -> CliExit { CliExit.error(rn.formatter.color.paint(color, message, .Red)) }
+
+/// Nothing rescues `error`: Ruby dies of it.
+pub fn CliExit.uncaught(error: rn.rstring.RubyError) -> CliExit { CliExit { stderr: line(error.full_message()), status: 1 } }
+
+/// `text` with a newline after it, as Ruby's `puts` and `warn` write it: none is
+/// added to a text that ends in one.
+pub fn line(text: str) -> str { if text.ends_with("\n") { text.clone() } else { "${text}\n" } }
+
+/// What parsing reads from the process besides the arguments.
+pub struct ParseEnv {
+    /// `$RUBOCOP_OPTS`, as an [rn.rstring.os_text] spelling.
+    pub rubocop_opts: Option<str>
+    /// The working directory: `.rubocop`, `.rubocop_todo.yml` and
+    /// `--changed PATH` are relative to it.
+    pub cwd: str
+    /// `$POSIXLY_CORRECT` is set: options end at the first word that is none.
+    pub posixly_correct: bool
+    /// Rainbow's default.
+    pub color: bool
+    /// `Encoding.default_external`, the encoding of `ARGV` and of what is read
+    /// from files.
+    pub external: rn.discovery.External
+    /// [rn.cli.rubygems.lockfile].
+    pub lockfile: Option<str> = .None
+}
+
+pub fn ParseEnv.from_process() -> ParseEnv needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cwd = std.sys.Fs.resolve(".") ?? "."
+    ParseEnv {
+        rubocop_opts: std.sys.Env.var_bytes("RUBOCOP_OPTS").map({ move bytes => rn.rstring.os_text(bytes.view_of()) })
+        lockfile: rn.cli.rubygems.lockfile(cwd)
+        cwd: move cwd
+        posixly_correct: std.sys.Env.var_bytes("POSIXLY_CORRECT").is_some()
+        color: rn.formatter.color.enabled_by_default()
+        external: rn.discovery.default_external()
+    }
+}
+
+/// Parses the arguments, without the program's name.
+pub fn parse_with(args: [Vec<u8>], env: ParseEnv) -> Result<rn.cli.options.Options, CliExit> needs { std.sys.Fs, std.sys.Process } {
+    // Bytes that are not UTF-8 are spelled as private-use characters, so
+    // distinct arguments stay distinct and paths can be turned back.
+    let argv = [rn.rstring.os_text(arg) for arg in args]
+    let server = rn.cli.server.preprocess(mut argv, env)?
+    if server.command is .Some(command) && command.exits() { return .Ok(.{ server: move server }) }
+    // `require 'rubocop'`.
+    if env.lockfile is .Some(path) && rn.errno.unopenable(path) is .Some(error) { return .Err(CliExit.uncaught(error)) }
+    if env.external == .Utf8 && raises_on_bytes(args) { return .Err(CliExit.error("invalid byte sequence in UTF-8")) }
+    try rn.cli.options.parse(move argv, env, move server)
+}
+
+/// In a UTF-8 locale OptionParser's regexps raise on an argument that is not
+/// valid UTF-8, up to `--`.
+priv fn raises_on_bytes(args: [Vec<u8>]) -> bool {
+    for arg in args {
+        if arg.view_of() == b"--" { return false }
+        if (try std.bytes.validate_utf8(arg)).is_err() { return true }
+    }
+    false
+}
+
+/// Default arguments: `ArgumentsFile` and `ArgumentsEnv`.
+namespace rn.cli.default_args
+
+/// `ArgumentsEnv.read_as_arguments`.
+pub fn from_env(env: rn.cli.ParseEnv) -> Vec<str> fails { rn.rstring.RubyError } {
+    let text = env.rubocop_opts ?? ""
+    let bytes = rn.rstring.path_bytes(text)
+    if env.external == .Utf8 && !env.external.accepts(bytes) { fail invalid(env.external) }
+    split(text)?
+}
+
+/// `ArgumentsFile.read_as_arguments`: `.rubocop` in the working directory (not the
+/// project's root, not home), if it is not a directory.
+pub fn from_file(env: rn.cli.ParseEnv) -> Vec<str> needs { std.sys.Fs } fails { rn.rstring.RubyError } {
+    let path = rn.rstring.fs_path(std.path.join(env.cwd, ".rubocop"))
+    match try std.sys.Fs.stat_follow_os(path) {
+        .Err(_) => return []
+        .Ok(found) => if found.kind is .Dir { return [] }
+    }
+    match try std.sys.Fs.read_os(path) {
+        .Ok(bytes) => {
+            if !env.external.accepts(bytes) { fail invalid(env.external) }
+            split(rn.rstring.os_text(bytes))?
+        }
+        .Err(error) => fail rn.errno.unreadable(error.kind, ".rubocop")
+    }
+}
+
+/// Matching a regexp against text that is not valid.
+priv fn invalid(external: rn.discovery.External) -> rn.rstring.RubyError { argument_error("invalid byte sequence in ${external.name()}") }
+
+priv fn split(line: str) -> Vec<str> fails { rn.rstring.RubyError } { rn.cli.shellwords.split(line).map_err({ move message => argument_error(message) })? }
+
+priv fn argument_error(message: str) -> rn.rstring.RubyError { rn.rstring.RubyError { class: "ArgumentError", message: message.clone() } }

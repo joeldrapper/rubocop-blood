@@ -1,0 +1,72 @@
+namespace rn.cops.style_file_read
+
+pub const COP_NAME: str = "Style/FileRead"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleFileRead), notes: "no options; zero diffs: spec corpus, default + src copdiff, repos, rubocop spec suite; edge set (&., numblock/itblock, heredoc/escaped modes, op-assign, CRLF, ISO-8859-1/Shift_JIS); native autocorrect a/A 0 diffs (repos + mini corpus)" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MODES: [[u8]; 6] = [b"r", b"rt", b"rb", b"r+", b"r+t", b"r+b"]
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleFileRead(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .CallOrWriteNode, .CallAndWriteNode, .CallOperatorWriteNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(call) {
+            check_open(call, file.source, mut offenses)
+            // `File.open(filename).read`
+            if call.name().as_slice() != b"read" || call.is_safe_navigation() || rn.shapes.has_parser_args(call) { continue }
+            check_read(call.receiver(), rn.shapes.send_range(call), file.source, mut offenses)
+        } else if rn.cops.util.attribute_write.of(node) is .Some(write) && write.name == b"read" {
+            // `File.open(filename).read ||= value`
+            check_read(.Some(write.receiver), (node.location().start(), write.selector.end()), file.source, mut offenses)
+        }
+    }
+    move offenses
+}
+
+/// `File.open(filename, &:read)` and `File.open(filename) { |file| file.read }`.
+priv fn check_open(call: prism.CallNode, source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    let .Some(open) = opened_to_read(call) else { return }
+    let reads = open.block_method.is_some() || (rn.shapes.literal_block(call) is .Some(block) && only_reads(block))
+    if reads { offenses.push(offense(call, open, (call.location().start(), call.location().end()), source)) }
+}
+
+priv fn only_reads(block: prism.BlockNode) -> bool {
+    rn.cops.util.file_open.call_on_parameter(block) is .Some(call) && call.name().as_slice() == b"read" && !rn.shapes.has_parser_args(call)
+}
+
+/// `receiver.read`, over `range`. A block, by hand or as `&:read`, has already
+/// read the file.
+priv fn check_read(receiver: Option<prism.Node>, range: (u64, u64), source: rn.source.SourceFile, mut offenses: Vec<rn.offense.Offense>) {
+    let .Some(node) = receiver else { return }
+    let .Some(call) = node.as_call_node() else { return }
+    let .Some(open) = opened_to_read(call) else { return }
+    if open.block_method.is_some() || rn.shapes.literal_block(call).is_some() { return }
+    offenses.push(offense(call, open, range, source))
+}
+
+/// `file_open?`
+priv fn opened_to_read(call: prism.CallNode) -> Option<rn.cops.util.file_open.FileOpen> {
+    let open = rn.cops.util.file_open.FileOpen.of(call)?
+    if open.mode is .Some(mode) && !std.slice.any(MODES, { m => m == mode }) { return .None }
+    if open.block_method is .Some(method) && method != b"read" { return .None }
+    .Some(open)
+}
+
+priv fn offense(call: prism.CallNode, open: rn.cops.util.file_open.FileOpen, range: (u64, u64), source: rn.source.SourceFile) -> rn.offense.Offense {
+    let method = if open.mode is .Some(mode) && mode.ends_with(b"b") { "binread" } else { "read" }
+    let text = std.bytes.of_str("${method}(")
+    source.buffer_bytes(open.filename.location().start(), open.filename.location().end(), mut text)
+    text.push(')')
+    let selector = call.message_loc() ?? call.location()
+    rn.offense.Offense.new(COP_NAME, "Use `File.${method}`.", range.0, range.1).corrected_by([rn.offense.Edit.replace(selector.start(), range.1, move text)])
+}

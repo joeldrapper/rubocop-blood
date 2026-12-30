@@ -1,0 +1,110 @@
+namespace rn.cops.style_redundant_exception
+
+pub const COP_NAME: str = "Style/RedundantException"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantException), notes: "spec corpus, 5 repos (own and default config) and autocorrect (-a, -A, specs) with 0 diffs; no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const MSG_ARGUMENT: str = "Redundant `RuntimeError` argument can be removed."
+priv const MSG_NEW: str = "Redundant `RuntimeError.new` call can be replaced with just the message."
+
+/// rubocop-ast's `MethodIdentifierPredicates.OPERATOR_METHODS`.
+priv const OPERATOR_METHODS: [[u8]; 30] = [b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+", b"-", b"*", b"/", b"%", b"**", b"~", b"+@", b"-@", b"!@", b"~@", b"[]", b"[]=", b"!", b"!=", b"!~", b"`"]
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleRedundantException(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls_to([b"raise", b"fail"]) {
+        if cop.check(file, call) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, call: prism.CallNode) -> Option<rn.offense.Offense> {
+    if call.receiver().is_some() { return .None }
+    let args = rn.cops.util.arguments.all(call)
+    if args.len() == 2 {
+        let exception = args[0]
+        if !rn.shapes.is_global_const(exception, [b"RuntimeError"]) { return .None }
+        let message = args[1]
+        if message.kind() == .NilNode { return .None }
+        let location = message.location()
+        let text = std.bytes.of_str(cop.message_source(file.source, message))
+        let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.remove(exception.location().start(), location.start()), rn.offense.Edit.replace(location.start(), location.end(), move text)]
+        return .Some(offense(call, MSG_ARGUMENT).corrected_by(move edits))
+    }
+    if args.len() != 1 { return .None }
+    let exception = args[0].as_call_node()?
+    if exception.is_safe_navigation() || exception.name().as_slice() != b"new" || rn.shapes.literal_block(exception).is_some() { return .None }
+    let receiver = exception.receiver()?
+    if !rn.shapes.is_global_const(receiver, [b"RuntimeError"]) { return .None }
+    let inner = rn.cops.util.parser_eq.parser_args(exception.arguments(), exception.block())
+    if inner.len() != 1 { return .None }
+    let message = inner[0]
+    if message.kind() == .NilNode { return .None }
+    let (begin, end) = rn.shapes.send_range(exception)
+    let found = offense(call, MSG_NEW)
+    // Replacing the call would drop a heredoc body that ends inside it.
+    if heredoc_ends_before(message, end) { return .Some(move found) }
+    let edit = rn.offense.Edit.replace(begin, end, std.bytes.of_str(cop.message_source(file.source, message)))
+    .Some(found.corrected_by([move edit]))
+}
+
+priv fn offense(call: prism.CallNode, message: str) -> rn.offense.Offense {
+    let (begin, end) = rn.shapes.send_range(call)
+    rn.offense.Offense.new(COP_NAME, message.clone(), begin, end)
+}
+
+/// The code that stands for `message` as the only argument.
+priv fn Configured.message_source(cop: Configured, source: rn.source.SourceFile, message: prism.Node) -> str {
+    let location = message.location()
+    let text = source.text(location.start(), location.end())
+    match message.kind() {
+        .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .SourceFileNode => text.clone()
+        _ => if cop.needs_parentheses(message) { "(${text}).to_s" } else { "${text}.to_s" }
+    }
+}
+
+priv fn Configured.needs_parentheses(cop: Configured, node: prism.Node) -> bool {
+    // `call_type?` is `send` or `csend`; a call with a literal block is a
+    // Parser `block`.
+    if node.as_call_node() is .Some(call) {
+        if cop.whitequark && rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((operand, _)) {
+            return cop.needs_parentheses(operand)
+        }
+        if rn.shapes.literal_block(call).is_none() {
+            let name = call.name().as_slice()
+            if name == b"[]" { return false }
+            for operator in OPERATOR_METHODS {
+                if name == operator { return true }
+            }
+            let parenthesized = if call.closing_loc() is .Some(closing) { closing.as_slice() == b")" } else { false }
+            return rn.shapes.has_parser_args(call) && !parenthesized
+        }
+    }
+    match node.kind() {
+        .TrueNode | .FalseNode | .NilNode | .IntegerNode | .SourceLineNode | .FloatNode | .ImaginaryNode | .RationalNode
+        | .SymbolNode | .LocalVariableReadNode | .ItLocalVariableReadNode | .InstanceVariableReadNode
+        | .GlobalVariableReadNode | .ClassVariableReadNode | .ConstantReadNode | .ConstantPathNode
+        | .SourceEncodingNode | .SelfNode | .ParenthesesNode | .ArrayNode => false
+        _ => true
+    }
+}
+
+/// Whether some heredoc in `message` (itself included) ends before `limit`.
+priv fn heredoc_ends_before(message: prism.Node, limit: u64) -> bool {
+    for id in message.index()..message.end() {
+        if rn.cops.util.heredoc.heredoc(message.t.at(id)) is .Some(heredoc) && heredoc.closing.end() < limit { return true }
+    }
+    false
+}

@@ -1,0 +1,245 @@
+namespace rn.cops.style_it_block_parameter
+
+pub const COP_NAME: str = "Style/ItBlockParameter"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleItBlockParameter), notes: "verified 0 diffs: spec corpus (4 styles, 3.3/3.4), 5 default repos, 4 styles at Ruby 3.4 (+parser_prism) on rails/mastodon/discourse (56k offenses with always), 3.3/2.7, -a/-A spec+repos+3.4 variants, edge files (CRLF, BOM, multibyte, tabs, heredocs, &., numbered/it blocks, lambdas); quirk kept: a lone-variable body like `foo { _1 }` is not reported" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG_USE_IT_PARAMETER: str = "Use `it` block parameter."
+
+const MSG_AVOID_IT_PARAMETER: str = "Avoid using `it` block parameter."
+
+const MSG_AVOID_IT_PARAMETER_MULTILINE: str = "Avoid using `it` block parameter for multi-line blocks."
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "allow_single_line" => Style.AllowSingleLine
+        "only_numbered_parameters" => Style.OnlyNumberedParameters
+        "always" => Style.Always
+        "disallow" => Style.Disallow
+        name => return .Err("unsupported EnforcedStyle ${name}")
+    }
+    .Ok(.StyleItBlockParameter(Box.new(Configured { style, itblocks: config.it_block() })))
+}
+
+@derive(Copy, Eq)
+enum Style {
+    AllowSingleLine
+    OnlyNumberedParameters
+    Always
+    Disallow
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    /// Whether Parser makes a block that reads `it` an `itblock`, rather than a
+    /// `block` without arguments, which no style reports.
+    itblocks: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(cop, file.nodes(), file.source.raw) }
+
+priv fn check(cop: Configured, nodes: rn.cops.nodes.NodeIndex, raw: [u8]) -> Vec<rn.offense.Offense> {
+    let definitions = it_definitions(nodes)
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .SuperNode, .ForwardingSuperNode, .LambdaNode]) {
+        let node = nodes.node(id)
+        let .Some(block) = parser_block(node) else { continue }
+        let .Some(params) = block.parameters else { continue }
+        if cop.style == .AllowSingleLine && params.kind() == .ItParametersNode {
+            if cop.itblocks && std.bytes.find_byte_opt(raw[block.opening.start()..block.closing.start()], '\n').is_some() {
+                offenses.push(rn.offense.Offense.new(COP_NAME, MSG_AVOID_IT_PARAMETER_MULTILINE.clone(), node.location().start(), node.location().end()))
+            }
+            continue
+        }
+        let .Some(name) = cop.unwanted(params) else { continue }
+        let .Some(body) = block.body else { continue }
+        let reads = Reads.of(nodes, body, name)
+        // `keep_parameter_name?`
+        if params.kind() == .BlockParametersNode && (reads.in_inner_block || is_reassigned(body, name)) { continue }
+        if reads.own.is_empty() || is_it_taken(nodes, id, definitions) { continue }
+        for read in reads.own {
+            // RuboCop drops a second offense at a range, which a heredoc in a
+            // nested block can lead to.
+            if !offenses.any({ offense => offense.begin == read.begin && offense.end == read.end }) { offenses.push(offense(params, read)) }
+        }
+    }
+    move offenses
+}
+
+/// A block or lambda.
+@derive(Copy)
+struct Block {
+    parameters: Option<prism.Node>
+    body: Option<prism.Node>
+    opening: prism.Location
+    closing: prism.Location
+}
+
+/// The Parser block that a node is.
+priv fn parser_block(node: prism.Node) -> Option<Block> {
+    if node.as_lambda_node() is .Some(lambda) {
+        return .Some(Block { parameters: lambda.parameters(), body: lambda.body(), opening: lambda.opening_loc(), closing: lambda.closing_loc() })
+    }
+    let block = if node.as_call_node() is .Some(call) {
+        call.block()?.as_block_node()?
+    } else if node.as_super_node() is .Some(call) { call.block()?.as_block_node()? } else { node.as_forwarding_super_node()?.block()? }
+    .Some(Block { parameters: block.parameters(), body: block.body(), opening: block.opening_loc(), closing: block.closing_loc() })
+}
+
+/// The name of the parameter whose reads are offenses.
+priv fn Configured.unwanted(cop: Configured, params: prism.Node) -> Option<[u8]> {
+    match params.kind() {
+        .NumberedParametersNode => if cop.style != .Disallow && params.as_numbered_parameters_node()?.maximum() == 1 { .Some(b"_1") } else { .None }
+        .ItParametersNode => if cop.style == .Disallow && cop.itblocks { .Some(b"it") } else { .None }
+        _ => {
+            if cop.style != .Always { return .None }
+            .Some(rn.cops.util.block_parameter.only_of(params.as_block_parameters_node()?)?.as_required_parameter_node()?.name().as_slice())
+        }
+    }
+}
+
+priv fn offense(params: prism.Node, read: Read) -> rn.offense.Offense {
+    if params.kind() == .ItParametersNode { return rn.offense.Offense.new(COP_NAME, MSG_AVOID_IT_PARAMETER.clone(), read.begin, read.end) }
+    let edits: Vec<rn.offense.Edit> = []
+    if params.kind() == .BlockParametersNode { edits.push(rn.offense.Edit.remove(params.location().start(), params.location().end())) }
+    if read.colon is .Some(colon) {
+        edits.push(rn.offense.Edit.replace(colon.start(), colon.end(), std.bytes.of_str(": it")))
+    } else {
+        edits.push(rn.offense.Edit.replace(read.begin, read.end, std.bytes.of_str("it")))
+    }
+    rn.offense.Offense.new(COP_NAME, MSG_USE_IT_PARAMETER.clone(), read.begin, read.end).corrected_by(move edits)
+}
+
+/// An `lvar`.
+@derive(Copy)
+struct Read {
+    begin: u64
+    end: u64
+    /// The colon of `{name:}`, when that is what reads it.
+    colon: Option<prism.Location>
+}
+
+/// `block_variables`: the reads of a name in a block's body.
+struct Reads {
+    /// Those outside `inner_block_ranges`.
+    own: Vec<Read>
+    in_inner_block: bool
+}
+
+priv fn Reads.of(nodes: rn.cops.nodes.NodeIndex, body: prism.Node, name: [u8]) -> Reads {
+    let reads = Reads { own: [], in_inner_block: false }
+    // `each_descendant`: a body that is nothing but a variable has none.
+    if body.as_statements_node() is .Some(statements) && statements.body().len() == 1 && is_read(statements.body().at(0)) { return move reads }
+    let found: Vec<Read> = []
+    let inner: Vec<(u64, u64)> = []
+    for at in body.index()..body.end() {
+        let node = nodes.node(at)
+        if node.as_block_node() is .Some(block) {
+            inner.push((block.opening_loc().start(), block.closing_loc().end()))
+        } else if node.as_lambda_node() is .Some(lambda) {
+            inner.push((lambda.opening_loc().start(), lambda.closing_loc().end()))
+        } else if is_read(node) && read(nodes, node, name) is .Some(read) { found.push(read) }
+    }
+    // By position, as RuboCop has it: a heredoc's text is outside the block that
+    // opens it.
+    for read in found {
+        if inner.any({ range => range.0 <= read.begin && read.end <= range.1 }) { reads.in_inner_block = true } else { reads.own.push(read) }
+    }
+    move reads
+}
+
+priv fn is_read(node: prism.Node) -> bool { node.kind() == .LocalVariableReadNode || node.kind() == .ItLocalVariableReadNode }
+
+/// The read of a variable, if its source is `name`.
+priv fn read(nodes: rn.cops.nodes.NodeIndex, node: prism.Node, name: [u8]) -> Option<Read> {
+    let location = node.location()
+    if nodes.parent_node(node.index())?.kind() != .ImplicitNode {
+        return if location.as_slice() == name { .Some(Read { begin: location.start(), end: location.end(), colon: .None }) } else { .None }
+    }
+    if !rn.cops.util.block_parameter.reads(node, name) { return .None }
+    // The variable's own location covers the colon.
+    let label = nodes.node(node.index() - 2).as_symbol_node()?
+    let key = label.content_loc()
+    .Some(Read { begin: key.start(), end: key.end(), colon: label.closing_loc() })
+}
+
+/// `reassigned?`
+priv fn is_reassigned(body: prism.Node, name: [u8]) -> bool {
+    for at in body.index()..body.end() {
+        let node = body.t.at(at)
+        if node.kind() != .LocalVariableReadNode && rn.cops.util.local_variable.name(node) is .Some(assigned) && assigned == name { return true }
+    }
+    false
+}
+
+/// `it_variable_in_scope?`: whether `it` is a variable where the block is, as an
+/// argument of a block or method around it, or assigned before or in it.
+priv fn is_it_taken(nodes: rn.cops.nodes.NodeIndex, id: u32, definitions: [Definition]) -> bool {
+    let block = nodes.node(id).location()
+    let scope: Option<u32> = .None
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        if is_scope(node.kind()) {
+            if node.as_def_node() is .Some(method) && method.parameters() is .Some(params) && takes_it(params.as_node()) { return true }
+            scope = .Some(ancestor)
+            break
+        }
+        if parser_block(node) is .Some(outer) && outer.parameters is .Some(params) && params.kind() == .BlockParametersNode && takes_it(params) { return true }
+    }
+    definitions.any({ definition =>
+        definition.scope == scope && (definition.begin < block.start() || (definition.begin >= block.start() && definition.end <= block.end()))
+    })
+}
+
+/// Whether the `argument_list` of a method or block has an argument named `it`.
+priv fn takes_it(params: prism.Node) -> bool {
+    for at in params.index()..params.end() {
+        if rn.cops.util.parameter_name.of(params.t.at(at)) is .Some(name) && name == b"it" { return true }
+    }
+    false
+}
+
+/// An assignment of a variable named `it`.
+@derive(Copy)
+struct Definition {
+    /// The method, class or module around it.
+    scope: Option<u32>
+    begin: u64
+    end: u64
+}
+
+/// `it_variable_definitions`: each `lvasgn`, `match_var` and `match_with_lvasgn`.
+priv fn it_definitions(nodes: rn.cops.nodes.NodeIndex) -> Vec<Definition> {
+    let definitions: Vec<Definition> = []
+    for id in nodes.ids_of_any([
+        .LocalVariableWriteNode,
+        .LocalVariableOperatorWriteNode,
+        .LocalVariableOrWriteNode,
+        .LocalVariableAndWriteNode,
+        .LocalVariableTargetNode,
+    ]) {
+        let node = nodes.node(id)
+        if !(rn.cops.util.local_variable.name(node) is .Some(name) && name == b"it") { continue }
+        let scope: Option<u32> = nodes.ancestors(id).find({ ancestor => is_scope(nodes.kind(ancestor)) })
+        let location = node.location()
+        let (begin, end) = match node.kind() {
+            .LocalVariableWriteNode => (location.start(), location.end())
+            // A named capture's `match_with_lvasgn` is the whole match.
+            .LocalVariableTargetNode => if nodes.parent_node(id) is .Some(parent) && parent.kind() == .MatchWriteNode { (parent.location().start(), parent.location().end()) } else { (location.start(), location.end()) }
+            // The `lvasgn` in an `op_asgn` is only the name.
+            _ => (location.start(), location.start() + 2)
+        }
+        definitions.push(Definition { scope, begin, end })
+    }
+    move definitions
+}
+
+priv fn is_scope(kind: prism.Kind) -> bool {
+    match kind {
+        .DefNode | .ClassNode | .ModuleNode | .SingletonClassNode => true
+        _ => false
+    }
+}

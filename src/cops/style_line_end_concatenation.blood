@@ -1,0 +1,80 @@
+namespace rn.cops.style_line_end_concatenation
+
+pub const COP_NAME: str = "Style/LineEndConcatenation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleLineEndConcatenation), notes: "0 diffs (2026-12-05): spec corpus, 10 repo runs, rubocop spec suite, autocorrect -a/-A (repos, mini corpus, edge files: +/<< at line end, heredocs, %-strings, interpolation, ?c literals, comments, CRLF, Shift_JIS, `\\` continuations); Ruby 2.7/3.4, parser_whitequark and parser_prism; SafeAutoCorrect true/false" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleLineEndConcatenation(Box.new(Configured { correction_safe: options.corrects_safely() })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    /// `safe_autocorrect?`
+    correction_safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
+    let offenses = check(file.source.raw, file.tokens())
+    for offense in mut offenses { offense.correction_safe = cop.correction_safe }
+    move offenses
+}
+
+priv fn check(raw: [u8], tokens: rn.tokens.Tokens) -> Vec<rn.offense.Offense> {
+    let list = tokens.as_slice()
+    let offenses: Vec<rn.offense.Offense> = []
+    for index in 2..std.num.max(list.len(), 2) {
+        let kind = list[index - 1].kind
+        if kind != .tPLUS && kind != .tLSHFT { continue }
+        if !is_string_literal(tokens, list[index]) || !is_string_literal(tokens, list[index - 2]) { continue }
+        if tokens.line(list[index - 1]) == tokens.line(list[index]) || binds_tighter(list, after_string(list, index)) { continue }
+        offenses.push(offense(raw, tokens, list[index - 1]))
+    }
+    move offenses
+}
+
+/// `standard_string_literal?`
+priv fn is_string_literal(tokens: rn.tokens.Tokens, token: rn.tokens.Token) -> bool {
+    match token.kind {
+        .tSTRING_BEG | .tSTRING_END => tokens.text(token) == b"'" || tokens.text(token) == b"\""
+        rn.tokens.Kind.tSTRING => true
+        _ => false
+    }
+}
+
+/// `token_after_last_string`: the index after the string that starts at `index`.
+priv fn after_string(list: [rn.tokens.Token], index: u64) -> u64 {
+    let next = index + 1
+    if list[index].kind != .tSTRING_BEG { return next }
+    let open: u64 = 1
+    while open > 0 && next < list.len() {
+        match list[next].kind {
+            .tSTRING_BEG => { open += 1 }
+            rn.tokens.Kind.tSTRING_END => { open -= 1 }
+            _ => {}
+        }
+        next += 1
+    }
+    next
+}
+
+/// `HIGH_PRECEDENCE_OP_TOKEN_TYPES`: whether an operator at `index` takes the
+/// string before it first.
+priv fn binds_tighter(list: [rn.tokens.Token], index: u64) -> bool {
+    if index >= list.len() { return false }
+    match list[index].kind {
+        .tSTAR2 | .tPERCENT | .tDOT | .tLBRACK2 => true
+        _ => false
+    }
+}
+
+priv fn offense(raw: [u8], tokens: rn.tokens.Tokens, operator: rn.tokens.Token) -> rn.offense.Offense {
+    let end = rn.cops.util.range_help.space_right(raw, operator.end, false)
+    // Swallow a `\` already there rather than doubling it.
+    if end < raw.len() && raw[end] == '\\' { end += 1 }
+    let message = "Use `\\` instead of `${tokens.text_str(operator)}` to concatenate multiline strings."
+    rn.offense.Offense.new(COP_NAME, move message, operator.begin, operator.end).corrected_by([rn.offense.Edit.replace(operator.begin, end, std.bytes.of_str("\\"))])
+}

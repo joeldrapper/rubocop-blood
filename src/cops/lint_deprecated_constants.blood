@@ -1,0 +1,118 @@
+namespace rn.cops.lint_deprecated_constants
+
+pub const COP_NAME: str = "Lint/DeprecatedConstants"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintDeprecatedConstants), status: rn.cops.Status.Verified, notes: "zero diffs: spec corpus, 5 repos src/default (default entries and a custom set), rubocop spec suite, -a/-A on the repos and the spec mini corpus; edge files (`::Const`, nested paths, casgn/op-assign/masgn/rescue/for targets, class/module names, pattern matching, `&.`, numblock/itblock, `{NIL:}`, `__ENCODING__`, heredocs, CRLF, BOM, Latin-1, Shift_JIS, binary) with default and custom entries (no Alternative, no DeprecatedVersion, neither, empty Alternative, Float/Integer/dotted versions, non-ASCII Alternative, overlapping A::B / A::B::C, inherit_mode override) at TargetRubyVersion 2.0, 2.3-2.6, 2.7, 3.0, 3.3, 3.4, 4.0, offenses and -a/-A; non-hash config, non-hash entries, non-string Alternative and non-numeric versions go to the bridge" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let entries: Result<Map<str, Entry>, str> = match options.get("DeprecatedConstants") {
+        .None => .Ok(Map.new())
+        .Some(.Hash(constants)) => read_entries(constants, config.target_ruby_version())
+        .Some(other) => .Err("unsupported DeprecatedConstants ${other.inspect()}")
+    }
+    match move entries {
+        .Ok(entries) => .Ok(.LintDeprecatedConstants(Box.new(Configured { entries: move entries })))
+        .Err(why) => .Err(move why)
+    }
+}
+
+pub struct Configured {
+    /// The constants that are deprecated at the target Ruby, by path.
+    entries: Map<str, Entry>
+}
+
+struct Entry {
+    alternative: Option<str>
+    /// `, deprecated since Ruby X` or empty.
+    since: str
+}
+
+priv fn read_entries(constants: Map<rn.config.value.Value, rn.config.value.Value>, target_ruby: f64) -> Result<Map<str, Entry>, str> {
+    let entries: Map<str, Entry> = Map.new()
+    for key in constants.keys_view() {
+        // A name never finds a key that is not a string.
+        let .Str(name) = key else { continue }
+        let .Some(value) = constants.get_view(key) else { continue }
+        if !value.truthy() { continue }
+        let .Hash(entry) = value else { return .Err("unsupported entry ${name}: ${value.inspect()}") }
+        let alternative: Option<str> = match rn.config.value.hget(entry, "Alternative") {
+            .None | .Some(.Nil) => .None
+            .Some(.Str(constant)) => .Some(constant.clone())
+            .Some(other) => return .Err("unsupported Alternative ${other.inspect()}")
+        }
+        let (version, since) = match rn.config.value.hget(entry, "DeprecatedVersion") {
+            .None | .Some(.Nil) => (0.0f64, "")
+            .Some(.Int(major)) => (major.to_f64(), ", deprecated since Ruby ${major}")
+            .Some(.Float(version)) => (version, ", deprecated since Ruby ${rn.config.value.ruby_float_to_s(version)}")
+            .Some(.Str(version)) => {
+                let .Some(number) = string_to_f(version) else { return .Err("unsupported DeprecatedVersion \"${version}\"") }
+                (number, ", deprecated since Ruby ${version}")
+            }
+            .Some(other) => return .Err("unsupported DeprecatedVersion ${other.inspect()}")
+        }
+        if target_ruby >= version { let _ = entries.insert(name.clone(), Entry { alternative: move alternative, since: move since }) }
+    }
+    .Ok(move entries)
+}
+
+/// `String#to_f` of a version made of digits and dots (`2.4`, `3`, `3.0.1`).
+priv fn string_to_f(version: str) -> Option<f64> {
+    let bytes: [u8] = version
+    // The number ends at the second dot.
+    let (dots, end) = (0u64, bytes.len())
+    for i in 0..bytes.len() {
+        if bytes[i] == '.' {
+            if i == 0 || bytes[i - 1] == '.' { return .None }
+            dots += 1
+            if dots == 2 { end = i }
+        } else if bytes[i] < '0' || bytes[i] > '9' {
+            return .None
+        }
+    }
+    if bytes.is_empty() || bytes[bytes.len() - 1] == '.' { return .None }
+    (try std.num.parse_f64_bytes(bytes[..end])).ok()
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if cop.entries.is_empty() { return [] }
+    check(cop.entries, file.source, file.nodes())
+}
+
+/// `on_const`, for each `const` of Parser.
+priv fn check(entries: Map<str, Entry>, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for kind in [prism.Kind.ConstantReadNode, .ConstantPathNode, .SourceEncodingNode] {
+        for id in nodes.ids_of(kind) {
+            let parent = nodes.parent(id)
+            if kind == .ConstantPathNode && parent is .Some(write) && is_target(nodes, write, id) { continue }
+            let location = nodes.node(id).location()
+            // The value of `{NIL:}` has the label's colon.
+            let is_shorthand = kind == .ConstantReadNode && parent is .Some(implicit) && nodes.kind(implicit) == .ImplicitNode
+            let end = if is_shorthand { location.end() - 1 } else { location.end() }
+            if deprecated(entries, source, location.start(), end) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+/// Whether `id` is what `parent` assigns: part of a `casgn` and no `const`,
+/// though its scope is one. The target is the first child.
+priv fn is_target(nodes: rn.cops.nodes.NodeIndex, parent: u32, id: u32) -> bool {
+    if id != parent + 1 { return false }
+    match nodes.kind(parent) {
+        .ConstantPathWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode | .ConstantPathOperatorWriteNode => true
+        _ => false
+    }
+}
+
+priv fn deprecated(entries: Map<str, Entry>, source: rn.source.SourceFile, begin: u64, end: u64) -> Option<rn.offense.Offense> {
+    let constant = source.text(begin, end)
+    let entry = entries.get_view(if constant.starts_with("::") { constant[2..] } else { constant[..] })?
+    let .Some(alternative) = entry.alternative else {
+        return .Some(rn.offense.Offense.warning(COP_NAME, "Do not use `${constant}`${entry.since}.", begin, end))
+    }
+    let edits: Vec<rn.offense.Edit> = [rn.offense.Edit.replace(begin, end, std.bytes.of_str(alternative))]
+    .Some(rn.offense.Offense.warning(COP_NAME, "Use `${alternative}` instead of `${constant}`${entry.since}.", begin, end).corrected_by(move edits))
+}

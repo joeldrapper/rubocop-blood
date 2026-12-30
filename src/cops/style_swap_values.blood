@@ -1,0 +1,181 @@
+namespace rn.cops.style_swap_values
+
+pub const COP_NAME: str = "Style/SwapValues"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSwapValues), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus); fixtures for all assignment types, ::Const/foo::Const const_name quirk, call/super/yield/return/array/if/unless/when/rescue siblings, csend, _1/it at 2.6/3.4, for-loop NoMethodError, overlapping-correction ClobberingError, directives, heredocs, CRLF, ISO-8859-1, SafeAutoCorrect/AutoCorrect false" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `Offense#correction_safe` is `safe_autocorrect?`.
+    let safe = options.corrects_safely()
+    .Ok(.StyleSwapValues(Box.new(Configured { safe })))
+}
+
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let errors: Vec<u64> = []
+    let offenses = check(file.source, file.parse.node(), mut errors)
+    let source = file.source
+    for at in errors {
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(source, at) + 1), column: Option.Some(rn.cops.util.column(source, at)), class: "NoMethodError", message: "undefined method `source' for nil" })
+    }
+    for offense in mut offenses { offense.correction_safe = cop.safe }
+    move offenses
+}
+
+/// Runs the cop over one parsed file; pushes onto `errors` the start of each
+/// assignment whose callback raises upstream.
+priv fn check(source: rn.source.SourceFile, root: prism.Node, mut errors: Vec<u64>) -> Vec<rn.offense.Offense> {
+    let nodes = rn.cops.nodes.NodeIndex.build(root)
+    let offenses: Vec<rn.offense.Offense> = []
+    // The nodes whose Parser children can be three assignments in a row.
+    for id in nodes.ids_of_any([.StatementsNode, .ArgumentsNode, .ArrayNode, .RescueNode, .WhenNode, .IfNode, .UnlessNode, .ForNode]) {
+        let children = assignments(nodes.node(id))
+        for i in 2..children.len() {
+            let .Some(first) = children[i - 2] else { continue }
+            let .Some(second) = children[i - 1] else { continue }
+            let .Some(third) = children[i] else { continue }
+            // A `for` variable is an assignment without a value.
+            let .Some(first_value) = value(first) else {
+                errors.push(first.location().start())
+                continue
+            }
+            if swap(source, (first, first_value), second, third) is .Some(offense) { offenses.push(move offense) }
+        }
+    }
+    move offenses
+}
+
+/// The Parser children of `node`, each `Some` when it is a simple assignment.
+/// Empty when there are fewer than three.
+priv fn assignments(node: prism.Node) -> Vec<Option<prism.Node>> {
+    if node.as_statements_node() is .Some(statements) { return all(statements.body()) }
+    if node.as_arguments_node() is .Some(arguments) { return all(arguments.arguments()) }
+    if node.as_array_node() is .Some(array) { return all(array.elements()) }
+    if node.as_rescue_node() is .Some(rescue) { return all(rescue.exceptions()) }
+    if node.as_when_node() is .Some(branch) {
+        if branch.conditions().len() < 2 { return [] }
+        let children = [simple(n) for n in branch.conditions().iter()]
+        children.push(body(branch.statements()))
+        return move children
+    }
+    if node.as_if_node() is .Some(branch) {
+        return [simple(branch.predicate()), body(branch.statements()), else_body(branch.subsequent())]
+    }
+    if node.as_unless_node() is .Some(branch) {
+        let otherwise: Option<prism.Node> = if branch.else_clause() is .Some(clause) { body(clause.statements()) } else { .None }
+        return [simple(branch.predicate()), otherwise, body(branch.statements())]
+    }
+    let .Some(loop_node) = node.as_for_node() else { return [] }
+    let index = loop_node.index()
+    let variable: Option<prism.Node> = match index.kind() {
+        .LocalVariableTargetNode | .InstanceVariableTargetNode | .ClassVariableTargetNode | .GlobalVariableTargetNode | .ConstantTargetNode | .ConstantPathTargetNode => .Some(index)
+        _ => .None
+    }
+    [variable, simple(loop_node.collection()), body(loop_node.statements())]
+}
+
+priv fn all(list: prism.NodeList) -> Vec<Option<prism.Node>> {
+    if list.len() < 3 { return [] }
+    [simple(n) for n in list.iter()]
+}
+
+/// `node`, if it is one of `SIMPLE_ASSIGNMENT_TYPES` with a value.
+priv fn simple(move node: prism.Node) -> Option<prism.Node> {
+    match node.kind() {
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode => .Some(node)
+        _ => .None
+    }
+}
+
+/// A Parser body: one statement is itself, more are a `begin`.
+priv fn body(statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let list = statements?.body()
+    if list.len() != 1 { return .None }
+    simple(list.at(0))
+}
+
+priv fn else_body(node: Option<prism.Node>) -> Option<prism.Node> { body(node?.as_else_node()?.statements()) }
+
+/// `rhs(node)`.
+priv fn value(node: prism.Node) -> Option<prism.Node> {
+    if node.as_local_variable_write_node() is .Some(write) { return .Some(write.value()) }
+    if node.as_instance_variable_write_node() is .Some(write) { return .Some(write.value()) }
+    if node.as_class_variable_write_node() is .Some(write) { return .Some(write.value()) }
+    if node.as_global_variable_write_node() is .Some(write) { return .Some(write.value()) }
+    if node.as_constant_write_node() is .Some(write) { return .Some(write.value()) }
+    .Some(node.as_constant_path_write_node()?.value())
+}
+
+/// `tmp = x; x = y; y = tmp`.
+priv fn swap(source: rn.source.SourceFile, first: (prism.Node, prism.Node), second: prism.Node, third: prism.Node) -> Option<rn.offense.Offense> {
+    let (temporary, taken) = first
+    let x_value = value(second)?.location()
+    let y_value = value(third)?.location()
+    let x = lhs(source, second)
+    if x != text(source, taken.location()) { return .None }
+    let x_rhs = text(source, x_value)
+    if lhs(source, third) != x_rhs || text(source, y_value) != lhs(source, temporary) { return .None }
+
+    let replacement = x.clone()
+    replacement.push_str(", ")
+    replacement.push_bytes(x_rhs)
+    replacement.push_str(" = ")
+    replacement.push_bytes(x_rhs)
+    replacement.push_str(", ")
+    replacement.push_bytes(x)
+    let loc = temporary.location()
+    let last = third.location()
+    let message = "Replace this and assignments at lines ${rn.cops.util.line0(source, second.location().start()) + 1} and ${rn.cops.util.line0(source, last.start()) + 1} with `${std.text.from_utf8_lossy(replacement)}`."
+    let edit = rn.offense.Edit.replace(rn.cops.util.line_start_of(source, loc.start()), rn.cops.util.line_end_of(source.raw, last.end()), move replacement)
+    .Some(rn.offense.Offense.new(COP_NAME, move message, loc.start(), loc.end()).corrected_by([move edit]))
+}
+
+/// `lhs(node)`, as UTF-8 buffer bytes.
+priv fn lhs(source: rn.source.SourceFile, node: prism.Node) -> Vec<u8> {
+    if node.as_local_variable_write_node() is .Some(write) { return text(source, write.name_loc()) }
+    if node.as_instance_variable_write_node() is .Some(write) { return text(source, write.name_loc()) }
+    if node.as_class_variable_write_node() is .Some(write) { return text(source, write.name_loc()) }
+    if node.as_global_variable_write_node() is .Some(write) { return text(source, write.name_loc()) }
+    if node.as_constant_write_node() is .Some(write) { return text(source, write.name_loc()) }
+    let .Some(write) = node.as_constant_path_write_node() else { return [] }
+    let target = write.target()
+    let out: Vec<u8> = []
+    if absolute(target.parent()) { out.push_str("::") }
+    path_name(source, target.parent(), target.name_loc(), mut out)
+    move out
+}
+
+/// `const_name` of a `const` or `casgn` with this scope and name. A scope that
+/// is not a `const` has no name, so `foo::Y` reads as `::Y`.
+priv fn path_name(source: rn.source.SourceFile, scope: Option<prism.Node>, name: prism.Location, mut out: Vec<u8>) {
+    if scope is .Some(scope) {
+        if scope.as_constant_read_node() is .Some(constant) {
+            let loc = constant.location()
+            source.buffer_bytes(loc.start(), loc.end(), mut out)
+        } else if scope.as_constant_path_node() is .Some(path) {
+            path_name(source, path.parent(), path.name_loc(), mut out)
+        }
+        out.push_str("::")
+    }
+    source.buffer_bytes(name.start(), name.end(), mut out)
+}
+
+/// `ConstantNode#absolute?` for a scope (none is `cbase`).
+priv fn absolute(scope: Option<prism.Node>) -> bool {
+    let .Some(node) = scope else { return true }
+    let .Some(path) = node.as_constant_path_node() else { return false }
+    absolute(path.parent())
+}
+
+priv fn text(source: rn.source.SourceFile, loc: prism.Location) -> Vec<u8> {
+    let out: Vec<u8> = []
+    source.buffer_bytes(loc.start(), loc.end(), mut out)
+    move out
+}

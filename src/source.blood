@@ -1,0 +1,445 @@
+/// Source files and positions.
+///
+/// Everything inside the engine works in byte offsets into the file's raw
+/// bytes. RuboCop reports positions the way Parser's `Source::Buffer` sees
+/// the file: re-encoded to UTF-8 (see `source/encodings.blood`), with every
+/// CRLF replaced by LF, 1-based lines and 0-based *character* columns.
+/// Conversion happens only at the reporting boundary, here.
+///
+/// How upstream reads a file (`ProcessedSource.from_file`): `File.read(path,
+/// mode: 'rb')`, forced to UTF-8, then `Buffer#source=`. When that raises (an
+/// invalid byte sequence, an unknown encoding name in the magic comment, an
+/// unconvertible character) the file has no buffer and RuboCop reports only
+/// the error, as `Lint/Syntax` at 1:1 with no source line;
+/// [`SourceFile.encoding_error`] gives Ruby's message for it.
+///
+/// Upstream quirks reproduced: a UTF-8 BOM is a character (columns on line 1
+/// are one higher than the BOM-less file's); a CR not followed by LF is a
+/// character and does not end a line.
+namespace rn.source
+
+/// One file to inspect: its raw bytes and how upstream positions them.
+@derive(Eq)
+pub struct SourceFile {
+    /// The path as `rn.rstring.os_text` spells it.
+    pub path: str
+    pub raw: Vec<u8>
+    /// The encoding Parser decoded the file with (UTF-8 when there is no BOM
+    /// or magic comment).
+    decoded_as: rn.source.encodings.Encoding
+    /// Why Parser rejected the file, as Ruby's exception message.
+    rejection: Option<str>
+    index: LineIndex
+    /// The sources autocorrect's earlier passes over the file inspected, first
+    /// to last: each kept once, however many offenses refer to it.
+    pub earlier: Vec<SourceFile>
+}
+
+/// The source an offense was found in ([rn.offense.Offense.source]): one of
+/// the earlier ones, or this one.
+pub fn SourceFile.of_pass(file: SourceFile, pass: Option<u64>) -> view SourceFile from { file } {
+    if pass is .Some(n) && n < file.earlier.len() { return file.earlier[n] }
+    file
+}
+
+/// Puts `next`, the corrected source, in this one's place, and this one last
+/// among its earlier ones.
+pub fn SourceFile.replace_with(mut file: SourceFile, move next: SourceFile) {
+    let history = std.mem.take(mut file.earlier)
+    history.push(std.mem.replace(mut file, next))
+    file.earlier = history
+}
+
+pub fn SourceFile.read(path: str) -> Result<SourceFile, std.sys.IoError> needs { std.sys.Fs, std.sys.Env } {
+    let on_disk = rn.rstring.fs_path(path)
+    match move try std.sys.Fs.read_os(on_disk) {
+        .Ok(raw) => .Ok(SourceFile.from_bytes(path, raw))
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn SourceFile.from_bytes(path: str, move raw: Vec<u8>) -> SourceFile needs { std.sys.Env } {
+    match move rn.source.encodings.recognize_encoding(raw) {
+        .Ok(declared) => {
+            let encoding = declared ?? rn.source.encodings.Encoding.UTF_8
+            let rejection = encoding.conversion_error(raw)
+            SourceFile.new(path, raw, encoding, rejection)
+        }
+        .Err(unknown) => SourceFile.new(path, raw, rn.source.encodings.Encoding.UTF_8.clone(), .Some(unknown))
+    }
+}
+
+/// A source as Parser's buffer already holds it (`Buffer#source`): UTF-8
+/// text, or raw bytes when `binary`, with LF line endings, taken as is (no
+/// BOM or magic comment detection, no encoding error).
+pub fn SourceFile.from_decoded(path: str, move text: Vec<u8>, binary: bool) -> SourceFile {
+    let encoding = if binary { rn.source.encodings.Encoding.BINARY } else { rn.source.encodings.Encoding.UTF_8 }
+    SourceFile.new(path, text, encoding, .None)
+}
+
+priv fn SourceFile.new(path: str, move raw: Vec<u8>, move encoding: rn.source.encodings.Encoding, move rejection: Option<str>) -> SourceFile {
+    let index = LineIndex.with_encoding(raw, encoding)
+    SourceFile { path: path.clone(), raw, decoded_as: encoding, rejection, index, earlier: [] }
+}
+
+pub fn SourceFile.line_index(file: SourceFile) -> view LineIndex { file.index }
+
+/// The encoding Parser decodes the file with (`Encoding#name`).
+pub fn SourceFile.encoding(file: SourceFile) -> rn.source.encodings.Encoding { file.decoded_as.clone() }
+
+/// The message of the exception Parser's `Buffer#source=` raises for this
+/// file, if any, e.g. `invalid byte sequence in UTF-8` or `unknown encoding
+/// name - foo`. Upstream reports it (capitalised, with a period) as the
+/// file's only offense, `Lint/Syntax`.
+pub fn SourceFile.encoding_error(file: SourceFile) -> Option<str> { file.rejection.clone() }
+
+// ---- lines ----
+
+/// Number of lines as `Buffer#source_lines` counts them (a trailing newline
+/// starts one more, empty, line).
+pub fn SourceFile.line_count(file: SourceFile) -> u64 { if file.raw.is_empty() { 0 } else { file.index.line_count() } }
+
+/// Byte range of the 0-based line `line0` as `Buffer#source_lines` has it:
+/// Parser turns CRLF into LF, splits after each LF, then `chomp!("\n")`s each
+/// line, which also removes one CR before the LF (upstream quirk: "a\r\r\n"
+/// shows as "a") or ending the last line.
+priv fn SourceFile.line_range(file: SourceFile, line0: u64) -> Option<(u64, u64)> {
+    if line0 >= file.index.line_count() { return .None }
+    let start = file.index.line_starts[line0]
+    let end = file.line_end(line0)
+    if line0 + 1 < file.index.line_count() && end > start && file.raw[end - 1] == '\r' { end -= 1 }
+    if end > start && file.raw[end - 1] == '\r' { end -= 1 }
+    .Some((start, end))
+}
+
+/// Where line `line0` ends, before its newline.
+priv fn SourceFile.line_end(file: SourceFile, line0: u64) -> u64 {
+    if line0 + 1 < file.index.line_count() { file.index.line_starts[line0 + 1] - 1 } else { file.raw.len() }
+}
+
+/// The 0-based line `line0` as UTF-8 text, as upstream's
+/// `Buffer#source_line` gives it: re-encoded, without the line break. Empty
+/// when the line does not exist or the file has an encoding error (upstream
+/// has no buffer then). Lines of binary files, which upstream prints as raw
+/// bytes, come out lossily here; see [`SourceFile.line_bytes`].
+pub fn SourceFile.line_text(file: SourceFile, line0: u64) -> str {
+    if file.rejection.is_none() && file.line_range(line0) is .Some((begin, end)) { return file.decode_bytes(file.raw[begin..end]) }
+    ""
+}
+
+/// The bytes upstream writes when it prints line `line0`: the UTF-8 text of
+/// [`SourceFile.line_text`], or the raw bytes for a binary file.
+pub fn SourceFile.line_bytes(file: SourceFile, line0: u64) -> Vec<u8> {
+    if file.decoded_as.is_binary() && file.rejection.is_none() && file.line_range(line0) is .Some((begin, end)) {
+        return file.raw[begin..end].to_vec()
+    }
+    std.bytes.of_str(file.line_text(line0))
+}
+
+/// Byte offset of the 0-based character column `col` on line `line0`, the
+/// inverse of [`LineIndex.line_col`]; clamped to the line's end.
+pub fn SourceFile.byte_at(file: SourceFile, line0: u64, col: u64) -> u64 {
+    if line0 >= file.index.line_count() { return file.raw.len() }
+    let at = file.index.line_starts[line0]
+    let end = file.line_end(line0)
+    for _ in 0..col {
+        if at >= end { break }
+        match file.decoded_as.kind {
+            .Binary | .SingleByte(_) | .NoConverter => at += 1
+            .Utf8 => {
+                at += 1
+                while at < end && (file.raw[at] & 0xC0) == 0x80 { at += 1 }
+            }
+            .MultiByte(_) | .Unsupported => at += file.decoded_as.decode_at(file.raw, at).1
+        }
+    }
+    std.num.min(at, end)
+}
+
+// ---- text ----
+
+/// The source of the byte range `begin..end` as upstream's `Range#source`
+/// gives it: re-encoded to UTF-8, CRLF as LF.
+pub fn SourceFile.text(file: SourceFile, begin: u64, end: u64) -> str { crlf_to_lf(file.decode_bytes(file.raw[begin..end])) }
+
+/// Bytes in the file's source encoding (a string literal's value, say) as
+/// UTF-8, as Parser's buffer re-encodes them: lossy where Ruby could not
+/// convert, and as they are (lossily) for UTF-8 and binary sources.
+pub fn SourceFile.decode_bytes(file: SourceFile, bytes: [u8]) -> str {
+    if !file.decoded_as.transcodes() || std.bytes.is_ascii(bytes) { return std.text.from_utf8_lossy(bytes) }
+    let out = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        let (c, len) = file.decoded_as.decode_at(bytes, at)
+        std.text.push_scalar(mut out, c)
+        at += len
+    }
+    out
+}
+
+/// Byte length of the source-encoding character starting at `bytes[i]` (1 for
+/// an ASCII byte or an invalid/incomplete sequence), so scans for ASCII
+/// delimiters can skip multibyte trail bytes such as Shift_JIS `0x5C`.
+pub fn SourceFile.char_len_at(file: SourceFile, bytes: [u8], i: u64) -> u64 {
+    if bytes[i] < 0x80 || !file.decoded_as.transcodes() { 1 } else { file.decoded_as.decode_at(bytes, i).1 }
+}
+
+/// Appends `raw[begin..end]` as Parser's buffer holds it (`Buffer#source`):
+/// re-encoded to UTF-8 from the magic comment's encoding (bytes as they are
+/// for UTF-8 and binary sources), with every CRLF turned into LF.
+/// Autocorrection writes the unchanged parts of a file this way, as upstream
+/// rewrites the buffer's source.
+pub fn SourceFile.buffer_bytes(file: SourceFile, begin: u64, end: u64, mut out: Vec<u8>) {
+    let bytes = file.raw[begin..end]
+    if file.decoded_as.transcodes() && !std.bytes.is_ascii(bytes) {
+        push_lf(mut out, file.decode_bytes(bytes))
+    } else {
+        push_lf(mut out, bytes)
+    }
+}
+
+/// The source as Parser's buffer holds it (`Buffer#source`), when that
+/// differs from `raw`: transcoded to UTF-8 (unless binary or already UTF-8)
+/// and with CRLF turned into LF. Comes with the raw byte offset of every byte
+/// of the result, plus one for its end, so offsets into it map back to
+/// `raw`. `None` when `raw` is already the buffer's source.
+pub fn SourceFile.buffer_source(file: SourceFile) -> Option<(Vec<u8>, Vec<u32>)> {
+    let raw = file.raw.view_of()
+    let transcode = file.decoded_as.transcodes() && !std.bytes.is_ascii(raw)
+    if !transcode && next_crlf(raw, 0) == raw.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(raw.len() + raw.len() / 4)
+    let offsets: Vec<u32> = Vec.with_capacity(raw.len() + raw.len() / 4 + 1)
+    let at: u64 = 0
+    while at < raw.len() {
+        // The LF stands for the whole CRLF: a range ending before it ends
+        // before the CR.
+        let crlf = raw[at] == '\r' && at + 1 < raw.len() && raw[at + 1] == '\n'
+        offsets.push(at.to_u32())
+        if raw[at] >= 0x80 && transcode {
+            let (c, len) = file.decoded_as.decode_at(raw, at)
+            for _ in 1..out.push_scalar(c) { offsets.push(at.to_u32()) }
+            at += len
+        } else {
+            out.push(if crlf { '\n' } else { raw[at] })
+            at += if crlf { 2 } else { 1 }
+        }
+    }
+    offsets.push(raw.len().to_u32())
+    .Some((out, offsets))
+}
+
+/// Gives the parse of `raw` that of Parser's buffer as well, where Parser
+/// re-encodes the source.
+pub fn SourceFile.add_buffer(file: SourceFile, mut tree: prism.Tree) needs { prism.C } {
+    if !file.decoded_as.transcodes() || file.rejection.is_some() || std.bytes.is_ascii(file.raw) || !tree.is_success() { return }
+    if file.buffer_source() is .Some((text, _)) { tree.add_buffer(text) }
+}
+
+/// The offset of the first CRLF at or after `from`, or `bytes.len()`.
+priv fn next_crlf(bytes: [u8], from: u64) -> u64 {
+    let at = std.bytes.find_byte(bytes, from, bytes.len(), '\r')
+    while at + 1 < bytes.len() {
+        if bytes[at + 1] == '\n' { return at }
+        at = std.bytes.find_byte(bytes, at + 1, bytes.len(), '\r')
+    }
+    bytes.len()
+}
+
+/// Appends `bytes` to `out` with every CRLF turned into LF.
+priv fn push_lf(mut out: Vec<u8>, bytes: [u8]) {
+    let from: u64 = 0
+    loop {
+        let crlf = next_crlf(bytes, from)
+        out.push_bytes(bytes[from..crlf])
+        if crlf == bytes.len() { return }
+        out.push('\n')
+        from = crlf + 2
+    }
+}
+
+priv fn crlf_to_lf(move text: str) -> str { if next_crlf(text, 0) == text.len() { text } else { text.replace("\r\n", "\n") } }
+
+// ---- quotes ----
+
+/// Source text a cop quotes in a message (see [`SourceFile.quote`]).
+@derive(Eq)
+pub struct Quote {
+    /// The text: plain UTF-8, or, when `binary`, the bytes
+    /// `rn.rstring.spell`ed.
+    pub text: str = ""
+    /// The quote is a binary string with non-ASCII bytes (a
+    /// `# encoding: binary` source): a message that contains it is not plain
+    /// text. Its `rn.rstring.State` depends on how upstream's cop builds the
+    /// message: `State.FORMATTED_BINARY` for `format`/`String#%`,
+    /// `State.BINARY` for interpolation or `+`.
+    pub binary: bool = false
+}
+
+/// The source of `begin..end` for a message that quotes it, as the Ruby
+/// string upstream's cop gets from `Range#source`: see [`Quote`]. Unlike
+/// [`SourceFile.text`], it keeps the bytes of a `# encoding: binary` source.
+pub fn SourceFile.quote(file: SourceFile, begin: u64, end: u64) -> Quote { file.quote_bytes(file.raw[begin..end]) }
+
+/// [`SourceFile.quote`] of bytes taken from this source (a slice of `raw`, or
+/// bytes a cop derived from one).
+pub fn SourceFile.quote_bytes(file: SourceFile, bytes: [u8]) -> Quote {
+    if !file.decoded_as.is_binary() || std.bytes.is_ascii(bytes) { return Quote { text: crlf_to_lf(file.decode_bytes(bytes)), binary: false } }
+    let lf: Vec<u8> = Vec.with_capacity(bytes.len())
+    push_lf(mut lf, bytes)
+    Quote { text: rn.rstring.spell(lf), binary: true }
+}
+
+/// The quote of UTF-8 `bytes` (lossily), or of a binary source's bytes when
+/// `binary`, for a cop that reads the buffer itself.
+pub fn Quote.of_bytes(bytes: [u8], binary: bool) -> Quote {
+    if binary && !std.bytes.is_ascii(bytes) { return Quote { text: rn.rstring.spell(bytes), binary: true } }
+    Quote { text: std.text.from_utf8_lossy(bytes), binary: false }
+}
+
+/// The message state for a message built from this quote the way `state`
+/// says, or `None` when the message is plain text.
+pub fn Quote.state(quote: Quote, state: rn.rstring.State) -> Option<rn.rstring.State> { if quote.binary { .Some(state) } else { .None } }
+
+/// [`Quote.state`] of a message that quotes all of `quotes`: `state` when any
+/// of them is binary.
+pub fn Quote.state_of(quotes: [Quote], state: rn.rstring.State) -> Option<rn.rstring.State> { if quotes.any({ it => it.binary }) { .Some(state) } else { .None } }
+
+/// [`SourceFile.text`], but a binary source's bytes spelled
+/// (`rn.rstring.spell`) rather than lossy: for a cop that builds both its
+/// message and its correction from source text. Turn such text back into
+/// bytes with [`SourceFile.text_bytes`], and give a message made by `format`
+/// from it [`SourceFile.formatted_state`].
+pub fn SourceFile.exact_text(file: SourceFile, begin: u64, end: u64) -> str {
+    let quote = file.quote(begin, end)
+    quote.text
+}
+
+/// The bytes of text built from [`SourceFile.exact_text`].
+pub fn SourceFile.text_bytes(file: SourceFile, text: str) -> Vec<u8> {
+    if file.decoded_as.is_binary() { rn.rstring.unspell(text) } else { std.bytes.of_str(text) }
+}
+
+/// The state of a message that `format` built from an ASCII template and
+/// [`SourceFile.exact_text`]s: not plain when it quotes non-ASCII bytes of a
+/// binary source.
+pub fn SourceFile.formatted_state(file: SourceFile, message: str) -> Option<rn.rstring.State> {
+    if file.decoded_as.is_binary() && !std.bytes.is_ascii(message) { .Some(rn.rstring.State.FORMATTED_BINARY) } else { .None }
+}
+
+// ---- positions ----
+
+/// Maps byte offsets to RuboCop's line / character-column convention.
+///
+/// Built once per file; keeps the offset of every line start and of every
+/// byte that does not begin a character as upstream counts characters
+/// (continuation bytes of multi-byte characters, and the CR of each CRLF), so
+/// ASCII files with LF line endings cost one `Vec` of line starts.
+@derive(Eq)
+pub struct LineIndex {
+    /// Byte offset at which each line starts. `line_starts[0] == 0`.
+    line_starts: Vec<u64>
+    /// For every `MARK` bytes of source, the 0-based line its first byte is
+    /// on: [LineIndex.line_of] starts from it.
+    marks: Vec<u32>
+    /// Sorted byte offsets that are not characters of their own.
+    skips: Vec<u32>
+    size: u64
+}
+
+priv const MARK: u64 = 64
+
+/// A line index for UTF-8 (or unknown) bytes, counting characters as UTF-8
+/// lead bytes. [`SourceFile`] builds one for the file's encoding.
+pub fn LineIndex.new(src: [u8]) -> LineIndex { LineIndex.with_encoding(src, rn.source.encodings.Encoding.UTF_8) }
+
+priv fn LineIndex.with_encoding(src: [u8], encoding: rn.source.encodings.Encoding) -> LineIndex {
+    let index = LineIndex { line_starts: Vec.with_capacity(src.len() / 32 + 1), marks: [], skips: [], size: src.len() }
+    index.line_starts.push(0)
+    let at: u64 = 0
+    while at < src.len() {
+        let ascii_end = std.bytes.find_non_ascii(src, at, src.len())
+        index.add_ascii(src, at, ascii_end)
+        at = ascii_end
+        while at < src.len() && src[at] >= 0x80 { at = index.add_character(src, at, encoding) }
+    }
+    index.marks = Vec.with_capacity(src.len() / MARK + 1)
+    let line: u64 = 0
+    for mark in 0..=src.len() / MARK {
+        while line + 1 < index.line_starts.len() && index.line_starts[line + 1] <= mark * MARK { line += 1 }
+        index.marks.push(line.to_u32())
+    }
+    index
+}
+
+/// Notes the line breaks of the ASCII bytes `from..to`.
+priv fn LineIndex.add_ascii(mut index: LineIndex, src: [u8], from: u64, to: u64) {
+    let at = std.bytes.find_byte2(src, from, to, '\n', '\r')
+    while at < to {
+        if src[at] == '\n' {
+            index.line_starts.push(at + 1)
+        } else if at + 1 < src.len() && src[at + 1] == '\n' {
+            index.skips.push(at.to_u32())
+        }
+        at = std.bytes.find_byte2(src, at + 1, to, '\n', '\r')
+    }
+}
+
+/// Notes the bytes of the non-ASCII character at `at` that do not begin one,
+/// and returns where it ends.
+priv fn LineIndex.add_character(mut index: LineIndex, src: [u8], at: u64, encoding: rn.source.encodings.Encoding) -> u64 {
+    match encoding.kind {
+        .Binary | .SingleByte(_) | .NoConverter => at + 1
+        // Count lead bytes, valid or not (an invalid file has no positions
+        // upstream except 1:1).
+        .Utf8 => {
+            if (src[at] & 0xC0) == 0x80 { index.skips.push(at.to_u32()) }
+            at + 1
+        }
+        .MultiByte(_) | .Unsupported => {
+            let end = at + encoding.decode_at(src, at).1
+            for trail in at + 1..end {
+                // Line breaks are never trail bytes in the supported
+                // encodings, but stay safe for the heuristic ones.
+                if src[trail] == '\n' { break }
+                index.skips.push(trail.to_u32())
+            }
+            end
+        }
+    }
+}
+
+/// Number of lines, as `Buffer#source_lines` counts them.
+pub fn LineIndex.line_count(index: LineIndex) -> u64 { index.line_starts.len() }
+
+/// 0-based line index containing `byte`.
+pub fn LineIndex.line_of(index: LineIndex, byte: u64) -> u64 {
+    let line = index.marks[std.num.min(byte / MARK, index.marks.len() - 1)].to_u64()
+    while line + 1 < index.line_starts.len() && index.line_starts[line + 1] <= byte { line += 1 }
+    line
+}
+
+/// Byte offset where the 0-based line `line0` starts.
+pub fn LineIndex.line_start(index: LineIndex, line0: u64) -> u64 { index.line_starts[line0] }
+
+/// Character offset of `byte` from the start of the file, as Parser's
+/// `begin_pos` / `end_pos` (used for JSON `correction` edits).
+///
+/// An offset past the end of the file stands for that many characters past
+/// the end of the buffer: upstream ranges can end there (a range built from a
+/// raw line's length over the CRLF-normalised buffer, or from tab-expanded
+/// widths), and `Range#length`, `last_line` and `last_column` count the
+/// overflow.
+pub fn LineIndex.char_offset(index: LineIndex, byte: u64) -> u64 {
+    if index.skips.is_empty() { return byte }
+    byte - std.slice.partition_point(index.skips.view_of(), { skip => skip.to_u64() < byte })
+}
+
+/// (1-based line, 0-based character column) of a byte offset.
+pub fn LineIndex.line_col(index: LineIndex, byte: u64) -> (u64, u64) {
+    let line0 = index.line_of(byte)
+    (line0 + 1, index.char_len(index.line_starts[line0], byte))
+}
+
+/// Number of characters in the byte range `begin..end`, as RuboCop counts
+/// them (a CR directly followed by LF is not a character).
+pub fn LineIndex.char_len(index: LineIndex, begin: u64, end: u64) -> u64 { index.char_offset(end) - index.char_offset(begin) }

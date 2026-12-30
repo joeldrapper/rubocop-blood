@@ -1,0 +1,333 @@
+namespace rn.cops.style_explicit_block_argument
+
+pub const COP_NAME: str = "Style/ExplicitBlockArgument"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleExplicitBlockArgument), notes: "zero diffs (offenses, -a, -A): spec corpus, 5 repos (default + src), adversarial set at Ruby 2.7/3.1/3.4 incl. CRLF, ISO-8859-1/Shift_JIS fixtures (LF+CRLF, -A byte-identical); no cop options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleExplicitBlockArgument(Box.new(Configured { forwards_anonymous: config.target_ruby_version() >= 3.2 })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Whether an anonymous `*` and `**` can be passed on.
+    forwards_anonymous: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    // `@def_nodes`: a method gets its block argument once.
+    let corrected: Vec<u32> = []
+    for id in nodes.ids_of(.YieldNode) {
+        let .Some(yielding) = nodes.node(id).as_yield_node() else { continue }
+        let .Some(block) = Block.around(nodes, yielding) else { continue }
+        let .Some(def) = enclosing_def(nodes, id) else { continue }
+        if takes_everything(def) { continue }
+
+        let offense = rn.offense.Offense.new(COP_NAME, "Consider using explicit block argument in the surrounding method's signature over `yield`.", block.begin, block.end)
+        if file.enabled_line(COP_NAME, rn.cops.util.line0(file.source, block.begin)) && cop.is_correctable(nodes, def, block) {
+            let method = def.as_node().index()
+            let is_first = !corrected.contains(method)
+            if is_first { corrected.push(method) }
+            if correction(file.source, def, block, is_first) is .Ok(corrector) { offense = (move offense).corrected_with(corrector.clone()) }
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+priv fn enclosing_def(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.DefNode> {
+    let node = nodes.parent_node(id)?
+    while node.kind() != .DefNode { node = nodes.parent_node(node.index())? }
+    node.as_def_node()
+}
+
+/// Whether the method has a `...` parameter.
+priv fn takes_everything(def: prism.DefNode) -> bool {
+    def.parameters() is .Some(params) && params.keyword_rest() is .Some(rest) && rest.kind() == .ForwardingParameterNode
+}
+
+/// A block that only yields its parameters.
+@derive(Copy)
+struct Block {
+    begin: u64
+    end: u64
+    /// What it is given to.
+    call: Call
+}
+
+/// The block whose body is `yielding` alone, when it passes on what it gets.
+priv fn Block.around(nodes: rn.cops.nodes.NodeIndex, yielding: prism.YieldNode) -> Option<Block> {
+    let statements = nodes.parent_node(yielding.as_node().index())?.as_statements_node()?
+    if statements.body().len() != 1 { return .None }
+    let node = nodes.parent_node(statements.as_node().index())?
+    let parameters: Option<prism.Node> = .None
+    if node.as_block_node() is .Some(block) {
+        parameters = block.parameters()
+        node = nodes.parent_node(node.index())?
+    } else {
+        parameters = node.as_lambda_node()?.parameters()
+    }
+    if !yields_parameters(parameters, yielding) { return .None }
+    .Some(Block { begin: node.location().start(), end: node.location().end(), call: Call.of(node)? })
+}
+
+/// `yielding_arguments?`: whether each argument has the same first child as the
+/// parameter in its place.
+priv fn yields_parameters(parameters: Option<prism.Node>, yielding: prism.YieldNode) -> bool {
+    let names: Vec<FirstChild> = []
+    if parameters is .Some(node) {
+        // With numbered parameters or `it` it is no `block`.
+        let .Some(list) = node.as_block_parameters_node() else { return false }
+        if list.parameters() is .Some(given) { push_parameters(given.as_node(), mut names) }
+        for local in list.locals().iter() { names.push(FirstChild.of_parameter(local)) }
+    }
+    let .Some(arguments) = yielding.arguments() else { return names.is_empty() }
+    let values = arguments.arguments()
+    if values.len() != names.len() { return false }
+    for i in 0..names.len() {
+        if !names[i].is_same(FirstChild.of(values.at(i))) { return false }
+    }
+    true
+}
+
+priv fn push_parameters(list: prism.Node, mut names: Vec<FirstChild>) {
+    for parameter in rn.cops.util.children(list) {
+        // `|a,|` is `|a|` in Parser.
+        if parameter.kind() != .ImplicitRestNode { names.push(FirstChild.of_parameter(parameter)) }
+    }
+}
+
+/// `node.children.first`.
+@derive(Copy)
+enum FirstChild {
+    Symbol([u8])
+    Nil
+    /// A node, or a value that no parameter has first.
+    Other
+}
+
+priv fn FirstChild.is_same(a: FirstChild, b: FirstChild) -> bool {
+    match (a, b) {
+        (.Symbol(x), .Symbol(y)) => x == y
+        (.Nil, .Nil) => true
+        _ => false
+    }
+}
+
+priv fn FirstChild.of_parameter(node: prism.Node) -> FirstChild {
+    // `**nil`
+    if node.kind() == .NoKeywordsParameterNode { return .Nil }
+    match rn.cops.util.parameter_name.of(node) {
+        .Some(name) => if name.is_empty() { .Nil } else { .Symbol(name) }
+        .None => .Other
+    }
+}
+
+priv fn FirstChild.of(node: prism.Node) -> FirstChild {
+    if node.kind() is .LocalVariableReadNode | .LocalVariableWriteNode {
+        return if rn.cops.util.local_variable.name(node) is .Some(name) { .Symbol(name) } else { .Other }
+    }
+    if node.as_symbol_node() is .Some(symbol) { return .Symbol(symbol.unescaped()) }
+    if node.as_def_node() is .Some(def) && def.receiver().is_none() { return .Symbol(def.name().as_slice()) }
+    if has_nil_first(node) { .Nil } else { .Other }
+}
+
+/// Whether the first child is nil, or there is none.
+priv fn has_nil_first(node: prism.Node) -> bool {
+    match node.kind() {
+        .NilNode | .TrueNode | .FalseNode | .SelfNode | .ConstantReadNode | .ConstantWriteNode | .RedoNode | .RetryNode => true
+        .CallNode => node.as_call_node() is .Some(call) && call.receiver().is_none() && rn.shapes.literal_block(call).is_none()
+        .RangeNode => node.as_range_node() is .Some(range) && range.left().is_none()
+        .SuperNode | .ForwardingSuperNode | .YieldNode | .ArrayNode | .HashNode | .ParenthesesNode | .BeginNode => node.end() == node.index() + 1
+        _ => false
+    }
+}
+
+// ---- the correction ----
+
+/// Whether upstream finds a way to pass the block.
+priv fn Configured.is_correctable(cop: Configured, nodes: rn.cops.nodes.NodeIndex, def: prism.DefNode, block: Block) -> bool {
+    if block_parameter(def).is_none() && is_block_name_taken(nodes, def.as_node()) { return false }
+    block.call.kind != .Zsuper || cop.can_forward(def)
+}
+
+priv fn block_parameter(def: prism.DefNode) -> Option<prism.Node> { def.parameters()?.block() }
+
+/// `block_name_taken?`: whether the method has an argument or assigns a variable
+/// named `block`.
+priv fn is_block_name_taken(nodes: rn.cops.nodes.NodeIndex, def: prism.Node) -> bool {
+    for at in def.index()..def.end() {
+        let node = nodes.node(at)
+        let name = rn.cops.util.parameter_name.of(node) ?? rn.cops.util.variable_assignment.local(nodes, node.index()) ?? b""
+        if name == b"block" { return true }
+    }
+    false
+}
+
+/// `zsuper_arguments_forwardable?`
+priv fn Configured.can_forward(cop: Configured, def: prism.DefNode) -> bool {
+    let .Some(params) = def.parameters() else { return true }
+    for parameter in rn.cops.util.children(params.as_node()) {
+        if parameter.kind() == .MultiTargetNode { return false }
+        if cop.forwards_anonymous || !(parameter.kind() is .RestParameterNode | .KeywordRestParameterNode) { continue }
+        if rn.cops.util.parameter_name.of(parameter) is .Some(name) && name.is_empty() { return false }
+    }
+    true
+}
+
+/// What a block is given to.
+@derive(Copy)
+struct Call {
+    kind: CallKind
+    begin: u64
+    end: u64
+    /// The last argument.
+    last: Option<prism.Node>
+    /// The brackets around the arguments.
+    brackets: Option<(u64, u64)>
+}
+
+@derive(Copy, Eq)
+enum CallKind {
+    /// A `send`, a `super` with arguments, or `->`, which is `(send nil :lambda)`.
+    Send
+    /// `receiver[]`
+    Index
+    Zsuper
+}
+
+priv fn Call.of(node: prism.Node) -> Option<Call> {
+    if node.as_call_node() is .Some(call) {
+        let (begin, end) = rn.shapes.send_range(call)
+        let last = last_of(call.arguments())
+        if call.name().as_slice() == b"[]" && call.call_operator_loc().is_none() {
+            let selector = call.message_loc()?
+            return .Some(Call { kind: .Index, begin, end, last, brackets: .Some((selector.start(), selector.end())) })
+        }
+        let brackets: Option<(u64, u64)> = .None
+        if call.opening_loc() is .Some(opening) && call.closing_loc() is .Some(closing) && closing.as_slice() == b")" { brackets = .Some((opening.start(), closing.end())) }
+        return .Some(Call { kind: .Send, begin, end, last, brackets })
+    }
+    if node.as_super_node() is .Some(call) {
+        let end = call.keyword_loc().end()
+        if call.arguments() is .Some(arguments) { end = arguments.as_node().location().end() }
+        let brackets: Option<(u64, u64)> = .None
+        if call.lparen_loc() is .Some(opening) && call.rparen_loc() is .Some(closing) {
+            end = closing.end()
+            brackets = .Some((opening.start(), end))
+        }
+        return .Some(Call { kind: .Send, begin: call.keyword_loc().start(), end, last: last_of(call.arguments()), brackets })
+    }
+    if node.as_lambda_node() is .Some(lambda) {
+        return .Some(Call { kind: .Send, begin: lambda.operator_loc().start(), end: lambda.operator_loc().end(), last: .None, brackets: .None })
+    }
+    let keyword = node.as_forwarding_super_node()?.keyword_loc()
+    .Some(Call { kind: .Zsuper, begin: keyword.start(), end: keyword.end(), last: .None, brackets: .None })
+}
+
+priv fn last_of(arguments: Option<prism.ArgumentsNode>) -> Option<prism.Node> { arguments?.arguments().last() }
+
+priv fn correction(source: rn.source.SourceFile, def: prism.DefNode, block: Block, adds_parameter: bool) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let name = if block_parameter(def) is .Some(parameter) { block_name(parameter, source) } else { "block" }
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    corrector.remove(block.call.end, block.end)?
+    pass_block(mut corrector, source, block.call, def, name)?
+    if adds_parameter { take_block(mut corrector, source.raw, def, name)? }
+    .Ok(move corrector)
+}
+
+/// The name of `&name`, empty for a lone `&`.
+priv fn block_name(parameter: prism.Node, source: rn.source.SourceFile) -> str {
+    if parameter.as_block_parameter_node() is .Some(block) && block.name_loc() is .Some(name) { buffer_text(source, name.start(), name.end()) } else { "" }
+}
+
+/// The source as upstream's buffer has it.
+priv fn buffer_text(source: rn.source.SourceFile, begin: u64, end: u64) -> str {
+    let text: Vec<u8> = []
+    source.buffer_bytes(begin, end, mut text)
+    std.text.from_utf8_lossy(text)
+}
+
+/// `add_block_argument` for the call.
+priv fn pass_block(mut corrector: rn.corrector.Corrector, source: rn.source.SourceFile, call: Call, def: prism.DefNode, name: str) -> Result<(), rn.corrector.CorrectorError> {
+    if call.last is .Some(last) {
+        if Command.of(last) is .Some(command) {
+            corrector.replace(command.selector_end, command.first_begin, "(")?
+            corrector.insert_after(command.last.0, command.last.1, ")")?
+        }
+        return append(mut corrector, source.raw, last, name)
+    }
+    let arguments = if call.kind == .Zsuper { "${zsuper_arguments(def, source)}&${name}" } else { "&${name}" }
+    let text = if call.kind == .Index { "[${arguments}]" } else { "(${arguments})" }
+    match call.brackets {
+        .Some((begin, end)) => corrector.replace(begin, end, text)
+        .None => corrector.insert_after(call.begin, call.end, text)
+    }
+}
+
+/// `add_block_argument` for the method.
+priv fn take_block(mut corrector: rn.corrector.Corrector, raw: [u8], def: prism.DefNode, name: str) -> Result<(), rn.corrector.CorrectorError> {
+    if def.parameters() is .Some(params) {
+        let list = rn.cops.util.children(params.as_node())
+        let last = list[list.len() - 1]
+        return if last.kind() == .BlockParameterNode { .Ok(()) } else { append(mut corrector, raw, last, name) }
+    }
+    if def.lparen_loc() is .Some(opening) && def.rparen_loc() is .Some(closing) { return corrector.replace(opening.start(), closing.end(), "(&${name})") }
+    corrector.insert_after(def.name_loc().start(), def.name_loc().end(), "(&${name})")
+}
+
+/// `insert_argument`, after the last one and any comma.
+priv fn append(mut corrector: rn.corrector.Corrector, raw: [u8], last: prism.Node, name: str) -> Result<(), rn.corrector.CorrectorError> {
+    let end = last.location().end()
+    while end < raw.len() && raw[end] == ',' { end += 1 }
+    corrector.insert_after(last.location().start(), end, if raw[end - 1] == ',' { " &${name}" } else { ", &${name}" })
+}
+
+/// `build_new_arguments_for_zsuper`: the method's own arguments, each with a
+/// comma.
+priv fn zsuper_arguments(def: prism.DefNode, source: rn.source.SourceFile) -> str {
+    let text = ""
+    let .Some(params) = def.parameters() else { return text }
+    for parameter in rn.cops.util.children(params.as_node()) {
+        let range = parameter.location()
+        if parameter.as_optional_parameter_node() is .Some(optional) {
+            text.push("${buffer_text(source, range.start(), optional.name_loc().end())}, ")
+        } else if parameter.kind() is .RequiredParameterNode | .RestParameterNode | .KeywordRestParameterNode {
+            text.push("${buffer_text(source, range.start(), range.end())}, ")
+        } else if keyword_label(parameter) is .Some(label) {
+            // The location has the colon too.
+            let name = buffer_text(source, label.start(), label.end() - 1)
+            text.push("${name}: ${name}, ")
+        }
+    }
+    move text
+}
+
+priv fn keyword_label(parameter: prism.Node) -> Option<prism.Location> {
+    if parameter.as_required_keyword_parameter_node() is .Some(keyword) { return .Some(keyword.name_loc()) }
+    .Some(parameter.as_optional_keyword_parameter_node()?.name_loc())
+}
+
+/// A call with arguments but no parentheses, which it needs before another
+/// argument can follow it.
+@derive(Copy)
+struct Command {
+    selector_end: u64
+    first_begin: u64
+    last: (u64, u64)
+}
+
+/// `command_call?`
+priv fn Command.of(node: prism.Node) -> Option<Command> {
+    let call = node.as_call_node()?
+    if rn.shapes.literal_block(call).is_some() || call.is_attribute_write() || rn.cops.util.nil_methods.operator_method(call.name().as_slice()) { return .None }
+    if call.closing_loc() is .Some(closing) && closing.as_slice() == b")" { return .None }
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.is_empty() { return .None }
+    let last = arguments[arguments.len() - 1].location()
+    .Some(Command { selector_end: call.message_loc()?.end(), first_begin: arguments[0].location().start(), last: (last.start(), last.end()) })
+}

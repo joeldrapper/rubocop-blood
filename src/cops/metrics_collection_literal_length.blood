@@ -1,0 +1,93 @@
+namespace rn.cops.metrics_collection_literal_length
+
+pub const COP_NAME: str = "Metrics/CollectionLiteralLength"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.MetricsCollectionLiteralLength), notes: "0 diffs vs 1.92.3: spec corpus (6) and full spec-suite difftest --only (8); 5 repos own+default config (8); default repos + edge files at Max 0/1/2 x Ruby 2.7/3.4, Max 0 parser_prism, Max 0/1/2/3/250/1.5/-1/.inf/nil/\"3\" (bridged), LengthThreshold 1 and 0+Max 2 (ignored); edge shapes: rescue lists, implicit/splat arrays, keyword hashes, anonymous forwarding, patterns, Set[]/::Set[] incl. op-assign, csend/[]= and Hash[]/Array[] not counted" }
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let max: Option<f64> = match options.get("Max") {
+        .None => .None
+        .Some(.Int(count)) => .Some(count.to_f64())
+        .Some(.Float(count)) => .Some(count)
+        .Some(other) => return .Err("unsupported Max ${other.inspect()}")
+    }
+    .Ok(.MetricsCollectionLiteralLength(Box.new(Configured { max })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `Max`; `None` when absent (`Float.INFINITY`).
+    max: Option<f64>
+}
+
+/// Collections, and what may be a `Set[]`.
+const KINDS: [prism.Kind; 11] = [
+    .ArrayNode, .HashNode, .KeywordHashNode, .RescueNode, .CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode,
+    .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode,
+]
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let .Some(max) = cop.max else { return [] }
+    let nodes = file.nodes()
+    let long: Vec<u32> = []
+    for kind in KINDS {
+        for id in nodes.ids_of(kind) {
+            // Ruby's `Integer >= Float`: NaN compares false here too.
+            if length(nodes.node(id)) is .Some(count) && count.to_f64() >= max { long.push(id) }
+        }
+    }
+    // Of offenses that start together, the runner keeps the first.
+    std.slice.sort_u32(mut long)
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in long {
+        let (begin, end) = range(nodes.node(id))
+        let message = "Avoid hard coding large quantities of data in code. Prefer reading the data from an external source."
+        offenses.push(rn.offense.Offense { severity: .Refactor, ..rn.offense.Offense.new(COP_NAME, move message, begin, end) })
+    }
+    move offenses
+}
+
+/// The number of elements, if the node is a collection: Parser's `array` (a
+/// `rescue`'s list of exceptions is one), `hash` or `Set[]`.
+priv fn length(node: prism.Node) -> Option<u64> {
+    match node.kind() {
+        .ArrayNode => .Some(node.as_array_node()?.elements().len())
+        .HashNode => .Some(node.as_hash_node()?.elements().len())
+        .KeywordHashNode => .Some(node.as_keyword_hash_node()?.elements().len())
+        .RescueNode => {
+            let exceptions = node.as_rescue_node()?.exceptions()
+            if exceptions.is_empty() { .None } else { .Some(exceptions.len()) }
+        }
+        .CallNode => {
+            let call = node.as_call_node()?
+            if call.name().as_slice() != b"[]" || call.is_safe_navigation() { return .None }
+            let block_pass = call.block() is .Some(block) && block.kind() == .BlockArgumentNode
+            set_length(call.receiver()?, call.arguments(), block_pass)
+        }
+        _ => {
+            // `Set.[] += x` reads an empty `Set.[]`.
+            let target = rn.cops.util.attribute_target.attribute_target(node)?
+            if target.name != b"[]" || target.safe_navigation { return .None }
+            set_length(target.receiver?, target.arguments, target.block.is_some())
+        }
+    }
+}
+
+/// The arguments of a `[]` on `(const {cbase nil?} :Set)`.
+priv fn set_length(receiver: prism.Node, arguments: Option<prism.ArgumentsNode>, block_pass: bool) -> Option<u64> {
+    if !rn.shapes.is_global_const(receiver, [b"Set"]) { return .None }
+    let count: u64 = if block_pass { 1 } else { 0 }
+    if arguments is .Some(arguments) { count += arguments.arguments().len() }
+    .Some(count)
+}
+
+/// Parser's range for a node with a [length].
+priv fn range(node: prism.Node) -> (u64, u64) {
+    let range = node.location()
+    if node.as_call_node() is .Some(call) { return rn.shapes.send_range(call) }
+    if rn.cops.util.attribute_target.attribute_target(node) is .Some(target) { return (range.start(), target.end) }
+    if node.as_rescue_node() is .Some(clause) && clause.exceptions().first() is .Some(first) && clause.exceptions().last() is .Some(last) {
+        return (first.location().start(), last.location().end())
+    }
+    (range.start(), range.end())
+}

@@ -1,0 +1,122 @@
+namespace rn.cops.style_collection_querying
+
+pub const COP_NAME: str = "Style/CollectionQuerying"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleCollectionQuerying), notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g03, 21 offenses), 10 corpus dirs (146 offenses), ActiveSupportExtensionsEnabled variant on default repos, edge fixtures (block/numblock/itblock/block-pass/anonymous &, csend, receiver_of_call? parents incl. op-asgn/mlhs/args quirk, signed ints under whitequark and parser_prism, leading-dot/CRLF removal, Ruby 2.7/3.4, ISO-8859-1 and Shift_JIS LF/CRLF)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleCollectionQuerying(Box.new(Configured {
+        active_support: config.is_on_for_all_cops("ActiveSupportExtensionsEnabled"),
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    active_support: bool
+    /// Whether spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in file.nodes().calls() {
+        if cop.check(file, id, call) is .Some(offense) { offenses.push(offense) }
+    }
+    move offenses
+}
+
+priv fn Configured.check(cop: Configured, file: rn.cops.FileContext, id: u32, call: prism.CallNode) -> Option<rn.offense.Offense> needs { std.sys.Env } {
+    let query = query_of(call, cop.whitequark)?
+    let count = call.receiver()?.as_call_node()?
+    if count.name().as_slice() != b"count" || count.receiver().is_none() || count.arguments().is_some() { return .None }
+    // A block of either kind, `{ ... }` or `&blk`.
+    let replacement = replacement(query, count.block().is_some())?
+    if query == .Many && !cop.active_support { return .None }
+    let negated = replacement == "!empty?"
+    if negated && is_receiver_of_call(file, id, call) { return .None }
+
+    let selector = count.message_loc()?
+    let end = rn.shapes.send_range(call).1
+    // `removal_range`: the comparison with the space before it.
+    let operator = match call.call_operator_loc() {
+        .Some(dot) => dot.start()
+        .None => call.message_loc()?.start()
+    }
+    let compared = rn.cops.util.range_help.space_left(file.source.raw, operator)
+    let offense = rn.offense.Offense.new(COP_NAME, "Use `${replacement}` instead.", selector.start(), end)
+    if !negated {
+        return .Some((move offense).corrected_by([rn.offense.Edit.replace(selector.start(), selector.end(), std.bytes.of_str(replacement)), rn.offense.Edit.remove(compared, end)]))
+    }
+    let (count_begin, count_end) = rn.shapes.send_range(count)
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = corrector.insert_before(count_begin, count_end, b"!")
+    let _ = corrector.replace(selector.start(), selector.end(), b"empty?")
+    let _ = corrector.remove(compared, end)
+    .Some((move offense).corrected_with(move corrector))
+}
+
+/// What a comparison asks about the number of elements.
+@derive(Copy, Eq)
+enum Query {
+    Any
+    None
+    One
+    Many
+}
+
+priv fn query_of(call: prism.CallNode, whitequark: bool) -> Option<Query> {
+    let name = call.name().as_slice()
+    let is_predicate = name == b"positive?" || name == b"zero?"
+    if !is_predicate && name != b">" && name != b"!=" && name != b"==" || call.is_safe_navigation() { return .None }
+    if is_predicate {
+        if rn.shapes.has_parser_args(call) { return .None }
+        return if name == b"positive?" { .Some(Query.Any) } else { .Some(Query.None) }
+    }
+    match rn.cops.util.integer.literal(rn.cops.util.arguments.only(call)?, whitequark)? {
+        0 => if name == b"==" { .Some(Query.None) } else { .Some(Query.Any) }
+        1 if name == b"==" => .Some(Query.One)
+        1 if name == b">" => .Some(Query.Many)
+        _ => .None
+    }
+}
+
+/// `REPLACEMENTS` when `count` has a block, else `NO_BLOCK_REPLACEMENTS`.
+priv fn replacement(query: Query, block: bool) -> Option<str> {
+    match query {
+        .Any => if block { .Some("any?") } else { .Some("!empty?") }
+        .None => if block { .Some("none?") } else { .Some("empty?") }
+        .One => if block { .Some("one?") } else { .None }
+        .Many => if block { .Some("many?") } else { .None }
+    }
+}
+
+/// `receiver_of_call?`: whether a method is called on the comparison with a dot,
+/// where a `!` would apply to that call.
+priv fn is_receiver_of_call(file: rn.cops.FileContext, id: u32, call: prism.CallNode) -> bool needs { std.sys.Env } {
+    // The Parser parent of a call with a literal block is that `block`.
+    if rn.shapes.literal_block(call).is_some() { return false }
+    let nodes = file.nodes()
+    let .Some(parent) = nodes.parent(id) else { return false }
+    if nodes.kind(parent) == .ArgumentsNode { return is_repeated_argument(file, parent, call) }
+    let node = nodes.node(parent)
+    // The receiver comes right after its call.
+    let is_receiver = id == parent + 1
+    if node.as_call_node() is .Some(outer) { return is_receiver && outer.receiver().is_some() && outer.call_operator_loc().is_some() }
+    if node.kind() == .CallTargetNode { return is_receiver }
+    rn.cops.util.attribute_write.any(node) is .Some(write) && is_receiver && write.operator.is_some()
+}
+
+/// Whether the call is an argument of one with a receiver equal to it: upstream
+/// compares `parent.receiver == node` by structure.
+priv fn is_repeated_argument(file: rn.cops.FileContext, arguments: u32, call: prism.CallNode) -> bool needs { std.sys.Env } {
+    let .Some(outer) = file.nodes().parent_node(arguments) else { return false }
+    let .Some(outer) = outer.as_call_node() else { return false }
+    if outer.call_operator_loc().is_none() { return false }
+    let .Some(receiver) = outer.receiver() else { return false }
+    if rn.cops.util.quick_compare.differ(receiver, call.as_node()) { return false }
+    let eq = rn.cops.util.parser_eq.ParserEq { legacy_static_regexp: false, numblock: true, ..rn.cops.util.parser_eq.ParserEq.for_file(file) }
+    eq.sexp(receiver) == eq.sexp(call.as_node())
+}

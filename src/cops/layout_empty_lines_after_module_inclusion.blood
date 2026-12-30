@@ -1,0 +1,172 @@
+namespace rn.cops.layout_empty_lines_after_module_inclusion
+
+pub const COP_NAME: str = "Layout/EmptyLinesAfterModuleInclusion"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: .Some(.LayoutEmptyLinesAfterModuleInclusion), status: .Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (27 offenses), 5 default repos (255), an `Enabled: true` variant and 41 edge-case files (83; CRLF, BOM, heredocs, directives, odd Parser parents, upstream's `NoMethodError`s)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutEmptyLinesAfterModuleInclusion(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer } {
+    let nodes = file.nodes()
+    let candidates: Vec<Candidate> = []
+    for (id, call) in nodes.calls_to([b"include", b"extend", b"prepend"]) {
+        if !is_inclusion(call) || call.receiver().is_some() || !rn.shapes.has_parser_args(call) { continue }
+        match right_sibling(id, nodes) {
+            .Nothing => {}
+            .Node(next) => { if !is_inclusion_statement(next) { candidates.push(Candidate { id, raises: .None }) } }
+            .MethodName => candidates.push(Candidate { id, raises: .Some("undefined method `send_type?' for an instance of Symbol") })
+            .NoParent => candidates.push(Candidate { id, raises: .Some("undefined method `type?' for nil") })
+        }
+    }
+    if candidates.is_empty() { return [] }
+
+    let lines = Lines { count: rn.cops.util.processed_lines_len(file), comments: rn.directives.comments.comments(file.parse), heredoc_ends: heredoc_ends(nodes, file.source) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for candidate in candidates {
+        let .Some(call) = nodes.node(candidate.id).as_call_node() else { continue }
+        if lines.check(call, candidate.raises, file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// A call that needs an empty line after it, or that upstream raises on once
+/// it finds none there.
+struct Candidate {
+    id: u32
+    raises: Option<str>
+}
+
+/// A `send` of one of `MODULE_INCLUSION_METHODS`, as `allowed_method?` asks.
+priv fn is_inclusion(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    (name == b"include" || name == b"extend" || name == b"prepend") && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none()
+}
+
+/// What comes after a call among the children of its parent in Parser's tree.
+@derive(Copy)
+enum Sibling {
+    /// Nothing, or upstream has returned early for a `send`, `array` or block as
+    /// parent.
+    Nothing
+    /// A Prism node; the statements of a body if it has several.
+    Node(prism.Node)
+    /// The name of the method that the call is the receiver of, a Symbol.
+    MethodName
+    /// The call is the whole program.
+    NoParent
+}
+
+priv fn right_sibling(id: u32, nodes: rn.cops.nodes.NodeIndex) -> Sibling {
+    let .Some(parent) = nodes.parent_node(id) else { return .Nothing }
+    match parent.kind() {
+        .StatementsNode => {
+            let is_program = nodes.parent_node(parent.index()) is .Some(above) && above.kind() == .ProgramNode
+            if is_program && id == parent.index() + 1 && nodes.end(id) == parent.end() { .NoParent } else { next_child(id, parent, nodes) }
+        }
+        .ArgumentsNode => next_argument(id, parent, nodes)
+        .AssocNode | .CaseNode | .CaseMatchNode | .ClassNode | .FlipFlopNode | .ForNode | .MatchPredicateNode | .MatchRequiredNode | .RangeNode | .SingletonClassNode | .UntilNode | .WhenNode | .WhileNode => next_child(id, parent, nodes)
+        .CallNode | .CallTargetNode | .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode => {
+            // The first child is the receiver; another is an assigned value.
+            if id == parent.index() + 1 && rn.cops.layout_closing_heredoc_indentation.is_csend(parent) { .MethodName } else { .Nothing }
+        }
+        .ConstantPathNode | .ConstantPathTargetNode => .MethodName
+        // `def (include Foo).bar`
+        .ParenthesesNode => if nodes.parent_node(parent.index()) is .Some(above) && above.kind() == .DefNode { .MethodName } else { .Nothing }
+        _ => .Nothing
+    }
+}
+
+priv fn next_child(id: u32, parent: prism.Node, nodes: rn.cops.nodes.NodeIndex) -> Sibling {
+    if nodes.end(id) == parent.end() { return .Nothing }
+    let next = nodes.node(nodes.end(id))
+    if next.as_statements_node() is .Some(body) && body.body().len() == 1 { return .Node(body.body().at(0)) }
+    .Node(next)
+}
+
+/// The next argument, or the `&block` after the last.
+priv fn next_argument(id: u32, arguments: prism.Node, nodes: rn.cops.nodes.NodeIndex) -> Sibling {
+    let .Some(call) = nodes.parent_node(arguments.index()) else { return .Nothing }
+    let has_siblings = match call.kind() {
+        .CallNode => rn.cops.layout_closing_heredoc_indentation.is_csend(call)
+        .SuperNode | .YieldNode | .ReturnNode | .NextNode | .BreakNode => true
+        _ => false
+    }
+    if !has_siblings { return .Nothing }
+    if nodes.end(id) != arguments.end() { return next_child(id, arguments, nodes) }
+    if arguments.end() == call.end() { return .Nothing }
+    let block = nodes.node(arguments.end())
+    if block.kind() == .BlockArgumentNode { .Node(block) } else { .Nothing }
+}
+
+/// `allowed_method?`, which looks into a modifier.
+priv fn is_inclusion_statement(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) { return is_inclusion(call) }
+    let .Some(conditional) = rn.cops.layout_condition_position.conditional(node) else { return false }
+    if !conditional.is_modifier() { return false }
+    let .Some(body) = conditional.body else { return false }
+    body.body().len() == 1 && body.body().at(0).as_call_node() is .Some(call) && is_inclusion(call)
+}
+
+/// `heredoc_end_lines`: the last line of the heredocs that open on a line.
+priv fn heredoc_ends(nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile) -> Map<u64, u64> {
+    let ends: Map<u64, u64> = Map.new()
+    for id in nodes.ids_of_any(rn.cops.util.heredoc.KINDS) {
+        let .Some(heredoc) = rn.cops.util.heredoc.heredoc(nodes.node(id)) else { continue }
+        let line = rn.cops.util.line0(source, heredoc.opening.start())
+        let end = rn.cops.util.line0(source, heredoc.closing.start())
+        let _ = ends.insert(line, std.num.max(ends.get_cloned(line) ?? 0, end))
+    }
+    move ends
+}
+
+/// The lines of a file, all 0-based.
+struct Lines {
+    /// `processed_source.lines.size`
+    count: u64
+    comments: Vec<rn.directives.comments.Comment>
+    heredoc_ends: Map<u64, u64>
+}
+
+priv fn Lines.check(lines: Lines, call: prism.CallNode, raises: Option<str>, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let source = file.source
+    let (begin, end) = rn.shapes.send_range(call)
+    // `last_line_with_heredocs`
+    let last = rn.cops.util.line0(source, end)
+    last = std.num.max(last, lines.heredoc_ends.get_cloned(last) ?? 0)
+    if lines.is_empty(last + 1, source) { return .None }
+    let directive = lines.enable_directive_end(last + 1, source)
+    if directive.is_some() && lines.is_empty(last + 2, source) { return .None }
+
+    if raises is .Some(message) {
+        let (line, column) = source.line_index().line_col(begin)
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: message.clone() })
+        return .None
+    }
+    let at = directive ?? rn.cops.util.line_end_of(source.raw, source.line_index().line_start(last))
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.insert_after(at, at, "\n")
+    .Some(rn.offense.Offense.new(COP_NAME, "Add an empty line after module inclusion.", begin, end).corrected_with(move corrector))
+}
+
+/// `line_empty?`, which a line past the end is.
+priv fn Lines.is_empty(lines: Lines, line: u64, source: rn.source.SourceFile) -> bool {
+    line >= lines.count || rn.cops.util.is_blank(rn.cops.util.line_at(source, line))
+}
+
+/// The end of the comment that starts on a line, if it is a directive that
+/// enables cops (`enable_directive_comment?`).
+priv fn Lines.enable_directive_end(lines: Lines, line: u64, source: rn.source.SourceFile) -> Option<u64> {
+    let index = source.line_index()
+    let i = std.slice.partition_point(lines.comments, { comment => index.line_of(comment.begin) < line })
+    if i == lines.comments.len() || index.line_of(lines.comments[i].begin) != line { return .None }
+    let comment = lines.comments[i]
+    let text = std.bytes.of_str(source.text(comment.begin, comment.end))
+    if rn.directives.directive.DirectiveComment.new(.Some(comment), move text, line.to_i64() + 1).enabled() { .Some(comment.end) } else { .None }
+}

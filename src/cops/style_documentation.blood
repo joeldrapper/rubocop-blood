@@ -1,0 +1,360 @@
+namespace rn.cops.style_documentation
+
+pub const COP_NAME: str = "Style/Documentation"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleDocumentation), notes: "Parser comment association rebuilt on Prism. Verified 0 diffs: spec corpus, 5 repos src + default; AllowedConstants (plain and non-ASCII names; namespaced names, which never match the short name upstream either), Style/CommentAnnotation Keywords (custom, empty, non-ASCII), AllCops Preview (--preview and Preview: true disable it, an explicit Enabled: true keeps it), default/replaced/merged/empty Exclude and spec/test Include, at TargetRubyVersion 2.7 (Parser) and 3.4 (Prism); edge cases (:nodoc: and :nodoc: all, annotations, magic and directive comments, namespaces, include-only, constants-only, private_constant, Struct.new/Class.new, class << self, heredocs, CRLF, ISO-8859-1 names and comments). UseProjectIndex goes to the bridge; names it cannot qualify (`class (A)::B`) give upstream's cop error" }
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    // With the project index, upstream also asks other files
+    // (`documented_elsewhere?`).
+    if config.is_on_for_all_cops("UseProjectIndex") { return .Err("AllCops: UseProjectIndex") }
+    let allowed_constants = rn.cops.mixins.documentation_comment.names(options, "AllowedConstants")?
+    let patterns = rn.cops.mixins.documentation_comment.Patterns.configure(config)?
+    .Ok(.StyleDocumentation(Box.new(Configured.new(move allowed_constants, patterns, config.parser_engine() == "parser_whitequark"))))
+}
+
+pub struct Configured {
+    allowed_constants: Vec<str>
+    patterns: rn.cops.mixins.documentation_comment.Patterns
+    /// The Parser gem parses the file. To its lexer, a name that starts with a
+    /// non-ASCII letter is not a constant.
+    parser_gem: bool
+    /// `nodoc?`, and the same with `require_all`.
+    nodoc: rx.Regex
+    nodoc_all: rx.Regex
+}
+
+fn Configured.new(move allowed_constants: Vec<str>, patterns: rn.cops.mixins.documentation_comment.Patterns, parser_gem: bool) -> Configured needs { rx.Cache } {
+    Configured {
+        allowed_constants, patterns, parser_gem
+        nodoc: rx.raw("^#[ \\t\\n\\x0B\\x0C\\r]*:nodoc:")
+        // `"\s+all\s*$"` is a double-quoted string, whose `\s` is a space.
+        nodoc_all: rx.raw("^#[ \\t\\n\\x0B\\x0C\\r]*:nodoc: +all *$")
+    }
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    let nodes = file.nodes()
+    if nodes.ids_of(.ClassNode).is_empty() && nodes.ids_of(.ModuleNode).is_empty() { return [] }
+    let (offenses, raised) = if file.force_tree.len() > 0 {
+        cop.check(file.force_tree, file.parse, file.source)
+    } else {
+        cop.check(rn.cops.mixins.variable_force.Tree.for_file(file), file.parse, file.source)
+    }
+    for error in raised {
+        let (line, column) = file.source.line_index().line_col(error.at)
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `namespace' for an instance of RuboCop::AST::${error.class}" })
+    }
+    move offenses
+}
+
+/// Where upstream raises: the start of the class or module, and the
+/// `RuboCop::AST` class of the node it asks for a `namespace`.
+struct Raised { at: u64, class: str }
+
+fn Configured.check(cop: Configured, tree: rn.cops.mixins.variable_force.Tree, parse: prism.Tree, source: rn.source.SourceFile) -> (Vec<rn.offense.Offense>, Vec<Raised>) needs { rx.Cache } {
+    let code = Code { tree, source, parser_gem: cop.parser_gem }
+    let candidates: Vec<u64> = []
+    for n in 1..tree.len() { if cop.wants_documentation(code, n) { candidates.push(n) } }
+    if candidates.is_empty() { return ([], []) }
+
+    let comments = rn.cops.mixins.documentation_comment.Comments.associate(cop.patterns, tree, parse, source)
+    let has_nodoc = std.bytes.find(source.raw, 0, source.raw.len(), b":nodoc:") < source.raw.len()
+    let offenses: Vec<rn.offense.Offense> = []
+    let raised: Vec<Raised> = []
+    for n in candidates {
+        if comments.document(n) || has_nodoc && cop.is_nodoc(code, comments, n) { continue }
+        let .Some(name) = code.constant_path(n) else { continue }
+        let (begin, _) = tree.range(n)
+        match code.identifier(n) {
+            .Ok(identifier) => {
+                let keyword = if tree.kind(n) == .Class { "class" } else { "module" }
+                let message = "Missing top-level documentation comment for `${keyword} ${identifier}`."
+                offenses.push(rn.offense.Offense.new(COP_NAME, move message, begin, name.location().end()))
+            }
+            .Err(class) => raised.push(Raised { at: begin, class })
+        }
+    }
+    (move offenses, move raised)
+}
+
+/// Whether `check` reports `n` unless a comment says otherwise.
+priv fn Configured.wants_documentation(cop: Configured, code: Code, n: u64) -> bool {
+    let body = match code.tree.kind(n) {
+        .Class => {
+            let body = code.tree.child(n, 2)
+            if body.is_none() { return false }
+            body
+        }
+        .Module => code.tree.child(n, 1)
+        _ => return false
+    }
+    if body is .Some(body) && (code.is_namespace(body) || code.only_includes(body)) { return false }
+    !cop.allows(code, n)
+}
+
+/// `constant_allowed?`.
+priv fn Configured.allows(cop: Configured, code: Code, n: u64) -> bool {
+    if cop.allowed_constants.is_empty() { return false }
+    let .Some(path) = code.constant_path(n) else { return false }
+    let .Some(name) = short_name(path) else { return false }
+    cop.allowed_constants.contains(code.source.decode_bytes(name))
+}
+
+/// The name of a constant, without its scope.
+priv fn short_name(node: prism.Node) -> Option<[u8]> {
+    if node.as_constant_read_node() is .Some(constant) { return .Some(constant.name().as_slice()) }
+    .Some(node.as_constant_path_node()?.name()?.as_slice())
+}
+
+/// `nodoc_self_or_outer_module?`.
+priv fn Configured.is_nodoc(cop: Configured, code: Code, comments: rn.cops.mixins.documentation_comment.Comments, n: u64) -> bool needs { rx.Cache } {
+    if cop.has_nodoc_comment(code, comments, n) { return true }
+    // `compact_namespace?`.
+    if code.constant_path(n) is .Some(path) && path.kind() == .ConstantReadNode { return false }
+    code.outer_module(n) is .Some(outer) && cop.has_nodoc_comment(code, comments, outer)
+}
+
+/// `nodoc_comment?`: whether a `:nodoc:` follows `node` on its line, or a
+/// `:nodoc: all` a node around it. Upstream looks among the comments of the
+/// first child.
+priv fn Configured.has_nodoc_comment(cop: Configured, code: Code, comments: rn.cops.mixins.documentation_comment.Comments, node: u64) -> bool needs { rx.Cache } {
+    let tree = code.tree
+    let at: Option<u64> = .Some(node)
+    while at is .Some(n) {
+        if tree.child(n, 0) is .Some(first) {
+            let pattern = if n == node { cop.nodoc } else { cop.nodoc_all }
+            if comments.first(first) is .Some(comment)
+                && comments.line(comment) == comments.source.line_index().line_of(tree.range(n).0)
+                && pattern.is_match(comments.text(comment)) { return true }
+        } else if !is_named_first(tree.kind(n)) {
+            return false
+        }
+        at = tree.parent(n)
+    }
+    false
+}
+
+/// Whether the first child of a node of this kind is a name, which has no
+/// comments. Upstream gives up at a `nil`.
+priv fn is_named_first(kind: rn.cops.mixins.variable_force.Kind) -> bool {
+    kind is .Def | .Lvasgn | .Ivasgn | .Cvasgn | .Gvasgn | .Optarg | .Kwoptarg
+}
+
+/// The file as the Parser gem has it.
+@derive(Copy)
+struct Code {
+    tree: view rn.cops.mixins.variable_force.Tree
+    source: view rn.source.SourceFile
+    parser_gem: bool
+}
+
+/// The `identifier` of a class or module.
+priv fn Code.constant_path(code: Code, n: u64) -> Option<prism.Node> {
+    let node = code.tree.prism(n)?
+    if node.as_class_node() is .Some(class) { return .Some(class.constant_path()) }
+    .Some(node.as_module_node()?.constant_path())
+}
+
+// ---- bodies ----
+
+/// `namespace?`: a body of nothing but constants.
+priv fn Code.is_namespace(code: Code, body: u64) -> bool {
+    if code.tree.kind(body) != .Begin { return code.declares_constant(body) }
+    let child = body + 1
+    while child < code.tree.end(body) {
+        if !code.declares_constant(child) && !code.sets_visibility(child) { return false }
+        child = code.tree.end(child)
+    }
+    true
+}
+
+/// `constant_definition?`: `{class module casgn}`.
+priv fn Code.declares_constant(code: Code, n: u64) -> bool {
+    match code.tree.kind(n) {
+        .Class | .Module => true
+        .Casgn => code.is_constant_name(code.tree.name(n))
+        _ => false
+    }
+}
+
+priv fn Code.is_constant_name(code: Code, name: [u8]) -> bool { !(code.parser_gem && name.len() > 0 && name[0] >= 0x80) }
+
+/// `constant_visibility_declaration?`:
+/// `(send nil? {:public_constant :private_constant} ({sym str} _))`.
+priv fn Code.sets_visibility(code: Code, n: u64) -> bool {
+    let .Some(argument) = code.argument_of(n, [b"public_constant", b"private_constant"]) else { return false }
+    let .Some(node) = code.tree.prism(argument) else { return false }
+    match node.kind() {
+        .SymbolNode => ast_class(node) == "SymbolNode"
+        .StringNode => ast_class(node) == "StrNode"
+        .SourceFileNode => true
+        _ => false
+    }
+}
+
+/// `include_statement?`: `(send nil? {:include :extend :prepend} const)`.
+priv fn Code.is_include(code: Code, n: u64) -> bool {
+    code.argument_of(n, [b"include", b"extend", b"prepend"]) is .Some(argument) && code.is_const(argument)
+}
+
+/// The argument of a call without a receiver to one of `methods`, if that is its
+/// only one.
+priv fn Code.argument_of(code: Code, n: u64, methods: [[u8]]) -> Option<u64> {
+    let tree = code.tree
+    if tree.kind(n) != .Send || tree.slots(n) != 3 || !methods.any({ method => method == tree.name(n) }) || tree.child(n, 0).is_some() { return .None }
+    tree.child(n, 2)
+}
+
+/// Whether `n` is a `const`. `__ENCODING__` is `Encoding::UTF_8`.
+priv fn Code.is_const(code: Code, n: u64) -> bool {
+    if code.tree.kind(n) != .Other { return false }
+    let .Some(node) = code.tree.prism(n) else { return false }
+    node.kind() == .SourceEncodingNode || short_name(node) is .Some(name) && code.is_constant_name(name)
+}
+
+/// `include_statement_only?`, which is also true of a node without children,
+/// and of one whose children are all nodes for which it is true.
+priv fn Code.only_includes(code: Code, n: u64) -> bool {
+    let tree = code.tree
+    if code.is_include(n) { return true }
+    if tree.slots(n) == 0 { return tree.kind(n) != .Other || tree.is_childless(n) || is_empty_regexp_or_jump(tree.prism(n)) }
+    if tree.kind(n) == .Other && !has_only_nodes(tree.prism(n)) { return false }
+    let nodes: u64 = 0
+    let child = n + 1
+    while child < tree.end(n) {
+        if tree.slot(child) != nodes || !code.only_includes(child) { return false }
+        nodes += 1
+        child = tree.end(child)
+    }
+    nodes == tree.slots(n) && !(prism_kind(tree.prism(n)) is .Some(.RangeNode | .FlipFlopNode) && nodes < 2)
+}
+
+priv fn prism_kind(node: Option<prism.Node>) -> Option<prism.Kind> { .Some(node?.kind()) }
+
+/// Whether `node` is a jump without a value, or an empty regexp, whose
+/// `regopt` has no children unless it has options.
+priv fn is_empty_regexp_or_jump(node: Option<prism.Node>) -> bool {
+    let .Some(node) = node else { return true }
+    match node.kind() {
+        .ReturnNode | .BreakNode | .NextNode => true
+        .RegularExpressionNode => node.as_regular_expression_node() is .Some(regexp) && regexp.content_loc().as_slice().is_empty() && regexp.closing_loc().as_slice().len() == 1
+        _ => false
+    }
+}
+
+/// Whether Parser's node has no values among its children.
+priv fn has_only_nodes(node: Option<prism.Node>) -> bool {
+    let .Some(node) = node else { return true }
+    match node.kind() {
+        .AssocNode | .AssocSplatNode | .DefinedNode | .PreExecutionNode | .PostExecutionNode | .RangeNode | .FlipFlopNode => true
+        .ReturnNode | .BreakNode | .NextNode => true
+        .InterpolatedStringNode | .InterpolatedXStringNode | .InterpolatedSymbolNode => true
+        // The `regopt` has the options.
+        .InterpolatedRegularExpressionNode => node.as_interpolated_regular_expression_node() is .Some(regexp) && regexp.closing_loc().as_slice().len() == 1
+        _ => false
+    }
+}
+
+// ---- names ----
+
+/// `outer_module`: the first `(const (const nil? _) _)` in `n`.
+priv fn Code.outer_module(code: Code, n: u64) -> Option<u64> {
+    for at in n..code.tree.end(n) {
+        if !code.is_const(at) { continue }
+        if prism_kind(code.tree.prism(at)) is .Some(.SourceEncodingNode) { return .Some(at) }
+        if code.tree.child(at, 0) is .Some(scope_of) && code.is_const(scope_of) && prism_kind(code.tree.prism(scope_of)) is .Some(.ConstantReadNode) { return .Some(at) }
+    }
+    .None
+}
+
+/// `identifier`: the names of the classes and modules from the outermost to
+/// `n`. The error is the class of a node upstream asks for a `namespace` it does
+/// not have.
+priv fn Code.identifier(code: Code, n: u64) -> Result<str, str> {
+    let around: Vec<prism.Node> = []
+    let at: Option<u64> = .Some(n)
+    while at is .Some(node) {
+        if code.constant_path(node) is .Some(path) { around.push(path) }
+        at = code.tree.parent(node)
+    }
+    around.reverse()
+    let parts: Vec<str> = []
+    for path in around { code.qualify(path, mut parts)? }
+    let identifier = std.text.join(parts, "::")
+    // `.sub('::::', '::')`.
+    match (try identifier.find("::::")) {
+        .Ok(extra) => .Ok("${identifier[..extra]}${identifier[extra + 2..]}")
+        .Err(_) => .Ok(move identifier)
+    }
+}
+
+/// `qualify_const`, appended to `parts`.
+priv fn Code.qualify(code: Code, node: prism.Node, mut parts: Vec<str>) -> Result<(), str> {
+    if node.kind() == .SourceEncodingNode {
+        parts.push("Encoding")
+        parts.push("UTF_8")
+        return .Ok(())
+    }
+    if node.as_constant_path_node() is .Some(path) {
+        match path.parent() {
+            .None => parts.push("::")
+            .Some(outer) => {
+                let name = short_name(outer)
+                if outer.kind() == .SourceEncodingNode || name is .Some(name) && code.is_constant_name(name) {
+                    code.qualify(outer, mut parts)?
+                } else if name.is_some() || is_quoted(outer) {
+                    parts.push(code.source.decode_bytes(outer.location().as_slice()))
+                } else {
+                    return .Err(ast_class(outer))
+                }
+            }
+        }
+    }
+    if short_name(node) is .Some(name) { parts.push(code.source.decode_bytes(name)) }
+    .Ok(())
+}
+
+/// `node.type?(:cbase, :self, :call) || node.variable?`: what `qualify_const`
+/// takes the source of.
+priv fn is_quoted(node: prism.Node) -> bool {
+    match node.kind() {
+        .SelfNode | .LocalVariableReadNode | .ItLocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode => true
+        .CallNode => node.as_call_node() is .Some(call) && rn.shapes.literal_block(call).is_none()
+        _ => false
+    }
+}
+
+/// The `RuboCop::AST` class of Parser's node (`Builder::NODE_MAP`).
+priv fn ast_class(node: prism.Node) -> str {
+    match node.kind() {
+        .IntegerNode | .SourceLineNode => "IntNode"
+        .FloatNode => "FloatNode"
+        .RationalNode => "RationalNode"
+        .ImaginaryNode => "ComplexNode"
+        .StringNode => if node.as_string_node() is .Some(string) && !rn.cops.util.parser_literal.is_str(string) { "DstrNode" } else { "StrNode" }
+        .SourceFileNode | .XStringNode | .InterpolatedXStringNode => "StrNode"
+        .InterpolatedStringNode => "DstrNode"
+        .SymbolNode => if node.as_symbol_node() is .Some(symbol) && rn.cops.util.parser_literal.is_dsym(symbol) { "Node" } else { "SymbolNode" }
+        .RegularExpressionNode | .InterpolatedRegularExpressionNode => "RegexpNode"
+        .ArrayNode => "ArrayNode"
+        .HashNode => "HashNode"
+        .CallNode | .LambdaNode => "BlockNode"
+        .SuperNode => if node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode { "BlockNode" } else { "SuperNode" }
+        .ForwardingSuperNode => if node.as_forwarding_super_node() is .Some(call) && call.block().is_some() { "BlockNode" } else { "SuperNode" }
+        .DefinedNode => "DefinedNode"
+        .BeginNode => "KeywordBeginNode"
+        .IfNode | .UnlessNode => "IfNode"
+        .CaseNode => "CaseNode"
+        .CaseMatchNode => "CaseMatchNode"
+        .WhileNode => "WhileNode"
+        .UntilNode => "UntilNode"
+        .ForNode => "ForNode"
+        .DefNode => "DefNode"
+        .ClassNode => "ClassNode"
+        .ModuleNode => "ModuleNode"
+        .SingletonClassNode => "SelfClassNode"
+        _ => "Node"
+    }
+}

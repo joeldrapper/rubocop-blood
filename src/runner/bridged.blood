@@ -1,0 +1,161 @@
+/// Runs cops on a file in the Ruby bridge.
+namespace rn.runner.bridged
+
+/// What a Ruby worker made of a file.
+pub struct Answer {
+    found: rn.runner.native.Found
+    /// Upstream's parser accepts the file, when the worker could say.
+    valid: Option<bool> = .None
+    /// The Ruby a plugin made of the file.
+    processed: Option<rn.bridge.pool.ProcessedRuby> = .None
+    /// An exception upstream's Commissioner does not rescue: it ends
+    /// upstream's run (`CLI#run` prints it and exits 2).
+    crash: Option<rn.runner.fatal.Fatal> = .None
+}
+
+/// What a thread has told the bridge's workers of already.
+pub struct Registered {
+    documents: Map<u64, rn.bridge.pool.ConfigDoc> = Map.new()
+    /// By configuration and cop names.
+    sets: Map<str, rn.bridge.pool.CopSet> = Map.new()
+}
+
+/// Runs `team` on `source`. With `corrected` (a native cop corrected
+/// something), the worker skips the cops that don't correct.
+pub fn investigate(context: rn.runner.inspect.RunContext, mut registered: Registered, plan: rn.runner.selection.ConfigPlan, path: str, source: rn.source.SourceFile, team: [rn.runner.native.Member], directives: Option<view rn.directives.comment_config.CommentConfig>, corrected: bool) -> Answer needs { rn.runner.Inspecting } {
+    let set = registered.set(context, plan, team)
+    if !registered.documents.contains(plan.id) { registered.documents.insert(plan.id, plan.document()) }
+    let answer = Answer { found: rn.runner.native.Found { printed: context.printed() } }
+    let (.Some(config), .Some(cops)) = (registered.documents.get_view(plan.id), registered.sets.get_view(set)) else { return answer }
+    let ranges = std.json.Value.Null
+    let request = rn.bridge.pool.Request { path, source: source.raw, config, cops, skip_others: corrected }
+    if directives is .Some(comments) && !context.ignore_disable_comments {
+        ranges = disabled_ranges(comments)
+        request.disabled = .Some(ranges)
+    }
+    let result = context.pool.inspect(request)
+    if result.crash is .Some(message) {
+        answer.crash = .Some(if result.crash_rubocop_error { rn.runner.fatal.Fatal.error(message) } else { rn.runner.fatal.Fatal { message: message.clone() } })
+        return answer
+    }
+    if result.failure is .Some(failure) && failure.starts_with("SystemStackError") {
+        answer.crash = .Some(rn.runner.fatal.Fatal.stack_overflow())
+        return answer
+    }
+    print_problems(result, rn.runner.report.shown_path(path), mut answer.found.printed)
+    let rn.bridge.pool.FileResult { offenses, correctors, processed, valid, .. } = move result
+    answer.valid = valid
+    answer.processed = move processed
+    for each in move offenses {
+        let rn.bridge.pool.BridgeOffense { offense, status, .. } = move each
+        answer.found.offenses.push(finished(context, plan, move offense, status ?? ""))
+    }
+    for each in move correctors {
+        let rn.bridge.pool.CopCorrector { cop, corrector, incompatible } = move each
+        let member = team.find_index({ member => member.cop.name == cop })
+        answer.found.corrections.push(rn.runner.correct.CopCorrection {
+            order: if member is .Some(i) { team[i].place } else { std.u64.MAX },
+            incompatible: if incompatible.is_empty() { rn.runner.autocorrect_meta.incompatible_with(cop) } else { move incompatible },
+            cop: move cop,
+            corrector: move corrector,
+        })
+    }
+    answer
+}
+
+/// The key of the worker's registration of these cops under this plan.
+priv fn Registered.set(mut registered: Registered, context: rn.runner.inspect.RunContext, plan: rn.runner.selection.ConfigPlan, team: [rn.runner.native.Member]) -> str {
+    let names: Vec<str> = [member.cop.name.clone() for member in team]
+    let key = "${plan.id}\n${std.text.join(names, ",")}"
+    if !registered.sets.contains(key) {
+        // Numbered in the order the threads first need them.
+        let id = context.set_ids.with { mut ids => ids.ensure(key.clone(), ()) + 1 }
+        registered.sets.insert(key.clone(), rn.bridge.pool.CopSet { id, names: move names, autocorrect: autocorrect_options(plan), stdin: plan.stdin })
+    }
+    key
+}
+
+priv fn autocorrect_options(plan: rn.runner.selection.ConfigPlan) -> Option<std.json.Value> {
+    let mode = plan.autocorrect?
+    let options = std.json.object()
+    options.push("safe", .Bool { value: mode.safe })
+    options.push("disable_uncorrectable", .Bool { value: mode.disable_uncorrectable })
+    .Some(std.json.ObjectBuilder.finish(move options))
+}
+
+/// The file's disabled line ranges (`disabled` in the inspect request): every
+/// cop's, since cops ask about other cops' lines too.
+priv fn disabled_ranges(directives: rn.directives.comment_config.CommentConfig) -> std.json.Value {
+    let object = std.json.object()
+    for cop in directives.cop_disabled_line_ranges() {
+        let ranges: Vec<str> = ["[${line_json(range.begin)},${line_json(range.end)}]" for range in cop.ranges]
+        object.push(cop.cop, (try std.json.Value.parse("[${std.text.join(ranges, ",")}]")).ok() ?? std.json.Value.Null)
+    }
+    std.json.ObjectBuilder.finish(move object)
+}
+
+priv fn line_json(line: i64) -> str {
+    if line == rn.directives.comment_config.NEG_INF || line == rn.directives.comment_config.POS_INF { "null" } else { "${line}" }
+}
+
+priv fn print_problems(result: rn.bridge.pool.FileResult, path: str, mut printed: rn.runner.report.Printed) {
+    if result.failure is .Some(failure) { printed.error("An error occurred while inspecting ${path} in the Ruby bridge: ${failure}.") }
+    if !result.unknown_cops.is_empty() && printed.debug { printed.stdout.push("Bridge does not know: ${std.text.join(result.unknown_cops, ", ")}\n") }
+    for diagnostic in result.diagnostics {
+        let place = rn.runner.report.located(path, diagnostic.line, diagnostic.column)
+        if diagnostic.kind == "warning" {
+            let message = "${diagnostic.message} (from file: ${place})"
+            printed.stderr.push(rn.formatter.color.paint(printed.color, message, .Yellow))
+            printed.stderr.push("\n")
+            printed.warnings.push(move message)
+        } else {
+            printed.cop_error(diagnostic.cop, place, rn.runner.report.exception_text(rn.rstring.RubyError { class: diagnostic.class.clone(), message: diagnostic.message.clone() }, diagnostic.backtrace))
+        }
+    }
+}
+
+/// An offense with its `Offense#status` and its message annotated.
+priv fn finished(context: rn.runner.inspect.RunContext, plan: rn.runner.selection.ConfigPlan, move given: rn.offense.Offense, status: str) -> rn.offense.Offense {
+    let offense = given
+    if status == "corrected" || status == "corrected_with_todo" { offense.corrected = true }
+    if status == "corrected_with_todo" { offense.corrected_with_todo = true }
+    let name = offense.cop_name.clone()
+    if plan.cop(name) is .Some(cop) {
+        rn.runner.annotate.Annotator.new(plan.config, name, cop.config(), context.annotate).annotate_offense(mut offense)
+    } else {
+        rn.runner.annotate.Annotator.new(plan.config, name, plan.config.for_badge_owned(name), context.annotate).annotate_offense(mut offense)
+    }
+    offense
+}
+
+/// Notes for `RUBOCOP_NATIVE_STATS` which cops of `team` go to the bridge,
+/// and why: `file_reason` when the file sends every cop there,
+/// `syntax_reason` when only its syntax check goes.
+pub fn note(mut profile: rn.runner.profile.Profile, plan: rn.runner.selection.ConfigPlan, path: str, team: [rn.runner.native.Member], file_reason: str, syntax_reason: str) needs { rx.Cache } {
+    // One line for the file, not one per cop.
+    if !file_reason.is_empty() {
+        profile.note_bridged(path, "every cop", file_reason)
+        return
+    }
+    let alone = team.all({ member => member.cop.name == rn.runner.selection.SYNTAX_COP })
+    for member in team {
+        let cop = member.cop
+        // Only cops whose Include/Exclude select this file: the worker
+        // drops the others (`CopSet#cops_for`).
+        if !plan.config.filter_relevant_file(cop.filter, path) { continue }
+        let why = if cop.native.is_some() {
+            "the cop sends this file to the bridge"
+        } else if cop.name == rn.runner.selection.SYNTAX_COP && plan.prism_version.is_some() {
+            if !alone {
+                "the file goes to Ruby for other cops, so its syntax check runs there too"
+            } else if syntax_reason.is_empty() {
+                "the runner leaves this file's syntax check to Ruby"
+            } else {
+                syntax_reason.clone()
+            }
+        } else {
+            cop.bridged_because.clone()
+        }
+        profile.note_bridged(path, cop.name, why)
+    }
+}

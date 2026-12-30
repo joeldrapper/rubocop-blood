@@ -1,0 +1,51 @@
+namespace rn.cops.style_lambda
+
+/// The source and message of each offense, and the source with all of them
+/// corrected.
+priv fn run(style: Style, source: str) -> (Vec<(str, str)>, str) needs { prism.C, std.sys.Env } {
+    let tree = prism.parse_latest(source)
+    assert tree.errors().is_empty()
+    let cop = Configured { style, space_inside_parens: false, space_in_lambda_literal: false, numblocks: true, itblocks: false, folds_signs: false }
+    let file = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(source))
+    let offenses = check(cop, rn.cops.nodes.NodeIndex.build(tree.node()), file, { _ => true })
+    let found: Vec<(str, str)> = []
+    let all = rn.corrector.Corrector.new(source.len())
+    for offense in offenses {
+        found.push((source[offense.begin..offense.end].clone(), offense.message.clone()))
+        if offense.corrector is .Some(corrector) { assert all.merge(corrector).is_ok() }
+    }
+    (move found, std.text.from_utf8_lossy(all.rewrite(source)))
+}
+
+test "line count dependent" {
+    provide { prism.C, std.sys.Host } {
+        let (found, fixed) = run(.LineCountDependent, "f = lambda { |x, y| x }\n")
+        assert found == [("lambda", "Use the `-> { ... }` lambda literal syntax for single line lambdas.")]
+        assert fixed == "f = ->(x, y) { x }\n"
+        let (_, fixed) = run(.LineCountDependent, "foo ->(a = 1 + 2) do\n  a\nend\n")
+        assert fixed == "foo lambda { |a = (1 + 2)|\n  a\n}\n"
+    }
+}
+
+test "uncorrectable rescue in unparenthesized call" {
+    provide { prism.C, std.sys.Host } {
+        assert run(.LineCountDependent, "foo -> do\n  a\nrescue\n  b\nend\n").0.is_empty()
+        assert run(.LineCountDependent, "foo(-> do\n  a\nrescue\n  b\nend)\n").0.len() == 1
+    }
+}
+
+test "nested in corrected arguments is not corrected" {
+    provide { prism.C, std.sys.Host } {
+        let (found, fixed) = run(.Literal, "lambda { |a = lambda { |b| b }| a }\n")
+        assert found.len() == 2
+        assert fixed == "->(a = lambda { |b| b }) { a }\n"
+    }
+}
+
+test "pattern lambdas are skipped" {
+    provide { prism.C, std.sys.Host } {
+        assert run(.Lambda, "case x\nin -> do\n  1\nend\n  2\nend\n").0.is_empty()
+        assert run(.Lambda, "case x\nin -> { 1 } if y\n  2\nin -> { 1 } unless y\n  2\nend\n").0.is_empty()
+        assert run(.Lambda, "case x\nin 1 if -> { 1 }\n  2\nend\n").0.len() == 1
+    }
+}

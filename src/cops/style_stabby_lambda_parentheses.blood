@@ -1,0 +1,88 @@
+namespace rn.cops.style_stabby_lambda_parentheses
+
+pub const COP_NAME: str = "Style/StabbyLambdaParentheses"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleStabbyLambdaParentheses), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (g01-g02), 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini corpus); fixtures for EnforcedStyle require_parentheses/require_no_parentheses/invalid at TargetRubyVersion 2.6/2.7/3.4 incl. -a/-A: anonymous */**/&/**nil params, comment/backslash/tab padding, braced vs brace-less hashes, blocks/numblock/itblock/lambdas in defaults, mlhs first vs later, block locals, heredoc/dstr/xstr/%w defaults, multiline, nested lambdas, `_1`/`it` lambdas, directives, CRLF, Shift_JIS" }
+
+pub const AUTOCORRECTS: bool = true
+
+priv const MSG_REQUIRE: str = "Wrap stabby lambda arguments with parentheses."
+
+priv const MSG_NO_REQUIRE: str = "Do not wrap stabby lambda arguments with parentheses."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match rn.cops.mixins.configurable_formatting.enforced_style(options)? {
+        "require_parentheses" => .RequireParentheses
+        "require_no_parentheses" => .RequireNoParentheses
+        name => return .Err("unsupported EnforcedStyle ${name}")
+    }
+    .Ok(.StyleStabbyLambdaParentheses(Box.new(Configured { style })))
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    RequireParentheses
+    RequireNoParentheses
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.nodes(), file.source.raw, cop.style)
+}
+
+priv fn check(nodes: rn.cops.nodes.NodeIndex, src: [u8], style: Style) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.LambdaNode) {
+        if nodes.node(id).as_lambda_node() is .Some(lambda) && offense(nodes, lambda, src, style) is .Some(found) {
+            offenses.push(move found)
+        }
+    }
+    move offenses
+}
+
+priv fn offense(nodes: rn.cops.nodes.NodeIndex, lambda: prism.LambdaNode, src: [u8], style: Style) -> Option<rn.offense.Offense> {
+    let arguments = lambda.parameters()?.as_block_parameters_node()?
+    let parameters = arguments.parameters()
+    // `block_node.arguments?`
+    if parameters.is_none() && arguments.locals().is_empty() { return .None }
+    let loc = arguments.location()
+    let (begin, end) = (loc.start(), loc.end())
+    let parenthesized = arguments.opening_loc().is_some()
+    let corrector = rn.corrector.Corrector.new(src.len())
+    let message = match style {
+        .RequireParentheses => {
+            if parenthesized { return .None }
+            let _ = corrector.wrap(begin, end, "(", ")")
+            MSG_REQUIRE
+        }
+        .RequireNoParentheses => {
+            if !parenthesized || arguments_require_parentheses(nodes, arguments) { return .None }
+            // Without block locals the children are the parameters.
+            let inner = parameters?.location()
+            if !rn.cops.util.is_blank(src[begin + 1..inner.start()]) || !rn.cops.util.is_blank(src[inner.end()..end - 1]) { return .None }
+            let _ = corrector.remove(begin, inner.start())
+            let _ = corrector.remove(inner.end(), end)
+            MSG_NO_REQUIRE
+        }
+    }
+    .Some(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_with(move corrector))
+}
+
+/// `arguments_require_parentheses?`: block locals, a destructured first
+/// parameter, or a block, lambda or braced hash anywhere in them.
+priv fn arguments_require_parentheses(nodes: rn.cops.nodes.NodeIndex, arguments: prism.BlockParametersNode) -> bool {
+    if !arguments.locals().is_empty() { return true }
+    if arguments.parameters() is .Some(parameters) && parameters.requireds().first() is .Some(first) && first.kind() == .MultiTargetNode { return true }
+    let root = arguments.as_node().index()
+    for id in root + 1..nodes.end(root) {
+        match nodes.kind(id) {
+            .BlockNode | .LambdaNode | .HashNode => return true
+            _ => {}
+        }
+    }
+    false
+}

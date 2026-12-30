@@ -1,0 +1,62 @@
+namespace rn.cops.style_perl_backrefs
+
+pub const COP_NAME: str = "Style/PerlBackrefs"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StylePerlBackrefs), notes: "zero diffs: spec corpus, real-world corpus (own and default config), autocorrect -a/-A (repos and specs); no options" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StylePerlBackrefs(Box.new(Configured {}))) }
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes()) }
+
+priv fn check(nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.NumberedReferenceReadNode, .BackReferenceReadNode, .GlobalVariableReadNode]) {
+        if check_variable(nodes, id) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+priv fn check_variable(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<rn.offense.Offense> {
+    let range = nodes.node(id).location()
+    let variable = range.as_slice()
+    let expression = if nodes.kind(id) == .NumberedReferenceReadNode { "Regexp.last_match(${std.text.from_utf8_lossy(variable[1..])})" } else { expression_for(variable)?.to_owned() }
+    let parent = nodes.parent(id)?
+    // `alias $MATCH $&` names the variables, it does not read them.
+    if nodes.kind(parent) == .AliasGlobalVariableNode { return .None }
+
+    let preferred = if in_namespace(nodes, id) { "::$expression" } else { move expression }
+    let replacement = if is_braceless(nodes, parent) { "{$preferred}" } else { preferred.clone() }
+    let message = "Prefer `$preferred` over `${std.text.from_utf8_lossy(variable)}`."
+    let edit = rn.offense.Edit.replace(range.start(), range.end(), std.bytes.of_str(replacement))
+    .Some(rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end()).corrected_by([move edit]))
+}
+
+/// `preferred_expression_to` for a variable other than `$1`.
+priv fn expression_for(variable: [u8]) -> Option<view str> from {} {
+    if variable == b"$&" || variable == b"$MATCH" { return .Some("Regexp.last_match(0)") }
+    if variable == b"$`" || variable == b"$PREMATCH" { return .Some("Regexp.last_match.pre_match") }
+    if variable == b"$'" || variable == b"$POSTMATCH" { return .Some("Regexp.last_match.post_match") }
+    .None
+}
+
+/// Whether the variable is in a class or module, whose `Regexp` may be another
+/// (`constant_name`). A `class << self` does not count.
+priv fn in_namespace(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let ancestor = nodes.parent(id)
+    while ancestor is .Some(above) {
+        if nodes.kind(above) == .ClassNode || nodes.kind(above) == .ModuleNode { return true }
+        ancestor = nodes.parent(above)
+    }
+    false
+}
+
+/// Whether the variable's parent is an interpolation without braces, as in
+/// `"#$1"`, that upstream knows: its list has no `dsym`.
+priv fn is_braceless(nodes: rn.cops.nodes.NodeIndex, parent: u32) -> bool {
+    nodes.kind(parent) == .EmbeddedVariableNode && nodes.parent(parent) is .Some(literal) && nodes.kind(literal) != .InterpolatedSymbolNode
+}

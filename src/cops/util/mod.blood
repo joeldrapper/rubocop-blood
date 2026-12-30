@@ -1,0 +1,245 @@
+/// Helpers the cops share: positions as RuboCop's `Util`, `RangeHelp` and
+/// `Alignment` see them, and the configuration keys that allow methods.
+namespace rn.cops.util
+
+/// `Unicode::DisplayWidth.of(text)` (unicode-display_width 3.3.0), with
+/// emoji sequences folded as `EmojiSupport.recommended` picks for the
+/// environment. Shared with the formatters.
+pub fn display_width(text: str) -> u64 needs { std.sys.Env } {
+    // The emoji mode, read from the environment, only matters outside ASCII.
+    rn.formatter.display_width.of(text, if text.is_ascii() { .None } else { rn.formatter.display_width.emoji_mode() })
+}
+
+/// `Alignment#display_column`: the display width of the line's text before
+/// `byte`.
+pub fn display_column(source: rn.source.SourceFile, byte: u64) -> u64 needs { std.sys.Env } {
+    display_width(source.text(line_start_of(source, byte), byte))
+}
+
+/// The 0-based character column of `byte` (`Range#column`).
+pub fn column(source: rn.source.SourceFile, byte: u64) -> u64 { source.line_index().line_col(byte).1 }
+
+/// The 0-based line of `byte`.
+pub fn line0(source: rn.source.SourceFile, byte: u64) -> u64 { source.line_index().line_of(byte) }
+
+/// The start of the line holding `byte`.
+pub fn line_start_of(source: rn.source.SourceFile, byte: u64) -> u64 {
+    let lines = source.line_index()
+    lines.line_start(lines.line_of(byte))
+}
+
+/// `Util#begins_its_line?`: only whitespace precedes `byte` on its line.
+pub fn begins_its_line(source: rn.source.SourceFile, byte: u64) -> bool {
+    let at = byte
+    while at > 0 && source.raw[at - 1] != '\n' {
+        if !is_space(source.raw[at - 1]) { return false }
+        at -= 1
+    }
+    true
+}
+
+/// `processed_source.lines.size`: all of `Buffer#source_lines` unless one
+/// is `__END__` (`trim_lines_after_data_marker`), then up to the first such
+/// line at an index at or after the last token's (1-based) line.
+///
+/// The last token is in Parser's order, where a heredoc's body comes before
+/// the rest of its opening line, so a heredoc opened on the last line of
+/// code whose body holds a line `__END__` cuts `lines` there (and
+/// `Alignment#display_column` raises below it; see
+/// `rn.cops.mixins.alignment.AlignmentChecker`).
+pub fn processed_lines_len(file: rn.cops.FileContext) -> u64 { file.line_count }
+
+/// Counts what [processed_lines_len] returns, once for each file. Only cops
+/// that read the tokens ask for it, so without any the marker is not looked for.
+pub fn count_processed_lines(source: rn.source.SourceFile, tokens: rn.tokens.Tokens) -> u64 {
+    let count = source.line_count()
+    if tokens.is_empty() || data_marker_line(source, 0).is_none() { return count }
+    data_marker_line(source, tokens.line(tokens.as_slice()[tokens.len() - 1])) ?? count
+}
+
+/// The first line that is just `__END__`, from the 0-based line `from` on.
+priv fn data_marker_line(source: rn.source.SourceFile, from: u64) -> Option<u64> {
+    let lines = source.line_index()
+    for line in from..source.line_count() {
+        if source.raw[lines.line_start(line)..].starts_with(b"__END__") && source.line_bytes(line) == b"__END__" { return .Some(line) }
+    }
+    .None
+}
+
+/// The nodes directly below a node.
+pub fn children(node: prism.Node) -> Vec<prism.Node> {
+    let list: Vec<prism.Node> = []
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        list.push(child)
+        at = child.end()
+    }
+    move list
+}
+
+/// The byte where the character at offset `chars` begins (the inverse of
+/// `LineIndex.char_offset`, its past-the-end convention included). Never a
+/// trail byte of a multibyte character; for a CRLF it is the CR.
+pub fn byte_at_char(source: rn.source.SourceFile, chars: u64) -> u64 {
+    let lines = source.line_index()
+    let len = source.raw.len()
+    let total = lines.char_offset(len)
+    if chars >= total { return len + (chars - total) }
+    // The smallest byte whose character offset is `chars`.
+    let low: u64 = 0
+    let high = len
+    while low < high {
+        let middle = low + (high - low) / 2
+        if lines.char_offset(middle) < chars { low = middle + 1 } else { high = middle }
+    }
+    // A trail byte already counts the character it belongs to, so that can be
+    // the previous character's: step over trail bytes, but not over the CR of
+    // a CRLF, which is the first byte of the line break.
+    while low < len && source.raw[low] != '\r' && lines.char_offset(low + 1) == lines.char_offset(low) { low += 1 }
+    low
+}
+
+/// `AllowedMethods#allowed_methods`: `AllowedMethods`, and the deprecated
+/// `IgnoredMethods` and `ExcludedMethods` unless one of them holds a regexp,
+/// which makes them all patterns.
+pub fn allowed_method_values(cop_config: rn.config.config.CopConfig) -> Vec<rn.config.value.Value> {
+    let values = array_option(cop_config, "AllowedMethods")
+    let deprecated = deprecated_methods(cop_config)
+    if !holds_regexp(deprecated) { values.append_move(move deprecated) }
+    move values
+}
+
+/// `AllowedPattern#allowed_pattern_regexps`: `AllowedPatterns`,
+/// `IgnoredPatterns` and the deprecated method keys when one of them holds a
+/// regexp. `Err` for a value `Regexp.new` rejects.
+pub fn allowed_patterns(cop_config: rn.config.config.CopConfig) -> Result<Vec<rn.config.value.Regexp>, str> needs { rx.Cache } {
+    let values = array_option(cop_config, "AllowedPatterns")
+    values.append_move(array_option(cop_config, "IgnoredPatterns"))
+    let deprecated = deprecated_methods(cop_config)
+    if holds_regexp(deprecated) { values.append_move(move deprecated) }
+    let patterns: Vec<rn.config.value.Regexp> = Vec.with_capacity(values.len())
+    for value in values { patterns.push(to_regexp(value)?) }
+    .Ok(move patterns)
+}
+
+/// `Array(cop_config.fetch(key, []))`.
+priv fn array_option(cop_config: rn.config.config.CopConfig, key: str) -> Vec<rn.config.value.Value> {
+    match cop_config.get(key) {
+        .Some(value) => value.to_array()
+        .None => []
+    }
+}
+
+priv fn deprecated_methods(cop_config: rn.config.config.CopConfig) -> Vec<rn.config.value.Value> {
+    let values = array_option(cop_config, "IgnoredMethods")
+    values.append_move(array_option(cop_config, "ExcludedMethods"))
+    move values
+}
+
+priv fn holds_regexp(values: [rn.config.value.Value]) -> bool { std.slice.any(values, { value => value is .Regexp(_) }) }
+
+/// `Regexp.new(value)`. `Err` where that raises, and for a binary (`/n`)
+/// regexp, which raises on non-ASCII text.
+pub fn to_regexp(value: rn.config.value.Value) -> Result<rn.config.value.Regexp, str> needs { rx.Cache } {
+    let regexp = match value {
+        .Regexp(regexp) => regexp.clone()
+        .Str(source) => rn.config.value.Regexp.new(source.clone(), 0)
+        other => return .Err("unsupported pattern ${other.inspect()}")
+    }
+    if regexp.compiled().is_none() { return .Err("unsupported pattern ${value.inspect()}") }
+    .Ok(move regexp)
+}
+
+/// `Regexp.new(source).fixed_encoding?` for a UTF-8 source (`extended` for
+/// the `x` option): whether it holds a non-ASCII character or, outside
+/// comments, a `\p{...}` property or a `\u` or `\x` escape above U+007F.
+pub fn fixed_utf8(source: str, extended: bool) -> bool {
+    if !source.is_ascii() { return true }
+    let options = if extended { rn.config.value.Regexp.EXTENDED } else { 0 }
+    rn.config.regex.escapes_outside_comments(source, options).any({ at => is_non_ascii_escape(source[at + 1..]) })
+}
+
+/// Whether the escape whose text after the backslash starts `text` forces UTF-8.
+priv fn is_non_ascii_escape(text: [u8]) -> bool {
+    let braced = text.len() > 1 && text[1] == '{'
+    match text[0] {
+        'p' | 'P' => braced
+        'u' if braced => {
+            let codes = text[2..std.bytes.find_byte(text, 2, text.len(), '}')]
+            let from: u64 = 0
+            for at in 0..codes.len() {
+                if !is_space(codes[at]) { continue }
+                if is_above_ascii(codes[from..at]) { return true }
+                from = at + 1
+            }
+            is_above_ascii(codes[from..])
+        }
+        'u' => text.len() >= 5 && is_above_ascii(text[1..5])
+        'x' => {
+            let end: u64 = 1
+            while end < 3 && end < text.len() && std.text.is_ascii_hexdigit(text[end]) { end += 1 }
+            is_above_ascii(text[1..end])
+        }
+        _ => false
+    }
+}
+
+/// Whether the text is a hexadecimal number of 0x80 or more.
+priv fn is_above_ascii(hex: [u8]) -> bool {
+    if !std.slice.all(hex, { b => std.text.is_ascii_hexdigit(b) }) { return false }
+    let zeros: u64 = 0
+    while zeros < hex.len() && hex[zeros] == '0' { zeros += 1 }
+    let digits = hex[zeros..]
+    digits.len() > 2 || (digits.len() == 2 && digits[0] >= '8')
+}
+
+/// What a non-ASCII byte is added to in `bytes_as_chars`.
+pub const HIGH_BYTE: u32 = 0x40000
+
+/// A binary (ASCII-8BIT) source's bytes as text to measure and match: one
+/// character per byte, so character offsets are byte offsets. A non-ASCII byte
+/// becomes an unassigned code point of its own: like a high byte in Ruby's
+/// binary matching it is in no character class (`[[:cntrl:]]`, `[[:print:]]`,
+/// `\w`, `\s`, ...) and has no case, but matches `.`, negated classes and
+/// `\W`/`\S`; distinct bytes stay distinct for backreferences. (U+0080 would be
+/// a control character.)
+pub fn bytes_as_chars(bytes: [u8]) -> str {
+    let out = str.with_capacity(bytes.len())
+    for b in bytes { out.push_scalar(if b < 0x80 { b.to_u32() } else { HIGH_BYTE + b.to_u32() }) }
+    move out
+}
+
+/// The bytes that `bytes_as_chars` made the text of.
+pub fn chars_as_bytes(text: str) -> Vec<u8> { [((c + 0u32) & 0xFF).to_u8() for c in text.chars()] }
+
+/// How the configured Parser differs from the others where cops care.
+@derive(Copy)
+pub struct ParserRules {
+    /// `Config#it_block` (target Ruby 3.4+ under a Prism engine): `it` is a
+    /// local variable of an `itblock`.
+    it_block: bool
+    /// `parser_prism`, Prism's translation, rather than the Parser gem.
+    prism: bool
+    /// The Parser gem below Ruby 3.3: see [rn.shapes.static_regexp].
+    legacy_static_regexp: bool
+}
+
+pub fn ParserRules.from_config(config: rn.config.config.Config) -> ParserRules {
+    let engine = config.parser_engine()
+    ParserRules {
+        it_block: config.it_block(),
+        prism: engine == "parser_prism",
+        legacy_static_regexp: engine == "parser_whitequark" && config.target_ruby_version() < 3.3,
+    }
+}
+
+/// Whether Parser has a `match_with_lvasgn` for the call rather than a
+/// `send`: `/re/ =~ s`, with named captures or not.
+pub fn ParserRules.is_match_with_lvasgn(rules: ParserRules, call: prism.CallNode) -> bool {
+    call.name().as_slice() == b"=~"
+        && call.call_operator_loc().is_none()
+        && call.block().is_none()
+        && call.receiver() is .Some(receiver)
+        && rn.shapes.static_regexp(receiver, rules.legacy_static_regexp)
+}

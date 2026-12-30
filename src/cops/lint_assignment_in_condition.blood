@@ -1,0 +1,145 @@
+namespace rn.cops.lint_assignment_in_condition
+
+pub const COP_NAME: str = "Lint/AssignmentInCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintAssignmentInCondition), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 5 repos own + default config, AllowSafeAssignment: false on default repos, adversarial edge files (2.7 and 3.4, both option values); autocorrect -a/-A on rails/mastodon/discourse and -A on the rubocop specs" }
+
+pub const AUTOCORRECTS: bool = true
+
+const MSG_WITH_SAFE: str = "Use `==` if you meant to do a comparison or wrap the expression in parentheses to indicate you meant to assign in a condition."
+const MSG_WITHOUT_SAFE: str = "Use `==` if you meant to do a comparison or move the assignment up out of the condition."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allow_safe = options.is_on("AllowSafeAssignment")
+    .Ok(.LintAssignmentInCondition(Box.new(Configured { allow_safe })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `safe_assignment_allowed?`: `if (a = b)` is fine.
+    allow_safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode, .WhileNode, .UntilNode]) {
+        if condition(nodes, id) is .Some(condition) { cop.check(mut offenses, nodes, condition, file.source.raw.len()) }
+    }
+    move offenses
+}
+
+/// What `on_if`, `on_while` and `on_until` check.
+priv fn condition(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.Node> {
+    let node = nodes.node(id)
+    // The guard of an `in` is Parser's `if_guard` or `unless_guard`, not an `if`.
+    if rn.cops.util.conditional.is_guard(nodes, id) { return .None }
+    if node.as_if_node() is .Some(conditional) { return .Some(conditional.predicate()) }
+    if node.as_unless_node() is .Some(conditional) { return .Some(conditional.predicate()) }
+    if node.as_while_node() is .Some(repeat) { return if repeat.is_begin_modifier() { .None } else { .Some(repeat.predicate()) } }
+    let repeat = node.as_until_node()?
+    if repeat.is_begin_modifier() { .None } else { .Some(repeat.predicate()) }
+}
+
+/// `traverse_node`: reports the assignments of a condition in preorder.
+priv fn Configured.check(cop: Configured, mut offenses: Vec<rn.offense.Offense>, nodes: rn.cops.nodes.NodeIndex, condition: prism.Node, source_len: u64) {
+    let id = condition.index()
+    let end = nodes.end(id)
+    while id < end {
+        let node = nodes.node(id)
+        if assignment_operator(node) is .Some(operator) && !is_statement(nodes, id) {
+            // The condition of an `if` in a condition is checked for both.
+            if !offenses.any({ offense => offense.begin == operator.start() }) { offenses.push(cop.offense(operator, node.location(), source_len)) }
+        }
+        id = match node.kind() {
+            // Only the value of an assignment to a call: the last child.
+            .CallOperatorWriteNode | .CallAndWriteNode | .CallOrWriteNode | .IndexOperatorWriteNode | .IndexAndWriteNode | .IndexOrWriteNode => last_child(nodes, id)
+            // The operands of the `=~`, its first child.
+            .MatchWriteNode => id + 2
+            _ => if cop.skips_children(node) { nodes.end(id) } else { id + 1 }
+        }
+    }
+}
+
+priv fn Configured.offense(cop: Configured, operator: prism.Location, assignment: prism.Location, source_len: u64) -> rn.offense.Offense {
+    if !cop.allow_safe { return rn.offense.Offense.warning(COP_NAME, MSG_WITHOUT_SAFE.clone(), operator.start(), operator.end()) }
+    let corrector = rn.corrector.Corrector.new(source_len)
+    let _ = corrector.wrap(assignment.start(), assignment.end(), "(", ")")
+    rn.offense.Offense.warning(COP_NAME, MSG_WITH_SAFE.clone(), operator.start(), operator.end()).corrected_with(move corrector)
+}
+
+priv fn assignment_operator(node: prism.Node) -> Option<prism.Location> {
+    match node.kind() {
+        .LocalVariableWriteNode => .Some(node.as_local_variable_write_node()?.operator_loc())
+        .InstanceVariableWriteNode => .Some(node.as_instance_variable_write_node()?.operator_loc())
+        .ClassVariableWriteNode => .Some(node.as_class_variable_write_node()?.operator_loc())
+        .GlobalVariableWriteNode => .Some(node.as_global_variable_write_node()?.operator_loc())
+        .ConstantWriteNode => .Some(node.as_constant_write_node()?.operator_loc())
+        .ConstantPathWriteNode => .Some(node.as_constant_path_write_node()?.operator_loc())
+        .MultiWriteNode => .Some(node.as_multi_write_node()?.operator_loc())
+        .CallNode => {
+            let call = node.as_call_node()?
+            if rn.cops.util.assignment.is_setter(call.name().as_slice()) && rn.shapes.literal_block(call).is_none() { call.equal_loc() } else { .None }
+        }
+        _ => .None
+    }
+}
+
+
+/// Whether the node is one of the statements of a Parser `begin` with several,
+/// which are not conditions. Those of a plain `begin ... end` (`kwbegin`) are
+/// checked all the same.
+priv fn is_statement(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    let .Some(statements) = nodes.node(parent).as_statements_node() else { return false }
+    if statements.body().len() < 2 { return false }
+    let .Some(outer) = nodes.parent_node(parent) else { return true }
+    let .Some(block) = outer.as_begin_node() else { return true }
+    block.rescue_clause().is_some() || block.ensure_clause().is_some()
+}
+
+/// `skip_children?`
+priv fn Configured.skips_children(cop: Configured, node: prism.Node) -> bool {
+    match node.kind() {
+        .LambdaNode | .DefinedNode | .ForwardingSuperNode => true
+        .CallNode => {
+            let .Some(call) = node.as_call_node() else { return false }
+            !rn.cops.util.assignment.is_setter(call.name().as_slice()) || rn.shapes.literal_block(call).is_some()
+        }
+        .SuperNode => node.as_super_node() is .Some(call) && call.block() is .Some(block) && block.kind() == .BlockNode
+        .ParenthesesNode => {
+            let .Some(parens) = node.as_parentheses_node() else { return false }
+            let .Some(body) = parens.body() else { return true }
+            match body.as_statements_node() {
+                .Some(statements) => cop.skips_begin(statements.body())
+                .None => cop.allow_safe && is_safe_assignment(body)
+            }
+        }
+        .EmbeddedStatementsNode => {
+            let .Some(embedded) = node.as_embedded_statements_node() else { return false }
+            let .Some(statements) = embedded.statements() else { return true }
+            cop.skips_begin(statements.body())
+        }
+        _ => false
+    }
+}
+
+/// Whether a Parser `begin` is `empty_condition?` or a `safe_assignment?`.
+priv fn Configured.skips_begin(cop: Configured, statements: prism.NodeList) -> bool {
+    statements.is_empty() || (cop.allow_safe && statements.len() == 1 && is_safe_assignment(statements.at(0)))
+}
+
+/// `equals_asgn?` or a `setter_method?`.
+priv fn is_safe_assignment(node: prism.Node) -> bool {
+    match node.kind() {
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode | .MultiWriteNode => true
+        .CallNode => node.as_call_node() is .Some(call) && call.equal_loc().is_some()
+        _ => false
+    }
+}
+
+priv fn last_child(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u32 {
+    let child = id + 1
+    while nodes.end(child) < nodes.end(id) { child = nodes.end(child) }
+    child
+}

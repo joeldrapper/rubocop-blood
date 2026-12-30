@@ -1,0 +1,141 @@
+namespace rn.cops.lint_ambiguous_block_association
+
+pub const COP_NAME: str = "Lint/AmbiguousBlockAssociation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LintAmbiguousBlockAssociation), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, corpus (own/default config), AllowedMethods, AllowedPatterns (strings, regexps), deprecated IgnoredMethods/ExcludedMethods/IgnoredPatterns, edge cases (Ruby 2.6/2.7/3.4); autocorrect -a/-A on rails/mastodon/discourse (own/default config) and the spec corpus" }
+
+pub const AUTOCORRECTS: bool = true
+
+/// The methods whose block is lost when a `do` block binds to the call around
+/// them.
+const BLOCK_METHODS: [[u8]; 20] = [
+    b"map", b"collect", b"flat_map", b"collect_concat", b"select", b"filter", b"find_all", b"reject", b"find", b"detect",
+    b"each", b"each_with_object", b"each_with_index", b"reduce", b"inject", b"sort_by", b"min_by", b"max_by", b"group_by", b"filter_map",
+]
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    match move rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options) {
+        .Ok(allowed) => .Ok(.LintAmbiguousBlockAssociation(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block(), allowed: move allowed })))
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+pub struct Configured {
+    /// Whether Parser gives `_1` and `it` blocks their own types. Before the
+    /// Ruby versions that introduced them they are ordinary names.
+    numblock: bool
+    itblock: bool
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in nodes.calls() {
+        let .Some(arguments) = call.arguments() else { continue }
+        // `parenthesized?`
+        if call.closing_loc() is .Some(closing) && closing.as_slice() == b")" { continue }
+        let .Some(last) = arguments.arguments().last() else { continue }
+        if cop.check_send(call, last, file.source) is .Some(offense) { offenses.push(move offense) }
+        if cop.check_block(call, last, nodes, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// The call that a literal block belongs to, as Parser's `send`.
+@derive(Copy)
+struct BlockCall {
+    name: [u8]
+    begin: u64
+    end: u64
+}
+
+/// `on_send`: `some_method a { |x| puts x }`.
+priv fn Configured.check_send(cop: Configured, call: prism.CallNode, last: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    // A block pass is the last argument in Parser.
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return .None }
+    let inner = cop.block_call(last)?
+    // `allowed_method_pattern?`
+    if call.equal_loc().is_some() || rn.cops.util.nil_methods.operator_method(call.name().as_slice()) || cop.is_allowed(inner, source) { return .None }
+    let selector = call.message_loc()?
+
+    let param = last.location()
+    let quotes = [source.quote(param.start(), param.end()), source.quote(inner.begin, inner.end)]
+    let message = "Parenthesize the param `${quotes[0].text}` to make sure that the block will be associated with the `${quotes[1].text}` method call."
+    // `wrap_in_parentheses`
+    let gap_end = call.arguments()?.location().start()
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.remove(selector.end(), gap_end)
+    let _ = corrector.insert_before(selector.end(), gap_end, "(")
+    let _ = corrector.insert_after(param.start(), param.end(), ")")
+    let (begin, end) = rn.shapes.send_range(call)
+    .Some(offense(move message, quotes, begin, end).corrected_with(move corrector))
+}
+
+/// The call of the literal block `node` ends with, unless it has arguments or
+/// is a lambda or a proc.
+priv fn Configured.block_call(cop: Configured, node: prism.Node) -> Option<BlockCall> {
+    if node.as_call_node() is .Some(call) {
+        let block = rn.shapes.literal_block(call)?
+        if call.arguments().is_some() || cop.is_lambda_or_proc(call, block) { return .None }
+        let (begin, end) = rn.shapes.send_range(call)
+        return .Some(BlockCall { name: call.name().as_slice(), begin, end })
+    }
+    if node.as_super_node() is .Some(call) {
+        if call.block()?.kind() != .BlockNode || call.arguments().is_some() { return .None }
+        let end = if call.rparen_loc() is .Some(paren) { paren.end() } else { call.keyword_loc().end() }
+        return .Some(BlockCall { name: b"super", begin: call.location().start(), end })
+    }
+    let call = node.as_forwarding_super_node()?
+    if call.block().is_none() { return .None }
+    let keyword = call.keyword_loc()
+    .Some(BlockCall { name: b"super", begin: keyword.start(), end: keyword.end() })
+}
+
+/// `lambda_or_proc?`, where a `proc` or `Proc.new` must have a plain block.
+priv fn Configured.is_lambda_or_proc(cop: Configured, call: prism.CallNode, block: prism.BlockNode) -> bool {
+    let name = call.name().as_slice()
+    if name == b"lambda" { return true }
+    let plain = rn.cops.util.blocks.has_plain_parameters(block.parameters(), cop.numblock, cop.itblock)
+    if !plain || call.is_safe_navigation() { return false }
+    match call.receiver() {
+        .None => name == b"proc"
+        .Some(receiver) => name == b"new" && rn.shapes.is_global_const(receiver, [b"Proc"])
+    }
+}
+
+priv fn Configured.is_allowed(cop: Configured, call: BlockCall, source: rn.source.SourceFile) -> bool needs { rx.Cache } {
+    if cop.allowed.allowed_method(std.text.from_utf8_lossy(call.name)) { return true }
+    cop.allowed.has_patterns() && cop.allowed.matches_allowed_pattern(source.text(call.begin, call.end))
+}
+
+/// `on_block`: `foo bar.map do ... end`.
+priv fn Configured.check_block(cop: Configured, call: prism.CallNode, last: prism.Node, nodes: rn.cops.nodes.NodeIndex, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { rx.Cache } {
+    let block = rn.shapes.literal_block(call)?
+    if block.closing_loc().as_slice() == b"}" || call.is_safe_navigation() { return .None }
+    let (_, end) = rn.shapes.send_range(call)
+    let inner = find_block_method(nodes, last.index(), end)?
+    if cop.is_allowed(inner, source) { return .None }
+    let quotes = [source.quote_bytes(inner.name), source.quote_bytes(call.name().as_slice())]
+    let message = "`${quotes[0].text}` is called without a block because the `do` block binds to `${quotes[1].text}`. Use braces or extract to a variable."
+    .Some(offense(move message, quotes, inner.begin, inner.end))
+}
+
+/// `find_block_method_arg`: the first call in the argument that ends where
+/// `on_block`'s call does, is a block method and has no arguments.
+priv fn find_block_method(nodes: rn.cops.nodes.NodeIndex, argument: u32, end: u64) -> Option<BlockCall> {
+    for id in argument..nodes.end(argument) {
+        let .Some(call) = nodes.node(id).as_call_node() else { continue }
+        let (begin, call_end) = rn.shapes.send_range(call)
+        let name = call.name().as_slice()
+        if call_end == end && !rn.shapes.has_parser_args(call) && BLOCK_METHODS.any({ method => method == name }) {
+            return .Some(BlockCall { name, begin, end })
+        }
+    }
+    .None
+}
+
+/// An offense whose message `format` built from `quotes`.
+priv fn offense(move message: str, quotes: [rn.source.Quote], begin: u64, end: u64) -> rn.offense.Offense {
+    rn.offense.Offense.warning(COP_NAME, move message, begin, end).with_message_state(rn.source.Quote.state_of(quotes, rn.rstring.State.FORMATTED_BINARY))
+}

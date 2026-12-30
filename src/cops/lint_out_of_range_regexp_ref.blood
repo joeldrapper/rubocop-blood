@@ -1,0 +1,274 @@
+namespace rn.cops.lint_out_of_range_regexp_ref
+
+pub const COP_NAME: str = "Lint/OutOfRangeRegexpRef"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintOutOfRangeRegexpRef), notes: "0 diffs: spec corpus (52 offenses), 5 real repos own + default config (2), Parser-order stress files at Ruby 3.2 and 3.3 (98). No options, no autocorrect. regexp_parser 2.13.4's capture counting reproduced natively (scanner + parser tree, its quirks included), fuzzed on ~560k regexps." }
+
+/// `REGEXP_ARGUMENT_METHODS`
+const ARGUMENT_METHODS: [[u8]; 17] = [b"=~", b"match", b"grep", b"gsub", b"gsub!", b"sub", b"sub!", b"[]", b"slice", b"slice!", b"index", b"rindex", b"scan", b"partition", b"rpartition", b"start_with?", b"end_with?"]
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintOutOfRangeRegexpRef(Box.new(Configured { static_begin: config.target_ruby_version() < 3.3 })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Parser below Ruby 3.3 also takes a `begin` of static strings as static.
+    static_begin: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    // Only a reference is ever flagged: without one there is nothing to walk for.
+    if file.nodes().ids_of(.NumberedReferenceReadNode).is_empty() { return [] }
+    let walk = Walk { static_begin: cop.static_begin, source: file.source, valid_ref: .Some(0), offenses: [] }
+    walk.visit(file.parse.node())
+    walk.offenses
+}
+
+/// A walk in the order of the Parser tree, which is the order upstream sees
+/// the last match change in.
+struct Walk {
+    static_begin: bool
+    source: view rn.source.SourceFile
+    /// `@valid_ref`: the captures of the last match, if they are known.
+    valid_ref: Option<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+priv fn Walk.visit(mut walk: Walk, node: prism.Node) {
+    match node.kind() {
+        .CallNode => { if node.as_call_node() is .Some(call) { walk.visit_call(call) } }
+        .IndexOperatorWriteNode => { if node.as_index_operator_write_node() is .Some(write) { walk.visit_index_write(node, write.receiver(), write.arguments(), write.block()) } }
+        .IndexOrWriteNode => { if node.as_index_or_write_node() is .Some(write) { walk.visit_index_write(node, write.receiver(), write.arguments(), write.block()) } }
+        .IndexAndWriteNode => { if node.as_index_and_write_node() is .Some(write) { walk.visit_index_write(node, write.receiver(), write.arguments(), write.block()) } }
+        .CallOperatorWriteNode => { if node.as_call_operator_write_node() is .Some(write) { walk.visit_call_write(node, write.receiver(), write.read_name().as_slice()) } }
+        .CallOrWriteNode => { if node.as_call_or_write_node() is .Some(write) { walk.visit_call_write(node, write.receiver(), write.read_name().as_slice()) } }
+        .CallAndWriteNode => { if node.as_call_and_write_node() is .Some(write) { walk.visit_call_write(node, write.receiver(), write.read_name().as_slice()) } }
+        .WhenNode => { if node.as_when_node() is .Some(clause) { walk.visit_when(clause) } }
+        .InNode => { if node.as_in_node() is .Some(clause) { walk.visit_in(clause) } }
+        .UnlessNode => { if node.as_unless_node() is .Some(conditional) { walk.visit_unless(conditional) } }
+        .NumberedReferenceReadNode => { if node.as_numbered_reference_read_node() is .Some(reference) { walk.check_reference(reference) } }
+        _ => walk.visit_children(node)
+    }
+}
+
+priv fn Walk.visit_children(mut walk: Walk, node: prism.Node) {
+    let id = node.index() + 1
+    while id < node.end() {
+        let child = node.t.at(id)
+        walk.visit(child)
+        id = child.end()
+    }
+}
+
+/// `on_send`, after the receiver and the arguments but before a block.
+priv fn Walk.visit_call(mut walk: Walk, call: prism.CallNode) {
+    let node = call.as_node()
+    let method = call.name().as_slice()
+    if !is_restricted(method) { return walk.visit_children(node) }
+    if method == b"=~" && call.call_operator_loc().is_none() && call.receiver() is .Some(receiver) && walk.is_static_regexp(receiver) {
+        // `on_match_with_lvasgn` comes before the children.
+        walk.check_regexp(receiver)
+        return walk.visit_children(node)
+    }
+    let id = node.index() + 1
+    let block = rn.shapes.literal_block(call)
+    let sent = if block is .Some(literal) { literal.as_node().index() } else { node.end() }
+    while id < sent {
+        let child = node.t.at(id)
+        walk.visit(child)
+        id = child.end()
+    }
+    walk.after_send(method, call.receiver(), rn.cops.util.arguments.first_of(call.arguments(), call.block()))
+    if sent < node.end() { walk.visit(node.t.at(sent)) }
+}
+
+/// Whether `method` is one of `RESTRICT_ON_SEND`.
+priv fn is_restricted(method: [u8]) -> bool { method == b"===" || takes_regexp(method) }
+
+priv fn takes_regexp(method: [u8]) -> bool { std.slice.any(ARGUMENT_METHODS, { name => name == method }) }
+
+/// `a[b] += c` calls `[]` before the value, which is its last child.
+priv fn Walk.visit_index_write(mut walk: Walk, node: prism.Node, receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>) {
+    let first = if block is .Some(argument) { rn.cops.util.arguments.first_of(arguments, .Some(argument.as_node())) } else { rn.cops.util.arguments.first_of(arguments, .None) }
+    walk.visit_write(node, b"[]", receiver, first)
+}
+
+/// `a.b += c` calls `b` before the value.
+priv fn Walk.visit_call_write(mut walk: Walk, node: prism.Node, receiver: Option<prism.Node>, method: [u8]) {
+    if is_restricted(method) { walk.visit_write(node, method, receiver, .None) } else { walk.visit_children(node) }
+}
+
+priv fn Walk.visit_write(mut walk: Walk, node: prism.Node, method: [u8], receiver: Option<prism.Node>, first: Option<prism.Node>) {
+    let id = node.index() + 1
+    while id < node.end() {
+        let child = node.t.at(id)
+        id = child.end()
+        if id == node.end() { walk.after_send(method, receiver, first) }
+        walk.visit(child)
+    }
+}
+
+
+/// `after_send`
+priv fn Walk.after_send(mut walk: Walk, method: [u8], receiver: Option<prism.Node>, first: Option<prism.Node>) {
+    let regexp_receiver = receiver is .Some(node) && is_regexp(node)
+    if !regexp_receiver && first is .Some(argument) && is_other_literal(argument) { return }
+    walk.valid_ref = .None
+    if first is .Some(argument) && is_regexp(argument) && takes_regexp(method) {
+        walk.check_regexp(argument)
+    } else if regexp_receiver && receiver is .Some(node) {
+        walk.check_regexp(node)
+    }
+}
+
+priv fn is_regexp(node: prism.Node) -> bool { node.kind() is .RegularExpressionNode | .InterpolatedRegularExpressionNode }
+
+/// `regexp_first_argument?` fails on a basic literal that is not a string.
+priv fn is_other_literal(node: prism.Node) -> bool {
+    node.kind() is .IntegerNode | .SourceLineNode | .FloatNode | .RationalNode | .ImaginaryNode | .TrueNode | .FalseNode | .NilNode || rn.cops.util.parser_literal.is_sym(node)
+}
+
+/// `Builder#static_regexp_node`: whether `regexp =~ value` is a
+/// `match_with_lvasgn`.
+priv fn Walk.is_static_regexp(walk: Walk, node: prism.Node) -> bool {
+    if node.kind() == .RegularExpressionNode { return true }
+    let .Some(regexp) = node.as_interpolated_regular_expression_node() else { return false }
+    let parts = regexp.parts()
+    for i in 0..parts.len() {
+        if parts.at(i).kind() == .StringNode { continue }
+        let .Some(embedded) = parts.at(i).as_embedded_statements_node() else { return false }
+        if !walk.static_begin || (embedded.statements() is .Some(statements) && !are_static_strings(statements)) { return false }
+    }
+    true
+}
+
+/// `Builder#static_string` on the children of a `begin`.
+priv fn are_static_strings(statements: prism.StatementsNode) -> bool { statements.body().all({ node => is_static_string(node) }) }
+
+priv fn is_static_string(node: prism.Node) -> bool {
+    // A string on several lines is a `dstr` in Parser.
+    if node.kind() == .StringNode { return std.bytes.find_byte_opt(node.location().as_slice(), '\n').is_none() }
+    let .Some(parentheses) = node.as_parentheses_node() else { return false }
+    let .Some(body) = parentheses.body() else { return true }
+    body.as_statements_node() is .Some(statements) && are_static_strings(statements)
+}
+
+/// `on_when`
+priv fn Walk.visit_when(mut walk: Walk, clause: prism.WhenNode) {
+    let conditions = clause.conditions()
+    walk.check_regexps([node for node in conditions.iter() if is_regexp(node)])
+    walk.visit_children(clause.as_node())
+}
+
+/// `on_in_pattern`. Prism wraps the pattern in its guard.
+priv fn Walk.visit_in(mut walk: Walk, clause: prism.InNode) {
+    let pattern = clause.pattern()
+    let guard: Option<prism.Node> = .None
+    if pattern.as_if_node() is .Some(conditional) {
+        guard = .Some(conditional.predicate())
+        if conditional.statements() is .Some(statements) { pattern = statements.body().at(0) }
+    } else if pattern.as_unless_node() is .Some(conditional) {
+        guard = .Some(conditional.predicate())
+        if conditional.statements() is .Some(statements) { pattern = statements.body().at(0) }
+    }
+    walk.check_regexps(pattern_regexps(pattern))
+    walk.visit(pattern)
+    if guard is .Some(condition) { walk.visit(condition) }
+    if clause.statements() is .Some(statements) { walk.visit(statements.as_node()) }
+}
+
+/// The pattern if it is a regexp, else `each_descendant(:regexp)`.
+priv fn pattern_regexps(pattern: prism.Node) -> Vec<prism.Node> {
+    if is_regexp(pattern) { return [pattern] }
+    let regexps: Vec<prism.Node> = []
+    for id in pattern.index() + 1..pattern.end() {
+        let node = pattern.t.at(id)
+        if is_regexp(node) || node.kind() is .MatchLastLineNode | .InterpolatedMatchLastLineNode { regexps.push(node) }
+    }
+    move regexps
+}
+
+/// Parser has the `else` of an `unless` first.
+priv fn Walk.visit_unless(mut walk: Walk, conditional: prism.UnlessNode) {
+    walk.visit(conditional.predicate())
+    if conditional.else_clause() is .Some(clause) { walk.visit(clause.as_node()) }
+    if conditional.statements() is .Some(statements) { walk.visit(statements.as_node()) }
+}
+
+/// Any of the regexps may have matched: allows as many captures as the one
+/// with most has.
+priv fn Walk.check_regexps(mut walk: Walk, regexps: [prism.Node]) {
+    let most: Option<u64> = .None
+    for regexp in regexps {
+        if walk.captures(regexp) is .Some(count) { most = .Some(std.num.max(most ?? 0, count)) }
+    }
+    walk.valid_ref = most
+}
+
+/// `check_regexp`, which leaves the last match as it was when the regexp has
+/// an interpolation.
+priv fn Walk.check_regexp(mut walk: Walk, regexp: prism.Node) {
+    if walk.captures(regexp) is .Some(count) { walk.valid_ref = .Some(count) }
+}
+
+/// The number of groups that `$1` and so on can refer to: the named ones if
+/// there are any. A regexp that regexp_parser rejects has none.
+priv fn Walk.captures(walk: Walk, regexp: prism.Node) -> Option<u64> {
+    let text: Vec<u8> = []
+    let extended = walk.regexp_text(regexp, mut text)?
+    let (named, numbered) = capture_counts(std.text.from_utf8_lossy(text), extended) ?? (0, 0)
+    .Some(if named > 0 { named } else { numbered })
+}
+
+/// Adds a regexp's text to `out` and returns whether it has the `x` option.
+/// `None` if it has a `#{}`.
+priv fn Walk.regexp_text(walk: Walk, regexp: prism.Node, mut out: Vec<u8>) -> Option<bool> {
+    if regexp.as_regular_expression_node() is .Some(literal) {
+        walk.source.buffer_bytes(literal.content_loc().start(), literal.content_loc().end(), mut out)
+        return .Some(literal.is_extended())
+    }
+    if regexp.as_match_last_line_node() is .Some(literal) {
+        walk.source.buffer_bytes(literal.content_loc().start(), literal.content_loc().end(), mut out)
+        return .Some(literal.is_extended())
+    }
+    let (parts, extended) = if regexp.as_interpolated_regular_expression_node() is .Some(literal) {
+        (literal.parts(), literal.is_extended())
+    } else {
+        let literal = regexp.as_interpolated_match_last_line_node()?
+        (literal.parts(), literal.is_extended())
+    }
+    for part in parts.iter() {
+        if part.kind() == .EmbeddedStatementsNode { return .None }
+        let range = if part.as_embedded_variable_node() is .Some(embedded) { embedded.variable().location() } else { part.location() }
+        walk.source.buffer_bytes(range.start(), range.end(), mut out)
+    }
+    .Some(extended)
+}
+
+/// `on_nth_ref`
+priv fn Walk.check_reference(mut walk: Walk, reference: prism.NumberedReferenceReadNode) {
+    let .Some(valid) = walk.valid_ref else { return }
+    let number = reference.number().to_u64()
+    if number <= valid { return }
+    let count = if valid == 0 { "no" } else { "${valid}" }
+    let group = if valid == 1 { "group" } else { "groups" }
+    let range = reference.location()
+    walk.offenses.push(rn.offense.Offense.warning(COP_NAME, "$$${number} is out of range (${count} regexp capture ${group} detected).", range.start(), range.end()))
+}
+
+/// The capture groups of a regexp as `RegexpNode#each_capture` counts them,
+/// `(named, numbered)`, or `None` where regexp_parser raises.
+pub fn capture_counts(source: str, extended: bool) -> Option<(u64, u64)> {
+    let tree = rn.cops.style_redundant_regexp_escape.regexp_tree.parse(std.bytes.of_str(source), extended)?
+    let named: u64 = 0
+    let numbered: u64 = 0
+    for expression in tree.exprs {
+        match expression.kind {
+            .Group(.Named) => { named += 1 }
+            .Group(.Capture) => { numbered += 1 }
+            _ => {}
+        }
+    }
+    .Some((named, numbered))
+}

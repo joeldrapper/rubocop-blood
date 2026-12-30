@@ -1,0 +1,92 @@
+namespace rn.cops.layout_single_line_block_chain
+
+pub const COP_NAME: str = "Layout/SingleLineBlockChain"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutSingleLineBlockChain), notes: "0 diffs (cop enabled via --only / -c): spec corpus (6 offenses), 5 default repos (8503), 2 config variants incl. AutoCorrect: false, edge cases (&., numbered/it blocks, lambdas, super, .(), op-assign/masgn targets, heredocs, CRLF, BOM, tabs, multibyte); -a/-A acdiff 0 diffs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutSingleLineBlockChain(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.BlockNode) {
+        let .Some(block) = nodes.node(id).as_block_node() else { continue }
+        // The call the block is given to is Parser's `block` node.
+        let .Some(call) = nodes.parent(id) else { continue }
+        if check(call, block.opening_loc(), block.closing_loc(), file) is .Some(offense) { offenses.push(move offense) }
+    }
+    for id in nodes.ids_of(.LambdaNode) {
+        let .Some(lambda) = nodes.node(id).as_lambda_node() else { continue }
+        if check(id, lambda.opening_loc(), lambda.closing_loc(), file) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `offending_range`, from the block's side: reports the dot and selector
+/// of the call that `receiver`, a block, is the receiver of.
+priv fn check(receiver: u32, open: prism.Location, close: prism.Location, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let index = file.source.line_index()
+    let line = index.line_of(close.start())
+    if index.line_of(open.start()) < line { return .None }
+    let parent = nodes.parent(receiver)?
+    // A receiver is its call's first child; no other block comes first.
+    if parent + 1 != receiver { return .None }
+    let (dot, selector) = dot_and_selector(nodes.node(parent))?
+
+    // `call_method_after_block?`
+    let (dot_line, dot_column) = index.line_col(dot.start())
+    let (_, selector_column) = index.line_col(selector.start())
+    if dot_line > line + 1 || dot_column >= selector_column { return .None }
+    if heredoc_opened_on(dot_line, receiver, file) { return .None }
+
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = corrector.insert_before(dot.start(), selector.end(), "\n")
+    let message = "Put method call on a separate line if chained to a single line block."
+    .Some(rn.offense.Offense.new(COP_NAME, message, dot.start(), selector.end()).corrected_with(move corrector))
+}
+
+/// The call's `loc.dot` and `selector_range`, which is the parenthesis for
+/// `foo.()`.
+priv fn dot_and_selector(node: prism.Node) -> Option<(prism.Location, prism.Location)> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            .Some((call.call_operator_loc()?, call.message_loc() ?? call.opening_loc()?))
+        }
+        .CallOperatorWriteNode => {
+            let write = node.as_call_operator_write_node()?
+            .Some((write.call_operator_loc()?, write.message_loc()?))
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            .Some((write.call_operator_loc()?, write.message_loc()?))
+        }
+        .CallAndWriteNode => {
+            let write = node.as_call_and_write_node()?
+            .Some((write.call_operator_loc()?, write.message_loc()?))
+        }
+        .CallTargetNode => {
+            let target = node.as_call_target_node()?
+            .Some((target.call_operator_loc(), target.message_loc()))
+        }
+        _ => .None
+    }
+}
+
+/// `heredoc_opened_before?`: a heredoc in the receiver opens on the 1-based
+/// `line`.
+priv fn heredoc_opened_on(line: u64, receiver: u32, file: rn.cops.FileContext) -> bool {
+    let nodes = file.nodes()
+    for id in receiver..nodes.end(receiver) {
+        if rn.cops.util.heredoc.heredoc(nodes.node(id)) is .Some(heredoc) && file.source.line_index().line_of(heredoc.opening.start()) + 1 == line { return true }
+    }
+    false
+}

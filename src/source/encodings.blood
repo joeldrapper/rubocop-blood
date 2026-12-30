@@ -1,0 +1,347 @@
+/// Source encodings, the way Parser's `Source::Buffer` handles them.
+///
+/// `Parser::Source::Buffer#source=` looks for a UTF-8 BOM or a magic
+/// encoding comment (`recognize_encoding`), re-encodes the file to UTF-8
+/// with Ruby's `String#encode` and rejects it if that fails or the result is
+/// not valid. Positions are then character offsets into the UTF-8 text.
+/// Without a BOM or magic comment the bytes are taken as UTF-8; `binary`
+/// (ASCII-8BIT) keeps the bytes, so positions count bytes.
+///
+/// The tables in `encodings_table.blood` are generated from Ruby's own
+/// transcoders by `ruby/gen_encoding_tables.rb`.
+///
+/// Not modelled (upstream behaviour differs, all very rare in Ruby sources):
+/// - UTF8-MAC, CESU-8 and the UTF8 carrier variants are treated as UTF-8
+///   (upstream's `encode` composes UTF8-MAC sequences, changing columns).
+/// - Multi-byte encodings other than Shift_JIS, Windows-31J and EUC-JP
+///   (Big5, GBK, GB18030, EUC-KR, CP949, ...) and the ASCII-incompatible
+///   ones (UTF-16/32, ISO-2022-JP, ...) are `Unsupported`: characters are
+///   approximated as one byte below 0x80 and two bytes from 0x80, never an
+///   error, and their lines are shown lossily.
+namespace rn.source.encodings
+
+/// How an encoding is handled.
+@derive(Copy, Eq)
+pub enum Kind {
+    Utf8
+    /// ASCII-8BIT: positions count bytes, lines are shown as raw bytes.
+    Binary
+    /// Index of a 128-entry table in `SINGLE_BYTE`.
+    SingleByte(u64)
+    /// 0: EUC-JP, 1: Windows-31J, 2: Shift_JIS.
+    MultiByte(u64)
+    /// Ruby has no converter to UTF-8: fine while the file is ASCII-only.
+    NoConverter
+    Unsupported
+}
+
+/// An encoding Ruby knows, by canonical name (`Encoding#name`).
+@derive(Eq)
+pub struct Encoding {
+    pub name: str
+    pub kind: Kind
+}
+
+pub const Encoding.BINARY: Encoding = Encoding { name: "ASCII-8BIT", kind: Kind.Binary }
+
+pub const Encoding.UTF_8: Encoding = Encoding { name: "UTF-8", kind: Kind.Utf8 }
+
+pub fn Encoding.is_binary(encoding: Encoding) -> bool { encoding.kind == .Binary }
+
+/// Whether native code transcodes this encoding to UTF-8 the way Ruby does
+/// (a single- or multi-byte table), so decoding is exact.
+pub fn Encoding.transcodes(encoding: Encoding) -> bool { encoding.kind is .SingleByte(_) | .MultiByte(_) }
+
+// ---- finding the encoding ----
+
+/// `Parser::Source::Buffer.recognize_encoding`: the encoding named by a BOM
+/// or a magic comment on the first line (the second after a shebang).
+///
+/// Upstream quirks reproduced: the comment must start the line with `#`; the
+/// second line only counts when it ends with a newline; `ENCODING_RE` needs
+/// whitespace or `#` before `coding`, so Vim's `fileencoding=` is not
+/// recognised; the match is case-sensitive.
+pub fn recognize_encoding(src: [u8]) -> Result<Option<Encoding>, str> needs { std.sys.Env } {
+    if src.starts_with([0xEF, 0xBB, 0xBF]) { return .Ok(.Some(Encoding.UTF_8)) }
+    let from: u64 = 0
+    let to = std.bytes.find_byte(src, 0, src.len(), '\n')
+    if src.starts_with("#!") {
+        if to == src.len() { return .Ok(.None) }
+        from = to + 1
+        to = std.bytes.find_byte(src, from, src.len(), '\n')
+        if to == src.len() { return .Ok(.None) }
+    }
+    if from == to || src[from] != '#' { return .Ok(.None) }
+    let line = src[from..to]
+    let .Some((begin, end)) = match_encoding_re(line) else { return .Ok(.None) }
+    Encoding.find(std.text.from_utf8_lossy(line[begin..end]))
+}
+
+/// `ENCODING_RE` from Parser::Source::Buffer, returning the name group's
+/// span:
+///
+/// ```text
+/// /[\s#](en)?coding\s*[:=]\s*((utf8-mac)|([A-Za-z0-9_-]+?)(-unix|-dos|-mac)|([A-Za-z0-9_-]+))/
+/// ```
+priv fn match_encoding_re(line: [u8]) -> Option<(u64, u64)> {
+    for i in 0..line.len() {
+        if !is_space(line[i]) && line[i] != '#' { continue }
+        let word: u64 = if line[i + 1..].starts_with("en") { 8 } else { 6 }
+        if !line[i + 1..].starts_with(if word == 8 { "encoding" } else { "coding" }) { continue }
+        let separator = skip_space(line, i + 1 + word)
+        if separator == line.len() || !(line[separator] is ':' | '=') { continue }
+        let name = skip_space(line, separator + 1)
+        if line[name..].starts_with("utf8-mac") { return .Some((name, name + 8)) }
+        let end = name
+        while end < line.len() && is_name_byte(line[end]) {
+            end += 1
+            let rest = line[end..]
+            if rest.starts_with("-unix") || rest.starts_with("-dos") || rest.starts_with("-mac") { break }
+        }
+        if end > name { return .Some((name, end)) }
+    }
+    .None
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn skip_space(line: [u8], from: u64) -> u64 {
+    let at = from
+    while at < line.len() && is_space(line[at]) { at += 1 }
+    at
+}
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b is '_' | '-' }
+
+/// `Encoding.find(name)`. `Err` carries Ruby's ArgumentError message.
+/// `Ok(None)` is `internal`, which Ruby resolves to nil (no default internal
+/// encoding), so Parser behaves as if there were no comment.
+pub fn Encoding.find(name: str) -> Result<Option<Encoding>, str> needs { std.sys.Env } {
+    let lower = name.ascii_lower_str()
+    if lower == "internal" { return .Ok(.None) }
+    if lower == "external" || lower == "locale" || lower == "filesystem" { return .Ok(listed(locale_charmap())) }
+    // The aliases are in bytewise order.
+    let lo: u64 = 0
+    let hi: u64 = rn.source.encodings_table.NAMES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(rn.source.encodings_table.NAMES[mid].0, lower) {
+            .Equal => return .Ok(listed(rn.source.encodings_table.NAMES[mid].1))
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    .Err("unknown encoding name - ${name}")
+}
+
+/// The listed encoding of a canonical name.
+priv fn listed(canonical: str) -> Option<Encoding> {
+    for i in 0..rn.source.encodings_table.ENCODINGS.len() {
+        if rn.source.encodings_table.ENCODINGS[i].0 == canonical {
+            return .Some(Encoding { name: canonical.clone(), kind: rn.source.encodings_table.ENCODINGS[i].1 })
+        }
+    }
+    .None
+}
+
+/// Ruby's locale charmap: UTF-8 when the locale says so, else US-ASCII (the
+/// C/POSIX locale's ANSI_X3.4-1968).
+priv fn locale_charmap() -> str needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        let .Some(value) = std.sys.Env.var(name) else { continue }
+        if value.is_empty() { continue }
+        let locale = value.ascii_lower_str()
+        return if locale.contains("utf-8") || locale.contains("utf8") { "UTF-8" } else { "US-ASCII" }
+    }
+    "US-ASCII"
+}
+
+// ---- decoding ----
+
+/// One character of the source at a byte position.
+@derive(Copy, Eq)
+pub enum Char {
+    /// `len` bytes decoding to `cp` (None: not convertible to UTF-8).
+    Ok { len: u64, cp: Option<u32> }
+    /// Not a valid character; `prefix` bytes form the longest valid start.
+    Invalid { prefix: u64 }
+    /// The file ends inside a character.
+    Incomplete
+}
+
+/// Decodes the character at `src[i]` (a byte >= 0x80 for the single and
+/// multi-byte kinds; ASCII is always itself).
+pub fn Encoding.char_at(encoding: Encoding, src: [u8], i: u64) -> Char {
+    let b = src[i]
+    if b < 0x80 { return .Ok { len: 1, cp: .Some(b.to_u32()) } }
+    match encoding.kind {
+        .Utf8 => match try std.bytes.decode_utf8_at(src, i) {
+            .Ok(found) => {
+                let c: u32 = found.c
+                .Ok { len: found.len, cp: .Some(c) }
+            }
+            .Err(_) => .Invalid { prefix: 0 }
+        }
+        .Binary | .NoConverter => .Ok { len: 1, cp: .None }
+        .SingleByte(table) => match rn.source.encodings_table.SINGLE_BYTE[table * 128 + (b - 0x80).to_u64()] {
+            0xFFFFFFFF => .Invalid { prefix: 0 }
+            0 => .Ok { len: 1, cp: .None }
+            c => .Ok { len: 1, cp: .Some(c) }
+        }
+        .MultiByte(table) => multi_char_at(table, src, i)
+        .Unsupported => .Ok { len: if i + 1 < src.len() { 2 } else { 1 }, cp: .None }
+    }
+}
+
+/// The character at `src[i]` and its length, with U+FFFD for what has no
+/// UTF-8 equivalent and for each byte of an invalid sequence.
+pub fn Encoding.decode_at(encoding: Encoding, src: [u8], i: u64) -> (u32, u64) {
+    match encoding.char_at(src, i) {
+        .Ok { len, cp } => (cp ?? 0xFFFD, len)
+        _ => (0xFFFD, 1)
+    }
+}
+
+/// `bytes` in this (single or multi-byte, transcoding) encoding as UTF-8, as
+/// Parser's buffer re-encodes the source; `None` where a byte sequence is
+/// invalid or has no UTF-8 equivalent.
+pub fn Encoding.to_utf8(encoding: Encoding, bytes: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() * 2)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Ok { len, cp } = encoding.char_at(bytes, at) else { return .None }
+        out.push_scalar(cp?)
+        at += len
+    }
+    .Some(out)
+}
+
+priv fn multi_char_at(table: u64, src: [u8], i: u64) -> Char {
+    let len = lead_length(table, src[i])
+    if len == 0 { return .Invalid { prefix: 0 } }
+    if i + len > src.len() { return .Incomplete }
+    let sequence: u64 = 0
+    for b in src[i..i + len] { sequence = sequence << 8 | b.to_u64() }
+    let at = first_at_least(table, sequence)
+    if at < record_count(table) && record(table, at) >> 32 == sequence {
+        let c = record(table, at).to_u32()
+        return .Ok { len, cp: if c != 0 { .Some(c) } else { .None } }
+    }
+    // Two bytes that begin a sequence in the table are a valid start.
+    let start = sequence >> 8
+    let next = first_at_least(table, start << 8)
+    let begins = len == 3 && next < record_count(table) && record(table, next) >> 40 == start
+    .Invalid { prefix: if begins { 2 } else { 1 } }
+}
+
+/// Character length by lead byte (0: not a valid lead) for a multi-byte
+/// table.
+priv fn lead_length(table: u64, b: u8) -> u64 { rn.source.encodings_table.LEAD_LENGTHS[table * 256 + b.to_u64()].to_u64() }
+
+/// Record `i` of a multi-byte table: the packed sequence in the high half,
+/// the code point in the low.
+priv fn record(table: u64, i: u64) -> u64 {
+    match table {
+        0 => rn.source.encodings_table.EUC_JP[i]
+        1 => rn.source.encodings_table.WINDOWS_31J[i]
+        _ => rn.source.encodings_table.SHIFT_JIS[i]
+    }
+}
+
+priv fn record_count(table: u64) -> u64 {
+    match table {
+        0 => rn.source.encodings_table.EUC_JP.len()
+        1 => rn.source.encodings_table.WINDOWS_31J.len()
+        _ => rn.source.encodings_table.SHIFT_JIS.len()
+    }
+}
+
+/// The first record of a table whose sequence is `sequence` or above.
+priv fn first_at_least(table: u64, sequence: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = record_count(table)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if record(table, mid) >> 32 < sequence { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// ---- errors ----
+
+/// How `String#encode(UTF-8)` fails on this source, if it does: the message
+/// of Ruby's exception. Parser raises it from `Buffer#source=` and RuboCop
+/// reports it as `Lint/Syntax`.
+pub fn Encoding.conversion_error(encoding: Encoding, src: [u8]) -> Option<str> {
+    match encoding.kind {
+        // UTF-8 to UTF-8 is a no-op; Parser then checks validity.
+        .Utf8 => if (try std.bytes.validate_utf8(src)).is_ok() { .None } else { .Some("invalid byte sequence in UTF-8") }
+        .Binary | .Unsupported => .None
+        // String#encode returns ASCII-only strings as they are.
+        .NoConverter => if std.bytes.is_ascii(src) { .None } else { .Some("code converter not found (${encoding.name} to UTF-8)") }
+        .SingleByte(_) | .MultiByte(_) => encoding.transcode_error(src)
+    }
+}
+
+priv fn Encoding.transcode_error(encoding: Encoding, src: [u8]) -> Option<str> {
+    let at = std.bytes.find_non_ascii(src, 0, src.len())
+    while at < src.len() {
+        match encoding.char_at(src, at) {
+            .Ok { len, cp } => {
+                if cp.is_none() { return .Some(encoding.undefined_conversion(src[at..at + len])) }
+                at += len
+            }
+            .Invalid { prefix } => {
+                let end = at + std.num.max(prefix, 1)
+                let quoted = "\"${hex(src[at..end])}\""
+                if end < src.len() && (prefix > 1 || encoding.is_lead(src[at])) {
+                    return .Some("${quoted} followed by \"${inspect_byte(src[end])}\" on ${encoding.name}")
+                }
+                return .Some("${quoted} on ${encoding.name}")
+            }
+            .Incomplete => return .Some("incomplete \"${hex(src[at..])}\" on ${encoding.name}")
+        }
+    }
+    .None
+}
+
+/// The message for a character with no UTF-8 equivalent.
+priv fn Encoding.undefined_conversion(encoding: Encoding, character: [u8]) -> str {
+    let quoted = "\"${hex(character)}\""
+    for i in 0..rn.source.encodings_table.UNDEFINED_CONVERSION.len() {
+        if rn.source.encodings_table.UNDEFINED_CONVERSION[i].0 == encoding.name {
+            return rn.source.encodings_table.UNDEFINED_CONVERSION[i].1.replace("{}", quoted)
+        }
+    }
+    "${quoted} from ENC to UTF-8"
+}
+
+priv fn Encoding.is_lead(encoding: Encoding, b: u8) -> bool { encoding.kind is .MultiByte(table) && lead_length(table, b) > 1 }
+
+/// Bytes as `String#inspect` shows them in an error message: `\x81\x40`.
+priv fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        out.push("\\x")
+        std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+    }
+    out
+}
+
+/// One byte as `String#inspect` shows it, without the quotes.
+priv fn inspect_byte(b: u8) -> str {
+    match b {
+        '"' => "\\\""
+        '\\' => "\\\\"
+        '\n' => "\\n"
+        '\t' => "\\t"
+        '\r' => "\\r"
+        7 => "\\a"
+        8 => "\\b"
+        11 => "\\v"
+        12 => "\\f"
+        27 => "\\e"
+        _ if b >= 0x20 && b <= 0x7E => std.text.from_scalar(b.to_u32())
+        _ => hex([b])
+    }
+}

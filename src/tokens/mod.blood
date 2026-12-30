@@ -1,0 +1,525 @@
+/// The token stream upstream cops see as `processed_source.tokens`.
+///
+/// Many cops (most of `Layout`) walk RuboCop's tokens rather than the AST.
+/// Those are the Parser gem's tokens (`RuboCop::AST::Token`: a type such as
+/// `:tCOMMA`, a range and a text). Upstream builds them in one of two ways:
+///
+/// - target Ruby 3.3 and later: from Prism's tokens, converted by
+///   `RuboCop::AST::PrismLexer` (rubocop-ast 1.53.0);
+/// - target Ruby before 3.3: with the Parser gem's own lexer.
+///
+/// This module reproduces the first exactly (`rn.tokens.lex` converts the
+/// tokens of Prism's own lexer as `PrismLexer#to_a` does). The two agree on
+/// every token a cop is likely to look at (punctuation, operators, keywords,
+/// comments and their positions); where they differ is listed in
+/// `docs/tokens.md`, which also describes how the stream was verified against
+/// upstream.
+///
+/// # Using it from a cop
+///
+/// ```
+/// let tokens = rn.tokens.Tokens.new(file)
+/// let all = tokens.as_slice()                  // processed_source.tokens
+/// for i in 1..all.len() {                      // .each_cons(2)
+///     if all[i].kind == .tNL { continue }
+///     let (line, _) = tokens.line_col(all[i - 1].begin)
+/// }
+/// ```
+///
+/// - `Tokens.as_slice` is `processed_source.tokens`, in upstream's order
+///   (lexing order: a heredoc's body follows its opener, before the rest of
+///   the opener's line).
+/// - `Tokens.sorted` is `sorted_tokens` (by `begin_pos`), and
+///   `Tokens.within`, `Tokens.first_index_of` and `Tokens.last_index_of`
+///   mirror `tokens_within`, `first_token_index` and `last_token_index`.
+/// - `Token.begin` and `Token.end` are byte offsets into `SourceFile.raw`,
+///   like every position here, so they line up with Prism's node locations.
+///   Use `Tokens.line_col` (1-based line, 0-based character column, as
+///   `token.line` and `token.column`).
+/// - `Tokens.text` is `token.text` (the Parser token's value `to_s`'d:
+///   unescaped string contents, `""` for `tNL`, `16` for `0x10`).
+/// - The `Token` predicates (`comma`, `left_parens`, `equal_sign`, ...) and
+///   `Tokens.space_after` and `Tokens.space_before` are the methods of
+///   `RuboCop::AST::Token` with the same names.
+namespace rn.tokens
+
+/// A Parser gem token type (`RuboCop::AST::Token#type`).
+@derive(Copy, Eq, Hash, Show)
+pub enum Kind {
+    tAMPER2
+    tANDOP
+    tOP_ASGN
+    tANDDOT
+    tBACK_REF
+    tBACK_REF2
+    tBANG
+    tNEQ
+    tNMATCH
+    tLCURLY
+    tLBRACE_ARG
+    tLBRACE
+    tRCURLY
+    tLBRACK2
+    tLBRACK
+    tAREF
+    tASET
+    tRBRACK
+    tCARET
+    tCHARACTER
+    tCVAR
+    tCOLON
+    tCOLON2
+    tCOMMA
+    tCOMMENT
+    tCONSTANT
+    tDOT
+    tDOT2
+    tDOT3
+    tSTRING_DBEG
+    tSTRING_DEND
+    tSTRING_DVAR
+    tEQL
+    tEQ
+    tEQQ
+    tASSOC
+    tMATCH
+    tFLOAT
+    tIMAGINARY
+    tRATIONAL
+    tGVAR
+    tGT
+    tGEQ
+    tRSHFT
+    tSTRING_BEG
+    tSTRING_END
+    tIDENTIFIER
+    tIVAR
+    tINTEGER
+    kALIAS
+    kAND
+    kBEGIN
+    klBEGIN
+    kBREAK
+    kCASE
+    kCLASS
+    kDEF
+    kDEFINED
+    kDO
+    kDO_BLOCK
+    kDO_LAMBDA
+    kDO_COND
+    kEND
+    klEND
+    kENSURE
+    kELSE
+    kELSIF
+    kFALSE
+    kFOR
+    kIF
+    kIF_MOD
+    kIN
+    kMODULE
+    kNEXT
+    kNIL
+    kNOT
+    kOR
+    kREDO
+    kRESCUE
+    kRESCUE_MOD
+    kRETRY
+    kRETURN
+    kSELF
+    kSUPER
+    kTHEN
+    kTRUE
+    kUNDEF
+    kUNLESS
+    kUNLESS_MOD
+    kUNTIL
+    kUNTIL_MOD
+    kWHEN
+    kWHILE
+    kWHILE_MOD
+    kYIELD
+    k__ENCODING__
+    k__FILE__
+    k__LINE__
+    tLABEL
+    tLABEL_END
+    tLAMBEG
+    tLT
+    tLEQ
+    tCMP
+    tLSHFT
+    tFID
+    tMINUS
+    tLAMBDA
+    tNL
+    tNTH_REF
+    tLPAREN2
+    tLPAREN
+    tLPAREN_ARG
+    tRPAREN
+    tPERCENT
+    tQSYMBOLS_BEG
+    tQWORDS_BEG
+    tSYMBOLS_BEG
+    tWORDS_BEG
+    tXSTRING_BEG
+    tPLUS
+    tPIPE
+    tOROP
+    tEH
+    tREGEXP_BEG
+    tSEMI
+    tDIVIDE
+    tSTAR2
+    tPOW
+    tSTRING_CONTENT
+    tSYMBEG
+    tTILDE
+    tAMPER
+    tCOLON3
+    tBDOT2
+    tBDOT3
+    tUMINUS
+    tUNARY_NUM
+    tUPLUS
+    tSTAR
+    tDSTAR
+    tSPACE
+    tSTRING
+    tSYMBOL
+    tREGEXP_OPT
+}
+
+/// The type's name as upstream prints it (`:tCOMMA` -> `tCOMMA`).
+pub fn Kind.name(kind: Kind) -> str {
+    // It shows as `Kind.tCOMMA`.
+    "${kind}"[5..].clone()
+}
+
+/// A token's text, resolved by `Tokens.text`.
+@derive(Copy, Eq)
+pub enum Text {
+    /// `nil` in Parser (`tNL`, `tSPACE`, `tSTRING_DVAR`): `""`.
+    Nil
+    /// A slice of the source Prism lexed.
+    Slice(u32, u32)
+    /// A slice of the stream's own bytes.
+    Owned(u32, u32)
+}
+
+/// One token (`RuboCop::AST::Token`).
+@derive(Copy)
+pub struct Token {
+    kind: Kind
+    /// Byte offsets into `SourceFile.raw` (`begin_pos`/`end_pos`).
+    begin: u64
+    end: u64
+    text: Text
+}
+
+pub fn Token.comment(token: Token) -> bool { token.kind == .tCOMMENT }
+
+pub fn Token.semicolon(token: Token) -> bool { token.kind == .tSEMI }
+
+pub fn Token.left_bracket(token: Token) -> bool { token.kind == .tLBRACK || token.kind == .tLBRACK2 }
+
+pub fn Token.right_bracket(token: Token) -> bool { token.kind == .tRBRACK }
+
+pub fn Token.left_brace(token: Token) -> bool { token.kind == .tLBRACE }
+
+pub fn Token.left_curly_brace(token: Token) -> bool { token.kind == .tLCURLY || token.kind == .tLAMBEG }
+
+pub fn Token.right_curly_brace(token: Token) -> bool { token.kind == .tRCURLY }
+
+pub fn Token.left_parens(token: Token) -> bool { token.kind == .tLPAREN || token.kind == .tLPAREN2 }
+
+pub fn Token.right_parens(token: Token) -> bool { token.kind == .tRPAREN }
+
+pub fn Token.comma(token: Token) -> bool { token.kind == .tCOMMA }
+
+pub fn Token.regexp_dots(token: Token) -> bool { token.kind == .tDOT2 || token.kind == .tDOT3 }
+
+pub fn Token.new_line(token: Token) -> bool { token.kind == .tNL }
+
+/// A file's tokens. It borrows the file it was built from.
+pub struct Tokens {
+    tokens: Vec<Token>
+    /// `tokens` by `begin` (stable), empty when they are already in order.
+    by_begin: Vec<Token>
+    /// The bytes of the texts that are not slices of the source.
+    pool: Vec<u8>
+    /// The source as Prism lexed it (`Buffer#source`: UTF-8 with CRLF turned
+    /// into LF), which `Text.Slice` indexes; empty when that is `raw`.
+    converted: Vec<u8>
+    file: view rn.source.SourceFile
+    /// False for [Tokens.empty].
+    built: bool = true
+}
+
+/// The tokens of a file that was not lexed, as no cop reads them.
+pub fn Tokens.empty(file: rn.source.SourceFile) -> Tokens {
+    Tokens { tokens: [], by_begin: [], pool: [], converted: [], file, built: false }
+}
+
+/// Lexes `file` (one Prism parses without errors) as upstream does for
+/// target Ruby 3.3+.
+pub fn Tokens.new(file: rn.source.SourceFile) -> Tokens needs { rn.tokens.lex.Lexer } { Tokens.build(file, .None, []) }
+
+/// The tokens upstream gets from the Parser gem's lexer (target Ruby below
+/// 3.3, or `ParserEngine: parser_whitequark`). `root` is Prism's parse of
+/// `file.raw`.
+pub fn Tokens.whitequark(file: rn.source.SourceFile, root: prism.Node) -> Tokens needs { rn.tokens.lex.Lexer } {
+    Tokens.build(file, .Some(root), [])
+}
+
+/// The tokens a cop sees for `file` under its configuration. `root` is
+/// Prism's parse of `file.raw`; when that kept its tokens ([prism.parse_lexed])
+/// the file is not lexed again.
+pub fn Tokens.for_file(file: rn.source.SourceFile, root: prism.Node, config: rn.config.config.Config) -> Tokens needs { rn.tokens.lex.Lexer } {
+    // With a UTF-8 magic comment or none, Prism lexes alike whether or not
+    // the encoding is locked.
+    let lexed: [prism.Token] = if root.t.utf8 && !file.encoding().is_binary() { root.t.tokens } else { [] }
+    Tokens.build(file, if config.parser_engine() == "parser_whitequark" { .Some(root) } else { .None }, lexed)
+}
+
+/// The tokens of `file`, as the Parser gem's lexer gives them when `parser`
+/// has the file's root. `lexed` are Prism's tokens of `file.raw`, if known.
+priv fn Tokens.build(file: rn.source.SourceFile, parser: Option<prism.Node>, lexed: [prism.Token]) -> Tokens needs { rn.tokens.lex.Lexer } {
+    // Upstream lexes `Buffer#source`: UTF-8, with LF line endings. The magic
+    // comment changes the encoding of a binary buffer only (upstream's
+    // `encoding: false` for every other).
+    let locked = !file.encoding().is_binary()
+    let (converted, offsets) = file.buffer_source() ?? ([], [])
+    let is_raw = offsets.is_empty()
+    let relexed: Vec<prism.Token> = []
+    if !is_raw {
+        relexed = rn.tokens.lex.prism_lex(converted, locked)
+    } else if lexed.is_empty() {
+        relexed = rn.tokens.lex.prism_lex(file.raw, locked)
+    }
+    if parser.is_some() {
+        let marker_cr = end_marker_cr(if is_raw { file.raw.view_of() } else { converted.view_of() }, if relexed.is_empty() { lexed } else { relexed.view_of() })
+        if marker_cr is .Some(cr) {
+            if is_raw { converted = file.raw.clone() }
+            converted[cr] = ' '
+            relexed = rn.tokens.lex.prism_lex(converted, locked)
+        }
+    }
+
+    let lvar_reads: Vec<u32> = []
+    if parser is .Some(root) {
+        for read in rn.tokens.fname.lvar_reads(root) {
+            lvar_reads.push((if is_raw { read } else { std.slice.partition_point(offsets, { offset => offset.to_u64() < read }) }).to_u32())
+        }
+    }
+    let translation = rn.tokens.lex.translate(.{
+        src: if converted.is_empty() { file.raw.view_of() } else { converted.view_of() }
+        tokens: if relexed.is_empty() { lexed } else { relexed.view_of() }
+        whitequark: parser.is_some()
+        lvar_reads
+    })
+    let tokens = std.mem.take(mut translation.tokens)
+    if !is_raw {
+        for token in mut tokens {
+            token.begin = raw_offset(offsets, token.begin)
+            token.end = raw_offset(offsets, token.end)
+        }
+    }
+    if parser is .Some(root) {
+        rename_identifiers(mut tokens, root, file.raw)
+        if indented_end_marker(tokens, file.raw) is .Some(i) { tokens.truncate(i) }
+    }
+    Tokens { by_begin: sorted_unless_in_order(tokens), tokens, pool: std.mem.take(mut translation.pool), converted, file }
+}
+
+/// Where the CR is that keeps the Parser gem from ending the program at an
+/// `__END__` line, as Prism does.
+///
+/// A raw `__END__\r\r\n` line is `__END__\r\n` in the buffer source. Prism
+/// ends the program there; the Parser gem's lexer only takes `__END__` before
+/// LF, so it reads an identifier and lexes on. Blanking that CR (same length,
+/// inside no token) gives Prism the same reading.
+priv fn end_marker_cr(source: [u8], lexed: [prism.Token]) -> Option<u64> {
+    for token in lexed {
+        if token.t != rn.tokens.prism_types.__END__ { continue }
+        let cr = token.start.to_u64() + 7
+        return if cr < source.len() && source[cr..].starts_with(b"\r\n") { .Some(cr) } else { .None }
+    }
+    .None
+}
+
+/// The offset in `raw` of an offset in the buffer source. One past the end
+/// (Parser's range for an `=begin` comment at the end of the file) stays that
+/// far past it.
+priv fn raw_offset(offsets: [u32], at: u64) -> u64 {
+    let last = offsets.len() - 1
+    offsets[std.num.min(at, last)].to_u64() + at.saturating_sub(last)
+}
+
+/// What the Parser gem's lexer reads as `tIDENTIFIER` and Prism does not: a
+/// method name after `def`, `def recv.`, `alias` and `undef` even with `?` or
+/// `!`, and a constant that doesn't start with an ASCII capital (`Été`).
+priv fn rename_identifiers(mut tokens: Vec<Token>, root: prism.Node, raw: [u8]) {
+    let names = rn.tokens.fname.positions(root)
+    for token in mut tokens {
+        let at = token.begin
+        if token.kind == .tFID && (try std.slice.binary_search_by(names, { name => name.cmp(at) })).is_ok() { token.kind = .tIDENTIFIER }
+        if token.kind == .tCONSTANT && at < raw.len() && raw[at] >= 0x80 { token.kind = .tIDENTIFIER }
+    }
+}
+
+priv fn sorted_unless_in_order(tokens: [Token]) -> Vec<Token> {
+    for i in 1..tokens.len() {
+        if tokens[i - 1].begin <= tokens[i].begin { continue }
+        let sorted = tokens.to_vec()
+        sorted.sort_by_key({ token => token.begin })
+        return sorted
+    }
+    []
+}
+
+/// The index of an `__END__` that ends the file for the Parser gem though not
+/// for Ruby.
+///
+/// Parser's lexer skips blanks (space, tab, CR, VT, FF) at the start of a line
+/// before it looks for `__END__`, so `  __END__` alone on a line ends the file
+/// where Ruby and Prism read an identifier. This holds only where the lexer is
+/// at a line start: at the top of the file (after comments) or after an
+/// emitted newline. A BOM before it counts as nothing either.
+priv fn indented_end_marker(tokens: [Token], raw: [u8]) -> Option<u64> {
+    let at_line_start = true
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if at_line_start && token.kind == .tIDENTIFIER && is_alone(raw, token.begin, token.end) { return .Some(i) }
+        if token.kind != .tCOMMENT { at_line_start = token.kind == .tNL }
+    }
+    .None
+}
+
+/// Whether the range is `__END__`, with only blanks before it on its line and
+/// nothing after it.
+priv fn is_alone(raw: [u8], begin: u64, end: u64) -> bool {
+    if begin > end || end > raw.len() || raw[begin..end] != b"__END__" { return false }
+    let rest = raw[end..]
+    if !rest.is_empty() && !rest.starts_with(b"\n") && !rest.starts_with(b"\r\n") { return false }
+    let start = std.bytes.rfind_byte(raw[..begin], '\n').map_or(0, { move newline => newline + 1 })
+    let indent = raw[start..begin]
+    if start == 0 && indent.starts_with(b"\xEF\xBB\xBF") { indent = indent[3..] }
+    indent.all({ c => rn.tokens.values.is_space(c) })
+}
+
+/// `processed_source.tokens`.
+pub fn Tokens.as_slice(tokens: Tokens) -> [Token] { tokens.tokens.view_of() }
+
+pub fn Tokens.len(tokens: Tokens) -> u64 { tokens.tokens.len() }
+
+pub fn Tokens.is_empty(tokens: Tokens) -> bool { tokens.tokens.is_empty() }
+
+/// `processed_source.sorted_tokens` (by `begin_pos`).
+pub fn Tokens.sorted(tokens: Tokens) -> [Token] { if tokens.by_begin.is_empty() { tokens.tokens.view_of() } else { tokens.by_begin.view_of() } }
+
+/// The `i`-th token of `sorted_tokens`.
+pub fn Tokens.sorted_at(tokens: Tokens, i: u64) -> Token { if tokens.by_begin.is_empty() { tokens.tokens[i] } else { tokens.by_begin[i] } }
+
+/// `first_token_index(range)`: the first sorted index whose token begins at
+/// or after `begin`.
+pub fn Tokens.first_index_of(tokens: Tokens, begin: u64) -> Option<u64> {
+    let i = std.slice.partition_point(tokens.sorted(), { token => token.begin < begin })
+    if i < tokens.len() { .Some(i) } else { .None }
+}
+
+/// `last_token_index(range)`: the first sorted index whose token ends at or
+/// after `end`.
+pub fn Tokens.last_index_of(tokens: Tokens, end: u64) -> Option<u64> {
+    let i = std.slice.partition_point(tokens.sorted(), { token => token.end < end })
+    if i < tokens.len() { .Some(i) } else { .None }
+}
+
+/// `tokens_within(range)`: sorted tokens from `first_index_of(begin)` to
+/// `last_index_of(end)` inclusive (a missing bound is the stream's end, as
+/// Ruby's `sorted_tokens[nil..x]` and `[x..nil]`).
+pub fn Tokens.within(tokens: Tokens, begin: u64, end: u64) -> [Token] {
+    let first = tokens.first_index_of(begin) ?? 0
+    let after = tokens.last_index_of(end).map_or(tokens.len(), { move last => last + 1 })
+    tokens.sorted()[first..std.num.max(first, after)]
+}
+
+/// `token.text`.
+pub fn Tokens.text(tokens: Tokens, token: Token) -> [u8] {
+    match token.text {
+        .Nil => b""
+        .Slice(from, to) => {
+            if tokens.converted.is_empty() { tokens.file.raw.view_of()[from.to_u64()..to.to_u64()] } else { tokens.converted.view_of()[from.to_u64()..to.to_u64()] }
+        }
+        .Owned(from, to) => tokens.pool.view_of()[from.to_u64()..to.to_u64()]
+    }
+}
+
+/// `token.text` as (lossy) UTF-8.
+pub fn Tokens.text_str(tokens: Tokens, token: Token) -> str { std.text.from_utf8_lossy(tokens.text(token)) }
+
+/// `token.line`.
+pub fn Tokens.line(tokens: Tokens, token: Token) -> u64 { tokens.file.line_index().line_of(token.begin) + 1 }
+
+/// `token.space_after?`: the character at `end_pos` is whitespace.
+pub fn Tokens.space_after(tokens: Tokens, token: Token) -> bool { is_space_at(tokens.file.raw, token.end) }
+
+/// `token.space_before?`: the character before `begin_pos` (or at it, for a
+/// token at offset 0, as upstream) is whitespace.
+pub fn Tokens.space_before(tokens: Tokens, token: Token) -> bool { is_space_at(tokens.file.raw, token.begin.saturating_sub(1)) }
+
+priv fn is_space_at(raw: [u8], at: u64) -> bool { at < raw.len() && rn.tokens.values.is_space(raw[at]) }
+
+/// `unescape_string(string, quote)`.
+pub fn unescape_string(s: [u8], quote: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    rn.tokens.values.Quote.of(quote).unescape(s, mut out)
+    out
+}
+
+/// `RUBOCOP_NATIVE_DUMP_TOKENS=1 rubocop-native FILE...`: prints each file's
+/// tokens as one JSON line, `{"path":..,"tokens":[[type, begin, end, text],
+/// ...]}` with character offsets (Parser's `begin_pos`), for
+/// `bench/tokens/difftest.rb`. `text` is a string, or `{"hex": ...}` when it
+/// is not valid UTF-8. `RUBOCOP_NATIVE_TOKENS_WHITEQUARK=1` dumps the Parser
+/// gem lexer's stream (`Tokens.whitequark`).
+pub fn dump_main(paths: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, prism.C, rn.tokens.lex.Lexer } {
+    let whitequark = std.sys.Env.var("RUBOCOP_NATIVE_TOKENS_WHITEQUARK") == .Some("1")
+    for path in paths {
+        match rn.source.SourceFile.read(path) {
+            .Err(e) => std.sys.Stdio.eprintln("$path: ${e}")
+            .Ok(file) => {
+                let line = std.bytes.Bytes.new()
+                dump_file(mut line, path, file, whitequark)
+                line.push_str("\n")
+                if (try std.sys.Stdio.write_out(line.view_of())).is_err() { return 0 }
+            }
+        }
+    }
+    0
+}
+
+priv fn dump_file(mut out: std.bytes.Bytes, path: str, file: rn.source.SourceFile, whitequark: bool) needs { prism.C, rn.tokens.lex.Lexer } {
+    let tree = prism.parse(file.raw, .Latest)
+    out.push_str("{\"path\":")
+    std.json.push_str(mut out, path)
+    if tree.is_failure() || file.encoding_error().is_some() {
+        out.push_str(",\"skipped\":true}")
+        return
+    }
+    let tokens = if whitequark { Tokens.whitequark(file, tree.node()) } else { Tokens.new(file) }
+    let index = file.line_index()
+    out.push_str(",\"tokens\":[")
+    for i in 0..tokens.len() {
+        let token = tokens.tokens[i]
+        if i > 0 { out.push_str(",") }
+        out.push_str("[\"${token.kind.name()}\",${index.char_offset(token.begin)},${index.char_offset(token.end)},")
+        let text = tokens.text(token)
+        if std.bytes.is_valid_utf8(text) { std.json.push_str(mut out, std.text.from_utf8_lossy(text)) } else { out.push_str("{\"hex\":\"${std.enc.hex_str(text)}\"}") }
+        out.push_str("]")
+    }
+    out.push_str("]}")
+}

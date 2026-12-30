@@ -1,0 +1,126 @@
+namespace rn.cops.style_numeric_literal_prefix
+
+pub const COP_NAME: str = "Style/NumericLiteralPrefix"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNumericLiteralPrefix), notes: "0 diffs: spec corpus, 5 repos x {own, default} config, EnforcedOctalStyle: zero_only, whitequark sign folding fixtures; autocorrect -a/-A on rails, mastodon, discourse and the specs" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleNumericLiteralPrefix(Box.new(Configured {
+        is_zero_only: options.str("EnforcedOctalStyle") == .Some("zero_only")
+        is_whitequark: config.parser_engine() == "parser_whitequark"
+    })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    is_zero_only: bool
+    is_whitequark: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (nodes, source) = (file.nodes(), file.source)
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.IntegerNode) {
+        // Parser's `complex` has no `int` child.
+        if nodes.parent(id) is .Some(parent) && nodes.kind(parent) == .ImaginaryNode { continue }
+        let range = nodes.node(id).location()
+        let begin = if cop.is_whitequark { whitequark_begin(nodes, id, source.raw) } else { range.start() }
+        if cop.offense(source, begin, range.end()) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// Where whitequark's `int` begins: with the sign of a prefix `-@` or `+@`
+/// call, unless the literal has its own, and without the `+` of the base of a
+/// `**`.
+priv fn whitequark_begin(nodes: rn.cops.nodes.NodeIndex, id: u32, raw: [u8]) -> u64 {
+    let start = nodes.node(id).location().start()
+    if is_power_base(nodes, id) { return if raw[start] == '+' { start + 1 } else { start } }
+    if is_sign(raw[start]) { return start }
+    let child = id
+    while nodes.parent(child) is .Some(parent) {
+        let node = nodes.node(parent)
+        if node.location().start() < start {
+            return if node.as_call_node() is .Some(call) && is_unary_sign(call) { node.location().start() } else { start }
+        }
+        child = parent
+    }
+    start
+}
+
+/// Whether the integer is what a `**` raises. `+ 1 ** 2` is `(+ 1) ** 2` in
+/// Prism: a unary `-` binds looser than `**`, a unary `+` tighter.
+priv fn is_power_base(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent(id) else { return false }
+    let .Some(call) = nodes.node(parent).as_call_node() else { return false }
+    if call.name().as_slice() == b"**" { return true }
+    call.name().as_slice() == b"+@" && nodes.parent_node(parent) is .Some(outer) && outer.as_call_node() is .Some(power) && power.name().as_slice() == b"**"
+}
+
+priv fn is_unary_sign(call: prism.CallNode) -> bool {
+    (call.name().as_slice() == b"-@" || call.name().as_slice() == b"+@") && call.call_operator_loc().is_none()
+}
+
+priv fn is_sign(byte: u8) -> bool { byte == '-' || byte == '+' }
+
+/// The offense of the `int` at `begin..end`. Upstream's regexps anchor to a
+/// line, and a sign folded into the literal may stand on an earlier one.
+priv fn Configured.offense(cop: Configured, source: rn.source.SourceFile, begin: u64, end: u64) -> Option<rn.offense.Offense> {
+    let digits = if is_sign(source.raw[begin]) { begin + 1 } else { begin }
+    let literal = integer_part(source.raw[digits..end])
+    let line: u64 = 0
+    while line < literal.len() {
+        let line_end = line
+        while line_end < literal.len() && literal[line_end] != '\n' { line_end += 1 }
+        if cop.bad_prefix(literal[line..line_end]) is .Some(prefix) {
+            let corrected: Vec<u8> = []
+            source.buffer_bytes(digits, digits + line, mut corrected)
+            corrected.push_bytes(prefix.replacement)
+            source.buffer_bytes(digits + line + prefix.len, end, mut corrected)
+            return .Some(rn.offense.Offense.new(COP_NAME, prefix.message.clone(), begin, end).corrected_by([rn.offense.Edit.replace(digits, end, move corrected)]))
+        }
+        line = line_end + 1
+    }
+    .None
+}
+
+/// `IntegerNode#integer_part`, for a source without its sign.
+priv fn integer_part(source: [u8]) -> [u8] {
+    let end = source.find_index({ byte => byte is 'e' | 'E' | '.' }) ?? source.len()
+    source[..end]
+}
+
+struct Prefix {
+    len: u64
+    replacement: str
+    message: str
+}
+
+/// `literal_type`, by what follows the leading zero.
+priv fn Configured.bad_prefix(cop: Configured, literal: [u8]) -> Option<Prefix> {
+    if literal.len() < 2 || literal[0] != '0' { return .None }
+    let (letter, digits) = (literal[1], literal[2..])
+    if cop.is_zero_only {
+        if (letter == 'O' || letter == 'o') && is_number(digits, is_octal) { return .Some(Prefix { len: 2, replacement: "0", message: "Use 0 for octal literals." }) }
+    } else {
+        let message = "Use 0o for octal literals."
+        if letter == 'O' && is_number(digits, is_octal) { return .Some(Prefix { len: 2, replacement: "0o", message }) }
+        if is_number(literal[1..], is_octal) { return .Some(Prefix { len: 1, replacement: "0o", message }) }
+    }
+    if letter == 'X' && is_number(digits, is_upper_hex) { return .Some(Prefix { len: 2, replacement: "0x", message: "Use 0x for hexadecimal literals." }) }
+    if letter == 'B' && is_number(digits, is_binary) { return .Some(Prefix { len: 2, replacement: "0b", message: "Use 0b for binary literals." }) }
+    if (letter == 'D' || letter == 'd') && is_number(digits, is_decimal) { return .Some(Prefix { len: 2, replacement: "", message: "Do not use prefixes for decimal literals." }) }
+    .None
+}
+
+priv fn is_number(digits: [u8], is_digit: (u8) -> bool) -> bool { digits.len() > 0 && digits.all(is_digit) }
+
+priv fn is_octal(byte: u8) -> bool { byte >= '0' && byte <= '7' }
+
+priv fn is_binary(byte: u8) -> bool { byte == '0' || byte == '1' }
+
+priv fn is_decimal(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn is_upper_hex(byte: u8) -> bool { is_decimal(byte) || byte >= 'A' && byte <= 'F' }

@@ -1,0 +1,97 @@
+namespace rn.cops.style_array_coercion
+
+pub const COP_NAME: str = "Style/ArrayCoercion"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleArrayCoercion), notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default (63 offenses), rubocop spec suite, no options beyond Enabled/Safe; edge cases (`&.`, `::Array`, block/block-pass, ternary, elsif, empty else, unless/else, pattern guards, `%w[]`, `[*]`, heredoc operands, numblock/itblock, CRLF, Latin-1, Shift_JIS, Ruby 2.7/3.4, --only and config-enabled)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleArrayCoercion(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes()) }
+
+priv fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.ArrayNode, .IfNode, .UnlessNode]) {
+        let node = nodes.node(id)
+        let found = match node.kind() {
+            .ArrayNode => splat_offense(node, source)
+            .IfNode => if_offense(node, source)
+            _ => unless_offense(node, source)
+        }
+        if found is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
+}
+
+/// `on_array`: `[*paths]`.
+priv fn splat_offense(node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let array = node.as_array_node()?
+    if array.elements().len() != 1 || array.opening_loc()?.as_slice() != b"[" { return .None }
+    let range = array.elements().at(0).as_splat_node()?.expression()?.location()
+    let argument = source.text(range.start(), range.end())
+    let message = "Use `Array(${argument})` instead of `[*${argument}]`."
+    .Some(offense(move message, node.location().start(), node.location().end(), "Array(${argument})"))
+}
+
+priv fn offense(move message: str, begin: u64, end: u64, replacement: str) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))])
+}
+
+/// `on_if` for an `if` without a body. An `elsif` ends, in Parser, where its
+/// `else` branch does.
+priv fn if_offense(node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let node = node.as_if_node()?
+    if !is_blank(node.statements()) { return .None }
+    let body = rn.shapes.only_statement(node.subsequent()?.as_else_node()?.statements())?
+    let elsif = node.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif"
+    let end = if elsif { body.location().end() } else { node.location().end() }
+    check_offense(node.predicate(), body, node.location().start(), end, source)
+}
+
+/// `on_if` for an `unless` without a filled `else`.
+priv fn unless_offense(node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let node = node.as_unless_node()?
+    if node.else_clause() is .Some(else_clause) && !is_blank(else_clause.statements()) { return .None }
+    check_offense(node.predicate(), rn.shapes.only_statement(node.statements())?, node.location().start(), node.location().end(), source)
+}
+
+priv fn is_blank(body: Option<prism.StatementsNode>) -> bool {
+    match body {
+        .Some(statements) => statements.body().is_empty()
+        .None => true
+    }
+}
+
+
+/// `x = [x] unless x.is_a?(Array)`, taken apart.
+priv fn check_offense(condition: prism.Node, body: prism.Node, begin: u64, end: u64, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let write = body.as_local_variable_write_node()?
+    let name = write.name().as_slice()
+    if !is_array_check(condition, name) || !wraps(write.value(), name) { return .None }
+    let variable = source.text(write.name_loc().start(), write.name_loc().end())
+    .Some(offense("Use `Array(${variable})` instead of explicit `Array` check.", begin, end, "${variable} = Array(${variable})"))
+}
+
+/// `(send (lvar name) :is_a? (const nil? :Array))`.
+priv fn is_array_check(condition: prism.Node, name: [u8]) -> bool {
+    let .Some(call) = condition.as_call_node() else { return false }
+    if call.name().as_slice() != b"is_a?" || call.is_safe_navigation() || call.block().is_some() { return false }
+    let (.Some(receiver), .Some(arguments)) = (call.receiver(), call.arguments()) else { return false }
+    if !reads(receiver, name) || arguments.arguments().len() != 1 { return false }
+    arguments.arguments().at(0).as_constant_read_node() is .Some(constant) && constant.name().as_slice() == b"Array"
+}
+
+/// `(array (lvar name))`.
+priv fn wraps(value: prism.Node, name: [u8]) -> bool {
+    value.as_array_node() is .Some(array) && array.elements().len() == 1 && reads(array.elements().at(0), name)
+}
+
+priv fn reads(node: prism.Node, name: [u8]) -> bool {
+    node.as_local_variable_read_node() is .Some(variable) && variable.name().as_slice() == name
+}

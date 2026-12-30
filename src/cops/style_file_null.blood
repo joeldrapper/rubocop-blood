@@ -1,0 +1,339 @@
+namespace rn.cops.style_file_null
+
+pub const COP_NAME: str = "Style/FileNull"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleFileNull), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), -a/-A with native_autocorrect true (corpus + spec mini corpus), fixtures for SafeAutoCorrect true/false, TargetRubyVersion 2.6/3.4, csend, ::File, %q/%Q/%w/%W/%i/%I, heredocs, dstr/dsym/regexp/xstr text, escapes, hash/array/rescue/pattern parents, `_1`/`it`, directives, CRLF, `# encoding: binary`/euc-jp, invalid-escape strings, root-only str, __FILE__" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleFileNull(Box.new(Configured { corrects_safely: options.corrects_safely() })))
+}
+
+@derive(Copy)
+pub struct Configured { corrects_safely: bool }
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    // Whether each offense is for `nul`, which could be any word unless the file
+    // has `/dev/null` too.
+    let is_nul: Vec<bool> = []
+    let has_dev_null = false
+    each_str(file.nodes(), file.source.raw, file.path, { string =>
+        let .Some(device) = Device.of(string.value) else { return }
+        if device == .DevNull { has_dev_null = true }
+        if string.is_accepted { return }
+        let message = "Use `File::NULL` instead of `${std.text.from_utf8_lossy(string.value)}`."
+        let offense = rn.offense.Offense.new(COP_NAME, message, string.begin, string.end).corrected_by([rn.offense.Edit.replace(string.begin, string.end, b"File::NULL".to_vec())])
+        offense.correction_safe = cop.corrects_safely
+        offenses.push(move offense)
+        is_nul.push(device == .Nul)
+    })
+    if has_dev_null { return move offenses }
+    [offenses[i].clone() for i in 0..offenses.len() if !is_nul[i]]
+}
+
+@derive(Copy, Eq)
+enum Device { DevNull, Nul, NulColon }
+
+/// `%r{\A(/dev/null|NUL:?)\z}i`
+priv fn Device.of(value: [u8]) -> Option<Device> {
+    let length = value.len()
+    if length == 3 && std.bytes.eq_ignore_ascii_case(value, 0, 3, "nul") { return .Some(.Nul) }
+    if length == 4 && std.bytes.eq_ignore_ascii_case(value, 0, 4, "nul:") { return .Some(.NulColon) }
+    if length == 9 && std.bytes.eq_ignore_ascii_case(value, 0, 9, "/dev/null") { .Some(.DevNull) } else { .None }
+}
+
+/// A Parser `str`.
+@derive(Copy)
+struct Str {
+    begin: u64
+    end: u64
+    value: [u8]
+    /// Its parent is an `array`, `pair` or `dstr`.
+    is_accepted: bool
+}
+
+/// Visits every `str` of the file that could be a device. Text of more than one
+/// line is a `str` for each line, also in a symbol, a regexp or a command.
+priv fn each_str(nodes: rn.cops.nodes.NodeIndex, raw: [u8], path: [u8], visit: (Str) -> ()) {
+    for id in nodes.ids_of_any([.StringNode, .SourceFileNode, .SymbolNode, .RegularExpressionNode, .MatchLastLineNode, .XStringNode, .InterpolatedStringNode, .InterpolatedSymbolNode, .InterpolatedRegularExpressionNode, .InterpolatedMatchLastLineNode, .InterpolatedXStringNode]) {
+        let node = nodes.node(id)
+        if node.as_string_node() is .Some(string) {
+            visit_string(nodes, string, raw, visit)
+        } else if node.as_symbol_node() is .Some(symbol) {
+            visit_symbol(symbol, raw, visit)
+        } else if node.kind() == .SourceFileNode {
+            let is_accepted = nodes.parent_node(id) is .Some(parent) && parent.kind() is .ArrayNode | .AssocNode
+            visit(Str { begin: node.location().start(), end: node.location().end(), value: path, is_accepted })
+        } else if node.as_regular_expression_node() is .Some(regexp) {
+            visit_content(regexp.content_loc(), regexp.unescaped(), Quoting.of(regexp.opening_loc(), .Some(regexp.closing_loc())), raw, visit)
+        } else if node.as_match_last_line_node() is .Some(regexp) {
+            visit_content(regexp.content_loc(), regexp.unescaped(), Quoting.of(regexp.opening_loc(), .Some(regexp.closing_loc())), raw, visit)
+        } else if node.as_x_string_node() is .Some(command) {
+            visit_content(command.content_loc(), command.unescaped(), .Double, raw, visit)
+        } else if node.as_interpolated_string_node() is .Some(string) {
+            visit_parts(node, string.opening_loc(), string.closing_loc(), raw, visit)
+        } else if node.as_interpolated_symbol_node() is .Some(symbol) {
+            visit_parts(node, symbol.opening_loc(), symbol.closing_loc(), raw, visit)
+        } else if node.as_interpolated_regular_expression_node() is .Some(regexp) {
+            visit_parts(node, .Some(regexp.opening_loc()), .Some(regexp.closing_loc()), raw, visit)
+        } else if node.as_interpolated_match_last_line_node() is .Some(regexp) {
+            visit_parts(node, .Some(regexp.opening_loc()), .Some(regexp.closing_loc()), raw, visit)
+        } else if node.as_interpolated_x_string_node() is .Some(command) {
+            visit_parts(node, .Some(command.opening_loc()), .Some(command.closing_loc()), raw, visit)
+        }
+    }
+}
+
+/// A string that is not text between interpolations: a `str`, or a `dstr` of its
+/// lines.
+priv fn visit_string(nodes: rn.cops.nodes.NodeIndex, string: prism.StringNode, raw: [u8], visit: (Str) -> ()) {
+    let node = string.as_node()
+    let opening = string.opening_loc()
+    let is_accepted = false
+    let is_word = false
+    if nodes.parent_node(node.index()) is .Some(parent) {
+        if opening.is_none() && is_interpolated(parent) { return }
+        is_accepted = parent.kind() is .ArrayNode | .RescueNode | .AssocNode | .InterpolatedStringNode
+        is_word = parent.as_array_node() is .Some(array) && array.opening_loc() is .Some(bracket) && bracket.as_slice().starts_with(b"%")
+    }
+    // `?x`
+    if opening is .Some(mark) && mark.as_slice().starts_with(b"?") { return }
+    let content = string.content_loc()
+    let quoting: Quoting = if opening is .Some(quote) { Quoting.of(quote, string.closing_loc()) } else { .Double }
+    let text = Text { begin: content.start(), end: content.end(), quoting, is_accepted: true }
+    if !is_word && text.is_multiline(raw) {
+        text.visit_lines(raw, visit)
+    } else {
+        visit(Str { begin: node.location().start(), end: node.location().end(), value: string.unescaped(), is_accepted })
+    }
+}
+
+priv fn is_interpolated(node: prism.Node) -> bool {
+    node.kind() is .InterpolatedStringNode | .InterpolatedSymbolNode | .InterpolatedRegularExpressionNode | .InterpolatedMatchLastLineNode | .InterpolatedXStringNode
+}
+
+/// A symbol on one line is a `sym`, on more a `dsym`.
+priv fn visit_symbol(symbol: prism.SymbolNode, raw: [u8], visit: (Str) -> ()) {
+    let .Some(opening) = symbol.opening_loc() else { return }
+    let content = symbol.content_loc()
+    let text = Text { begin: content.start(), end: content.end(), quoting: Quoting.of(opening, symbol.closing_loc()), is_accepted: false }
+    if text.is_multiline(raw) { text.visit_lines(raw, visit) }
+}
+
+/// The text of a regexp or command without interpolation.
+priv fn visit_content(content: prism.Location, value: [u8], quoting: Quoting, raw: [u8], visit: (Str) -> ()) {
+    let text = Text { begin: content.start(), end: content.end(), quoting, is_accepted: false }
+    if text.begin == text.end { return }
+    if text.is_multiline(raw) { text.visit_lines(raw, visit) } else { visit(Str { begin: text.begin, end: text.end, value, is_accepted: false }) }
+}
+
+/// The text between interpolations. Prism can split it where Parser does not
+/// (each line of a `<<~` heredoc is a part), so adjacent parts are joined.
+priv fn visit_parts(node: prism.Node, opening: Option<prism.Location>, closing: Option<prism.Location>, raw: [u8], visit: (Str) -> ()) {
+    let quoting: Quoting = if opening is .Some(quote) { Quoting.of(quote, closing) } else { .Double }
+    let parts = rn.cops.util.children(node)
+    let first: u64 = 0
+    while first < parts.len() {
+        if !is_text(parts[first]) {
+            first += 1
+            continue
+        }
+        let next = first + 1
+        while next < parts.len() && is_text(parts[next]) && parts[next].location().start() == parts[next - 1].location().end() { next += 1 }
+        let text = Text { begin: parts[first].location().start(), end: parts[next - 1].location().end(), quoting, is_accepted: node.kind() == .InterpolatedStringNode }
+        // A word of `%W` has no quotes of its own, and is never split.
+        if opening.is_some() && text.is_multiline(raw) {
+            visit_part_lines(text, parts[first..next], raw, visit)
+        } else {
+            visit(Str { begin: text.begin, end: text.end, value: joined(parts[first..next]), is_accepted: text.is_accepted })
+        }
+        first = next
+    }
+}
+
+priv fn is_text(node: prism.Node) -> bool { node.as_string_node() is .Some(string) && string.opening_loc().is_none() }
+
+priv fn joined(parts: [prism.Node]) -> Vec<u8> {
+    let value: Vec<u8> = []
+    for part in parts {
+        if part.as_string_node() is .Some(string) { value.push_bytes(string.unescaped()) }
+    }
+    move value
+}
+
+/// The lines of joined parts. Prism has the value of one that is a whole part.
+priv fn visit_part_lines(text: Text, parts: [prism.Node], raw: [u8], visit: (Str) -> ()) {
+    let begin = text.begin
+    while begin < text.end {
+        let end = text.line_end(raw, begin)
+        if std.slice.find_index(parts, { part => part.location().start() == begin && part.location().end() == end }) is .Some(whole) {
+            visit(Str { begin, end, value: joined(parts[whole..whole + 1]), is_accepted: text.is_accepted })
+        } else {
+            text.visit_line(raw, begin, end, visit)
+        }
+        begin = end
+    }
+}
+
+/// Text of a literal as it is in the source.
+@derive(Copy)
+struct Text {
+    begin: u64
+    end: u64
+    quoting: Quoting
+    is_accepted: bool
+}
+
+priv fn Text.is_multiline(text: Text, raw: [u8]) -> bool { text.line_end(raw, text.begin) < text.end }
+
+/// The end of the line at `begin`, after its newline. An escaped newline does
+/// not end a line where escapes mean something.
+priv fn Text.line_end(text: Text, raw: [u8], begin: u64) -> u64 {
+    let from = begin
+    loop {
+        let newline = std.bytes.find_byte(raw, from, text.end, '\n')
+        if newline == text.end { return newline }
+        if text.quoting is .Single(_, _) || !is_escaped(raw[begin..newline]) { return newline + 1 }
+        from = newline + 1
+    }
+}
+
+/// Whether the newline (LF or CRLF) after `line` is escaped.
+priv fn is_escaped(line: [u8]) -> bool {
+    let end = line.len()
+    if line.ends_with(b"\r") { end -= 1 }
+    let begin = end
+    while begin > 0 && line[begin - 1] == '\\' { begin -= 1 }
+    (end - begin) % 2 == 1
+}
+
+priv fn Text.visit_lines(text: Text, raw: [u8], visit: (Str) -> ()) {
+    let begin = text.begin
+    while begin < text.end {
+        let end = text.line_end(raw, begin)
+        text.visit_line(raw, begin, end, visit)
+        begin = end
+    }
+}
+
+priv fn Text.visit_line(text: Text, raw: [u8], begin: u64, end: u64, visit: (Str) -> ()) {
+    if unescape(raw[begin..end], text.quoting) is .Some(value) { visit(Str { begin, end, value, is_accepted: text.is_accepted }) }
+}
+
+/// What a backslash does in a literal.
+@derive(Copy)
+enum Quoting {
+    /// `'...'`, `%q`, `%s`, `<<~'EOS'`: escapes itself and the delimiters.
+    Single(u8, u8)
+    /// `"..."`, `%Q`, backticks, `<<~EOS`.
+    Double
+    /// `/.../`, `%r`: escapes the closing delimiter, but not a bracket.
+    Regexp(u8)
+}
+
+priv fn Quoting.of(opening: prism.Location, closing: Option<prism.Location>) -> Quoting {
+    let quote = opening.as_slice()
+    if quote.starts_with(b"<<") { return if std.bytes.find_byte_opt(quote, '\'').is_some() { .Single(0, 0) } else { .Double } }
+    let close: u8 = if closing is .Some(delimiter) && delimiter.end() > delimiter.start() { delimiter.as_slice()[0] } else { 0 }
+    if quote.starts_with(b"/") || quote.starts_with(b"%r") { return .Regexp(close) }
+    let is_single = quote.starts_with(b"'") || quote.starts_with(b":'") || quote.starts_with(b"%q") || quote.starts_with(b"%s")
+    if is_single { .Single(quote[quote.len() - 1], close) } else { .Double }
+}
+
+/// The value of a line, or `None` for one with an escape that no device's name
+/// could come from (Prism only has the value of all the lines).
+priv fn unescape(text: [u8], quoting: Quoting) -> Option<Vec<u8>> {
+    let value: Vec<u8> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] != '\\' || at + 1 >= text.len() {
+            value.push(text[at])
+            at += 1
+            continue
+        }
+        let escaped = text[at + 1]
+        match quoting {
+            .Single(open, close) => {
+                if escaped != '\\' && (escaped == 0 || (escaped != open && escaped != close)) { value.push('\\') }
+                value.push(escaped)
+                at += 2
+            }
+            _ if escaped == '\n' => { at += 2 }
+            _ if escaped == '\r' && text[at + 2..].starts_with(b"\n") => { at += 3 }
+            .Regexp(close) => {
+                if escaped != close || escaped is ')' | ']' | '}' | '>' { value.push('\\') }
+                value.push(escaped)
+                at += 2
+            }
+            .Double => { at = unescape_double(text, at + 1, mut value)? }
+        }
+    }
+    .Some(move value)
+}
+
+/// Adds what an escape, of which `at` is the character after the backslash,
+/// stands for, and returns its end.
+priv fn unescape_double(text: [u8], at: u64, mut value: Vec<u8>) -> Option<u64> {
+    let next = at + 1
+    match text[at] {
+        'n' => value.push('\n')
+        't' => value.push('\t')
+        'r' => value.push('\r')
+        's' => value.push(' ')
+        'a' => value.push(7)
+        'b' => value.push(8)
+        'e' => value.push(27)
+        'f' => value.push(12)
+        'v' => value.push(11)
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            let (code, end) = number(text, at, 3, 8)
+            value.push((code & 0xff).to_u8())
+            next = end
+        }
+        'x' => {
+            let (code, end) = number(text, next, 2, 16)
+            if end == next { return .None }
+            value.push(code.to_u8())
+            next = end
+        }
+        'u' if text[next..].starts_with(b"{") => {
+            // Several characters can be between the braces.
+            next += 1
+            while next < text.len() && text[next] != '}' {
+                if rn.cops.util.is_space(text[next]) {
+                    next += 1
+                    continue
+                }
+                let (code, end) = number(text, next, 6, 16)
+                if end == next || code > 127 { return .None }
+                value.push(code.to_u8())
+                next = end
+            }
+            next += 1
+        }
+        'u' => {
+            let (code, end) = number(text, next, 4, 16)
+            if end == next || code > 127 { return .None }
+            value.push(code.to_u8())
+            next = end
+        }
+        'c' | 'C' | 'M' => return .None
+        other => value.push(other)
+    }
+    .Some(next)
+}
+
+/// The number of up to `length` digits at `at`, and its end.
+priv fn number(text: [u8], at: u64, length: u64, radix: u64) -> (u64, u64) {
+    let value: u64 = 0
+    let end = at
+    while end < text.len() && end - at < length {
+        let .Some(digit) = std.enc.hex_nibble(text[end]) else { break }
+        if digit.to_u64() >= radix { break }
+        value = value * radix + digit.to_u64()
+        end += 1
+    }
+    (value, end)
+}

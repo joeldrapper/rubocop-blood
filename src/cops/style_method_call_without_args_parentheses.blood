@@ -1,0 +1,196 @@
+namespace rn.cops.style_method_call_without_args_parentheses
+
+pub const COP_NAME: str = "Style/MethodCallWithoutArgsParentheses"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleMethodCallWithoutArgsParentheses), status: rn.cops.Status.Verified, notes: "Verified 0 diffs: spec corpus (87), 5 default repos (151), AllowedMethods/AllowedPatterns/TargetRuby 2.7/3.4 variants (1383), acdiff -a/-A spec+rails/mastodon/sinatra + 2 variants, edge files (CRLF, BOM, multibyte, tabs, heredoc, comments, &., it/numbered blocks, masgn splat, Ruby 2.7/3.4); re-checked on Shift_JIS/Windows-31J/EUC-JP/ISO-8859-1/binary/UTF-8 fixtures (LF/CRLF, def/class/sclass/endless/top-level, escapes, __LINE__), copdiff + acdiff -a/-A 0 diffs after matching binary files' UTF-8 fragment reparse" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.StyleMethodCallWithoutArgsParentheses(Box.new(Configured {
+        allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?
+        is_safe: options.corrects_safely()
+        parser: rn.cops.mixins.reparsed_equivalence.Parser.for_config(config)
+    })))
+}
+
+pub struct Configured {
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    is_safe: bool
+    parser: rn.cops.mixins.reparsed_equivalence.Parser
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, rx.Cache, std.sys.Env } {
+    let index = file.source.line_index()
+    let (candidates, raising) = cop.candidates(file.nodes(), file.parse.comment_list, index)
+    for at in raising {
+        let (line, column) = index.line_col(at)
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `name' for an instance of RuboCop::AST::Node" })
+    }
+    if candidates.is_empty() { return [] }
+    [cop.offense(parens) for parens in rn.cops.mixins.reparsed_equivalence.verified_by_reparse(file.source, cop.parser, candidates)]
+}
+
+priv fn Configured.offense(cop: Configured, parens: rn.cops.mixins.reparsed_equivalence.Item) -> rn.offense.Offense {
+    let offense = rn.offense.Offense.new(COP_NAME, "Do not use parentheses for method calls with no arguments.", parens.begin, parens.end).corrected_by([rn.offense.Edit.remove(parens.begin, parens.end)])
+    offense.correction_safe = cop.is_safe
+    move offense
+}
+
+/// The parentheses that a reparse may let go, and where the calls start on
+/// which upstream raises.
+fn Configured.candidates(cop: Configured, nodes: rn.cops.nodes.NodeIndex, comments: [prism.CommentRecord], index: rn.source.LineIndex) -> (Vec<rn.cops.mixins.reparsed_equivalence.Item>, Vec<u64>) needs { rx.Cache } {
+    let candidates: Vec<rn.cops.mixins.reparsed_equivalence.Item> = []
+    let raising: Vec<u64> = []
+    for (id, call) in nodes.calls() {
+        let .Some((begin, end)) = empty_parens(call) else { continue }
+        if is_ineligible(nodes, id, call) || cop.allowed.allowed(std.text.from_utf8_lossy(call.name().as_slice())) { continue }
+        if call.receiver().is_none() {
+            match same_name_assignment(nodes, id, call.name().as_slice()) {
+                .No => {}
+                .Yes => continue
+                .Raises => {
+                    raising.push(call.location().start())
+                    continue
+                }
+            }
+            if is_it_in_block(nodes, id, call) { continue }
+        }
+        if has_comment_beside(comments, index, begin, end) { continue }
+        candidates.push(rn.cops.mixins.reparsed_equivalence.Item { begin, end, scope: reparse_scope(nodes, id, begin, end) })
+    }
+    (move candidates, move raising)
+}
+
+/// The parentheses of a call without arguments.
+priv fn empty_parens(call: prism.CallNode) -> Option<(u64, u64)> {
+    let close = call.closing_loc()?
+    if call.arguments().is_some() || close.as_slice() != b")" || rn.cops.util.arguments.block_pass(call).is_some() { return .None }
+    .Some((call.opening_loc()?.start(), close.end()))
+}
+
+/// `ineligible_node?`, and `default_argument?`
+priv fn is_ineligible(nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    if name.len() > 0 && name[0] >= 'A' && name[0] <= 'Z' { return true }
+    let .Some(selector) = call.message_loc() else {
+        // `foo.()`
+        return name == b"call"
+    }
+    // `not()`
+    if name == b"!" && selector.as_slice() == b"not" { return true }
+    // A literal block would stand between the call and the `optarg`.
+    nodes.parent(id) is .Some(parent) && nodes.kind(parent) == .OptionalParameterNode && rn.shapes.literal_block(call).is_none()
+}
+
+@derive(Copy, Eq)
+priv enum Assigned {
+    No
+    Yes
+    /// `variable_in_mass_assignment?` asks an anonymous splat for its `name`.
+    Raises
+}
+
+/// `same_name_assignment?`: without its parentheses a call in the value of
+/// `foo = foo()` would read the variable.
+priv fn same_name_assignment(nodes: rn.cops.nodes.NodeIndex, id: u32, name: [u8]) -> Assigned {
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        if node.as_multi_write_node() is .Some(write) {
+            let assigned = assigned_among(write.lefts(), write.rest(), write.rights(), name)
+            if assigned != .No { return assigned }
+        } else if is_named(node, name) {
+            return .Yes
+        }
+    }
+    .No
+}
+
+/// `variable_in_mass_assignment?`, which stops at the first match.
+priv fn assigned_among(lefts: prism.NodeList, rest: Option<prism.Node>, rights: prism.NodeList, name: [u8]) -> Assigned {
+    for at in 0..lefts.len() {
+        let assigned = assigned_by(lefts.at(at), name)
+        if assigned != .No { return assigned }
+    }
+    if rest is .Some(rest) {
+        let assigned = assigned_by(rest, name)
+        if assigned != .No { return assigned }
+    }
+    for at in 0..rights.len() {
+        let assigned = assigned_by(rights.at(at), name)
+        if assigned != .No { return assigned }
+    }
+    .No
+}
+
+priv fn assigned_by(target: prism.Node, name: [u8]) -> Assigned {
+    if target.as_multi_target_node() is .Some(nested) { return assigned_among(nested.lefts(), nested.rest(), nested.rights(), name) }
+    if target.as_splat_node() is .Some(splat) {
+        return if splat.expression() is .Some(expression) { assigned_by(expression, name) } else { .Raises }
+    }
+    if is_named(target, name) { .Yes } else { .No }
+}
+
+/// Whether the node assigns a variable or constant of this name.
+priv fn is_named(node: prism.Node, name: [u8]) -> bool {
+    if rn.cops.util.variable_assignment.of(node) is .Some(variable) { return variable.name == name }
+    constant_name(node) is .Some(constant) && constant == name
+}
+
+/// The constant that the node assigns, without its scope.
+priv fn constant_name(node: prism.Node) -> Option<[u8]> {
+    match node.kind() {
+        .ConstantWriteNode => .Some(node.as_constant_write_node()?.name().as_slice())
+        .ConstantOperatorWriteNode => .Some(node.as_constant_operator_write_node()?.name().as_slice())
+        .ConstantOrWriteNode => .Some(node.as_constant_or_write_node()?.name().as_slice())
+        .ConstantAndWriteNode => .Some(node.as_constant_and_write_node()?.name().as_slice())
+        .ConstantTargetNode => .Some(node.as_constant_target_node()?.name().as_slice())
+        .ConstantPathWriteNode => .Some(node.as_constant_path_write_node()?.target().name()?.as_slice())
+        .ConstantPathOperatorWriteNode => .Some(node.as_constant_path_operator_write_node()?.target().name()?.as_slice())
+        .ConstantPathOrWriteNode => .Some(node.as_constant_path_or_write_node()?.target().name()?.as_slice())
+        .ConstantPathAndWriteNode => .Some(node.as_constant_path_and_write_node()?.target().name()?.as_slice())
+        .ConstantPathTargetNode => .Some(node.as_constant_path_target_node()?.name()?.as_slice())
+        _ => .None
+    }
+}
+
+/// `parenthesized_it_method_in_block?`: whether the innermost block round an
+/// `it()` has no parameters written out.
+priv fn is_it_in_block(nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"it" || rn.shapes.literal_block(call).is_some() { return false }
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        // The receiver and the arguments of a call are inside Parser's `block`
+        // as well.
+        if node.as_block_node() is .Some(block) { return !has_parameters(block.parameters()) }
+        if node.as_lambda_node() is .Some(lambda) { return !has_parameters(lambda.parameters()) }
+        if rn.cops.util.blocks.block_of(node) is .Some(block) { return !has_parameters(block.parameters()) }
+    }
+    false
+}
+
+priv fn has_parameters(parameters: Option<prism.Node>) -> bool { parameters is .Some(parameters) && parameters.kind() == .BlockParametersNode }
+
+/// Whether a comment starts on a line of the parentheses.
+priv fn has_comment_beside(comments: [prism.CommentRecord], index: rn.source.LineIndex, begin: u64, end: u64) -> bool {
+    let line_start = index.line_start(index.line_of(begin))
+    let next = comments.partition_point({ comment => comment.start.to_u64() < line_start })
+    next < comments.len() && index.line_of(comments[next].start.to_u64()) <= index.line_of(end)
+}
+
+/// `reparse_scope`: the innermost method, class or module, found from the root
+/// down through the nodes whose range holds the parentheses. That of an
+/// ancestor does not when they are in the body of its heredoc.
+priv fn reparse_scope(nodes: rn.cops.nodes.NodeIndex, id: u32, begin: u64, end: u64) -> Option<(u64, u64)> {
+    let scope: Option<(u64, u64)> = .None
+    for ancestor in nodes.ancestors(id) {
+        let node = nodes.node(ancestor)
+        let range = node.location()
+        if range.start() > begin || range.end() < end {
+            scope = .None
+        } else if scope.is_none() && node.kind() is .DefNode | .ClassNode | .ModuleNode | .SingletonClassNode {
+            scope = .Some((range.start(), range.end()))
+        }
+    }
+    scope
+}

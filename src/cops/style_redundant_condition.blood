@@ -1,0 +1,554 @@
+namespace rn.cops.style_redundant_condition
+
+pub const COP_NAME: str = "Style/RedundantCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: .Some(.StyleRedundantCondition), status: .Verified, notes: "0 diffs: copdiff spec+default+src, difftest repos+specs, autocorrect -a/-A (repos, minicorpus); AllowedMethods default/[]/custom, IgnoredMethods/ExcludedMethods (string and regexp), symbol entries, SafeAutoCorrect/AutoCorrect false; edge files (CRLF, heredocs, multibyte, &., _1/it, ranges, rescue/not/and, binary ops, comments) at 2.7 whitequark, 3.4 whitequark and prism" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(.StyleRedundantCondition(Box.new(Configured {
+        allowed: rn.cops.mixins.allowed_methods.AllowedMethods.from_config(options)?,
+        is_safe: options.corrects_safely(),
+        engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config),
+    })))
+}
+
+pub struct Configured {
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    /// `safe_autocorrect?`.
+    is_safe: bool
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    let nodes = file.nodes()
+    // Where the last conditional that offends ends: those in it are not reported.
+    let covered: u32 = 0
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        if id < covered { continue }
+        let .Some(conditional) = Conditional.of(nodes.node(id)) else { continue }
+        let .Some(parts) = cop.offending_parts(conditional, file) else { continue }
+        covered = nodes.end(id)
+        match cop.offense(conditional, parts, file) {
+            .Ok(offense) => offenses.push(move offense)
+            .Err(message) => {
+                let (line, column) = file.source.line_index().line_col(conditional.node.location().start())
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message })
+            }
+        }
+    }
+    move offenses
+}
+
+@derive(Copy, Eq)
+enum Form {
+    Ternary
+    If
+    Elsif
+    Unless
+    /// `a if b`, `a unless b`.
+    Modifier
+}
+
+/// Parser's `if` node for any conditional, whose children are the condition and
+/// what runs when it is true and when it is false.
+@derive(Copy)
+struct Conditional {
+    node: prism.Node
+    form: Form
+    condition: prism.Node
+    /// One statement, or the `StatementsNode` that Parser makes a `begin` of.
+    if_true: Option<prism.Node>
+    if_false: Option<prism.Node>
+    /// Where the `else` or `elsif` starts.
+    else_at: Option<u64>
+    /// From the `?` of a ternary to its `:`.
+    operator: Option<(u64, u64)>
+}
+
+priv fn Conditional.of(move node: prism.Node) -> Option<Conditional> {
+    if node.as_unless_node() is .Some(unless) {
+        let form: Form = if unless.end_keyword_loc().is_none() { .Modifier } else { .Unless }
+        let conditional = Conditional { node, form, condition: unless.predicate(), if_true: .None, if_false: branch(unless.statements()), else_at: .None, operator: .None }
+        if unless.else_clause() is .Some(clause) {
+            conditional.if_true = branch(clause.statements())
+            conditional.else_at = .Some(clause.else_keyword_loc().start())
+        }
+        return .Some(conditional)
+    }
+    let statement = node.as_if_node()?
+    let form: Form = .Ternary
+    if statement.if_keyword_loc() is .Some(keyword) {
+        form = if keyword.as_slice() == b"elsif" { .Elsif } else if statement.end_keyword_loc().is_none() { .Modifier } else { .If }
+    }
+    let conditional = Conditional { node, form, condition: statement.predicate(), if_true: branch(statement.statements()), if_false: .None, else_at: .None, operator: .None }
+    let .Some(subsequent) = statement.subsequent() else { return .Some(conditional) }
+    if subsequent.as_else_node() is .Some(clause) {
+        conditional.if_false = branch(clause.statements())
+        let keyword = clause.else_keyword_loc()
+        if form != .Ternary {
+            conditional.else_at = .Some(keyword.start())
+        } else if statement.then_keyword_loc() is .Some(question) {
+            conditional.operator = .Some((question.start(), keyword.end()))
+        }
+    } else {
+        conditional.if_false = .Some(subsequent)
+        conditional.else_at = .Some(subsequent.location().start())
+    }
+    .Some(conditional)
+}
+
+priv fn branch(move statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let list = statements?
+    if list.body().len() == 1 { list.body().first() } else if list.body().is_empty() { .None } else { .Some(list.as_node()) }
+}
+
+/// The children of a [Conditional], as Parser has them.
+struct Parts {
+    condition: rn.cops.style_redundant_self_assignment.parser_eq.Val
+    if_true: rn.cops.style_redundant_self_assignment.parser_eq.Val
+    if_false: rn.cops.style_redundant_self_assignment.parser_eq.Val
+}
+
+/// `redundant_condition_offense?`
+priv fn Configured.offending_parts(cop: Configured, conditional: Conditional, file: rn.cops.FileContext) -> Option<Parts> {
+    if conditional.form == .Modifier || conditional.form == .Elsif { return .None }
+    // `use_if_branch?`
+    if conditional.if_false is .Some(node) && (node.kind() is .IfNode | .UnlessNode) { return .None }
+    if !may_be_synonymous(conditional) { return .None }
+
+    let options = rn.cops.style_redundant_self_assignment.parser_eq.Options { source: file.source.raw, path: file.path, engine: cop.engine, forwarding: forwarding_at(file.nodes(), conditional.node.index()) }
+    let .Node(node) = rn.cops.style_redundant_self_assignment.parser_eq.lower(options, conditional.node) else { return .None }
+    if node.ty != "if" || node.children.len() != 3 { return .None }
+    let parts = Parts {
+        if_false: node.children.try_pop() ?? .Nil,
+        if_true: node.children.try_pop() ?? .Nil,
+        condition: node.children.try_pop() ?? .Nil,
+    }
+    // `use_hash_key_assignment?`
+    if parts.if_false is .Node(send) && send.ty == "send" && is_symbol(send.children[1], b"[]=") { return .None }
+    if !cop.is_synonymous(conditional, parts) { return .None }
+    if conditional.form != .Ternary && conditional.if_false is .Some(node) && !is_single_line(node, file) && !has_own_class(parts.if_false) { return .None }
+    .Some(move parts)
+}
+
+/// Whether [Configured.is_synonymous] can hold, going by Prism's nodes: most
+/// conditionals are plainly fine.
+priv fn may_be_synonymous(conditional: Conditional) -> bool {
+    let .Some(node) = conditional.if_true else { return false }
+    if !rn.cops.util.quick_compare.differ(conditional.condition, node) { return true }
+    if node.kind() == .TrueNode { return conditional.condition.kind() == .CallNode }
+    let .Some(other) = conditional.if_false else { return false }
+    if node.as_call_node() is .Some(call) { return other.kind() == .CallNode && call.arguments() is .Some(arguments) && !rn.cops.util.quick_compare.differ(conditional.condition, arguments.arguments().at(0)) }
+    rn.cops.util.assignment.assigned_value(node) is .Some(value) && !rn.cops.util.quick_compare.differ(conditional.condition, value)
+}
+
+/// What the innermost method around the node forwards.
+priv fn forwarding_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
+    let above = nodes.parent_node(id)
+    while above is .Some(node) {
+        if node.as_def_node() is .Some(method) { return rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(method.parameters()) }
+        if node.kind() is .ClassNode | .ModuleNode | .SingletonClassNode { return 0 }
+        above = nodes.parent_node(node.index())
+    }
+    0
+}
+
+priv fn is_single_line(node: prism.Node, file: rn.cops.FileContext) -> bool {
+    let lines = file.source.line_index()
+    lines.line_of(node.location().start()) == lines.line_of(node.location().end())
+}
+
+/// Whether rubocop-ast has a class for the node's type (`NODE_MAP`), so that
+/// `instance_of?(AST::Node)` is false.
+priv fn has_own_class(value: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> bool {
+    let .Some(type) = value.ty() else { return false }
+    match type {
+        "and" | "and_asgn" | "alias" | "arg" | "blockarg" | "forward_arg" | "kwarg" | "kwoptarg" | "kwrestarg" | "optarg" | "restarg" | "shadowarg" => true
+        "args" | "array" | "lvasgn" | "ivasgn" | "cvasgn" | "gvasgn" | "block" | "numblock" | "itblock" | "break" | "case_match" | "casgn" | "case" => true
+        "class" | "complex" | "const" | "def" | "defined?" | "defs" | "dstr" | "ensure" | "for" | "forward_args" | "forwarded_kwrestarg" | "float" => true
+        "hash" | "if" | "in_pattern" | "int" | "index" | "indexasgn" | "irange" | "erange" | "kwargs" | "kwbegin" | "kwsplat" | "lambda" | "masgn" => true
+        "mlhs" | "module" | "next" | "op_asgn" | "or_asgn" | "or" | "pair" | "procarg0" | "rational" | "regexp" | "rescue" | "resbody" | "return" => true
+        "csend" | "send" | "str" | "xstr" | "sclass" | "super" | "zsuper" | "sym" | "until" | "until_post" | "lvar" | "ivar" | "cvar" | "gvar" => true
+        "when" | "while" | "while_post" | "yield" => true
+        _ => false
+    }
+}
+
+/// `synonymous_condition_and_branch?`
+priv fn Configured.is_synonymous(cop: Configured, conditional: Conditional, parts: Parts) -> bool {
+    if parts.condition == parts.if_true || cop.is_predicate_or_true(conditional, parts) { return true }
+    let .Node(first) = parts.if_true else { return false }
+    let .Node(second) = parts.if_false else { return false }
+    if is_same_assignment(first, second) { return first.children[first.children.len() - 1] == parts.condition }
+    is_same_method(first, second) && first.children[2] == parts.condition
+}
+
+/// `if_branch_is_true_type_and_else_is_not?`: `a? ? true : b`.
+priv fn Configured.is_predicate_or_true(cop: Configured, conditional: Conditional, parts: Parts) -> bool {
+    if conditional.form == .Unless || !has_type(parts.if_true, "true") || parts.if_false.ty().is_none() || has_type(parts.if_false, "true") { return false }
+    let .Some(name) = method_name(parts.condition) else { return false }
+    name[..].ends_with(b"?") && !cop.allowed.allowed_method(std.text.from_utf8_lossy(name))
+}
+
+/// `branches_have_assignment?` A constant's scope is not compared.
+priv fn is_same_assignment(first: rn.cops.style_redundant_self_assignment.parser_eq.PNode, second: rn.cops.style_redundant_self_assignment.parser_eq.PNode) -> bool {
+    is_assignment(first) && is_assignment(second) && first.children[first.children.len() - 2] == second.children[second.children.len() - 2]
+}
+
+priv fn is_assignment(node: rn.cops.style_redundant_self_assignment.parser_eq.PNode) -> bool {
+    match node.ty {
+        "lvasgn" | "ivasgn" | "cvasgn" | "gvasgn" | "casgn" => true
+        _ => false
+    }
+}
+
+/// `branches_have_method?`: `a.b c` and `a.b d`.
+priv fn is_same_method(first: rn.cops.style_redundant_self_assignment.parser_eq.PNode, second: rn.cops.style_redundant_self_assignment.parser_eq.PNode) -> bool {
+    has_single_argument(first) && has_single_argument(second) && first.children[1] == second.children[1] && first.children[0] == second.children[0]
+}
+
+/// `single_argument_method?`
+priv fn has_single_argument(node: rn.cops.style_redundant_self_assignment.parser_eq.PNode) -> bool {
+    if node.ty != "send" || node.children.len() != 3 || is_symbol(node.children[1], b"[]") { return false }
+    // `argument_with_operator?`
+    let .Node(argument) = node.children[2] else { return false }
+    match argument.ty {
+        "splat" | "block_pass" | "forwarded_restarg" | "forwarded_kwrestarg" | "forwarded_args" => false
+        "hash" => argument.children.is_empty() || !(has_type(argument.children[0], "kwsplat") || has_type(argument.children[0], "forwarded_kwrestarg"))
+        _ => true
+    }
+}
+
+priv fn has_type(value: rn.cops.style_redundant_self_assignment.parser_eq.Val, type: str) -> bool { value.ty() is .Some(own) && own == type }
+
+priv fn is_symbol(value: rn.cops.style_redundant_self_assignment.parser_eq.Val, name: [u8]) -> bool { value is .Sym(own) && own == name }
+
+/// The method of a `send` or `csend`.
+priv fn method_name(value: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> Option<Vec<u8>> {
+    if value is .Node(node) && (node.ty == "send" || node.ty == "csend") && node.children[1] is .Sym(name) { return .Some(name.clone()) }
+    .None
+}
+
+/// The offense, or the message of the exception upstream raises correcting it.
+priv fn Configured.offense(cop: Configured, conditional: Conditional, parts: Parts, file: rn.cops.FileContext) -> Result<rn.offense.Offense, str> {
+    // `redundant_condition?`, where `else_branch` is that of the source.
+    let else_branch = if conditional.form == .Unless { conditional.if_true } else { conditional.if_false }
+    let message: str = if else_branch.is_none() { "This condition is not needed." } else { "Use double pipes `||` instead." }
+    let has_method = parts.if_true is .Node(first) && parts.if_false is .Node(second) && is_same_method(first, second)
+    let node = conditional.node.location()
+    let whole = (node.start(), node.end())
+    let (begin, end) = if has_method { whole } else { conditional.operator ?? whole }
+
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+    offense.correction_safe = cop.is_safe
+    if !file.enabled_lines(COP_NAME, begin, end) || has_comments(conditional, file) { return .Ok(move offense) }
+
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    if conditional.form == .Ternary && !has_method {
+        // `correct_ternary`
+        let _ = corrector.replace(begin, end, b"||")
+        if (has_type(parts.if_false, "irange") || has_type(parts.if_false, "erange")) && conditional.if_false is .Some(range) {
+            let _ = corrector.wrap(range.location().start(), range.location().end(), b"(", b")")
+        }
+    } else if else_branch.is_none() && conditional.if_true is .Some(body) {
+        let _ = corrector.replace(node.start(), node.end(), source_of(body, file))
+    } else {
+        let _ = corrector.replace(node.start(), node.end(), ternary_form(conditional, parts, has_method, file)?)
+    }
+    let edits = [rn.offense.Edit.replace(from, to, move text) for (from, to, text) in move corrector.as_replacements()]
+    .Ok((move offense).corrected_by(move edits).corrected_with(move corrector))
+}
+
+priv fn source_of(node: prism.Node, file: rn.cops.FileContext) -> Vec<u8> {
+    let text: Vec<u8> = []
+    push_source(mut text, node, file)
+    move text
+}
+
+priv fn push_source(mut text: Vec<u8>, node: prism.Node, file: rn.cops.FileContext) {
+    file.source.buffer_bytes(node.location().start(), node.location().end(), mut text)
+}
+
+/// `make_ternary_form`
+priv fn ternary_form(conditional: Conditional, parts: Parts, has_method: bool, file: rn.cops.FileContext) -> Result<Vec<u8>, str> {
+    let .Some(if_true) = conditional.if_true else { return .Err("undefined method `source' for nil") }
+    let text: Vec<u8> = []
+    let is_operand = is_operand_of_send(file.nodes(), conditional.node.index())
+    if is_operand { text.push('(') }
+    if has_method && if_true.as_call_node() is .Some(first) && conditional.if_false is .Some(if_false) && if_false.as_call_node() is .Some(second) {
+        push_method_form(mut text, first, second, parts.if_false, file)
+    } else {
+        if has_type(parts.if_true, "true") {
+            push_condition(mut text, conditional.condition, parts.condition, file)?
+        } else {
+            push_source(mut text, if_true, file)
+        }
+        text.push_bytes(b" || ")
+        let .Some(if_false) = conditional.if_false else { return .Err("undefined method `parent' for nil") }
+        push_else(mut text, if_false, parts, file)
+    }
+    if is_operand { text.push(')') }
+    .Ok(move text)
+}
+
+/// `a.b(c || d)` for `a.b c` and `a.b d`, or `a + (c || d)`.
+priv fn push_method_form(mut text: Vec<u8>, first: prism.CallNode, second: prism.CallNode, value: rn.cops.style_redundant_self_assignment.parser_eq.Val, file: rn.cops.FileContext) {
+    let first_arguments = rn.cops.util.parser_eq.parser_args(first.arguments(), first.block())
+    let second_arguments = rn.cops.util.parser_eq.parser_args(second.arguments(), second.block())
+    let is_operator = is_binary_operator(first)
+    if is_parenthesized(first) {
+        push_source(mut text, first.as_node(), file)
+        let _ = text.try_pop()
+    } else if is_operator && first.receiver() is .Some(receiver) {
+        push_source(mut text, receiver, file)
+        text.push(' ')
+        text.push_bytes(first.name().as_slice())
+        text.push_bytes(b" (")
+        push_source(mut text, first_arguments[0], file)
+    } else {
+        push_source(mut text, first.as_node(), file)
+    }
+    text.push_bytes(b" || ")
+    if is_operator {
+        push_source(mut text, second_arguments[0], file)
+        text.push(')')
+    } else if value is .Node(send) {
+        push_operand(mut text, second_arguments[0], send.children[2], file)
+    }
+    if is_parenthesized(first) { text.push(')') }
+}
+
+priv fn is_parenthesized(call: prism.CallNode) -> bool { call.closing_loc() is .Some(closing) && closing.as_slice() == b")" }
+
+/// `binary_operator?`
+priv fn is_binary_operator(call: prism.CallNode) -> bool {
+    let .Some(selector) = call.message_loc() else { return false }
+    if !rn.cops.util.nil_methods.operator_method(call.name().as_slice()) || call.location().start() == selector.start() { return false }
+    !(call.call_operator_loc() is .Some(dot) && dot.as_slice() == b".")
+}
+
+/// The condition in place of a `true`, its arguments in parentheses.
+priv fn push_condition(mut text: Vec<u8>, condition: prism.Node, value: rn.cops.style_redundant_self_assignment.parser_eq.Val, file: rn.cops.FileContext) -> Result<(), str> {
+    let .Some(call) = condition.as_call_node() else { return .Err("undefined method `arguments' for an instance of RuboCop::AST::Node") }
+    if method_name(value).is_none() { return .Err("undefined method `arguments' for an instance of RuboCop::AST::Node") }
+    let arguments = rn.cops.util.arguments.all(call)
+    if arguments.is_empty() || is_parenthesized(call) {
+        push_source(mut text, condition, file)
+        return .Ok(())
+    }
+    // `wrap_arguments_with_parens`
+    let range = condition.location()
+    let selector_end = if call.message_loc() is .Some(selector) { selector.end() } else { range.start() }
+    file.source.buffer_bytes(range.start(), selector_end, mut text)
+    text.push('(')
+    file.source.buffer_bytes(arguments[0].location().start(), range.end(), mut text)
+    text.push(')')
+    .Ok(())
+}
+
+/// `else_source`, unless the branches call one method.
+priv fn push_else(mut text: Vec<u8>, node: prism.Node, parts: Parts, file: rn.cops.FileContext) {
+    if needs_parentheses(node, parts.if_false) {
+        push_operand(mut text, node, parts.if_false, file)
+    } else if has_type(parts.if_false, "send") && node.as_call_node() is .Some(call) && has_bare_arguments(call) {
+        text.push_bytes(call.name().as_slice())
+        text.push('(')
+        let arguments = rn.cops.util.arguments.all(call)
+        for i in 0..arguments.len() {
+            if i > 0 { text.push_bytes(b", ") }
+            push_source(mut text, arguments[i], file)
+        }
+        text.push(')')
+    } else if parts.if_true is .Node(first) && parts.if_false is .Node(second) && is_same_assignment(first, second) && rn.cops.util.assignment.assigned_value(node) is .Some(value) {
+        push_operand(mut text, value, second.children[second.children.len() - 1], file)
+    } else {
+        push_source(mut text, node, file)
+    }
+}
+
+/// `without_argument_parentheses_method?` Its receiver gets lost.
+priv fn has_bare_arguments(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    rn.shapes.has_parser_args(call) && !is_parenthesized(call) && !rn.cops.util.nil_methods.operator_method(name) && !rn.cops.util.assignment.is_setter(name)
+}
+
+/// A node after `||`, with the parentheses or braces it needs there.
+priv fn push_operand(mut text: Vec<u8>, node: prism.Node, value: rn.cops.style_redundant_self_assignment.parser_eq.Val, file: rn.cops.FileContext) {
+    if needs_parentheses(node, value) {
+        text.push('(')
+        push_source(mut text, node, file)
+        text.push(')')
+    } else if has_type(value, "hash") && node.kind() != .HashNode {
+        text.push_bytes(b"{ ")
+        push_source(mut text, node, file)
+        text.push_bytes(b" }")
+    } else {
+        push_source(mut text, node, file)
+    }
+}
+
+/// `require_parentheses?`
+priv fn needs_parentheses(node: prism.Node, value: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> bool {
+    let .Node(parsed) = value else { return false }
+    match parsed.ty {
+        "if" => Conditional.of(node) is .Some(conditional) && conditional.form == .Modifier
+        "while" => node.as_while_node() is .Some(loop_) && loop_.end_keyword_loc().is_none()
+        "until" => node.as_until_node() is .Some(loop_) && loop_.end_keyword_loc().is_none()
+        "irange" | "erange" | "rescue" => true
+        "and" => node.as_and_node() is .Some(operation) && operation.operator_loc().as_slice() == b"and"
+        "or" => node.as_or_node() is .Some(operation) && operation.operator_loc().as_slice() == b"or"
+        // `low_precedence_keyword?`
+        "send" => node.as_call_node() is .Some(call) && call.receiver().is_some() && call.name().as_slice() == b"!" && call.message_loc() is .Some(selector) && selector.as_slice() == b"not"
+        "return" | "next" | "break" => {
+            if parsed.children.is_empty() { return false }
+            !(parsed.children.len() == 1 && parsed.children[0] is .Node(argument) && argument.ty == "begin" && argument.children.is_empty())
+        }
+        "yield" => !parsed.children.is_empty() && node.as_yield_node() is .Some(call) && call.rparen_loc().is_none()
+        "super" => !parsed.children.is_empty() && node.as_super_node() is .Some(call) && call.rparen_loc().is_none()
+        _ => false
+    }
+}
+
+/// `node.parent&.send_type?`
+priv fn is_operand_of_send(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    if parent.kind() == .ArgumentsNode {
+        let .Some(owner) = nodes.parent_node(parent.index()) else { return false }
+        parent = owner
+    }
+    if parent.as_call_node() is .Some(call) {
+        // `/(?<a>.)/ =~ x` is a `match_with_lvasgn`.
+        return !call.is_safe_navigation() && !(nodes.parent_node(parent.index()) is .Some(above) && above.kind() == .MatchWriteNode)
+    }
+    let .Some(target) = rn.cops.util.attribute_target.attribute_target(parent) else { return false }
+    !target.safe_navigation && !(target.value is .Some(value) && value.index() == id)
+}
+
+/// `node.each_descendant.any? { |descendant| contains_comments?(descendant) }`
+///
+/// Each descendant covers the lines from its first up to, but not including,
+/// `find_end_line`: a conditional by its own rules, a block up to its `end`,
+/// anything else up to the line of its right sibling, when that is a node, or
+/// else that of its parent's `loc.end` or, without one, its parent's first. Where
+/// that reaches a descendant's own last line, the nodes in it add nothing, so
+/// only those of the others are looked at.
+priv fn has_comments(conditional: Conditional, file: rn.cops.FileContext) -> bool {
+    let lines = file.source.line_index()
+    let range = conditional.node.location()
+    let (first, last) = (lines.line_of(range.start()), lines.line_of(range.end()))
+    if !has_comment_in(first, last, file) { return false }
+    let closing = if conditional.form == .Ternary { first } else { last }
+    do_cover_comment(parser_children(conditional.node), closing, false, file)
+}
+
+/// Whether a comment starts on one of the lines from `first` until `end`.
+priv fn has_comment_in(first: u64, end: u64, file: rn.cops.FileContext) -> bool {
+    if first >= end { return false }
+    let lines = file.source.line_index()
+    let (from, to) = (lines.line_start(first), lines.line_start(end))
+    file.parse.comment_list.any({ comment => comment.start.to_u64() >= from && comment.start.to_u64() < to })
+}
+
+/// Whether one of these children of a node, or a node in them, covers a comment.
+/// `closing` is the line of the parent's `loc.end`, or else its first.
+priv fn do_cover_comment(children: [Option<prism.Node>], closing: u64, is_parenthesized: bool, file: rn.cops.FileContext) -> bool {
+    let lines = file.source.line_index()
+    for i in 0..children.len() {
+        let .Some(node) = children[i] else { continue }
+        let (first, last) = (lines.line_of(node.location().start()), lines.line_of(node.location().end()))
+        if rn.cops.util.blocks.delimiters_of(node).is_some() {
+            if has_comment_in(first, last, file) { return true }
+            continue
+        }
+        let end = closing
+        let own_end = conditional_end_line(node, if is_parenthesized { .Some(closing) } else { .None }, lines)
+        if own_end is .Some(line) {
+            end = line
+        } else if i + 1 < children.len() && children[i + 1] is .Some(sibling) {
+            end = lines.line_of(sibling.location().start())
+        }
+        if has_comment_in(first, end, file) { return true }
+        if own_end.is_none() && end >= last { continue }
+        let (inner_closing, ends_in_parenthesis) = if closing_of(node) is .Some(location) { (lines.line_of(location.start()), location.as_slice() == b")") } else { (first, false) }
+        if do_cover_comment(parser_children(node), inner_closing, ends_in_parenthesis, file) { return true }
+    }
+    false
+}
+
+/// `find_end_line` for a conditional that is no modifier, given the line of the
+/// parenthesis that ends its parent.
+priv fn conditional_end_line(node: prism.Node, parenthesis: Option<u64>, lines: rn.source.LineIndex) -> Option<u64> {
+    let conditional = Conditional.of(node)?
+    if conditional.form == .Modifier { return .None }
+    if conditional.else_at is .Some(at) { return .Some(lines.line_of(at)) }
+    if conditional.form == .Ternary { return .Some(lines.line_of(conditional.if_false?.location().start())) }
+    if conditional.form == .If && parenthesis.is_some() { return parenthesis }
+    .Some(lines.line_of(node.location().end()))
+}
+
+/// The Parser children of a node, `.None` for one that is no node, where their
+/// order matters to `find_end_line`; else Prism's, in source order.
+priv fn parser_children(node: prism.Node) -> Vec<Option<prism.Node>> {
+    match node.kind() {
+        .IfNode | .UnlessNode => if Conditional.of(node) is .Some(conditional) { return [.Some(conditional.condition), conditional.if_true, conditional.if_false] }
+        .ParenthesesNode => if node.as_parentheses_node() is .Some(group) && group.body() is .Some(body) && body.kind() == .StatementsNode { return parser_children(body) }
+        .CallNode => if node.as_call_node() is .Some(call) {
+            let children: Vec<Option<prism.Node>> = [call.receiver(), .None]
+            for argument in rn.cops.util.arguments.all(call) { children.push(.Some(argument)) }
+            return children
+        }
+        .ConstantPathWriteNode => if node.as_constant_path_write_node() is .Some(write) { return [write.target().parent(), .None, .Some(write.value())] }
+        _ => {}
+    }
+    let children: Vec<Option<prism.Node>> = []
+    let at = node.index() + 1
+    while at < node.end() {
+        let child = node.t.at(at)
+        // Parser has no node for a list, or what else Prism reaches by a typed field.
+        if child.entered() { children.push(.Some(child)) }
+        at = if child.entered() { child.end() } else { at + 1 }
+    }
+    move children
+}
+
+/// `loc.end` of a Parser node.
+priv fn closing_of(node: prism.Node) -> Option<prism.Location> {
+    if rn.cops.util.heredoc.heredoc(node).is_some() { return .None }
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            if is_parenthesized(call) { call.closing_loc() } else { .None }
+        }
+        .ArrayNode => node.as_array_node()?.closing_loc()
+        .HashNode => .Some(node.as_hash_node()?.closing_loc())
+        .ParenthesesNode => .Some(node.as_parentheses_node()?.closing_loc())
+        .EmbeddedStatementsNode => .Some(node.as_embedded_statements_node()?.closing_loc())
+        .StringNode => node.as_string_node()?.closing_loc()
+        .InterpolatedStringNode => node.as_interpolated_string_node()?.closing_loc()
+        .XStringNode => .Some(node.as_x_string_node()?.closing_loc())
+        .InterpolatedXStringNode => .Some(node.as_interpolated_x_string_node()?.closing_loc())
+        .SymbolNode => node.as_symbol_node()?.closing_loc()
+        .InterpolatedSymbolNode => node.as_interpolated_symbol_node()?.closing_loc()
+        .RegularExpressionNode => .Some(node.as_regular_expression_node()?.closing_loc())
+        .InterpolatedRegularExpressionNode => .Some(node.as_interpolated_regular_expression_node()?.closing_loc())
+        .IfNode => node.as_if_node()?.end_keyword_loc()
+        .UnlessNode => node.as_unless_node()?.end_keyword_loc()
+        .WhileNode => node.as_while_node()?.end_keyword_loc()
+        .UntilNode => node.as_until_node()?.end_keyword_loc()
+        .CaseNode => .Some(node.as_case_node()?.end_keyword_loc())
+        .CaseMatchNode => .Some(node.as_case_match_node()?.end_keyword_loc())
+        .BeginNode => node.as_begin_node()?.end_keyword_loc()
+        .DefNode => node.as_def_node()?.end_keyword_loc()
+        .ClassNode => .Some(node.as_class_node()?.end_keyword_loc())
+        .ModuleNode => .Some(node.as_module_node()?.end_keyword_loc())
+        .SingletonClassNode => .Some(node.as_singleton_class_node()?.end_keyword_loc())
+        .ForNode => .Some(node.as_for_node()?.end_keyword_loc())
+        .SuperNode => node.as_super_node()?.rparen_loc()
+        .YieldNode => node.as_yield_node()?.rparen_loc()
+        .DefinedNode => node.as_defined_node()?.rparen_loc()
+        _ => .None
+    }
+}

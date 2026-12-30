@@ -1,0 +1,245 @@
+namespace rn.cops.style_multiline_ternary_operator
+
+pub const COP_NAME: str = "Style/MultilineTernaryOperator"
+
+const MSG_IF: str = "Avoid multi-line ternary operators, use `if` or `unless` instead."
+
+const MSG_SINGLE_LINE: str = "Avoid multi-line ternary operators, use single-line instead."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleMultilineTernaryOperator), status: rn.cops.Status.Verified, notes: "Verified 0 diffs: copdiff spec corpus + 5 default repos + Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect/AutoCorrect false variants; acdiff -a/-A spec + rails/mastodon/sinatra + variants; edge files (CRLF, BOM, multibyte, tabs, heredocs, comments, &., _1/it blocks, every parent kind, directives)" }
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMultilineTernaryOperator(Box.new(Configured { safe: options.corrects_safely() })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `safe_autocorrect?`.
+    safe: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let ternaries = [id for id in nodes.ids_of(.IfNode) if is_multiline_ternary(nodes.node(id), file.source)]
+    if ternaries.is_empty() { return [] }
+    let comments = file.parse.comments()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in ternaries {
+        let .Some(ternary) = Ternary.of(nodes.node(id), file.source) else { continue }
+        let parent = parser_parent(nodes.node(id), enclosing_nodes(nodes, id))
+        let single_line = parent is .Some(outer) && outer.keeps_ternary
+        let replacement = ternary.rewritten(single_line)
+        let (begin, end) = (ternary.begin, ternary.end)
+        if file.source.text(begin, end) == replacement { continue }
+        let offense = rn.offense.Offense.new(COP_NAME, if single_line { MSG_SINGLE_LINE.clone() } else { MSG_IF.clone() }, begin, end)
+        offense.correction_safe = cop.safe
+        // `part_of_ignored_node?`: only corrected ternaries are ignored.
+        let is_ignored = offenses.any({ outer => outer.correctable && outer.begin <= begin && outer.end >= end })
+        if !is_ignored && file.enabled_lines(COP_NAME, begin, end) {
+            let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+            let _ = corrector.replace(begin, end, replacement)
+            if parent is .Some(outer) { let _ = corrector.insert_before(outer.begin, outer.end, ternary.comments_inside(comments, file.source)) }
+            offense = offense.corrected_with(move corrector)
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+priv fn is_multiline_ternary(node: prism.Node, source: rn.source.SourceFile) -> bool {
+    let .Some(branch) = node.as_if_node() else { return false }
+    let range = node.location()
+    branch.if_keyword_loc().is_none() && rn.cops.util.line0(source, range.start()) != rn.cops.util.line0(source, range.end())
+}
+
+struct Ternary {
+    begin: u64
+    end: u64
+    condition: str
+    if_branch: str
+    else_branch: str
+    else_begin: u64
+}
+
+priv fn Ternary.of(node: prism.Node, source: rn.source.SourceFile) -> Option<Ternary> {
+    let ternary = node.as_if_node()?
+    let if_branch = ternary.statements()?.body().first()?
+    let else_branch = ternary.subsequent()?.as_else_node()?.statements()?.body().first()?
+    .Some(Ternary {
+        begin: node.location().start()
+        end: node.location().end()
+        condition: text_of(ternary.predicate(), source)
+        if_branch: text_of(if_branch, source)
+        else_branch: text_of(else_branch, source)
+        else_begin: else_branch.location().start()
+    })
+}
+
+priv fn text_of(node: prism.Node, source: rn.source.SourceFile) -> str { source.text(node.location().start(), node.location().end()).clone() }
+
+/// `replacement`.
+priv fn Ternary.rewritten(ternary: Ternary, single_line: bool) -> str {
+    if single_line { return "${ternary.condition} ? ${ternary.if_branch} : ${ternary.else_branch}" }
+    "if ${ternary.condition}\n  ${ternary.if_branch}\nelse\n  ${ternary.else_branch}\nend"
+}
+
+/// `comments_in_condition`: the comments from the ternary's first line to the
+/// one before its else branch, a line each.
+priv fn Ternary.comments_inside(ternary: Ternary, comments: [prism.Comment], source: rn.source.SourceFile) -> str {
+    let (first, last) = (rn.cops.util.line0(source, ternary.begin), rn.cops.util.line0(source, ternary.else_begin))
+    let text = ""
+    for comment in comments {
+        let (begin, end) = (comment.location().start(), comment.location().end())
+        let line = rn.cops.util.line0(source, begin)
+        if line < first || line >= last { continue }
+        // Prism keeps the CR of a CRLF in a `#` comment; Parser reads
+        // the buffer with CRLF turned into LF.
+        if source.raw[end - 1..].starts_with(b"\r\n") { end -= 1 }
+        text.push("${source.text(begin, end)}\n")
+    }
+    move text
+}
+
+/// A ternary's Parser parent.
+@derive(Copy)
+struct Parent {
+    /// `enforce_single_line_ternary_operator?`: `return`, `break`, `next`,
+    /// `super`, `yield`, `defined?` without parentheses, a `csend`, or a `send`
+    /// that is not an assignment method.
+    keeps_ternary: bool
+    begin: u64
+    end: u64
+}
+
+priv fn Parent.other(node: prism.Node) -> Parent { Parent.spanning(node.location().start(), node.location().end()) }
+
+priv fn Parent.spanning(begin: u64, end: u64) -> Parent { Parent { keeps_ternary: false, begin, end } }
+
+/// A call's `send` or `csend`. `use_assignment_method?` asks `send_type?`: a
+/// `csend` setter is not one.
+priv fn Parent.call(call: prism.CallNode) -> Parent {
+    let (begin, end) = rn.shapes.send_range(call)
+    Parent { keeps_ternary: call.is_safe_navigation() || !rn.cops.util.assignment.is_setter(call.name().as_slice()), begin, end }
+}
+
+
+/// The ternary's ancestors, innermost first, without the fields that hold a
+/// target or a parameter.
+priv fn enclosing_nodes(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Vec<prism.Node> {
+    [nodes.node(ancestor) for ancestor in nodes.ancestors(id) if nodes.entered(ancestor) || is_list_or_clause(nodes.kind(ancestor))]
+}
+
+priv fn is_list_or_clause(kind: prism.Kind) -> bool {
+    kind is .StatementsNode | .ArgumentsNode | .ElseNode | .BlockNode | .EnsureNode | .RescueNode | .BlockArgumentNode | .ParametersNode
+}
+
+/// The Parser parent of `node`, `None` at the root.
+priv fn parser_parent(node: prism.Node, enclosing: [prism.Node]) -> Option<Parent> {
+    let parent = outer(enclosing, 0)?
+    let end = node.location().end()
+    if parent.as_statements_node() is .Some(statements) { return statements_parent(statements, end, enclosing) }
+    if parent.kind() == .ArgumentsNode { return .Some(arguments_parent(outer(enclosing, 1)?)) }
+    // `not x`: a `send` of `!` with the ternary as receiver.
+    if parent.as_call_node() is .Some(call) { return .Some(Parent.call(call)) }
+    if parent.as_defined_node() is .Some(defined) { return .Some(Parent { keeps_ternary: defined.lparen_loc().is_none(), ..Parent.other(parent) }) }
+    // A pattern guard (`in pat if cond`) is led by its keyword.
+    if guard_keyword(parent, enclosing) is .Some(keyword) { return .Some(Parent.spanning(keyword.start(), end)) }
+    if parent.as_rescue_modifier_node() is .Some(modifier) && modifier.rescue_expression().index() == node.index() {
+        // The rescue expression sits in a `resbody` led by the keyword.
+        return .Some(Parent.spanning(modifier.keyword_loc().start(), end))
+    }
+    .Some(Parent.other(parent))
+}
+
+priv fn outer(enclosing: [prism.Node], at: u64) -> Option<prism.Node> { if at < enclosing.len() { .Some(enclosing[at]) } else { .None } }
+
+/// The parent of a statement that ends at `end`: Parser wraps several in a
+/// `begin`, and leaves one to the node around them.
+priv fn statements_parent(statements: prism.StatementsNode, end: u64, enclosing: [prism.Node]) -> Option<Parent> {
+    let owner = outer(enclosing, 1)?
+    let body = statements.body()
+    let implicit = Parent.spanning(body.first()?.location().start(), body.last()?.location().end())
+    let has_several = body.len() > 1
+    match owner.kind() {
+        .ProgramNode => return if has_several { .Some(implicit) } else { .None }
+        .ParenthesesNode | .EmbeddedStatementsNode => return .Some(Parent.other(owner))
+        .BeginNode => return .Some(if protects(owner) { implicit } else { Parent.other(owner) })
+        _ => {}
+    }
+    if has_several { return .Some(implicit) }
+    match owner.kind() {
+        .ElseNode => {
+            let branches = outer(enclosing, 2)?
+            // The rescue `else`: the `rescue` node ends with it.
+            if branches.as_begin_node() is .Some(body) { return .Some(Parent.spanning(protected_begin(body), end)) }
+            .Some(conditional_parent(branches))
+        }
+        .EnsureNode => .Some(Parent.spanning(protected_begin(outer(enclosing, 2)?.as_begin_node()?), end))
+        // Parser's `block` is the call with its block.
+        prism.Kind.BlockNode => .Some(Parent.other(outer(enclosing, 2)?))
+        // Clause nodes end with their body.
+        prism.Kind.RescueNode | .WhenNode | .InNode => .Some(Parent.spanning(owner.location().start(), end))
+        _ => .Some(conditional_parent(owner))
+    }
+}
+
+priv fn protects(node: prism.Node) -> bool { node.as_begin_node() is .Some(body) && (body.rescue_clause().is_some() || body.ensure_clause().is_some()) }
+
+/// The start of a `begin`'s Parser `rescue`/`ensure` node: its protected body,
+/// else its `rescue`, else its `ensure` keyword.
+priv fn protected_begin(body: prism.BeginNode) -> u64 {
+    if body.statements() is .Some(statements) && statements.body().first() is .Some(first) { return first.location().start() }
+    if body.rescue_clause() is .Some(clause) { return clause.location().start() }
+    if body.ensure_clause() is .Some(clause) { return clause.ensure_keyword_loc().start() }
+    body.location().start()
+}
+
+/// `node` as a parent: Prism's `elsif` runs to the `end`, Parser's does not.
+priv fn conditional_parent(node: prism.Node) -> Parent {
+    if node.as_if_node() is .Some(branch) && branch.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif" { return Parent.spanning(node.location().start(), elsif_end(branch)) }
+    Parent.other(node)
+}
+
+priv fn elsif_end(branch: prism.IfNode) -> u64 {
+    if branch.subsequent() is .Some(next) {
+        if next.as_if_node() is .Some(clause) { return elsif_end(clause) }
+        let .Some(clause) = next.as_else_node() else { return next.location().end() }
+        return end_of(clause.statements()) ?? clause.else_keyword_loc().end()
+    }
+    if end_of(branch.statements()) is .Some(end) { return end }
+    if branch.then_keyword_loc() is .Some(then) { then.end() } else { branch.predicate().location().end() }
+}
+
+priv fn end_of(statements: Option<prism.StatementsNode>) -> Option<u64> { .Some(statements?.body().last()?.location().end()) }
+
+/// The parent of an argument of `owner`.
+priv fn arguments_parent(owner: prism.Node) -> Parent {
+    if owner.as_call_node() is .Some(call) { return Parent.call(call) }
+    let begin = owner.location().start()
+    if owner.as_super_node() is .Some(call) { return Parent { keeps_ternary: true, begin, end: super_end(call) } }
+    if owner.kind() is .YieldNode | .ReturnNode | .BreakNode | .NextNode { return Parent { keeps_ternary: true, ..Parent.other(owner) } }
+    // `recv[args] op= value`: the `[]` send inside the op-assignment.
+    if owner.as_index_operator_write_node() is .Some(write) { return Parent { keeps_ternary: true, begin, end: write.closing_loc().end() } }
+    if owner.as_index_or_write_node() is .Some(write) { return Parent { keeps_ternary: true, begin, end: write.closing_loc().end() } }
+    if owner.as_index_and_write_node() is .Some(write) { return Parent { keeps_ternary: true, begin, end: write.closing_loc().end() } }
+    // A `[]=` send in a multiple assignment.
+    if owner.as_index_target_node() is .Some(target) { return Parent.spanning(begin, target.closing_loc().end()) }
+    Parent.other(owner)
+}
+
+/// The end of a Parser `super`, without a literal block, which Parser wraps
+/// around it.
+priv fn super_end(call: prism.SuperNode) -> u64 {
+    if call.rparen_loc() is .Some(paren) { return paren.end() }
+    if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { return block.location().end() }
+    if call.arguments() is .Some(arguments) { return arguments.location().end() }
+    call.keyword_loc().end()
+}
+
+priv fn guard_keyword(parent: prism.Node, enclosing: [prism.Node]) -> Option<prism.Location> {
+    if outer(enclosing, 1)?.as_in_node()?.pattern().index() != parent.index() { return .None }
+    if parent.as_if_node() is .Some(guard) { return guard.if_keyword_loc() }
+    .Some(parent.as_unless_node()?.unless_keyword_loc())
+}
