@@ -1,0 +1,100 @@
+namespace rn.cops.style_for
+
+priv fn run(src: str, style: Style, ruby: f64) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let result = prism.parse_latest(src)
+    assert (result.errors().is_empty())
+    let file = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let cfg = Configured { style, safe: false, ruby27: ruby >= 2.7, ruby34: ruby >= 3.4 }
+    let offs = check(file, rn.cops.nodes.NodeIndex.build(result.node()), cfg)
+    rn.offense.sort(mut offs)
+    offs
+}
+
+priv fn corrected(src: str, style: Style, ruby: f64) -> str needs { prism.C, std.sys.Env } {
+    let merged = rn.corrector.Corrector.new(src.len())
+    for o in move run(src, style, ruby) {
+        if o.corrector is .Some(c) { rs.res.unwrap(merged.merge(c)) }
+    }
+    rs.opt.unwrap(rs.bytes.utf8(merged.rewrite(src)))
+}
+
+priv fn ranges(src: str, style: Style, ruby: f64) -> Vec<(str, bool)> needs { prism.C, std.sys.Env } {
+    ({
+        let o1_: Vec<(str, bool)> = []
+        for o in move run(src, style, ruby) {
+            let x0_ = (src[o.begin..o.end].clone(), o.correctable)
+            o1_.push(x0_)
+        }
+        o1_
+    })
+}
+
+test "for to each" {
+    provide { prism.C, std.sys.Host } {
+        let e = Style.Each
+        assert (corrected("for n in [1, 2] do\n  p n\nend\n", e, 3.3)) == "[1, 2].each do |n|\n  p n\nend\n"
+        assert (corrected("for n in 1...v\n  p n\nend\n", e, 3.3)) == "(1...v).each do |n|\n  p n\nend\n"
+        assert (corrected("for a, in foo&.b\nend\n", e, 3.3)) == "foo&.b&.each do |a|\nend\n"
+        assert (corrected("for a, (b, *c) in x do\nend\n", e, 3.3)) == "x.each do |a, (b, *c)|\nend\n"
+        assert (corrected("for y in for x in foo do\n  bar(x)\nend do\n  baz(y)\nend\n", e, 3.3)) == "foo.each do |x|\n  bar(x)\nend.each do |y|\n  baz(y)\nend\n"
+        assert (corrected("for x in a[0]\nend\n", e, 3.3)) == "(a[0]).each do |x|\nend\n"
+    }
+}
+
+test "for without correction" {
+    provide { prism.C, std.sys.Host } {
+        let e = Style.Each
+        for src in ["for _ in a do\n  puts _1\nend\n", "for _ in a do\n  puts it\nend\n", "[[9]].each do\n  for x in [1]\n    p _1, x\n  end\nend\n", "for @x in a do\nend\n", "for a.b in c do\nend\n", "for _ in a do\n  it()\nend\n"] {
+            let found = ranges(src, e, 3.4)
+            assert (found.any({ p4_ =>
+                let (_, c) = p4_
+                !c
+            }))
+        }
+        for src in ["for x in a do\n  [x].each { puts _1 }\nend\n", "for x in a do\n  foo(_1) { }\nend\n", "for x in a do\n  it(1)\nend\n"] { assert (ranges(src, e, 3.4)[0].1) }
+    }
+}
+
+test "each to for" {
+    provide { prism.C, std.sys.Host } {
+        let f = Style.For
+        assert (corrected("foo.each do |(x)|\n  bar(x)\nend\n", f, 3.3)) == "for (x,) in foo do\n  bar(x)\nend\n"
+        assert (corrected("foo.each do |x,|\n  bar(x)\nend\n", f, 3.3)) == "for x, in foo do\n  bar(x)\nend\n"
+        assert (corrected("c.each {d\n  f }\n", f, 3.3)) == "for _ in c do d\n  f end\n"
+        assert (corrected("c.each { |d|\n  e}\n", f, 3.3)) == "for d in c do\n  e end\n"
+        assert (ranges("foo(\n  bar\n).each do |x|\n  baz(x)\nend\n", f, 3.3)[0].0) == ").each do |x|\n  baz(x)\nend"
+        // `it` blocks are plain blocks below Ruby 3.4.
+        assert (ranges("a.each do\n  it\nend\n", f, 3.4)) == ([])
+        assert (corrected("a.each do\n  it\nend\n", f, 3.3)) == "for _ in a do\n  it\nend\n"
+        assert (ranges("a.each do\n  _1\nend\n", f, 2.7)) == ([])
+        assert (ranges("a.each do\n  _1\nend\n", f, 2.6).len()) == 1
+    }
+}
+
+test "leaked variables" {
+    provide { prism.C, std.sys.Host } {
+        let f = Style.For
+        for src in ["foo.each do |x|\n  bar(x)\nend\nx :baz do\nend\n", "foo.each do |x|\n  bar(x)\nend\nbaz do\n  x\nend\n", "foo.each do |x|\n  y = x\nend\ny :bar\n", "foo.each do\n  y ||= 1\nend\ny\n", "foo.each do\n  a, *b = 1\nend\nb\n", "foo.each do |it|\n  bar(it)\nend\nbaz { it }\n"] {
+            assert (ranges(src, f, 3.3)) == ([])
+        }
+        for src in ["foo.each do |x|\n  bar(x)\nend\nx(:baz)\n", "foo do\n  bar.each do |x|\n    baz(x)\n  end\nend\nx :qux\n", "foo.each do |x|\n  bar(x)\nend\ndef baz\n  x :qux\nend\n", "x :baz\nfoo.each do |x|\n  bar(x)\nend\n", "foo.each do\n  bar { y = 1 }\nend\ny\n", "foo.each do\n  /(?<y>.)/ =~ s\nend\ny\n", "foo.each do\n  case 1\n  in y then 1\n  end\nend\ny\n", "foo.each do |it|\n  bar(it)\nend\nbaz { it }\n"] {
+            let ruby = if src.contains("it }") { 3.4 } else { 3.3 }
+            assert (ranges(src, f, ruby).len()) == 1
+        }
+    }
+}
+
+test "not convertible blocks" {
+    provide { prism.C, std.sys.Host } {
+        let f = Style.For
+        for src in ["foo.each do |n|\n  p n\nrescue\n  h\nend\n", "foo.each do |t|\n  d(t) rescue nil\nend\n", "foo.select do |x|\n  x\nend.each do |n|\n  p n\nend\n", "foo.each do |x = 1|\n  x\nend\n", "foo.each do |x; y|\n  x\nend\n", "foo.each do |*x|\n  x\nend\n", "foo.each do |x, &y|\n  x\nend\n", "each do |n|\n  p n\nend\n", "foo.each { |n| p n }\n", "foo(\n  a\n).each { |n| p n }\n"] {
+            assert (ranges(src, f, 3.3)) == ([])
+        }
+    }
+}
+
+test "trailing commas" {
+    assert (trailing_comma(b"|x,|"))
+    assert (trailing_comma(b"|x, \n|"))
+    assert (!trailing_comma(b"|x|"))
+}

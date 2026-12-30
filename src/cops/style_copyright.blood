@@ -1,0 +1,171 @@
+namespace rn.cops.style_copyright
+
+pub const COP_NAME: str = "Style/Copyright"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleCopyright), notes: "zero diffs: spec corpus, rubocop spec suite, 5 repos src/default, Notice variants on the default repos, 72 Notice/AutocorrectNotice configs at TargetRubyVersion 2.7 and 3.4 on adversarial inputs (shebang/encoding placement, CRLF, BOM, blank/comment-only/__END__ files, =begin, multiline notices, ISO-8859-1, Shift_JIS), nil Notice (upstream's NoMethodError); forced-native -a/-A match upstream's corrections byte for byte when AutocorrectNotice matches Notice. Non-string Notice, Notice Onigmo rejects, or Notice with escapes Ruby reads differently (\\x{}, \\M-, \\o{}, \\y, high octal) go to the bridge. Corrects in the bridge: upstream raises RuboCop::Warning when correcting with an empty (default) or non-matching AutocorrectNotice, which the runner can't report natively" }
+
+@derive(Copy)
+pub struct Copyright {
+
+}
+
+/// `notice.sub(...)` in `notice_regexp`.
+pub fn NOTICE_PREFIX() -> rx.Regex needs { rx.Cache } { rx.ruby("\\A(?:\\\\A|\\^)?#(?:\\\\s[*+?]?|\\s)*", 0) }
+
+pub fn SHEBANG() -> rx.Regex needs { rx.Cache } { rx.ruby("\\A#!.*\\z", 0) }
+
+pub fn ENCODING() -> rx.Regex needs { rx.Cache } { rx.ruby("\\A#.*coding\\s?[:=]\\s?(?:UTF|utf)-8", 0) }
+
+pub fn COMMENT_PREFIX() -> rx.Regex needs { rx.Cache } { rx.ruby("^# *", 0) }
+
+pub struct Cfg {
+    /// `Notice`, for the message.
+    notice: str
+    /// `notice_regexp`; `None` when `Notice` is empty (the cop does nothing).
+    regexp: Option<rx.Regex>
+    /// `normalized_autocorrect_notice` and its newline; `None` when
+    /// `verify_autocorrect_notice!` would raise.
+    insertion: Option<str>
+    /// `Notice` is nil: `notice.empty?` raises.
+    nil_notice: bool
+}
+
+pub fn Copyright.name(self_: Copyright) -> str from {} { COP_NAME }
+
+pub fn Copyright.configure(self_: Copyright, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let notice: str = match cop_config.get("Notice") {
+        .Some(rn.config.value.Value.Str(notice)) => notice
+        .None | .Some(rn.config.value.Value.Nil) => {
+            return .Ok(rn.cops.ConfiguredCop.StyleCopyrightCfg(Box.new(Cfg { notice: "", regexp: Option<rx.Regex>.None, insertion: Option<str>.None, nil_notice: true })))
+        }
+        .Some(_) => return .Err("Notice is not a string")
+    }
+    if notice.is_empty() {
+        return .Ok(rn.cops.ConfiguredCop.StyleCopyrightCfg(Box.new(Cfg { notice: "", regexp: Option<rx.Regex>.None, insertion: Option<str>.None, nil_notice: false })))
+    }
+    let stripped = match NOTICE_PREFIX().find(notice) {
+        .Some((b, e)) => "${notice[..b]}${notice[e..]}"
+        .None => notice.clone()
+    }
+    if unsupported_escape(stripped) is .Some(esc) {
+        return .Err("Notice: Ruby reads the escape `${esc}` differently")
+    }
+    let regexp = (match (match rx.compile(stripped, 0) { .Ok(v1_) => Result<rx.Regex, str>.Ok(v1_), .Err(e) => Result<rx.Regex, str>.Err("Notice: ${e}") }) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    // `verify_autocorrect_notice!`: `None` where it raises
+    // `RuboCop::Warning` (such runs correct in the bridge).
+    let insertion = match cop_config.get("AutocorrectNotice") {
+        .Some(rn.config.value.Value.Str(s)) if !s.is_empty() => {
+            let normalized = normalize(s)
+            let bare = COMMENT_PREFIX().replace_all(normalized, { _ => "" })
+            (if regexp.find(bare).is_some() { Option.Some("${normalized}\n") } else { Option<str>.None })
+        }
+        _ => Option<str>.None
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleCopyrightCfg(Box.new(Cfg { notice: notice.clone(), regexp: Option.Some(move regexp), insertion, nil_notice: false })))
+}
+
+/// An escape in a regexp source that Ruby's regexp preprocessing reads
+/// differently from Oniguruma's Ruby syntax (`rn.config.regex`), so
+/// that `Regexp.new` raises, builds a binary regexp that raises on a UTF-8
+/// match, or matches something else: `\x{..}` and `\x` without a hex digit
+/// (invalid hex escape), `\M-` meta escapes and octal escapes of 0o200 and
+/// up (binary), `\o{..}` and `\y` (literal letters in Ruby).
+pub fn unsupported_escape(source: str) -> Option<str> {
+    let chars: Vec<u32> = rs.text.chars(source)
+    let i: u64 = 0
+    while i < chars.len() {
+        if chars[i] != '\\' {
+            i += 1
+            continue
+        }
+        let next = rs.seq.get(chars, i + 1)
+        let bad = match next {
+            .Some('x') => (match rs.seq.get(chars, i + 2) { .Some(c) => !rs.char.is_ascii_hexdigit(c), .None => true })
+            .Some('M' | 'o' | 'y') => true
+            .Some('2' | '3') => (match rs.seq.slice(chars, i + 2, i + 4) { .Some(d) => d.all({ c => c >= '0' && c <= '7' }), .None => false })
+            _ => false
+        }
+        if bad {
+            return .Some(({
+                let o9_ = ""
+                for x8_ in chars[i..std.num.min((i + 2), chars.len())] { o9_.push_scalar(x8_) }
+                o9_
+            }))
+        }
+        i += 2
+    }
+    .None
+}
+
+/// `normalized_autocorrect_notice`.
+pub fn normalize(notice: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < notice.len() {
+        let end = (try notice.find_from("\n", at)).ok().map({ move i => i + 1 }) ?? notice.len()
+        let line = notice[at..end]
+        if line.starts_with("#") {
+            out.push(line)
+        } else {
+            let chomped = rs.text.strip_suffix(line, "\r\n") ?? (rs.text.strip_suffix(line, "\n") ?? (rs.text.strip_suffix(line, "\r") ?? line))
+            if chomped.is_empty() { out.push("#\n") } else { out.push("# ${line}") }
+        }
+        at = end
+    }
+    out
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer, rx.Cache } {
+    if self_.nil_notice {
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option<u64>.None, column: Option<u64>.None, class: "NoMethodError", message: "undefined method `empty?' for nil" })
+        return []
+    }
+    let .Some(regexp) = self_.regexp else { return [] }
+    let tokens = file.tokens()
+    if notice_found(tokens, regexp) { return [] }
+    let message = "Include a copyright notice matching /${self_.notice}/ before any code."
+    let blank = (match file.parse.node().as_program_node() { .Some(p) => p.statements().body().is_empty(), .None => false })
+    if blank {
+        return [(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, global: true, ..rn.offense.Offense.default() })]
+    }
+    // `source_range(buffer, 1, 0)`: the first character, or the line
+    // break when line 1 is empty.
+    let raw = file.source.raw
+    let end = if raw[..].starts_with(b"\r\n") { 2 } else if raw[..].starts_with(b"\n") { 1 } else { file.source.byte_at(0, 1) }
+    let offense = rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: 0, end, ..rn.offense.Offense.default() }
+    if file.autocorrect && self_.insertion is .Some(insertion) {
+        // `insert_notice_before`.
+        let toks = tokens.as_slice()
+        let i: u64 = 0
+        if investigate_comment_matches(toks, tokens, i, SHEBANG()) { i += 1 }
+        if investigate_comment_matches(toks, tokens, i, ENCODING()) { i += 1 }
+        let (b, e) = (match rs.seq.get_view(toks, i) { .Some(t) => (t.begin, t.end), .None => (0u64, 0u64) })
+        let c = rn.corrector.Corrector.new(raw.len())
+        if c.insert_before(b, e, insertion).is_ok() {
+            offense.correctable = true
+            offense.corrector = Option.Some(move c)
+        }
+    }
+    [offense]
+}
+
+/// `notice_found?`.
+pub fn notice_found(tokens: rn.tokens.Tokens, regexp: rx.Regex) -> bool needs { rx.Cache } {
+    let multiline: str = ""
+    for t in tokens.as_slice() {
+        if !t.comment() { break }
+        let text = tokens.text_str(t)
+        let bare = (match COMMENT_PREFIX_A().find(text) { .Some((_, e)) => text[e..], .None => text[..] })
+        multiline.push(bare)
+        multiline.push_scalar('\n')
+        if regexp.find(text).is_some() { break }
+    }
+    regexp.find(multiline).is_some()
+}
+
+/// `/\A# */` in `notice_found?`.
+pub fn COMMENT_PREFIX_A() -> rx.Regex needs { rx.Cache } { rx.ruby("\\A# *", 0) }
+
+pub fn investigate_comment_matches(toks: [rn.tokens.Token], tokens: rn.tokens.Tokens, i: u64, re: rx.Regex) -> bool needs { rx.Cache } {
+    (match rs.seq.get_view(toks, i) { .Some(t) => t.comment() && re.is_match(tokens.text_str(t)), .None => false })
+}

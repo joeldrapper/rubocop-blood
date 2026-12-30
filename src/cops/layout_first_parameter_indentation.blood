@@ -1,0 +1,152 @@
+namespace rn.cops.layout_first_parameter_indentation
+
+pub const COP_NAME: str = "Layout/FirstParameterIndentation"
+
+@derive(Copy)
+pub struct FirstParameterIndentation {
+
+}
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutFirstParameterIndentation), notes: "0 diffs incl. edits: spec corpus (g01-g09, 7 offenses), 5 edge configs (both styles, IndentationWidth, ParameterAlignment fixed on/off, tabs, CRLF; 46 offenses, -a/-A identical) and all 10 corpus variants plain/-a/-A (no offenses there); cargo test and clippy clean" }
+
+@derive(Copy, Eq)
+pub enum Style {
+    Consistent
+    AlignParentheses
+}
+
+@derive(Copy)
+pub struct Settings {
+    style: Style
+    /// `configured_indentation_width`.
+    width: i64
+    /// `enforce_parameter_with_fixed_indentation?`.
+    fixed_parameters: bool
+    indentation: rn.cops.util.alignment_corrector.Indentation
+}
+
+/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
+pub fn configured_indentation_width(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<i64, str> {
+    let iw = config.for_cop("Layout/IndentationWidth")
+    for y in [cop_config.get("IndentationWidth"), (match iw { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })] {
+        if y is .Some(v) {
+            match v {
+                rn.config.value.Value.Nil | rn.config.value.Value.Bool(false) => {}
+                rn.config.value.Value.Int(i) => return .Ok(i)
+                other => return .Err("unsupported indentation width ${other.to_s()}")
+            }
+        }
+    }
+    .Ok(2)
+}
+
+pub fn is_str(v: Option<view rn.config.value.Value>, s: str) -> bool {
+    match v {
+        .Some(rn.config.value.Value.Str(x)) if (x == s) => true
+        _ => false
+    }
+}
+
+pub fn FirstParameterIndentation.name(self_: FirstParameterIndentation) -> str from {} { COP_NAME }
+
+pub fn FirstParameterIndentation.native_autocorrect(self_: FirstParameterIndentation) -> bool { true }
+
+pub fn FirstParameterIndentation.configure(self_: FirstParameterIndentation, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.get("EnforcedStyle") {
+        .Some(rn.config.value.Value.Str(s)) if s == "consistent" => Style.Consistent
+        .Some(rn.config.value.Value.Str(s)) if s == "align_parentheses" => Style.AlignParentheses
+        other => return .Err("unsupported EnforcedStyle ${rs.debug_any(other)}")
+    }
+    let width = (match configured_indentation_width(cop_config, config) { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) })
+    // `config.for_enabled_cop('Layout/ParameterAlignment')['EnforcedStyle']`.
+    let fixed_parameters = config.cop_enabled_in_config("Layout/ParameterAlignment") && is_str((match config.for_cop("Layout/ParameterAlignment") { .Some(c) => c.get("EnforcedStyle"), .None => Option<view rn.config.value.Value>.None }), "with_fixed_indentation")
+    let using_tabs = is_str((match config.for_cop("Layout/IndentationStyle") { .Some(c) => c.get("EnforcedStyle"), .None => Option<view rn.config.value.Value>.None }), "tabs")
+    .Ok(rn.cops.ConfiguredCop.LayoutFirstParameterIndentationSettings(Box.new(Settings { style, width, fixed_parameters, indentation: rn.cops.util.alignment_corrector.Indentation { using_tabs, width: 2 } })))
+}
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check_file(self_, file.source, file.parse, file.nodes()) }
+
+pub fn check_file(cfg: Settings, source: rn.source.SourceFile, parse: prism.Tree, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { strings: Option<rn.cops.util.alignment_corrector.StringRanges>.None, offenses: [] }, CheckerCx { cfg, source, parse })
+    for (_, node) in nodes.of(prism.Kind.DefNode) { v.on_def(v_cx, rs.opt.unwrap(node.as_def_node())) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Settings
+    source: view rn.source.SourceFile
+    parse: view prism.Tree
+}
+
+pub struct Checker {
+    /// Built on the first offense.
+    strings: Option<rn.cops.util.alignment_corrector.StringRanges>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The Parser `args` children of a parameter list, in source order.
+pub fn parameters(p: prism.ParametersNode) -> Vec<prism.Node> {
+    let v: Vec<prism.Node> = ({
+        let o5_: Vec<prism.Node> = []
+        for x4_ in p.requireds().iter() { o5_.push(x4_) }
+        o5_
+    })
+    rs.seq.extend(mut v, p.optionals().iter())
+    rs.seq.extend_opt(mut v, p.rest())
+    rs.seq.extend(mut v, p.posts().iter())
+    rs.seq.extend(mut v, p.keywords().iter())
+    rs.seq.extend_opt(mut v, p.keyword_rest())
+    rs.seq.extend_opt(mut v, p.block())
+    rs.seq.sort_by_key(mut v, { n => n.location().start().to_u32() })
+    v
+}
+
+/// `left_brace.source_line =~ /\S/`.
+pub fn start_of_line_column(src: rn.source.SourceFile, byte: u64) -> i64 {
+    let start = rn.cops.util.line_start_of(src, byte)
+    ({
+        let o7_: u64 = 0
+        for q8_ in src.raw[start..] {
+            let b = q8_
+            if !(rn.cops.util.is_space(b)) { break }
+            let x6_ = q8_
+            o7_ += 1
+        }
+        o7_
+    }).to_i64()
+}
+
+/// `on_def`/`on_defs`.
+pub fn Checker.on_def(mut self_: Checker, self__cx: CheckerCx, node: prism.DefNode) {
+    // `node.arguments.empty?` / `node.arguments.loc.begin.nil?`.
+    let .Some(params) = node.parameters() else { return }
+    let .Some(lparen) = node.lparen_loc() else { return }
+    let params = parameters(params)
+    let .Some(first) = rs.seq.first(params) else { return }
+    // `autocorrect_incompatible_with_other_cops?`.
+    if params.len() >= 2 && self__cx.cfg.style == Style.AlignParentheses && self__cx.cfg.fixed_parameters { return }
+    let left_paren = lparen.start()
+    let (begin, end) = (first.location().start(), first.location().end())
+    let src = self__cx.source
+    if rn.cops.util.line0(src, begin) == rn.cops.util.line0(src, left_paren) { return }
+    // `check_first(first_elem, left_parenthesis, nil, 0)`.
+    let actual = rn.cops.util.column(src, begin).to_i64()
+    let (base, description) = match self__cx.cfg.style {
+        Style.AlignParentheses => (rn.cops.util.column(src, left_paren).to_i64(), "the position of the opening parenthesis")
+        Style.Consistent => (start_of_line_column(src, left_paren), "the start of the line where the left parenthesis is")
+    }
+    let delta = base + self__cx.cfg.width - actual
+    if delta == 0 { return }
+    let message = "Use ${self__cx.cfg.width} spaces for indentation in method args, relative to ${description}."
+    let raw = self__cx.source.raw
+    let parse = self__cx.parse
+    if self_.strings.is_none() { self_.strings = .Some(rn.cops.util.alignment_corrector.StringRanges.new(raw, parse)) }
+    let ind = self__cx.cfg.indentation
+    let edits = rn.cops.util.alignment_corrector.correct(raw, rs.opt.lend(self_.strings), begin, end, delta, false, ind)
+    let corrector = rn.cops.util.alignment_corrector.corrector(raw, { c => ({
+        rn.cops.util.alignment_corrector.correct_into(mut c, raw, rs.opt.lend(self_.strings), begin, end, delta, false, ind)
+    }) })
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: !edits.is_empty(), edits, corrector, ..rn.offense.Offense.default() })
+}

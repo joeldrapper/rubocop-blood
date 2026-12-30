@@ -1,0 +1,347 @@
+namespace rn.cops.style_parentheses_around_condition.parentheses_corrector
+
+/// `processed_source.buffer.source` (UTF-8, CRLF as LF) with the map
+/// between its offsets and raw byte offsets.
+pub struct Buffer {
+    source: view rn.source.SourceFile
+    src: Vec<u8>
+    map: Option<Vec<u32>>
+}
+
+pub fn Buffer.new(source: rn.source.SourceFile) -> Buffer {
+    match source.buffer_source() {
+        .None => Buffer { source, src: source.raw.clone(), map: Option<Vec<u32>>.None }
+        .Some((buf, map)) => Buffer { source, src: buf, map: Option<Vec<u32>>.Some(move map) }
+    }
+}
+
+/// The buffer offset of the raw byte offset `raw`.
+pub fn Buffer.pos(self_: Buffer, raw: u64) -> u64 {
+    match self_.map {
+        .None => raw
+        .Some(m) => rs.seq.partition_point(m, { r => (r.to_u64()) < raw })
+    }
+}
+
+/// The raw byte offset of the buffer offset `pos`.
+pub fn Buffer.raw(self_: Buffer, pos: u64) -> u64 {
+    match self_.map {
+        .None => pos
+        .Some(m) => m[std.num.min(pos, m.len() - 1)].to_u64()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Side {
+    Left
+    Right
+}
+
+/// `RangeHelp#range_with_surrounding_space` on one side of
+/// `begin..end` (buffer offsets).
+pub fn surrounding_space(src: [u8], a10_: (u64, u64), side: Side, newlines: bool, whitespace: bool, continuations: bool) -> (u64, u64) {
+    let (begin, end) = a10_
+    match side {
+        Side.Left => (surrounding_space_final_pos(side, src, continuations, newlines, whitespace, begin), end)
+        Side.Right => (begin, surrounding_space_final_pos(side, src, continuations, newlines, whitespace, end))
+    }
+}
+
+/// Ruby's `String#lstrip` whitespace (`\0` included).
+pub fn lstrip(s: [u8]) -> [u8] {
+    let n = ({
+        let o12_: u64 = 0
+        for q13_ in s {
+            let c = q13_
+            if !(c == 0 || rn.cops.util.is_space(c)) { break }
+            let x11_ = q13_
+            o12_ += 1
+        }
+        o12_
+    })
+    s[n..]
+}
+
+pub fn line_bounds(src: [u8], pos: u64) -> (u64, u64) {
+    let start = (match rs.seq.rposition(src[..pos], { b => b == '\n' }) { .Some(i) => i + 1, .None => 0 })
+    let end = (match ({
+        let o17_: Option<u64> = .None
+        let i18_: u64 = 0
+        for x16_ in src[pos..] {
+            let b = x16_
+            if (b == '\n') {
+                o17_ = .Some(i18_)
+                break
+            }
+            i18_ += 1
+        }
+        o17_
+    }) { .Some(i) => pos + i, .None => src.len() })
+    (start, end)
+}
+
+pub fn is_heredoc(node: prism.Node) -> bool {
+    let opening = if node.as_string_node() is .Some(s) { s.opening_loc() } else if node.as_interpolated_string_node() is .Some(s) { s.opening_loc() } else if node.as_x_string_node() is .Some(s) { Option.Some(s.opening_loc()) } else {
+        (match node.as_interpolated_x_string_node() { .Some(s) => Option.Some(s.opening_loc()), .None => Option<prism.Location>.None })
+    }
+    (match opening { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false })
+}
+
+/// The raw end of a heredoc's terminator (`loc.heredoc_end.end_pos`;
+/// Prism's closing includes the line break, which changes no comparison
+/// with a later `)`).
+pub fn heredoc_end(node: prism.Node) -> Option<u64> {
+    if !is_heredoc(node) { return .None }
+    let closing = if node.as_string_node() is .Some(s) { s.closing_loc() } else if node.as_interpolated_string_node() is .Some(s) { s.closing_loc() } else if node.as_x_string_node() is .Some(s) { Option.Some(s.closing_loc()) } else {
+        (match node.as_interpolated_x_string_node() { .Some(s) => Option.Some(s.closing_loc()), .None => Option<prism.Location>.None })
+    }
+    (match closing { .Some(c) => Option.Some(c.end()), .None => Option<u64>.None })
+}
+
+@derive(Copy)
+pub struct HeredocFinder {
+    close_paren: u64
+    found: bool
+}
+
+pub fn HeredocFinder.check(mut self_: HeredocFinder, node: prism.Node) {
+    if (match heredoc_end(node) { .Some(e) => e <= self_.close_paren, .None => false }) { self_.found = true }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn HeredocFinder.visit(mut self_: HeredocFinder, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn HeredocFinder.visit_direct(mut self_: HeredocFinder, node: prism.Node) {
+    match node.kind() {
+        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
+        .XStringNode => self_.visit_x_string_node(rs.opt.unwrap(node.as_x_string_node()))
+        .InterpolatedStringNode => self_.visit_interpolated_string_node(rs.opt.unwrap(node.as_interpolated_string_node()))
+        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(rs.opt.unwrap(node.as_interpolated_x_string_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn HeredocFinder.visit_below(mut self_: HeredocFinder, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn HeredocFinder.visit_string_node(mut self_: HeredocFinder, node: prism.StringNode) { self_.check(node.as_node()) }
+
+pub fn HeredocFinder.visit_x_string_node(mut self_: HeredocFinder, node: prism.XStringNode) { self_.check(node.as_node()) }
+
+pub fn HeredocFinder.visit_interpolated_string_node(mut self_: HeredocFinder, node: prism.InterpolatedStringNode) {
+    self_.check(node.as_node())
+    self_.visit_below(node.as_node())
+}
+
+pub fn HeredocFinder.visit_interpolated_x_string_node(mut self_: HeredocFinder, node: prism.InterpolatedXStringNode) {
+    self_.check(node.as_node())
+    self_.visit_below(node.as_node())
+}
+
+@derive(Copy)
+pub struct Parens {
+    buf: view Buffer
+    /// `node.loc.begin` / `node.loc.end`, buffer offsets.
+    open: (u64, u64)
+    close: (u64, u64)
+    /// Raw `loc.end.begin_pos`.
+    close_raw: u64
+    last_child: Option<prism.Node>
+}
+
+pub fn Parens.src(self_: Parens) -> [u8] { self_.buf.src }
+
+/// `heredoc_body_before_close_paren?`.
+pub fn Parens.heredoc_body_before_close_paren(self_: Parens) -> bool {
+    let .Some(last) = self_.last_child else { return false }
+    let f = HeredocFinder { close_paren: self_.close_raw, found: false }
+    f.visit(last)
+    f.found
+}
+
+/// `text_after_close_paren`.
+pub fn Parens.text_after_close_paren(self_: Parens) -> [u8] {
+    let (_, line_end) = line_bounds(self_.src(), self_.close.0)
+    lstrip(self_.src()[std.num.min(self_.close.1, line_end)..line_end])
+}
+
+pub fn Parens.heredoc_above_close_paren_swallows_chain(self_: Parens) -> bool {
+    if !self_.heredoc_body_before_close_paren() { return false }
+    let t = self_.text_after_close_paren()
+    t.starts_with(b".") || t.starts_with(b"&.")
+}
+
+pub fn Parens.comment_above_close_paren_swallows_chain(self_: Parens) -> bool {
+    let .Some(last) = self_.last_child else { return false }
+    let body_end = self_.buf.pos(last.location().end())
+    if body_end >= self_.close.0 { return false }
+    let between = self_.src()[body_end..self_.close.0]
+    // `/#[^\n]*\n/`: a `#` with a line break somewhere after it.
+    let .Some(hash) = ({
+        let o20_: Option<u64> = .None
+        let i21_: u64 = 0
+        for x19_ in between {
+            let b = x19_
+            if (b == '#') {
+                o20_ = .Some(i21_)
+                break
+            }
+            i21_ += 1
+        }
+        o20_
+    }) else { return false }
+    if !rs.seq.contains(between[hash..], '\n') { return false }
+    // `chained_after_close_paren?`
+    let t = self_.text_after_close_paren()
+    !t.is_empty() && !t.starts_with(b"#")
+}
+
+pub fn Parens.remove_close_paren(self_: Parens, mut corrector: rn.corrector.Corrector) {
+    let src = self_.src()
+    if self_.heredoc_above_close_paren_swallows_chain() {
+        let r = surrounding_space(src, self_.close, Side.Left, true, false, false)
+        let _ = corrector.replace(self_.buf.raw(r.0), self_.buf.raw(r.1), b"\n".to_vec())
+    } else {
+        let newlines = !self_.comment_above_close_paren_swallows_chain()
+        let r = surrounding_space(src, self_.close, Side.Left, newlines, false, false)
+        let _ = corrector.remove(self_.buf.raw(r.0), self_.buf.raw(r.1))
+    }
+}
+
+/// `only_closing_paren_before_comma?`: the line of `)` starts with
+/// `/\s*\)\s*,/`.
+pub fn Parens.only_closing_paren_before_comma(self_: Parens) -> bool {
+    let (start, end) = line_bounds(self_.src(), self_.close.0)
+    let line = self_.src()[start..end]
+    let i = only_closing_paren_before_comma_skip(line, 0)
+    if rs.seq.get(line, i) != Option.Some(')') { return false }
+    rs.seq.get(line, only_closing_paren_before_comma_skip(line, i + 1)) == Option.Some(',')
+}
+
+/// `heredoc?(node)`: the last child is a heredoc literal.
+pub fn Parens.last_child_heredoc(self_: Parens) -> bool {
+    (match self_.last_child { .Some(x25_) => is_heredoc(x25_), .None => false })
+}
+
+/// `handle_orphaned_comma`.
+pub fn Parens.handle_orphaned_comma(self_: Parens, mut corrector: rn.corrector.Corrector) {
+    if !self_.only_closing_paren_before_comma() { return }
+    let src = self_.src()
+    let r = surrounding_space(src, self_.close, Side.Left, true, true, true)
+    if self_.last_child_heredoc() {
+        // `comma_line.source.match(COMMA_REGEXP)[0].size`, with
+        // `COMMA_REGEXP = /(?<=\))\s*,/`.
+        let (start, end) = line_bounds(src, self_.close.0)
+        let line = src[start..end]
+        let offset = (({
+            let o27_: Option<u64> = .None
+            for q31_ in 1..=line.len() {
+                let i = q31_
+                if !(line[i - 1] == ')') { continue }
+                let x26_ = q31_
+                    let i = x26_
+                    o27_ = ({
+                    let n = ({
+                        let o29_: u64 = 0
+                        for q30_ in line[i..] {
+                            let c = q30_
+                            if !(rn.cops.util.is_space(c)) { break }
+                            let x28_ = q30_
+                            o29_ += 1
+                        }
+                        o29_
+                    })
+                    (if (rs.seq.get(line, i + n) == Option.Some(',')) { Option.Some(n + 1) } else { Option<u64>.None })
+                })
+                    if o27_.is_some() { break }
+            }
+            o27_
+        }) ?? 0)
+        r.1 += offset
+    }
+    let _ = corrector.remove(self_.buf.raw(r.0), self_.buf.raw(r.1))
+    if (match self_.last_child { .Some(x32_) if (match x32_ { _ => self_.last_child_heredoc() }) => Option.Some(x32_), _ => Option<prism.Node>.None }) is .Some(last) {
+        let loc = last.location()
+        let _ = corrector.insert_after(loc.start(), loc.end(), b",".to_vec())
+    }
+}
+
+/// `ParenthesesCorrector.correct(corrector, node)`. `ternary_question`
+/// is the character column of the `?` of the parent ternary when the
+/// parentheses are its condition (`node.parent.loc.question.column`).
+pub fn correct(buf: Buffer, mut corrector: rn.corrector.Corrector, paren: prism.ParenthesesNode, ternary_question: Option<u64>) {
+    let p = parens(buf, paren)
+    let r = surrounding_space(p.src(), p.open, Side.Right, true, true, false)
+    let _ = corrector.remove(buf.raw(r.0), buf.raw(r.1))
+    p.remove_close_paren(mut corrector)
+    p.handle_orphaned_comma(mut corrector)
+    if ternary_question is .Some(q) {
+        let close = paren.closing_loc()
+        // `node.loc.last_column`
+        if rn.cops.util.column(buf.source, close.end()) == q {
+            let _ = corrector.insert_after(close.start(), close.end(), b" ".to_vec())
+        }
+    }
+}
+
+/// `ParenthesesCorrector.heredoc_strands_code_after_close_paren?(node)`.
+pub fn heredoc_strands_code_after_close_paren(buf: Buffer, paren: prism.ParenthesesNode) -> bool {
+    let p = parens(buf, paren)
+    if !p.heredoc_body_before_close_paren() { return false }
+    let t = p.text_after_close_paren()
+    !t.is_empty() && !t.starts_with(b".") && !t.starts_with(b"&.") && !t.starts_with(b",")
+}
+
+pub fn parens(buf: Buffer, paren: prism.ParenthesesNode) -> Parens {
+    let kids = rn.cops.style_parentheses_around_condition.paren_children(paren)
+    let last_child: Option<prism.Node> = if kids.len() > 0 { .Some(kids[kids.len() - 1]) } else { .None }
+    let o = paren.opening_loc()
+    let c = paren.closing_loc()
+    Parens { buf, open: (buf.pos(o.start()), buf.pos(o.end())), close: (buf.pos(c.start()), buf.pos(c.end())), close_raw: c.start(), last_child }
+}
+
+pub fn surrounding_space_step(side: Side, src: [u8], pos: u64, cond: bool, pred: (u8) -> bool) -> u64 {
+    let pos = pos
+    if !cond { return pos }
+    match side {
+        Side.Left => { while pos > 0 && pred(src[pos - 1]) { pos -= 1 } }
+        Side.Right => { while pos < src.len() && pred(src[pos]) { pos += 1 } }
+    }
+    pos
+}
+
+pub fn surrounding_space_final_pos(side: Side, src: [u8], continuations: bool, newlines: bool, whitespace: bool, pos: u64) -> u64 {
+    let pos = surrounding_space_step(side, src, pos, true, { c => c == ' ' || c == '\t' })
+    if continuations {
+        match side {
+            Side.Left => { while pos >= 2 && src[pos - 2..pos] == b"\\\n" { pos -= 2 } }
+            Side.Right => {
+                while rs.bytes.slice(src, pos, pos + 2) == Option.Some(b"\\\n") { pos += 2 }
+            }
+        }
+    }
+    let pos = surrounding_space_step(side, src, pos, newlines, { c => c == '\n' })
+    surrounding_space_step(side, src, pos, whitespace, rn.cops.util.is_space)
+}
+
+pub fn only_closing_paren_before_comma_skip(line: [u8], i: u64) -> u64 {
+    i + ({
+        let o23_: u64 = 0
+        for q24_ in line[i..] {
+            let c = q24_
+            if !(rn.cops.util.is_space(c)) { break }
+            let x22_ = q24_
+            o23_ += 1
+        }
+        o23_
+    })
+}

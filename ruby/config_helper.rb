@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # The parts of RuboCop's configuration loading that need Ruby, for
-# rubocop-native's Rust config resolution (src/config/helper.rs). The Rust
+# rubocop-native's config resolution (src/config/helper.blood). The native
 # side starts this only when a configuration needs it: ERB with Ruby code in
 # it, `inherit_gem`, `require`, `plugins` (or `--require`/`--plugin`).
 #
@@ -12,10 +12,10 @@
 # `{"ok":true,...}` or `{"ok":false,"error":{"class":...,"message":...}}`.
 # Everything RuboCop writes to $stderr/$stdout during a request is captured
 # and returned in "output" as [stream, text] pairs in write order, so the
-# Rust side can print it in order.
+# native side can print it in order.
 #
 # Requests that can change RuboCop's global state (plugins, requires) return
-# that state afterwards, so the Rust side can mirror it: the default
+# that state afterwards, so the native side can mirror it: the default
 # configuration (plugins merge their defaults into it), the cop registry and
 # the obsoletion rule files. Values are encoded as ruby/dump_config.rb
 # encodes them, except that every hash is `{"!h": [[key, value], ...]}`.

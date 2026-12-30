@@ -1,0 +1,288 @@
+namespace rn.cops.layout_case_indentation
+
+pub const COP_NAME: str = "Layout/CaseIndentation"
+
+@derive(Copy, Eq)
+pub enum Style {
+    Case
+    End
+}
+
+pub fn Style.name(move self_: Style) -> str from {} {
+    match self_ {
+        Style.Case => "case"
+        Style.End => "end"
+    }
+}
+
+@derive(Copy)
+pub struct Config {
+    style: Style
+    indent_one_step: bool
+    /// `indentation_width`: 0 unless `IndentOneStep`, then 1 under tabs or
+    /// `configured_indentation_width`.
+    width: i64
+    /// `Alignment#using_tabs?`.
+    using_tabs: bool
+}
+
+@derive(Copy)
+pub struct CaseIndentation {
+
+}
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutCaseIndentation), notes: "0 diffs incl. edits: spec corpus (g01-g13, 34 offenses) and 35 edge configs at Ruby 2.7/3.3/3.4 (Prism), and all 10 corpus variants plain, -a and -A." }
+
+pub fn CaseIndentation.name(self_: CaseIndentation) -> str from {} { COP_NAME }
+
+pub fn CaseIndentation.configure(self_: CaseIndentation, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.get("EnforcedStyle") {
+        .Some(rn.config.value.Value.Str(s)) if s == "case" => Style.Case
+        .Some(rn.config.value.Value.Str(s)) if s == "end" => Style.End
+        other => return .Err("unsupported EnforcedStyle ${rs.debug_any(other)}")
+    }
+    // `alternative_style` (in the corrector block) needs exactly the two
+    // supported styles.
+    let supported = match cop_config.get("SupportedStyles") {
+        .Some(rn.config.value.Value.Array(a)) => {
+            if !a.all({ v => match v {
+                rn.config.value.Value.Str(_) => true
+                _ => false
+            } }) { return .Err("unsupported SupportedStyles ${rs.debug_any(a)}") }
+            cop_config.strings("SupportedStyles")
+        }
+        other => return .Err("unsupported SupportedStyles ${rs.debug_any(other)}")
+    }
+    supported.sort()
+    if supported != ["case", "end"] {
+        return .Err("unsupported SupportedStyles ${rs.debug_any(supported)}")
+    }
+    let using_tabs = (match (match config.for_cop("Layout/IndentationStyle") { .Some(c) => c.get("EnforcedStyle"), .None => Option<view rn.config.value.Value>.None }) { .Some(v) => match v {
+        rn.config.value.Value.Str(s) if (s == "tabs") => true
+        _ => false
+    }, .None => false })
+    let indent_one_step = (match cop_config.get("IndentOneStep") { .Some(x2_) => x2_.truthy(), .None => false })
+    let width = if !indent_one_step { 0 } else if using_tabs { 1 } else {
+        // `cop_config['IndentationWidth'] ||
+        //  config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
+        let own = cop_config.get("IndentationWidth")
+        let fallback = match config.for_cop("Layout/IndentationWidth") {
+            .Some(c) => c.get("Width")
+            .None => Option<view rn.config.value.Value>.None
+        }
+        let value: Option<view rn.config.value.Value> = if own is .Some(v) && v.truthy() { own } else if fallback is .Some(w) && w.truthy() { fallback } else { .None }
+        match value {
+            .None => 2
+            .Some(rn.config.value.Value.Int(i)) if i >= 0 => i
+            .Some(v) => return .Err("unsupported indentation width ${v.to_s()}")
+        }
+    }
+    .Ok(rn.cops.ConfiguredCop.LayoutCaseIndentation(Box.new(Config { style, indent_one_step, width, using_tabs })))
+}
+
+pub fn CaseIndentation.native_autocorrect(self_: CaseIndentation) -> bool { true }
+
+pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { cfg: self_, file })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CaseNode, prism.Kind.CaseMatchNode]) {
+        let n = nodes.node(id)
+        if n.as_case_node() is .Some(c) { v.check_case_node(v_cx, c) } else if n.as_case_match_node() is .Some(c) { v.check_case_match_node(v_cx, c) }
+    }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Config
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// One `case`/`case_match` as the checks see it.
+@derive(Copy)
+pub struct CaseShape {
+    /// The node's start and end.
+    start: u64
+    end: u64
+    /// Starts of the `case`, `end` and `else` keywords.
+    keyword: u64
+    end_keyword: u64
+    else_keyword: Option<u64>
+    /// The last branch's Parser `loc.begin` start, if any.
+    last_begin: Option<u64>
+}
+
+/// The start of the `;` Parser takes as a branch's `then` token: the
+/// first token after the branch's patterns, ending at `after`. A `;`
+/// that follows a backslash line continuation has no location in
+/// Parser (`loc.begin` is nil), so it gives none here either.
+pub fn Checker.semicolon_after(self_: Checker, self__cx: CheckerCx, after: u64) -> Option<u64> {
+    let src = self__cx.file.source.raw
+    let i = after
+    let continued: bool = false
+    while i < src.len() {
+        match src[i] {
+            '\r' if i + 1 < src.len() && src[i + 1] == '\n' => return .None
+            ' ' | '\t' | 0x0b | 0x0c | '\r' => { i += 1 }
+            '\\' if i + 1 < src.len() && src[i + 1] == '\n' => {
+                continued = true
+                i += 2
+            }
+            '\\' if i + 2 < src.len() && src[i + 1] == '\r' && src[i + 2] == '\n' => {
+                continued = true
+                i += 3
+            }
+            ';' if !continued => return .Some(i)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+pub fn Checker.line(self_: Checker, self__cx: CheckerCx, byte: u64) -> u64 { rn.cops.util.line0(self__cx.file.source, byte) }
+
+/// `on_case`/`on_case_match`: checks each branch keyword of a case.
+pub fn Checker.check_case(mut self_: Checker, self__cx: CheckerCx, shape: CaseShape, keywords: [(u64, u64)], branch_type: str) {
+    if self_.line(self__cx, shape.start) == self_.line(self__cx, shape.end) { return }
+    if self__cx.cfg.style == Style.End {
+        let end_line = self_.line(self__cx, shape.end_keyword)
+        let last = (match shape.else_keyword { .Some(x8_) => Option.Some(x8_), .None => shape.last_begin })
+        if (match last { .Some(b) => self_.line(self__cx, b) == end_line, .None => false }) { return }
+    }
+    for kw in keywords { self_.check_when(self__cx, shape, kw, branch_type) }
+}
+
+pub fn Checker.base(self_: Checker, self__cx: CheckerCx, shape: CaseShape) -> u64 {
+    match self__cx.cfg.style {
+        Style.Case => shape.keyword
+        Style.End => shape.end_keyword
+    }
+}
+
+pub fn Checker.check_when(mut self_: Checker, self__cx: CheckerCx, shape: CaseShape, kw: (u64, u64), branch_type: str) {
+    let src = self__cx.file.source
+    let (kw_start, kw_end) = kw
+    let when_column = rn.cops.util.column(src, kw_start).to_i64()
+    let base = self_.base(self__cx, shape)
+    let base_column = rn.cops.util.column(src, base).to_i64()
+    if when_column == base_column + self__cx.cfg.width { return }
+    let depth = if self__cx.cfg.indent_one_step { "one step more than" } else { "as deep as" }
+    let message = "Indent `${branch_type}` ${depth} `${self__cx.cfg.style.name()}`."
+    let line_start = rn.cops.util.line_start_of(src, kw_start)
+    let blank = ({
+        let o10_ = true
+        for x9_ in src.raw[line_start..kw_start] {
+            let b = x9_
+            if !(b == 0 || rn.cops.util.is_space(b)) {
+                o10_ = false
+                break
+            }
+        }
+        o10_
+    })
+    let edits: Vec<rn.offense.Edit> = []
+    if blank && self_.replacement(self__cx, base, base_column) is .Some(indentation) && !(line_start == kw_start && indentation.is_empty()) {
+        edits.push(rn.offense.Edit { begin: line_start, end: kw_start, replacement: indentation, replacement_json: Option<rn.offense.ReplacementJson>.None })
+    }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: kw_start, end: kw_end, correctable: !edits.is_empty(), edits, ..rn.offense.Offense.default() })
+}
+
+/// `replacement(node)` for the base keyword at `base`.
+pub fn Checker.replacement(self_: Checker, self__cx: CheckerCx, base: u64, base_column: i64) -> Option<Vec<u8>> {
+    if !self__cx.cfg.using_tabs {
+        return .Some(Vec.filled(((base_column + self__cx.cfg.width).to_u64()), ' '))
+    }
+    let src = self__cx.file.source
+    let start = rn.cops.util.line_start_of(src, base)
+    let lead = src.raw[start..base]
+    if !({
+        let o12_ = true
+        for x11_ in lead {
+            let b = x11_
+            if !(rn.cops.util.is_space(b)) {
+                o12_ = false
+                break
+            }
+        }
+        o12_
+    }) { return .None }
+    // `source_line[/\A\s*/]`: the base line's leading whitespace, as
+    // Parser's buffer holds it.
+    let out: Vec<u8> = []
+    src.buffer_bytes(start, base, mut out)
+    for _ in 0..self__cx.cfg.width { out.push('\t') }
+    .Some(move out)
+}
+
+pub fn span(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+pub fn Checker.check_case_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CaseNode) {
+    let conditions: Vec<prism.Node> = ({
+        let o14_: Vec<prism.Node> = []
+        for x13_ in node.conditions().iter() { o14_.push(x13_) }
+        o14_
+    })
+    let whens: Vec<prism.WhenNode> = ({
+        let o16_: Vec<prism.WhenNode> = []
+        for c in conditions {
+            let .Some(x15_) = c.as_when_node() else { continue }
+            o16_.push(x15_)
+        }
+        o16_
+    })
+    let last_begin = (match rs.seq.last(whens) { .Some(w) => match w.then_keyword_loc() {
+        .Some(t) => Option.Some(t.start())
+        .None => (match ({
+            let o18_: Option<prism.Node> = .None
+            for x17_ in w.conditions().iter() { o18_ = .Some(x17_) }
+            o18_
+        }) { .Some(c) => self_.semicolon_after(self__cx, c.location().end()), .None => Option<u64>.None })
+    }, .None => Option<u64>.None })
+    let loc = node.location()
+    let shape = CaseShape { start: loc.start(), end: loc.end(), keyword: node.case_keyword_loc().start(), end_keyword: node.end_keyword_loc().start(), else_keyword: (match node.else_clause() { .Some(e) => Option.Some(e.else_keyword_loc().start()), .None => Option<u64>.None }), last_begin }
+    let keywords: Vec<(u64, u64)> = ({
+        let o20_: Vec<(u64, u64)> = []
+        for w in whens {
+            let x19_ = span(w.when_keyword_loc())
+            o20_.push(x19_)
+        }
+        o20_
+    })
+    self_.check_case(self__cx, shape, keywords, "when")
+}
+
+pub fn Checker.check_case_match_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CaseMatchNode) {
+    let conditions: Vec<prism.Node> = ({
+        let o22_: Vec<prism.Node> = []
+        for x21_ in node.conditions().iter() { o22_.push(x21_) }
+        o22_
+    })
+    let ins: Vec<prism.InNode> = ({
+        let o24_: Vec<prism.InNode> = []
+        for c in conditions {
+            let .Some(x23_) = c.as_in_node() else { continue }
+            o24_.push(x23_)
+        }
+        o24_
+    })
+    let last_begin = (match rs.seq.last(ins) { .Some(i) => match i.then_keyword_loc() {
+        .Some(t) => Option.Some(t.start())
+        .None => self_.semicolon_after(self__cx, i.pattern().location().end())
+    }, .None => Option<u64>.None })
+    let loc = node.location()
+    let shape = CaseShape { start: loc.start(), end: loc.end(), keyword: node.case_keyword_loc().start(), end_keyword: node.end_keyword_loc().start(), else_keyword: (match node.else_clause() { .Some(e) => Option.Some(e.else_keyword_loc().start()), .None => Option<u64>.None }), last_begin }
+    let keywords: Vec<(u64, u64)> = ({
+        let o26_: Vec<(u64, u64)> = []
+        for i in ins {
+            let x25_ = span(i.in_keyword_loc())
+            o26_.push(x25_)
+        }
+        o26_
+    })
+    self_.check_case(self__cx, shape, keywords, "in")
+}

@@ -1,0 +1,194 @@
+namespace rn.cops.style_empty_method
+
+pub const COP_NAME: str = "Style/EmptyMethod"
+
+pub const MSG_COMPACT: str = "Put empty method definitions on a single line."
+
+pub const MSG_EXPANDED: str = "Put the `end` of empty method definitions on the next line."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEmptyMethod), notes: "0 diffs: spec corpus; 5 repos own + default config; variants EnforcedStyle expanded, SingleLineMethods AllowIfMethodIsEmpty false (enabled/disabled), LineLength Max 40 / disabled; parser + Prism (3.4) edge fixtures incl. LineLength boundary; ISO-8859-1, Shift_JIS, binary (LF/CRLF) -A byte-identical; difftest -a/-A repos and -A specs" }
+
+@derive(Copy)
+pub struct EmptyMethod {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    compact: bool
+    /// `Style/SingleLineMethods` `AllowIfMethodIsEmpty: false` under the
+    /// compact style: the cop does nothing.
+    disallowed: bool
+    /// `max_line_length` (`nil` when `Layout/LineLength` is disabled).
+    max_line_length: Option<i64>
+}
+
+pub fn EmptyMethod.name(self_: EmptyMethod) -> str from {} { COP_NAME }
+
+pub fn EmptyMethod.configure(self_: EmptyMethod, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let compact = match (match cop_config.get("EnforcedStyle") { .Some(v) => v.as_str(), .None => Option<view str>.None }) {
+        .Some("compact") => true
+        .Some("expanded") => false
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    // `config.for_enabled_cop('Style/SingleLineMethods')['AllowIfMethodIsEmpty'] == false`
+    let disallowed = compact && config.cop_enabled_in_config("Style/SingleLineMethods") && (match config.for_cop_owned("Style/SingleLineMethods").get("AllowIfMethodIsEmpty") { .Some(v) => v.as_bool() == Option.Some(false), .None => false })
+    // `config.for_cop('Layout/LineLength')['Max'] || 120`
+    let max_line_length = if config.cop_enabled_in_config("Layout/LineLength") {
+        let ll = config.for_cop_owned("Layout/LineLength")
+        match ll.get("Max") {
+            .None => Option.Some(120i64)
+            .Some(v) if !v.truthy() => Option.Some(120i64)
+            .Some(_) => match ll.int("Max") {
+                .Some(m) => Option.Some(m)
+                .None => return .Err("unsupported Layout/LineLength Max")
+            }
+        }
+    } else { Option<i64>.None }
+    .Ok(rn.cops.ConfiguredCop.StyleEmptyMethod(Box.new(Configured { compact, disallowed, max_line_length })))
+}
+
+pub fn EmptyMethod.native_autocorrect(self_: EmptyMethod) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.parse, file.nodes(), self_) }
+
+pub fn check(source: rn.source.SourceFile, parse: prism.Tree, nodes: rn.cops.nodes.NodeIndex, cfg: Configured) -> Vec<rn.offense.Offense> {
+    if cfg.disallowed { return [] }
+    let index = source.line_index()
+    let comment_lines: Vec<u64> = ({
+        let o1_: Vec<u64> = []
+        for c in parse.comments() {
+            let x0_ = index.line_of(c.location().start())
+            o1_.push(x0_)
+        }
+        o1_
+    })
+    rs.seq.sort_unstable(mut comment_lines)
+    let (v, v_cx) = (Checker { comment_lines, offenses: [] }, CheckerCx { source, cfg })
+    for (_, node) in nodes.of(prism.Kind.DefNode) { v.on_def(v_cx, rs.opt.unwrap(node.as_def_node())) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+    cfg: view Configured
+}
+
+pub struct Checker {
+    /// 0-based start lines of the file's comments, sorted.
+    comment_lines: Vec<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn span(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+pub fn Checker.line(self_: Checker, self__cx: CheckerCx, byte: u64) -> u64 { self__cx.source.line_index().line_of(byte) }
+
+pub fn Checker.multiline(self_: Checker, self__cx: CheckerCx, a2_: (u64, u64)) -> bool {
+    let (b, e) = a2_
+    self_.line(self__cx, b) != self_.line(self__cx, e)
+}
+
+/// `Range#source` as upstream's buffer has it (transcoded to UTF-8, or
+/// the raw bytes of a binary file; CRLF as LF).
+pub fn Checker.source(self_: Checker, self__cx: CheckerCx, a3_: (u64, u64)) -> Vec<u8> {
+    let (b, e) = a3_
+    let out: Vec<u8> = []
+    self__cx.source.buffer_bytes(b, e, mut out)
+    out
+}
+
+pub fn Checker.on_def(mut self_: Checker, self__cx: CheckerCx, node: prism.DefNode) {
+    if node.body().is_some() { return }
+    let range = span(node.location())
+    let (first, last) = (self_.line(self__cx, range.0), self_.line(self__cx, range.1))
+    let i = rs.seq.partition_point(self_.comment_lines, { l => l < first })
+    if (match rs.seq.get(self_.comment_lines, i) { .Some(l) => l <= last, .None => false }) { return }
+    // Parser's receiver: the expression inside `def (expr).name`.
+    let receiver = (match node.receiver() { .Some(r) => Option.Some(match r.as_parentheses_node() {
+        .Some(p) => match p.body() { .Some(b) => span(b.location()), .None => span(r.location()) }
+        .None => span(r.location())
+    }), .None => Option<(u64, u64)>.None })
+    let params = parameters(node)
+    let single_line = first == last
+    let correct = if self__cx.cfg.compact {
+        single_line || (match receiver { .Some(r) => self_.multiline(self__cx, r), .None => false }) || params.any({ p => self_.multiline(self__cx, p) })
+    } else { !single_line }
+    if correct { return }
+    let correction = self_.corrected(self__cx, node, receiver, params, range.0)
+    let exceeds = self__cx.cfg.compact && (match self__cx.cfg.max_line_length { .Some(max) => ({
+        let size = if self__cx.source.encoding().is_binary() { correction.len() } else {
+            ({
+                let o7_: u64 = 0
+                for x6_ in rs.text.chars(std.text.from_utf8_lossy(correction)) { o7_ += 1 }
+                o7_
+            })
+        }
+        size.to_i64() > max
+    }), .None => false })
+    let edits: Vec<rn.offense.Edit> = if exceeds { [] } else {
+        [(rn.offense.Edit { begin: range.0, end: range.1, replacement: correction, replacement_json: Option<rn.offense.ReplacementJson>.None })]
+    }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: if self__cx.cfg.compact { MSG_COMPACT } else { MSG_EXPANDED }.clone(), begin: range.0, end: range.1, correctable: !exceeds, edits, ..rn.offense.Offense.default() })
+}
+
+pub fn Checker.corrected(self_: Checker, self__cx: CheckerCx, node: prism.DefNode, receiver: Option<(u64, u64)>, params: [(u64, u64)], start: u64) -> Vec<u8> {
+    let out = b"def ".to_vec()
+    if receiver is .Some(r) {
+        let kw_end = node.def_keyword_loc().end()
+        let paren = rs.seq.contains(self__cx.source.raw[kw_end..r.0], '(')
+        if paren { out.push('(') }
+        rs.bytes.extend(mut out, self_.source(self__cx, r))
+        let dot: [u8] = if paren { b")." } else { b"." }
+        rs.bytes.extend(mut out, dot)
+    }
+    rs.bytes.extend(mut out, self_.source(self__cx, span(node.name_loc())))
+    if !params.is_empty() {
+        let args: Vec<u8> = []
+        for i in 0..params.len() {
+            if i > 0 { rs.bytes.extend(mut args, b", ") }
+            rs.bytes.extend(mut args, self_.source(self__cx, params[i]))
+        }
+        if node.lparen_loc().is_some() {
+            out.push('(')
+            rs.bytes.extend(mut out, args)
+            out.push(')')
+        } else {
+            out.push(' ')
+            rs.bytes.extend(mut out, args)
+        }
+    }
+    if self__cx.cfg.compact { rs.bytes.extend(mut out, b"; ") } else {
+        let (_, column) = self__cx.source.line_index().line_col(start)
+        out.push('\n')
+        rs.bytes.extend(mut out, Vec.filled(column, 32u8))
+    }
+    rs.bytes.extend(mut out, b"end")
+    out
+}
+
+/// Parser's `args` children: the def's parameters in source order.
+pub fn parameters(node: prism.DefNode) -> Vec<(u64, u64)> {
+    let .Some(p) = node.parameters() else { return [] }
+    let nodes: Vec<prism.Node> = []
+    rs.seq.extend(mut nodes, p.requireds().iter())
+    rs.seq.extend(mut nodes, p.optionals().iter())
+    rs.seq.extend_opt(mut nodes, p.rest())
+    rs.seq.extend(mut nodes, p.posts().iter())
+    rs.seq.extend(mut nodes, p.keywords().iter())
+    rs.seq.extend_opt(mut nodes, p.keyword_rest())
+    rs.seq.extend_opt(mut nodes, p.block())
+    let spans: Vec<(u64, u64)> = ({
+        let o11_: Vec<(u64, u64)> = []
+        for n in nodes {
+            let x10_ = span(n.location())
+            o11_.push(x10_)
+        }
+        o11_
+    })
+    rs.seq.sort_unstable(mut spans)
+    spans
+}

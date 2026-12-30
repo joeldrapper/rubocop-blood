@@ -1,0 +1,299 @@
+namespace rn.cops.style_while_until_modifier.statement_modifier
+
+/// The configuration `StatementModifier` reads for the modifier form's
+/// length.
+@derive(Copy)
+pub struct Settings {
+    /// `max_line_length`: `None` when `Layout/LineLength` is disabled.
+    max: Option<i64>
+    /// `tab_indentation_width`: `Layout/IndentationStyle`
+    /// `IndentationWidth`, or `configured_indentation_width`.
+    tab_width: i64
+    /// `space_inside_parens?`.
+    space_inside_parens: bool
+}
+
+pub fn settings(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<Settings, str> {
+    let ll = config.for_cop_owned("Layout/LineLength")
+    // `config.cop_enabled?`: any truthy `Enabled`.
+    let max = if ll.enabled().truthy() {
+        Option.Some(match ll.get("Max") {
+            .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => 120
+            .Some(rn.config.value.Value.Int(i)) => i
+            .Some(v) => return .Err("Layout/LineLength Max ${v.inspect()}")
+        })
+    } else { Option<i64>.None }
+    let tab_width = match (match settings_int_or_next(config.for_cop_owned("Layout/IndentationStyle").get("IndentationWidth")) { .Ok(t8_) => t8_, .Err(e_) => return .Err(e_) }) {
+        .Some(w) => w
+        .None => match (match settings_int_or_next(cop_config.get("IndentationWidth")) { .Ok(t7_) => t7_, .Err(e_) => return .Err(e_) }) {
+            .Some(w) => w
+            .None => ((match settings_int_or_next(config.for_cop_owned("Layout/IndentationWidth").get("Width")) { .Ok(t6_) => t6_, .Err(e_) => return .Err(e_) }) ?? 2)
+        }
+    }
+    let sip = config.for_cop_owned("Layout/SpaceInsideParens")
+    let space_inside_parens = sip.enabled().truthy() && match (sip.str("EnforcedStyle")) {
+        .Some("space" | "compact") => true
+        _ => false
+    }
+    .Ok(Settings { max, tab_width, space_inside_parens })
+}
+
+/// `processed_source.comment_index`: the last comment starting on each
+/// (0-based) line.
+pub struct Comments {
+    by_line: Vec<(u64, rn.directives.comments.Comment)>
+}
+
+pub fn Comments.new(source: rn.source.SourceFile, parse: prism.Tree) -> Comments {
+    let comments = rn.directives.comments.comments(parse)
+    let index = source.line_index()
+    let by_line: Vec<(u64, rn.directives.comments.Comment)> = Vec.with_capacity(comments.len())
+    for c in comments {
+        let line = index.line_of(c.begin)
+        if by_line.len() > 0 && by_line[by_line.len() - 1].0 == line {
+            by_line[by_line.len() - 1].1 = c
+            continue
+        }
+        by_line.push((line, c))
+    }
+    Comments { by_line }
+}
+
+/// `comment_at_line` (and `line_with_comment?`).
+pub fn Comments.at(self_: Comments, line0: u64) -> Option<rn.directives.comments.Comment> {
+    (match rs.res.ok(rs.seq.binary_search_by_key(self_.by_line, line0, { p9_ =>
+        let (l, _) = p9_
+        l
+    })) { .Some(i) => Option.Some(self_.by_line[i].1), .None => Option<rn.directives.comments.Comment>.None })
+}
+
+/// `contains_comment?` for lines `first..=last`.
+pub fn Comments.in_lines(self_: Comments, first: u64, last: u64) -> bool {
+    let i = rs.seq.partition_point(self_.by_line, { p10_ =>
+        let (l, _) = p10_
+        l < first
+    })
+    (match rs.seq.get(self_.by_line, i) { .Some((l, _)) => l <= last, .None => false })
+}
+
+/// `line_length`: characters, leading tabs widened.
+pub fn line_length(line: str, tab_width: i64) -> i64 {
+    ({
+        let o12_: u64 = 0
+        for x11_ in rs.text.chars(line) { o12_ += 1 }
+        o12_
+    }).to_i64() + indentation_difference(line, tab_width)
+}
+
+pub fn indentation_difference(line: str, tab_width: i64) -> i64 {
+    let .Some(first) = ({
+        let o14_: Option<u32> = .None
+        for x13_ in rs.text.chars(line) {
+            o14_ = .Some(x13_)
+            break
+        }
+        o14_
+    }) else { return 0 }
+    // `line.match?(/^[^\t]/)`: some line of the text starts with
+    // anything but a tab.
+    if first != '\t' { return 0 }
+    let bytes = rs.text.bytes(line)
+    if ({
+        let o16_ = false
+        let i17_: u64 = 0
+        for x18_ in bytes {
+            let x15_ = (i17_, x18_)
+            i17_ += 1
+            let (i, b) = x15_
+            if (b == '\n' && (match rs.seq.get(bytes, i + 1) { .Some(c) => c != '\t', .None => false })) {
+                o16_ = true
+                break
+            }
+        }
+        o16_
+    }) { return 0 }
+    let index = (({
+        let o20_: Option<u64> = .None
+        let i21_: u64 = 0
+        for x19_ in rs.text.chars(line) {
+            let c = x19_
+            if (c != '\t') {
+                o20_ = .Some(i21_)
+                break
+            }
+            i21_ += 1
+        }
+        o20_
+    }) ?? 0).to_i64()
+    index * (tab_width - 1)
+}
+
+/// `node.nonempty_line_count > 3` for the byte range `r`.
+pub fn nonempty_lines_over_3(raw: [u8], r: (u64, u64)) -> bool {
+    let count: u64 = 0
+    let nonempty: bool = false
+    for b in raw[r.0..r.1] {
+        if b == '\n' {
+            if nonempty { count += 1 }
+            nonempty = false
+        } else if !match b {
+            ' ' | '\t' | 0x0b | 0x0c | '\r' => true
+            _ => false
+        } { nonempty = true }
+        if count > 3 { return true }
+    }
+    count + (if nonempty { 1u64 } else { 0u64 }) > 3
+}
+
+pub fn range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+/// Whether a node at or below `node` is an `lvasgn`; `stack` holds the ids
+/// of the nodes above it.
+pub fn any_lvasgn(node: prism.Node, mut stack: Vec<u32>) -> bool {
+    if is_lvasgn(node, stack) { return true }
+    if node.is_leaf() { return false }
+    stack.push(node.index())
+    let found = false
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if any_lvasgn(child, mut stack) {
+            found = true
+            break
+        }
+        at = child.end()
+    }
+    let _ = stack.try_pop()
+    found
+}
+
+/// Whether `node` (below `stack`) is part of a pattern (where Prism's
+/// local variable targets are Parser `match_var`s).
+pub fn in_pattern(node: prism.Node, stack: [u32]) -> bool {
+    for i in 0..stack.len() {
+        let a = node.t.at(stack[i])
+        let pattern = if a.as_in_node() is .Some(n) { n.pattern() } else if a.as_match_predicate_node() is .Some(n) { n.pattern() } else if a.as_match_required_node() is .Some(n) { n.pattern() } else { continue }
+        let next = if i + 1 < stack.len() { node.t.at(stack[i + 1]) } else { node }
+        if range(next) == range(pattern) {
+            // A pinned expression (`^(x = 1)`) is ordinary code again:
+            // its targets are real `lvasgn`s, not `match_var`s.
+            for j in i + 1..stack.len() {
+                if node.t.at(stack[j]).as_pinned_expression_node().is_some() { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// `lvasgn_type?` for a Prism node.
+pub fn is_lvasgn(node: prism.Node, stack: [u32]) -> bool {
+    match node {
+        k26_ if (k26_.kind() == prism.Kind.LocalVariableWriteNode || k26_.kind() == prism.Kind.LocalVariableOperatorWriteNode || k26_.kind() == prism.Kind.LocalVariableOrWriteNode || k26_.kind() == prism.Kind.LocalVariableAndWriteNode) => true
+        k27_ if k27_.kind() == prism.Kind.LocalVariableTargetNode => {
+            !(stack.len() > 0 && node.t.at(stack[stack.len() - 1]).kind() == prism.Kind.MatchWriteNode) && !in_pattern(node, stack)
+        }
+        _ => false
+    }
+}
+
+/// `non_eligible_condition?`: an `lvasgn` in the condition.
+pub fn non_eligible_condition(cond: prism.Node) -> bool {
+    let stack: Vec<u32> = []
+    any_lvasgn(cond, mut stack)
+}
+
+/// `if_body_source(body)`, with sources taken through `get`.
+pub fn if_body_source(body: prism.Node, get: (u64, u64) -> Vec<u8>) -> Vec<u8> {
+    let br = range(body)
+    if body.as_call_node() is .Some(c) && !(match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) && unparenthesized_call_with_omitted_value(c) {
+        // `method_source`: through the dot of `recv.()`, else the
+        // selector.
+        let end = if c.name().as_slice() == b"call" && c.message_loc().is_none() {
+            (match c.call_operator_loc() { .Some(l) => l.end(), .None => br.1 })
+        } else {
+            (match c.message_loc() { .Some(l) => l.end(), .None => br.1 })
+        }
+        let out = get(br.0, end)
+        out.push('(')
+        if c.arguments() is .Some(a) {
+            let list = a.arguments()
+            for i in 0..list.len() {
+                if i > 0 { rs.bytes.extend(mut out, b", ") }
+                let r = range(list.at(i))
+                rs.bytes.extend(mut out, get(r.0, r.1))
+            }
+        }
+        out.push(')')
+        return out
+    }
+    if wrapped_value(body) is .Some(v) {
+        let vr = range(v)
+        let out = get(br.0, vr.0)
+        rs.bytes.extend(mut out, if_body_source(v, get))
+        rs.bytes.extend(mut out, get(vr.1, br.1))
+        return out
+    }
+    get(br.0, br.1)
+}
+
+/// `unparenthesized_call_with_omitted_value?` for a `send`/`csend`.
+pub fn unparenthesized_call_with_omitted_value(c: prism.CallNode) -> bool {
+    if c.name().as_slice() == b"[]=" || (match c.closing_loc() { .Some(l) => l.as_slice() == b")", .None => false }) { return false }
+    if c.block().is_some() {
+        // A block-pass is the last argument.
+        return false
+    }
+    let .Some(last) = (match c.arguments() { .Some(a) => ({
+        let o32_: Option<prism.Node> = .None
+        for x31_ in a.arguments().iter() { o32_ = .Some(x31_) }
+        o32_
+    }), .None => Option<prism.Node>.None }) else { return false }
+    let elements = if last.as_keyword_hash_node() is .Some(h) { h.elements() } else if last.as_hash_node() is .Some(h) { h.elements() } else { return false }
+    // `pairs.last`: the last pair, skipping `**splat`s after it.
+    (match ({
+        let o34_: Option<prism.AssocNode> = .None
+        for p in elements.iter() {
+            let .Some(x33_) = p.as_assoc_node() else { continue }
+            o34_ = .Some(x33_)
+        }
+        o34_
+    }) { .Some(p) => p.location().as_slice().ends_with(b":"), .None => false })
+}
+
+/// `wrapped_value`: the one argument of `return`/`next`/`break`, the
+/// value of a simple assignment.
+pub fn wrapped_value(n: prism.Node) -> Option<prism.Node> {
+    let args = if n.as_return_node() is .Some(r) { Option.Some(r.arguments()) } else if n.as_next_node() is .Some(r) { Option.Some(r.arguments()) } else {
+        (match n.as_break_node() { .Some(r) => Option.Some(r.arguments()), .None => Option<Option<prism.ArgumentsNode>>.None })
+    }
+    if args is .Some(args) {
+        let args = (match args { .Some(t35_) => t35_, .None => return .None })
+        let list = args.arguments()
+        return if list.len() == 1 { .Some(list.at(0)) } else { .None }
+    }
+    if n.as_local_variable_write_node() is .Some(w) { .Some(w.value()) } else if n.as_instance_variable_write_node() is .Some(w) { .Some(w.value()) } else if n.as_class_variable_write_node() is .Some(w) { .Some(w.value()) } else if n.as_global_variable_write_node() is .Some(w) { .Some(w.value()) } else if n.as_constant_write_node() is .Some(w) { .Some(w.value()) } else {
+        (match n.as_constant_path_write_node() { .Some(w) => Option.Some(w.value()), .None => Option<prism.Node>.None })
+    }
+}
+
+/// Prism assignment nodes that are Parser `assignment?` nodes.
+pub fn is_assignment(n: prism.Node) -> bool {
+    match n {
+        k36_ if (k36_.kind() == prism.Kind.LocalVariableWriteNode || k36_.kind() == prism.Kind.InstanceVariableWriteNode || k36_.kind() == prism.Kind.ClassVariableWriteNode || k36_.kind() == prism.Kind.GlobalVariableWriteNode || k36_.kind() == prism.Kind.ConstantWriteNode || k36_.kind() == prism.Kind.ConstantPathWriteNode || k36_.kind() == prism.Kind.MultiWriteNode || k36_.kind() == prism.Kind.LocalVariableOperatorWriteNode || k36_.kind() == prism.Kind.LocalVariableOrWriteNode || k36_.kind() == prism.Kind.LocalVariableAndWriteNode || k36_.kind() == prism.Kind.InstanceVariableOperatorWriteNode || k36_.kind() == prism.Kind.InstanceVariableOrWriteNode || k36_.kind() == prism.Kind.InstanceVariableAndWriteNode || k36_.kind() == prism.Kind.ClassVariableOperatorWriteNode || k36_.kind() == prism.Kind.ClassVariableOrWriteNode || k36_.kind() == prism.Kind.ClassVariableAndWriteNode || k36_.kind() == prism.Kind.GlobalVariableOperatorWriteNode || k36_.kind() == prism.Kind.GlobalVariableOrWriteNode || k36_.kind() == prism.Kind.GlobalVariableAndWriteNode || k36_.kind() == prism.Kind.ConstantOperatorWriteNode || k36_.kind() == prism.Kind.ConstantOrWriteNode || k36_.kind() == prism.Kind.ConstantAndWriteNode || k36_.kind() == prism.Kind.ConstantPathOperatorWriteNode || k36_.kind() == prism.Kind.ConstantPathOrWriteNode || k36_.kind() == prism.Kind.ConstantPathAndWriteNode || k36_.kind() == prism.Kind.CallOperatorWriteNode || k36_.kind() == prism.Kind.CallOrWriteNode || k36_.kind() == prism.Kind.CallAndWriteNode || k36_.kind() == prism.Kind.IndexOperatorWriteNode || k36_.kind() == prism.Kind.IndexOrWriteNode || k36_.kind() == prism.Kind.IndexAndWriteNode) => true
+        _ => false
+    }
+}
+
+pub fn settings_int_or_next(v: Option<view rn.config.value.Value>) -> Result<Option<i64>, str> {
+    match v {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => Result<Option<i64>, str>.Ok(Option<i64>.None)
+        .Some(rn.config.value.Value.Int(i)) => Result<Option<i64>, str>.Ok(Option.Some(i))
+        .Some(v) => Result<Option<i64>, str>.Err("indentation width ${v.inspect()}")
+    }
+}
+

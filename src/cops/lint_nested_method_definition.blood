@@ -1,0 +1,115 @@
+namespace rn.cops.lint_nested_method_definition
+
+pub const COP_NAME: str = "Lint/NestedMethodDefinition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNestedMethodDefinition), notes: "Verified on the spec corpus and real repos (own and default config), with AllowedMethods and AllowedPatterns exercised." }
+
+pub const MSG: str = "Method definitions must not be nested. Use `lambda` instead."
+
+pub const EVAL_EXEC: [[u8]; 6] = [b"instance_eval", b"class_eval", b"module_eval", b"instance_exec", b"class_exec", b"module_exec"]
+
+@derive(Copy)
+pub struct NestedMethodDefinition {
+
+}
+
+pub struct Cfg {
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+}
+
+pub fn NestedMethodDefinition.name(self_: NestedMethodDefinition) -> str from {} { COP_NAME }
+
+pub fn NestedMethodDefinition.configure(self_: NestedMethodDefinition, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(rn.cops.ConfiguredCop.LintNestedMethodDefinitionCfg(Box.new(Cfg { allowed: (match rn.cops.mixins.allowed_methods.AllowedMethods.from_config(cop_config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) }) })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let (w, w_cx) = (Walker { defs: 0, scoping: 0, offenses: [] }, WalkerCx { allowed: self_.allowed, source: file.source })
+    let index = file.nodes()
+    for (id, node) in index.of(prism.Kind.DefNode) {
+        // What the old walk counted on its way down: every Prism
+        // ancestor (its overrides ran however a node was reached).
+        w.defs = 0
+        w.scoping = 0
+        for a in index.ancestors(id) {
+            let a = index.node(a)
+            if a.as_def_node().is_some() { w.defs += 1 } else if w.scoping_ancestor(w_cx, a) { w.scoping += 1 }
+        }
+        w.on_def(w_cx, rs.opt.unwrap(node.as_def_node()))
+    }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    allowed: view rn.cops.mixins.allowed_methods.AllowedMethods
+    source: view rn.source.SourceFile
+}
+
+pub struct Walker {
+    /// `def`/`defs` ancestors of the current `def`.
+    defs: u64
+    /// Scoping `any_block`/`sclass` ancestors of the current `def`.
+    scoping: u64
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `allowed_subject_type?`: `variable?`, `const_type?` or `call_type?`.
+pub fn allowed_subject_type(subject: prism.Node) -> bool {
+    subject.as_local_variable_read_node().is_some() || subject.as_it_local_variable_read_node().is_some() || subject.as_instance_variable_read_node().is_some() || subject.as_class_variable_read_node().is_some() || subject.as_global_variable_read_node().is_some() || subject.as_constant_read_node().is_some() || subject.as_constant_path_node().is_some() || subject.as_call_node().is_some()
+}
+
+pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) {
+    if (match node.receiver() { .Some(subject) => ({
+        let subject = match (match subject.as_parentheses_node() { .Some(p) => p.body(), .None => Option<prism.Node>.None }) {
+            .Some(body) => match body.as_statements_node() {
+                .Some(s) if s.body().len() == 1 => rs.opt.unwrap(s.body().first())
+                _ => body
+            }
+            .None => subject
+        }
+        allowed_subject_type(subject)
+    }), .None => false }) { return }
+    if self_.defs == 0 || self_.scoping > 0 { return }
+    let loc = node.location()
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), loc.start(), loc.end(), Option<Vec<rn.offense.Edit>>.None))
+}
+
+/// `scoping_method_call?` for the block of `call`.
+pub fn Walker.scoping_call(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> bool needs { rx.Cache } {
+    let name = call.name()
+    let name = name.as_slice()
+    (!call.is_safe_navigation() && rs.seq.contains(EVAL_EXEC, name)) || rn.cops.util.shapes.is_class_constructor_send(call) || match (rs.bytes.utf8(name), call.message_loc()) {
+        (.None, .Some(sel)) => self__cx.allowed.allowed(self__cx.source.text(sel.start(), sel.end()))
+        _ => self_.allowed_name(self__cx, name)
+    }
+}
+
+/// `allowed_method_name?`.
+pub fn Walker.allowed_name(self_: Walker, self__cx: WalkerCx, name: [u8]) -> bool needs { rx.Cache } {
+    (match rs.bytes.utf8(name) { .Some(n) => self__cx.allowed.allowed(n), .None => false })
+}
+
+/// Whether `node` is a scoping `any_block`/`sclass` (what the old
+/// walk's `visit_*` overrides counted in `scoping` while visiting its
+/// children).
+pub fn Walker.scoping_ancestor(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> bool needs { rx.Cache } {
+    match node {
+        k4_ if k4_.kind() == prism.Kind.CallNode => {
+            let call = rs.opt.unwrap(node.as_call_node())
+            (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) && self_.scoping_call(self__cx, call)
+        }
+        k5_ if k5_.kind() == prism.Kind.SuperNode => {
+            let s = rs.opt.unwrap(node.as_super_node())
+            (match s.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) && self_.allowed_name(self__cx, b"super")
+        }
+        k6_ if k6_.kind() == prism.Kind.ForwardingSuperNode => {
+            let s = rs.opt.unwrap(node.as_forwarding_super_node())
+            s.block().is_some() && self_.allowed_name(self__cx, b"super")
+        }
+        k7_ if k7_.kind() == prism.Kind.LambdaNode => self_.allowed_name(self__cx, b"lambda")
+        k8_ if k8_.kind() == prism.Kind.SingletonClassNode => true
+        _ => false
+    }
+}

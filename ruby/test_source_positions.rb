@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
 # Upstream's view of source positions, for the differential test in
-# src/source.rs (`cargo test -- --ignored upstream_positions`):
+# src/source_tests.blood
+# (`RN_UPSTREAM_POSITIONS=1 blood test src/source_tests.blood`):
 #
 #   ruby ruby/test_source_positions.rb DIR
 #

@@ -142,7 +142,7 @@ end
 def variant_env(corpus, repo, variant)
   if variant == 'spec'
     # bench/specs/env.sh
-    system_gems = Gem.default_dir
+    system_gems = ENV.fetch('SPECS_SYSTEM_GEMS', Gem.default_dir)
     home = File.join(corpus, 'specs-gems')
     return { 'GEM_HOME' => home, 'GEM_PATH' => [home, system_gems].join(File::PATH_SEPARATOR) }
   end

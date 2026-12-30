@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
-# Fixture for the formatter differential test in src/formatter/tests.rs
-# (`cargo test -- --ignored upstream_formatters`):
+# Fixture for the formatter differential test in src/formatter/mod_tests.blood
+# (`UPSTREAM_FORMATTERS=$PWD blood test src/formatter/mod_tests.blood`):
 #
 #   ruby ruby/formatter_fixture.rb DIR
 #

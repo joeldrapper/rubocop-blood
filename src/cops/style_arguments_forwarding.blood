@@ -1,0 +1,827 @@
+namespace rn.cops.style_arguments_forwarding
+
+pub const COP_NAME: str = "Style/ArgumentsForwarding"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleArgumentsForwarding), notes: "native; 0 diffs: spec corpus (385), 5 repos own+default config (4879), default repos + edge files at TargetRubyVersion 2.7/3.0/3.1/3.2/3.3/3.4, UseAnonymousForwarding false, AllowOnlyRestArgument false (2.7, 3.1), custom and empty Redundant*ArgumentNames, Naming/BlockForwarding explicit; difftest -a/-A (rails, mastodon, discourse) and specs -A; edge-file -a/-A per variant" }
+
+pub const FORWARDING_MSG: str = "Use shorthand syntax `...` for arguments forwarding."
+
+pub const ARGS_MSG: str = "Use anonymous positional arguments forwarding (`*`)."
+
+pub const KWARGS_MSG: str = "Use anonymous keyword arguments forwarding (`**`)."
+
+pub const BLOCK_MSG: str = "Use anonymous block arguments forwarding (`&`)."
+
+@derive(Copy)
+pub struct ArgumentsForwarding {
+
+}
+
+pub struct Cfg {
+    ruby: f64
+    use_anonymous: bool
+    allow_only_rest: bool
+    rest_names: Vec<Vec<u8>>
+    kwrest_names: Vec<Vec<u8>>
+    block_names: Vec<Vec<u8>>
+    /// `config.for_enabled_cop('Naming/BlockForwarding')['EnforcedStyle'] == 'explicit'`.
+    explicit_block_name: bool
+}
+
+/// `cop_config.fetch(name, []).map { "#{keyword}#{n}" } << keyword`.
+pub fn names(cop_config: rn.config.config.CopConfig, key: str, keyword: str) -> Result<Vec<Vec<u8>>, str> {
+    let out: Vec<Vec<u8>> = []
+    match cop_config.get(key) {
+        .None => {}
+        .Some(rn.config.value.Value.Array(a)) => {
+            for v in a {
+                let s = match v {
+                    rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s) => s.clone()
+                    rn.config.value.Value.Int(i) => "${i}"
+                    _ => return .Err("unsupported ${key} element")
+                }
+                out.push(std.bytes.of_str("${keyword}${s}"))
+            }
+        }
+        .Some(_) => return .Err("unsupported ${key}")
+    }
+    out.push(std.bytes.of_str(keyword))
+    .Ok(move out)
+}
+
+pub fn ArgumentsForwarding.name(self_: ArgumentsForwarding) -> str from {} { COP_NAME }
+
+pub fn ArgumentsForwarding.native_autocorrect(self_: ArgumentsForwarding) -> bool { true }
+
+pub fn ArgumentsForwarding.configure(self_: ArgumentsForwarding, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let explicit_block_name = config.cop_enabled_in_config("Naming/BlockForwarding") && (match config.for_cop_owned("Naming/BlockForwarding").get("EnforcedStyle") { .Some(v) => v == rn.config.value.Value.str("explicit"), .None => false })
+    .Ok(rn.cops.ConfiguredCop.StyleArgumentsForwardingCfg(Box.new(Cfg { ruby: config.target_ruby_version(), use_anonymous: configure_flag(cop_config, "UseAnonymousForwarding", false), allow_only_rest: configure_flag(cop_config, "AllowOnlyRestArgument", true), rest_names: (match names(cop_config, "RedundantRestArgumentNames", "*") { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) }), kwrest_names: (match names(cop_config, "RedundantKeywordRestArgumentNames", "**") { .Ok(t2_) => t2_, .Err(e_) => return .Err(e_) }), block_names: (match names(cop_config, "RedundantBlockArgumentNames", "&") { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) }), explicit_block_name })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (st, st_cx) = (State { offenses: [], locations: Set.new(), parenthesized: Set.new() }, StateCx { cfg: self_, file })
+    let nodes = file.nodes()
+    for (id, node) in nodes.of(prism.Kind.DefNode) {
+        // Whether the def has a Parser `any_block` ancestor.
+        let in_block = ({
+            let o5_ = false
+            for x4_ in nodes.ancestors(id) {
+                let a = x4_
+                if (({
+                    let n = nodes.node(a)
+                    if n.as_call_node() is .Some(c) { rn.cops.util.shapes.literal_block(c).is_some() } else if n.as_super_node() is .Some(s) {
+                        (match s.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+                    } else if n.as_forwarding_super_node() is .Some(f) { f.block().is_some() } else { n.as_lambda_node().is_some() }
+                })) {
+                    o5_ = true
+                    break
+                }
+            }
+            o5_
+        })
+        st.on_def(st_cx, rs.opt.unwrap(node.as_def_node()), in_block)
+    }
+    st.offenses
+}
+
+pub fn range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+/// A forwardable def parameter (`restarg`/`kwrestarg`/`blockarg`).
+pub struct Param {
+    range: (u64, u64)
+    name: Option<Vec<u8>>
+}
+
+/// The def as the classifier sees it.
+pub struct DefInfo {
+    is_def: bool
+    /// Parser `args` children, as ranges, in source order.
+    params: Vec<(u64, u64)>
+    has_optarg: bool
+    has_kwargs: bool
+    /// `def_all_anonymous_args?`'s `(args ... (restarg) (kwrestarg) (blockarg nil?))`.
+    all_anonymous: bool
+    /// The parameters are parenthesized.
+    parens: bool
+    start: u64
+}
+
+@derive(Copy, Eq)
+pub enum SendKind {
+    /// `send` (or the implicit `[]` send of an index write)
+    Send
+    Csend
+    Super
+    Yield
+}
+
+/// A Parser `send`/`csend`/`super`/`yield`.
+pub struct SendInfo {
+    kind: SendKind
+    range: (u64, u64)
+    args: Vec<prism.Node>
+    /// Has an `any_block` ancestor.
+    in_block: bool
+    block_literal: bool
+    /// `setter_method? || (operator_method? && !loc.dot)`.
+    op_or_setter: bool
+    parens: bool
+    /// End of the selector/keyword (`args_begin`).
+    selector_end: Option<u64>
+}
+
+@derive(Copy, Eq)
+pub enum Classification {
+    AllAnonymous
+    All
+    RestOrKwrest
+}
+
+@derive(Copy)
+pub struct Classified {
+    send: u64
+    c: Classification
+    fr: Option<(u64, u64)>
+    fk: Option<(u64, u64)>
+    fb: Option<(u64, u64)>
+}
+
+/// Where parentheses may be added: the def's parameters or a send.
+@derive(Copy)
+pub enum ParenTarget {
+    DefArgs { def_start: u64, parens: bool, first: u64, last: u64 }
+    Send(u64)
+}
+
+/// What [State] reads but never changes.
+@derive(Copy)
+pub struct StateCx {
+    cfg: view Cfg
+    file: view rn.cops.FileContext
+}
+
+pub struct State {
+    offenses: Vec<rn.offense.Offense>
+    locations: Set<(u64, u64)>
+    parenthesized: Set<(u8, u64, u64)>
+}
+
+pub fn lvar_named(n: prism.Node, name: [u8]) -> bool {
+    (match n.as_local_variable_read_node() { .Some(l) => l.name().as_slice() == name, .None => false })
+}
+
+pub fn hash_elements(n: prism.Node) -> Option<Vec<prism.Node>> {
+    if n.as_keyword_hash_node() is .Some(h) {
+        return .Some(({
+            let o7_: Vec<prism.Node> = []
+            for x6_ in h.elements().iter() { o7_.push(x6_) }
+            o7_
+        }))
+    }
+    (match n.as_hash_node() { .Some(h) => Option<Vec<prism.Node>>.Some(({
+        let o9_: Vec<prism.Node> = []
+        for x8_ in h.elements().iter() { o9_.push(x8_) }
+        o9_
+    })), .None => Option<Vec<prism.Node>>.None })
+}
+
+pub fn is_hash(n: prism.Node) -> bool {
+    n.as_keyword_hash_node().is_some() || n.as_hash_node().is_some()
+}
+
+pub fn anon_splat(n: prism.Node) -> bool {
+    (match n.as_splat_node() { .Some(s) => s.expression().is_none(), .None => false })
+}
+
+pub fn anon_kwsplat(n: prism.Node) -> bool {
+    (match n.as_assoc_splat_node() { .Some(s) => s.value().is_none(), .None => false })
+}
+
+pub fn anon_block_pass(n: prism.Node) -> bool {
+    (match n.as_block_argument_node() { .Some(b) => b.expression().is_none(), .None => false })
+}
+
+pub fn State.src(self_: State, self__cx: StateCx) -> [u8] { self__cx.file.source.raw }
+
+pub fn State.on_def(mut self_: State, self__cx: StateCx, def: prism.DefNode, outer_in_block: bool) {
+    let .Some(body) = def.body() else { return }
+    let cfg = self__cx.cfg
+    // Parameters.
+    let params: Vec<(u64, u64)> = []
+    let (rest, kwrest, block) = (Option<Param>.None, Option<Param>.None, Option<Param>.None)
+    let (has_optarg, has_kwargs, all_anonymous) = (false, false, false)
+    if def.parameters() is .Some(p) {
+        rs.seq.extend(mut params, ({
+            let o10_: Vec<(u64, u64)> = []
+            for n in p.requireds().iter() {
+                let x11_ = range(n)
+                o10_.push(x11_)
+            }
+            o10_
+        }))
+        rs.seq.extend(mut params, ({
+            let o12_: Vec<(u64, u64)> = []
+            for n in p.optionals().iter() {
+                let x13_ = range(n)
+                o12_.push(x13_)
+            }
+            o12_
+        }))
+        has_optarg = !p.optionals().is_empty()
+        if p.rest() is .Some(r) {
+            params.push(range(r))
+            if r.as_rest_parameter_node() is .Some(r) {
+                rest = Option.Some(Param { range: range(r.as_node()), name: (match r.name() { .Some(n) => Option<Vec<u8>>.Some(n.as_slice().to_vec()), .None => Option<Vec<u8>>.None }) })
+            }
+        }
+        rs.seq.extend(mut params, ({
+            let o14_: Vec<(u64, u64)> = []
+            for n in p.posts().iter() {
+                let x15_ = range(n)
+                o14_.push(x15_)
+            }
+            o14_
+        }))
+        rs.seq.extend(mut params, ({
+            let o16_: Vec<(u64, u64)> = []
+            for n in p.keywords().iter() {
+                let x17_ = range(n)
+                o16_.push(x17_)
+            }
+            o16_
+        }))
+        has_kwargs = !p.keywords().is_empty()
+        if p.keyword_rest() is .Some(k) {
+            params.push(range(k))
+            if k.as_keyword_rest_parameter_node() is .Some(k) {
+                kwrest = Option.Some(Param { range: range(k.as_node()), name: (match k.name() { .Some(n) => Option<Vec<u8>>.Some(n.as_slice().to_vec()), .None => Option<Vec<u8>>.None }) })
+            }
+        }
+        if p.block() is .Some(b) {
+            params.push(range(b))
+            if b.as_block_parameter_node() is .Some(b) {
+                block = Option.Some(Param { range: range(b.as_node()), name: (match b.name() { .Some(n) => Option<Vec<u8>>.Some(n.as_slice().to_vec()), .None => Option<Vec<u8>>.None }) })
+            }
+        }
+        all_anonymous = p.posts().is_empty() && p.keywords().is_empty() && (match rest { .Some(r) => r.name.is_none(), .None => false }) && (match kwrest { .Some(r) => r.name.is_none(), .None => false }) && (match block { .Some(r) => r.name.is_none(), .None => false })
+    }
+    params.sort()
+    let info = DefInfo { is_def: def.receiver().is_none(), params, has_optarg, has_kwargs, all_anonymous, parens: def.lparen_loc().is_some(), start: def.location().start() }
+    let file = self__cx.file
+    // Upstream matches the names in its decoded (UTF-8) buffer, so a
+    // non-UTF-8 file's parameter is decoded before comparing.
+    let rest = on_def_redundant(file, move rest, cfg.rest_names)
+    let kwrest = on_def_redundant(file, move kwrest, cfg.kwrest_names)
+    let block = on_def_redundant(file, move block, cfg.block_names)
+    // Sends and local variable references.
+    let skip_root = (match body.as_statements_node() { .Some(s) => ({
+        let stmts = s.body()
+        if stmts.len() == 1 && (rs.opt.unwrap(stmts.first()).as_local_variable_read_node().is_some() || rs.opt.unwrap(stmts.first()).as_local_variable_write_node().is_some()) {
+            Option.Some(range(rs.opt.unwrap(stmts.first())))
+        } else { Option<(u64, u64)>.None }
+    }), .None => Option<(u64, u64)>.None })
+    let col: Collector = Collector { depth: (if outer_in_block { 1u64 } else { 0u64 }), sends: [], refs: Set.new(), collect_refs: false, pattern: 0, skip_root }
+    if def.receiver() is .Some(r) { col.visit(r) }
+    if def.parameters() is .Some(p) { col.visit(p.as_node()) }
+    col.collect_refs = true
+    col.visit(body)
+    let Collector { sends, refs, .. } = col
+    let classified: Vec<Classified> = []
+    for i in 0..sends.len() {
+        if self_.classify(self__cx, info, i, sends[i], refs, rest, kwrest, block) is .Some(found) { classified.push(found) }
+    }
+    if classified.is_empty() { return }
+    let only_all = classified.all({ c => c.c != Classification.RestOrKwrest })
+    let elsewhere = false
+    for i in 0..sends.len() {
+        if classified.any({ c => c.send == i }) { continue }
+        for a in sends[i].args {
+            let found = match hash_elements(a) {
+                .Some(els) => els.any({ e => anon_kwsplat(e) })
+                .None => anon_splat(a)
+            }
+            if found { elsewhere = true }
+        }
+        if elsewhere { break }
+    }
+    if only_all && !elsewhere {
+        self_.add_forward_all_offenses(self__cx, info, sends, classified, rest, kwrest, block)
+    } else if cfg.ruby >= 3.2 {
+        self_.add_post_ruby_32_offenses(self__cx, info, sends, classified, rest, kwrest, block)
+    }
+}
+
+pub fn State.classify(self_: State, self__cx: StateCx, def: DefInfo, idx: u64, send: SendInfo, refs: Set<Vec<u8>>, rest: Option<Param>, kwrest: Option<Param>, block: Option<Param>) -> Option<Classified> {
+    let rest_name = param_name(rest)
+    let kwrest_name = param_name(kwrest)
+    let block_name = param_name(block)
+    let args = send.args
+    // forwarded_rest_arg: `(splat (lvar name))`.
+    let fr_idx = if classify_referenced(refs, rest_name) { Option<u64>.None } else {
+        (match rest_name { .Some(name) => ({
+            ({
+                let o42_: Option<u64> = .None
+                let i43_: u64 = 0
+                for x41_ in args {
+                    let a = x41_
+                    if (({
+                        (match (match a.as_splat_node() { .Some(s) => s.expression(), .None => Option<prism.Node>.None }) { .Some(e) => lvar_named(e, name), .None => false })
+                    })) {
+                        o42_ = .Some(i43_)
+                        break
+                    }
+                    i43_ += 1
+                }
+                o42_
+            })
+        }), .None => Option<u64>.None })
+    }
+    let fr = (match fr_idx { .Some(i) => Option.Some(range(args[i])), .None => Option<(u64, u64)>.None })
+    // forwarded_kwrest_arg: `(hash <$(kwsplat (lvar name)) ...>)`.
+    let fk: Option<((u64, u64), u64)> = if classify_referenced(refs, kwrest_name) { Option<((u64, u64), u64)>.None } else {
+        (match kwrest_name { .Some(name) => ({
+            ({
+                let o45_: Option<((u64, u64), u64)> = .None
+                for x44_ in args {
+                    let a = x44_
+                    o45_ = rs.run({ () -> Option<((u64, u64), u64)> =>
+                    let els = (match hash_elements(a) { .Some(t46_) => t46_, .None => return .None })
+                    let n = els.len()
+                    (match ({
+                        let o48_: Option<prism.Node> = .None
+                        for x47_ in els {
+                            let e = x47_
+                            if (({
+                                (match (match e.as_assoc_splat_node() { .Some(s) => s.value(), .None => Option<prism.Node>.None }) { .Some(v) => lvar_named(v, name), .None => false })
+                            })) {
+                                o48_ = .Some(x47_)
+                                break
+                            }
+                        }
+                        o48_
+                    }) { .Some(e) => Option.Some((range(e), n)), .None => Option<((u64, u64), u64)>.None })
+                })
+                    if o45_.is_some() { break }
+                }
+                o45_
+            })
+        }), .None => Option<((u64, u64), u64)>.None })
+    }
+    // forwarded_block_arg: `(block_pass {(lvar name) nil?})`.
+    let fb: Option<(u64, u64)> = if classify_referenced(refs, block_name) { Option<(u64, u64)>.None } else {
+        ({
+            let o50_: Option<(u64, u64)> = .None
+            for x49_ in args {
+                let a = x49_
+                o50_ = rs.run({ () -> Option<(u64, u64)> =>
+                let b = (match a.as_block_argument_node() { .Some(t51_) => t51_, .None => return .None })
+                match b.expression() {
+                    .None => Option.Some(range(a))
+                    .Some(e) if (match block_name { .Some(n) => lvar_named(e, n), .None => false }) => Option.Some(range(a))
+                    _ => Option<(u64, u64)>.None
+                }
+            })
+                if o50_.is_some() { break }
+            }
+            o50_
+        })
+    }
+    if fr.is_none() && fk.is_none() && fb.is_none() { return .None }
+    let send_all_anonymous = send.kind == SendKind.Send && args.len() >= 3 && anon_splat(args[args.len() - 3]) && (match hash_elements(args[args.len() - 2]) { .Some(els) => els.len() == 1 && anon_kwsplat(els[0]), .None => false }) && anon_block_pass(args[args.len() - 1])
+    let c = if !send.in_block && def.is_def && def.all_anonymous && send_all_anonymous { Classification.AllAnonymous } else if self_.can_forward_all(self__cx, def, send, refs, rest, kwrest, block, fr_idx, fk, fb) { Classification.All } else { Classification.RestOrKwrest }
+    .Some(Classified { send: idx, c, fr, fk: (match fk { .Some(f) => Option.Some(f.0), .None => Option<(u64, u64)>.None }), fb })
+}
+
+pub fn State.can_forward_all(self_: State, self__cx: StateCx, def: DefInfo, send: SendInfo, refs: Set<Vec<u8>>, rest: Option<Param>, kwrest: Option<Param>, block: Option<Param>, fr_idx: Option<u64>, fk: Option<((u64, u64), u64)>, fb: Option<(u64, u64)>) -> bool {
+    let ruby = self__cx.cfg.ruby
+    if can_forward_all_referenced(refs, rest) || can_forward_all_referenced(refs, kwrest) || can_forward_all_referenced(refs, block) { return false }
+    if ruby <= 3.0 && def.has_optarg { return false }
+    if ruby >= 3.2 && !(fr_idx.is_some() && fk.is_some()) { return false }
+    // offensive_block_forwarding?
+    if send.block_literal { return false }
+    let offensive = if block.is_some() { fb.is_some() } else { !self__cx.cfg.allow_only_rest }
+    if !offensive { return false }
+    if def.has_kwargs || (match fk { .Some((_, n)) => n != 1, .None => false }) { return false }
+    // no_additional_args?
+    let count: u64 = (if rest.is_some() { 1u64 } else { 0u64 }) + (if kwrest.is_some() { 1u64 } else { 0u64 }) + (if block.is_some() { 1u64 } else { 0u64 })
+    let missing = (can_forward_all_name(rest).is_some() && fr_idx.is_none()) || (can_forward_all_name(kwrest).is_some() && fk.is_none())
+    let no_additional = !missing && def.params.len() == count && send.args.len() == count
+    if no_additional { return true }
+    // no_post_splat_args?
+    ruby >= 3.0 && match fr_idx {
+        .None => true
+        .Some(i) => match rs.seq.get(send.args, i + 1) {
+            .None => true
+            .Some(a) => is_hash(a) || a.as_block_argument_node().is_some()
+        }
+    }
+}
+
+pub fn State.allow_in_block(self_: State, self__cx: StateCx, send: SendInfo, node: Option<(u64, u64)>) -> bool {
+    node.is_some() && (self__cx.cfg.ruby >= 3.4 || !send.in_block)
+}
+
+pub fn State.add_forward_all_offenses(mut self_: State, self__cx: StateCx, def: DefInfo, sends: [SendInfo], classified: [Classified], rest: Option<Param>, kwrest: Option<Param>, block: Option<Param>) {
+    let def_args = self_.def_target(self__cx, def)
+    for c in classified {
+        let send = sends[c.send]
+        if c.fr.is_none() && c.fk.is_none() && c.c != Classification.AllAnonymous {
+            if self_.allow_in_block(self__cx, send, c.fb) {
+                self_.block_arg_offense(self__cx, true, def_args, param_range(block), sends)
+                self_.block_arg_offense(self__cx, true, ParenTarget.Send(c.send), c.fb, sends)
+            }
+            return
+        }
+        let first = ((match c.fr { .Some(x65_) => Option.Some(x65_), .None => c.fk }) ?? ({
+            let a = rs.opt.unwrap(({
+                let o62_: Option<prism.Node> = .None
+                let v64_ = send.args
+                for i63_ in 0..v64_.len() {
+                    let x61_ = v64_[v64_.len() - 1 - i63_]
+                    let a = x61_
+                    if (anon_splat(a)) {
+                        o62_ = .Some(x61_)
+                        break
+                    }
+                }
+                o62_
+            }))
+            range(a)
+        }))
+        let last = range(rs.opt.unwrap(rs.seq.last(send.args)))
+        self_.forward_all_offense(self__cx, ParenTarget.Send(c.send), (first.0, last.1), sends)
+    }
+    let first = match param_range(rest) {
+        .Some(r) => Option.Some(r)
+        .None => param_range(kwrest)
+    }
+    let (.Some(first), .Some(last)) = (first, rs.seq.last(def.params)) else { return }
+    self_.forward_all_offense(self__cx, def_args, (first.0, last.1), sends)
+}
+
+pub fn State.add_post_ruby_32_offenses(mut self_: State, self__cx: StateCx, def: DefInfo, sends: [SendInfo], classified: [Classified], rest: Option<Param>, kwrest: Option<Param>, block: Option<Param>) {
+    if !self__cx.cfg.use_anonymous { return }
+    if self__cx.cfg.ruby < 3.4 && ({
+        let o68_ = false
+        for x67_ in classified {
+            let c = x67_
+            if (sends[c.send].in_block) {
+                o68_ = true
+                break
+            }
+        }
+        o68_
+    }) { return }
+    let def_args = self_.def_target(self__cx, def)
+    for c in classified {
+        let send = sends[c.send]
+        let target = ParenTarget.Send(c.send)
+        if self_.allow_in_block(self__cx, send, c.fr) {
+            let r = rs.opt.unwrap(param_range(rest))
+            self_.anonymous_offense(self__cx, true, def_args, r, ARGS_MSG, "*", sends)
+            self_.anonymous_offense(self__cx, true, target, rs.opt.unwrap(c.fr), ARGS_MSG, "*", sends)
+        }
+        if self_.allow_in_block(self__cx, send, c.fk) {
+            let r = rs.opt.unwrap(param_range(kwrest))
+            let add = c.fr.is_none()
+            self_.anonymous_offense(self__cx, add, def_args, r, KWARGS_MSG, "**", sends)
+            self_.anonymous_offense(self__cx, add, target, rs.opt.unwrap(c.fk), KWARGS_MSG, "**", sends)
+        }
+        if self_.allow_in_block(self__cx, send, c.fb) {
+            let add = c.fr.is_none()
+            self_.block_arg_offense(self__cx, add, def_args, param_range(block), sends)
+            self_.block_arg_offense(self__cx, add, target, c.fb, sends)
+        }
+    }
+}
+
+pub fn State.def_target(self_: State, self__cx: StateCx, def: DefInfo) -> ParenTarget {
+    let (first, last) = match (rs.seq.first(def.params), rs.seq.last(def.params)) {
+        (.Some(f), .Some(l)) => (f.0, l.1)
+        _ => (def.start, def.start)
+    }
+    ParenTarget.DefArgs { def_start: def.start, parens: def.parens, first, last }
+}
+
+/// `register_forward_block_arg_offense`.
+pub fn State.block_arg_offense(mut self_: State, self__cx: StateCx, add_parens: bool, target: ParenTarget, block_arg: Option<(u64, u64)>, sends: [SendInfo]) {
+    let .Some(r) = block_arg else { return }
+    if self__cx.cfg.ruby <= 3.0 || self_.src(self__cx)[r.0..r.1] == b"&" || self__cx.cfg.explicit_block_name { return }
+    self_.anonymous_offense(self__cx, add_parens, target, r, BLOCK_MSG, "&", sends)
+}
+
+/// `register_forward_args_offense` / `register_forward_kwargs_offense`
+/// and the offense of `register_forward_block_arg_offense`.
+pub fn State.anonymous_offense(mut self_: State, self__cx: StateCx, add_parens: bool, target: ParenTarget, r: (u64, u64), msg: str, replacement: str, sends: [SendInfo]) {
+    self_.add_offense(self__cx, r, msg, { st, st_cx, c => ({
+        if add_parens { st.add_parens_if_missing(st_cx, target, mut c, sends) }
+        let _ = c.replace(r.0, r.1, replacement)
+    }) })
+}
+
+/// `register_forward_all_offense`.
+pub fn State.forward_all_offense(mut self_: State, self__cx: StateCx, target: ParenTarget, r: (u64, u64), sends: [SendInfo]) {
+    self_.add_offense(self__cx, r, FORWARDING_MSG, { st, st_cx, c => ({
+        st.add_parens_if_missing(st_cx, target, mut c, sends)
+        let _ = c.replace(r.0, r.1, "...")
+    }) })
+}
+
+pub fn State.add_offense(mut self_: State, self__cx: StateCx, r: (u64, u64), msg: str, correct: (mut State, StateCx, mut rn.corrector.Corrector) -> ()) {
+    if !self_.locations.insert(r) { return }
+    let offense = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, msg.clone(), r.0, r.1, Option<Vec<rn.offense.Edit>>.None)
+    if self__cx.file.enabled_lines(COP_NAME, r.0, r.1) {
+        let c = rn.corrector.Corrector.new(self_.src(self__cx).len())
+        let before = self_.parenthesized.len()
+        correct(mut self_, self__cx, mut c)
+        offense.correctable = true
+        if self_.parenthesized.len() == before {
+            // Only `replace` was called.
+            offense.edits = ({
+                let o70_: Vec<rn.offense.Edit> = []
+                for (begin, end, replacement) in move c.as_replacements() {
+                    let x69_ = rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
+                    o70_.push(x69_)
+                }
+                o70_
+            })
+        } else { offense.corrector = Option.Some(move c) }
+    }
+    self_.offenses.push(move offense)
+}
+
+pub fn State.add_parens_if_missing(mut self_: State, self__cx: StateCx, target: ParenTarget, mut c: rn.corrector.Corrector, sends: [SendInfo]) {
+    match target {
+        ParenTarget.DefArgs { def_start, parens, first, last } => {
+            if parens || !self_.parenthesized.insert((0, def_start, 0)) { return }
+            // `range_with_surrounding_space(side: :left)`: `[ \t]`, then newlines.
+            let src = self_.src(self__cx)
+            let p = first
+            while p > 0 && match (src[p - 1]) {
+                ' ' | '\t' => true
+                _ => false
+            } { p -= 1 }
+            while p > 0 && (src[p - 1] == '\n' || (src[p - 1] == '\r' && p < src.len() && src[p] == '\n')) { p -= 1 }
+            let _ = c.replace(p, first, "(")
+            let _ = c.insert_after(first, last, ")")
+        }
+        ParenTarget.Send(i) => {
+            let s = sends[i]
+            if s.parens { return }
+            if match (s.kind) {
+                SendKind.Send | SendKind.Csend => true
+                _ => false
+            } && s.op_or_setter { return }
+            if !self_.parenthesized.insert((1, s.range.0, s.range.1)) { return }
+            if s.args.is_empty() {
+                let _ = c.insert_after(s.range.0, s.range.1, "()")
+                return
+            }
+            let .Some(p) = s.selector_end else { return }
+            let _ = c.remove(p, p + 1)
+            let _ = c.insert_before(p, p + 1, "(")
+            let _ = c.insert_after(s.range.1, s.range.1, ")")
+        }
+    }
+}
+
+/// One def's descendants: sends (pre-order) and the body's referenced
+/// local variable names.
+pub struct Collector {
+    depth: u64
+    sends: Vec<SendInfo>
+    refs: Set<Vec<u8>>
+    collect_refs: bool
+    pattern: u64
+    skip_root: Option<(u64, u64)>
+}
+
+pub fn Collector.reference(mut self_: Collector, node: prism.Node, name: [u8]) {
+    if self_.collect_refs && self_.skip_root != Option.Some(range(node)) { let _ = self_.refs.insert(name.to_vec()) }
+}
+
+pub fn Collector.index_send(mut self_: Collector, receiver: Option<prism.Node>, start: u64, args: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, closing_end: u64, safe: bool) {
+    let start = (match receiver { .Some(r) => r.location().start(), .None => start })
+    self_.sends.push(SendInfo { kind: if safe { SendKind.Csend } else { SendKind.Send }, range: (start, closing_end), args: rn.cops.util.parser_eq.parser_args(args, (match block { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })), in_block: self_.depth > 0, block_literal: false, op_or_setter: true, parens: false, selector_end: Option<u64>.None })
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Collector.visit(mut self_: Collector, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Collector.visit_direct(mut self_: Collector, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
+        .SuperNode => self_.visit_super_node(rs.opt.unwrap(node.as_super_node()))
+        .ForwardingSuperNode => self_.visit_forwarding_super_node(rs.opt.unwrap(node.as_forwarding_super_node()))
+        .LambdaNode => self_.visit_lambda_node(rs.opt.unwrap(node.as_lambda_node()))
+        .YieldNode => self_.visit_yield_node(rs.opt.unwrap(node.as_yield_node()))
+        .IndexOperatorWriteNode => self_.visit_index_operator_write_node(rs.opt.unwrap(node.as_index_operator_write_node()))
+        .IndexOrWriteNode => self_.visit_index_or_write_node(rs.opt.unwrap(node.as_index_or_write_node()))
+        .IndexAndWriteNode => self_.visit_index_and_write_node(rs.opt.unwrap(node.as_index_and_write_node()))
+        .IndexTargetNode => self_.visit_index_target_node(rs.opt.unwrap(node.as_index_target_node()))
+        .MatchWriteNode => self_.visit_match_write_node(rs.opt.unwrap(node.as_match_write_node()))
+        .UnlessNode => self_.visit_unless_node(rs.opt.unwrap(node.as_unless_node()))
+        .InNode => self_.visit_in_node(rs.opt.unwrap(node.as_in_node()))
+        .MatchPredicateNode => self_.visit_match_predicate_node(rs.opt.unwrap(node.as_match_predicate_node()))
+        .MatchRequiredNode => self_.visit_match_required_node(rs.opt.unwrap(node.as_match_required_node()))
+        .SplatNode => self_.visit_splat_node(rs.opt.unwrap(node.as_splat_node()))
+        .AssocSplatNode => self_.visit_assoc_splat_node(rs.opt.unwrap(node.as_assoc_splat_node()))
+        .BlockArgumentNode => self_.visit_block_argument_node(rs.opt.unwrap(node.as_block_argument_node()))
+        .LocalVariableReadNode => self_.visit_local_variable_read_node(rs.opt.unwrap(node.as_local_variable_read_node()))
+        .LocalVariableWriteNode => self_.visit_local_variable_write_node(rs.opt.unwrap(node.as_local_variable_write_node()))
+        .LocalVariableOperatorWriteNode => self_.visit_local_variable_operator_write_node(rs.opt.unwrap(node.as_local_variable_operator_write_node()))
+        .LocalVariableOrWriteNode => self_.visit_local_variable_or_write_node(rs.opt.unwrap(node.as_local_variable_or_write_node()))
+        .LocalVariableAndWriteNode => self_.visit_local_variable_and_write_node(rs.opt.unwrap(node.as_local_variable_and_write_node()))
+        .LocalVariableTargetNode => self_.visit_local_variable_target_node(rs.opt.unwrap(node.as_local_variable_target_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Collector.visit_below(mut self_: Collector, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Collector.visit_call_node(mut self_: Collector, node: prism.CallNode) {
+    let lit = rn.cops.util.shapes.literal_block(node).is_some()
+    self_.depth += (if lit { 1u64 } else { 0u64 })
+    let name = node.name()
+    self_.sends.push(SendInfo { kind: if node.is_safe_navigation() { SendKind.Csend } else { SendKind.Send }, range: rn.cops.util.shapes.send_range(node), args: rn.cops.util.parser_eq.parser_args(node.arguments(), node.block()), in_block: self_.depth > 0, block_literal: lit, op_or_setter: node.equal_loc().is_some() || (rn.cops.util.nil_methods.operator_method(name.as_slice()) && node.call_operator_loc().is_none()), parens: (match node.closing_loc() { .Some(l) => l.as_slice() == b")", .None => false }), selector_end: (match node.message_loc() { .Some(l) => Option.Some(l.end()), .None => Option<u64>.None }) })
+    self_.visit_below(node.as_node())
+    self_.depth -= (if lit { 1u64 } else { 0u64 })
+}
+
+pub fn Collector.visit_super_node(mut self_: Collector, node: prism.SuperNode) {
+    let lit = (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+    self_.depth += (if lit { 1u64 } else { 0u64 })
+    let loc = node.location()
+    let end = node.keyword_loc().end()
+    if node.arguments() is .Some(a) { end = std.num.max(end, a.location().end()) }
+    if node.rparen_loc() is .Some(r) { end = std.num.max(end, r.end()) }
+    if node.block() is .Some(b) && b.as_block_argument_node().is_some() { end = std.num.max(end, b.location().end()) }
+    self_.sends.push(SendInfo { kind: SendKind.Super, range: (loc.start(), end), args: rn.cops.util.parser_eq.parser_args(node.arguments(), node.block()), in_block: self_.depth > 0, block_literal: lit, op_or_setter: false, parens: node.rparen_loc().is_some(), selector_end: Option.Some(node.keyword_loc().end()) })
+    self_.visit_below(node.as_node())
+    self_.depth -= (if lit { 1u64 } else { 0u64 })
+}
+
+pub fn Collector.visit_forwarding_super_node(mut self_: Collector, node: prism.ForwardingSuperNode) {
+    let lit = (if node.block().is_some() { 1u64 } else { 0u64 })
+    self_.depth += lit
+    self_.visit_below(node.as_node())
+    self_.depth -= lit
+}
+
+pub fn Collector.visit_lambda_node(mut self_: Collector, node: prism.LambdaNode) {
+    self_.depth += 1
+    self_.visit_below(node.as_node())
+    self_.depth -= 1
+}
+
+pub fn Collector.visit_yield_node(mut self_: Collector, node: prism.YieldNode) {
+    let loc = node.location()
+    self_.sends.push(SendInfo { kind: SendKind.Yield, range: (loc.start(), loc.end()), args: rn.cops.util.parser_eq.parser_args(node.arguments(), Option<prism.Node>.None), in_block: self_.depth > 0, block_literal: false, op_or_setter: false, parens: node.rparen_loc().is_some(), selector_end: Option.Some(node.keyword_loc().end()) })
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_index_operator_write_node(mut self_: Collector, node: prism.IndexOperatorWriteNode) {
+    let start = node.location().start()
+    self_.index_send(node.receiver(), start, node.arguments(), node.block(), node.closing_loc().end(), node.is_safe_navigation())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_index_or_write_node(mut self_: Collector, node: prism.IndexOrWriteNode) {
+    let start = node.location().start()
+    self_.index_send(node.receiver(), start, node.arguments(), node.block(), node.closing_loc().end(), node.is_safe_navigation())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_index_and_write_node(mut self_: Collector, node: prism.IndexAndWriteNode) {
+    let start = node.location().start()
+    self_.index_send(node.receiver(), start, node.arguments(), node.block(), node.closing_loc().end(), node.is_safe_navigation())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_index_target_node(mut self_: Collector, node: prism.IndexTargetNode) {
+    let start = node.location().start()
+    self_.index_send(Option.Some(node.receiver()), start, node.arguments(), node.block(), node.closing_loc().end(), false)
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_match_write_node(mut self_: Collector, node: prism.MatchWriteNode) {
+    // `match_with_lvasgn`: no send, no `lvasgn`.
+    self_.visit_below(node.call().as_node())
+}
+
+pub fn Collector.visit_unless_node(mut self_: Collector, node: prism.UnlessNode) {
+    self_.visit(node.predicate())
+    if node.else_clause() is .Some(e) { self_.visit(e.as_node()) }
+    if node.statements() is .Some(s) { self_.visit(s.as_node()) }
+}
+
+pub fn Collector.visit_in_node(mut self_: Collector, node: prism.InNode) {
+    self_.pattern += 1
+    self_.visit(node.pattern())
+    self_.pattern -= 1
+    if node.statements() is .Some(s) { self_.visit(s.as_node()) }
+}
+
+pub fn Collector.visit_match_predicate_node(mut self_: Collector, node: prism.MatchPredicateNode) {
+    self_.visit(node.value())
+    self_.pattern += 1
+    self_.visit(node.pattern())
+    self_.pattern -= 1
+}
+
+pub fn Collector.visit_match_required_node(mut self_: Collector, node: prism.MatchRequiredNode) {
+    self_.visit(node.value())
+    self_.pattern += 1
+    self_.visit(node.pattern())
+    self_.pattern -= 1
+}
+
+pub fn Collector.visit_splat_node(mut self_: Collector, node: prism.SplatNode) {
+    if (match node.expression() { .Some(e) => e.as_local_variable_read_node().is_some(), .None => false }) { return }
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_assoc_splat_node(mut self_: Collector, node: prism.AssocSplatNode) {
+    if (match node.value() { .Some(e) => e.as_local_variable_read_node().is_some(), .None => false }) { return }
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_block_argument_node(mut self_: Collector, node: prism.BlockArgumentNode) {
+    if (match node.expression() { .Some(e) => e.as_local_variable_read_node().is_some(), .None => false }) { return }
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_local_variable_read_node(mut self_: Collector, node: prism.LocalVariableReadNode) { self_.reference(node.as_node(), node.name().as_slice()) }
+
+pub fn Collector.visit_local_variable_write_node(mut self_: Collector, node: prism.LocalVariableWriteNode) {
+    self_.reference(node.as_node(), node.name().as_slice())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_local_variable_operator_write_node(mut self_: Collector, node: prism.LocalVariableOperatorWriteNode) {
+    self_.reference(node.as_node(), node.name().as_slice())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_local_variable_or_write_node(mut self_: Collector, node: prism.LocalVariableOrWriteNode) {
+    self_.reference(node.as_node(), node.name().as_slice())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_local_variable_and_write_node(mut self_: Collector, node: prism.LocalVariableAndWriteNode) {
+    self_.reference(node.as_node(), node.name().as_slice())
+    self_.visit_below(node.as_node())
+}
+
+pub fn Collector.visit_local_variable_target_node(mut self_: Collector, node: prism.LocalVariableTargetNode) {
+    if self_.pattern == 0 { self_.reference(node.as_node(), node.name().as_slice()) }
+}
+
+pub fn configure_flag(cop_config: rn.config.config.CopConfig, key: str, default: bool) -> bool { (match cop_config.get(key) { .Some(x0_) => x0_.truthy(), .None => default }) }
+
+pub fn on_def_redundant(file: rn.cops.FileContext, move p: Option<Param>, list: [Vec<u8>]) -> Option<Param> {
+    let keep = match p {
+        .Some(p) => {
+            let text = file.source.text(p.range.0, p.range.1)
+            list.any({ n => n == rs.text.bytes(text) })
+        }
+        .None => false
+    }
+    if keep { move p } else { .None }
+}
+
+pub fn param_name(p: Option<Param>) -> Option<[u8]> {
+    match p {
+        .Some(p) => match p.name {
+            .Some(n) => .Some(n[..])
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn param_range(p: Option<Param>) -> Option<(u64, u64)> {
+    match p {
+        .Some(p) => .Some(p.range)
+        .None => .None
+    }
+}
+
+pub fn classify_referenced(refs: Set<Vec<u8>>, n: Option<[u8]>) -> bool { (match n { .Some(n) => refs.contains(n.to_vec()), .None => false }) }
+
+pub fn can_forward_all_name(p: Option<Param>) -> Option<Vec<u8>> { (match p { .Some(p) => p.name.clone(), .None => Option<Vec<u8>>.None }) }
+
+pub fn can_forward_all_referenced(refs: Set<Vec<u8>>, p: Option<Param>) -> bool { (match can_forward_all_name(p) { .Some(n) => refs.contains(n), .None => false }) }

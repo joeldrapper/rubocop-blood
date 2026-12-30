@@ -1,0 +1,138 @@
+namespace rn.cops.style_negated_if.negative_conditional
+
+/// `NegativeConditional.MSG`, formatted.
+pub fn message(inverse: str, current: str) -> str {
+    "Favor `${inverse}` over `${current}` for negative conditions."
+}
+
+/// `EnforcedStyle` (`both`, `prefix`, `postfix`). A style the cop's
+/// `SupportedStyles` lists but the cop does not know makes
+/// `correct_style?` false for every node, as `both` does.
+@derive(Copy, Eq)
+pub enum Style {
+    Both
+    Prefix
+    Postfix
+}
+
+/// `correct_style?(node)`: `(style == :prefix && node.modifier_form?)
+/// || (style == :postfix && !node.modifier_form?)`.
+pub fn Style.correct_style(move self_: Style, modifier_form: bool) -> bool {
+    match self_ {
+        Style.Prefix => modifier_form
+        Style.Postfix => !modifier_form
+        Style.Both => false
+    }
+}
+
+/// Reads `EnforcedStyle` as `ConfigurableEnforcedStyle#style` does:
+/// `Err` when upstream would raise (`Unknown style ... selected!`, or a
+/// value without `to_sym`), so the runner bridges that configuration.
+pub fn enforced_style(cop_config: rn.config.config.CopConfig) -> Result<Style, str> {
+    let style = (match rs.opt.ok_or((match cop_config.get("EnforcedStyle") { .Some(x2_) => enforced_style_sym(x2_), .None => Option<str>.None }), "EnforcedStyle is not a string") { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) })
+    let supported = match cop_config.get("SupportedStyles") {
+        .Some(rn.config.value.Value.Array(a)) => (match rs.opt.ok_or(({
+            let o5_: Vec<str> = []
+            let bad6_ = false
+            for x7_ in a {
+                let x4_ = enforced_style_sym(x7_)
+                let .Some(y_) = x4_ else {
+                    bad6_ = true
+                    break
+                }
+                o5_.push(y_)
+            }
+            if bad6_ { Option<Vec<str>>.None } else { Option<Vec<str>>.Some(o5_) }
+        }), "SupportedStyles holds a non-string") { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) })
+        _ => return .Err("SupportedStyles is not an array")
+    }
+    if !supported.contains(style) { return .Err("Unknown style ${style} selected!") }
+    .Ok(match style {
+        "prefix" => Style.Prefix
+        "postfix" => Style.Postfix
+        _ => Style.Both
+    })
+}
+
+/// What `check_negative_conditional` decides for a node.
+pub enum Negation {
+    /// No offense.
+    None
+    /// An offense: the innermost condition, a single `!` send (the
+    /// node `ConditionCorrector` rewrites).
+    Single(prism.CallNode)
+    /// Upstream raises `NoMethodError` (`begin_type?` on `nil`): the
+    /// innermost parentheses of a nested condition are empty. Report it
+    /// with [`begin_type_error`].
+    Error
+}
+
+/// `check_negative_conditional(node, ...)` for a node whose `condition`
+/// is `condition` and whose `node.if_type? && node.else?` is `has_else`.
+pub fn check_negative_conditional(condition: prism.Node, has_else: bool) -> Negation {
+    // `empty_condition?`: `(begin)`.
+    if condition.as_parentheses_node() is .Some(p) && p.body().is_none() { return Negation.None }
+    // `condition = condition.children.last while condition.begin_type?`
+    let cond = condition
+    while cond.as_parentheses_node() is .Some(p) {
+        let last = match p.body() {
+            .None => Option<prism.Node>.None
+            .Some(b) => match b.as_statements_node() {
+                .Some(s) => ({
+                    let o9_: Option<prism.Node> = .None
+                    for x8_ in s.body().iter() { o9_ = .Some(x8_) }
+                    o9_
+                })
+                .None => Option.Some(b)
+            }
+        }
+        match last {
+            .Some(n) => { cond = n }
+            .None => return Negation.Error
+        }
+    }
+    let .Some(call) = cond.as_call_node() else { return Negation.None }
+    if !single_negative(call) { return Negation.None }
+    if has_else { return Negation.None }
+    Negation.Single(call)
+}
+
+/// `(send !(send _ :!) :!)`.
+pub fn single_negative(call: prism.CallNode) -> bool {
+    if !bare_not(call) { return false }
+    match call.receiver() {
+        .Some(r) => !(match r.as_call_node() { .Some(c) => bare_not(c), .None => false })
+        .None => true
+    }
+}
+
+/// `(send _ :!)`: a `!` send with no arguments, not `&.` nor a block.
+pub fn bare_not(call: prism.CallNode) -> bool {
+    call.name().as_slice() == b"!" && !call.is_safe_navigation() && call.arguments().is_none() && call.block().is_none()
+}
+
+/// The cop error upstream reports for [`Negation.Error`], at the node
+/// starting at byte `begin`.
+pub fn begin_type_error(cop: str, source: rn.source.SourceFile, begin: u64) -> rn.cops.CopError {
+    let (line, column) = source.line_index().line_col(begin)
+    rn.cops.CopError { cop: cop.clone(), line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `begin_type?' for nil" }
+}
+
+/// `ConditionCorrector.correct_negative_condition`: the keyword becomes
+/// `inverse_keyword` and the `!` send its receiver's source.
+pub fn correct_negative_condition(source: rn.source.SourceFile, keyword: (u64, u64), inverse_keyword: str, condition: prism.CallNode) -> Vec<rn.offense.Edit> {
+    let loc = condition.location()
+    let replacement: Vec<u8> = []
+    if condition.receiver() is .Some(r) {
+        let rl = r.location()
+        source.buffer_bytes(rl.start(), rl.end(), mut replacement)
+    }
+    [(rn.offense.Edit { begin: keyword.0, end: keyword.1, replacement: std.bytes.of_str(inverse_keyword), replacement_json: Option<rn.offense.ReplacementJson>.None }), (rn.offense.Edit { begin: loc.start(), end: loc.end(), replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })]
+}
+
+pub fn enforced_style_sym(v: rn.config.value.Value) -> Option<str> {
+    match v {
+        rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s) => Option.Some(s.clone())
+        _ => Option<str>.None
+    }
+}

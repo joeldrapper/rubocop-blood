@@ -1,0 +1,842 @@
+namespace rn.cops.style_redundant_format
+
+pub const COP_NAME: str = "Style/RedundantFormat"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantFormat), status: rn.cops.Status.Verified, notes: "Verified: copdiff spec dir + repos (also -c with the cop on at 2.7, 3.4 prism, 3.4 whitequark), difftest repos/spec suite, -a/-A on repos and minicorpus, 0 diffs; generic options (SafeAutoCorrect, AutoCorrect false/contextual, Safe, --safe) and edge files (flags, widths, N$$, *, %%, Rational/Complex/Float, heredocs, CRLF, iso-8859-1, binary incl. \\u escapes and message encodings) match. A width of 2**31-1 builds a 2 GB string on both sides (same output here; upstream can die with NoMemoryError on a smaller machine)." }
+
+@derive(Copy)
+pub struct RedundantFormat {
+
+}
+
+pub fn RedundantFormat.name(self_: RedundantFormat) -> str from {} { COP_NAME }
+
+pub fn RedundantFormat.configure(self_: RedundantFormat, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantFormatCfg(Box.new(Cfg { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect"), whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+pub fn RedundantFormat.native_autocorrect(self_: RedundantFormat) -> bool { true }
+
+@derive(Copy)
+pub struct Cfg {
+    safe: bool
+    whitequark: bool
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let (c, c_cx) = (Checker { whitequark: self_.whitequark, offenses: [], errors: [] }, CheckerCx { src: file.source.raw, source: file.source, path: file.path })
+    for (_, call) in file.nodes().calls() { c.on_send(c_cx, call) }
+    let idx = file.source.line_index()
+    for (at, crash) in c.errors {
+        let (line, column) = idx.line_col(at)
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "${crash.class}", message: "${crash.message}" })
+    }
+    let offenses = c.offenses
+    for o in mut offenses { o.correction_safe = self_.safe }
+    offenses
+}
+
+/// Parser node types the cop asks about.
+@derive(Copy, Eq)
+pub enum K {
+    Str
+    Dstr
+    Sym
+    Dsym
+    Int
+    Float
+    Rational
+    Complex
+    True
+    False
+    Nil
+    Hash
+    Begin
+    Xstr
+    Other
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: [u8]
+    source: view rn.source.SourceFile
+    path: [u8]
+}
+
+pub struct Checker {
+    whitequark: bool
+    offenses: Vec<rn.offense.Offense>
+    errors: Vec<(u64, rn.cops.style_redundant_format.rb.Crash)>
+}
+
+/// Whether a symbol literal spans lines, which Parser makes a `dsym`.
+pub fn multiline_symbol(s: prism.SymbolNode) -> bool {
+    if s.opening_loc().is_none() { return false }
+    let c = s.content_loc().as_slice()
+    ({
+        let o1_ = false
+        let i2_: u64 = 0
+        for x3_ in c {
+            let x0_ = (i2_, x3_)
+            i2_ += 1
+            let (i, b) = x0_
+            if (b == '\n' && i + 1 < c.len()) {
+                o1_ = true
+                break
+            }
+        }
+        o1_
+    })
+}
+
+/// Whether Parser makes a `dstr` of this node.
+pub fn is_dstr(node: prism.Node) -> bool {
+    node.as_interpolated_string_node().is_some() || (node.as_string_node().is_some() && !rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(node))
+}
+
+pub fn is_dsym(node: prism.Node) -> bool {
+    node.as_interpolated_symbol_node().is_some() || (match node.as_symbol_node() { .Some(s) => multiline_symbol(s), .None => false })
+}
+
+/// `each_descendant(:dstr, :dsym).any?` over a subtree (the node included).
+@derive(Copy)
+pub struct DstrFinder {
+    found: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn DstrFinder.visit(mut self_: DstrFinder, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(node) } else { self_.visit_branch_node_enter(node) }
+    self_.visit_direct(node)
+}
+
+pub fn DstrFinder.visit_direct(mut self_: DstrFinder, node: prism.Node) {
+    match node.kind() {
+
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn DstrFinder.visit_below(mut self_: DstrFinder, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn DstrFinder.visit_branch_node_enter(mut self_: DstrFinder, node: prism.Node) { if is_dstr(node) || is_dsym(node) { self_.found = true } }
+
+pub fn DstrFinder.visit_leaf_node_enter(mut self_: DstrFinder, node: prism.Node) { if is_dstr(node) || is_dsym(node) { self_.found = true } }
+
+/// What [PairFinder] reads but never changes.
+@derive(Copy)
+pub struct PairFinderCx {
+    source: view rn.source.SourceFile
+    name: [u8]
+}
+
+/// `find_hash_value_node(hash, name).first`: the value of the first
+/// `(pair (sym name) _)` in pre-order.
+pub struct PairFinder {
+    found: Option<prism.Node>
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn PairFinder.visit(mut self_: PairFinder, self__cx: PairFinderCx, node: prism.Node) needs { prism.C } {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn PairFinder.visit_direct(mut self_: PairFinder, self__cx: PairFinderCx, node: prism.Node) needs { prism.C } {
+    match node.kind() {
+        .AssocNode => self_.visit_assoc_node(self__cx, rs.opt.unwrap(node.as_assoc_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn PairFinder.visit_below(mut self_: PairFinder, self__cx: PairFinderCx, node: prism.Node) needs { prism.C } {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn PairFinder.visit_assoc_node(mut self_: PairFinder, self__cx: PairFinderCx, node: prism.AssocNode) needs { prism.C } {
+    if self_.found.is_some() { return }
+    if node.key().as_symbol_node() is .Some(s) && !multiline_symbol(s) && rn.cops.bundler_gem_comment.gem_declaration.utf8_symbol_value(self__cx.source, s) == self__cx.name {
+        self_.found = Option.Some(node.value())
+        return
+    }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Checker.text(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> str {
+    let l = node.location()
+    self__cx.source.text(l.start(), l.end()).clone()
+}
+
+/// `node.source` as a value: the buffer's bytes (a binary source's
+/// as they are).
+pub fn Checker.source_bytes(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Vec<u8> {
+    let l = node.location()
+    let out: Vec<u8> = []
+    self__cx.source.buffer_bytes(l.start(), l.end(), mut out)
+    out
+}
+
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) needs { prism.C } {
+    if call.is_safe_navigation() { return }
+    let name = call.name().as_slice()
+    if name != b"format" && name != b"sprintf" { return }
+    let method = std.text.from_utf8_lossy(name).clone()
+    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    let receiver_ok = (match call.receiver() { .Some(r) => rn.cops.util.shapes.is_global_const(r, [b"Kernel"]), .None => true })
+    if receiver_ok && args.len() == 1 && (self_.kind(self__cx, args[0]) == K.Str || is_dstr(args[0]) || rn.cops.util.shapes.is_const(args[0]) || args[0].as_source_encoding_node().is_some()) {
+        let value = args[0]
+        if !self_.string_with_format_sequence(self__cx, value) {
+            // A binary source's text is `ASCII-8BIT`, which the UTF-8
+            // regexp of `escape_control_chars` refuses once it is not
+            // ASCII.
+            if self__cx.source.encoding().is_binary() && !rs.bytes.is_ascii(value.location().as_slice()) {
+                self_.errors.push((rn.cops.util.shapes.send_range(call).0, rn.cops.style_redundant_format.rb.Crash.new("Encoding::CompatibilityError", "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)")))
+                return
+            }
+            let replacement = escape_control_chars(self_.text(self__cx, value))
+            self_.add(self__cx, call, method, std.bytes.of_str(replacement), false)
+            return
+        }
+    }
+    if self_.detect_unnecessary_fields(self__cx, call, method, args) is .Err(c) {
+        self_.errors.push((rn.cops.util.shapes.send_range(call).0, c))
+    }
+}
+
+/// `add_offense` with `format(MSG, prefer: replacement, ...)`.
+/// `escaped_binary`: the replacement is a binary source's formatted
+/// string that `escape_control_chars` rewrote, so it is `ASCII-8BIT`
+/// with its true coderange, and `format` gives an `ASCII-8BIT` message
+/// flagged 7-bit. Otherwise the replacement is ASCII, UTF-8, or
+/// `ASCII-8BIT` that Ruby still flags 7-bit (a formatted string
+/// `gsub` left alone), and the message is UTF-8 holding its bytes:
+/// broken when they are not valid UTF-8 (measured on Ruby 3.3.6).
+pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode, method: str, move replacement: Vec<u8>, escaped_binary: bool) {
+    let (begin, end) = rn.cops.util.shapes.send_range(call)
+    let message = b"Use `".to_vec()
+    rs.bytes.extend(mut message, replacement)
+    rs.bytes.extend(mut message, "` directly instead of `${method}`.")
+    let state = if escaped_binary { rn.rstring.State.FORMATTED_BINARY } else {
+        rn.rstring.State { enc: rn.rstring.Enc.Utf8, cr: Option<rn.rstring.Cr>.None }
+    }
+    let o: rn.offense.Offense = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, "", begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })]))
+    o.set_message_rstr(rn.rstring.RStr.new(message, state))
+    self_.offenses.push(move o)
+}
+
+/// `string_with_format_sequence?`.
+pub fn Checker.string_with_format_sequence(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool needs { prism.C } {
+    let .Some(string) = self_.static_string_value(self__cx, node) else { return false }
+    !rn.cops.style_format_string_token.format_string.FormatString.new(string).format_sequences().is_empty()
+}
+
+/// `static_string_value`: a `str`'s value, or the joined values of a
+/// `dstr`'s direct `str` children.
+pub fn Checker.static_string_value(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<Vec<u8>> needs { prism.C } {
+    if node.as_source_file_node().is_some() { return .Some(self__cx.path.to_vec()) }
+    if node.as_string_node() is .Some(s) {
+        // A `str`, or a multi-line literal whose `str` children join to
+        // its value.
+        return .Some(rn.cops.bundler_gem_comment.gem_declaration.utf8_value(self__cx.source, s))
+    }
+    let d = (match node.as_interpolated_string_node() { .Some(t4_) => t4_, .None => return .None })
+    let out: Vec<u8> = []
+    for part in d.parts().iter() {
+        if part.as_string_node() is .Some(s) && rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(part) {
+            rs.bytes.extend(mut out, rn.cops.bundler_gem_comment.gem_declaration.utf8_value(self__cx.source, s))
+        }
+    }
+    .Some(move out)
+}
+
+pub fn Checker.kind(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> K {
+    match node {
+        k5_ if k5_.kind() == prism.Kind.StringNode => {
+            if rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(node) { K.Str } else { K.Dstr }
+        }
+        k6_ if k6_.kind() == prism.Kind.SourceFileNode => K.Str
+        k7_ if k7_.kind() == prism.Kind.InterpolatedStringNode => K.Dstr
+        k8_ if (k8_.kind() == prism.Kind.XStringNode || k8_.kind() == prism.Kind.InterpolatedXStringNode) => K.Xstr
+        k9_ if k9_.kind() == prism.Kind.SymbolNode => { if is_dsym(node) { K.Dsym } else { K.Sym } }
+        k10_ if k10_.kind() == prism.Kind.InterpolatedSymbolNode => K.Dsym
+        k11_ if (k11_.kind() == prism.Kind.IntegerNode || k11_.kind() == prism.Kind.SourceLineNode) => K.Int
+        k12_ if k12_.kind() == prism.Kind.FloatNode => K.Float
+        k13_ if k13_.kind() == prism.Kind.RationalNode => K.Rational
+        k14_ if k14_.kind() == prism.Kind.ImaginaryNode => K.Complex
+        k15_ if k15_.kind() == prism.Kind.TrueNode => K.True
+        k16_ if k16_.kind() == prism.Kind.FalseNode => K.False
+        k17_ if k17_.kind() == prism.Kind.NilNode => K.Nil
+        k18_ if (k18_.kind() == prism.Kind.HashNode || k18_.kind() == prism.Kind.KeywordHashNode) => K.Hash
+        k19_ if k19_.kind() == prism.Kind.ParenthesesNode => K.Begin
+        k20_ if k20_.kind() == prism.Kind.CallNode => {
+            let c = rs.opt.unwrap(node.as_call_node())
+            if self_.whitequark && rn.cops.util.parser_eq.signed_numeric(c) is .Some(n) { return self_.kind(self__cx, n) }
+            K.Other
+        }
+        _ => K.Other
+    }
+}
+
+/// The children of a Parser `begin` (a `ParenthesesNode`).
+pub fn Checker.begin_children(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Vec<prism.Node> {
+    let .Some(p) = node.as_parentheses_node() else { return [] }
+    match p.body() {
+        .None => []
+        .Some(b) => match b.as_statements_node() {
+            .Some(s) => ({
+                let o22_: Vec<prism.Node> = []
+                for x21_ in s.body().iter() { o22_.push(x21_) }
+                o22_
+            })
+            .None => [b]
+        }
+    }
+}
+
+pub fn Checker.detect_unnecessary_fields(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode, method: str, args: [prism.Node]) -> Result<(), rn.cops.style_redundant_format.rb.Crash> needs { prism.C } {
+    let .Some(first) = rs.seq.first(args) else { return .Ok(()) }
+    // `__FILE__` is a `str` too (its value the path); it has no
+    // `loc.begin`, so `quote` raises if the call gets that far.
+    let (s, string) = if first.as_source_file_node().is_some() { (Option<prism.StringNode>.None, self__cx.path.to_vec()) } else {
+        let .Some(s) = first.as_string_node() else { return .Ok(()) }
+        if !rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(first) || (match s.opening_loc() { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false }) { return .Ok(()) }
+        let string = rn.cops.bundler_gem_comment.gem_declaration.utf8_value(self__cx.source, s)
+        (Option.Some(s), string)
+    }
+    let arguments = args[1..]
+    if arguments.is_empty() || splatted_arguments(args) { return .Ok(()) }
+    self_.register_all_fields_literal(self__cx, call, method, s, string, arguments)
+}
+
+pub fn Checker.register_all_fields_literal(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode, method: str, first: Option<prism.StringNode>, string: [u8], arguments: [prism.Node]) -> Result<(), rn.cops.style_redundant_format.rb.Crash> needs { prism.C } {
+    if !(match self_.all_fields_literal(self__cx, call, string, arguments.to_vec()) { .Ok(t23_) => t23_, .Err(e_) => return .Err(e_) }) { return .Ok(()) }
+    let values: Vec<rn.cops.style_redundant_format.rb.Val> = []
+    for a in arguments {
+        match self_.argument_value(self__cx, a) {
+            .Ok(value) => values.push(move value)
+            .Err(e_) => return .Err(e_)
+        }
+    }
+    let binary = self__cx.source.encoding().is_binary()
+    let fmt_utf8 = (match first { .Some(f) => self_.forced_utf8(self__cx, f.as_node()), .None => false }) && !rs.bytes.is_ascii(string)
+    let (formatted, utf8) = match rn.cops.style_redundant_format.rb.format_in(string, values, binary, binary && fmt_utf8) {
+        .Ok(s) => s
+        .Err(rn.cops.style_redundant_format.rb.FmtErr.Arg | rn.cops.style_redundant_format.rb.FmtErr.Unsupported) => return .Ok(())
+        .Err(rn.cops.style_redundant_format.rb.FmtErr.Raise(c)) => return .Err(move c)
+    }
+    // A binary source's literals are `ASCII-8BIT`: the result is never
+    // broken, and `escape_control_chars` matches its UTF-8 regexp
+    // against the bytes as they are.
+    let escaped_binary: bool = false
+    let body = if !utf8 {
+        let body = escape_control_chars_binary(formatted)
+        escaped_binary = body != formatted
+        body
+    } else {
+        let .Some(formatted) = rs.bytes.utf8(formatted) else {
+            return .Err(rn.cops.style_redundant_format.rb.Crash.new("ArgumentError", "invalid byte sequence in UTF-8"))
+        }
+        std.bytes.of_str(escape_control_chars(formatted))
+    }
+    let .Some(first) = first else {
+        return .Err(rn.cops.style_redundant_format.rb.Crash.new("NoMethodError", "undefined method `begin' for an instance of Parser::Source::Map"))
+    }
+    let replacement = self_.quote(self__cx, body, call, first)
+    self_.add(self__cx, call, method, move replacement, escaped_binary)
+    .Ok(())
+}
+
+pub fn Checker.all_fields_literal(self_: Checker, self__cx: CheckerCx, call: prism.CallNode, string: [u8], move arguments: Vec<prism.Node>) -> Result<bool, rn.cops.style_redundant_format.rb.Crash> needs { prism.C } {
+    let arguments = move arguments
+    let fs = rn.cops.style_format_string_token.format_string.FormatString.new(string)
+    let sequences = fs.format_sequences()
+    if sequences.is_empty() { return .Ok(false) }
+    let count: u64 = 0
+    for sequence in sequences {
+        if sequence.is_percent() { continue }
+        if self_.unknown_variable_width(self__cx, sequence, arguments) { continue }
+        // The first hash argument, by index too.
+        let hash: Option<u32> = .None
+        for i in 0..arguments.len() {
+            if self_.kind(self__cx, arguments[i]) == K.Hash {
+                hash = .Some(arguments[i].index())
+                break
+            }
+        }
+        let hash_node = (match hash { .Some(at) => Option<prism.Node>.Some(call.as_node().t.at(at)), .None => Option<prism.Node>.None })
+        let .Some(found) = self_.find_argument(self__cx, sequence, mut arguments, hash_node) else { continue }
+        // By index, so that it does not borrow `arguments`.
+        let argument = call.as_node().t.at(found)
+        if !(match self_.matching_argument(self__cx, sequence, argument) { .Ok(t31_) => t31_, .Err(e_) => return .Err(e_) }) { continue }
+        if (sequence.width.is_some() || sequence.precision.is_some()) && is_dstr(argument) { continue }
+        count += 1
+    }
+    .Ok(sequences.len() == count)
+}
+
+pub fn Checker.unknown_variable_width(self_: Checker, self__cx: CheckerCx, sequence: rn.cops.style_format_string_token.format_string.FormatSequence, arguments: [prism.Node]) -> bool {
+    let .Some(n) = sequence.variable_width_argument_number() else { return false }
+    match positional_index(arguments.len(), n) {
+        .None => true
+        .Some(i) => !self_.is_numeric(self__cx, arguments[i])
+    }
+}
+
+pub fn Checker.find_argument(self_: Checker, self__cx: CheckerCx, sequence: rn.cops.style_format_string_token.format_string.FormatSequence, mut arguments: Vec<prism.Node>, hash: Option<prism.Node>) -> Option<u32> needs { prism.C } {
+    if hash is .Some(h) && (sequence.is_annotated() || sequence.is_template()) {
+        let name = (sequence.name ?? b"")
+        let (f, f_cx) = (PairFinder { found: Option<prism.Node>.None }, PairFinderCx { source: self__cx.source, name })
+        f.visit(f_cx, h)
+        return f.found.map({ move n => n.index() })
+    }
+    if sequence.variable_width_argument_number() is .Some(n) {
+        // `arguments.delete_at(n - 1)`; `n` is 0 for `*0$` (the last).
+        let len = arguments.len()
+        if len > 0 && n <= len {
+            let at = if n == 0 { len - 1 } else { n - 1 }
+            let _: prism.Node = arguments.remove(at) catch { _ => rs.panic("removal index out of bounds") }
+        }
+        return shift_index(mut arguments)
+    }
+    if sequence.arg_number is .Some(an) {
+        let .Some(i) = positional_index(arguments.len(), to_i(an)) else { return .None }
+        return .Some(arguments[i].index())
+    }
+    shift_index(mut arguments)
+}
+
+pub fn Checker.matching_argument(self_: Checker, self__cx: CheckerCx, sequence: rn.cops.style_format_string_token.format_string.FormatSequence, argument: prism.Node) -> Result<bool, rn.cops.style_redundant_format.rb.Crash> needs { prism.C } {
+    if sequence.is_template() { return .Ok(self_.acceptable(self__cx, argument)) }
+    .Ok(match sequence.type_byte() {
+        .Some('s') => self_.acceptable(self__cx, argument)
+        .Some('d' | 'i' | 'u') => {
+            self_.is_numeric(self__cx, argument) && rn.cops.style_redundant_format.rb.to_integer((match self_.argument_value(self__cx, argument) { .Ok(t32_) => t32_, .Err(e_) => return .Err(e_) })).is_ok()
+        }
+        .Some('f') => {
+            self_.is_numeric(self__cx, argument) && rn.cops.style_redundant_format.rb.to_float((match self_.argument_value(self__cx, argument) { .Ok(t33_) => t33_, .Err(e_) => return .Err(e_) })).is_ok()
+        }
+        _ => false
+    })
+}
+
+/// `ACCEPTABLE_LITERAL_TYPES`.
+pub fn Checker.acceptable(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    match (self_.kind(self__cx, node)) {
+        K.Str | K.Dstr | K.Sym | K.Dsym | K.Int | K.Float | K.Rational | K.Complex | K.True | K.False | K.Nil => true
+        _ => false
+    }
+}
+
+pub fn Checker.is_numeric(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    match (self_.kind(self__cx, node)) {
+        K.Int | K.Float | K.Rational | K.Complex | K.Str => true
+        _ => false
+    } || self_.rational_number(self__cx, node) || self_.complex_number(self__cx, node)
+}
+
+/// `(send int op lit)` for `rational_number?`/`complex_number?`.
+pub fn Checker.int_op(self_: Checker, self__cx: CheckerCx, node: prism.Node, op: [u8], lit: K) -> bool {
+    let .Some(c) = node.as_call_node() else { return false }
+    if c.is_safe_navigation() || c.name().as_slice() != op { return false }
+    if self_.whitequark && rn.cops.util.parser_eq.signed_numeric(c).is_some() { return false }
+    let .Some(r) = c.receiver() else { return false }
+    let a = rn.cops.util.parser_eq.parser_args(c.arguments(), c.block())
+    let block_ok = (match c.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => true })
+    self_.kind(self__cx, r) == K.Int && block_ok && a.len() == 1 && self_.kind(self__cx, a[0]) == lit
+}
+
+pub fn Checker.number_form(self_: Checker, self__cx: CheckerCx, node: prism.Node, op: [u8], lit: K) -> bool {
+    if self_.kind(self__cx, node) == lit || self_.int_op(self__cx, node, op, lit) { return true }
+    if self_.kind(self__cx, node) == K.Begin {
+        let ch = self_.begin_children(self__cx, node)
+        return ch.len() == 1 && (self_.kind(self__cx, ch[0]) == lit || self_.int_op(self__cx, ch[0], op, lit))
+    }
+    false
+}
+
+pub fn Checker.rational_number(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool { self_.number_form(self__cx, node, b"/", K.Rational) }
+
+pub fn Checker.complex_number(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool { self_.number_form(self__cx, node, b"+", K.Complex) }
+
+/// `argument_value`.
+pub fn Checker.argument_value(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Result<rn.cops.style_redundant_format.rb.Val, rn.cops.style_redundant_format.rb.Crash> needs { prism.C } {
+    let node = if self_.kind(self__cx, node) == K.Begin {
+        match ({
+            let o35_: Option<prism.Node> = .None
+            for x34_ in self_.begin_children(self__cx, node) {
+                o35_ = .Some(x34_)
+                break
+            }
+            o35_
+        }) {
+            .Some(c) => c
+            .None => {
+                return .Err(rn.cops.style_redundant_format.rb.Crash.new("NoMethodError", "undefined method `nil_type?' for nil"))
+            }
+        }
+    } else { dup(node) }
+    if self_.kind(self__cx, node) == K.Nil { return .Ok(rn.cops.style_redundant_format.rb.Val.Nil) }
+    let v = (match self_.typed_argument_value(self__cx, node) { .Ok(t36_) => t36_, .Err(e_) => return .Err(e_) })
+    if self_.kind(self__cx, node) == K.Dsym { return .Ok(move v) }
+    // A binary source's literals are `ASCII-8BIT`, but one with a `\u`
+    // escape is UTF-8 (Parser forces it), which `format` keeps apart.
+    let forced = self_.forced_utf8(self__cx, node)
+    .Ok(match move v {
+        rn.cops.style_redundant_format.rb.Val.Str(s) => {
+            if forced && !rs.bytes.is_ascii(s) { rn.cops.style_redundant_format.rb.Val.UStr(move s) } else { rn.cops.style_redundant_format.rb.Val.Str(move s) }
+        }
+        rn.cops.style_redundant_format.rb.Val.Sym(s) => {
+            if forced && !rs.bytes.is_ascii(s) { rn.cops.style_redundant_format.rb.Val.USym(move s) } else { rn.cops.style_redundant_format.rb.Val.Sym(move s) }
+        }
+        other => other
+    })
+}
+
+/// In a binary source under `parser_whitequark`: a string or symbol
+/// literal Parser makes UTF-8
+/// (a `\u` escape), or a `dstr` with such a part.
+pub fn Checker.forced_utf8(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    // Prism's translation leaves such literals `ASCII-8BIT`.
+    if !self_.whitequark || !self__cx.source.encoding().is_binary() { return false }
+    if node.as_string_node() is .Some(s) { return s.is_forced_utf8_encoding() }
+    if node.as_symbol_node() is .Some(s) { return s.is_forced_utf8_encoding() }
+    if node.as_interpolated_string_node() is .Some(d) {
+        return ({
+            let o38_ = false
+            for x37_ in d.parts().iter() {
+                let p = x37_
+                if (self_.forced_utf8(self__cx, p)) {
+                    o38_ = true
+                    break
+                }
+            }
+            o38_
+        })
+    }
+    false
+}
+
+pub fn Checker.typed_argument_value(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Result<rn.cops.style_redundant_format.rb.Val, rn.cops.style_redundant_format.rb.Crash> needs { prism.C } {
+    let k = self_.kind(self__cx, node)
+    if k == K.Dsym {
+        return .Ok(rn.cops.style_redundant_format.rb.Val.Str(self_.dsym_first_child_source(self__cx, node)))
+    }
+    if k == K.Hash { return self_.hash_value(self__cx, node) }
+    if self_.rational_number(self__cx, node) {
+        let (n, d) = (match rn.cops.style_redundant_format.rb.str_to_r(self_.text(self__cx, node)) { .Ok(t39_) => t39_, .Err(e_) => return .Err(e_) })
+        return .Ok(rn.cops.style_redundant_format.rb.Val.Rational(move n, move d))
+    }
+    if self_.complex_number(self__cx, node) {
+        return rn.cops.style_redundant_format.rb.kernel_complex(self_.text(self__cx, node))
+    }
+    self_.value_or_source(self__cx, node)
+}
+
+/// `argument.respond_to?(:value) ? argument.value : argument.source`
+/// for what is left.
+pub fn Checker.value_or_source(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Result<rn.cops.style_redundant_format.rb.Val, rn.cops.style_redundant_format.rb.Crash> needs { prism.C } {
+    .Ok(match self_.kind(self__cx, node) {
+        K.Str => rn.cops.style_redundant_format.rb.Val.Str(self_.str_value(self__cx, node))
+        K.Dstr => rn.cops.style_redundant_format.rb.Val.Str(self_.dstr_value(self__cx, node))
+        K.Sym => rn.cops.style_redundant_format.rb.Val.Sym(rn.cops.bundler_gem_comment.gem_declaration.utf8_symbol_value(self__cx.source, rs.opt.unwrap(node.as_symbol_node())))
+        K.Int => rn.cops.style_redundant_format.rb.Val.Int(self_.int_value(self__cx, node))
+        K.Float => rn.cops.style_redundant_format.rb.Val.Float(self_.float_value(self__cx, node))
+        K.Xstr => rn.cops.style_redundant_format.rb.Val.Opaque
+        K.Rational => {
+            let (n, d) = (match rn.cops.style_redundant_format.rb.str_to_r(self_.text(self__cx, node)) { .Ok(t40_) => t40_, .Err(e_) => return .Err(e_) })
+            rn.cops.style_redundant_format.rb.Val.Rational(move n, move d)
+        }
+        K.Complex => (match rn.cops.style_redundant_format.rb.kernel_complex(self_.text(self__cx, node)) { .Ok(t41_) => t41_, .Err(e_) => return .Err(e_) })
+        _ => rn.cops.style_redundant_format.rb.Val.Str(self_.source_bytes(self__cx, node))
+    })
+}
+
+pub fn Checker.str_value(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Vec<u8> needs { prism.C } {
+    if node.as_source_file_node().is_some() { return self__cx.path.to_vec() }
+    rn.cops.bundler_gem_comment.gem_declaration.utf8_value(self__cx.source, rs.opt.unwrap(node.as_string_node()))
+}
+
+/// `DstrNode#value`: the children's values, the source of the others.
+pub fn Checker.dstr_value(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Vec<u8> needs { prism.C } {
+    if node.as_string_node() is .Some(s) {
+        return rn.cops.bundler_gem_comment.gem_declaration.utf8_value(self__cx.source, s)
+    }
+    let out: Vec<u8> = []
+    if node.as_interpolated_string_node() is .Some(d) {
+        for part in d.parts().iter() {
+            if part.as_string_node() is .Some(s) {
+                rs.bytes.extend(mut out, rn.cops.bundler_gem_comment.gem_declaration.utf8_value(self__cx.source, s))
+            } else if part.as_interpolated_string_node().is_some() { rs.bytes.extend(mut out, self_.dstr_value(self__cx, part)) } else {
+                rs.bytes.extend(mut out, self_.source_bytes(self__cx, part))
+            }
+        }
+    }
+    out
+}
+
+pub fn Checker.int_value(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> rn.cops.style_redundant_format.rb.I {
+    if node.as_integer_node() is .Some(i) {
+        let v = i.value()
+        let (neg, digits) = v.to_u32_digits()
+        return rn.cops.style_redundant_format.rb.I.new(neg, rn.cops.style_redundant_format.rb.U.from_digits(digits))
+    }
+    if node.as_call_node() is .Some(c) && rn.cops.util.parser_eq.signed_numeric(c) is .Some(n) {
+        let v = self_.int_value(self__cx, n)
+        if c.name().as_slice() == b"-@" { v = v.negate() }
+        return v
+    }
+    // `__LINE__`.
+    let line = rn.cops.util.line0(self__cx.source, node.location().start()) + 1
+    rn.cops.style_redundant_format.rb.I.new(false, rn.cops.style_redundant_format.rb.U.from_u64(line))
+}
+
+pub fn Checker.float_value(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> f64 {
+    if node.as_float_node() is .Some(f) { return f.value() }
+    if node.as_call_node() is .Some(c) && rn.cops.util.parser_eq.signed_numeric(c) is .Some(n) {
+        let v = self_.float_value(self__cx, n)
+        return if c.name().as_slice() == b"-@" { -v } else { v }
+    }
+    0.0
+}
+
+/// `dsym_node.children.first.source`: Parser's first child is the first
+/// line of the first part.
+pub fn Checker.dsym_first_child_source(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Vec<u8> {
+    let (begin, end) = if node.as_symbol_node() is .Some(s) {
+        let c = s.content_loc()
+        (c.start(), c.end())
+    } else {
+        let d = rs.opt.unwrap(node.as_interpolated_symbol_node())
+        let .Some(first) = d.parts().first() else { return [] }
+        let l = first.location()
+        if first.as_string_node().is_none() { return self_.source_bytes(self__cx, first) }
+        (l.start(), l.end())
+    }
+    let e = end
+    if ({
+        let o43_: Option<u64> = .None
+        let i44_: u64 = 0
+        for x42_ in self__cx.src[begin..end] {
+            let b = x42_
+            if (b == '\n') {
+                o43_ = .Some(i44_)
+                break
+            }
+            i44_ += 1
+        }
+        o43_
+    }) is .Some(p) && begin + p + 1 < end { e = begin + p + 1 }
+    let out: Vec<u8> = []
+    self__cx.source.buffer_bytes(begin, e, mut out)
+    out
+}
+
+/// `hash_value`: `{pair.key.value => argument_value(pair.value)}`.
+pub fn Checker.hash_value(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Result<rn.cops.style_redundant_format.rb.Val, rn.cops.style_redundant_format.rb.Crash> needs { prism.C } {
+    let elements: Vec<prism.Node> = if node.as_hash_node() is .Some(h) {
+        ({
+            let o46_: Vec<prism.Node> = []
+            for x45_ in h.elements().iter() { o46_.push(x45_) }
+            o46_
+        })
+    } else {
+        ({
+            let o48_: Vec<prism.Node> = []
+            for x47_ in rs.opt.unwrap(node.as_keyword_hash_node()).elements().iter() { o48_.push(x47_) }
+            o48_
+        })
+    }
+    let pairs: Vec<(rn.cops.style_redundant_format.rb.Val, rn.cops.style_redundant_format.rb.Val)> = []
+    for e in elements {
+        let .Some(pair) = e.as_assoc_node() else { continue }
+        let key = pair.key()
+        let key = match self_.kind(self__cx, key) {
+            K.Str | K.Dstr | K.Sym | K.Int | K.Float | K.Rational | K.Complex => {
+                (match self_.value_or_source(self__cx, key) { .Ok(t49_) => t49_, .Err(e_) => return .Err(e_) })
+            }
+            K.Xstr => rn.cops.style_redundant_format.rb.Val.Opaque
+            _ => {
+                return .Err(rn.cops.style_redundant_format.rb.Crash.new("NoMethodError", "undefined method `value' for an instance of RuboCop::AST::Node"))
+            }
+        }
+        let value = pair.value()
+        let value = match value.as_implicit_node() {
+            .Some(i) => rn.cops.style_redundant_format.rb.Val.Str(self_.source_bytes(self__cx, i.value()))
+            .None => (match self_.argument_value(self__cx, value) { .Ok(t50_) => t50_, .Err(e_) => return .Err(e_) })
+        }
+        let slot: Option<u64> = .None
+        for i in 0..pairs.len() {
+            if rn.cops.style_redundant_format.rb.hash_key_eq(pairs[i].0, key) {
+                slot = .Some(i)
+                break
+            }
+        }
+        match slot {
+            .Some(i) => { pairs[i].1 = value }
+            .None => pairs.push((key, value))
+        }
+    }
+    .Ok(rn.cops.style_redundant_format.rb.Val.Hash(move pairs))
+}
+
+/// `quote`.
+pub fn Checker.quote(self_: Checker, self__cx: CheckerCx, body: [u8], call: prism.CallNode, first: prism.StringNode) -> Vec<u8> {
+    let start = quote_text(self__cx, self_, first.opening_loc())
+    let end = quote_text(self__cx, self_, first.closing_loc())
+    let finder = DstrFinder { found: false }
+    if call.receiver() is .Some(r) { finder.visit(r) }
+    for a in rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) { finder.visit(a) }
+    if finder.found {
+        if start == "'" {
+            start = "\""
+            end = "\""
+        } else if rs.text.strip_prefix(start, "%q") is .Some(rest) {
+            let first: Option<u32> = .None
+            for c in rs.text.chars(rest) {
+                first = .Some(c)
+                break
+            }
+            if first is .Some(c) && c != '\n' {
+                let quote = "%Q"
+                quote.push_scalar(c)
+                start = move quote
+            }
+        }
+    }
+    let out = std.bytes.of_str(start)
+    rs.bytes.extend(mut out, body)
+    rs.bytes.extend(mut out, end)
+    out
+}
+
+/// `splatted_arguments?`: a `splat`, or a `hash` holding a `kwsplat`
+/// (anonymous `*`/`**` are Parser's `forwarded_*`, not splats).
+pub fn splatted_arguments(args: [prism.Node]) -> bool {
+    ({
+        let o56_ = false
+        for x55_ in args {
+            let a = x55_
+            if (rs.run({ () -> bool =>
+                if a.as_splat_node() is .Some(s) { return s.expression().is_some() }
+                let elements: Vec<prism.Node> = if a.as_hash_node() is .Some(h) {
+                    ({
+                        let o58_: Vec<prism.Node> = []
+                        for x57_ in h.elements().iter() { o58_.push(x57_) }
+                        o58_
+                    })
+                } else if a.as_keyword_hash_node() is .Some(h) {
+                    ({
+                        let o60_: Vec<prism.Node> = []
+                        for x59_ in h.elements().iter() { o60_.push(x59_) }
+                        o60_
+                    })
+                } else { return false }
+                elements.any({ e => (match e.as_assoc_splat_node() { .Some(s) => s.value().is_some(), .None => false }) })
+            })) {
+                o56_ = true
+                break
+            }
+        }
+        o56_
+    })
+}
+
+/// A copy of a Prism node handle. Prism's node types are plain pointers
+/// into the parse result (no `Drop`), but don't implement `Clone`.
+pub fn dup(n: prism.Node) -> prism.Node {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the
+    // parse result's lifetime, and has no `Drop` impl; a bitwise copy is
+    // just another handle to the same node.
+    ({ n })
+}
+
+/// Removes the first argument and returns its index in the tree.
+pub fn shift_index(mut arguments: Vec<prism.Node>) -> Option<u32> {
+    if arguments.is_empty() { return .None }
+    let at = arguments[0].index()
+    let _: prism.Node = arguments.remove(0) catch { _ => rs.panic("removal index out of bounds") }
+    .Some(at)
+}
+
+/// `positional_argument`: the index of `arguments[number - 1] if number - 1 <
+/// size` (`0$` reads `arguments[-1]`).
+pub fn positional_index(size: u64, number: u64) -> Option<u64> {
+    if number > size || size == 0 { return .None }
+    .Some(if number == 0 { size - 1 } else { number - 1 })
+}
+
+/// `String#to_i` of a digit string (saturating: only compared with sizes).
+pub fn to_i(digits: [u8]) -> u64 {
+    ({
+        let o66_ = 0u64
+        for x65_ in digits {
+            let acc = o66_
+            let b = x65_
+            o66_ = ({ acc.saturating_mul(10).saturating_add((b - '0').to_u64()) })
+        }
+        o66_
+    })
+}
+
+/// `string.gsub(/\p{Cc}/) { |s| s.dump[1..-2] }`.
+/// `escape_control_chars` of an `ASCII-8BIT` string: the bytes that form
+/// a control character in UTF-8 (`\p{Cc}`) are dumped byte by byte, the
+/// rest (invalid sequences included) kept.
+pub fn escape_control_chars_binary(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(s.len())
+    for chunk in rs.bytes.utf8_chunks(s) {
+        for c in rs.text.chars(chunk.valid) {
+            if c >= 0x80 && c <= 0x9f {
+                // The second byte of its UTF-8 form is the code point.
+                rs.bytes.extend(mut out, rs.text.bytes("\\xC2\\x${rs.fmt(c.to_u64(), "02X")}"))
+            } else {
+                let one = ""
+                one.push_scalar(c)
+                rs.bytes.extend(mut out, rs.text.bytes(escape_control_chars(one)))
+            }
+        }
+        rs.bytes.extend(mut out, chunk.invalid)
+    }
+    out
+}
+
+pub fn escape_control_chars(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in rs.text.chars(s) {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) {
+            match c {
+                0x07 => out.push("\\a")
+                0x08 => out.push("\\b")
+                0x09 => out.push("\\t")
+                0x0a => out.push("\\n")
+                0x0b => out.push("\\v")
+                0x0c => out.push("\\f")
+                0x0d => out.push("\\r")
+                0x1b => out.push("\\e")
+                c if c < 0x80 => out.push("\\x${rs.fmt(c.to_u64(), "02X")}")
+                c => out.push("\\u${rs.fmt(c.to_u64(), "04X")}")
+            }
+        } else { out.push_scalar(c) }
+    }
+    out
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+
+pub fn quote_text(self__cx: CheckerCx, self_: Checker, l: Option<prism.Location>) -> str {
+    (match l { .Some(l) => ({ self__cx.source.text(l.start(), l.end()).clone() }), .None => "" })
+}

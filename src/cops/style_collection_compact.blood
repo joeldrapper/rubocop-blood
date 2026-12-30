@@ -1,0 +1,303 @@
+namespace rn.cops.style_collection_compact
+
+pub const COP_NAME: str = "Style/CollectionCompact"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleCollectionCompact), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus, 5 repos src/default, rubocop spec suite (43 offenses; -a/-A on a 9-dir mini corpus), AllowedReceivers variants (plain, dotted, const-qualified, ivar, self., non-array/nil to the bridge), TargetRubyVersion 2.3/2.5/2.6/2.7/3.0/3.1/3.3/3.4, Safe/SafeAutoCorrect, edge cases (&., numblock/itblock, block-arg shapes, to_enum/lazy, grep_v(::NilClass), heredocs, CRLF, ISO-8859-1, Shift_JIS); upstream's NoMethodError on a bare `grep_v(nil)` and an argument-less block reproduced as cop errors" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct CollectionCompact {
+
+}
+
+pub struct Configured {
+    allowed: Vec<Vec<u8>>
+    ruby: f64
+    /// `Config#it_block`: `it` blocks are `itblock`s.
+    itblock: bool
+    safe: bool
+}
+
+pub fn CollectionCompact.name(self_: CollectionCompact) -> str from {} { COP_NAME }
+
+pub fn CollectionCompact.configure(self_: CollectionCompact, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config.fetch('AllowedReceivers', []).include?(name)`: only an
+    // array behaves like a list.
+    let allowed = match cop_config.get("AllowedReceivers") {
+        .None => []
+        .Some(v) => match v.as_array() {
+            .Some(items) => ({
+                let o1_: Vec<Vec<u8>> = []
+                for i in items {
+                    let .Some(x0_) = (match i.as_str() { .Some(s) => Option<Vec<u8>>.Some(std.bytes.of_str(s)), .None => Option<Vec<u8>>.None }) else { continue }
+                    o1_.push(x0_)
+                }
+                o1_
+            })
+            .None => return .Err("unsupported AllowedReceivers ${v.inspect()}")
+        }
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleCollectionCompact(Box.new(Configured { allowed, ruby: config.target_ruby_version(), itblock: config.it_block(), safe: configure_truthy(cop_config, "Safe") && configure_truthy(cop_config, "SafeAutoCorrect") })))
+}
+
+pub fn CollectionCompact.native_autocorrect(self_: CollectionCompact) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { cfg: self_, file, src: file.source.raw })
+    for (_, node) in file.nodes().calls() { v.on_send(v_cx, node) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Configured
+    file: view rn.cops.FileContext
+    src: [u8]
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub const RESTRICT: [[u8]; 7] = [b"reject", b"reject!", b"select", b"select!", b"filter", b"filter!", b"grep_v"]
+
+pub fn send_end(call: prism.CallNode) -> u64 {
+    if call.closing_loc() is .Some(c) { return c.end() }
+    if call.block() is .Some(b) && b.as_block_argument_node().is_some() { return b.location().end() }
+    if call.arguments() is .Some(a) { return a.location().end() }
+    ((match call.message_loc() { .Some(m) => Option.Some(m.end()), .None => Option<u64>.None }) ?? call.location().start())
+}
+
+pub fn no_args(call: prism.CallNode) -> bool {
+    call.arguments().is_none() && !(match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false })
+}
+
+/// `(call $(lvar _) :nil?)`: the receiver's source.
+pub fn nil_check_lvar(node: prism.Node) -> Option<prism.Node> {
+    let c = (match node.as_call_node() { .Some(t2_) => t2_, .None => return .None })
+    if c.name().as_slice() != b"nil?" || !no_args(c) || c.block().is_some() { return .None }
+    let r = (match c.receiver() { .Some(t3_) => t3_, .None => return .None })
+    (if r.as_local_variable_read_node().is_some() { Option.Some(r) } else { Option<prism.Node>.None })
+}
+
+/// `(call (call $(lvar _) :nil?) :!)`.
+pub fn not_nil_check_lvar(node: prism.Node) -> Option<prism.Node> {
+    let c = (match node.as_call_node() { .Some(t4_) => t4_, .None => return .None })
+    if c.name().as_slice() != b"!" || !no_args(c) || c.block().is_some() { return .None }
+    nil_check_lvar((match c.receiver() { .Some(t5_) => t5_, .None => return .None }))
+}
+
+/// The block's body when it is a single expression (Parser has no `begin`).
+pub fn single_body(block: prism.BlockNode) -> Option<prism.Node> {
+    let body = (match block.body() { .Some(t6_) => t6_, .None => return .None })
+    let stmts = (match body.as_statements_node() { .Some(t7_) => t7_, .None => return .None })
+    let list = stmts.body()
+    if ({
+        let o9_: u64 = 0
+        for x8_ in list.iter() { o9_ += 1 }
+        o9_
+    }) != 1 { return .None }
+    list.first()
+}
+
+/// The source range of the block's last Parser argument: `Err(())` when the
+/// block has no arguments (upstream's `args.last` is nil), `Ok(None)` when it
+/// cannot be a plain identifier (rest, keyword, block arguments).
+pub fn last_arg_range(block: prism.BlockNode) -> Result<Option<(u64, u64)>, ()> {
+    let .Some(params) = block.parameters() else { return .Err(()) }
+    let .Some(bp) = params.as_block_parameters_node() else { return .Ok(Option<(u64, u64)>.None) }
+    if ({
+        let o11_: Option<prism.Node> = .None
+        for x10_ in bp.locals().iter() { o11_ = .Some(x10_) }
+        o11_
+    }) is .Some(l) { return .Ok(Option.Some(last_arg_range_range(l))) }
+    let .Some(p) = bp.parameters() else { return .Err(()) }
+    if p.block().is_some() || p.keyword_rest().is_some() || p.keywords().first().is_some() { return .Ok(Option<(u64, u64)>.None) }
+    if ({
+        let o13_: Option<prism.Node> = .None
+        for x12_ in p.posts().iter() { o13_ = .Some(x12_) }
+        o13_
+    }) is .Some(l) { return .Ok(Option.Some(last_arg_range_range(l))) }
+    if p.rest() is .Some(r) && r.as_implicit_rest_node().is_none() { return .Ok(Option<(u64, u64)>.None) }
+    if p.optionals().first().is_some() { return .Ok(Option<(u64, u64)>.None) }
+    match ({
+        let o15_: Option<prism.Node> = .None
+        for x14_ in p.requireds().iter() { o15_ = .Some(x14_) }
+        o15_
+    }) {
+        .Some(l) => .Ok(Option.Some(last_arg_range_range(l)))
+        .None => .Err(())
+    }
+}
+
+pub enum BlockMatch {
+    No
+    Yes
+    /// `args.last.source` on nil.
+    Crash
+}
+
+pub fn Checker.slice(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> [u8] {
+    let l = n.location()
+    self__cx.src[l.start()..l.end()]
+}
+
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) needs { rn.cops.Report } {
+    let name = node.name().as_slice()
+    if !rs.seq.contains(RESTRICT, name) { return }
+    // Parser's `send` node for an attribute/operator call is never one of
+    // these; index calls are named `[]`.
+    let .Some(sel) = node.message_loc() else { return }
+    if self__cx.cfg.ruby < 2.6 && (name == b"filter" || name == b"filter!") { return }
+    let begin = sel.start()
+    let end = if self_.block_pass_reject(self__cx, node) || grep_v_with_nil(node) { send_end(node) } else {
+        let .Some(block) = (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) else { return }
+        match self_.match_block_method(self__cx, node, block) {
+            BlockMatch.No => return
+            BlockMatch.Yes => block.location().end()
+            BlockMatch.Crash => {
+                self_.error(self__cx, node, "undefined method `source' for nil")
+                return
+            }
+        }
+    }
+    let .Some(receiver) = node.receiver() else {
+        self_.error(self__cx, node, "undefined method `receiver' for nil")
+        return
+    }
+    if !self__cx.cfg.allowed.is_empty() {
+        let rname = self_.receiver_name(self__cx, receiver)
+        if rs.bytes.among(self__cx.cfg.allowed, rname) { return }
+    }
+    if self__cx.cfg.ruby <= 3.0 && receiver.as_call_node() is .Some(rc) && !(match rc.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) && match (rc.name().as_slice()) {
+        k16_ if (k16_ == b"to_enum" || k16_ == b"lazy") => true
+        _ => false
+    } { return }
+    let good = if name.ends_with(b"!") { "compact!" } else { "compact" }
+    let message = "Use `${good}` instead of `${self__cx.file.source.text(begin, end)}`."
+    let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(good), replacement_json: Option<rn.offense.ReplacementJson>.None })]))
+    o.correction_safe = self__cx.cfg.safe
+    self_.offenses.push(move o)
+}
+
+pub fn Checker.error(self_: Checker, self__cx: CheckerCx, node: prism.CallNode, move message: str) needs { rn.cops.Report } {
+    let (line, column) = self__cx.file.source.line_index().line_col(node.location().start())
+    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message })
+}
+
+/// `(call !nil? {:reject :reject!} (block_pass (sym :nil?)))`.
+pub fn Checker.block_pass_reject(self_: Checker, self__cx: CheckerCx, node: prism.CallNode) -> bool {
+    if !match (node.name().as_slice()) {
+        k17_ if (k17_ == b"reject" || k17_ == b"reject!") => true
+        _ => false
+    } || node.receiver().is_none() || node.arguments().is_some() { return false }
+    let .Some(ba) = (match node.block() { .Some(b) => b.as_block_argument_node(), .None => Option<prism.BlockArgumentNode>.None }) else { return false }
+    (match (match ba.expression() { .Some(e) => e.as_symbol_node(), .None => Option<prism.SymbolNode>.None }) { .Some(s) => s.unescaped() == b"nil?", .None => false })
+}
+
+pub fn Checker.match_block_method(self_: Checker, self__cx: CheckerCx, node: prism.CallNode, block: prism.BlockNode) -> BlockMatch {
+    // `(call !nil? {...})`: a receiver and no arguments.
+    if node.receiver().is_none() || node.arguments().is_some() { return BlockMatch.No }
+    let is_reject = match (node.name().as_slice()) {
+        k18_ if (k18_ == b"reject" || k18_ == b"reject!") => true
+        _ => false
+    }
+    let is_select = match (node.name().as_slice()) {
+        k19_ if (k19_ == b"select" || k19_ == b"select!" || k19_ == b"filter" || k19_ == b"filter!") => true
+        _ => false
+    }
+    let .Some(body) = single_body(block) else { return BlockMatch.No }
+    let lvar = if is_reject { nil_check_lvar(body) } else if is_select { not_nil_check_lvar(body) } else { Option<prism.Node>.None }
+    let params = block.parameters()
+    if params is .Some(p) && p.as_numbered_parameters_node().is_some() {
+        // numblock: `(lvar :_1)`.
+        let ok = self__cx.cfg.ruby >= 2.7 && (match lvar { .Some(l) => self_.slice(self__cx, l) == b"_1", .None => false })
+        return if ok { BlockMatch.Yes } else { BlockMatch.No }
+    }
+    if params is .Some(p) && p.as_it_parameters_node().is_some() {
+        // itblock (Ruby >= 3.4); below 3.4 `it` is a method call in
+        // Parser and the block pattern needs an lvar.
+        let found = if is_reject { match_block_method_it(body) } else if is_select {
+            (match (match (match body.as_call_node() { .Some(x22_) if (match x22_ { c => c.name().as_slice() == b"!" && no_args(c) && c.block().is_none() }) => Option.Some(x22_), _ => Option<prism.CallNode>.None }) { .Some(c) => c.receiver(), .None => Option<prism.Node>.None }) { .Some(r) => match_block_method_it(r), .None => Option<()>.None })
+        } else { Option<()>.None }
+        let ok = self__cx.cfg.itblock && found.is_some()
+        return if ok { BlockMatch.Yes } else { BlockMatch.No }
+    }
+    let .Some(lvar) = lvar else { return BlockMatch.No }
+    match last_arg_range(block) {
+        .Err(()) => BlockMatch.Crash
+        .Ok(.None) => BlockMatch.No
+        .Ok(.Some((b, e))) => {
+            if self__cx.src[b..e] == self_.slice(self__cx, lvar) { BlockMatch.Yes } else { BlockMatch.No }
+        }
+    }
+}
+
+/// `AllowedReceivers#receiver_name`.
+pub fn Checker.receiver_name(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Vec<u8> {
+    let recv = parser_receiver(node)
+    if recv is .Some(r) && !is_const(r) { return self_.receiver_name(self__cx, r) }
+    if is_send(node) {
+        let name = ((match node.as_call_node() { .Some(c) => Option<Vec<u8>>.Some(c.name().as_slice().to_vec()), .None => Option<Vec<u8>>.None }) ?? [])
+        return match recv {
+            .Some(r) => {
+                let s = self_.receiver_name(self__cx, r)
+                s.push('.')
+                rs.bytes.extend(mut s, name)
+                s
+            }
+            .None => name
+        }
+    }
+    let l = node.location()
+    std.bytes.of_str(self__cx.file.source.text(l.start(), l.end()).clone())
+}
+
+/// `grep_v_with_nil?`: `(call _ :grep_v {(nil) (const {nil? cbase} :NilClass)})`.
+pub fn grep_v_with_nil(node: prism.CallNode) -> bool {
+    if node.name().as_slice() != b"grep_v" || (match node.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { return false }
+    let .Some(args) = node.arguments() else { return false }
+    let list = args.arguments()
+    if ({
+        let o24_: u64 = 0
+        for x23_ in list.iter() { o24_ += 1 }
+        o24_
+    }) != 1 { return false }
+    let .Some(a) = list.first() else { return false }
+    if a.as_nil_node().is_some() { return true }
+    if a.as_constant_read_node() is .Some(c) { return c.name().as_slice() == b"NilClass" }
+    if a.as_constant_path_node() is .Some(c) {
+        return c.parent().is_none() && (match c.name() { .Some(n) => n.as_slice() == b"NilClass", .None => false })
+    }
+    false
+}
+
+/// `receiver` of the Parser node: `send`/`csend` and blocks (the call's
+/// receiver), `defs` (its definee).
+pub fn parser_receiver(node: prism.Node) -> Option<prism.Node> {
+    if node.as_call_node() is .Some(c) { return c.receiver() }
+    if node.as_def_node() is .Some(d) { return d.receiver() }
+    .None
+}
+
+pub fn is_const(node: prism.Node) -> bool {
+    node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some()
+}
+
+/// A Parser `send` (not `csend`, not a block).
+pub fn is_send(node: prism.Node) -> bool {
+    (match node.as_call_node() { .Some(c) => ({
+        !c.is_safe_navigation() && !(match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+    }), .None => false })
+}
+
+pub fn configure_truthy(cop_config: rn.config.config.CopConfig, key: str) -> bool { (match cop_config.get(key) { .Some(v) => v.truthy(), .None => true }) }
+
+pub fn last_arg_range_range(n: prism.Node) -> (u64, u64) { (n.location().start(), n.location().end()) }
+
+pub fn match_block_method_it(b: prism.Node) -> Option<()> {
+    let c = (match b.as_call_node() { .Some(t20_) => t20_, .None => return .None })
+    if c.name().as_slice() != b"nil?" || !no_args(c) || c.block().is_some() { return Option<()>.None }
+    (match (match c.receiver() { .Some(t21_) => t21_, .None => return .None }).as_it_local_variable_read_node() { .Some(_) => Option.Some(()), .None => Option<()>.None })
+}

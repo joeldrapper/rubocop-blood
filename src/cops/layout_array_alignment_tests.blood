@@ -1,0 +1,72 @@
+namespace rn.cops.layout_array_alignment
+
+/// The (1-based line, 0-based column) of each offense and each error.
+priv fn run(style: str, src: str) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let found = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\nLayout/ArrayAlignment:\n  EnforcedStyle: ${style}\n", COP_NAME, std.bytes.of_str(src))
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let idx = source.line_index()
+    let offenses: Vec<(u64, u64)> = []
+    for o in found.offenses { offenses.push(idx.line_col(o.begin)) }
+    let errors: Vec<(u64, u64)> = []
+    for e in found.errors {
+        assert e.cop == COP_NAME
+        assert e.class == "NoMethodError"
+        assert e.message == "undefined method `[]' for nil"
+        errors.push((rs.opt.unwrap(e.line), rs.opt.unwrap(e.column)))
+    }
+    (offenses, errors)
+}
+
+priv const FIRST: str = "with_first_element"
+
+priv const FIXED: str = "with_fixed_indentation"
+
+test "heredoc data marker line raises" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // `with_first_element` measures the first element even on one line.
+        let src: str = "foo(<<~X)\n__END__\n#{[a, b]}\nX\n"
+        assert (run(FIRST, src)) == ([], [(3, 2)])
+        assert (run(FIXED, src)) == ([], [])
+        // An element that begins its line.
+        let src: str = "foo(<<~X)\n__END__\n#{[a,\n  b]}\nX\n"
+        assert (run(FIRST, src)) == ([], [(3, 2)])
+        assert (run(FIXED, src)) == ([], [(3, 2)])
+        // A `rescue` list, at its first exception.
+        let src: str = "foo(<<~X)\n__END__\n#{begin\n  1\nrescue A,\n  B\n  2\nend}\nX\n"
+        assert (run(FIRST, src)) == ([], [(5, 7)])
+        assert (run(FIXED, src)) == ([], [(5, 7)])
+        // A bare right-hand side, at its first element; not a `masgn`'s.
+        let src: str = "foo(<<~X)\n__END__\n#{a = 1,\n  2}\n#{x.y = 3, 4}\nX\n"
+        assert (run(FIRST, src)) == ([], [(3, 6), (5, 8)])
+        assert (run(FIXED, src)) == ([], [(3, 6)])
+        let src: str = "foo(<<~X)\n__END__\n#{a, b = 1,\n  2}\nX\n"
+        assert (run(FIRST, src)) == ([], [])
+    }
+}
+
+test "heredoc data marker line keeps earlier offenses" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // An earlier array.
+        let src: str = "foo(<<~X)\n#{[a,\n  b]}\n__END__\n#{[c,\n    d]}\nX\n"
+        assert (run(FIRST, src)) == ([(3, 2)], [(5, 2)])
+        assert (run(FIXED, src)) == ([], [(5, 2)])
+        // An element of the same array above the cut.
+        let src: str = "foo(<<~X)\n#{[a,\n    \"\n__END__\n\",\n b]}\nX\n"
+        assert (run(FIRST, src)) == ([(3, 4)], [(2, 2)])
+        assert (run(FIXED, src)) == ([(3, 4)], [(2, 2)])
+        let src: str = "foo(<<~X)\n#{[a,\n    \"\n__END__\n\", b]}\nX\n"
+        assert (run(FIRST, src)) == ([(3, 4)], [])
+    }
+}
+
+test "heredoc data marker line without cut" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // Code after the heredoc: the last token is past `__END__`.
+        let src: str = "foo(<<~X)\n__END__\n#{[a,\n  b]}\nX\nbar = [a,\n  b]\n"
+        assert (run(FIRST, src)) == ([(4, 2), (7, 2)], [])
+        // Not exactly `__END__`.
+        let src: str = "foo(<<~X)\n__END__ \n#{[a,\n  b]}\nX\n"
+        assert (run(FIRST, src)) == ([(4, 2)], [])
+        assert (run(FIXED, src)) == ([], [])
+    }
+}

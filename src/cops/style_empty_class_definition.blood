@@ -1,0 +1,260 @@
+namespace rn.cops.style_empty_class_definition
+
+pub const COP_NAME: str = "Style/EmptyClassDefinition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleEmptyClassDefinition), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (16), 5 repos own+default (163), default repos with class_new (1041; also TargetRubyVersion 3.4), class_definition (82), AllowedParentClasses array (30) and with class_new (568), string AllowedParentClasses with class_new (602); difftest -a/-A (rails, mastodon, discourse), -A also under class_new and class_new + string AllowedParentClasses, specs -A; ~85 hand-written edge cases incl. -A under every style" }
+
+@derive(Copy)
+pub struct EmptyClassDefinition {
+
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    /// `class_keyword` or the deprecated `class_definition`.
+    ClassKeyword
+    ClassNew
+    /// A style listed in `SupportedStyles` the cop does not know: neither
+    /// callback reports.
+    Other
+}
+
+/// `AllowedParentClasses` as `include?` sees it.
+pub enum Allowed {
+    /// An array: element equality with the source string.
+    List(Vec<Vec<u8>>)
+    /// A string: `String#include?`, a substring test.
+    Substring(Vec<u8>)
+}
+
+pub fn Allowed.includes(self_: Allowed, source: [u8]) -> bool {
+    match self_ {
+        Allowed.List(l) => l.any({ s => s == source })
+        Allowed.Substring(s) => {
+            source.len() <= s.len() && ({
+                let o3_ = false
+                for x2_ in rs.bytes.windows(s, source.len()) {
+                    let w = x2_
+                    if (w == source) {
+                        o3_ = true
+                        break
+                    }
+                }
+                o3_
+            })
+        }
+    }
+}
+
+pub struct Cfg {
+    style: Style
+    allowed: Allowed
+}
+
+pub fn EmptyClassDefinition.name(self_: EmptyClassDefinition) -> str from {} { COP_NAME }
+
+pub fn EmptyClassDefinition.configure(self_: EmptyClassDefinition, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = (match rs.opt.ok_or((match cop_config.get("EnforcedStyle") { .Some(x5_) => configure_sym(x5_), .None => Option<str>.None }), "EnforcedStyle is not a string") { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) })
+    let supported = match cop_config.get("SupportedStyles") {
+        .Some(rn.config.value.Value.Array(a)) => (match rs.opt.ok_or(({
+            let o8_: Vec<str> = []
+            let bad9_ = false
+            for x10_ in a {
+                let x7_ = configure_sym(x10_)
+                let .Some(y_) = x7_ else {
+                    bad9_ = true
+                    break
+                }
+                o8_.push(y_)
+            }
+            if bad9_ { Option<Vec<str>>.None } else { Option<Vec<str>>.Some(o8_) }
+        }), "SupportedStyles holds a non-string") { .Ok(t6_) => t6_, .Err(e_) => return .Err(e_) })
+        _ => return .Err("SupportedStyles is not an array")
+    }
+    if !supported.contains(style) { return .Err("Unknown style ${style} selected!") }
+    let style = match style {
+        "class_keyword" | "class_definition" => Style.ClassKeyword
+        "class_new" => Style.ClassNew
+        _ => Style.Other
+    }
+    // `cop_config.fetch('AllowedParentClasses', [])`.
+    let allowed = match cop_config.get("AllowedParentClasses") {
+        .None => Allowed.List([])
+        .Some(rn.config.value.Value.Array(a)) => Allowed.List(({
+            let o12_: Vec<Vec<u8>> = []
+            for v in a {
+                let .Some(x11_) = match v {
+                    rn.config.value.Value.Str(s) => Option<Vec<u8>>.Some(std.bytes.of_str(s))
+                    _ => Option<Vec<u8>>.None
+                } else { continue }
+                o12_.push(x11_)
+            }
+            o12_
+        }))
+        .Some(rn.config.value.Value.Str(s)) => Allowed.Substring(std.bytes.of_str(s))
+        .Some(v) => return .Err("unsupported AllowedParentClasses ${rn.cops.bundler_gem_filename.debug_value(v)}")
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleEmptyClassDefinitionCfg(Box.new(Cfg { style, allowed })))
+}
+
+pub fn EmptyClassDefinition.native_autocorrect(self_: EmptyClassDefinition) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if self_.style == Style.Other { return [] }
+    let (v, v_cx) = (Visitor { offenses: [] }, VisitorCx { cfg: self_, file })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.ConstantWriteNode, prism.Kind.ConstantPathWriteNode, prism.Kind.ClassNode]) {
+        let n = nodes.node(id)
+        if n.as_constant_write_node() is .Some(node) {
+            let start = node.location().start()
+            v.check_casgn(v_cx, start, node.name_loc().end(), node.value())
+        } else if n.as_constant_path_write_node() is .Some(node) {
+            let start = node.location().start()
+            v.check_casgn(v_cx, start, node.target().location().end(), node.value())
+        } else if n.as_class_node() is .Some(node) { v.check_class(v_cx, node) }
+    }
+    v.offenses
+}
+
+/// What [Visitor] reads but never changes.
+@derive(Copy)
+pub struct VisitorCx {
+    cfg: view Cfg
+    file: view rn.cops.FileContext
+}
+
+pub struct Visitor {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `(send (const _ :Class) :new _)` with a `const` argument: the argument.
+pub fn class_new_const_arg(value: prism.Node) -> Option<prism.Node> {
+    let call = (match value.as_call_node() { .Some(t13_) => t13_, .None => return .None })
+    if call.name().as_slice() != b"new" || call.is_safe_navigation() || call.block().is_some() { return .None }
+    let recv = (match call.receiver() { .Some(t14_) => t14_, .None => return .None })
+    let is_class = match recv {
+        k15_ if k15_.kind() == prism.Kind.ConstantReadNode => {
+            rs.opt.unwrap(recv.as_constant_read_node()).name().as_slice() == b"Class"
+        }
+        k16_ if k16_.kind() == prism.Kind.ConstantPathNode => (match rs.opt.unwrap(recv.as_constant_path_node()).name() { .Some(n) => n.as_slice() == b"Class", .None => false })
+        _ => false
+    }
+    if !is_class { return .None }
+    let args = (match call.arguments() { .Some(t17_) => t17_, .None => return .None }).arguments()
+    if args.len() != 1 { return .None }
+    let arg = (match args.first() { .Some(t18_) => t18_, .None => return .None })
+    (if match arg {
+        k19_ if (k19_.kind() == prism.Kind.ConstantReadNode || k19_.kind() == prism.Kind.ConstantPathNode || k19_.kind() == prism.Kind.SourceEncodingNode) => true
+        _ => false
+    } { Option.Some(arg) } else { Option<prism.Node>.None })
+}
+
+/// Whether the Parser node of a single statement has no children.
+pub fn childless(node: prism.Node) -> bool {
+    match node {
+        k20_ if (k20_.kind() == prism.Kind.NilNode || k20_.kind() == prism.Kind.TrueNode || k20_.kind() == prism.Kind.FalseNode || k20_.kind() == prism.Kind.SelfNode || k20_.kind() == prism.Kind.RedoNode || k20_.kind() == prism.Kind.RetryNode) => true
+        k21_ if k21_.kind() == prism.Kind.ParenthesesNode => rs.opt.unwrap(node.as_parentheses_node()).body().is_none()
+        k22_ if k22_.kind() == prism.Kind.BeginNode => {
+            let b = rs.opt.unwrap(node.as_begin_node())
+            b.statements().is_none() && b.rescue_clause().is_none() && b.else_clause().is_none() && b.ensure_clause().is_none()
+        }
+        k23_ if k23_.kind() == prism.Kind.ArrayNode => rs.opt.unwrap(node.as_array_node()).elements().first().is_none()
+        k24_ if k24_.kind() == prism.Kind.HashNode => rs.opt.unwrap(node.as_hash_node()).elements().first().is_none()
+        k25_ if k25_.kind() == prism.Kind.XStringNode => rs.opt.unwrap(node.as_x_string_node()).content_loc().as_slice().is_empty()
+        k26_ if k26_.kind() == prism.Kind.SymbolNode => {
+            let s = rs.opt.unwrap(node.as_symbol_node())
+            s.content_loc().as_slice().is_empty() && (match s.opening_loc() { .Some(o) => ({
+                let o = o.as_slice()
+                o.starts_with(b":\"") || o.starts_with(b":'") || o.starts_with(b"%s")
+            }), .None => false })
+        }
+        k27_ if k27_.kind() == prism.Kind.StringNode => {
+            let s = rs.opt.unwrap(node.as_string_node())
+            s.content_loc().as_slice().is_empty() && (match s.opening_loc() { .Some(o) => !match (o.as_slice()) {
+                k28_ if (k28_ == b"\"" || k28_ == b"'" || k28_ == b"?") => true
+                _ => false
+            }, .None => false })
+        }
+        k29_ if k29_.kind() == prism.Kind.SuperNode => {
+            let s = rs.opt.unwrap(node.as_super_node())
+            s.arguments().is_none() && s.block().is_none()
+        }
+        k30_ if k30_.kind() == prism.Kind.ForwardingSuperNode => {
+            rs.opt.unwrap(node.as_forwarding_super_node()).block().is_none()
+        }
+        k31_ if k31_.kind() == prism.Kind.YieldNode => rs.opt.unwrap(node.as_yield_node()).arguments().is_none()
+        k32_ if k32_.kind() == prism.Kind.BreakNode => rs.opt.unwrap(node.as_break_node()).arguments().is_none()
+        k33_ if k33_.kind() == prism.Kind.NextNode => rs.opt.unwrap(node.as_next_node()).arguments().is_none()
+        k34_ if k34_.kind() == prism.Kind.ReturnNode => rs.opt.unwrap(node.as_return_node()).arguments().is_none()
+        _ => false
+    }
+}
+
+/// `on_casgn`: `start..value_end` is the `casgn`, `name_end` the end of
+/// its `loc.name`.
+/// Upstream compares the parent's source in the decoded (UTF-8) buffer
+/// against the configured names, so decode before comparing.
+pub fn Visitor.allowed_parent(self_: Visitor, self__cx: VisitorCx, loc: prism.Location) -> bool {
+    let text = self__cx.file.source.text(loc.start(), loc.end())
+    self__cx.cfg.allowed.includes(text)
+}
+
+pub fn Visitor.check_casgn(mut self_: Visitor, self__cx: VisitorCx, start: u64, name_end: u64, value: prism.Node) {
+    if self__cx.cfg.style != Style.ClassKeyword { return }
+    let .Some(arg) = class_new_const_arg(value) else { return }
+    let parent_loc = arg.location()
+    if self_.allowed_parent(self__cx, parent_loc) { return }
+    let end = value.location().end()
+    let indent = rs.text.repeat(" ", rn.cops.util.column(self__cx.file.source, start))
+    let replacement = b"class ".to_vec()
+    // Copied source goes through `buffer_bytes` so a non-UTF-8 file's
+    // replacement is in the same (UTF-8, LF) form as the rewritten buffer.
+    self__cx.file.source.buffer_bytes(start, name_end, mut replacement)
+    rs.bytes.extend(mut replacement, b" < ")
+    self__cx.file.source.buffer_bytes(parent_loc.start(), parent_loc.end(), mut replacement)
+    replacement.push('\n')
+    rs.bytes.extend(mut replacement, indent)
+    rs.bytes.extend(mut replacement, b"end")
+    self_.add(self__cx, "Use the `class` keyword instead of `Class.new` to define an empty class.", start, end, move replacement)
+}
+
+pub fn Visitor.check_class(mut self_: Visitor, self__cx: VisitorCx, node: prism.ClassNode) {
+    if self__cx.cfg.style != Style.ClassNew { return }
+    let .Some(parent) = node.superclass() else { return }
+    if node.body() is .Some(body) {
+        let empty = match body.as_statements_node() {
+            .Some(st) => {
+                let it = rs.iter(st.body().iter())
+                match (it.next(), it.next()) {
+                    (.Some(only), .None) => childless(only)
+                    (.None, _) => true
+                    _ => false
+                }
+            }
+            .None => false
+        }
+        if !empty { return }
+    }
+    let parent_loc = parent.location()
+    if self_.allowed_parent(self__cx, parent_loc) { return }
+    let loc = node.location()
+    let name = node.constant_path().location()
+    let replacement: Vec<u8> = Vec.new()
+    self__cx.file.source.buffer_bytes(name.start(), name.end(), mut replacement)
+    rs.bytes.extend(mut replacement, b" = Class.new(")
+    self__cx.file.source.buffer_bytes(parent_loc.start(), parent_loc.end(), mut replacement)
+    replacement.push(')')
+    self_.add(self__cx, "Use `Class.new` instead of the `class` keyword to define an empty class.", loc.start(), loc.end(), move replacement)
+}
+
+pub fn Visitor.add(mut self_: Visitor, self__cx: VisitorCx, message: str, begin: u64, end: u64, move replacement: Vec<u8>) {
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, message.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+}
+
+pub fn configure_sym(v: rn.config.value.Value) -> Option<str> {
+    match v {
+        rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s) => Option.Some(s.clone())
+        _ => Option<str>.None
+    }
+}

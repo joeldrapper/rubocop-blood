@@ -1,0 +1,1361 @@
+namespace rn.cops.style_redundant_regexp_escape.regexp_tree
+
+/// The kind of a group (`Regexp::Expression.Group::*`, `Assertion::*`).
+@derive(Copy, Eq)
+pub enum GroupKind {
+    /// `(...)`
+    Capture
+    /// `(?<n>...)`, `(?'n'...)`
+    Named
+    /// `(?:...)`; also the implicit group wrapping a quantified target
+    /// that gets a second quantifier ([`Expr.implicit`]).
+    Passive
+    /// `(?>...)`
+    Atomic
+    /// `(?~...)`
+    Absence
+    /// `(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`
+    Lookahead
+    NegLookahead
+    Lookbehind
+    NegLookbehind
+    /// `(?imx-imx:...)`
+    Options
+}
+
+pub fn GroupKind.capturing(move self_: GroupKind) -> bool {
+    match self_ {
+        GroupKind.Capture | GroupKind.Named => true
+        _ => false
+    }
+}
+
+/// An expression's class.
+@derive(Copy, Eq)
+pub enum Kind {
+    Root
+    Group(GroupKind)
+    /// `(?imx-imx)`
+    OptionsSwitch
+    /// `(?#...)` (`Group.Comment`, decorative).
+    GroupComment
+    /// `:literal` (a run of literal characters, or one in a set).
+    Literal
+    /// `:escape` (`EscapeSequence::*`).
+    Escape
+    /// `:type` (`\d`, `\s`, `\h`, `\R`, ...).
+    CharType
+    /// `:property`/`:nonproperty` (`\p{...}`).
+    Property
+    /// `:posixclass` (`[:alpha:]`) / `:nonposixclass` (`[:^alpha:]`).
+    PosixClass { negated: bool }
+    /// `:backref` (`\1`, `\k<n>`, `\g<n>`, ...).
+    Backref
+    /// `:anchor` (`^`, `$`, `\A`, `\b`, ...).
+    Anchor
+    /// `\K`
+    Keep
+    /// `.`
+    Dot
+    /// `:free_space` `:whitespace` (x mode).
+    WhiteSpace
+    /// `:free_space` `:comment` (x mode `# ...`).
+    Comment
+    Alternation
+    Alternative
+    Conditional
+    Condition
+    Branch
+    /// `[...]`; see [`Expr.negative`].
+    Set
+    /// `a-z` in a set (`CharacterSet.Range`).
+    Range
+    /// `&&` in a set and its sequences.
+    Intersection
+    IntersectedSeq
+}
+
+/// `Expression#type == :set` (sets and their range/intersection parts).
+pub fn Kind.set_type(move self_: Kind) -> bool {
+    match self_ {
+        Kind.Set | Kind.Range | Kind.Intersection => true
+        _ => false
+    }
+}
+
+/// `terminal?` in regexp_parser: no `expressions`.
+pub fn Kind.terminal(move self_: Kind) -> bool {
+    match self_ {
+        Kind.Literal | Kind.Escape | Kind.CharType | Kind.Property | Kind.PosixClass { .. } | Kind.Backref | Kind.Anchor | Kind.Keep | Kind.Dot | Kind.WhiteSpace | Kind.Comment | Kind.Condition => true
+        _ => false
+    }
+}
+
+/// `decorative?`: free space and `(?#...)`.
+pub fn Kind.decorative(move self_: Kind) -> bool {
+    match self_ {
+        Kind.WhiteSpace | Kind.Comment | Kind.GroupComment => true
+        _ => false
+    }
+}
+
+pub fn Kind.seq_op(move self_: Kind) -> bool {
+    match self_ {
+        Kind.Alternation | Kind.Intersection => true
+        _ => false
+    }
+}
+
+pub fn Kind.sequence(move self_: Kind) -> bool {
+    match self_ {
+        Kind.Alternative | Kind.Branch | Kind.IntersectedSeq => true
+        _ => false
+    }
+}
+
+/// Pushing into it raises.
+pub fn Kind.rejects_push(move self_: Kind) -> bool { self_.terminal() }
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Greedy
+    /// `??`, `*?`, `{n,m}?` (`reluctant?`/`lazy?`).
+    Reluctant
+    /// `?+`, `*+`, `++`.
+    Possessive
+}
+
+/// `Regexp::Expression.Quantifier`.
+pub struct Quantifier {
+    mode: Mode
+    min: i64
+    /// -1 for no upper bound.
+    max: i64
+    /// Its text (`+`, `{2,3}?`).
+    text: str
+    /// Byte range in the parsed text.
+    start: u64
+    end: u64
+    /// regexp_parser's `ts` (characters, lexer shift included).
+    ts: u64
+}
+
+pub fn Quantifier.from_text(text: [u8], start: u64, end: u64, ts: u64) -> Quantifier {
+    let t = std.text.from_utf8_lossy(text).clone()
+    let (min, max) = match text[0] {
+        '?' => (0i64, 1i64)
+        '*' => (0i64, -1i64)
+        '+' => (1i64, -1i64)
+        _ => {
+            let d1_end = 1 + count_while(text[1..], { b => rs.byte.is_ascii_digit(b) })
+            let close = std.slice.find_index(text, { b => b == '}' }) ?? text.len()
+            // `,?(\d*)\}`: the digits right before the `}`.
+            let d2_start = close - classify_ref_trailing(text[..close])
+            (to_int(text[1..d1_end]), if d2_start == close { -1 } else { to_int(text[d2_start..close]) })
+        }
+    }
+    let mode = match rs.seq.find(text[1..], { b => b == '?' || b == '+' }) {
+        .Some('?') => Mode.Reluctant
+        .Some('+') => Mode.Possessive
+        _ => Mode.Greedy
+    }
+    Quantifier { mode, min, max, text: t, start, end, ts }
+}
+
+/// One expression of the tree.
+pub struct Expr {
+    kind: Kind
+    /// Byte range in the parsed text, without the quantifier. For an
+    /// implicit group and for sequences, the span of their children.
+    start: u64
+    end: u64
+    /// regexp_parser's `ts` (characters, lexer shift included).
+    ts: u64
+    /// `expressions`, in order.
+    children: Vec<u64>
+    parent: Option<u64>
+    quantifier: Option<Quantifier>
+    /// A set's `negative?` (`[^...]`).
+    negative: bool
+    /// An implicit passive group (chained quantifiers).
+    implicit: bool
+    /// For a codepoint list split by the lexer, its text as the lexer
+    /// rebuilt it; otherwise `None` (the text is `start..end`).
+    synthetic_text: Option<Vec<u8>>
+}
+
+/// A parsed regexp. `exprs[0]` is the root.
+pub struct Tree {
+    exprs: Vec<Expr>
+}
+
+pub const Tree.ROOT: u64 = 0
+
+/// `each_expression`: every expression below the root, pre-order.
+pub fn Tree.each_expression(self_: Tree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = []
+    push_reversed(mut stack, self_.exprs[0].children)
+    while stack.try_pop() is .Some(i) {
+        out.push(i)
+        push_reversed(mut stack, self_.exprs[i].children)
+    }
+    out
+}
+
+priv fn push_reversed(mut stack: Vec<u64>, ids: [u64]) {
+    for k in 0..ids.len() { stack.push(ids[ids.len() - 1 - k]) }
+}
+
+/// Whether `id` sits inside a character set (an ancestor of type
+/// `:set`).
+pub fn Tree.within_set(self_: Tree, id: u64) -> bool {
+    let p = self_.exprs[id].parent
+    while p is .Some(i) {
+        if self_.exprs[i].kind.set_type() { return true }
+        p = self_.exprs[i].parent
+    }
+    false
+}
+
+/// The expression's `text` (bytes of the parsed text `src`).
+pub fn Tree.text(self_: Tree, src: [u8], id: u64) -> [u8] {
+    let e = self_.exprs[id]
+    match e.synthetic_text {
+        .Some(t) => t
+        .None => src[e.start..e.end]
+    }
+}
+
+/// Parses `src` (`options` has `x` iff `extended`); `None` where
+/// regexp_parser raises.
+pub fn parse(src: [u8], extended: bool) -> Option<Tree> {
+    let (sc, sc_cx) = Scanner.new(src, extended)
+    (match rs.res.ok(sc.run(sc_cx)) { .Some(t38_) => t38_, .None => return .None })
+    let toks = lex(src, sc.toks)
+    rs.res.ok(build(src, toks))
+}
+
+@derive(Copy, Eq)
+pub enum T {
+    Literal
+    Escape
+    CharType
+    Property
+    Posix(bool)
+    Backref
+    /// A relative back-reference or call whose effective number the
+    /// parser checks (`assign_effective_number`).
+    BackrefRel(i64)
+    Anchor
+    Keep
+    Dot
+    WhiteSpace
+    Comment
+    GroupComment
+    Alternation
+    Quantifier
+    Open(GroupKind)
+    OptionsSwitch
+    Close
+    CondOpen
+    Condition
+    CondSeparator
+    CondClose
+    SetOpen
+    SetClose
+    SetNegate
+    SetRange
+    SetIntersection
+}
+
+pub struct Tok {
+    t: T
+    start: u64
+    end: u64
+    ts: u64
+    synthetic: Option<Vec<u8>>
+}
+
+pub fn Tok.duplicate(self_: Tok) -> Tok { Tok { t: self_.t, start: self_.start, end: self_.end, ts: self_.ts, synthetic: self_.synthetic.clone() } }
+
+/// Ragel's `space`.
+pub fn is_space(c: u8) -> bool {
+    match c {
+        '\t' | '\n' | 0x0b | 0x0c | '\r' | ' ' => true
+        _ => false
+    }
+}
+
+pub fn is_nonprint(c: u8) -> bool {
+    match c {
+        k39_ if ((k39_ >= 0x01 && k39_ <= 0x1f) || k39_ == 0x7f) => true
+        _ => false
+    }
+}
+
+pub fn is_meta(c: u8) -> bool { rs.seq.contains(b".\\|{}()[]^$?*+", c) }
+
+/// Length of the well-formed (by the scanner's `utf8_multibyte`) UTF-8
+/// character at `i`, if a multi-byte one starts there.
+pub fn mb_len(s: [u8], i: u64) -> Option<u64> {
+    let n = match (match rs.seq.get(s, i) { .Some(t43_) => t43_, .None => return .None }) {
+        k40_ if (k40_ >= 0xc2 && k40_ <= 0xdf) => 2
+        k41_ if (k41_ >= 0xe0 && k41_ <= 0xef) => 3
+        k42_ if (k42_ >= 0xf0 && k42_ <= 0xf4) => 4
+        _ => return .None
+    }
+    let cont = (match rs.bytes.slice(s, i + 1, i + n) { .Some(t44_) => t44_, .None => return .None })
+    (if std.slice.all(cont, { c => (c >= 0x80 && c <= 0xbf) }) { Option.Some(n) } else { Option<u64>.None })
+}
+
+/// Byte length of the valid UTF-8 character at `i` (1 for ASCII).
+pub fn utf8_len(s: [u8], i: u64) -> Option<u64> {
+    let c = (match rs.seq.get(s, i) { .Some(t49_) => t49_, .None => return .None })
+    if c < 0x80 { return .Some(1) }
+    let n = match c {
+        k50_ if (k50_ >= 0xc2 && k50_ <= 0xdf) => 2
+        k51_ if (k51_ >= 0xe0 && k51_ <= 0xef) => 3
+        k52_ if (k52_ >= 0xf0 && k52_ <= 0xf4) => 4
+        _ => return .None
+    }
+    let t = (match rs.bytes.slice(s, i, i + n) { .Some(t53_) => t53_, .None => return .None })
+    (match rs.bytes.utf8(t) { .Some(_) => Option.Some(n), .None => Option<u64>.None })
+}
+
+/// The valid UTF-8 character at `i`, if any.
+pub fn char_at(s: [u8], i: u64) -> Option<u32> {
+    let n = (match utf8_len(s, i) { .Some(t54_) => t54_, .None => return .None })
+    ({
+        let o56_: Option<u32> = .None
+        for x55_ in rs.text.chars((match rs.bytes.utf8(s[i..i + n]) { .Some(t57_) => t57_, .None => return .None })) {
+            o56_ = .Some(x55_)
+            break
+        }
+        o56_
+    })
+}
+
+/// A token's text the scanner matches a Ruby regexp against: on invalid
+/// UTF-8 that raises `ArgumentError`.
+pub fn utf8(text: [u8]) -> Result<(), ()> {
+    if rs.bytes.utf8(text).is_some() { .Ok(()) } else { .Err(()) }
+}
+
+pub fn find(s: [u8], from_: u64, c: u8) -> Option<u64> {
+    (match std.slice.find_index((match rs.bytes.slice(s, from_, s.len()) { .Some(t65_) => t65_, .None => return .None }), { b => b == c }) { .Some(i) => Option.Some(i + from_), .None => Option<u64>.None })
+}
+
+/// Characters (as `String#length` counts them on UTF-8) in `s`.
+pub fn char_count(s: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        i += (utf8_len(s, i) ?? 1)
+        n += 1
+    }
+    n
+}
+
+/// What [Scanner] reads but never changes.
+@derive(Copy)
+pub struct ScannerCx {
+    s: [u8]
+}
+
+pub struct Scanner {
+    free_spacing: bool
+    /// `spacing_stack`: (free_spacing, group depth).
+    spacing: Vec<(bool, i64)>
+    group_depth: i64
+    set_depth: i64
+    cond_stack: Vec<i64>
+    captures: u64
+    /// `prev_token`: (its type is `:set`, its token is `:open`).
+    prev: (bool, bool)
+    /// Start of the pending literal run.
+    lit: Option<u64>
+    toks: Vec<Tok>
+}
+
+pub fn Scanner.new(s: [u8], extended: bool) -> (Scanner, ScannerCx) {
+    (Scanner { free_spacing: extended, spacing: [(extended, 0)], group_depth: 0, set_depth: 0, cond_stack: [], captures: 0, prev: (false, false), lit: Option<u64>.None, toks: [] }, ScannerCx { s })
+}
+
+pub fn Scanner.lit(mut self_: Scanner, self__cx: ScannerCx, p: u64) { if self_.lit.is_none() { self_.lit = Option.Some(p) } }
+
+pub fn Scanner.flush(mut self_: Scanner, self__cx: ScannerCx, at: u64) {
+    if rs.opt.take(mut self_.lit) is .Some(b) {
+        self_.push(self__cx, T.Literal, b, at)
+        self_.prev = (false, false)
+    }
+}
+
+pub fn Scanner.push(mut self_: Scanner, self__cx: ScannerCx, t: T, start: u64, end: u64) {
+    self_.toks.push(Tok { t, start, end, ts: 0, synthetic: Option<Vec<u8>>.None })
+}
+
+pub fn Scanner.emit(mut self_: Scanner, self__cx: ScannerCx, t: T, start: u64, end: u64) {
+    self_.flush(self__cx, start)
+    self_.push(self__cx, t, start, end)
+    let set = match t {
+        T.SetOpen | T.SetClose | T.SetNegate | T.SetRange | T.SetIntersection => true
+        _ => false
+    }
+    let open = match t {
+        T.SetOpen | T.CondOpen => true
+        _ => false
+    }
+    self_.prev = (set, open)
+}
+
+pub fn Scanner.run(mut self_: Scanner, self__cx: ScannerCx) -> Result<(), ()> {
+    let p: u64 = 0
+    while p < self__cx.s.len() {
+        p = if self_.set_depth > 0 {
+            self_.set_step(self__cx, p)?
+        } else {
+            self_.main_step(self__cx, p)?
+        }
+    }
+    if self_.group_depth > 0 || self_.set_depth > 0 { return .Err(()) }
+    self_.flush(self__cx, self__cx.s.len())
+    .Ok(())
+}
+
+pub fn Scanner.main_step(mut self_: Scanner, self__cx: ScannerCx, p: u64) -> Result<u64, ()> {
+    let s = self__cx.s
+    let c = s[p]
+    match c {
+        '.' => {
+            self_.emit(self__cx, T.Dot, p, p + 1)
+            .Ok(p + 1)
+        }
+        '^' | '$' => {
+            self_.emit(self__cx, T.Anchor, p, p + 1)
+            .Ok(p + 1)
+        }
+        '|' => {
+            if rs.seq.last(self_.cond_stack) == Option.Some(self_.group_depth) { self_.emit(self__cx, T.CondSeparator, p, p + 1) } else { self_.emit(self__cx, T.Alternation, p, p + 1) }
+            .Ok(p + 1)
+        }
+        '\\' => self_.main_backslash(self__cx, p)
+        ']' | '}' => {
+            self_.lit(self__cx, p)
+            .Ok(p + 1)
+        }
+        '[' => {
+            self_.set_depth += 1
+            self_.emit(self__cx, T.SetOpen, p, p + 1)
+            .Ok(p + 1)
+        }
+        '(' => self_.open_paren(self__cx, p)
+        ')' => self_.close_paren(self__cx, p)
+        '?' | '*' | '+' => {
+            let more = match (rs.seq.get(s, p + 1)) {
+                .Some('?' | '+') => true
+                _ => false
+            }
+            let e = p + 1 + (if more { 1u64 } else { 0u64 })
+            self_.emit(self__cx, T.Quantifier, p, e)
+            .Ok(e)
+        }
+        '{' => {
+            if interval(s, p) is .Some(e) {
+                self_.emit(self__cx, T.Quantifier, p, e)
+                .Ok(e)
+            } else {
+                self_.lit(self__cx, p)
+                .Ok(p + 1)
+            }
+        }
+        '#' => {
+            if self_.free_spacing {
+                let e = (match find(s, p, '\n') { .Some(i) => i + 1, .None => s.len() })
+                self_.emit(self__cx, T.Comment, p, e)
+                .Ok(e)
+            } else {
+                self_.lit(self__cx, p)
+                .Ok(p + 1)
+            }
+        }
+        0 => .Err(())
+        _ if is_space(c) || is_nonprint(c) => {
+            let sp = count_while(s[p..], { b => is_space(b) })
+            let np = count_while(s[p..], { b => is_nonprint(b) })
+            if np > sp {
+                self_.lit(self__cx, p)
+                .Ok(p + np)
+            } else {
+                if self_.free_spacing { self_.emit(self__cx, T.WhiteSpace, p, p + sp) } else { self_.lit(self__cx, p) }
+                .Ok(p + sp)
+            }
+        }
+        k74_ if (k74_ >= 0x20 && k74_ <= 0x7e) => {
+            self_.lit(self__cx, p)
+            .Ok(p + 1)
+        }
+        _ => {
+            let n = rs.opt.ok_or(mb_len(s, p), ())?
+            self_.lit(self__cx, p)
+            .Ok(p + n)
+        }
+    }
+}
+
+pub fn Scanner.open_paren(mut self_: Scanner, self__cx: ScannerCx, p: u64) -> Result<u64, ()> {
+    let s = self__cx.s
+    // `>group_opened` fires on the `(` whatever it turns out to open.
+    self_.group_depth += 1
+    if rs.seq.get(s, p + 1) != Option.Some('?') {
+        self_.captures += 1
+        self_.emit(self__cx, T.Open(GroupKind.Capture), p, p + 1)
+        return .Ok(p + 1)
+    }
+    let kind = match rs.seq.get(s, p + 2) {
+        .Some('(') => return self_.conditional(self__cx, p, p + 3)
+        .Some('#') => {
+            let q = rs.opt.ok_or(find(s, p + 3, ')'), ())?
+            self_.group_depth -= 1
+            self_.emit(self__cx, T.GroupComment, p, q + 1)
+            return .Ok(q + 1)
+        }
+        .Some(':') => open_paren_simple(GroupKind.Passive)
+        .Some('>') => open_paren_simple(GroupKind.Atomic)
+        .Some('~') => open_paren_simple(GroupKind.Absence)
+        .Some('=') => open_paren_simple(GroupKind.Lookahead)
+        .Some('!') => open_paren_simple(GroupKind.NegLookahead)
+        .Some(q) if (q is '<' | '\'') => {
+            let close = if q == '<' { '>' } else { '\'' }
+            match rs.seq.get(s, p + 3) {
+                .Some('=') if q == '<' => Option<(GroupKind, u64)>.Some((GroupKind.Lookbehind, 4))
+                .Some('!') if q == '<' => Option<(GroupKind, u64)>.Some((GroupKind.NegLookbehind, 4))
+                .None => return .Err(())
+                .Some(c) if c == close || rs.byte.is_ascii_digit(c) || c == '-' => { return .Err(()) }
+                .Some(_) => {
+                    let e = rs.opt.ok_or(find(s, p + 4, close), ())?
+                    utf8(s[p..=e])?
+                    self_.emit(self__cx, T.Open(GroupKind.Named), p, e + 1)
+                    return .Ok(e + 1)
+                }
+            }
+        }
+        .None | .Some(')') => return .Err(())
+        .Some(_) => return self_.options(self__cx, p)
+    }
+    let (k, n) = rs.opt.ok_or(kind, ())?
+    self_.emit(self__cx, T.Open(k), p, p + n)
+    .Ok(p + n)
+}
+
+/// `(?imx-imx)` / `(?imx-imx:`: `group_options` and `emit_options`.
+pub fn Scanner.options(mut self_: Scanner, self__cx: ScannerCx, p: u64) -> Result<u64, ()> {
+    let s = self__cx.s
+    let run_end = p + 2 + count_while(s[p + 2..], { b => !rs.seq.contains(b"!#'():<=>~", b) })
+    let colon = rs.seq.get(s, run_end) == Option.Some(':')
+    let body = s[p + 2..run_end]
+    if std.slice.any(body, { b => !rs.seq.contains(b"-mixdau", b) }) { return .Err(()) }
+    if std.slice.find_index(body, { b => b == '-' }) is .Some(dash) && std.slice.any(body[dash..], { b => rs.seq.contains(b"dau", b) }) { return .Err(()) }
+    let pos_end = (std.slice.find_index(body, { b => b == '-' }) ?? body.len())
+    if rs.seq.contains(body[..pos_end], 'x') { self_.free_spacing = true }
+    if rs.seq.rposition(body, { b => b == '-' }) is .Some(last_dash) && rs.seq.contains(body[last_dash..], 'x') { self_.free_spacing = false }
+    if colon {
+        self_.spacing.push((self_.free_spacing, self_.group_depth))
+        self_.emit(self__cx, T.Open(GroupKind.Options), p, run_end + 1)
+        .Ok(run_end + 1)
+    } else {
+        if self_.spacing.len() > 0 { self_.spacing[self_.spacing.len() - 1].0 = self_.free_spacing }
+        self_.emit(self__cx, T.OptionsSwitch, p, run_end)
+        .Ok(run_end)
+    }
+}
+
+/// `(?(` then the `conditional_expression` machine. The lexer merges
+/// the conditions into the `condition_open` token; when none
+/// follows, the parser gets `condition_open` itself and raises.
+pub fn Scanner.conditional(mut self_: Scanner, self__cx: ScannerCx, p: u64, q: u64) -> Result<u64, ()> {
+    let q = q
+    self_.cond_stack.push(self_.group_depth)
+    self_.emit(self__cx, T.CondOpen, p, q)
+    let start = q
+    let matched: bool = false
+    while group_lookup_close(self__cx.s, q) is .Some(e) {
+        utf8(self__cx.s[q..e - 1])?
+        if std.slice.all(self__cx.s[q..e - 1], { b => b == '0' }) { return .Err(()) }
+        matched = true
+        q = e
+    }
+    if !matched { return .Err(()) }
+    self_.emit(self__cx, T.Condition, start, q)
+    .Ok(q)
+}
+
+pub fn Scanner.close_paren(mut self_: Scanner, self__cx: ScannerCx, p: u64) -> Result<u64, ()> {
+    self_.group_depth -= 1
+    if rs.seq.last(self_.cond_stack) == Option.Some((self_.group_depth + 1)) {
+        self_.cond_stack.try_pop()
+        self_.emit(self__cx, T.CondClose, p, p + 1)
+    } else if self_.group_depth >= 0 {
+        if self_.spacing.len() > 1 && (match rs.seq.last(self_.spacing) { .Some(l) => Option.Some(l.1), .None => Option<i64>.None }) == Option.Some(self_.group_depth + 1) {
+            self_.spacing.try_pop()
+            self_.free_spacing = (match rs.seq.last(self_.spacing) { .Some(l) => l.0, .None => false })
+        }
+        self_.emit(self__cx, T.Close, p, p + 1)
+    } else { return .Err(()) }
+    .Ok(p + 1)
+}
+
+pub fn Scanner.main_backslash(mut self_: Scanner, self__cx: ScannerCx, p: u64) -> Result<u64, ()> {
+    let s = self__cx.s
+    match rs.seq.get(s, p + 1) {
+        .None => .Err(())
+        .Some('K') => {
+            self_.emit(self__cx, T.Keep, p, p + 2)
+            .Ok(p + 2)
+        }
+        .Some('A' | 'b' | 'B' | 'z' | 'Z' | 'G') => {
+            self_.emit(self__cx, T.Anchor, p, p + 2)
+            .Ok(p + 2)
+        }
+        .Some(k) if (k is 'k' | 'g') => {
+            if ref_body(s, p + 2) is .Some(e) {
+                utf8(s[p..e])?
+                let text = s[p..e]
+                let t = if k == 'k' {
+                    classify_ref(text)?
+                } else {
+                    classify_call(text)?
+                }
+                self_.emit(self__cx, t, p, e)
+                .Ok(e)
+            } else { self_.escape(self__cx, p + 1) }
+        }
+        .Some(_) => self_.escape(self__cx, p + 1)
+    }
+}
+
+/// The `escape_sequence` machine at `q`, just after the backslash.
+pub fn Scanner.escape(mut self_: Scanner, self__cx: ScannerCx, q: u64) -> Result<u64, ()> {
+    let s = self__cx.s
+    let c = rs.opt.ok_or(rs.seq.get(s, q), ())?
+    let t = T.Escape
+    let end = match c {
+        k102_ if (k102_ >= '1' && k102_ <= '9') => {
+            let e = q + count_while(s[q..], { b => rs.byte.is_ascii_digit(b) })
+            let digits = s[q..e]
+            let value: u64 = 0
+            for b in digits { value = value.saturating_mul(10).saturating_add((b - '0').to_u64()) }
+            if digits.len() == 1 || value <= self_.captures { t = T.Backref } else if !std.slice.all(digits, { b => (b >= '0' && b <= '7') }) {
+                // `\` + first digit, then the rest as a literal.
+                self_.emit(self__cx, T.Escape, q - 1, q + 1)
+                self_.emit(self__cx, T.Literal, q + 1, e)
+                self_.prev = (false, false)
+                return .Ok(e)
+            }
+            e
+        }
+        '0' => {
+            q + count_while(s[q..std.num.min(q + 3, s.len())], { b => (b >= '0' && b <= '7') })
+        }
+        _ if is_meta(c) => q + 1
+        'a' | 'b' | 'e' | 'f' | 'n' | 'r' | 't' | 'v' => q + 1
+        'u' => codepoint(s, q)?
+        'x' => {
+            if !(match rs.seq.get(s, q + 1) { .Some(x119_) => rs.byte.is_ascii_hexdigit(x119_), .None => false }) { return .Err(()) }
+            q + 2 + (if (match rs.seq.get(s, q + 2) { .Some(x120_) => rs.byte.is_ascii_hexdigit(x120_), .None => false }) { 1u64 } else { 0u64 })
+        }
+        'c' => self_.meta_control(self__cx, q, control_tail(s, q + 1)?)?
+        'C' => {
+            if rs.seq.get(s, q + 1) != Option.Some('-') { return .Err(()) }
+            self_.meta_control(self__cx, q, control_tail(s, q + 2)?)?
+        }
+        'M' => {
+            if rs.seq.get(s, q + 1) != Option.Some('-') { return .Err(()) }
+            self_.meta_control(self__cx, q, meta_tail(s, q + 2)?)?
+        }
+        'd' | 'D' | 'h' | 'H' | 's' | 'S' | 'w' | 'W' | 'R' | 'X' => {
+            t = T.CharType
+            q + 1
+        }
+        'p' | 'P' => {
+            let e = property(s, q)?
+            if e > q + 1 { t = T.Property }
+            e
+        }
+        _ => q + (mb_len(s, q) ?? 1)
+    }
+    self_.emit(self__cx, t, q - 1, end)
+    .Ok(end)
+}
+
+/// `emit_meta_control_sequence` checks the last byte of the whole
+/// pattern (`data.last`, signed), not of the sequence.
+pub fn Scanner.meta_control(self_: Scanner, self__cx: ScannerCx, start: u64, end: u64) -> Result<u64, ()> {
+    if (match rs.seq.last(self__cx.s) { .Some(b) => b >= 0x80, .None => false }) { return .Err(()) }
+    // The parser then matches the token's text against a regexp.
+    utf8(self__cx.s[start..end])?
+    .Ok(end)
+}
+
+pub fn Scanner.set_step(mut self_: Scanner, self__cx: ScannerCx, p: u64) -> Result<u64, ()> {
+    let s = self__cx.s
+    match s[p] {
+        ']' => {
+            self_.set_depth -= 1
+            self_.emit(self__cx, T.SetClose, p, p + 1)
+            .Ok(p + 1)
+        }
+        '-' => {
+            if rs.seq.get(s, p + 1) == Option.Some(']') {
+                self_.emit(self__cx, T.Literal, p, p + 1)
+                self_.set_depth -= 1
+                self_.emit(self__cx, T.SetClose, p + 1, p + 2)
+                .Ok(p + 2)
+            } else if rs.bytes.slice(s, p + 1, p + 3) == Option.Some(b"&&") {
+                self_.emit(self__cx, T.Literal, p, p + 1)
+                self_.emit(self__cx, T.SetIntersection, p + 1, p + 3)
+                .Ok(p + 3)
+            } else {
+                if self_.prev.0 { self_.emit(self__cx, T.Literal, p, p + 1) } else { self_.emit(self__cx, T.SetRange, p, p + 1) }
+                .Ok(p + 1)
+            }
+        }
+        '^' => {
+            if self_.prev.1 { self_.emit(self__cx, T.SetNegate, p, p + 1) } else { self_.emit(self__cx, T.Literal, p, p + 1) }
+            .Ok(p + 1)
+        }
+        '&' if rs.seq.get(s, p + 1) == Option.Some('&') => {
+            self_.emit(self__cx, T.SetIntersection, p, p + 2)
+            .Ok(p + 2)
+        }
+        '\\' => self_.set_escape(self__cx, p + 1)
+        '[' => {
+            if posix_class(s, p) is .Some(e) {
+                let name = s[p + 2..e - 2]
+                let negated = rs.seq.first(name) == Option.Some('^')
+                if negated { name = name[1..] }
+                if !rs.seq.contains(POSIX_CLASSES, name) { return .Err(()) }
+                self_.emit(self__cx, T.Posix(negated), p, e)
+                .Ok(e)
+            } else {
+                self_.set_depth += 1
+                self_.emit(self__cx, T.SetOpen, p, p + 1)
+                .Ok(p + 1)
+            }
+        }
+        _ => {
+            let e = p + (mb_len(s, p) ?? 1)
+            self_.emit(self__cx, T.Literal, p, e)
+            .Ok(e)
+        }
+    }
+}
+
+/// The `set_escape_sequence` machine at `q`, just after the backslash.
+pub fn Scanner.set_escape(mut self_: Scanner, self__cx: ScannerCx, q: u64) -> Result<u64, ()> {
+    let s = self__cx.s
+    let c = rs.opt.ok_or(rs.seq.get(s, q), ())?
+    if (c >= '0' && c <= '7') {
+        let n = count_while(s[q..std.num.min(q + 3, s.len())], { b => (b >= '0' && b <= '7') })
+        self_.emit(self__cx, T.Escape, q - 1, q + n)
+        return .Ok(q + n)
+    }
+    if rs.seq.contains(b"\\[]abefnrtvpPCMcuxdDhHsSwW", c) { return self_.escape(self__cx, q) }
+    let e = q + (mb_len(s, q) ?? 1)
+    self_.emit(self__cx, T.Escape, q - 1, e)
+    .Ok(e)
+}
+
+pub const POSIX_CLASSES: [[u8]; 14] = [b"alnum", b"alpha", b"ascii", b"blank", b"cntrl", b"digit", b"graph", b"lower", b"print", b"punct", b"space", b"upper", b"word", b"xdigit"]
+
+/// `quantifier_interval` at the `{` at `p`: its end.
+pub fn interval(s: [u8], p: u64) -> Option<u64> {
+    let d1 = interval_digits(s, p + 1)
+    let i = p + 1 + d1
+    if rs.seq.get(s, i) == Option.Some('}') {
+        return (if (d1 > 0) { Option.Some(i + 1) } else { Option<u64>.None })
+    }
+    if rs.seq.get(s, i) != Option.Some(',') { return .None }
+    let d2 = interval_digits(s, i + 1)
+    i += 1 + d2
+    if rs.seq.get(s, i) != Option.Some('}') || (d1 == 0 && d2 == 0) { return .None }
+    .Some(i + 1 + (if rs.seq.get(s, i + 1) == Option.Some('?') { 1u64 } else { 0u64 }))
+}
+
+/// `group_lookup . ')'` at `q` (inside a conditional): its end.
+pub fn group_lookup_close(s: [u8], q: u64) -> Option<u64> {
+    let e = match (match rs.seq.get(s, q) { .Some(t146_) => t146_, .None => return .None }) {
+        open if (open is '<' | '\'') => {
+            let close = if open == '<' { '>' } else { '\'' }
+            let r = (match find(s, q + 1, close) { .Some(t141_) => t141_, .None => return .None })
+            let id = s[q + 1..r]
+            let bad_first: [u8] = if open == '<' { b"!=0123456789-" } else { b"0123456789-" }
+            if (match rs.seq.first(id) { .Some(c) => rs.seq.contains(bad_first, c), .None => false }) { return .None }
+            r + 1
+        }
+        k142_ if (k142_ == '-' || (k142_ >= '0' && k142_ <= '9')) => {
+            let start = q + (if s[q] == '-' { 1u64 } else { 0u64 })
+            let n = count_while(s[start..], { b => rs.byte.is_ascii_digit(b) })
+            if n == 0 { return .None }
+            start + n
+        }
+        _ => return .None
+    }
+    (if (rs.seq.get(s, e) == Option.Some(')')) { Option.Some(e + 1) } else { Option<u64>.None })
+}
+
+/// `group_ref_body` at `r` (after `\k` or `\g`): its end.
+pub fn ref_body(s: [u8], r: u64) -> Option<u64> {
+    let open = (match rs.seq.get(s, r) { .Some(t147_) => t147_, .None => return .None })
+    let (close, bad_first): (u8, [u8]) = match open {
+        '<' => ('>', b"!=0123456789->")
+        '\'' => ('\'', b"0123456789-'")
+        _ => return .None
+    }
+    let t = (match find(s, r + 1, close) { .Some(t148_) => t148_, .None => return .None })
+    let id = s[r + 1..t]
+    let ok = id.is_empty() || !rs.seq.contains(bad_first, id[0]) || number_level(id)
+    (if ok { Option.Some(t + 1) } else { Option<u64>.None })
+}
+
+/// `-?[0-9]+([+-][0-9]+)?`, the whole of `id`.
+pub fn number_level(id: [u8]) -> bool {
+    let i = (if rs.seq.first(id) == Option.Some('-') { 1u64 } else { 0u64 })
+    let n = count_while(id[i..], { b => rs.byte.is_ascii_digit(b) })
+    if n == 0 { return false }
+    i += n
+    if i == id.len() { return true }
+    if !match (id[i]) {
+        '+' | '-' => true
+        _ => false
+    } { return false }
+    let m = count_while(id[i + 1..], { b => rs.byte.is_ascii_digit(b) })
+    m > 0 && i + 1 + m == id.len()
+}
+
+/// Digits with at least one non-zero (`0*[1-9]\d*`), the whole of `d`.
+pub fn nonzero_digits(d: [u8]) -> bool {
+    !d.is_empty() && std.slice.all(d, { b => rs.byte.is_ascii_digit(b) }) && std.slice.any(d, { b => b != '0' })
+}
+
+pub fn to_int(d: [u8]) -> i64 {
+    let a: i64 = 0
+    for b in d { a = a.saturating_mul(10).saturating_add((b - '0').to_i64()) }
+    a
+}
+
+/// The bodies the scanner's `/^\\k(.)...['>]$/` regexps can see in a
+/// `\k<...>`/`\g<...>` token `text`: Ruby's `$` also matches before a
+/// newline, so each `'` or `>` that ends a line ends a candidate body.
+/// (`^` is taken at the start of the text only.)
+pub fn ref_bodies(text: [u8]) -> Vec<[u8]> {
+    let out: Vec<[u8]> = []
+    for j in 4..text.len() {
+        if (text[j] == '\'' || text[j] == '>') && (j + 1 == text.len() || text[j + 1] == '\n') { out.push(text[3..j]) }
+    }
+    out
+}
+
+/// The scanner's `\k<...>` classification.
+pub fn classify_ref(text: [u8]) -> Result<T, ()> {
+    let bodies = ref_bodies(text)
+    // name_ref
+    if bodies.any({ b => classify_ref_first_ok(b) && !std.slice.any(b[1..], { c => c == '+' || c == '-' }) }) { return .Ok(T.Backref) }
+    // number_ref
+    if bodies.any({ b => nonzero_digits(b) }) { return .Ok(T.Backref) }
+    // number_rel_ref
+    for b in bodies {
+        if rs.seq.first(b) == .Some('-') && nonzero_digits(b[1..]) { return .Ok(T.BackrefRel(-to_int(b[1..]))) }
+    }
+    // name_recursion_ref
+    for b in bodies {
+        let digits = classify_ref_trailing(b)
+        if classify_ref_first_ok(b) && digits > 0 && b.len() >= digits + 2 {
+            let sign = b.len() - digits - 1
+            if (b[sign] == '+' || b[sign] == '-') && !std.slice.any(b[1..sign], { c => c == '\n' }) { return .Ok(T.Backref) }
+        }
+    }
+    // number_recursion_ref
+    for b in bodies {
+        let digits = classify_ref_trailing(b)
+        if digits == 0 || b.len() <= digits { continue }
+        let sign = b.len() - digits - 1
+        let neg = rs.seq.first(b) == Option.Some('-')
+        let lead = (rs.bytes.slice(b, (if neg { 1u64 } else { 0u64 }), sign) ?? b"")
+        if match (b[sign]) {
+            '+' | '-' => true
+            _ => false
+        } && nonzero_digits(lead) {
+            return .Ok(if neg { T.BackrefRel(-to_int(lead)) } else { T.Backref })
+        }
+    }
+    .Err(())
+}
+
+/// The scanner's `\g<...>` classification.
+pub fn classify_call(text: [u8]) -> Result<T, ()> {
+    let bodies = ref_bodies(text)
+    // name_call
+    for b in bodies {
+        if b.len() > 0 && !rs.byte.is_ascii_digit(b[0]) && b[0] != '+' && b[0] != '-' && !std.slice.any(b[1..], { c => c == '\n' }) { return .Ok(T.Backref) }
+    }
+    // number_call
+    if bodies.any({ b => b == b"0" || nonzero_digits(b) }) { return .Ok(T.Backref) }
+    // number_rel_call (anchored at the start only)
+    let body = text[3..]
+    if rs.seq.first(body) is .Some(sign) && (sign is '+' | '-') {
+        let rest = body[1..]
+        let zeros = count_while(rest, { b => b == '0' })
+        if (match rs.seq.get(rest, zeros) { .Some(b) => (b >= '1' && b <= '9'), .None => false }) {
+            // `text[/-?\d+/]`: the sign only counts when it is `-`.
+            let n = count_while(rest, { b => rs.byte.is_ascii_digit(b) })
+            let v = to_int(rest[..n])
+            return .Ok(T.BackrefRel(if sign == '-' { -v } else { v }))
+        }
+    }
+    .Err(())
+}
+
+/// `codepoint_sequence` at the `u` at `q` (`$eof`: any end of input
+/// inside it raises).
+pub fn codepoint(s: [u8], q: u64) -> Result<u64, ()> {
+    if rs.seq.get(s, q + 1) == Option.Some('{') {
+        let r = q + 2
+        loop {
+            let n = count_while(s[std.num.min(r, s.len())..], { b => rs.byte.is_ascii_hexdigit(b) })
+            if n == 0 || n > 6 { return .Err(()) }
+            r += n
+            match rs.seq.get(s, r) {
+                .Some('}') => return .Ok(r + 1)
+                .Some(c) if is_space(c) => { r += 1 }
+                _ => return .Err(())
+            }
+        }
+    }
+    let ok = (match rs.bytes.slice(s, q + 1, q + 5) { .Some(d) => std.slice.all(d, { x198_ => rs.byte.is_ascii_hexdigit(x198_) }), .None => false })
+    if ok { .Ok(q + 5) } else { .Err(()) }
+}
+
+/// `\?` `any` at `r`, raising when the input ends while the sequence
+/// could still continue (`$eof`).
+pub fn backslash_any(s: [u8], r: u64) -> Result<u64, ()> {
+    match rs.seq.get(s, r) {
+        .None => .Err(())
+        .Some('\\') => { if r + 1 < s.len() { .Ok(r + 2) } else { .Err(()) } }
+        .Some(_) => .Ok(r + 1)
+    }
+}
+
+/// `control_sequence` after its `c` / `C-`: `(\M-)? \? any`.
+pub fn control_tail(s: [u8], r: u64) -> Result<u64, ()> {
+    match rs.seq.get(s, r) {
+        .None => .Err(())
+        .Some('\\') => match rs.seq.get(s, r + 1) {
+            .None => .Err(())
+            .Some('M') => match rs.seq.get(s, r + 2) {
+                .None => .Err(())
+                .Some('-') => backslash_any(s, r + 3)
+                .Some(_) => .Ok(r + 2)
+            }
+            .Some(_) => .Ok(r + 2)
+        }
+        .Some(_) => .Ok(r + 1)
+    }
+}
+
+/// `meta_sequence` after its `M-`: `(\ (c | C-))? \? any`.
+pub fn meta_tail(s: [u8], r: u64) -> Result<u64, ()> {
+    match rs.seq.get(s, r) {
+        .None => .Err(())
+        .Some('\\') => match rs.seq.get(s, r + 1) {
+            .None => .Err(())
+            .Some('c') => backslash_any(s, r + 2)
+            .Some('C') => match rs.seq.get(s, r + 2) {
+                .None => .Err(())
+                .Some('-') => backslash_any(s, r + 3)
+                .Some(_) => .Ok(r + 2)
+            }
+            .Some(_) => .Ok(r + 2)
+        }
+        .Some(_) => .Ok(r + 1)
+    }
+}
+
+/// The `unicode_property` machine at the `p`/`P` at `q`.
+pub fn property(s: [u8], q: u64) -> Result<u64, ()> {
+    if rs.seq.get(s, q + 1) != Option.Some('{') { return .Ok(q + 1) }
+    let r = q + 2
+    if rs.seq.get(s, r) == Option.Some('^') { r += 1 }
+    let body_start = r
+    while rs.seq.get(s, r) is .Some(c) {
+        if rs.byte.is_ascii_alphanumeric(c) || is_space(c) || match c {
+            '_' | '-' | '.' | '=' => true
+            _ => false
+        } { r += 1 } else { break }
+    }
+    match rs.seq.get(s, r) {
+        .None => .Err(())
+        .Some('}') if r > body_start => {
+            let name: Vec<u8> = ({
+                let o200_: Vec<u8> = []
+                for q202_ in s[q + 2..r] {
+                    let b = q202_
+                    if !(!(b == '^' || b == '_' || b == '-' || is_space(b))) { continue }
+                    let x201_ = q202_
+                    let x199_ = rs.byte.to_ascii_lowercase(x201_)
+                    o200_.push(x199_)
+                }
+                o200_
+            })
+            if std.slice.any(rs.text.split_whitespace(PROPERTIES), { p => rs.text.bytes(p) == name }) { .Ok(r + 1) } else { .Err(()) }
+        }
+        .Some(_) => .Ok(q + 1)
+    }
+}
+
+/// `class_posix` at the `[` at `p` (inside a set): its end.
+pub fn posix_class(s: [u8], p: u64) -> Option<u64> {
+    if rs.seq.get(s, p + 1) != Option.Some(':') { return .None }
+    let start = p + 2
+    if rs.seq.get(s, start) == Option.Some('^') { start += 1 }
+    let stop = start + (match std.slice.find_index(s[std.num.min(start, s.len())..], { b => b == '[' || b == ']' }) { .Some(t205_) => t205_, .None => return .None })
+    // `[^\[\]]*` may take the `^` back, so the closing `:` only has to
+    // follow the opening `[:`.
+    (if (s[stop] == ']' && stop >= p + 3 && s[stop - 1] == ':') { Option.Some(stop + 1) } else { Option<u64>.None })
+}
+
+pub fn lex(src: [u8], move toks: Vec<Tok>) -> Vec<Tok> {
+    let out: Vec<Tok> = Vec.with_capacity(toks.len())
+    let shift: u64 = 0
+    let chars: u64 = 0
+    let at: u64 = 0
+    for tok in toks {
+        chars += char_count(src[at..tok.start])
+        at = tok.start
+        let ts = chars
+        if tok.t == T.Quantifier && !out.is_empty() {
+            let last = out[out.len() - 1].duplicate()
+            if last.t == T.Literal {
+                // `break_literal_run`: the last character on its own.
+                let text = src[last.start..last.end]
+                let i: u64 = 0
+                let lastc: u64 = 0
+                while i < text.len() {
+                    lastc = i
+                    i += (utf8_len(text, i) ?? 1)
+                }
+                if lastc > 0 {
+                    let lead_chars = char_count(text[..lastc])
+                    out.try_pop()
+                    out.push(Tok { end: last.start + lastc, ..last.duplicate() })
+                    out.push(Tok { start: last.start + lastc, ts: last.ts + lead_chars, ..move last })
+                }
+            } else if last.t == T.Escape && src[last.start..last.end].starts_with(b"\\u{") && last.synthetic.is_none() {
+                // `break_codepoint_list`: the last codepoint on its own,
+                // and every later token 3 characters further.
+                let text = src[last.start..last.end]
+                if rs.seq.rposition(text, { b => b == ' ' }) is .Some(sp) && sp > 0 {
+                    let lead = text[..sp].to_vec()
+                    lead.push('}')
+                    let tail = b"\\u{".to_vec()
+                    rs.bytes.extend(mut tail, text[sp + 1..])
+                    out.try_pop()
+                    out.push(Tok { end: last.start + sp, synthetic: Option<Vec<u8>>.Some(move lead), ..last.duplicate() })
+                    out.push(Tok { start: last.start + sp + 1, ts: last.ts + sp + 1, synthetic: Option<Vec<u8>>.Some(move tail), ..move last })
+                    shift += 3
+                }
+            }
+        }
+        let owned = tok.duplicate()
+        owned.ts = ts + shift
+        out.push(move owned)
+    }
+    out
+}
+
+/// What [Builder] reads but never changes.
+@derive(Copy)
+pub struct BuilderCx {
+    src: [u8]
+}
+
+pub struct Builder {
+    ex: Vec<Expr>
+    nesting: Vec<u64>
+    node: u64
+    conds: Vec<u64>
+    captures: i64
+}
+
+pub fn Builder.add(mut self_: Builder, self__cx: BuilderCx, kind: Kind, tok: Tok) -> u64 {
+    self_.ex.push(Expr { kind, start: tok.start, end: tok.end, ts: tok.ts, children: [], parent: Option<u64>.None, quantifier: Option<Quantifier>.None, negative: false, implicit: false, synthetic_text: tok.synthetic.clone() })
+    self_.ex.len() - 1
+}
+
+pub fn Builder.k(self_: Builder, self__cx: BuilderCx, i: u64) -> Kind { self_.ex[i].kind }
+
+/// `Subexpression#<<` (plain).
+pub fn Builder.append(mut self_: Builder, self__cx: BuilderCx, to: u64, e: u64) {
+    self_.ex[to].children.push(e)
+    self_.ex[e].parent = Option.Some(to)
+}
+
+/// `node << exp`, with each class's override.
+pub fn Builder.push(mut self_: Builder, self__cx: BuilderCx, to: u64, e: u64) -> Result<(), ()> {
+    let k = self_.k(self__cx, to)
+    if k.seq_op() || k == Kind.Conditional {
+        let last = rs.opt.ok_or(rs.seq.last(self_.ex[to].children), ())?
+        return self_.push(self__cx, last, e)
+    }
+    if k.rejects_push() || (k == Kind.Range && self_.ex[to].children.len() == 2) { return .Err(()) }
+    self_.append(self__cx, to, e)
+    .Ok(())
+}
+
+pub fn Builder.nest(mut self_: Builder, self__cx: BuilderCx, e: u64) -> Result<(), ()> {
+    self_.nesting.push(e)
+    self_.push(self__cx, self_.node, e)?
+    self_.node = e
+    .Ok(())
+}
+
+/// `decrease_nesting`; returns the node it closed.
+pub fn Builder.decrease(mut self_: Builder, self__cx: BuilderCx) -> Result<u64, ()> {
+    while (match rs.seq.last(self_.nesting) { .Some(n) => self_.k(self__cx, n).seq_op(), .None => false }) {
+        self_.nesting.try_pop()
+        self_.node = rs.opt.ok_or(rs.seq.last(self_.nesting), ())?
+    }
+    rs.opt.ok_or(self_.nesting.try_pop(), ())?
+    let closed = self_.node
+    self_.node = rs.opt.ok_or(rs.seq.last(self_.nesting), ())?
+    if rs.seq.last(self_.ex[self_.node].children) is .Some(l) && self_.k(self__cx, l).seq_op() { self_.node = l }
+    .Ok(closed)
+}
+
+pub fn Builder.sequence_operation(mut self_: Builder, self__cx: BuilderCx, op: Kind, seq: Kind, tok: Tok) -> Result<(), ()> {
+    if self_.k(self__cx, self_.node) != op {
+        let o = self_.add(self__cx, op, tok)
+        let sq = self_.add(self__cx, seq, tok)
+        self_.append(self__cx, o, sq)
+        let moved = std.mem.take(mut self_.ex[self_.node].children)
+        for e in moved {
+            self_.push(self__cx, sq, e)?
+        }
+        self_.nest(self__cx, o)?
+    }
+    let sq = self_.add(self__cx, seq, tok)
+    self_.append(self__cx, self_.node, sq)
+    .Ok(())
+}
+
+pub fn Builder.extract_target(self_: Builder, self__cx: BuilderCx, n: u64) -> Result<u64, ()> {
+    let t = rs.opt.ok_or(({
+        let o220_: Option<u64> = .None
+        let v222_ = self_.ex[n].children
+        for i221_ in 0..v222_.len() {
+            let x219_ = v222_[v222_.len() - 1 - i221_]
+            let e = x219_
+            if (!self_.k(self__cx, e).decorative()) {
+                o220_ = .Some(x219_)
+                break
+            }
+        }
+        o220_
+    }), ())?
+    if self_.k(self__cx, t).sequence() { self_.extract_target(self__cx, t) } else { .Ok(t) }
+}
+
+pub fn Builder.quantifier(mut self_: Builder, self__cx: BuilderCx, tok: Tok) -> Result<(), ()> {
+    let t = self_.extract_target(self__cx, self_.node)?
+    if self_.ex[t].quantifier.is_some() {
+        let tp = rs.opt.ok_or(self_.ex[t].parent, ())?
+        let g = self_.add(self__cx, Kind.Group(GroupKind.Passive), tok)
+        self_.ex[g].implicit = true
+        self_.ex[g].ts = self_.ex[t].ts
+        self_.ex[g].parent = Option.Some(tp)
+        self_.append(self__cx, g, t)
+        for e in mut self_.ex[tp].children { if e == t { e = g } }
+        t = g
+    }
+    if self_.k(self__cx, t) == Kind.OptionsSwitch { return .Err(()) }
+    self_.ex[t].quantifier = Option.Some(Quantifier.from_text(self__cx.src[tok.start..tok.end], tok.start, tok.end, tok.ts))
+    .Ok(())
+}
+
+pub fn Builder.add_branch(mut self_: Builder, self__cx: BuilderCx, c: u64, tok: Tok) -> Result<(), ()> {
+    let branches = self_.ex[c].children.count({ e => self_.k(self__cx, e).sequence() })
+    if branches == 2 { return .Err(()) }
+    let b = self_.add(self__cx, Kind.Branch, tok)
+    self_.append(self__cx, c, b)
+    .Ok(())
+}
+
+pub fn Builder.leaf(mut self_: Builder, self__cx: BuilderCx, kind: Kind, tok: Tok) -> Result<(), ()> {
+    let e = self_.add(self__cx, kind, tok)
+    self_.push(self__cx, self_.node, e)
+}
+
+pub fn Builder.token(mut self_: Builder, self__cx: BuilderCx, tok: Tok) -> Result<(), ()> {
+    match tok.t {
+        T.Literal => self_.leaf(self__cx, Kind.Literal, tok)?
+        T.Escape => self_.leaf(self__cx, Kind.Escape, tok)?
+        T.CharType => self_.leaf(self__cx, Kind.CharType, tok)?
+        T.Property => self_.leaf(self__cx, Kind.Property, tok)?
+        T.Posix(n) => self_.leaf(self__cx, Kind.PosixClass { negated: n }, tok)?
+        T.Backref => self_.leaf(self__cx, Kind.Backref, tok)?
+        T.Anchor => self_.leaf(self__cx, Kind.Anchor, tok)?
+        T.Keep => self_.leaf(self__cx, Kind.Keep, tok)?
+        T.Dot => self_.leaf(self__cx, Kind.Dot, tok)?
+        T.WhiteSpace => self_.leaf(self__cx, Kind.WhiteSpace, tok)?
+        T.Comment => self_.leaf(self__cx, Kind.Comment, tok)?
+        T.GroupComment => self_.leaf(self__cx, Kind.GroupComment, tok)?
+        T.BackrefRel(n) => {
+            // `n` is at least `-i64.MAX` and the capture count is never negative.
+            if n.saturating_add(self_.captures) + (if n < 0 { 1i64 } else { 0i64 }) <= 0 { return .Err(()) }
+            self_.leaf(self__cx, Kind.Backref, tok)?
+        }
+        T.Alternation => {
+            self_.sequence_operation(self__cx, Kind.Alternation, Kind.Alternative, tok)?
+        }
+        T.Quantifier => self_.quantifier(self__cx, tok)?
+        T.Open(kind) => {
+            if kind.capturing() { self_.captures += 1 }
+            let g = self_.add(self__cx, Kind.Group(kind), tok)
+            self_.nest(self__cx, g)?
+        }
+        T.OptionsSwitch => {
+            let g = self_.add(self__cx, Kind.OptionsSwitch, tok)
+            self_.nest(self__cx, g)?
+        }
+        T.Close => {
+            let closed = self_.decrease(self__cx)?
+            self_.ex[closed].end = tok.end
+        }
+        T.CondOpen => {
+            let c = self_.add(self__cx, Kind.Conditional, tok)
+            self_.conds.push(c)
+            self_.nest(self__cx, c)?
+        }
+        T.Condition => {
+            let c = rs.opt.ok_or(rs.seq.last(self_.conds), ())?
+            if std.slice.find_index(self_.ex[c].children, { e => self_.k(self__cx, e) == Kind.Condition }) is .Some(i) { let _ = (self_.ex[c].children.remove(i) ?? 0) }
+            let cond = self_.add(self__cx, Kind.Condition, tok)
+            self_.ex[cond].parent = Option.Some(c)
+            self_.ex[c].children.insert(0, cond) ?? ()
+            self_.add_branch(self__cx, c, tok)?
+        }
+        T.CondSeparator => {
+            let c = rs.opt.ok_or(rs.seq.last(self_.conds), ())?
+            self_.add_branch(self__cx, c, tok)?
+            self_.node = rs.opt.ok_or(({
+                let o256_: Option<u64> = .None
+                let v258_ = self_.ex[c].children
+                for i257_ in 0..v258_.len() {
+                    let x255_ = v258_[v258_.len() - 1 - i257_]
+                    let e = x255_
+                    if (self_.k(self__cx, e).sequence()) {
+                        o256_ = .Some(x255_)
+                        break
+                    }
+                }
+                o256_
+            }), ())?
+        }
+        T.CondClose => {
+            self_.conds.try_pop()
+            let closed = self_.decrease(self__cx)?
+            self_.ex[closed].end = tok.end
+            self_.node = match rs.seq.last(self_.conds) {
+                .Some(c) => c
+                .None => rs.opt.ok_or(rs.seq.last(self_.nesting), ())?
+            }
+        }
+        T.SetOpen => {
+            let st = self_.add(self__cx, Kind.Set, tok)
+            self_.nest(self__cx, st)?
+        }
+        T.SetClose => {
+            let closed = self_.decrease(self__cx)?
+            if self_.k(self__cx, closed) != Kind.Set { return .Err(()) }
+            self_.ex[closed].end = tok.end
+        }
+        T.SetNegate => {
+            if self_.k(self__cx, self_.node) != Kind.Set { return .Err(()) }
+            self_.ex[self_.node].negative = true
+        }
+        T.SetRange => {
+            let scope_ = match rs.seq.last(self_.ex[self_.node].children) {
+                .Some(l) if self_.k(self__cx, l) == Kind.IntersectedSeq => l
+                _ => self_.node
+            }
+            let start = rs.opt.ok_or(self_.ex[scope_].children.try_pop(), ())?
+            let r = self_.add(self__cx, Kind.Range, tok)
+            self_.ex[r].start = self_.ex[start].start
+            self_.ex[r].ts = self_.ex[start].ts
+            self_.append(self__cx, r, start)
+            self_.nest(self__cx, r)?
+        }
+        T.SetIntersection => {
+            self_.sequence_operation(self__cx, Kind.Intersection, Kind.IntersectedSeq, tok)?
+        }
+    }
+    // `close_completed_character_set_range`
+    if self_.k(self__cx, self_.node) == Kind.Range && self_.ex[self_.node].children.len() == 2 {
+        let r = self_.node
+        self_.decrease(self__cx)?
+        let last = self_.ex[r].children[1]
+        self_.ex[r].end = self_.ex[last].end
+    }
+    .Ok(())
+}
+
+pub fn build(src: [u8], toks: [Tok]) -> Result<Tree, ()> {
+    let root_tok = Tok { t: T.Literal, start: 0, end: src.len(), ts: 0, synthetic: Option<Vec<u8>>.None }
+    let (b, b_cx) = (Builder { ex: [], nesting: [], node: 0, conds: [], captures: 0 }, BuilderCx { src })
+    let root = b.add(b_cx, Kind.Root, root_tok)
+    b.nesting.push(root)
+    b.node = root
+    for tok in toks {
+        b.token(b_cx, tok)?
+    }
+    // Spans of the containers that have no token of their own.
+    let n = b.ex.len()
+    for i268_ in 0..(n - (0)) {
+        let i = n - 1 - i268_
+        let k = b.ex[i].kind
+        if (k.seq_op() || k.sequence() || b.ex[i].implicit) && rs.seq.first(b.ex[i].children) is .Some(f) && rs.seq.last(b.ex[i].children) is .Some(l) {
+            b.ex[i].start = b.ex[f].start
+            b.ex[i].ts = b.ex[f].ts
+            b.ex[i].end = (match b.ex[l].quantifier { .Some(q) => q.end, .None => b.ex[l].end })
+        }
+    }
+    .Ok(Tree { exprs: b.ex })
+}
+
+/// The normalized property names regexp_parser 2.13.4 knows
+/// (`SHORT_PROP_MAP`/`LONG_PROP_MAP` keys) whose token the current
+/// syntax implements.
+pub const PROPERTIES: str = "adlam adlm age=1.1 age=10.0 age=11.0 age=12.0 age=12.1 age=13.0 age=14.0 age=15.0 age=2.0 age=2.1 age=3.0 age=3.1 age=3.2 age=4.0 age=4.1 age=5.0 age=5.1 age=5.2 age=6.0 age=6.1 age=6.2 age=6.3 age=7.0 age=8.0 age=9.0 aghb ahex ahom alnum alpha alphabetic anatolianhieroglyphs any arab arabic armenian armi armn ascii asciihexdigit assigned avestan avst bali balinese bamu bamum bass bassavah batak batk beng bengali bhaiksuki bhks bidic bidicontrol blank bopo bopomofo brah brahmi brai braille bugi buginese buhd buhid c cakm canadianaboriginal cans cari carian cased casedletter caseignorable caucasianalbanian cc cf chakma cham changeswhencasefolded changeswhencasemapped changeswhenlowercased changeswhentitlecased changeswhenuppercased cher cherokee chorasmian chrs ci closepunctuation cn cntrl co combiningmark common connectorpunctuation control copt coptic cpmn cprt cs cuneiform currencysymbol cwcf cwcm cwl cwt cwu cypriot cyprominoan cyrillic cyrl dash dashpunctuation decimalnumber defaultignorablecodepoint dep deprecated deseret deva devanagari di dia diacritic diak digit divesakuru dogr dogra dsrt dupl duployan ebase ecomp egyp egyptianhieroglyphs elba elbasan elym elymaic emod emoji emojicomponent emojimodifier emojimodifierbase emojipresentation enclosingmark epres ethi ethiopic ext extendedpictographic extender extpict finalpunctuation format geor georgian glag glagolitic gong gonm goth gothic gran grantha graph graphemebase graphemeclusterbreak=control graphemeclusterbreak=cr graphemeclusterbreak=extend graphemeclusterbreak=l graphemeclusterbreak=lf graphemeclusterbreak=lv graphemeclusterbreak=lvt graphemeclusterbreak=prepend graphemeclusterbreak=regionalindicator graphemeclusterbreak=spacingmark graphemeclusterbreak=t graphemeclusterbreak=v graphemeclusterbreak=zwj graphemeextend graphemelink grbase greek grek grext grlink gujarati gujr gunjalagondi gurmukhi guru han hang hangul hani hanifirohingya hano hanunoo hatr hatran hebr hebrew hex hexdigit hira hiragana hluw hmng hmnp hung hyphen idc idcontinue ideo ideographic ids idsb idsbinaryoperator idst idstart idstrinaryoperator imperialaramaic inadlam inaegeannumbers inahom inalchemicalsymbols inalphabeticpresentationforms inanatolianhieroglyphs inancientgreekmusicalnotation inancientgreeknumbers inancientsymbols inarabic inarabicextendeda inarabicextendedb inarabicextendedc inarabicmathematicalalphabeticsymbols inarabicpresentationformsa inarabicpresentationformsb inarabicsupplement inarmenian inarrows inavestan inbalinese inbamum inbamumsupplement inbasiclatin inbassavah inbatak inbengali inbhaiksuki inblockelements inbopomofo inbopomofoextended inboxdrawing inbrahmi inbraillepatterns inbuginese inbuhid inbyzantinemusicalsymbols incarian incaucasianalbanian inchakma incham incherokee incherokeesupplement inchesssymbols inchorasmian incjkcompatibility incjkcompatibilityforms incjkcompatibilityideographs incjkcompatibilityideographssupplement incjkradicalssupplement incjkstrokes incjksymbolsandpunctuation incjkunifiedideographs incjkunifiedideographsextensiona incjkunifiedideographsextensionb incjkunifiedideographsextensionc incjkunifiedideographsextensiond incjkunifiedideographsextensione incjkunifiedideographsextensionf incjkunifiedideographsextensiong incjkunifiedideographsextensionh incombiningdiacriticalmarks incombiningdiacriticalmarksextended incombiningdiacriticalmarksforsymbols incombiningdiacriticalmarkssupplement incombininghalfmarks incommonindicnumberforms incontrolpictures incoptic incopticepactnumbers incountingrodnumerals incuneiform incuneiformnumbersandpunctuation incurrencysymbols incypriotsyllabary incyprominoan incyrillic incyrillicextendeda incyrillicextendedb incyrillicextendedc incyrillicextendedd incyrillicsupplement indeseret indevanagari indevanagariextended indevanagariextendeda indingbats indivesakuru indogra indominotiles induployan inearlydynasticcuneiform inegyptianhieroglyphformatcontrols inegyptianhieroglyphs inelbasan inelymaic inemoticons inenclosedalphanumerics inenclosedalphanumericsupplement inenclosedcjklettersandmonths inenclosedideographicsupplement inethiopic inethiopicextended inethiopicextendeda inethiopicextendedb inethiopicsupplement ingeneralpunctuation ingeometricshapes ingeometricshapesextended ingeorgian ingeorgianextended ingeorgiansupplement inglagolitic inglagoliticsupplement ingothic ingrantha ingreekandcoptic ingreekextended ingujarati ingunjalagondi ingurmukhi inhalfwidthandfullwidthforms inhangulcompatibilityjamo inhanguljamo inhanguljamoextendeda inhanguljamoextendedb inhangulsyllables inhanifirohingya inhanunoo inhatran inhebrew inherited inhighprivateusesurrogates inhighsurrogates inhiragana inideographicdescriptioncharacters inideographicsymbolsandpunctuation inimperialaramaic inindicsiyaqnumbers ininscriptionalpahlavi ininscriptionalparthian inipaextensions initialpunctuation injavanese inkaithi inkaktoviknumerals inkanaextendeda inkanaextendedb inkanasupplement inkanbun inkangxiradicals inkannada inkatakana inkatakanaphoneticextensions inkawi inkayahli inkharoshthi inkhitansmallscript inkhmer inkhmersymbols inkhojki inkhudawadi inlao inlatin1supplement inlatinextendeda inlatinextendedadditional inlatinextendedb inlatinextendedc inlatinextendedd inlatinextendede inlatinextendedf inlatinextendedg inlepcha inletterlikesymbols inlimbu inlineara inlinearbideograms inlinearbsyllabary inlisu inlisusupplement inlowsurrogates inlycian inlydian inmahajani inmahjongtiles inmakasar inmalayalam inmandaic inmanichaean inmarchen inmasaramgondi inmathematicalalphanumericsymbols inmathematicaloperators inmayannumerals inmedefaidrin inmeeteimayek inmeeteimayekextensions inmendekikakui inmeroiticcursive inmeroitichieroglyphs inmiao inmiscellaneousmathematicalsymbolsa inmiscellaneousmathematicalsymbolsb inmiscellaneoussymbols inmiscellaneoussymbolsandarrows inmiscellaneoussymbolsandpictographs inmiscellaneoustechnical inmodi inmodifiertoneletters inmongolian inmongoliansupplement inmro inmultani inmusicalsymbols inmyanmar inmyanmarextendeda inmyanmarextendedb innabataean innagmundari innandinagari innewa innewtailue innko innoblock innumberforms innushu innyiakengpuachuehmong inogham inolchiki inoldhungarian inolditalic inoldnortharabian inoldpermic inoldpersian inoldsogdian inoldsoutharabian inoldturkic inolduyghur inopticalcharacterrecognition inoriya inornamentaldingbats inosage inosmanya inottomansiyaqnumbers inpahawhhmong inpalmyrene inpaucinhau inphagspa inphaistosdisc inphoenician inphoneticextensions inphoneticextensionssupplement inplayingcards inprivateusearea inpsalterpahlavi inrejang inruminumeralsymbols inrunic insamaritan insaurashtra inscriptionalpahlavi inscriptionalparthian insharada inshavian inshorthandformatcontrols insiddham insinhala insinhalaarchaicnumbers insmallformvariants insmallkanaextension insogdian insorasompeng insoyombo inspacingmodifierletters inspecials insundanese insundanesesupplement insuperscriptsandsubscripts insupplementalarrowsa insupplementalarrowsb insupplementalarrowsc insupplementalmathematicaloperators insupplementalpunctuation insupplementalsymbolsandpictographs insupplementaryprivateuseareaa insupplementaryprivateuseareab insuttonsignwriting insylotinagri insymbolsandpictographsextendeda insymbolsforlegacycomputing insyriac insyriacsupplement intagalog intagbanwa intags intaile intaitham intaiviet intaixuanjingsymbols intakri intamil intamilsupplement intangsa intangut intangutcomponents intangutsupplement intelugu inthaana inthai intibetan intifinagh intirhuta intoto intransportandmapsymbols inugaritic inunifiedcanadianaboriginalsyllabics inunifiedcanadianaboriginalsyllabicsextended inunifiedcanadianaboriginalsyllabicsextendeda invai invariationselectors invariationselectorssupplement invedicextensions inverticalforms invithkuqi inwancho inwarangciti inyezidi inyijinghexagramsymbols inyiradicals inyisyllables inzanabazarsquare inznamennymusicalnotation ital java javanese joinc joincontrol kaithi kali kana kannada katakana kawi kayahli khar kharoshthi khitansmallscript khmer khmr khoj khojki khudawadi kits knda kthi l lana lao laoo latin latn lc lepc lepcha letter letternumber limb limbu lina linb lineara linearb lineseparator lisu ll lm lo loe logicalorderexception lower lowercase lowercaseletter lt lu lyci lycian lydi lydian m mahajani mahj maka makasar malayalam mand mandaic mani manichaean marc marchen mark masaramgondi math mathsymbol mc me medefaidrin medf meeteimayek mend mendekikakui merc mero meroiticcursive meroitichieroglyphs miao mlym mn modi modifierletter modifiersymbol mong mongolian mro mroo mtei mult multani myanmar mymr n nabataean nagm nagmundari nand nandinagari narb nbat nchar nd newa newtailue nko nkoo nl no noncharactercodepoint nonspacingmark nshu number nushu nyiakengpuachuehmong oalpha odi ogam ogham ogrext oidc oids olchiki olck oldhungarian olditalic oldnortharabian oldpermic oldpersian oldsogdian oldsoutharabian oldturkic olduyghur olower omath openpunctuation oriya orkh orya osage osge osma osmanya other otheralphabetic otherdefaultignorablecodepoint othergraphemeextend otheridcontinue otheridstart otherletter otherlowercase othermath othernumber otherpunctuation othersymbol otheruppercase ougr oupper p pahawhhmong palm palmyrene paragraphseparator patsyn patternsyntax patternwhitespace patws pauc paucinhau pc pcm pd pe perm pf phag phagspa phli phlp phnx phoenician pi plrd po prependedconcatenationmark print privateuse prti ps psalterpahlavi punct punctuation qaac qaai qmark quotationmark radical regionalindicator rejang ri rjng rohg runic runr s samaritan samr sarb saur saurashtra sc sd sentenceterminal separator sgnw sharada shavian shaw shrd sidd siddham signwriting sind sinh sinhala sk sm so softdotted sogd sogdian sogo sora sorasompeng soyo soyombo space spaceseparator spacingmark sterm sund sundanese surrogate sylo sylotinagri symbol syrc syriac tagalog tagb tagbanwa taile taitham taiviet takr takri tale talu tamil taml tang tangsa tangut tavt telu telugu term terminalpunctuation tfng tglg thaa thaana thai tibetan tibt tifinagh tirh tirhuta titlecaseletter tnsa toto ugar ugaritic uideo unassigned unifiedideograph unknown upper uppercase uppercaseletter vai vaii variationselector vith vithkuqi vs wancho wara warangciti wcho whitespace word wspace xdigit xidc xidcontinue xids xidstart xpeo xposixpunct xsux yezi yezidi yi yiii z zanabazarsquare zanb zinh zl zp zs zyyy zzzz "
+
+pub fn open_paren_simple(k: GroupKind) -> Option<(GroupKind, u64)> { Option.Some((k, 3)) }
+
+pub fn interval_digits(s: [u8], i: u64) -> u64 {
+    if i <= s.len() { count_while(s[i..], { b => rs.byte.is_ascii_digit(b) }) } else { 0 }
+}
+
+pub fn classify_ref_first_ok(body: [u8]) -> bool {
+    (match rs.seq.first(body) { .Some(c) => !rs.byte.is_ascii_digit(c) && c != '-', .None => false })
+}
+
+pub fn classify_ref_trailing(body: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < body.len() && rs.byte.is_ascii_digit(body[body.len() - 1 - n]) { n += 1 }
+    n
+}
+
+/// The length of the run at the start of `s` that passes a test.
+pub fn count_while(s: [u8], pred: (u8) -> bool) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && pred(s[n]) { n += 1 }
+    n
+}

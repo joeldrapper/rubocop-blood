@@ -1,0 +1,549 @@
+namespace rn.cops.lint_format_parameter_mismatch
+
+pub const COP_NAME: str = "Lint/FormatParameterMismatch"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintFormatParameterMismatch), notes: "0 diffs: spec corpus, 10 real-repo runs (own/default config), and ~7.6k offenses from fuzzed format strings (Ruby 3.3 and 3.4/Prism engine); no options. Reproduces upstream's NoMethodError (`\"..\".%` without arguments) and Array#max ArgumentError (numbered sequences with `%%`)." }
+
+pub const MSG_INVALID: str = "Format string is invalid because formatting sequence types (numbered, named or unnumbered) are mixed."
+
+@derive(Copy)
+pub struct FormatParameterMismatch {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn FormatParameterMismatch.name(self_: FormatParameterMismatch) -> str from {} { COP_NAME }
+
+pub fn FormatParameterMismatch.configure(self_: FormatParameterMismatch, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintFormatParameterMismatchCfg(Box.new(Cfg {})))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { file })
+    for (_, node) in file.nodes().calls() {
+        if !node.is_safe_navigation() && match (node.name().as_slice()) {
+            k0_ if (k0_ == b"format" || k0_ == b"sprintf" || k0_ == b"%") => true
+            _ => false
+        } { w.on_send(w_cx, node) }
+    }
+    w.offenses
+}
+
+/// One `FormatSequence`, as far as this cop reads it.
+pub struct Sequence {
+    /// `match[0]`.
+    source: str
+    /// `name` is set (a `<name>` or `{name}` group took part).
+    named: bool
+    /// `type == '%'` (`%%`).
+    percent: bool
+}
+
+/// An arbitrary-size non-negative integer as normalized decimal digits
+/// (`String#to_i` of `\d+`).
+@derive(Eq)
+pub struct Num {
+    f0: str
+}
+
+pub fn Num.from_digits(d: str) -> Num {
+    let t = rs.text.trim_start_matches(d, "0")
+    Num { f0: if t.is_empty() { "0" } else { t.to_owned() } }
+}
+
+pub fn Num.from_usize(n: u64) -> Num { Num { f0: "${n}" } }
+
+pub fn Num.is_zero(self_: Num) -> bool { self_.f0 == "0" }
+
+pub fn Num.cmp_num(self_: Num, o: Num) -> Ordering {
+    match self_.f0.len().cmp(o.f0.len()) {
+        .Equal => self_.f0.cmp(o.f0)
+        other => other
+    }
+}
+
+/// `rb_cmperr`'s view of the value: a Fixnum is inspected, a Bignum
+/// shows its class.
+pub fn Num.cmperr_name(self_: Num) -> str {
+    match rs.text.parse_u64(self_.f0) {
+        .Ok(v) if v < (1u64 << 62) => self_.f0.clone()
+        _ => "Integer"
+    }
+}
+
+/// `FormatSequence#arity`.
+pub fn Sequence.arity(self_: Sequence) -> u64 {
+    let n: u64 = 1
+    for i in 0..self_.source.len() {
+        if self_.source.byte(i) == '*' { n += 1 }
+    }
+    n
+}
+
+/// `FormatSequence#max_digit_dollar_num`: the largest `\d+` scanned
+/// as `\d+\$`.
+pub fn Sequence.max_digit_dollar_num(self_: Sequence) -> Option<Num> {
+    let b = rs.text.bytes(self_.source)
+    let best: Option<Num> = Option<Num>.None
+    let i: u64 = 0
+    while i < b.len() {
+        if !rs.byte.is_ascii_digit(b[i]) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < b.len() && rs.byte.is_ascii_digit(b[i]) { i += 1 }
+        if i < b.len() && b[i] == '$' {
+            let n = Num.from_digits(self_.source[start..i])
+            let greater = match best {
+                .Some(m) => n.cmp_num(m) == .Greater
+                .None => true
+            }
+            if greater { best = .Some(move n) }
+            i += 1
+        }
+    }
+    best
+}
+
+/// `FormatString#format_sequences`: `source.scan(SEQUENCE)`.
+pub fn format_sequences(source: str) -> Vec<Sequence> {
+    let s = rs.text.bytes(source)
+    let out: Vec<Sequence> = []
+    let p: u64 = 0
+    while p < s.len() {
+        if s[p] == '%' && sequence_at(s, p) is .Some((end, named, percent)) {
+            out.push(Sequence { source: source[p..end].clone(), named, percent })
+            p = end
+            continue
+        }
+        p += 1
+    }
+    out
+}
+
+pub fn push_unique(mut v: Vec<(u64, bool)>, st: (u64, bool)) { if !v.contains(st) { v.push(st) } }
+
+/// `(?<arg_number>\d+)\$`: `\d+` is greedy and only its longest run can be
+/// followed by `$`.
+pub fn digit_dollar(s: [u8], p: u64) -> Option<u64> {
+    let q = p
+    while q < s.len() && rs.byte.is_ascii_digit(s[q]) { q += 1 }
+    (if (q > p && rs.seq.get(s, q) == Option.Some('$')) { Option.Some(q + 1) } else { Option<u64>.None })
+}
+
+/// `FLAG = /[ #0+-]|#{DIGIT_DOLLAR}/`.
+pub fn flag(s: [u8], p: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    if match (rs.seq.get(s, p)) {
+        .Some(' ' | '#' | '0' | '+' | '-') => true
+        _ => false
+    } { v.push(p + 1) }
+    if digit_dollar(s, p) is .Some(e) && !v.contains(e) { v.push(e) }
+    v
+}
+
+/// `FLAG*` (greedy) from each state of `from`, in priority order.
+pub fn flags_star(s: [u8], from_: [(u64, bool)]) -> Vec<(u64, bool)> {
+    // A state seen before has already pushed itself and everything after
+    // it, so revisiting it (another way to reach it) adds nothing.
+    let seen: Vec<(u64, bool)> = []
+    let out: Vec<(u64, bool)> = []
+    for st in from_ { go_flags_star(s, st, mut seen, mut out) }
+    out
+}
+
+/// `NUMBER = /\d+|#{NUMBER_ARG}|#{INTERPOLATION}/`.
+pub fn number(s: [u8], p: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    match rs.seq.get(s, p) {
+        .Some(c) if rs.byte.is_ascii_digit(c) => {
+            let q = p
+            while q < s.len() && rs.byte.is_ascii_digit(s[q]) { q += 1 }
+            // Longest first.
+            for i in 0..(q - p) { v.push(q - i) }
+        }
+        .Some('*') => {
+            if digit_dollar(s, p + 1) is .Some(e) { v.push(e) }
+            v.push(p + 1)
+        }
+        .Some('#') if rs.seq.get(s, p + 1) == Option.Some('{') => {
+            for k in (p + 2)..s.len() {
+                if s[k] == '\n' { break }
+                if s[k] == '}' { v.push(k + 1) }
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
+/// `WIDTH?` from each state.
+pub fn opt_width(s: [u8], from_: [(u64, bool)]) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for (p, n) in from_ {
+        for e in number(s, p) { push_unique(mut out, (e, n)) }
+        push_unique(mut out, (p, n))
+    }
+    out
+}
+
+/// `PRECISION = /\.(?<precision>#{NUMBER}?)/`.
+pub fn precision(s: [u8], p: u64) -> Vec<u64> {
+    if rs.seq.get(s, p) != Option.Some('.') { return [] }
+    let v = number(s, p + 1)
+    v.push(p + 1)
+    v
+}
+
+/// `PRECISION?` from each state.
+pub fn opt_precision(s: [u8], from_: [(u64, bool)]) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for (p, n) in from_ {
+        for e in precision(s, p) { push_unique(mut out, (e, n)) }
+        push_unique(mut out, (p, n))
+    }
+    out
+}
+
+/// `\w+` (ASCII) followed by `close`.
+pub fn word_then(s: [u8], p: u64, close: u8) -> Option<u64> {
+    let q = p
+    while q < s.len() && (rs.byte.is_ascii_alphanumeric(s[q]) || s[q] == '_') { q += 1 }
+    (if (q > p && rs.seq.get(s, q) == Option.Some(close)) { Option.Some(q + 1) } else { Option<u64>.None })
+}
+
+/// `NAME = /<(?<name>\w+)>/`.
+pub fn name(s: [u8], p: u64) -> Option<u64> {
+    if rs.seq.get(s, p) != Option.Some('<') { return .None }
+    word_then(s, p + 1, '>')
+}
+
+/// `NAME` from each state (required).
+pub fn req_name(s: [u8], from_: [(u64, bool)]) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for (p, _) in from_ {
+        if name(s, p) is .Some(e) { push_unique(mut out, (e, true)) }
+    }
+    out
+}
+
+/// `NAME?` from each state.
+pub fn opt_name(s: [u8], from_: [(u64, bool)]) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for (p, n) in from_ {
+        if name(s, p) is .Some(e) { push_unique(mut out, (e, true)) }
+        push_unique(mut out, (p, n))
+    }
+    out
+}
+
+/// `TYPE = /(?<type>[bBdiouxXeEfgGaAcps])/`.
+pub fn is_type(s: [u8], p: u64) -> bool {
+    (match rs.seq.get(s, p) { .Some(c) => rs.seq.contains(b"bBdiouxXeEfgGaAcps", c), .None => false })
+}
+
+/// `TEMPLATE_NAME = /(?<!\#)\{(?<name>\w+)\}/`.
+pub fn template_name(s: [u8], p: u64) -> Option<u64> {
+    if rs.seq.get(s, p) != Option.Some('{') || (p > 0 && s[p - 1] == '#') { return .None }
+    word_then(s, p + 1, '}')
+}
+
+/// `SEQUENCE` at `p` (a `%`): the match end, whether `name` is set and
+/// whether it is `%%`.
+pub fn sequence_at(s: [u8], p: u64) -> Option<(u64, bool, bool)> {
+    if rs.seq.get(s, p + 1) == Option.Some('%') { return .Some((p + 2, false, true)) }
+    for f in flags_star(s, [(p + 1, false)]) {
+        let f = [f]
+        // WIDTH? PRECISION? NAME?
+        let alt1 = opt_name(s, opt_precision(s, opt_width(s, f)))
+        if sequence_at_typed(s, move alt1) is .Some(m) { return .Some(m) }
+        // WIDTH? NAME PRECISION?
+        let alt2 = opt_precision(s, req_name(s, opt_width(s, f)))
+        if sequence_at_typed(s, move alt2) is .Some(m) { return .Some(m) }
+        // NAME (?<more_flags>FLAG*) WIDTH? PRECISION?
+        let alt3 = opt_precision(s, opt_width(s, flags_star(s, req_name(s, f))))
+        if sequence_at_typed(s, move alt3) is .Some(m) { return .Some(m) }
+        // WIDTH? PRECISION? TEMPLATE_NAME
+        for (q, _) in opt_precision(s, opt_width(s, f)) {
+            if template_name(s, q) is .Some(e) { return .Some((e, true, false)) }
+        }
+    }
+    .None
+}
+
+/// `FormatString#valid?`: numbered, named and unnumbered sequences are not
+/// mixed.
+pub fn valid(seqs: [Sequence]) -> bool {
+    let kinds: Vec<u8> = []
+    for q9_ in seqs {
+        let s = q9_
+        if !(!s.percent) { continue }
+        let seq = q9_
+        let k = if seq.named { 0 } else if seq.max_digit_dollar_num().is_some() { 1 } else { 2 }
+        if !kinds.contains(k) { kinds.push(k) }
+    }
+    kinds.len() <= 1
+}
+
+/// `FormatString#max_digit_dollar_num` (`Array#max` of the sequences'):
+/// `Err` with `Array#max`'s `ArgumentError` message when it compares `nil`
+/// with an Integer.
+pub fn max_digit_dollar_num(seqs: [Sequence]) -> Result<Option<Num>, str> {
+    if seqs.len() == 0 { return .Ok(.None) }
+    let max = seqs[0].max_digit_dollar_num()
+    for i in 1..seqs.len() {
+        match move seqs[i].max_digit_dollar_num() {
+            .None => {
+                if max.is_some() { return .Err("comparison of Integer with nil failed") }
+            }
+            .Some(b) => {
+                let greater = match max {
+                    .Some(a) => b.cmp_num(a) == .Greater
+                    .None => return .Err("comparison of NilClass with ${b.cmperr_name()} failed")
+                }
+                if greater { max = .Some(move b) }
+            }
+        }
+    }
+    .Ok(move max)
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn string_type(node: prism.Node) -> bool {
+    node.as_string_node().is_some() || node.as_interpolated_string_node().is_some() || node.as_source_file_node().is_some()
+}
+
+pub fn is_const(node: prism.Node) -> bool {
+    node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some()
+}
+
+/// The last segment's name of a constant (`loc.name`).
+pub fn const_name(node: prism.Node) -> Option<[u8]> {
+    if node.as_constant_read_node() is .Some(c) { return .Some(c.name().as_slice()) }
+    (match node.as_constant_path_node() { .Some(c) => (match c.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None }), .None => Option<[u8]>.None })
+}
+
+/// Whether Parser types a string-like literal `dstr`.
+pub fn parser_dstr(src: [u8], node: prism.Node) -> bool {
+    if node.as_interpolated_string_node().is_some() { return true }
+    let .Some(s) = node.as_string_node() else { return false }
+    let interpolating = match s.opening_loc() {
+        .None => return false
+        .Some(o) => {
+            let o = o.as_slice()
+            if o.starts_with(b"<<") || o == b"?" { return false }
+            !(o == b"'" || o.starts_with(b"%q"))
+        }
+    }
+    let content = s.content_loc()
+    let (begin, end) = (content.start(), content.end())
+    for i in begin..end {
+        if src[i] != '\n' || i + 1 >= end { continue }
+        if !interpolating { return true }
+        let j = i
+        if j > begin && src[j - 1] == '\r' { j -= 1 }
+        let backslashes: u64 = 0
+        while j > begin && src[j - 1] == '\\' {
+            backslashes += 1
+            j -= 1
+        }
+        if backslashes % 2 == 0 { return true }
+    }
+    false
+}
+
+pub struct Call {
+    call: prism.CallNode
+    receiver: Option<prism.Node>
+    args: Vec<prism.Node>
+}
+
+pub fn Call.method(self_: Call, m: [u8]) -> bool { self_.call.name().as_slice() == m }
+
+pub fn Call.first_arg(self_: Call) -> Option<prism.Node> { rs.seq.first(self_.args) }
+
+/// An upstream exception: its class and message.
+pub struct Raise {
+    f0: str
+    f1: str
+}
+
+pub fn Walker.source(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> str {
+    let loc = node.location()
+    self__cx.file.source.text(loc.start(), loc.end()).clone()
+}
+
+pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { rn.cops.Report } {
+    let c = Call { receiver: call.receiver(), args: rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()), call }
+    if self_.check(self__cx, c) is .Err(Raise { f0: class, f1: message }) {
+        let (line, column) = self__cx.file.source.line_index().line_col(c.call.location().start())
+        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class, message })
+    }
+}
+
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, c: Call) -> Result<(), Raise> {
+    if !(called_on_string(c) && (match self_.method_with_format_args(self__cx, c) { .Ok(t21_) => t21_, .Err(e_) => return .Err(e_) })) { return .Ok(()) }
+    let .Some(selector) = c.call.message_loc() else { return .Ok(()) }
+    let (begin, end) = (selector.start(), selector.end())
+    let fmt_node = if sprintf(c) || format(c) { c.first_arg() } else { c.receiver }
+    let .Some(fmt_node) = fmt_node else { return .Ok(()) }
+    if !valid(format_sequences(self_.source(self__cx, fmt_node))) {
+        self_.add(self__cx, begin, end, MSG_INVALID.clone())
+        return .Ok(())
+    }
+    if !(match self_.offending_node(self__cx, c) { .Ok(t22_) => t22_, .Err(e_) => return .Err(e_) }) { return .Ok(()) }
+    let (args, fields) = (match self_.count_matches(self__cx, c) { .Ok(t23_) => t23_, .Err(e_) => return .Err(e_) })
+    let method_name = if c.method(b"%") { "String#%".clone() } else { std.text.from_utf8_lossy(c.call.name().as_slice()).clone() }
+    let (.Some(args), .Some(fields)) = (args, fields) else { return .Ok(()) }
+    let msg = "Number of arguments (${args.f0}) to `${method_name}` doesn't match the number of fields (${fields.f0})."
+    self_.add(self__cx, begin, end, move msg)
+    .Ok(())
+}
+
+pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, move message: str) {
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, begin, end, Option<Vec<rn.offense.Edit>>.None))
+}
+
+pub fn Walker.method_with_format_args(self_: Walker, self__cx: WalkerCx, c: Call) -> Result<bool, Raise> {
+    .Ok(sprintf(c) || format(c) || (match self_.percent(self__cx, c) { .Ok(t26_) => t26_, .Err(e_) => return .Err(e_) }))
+}
+
+pub fn Walker.offending_node(self_: Walker, self__cx: WalkerCx, c: Call) -> Result<bool, Raise> {
+    if (match self_.splat_args(self__cx, c) { .Ok(t27_) => t27_, .Err(e_) => return .Err(e_) }) { return .Ok(false) }
+    let (args, fields) = (match self_.count_matches(self__cx, c) { .Ok(t28_) => t28_, .Err(e_) => return .Err(e_) })
+    let (.Some(args), .Some(fields)) = (args, fields) else { return .Ok(false) }
+    let first = rs.opt.unwrap(c.first_arg())
+    if fields.is_zero() && (parser_dstr(self__cx.file.source.raw, first) || first.as_array_node().is_some()) { return .Ok(false) }
+    .Ok(fields != args)
+}
+
+pub fn Walker.splat_args(self_: Walker, self__cx: WalkerCx, c: Call) -> Result<bool, Raise> {
+    if (match self_.percent(self__cx, c) { .Ok(t29_) => t29_, .Err(e_) => return .Err(e_) }) { return .Ok(false) }
+    .Ok(({
+        let o31_ = false
+        let n32_: u64 = 0
+        for x30_ in c.args {
+            n32_ += 1
+            if n32_ <= 1 { continue }
+            let a = x30_
+            if ((match a.as_splat_node() { .Some(s) => s.expression().is_some(), .None => false })) {
+                o31_ = true
+                break
+            }
+        }
+        o31_
+    }))
+}
+
+pub fn Walker.heredoc(self_: Walker, self__cx: WalkerCx, c: Call) -> Result<bool, Raise> {
+    let .Some(first) = c.first_arg() else {
+        return .Err(Raise { f0: "NoMethodError", f1: "undefined method `source' for nil" })
+    }
+    let start = first.location().start()
+    .Ok(self__cx.file.source.raw[start..].starts_with(b"<<"))
+}
+
+pub fn Walker.count_matches(self_: Walker, self__cx: WalkerCx, c: Call) -> Result<(Option<Num>, Option<Num>), Raise> {
+    if (sprintf(c) || format(c)) && !(match self_.heredoc(self__cx, c) { .Ok(t33_) => t33_, .Err(e_) => return .Err(e_) }) {
+        let first = rs.opt.unwrap(c.first_arg())
+        .Ok((Option.Some(Num.from_usize(c.args.len() - 1)), (match self_.expected_fields_count(self__cx, first) { .Ok(t34_) => t34_, .Err(e_) => return .Err(e_) })))
+    } else if (match self_.percent(self__cx, c) { .Ok(t35_) => t35_, .Err(e_) => return .Err(e_) }) && (match c.first_arg() { .Some(a) => a.as_array_node().is_some(), .None => false }) {
+        let arr = rs.opt.unwrap((match c.first_arg() { .Some(a) => a.as_array_node(), .None => Option<prism.ArrayNode>.None }))
+        let recv = rs.opt.unwrap(c.receiver)
+        .Ok((Option.Some(Num.from_usize(arr.elements().len())), (match self_.expected_fields_count(self__cx, recv) { .Ok(t36_) => t36_, .Err(e_) => return .Err(e_) })))
+    } else { .Ok((Option<Num>.None, Option<Num>.None)) }
+}
+
+pub fn Walker.expected_fields_count(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Result<Option<Num>, Raise> {
+    if !string_type(node) { return .Ok(Option<Num>.None) }
+    let seqs = format_sequences(self_.source(self__cx, node))
+    if seqs.any({ s => s.named }) { return .Ok(Option.Some(Num.from_usize(1))) }
+    let max = (match (match max_digit_dollar_num(seqs) { .Ok(v40_) => Result<Option<Num>, Raise>.Ok(v40_), .Err(m) => Result<Option<Num>, Raise>.Err(Raise { f0: "ArgumentError", f1: move m }) }) { .Ok(t39_) => t39_, .Err(e_) => return .Err(e_) })
+    if max is .Some(m) && !m.is_zero() { return .Ok(Option.Some(move m)) }
+    let sum: u64 = ({
+        let o42_: u64 = 0
+        for q44_ in seqs {
+            let s = q44_
+            if !(!s.percent) { continue }
+            let x43_ = q44_
+            let x41_ = x43_.arity()
+            o42_ += x41_
+        }
+        o42_
+    })
+    .Ok(Option.Some(Num.from_usize(sum)))
+}
+
+pub fn Walker.percent(self_: Walker, self__cx: WalkerCx, c: Call) -> Result<bool, Raise> {
+    if !c.method(b"%") { return .Ok(false) }
+    let recv_str = (match c.receiver { .Some(x45_) => string_type(x45_), .None => false })
+    let percent = recv_str || (match first_arg_array(c) { .Ok(t46_) => t46_, .Err(e_) => return .Err(e_) })
+    if percent && recv_str && (match self_.heredoc(self__cx, c) { .Ok(t47_) => t47_, .Err(e_) => return .Err(e_) }) { return .Ok(false) }
+    .Ok(percent)
+}
+
+/// `node.first_argument.array_type?` (raising on a missing argument).
+pub fn first_arg_array(c: Call) -> Result<bool, Raise> {
+    match c.first_arg() {
+        .Some(a) => .Ok(a.as_array_node().is_some())
+        .None => .Err(Raise { f0: "NoMethodError", f1: "undefined method `array_type?' for nil" })
+    }
+}
+
+/// `{(send {nil? const_type?} _ {str dstr} ...) (send {str dstr} ...)}`.
+pub fn called_on_string(c: Call) -> bool {
+    match c.receiver {
+        .None => (match c.first_arg() { .Some(x48_) => string_type(x48_), .None => false })
+        .Some(r) if is_const(r) => (match c.first_arg() { .Some(x49_) => string_type(x49_), .None => false })
+        .Some(r) => string_type(r)
+    }
+}
+
+/// `format_method?(name, node)`.
+pub fn format_method(name: [u8], c: Call) -> bool {
+    if c.receiver is .Some(r) && is_const(r) && const_name(r) != Option.Some(b"Kernel") { return false }
+    if !c.method(name) { return false }
+    c.args.len() > 1 && (match c.first_arg() { .Some(x50_) => string_type(x50_), .None => false })
+}
+
+pub fn format(c: Call) -> bool { format_method(b"format", c) }
+
+pub fn sprintf(c: Call) -> bool { format_method(b"sprintf", c) }
+
+// A state seen before has already pushed itself and everything after
+// it, so revisiting it (another way to reach it) adds nothing.
+pub fn go_flags_star(s: [u8], st: (u64, bool), mut seen: Vec<(u64, bool)>, mut out: Vec<(u64, bool)>) {
+    if seen.contains(st) { return }
+    seen.push(st)
+    for e in flag(s, st.0) { go_flags_star(s, (e, st.1), mut seen, mut out) }
+    push_unique(mut out, st)
+}
+
+pub fn sequence_at_typed(s: [u8], move states: Vec<(u64, bool)>) -> Option<(u64, bool, bool)> {
+    (match ({
+        let o8_: Option<(u64, bool)> = .None
+        for x7_ in states {
+            let (q, _) = x7_
+            if (is_type(s, q)) {
+                o8_ = .Some(x7_)
+                break
+            }
+        }
+        o8_
+    }) { .Some((q, n)) => Option.Some((q + 1, n, false)), .None => Option<(u64, bool, bool)>.None })
+}

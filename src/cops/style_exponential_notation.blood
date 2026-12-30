@@ -1,0 +1,333 @@
+namespace rn.cops.style_exponential_notation
+
+pub const COP_NAME: str = "Style/ExponentialNotation"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleExponentialNotation), notes: "0 diffs: spec corpus, src+default repos, all three styles, parser_whitequark/parser_prism, spaced/commented unary signs, CRLF/multibyte/heredoc scratch dirs; no correction upstream, -a/-A spec and full corpus 0 diffs" }
+
+@derive(Copy)
+pub struct ExponentialNotation {
+
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    Scientific
+    Engineering
+    Integral
+}
+
+pub fn Style.message(move self_: Style) -> str from {} {
+    match self_ {
+        Style.Scientific => "Use a mantissa >= 1 and < 10."
+        Style.Engineering => {
+            "Use an exponent divisible by 3 and a mantissa >= 0.1 and < 1000."
+        }
+        Style.Integral => "Use an integer as mantissa, without trailing zero."
+    }
+}
+
+@derive(Copy)
+pub struct Cfg {
+    style: Style
+    /// `parser_whitequark`: fold spaced unary signs as the Parser gem does.
+    parser_gem: bool
+}
+
+pub fn ExponentialNotation.name(self_: ExponentialNotation) -> str from {} { COP_NAME }
+
+pub fn ExponentialNotation.configure(self_: ExponentialNotation, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let name = match cop_config.str("EnforcedStyle") {
+        .Some(s) => s
+        .None => return .Err("unsupported EnforcedStyle")
+    }
+    let style = match name {
+        "scientific" => Style.Scientific
+        "engineering" => Style.Engineering
+        "integral" => Style.Integral
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    // `ConfigurableEnforcedStyle#style` raises for a style missing from
+    // `SupportedStyles`; let the bridge reproduce that.
+    if !cop_config.strings("SupportedStyles").any({ s => s == name }) { return .Err("EnforcedStyle ${name} not in SupportedStyles") }
+    let parser_gem = match config.parser_engine() {
+        "parser_whitequark" => true
+        "parser_prism" => false
+        other => return .Err("unsupported ParserEngine ${other}")
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleExponentialNotationCfg(Box.new(Cfg { style, parser_gem })))
+}
+
+/// Upstream has no correction, so there is nothing to keep in the bridge.
+pub fn ExponentialNotation.native_autocorrect(self_: ExponentialNotation) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { style: self_.style, parser_gem: self_.parser_gem, sign_starts: Map.new(), offenses: [] }, WalkerCx { src: file.source.raw, source: file.source })
+    let nodes = file.nodes()
+    let skip_until: u32 = 0
+    for id in nodes.ids_of_any([prism.Kind.FloatNode, prism.Kind.ImaginaryNode, prism.Kind.CallNode]) {
+        if id < skip_until { continue }
+        let node = nodes.node(id)
+        if node.as_float_node() is .Some(f) { w.on_float(w_cx, f) } else if node.as_imaginary_node().is_some() {
+            // A Parser `complex`, not a `float`; it has no other children.
+            skip_until = nodes.subtree(id).end
+        } else if node.as_call_node() is .Some(c) { w.on_unary(w_cx, c) }
+    }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    src: [u8]
+    source: view rn.source.SourceFile
+}
+
+pub struct Walker {
+    style: Style
+    parser_gem: bool
+    /// FloatNode start -> start of the spaced unary sign Parser folds in.
+    sign_starts: Map<u64, u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Whether `**` (Parser's `tPOW`) follows the number ending at `end`.
+pub fn Walker.pow_follows(self_: Walker, self__cx: WalkerCx, i: u64) -> bool {
+    let i = i
+    let s = self__cx.src
+    loop {
+        match rs.seq.get(s, i) {
+            .Some(' ' | '\t' | '\x0b' | '\x0c') => { i += 1 }
+            .Some('\\') if rs.seq.get(s, i + 1) == Option.Some('\n') => { i += 2 }
+            .Some('\\') if rs.seq.get(s, i + 1) == Option.Some('\r') && rs.seq.get(s, i + 2) == Option.Some('\n') => { i += 3 }
+            _ => break
+        }
+    }
+    s[std.num.min(i, s.len())..].starts_with(b"**")
+}
+
+/// `on_float`.
+pub fn Walker.on_float(mut self_: Walker, self__cx: WalkerCx, node: prism.FloatNode) {
+    let loc = node.location()
+    let float_start = loc.start()
+    let end = loc.end()
+    let begin = match self_.sign_starts.get_cloned(float_start) {
+        .Some(sign) => sign
+        .None if self_.parser_gem && match (self__cx.src[float_start]) {
+            '+' | '-' => true
+            _ => false
+        } && self_.pow_follows(self__cx, end) => { float_start + 1 }
+        .None => float_start
+    }
+    // Upstream's `Range#source`: transcoded to UTF-8 (a comment folded
+    // into the range may hold multibyte text), CRLF as LF.
+    let text = self__cx.source.text(begin, end)
+    if offense_in(text, self_.style) {
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, self_.style.message().clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+    }
+}
+
+/// A unary `-@`/`+@` call whose operand starts with a float that Parser
+/// lexes as `tUNARY_NUM`: records the sign's start for that float.
+pub fn Walker.on_unary(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
+    if !self_.parser_gem { return }
+    let name = call.name()
+    let name = name.as_slice()
+    if name != b"-@" && name != b"+@" { return }
+    if call.call_operator_loc().is_some() || call.arguments().is_some() { return }
+    let (.Some(msg), .Some(receiver)) = (call.message_loc(), call.receiver()) else { return }
+    let start = call.location().start()
+    if msg.start() != start || (receiver.location().start()) < (msg.end()) { return }
+    let .Some(float) = leftmost_float(receiver) else { return }
+    // An already signed float (`- -1e5`) keeps its own sign: Parser
+    // folds only the inner one.
+    let float_start = float.location().start()
+    if match (self__cx.src[float_start]) {
+        '+' | '-' => true
+        _ => false
+    } { return }
+    if self_.pow_follows(self__cx, float.location().end()) { return }
+    let _ = self_.sign_starts.insert(float.location().start(), start)
+}
+
+/// The float that begins `node`, through receivers that begin it.
+pub fn leftmost_float(node: prism.Node) -> Option<prism.FloatNode> {
+    let node = node
+    loop {
+        if node.as_float_node() is .Some(f) { return .Some(f) }
+        let start = node.location().start()
+        let next = (match if node.as_call_node() is .Some(c) { c.receiver() } else if node.as_constant_path_node() is .Some(c) { c.parent() } else { Option<prism.Node>.None } { .Some(t2_) => t2_, .None => return .None })
+        if next.location().start() != start { return .None }
+        node = next
+    }
+}
+
+/// `offense?(node)` on the float's source.
+pub fn offense_in(source: str, style: Style) -> bool {
+    if !source.contains("e") { return false }
+    let pieces: Vec<str> = []
+    for x4_ in rs.text.split(source, "e") { pieces.push(x4_.to_owned()) }
+    let mantissa: str = pieces[0]
+    let exponent: Option<view str> = if pieces.len() > 1 { .Some(pieces[1]) } else { .None }
+    match style {
+        Style.Scientific => !any_line(mantissa, scientific_line)
+        Style.Engineering => !engineering(mantissa, exponent)
+        Style.Integral => !any_line(mantissa, integral_line)
+    }
+}
+
+/// Ruby's `^...$` anchors match at line boundaries, and none of the
+/// patterns can cross a newline, so a pattern matches when one line does.
+pub fn any_line(s: str, f: ([u32]) -> bool) -> bool {
+    ({
+        let o6_ = false
+        for x5_ in rs.text.split(s, "\n") {
+            let line = x5_
+            if (({
+                let chars: Vec<u32> = ({
+                    let o8_: Vec<u32> = []
+                    for x7_ in rs.text.chars(line) { o8_.push(x7_) }
+                    o8_
+                })
+                f(chars)
+            })) {
+                o6_ = true
+                break
+            }
+        }
+        o6_
+    })
+}
+
+/// Strips an optional leading `-` (`-?`).
+pub fn opt_minus(l: [u32]) -> [u32] { if l.len() > 0 && l[0] == '-' { l[1..] } else { l } }
+
+pub fn is_digit(c: u32) -> bool { rs.char.is_ascii_digit(c) }
+
+pub fn nonzero_digit(c: u32) -> bool {
+    match c {
+        k9_ if (k9_ >= '1' && k9_ <= '9') => true
+        _ => false
+    }
+}
+
+/// `/^-?[1-9](\.\d*[0-9])?$/` on one line.
+pub fn scientific_line(l: [u32]) -> bool {
+    let l = opt_minus(l)
+    match rs.seq.split_first(l) {
+        .Some((c, rest)) if nonzero_digit(c) => match rs.seq.split_first(rest) {
+            .None => true
+            .Some(('.', digits)) => !digits.is_empty() && ({
+                let o11_ = true
+                for x10_ in digits {
+                    let x12_ = x10_
+                    if !(is_digit(x12_)) {
+                        o11_ = false
+                        break
+                    }
+                }
+                o11_
+            })
+            .Some(_) => false
+        }
+        _ => false
+    }
+}
+
+/// `/^-?[1-9](\d*[1-9])?$/` on one line.
+pub fn integral_line(l: [u32]) -> bool {
+    let l = opt_minus(l)
+    match rs.seq.split_first(l) {
+        .Some((c, rest)) if nonzero_digit(c) => {
+            rest.is_empty() || (({
+                let o14_ = true
+                for x13_ in rest {
+                    let x15_ = x13_
+                    if !(is_digit(x15_)) {
+                        o14_ = false
+                        break
+                    }
+                }
+                o14_
+            }) && nonzero_digit(rs.opt.unwrap(rs.seq.last(rest))))
+        }
+        _ => false
+    }
+}
+
+/// `engineering?(node)`.
+pub fn engineering(mantissa: str, exponent: Option<view str>) -> bool {
+    // `Regexp#match?(nil)` is false.
+    let .Some(exponent) = exponent else { return false }
+    if !any_line(exponent, { x19_ => engineering_exp_line(x19_) }) { return false }
+    if !ruby_to_i_divisible_by_3(exponent) { return false }
+    // `/^-?\d{4}/`
+    if any_line(mantissa, { l => ({
+        let l = opt_minus(l)
+        l.len() >= 4 && ({
+            let o21_ = true
+            for x20_ in l[..4] {
+                let x22_ = x20_
+                if !(is_digit(x22_)) {
+                    o21_ = false
+                    break
+                }
+            }
+            o21_
+        })
+    }) }) { return false }
+    // `/^-?0\d/`
+    if any_line(mantissa, { l => ({
+        let l = opt_minus(l)
+        l.len() >= 2 && l[0] == '0' && is_digit(l[1])
+    }) }) { return false }
+    // `/^-?0.0/` (`.` is any character but a newline)
+    if any_line(mantissa, { l => ({
+        let l = opt_minus(l)
+        l.len() >= 3 && l[0] == '0' && l[2] == '0'
+    }) }) { return false }
+    true
+}
+
+/// `(s.to_i % 3).zero?`, with `String#to_i`'s parse: leading whitespace, an
+/// optional sign, then digits with single underscores between them.
+pub fn ruby_to_i_divisible_by_3(s: str) -> bool {
+    let b = rs.text.bytes(s)
+    let i: u64 = 0
+    while i < b.len() && match (b[i]) {
+        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
+        _ => false
+    } { i += 1 }
+    if i < b.len() && match (b[i]) {
+        '+' | '-' => true
+        _ => false
+    } { i += 1 }
+    let rem: u32 = 0u32
+    let prev_digit: bool = false
+    while i < b.len() {
+        match b[i] {
+            d if (d >= '0' && d <= '9') => {
+                rem = (rem * 10 + (d.to_u32() - 48u32)) % 3
+                prev_digit = true
+            }
+            '_' if prev_digit && (match rs.seq.get(b, i + 1) { .Some(x23_) => rs.byte.is_ascii_digit(x23_), .None => false }) => { prev_digit = false }
+            _ => break
+        }
+        i += 1
+    }
+    rem == 0
+}
+
+pub fn engineering_exp_line(l: [u32]) -> bool {
+    let l = opt_minus(l)
+    !l.is_empty() && ({
+        let o17_ = true
+        for x16_ in l {
+            let x18_ = x16_
+            if !(is_digit(x18_)) {
+                o17_ = false
+                break
+            }
+        }
+        o17_
+    })
+}

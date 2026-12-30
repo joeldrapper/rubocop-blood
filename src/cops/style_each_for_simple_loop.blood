@@ -1,0 +1,213 @@
+namespace rn.cops.style_each_for_simple_loop
+
+pub const COP_NAME: str = "Style/EachForSimpleLoop"
+
+pub const MSG: str = "Use `Integer#times` for a simple loop which iterates a fixed number of times."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEachForSimpleLoop), notes: "zero diffs (2026-12-05): spec corpus, repos, spec suite, -a/-A, edge files (CRLF, SJIS/binary, `&.`, numbered/it blocks, signs, bignums) on Ruby 2.0-3.5, both engines" }
+
+@derive(Copy)
+pub struct EachForSimpleLoop {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Target Ruby 2.7 or later: `_1` makes a `numblock`.
+    ruby27: bool
+    /// Target Ruby 3.4 or later under parser_prism: `it` makes an
+    /// `itblock`.
+    ruby34: bool
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn EachForSimpleLoop.name(self_: EachForSimpleLoop) -> str from {} { COP_NAME }
+
+pub fn EachForSimpleLoop.configure(self_: EachForSimpleLoop, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let v = config.target_ruby_version()
+    let whitequark = config.parser_engine() == "parser_whitequark"
+    .Ok(rn.cops.ConfiguredCop.StyleEachForSimpleLoop(Box.new(Configured { ruby27: v >= 2.7, ruby34: config.it_block(), whitequark })))
+}
+
+pub fn EachForSimpleLoop.native_autocorrect(self_: EachForSimpleLoop) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.source.raw, file.nodes(), self_.ruby27, self_.ruby34, self_.whitequark)
+}
+
+pub fn check(src: [u8], nodes: rn.cops.nodes.NodeIndex, ruby27: bool, ruby34: bool, whitequark: bool) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { ruby27, ruby34, whitequark, offenses: [] }, CheckerCx { src })
+    for (_, node) in nodes.calls() { v.on_call(v_cx, node) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: [u8]
+}
+
+pub struct Checker {
+    ruby27: bool
+    ruby34: bool
+    whitequark: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A signed arbitrary-precision integer: sign and little-endian `u32`
+/// magnitude without high zero digits (zero is never negative).
+@derive(Eq)
+pub struct BigInt {
+    neg: bool
+    mag: Vec<u32>
+}
+
+pub fn BigInt.new(neg: bool, digits: [u32]) -> BigInt {
+    let mag = digits.to_vec()
+    while rs.seq.last(mag) == Option.Some(0) { let _ = mag.try_pop() }
+    let neg = neg && !mag.is_empty()
+    BigInt { neg, mag }
+}
+
+pub fn BigInt.from_u64(v: u64) -> BigInt { BigInt.new(false, [v.to_u32(), (v >> 32).to_u32()]) }
+
+pub fn BigInt.negate(self_: BigInt) -> BigInt { BigInt.new(!self_.neg, self_.mag) }
+
+pub fn BigInt.add(self_: BigInt, other: BigInt) -> BigInt {
+    if self_.neg == other.neg { return BigInt.new(self_.neg, mag_add(self_.mag, other.mag)) }
+    if mag_cmp(self_.mag, other.mag) == Ordering.Less { BigInt.new(other.neg, mag_sub(other.mag, self_.mag)) } else { BigInt.new(self_.neg, mag_sub(self_.mag, other.mag)) }
+}
+
+pub fn BigInt.sub(self_: BigInt, other: BigInt) -> BigInt { self_.add(other.negate()) }
+
+/// `Integer#to_s`.
+pub fn BigInt.to_s(self_: BigInt) -> str {
+    if self_.mag.is_empty() { return "0".clone() }
+    let d = self_.mag.clone()
+    let chunks: Vec<u64> = []
+    while !d.is_empty() {
+        let rem: u64 = 0
+        for i in 0..d.len() {
+            let j = d.len() - 1 - i
+            let cur = (rem << 32) | d[j].to_u64()
+            d[j] = (cur / 1_000_000_000).to_u32()
+            rem = cur % 1_000_000_000
+        }
+        chunks.push(rem)
+        while rs.seq.last(d) == Option.Some(0) { let _ = d.try_pop() }
+    }
+    let s = if self_.neg { "-".clone() } else { "".clone() }
+    let top = rs.opt.unwrap(chunks.try_pop())
+    s.push("${top}")
+    for i in 0..chunks.len() {
+        let c = chunks[chunks.len() - 1 - i]
+        s.push("${rs.fmt(c, "09")}")
+    }
+    move s
+}
+
+pub fn mag_cmp(a: [u32], b: [u32]) -> Ordering {
+    if a.len() != b.len() {
+        return if a.len() < b.len() { Ordering.Less } else { Ordering.Greater }
+    }
+    for i in 0..a.len() {
+        let j = a.len() - 1 - i
+        if a[j] != b[j] { return if a[j] < b[j] { Ordering.Less } else { Ordering.Greater } }
+    }
+    Ordering.Equal
+}
+
+pub fn mag_add(a: [u32], b: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity(std.num.max(a.len(), b.len()) + 1)
+    let carry: u64 = 0u64
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let s = (rs.seq.get(a, i) ?? 0).to_u64() + (rs.seq.get(b, i) ?? 0).to_u64() + carry
+        out.push(s.to_u32())
+        carry = s >> 32
+    }
+    out.push(carry.to_u32())
+    out
+}
+
+/// `a - b` for `a >= b`.
+pub fn mag_sub(a: [u32], b: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity(a.len())
+    let borrow: i64 = 0i64
+    let i6_: u64 = 0
+    for x7_ in a {
+        let (i, x) = (i6_, x7_)
+        i6_ += 1
+        let d = x.to_i64() - (rs.seq.get(b, i) ?? 0).to_i64() - borrow
+        borrow = 0
+        if d < 0 {
+            d += 1 << 32
+            borrow = 1
+        }
+        out.push(d.to_u32())
+    }
+    out
+}
+
+/// The value of a Parser `int`: an integer literal or `__LINE__`.
+pub fn Checker.int(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<BigInt> {
+    if self_.whitequark && node.as_call_node() is .Some(sign) && rn.cops.util.parser_eq.signed_numeric(sign) is .Some(lit) {
+        let value = (match lit.as_integer_node() { .Some(t8_) => t8_, .None => return .None }).value()
+        let (neg, digits) = value.to_u32_digits()
+        let v = BigInt.new(neg, digits)
+        return .Some(if sign.name().as_slice() == b"-@" { v.negate() } else { v })
+    }
+    if node.as_integer_node() is .Some(i) {
+        let value = i.value()
+        let (neg, digits) = value.to_u32_digits()
+        return .Some(BigInt.new(neg, digits))
+    }
+    (match node.as_source_line_node() { .Some(t9_) => t9_, .None => return .None })
+    let start = node.location().start()
+    let line = ({
+        let o11_: u64 = 0
+        for q12_ in self__cx.src[..start] {
+            let b = q12_
+            if !(b == '\n') { continue }
+            let x10_ = q12_
+            o11_ += 1
+        }
+        o11_
+    }) + 1
+    .Some(BigInt.from_u64(line))
+}
+
+/// Whether the block's parameters are Parser's empty `args` of a
+/// `block`.
+pub fn Checker.no_args_block(self_: Checker, self__cx: CheckerCx, params: Option<prism.Node>) -> bool {
+    match params {
+        .None => true
+        .Some(k13_) if k13_.kind() == prism.Kind.NumberedParametersNode => !self_.ruby27
+        .Some(k14_) if k14_.kind() == prism.Kind.ItParametersNode => !self_.ruby34
+        .Some(k15_) if k15_.kind() == prism.Kind.BlockParametersNode => {
+            let p = rs.opt.unwrap(params)
+            let p = rs.opt.unwrap(p.as_block_parameters_node())
+            p.parameters().is_none() && p.locals().first().is_none()
+        }
+        .Some(_) => false
+    }
+}
+
+pub fn Checker.on_call(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) {
+    if call.name().as_slice() != b"each" || call.arguments().is_some() { return }
+    let .Some(block) = (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) else { return }
+    if !self_.no_args_block(self__cx, block.parameters()) { return }
+    let .Some(recv) = call.receiver() else { return }
+    let .Some(paren) = recv.as_parentheses_node() else { return }
+    let .Some(stmts) = (match paren.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }) else { return }
+    let body = stmts.body()
+    if body.len() != 1 { return }
+    let .Some(range) = rs.opt.unwrap(body.first()).as_range_node() else { return }
+    let (.Some(min), .Some(max)) = ((match range.left() { .Some(n) => self_.int(self__cx, n), .None => Option<BigInt>.None }), (match range.right() { .Some(n) => self_.int(self__cx, n), .None => Option<BigInt>.None })) else { return }
+    let count = max.sub(min)
+    if range.operator_loc().as_slice() == b".." { count = count.add(BigInt.from_u64(1)) }
+    let begin = recv.location().start()
+    let end = (match (match call.closing_loc() { .Some(x16_) => Option.Some(x16_), .None => call.message_loc() }) { .Some(l) => l.end(), .None => begin })
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement: std.bytes.of_str("${count.to_s()}.times"), replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}

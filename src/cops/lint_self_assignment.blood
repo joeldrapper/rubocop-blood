@@ -1,0 +1,1050 @@
+namespace rn.cops.lint_self_assignment
+
+pub const COP_NAME: str = "Lint/SelfAssignment"
+
+pub const MSG: str = "Self-assignment detected."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintSelfAssignment), notes: "0 diffs: spec corpus (91), corpus own/default config (22), AllowRBSInlineAnnotation: true on default repos (11) and RBS stress files; no autocorrect; RBS comment association replayed over Prism" }
+
+@derive(Copy)
+pub struct SelfAssignment {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    allow_rbs: bool
+}
+
+pub fn SelfAssignment.name(self_: SelfAssignment) -> str from {} { COP_NAME }
+
+pub fn SelfAssignment.configure(self_: SelfAssignment, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintSelfAssignmentCfg(Box.new(Cfg { allow_rbs: (match cop_config.get("AllowRBSInlineAnnotation") { .Some(x0_) => x0_.truthy(), .None => false }) })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let src: [u8] = file.source.raw
+    let root = file.parse.node()
+    let annotated = if self_.allow_rbs { Option.Some(rbs_annotated(src, file.parse, root)) } else { Option<Set<(u64, u64, u8)>>.None }
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let version = file.config.target_ruby_version()
+    let enc = file.source.encoding()
+    let c: Checker = Checker { eq: rn.cops.util.parser_eq.ParserEq { src, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, legacy_static_regexp: whitequark && version < 3.3, it_blocks: file.config.it_block(), stale_heredoc_hash: false, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: version >= 2.7 }, annotated, offenses: [], seen: Set.new() }
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any(KINDS) { c.on_node(nodes.node(id), nodes.entered(id)) }
+    c.offenses
+}
+
+pub const REAL: u8 = 0
+
+pub const SEND: u8 = 1
+
+pub const LHS: u8 = 2
+
+pub const MLHS: u8 = 3
+
+pub const ARGS: u8 = 4
+
+pub const CBASE: u8 = 5
+
+pub const LAMBDA: u8 = 6
+
+pub const RESBODY: u8 = 7
+
+pub const BEGIN: u8 = 8
+
+pub fn real_key(node: prism.Node) -> (u64, u64, u8) {
+    let l = node.location()
+    (l.start(), l.end(), REAL)
+}
+
+pub fn loc_key(l: prism.Location, kind: u8) -> (u64, u64, u8) { (l.start(), l.end(), kind) }
+
+/// The Parser lhs of an `*OrWriteNode`/`*AndWriteNode`, if `node` is one.
+pub fn or_asgn_lhs_key(node: prism.Node) -> Option<(u64, u64, u8)> {
+    if node.as_local_variable_or_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_local_variable_and_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_instance_variable_or_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_instance_variable_and_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_class_variable_or_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_class_variable_and_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_global_variable_or_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_global_variable_and_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_constant_or_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_constant_and_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_constant_path_or_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.target().location()) }
+    if node.as_constant_path_and_write_node() is .Some(n) { return or_asgn_lhs_key_name(n.target().location()) }
+    if node.as_call_or_write_node() is .Some(n) {
+        return .Some(call_lhs_key(n.receiver(), n.message_loc(), n.call_operator_loc()))
+    }
+    if node.as_call_and_write_node() is .Some(n) {
+        return .Some(call_lhs_key(n.receiver(), n.message_loc(), n.call_operator_loc()))
+    }
+    if node.as_index_or_write_node() is .Some(n) {
+        return .Some(index_lhs_key(n.receiver(), n.opening_loc(), n.closing_loc()))
+    }
+    if node.as_index_and_write_node() is .Some(n) {
+        return .Some(index_lhs_key(n.receiver(), n.opening_loc(), n.closing_loc()))
+    }
+    .None
+}
+
+pub fn call_lhs_key(recv: Option<prism.Node>, msg: Option<prism.Location>, op: Option<prism.Location>) -> (u64, u64, u8) {
+    let end = (match (match msg { .Some(x1_) => Option.Some(x1_), .None => op }) { .Some(l) => l.end(), .None => 0 })
+    let start = ((match (match recv { .Some(r) => Option.Some(r.location().start()), .None => Option<u64>.None }) { .Some(x2_) => Option.Some(x2_), .None => (match msg { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None }) }) ?? end)
+    (start, end, LHS)
+}
+
+pub fn index_lhs_key(recv: Option<prism.Node>, open: prism.Location, close: prism.Location) -> (u64, u64, u8) {
+    let start = (match recv { .Some(r) => r.location().start(), .None => open.start() })
+    (start, close.end(), LHS)
+}
+
+/// The Parser lhs of an `*OperatorWriteNode` (`op_asgn`), if `node` is one.
+pub fn op_asgn_lhs_key(node: prism.Node) -> Option<(u64, u64, u8)> {
+    if node.as_local_variable_operator_write_node() is .Some(n) { return op_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_instance_variable_operator_write_node() is .Some(n) { return op_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_class_variable_operator_write_node() is .Some(n) { return op_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_global_variable_operator_write_node() is .Some(n) { return op_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_constant_operator_write_node() is .Some(n) { return op_asgn_lhs_key_name(n.name_loc()) }
+    if node.as_constant_path_operator_write_node() is .Some(n) { return op_asgn_lhs_key_name(n.target().location()) }
+    if node.as_call_operator_write_node() is .Some(n) {
+        return .Some(call_lhs_key(n.receiver(), n.message_loc(), n.call_operator_loc()))
+    }
+    if node.as_index_operator_write_node() is .Some(n) {
+        return .Some(index_lhs_key(n.receiver(), n.opening_loc(), n.closing_loc()))
+    }
+    .None
+}
+
+/// The Parser nodes a `#:` comment is associated with.
+pub fn rbs_annotated(src: [u8], parse: prism.Tree, root: prism.Node) -> Set<(u64, u64, u8)> {
+    let all_: Vec<(u64, u64)> = ({
+        let o4_: Vec<(u64, u64)> = []
+        for c in parse.comments() {
+            let x3_ = ({
+                let l = c.location()
+                (l.start(), l.end())
+            })
+            o4_.push(x3_)
+        }
+        o4_
+    })
+    // `advance_through_directives`: a shebang, then a magic comment, then an
+    // encoding comment, each only in that position.
+    let skip: u64 = 0
+    if (match rbs_annotated_text(all_, src, skip) { .Some(t) => t.starts_with(b"#!"), .None => false }) { skip += 1 }
+    if (match rbs_annotated_text(all_, src, skip) { .Some(x5_) => magic_comment(x5_), .None => false }) { skip += 1 }
+    if (match rbs_annotated_text(all_, src, skip) { .Some(x6_) => encoding_comment(x6_), .None => false }) { skip += 1 }
+    let line_starts: Vec<u64> = [0]
+    rs.seq.extend(mut line_starts, ({
+        let o7_: Vec<u64> = []
+        let i10_: u64 = 0
+        for x11_ in src {
+            let q9_ = (i10_, x11_)
+            i10_ += 1
+            let (_, b) = q9_
+            if !(b == '\n') { continue }
+            let (i, _) = q9_
+            let x8_ = i + 1
+            o7_.push(x8_)
+        }
+        o7_
+    }))
+    let comments: Vec<(u64, u64)> = ({
+        let o13_: Vec<(u64, u64)> = []
+        for q14_ in all_[skip..] {
+            let (s, e) = q14_
+            if !(src[s..e].starts_with(b"#:")) { continue }
+            let (s, e) = q14_
+            let x12_ = (e, rbs_annotated_line(line_starts, s))
+            o13_.push(x12_)
+        }
+        o13_
+    })
+    let owners: Set<(u64, u64, u8)> = Set.new()
+    if comments.is_empty() { return owners }
+    let (a, a_cx) = (Assoc { comments, next: 0, owners: move owners, stack: [], stmts_transparent: false }, AssocCx { line_starts })
+    // The root is the program's statements (a `begin` with two or more).
+    a.visit(a_cx, root)
+    a.owners
+}
+
+/// Parser's `MAGIC_COMMENT_RE`.
+pub fn magic_comment(text: [u8]) -> bool {
+    let .Some(rest) = rs.bytes.strip_prefix(text, b"#") else { return false }
+    let rest = rest[magic_comment_ws(rest)..]
+    let (emacs, rest) = match rs.bytes.strip_prefix(rest, b"-*-") {
+        .Some(r) => (true, r)
+        .None => (false, rest)
+    }
+    let rest = rest[magic_comment_ws(rest)..]
+    let keyword = ({
+        let o19_ = false
+        let names: [[u8]; 3] = [b"frozen_string_literal:", b"warn_indent:", b"warn_past_scope:"]
+        for x18_ in names {
+            let k = x18_
+            if (rest.starts_with(k)) {
+                o19_ = true
+                break
+            }
+        }
+        o19_
+    })
+    keyword && (!emacs || text.ends_with(b"-*-"))
+}
+
+/// Parser's `Buffer.ENCODING_RE` (an encoding name of at least one
+/// character after `coding[:=]`).
+pub fn encoding_comment(text: [u8]) -> bool {
+    let i: u64 = 0
+    while find(text[i..], b"coding") is .Some(off) {
+        let at = i + off
+        let pre = if at >= 2 && text[at - 2..at] == b"en" {
+            (match rs.num.checked_sub(at, 3) { .Some(p) => Option.Some(text[p]), .None => Option<u8>.None })
+        } else { Option<u8>.None }
+        let pre_direct = (match rs.num.checked_sub(at, 1) { .Some(p) => Option.Some(text[p]), .None => Option<u8>.None })
+        if encoding_comment_sep(pre) || encoding_comment_sep(pre_direct) {
+            let j = at + 6
+            while j < text.len() && rs.byte.is_ascii_whitespace(text[j]) { j += 1 }
+            if j < text.len() && (text[j] == ':' || text[j] == '=') {
+                j += 1
+                while j < text.len() && rs.byte.is_ascii_whitespace(text[j]) { j += 1 }
+                if j < text.len() && (rs.byte.is_ascii_alphanumeric(text[j]) || text[j] == '_' || text[j] == '-') { return true }
+            }
+        }
+        i = at + 1
+    }
+    false
+}
+
+pub fn find(hay: [u8], needle: [u8]) -> Option<u64> {
+    ({
+        let o21_: Option<u64> = .None
+        let i22_: u64 = 0
+        for x20_ in rs.bytes.windows(hay, needle.len()) {
+            let w = x20_
+            if (w == needle) {
+                o21_ = .Some(i22_)
+                break
+            }
+            i22_ += 1
+        }
+        o21_
+    })
+}
+
+/// What [Assoc] reads but never changes.
+@derive(Copy)
+pub struct AssocCx {
+    line_starts: [u64]
+}
+
+pub struct Assoc {
+    /// `#:` comments: (end offset, line), in source order.
+    comments: Vec<(u64, u64)>
+    next: u64
+    owners: Set<(u64, u64, u8)>
+    /// Per visited Prism node: its Parser node, if it is one.
+    stack: Vec<Option<(u64, u64, u8)>>
+    /// The next `StatementsNode` holds a parent's children directly
+    /// (`(...)`, `#{...}`, `begin ... end` without rescue/ensure).
+    stmts_transparent: bool
+}
+
+pub fn Assoc.line(self_: Assoc, self__cx: AssocCx, pos: u64) -> u64 {
+    rs.seq.partition_point(self__cx.line_starts, { s => s <= pos })
+}
+
+/// `process_leading_comments` (not for `begin` nodes).
+pub fn Assoc.pre(mut self_: Assoc, self__cx: AssocCx, key: (u64, u64, u8), is_begin: bool) {
+    if is_begin { return }
+    while rs.seq.get(self_.comments, self_.next) is .Some((end, _)) {
+        if end > key.0 { break }
+        self_.owners.insert(key)
+        self_.next += 1
+    }
+}
+
+/// `process_trailing_comments`: sparse, then decorating comments.
+pub fn Assoc.post(mut self_: Assoc, self__cx: AssocCx, key: (u64, u64, u8)) {
+    while rs.seq.get(self_.comments, self_.next) is .Some((end, _)) {
+        if end > key.1 { break }
+        self_.owners.insert(key)
+        self_.next += 1
+    }
+    let last_line = self_.line(self__cx, key.1)
+    while rs.seq.get(self_.comments, self_.next) is .Some((_, line)) {
+        if line != last_line { break }
+        self_.owners.insert(key)
+        self_.next += 1
+    }
+}
+
+pub fn Assoc.around(mut self_: Assoc, self__cx: AssocCx, key: (u64, u64, u8), f: (mut Assoc, AssocCx) -> ()) {
+    self_.pre(self__cx, key, key.2 == BEGIN)
+    f(mut self_, self__cx)
+    self_.post(self__cx, key)
+}
+
+/// The Parser node a Prism node is, or `None` for a Prism-only wrapper
+/// (or one whose Parser node the walk adds itself).
+pub fn Assoc.parser_node(node: prism.Node) -> Option<((u64, u64, u8), bool)> {
+    let skip = node.as_program_node().is_some() || node.as_statements_node().is_some() || node.as_arguments_node().is_some() || node.as_block_node().is_some() || node.as_else_node().is_some() || node.as_ensure_node().is_some() || node.as_rescue_node().is_some() || node.as_implicit_rest_node().is_some() || node.as_implicit_node().is_some() || node.as_numbered_parameters_node().is_some() || node.as_it_parameters_node().is_some() || node.as_parameters_node().is_some() || node.as_embedded_variable_node().is_some() || (match node.as_begin_node() { .Some(b) => b.begin_keyword_loc().is_none(), .None => false })
+    if skip { return .None }
+    let is_begin = node.as_parentheses_node().is_some() || node.as_embedded_statements_node().is_some()
+    .Some((real_key(node), is_begin))
+}
+
+pub fn Assoc.visit_sorted(mut self_: Assoc, self__cx: AssocCx, move children: Vec<prism.Node>) {
+    let children = move children
+    rs.seq.sort_by_key(mut children, { n => n.location().start().to_u32() })
+    for c in children { self_.visit(self__cx, c) }
+}
+
+pub fn Assoc.visit_args(mut self_: Assoc, self__cx: AssocCx, args: Option<prism.ArgumentsNode>) {
+    if args is .Some(a) { self_.visit_direct(self__cx, a.as_node()) }
+}
+
+pub fn Assoc.visit_block_arg(mut self_: Assoc, self__cx: AssocCx, b: Option<prism.BlockArgumentNode>) { if b is .Some(b) { self_.visit(self__cx, b.as_node()) } }
+
+pub fn Assoc.opt(mut self_: Assoc, self__cx: AssocCx, n: Option<prism.Node>) { if n is .Some(n) { self_.visit(self__cx, n) } }
+
+pub fn Assoc.cbase_or_parent(mut self_: Assoc, self__cx: AssocCx, parent: Option<prism.Node>, delimiter: prism.Location) {
+    match parent {
+        .Some(p) => self_.visit(self__cx, p)
+        .None => self_.around(self__cx, loc_key(delimiter, CBASE), { _, __cx => ({}) })
+    }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Assoc.visit(mut self_: Assoc, self__cx: AssocCx, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(self__cx, node) } else { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+    if node.is_leaf() { self_.visit_leaf_node_leave(self__cx) } else { self_.visit_branch_node_leave(self__cx) }
+}
+
+pub fn Assoc.visit_direct(mut self_: Assoc, self__cx: AssocCx, node: prism.Node) {
+    match node.kind() {
+        .StatementsNode => self_.visit_statements_node(self__cx, rs.opt.unwrap(node.as_statements_node()))
+        .ParenthesesNode => self_.visit_parentheses_node(self__cx, rs.opt.unwrap(node.as_parentheses_node()))
+        .EmbeddedStatementsNode => self_.visit_embedded_statements_node(self__cx, rs.opt.unwrap(node.as_embedded_statements_node()))
+        .BeginNode => self_.visit_begin_node(self__cx, rs.opt.unwrap(node.as_begin_node()))
+        .RescueNode => self_.visit_rescue_node(self__cx, rs.opt.unwrap(node.as_rescue_node()))
+        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
+        .SuperNode => self_.visit_super_node(self__cx, rs.opt.unwrap(node.as_super_node()))
+        .ForwardingSuperNode => self_.visit_forwarding_super_node(self__cx, rs.opt.unwrap(node.as_forwarding_super_node()))
+        .LambdaNode => self_.visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
+        .DefNode => self_.visit_def_node(self__cx, rs.opt.unwrap(node.as_def_node()))
+        .IfNode => self_.visit_if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
+        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
+        .WhileNode => self_.visit_while_node(self__cx, rs.opt.unwrap(node.as_while_node()))
+        .UntilNode => self_.visit_until_node(self__cx, rs.opt.unwrap(node.as_until_node()))
+        .MultiWriteNode => self_.visit_multi_write_node(self__cx, rs.opt.unwrap(node.as_multi_write_node()))
+        .ConstantPathNode => self_.visit_constant_path_node(self__cx, rs.opt.unwrap(node.as_constant_path_node()))
+        .ConstantPathTargetNode => self_.visit_constant_path_target_node(self__cx, rs.opt.unwrap(node.as_constant_path_target_node()))
+        .MatchWriteNode => self_.visit_match_write_node(self__cx, rs.opt.unwrap(node.as_match_write_node()))
+        .CallOrWriteNode => self_.visit_call_or_write_node(self__cx, rs.opt.unwrap(node.as_call_or_write_node()))
+        .CallAndWriteNode => self_.visit_call_and_write_node(self__cx, rs.opt.unwrap(node.as_call_and_write_node()))
+        .CallOperatorWriteNode => self_.visit_call_operator_write_node(self__cx, rs.opt.unwrap(node.as_call_operator_write_node()))
+        .IndexOrWriteNode => self_.visit_index_or_write_node(self__cx, rs.opt.unwrap(node.as_index_or_write_node()))
+        .IndexAndWriteNode => self_.visit_index_and_write_node(self__cx, rs.opt.unwrap(node.as_index_and_write_node()))
+        .IndexOperatorWriteNode => self_.visit_index_operator_write_node(self__cx, rs.opt.unwrap(node.as_index_operator_write_node()))
+        .ConstantPathOrWriteNode => self_.visit_constant_path_or_write_node(self__cx, rs.opt.unwrap(node.as_constant_path_or_write_node()))
+        .ConstantPathAndWriteNode => self_.visit_constant_path_and_write_node(self__cx, rs.opt.unwrap(node.as_constant_path_and_write_node()))
+        .ConstantPathOperatorWriteNode => self_.visit_constant_path_operator_write_node(self__cx, rs.opt.unwrap(node.as_constant_path_operator_write_node()))
+        .LocalVariableOrWriteNode => self_.visit_local_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_or_write_node()))
+        .LocalVariableAndWriteNode => self_.visit_local_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_and_write_node()))
+        .LocalVariableOperatorWriteNode => self_.visit_local_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_operator_write_node()))
+        .InstanceVariableOrWriteNode => self_.visit_instance_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_or_write_node()))
+        .InstanceVariableAndWriteNode => self_.visit_instance_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_and_write_node()))
+        .InstanceVariableOperatorWriteNode => self_.visit_instance_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_operator_write_node()))
+        .ClassVariableOrWriteNode => self_.visit_class_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_or_write_node()))
+        .ClassVariableAndWriteNode => self_.visit_class_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_and_write_node()))
+        .ClassVariableOperatorWriteNode => self_.visit_class_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_operator_write_node()))
+        .GlobalVariableOrWriteNode => self_.visit_global_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_or_write_node()))
+        .GlobalVariableAndWriteNode => self_.visit_global_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_and_write_node()))
+        .GlobalVariableOperatorWriteNode => self_.visit_global_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_operator_write_node()))
+        .ConstantOrWriteNode => self_.visit_constant_or_write_node(self__cx, rs.opt.unwrap(node.as_constant_or_write_node()))
+        .ConstantAndWriteNode => self_.visit_constant_and_write_node(self__cx, rs.opt.unwrap(node.as_constant_and_write_node()))
+        .ConstantOperatorWriteNode => self_.visit_constant_operator_write_node(self__cx, rs.opt.unwrap(node.as_constant_operator_write_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Assoc.visit_below(mut self_: Assoc, self__cx: AssocCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Assoc.visit_branch_node_enter(mut self_: Assoc, self__cx: AssocCx, node: prism.Node) {
+    let p = Assoc.parser_node(node)
+    if p is .Some((key, is_begin)) { self_.pre(self__cx, key, is_begin) }
+    self_.stack.push((match p { .Some((k, _)) => Option.Some(k), .None => Option<(u64, u64, u8)>.None }))
+}
+
+pub fn Assoc.visit_branch_node_leave(mut self_: Assoc, self__cx: AssocCx) {
+    if self_.stack.try_pop() is .Some(.Some(key)) { self_.post(self__cx, key) }
+}
+
+pub fn Assoc.visit_leaf_node_enter(mut self_: Assoc, self__cx: AssocCx, node: prism.Node) { self_.visit_branch_node_enter(self__cx, node) }
+
+pub fn Assoc.visit_leaf_node_leave(mut self_: Assoc, self__cx: AssocCx) { self_.visit_branch_node_leave(self__cx) }
+
+pub fn Assoc.visit_statements_node(mut self_: Assoc, self__cx: AssocCx, node: prism.StatementsNode) {
+    let transparent = std.mem.take(mut self_.stmts_transparent)
+    if !transparent && rs.seq.nth(node.body().iter(), 1).is_some() {
+        let key = loc_key(node.location(), BEGIN)
+        self_.around(self__cx, key, { s, s_cx => s.visit_below(s_cx, node.as_node()) })
+    } else { self_.visit_below(self__cx, node.as_node()) }
+}
+
+pub fn Assoc.visit_parentheses_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ParenthesesNode) {
+    if node.body() is .Some(body) {
+        self_.stmts_transparent = body.as_statements_node().is_some()
+        self_.visit(self__cx, body)
+        self_.stmts_transparent = false
+    }
+}
+
+pub fn Assoc.visit_embedded_statements_node(mut self_: Assoc, self__cx: AssocCx, node: prism.EmbeddedStatementsNode) {
+    if node.statements() is .Some(body) {
+        self_.stmts_transparent = true
+        self_.visit_statements_node(self__cx, body)
+    }
+}
+
+pub fn Assoc.visit_begin_node(mut self_: Assoc, self__cx: AssocCx, node: prism.BeginNode) {
+    if node.statements() is .Some(s) {
+        self_.stmts_transparent = node.begin_keyword_loc().is_some() && node.rescue_clause().is_none() && node.ensure_clause().is_none()
+        self_.visit_statements_node(self__cx, s)
+    }
+    if node.rescue_clause() is .Some(r) { self_.visit_rescue_node(self__cx, r) }
+    if node.else_clause() is .Some(e) { self_.visit_direct(self__cx, e.as_node()) }
+    if node.ensure_clause() is .Some(e) { self_.visit_direct(self__cx, e.as_node()) }
+}
+
+pub fn Assoc.visit_rescue_node(mut self_: Assoc, self__cx: AssocCx, node: prism.RescueNode) {
+    let kw = node.keyword_loc()
+    let end = kw.end().to_u32()
+    if ({
+        let o26_: Option<prism.Node> = .None
+        for x25_ in node.exceptions().iter() { o26_ = .Some(x25_) }
+        o26_
+    }) is .Some(e) { end = std.num.max(end, e.location().end().to_u32()) }
+    if node.reference() is .Some(r) { end = std.num.max(end, r.location().end().to_u32()) }
+    if node.statements() is .Some(s) { end = std.num.max(end, s.location().end().to_u32()) }
+    let key = (kw.start(), end.to_u64(), RESBODY)
+    self_.around(self__cx, key, { s, s_cx => ({
+        for e in node.exceptions().iter() { s.visit(s_cx, e) }
+        s.opt(s_cx, node.reference())
+        if node.statements() is .Some(st) { s.visit_statements_node(s_cx, st) }
+    }) })
+    if node.subsequent() is .Some(r) { self_.visit_rescue_node(self__cx, r) }
+}
+
+pub fn Assoc.visit_call_node(mut self_: Assoc, self__cx: AssocCx, node: prism.CallNode) {
+    if rn.cops.util.shapes.literal_block(node) is .Some(block) {
+        let (s, e) = rn.cops.util.shapes.send_range(node)
+        self_.around(self__cx, (s, e, SEND), { w, w_cx => ({
+            w.opt(w_cx, node.receiver())
+            w.visit_args(w_cx, node.arguments())
+        }) })
+        self_.visit(self__cx, block.as_node())
+    } else { self_.visit_below(self__cx, node.as_node()) }
+}
+
+pub fn Assoc.visit_super_node(mut self_: Assoc, self__cx: AssocCx, node: prism.SuperNode) {
+    match (match node.block() { .Some(x27_) if (match x27_ { b => b.as_block_node().is_some() }) => Option.Some(x27_), _ => Option<prism.Node>.None }) {
+        .Some(block) => {
+            let end = node.keyword_loc().end().to_u32()
+            if node.arguments() is .Some(a) { end = std.num.max(end, a.location().end().to_u32()) }
+            if node.rparen_loc() is .Some(r) { end = std.num.max(end, r.end().to_u32()) }
+            let key = (node.keyword_loc().start(), end.to_u64(), SEND)
+            self_.around(self__cx, key, { w, w_cx => w.visit_args(w_cx, node.arguments()) })
+            self_.visit(self__cx, block)
+        }
+        .None => self_.visit_below(self__cx, node.as_node())
+    }
+}
+
+pub fn Assoc.visit_forwarding_super_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ForwardingSuperNode) {
+    if node.block() is .Some(block) {
+        self_.around(self__cx, loc_key(node.keyword_loc(), SEND), { _, __cx => ({}) })
+        self_.visit(self__cx, block.as_node())
+    }
+}
+
+pub fn Assoc.visit_lambda_node(mut self_: Assoc, self__cx: AssocCx, node: prism.LambdaNode) {
+    self_.around(self__cx, loc_key(node.operator_loc(), LAMBDA), { _, __cx => ({}) })
+    self_.opt(self__cx, node.parameters())
+    self_.opt(self__cx, node.body())
+}
+
+pub fn Assoc.visit_def_node(mut self_: Assoc, self__cx: AssocCx, node: prism.DefNode) {
+    self_.opt(self__cx, node.receiver())
+    let args = match (node.lparen_loc(), node.rparen_loc(), node.parameters()) {
+        (.Some(l), .Some(r), _) => Option.Some((l.start(), r.end(), ARGS))
+        (_, _, .Some(p)) => Option.Some(loc_key(p.location(), ARGS))
+        _ => Option<(u64, u64, u8)>.None
+    }
+    if args is .Some(key) {
+        self_.around(self__cx, key, { w, w_cx => ({
+            if node.parameters() is .Some(p) { w.visit_direct(w_cx, p.as_node()) }
+        }) })
+    }
+    self_.opt(self__cx, node.body())
+}
+
+pub fn Assoc.visit_if_node(mut self_: Assoc, self__cx: AssocCx, node: prism.IfNode) {
+    let c: Vec<prism.Node> = [(node.predicate())]
+    rs.seq.extend_opt(mut c, (match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+    rs.seq.extend_opt(mut c, node.subsequent())
+    self_.visit_sorted(self__cx, move c)
+}
+
+pub fn Assoc.visit_unless_node(mut self_: Assoc, self__cx: AssocCx, node: prism.UnlessNode) {
+    let c: Vec<prism.Node> = [(node.predicate())]
+    rs.seq.extend_opt(mut c, (match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+    rs.seq.extend_opt(mut c, (match node.else_clause() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+    self_.visit_sorted(self__cx, move c)
+}
+
+pub fn Assoc.visit_while_node(mut self_: Assoc, self__cx: AssocCx, node: prism.WhileNode) {
+    let c: Vec<prism.Node> = [(node.predicate())]
+    rs.seq.extend_opt(mut c, (match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+    self_.visit_sorted(self__cx, move c)
+}
+
+pub fn Assoc.visit_until_node(mut self_: Assoc, self__cx: AssocCx, node: prism.UntilNode) {
+    let c: Vec<prism.Node> = [(node.predicate())]
+    rs.seq.extend_opt(mut c, (match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+    self_.visit_sorted(self__cx, move c)
+}
+
+pub fn Assoc.visit_multi_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.MultiWriteNode) {
+    let targets: Vec<prism.Node> = ({
+        let o29_: Vec<prism.Node> = []
+        for x28_ in ({
+            let o30_: Vec<prism.Node> = []
+            for x31_ in ({
+                let o32_: Vec<prism.Node> = []
+                for x33_ in node.lefts().iter() { o32_.push(x33_) }
+                for q34_ in rs.opt.list(node.rest()) {
+                    let r = q34_
+                    if !(r.as_implicit_rest_node().is_none()) { continue }
+                    let x33_ = q34_
+                    o32_.push(x33_)
+                }
+                o32_
+            }) { o30_.push(x31_) }
+            for x31_ in node.rights().iter() { o30_.push(x31_) }
+            o30_
+        }) { o29_.push(x28_) }
+        o29_
+    })
+    let range = match (node.lparen_loc(), node.rparen_loc()) {
+        (.Some(l), .Some(r)) => Option.Some((l.start(), r.end()))
+        _ => (match rs.opt.zip(rs.seq.first(targets), rs.seq.last(targets)) { .Some((f, l)) => Option.Some((f.location().start(), l.location().end())), .None => Option<(u64, u64)>.None })
+    }
+    match range {
+        .Some((s, e)) => self_.around(self__cx, (s, e, MLHS), { w, w_cx => ({ for t in targets { w.visit(w_cx, t) } }) })
+        .None => { for t in targets { self_.visit(self__cx, t) } }
+    }
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Assoc.visit_constant_path_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ConstantPathNode) {
+    self_.cbase_or_parent(self__cx, node.parent(), node.delimiter_loc())
+}
+
+pub fn Assoc.visit_constant_path_target_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ConstantPathTargetNode) {
+    self_.cbase_or_parent(self__cx, node.parent(), node.delimiter_loc())
+}
+
+pub fn Assoc.visit_match_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.MatchWriteNode) {
+    let call = node.call()
+    self_.opt(self__cx, call.receiver())
+    self_.visit_args(self__cx, call.arguments())
+}
+
+pub fn Assoc.visit_call_or_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.CallOrWriteNode) {
+    let key = rs.opt.unwrap(or_asgn_lhs_key(node.as_node()))
+    self_.around(self__cx, key, { w, w_cx => w.opt(w_cx, node.receiver()) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Assoc.visit_call_and_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.CallAndWriteNode) {
+    let key = rs.opt.unwrap(or_asgn_lhs_key(node.as_node()))
+    self_.around(self__cx, key, { w, w_cx => w.opt(w_cx, node.receiver()) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Assoc.visit_call_operator_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.CallOperatorWriteNode) {
+    let key = rs.opt.unwrap(op_asgn_lhs_key(node.as_node()))
+    self_.around(self__cx, key, { w, w_cx => w.opt(w_cx, node.receiver()) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Assoc.visit_index_or_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.IndexOrWriteNode) {
+    let key = rs.opt.unwrap(or_asgn_lhs_key(node.as_node()))
+    self_.around(self__cx, key, { w, w_cx => ({
+        w.opt(w_cx, node.receiver())
+        w.visit_args(w_cx, node.arguments())
+        w.visit_block_arg(w_cx, node.block())
+    }) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Assoc.visit_index_and_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.IndexAndWriteNode) {
+    let key = rs.opt.unwrap(or_asgn_lhs_key(node.as_node()))
+    self_.around(self__cx, key, { w, w_cx => ({
+        w.opt(w_cx, node.receiver())
+        w.visit_args(w_cx, node.arguments())
+        w.visit_block_arg(w_cx, node.block())
+    }) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Assoc.visit_index_operator_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.IndexOperatorWriteNode) {
+    let key = rs.opt.unwrap(op_asgn_lhs_key(node.as_node()))
+    self_.around(self__cx, key, { w, w_cx => ({
+        w.opt(w_cx, node.receiver())
+        w.visit_args(w_cx, node.arguments())
+        w.visit_block_arg(w_cx, node.block())
+    }) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Assoc.visit_constant_path_or_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ConstantPathOrWriteNode) {
+    let key = rs.opt.unwrap(or_asgn_lhs_key(node.as_node()))
+    self_.around(self__cx, key, { w, w_cx => w.visit_constant_path_node(w_cx, node.target()) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Assoc.visit_constant_path_and_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ConstantPathAndWriteNode) {
+    let key = rs.opt.unwrap(or_asgn_lhs_key(node.as_node()))
+    self_.around(self__cx, key, { w, w_cx => w.visit_constant_path_node(w_cx, node.target()) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Assoc.visit_constant_path_operator_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ConstantPathOperatorWriteNode) {
+    let key = rs.opt.unwrap(op_asgn_lhs_key(node.as_node()))
+    self_.around(self__cx, key, { w, w_cx => w.visit_constant_path_node(w_cx, node.target()) })
+    self_.visit(self__cx, node.value())
+}
+
+// The simple `or_asgn`/`and_asgn`/`op_asgn` forms: a leaf lhs.
+pub fn Assoc.visit_local_variable_or_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.LocalVariableOrWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_local_variable_and_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.LocalVariableAndWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_local_variable_operator_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.LocalVariableOperatorWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_instance_variable_or_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.InstanceVariableOrWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_instance_variable_and_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.InstanceVariableAndWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_instance_variable_operator_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.InstanceVariableOperatorWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_class_variable_or_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ClassVariableOrWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_class_variable_and_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ClassVariableAndWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_class_variable_operator_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ClassVariableOperatorWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_global_variable_or_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.GlobalVariableOrWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_global_variable_and_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.GlobalVariableAndWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_global_variable_operator_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.GlobalVariableOperatorWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_constant_or_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ConstantOrWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_constant_and_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ConstantAndWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.visit_constant_operator_write_node(mut self_: Assoc, self__cx: AssocCx, node: prism.ConstantOperatorWriteNode) { self_.leaf_lhs(self__cx, node.as_node(), node.value()) }
+
+pub fn Assoc.leaf_lhs(mut self_: Assoc, self__cx: AssocCx, node: prism.Node, value: prism.Node) {
+    let key = rs.opt.unwrap((match or_asgn_lhs_key(node) { .Some(x35_) => Option.Some(x35_), .None => op_asgn_lhs_key(node) }))
+    self_.around(self__cx, key, { _, __cx => ({}) })
+    self_.visit(self__cx, value)
+}
+
+pub fn opt_eq(eq: rn.cops.util.parser_eq.ParserEq, a: Option<prism.Node>, b: Option<prism.Node>) -> bool needs { std.sys.Env } {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(a), .Some(b)) => eq.equal(a, b)
+        _ => false
+    }
+}
+
+pub fn list_eq(eq: rn.cops.util.parser_eq.ParserEq, a: [prism.Node], b: [prism.Node]) -> bool needs { std.sys.Env } {
+    a.len() == b.len() && ({
+        let o37_ = true
+        for x36_ in ({
+            let o38_: Vec<(prism.Node, prism.Node)> = []
+            let l40_ = a
+            let r41_ = b
+            for i42_ in 0..std.num.min(l40_.len(), r41_.len()) { o38_.push((l40_[i42_], r41_[i42_])) }
+            o38_
+        }) {
+            let (x, y) = x36_
+            if !(eq.equal(x, y)) {
+                o37_ = false
+                break
+            }
+        }
+        o37_
+    })
+}
+
+/// A Parser `send`/`csend` reader for `reader_self_assignment?`.
+pub struct Reader {
+    csend: bool
+    name: Vec<u8>
+    receiver: Option<prism.Node>
+    args: Vec<prism.Node>
+}
+
+pub fn reader(node: prism.Node) -> Option<Reader> {
+    let c = (match (match node.as_call_node() { .Some(x44_) if (match x44_ { c => rn.cops.util.shapes.literal_block(c).is_none() }) => Option.Some(x44_), _ => Option<prism.CallNode>.None }) { .Some(t43_) => t43_, .None => return .None })
+    .Some(Reader { csend: c.is_safe_navigation(), name: c.name().as_slice().to_vec(), receiver: c.receiver(), args: rn.cops.util.parser_eq.parser_args(c.arguments(), c.block()) })
+}
+
+/// A constant's Parser namespace: `None` for none, `Some(None)` for `cbase`.
+pub enum Ns {
+    Nil
+    Cbase
+    Node(prism.Node)
+}
+
+pub fn const_parts(node: prism.Node) -> Option<(Ns, Vec<u8>)> {
+    if node.as_constant_read_node() is .Some(c) { return .Some((Ns.Nil, c.name().as_slice().to_vec())) }
+    let p = (match node.as_constant_path_node() { .Some(t45_) => t45_, .None => return .None })
+    let ns = (match p.parent() { .Some(x46_) => Ns.Node(x46_), .None => Ns.Cbase })
+    .Some((ns, (match p.name() { .Some(n) => n.as_slice().to_vec(), .None => [] })))
+}
+
+pub fn ns_eq(eq: rn.cops.util.parser_eq.ParserEq, a: Ns, b: Ns) -> bool needs { std.sys.Env } {
+    match (a, b) {
+        (Ns.Nil, Ns.Nil) | (Ns.Cbase, Ns.Cbase) => true
+        (Ns.Node(a), Ns.Node(b)) => eq.equal(a, b)
+        _ => false
+    }
+}
+
+/// `node.namespace == rhs.namespace && node.short_name == rhs.short_name`.
+pub fn casgn_self(eq: rn.cops.util.parser_eq.ParserEq, move ns: Ns, name: [u8], rhs: prism.Node) -> bool needs { std.sys.Env } {
+    (match const_parts(rhs) { .Some((rns, rname)) => ns_eq(eq, ns, rns) && name == rname, .None => false })
+}
+
+pub struct Checker {
+    eq: rn.cops.util.parser_eq.ParserEq
+    /// With `AllowRBSInlineAnnotation`: the nodes a `#:` comment belongs to.
+    annotated: Option<Set<(u64, u64, u8)>>
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+}
+
+pub fn Checker.add(mut self_: Checker, a47_: (u64, u64)) {
+    let (begin, end) = a47_
+    if self_.seen.insert((begin, end)) {
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+    }
+}
+
+/// `allow_rbs_inline_annotation? && rbs_inline_annotation?(node)`.
+pub fn Checker.annotated(self_: Checker, key: Option<(u64, u64, u8)>) -> bool {
+    match (self_.annotated, key) {
+        (.Some(set), .Some(k)) => set.contains(k)
+        _ => false
+    }
+}
+
+pub fn Checker.add_node(mut self_: Checker, node: prism.Node) {
+    let l = node.location()
+    self_.add((l.start(), l.end()))
+}
+
+pub fn Checker.is_call(self_: Checker, node: prism.Node) -> bool {
+    if node.as_local_variable_read_node() is .Some(local) {
+        return !self_.eq.numblock && match (local.name().as_slice()) {
+            s48_ if s48_.len() == 2 && s48_[0] == '_' && (s48_[1] >= '1' && s48_[1] <= '9') => true
+            _ => false
+        }
+    }
+    if node.as_it_local_variable_read_node().is_some() { return !self_.eq.it_blocks }
+    (match node.as_call_node() { .Some(c) => ({
+        rn.cops.util.shapes.literal_block(c).is_none() && !(self_.eq.fold_signed_numeric && rn.cops.util.parser_eq.signed_numeric(c).is_some()) && !(c.name().as_slice() == b"=~" && c.call_operator_loc().is_none() && (match c.receiver() { .Some(r) => ({
+            rn.cops.util.shapes.static_regexp(r, self_.eq.legacy_static_regexp)
+        }), .None => false }))
+    }), .None => false })
+}
+
+/// `on_send` for a `[]=` send: `handle_key_assignment`.
+pub fn Checker.key_assignment(self_: Checker, receiver: Option<prism.Node>, args: [prism.Node]) -> bool needs { std.sys.Env } {
+    let .Some((value, keys)) = rs.seq.split_last(args) else { return false }
+    let .Some(value) = value.as_call_node() else { return false }
+    // A `block` value raises upstream (`BlockNode#receiver`).
+    if rn.cops.util.shapes.literal_block(value).is_some() || value.name().as_slice() != b"[]" { return false }
+    opt_eq(self_.eq, receiver, value.receiver()) && !({
+        let o50_ = false
+        for x49_ in keys {
+            let key = x49_
+            if (self_.is_call(key)) {
+                o50_ = true
+                break
+            }
+        }
+        o50_
+    }) && list_eq(self_.eq, keys, rn.cops.util.parser_eq.parser_args(value.arguments(), value.block()))
+}
+
+pub fn Checker.on_call(mut self_: Checker, call: prism.CallNode) needs { std.sys.Env } {
+    let name = call.name().as_slice()
+    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    let hit = if name == b"[]=" { self_.key_assignment(call.receiver(), args) } else if name.ends_with(b"=") && !match name {
+        k51_ if (k51_ == b"==" || k51_ == b"===" || k51_ == b"!=" || k51_ == b"<=" || k51_ == b">=") => true
+        _ => false
+    } && args.len() == 1 {
+        // `handle_attribute_assignment`.
+        (match reader(args[0]) { .Some(r) => ({
+            r.args.is_empty() && opt_eq(self_.eq, call.receiver(), r.receiver) && r.name == name[..name.len() - 1]
+        }), .None => false })
+    } else { false }
+    if hit && !self_.annotated((match call.receiver() { .Some(r) => Option.Some(real_key(r)), .None => Option<(u64, u64, u8)>.None })) { self_.add(rn.cops.util.shapes.send_range(call)) }
+}
+
+/// `on_lvasgn` and its aliases.
+pub fn Checker.on_asgn(mut self_: Checker, node: prism.Node, name: [u8], value: prism.Node) {
+    let same = if node.as_local_variable_write_node().is_some() {
+        (match value.as_local_variable_read_node() { .Some(v) => v.name().as_slice() == name, .None => false })
+    } else if node.as_instance_variable_write_node().is_some() {
+        (match value.as_instance_variable_read_node() { .Some(v) => v.name().as_slice() == name, .None => false })
+    } else if node.as_class_variable_write_node().is_some() {
+        (match value.as_class_variable_read_node() { .Some(v) => v.name().as_slice() == name, .None => false })
+    } else {
+        (match value.as_global_variable_read_node() { .Some(v) => v.name().as_slice() == name, .None => false })
+    }
+    if same && !self_.annotated(Option.Some(real_key(value))) { self_.add_node(node) }
+}
+
+/// `on_masgn`.
+pub fn Checker.on_masgn(mut self_: Checker, node: prism.MultiWriteNode) {
+    let targets: Vec<prism.Node> = ({
+        let o53_: Vec<prism.Node> = []
+        for x52_ in ({
+            let o54_: Vec<prism.Node> = []
+            for x55_ in ({
+                let o56_: Vec<prism.Node> = []
+                for x57_ in node.lefts().iter() { o56_.push(x57_) }
+                for q58_ in rs.opt.list(node.rest()) {
+                    let r = q58_
+                    if !(r.as_implicit_rest_node().is_none()) { continue }
+                    let x57_ = q58_
+                    o56_.push(x57_)
+                }
+                o56_
+            }) { o54_.push(x55_) }
+            for x55_ in node.rights().iter() { o54_.push(x55_) }
+            o54_
+        }) { o53_.push(x52_) }
+        o53_
+    })
+    let value = node.value()
+    let .Some(array) = value.as_array_node() else { return }
+    let elements: Vec<prism.Node> = ({
+        let o60_: Vec<prism.Node> = []
+        for x59_ in array.elements().iter() { o60_.push(x59_) }
+        o60_
+    })
+    if targets.len() != elements.len() || !({
+        let o62_ = true
+        for x61_ in ({
+            let o63_: Vec<(prism.Node, prism.Node)> = []
+            let l65_ = targets
+            let r66_ = elements
+            for i67_ in 0..std.num.min(l65_.len(), r66_.len()) { o63_.push((l65_[i67_], r66_[i67_])) }
+            o63_
+        }) {
+            let (l, r) = x61_
+            if !(var_matches(l, r)) {
+                o62_ = false
+                break
+            }
+        }
+        o62_
+    }) { return }
+    if !self_.annotated(first_assignment(targets)) { self_.add_node(node.as_node()) }
+}
+
+/// `on_or_asgn`/`on_and_asgn`.
+pub fn Checker.on_or_asgn(mut self_: Checker, node: prism.Node, value: prism.Node) needs { std.sys.Env } {
+    let hit = if node.as_local_variable_or_write_node() is .Some(n) { local_read(value, n.name().as_slice()) } else if node.as_local_variable_and_write_node() is .Some(n) { local_read(value, n.name().as_slice()) } else if node.as_instance_variable_or_write_node() is .Some(n) { ivar_read(value, n.name().as_slice()) } else if node.as_instance_variable_and_write_node() is .Some(n) { ivar_read(value, n.name().as_slice()) } else if node.as_class_variable_or_write_node() is .Some(n) { cvar_read(value, n.name().as_slice()) } else if node.as_class_variable_and_write_node() is .Some(n) { cvar_read(value, n.name().as_slice()) } else if node.as_global_variable_or_write_node() is .Some(n) { gvar_read(value, n.name().as_slice()) } else if node.as_global_variable_and_write_node() is .Some(n) { gvar_read(value, n.name().as_slice()) } else if node.as_constant_or_write_node() is .Some(n) { casgn_self(self_.eq, Ns.Nil, n.name().as_slice(), value) } else if node.as_constant_and_write_node() is .Some(n) { casgn_self(self_.eq, Ns.Nil, n.name().as_slice(), value) } else if node.as_constant_path_or_write_node() is .Some(n) {
+        let (ns, name) = rs.opt.unwrap(const_parts(n.target().as_node()))
+        casgn_self(self_.eq, move ns, name, value)
+    } else if node.as_constant_path_and_write_node() is .Some(n) {
+        let (ns, name) = rs.opt.unwrap(const_parts(n.target().as_node()))
+        casgn_self(self_.eq, move ns, name, value)
+    } else if node.as_call_or_write_node() is .Some(n) {
+        let lhs = Reader { csend: n.is_safe_navigation(), name: n.read_name().as_slice().to_vec(), receiver: n.receiver(), args: [] }
+        self_.reader_self(lhs, value)
+    } else if node.as_call_and_write_node() is .Some(n) {
+        let lhs = Reader { csend: n.is_safe_navigation(), name: n.read_name().as_slice().to_vec(), receiver: n.receiver(), args: [] }
+        self_.reader_self(lhs, value)
+    } else if node.as_index_or_write_node() is .Some(n) {
+        let lhs = Reader { csend: n.is_safe_navigation(), name: b"[]".to_vec(), receiver: n.receiver(), args: rn.cops.util.parser_eq.parser_args(n.arguments(), (match n.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })) }
+        self_.reader_self(lhs, value)
+    } else if node.as_index_and_write_node() is .Some(n) {
+        let lhs = Reader { csend: n.is_safe_navigation(), name: b"[]".to_vec(), receiver: n.receiver(), args: rn.cops.util.parser_eq.parser_args(n.arguments(), (match n.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })) }
+        self_.reader_self(lhs, value)
+    } else { false }
+    if hit && !self_.annotated(or_asgn_lhs_key(node)) { self_.add_node(node) }
+}
+
+/// `reader_self_assignment?`.
+pub fn Checker.reader_self(self_: Checker, lhs: Reader, rhs: prism.Node) -> bool needs { std.sys.Env } {
+    let .Some(rhs) = reader(rhs) else { return false }
+    rhs.csend == lhs.csend && rhs.name == lhs.name && opt_eq(self_.eq, lhs.receiver, rhs.receiver) && list_eq(self_.eq, lhs.args, rhs.args) && !lhs.args.any({ key => self_.is_call(key) })
+}
+
+pub fn local_read(value: prism.Node, name: [u8]) -> bool {
+    (match value.as_local_variable_read_node() { .Some(v) => v.name().as_slice() == name, .None => false })
+}
+
+pub fn ivar_read(value: prism.Node, name: [u8]) -> bool {
+    (match value.as_instance_variable_read_node() { .Some(v) => v.name().as_slice() == name, .None => false })
+}
+
+pub fn cvar_read(value: prism.Node, name: [u8]) -> bool {
+    (match value.as_class_variable_read_node() { .Some(v) => v.name().as_slice() == name, .None => false })
+}
+
+pub fn gvar_read(value: prism.Node, name: [u8]) -> bool {
+    (match value.as_global_variable_read_node() { .Some(v) => v.name().as_slice() == name, .None => false })
+}
+
+/// `rhs_matches_lhs?` for an `mlhs` item.
+pub fn var_matches(lhs: prism.Node, rhs: prism.Node) -> bool {
+    if lhs.as_local_variable_target_node() is .Some(t) { return local_read(rhs, t.name().as_slice()) }
+    if lhs.as_instance_variable_target_node() is .Some(t) { return ivar_read(rhs, t.name().as_slice()) }
+    if lhs.as_class_variable_target_node() is .Some(t) { return cvar_read(rhs, t.name().as_slice()) }
+    if lhs.as_global_variable_target_node() is .Some(t) { return gvar_read(rhs, t.name().as_slice()) }
+    false
+}
+
+/// `MlhsNode#assignments.first`.
+pub fn first_assignment(targets: [prism.Node]) -> Option<(u64, u64, u8)> {
+    let first = (match rs.seq.first(targets) { .Some(t70_) => t70_, .None => return .None })
+    if first.as_splat_node() is .Some(s) {
+        return .Some((match s.expression() { .Some(e) => real_key(e), .None => real_key(first) }))
+    }
+    if first.as_multi_target_node() is .Some(m) {
+        let inner: Vec<prism.Node> = ({
+            let o72_: Vec<prism.Node> = []
+            for x71_ in ({
+                let o73_: Vec<prism.Node> = []
+                for x74_ in ({
+                    let o75_: Vec<prism.Node> = []
+                    for x76_ in m.lefts().iter() { o75_.push(x76_) }
+                    for q77_ in rs.opt.list(m.rest()) {
+                        let r = q77_
+                        if !(r.as_implicit_rest_node().is_none()) { continue }
+                        let x76_ = q77_
+                        o75_.push(x76_)
+                    }
+                    o75_
+                }) { o73_.push(x74_) }
+                for x74_ in m.rights().iter() { o73_.push(x74_) }
+                o73_
+            }) { o72_.push(x71_) }
+            o72_
+        })
+        return first_assignment(inner)
+    }
+    .Some(real_key(first))
+}
+
+/// The kinds the old walk's `visit_*` overrides ran for (the `*OrWriteNode`
+/// and `*AndWriteNode` ones from `visit_branch_node_enter`).
+pub const KINDS: [prism.Kind; 25] = [prism.Kind.CallNode, prism.Kind.IndexTargetNode, prism.Kind.LocalVariableWriteNode, prism.Kind.InstanceVariableWriteNode, prism.Kind.ClassVariableWriteNode, prism.Kind.GlobalVariableWriteNode, prism.Kind.ConstantWriteNode, prism.Kind.ConstantPathWriteNode, prism.Kind.MultiWriteNode, prism.Kind.LocalVariableOrWriteNode, prism.Kind.LocalVariableAndWriteNode, prism.Kind.InstanceVariableOrWriteNode, prism.Kind.InstanceVariableAndWriteNode, prism.Kind.ClassVariableOrWriteNode, prism.Kind.ClassVariableAndWriteNode, prism.Kind.GlobalVariableOrWriteNode, prism.Kind.GlobalVariableAndWriteNode, prism.Kind.ConstantOrWriteNode, prism.Kind.ConstantAndWriteNode, prism.Kind.ConstantPathOrWriteNode, prism.Kind.ConstantPathAndWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode]
+
+/// What the old walk did on reaching `node` (`entered`: through
+/// `visit_branch_node_enter`).
+pub fn Checker.on_node(mut self_: Checker, node: prism.Node, entered: bool) needs { std.sys.Env } {
+    if node.as_call_node() is .Some(node) { self_.on_call(node) } else if node.as_index_target_node() is .Some(node) {
+        let args = rn.cops.util.parser_eq.parser_args(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+        let key = real_key(node.receiver())
+        if self_.key_assignment(Option.Some(node.receiver()), args) && !self_.annotated(Option.Some(key)) { self_.add_node(node.as_node()) }
+    } else if node.as_local_variable_write_node() is .Some(node) {
+        self_.on_asgn(node.as_node(), node.name().as_slice(), node.value())
+    } else if node.as_instance_variable_write_node() is .Some(node) {
+        self_.on_asgn(node.as_node(), node.name().as_slice(), node.value())
+    } else if node.as_class_variable_write_node() is .Some(node) {
+        self_.on_asgn(node.as_node(), node.name().as_slice(), node.value())
+    } else if node.as_global_variable_write_node() is .Some(node) {
+        self_.on_asgn(node.as_node(), node.name().as_slice(), node.value())
+    } else if node.as_constant_write_node() is .Some(node) {
+        let value = node.value()
+        if casgn_self(self_.eq, Ns.Nil, node.name().as_slice(), value) && !self_.annotated(Option.Some(real_key(value))) { self_.add_node(node.as_node()) }
+    } else if node.as_constant_path_write_node() is .Some(node) {
+        let value = node.value()
+        let (ns, name) = rs.opt.unwrap(const_parts(node.target().as_node()))
+        if casgn_self(self_.eq, move ns, name, value) && !self_.annotated(Option.Some(real_key(value))) { self_.add_node(node.as_node()) }
+    } else if node.as_multi_write_node() is .Some(node) { self_.on_masgn(node) } else if entered && or_asgn_lhs_key(node).is_some() {
+        let value = or_asgn_value(node)
+        self_.on_or_asgn(node, value)
+    }
+}
+
+/// The value of an `*OrWriteNode`/`*AndWriteNode`.
+pub fn or_asgn_value(node: prism.Node) -> prism.Node {
+    if node.as_local_variable_or_write_node() is .Some(x) { return x.value() }
+    if node.as_local_variable_and_write_node() is .Some(x) { return x.value() }
+    if node.as_instance_variable_or_write_node() is .Some(x) { return x.value() }
+    if node.as_instance_variable_and_write_node() is .Some(x) { return x.value() }
+    if node.as_class_variable_or_write_node() is .Some(x) { return x.value() }
+    if node.as_class_variable_and_write_node() is .Some(x) { return x.value() }
+    if node.as_global_variable_or_write_node() is .Some(x) { return x.value() }
+    if node.as_global_variable_and_write_node() is .Some(x) { return x.value() }
+    if node.as_constant_or_write_node() is .Some(x) { return x.value() }
+    if node.as_constant_and_write_node() is .Some(x) { return x.value() }
+    if node.as_constant_path_or_write_node() is .Some(x) { return x.value() }
+    if node.as_constant_path_and_write_node() is .Some(x) { return x.value() }
+    if node.as_call_or_write_node() is .Some(x) { return x.value() }
+    if node.as_call_and_write_node() is .Some(x) { return x.value() }
+    if node.as_index_or_write_node() is .Some(x) { return x.value() }
+    if node.as_index_and_write_node() is .Some(x) { return x.value() }
+    rs.panic("unreachable")
+}
+
+pub fn or_asgn_lhs_key_name(l: prism.Location) -> Option<(u64, u64, u8)> { Option.Some(loc_key(l, LHS)) }
+
+pub fn op_asgn_lhs_key_name(l: prism.Location) -> Option<(u64, u64, u8)> { Option.Some(loc_key(l, LHS)) }
+
+pub fn rbs_annotated_text(all_: Vec<(u64, u64)>, src: [u8], i: u64) -> Option<[u8]> { (match rs.seq.get(all_, i) { .Some((s, e)) => Option.Some(src[s..e]), .None => Option<[u8]>.None }) }
+
+pub fn rbs_annotated_line(line_starts: Vec<u64>, pos: u64) -> u64 { rs.seq.partition_point(line_starts, { s => s <= pos }) }
+
+pub fn magic_comment_ws(s: [u8]) -> u64 {
+    ({
+        let o16_: u64 = 0
+        for q17_ in s {
+            let b = q17_
+            if !(rs.byte.is_ascii_whitespace(b)) { break }
+            let x15_ = q17_
+            o16_ += 1
+        }
+        o16_
+    })
+}
+
+pub fn encoding_comment_sep(b: Option<u8>) -> bool { (match b { .Some(b) => b == '#' || rs.byte.is_ascii_whitespace(b), .None => false }) }
+
+// rs.todo("item")

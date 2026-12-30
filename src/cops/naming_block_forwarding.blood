@@ -1,0 +1,433 @@
+namespace rn.cops.naming_block_forwarding
+
+pub const COP_NAME: str = "Naming/BlockForwarding"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingBlockForwarding), notes: "0 diffs: spec corpus; 5 repos own+default config; default repos at 3.1/3.4 anonymous, 3.1 explicit, 3.4 explicit BlockForwardingName blk, 3.3 anonymous and explicit with BlockForwardingName proc; -a/-A on rails/mastodon/discourse and spec corpus -A." }
+
+@derive(Copy)
+pub struct BlockForwarding {
+
+}
+
+pub struct Cfg {
+    anonymous: bool
+    forwarding_name: Vec<u8>
+    /// `target_ruby_version <= 3.3` (`invalidates_syntax?`).
+    block_bug: bool
+    /// `Config#it_block`: `it` in a parameterless block is an lvar.
+    it_lvar: bool
+}
+
+pub fn BlockForwarding.name(self_: BlockForwarding) -> str from {} { COP_NAME }
+
+pub fn BlockForwarding.configure(self_: BlockForwarding, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let anonymous = match cop_config.str("EnforcedStyle") {
+        .Some("anonymous") => true
+        .Some("explicit") => false
+        other => return .Err("unsupported EnforcedStyle ${rs.debug_any(other)}")
+    }
+    let forwarding_name = match cop_config.get("BlockForwardingName") {
+        .None => b"block".to_vec()
+        .Some(v) => match v.as_str() {
+            .Some(s) => std.bytes.of_str(s)
+            .None => return .Err("non-string BlockForwardingName".clone())
+        }
+    }
+    .Ok(rn.cops.ConfiguredCop.NamingBlockForwardingCfg(Box.new(Cfg { anonymous, forwarding_name, block_bug: config.target_ruby_version() <= 3.3, it_lvar: config.it_block() })))
+}
+
+pub fn BlockForwarding.native_autocorrect(self_: BlockForwarding) -> bool { true }
+
+/// How `add_parentheses` would wrap an argument's parent, if it must.
+@derive(Copy)
+pub enum Parens {
+    /// Parenthesized, or an index call.
+    None
+    /// A send/super: the character at `args_begin` (right after the selector
+    /// or keyword) and the send's end.
+    Call { args_begin: u64, send_end: u64 }
+    /// The def's unparenthesized `args`.
+    Args { begin: u64, end: u64 }
+}
+
+@derive(Copy)
+pub struct Pass {
+    begin: u64
+    end: u64
+    in_block: bool
+    sym: bool
+    parens: Parens
+}
+
+pub struct Def {
+    /// The `blockarg`'s range and parentheses, when the def is not already
+    /// in the expected style.
+    blockarg: Option<(u64, u64, Parens)>
+    /// Explicit style: `BlockForwardingName` is used as a local variable.
+    name_in_use: bool
+    passes: rs.Range
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let src = file.source.raw[..]
+    let (c, c_cx) = (Collector { passes: [], defs: [] }, CollectorCx { cfg: self_, src })
+    c.collect(c_cx, file.nodes())
+    let offenses: Vec<rn.offense.Offense> = []
+    let seen: Set<(u64, u64)> = Set.new()
+    for def in c.defs {
+        let .Some((ab, ae, aparens)) = def.blockarg else { continue }
+        let passes = c.passes[def.passes.start..def.passes.end]
+        if self_.block_bug && ({
+            let o1_ = false
+            for x0_ in passes {
+                let p = x0_
+                if (p.in_block) {
+                    o1_ = true
+                    break
+                }
+            }
+            o1_
+        }) { continue }
+        let arg_src = src[ab..ae]
+        for p in passes {
+            if !p.sym && src[p.begin..p.end] == arg_src {
+                self_.register(src, p.begin, p.end, p.parens, def, mut seen, mut offenses)
+            }
+        }
+        self_.register(src, ab, ae, aparens, def, mut seen, mut offenses)
+    }
+    offenses
+}
+
+pub fn Cfg.register(self_: Cfg, src: [u8], begin: u64, end: u64, parens: Parens, def: Def, mut seen: Set<(u64, u64)>, mut offenses: Vec<rn.offense.Offense>) {
+    if !seen.insert((begin, end)) { return }
+    let style = if self_.anonymous { "anonymous" } else { "explicit" }
+    let c = rn.corrector.Corrector.new(src.len())
+    if self_.anonymous {
+        let _ = c.replace(begin, end, "&")
+        match parens {
+            Parens.None => {}
+            Parens.Call { args_begin, send_end } => {
+                let e = std.num.min((args_begin + char_len(src, args_begin)), src.len())
+                let _ = c.remove(args_begin, e)
+                let _ = c.insert_before(args_begin, e, "(")
+                let _ = c.insert_after(send_end, send_end, ")")
+            }
+            Parens.Args { begin, end } => {
+                let pos = begin
+                while pos > 0 && match (src[pos - 1]) {
+                    ' ' | '\t' => true
+                    _ => false
+                } { pos -= 1 }
+                while pos > 0 && src[pos - 1] == '\n' { pos -= 1 }
+                let _ = c.replace(pos, begin, "(")
+                let _ = c.insert_after(begin, end, ")")
+            }
+        }
+    } else if !def.name_in_use {
+        let text = b"&".to_vec()
+        rs.bytes.extend(mut text, self_.forwarding_name)
+        let _ = c.replace(begin, end, text)
+    }
+    let correctable = !c.is_empty()
+    offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Use ${style} block forwarding.", begin, end, correctable, corrector: (if correctable { Option.Some(c) } else { Option<rn.corrector.Corrector>.None }), ..rn.offense.Offense.default() })
+}
+
+pub fn char_len(src: [u8], at: u64) -> u64 {
+    match rs.seq.get(src, at) {
+        .Some(b) if b >= 0xF0 => 4
+        .Some(b) if b >= 0xE0 => 3
+        .Some(b) if b >= 0xC0 => 2
+        _ => 1
+    }
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+/// What [Collector] reads but never changes.
+@derive(Copy)
+pub struct CollectorCx {
+    cfg: view Cfg
+    src: [u8]
+}
+
+/// Records, in Parser's pre-order, every `block_pass` and, for every def,
+/// the `block_pass`es under it.
+pub struct Collector {
+    passes: Vec<Pass>
+    defs: Vec<Def>
+}
+
+pub fn Collector.def_info(self_: Collector, self__cx: CollectorCx, node: prism.DefNode) -> Def {
+    let empty = Def { blockarg: Option<(u64, u64, Parens)>.None, name_in_use: false, passes: rs.Range { start: 0, end: 0 } }
+    let .Some(params) = node.parameters() else { return empty }
+    let .Some(blockarg) = (match params.block() { .Some(b) => b.as_block_parameter_node(), .None => Option<prism.BlockParameterNode>.None }) else { return empty }
+    let (ab, ae) = range(blockarg.location())
+    let body = node.body()
+    let name_in_use: bool = false
+    if self__cx.cfg.anonymous {
+        if blockarg.name().is_none() { return empty }
+        let kw = KwFinder { found: false }
+        kw.visit_direct(params.as_node())
+        if kw.found { return empty }
+        // `last_argument.source[1..]`.
+        if lvar_used(body, self__cx.src[ab + 1..ae], self__cx.cfg.it_lvar) { return empty }
+    } else {
+        if blockarg.name().is_some() { return empty }
+        name_in_use = lvar_used(body, self__cx.cfg.forwarding_name, self__cx.cfg.it_lvar)
+    }
+    let parens = if node.lparen_loc().is_some() { Parens.None } else {
+        let (b, e) = range(params.location())
+        Parens.Args { begin: b, end: e }
+    }
+    Def { blockarg: Option.Some((ab, ae, parens)), name_in_use, passes: rs.Range { start: 0, end: 0 } }
+}
+
+pub fn call_parens(call: prism.CallNode) -> Parens {
+    if (match call.opening_loc() { .Some(o) => o.as_slice() == b"(", .None => false }) { return Parens.None }
+    let name = call.name()
+    let name = name.as_slice()
+    if (name == b"[]" || name == b"[]=") && call.call_operator_loc().is_none() { return Parens.None }
+    match call.message_loc() {
+        .Some(m) => Parens.Call { args_begin: m.end(), send_end: rn.cops.util.shapes.send_range(call).1 }
+        .None => Parens.None
+    }
+}
+
+pub fn Collector.collect(mut self_: Collector, self__cx: CollectorCx, nodes: rn.cops.nodes.NodeIndex) {
+    // Defs whose passes are still being recorded: (index, subtree end).
+    let open: Vec<(u64, u32)> = []
+    for id in nodes.ids_of_any([prism.Kind.DefNode, prism.Kind.BlockArgumentNode]) {
+        while rs.seq.last(open) is .Some((idx, end)) {
+            if id < end { break }
+            self_.defs[idx].passes.end = self_.passes.len()
+            let _ = open.try_pop()
+        }
+        let node = nodes.node(id)
+        if node.as_def_node() is .Some(def) {
+            let info = self_.def_info(self__cx, def)
+            let start = self_.passes.len()
+            info.passes = rs.Range { start: start, end: start }
+            open.push((self_.defs.len(), nodes.subtree(id).end))
+            self_.defs.push(move info)
+        } else if node.as_block_argument_node() is .Some(arg) { self_.pass(self__cx, nodes, id, arg) }
+    }
+    for (idx, _) in open { self_.defs[idx].passes.end = self_.passes.len() }
+}
+
+pub fn Collector.pass(mut self_: Collector, self__cx: CollectorCx, nodes: rn.cops.nodes.NodeIndex, id: u32, node: prism.BlockArgumentNode) {
+    let (begin, end) = range(node.location())
+    let parent = nodes.parent_node(id)
+    // The parentheses `add_parentheses` would add around the parent's
+    // arguments, when this is the parent's block.
+    let parens = match parent {
+        .Some(p) if (match p.as_call_node() { .Some(c) => pass_is_block(begin, end, c.block()), .None => false }) => { call_parens(rs.opt.unwrap(p.as_call_node())) }
+        .Some(p) if (match p.as_super_node() { .Some(s) => pass_is_block(begin, end, s.block()), .None => false }) => {
+            let s = rs.opt.unwrap(p.as_super_node())
+            if s.lparen_loc().is_some() { Parens.None } else {
+                Parens.Call { args_begin: s.keyword_loc().end(), send_end: s.location().end() }
+            }
+        }
+        _ => Parens.None
+    }
+    // Parser `any_block` ancestors: calls and `super`s with a literal
+    // block (from their receiver and arguments too), `zsuper`s with a
+    // block and lambdas.
+    let in_block = ({
+        let o3_ = false
+        for x2_ in nodes.ancestors(id) {
+            let a = x2_
+            if (({
+                let n = nodes.node(a)
+                if n.as_call_node() is .Some(c) {
+                    (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+                } else if n.as_super_node() is .Some(s) {
+                    (match s.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+                } else if n.as_forwarding_super_node() is .Some(f) { f.block().is_some() } else { n.as_lambda_node().is_some() }
+            })) {
+                o3_ = true
+                break
+            }
+        }
+        o3_
+    })
+    self_.passes.push(Pass { begin, end, in_block, sym: (match node.expression() { .Some(e) => e.as_symbol_node().is_some(), .None => false }), parens })
+}
+
+/// `kwarg`/`kwoptarg` descendants of the def's `args`.
+@derive(Copy)
+pub struct KwFinder {
+    found: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn KwFinder.visit(mut self_: KwFinder, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn KwFinder.visit_direct(mut self_: KwFinder, node: prism.Node) {
+    match node.kind() {
+        .RequiredKeywordParameterNode => self_.visit_required_keyword_parameter_node(rs.opt.unwrap(node.as_required_keyword_parameter_node()))
+        .OptionalKeywordParameterNode => self_.visit_optional_keyword_parameter_node(rs.opt.unwrap(node.as_optional_keyword_parameter_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn KwFinder.visit_below(mut self_: KwFinder, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn KwFinder.visit_required_keyword_parameter_node(mut self_: KwFinder, _node: prism.RequiredKeywordParameterNode) { self_.found = true }
+
+pub fn KwFinder.visit_optional_keyword_parameter_node(mut self_: KwFinder, _node: prism.OptionalKeywordParameterNode) { self_.found = true }
+
+/// `use_block_argument_as_local_variable?`: an `lvar`/`lvasgn` named `name`
+/// in the body, outside a `block_pass`. `it` is an `lvar` only from Ruby 3.4
+/// (`ruby34`); before that Parser reads it as a method call.
+pub fn lvar_used(body: Option<prism.Node>, name: [u8], ruby34: bool) -> bool {
+    let .Some(body) = body else { return false }
+    let (f, f_cx) = (LvarFinder { ruby34, in_pattern: false, found: false }, LvarFinderCx { name })
+    f.visit(f_cx, body)
+    f.found
+}
+
+/// What [LvarFinder] reads but never changes.
+@derive(Copy)
+pub struct LvarFinderCx {
+    name: [u8]
+}
+
+pub struct LvarFinder {
+    ruby34: bool
+    in_pattern: bool
+    found: bool
+}
+
+pub fn LvarFinder.hit(mut self_: LvarFinder, self__cx: LvarFinderCx, name: [u8]) { if name == self__cx.name { self_.found = true } }
+
+pub fn LvarFinder.visit_pattern(mut self_: LvarFinder, self__cx: LvarFinderCx, pattern: prism.Node) {
+    let was = std.mem.replace(mut self_.in_pattern, true)
+    self_.visit(self__cx, pattern)
+    self_.in_pattern = was
+}
+
+pub fn LvarFinder.visit_not_pattern(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.Node) {
+    let was = std.mem.replace(mut self_.in_pattern, false)
+    self_.visit(self__cx, node)
+    self_.in_pattern = was
+}
+
+/// An `in` clause's pattern, with its guard (an IfNode/UnlessNode around
+/// the pattern) read as an expression.
+pub fn LvarFinder.visit_in_pattern(mut self_: LvarFinder, self__cx: LvarFinderCx, pattern: prism.Node) {
+    if pattern.as_if_node() is .Some(i) {
+        if i.statements() is .Some(s) { self_.visit_pattern(self__cx, s.as_node()) }
+        self_.visit_not_pattern(self__cx, i.predicate())
+    } else if pattern.as_unless_node() is .Some(u) {
+        if u.statements() is .Some(s) { self_.visit_pattern(self__cx, s.as_node()) }
+        self_.visit_not_pattern(self__cx, u.predicate())
+    } else { self_.visit_pattern(self__cx, pattern) }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn LvarFinder.visit(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.Node) {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn LvarFinder.visit_direct(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.Node) {
+    match node.kind() {
+        .LocalVariableReadNode => self_.visit_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_local_variable_read_node()))
+        .ItLocalVariableReadNode => self_.visit_it_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_it_local_variable_read_node()))
+        .BlockArgumentNode => self_.visit_block_argument_node(self__cx, rs.opt.unwrap(node.as_block_argument_node()))
+        .LocalVariableWriteNode => self_.visit_local_variable_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_write_node()))
+        .LocalVariableAndWriteNode => self_.visit_local_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_and_write_node()))
+        .LocalVariableOrWriteNode => self_.visit_local_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_or_write_node()))
+        .LocalVariableOperatorWriteNode => self_.visit_local_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_operator_write_node()))
+        .LocalVariableTargetNode => self_.visit_local_variable_target_node(self__cx, rs.opt.unwrap(node.as_local_variable_target_node()))
+        .MatchWriteNode => self_.visit_match_write_node(self__cx, rs.opt.unwrap(node.as_match_write_node()))
+        .CaseMatchNode => self_.visit_case_match_node(self__cx, rs.opt.unwrap(node.as_case_match_node()))
+        .MatchPredicateNode => self_.visit_match_predicate_node(self__cx, rs.opt.unwrap(node.as_match_predicate_node()))
+        .MatchRequiredNode => self_.visit_match_required_node(self__cx, rs.opt.unwrap(node.as_match_required_node()))
+        .PinnedExpressionNode => self_.visit_pinned_expression_node(self__cx, rs.opt.unwrap(node.as_pinned_expression_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn LvarFinder.visit_below(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn LvarFinder.visit_local_variable_read_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.LocalVariableReadNode) { self_.hit(self__cx, node.name().as_slice()) }
+
+pub fn LvarFinder.visit_it_local_variable_read_node(mut self_: LvarFinder, self__cx: LvarFinderCx, _node: prism.ItLocalVariableReadNode) { if self_.ruby34 { self_.hit(self__cx, b"it") } }
+
+pub fn LvarFinder.visit_block_argument_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.BlockArgumentNode) {
+    if node.expression() is .Some(e) && e.as_local_variable_read_node().is_none() { self_.visit(self__cx, e) }
+}
+
+pub fn LvarFinder.visit_local_variable_write_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.LocalVariableWriteNode) {
+    self_.hit(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn LvarFinder.visit_local_variable_and_write_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.LocalVariableAndWriteNode) {
+    self_.hit(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn LvarFinder.visit_local_variable_or_write_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.LocalVariableOrWriteNode) {
+    self_.hit(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn LvarFinder.visit_local_variable_operator_write_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.LocalVariableOperatorWriteNode) {
+    self_.hit(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn LvarFinder.visit_local_variable_target_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.LocalVariableTargetNode) {
+    if !self_.in_pattern { self_.hit(self__cx, node.name().as_slice()) }
+}
+
+pub fn LvarFinder.visit_match_write_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.MatchWriteNode) { self_.visit_direct(self__cx, node.call().as_node()) }
+
+pub fn LvarFinder.visit_case_match_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.CaseMatchNode) {
+    if node.predicate() is .Some(p) { self_.visit(self__cx, p) }
+    for c in node.conditions().iter() {
+        if c.as_in_node() is .Some(i) {
+            self_.visit_in_pattern(self__cx, i.pattern())
+            if i.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+        } else { self_.visit(self__cx, c) }
+    }
+    if node.else_clause() is .Some(e) { self_.visit_direct(self__cx, e.as_node()) }
+}
+
+pub fn LvarFinder.visit_match_predicate_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.MatchPredicateNode) {
+    self_.visit(self__cx, node.value())
+    self_.visit_pattern(self__cx, node.pattern())
+}
+
+pub fn LvarFinder.visit_match_required_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.MatchRequiredNode) {
+    self_.visit(self__cx, node.value())
+    self_.visit_pattern(self__cx, node.pattern())
+}
+
+pub fn LvarFinder.visit_pinned_expression_node(mut self_: LvarFinder, self__cx: LvarFinderCx, node: prism.PinnedExpressionNode) { self_.visit_not_pattern(self__cx, node.expression()) }
+
+pub fn pass_is_block(begin: u64, end: u64, b: Option<prism.Node>) -> bool {
+    (match b { .Some(b) => ({
+        range(b.location()) == (begin, end) && b.as_block_argument_node().is_some()
+    }), .None => false })
+}

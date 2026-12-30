@@ -1,0 +1,604 @@
+namespace rn.cops.naming_rescued_exceptions_variable_name
+
+pub const COP_NAME: str = "Naming/RescuedExceptionsVariableName"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingRescuedExceptionsVariableName), notes: "0 diffs: spec corpus, real repos (own and default config), PreferredName err/error/ex/exception/_err/\u{e9} on default repos, Ruby 3.4 implicit `it` edge cases, non-UTF-8 sources (ISO-8859-1, Windows-1252, Shift_JIS, binary, CRLF, BOM) at no target, 2.7, 3.4, 3.4 parser_prism and 3.4 parser_whitequark incl. -a/-A (with a non-ASCII PreferredName: offenses, and -a/-A on UTF-8 sources only), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus" }
+
+@derive(Copy)
+pub struct RescuedExceptionsVariableName {
+
+}
+
+pub struct Cfg {
+    preferred: str
+    /// Whether upstream's AST reads an implicit `it` as `(lvar :it)`.
+    it_lvar: bool
+}
+
+pub fn RescuedExceptionsVariableName.name(self_: RescuedExceptionsVariableName) -> str from {} { COP_NAME }
+
+pub fn RescuedExceptionsVariableName.native_autocorrect(self_: RescuedExceptionsVariableName) -> bool { true }
+
+pub fn RescuedExceptionsVariableName.configure(self_: RescuedExceptionsVariableName, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let preferred = match cop_config.get("PreferredName") {
+        .None => "e".clone()
+        .Some(v) => match v.as_str() {
+            .Some(s) => "${s}"
+            .None => return .Err("PreferredName is not a string")
+        }
+    }
+    let it_lvar = config.it_block()
+    .Ok(rn.cops.ConfiguredCop.NamingRescuedExceptionsVariableNameCfg(Box.new(Cfg { preferred, it_lvar })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let w_cx = WalkerCx { cfg: self_, src: file.source }
+    let offenses: Vec<rn.offense.Offense> = []
+    let errors: Vec<u64> = []
+    for (id, node) in nodes.of(prism.Kind.RescueNode) {
+        // The old walk's `depth` and stack where it reached this
+        // `resbody` (before pushing it). Its stack held the branch nodes
+        // entered through `visit` and, reached through typed fields,
+        // the kinds it overrode (unless the same node was on top). A
+        // `RescueNode` is popped before its `subsequent` is visited and
+        // adds no depth to it; a `RescueModifierNode` adds depth to its
+        // `rescue_expression` only.
+        let depth: u64 = 0
+        let chain: Vec<u32> = []
+        let child = id
+        for a in nodes.ancestors(id) {
+            let an = nodes.node(a)
+            match nodes.kind(a) {
+                prism.Kind.RescueNode if nodes.kind(child) == prism.Kind.RescueNode => {}
+                prism.Kind.RescueNode => {
+                    depth += 1
+                    chain.push(a)
+                }
+                prism.Kind.RescueModifierNode => {
+                    let r = rs.opt.unwrap(an.as_rescue_modifier_node())
+                    if same(r.rescue_expression(), nodes.node(child)) { depth += 1 }
+                    chain.push(a)
+                }
+                _ => chain.push(a)
+            }
+            child = a
+        }
+        if depth > 0 { continue }
+        // A walker per `resbody`: its stack holds views of this loop's nodes.
+        let w = Walker { stack: [], depth: 0, offenses: [], errors: [] }
+        let v2_ = chain
+        for i1_ in 0..v2_.len() {
+            let a = v2_[v2_.len() - 1 - i1_]
+            let an = nodes.node(a)
+            if nodes.entered(a) { w.stack.push(an) } else if match (nodes.kind(a)) {
+                prism.Kind.RescueNode | prism.Kind.StatementsNode | prism.Kind.ArgumentsNode | prism.Kind.ElseNode | prism.Kind.EnsureNode | prism.Kind.BlockNode | prism.Kind.BlockArgumentNode | prism.Kind.ConstantPathNode | prism.Kind.CallNode | prism.Kind.ParametersNode => true
+                _ => false
+            } {
+                if (match rs.seq.last(w.stack) { .Some(top) => !same(top, an), .None => true }) { w.stack.push(an) }
+            }
+        }
+        w.depth = depth
+        w.on_resbody(w_cx, rs.opt.unwrap(node.as_rescue_node()))
+        rs.seq.extend(mut offenses, move w.offenses)
+        rs.seq.extend(mut errors, move w.errors)
+    }
+    if !errors.is_empty() {
+        let idx = file.source.line_index()
+        for begin in errors {
+            let (line, column) = idx.line_col(begin)
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "Encoding::CompatibilityError", message: "incompatible character encodings: UTF-8 and ASCII-8BIT" })
+        }
+    }
+    offenses
+}
+
+/// One Parser node of interest, in pre-order.
+pub enum Ev {
+    Lvar { name: [u8], begin: u64, end: u64, colon: Option<(u64, u64)> }
+    /// `end`: the index after the node's subtree (its rhs).
+    Lvasgn { name: [u8], end: u64 }
+    /// `rhs`: the index where the rhs's events start.
+    Masgn { rhs: u64, end: u64 }
+}
+
+/// Flattens Prism subtrees into the Parser pre-order events.
+pub struct Flat {
+    ev: Vec<Ev>
+    it_lvar: bool
+}
+
+pub fn Flat.new(it_lvar: bool) -> Flat { Flat { ev: [], it_lvar } }
+
+pub fn Flat.lvasgn(mut self_: Flat, name: [u8]) {
+    let end = self_.ev.len() + 1
+    self_.ev.push(Ev.Lvasgn { name, end })
+}
+
+/// A target of a multiple assignment, `rescue =>` or `for`.
+pub fn Flat.target(mut self_: Flat, node: prism.Node) {
+    if node.as_local_variable_target_node() is .Some(t) { self_.lvasgn(t.name().as_slice()) } else if node.as_splat_node() is .Some(s) { if s.expression() is .Some(e) { self_.target(e) } } else if node.as_multi_target_node() is .Some(m) { self_.visit_multi_target_node(m) } else { self_.visit(node) }
+}
+
+pub fn Flat.targets(mut self_: Flat, lefts: prism.NodeList, rest: Option<prism.Node>, rights: prism.NodeList) {
+    for n in lefts.iter() { self_.target(n) }
+    if rest is .Some(r) { self_.target(r) }
+    for n in rights.iter() { self_.target(n) }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Flat.visit(mut self_: Flat, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Flat.visit_direct(mut self_: Flat, node: prism.Node) {
+    match node.kind() {
+        .LocalVariableReadNode => self_.visit_local_variable_read_node(rs.opt.unwrap(node.as_local_variable_read_node()))
+        .ItLocalVariableReadNode => self_.visit_it_local_variable_read_node(rs.opt.unwrap(node.as_it_local_variable_read_node()))
+        .AssocNode => self_.visit_assoc_node(rs.opt.unwrap(node.as_assoc_node()))
+        .LocalVariableWriteNode => self_.visit_local_variable_write_node(rs.opt.unwrap(node.as_local_variable_write_node()))
+        .LocalVariableOperatorWriteNode => self_.visit_local_variable_operator_write_node(rs.opt.unwrap(node.as_local_variable_operator_write_node()))
+        .LocalVariableOrWriteNode => self_.visit_local_variable_or_write_node(rs.opt.unwrap(node.as_local_variable_or_write_node()))
+        .LocalVariableAndWriteNode => self_.visit_local_variable_and_write_node(rs.opt.unwrap(node.as_local_variable_and_write_node()))
+        .MultiWriteNode => self_.visit_multi_write_node(rs.opt.unwrap(node.as_multi_write_node()))
+        .MultiTargetNode => self_.visit_multi_target_node(rs.opt.unwrap(node.as_multi_target_node()))
+        .RescueNode => self_.visit_rescue_node(rs.opt.unwrap(node.as_rescue_node()))
+        .ForNode => self_.visit_for_node(rs.opt.unwrap(node.as_for_node()))
+        .UnlessNode => self_.visit_unless_node(rs.opt.unwrap(node.as_unless_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Flat.visit_below(mut self_: Flat, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Flat.visit_local_variable_read_node(mut self_: Flat, node: prism.LocalVariableReadNode) {
+    let loc = node.location()
+    self_.ev.push(Ev.Lvar { name: node.name().as_slice(), begin: loc.start(), end: loc.end(), colon: Option<(u64, u64)>.None })
+}
+
+pub fn Flat.visit_it_local_variable_read_node(mut self_: Flat, node: prism.ItLocalVariableReadNode) {
+    if self_.it_lvar {
+        let loc = node.location()
+        self_.ev.push(Ev.Lvar { name: b"it", begin: loc.start(), end: loc.end(), colon: Option<(u64, u64)>.None })
+    }
+}
+
+pub fn Flat.visit_assoc_node(mut self_: Flat, node: prism.AssocNode) {
+    let value = node.value()
+    let omitted = (match value.as_implicit_node() { .Some(i) => i.value().as_local_variable_read_node(), .None => Option<prism.LocalVariableReadNode>.None })
+    let colon = (match (match node.key().as_symbol_node() { .Some(s) => s.closing_loc(), .None => Option<prism.Location>.None }) { .Some(c) => Option.Some((c.start(), c.end())), .None => Option<(u64, u64)>.None })
+    match (omitted, colon) {
+        (.Some(lvar), .Some(colon)) => {
+            self_.visit(node.key())
+            let loc = lvar.location()
+            self_.ev.push(Ev.Lvar { name: lvar.name().as_slice(), begin: loc.start(), end: loc.end(), colon: Option.Some(colon) })
+        }
+        _ => self_.visit_below(node.as_node())
+    }
+}
+
+pub fn Flat.visit_local_variable_write_node(mut self_: Flat, node: prism.LocalVariableWriteNode) {
+    let i = self_.ev.len()
+    self_.lvasgn(node.name().as_slice())
+    self_.visit(node.value())
+    let end = self_.ev.len()
+    // [Flat.lvasgn] pushed this node's event at `i`.
+    if self_.ev[i] is Ev.Lvasgn { .. } { self_.ev[i] = Ev.Lvasgn { name: node.name().as_slice(), end } }
+}
+
+pub fn Flat.visit_local_variable_operator_write_node(mut self_: Flat, node: prism.LocalVariableOperatorWriteNode) {
+    self_.lvasgn(node.name().as_slice())
+    self_.visit(node.value())
+}
+
+pub fn Flat.visit_local_variable_or_write_node(mut self_: Flat, node: prism.LocalVariableOrWriteNode) {
+    self_.lvasgn(node.name().as_slice())
+    self_.visit(node.value())
+}
+
+pub fn Flat.visit_local_variable_and_write_node(mut self_: Flat, node: prism.LocalVariableAndWriteNode) {
+    self_.lvasgn(node.name().as_slice())
+    self_.visit(node.value())
+}
+
+pub fn Flat.visit_multi_write_node(mut self_: Flat, node: prism.MultiWriteNode) {
+    let i = self_.ev.len()
+    self_.ev.push(Ev.Masgn { rhs: 0, end: 0 })
+    self_.targets(node.lefts(), node.rest(), node.rights())
+    let rhs = self_.ev.len()
+    self_.visit(node.value())
+    let end = self_.ev.len()
+    self_.ev[i] = Ev.Masgn { rhs, end }
+}
+
+pub fn Flat.visit_multi_target_node(mut self_: Flat, node: prism.MultiTargetNode) { self_.targets(node.lefts(), node.rest(), node.rights()) }
+
+pub fn Flat.visit_rescue_node(mut self_: Flat, node: prism.RescueNode) {
+    for e in node.exceptions().iter() { self_.visit(e) }
+    if node.reference() is .Some(r) { self_.target(r) }
+    if node.statements() is .Some(s) { self_.visit_direct(s.as_node()) }
+    if node.subsequent() is .Some(s) { self_.visit_rescue_node(s) }
+}
+
+pub fn Flat.visit_for_node(mut self_: Flat, node: prism.ForNode) {
+    self_.target(node.index())
+    self_.visit(node.collection())
+    if node.statements() is .Some(s) { self_.visit_direct(s.as_node()) }
+}
+
+pub fn Flat.visit_unless_node(mut self_: Flat, node: prism.UnlessNode) {
+    self_.visit(node.predicate())
+    if node.else_clause() is .Some(e) { self_.visit_direct(e.as_node()) }
+    if node.statements() is .Some(s) { self_.visit_direct(s.as_node()) }
+}
+
+/// `correct_node` over the events `lo..hi`: renames the matching `lvar`s,
+/// and returns true at the first reassignment (after correcting its rhs).
+pub fn correct(ev: [Ev], lo: u64, hi: u64, off: [u8], pref: str, mut edits: Vec<rn.offense.Edit>) -> bool {
+    for i in lo..hi {
+        match ev[i] {
+            Ev.Lvar { name, begin, end, colon } if name == off => {
+                let (b, e, text) = match colon {
+                    .Some((b, e)) => (b, e, ": ${pref}")
+                    .None => (begin, end, pref.clone())
+                }
+                edits.push(edit(b, e, move text))
+            }
+            Ev.Lvasgn { name, end } if name == off => {
+                correct(ev, i + 1, end, off, pref, mut edits)
+                return true
+            }
+            Ev.Masgn { rhs, end } => {
+                let assigns = false
+                for x in ev[i + 1..end] {
+                    if (match x {
+                        Ev.Lvasgn { name, .. } if (name == off) => true
+                        _ => false
+                    }) {
+                        assigns = true
+                        break
+                    }
+                }
+                if assigns {
+                    correct(ev, rhs, end, off, pref, mut edits)
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn edit(begin: u64, end: u64, move text: str) -> rn.offense.Edit {
+    rn.offense.Edit { begin, end, replacement: std.bytes.of_str(text), replacement_json: Option<rn.offense.ReplacementJson>.None }
+}
+
+pub fn dup(n: prism.Node) -> prism.Node {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the
+    // parse result's lifetime, and has no `Drop` impl; a bitwise copy is
+    // just another handle to the same node.
+    ({ n })
+}
+
+pub fn same(a: prism.Node, b: prism.Node) -> bool {
+    a.kind() == b.kind() && a.location().start().to_u32() == b.location().start().to_u32() && a.location().end().to_u32() == b.location().end().to_u32()
+}
+
+pub fn is_opt(a: Option<prism.Node>, b: prism.Node) -> bool { (match a { .Some(a) => same(a, b), .None => false }) }
+
+/// The nodes after `child` in `list`.
+pub fn after(list: prism.NodeList, child: prism.Node) -> Vec<prism.Node> {
+    let seen: bool = false
+    let out: Vec<prism.Node> = []
+    for n in list.iter() {
+        if seen { out.push(n) } else if same(n, child) { seen = true }
+    }
+    out
+}
+
+pub fn push_opt(mut out: Vec<prism.Node>, n: Option<prism.Node>) { if n is .Some(n) { out.push(n) } }
+
+/// For the `kwbegin` at `stack[k]`: whether its Parser parent is a
+/// `send`/`csend`, and Prism nodes whose flattening gives its Parser right
+/// siblings, in order.
+pub fn parser_context(stack: [prism.Node], k: u64) -> (bool, Vec<prism.Node>) {
+    let c = k
+    while c > 0 {
+        let parent = stack[c - 1]
+        let child = stack[c]
+        let grand = if c >= 2 { Option.Some(stack[c - 2]) } else { Option<prism.Node>.None }
+        let sibs: Vec<prism.Node> = []
+        match parent {
+            k5_ if k5_.kind() == prism.Kind.StatementsNode => {
+                let s = rs.opt.unwrap(parent.as_statements_node())
+                if s.body().len() >= 2 { return (false, after(s.body(), child)) }
+                c -= 1
+                continue
+            }
+            k6_ if k6_.kind() == prism.Kind.BeginNode => {
+                let b = rs.opt.unwrap(parent.as_begin_node())
+                if is_opt((match b.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), child) {
+                    if b.rescue_clause() is .Some(r) {
+                        sibs.push(r.as_node())
+                        push_opt(mut sibs, (match b.else_clause() { .Some(e) => Option.Some(e.as_node()), .None => Option<prism.Node>.None }))
+                    } else if b.ensure_clause() is .Some(e) { sibs.push(e.as_node()) }
+                }
+            }
+            k7_ if k7_.kind() == prism.Kind.ElseNode => {
+                if (match grand { .Some(g) => g.as_unless_node(), .None => Option<prism.UnlessNode>.None }) is .Some(u) {
+                    push_opt(mut sibs, (match u.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+                }
+            }
+            k8_ if k8_.kind() == prism.Kind.IfNode => {
+                let i = rs.opt.unwrap(parent.as_if_node())
+                if same(i.predicate(), child) {
+                    push_opt(mut sibs, (match i.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+                    push_opt(mut sibs, i.subsequent())
+                } else if is_opt((match i.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), child) { push_opt(mut sibs, i.subsequent()) }
+            }
+            k9_ if k9_.kind() == prism.Kind.UnlessNode => {
+                let u = rs.opt.unwrap(parent.as_unless_node())
+                if same(u.predicate(), child) {
+                    push_opt(mut sibs, (match u.else_clause() { .Some(e) => Option.Some(e.as_node()), .None => Option<prism.Node>.None }))
+                    push_opt(mut sibs, (match u.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+                }
+            }
+            k10_ if k10_.kind() == prism.Kind.WhileNode => {
+                let w = rs.opt.unwrap(parent.as_while_node())
+                if same(w.predicate(), child) {
+                    push_opt(mut sibs, (match w.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+                }
+            }
+            k11_ if k11_.kind() == prism.Kind.UntilNode => {
+                let w = rs.opt.unwrap(parent.as_until_node())
+                if same(w.predicate(), child) {
+                    push_opt(mut sibs, (match w.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+                }
+            }
+            k12_ if k12_.kind() == prism.Kind.CaseNode => {
+                let cn = rs.opt.unwrap(parent.as_case_node())
+                if is_opt(cn.predicate(), child) {
+                    rs.seq.extend(mut sibs, cn.conditions().iter())
+                    push_opt(mut sibs, (match cn.else_clause() { .Some(e) => Option.Some(e.as_node()), .None => Option<prism.Node>.None }))
+                }
+            }
+            k13_ if k13_.kind() == prism.Kind.CaseMatchNode => {
+                let cn = rs.opt.unwrap(parent.as_case_match_node())
+                if is_opt(cn.predicate(), child) {
+                    rs.seq.extend(mut sibs, cn.conditions().iter())
+                    push_opt(mut sibs, (match cn.else_clause() { .Some(e) => Option.Some(e.as_node()), .None => Option<prism.Node>.None }))
+                }
+            }
+            k14_ if k14_.kind() == prism.Kind.WhenNode => {
+                let wn = rs.opt.unwrap(parent.as_when_node())
+                if ({
+                    let o16_ = false
+                    for x15_ in wn.conditions().iter() {
+                        let n = x15_
+                        if (same(n, child)) {
+                            o16_ = true
+                            break
+                        }
+                    }
+                    o16_
+                }) {
+                    sibs = after(wn.conditions(), child)
+                    push_opt(mut sibs, (match wn.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+                }
+            }
+            k17_ if k17_.kind() == prism.Kind.AndNode => {
+                let a = rs.opt.unwrap(parent.as_and_node())
+                if same(a.left(), child) { sibs.push(a.right()) }
+            }
+            k18_ if k18_.kind() == prism.Kind.OrNode => {
+                let o = rs.opt.unwrap(parent.as_or_node())
+                if same(o.left(), child) { sibs.push(o.right()) }
+            }
+            k19_ if k19_.kind() == prism.Kind.ArrayNode => {
+                sibs = after(rs.opt.unwrap(parent.as_array_node()).elements(), child)
+            }
+            k20_ if k20_.kind() == prism.Kind.AssocNode => {
+                let a = rs.opt.unwrap(parent.as_assoc_node())
+                if same(a.key(), child) { sibs.push(a.value()) }
+            }
+            k21_ if k21_.kind() == prism.Kind.RangeNode => {
+                let r = rs.opt.unwrap(parent.as_range_node())
+                if is_opt(r.left(), child) { push_opt(mut sibs, r.right()) }
+            }
+            k22_ if k22_.kind() == prism.Kind.FlipFlopNode => {
+                let r = rs.opt.unwrap(parent.as_flip_flop_node())
+                if is_opt(r.left(), child) { push_opt(mut sibs, r.right()) }
+            }
+            k23_ if k23_.kind() == prism.Kind.ForNode => {
+                let f = rs.opt.unwrap(parent.as_for_node())
+                if same(f.collection(), child) {
+                    push_opt(mut sibs, (match f.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+                }
+            }
+            k24_ if k24_.kind() == prism.Kind.MatchPredicateNode => {
+                let m = rs.opt.unwrap(parent.as_match_predicate_node())
+                if same(m.value(), child) { sibs.push(m.pattern()) }
+            }
+            k25_ if k25_.kind() == prism.Kind.MatchRequiredNode => {
+                let m = rs.opt.unwrap(parent.as_match_required_node())
+                if same(m.value(), child) { sibs.push(m.pattern()) }
+            }
+            k26_ if k26_.kind() == prism.Kind.RescueModifierNode => {
+                let r = rs.opt.unwrap(parent.as_rescue_modifier_node())
+                if same(r.expression(), child) { sibs.push(r.rescue_expression()) }
+            }
+            k27_ if k27_.kind() == prism.Kind.ClassNode => {
+                let cl = rs.opt.unwrap(parent.as_class_node())
+                if is_opt(cl.superclass(), child) { push_opt(mut sibs, cl.body()) }
+            }
+            k28_ if k28_.kind() == prism.Kind.SingletonClassNode => {
+                let cl = rs.opt.unwrap(parent.as_singleton_class_node())
+                if same(cl.expression(), child) { push_opt(mut sibs, cl.body()) }
+            }
+            k29_ if k29_.kind() == prism.Kind.ConstantPathNode => {
+                // `begin ... end::Foo = value` is `(casgn (kwbegin) :Foo value)`.
+                if (match grand { .Some(g) => g.as_constant_path_write_node(), .None => Option<prism.ConstantPathWriteNode>.None }) is .Some(w) && same(w.target().as_node(), parent) { sibs.push(w.value()) }
+            }
+            k30_ if k30_.kind() == prism.Kind.ArgumentsNode => {
+                let args = rs.opt.unwrap(parent.as_arguments_node()).arguments()
+                match grand {
+                    .Some(k31_) if k31_.kind() == prism.Kind.CallNode => {
+                        let mw = c >= 3 && stack[c - 3].as_match_write_node().is_some()
+                        return (!mw, [])
+                    }
+                    .Some(k32_) if (k32_.kind() == prism.Kind.IndexOperatorWriteNode || k32_.kind() == prism.Kind.IndexOrWriteNode || k32_.kind() == prism.Kind.IndexAndWriteNode || k32_.kind() == prism.Kind.IndexTargetNode) => return (true, [])
+                    .Some(k33_) if k33_.kind() == prism.Kind.SuperNode => {
+                        sibs = after(args, child)
+                        let s = rs.opt.unwrap(rs.opt.unwrap(grand).as_super_node())
+                        push_opt(mut sibs, (match s.block() { .Some(x34_) if (match x34_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x34_), _ => Option<prism.Node>.None }))
+                    }
+                    .Some(k35_) if (k35_.kind() == prism.Kind.YieldNode || k35_.kind() == prism.Kind.ReturnNode || k35_.kind() == prism.Kind.BreakNode || k35_.kind() == prism.Kind.NextNode) => { sibs = after(args, child) }
+                    _ => {}
+                }
+            }
+            k36_ if k36_.kind() == prism.Kind.CallNode => {
+                if (match grand { .Some(g) => g.as_match_write_node().is_some(), .None => false }) { return (false, []) }
+                let call = rs.opt.unwrap(parent.as_call_node())
+                // A literal block's body is not a child of the send.
+                let in_block = (match call.block() { .Some(b) => b.as_block_node().is_some() && same(b, child), .None => false })
+                return (!in_block, [])
+            }
+            k37_ if k37_.kind() == prism.Kind.CallOperatorWriteNode => {
+                let w = rs.opt.unwrap(parent.as_call_operator_write_node())
+                return (!same(w.value(), child), [])
+            }
+            k38_ if k38_.kind() == prism.Kind.CallOrWriteNode => {
+                let w = rs.opt.unwrap(parent.as_call_or_write_node())
+                return (!same(w.value(), child), [])
+            }
+            k39_ if k39_.kind() == prism.Kind.CallAndWriteNode => {
+                let w = rs.opt.unwrap(parent.as_call_and_write_node())
+                return (!same(w.value(), child), [])
+            }
+            k40_ if k40_.kind() == prism.Kind.IndexOperatorWriteNode => {
+                let w = rs.opt.unwrap(parent.as_index_operator_write_node())
+                return (!same(w.value(), child), [])
+            }
+            k41_ if k41_.kind() == prism.Kind.IndexOrWriteNode => {
+                let w = rs.opt.unwrap(parent.as_index_or_write_node())
+                return (!same(w.value(), child), [])
+            }
+            k42_ if k42_.kind() == prism.Kind.IndexAndWriteNode => {
+                let w = rs.opt.unwrap(parent.as_index_and_write_node())
+                return (!same(w.value(), child), [])
+            }
+            k43_ if (k43_.kind() == prism.Kind.CallTargetNode || k43_.kind() == prism.Kind.IndexTargetNode) => return (true, [])
+            _ => {}
+        }
+        return (false, sibs)
+    }
+    (false, [])
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    cfg: view Cfg
+    src: view rn.source.SourceFile
+}
+
+pub struct Walker {
+    /// Prism ancestors of the node being visited: pushed by the branch hooks,
+    /// and by the overrides below for the children Prism's default visitors
+    /// visit by type (which bypasses the hooks).
+    stack: Vec<prism.Node>
+    /// How many Parser `resbody` nodes enclose the node being visited.
+    depth: u64
+    offenses: Vec<rn.offense.Offense>
+    /// Where upstream's `message` raised (the `resbody`'s start).
+    errors: Vec<u64>
+}
+
+/// Whether a name (Prism's bytes, in the source encoding) equals `text`
+/// (UTF-8, from the config) as upstream compares them: Parser's names
+/// are transcoded to UTF-8 from a non-UTF-8 source, and are binary
+/// strings in a binary one, where a non-ASCII name never equals a UTF-8
+/// string or symbol.
+pub fn Walker.is_named(self_: Walker, self__cx: WalkerCx, name: [u8], text: str) -> bool {
+    if rs.bytes.is_ascii(name) { return name == rs.text.bytes(text) }
+    !self__cx.src.encoding().is_binary() && self__cx.src.decode_bytes(name) == text
+}
+
+priv fn Walker.reads_name(self_: Walker, self__cx: WalkerCx, ev: [Ev], text: str) -> bool {
+    for e in ev {
+        if (match e {
+            Ev.Lvar { name, .. } if (self_.is_named(self__cx, name, text)) => true
+            _ => false
+        }) { return true }
+    }
+    false
+}
+
+pub fn Walker.on_resbody(mut self_: Walker, self__cx: WalkerCx, node: prism.RescueNode) {
+    let .Some(var) = node.reference() else { return }
+    let name: [u8] = match var {
+        k44_ if k44_.kind() == prism.Kind.LocalVariableTargetNode => rs.opt.unwrap(var.as_local_variable_target_node()).name().as_slice()
+        k45_ if k45_.kind() == prism.Kind.InstanceVariableTargetNode => rs.opt.unwrap(var.as_instance_variable_target_node()).name().as_slice()
+        k46_ if k46_.kind() == prism.Kind.ClassVariableTargetNode => rs.opt.unwrap(var.as_class_variable_target_node()).name().as_slice()
+        k47_ if k47_.kind() == prism.Kind.GlobalVariableTargetNode => rs.opt.unwrap(var.as_global_variable_target_node()).name().as_slice()
+        k48_ if k48_.kind() == prism.Kind.ConstantTargetNode => {
+            rs.opt.unwrap(var.as_constant_target_node()).name().as_slice()
+        }
+        k49_ if k49_.kind() == prism.Kind.ConstantPathTargetNode => {
+            match rs.opt.unwrap(var.as_constant_path_target_node()).name() {
+                .Some(n) => n.as_slice()
+                .None => return
+            }
+        }
+        _ => return
+    }
+    if self_.depth > 0 { return }
+    let pref = self__cx.cfg.preferred
+    let preferred = if name.starts_with(b"_") { "_${pref}" } else { pref.clone() }
+    if self_.is_named(self__cx, name, preferred) { return }
+    let body = Flat.new(self__cx.cfg.it_lvar)
+    if node.statements() is .Some(s) { body.visit_direct(s.as_node()) }
+    let head = Flat.new(self__cx.cfg.it_lvar)
+    for e in node.exceptions().iter() { head.visit(e) }
+    head.visit(var)
+    if self_.reads_name(self__cx, head.ev, pref) || self_.reads_name(self__cx, body.ev, pref) { return }
+    if self__cx.src.encoding().is_binary() && !rs.bytes.is_ascii(name) && !rs.text.is_ascii(preferred) {
+        // `format` raises on the binary name after the UTF-8 one.
+        self_.errors.push(node.location().start())
+        return
+    }
+    let loc = var.location()
+    let (begin, end) = (loc.start(), loc.end())
+    let message = "Use `${preferred}` instead of `${self__cx.src.decode_bytes(name)}`."
+    let kwbegin = rs.seq.rposition(self_.stack, { n => ({
+        (match n.as_begin_node() { .Some(b) => b.begin_keyword_loc().is_some(), .None => false })
+    }) })
+    let flat = body
+    if kwbegin is .Some(k) {
+        let (call_parent, sibs) = parser_context(self_.stack, k)
+        if call_parent {
+            self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.None))
+            return
+        }
+        for s in sibs { flat.visit(s) }
+    }
+    let edits: Vec<rn.offense.Edit> = [(edit(begin, end, preferred.clone()))]
+    correct(flat.ev, 0, flat.ev.len(), name, preferred, mut edits)
+    // Upstream's corrector (a TreeRewriter) reports its replacements in
+    // source order (a modifier `if`/`unless` walks its condition first),
+    // and merges a repeated identical replacement.
+    rs.seq.sort_by_key(mut edits, { e => (e.begin, e.end) })
+    rs.seq.dedup_by(mut edits, { a, b => ({
+        a.begin == b.begin && a.end == b.end && a.replacement == b.replacement
+    }) })
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+}

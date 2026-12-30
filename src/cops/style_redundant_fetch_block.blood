@@ -1,0 +1,366 @@
+namespace rn.cops.style_redundant_fetch_block
+
+pub const COP_NAME: str = "Style/RedundantFetchBlock"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantFetchBlock), notes: "zero diffs: spec corpus, src+default repos, SafeForConstants/Safe/StringLiteralsFrozenByDefault/TargetRubyVersion 3.4 variants, magic-comment, `- 1` (2.7 vs 3.4) and ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), difftest -a/-A and specs -A" }
+
+@derive(Copy)
+pub struct RedundantFetchBlock {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    safe_for_constants: bool
+    correction_safe: bool
+    /// `StringLiteralsFrozenByDefault`, when no magic comment says.
+    frozen_by_default: bool
+}
+
+pub fn RedundantFetchBlock.name(self_: RedundantFetchBlock) -> str from {} { COP_NAME }
+
+pub fn RedundantFetchBlock.configure(self_: RedundantFetchBlock, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantFetchBlock(Box.new(Configured { safe_for_constants: configure_truthy(cop_config, "SafeForConstants"), correction_safe: configure_not_false(cop_config, "Safe") && configure_not_false(cop_config, "SafeAutoCorrect"), frozen_by_default: (match config.all_cops("StringLiteralsFrozenByDefault") { .Some(v) => v.truthy(), .None => false }) })))
+}
+
+pub fn RedundantFetchBlock.native_autocorrect(self_: RedundantFetchBlock) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
+    let (c, c_cx) = (Checker { whitequark: file.config.parser_engine() == "parser_whitequark", frozen: Option<bool>.None, offenses: [] }, CheckerCx { cfg: self_, file })
+    for (_, node) in file.nodes().calls() { c.on_call(c_cx, node) }
+    c.offenses
+}
+
+/// The body kinds the pattern accepts.
+@derive(Copy, Eq)
+pub enum Body {
+    Str
+    Const
+    Other
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Configured
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    whitequark: bool
+    /// `frozen_string_literals_enabled?`, computed on first need.
+    frozen: Option<bool>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Checker.on_call(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) needs { rn.tokens.lex.Lexer } {
+    if call.name().as_slice() != b"fetch" { return }
+    let .Some(block) = rn.cops.util.shapes.literal_block(call) else { return }
+    match block.parameters() {
+        .None => {}
+        .Some(p) => {
+            let .Some(bp) = p.as_block_parameters_node() else { return }
+            if bp.parameters().is_some() || !bp.locals().is_empty() { return }
+        }
+    }
+    let .Some(args) = call.arguments() else { return }
+    let args = args.arguments()
+    if args.len() != 1 { return }
+    let key = rs.opt.unwrap(args.first())
+    let body = match block.body() {
+        .None => Option<prism.Node>.None
+        .Some(b) => {
+            let .Some(stmts) = b.as_statements_node() else { return }
+            let list = stmts.body()
+            if list.len() != 1 { return }
+            Option.Some(rs.opt.unwrap(list.first()))
+        }
+    }
+    let kind = match body {
+        .None => Body.Other
+        .Some(b) => match self_.body_kind(self__cx, b) {
+            .Some(k) => k
+            .None => return
+        }
+    }
+    // should_not_check?
+    if kind == Body.Const && !self__cx.cfg.safe_for_constants { return }
+    if kind == Body.Str && !self_.frozen_string_literals_enabled(self__cx) { return }
+    if (match call.receiver() { .Some(r) => rails_cache(r), .None => false }) { return }
+    if key.as_splat_node().is_some() || key.as_keyword_hash_node().is_some() { return }
+    let src = self__cx.file.source
+    let key_src = on_call_text(src, key)
+    let body_src = (match body { .Some(x0_) => Option.Some(on_call_text(src, x0_)), .None => Option<str>.None })
+    let default = (body_src ?? "nil")
+    let good = "fetch(${key_src}, ${default})"
+    let bad = match body_src {
+        .Some(b) => "fetch(${key_src}) { ${b} }"
+        .None => "fetch(${key_src}) {}"
+    }
+    // The correction copies source as Parser's buffer holds it.
+    let replacement = b"fetch(".to_vec()
+    on_call_slice(src, key, mut replacement)
+    rs.bytes.extend(mut replacement, b", ")
+    match body {
+        .Some(b) => on_call_slice(src, b, mut replacement)
+        .None => rs.bytes.extend(mut replacement, b"nil")
+    }
+    replacement.push(')')
+    let begin = rs.opt.unwrap(call.message_loc()).start()
+    let end = block.closing_loc().end()
+    let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, "Use `${good}` instead of `${bad}`.", begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })]))
+    o.correction_safe = self__cx.cfg.correction_safe
+    self_.offenses.push(move o)
+}
+
+/// `basic_literal?` (as `Str` for a `str`, `Other` otherwise) or
+/// `const_type?` for a body statement; `None` for anything else.
+pub fn Checker.body_kind(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<Body> {
+    if node.as_nil_node().is_some() || node.as_true_node().is_some() || node.as_false_node().is_some() || node.as_integer_node().is_some() || node.as_float_node().is_some() || node.as_rational_node().is_some() || node.as_imaginary_node().is_some() || node.as_source_line_node().is_some() { return .Some(Body.Other) }
+    if node.as_call_node() is .Some(c) {
+        return (if (self_.whitequark && rn.cops.util.parser_eq.signed_numeric(c).is_some()) { Option.Some(Body.Other) } else { Option<Body>.None })
+    }
+    if node.as_symbol_node() is .Some(s) {
+        return (if (!dsym(self__cx.file.source.raw, s)) { Option.Some(Body.Other) } else { Option<Body>.None })
+    }
+    if node.as_source_file_node().is_some() { return .Some(Body.Str) }
+    if node.as_string_node() is .Some(s) {
+        // A literal whose content spans source lines is a `dstr` of one
+        // `str` per line, as is an empty heredoc (with no children).
+        let opening = ((match s.opening_loc() { .Some(o) => Option.Some(o.as_slice()), .None => Option<[u8]>.None }) ?? b"")
+        let content = s.content_loc()
+        let (b, e) = (content.start(), content.end())
+        if opening.starts_with(b"<<") && b == e { return .None }
+        let plain = opening.starts_with(b"'") || opening.starts_with(b"%q") || opening.starts_with(b"<<") && rs.seq.contains(opening, '\'')
+        let chunks = rn.cops.style_string_literals.line_chunks(self__cx.file.source.raw, b, e, !plain)
+        return (if (chunks.len() == 1) { Option.Some(Body.Str) } else { Option<Body>.None })
+    }
+    if node.as_interpolated_string_node() is .Some(s) {
+        // Prism splits a heredoc at a line continuation (`a\` then a
+        // newline); Parser joins the lines into one `str`.
+        let heredoc = (match s.opening_loc() { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false })
+        let parts = s.parts()
+        if !heredoc || ({
+            let o2_ = false
+            for x1_ in parts.iter() {
+                let p = x1_
+                if (p.as_string_node().is_none()) {
+                    o2_ = true
+                    break
+                }
+            }
+            o2_
+        }) { return .None }
+        let (first, last) = ((match parts.first() { .Some(t3_) => t3_, .None => return .None }), (match ({
+            let o6_: Option<prism.Node> = .None
+            for x5_ in parts.iter() { o6_ = .Some(x5_) }
+            o6_
+        }) { .Some(t4_) => t4_, .None => return .None }))
+        let (b, e) = (first.location().start(), last.location().end())
+        let chunks = rn.cops.style_string_literals.line_chunks(self__cx.file.source.raw, b, e, true)
+        return (if (chunks.len() == 1) { Option.Some(Body.Str) } else { Option<Body>.None })
+    }
+    if node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() || node.as_source_encoding_node().is_some() { return .Some(Body.Const) }
+    .None
+}
+
+pub fn Checker.frozen_string_literals_enabled(mut self_: Checker, self__cx: CheckerCx) -> bool needs { rn.tokens.lex.Lexer } {
+    if self_.frozen is .Some(v) { return v }
+    let v = frozen_setting(self__cx)
+    self_.frozen = .Some(v)
+    v
+}
+
+/// Whether the file's magic comments (or the configuration) freeze string
+/// literals.
+pub fn frozen_setting(self__cx: CheckerCx) -> bool needs { rn.tokens.lex.Lexer } {
+    rs.run({ () -> bool =>
+        let file = self__cx.file
+        let tokens = file.tokens()
+        let lines = match rs.seq.find(tokens.sorted(), { t => !t.comment() }) {
+            .Some(t) => tokens.line(t) - 1
+            .None => file.source.line_count()
+        }
+        for line0 in 0..lines {
+            if frozen_string_literal(file.source.line_text(line0)) is .Some(value) { return rs.text.eq_ignore_ascii_case(value, "true") }
+        }
+        self__cx.cfg.frozen_by_default
+    })
+}
+
+/// Whether Parser makes a `dsym` of a quoted symbol: an empty one (`:""`,
+/// `%s()`) or one whose content spans source lines.
+pub fn dsym(src: [u8], s: prism.SymbolNode) -> bool {
+    let .Some(opening) = (match s.opening_loc() { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None }) else { return false }
+    if !(opening.starts_with(b":\"") || opening.starts_with(b":'") || opening.starts_with(b"%s")) { return false }
+    let v = s.content_loc()
+    let (b, e) = (v.start(), v.end())
+    b == e || rn.cops.style_string_literals.line_chunks(src, b, e, opening.starts_with(b":\"")).len() > 1
+}
+
+/// `(send (const _ :Rails) :cache)`.
+pub fn rails_cache(node: prism.Node) -> bool {
+    let .Some(c) = node.as_call_node() else { return false }
+    if c.is_safe_navigation() || c.name().as_slice() != b"cache" || c.arguments().is_some() || c.block().is_some() { return false }
+    (match c.receiver() { .Some(r) => ({
+        (match r.as_constant_read_node() { .Some(k) => k.name().as_slice() == b"Rails", .None => false }) || (match r.as_constant_path_node() { .Some(k) => (match k.name() { .Some(n) => n.as_slice() == b"Rails", .None => false }), .None => false })
+    }), .None => false })
+}
+
+/// `MagicComment.parse(line).frozen_string_literal` as the raw setting:
+/// `Some` when the line specifies one.
+pub fn frozen_string_literal(line: str) -> Option<str> from {} {
+    if emacs_token(line) is .Some(token) {
+        let parts = rs.text.split(token, ";")
+        for t in parts {
+            if emacs_value(ruby_strip(t)) is .Some(v) { return .Some(v.clone()) }
+        }
+        return .None
+    }
+    if vim_comment(line) { return .None }
+    simple_value(line)
+}
+
+/// `EmacsComment.REGEXP`, `/-\*-(?<token>.+)-\*-/`.
+pub fn emacs_token(line: str) -> Option<str> {
+    let marks: Vec<u64> = ({
+        let o10_: Vec<u64> = []
+        for q11_ in 0..line.len() {
+            let i = q11_
+            if !(rs.text.bytes(line)[i..].starts_with(b"-*-")) { continue }
+            let x9_ = q11_
+            o10_.push(x9_)
+        }
+        o10_
+    })
+    for i in marks {
+        if ({
+            let o19_: Option<u64> = .None
+            let v21_ = marks
+            for i20_ in 0..v21_.len() {
+                let x18_ = v21_[v21_.len() - 1 - i20_]
+                let j = x18_
+                if (j >= i + 4) {
+                    o19_ = .Some(x18_)
+                    break
+                }
+            }
+            o19_
+        }) is .Some(j) { return .Some("${line[i + 3..j]}") }
+    }
+    .None
+}
+
+/// `String#strip`: leading whitespace, trailing whitespace and NULs.
+pub fn ruby_strip(s: str) -> view str {
+    rs.text.trim_end_matches_by(rs.text.trim_start_matches_by(s, { x22_ => ruby_strip_ws(x22_) }), { c => ruby_strip_ws(c) || c == '\0' })
+}
+
+pub fn is_ruby_space(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
+        _ => false
+    }
+}
+
+/// `[[:alnum:]\-_]+` at the start of `s`: its byte length.
+pub fn token_len(s: str) -> u64 {
+    (match ({
+        let o24_: Option<(u64, u32)> = .None
+        for x23_ in rs.text.char_indices(s) {
+            let (_, c) = x23_
+            if (!(rn.unicode.is_alnum(c) || c == '-' || c == '_')) {
+                o24_ = .Some(x23_)
+                break
+            }
+        }
+        o24_
+    }) { .Some((i, _)) => i, .None => s.len() })
+}
+
+/// `frozen[_-]string[_-]literal` at the start of `s` (ASCII case-insensitive
+/// when `icase`, where `ſ` also matches `s`): the rest of `s`.
+pub fn strip_keyword(s: str, icase: bool) -> Option<view str> {
+    let at: u64 = 0
+    let n: u64 = 0
+    for part in ["frozen", "string", "literal"] {
+        if n > 0 {
+            if at >= s.len() { return .None }
+            let d = s.decode_char(at)
+            let c = d.c + 0u32
+            if c != '_' && c != '-' { return .None }
+            at += d.len
+        }
+        n += 1
+        for want in rs.text.chars(part) {
+            if at >= s.len() { return .None }
+            let d = s.decode_char(at)
+            let c = d.c + 0u32
+            let ok = if icase {
+                rs.char.eq_ignore_ascii_case(c, want) || (want == 's' && c == 'ſ')
+            } else { c == want }
+            if !ok { return .None }
+            at += d.len
+        }
+    }
+    s.get_view(at, s.len())
+}
+
+pub fn skip_space(s: str) -> view str {
+    rs.text.trim_start_matches_by(s, { c => rs.char.is_ascii(c) && is_ruby_space(c.to_u8()) })
+}
+
+/// `/\A#{keyword}\s*:\s*#{TOKEN}\z/` on one Emacs token.
+pub fn emacs_value(t: str) -> Option<str> from {} {
+    let rest = skip_space((match strip_keyword(t, false) { .Some(t34_) => t34_, .None => return .None }))
+    let rest = skip_space((match rs.text.strip_prefix(rest, ":") { .Some(t35_) => t35_, .None => return .None }))
+    let n = token_len(rest)
+    (if (n > 0 && n == rest.len()) { Option.Some(rs.text.to_lowercase(rest)) } else { Option<str>.None })
+}
+
+/// `VimComment.REGEXP`, `/#\s*vim:\s*(?<token>.+)/`.
+pub fn vim_comment(line: str) -> bool {
+    ({
+        let o37_ = false
+        for i in rs.text.match_indices(line, "#") {
+            if (({
+                (match rs.text.strip_prefix(skip_space(line[i + 1..]), "vim:") { .Some(r) => !r.is_empty(), .None => false })
+            })) {
+                o37_ = true
+                break
+            }
+        }
+        o37_
+    })
+}
+
+/// `SimpleComment#extract_frozen_string_literal`:
+/// `/\A\s*#\s*#{keyword}:\s*#{TOKEN}\s*\z/io`.
+pub fn simple_value(line: str) -> Option<str> from {} {
+    let rest = skip_space((match rs.text.strip_prefix(skip_space(line), "#") { .Some(t38_) => t38_, .None => return .None }))
+    let rest = skip_space((match rs.text.strip_prefix((match strip_keyword(rest, true) { .Some(t40_) => t40_, .None => return .None }), ":") { .Some(t39_) => t39_, .None => return .None }))
+    let n = token_len(rest)
+    (if (n > 0 && skip_space(rest[n..]).is_empty()) { Option.Some(rest[..n].clone()) } else { Option<str>.None })
+}
+
+pub fn configure_truthy(cop_config: rn.config.config.CopConfig, key: str) -> bool { (match cop_config.get(key) { .Some(v) => v.truthy(), .None => false }) }
+
+pub fn configure_not_false(cop_config: rn.config.config.CopConfig, key: str) -> bool { (match cop_config.get(key) { .Some(v) => v.truthy(), .None => true }) }
+
+pub fn on_call_text(src: rn.source.SourceFile, n: prism.Node) -> str {
+    let l = n.location()
+    src.text(l.start(), l.end()).clone()
+}
+
+pub fn on_call_slice(src: rn.source.SourceFile, n: prism.Node, mut out: Vec<u8>) {
+    let l = n.location()
+    src.buffer_bytes(l.start(), l.end(), mut out)
+}
+
+pub fn ruby_strip_ws(c: u32) -> bool {
+    match c {
+        ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' => true
+        _ => false
+    }
+}

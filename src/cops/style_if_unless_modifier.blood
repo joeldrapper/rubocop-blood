@@ -1,0 +1,1754 @@
+namespace rn.cops.style_if_unless_modifier
+
+pub const COP_NAME: str = "Style/IfUnlessModifier"
+
+pub const LINE_LENGTH: str = "Layout/LineLength"
+
+pub const MSG_USE_MODIFIER: str = "Favor modifier `%s` usage when having a single-line body. Another good alternative is the usage of control flow `&&`/`||`."
+
+pub const MSG_USE_MODIFIER_PARENS: str = "Favor modifier `%s` usage when having a single-line body. Wrap the expression in parentheses to keep the current behavior, as it is part of a larger expression."
+
+pub const MSG_USE_NORMAL: str = "Modifier form of `%s` makes the line too long."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleIfUnlessModifier), notes: "Re-verified 2026-12-06 after fixing Parser/Prism node-type mismatches: `/re/ =~ x` on a static regexp is a match_with_lvasgn (named capture as the condition, not a send parent or defined? argument; legacy /#{\"x\"}/ folding under parser_whitequark < 3.3), op-asgn/masgn/for/rescue call and index targets are send parents, rescue exceptions an array, left_siblings for defined? (x ||= / for / rescue => / case / when / ensure / return args), structural `sibling != node`. 0 diffs: hand-written edge files (offenses, -a, -A; default 2.7 Parser path and TargetRubyVersion 3.4 Prism path, each also with Layout/LineLength Max 20), spec corpus and full corpus offenses and -a/-A. Earlier verification (PR 403): CRLF, binary/Latin-1/Shift_JIS, multibyte, tabs, heredocs, comments, directives, URIs, csend/numblock/itblock and every Layout/LineLength option. AllowedPatterns run natively only when plainly ASCII; others bridge (upstream's encoding behaviour, CompatibilityError included, is not emulated)." }
+
+@derive(Copy)
+pub struct IfUnlessModifier {
+
+}
+
+/// The configuration the cop reads, mostly `Layout/LineLength`'s.
+pub struct Settings {
+    /// `max_line_length`: `None` when `Layout/LineLength` is disabled.
+    max: Option<i64>
+    /// `Layout/IndentationStyle` `IndentationWidth` (or the fallbacks).
+    tab_width: i64
+    /// Plain-ASCII patterns only ([`plain_ascii_pattern`]).
+    allowed_patterns: Vec<rx.Regex>
+    allow_cop_directives: bool
+    /// The URI regexp when `AllowURI` is set.
+    uri: Option<rx.Regex>
+    /// `space_inside_parens?`.
+    space_inside_parens: bool
+    /// The Parser gem (`parser_whitequark`), for Parser node equality.
+    whitequark: bool
+    /// The Parser gem below Ruby 3.3 also takes a regexp interpolating
+    /// only string literals (`/#{"x"}/`) as static, so `=~` on it is a
+    /// `match_with_lvasgn` ([`util.ParserEq.legacy_static_regexp`]).
+    legacy_static_regexp: bool
+    /// `itblock`s and `it` as an `lvar` (`config.it_block()`).
+    it_blocks: bool
+    numblock: bool
+}
+
+pub fn IfUnlessModifier.name(self_: IfUnlessModifier) -> str from {} { COP_NAME }
+
+pub fn IfUnlessModifier.configure(self_: IfUnlessModifier, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let ll = config.for_cop_owned(LINE_LENGTH)
+    // `config.cop_enabled?`: any truthy `Enabled`. A `pending` (or
+    // `preview`) cop the registry leaves disabled still has a `Max`, but
+    // the file's comment config then disables it at every line.
+    let max = if ll.enabled().truthy() {
+        Option.Some(match ll.get("Max") {
+            .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => 120
+            .Some(rn.config.value.Value.Int(i)) => i
+            .Some(v) => return .Err("Layout/LineLength Max ${v.inspect()}")
+        })
+    } else { Option<i64>.None }
+    let tab_width = match (match configure_int_or_next(config.for_cop_owned("Layout/IndentationStyle").get("IndentationWidth")) { .Ok(t2_) => t2_, .Err(e_) => return .Err(e_) }) {
+        .Some(w) => w
+        .None => match (match configure_int_or_next(cop_config.get("IndentationWidth")) { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) }) {
+            .Some(w) => w
+            .None => ((match configure_int_or_next(config.for_cop_owned("Layout/IndentationWidth").get("Width")) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) }) ?? 2)
+        }
+    }
+    let patterns = match ll.get("AllowedPatterns") {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => ll.get("IgnoredPatterns")
+        v => v
+    }
+    let allowed_patterns: Vec<rx.Regex> = []
+    match patterns {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => {}
+        .Some(rn.config.value.Value.Array(items)) => {
+            for item in items {
+                let re = match item {
+                    rn.config.value.Value.Str(src) => {
+                        if !plain_ascii_pattern(src) {
+                            return .Err("AllowedPatterns ${rs.debug_str(src)} not plain ASCII")
+                        }
+                        rx.compile(src.clone(), 0)
+                    }
+                    rn.config.value.Value.Regexp(r) => {
+                        // Only the `i`, `x` and `m` flags are modelled
+                        // (plus the fixed encoding the loader derives):
+                        // an `n` regexp is ASCII-8BIT and matches bytewise,
+                        // so it bridges.
+                        let modelled = rn.config.value.Regexp.IGNORECASE | rn.config.value.Regexp.EXTENDED | rn.config.value.Regexp.MULTILINE | rn.config.value.Regexp.FIXEDENCODING
+                        if (r.options | modelled) != modelled {
+                            return .Err("AllowedPatterns regexp options ${r.options} (/n) not modelled")
+                        }
+                        if !plain_ascii_pattern(r.source) {
+                            return .Err("AllowedPatterns /${r.source}/ not plain ASCII")
+                        }
+                        rx.compile(r.source.clone(), r.options)
+                    }
+                    v => return .Err("AllowedPatterns entry ${v.inspect()}")
+                }
+                let re = (match (match re { .Ok(v4_) => Result<rx.Regex, str>.Ok(v4_), .Err(e) => Result<rx.Regex, str>.Err("AllowedPatterns: ${e}") }) { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) })
+                allowed_patterns.push(move re)
+            }
+        }
+        .Some(v) => return .Err("AllowedPatterns ${v.inspect()}")
+    }
+    let allow_cop_directives = match ll.get("IgnoreCopDirectives") {
+        .Some(rn.config.value.Value.Bool(b)) => b
+        _ => (match ll.get("AllowCopDirectives") { .Some(x5_) => x5_.truthy(), .None => false })
+    }
+    let uri = if (match ll.get("AllowURI") { .Some(x6_) => x6_.truthy(), .None => false }) {
+        let schemes = match ll.get("URISchemes") {
+            .None | .Some(rn.config.value.Value.Nil) => Option<Vec<str>>.None
+            .Some(rn.config.value.Value.Array(items)) => Option<Vec<str>>.Some((match ({
+                let o9_: Vec<str> = []
+                let bad10_: Option<str> = .None
+                for v in items {
+                    let x8_ = match v {
+                        rn.config.value.Value.Str(s) => Result<str, str>.Ok(s.clone())
+                        v => Result<str, str>.Err("URISchemes entry ${v.inspect()}")
+                    }
+                    match x8_ {
+                        .Ok(y_) => { o9_.push(y_) }
+                        .Err(e_) => {
+                            bad10_ = .Some(e_)
+                            break
+                        }
+                    }
+                }
+                match bad10_ {
+                    .Some(e_) => Result<Vec<str>, str>.Err(e_)
+                    .None => Result<Vec<str>, str>.Ok(o9_)
+                }
+            }) { .Ok(t7_) => t7_, .Err(e_) => return .Err(e_) }))
+            .Some(v) => return .Err("URISchemes ${v.inspect()}")
+        }
+        let compiled = match schemes {
+            .Some(list) => uri_regexp(Option<[str]>.Some(list[..]))
+            .None => uri_regexp(Option<[str]>.None)
+        }
+        Option.Some((match compiled { .Ok(t11_) => t11_, .Err(e_) => return .Err(e_) }))
+    } else { Option<rx.Regex>.None }
+    let sip = config.for_cop_owned("Layout/SpaceInsideParens")
+    let space_inside_parens = sip.enabled().truthy() && match (sip.str("EnforcedStyle")) {
+        .Some("space" | "compact") => true
+        _ => false
+    }
+    let whitequark = config.parser_engine() == "parser_whitequark"
+    .Ok(rn.cops.ConfiguredCop.StyleIfUnlessModifierSettings(Box.new(Settings { max, tab_width, allowed_patterns, allow_cop_directives, uri, space_inside_parens, whitequark, legacy_static_regexp: whitequark && config.target_ruby_version() < 3.3, it_blocks: config.it_block(), numblock: config.target_ruby_version() >= 2.7 })))
+}
+
+pub fn IfUnlessModifier.native_autocorrect(self_: IfUnlessModifier) -> bool { true }
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache, std.sys.Env } {
+    check_nodes(file.source, file.parse, file.nodes(), self_, file.comment_config, file.ignore_disable_comments)
+}
+
+/// [`check`] with the file's node index.
+pub fn check_nodes(source: rn.source.SourceFile, parse: prism.Tree, nodes: rn.cops.nodes.NodeIndex, cfg: Settings, cc: Option<view rn.directives.comment_config.CommentConfig>, ignore_disable_comments: bool) -> Vec<rn.offense.Offense> needs { rx.Cache, std.sys.Env } {
+    let comments = rn.directives.comments.comments(parse)
+    let by_line: Vec<(u64, rn.directives.comments.Comment)> = Vec.with_capacity(comments.len())
+    let index = source.line_index()
+    for c in comments {
+        let line = index.line_of(c.begin)
+        // `comment_index`: the last comment starting on a line wins.
+        if by_line.len() > 0 && by_line[by_line.len() - 1].0 == line {
+            by_line[by_line.len() - 1].1 = c
+            continue
+        }
+        by_line.push((line, c))
+    }
+    let w = Walker { ignored: [], seen: Set.new(), offenses: [] }
+    let stack: Vec<prism.Node> = []
+    // Replay the old walk's stack: the enter hook pushed every branch node
+    // it saw (and ran `on_if` for an `if`/`unless`), the typed `visit_*`s
+    // pushed their node unless it was already on top; each push was popped
+    // when its node was left. (A leaf pushed here is popped before the next
+    // node and is never on top for a typed push of the same node.)
+    let ends: Vec<u32> = []
+    for i in 0..nodes.len() {
+        let id = i.to_u32()
+        let node = nodes.node(id)
+        while (match rs.seq.last(ends) { .Some(end) => end <= id, .None => false }) {
+            ends.try_pop()
+            let _ = stack.try_pop()
+        }
+        let end = nodes.subtree(id).end
+        if nodes.entered(id) {
+            stack.push(node)
+            ends.push(end)
+            if match (nodes.kind(id)) {
+                prism.Kind.IfNode | prism.Kind.UnlessNode => true
+                _ => false
+            } {
+                w.on_if(WalkerCx { src: source, raw: source.raw, cfg, cc, by_line: by_line[..], ignore_disable_comments, stack: stack[..] })
+            }
+        }
+        if rs.seq.contains(TYPED, nodes.kind(id)) && !(match rs.seq.last(stack) { .Some(l) => ({ l.kind() == node.kind() && range(l) == range(node) }), .None => false }) {
+            stack.push(node)
+            ends.push(end)
+        }
+    }
+    w.offenses
+}
+
+/// The kinds Prism's typed child visits reach without the enter and leave
+/// hooks; the old walk pushed them onto its ancestor stack all the same.
+pub const TYPED: [prism.Kind; 9] = [prism.Kind.StatementsNode, prism.Kind.ArgumentsNode, prism.Kind.ElseNode, prism.Kind.EnsureNode, prism.Kind.RescueNode, prism.Kind.ParametersNode, prism.Kind.BlockArgumentNode, prism.Kind.BlockNode, prism.Kind.CallNode]
+
+pub fn range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+pub fn loc(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+/// An `if`/`unless`/ternary/`elsif` node.
+pub enum IfLike {
+    If(prism.IfNode)
+    Unless(prism.UnlessNode)
+}
+
+pub fn IfLike.of(n: prism.Node) -> Option<IfLike> {
+    if n.as_if_node() is .Some(i) { .Some(IfLike.If(i)) } else {
+        (match n.as_unless_node() { .Some(x12_) => Option.Some(IfLike.Unless(x12_)), .None => Option<IfLike>.None })
+    }
+}
+
+pub fn IfLike.range(self_: IfLike) -> (u64, u64) {
+    match self_ {
+        IfLike.If(i) => loc(i.location())
+        IfLike.Unless(u) => loc(u.location())
+    }
+}
+
+pub fn IfLike.keyword_loc(self_: IfLike) -> Option<(u64, u64)> {
+    match self_ {
+        IfLike.If(i) => (match i.if_keyword_loc() { .Some(l) => Option.Some(loc(l)), .None => Option<(u64, u64)>.None })
+        IfLike.Unless(u) => .Some(loc(u.unless_keyword_loc()))
+    }
+}
+
+/// `if?` or `unless?` (not a ternary or an `elsif`).
+pub fn IfLike.if_or_unless(self_: IfLike, src: [u8]) -> bool {
+    (match self_.keyword_loc() { .Some((b, e)) => match (src[b..e]) {
+        k13_ if (k13_ == b"if" || k13_ == b"unless") => true
+        _ => false
+    }, .None => false })
+}
+
+pub fn IfLike.ternary(self_: IfLike) -> bool {
+    match self_ {
+        IfLike.If(i) if (i.if_keyword_loc().is_none()) => true
+        _ => false
+    }
+}
+
+pub fn IfLike.end_loc(self_: IfLike) -> Option<(u64, u64)> {
+    match self_ {
+        IfLike.If(i) => (match i.end_keyword_loc() { .Some(l) => Option.Some(loc(l)), .None => Option<(u64, u64)>.None })
+        IfLike.Unless(u) => (match u.end_keyword_loc() { .Some(l) => Option.Some(loc(l)), .None => Option<(u64, u64)>.None })
+    }
+}
+
+/// `modifier_form?`.
+pub fn IfLike.modifier(self_: IfLike, src: [u8]) -> bool { self_.if_or_unless(src) && self_.end_loc().is_none() }
+
+pub fn IfLike.predicate(self_: IfLike) -> prism.Node {
+    match self_ {
+        IfLike.If(i) => i.predicate()
+        IfLike.Unless(u) => u.predicate()
+    }
+}
+
+/// The statements of the `if_branch` (normalized for `unless`).
+pub fn IfLike.statements(self_: IfLike) -> Option<prism.StatementsNode> {
+    match self_ {
+        IfLike.If(i) => i.statements()
+        IfLike.Unless(u) => u.statements()
+    }
+}
+
+/// `else?` (an `elsif` counts).
+pub fn IfLike.has_else(self_: IfLike) -> bool {
+    match self_ {
+        IfLike.If(i) => i.subsequent().is_some()
+        IfLike.Unless(u) => u.else_clause().is_some()
+    }
+}
+
+/// A branch's statements as one Parser node.
+pub enum Body {
+    None
+    One(prism.Node)
+    /// Several statements: a Parser `begin`.
+    Many(prism.StatementsNode)
+}
+
+pub fn parser_body(s: Option<prism.StatementsNode>) -> Body {
+    let .Some(s) = s else { return Body.None }
+    let list = s.body()
+    if list.len() == 0 { Body.None } else if list.len() == 1 { Body.One(list.at(0)) } else { Body.Many(s) }
+}
+
+/// The Parser node of a branch, for sibling lists.
+pub fn branch_node(s: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    match parser_body(s) {
+        Body.None => .None
+        Body.One(n) => .Some(n)
+        Body.Many(s) => .Some(s.as_node())
+    }
+}
+
+pub fn is_assignment(n: prism.Node) -> bool {
+    match n {
+        k14_ if (k14_.kind() == prism.Kind.LocalVariableWriteNode || k14_.kind() == prism.Kind.InstanceVariableWriteNode || k14_.kind() == prism.Kind.ClassVariableWriteNode || k14_.kind() == prism.Kind.GlobalVariableWriteNode || k14_.kind() == prism.Kind.ConstantWriteNode || k14_.kind() == prism.Kind.ConstantPathWriteNode || k14_.kind() == prism.Kind.MultiWriteNode || k14_.kind() == prism.Kind.LocalVariableOperatorWriteNode || k14_.kind() == prism.Kind.LocalVariableOrWriteNode || k14_.kind() == prism.Kind.LocalVariableAndWriteNode || k14_.kind() == prism.Kind.InstanceVariableOperatorWriteNode || k14_.kind() == prism.Kind.InstanceVariableOrWriteNode || k14_.kind() == prism.Kind.InstanceVariableAndWriteNode || k14_.kind() == prism.Kind.ClassVariableOperatorWriteNode || k14_.kind() == prism.Kind.ClassVariableOrWriteNode || k14_.kind() == prism.Kind.ClassVariableAndWriteNode || k14_.kind() == prism.Kind.GlobalVariableOperatorWriteNode || k14_.kind() == prism.Kind.GlobalVariableOrWriteNode || k14_.kind() == prism.Kind.GlobalVariableAndWriteNode || k14_.kind() == prism.Kind.ConstantOperatorWriteNode || k14_.kind() == prism.Kind.ConstantOrWriteNode || k14_.kind() == prism.Kind.ConstantAndWriteNode || k14_.kind() == prism.Kind.ConstantPathOperatorWriteNode || k14_.kind() == prism.Kind.ConstantPathOrWriteNode || k14_.kind() == prism.Kind.ConstantPathAndWriteNode || k14_.kind() == prism.Kind.CallOperatorWriteNode || k14_.kind() == prism.Kind.CallOrWriteNode || k14_.kind() == prism.Kind.CallAndWriteNode || k14_.kind() == prism.Kind.IndexOperatorWriteNode || k14_.kind() == prism.Kind.IndexOrWriteNode || k14_.kind() == prism.Kind.IndexAndWriteNode) => true
+        _ => false
+    }
+}
+
+/// A call or `super` with a literal block: Parser's `block` around it.
+pub fn has_literal_block(n: prism.Node) -> bool {
+    let block = match n {
+        k15_ if k15_.kind() == prism.Kind.CallNode => (match n.as_call_node() { .Some(c) => c.block(), .None => Option<prism.Node>.None })
+        k16_ if k16_.kind() == prism.Kind.SuperNode => (match n.as_super_node() { .Some(c) => c.block(), .None => Option<prism.Node>.None })
+        k17_ if k17_.kind() == prism.Kind.ForwardingSuperNode => (match n.as_forwarding_super_node() { .Some(c) => (match c.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }), .None => Option<prism.Node>.None })
+        _ => Option<prism.Node>.None
+    }
+    (match block { .Some(b) => b.as_block_node().is_some(), .None => false })
+}
+
+/// The Parser `send` target of an `op_asgn`/`or_asgn`/`and_asgn` on a
+/// call or index (`a.b += 1`, `a[i] ||= 1`).
+pub struct OpAsgnTarget {
+    receiver: Option<prism.Node>
+    /// Index arguments and a block argument.
+    arguments: Vec<prism.Node>
+    /// The end of the target (`a.b`, `a[i]`).
+    end: u64
+    /// The assigned value (the `op_asgn`'s own child).
+    value: prism.Node
+}
+
+pub fn op_asgn_target(n: prism.Node) -> Option<OpAsgnTarget> {
+    .Some(match n {
+        k18_ if k18_.kind() == prism.Kind.CallOperatorWriteNode => ({
+            let c = ((match n.as_call_operator_write_node() { .Some(t19_) => t19_, .None => return .None }))
+            let end = (match (match c.message_loc() { .Some(x20_) => Option.Some(x20_), .None => c.call_operator_loc() }) { .Some(l) => ({ l.end() }), .None => range((c.receiver() ?? c.value())).1 })
+            OpAsgnTarget { receiver: c.receiver(), arguments: [], end, value: c.value() }
+        })
+        k21_ if k21_.kind() == prism.Kind.CallOrWriteNode => ({
+            let c = ((match n.as_call_or_write_node() { .Some(t22_) => t22_, .None => return .None }))
+            let end = (match (match c.message_loc() { .Some(x23_) => Option.Some(x23_), .None => c.call_operator_loc() }) { .Some(l) => ({ l.end() }), .None => range((c.receiver() ?? c.value())).1 })
+            OpAsgnTarget { receiver: c.receiver(), arguments: [], end, value: c.value() }
+        })
+        k24_ if k24_.kind() == prism.Kind.CallAndWriteNode => ({
+            let c = ((match n.as_call_and_write_node() { .Some(t25_) => t25_, .None => return .None }))
+            let end = (match (match c.message_loc() { .Some(x26_) => Option.Some(x26_), .None => c.call_operator_loc() }) { .Some(l) => ({ l.end() }), .None => range((c.receiver() ?? c.value())).1 })
+            OpAsgnTarget { receiver: c.receiver(), arguments: [], end, value: c.value() }
+        })
+        k27_ if k27_.kind() == prism.Kind.IndexOperatorWriteNode => ({
+            let c = ((match n.as_index_operator_write_node() { .Some(t28_) => t28_, .None => return .None }))
+            let arguments: Vec<prism.Node> = ((match c.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+                let o30_: Vec<prism.Node> = []
+                for x29_ in a.arguments().iter() { o30_.push(x29_) }
+                o30_
+            })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+            rs.seq.extend_opt(mut arguments, (match c.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+            OpAsgnTarget { receiver: c.receiver(), arguments, end: c.closing_loc().end(), value: c.value() }
+        })
+        k31_ if k31_.kind() == prism.Kind.IndexOrWriteNode => ({
+            let c = ((match n.as_index_or_write_node() { .Some(t32_) => t32_, .None => return .None }))
+            let arguments: Vec<prism.Node> = ((match c.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+                let o34_: Vec<prism.Node> = []
+                for x33_ in a.arguments().iter() { o34_.push(x33_) }
+                o34_
+            })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+            rs.seq.extend_opt(mut arguments, (match c.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+            OpAsgnTarget { receiver: c.receiver(), arguments, end: c.closing_loc().end(), value: c.value() }
+        })
+        k35_ if k35_.kind() == prism.Kind.IndexAndWriteNode => ({
+            let c = ((match n.as_index_and_write_node() { .Some(t36_) => t36_, .None => return .None }))
+            let arguments: Vec<prism.Node> = ((match c.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+                let o38_: Vec<prism.Node> = []
+                for x37_ in a.arguments().iter() { o38_.push(x37_) }
+                o38_
+            })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+            rs.seq.extend_opt(mut arguments, (match c.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+            OpAsgnTarget { receiver: c.receiver(), arguments, end: c.closing_loc().end(), value: c.value() }
+        })
+        _ => return .None
+    })
+}
+
+/// Calls `f` with each node at and below `root`, and the ids of the nodes
+/// above it.
+pub fn each_node(root: prism.Node, f: (prism.Node, [u32]) -> ()) {
+    let stack: Vec<u32> = []
+    each_at(root, mut stack, f)
+}
+
+pub fn each_at(node: prism.Node, mut stack: Vec<u32>, f: (prism.Node, [u32]) -> ()) {
+    f(node, stack)
+    if node.is_leaf() { return }
+    stack.push(node.index())
+    each_below(node, mut stack, f)
+    let _ = stack.try_pop()
+}
+
+pub fn each_below(node: prism.Node, mut stack: Vec<u32>, f: (prism.Node, [u32]) -> ()) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() || rs.seq.contains(TYPED, child.kind()) { each_at(child, mut stack, f) } else { each_below(child, mut stack, f) }
+        at = child.end()
+    }
+}
+
+/// A Prism `IfNode`/`UnlessNode` that is a `case`/`in` guard (`if_guard` /
+/// `unless_guard` in Parser).
+pub fn is_guard(node: prism.Node, parent: Option<prism.Node>) -> bool {
+    (match (match parent { .Some(p) => p.as_in_node(), .None => Option<prism.InNode>.None }) { .Some(i) => range(i.pattern()) == range(node), .None => false })
+}
+
+/// Parser `if` nodes: Prism's `IfNode`/`UnlessNode` but guards.
+pub fn is_parser_if(node: prism.Node, stack: [u32]) -> bool {
+    match node {
+        k39_ if (k39_.kind() == prism.Kind.IfNode || k39_.kind() == prism.Kind.UnlessNode) => true
+        _ => false
+    } && !is_guard(node, if stack.len() > 0 { Option.Some(node.t.at(stack[stack.len() - 1])) } else { Option<prism.Node>.None })
+}
+
+/// Whether `node` (below `stack`) is part of a pattern (where Prism's
+/// local variable targets are Parser `match_var`s).
+pub fn in_pattern(node: prism.Node, stack: [u32]) -> bool {
+    for i in 0..stack.len() {
+        let a = node.t.at(stack[i])
+        let pattern = if a.as_in_node() is .Some(n) { n.pattern() } else if a.as_match_predicate_node() is .Some(n) { n.pattern() } else if a.as_match_required_node() is .Some(n) { n.pattern() } else { continue }
+        let next = if i + 1 < stack.len() { node.t.at(stack[i + 1]) } else { node }
+        if range(next) == range(pattern) { return true }
+    }
+    false
+}
+
+/// `lvasgn_type?` for a Prism node.
+pub fn is_lvasgn(node: prism.Node, stack: [u32]) -> bool {
+    match node {
+        k42_ if (k42_.kind() == prism.Kind.LocalVariableWriteNode || k42_.kind() == prism.Kind.LocalVariableOperatorWriteNode || k42_.kind() == prism.Kind.LocalVariableOrWriteNode || k42_.kind() == prism.Kind.LocalVariableAndWriteNode) => !in_pattern(node, stack)
+        k43_ if k43_.kind() == prism.Kind.LocalVariableTargetNode => {
+            !(stack.len() > 0 && node.t.at(stack[stack.len() - 1]).kind() == prism.Kind.MatchWriteNode) && !in_pattern(node, stack)
+        }
+        _ => false
+    }
+}
+
+/// Ruby's `\s`.
+pub fn is_space(c: u32) -> bool {
+    match c {
+        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
+        _ => false
+    }
+}
+
+pub fn DISABLES_COP() -> rx.Regex needs { rx.Cache } { rx.ruby("#\\s*rubocop\\s*:\\s*(disable|todo)\\s*([^,],)*\\s*(all|Style/IfUnlessModifier)", 0) }
+
+/// How a Prism node on the stack stands for a Parser node.
+@derive(Copy, Eq)
+pub enum Sub {
+    Plain
+    /// A call/`super` with a literal block, as its `send`/`super` part.
+    Send
+    /// A call/`super` with a literal block, as the Parser `block`.
+    Block
+    /// `a.b += 1`, `a[i] ||= 1` (`Call`/`Index` `*WriteNode`s): the
+    /// Parser `send` (`a.b`, `a[i]`) that is the `op_asgn`'s target. A
+    /// receiver, index or block argument of the node is its child; the
+    /// value is the `op_asgn`'s.
+    Target
+    /// A `RescueNode`'s exceptions as the Parser `array` that is the
+    /// `resbody`'s first child.
+    Exceptions
+}
+
+/// A Parser node: a stack index and how to read it.
+@derive(Copy)
+pub struct PRef {
+    i: u64
+    sub: Sub
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Begin
+    KwBegin
+    If { ternary: bool }
+    Def { endless: bool }
+    Call
+    Block
+    Array
+    Pair
+    Hash
+    And
+    Or
+    Assign
+    Yield
+    Super
+    While
+    Other
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    src: view rn.source.SourceFile
+    raw: [u8]
+    cfg: view Settings
+    /// `processed_source.comment_config`.
+    cc: Option<view rn.directives.comment_config.CommentConfig>
+    /// (0-based line, comment): `comment_index`.
+    by_line: [(u64, rn.directives.comments.Comment)]
+    ignore_disable_comments: bool
+    /// The node visited and its ancestors.
+    stack: [prism.Node]
+}
+
+pub struct Walker {
+    ignored: Vec<(u64, u64)>
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn WalkerCx.line(self__cx: WalkerCx, pos: u64) -> u64 { self__cx.src.line_index().line_of(pos) }
+
+pub fn WalkerCx.col(self__cx: WalkerCx, pos: u64) -> u64 { self__cx.src.line_index().line_col(pos).1 }
+
+pub fn WalkerCx.text(self__cx: WalkerCx, r: (u64, u64)) -> str { self__cx.src.text(r.0, r.1) }
+
+/// Line `line0` as upstream measures it: [`SourceFile.line_text`],
+/// except that a binary (ASCII-8BIT) source's lines are byte strings,
+/// so each non-ASCII byte is one character (`'\u{80}'`, which no ASCII
+/// pattern matches), as in `Layout/LineLength`.
+pub fn WalkerCx.measured_line(self__cx: WalkerCx, line0: u64) -> str {
+    if self__cx.src.encoding().is_binary() { bytes_as_chars(self__cx.src.line_bytes(line0)) } else { self__cx.src.line_text(line0) }
+}
+
+/// [`text`], measured as [`measured_line`] measures.
+pub fn WalkerCx.measured_text(self__cx: WalkerCx, r: (u64, u64)) -> str {
+    if self__cx.src.encoding().is_binary() {
+        let bytes: Vec<u8> = []
+        self__cx.src.buffer_bytes(r.0, r.1, mut bytes)
+        bytes_as_chars(bytes)
+    } else { self__cx.text(r) }
+}
+
+pub fn WalkerCx.comment_at(self__cx: WalkerCx, line0: u64) -> Option<rn.directives.comments.Comment> {
+    (match rs.res.ok(rs.seq.binary_search_by_key(self__cx.by_line, line0, { p45_ =>
+        let (l, _) = p45_
+        l
+    })) { .Some(i) => Option.Some(self__cx.by_line[i].1), .None => Option<rn.directives.comments.Comment>.None })
+}
+
+/// `contains_comment?` for lines `first..=last`.
+pub fn WalkerCx.comment_in_lines(self__cx: WalkerCx, first: u64, last: u64) -> bool {
+    let i = rs.seq.partition_point(self__cx.by_line, { p46_ =>
+        let (l, _) = p46_
+        l < first
+    })
+    (match rs.seq.get(self__cx.by_line, i) { .Some((l, _)) => l <= last, .None => false })
+}
+
+/// `line_length`: characters, leading tabs widened.
+pub fn WalkerCx.line_length(self__cx: WalkerCx, line: str) -> i64 {
+    ({
+        let o48_: u64 = 0
+        for x47_ in rs.text.chars(line) { o48_ += 1 }
+        o48_
+    }).to_i64() + self__cx.indentation_difference(line)
+}
+
+pub fn WalkerCx.indentation_difference(self__cx: WalkerCx, line: str) -> i64 {
+    let first: Option<u32> = .None
+    for c in rs.text.chars(line) {
+        first = .Some(c)
+        break
+    }
+    let .Some(first) = first else { return 0 }
+    // `line.match?(/^[^\t]/)`: some line of the text starts with
+    // anything but a tab.
+    if first != '\t' { return 0 }
+    let bytes = rs.text.bytes(line)
+    if ({
+        let o54_ = false
+        let i55_: u64 = 0
+        for x56_ in bytes {
+            let x53_ = (i55_, x56_)
+            i55_ += 1
+            let (i, b) = x53_
+            if (b == '\n' && (match rs.seq.get(bytes, i + 1) { .Some(c) => c != '\t', .None => false })) {
+                o54_ = true
+                break
+            }
+        }
+        o54_
+    }) { return 0 }
+    let index = (({
+        let o58_: Option<u64> = .None
+        let i59_: u64 = 0
+        for x57_ in rs.text.chars(line) {
+            let c = x57_
+            if (c != '\t') {
+                o58_ = .Some(i59_)
+                break
+            }
+            i59_ += 1
+        }
+        o58_
+    }) ?? 0).to_i64()
+    index * (self__cx.cfg.tab_width - 1)
+}
+
+/// Whether a call is Parser's `match_with_lvasgn` rather than a `send`:
+/// infix `=~` on a static regexp literal (`match_op`), named captures
+/// or not.
+pub fn WalkerCx.match_op(self__cx: WalkerCx, c: prism.CallNode) -> bool {
+    c.name().as_slice() == b"=~" && c.call_operator_loc().is_none() && (match c.receiver() { .Some(r) => rn.cops.util.shapes.static_regexp(r, self__cx.cfg.legacy_static_regexp), .None => false })
+}
+
+/// Parser node `==` (structural).
+pub fn WalkerCx.parser_equal(self__cx: WalkerCx, a: prism.Node, b: prism.Node) -> bool needs { std.sys.Env } {
+    let enc = self__cx.src.encoding()
+    rn.cops.util.parser_eq.ParserEq { src: self__cx.raw, file_path: Option.Some(self__cx.src.path), fold_signed_numeric: self__cx.cfg.whitequark, legacy_static_regexp: self__cx.cfg.legacy_static_regexp, it_blocks: self__cx.cfg.it_blocks, numblock: self__cx.cfg.numblock, stale_heredoc_hash: false, transcoded: !enc.is_binary() && enc.name != "UTF-8" }.equal(a, b)
+}
+
+/// The receiver of a Parser `send` ([`Kind.Call`]).
+pub fn WalkerCx.call_receiver(self__cx: WalkerCx, r: PRef) -> Option<prism.Node> {
+    let n = self__cx.stack[r.i]
+    if r.sub == Sub.Target {
+        return (match op_asgn_target(n) { .Some(t60_) => t60_, .None => return .None }).receiver
+    }
+    if n.as_call_node() is .Some(c) { c.receiver() } else if n.as_call_target_node() is .Some(c) { .Some(c.receiver()) } else {
+        (match n.as_index_target_node() { .Some(c) => Option.Some(c.receiver()), .None => Option<prism.Node>.None })
+    }
+}
+
+/// Whether the `StatementsNode` at `j` is a Parser `begin`.
+pub fn WalkerCx.begin_statements(self__cx: WalkerCx, j: u64) -> bool {
+    let .Some(s) = self__cx.stack[j].as_statements_node() else { return false }
+    if s.body().len() < 2 { return false }
+    match (match rs.num.checked_sub(j, 1) { .Some(p) => Option.Some(self__cx.stack[p]), .None => Option<prism.Node>.None }) {
+        .Some(k63_) if (k63_.kind() == prism.Kind.ParenthesesNode || k63_.kind() == prism.Kind.EmbeddedStatementsNode) => false
+        .Some(p) if p.kind() == prism.Kind.BeginNode => {
+            let b = rs.opt.unwrap(p.as_begin_node())
+            !(b.begin_keyword_loc().is_some() && b.rescue_clause().is_none() && b.ensure_clause().is_none())
+        }
+        _ => true
+    }
+}
+
+/// The Parser parent of `r`.
+pub fn WalkerCx.parent(self__cx: WalkerCx, r: PRef) -> Option<PRef> {
+    match r.sub {
+        Sub.Send => { return .Some(PRef { i: r.i, sub: Sub.Block }) }
+        Sub.Target | Sub.Exceptions => { return .Some(PRef { i: r.i, sub: Sub.Plain }) }
+        Sub.Plain | Sub.Block => {}
+    }
+    let j = (match rs.num.checked_sub(r.i, 1) { .Some(t64_) => t64_, .None => return .None })
+    loop {
+        let p = self__cx.stack[j]
+        // The child of `p` on the way down.
+        let below = range(self__cx.stack[j + 1])
+        match p {
+            k65_ if k65_.kind() == prism.Kind.StatementsNode => {
+                if self__cx.begin_statements(j) { return .Some(PRef { i: j, sub: Sub.Plain }) }
+            }
+            k66_ if (k66_.kind() == prism.Kind.ArgumentsNode || k66_.kind() == prism.Kind.ElseNode || k66_.kind() == prism.Kind.ProgramNode || k66_.kind() == prism.Kind.MatchWriteNode) => {}
+            k67_ if k67_.kind() == prism.Kind.BlockNode => {
+                // The owner call (or `super`) is the Parser block.
+                return (match rs.num.checked_sub(j, 1) { .Some(i) => Option.Some(PRef { i, sub: Sub.Block }), .None => Option<PRef>.None })
+            }
+            _ if has_literal_block(p) => { return .Some(PRef { i: j, sub: Sub.Send }) }
+            _ if op_asgn_target(p).is_some() => {
+                let value = rs.opt.unwrap(op_asgn_target(p)).value
+                return .Some(PRef { i: j, sub: if range(value) == below { Sub.Plain } else { Sub.Target } })
+            }
+            _ => {
+                if p.as_rescue_node() is .Some(rescue) {
+                    for e in rescue.exceptions().iter() {
+                        if range(e) == below { return .Some(PRef { i: j, sub: Sub.Exceptions }) }
+                    }
+                }
+                return .Some(PRef { i: j, sub: Sub.Plain })
+            }
+        }
+        j = (match rs.num.checked_sub(j, 1) { .Some(t71_) => t71_, .None => return .None })
+    }
+}
+
+pub fn WalkerCx.kind(self__cx: WalkerCx, r: PRef) -> Kind {
+    let n = self__cx.stack[r.i]
+    match r.sub {
+        Sub.Block => return Kind.Block
+        Sub.Target => return Kind.Call
+        Sub.Exceptions => return Kind.Array
+        Sub.Send => {
+            return if match n {
+                k72_ if k72_.kind() == prism.Kind.CallNode => true
+                _ => false
+            } { Kind.Call } else if match n {
+                k73_ if k73_.kind() == prism.Kind.SuperNode => true
+                _ => false
+            } { Kind.Super } else { Kind.Other }
+        }
+        Sub.Plain => {}
+    }
+    match n {
+        k74_ if (k74_.kind() == prism.Kind.StatementsNode || k74_.kind() == prism.Kind.ParenthesesNode || k74_.kind() == prism.Kind.EmbeddedStatementsNode) => Kind.Begin
+        k75_ if k75_.kind() == prism.Kind.BeginNode => {
+            let b = rs.opt.unwrap(n.as_begin_node())
+            if b.begin_keyword_loc().is_some() && b.rescue_clause().is_none() && b.ensure_clause().is_none() { Kind.KwBegin } else { Kind.Other }
+        }
+        k76_ if k76_.kind() == prism.Kind.IfNode => {
+            if is_guard(n, (match rs.num.checked_sub(r.i, 1) { .Some(p) => Option.Some(self__cx.stack[p]), .None => Option<prism.Node>.None })) { Kind.Other } else {
+                Kind.If { ternary: rs.opt.unwrap(n.as_if_node()).if_keyword_loc().is_none() }
+            }
+        }
+        k77_ if k77_.kind() == prism.Kind.UnlessNode => {
+            if is_guard(n, (match rs.num.checked_sub(r.i, 1) { .Some(p) => Option.Some(self__cx.stack[p]), .None => Option<prism.Node>.None })) { Kind.Other } else { Kind.If { ternary: false } }
+        }
+        k78_ if k78_.kind() == prism.Kind.DefNode => Kind.Def { endless: rs.opt.unwrap(n.as_def_node()).equal_loc().is_some() }
+        // `/re/ =~ x` is a `match_with_lvasgn`, not a `send`.
+        k79_ if k79_.kind() == prism.Kind.CallNode => if self__cx.match_op(rs.opt.unwrap(n.as_call_node())) { Kind.Other } else { Kind.Call }
+        // `a.b, c = ...`, `rescue => a[i]`: Parser `send`s.
+        k80_ if (k80_.kind() == prism.Kind.CallTargetNode || k80_.kind() == prism.Kind.IndexTargetNode) => { Kind.Call }
+        k81_ if k81_.kind() == prism.Kind.LambdaNode => Kind.Block
+        k82_ if k82_.kind() == prism.Kind.ArrayNode => Kind.Array
+        k83_ if k83_.kind() == prism.Kind.AssocNode => Kind.Pair
+        k84_ if (k84_.kind() == prism.Kind.HashNode || k84_.kind() == prism.Kind.KeywordHashNode) => Kind.Hash
+        k85_ if k85_.kind() == prism.Kind.AndNode => Kind.And
+        k86_ if k86_.kind() == prism.Kind.OrNode => Kind.Or
+        k87_ if k87_.kind() == prism.Kind.YieldNode => Kind.Yield
+        k88_ if k88_.kind() == prism.Kind.SuperNode => Kind.Super
+        k89_ if (k89_.kind() == prism.Kind.WhileNode || k89_.kind() == prism.Kind.UntilNode) => Kind.While
+        _ if is_assignment(n) => Kind.Assign
+        _ => Kind.Other
+    }
+}
+
+/// The source range of the Parser node `r`.
+pub fn WalkerCx.pref_range(self__cx: WalkerCx, r: PRef) -> (u64, u64) {
+    let n = self__cx.stack[r.i]
+    match (r.sub, n.as_call_node()) {
+        (Sub.Send, .Some(c)) => rn.cops.util.shapes.send_range(c)
+        (Sub.Target, _) => (range(n).0, rs.opt.unwrap(op_asgn_target(n)).end)
+        (Sub.Exceptions, _) => {
+            let e = rs.opt.unwrap(n.as_rescue_node()).exceptions()
+            match (e.first(), ({
+                let o91_: Option<prism.Node> = .None
+                for x90_ in e.iter() { o91_ = .Some(x90_) }
+                o91_
+            })) {
+                (.Some(f), .Some(l)) => (range(f).0, range(l).1)
+                _ => range(n)
+            }
+        }
+        _ => range(n)
+    }
+}
+
+/// The Parser children of `r` that are nodes, for the kinds the cop
+/// looks into (empty for the others).
+pub fn WalkerCx.children(self__cx: WalkerCx, r: PRef) -> Vec<prism.Node> {
+    let n = self__cx.stack[r.i]
+    let out: Vec<prism.Node> = []
+    match self__cx.kind(r) {
+        Kind.Begin => {
+            if n.as_statements_node() is .Some(s) { rs.seq.extend(mut out, s.body().iter()) } else if n.as_parentheses_node() is .Some(p) {
+                if p.body() is .Some(b) {
+                    match b.as_statements_node() {
+                        .Some(s) => rs.seq.extend(mut out, s.body().iter())
+                        .None => out.push(b)
+                    }
+                }
+            } else if n.as_embedded_statements_node() is .Some(e) && e.statements() is .Some(s) { rs.seq.extend(mut out, s.body().iter()) }
+        }
+        Kind.KwBegin => {
+            if (match n.as_begin_node() { .Some(b) => b.statements(), .None => Option<prism.StatementsNode>.None }) is .Some(s) { rs.seq.extend(mut out, s.body().iter()) }
+        }
+        Kind.If { .. } => {
+            if n.as_if_node() is .Some(i) {
+                out.push(i.predicate())
+                rs.seq.extend_opt(mut out, branch_node(i.statements()))
+                if i.subsequent() is .Some(s) {
+                    match s.as_else_node() {
+                        .Some(e) => rs.seq.extend_opt(mut out, branch_node(e.statements()))
+                        .None => out.push(s)
+                    }
+                }
+            } else if n.as_unless_node() is .Some(u) {
+                out.push(u.predicate())
+                rs.seq.extend_opt(mut out, branch_node((match u.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None })))
+                rs.seq.extend_opt(mut out, branch_node(u.statements()))
+            }
+        }
+        Kind.While => {
+            if n.as_while_node() is .Some(w) {
+                out.push(w.predicate())
+                rs.seq.extend_opt(mut out, branch_node(w.statements()))
+            } else if n.as_until_node() is .Some(w) {
+                out.push(w.predicate())
+                rs.seq.extend_opt(mut out, branch_node(w.statements()))
+            }
+        }
+        Kind.And => {
+            let a = rs.opt.unwrap(n.as_and_node())
+            out.push(a.left())
+            out.push(a.right())
+        }
+        Kind.Or => {
+            let a = rs.opt.unwrap(n.as_or_node())
+            out.push(a.left())
+            out.push(a.right())
+        }
+        Kind.Array => match n.as_rescue_node() {
+            .Some(r) => rs.seq.extend(mut out, r.exceptions().iter())
+            .None => rs.seq.extend(mut out, rs.opt.unwrap(n.as_array_node()).elements().iter())
+        }
+        Kind.Hash => {
+            if n.as_hash_node() is .Some(h) { rs.seq.extend(mut out, h.elements().iter()) } else if n.as_keyword_hash_node() is .Some(h) { rs.seq.extend(mut out, h.elements().iter()) }
+        }
+        Kind.Call if r.sub == Sub.Target => {
+            let t = rs.opt.unwrap(op_asgn_target(n))
+            rs.seq.extend_opt(mut out, t.receiver)
+            rs.seq.extend(mut out, t.arguments)
+        }
+        Kind.Call => {
+            if n.as_call_target_node() is .Some(c) { out.push(c.receiver()) } else if n.as_index_target_node() is .Some(c) {
+                out.push(c.receiver())
+                if c.arguments() is .Some(a) { rs.seq.extend(mut out, a.arguments().iter()) }
+                rs.seq.extend_opt(mut out, (match c.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+            } else if n.as_call_node() is .Some(c) {
+                rs.seq.extend_opt(mut out, c.receiver())
+                if c.arguments() is .Some(a) { rs.seq.extend(mut out, a.arguments().iter()) }
+                if c.block() is .Some(b) && b.as_block_argument_node().is_some() { out.push(b) }
+            }
+        }
+        Kind.Yield => {
+            if (match n.as_yield_node() { .Some(y) => y.arguments(), .None => Option<prism.ArgumentsNode>.None }) is .Some(a) { rs.seq.extend(mut out, a.arguments().iter()) }
+        }
+        Kind.Super => {
+            if n.as_super_node() is .Some(s) {
+                if s.arguments() is .Some(a) { rs.seq.extend(mut out, a.arguments().iter()) }
+                if s.block() is .Some(b) && b.as_block_argument_node().is_some() { out.push(b) }
+            }
+        }
+        Kind.Pair => {
+            let p = rs.opt.unwrap(n.as_assoc_node())
+            out.push(p.key())
+            out.push(p.value())
+        }
+        Kind.Other => {
+            if n.as_case_node() is .Some(c) {
+                rs.seq.extend_opt(mut out, c.predicate())
+                rs.seq.extend(mut out, c.conditions().iter())
+                rs.seq.extend_opt(mut out, branch_node((match c.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None })))
+            } else if n.as_case_match_node() is .Some(c) {
+                rs.seq.extend_opt(mut out, c.predicate())
+                rs.seq.extend(mut out, c.conditions().iter())
+                rs.seq.extend_opt(mut out, branch_node((match c.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None })))
+            } else if n.as_when_node() is .Some(w) {
+                rs.seq.extend(mut out, w.conditions().iter())
+                rs.seq.extend_opt(mut out, branch_node(w.statements()))
+            } else if n.as_rescue_node() is .Some(r) {
+                // `(resbody (array ...) (lvasgn :e) body)`.
+                rs.seq.extend_opt(mut out, r.reference())
+                rs.seq.extend_opt(mut out, branch_node(r.statements()))
+            } else if n.as_for_node() is .Some(f) {
+                out.push(f.index())
+                out.push(f.collection())
+                rs.seq.extend_opt(mut out, branch_node(f.statements()))
+            } else if n.as_begin_node() is .Some(b) {
+                // `(rescue body resbody... else)`, or `(ensure body
+                // ...)` whose ensure part is the `EnsureNode`'s.
+                rs.seq.extend_opt(mut out, branch_node(b.statements()))
+                let rescue = b.rescue_clause()
+                while rescue is .Some(r) {
+                    out.push(r.as_node())
+                    rescue = r.subsequent()
+                }
+                rs.seq.extend_opt(mut out, branch_node((match b.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None })))
+            } else if n.as_ensure_node() is .Some(e) {
+                // `(ensure body-or-rescue ensure_body)`.
+                let begin = (match rs.num.checked_sub(r.i, 1) { .Some(p) => self__cx.stack[p].as_begin_node(), .None => Option<prism.BeginNode>.None })
+                if begin is .Some(b) {
+                    if b.rescue_clause().is_some() { out.push(b.as_node()) } else { rs.seq.extend_opt(mut out, branch_node(b.statements())) }
+                }
+                rs.seq.extend_opt(mut out, branch_node(e.statements()))
+            } else {
+                let args = if n.as_return_node() is .Some(x) { x.arguments() } else if n.as_next_node() is .Some(x) { x.arguments() } else if n.as_break_node() is .Some(x) { x.arguments() } else { Option<prism.ArgumentsNode>.None }
+                if args is .Some(a) { rs.seq.extend(mut out, a.arguments().iter()) }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The index of the Parser node `child` among `parent`'s children.
+pub fn WalkerCx.sibling_index(self__cx: WalkerCx, parent: PRef, child: PRef) -> Option<(u64, Vec<prism.Node>)> {
+    let target = self__cx.pref_range(child)
+    let children = self__cx.children(parent)
+    let i = (match ({
+        let o94_: Option<u64> = .None
+        let i95_: u64 = 0
+        for x93_ in children {
+            let c = x93_
+            if (range(c) == target) {
+                o94_ = .Some(i95_)
+                break
+            }
+            i95_ += 1
+        }
+        o94_
+    }) { .Some(t92_) => t92_, .None => return .None })
+    .Some((i, children))
+}
+
+pub fn Walker.on_if(mut self_: Walker, self__cx: WalkerCx) needs { rx.Cache, std.sys.Env } {
+    let k = self__cx.stack.len() - 1
+    let .Some(node) = IfLike.of(self__cx.stack[k]) else { return }
+    // Ternaries and `elsif`s never get a message; guards aren't `if`s.
+    if !node.if_or_unless(self__cx.raw) || is_guard(self__cx.stack[k], (match rs.num.checked_sub(k, 1) { .Some(p) => Option.Some(self__cx.stack[p]), .None => Option<prism.Node>.None })) { return }
+    let body = parser_body(node.statements())
+    if body is Body.One(b) && (match b.as_def_node() { .Some(d) => d.equal_loc().is_some(), .None => false }) { return }
+    if ({
+        let o97_ = false
+        for x96_ in self__cx.stack[..k] {
+            let a = x96_
+            if (match a {
+                k98_ if k98_.kind() == prism.Kind.InterpolatedStringNode => true
+                _ => false
+            }) {
+                o97_ = true
+                break
+            }
+        }
+        o97_
+    }) { return }
+    let cond = node.predicate()
+    if self__cx.undefined_in_defined(k, cond) || pattern_matching(cond) { return }
+    let .Some(msg) = self__cx.message(k, node, body, cond) else { return }
+    if self__cx.modifier_sharing_line_in_logical_operator(k, node) { return }
+    let .Some(kw) = node.keyword_loc() else { return }
+    if !self_.seen.insert(kw) { return }
+    let keyword = std.text.from_utf8_lossy(self__cx.raw[kw.0..kw.1])
+    let message = rs.text.replace(msg, "%s", keyword)
+    // `enabled_lines?(range)`: whether the corrector block runs.
+    let disabled = !self__cx.ignore_disable_comments && (match self__cx.cc { .Some(cc) => cc.offense_disabled(COP_NAME, kw.0, kw.1), .None => false })
+    let nr = node.range()
+    let edits = if disabled || self_.ignored.any({ p101_ =>
+        let (b, e) = p101_
+        b <= nr.0 && nr.1 <= e
+    }) || self__cx.another_modifier_if_on_same_line(k) { Option<Vec<rn.offense.Edit>>.None } else {
+        let edits = self__cx.autocorrect(k, node, body, cond)
+        self_.ignored.push(nr)
+        Option<Vec<rn.offense.Edit>>.Some(move edits)
+    }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, kw.0, kw.1, move edits))
+}
+
+/// `defined_nodes(condition).any? { defined_argument_is_undefined? }`.
+pub fn WalkerCx.undefined_in_defined(self__cx: WalkerCx, k: u64, cond: prism.Node) -> bool {
+    let args: Vec<Option<Vec<u8>>> = []
+    each_node(cond, { n, _ => ({
+        if n.as_defined_node() is .Some(d) {
+            let v = d.value()
+            if v.as_local_variable_read_node() is .Some(l) {
+                args.push(Option<Vec<u8>>.Some(l.name().as_slice().to_vec()))
+            } else if v.as_it_local_variable_read_node().is_some() {
+                // An `lvar` in Prism's translation for 3.4 (an
+                // `itblock`'s), and a `send` (`it` called) otherwise:
+                // either way no `lvasgn` sibling can be named `it`.
+                args.push(Option<Vec<u8>>.None)
+            } else if v.as_call_node() is .Some(c) && !c.is_safe_navigation() && !(match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) && !self__cx.match_op(c) {
+                // A `send`: `node_parts[0]` is its receiver, never a name.
+                args.push(Option<Vec<u8>>.None)
+            }
+        }
+    }) })
+    if args.is_empty() { return false }
+    let left = self__cx.left_lvasgn_names(k)
+    args.any({ arg => match arg {
+        .None => true
+        .Some(name) => !left.any({ l => l == name })
+    } })
+}
+
+/// The names of the `lvasgn`s among `if_node.left_siblings`.
+pub fn WalkerCx.left_lvasgn_names(self__cx: WalkerCx, k: u64) -> Vec<Vec<u8>> {
+    let me = PRef { i: k, sub: Sub.Plain }
+    let .Some(p) = self__cx.parent(me) else { return [] }
+    let n = self__cx.stack[p.i]
+    // `x += if ...`: `(op_asgn (lvasgn :x) :+ (if ...))`.
+    let lvar_op_asgn = if n.as_local_variable_operator_write_node() is .Some(w) { Option.Some(w.name()) } else if n.as_local_variable_or_write_node() is .Some(w) { Option.Some(w.name()) } else {
+        (match n.as_local_variable_and_write_node() { .Some(w) => Option.Some(w.name()), .None => Option<prism.ConstantId>.None })
+    }
+    if lvar_op_asgn is .Some(name) { return [(name.as_slice().to_vec())] }
+    let .Some((i, children)) = self__cx.sibling_index(p, me) else { return [] }
+    ({
+        let o107_: Vec<Vec<u8>> = []
+        for s in children[..i] {
+            let .Some(x106_) = ({
+                if s.as_local_variable_write_node() is .Some(w) { Option<Vec<u8>>.Some(w.name().as_slice().to_vec()) } else {
+                    // A `for` variable or `rescue => e`.
+                    (match s.as_local_variable_target_node() { .Some(t) => Option<Vec<u8>>.Some(t.name().as_slice().to_vec()), .None => Option<Vec<u8>>.None })
+                }
+            }) else { continue }
+            o107_.push(x106_)
+        }
+        o107_
+    })
+}
+
+pub fn WalkerCx.message(self__cx: WalkerCx, k: u64, node: IfLike, body: Body, cond: prism.Node) -> Option<str> needs { rx.Cache } {
+    // `named_capture_in_condition?`: a `match_with_lvasgn`, with named
+    // captures (`MatchWriteNode`) or without (`match_op`).
+    let match_with_lvasgn = cond.as_match_write_node().is_some() || (match cond.as_call_node() { .Some(c) => self__cx.match_op(c), .None => false })
+    if self__cx.single_line_as_modifier(k, node, body, cond) && !match_with_lvasgn {
+        .Some(if self__cx.parenthesize(k) { MSG_USE_MODIFIER_PARENS.clone() } else { MSG_USE_MODIFIER.clone() })
+    } else if self__cx.too_long_due_to_modifier(k, node) { .Some(MSG_USE_NORMAL.clone()) } else { .None }
+}
+
+pub fn WalkerCx.single_line_as_modifier(self__cx: WalkerCx, k: u64, node: IfLike, body: Body, cond: prism.Node) -> bool needs { rx.Cache } {
+    let Body.One(b) = body else { return false }
+    if self__cx.non_eligible_node(k, node) || b.as_parentheses_node().is_some() || ({
+        let r = range(b)
+        self__cx.comment_in_lines(self__cx.line(r.0), self__cx.line(r.1))
+    }) || non_eligible_condition(cond) { return false }
+    self__cx.modifier_fits_on_single_line(k, node, b, cond)
+}
+
+pub fn WalkerCx.non_eligible_node(self__cx: WalkerCx, k: u64, node: IfLike) -> bool needs { rx.Cache } {
+    if node.has_else() || node.modifier(self__cx.raw) { return true }
+    let r = node.range()
+    if self__cx.nonempty_lines_over_3(r) { return true }
+    if self__cx.comment_at(self__cx.line(r.1)).is_some() { return true }
+    if self__cx.first_line_comment(k).is_some() && self__cx.code_after(node).is_some() { return true }
+    if self__cx.chained(k) { return true }
+    if nested_conditional(node) { return true }
+    self__cx.multiline_inside_collection(k, node)
+}
+
+/// `node.nonempty_line_count > 3`.
+pub fn WalkerCx.nonempty_lines_over_3(self__cx: WalkerCx, r: (u64, u64)) -> bool {
+    let count: u64 = 0
+    let nonempty: bool = false
+    for b in self__cx.raw[r.0..r.1] {
+        if b == '\n' {
+            if nonempty { count += 1 }
+            nonempty = false
+        } else if !match b {
+            ' ' | '\t' | 0x0b | 0x0c | '\r' => true
+            _ => false
+        } { nonempty = true }
+        if count > 3 { return true }
+    }
+    count + (if nonempty { 1u64 } else { 0u64 }) > 3
+}
+
+/// `first_line_comment`: the comment on the node's first line unless it
+/// disables this cop.
+pub fn WalkerCx.first_line_comment(self__cx: WalkerCx, k: u64) -> Option<rn.directives.comments.Comment> needs { rx.Cache } {
+    let r = range(self__cx.stack[k])
+    let c = (match self__cx.comment_at(self__cx.line(r.0)) { .Some(t108_) => t108_, .None => return .None })
+    let text = self__cx.text((c.begin, c.end))
+    if DISABLES_COP().is_match(text) { .None } else { .Some(c) }
+}
+
+/// `code_after`: the text after the `end` keyword on its line.
+pub fn WalkerCx.code_after(self__cx: WalkerCx, node: IfLike) -> Option<str> {
+    let (_, e) = (match node.end_loc() { .Some(t109_) => t109_, .None => return .None })
+    let (line0, col) = (self__cx.line(e), self__cx.col(e))
+    let rest: str = ({
+        let o111_ = ""
+        let n112_: u64 = 0
+        for x110_ in rs.text.chars(self__cx.measured_line(line0)) {
+            n112_ += 1
+            if n112_ <= col { continue }
+            o111_.push_scalar(x110_)
+        }
+        o111_
+    })
+    (if (!rest.is_empty()) { Option.Some(rest) } else { Option<str>.None })
+}
+
+/// `chained?`: the receiver of a call.
+pub fn WalkerCx.chained(self__cx: WalkerCx, k: u64) -> bool {
+    let me = PRef { i: k, sub: Sub.Plain }
+    let .Some(p) = self__cx.parent(me) else { return false }
+    if self__cx.kind(p) != Kind.Call { return false }
+    // `equal?(parent.receiver)`: identity.
+    (match self__cx.call_receiver(p) { .Some(r) => range(r) == range(self__cx.stack[k]), .None => false })
+}
+
+/// `find_containing_collection`.
+pub fn WalkerCx.containing_collection(self__cx: WalkerCx, k: u64) -> Option<PRef> {
+    let p = (match self__cx.parent(PRef { i: k, sub: Sub.Plain }) { .Some(t113_) => t113_, .None => return .None })
+    let x = if self__cx.kind(p) == Kind.Begin {
+        (match self__cx.parent(p) { .Some(t114_) => t114_, .None => return .None })
+    } else { p }
+    match self__cx.kind(x) {
+        Kind.Array | Kind.Call | Kind.And | Kind.Or => .Some(x)
+        Kind.Pair => self__cx.parent(x)
+        _ => .None
+    }
+}
+
+pub fn WalkerCx.multiline_inside_collection(self__cx: WalkerCx, k: u64, node: IfLike) -> bool {
+    let .Some(coll) = self__cx.containing_collection(k) else { return false }
+    let (nb, _) = node.range()
+    let node_first = self__cx.line(nb)
+    let node_end = (match node.end_loc() { .Some((b, _)) => Option.Some(self__cx.line(b)), .None => Option<u64>.None })
+    self__cx.children(coll).any({ child => ({
+        let .Some(inner) = unwrap_begin(child) else { return false }
+        let .Some(inner) = IfLike.of(inner) else { return false }
+        if inner.ternary() { return false }
+        let inner_first = self__cx.line(inner.range().0)
+        let inner_end = (match inner.end_loc() { .Some((b, _)) => Option.Some(self__cx.line(b)), .None => Option<u64>.None })
+        node_end == Option.Some(inner_first) || inner_end == Option.Some(node_first)
+    }) })
+}
+
+pub fn WalkerCx.modifier_sharing_line_in_logical_operator(self__cx: WalkerCx, k: u64, node: IfLike) -> bool needs { std.sys.Env } {
+    if !node.modifier(self__cx.raw) { return false }
+    let .Some(coll) = self__cx.containing_collection(k) else { return false }
+    if !match (self__cx.kind(coll)) {
+        Kind.And | Kind.Or => true
+        _ => false
+    } { return false }
+    self__cx.another_modifier_if_on_same_line(k)
+}
+
+pub fn WalkerCx.another_modifier_if_on_same_line(self__cx: WalkerCx, k: u64) -> bool needs { std.sys.Env } {
+    let .Some(coll) = self__cx.containing_collection(k) else { return false }
+    let me_node = self__cx.stack[k]
+    let me = range(me_node)
+    let line = self__cx.line(me.0)
+    let me_src = self__cx.raw[me.0..me.1]
+    let raw = self__cx.raw
+    let found: bool = false
+    let n = self__cx.stack[coll.i]
+    if coll.sub == Sub.Target {
+        let t = rs.opt.unwrap(op_asgn_target(n))
+        for c in ({
+            let o119_: Vec<prism.Node> = []
+            if t.receiver is .Some(receiver) { o119_.push(receiver) }
+            for x120_ in t.arguments { o119_.push(x120_) }
+            o119_
+        }) {
+            each_node(c, { x117_, x118_ => another_modifier_if_on_same_line_check(mut found, raw, self__cx, line, me, me_src, me_node, x117_, x118_) })
+        }
+    } else if coll.sub == Sub.Exceptions {
+        for e in rs.opt.unwrap(n.as_rescue_node()).exceptions().iter() {
+            each_node(e, { x121_, x122_ => another_modifier_if_on_same_line_check(mut found, raw, self__cx, line, me, me_src, me_node, x121_, x122_) })
+        }
+    } else if coll.sub == Sub.Send {
+        if n.as_call_node() is .Some(c) {
+            if c.receiver() is .Some(r) {
+                each_node(r, { x123_, x124_ => another_modifier_if_on_same_line_check(mut found, raw, self__cx, line, me, me_src, me_node, x123_, x124_) })
+            }
+            if c.arguments() is .Some(a) {
+                each_node(a.as_node(), { x125_, x126_ => another_modifier_if_on_same_line_check(mut found, raw, self__cx, line, me, me_src, me_node, x125_, x126_) })
+            }
+        } else if n.as_super_node() is .Some(s) && s.arguments() is .Some(a) {
+            each_node(a.as_node(), { x127_, x128_ => another_modifier_if_on_same_line_check(mut found, raw, self__cx, line, me, me_src, me_node, x127_, x128_) })
+        }
+    } else {
+        // The collection itself is never an `if`; its own guard status
+        // doesn't matter.
+        each_node(n, { x129_, x130_ => another_modifier_if_on_same_line_check(mut found, raw, self__cx, line, me, me_src, me_node, x129_, x130_) })
+    }
+    found
+}
+
+/// `parenthesize?`.
+pub fn WalkerCx.parenthesize(self__cx: WalkerCx, k: u64) -> bool {
+    let .Some(p) = self__cx.parent(PRef { i: k, sub: Sub.Plain }) else { return false }
+    match self__cx.kind(p) {
+        Kind.Assign | Kind.And | Kind.Or | Kind.Array | Kind.Pair | Kind.Call | Kind.Yield | Kind.Super => true
+        Kind.If { ternary } => ternary
+        Kind.Def { endless } => endless
+        _ => false
+    }
+}
+
+pub fn WalkerCx.modifier_fits_on_single_line(self__cx: WalkerCx, k: u64, node: IfLike, body: prism.Node, cond: prism.Node) -> bool needs { rx.Cache } {
+    let .Some(max) = self__cx.cfg.max else { return true }
+    let parens = self__cx.parenthesize(k)
+    let (kb, _) = rs.opt.unwrap(node.keyword_loc())
+    let (line0, col) = (self__cx.line(kb), self__cx.col(kb))
+    let line: str = ({
+        let o132_ = ""
+        let n133_: u64 = 0
+        for x131_ in rs.text.chars(self__cx.measured_line(line0)) {
+            if n133_ >= col { break }
+            n133_ += 1
+            o132_.push_scalar(x131_)
+        }
+        o132_
+    })
+    let form = self__cx.to_modifier_form(k, node, body, cond, parens, { b, e => ({
+        std.bytes.of_str(self__cx.measured_text((b, e)))
+    }) })
+    line.push(std.text.from_utf8_lossy(form))
+    if self__cx.code_after(node) is .Some(after) { line.push(after) }
+    let length = self__cx.line_length(line)
+    if parens && self__cx.cfg.space_inside_parens { length += 2 }
+    length <= max
+}
+
+/// `to_modifier_form`, with sources taken through `get`.
+pub fn WalkerCx.to_modifier_form(self__cx: WalkerCx, k: u64, node: IfLike, body: prism.Node, cond: prism.Node, parens: bool, get: (u64, u64) -> Vec<u8>) -> Vec<u8> needs { rx.Cache } {
+    let kw = rs.opt.unwrap(node.keyword_loc())
+    let expr = self__cx.if_body_source(body, get)
+    expr.push(' ')
+    rs.bytes.extend(mut expr, self__cx.raw[kw.0..kw.1])
+    expr.push(' ')
+    let c = range(cond)
+    rs.bytes.extend(mut expr, get(c.0, c.1))
+    let out = if parens {
+        let p: Vec<u8> = ['(']
+        rs.bytes.extend(mut p, expr)
+        p.push(')')
+        p
+    } else { expr }
+    if self__cx.first_line_comment(k) is .Some(cm) {
+        out.push(' ')
+        rs.bytes.extend(mut out, get(cm.begin, cm.end))
+    }
+    out
+}
+
+pub fn WalkerCx.if_body_source(self__cx: WalkerCx, body: prism.Node, get: (u64, u64) -> Vec<u8>) -> Vec<u8> {
+    let br = range(body)
+    if body.as_call_node() is .Some(c) && !(match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) && rn.cops.style_while_until_modifier.statement_modifier.unparenthesized_call_with_omitted_value(c) {
+        let end = if c.name().as_slice() == b"call" && c.message_loc().is_none() {
+            (match c.call_operator_loc() { .Some(l) => l.end(), .None => br.1 })
+        } else {
+            (match c.message_loc() { .Some(l) => l.end(), .None => br.1 })
+        }
+        let out = get(br.0, end)
+        out.push('(')
+        if c.arguments() is .Some(a) {
+            let list = a.arguments()
+            for i in 0..list.len() {
+                if i > 0 { rs.bytes.extend(mut out, b", ") }
+                let r = range(list.at(i))
+                rs.bytes.extend(mut out, get(r.0, r.1))
+            }
+        }
+        out.push(')')
+        return out
+    }
+    if wrapped_value(body) is .Some(v) {
+        let vr = range(v)
+        let out = get(br.0, vr.0)
+        rs.bytes.extend(mut out, self__cx.if_body_source(v, get))
+        rs.bytes.extend(mut out, get(vr.1, br.1))
+        return out
+    }
+    get(br.0, br.1)
+}
+
+pub fn WalkerCx.too_long_due_to_modifier(self__cx: WalkerCx, k: u64, node: IfLike) -> bool needs { rx.Cache } {
+    if !node.modifier(self__cx.raw) { return false }
+    let r = node.range()
+    let line0 = self__cx.line(r.0)
+    if line0 != self__cx.line(r.1) { return false }
+    let line = self__cx.measured_line(line0)
+    !self__cx.acceptable_line_length(line, line0) && !self__cx.another_statement_on_same_line(k)
+}
+
+/// `acceptable_line_length?`.
+pub fn WalkerCx.acceptable_line_length(self__cx: WalkerCx, line: str, line0: u64) -> bool needs { rx.Cache } {
+    let .Some(max) = self__cx.cfg.max else { return true }
+    if self__cx.line_length(line) <= max { return true }
+    // `processed_source.comment_config.cop_enabled_at_line?`, directives
+    // honoured even under `--ignore-disable-comments`.
+    if (match self__cx.cc { .Some(cc) => !cc.cop_enabled_at_line(LINE_LENGTH, line0), .None => false }) { return true }
+    // `matches_allowed_pattern?`. The patterns are plain ASCII, so they
+    // match a binary line too (its high bytes as stand-ins).
+    if self__cx.cfg.allowed_patterns.any({ re => re.find(line).is_some() }) { return true }
+    if self__cx.cfg.allow_cop_directives && self__cx.directive_on_line(line0) {
+        let before = rn.directives.directive.before_comment(line)
+        let before = std.text.from_utf8_lossy(before)
+        let trimmed = rs.text.trim_end_matches_by(before, { c => is_space(c) || c == '\0' })
+        return ({
+            let o139_: u64 = 0
+            for x138_ in rs.text.chars(trimmed) { o139_ += 1 }
+            o139_
+        }).to_i64() <= max
+    }
+    self__cx.allowed_by_uri(line, max)
+}
+
+pub fn WalkerCx.directive_on_line(self__cx: WalkerCx, line0: u64) -> bool {
+    let .Some(c) = self__cx.comment_at(line0) else { return false }
+    let text = c.text(self__cx.raw).to_vec()
+    rn.directives.directive.DirectiveComment.new(Option.Some(c), move text, line0.to_i64() + 1).is_directive()
+}
+
+pub fn WalkerCx.allowed_by_uri(self__cx: WalkerCx, line: str, max: i64) -> bool needs { rx.Cache } {
+    let .Some(re) = self__cx.cfg.uri else { return false }
+    let last = Option<(u64, u64)>.None
+    for (b, e) in re.find_iter(line) { if valid_uri(line[b..e]) { last = Option.Some((b, e)) } }
+    let .Some((b, e)) = last else { return false }
+    let chars: Vec<u32> = ({
+        let o141_: Vec<u32> = []
+        for x140_ in rs.text.chars(line) { o141_.push(x140_) }
+        o141_
+    })
+    let begin = ({
+        let o143_: u64 = 0
+        for x142_ in rs.text.chars(line[..b]) { o143_ += 1 }
+        o143_
+    }).to_i64()
+    let end = ({
+        let o145_: u64 = 0
+        for x144_ in rs.text.chars(line[..e]) { o145_ += 1 }
+        o145_
+    }).to_i64()
+    let .Some(end) = self__cx.extend_end_position(line, chars, end) else { return false }
+    let diff = self__cx.indentation_difference(line)
+    let (begin, end) = (begin + diff, end + diff)
+    if begin < max && end < max { return false }
+    begin < max && end == self__cx.line_length(line)
+}
+
+/// `extend_end_position`; `None` where upstream raises.
+pub fn WalkerCx.extend_end_position(self__cx: WalkerCx, line: str, chars: [u32], end: i64) -> Option<i64> {
+    let end = end
+    let len = chars.len().to_i64()
+    let ll = self__cx.line_length(line)
+    // `line[end..ll]`: `None` past the end.
+    if rs.seq.last(chars) == Option.Some('}') && rs.seq.contains(chars[..chars.len() - 1], '{') {
+        let rest = (match extend_end_position_slice(len, ll, chars, end) { .Some(t146_) => t146_, .None => return .None })
+        let last = (match rs.seq.rposition(rest, { c => c == '}' }) { .Some(t147_) => t147_, .None => return .None })
+        end += last.to_i64() + 1
+    }
+    if extend_end_position_slice(len, ll, chars, end) is .Some(rest) {
+        let run = ({
+            let o151_: u64 = 0
+            for q152_ in rest {
+                let c = q152_
+                if !(!is_space(c)) { break }
+                let x150_ = q152_
+                o151_ += 1
+            }
+            o151_
+        })
+        end += run.to_i64()
+    }
+    .Some(end)
+}
+
+pub fn WalkerCx.another_statement_on_same_line(self__cx: WalkerCx, k: u64) -> bool {
+    let last_line = self__cx.line(range(self__cx.stack[k]).1)
+    let cur = PRef { i: k, sub: Sub.Plain }
+    loop {
+        let .Some(p) = self__cx.parent(cur) else { return false }
+        if self__cx.kind(p) == Kind.Begin {
+            let .Some((i, children)) = self__cx.sibling_index(p, cur) else { return false }
+            return (match rs.seq.get(children, i + 1) { .Some(s) => self__cx.line(range(s).0) == last_line, .None => false })
+        }
+        cur = p
+    }
+}
+
+pub fn WalkerCx.autocorrect(self__cx: WalkerCx, k: u64, node: IfLike, body: Body, cond: prism.Node) -> Vec<rn.offense.Edit> needs { rx.Cache } {
+    let raw = self__cx.raw
+    let src = self__cx.src
+    let nr = node.range()
+    let Body.One(body) = body else { return [] }
+    let kw = rs.opt.unwrap(node.keyword_loc())
+    let keyword = raw[kw.0..kw.1]
+    let edits: Vec<rn.offense.Edit> = []
+    let replacement = if node.modifier(raw) {
+        let indent = rs.text.repeat(" ", self__cx.col(nr.0))
+        let br = range(body)
+        let cr = range(cond)
+        let comment = self__cx.comment_at(self__cx.line(nr.0))
+        let heredocs = heredoc_ranges_in(self__cx.stack[k], self__cx)
+        if comment is .Some(c) && self__cx.too_long_due_to_comment_after_modifier(nr, c) {
+            let b = c.begin
+            while b > 0 && match (raw[b - 1]) {
+                ' ' | '\t' => true
+                _ => false
+            } { b -= 1 }
+            while b > 0 && raw[b - 1] == '\n' { b -= 1 }
+            edits.push(edit(b, c.end, []))
+            let out = autocorrect_get(src, c.begin, c.end)
+            out.push('\n')
+            rs.bytes.extend(mut out, indent)
+            rs.bytes.extend(mut out, autocorrect_get(src, br.0, br.1))
+            out.push(' ')
+            rs.bytes.extend(mut out, keyword)
+            out.push(' ')
+            rs.bytes.extend(mut out, autocorrect_get(src, cr.0, cr.1))
+            out
+        } else if !heredocs.is_empty() {
+            for (b, e) in heredocs {
+                edits.push(rn.cops.util.shapes.whole_lines_removal(raw, b, e))
+            }
+            let parts: Vec<Vec<u8>> = []
+            let first = keyword.to_vec()
+            first.push(' ')
+            rs.bytes.extend(mut first, autocorrect_get(src, cr.0, cr.1))
+            parts.push(move first)
+            for (b, e) in heredoc_ranges_in(cond, self__cx) { parts.push(autocorrect_get(src, b, e)) }
+            let line = std.bytes.of_str(indent.clone())
+            rs.bytes.extend(mut line, b"  ")
+            rs.bytes.extend(mut line, autocorrect_get(src, br.0, br.1))
+            parts.push(move line)
+            for (b, e) in heredoc_ranges_in(body, self__cx) { parts.push(autocorrect_get(src, b, e)) }
+            let end = std.bytes.of_str(indent)
+            rs.bytes.extend(mut end, b"end")
+            parts.push(move end)
+            let joined: Vec<u8> = []
+            for i in 0..parts.len() {
+                if i > 0 { joined.push('\n') }
+                rs.bytes.extend(mut joined, parts[i])
+            }
+            joined
+        } else {
+            let out = keyword.to_vec()
+            out.push(' ')
+            rs.bytes.extend(mut out, autocorrect_get(src, cr.0, cr.1))
+            out.push('\n')
+            rs.bytes.extend(mut out, indent)
+            rs.bytes.extend(mut out, b"  ")
+            rs.bytes.extend(mut out, autocorrect_get(src, br.0, br.1))
+            out.push('\n')
+            rs.bytes.extend(mut out, indent)
+            rs.bytes.extend(mut out, b"end")
+            out
+        }
+    } else {
+        let parens = self__cx.parenthesize(k)
+        self__cx.to_modifier_form(k, node, body, cond, parens, { x153_, x154_ => autocorrect_get(src, x153_, x154_) })
+    }
+    edits.push(edit(nr.0, nr.1, move replacement))
+    rs.seq.sort_by_key(mut edits, { e => (e.begin, e.end) })
+    edits
+}
+
+pub fn WalkerCx.too_long_due_to_comment_after_modifier(self__cx: WalkerCx, nr: (u64, u64), c: rn.directives.comments.Comment) -> bool {
+    let .Some(max) = self__cx.cfg.max else { return false }
+    let source_length = ({
+        let o156_: u64 = 0
+        for x155_ in rs.text.chars(self__cx.measured_line(self__cx.line(nr.0))) { o156_ += 1 }
+        o156_
+    }).to_i64()
+    let comment_length = ({
+        let o158_: u64 = 0
+        for x157_ in rs.text.chars(self__cx.measured_text((c.begin, c.end))) { o158_ += 1 }
+        o158_
+    }).to_i64()
+    source_length - comment_length <= max && max <= source_length
+}
+
+/// Whether an `AllowedPatterns` source is plainly ASCII, so that Ruby
+/// builds a US-ASCII regexp that matches UTF-8 and binary lines alike
+/// without raising. Conservatively false for anything that could give it a
+/// fixed or non-ASCII encoding, or that the matcher may treat differently:
+/// a non-ASCII character, `\p`/`\P`, `\u`, `\x` of 0x80 or more, `\o{..}`,
+/// an octal escape of `\200` or more, `\M-`, `\C-`, `\c` and `\N`. Escapes
+/// are found even inside regexp comments (bridging is always safe).
+pub fn plain_ascii_pattern(source: str) -> bool {
+    if !rs.text.is_ascii(source) { return false }
+    let b = rs.text.bytes(source)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\\' {
+            i += 1
+            continue
+        }
+        let .Some(c) = rs.seq.get(b, i + 1) else { break }
+        match c {
+            'p' | 'P' | 'u' | 'o' | 'M' | 'C' | 'c' | 'N' => return false
+            'x' => {
+                let digits = ({
+                    let o160_: u64 = 0
+                    let n162_: u64 = 0
+                    for q161_ in b[i + 2..] {
+                        if n162_ >= 2 { break }
+                        n162_ += 1
+                        let d = q161_
+                        if !(rs.byte.is_ascii_hexdigit(d)) { break }
+                        let x159_ = q161_
+                        o160_ += 1
+                    }
+                    o160_
+                })
+                if rs.seq.get(b, i + 2) == Option.Some('{') || (digits > 0 && (match (match rs.bytes.utf8(b[i + 2..i + 2 + digits]) { .Some(h) => rs.num.parse_radix_u32(h, 16), .None => Option<u32>.None }) { .Some(v) => v >= 0x80, .None => false })) { return false }
+            }
+            k163_ if (k163_ >= '0' && k163_ <= '7') => {
+                let digits = ({
+                    let o165_: u64 = 0
+                    let n169_: u64 = 0
+                    for q168_ in b[i + 1..] {
+                        if n169_ >= 3 { break }
+                        n169_ += 1
+                        let d = q168_
+                        if !((d >= '0' && d <= '7')) { break }
+                        let x164_ = q168_
+                        o165_ += 1
+                    }
+                    o165_
+                })
+                let v = ((match rs.bytes.utf8(b[i + 1..i + 1 + digits]) { .Some(o) => rs.num.parse_radix_u32(o, 8), .None => Option<u32>.None }) ?? 0)
+                if v >= 0o200 { return false }
+            }
+            _ => {}
+        }
+        i += 2
+    }
+    true
+}
+
+/// A binary source's bytes as text to measure and match: one character
+/// per byte. A non-ASCII byte `b` becomes U+40000 + `b`, an unassigned code
+/// point of its own: like a high byte in Ruby's binary matching it is in no
+/// character class (`[[:cntrl:]]`, `[[:print:]]`, `\w`, `\s`, `\h`, ...)
+/// and has no case folding, but matches `.`, negated classes and `\W`/`\S`;
+/// distinct bytes stay distinct for backreferences. (U+0080 would be a
+/// control character.)
+pub fn bytes_as_chars(bytes: [u8]) -> str {
+    ({
+        let o171_ = ""
+        for b in bytes {
+            let x170_ = ({
+                if b < 0x80 { b.to_u32() } else { rs.opt.unwrap(rs.char.from_u32(0x40000 + b.to_u32())) }
+            })
+            o171_.push_scalar(x170_)
+        }
+        o171_
+    })
+}
+
+pub fn edit(begin: u64, end: u64, move replacement: Vec<u8>) -> rn.offense.Edit {
+    rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
+}
+
+/// `pattern_matching_nodes(condition).any?`.
+pub fn pattern_matching(cond: prism.Node) -> bool {
+    let found: bool = false
+    each_node(cond, { n, _ => ({
+        if (match n {
+            k172_ if (k172_.kind() == prism.Kind.MatchPredicateNode || k172_.kind() == prism.Kind.MatchRequiredNode) => true
+            _ => false
+        }) { found = true }
+    }) })
+    found
+}
+
+/// `non_eligible_condition?`: an `lvasgn` in the condition.
+pub fn non_eligible_condition(cond: prism.Node) -> bool {
+    let found: bool = false
+    each_node(cond, { n, stack => ({ if (is_lvasgn(n, stack)) { found = true } }) })
+    found
+}
+
+/// `nested_conditional?`: an `if` (not an `elsif`) in the body.
+pub fn nested_conditional(node: IfLike) -> bool {
+    let .Some(s) = node.statements() else { return false }
+    let found: bool = false
+    each_node(s.as_node(), { n, stack => ({
+        if found || !is_parser_if(n, stack) { return }
+        let elsif = (match (match n.as_if_node() { .Some(i) => i.if_keyword_loc(), .None => Option<prism.Location>.None }) { .Some(l) => l.as_slice() == b"elsif", .None => false })
+        found = !elsif
+    }) })
+    found
+}
+
+/// `unwrap_begin`: a pair's value, a `begin`'s first child.
+pub fn unwrap_begin(child: prism.Node) -> Option<prism.Node> {
+    let node = match child.as_assoc_node() {
+        .Some(p) => p.value()
+        .None => {
+            // Re-fetch the child as an owned handle.
+            return match child.as_parentheses_node() {
+                .Some(p) => first_of_parens(p)
+                .None => (match IfLike.of(child) { .Some(i) => Option.Some(match i {
+                    IfLike.If(n) => n.as_node()
+                    IfLike.Unless(n) => n.as_node()
+                }), .None => Option<prism.Node>.None })
+            }
+        }
+    }
+    match node.as_parentheses_node() {
+        .Some(p) => first_of_parens(p)
+        .None => .Some(node)
+    }
+}
+
+pub fn first_of_parens(p: prism.ParenthesesNode) -> Option<prism.Node> {
+    let b = (match p.body() { .Some(t173_) => t173_, .None => return .None })
+    match b.as_statements_node() {
+        .Some(s) => s.body().first()
+        .None => .Some(b)
+    }
+}
+
+/// `wrapped_value`.
+pub fn wrapped_value(n: prism.Node) -> Option<prism.Node> {
+    let args = if n.as_return_node() is .Some(r) { Option.Some(r.arguments()) } else if n.as_next_node() is .Some(r) { Option.Some(r.arguments()) } else {
+        (match n.as_break_node() { .Some(r) => Option.Some(r.arguments()), .None => Option<Option<prism.ArgumentsNode>>.None })
+    }
+    if args is .Some(args) {
+        let args = (match args { .Some(t174_) => t174_, .None => return .None })
+        let list = args.arguments()
+        return if list.len() == 1 { .Some(list.at(0)) } else { .None }
+    }
+    if n.as_local_variable_write_node() is .Some(w) { .Some(w.value()) } else if n.as_instance_variable_write_node() is .Some(w) { .Some(w.value()) } else if n.as_class_variable_write_node() is .Some(w) { .Some(w.value()) } else if n.as_global_variable_write_node() is .Some(w) { .Some(w.value()) } else if n.as_constant_write_node() is .Some(w) { .Some(w.value()) } else {
+        (match n.as_constant_path_write_node() { .Some(w) => Option.Some(w.value()), .None => Option<prism.Node>.None })
+    }
+}
+
+/// `heredoc_ranges_in(node)`: each heredoc's body through its terminator,
+/// as whole lines (no final newline), minus those inside another.
+pub fn heredoc_ranges_in(root: prism.Node, w_cx: WalkerCx) -> Vec<(u64, u64)> {
+    let raw = w_cx.raw
+    let index = w_cx.src.line_index()
+    let ranges: Vec<(u64, u64)> = []
+    each_node(root, { n, _ => ({
+        let (opening, body_start, closing) = if n.as_string_node() is .Some(s) {
+            (s.opening_loc(), Option.Some(s.content_loc().start()), s.closing_loc())
+        } else if n.as_interpolated_string_node() is .Some(s) {
+            (s.opening_loc(), (match s.parts().first() { .Some(p) => Option.Some(range(p).0), .None => Option<u64>.None }), s.closing_loc())
+        } else if n.as_x_string_node() is .Some(s) {
+            (Option.Some(s.opening_loc()), Option.Some(s.content_loc().start()), Option.Some(s.closing_loc()))
+        } else if n.as_interpolated_x_string_node() is .Some(s) {
+            (Option.Some(s.opening_loc()), (match s.parts().first() { .Some(p) => Option.Some(range(p).0), .None => Option<u64>.None }), Option.Some(s.closing_loc()))
+        } else { return }
+        let (.Some(opening), .Some(closing)) = (opening, closing) else { return }
+        if !opening.as_slice().starts_with(b"<<") { return }
+        let close_start = closing.start()
+        let start = std.num.min((body_start ?? close_start), close_start)
+        let begin = index.line_start(index.line_of(start))
+        // The end of the terminator's line, before its line break.
+        let end = (match ({
+            let o176_: Option<u64> = .None
+            let i177_: u64 = 0
+            for x175_ in raw[close_start..] {
+                let b = x175_
+                if (b == '\n') {
+                    o176_ = .Some(i177_)
+                    break
+                }
+                i177_ += 1
+            }
+            o176_
+        }) { .Some(i) => close_start + i, .None => raw.len() })
+        if end > close_start && raw[end - 1] == '\r' && end < raw.len() { end -= 1 }
+        ranges.push((begin, end))
+    }) })
+    let all_ = ranges.clone()
+    rs.seq.retain(mut ranges, { r => ({
+        !all_.any({ o => ({
+            let lhs = sign(r.0.to_i64() - o.0.to_i64()) + sign(o.1.to_i64() - r.1.to_i64())
+            lhs >= if r.0 == r.1 { 2 } else { 1 }
+        }) })
+    }) })
+    ranges
+}
+
+pub fn sign(x: i64) -> i64 { if x > 0 { 1 } else if x < 0 { -1 } else { 0 } }
+
+/// `URI.RFC2396_PARSER.make_regexp(nil).source` (uri 0.13.1), extended.
+pub const X_ABS_URI: str = "\n        ([a-zA-Z][\\-+.a-zA-Z\\d]*):                           (?# 1: scheme)\n        (?:\n           ((?:[\\-_.!~*'()a-zA-Z\\d;?:@&=+$$,]|%[a-fA-F\\d]{2})(?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$$,\\[\\]]|%[a-fA-F\\d]{2})*)                    (?# 2: opaque)\n        |\n           (?:(?:\n             //(?:\n                 (?:(?:((?:[\\-_.!~*'()a-zA-Z\\d;:&=+$$,]|%[a-fA-F\\d]{2})*)@)?        (?# 3: userinfo)\n                   (?:((?:(?:[a-zA-Z0-9\\-.]|%\\h\\h)+|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|\\[(?:(?:[a-fA-F\\d]{1,4}:)*(?:[a-fA-F\\d]{1,4}|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})|(?:(?:[a-fA-F\\d]{1,4}:)*[a-fA-F\\d]{1,4})?::(?:(?:[a-fA-F\\d]{1,4}:)*(?:[a-fA-F\\d]{1,4}|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}))?)\\]))(?::(\\d*))?))? (?# 4: host, 5: port)\n               |\n                 ((?:[\\-_.!~*'()a-zA-Z\\d$$,;:@&=+]|%[a-fA-F\\d]{2})+)                 (?# 6: registry)\n               )\n             |\n             (?!//))                           (?# XXX: '//' is the mark for hostport)\n             (/(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$$,]|%[a-fA-F\\d]{2})*(?:;(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$$,]|%[a-fA-F\\d]{2})*)*(?:/(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$$,]|%[a-fA-F\\d]{2})*(?:;(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$$,]|%[a-fA-F\\d]{2})*)*)*)?                    (?# 7: path)\n           )(?:\\?((?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$$,\\[\\]]|%[a-fA-F\\d]{2})*))?                 (?# 8: query)\n        )\n        (?:\\#((?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$$,\\[\\]]|%[a-fA-F\\d]{2})*))?                  (?# 9: fragment)\n      "
+
+/// The `uri_regexp` for `URISchemes` (`None`: any scheme).
+pub fn uri_regexp(schemes: Option<[str]>) -> Result<rx.Regex, str> needs { rx.Cache } {
+    let source = match schemes {
+        .None => X_ABS_URI.clone()
+        .Some(s180_) if s180_.len() == 0 => "(?!)".clone()
+        .Some(list) => {
+            let union: Vec<str> = ({
+                let o182_: Vec<str> = []
+                for s in list {
+                    let x181_ = regexp_escape(s)
+                    o182_.push(x181_)
+                }
+                o182_
+            })
+            "(?=(?:${rs.seq.join(union, "|")}):)${X_ABS_URI}"
+        }
+    }
+    (match rx.compile(source, 2) { .Ok(v183_) => Result<rx.Regex, str>.Ok(v183_), .Err(e) => Result<rx.Regex, str>.Err("URI regexp: ${e}") })
+}
+
+/// `Regexp.escape`, for use in an extended-mode pattern.
+pub fn regexp_escape(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in rs.text.chars(s) {
+        match c {
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            '\x0c' => out.push("\\f")
+            '\x0b' => out.push("\\v")
+            c if rs.char.is_ascii(c) && !rs.char.is_ascii_alphanumeric(c) && c != '_' => {
+                out.push_scalar('\\')
+                out.push_scalar(c)
+            }
+            c => out.push_scalar(c)
+        }
+    }
+    out
+}
+
+pub fn RFC3986_URI() -> rx.Regex needs { rx.Cache } { rx.ruby("(?x)\\A\n    (?<seg>(?:%\\h\\h|[!$$&-.0-9:;=@A-Z_a-z~/])){0}\n    (?<URI>\n      (?<scheme>[A-Za-z][+\\-.0-9A-Za-z]*+):\n      (?<hierpart>//\n        (?<authority>\n          (?:(?<userinfo>(?:%\\h\\h|[!$$&-.0-9:;=A-Z_a-z~])*+)@)?\n          (?<host>(?<IPliteral>\\[(?:(?<IPv6address>(?:\\h{1,4}:){6}(?<ls32>\\h{1,4}:\\h{1,4}|(?<IPv4address>(?<decoctet>[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5]|\\d)\\.\\g<decoctet>\\.\\g<decoctet>\\.\\g<decoctet>))|::(?:\\h{1,4}:){5}\\g<ls32>|\\h{1,4}?::(?:\\h{1,4}:){4}\\g<ls32>|(?:(?:\\h{1,4}:)?\\h{1,4})?::(?:\\h{1,4}:){3}\\g<ls32>|(?:(?:\\h{1,4}:){0,2}\\h{1,4})?::(?:\\h{1,4}:){2}\\g<ls32>|(?:(?:\\h{1,4}:){0,3}\\h{1,4})?::\\h{1,4}:\\g<ls32>|(?:(?:\\h{1,4}:){0,4}\\h{1,4})?::\\g<ls32>|(?:(?:\\h{1,4}:){0,5}\\h{1,4})?::\\h{1,4}|(?:(?:\\h{1,4}:){0,6}\\h{1,4})?::)|(?<IPvFuture>v\\h++\\.[!$$&-.0-9:;=A-Z_a-z~]++))\\])|\\g<IPv4address>|(?<regname>(?:%\\h\\h|[!$$&-.0-9;=A-Z_a-z~])*+))\n          (?::(?<port>\\d*+))?\n        )\n        (?<pathabempty>(?:/\\g<seg>*+)?)\n      | (?<pathabsolute>/((?!/)\\g<seg>++)?)\n      | (?<pathrootless>(?!/)\\g<seg>++)\n      | (?<pathempty>)\n      )\n      (?:\\?(?<query>[^\\#]*+))?\n      (?:\\#(?<fragment>(?:%\\h\\h|[!$$&-.0-9:;=@A-Z_a-z~/?])*+))?\n    )\\z", 0) }
+
+pub fn RFC3986_RELATIVE_REF() -> rx.Regex needs { rx.Cache } { rx.ruby("(?x)\\A\n    (?<seg>(?:%\\h\\h|[!$$&-.0-9:;=@A-Z_a-z~/])){0}\n    (?<relativeref>\n      (?<relativepart>//\n        (?<authority>\n          (?:(?<userinfo>(?:%\\h\\h|[!$$&-.0-9:;=A-Z_a-z~])*+)@)?\n          (?<host>(?<IPliteral>\\[(?:(?<IPv6address>(?:\\h{1,4}:){6}(?<ls32>\\h{1,4}:\\h{1,4}|(?<IPv4address>(?<decoctet>[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5]|\\d)\\.\\g<decoctet>\\.\\g<decoctet>\\.\\g<decoctet>))|::(?:\\h{1,4}:){5}\\g<ls32>|\\h{1,4}?::(?:\\h{1,4}:){4}\\g<ls32>|(?:(?:\\h{1,4}:)?\\h{1,4})?::(?:\\h{1,4}:){3}\\g<ls32>|(?:(?:\\h{1,4}:){0,2}\\h{1,4})?::(?:\\h{1,4}:){2}\\g<ls32>|(?:(?:\\h{1,4}:){0,3}\\h{1,4})?::\\h{1,4}:\\g<ls32>|(?:(?:\\h{1,4}:){0,4}\\h{1,4})?::\\g<ls32>|(?:(?:\\h{1,4}:){0,5}\\h{1,4})?::\\h{1,4}|(?:(?:\\h{1,4}:){0,6}\\h{1,4})?::)|(?<IPvFuture>v\\h++\\.[!$$&-.0-9:;=A-Z_a-z~]++))\\])|\\g<IPv4address>|(?<regname>(?:%\\h\\h|[!$$&-.0-9;=A-Z_a-z~])*+)(?<!/))?\n          (?::(?<port>\\d*+))?\n        )\n        (?<pathabempty>(?:/\\g<seg>*+)?)\n      | (?<pathabsolute>/\\g<seg>*+)\n      | (?<pathnoscheme>(?:%\\h\\h|[!$$&-.0-9;=@A-Z_a-z~])++(?:/\\g<seg>*+)?)\n      | (?<pathempty>)\n      )\n      (?:\\?(?<query>[^#]*+))?\n      (?:\\#(?<fragment>(?:%\\h\\h|[!$$&-.0-9:;=@A-Z_a-z~/?])*+))?\n    )\\z", 0) }
+
+/// `valid_uri?`: `URI.parse` (RFC 3986) accepts it.
+pub fn valid_uri(s: str) -> bool needs { rx.Cache } {
+    rs.text.is_ascii(s) && (RFC3986_URI().is_match(s) || RFC3986_RELATIVE_REF().is_match(s))
+}
+
+pub fn configure_int_or_next(v: Option<view rn.config.value.Value>) -> Result<Option<i64>, str> {
+    match v {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => Result<Option<i64>, str>.Ok(Option<i64>.None)
+        .Some(rn.config.value.Value.Int(i)) => Result<Option<i64>, str>.Ok(Option.Some(i))
+        .Some(v) => Result<Option<i64>, str>.Err("indentation width ${v.inspect()}")
+    }
+}
+
+pub fn another_modifier_if_on_same_line_check(mut found: bool, raw: [u8], self__cx: WalkerCx, line: u64, me: (u64, u64), me_src: [u8], me_node: prism.Node, n: prism.Node, stack: [u32]) needs { std.sys.Env } {
+    if found || !is_parser_if(n, stack) { return }
+    let .Some(i) = IfLike.of(n) else { return }
+    let r = i.range()
+    // `sibling != node` compares structure.
+    if i.modifier(raw) && self__cx.line(r.0) == line && r != me && !(raw[r.0..r.1] == me_src || self__cx.parser_equal(n, me_node)) { found = true }
+}
+
+pub fn extend_end_position_slice(len: i64, ll: i64, chars: [u32], from_: i64) -> Option<[u32]> {
+    if from_ > len || from_ < 0 { return Option<[u32]>.None }
+    let to = if ll + 1 < from_ { from_ } else if ll + 1 > len { len } else { ll + 1 }
+    Option.Some(chars[from_.to_u64()..to.to_u64()])
+}
+
+pub fn autocorrect_get(src: rn.source.SourceFile, b: u64, e: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    src.buffer_bytes(b, e, mut out)
+    out
+}

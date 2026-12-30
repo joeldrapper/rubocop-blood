@@ -1,0 +1,373 @@
+namespace rn.cops.gemspec_require_mfa
+
+pub const COP_NAME: str = "Gemspec/RequireMFA"
+
+pub const MSG: str = "`metadata['rubygems_mfa_required']` must be set to `'true'`."
+
+pub const KEY: [u8] = b"rubygems_mfa_required"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.GemspecRequireMfa), notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini-corpus), fixtures with TargetRubyVersion 2.6/3.4 and Include/Severity overrides for outer blocks, lambdas/super/zsuper/numbered/it blocks, masgn/`.[]=` shapes, dstr/dsym/heredoc keys, shorthand pairs, kwsplat-only hash TypeError, CRLF, iso-8859-1 (non-ASCII block variable), directives" }
+
+@derive(Copy)
+pub struct RequireMfa {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options
+}
+
+pub fn RequireMfa.name(self_: RequireMfa) -> str from {} { COP_NAME }
+
+pub fn RequireMfa.configure(self_: RequireMfa, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.GemspecRequireMfaCfg(Box.new(Cfg { options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options.from_config(config) })))
+}
+
+pub fn RequireMfa.native_autocorrect(self_: RequireMfa) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (w, w_cx) = (Walker { options: self_.options, seen: Set.new(), offenses: [] }, WalkerCx { file, src: file.source.raw })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.SuperNode, prism.Kind.ForwardingSuperNode, prism.Kind.LambdaNode]) { w.visit(w_cx, nodes, id) }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+    src: [u8]
+}
+
+pub struct Walker {
+    options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options
+    /// `current_offense_locations`.
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Whether a block with these parameters is a Parser `block` for the
+/// target Ruby.
+pub fn parser_block(kind: rn.cops.util.shapes.BlockKind, options: rn.cops.gemspec_attribute_assignment.gemspec_help.Options) -> bool {
+    match kind {
+        rn.cops.util.shapes.BlockKind.Block => true
+        rn.cops.util.shapes.BlockKind.Numblock => !options.numbered_parameters
+        rn.cops.util.shapes.BlockKind.Itblock => !options.it_parameter
+    }
+}
+
+pub fn params_kind(params: Option<prism.Node>) -> rn.cops.util.shapes.BlockKind {
+    match params {
+        .Some(p) if p.as_numbered_parameters_node().is_some() => rn.cops.util.shapes.BlockKind.Numblock
+        .Some(p) if p.as_it_parameters_node().is_some() => rn.cops.util.shapes.BlockKind.Itblock
+        _ => rn.cops.util.shapes.BlockKind.Block
+    }
+}
+
+pub fn range(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+/// A Parser `str`: [`is_parser_str`] or `__FILE__`.
+pub fn is_str(node: prism.Node) -> bool {
+    rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(node) || node.as_source_file_node().is_some()
+}
+
+/// `(str "<value>")` (`__FILE__` is the absolute path, never one of ours).
+pub fn is_str_value(node: prism.Node, value: [u8]) -> bool {
+    rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(node) && (match node.as_string_node() { .Some(s) => s.unescaped() == value, .None => false })
+}
+
+/// A Parser `sym` (not `dsym`).
+pub fn is_sym(src: [u8], node: prism.Node) -> bool {
+    let .Some(s) = node.as_symbol_node() else { return false }
+    let .Some(open) = s.opening_loc() else { return true }
+    let open = open.as_slice()
+    if open == b":" { return true }
+    if s.unescaped().is_empty() { return false }
+    let interpolating = !(open == b":'" || open == b"'" || open.starts_with(b"%s"))
+    let c = s.content_loc()
+    rn.cops.style_percent_literal_delimiters.percent_literal.line_chunks(src, c.start(), c.end(), interpolating).len() == 1
+}
+
+/// `(sym :rubygems_mfa_required)`.
+pub fn is_sym_value(src: [u8], node: prism.Node, value: [u8]) -> bool {
+    is_sym(src, node) && (match node.as_symbol_node() { .Some(s) => s.unescaped() == value, .None => false })
+}
+
+pub fn is_key(src: [u8], node: prism.Node) -> bool { is_str_value(node, KEY) || is_sym_value(src, node, KEY) }
+
+/// A Parser `send` that the `metadata` / `metadata_assignment` patterns
+/// can match.
+@derive(Copy)
+pub struct MetadataSend {
+    /// `metadata`'s capture, when it matches.
+    capture: Option<prism.Node>
+    /// Whether `metadata_assignment` matches.
+    assignment: bool
+    begin: u64
+    end: u64
+}
+
+/// What [MetadataSearch] reads but never changes.
+@derive(Copy)
+pub struct MetadataSearchCx {
+    src: [u8]
+}
+
+pub struct MetadataSearch {
+    out: Vec<MetadataSend>
+}
+
+/// `(send _ :metadata)`.
+pub fn is_metadata_read(node: prism.Node) -> bool {
+    (match node.as_call_node() { .Some(c) => ({
+        c.name().as_slice() == b"metadata" && !c.is_safe_navigation() && c.arguments().is_none() && c.block().is_none()
+    }), .None => false })
+}
+
+/// `(send (send _ :metadata) :[]= key value)`.
+pub fn MetadataSearch.index_assign(mut self_: MetadataSearch, self__cx: MetadataSearchCx, recv: prism.Node, move args: Vec<prism.Node>, a0_: (u64, u64)) {
+    let args = move args
+    let (begin, end) = a0_
+    if args.len() != 2 || !is_metadata_read(recv) { return }
+    let key = args[0]
+    let assignment = is_str(key) || is_sym(self__cx.src, key)
+    let capture = if is_key(self__cx.src, key) { args.try_pop() } else { Option<prism.Node>.None }
+    if assignment || capture.is_some() {
+        self_.out.push(MetadataSend { capture, assignment, begin, end })
+    }
+}
+
+pub fn MetadataSearch.visit_call_node(mut self_: MetadataSearch, self__cx: MetadataSearchCx, node: prism.CallNode) {
+    if !node.is_safe_navigation() {
+        let name = node.name().as_slice()
+        if name == b"metadata=" || name == b"[]=" {
+            let args = rn.cops.util.parser_eq.parser_args(node.arguments(), node.block())
+            let r = rn.cops.util.shapes.send_range(node)
+            if name == b"metadata=" {
+                if args.len() == 1 {
+                    self_.out.push(MetadataSend { capture: args.try_pop(), assignment: true, begin: r.0, end: r.1 })
+                }
+            } else if node.receiver() is .Some(recv) { self_.index_assign(self__cx, recv, move args, r) }
+        }
+    }
+}
+
+pub fn MetadataSearch.visit_index_target_node(mut self_: MetadataSearch, self__cx: MetadataSearchCx, node: prism.IndexTargetNode) {
+    let recv = node.receiver()
+    let r = (range(recv).0, node.location().end())
+    let args = rn.cops.util.parser_eq.parser_args(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+    self_.index_assign(self__cx, recv, move args, r)
+}
+
+/// The MFA value: its range and whether it is `(str "true")`.
+@derive(Copy)
+pub struct MfaValue {
+    begin: u64
+    end: u64
+    is_true: bool
+}
+
+/// `rubygems_mfa_required(node).first`.
+pub fn mfa_pair(src: [u8], node: prism.Node) -> Option<MfaValue> {
+    let (s, s_cx) = (Search_mfa_pair { found: Option<MfaValue>.None, in_pattern: 0 }, Search_mfa_pairCx { src })
+    s.visit(s_cx, node)
+    s.found
+}
+
+/// `on_block` for a Parser block: `node` is the Prism node holding it,
+/// `(begin, end)` its range, `end_kw` its `end`/`}`.
+pub fn Walker.on_block(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex, id: u32, a1_: (u64, u64), end_kw: (u64, u64)) needs { rn.cops.Report } {
+    let (begin, end) = a1_
+    // `gem_specification(node)`: the first match in the subtree.
+    let spec: Option<rn.cops.gemspec_attribute_assignment.gemspec_help.GemSpecification> = .None
+    for c in in_subtree(nodes, prism.Kind.CallNode, id) {
+        if nodes.node(c).as_call_node() is .Some(call) { spec = rn.cops.gemspec_attribute_assignment.gemspec_help.gem_specification_call(call) }
+        if spec.is_some() { break }
+    }
+    let .Some(spec) = spec else { return }
+    let (search, search_cx) = (MetadataSearch { out: [] }, MetadataSearchCx { src: self__cx.src })
+    let ids = in_subtree(nodes, prism.Kind.CallNode, id).to_vec()
+    for c in in_subtree(nodes, prism.Kind.IndexTargetNode, id) { ids.push(c) }
+    rs.seq.sort_unstable(mut ids)
+    for c in ids {
+        let n = nodes.node(c)
+        if n.as_call_node() is .Some(call) { search.visit_call_node(search_cx, call) } else if n.as_index_target_node() is .Some(t) { search.visit_index_target_node(search_cx, t) }
+    }
+    let metadata: Option<prism.Node> = .None
+    for s in search.out {
+        if s.capture.is_some() {
+            metadata = s.capture
+            break
+        }
+    }
+    let mfa = (match metadata { .Some(m) => ({
+        if is_str(m) {
+            let (b, e) = range(m)
+            Option.Some(MfaValue { begin: b, end: e, is_true: is_str_value(m, b"true") })
+        } else { mfa_pair(self__cx.src, m) }
+    }), .None => Option<MfaValue>.None })
+    if mfa is .Some(v) {
+        if v.is_true || !self_.seen.insert((v.begin, v.end)) { return }
+        let c = rn.corrector.Corrector.new(self__cx.src.len())
+        let _ = c.replace(v.begin, v.end, "'true'")
+        self_.push(self__cx, v.begin, v.end, Option.Some(move c))
+        return
+    }
+    if !self_.seen.insert((begin, end)) { return }
+    let c = rn.corrector.Corrector.new(self__cx.src.len())
+    match metadata {
+        .Some(m) => {
+            let (elements, closing) = if m.as_hash_node() is .Some(h) { (Option.Some(h.elements()), Option.Some(h.closing_loc())) } else if m.as_keyword_hash_node() is .Some(h) { (Option.Some(h.elements()), Option<prism.Location>.None) } else { (Option<prism.NodeList>.None, Option<prism.Location>.None) }
+            if elements is .Some(elements) {
+                let last_pair: Option<prism.Node> = .None
+                for e in elements.iter() {
+                    if e.as_assoc_node().is_some() { last_pair = .Some(e) }
+                }
+                if last_pair is .Some(p) {
+                    let (b, e) = range(p)
+                    let _ = c.insert_after(b, e, ",\n'rubygems_mfa_required' => 'true'")
+                } else if closing is .Some(cl) {
+                    let _ = c.insert_before(cl.start(), cl.end(), "'rubygems_mfa_required' => 'true'")
+                } else if self__cx.file.enabled_lines(COP_NAME, begin, end) {
+                    // `insert_before(nil, ...)`: the corrector block raises,
+                    // so `add_offense` adds nothing.
+                    let (line, column) = self__cx.file.source.line_index().line_col(begin)
+                    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "TypeError", message: "Expected a Parser::Source::Range, Comment or RuboCop::AST::Node, got NilClass" })
+                    return
+                }
+            }
+        }
+        .None => {
+            // Parser's block variable is UTF-8, and so is the inserted
+            // text (the corrected file is written as UTF-8).
+            let directive = rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(self__cx.file.source, spec.block_var, false)
+            rs.bytes.extend(mut directive, b".metadata['rubygems_mfa_required'] = 'true'")
+            let last: Option<u64> = .None
+            for i in 0..search.out.len() {
+                if search.out[i].assignment { last = .Some(i) }
+            }
+            if last is .Some(at) {
+                let text = b"\n".to_vec()
+                rs.bytes.extend(mut text, directive)
+                let _ = c.insert_after(search.out[at].begin, search.out[at].end, text)
+            } else {
+                directive.push('\n')
+                let _ = c.insert_before(end_kw.0, end_kw.1, directive)
+            }
+        }
+    }
+    let c = (if (!c.is_empty()) { Option.Some(c) } else { Option<rn.corrector.Corrector>.None })
+    self_.push(self__cx, begin, end, move c)
+}
+
+pub fn Walker.push(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, move corrector: Option<rn.corrector.Corrector>) {
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+}
+
+/// `on_block` for the Parser blocks: a call's or `super`'s literal
+/// block, or a lambda.
+pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex, id: u32) needs { rn.cops.Report } {
+    let node = nodes.node(id)
+    let block = if node.as_call_node() is .Some(n) {
+        (match n.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
+    } else if node.as_super_node() is .Some(n) {
+        (match n.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
+    } else if node.as_forwarding_super_node() is .Some(n) { n.block() } else if node.as_lambda_node() is .Some(n) {
+        if parser_block(params_kind(n.parameters()), self_.options) {
+            let cl = n.closing_loc()
+            self_.on_block(self__cx, nodes, id, range(node), (cl.start(), cl.end()))
+        }
+        return
+    } else { return }
+    if block is .Some(b) && parser_block(rn.cops.util.shapes.block_kind(b), self_.options) {
+        let cl = b.closing_loc()
+        self_.on_block(self__cx, nodes, id, (node.location().start(), b.location().end()), (cl.start(), cl.end()))
+    }
+}
+
+/// The ids of `kind` in `id`'s subtree, in preorder.
+pub fn in_subtree(nodes: rn.cops.nodes.NodeIndex, kind: prism.Kind, id: u32) -> [u32] {
+    let ids = nodes.ids_of(kind)
+    let r = nodes.subtree(id)
+    let from_ = rs.seq.partition_point(ids, { i => i < r.start })
+    let to = rs.seq.partition_point(ids, { i => i < r.end })
+    ids[from_..to]
+}
+
+/// What [Search_mfa_pair] reads but never changes.
+@derive(Copy)
+pub struct Search_mfa_pairCx {
+    src: [u8]
+}
+
+pub struct Search_mfa_pair {
+    found: Option<MfaValue>
+    in_pattern: u64
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Search_mfa_pair.visit(mut self_: Search_mfa_pair, self__cx: Search_mfa_pairCx, node: prism.Node) {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn Search_mfa_pair.visit_direct(mut self_: Search_mfa_pair, self__cx: Search_mfa_pairCx, node: prism.Node) {
+    match node.kind() {
+        .HashPatternNode => self_.visit_hash_pattern_node(self__cx, rs.opt.unwrap(node.as_hash_pattern_node()))
+        .HashNode => self_.visit_hash_node(self__cx, rs.opt.unwrap(node.as_hash_node()))
+        .KeywordHashNode => self_.visit_keyword_hash_node(self__cx, rs.opt.unwrap(node.as_keyword_hash_node()))
+        .AssocNode => self_.visit_assoc_node(self__cx, rs.opt.unwrap(node.as_assoc_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Search_mfa_pair.visit_below(mut self_: Search_mfa_pair, self__cx: Search_mfa_pairCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Search_mfa_pair.visit_hash_pattern_node(mut self_: Search_mfa_pair, self__cx: Search_mfa_pairCx, node: prism.HashPatternNode) {
+    self_.in_pattern += 1
+    self_.visit_below(self__cx, node.as_node())
+    self_.in_pattern -= 1
+}
+
+pub fn Search_mfa_pair.visit_hash_node(mut self_: Search_mfa_pair, self__cx: Search_mfa_pairCx, node: prism.HashNode) {
+    let saved = std.mem.replace(mut self_.in_pattern, 0)
+    self_.visit_below(self__cx, node.as_node())
+    self_.in_pattern = saved
+}
+
+pub fn Search_mfa_pair.visit_keyword_hash_node(mut self_: Search_mfa_pair, self__cx: Search_mfa_pairCx, node: prism.KeywordHashNode) {
+    let saved = std.mem.replace(mut self_.in_pattern, 0)
+    self_.visit_below(self__cx, node.as_node())
+    self_.in_pattern = saved
+}
+
+pub fn Search_mfa_pair.visit_assoc_node(mut self_: Search_mfa_pair, self__cx: Search_mfa_pairCx, node: prism.AssocNode) {
+    if self_.found.is_some() { return }
+    let value = node.value()
+    let implicit = value.as_implicit_node()
+    // `in {k:}` is a `match_var`, not a `pair`.
+    let match_var = self_.in_pattern > 0 && implicit.is_some()
+    if !match_var && is_key(self__cx.src, node.key()) {
+        let (begin, end) = match (implicit, node.key().as_symbol_node()) {
+            (.Some(_), .Some(k)) => {
+                let c = k.content_loc()
+                (c.start(), c.end())
+            }
+            _ => range(value)
+        }
+        self_.found = Option.Some(MfaValue { begin, end, is_true: is_str_value(value, b"true") })
+        return
+    }
+    self_.visit_below(self__cx, node.as_node())
+}

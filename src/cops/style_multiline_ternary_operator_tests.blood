@@ -1,0 +1,64 @@
+namespace rn.cops.style_multiline_ternary_operator
+
+/// (offense source, message, correctable) per offense, and the source
+/// with each offense's correction applied on its own, in order.
+priv fn run(src: str) -> (Vec<(str, str, bool)>, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let found = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n", COP_NAME, rs.text.bytes(src))
+    let offenses = move found.offenses
+    offenses.sort_by({ a, b => a.begin.cmp(b.begin) })
+    let summary: Vec<(str, str, bool)> = []
+    let corrected: Vec<str> = []
+    for o in offenses {
+        let msg = if o.message == MSG_IF { MSG_IF } else { MSG_SINGLE_LINE }
+        summary.push((src[o.begin..o.end].clone(), msg.clone(), o.correctable))
+        if o.corrector is .Some(c) { corrected.push(std.text.from_utf8_lossy(c.rewrite(rs.text.bytes(src))).clone()) }
+    }
+    (move summary, move corrected)
+}
+
+test "assignment becomes if and keeps comments" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offs, fixed) = run("a = cond ? # c1\n  b : # c2\n  c # c3\n")
+        assert (offs.len()) == 1
+        assert (offs[0].1) == MSG_IF
+        assert fixed == ["# c1\n# c2\na = if cond\n  b\nelse\n  c\nend # c3\n"]
+    }
+}
+
+test "single line parents" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        for src in ["foo(cond ?\n  b : c)\n", "return cond ?\n  b : c\n", "x&.y = cond ?\n  b : c\n", "defined? cond ?\n  b : c\n", "not cond ?\n  b : c\n", "x[cond ?\n  b : c] += 1\n"] {
+            let (offs, _) = run(src)
+            assert (offs.len()) == 1
+            assert (offs[0].1) == MSG_SINGLE_LINE
+        }
+        for src in ["x.y = cond ?\n  b : c\n", "x[1] = cond ?\n  b : c\n", "defined?(cond ?\n  b : c)\n", "foo((cond ?\n  b : c))\n", "cond ?\n  b : c\n"] {
+            let (offs, _) = run(src)
+            assert (offs.len()) == 1
+            assert (offs[0].1) == MSG_IF
+        }
+    }
+}
+
+test "unchanged source is no offense" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offs, _) = run("foo(cond ? bar(\n  1) : 2)\n")
+        assert (offs.is_empty())
+    }
+}
+
+test "nested ternary is left to the next pass" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (offs, _) = run("z = a ? b ? # n\n  c : d : e\n")
+        assert (offs.len()) == 2
+        assert (offs[0].2)
+        assert (!offs[1].2)
+    }
+}
+
+test "comments go before the block call" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (_, fixed) = run("foo cond ? # x\n  b : c do\n  1\nend\n")
+        assert fixed == ["# x\nfoo cond ? b : c do\n  1\nend\n"]
+    }
+}

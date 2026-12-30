@@ -1,0 +1,250 @@
+namespace rn.cops.style_negated_if_else_condition
+
+pub const COP_NAME: str = "Style/NegatedIfElseCondition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleNegatedIfElseCondition), status: rn.cops.Status.Verified, notes: "verified 0 diffs: spec corpus (28), 5 default repos (115), Enabled/TargetRubyVersion 2.7/3.4/SafeAutoCorrect:false variants on rails/discourse/mastodon, -a/-A acdiff on specs+rails/mastodon/sinatra+variants, edge files (CRLF, BOM, multibyte, tabs, heredocs, comments, &., _1/it, unless/then/;, begin unwrapping, directives); upstream NoMethodError/ClobberingError reproduced" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct NegatedIfElseCondition {
+
+}
+
+pub fn NegatedIfElseCondition.name(self_: NegatedIfElseCondition) -> str from {} { COP_NAME }
+
+pub fn NegatedIfElseCondition.configure(self_: NegatedIfElseCondition, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // The cop reads no parameters. `Offense#correction_safe` is
+    // `safe_autocorrect?`.
+    .Ok(rn.cops.ConfiguredCop.StyleNegatedIfElseCondition(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+}
+
+pub fn NegatedIfElseCondition.native_autocorrect(self_: NegatedIfElseCondition) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (w, w_cx) = (Walker { corrected_depth: 0, out: [] }, WalkerCx { file })
+    let nodes = file.nodes()
+    // Subtree ends of the `if`/`unless` ancestors whose correction was
+    // applied (the old walk's `corrected_depth` while inside them).
+    let corrected: Vec<u32> = []
+    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode]) {
+        while (match rs.seq.last(corrected) { .Some(end) => id >= end, .None => false }) { let _ = corrected.try_pop() }
+        w.corrected_depth = corrected.len()
+        let node = nodes.node(id)
+        let shape = match node.as_if_node() {
+            .Some(n) => w.if_shape(w_cx, n)
+            .None => w.unless_shape(w_cx, rs.opt.unwrap(node.as_unless_node()))
+        }
+        if w.on_if(w_cx, move shape) { corrected.push(nodes.subtree(id).end) }
+    }
+    for o in mut w.out { o.correction_safe = self_.safe }
+    w.out
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    /// How many `if` ancestors of the visited node had their correction
+    /// applied (`@corrected_nodes`).
+    corrected_depth: u64
+    out: Vec<rn.offense.Offense>
+}
+
+pub fn range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+pub fn loc_range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+/// The first statement of an optional statements node.
+pub fn first_stmt(s: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    (match s { .Some(s) => s.body().first(), .None => Option<prism.Node>.None })
+}
+
+/// `unwrap_begin_nodes`: through `begin`/`kwbegin`, first child each time.
+pub fn unwrap_begin_nodes(node: prism.Node) -> Option<prism.Node> {
+    let node = node
+    loop {
+        if node.as_parentheses_node() is .Some(p) {
+            let body = (match p.body() { .Some(t0_) => t0_, .None => return .None })
+            node = match body.as_statements_node() {
+                .Some(s) => (match s.body().first() { .Some(t1_) => t1_, .None => return .None })
+                .None => body
+            }
+        } else if node.as_begin_node() is .Some(b) {
+            if b.begin_keyword_loc().is_none() {
+                // Not a Parser `kwbegin` (Prism wraps implicit rescues).
+                return .Some(node)
+            }
+            if b.rescue_clause().is_some() || b.ensure_clause().is_some() {
+                // `(kwbegin (rescue ...))` / `(kwbegin (ensure ...))`.
+                return .Some(node)
+            }
+            node = (match first_stmt(b.statements()) { .Some(t2_) => t2_, .None => return .None })
+        } else { return .Some(node) }
+    }
+}
+
+/// Number of Parser arguments of a call (a block-pass is one).
+pub fn parser_arg_count(call: prism.CallNode) -> u64 {
+    let n = (match call.arguments() { .Some(a) => ({
+        let o4_: u64 = 0
+        for x3_ in a.arguments().iter() { o4_ += 1 }
+        o4_
+    }), .None => 0 })
+    n + (if (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { 1u64 } else { 0u64 })
+}
+
+/// A Parser `send` (not `csend`, not wrapped in a `block`).
+pub fn as_plain_send(node: prism.Node) -> Option<prism.CallNode> {
+    let call = (match node.as_call_node() { .Some(t5_) => t5_, .None => return .None })
+    if call.is_safe_navigation() || (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
+    .Some(call)
+}
+
+/// `double_negation?`: `(send (send _ :!) :!)`.
+pub fn double_negation(call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"!" || parser_arg_count(call) != 0 { return false }
+    let .Some(recv) = call.receiver() else { return false }
+    let .Some(inner) = as_plain_send(recv) else { return false }
+    inner.name().as_slice() == b"!" && parser_arg_count(inner) == 0
+}
+
+/// The first Parser argument's range.
+pub fn first_argument(call: prism.CallNode) -> Option<(u64, u64)> {
+    if (match call.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) is .Some(a) { return .Some(range(a)) }
+    (match (match call.block() { .Some(x6_) if (match x6_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x6_), _ => Option<prism.Node>.None }) { .Some(b) => Option.Some(range(b)), .None => Option<(u64, u64)>.None })
+}
+
+/// The pieces of a Parser `if` that the cop reads.
+@derive(Copy)
+pub struct IfShape {
+    node: prism.Node
+    ternary: bool
+    condition: prism.Node
+    /// `loc.begin`: `then`, or the `;` after the condition.
+    begin: Option<(u64, u64)>
+    /// The normalized if branch (`None` when empty).
+    if_branch: Option<prism.Node>
+    else_branch: prism.Node
+    /// `loc.else` (`:` for a ternary).
+    else_loc: (u64, u64)
+    /// `loc.end` (non-ternary).
+    end_loc: Option<(u64, u64)>
+}
+
+/// Parser's `loc.begin`: `then`, else a `;` right after the condition.
+pub fn Walker.begin_loc(self_: Walker, self__cx: WalkerCx, then: Option<prism.Location>, condition: prism.Node) -> Option<(u64, u64)> {
+    if then is .Some(t) { return .Some(loc_range(t)) }
+    let raw = self__cx.file.source.raw
+    let i = range(condition).1
+    while i < raw.len() {
+        match raw[i] {
+            ' ' | '\t' | '\x0c' | '\x0b' => { i += 1 }
+            '\\' => {
+                if rs.seq.get(raw, i + 1) == Option.Some('\n') { i += 2 }
+                else if rs.seq.get(raw, i + 1) == Option.Some('\r') && rs.seq.get(raw, i + 2) == Option.Some('\n') { i += 3 }
+                else { return .None }
+            }
+            ';' => return .Some((i, i + 1))
+            _ => return .None
+        }
+    }
+    .None
+}
+
+pub fn Walker.if_shape(self_: Walker, self__cx: WalkerCx, node: prism.IfNode) -> Option<IfShape> {
+    let ternary = node.if_keyword_loc().is_none()
+    if (match node.if_keyword_loc() { .Some(k) => k.as_slice() == b"elsif", .None => false }) { return .None }
+    // An `elsif` else branch.
+    let else_node = (match (match node.subsequent() { .Some(t8_) => t8_, .None => return .None }).as_else_node() { .Some(t7_) => t7_, .None => return .None })
+    let else_branch = (match first_stmt(else_node.statements()) { .Some(t9_) => t9_, .None => return .None })
+    let condition = node.predicate()
+    let begin = if ternary { Option<(u64, u64)>.None } else {
+        self_.begin_loc(self__cx, node.then_keyword_loc(), condition)
+    }
+    .Some(IfShape { node: node.as_node(), ternary, begin, if_branch: first_stmt(node.statements()), else_branch, else_loc: loc_range(else_node.else_keyword_loc()), end_loc: (match node.end_keyword_loc() { .Some(l) => Option.Some(loc_range(l)), .None => Option<(u64, u64)>.None }), condition })
+}
+
+pub fn Walker.unless_shape(self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) -> Option<IfShape> {
+    let else_node = (match node.else_clause() { .Some(t10_) => t10_, .None => return .None })
+    let else_branch = (match first_stmt(else_node.statements()) { .Some(t11_) => t11_, .None => return .None })
+    let condition = node.predicate()
+    .Some(IfShape { node: node.as_node(), ternary: false, begin: self_.begin_loc(self__cx, node.then_keyword_loc(), condition), if_branch: first_stmt(node.statements()), else_branch, else_loc: loc_range(else_node.else_keyword_loc()), end_loc: (match node.end_keyword_loc() { .Some(l) => Option.Some(loc_range(l)), .None => Option<(u64, u64)>.None }), condition })
+}
+
+/// An exception raised by `on_if` for the node starting at `begin`.
+pub fn Walker.error(self_: Walker, self__cx: WalkerCx, begin: u64, class: str, message: str) needs { rn.cops.Report } {
+    let src = self__cx.file.source
+    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, begin) + 1), column: Option.Some(rn.cops.util.column(src, begin)), class: class.clone(), message: message.clone() })
+}
+
+/// `on_if`; whether the node's correction was applied.
+pub fn Walker.on_if(mut self_: Walker, self__cx: WalkerCx, move shape: Option<IfShape>) -> bool needs { rn.cops.Report } {
+    let .Some(shape) = shape else { return false }
+    let outer_condition = range(shape.condition)
+    let .Some(condition) = unwrap_begin_nodes(shape.condition) else { return false }
+    let .Some(cond) = as_plain_send(condition) else { return false }
+    let name = cond.name()
+    let name = name.as_slice()
+    let negation = name == b"!" && cond.receiver().is_some()
+    if double_negation(cond) || !(negation || name == b"!=" || name == b"!~") { return false }
+    if parser_arg_count(cond) >= 2 { return false }
+    let src = self__cx.file.source
+    let (begin, end) = range(shape.node)
+    let message = "Invert the negated condition and swap the ${if shape.ternary { "ternary" } else { "if-else" }} branches."
+    let offense = rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, ..rn.offense.Offense.default() }
+    let corrected: bool = false
+    if self__cx.file.enabled_lines(COP_NAME, begin, end) && self_.corrected_depth == 0 {
+        // `correct_negated_condition`.
+        let recv = (match cond.receiver() { .Some(r) => Option.Some(on_if_text(src, range(r))), .None => Option<str>.None })
+        let replacement = if negation { (recv ?? "") } else {
+            let .Some(arg) = first_argument(cond) else {
+                self_.error(self__cx, begin, "NoMethodError", "undefined method `source' for nil")
+                return false
+            }
+            let inverted = if name == b"!=" { "==" } else { "=~" }
+            "${(recv ?? "")} ${inverted} ${on_if_text(src, arg)}"
+        }
+        let c = rn.corrector.Corrector.new(src.raw.len())
+        let (cb, ce) = range(condition)
+        let ok = c.replace(cb, ce, replacement).is_ok() && ({
+            // `swap_branches`.
+            if shape.if_branch is .Some(if_branch) {
+                let (r1, r2) = if shape.ternary { (range(if_branch), range(shape.else_branch)) } else {
+                    let if_start = (shape.begin ?? outer_condition)
+                    let end_loc = (shape.end_loc ?? (end, end))
+                    ((if_start.1, shape.else_loc.0), (shape.else_loc.1, end_loc.0))
+                }
+                // `Corrector#swap` of two non-adjacent ranges.
+                let (t1, t2) = (on_if_text(src, r1), on_if_text(src, r2))
+                c.replace(r1.0, r1.1, t2).is_ok() && c.replace(r2.0, r2.1, t1).is_ok()
+            } else {
+                let e = rn.cops.util.shapes.whole_lines_removal(src.raw, shape.else_loc.0, shape.else_loc.1)
+                c.remove(e.begin, e.end).is_ok()
+            }
+        })
+        if !ok {
+            self_.error(self__cx, begin, "Parser::ClobberingError", "Parser::Source::TreeRewriter detected clobbering")
+            return false
+        }
+        offense.correctable = true
+        offense.corrector = Option.Some(move c)
+        corrected = true
+    }
+    self_.out.push(move offense)
+    corrected
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+
+pub fn on_if_text(src: rn.source.SourceFile, r: (u64, u64)) -> str { src.text(r.0, r.1).clone() }

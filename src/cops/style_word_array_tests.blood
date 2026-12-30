@@ -1,0 +1,85 @@
+namespace rn.cops.style_word_array
+
+priv fn cfg(style: Style, min_size: f64, regex: str) -> Config {
+    Config { style, min_size, word_regex: rn.config.value.Regexp.new(regex.clone(), 0), delimiters: [['(', ')'], ['(', ')']] }
+}
+
+priv const WORD: str = "\\A(?:\\p{Word}|\\p{Word}-\\p{Word}|\\n|\\t)+\\z"
+
+/// (source, message) of each offense, and the corrected source.
+priv fn run(src: str, cfg: Config) -> (Vec<(str, str)>, str) needs { prism.C, rx.Cache, std.sys.Env } {
+    let file = rn.source.SourceFile.from_bytes("x.rb".clone(), rs.text.bytes(src).to_vec())
+    let result = prism.parse_latest(src)
+    assert (result.errors().is_empty())
+    let offs = check(file, result, rn.cops.nodes.NodeIndex.build(result.node()), "/t/x.rb", cfg)
+    rs.seq.sort_by_key(mut offs, { o => o.begin })
+    let out = src.clone()
+    let edits: Vec<rn.offense.Edit> = []
+    for o in offs {
+        for e in o.edits { edits.push(e.clone()) }
+    }
+    rs.seq.sort_by_key(mut edits, { e => rs.Reverse { f0: e.begin } })
+    for e in move edits {
+        out = "${out[..e.begin]}${e.replacement_str()}${out[e.end..]}"
+    }
+    let found: Vec<(str, str)> = []
+    for o in offs { found.push((src[o.begin..o.end].clone(), o.message.clone())) }
+    (found, out)
+}
+
+test "percent style" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        let c = cfg(Style.Percent, 0.0, WORD)
+        let (offs, out) = run("['a', \"b\"]\n['a b']\nfoo ['x'] do end\n[\"one\", ?\\n]\n['', 'a']\n", c)
+        assert (offs.len()) == 2
+        assert out == "%w(a b)\n['a b']\nfoo ['x'] do end\n%W(one \\n)\n['', 'a']\n"
+        let (_, out) = run("x = [\n  'a',\n  'b'\n]\n", c)
+        assert out == "x = %w(\n  a\n  b\n)\n"
+        assert (run("['a', # c\n 'b']\n[%q(), 'a']\n", c).0.len()) == 0
+        // A matrix with complex content, and a heredoc.
+        assert (run("[['a', 'b'], ['c d']]\n['a', <<~A]\n  x\nA\n", c).0.len()) == 0
+        assert (run("[['a', 'b'], ['c', 1]]\n", c).0.len()) == 1
+        assert (run("['a'].foo ['a'] do end\n", c).0.len()) == 0
+        assert (run("['a'].foo ['b'] do end\n", c).0.len()) == 1
+        assert (run("%w(a\\ b c)\n", c).0[0].1) == "Use `['a b', 'c']` for an array of words."
+        assert (run("['a', 'b']\n", cfg(Style.Percent, 3.0, WORD)).0.len()) == 0
+    }
+}
+
+test "brackets style" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        let c = cfg(Style.Brackets, 0.0, WORD)
+        let (offs, out) = run("%w[a b]\n%W[a#{b} #@c d]\n%w[]\n['a', 'b']\n", c)
+        assert (offs[0]) == ("%w[a b]", "Use `['a', 'b']` for an array of words.")
+        assert out == "['a', 'b']\n[\"a#{b}\", \"#{@c}\", 'd']\n[]\n['a', 'b']\n"
+    }
+}
+
+// A `\u` escape makes the value UTF-8 in a binary source, as in
+// Parser: the correction escapes it as `String#inspect` does, not as
+// raw bytes.
+test "binary source unicode escape" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        let ascii = !rn.cops.style_symbol_array.percent_array.utf8_external()
+        let src: str = "# encoding: binary\n[\"\\u00e9\", \"b\"]\n"
+        let want = if ascii { "%W(\\u00E9 b)" } else { "%w(\u{e9} b)" }
+        assert (run(src, cfg(Style.Percent, 0.0, "\\S+")).1) == ("# encoding: binary\n${want}\n")
+        // Without the escape the value stays binary.
+        let src: str = "# encoding: binary\n[\"\\xC3\\xA9\", \"b\"]\n"
+        assert (run(src, cfg(Style.Percent, 0.0, "\\S+")).1) == "# encoding: binary\n%W(\\xC3\\xA9 b)\n"
+        let src: str = "# encoding: binary\n%W(a#{x}\\u0061\\xC3\\xA9 b)\n"
+        assert (run(src, cfg(Style.Brackets, 0.0, WORD)).1) == "# encoding: binary\n[\"a#{x}a\\xC3\\xA9\", 'b']\n"
+        let src: str = "# encoding: binary\n%W(a#{x}\\u00e9 b)\n"
+        let want = if ascii { "\\u00E9" } else { "\u{e9}" }
+        assert (run(src, cfg(Style.Brackets, 0.0, WORD)).1) == ("# encoding: binary\n[\"a#{x}${want}\", 'b']\n")
+    }
+}
+
+test "file and regex" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        let c = cfg(Style.Percent, 0.0, "\\S+")
+        let (_, out) = run("['a', __FILE__]\n", c)
+        assert out == "%w(a /t/x.rb)\n"
+        assert (run("['a', __FILE__]\n", cfg(Style.Percent, 0.0, WORD)).0.len()) == 0
+    }
+}

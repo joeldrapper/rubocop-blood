@@ -1,0 +1,72 @@
+namespace rn.cops.lint_constant_overwritten_in_rescue
+
+/// (offense source, message, corrected source) per offense.
+priv fn run(src: str) -> Vec<(str, str, str)> needs { prism.C, std.sys.Env } {
+    run_with(src, false)
+}
+
+priv fn run_with(src: str, whitequark: bool) -> Vec<(str, str, str)> needs { prism.C, std.sys.Env } {
+    let result = prism.parse_latest(src)
+    assert (result.errors().is_empty())
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    ({
+        let o1_: Vec<(str, str, str)> = []
+        for o in move check(source, rn.cops.nodes.NodeIndex.build(result.node()), whitequark) {
+            let x0_ = ({
+                let e = o.edits[0]
+                let fixed = "${src[..e.begin]}${src[e.end..]}"
+                (src[o.begin..o.end].clone(), o.message, fixed)
+            })
+            o1_.push(x0_)
+        }
+        o1_
+    })
+}
+
+test "flags constant targets" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let r = run("begin\n  something\nrescue => StandardError\nend\n")
+        assert r == ([("=>".clone(), "`StandardError` is overwritten by `rescue =>`.".clone(), "begin\n  something\nrescue StandardError\nend\n".clone())])
+        for (code, constant) in [("begin; rescue => ::Foo; end", "::Foo"), ("begin; rescue => Foo::Bar; end", "Foo::Bar"), ("begin; rescue => foo.class::Bar; end", "foo.class::Bar"), ("def x; rescue => Foo; end", "Foo"), ("x do; rescue => Foo; end", "Foo"), ("begin; rescue => Foo # c\nend", "Foo"), ("begin; rescue => Foo then; end", "Foo")] {
+            let r = run(code)
+            assert (r.len()) == 1
+            assert (r[0].1) == ("`${constant}` is overwritten by `rescue =>`.")
+        }
+        assert (run("begin; rescue A; rescue => B; end")[0].2) == "begin; rescue A; rescue B; end"
+    }
+}
+
+test "non ascii names under parser whitequark" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        for code in ["begin; rescue => \u{dc}nicode; end", "begin; rescue => A::\u{d1}ame; end"] {
+            assert (run_with(code, false).len()) == 1
+            assert (run_with(code, true).is_empty())
+        }
+        for code in ["begin; rescue => \u{d1}::B; end", "begin; rescue => A::\u{d1}::B; end", "begin; rescue => Caf\u{e9}; end"] {
+            assert (run_with(code, true).len()) == 1
+        }
+    }
+}
+
+// `configure` must succeed natively (no bridge) under the default
+// config (the cop has no options) and with the cop enabled explicitly,
+// and still flag a constant target.
+test "configures natively" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let variants = ["", "Lint/ConstantOverwrittenInRescue: {Enabled: true}\n"]
+        for extra in variants {
+            let yml = "AllCops: {NewCops: disable}\n${extra}"
+            let src: str = "begin\n  x\nrescue => Foo\nend\n"
+            let found = rn.testing.run_cop(yml, COP_NAME, std.bytes.of_str(src).view_of())
+            assert (found.offenses.len()) == 1
+        }
+    }
+}
+
+test "ignores other shapes" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        for code in ["begin; rescue Foo => Bar; end", "begin; rescue A, B => Bar; end", "begin; rescue; end", "begin; rescue => e; end", "begin; rescue => @a; end", "begin; rescue => foo.bar; end", "begin; rescue => Foo; x; end", "begin; rescue => Foo; nil; end", "begin; rescue => Foo; (); end", "x rescue Foo"] {
+            assert (run(code).is_empty())
+        }
+    }
+}

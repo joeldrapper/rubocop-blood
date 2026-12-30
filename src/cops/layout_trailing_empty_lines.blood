@@ -1,0 +1,97 @@
+namespace rn.cops.layout_trailing_empty_lines
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutTrailingEmptyLines), status: rn.cops.Status.Verified, notes: "Works on the buffer source (CRLF as LF). Quirk kept: any `__END__` anywhere in the source (string, comment) skips the file." }
+
+pub const COP_NAME: str = "Layout/TrailingEmptyLines"
+
+@derive(Copy, Eq)
+pub enum Style {
+    FinalNewline
+    FinalBlankLine
+}
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct TrailingEmptyLines {
+
+}
+
+@derive(Copy)
+pub struct Settings {
+    style: Style
+}
+
+pub fn TrailingEmptyLines.name(self_: TrailingEmptyLines) -> str from {} { COP_NAME }
+
+pub fn TrailingEmptyLines.configure(self_: TrailingEmptyLines, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let .Some(name) = (match cop_config.get("EnforcedStyle") { .Some(v) => v.as_str(), .None => Option<view str>.None }) else { return .Err("unsupported EnforcedStyle") }
+    let style = match name {
+        "final_newline" => Style.FinalNewline
+        "final_blank_line" => Style.FinalBlankLine
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    // `ConfigurableEnforcedStyle#style` raises for a style missing from
+    // `SupportedStyles`; let the bridge reproduce that.
+    if cop_config.get("SupportedStyles").is_some() && !cop_config.strings("SupportedStyles").any({ s => s == name }) { return .Err("EnforcedStyle ${name} not in SupportedStyles") }
+    // `Severity` and `AutoCorrect` are applied by the runner.
+    .Ok(rn.cops.ConfiguredCop.LayoutTrailingEmptyLinesSettings(Box.new(Settings { style })))
+}
+
+pub fn TrailingEmptyLines.native_autocorrect(self_: TrailingEmptyLines) -> bool { true }
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { rs.opt.list(check(file.source, self_.style)) }
+
+/// Runs the cop over one file.
+pub fn check(src: rn.source.SourceFile, style: Style) -> Option<rn.offense.Offense> {
+    // `buffer.source`, with a map from its byte offsets back to `raw`.
+    match src.buffer_source() {
+        .Some((b, m)) => check_buffer(src.raw.len(), b, .Some(m.clone()), style)
+        .None => check_buffer(src.raw.len(), src.raw, .None, style)
+    }
+}
+
+pub fn check_buffer(raw_len: u64, buf: [u8], move map: Option<Vec<u32>>, style: Style) -> Option<rn.offense.Offense> {
+    if buf.is_empty() { return .None }
+    // `ends_in_end?`: `buffer.source.match?(/\s*__END__/)`.
+    if rs.bytes.windows(buf, 7).any({ w => w == b"__END__" }) { return .None }
+    // `end_with_percent_blank_string?`
+    if buf.ends_with(b"%\n\n") { return .None }
+    // `buffer.source[/\s*\Z/]`: ASCII whitespace only, so byte lengths are
+    // character lengths.
+    let ws_len: u64 = 0
+    while ws_len < buf.len() {
+        let b = buf[buf.len() - 1 - ws_len]
+        if !(b == ' ' || b == '\t' || b == '\n' || b == 0x0b || b == 0x0c || b == '\r') { break }
+        ws_len += 1
+    }
+    let blank_lines: i64 = -1
+    for b in buf[buf.len() - ws_len..] {
+        if b == '\n' { blank_lines += 1 }
+    }
+    let wanted_blank_lines = match style {
+        Style.FinalNewline => 0
+        Style.FinalBlankLine => 1
+    }
+    if blank_lines == wanted_blank_lines { return .None }
+    let correct_begin = buf.len() - ws_len
+    let report_begin = if ws_len == 0 { correct_begin } else { correct_begin + 1 }
+    let end = raw_len
+    let replacement = match style {
+        Style.FinalNewline => b"\n".to_vec()
+        Style.FinalBlankLine => b"\n\n".to_vec()
+    }
+    .Some(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message(wanted_blank_lines, blank_lines), begin: check_to_raw(map, report_begin), end, correctable: true, edits: [(rn.offense.Edit { begin: check_to_raw(map, correct_begin), end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+pub fn message(wanted_blank_lines: i64, blank_lines: i64) -> str {
+    match blank_lines {
+        -1 => "Final newline missing.".clone()
+        0 => "Trailing blank line missing.".clone()
+        _ => {
+            let instead_of: str = if wanted_blank_lines == 0 { "" } else { "instead of ${wanted_blank_lines} " }
+            "${blank_lines} trailing blank lines ${instead_of}detected."
+        }
+    }
+}
+
+pub fn check_to_raw(map: Option<Vec<u32>>, b: u64) -> u64 { (match map { .Some(m) => m[b].to_u64(), .None => b }) }

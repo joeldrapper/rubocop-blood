@@ -1,0 +1,200 @@
+namespace rn.cops.layout_array_alignment
+
+pub const COP_NAME: str = "Layout/ArrayAlignment"
+
+pub const ALIGN_ELEMENTS_MSG: str = "Align the elements of an array literal if they span more than one line."
+
+pub const FIXED_INDENT_MSG: str = "Use one level of indentation for elements following the first line of a multi-line array."
+
+@derive(Copy)
+pub struct ArrayAlignment {
+
+}
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutArrayAlignment), notes: "Verified 0 diffs: spec corpus (21), corpus src+default own config (1073), src under with_fixed_indentation (default width, IndentationWidth 4, Layout/IndentationWidth 3 + tabs), with_first_element + IndentationWidth 4 + tabs, Prism 3.4 both styles; adversarial (CRLF, multibyte, binary, heredocs, &., it/_1, directives, nesting, rescue lists, unbracketed rhs) at 2.7/3.0/3.3/3.4; -a/-A identical on spec, adversarial, sinatra and mastodon. Non-integer widths go to the bridge. Reproduces upstream's `display_column` NoMethodError on arrays in interpolations after a heredoc `__END__` line." }
+
+@derive(Copy)
+pub struct Settings {
+    /// `EnforcedStyle: with_fixed_indentation`.
+    fixed: bool
+    /// `configured_indentation_width`.
+    width: i64
+    indentation: rn.cops.util.alignment_corrector.Indentation
+}
+
+/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
+pub fn configured_indentation_width(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<i64, str> {
+    let iw = config.for_cop("Layout/IndentationWidth")
+    if cop_config.get("IndentationWidth") is .Some(v) {
+        match v {
+            rn.config.value.Value.Nil | rn.config.value.Value.Bool(false) => {}
+            rn.config.value.Value.Int(i) => return .Ok(i)
+            other => return .Err("unsupported indentation width ${other.to_s()}")
+        }
+    }
+    if iw is .Some(c) && c.get("Width") is .Some(v) {
+        match v {
+            rn.config.value.Value.Nil | rn.config.value.Value.Bool(false) => {}
+            rn.config.value.Value.Int(i) => return .Ok(i)
+            other => return .Err("unsupported indentation width ${other.to_s()}")
+        }
+    }
+    .Ok(2)
+}
+
+pub fn ArrayAlignment.name(self_: ArrayAlignment) -> str from {} { COP_NAME }
+
+pub fn ArrayAlignment.configure(self_: ArrayAlignment, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `fixed_indentation?` compares with `with_fixed_indentation`; any
+    // other value behaves as `with_first_element`.
+    let fixed = match (cop_config.get("EnforcedStyle")) {
+        .Some(rn.config.value.Value.Str(s)) if (s == "with_fixed_indentation") => true
+        _ => false
+    }
+    // Only the fixed style reads the width.
+    let width = if fixed {
+        (match configured_indentation_width(cop_config, config) { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) })
+    } else { 0 }
+    let using_tabs = (match config.for_cop("Layout/IndentationStyle") { .Some(c) => c.str("EnforcedStyle"), .None => Option<view str>.None }) == Option.Some("tabs")
+    .Ok(rn.cops.ConfiguredCop.LayoutArrayAlignmentSettings(Box.new(Settings { fixed, width, indentation: rn.cops.util.alignment_corrector.Indentation { using_tabs, width: 2 } })))
+}
+
+/// `bench/difftest.rb --autocorrect a` and `A`: 0 diffs.
+pub fn ArrayAlignment.native_autocorrect(self_: ArrayAlignment) -> bool { true }
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let (v, v_cx) = (Checker { strings: .None, lines_len: rn.cops.util.processed_lines_len(file), offenses: [], seen: Set.new() }, CheckerCx { cfg: self_, file })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.ArrayNode, prism.Kind.RescueNode]) {
+        let node = nodes.node(id)
+        match node.as_array_node() {
+            .Some(array) => {
+                // The old walk's stack held the branch nodes entered
+                // through `visit` (an `ArrayNode` always is): its parent
+                // there is the innermost such ancestor.
+                let parent = (match rs.seq.find(nodes.ancestors(id), { a => nodes.entered(a) }) { .Some(a) => Option.Some(nodes.node(a)), .None => Option<prism.Node>.None })
+                v.on_array_node(v_cx, array, parent)
+            }
+            .None => v.on_rescue_node(v_cx, rs.opt.unwrap(node.as_rescue_node()))
+        }
+    }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Settings
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    /// Built on first use (it walks the tree).
+    strings: Option<rn.cops.util.alignment_corrector.StringRanges>
+    /// `processed_source.lines.size` (see [`processed_lines_len`]).
+    lines_len: u64
+    /// `@current_offenses`.
+    offenses: Vec<rn.offense.Offense>
+    /// `current_offense_locations`.
+    seen: Set<(u64, u64)>
+}
+
+/// `on_array` with the array's start (where an error is reported; its
+/// first child's when `None`), its children and the start of the line
+/// `target_method_lineno` names.
+pub fn Checker.on_array(mut self_: Checker, self__cx: CheckerCx, at: Option<u64>, children: [prism.Node], anchor: u64) needs { rn.cops.Report, std.sys.Env } {
+    if children.len() < 2 { return }
+    let items: Vec<(u64, u64)> = ({
+        let o5_: Vec<(u64, u64)> = []
+        for x6_ in children {
+            let x4_ = rn.cops.util.alignment_corrector.node_range(x6_)
+            o5_.push(x4_)
+        }
+        o5_
+    })
+    let checked = (match self_.base_column(self__cx, items[0].0, anchor) { .Ok(base) => self_.check_alignment(self__cx, items, base), .Err(v7_) => Result<(), rn.cops.mixins.alignment.Raised>.Err(v7_) })
+    if checked.is_err() {
+        rn.cops.mixins.alignment.raise_display_column_error(self__cx.file, COP_NAME, (at ?? items[0].0))
+    }
+}
+
+pub fn Checker.base_column(self_: Checker, self__cx: CheckerCx, first: u64, anchor: u64) -> Result<i64, rn.cops.mixins.alignment.Raised> needs { std.sys.Env } {
+    let src = self__cx.file.source
+    if self__cx.cfg.fixed {
+        // `/\S.*/.match(line).begin(0)`: the indentation of the line.
+        let start = rn.cops.util.line_start_of(src, anchor)
+        let indentation = ({
+            let o9_: u64 = 0
+            for q10_ in src.raw[start..] {
+                let b = q10_
+                if !(rn.cops.util.is_space(b)) { break }
+                let x8_ = q10_
+                o9_ += 1
+            }
+            o9_
+        })
+        .Ok(indentation.to_i64() + self__cx.cfg.width)
+    } else {
+        .Ok((match rn.cops.mixins.alignment.checked_display_column(src, self_.lines_len, first) { .Ok(t11_) => t11_, .Err(e_) => return .Err(e_) }).to_i64())
+    }
+}
+
+/// `check_alignment` with `each_bad_alignment`.
+pub fn Checker.check_alignment(mut self_: Checker, self__cx: CheckerCx, items: [(u64, u64)], base: i64) -> Result<(), rn.cops.mixins.alignment.Raised> needs { std.sys.Env } {
+    let src = self__cx.file.source
+    let lines_len = self_.lines_len
+    rn.cops.mixins.alignment.try_each_bad_alignment(src, lines_len, items, base, { begin, end, delta => ({ self_.register(self__cx, begin, end, delta) }) })
+}
+
+pub fn Checker.register(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, delta: i64) {
+    let within_earlier = self_.offenses.any({ o => begin >= o.begin && end <= o.end })
+    if !self_.seen.insert((begin, end)) { return }
+    let raw = self__cx.file.source.raw
+    let edits: Vec<rn.offense.Edit> = []
+    if !within_earlier {
+        if self_.strings.is_none() { self_.strings = .Some(rn.cops.util.alignment_corrector.StringRanges.new(raw, self__cx.file.parse)) }
+        if self_.strings is .Some(strings) {
+            edits = rn.cops.util.alignment_corrector.correct(raw, strings, begin, end, delta, false, self__cx.cfg.indentation)
+        }
+    }
+    // `autocorrect_line`: an empty range is `insert_before`, anything
+    // else `remove`.
+    let corrector = (if (!edits.is_empty()) { Option.Some(({
+        let c = rn.corrector.Corrector.new(raw.len())
+        for e in edits {
+            // One edit per line: these never clobber.
+            let _ = if e.begin == e.end { c.insert_before(e.begin, e.end, e.replacement.clone()) } else { c.remove(e.begin, e.end) }
+        }
+        c
+    })) } else { Option<rn.corrector.Corrector>.None })
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: if self__cx.cfg.fixed { FIXED_INDENT_MSG } else { ALIGN_ELEMENTS_MSG }.clone(), begin, end, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+}
+
+pub fn Checker.on_array_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ArrayNode, parent: Option<prism.Node>) needs { rn.cops.Report, std.sys.Env } {
+    let masgn = (match parent { .Some(p) => p.as_multi_write_node().is_some(), .None => false })
+    if !masgn {
+        // `target_method_lineno`: the array's line when bracketed,
+        // else its parent's.
+        let anchor = match (node.opening_loc(), parent) {
+            (.Some(_), _) | (.None, .None) => node.location().start().to_u32()
+            (.None, .Some(p)) => p.location().start().to_u32()
+        }.to_u64()
+        let children: Vec<prism.Node> = ({
+            let o15_: Vec<prism.Node> = []
+            for x14_ in node.elements().iter() { o15_.push(x14_) }
+            o15_
+        })
+        self_.on_array(self__cx, Option.Some(node.location().start()), children, anchor)
+    }
+}
+
+pub fn Checker.on_rescue_node(mut self_: Checker, self__cx: CheckerCx, node: prism.RescueNode) needs { rn.cops.Report, std.sys.Env } {
+    // The `resbody`'s `array`, which starts at its first exception; its
+    // parent's line is the `rescue`'s.
+    let children: Vec<prism.Node> = ({
+        let o17_: Vec<prism.Node> = []
+        for x16_ in node.exceptions().iter() { o17_.push(x16_) }
+        o17_
+    })
+    self_.on_array(self__cx, Option<u64>.None, children, node.location().start())
+}

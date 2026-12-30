@@ -1,0 +1,68 @@
+namespace rn.cops.style_redundant_interpolation
+
+priv fn run(src: str, ruby30: bool) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let result = prism.parse_latest(src)
+    assert (result.errors().len() == 0)
+    let file = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let offs = check(file, rn.cops.nodes.NodeIndex.build(result.node()), ruby30)
+    rn.offense.sort(mut offs)
+    offs
+}
+
+/// The offending sources, with `src` inside a `rescue` in a loop in a
+/// method (where every jump is valid).
+priv fn offenses(src: str) -> Vec<str> needs { prism.C, std.sys.Env } {
+    let src = "def m\nloop do\nbegin\nrescue\n${src}end\nend\nend\n"
+    ({
+        let o1_: Vec<str> = []
+        for o in move run(src, true) {
+            let x0_ = src[o.begin..o.end].clone()
+            o1_.push(x0_)
+        }
+        o1_
+    })
+}
+
+priv fn corrected(src: str) -> str needs { prism.C, std.sys.Env } {
+    let edits: Vec<rn.offense.Edit> = []
+    let offs = run(src, true)
+    for i in 0..offs.len() {
+        for x in offs[i].edits { edits.push(x.clone()) }
+    }
+    rs.seq.sort_by_key(mut edits, { e => rs.Reverse { f0: e.begin } })
+    let out: Vec<u8> = []
+    rs.bytes.extend(mut out, rs.text.bytes(src))
+    for i in 0..edits.len() {
+        rs.bytes.splice(mut out, edits[i].begin, edits[i].end, edits[i].replacement)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// UNPARSED name
+
+test "corrections" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        for (src, fixed) in [("\"#{1 + 1}\"\n", "(1 + 1).to_s\n"), ("%Q(#{1 + 1; 2})\n", "(1 + 1; 2).to_s\n"), ("\"#@var\"\n", "@var.to_s\n"), ("\"#$$1\"\n", "$$1.to_s\n"), ("\"#{@var}\"\n", "@var.to_s\n"), ("\"#{ foo }\"\n", "foo.to_s\n"), ("\"#{foo.bar 1, 2}\"\n", "foo.bar(1, 2).to_s\n"), ("\"#{foo &b}\"\n", "foo(&b).to_s\n"), ("\"#{foo(1)}\"\n", "foo(1).to_s\n"), ("\"#{a.b = 1}\"\n", "a.b(1).to_s\n"), ("\"#{a&.b 1}\"\n", "(a&.b 1).to_s\n"), ("\"#{!a}\"\n", "(!a).to_s\n"), ("\"#{}\"\n", "().to_s\n"), ("\"#{a}\\\n\"\n", "a.to_s\n"), ("\"#{a}\\\r\n\"\r\n", "a.to_s\r\n"), ("\"#{a}\\u{}\\\n\"\n", "a.to_s\n")] {
+            assert (corrected(src)) == fixed
+        }
+    }
+}
+
+test "skipped" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        for src in ["\"#{a}\" \"b\"\n", "%W[#{a}]\n", "\"a#{b}\"\n", "\"#{a}#{b}\"\n", "\"#{a}\\u{}\"\n", "\"\\u{ }#{a}\"\n", "<<~X\n  #{a}\nX\n", "\"#{return}\"\n", "\"#{a; break}\"\n", "\"#{(next)}\"\n", "\"#{c ? redo : retry}\"\n", "\"#{if c then return elsif d then break else next end}\"\n", "\"#{unless c then return else break end}\"\n", "\"#{begin; return; rescue; next; end}\"\n", "\"#{begin; return; rescue; a; else; next; end}\"\n", "\"#{begin; a; ensure; return; end}\"\n", "\"#{return rescue next}\"\n", "\"#{a => b}\"\n"] {
+            assert (offenses(src)) == (Vec.new())
+        }
+    }
+}
+
+test "not void" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        for src in ["\"#{return if c}\"\n", "\"#{begin; return; rescue; a; end}\"\n", "\"#{begin; return; rescue; next; else; end}\"\n", "\"#{a in b}\"\n", "\"#{(return; a)}\"\n", "[\"#{a}\"]\n", "\"#{\"#{a}\"}\"\n"] {
+            assert (!offenses(src).is_empty())
+        }
+        assert (run("\"#{a => b}\"\n", false).len()) == 1
+        assert (run("\"#{a => b}\"\n", true).len()) == 0
+        assert (offenses("\"#{\"#{a}\"}\"\n").len()) == 2
+    }
+}

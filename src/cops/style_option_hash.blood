@@ -1,0 +1,169 @@
+namespace rn.cops.style_option_hash
+
+pub const COP_NAME: str = "Style/OptionHash"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleOptionHash), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 5 repos default config, SuspiciousParamNames/Allowlist variants (lists, strings, nil, non-string items, Ruby 2.7/3.3/3.4), edge files; no autocorrect" }
+
+pub const MSG: str = "Prefer keyword arguments to options hashes."
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct OptionHash {
+
+}
+
+pub fn OptionHash.name(self_: OptionHash) -> str from {} { COP_NAME }
+
+pub fn OptionHash.configure(self_: OptionHash, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `suspicious_name?`: `cop_config.key?('SuspiciousParamNames') &&
+    // cop_config['SuspiciousParamNames'].include?(arg_name.to_s)`.
+    let suspicious = match cop_config.get("SuspiciousParamNames") {
+        .None => Names.None
+        .Some(v) => (match Names.from_value(v) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    }
+    // `allowlist`: `cop_config['Allowlist'] || []`, then `include?`.
+    let allowlist = match cop_config.get("Allowlist") {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => Names.None
+        .Some(v) => (match Names.from_value(v) { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) })
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleOptionHash(Box.new(Configured { suspicious, allowlist })))
+}
+
+/// A configured name list and how `include?(name)` behaves on it.
+pub enum Names {
+    /// Absent (or `[]`): nothing matches.
+    None
+    /// `Array#include?`: `==`, which only a string element satisfies.
+    List(Vec<str>)
+    /// `String#include?`: a substring test.
+    Substring(str)
+}
+
+/// Anything else (`nil`, a hash, a number) raises or behaves oddly
+/// upstream; the bridge reproduces that.
+pub fn Names.from_value(v: rn.config.value.Value) -> Result<Names, str> {
+    match v {
+        rn.config.value.Value.Array(items) => .Ok(Names.List(({
+            let o3_: Vec<str> = []
+            for v in items {
+                let .Some(x2_) = (match v.as_str() { .Some(x4_) => Option.Some("${x4_}"), .None => Option<str>.None }) else { continue }
+                o3_.push(x2_)
+            }
+            o3_
+        })))
+        rn.config.value.Value.Str(s) => .Ok(Names.Substring(s.clone()))
+        _ => .Err("unsupported name list")
+    }
+}
+
+pub fn Names.include(self_: Names, name: str) -> bool {
+    match self_ {
+        Names.None => false
+        Names.List(list) => list.any({ s => s == name })
+        Names.Substring(s) => s.contains(name)
+    }
+}
+
+pub struct Configured {
+    suspicious: Names
+    allowlist: Names
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { cfg: self_ })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.DefNode, prism.Kind.CallNode, prism.Kind.LambdaNode]) { v.on_node(v_cx, nodes.node(id)) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Configured
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `on_args`: `params` belongs to a def/block whose `method_name` is
+/// `method_name` and whose whole node is `parent`.
+pub fn Checker.on_args(mut self_: Checker, self__cx: CheckerCx, params: Option<prism.ParametersNode>, locals_empty: bool, method_name: [u8], parent: prism.Node) {
+    // `option_hash`.
+    let .Some(options) = (match params { .Some(p) => last_optarg(p, locals_empty), .None => Option<prism.OptionalParameterNode>.None }) else { return }
+    if !self__cx.cfg.suspicious.include(std.text.from_utf8_lossy(options.name().as_slice())) { return }
+    if !(match options.value().as_hash_node() { .Some(h) => h.elements().first().is_none(), .None => false }) { return }
+    // `allowlist.include?(node.parent.method_name.to_s)`.
+    if self__cx.cfg.allowlist.include(std.text.from_utf8_lossy(method_name)) { return }
+    // `super_used?`.
+    let finder = SuperFinder { found: false }
+    finder.visit(parent)
+    if finder.found { return }
+    let loc = options.location()
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: loc.start(), end: loc.end(), ..rn.offense.Offense.default() })
+}
+
+/// `on_args` for a block's or lambda's parameters (`|...|`/`(...)`).
+pub fn Checker.on_block_params(mut self_: Checker, self__cx: CheckerCx, params: Option<prism.Node>, method_name: [u8], parent: prism.Node) {
+    let .Some(bp) = (match params { .Some(x7_) => x7_.as_block_parameters_node(), .None => Option<prism.BlockParametersNode>.None }) else { return }
+    let locals_empty = locals_empty(bp)
+    self_.on_args(self__cx, bp.parameters(), locals_empty, method_name, parent)
+}
+
+pub fn locals_empty(bp: prism.BlockParametersNode) -> bool { bp.locals().first().is_none() }
+
+/// The `optarg` that is the last child of Parser's `args`, if it is one.
+pub fn last_optarg(p: prism.ParametersNode, locals_empty: bool) -> Option<prism.OptionalParameterNode> {
+    if !locals_empty || p.block().is_some() || p.keyword_rest().is_some() || p.keywords().first().is_some() || p.posts().first().is_some() || p.rest().is_some() { return .None }
+    (match ({
+        let o10_: Option<prism.Node> = .None
+        for x9_ in p.optionals().iter() { o10_ = .Some(x9_) }
+        o10_
+    }) { .Some(t8_) => t8_, .None => return .None }).as_optional_parameter_node()
+}
+
+/// `node.parent.each_node(:zsuper, :super).any?`.
+@derive(Copy)
+pub struct SuperFinder {
+    found: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn SuperFinder.visit(mut self_: SuperFinder, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn SuperFinder.visit_direct(mut self_: SuperFinder, node: prism.Node) {
+    match node.kind() {
+        .SuperNode => self_.visit_super_node(rs.opt.unwrap(node.as_super_node()))
+        .ForwardingSuperNode => self_.visit_forwarding_super_node(rs.opt.unwrap(node.as_forwarding_super_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn SuperFinder.visit_below(mut self_: SuperFinder, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn SuperFinder.visit_super_node(mut self_: SuperFinder, _node: prism.SuperNode) { self_.found = true }
+
+pub fn SuperFinder.visit_forwarding_super_node(mut self_: SuperFinder, _node: prism.ForwardingSuperNode) { self_.found = true }
+
+/// The old walk's `visit_*` overrides, before they recursed.
+pub fn Checker.on_node(mut self_: Checker, self__cx: CheckerCx, n: prism.Node) {
+    if n.as_def_node() is .Some(node) {
+        self_.on_args(self__cx, node.parameters(), true, node.name().as_slice(), node.as_node())
+    } else if n.as_call_node() is .Some(node) {
+        if (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(block) {
+            self_.on_block_params(self__cx, block.parameters(), node.name().as_slice(), node.as_node())
+        }
+    } else if n.as_lambda_node() is .Some(node) {
+        self_.on_block_params(self__cx, node.parameters(), b"lambda", node.as_node())
+    }
+}

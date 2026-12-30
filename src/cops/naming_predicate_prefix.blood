@@ -1,0 +1,503 @@
+namespace rn.cops.naming_predicate_prefix
+
+pub const COP_NAME: str = "Naming/PredicatePrefix"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingPredicatePrefix), notes: "zero diffs (all confirmed native with no Ruby worker): spec corpus (12), 10 real-world runs (own and default config, 2237), NamePrefix/ForbiddenPrefixes (incl. regexp metacharacters and an empty prefix, 86683), AllowedMethods plus deprecated IgnoredMethods/ExcludedMethods, MethodDefinitionMacros as an array and as a string (substring test), UseSorbetSigs variants, adversarial sig/left-sibling shapes (flip-flops, pattern guards, case/when, rescue/ensure, call/array/hash/return arguments) with `_1`/`it` sigs at target Ruby 2.6/2.7/3.3/3.4 under whitequark and parser_prism, and macro symbols that are Parser dsyms (multiline, empty) or carry escapes in UTF-8, ISO-8859-1, EUC-JP and binary files (with non-ASCII AllowedMethods, both engines); no autocorrect; misconfigured ForbiddenPrefixes and UseProjectIndex go to the bridge" }
+
+@derive(Copy)
+pub struct PredicatePrefix {
+
+}
+
+pub struct Prefix {
+    text: str
+    /// `/^#{prefix}[^0-9]/`.
+    regex: rx.Regex
+    forbidden: bool
+}
+
+/// `cop_config['MethodDefinitionMacros']`, whose `include?(name)` is
+/// element equality for an array and a substring test for a string.
+pub enum Macros {
+    List(Vec<str>)
+    Substring(str)
+}
+
+pub fn Macros.includes(self_: Macros, name: str) -> bool {
+    match self_ {
+        Macros.List(items) => items.any({ m => m == name })
+        Macros.Substring(s) => s.contains(name)
+    }
+}
+
+pub struct Cfg {
+    prefixes: Vec<Prefix>
+    macros: Macros
+    use_sorbet_sigs: bool
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    /// Parser builds `numblock`s (whitequark from target Ruby 2.7; Prism's
+    /// translation always, as it needs 3.3+).
+    numblock: bool
+    /// Parser builds `itblock`s: only Prism's translation, from target Ruby
+    /// 3.4 (whitequark's Ruby34 keeps `it` a method call).
+    itblock: bool
+    /// whitequark's Parser makes a symbol with a `\u` escape UTF-8 in a
+    /// binary file; Prism's translation keeps it binary.
+    binary_utf8_escapes: bool
+}
+
+/// An array of strings, or `Err` for anything else.
+pub fn string_list(cop_config: rn.config.config.CopConfig, key: str) -> Result<Vec<str>, str> {
+    match cop_config.get(key) {
+        .Some(rn.config.value.Value.Array(items)) => ({
+            let o3_: Vec<str> = []
+            let bad4_: Option<str> = .None
+            for v in items {
+                let x2_ = match v {
+                    rn.config.value.Value.Str(s) => Result<str, str>.Ok(s.clone())
+                    other => Result<str, str>.Err("${key} item ${other.inspect()}")
+                }
+                match x2_ {
+                    .Ok(y_) => { o3_.push(y_) }
+                    .Err(e_) => {
+                        bad4_ = .Some(e_)
+                        break
+                    }
+                }
+            }
+            match bad4_ {
+                .Some(e_) => Result<Vec<str>, str>.Err(e_)
+                .None => Result<Vec<str>, str>.Ok(o3_)
+            }
+        })
+        other => .Err("${key} ${rn.cops.bundler_gem_filename.debug_option(other)}")
+    }
+}
+
+pub fn PredicatePrefix.name(self_: PredicatePrefix) -> str from {} { COP_NAME }
+
+pub fn PredicatePrefix.configure(self_: PredicatePrefix, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    if (match config.all_cops("UseProjectIndex") { .Some(x5_) => x5_.truthy(), .None => false }) { return .Err("AllCops: UseProjectIndex") }
+    let names = (match string_list(cop_config, "NamePrefix") { .Ok(t6_) => t6_, .Err(e_) => return .Err(e_) })
+    let forbidden = (match string_list(cop_config, "ForbiddenPrefixes") { .Ok(t7_) => t7_, .Err(e_) => return .Err(e_) })
+    // `validate_config`.
+    if ({
+        let o9_: Option<view str> = .None
+        for x8_ in forbidden {
+            let f = x8_
+            if (!names.contains(f)) {
+                o9_ = .Some(x8_)
+                break
+            }
+        }
+        o9_
+    }) is .Some(f) { return .Err("ForbiddenPrefixes ${f} not in NamePrefix") }
+    // `cop_config['MethodDefinitionMacros'].include?(name)`; anything
+    // but an array or a string (a hash's key test, nil's NoMethodError)
+    // goes to the bridge.
+    let macros = match cop_config.get("MethodDefinitionMacros") {
+        .Some(rn.config.value.Value.Array(items)) => Macros.List(({
+            let o11_: Vec<str> = []
+            for v in items {
+                let .Some(x10_) = match v {
+                    rn.config.value.Value.Str(s) => Option.Some(s.clone())
+                    _ => Option<str>.None
+                } else { continue }
+                o11_.push(x10_)
+            }
+            o11_
+        }))
+        .Some(rn.config.value.Value.Str(s)) => Macros.Substring(s.clone())
+        other => return .Err("MethodDefinitionMacros ${rn.cops.bundler_gem_filename.debug_option(other)}")
+    }
+    let prefixes = (match ({
+        let o14_: Vec<Prefix> = []
+        let bad15_: Option<str> = .None
+        for text in move names {
+            let x13_ = rs.run({ () -> Result<Prefix, str> =>
+                let regex = (match (match rx.compile("^${text}[^0-9]", 0) { .Ok(v17_) => Result<rx.Regex, str>.Ok(v17_), .Err(e) => Result<rx.Regex, str>.Err("NamePrefix ${text}: ${e}") }) { .Ok(t16_) => t16_, .Err(e_) => return .Err(e_) })
+                Result<Prefix, str>.Ok(Prefix { forbidden: forbidden.contains(text), text, regex })
+            })
+            match x13_ {
+                .Ok(y_) => { o14_.push(y_) }
+                .Err(e_) => {
+                    bad15_ = .Some(e_)
+                    break
+                }
+            }
+        }
+        match bad15_ {
+            .Some(e_) => Result<Vec<Prefix>, str>.Err(e_)
+            .None => Result<Vec<Prefix>, str>.Ok(o14_)
+        }
+    }) { .Ok(t12_) => t12_, .Err(e_) => return .Err(e_) })
+    let ruby = config.target_ruby_version()
+    let prism = config.parser_engine() == "parser_prism"
+    .Ok(rn.cops.ConfiguredCop.NamingPredicatePrefixCfg(Box.new(Cfg { numblock: prism || ruby >= 2.7, itblock: config.it_block(), binary_utf8_escapes: !prism, prefixes, macros, use_sorbet_sigs: (match cop_config.get("UseSorbetSigs") { .Some(x18_) => x18_.truthy(), .None => false }), allowed: (match rn.cops.mixins.allowed_methods.AllowedMethods.from_config(cop_config) { .Ok(t19_) => t19_, .Err(e_) => return .Err(e_) }) })))
+}
+
+/// `expected_name(method_name, prefix)`; only called for names that
+/// start with the prefix, so `sub(prefix, '')` drops the leading one.
+pub fn Cfg.expected_name(self_: Cfg, name: str, prefix: Prefix) -> str {
+    let new_name = if prefix.forbidden { name[prefix.text.len()..].clone() } else { name.clone() }
+    if !name.ends_with("?") { new_name.push_scalar('?') }
+    new_name
+}
+
+/// `allowed_method_name?(method_name, prefix)`. A `binary` name is an
+/// `ASCII-8BIT` string, which equals no non-ASCII (UTF-8) entry of
+/// `AllowedMethods`.
+pub fn Cfg.allowed_method_name(self_: Cfg, name: str, prefix: Prefix, binary: bool) -> bool needs { rx.Cache } {
+    !(name.starts_with(prefix.text) && prefix.regex.find(name).is_some()) || name == self_.expected_name(name, prefix) || name.ends_with("=") || (!(binary && !rs.text.is_ascii(name)) && self_.allowed.allowed_method(name))
+}
+
+pub fn Cfg.message(self_: Cfg, name: str, prefix: Prefix) -> str {
+    "Rename `${name}` to `${self_.expected_name(name, prefix)}`."
+}
+
+/// Whether a Prism block is a Parser `block` (not a `numblock`/
+/// `itblock`): below the version that introduced them, `_1` and `it`
+/// are ordinary method calls.
+pub fn Cfg.plain_block(self_: Cfg, block: prism.BlockNode) -> bool {
+    match block.parameters() {
+        .Some(p) if p.as_numbered_parameters_node().is_some() => !self_.numblock
+        .Some(p) if p.as_it_parameters_node().is_some() => !self_.itblock
+        _ => true
+    }
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rx.Cache } {
+    let enc = file.source.encoding()
+    let (w, w_cx) = (Walker { transcoded: !enc.is_binary() && !rs.text.eq_ignore_ascii_case(enc.name, "UTF-8"), binary: enc.is_binary(), offenses: [], boolean_sig_defs: Set.new() }, WalkerCx { cfg: self_, source: file.source })
+    w.walk(w_cx, file.nodes())
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    cfg: view Cfg
+    /// Decodes names from the source encoding, as Parser's buffer does.
+    source: view rn.source.SourceFile
+}
+
+pub struct Walker {
+    /// The source is neither UTF-8 nor binary: Parser transcodes it.
+    transcoded: bool
+    /// The source is `ASCII-8BIT`: names are binary strings.
+    binary: bool
+    offenses: Vec<rn.offense.Offense>
+    /// Start offsets of the defs whose Parser left sibling is a
+    /// `sig { returns(T.Boolean) }` block.
+    boolean_sig_defs: Set<u64>
+}
+
+/// The single statement of a body (Parser's body node when it is not a
+/// `begin`).
+pub fn single_statement(statements: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    let body = (match statements { .Some(t20_) => t20_, .None => return .None }).body()
+    if body.len() == 1 { body.first() } else { .None }
+}
+
+/// [`single_statement`] of a `class`/`sclass` body (a BeginNode body is a
+/// Parser `rescue`/`ensure`/`kwbegin`).
+pub fn single_body_statement(body: Option<prism.Node>) -> Option<prism.Node> {
+    single_statement((match body { .Some(t21_) => t21_, .None => return .None }).as_statements_node())
+}
+
+/// Whether a newline at `i` inside `content` (`begin..end`) of an
+/// interpolating literal is a line continuation (an odd number of
+/// backslashes before it). Naming/MethodName's helper.
+pub fn continued(src: [u8], begin: u64, i: u64) -> bool {
+    let j = i
+    if j > begin && src[j - 1] == '\r' { j -= 1 }
+    ({
+        let o23_: u64 = 0
+        let v26_ = src[begin..j]
+        for i25_ in 0..v26_.len() {
+            let q24_ = v26_[v26_.len() - 1 - i25_]
+            let b = q24_
+            if !(b == '\\') { break }
+            let x22_ = q24_
+            o23_ += 1
+        }
+        o23_
+    }) % 2 == 1
+}
+
+/// Whether some line break in `begin..end` starts a new Parser `str` part
+/// (one not followed by the end of the content, nor a line continuation in
+/// an interpolating literal). Naming/MethodName's helper.
+pub fn splits_lines(src: [u8], begin: u64, end: u64, interpolating: bool) -> bool {
+    ({
+        let o28_ = false
+        for x27_ in begin..end {
+            let i = x27_
+            if (src[i] == '\n' && i + 1 < end && !(interpolating && continued(src, begin, i))) {
+                o28_ = true
+                break
+            }
+        }
+        o28_
+    })
+}
+
+/// Whether Parser makes a `dsym` of a Prism `SymbolNode` (which the macro
+/// matcher's `(sym $_)` rejects): an empty quoted symbol (`:""`, `%s()`) or
+/// one whose content spans lines. Naming/MethodName's helper.
+pub fn parser_dsym(src: [u8], s: prism.SymbolNode) -> bool {
+    let .Some(opening) = (match s.opening_loc() { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None }) else { return false }
+    if !(opening.starts_with(b":\"") || opening.starts_with(b":'") || opening.starts_with(b"%s")) { return false }
+    let content = s.content_loc()
+    let (begin, end) = (content.start(), content.end())
+    begin == end || splits_lines(src, begin, end, opening.starts_with(b":\""))
+}
+
+/// `sorbet_return_type(node)` matched and the type's source is
+/// `T.Boolean`.
+pub fn boolean_sig(cfg: Cfg, node: prism.Node) -> bool {
+    let .Some(sig) = node.as_call_node() else { return false }
+    if sig.name().as_slice() != b"sig" || sig.receiver().is_some() || sig.arguments().is_some() { return false }
+    let .Some(block) = (match sig.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) else { return false }
+    if !cfg.plain_block(block) { return false }
+    let .Some(ret) = (match single_statement((match block.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None })) { .Some(s) => s.as_call_node(), .None => Option<prism.CallNode>.None }) else { return false }
+    if ret.name().as_slice() != b"returns" || ret.is_safe_navigation() || ret.block().is_some() { return false }
+    let .Some(args) = ret.arguments() else { return false }
+    let args = args.arguments()
+    args.len() == 1 && (match args.first() { .Some(t) => t.location().as_slice() == b"T::Boolean", .None => false })
+}
+
+pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, move message: str) {
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.None))
+}
+
+/// Records `cur` when it is a def whose Parser left sibling is `prev`.
+pub fn Walker.pair(mut self_: Walker, self__cx: WalkerCx, prev: Option<prism.Node>, cur: Option<prism.Node>) {
+    if prev is .Some(prev) && cur is .Some(cur) && cur.as_def_node().is_some() && boolean_sig(self__cx.cfg, prev) {
+        let _ = self_.boolean_sig_defs.insert(cur.location().start())
+    }
+}
+
+/// Records the defs among consecutive Parser children.
+pub fn Walker.pairs(mut self_: Walker, self__cx: WalkerCx, move nodes: Vec<prism.Node>) {
+    if !self__cx.cfg.use_sorbet_sigs { return }
+    let prev: Option<prism.Node> = Option<prism.Node>.None
+    for node in nodes {
+        self_.pair(self__cx, prev, Option.Some(node))
+        prev = Option.Some(node)
+    }
+}
+
+/// A Parser `sym`'s value, as a string. Parser transcodes a source in
+/// another encoding to UTF-8 before lexing, so the value's source
+/// characters are UTF-8 while escapes (`\u00e9`, `\303\251`) keep the
+/// bytes they produce, which a UTF-8 string reads as UTF-8. Prism's value
+/// keeps the source encoding and cannot tell the two apart: an ASCII
+/// literal's value is read as UTF-8, and otherwise the literal's source,
+/// transcoded, is parsed again on its own (as Naming/MethodName does).
+pub fn Walker.symbol_value(self_: Walker, self__cx: WalkerCx, sym: prism.SymbolNode) -> str needs { prism.C } {
+    let unescaped = sym.unescaped()
+    if !self_.transcoded { return self__cx.source.decode_bytes(unescaped).clone() }
+    let loc = sym.location()
+    let snippet: Vec<u8> = Vec.new()
+    if sym.opening_loc().is_none() { snippet.push(':') }
+    rs.bytes.extend(mut snippet, self__cx.source.raw[loc.start()..loc.end()])
+    if rs.bytes.is_ascii(snippet) { return std.text.from_utf8_lossy(unescaped).clone() }
+    let text = self__cx.source.decode_bytes(snippet).clone()
+    let result = prism.parse_latest(text)
+    ((match (match (match result.node().as_program_node() { .Some(p) => p.statements().body().first(), .None => Option<prism.Node>.None }) { .Some(n) => n.as_symbol_node(), .None => Option<prism.SymbolNode>.None }) { .Some(s) => Option.Some(std.text.from_utf8_lossy(s.unescaped()).clone()), .None => Option<str>.None }) ?? self__cx.source.decode_bytes(unescaped).clone())
+}
+
+pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { prism.C, rx.Cache } {
+    if call.receiver().is_some() { return }
+    let macro_name = self__cx.source.decode_bytes(call.name().as_slice())
+    if !self__cx.cfg.macros.includes(macro_name) { return }
+    let .Some(sym) = (match (match call.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) { .Some(a) => a.as_symbol_node(), .None => Option<prism.SymbolNode>.None }) else { return }
+    if parser_dsym(self__cx.source.raw, sym) { return }
+    let name = self_.symbol_value(self__cx, sym)
+    // In a binary file a symbol is binary, except that whitequark's
+    // Parser makes one with a `\u` escape UTF-8 (as Ruby does).
+    let binary = self_.binary && !(sym.is_forced_utf8_encoding() && self__cx.cfg.binary_utf8_escapes)
+    let loc = sym.location()
+    for prefix in self__cx.cfg.prefixes {
+        if self__cx.cfg.allowed_method_name(name, prefix, binary) { continue }
+        let message = self__cx.cfg.message(name, prefix)
+        self_.add(self__cx, loc.start(), loc.end(), move message)
+    }
+}
+
+pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, def: prism.DefNode) needs { rx.Cache } {
+    // Parser's `method_name` is the name token (`~@`, `!@`), which
+    // Prism's `name` normalizes (`~`, `!`).
+    let name = self__cx.source.decode_bytes(def.name_loc().as_slice()).clone()
+    // Indices into `cfg.prefixes`.
+    let prefixes: Vec<u64> = []
+    for i in 0..self__cx.cfg.prefixes.len() {
+        if !self__cx.cfg.allowed_method_name(name, self__cx.cfg.prefixes[i], self_.binary) { prefixes.push(i) }
+    }
+    if prefixes.is_empty() || (self__cx.cfg.use_sorbet_sigs && !self_.boolean_sig_defs.contains((def.location().start()))) { return }
+    let loc = def.name_loc()
+    for i in prefixes {
+        let message = self__cx.cfg.message(name, self__cx.cfg.prefixes[i])
+        self_.add(self__cx, loc.start(), loc.end(), move message)
+    }
+}
+
+/// Runs the old visitor's checks over the shared walk, in its order.
+pub fn Walker.walk(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex) needs { prism.C, rx.Cache } {
+    for id in nodes.ids_of_any([prism.Kind.DefNode, prism.Kind.CallNode, prism.Kind.SuperNode, prism.Kind.YieldNode, prism.Kind.StatementsNode, prism.Kind.AndNode, prism.Kind.OrNode, prism.Kind.ArrayNode, prism.Kind.AssocNode, prism.Kind.ClassNode, prism.Kind.SingletonClassNode, prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.WhileNode, prism.Kind.UntilNode, prism.Kind.WhenNode, prism.Kind.ReturnNode, prism.Kind.NextNode, prism.Kind.BreakNode, prism.Kind.RangeNode, prism.Kind.FlipFlopNode, prism.Kind.ForNode, prism.Kind.BeginNode, prism.Kind.RescueNode]) {
+        let node = nodes.node(id)
+        match nodes.kind(id) {
+            prism.Kind.DefNode => self_.at_def(self__cx, rs.opt.unwrap(node.as_def_node()))
+            prism.Kind.CallNode => self_.at_call(self__cx, rs.opt.unwrap(node.as_call_node()))
+            prism.Kind.SuperNode => self_.at_super(self__cx, rs.opt.unwrap(node.as_super_node()))
+            prism.Kind.YieldNode => self_.at_yield(self__cx, rs.opt.unwrap(node.as_yield_node()))
+            prism.Kind.StatementsNode => self_.at_statements(self__cx, rs.opt.unwrap(node.as_statements_node()))
+            prism.Kind.AndNode => self_.at_and(self__cx, rs.opt.unwrap(node.as_and_node()))
+            prism.Kind.OrNode => self_.at_or(self__cx, rs.opt.unwrap(node.as_or_node()))
+            prism.Kind.ArrayNode => self_.at_array(self__cx, rs.opt.unwrap(node.as_array_node()))
+            prism.Kind.AssocNode => self_.at_assoc(self__cx, rs.opt.unwrap(node.as_assoc_node()))
+            prism.Kind.ClassNode => self_.at_class(self__cx, rs.opt.unwrap(node.as_class_node()))
+            prism.Kind.SingletonClassNode => {
+                self_.at_singleton_class(self__cx, rs.opt.unwrap(node.as_singleton_class_node()))
+            }
+            prism.Kind.IfNode => self_.at_if(self__cx, rs.opt.unwrap(node.as_if_node()))
+            prism.Kind.UnlessNode => self_.at_unless(self__cx, rs.opt.unwrap(node.as_unless_node()))
+            prism.Kind.WhileNode => self_.at_while(self__cx, rs.opt.unwrap(node.as_while_node()))
+            prism.Kind.UntilNode => self_.at_until(self__cx, rs.opt.unwrap(node.as_until_node()))
+            prism.Kind.WhenNode => self_.at_when(self__cx, rs.opt.unwrap(node.as_when_node()))
+            prism.Kind.ReturnNode => self_.at_return(self__cx, rs.opt.unwrap(node.as_return_node()))
+            prism.Kind.NextNode => self_.at_next(self__cx, rs.opt.unwrap(node.as_next_node()))
+            prism.Kind.BreakNode => self_.at_break(self__cx, rs.opt.unwrap(node.as_break_node()))
+            prism.Kind.RangeNode => self_.at_range(self__cx, rs.opt.unwrap(node.as_range_node()))
+            prism.Kind.FlipFlopNode => self_.at_flip_flop(self__cx, rs.opt.unwrap(node.as_flip_flop_node()))
+            prism.Kind.ForNode => self_.at_for(self__cx, rs.opt.unwrap(node.as_for_node()))
+            prism.Kind.BeginNode => self_.at_begin(self__cx, rs.opt.unwrap(node.as_begin_node()))
+            prism.Kind.RescueNode => self_.at_rescue(self__cx, rs.opt.unwrap(node.as_rescue_node()))
+            _ => rs.panic<()>("unreachable")
+        }
+    }
+}
+
+pub fn Walker.at_def(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) needs { rx.Cache } { self_.on_def(self__cx, node) }
+
+pub fn Walker.at_call(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { prism.C, rx.Cache } {
+    self_.on_send(self__cx, node)
+    if node.arguments() is .Some(args) { self_.pairs(self__cx, args.arguments().iter()) }
+}
+
+pub fn Walker.at_super(mut self_: Walker, self__cx: WalkerCx, node: prism.SuperNode) {
+    if node.arguments() is .Some(args) { self_.pairs(self__cx, args.arguments().iter()) }
+}
+
+pub fn Walker.at_yield(mut self_: Walker, self__cx: WalkerCx, node: prism.YieldNode) {
+    if node.arguments() is .Some(args) { self_.pairs(self__cx, args.arguments().iter()) }
+}
+
+pub fn Walker.at_statements(mut self_: Walker, self__cx: WalkerCx, node: prism.StatementsNode) {
+    if node.body().len() >= 2 { self_.pairs(self__cx, node.body().iter()) }
+}
+
+pub fn Walker.at_and(mut self_: Walker, self__cx: WalkerCx, node: prism.AndNode) { self_.pairs(self__cx, [node.left(), node.right()]) }
+
+pub fn Walker.at_or(mut self_: Walker, self__cx: WalkerCx, node: prism.OrNode) { self_.pairs(self__cx, [node.left(), node.right()]) }
+
+pub fn Walker.at_array(mut self_: Walker, self__cx: WalkerCx, node: prism.ArrayNode) { self_.pairs(self__cx, node.elements().iter()) }
+
+pub fn Walker.at_assoc(mut self_: Walker, self__cx: WalkerCx, node: prism.AssocNode) { self_.pairs(self__cx, [node.key(), node.value()]) }
+
+pub fn Walker.at_class(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassNode) {
+    if self__cx.cfg.use_sorbet_sigs {
+        self_.pair(self__cx, node.superclass(), single_body_statement(node.body()))
+    }
+}
+
+pub fn Walker.at_singleton_class(mut self_: Walker, self__cx: WalkerCx, node: prism.SingletonClassNode) {
+    if self__cx.cfg.use_sorbet_sigs {
+        self_.pair(self__cx, Option.Some(node.expression()), single_body_statement(node.body()))
+    }
+}
+
+pub fn Walker.at_if(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) {
+    if self__cx.cfg.use_sorbet_sigs {
+        // `(if cond then else)`.
+        let then = single_statement(node.statements())
+        self_.pair(self__cx, Option.Some(node.predicate()), then)
+        if (match node.subsequent() { .Some(s) => s.as_else_node(), .None => Option<prism.ElseNode>.None }) is .Some(els) {
+            self_.pair(self__cx, then, single_statement(els.statements()))
+        }
+    }
+}
+
+pub fn Walker.at_unless(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) {
+    if self__cx.cfg.use_sorbet_sigs {
+        // `(if cond else_body body)`.
+        let els = (match node.else_clause() { .Some(e) => single_statement(e.statements()), .None => Option<prism.Node>.None })
+        self_.pair(self__cx, Option.Some(node.predicate()), els)
+        self_.pair(self__cx, els, single_statement(node.statements()))
+    }
+}
+
+pub fn Walker.at_while(mut self_: Walker, self__cx: WalkerCx, node: prism.WhileNode) {
+    if self__cx.cfg.use_sorbet_sigs {
+        self_.pair(self__cx, Option.Some(node.predicate()), single_statement(node.statements()))
+    }
+}
+
+pub fn Walker.at_until(mut self_: Walker, self__cx: WalkerCx, node: prism.UntilNode) {
+    if self__cx.cfg.use_sorbet_sigs {
+        self_.pair(self__cx, Option.Some(node.predicate()), single_statement(node.statements()))
+    }
+}
+
+pub fn Walker.at_when(mut self_: Walker, self__cx: WalkerCx, node: prism.WhenNode) {
+    // `(when conds... body)`.
+    self_.pairs(self__cx, ({
+        let o36_: Vec<prism.Node> = []
+        for x37_ in node.conditions().iter() { o36_.push(x37_) }
+        for x37_ in rs.opt.list(single_statement(node.statements())) { o36_.push(x37_) }
+        o36_
+    }))
+}
+
+pub fn Walker.at_return(mut self_: Walker, self__cx: WalkerCx, node: prism.ReturnNode) {
+    if node.arguments() is .Some(args) { self_.pairs(self__cx, args.arguments().iter()) }
+}
+
+pub fn Walker.at_next(mut self_: Walker, self__cx: WalkerCx, node: prism.NextNode) {
+    if node.arguments() is .Some(args) { self_.pairs(self__cx, args.arguments().iter()) }
+}
+
+pub fn Walker.at_break(mut self_: Walker, self__cx: WalkerCx, node: prism.BreakNode) {
+    if node.arguments() is .Some(args) { self_.pairs(self__cx, args.arguments().iter()) }
+}
+
+pub fn Walker.at_range(mut self_: Walker, self__cx: WalkerCx, node: prism.RangeNode) {
+    // `(irange lhs rhs)`.
+    if self__cx.cfg.use_sorbet_sigs { self_.pair(self__cx, node.left(), node.right()) }
+}
+
+pub fn Walker.at_flip_flop(mut self_: Walker, self__cx: WalkerCx, node: prism.FlipFlopNode) {
+    // `(iflipflop lhs rhs)`.
+    if self__cx.cfg.use_sorbet_sigs { self_.pair(self__cx, node.left(), node.right()) }
+}
+
+pub fn Walker.at_for(mut self_: Walker, self__cx: WalkerCx, node: prism.ForNode) {
+    // `(for var iter body)`.
+    if self__cx.cfg.use_sorbet_sigs {
+        self_.pair(self__cx, Option.Some(node.collection()), single_statement(node.statements()))
+    }
+}
+
+pub fn Walker.at_begin(mut self_: Walker, self__cx: WalkerCx, node: prism.BeginNode) {
+    // Without a `rescue`, `(ensure body ensure_body)`.
+    if self__cx.cfg.use_sorbet_sigs && node.rescue_clause().is_none() && node.ensure_clause() is .Some(ensure) {
+        self_.pair(self__cx, single_statement(node.statements()), single_statement(ensure.statements()))
+    }
+}
+
+pub fn Walker.at_rescue(mut self_: Walker, self__cx: WalkerCx, node: prism.RescueNode) {
+    // `rescue a, b` is `(resbody (array a b) ...)`.
+    self_.pairs(self__cx, node.exceptions().iter())
+}

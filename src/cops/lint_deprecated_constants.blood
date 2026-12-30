@@ -1,0 +1,149 @@
+namespace rn.cops.lint_deprecated_constants
+
+pub const COP_NAME: str = "Lint/DeprecatedConstants"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintDeprecatedConstants), notes: "zero diffs: spec corpus, 5 repos src/default (default entries and a custom set), rubocop spec suite, -a/-A on the repos and the spec mini corpus; edge files (`::Const`, nested paths, casgn/op-assign/masgn/rescue/for targets, class/module names, pattern matching, `&.`, numblock/itblock, `{NIL:}`, `__ENCODING__`, heredocs, CRLF, BOM, Latin-1, Shift_JIS, binary) with default and custom entries (no Alternative, no DeprecatedVersion, neither, empty Alternative, Float/Integer/dotted versions, non-ASCII Alternative, overlapping A::B / A::B::C, inherit_mode override) at TargetRubyVersion 2.0, 2.3-2.6, 2.7, 3.0, 3.3, 3.4, 4.0, offenses and -a/-A; non-hash config, non-hash entries, non-string Alternative and non-numeric versions go to the bridge" }
+
+@derive(Copy)
+pub struct DeprecatedConstants {
+
+}
+
+/// One applicable entry: its alternative and its message.
+pub struct Entry {
+    alternative: Option<str>
+    /// `, deprecated since Ruby X` or empty.
+    deprecated_message: str
+}
+
+pub struct Configured {
+    /// The entries that apply at the target Ruby, by constant path.
+    entries: Map<str, Entry>
+}
+
+pub fn DeprecatedConstants.name(self_: DeprecatedConstants) -> str from {} { COP_NAME }
+
+pub fn DeprecatedConstants.configure(self_: DeprecatedConstants, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let entries: Map<str, Entry> = match cop_config.get("DeprecatedConstants") {
+        .None => Map.new()
+        .Some(rn.config.value.Value.Hash(h)) => (match read_entries(h, config.target_ruby_version()) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+        .Some(v) => return .Err("unsupported DeprecatedConstants ${v.inspect()}")
+    }
+    .Ok(rn.cops.ConfiguredCop.LintDeprecatedConstants(Box.new(Configured { entries })))
+}
+
+pub fn DeprecatedConstants.native_autocorrect(self_: DeprecatedConstants) -> bool { true }
+
+pub fn read_entries(h: Map<rn.config.value.Value, rn.config.value.Value>, target_ruby: f64) -> Result<Map<str, Entry>, str> {
+    let entries: Map<str, Entry> = Map.new()
+    for key in h.keys_view() {
+        let .Some(value) = h.get_view(key) else { continue }
+        // A string lookup never finds a non-string key.
+        let rn.config.value.Value.Str(key) = key else { continue }
+        let entry = match value {
+            rn.config.value.Value.Nil | rn.config.value.Value.Bool(false) => continue
+            rn.config.value.Value.Hash(e) => e
+            v => return .Err("unsupported entry ${key}: ${v.inspect()}")
+        }
+        let alternative = match rn.config.value.hget(entry, "Alternative") {
+            .None | .Some(rn.config.value.Value.Nil) => Option<str>.None
+            .Some(rn.config.value.Value.Str(s)) => Option.Some(s.clone())
+            .Some(v) => return .Err("unsupported Alternative ${v.inspect()}")
+        }
+        let (version, text) = match rn.config.value.hget(entry, "DeprecatedVersion") {
+            .None | .Some(rn.config.value.Value.Nil) => (0.0f64, Option<str>.None)
+            .Some(rn.config.value.Value.Str(s)) => ((match (match string_to_f(s) { .Some(v2_) => Result<f64, str>.Ok(v2_), .None => Result<f64, str>.Err("unsupported DeprecatedVersion ${rs.debug_str(s)}") }) { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) }), Option.Some(s.clone()))
+            .Some(rn.config.value.Value.Int(i)) => (i.to_f64(), Option.Some("${i}"))
+            .Some(rn.config.value.Value.Float(f)) => (f, Option.Some(rn.config.value.ruby_float_to_s(f)))
+            .Some(v) => return .Err("unsupported DeprecatedVersion ${v.inspect()}")
+        }
+        if target_ruby < version { continue }
+        let deprecated_message = ((match text { .Some(t) => Option.Some(", deprecated since Ruby ${t}"), .None => Option<str>.None }) ?? "")
+        let _ = entries.insert(key.clone(), Entry { alternative, deprecated_message })
+    }
+    .Ok(move entries)
+}
+
+/// `String#to_f` for versions made of digits and dots (`2.4`, `3`, `3.0.1`);
+/// `None` for anything else.
+pub fn string_to_f(s: str) -> Option<f64> {
+    let parts: Vec<str> = []
+    for p in rs.text.split(s, ".") {
+        if p.is_empty() || !rs.text.bytes(p).all({ b => rs.byte.is_ascii_digit(b) }) { return .None }
+        parts.push(p.to_owned())
+    }
+    if parts.is_empty() { return .None }
+    let num = if parts.len() > 1 { "${parts[0]}.${parts[1]}" } else { parts[0].clone() }
+    rs.res.ok(rs.text.parse_f64(num))
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if self_.entries.is_empty() { return [] }
+    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { source: file.source, entries: self_.entries })
+    v.check(v_cx, file.nodes())
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+    entries: view Map<str, Entry>
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Checker.on_const(mut self_: Checker, self__cx: CheckerCx, loc: prism.Location) { self_.on_const_range(self__cx, loc.start(), loc.end()) }
+
+pub fn Checker.on_const_range(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) {
+    let source = self__cx.source.text(begin, end)
+    let constant = (rs.text.strip_prefix(source, "::") ?? source)
+    let .Some(entry) = self__cx.entries.get_view(constant) else { return }
+    let message = match entry.alternative {
+        .Some(good) => "Use `${good}` instead of `${source}`${entry.deprecated_message}."
+        .None => "Do not use `${source}`${entry.deprecated_message}."
+    }
+    let edits = ((match entry.alternative { .Some(good) => Option<Vec<rn.offense.Edit>>.Some(({
+        [(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(good.clone()), replacement_json: Option<rn.offense.ReplacementJson>.None })]
+    })), .None => Option<Vec<rn.offense.Edit>>.None }) ?? [])
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message, begin, end, correctable: entry.alternative.is_some(), edits, ..rn.offense.Offense.default() })
+}
+
+/// Every Parser `const`, in walk order.
+pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, nodes: rn.cops.nodes.NodeIndex) {
+    for id in nodes.ids_of_any([prism.Kind.ConstantReadNode, prism.Kind.ImplicitNode, prism.Kind.ConstantPathNode, prism.Kind.SourceEncodingNode]) {
+        let node = nodes.node(id)
+        match nodes.kind(id) {
+            prism.Kind.ConstantReadNode => {
+                // The value of a `{NIL:}` shorthand pair is checked at
+                // its `ImplicitNode`.
+                if (match nodes.parent_node(id) { .Some(p) => p.as_implicit_node(), .None => Option<prism.ImplicitNode>.None }).is_none() { self_.on_const(self__cx, node.location()) }
+            }
+            prism.Kind.ImplicitNode => {
+                // The value of a `{NIL:}` shorthand pair: Parser's `const` is
+                // the label without its colon, where Prism's
+                // `ConstantReadNode` includes it.
+                if rs.opt.unwrap(node.as_implicit_node()).value().as_constant_read_node() is .Some(c) {
+                    let loc = c.location()
+                    self_.on_const_range(self__cx, loc.start(), loc.end() - 1)
+                }
+            }
+            prism.Kind.ConstantPathNode => {
+                // A constant-path write target is a `casgn`; its scope is
+                // still a `const`.
+                if !(match nodes.parent_node(id) { .Some(p) => is_write_target(p, node), .None => false }) { self_.on_const(self__cx, node.location()) }
+            }
+            _ => self_.on_const(self__cx, node.location())
+        }
+    }
+}
+
+/// Whether `node` is the `target` of the constant-path write `parent`.
+pub fn is_write_target(parent: prism.Node, node: prism.Node) -> bool {
+    let target = if parent.as_constant_path_write_node() is .Some(w) { w.target() } else if parent.as_constant_path_or_write_node() is .Some(w) { w.target() } else if parent.as_constant_path_and_write_node() is .Some(w) { w.target() } else if parent.as_constant_path_operator_write_node() is .Some(w) { w.target() } else { return false }
+    let (a, b) = (target.location(), node.location())
+    a.start() == b.start() && a.end() == b.end()
+}

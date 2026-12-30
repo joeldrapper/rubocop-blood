@@ -1,0 +1,649 @@
+namespace rn.cops.style_string_concatenation
+
+pub const COP_NAME: str = "Style/StringConcatenation"
+
+pub const MSG: str = "Prefer string interpolation to string concatenation."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleStringConcatenation), status: rn.cops.Status.Verified, notes: "0 diffs vs 1.92.3: copdiff/difftest (repos + full spec suite), -a/-A on repos and mini spec corpus; Mode aggressive/conservative on repos and an edge file (CRLF, Latin-1, binary, multibyte, &., blocks/numblock/itblock, heredocs, __FILE__, #{/#@ escaping, no-arg + NoMethodError) at 2.7, 3.4, parser_prism and parser_whitequark 3.4." }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct StringConcatenation {
+
+}
+
+pub fn StringConcatenation.name(self_: StringConcatenation) -> str from {} { COP_NAME }
+
+pub fn StringConcatenation.configure(self_: StringConcatenation, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config['Mode'].to_sym`: only `:conservative` is special; a
+    // value that is not a string goes to the bridge.
+    let conservative = match cop_config.str("Mode") {
+        .Some(mode) => mode == "conservative"
+        .None => return .Err("Mode is not a string".clone())
+    }
+    // `Offense#correction_safe` is `safe_autocorrect?` (`Safe: false` by
+    // default).
+    .Ok(rn.cops.ConfiguredCop.StyleStringConcatenation(Box.new(Configured { conservative, safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+}
+
+pub fn StringConcatenation.native_autocorrect(self_: StringConcatenation) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+    conservative: bool
+    safe: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let (c, c_cx) = (Checker { conservative: self_.conservative, values: ValueEncoding.of(file.source), utf8_external: utf8_external(), stack: [], locations: Set.new(), corrected: Set.new(), offenses: [] }, CheckerCx { file })
+    c.walk(c_cx, file.nodes())
+    let offenses = c.offenses
+    for o in mut offenses { o.correction_safe = self_.safe }
+    offenses
+}
+
+/// `Encoding.default_external` is UTF-8 (what `String#inspect` escapes).
+pub fn utf8_external() -> bool needs { std.sys.Env } {
+    ({
+        match (rn.source.encodings.Encoding.find("external")) {
+            .Ok(.Some(e)) if (e.name == "UTF-8") => true
+            _ => false
+        }
+    })
+}
+
+/// The encoding of upstream's string values: RuboCop re-encodes a source
+/// to UTF-8, except a binary one, whose strings keep their bytes.
+@derive(Copy, Eq)
+pub enum ValueEncoding {
+    Utf8
+    Binary
+    Transcoded
+}
+
+pub fn ValueEncoding.of(source: rn.source.SourceFile) -> ValueEncoding {
+    let enc = source.encoding()
+    if enc.is_binary() { ValueEncoding.Binary } else if enc.name == "UTF-8" { ValueEncoding.Utf8 } else { ValueEncoding.Transcoded }
+}
+
+/// What the cop needs of a topmost `+` send, computed when the traversal
+/// enters it.
+pub struct TopInfo {
+    range: (u64, u64)
+    heredoc: bool
+    /// `collect_parts` returned nil.
+    parts_nil: bool
+    first_is_str: bool
+    /// `replacement(parts)`, or `None` when a part is uncorrectable.
+    replacement: Option<Vec<u8>>
+}
+
+/// A `+` send on the traversal's path (its receiver or arguments are being
+/// visited).
+pub struct Entry {
+    range: (u64, u64)
+    /// Set for a topmost send whose chain has a string concatenation.
+    info: Option<TopInfo>
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    conservative: bool
+    values: ValueEncoding
+    utf8_external: bool
+    stack: Vec<Entry>
+    /// `current_offense_locations`.
+    locations: Set<(u64, u64)>
+    /// `@corrected_nodes`, by range.
+    corrected: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `plus_node?`: a `send` (not `csend`) of `+`.
+pub fn is_plus(call: prism.CallNode) -> bool {
+    call.name().as_slice() == b"+" && !call.is_safe_navigation()
+}
+
+/// A `+` send in Parser's sense that is not wrapped in a `block` node.
+pub fn is_chained_plus(node: prism.Node) -> bool {
+    (match node.as_call_node() { .Some(c) => is_plus(c) && rn.cops.util.shapes.literal_block(c).is_none(), .None => false })
+}
+
+/// `node.first_argument` (a block-pass is the last argument).
+pub fn first_argument(call: prism.CallNode) -> Option<prism.Node> {
+    (match (match call.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) { .Some(x1_) => Option.Some(x1_), .None => ({
+        (match call.block() { .Some(x0_) if (match x0_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x0_), _ => Option<prism.Node>.None })
+    }) })
+}
+
+pub fn parser_arg_count(call: prism.CallNode) -> u64 {
+    (match call.arguments() { .Some(a) => a.arguments().len(), .None => 0 }) + (if (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { 1u64 } else { 0u64 })
+}
+
+/// Visits the Parser children of a send: receiver, arguments, block-pass.
+pub fn send_children(call: prism.CallNode, f: (prism.Node) -> ()) {
+    if call.receiver() is .Some(r) { f(r) }
+    if call.arguments() is .Some(args) { for a in args.arguments().iter() { f(a) } }
+    if (match call.block() { .Some(x2_) if (match x2_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x2_), _ => Option<prism.Node>.None }) is .Some(b) { f(b) }
+}
+
+pub fn is_heredoc_opening(opening: Option<[u8]>) -> bool {
+    (match opening { .Some(o) => o.starts_with(b"<<"), .None => false })
+}
+
+/// `str_type?` on a Prism node.
+pub fn is_parser_str(node: prism.Node) -> bool {
+    if node.as_source_file_node().is_some() { return true }
+    let .Some(s) = node.as_string_node() else { return false }
+    let opening = (match s.opening_loc() { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None })
+    if is_heredoc_opening(opening) {
+        // Single-line heredocs are `str`, others `dstr`; either way the
+        // chain is exempt.
+        return true
+    }
+    let interpolating = match opening {
+        .Some(o) => !(o.starts_with(b"'") || o.starts_with(b"%q"))
+        .None => true
+    }
+    !splits_into_dstr(s.content_loc().as_slice(), interpolating)
+}
+
+/// Whether Parser splits a non-heredoc literal with this content into a
+/// `dstr` (one `str` per source line): a source newline followed by more
+/// content. A `\` line continuation of an interpolating literal is no
+/// newline; in a non-interpolating one the backslash stays and the newline
+/// counts.
+pub fn splits_into_dstr(content: [u8], interpolating: bool) -> bool {
+    let i: u64 = 0
+    while i < content.len() {
+        match content[i] {
+            '\\' => {
+                let next = rs.seq.get(content, i + 1)
+                if interpolating {
+                    i += 2
+                    if next == Option.Some('\r') && rs.seq.get(content, i) == Option.Some('\n') { i += 1 }
+                } else if match next {
+                    .Some('\n' | '\r') => true
+                    _ => false
+                } { i += 1 } else { i += 2 }
+                continue
+            }
+            '\n' if i + 1 < content.len() => return true
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+@derive(Copy, Default)
+pub struct HeredocFinder {
+    f0: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn HeredocFinder.visit(mut self_: HeredocFinder, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn HeredocFinder.visit_direct(mut self_: HeredocFinder, node: prism.Node) {
+    match node.kind() {
+        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
+        .InterpolatedStringNode => self_.visit_interpolated_string_node(rs.opt.unwrap(node.as_interpolated_string_node()))
+        .XStringNode => self_.visit_x_string_node(rs.opt.unwrap(node.as_x_string_node()))
+        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(rs.opt.unwrap(node.as_interpolated_x_string_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn HeredocFinder.visit_below(mut self_: HeredocFinder, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn HeredocFinder.visit_string_node(mut self_: HeredocFinder, node: prism.StringNode) {
+    if is_heredoc_opening((match node.opening_loc() { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None })) { self_.f0 = true }
+}
+
+pub fn HeredocFinder.visit_interpolated_string_node(mut self_: HeredocFinder, node: prism.InterpolatedStringNode) {
+    if is_heredoc_opening((match node.opening_loc() { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None })) { self_.f0 = true }
+    self_.visit_below(node.as_node())
+}
+
+pub fn HeredocFinder.visit_x_string_node(mut self_: HeredocFinder, node: prism.XStringNode) {
+    if is_heredoc_opening(Option.Some(node.opening_loc().as_slice())) { self_.f0 = true }
+}
+
+pub fn HeredocFinder.visit_interpolated_x_string_node(mut self_: HeredocFinder, node: prism.InterpolatedXStringNode) {
+    if is_heredoc_opening(Option.Some(node.opening_loc().as_slice())) { self_.f0 = true }
+    self_.visit_below(node.as_node())
+}
+
+/// Counts Parser `block`/`numblock`/`itblock` nodes: Prism blocks and
+/// lambdas.
+@derive(Copy, Default)
+pub struct BlockCounter {
+    f0: u64
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn BlockCounter.visit(mut self_: BlockCounter, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn BlockCounter.visit_direct(mut self_: BlockCounter, node: prism.Node) {
+    match node.kind() {
+        .BlockNode => self_.visit_block_node(rs.opt.unwrap(node.as_block_node()))
+        .LambdaNode => self_.visit_lambda_node(rs.opt.unwrap(node.as_lambda_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn BlockCounter.visit_below(mut self_: BlockCounter, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn BlockCounter.visit_block_node(mut self_: BlockCounter, node: prism.BlockNode) {
+    self_.f0 += 1
+    self_.visit_below(node.as_node())
+}
+
+pub fn BlockCounter.visit_lambda_node(mut self_: BlockCounter, node: prism.LambdaNode) {
+    self_.f0 += 1
+    self_.visit_below(node.as_node())
+}
+
+/// `part.each_descendant(:any_block).any?`: the part's own block (when the
+/// part is a `block` node) does not count.
+pub fn has_descendant_block(part: prism.Node) -> bool {
+    let counter = BlockCounter.default()
+    counter.visit(part)
+    let own = if part.as_call_node() is .Some(c) { rn.cops.util.shapes.literal_block(c).is_some() } else if part.as_super_node() is .Some(s) {
+        (match s.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+    } else if part.as_forwarding_super_node() is .Some(s) { s.block().is_some() } else { part.as_lambda_node().is_some() }
+    counter.f0 > (if own { 1u64 } else { 0u64 })
+}
+
+/// `collect_parts` from the topmost send: `false` where upstream returns
+/// nil. The topmost send is a `send` even when it has a literal block (the
+/// block is its parent), so its receiver and argument are always split;
+/// below it, a call with a literal block is a `block` node, an opaque part.
+pub fn collect_top_parts(top: prism.CallNode, mut parts: Vec<u32>) -> bool {
+    if top.receiver() is .Some(r) { let _ = collect_parts(r, mut parts) }
+    match first_argument(top) {
+        .Some(a) => collect_parts(a, mut parts)
+        .None => false
+    }
+}
+
+/// `collect_parts` below the topmost send.
+pub fn collect_parts(node: prism.Node, mut parts: Vec<u32>) -> bool {
+    if is_chained_plus(node) {
+        collect_top_parts(rs.opt.unwrap(node.as_call_node()), mut parts)
+    } else {
+        parts.push(node.index())
+        true
+    }
+}
+
+/// `string_concatenation?` for the members of a chain (the topmost send and
+/// the `+` sends chained to it).
+pub fn chain_has_match(call: prism.CallNode) -> bool {
+    if string_concatenation(call) { return true }
+    let found: bool = false
+    send_children(call, { n => ({
+        if !found && is_chained_plus(n) { found = chain_has_match(rs.opt.unwrap(n.as_call_node())) }
+    }) })
+    found
+}
+
+/// `(send {str_type? :+ _} | {_ :+ str_type?})`.
+pub fn string_concatenation(call: prism.CallNode) -> bool {
+    if parser_arg_count(call) != 1 { return false }
+    (match call.receiver() { .Some(r) => is_parser_str(r), .None => false }) || (match first_argument(call) { .Some(a) => is_parser_str(a), .None => false })
+}
+
+/// `/\+\s*\n/`.
+pub fn plus_before_newline(src: [u8]) -> bool {
+    ({
+        let o4_ = false
+        let i8_: u64 = 0
+        for x9_ in src {
+            let x3_ = (i8_, x9_)
+            i8_ += 1
+            let (i, b) = x3_
+            if (({
+                b == '+' && ({
+                    let o6_ = false
+                    for q7_ in src[i + 1..] {
+                        let c = q7_
+                        if !(match c {
+                            ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
+                            _ => false
+                        }) { break }
+                        let x5_ = q7_
+                        let c = x5_
+                        if (c == '\n') {
+                            o6_ = true
+                            break
+                        }
+                    }
+                    o6_
+                })
+            })) {
+                o4_ = true
+                break
+            }
+        }
+        o4_
+    })
+}
+
+/// The old walk visited every call in preorder; a `+` send pushed an
+/// [`Entry`] while its receiver and arguments (not its literal block)
+/// were visited, and passed its topmost's index to a call that is its
+/// direct receiver or argument.
+pub fn Checker.walk(mut self_: Checker, self__cx: CheckerCx, nodes: rn.cops.nodes.NodeIndex) needs { rn.cops.Report } {
+    // Per entry of `self.stack`: the node's id, where the part of its
+    // subtree the entry covers ends, and its topmost's index.
+    let path: Vec<(u32, u32, u64)> = []
+    for (id, node) in nodes.calls() {
+        if !is_plus(node) { continue }
+        while (match rs.seq.last(path) { .Some((_, end, _)) => end <= id, .None => false }) {
+            path.try_pop()
+            let _ = self_.stack.try_pop()
+        }
+        // A direct child (receiver or argument) of the innermost `+`.
+        let parent_top = (match rs.seq.last(path) { .Some((p, _, top)) => rs.run({ () -> Option<u64> =>
+            let parent = (match nodes.parent(id) { .Some(t10_) => t10_, .None => return .None })
+            let direct = parent == p || (nodes.kind(parent) == prism.Kind.ArgumentsNode && nodes.parent(parent) == Option.Some(p))
+            (if direct { Option.Some(top) } else { Option<u64>.None })
+        }), .None => Option<u64>.None })
+        let block = rn.cops.util.shapes.literal_block(node)
+        let idx = self_.stack.len()
+        let top = match parent_top {
+            .Some(t) if block.is_none() => t
+            _ => idx
+        }
+        let info = (if (top == idx && chain_has_match(node)) { Option.Some(self_.top_info(self__cx, node)) } else { Option<TopInfo>.None })
+        let sub = nodes.subtree(id)
+        let end = if block.is_some() {
+            let blocks = nodes.ids_of(prism.Kind.BlockNode)
+            let from_ = rs.seq.partition_point(blocks, { b => b <= id })
+            rs.opt.unwrap(({
+                let o12_: Option<u32> = .None
+                for q13_ in blocks[from_..] {
+                    let b = q13_
+                    if !(b < sub.end) { break }
+                    let x11_ = q13_
+                    let b = x11_
+                    if (nodes.parent(b) == Option.Some(id)) {
+                        o12_ = .Some(x11_)
+                        break
+                    }
+                }
+                o12_
+            }))
+        } else { sub.end }
+        path.push((id, end, top))
+        self_.stack.push(Entry { range: rn.cops.util.shapes.send_range(node), info })
+        self_.on_send(self__cx, node, top)
+    }
+}
+
+pub fn Checker.multiline(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> bool {
+    let idx = self__cx.file.source.line_index()
+    idx.line_of(begin) != idx.line_of(end)
+}
+
+/// `Range#source` as Parser's buffer holds it.
+pub fn Checker.buffer(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, mut out: Vec<u8>) { self__cx.file.source.buffer_bytes(begin, end, mut out) }
+
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode, top: u64) needs { rn.cops.Report } {
+    if !string_concatenation(node) || self_.line_end_concatenation(self__cx, node) { return }
+    let (heredoc, parts_nil, first_is_str, range, replacement) = match self_.stack[top].info {
+        .Some(info) => (info.heredoc, info.parts_nil, info.first_is_str, info.range, info.replacement.clone())
+        .None => rs.panic<(bool, bool, bool, (u64, u64), Option<Vec<u8>>)>("the chain has a string concatenation")
+    }
+    if heredoc { return }
+    if self_.conservative {
+        if parts_nil {
+            self_.error(self__cx, node, "undefined method `first' for nil")
+            return
+        }
+        if !first_is_str { return }
+    }
+    let (begin, end) = range
+    if !self_.locations.insert((begin, end)) { return }
+    if !self__cx.file.enabled_lines(COP_NAME, begin, end) {
+        // The corrector block does not run.
+        self_.push(self__cx, begin, end, Option<Vec<rn.offense.Edit>>.None)
+        return
+    }
+    if parts_nil {
+        self_.error(self__cx, node, "undefined method `none?' for nil")
+        return
+    }
+    let edits = match replacement {
+        .Some(replacement) if !self_.corrected_ancestor(self__cx, top) => {
+            self_.corrected.insert((begin, end))
+            Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })])
+        }
+        _ => Option<Vec<rn.offense.Edit>>.None
+    }
+    self_.push(self__cx, begin, end, move edits)
+}
+
+pub fn Checker.push(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, move edits: Option<Vec<rn.offense.Edit>>) {
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, end, move edits))
+}
+
+pub fn Checker.error(self_: Checker, self__cx: CheckerCx, node: prism.CallNode, message: str) needs { rn.cops.Report } {
+    let (line, column) = self__cx.file.source.line_index().line_col(node.location().start())
+    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: message.clone() })
+}
+
+/// `corrected_ancestor?`: the `+` sends above the topmost one.
+pub fn Checker.corrected_ancestor(self_: Checker, self__cx: CheckerCx, top: u64) -> bool {
+    ({
+        let o15_ = false
+        for x14_ in self_.stack[..top] {
+            let e = x14_
+            if (self_.corrected.contains(e.range)) {
+                o15_ = true
+                break
+            }
+        }
+        o15_
+    })
+}
+
+pub fn Checker.line_end_concatenation(self_: Checker, self__cx: CheckerCx, node: prism.CallNode) -> bool {
+    if !(match node.receiver() { .Some(r) => is_parser_str(r), .None => false }) || !(match first_argument(node) { .Some(a) => is_parser_str(a), .None => false }) { return false }
+    let (begin, end) = rn.cops.util.shapes.send_range(node)
+    self_.multiline(self__cx, begin, end) && plus_before_newline(self__cx.file.source.raw[begin..end])
+}
+
+pub fn Checker.top_info(self_: Checker, self__cx: CheckerCx, top: prism.CallNode) -> TopInfo {
+    let range = rn.cops.util.shapes.send_range(top)
+    let finder = HeredocFinder.default()
+    send_children(top, { n => finder.visit(n) })
+    let info = TopInfo { range, heredoc: finder.f0, parts_nil: false, first_is_str: false, replacement: Option<Vec<u8>>.None }
+    if info.heredoc { return info }
+    let parts: Vec<u32> = []
+    if !collect_top_parts(top, mut parts) {
+        info.parts_nil = true
+        return info
+    }
+    // The parts are kept as node ids.
+    let tree = top.as_node().t
+    info.first_is_str = parts.len() > 0 && is_parser_str(tree.at(parts[0]))
+    let correctable = true
+    for id in parts {
+        let p = tree.at(id)
+        let loc = p.location()
+        if self_.multiline(self__cx, loc.start(), loc.end()) || has_descendant_block(p) {
+            correctable = false
+            break
+        }
+    }
+    if correctable {
+        info.replacement = Option<Vec<u8>>.Some(self_.replacement(self__cx, top.as_node(), parts))
+    }
+    info
+}
+
+pub fn Checker.replacement(self_: Checker, self__cx: CheckerCx, root: prism.Node, parts: [u32]) -> Vec<u8> {
+    let result: Vec<u8> = ['"']
+    let body_start = result.len()
+    for id in parts {
+        let adjusted: Vec<u8> = []
+        self_.adjust_str(self__cx, root.t.at(id), mut adjusted)
+        // `handle_quotes`
+        if adjusted == b"\"" { adjusted = b"\\\"".to_vec() }
+        // `interpolation_formed?`: the result so far ends with a `#`
+        // after an even number of backslashes.
+        if match (rs.seq.first(adjusted)) {
+            .Some('{' | '@' | '$') => true
+            _ => false
+        } && result.len() > body_start && rs.seq.last(result) == Option.Some('#') {
+            let backslashes = ({
+                let o20_: u64 = 0
+                let v23_ = result[body_start..result.len() - 1]
+                for i22_ in 0..v23_.len() {
+                    let q21_ = v23_[v23_.len() - 1 - i22_]
+                    let b = q21_
+                    if !(b == '\\') { break }
+                    let x19_ = q21_
+                    o20_ += 1
+                }
+                o20_
+            })
+            if backslashes % 2 == 0 {
+                let at = result.len() - 1
+                result.insert(at, '\\') catch { _ => rs.panic<()>("insert before the last byte") }
+            }
+        }
+        rs.bytes.extend(mut result, adjusted)
+    }
+    result.push('"')
+    result
+}
+
+/// `adjust_str`.
+pub fn Checker.adjust_str(self_: Checker, self__cx: CheckerCx, part: prism.Node, mut out: Vec<u8>) {
+    if part.as_string_node() is .Some(s) { self_.adjust_str_literal(self__cx, s, mut out) } else if part.as_interpolated_string_node() is .Some(d) {
+        for child in d.parts().iter() { self_.adjust_str(self__cx, child, mut out) }
+    } else if part.as_parentheses_node() is .Some(p) {
+        match p.body() {
+            .None => {}
+            .Some(body) => match body.as_statements_node() {
+                .Some(stmts) => {
+                    for child in stmts.body().iter() { self_.adjust_str(self__cx, child, mut out) }
+                }
+                .None => self_.adjust_str(self__cx, body, mut out)
+            }
+        }
+    } else if part.as_embedded_statements_node() is .Some(e) {
+        if e.statements() is .Some(stmts) {
+            for child in stmts.body().iter() { self_.adjust_str(self__cx, child, mut out) }
+        }
+    } else if part.as_embedded_variable_node() is .Some(v) { self_.adjust_str(self__cx, v.variable(), mut out) } else {
+        // Includes `__FILE__` (`file_keyword?`: its parent is never a
+        // `dstr`).
+        self_.interpolate(self__cx, part, mut out)
+    }
+}
+
+/// `"\#{#{part.source}}"`.
+pub fn Checker.interpolate(self_: Checker, self__cx: CheckerCx, part: prism.Node, mut out: Vec<u8>) {
+    let loc = part.location()
+    rs.bytes.extend(mut out, b"#{")
+    self_.buffer(self__cx, loc.start(), loc.end(), mut out)
+    out.push('}')
+}
+
+/// `adjust_str_literal` for a `StringNode`.
+pub fn Checker.adjust_str_literal(self_: Checker, self__cx: CheckerCx, s: prism.StringNode, mut out: Vec<u8>) {
+    let content = s.content_loc()
+    let (begin, end) = (content.start(), content.end())
+    match (match s.opening_loc() { .Some(o) => rs.seq.first(o.as_slice()), .None => Option<u8>.None }) {
+        .Some('\'') => {
+            // `part.value.gsub(/(\\|"|#\{|#@|#\$)/, '\\\\\&')`
+            let text: Vec<u8> = []
+            self_.buffer(self__cx, begin, end, mut text)
+            let value = single_quoted_value(text)
+            let i24_: u64 = 0
+            for x25_ in value {
+                let (i, b) = (i24_, x25_)
+                i24_ += 1
+                let escape = match b {
+                    '\\' | '"' => true
+                    '#' => match (rs.seq.get(value, i + 1)) {
+                        .Some('{' | '@' | '$') => true
+                        _ => false
+                    }
+                    _ => false
+                }
+                if escape { out.push('\\') }
+                out.push(b)
+            }
+        }
+        .Some('"') => self_.buffer(self__cx, begin, end, mut out)
+        _ => {
+            let value = s.unescaped()
+            match self_.values {
+                ValueEncoding.Binary => rn.cops.style_string_concatenation.ruby_inspect.binary(value, mut out)
+                ValueEncoding.Utf8 => rn.cops.style_string_concatenation.ruby_inspect.utf8(value, self_.utf8_external, mut out)
+                ValueEncoding.Transcoded => {
+                    if rs.bytes.is_ascii(value) || rs.seq.contains(content.as_slice(), '\\') {
+                        rn.cops.style_string_concatenation.ruby_inspect.utf8(value, self_.utf8_external, mut out)
+                    } else {
+                        // The value is the content, decoded.
+                        let text: Vec<u8> = []
+                        self_.buffer(self__cx, begin, end, mut text)
+                        rn.cops.style_string_concatenation.ruby_inspect.utf8(text, self_.utf8_external, mut out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The value of a single-quoted literal from its content: `\\` and `\'`
+/// lose their backslash.
+pub fn single_quoted_value(content: [u8]) -> Vec<u8> {
+    let value = Vec.with_capacity(content.len())
+    let i: u64 = 0
+    while i < content.len() {
+        if content[i] == '\\' && match (rs.seq.get(content, i + 1)) {
+            .Some('\\' | '\'') => true
+            _ => false
+        } {
+            value.push(content[i + 1])
+            i += 2
+        } else {
+            value.push(content[i])
+            i += 1
+        }
+    }
+    value
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }

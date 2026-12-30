@@ -1,0 +1,107 @@
+namespace rn.cops.layout_space_inside_string_interpolation
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutSpaceInsideStringInterpolation), status: rn.cops.Status.Verified, notes: "Uses `SurroundingSpace`/`SpaceCorrector` (`src/cops/mixins`); both styles and autocorrect (-a/-A) diffed.", ..rn.cops.Cop.BRIDGE }
+
+pub const COP_NAME: str = "Layout/SpaceInsideStringInterpolation"
+
+pub const MSG: str = "%<command>s space inside string interpolation."
+
+/// The native-cop hook.
+@derive(Copy)
+pub struct SpaceInsideStringInterpolation {
+
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    NoSpace
+    Space
+}
+
+@derive(Copy)
+pub struct Cfg {
+    style: Style
+}
+
+pub fn SpaceInsideStringInterpolation.name(self_: SpaceInsideStringInterpolation) -> str from {} { COP_NAME }
+
+pub fn SpaceInsideStringInterpolation.configure(self_: SpaceInsideStringInterpolation, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigurableEnforcedStyle#style` raises on anything else; the
+    // bridge reproduces that.
+    let style = match cop_config.str("EnforcedStyle") {
+        .Some("no_space") => Style.NoSpace
+        .Some("space") => Style.Space
+        other => return .Err("EnforcedStyle ${rs.debug_any(other)}")
+    }
+    .Ok(rn.cops.ConfiguredCop.LayoutSpaceInsideStringInterpolationCfg(Box.new(Cfg { style })))
+}
+
+pub fn SpaceInsideStringInterpolation.native_autocorrect(self_: SpaceInsideStringInterpolation) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
+    let (ss, ss_cx): (rn.cops.mixins.surrounding_space.SurroundingSpace<(u64, u64)>, rn.cops.mixins.surrounding_space.SurroundingSpaceCx<(u64, u64)>) = rn.cops.mixins.surrounding_space.SurroundingSpace.new(file, COP_NAME, rn.offense.Severity.Convention)
+    let (v, v_cx) = (Checker { style: self_.style, ss: move ss, ss_cx, failed: false }, CheckerCx { file })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.InterpolatedStringNode, prism.Kind.InterpolatedXStringNode, prism.Kind.InterpolatedSymbolNode, prism.Kind.InterpolatedRegularExpressionNode, prism.Kind.InterpolatedMatchLastLineNode]) {
+        let node = nodes.node(id)
+        let parts = if node.as_interpolated_string_node() is .Some(n) { n.parts() } else if node.as_interpolated_x_string_node() is .Some(n) { n.parts() } else if node.as_interpolated_symbol_node() is .Some(n) { n.parts() } else if node.as_interpolated_regular_expression_node() is .Some(n) { n.parts() } else if node.as_interpolated_match_last_line_node() is .Some(n) { n.parts() } else { continue }
+        v.on_parts(v_cx, parts)
+    }
+    v.ss.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    style: Style
+    ss_cx: rn.cops.mixins.surrounding_space.SurroundingSpaceCx<(u64, u64)>
+    ss: rn.cops.mixins.surrounding_space.SurroundingSpace<(u64, u64)>
+    /// A corrector raised (a `ClobberingError` upstream; not expected
+    /// here): upstream's investigation of the file stops there.
+    failed: bool
+}
+
+/// `on_node_with_interpolations`: every `begin` child.
+pub fn Checker.on_parts(mut self_: Checker, self__cx: CheckerCx, parts: prism.NodeList) needs { rn.tokens.lex.Lexer } {
+    for part in parts.iter() {
+        if self_.failed { return }
+        if part.as_embedded_statements_node() is .Some(e) {
+            let begin = e.opening_loc().start()
+            let end = e.closing_loc().end()
+            self_.on_interpolation(self__cx, begin, end)
+        }
+    }
+}
+
+pub fn Checker.on_interpolation(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) needs { rn.tokens.lex.Lexer } {
+    let file = self__cx.file
+    let idx = file.source.line_index()
+    // `begin_node.multiline?`
+    if idx.line_of(begin) != idx.line_of(end) { return }
+    let tokens = file.tokens()
+    // `delimiters(begin_node)`
+    let (.Some(li), .Some(ri)) = (tokens.first_index_of(begin), tokens.last_index_of(end)) else { return }
+    let left: rn.tokens.Token = tokens.sorted_at(li)
+    let right: rn.tokens.Token = tokens.sorted_at(ri)
+    let within = tokens.within(begin, end)
+    if rn.cops.mixins.surrounding_space.empty_brackets(within, left, right) { return }
+    let src: [u8] = file.source.raw
+    let node = (begin, end)
+    let result = match self_.style {
+        Style.NoSpace => {
+            self_.ss.no_space_offenses(self_.ss_cx, node, Option.Some(left), Option.Some(right), MSG, false, false, { x2_ => on_interpolation_ac(src, left, right, mut x2_) })
+        }
+        Style.Space => {
+            self_.ss.space_offenses(self_.ss_cx, node, Option.Some(left), Option.Some(right), MSG, false, false, { x4_ => on_interpolation_ac3_(src, left, right, mut x4_) })
+        }
+    }
+    if result.is_err() { self_.failed = true }
+}
+
+pub fn on_interpolation_ac(src: [u8], left: rn.tokens.Token, right: rn.tokens.Token, mut c: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> { rn.cops.mixins.surrounding_space.remove_space(src, mut c, left, right) }
+
+pub fn on_interpolation_ac3_(src: [u8], left: rn.tokens.Token, right: rn.tokens.Token, mut c: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> { rn.cops.mixins.surrounding_space.add_space(src, mut c, left, right) }

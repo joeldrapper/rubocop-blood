@@ -1,0 +1,466 @@
+namespace rn.cops.style_comparable_clamp
+
+pub const COP_NAME: str = "Style/ComparableClamp"
+
+pub const MSG_MIN_MAX: str = "Use `Comparable#clamp` instead."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleComparableClamp), notes: "0 diffs (offenses, -a, -A): spec corpus, real-world corpus, rubocop spec suite, minicorpus; edge files (all 8 min/max nestings and non-matches, `&.`, blocks/numblock/`it`, operator assignment, 8 if/elsif orders, ternary/unless/nested-if NoMethodError shapes, parenthesized receivers, heredocs, `__END__`, directives, CRLF, BOM, ISO-8859-1, Shift_JIS, `# encoding: binary` messages) at 2.3 (no offenses), 2.4, 2.7, 3.3 (both engines) and 3.4. IndentationWidth/Layout Width: ints, floats, negatives, NaN/Inf, bignum, strings, symbols, true, arrays, hashes, nil, false natively (upstream's String#* exceptions reproduced); widths over 65536 or floats beyond long go to the bridge." }
+
+@derive(Copy)
+pub struct ComparableClamp {
+
+}
+
+pub struct Configured {
+    width: Width
+}
+
+/// `SPACE * configured_indentation_width`: a width, or the exception
+/// `String#*` raises for it (class, message).
+@derive(Eq)
+pub enum Width {
+    Spaces(u64)
+    Raise(view str, str)
+}
+
+/// Widths past this go to the bridge: Ruby would build (or fail to
+/// allocate) a string that large.
+pub const MAX_WIDTH: u64 = 1 << 16
+
+/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`,
+/// then `' ' * width` (`NUM2LONG`).
+pub fn configured_indentation_width(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<Width, str> {
+    let iw = config.for_cop("Layout/IndentationWidth")
+    let v = ({
+        let o1_: Option<view rn.config.value.Value> = .None
+        for x0_ in ({
+            let o2_: Vec<rn.config.value.Value> = []
+            for y4_ in [cop_config.get("IndentationWidth"), (match iw { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })] {
+                if y4_ is .Some(x3_) { o2_.push(x3_.to_owned()) }
+            }
+            o2_
+        }) {
+            let v = x0_
+            if (!match v {
+                rn.config.value.Value.Nil | rn.config.value.Value.Bool(false) => true
+                _ => false
+            }) {
+                o1_ = .Some(x0_)
+                break
+            }
+        }
+        o1_
+    })
+    let .Some(v) = v else { return .Ok(Width.Spaces(2)) }
+    match v {
+        rn.config.value.Value.Int(i) if i < 0 => configured_indentation_width_negative()
+        rn.config.value.Value.Int(i) if fits_width(i) => .Ok(Width.Spaces(i.to_u64()))
+        rn.config.value.Value.BigInt(_) => .Ok(Width.Raise("RangeError", "bignum too big to convert into `long'"))
+        rn.config.value.Value.Float(f) if f.is_nan() => .Ok(Width.Raise("RangeError", "float NaN out of range of integer"))
+        rn.config.value.Value.Float(f) if f.is_infinite() => .Ok(Width.Raise("RangeError", "float ${if f < 0.0 { "-" } else { "" }}Inf out of range of integer"))
+        rn.config.value.Value.Float(f) if f <= -1.0 && f > -9.0e18 => configured_indentation_width_negative()
+        rn.config.value.Value.Float(f) if fits_float(f) => { .Ok(Width.Spaces(f.trunc().to_u64())) }
+        rn.config.value.Value.Str(_) => configured_indentation_width_type_error("String")
+        rn.config.value.Value.Sym(_) => configured_indentation_width_type_error("Symbol")
+        rn.config.value.Value.Bool(true) => configured_indentation_width_type_error("true")
+        rn.config.value.Value.Array(_) => configured_indentation_width_type_error("Array")
+        rn.config.value.Value.Hash(_) => configured_indentation_width_type_error("Hash")
+        rn.config.value.Value.Regexp(_) => configured_indentation_width_type_error("Regexp")
+        other => .Err("unsupported indentation width ${other.to_s()}")
+    }
+}
+
+pub fn ComparableClamp.name(self_: ComparableClamp) -> str from {} { COP_NAME }
+
+pub fn ComparableClamp.configure(self_: ComparableClamp, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleComparableClamp(Box.new(Configured { width: (match configured_indentation_width(cop_config, config) { .Ok(t5_) => t5_, .Err(e_) => return .Err(e_) }) })))
+}
+
+pub fn ComparableClamp.native_autocorrect(self_: ComparableClamp) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let enc = file.source.encoding()
+    let (w, w_cx) = (Walker { whitequark, eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, legacy_static_regexp: whitequark && file.config.target_ruby_version() < 3.3, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), stale_heredoc_hash: false, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, offenses: [] }, WalkerCx { file, width: self_.width })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.CallNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallOperatorWriteNode]) { w.on_node(w_cx, nodes.node(id)) }
+    w.offenses
+}
+
+/// A Parser child of an `if`: nil, one node, or an implicit `begin` of
+/// several statements.
+pub enum Child {
+    Nil
+    One(prism.Node)
+    Begin(Vec<prism.Node>)
+}
+
+pub fn Child.of(stmts: Option<prism.StatementsNode>) -> Child {
+    let .Some(s) = stmts else { return Child.Nil }
+    let body: Vec<prism.Node> = ({
+        let o7_: Vec<prism.Node> = []
+        for x6_ in s.body().iter() { o7_.push(x6_) }
+        o7_
+    })
+    match body.len() {
+        0 => Child.Nil
+        1 => Child.One(rs.opt.unwrap(({
+            let o9_: Option<prism.Node> = .None
+            for x8_ in body {
+                o9_ = .Some(x8_)
+                break
+            }
+            o9_
+        })))
+        _ => Child.Begin(move body)
+    }
+}
+
+pub fn Child.range(self_: Child) -> Option<(u64, u64)> {
+    match self_ {
+        Child.Nil => .None
+        Child.One(n) => .Some((n.location().start(), n.location().end()))
+        Child.Begin(v) => .Some((v[0].location().start(), v[v.len() - 1].location().end()))
+    }
+}
+
+/// A Parser `if` node made from a Prism IfNode or UnlessNode.
+pub struct PIf {
+    node: prism.Node
+    cond: prism.Node
+    /// Parser `children[1]` and `children[2]`.
+    c1: Child
+    c2: Child
+    ternary: bool
+    unless: bool
+    elsif: bool
+    /// `loc.else` exists.
+    has_else: bool
+}
+
+pub fn pif(node: prism.Node) -> Option<PIf> {
+    if node.as_if_node() is .Some(n) { return .Some(from_if(n)) }
+    (match node.as_unless_node() { .Some(n) => Option.Some(from_unless(n)), .None => Option<PIf>.None })
+}
+
+pub fn from_if(n: prism.IfNode) -> PIf {
+    let kw = n.if_keyword_loc()
+    let (c2, has_else) = match n.subsequent() {
+        .None => (Child.Nil, false)
+        .Some(s) => match s.as_else_node() {
+            .Some(e) => (Child.of(e.statements()), true)
+            .None => (Child.One(s), true)
+        }
+    }
+    PIf { node: n.as_node(), cond: n.predicate(), c1: Child.of(n.statements()), c2, ternary: kw.is_none(), unless: false, elsif: (match kw { .Some(k) => k.as_slice() == b"elsif", .None => false }), has_else }
+}
+
+fn fits_float(f: f64) -> bool { f > -1.0 && f.trunc() <= MAX_WIDTH.to_f64() }
+
+fn fits_width(i: i64) -> bool { i >= 0 && i.to_u64() <= MAX_WIDTH }
+
+pub fn from_unless(n: prism.UnlessNode) -> PIf {
+    let else_clause = n.else_clause()
+    PIf { node: n.as_node(), cond: n.predicate(), has_else: else_clause.is_some(), c1: (match else_clause { .Some(e) => Child.of(e.statements()), .None => Child.Nil }), c2: Child.of(n.statements()), ternary: false, unless: true, elsif: false }
+}
+
+/// rubocop-ast's `IfNode#branches` (`if_branch`/`else_branch` are
+/// normalized for `unless`).
+pub fn PIf.into_branches(move self_: PIf) -> Vec<Child> {
+    let PIf { unless, ternary, has_else, c1, c2, node, cond, elsif } = move self_
+    let (if_branch, else_branch) = if unless { (move c2, move c1) } else { (move c1, move c2) }
+    if ternary { return [if_branch, else_branch] }
+    if !has_else { return [if_branch] }
+    let v: Vec<Child> = [if_branch]
+    match else_branch {
+        Child.One(n) if (match n.as_if_node() { .Some(i) => is_elsif(i), .None => false }) => { rs.seq.extend(mut v, rs.opt.unwrap(pif(n)).into_branches()) }
+        other => v.push(move other)
+    }
+    v
+}
+
+/// End of the Parser expression of an `elsif` (`condition_map`, no
+/// `end` token): the else branch, else keyword, body or condition.
+pub fn PIf.elsif_end(n: prism.IfNode) -> u64 {
+    match n.subsequent() {
+        .Some(s) => match s.as_else_node() {
+            .Some(e) => match Child.of(e.statements()).range() {
+                .Some((_, end)) => end
+                .None => e.else_keyword_loc().end()
+            }
+            .None => match s.as_if_node() {
+                .Some(i) => PIf.elsif_end(i)
+                .None => s.location().end()
+            }
+        }
+        .None => match Child.of(n.statements()).range() {
+            .Some((_, end)) => end
+            .None => match n.then_keyword_loc() {
+                .Some(t) => t.end()
+                .None => n.predicate().location().end()
+            }
+        }
+    }
+}
+
+pub fn is_elsif(n: prism.IfNode) -> bool {
+    (match n.if_keyword_loc() { .Some(k) => k.as_slice() == b"elsif", .None => false })
+}
+
+/// A Parser `(send recv op arg)` with `op` `<` or `>`.
+@derive(Copy)
+pub struct Cmp {
+    recv: prism.Node
+    less: bool
+    arg: prism.Node
+}
+
+pub fn cmp(node: prism.Node) -> Option<Cmp> {
+    let call = (match node.as_call_node() { .Some(t10_) => t10_, .None => return .None })
+    if call.is_safe_navigation() || rn.cops.util.shapes.literal_block(call).is_some() { return .None }
+    let less = match call.name().as_slice() {
+        k11_ if k11_ == b"<" => true
+        k12_ if k12_ == b">" => false
+        _ => return .None
+    }
+    let recv = (match call.receiver() { .Some(t13_) => t13_, .None => return .None })
+    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    if args.len() != 1 { return .None }
+    .Some(Cmp { recv, less, arg: rs.opt.unwrap(({
+        let o15_: Option<prism.Node> = .None
+        for x14_ in args {
+            o15_ = .Some(x14_)
+            break
+        }
+        o15_
+    })) })
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+    width: view Width
+}
+
+pub struct Walker {
+    whitequark: bool
+    eq: rn.cops.util.parser_eq.ParserEq
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Walker.sx(self_: Walker, self__cx: WalkerCx, n: prism.Node) -> Vec<u8> needs { std.sys.Env } { self_.eq.sexp(n) }
+
+pub fn Walker.sx_child(self_: Walker, self__cx: WalkerCx, c: Child) -> Vec<u8> needs { std.sys.Env } {
+    match c {
+        Child.Nil => b"nil".to_vec()
+        Child.One(n) => self_.sx(self__cx, n)
+        Child.Begin(v) => {
+            let out = b"(begin".to_vec()
+            for n in v {
+                out.push(' ')
+                rs.bytes.extend(mut out, self_.sx(self__cx, n))
+            }
+            out.push(')')
+            out
+        }
+    }
+}
+
+/// The (x, bound) readings of a comparison as a minimum check
+/// (`x < min`, `min > x`) or a maximum check (`max < x`, `x > max`).
+pub fn Walker.readings(c: Cmp, min: bool) -> (prism.Node, prism.Node) {
+    // (x, bound)
+    if c.less == min { (c.recv, c.arg) } else { (c.arg, c.recv) }
+}
+
+/// `if_elsif_else_condition?`.
+pub fn Walker.matches(self_: Walker, self__cx: WalkerCx, outer: PIf) -> bool needs { std.sys.Env } {
+    let .Some(c1) = cmp(outer.cond) else { return false }
+    let Child.One(inner) = outer.c2 else { return false }
+    let .Some(inner) = pif(inner) else { return false }
+    let .Some(c2) = cmp(inner.cond) else { return false }
+    let a = self_.sx_child(self__cx, outer.c1)
+    let b = self_.sx_child(self__cx, inner.c1)
+    let x3 = self_.sx_child(self__cx, inner.c2)
+    ({
+        let o17_ = false
+        for x16_ in [true, false] {
+            let first_min = x16_
+            if (({
+                let (x1, v1) = Walker.readings(c1, first_min)
+                let (x2, v2) = Walker.readings(c2, !first_min)
+                let x = self_.sx(self__cx, x1)
+                self_.sx(self__cx, v1) == a && self_.sx(self__cx, v2) == b && self_.sx(self__cx, x2) == x && x3 == x
+            })) {
+                o17_ = true
+                break
+            }
+        }
+        o17_
+    })
+}
+
+pub fn Walker.text(self_: Walker, self__cx: WalkerCx, a18_: (u64, u64)) -> Vec<u8> {
+    let (b, e) = a18_
+    let out: Vec<u8> = []
+    self__cx.file.source.buffer_bytes(b, e, mut out)
+    out
+}
+
+pub fn Walker.node_range(n: prism.Node) -> (u64, u64) { (n.location().start(), n.location().end()) }
+
+/// `parenthesize_if_needed`.
+pub fn Walker.needs_parens(self_: Walker, self__cx: WalkerCx, c: Child) -> bool {
+    let Child.One(n) = c else { return false }
+    if n.as_and_node().is_some() || n.as_or_node().is_some() || n.as_if_node().is_some() || n.as_unless_node().is_some() || n.as_range_node().is_some() || is_assignment(n) { return true }
+    let .Some(call) = n.as_call_node() else { return false }
+    if call.is_safe_navigation() || rn.cops.util.shapes.literal_block(call).is_some() { return false }
+    if self_.whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return false }
+    rn.cops.util.nil_methods.operator_method(call.name().as_slice())
+}
+
+pub fn Walker.on_if(mut self_: Walker, self__cx: WalkerCx, move outer: PIf) needs { rn.cops.Report, std.sys.Env } {
+    if !self_.matches(self__cx, outer) { return }
+    let begin = outer.node.location().start()
+    let elsif = outer.elsif
+    let end = if elsif { PIf.elsif_end(rs.opt.unwrap(outer.node.as_if_node())) } else { outer.node.location().end() }
+    let c = rs.opt.unwrap(cmp(outer.cond))
+    let (lhs_range, rhs_range, less) = (Walker.node_range(c.recv), Walker.node_range(c.arg), c.less)
+    let branches = outer.into_branches()
+    let .Some(else_range) = on_if_get(branches, 2) else {
+        let (line, column) = self__cx.file.source.line_index().line_col(begin)
+        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `source' for nil" })
+        return
+    }
+    let (.Some(if_range), .Some(elsif_range)) = (on_if_get(branches, 0), on_if_get(branches, 1)) else {
+        // Unreachable for a match: both are bound comparison operands.
+        return
+    }
+    let else_src = self_.text(self__cx, else_range)
+    let lhs = self_.text(self__cx, lhs_range)
+    let rhs = self_.text(self__cx, rhs_range)
+    let min_condition = (lhs == else_src && less) || (rhs == else_src && !less)
+    let (min, max) = if min_condition {
+        (self_.text(self__cx, if_range), self_.text(self__cx, elsif_range))
+    } else {
+        (self_.text(self__cx, elsif_range), self_.text(self__cx, if_range))
+    }
+    let prefer: Vec<u8> = []
+    if self_.needs_parens(self__cx, branches[2]) {
+        prefer.push('(')
+        rs.bytes.extend(mut prefer, else_src)
+        prefer.push(')')
+    } else { rs.bytes.extend(mut prefer, else_src) }
+    rs.bytes.extend(mut prefer, b".clamp(")
+    rs.bytes.extend(mut prefer, min)
+    rs.bytes.extend(mut prefer, b", ")
+    rs.bytes.extend(mut prefer, max)
+    prefer.push(')')
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    let corrector = rn.corrector.Corrector.new(self__cx.file.source.raw.len())
+    let ok = if elsif {
+        let width = match self__cx.width {
+            Width.Spaces(w) => w
+            Width.Raise(class, message) => {
+                if self__cx.file.enabled_lines(COP_NAME, begin, end) {
+                    let (line, column) = self__cx.file.source.line_index().line_col(begin)
+                    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: class.to_owned(), message: message.clone() })
+                    return
+                }
+                0
+            }
+        }
+        let (_, column) = self__cx.file.source.line_index().line_col(begin)
+        let text: Vec<u8> = Vec.filled((column + width), ' ')
+        rs.bytes.extend(mut text, prefer)
+        corrector.insert_before(begin, end, b"else\n".to_vec()).is_ok() && corrector.replace(begin, end, text).is_ok()
+    } else { corrector.replace(begin, end, prefer.clone()).is_ok() }
+    // `format(MSG, prefer:)`: a binary string when `prefer` quotes
+    // non-ASCII bytes of a `# encoding: binary` source.
+    let message = b"Use `".to_vec()
+    rs.bytes.extend(mut message, prefer)
+    rs.bytes.extend(mut message, b"` instead of `if/elsif/else`.")
+    let message = rn.source.Quote.of_bytes(message, self__cx.file.source.encoding().is_binary())
+    let message_state = message.state(rn.rstring.State.FORMATTED_BINARY)
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.text, message_state, begin, end, correctable: true, corrector: (if ok { Option.Some(corrector) } else { Option<rn.corrector.Corrector>.None }), ..rn.offense.Offense.default() })
+}
+
+/// `on_send` for the read `send` of an attribute operator assignment.
+pub fn Walker.on_write_read(mut self_: Walker, self__cx: WalkerCx, name: [u8], safe_nav: bool, recv: Option<prism.Node>, selector: Option<prism.Location>) {
+    let (.Some(r), .Some(sel)) = (recv, selector) else { return }
+    let range = (r.location().start(), sel.end())
+    self_.on_send(self__cx, name, safe_nav, true, recv, range)
+}
+
+/// `on_send` for a Parser `send`: `name` called on `recv` (without
+/// arguments when `no_args`), spanning `range`.
+pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, name: [u8], safe_nav: bool, no_args: bool, recv: Option<prism.Node>, a21_: (u64, u64)) {
+    let (begin, end) = a21_
+    let inner_name: [u8] = match name {
+        k22_ if k22_ == b"min" => b"max"
+        k23_ if k23_ == b"max" => b"min"
+        _ => return
+    }
+    if safe_nav || !no_args { return }
+    let .Some(recv) = recv else { return }
+    let .Some(arr) = recv.as_array_node() else { return }
+    let elems: Vec<prism.Node> = ({
+        let o25_: Vec<prism.Node> = []
+        for x24_ in arr.elements().iter() { o25_.push(x24_) }
+        o25_
+    })
+    if elems.len() != 2 { return }
+    if !(on_send_is_inner(inner_name, elems[0]) || on_send_is_inner(inner_name, elems[1])) { return }
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG_MIN_MAX.clone(), begin, end, ..rn.offense.Offense.default() })
+}
+
+/// rubocop-ast's `assignment?`: `lvasgn ivasgn cvasgn gvasgn casgn masgn
+/// op_asgn or_asgn and_asgn`.
+pub fn is_assignment(n: prism.Node) -> bool {
+    match n {
+        k28_ if (k28_.kind() == prism.Kind.LocalVariableWriteNode || k28_.kind() == prism.Kind.InstanceVariableWriteNode || k28_.kind() == prism.Kind.ClassVariableWriteNode || k28_.kind() == prism.Kind.GlobalVariableWriteNode || k28_.kind() == prism.Kind.ConstantWriteNode || k28_.kind() == prism.Kind.ConstantPathWriteNode || k28_.kind() == prism.Kind.MultiWriteNode || k28_.kind() == prism.Kind.LocalVariableOperatorWriteNode || k28_.kind() == prism.Kind.InstanceVariableOperatorWriteNode || k28_.kind() == prism.Kind.ClassVariableOperatorWriteNode || k28_.kind() == prism.Kind.GlobalVariableOperatorWriteNode || k28_.kind() == prism.Kind.ConstantOperatorWriteNode || k28_.kind() == prism.Kind.ConstantPathOperatorWriteNode || k28_.kind() == prism.Kind.CallOperatorWriteNode || k28_.kind() == prism.Kind.IndexOperatorWriteNode || k28_.kind() == prism.Kind.LocalVariableOrWriteNode || k28_.kind() == prism.Kind.InstanceVariableOrWriteNode || k28_.kind() == prism.Kind.ClassVariableOrWriteNode || k28_.kind() == prism.Kind.GlobalVariableOrWriteNode || k28_.kind() == prism.Kind.ConstantOrWriteNode || k28_.kind() == prism.Kind.ConstantPathOrWriteNode || k28_.kind() == prism.Kind.CallOrWriteNode || k28_.kind() == prism.Kind.IndexOrWriteNode || k28_.kind() == prism.Kind.LocalVariableAndWriteNode || k28_.kind() == prism.Kind.InstanceVariableAndWriteNode || k28_.kind() == prism.Kind.ClassVariableAndWriteNode || k28_.kind() == prism.Kind.GlobalVariableAndWriteNode || k28_.kind() == prism.Kind.ConstantAndWriteNode || k28_.kind() == prism.Kind.ConstantPathAndWriteNode || k28_.kind() == prism.Kind.CallAndWriteNode || k28_.kind() == prism.Kind.IndexAndWriteNode) => true
+        _ => false
+    }
+}
+
+/// The old walk's `visit_*` overrides, before they recursed.
+pub fn Walker.on_node(mut self_: Walker, self__cx: WalkerCx, n: prism.Node) needs { rn.cops.Report, std.sys.Env } {
+    if n.as_if_node() is .Some(node) {
+        let node = node
+        self_.on_if(self__cx, from_if(node))
+    } else if n.as_unless_node() is .Some(node) {
+        let node = node
+        self_.on_if(self__cx, from_unless(node))
+    } else if n.as_call_node() is .Some(node) {
+        let node = node
+        let no_args = rn.cops.util.parser_eq.parser_args(node.arguments(), node.block()).is_empty()
+        self_.on_send(self__cx, node.name().as_slice(), node.is_safe_navigation(), no_args, node.receiver(), rn.cops.util.shapes.send_range(node))
+    } else if n.as_call_or_write_node() is .Some(node) {
+        let node = node
+        // `recv.min ||= v` (`+=`, `&&=`): Parser's `(or_asgn (send recv :min) v)`
+        // holds the read as a `send`, from the receiver to the selector.
+        self_.on_write_read(self__cx, node.read_name().as_slice(), node.is_safe_navigation(), node.receiver(), node.message_loc())
+    } else if n.as_call_and_write_node() is .Some(node) {
+        let node = node
+        self_.on_write_read(self__cx, node.read_name().as_slice(), node.is_safe_navigation(), node.receiver(), node.message_loc())
+    } else if n.as_call_operator_write_node() is .Some(node) {
+        let node = node
+        self_.on_write_read(self__cx, node.read_name().as_slice(), node.is_safe_navigation(), node.receiver(), node.message_loc())
+    }
+}
+
+pub fn configured_indentation_width_negative() -> Result<Width, str> { Result<Width, str>.Ok(Width.Raise("ArgumentError", "negative argument")) }
+
+pub fn configured_indentation_width_type_error(class: str) -> Result<Width, str> {
+    Result<Width, str>.Ok(Width.Raise("TypeError", "no implicit conversion of ${class} into Integer"))
+}
+
+pub fn on_if_get(branches: Vec<Child>, i: u64) -> Option<(u64, u64)> { (match rs.seq.get_view(branches, i) { .Some(c) => c.range(), .None => Option<(u64, u64)>.None }) }
+
+pub fn on_send_is_inner(inner_name: [u8], n: prism.Node) -> bool {
+    (match n.as_call_node() { .Some(c) => ({
+        c.name().as_slice() == inner_name && !c.is_safe_navigation() && c.block().is_none() && c.arguments().is_none() && ((match c.receiver() { .Some(r) => (match r.as_array_node() { .Some(a) => Option.Some(a.elements().len() == 2), .None => Option<bool>.None }), .None => Option<bool>.None }) ?? false)
+    }), .None => false })
+}

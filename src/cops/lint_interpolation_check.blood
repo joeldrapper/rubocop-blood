@@ -1,0 +1,617 @@
+namespace rn.cops.lint_interpolation_check
+
+pub const COP_NAME: str = "Lint/InterpolationCheck"
+
+pub const MSG: str = "Interpolation in single quoted string detected. Use double quoted strings if you need interpolation."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintInterpolationCheck), notes: "0 diffs: spec corpus, 10 corpus runs (own/default config), edge cases (quotes, juxtaposed parts, heredocs, CRLF, version-gated syntax) on targets 2.7-3.4 (parser) and 3.4/4.0 (parser_prism, prism); autocorrect -a/-A on rails, mastodon, discourse and -A on the rubocop specs; the re-parse emulates Parser below Ruby 3.3 on Prism" }
+
+@derive(Copy)
+pub struct InterpolationCheck {
+
+}
+
+@derive(Copy, Eq)
+pub enum Engine {
+    /// The parser gem (`parser_whitequark`).
+    Parser
+    /// `Prism::Translation.Parser` (`parser_prism`).
+    PrismTranslation
+    /// RuboCop AST's own `PrismParser` (`prism`).
+    Prism
+}
+
+@derive(Copy)
+pub struct Cfg {
+    engine: Engine
+    /// The target Ruby version.
+    target: f64
+}
+
+pub fn InterpolationCheck.name(self_: InterpolationCheck) -> str from {} { COP_NAME }
+
+pub fn InterpolationCheck.configure(self_: InterpolationCheck, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let target = config.target_ruby_version()
+    let engine = match config.parser_engine() {
+        "parser_whitequark" => Engine.Parser
+        "parser_prism" => Engine.PrismTranslation
+        "prism" => Engine.Prism
+        e => return .Err("parser engine ${e}")
+    }
+    let cfg = Cfg { engine, target }
+    // Only the versions upstream can parse snippets for, and that we can
+    // emulate.
+    let supported = match engine {
+        Engine.Parser => (target >= 2.7 && target < 3.45)
+        _ => cfg.prism_version().is_some()
+    }
+    if !supported {
+        return .Err("target Ruby ${target} with this parser engine")
+    }
+    .Ok(rn.cops.ConfiguredCop.LintInterpolationCheckCfg(Box.new(move cfg)))
+}
+
+pub fn InterpolationCheck.native_autocorrect(self_: InterpolationCheck) -> bool { true }
+
+pub fn Cfg.at_least(self_: Cfg, v: f64) -> bool { self_.target > v - 0.05 }
+
+pub fn Cfg.prism_version(self_: Cfg) -> Option<prism.Version> {
+    let t = (self_.target * 10.0).round().to_i64()
+    .Some(match (self_.engine, t) {
+        (Engine.Parser, 34) => prism.Version.CRuby3_4
+        (Engine.Parser, _) => prism.Version.CRuby3_3
+        (_, 33) => prism.Version.CRuby3_3
+        (_, 34) => prism.Version.CRuby3_4
+        (_, 35 | 40) => prism.Version.CRuby4_0
+        (_, 41) => prism.Version.CRuby4_1
+        _ => return .None
+    })
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rx.Cache } {
+    if !({
+        let o3_ = false
+        for x2_ in rs.bytes.windows(file.source.raw, 2) {
+            let w = x2_
+            if (w == b"#{") {
+                o3_ = true
+                break
+            }
+        }
+        o3_
+    }) { return [] }
+    let (w, w_cx) = (Walker { defs: 0, heredocs: 0, continued: Set.new(), offenses: [] }, WalkerCx { cfg: self_, file })
+    w.walk(w_cx, file.nodes())
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    cfg: view Cfg
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    defs: u64
+    heredocs: u64
+    /// Start offsets of juxtaposed string parts after the first.
+    continued: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn heredoc_opening(opening: Option<prism.Location>) -> bool {
+    (match opening { .Some(l) => l.as_slice().starts_with(b"<<"), .None => false })
+}
+
+/// Upstream's `node.source`: UTF-8 (raw bytes in a binary source), CRLF
+/// as LF.
+pub fn Walker.source(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) -> Vec<u8> {
+    let src = self__cx.file.source
+    if src.encoding().is_binary() {
+        let raw = src.raw[begin..end]
+        let out = Vec.with_capacity(raw.len())
+        let i4_: u64 = 0
+        for x5_ in raw {
+            let (i, b) = (i4_, x5_)
+            i4_ += 1
+            if !(b == '\r' && rs.seq.get(raw, i + 1) == Option.Some('\n')) { out.push(b) }
+        }
+        out
+    } else { std.bytes.of_str(src.text(begin, end).clone()) }
+}
+
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, node: prism.StringNode) needs { prism.C, rx.Cache } {
+    if self_.heredocs > 0 { return }
+    let .Some(opening) = node.opening_loc() else { return }
+    if opening.as_slice() != b"'" || node.closing_loc().is_none() { return }
+    let loc = node.location()
+    let (begin, end) = (loc.start(), loc.end())
+    let source = self_.source(self__cx, begin, end)
+    if !has_interpolation_like(source) { return }
+    let continued = self_.continued.contains(begin)
+    let interpolated = interpolated_source(source, continued)
+    if !self_.valid_syntax(self__cx, interpolated) { return }
+    let edit = rn.offense.Edit { begin, end, replacement: interpolated, replacement_json: Option<rn.offense.ReplacementJson>.None }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
+}
+
+/// `valid_syntax?`: the swapped source parses, its root is a `dstr`,
+/// and it holds no `yield` unless the string is inside a `def`.
+pub fn Walker.valid_syntax(self_: Walker, self__cx: WalkerCx, snippet: [u8]) -> bool needs { prism.C, rx.Cache } {
+    let .Some(version) = self__cx.cfg.prism_version() else { return false }
+    let options = prism.Options.default().version(version).partial_script(true).build()
+    let result = prism.parse_with_options(snippet, options)
+    let parser = self__cx.cfg.engine == Engine.Parser
+    for e in result.errors() {
+        if !(parser && self_.parser_ignores(self__cx, e.message())) { return false }
+    }
+    let root = result.node()
+    let .Some(program) = root.as_program_node() else { return false }
+    let body = program.statements().body()
+    if ({
+        let o7_: u64 = 0
+        for x6_ in body.iter() { o7_ += 1 }
+        o7_
+    }) != 1 || !(match body.first() { .Some(n) => n.as_interpolated_string_node().is_some(), .None => false }) { return false }
+    let (s, s_cx) = (Snippet { invalid: false, yields: false }, SnippetCx { cfg: self__cx.cfg })
+    s.visit(s_cx, root)
+    !s.invalid && !(s.yields && self_.defs == 0)
+}
+
+/// Prism errors the parser gem does not report.
+pub fn Walker.parser_ignores(self_: Walker, self__cx: WalkerCx, message: [u8]) -> bool {
+    ({
+        let o9_ = false
+        for x8_ in PREFIXES_parser_ignores {
+            let p = x8_
+            if (message.starts_with(p)) {
+                o9_ = true
+                break
+            }
+        }
+        o9_
+    }) || (!self__cx.cfg.at_least(3.0) && message.ends_with(b" is reserved for numbered parameters"))
+}
+
+/// `/(?<!\\)#\{.*\}/`: a `#{` not after a backslash, then a `}` on the same
+/// line.
+pub fn has_interpolation_like(src: [u8]) -> bool {
+    ({
+        let o11_ = false
+        for x10_ in 0..rs.num.saturating_sub(src.len(), 1) {
+            let i = x10_
+            if (({
+                src[i] == '#' && src[i + 1] == '{' && (i == 0 || src[i - 1] != '\\') && ({
+                    let o13_ = false
+                    for q14_ in src[i + 2..] {
+                        let b = q14_
+                        if !(b != '\n') { break }
+                        let x12_ = q14_
+                        let b = x12_
+                        if (b == '}') {
+                            o13_ = true
+                            break
+                        }
+                    }
+                    o13_
+                })
+            })) {
+                o11_ = true
+                break
+            }
+        }
+        o11_
+    })
+}
+
+/// Upstream's `interpolated_source`.
+pub fn interpolated_source(source: [u8], continued: bool) -> Vec<u8> {
+    let content = source[1..source.len() - 1]
+    let out = Vec.with_capacity(content.len() + 4)
+    if !rs.seq.contains(content, '"') {
+        out.push('"')
+        rs.bytes.extend(mut out, content)
+        out.push('"')
+    } else if !continued {
+        rs.bytes.extend(mut out, b"%{")
+        rs.bytes.extend(mut out, content)
+        out.push('}')
+    } else {
+        // `gsub(/\\.|"/)`: keep each backslash escape (`.` is not a
+        // newline), escape every other `"`.
+        out.push('"')
+        let i: u64 = 0
+        while i < content.len() {
+            match content[i] {
+                '\\' if (match rs.seq.get(content, i + 1) { .Some(b) => b != '\n', .None => false }) => {
+                    rs.bytes.extend(mut out, content[i..i + 2])
+                    i += 2
+                    continue
+                }
+                '"' => rs.bytes.extend(mut out, b"\\\"")
+                b => out.push(b)
+            }
+            i += 1
+        }
+        out.push('"')
+    }
+    out
+}
+
+/// The callbacks in walk order, with `defs` and `heredocs` counting the
+/// enclosing defs and heredocs.
+pub fn Walker.walk(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex) needs { prism.C, rx.Cache } {
+    // The enclosing defs and heredocs: (subtree end, is a def).
+    let open: Vec<(u32, bool)> = []
+    for id in nodes.ids_of_any([prism.Kind.DefNode, prism.Kind.StringNode, prism.Kind.InterpolatedStringNode, prism.Kind.InterpolatedXStringNode]) {
+        while (match rs.seq.last(open) { .Some((end, _)) => id >= end, .None => false }) {
+            let (_, def) = rs.opt.unwrap(open.try_pop())
+            if def { self_.defs -= 1 } else { self_.heredocs -= 1 }
+        }
+        let node = nodes.node(id)
+        let end = nodes.subtree(id).end
+        match nodes.kind(id) {
+            prism.Kind.DefNode => {
+                self_.defs += 1
+                open.push((end, true))
+            }
+            prism.Kind.StringNode => {
+                let node = rs.opt.unwrap(node.as_string_node())
+                if !heredoc_opening(node.opening_loc()) { self_.check(self__cx, node) }
+            }
+            prism.Kind.InterpolatedStringNode => {
+                let node = rs.opt.unwrap(node.as_interpolated_string_node())
+                let n15_: u64 = 0
+                for part in node.parts().iter() {
+                    n15_ += 1
+                    if n15_ <= 1 { continue }
+                    if part.as_string_node().is_some() { let _ = self_.continued.insert(part.location().start()) }
+                }
+                if heredoc_opening(node.opening_loc()) {
+                    self_.heredocs += 1
+                    open.push((end, false))
+                }
+            }
+            prism.Kind.InterpolatedXStringNode => {
+                let node = rs.opt.unwrap(node.as_interpolated_x_string_node())
+                if heredoc_opening(Option.Some(node.opening_loc())) {
+                    self_.heredocs += 1
+                    open.push((end, false))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What [Snippet] reads but never changes.
+@derive(Copy)
+pub struct SnippetCx {
+    cfg: view Cfg
+}
+
+/// Walks the re-parsed source for `yield`, invalid regexps and, for the
+/// parser gem, syntax it rejects.
+pub struct Snippet {
+    invalid: bool
+    yields: bool
+}
+
+pub fn Snippet.parser_below(self_: Snippet, self__cx: SnippetCx, v: f64) -> bool {
+    self__cx.cfg.engine == Engine.Parser && !self__cx.cfg.at_least(v)
+}
+
+/// `static_regexp`: `Regexp.new(source, EXTENDED if x)` after the
+/// encoding flag's `encode`.
+pub fn Snippet.check_regexp(mut self_: Snippet, self__cx: SnippetCx, move source: Option<Vec<u8>>, extended: bool, binary: bool) needs { rx.Cache } {
+    let .Some(source) = source else { return }
+    if binary && !rs.bytes.is_ascii(source) {
+        // `encode(Encoding::BINARY)` raises `UndefinedConversionError`.
+        self_.invalid = true
+        return
+    }
+    let .Some(text) = rs.bytes.utf8(source) else {
+        self_.invalid = true
+        return
+    }
+    if inverted_interval(source) || rx.compile(text, if extended { 2 } else { 0 }).is_err() { self_.invalid = true }
+}
+
+/// Parser's `static_string` over a regexp's parts (`None` when a part is
+/// not a string literal or an interpolation of only those).
+pub fn Snippet.static_string(self_: Snippet, self__cx: SnippetCx, move nodes: Vec<prism.Node>, mut out: Vec<u8>) -> bool {
+    for node in nodes {
+        if node.as_string_node() is .Some(s) { rs.bytes.extend(mut out, s.unescaped()) } else if node.as_embedded_statements_node() is .Some(e) {
+            if self__cx.cfg.engine == Engine.Prism { return false }
+            if e.statements() is .Some(st) && !self_.static_string(self__cx, st.body().iter(), mut out) { return false }
+        } else if node.as_parentheses_node() is .Some(p) {
+            let ok = match p.body() {
+                .None => true
+                .Some(b) => match b.as_statements_node() {
+                    .Some(st) => self_.static_string(self__cx, st.body().iter(), mut out)
+                    .None => self_.static_string(self__cx, [b], mut out)
+                }
+            }
+            if !ok { return false }
+        } else { return false }
+    }
+    true
+}
+
+pub fn Snippet.interpolated_regexp(mut self_: Snippet, self__cx: SnippetCx, parts: prism.NodeList, extended: bool, binary: bool) needs { rx.Cache } {
+    let out: Vec<u8> = []
+    let source = (if self_.static_string(self__cx, parts.iter(), mut out) { Option.Some(out) } else { Option<Vec<u8>>.None })
+    self_.check_regexp(self__cx, move source, extended, binary)
+}
+
+/// A `{n,m}` quantifier with `n > m` outside a character class, which
+/// Onigmo rejects ("upper is smaller than lower in repeat range") and
+/// Oniguruma accepts.
+pub fn inverted_interval(re: [u8]) -> bool {
+    let (i, class) = (0u64, 0u64)
+    while i < re.len() {
+        match re[i] {
+            '\\' => { i += 1 }
+            '[' => { class += 1 }
+            ']' if class > 0 => { class -= 1 }
+            '{' if class == 0 => {
+                let j = i + 1
+                if number_inverted_interval(re, mut j) is .Some(low) && rs.seq.get(re, j) == Option.Some(',') {
+                    j += 1
+                    if number_inverted_interval(re, mut j) is .Some(up) && rs.seq.get(re, j) == Option.Some('}') && low > up { return true }
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+/// A command call (arguments without parentheses), which Ruby 3.0 does not
+/// allow as an endless method body.
+pub fn command_call(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(c) {
+        return c.arguments().is_some() && c.opening_loc().is_none() && !c.is_attribute_write() && (match c.message_loc() { .Some(m) => ({
+            (match rs.seq.first(m.as_slice()) { .Some(b) => b == '_' || rs.byte.is_ascii_alphabetic(b) || b >= 0x80, .None => false })
+        }), .None => false })
+    }
+    if node.as_yield_node() is .Some(y) { return y.arguments().is_some() && y.lparen_loc().is_none() }
+    if node.as_super_node() is .Some(s) { return s.arguments().is_some() && s.lparen_loc().is_none() }
+    false
+}
+
+pub fn not_call(node: prism.Node) -> bool {
+    (match node.as_call_node() { .Some(c) => (match c.message_loc() { .Some(m) => m.as_slice() == b"not", .None => false }), .None => false })
+}
+
+/// Whether `node` reads the local variable `name`.
+pub fn reads_local(node: prism.Node, name: [u8]) -> bool {
+    let (f, f_cx) = (Find_reads_local { found: false }, Find_reads_localCx { name })
+    f.visit(f_cx, node)
+    f.found
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Snippet.visit(mut self_: Snippet, self__cx: SnippetCx, node: prism.Node) needs { rx.Cache } {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn Snippet.visit_direct(mut self_: Snippet, self__cx: SnippetCx, node: prism.Node) needs { rx.Cache } {
+    match node.kind() {
+        .YieldNode => self_.visit_yield_node(self__cx, rs.opt.unwrap(node.as_yield_node()))
+        .RegularExpressionNode => self_.visit_regular_expression_node(self__cx, rs.opt.unwrap(node.as_regular_expression_node()))
+        .MatchLastLineNode => self_.visit_match_last_line_node(self__cx, rs.opt.unwrap(node.as_match_last_line_node()))
+        .InterpolatedRegularExpressionNode => self_.visit_interpolated_regular_expression_node(self__cx, rs.opt.unwrap(node.as_interpolated_regular_expression_node()))
+        .InterpolatedMatchLastLineNode => self_.visit_interpolated_match_last_line_node(self__cx, rs.opt.unwrap(node.as_interpolated_match_last_line_node()))
+        .DefNode => self_.visit_def_node(self__cx, rs.opt.unwrap(node.as_def_node()))
+        .MatchRequiredNode => self_.visit_match_required_node(self__cx, rs.opt.unwrap(node.as_match_required_node()))
+        .FindPatternNode => self_.visit_find_pattern_node(self__cx, rs.opt.unwrap(node.as_find_pattern_node()))
+        .PinnedExpressionNode => self_.visit_pinned_expression_node(self__cx, rs.opt.unwrap(node.as_pinned_expression_node()))
+        .PinnedVariableNode => self_.visit_pinned_variable_node(self__cx, rs.opt.unwrap(node.as_pinned_variable_node()))
+        .BlockArgumentNode => self_.visit_block_argument_node(self__cx, rs.opt.unwrap(node.as_block_argument_node()))
+        .BlockParameterNode => self_.visit_block_parameter_node(self__cx, rs.opt.unwrap(node.as_block_parameter_node()))
+        .ArgumentsNode => self_.visit_arguments_node(self__cx, rs.opt.unwrap(node.as_arguments_node()))
+        .ArrayNode => self_.visit_array_node(self__cx, rs.opt.unwrap(node.as_array_node()))
+        .HashNode => self_.visit_hash_node(self__cx, rs.opt.unwrap(node.as_hash_node()))
+        .KeywordHashNode => self_.visit_keyword_hash_node(self__cx, rs.opt.unwrap(node.as_keyword_hash_node()))
+        .OptionalParameterNode => self_.visit_optional_parameter_node(self__cx, rs.opt.unwrap(node.as_optional_parameter_node()))
+        .OptionalKeywordParameterNode => self_.visit_optional_keyword_parameter_node(self__cx, rs.opt.unwrap(node.as_optional_keyword_parameter_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Snippet.visit_below(mut self_: Snippet, self__cx: SnippetCx, node: prism.Node) needs { rx.Cache } {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Snippet.visit_yield_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.YieldNode) needs { rx.Cache } {
+    self_.yields = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_regular_expression_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.RegularExpressionNode) needs { rx.Cache } {
+    self_.check_regexp(self__cx, Option<Vec<u8>>.Some(node.unescaped().to_vec()), node.is_extended(), node.is_ascii_8bit())
+}
+
+pub fn Snippet.visit_match_last_line_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.MatchLastLineNode) needs { rx.Cache } {
+    self_.check_regexp(self__cx, Option<Vec<u8>>.Some(node.unescaped().to_vec()), node.is_extended(), node.is_ascii_8bit())
+}
+
+pub fn Snippet.visit_interpolated_regular_expression_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.InterpolatedRegularExpressionNode) needs { rx.Cache } {
+    self_.interpolated_regexp(self__cx, node.parts(), node.is_extended(), node.is_ascii_8bit())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_interpolated_match_last_line_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.InterpolatedMatchLastLineNode) needs { rx.Cache } {
+    self_.interpolated_regexp(self__cx, node.parts(), node.is_extended(), node.is_ascii_8bit())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_def_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.DefNode) needs { rx.Cache } {
+    if node.equal_loc().is_some() {
+        let body = (match node.body() { .Some(b) => Option.Some(match b.as_statements_node() {
+            .Some(st) if st.body().len() == 1 => rs.opt.unwrap(st.body().first())
+            _ => b
+        }), .None => Option<prism.Node>.None })
+        if self_.parser_below(self__cx, 3.0) || (self_.parser_below(self__cx, 3.1) && (match body { .Some(x20_) => command_call(x20_), .None => false })) || (self_.parser_below(self__cx, 3.3) && (match body { .Some(x21_) => not_call(x21_), .None => false })) { self_.invalid = true }
+    }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_match_required_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.MatchRequiredNode) needs { rx.Cache } {
+    if self_.parser_below(self__cx, 3.0) { self_.invalid = true }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_find_pattern_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.FindPatternNode) needs { rx.Cache } {
+    if self_.parser_below(self__cx, 3.0) { self_.invalid = true }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_pinned_expression_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.PinnedExpressionNode) needs { rx.Cache } {
+    if self_.parser_below(self__cx, 3.1) { self_.invalid = true }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_pinned_variable_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.PinnedVariableNode) needs { rx.Cache } {
+    if self_.parser_below(self__cx, 3.1) && node.variable().as_local_variable_read_node().is_none() { self_.invalid = true }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_block_argument_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.BlockArgumentNode) needs { rx.Cache } {
+    if node.expression().is_none() && self_.parser_below(self__cx, 3.1) { self_.invalid = true }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_block_parameter_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.BlockParameterNode) needs { rx.Cache } {
+    if node.name().is_none() && self_.parser_below(self__cx, 3.1) { self_.invalid = true }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_arguments_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.ArgumentsNode) needs { rx.Cache } {
+    if self_.parser_below(self__cx, 3.2) && ({
+        let o23_ = false
+        for x22_ in node.arguments().iter() {
+            let a = x22_
+            if ((match a.as_splat_node() { .Some(s) => s.expression().is_none(), .None => false })) {
+                o23_ = true
+                break
+            }
+        }
+        o23_
+    }) { self_.invalid = true }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_array_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.ArrayNode) needs { rx.Cache } {
+    if self_.parser_below(self__cx, 3.2) && ({
+        let o25_ = false
+        for x24_ in node.elements().iter() {
+            let a = x24_
+            if ((match a.as_splat_node() { .Some(s) => s.expression().is_none(), .None => false })) {
+                o25_ = true
+                break
+            }
+        }
+        o25_
+    }) { self_.invalid = true }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_hash_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.HashNode) needs { rx.Cache } {
+    self_.hash_elements(self__cx, node.elements())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_keyword_hash_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.KeywordHashNode) needs { rx.Cache } {
+    self_.hash_elements(self__cx, node.elements())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_optional_parameter_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.OptionalParameterNode) needs { rx.Cache } {
+    self_.circular(self__cx, node.name().as_slice(), node.value())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.visit_optional_keyword_parameter_node(mut self_: Snippet, self__cx: SnippetCx, node: prism.OptionalKeywordParameterNode) needs { rx.Cache } {
+    self_.circular(self__cx, node.name().as_slice(), node.value())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Snippet.hash_elements(mut self_: Snippet, self__cx: SnippetCx, elements: prism.NodeList) {
+    for e in elements.iter() {
+        if (match e.as_assoc_splat_node() { .Some(s) => s.value().is_none(), .None => false }) && self_.parser_below(self__cx, 3.2) { self_.invalid = true }
+        if (match e.as_assoc_node() { .Some(a) => a.value().as_implicit_node().is_some(), .None => false }) && self_.parser_below(self__cx, 3.1) { self_.invalid = true }
+    }
+}
+
+/// Parser 3.4 still reports a default value that reads its own
+/// parameter (Ruby 3.4 allows it).
+pub fn Snippet.circular(mut self_: Snippet, self__cx: SnippetCx, name: [u8], value: prism.Node) {
+    if self__cx.cfg.engine == Engine.Parser && self__cx.cfg.at_least(3.4) && reads_local(value, name) { self_.invalid = true }
+}
+
+pub const PREFIXES_parser_ignores: [[u8]; 5] = [b"Invalid retry ", b"numbered parameter is already used in ", b"'it' is not allowed when ", b"numbered parameters are not allowed when 'it' is already used", b"variable capture in alternative pattern"]
+
+pub fn number_inverted_interval(re: [u8], mut i: u64) -> Option<u64> {
+    let start = i
+    while i < re.len() && rs.byte.is_ascii_digit(re[i]) { i += 1 }
+    (if (i > start) { Option.Some(({
+        ({
+            let o17_ = 0u64
+            for x16_ in re[start..i] {
+                let n = o17_
+                let d = x16_
+                o17_ = ({ n.saturating_mul(10).saturating_add((d - '0').to_u64()) })
+            }
+            o17_
+        })
+    })) } else { Option<u64>.None })
+}
+
+/// What [Find_reads_local] reads but never changes.
+@derive(Copy)
+pub struct Find_reads_localCx {
+    name: [u8]
+}
+
+pub struct Find_reads_local {
+    found: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Find_reads_local.visit(mut self_: Find_reads_local, self__cx: Find_reads_localCx, node: prism.Node) {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn Find_reads_local.visit_direct(mut self_: Find_reads_local, self__cx: Find_reads_localCx, node: prism.Node) {
+    match node.kind() {
+        .LocalVariableReadNode => self_.visit_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_local_variable_read_node()))
+        .DefNode => self_.visit_def_node(self__cx, rs.opt.unwrap(node.as_def_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Find_reads_local.visit_below(mut self_: Find_reads_local, self__cx: Find_reads_localCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Find_reads_local.visit_local_variable_read_node(mut self_: Find_reads_local, self__cx: Find_reads_localCx, node: prism.LocalVariableReadNode) {
+    if node.name().as_slice() == self__cx.name { self_.found = true }
+}
+
+pub fn Find_reads_local.visit_def_node(mut self_: Find_reads_local, self__cx: Find_reads_localCx, _node: prism.DefNode) {}

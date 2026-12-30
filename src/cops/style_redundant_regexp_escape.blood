@@ -1,0 +1,108 @@
+namespace rn.cops.style_redundant_regexp_escape
+
+pub const COP_NAME: str = "Style/RedundantRegexpEscape"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantRegexpEscape), status: rn.cops.Status.Verified, notes: "Verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, repos, spec suite, Ruby 2.7/3.4, Prism, CRLF/Shift_JIS/binary edge files; native autocorrect. regexp_parser 2.13.4 emulated (pub mod regexp_tree)." }
+
+pub const MSG: str = "Redundant escape inside regexp literal"
+
+@derive(Copy)
+pub struct RedundantRegexpEscape {
+
+}
+
+pub fn RedundantRegexpEscape.name(self_: RedundantRegexpEscape) -> str from {} { COP_NAME }
+
+pub fn RedundantRegexpEscape.native_autocorrect(self_: RedundantRegexpEscape) -> bool { true }
+
+pub fn RedundantRegexpEscape.configure(self_: RedundantRegexpEscape, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantRegexpEscape(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let ids = nodes.ids_of_any([prism.Kind.RegularExpressionNode, prism.Kind.InterpolatedRegularExpressionNode, prism.Kind.MatchLastLineNode, prism.Kind.InterpolatedMatchLastLineNode])
+    if ids.is_empty() { return [] }
+    let buf = rn.cops.style_redundant_regexp_escape.regexp_source.Buffer.new(file.source)
+    let (v, v_cx) = (Walker { offenses: [], seen: Set.new() }, WalkerCx { buf })
+    for id in ids { v.visit(v_cx, nodes.node(id)) }
+    for o in mut v.offenses { o.correction_safe = self_.safe }
+    v.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    buf: view rn.cops.style_redundant_regexp_escape.regexp_source.Buffer
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+}
+
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, re: rn.cops.style_redundant_regexp_escape.regexp_source.Regexp) {
+    let .Some(tree) = re.parse() else { return }
+    let content = re.content_chars(self__cx.buf)
+    let delims = re.delimiters(self__cx.buf)
+    for id in tree.each_expression() {
+        let e = tree.exprs[id]
+        if e.kind != rn.cops.style_redundant_regexp_escape.regexp_tree.Kind.Escape { continue }
+        let within = tree.within_set(id)
+        let ch = rn.cops.style_redundant_regexp_escape.regexp_tree.char_at(re.text, e.start + 1)
+        let index = e.ts
+        let allowed = (match ch { .Some(c) => allowed_escape(c, index, within, content, delims), .None => false })
+        if allowed { continue }
+        let .Some((b, m, end)) = re.escape_range(self__cx.buf, index) else { continue }
+        if !self_.seen.insert((b, end)) { continue }
+        self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: b, end, correctable: true, edits: [(rn.offense.Edit { begin: b, end: m, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+    }
+}
+
+/// `allowed_escape?`; `content` is the regexp's contents as characters.
+pub fn allowed_escape(c: u32, index: u64, within: bool, content: [u32], delims: (Option<u32>, Option<u32>)) -> bool {
+    if rn.cops.style_redundant_regexp_escape.regexp_source.is_alnum(c) { return true }
+    if " \n[]^\\#".contains(std.text.from_scalar(c)) || delims.0 == Option.Some(c) || delims.1 == Option.Some(c) { return true }
+    // requires_escape_to_avoid_interpolation?
+    if index > 0 && (c == '@' || c == '$') && rs.seq.get(content, index - 1) == Option.Some('#') { return true }
+    if within {
+        c == '-' && !begins_or_ends_with_escaped_hyphen(content, index)
+    } else { ".*+?{}()|$$".contains(std.text.from_scalar(c)) }
+}
+
+/// `char_class_begins_or_ends_with_escaped_hyphen?` (Ruby string indexing:
+/// a negative index counts from the end).
+pub fn begins_or_ends_with_escaped_hyphen(content: [u32], index: u64) -> bool {
+    let i = index.to_i64()
+    if begins_or_ends_with_escaped_hyphen_at(content, i + 2) == Option.Some(']') { true } else if begins_or_ends_with_escaped_hyphen_at(content, i - 1) == Option.Some('[') {
+        index < 2 || begins_or_ends_with_escaped_hyphen_at(content, i - 2) != Option.Some('\\')
+    } else { false }
+}
+
+/// What the old visitor did for each regexp literal (the walk itself
+/// is the shared one).
+pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+    let re = if node.as_regular_expression_node() is .Some(node) {
+        rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.literal(self__cx.buf, node.opening_loc(), node.content_loc(), node.closing_loc())
+    } else if node.as_match_last_line_node() is .Some(node) {
+        rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.literal(self__cx.buf, node.opening_loc(), node.content_loc(), node.closing_loc())
+    } else if node.as_interpolated_regular_expression_node() is .Some(node) {
+        rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.interpolated(self__cx.buf, node.opening_loc(), node.parts().iter(), node.closing_loc())
+    } else if node.as_interpolated_match_last_line_node() is .Some(node) {
+        rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.interpolated(self__cx.buf, node.opening_loc(), node.parts().iter(), node.closing_loc())
+    } else { return }
+    self_.check(self__cx, re)
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+
+pub fn begins_or_ends_with_escaped_hyphen_at(content: [u32], i: i64) -> Option<u32> {
+    let n = content.len().to_i64()
+    let j = if i < 0 { i + n } else { i }
+    if j < 0 || j >= n { Option<u32>.None } else { Option.Some(content[j.to_u64()]) }
+}

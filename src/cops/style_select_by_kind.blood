@@ -1,0 +1,173 @@
+namespace rn.cops.style_select_by_kind
+
+pub const COP_NAME: str = "Style/SelectByKind"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSelectByKind), status: rn.cops.Status.Verified, notes: "0 diffs: copdiff specs+default+src (118), difftest repos and rubocop specs (84), -a/-A repos and mini spec corpus; edge file (|x,|, shadow/rest args, `!`/`not`/`.!`, `&.`, numblock/itblock, Hash/ENV receivers, heredoc, CRLF, multibyte, iso-8859-1) at Ruby 2.6/2.7/3.3/3.4, parser_prism, parser_whitequark, AutoCorrect false; correction text via buffer_bytes" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct SelectByKind {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    ruby: f64
+    /// `Config#it_block`: `it` blocks are `itblock`s.
+    itblock: bool
+}
+
+pub fn SelectByKind.name(self_: SelectByKind) -> str from {} { COP_NAME }
+
+pub fn SelectByKind.configure(self_: SelectByKind, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleSelectByKind(Box.new(Configured { ruby: config.target_ruby_version(), itblock: config.it_block() })))
+}
+
+pub fn SelectByKind.native_autocorrect(self_: SelectByKind) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { ruby: self_.ruby, itblock: self_.itblock, offenses: [] }, CheckerCx { source: file.source })
+    for (_, node) in file.nodes().calls() { v.on_send(v_cx, node) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+}
+
+pub struct Checker {
+    ruby: f64
+    itblock: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub const SELECT_METHODS: [[u8]; 3] = [b"select", b"filter", b"find_all"]
+
+/// Parser's flavour of a Prism block for the target Ruby: `_1` and `it`
+/// are plain identifiers to older parsers (`it` also to parser_whitequark;
+/// `itblock` is `Config#it_block`).
+pub fn parser_block_kind(block: prism.BlockNode, ruby: f64, itblock: bool) -> rn.cops.util.shapes.BlockKind {
+    match rn.cops.util.shapes.block_kind(block) {
+        rn.cops.util.shapes.BlockKind.Numblock if ruby >= 2.7 => rn.cops.util.shapes.BlockKind.Numblock
+        rn.cops.util.shapes.BlockKind.Itblock if itblock => rn.cops.util.shapes.BlockKind.Itblock
+        _ => rn.cops.util.shapes.BlockKind.Block
+    }
+}
+
+/// A Parser `send` (not `csend`) without a literal block, named `name`,
+/// whose Parser argument count is `nargs`.
+pub fn plain_send(node: prism.Node, name: [u8], nargs: u64) -> Option<prism.CallNode> {
+    let c = (match node.as_call_node() { .Some(t0_) => t0_, .None => return .None })
+    if c.is_safe_navigation() || c.name().as_slice() != name || c.message_loc().is_none() { return .None }
+    let block_pass = match c.block() {
+        .None => 0
+        .Some(b) if b.as_block_argument_node().is_some() => 1
+        .Some(_) => return .None
+    }
+    let args = (match c.arguments() { .Some(a) => ({
+        let o2_: u64 = 0
+        for x1_ in a.arguments().iter() { o2_ += 1 }
+        o2_
+    }), .None => 0 })
+    (if (args + block_pass == nargs) { Option.Some(c) } else { Option<prism.CallNode>.None })
+}
+
+/// `(send (lvar _) {:is_a? :kind_of?} _)`: the receiver and the argument's
+/// source range.
+pub fn class_check(node: prism.Node) -> Option<(prism.Node, (u64, u64))> {
+    let c = (match (match plain_send(node, b"is_a?", 1) { .Some(x4_) => Option.Some(x4_), .None => plain_send(node, b"kind_of?", 1) }) { .Some(t3_) => t3_, .None => return .None })
+    let recv = (match c.receiver() { .Some(t5_) => t5_, .None => return .None })
+    let arg = match (match c.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) {
+        .Some(a) => a
+        .None => (match c.block() { .Some(t6_) => t6_, .None => return .None })
+    }
+    let l = arg.location()
+    .Some((recv, (l.start(), l.end())))
+}
+
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
+    let name = node.name().as_slice()
+    let select = rs.seq.contains(SELECT_METHODS, name)
+    if !select && name != b"reject" { return }
+    let .Some(sel) = node.message_loc() else { return }
+    let .Some(block) = (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) else { return }
+    if (match node.receiver() { .Some(r) => self_.receiver_allowed(self__cx, r), .None => false }) { return }
+    let .Some((negated, arg)) = self_.extract(self__cx, block) else { return }
+    let replacement = if select == negated { "grep_v" } else { "grep" }
+    let begin = node.location().start()
+    let end = node.location().end()
+    let message = "Prefer `${replacement}` to `${std.text.from_utf8_lossy(name)}` with a kind check."
+    let text = std.bytes.of_str("${replacement}(")
+    self__cx.source.buffer_bytes(arg.0, arg.1, mut text)
+    text.push(')')
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: sel.start(), end, replacement: text, replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+}
+
+/// `receiver_allowed?`: `hash_type? || creates_hash? || env_const?`.
+pub fn Checker.receiver_allowed(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    if node.as_hash_node().is_some() || rn.cops.util.shapes.is_global_const(node, [b"ENV"]) { return true }
+    let .Some(c) = node.as_call_node() else { return false }
+    let name = c.name().as_slice()
+    match (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) {
+        .Some(b) => {
+            parser_block_kind(b, self_.ruby, self_.itblock) == rn.cops.util.shapes.BlockKind.Block && name == b"new" && receiver_allowed_hash_recv(c)
+        }
+        .None => {
+            ((name == b"new" || name == b"[]") && receiver_allowed_hash_recv(c)) || name == b"to_h" || name == b"to_hash"
+        }
+    }
+}
+
+/// `extract_send_node`: whether the check is negated, and the class
+/// argument's range.
+pub fn Checker.extract(self_: Checker, self__cx: CheckerCx, block: prism.BlockNode) -> Option<(bool, (u64, u64))> {
+    let stmts = (match (match block.body() { .Some(t8_) => t8_, .None => return .None }).as_statements_node() { .Some(t7_) => t7_, .None => return .None })
+    let list = rs.iter(stmts.body().iter())
+    let body = (match list.next() { .Some(t9_) => t9_, .None => return .None })
+    if list.next().is_some() { return .None }
+    let (negated, (recv, arg)) = match class_check(body) {
+        .Some(x) => (false, x)
+        .None => {
+            let not = (match plain_send(body, b"!", 0) { .Some(t10_) => t10_, .None => return .None })
+            (true, (match class_check((match not.receiver() { .Some(t12_) => t12_, .None => return .None })) { .Some(t11_) => t11_, .None => return .None }))
+        }
+    }
+    let ok = match parser_block_kind(block, self_.ruby, self_.itblock) {
+        rn.cops.util.shapes.BlockKind.Numblock => {
+            let max = (match (match block.parameters() { .Some(t14_) => t14_, .None => return .None }).as_numbered_parameters_node() { .Some(t13_) => t13_, .None => return .None }).maximum()
+            max == 1 && (match recv.as_local_variable_read_node() { .Some(l) => l.name().as_slice() == b"_1", .None => false })
+        }
+        rn.cops.util.shapes.BlockKind.Itblock => recv.as_it_local_variable_read_node().is_some()
+        rn.cops.util.shapes.BlockKind.Block => {
+            let arg_name = (match single_arg(block) { .Some(t15_) => t15_, .None => return .None })
+            (match recv.as_local_variable_read_node() { .Some(l) => l.name().as_slice() == arg_name, .None => false })
+        }
+    }
+    (if ok { Option.Some((negated, arg)) } else { Option<(bool, (u64, u64))>.None })
+}
+
+/// `(const _ :Hash)`.
+pub fn is_hash_const(node: prism.Node) -> bool {
+    if node.as_constant_read_node() is .Some(c) { return c.name().as_slice() == b"Hash" }
+    if node.as_constant_path_node() is .Some(p) {
+        return (match p.name() { .Some(n) => n.as_slice() == b"Hash", .None => false })
+    }
+    false
+}
+
+/// `(args (arg $_))`: the block's only argument, a plain required one
+/// (`|x|` or `|x,|`).
+pub fn single_arg(block: prism.BlockNode) -> Option<[u8]> {
+    let bp = (match (match block.parameters() { .Some(t17_) => t17_, .None => return .None }).as_block_parameters_node() { .Some(t16_) => t16_, .None => return .None })
+    if bp.locals().first().is_some() { return .None }
+    let p = (match bp.parameters() { .Some(t18_) => t18_, .None => return .None })
+    if p.optionals().first().is_some() || p.posts().first().is_some() || p.keywords().first().is_some() || p.keyword_rest().is_some() || p.block().is_some() || (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_none(), .None => false }) { return .None }
+    let req = p.requireds()
+    if req.len() != 1 { return .None }
+    let first = (match req.first() { .Some(t19_) => t19_, .None => return .None })
+    .Some((match first.as_required_parameter_node() { .Some(t20_) => t20_, .None => return .None }).name().as_slice())
+}
+
+pub fn receiver_allowed_hash_recv(c: prism.CallNode) -> bool { (match c.receiver() { .Some(r) => is_hash_const(r), .None => false }) }

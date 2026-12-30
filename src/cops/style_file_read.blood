@@ -1,0 +1,157 @@
+namespace rn.cops.style_file_read
+
+pub const COP_NAME: str = "Style/FileRead"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleFileRead), notes: "no options; zero diffs: spec corpus, default + src copdiff, repos, rubocop spec suite; edge set (&., numblock/itblock, heredoc/escaped modes, op-assign, CRLF, ISO-8859-1/Shift_JIS); native autocorrect a/A 0 diffs (repos + mini corpus)" }
+
+@derive(Copy)
+pub struct FileRead {
+
+}
+
+pub const MODES: [[u8]; 6] = [b"r", b"rt", b"rb", b"r+", b"r+t", b"r+b"]
+
+pub fn FileRead.name(self_: FileRead) -> str from {} { COP_NAME }
+
+pub fn FileRead.configure(self_: FileRead, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleFileReadCfg(Box.new(Cfg {})))
+}
+
+pub fn FileRead.native_autocorrect(self_: FileRead) -> bool { true }
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), file.source) }
+
+/// Runs the cop over one parsed file.
+pub fn check(nodes: rn.cops.nodes.NodeIndex, src: rn.source.SourceFile) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { offenses: Vec.new() }, CheckerCx { src })
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallOperatorWriteNode]) {
+        let n = nodes.node(id)
+        if n.as_call_node() is .Some(node) { v.on_call(v_cx, node) } else if n.as_call_or_write_node() is .Some(node) {
+            v.on_op_write(v_cx, node.receiver(), node.is_safe_navigation(), node.read_name().as_slice(), node.location().start(), node.message_loc())
+        } else if n.as_call_and_write_node() is .Some(node) {
+            v.on_op_write(v_cx, node.receiver(), node.is_safe_navigation(), node.read_name().as_slice(), node.location().start(), node.message_loc())
+        } else if n.as_call_operator_write_node() is .Some(node) {
+            v.on_op_write(v_cx, node.receiver(), node.is_safe_navigation(), node.read_name().as_slice(), node.location().start(), node.message_loc())
+        }
+    }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: view rn.source.SourceFile
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// What `file_open?` captured.
+@derive(Copy)
+pub struct FileOpen {
+    filename: prism.Node
+    binary: bool
+    block_pass: bool
+}
+
+/// `file_open?` on a Prism call.
+pub fn file_open(call: prism.CallNode) -> Option<FileOpen> {
+    if call.is_safe_navigation() || call.name().as_slice() != b"open" { return .None }
+    if !rn.cops.util.shapes.is_global_const((match call.receiver() { .Some(t0_) => t0_, .None => return .None }), [b"File"]) { return .None }
+    // Parser's argument list: the arguments, then a `&blk`.
+    let args: Vec<prism.Node> = []
+    if call.arguments() is .Some(a) {
+        for x in a.arguments().iter() { args.push(x) }
+    }
+    if call.block() is .Some(b) && b.as_block_argument_node().is_some() { args.push(b) }
+    if args.is_empty() { return .None }
+    let filename = args[0]
+    let n = args.len()
+    let block_pass = n > 1 && is_block_pass_read(args[n - 1])
+    if block_pass { n -= 1 }
+    let binary = if n == 1 { false } else if n == 2 {
+        let s = (match args[1].as_string_node() { .Some(s) => s, .None => return .None })
+        let v = s.unescaped()
+        if !rs.seq.contains(MODES, v) { return .None }
+        v.ends_with(b"b")
+    } else { return .None }
+    .Some(FileOpen { filename, binary, block_pass })
+}
+
+/// `(block-pass (sym :read))`.
+pub fn is_block_pass_read(node: prism.Node) -> bool {
+    (match (match (match node.as_block_argument_node() { .Some(b) => b.expression(), .None => Option<prism.Node>.None }) { .Some(e) => e.as_symbol_node(), .None => Option<prism.SymbolNode>.None }) { .Some(s) => s.unescaped() == b"read", .None => false })
+}
+
+/// The `File.open(...)` receiver that upstream's `(send _ :read)` parent
+/// check accepts: matched, without `&:read` and without a literal block
+/// (Parser's parent would then be the block).
+pub fn open_receiver(recv: Option<prism.Node>) -> Option<(prism.CallNode, FileOpen)> {
+    let call = (match (match recv { .Some(t16_) => t16_, .None => return .None }).as_call_node() { .Some(t15_) => t15_, .None => return .None })
+    let fo = (match file_open(call) { .Some(t17_) => t17_, .None => return .None })
+    (if (!fo.block_pass && rn.cops.util.shapes.literal_block(call).is_none()) { Option.Some((call, fo)) } else { Option<(prism.CallNode, FileOpen)>.None })
+}
+
+/// `(block _ (args (arg _name)) (send (lvar _name) :read))`.
+pub fn block_read(block: prism.BlockNode) -> bool {
+    if rn.cops.util.shapes.block_kind(block) != rn.cops.util.shapes.BlockKind.Block { return false }
+    let .Some(params) = (match block.parameters() { .Some(p) => p.as_block_parameters_node(), .None => Option<prism.BlockParametersNode>.None }) else { return false }
+    if params.locals().first().is_some() { return false }
+    let .Some(p) = params.parameters() else { return false }
+    let rest_ok = (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_some(), .None => true })
+    if !(rest_ok && p.optionals().first().is_none() && p.posts().first().is_none() && p.keywords().first().is_none() && p.keyword_rest().is_none() && p.block().is_none()) { return false }
+    let req = rs.iter(p.requireds().iter())
+    let .Some(arg) = (match req.next() { .Some(a) => a.as_required_parameter_node(), .None => Option<prism.RequiredParameterNode>.None }) else { return false }
+    if req.next().is_some() { return false }
+    let .Some(stmts) = (match block.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }) else { return false }
+    let body = rs.iter(stmts.body().iter())
+    let (.Some(stmt), .None) = (body.next(), body.next()) else { return false }
+    let .Some(read) = stmt.as_call_node() else { return false }
+    if read.name().as_slice() != b"read" || read.is_safe_navigation() || read.arguments().is_some() || read.block().is_some() { return false }
+    (match (match read.receiver() { .Some(r) => r.as_local_variable_read_node(), .None => Option<prism.LocalVariableReadNode>.None }) { .Some(l) => l.name().as_slice() == arg.name().as_slice(), .None => false })
+}
+
+pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, open: prism.CallNode, fo: FileOpen, begin: u64, end: u64) {
+    let method = if fo.binary { "binread" } else { "read" }
+    let .Some(selector) = open.message_loc() else { return }
+    // The filename as Parser's buffer holds it (UTF-8, LF line ends).
+    let loc = fo.filename.location()
+    let replacement = std.bytes.of_str("${method}(")
+    self__cx.src.buffer_bytes(loc.start(), loc.end(), mut replacement)
+    replacement.push(')')
+    let edit = rn.offense.Edit { begin: selector.start(), end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, "Use `File.${method}`.", begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
+}
+
+pub fn Checker.on_call(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) {
+    // The `open` send itself: `&:read`, or its literal block as parent.
+    if file_open(call) is .Some(fo) {
+        let loc = call.location()
+        if fo.block_pass { self_.add(self__cx, call, fo, loc.start(), loc.end()) } else if rn.cops.util.shapes.literal_block(call) is .Some(block) && block_read(block) { self_.add(self__cx, call, fo, loc.start(), loc.end()) }
+    }
+    // `File.open(...).read` with the `open` send as receiver.
+    if call.name().as_slice() == b"read" && !call.is_safe_navigation() && call.arguments().is_none() && (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => true }) && open_receiver(call.receiver()) is .Some((open, fo)) {
+        let end = send_end(call)
+        self_.add(self__cx, open, fo, call.location().start(), end)
+    }
+}
+
+/// `File.open(...).read ||= x` and friends: Parser's `(send recv :read)`.
+pub fn Checker.on_op_write(mut self_: Checker, self__cx: CheckerCx, recv: Option<prism.Node>, safe: bool, name: [u8], start: u64, message: Option<prism.Location>) {
+    if safe || name != b"read" { return }
+    let .Some(message) = message else { return }
+    if open_receiver(recv) is .Some((open, fo)) { self_.add(self__cx, open, fo, start, message.end()) }
+}
+
+/// End of the Parser `send` of a call with no arguments: without its
+/// literal block.
+pub fn send_end(call: prism.CallNode) -> u64 {
+    if call.block().is_none() { return call.location().end() }
+    (match (match call.closing_loc() { .Some(x18_) => Option.Some(x18_), .None => call.message_loc() }) { .Some(l) => l.end(), .None => call.location().end() })
+}

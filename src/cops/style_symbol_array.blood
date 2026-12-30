@@ -1,0 +1,517 @@
+namespace rn.cops.style_symbol_array
+
+pub const COP_NAME: str = "Style/SymbolArray"
+
+pub const PERCENT_MSG: str = "Use `%i` or `%I` for an array of symbols."
+
+/// `SymbolArray.DELIMITERS`.
+pub const DELIMITERS: [[u8]; 4] = [b"[", b"]", b"(", b")"]
+
+/// `SymbolArray.SPECIAL_GVARS`.
+pub const SPECIAL_GVARS: [str; 33] = ["$$!", "$$\"", "$$$$", "$$&", "$$'", "$$*", "$$+", "$$,", "$$/", "$$;", "$$:", "$$.", "$$<", "$$=", "$$>", "$$?", "$$@", "$$\\", "$$_", "$$`", "$$~", "$$0", "$$-0", "$$-F", "$$-I", "$$-K", "$$-W", "$$-a", "$$-d", "$$-i", "$$-l", "$$-p", "$$-v"]
+
+pub const SPECIAL_GVARS_2: [str; 1] = ["$$-w"]
+
+/// `SymbolArray.REDEFINABLE_OPERATORS`.
+pub const REDEFINABLE_OPERATORS: [str; 28] = ["|", "^", "&", "<=>", "==", "===", "=~", ">", ">=", "<", "<=", "<<", ">>", "+", "-", "*", "/", "%", "**", "~", "+@", "-@", "[]", "[]=", "`", "!", "!=", "!~"]
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSymbolArray), notes: "0 diffs: spec corpus (copdiff), 10 corpus variants (copdiff + difftest), -a/-A difftests on 10 corpus variants and the spec mini corpus; fixtures (offenses + -a/-A) for EnforcedStyle percent/brackets x MinSize 0/2/3, Preview (brackets), TargetRubyVersion 2.6/3.4, PreferredDelimiters %i/%I, default and 1-char pairs, bad configs (MinSize x/2.5, unknown style, bad/nil PreferredDelimiters); shapes: ambiguous block contexts (send/csend/receiver array), comments, disable directives, multi-line, CRLF, heredocs, _1/it, dsym/%I interpolation and #@ivar, escaped spaces/brackets, operator and gvar symbols, quotes, Latin-1, Shift_JIS, binary. Re-verified 12-05 on byte-capable messages (#181): `encoding: binary`/ascii-8bit edges whose brackets message quotes raw bytes (%i values, #{} and #@var sources, valid and invalid UTF-8, CRLF, multi-line), plus ISO-8859-1, Shift_JIS and UTF-8, percent/brackets x Parser (2.7) and Prism (3.4) paths, byte for byte in the default and json formatters and -a/-A: 0 diffs, including upstream's formatter crashes on such messages (progress `invalid byte sequence in UTF-8`, json `source sequence is illegal/malformed utf-8` or `partial character in source, but hit end`, exit 2, output so far kept; the runner omits upstream's backtrace lines). The message is a `format`ted binary string (FORMATTED_BINARY) built from the bracketed code's bytes. A MinSize that is not an Integer (nil, string, float) or an unusable PreferredDelimiters fails `configure`, so that config runs in the bridge, which raises as upstream does: the spec corpus's lint/redundant_cop_disable_directive g22/g23 (`MinSize: ~`, cop excluded on every file) need difftest's `--allow-bridged`." }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct SymbolArray {
+
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    Percent
+    Brackets
+}
+
+/// The cop with its configuration read.
+pub struct Config {
+    style: Style
+    min_size: i64
+    /// The `%i` and `%I` delimiters (`PreferredDelimiters#delimiters`),
+    /// needed by the `percent` style's correction only.
+    delimiters: [Vec<u32>; 2]
+}
+
+pub fn SymbolArray.name(self_: SymbolArray) -> str from {} { COP_NAME }
+
+pub fn SymbolArray.configure(self_: SymbolArray, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.get("EnforcedStyle") {
+        .Some(rn.config.value.Value.Str(s)) if s == "percent" => Style.Percent
+        .Some(rn.config.value.Value.Str(s)) if s == "brackets" => Style.Brackets
+        other => return .Err("unsupported EnforcedStyle ${rs.debug_any(other)}")
+    }
+    let name = if style == Style.Percent { "percent" } else { "brackets" }
+    if !cop_config.strings("SupportedStyles").any({ s => s == name }) { return .Err("EnforcedStyle not in SupportedStyles") }
+    let min_size = (match (match cop_config.int("MinSize") { .Some(v3_) => Result<i64, str>.Ok(v3_), .None => Result<i64, str>.Err("MinSize is not an integer".clone()) }) { .Ok(t2_) => t2_, .Err(e_) => return .Err(e_) })
+    // The corrector block runs (and raises on a bad configuration) for
+    // every offense, corrections or not; brackets style never builds it.
+    let delimiters = if style == Style.Percent {
+        [(match rn.cops.style_symbol_array.percent_array.preferred_delimiters(config, "%i") { .Ok(t5_) => t5_, .Err(e_) => return .Err(e_) }), (match rn.cops.style_symbol_array.percent_array.preferred_delimiters(config, "%I") { .Ok(t6_) => t6_, .Err(e_) => return .Err(e_) })]
+    } else {
+        let none: [Vec<u32>; 2] = [[], []]
+        none
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleSymbolArray(Box.new(Config { style, min_size, delimiters })))
+}
+
+pub fn SymbolArray.native_autocorrect(self_: SymbolArray) -> bool { true }
+
+pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } { check(file.source, file.parse, file.nodes(), self_) }
+
+/// Runs the cop over one parsed file.
+pub fn check(source: rn.source.SourceFile, parse: prism.Tree, nodes: rn.cops.nodes.NodeIndex, cfg: Config) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let (v, v_cx) = (Checker { enc: rn.cops.style_symbol_array.percent_array.ValueEnc.of(source), comment_lines: rn.cops.style_symbol_array.percent_array.comment_lines(parse, source), invalid_context: Set.new(), offenses: [] }, CheckerCx { source, cfg })
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.ArrayNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(n) { v.visit_call_node(v_cx, n) } else if node.as_array_node() is .Some(n) { v.on_array(v_cx, n) }
+    }
+    v.offenses
+}
+
+/// A Parser `array` element.
+pub struct Elem {
+    begin: u64
+    end: u64
+    kind: ElemKind
+    /// A `sym` whose value Parser makes UTF-8 (see
+    /// [`StrEnc.of_literal`]).
+    utf8: bool
+}
+
+pub enum ElemKind {
+    /// A `sym` and its value.
+    Sym(Vec<u8>)
+    /// A `dsym` and its children.
+    Dsym(Vec<rn.cops.style_symbol_array.percent_array.Part>)
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+    cfg: view Config
+}
+
+pub struct Checker {
+    enc: rn.cops.style_symbol_array.percent_array.ValueEnc
+    comment_lines: Vec<u64>
+    /// Arrays (by range) in `invalid_percent_array_context?`.
+    invalid_context: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+/// Whether a Prism element is a Parser `sym` (see the module docs).
+pub fn parser_sym(n: prism.Node, src: [u8]) -> bool {
+    let .Some(s) = n.as_symbol_node() else { return false }
+    let .Some(open) = s.opening_loc() else {
+        // A `%i`/`%I` element.
+        return true
+    }
+    let open = open.as_slice()
+    if open == b":" { return true }
+    if s.unescaped().is_empty() { return false }
+    let content = s.content_loc()
+    let (b, e) = (content.start(), content.end())
+    let interpolating = open == b":\""
+    rn.cops.style_percent_literal_delimiters.percent_literal.line_chunks(src, b, e, interpolating).len() == 1
+}
+
+/// The Parser elements of an array of `sym`/`dsym` nodes (Prism's
+/// `SymbolNode` and `InterpolatedSymbolNode`), without values re-encoded.
+pub fn elems_of(node: prism.ArrayNode) -> Option<Vec<Elem>> {
+    ({
+        let o8_: Vec<Elem> = []
+        let bad9_ = false
+        for e in node.elements().iter() {
+            let x7_ = rs.run({ () -> Option<Elem> =>
+                let (begin, end) = range(e)
+                let utf8: bool = false
+                let kind = if e.as_symbol_node() is .Some(s) {
+                    utf8 = s.is_forced_utf8_encoding()
+                    ElemKind.Sym(s.unescaped().to_vec())
+                } else {
+                    let d = (match e.as_interpolated_symbol_node() { .Some(t10_) => t10_, .None => return .None })
+                    let parts: Vec<rn.cops.style_symbol_array.percent_array.Part> = []
+                    for p in d.parts().iter() {
+                        let (b, e) = range(p)
+                        if p.as_string_node() is .Some(s) {
+                            // Parser has one `str` where Prism may have several.
+                            let forced = rn.cops.style_symbol_array.percent_array.forced_utf8(s)
+                            if parts.len() > 0 && parts[parts.len() - 1] is rn.cops.style_symbol_array.percent_array.Part.Str { begin, end, value, utf8 } && end == b {
+                                let joined = value.clone()
+                                rs.bytes.extend(mut joined, s.unescaped())
+                                parts[parts.len() - 1] = rn.cops.style_symbol_array.percent_array.Part.Str { begin, end: e, value: move joined, utf8: utf8 || forced }
+                                continue
+                            }
+                            parts.push(rn.cops.style_symbol_array.percent_array.Part.Str { begin: b, end: e, value: s.unescaped().to_vec(), utf8: forced })
+                        } else if p.as_embedded_statements_node().is_some() {
+                            parts.push(rn.cops.style_symbol_array.percent_array.Part.Begin { begin: b, end: e })
+                        } else {
+                            let v = (match p.as_embedded_variable_node() { .Some(t11_) => t11_, .None => return .None })
+                            let (b, e) = range(v.variable())
+                            parts.push(rn.cops.style_symbol_array.percent_array.Part.Var { begin: b, end: e })
+                        }
+                    }
+                    ElemKind.Dsym(move parts)
+                }
+                Option.Some(Elem { begin, end, kind, utf8 })
+            })
+            let .Some(y_) = x7_ else {
+                bad9_ = true
+                break
+            }
+            o8_.push(y_)
+        }
+        if bad9_ { Option<Vec<Elem>>.None } else { Option<Vec<Elem>>.Some(o8_) }
+    })
+}
+
+pub fn values_ascii(elems: [Elem]) -> bool {
+    ({
+        let o13_ = true
+        for x12_ in elems {
+            let e = x12_
+            if !(match e.kind {
+                ElemKind.Sym(v) => rs.bytes.is_ascii(v)
+                ElemKind.Dsym(parts) => parts.all({ p => match p {
+                    rn.cops.style_symbol_array.percent_array.Part.Str { value, .. } => rs.bytes.is_ascii(value)
+                    _ => true
+                } })
+            }) {
+                o13_ = false
+                break
+            }
+        }
+        o13_
+    })
+}
+
+pub fn Checker.bytes(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Vec<u8> {
+    rn.cops.style_symbol_array.percent_array.buffer_bytes(self__cx.source, begin, end)
+}
+
+/// The elements with Parser's (UTF-8) values: a source in another
+/// encoding has the array's re-encoded source parsed again.
+pub fn Checker.elems(self_: Checker, self__cx: CheckerCx, node: prism.ArrayNode) -> Option<Vec<Elem>> needs { prism.C } {
+    let elems = (match elems_of(node) { .Some(t16_) => t16_, .None => return .None })
+    if self_.enc != rn.cops.style_symbol_array.percent_array.ValueEnc.Transcoded || values_ascii(elems) { return .Some(move elems) }
+    let (b, e) = range(node.as_node())
+    let text = self_.bytes(self__cx, b, e)
+    let result = prism.parse_latest(text)
+    let reparsed = (match (match result.node().as_program_node() { .Some(p) => p.statements().body().first(), .None => Option<prism.Node>.None }) { .Some(n) => (match n.as_array_node() { .Some(a) => elems_of(a), .None => Option<Vec<Elem>>.None }), .None => Option<Vec<Elem>>.None })
+    let .Some(reparsed) = (match reparsed { .Some(x17_) if (match x17_ { _ => result.errors().is_empty() }) => Option.Some(x17_), _ => Option<Vec<Elem>>.None }) else { return .Some(move elems) }
+    if reparsed.len() != elems.len() { return .Some(move elems) }
+    for i in 0..elems.len() {
+        match reparsed[i].kind {
+            ElemKind.Sym(nv) => if elems[i].kind is .Sym(_) { elems[i].kind = ElemKind.Sym(nv.clone()) }
+            ElemKind.Dsym(nparts) => if elems[i].kind is .Dsym(parts) && parts.len() == nparts.len() {
+                elems[i].kind = ElemKind.Dsym(with_values(parts, nparts))
+            }
+        }
+    }
+    .Some(move elems)
+}
+
+/// `complex_content?`.
+/// `parts` with the value of each `str` whose counterpart in `new` is one.
+pub fn with_values(parts: [rn.cops.style_symbol_array.percent_array.Part], new: [rn.cops.style_symbol_array.percent_array.Part]) -> Vec<rn.cops.style_symbol_array.percent_array.Part> {
+    let out: Vec<rn.cops.style_symbol_array.percent_array.Part> = []
+    for i in 0..parts.len() {
+        out.push(match (parts[i], new[i]) {
+            (rn.cops.style_symbol_array.percent_array.Part.Str { begin, end, utf8, .. }, rn.cops.style_symbol_array.percent_array.Part.Str { value, .. }) => rn.cops.style_symbol_array.percent_array.Part.Str { begin, end, value: value.clone(), utf8 }
+            _ => parts[i].clone()
+        })
+    }
+    out
+}
+
+pub fn Checker.complex_content(self_: Checker, self__cx: CheckerCx, elems: [Elem]) -> bool {
+    for e in elems {
+        let source = self_.bytes(self__cx, e.begin, e.end)
+        if rs.seq.contains(DELIMITERS, source) { return false }
+        let content = match e.kind {
+            ElemKind.Sym(v) => v.clone()
+            ElemKind.Dsym(parts) => ({
+                let o33_: Vec<u8> = []
+                for x32_ in ({
+                    let o34_: Vec<u8> = []
+                    for p in parts {
+                        for x35_ in ({
+                        let (b, e) = p.range()
+                        self_.bytes(self__cx, b, e)
+                    }) { o34_.push(x35_) }
+                    }
+                    o34_
+                }) { o33_.push(x32_) }
+                o33_
+            })
+        }
+        if content.contains(' ') { return true }
+        let stripped = strip_delimiter_pairs(content)
+        if stripped.any({ b => rs.seq.contains(b"[]()", b) }) { return true }
+    }
+    false
+}
+
+pub fn Checker.on_array(mut self_: Checker, self__cx: CheckerCx, node: prism.ArrayNode) needs { prism.C, std.sys.Env } {
+    let src = self__cx.source.raw
+    let .Some(open) = node.opening_loc() else { return }
+    let open = open.as_slice()
+    let elements = node.elements()
+    if open == b"[" && !elements.is_empty() && ({
+        let o40_ = true
+        for x39_ in elements.iter() {
+            let e = x39_
+            if !(parser_sym(e, src)) {
+                o40_ = false
+                break
+            }
+        }
+        o40_
+    }) {
+        let .Some(elems) = self_.elems(self__cx, node) else { return }
+        if self_.complex_content(self__cx, elems) { return }
+        self_.check_bracketed_array(self__cx, node, elems)
+    } else if open.starts_with(b"%i") || open.starts_with(b"%I") {
+        let .Some(elems) = self_.elems(self__cx, node) else { return }
+        self_.check_percent_array(self__cx, node, elems)
+    }
+}
+
+/// `PercentArray#check_bracketed_array(node, 'i')`.
+pub fn Checker.check_bracketed_array(mut self_: Checker, self__cx: CheckerCx, node: prism.ArrayNode, elems: [Elem]) needs { std.sys.Env } {
+    let (begin, end) = range(node.as_node())
+    let lines = self__cx.source.line_index()
+    // allowed_bracket_array?
+    if rn.cops.style_symbol_array.percent_array.comments_in_array(self_.comment_lines, lines.line_of(begin), lines.line_of(end)) || (elems.len().to_i64()) < self__cx.cfg.min_size || self_.invalid_context.contains((begin, end)) { return }
+    if self__cx.cfg.style != Style.Percent { return }
+    let words: Vec<rn.cops.style_symbol_array.percent_array.Word> = ({
+        let o42_: Vec<rn.cops.style_symbol_array.percent_array.Word> = []
+        for e in elems {
+            let x41_ = rn.cops.style_symbol_array.percent_array.Word { begin: e.begin, end: e.end, value: match e.kind {
+                ElemKind.Sym(v) => v.clone()
+                ElemKind.Dsym(_) => rs.panic("unreachable")
+            }, enc: match e.kind {
+                ElemKind.Sym(v) => rn.cops.style_symbol_array.percent_array.StrEnc.of_sym(v, self_.enc, e.utf8)
+                ElemKind.Dsym(_) => rs.panic("unreachable")
+            } }
+            o42_.push(x41_)
+        }
+        o42_
+    })
+    let replacement = rn.cops.style_symbol_array.percent_array.percent_literal_correction(self__cx.source, (begin, end), words, 'i', self__cx.cfg.delimiters)
+    self_.add(self__cx, begin, end, PERCENT_MSG.clone(), move replacement)
+}
+
+/// `PercentArray#check_percent_array`.
+pub fn Checker.check_percent_array(mut self_: Checker, self__cx: CheckerCx, node: prism.ArrayNode, elems: [Elem]) needs { std.sys.Env } {
+    let brackets_required = self_.complex_content(self__cx, elems)
+    if !(self__cx.cfg.style == Style.Brackets || brackets_required) { return }
+    let bracketed = self_.build_bracketed_array(self__cx, node, elems)
+    let (prefer, state) = rn.cops.style_symbol_array.percent_array.preferred_array_code(bracketed, self_.enc)
+    let message = "Use ${prefer} for an array of symbols."
+    let (begin, end) = range(node.as_node())
+    self_.add(self__cx, begin, end, move message, move bracketed)
+    if self_.offenses.len() > 0 { self_.offenses[self_.offenses.len() - 1].message_state = state }
+}
+
+/// `SymbolArray#build_bracketed_array`.
+pub fn Checker.build_bracketed_array(self_: Checker, self__cx: CheckerCx, node: prism.ArrayNode, elems: [Elem]) -> Vec<u8> needs { std.sys.Env } {
+    if elems.is_empty() { return b"[]".to_vec() }
+    let syms: Vec<Vec<u8>> = ({
+        let o44_: Vec<Vec<u8>> = []
+        for e in elems {
+            let x43_ = match e.kind {
+                ElemKind.Dsym(parts) => {
+                    let s = b":".to_vec()
+                    rs.bytes.extend(mut s, rn.cops.style_symbol_array.percent_array.build_interpolated_string_literal(self__cx.source, parts, self_.enc))
+                    s
+                }
+                ElemKind.Sym(v) => to_symbol_literal(v, rn.cops.style_symbol_array.percent_array.StrEnc.of_sym(v, self_.enc, e.utf8))
+            }
+            o44_.push(x43_)
+        }
+        o44_
+    })
+    let open_end = (match node.opening_loc() { .Some(l) => l.end(), .None => 0 })
+    let close_start = (match node.closing_loc() { .Some(l) => l.start(), .None => 0 })
+    let ranges: Vec<(u64, u64)> = ({
+        let o46_: Vec<(u64, u64)> = []
+        for e in elems {
+            let x45_ = (e.begin, e.end)
+            o46_.push(x45_)
+        }
+        o46_
+    })
+    rn.cops.style_symbol_array.percent_array.build_bracketed_array_with_appropriate_whitespace(self__cx.source, syms, ranges, open_end, close_start)
+}
+
+pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, move message: str, move replacement: Vec<u8>) {
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+/// `content.gsub(/(\[[^\s\[\]]*\])|(\([^\s()]*\))/, '')`.
+pub fn strip_delimiter_pairs(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let close = match s[i] {
+            '[' => Option<u8>.Some(']')
+            '(' => Option<u8>.Some(')')
+            _ => Option<u8>.None
+        }
+        if close is .Some(close) {
+            let open = s[i]
+            let j = i + 1
+            while j < s.len() && !rn.cops.style_symbol_array.percent_array.is_space(s[j]) && s[j] != open && s[j] != close { j += 1 }
+            if j < s.len() && s[j] == close {
+                i = j + 1
+                continue
+            }
+        }
+        out.push(s[i])
+        i += 1
+    }
+    out
+}
+
+/// `SymbolArray#to_symbol_literal`.
+pub fn to_symbol_literal(value: [u8], enc: rn.cops.style_symbol_array.percent_array.StrEnc) -> Vec<u8> needs { std.sys.Env } {
+    let out = b":".to_vec()
+    if symbol_without_quote(value) { rs.bytes.extend(mut out, value) } else {
+        rs.bytes.extend(mut out, rn.cops.style_symbol_array.percent_array.to_string_literal(value, enc))
+    }
+    out
+}
+
+pub fn is_word(b: u8) -> bool { rs.byte.is_ascii_alphanumeric(b) || b == '_' }
+
+pub fn is_ident_start(b: u8) -> bool { rs.byte.is_ascii_alphabetic(b) || b == '_' }
+
+/// `SymbolArray#symbol_without_quote?`.
+pub fn symbol_without_quote(s: [u8]) -> bool {
+    // /\A[a-zA-Z_]\w*[!?]?\z/
+    // /\A@@?[a-zA-Z_]\w*\z/
+    // /\A\$[1-9]\d*\z/ and /\A\$[a-zA-Z_]\w*\z/
+    !s.is_empty() && (symbol_without_quote_method(s) || symbol_without_quote_ivar(s) || symbol_without_quote_gvar(s) || symbol_without_quote_listed(s))
+}
+
+/// Parser's structural equality of two arrays of `sym` (`Node#==`).
+pub fn same_sym_array(a: prism.Node, b: prism.Node, src: [u8]) -> bool {
+    let (.Some(a), .Some(b)) = (a.as_array_node(), b.as_array_node()) else { return false }
+    let (ea, eb) = (a.elements(), b.elements())
+    ea.len() == eb.len() && ({
+        let o66_ = true
+        for x65_ in ({
+            let o67_: Vec<(prism.Node, prism.Node)> = []
+            let l69_ = ea.iter()
+            let r70_ = eb.iter()
+            for i71_ in 0..std.num.min(l69_.len(), r70_.len()) { o67_.push((l69_[i71_], r70_[i71_])) }
+            o67_
+        }) {
+            let (x, y) = x65_
+            if !(({
+                parser_sym(x, src) && parser_sym(y, src) && (match x.as_symbol_node() { .Some(s) => Option<Vec<u8>>.Some(s.unescaped().to_vec()), .None => Option<Vec<u8>>.None }) == (match y.as_symbol_node() { .Some(s) => Option<Vec<u8>>.Some(s.unescaped().to_vec()), .None => Option<Vec<u8>>.None })
+            })) {
+                o66_ = false
+                break
+            }
+        }
+        o66_
+    })
+}
+
+pub fn Checker.visit_call_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
+    if rn.cops.style_symbol_array.percent_array.ambiguous_block_call(node) && node.arguments() is .Some(args) {
+        let args: Vec<prism.Node> = ({
+            let o73_: Vec<prism.Node> = []
+            for x72_ in args.arguments().iter() { o73_.push(x72_) }
+            o73_
+        })
+        for a in args {
+            if a.as_array_node().is_some() { let _ = self_.invalid_context.insert(range(a)) }
+        }
+        // `parent.arguments.include?(node)` compares structurally.
+        if node.receiver() is .Some(r) && r.as_array_node().is_some() && args.any({ a => same_sym_array(r, a, self__cx.source.raw) }) { let _ = self_.invalid_context.insert(range(r)) }
+    }
+}
+
+pub fn symbol_without_quote_method(s: [u8]) -> bool {
+    let body = match rs.seq.last(s) {
+        .Some('!' | '?') => s[..s.len() - 1]
+        _ => s
+    }
+    (match rs.seq.first(body) { .Some(b) => is_ident_start(b), .None => false }) && ({
+        let o48_ = true
+        for x47_ in body[1..] {
+            let b = x47_
+            if !(is_word(b)) {
+                o48_ = false
+                break
+            }
+        }
+        o48_
+    })
+}
+
+pub fn symbol_without_quote_ivar(s: [u8]) -> bool {
+    let rest = (match rs.bytes.strip_prefix(s, b"@@") { .Some(x49_) => Option.Some(x49_), .None => rs.bytes.strip_prefix(s, b"@") })
+    (match rest { .Some(r) => ({
+        (match rs.seq.first(r) { .Some(b) => is_ident_start(b), .None => false }) && ({
+            let o51_ = true
+            for x50_ in r[1..] {
+                let b = x50_
+                if !(is_word(b)) {
+                    o51_ = false
+                    break
+                }
+            }
+            o51_
+        })
+    }), .None => false })
+}
+
+pub fn symbol_without_quote_gvar(s: [u8]) -> bool {
+    (match rs.bytes.strip_prefix(s, b"$") { .Some(r) => ({
+        ((match rs.seq.first(r) { .Some(b) => (b >= '1' && b <= '9'), .None => false }) && ({
+            let o55_ = true
+            for x54_ in r[1..] {
+                let x56_ = x54_
+                if !(rs.byte.is_ascii_digit(x56_)) {
+                    o55_ = false
+                    break
+                }
+            }
+            o55_
+        })) || ((match rs.seq.first(r) { .Some(b) => is_ident_start(b), .None => false }) && ({
+            let o58_ = true
+            for x57_ in r[1..] {
+                let b = x57_
+                if !(is_word(b)) {
+                    o58_ = false
+                    break
+                }
+            }
+            o58_
+        }))
+    }), .None => false })
+}
+
+pub fn symbol_without_quote_listed(s: [u8]) -> bool {
+    for g in SPECIAL_GVARS { if rs.text.bytes(g) == s { return true } }
+    for g in SPECIAL_GVARS_2 { if rs.text.bytes(g) == s { return true } }
+    for g in REDEFINABLE_OPERATORS { if rs.text.bytes(g) == s { return true } }
+    false
+}

@@ -1,0 +1,161 @@
+namespace rn.cops.lint_shadowing_outer_local_variable
+
+pub const COP_NAME: str = "Lint/ShadowingOuterLocalVariable"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintShadowingOuterLocalVariable), notes: "0 diffs: spec corpus, 5 repos (own/default config), all 1921 rubocop spec-snippet dirs (Ruby 2.7 and 3.4), edge files (2.7/3.4: all arg kinds, block locals, lambdas, super, _1/it, Ractor.new, if/unless/elsif/case-when/case-in/loops, CRLF, Shift_JIS); no options, no autocorrect; on the shared VariableForce (mixins/variable_force.rs)" }
+
+@derive(Copy)
+pub struct ShadowingOuterLocalVariable {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn ShadowingOuterLocalVariable.name(self_: ShadowingOuterLocalVariable) -> str from {} { COP_NAME }
+
+pub fn ShadowingOuterLocalVariable.configure(self_: ShadowingOuterLocalVariable, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintShadowingOuterLocalVariableCfg(Box.new(Cfg {})))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let tree = file.variable_force_tree()
+    let checker = Checker { shadows: Vec.new(), offenses: Vec.new() }
+    rn.cops.mixins.variable_force.VariableForce.run_joined(tree, mut checker, COP_NAME, file)
+    checker.report(CheckerCx { file, tree })
+    checker.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+    tree: view rn.cops.mixins.variable_force.Tree
+}
+
+pub struct Checker {
+    shadows: Vec<Shadow>
+    offenses: Vec<rn.offense.Offense>
+}
+
+// Hooks are pure and `parser_eq` is not, so the hook records each shadowing
+// declaration and `report` applies the exemptions after the walk (they read
+// only the tree).
+impl rn.cops.mixins.variable_force.Hooks for Checker {
+    fn before_declaring_variable(mut self_: Checker, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, var: u64) {
+        if vf.should_be_unused(vf_cx, var) { return }
+        let name = vf.variables[var].name.to_vec()
+        let scope_node = vf.scopes[vf.variables[var].scope_].node
+        let .Some(outer) = vf.find_variable(vf_cx, name) else { return }
+        let outer_decl = vf.variables[outer].declaration_node
+        let declaration_node = vf.variables[var].declaration_node
+        self_.shadows.push(Shadow { name: move name, declaration_node, scope_node, outer_decl })
+    }
+}
+
+pub struct Shadow {
+    name: Vec<u8>
+    declaration_node: u64
+    scope_node: u64
+    outer_decl: u64
+}
+
+pub fn Checker.report(mut self_: Checker, self__cx: CheckerCx) needs { std.sys.Env } {
+    for i in 0..self_.shadows.len() {
+        let scope_node = self_.shadows[i].scope_node
+        let outer_decl = self_.shadows[i].outer_decl
+        if self_.ractor_block(self__cx, scope_node) { continue }
+        if self_.variable_used_in_declaration_of_outer(self__cx, scope_node, outer_decl) { continue }
+        if self_.same_conditions_node_different_branch(self__cx, scope_node, outer_decl) { continue }
+        let message = "Shadowing outer local variable - `${self__cx.file.source.decode_bytes(self_.shadows[i].name)}`."
+        let (begin, end) = self__cx.tree.range(self_.shadows[i].declaration_node)
+        self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message, begin, end, ..rn.offense.Offense.default() })
+    }
+}
+
+/// `ractor_block?`: `(block (send (const nil? :Ractor) :new ...) ...)`.
+pub fn Checker.ractor_block(self_: Checker, self__cx: CheckerCx, node: u64) -> bool {
+    let t = self__cx.tree
+    if t.ty(node) != rn.cops.mixins.variable_force.Type.Block { return false }
+    let .Some(send) = t.child_node(node, 0) else { return false }
+    if t.ty(send) != rn.cops.mixins.variable_force.Type.Send { return false }
+    let .Some(call) = (match t.prism(send) { .Some(n) => n.as_call_node(), .None => Option<prism.CallNode>.None }) else { return false }
+    call.name().as_slice() == b"new" && (match (match call.receiver() { .Some(r) => r.as_constant_read_node(), .None => Option<prism.ConstantReadNode>.None }) { .Some(c) => c.name().as_slice() == b"Ractor", .None => false })
+}
+
+/// `variable.scope.node.each_ancestor.any?(outer.declaration_node)`.
+pub fn Checker.variable_used_in_declaration_of_outer(self_: Checker, self__cx: CheckerCx, scope_node: u64, outer: u64) -> bool needs { std.sys.Env } {
+    let t = self__cx.tree
+    ({
+        let o1_ = false
+        for x0_ in t.ancestors(scope_node) {
+            let a = x0_
+            if (t.parser_eq(a, outer)) {
+                o1_ = true
+                break
+            }
+        }
+        o1_
+    })
+}
+
+pub fn Checker.same_conditions_node_different_branch(self_: Checker, self__cx: CheckerCx, scope_node: u64, outer: u64) -> bool needs { std.sys.Env } {
+    let t = self__cx.tree
+    if self_.different_case_in_branch(self__cx, scope_node, outer) { return true }
+    let .Some(variable_node) = self_.variable_node(self__cx, scope_node) else {
+        // Upstream would raise on `nil`; a block scope with an outer
+        // variable always has a parent.
+        return false
+    }
+    if !self_.node_or_its_ascendant_conditional(self__cx, variable_node) { return false }
+    let .Some(outer_node) = self_.find_conditional_node_from_ascendant(self__cx, outer) else { return false }
+    if t.parser_eq(variable_node, outer_node) { return true }
+    t.ty(outer_node) == rn.cops.mixins.variable_force.Type.If && match self_.else_branch(self__cx, outer_node) {
+        .Some(rn.cops.mixins.variable_force.Child.Node(e)) => t.parser_eq(variable_node, e)
+        _ => false
+    }
+}
+
+/// `IfNode#else_branch`.
+pub fn Checker.else_branch(self_: Checker, self__cx: CheckerCx, node: u64) -> Option<rn.cops.mixins.variable_force.Child> {
+    let unless = (match self__cx.tree.prism(node) { .Some(n) => n.as_unless_node().is_some(), .None => false })
+    self__cx.tree.child(node, if unless { 1 } else { 2 })
+}
+
+/// `different_case_in_branch?`.
+pub fn Checker.different_case_in_branch(self_: Checker, self__cx: CheckerCx, scope_node: u64, outer: u64) -> bool needs { std.sys.Env } {
+    let t = self__cx.tree
+    let (.Some(inner), .Some(outer)) = (different_case_in_branch_nearest(t, scope_node), different_case_in_branch_nearest(t, outer)) else { return false }
+    if t.parser_eq(inner, outer) { return false }
+    match (t.parent(inner), t.parent(outer)) {
+        (.Some(a), .Some(b)) => t.parser_eq(a, b)
+        _ => false
+    }
+}
+
+/// `variable_node`: the scope node's parent, or its `case` for a `when`.
+pub fn Checker.variable_node(self_: Checker, self__cx: CheckerCx, scope_node: u64) -> Option<u64> {
+    let t = self__cx.tree
+    let parent = (match t.parent(scope_node) { .Some(t2_) => t2_, .None => return .None })
+    if t.ty(parent) == rn.cops.mixins.variable_force.Type.When { t.parent(parent) } else { .Some(parent) }
+}
+
+pub fn Checker.find_conditional_node_from_ascendant(self_: Checker, self__cx: CheckerCx, node: u64) -> Option<u64> {
+    rs.seq.find(self__cx.tree.ancestors(node), { a => conditional(self__cx.tree.ty(a)) })
+}
+
+pub fn Checker.node_or_its_ascendant_conditional(self_: Checker, self__cx: CheckerCx, node: u64) -> bool {
+    conditional(self__cx.tree.ty(node)) || self_.find_conditional_node_from_ascendant(self__cx, node).is_some()
+}
+
+/// `conditional?` (`CONDITIONALS`).
+pub fn conditional(ty: rn.cops.mixins.variable_force.Type) -> bool {
+    match ty {
+        rn.cops.mixins.variable_force.Type.If | rn.cops.mixins.variable_force.Type.While | rn.cops.mixins.variable_force.Type.Until | rn.cops.mixins.variable_force.Type.Case | rn.cops.mixins.variable_force.Type.CaseMatch => true
+        _ => false
+    }
+}
+
+pub fn different_case_in_branch_nearest(t: rn.cops.mixins.variable_force.Tree, n: u64) -> Option<u64> { rs.seq.find(t.ancestors(n), { a => t.ty(a) == rn.cops.mixins.variable_force.Type.InPattern }) }

@@ -1,0 +1,303 @@
+namespace rn.cops.style_hash_except.hash_subset
+
+/// Which cop: `semantically_except_method?` or its negation.
+@derive(Copy, Eq)
+pub enum Subset {
+    Except
+    /// For `Style/HashSlice`, which shares this mixin.
+    Slice
+}
+
+pub fn Subset.preferred_method_name(move self_: Subset) -> str from {} {
+    match self_ {
+        Subset.Except => "except"
+        Subset.Slice => "slice"
+    }
+}
+
+/// The cop for one configuration.
+@derive(Copy)
+pub struct Configured {
+    cop_name: view str
+    subset: Subset
+    /// `AllCops: ActiveSupportExtensionsEnabled`.
+    active_support: bool
+    /// `parser_whitequark` folds `- 1` into one (literal) numeric.
+    whitequark: bool
+}
+
+pub fn Configured.new(cop_name: str, subset: Subset, config: rn.config.config.Config) -> Configured {
+    Configured { cop_name, subset, active_support: (match config.all_cops("ActiveSupportExtensionsEnabled") { .Some(x0_) => x0_.truthy(), .None => false }), whitequark: config.parser_engine() == "parser_whitequark" }
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let (v, v_cx) = (Checker { offenses: Vec.new() }, CheckerCx { cfg: self_, file })
+    for (_, call) in file.nodes().calls() { v.on_call(v_cx, call) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Configured
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The matched block body: the comparison `send` and whether a `!`
+/// wraps it.
+pub struct Matched {
+    key_name: Vec<u8>
+    value_name: Vec<u8>
+    send: prism.CallNode
+    negated: bool
+}
+
+/// Upstream raised NoMethodError (`nil.begin_type?`).
+@derive(Copy)
+pub struct Raised {
+
+}
+
+/// A Parser `send` (not `csend`, not wrapped in a `block`).
+pub fn as_send(node: prism.Node) -> Option<prism.CallNode> {
+    let c = (match node.as_call_node() { .Some(t1_) => t1_, .None => return .None })
+    (if (!c.is_safe_navigation() && rn.cops.util.shapes.literal_block(c).is_none()) { Option.Some(c) } else { Option<prism.CallNode>.None })
+}
+
+/// The call's Parser arguments (a `&blk` last).
+pub fn args(c: prism.CallNode) -> Vec<prism.Node> {
+    rn.cops.util.parser_eq.parser_args(c.arguments(), c.block())
+}
+
+pub fn is_lvar(node: prism.Node, name: [u8]) -> bool {
+    (match node.as_local_variable_read_node() { .Some(l) => l.name().as_slice() == name, .None => false })
+}
+
+/// `{(lvar _key) $_ _ | _ $_ (lvar _key)}` on a send's children.
+pub fn key_comparison(c: prism.CallNode, key: [u8]) -> bool {
+    let a = args(c)
+    if a.len() != 1 { return false }
+    (match c.receiver() { .Some(r) => is_lvar(r, key), .None => false }) || is_lvar(a[0], key)
+}
+
+pub fn src(raw: [u8], node: prism.Node) -> [u8] {
+    let l = node.location()
+    raw[l.start()..l.end()]
+}
+
+pub fn Checker.on_call(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) needs { rn.cops.Report, std.sys.Env } {
+    if !match (call.name().as_slice()) {
+        k2_ if (k2_ == b"reject" || k2_ == b"select" || k2_ == b"filter") => true
+        _ => false
+    } { return }
+    let .Some(block) = rn.cops.util.shapes.literal_block(call) else { return }
+    if call.arguments().is_some() { return }
+    let .Some(m) = block_with_first_arg_check(block) else { return }
+    let key = match self_.extract_offense(self__cx, m) {
+        .Ok(.Some(key)) => key
+        .Ok(.None) => return
+        .Err(Raised) => {
+            let start = call.location().start()
+            let source = self__cx.file.source
+            self__cx.file.cop_error(rn.cops.CopError { cop: self__cx.cfg.cop_name.to_owned(), line: Option.Some(rn.cops.util.line0(source, start) + 1), column: Option.Some(rn.cops.util.column(source, start)), class: "NoMethodError", message: "undefined method `begin_type?' for nil" })
+            return
+        }
+    }
+    let except = self_.semantically_except_method(self__cx, call, m)
+    let wanted = match self__cx.cfg.subset {
+        Subset.Except => except
+        Subset.Slice => !except
+    }
+    if !wanted { return }
+    let .Some(selector) = call.message_loc() else { return }
+    let begin = selector.start()
+    let end = block.closing_loc().end()
+    let preferred = "${self__cx.cfg.subset.preferred_method_name()}(${key})"
+    self_.offenses.push(rn.cops.util.shapes.offense(self__cx.cfg.cop_name.to_owned(), rn.offense.Severity.Convention, "Use `${preferred}` instead.", begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(preferred), replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+}
+
+/// `extract_offense`: the key's source, once `extracts_hash_subset?`
+/// and `safe_to_register_offense?` hold.
+pub fn Checker.extract_offense(self_: Checker, self__cx: CheckerCx, m: Matched) -> Result<Option<str>, Raised> needs { std.sys.Env } {
+    if !(match self_.extracts_hash_subset(self__cx, m) { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) }) { return .Ok(Option<str>.None) }
+    let key = except_key(self__cx.file.source.raw, m)
+    if !self_.safe_to_register_offense(self__cx, m, key) { return .Ok(Option<str>.None) }
+    .Ok(Option.Some(self_.except_key_source(self__cx, key)))
+}
+
+pub fn Checker.extracts_hash_subset(self_: Checker, self__cx: CheckerCx, m: Matched) -> Result<bool, Raised> {
+    let method = m.send.name()
+    let method = method.as_slice()
+    if !self_.supported_subset_method(self__cx, method) { return .Ok(false) }
+    if (match range_include(m.send) { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) }) { return .Ok(false) }
+    let raw = self__cx.file.source.raw
+    .Ok(match method {
+        k5_ if (k5_ == b"include?" || k5_ == b"exclude?") => slices_key(raw, m.send, false, m)
+        k6_ if k6_ == b"in?" => slices_key(raw, m.send, true, m)
+        _ => true
+    })
+}
+
+pub fn Checker.supported_subset_method(self_: Checker, self__cx: CheckerCx, method: [u8]) -> bool {
+    match method {
+        k7_ if (k7_ == b"==" || k7_ == b"!=" || k7_ == b"eql?" || k7_ == b"include?") => true
+        _ => false
+    } || (self__cx.cfg.active_support && match method {
+        k8_ if (k8_ == b"in?" || k8_ == b"exclude?") => true
+        _ => false
+    })
+}
+
+pub fn Checker.semantically_except_method(self_: Checker, self__cx: CheckerCx, call: prism.CallNode, m: Matched) -> bool {
+    let name = m.send.name()
+    let name = name.as_slice()
+    if call.name().as_slice() == b"reject" {
+        name == b"==" || name == b"eql?" || semantically_except_method_included(name, m.negated)
+    } else {
+        name == b"!=" || semantically_except_method_included(name, !m.negated)
+    }
+}
+
+/// `==`/`!=` (the block's body itself, not under `!`) need a `sym`
+/// or `str` key.
+pub fn Checker.safe_to_register_offense(self_: Checker, self__cx: CheckerCx, m: Matched, key: prism.Node) -> bool needs { std.sys.Env } {
+    let name = m.send.name()
+    if !m.negated && match (name.as_slice()) {
+        k9_ if (k9_ == b"==" || k9_ == b"!=") => true
+        _ => false
+    } { self_.is_sym(self__cx, key) || self_.is_str(self__cx, key) } else { true }
+}
+
+pub fn Checker.is_sym(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> bool needs { std.sys.Env } {
+    n.as_symbol_node().is_some() && rn.cops.util.parser_eq.parser_sexp(self__cx.file.source.raw, n)[..].starts_with(b"(sym")
+}
+
+pub fn Checker.is_str(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> bool needs { std.sys.Env } {
+    n.as_source_file_node().is_some() || (n.as_string_node().is_some() && rn.cops.util.parser_eq.parser_sexp(self__cx.file.source.raw, n)[..].starts_with(b"(str"))
+}
+
+pub fn Checker.is_dstr(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> bool needs { std.sys.Env } {
+    n.as_interpolated_string_node().is_some() || (n.as_string_node().is_some() && rn.cops.util.parser_eq.parser_sexp(self__cx.file.source.raw, n)[..].starts_with(b"(dstr"))
+}
+
+pub fn Checker.is_dsym(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> bool needs { std.sys.Env } {
+    n.as_interpolated_symbol_node().is_some() || (n.as_symbol_node().is_some() && rn.cops.util.parser_eq.parser_sexp(self__cx.file.source.raw, n)[..].starts_with(b"(dsym"))
+}
+
+/// `Node#literal?`.
+pub fn Checker.is_literal(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> bool {
+    match n {
+        k10_ if (k10_.kind() == prism.Kind.StringNode || k10_.kind() == prism.Kind.InterpolatedStringNode || k10_.kind() == prism.Kind.XStringNode || k10_.kind() == prism.Kind.InterpolatedXStringNode || k10_.kind() == prism.Kind.IntegerNode || k10_.kind() == prism.Kind.FloatNode || k10_.kind() == prism.Kind.RationalNode || k10_.kind() == prism.Kind.ImaginaryNode || k10_.kind() == prism.Kind.SymbolNode || k10_.kind() == prism.Kind.InterpolatedSymbolNode || k10_.kind() == prism.Kind.ArrayNode || k10_.kind() == prism.Kind.HashNode || k10_.kind() == prism.Kind.KeywordHashNode || k10_.kind() == prism.Kind.RegularExpressionNode || k10_.kind() == prism.Kind.InterpolatedRegularExpressionNode || k10_.kind() == prism.Kind.TrueNode || k10_.kind() == prism.Kind.FalseNode || k10_.kind() == prism.Kind.NilNode || k10_.kind() == prism.Kind.RangeNode || k10_.kind() == prism.Kind.SourceFileNode || k10_.kind() == prism.Kind.SourceLineNode) => true
+        _ => false
+    } || (self__cx.cfg.whitequark && (match n.as_call_node() { .Some(c) => rn.cops.util.parser_eq.signed_numeric(c).is_some(), .None => false }))
+}
+
+pub fn Checker.text(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> str {
+    let l = n.location()
+    self__cx.file.source.text(l.start(), l.end()).clone()
+}
+
+pub fn Checker.except_key_source(self_: Checker, self__cx: CheckerCx, key: prism.Node) -> str needs { std.sys.Env } {
+    if key.as_array_node() is .Some(array) {
+        let percent = (match array.opening_loc() { .Some(o) => o.as_slice().starts_with(b"%"), .None => false })
+        let parts: Vec<str> = ({
+            let o12_: Vec<str> = []
+            for v in array.elements().iter() {
+                let x11_ = ({
+                    if percent { self_.decorate_source(self__cx, v) } else { self_.text(self__cx, v) }
+                })
+                o12_.push(x11_)
+            }
+            o12_
+        })
+        return rs.seq.join(parts, ", ")
+    }
+    if self_.is_literal(self__cx, key) { self_.text(self__cx, key) } else { "*${self_.text(self__cx, key)}" }
+}
+
+pub fn Checker.decorate_source(self_: Checker, self__cx: CheckerCx, v: prism.Node) -> str needs { std.sys.Env } {
+    if self_.is_dsym(self__cx, v) { return ":\"${self_.text(self__cx, v)}\"" }
+    if self_.is_dstr(self__cx, v) { return "\"${self_.text(self__cx, v)}\"" }
+    if v.as_symbol_node().is_some() { return ":${self_.text(self__cx, v)}" }
+    if v.as_string_node() is .Some(s) {
+        let value = self__cx.file.source.decode_bytes(s.unescaped())
+        let out = "'".clone()
+        for ch in rs.text.chars(value) {
+            if ch == '\'' || ch == '\\' { out.push_scalar('\\') }
+            out.push_scalar(ch)
+        }
+        out.push_scalar('\'')
+        return out
+    }
+    "'${self_.text(self__cx, v)}'"
+}
+
+/// The block's Parser shape (`block_with_first_arg_check?`).
+pub fn block_with_first_arg_check(block: prism.BlockNode) -> Option<Matched> {
+    if rn.cops.util.shapes.block_kind(block) != rn.cops.util.shapes.BlockKind.Block { return .None }
+    let params = (match (match block.parameters() { .Some(t14_) => t14_, .None => return .None }).as_block_parameters_node() { .Some(t13_) => t13_, .None => return .None })
+    if params.locals().first().is_some() { return .None }
+    let p = (match params.parameters() { .Some(t15_) => t15_, .None => return .None })
+    let rest_ok = (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_some(), .None => true })
+    if !(rest_ok && p.optionals().first().is_none() && p.posts().first().is_none() && p.keywords().first().is_none() && p.keyword_rest().is_none() && p.block().is_none()) { return .None }
+    let req: Vec<prism.Node> = ({
+        let o17_: Vec<prism.Node> = []
+        for x16_ in p.requireds().iter() { o17_.push(x16_) }
+        o17_
+    })
+    if req.len() != 2 { return .None }
+    let key = (match req[0].as_required_parameter_node() { .Some(t18_) => t18_, .None => return .None })
+    let value = (match req[1].as_required_parameter_node() { .Some(t19_) => t19_, .None => return .None })
+    let key_name = key.name().as_slice().to_vec()
+    let stmts = (match (match block.body() { .Some(t21_) => t21_, .None => return .None }).as_statements_node() { .Some(t20_) => t20_, .None => return .None })
+    let list = stmts.body()
+    if list.len() != 1 { return .None }
+    let body = (match list.first() { .Some(t22_) => t22_, .None => return .None })
+    let body = (match as_send(body) { .Some(t23_) => t23_, .None => return .None })
+    let (send, negated) = if key_comparison(body, key_name) { (body, false) } else if body.name().as_slice() == b"!" && args(body).is_empty() {
+        let inner = (match as_send((match body.receiver() { .Some(t25_) => t25_, .None => return .None })) { .Some(t24_) => t24_, .None => return .None })
+        if !key_comparison(inner, key_name) { return .None }
+        (inner, true)
+    } else { return .None }
+    .Some(Matched { key_name, value_name: value.name().as_slice().to_vec(), send, negated })
+}
+
+/// `range_include?`: a range argument, or a range receiver inside any
+/// number of `begin`s (each replaced by its first child).
+pub fn range_include(send: prism.CallNode) -> Result<bool, Raised> {
+    if args(send)[0].as_range_node().is_some() { return .Ok(true) }
+    let receiver = (match rs.opt.ok_or(send.receiver(), Raised {}) { .Ok(t26_) => t26_, .Err(e_) => return .Err(e_) })
+    while receiver.as_parentheses_node() is .Some(paren) {
+        let body = (match rs.opt.ok_or(paren.body(), Raised {}) { .Ok(t27_) => t27_, .Err(e_) => return .Err(e_) })
+        receiver = match body.as_statements_node() {
+            .Some(s) => (match rs.opt.ok_or(s.body().first(), Raised {}) { .Ok(t28_) => t28_, .Err(e_) => return .Err(e_) })
+            .None => body
+        }
+    }
+    .Ok(receiver.as_range_node().is_some())
+}
+
+/// `slices_key?`: no read of the value variable on either side, and the
+/// receiver (`in?`) or first argument has the key's source.
+pub fn slices_key(raw: [u8], send: prism.CallNode, receiver: bool, m: Matched) -> bool {
+    let recv = rs.opt.unwrap(send.receiver())
+    let first = args(send)[0]
+    if is_lvar(recv, m.value_name) || is_lvar(first, m.value_name) { return false }
+    let node = if receiver { recv } else { first }
+    src(raw, node) == m.key_name
+}
+
+/// `except_key`: the side of the comparison whose source is not the
+/// key argument's (the argument when both are).
+pub fn except_key(raw: [u8], m: Matched) -> prism.Node {
+    let lhs = rs.opt.unwrap(m.send.receiver())
+    if src(raw, lhs) == m.key_name { args(m.send)[0] } else { lhs }
+}
+
+pub fn semantically_except_method_included(name: [u8], negated: bool) -> bool {
+    if negated { name == b"exclude?" } else { name == b"include?" || name == b"in?" }
+}

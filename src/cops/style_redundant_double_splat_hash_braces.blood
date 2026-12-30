@@ -1,0 +1,379 @@
+namespace rn.cops.style_redundant_double_splat_hash_braces
+
+pub const COP_NAME: str = "Style/RedundantDoubleSplatHashBraces"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantDoubleSplatHashBraces), notes: "0 diffs: spec corpus (15), 5 default repos + src (17), Enabled: true variant, edge files (merge/merge! chains, &., heredocs, comments, CRLF/BOM/tabs, Ruby 2.7/3.4); -a/-A 0 diffs incl. discourse; receiverless `merge` NoMethodError reproduced" }
+
+pub const MSG: str = "Remove the redundant double splat and braces, use keyword arguments directly."
+
+@derive(Copy)
+pub struct RedundantDoubleSplatHashBraces {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn RedundantDoubleSplatHashBraces.name(self_: RedundantDoubleSplatHashBraces) -> str from {} { COP_NAME }
+
+pub fn RedundantDoubleSplatHashBraces.configure(self_: RedundantDoubleSplatHashBraces, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantDoubleSplatHashBracesCfg(Box.new(Cfg {})))
+}
+
+pub fn RedundantDoubleSplatHashBraces.native_autocorrect(self_: RedundantDoubleSplatHashBraces) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let (w, w_cx) = (Walker { stack: [], seen: Set.new(), offenses: [] }, WalkerCx { file })
+    for (id, node) in nodes.of(prism.Kind.HashNode) {
+        // The old walk's stack: the ancestors (and the node) that
+        // ruby-prism's visitor entered through `visit_branch_node_enter`.
+        w.stack.clear()
+        rs.seq.extend(mut w.stack, ({
+            let o0_: Vec<u32> = []
+            for q2_ in nodes.ancestors(id) {
+                let a = q2_
+                if !(nodes.entered(a)) { continue }
+                let a = q2_
+                let x1_ = nodes.node(a).index()
+                o0_.push(x1_)
+            }
+            o0_
+        }))
+        w.stack.reverse()
+        if nodes.entered(id) { w.stack.push(node.index()) }
+        w.on_hash(w_cx, rs.opt.unwrap(node.as_hash_node()))
+    }
+    w.offenses
+}
+
+pub fn is_merge(name: [u8]) -> bool { name == b"merge" || name == b"merge!" }
+
+pub fn same(a: prism.Node, b: prism.Node) -> bool {
+    let (la, lb) = (a.location(), b.location())
+    la.start().to_u32() == lb.start().to_u32() && la.end().to_u32() == lb.end().to_u32()
+}
+
+/// The Parser parent of a node, as far as this cop looks at it.
+pub enum Parent {
+    /// A `send`/`csend`: the Prism `CallNode` at this stack index.
+    Call(u64)
+    /// A Parser `send` with no Prism node of its own (op-assign readers,
+    /// index and target sends): whether it is named `merge`/`merge!`.
+    Synth(bool)
+    Kwsplat
+    Other
+}
+
+/// The Parser parent of `stack[i]` (never a call with a literal block,
+/// whose parent is the `block`).
+pub fn parser_parent(tree: prism.Tree, stack: [u32], i: u64) -> Parent {
+    let child = tree.at(stack[i])
+    if i == 0 { return Parent.Other }
+    let j = i - 1
+    if tree.at(stack[j]).as_arguments_node().is_some() {
+        if j == 0 { return Parent.Other }
+        j -= 1
+    }
+    let p = tree.at(stack[j])
+    if p.as_call_node().is_some() {
+        if j > 0 && tree.at(stack[j - 1]).as_match_write_node().is_some() { return Parent.Other }
+        return Parent.Call(j)
+    }
+    if p.as_assoc_splat_node().is_some() { return Parent.Kwsplat }
+    if p.as_call_operator_write_node() is .Some(n) {
+        return if parser_parent_is_recv(child, n.receiver()) { Parent.Synth(is_merge(n.read_name().as_slice())) } else { Parent.Other }
+    }
+    if p.as_call_or_write_node() is .Some(n) {
+        return if parser_parent_is_recv(child, n.receiver()) { Parent.Synth(is_merge(n.read_name().as_slice())) } else { Parent.Other }
+    }
+    if p.as_call_and_write_node() is .Some(n) {
+        return if parser_parent_is_recv(child, n.receiver()) { Parent.Synth(is_merge(n.read_name().as_slice())) } else { Parent.Other }
+    }
+    let value = if p.as_index_operator_write_node() is .Some(n) { Option.Some(n.value()) } else if p.as_index_or_write_node() is .Some(n) { Option.Some(n.value()) } else if p.as_index_and_write_node() is .Some(n) { Option.Some(n.value()) } else if p.as_index_target_node().is_some() || p.as_call_target_node().is_some() { return Parent.Synth(false) } else { return Parent.Other }
+    if (match value { .Some(v) => same(v, child), .None => false }) { Parent.Other } else { Parent.Synth(false) }
+}
+
+pub fn has_literal_block(call: prism.CallNode) -> bool {
+    (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+}
+
+/// `mergeable?` for the Parser `send` of the `CallNode` at `stack[i]`.
+pub fn mergeable_call(tree: prism.Tree, stack: [u32], i: u64) -> bool {
+    let call = rs.opt.unwrap(tree.at(stack[i]).as_call_node())
+    if !is_merge(call.name().as_slice()) { return false }
+    if has_literal_block(call) { return true }
+    match parser_parent(tree, stack, i) {
+        Parent.Call(j) => mergeable_call(tree, stack, j)
+        Parent.Synth(merge) => merge
+        Parent.Kwsplat | Parent.Other => true
+    }
+}
+
+/// A Parser node, for `Node#receiver`.
+pub enum PNode {
+    Send(prism.CallNode)
+    /// An `any_block`, with its call when that is a `send`/`csend`.
+    Block(Option<prism.CallNode>)
+    Other(prism.Node)
+}
+
+pub fn pnode(node: prism.Node) -> PNode {
+    if node.as_call_node() is .Some(c) {
+        if has_literal_block(c) { PNode.Block(Option.Some(c)) } else { PNode.Send(c) }
+    } else if node.as_lambda_node().is_some() {
+        // `(block (send nil :lambda) ...)`: the send has no receiver.
+        PNode.Block(Option<prism.CallNode>.None)
+    } else if (match node.as_super_node() { .Some(s) => (match s.block() { .Some(b) => b.as_block_node().is_some(), .None => false }), .None => false }) || (match node.as_forwarding_super_node() { .Some(s) => s.block().is_some(), .None => false }) { PNode.Block(Option<prism.CallNode>.None) } else { PNode.Other(node) }
+}
+
+/// `Node#receiver`, as the receiver's node index.
+pub fn receiver(node: prism.Node) -> Option<u32> {
+    match pnode(node) {
+        PNode.Send(c) => match c.receiver() { .Some(x3_) => Option<u32>.Some(x3_.index()), .None => Option<u32>.None }
+        PNode.Block(.Some(c)) => match c.receiver() { .Some(x4_) => Option<u32>.Some(x4_.index()), .None => Option<u32>.None }
+        PNode.Block(.None) | PNode.Other(_) => Option<u32>.None
+    }
+}
+
+pub fn root_receiver(node: prism.Node) -> Option<u32> {
+    let r = receiver(node)?
+    while receiver(node.t.at(r)) is .Some(next) { r = next }
+    .Some(r)
+}
+
+/// `allowed_double_splat_receiver?`.
+pub fn allowed_double_splat_receiver(kwsplat: prism.AssocSplatNode) -> bool {
+    let .Some(first) = kwsplat.value() else { return false }
+    match pnode(first) {
+        PNode.Block(_) => true
+        PNode.Send(_) => !match root_receiver(first) {
+            .Some(r) => match pnode(first.t.at(r)) {
+                PNode.Other(n) => n.as_hash_node().is_some() || n.as_keyword_hash_node().is_some()
+                _ => false
+            }
+            .None => false
+        }
+        PNode.Other(_) => false
+    }
+}
+
+/// A mergeable Parser `send` under the `kwsplat`.
+pub struct Merge {
+    /// `loc.dot.begin_pos`.
+    dot: Option<u64>
+    /// `source_range.end_pos`.
+    end: u64
+    /// `convert_to_new_arguments`.
+    args: Vec<str>
+}
+
+/// What [MergeCollector] reads but never changes.
+@derive(Copy)
+pub struct MergeCollectorCx {
+    tree: view prism.Tree
+    src: view rn.source.SourceFile
+}
+
+/// `kwsplat.each_descendant(:call).select { mergeable? }`, in order.
+pub struct MergeCollector {
+    stack: Vec<u32>
+    merges: Vec<Merge>
+}
+
+pub fn MergeCollector.text(self_: MergeCollector, self__cx: MergeCollectorCx, node: prism.Node) -> str {
+    let l = node.location()
+    self__cx.src.text(l.start(), l.end()).clone()
+}
+
+pub fn MergeCollector.argument(self_: MergeCollector, self__cx: MergeCollectorCx, arg: prism.Node) -> str {
+    if arg.as_hash_node() is .Some(h) {
+        // `hash_argument_source`: the pairs only.
+        rs.seq.join(({
+            let o6_: Vec<str> = []
+            for q7_ in h.elements().iter() {
+                let e = q7_
+                if !(e.as_assoc_node().is_some()) { continue }
+                let e = q7_
+                let x5_ = self_.text(self__cx, e)
+                o6_.push(x5_)
+            }
+            o6_
+        }), ", ")
+    } else if arg.as_keyword_hash_node().is_some() { self_.text(self__cx, arg) } else { "**${self_.text(self__cx, arg)}" }
+}
+
+pub fn MergeCollector.synth(mut self_: MergeCollector, self__cx: MergeCollectorCx, name: [u8], dot: Option<prism.Location>, end: u64) {
+    if is_merge(name) {
+        self_.merges.push(Merge { dot: (match dot { .Some(d) => Option.Some(d.start()), .None => Option<u64>.None }), end, args: [] })
+    }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn MergeCollector.visit(mut self_: MergeCollector, self__cx: MergeCollectorCx, node: prism.Node) {
+    if !node.is_leaf() { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+    if !node.is_leaf() { self_.visit_branch_node_leave(self__cx) }
+}
+
+pub fn MergeCollector.visit_direct(mut self_: MergeCollector, self__cx: MergeCollectorCx, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
+        .CallOperatorWriteNode => self_.visit_call_operator_write_node(self__cx, rs.opt.unwrap(node.as_call_operator_write_node()))
+        .CallOrWriteNode => self_.visit_call_or_write_node(self__cx, rs.opt.unwrap(node.as_call_or_write_node()))
+        .CallAndWriteNode => self_.visit_call_and_write_node(self__cx, rs.opt.unwrap(node.as_call_and_write_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn MergeCollector.visit_below(mut self_: MergeCollector, self__cx: MergeCollectorCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = self__cx.tree.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn MergeCollector.visit_branch_node_enter(mut self_: MergeCollector, self__cx: MergeCollectorCx, node: prism.Node) { self_.stack.push(node.index()) }
+
+pub fn MergeCollector.visit_branch_node_leave(mut self_: MergeCollector, self__cx: MergeCollectorCx) { let _ = self_.stack.try_pop() }
+
+pub fn MergeCollector.visit_call_node(mut self_: MergeCollector, self__cx: MergeCollectorCx, node: prism.CallNode) {
+    let top = self_.stack.len() - 1
+    if self_.stack.len() > 1 && mergeable_call(self__cx.tree, self_.stack, top) {
+        let args: Vec<str> = ((match node.arguments() { .Some(a) => Option<Vec<str>>.Some(({
+            let o9_: Vec<str> = []
+            for x in a.arguments().iter() {
+                let x8_ = self_.argument(self__cx, x)
+                o9_.push(x8_)
+            }
+            o9_
+        })), .None => Option<Vec<str>>.None }) ?? [])
+        if (match node.block() { .Some(x10_) if (match x10_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x10_), _ => Option<prism.Node>.None }) is .Some(b) { args.push(self_.argument(self__cx, b)) }
+        self_.merges.push(Merge { dot: (match node.call_operator_loc() { .Some(d) => Option.Some(d.start()), .None => Option<u64>.None }), end: rn.cops.util.shapes.send_range(node).1, args })
+    }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn MergeCollector.visit_call_operator_write_node(mut self_: MergeCollector, self__cx: MergeCollectorCx, node: prism.CallOperatorWriteNode) {
+    let end = (match node.message_loc() { .Some(m) => m.end(), .None => 0 })
+    self_.synth(self__cx, node.read_name().as_slice(), node.call_operator_loc(), end)
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn MergeCollector.visit_call_or_write_node(mut self_: MergeCollector, self__cx: MergeCollectorCx, node: prism.CallOrWriteNode) {
+    let end = (match node.message_loc() { .Some(m) => m.end(), .None => 0 })
+    self_.synth(self__cx, node.read_name().as_slice(), node.call_operator_loc(), end)
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn MergeCollector.visit_call_and_write_node(mut self_: MergeCollector, self__cx: MergeCollectorCx, node: prism.CallAndWriteNode) {
+    let end = (match node.message_loc() { .Some(m) => m.end(), .None => 0 })
+    self_.synth(self__cx, node.read_name().as_slice(), node.call_operator_loc(), end)
+    self_.visit_below(self__cx, node.as_node())
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    stack: Vec<u32>
+    /// `current_offense_locations`.
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Walker.on_hash(mut self_: Walker, self__cx: WalkerCx, hash: prism.HashNode) needs { rn.cops.Report } {
+    let elements: Vec<prism.Node> = ({
+        let o12_: Vec<prism.Node> = []
+        for x11_ in hash.elements().iter() { o12_.push(x11_) }
+        o12_
+    })
+    let pairs: Vec<prism.AssocNode> = ({
+        let o14_: Vec<prism.AssocNode> = []
+        for e in elements {
+            let .Some(x13_) = e.as_assoc_node() else { continue }
+            o14_.push(x13_)
+        }
+        o14_
+    })
+    if pairs.is_empty() || pairs.any({ p => p.operator_loc().is_some() }) { return }
+    let top = self_.stack.len() - 1
+    let tree = self__cx.file.parse
+    let ok = match parser_parent(tree, self_.stack, top) {
+        Parent.Call(j) => mergeable_call(tree, self_.stack, j)
+        Parent.Synth(merge) => merge
+        Parent.Kwsplat => true
+        Parent.Other => false
+    }
+    if !ok { return }
+    let .Some(kwsplat) = ({
+        let o18_: Option<prism.AssocSplatNode> = .None
+        let v20_ = self_.stack[..top]
+        for i19_ in 0..v20_.len() {
+            let x17_ = tree.at(v20_[v20_.len() - 1 - i19_])
+            let n = x17_
+            o18_ = n.as_assoc_splat_node()
+            if o18_.is_some() { break }
+        }
+        o18_
+    }) else { return }
+    if allowed_double_splat_receiver(kwsplat) { return }
+    let loc = kwsplat.location()
+    let (begin, end) = (loc.start(), loc.end())
+    if !self_.seen.insert((begin, end)) { return }
+    let corrector = if self__cx.file.enabled_lines(COP_NAME, begin, end) {
+        match self_.autocorrect(self__cx, hash, elements, kwsplat) {
+            .Ok(c) => Option.Some(move c)
+            .Err(()) => return
+        }
+    } else { Option<rn.corrector.Corrector>.None }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, correctable: true, corrector, ..rn.offense.Offense.default() })
+}
+
+/// The corrector block; `Err` when it raises (recorded as a cop error).
+pub fn Walker.autocorrect(self_: Walker, self__cx: WalkerCx, hash: prism.HashNode, elements: [prism.Node], kwsplat: prism.AssocSplatNode) -> Result<rn.corrector.Corrector, ()> needs { rn.cops.Report } {
+    let src = self__cx.file.source
+    let c = rn.corrector.Corrector.new(src.raw.len())
+    let op = kwsplat.operator_loc()
+    let open = hash.opening_loc().start()
+    let close = hash.closing_loc().end()
+    let first = elements[0].location().start()
+    let last = elements[elements.len() - 1].location().end()
+    let res = c.remove(op.start(), op.end())
+    res = (match res { .Ok(_u22_) => c.remove(open, first), .Err(v21_) => Result<(), rn.corrector.CorrectorError>.Err(v21_) })
+    res = (match res { .Ok(_u24_) => c.remove(last, close), .Err(v23_) => Result<(), rn.corrector.CorrectorError>.Err(v23_) })
+    let (collector, collector_cx) = (MergeCollector { stack: [], merges: [] }, MergeCollectorCx { src, tree: self__cx.file.parse })
+    collector.visit(collector_cx, kwsplat.as_node())
+    let merges = collector.merges
+    if rs.seq.first_view(merges) is .Some(first_m) && rs.seq.last_view(merges) is .Some(last_m) {
+        let .Some(dot) = last_m.dot else {
+            let hb = hash.location().start()
+            self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, hb) + 1), column: Option.Some(rn.cops.util.column(src, hb)), class: "NoMethodError", message: "undefined method `begin' for nil" })
+            return .Err(())
+        }
+        let new_source: str = ""
+        for i in 0..merges.len() {
+            let m = merges[merges.len() - 1 - i]
+            new_source.push(", ")
+            new_source.push(rs.seq.join(m.args, ", "))
+        }
+        let (b, e) = (std.num.min(dot, first_m.end), std.num.max(dot, first_m.end))
+        res = (match res { .Ok(_u28_) => c.replace(b, e, new_source), .Err(v27_) => Result<(), rn.corrector.CorrectorError>.Err(v27_) })
+    }
+    if res.is_err() {
+        let hb = hash.location().start()
+        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, hb) + 1), column: Option.Some(rn.cops.util.column(src, hb)), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
+        return .Err(())
+    }
+    .Ok(move c)
+}
+
+pub fn parser_parent_is_recv(child: prism.Node, r: Option<prism.Node>) -> bool { (match r { .Some(r) => same(r, child), .None => false }) }

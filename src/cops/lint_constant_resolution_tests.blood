@@ -1,0 +1,104 @@
+namespace rn.cops.lint_constant_resolution
+
+priv fn run(src: str, only: [str], ignore: [str], ruby: f64) -> Vec<str> needs { prism.C, std.sys.Env } {
+    run_engine(src, only, ignore, ruby, ruby < 3.3)
+}
+
+priv fn run_engine(src: str, only: [str], ignore: [str], ruby: f64, ascii_constants: bool) -> Vec<str> needs { prism.C, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let parse = prism.parse_latest(src)
+    let cfg = Cfg { only: ({
+        let o1_: Vec<str> = []
+        for s in only {
+            let x0_ = s.clone()
+            o1_.push(x0_)
+        }
+        o1_
+    }), only_empty: only.is_empty(), ignore: ({
+        let o3_: Vec<str> = []
+        for s in ignore {
+            let x2_ = s.clone()
+            o3_.push(x2_)
+        }
+        o3_
+    }), numblock: ruby >= 2.7, itblock: ruby >= 3.4, ascii_constants }
+    let offs = check(source, rn.cops.nodes.NodeIndex.build(parse.node()), cfg)
+    rs.seq.sort_by_key(mut offs, { o => o.begin })
+    ({
+        let o5_: Vec<str> = []
+        for o in offs {
+            let x4_ = "${src[o.begin..o.end]}@${o.begin}"
+            o5_.push(x4_)
+        }
+        o5_
+    })
+}
+
+priv const NONE: [str; 0] = []
+
+test "unqualified only" {
+    provide { prism.C, std.sys.Host } {
+        assert (run("Foo::Bar::Baz\n::Qux::Q\nx::Y\n", [], [], 3.4)) == ["Foo@0"]
+        assert (run("defined?(Z)\nA = B\nC::D = 1\n", [], [], 3.4)) == ["Z@9", "B@16", "C@18"]
+        assert (run("A, B::C = 1, 2\nx = __ENCODING__\n", [], [], 3.4)) == ["B@3"]
+    }
+}
+
+test "shorthand pair values drop the colon" {
+    provide { prism.C, std.sys.Host } {
+        let src: str = "x = {Foo:}\ncall(Bar:)\ny = {Baz: 1}\n"
+        assert (run(src, [], [], 3.4)) == ["Foo@5", "Bar@16"]
+        assert (run(src, [], ["Foo"], 3.4)) == ["Bar@16"]
+        assert (run(src, ["Foo"], [], 3.4)) == ["Foo@5"]
+    }
+}
+
+test "class and module parents" {
+    provide { prism.C, std.sys.Host } {
+        let src: str = "class A < B\n  C\nend\nclass D::E < F::G\n  H\n  I\nend\nmodule M; N; end\nclass << S; T; end\nclass J; K; rescue; end\n"
+        assert (run(src, [], [], 3.4)) == ["D@26", "F@33", "H@40", "I@44", "S@76", "T@79", "K@95"]
+    }
+}
+
+test "casgn with class new" {
+    provide { prism.C, std.sys.Host } {
+        assert (run("A::B = Class.new\n", [], [], 3.4)) == ["Class@7"]
+        assert (run("A::B = ::Module.new do\nend\n", [], [], 3.4)) == NONE
+        assert (run("A::B = Class::new(&b)\n", [], [], 3.4)) == ["Class@7"]
+        assert (run("A::B = Class&.new\n", [], [], 3.4)) == ["A@0", "Class@7"]
+        assert (run("A::B ||= Class.new\n", [], [], 3.4)) == ["A@0", "Class@9"]
+        assert (run("A::B = Class.new { _1 }\n", [], [], 3.4)) == ["A@0", "Class@7"]
+        assert (run("A::B = Class.new { _1 }\n", [], [], 2.6)) == ["Class@7"]
+        assert (run("A::B = Class.new { it }\n", [], [], 3.3)) == ["Class@7"]
+        assert (run("A::B = Class.new { it }\n", [], [], 3.4)) == ["A@0", "Class@7"]
+    }
+}
+
+test "non ascii constants by engine" {
+    provide { prism.C, std.sys.Host } {
+        let src: str = "\u{c9}t::X\nFoo\n"
+        assert (run(src, [], [], 3.4)) == ["\u{c9}t@0", "Foo@7"]
+        assert (run(src, [], [], 2.7)) == ["Foo@7"]
+        assert (run(src, ["\u{c9}t"], [], 3.4)) == ["\u{c9}t@0"]
+    }
+}
+
+test "only and ignore" {
+    provide { prism.C, std.sys.Host } {
+        let src: str = "Foo\nBar\nFoo::Bar\n"
+        assert (run(src, ["Bar"], [], 3.4)) == ["Bar@4"]
+        assert (run(src, [], ["Foo"], 3.4)) == ["Bar@4"]
+        assert (run(src, ["Foo"], ["Foo"], 3.4)) == NONE
+    }
+}
+
+test "only without string names matches nothing" {
+    provide { prism.C, std.sys.Host } {
+        // `Only: [1]`: no string names survive, but `Only.empty?` is false.
+        let src: str = "Foo\n"
+        let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+        let parse = prism.parse_latest(src)
+        let cfg = Cfg { only: [], only_empty: false, ignore: [], numblock: true, itblock: true, ascii_constants: false }
+        assert (check(source, rn.cops.nodes.NodeIndex.build(parse.node()), cfg).is_empty())
+    }
+}

@@ -1,0 +1,186 @@
+namespace rn.cops.lint_duplicate_require
+
+pub const COP_NAME: str = "Lint/DuplicateRequire"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintDuplicateRequire), notes: "0 diffs: spec corpus, 10 real-repo runs (own/default config, no offenses), autocorrect a/A on rails/mastodon/discourse and A on the spec corpus; no options; argument key via util::ParserEq (block arguments by its block serialization)" }
+
+@derive(Copy)
+pub struct DuplicateRequire {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn DuplicateRequire.name(self_: DuplicateRequire) -> str from {} { COP_NAME }
+
+pub fn DuplicateRequire.native_autocorrect(self_: DuplicateRequire) -> bool { true }
+
+pub fn DuplicateRequire.configure(self_: DuplicateRequire, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintDuplicateRequireCfg(Box.new(Cfg {})))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let enc = file.source.encoding()
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let (c, c_cx) = (Checker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, stale_heredoc_hash: false, legacy_static_regexp: whitequark && file.config.target_ruby_version() < 3.3, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, offenses: [] }, CheckerCx { source: file.source })
+    for (_, n) in file.nodes().of(prism.Kind.StatementsNode) {
+        let node = rs.opt.unwrap(n.as_statements_node())
+        if node.body().len() >= 2 { c.on_statements(c_cx, node) }
+    }
+    c.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+}
+
+pub struct Checker {
+    eq: rn.cops.util.parser_eq.ParserEq
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The method name of a `require_call?` match.
+pub fn require_call(call: prism.CallNode) -> Option<str> {
+    if call.is_safe_navigation() || (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
+    let name = match call.name().as_slice() {
+        k0_ if k0_ == b"require" => "require".clone()
+        k1_ if k1_ == b"require_relative" => "require_relative".clone()
+        _ => return .None
+    }
+    if call.receiver() is .Some(recv) {
+        let kernel = if recv.as_constant_read_node() is .Some(c) { c.name().as_slice() == b"Kernel" } else if recv.as_constant_path_node() is .Some(p) {
+            (match p.name() { .Some(n) => n.as_slice() == b"Kernel", .None => false })
+        } else { false }
+        if !kernel { return .None }
+    }
+    .Some(move name)
+}
+
+pub fn Checker.on_statements(mut self_: Checker, self__cx: CheckerCx, node: prism.StatementsNode) needs { std.sys.Env } {
+    let required: Set<(str, Vec<u8>, Vec<bool>)> = Set.new()
+    for stmt in node.body().iter() {
+        let .Some(call) = stmt.as_call_node() else { continue }
+        let .Some(method) = require_call(call) else { continue }
+        let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+        if args.len() != 1 { continue }
+        let arg = args[0]
+        let key = (method.clone(), self_.eq.sexp(arg), zero_float_signs(self_.eq, arg))
+        if required.insert(move key) { continue }
+        let l = call.location()
+        let (begin, end) = (l.start(), l.end())
+        let edit = self_.statement_removal(self__cx, begin, end)
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, "Duplicate `${method}` detected.", begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
+    }
+}
+
+/// `RangeHelp#range_for_statement_removal`.
+pub fn Checker.statement_removal(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> rn.offense.Edit {
+    let src = self__cx.source.raw
+    let line_end = (match ({
+        let o5_: Option<u64> = .None
+        let i6_: u64 = 0
+        for x4_ in src[end..] {
+            let b = x4_
+            if (b == '\n') {
+                o5_ = .Some(i6_)
+                break
+            }
+            i6_ += 1
+        }
+        o5_
+    }) { .Some(i) => end + i, .None => src.len() })
+    let rest = src[end..line_end]
+    let rest_ok = match ({
+        let o8_: Option<u64> = .None
+        let i9_: u64 = 0
+        for x7_ in rest {
+            let b = x7_
+            if (!rn.cops.util.is_space(b)) {
+                o8_ = .Some(i9_)
+                break
+            }
+            i9_ += 1
+        }
+        o8_
+    }) {
+        .None => true
+        .Some(i) => rest[i] == '#'
+    }
+    if rn.cops.util.begins_its_line(self__cx.source, begin) && rest_ok {
+        return rn.cops.util.shapes.whole_lines_removal(src, begin, end)
+    }
+    let stop = end + ({
+        let o11_: u64 = 0
+        for q12_ in src[end..] {
+            let b = q12_
+            if !(b == ' ' || b == '\t') { break }
+            let x10_ = q12_
+            o11_ += 1
+        }
+        o11_
+    })
+    rn.offense.Edit { begin, end: stop, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None }
+}
+
+/// The signs (`true`: negative) of the zero float literals in `node`, in
+/// source order, as Parser builds them: the part of `Node#to_s` that
+/// [`ParserEq.sexp`] leaves out.
+pub fn zero_float_signs(eq: rn.cops.util.parser_eq.ParserEq, node: prism.Node) -> Vec<bool> {
+    let v = ZeroFloats { fold: eq.fold_signed_numeric, signs: [] }
+    v.visit(node)
+    v.signs
+}
+
+pub struct ZeroFloats {
+    fold: bool
+    signs: Vec<bool>
+}
+
+/// A numeric literal, negated if `neg`.
+pub fn ZeroFloats.numeric(mut self_: ZeroFloats, node: prism.Node, neg: bool) {
+    if node.as_float_node() is .Some(f) { self_.float(f, neg) } else if node.as_imaginary_node() is .Some(i) { self_.numeric(i.numeric(), neg) }
+}
+
+pub fn ZeroFloats.float(mut self_: ZeroFloats, node: prism.FloatNode, neg: bool) {
+    let f = node.value()
+    if f == 0.0 { self_.signs.push(rs.num.is_sign_negative(f) != neg) }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn ZeroFloats.visit(mut self_: ZeroFloats, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn ZeroFloats.visit_direct(mut self_: ZeroFloats, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
+        .FloatNode => self_.visit_float_node(rs.opt.unwrap(node.as_float_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn ZeroFloats.visit_below(mut self_: ZeroFloats, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn ZeroFloats.visit_call_node(mut self_: ZeroFloats, node: prism.CallNode) {
+    if self_.fold && rn.cops.util.parser_eq.signed_numeric(node) is .Some(r) {
+        // parser_whitequark folds the sign into the literal.
+        self_.numeric(r, node.name().as_slice() == b"-@")
+        return
+    }
+    self_.visit_below(node.as_node())
+}
+
+pub fn ZeroFloats.visit_float_node(mut self_: ZeroFloats, node: prism.FloatNode) { self_.float(node, false) }

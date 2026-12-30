@@ -1,0 +1,702 @@
+namespace rn.cops.layout_rescue_ensure_alignment
+
+pub const COP_NAME: str = "Layout/RescueEnsureAlignment"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutRescueEnsureAlignment), notes: "0 diffs incl. edits: spec corpus (g01-g16, 56 offenses), all 10 corpus variants (56), BeginEndAlignment begin/disabled and IndentationStyle tabs variants on 3 repos, CRLF/BOM/tabs/heredoc/setter/access-modifier edge cases; difftest -a/-A 0 diffs" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct RescueEnsureAlignment {
+
+}
+
+/// The cop with its configuration read.
+@derive(Copy)
+pub struct Settings {
+    /// `Layout/BeginEndAlignment` is enabled with `start_of_line`.
+    start_of_line: bool
+    /// `Layout/IndentationStyle: tabs`.
+    tabs: bool
+}
+
+pub fn RescueEnsureAlignment.name(self_: RescueEnsureAlignment) -> str from {} { COP_NAME }
+
+pub fn RescueEnsureAlignment.native_autocorrect(self_: RescueEnsureAlignment) -> bool { true }
+
+pub fn RescueEnsureAlignment.configure(self_: RescueEnsureAlignment, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `conf['Enabled'] && conf['EnforcedStyleAlignWith'] == 'start_of_line'`.
+    let start_of_line = (match config.for_cop("Layout/BeginEndAlignment") { .Some(c) => ({
+        (match c.get("Enabled") { .Some(v) => v.truthy(), .None => false }) && c.str("EnforcedStyleAlignWith") == Option.Some("start_of_line")
+    }), .None => false })
+    let tabs = (match config.for_cop("Layout/IndentationStyle") { .Some(c) => c.str("EnforcedStyle"), .None => Option<view str>.None }) == Option.Some("tabs")
+    // `Severity` and `AutoCorrect` are applied by the runner.
+    .Ok(rn.cops.ConfiguredCop.LayoutRescueEnsureAlignmentSettings(Box.new(Settings { start_of_line, tabs })))
+}
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    // Offenses and errors only come from `rescue`/`ensure` clauses
+    // (`check_body`): without one there is nothing to walk for.
+    let nodes = file.nodes()
+    if nodes.ids_of(prism.Kind.RescueNode).is_empty() && nodes.ids_of(prism.Kind.EnsureNode).is_empty() { return [] }
+    let (w, w_cx) = (Walker { stack: Vec.new(), scopes: Vec.new(), scope_: true, offenses: Vec.new() }, WalkerCx { file, src: file.source.raw, idx: file.source.line_index(), cfg: self_ })
+    w.visit(w_cx, file.parse.node())
+    w.offenses
+}
+
+pub fn range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+pub fn key(n: prism.Node) -> (u64, u64) { range(n.location()) }
+
+/// How a Parser block's send looks to `aligned_with_line_break_method?`.
+@derive(Copy)
+pub enum SendLoc {
+    /// A `send`/`csend` (`Map.Send`): its dot and selector starts.
+    Send { dot: Option<u64>, selector: Option<u64> }
+    /// `super`, `zsuper`, `lambda`: no selector; the map's expression start
+    /// stands in for it.
+    Other(u64)
+}
+
+/// A Parser block (`block`, `numblock`, `itblock`, a lambda literal).
+@derive(Copy)
+pub struct Block {
+    /// Start of the block (its send's start).
+    start: u64
+    /// End of the send node's expression (without the block).
+    send_end: u64
+    send: SendLoc
+    /// `loc.begin`: `do` (or `{`).
+    open: (u64, u64)
+}
+
+/// The class of the `Parser::Source::Map` that has no `name`.
+@derive(Copy)
+pub enum MapClass {
+    Plain
+    Collection
+    Operator
+    Send
+}
+
+pub fn MapClass.class_name(self_: MapClass) -> str {
+    match self_ {
+        .Plain => "Parser::Source::Map"
+        .Collection => "Parser::Source::Map::Collection"
+        .Operator => "Parser::Source::Map::Operator"
+        .Send => "Parser::Source::Map::Send"
+    }
+}
+
+/// The node upstream's `alignment_node` returns.
+@derive(Copy)
+pub enum Align {
+    /// `start`: the node's source range start; `end`: the end of what
+    /// `alignment_source` reads (`loc.name`, `loc.begin`, ...), or `Err`
+    /// where reading it raises.
+    Plain { start: u64, end: Result<u64, MapClass> }
+    Block(Block)
+}
+
+/// The Parser block of a call with a literal block, a lambda, or a `super`
+/// with a block, plus its body.
+pub fn block_of(node: prism.Node) -> Option<(Block, Option<prism.Node>)> {
+    let start = node.location().start()
+    if node.as_call_node() is .Some(c) {
+        let b = (match (match c.block() { .Some(t1_) => t1_, .None => return .None }).as_block_node() { .Some(t0_) => t0_, .None => return .None })
+        let send = SendLoc.Send { dot: (match c.call_operator_loc() { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None }), selector: (match c.message_loc() { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None }) }
+        let blk = Block { start, send_end: rn.cops.util.shapes.send_range(c).1, send, open: range(b.opening_loc()) }
+        return .Some((blk, b.body()))
+    }
+    if node.as_lambda_node() is .Some(l) {
+        let blk = Block { start, send_end: l.operator_loc().end(), send: SendLoc.Other(start), open: range(l.opening_loc()) }
+        return .Some((blk, l.body()))
+    }
+    if node.as_super_node() is .Some(s) {
+        let b = (match (match s.block() { .Some(t3_) => t3_, .None => return .None }).as_block_node() { .Some(t2_) => t2_, .None => return .None })
+        let kw = range(s.keyword_loc())
+        let send_end = if s.rparen_loc() is .Some(r) { r.end() } else if s.arguments() is .Some(a) { a.location().end() } else { kw.1 }
+        let blk = Block { start, send_end, send: SendLoc.Other(kw.0), open: range(b.opening_loc()) }
+        return .Some((blk, b.body()))
+    }
+    if node.as_forwarding_super_node() is .Some(s) {
+        let b = (match s.block() { .Some(t4_) => t4_, .None => return .None })
+        let kw = range(s.keyword_loc())
+        let blk = Block { start, send_end: kw.1, send: SendLoc.Other(kw.0), open: range(b.opening_loc()) }
+        return .Some((blk, b.body()))
+    }
+    .None
+}
+
+/// For an assignment node (`assignment?`) with value `value`: the end of
+/// what `alignment_source` reads (`loc.name`, or the `lhs` range).
+pub fn assignment_end(p: prism.Node, value: (u64, u64)) -> Option<u64> {
+    if p.as_local_variable_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_instance_variable_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_class_variable_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_global_variable_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_constant_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_local_variable_operator_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_local_variable_or_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_local_variable_and_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_instance_variable_operator_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_instance_variable_or_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_instance_variable_and_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_class_variable_operator_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_class_variable_or_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_class_variable_and_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_global_variable_operator_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_global_variable_or_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_global_variable_and_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_constant_operator_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_constant_or_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_constant_and_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.name_loc().end()) } else { Option<u64>.None }) }
+    // `casgn`'s `loc.name`: the last segment.
+    if p.as_constant_path_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.target().name_loc().end()) } else { Option<u64>.None }) }
+    if p.as_constant_path_operator_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.target().location().end()) } else { Option<u64>.None }) }
+    if p.as_constant_path_or_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.target().location().end()) } else { Option<u64>.None }) }
+    if p.as_constant_path_and_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.target().location().end()) } else { Option<u64>.None }) }
+    if p.as_call_operator_write_node() is .Some(x) {
+        if key(x.value()) != value { return .None }
+        let end = match x.message_loc() {
+            .Some(l) => l.end()
+            .None => match x.call_operator_loc() {
+                .Some(l) => l.end()
+                .None => match x.receiver() { .Some(r) => r.location().end(), .None => x.location().start() }
+            }
+        }
+        return .Some(end)
+    }
+    if p.as_call_or_write_node() is .Some(x) {
+        if key(x.value()) != value { return .None }
+        let end = match x.message_loc() {
+            .Some(l) => l.end()
+            .None => match x.call_operator_loc() {
+                .Some(l) => l.end()
+                .None => match x.receiver() { .Some(r) => r.location().end(), .None => x.location().start() }
+            }
+        }
+        return .Some(end)
+    }
+    if p.as_call_and_write_node() is .Some(x) {
+        if key(x.value()) != value { return .None }
+        let end = match x.message_loc() {
+            .Some(l) => l.end()
+            .None => match x.call_operator_loc() {
+                .Some(l) => l.end()
+                .None => match x.receiver() { .Some(r) => r.location().end(), .None => x.location().start() }
+            }
+        }
+        return .Some(end)
+    }
+    if p.as_index_operator_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.closing_loc().end()) } else { Option<u64>.None }) }
+    if p.as_index_or_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.closing_loc().end()) } else { Option<u64>.None }) }
+    if p.as_index_and_write_node() is .Some(x) { return (if (key(x.value()) == value) { Option.Some(x.closing_loc().end()) } else { Option<u64>.None }) }
+    if p.as_multi_write_node() is .Some(x) {
+        if key(x.value()) != value { return .None }
+        if x.rparen_loc() is .Some(r) { return .Some(r.end()) }
+        // `mlhs` without parentheses spans its items (an implicit rest,
+        // `a, = ...`, is not one).
+        let end = x.location().start()
+        for n in ({
+            let o7_: Vec<prism.Node> = []
+            for x8_ in x.lefts().iter() { o7_.push(x8_) }
+            for x8_ in x.rights().iter() { o7_.push(x8_) }
+            o7_
+        }) { end = std.num.max(end, n.location().end()) }
+        if (match x.rest() { .Some(x9_) if (match x9_ { r => r.as_implicit_rest_node().is_none() }) => Option.Some(x9_), _ => Option<prism.Node>.None }) is .Some(r) { end = std.num.max(end, r.location().end()) }
+        return .Some(end)
+    }
+    .None
+}
+
+/// `child_nodes.first.loc.name.end_pos` for the first argument of an access
+/// modifier: `Err` with the map class when that node's map has no `name`.
+pub fn first_child_name_end(n: prism.Node) -> Result<u64, MapClass> from {} {
+    if n.as_def_node() is .Some(d) { return .Ok(d.name_loc().end()) }
+    if n.as_class_node() is .Some(c) { return .Ok(c.constant_path().location().end()) }
+    if n.as_module_node() is .Some(m) { return .Ok(m.constant_path().location().end()) }
+    if n.as_local_variable_read_node().is_some() || n.as_instance_variable_read_node().is_some() || n.as_class_variable_read_node().is_some() || n.as_global_variable_read_node().is_some() || n.as_constant_read_node().is_some() || n.as_constant_path_node().is_some() { return .Ok(n.location().end()) }
+    if assignment_name_end(n) is .Some(e) { return .Ok(e) }
+    if n.as_symbol_node().is_some() || n.as_string_node().is_some() || n.as_interpolated_string_node().is_some() || n.as_interpolated_symbol_node().is_some() || n.as_array_node().is_some() || n.as_hash_node().is_some() || n.as_keyword_hash_node().is_some() { return .Err(MapClass.Collection) }
+    if n.as_integer_node().is_some() || n.as_float_node().is_some() { return .Err(MapClass.Operator) }
+    if n.as_call_node().is_some() { return .Err(MapClass.Send) }
+    .Err(MapClass.Plain)
+}
+
+/// `loc.name` end of a variable/constant assignment used as a value.
+pub fn assignment_name_end(n: prism.Node) -> Option<u64> {
+    if n.as_local_variable_write_node() is .Some(x) { return .Some(x.name_loc().end()) }
+    if n.as_instance_variable_write_node() is .Some(x) { return .Some(x.name_loc().end()) }
+    if n.as_class_variable_write_node() is .Some(x) { return .Some(x.name_loc().end()) }
+    if n.as_global_variable_write_node() is .Some(x) { return .Some(x.name_loc().end()) }
+    if n.as_constant_write_node() is .Some(x) { return .Some(x.name_loc().end()) }
+    (match n.as_constant_path_write_node() { .Some(x) => Option.Some(x.target().name_loc().end()), .None => Option<u64>.None })
+}
+
+pub const ACCESS_MODIFIERS: [[u8]; 4] = [b"public", b"protected", b"private", b"module_function"]
+
+pub const ALTERNATIVE_ACCESS_MODIFIERS: [[u8]; 2] = [b"public_class_method", b"private_class_method"]
+
+/// A call that has a Parser argument (a block pass counts).
+pub fn has_args(c: prism.CallNode) -> bool { rn.cops.util.shapes.has_parser_args(c) }
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+    src: [u8]
+    idx: view rn.source.LineIndex
+    cfg: view Settings
+}
+
+pub struct Walker {
+    /// Ancestors entered through `visit` (not the typed children such as
+    /// `StatementsNode` bodies of `if`), with `in_macro_scope?` at each.
+    stack: Vec<(u32, bool)>
+    scopes: Vec<bool>
+    /// `in_macro_scope?` for the next node entered.
+    scope_: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Walker.line(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 { self__cx.idx.line_of(byte) }
+
+pub fn Walker.col(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 { self__cx.idx.line_col(byte).1 }
+
+/// `in_macro_scope?` of the node being visited.
+pub fn Walker.here(self_: Walker, self__cx: WalkerCx) -> bool {
+    (match rs.seq.last(self_.stack) { .Some(e) => e.1, .None => false })
+}
+
+/// First byte of the line holding `byte` that is not `\s`.
+pub fn Walker.first_non_space(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 {
+    let ls = self__cx.idx.line_start(self_.line(self__cx, byte))
+    let b = ls
+    while b < self__cx.src.len() && self__cx.src[b] != '\n' && rn.cops.util.is_space(self__cx.src[b]) { b += 1 }
+    b
+}
+
+pub fn Walker.enter(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rn.cops.Report } {
+    if node.as_begin_node() is .Some(b) {
+        if b.begin_keyword_loc() is .Some(kw) {
+            let kw = range(kw)
+            let align = Align.Plain { start: kw.0, end: Result<u64, MapClass>.Ok(kw.1) }
+            self_.check_body(self__cx, Option.Some(b.as_node()), { _, __cx, _ => Option.Some(align) })
+        }
+        return
+    }
+    if node.as_def_node() is .Some(d) {
+        self_.on_def_owner(self__cx, node, d.body(), d.name_loc().end())
+        return
+    }
+    if block_of(node) is .Some((blk, body)) {
+        self_.on_block_owner(self__cx, node, blk, body)
+        return
+    }
+    let (body, end) = if node.as_class_node() is .Some(c) { (c.body(), c.constant_path().location().end()) } else if node.as_module_node() is .Some(m) { (m.body(), m.constant_path().location().end()) } else if node.as_singleton_class_node() is .Some(s) { (s.body(), s.expression().location().end()) } else { return }
+    if implicit_begin(body).is_none() { return }
+    let own = Align.Plain { start: node.location().start(), end: Result<u64, MapClass>.Ok(end) }
+    let assign = self_.assignment(self__cx, node)
+    let align = self_.with_assignment(self__cx, node, assign, own)
+    self_.check_body(self__cx, body, { _, __cx, _ => Option.Some(align) })
+}
+
+/// The assignment (`assignment?`) that is the Parser parent of `node`
+/// (whose Prism parent is the top of the stack), as an alignment node.
+pub fn Walker.assignment(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<(u64, u64)> {
+    let (p_at, _) = (match rs.seq.last(self_.stack) { .Some(t10_) => t10_, .None => return .None })
+    let p = self__cx.file.parse.at(p_at)
+    // A setter send (`a.b = x`, `a[i] = x`: `loc.operator`) is
+    // `assignment?` too, whichever child the node is; its
+    // `alignment_source` reads the receiver.
+    if p.as_call_node() is .Some(c) && c.is_attribute_write() {
+        let k = key(node)
+        let recv = (match c.receiver() { .Some(t11_) => t11_, .None => return .None })
+        let child = key(recv) == k || (match c.arguments() { .Some(a) => ({
+            let o13_ = false
+            for x12_ in a.arguments().iter() {
+                let x = x12_
+                if (key(x) == k) {
+                    o13_ = true
+                    break
+                }
+            }
+            o13_
+        }), .None => false })
+        return (if child { Option.Some(({ (p.location().start(), recv.location().end()) })) } else { Option<(u64, u64)>.None })
+    }
+    let end = (match assignment_end(p, key(node)) { .Some(t14_) => t14_, .None => return .None })
+    .Some((p.location().start(), end))
+}
+
+/// `return assignment_node if same_line?(ancestor_node, assignment_node)`.
+pub fn Walker.with_assignment(self_: Walker, self__cx: WalkerCx, node: prism.Node, assign: Option<(u64, u64)>, own: Align) -> Align {
+    match assign {
+        .Some((start, end)) if self_.line(self__cx, start) == self_.line(self__cx, node.location().start()) => { Align.Plain { start, end: Result<u64, MapClass>.Ok(end) } }
+        _ => own
+    }
+}
+
+pub fn Walker.on_def_owner(mut self_: Walker, self__cx: WalkerCx, node: prism.Node, body: Option<prism.Node>, name_end: u64) needs { rn.cops.Report } {
+    if implicit_begin(body).is_none() { return }
+    let own = Align.Plain { start: node.location().start(), end: Result<u64, MapClass>.Ok(name_end) }
+    let assign = self_.assignment(self__cx, node)
+    let align = match assign {
+        .Some((start, _)) if self_.line(self__cx, start) == self_.line(self__cx, node.location().start()) => { self_.with_assignment(self__cx, node, assign, own) }
+        _ => (self_.access_modifier(self__cx, node) ?? own)
+    }
+    self_.check_body(self__cx, body, { _, __cx, _ => Option.Some(align) })
+}
+
+/// `access_modifier_node` for a def: its Parser parent when that is an
+/// access modifier.
+pub fn Walker.access_modifier(self_: Walker, self__cx: WalkerCx, def: prism.Node) -> Option<Align> {
+    let n = self_.stack.len()
+    let (p_at, here) = (match rs.seq.last(self_.stack) { .Some(t15_) => t15_, .None => return .None })
+    let p = self__cx.file.parse.at(p_at)
+    let dk = key(def)
+    if p.as_call_node() is .Some(c) {
+        let recv = c.receiver()
+        let args: Vec<prism.Node> = ((match c.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+            let o17_: Vec<prism.Node> = []
+            for x16_ in a.arguments().iter() { o17_.push(x16_) }
+            o17_
+        })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+        let is_child = (match recv { .Some(r) => key(r) == dk, .None => false }) || args.any({ a => key(a) == dk })
+        if !is_child { return .None }
+        let name = c.name().as_slice()
+        let block = (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+        let scope_ = here || (block && rn.cops.util.shapes.is_class_constructor_send(c))
+        let access = recv.is_none() && !c.is_safe_navigation() && rs.seq.contains(ACCESS_MODIFIERS, name) && has_args(c) && scope_
+        if !access && !rs.seq.contains(ALTERNATIVE_ACCESS_MODIFIERS, name) { return .None }
+        let start = p.location().start()
+        let end = match recv {
+            .Some(r) => Result<u64, MapClass>.Ok(r.location().end())
+            .None => match rs.seq.first(args) {
+                .Some(a) => first_child_name_end(a)
+                .None => Result<u64, MapClass>.Err(MapClass.Plain)
+            }
+        }
+        return .Some(Align.Plain { start, end })
+    }
+    // The def is the only statement of a block or def body.
+    let s = (match p.as_statements_node() { .Some(t20_) => t20_, .None => return .None })
+    if ({
+        let o22_: u64 = 0
+        for x21_ in s.body().iter() { o22_ += 1 }
+        o22_
+    }) != 1 || n < 2 { return .None }
+    let owner = self__cx.file.parse.at(self_.stack[n - 2].0)
+    if owner.as_def_node() is .Some(d) {
+        if !rs.seq.contains(ALTERNATIVE_ACCESS_MODIFIERS, d.name().as_slice()) { return .None }
+        return .Some(Align.Plain { start: owner.location().start(), end: Result<u64, MapClass>.Ok(d.name_loc().end()) })
+    }
+    if owner.as_block_node().is_some() && n >= 3 {
+        let call = self__cx.file.parse.at(self_.stack[n - 3].0)
+        let c = (match call.as_call_node() { .Some(t23_) => t23_, .None => return .None })
+        if !rs.seq.contains(ALTERNATIVE_ACCESS_MODIFIERS, c.name().as_slice()) { return .None }
+        return (match block_of(call) { .Some((b, _)) => Option.Some(Align.Block(b)), .None => Option<Align>.None })
+    }
+    .None
+}
+
+pub fn Walker.on_block_owner(mut self_: Walker, self__cx: WalkerCx, node: prism.Node, blk: Block, body: Option<prism.Node>) needs { rn.cops.Report } {
+    if implicit_begin(body).is_none() { return }
+    let assign = self_.assignment(self__cx, node)
+    self_.check_body(self__cx, body, { w, w_cx, kw => ({
+        if w.aligned_with_line_break_method(w_cx, blk, kw) { return Option<Align>.None }
+        Option.Some(w.with_assignment(w_cx, node, assign, Align.Block(blk)))
+    }) })
+}
+
+/// `aligned_with_line_break_method?` for the clause keyword at `kw`.
+pub fn Walker.aligned_with_line_break_method(self_: Walker, self__cx: WalkerCx, blk: Block, kw: u64) -> bool {
+    let do_line = self_.line(self__cx, blk.open.0)
+    let kw_col = self_.col(self__cx, kw)
+    match blk.send {
+        SendLoc.Send { dot, selector } => (match dot { .Some(x24_) => aligned_with_line_break_method_at(self__cx, self_, do_line, kw_col, x24_), .None => false }) || (match selector { .Some(x25_) => aligned_with_line_break_method_at(self__cx, self_, do_line, kw_col, x25_), .None => false })
+        SendLoc.Other(start) => aligned_with_line_break_method_at(self__cx, self_, do_line, kw_col, start)
+    }
+}
+
+/// Checks each `rescue` and `ensure` of the owner's body; `align` gives
+/// the alignment node for a clause keyword (`None`: skip it).
+pub fn Walker.check_body(mut self_: Walker, self__cx: WalkerCx, body: Option<prism.Node>, align: (Walker, WalkerCx, u64) -> Option<Align>) needs { rn.cops.Report } {
+    let .Some(b) = (match body { .Some(b) => b.as_begin_node(), .None => Option<prism.BeginNode>.None }) else { return }
+    let clauses: Vec<((u64, u64), u64)> = Vec.new()
+    let r = b.rescue_clause()
+    while r is .Some(rc) {
+        let kw = range(rc.keyword_loc())
+        clauses.push((kw, kw.0))
+        r = rc.subsequent()
+    }
+    if b.ensure_clause() is .Some(e) {
+        // The Parser `ensure` node starts at the body it wraps.
+        let start = ((match (match (match b.statements() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) { .Some(n) => Option.Some(n.location().start()), .None => Option<u64>.None }) { .Some(x26_) => Option.Some(x26_), .None => (match b.rescue_clause() { .Some(r) => Option.Some(r.keyword_loc().start()), .None => Option<u64>.None }) }) ?? e.ensure_keyword_loc().start())
+        clauses.push((range(e.ensure_keyword_loc()), start))
+    }
+    for (kw, node_start) in clauses {
+        if align(self_, self__cx, kw.0) is .Some(a) { self_.check(self__cx, a, kw, node_start) }
+    }
+}
+
+/// `alignment_location`: its start.
+pub fn Walker.location(self_: Walker, self__cx: WalkerCx, align: Align) -> u64 {
+    let start = match align {
+        Align.Plain { start, .. } => start
+        Align.Block(b) => b.start
+    }
+    if self__cx.cfg.start_of_line { return self_.first_non_space(self__cx, start) }
+    match align {
+        Align.Block(b) => self_.first_non_space(self__cx, b.send_end)
+        Align.Plain { .. } => start
+    }
+}
+
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, align: Align, kw: (u64, u64), node_start: u64) needs { rn.cops.Report } {
+    let loc = self_.location(self__cx, align)
+    if self_.col(self__cx, loc) == self_.col(self__cx, kw.0) || self_.line(self__cx, loc) == self_.line(self__cx, kw.0) { return }
+    let end = match align {
+        Align.Plain { end, .. } => end
+        Align.Block(b) => Result<u64, MapClass>.Ok(b.open.1)
+    }
+    let end = match end {
+        .Ok(e) => e
+        .Err(class) => {
+            let (line, column) = self__cx.idx.line_col(node_start)
+            self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `name' for an instance of ${class.class_name()}" })
+            return
+        }
+    }
+    let (kw_line, kw_col) = self__cx.idx.line_col(kw.0)
+    let (loc_line, loc_col) = self__cx.idx.line_col(loc)
+    let kw_source = self__cx.file.source.quote(kw.0, kw.1)
+    let beginning = self__cx.file.source.quote(loc, end)
+    let message = "`${kw_source.text}` at ${kw_line}, ${kw_col} is not aligned with `${beginning.text}` at ${loc_line}, ${loc_col}."
+    let message_state = rn.source.Quote.state_of([move kw_source, move beginning], rn.rstring.State.FORMATTED_BINARY)
+    let edits = self_.autocorrect(self__cx, kw.0, loc)
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, message_state, begin: kw.0, end: kw.1, correctable: !edits.is_empty(), edits, ..rn.offense.Offense.default() })
+}
+
+/// The corrector block: replace the keyword's indentation.
+pub fn Walker.autocorrect(self_: Walker, self__cx: WalkerCx, kw: u64, loc: u64) -> Vec<rn.offense.Edit> {
+    let ls = self__cx.idx.line_start(self_.line(self__cx, kw))
+    // `whitespace.source.strip.empty?` (`strip` also drops NULs).
+    if !({
+        let o28_ = true
+        for x27_ in self__cx.src[ls..kw] {
+            let b = x27_
+            if !(rn.cops.util.is_space(b) || b == 0) {
+                o28_ = false
+                break
+            }
+        }
+        o28_
+    }) { return [] }
+    let indentation = if self__cx.cfg.tabs {
+        // `begins_its_line?`, then the line's own indentation.
+        let lls = self__cx.idx.line_start(self_.line(self__cx, loc))
+        if !({
+            let o30_ = true
+            for x29_ in self__cx.src[lls..loc] {
+                let b = x29_
+                if !(rn.cops.util.is_space(b)) {
+                    o30_ = false
+                    break
+                }
+            }
+            o30_
+        }) { return [] }
+        self__cx.src[lls..loc].to_vec()
+    } else { Vec.filled((self_.col(self__cx, loc)), ' ') }
+    [(rn.offense.Edit { begin: ls, end: kw, replacement: indentation, replacement_json: Option<rn.offense.ReplacementJson>.None })]
+}
+
+/// A body that is Prism's implicit `BeginNode` (a body with `rescue` or
+/// `ensure`; a `begin` keyword makes it a `kwbegin`, checked on its own).
+pub fn implicit_begin(body: Option<prism.Node>) -> Option<prism.BeginNode> {
+    (match (match body { .Some(t32_) => t32_, .None => return .None }).as_begin_node() { .Some(x31_) if (match x31_ { b => b.begin_keyword_loc().is_none() }) => Option.Some(x31_), _ => Option<prism.BeginNode>.None })
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rn.cops.Report, std.sys.Env } {
+    if !node.is_leaf() { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+    if !node.is_leaf() { self_.visit_branch_node_leave(self__cx) }
+}
+
+pub fn Walker.visit_direct(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rn.cops.Report, std.sys.Env } {
+    match node.kind() {
+        .ProgramNode => self_.visit_program_node(self__cx, rs.opt.unwrap(node.as_program_node()))
+        .ClassNode => self_.visit_class_node(self__cx, rs.opt.unwrap(node.as_class_node()))
+        .ModuleNode => self_.visit_module_node(self__cx, rs.opt.unwrap(node.as_module_node()))
+        .SingletonClassNode => self_.visit_singleton_class_node(self__cx, rs.opt.unwrap(node.as_singleton_class_node()))
+        .BeginNode => self_.visit_begin_node(self__cx, rs.opt.unwrap(node.as_begin_node()))
+        .ParenthesesNode => self_.visit_parentheses_node(self__cx, rs.opt.unwrap(node.as_parentheses_node()))
+        .IfNode => self_.visit_if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
+        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
+        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
+        .BlockNode => self_.visit_block_node(self__cx, rs.opt.unwrap(node.as_block_node()))
+        .LambdaNode => self_.visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
+        .SuperNode => self_.visit_super_node(self__cx, rs.opt.unwrap(node.as_super_node()))
+        .ForwardingSuperNode => self_.visit_forwarding_super_node(self__cx, rs.opt.unwrap(node.as_forwarding_super_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Walker.visit_below(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rn.cops.Report, std.sys.Env } {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = self__cx.file.parse.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Walker.visit_branch_node_enter(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rn.cops.Report } {
+    let here = self_.scope_
+    self_.enter(self__cx, node)
+    self_.scopes.push(self_.scope_)
+    let statements = node.as_statements_node().is_some()
+    self_.stack.push((node.index(), here))
+    if !statements { self_.scope_ = false }
+}
+
+pub fn Walker.visit_branch_node_leave(mut self_: Walker, self__cx: WalkerCx) {
+    self_.stack.try_pop()
+    self_.scope_ = (self_.scopes.try_pop() ?? false)
+}
+
+pub fn Walker.visit_program_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ProgramNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_class_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_module_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ModuleNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_singleton_class_node(mut self_: Walker, self__cx: WalkerCx, node: prism.SingletonClassNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_begin_node(mut self_: Walker, self__cx: WalkerCx, node: prism.BeginNode) needs { rn.cops.Report, std.sys.Env } {
+    // A `kwbegin` is a wrapper; a `rescue`/`ensure` body is not.
+    let plain = node.rescue_clause().is_none() && node.ensure_clause().is_none()
+    self_.scope_ = node.begin_keyword_loc().is_some() && plain && self_.here(self__cx)
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_parentheses_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ParenthesesNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = self_.here(self__cx)
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_if_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here(self__cx)
+    self_.scope_ = here && rn.cops.util.parser_eq.ParserEq.for_file(self__cx.file).condition_is_branch(node.as_node())
+    self_.visit(self__cx, node.predicate())
+    self_.scope_ = here
+    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+    if node.subsequent() is .Some(s) {
+        self_.scope_ = here
+        match s.as_else_node() {
+            .Some(e) => {
+                if e.statements() is .Some(st) { self_.visit_direct(self__cx, st.as_node()) }
+            }
+            .None => self_.visit(self__cx, s)
+        }
+    }
+}
+
+pub fn Walker.visit_unless_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here(self__cx)
+    self_.scope_ = here && rn.cops.util.parser_eq.ParserEq.for_file(self__cx.file).condition_is_branch(node.as_node())
+    self_.visit(self__cx, node.predicate())
+    self_.scope_ = here
+    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+    if node.else_clause() is .Some(e) {
+        self_.scope_ = here
+        if e.statements() is .Some(st) { self_.visit_direct(self__cx, st.as_node()) }
+    }
+}
+
+pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here(self__cx)
+    let ctor = rn.cops.util.shapes.is_class_constructor_send(node)
+    if node.receiver() is .Some(r) {
+        self_.scope_ = ctor
+        self_.visit(self__cx, r)
+    }
+    if node.arguments() is .Some(a) {
+        self_.scope_ = ctor
+        self_.visit_direct(self__cx, a.as_node())
+    }
+    if node.block() is .Some(b) {
+        self_.scope_ = if b.as_block_node().is_some() { here || ctor } else { ctor }
+        self_.visit(self__cx, b)
+    }
+}
+
+pub fn Walker.visit_block_node(mut self_: Walker, self__cx: WalkerCx, node: prism.BlockNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here(self__cx)
+    if node.parameters() is .Some(p) {
+        self_.scope_ = false
+        self_.visit(self__cx, p)
+    }
+    if node.body() is .Some(b) {
+        self_.scope_ = here
+        self_.visit(self__cx, b)
+    }
+}
+
+pub fn Walker.visit_lambda_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LambdaNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here(self__cx)
+    if node.parameters() is .Some(p) {
+        self_.scope_ = false
+        self_.visit(self__cx, p)
+    }
+    if node.body() is .Some(b) {
+        self_.scope_ = here
+        self_.visit(self__cx, b)
+    }
+}
+
+pub fn Walker.visit_super_node(mut self_: Walker, self__cx: WalkerCx, node: prism.SuperNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here(self__cx)
+    if node.arguments() is .Some(a) {
+        self_.scope_ = false
+        self_.visit_direct(self__cx, a.as_node())
+    }
+    if node.block() is .Some(b) {
+        self_.scope_ = b.as_block_node().is_some() && here
+        self_.visit(self__cx, b)
+    }
+}
+
+pub fn Walker.visit_forwarding_super_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ForwardingSuperNode) needs { rn.cops.Report, std.sys.Env } {
+    // The block is visited without `visit`: its body reads `here` of
+    // the super node, which is what it should get.
+    self_.visit_below(self__cx, node.as_node())
+}
+
+// rs.todo("item")
+
+// rs.todo("item")
+
+// rs.todo("item")
+
+// rs.todo("item")
+
+// rs.todo("item")
+
+pub fn aligned_with_line_break_method_at(self__cx: WalkerCx, self_: Walker, do_line: u64, kw_col: u64, p: u64) -> bool { self_.line(self__cx, p) == do_line && self_.col(self__cx, p) == kw_col }

@@ -1,0 +1,541 @@
+namespace rn.cops.style_case_like_if
+
+pub const COP_NAME: str = "Style/CaseLikeIf"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleCaseLikeIf), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 real-world runs, MinBranchesCount 1/2/4/5 on default repos, edge cases (Ruby 2.7, 3.4, 3.3 parser_whitequark), difftest -a/-A on rails/mastodon/discourse; difftest -A on the rubocop specs; ISO-8859-1 fixture" }
+
+pub const MSG: str = "Convert `if-elsif` to `case-when`."
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct CaseLikeIf {
+
+}
+
+pub fn CaseLikeIf.name(self_: CaseLikeIf) -> str from {} { COP_NAME }
+
+pub fn CaseLikeIf.configure(self_: CaseLikeIf, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config['MinBranchesCount'] || 3`, which must be a positive
+    // Integer (upstream raises otherwise, when it gets to check one).
+    let min = match cop_config.get("MinBranchesCount") {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => 3
+        .Some(rn.config.value.Value.Int(i)) if i > 0 => i.to_u64()
+        .Some(v) => return .Err("MinBranchesCount ${v.inspect()}")
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleCaseLikeIf(Box.new(Configured { min, engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config) })))
+}
+
+pub fn CaseLikeIf.native_autocorrect(self_: CaseLikeIf) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+    min: u64
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let path = file.path
+    let (v, v_cx) = (Checker { eq: rn.cops.style_redundant_self_assignment.parser_eq.Options { source: file.source.raw, path, engine: self_.engine, forwarding: 0 }, offenses: [] }, CheckerCx { file, src: file.source.raw, min: self_.min, whitequark: match (self_.engine) {
+        rn.cops.style_redundant_self_assignment.parser_eq.Engine.Whitequark(_) => true
+        _ => false
+    }, static_interpolated_match: match (self_.engine) {
+        rn.cops.style_redundant_self_assignment.parser_eq.Engine.Whitequark(v) if (v < 3.3) => true
+        _ => false
+    } })
+    let index = file.nodes()
+    for (id, node) in index.of(prism.Kind.IfNode) {
+        v.eq.forwarding = forwarding(index, id)
+        v.check(v_cx, rs.opt.unwrap(node.as_if_node()))
+    }
+    v.offenses
+}
+
+/// Upstream's `NoMethodError` on `nil`: the method it called.
+pub struct Crash {
+    f0: str
+}
+
+/// A Parser node shape (see the module docs).
+pub enum Shape {
+    Begin(Vec<prism.Node>)
+    Or(prism.Node, prism.Node)
+    MatchWithLvasgn(prism.Node, Option<prism.Node>)
+    Send(prism.CallNode)
+    Other
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    /// The Parser gem below 3.3: `/#{"a"}/ =~ x` is a `match_with_lvasgn`.
+    static_interpolated_match: bool
+    /// The Parser gem builds the AST (`- 1` is an `int`).
+    whitequark: bool
+    min: u64
+    file: view rn.cops.FileContext
+    src: [u8]
+}
+
+pub struct Checker {
+    eq: rn.cops.style_redundant_self_assignment.parser_eq.Options
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Children of a Parser `begin` for parentheses.
+pub fn begin_children(p: prism.ParenthesesNode) -> Vec<prism.Node> {
+    match p.body() {
+        .None => []
+        .Some(b) => match b.as_statements_node() {
+            .Some(s) => ({
+                let o1_: Vec<prism.Node> = []
+                for x0_ in s.body().iter() { o1_.push(x0_) }
+                o1_
+            })
+            .None => [b]
+        }
+    }
+}
+
+pub fn first_argument(call: prism.CallNode) -> Option<prism.Node> {
+    ({
+        let o3_: Option<prism.Node> = .None
+        for x2_ in rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) {
+            o3_ = .Some(x2_)
+            break
+        }
+        o3_
+    })
+}
+
+pub fn is_regexp(n: prism.Node) -> bool {
+    n.as_regular_expression_node().is_some() || n.as_interpolated_regular_expression_node().is_some()
+}
+
+pub fn is_range(n: prism.Node) -> bool { n.as_range_node().is_some() }
+
+/// Parser's `static_string` over the parts of an interpolated regexp.
+pub fn static_parts(parts: prism.NodeList) -> bool {
+    ({
+        let o10_ = true
+        for x9_ in parts.iter() {
+            let p = x9_
+            if !(static_node_static_parts(p)) {
+                o10_ = false
+                break
+            }
+        }
+        o10_
+    })
+}
+
+/// The name of a Parser `const` node. The Parser gem lexes a name starting
+/// with a non-ASCII letter (`École`) as a method call, not a constant.
+pub fn const_name(n: prism.Node, whitequark: bool) -> Option<Vec<u8>> {
+    let name = if n.as_constant_read_node() is .Some(c) { Option<Vec<u8>>.Some(c.name().as_slice().to_vec()) } else {
+        (match n.as_constant_path_node() { .Some(c) => Option<Vec<u8>>.Some(((match c.name() { .Some(n) => Option<Vec<u8>>.Some(n.as_slice().to_vec()), .None => Option<Vec<u8>>.None }) ?? [])), .None => Option<Vec<u8>>.None })
+    }
+    if name is .Some(name) {
+        return (if (!whitequark || (match rs.seq.first(name) { .Some(x11_) => rs.byte.is_ascii(x11_), .None => true })) { Option.Some(name) } else { Option<Vec<u8>>.None })
+    }
+    if n.as_source_encoding_node().is_some() { return .Some(b"UTF_8".to_vec()) }
+    .None
+}
+
+/// `const_reference?`: a constant with an all-upper-case name longer than
+/// one character.
+pub fn const_reference(n: prism.Node, whitequark: bool) -> bool {
+    let .Some(name) = const_name(n, whitequark) else { return false }
+    let name = std.text.from_utf8_lossy(name)
+    ({
+        let o13_: u64 = 0
+        for x12_ in rs.text.chars(name) { o13_ += 1 }
+        o13_
+    }) > 1 && rs.text.to_uppercase(name) == name && !has_special_uppercase(name)
+}
+
+/// Characters whose full uppercase mapping differs from themselves but
+/// which have no one-character mapping, so `str.upper` leaves them.
+pub fn has_special_uppercase(name: str) -> bool {
+    for c in rs.text.chars(name) {
+        if c == 0x00DF || c == 0x0149 || c == 0x01F0 || c == 0x0390 || c == 0x03B0 || c == 0x0587 || (c >= 0x1E96 && c <= 0x1E9A) || c == 0x1F50 || c == 0x1F52 || c == 0x1F54 || c == 0x1F56 || c == 0x1FB2 || c == 0x1FB4 || c == 0x1FB6 || c == 0x1FB7 || c == 0x1FC2 || c == 0x1FC4 || c == 0x1FC6 || c == 0x1FC7 || c == 0x1FD2 || c == 0x1FD3 || c == 0x1FD6 || c == 0x1FD7 || (c >= 0x1FE2 && c <= 0x1FE4) || c == 0x1FE6 || c == 0x1FE7 || c == 0x1FF2 || c == 0x1FF4 || c == 0x1FF6 || c == 0x1FF7 || (c >= 0xFB00 && c <= 0xFB06) || (c >= 0xFB13 && c <= 0xFB17) { return true }
+    }
+    false
+}
+
+/// `class_reference?`: a constant whose name has a lower-case letter.
+pub fn class_reference(n: prism.Node, whitequark: bool) -> bool {
+    (match const_name(n, whitequark) { .Some(name) => ({
+        ({
+            let o17_ = false
+            for x16_ in rs.text.chars(std.text.from_utf8_lossy(name)) {
+                let x18_ = x16_
+                if (rn.unicode.is_lower(x18_)) {
+                    o17_ = true
+                    break
+                }
+            }
+            o17_
+        })
+    }), .None => false })
+}
+
+pub fn CheckerCx.shape(self__cx: CheckerCx, n: prism.Node) -> Shape {
+    if n.as_parentheses_node() is .Some(p) { return Shape.Begin(begin_children(p)) }
+    if n.as_or_node() is .Some(o) { return Shape.Or(o.left(), o.right()) }
+    if n.as_match_write_node() is .Some(m) {
+        let call = m.call()
+        return match call.receiver() {
+            .Some(r) => Shape.MatchWithLvasgn(r, first_argument(call))
+            .None => Shape.Other
+        }
+    }
+    let .Some(call) = n.as_call_node() else { return Shape.Other }
+    if call.is_safe_navigation() || rn.cops.util.shapes.literal_block(call).is_some() { return Shape.Other }
+    if self__cx.whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return Shape.Other }
+    if call.name().as_slice() == b"=~" && call.call_operator_loc().is_none() && call.receiver() is .Some(r) {
+        let static_regexp = r.as_regular_expression_node().is_some() || (self__cx.static_interpolated_match && (match r.as_interpolated_regular_expression_node() { .Some(i) => static_parts(i.parts()), .None => false }))
+        if static_regexp { return Shape.MatchWithLvasgn(r, first_argument(call)) }
+    }
+    Shape.Send(call)
+}
+
+/// `literal?`.
+pub fn CheckerCx.is_literal(self__cx: CheckerCx, n: prism.Node) -> bool {
+    n.as_string_node().is_some() || n.as_interpolated_string_node().is_some() || n.as_x_string_node().is_some() || n.as_interpolated_x_string_node().is_some() || n.as_integer_node().is_some() || n.as_float_node().is_some() || n.as_rational_node().is_some() || n.as_imaginary_node().is_some() || n.as_symbol_node().is_some() || n.as_interpolated_symbol_node().is_some() || n.as_array_node().is_some() || n.as_hash_node().is_some() || n.as_keyword_hash_node().is_some() || is_regexp(n) || is_range(n) || n.as_true_node().is_some() || n.as_false_node().is_some() || n.as_nil_node().is_some() || n.as_source_file_node().is_some() || n.as_source_line_node().is_some() || (self__cx.whitequark && (match n.as_call_node() { .Some(c) => rn.cops.util.parser_eq.signed_numeric(c).is_some(), .None => false }))
+}
+
+/// `deparenthesize`.
+pub fn CheckerCx.deparenthesize(self__cx: CheckerCx, n: Option<prism.Node>) -> Result<prism.Node, Crash> {
+    let n = (match rs.opt.ok_or(n, Crash { f0: "begin_type?" }) { .Ok(t19_) => t19_, .Err(e_) => return .Err(e_) })
+    while n.as_parentheses_node() is .Some(p) {
+        let kids = begin_children(p)
+        n = (match rs.opt.ok_or(kids.try_pop(), Crash { f0: "begin_type?" }) { .Ok(t20_) => t20_, .Err(e_) => return .Err(e_) })
+    }
+    .Ok(n)
+}
+
+pub fn CheckerCx.find_target(self__cx: CheckerCx, n: Option<prism.Node>) -> Result<Option<prism.Node>, Crash> {
+    let n = (match rs.opt.ok_or(n, Crash { f0: "type" }) { .Ok(t21_) => t21_, .Err(e_) => return .Err(e_) })
+    match self__cx.shape(n) {
+        Shape.Begin(c) => self__cx.find_target(({
+            let o23_: Option<prism.Node> = .None
+            for x22_ in c {
+                o23_ = .Some(x22_)
+                break
+            }
+            o23_
+        }))
+        Shape.Or(lhs, _) => self__cx.find_target(Option.Some(lhs))
+        Shape.MatchWithLvasgn(lhs, rhs) => .Ok(if is_regexp(lhs) { rhs } else if (match rhs { .Some(x24_) => is_regexp(x24_), .None => false }) { Option.Some(lhs) } else { Option<prism.Node>.None })
+        Shape.Send(call) => self__cx.find_target_in_send(call)
+        Shape.Other => .Ok(Option<prism.Node>.None)
+    }
+}
+
+pub fn CheckerCx.find_target_in_send(self__cx: CheckerCx, call: prism.CallNode) -> Result<Option<prism.Node>, Crash> {
+    let receiver = call.receiver()
+    let argument = first_argument(call)
+    .Ok(match call.name().as_slice() {
+        k25_ if k25_ == b"is_a?" => receiver
+        k26_ if (k26_ == b"==" || k26_ == b"eql?" || k26_ == b"equal?") => {
+            let (.Some(argument), .Some(receiver)) = (argument, receiver) else { return .Ok(Option<prism.Node>.None) }
+            if self__cx.is_literal(argument) || const_reference(argument, self__cx.whitequark) { Option.Some(receiver) } else if self__cx.is_literal(receiver) || const_reference(receiver, self__cx.whitequark) { Option.Some(argument) } else { Option<prism.Node>.None }
+        }
+        k27_ if k27_ == b"===" => argument
+        k28_ if (k28_ == b"include?" || k28_ == b"cover?") => {
+            if receiver.is_none() { return .Ok(Option<prism.Node>.None) }
+            if is_range((match self__cx.deparenthesize(receiver) { .Ok(t29_) => t29_, .Err(e_) => return .Err(e_) })) { argument } else { Option<prism.Node>.None }
+        }
+        k30_ if (k30_ == b"match" || k30_ == b"match?" || k30_ == b"=~") => {
+            let .Some(receiver) = receiver else { return .Ok(Option<prism.Node>.None) }
+            if is_regexp(receiver) { argument } else if is_regexp((match rs.opt.ok_or(argument, Crash { f0: "regexp_type?" }) { .Ok(t31_) => t31_, .Err(e_) => return .Err(e_) })) { Option.Some(receiver) } else { Option<prism.Node>.None }
+        }
+        _ => Option<prism.Node>.None
+    })
+}
+
+/// `collect_conditions`: whether the branch is convertible.
+pub fn Checker.collect_conditions(self_: Checker, self__cx: CheckerCx, n: Option<prism.Node>, target: rn.cops.style_redundant_self_assignment.parser_eq.Val, mut out: Vec<prism.Node>) -> Result<bool, Crash> {
+    let n = (match rs.opt.ok_or(n, Crash { f0: "type" }) { .Ok(t32_) => t32_, .Err(e_) => return .Err(e_) })
+    let condition = match self__cx.shape(n) {
+        Shape.Begin(c) => return self_.collect_conditions(self__cx, ({
+            let o34_: Option<prism.Node> = .None
+            for x33_ in c {
+                o34_ = .Some(x33_)
+                break
+            }
+            o34_
+        }), target, mut out)
+        Shape.Or(lhs, rhs) => {
+            return .Ok((match self_.collect_conditions(self__cx, Option.Some(lhs), target, mut out) { .Ok(t35_) => t35_, .Err(e_) => return .Err(e_) }) && (match self_.collect_conditions(self__cx, Option.Some(rhs), target, mut out) { .Ok(t36_) => t36_, .Err(e_) => return .Err(e_) }))
+        }
+        Shape.MatchWithLvasgn(lhs, rhs) => (match self_.binary_op(self__cx, Option.Some(lhs), rhs, target) { .Ok(t37_) => t37_, .Err(e_) => return .Err(e_) })
+        Shape.Send(call) => (match self_.condition_from_send(self__cx, call, target) { .Ok(t38_) => t38_, .Err(e_) => return .Err(e_) })
+        Shape.Other => Option<prism.Node>.None
+    }
+    .Ok(match condition {
+        .Some(c) => {
+            out.push(c)
+            true
+        }
+        .None => false
+    })
+}
+
+pub fn Checker.eq(self_: Checker, self__cx: CheckerCx, n: Option<prism.Node>, target: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> bool {
+    (match n { .Some(n) => rn.cops.style_redundant_self_assignment.parser_eq.lower(self_.eq, n) == target, .None => false })
+}
+
+pub fn Checker.condition_from_send(self_: Checker, self__cx: CheckerCx, call: prism.CallNode, target: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> Result<Option<prism.Node>, Crash> {
+    let receiver = call.receiver()
+    let argument = first_argument(call)
+    .Ok(match call.name().as_slice() {
+        k39_ if k39_ == b"is_a?" => (match argument { .Some(x40_) if (match x40_ { _ => self_.eq(self__cx, receiver, target) }) => Option.Some(x40_), _ => Option<prism.Node>.None })
+        k41_ if (k41_ == b"==" || k41_ == b"eql?" || k41_ == b"equal?") => (match (match self_.binary_op(self__cx, receiver, argument, target) { .Ok(t43_) => t43_, .Err(e_) => return .Err(e_) }) { .Some(x42_) if (match x42_ { c => !class_reference(c, self__cx.whitequark) }) => Option.Some(x42_), _ => Option<prism.Node>.None })
+        k44_ if (k44_ == b"=~" || k44_ == b"match" || k44_ == b"match?") => (match self_.binary_op(self__cx, receiver, argument, target) { .Ok(t45_) => t45_, .Err(e_) => return .Err(e_) })
+        k46_ if k46_ == b"===" => (match receiver { .Some(x47_) if (match x47_ { _ => self_.eq(self__cx, argument, target) }) => Option.Some(x47_), _ => Option<prism.Node>.None })
+        k48_ if (k48_ == b"include?" || k48_ == b"cover?") => {
+            if receiver.is_none() { return .Ok(Option<prism.Node>.None) }
+            let receiver = (match self__cx.deparenthesize(receiver) { .Ok(t49_) => t49_, .Err(e_) => return .Err(e_) })
+            (if (is_range(receiver) && self_.eq(self__cx, argument, target)) { Option.Some(receiver) } else { Option<prism.Node>.None })
+        }
+        _ => Option<prism.Node>.None
+    })
+}
+
+pub fn Checker.binary_op(self_: Checker, self__cx: CheckerCx, lhs: Option<prism.Node>, rhs: Option<prism.Node>, target: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> Result<Option<prism.Node>, Crash> {
+    let lhs = (match self__cx.deparenthesize(lhs) { .Ok(t50_) => t50_, .Err(e_) => return .Err(e_) })
+    let rhs = (match self__cx.deparenthesize(rhs) { .Ok(t51_) => t51_, .Err(e_) => return .Err(e_) })
+    .Ok(if self_.eq(self__cx, Option.Some(lhs), target) { Option.Some(rhs) } else if self_.eq(self__cx, Option.Some(rhs), target) { Option.Some(lhs) } else { Option<prism.Node>.None })
+}
+
+/// `regexp_with_working_captures?`.
+pub fn Checker.regexp_with_working_captures(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> Result<bool, Crash> {
+    .Ok(match self__cx.shape(n) {
+        Shape.MatchWithLvasgn(lhs, _) => self_.regexp_with_named_captures(self__cx, lhs)
+        Shape.Send(call) if call.name().as_slice() == b"match" => {
+            for n in [call.receiver(), first_argument(call)] {
+                if self_.regexp_with_named_captures(self__cx, (match rs.opt.ok_or(n, Crash { f0: "regexp_type?" }) { .Ok(t52_) => t52_, .Err(e_) => return .Err(e_) })) { return .Ok(true) }
+            }
+            false
+        }
+        _ => false
+    })
+}
+
+/// `regexp_with_named_captures?`.
+pub fn Checker.regexp_with_named_captures(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> bool {
+    if n.as_regular_expression_node() is .Some(r) {
+        let c = r.content_loc()
+        return named_captures(regexp_with_named_captures_text(self__cx, self_, c.start().to_u32(), c.end().to_u32()), r.is_extended())
+    }
+    let .Some(r) = n.as_interpolated_regular_expression_node() else { return false }
+    let source: str = ""
+    for p in r.parts().iter() {
+        let loc = p.location()
+        if p.as_embedded_statements_node().is_some() {
+            let len = ({
+                let o54_: u64 = 0
+                for x53_ in rs.text.chars(regexp_with_named_captures_text(self__cx, self_, loc.start().to_u32(), loc.end().to_u32())) { o54_ += 1 }
+                o54_
+            })
+            let pad: Vec<u32> = Vec.filled(len, ' ')
+                rs.text.extend(mut source, pad)
+        } else if p.as_embedded_variable_node() is .Some(v) {
+            let l = v.variable().location()
+            source.push(regexp_with_named_captures_text(self__cx, self_, l.start().to_u32(), l.end().to_u32()))
+        } else {
+            source.push(regexp_with_named_captures_text(self__cx, self_, loc.start().to_u32(), loc.end().to_u32()))
+        }
+    }
+    named_captures(source, r.is_extended())
+}
+
+pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, node: prism.IfNode) needs { rn.cops.Report } {
+    let .Some(kw) = node.if_keyword_loc() else { return }
+    if kw.as_slice() != b"if" { return }
+    // The `if` and its `elsif`s.
+    let chain: Vec<prism.IfNode> = []
+    let cur = node.as_node().as_if_node()
+    while cur is .Some(link) {
+        chain.push(link)
+        cur = match link.subsequent() { .Some(s) => s.as_if_node(), .None => Option<prism.IfNode>.None }
+    }
+    if chain.len() < 2 || chain.len() < self__cx.min { return }
+    let begin = node.location().start()
+    let end = node.location().end()
+    match self_.convert(self__cx, chain) {
+        .Ok(.Some((target, conditions))) => {
+            let c = rn.corrector.Corrector.new(self__cx.src.len())
+            let insert = b"case ".to_vec()
+            let t = target.location()
+            self__cx.file.source.buffer_bytes(t.start(), t.end(), mut insert)
+            insert.push('\n')
+            let pad: Vec<u8> = Vec.filled(rn.cops.util.column(self__cx.file.source, begin), ' ')
+                rs.bytes.extend(mut insert, pad)
+            let _ = c.insert_before(begin, end, insert)
+            for bi in 0..std.num.min(chain.len(), conditions.len()) {
+                let branch = chain[bi]
+                let kw = rs.opt.unwrap(branch.if_keyword_loc())
+                let text = b"when ".to_vec()
+                let i55_: u64 = 0
+                for x56_ in conditions[bi] {
+                    let (i, cond) = (i55_, x56_)
+                    i55_ += 1
+                    if i > 0 { rs.bytes.extend(mut text, b", ") }
+                    let l = cond.location()
+                    self__cx.file.source.buffer_bytes(l.start(), l.end(), mut text)
+                }
+                let cond_end = branch.predicate().location().end()
+                let _ = c.replace(kw.start(), cond_end, text)
+            }
+            let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None)
+            o.correctable = true
+            o.corrector = Option.Some(move c)
+            self_.offenses.push(move o)
+        }
+        .Ok(.None) => {}
+        .Err(Crash { f0: method }) => {
+            let (line, column) = self__cx.file.source.line_index().line_col(begin)
+            self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `${method}' for nil" })
+        }
+    }
+}
+
+/// `on_if` past `should_check?`: the target and each branch's
+/// conditions when the chain is convertible.
+pub fn Checker.convert(self_: Checker, self__cx: CheckerCx, chain: [prism.IfNode]) -> Result<Option<(prism.Node, Vec<Vec<prism.Node>>)>, Crash> from { chain } {
+    let .Some(target) = (match self__cx.find_target(Option.Some(chain[0].predicate())) { .Ok(t62_) => t62_, .Err(e_) => return .Err(e_) }) else { return .Ok(Option<(prism.Node, Vec<Vec<prism.Node>>)>.None) }
+    let target_val = rn.cops.style_redundant_self_assignment.parser_eq.lower(self_.eq, target)
+    let all_: Vec<Vec<prism.Node>> = []
+    for branch in chain {
+        let cond = branch.predicate()
+        if (match self_.regexp_with_working_captures(self__cx, cond) { .Ok(t63_) => t63_, .Err(e_) => return .Err(e_) }) { return .Ok(Option<(prism.Node, Vec<Vec<prism.Node>>)>.None) }
+        let conds: Vec<prism.Node> = []
+        if !(match self_.collect_conditions(self__cx, Option.Some(cond), target_val, mut conds) { .Ok(t64_) => t64_, .Err(e_) => return .Err(e_) }) { return .Ok(Option<(prism.Node, Vec<Vec<prism.Node>>)>.None) }
+        all_.push(move conds)
+    }
+    .Ok(Option.Some((target, all_)))
+}
+
+/// Whether `regexp_parser` finds a named group in the regexp source
+/// `source` (`extended`: the `x` option).
+pub fn named_captures(source: str, extended: bool) -> bool {
+    let c: Vec<u32> = ({
+        let o66_: Vec<u32> = []
+        for x65_ in rs.text.chars(source) { o66_.push(x65_) }
+        o66_
+    })
+    let i: u64 = 0
+    while i < c.len() {
+        match c[i] {
+            '\\' => { i += 2 }
+            '[' => {
+                // A character class, possibly nested; a `]` right after the
+                // opening (or its `^`) is literal.
+                let depth: i32 = 0
+                loop {
+                    if i >= c.len() { return false }
+                    match c[i] {
+                        '\\' => { i += 1 }
+                        '[' => {
+                            depth += 1
+                            if rs.seq.get(c, i + 1) == Option.Some('^') { i += 1 }
+                            if rs.seq.get(c, i + 1) == Option.Some(']') { i += 1 }
+                        }
+                        ']' => {
+                            depth -= 1
+                            if depth == 0 { break }
+                        }
+                        _ => {}
+                    }
+                    i += 1
+                }
+                i += 1
+            }
+            '#' if extended => { while i < c.len() && c[i] != '\n' { i += 1 } }
+            '(' if i + 1 < c.len() && c[i + 1] == '?' => {
+                match rs.seq.get(c, i + 2) {
+                    .Some('#') => {
+                        while i < c.len() && c[i] != ')' {
+                            if c[i] == '\\' { i += 1 }
+                            i += 1
+                        }
+                    }
+                    .Some('<') => {
+                        if !(i + 3 < c.len() && (c[i + 3] == '=' || c[i + 3] == '!')) && group_name(c[i + 3..], '>') { return true }
+                    }
+                    .Some('\'') => { if group_name(c[i + 3..], '\'') { return true } }
+                    _ => {}
+                }
+                i += 1
+            }
+            _ => { i += 1 }
+        }
+    }
+    false
+}
+
+/// A non-empty group name closed by `close`.
+pub fn group_name(rest: [u32], close: u32) -> bool {
+    let len = ({
+        let o68_: u64 = 0
+        for q69_ in rest {
+            let ch = q69_
+            if !(rn.unicode.is_word(ch)) { break }
+            let x67_ = q69_
+            o68_ += 1
+        }
+        o68_
+    })
+    len > 0 && rs.seq.get(rest, len) == Option.Some(close)
+}
+
+/// What the old walk's `eq.forwarding` was at node `id`: the innermost
+/// method body's [`parser_eq.def_forwarding`], 0 inside a class, module or
+/// singleton class body (a module's constant too) and at the top level. A
+/// `def`'s receiver and parameters, a class's constant and superclass and a
+/// singleton class's expression keep the value from outside.
+pub fn forwarding(index: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
+    let child = id
+    for a in index.ancestors(id) {
+        let node = index.node(a)
+        if node.as_def_node() is .Some(d) {
+            if forwarding_same(index, child, d.body()) {
+                return rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(d.parameters())
+            }
+        } else if node.as_class_node() is .Some(c) { if forwarding_same(index, child, c.body()) { return 0 } } else if node.as_module_node().is_some() { return 0 } else if node.as_singleton_class_node() is .Some(c) && forwarding_same(index, child, c.body()) { return 0 }
+        child = a
+    }
+    0
+}
+
+pub fn static_node_static_parts(n: prism.Node) -> bool {
+    if n.as_string_node().is_some() { return true }
+    if n.as_embedded_statements_node() is .Some(e) {
+        return (match e.statements() { .Some(s) => ({
+            let o5_ = true
+            for x4_ in s.body().iter() {
+                let c = x4_
+                if !(static_node_static_parts(c)) {
+                    o5_ = false
+                    break
+                }
+            }
+            o5_
+        }), .None => true })
+    }
+    if n.as_parentheses_node() is .Some(p) {
+        return begin_children(p).all({ x8_ => static_node_static_parts(x8_) })
+    }
+    false
+}
+
+pub fn regexp_with_named_captures_text(self__cx: CheckerCx, self_: Checker, b: u32, e: u32) -> str { self__cx.file.source.text(b.to_u64(), e.to_u64()).clone() }
+
+pub fn forwarding_same(index: rn.cops.nodes.NodeIndex, child: u32, body: Option<prism.Node>) -> bool {
+    (match body { .Some(b) => ({
+        let (l, c) = (b.location(), index.node(child).location())
+        l.start().to_u32() == c.start().to_u32() && l.end().to_u32() == c.end().to_u32() && b.kind() == index.kind(child)
+    }), .None => false })
+}

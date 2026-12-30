@@ -1,0 +1,108 @@
+namespace rn.cops.layout_leading_comment_space
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutLeadingCommentSpace), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (28), 10 repo dirs (648), each Allow* option alone, all together and non-boolean truthy values on 2 repos + edge files; edge cases (shebangs and shebang continuations incl. after a disabled offense, config.ru #\\, Gemfile vs Gemfile.rb/gems.rb/.gemspec, #: #[..] #| #$$ #* #- #-- #++ #=, =begin, heredocs, __END__, CRLF, BOM, Latin-1, multibyte, tabs, \\v/\\f, it)", ..rn.cops.Cop.BRIDGE }
+
+pub const COP_NAME: str = "Layout/LeadingCommentSpace"
+
+pub const MSG: str = "Missing space after `#`."
+
+/// The native-cop hook.
+@derive(Copy)
+pub struct LeadingCommentSpace {
+
+}
+
+/// The cop's options (`cop_config[...]`, Ruby truthiness).
+@derive(Copy)
+pub struct Cfg {
+    doxygen: bool
+    gemfile_ruby: bool
+    rbs_inline: bool
+    steep: bool
+    yard_separator: bool
+}
+
+pub fn LeadingCommentSpace.name(self_: LeadingCommentSpace) -> str from {} { COP_NAME }
+
+pub fn LeadingCommentSpace.configure(self_: LeadingCommentSpace, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LayoutLeadingCommentSpaceCfg(Box.new(Cfg { doxygen: configure_opt(cop_config, "AllowDoxygenCommentStyle"), gemfile_ruby: configure_opt(cop_config, "AllowGemfileRubyComment"), rbs_inline: configure_opt(cop_config, "AllowRBSInlineAnnotation"), steep: configure_opt(cop_config, "AllowSteepAnnotation"), yard_separator: configure_opt(cop_config, "AllowYARDCommentBlockSeparator") })))
+}
+
+pub fn LeadingCommentSpace.native_autocorrect(self_: LeadingCommentSpace) -> bool { true }
+
+/// `/\A(?!#\+\+|#--)(#+[^#\s=])/`.
+pub fn missing_space(text: [u8]) -> bool {
+    if text.starts_with(b"#++") || text.starts_with(b"#--") { return false }
+    let hashes: u64 = 0
+    while hashes < text.len() && text[hashes] == '#' { hashes += 1 }
+    hashes > 0 && (match rs.seq.get(text, hashes) { .Some(b) => !match b {
+        '=' | ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
+        _ => false
+    }, .None => false })
+}
+
+/// `start_with?(/#:|#\[.+\]|#\|/)` (`.` is one character, never a newline).
+pub fn rbs_inline_annotation(text: [u8]) -> bool {
+    if text.starts_with(b"#:") || text.starts_with(b"#|") { return true }
+    // `#[`, at least one character, then a `]` somewhere after it.
+    // An inline comment has no newline, and `]` never ends a multibyte one.
+    text.starts_with(b"#[") && text.len() > 3 && rs.seq.contains(text[3..], ']')
+}
+
+/// The comment as the bytes upstream's regexp sees: Parser's buffer is
+/// UTF-8, re-encoded from a magic comment's other encoding, so a multibyte
+/// character there (Windows-31J `ゾ` is `83 5D`) never holds a `]` byte.
+/// Whether the comment, decoded from the file's encoding, is an RBS inline
+/// annotation.
+pub fn rbs_annotated(file: rn.cops.FileContext, text: [u8]) -> bool {
+    let enc = file.source.encoding()
+    if rs.bytes.is_ascii(text) || enc.is_binary() || enc.name == "UTF-8" { return rbs_inline_annotation(text) }
+    let decoded = file.source.decode_bytes(text)
+    rbs_inline_annotation(decoded)
+}
+
+pub fn yard_comment_block_separator(text: [u8]) -> bool {
+    (match rs.bytes.strip_prefix(text, b"#-") { .Some(rest) => ({
+        ({
+            let o4_ = true
+            for x3_ in rest {
+                let b = x3_
+                if !(match b {
+                    ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
+                    _ => false
+                }) {
+                    o4_ = false
+                    break
+                }
+            }
+            o4_
+        })
+    }), .None => false })
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let src = file.source.raw[..]
+    let lines = file.source.line_index()
+    let basename = rs.text.file_name(file.path) ?? ""
+    let config_ru = basename == "config.ru"
+    let gemfile = basename == "Gemfile"
+    let list = rn.directives.comments.comments(file.parse)
+    // `processed_source.comment_at_line`: the (last) comment starting on
+    // each line, and whether it was reported (`current_offense_locations`).
+    let at_line: Map<u64, (bool, bool)> = Map.new()
+    let offenses: Vec<rn.offense.Offense> = Vec.new()
+    for c in list {
+        let text = c.text(src)
+        let line0 = lines.line_of(c.begin)
+        let shebang = text.starts_with(b"#!")
+        let reported = missing_space(text) && !(line0 == 0 && (shebang || (config_ru && text.starts_with(b"#\\")))) && !(shebang && (line0 == 0 || (match (match rs.num.checked_sub(line0, 1) { .Some(l) => at_line.get_cloned(l), .None => Option<(bool, bool)>.None }) { .Some((prev_shebang, prev_reported)) => ({ prev_shebang && !prev_reported }), .None => false }))) && !(self_.doxygen && text.starts_with(b"#*")) && !(self_.gemfile_ruby && gemfile && text.starts_with(b"#ruby")) && !(self_.rbs_inline && rbs_annotated(file, text)) && !(self_.steep && (text.starts_with(b"#$") || text.starts_with(b"#:"))) && !(self_.yard_separator && yard_comment_block_separator(text))
+        at_line.insert(line0, (shebang, reported))
+        if !reported { continue }
+        let corrector = rn.corrector.Corrector.new(src.len())
+        if corrector.insert_after(c.begin, c.begin + 1, " ").is_err() { continue }
+        offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: c.begin, end: c.end, correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+    }
+    offenses
+}
+
+pub fn configure_opt(cop_config: rn.config.config.CopConfig, key: str) -> bool { (match cop_config.get(key) { .Some(v) => v.truthy(), .None => false }) }

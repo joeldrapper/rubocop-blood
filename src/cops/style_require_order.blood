@@ -1,0 +1,862 @@
+namespace rn.cops.style_require_order
+
+pub const COP_NAME: str = "Style/RequireOrder"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRequireOrder), notes: "Verified 0 diffs vs 1.92.3: copdiff (spec+src+default, 5882), difftest native/specs, -a/-A on corpus+mini; no options; edge file (CRLF, multibyte, heredoc, &., numblock/itblock, modifier if/unless, rescue) at Ruby 2.7/3.3/3.4, parser_prism and parser_whitequark, and Enabled-only config without --only" }
+
+@derive(Copy)
+pub struct RequireOrder {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    ruby34: bool
+}
+
+pub fn RequireOrder.name(self_: RequireOrder) -> str from {} { COP_NAME }
+
+pub fn RequireOrder.configure(self_: RequireOrder, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleRequireOrderCfg(Box.new(Cfg { ruby34: config.it_block() })))
+}
+
+pub fn RequireOrder.native_autocorrect(self_: RequireOrder) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rx.Cache } {
+    let src = file.source.raw
+    if !memmem(src, b"require") { return [] }
+    // An offense needs two `require`s (or `require_relative`s) without
+    // `&.`: the call and an older sibling. Skip building the tree when
+    // the file has fewer.
+    let (req, rel) = (0u32, 0u32)
+    for (_, c) in file.nodes().calls() {
+        if c.is_safe_navigation() { continue }
+        match c.name().as_slice() {
+            k0_ if k0_ == b"require" => { req += 1 }
+            k1_ if k1_ == b"require_relative" => { rel += 1 }
+            _ => {}
+        }
+    }
+    if req < 2 && rel < 2 { return [] }
+    let b = Builder { nodes: [], ruby34: self_.ruby34 }
+    let root = b.program(file.parse.node())
+    let tree = Tree { nodes: b.nodes, root: file.parse.node() }
+    let path = file.path
+    // `associate`'s answer, worked out on first use.
+    let assoc: Vec<Option<u64>> = []
+    let associated = false
+    let out: Vec<rn.offense.Offense> = []
+    for i in 0..tree.nodes.len() {
+        let .Some(call) = tree.plain_call(i) else { continue }
+        let name = call.name().as_slice()
+        // Upstream defines only `on_send`, so `&.require` is never checked.
+        if call.is_safe_navigation() || (name != b"require" && name != b"require_relative") { continue }
+        let .Some(older) = self_.find_previous_older_sibling(file, tree, i, call, path) else { continue }
+        let (begin, end) = rs.opt.unwrap(tree.nodes[i].range)
+        let search = tree.search_node(i)
+        let corrector = if own_lines(file, tree, older) && own_lines(file, tree, search) {
+            if !associated {
+                assoc = associate(file, tree, root)
+                associated = true
+            }
+            autocorrect(file, tree, assoc, search, older)
+        } else { Option<rn.corrector.Corrector>.None }
+        out.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Sort `${std.text.from_utf8_lossy(name)}` in alphabetical order.", begin, end, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+    }
+    out
+}
+
+pub fn Cfg.find_previous_older_sibling(self_: Cfg, file: rn.cops.FileContext, t: Tree, node: u64, call: prism.CallNode, path: [u8]) -> Option<u64> needs { prism.C } {
+    let parent = (match t.nodes[node].parent { .Some(t2_) => t2_, .None => return .None })
+    if t.args(node).is_empty() { return .None }
+    if t.not_modifier_form(parent) { return .None }
+    let search = t.search_node(node)
+    let name = call.name().as_slice()
+    let node_args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    let node_end = (match t.nodes[node].range { .Some(t3_) => t3_, .None => return .None }).1
+    let oldest = Option<u64>.None
+    let v6_ = t.left_siblings(search)
+    for i5_ in 0..v6_.len() {
+        let sibling = v6_[v6_.len() - 1 - i5_]
+        let .Some(required) = t.sibling_node(sibling) else { break }
+        let .Some(rcall) = t.plain_call(required) else { break }
+        if rcall.is_safe_navigation() || rcall.name().as_slice() != name { break }
+        if t.args(required).is_empty() || rcall.receiver().is_some() { break }
+        let (rb, re) = (match t.nodes[required].range { .Some(t4_) => t4_, .None => return .None })
+        if !in_same_section(file.source.raw, std.num.min(rb, node_end), std.num.max(re, node_end)) { break }
+        let rargs = rn.cops.util.parser_eq.parser_args(rcall.arguments(), rcall.block())
+        let (.Some(nv), .Some(rv)) = (find_previous_older_sibling_str_of(file, path, node_args[0]), find_previous_older_sibling_str_of(file, path, rargs[0])) else { break }
+        if nv < rv { oldest = Option.Some(sibling) }
+    }
+    oldest
+}
+
+pub fn memmem(hay: [u8], needle: [u8]) -> bool { std.bytes.find(hay, 0, hay.len(), needle) != hay.len() }
+
+/// `!source.include?("\n\n")` on the buffer source (CRLF is LF there).
+pub fn in_same_section(src: [u8], begin: u64, end: u64) -> bool {
+    let s = src[begin..end]
+    !(memmem(s, b"\n\n") || memmem(s, b"\n\r\n"))
+}
+
+/// `own_lines?`: the node begins its line and only whitespace or a comment
+/// follows it on its last line.
+pub fn own_lines(file: rn.cops.FileContext, t: Tree, n: u64) -> bool {
+    let .Some((begin, end)) = t.nodes[n].range else { return false }
+    let src = file.source.raw
+    if !rn.cops.util.begins_its_line(file.source, begin) { return false }
+    let stop = (match ({
+        let o10_: Option<u64> = .None
+        let i11_: u64 = 0
+        for x9_ in src[end..] {
+            let b = x9_
+            if (b == '\n') {
+                o10_ = .Some(i11_)
+                break
+            }
+            i11_ += 1
+        }
+        o10_
+    }) { .Some(i) => end + i, .None => src.len() })
+    let rest = src[end..stop]
+    let ws = ({
+        let o13_: u64 = 0
+        for q14_ in rest {
+            let b = q14_
+            if !(match b {
+                ' ' | '\t' | '\r' | '\x0b' | '\x0c' => true
+                _ => false
+            }) { break }
+            let x12_ = q14_
+            o13_ += 1
+        }
+        o13_
+    })
+    ws == rest.len() || rest[ws] == '#'
+}
+
+/// `range_with_comments_and_lines(node)` as raw byte offsets.
+pub fn range_with_comments_and_lines(src: [u8], t: Tree, firsts: [Option<u64>], n: u64) -> (u64, u64) {
+    let (begin, end) = rs.opt.unwrap(t.nodes[n].range)
+    if firsts[n] is .Some(c) { begin = std.num.min(begin, c) }
+    let e = rn.cops.util.shapes.whole_lines_removal(src, begin, end)
+    (e.begin, e.end)
+}
+
+pub fn autocorrect(file: rn.cops.FileContext, t: Tree, firsts: [Option<u64>], search: u64, older: u64) -> Option<rn.corrector.Corrector> {
+    let src = file.source.raw
+    let range1 = range_with_comments_and_lines(src, t, firsts, older)
+    let range2 = range_with_comments_and_lines(src, t, firsts, search)
+    let source: Vec<u8> = []
+    file.source.buffer_bytes(range2.0, range2.1, mut source)
+    if !source[..].ends_with(b"\n") {
+        source.push('\n')
+        let b = (match rs.num.checked_sub(range2.0, 1) { .Some(t15_) => t15_, .None => return .None })
+        if src[b] == '\n' && b > 0 && src[b - 1] == '\r' { b -= 1 }
+        range2.0 = b
+    }
+    let c = rn.corrector.Corrector.new(src.len())
+    (match rs.res.ok(c.remove(range2.0, range2.1)) { .Some(t16_) => t16_, .None => return .None })
+    (match rs.res.ok(c.insert_before(range1.0, range1.0, source)) { .Some(t17_) => t17_, .None => return .None })
+    .Some(move c)
+}
+
+/// Parser's `MAGIC_COMMENT_RE`.
+pub fn magic_re() -> rx.Regex needs { rx.Cache } {
+    ({
+        rs.res.unwrap(rx.compile("^#\\s*(-\\*-|)\\s*(frozen_string_literal|warn_indent|warn_past_scope):.*\\1$$", 0))
+    })
+}
+
+/// Parser's `Buffer.ENCODING_RE`.
+pub fn encoding_re() -> rx.Regex needs { rx.Cache } {
+    ({
+        rs.res.unwrap(rx.compile("[\\s#](en)?coding\\s*[:=]\\s*((utf8-mac)|([A-Za-z0-9_-]+?)(-unix|-dos|-mac)|([A-Za-z0-9_-]+))", 0))
+    })
+}
+
+/// What [Assoc] reads but never changes.
+@derive(Copy)
+pub struct AssocCx {
+    file: view rn.cops.FileContext
+    t: view Tree
+}
+
+pub struct Assoc {
+    comments: Vec<(u64, u64)>
+    cur: u64
+    firsts: Vec<Option<u64>>
+}
+
+pub fn associate(file: rn.cops.FileContext, t: Tree, root: Option<u64>) -> Vec<Option<u64>> needs { rx.Cache } {
+    let src = file.source.raw
+    let comments: Vec<(u64, u64)> = ({
+        let o19_: Vec<(u64, u64)> = []
+        for c in file.parse.comments() {
+            let x18_ = ({
+                let l = c.location()
+                (l.start(), l.end())
+            })
+            o19_.push(x18_)
+        }
+        o19_
+    })
+    let cur: u64 = 0
+    if (match associate_text(comments, src, cur) { .Some(t) => t.starts_with("#!"), .None => false }) { cur += 1 }
+    if (match associate_text(comments, src, cur) { .Some(t) => magic_re().find(t).is_some(), .None => false }) { cur += 1 }
+    if (match associate_text(comments, src, cur) { .Some(t) => encoding_re().find(t).is_some(), .None => false }) { cur += 1 }
+    let (a, a_cx) = (Assoc { comments, cur, firsts: Vec.filled((t.nodes.len()), Option<u64>.None) }, AssocCx { file, t })
+    if root is .Some(r) && t.nodes[r].range.is_some() { a.visit(a_cx, r) }
+    a.firsts
+}
+
+pub fn Assoc.line(self_: Assoc, self__cx: AssocCx, pos: u64) -> u64 { self__cx.file.source.line_index().line_of(pos) }
+
+pub fn Assoc.current(self_: Assoc, self__cx: AssocCx) -> Option<(u64, u64)> { rs.seq.get(self_.comments, self_.cur) }
+
+pub fn Assoc.take(mut self_: Assoc, self__cx: AssocCx, n: u64) {
+    let (s, _) = self_.comments[self_.cur]
+    if self_.firsts[n].is_none() { self_.firsts[n] = Option.Some(s) }
+    self_.cur += 1
+}
+
+pub fn Assoc.visit(mut self_: Assoc, self__cx: AssocCx, n: u64) {
+    let (begin, end) = rs.opt.unwrap(self__cx.t.nodes[n].range)
+    if !match (self__cx.t.nodes[n].kind) {
+        Kind.Begin => true
+        _ => false
+    } {
+        while (match self_.current(self__cx) { .Some(c) => c.1 <= begin, .None => false }) { self_.take(self__cx, n) }
+    }
+    let .Some(c) = self_.current(self__cx) else { return }
+    if self_.line(self__cx, c.0) <= self_.line(self__cx, end) || self__cx.t.nodes[n].heredoc {
+        let kids: Vec<u64> = ({
+            let o21_: Vec<u64> = []
+            for q22_ in self__cx.t.nodes[n].kids {
+                let k = q22_
+                if !(self__cx.t.nodes[k].range.is_some()) { continue }
+                let x20_ = q22_
+                o21_.push(x20_)
+            }
+            o21_
+        })
+        if self__cx.t.nodes[n].postfix {
+            rs.seq.sort_by_key(mut kids, { k => (match self__cx.t.nodes[k].range { .Some(r) => Option.Some(r.0), .None => Option<u64>.None }) })
+        }
+        for k in kids { self_.visit(self__cx, k) }
+        while (match self_.current(self__cx) { .Some(c) => c.1 <= end, .None => false }) { self_.take(self__cx, n) }
+        let last = self_.line(self__cx, end)
+        while (match self_.current(self__cx) { .Some(c) => self_.line(self__cx, c.0) == last, .None => false }) { self_.take(self__cx, n) }
+    }
+}
+
+pub enum Kind {
+    /// `send`/`csend`; `recv` is the first child when present.
+    Send { recv: Option<u64> }
+    Begin
+    If { modifier: bool, then: Option<u64>, els: Option<u64> }
+    Other
+}
+
+pub struct PNode {
+    kind: Kind
+    /// The call of a Parser `send` (its literal block stripped).
+    call: Option<u32>
+    /// `loc.expression`.
+    range: Option<(u64, u64)>
+    parent: Option<u64>
+    kids: Vec<u64>
+    /// `if`/`while`/`until`/`masgn`: the associator visits children in
+    /// source order.
+    postfix: bool
+    heredoc: bool
+}
+
+pub struct Tree {
+    nodes: Vec<PNode>
+    /// The Prism root, which `PNode.call` indexes into.
+    root: prism.Node
+}
+
+/// The call of a Parser `send`/`csend` with a Prism call.
+pub fn Tree.plain_call(self_: Tree, i: u64) -> Option<prism.CallNode> {
+    match self_.nodes[i].kind {
+        Kind.Send { .. } => (match self_.nodes[i].call { .Some(n) => self_.root.t.at(n).as_call_node(), .None => Option<prism.CallNode>.None })
+        _ => .None
+    }
+}
+
+pub fn Tree.args(self_: Tree, i: u64) -> [u64] {
+    match self_.nodes[i].kind {
+        Kind.Send { recv: .Some(_) } => self_.nodes[i].kids[1..]
+        _ => self_.nodes[i].kids
+    }
+}
+
+pub fn Tree.not_modifier_form(self_: Tree, i: u64) -> bool {
+    match (self_.nodes[i].kind) {
+        Kind.If { modifier: false, .. } => true
+        _ => false
+    }
+}
+
+pub fn Tree.search_node(self_: Tree, i: u64) -> u64 {
+    match self_.nodes[i].parent {
+        .Some(p) if match (self_.nodes[p].kind) {
+            Kind.If { .. } => true
+            _ => false
+        } => p
+        _ => i
+    }
+}
+
+pub fn Tree.left_siblings(self_: Tree, i: u64) -> [u64] {
+    let .Some(p) = self_.nodes[i].parent else { return self_.nodes[i].kids[..0] }
+    let kids = self_.nodes[p].kids
+    let idx = (({
+        let o24_: Option<u64> = .None
+        let i25_: u64 = 0
+        for x23_ in kids {
+            let k = x23_
+            if (k == i) {
+                o24_ = .Some(i25_)
+                break
+            }
+            i25_ += 1
+        }
+        o24_
+    }) ?? 0)
+    kids[..idx]
+}
+
+/// `(send nil? {:require :require_relative} _)`.
+pub fn Tree.single_require(self_: Tree, i: u64) -> bool {
+    (match self_.plain_call(i) { .Some(c) => ({
+        !c.is_safe_navigation() && c.receiver().is_none() && match (c.name().as_slice()) {
+            k26_ if (k26_ == b"require" || k26_ == b"require_relative") => true
+            _ => false
+        } && self_.args(i).len() == 1
+    }), .None => false })
+}
+
+/// `sibling_node`.
+pub fn Tree.sibling_node(self_: Tree, i: u64) -> Option<u64> {
+    match self_.nodes[i].kind {
+        Kind.If { modifier: false, .. } => .None
+        Kind.If { then, els, .. } => {
+            if els is .Some(e) && self_.single_require(e) { return .Some(e) }
+            (match then { .Some(x27_) if (match x27_ { t => self_.single_require(t) }) => Option.Some(x27_), _ => Option<u64>.None })
+        }
+        _ => .Some(i)
+    }
+}
+
+pub struct Builder {
+    nodes: Vec<PNode>
+    ruby34: bool
+}
+
+/// The direct child nodes of a Prism node, in Prism's order.
+pub fn prism_kids(node: prism.Node) -> Vec<prism.Node> {
+    let out: Vec<prism.Node> = []
+    push_kids(node, mut out)
+    out
+}
+
+pub fn push_kids(node: prism.Node, mut out: Vec<prism.Node>) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { out.push(child) } else { push_kids(child, mut out) }
+        at = child.end()
+    }
+}
+
+pub fn loc(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+pub fn nloc(n: prism.Node) -> Option<(u64, u64)> { .Some(loc(n.location())) }
+
+pub fn stmts_node(s: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    (match s { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None })
+}
+
+pub fn is_heredoc(node: prism.Node) -> bool {
+    let opening = if node.as_string_node() is .Some(s) { s.opening_loc() } else if node.as_interpolated_string_node() is .Some(s) { s.opening_loc() } else if node.as_x_string_node() is .Some(s) { Option.Some(s.opening_loc()) } else {
+        (match node.as_interpolated_x_string_node() { .Some(s) => Option.Some(s.opening_loc()), .None => Option<prism.Location>.None })
+    }
+    (match opening { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false })
+}
+
+pub fn Builder.push(mut self_: Builder, move kind: Kind, range: Option<(u64, u64)>, move kids: Vec<u64>) -> u64 {
+    let i = self_.nodes.len()
+    for k in kids { self_.nodes[k].parent = Option.Some(i) }
+    self_.nodes.push(PNode { kind, call: .None, range, parent: Option<u64>.None, kids, postfix: false, heredoc: false })
+    i
+}
+
+pub fn Builder.other(mut self_: Builder, range: Option<(u64, u64)>, move kids: Vec<u64>) -> u64 { self_.push(Kind.Other, range, move kids) }
+
+/// The span of some nodes' ranges, widened by `extra`.
+pub fn Builder.span(self_: Builder, kids: [u64], extra: [(u64, u64)]) -> Option<(u64, u64)> {
+    let out: Option<(u64, u64)> = .None
+    for i in 0..kids.len() {
+        if self_.nodes[kids[i]].range is .Some(r) { out = .Some(widened(out, r)) }
+    }
+    for i in 0..extra.len() { out = .Some(widened(out, extra[i])) }
+    out
+}
+
+/// `range` widened to take in `other`.
+pub fn widened(range: Option<(u64, u64)>, other: (u64, u64)) -> (u64, u64) {
+    match range {
+        .Some(a) => (std.num.min(a.0, other.0), std.num.max(a.1, other.1))
+        .None => other
+    }
+}
+
+pub fn Builder.program(mut self_: Builder, node: prism.Node) -> Option<u64> {
+    let p = (match node.as_program_node() { .Some(t30_) => t30_, .None => return .None })
+    self_.body(Option.Some(p.statements().as_node()))
+}
+
+/// A body slot: `nil`, its one statement, or a `begin`.
+pub fn Builder.body(mut self_: Builder, node: Option<prism.Node>) -> Option<u64> {
+    let node = (match node { .Some(t31_) => t31_, .None => return .None })
+    let .Some(stmts) = node.as_statements_node() else { return self_.conv(node) }
+    let body: Vec<prism.Node> = ({
+        let o33_: Vec<prism.Node> = []
+        for x32_ in stmts.body().iter() { o33_.push(x32_) }
+        o33_
+    })
+    match body.len() {
+        0 => .None
+        1 => self_.conv(rs.opt.unwrap(body.try_pop()))
+        _ => {
+            let kids = self_.all_(move body)
+            let r = self_.span(kids, [])
+            .Some(self_.push(Kind.Begin, r, move kids))
+        }
+    }
+}
+
+pub fn Builder.all_(mut self_: Builder, move nodes: Vec<prism.Node>) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..nodes.len() {
+        self_.conv_into(nodes[i], mut v)
+    }
+    v
+}
+
+pub fn Builder.opt(mut self_: Builder, node: Option<prism.Node>, mut v: Vec<u64>) -> Option<u64> {
+    let node = (match node { .Some(t34_) => t34_, .None => return .None })
+    let before = v.len()
+    self_.conv_into(node, mut v)
+    (if (v.len() > before) { Option.Some(v[v.len() - 1]) } else { Option<u64>.None })
+}
+
+/// Converts `node` as a child, splicing nodes Parser does not have.
+pub fn Builder.conv_into(mut self_: Builder, node: prism.Node, mut v: Vec<u64>) {
+    if node.as_arguments_node() is .Some(a) {
+        for arg in a.arguments().iter() { self_.conv_into(arg, mut v) }
+        return
+    }
+    if self_.conv(node) is .Some(i) { v.push(i) }
+}
+
+/// The statements of a `kwbegin` or a `begin` (spliced).
+pub fn Builder.stmts(mut self_: Builder, s: Option<prism.StatementsNode>) -> Vec<u64> {
+    match s {
+        .Some(s) => self_.all_(s.body().iter())
+        .None => []
+    }
+}
+
+pub fn Builder.conv(mut self_: Builder, node: prism.Node) -> Option<u64> {
+    if node.as_statements_node().is_some() { return self_.body(Option.Some(node)) }
+    if node.as_call_node() is .Some(c) { return .Some(self_.call(c)) }
+    if node.as_parentheses_node() is .Some(p) {
+        let kids = match p.body() {
+            .Some(b) => match b.as_statements_node() {
+                .Some(s) => self_.stmts(Option.Some(s))
+                .None => rs.opt.list(self_.conv(b))
+            }
+            .None => []
+        }
+        return .Some(self_.push(Kind.Begin, nloc(node), move kids))
+    }
+    if node.as_embedded_statements_node() is .Some(e) {
+        let kids = self_.stmts(e.statements())
+        return .Some(self_.push(Kind.Begin, nloc(node), move kids))
+    }
+    if node.as_embedded_variable_node() is .Some(e) { return self_.conv(e.variable()) }
+    if node.as_implicit_node() is .Some(i) { return self_.conv(i.value()) }
+    if node.as_shareable_constant_node() is .Some(s) { return self_.conv(s.write()) }
+    if node.as_begin_node() is .Some(b) { return .Some(self_.begin(b)) }
+    if node.as_if_node() is .Some(i) {
+        let kids: Vec<u64> = []
+        (match self_.opt(Option.Some(i.predicate()), mut kids) { .Some(t37_) => t37_, .None => return .None })
+        let then = self_.body(stmts_node(i.statements()))
+        rs.seq.extend_opt(mut kids, then)
+        let els = match i.subsequent() {
+            .Some(s) => match s.as_else_node() {
+                .Some(e) => self_.body(stmts_node(e.statements()))
+                .None => self_.conv(s)
+            }
+            .None => Option<u64>.None
+        }
+        rs.seq.extend_opt(mut kids, els)
+        let modifier = (match i.if_keyword_loc() { .Some(k) => k.as_slice() == b"if", .None => false }) && i.end_keyword_loc().is_none()
+        let n = self_.push(Kind.If { modifier, then, els }, nloc(node), move kids)
+        self_.nodes[n].postfix = true
+        return .Some(n)
+    }
+    if node.as_unless_node() is .Some(u) {
+        let kids: Vec<u64> = []
+        (match self_.opt(Option.Some(u.predicate()), mut kids) { .Some(t38_) => t38_, .None => return .None })
+        let then = (match u.else_clause() { .Some(e) => self_.body(stmts_node(e.statements())), .None => Option<u64>.None })
+        rs.seq.extend_opt(mut kids, then)
+        let els = self_.body(stmts_node(u.statements()))
+        rs.seq.extend_opt(mut kids, els)
+        let modifier = u.end_keyword_loc().is_none()
+        let n = self_.push(Kind.If { modifier, then, els }, nloc(node), move kids)
+        self_.nodes[n].postfix = true
+        return .Some(n)
+    }
+    if node.as_case_node() is .Some(c) {
+        let kids: Vec<u64> = []
+        self_.opt(c.predicate(), mut kids)
+        for w in c.conditions().iter() { rs.seq.extend_opt(mut kids, self_.conv(w)) }
+        if c.else_clause() is .Some(e) {
+            rs.seq.extend_opt(mut kids, self_.body(stmts_node(e.statements())))
+        }
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_case_match_node() is .Some(c) {
+        let kids: Vec<u64> = []
+        self_.opt(c.predicate(), mut kids)
+        for w in c.conditions().iter() { rs.seq.extend_opt(mut kids, self_.conv(w)) }
+        if c.else_clause() is .Some(e) {
+            match e.statements() {
+                .Some(s) => rs.seq.extend_opt(mut kids, self_.body(Option.Some(s.as_node())))
+                .None => kids.push(self_.other(Option.Some(loc(e.else_keyword_loc())), []))
+            }
+        }
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_when_node() is .Some(w) {
+        let kids = self_.all_(w.conditions().iter())
+        rs.seq.extend_opt(mut kids, self_.body(stmts_node(w.statements())))
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_in_node() is .Some(i) {
+        let pattern = i.pattern()
+        let kids: Vec<u64> = []
+        // `in pat if guard`: (in_pattern pat (if_guard guard) body).
+        let guard = match (pattern.as_if_node(), pattern.as_unless_node()) {
+            (.Some(g), _) => Option.Some((g.statements(), g.predicate(), g.if_keyword_loc()))
+            (_, .Some(g)) => Option.Some((g.statements(), g.predicate(), Option.Some(g.unless_keyword_loc())))
+            _ => Option<(Option<prism.StatementsNode>, prism.Node, Option<prism.Location>)>.None
+        }
+        match guard {
+            .Some((stmts, pred, kw)) => {
+                rs.seq.extend_opt(mut kids, self_.body(stmts_node(stmts)))
+                let g: Vec<u64> = rs.opt.list(self_.conv(pred))
+                let extra: Vec<(u64, u64)> = ({
+                    let o42_: Vec<(u64, u64)> = []
+                    if kw is .Some(x43_) {
+                        let x41_ = loc(x43_)
+                        o42_.push(x41_)
+                    }
+                    o42_
+                })
+                let r = self_.span(g, extra)
+                kids.push(self_.other(r, move g))
+            }
+            .None => rs.seq.extend_opt(mut kids, self_.conv(pattern))
+        }
+        rs.seq.extend_opt(mut kids, self_.body(stmts_node(i.statements())))
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_while_node() is .Some(w) {
+        let (pred, stmts) = (w.predicate(), w.statements())
+        return .Some(self_.loop_node(node, pred, stmts))
+    }
+    if node.as_until_node() is .Some(w) {
+        let (pred, stmts) = (w.predicate(), w.statements())
+        return .Some(self_.loop_node(node, pred, stmts))
+    }
+    if node.as_rescue_modifier_node() is .Some(r) {
+        let kids: Vec<u64> = []
+        rs.seq.extend_opt(mut kids, self_.conv(r.expression()))
+        let rb: Vec<u64> = rs.opt.list(self_.conv(r.rescue_expression()))
+        let range = self_.span(rb, [loc(r.keyword_loc())])
+        kids.push(self_.other(range, move rb))
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_constant_path_write_node() is .Some(w) {
+        let kids: Vec<u64> = []
+        self_.opt(w.target().parent(), mut kids)
+        self_.opt(Option.Some(w.value()), mut kids)
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_call_operator_write_node() is .Some(w) {
+        let r = Builder.target_range(node, w.message_loc(), Option<prism.Location>.None)
+        let send = self_.target_send(w.receiver(), Option<prism.ArgumentsNode>.None, Option<prism.BlockArgumentNode>.None, r)
+        return .Some(self_.op_asgn(node, send, w.value()))
+    }
+    if node.as_call_or_write_node() is .Some(w) {
+        let r = Builder.target_range(node, w.message_loc(), Option<prism.Location>.None)
+        let send = self_.target_send(w.receiver(), Option<prism.ArgumentsNode>.None, Option<prism.BlockArgumentNode>.None, r)
+        return .Some(self_.op_asgn(node, send, w.value()))
+    }
+    if node.as_call_and_write_node() is .Some(w) {
+        let r = Builder.target_range(node, w.message_loc(), Option<prism.Location>.None)
+        let send = self_.target_send(w.receiver(), Option<prism.ArgumentsNode>.None, Option<prism.BlockArgumentNode>.None, r)
+        return .Some(self_.op_asgn(node, send, w.value()))
+    }
+    if node.as_index_operator_write_node() is .Some(w) {
+        let r = Builder.target_range(node, Option<prism.Location>.None, Option.Some(w.closing_loc()))
+        let send = self_.target_send(w.receiver(), w.arguments(), w.block(), r)
+        return .Some(self_.op_asgn(node, send, w.value()))
+    }
+    if node.as_index_or_write_node() is .Some(w) {
+        let r = Builder.target_range(node, Option<prism.Location>.None, Option.Some(w.closing_loc()))
+        let send = self_.target_send(w.receiver(), w.arguments(), w.block(), r)
+        return .Some(self_.op_asgn(node, send, w.value()))
+    }
+    if node.as_index_and_write_node() is .Some(w) {
+        let r = Builder.target_range(node, Option<prism.Location>.None, Option.Some(w.closing_loc()))
+        let send = self_.target_send(w.receiver(), w.arguments(), w.block(), r)
+        return .Some(self_.op_asgn(node, send, w.value()))
+    }
+    if node.as_call_target_node() is .Some(w) {
+        return .Some(self_.target_send(Option.Some(w.receiver()), Option<prism.ArgumentsNode>.None, Option<prism.BlockArgumentNode>.None, nloc(node)))
+    }
+    if node.as_index_target_node() is .Some(w) {
+        return .Some(self_.target_send(Option.Some(w.receiver()), w.arguments(), w.block(), nloc(node)))
+    }
+    if node.as_multi_write_node() is .Some(m) {
+        let targets = self_.all_(m.lefts().iter())
+        if m.rest() is .Some(r) && r.as_implicit_rest_node().is_none() { self_.conv_into(r, mut targets) }
+        for r in m.rights().iter() { self_.conv_into(r, mut targets) }
+        let mlhs_range = match (m.lparen_loc(), m.rparen_loc()) {
+            (.Some(l), .Some(r)) => Option.Some((l.start(), r.end()))
+            _ => self_.span(targets, [])
+        }
+        let mlhs = self_.other(mlhs_range, move targets)
+        let kids: Vec<u64> = [mlhs]
+        rs.seq.extend_opt(mut kids, self_.conv(m.value()))
+        let n = self_.other(nloc(node), move kids)
+        self_.nodes[n].postfix = true
+        return .Some(n)
+    }
+    if node.as_match_write_node() is .Some(m) {
+        let call = m.call()
+        let kids: Vec<u64> = []
+        self_.opt(call.receiver(), mut kids)
+        if call.arguments() is .Some(a) { self_.conv_into(a.as_node(), mut kids) }
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_lambda_node() is .Some(l) {
+        let send = self_.other(Option.Some(loc(l.operator_loc())), [])
+        let kids: Vec<u64> = [send]
+        self_.block_params(l.parameters(), mut kids)
+        rs.seq.extend_opt(mut kids, self_.body(l.body()))
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_super_node() is .Some(s) {
+        let kids: Vec<u64> = []
+        if s.arguments() is .Some(a) { self_.conv_into(a.as_node(), mut kids) }
+        if (match s.block() { .Some(x46_) if (match x46_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x46_), _ => Option<prism.Node>.None }) is .Some(b) { self_.conv_into(b, mut kids) }
+        return .Some(match (match s.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) {
+            .Some(b) => {
+                let extra: Vec<(u64, u64)> = [(loc(s.keyword_loc()))]
+                rs.seq.extend_opt(mut extra, (match s.rparen_loc() { .Some(r) => Option.Some(loc(r)), .None => Option<(u64, u64)>.None }))
+                let r = self_.span(kids, extra)
+                let sup = self_.other(r, move kids)
+                self_.block_of(node, sup, b)
+            }
+            .None => self_.other(nloc(node), move kids)
+        })
+    }
+    if node.as_forwarding_super_node() is .Some(s) {
+        return .Some(match s.block() {
+            .Some(b) => {
+                let start = node.location().start()
+                let sup = self_.other(Option.Some((start, start + 5)), [])
+                self_.block_of(node, sup, b)
+            }
+            .None => self_.other(nloc(node), [])
+        })
+    }
+    if node.as_def_node() is .Some(d) {
+        let kids: Vec<u64> = []
+        self_.opt(d.receiver(), mut kids)
+        let args_range = match (d.lparen_loc(), d.rparen_loc()) {
+            (.Some(l), .Some(r)) => Option.Some((l.start(), r.end()))
+            _ => (match d.parameters() { .Some(p) => Option.Some(loc(p.location())), .None => Option<(u64, u64)>.None })
+        }
+        let pk = match d.parameters() {
+            .Some(p) => self_.all_(prism_kids(p.as_node()))
+            .None => []
+        }
+        kids.push(self_.other(args_range, move pk))
+        rs.seq.extend_opt(mut kids, self_.body(d.body()))
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_class_node() is .Some(c) {
+        let kids: Vec<u64> = []
+        self_.opt(Option.Some(c.constant_path()), mut kids)
+        self_.opt(c.superclass(), mut kids)
+        rs.seq.extend_opt(mut kids, self_.body(c.body()))
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_module_node() is .Some(m) {
+        let kids: Vec<u64> = []
+        self_.opt(Option.Some(m.constant_path()), mut kids)
+        rs.seq.extend_opt(mut kids, self_.body(m.body()))
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_singleton_class_node() is .Some(s) {
+        let kids: Vec<u64> = []
+        self_.opt(Option.Some(s.expression()), mut kids)
+        rs.seq.extend_opt(mut kids, self_.body(s.body()))
+        return .Some(self_.other(nloc(node), move kids))
+    }
+    if node.as_rescue_node() is .Some(r) { return .Some(self_.resbody(r)) }
+    // Everything else keeps Prism's children.
+    let heredoc = is_heredoc(node)
+    let kids_nodes = prism_kids(node)
+    let kids = self_.all_(move kids_nodes)
+    let n = self_.other(nloc(node), move kids)
+    self_.nodes[n].heredoc = heredoc
+    .Some(n)
+}
+
+pub fn Builder.loop_node(mut self_: Builder, n: prism.Node, pred: prism.Node, stmts: Option<prism.StatementsNode>) -> u64 {
+    let kids: Vec<u64> = []
+    self_.opt(Option.Some(pred), mut kids)
+    rs.seq.extend_opt(mut kids, self_.body(stmts_node(stmts)))
+    let i = self_.other(nloc(n), move kids)
+    self_.nodes[i].postfix = true
+    i
+}
+
+/// `op_asgn`/`or_asgn`/`and_asgn` of a call target and a value.
+pub fn Builder.op_asgn(mut self_: Builder, n: prism.Node, send: u64, value: prism.Node) -> u64 {
+    let kids: Vec<u64> = [send]
+    rs.seq.extend_opt(mut kids, self_.conv(value))
+    self_.other(nloc(n), move kids)
+}
+
+/// The range of an operator-assignment's target `send`: from the node's
+/// start to the method name or the closing bracket.
+pub fn Builder.target_range(node: prism.Node, message: Option<prism.Location>, closing: Option<prism.Location>) -> Option<(u64, u64)> {
+    let start = node.location().start()
+    let end = (match (match (match closing { .Some(x48_) => Option.Some(x48_), .None => message }) { .Some(l) => Option.Some(l.end()), .None => Option<u64>.None }) { .Some(t47_) => t47_, .None => return .None })
+    .Some((start, end))
+}
+
+/// The `send` Parser makes of an assignment target.
+pub fn Builder.target_send(mut self_: Builder, receiver: Option<prism.Node>, args: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, range: Option<(u64, u64)>) -> u64 {
+    let kids: Vec<u64> = []
+    let recv = self_.opt(receiver, mut kids)
+    if args is .Some(a) { self_.conv_into(a.as_node(), mut kids) }
+    if block is .Some(b) { self_.conv_into(b.as_node(), mut kids) }
+    let range = (match range { .Some(x49_) => Option.Some(x49_), .None => self_.span(kids, []) })
+    self_.push(Kind.Send { recv }, range, move kids)
+}
+
+pub fn Builder.call(mut self_: Builder, c: prism.CallNode) -> u64 {
+    let kids: Vec<u64> = []
+    let recv = self_.opt(c.receiver(), mut kids)
+    if c.arguments() is .Some(a) { self_.conv_into(a.as_node(), mut kids) }
+    if (match c.block() { .Some(x50_) if (match x50_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x50_), _ => Option<prism.Node>.None }) is .Some(b) { self_.conv_into(b, mut kids) }
+    let send = self_.push(Kind.Send { recv }, Option.Some(rn.cops.util.shapes.send_range(c)), move kids)
+    self_.nodes[send].call = Option.Some(c.as_node().index())
+    match (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) {
+        .Some(b) => self_.block_of(c.as_node(), send, b)
+        .None => send
+    }
+}
+
+/// A block's `args` child: none for numbered parameters (and `it` from
+/// Ruby 3.4, an `itblock`), an empty `(args)` without parameters.
+pub fn Builder.block_params(mut self_: Builder, params: Option<prism.Node>, mut kids: Vec<u64>) {
+    match params {
+        .Some(p) if p.as_numbered_parameters_node().is_some() => {}
+        .Some(p) if p.as_it_parameters_node().is_some() => {
+            if !self_.ruby34 { kids.push(self_.other(Option<(u64, u64)>.None, [])) }
+        }
+        .Some(p) => {
+            let pk = self_.all_(prism_kids(p))
+            kids.push(self_.other(nloc(p), move pk))
+        }
+        .None => kids.push(self_.other(Option<(u64, u64)>.None, []))
+    }
+}
+
+/// A call (`send`, `super`, `zsuper`) with its literal block.
+pub fn Builder.block_of(mut self_: Builder, n: prism.Node, send: u64, b: prism.BlockNode) -> u64 {
+    let kids: Vec<u64> = [send]
+    self_.block_params(b.parameters(), mut kids)
+    rs.seq.extend_opt(mut kids, self_.body(b.body()))
+    self_.other(nloc(n), move kids)
+}
+
+/// A BeginNode: a `kwbegin`, or (implicit) its `rescue`/`ensure`.
+pub fn Builder.begin(mut self_: Builder, b: prism.BeginNode) -> u64 {
+    let explicit = b.begin_keyword_loc().is_some()
+    let compound = b.rescue_clause().is_some() || b.ensure_clause().is_some() || b.else_clause().is_some()
+    if explicit && !compound {
+        let kids = self_.stmts(b.statements())
+        return self_.other(nloc(b.as_node()), move kids)
+    }
+    let inner = self_.body(stmts_node(b.statements()))
+    if b.rescue_clause().is_some() || b.else_clause().is_some() {
+        let kids: Vec<u64> = rs.opt.list(inner)
+        let r = b.rescue_clause()
+        while r is .Some(rc) {
+            kids.push(self_.resbody(rc))
+            r = rc.subsequent()
+        }
+        if b.else_clause() is .Some(e) {
+            rs.seq.extend_opt(mut kids, self_.body(stmts_node(e.statements())))
+        }
+        let range = self_.span(kids, [])
+        inner = Option.Some(self_.other(range, move kids))
+    }
+    if b.ensure_clause() is .Some(e) {
+        let kids: Vec<u64> = rs.opt.list(inner)
+        rs.seq.extend_opt(mut kids, self_.body(stmts_node(e.statements())))
+        let range = self_.span(kids, [loc(e.ensure_keyword_loc())])
+        inner = Option.Some(self_.other(range, move kids))
+    }
+    let inner = rs.opt.unwrap(inner)
+    if explicit { self_.other(nloc(b.as_node()), [inner]) } else { inner }
+}
+
+pub fn Builder.resbody(mut self_: Builder, r: prism.RescueNode) -> u64 {
+    let kids: Vec<u64> = []
+    let excs = self_.all_(r.exceptions().iter())
+    if !excs.is_empty() {
+        let range = self_.span(excs, [])
+        kids.push(self_.other(range, move excs))
+    }
+    self_.opt(r.reference(), mut kids)
+    rs.seq.extend_opt(mut kids, self_.body(stmts_node(r.statements())))
+    let range = self_.span(kids, [loc(r.keyword_loc())])
+    self_.other(range, move kids)
+}
+
+pub fn find_previous_older_sibling_str_of(file: rn.cops.FileContext, path: [u8], n: prism.Node) -> Option<Vec<u8>> needs { prism.C } {
+    rn.cops.bundler_ordered_gems.ordered_gem_node.parser_str(file.source, n, path)
+}
+
+pub fn associate_text(comments: Vec<(u64, u64)>, src: Vec<u8>, i: u64) -> Option<str> {
+    (match rs.seq.get(comments, i) { .Some((s, e)) => Option.Some(({
+        let t = src[s..e]
+        std.text.from_utf8_lossy((rs.bytes.strip_suffix(t, b"\r") ?? t)).clone()
+    })), .None => Option<str>.None })
+}

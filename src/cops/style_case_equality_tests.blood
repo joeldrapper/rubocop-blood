@@ -1,0 +1,98 @@
+namespace rn.cops.style_case_equality
+
+priv fn run_with(src: str, cfg: Configured) -> Vec<(str, Option<str>)> needs { prism.C, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb".clone(), std.bytes.of_str(src))
+    let result = prism.parse_latest(src)
+    assert (result.errors().is_empty())
+    ({
+        let o1_: Vec<(str, Option<str>)> = []
+        for o in move check(source, rn.cops.nodes.NodeIndex.build(result.node()), cfg) {
+            let x0_ = ({
+                let fix = (match rs.seq.first_view(o.edits) { .Some(e) => Option.Some(({
+                    let s = std.bytes.of_str(src)
+                    rs.bytes.splice(mut s, e.begin, e.end, ({
+                        let o4_: Vec<u8> = []
+                        for x5_ in e.replacement { o4_.push(x5_) }
+                        o4_
+                    }))
+                    rs.opt.unwrap(rs.bytes.utf8(s))
+                })), .None => Option<str>.None })
+                (src[o.begin..o.end].clone(), fix)
+            })
+            o1_.push(x0_)
+        }
+        o1_
+    })
+}
+
+priv const DEFAULT: Configured = Configured { allow_on_constant: false, allow_on_self_class: false, ruby27: true, whitequark: true }
+
+priv fn fix(src: str) -> Option<str> needs { prism.C, std.sys.Env } {
+    let r = run_with(src, DEFAULT)
+    assert (r.len()) == 1
+    rs.opt.unwrap(r.try_pop()).1
+}
+
+test "ranges" {
+    provide { prism.C, std.sys.Host } {
+        assert (rs.opt.unwrap(fix("(1..100) === 7"))) == "(1..100).include?(7)"
+        assert (rs.opt.unwrap(fix("(1.0..) === 7"))) == "(1.0..).include?(7)"
+        assert (rs.opt.unwrap(fix("(-1r..2i) === 7"))) == "(-1r..2i).include?(7)"
+        assert (rs.opt.unwrap(fix("(__LINE__..2) === 7"))) == "(__LINE__..2).include?(7)"
+        assert (rs.opt.unwrap(fix("(- 1..2) === 7"))) == "(- 1..2).cover?(7)"
+        assert (rs.opt.unwrap(fix("('a'..'z') === c"))) == "('a'..'z').cover?(c)"
+        assert (rs.opt.unwrap(fix("(1..2; 3) === c"))) == "(1..2; 3).include?(c)"
+        let r = run_with("('a'..'z') === c", Configured { ruby27: false, ..DEFAULT })
+        assert (r[0].1) == (Option.Some("('a'..'z').include?(c)"))
+        assert (fix("((1..2)) === c")) == Option<str>.None
+        assert (fix("() === c")) == Option<str>.None
+        assert (fix("x === c")) == Option<str>.None
+    }
+}
+
+test "constants" {
+    provide { prism.C, std.sys.Host } {
+        assert (rs.opt.unwrap(fix("Array === x"))) == "x.is_a?(Array)"
+        assert (rs.opt.unwrap(fix("::Foo::Bar.===(x)"))) == "x.is_a?(::Foo::Bar)"
+        assert (rs.opt.unwrap(fix("Array === a[1]"))) == "(a[1]).is_a?(Array)"
+        assert (rs.opt.unwrap(fix("Array.===(a && b)"))) == "(a && b).is_a?(Array)"
+        assert (rs.opt.unwrap(fix("Array.===(a ||= b)"))) == "(a ||= b).is_a?(Array)"
+        assert (rs.opt.unwrap(fix("Array.===(a ? b : c)"))) == "(a ? b : c).is_a?(Array)"
+        assert (rs.opt.unwrap(fix("Array.===(1..2)"))) == "(1..2).is_a?(Array)"
+        assert (rs.opt.unwrap(fix("Array === -x"))) == "(-x).is_a?(Array)"
+        assert (rs.opt.unwrap(fix("Array === a&.+(b)"))) == "a&.+(b).is_a?(Array)"
+        assert (rs.opt.unwrap(fix("Array.===(&b)"))) == "&b.is_a?(Array)"
+        assert (rs.opt.unwrap(fix("Array.===(x) { }"))) == "x.is_a?(Array) { }"
+        assert (rs.opt.unwrap(fix("Array.===(a.b = 1)"))) == "(a.b = 1).is_a?(Array)"
+        assert (rs.opt.unwrap(fix("Array.===(a&.b = 1)"))) == "(a&.b = 1).is_a?(Array)"
+        assert (rs.opt.unwrap(fix("Array.===(/(?<n>x)/ =~ b)"))) == "/(?<n>x)/ =~ b.is_a?(Array)"
+        assert (rs.opt.unwrap(fix("Array === foo { }"))) == "foo { }.is_a?(Array)"
+        assert (run_with("FOO === x", DEFAULT).is_empty())
+        assert (run_with("Foo::BAR === x", DEFAULT).is_empty())
+        assert (run_with("__ENCODING__ === x", DEFAULT).is_empty())
+        assert (run_with("/re/ === x", DEFAULT).is_empty())
+        assert (run_with("/#{re}/ === x", DEFAULT).is_empty())
+        assert (run_with("Array.===(a, b)", DEFAULT).is_empty())
+        assert (run_with("Array&.===(a)", DEFAULT).is_empty())
+        let on_const = Configured { allow_on_constant: true, ..DEFAULT }
+        assert (run_with("Array === x", on_const).is_empty())
+        // parser_whitequark lexes these as method calls.
+        assert (fix("ÑANDÚ === x")) == Option<str>.None
+        assert (fix("Foo::Ñandú === x")) == Option<str>.None
+        assert (run_with("Foo::Ñandú === x", on_const).len()) == 1
+        let prism = Configured { whitequark: false, ..DEFAULT }
+        assert (run_with("ÑANDÚ === x", prism).is_empty())
+        assert (run_with("Foo::Ñandú === x", prism)[0].1) == (Option.Some("x.is_a?(Foo::Ñandú)"))
+    }
+}
+
+test "self class" {
+    provide { prism.C, std.sys.Host } {
+        assert (rs.opt.unwrap(fix("self.class === x"))) == "x.is_a?(self.class)"
+        assert (fix("self.class { } === x")) == Option<str>.None
+        assert (fix("self&.class === x")) == Option<str>.None
+        let allow = Configured { allow_on_self_class: true, ..DEFAULT }
+        assert (run_with("self.class === x", allow).is_empty())
+        assert (run_with("self&.class === x", allow).len()) == 1
+    }
+}

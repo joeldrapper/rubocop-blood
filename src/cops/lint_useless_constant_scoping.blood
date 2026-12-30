@@ -1,0 +1,412 @@
+namespace rn.cops.lint_useless_constant_scoping
+
+pub const COP_NAME: str = "Lint/UselessConstantScoping"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessConstantScoping), notes: "Spec corpus (8) and real repos, own and default config (454), at 0 diffs; no options, no autocorrect; reproduces the NoMethodError on numeric/xstr `private_constant` arguments and the structural `if` condition quirk." }
+
+pub const MSG: str = "Useless `private` access modifier for constant scope."
+
+pub const ACCESS_MODIFIERS: [[u8]; 4] = [b"public", b"protected", b"private", b"module_function"]
+
+@derive(Copy)
+pub struct UselessConstantScoping {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn UselessConstantScoping.name(self_: UselessConstantScoping) -> str from {} { COP_NAME }
+
+pub fn UselessConstantScoping.configure(self_: UselessConstantScoping, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintUselessConstantScopingCfg(Box.new(Cfg {})))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    // Offenses and errors come only from a `casgn` after a bare
+    // `private`: skip the walk when the file has no such pair.
+    let nodes = file.nodes()
+    if nodes.ids_of(prism.Kind.ConstantWriteNode).is_empty() && nodes.ids_of(prism.Kind.ConstantPathWriteNode).is_empty() { return [] }
+    if !({
+        let o1_ = false
+        for x0_ in nodes.calls() {
+            let (_, c) = x0_
+            if (c.receiver().is_none() && c.name().as_slice() == b"private") {
+                o1_ = true
+                break
+            }
+        }
+        o1_
+    }) { return [] }
+    let (w, w_cx) = (Walker { offenses: [], scope_: true, here: true, saved: [] }, WalkerCx { file })
+    w.visit(w_cx, file.parse.node())
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+    /// `in_macro_scope?` for a Parser node at the position visited next.
+    scope_: bool
+    /// `in_macro_scope?` of the node just entered.
+    here: bool
+    saved: Vec<(bool, bool)>
+}
+
+/// The bare access modifier's name, when `node` is one in a position whose
+/// `in_macro_scope?` is `scope`.
+pub fn bare_access_modifier(node: prism.Node, scope_: bool) -> Option<Vec<u8>> {
+    let call = (match node.as_call_node() { .Some(t2_) => t2_, .None => return .None })
+    bare_call(call, scope_, false)
+}
+
+/// `bare_access_modifier?` of the Parser `send` of `call`; `with_block`
+/// says whether the call may carry a literal block (it is then the `send`
+/// inside a `block`).
+pub fn bare_call(call: prism.CallNode, scope_: bool, with_block: bool) -> Option<Vec<u8>> {
+    let block_ok = match call.block() {
+        .None => true
+        .Some(b) => with_block && b.as_block_node().is_some()
+    }
+    let name = call.name().as_slice()
+    (if (scope_ && block_ok && call.receiver().is_none() && call.arguments().is_none() && rs.seq.contains(ACCESS_MODIFIERS, name)) { Option.Some(name.to_vec()) } else { Option<Vec<u8>>.None })
+}
+
+/// A Parser `casgn` with a value: (name, value, start, end).
+pub fn casgn(node: prism.Node) -> Option<(Vec<u8>, prism.Node, u64, u64)> {
+    let loc = node.location()
+    let (b, e) = (loc.start(), loc.end())
+    if node.as_constant_write_node() is .Some(w) {
+        return .Some((w.name().as_slice().to_vec(), w.value(), b, e))
+    }
+    if node.as_constant_path_write_node() is .Some(w) {
+        let name = (match w.target().name() { .Some(t3_) => t3_, .None => return .None }).as_slice().to_vec()
+        return .Some((name, w.value(), b, e))
+    }
+    .None
+}
+
+/// The single statement of a body, when it is a StatementsNode of one.
+pub fn single(body: Option<prism.Node>) -> Option<prism.Node> {
+    let s = (match (match body { .Some(t5_) => t5_, .None => return .None }).as_statements_node() { .Some(t4_) => t4_, .None => return .None })
+    let body = s.body()
+    if body.len() == 1 { body.first() } else { .None }
+}
+
+pub fn single_stmts(body: Option<prism.StatementsNode>) -> Option<prism.Node> {
+    single((match body { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+}
+
+/// What upstream's `constant.value.to_sym if constant.respond_to?(:value)`
+/// gives for one `private_constant` argument.
+pub enum Value {
+    Name(Vec<u8>)
+    Skip
+    /// NoMethodError, with the receiver's description.
+    Crash(view str)
+}
+
+/// `DstrNode#value` of the parts of an interpolated string.
+pub fn dstr_value(src: [u8], parts: prism.NodeList) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts.iter() {
+        if p.as_string_node() is .Some(s) { rs.bytes.extend(mut out, s.unescaped()) } else if p.as_interpolated_string_node() is .Some(d) { rs.bytes.extend(mut out, dstr_value(src, d.parts())) } else if p.as_embedded_variable_node() is .Some(v) {
+            let l = v.variable().location()
+            rs.bytes.extend(mut out, src[l.start()..l.end()])
+        } else {
+            let l = p.location()
+            rs.bytes.extend(mut out, src[l.start()..l.end()])
+        }
+    }
+    out
+}
+
+pub fn arg_value(src: [u8], node: prism.Node) -> Value {
+    if node.as_symbol_node() is .Some(s) { return Value.Name(s.unescaped().to_vec()) }
+    if node.as_string_node() is .Some(s) { return Value.Name(s.unescaped().to_vec()) }
+    if node.as_interpolated_string_node() is .Some(d) { return Value.Name(dstr_value(src, d.parts())) }
+    if node.as_integer_node().is_some() || node.as_source_line_node().is_some() { return Value.Crash("an instance of Integer") }
+    if node.as_float_node().is_some() { return Value.Crash("an instance of Float") }
+    if node.as_rational_node().is_some() { return Value.Crash("an instance of Rational") }
+    if node.as_imaginary_node().is_some() { return Value.Crash("an instance of Complex") }
+    if node.as_x_string_node() is .Some(x) {
+        // `(xstr)` when empty, else `(xstr (str ...) ...)`.
+        return Value.Crash(if x.unescaped().is_empty() { "nil" } else { "an instance of RuboCop::AST::StrNode" })
+    }
+    if node.as_interpolated_x_string_node() is .Some(x) {
+        let first = x.parts().first()
+        return Value.Crash(match first {
+            .Some(p) if p.as_string_node().is_some() => "an instance of RuboCop::AST::StrNode"
+            .Some(p) if (match p.as_embedded_variable_node() { .Some(v) => ({
+                let v = v.variable()
+                v.as_instance_variable_read_node().is_some() || v.as_class_variable_read_node().is_some() || v.as_global_variable_read_node().is_some()
+            }), .None => false }) => { "an instance of RuboCop::AST::VarNode" }
+            .Some(_) => "an instance of RuboCop::AST::Node"
+            .None => "nil"
+        })
+    }
+    // `__FILE__` is a Parser `str` holding a path, never a constant name.
+    Value.Skip
+}
+
+/// The Parser arguments of a `(send nil? :private_constant ...)`.
+pub fn private_constant_args(node: prism.Node) -> Option<Vec<prism.Node>> {
+    let call = (match node.as_call_node() { .Some(t7_) => t7_, .None => return .None })
+    if call.receiver().is_some() || call.name().as_slice() != b"private_constant" { return .None }
+    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o9_: Vec<prism.Node> = []
+        for x8_ in a.arguments().iter() { o9_.push(x8_) }
+        o9_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    match call.block() {
+        .Some(b) if b.as_block_node().is_some() => return .None
+        .Some(b) => args.push(b)
+        .None => {}
+    }
+    .Some(move args)
+}
+
+/// `on_casgn` past `after_private_modifier?`, with the `casgn`'s right
+/// siblings.
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, node: prism.Node, right: [prism.Node]) needs { rn.cops.Report } {
+    let .Some((name, value, b, e)) = casgn(node) else { return }
+    let src = self__cx.file.source.raw
+    let names: Vec<Vec<u8>> = []
+    for sib in right {
+        for arg in (private_constant_args(sib) ?? []) {
+            match arg_value(src, arg) {
+                Value.Name(n) => names.push(move n)
+                Value.Skip => {}
+                Value.Crash(what) => {
+                    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(self__cx.file.source, b) + 1), column: Option.Some(rn.cops.util.column(self__cx.file.source, b)), class: "NoMethodError", message: "undefined method `to_sym' for ${what}" })
+                    return
+                }
+            }
+        }
+    }
+    if rs.bytes.among(names, name) { return }
+    if (match value.as_call_node() { .Some(c) => rn.cops.util.shapes.is_class_constructor_send(c), .None => false }) { return }
+    if self_.offenses.any({ o => o.begin == b && o.end == e }) { return }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), b, e, Option<Vec<rn.offense.Edit>>.None))
+}
+
+/// Children of one Parser node (statements, or constructor arguments)
+/// whose `in_macro_scope?` is `scope`.
+pub fn Walker.check_siblings(mut self_: Walker, self__cx: WalkerCx, nodes: [prism.Node], scope_: bool) needs { rn.cops.Report } {
+    if !scope_ { return }
+    let last: Option<Vec<u8>> = Option<Vec<u8>>.None
+    let i12_: u64 = 0
+    for x13_ in nodes {
+        let (i, n) = (i12_, x13_)
+        i12_ += 1
+        if bare_access_modifier(n, scope_) is .Some(m) { last = Option<Vec<u8>>.Some(move m) } else if last == Option.Some(b"private") { self_.check(self__cx, n, nodes[i + 1..]) }
+    }
+}
+
+/// `(if _condition <%0 _>)` compares by structure, so a bare access
+/// modifier as an `if`'s condition is in macro scope when the Parser
+/// `else` branch is the same bare call; it then precedes a
+/// single-statement Parser `then` branch.
+pub fn Walker.check_condition(mut self_: Walker, self__cx: WalkerCx, pred: prism.Node, then_body: Option<prism.Node>, else_body: Option<prism.Node>, scope_: bool) needs { rn.cops.Report } {
+    let .Some(m) = bare_access_modifier(pred, scope_) else { return }
+    if (match else_body { .Some(e) => bare_access_modifier(e, scope_), .None => Option<Vec<u8>>.None }) == Option<Vec<u8>>.Some(m.clone()) {
+        self_.check_single(self__cx, Option<Vec<u8>>.Some(move m), then_body)
+    }
+}
+
+/// A single-statement body whose Parser parent's earlier child is
+/// `modifier` (a bare access modifier's name, if it is one).
+pub fn Walker.check_single(mut self_: Walker, self__cx: WalkerCx, move modifier: Option<Vec<u8>>, body: Option<prism.Node>) needs { rn.cops.Report } {
+    if modifier == Option.Some(b"private") && body is .Some(stmt) { self_.check(self__cx, stmt, []) }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rn.cops.Report, std.sys.Env } {
+    if !node.is_leaf() { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+    if !node.is_leaf() { self_.visit_branch_node_leave(self__cx) }
+}
+
+pub fn Walker.visit_direct(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rn.cops.Report, std.sys.Env } {
+    match node.kind() {
+        .ProgramNode => self_.visit_program_node(self__cx, rs.opt.unwrap(node.as_program_node()))
+        .StatementsNode => self_.visit_statements_node(self__cx, rs.opt.unwrap(node.as_statements_node()))
+        .ClassNode => self_.visit_class_node(self__cx, rs.opt.unwrap(node.as_class_node()))
+        .ModuleNode => self_.visit_module_node(self__cx, rs.opt.unwrap(node.as_module_node()))
+        .SingletonClassNode => self_.visit_singleton_class_node(self__cx, rs.opt.unwrap(node.as_singleton_class_node()))
+        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
+        .BlockNode => self_.visit_block_node(self__cx, rs.opt.unwrap(node.as_block_node()))
+        .LambdaNode => self_.visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
+        .SuperNode => self_.visit_super_node(self__cx, rs.opt.unwrap(node.as_super_node()))
+        .ForwardingSuperNode => self_.visit_forwarding_super_node(self__cx, rs.opt.unwrap(node.as_forwarding_super_node()))
+        .BeginNode => self_.visit_begin_node(self__cx, rs.opt.unwrap(node.as_begin_node()))
+        .ParenthesesNode => self_.visit_parentheses_node(self__cx, rs.opt.unwrap(node.as_parentheses_node()))
+        .IfNode => self_.visit_if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
+        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Walker.visit_below(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rn.cops.Report, std.sys.Env } {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Walker.visit_branch_node_enter(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+    self_.saved.push((self_.scope_, self_.here))
+    self_.here = self_.scope_
+    // Not Parser nodes: their children sit where they do.
+    if node.as_statements_node().is_none() && node.as_else_node().is_none() && node.as_arguments_node().is_none() { self_.scope_ = false }
+}
+
+pub fn Walker.visit_branch_node_leave(mut self_: Walker, self__cx: WalkerCx) {
+    let (scope_, here) = (self_.saved.try_pop() ?? (false, false))
+    self_.scope_ = scope_
+    self_.here = here
+}
+
+pub fn Walker.visit_program_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ProgramNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_statements_node(mut self_: Walker, self__cx: WalkerCx, node: prism.StatementsNode) needs { rn.cops.Report, std.sys.Env } {
+    let body: Vec<prism.Node> = ({
+        let o15_: Vec<prism.Node> = []
+        for x14_ in node.body().iter() { o15_.push(x14_) }
+        o15_
+    })
+    if body.len() >= 2 { self_.check_siblings(self__cx, body, self_.scope_) }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_class_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassNode) needs { rn.cops.Report, std.sys.Env } {
+    let modifier = (match node.superclass() { .Some(s) => bare_access_modifier(s, true), .None => Option<Vec<u8>>.None })
+    self_.check_single(self__cx, move modifier, single(node.body()))
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_module_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ModuleNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_singleton_class_node(mut self_: Walker, self__cx: WalkerCx, node: prism.SingletonClassNode) needs { rn.cops.Report, std.sys.Env } {
+    let modifier = bare_access_modifier(node.expression(), true)
+    self_.check_single(self__cx, move modifier, single(node.body()))
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here
+    let ctor = rn.cops.util.shapes.is_class_constructor_send(node)
+    let block = node.block()
+    let literal = (match block { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
+    if ctor {
+        let args: Vec<prism.Node> = ((match node.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+            let o17_: Vec<prism.Node> = []
+            for x16_ in a.arguments().iter() { o17_.push(x16_) }
+            o17_
+        })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+        if (match node.block() { .Some(x18_) if (match x18_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x18_), _ => Option<prism.Node>.None }) is .Some(b) { args.push(b) }
+        self_.check_siblings(self__cx, args, true)
+    }
+    if literal is .Some(lit) {
+        self_.check_single(self__cx, bare_call(node, here, true), single(lit.body()))
+    }
+    self_.scope_ = ctor
+    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
+    if node.arguments() is .Some(a) { self_.visit(self__cx, a.as_node()) }
+    if block is .Some(b) {
+        self_.scope_ = if literal.is_some() { here || ctor } else { ctor }
+        self_.visit(self__cx, b)
+    }
+}
+
+pub fn Walker.visit_block_node(mut self_: Walker, self__cx: WalkerCx, node: prism.BlockNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here
+    self_.scope_ = false
+    if node.parameters() is .Some(p) { self_.visit(self__cx, p) }
+    self_.scope_ = here
+    if node.body() is .Some(b) { self_.visit(self__cx, b) }
+}
+
+pub fn Walker.visit_lambda_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LambdaNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here
+    self_.scope_ = false
+    if node.parameters() is .Some(p) { self_.visit(self__cx, p) }
+    self_.scope_ = here
+    if node.body() is .Some(b) { self_.visit(self__cx, b) }
+}
+
+pub fn Walker.visit_super_node(mut self_: Walker, self__cx: WalkerCx, node: prism.SuperNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here
+    self_.scope_ = false
+    if node.arguments() is .Some(a) { self_.visit(self__cx, a.as_node()) }
+    if node.block() is .Some(b) {
+        self_.scope_ = b.as_block_node().is_some() && here
+        self_.visit(self__cx, b)
+    }
+}
+
+pub fn Walker.visit_forwarding_super_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ForwardingSuperNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here
+    if node.block() is .Some(b) {
+        self_.scope_ = here
+        self_.visit(self__cx, b.as_node())
+    }
+}
+
+pub fn Walker.visit_begin_node(mut self_: Walker, self__cx: WalkerCx, node: prism.BeginNode) needs { rn.cops.Report, std.sys.Env } {
+    let owns = node.begin_keyword_loc().is_some() && node.rescue_clause().is_none() && node.ensure_clause().is_none()
+    self_.scope_ = owns && self_.here
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_parentheses_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ParenthesesNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = self_.here
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_if_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here
+    let else_stmts = (match node.subsequent() { .Some(s) => s.as_else_node(), .None => Option<prism.ElseNode>.None })
+    if else_stmts is .Some(e) {
+        let modifier = (match single_stmts(node.statements()) { .Some(s) => bare_access_modifier(s, here), .None => Option<Vec<u8>>.None })
+        self_.check_single(self__cx, move modifier, single_stmts(e.statements()))
+    }
+    self_.check_condition(self__cx, node.predicate(), single_stmts(node.statements()), (match else_stmts { .Some(e) => single_stmts(e.statements()), .None => Option<prism.Node>.None }), here)
+    self_.scope_ = here && rn.cops.util.parser_eq.ParserEq.for_file(self__cx.file).condition_is_branch(node.as_node())
+    self_.visit(self__cx, node.predicate())
+    self_.scope_ = here
+    if node.statements() is .Some(s) { self_.visit_statements_node(self__cx, s) }
+    if node.subsequent() is .Some(s) { self_.visit(self__cx, s) }
+}
+
+pub fn Walker.visit_unless_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here
+    if node.else_clause() is .Some(e) {
+        let modifier = (match single_stmts(e.statements()) { .Some(s) => bare_access_modifier(s, here), .None => Option<Vec<u8>>.None })
+        self_.check_single(self__cx, move modifier, single_stmts(node.statements()))
+    }
+    self_.check_condition(self__cx, node.predicate(), (match node.else_clause() { .Some(e) => single_stmts(e.statements()), .None => Option<prism.Node>.None }), single_stmts(node.statements()), here)
+    self_.scope_ = here && rn.cops.util.parser_eq.ParserEq.for_file(self__cx.file).condition_is_branch(node.as_node())
+    self_.visit(self__cx, node.predicate())
+    self_.scope_ = here
+    if node.statements() is .Some(s) { self_.visit_statements_node(self__cx, s) }
+    if node.else_clause() is .Some(e) { self_.visit(self__cx, e.as_node()) }
+}

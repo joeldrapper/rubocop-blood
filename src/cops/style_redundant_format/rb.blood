@@ -1,0 +1,1772 @@
+namespace rn.cops.style_redundant_format.rb
+
+/// An exception upstream does not rescue.
+@derive(Eq)
+pub struct Crash {
+    class: str
+    message: str
+}
+
+pub fn Crash.new(class: str, move message: str) -> Crash { Crash { class: class.clone(), message } }
+
+@derive(Eq)
+pub enum FmtErr {
+    /// `ArgumentError` (rescued by the cop).
+    Arg
+    /// Any other exception.
+    Raise(Crash)
+    /// Something this port does not evaluate.
+    Unsupported
+}
+
+pub fn raise<T>(class: str, move message: str) -> Result<T, FmtErr> { .Err(FmtErr.Raise(Crash.new(class, move message))) }
+
+/// A non-negative integer, base 2^32, least significant first.
+@derive(Default, Eq)
+pub struct U {
+    f0: Vec<u32>
+}
+
+pub fn U.zero() -> U { U { f0: [] } }
+
+pub fn U.from_u64(v: u64) -> U { U.from_digits([v.to_u32(), (v >> 32).to_u32()]) }
+
+pub fn U.from_digits(d: [u32]) -> U {
+    let u = U { f0: d.to_vec() }
+    u.trim()
+    u
+}
+
+pub fn U.trim(mut self_: U) {
+    while rs.seq.last(self_.f0) == Option.Some(0) { let _ = self_.f0.try_pop() }
+}
+
+pub fn U.is_zero(self_: U) -> bool { self_.f0.is_empty() }
+
+pub fn U.mul_add(mut self_: U, m: u32, a: u32) {
+    let carry = a.to_u64()
+    for d in mut self_.f0 {
+        let v = d.to_u64() * m.to_u64() + carry
+        d = v.to_u32()
+        carry = v >> 32
+    }
+    if carry > 0 { self_.f0.push(carry.to_u32()) }
+    self_.trim()
+}
+
+pub fn U.cmp(self_: U, o: U) -> Ordering {
+    let n = self_.f0.len()
+    if n != o.f0.len() { return if n < o.f0.len() { Ordering.Less } else { Ordering.Greater } }
+    for k in 0..n {
+        let i = n - 1 - k
+        if self_.f0[i] != o.f0[i] { return if self_.f0[i] < o.f0[i] { Ordering.Less } else { Ordering.Greater } }
+    }
+    Ordering.Equal
+}
+
+pub fn U.add(self_: U, o: U) -> U {
+    let n = std.num.max(self_.f0.len(), o.f0.len())
+    let out = Vec.with_capacity(n + 1)
+    let carry: u64 = 0u64
+    for i in 0..n {
+        let v = (rs.seq.get(self_.f0, i) ?? 0).to_u64() + (rs.seq.get(o.f0, i) ?? 0).to_u64() + carry
+        out.push(v.to_u32())
+        carry = v >> 32
+    }
+    out.push(carry.to_u32())
+    U.from_digits(out)
+}
+
+/// `self - o`, `self >= o`.
+pub fn U.sub(self_: U, o: U) -> U {
+    let out = Vec.with_capacity(self_.f0.len())
+    let borrow: i64 = 0i64
+    for i in 0..self_.f0.len() {
+        let v = self_.f0[i].to_i64() - (rs.seq.get(o.f0, i) ?? 0).to_i64() - borrow
+        if v < 0 {
+            v += 1 << 32
+            borrow = 1
+        } else { borrow = 0 }
+        out.push(v.to_u32())
+    }
+    U.from_digits(out)
+}
+
+pub fn U.mul(self_: U, o: U) -> U {
+    let out: Vec<u64> = Vec.filled((self_.f0.len() + o.f0.len() + 1), 0u64)
+    let i77_: u64 = 0
+    for x78_ in self_.f0 {
+        let (i, a) = (i77_, x78_)
+        i77_ += 1
+        let carry: u64 = 0u64
+        let i75_: u64 = 0
+        for x76_ in o.f0 {
+            let (j, b) = (i75_, x76_)
+            i75_ += 1
+            let v = out[i + j] + a.to_u64() * b.to_u64() + carry
+            out[i + j] = v & 0xffff_ffff
+            carry = v >> 32
+        }
+        let k = i + o.f0.len()
+        while carry > 0 {
+            let v = out[k] + carry
+            out[k] = v & 0xffff_ffff
+            carry = v >> 32
+            k += 1
+        }
+    }
+    let d: Vec<u32> = ({
+        let o80_: Vec<u32> = []
+        for v in out {
+            let x79_ = v.to_u32()
+            o80_.push(x79_)
+        }
+        o80_
+    })
+    U.from_digits(d)
+}
+
+pub fn U.bits(self_: U) -> u64 {
+    match rs.seq.last(self_.f0) {
+        .None => 0
+        .Some(top) => (self_.f0.len() - 1) * 32 + (32 - top.leading_zeros().to_u64())
+    }
+}
+
+pub fn U.bit(self_: U, i: u64) -> bool {
+    (match rs.seq.get(self_.f0, i / 32) { .Some(d) => d >> (i % 32).to_u32() & 1 == 1, .None => false })
+}
+
+pub fn U.shl(self_: U, n: u64) -> U {
+    let (words, bits) = (n / 32, n % 32)
+    let out: Vec<u32> = Vec.filled(words, 0u32)
+    let carry: u32 = 0u32
+    for d in self_.f0 {
+        if bits == 0 { out.push(d) } else {
+            out.push((d << bits.to_u32()) | carry)
+            carry = d >> (32 - bits).to_u32()
+        }
+    }
+    out.push(carry)
+    U.from_digits(out)
+}
+
+/// `(self / d, self % d)`; `d` is not zero.
+pub fn U.divmod(self_: U, d: U) -> (U, U) {
+    let q: Vec<u32> = Vec.filled((self_.f0.len()), 0u32)
+    let r = U.zero()
+    for i81_ in 0..(self_.bits() - (0)) {
+        let i = self_.bits() - 1 - i81_
+        r = r.shl(1)
+        if self_.bit(i) { if r.f0.is_empty() { r.f0.push(1) } else { r.f0[0] |= 1 } }
+        if r.cmp(d) != Ordering.Less {
+            r = r.sub(d)
+            q[i / 32] |= 1u32 << (i % 32).to_u32()
+        }
+    }
+    (U.from_digits(q), r)
+}
+
+pub fn U.gcd(a: U, b: U) -> U {
+    let (a, b) = (a.clone(), b.clone())
+    while !b.is_zero() {
+        let r = a.divmod(b).1
+        a = b
+        b = r
+    }
+    a
+}
+
+pub fn U.pow10(n: u64) -> U {
+    let u = U.from_u64(1)
+    for _ in 0..n { u.mul_add(10, 0) }
+    u
+}
+
+pub fn U.to_u64(self_: U) -> Option<u64> {
+    match self_.f0.len() {
+        0 => .Some(0)
+        1 => .Some(self_.f0[0].to_u64())
+        2 => .Some(self_.f0[0].to_u64() | (self_.f0[1].to_u64()) << 32)
+        _ => .None
+    }
+}
+
+pub fn U.to_dec(self_: U) -> str {
+    if self_.is_zero() { return "0" }
+    let mag = self_.f0.clone()
+    let chunks: Vec<u64> = []
+    while !mag.is_empty() {
+        let rem: u64 = 0
+        for k in 0..mag.len() {
+            let i = mag.len() - 1 - k
+            let cur = (rem << 32) | mag[i].to_u64()
+            mag[i] = (cur / 1_000_000_000).to_u32()
+            rem = cur % 1_000_000_000
+        }
+        while rs.seq.last(mag) == Option.Some(0) { let _ = mag.try_pop() }
+        chunks.push(rem)
+    }
+    let top = chunks[chunks.len() - 1]
+    let s: str = "${top}"
+    for k in 1..chunks.len() { s.push("${rs.fmt(chunks[chunks.len() - 1 - k], "09")}") }
+    s
+}
+
+pub fn U.to_f64(self_: U) -> f64 { rs.res.ok(rs.text.parse_f64(self_.to_dec())) ?? f64.INFINITY }
+
+/// A Ruby Integer.
+@derive(Eq)
+pub struct I {
+    neg: bool
+    mag: U
+}
+
+pub fn I.new(neg: bool, move mag: U) -> I { I { neg: neg && !mag.is_zero(), mag } }
+
+pub fn I.negate(move self_: I) -> I { I.new(!self_.neg, self_.mag) }
+
+pub fn I.to_dec(self_: I) -> str {
+    let s = self_.mag.to_dec()
+    if self_.neg { "-${s}" } else { s }
+}
+
+/// `Float#to_i` of a finite float.
+pub fn I.from_f64_trunc(f: f64) -> I {
+    let t = f.trunc()
+    if t == 0.0 { return I.new(false, U.zero()) }
+    let bits = t.abs().to_bits()
+    let exp = ((bits >> 52) & 0x7ff).to_i64()
+    let mant = (bits & ((1u64 << 52) - 1)) | (1u64 << 52)
+    let e = exp - 1075
+    let mag = if e >= 0 { U.from_u64(mant).shl(e.to_u64()) } else { U.from_u64(mant >> std.num.min(-e, 63).to_u64()) }
+    I.new(t < 0.0, move mag)
+}
+
+pub fn I.to_f64(self_: I) -> f64 {
+    let m = self_.mag.to_f64()
+    if self_.neg { -m } else { m }
+}
+
+/// The value as an `int` (`NUM2INT`).
+pub fn I.to_c_int(self_: I) -> Option<i64> {
+    let m = (match self_.mag.to_u64() { .Some(t89_) => t89_, .None => return .None })
+    let limit = i32.MAX.to_u64() + (if self_.neg { 1u64 } else { 0u64 })
+    if m > limit { return .None }
+    .Some(if self_.neg { -(m.to_i64()) } else { m.to_i64() })
+}
+
+/// A part of a `Complex` (`Complex()` of a literal's source).
+@derive(Eq)
+pub enum Num {
+    Int(I)
+    Float(f64)
+}
+
+@derive(Eq)
+pub enum Val {
+    Nil
+    /// `true`/`false` (the cop passes their source text, a String;
+    /// these are for the unit tests of `format`).
+    True
+    False
+    Str(Vec<u8>)
+    Sym(Vec<u8>)
+    /// A UTF-8 string or symbol of a binary source (one with a `\u`
+    /// escape), not ASCII; the others are in the source's encoding.
+    UStr(Vec<u8>)
+    USym(Vec<u8>)
+    Int(I)
+    Float(f64)
+    /// Numerator and positive denominator, reduced.
+    Rational(I, U)
+    Complex(Num, Num)
+    Hash(Vec<(Val, Val)>)
+    /// A value this port does not model.
+    Opaque
+}
+
+/// `Hash` key equality (`eql?`) for literal keys.
+pub fn hash_key_eq(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (Val.Float(x), Val.Float(y)) => { x.to_bits() == y.to_bits() || (x == 0.0 && y == 0.0) }
+        (Val.Opaque, _) | (_, Val.Opaque) => false
+        _ => a == b
+    }
+}
+
+pub fn rb_space(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
+        _ => false
+    }
+}
+
+pub fn digit_value(b: u8) -> Option<u32> {
+    match b {
+        k92_ if (k92_ >= '0' && k92_ <= '9') => .Some((b - '0').to_u32())
+        k93_ if (k93_ >= 'a' && k93_ <= 'z') => .Some((b - 'a').to_u32() + 10)
+        k94_ if (k94_ >= 'A' && k94_ <= 'Z') => .Some((b - 'A').to_u32() + 10)
+        _ => .None
+    }
+}
+
+/// `Integer(str)` (`rb_str_to_inum(str, 0, TRUE)`), `None` where it
+/// raises.
+pub fn parse_integer(s: [u8]) -> Option<I> {
+    if rs.seq.contains(s, 0) { return .None }
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && rb_space(s[i]) { i += 1 }
+    let neg: bool = false
+    if i < n && (s[i] == '+' || s[i] == '-') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    let base: u32 = 10
+    if i + 1 < n && s[i] == '0' {
+        match s[i + 1] {
+            'x' | 'X' => {
+                base = 16
+                i += 2
+            }
+            'b' | 'B' => {
+                base = 2
+                i += 2
+            }
+            'o' | 'O' => {
+                base = 8
+                i += 2
+            }
+            'd' | 'D' => {
+                base = 10
+                i += 2
+            }
+            _ => { base = 8 }
+        }
+    }
+    // Squeeze preceding zeros (and single underscores between them).
+    if i < n && s[i] == '0' && n - i != 1 {
+        let us: i32 = 0
+        let j = i + 1
+        while j < n {
+            let c = s[j]
+            if c == '_' {
+                us += 1
+                if us >= 2 { break }
+            } else {
+                us = 0
+                if c != '0' { break }
+            }
+            j += 1
+        }
+        if j >= n || rb_space(s[j]) { j -= 1 }
+        i = j
+    }
+    match (match rs.seq.get(s, i) { .Some(b) => digit_value(b), .None => Option<u32>.None }) {
+        .Some(d) if d < base => {}
+        _ => return .None
+    }
+    let mag = U.zero()
+    let nondigit: bool = false
+    while i < n {
+        let c = s[i]
+        if c == '_' {
+            if nondigit { return .None }
+            nondigit = true
+            i += 1
+            continue
+        }
+        match digit_value(c) {
+            .Some(d) if d < base => {
+                mag.mul_add(base, d)
+                nondigit = false
+            }
+            _ => break
+        }
+        i += 1
+    }
+    if nondigit { return .None }
+    while i < n && rb_space(s[i]) { i += 1 }
+    (if (i == n) { Option.Some(I.new(neg, move mag)) } else { Option<I>.None })
+}
+
+/// Digits with single underscores between them, from `i`; returns the
+/// digits and the end.
+pub fn digits_us(s: [u8], i: u64, hex: bool) -> Option<(Vec<u8>, u64)> {
+    let i = i
+    if !(match rs.seq.get(s, i) { .Some(b) => digits_us_is_d(hex, b), .None => false }) { return .None }
+    let out: Vec<u8> = []
+    while i < s.len() {
+        if digits_us_is_d(hex, s[i]) {
+            out.push(s[i])
+            i += 1
+        } else if s[i] == '_' && (match rs.seq.get(s, i + 1) { .Some(b) => digits_us_is_d(hex, b), .None => false }) { i += 1 } else { break }
+    }
+    .Some((out, i))
+}
+
+/// `ldexp(x, n)`: exact, except for one round-half-even step where the
+/// result is subnormal (musl's `scalbn`).
+pub fn ldexp(x: f64, n: i64) -> f64 {
+    let x = x
+    let n = n
+    if n > 1023 {
+        x *= ldexp_p2(1023)
+        n -= 1023
+        if n > 1023 {
+            x *= ldexp_p2(1023)
+            n -= 1023
+            n = std.num.min(n, 1023)
+        }
+    } else if n < -1022 {
+        // Stay normal (the extra 2**53) so that only the last step rounds.
+        x *= ldexp_p2(-1022) * ldexp_p2(53)
+        n += 1022 - 53
+        if n < -1022 {
+            x *= ldexp_p2(-1022) * ldexp_p2(53)
+            n += 1022 - 53
+            n = std.num.max(n, -1022)
+        }
+    }
+    x * ldexp_p2(n)
+}
+
+/// `Float(str)` (`rb_cstr_to_dbl(str, TRUE)`), `None` where it raises.
+pub fn parse_float(s: [u8]) -> Option<f64> {
+    if rs.seq.contains(s, 0) { return .None }
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && rb_space(s[i]) { i += 1 }
+    let neg: bool = false
+    if i < n && (s[i] == '+' || s[i] == '-') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    let value = 0.0
+    if i + 1 < n && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X') {
+        i += 2
+        let (int, e) = (match digits_us(s, i, true) { .Some(t95_) => t95_, .None => return .None })
+        i = e
+        // `ruby_strtod`'s hex branch: the digits are summed into a
+        // double one at a time (each addition rounding), then scaled by
+        // `ldexp`, which rounds once more where the result is subnormal.
+        let adj: f64 = 0f64
+        let aadj: f64 = 1f64
+        let nd0: i64 = -4
+        let lead = (({
+            let o97_: Option<u64> = .None
+            let i98_: u64 = 0
+            for x96_ in int {
+                let b = x96_
+                if (b != '0') {
+                    o97_ = .Some(i98_)
+                    break
+                }
+                i98_ += 1
+            }
+            o97_
+        }) ?? int.len())
+        for b in int[lead..] {
+            adj += aadj * (match digit_value(b) { .Some(t99_) => t99_, .None => return .None }).to_f64()
+            nd0 += 4
+            aadj /= 16.0
+        }
+        let has_frac = i < n && s[i] == '.'
+        if has_frac {
+            let (f, e) = (match digits_us(s, i + 1, true) { .Some(t100_) => t100_, .None => return .None })
+            i = e
+            let f = f[..]
+            if nd0 < 0 {
+                let z = (({
+                    let o102_: Option<u64> = .None
+                    let i103_: u64 = 0
+                    for x101_ in f {
+                        let b = x101_
+                        if (b != '0') {
+                            o102_ = .Some(i103_)
+                            break
+                        }
+                        i103_ += 1
+                    }
+                    o102_
+                }) ?? f.len())
+                nd0 -= 4 * z.to_i64()
+                f = f[z..]
+            }
+            for b in f {
+                adj += aadj * (match digit_value(b) { .Some(t104_) => t104_, .None => return .None }).to_f64()
+                aadj /= 16.0
+                if aadj == 0.0 { break }
+            }
+        }
+        if i < n && (s[i] == 'p' || s[i] == 'P') {
+            i += 1
+            let dsign: i64 = 1
+            if i < n && (s[i] == '+' || s[i] == '-') {
+                dsign = if s[i] == '-' { -1 } else { 1 }
+                i += 1
+            }
+            let (d, e) = (match digits_us(s, i, false) { .Some(t105_) => t105_, .None => return .None })
+            i = e
+            // The exponent stops growing once it is out of range.
+            let nd: i64 = 0
+            for c in d {
+                nd = nd * 10 + (c - '0').to_i64()
+                if nd + dsign * nd0 > 2095 { break }
+            }
+            nd0 += nd * dsign
+        } else if has_frac { return .None }
+        value = ldexp(adj, nd0)
+    } else {
+        let text: str = ""
+        if i < n && s[i] == '.' { text.push_scalar('0') } else {
+            let (d, e) = (match digits_us(s, i, false) { .Some(t106_) => t106_, .None => return .None })
+            text.push((match rs.bytes.utf8(d) { .Some(t107_) => t107_, .None => return .None }))
+            i = e
+        }
+        if i < n && s[i] == '.' {
+            let (d, e) = (match digits_us(s, i + 1, false) { .Some(t108_) => t108_, .None => return .None })
+            text.push_scalar('.')
+            text.push((match rs.bytes.utf8(d) { .Some(t109_) => t109_, .None => return .None }))
+            i = e
+        }
+        if i < n && (s[i] == 'e' || s[i] == 'E') {
+            i += 1
+            text.push_scalar('e')
+            if i < n && (s[i] == '+' || s[i] == '-') {
+                text.push_scalar(s[i].to_u32())
+                i += 1
+            }
+            let (d, e) = (match digits_us(s, i, false) { .Some(t110_) => t110_, .None => return .None })
+            text.push((match rs.bytes.utf8(d) { .Some(t111_) => t111_, .None => return .None }))
+            i = e
+        }
+        value = (match rs.res.ok(rs.text.parse_f64(text)) { .Some(t112_) => t112_, .None => return .None })
+    }
+    while i < n && rb_space(s[i]) { i += 1 }
+    (if (i == n) { Option.Some(if neg { -value } else { value }) } else { Option<f64>.None })
+}
+
+/// `read_num` of `String#to_r`: digits, `.digits`, an exponent; the
+/// value as `num * 10**exp`.
+pub fn read_num(s: [u8], mut i: u64) -> Option<(U, i64)> {
+    let n = s.len()
+    let num = U.zero()
+    let exp: i64 = 0
+    let ok: bool = false
+    if i < n && s[i] != '.' {
+        let (d, e) = (match digits_us(s, i, false) { .Some(t113_) => t113_, .None => return .None })
+        for b in d { num.mul_add(10, (b - '0').to_u32()) }
+        i = e
+        ok = true
+    }
+    if i < n && s[i] == '.' {
+        i += 1
+        let .Some((d, e)) = digits_us(s, i, false) else { return .Some((num, exp)) }
+        for b in d { num.mul_add(10, (b - '0').to_u32()) }
+        exp -= d.len().to_i64()
+        i = e
+        ok = true
+    }
+    if ok && i + 1 < n && (s[i] == 'e' || s[i] == 'E') {
+        i += 1
+        let eneg: bool = false
+        if i < n && (s[i] == '+' || s[i] == '-') {
+            eneg = s[i] == '-'
+            i += 1
+        }
+        let .Some((d, e)) = digits_us(s, i, false) else { return .Some((num, exp)) }
+        i = e
+        let v = (rs.res.ok(rs.text.parse_i64((match rs.bytes.utf8(d) { .Some(t114_) => t114_, .None => return .None }))) ?? 100_000)
+        exp += if eneg { -v } else { v }
+    }
+    (if ok { Option.Some((num, exp)) } else { Option<(U, i64)>.None })
+}
+
+/// `String#to_r`.
+pub fn str_to_r(s: [u8]) -> Result<(I, U), Crash> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && rb_space(s[i]) { i += 1 }
+    let neg: bool = false
+    if i < n && (s[i] == '+' || s[i] == '-') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    let .Some((num, nexp)) = read_num(s, mut i) else { return .Ok((I.new(false, U.zero()), U.from_u64(1))) }
+    let den = U.from_u64(1)
+    if i < n && s[i] == '/' {
+        i += 1
+        if read_num(s, mut i) is .Some((d, dexp)) {
+            if d.is_zero() { return .Err(Crash.new("ZeroDivisionError", "divided by 0")) }
+            den = d
+            nexp -= dexp
+        }
+    }
+    if nexp > 0 { num = num.mul(U.pow10(std.num.min(nexp, 100_000).to_u64())) } else if nexp < 0 {
+        den = den.mul(U.pow10(std.num.min((-nexp), 100_000).to_u64()))
+    }
+    let g = U.gcd(num, den)
+    if !g.is_zero() && g != U.from_u64(1) {
+        num = num.divmod(g).0
+        den = den.divmod(g).0
+    }
+    if num.is_zero() { den = U.from_u64(1) }
+    .Ok((I.new(neg, move num), den))
+}
+
+/// `Kernel#Complex(str)` for the sources of complex literals and
+/// `int + complex` sends.
+pub fn kernel_complex(s: [u8]) -> Result<Val, Crash> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && rb_space(s[i]) { i += 1 }
+    let first = (match (match kernel_complex_read(n, s, mut i) { .Some(v122_) => Result<Num, Crash>.Ok(v122_), .None => Result<Num, Crash>.Err(kernel_complex_err(s)) }) { .Ok(t121_) => t121_, .Err(e_) => return .Err(e_) })
+    let (re, im) = if i < n && kernel_complex_unit(s[i]) {
+        i += 1
+        (kernel_complex_zero(), first)
+    } else if i < n && (s[i] == '+' || s[i] == '-') {
+        let im = (match (match kernel_complex_read(n, s, mut i) { .Some(v125_) => Result<Num, Crash>.Ok(v125_), .None => Result<Num, Crash>.Err(kernel_complex_err(s)) }) { .Ok(t124_) => t124_, .Err(e_) => return .Err(e_) })
+        if !(i < n && kernel_complex_unit(s[i])) { return .Err(kernel_complex_err(s)) }
+        i += 1
+        (first, im)
+    } else { (first, kernel_complex_zero()) }
+    while i < n && rb_space(s[i]) { i += 1 }
+    if i != n { return .Err(kernel_complex_err(s)) }
+    .Ok(Val.Complex(move re, move im))
+}
+
+pub fn num_to_s(n: Num) -> str {
+    match n {
+        Num.Int(i) => i.to_dec()
+        Num.Float(f) => float_to_s(f)
+    }
+}
+
+pub fn complex_to_s(re: Num, im: Num) -> str {
+    let (neg, abs, finite) = match im {
+        Num.Int(i) => (i.neg, Num.Int(I.new(false, i.mag.clone())), true)
+        Num.Float(f) => (rs.num.is_sign_negative(f), Num.Float(f.abs()), f.is_finite())
+    }
+    "${num_to_s(re)}${if neg { "-" } else { "+" }}${num_to_s(abs)}${if finite { "" } else { "*" }}i"
+}
+
+/// The digits and decimal point position of `BSD__dtoa(d, 0, ...)`
+/// (Gay's shortest round-trip mode, exact arithmetic) for a positive
+/// finite `d`. Where two shortest candidates are equally close it takes
+/// the even last digit, but where the next digit up lands exactly on the
+/// (inclusive) upper bound it keeps the lower one unconditionally.
+pub fn shortest_digits(d: f64) -> (Vec<u8>, i64) {
+    let bits = d.to_bits()
+    let biased = ((bits >> 52) & 0x7ff).to_i64()
+    let frac = bits & 0x000f_ffff_ffff_ffff
+    let (mant, e) = if biased == 0 { (frac, -1074i64) } else { (frac | 1u64 << 52, biased - 1075) }
+    let even = mant & 1 == 0
+    // A normalized power of two has a closer neighbour below.
+    let spec = frac == 0 && biased > 1
+    // value = b * 2**sh; the half gaps above and below are mhi and mlo.
+    let (b, mhi, mlo, sh) = if spec {
+        (U.from_u64(mant << 2), U.from_u64(2), U.from_u64(1), e - 2)
+    } else {
+        (U.from_u64(mant << 1), U.from_u64(1), U.from_u64(1), e - 1)
+    }
+    let s = U.from_u64(1)
+    if sh >= 0 {
+        b = b.shl(sh.to_u64())
+        mhi = mhi.shl(sh.to_u64())
+        mlo = mlo.shl(sh.to_u64())
+    } else { s = s.shl((-sh).to_u64()) }
+    let k = d.log10().floor().to_i64()
+    if k >= 0 { s = s.mul(U.pow10(k.to_u64())) } else {
+        let t = U.pow10((-k).to_u64())
+        b = b.mul(t)
+        mhi = mhi.mul(t)
+        mlo = mlo.mul(t)
+    }
+    // Fix the estimate so that 1 <= b / s < 10.
+    loop {
+        let s10 = s.clone()
+        s10.mul_add(10, 0)
+        if b.cmp(s10) != Ordering.Less {
+            s = s10
+            k += 1
+        } else if b.cmp(s) == Ordering.Less {
+            b.mul_add(10, 0)
+            mhi.mul_add(10, 0)
+            mlo.mul_add(10, 0)
+            k -= 1
+        } else { break }
+    }
+    let out: Vec<u8> = []
+    let round_9_up: bool = false
+    loop {
+        let dig: u8 = '0'
+        while b.cmp(s) != Ordering.Less {
+            b = b.sub(s)
+            dig += 1
+        }
+        let j = b.cmp(mlo)
+        let j1 = if mhi.cmp(s) == Ordering.Greater { Ordering.Greater } else { b.cmp(s.sub(mhi)) }
+        if j1 == Ordering.Equal && even {
+            if dig == '9' {
+                round_9_up = true
+                break
+            }
+            if j == Ordering.Greater { dig += 1 }
+            out.push(dig)
+            break
+        }
+        if j == Ordering.Less || (j == Ordering.Equal && even) {
+            if !b.is_zero() && j1 == Ordering.Greater {
+                let c = b.shl(1).cmp(s)
+                if c == Ordering.Greater || (c == Ordering.Equal && dig & 1 == 1) {
+                    if dig == '9' {
+                        round_9_up = true
+                        break
+                    }
+                    dig += 1
+                }
+            }
+            out.push(dig)
+            break
+        }
+        if j1 == Ordering.Greater {
+            if dig == '9' {
+                round_9_up = true
+                break
+            }
+            out.push(dig + 1)
+            break
+        }
+        out.push(dig)
+        b.mul_add(10, 0)
+        mhi.mul_add(10, 0)
+        mlo.mul_add(10, 0)
+    }
+    if round_9_up {
+        // `roundoff`: drop the trailing nines and bump the digit before.
+        while rs.seq.last(out) == Option.Some('9') { let _ = out.try_pop() }
+        if out.len() > 0 {
+            out[out.len() - 1] += 1
+        } else {
+            k += 1
+            out.push('1')
+        }
+    }
+    while out.len() > 1 && rs.seq.last(out) == Option.Some('0') { let _ = out.try_pop() }
+    (out, k + 1)
+}
+
+/// `Float#to_s`.
+pub fn float_to_s(f: f64) -> str {
+    if f.is_nan() { return "NaN" }
+    if f.is_infinite() { return if f > 0.0 { "Infinity" } else { "-Infinity" } }
+    if f == 0.0 {
+        return if rs.num.is_sign_negative(f) { "-0.0" } else { "0.0" }
+    }
+    let (digits, decpt) = shortest_digits(f.abs())
+    let digits = rs.opt.unwrap(rs.bytes.utf8(digits))
+    let nd = digits.len().to_i64()
+    let out: str = ""
+    if f < 0.0 { out.push_scalar('-') }
+    // Ruby's flo_to_s: fixed notation when decpt <= DBL_DIG + 1 and the
+    // digits run past the point, or when decpt <= DBL_DIG (pad with zeros).
+    if decpt > 0 && (decpt <= 15 || (decpt == 16 && nd > decpt)) {
+        if nd <= decpt {
+            out.push(digits)
+            out.push(rs.text.repeat("0", (decpt - nd).to_u64()))
+            out.push(".0")
+        } else {
+            out.push(digits[..decpt.to_u64()])
+            out.push_scalar('.')
+            out.push(digits[decpt.to_u64()..])
+        }
+    } else if decpt <= 0 && decpt > -4 {
+        out.push("0.")
+        out.push(rs.text.repeat("0", (-decpt).to_u64()))
+        out.push(digits)
+    } else {
+        out.push(digits[..1])
+        out.push_scalar('.')
+        out.push(if nd > 1 { digits[1..] } else { "0" })
+        let x = decpt - 1
+        out.push("e${if x < 0 { "-" } else { "+" }}${rs.fmt(x.abs().to_u64(), "02")}")
+    }
+    out
+}
+
+pub fn inspect_str(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['"']
+    let text = std.text.from_utf8_lossy(s)
+    let chars: Vec<u32> = ({
+        let o128_: Vec<u32> = []
+        for x127_ in rs.text.chars(text) { o128_.push(x127_) }
+        o128_
+    })
+    let i135_: u64 = 0
+    for x136_ in chars {
+        let (k, ch) = (i135_, x136_)
+        i135_ += 1
+        let interpolates = match rs.seq.get(chars, k + 1) {
+            .Some(next) => next == '{' || next == '$' || next == '@'
+            .None => false
+        }
+        match ch {
+            '"' => rs.bytes.extend(mut out, b"\\\"")
+            '\\' => rs.bytes.extend(mut out, b"\\\\")
+            '\n' => rs.bytes.extend(mut out, b"\\n")
+            '\t' => rs.bytes.extend(mut out, b"\\t")
+            '\r' => rs.bytes.extend(mut out, b"\\r")
+            '\x0c' => rs.bytes.extend(mut out, b"\\f")
+            '\x0b' => rs.bytes.extend(mut out, b"\\v")
+            '\x08' => rs.bytes.extend(mut out, b"\\b")
+            '\x07' => rs.bytes.extend(mut out, b"\\a")
+            '\x1b' => rs.bytes.extend(mut out, b"\\e")
+            '#' if interpolates => rs.bytes.extend(mut out, b"\\#")
+            c if c < 0x20 || (c >= 0x7f && c <= 0x9f) => rs.bytes.extend(mut out, rs.text.bytes("\\u${rs.fmt(c.to_u64(), "04X")}"))
+            c => {
+                let one = ""
+                one.push_scalar(c)
+                rs.bytes.extend(mut out, rs.text.bytes(one))
+            }
+        }
+    }
+    out.push('"')
+    out
+}
+
+const OPERATORS: [str; 28] = ["+", "-", "*", "/", "%", "**", "==", "===", "<=>", "<", "<=", ">", ">=", "!", "!=", "=~", "!~", "<<", ">>", "&", "|", "^", "~", "+@", "-@", "[]", "[]=", "`"]
+
+pub fn plain_symbol(s: [u8]) -> bool {
+    let .Some((first, rest)) = rs.bytes.split_first(s) else { return false }
+    if rs.byte.is_ascii_digit(first) || !plain_symbol_id(first) {
+        for op in OPERATORS {
+            if rs.text.bytes(op) == s { return true }
+        }
+        return false
+    }
+    let body = match rs.seq.last(rest) {
+        .Some('?' | '!' | '=') => rest[..rest.len() - 1]
+        _ => rest
+    }
+    ({
+        let o138_ = true
+        for x137_ in body {
+            let b = x137_
+            if !(plain_symbol_id(b)) {
+                o138_ = false
+                break
+            }
+        }
+        o138_
+    })
+}
+
+/// `#inspect`.
+pub fn inspect(v: Val) -> Result<Vec<u8>, FmtErr> {
+    .Ok(match v {
+        Val.Nil => b"nil".to_vec()
+        Val.Str(s) | Val.UStr(s) => inspect_str(s)
+        Val.Sym(s) | Val.USym(s) => {
+            let out: Vec<u8> = [':']
+            if plain_symbol(s) { rs.bytes.extend(mut out, s) } else { rs.bytes.extend(mut out, inspect_str(s)) }
+            out
+        }
+        Val.Rational(n, d) => std.bytes.of_str("(${n.to_dec()}/${d.to_dec()})")
+        Val.Complex(re, im) => std.bytes.of_str("(${complex_to_s(re, im)})")
+        Val.Hash(pairs) => {
+            let out: Vec<u8> = ['{']
+            for k in 0..pairs.len() {
+                if k > 0 { rs.bytes.extend(mut out, b", ") }
+                rs.bytes.extend(mut out, (match inspect(pairs[k].0) { .Ok(t139_) => t139_, .Err(e_) => return .Err(e_) }))
+                rs.bytes.extend(mut out, b"=>")
+                rs.bytes.extend(mut out, (match inspect(pairs[k].1) { .Ok(t140_) => t140_, .Err(e_) => return .Err(e_) }))
+            }
+            out.push('}')
+            out
+        }
+        _ => (match to_s(v) { .Ok(t143_) => t143_, .Err(e_) => return .Err(e_) })
+    })
+}
+
+/// `rb_obj_as_string`.
+pub fn to_s(v: Val) -> Result<Vec<u8>, FmtErr> {
+    .Ok(match v {
+        Val.Nil => []
+        Val.True => b"true".to_vec()
+        Val.False => b"false".to_vec()
+        Val.Str(s) | Val.Sym(s) | Val.UStr(s) | Val.USym(s) => s.clone()
+        Val.Int(i) => std.bytes.of_str(i.to_dec())
+        Val.Float(f) => std.bytes.of_str(float_to_s(f))
+        Val.Rational(n, d) => std.bytes.of_str("${n.to_dec()}/${d.to_dec()}")
+        Val.Complex(re, im) => std.bytes.of_str(complex_to_s(re, im))
+        Val.Hash(_) => (match inspect(v) { .Ok(t144_) => t144_, .Err(e_) => return .Err(e_) })
+        Val.Opaque => return .Err(FmtErr.Unsupported)
+    })
+}
+
+pub fn class_name(v: Val) -> str from {} {
+    match v {
+        Val.Nil => "nil"
+        Val.True => "true"
+        Val.False => "false"
+        Val.Str(_) | Val.UStr(_) => "String"
+        Val.Sym(_) | Val.USym(_) => "Symbol"
+        Val.Int(_) => "Integer"
+        Val.Float(_) => "Float"
+        Val.Rational(_, _) => "Rational"
+        Val.Complex(_, _) => "Complex"
+        Val.Hash(_) => "Hash"
+        Val.Opaque => "Object"
+    }
+}
+
+pub fn is_exact_zero(n: Num) -> bool {
+    match n {
+        Num.Int(i) if (i.mag.is_zero()) => true
+        _ => false
+    }
+}
+
+pub fn float_to_int(f: f64) -> Result<I, FmtErr> {
+    if f.is_finite() { .Ok(I.from_f64_trunc(f)) } else { raise("FloatDomainError", float_to_s(f)) }
+}
+
+pub fn rational_trunc(n: I, d: U) -> I { I.new(n.neg, n.mag.divmod(d).0.clone()) }
+
+/// `rb_Integer` as `%d` and `Integer(v, exception: false)` see it.
+pub fn to_integer(v: Val) -> Result<I, FmtErr> {
+    match v {
+        Val.Int(i) => .Ok(i.clone())
+        Val.Float(f) => float_to_int(f)
+        Val.Str(s) | Val.UStr(s) => rs.opt.ok_or(parse_integer(s), FmtErr.Arg)
+        Val.Rational(n, d) => .Ok(rational_trunc(n, d))
+        Val.Complex(re, im) => {
+            if !is_exact_zero(im) {
+                return raise("RangeError", "can't convert ${complex_to_s(re, im)} into Integer")
+            }
+            match re {
+                Num.Int(i) => .Ok(i.clone())
+                Num.Float(f) => float_to_int(f)
+            }
+        }
+        Val.Opaque => .Err(FmtErr.Unsupported)
+        _ => raise("TypeError", "can't convert ${class_name(v)} into Integer")
+    }
+}
+
+/// `rb_Float` (`Float(v, exception: false)` for the gate).
+pub fn to_float(v: Val) -> Result<f64, FmtErr> {
+    match v {
+        Val.Float(f) => .Ok(f)
+        Val.Int(i) => .Ok(i.to_f64())
+        Val.Str(s) | Val.UStr(s) => rs.opt.ok_or(parse_float(s), FmtErr.Arg)
+        Val.Rational(n, d) => .Ok(n.to_f64() / d.to_f64())
+        Val.Complex(re, im) => {
+            if !is_exact_zero(im) {
+                return raise("RangeError", "can't convert ${complex_to_s(re, im)} into Float")
+            }
+            .Ok(match re {
+                Num.Int(i) => i.to_f64()
+                Num.Float(f) => f
+            })
+        }
+        Val.Opaque => .Err(FmtErr.Unsupported)
+        _ => raise("TypeError", "can't convert ${class_name(v)} into Float")
+    }
+}
+
+/// `NUM2INT`.
+pub fn num2int(v: Val) -> Result<i64, FmtErr> {
+    let int = match v {
+        Val.Int(i) => i.clone()
+        Val.Float(f) => {
+            if !f.is_finite() || f.abs() >= 2147483648.0 {
+                return raise("RangeError", "float ${float_to_s(f)} out of range of integer")
+            }
+            I.from_f64_trunc(f)
+        }
+        Val.Rational(n, d) => rational_trunc(n, d)
+        Val.Complex(_, _) => (match to_integer(v) { .Ok(t145_) => t145_, .Err(e_) => return .Err(e_) })
+        Val.Nil => return raise("TypeError", "no implicit conversion from nil to integer")
+        Val.Opaque => return .Err(FmtErr.Unsupported)
+        _ => {
+            return raise("TypeError", "no implicit conversion of ${class_name(v)} into Integer")
+        }
+    }
+    match int.to_c_int() {
+        .Some(n) => .Ok(n)
+        .None => raise("RangeError", "integer ${int.to_dec()} too big to convert to 'int'")
+    }
+}
+
+pub const FSHARP: u32 = 1
+
+pub const FMINUS: u32 = 2
+
+pub const FPLUS: u32 = 4
+
+pub const FZERO: u32 = 8
+
+pub const FSPACE: u32 = 16
+
+pub const FWIDTH: u32 = 32
+
+pub const FPREC: u32 = 64
+
+pub const FPREC0: u32 = 128
+
+/// What [State] reads but never changes.
+@derive(Copy)
+pub struct StateCx {
+    args: [Val]
+}
+
+pub struct State {
+    posarg: i64
+    nextarg: u64
+    /// The hash argument of the named references has been found (`args[0]`).
+    has_hash: bool
+}
+
+pub fn State.argc(self_: State, self__cx: StateCx) -> u64 { self__cx.args.len() + 1 }
+
+pub fn State.nth(self_: State, self__cx: StateCx, n: u64) -> Result<view Val, FmtErr> {
+    if n >= self_.argc(self__cx) { return .Err(FmtErr.Arg) }
+    .Ok(self__cx.args[n - 1])
+}
+
+pub fn State.next_arg(mut self_: State, self__cx: StateCx) -> Result<view Val, FmtErr> {
+    if self_.posarg == -1 || self_.posarg == -2 { return .Err(FmtErr.Arg) }
+    self_.posarg = self_.nextarg.to_i64()
+    self_.nextarg += 1
+    self_.nth(self__cx, self_.posarg.to_u64())
+}
+
+pub fn State.pos_arg(mut self_: State, self__cx: StateCx, n: i64) -> Result<view Val, FmtErr> {
+    if self_.posarg > 0 || self_.posarg == -2 || n < 1 { return .Err(FmtErr.Arg) }
+    self_.posarg = -1
+    self_.nth(self__cx, n.to_u64())
+}
+
+/// `get_num`: digits from `p` into an `int`.
+pub fn get_num(f: [u8], mut p: u64, mut val: i64) -> Result<(), FmtErr> {
+    let n = val
+    while p < f.len() && rs.byte.is_ascii_digit(f[p]) {
+        n = n * 10 + (f[p] - '0').to_i64()
+        if n > i32.MAX.to_i64() { return .Err(FmtErr.Arg) }
+        p += 1
+    }
+    if p >= f.len() { return .Err(FmtErr.Arg) }
+    val = n
+    .Ok(())
+}
+
+/// `GETASTER`: `p` is at the `*`; leaves it at the `$` or the `*`.
+pub fn get_aster(f: [u8], mut p: u64, mut st: State, st_cx: StateCx) -> Result<i64, FmtErr> {
+    let t = p
+    p += 1
+    let n: i64 = 0
+    (match get_num(f, mut p, mut n) { .Ok(t146_) => t146_, .Err(e_) => return .Err(e_) })
+    let tmp = if f[p] == '$' {
+        (match st.pos_arg(st_cx, n) { .Ok(t147_) => t147_, .Err(e_) => return .Err(e_) })
+    } else {
+        let v = (match st.next_arg(st_cx) { .Ok(t148_) => t148_, .Err(e_) => return .Err(e_) })
+        p = t
+        v
+    }
+    num2int(tmp)
+}
+
+pub fn fill(mut out: Vec<u8>, c: u8, n: i64) -> Result<(), FmtErr> {
+    if n > 0 { rs.bytes.extend(mut out, Vec.filled(n.to_u64(), c)) }
+    .Ok(())
+}
+
+/// The encodings of one [`format_in`] call (thread locals in no other
+/// sense than that).
+pub struct Enc {
+    /// The strings are `ASCII-8BIT`: a character is a byte.
+    binary: bool
+    /// With `binary`: the result's encoding so far (UTF-8 or
+    /// `ASCII-8BIT`).
+    utf8: bool
+    /// Whether Ruby has the result flagged 7-bit, which it keeps for a
+    /// binary format string (ASCII or not) and binary arguments whatever
+    /// their bytes.
+    seven: bool
+}
+
+/// [`format`] with the strings in `ASCII-8BIT` (a binary source) when
+/// `binary`, in UTF-8 otherwise; `fmt_utf8`: the format string of a
+/// binary source is UTF-8 (a `\u` escape) and not ASCII. Also returns
+/// whether the result is UTF-8.
+pub fn format_in(f: [u8], args: [Val], binary: bool, fmt_utf8: bool) -> Result<(Vec<u8>, bool), FmtErr> {
+    let enc = Enc { binary, utf8: fmt_utf8, seven: !fmt_utf8 }
+    let out = (match format_with(mut enc, f, args) { .Ok(o) => o, .Err(e_) => return .Err(e_) })
+    .Ok((move out, !binary || enc.utf8))
+}
+
+/// `rb_enc_check(result, str)` for a `%s` of a binary source: the
+/// result takes a non-ASCII string's encoding while it is flagged
+/// 7-bit, and two non-ASCII strings of different encodings raise.
+/// Returns whether the result is UTF-8 from here (characters, not
+/// bytes, for the width and precision).
+pub fn enc_check(mut enc: Enc, v: Val, s: [u8]) -> Result<bool, FmtErr> {
+    if !enc.binary { return .Ok(true) }
+    let (utf8, seven) = (enc.utf8, enc.seven)
+    if rs.bytes.is_ascii(s) { return .Ok(utf8) }
+    let s_utf8 = match v {
+        Val.UStr(_) | Val.USym(_) => true
+        _ => false
+    }
+    if seven {
+        utf8 = s_utf8
+        seven = !s_utf8
+    } else if utf8 != s_utf8 {
+        return raise("Encoding::CompatibilityError", "incompatible character encodings: ${enc_check_name(utf8)} and ${enc_check_name(s_utf8)}")
+    }
+    enc.utf8 = utf8
+    enc.seven = seven
+    .Ok(utf8)
+}
+
+/// `Kernel#format(fmt, *args)`.
+pub fn format(f: [u8], args: [Val]) -> Result<Vec<u8>, FmtErr> {
+    let enc = Enc { binary: false, utf8: false, seven: true }
+    format_with(mut enc, f, args)
+}
+
+fn format_with(mut enc: Enc, f: [u8], args: [Val]) -> Result<Vec<u8>, FmtErr> {
+    let (st, st_cx) = (State { posarg: 0, nextarg: 1, has_hash: false }, StateCx { args })
+    let end = f.len()
+    let out: Vec<u8> = []
+    let p: u64 = 0
+    while p < end {
+        let t = p
+        while t < end && f[t] != '%' { t += 1 }
+        if t + 1 == end { return .Err(FmtErr.Arg) }
+        rs.bytes.extend(mut out, f[p..t])
+        if t >= end { break }
+        p = t + 1
+        let width: i64 = -1
+        let prec: i64 = -1
+        let flags: u32 = 0
+        let nextvalue: Option<view Val> = Option<view Val>.None
+        let sym: Option<[u8]> = Option<[u8]>.None
+        loop {
+            let c = format_at(end, f, p)
+            match c {
+                ' ' | '#' | '+' | '-' | '0' => {
+                    if flags & (FWIDTH | FPREC0) != 0 { return .Err(FmtErr.Arg) }
+                    flags |= match c {
+                        ' ' => FSPACE
+                        '#' => FSHARP
+                        '+' => FPLUS
+                        '-' => FMINUS
+                        _ => FZERO
+                    }
+                    p += 1
+                }
+                k150_ if (k150_ >= '1' && k150_ <= '9') => {
+                    let n: i64 = 0
+                    (match get_num(f, mut p, mut n) { .Ok(t151_) => t151_, .Err(e_) => return .Err(e_) })
+                    if f[p] == '$' {
+                        if nextvalue.is_some() { return .Err(FmtErr.Arg) }
+                        nextvalue = Option.Some((match st.pos_arg(st_cx, n) { .Ok(t152_) => t152_, .Err(e_) => return .Err(e_) }))
+                        p += 1
+                        continue
+                    }
+                    if flags & (FWIDTH | FPREC0) != 0 { return .Err(FmtErr.Arg) }
+                    width = n
+                    flags |= FWIDTH
+                }
+                '<' | '{' => {
+                    let start = p
+                    let term = if c == '<' { '>' } else { '}' }
+                    while p < end && f[p] != term {
+                        p += if enc.binary { 1 } else { std.num.min(utf8_len(f[p]), end - p) }
+                    }
+                    if p >= end { return .Err(FmtErr.Arg) }
+                    if sym.is_some() { return .Err(FmtErr.Arg) }
+                    if st.posarg > 0 || st.posarg == -1 { return .Err(FmtErr.Arg) }
+                    st.posarg = -2
+                    if !st.has_hash {
+                        if st.argc(st_cx) != 2 { return .Err(FmtErr.Arg) }
+                        match args[0] {
+                            Val.Hash(_) => { st.has_hash = true }
+                            Val.Opaque => return .Err(FmtErr.Unsupported)
+                            _ => return .Err(FmtErr.Arg)
+                        }
+                    }
+                    let name = f[start + 1..p]
+                    sym = Option.Some(name)
+                    match hash_index(args[0], name) {
+                        .Some(i) => {
+                            if args[0] is Val.Hash(pairs) { nextvalue = .Some(pairs[i].1) }
+                        }
+                        .None => {
+                            return raise("KeyError", "key${std.text.from_utf8_lossy(f[start..=p])} not found")
+                        }
+                    }
+                    if term == '}' {
+                        let v = rs.opt.unwrap(nextvalue)
+                        (match format_s(mut enc, mut out, v, flags, width, prec) { .Ok(t155_) => t155_, .Err(e_) => return .Err(e_) })
+                        break
+                    }
+                    p += 1
+                }
+                '*' => {
+                    if flags & (FWIDTH | FPREC0) != 0 { return .Err(FmtErr.Arg) }
+                    flags |= FWIDTH
+                    width = (match get_aster(f, mut p, mut st, st_cx) { .Ok(t156_) => t156_, .Err(e_) => return .Err(e_) })
+                    if width < 0 {
+                        flags |= FMINUS
+                        width = -width
+                        if width > i32.MAX.to_i64() { return .Err(FmtErr.Arg) }
+                    }
+                    p += 1
+                }
+                '.' => {
+                    if flags & FPREC0 != 0 { return .Err(FmtErr.Arg) }
+                    flags |= FPREC | FPREC0
+                    prec = 0
+                    p += 1
+                    if format_at(end, f, p) == '*' {
+                        prec = (match get_aster(f, mut p, mut st, st_cx) { .Ok(t157_) => t157_, .Err(e_) => return .Err(e_) })
+                        if prec < 0 { flags &= 0xffff_ffff ^ FPREC }
+                        p += 1
+                        continue
+                    }
+                    (match get_num(f, mut p, mut prec) { .Ok(t158_) => t158_, .Err(e_) => return .Err(e_) })
+                }
+                '\n' | 0 | '%' => {
+                    if c != '%' { p -= 1 }
+                    if flags != 0 { return .Err(FmtErr.Arg) }
+                    out.push('%')
+                    break
+                }
+                's' => {
+                    let v = match nextvalue {
+                        .Some(v) => v
+                        .None => (match st.next_arg(st_cx) { .Ok(t159_) => t159_, .Err(e_) => return .Err(e_) })
+                    }
+                    (match format_s(mut enc, mut out, v, flags, width, prec) { .Ok(t160_) => t160_, .Err(e_) => return .Err(e_) })
+                    break
+                }
+                'd' | 'i' | 'u' => {
+                    let v = match nextvalue {
+                        .Some(v) => v
+                        .None => (match st.next_arg(st_cx) { .Ok(t161_) => t161_, .Err(e_) => return .Err(e_) })
+                    }
+                    (match format_d(mut out, v, flags, width, prec) { .Ok(t162_) => t162_, .Err(e_) => return .Err(e_) })
+                    break
+                }
+                'f' => {
+                    let v = match nextvalue {
+                        .Some(v) => v
+                        .None => (match st.next_arg(st_cx) { .Ok(t163_) => t163_, .Err(e_) => return .Err(e_) })
+                    }
+                    (match format_f(mut out, v, flags, width, prec) { .Ok(t164_) => t164_, .Err(e_) => return .Err(e_) })
+                    break
+                }
+                'c' | 'p' | 'o' | 'x' | 'X' | 'b' | 'B' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => return .Err(FmtErr.Unsupported)
+                _ => return .Err(FmtErr.Arg)
+            }
+        }
+        p += 1
+    }
+    .Ok(move out)
+}
+
+/// The pair of a hash argument whose key is the symbol `name`.
+pub fn hash_index(hash: Val, name: [u8]) -> Option<u64> {
+    if hash is Val.Hash(pairs) {
+        for i in 0..pairs.len() {
+            if pairs[i].0 is Val.Sym(s) && s == name { return .Some(i) }
+        }
+    }
+    .None
+}
+
+pub fn utf8_len(b: u8) -> u64 {
+    match b {
+        k165_ if (k165_ >= 0xf0 && k165_ <= 0xf7) => 4
+        k166_ if (k166_ >= 0xe0 && k166_ <= 0xef) => 3
+        k167_ if (k167_ >= 0xc0 && k167_ <= 0xdf) => 2
+        _ => 1
+    }
+}
+
+pub fn char_starts(s: [u8]) -> Vec<u64> {
+    ({
+        let o169_: Vec<u64> = []
+        for q170_ in 0..s.len() {
+            let i = q170_
+            if !(s[i] & 0xc0 != 0x80) { continue }
+            let x168_ = q170_
+            o169_.push(x168_)
+        }
+        o169_
+    })
+}
+
+pub fn format_s(mut enc: Enc, mut out: Vec<u8>, v: Val, flags: u32, width: i64, prec: i64) -> Result<(), FmtErr> {
+    let s = (match to_s(v) { .Ok(t171_) => t171_, .Err(e_) => return .Err(e_) })
+    let utf8 = (match enc_check(mut enc, v, s) { .Ok(t172_) => t172_, .Err(e_) => return .Err(e_) })
+    let len = s.len()
+    if flags & (FPREC | FWIDTH) != 0 {
+        let starts = if !utf8 {
+            ({
+                let o174_: Vec<u64> = []
+                for x173_ in 0..s.len() { o174_.push(x173_) }
+                o174_
+            })
+        } else { char_starts(s) }
+        let slen = starts.len().to_i64()
+        if flags & FPREC != 0 && prec < slen {
+            len = starts[prec.to_u64()]
+            slen = prec
+        }
+        if flags & FWIDTH != 0 && width > slen {
+            let pad = width - slen
+            if flags & FMINUS == 0 {
+                (match fill(mut out, ' ', pad) { .Ok(t175_) => t175_, .Err(e_) => return .Err(e_) })
+            }
+            rs.bytes.extend(mut out, s[..len])
+            if flags & FMINUS != 0 {
+                (match fill(mut out, ' ', pad) { .Ok(t176_) => t176_, .Err(e_) => return .Err(e_) })
+            }
+            return .Ok(())
+        }
+    }
+    rs.bytes.extend(mut out, s[..len])
+    .Ok(())
+}
+
+pub fn format_d(mut out: Vec<u8>, v: Val, flags: u32, width: i64, prec: i64) -> Result<(), FmtErr> {
+    let width = width
+    let prec = prec
+    let val = (match to_integer(v) { .Ok(t177_) => t177_, .Err(e_) => return .Err(e_) })
+    let digits = std.bytes.of_str(val.mag.to_dec())
+    let sc = Option<u8>.None
+    if val.neg {
+        sc = Option.Some('-')
+        width -= 1
+    } else if flags & FPLUS != 0 {
+        sc = Option.Some('+')
+        width -= 1
+    } else if flags & FSPACE != 0 {
+        sc = Option.Some(' ')
+        width -= 1
+    }
+    let len = digits.len().to_i64()
+    if flags & (FZERO | FMINUS | FPREC) == FZERO {
+        prec = width
+        width = 0
+    } else {
+        if prec < len {
+            if prec == 0 && len == 1 && digits[0] == '0' { len = 0 }
+            prec = len
+        }
+        width -= prec
+    }
+    if flags & FMINUS == 0 {
+        (match fill(mut out, ' ', width) { .Ok(t178_) => t178_, .Err(e_) => return .Err(e_) })
+        width = 0
+    }
+    if sc is .Some(c) { out.push(c) }
+    if prec > len && flags & (FMINUS | FPREC) != FMINUS {
+        (match fill(mut out, '0', prec - len) { .Ok(t179_) => t179_, .Err(e_) => return .Err(e_) })
+    }
+    rs.bytes.extend(mut out, digits[..len.to_u64()])
+    (match fill(mut out, ' ', width) { .Ok(t180_) => t180_, .Err(e_) => return .Err(e_) })
+    .Ok(())
+}
+
+pub fn format_f(mut out: Vec<u8>, v: Val, flags: u32, width: i64, prec: i64) -> Result<(), FmtErr> {
+    let prec = prec
+    let (num, den) = match v {
+        Val.Int(i) => (i.clone(), U.from_u64(1))
+        Val.Rational(n, d) => (n.clone(), d.clone())
+        _ => return format_float(mut out, (match to_float(v) { .Ok(t181_) => t181_, .Err(e_) => return .Err(e_) }), flags, width, prec)
+    }
+    if flags & FPREC == 0 { prec = 6 }
+    let sign: i32 = if flags & FPLUS != 0 { 1 } else { 0 }
+    if num.neg { sign = -1 }
+    let zero: i64 = 0i64
+    let val = if den != U.from_u64(1) {
+        rational_digits(num.mag, den, std.num.max(prec, 0).to_u64())
+    } else {
+        if prec >= 0 { zero = prec }
+        std.bytes.of_str(num.mag.to_dec())
+    }
+    let vlen = val.len().to_i64()
+    let len = vlen + zero
+    if prec >= len { len = prec + 1 }
+    if sign != 0 || flags & FSPACE != 0 { len += 1 }
+    if prec > 0 { len += 1 }
+    let fillw = if width > len { width - len } else { 0 }
+    if fillw > 0 && flags & (FMINUS | FZERO) == 0 {
+        (match fill(mut out, ' ', fillw) { .Ok(t182_) => t182_, .Err(e_) => return .Err(e_) })
+    }
+    if sign != 0 || flags & FSPACE != 0 {
+        out.push(if sign > 0 { '+' } else if sign < 0 { '-' } else { ' ' })
+    }
+    if fillw > 0 && flags & (FMINUS | FZERO) == FZERO {
+        (match fill(mut out, '0', fillw) { .Ok(t183_) => t183_, .Err(e_) => return .Err(e_) })
+    }
+    let len = vlen + zero
+    if len > prec {
+        rs.bytes.extend(mut out, val[..std.num.min((len - prec), vlen).to_u64()])
+    } else { out.push('0') }
+    if prec > 0 { out.push('.') }
+    if zero > 0 {
+        (match fill(mut out, '0', zero) { .Ok(t184_) => t184_, .Err(e_) => return .Err(e_) })
+    } else if prec > len {
+        (match fill(mut out, '0', prec - len) { .Ok(t185_) => t185_, .Err(e_) => return .Err(e_) })
+        rs.bytes.extend(mut out, val)
+    } else if prec > 0 { rs.bytes.extend(mut out, val[(len - prec).to_u64()..]) }
+    if fillw > 0 && flags & FMINUS != 0 {
+        (match fill(mut out, ' ', fillw) { .Ok(t186_) => t186_, .Err(e_) => return .Err(e_) })
+    }
+    .Ok(())
+}
+
+/// The decimal digits of `(mag * 10**prec + den / 2) / den` (what
+/// `sprintf.c` computes for a Rational), by long division so that a
+/// large precision stays linear in the number of digits.
+pub fn rational_digits(mag: U, den: U, prec: u64) -> Vec<u8> {
+    let (ip, r) = mag.divmod(den)
+    let out = if ip.is_zero() { [] } else { std.bytes.of_str(ip.to_dec()) }
+    let half = den.divmod(U.from_u64(2)).0
+    // (Rust does this in `u128`; a larger `den` takes the big-number path,
+    // with the same digits.)
+    if den.to_u64() is .Some(d) && d <= u64.MAX / 10 && r.to_u64() is .Some(r0) {
+        let r = r0
+        for _ in 0..prec {
+            r *= 10
+            out.push('0' + (r / d).to_u8())
+            r %= d
+        }
+        r += half.to_u64() ?? 0
+        if r >= d { carry(mut out) }
+    } else {
+        let ten = U.from_u64(10)
+        for _ in 0..prec {
+            let (q, rem) = r.mul(ten).divmod(den)
+            out.push('0' + (q.to_u64() ?? 0).to_u8())
+            r = rem
+        }
+        if r.add(half).cmp(den) != Ordering.Less { carry(mut out) }
+    }
+    let nz = (({
+        let o188_: Option<u64> = .None
+        let i189_: u64 = 0
+        for x187_ in out {
+            let b = x187_
+            if (b != '0') {
+                o188_ = .Some(i189_)
+                break
+            }
+            i189_ += 1
+        }
+        o188_
+    }) ?? out.len())
+    rs.bytes.drain(mut out, 0, nz)
+    if out.is_empty() { out.push('0') }
+    out
+}
+
+/// Adds one to a string of decimal digits.
+pub fn carry(mut out: Vec<u8>) {
+    for k in 0..out.len() {
+        let i = out.len() - 1 - k
+        if out[i] == '9' { out[i] = '0' } else {
+            out[i] += 1
+            return
+        }
+    }
+    out.insert(0, '1') catch { _ => rs.panic("insertion index out of bounds") }
+}
+
+/// `%f` of a Float, as `BSD_vfprintf` writes it.
+/// `BSD__dtoa(d, 3, ndigits)` of Ruby's `util.c` as `%f` prints it:
+/// correctly rounded, except where Gay's floating-point quick path
+/// (`ilim <= Quick_max`) cannot decide the last digit (the rest is
+/// within `eps` of a half). Ruby's version then rounds half to even on
+/// the digits it has instead of falling back to exact arithmetic, so
+/// `format('%.2f', 2.675)` is `"2.68"` and `format('%.1f', 0.45)` is
+/// `"0.4"`.
+pub fn fixed(d: f64, prec: u64) -> str {
+    if d == 0.0 {
+        return if prec == 0 { "0" } else { "0.${rs.text.repeat("0", prec)}" }
+    }
+    match dtoa_quick(d, prec.to_i64()) {
+        .Some((digits, decpt)) => {
+            let int: str = ""
+            let frac: str = ""
+            let i194_: u64 = 0
+            for x195_ in digits {
+                let (i, c) = (i194_, x195_)
+                i194_ += 1
+                let pos = i.to_i64()
+                if pos < decpt { int.push_scalar(c.to_u32()) } else {
+                    let at = pos - decpt
+                    while (frac.len().to_i64()) < at { frac.push_scalar('0') }
+                    frac.push_scalar(c.to_u32())
+                }
+            }
+            while (int.len().to_i64()) < decpt { int.push_scalar('0') }
+            if int.is_empty() { int.push_scalar('0') }
+            while frac.len() < prec { frac.push_scalar('0') }
+            if prec == 0 { int } else { "${int}.${frac}" }
+        }
+        // Past 1100 fractional digits a double is exact: only zeros follow.
+        .None if prec > 1100 => "${exact_fixed(d, 1100)}${rs.text.repeat("0", prec - 1100)}"
+        .None => exact_fixed(d, prec)
+    }
+}
+
+/// Rust's `format!("{:.*}", prec, d)` for a finite `d > 0`: the exact value
+/// rounded half to even.
+pub fn exact_fixed(d: f64, prec: u64) -> str {
+    let bits = d.to_bits()
+    let biased = ((bits >> 52) & 0x7ff).to_i64()
+    let frac = bits & 0x000f_ffff_ffff_ffff
+    let (mant, e) = if biased == 0 { (frac, -1074i64) } else { (frac | 1u64 << 52, biased - 1075) }
+    let scaled = U.from_u64(mant).mul(U.pow10(prec))
+    let n = if e >= 0 { scaled.shl(e.to_u64()) } else {
+        let den = U.from_u64(1).shl((-e).to_u64())
+        let (q, r) = scaled.divmod(den)
+        let c = r.shl(1).cmp(den)
+        if c == Ordering.Greater || (c == Ordering.Equal && q.bit(0)) { q.add(U.from_u64(1)) } else { move q }
+    }
+    let digits = n.to_dec()
+    if prec == 0 { return digits }
+    let pad = if digits.len() <= prec { rs.text.repeat("0", prec + 1 - digits.len()) } else { "" }
+    let all = "${pad}${digits}"
+    "${all[..all.len() - prec]}.${all[all.len() - prec..]}"
+}
+
+pub const TENS: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+pub const BIGTENS: [f64; 5] = [1e16, 1e32, 1e64, 1e128, 1e256]
+
+/// Gay's quick path for mode 3 (`leftright == 0`), as Ruby has it: the
+/// digits (trailing zeros stripped) and the decimal point position, or
+/// `None` where the exact path runs (which Rust's correctly rounded
+/// formatting reproduces).
+// Gay's constants, kept exactly (`log10(2)` among them).
+pub fn dtoa_quick(d: f64, ndigits: i64) -> Option<(Vec<u8>, i64)> {
+    let bits = d.to_bits()
+    let biased = ((bits >> 52) & 0x7ff).to_i64()
+    let (d2, i) = if biased != 0 {
+        (f64.from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52)), biased - 1023)
+    } else {
+        let m = bits & 0x000f_ffff_ffff_ffff
+        let len = 64 - m.leading_zeros().to_i64()
+        let x = ((m << (64 - len).to_u64()) >> 32).to_u32()
+        (x.to_f64() / 2147483648.0, len - 1074 - 1)
+    }
+    let ds = (d2 - 1.5) * 0.289529654602168 + 0.1760912590558 + i.to_f64() * 0.301029995663981
+    let k = ds.to_i64()
+    if ds < 0.0 && ds != k.to_f64() { k -= 1 }
+    let k_check: bool = true
+    if (k >= 0 && k <= 22) {
+        if d < TENS[k.to_u64()] { k -= 1 }
+        k_check = false
+    }
+    let ilim = ndigits + k + 1
+    let ilim1 = ilim - 1
+    if !(ilim >= 0 && ilim <= 14) { return .None }
+    let u = d
+    let ieps: i64 = 2i64
+    if k > 0 {
+        let ds = TENS[(k & 0xf).to_u64()]
+        let j = k >> 4
+        if j & 0x10 != 0 {
+            j &= 0x10 - 1
+            u /= BIGTENS[4]
+            ieps += 1
+        }
+        let idx: u64 = 0
+        while j != 0 {
+            if j & 1 != 0 {
+                ieps += 1
+                ds *= BIGTENS[idx]
+            }
+            j >>= 1
+            idx += 1
+        }
+        u /= ds
+    } else if k < 0 {
+        let j1 = -k
+        u *= TENS[(j1 & 0xf).to_u64()]
+        let j = j1 >> 4
+        let idx: u64 = 0
+        while j != 0 {
+            if j & 1 != 0 {
+                ieps += 1
+                u *= BIGTENS[idx]
+            }
+            j >>= 1
+            idx += 1
+        }
+    }
+    if k_check && u < 1.0 && ilim > 0 {
+        if ilim1 <= 0 { return .None }
+        ilim = ilim1
+        k -= 1
+        u *= 10.0
+        ieps += 1
+    }
+    let eps = ieps.to_f64() * u + 7.0
+    eps = f64.from_bits(eps.to_bits() - (52u64 << 52))
+    if ilim == 0 {
+        // Decided or not, the exact path agrees with Rust here.
+        return .None
+    }
+    eps *= TENS[(ilim - 1).to_u64()]
+    let s: Vec<u8> = []
+    let idx: i64 = 1
+    loop {
+        let l = u.to_i64()
+        u -= l.to_f64()
+        if u == 0.0 { ilim = idx }
+        s.push('0' + l.to_u8())
+        if idx == ilim {
+            if u > 0.5 + eps { break } else if u < 0.5 - eps {
+                while rs.seq.last(s) == Option.Some('0') { let _ = s.try_pop() }
+                return .Some((s, k + 1))
+            }
+            if (rs.opt.unwrap(rs.seq.last(s)) - '0') & 1 == 1 { break }
+            while rs.seq.last(s) == Option.Some('0') { let _ = s.try_pop() }
+            return .Some((s, k + 1))
+        }
+        idx += 1
+        u *= 10.0
+    }
+    // bump_up
+    loop {
+        let last = rs.opt.unwrap(s.try_pop())
+        if last == '9' {
+            if s.is_empty() {
+                k += 1
+                s.push('1')
+                break
+            }
+        } else {
+            s.push(last + 1)
+            break
+        }
+    }
+    .Some((s, k + 1))
+}
+
+pub fn format_float(mut out: Vec<u8>, f: f64, flags: u32, width: i64, prec: i64) -> Result<(), FmtErr> {
+    let width = if flags & FWIDTH != 0 { width } else { 0 }
+    if !f.is_finite() {
+        let expr: [u8] = if f.is_nan() { b"NaN" } else { b"Inf" }
+        let sign: Option<u8> = if !f.is_nan() && f < 0.0 { .Some('-') } else if flags & FPLUS != 0 { .Some('+') } else if flags & FSPACE != 0 { .Some(' ') } else { .None }
+        let body: Vec<u8> = []
+        rs.bytes.extend_opt(mut body, sign)
+        rs.bytes.extend(mut body, expr)
+        let pad = width - body.len().to_i64()
+        if flags & FMINUS != 0 {
+            rs.bytes.extend(mut out, body)
+            (match fill(mut out, ' ', pad) { .Ok(t200_) => t200_, .Err(e_) => return .Err(e_) })
+        } else {
+            (match fill(mut out, ' ', pad) { .Ok(t201_) => t201_, .Err(e_) => return .Err(e_) })
+            rs.bytes.extend(mut out, body)
+        }
+        return .Ok(())
+    }
+    let prec = if flags & FPREC != 0 { prec } else { 6 }
+    let digits = std.bytes.of_str(fixed(f.abs(), prec.to_u64()))
+    if prec == 0 && flags & FSHARP != 0 { digits.push('.') }
+    let sign: Option<u8> = if rs.num.is_sign_negative(f) { .Some('-') } else if flags & FPLUS != 0 { .Some('+') } else if flags & FSPACE != 0 { .Some(' ') } else { .None }
+    let len = digits.len().to_i64() + (if sign.is_some() { 1i64 } else { 0i64 })
+    let pad = width - len
+    if flags & FMINUS != 0 {
+        rs.bytes.extend_opt(mut out, sign)
+        rs.bytes.extend(mut out, digits)
+        (match fill(mut out, ' ', pad) { .Ok(t202_) => t202_, .Err(e_) => return .Err(e_) })
+    } else if flags & FZERO != 0 {
+        rs.bytes.extend_opt(mut out, sign)
+        (match fill(mut out, '0', pad) { .Ok(t203_) => t203_, .Err(e_) => return .Err(e_) })
+        rs.bytes.extend(mut out, digits)
+    } else {
+        (match fill(mut out, ' ', pad) { .Ok(t204_) => t204_, .Err(e_) => return .Err(e_) })
+        rs.bytes.extend_opt(mut out, sign)
+        rs.bytes.extend(mut out, digits)
+    }
+    .Ok(())
+}
+
+pub fn digits_us_is_d(hex: bool, b: u8) -> bool {
+    if hex { rs.byte.is_ascii_hexdigit(b) } else { rs.byte.is_ascii_digit(b) }
+}
+
+pub fn ldexp_p2(e: i64) -> f64 { f64.from_bits(((0x3ff + e).to_u64()) << 52) }
+
+pub fn kernel_complex_err(s: [u8]) -> Crash {
+    Crash.new("ArgumentError", "invalid value for convert(): ${std.text.from_utf8_lossy(inspect_str(s))}")
+}
+
+pub fn kernel_complex_unit(b: u8) -> bool {
+    match b {
+        'i' | 'I' | 'j' | 'J' => true
+        _ => false
+    }
+}
+
+pub fn kernel_complex_read(n: u64, s: [u8], mut i: u64) -> Option<Num> {
+    let neg: bool = false
+    if i < n && (s[i] == '+' || s[i] == '-') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    let (d, e) = (match digits_us(s, i, false) { .Some(t115_) => t115_, .None => return .None })
+    let text: str = (match rs.bytes.utf8(d) { .Some(t116_) => "${t116_}", .None => return .None })
+    i = e
+    let float: bool = false
+    if i < n && s[i] == '.' {
+        let (f, e) = (match digits_us(s, i + 1, false) { .Some(t117_) => t117_, .None => return .None })
+        text.push_scalar('.')
+        text.push((match rs.bytes.utf8(f) { .Some(t118_) => t118_, .None => return .None }))
+        i = e
+        float = true
+    }
+    if i < n && (s[i] == 'e' || s[i] == 'E') {
+        let j = i + 1
+        let t = "e".clone()
+        if j < n && (s[j] == '+' || s[j] == '-') {
+            t.push_scalar(s[j].to_u32())
+            j += 1
+        }
+        if digits_us(s, j, false) is .Some((d, e)) {
+            t.push((match rs.bytes.utf8(d) { .Some(t119_) => t119_, .None => return .None }))
+            text.push(t)
+            i = e
+            float = true
+        }
+    }
+    Option.Some(if float {
+        let v: f64 = (match rs.res.ok(rs.text.parse_f64(text)) { .Some(t120_) => t120_, .None => return .None })
+        Num.Float(if neg { -v } else { v })
+    } else {
+        let m = U.zero()
+        for b in rs.text.bytes(text) { m.mul_add(10, (b - '0').to_u32()) }
+        Num.Int(I.new(neg, move m))
+    })
+}
+
+pub fn kernel_complex_zero() -> Num { Num.Int(I.new(false, U.zero())) }
+
+pub fn plain_symbol_id(b: u8) -> bool { rs.byte.is_ascii_alphanumeric(b) || b == '_' || b >= 0x80 }
+
+pub fn enc_check_name(u: bool) -> view str { if u { "UTF-8" } else { "ASCII-8BIT" } }
+
+pub fn format_at(end: u64, f: [u8], p: u64) -> u8 { if p < end { f[p] } else { 0 } }

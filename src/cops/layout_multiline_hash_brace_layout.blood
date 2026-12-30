@@ -1,0 +1,172 @@
+namespace rn.cops.layout_multiline_hash_brace_layout
+
+pub const COP_NAME: str = "Layout/MultilineHashBraceLayout"
+
+/// The cop's `*_MESSAGE` constants.
+pub fn messages() -> rn.cops.mixins.multiline_literal_brace_layout.Messages from {} {
+    rn.cops.mixins.multiline_literal_brace_layout.Messages { same_line: "Closing hash brace must be on the same line as the last hash element when opening brace is on the same line as the first hash element.", new_line: "Closing hash brace must be on the line after the last hash element when opening brace is on a separate line from the first hash element.", always_new_line: "Closing hash brace must be on the line after the last hash element.", always_same_line: "Closing hash brace must be on the same line as the last hash element." }
+}
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutMultilineHashBraceLayout), notes: "0 diffs incl. -a/-A corrections: spec corpus (22 offenses), 5 repos default, 3 styles + Lint/HeredocMethodCallPosition on 3 repos (up to 24,972 offenses), edge cases (CRLF, BOM, tabs, heredocs, double splats, comments, nested, &., clobbering)" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct MultilineHashBraceLayout {
+
+}
+
+@derive(Copy)
+pub struct Settings {
+    style: rn.cops.mixins.multiline_literal_brace_layout.Style
+    /// `config.cop_enabled?('Lint/HeredocMethodCallPosition')`.
+    heredoc_method_call_position: bool
+}
+
+pub fn MultilineHashBraceLayout.name(self_: MultilineHashBraceLayout) -> str from {} { COP_NAME }
+
+pub fn MultilineHashBraceLayout.configure(self_: MultilineHashBraceLayout, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LayoutMultilineHashBraceLayoutSettings(Box.new(Settings { style: (match rn.cops.mixins.multiline_literal_brace_layout.Style.from_config(cop_config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) }), heredoc_method_call_position: config.cop_enabled_in_config("Lint/HeredocMethodCallPosition") })))
+}
+
+pub fn MultilineHashBraceLayout.native_autocorrect(self_: MultilineHashBraceLayout) -> bool { true }
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let c: Collector = Collector { hashes: [], subtree_end: [], relations: Map.new() }
+    c.collect(file.nodes())
+    let layout = rn.cops.mixins.multiline_literal_brace_layout.BraceLayout.new(file, COP_NAME, self_.style, messages(), self_.heredoc_method_call_position)
+    // on_hash
+    let offenses: Vec<rn.offense.Offense> = []
+    for i in 0..c.hashes.len() {
+        let nested = c.hashes[i + 1..c.subtree_end[i]]
+        let .Some(o) = layout.check_brace_layout(c.hashes[i], nested) else { continue }
+        // A correction that clobbers an earlier one raises in
+        // `add_offense`; upstream reports it at the `on_hash` node.
+        o.visited_at = Option.Some(c.hashes[i].begin)
+        offenses.push(move o)
+    }
+    offenses
+}
+
+/// `chained?` / `argument?` of a hash, keyed by its range.
+@derive(Copy, Default)
+pub struct Relation {
+    chained: bool
+    argument: bool
+}
+
+/// Every braced hash in the file, in pre-order.
+pub struct Collector {
+    hashes: Vec<rn.cops.mixins.multiline_literal_brace_layout.Literal>
+    /// For each hash, the index after its last nested hash.
+    subtree_end: Vec<u64>
+    relations: Map<(u64, u64), Relation>
+}
+
+pub fn range(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+/// The node is the receiver of a `send`/`csend` (`chained?`).
+pub fn Collector.receiver(mut self_: Collector, node: Option<prism.Node>) {
+    if node is .Some(n) && n.as_hash_node().is_some() {
+        let rel = self_.relations.lookup(range(n)) ?? Relation.default()
+        rel.chained = true
+        self_.relations.insert(range(n), rel)
+    }
+}
+
+/// The nodes are the arguments of a `send` (`argument?`).
+pub fn Collector.arguments(mut self_: Collector, args: Option<prism.ArgumentsNode>) {
+    let .Some(args) = args else { return }
+    for n in args.arguments().iter() {
+        if n.as_hash_node().is_some() {
+            let rel = self_.relations.lookup(range(n)) ?? Relation.default()
+            rel.argument = true
+            self_.relations.insert(range(n), rel)
+        }
+    }
+}
+
+/// The callbacks, in walk order.
+pub fn Collector.collect(mut self_: Collector, nodes: rn.cops.nodes.NodeIndex) {
+    let hash_ids = nodes.ids_of(prism.Kind.HashNode)
+    for id in nodes.ids_of_any([prism.Kind.HashNode, prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallTargetNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.IndexTargetNode]) {
+        let node = nodes.node(id)
+        match nodes.kind(id) {
+            prism.Kind.HashNode => {
+                self_.on_hash(rs.opt.unwrap(node.as_hash_node()))
+                // The index after its last nested hash.
+                let end = nodes.subtree(id).end
+                let i = self_.hashes.len() - 1
+                self_.subtree_end[i] = rs.seq.partition_point(hash_ids, { h => h < end })
+            }
+            prism.Kind.CallNode => {
+                // `match_with_lvasgn`: its `=~` call is no `send` in
+                // Parser, so its operands are neither receivers nor
+                // arguments.
+                if (match nodes.parent(id) { .Some(p) => Option.Some(nodes.kind(p)), .None => Option<prism.Kind>.None }) == Option.Some(prism.Kind.MatchWriteNode) { continue }
+                let node = rs.opt.unwrap(node.as_call_node())
+                self_.receiver(node.receiver())
+                if !node.is_safe_navigation() { self_.arguments(node.arguments()) }
+            }
+            prism.Kind.CallOperatorWriteNode => {
+                self_.receiver(rs.opt.unwrap(node.as_call_operator_write_node()).receiver())
+            }
+            prism.Kind.CallOrWriteNode => {
+                self_.receiver(rs.opt.unwrap(node.as_call_or_write_node()).receiver())
+            }
+            prism.Kind.CallAndWriteNode => {
+                self_.receiver(rs.opt.unwrap(node.as_call_and_write_node()).receiver())
+            }
+            prism.Kind.CallTargetNode => {
+                self_.receiver(Option.Some(rs.opt.unwrap(node.as_call_target_node()).receiver()))
+            }
+            prism.Kind.IndexOperatorWriteNode => {
+                let node = rs.opt.unwrap(node.as_index_operator_write_node())
+                self_.receiver(node.receiver())
+                if !node.is_safe_navigation() { self_.arguments(node.arguments()) }
+            }
+            prism.Kind.IndexOrWriteNode => {
+                let node = rs.opt.unwrap(node.as_index_or_write_node())
+                self_.receiver(node.receiver())
+                if !node.is_safe_navigation() { self_.arguments(node.arguments()) }
+            }
+            prism.Kind.IndexAndWriteNode => {
+                let node = rs.opt.unwrap(node.as_index_and_write_node())
+                self_.receiver(node.receiver())
+                if !node.is_safe_navigation() { self_.arguments(node.arguments()) }
+            }
+            prism.Kind.IndexTargetNode => {
+                let node = rs.opt.unwrap(node.as_index_target_node())
+                self_.receiver(Option.Some(node.receiver()))
+                self_.arguments(node.arguments())
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn Collector.on_hash(mut self_: Collector, node: prism.HashNode) {
+    let loc = node.location()
+    let (begin, end) = (loc.start(), loc.end())
+    let rel = (self_.relations.remove((begin, end)) ?? Relation.default())
+    // `node.children`: the pairs and double splats.
+    let children = ({
+        let o8_: Vec<rn.cops.mixins.multiline_literal_brace_layout.Element> = []
+        for e in node.elements().iter() {
+            let x7_ = ({
+                let (b, e2) = range(e)
+                rn.cops.mixins.multiline_literal_brace_layout.Element { begin: b, end: e2, node: e }
+            })
+            o8_.push(x7_)
+        }
+        o8_
+    })
+    let i = self_.hashes.len()
+    self_.hashes.push(rn.cops.mixins.multiline_literal_brace_layout.Literal { begin, end, open: Option.Some(on_hash_loc_range(node.opening_loc())), close: Option.Some(on_hash_loc_range(node.closing_loc())), children, descendants: [], chained: rel.chained, argument: rel.argument, heredoc_argument_method_chain: Option<(u64, u64)>.None })
+    self_.subtree_end.push(i + 1)
+}
+
+pub fn on_hash_loc_range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }

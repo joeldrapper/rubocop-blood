@@ -1,0 +1,229 @@
+namespace rn.cops.style_redundant_regexp_escape.regexp_source
+
+/// Parser's buffer source (CRLF as LF, transcoded to UTF-8), with a map
+/// of each of its bytes back to the raw source.
+pub struct Buffer {
+    /// The raw source, which is the buffer unless `map` is set.
+    raw: [u8]
+    /// The buffer when it differs from `raw` ([Buffer.text]).
+    own: Vec<u8>
+    /// `text` byte -> raw byte (one more entry for the end); `None` when
+    /// they are the same.
+    map: Option<Vec<u32>>
+    /// Binary sources count characters as bytes.
+    binary: bool
+}
+
+pub fn Buffer.new(source: rn.source.SourceFile) -> Buffer {
+    let binary = source.encoding().is_binary()
+    match source.buffer_source() {
+        .Some((own, map)) => Buffer { raw: source.raw, own, map: Option<Vec<u32>>.Some(move map), binary }
+        .None => Buffer { raw: source.raw, own: Vec.new(), map: Option<Vec<u32>>.None, binary }
+    }
+}
+
+pub fn Buffer.text(self_: Buffer) -> [u8] {
+    if self_.map.is_some() { self_.own[..] } else { self_.raw }
+}
+
+/// Buffer offset of the raw offset `raw` (the first buffer byte at or
+/// after it).
+pub fn Buffer.of_raw(self_: Buffer, raw: u64) -> u64 {
+    match self_.map {
+        .None => raw
+        .Some(m) => rs.seq.partition_point(m, { r => (r.to_u64()) < raw })
+    }
+}
+
+/// Raw offset of the buffer offset `b`.
+pub fn Buffer.to_raw(self_: Buffer, b: u64) -> u64 {
+    match self_.map {
+        .None => b
+        .Some(m) => m[std.num.min(b, m.len() - 1)].to_u64()
+    }
+}
+
+/// Byte length of the buffer character at `b` (at least 1).
+pub fn Buffer.char_len(self_: Buffer, b: u64) -> u64 {
+    if self_.binary { return 1 }
+    (rn.cops.style_redundant_regexp_escape.regexp_tree.utf8_len(self_.text(), b) ?? 1)
+}
+
+/// The buffer character at `b`, as Ruby's `String#[]` gives it.
+pub fn Buffer.char(self_: Buffer, b: u64) -> Option<u32> {
+    if self_.binary {
+        return (match (match rs.seq.get(self_.text(), b) { .Some(c) => Option.Some(c.to_u32()), .None => Option<u32>.None }) { .Some(x1_) if (match x1_ { x0_ => rs.char.is_ascii(x0_) }) => Option.Some(x1_), _ => Option<u32>.None })
+    }
+    rn.cops.style_redundant_regexp_escape.regexp_tree.char_at(self_.text(), b)
+}
+
+/// The buffer offset `n` characters after `b`.
+pub fn Buffer.advance(self_: Buffer, b: u64, n: u64) -> u64 {
+    let b = b
+    for _ in 0..n {
+        if b >= self_.text().len() { return b + 1 }
+        b += self_.char_len(b)
+    }
+    b
+}
+
+/// One regexp literal.
+pub struct Regexp {
+    /// `with_interpolations_blanked`: what regexp_parser parses.
+    text: Vec<u8>
+    /// The regopt flags (Prism's closing without its delimiter).
+    flags: Vec<u8>
+    /// Buffer offsets of `loc.begin.end_pos` and `loc.end.begin_pos`.
+    content_begin: u64
+    content_end: u64
+    /// The last byte of `loc.begin` and the first of `loc.end`.
+    open_delim: u8
+    close_delim: u8
+    /// The last [`Regexp::pos`] answer, (index, buffer offset), so that
+    /// increasing indexes cost linear time overall.
+    cursor: std.cell.Cell<(u64, u64)>
+}
+
+/// A regexp without interpolation.
+pub fn Regexp.literal(buf: Buffer, open: prism.Location, content: prism.Location, close: prism.Location) -> Regexp {
+    let text: Vec<u8> = []
+    let cb = buf.of_raw(content.start())
+    let ce = buf.of_raw(content.end())
+    push_str_parts(mut text, buf.text()[cb..ce])
+    Regexp.new(buf, open, close, move text)
+}
+
+/// A regexp with `#{}` or `#@var` parts.
+pub fn Regexp.interpolated(buf: Buffer, open: prism.Location, move parts: Vec<prism.Node>, close: prism.Location) -> Regexp {
+    let text: Vec<u8> = []
+    for part in parts {
+        if part.as_embedded_variable_node() is .Some(v) {
+            let l = v.variable().location()
+            let (b, e) = (buf.of_raw(l.start()), buf.of_raw(l.end()))
+            rs.bytes.extend(mut text, buf.text()[b..e])
+        } else if part.as_embedded_statements_node().is_some() {
+            let l = part.location()
+            let (b, e) = (buf.of_raw(l.start()), buf.of_raw(l.end()))
+            while b < e {
+                text.push(' ')
+                b += buf.char_len(b)
+            }
+        } else {
+            let l = part.location()
+            let (b, e) = (buf.of_raw(l.start()), buf.of_raw(l.end()))
+            push_str_parts(mut text, buf.text()[b..e])
+        }
+    }
+    Regexp.new(buf, open, close, move text)
+}
+
+pub fn Regexp.new(buf: Buffer, open: prism.Location, close: prism.Location, move text: Vec<u8>) -> Regexp {
+    let ob = open.as_slice()
+    let cl = close.as_slice()
+    Regexp { text, flags: (rs.bytes.slice(cl, 1, cl.len()) ?? b"").to_vec(), content_begin: buf.of_raw(open.end()), content_end: buf.of_raw(close.start()), open_delim: (rs.seq.last(ob) ?? '/'), close_delim: (rs.seq.first(cl) ?? '/'), cursor: std.cell.Cell.new((0, buf.of_raw(open.end()))) }
+}
+
+/// `RegexpNode#options`: `None` where `OPTIONS.fetch` raises (the
+/// `e`/`s` encoding flags), else whether `x` is on.
+pub fn Regexp.extended(self_: Regexp) -> Option<bool> {
+    if self_.flags.any({ f => !rs.seq.contains(b"ximnuo", f) }) { return .None }
+    .Some(self_.flags.contains('x'))
+}
+
+/// `node.parsed_tree`.
+pub fn Regexp.parse(self_: Regexp) -> Option<rn.cops.style_redundant_regexp_escape.regexp_tree.Tree> {
+    rn.cops.style_redundant_regexp_escape.regexp_tree.parse(self_.text, (match self_.extended() { .Some(t4_) => t4_, .None => return .None }))
+}
+
+/// `contents_range(node).source`, as characters.
+pub fn Regexp.content_chars(self_: Regexp, buf: Buffer) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let b = self_.content_begin
+    while b < self_.content_end {
+        out.push((buf.char(b) ?? '\u{FFFD}'))
+        b += buf.char_len(b)
+    }
+    out
+}
+
+/// `node.delimiters` as characters.
+pub fn Regexp.delimiters(self_: Regexp, _buf: Buffer) -> (Option<u32>, Option<u32>) {
+    (delimiters_c(self_.open_delim), delimiters_c(self_.close_delim))
+}
+
+/// The buffer offset `index` characters after `loc.begin.end_pos`
+/// (`buf.advance(content_begin, index)`), resuming from the previous
+/// answer when `index` is not smaller.
+pub fn Regexp.pos(self_: Regexp, buf: Buffer, index: u64) -> u64 {
+    let (ci, cb) = self_.cursor.get()
+    let (ci, cb) = if index >= ci { (ci, cb) } else { (0u64, self_.content_begin) }
+    let b = buf.advance(cb, index - ci)
+    if b <= buf.text().len() { self_.cursor.set((index, b)) }
+    b
+}
+
+/// The raw range of the `len` characters `index` characters into the
+/// contents (`loc.begin.end_pos + index`), as (begin, end).
+pub fn Regexp.char_range(self_: Regexp, buf: Buffer, index: u64, len: u64) -> Option<(u64, u64)> {
+    let b = self_.pos(buf, index)
+    let e = buf.advance(b, len)
+    if e > buf.text().len() { return .None }
+    .Some((buf.to_raw(b), buf.to_raw(e)))
+}
+
+/// `escape_range_at_index`, with the end of its first character:
+/// (begin, after the first character, end) as raw offsets.
+pub fn Regexp.escape_range(self_: Regexp, buf: Buffer, index: u64) -> Option<(u64, u64, u64)> {
+    let b = self_.pos(buf, index)
+    let m = buf.advance(b, 1)
+    let e = buf.advance(m, 1)
+    if e > buf.text().len() { return .None }
+    .Some((buf.to_raw(b), buf.to_raw(m), buf.to_raw(e)))
+}
+
+/// Appends a literal part's source as Parser's `str` children: split
+/// after each unescaped newline, dropping a piece made only of
+/// `\`-newline continuations (its value is empty).
+pub fn push_str_parts(mut text: Vec<u8>, src: [u8]) {
+    let start: u64 = 0
+    let i: u64 = 0
+    let only_cont: bool = true
+    while i < src.len() {
+        if src[i] == '\\' && i + 1 < src.len() {
+            if src[i + 1] != '\n' { only_cont = false }
+            i += 2
+            continue
+        }
+        only_cont = false
+        if src[i] == '\n' {
+            rs.bytes.extend(mut text, src[start..=i])
+            start = i + 1
+            only_cont = true
+        }
+        i += 1
+    }
+    if start < src.len() && !only_cont { rs.bytes.extend(mut text, src[start..]) }
+}
+
+/// Ruby's `/[[:alnum:]]/` on a UTF-8 character: Alphabetic or `Nd`.
+pub fn is_alnum(c: u32) -> bool {
+    if rs.char.is_ascii(c) { return rs.char.is_ascii_alphanumeric(c) }
+    if rs.char.is_alphabetic(c) { return true }
+    let u = c
+    ({
+        let o6_ = false
+        for x5_ in ND {
+            let (a, b) = x5_
+            if ((u >= a && u <= b)) {
+                o6_ = true
+                break
+            }
+        }
+        o6_
+    })
+}
+
+/// Unicode `Nd` ranges (Ruby 3.3's Onigmo tables).
+pub const ND: [(u32, u32); 64] = [(0x30, 0x39), (0x660, 0x669), (0x6F0, 0x6F9), (0x7C0, 0x7C9), (0x966, 0x96F), (0x9E6, 0x9EF), (0xA66, 0xA6F), (0xAE6, 0xAEF), (0xB66, 0xB6F), (0xBE6, 0xBEF), (0xC66, 0xC6F), (0xCE6, 0xCEF), (0xD66, 0xD6F), (0xDE6, 0xDEF), (0xE50, 0xE59), (0xED0, 0xED9), (0xF20, 0xF29), (0x1040, 0x1049), (0x1090, 0x1099), (0x17E0, 0x17E9), (0x1810, 0x1819), (0x1946, 0x194F), (0x19D0, 0x19D9), (0x1A80, 0x1A89), (0x1A90, 0x1A99), (0x1B50, 0x1B59), (0x1BB0, 0x1BB9), (0x1C40, 0x1C49), (0x1C50, 0x1C59), (0xA620, 0xA629), (0xA8D0, 0xA8D9), (0xA900, 0xA909), (0xA9D0, 0xA9D9), (0xA9F0, 0xA9F9), (0xAA50, 0xAA59), (0xABF0, 0xABF9), (0xFF10, 0xFF19), (0x104A0, 0x104A9), (0x10D30, 0x10D39), (0x11066, 0x1106F), (0x110F0, 0x110F9), (0x11136, 0x1113F), (0x111D0, 0x111D9), (0x112F0, 0x112F9), (0x11450, 0x11459), (0x114D0, 0x114D9), (0x11650, 0x11659), (0x116C0, 0x116C9), (0x11730, 0x11739), (0x118E0, 0x118E9), (0x11950, 0x11959), (0x11C50, 0x11C59), (0x11D50, 0x11D59), (0x11DA0, 0x11DA9), (0x11F50, 0x11F59), (0x16A60, 0x16A69), (0x16AC0, 0x16AC9), (0x16B50, 0x16B59), (0x1D7CE, 0x1D7FF), (0x1E140, 0x1E149), (0x1E2F0, 0x1E2F9), (0x1E4F0, 0x1E4F9), (0x1E950, 0x1E959), (0x1FBF0, 0x1FBF9)]
+
+pub fn delimiters_c(b: u8) -> Option<u32> { (if rs.byte.is_ascii(b) { Option.Some(b.to_u32()) } else { Option<u32>.None }) }

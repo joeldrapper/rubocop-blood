@@ -1,0 +1,329 @@
+namespace rn.cops.layout_first_hash_element_indentation
+
+pub const COP_NAME: str = "Layout/FirstHashElementIndentation"
+
+@derive(Copy)
+pub struct FirstHashElementIndentation {
+
+}
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutFirstHashElementIndentation), notes: "Verified: 0 diffs incl. edits on spec corpus (g01-g24, 45 offenses, default+3.4, plain/-a/-A), 117-run edge matrix, all 10 corpus variants plain and -A" }
+
+@derive(Copy)
+pub struct Settings {
+    style: rn.cops.mixins.multiline_element_indentation.Style
+    /// `configured_indentation_width`.
+    width: i64
+    /// `enforce_first_argument_with_fixed_indentation?`.
+    fixed_arguments: bool
+    /// `Layout/HashAlignment` `EnforcedColonStyle == 'separator'`.
+    colon_separator: bool
+    /// `Layout/HashAlignment` `EnforcedHashRocketStyle == 'separator'`.
+    rocket_separator: bool
+    indentation: rn.cops.util.alignment_corrector.Indentation
+}
+
+pub fn is_str(v: Option<view rn.config.value.Value>, s: str) -> bool {
+    match v {
+        .Some(rn.config.value.Value.Str(x)) if (x == s) => true
+        _ => false
+    }
+}
+
+pub fn FirstHashElementIndentation.name(self_: FirstHashElementIndentation) -> str from {} { COP_NAME }
+
+pub fn FirstHashElementIndentation.native_autocorrect(self_: FirstHashElementIndentation) -> bool { true }
+
+pub fn FirstHashElementIndentation.configure(self_: FirstHashElementIndentation, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.get("EnforcedStyle") {
+        .Some(rn.config.value.Value.Str(s)) if s == "special_inside_parentheses" => {
+            rn.cops.mixins.multiline_element_indentation.Style.SpecialInsideParentheses
+        }
+        .Some(rn.config.value.Value.Str(s)) if s == "consistent" => rn.cops.mixins.multiline_element_indentation.Style.Consistent
+        .Some(rn.config.value.Value.Str(s)) if s == "align_braces" => rn.cops.mixins.multiline_element_indentation.Style.AlignBrackets
+        other => return .Err("unsupported EnforcedStyle ${rs.debug_any(other)}")
+    }
+    let width = (match rn.cops.mixins.multiline_element_indentation.configured_indentation_width(cop_config, config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    // `config.for_enabled_cop('Layout/ArgumentAlignment')['EnforcedStyle']`.
+    let fixed_arguments = config.cop_enabled_in_config("Layout/ArgumentAlignment") && is_str((match config.for_cop("Layout/ArgumentAlignment") { .Some(c) => c.get("EnforcedStyle"), .None => Option<view rn.config.value.Value>.None }), "with_fixed_indentation")
+    let ha = config.for_cop("Layout/HashAlignment")
+    let using_tabs = is_str((match config.for_cop("Layout/IndentationStyle") { .Some(c) => c.get("EnforcedStyle"), .None => Option<view rn.config.value.Value>.None }), "tabs")
+    .Ok(rn.cops.ConfiguredCop.LayoutFirstHashElementIndentationSettings(Box.new(Settings { style, width, fixed_arguments, colon_separator: configure_separator(ha, "EnforcedColonStyle"), rocket_separator: configure_separator(ha, "EnforcedHashRocketStyle"), indentation: rn.cops.util.alignment_corrector.Indentation { using_tabs, width: 2 } })))
+}
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { parents: rn.cops.mixins.multiline_element_indentation.parent_pairs(file.source, file.parse, rn.cops.mixins.multiline_element_indentation.Literal.Hash), strings: rn.cops.util.alignment_corrector.StringRanges.new(file.source.raw, file.parse), ignored: Set.new(), offenses: [], seen: Set.new() }, CheckerCx { cfg: self_, file })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.HashNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(call) { v.on_send(v_cx, call) } else if node.as_hash_node() is .Some(hash) {
+            // `on_hash`: a Prism hash always has its braces.
+            v.check(v_cx, hash, Option<u64>.None)
+        }
+    }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Settings
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    parents: Map<u64, rn.cops.mixins.multiline_element_indentation.ParentPair>
+    strings: rn.cops.util.alignment_corrector.StringRanges
+    /// `ignored_nodes` (hash starts).
+    ignored: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+    /// `current_offense_locations`.
+    seen: Set<(u64, u64)>
+}
+
+/// One `pair` as the cop reads it.
+@derive(Copy)
+pub struct Pair {
+    begin: u64
+    end: u64
+    key_begin: u64
+    /// The key's Parser range end (a label's colon is not part of it).
+    key_end: u64
+    value_begin: u64
+    /// `loc.operator.is?('=>')`.
+    hash_rocket: bool
+}
+
+pub fn pair_of(node: prism.Node) -> Option<Pair> {
+    let a = (match node.as_assoc_node() { .Some(t1_) => t1_, .None => return .None })
+    let loc = a.location()
+    let key = a.key().location()
+    let hash_rocket = (match a.operator_loc() { .Some(o) => o.as_slice() == b"=>", .None => false })
+    let key_end = key.end()
+    // `a: 1` and `"a": 1`: Prism's key holds the colon, Parser's does not.
+    if !hash_rocket && key_end > key.start() { key_end -= 1 }
+    .Some(Pair { begin: loc.start(), end: loc.end(), key_begin: key.start(), key_end, value_begin: a.value().location().start(), hash_rocket })
+}
+
+pub fn Checker.src(self_: Checker, self__cx: CheckerCx) -> view rn.source.SourceFile { self__cx.file.source }
+
+pub fn Checker.line(self_: Checker, self__cx: CheckerCx, byte: u64) -> u64 { rn.cops.util.line0(self_.src(self__cx), byte) }
+
+/// `on_send`.
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) {
+    if self__cx.cfg.fixed_arguments { return }
+    let .Some((paren, hashes)) = rn.cops.mixins.multiline_element_indentation.each_argument_node(self_.src(self__cx), call, rn.cops.mixins.multiline_element_indentation.Literal.Hash) else { return }
+    for h in hashes {
+        let hash = rs.opt.unwrap(h.as_hash_node())
+        self_.check(self__cx, hash, Option.Some(paren))
+        let _ = self_.ignored.insert(hash.location().start())
+    }
+}
+
+pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, hash: prism.HashNode, left_paren: Option<u64>) {
+    let start = hash.location().start()
+    if self_.ignored.contains(start) { return }
+    let left_brace = hash.opening_loc().start()
+    let elements: Vec<prism.Node> = ({
+        let o3_: Vec<prism.Node> = []
+        for x2_ in hash.elements().iter() { o3_.push(x2_) }
+        o3_
+    })
+    let first_pair = ({
+        let o5_: Option<Pair> = .None
+        for x4_ in elements {
+            let x6_ = x4_
+            o5_ = pair_of(x6_)
+            if o5_.is_some() { break }
+        }
+        o5_
+    })
+    if first_pair is .Some(fp) {
+        if self_.line(self__cx, fp.begin) == self_.line(self__cx, left_brace) { return }
+        self_.check_first_pair(self__cx, start, elements, fp, left_brace, left_paren)
+    }
+    let right_brace = hash.closing_loc().start()
+    self_.check_right_brace(self__cx, start, right_brace, first_pair.is_some(), left_brace, left_paren)
+}
+
+pub fn Checker.check_first_pair(mut self_: Checker, self__cx: CheckerCx, hash_start: u64, elements: [prism.Node], first_pair: Pair, left_brace: u64, left_paren: Option<u64>) {
+    if !rn.cops.util.begins_its_line(self_.src(self__cx), first_pair.begin) { return }
+    let offset = if self_.separator_aligned(self__cx, elements, first_pair) { self_.longest_key_offset(self__cx, elements) } else { 0 }
+    let (delta, ty) = rn.cops.mixins.multiline_element_indentation.check_first(self_.src(self__cx), self__cx.cfg.style, self__cx.cfg.width, first_pair.begin, left_brace, self_.parents.get_cloned(hash_start), left_paren, offset)
+    if delta == 0 { return }
+    let message = "Use ${self__cx.cfg.width} spaces for indentation in a hash, relative to ${base_description(ty)}."
+    let (begin, end) = (first_pair.begin, first_pair.end)
+    if !self_.seen.insert((begin, end)) { return }
+    // `autocorrect`: the whole pair, or only its first line when the
+    // value starts on a later line than the key.
+    let correction = if self_.line(self__cx, first_pair.value_begin) <= self_.line(self__cx, first_pair.key_begin) { self_.correct(self__cx, begin, end, delta, false) } else {
+        let line_begin = rn.cops.util.line_start_of(self_.src(self__cx), begin)
+        let line_end = rn.cops.util.line_end_of(self_.src(self__cx).raw, line_begin)
+        self_.correct(self__cx, line_begin, line_end, delta, true)
+    }
+    self_.push(self__cx, begin, end, move message, move correction)
+}
+
+/// `separator_aligned?(hash_node, first_pair)`.
+pub fn Checker.separator_aligned(self_: Checker, self__cx: CheckerCx, elements: [prism.Node], first_pair: Pair) -> bool {
+    let separator = if first_pair.hash_rocket { self__cx.cfg.rocket_separator } else { self__cx.cfg.colon_separator }
+    separator && self_.checkable_layout(self__cx, elements)
+}
+
+/// `ValueAlignment#checkable_layout?`.
+pub fn Checker.checkable_layout(self_: Checker, self__cx: CheckerCx, elements: [prism.Node]) -> bool {
+    let src = self_.src(self__cx)
+    let pairs: Vec<Pair> = ({
+        let o8_: Vec<Pair> = []
+        for x9_ in elements {
+            let .Some(x7_) = pair_of(x9_) else { continue }
+            o8_.push(x7_)
+        }
+        o8_
+    })
+    // `pairs_on_same_line?` (`HashElementNode#same_line?`).
+    let same_line = ({
+        let o11_ = false
+        for x10_ in rs.seq.windows(pairs, 2) {
+            let w = x10_
+            if (({
+                checkable_layout_last_line(src, w[0].end) == checkable_layout_first_line(src, w[1].begin) || checkable_layout_first_line(src, w[0].begin) == checkable_layout_last_line(src, w[1].end)
+            })) {
+                o11_ = true
+                break
+            }
+        }
+        o11_
+    })
+    if same_line { return false }
+    // `mixed_delimiters?`.
+    if pairs.any({ p => p.hash_rocket }) && pairs.any({ p => !p.hash_rocket }) { return false }
+    // `alignable_values?`.
+    let first = pairs[0]
+    if rs.seq.last(src.raw[first.begin..first.end]) == Option.Some(':') { return false }
+    if pairs.any({ p => checkable_layout_last_line(src, p.key_end) != checkable_layout_first_line(src, p.value_begin) }) { return false }
+    // `pair_after_kwsplat_on_same_line?`.
+    !({
+        let o19_ = false
+        for x18_ in rs.seq.windows(elements, 2) {
+            let w = x18_
+            if (({
+                let cur = w[1].location()
+                w[1].as_assoc_node().is_some() && cur.start() != first.begin && checkable_layout_last_line(src, w[0].location().end()) == checkable_layout_first_line(src, cur.start())
+            })) {
+                o19_ = true
+                break
+            }
+        }
+        o19_
+    })
+}
+
+/// `check_based_on_longest_key`'s offset.
+pub fn Checker.longest_key_offset(self_: Checker, self__cx: CheckerCx, elements: [prism.Node]) -> i64 {
+    let src = self_.src(self__cx)
+    let idx = src.line_index()
+    let keys: Vec<(bool, i64)> = ({
+        let o21_: Vec<(bool, i64)> = []
+        for x22_ in elements {
+            let .Some(p) = pair_of(x22_) else { continue }
+            let x20_ = ({
+                let single = rn.cops.util.line0(src, p.key_begin) == rn.cops.util.line0(src, p.key_end)
+                let len = (idx.char_offset(p.key_end) - idx.char_offset(p.key_begin)).to_i64()
+                (single, len)
+            })
+            o21_.push(x20_)
+        }
+        o21_
+    })
+    let (first_single, first_len) = keys[0]
+    if !first_single { return 0 }
+    let max = (rs.seq.max(({
+        let o25_: Vec<i64> = []
+        for q27_ in keys {
+            let k = q27_
+            if !(k.0) { continue }
+            let k = q27_
+            let x26_ = k.1
+            o25_.push(x26_)
+        }
+        o25_
+    })) ?? 0)
+    max - first_len
+}
+
+pub fn Checker.check_right_brace(mut self_: Checker, self__cx: CheckerCx, hash_start: u64, right_brace: u64, has_first: bool, left_brace: u64, left_paren: Option<u64>) {
+    // A right brace on the line of the last value is accepted.
+    let start = rn.cops.util.line_start_of(self_.src(self__cx), right_brace)
+    if ({
+        let o29_ = false
+        for x28_ in self_.src(self__cx).raw[start..right_brace] {
+            let b = x28_
+            if (!rn.cops.util.is_space(b)) {
+                o29_ = true
+                break
+            }
+        }
+        o29_
+    }) { return }
+    let (expected, ty) = rn.cops.mixins.multiline_element_indentation.indent_base(self_.src(self__cx), self__cx.cfg.style, left_brace, has_first, self_.parents.get_cloned(hash_start), left_paren)
+    let delta = expected - rn.cops.util.column(self_.src(self__cx), right_brace).to_i64()
+    if delta == 0 { return }
+    let (begin, end) = (right_brace, right_brace + 1)
+    if !self_.seen.insert((begin, end)) { return }
+    let correction = self_.correct(self__cx, begin, end, delta, true)
+    self_.push(self__cx, begin, end, message_for_right_brace(ty).clone(), move correction)
+}
+
+/// `AlignmentCorrector.correct(corrector, processed_source, line_range,
+/// @column_delta)`, as edits and as upstream's corrector calls. For a
+/// `Parser::Source.Range` (`range`: the right brace, or a pair's first
+/// line) the taboo ranges are those of every string in the file.
+pub fn Checker.correct(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, delta: i64, range: bool) -> (Vec<rn.offense.Edit>, Option<rn.corrector.Corrector>) {
+    let src = self_.src(self__cx).raw
+    let ind = self__cx.cfg.indentation
+    if range {
+        (rn.cops.util.alignment_corrector.correct_range(src, self_.strings, begin, end, delta, false, ind), rn.cops.util.alignment_corrector.corrector(src, { c => ({
+            rn.cops.util.alignment_corrector.correct_range_into(mut c, src, self_.strings, begin, end, delta, false, ind)
+        }) }))
+    } else {
+        (rn.cops.util.alignment_corrector.correct(src, self_.strings, begin, end, delta, false, ind), rn.cops.util.alignment_corrector.corrector(src, { c => ({
+            rn.cops.util.alignment_corrector.correct_into(mut c, src, self_.strings, begin, end, delta, false, ind)
+        }) }))
+    }
+}
+
+pub fn Checker.push(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, move message: str, move a30_: (Vec<rn.offense.Edit>, Option<rn.corrector.Corrector>)) {
+    let (edits, corrector) = a30_
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: !edits.is_empty(), edits, corrector, ..rn.offense.Offense.default() })
+}
+
+/// `base_description(indent_base_type)`.
+pub fn base_description(ty: rn.cops.mixins.multiline_element_indentation.IndentBase) -> str from {} {
+    match ty {
+        rn.cops.mixins.multiline_element_indentation.IndentBase.LeftBraceOrBracket => "the position of the opening brace"
+        rn.cops.mixins.multiline_element_indentation.IndentBase.FirstColumnAfterLeftParenthesis => { "the first position after the preceding left parenthesis" }
+        rn.cops.mixins.multiline_element_indentation.IndentBase.ParentHashKey => "the parent hash key"
+        rn.cops.mixins.multiline_element_indentation.IndentBase.StartOfLine => "the start of the line where the left curly brace is"
+    }
+}
+
+/// `message_for_right_brace(indent_base_type)`.
+pub fn message_for_right_brace(ty: rn.cops.mixins.multiline_element_indentation.IndentBase) -> str from {} {
+    match ty {
+        rn.cops.mixins.multiline_element_indentation.IndentBase.LeftBraceOrBracket => "Indent the right brace the same as the left brace."
+        rn.cops.mixins.multiline_element_indentation.IndentBase.FirstColumnAfterLeftParenthesis => {
+            "Indent the right brace the same as the first position after the preceding left parenthesis."
+        }
+        rn.cops.mixins.multiline_element_indentation.IndentBase.ParentHashKey => "Indent the right brace the same as the parent hash key."
+        rn.cops.mixins.multiline_element_indentation.IndentBase.StartOfLine => {
+            "Indent the right brace the same as the start of the line where the left brace is."
+        }
+    }
+}
+
+pub fn configure_separator(ha: Option<view rn.config.config.CopConfig>, key: str) -> bool { is_str((match ha { .Some(c) => c.get(key), .None => Option<view rn.config.value.Value>.None }), "separator") }
+
+pub fn checkable_layout_first_line(src: rn.source.SourceFile, b: u64) -> u64 { rn.cops.util.line0(src, b) }
+
+pub fn checkable_layout_last_line(src: rn.source.SourceFile, e: u64) -> u64 { rn.cops.util.line0(src, e) }

@@ -1,0 +1,101 @@
+namespace rn.cops.style_sole_nested_conditional
+
+priv fn run_with(src: str, allow_modifier: bool, enabled: Option<rn.cops.FileContext>) -> Vec<(str, Vec<(u64, u64, Vec<u8>)>)> needs { prism.C, rx.Cache, std.sys.Env } {
+    let parse = prism.parse_latest(src)
+    let opts = Options { allow_modifier, parser_gem: false }
+    let root = parse.node()
+    let nodes = rn.cops.nodes.NodeIndex.build(root)
+    ({
+        let o1_: Vec<(str, Vec<(u64, u64, Vec<u8>)>)> = []
+        for o in move check(src, parse, nodes, opts, enabled, .None) {
+            let x0_ = ({
+                let edits = ((match o.corrector { .Some(c) => Option<Vec<(u64, u64, Vec<u8>)>>.Some(c.as_replacements()), .None => Option<Vec<(u64, u64, Vec<u8>)>>.None }) ?? [])
+                assert (o.correctable) == (!edits.is_empty())
+                (src[o.begin..o.end].clone(), edits)
+            })
+            o1_.push(x0_)
+        }
+        o1_
+    })
+}
+
+priv fn run(src: str, allow_modifier: bool) -> Vec<(str, Vec<(u64, u64, Vec<u8>)>)> needs { prism.C, rx.Cache, std.sys.Env } {
+    run_with(src, allow_modifier, .None)
+}
+
+priv fn corrected(src: str) -> str needs { prism.C, rx.Cache, std.sys.Env } {
+    let parse = prism.parse_latest(src)
+    let root = parse.node()
+    let nodes = rn.cops.nodes.NodeIndex.build(root)
+    let offenses = check(src, parse, nodes, Options.default(), .None, .None)
+    let c = rn.corrector.Corrector.new(src.len())
+    for o in move offenses { if o.corrector is .Some(oc) { rs.res.unwrap(c.merge(oc)) } }
+    rs.opt.unwrap(rs.bytes.utf8(c.rewrite(src)))
+}
+
+test "basic merge" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        assert (corrected("if a\n  if b\n    x\n  end\nend\n")) == "if a && b\n    x\n  end\n"
+    }
+}
+
+test "unless and method arguments" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        assert (corrected("unless a && b\n  if foo 1\n    x\n  end\nend\n")) == "if !(a && b) && foo(1)\n    x\n  end\n"
+    }
+}
+
+test "modifier forms" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        assert (corrected("if a\n  x if b\nend\n")) == "if a && b\n  x\nend\n"
+        assert (corrected("if b\n  x\nend if a\n")) == "if a && b\n  x\nend\n"
+        assert (run("if a\n  x if b\nend\n", true).is_empty())
+    }
+}
+
+test "assignment in condition" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        assert (run("if x = y\n  if x\n    z\n  end\nend\n", false).is_empty())
+        assert (run("if (x += 1)\n  if (lvasgn :x)\n    z\n  end\nend\n", false).is_empty())
+        assert (run("if a in x\n  if x\n    z\n  end\nend\n", false).is_empty())
+    }
+}
+
+test "chained conditionals correct alternately" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        let src: str = "if a\n  if b\n    if c\n      x\n    end\n  end\nend\n"
+        let offenses = run(src, false)
+        assert (offenses.len()) == 2
+        assert (offenses.any({ o => o.1.is_empty() }))
+        assert (offenses.any({ o => !o.1.is_empty() }))
+    }
+}
+
+test "disabled outer offense ignores nothing" {
+    provide { prism.C, rx.Cache, rn.tokens.lex.Lexer, std.sys.Host } {
+        // A directive disables the cop on the line of the outer offense.
+        let src: str = "if a\n  if b # rubocop:disable Style/SoleNestedConditional\n    if c\n      x\n    end\n  end\nend\n"
+        let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+        let parse = prism.parse_latest(src)
+        let comments = rn.directives.comments.comments(parse)
+        let reg = rn.directives.registry.CopIndex.rubocop_1_92_3()
+        let cc = match move rn.directives.comment_config.CommentConfig.new(source.raw, parse, comments, "t.rb", reg, rn.directives.registry.StaticConfig.rubocop_1_92_3()) {
+            .Ok(c) => move c
+            .Err(e) => rs.panic(e.message.clone())
+        }
+        let config = rn.config.config.Config.stand_in(3.4, "parser_prism", [])
+        let tokens = rn.tokens.Tokens.new(source)
+        let force = rn.cops.mixins.variable_force.Tree.empty()
+        let file = rn.cops.FileContext { path: "t.rb", source, parse, config, token_list: tokens, force_tree: force, comment_config: .Some(cc), ignore_disable_comments: false, autocorrect: false, stdin: false, parallel: false, registry: .None, force_cops: [] }
+        assert (!rn.cops.enabled_in(.Some(file), COP_NAME, rs.opt.unwrap(rs.text.find(src, "if b")), rs.opt.unwrap(rs.text.find(src, "if b")) + 2))
+        let offenses = run_with(src, false, .Some(file))
+        assert (offenses.len()) == 2
+        assert (offenses.all({ o => !o.1.is_empty() }))
+    }
+}
+
+test "leading comments move" {
+    provide { prism.C, rx.Cache, std.sys.Host } {
+        assert (corrected("if a # deco\n  # lead\n  if b\n    x\n  end\nend\n")) == "# lead\nif a && b\n    x\n  end\n"
+    }
+}

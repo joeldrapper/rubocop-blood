@@ -1,0 +1,1792 @@
+namespace rn.cops.style_documentation
+
+pub const COP_NAME: str = "Style/Documentation"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleDocumentation), notes: "Parser comment association rebuilt on Prism. Verified 0 diffs: spec corpus, 5 repos src + default; AllowedConstants (plain and non-ASCII names; namespaced names, which never match the short name upstream either), Style/CommentAnnotation Keywords (custom, empty, non-ASCII), AllCops Preview (--preview and Preview: true disable it, an explicit Enabled: true keeps it), default/replaced/merged/empty Exclude and spec/test Include, at TargetRubyVersion 2.7 (Parser) and 3.4 (Prism); edge cases (:nodoc: and :nodoc: all, annotations, magic and directive comments, namespaces, include-only, constants-only, private_constant, Struct.new/Class.new, class << self, heredocs, CRLF, ISO-8859-1 names and comments). UseProjectIndex goes to the bridge; names it cannot qualify (`class (A)::B`) give upstream's cop error" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct Documentation {
+
+}
+
+/// The configuration the cop reads.
+@derive(Default)
+pub struct Settings {
+    /// `AllowedConstants`, as names.
+    allowed_constants: Vec<str>
+    /// `Style/CommentAnnotation` `Keywords`.
+    keywords: Vec<str>
+    /// The `parser_whitequark` engine (the Parser gem) parses the file.
+    whitequark: bool
+}
+
+pub fn Documentation.name(self_: Documentation) -> str from {} { COP_NAME }
+
+pub fn Documentation.configure(self_: Documentation, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    // With the project index, upstream also consults other definition
+    // sites (`documented_elsewhere?`): leave that to the bridge.
+    if (match config.all_cops("UseProjectIndex") { .Some(x0_) => x0_.truthy(), .None => false }) { return .Err("AllCops: UseProjectIndex") }
+    // `cop_config.fetch('AllowedConstants', []).map(&:intern)`.
+    let allowed_constants = match cop_config.get("AllowedConstants") {
+        .None => []
+        .Some(rn.config.value.Value.Array(items)) => (match ({
+            let o3_: Vec<str> = []
+            let bad4_: Option<str> = .None
+            for v in items {
+                let x2_ = match v {
+                    rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s) => Result<str, str>.Ok(s.clone())
+                    _ => Result<str, str>.Err("AllowedConstants item ${v.inspect()}")
+                }
+                match x2_ {
+                    .Ok(y_) => { o3_.push(y_) }
+                    .Err(e_) => {
+                        bad4_ = .Some(e_)
+                        break
+                    }
+                }
+            }
+            match bad4_ {
+                .Some(e_) => Result<Vec<str>, str>.Err(e_)
+                .None => Result<Vec<str>, str>.Ok(o3_)
+            }
+        }) { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) })
+        .Some(v) => return .Err("AllowedConstants ${v.inspect()}")
+    }
+    // `config.for_cop('Style/CommentAnnotation')['Keywords']`, given to
+    // `Regexp.union` after `sort_by`.
+    let keywords = match (match config.for_cop("Style/CommentAnnotation") { .Some(c) => c.get("Keywords"), .None => Option<view rn.config.value.Value>.None }) {
+        .Some(rn.config.value.Value.Array(items)) => (match ({
+            let o7_: Vec<str> = []
+            let bad8_: Option<str> = .None
+            for v in items {
+                let x6_ = match v {
+                    rn.config.value.Value.Str(s) => Result<str, str>.Ok(s.clone())
+                    _ => Result<str, str>.Err("Keywords item ${v.inspect()}")
+                }
+                match x6_ {
+                    .Ok(y_) => { o7_.push(y_) }
+                    .Err(e_) => {
+                        bad8_ = .Some(e_)
+                        break
+                    }
+                }
+            }
+            match bad8_ {
+                .Some(e_) => Result<Vec<str>, str>.Err(e_)
+                .None => Result<Vec<str>, str>.Ok(o7_)
+            }
+        }) { .Ok(t5_) => t5_, .Err(e_) => return .Err(e_) })
+        v => return .Err("Style/CommentAnnotation Keywords ${rs.debug_any(v)}")
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleDocumentation(Box.new(Configured.new(Settings { allowed_constants, keywords, whitequark: config.parser_engine() == "parser_whitequark" }))))
+}
+
+/// The cop for one configuration.
+pub struct Configured {
+    settings: Settings
+    /// `AnnotationComment#regex` (`None`: no keywords, never matches).
+    annotation: Option<rx.Regex>
+}
+
+pub fn Configured.new(move settings: Settings) -> Configured needs { rx.Cache } {
+    let annotation = annotation_regex(settings.keywords)
+    Configured { settings, annotation }
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, rx.Cache } {
+    let comments = rn.directives.comments.comments(file.parse)
+    let lines = file.source.line_index()
+    // Names and source text as Parser's buffer has them: in UTF-8.
+    let (offenses, raised) = check_indexed(file.source.raw, file.nodes(), file.parse.node(), comments, lines, self_, file.source)
+    for r in raised {
+        let (line, column) = lines.line_col(r.at)
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `namespace' for an instance of RuboCop::AST::${r.class}" })
+    }
+    offenses
+}
+
+/// Ruby's ASCII `\s`.
+pub const WS: str = "[ \\t\\n\\x0B\\x0C\\r]"
+
+/// `AnnotationComment#regex`:
+/// `/^(# ?)(\b#{Regexp.union(keywords sorted by -length)}\b)(\s*:)?(\s+)?(\S+)?/i`,
+/// compiled with Ruby's semantics (Unicode `\b`, ASCII `\s`).
+pub fn annotation_regex(keywords: [str]) -> Option<rx.Regex> needs { rx.Cache } {
+    if keywords.is_empty() { return .None }
+    let sorted: Vec<str> = []
+    for k in keywords { sorted.push(k.clone()) }
+    rs.seq.sort_by_key(mut sorted, { k => rs.Reverse { f0: ({
+        let o13_: u64 = 0
+        for x12_ in rs.text.chars(k) { o13_ += 1 }
+        o13_
+    }) } })
+    let alts = rs.seq.join(({
+        let o15_: Vec<str> = []
+        for k in sorted {
+            let x14_ = ruby_escape(k)
+            o15_.push(x14_)
+        }
+        o15_
+    }), "|")
+    let pat = "^(# ?)(\\b(?:${alts})\\b)(\\s*:)?(\\s+)?(\\S+)?"
+    rs.res.ok(rx.compile(pat, 1))
+}
+
+/// `Regexp.escape`, as far as the compiled pattern is concerned.
+pub fn ruby_escape(s: str) -> str {
+    let out: str = ""
+    for c in rs.text.chars(s) {
+        match c {
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            '\x0C' => out.push("\\f")
+            '\x0B' => out.push("\\v")
+            c if rs.char.is_ascii(c) && !rs.char.is_ascii_alphanumeric(c) && c != '_' => {
+                out.push_scalar('\\')
+                out.push_scalar(c)
+            }
+            c => out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// `^`/`$` match at line ends, as in Ruby.
+pub fn ascii_re(pat: str) -> rx.Regex needs { rx.Cache } { rx.raw(pat) }
+
+/// `interpreter_directive_comment?`.
+pub fn INTERPRETER_RE() -> rx.Regex needs { rx.Cache } { ascii_re("^#${WS}*(frozen_string_literal|encoding):") }
+
+/// `Util#comment_line?`.
+pub fn COMMENT_LINE_RE() -> rx.Regex needs { rx.Cache } { ascii_re("^${WS}*#") }
+
+/// `nodoc?` (`"\s+all\s*$"` is a double-quoted string: `\s` is a space).
+pub fn NODOC_RE() -> rx.Regex needs { rx.Cache } { ascii_re("^#${WS}*:nodoc:") }
+
+pub fn NODOC_ALL_RE() -> rx.Regex needs { rx.Cache } { ascii_re("^#${WS}*:nodoc: +all *$$") }
+
+/// `Comment.Associator.MAGIC_COMMENT_RE`
+/// (`/^#\s*(-\*-|)\s*(frozen_string_literal|warn_indent|warn_past_scope):.*\1$/`).
+pub fn MAGIC_RE() -> rx.Regex needs { rx.Cache } { ({
+    let names: str = "(?:frozen_string_literal|warn_indent|warn_past_scope)"
+    ascii_re("^#${WS}*(?:-\\*-${WS}*${names}:.*-\\*-|${WS}*${names}:.*)$$")
+}) }
+
+/// `Parser::Source.Buffer.ENCODING_RE` (every alternative needs one
+/// name character).
+pub fn ENCODING_RE() -> rx.Regex needs { rx.Cache } { ({
+    ascii_re("[ \\t\\n\\x0B\\x0C\\r#](?:en)?coding${WS}*[:=]${WS}*[A-Za-z0-9_-]")
+}) }
+
+/// The Parser node types the cop and the associator tell apart.
+@derive(Copy, Eq)
+pub enum K {
+    /// `begin` (statements, parentheses, `#{}`): no leading comments.
+    Begin
+    Class
+    Module
+    Const
+    Casgn
+    Send
+    Csend
+    Sym
+    Str
+    Dstr
+    Other
+}
+
+/// One of a Parser node's children.
+@derive(Copy, Eq)
+pub enum Slot {
+    Nil
+    /// A symbol, string or number.
+    Atom
+    N(u64)
+}
+
+pub struct PNode {
+    kind: K
+    /// `loc.expression` (byte offsets).
+    start: u64
+    end: u64
+    /// Whether it has a `loc.expression` (`(args)` without pipes has none).
+    expr: bool
+    /// `loc` is a `Map.Heredoc`.
+    heredoc: bool
+    slots: Vec<Slot>
+    parent: Option<u64>
+    /// A class or module's identifier.
+    ident: Option<prism.Node>
+    /// A send's method name.
+    name: [u8]
+}
+
+pub struct Tree {
+    nodes: Vec<PNode>
+    root: Option<u64>
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+pub struct Builder {
+    nodes: Vec<PNode>
+    /// The Parser gem's lexer: a name starting with a non-ASCII letter is
+    /// not a constant.
+    whitequark: bool
+    /// Children collected by the generic walker (see the `Visit` impl).
+    pending: Vec<Slot>
+}
+
+pub fn Builder.build(root: prism.Node, whitequark: bool) -> Tree {
+    let b: Builder = Builder { nodes: Vec.new(), whitequark, pending: Vec.new() }
+    let root = match b.conv(root) {
+        Slot.N(i) => Option.Some(i)
+        _ => Option<u64>.None
+    }
+    let nodes = b.nodes
+    for i in 0..nodes.len() {
+        for k in 0..nodes[i].slots.len() {
+            if nodes[i].slots[k] is Slot.N(c) { nodes[c].parent = Option.Some(i) }
+        }
+    }
+    Tree { nodes, root }
+}
+
+pub fn Builder.not_const(self_: Builder, name: [u8]) -> bool {
+    self_.whitequark && (match rs.seq.first(name) { .Some(b) => b >= 0x80, .None => false })
+}
+
+pub fn Builder.add(mut self_: Builder, kind: K, start: u64, end: u64, move slots: Vec<Slot>) -> u64 {
+    self_.nodes.push(PNode { kind, start, end, expr: true, heredoc: false, slots, parent: Option<u64>.None, ident: Option<prism.Node>.None, name: b"" })
+    self_.nodes.len() - 1
+}
+
+pub fn Builder.push(mut self_: Builder, kind: K, a16_: (u64, u64), move slots: Vec<Slot>) -> Slot {
+    let (start, end) = a16_
+    Slot.N(self_.add(kind, start, end, move slots))
+}
+
+pub fn Builder.slot_end(self_: Builder, s: Slot) -> Option<u64> {
+    match s {
+        Slot.N(i) => .Some(self_.nodes[i].end)
+        _ => .None
+    }
+}
+
+pub fn Builder.slot_start(self_: Builder, s: Slot) -> Option<u64> {
+    match s {
+        Slot.N(i) => .Some(self_.nodes[i].start)
+        _ => .None
+    }
+}
+
+pub fn Builder.opt(mut self_: Builder, n: Option<prism.Node>) -> Slot { (match n { .Some(n) => self_.conv(n), .None => Slot.Nil }) }
+
+/// A compound statement: nothing, the one statement, or a `begin`.
+pub fn Builder.compound(mut self_: Builder, stmts: Option<prism.StatementsNode>) -> Slot {
+    let .Some(stmts) = stmts else { return Slot.Nil }
+    let body = stmts.body()
+    match ({
+        let o20_: u64 = 0
+        for x19_ in body.iter() { o20_ += 1 }
+        o20_
+    }) {
+        0 => Slot.Nil
+        1 => self_.conv(rs.opt.unwrap(body.first()))
+        _ => {
+            let slots = ({
+                let o18_: Vec<Slot> = []
+                for n in body.iter() {
+                    let x17_ = self_.conv(n)
+                    o18_.push(x17_)
+                }
+                o18_
+            })
+            self_.push(K.Begin, range(stmts.location()), move slots)
+        }
+    }
+}
+
+/// A class, module, def or block body (statements or an implicit
+/// `begin` with `rescue`/`ensure`).
+pub fn Builder.body(mut self_: Builder, body: Option<prism.Node>) -> Slot {
+    match body {
+        .None => Slot.Nil
+        .Some(b) => match b.as_statements_node() {
+            .Some(s) => self_.compound(Option.Some(s))
+            .None => self_.conv(b)
+        }
+    }
+}
+
+pub fn Builder.args(mut self_: Builder, args: Option<prism.ArgumentsNode>, mut slots: Vec<Slot>) {
+    if args is .Some(a) {
+        for x in a.arguments().iter() {
+            let s = self_.conv(x)
+            slots.push(s)
+        }
+    }
+}
+
+/// Any node through the walker: a leading atom, then its children.
+pub fn Builder.generic(mut self_: Builder, node: prism.Node) -> Slot {
+    let saved = std.mem.take(mut self_.pending)
+    self_.walk(node)
+    let kids = std.mem.replace(mut self_.pending, saved)
+    let slots: Vec<Slot> = [(Slot.Atom)]
+    rs.seq.extend(mut slots, kids)
+    self_.push(K.Other, range(node.location()), move slots)
+}
+
+/// A node of children only.
+pub fn Builder.kids(mut self_: Builder, node: prism.Node) -> Slot {
+    let saved = std.mem.take(mut self_.pending)
+    self_.walk(node)
+    let kids = std.mem.replace(mut self_.pending, saved)
+    self_.push(K.Other, range(node.location()), move kids)
+}
+
+pub fn Builder.leaf(mut self_: Builder, node: prism.Node, move slots: Vec<Slot>) -> Slot { self_.push(K.Other, range(node.location()), move slots) }
+
+/// `(cbase)` or the scope of a constant path.
+pub fn Builder.scope_(mut self_: Builder, path: prism.ConstantPathNode) -> Slot {
+    match path.parent() {
+        .Some(p) => self_.conv(p)
+        .None => self_.push(K.Other, range(path.delimiter_loc()), [])
+    }
+}
+
+pub fn Builder.block_params(mut self_: Builder, params: Option<prism.Node>, at: u64) -> Slot {
+    match params {
+        .None => {
+            let i = self_.add(K.Other, at, at, [])
+            self_.nodes[i].expr = false
+            Slot.N(i)
+        }
+        .Some(p) if p.as_numbered_parameters_node().is_some() => Slot.Atom
+        .Some(p) if p.as_it_parameters_node().is_some() => Slot.Atom
+        .Some(p) => match p.as_block_parameters_node() {
+            .Some(bp) if bp.parameters().is_none() && bp.locals().first().is_none() => { self_.leaf(p, []) }
+            _ => self_.generic(p)
+        }
+    }
+}
+
+/// `(block call args body)` over the Prism node spanning all of it.
+pub fn Builder.block(mut self_: Builder, call: Slot, block: prism.BlockNode, whole: (u64, u64)) -> Slot {
+    let params = self_.block_params(block.parameters(), block.location().start())
+    let body = self_.body(block.body())
+    self_.push(K.Other, whole, [call, params, body])
+}
+
+/// Parser's `str`/`dstr` for a Prism `StringNode`.
+pub fn Builder.string(mut self_: Builder, n: prism.StringNode) -> Slot {
+    let kind = string_kind(n)
+    match n.opening_loc() {
+        .Some(open) if open.as_slice().starts_with(b"<<") => {
+            // An empty heredoc is a childless `dstr`.
+            let slots: Vec<Slot> = if rs.seq.contains(n.content_loc().as_slice(), '\n') { [(Slot.Atom)] } else { [] }
+            let i = self_.add(kind, open.start(), open.end(), move slots)
+            self_.nodes[i].heredoc = true
+            Slot.N(i)
+        }
+        _ => self_.push(kind, range(n.location()), [(Slot.Atom)])
+    }
+}
+
+/// A heredoc-aware range for `dstr`/`xstr` nodes with an opening.
+pub fn Builder.heredoc_node(mut self_: Builder, open: Option<prism.Location>, node: prism.Node, kind: K, move slots: Vec<Slot>) -> Slot {
+    match open {
+        .Some(o) if o.as_slice().starts_with(b"<<") => {
+            let i = self_.add(kind, o.start(), o.end(), move slots)
+            self_.nodes[i].heredoc = true
+            Slot.N(i)
+        }
+        _ => self_.push(kind, range(node.location()), move slots)
+    }
+}
+
+pub fn Builder.parts(mut self_: Builder, parts: prism.NodeList) -> Vec<Slot> {
+    ({
+        let o22_: Vec<Slot> = []
+        for p in parts.iter() {
+            let x21_ = self_.conv(p)
+            o22_.push(x21_)
+        }
+        o22_
+    })
+}
+
+/// `(regopt ...)` after a regexp's closing delimiter.
+pub fn Builder.regopt(mut self_: Builder, closing: prism.Location) -> Slot {
+    let (s, e) = range(closing)
+    let start = std.num.min((s + 1), e)
+    let slots: Vec<Slot> = if e > start { [(Slot.Atom)] } else { [] }
+    self_.push(K.Other, (start, e), move slots)
+}
+
+/// The `rescue`/`ensure` structure of a `BeginNode`.
+pub fn Builder.exception_handling(mut self_: Builder, n: prism.BeginNode) -> Slot {
+    let current = self_.compound(n.statements())
+    if n.rescue_clause() is .Some(rescue) {
+        let bodies: Vec<Slot> = []
+        let r = Option.Some(rescue)
+        while r is .Some(clause) {
+            bodies.push(self_.resbody(clause))
+            r = clause.subsequent()
+        }
+        let else_clause = n.else_clause()
+        let else_slot = match else_clause {
+            .Some(e) => self_.compound(e.statements())
+            .None => Slot.Nil
+        }
+        let start = ((match self_.slot_start(current) { .Some(x23_) => Option.Some(x23_), .None => self_.slot_start(bodies[0]) }) ?? 0)
+        let end = match else_clause {
+            .Some(e) => (self_.slot_end(else_slot) ?? e.else_keyword_loc().end())
+            .None => (self_.slot_end(rs.opt.unwrap(rs.seq.last(bodies))) ?? 0)
+        }
+        let slots: Vec<Slot> = [current]
+        rs.seq.extend(mut slots, bodies)
+        slots.push(else_slot)
+        current = self_.push(K.Other, (start, end), move slots)
+    }
+    if n.ensure_clause() is .Some(ensure) {
+        let body = self_.compound(ensure.statements())
+        let kw = range(ensure.ensure_keyword_loc())
+        let start = (self_.slot_start(current) ?? kw.0)
+        let end = (self_.slot_end(body) ?? kw.1)
+        current = self_.push(K.Other, (start, end), [current, body])
+    }
+    current
+}
+
+/// `(resbody exceptions var body)` with `rescue_body_map`'s range.
+pub fn Builder.resbody(mut self_: Builder, r: prism.RescueNode) -> Slot {
+    let excs = r.exceptions()
+    let exc = if excs.len() == 0 { Slot.Nil } else {
+        let slots: Vec<Slot> = []
+        for i in 0..excs.len() { slots.push(self_.conv(excs.at(i))) }
+        let s = excs.at(0).location().start()
+        let e = excs.at(excs.len() - 1).location().end()
+        self_.push(K.Other, (s, e), move slots)
+    }
+    let var = self_.opt(r.reference())
+    let body = self_.compound(r.statements())
+    let kw = range(r.keyword_loc())
+    let end = ((match (match (match self_.slot_end(body) { .Some(x30_) => Option.Some(x30_), .None => (match r.then_keyword_loc() { .Some(t) => Option.Some(t.end()), .None => Option<u64>.None }) }) { .Some(x29_) => Option.Some(x29_), .None => self_.slot_end(var) }) { .Some(x28_) => Option.Some(x28_), .None => self_.slot_end(exc) }) ?? kw.1)
+    self_.push(K.Other, (kw.0, end), [exc, var, body])
+}
+
+/// An `if`/`elsif` (elsif ranges follow `condition_map` without `end`).
+pub fn Builder.if_node(mut self_: Builder, n: prism.IfNode) -> Slot {
+    let cond = self_.conv(n.predicate())
+    let then = self_.compound(n.statements())
+    let else_kw_end = Option<u64>.None
+    let els = match n.subsequent() {
+        .None => Slot.Nil
+        .Some(s) => match s.as_else_node() {
+            .Some(e) => {
+                else_kw_end = Option.Some(e.else_keyword_loc().end())
+                self_.compound(e.statements())
+            }
+            .None => {
+                let s2 = self_.conv(s)
+                else_kw_end = self_.slot_end(s2)
+                s2
+            }
+        }
+    }
+    let r = range(n.location())
+    if n.if_keyword_loc() is .Some(kw) && kw.as_slice() == b"elsif" {
+        r.1 = ((match (match (match (match self_.slot_end(els) { .Some(x34_) => Option.Some(x34_), .None => else_kw_end }) { .Some(x33_) => Option.Some(x33_), .None => self_.slot_end(then) }) { .Some(x32_) => Option.Some(x32_), .None => (match n.then_keyword_loc() { .Some(t) => Option.Some(t.end()), .None => Option<u64>.None }) }) { .Some(x31_) => Option.Some(x31_), .None => self_.slot_end(cond) }) ?? r.1)
+    }
+    self_.push(K.Other, r, [cond, then, els])
+}
+
+pub fn Builder.conv(mut self_: Builder, node: prism.Node) -> Slot {
+    let r = range(node.location())
+    match node {
+        k35_ if k35_.kind() == prism.Kind.ProgramNode => {
+            let n = rs.opt.unwrap(node.as_program_node())
+            self_.compound(Option.Some(n.statements()))
+        }
+        k36_ if k36_.kind() == prism.Kind.StatementsNode => self_.compound(node.as_statements_node())
+        k37_ if k37_.kind() == prism.Kind.ElseNode => self_.compound(rs.opt.unwrap(node.as_else_node()).statements())
+        k38_ if k38_.kind() == prism.Kind.EnsureNode => self_.compound(rs.opt.unwrap(node.as_ensure_node()).statements())
+        k39_ if k39_.kind() == prism.Kind.ClassNode => {
+            let n = rs.opt.unwrap(node.as_class_node())
+            let id = self_.conv(n.constant_path())
+            let sup = self_.opt(n.superclass())
+            let body = self_.body(n.body())
+            let i = self_.add(K.Class, r.0, r.1, [id, sup, body])
+            self_.nodes[i].ident = Option.Some(n.constant_path())
+            Slot.N(i)
+        }
+        k40_ if k40_.kind() == prism.Kind.ModuleNode => {
+            let n = rs.opt.unwrap(node.as_module_node())
+            let id = self_.conv(n.constant_path())
+            let body = self_.body(n.body())
+            let i = self_.add(K.Module, r.0, r.1, [id, body])
+            self_.nodes[i].ident = Option.Some(n.constant_path())
+            Slot.N(i)
+        }
+        k41_ if k41_.kind() == prism.Kind.SingletonClassNode => {
+            let n = rs.opt.unwrap(node.as_singleton_class_node())
+            let e = self_.conv(n.expression())
+            let body = self_.body(n.body())
+            self_.push(K.Other, r, [e, body])
+        }
+        k42_ if k42_.kind() == prism.Kind.ConstantReadNode => {
+            let n = rs.opt.unwrap(node.as_constant_read_node())
+            if self_.not_const(n.name().as_slice()) {
+                let i = self_.add(K.Send, r.0, r.1, [(Slot.Nil), (Slot.Atom)])
+                self_.nodes[i].name = n.name().as_slice()
+                return Slot.N(i)
+            }
+            self_.push(K.Const, r, [(Slot.Nil), (Slot.Atom)])
+        }
+        k43_ if k43_.kind() == prism.Kind.ConstantPathNode => {
+            let n = rs.opt.unwrap(node.as_constant_path_node())
+            let scope_ = self_.scope_(n)
+            if n.name() is .Some(m) && self_.not_const(m.as_slice()) {
+                let i = self_.add(K.Send, r.0, r.1, [scope_, (Slot.Atom)])
+                self_.nodes[i].name = m.as_slice()
+                return Slot.N(i)
+            }
+            self_.push(K.Const, r, [scope_, (Slot.Atom)])
+        }
+        k44_ if k44_.kind() == prism.Kind.ConstantWriteNode => {
+            let n = rs.opt.unwrap(node.as_constant_write_node())
+            let v = self_.conv(n.value())
+            if self_.not_const(n.name().as_slice()) { return self_.push(K.Other, r, [(Slot.Atom), v]) }
+            self_.push(K.Casgn, r, [(Slot.Nil), (Slot.Atom), v])
+        }
+        k45_ if k45_.kind() == prism.Kind.ConstantPathWriteNode => {
+            let n = rs.opt.unwrap(node.as_constant_path_write_node())
+            let scope_ = self_.scope_(n.target())
+            let v = self_.conv(n.value())
+            if (match n.target().name() { .Some(m) => self_.not_const(m.as_slice()), .None => false }) { return self_.push(K.Send, r, [scope_, (Slot.Atom), v]) }
+            self_.push(K.Casgn, r, [scope_, (Slot.Atom), v])
+        }
+        k46_ if k46_.kind() == prism.Kind.ConstantTargetNode => {
+            let n = rs.opt.unwrap(node.as_constant_target_node())
+            if self_.not_const(n.name().as_slice()) { return self_.push(K.Other, r, [(Slot.Atom)]) }
+            self_.push(K.Casgn, r, [(Slot.Nil), (Slot.Atom)])
+        }
+        k47_ if k47_.kind() == prism.Kind.ConstantPathTargetNode => {
+            let n = rs.opt.unwrap(node.as_constant_path_target_node())
+            let scope_ = match n.parent() {
+                .Some(p) => self_.conv(p)
+                .None => self_.push(K.Other, range(n.delimiter_loc()), [])
+            }
+            let kind = if (match n.name() { .Some(m) => self_.not_const(m.as_slice()), .None => false }) { K.Send } else { K.Casgn }
+            self_.push(kind, r, [scope_, (Slot.Atom)])
+        }
+        k48_ if (k48_.kind() == prism.Kind.ConstantOrWriteNode || k48_.kind() == prism.Kind.ConstantAndWriteNode || k48_.kind() == prism.Kind.ConstantOperatorWriteNode) => {
+            let (name, value, op) = if node.as_constant_or_write_node() is .Some(n) { (n.name_loc(), n.value(), false) } else if node.as_constant_and_write_node() is .Some(n) { (n.name_loc(), n.value(), false) } else {
+                let n = rs.opt.unwrap(node.as_constant_operator_write_node())
+                (n.name_loc(), n.value(), true)
+            }
+            let lhs = self_.push(K.Casgn, range(name), [(Slot.Nil), (Slot.Atom)])
+            let v = self_.conv(value)
+            let slots: Vec<Slot> = [lhs]
+            if op { slots.push(Slot.Atom) }
+            slots.push(v)
+            self_.push(K.Other, r, move slots)
+        }
+        k49_ if (k49_.kind() == prism.Kind.ConstantPathOrWriteNode || k49_.kind() == prism.Kind.ConstantPathAndWriteNode || k49_.kind() == prism.Kind.ConstantPathOperatorWriteNode) => {
+            let (target, value, op) = if node.as_constant_path_or_write_node() is .Some(n) { (n.target(), n.value(), false) } else if node.as_constant_path_and_write_node() is .Some(n) { (n.target(), n.value(), false) } else {
+                let n = rs.opt.unwrap(node.as_constant_path_operator_write_node())
+                (n.target(), n.value(), true)
+            }
+            let scope_ = self_.scope_(target)
+            let lhs = self_.push(K.Casgn, range(target.location()), [scope_, (Slot.Atom)])
+            let v = self_.conv(value)
+            let slots: Vec<Slot> = [lhs]
+            if op { slots.push(Slot.Atom) }
+            slots.push(v)
+            self_.push(K.Other, r, move slots)
+        }
+        k50_ if k50_.kind() == prism.Kind.SourceEncodingNode => {
+            // `(const (const nil :Encoding) :UTF_8)`, the inner one
+            // without a location.
+            let inner = self_.add(K.Const, r.0, r.1, [(Slot.Nil), (Slot.Atom)])
+            self_.nodes[inner].expr = false
+            self_.push(K.Const, r, [(Slot.N(inner)), (Slot.Atom)])
+        }
+        k51_ if k51_.kind() == prism.Kind.CallNode => {
+            let c = rs.opt.unwrap(node.as_call_node())
+            let recv = self_.opt(c.receiver())
+            let slots: Vec<Slot> = [recv, (Slot.Atom)]
+            self_.args(c.arguments(), mut slots)
+            let literal = Option<prism.BlockNode>.None
+            if c.block() is .Some(b) {
+                match b.as_block_node() {
+                    .Some(bn) => { literal = Option.Some(bn) }
+                    .None => {
+                        let s = self_.conv(b)
+                        slots.push(s)
+                    }
+                }
+            }
+            let kind = if c.is_safe_navigation() { K.Csend } else { K.Send }
+            let send = self_.add(kind, 0, 0, move slots)
+            let (ss, se) = rn.cops.util.shapes.send_range(c)
+            self_.nodes[send].start = ss
+            self_.nodes[send].end = se
+            self_.nodes[send].name = c.name().as_slice()
+            match literal {
+                .None => Slot.N(send)
+                .Some(bn) => self_.block(Slot.N(send), bn, r)
+            }
+        }
+        k52_ if k52_.kind() == prism.Kind.BlockArgumentNode => {
+            let n = rs.opt.unwrap(node.as_block_argument_node())
+            let e = self_.opt(n.expression())
+            self_.push(K.Other, r, [e])
+        }
+        k53_ if k53_.kind() == prism.Kind.LambdaNode => {
+            let n = rs.opt.unwrap(node.as_lambda_node())
+            let lambda = self_.push(K.Send, range(n.operator_loc()), [(Slot.Nil), (Slot.Atom)])
+            let params = self_.block_params(n.parameters(), n.operator_loc().end())
+            let body = self_.body(n.body())
+            self_.push(K.Other, r, [lambda, params, body])
+        }
+        k54_ if k54_.kind() == prism.Kind.SuperNode => {
+            let n = rs.opt.unwrap(node.as_super_node())
+            let slots: Vec<Slot> = []
+            self_.args(n.arguments(), mut slots)
+            let literal = Option<prism.BlockNode>.None
+            if n.block() is .Some(b) {
+                match b.as_block_node() {
+                    .Some(bn) => { literal = Option.Some(bn) }
+                    .None => {
+                        let s = self_.conv(b)
+                        slots.push(s)
+                    }
+                }
+            }
+            let kw = range(n.keyword_loc())
+            let end = ((match (match n.rparen_loc() { .Some(p) => Option.Some(p.end()), .None => Option<u64>.None }) { .Some(x55_) => Option.Some(x55_), .None => (match rs.seq.last(slots) { .Some(s) => self_.slot_end(s), .None => Option<u64>.None }) }) ?? kw.1)
+            let sup = self_.push(K.Other, (kw.0, end), move slots)
+            match literal {
+                .None => sup
+                .Some(bn) => self_.block(sup, bn, r)
+            }
+        }
+        k56_ if k56_.kind() == prism.Kind.ForwardingSuperNode => {
+            let n = rs.opt.unwrap(node.as_forwarding_super_node())
+            let zsuper = self_.push(K.Other, range(n.keyword_loc()), [])
+            match n.block() {
+                .None => zsuper
+                .Some(bn) => self_.block(zsuper, bn, r)
+            }
+        }
+        k57_ if k57_.kind() == prism.Kind.YieldNode => {
+            let n = rs.opt.unwrap(node.as_yield_node())
+            let slots: Vec<Slot> = []
+            self_.args(n.arguments(), mut slots)
+            self_.push(K.Other, r, move slots)
+        }
+        k58_ if k58_.kind() == prism.Kind.ReturnNode => {
+            let n = rs.opt.unwrap(node.as_return_node())
+            let slots: Vec<Slot> = []
+            self_.args(n.arguments(), mut slots)
+            self_.push(K.Other, r, move slots)
+        }
+        k59_ if k59_.kind() == prism.Kind.BreakNode => {
+            let n = rs.opt.unwrap(node.as_break_node())
+            let slots: Vec<Slot> = []
+            self_.args(n.arguments(), mut slots)
+            self_.push(K.Other, r, move slots)
+        }
+        k60_ if k60_.kind() == prism.Kind.NextNode => {
+            let n = rs.opt.unwrap(node.as_next_node())
+            let slots: Vec<Slot> = []
+            self_.args(n.arguments(), mut slots)
+            self_.push(K.Other, r, move slots)
+        }
+        k61_ if k61_.kind() == prism.Kind.ParenthesesNode => {
+            let n = rs.opt.unwrap(node.as_parentheses_node())
+            let slots = match n.body() {
+                .None => []
+                .Some(b) => match b.as_statements_node() {
+                    .Some(s) => ({
+                        let o63_: Vec<Slot> = []
+                        for x in s.body().iter() {
+                            let x62_ = self_.conv(x)
+                            o63_.push(x62_)
+                        }
+                        o63_
+                    })
+                    .None => {
+                        let one: Vec<Slot> = [self_.conv(b)]
+                        one
+                    }
+                }
+            }
+            self_.push(K.Begin, r, move slots)
+        }
+        k64_ if k64_.kind() == prism.Kind.EmbeddedStatementsNode => {
+            let n = rs.opt.unwrap(node.as_embedded_statements_node())
+            let slots: Vec<Slot> = match n.statements() {
+                .None => []
+                .Some(s) => ({
+                    let o66_: Vec<Slot> = []
+                    for x in s.body().iter() {
+                        let x65_ = self_.conv(x)
+                        o66_.push(x65_)
+                    }
+                    o66_
+                })
+            }
+            self_.push(K.Begin, r, move slots)
+        }
+        k67_ if k67_.kind() == prism.Kind.BeginNode => {
+            let n = rs.opt.unwrap(node.as_begin_node())
+            let handled = n.rescue_clause().is_some() || n.ensure_clause().is_some()
+            if n.begin_keyword_loc().is_none() { return self_.exception_handling(n) }
+            let slots: Vec<Slot> = if handled {
+                let one: Vec<Slot> = [self_.exception_handling(n)]
+                one
+            } else {
+                match n.statements() {
+                    .None => []
+                    .Some(s) => ({
+                        let o69_: Vec<Slot> = []
+                        for x in s.body().iter() {
+                            let x68_ = self_.conv(x)
+                            o69_.push(x68_)
+                        }
+                        o69_
+                    })
+                }
+            }
+            self_.push(K.Other, r, move slots)
+        }
+        k70_ if k70_.kind() == prism.Kind.RescueModifierNode => {
+            let n = rs.opt.unwrap(node.as_rescue_modifier_node())
+            let e = self_.conv(n.expression())
+            let re = self_.conv(n.rescue_expression())
+            let kw = n.keyword_loc().start()
+            let end = (self_.slot_end(re) ?? r.1)
+            let resbody = self_.push(K.Other, (kw, end), [(Slot.Nil), (Slot.Nil), re])
+            self_.push(K.Other, r, [e, resbody, (Slot.Nil)])
+        }
+        k71_ if k71_.kind() == prism.Kind.IfNode => self_.if_node(rs.opt.unwrap(node.as_if_node()))
+        k72_ if k72_.kind() == prism.Kind.UnlessNode => {
+            let n = rs.opt.unwrap(node.as_unless_node())
+            let cond = self_.conv(n.predicate())
+            let els = match n.else_clause() {
+                .Some(e) => self_.compound(e.statements())
+                .None => Slot.Nil
+            }
+            let then = self_.compound(n.statements())
+            self_.push(K.Other, r, [cond, els, then])
+        }
+        k73_ if k73_.kind() == prism.Kind.WhileNode => {
+            let n = rs.opt.unwrap(node.as_while_node())
+            let cond = self_.conv(n.predicate())
+            let body = self_.compound(n.statements())
+            self_.push(K.Other, r, [cond, body])
+        }
+        k74_ if k74_.kind() == prism.Kind.UntilNode => {
+            let n = rs.opt.unwrap(node.as_until_node())
+            let cond = self_.conv(n.predicate())
+            let body = self_.compound(n.statements())
+            self_.push(K.Other, r, [cond, body])
+        }
+        k75_ if k75_.kind() == prism.Kind.CaseNode => {
+            let n = rs.opt.unwrap(node.as_case_node())
+            let slots: Vec<Slot> = [(self_.opt(n.predicate()))]
+            for w in n.conditions().iter() {
+                let s = self_.conv(w)
+                slots.push(s)
+            }
+            let els = match n.else_clause() {
+                .Some(e) => self_.compound(e.statements())
+                .None => Slot.Nil
+            }
+            slots.push(els)
+            self_.push(K.Other, r, move slots)
+        }
+        k76_ if k76_.kind() == prism.Kind.WhenNode => {
+            let n = rs.opt.unwrap(node.as_when_node())
+            let slots: Vec<Slot> = ({
+                let o78_: Vec<Slot> = []
+                for c in n.conditions().iter() {
+                    let x77_ = self_.conv(c)
+                    o78_.push(x77_)
+                }
+                o78_
+            })
+            let body = self_.compound(n.statements())
+            let kw = n.when_keyword_loc().start()
+            let end = ((match self_.slot_end(body) { .Some(x79_) => Option.Some(x79_), .None => (match rs.seq.last(slots) { .Some(s) => self_.slot_end(s), .None => Option<u64>.None }) }) ?? r.1)
+            slots.push(body)
+            self_.push(K.Other, (kw, end), move slots)
+        }
+        k80_ if k80_.kind() == prism.Kind.CaseMatchNode => {
+            let n = rs.opt.unwrap(node.as_case_match_node())
+            let slots: Vec<Slot> = [(self_.opt(n.predicate()))]
+            for w in n.conditions().iter() {
+                let s = self_.conv(w)
+                slots.push(s)
+            }
+            let els = match n.else_clause() {
+                .Some(e) => self_.compound(e.statements())
+                .None => Slot.Nil
+            }
+            slots.push(els)
+            self_.push(K.Other, r, move slots)
+        }
+        k81_ if (k81_.kind() == prism.Kind.AndNode || k81_.kind() == prism.Kind.OrNode) => self_.kids(node)
+        k82_ if (k82_.kind() == prism.Kind.ArrayNode || k82_.kind() == prism.Kind.HashNode || k82_.kind() == prism.Kind.KeywordHashNode || k82_.kind() == prism.Kind.AssocNode || k82_.kind() == prism.Kind.DefinedNode || k82_.kind() == prism.Kind.PostExecutionNode || k82_.kind() == prism.Kind.PreExecutionNode || k82_.kind() == prism.Kind.ForNode) => self_.kids(node)
+        k83_ if k83_.kind() == prism.Kind.AssocSplatNode => {
+            let n = rs.opt.unwrap(node.as_assoc_splat_node())
+            let v = (match n.value() { .Some(v) => Option.Some(self_.conv(v)), .None => Option<Slot>.None })
+            self_.leaf(node, ({
+                let o85_: Vec<Slot> = []
+                for x84_ in rs.opt.list(v) { o85_.push(x84_) }
+                o85_
+            }))
+        }
+        k86_ if k86_.kind() == prism.Kind.SplatNode => {
+            let n = rs.opt.unwrap(node.as_splat_node())
+            let v = (match n.expression() { .Some(v) => Option.Some(self_.conv(v)), .None => Option<Slot>.None })
+            self_.leaf(node, ({
+                let o88_: Vec<Slot> = []
+                for x87_ in rs.opt.list(v) { o88_.push(x87_) }
+                o88_
+            }))
+        }
+        k89_ if k89_.kind() == prism.Kind.RangeNode => {
+            let n = rs.opt.unwrap(node.as_range_node())
+            let l = self_.opt(n.left())
+            let rt = self_.opt(n.right())
+            self_.leaf(node, [l, rt])
+        }
+        k90_ if k90_.kind() == prism.Kind.FlipFlopNode => {
+            let n = rs.opt.unwrap(node.as_flip_flop_node())
+            let l = self_.opt(n.left())
+            let rt = self_.opt(n.right())
+            self_.leaf(node, [l, rt])
+        }
+        k91_ if k91_.kind() == prism.Kind.ImplicitNode => self_.conv(rs.opt.unwrap(node.as_implicit_node()).value())
+        k92_ if k92_.kind() == prism.Kind.StringNode => self_.string(rs.opt.unwrap(node.as_string_node()))
+        k93_ if k93_.kind() == prism.Kind.SourceFileNode => self_.push(K.Str, r, [(Slot.Atom)])
+        k94_ if k94_.kind() == prism.Kind.InterpolatedStringNode => {
+            let n = rs.opt.unwrap(node.as_interpolated_string_node())
+            let slots = self_.parts(n.parts())
+            self_.heredoc_node(n.opening_loc(), node, K.Dstr, move slots)
+        }
+        k95_ if k95_.kind() == prism.Kind.XStringNode => {
+            let n = rs.opt.unwrap(node.as_x_string_node())
+            let slots: Vec<Slot> = []
+            if !n.content_loc().as_slice().is_empty() {
+                slots.push(self_.push(K.Str, range(n.content_loc()), [(Slot.Atom)]))
+            }
+            self_.heredoc_node(Option.Some(n.opening_loc()), node, K.Other, move slots)
+        }
+        k96_ if k96_.kind() == prism.Kind.InterpolatedXStringNode => {
+            let n = rs.opt.unwrap(node.as_interpolated_x_string_node())
+            let slots = self_.parts(n.parts())
+            self_.heredoc_node(Option.Some(n.opening_loc()), node, K.Other, move slots)
+        }
+        k97_ if k97_.kind() == prism.Kind.SymbolNode => {
+            let multiline = rs.seq.contains(node.location().as_slice(), '\n')
+            let kind = if multiline { K.Other } else { K.Sym }
+            self_.push(kind, r, [(Slot.Atom)])
+        }
+        k98_ if k98_.kind() == prism.Kind.InterpolatedSymbolNode => {
+            let n = rs.opt.unwrap(node.as_interpolated_symbol_node())
+            let slots = self_.parts(n.parts())
+            self_.push(K.Other, r, move slots)
+        }
+        k99_ if k99_.kind() == prism.Kind.RegularExpressionNode => {
+            let n = rs.opt.unwrap(node.as_regular_expression_node())
+            self_.regexp(r, n.content_loc(), n.closing_loc())
+        }
+        k100_ if k100_.kind() == prism.Kind.MatchLastLineNode => {
+            let n = rs.opt.unwrap(node.as_match_last_line_node())
+            let re = self_.regexp(r, n.content_loc(), n.closing_loc())
+            self_.push(K.Other, r, [re])
+        }
+        k101_ if k101_.kind() == prism.Kind.InterpolatedRegularExpressionNode => {
+            let n = rs.opt.unwrap(node.as_interpolated_regular_expression_node())
+            let slots = self_.parts(n.parts())
+            slots.push(self_.regopt(n.closing_loc()))
+            self_.push(K.Other, r, move slots)
+        }
+        k102_ if k102_.kind() == prism.Kind.InterpolatedMatchLastLineNode => {
+            let n = rs.opt.unwrap(node.as_interpolated_match_last_line_node())
+            let slots = self_.parts(n.parts())
+            slots.push(self_.regopt(n.closing_loc()))
+            let re = self_.push(K.Other, r, move slots)
+            self_.push(K.Other, r, [re])
+        }
+        k103_ if k103_.kind() == prism.Kind.DefNode => {
+            let n = rs.opt.unwrap(node.as_def_node())
+            let slots: Vec<Slot> = []
+            if n.receiver() is .Some(recv) {
+                let s = self_.conv(recv)
+                slots.push(s)
+            }
+            slots.push(Slot.Atom)
+            let params = match (n.parameters(), n.lparen_loc(), n.rparen_loc()) {
+                (p, .Some(l), .Some(rp)) => {
+                    let kids = match p {
+                        .Some(p) => match self_.generic(p.as_node()) {
+                            Slot.N(i) => std.mem.take(mut self_.nodes[i].slots)
+                            _ => []
+                        }
+                        .None => []
+                    }
+                    self_.push(K.Other, (l.start(), rp.end()), move kids)
+                }
+                (.Some(p), _, _) => self_.generic(p.as_node())
+                (.None, _, _) => {
+                    let i = self_.add(K.Other, r.0, r.0, [])
+                    self_.nodes[i].expr = false
+                    Slot.N(i)
+                }
+            }
+            slots.push(params)
+            let body = self_.body(n.body())
+            slots.push(body)
+            self_.push(K.Other, r, move slots)
+        }
+        k104_ if (k104_.kind() == prism.Kind.NilNode || k104_.kind() == prism.Kind.TrueNode || k104_.kind() == prism.Kind.FalseNode || k104_.kind() == prism.Kind.SelfNode || k104_.kind() == prism.Kind.RedoNode || k104_.kind() == prism.Kind.RetryNode || k104_.kind() == prism.Kind.ForwardingArgumentsNode) => self_.leaf(node, [])
+        _ => self_.generic(node)
+    }
+}
+
+pub fn Builder.regexp(mut self_: Builder, r: (u64, u64), content: prism.Location, closing: prism.Location) -> Slot {
+    let slots: Vec<Slot> = []
+    if !content.as_slice().is_empty() {
+        let s = self_.push(K.Str, range(content), [(Slot.Atom)])
+        slots.push(s)
+    }
+    slots.push(self_.regopt(closing))
+    self_.push(K.Other, r, move slots)
+}
+
+/// Runs the default walker of `node`'s type, collecting its children in
+/// `pending` (through the `Visit` impl below).
+pub fn Builder.walk(mut self_: Builder, node: prism.Node) {
+    match node {
+        k105_ if k105_.kind() == prism.Kind.AliasGlobalVariableNode => self_.visit_below(rs.opt.unwrap(node.as_alias_global_variable_node()).as_node())
+        k106_ if k106_.kind() == prism.Kind.AliasMethodNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_alias_method_node()).as_node())
+        }
+        k107_ if k107_.kind() == prism.Kind.AlternationPatternNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_alternation_pattern_node()).as_node())
+        }
+        k108_ if k108_.kind() == prism.Kind.AndNode => self_.visit_below(rs.opt.unwrap(node.as_and_node()).as_node())
+        k109_ if k109_.kind() == prism.Kind.ArgumentsNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_arguments_node()).as_node())
+        }
+        k110_ if k110_.kind() == prism.Kind.ArrayNode => self_.visit_below(rs.opt.unwrap(node.as_array_node()).as_node())
+        k111_ if k111_.kind() == prism.Kind.ArrayPatternNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_array_pattern_node()).as_node())
+        }
+        k112_ if k112_.kind() == prism.Kind.AssocNode => self_.visit_below(rs.opt.unwrap(node.as_assoc_node()).as_node())
+        k113_ if k113_.kind() == prism.Kind.AssocSplatNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_assoc_splat_node()).as_node())
+        }
+        k114_ if k114_.kind() == prism.Kind.BeginNode => self_.visit_below(rs.opt.unwrap(node.as_begin_node()).as_node())
+        k115_ if k115_.kind() == prism.Kind.BlockArgumentNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_block_argument_node()).as_node())
+        }
+        k116_ if k116_.kind() == prism.Kind.BlockNode => self_.visit_below(rs.opt.unwrap(node.as_block_node()).as_node())
+        k117_ if k117_.kind() == prism.Kind.BlockParametersNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_block_parameters_node()).as_node())
+        }
+        k118_ if k118_.kind() == prism.Kind.BreakNode => self_.visit_below(rs.opt.unwrap(node.as_break_node()).as_node())
+        k119_ if k119_.kind() == prism.Kind.CallAndWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_call_and_write_node()).as_node())
+        }
+        k120_ if k120_.kind() == prism.Kind.CallNode => self_.visit_below(rs.opt.unwrap(node.as_call_node()).as_node())
+        k121_ if k121_.kind() == prism.Kind.CallOperatorWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_call_operator_write_node()).as_node())
+        }
+        k122_ if k122_.kind() == prism.Kind.CallOrWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_call_or_write_node()).as_node())
+        }
+        k123_ if k123_.kind() == prism.Kind.CallTargetNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_call_target_node()).as_node())
+        }
+        k124_ if k124_.kind() == prism.Kind.CapturePatternNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_capture_pattern_node()).as_node())
+        }
+        k125_ if k125_.kind() == prism.Kind.CaseMatchNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_case_match_node()).as_node())
+        }
+        k126_ if k126_.kind() == prism.Kind.CaseNode => self_.visit_below(rs.opt.unwrap(node.as_case_node()).as_node())
+        k127_ if k127_.kind() == prism.Kind.ClassNode => self_.visit_below(rs.opt.unwrap(node.as_class_node()).as_node())
+        k128_ if k128_.kind() == prism.Kind.ClassVariableAndWriteNode => self_.visit_below(rs.opt.unwrap(node.as_class_variable_and_write_node()).as_node())
+        k129_ if k129_.kind() == prism.Kind.ClassVariableOperatorWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_class_variable_operator_write_node()).as_node())
+        }
+        k130_ if k130_.kind() == prism.Kind.ClassVariableOrWriteNode => self_.visit_below(rs.opt.unwrap(node.as_class_variable_or_write_node()).as_node())
+        k131_ if k131_.kind() == prism.Kind.ClassVariableWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_class_variable_write_node()).as_node())
+        }
+        k132_ if k132_.kind() == prism.Kind.ConstantAndWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_constant_and_write_node()).as_node())
+        }
+        k133_ if k133_.kind() == prism.Kind.ConstantOperatorWriteNode => self_.visit_below(rs.opt.unwrap(node.as_constant_operator_write_node()).as_node())
+        k134_ if k134_.kind() == prism.Kind.ConstantOrWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_constant_or_write_node()).as_node())
+        }
+        k135_ if k135_.kind() == prism.Kind.ConstantPathAndWriteNode => self_.visit_below(rs.opt.unwrap(node.as_constant_path_and_write_node()).as_node())
+        k136_ if k136_.kind() == prism.Kind.ConstantPathNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_constant_path_node()).as_node())
+        }
+        k137_ if k137_.kind() == prism.Kind.ConstantPathOperatorWriteNode => self_.visit_below(rs.opt.unwrap(node.as_constant_path_operator_write_node()).as_node())
+        k138_ if k138_.kind() == prism.Kind.ConstantPathOrWriteNode => self_.visit_below(rs.opt.unwrap(node.as_constant_path_or_write_node()).as_node())
+        k139_ if k139_.kind() == prism.Kind.ConstantPathTargetNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_constant_path_target_node()).as_node())
+        }
+        k140_ if k140_.kind() == prism.Kind.ConstantPathWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_constant_path_write_node()).as_node())
+        }
+        k141_ if k141_.kind() == prism.Kind.ConstantWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_constant_write_node()).as_node())
+        }
+        k142_ if k142_.kind() == prism.Kind.DefNode => self_.visit_below(rs.opt.unwrap(node.as_def_node()).as_node())
+        k143_ if k143_.kind() == prism.Kind.DefinedNode => self_.visit_below(rs.opt.unwrap(node.as_defined_node()).as_node())
+        k144_ if k144_.kind() == prism.Kind.ElseNode => self_.visit_below(rs.opt.unwrap(node.as_else_node()).as_node())
+        k145_ if k145_.kind() == prism.Kind.EmbeddedStatementsNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_embedded_statements_node()).as_node())
+        }
+        k146_ if k146_.kind() == prism.Kind.EmbeddedVariableNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_embedded_variable_node()).as_node())
+        }
+        k147_ if k147_.kind() == prism.Kind.EnsureNode => self_.visit_below(rs.opt.unwrap(node.as_ensure_node()).as_node())
+        k148_ if k148_.kind() == prism.Kind.ErrorRecoveryNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_error_recovery_node()).as_node())
+        }
+        k149_ if k149_.kind() == prism.Kind.FindPatternNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_find_pattern_node()).as_node())
+        }
+        k150_ if k150_.kind() == prism.Kind.FlipFlopNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_flip_flop_node()).as_node())
+        }
+        k151_ if k151_.kind() == prism.Kind.ForNode => self_.visit_below(rs.opt.unwrap(node.as_for_node()).as_node())
+        k152_ if k152_.kind() == prism.Kind.ForwardingSuperNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_forwarding_super_node()).as_node())
+        }
+        k153_ if k153_.kind() == prism.Kind.GlobalVariableAndWriteNode => self_.visit_below(rs.opt.unwrap(node.as_global_variable_and_write_node()).as_node())
+        k154_ if k154_.kind() == prism.Kind.GlobalVariableOperatorWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_global_variable_operator_write_node()).as_node())
+        }
+        k155_ if k155_.kind() == prism.Kind.GlobalVariableOrWriteNode => self_.visit_below(rs.opt.unwrap(node.as_global_variable_or_write_node()).as_node())
+        k156_ if k156_.kind() == prism.Kind.GlobalVariableWriteNode => self_.visit_below(rs.opt.unwrap(node.as_global_variable_write_node()).as_node())
+        k157_ if k157_.kind() == prism.Kind.HashNode => self_.visit_below(rs.opt.unwrap(node.as_hash_node()).as_node())
+        k158_ if k158_.kind() == prism.Kind.HashPatternNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_hash_pattern_node()).as_node())
+        }
+        k159_ if k159_.kind() == prism.Kind.IfNode => self_.visit_below(rs.opt.unwrap(node.as_if_node()).as_node())
+        k160_ if k160_.kind() == prism.Kind.ImaginaryNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_imaginary_node()).as_node())
+        }
+        k161_ if k161_.kind() == prism.Kind.ImplicitNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_implicit_node()).as_node())
+        }
+        k162_ if k162_.kind() == prism.Kind.InNode => self_.visit_below(rs.opt.unwrap(node.as_in_node()).as_node())
+        k163_ if k163_.kind() == prism.Kind.IndexAndWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_index_and_write_node()).as_node())
+        }
+        k164_ if k164_.kind() == prism.Kind.IndexOperatorWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_index_operator_write_node()).as_node())
+        }
+        k165_ if k165_.kind() == prism.Kind.IndexOrWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_index_or_write_node()).as_node())
+        }
+        k166_ if k166_.kind() == prism.Kind.IndexTargetNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_index_target_node()).as_node())
+        }
+        k167_ if k167_.kind() == prism.Kind.InstanceVariableAndWriteNode => self_.visit_below(rs.opt.unwrap(node.as_instance_variable_and_write_node()).as_node())
+        k168_ if k168_.kind() == prism.Kind.InstanceVariableOperatorWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_instance_variable_operator_write_node()).as_node())
+        }
+        k169_ if k169_.kind() == prism.Kind.InstanceVariableOrWriteNode => self_.visit_below(rs.opt.unwrap(node.as_instance_variable_or_write_node()).as_node())
+        k170_ if k170_.kind() == prism.Kind.InstanceVariableWriteNode => self_.visit_below(rs.opt.unwrap(node.as_instance_variable_write_node()).as_node())
+        k171_ if k171_.kind() == prism.Kind.InterpolatedMatchLastLineNode => self_.visit_below(rs.opt.unwrap(node.as_interpolated_match_last_line_node()).as_node())
+        k172_ if k172_.kind() == prism.Kind.InterpolatedRegularExpressionNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_interpolated_regular_expression_node()).as_node())
+        }
+        k173_ if k173_.kind() == prism.Kind.InterpolatedStringNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_interpolated_string_node()).as_node())
+        }
+        k174_ if k174_.kind() == prism.Kind.InterpolatedSymbolNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_interpolated_symbol_node()).as_node())
+        }
+        k175_ if k175_.kind() == prism.Kind.InterpolatedXStringNode => self_.visit_below(rs.opt.unwrap(node.as_interpolated_x_string_node()).as_node())
+        k176_ if k176_.kind() == prism.Kind.KeywordHashNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_keyword_hash_node()).as_node())
+        }
+        k177_ if k177_.kind() == prism.Kind.LambdaNode => self_.visit_below(rs.opt.unwrap(node.as_lambda_node()).as_node())
+        k178_ if k178_.kind() == prism.Kind.LocalVariableAndWriteNode => self_.visit_below(rs.opt.unwrap(node.as_local_variable_and_write_node()).as_node())
+        k179_ if k179_.kind() == prism.Kind.LocalVariableOperatorWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_local_variable_operator_write_node()).as_node())
+        }
+        k180_ if k180_.kind() == prism.Kind.LocalVariableOrWriteNode => self_.visit_below(rs.opt.unwrap(node.as_local_variable_or_write_node()).as_node())
+        k181_ if k181_.kind() == prism.Kind.LocalVariableWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_local_variable_write_node()).as_node())
+        }
+        k182_ if k182_.kind() == prism.Kind.MatchPredicateNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_match_predicate_node()).as_node())
+        }
+        k183_ if k183_.kind() == prism.Kind.MatchRequiredNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_match_required_node()).as_node())
+        }
+        k184_ if k184_.kind() == prism.Kind.MatchWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_match_write_node()).as_node())
+        }
+        k185_ if k185_.kind() == prism.Kind.ModuleNode => self_.visit_below(rs.opt.unwrap(node.as_module_node()).as_node())
+        k186_ if k186_.kind() == prism.Kind.MultiTargetNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_multi_target_node()).as_node())
+        }
+        k187_ if k187_.kind() == prism.Kind.MultiWriteNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_multi_write_node()).as_node())
+        }
+        k188_ if k188_.kind() == prism.Kind.NextNode => self_.visit_below(rs.opt.unwrap(node.as_next_node()).as_node())
+        k189_ if k189_.kind() == prism.Kind.OptionalKeywordParameterNode => self_.visit_below(rs.opt.unwrap(node.as_optional_keyword_parameter_node()).as_node())
+        k190_ if k190_.kind() == prism.Kind.OptionalParameterNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_optional_parameter_node()).as_node())
+        }
+        k191_ if k191_.kind() == prism.Kind.OrNode => self_.visit_below(rs.opt.unwrap(node.as_or_node()).as_node())
+        k192_ if k192_.kind() == prism.Kind.ParametersNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_parameters_node()).as_node())
+        }
+        k193_ if k193_.kind() == prism.Kind.ParenthesesNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_parentheses_node()).as_node())
+        }
+        k194_ if k194_.kind() == prism.Kind.PinnedExpressionNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_pinned_expression_node()).as_node())
+        }
+        k195_ if k195_.kind() == prism.Kind.PinnedVariableNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_pinned_variable_node()).as_node())
+        }
+        k196_ if k196_.kind() == prism.Kind.PostExecutionNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_post_execution_node()).as_node())
+        }
+        k197_ if k197_.kind() == prism.Kind.PreExecutionNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_pre_execution_node()).as_node())
+        }
+        k198_ if k198_.kind() == prism.Kind.ProgramNode => self_.visit_below(rs.opt.unwrap(node.as_program_node()).as_node())
+        k199_ if k199_.kind() == prism.Kind.RangeNode => self_.visit_below(rs.opt.unwrap(node.as_range_node()).as_node())
+        k200_ if k200_.kind() == prism.Kind.RescueModifierNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_rescue_modifier_node()).as_node())
+        }
+        k201_ if k201_.kind() == prism.Kind.RescueNode => self_.visit_below(rs.opt.unwrap(node.as_rescue_node()).as_node())
+        k202_ if k202_.kind() == prism.Kind.ReturnNode => self_.visit_below(rs.opt.unwrap(node.as_return_node()).as_node())
+        k203_ if k203_.kind() == prism.Kind.ShareableConstantNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_shareable_constant_node()).as_node())
+        }
+        k204_ if k204_.kind() == prism.Kind.SingletonClassNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_singleton_class_node()).as_node())
+        }
+        k205_ if k205_.kind() == prism.Kind.SplatNode => self_.visit_below(rs.opt.unwrap(node.as_splat_node()).as_node())
+        k206_ if k206_.kind() == prism.Kind.StatementsNode => {
+            self_.visit_below(rs.opt.unwrap(node.as_statements_node()).as_node())
+        }
+        k207_ if k207_.kind() == prism.Kind.SuperNode => self_.visit_below(rs.opt.unwrap(node.as_super_node()).as_node())
+        k208_ if k208_.kind() == prism.Kind.UndefNode => self_.visit_below(rs.opt.unwrap(node.as_undef_node()).as_node())
+        k209_ if k209_.kind() == prism.Kind.UnlessNode => self_.visit_below(rs.opt.unwrap(node.as_unless_node()).as_node())
+        k210_ if k210_.kind() == prism.Kind.UntilNode => self_.visit_below(rs.opt.unwrap(node.as_until_node()).as_node())
+        k211_ if k211_.kind() == prism.Kind.WhenNode => self_.visit_below(rs.opt.unwrap(node.as_when_node()).as_node())
+        k212_ if k212_.kind() == prism.Kind.WhileNode => self_.visit_below(rs.opt.unwrap(node.as_while_node()).as_node())
+        k213_ if k213_.kind() == prism.Kind.YieldNode => self_.visit_below(rs.opt.unwrap(node.as_yield_node()).as_node())
+        _ => {}
+    }
+}
+
+pub fn Builder.visit_direct(mut self_: Builder, node: prism.Node) {
+    match node.kind() {
+        .StatementsNode => self_.visit_statements_node(rs.opt.unwrap(node.as_statements_node()))
+        .ArgumentsNode => self_.visit_arguments_node(rs.opt.unwrap(node.as_arguments_node()))
+        .ElseNode => self_.visit_else_node(rs.opt.unwrap(node.as_else_node()))
+        .EnsureNode => self_.visit_ensure_node(rs.opt.unwrap(node.as_ensure_node()))
+        .RescueNode => self_.visit_rescue_node(rs.opt.unwrap(node.as_rescue_node()))
+        .BlockNode => self_.visit_block_node(rs.opt.unwrap(node.as_block_node()))
+        .BlockArgumentNode => self_.visit_block_argument_node(rs.opt.unwrap(node.as_block_argument_node()))
+        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
+        .ConstantPathNode => self_.visit_constant_path_node(rs.opt.unwrap(node.as_constant_path_node()))
+        .LocalVariableTargetNode => self_.visit_local_variable_target_node(rs.opt.unwrap(node.as_local_variable_target_node()))
+        .ParametersNode => self_.visit_parameters_node(rs.opt.unwrap(node.as_parameters_node()))
+        .SplatNode => self_.visit_splat_node(rs.opt.unwrap(node.as_splat_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Builder.visit_below(mut self_: Builder, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Builder.visit(mut self_: Builder, node: prism.Node) {
+    let s = self_.conv(node)
+    self_.pending.push(s)
+}
+
+pub fn Builder.visit_statements_node(mut self_: Builder, node: prism.StatementsNode) {
+    let s = self_.conv(node.as_node())
+    self_.pending.push(s)
+}
+
+pub fn Builder.visit_arguments_node(mut self_: Builder, node: prism.ArgumentsNode) {
+    for a in node.arguments().iter() {
+        let s = self_.conv(a)
+        self_.pending.push(s)
+    }
+}
+
+pub fn Builder.visit_else_node(mut self_: Builder, node: prism.ElseNode) { self_.visit(node.as_node()) }
+
+pub fn Builder.visit_ensure_node(mut self_: Builder, node: prism.EnsureNode) { self_.visit(node.as_node()) }
+
+pub fn Builder.visit_rescue_node(mut self_: Builder, node: prism.RescueNode) {
+    let s = self_.resbody(node)
+    self_.pending.push(s)
+}
+
+pub fn Builder.visit_block_node(mut self_: Builder, node: prism.BlockNode) {
+    let s = self_.generic(node.as_node())
+    self_.pending.push(s)
+}
+
+pub fn Builder.visit_block_argument_node(mut self_: Builder, node: prism.BlockArgumentNode) { self_.visit(node.as_node()) }
+
+pub fn Builder.visit_call_node(mut self_: Builder, node: prism.CallNode) { self_.visit(node.as_node()) }
+
+pub fn Builder.visit_constant_path_node(mut self_: Builder, node: prism.ConstantPathNode) { self_.visit(node.as_node()) }
+
+pub fn Builder.visit_local_variable_target_node(mut self_: Builder, node: prism.LocalVariableTargetNode) { self_.visit(node.as_node()) }
+
+pub fn Builder.visit_parameters_node(mut self_: Builder, node: prism.ParametersNode) { self_.visit(node.as_node()) }
+
+pub fn Builder.visit_splat_node(mut self_: Builder, node: prism.SplatNode) { self_.visit(node.as_node()) }
+
+pub struct CommentInfo {
+    end: u64
+    /// 0-based line of its start (`loc.line`).
+    line: u64
+    text: Vec<u8>
+}
+
+/// What [Associator] reads but never changes.
+@derive(Copy)
+pub struct AssociatorCx {
+    tree: view Tree
+    comments: [CommentInfo]
+    lines: view rn.source.LineIndex
+}
+
+pub struct Associator {
+    cur: u64
+    /// Comments (indices) associated with each node.
+    map: Vec<Vec<u64>>
+}
+
+pub fn Associator.current(self_: Associator, self__cx: AssociatorCx) -> Option<view CommentInfo> { rs.seq.get_view(self__cx.comments, self_.cur) }
+
+pub fn Associator.last_line(self_: Associator, self__cx: AssociatorCx, n: u64) -> u64 { self__cx.lines.line_of(self__cx.tree.nodes[n].end) }
+
+pub fn Associator.take(mut self_: Associator, self__cx: AssociatorCx, n: u64) {
+    self_.map[n].push(self_.cur)
+    self_.cur += 1
+}
+
+pub fn Associator.visit(mut self_: Associator, self__cx: AssociatorCx, n: u64) {
+    let node = self__cx.tree.nodes[n]
+    if node.kind != K.Begin {
+        while (match self_.current(self__cx) { .Some(c) => c.end <= node.start, .None => false }) { self_.take(self__cx, n) }
+    }
+    let .Some(c) = self_.current(self__cx) else { return }
+    if c.line <= self_.last_line(self__cx, n) || node.heredoc {
+        let kids: Vec<u64> = ({
+            let o215_: Vec<u64> = []
+            for s in node.slots {
+                let .Some(x214_) = match s {
+                    Slot.N(i) if self__cx.tree.nodes[i].expr => Option.Some(i)
+                    _ => Option<u64>.None
+                } else { continue }
+                o215_.push(x214_)
+            }
+            o215_
+        })
+        rs.seq.sort_by_key(mut kids, { i => self__cx.tree.nodes[i].start })
+        for k in kids { self_.visit(self__cx, k) }
+        let end = self__cx.tree.nodes[n].end
+        while (match self_.current(self__cx) { .Some(c) => c.end <= end, .None => false }) { self_.take(self__cx, n) }
+        let last = self_.last_line(self__cx, n)
+        while (match self_.current(self__cx) { .Some(c) => c.line == last, .None => false }) { self_.take(self__cx, n) }
+    }
+}
+
+pub fn associate(tree: Tree, comments: [CommentInfo], lines: rn.source.LineIndex) -> Vec<Vec<u64>> needs { rx.Cache } {
+    let (a, a_cx) = (Associator { cur: 0, map: Vec.filled((tree.nodes.len()), ([])) }, AssociatorCx { tree, comments, lines })
+    // `advance_through_directives`.
+    if (match a.current(a_cx) { .Some(c) => c.text[..].starts_with(b"#!"), .None => false }) { a.cur += 1 }
+    if (match a.current(a_cx) { .Some(c) => MAGIC_RE().is_match(c.text[..]), .None => false }) { a.cur += 1 }
+    if (match a.current(a_cx) { .Some(c) => ENCODING_RE().is_match(c.text[..]), .None => false }) { a.cur += 1 }
+    if tree.root is .Some(root) { a.visit(a_cx, root) }
+    a.map
+}
+
+@derive(Copy)
+pub struct Ctx {
+    src: [u8]
+    tree: view Tree
+    comments: [CommentInfo]
+    assoc: [Vec<u64>]
+    lines: view rn.source.LineIndex
+    cop: view Configured
+    /// Decodes source bytes to UTF-8 (`SourceFile.decode_bytes`).
+    source: view rn.source.SourceFile
+}
+
+/// Where upstream's `on_class`/`on_module` raises: the class or module's
+/// start and the `RuboCop::AST` class whose `namespace` is undefined.
+pub struct Raised {
+    at: u64
+    class: str
+}
+
+/// [`check`] with the file's node index.
+pub fn check_indexed(src: [u8], nodes: rn.cops.nodes.NodeIndex, root: prism.Node, comments: [rn.directives.comments.Comment], lines: rn.source.LineIndex, cop: Configured, source: rn.source.SourceFile) -> (Vec<rn.offense.Offense>, Vec<Raised>) needs { prism.C, rx.Cache } {
+    if nodes.ids_of(prism.Kind.ClassNode).is_empty() && nodes.ids_of(prism.Kind.ModuleNode).is_empty() { return ([], []) }
+    run(src, root, comments, lines, cop, source)
+}
+
+pub fn run(src: [u8], root: prism.Node, comments: [rn.directives.comments.Comment], lines: rn.source.LineIndex, cop: Configured, source: rn.source.SourceFile) -> (Vec<rn.offense.Offense>, Vec<Raised>) needs { rx.Cache } {
+    let tree = Builder.build(root, cop.settings.whitequark)
+    // `Comment#text` comes from Parser's buffer: transcoded to UTF-8, so a
+    // non-ASCII annotation keyword matches in a non-UTF-8 file.
+    let infos: Vec<CommentInfo> = []
+    for c in comments {
+        let raw = c.text(src)
+        let buffer_text: Vec<u8> = if rs.bytes.is_ascii(raw) {
+            raw.to_vec()
+        } else {
+            let text = source.decode_bytes(raw)
+            if rs.text.bytes(text) == raw { raw.to_vec() } else { std.bytes.of_str(text) }
+        }
+        infos.push(CommentInfo { end: c.end, line: lines.line_of(c.begin), text: move buffer_text })
+    }
+    let assoc = associate(tree, infos, lines)
+    let ctx = Ctx { src, tree, comments: infos, assoc, lines, cop, source }
+    let out: Vec<rn.offense.Offense> = []
+    let raised: Vec<(u64, Raised)> = []
+    for i in 0..tree.nodes.len() {
+        let body = match tree.nodes[i].kind {
+            K.Class => match tree.nodes[i].slots[2] {
+                Slot.Nil => continue
+                b => b
+            }
+            K.Module => tree.nodes[i].slots[1]
+            _ => continue
+        }
+        match ctx.check(i, body) {
+            .Ok(.Some(o)) => out.push(move o)
+            .Ok(.None) => {}
+            .Err(class) => raised.push((i, Raised { at: tree.nodes[i].start, class: "${class}" }))
+        }
+    }
+    // The commissioner calls `on_class`/`on_module` walking the tree in
+    // pre-order; errors are reported in that order.
+    if raised.len() > 1 {
+        let rank = preorder_ranks(tree)
+        rs.seq.sort_by_key(mut raised, { p227_ =>
+            let (i, _) = p227_
+            rank[i]
+        })
+    }
+    let classes: Vec<Raised> = []
+    for i in 0..raised.len() { classes.push(Raised { at: raised[i].1.at, class: "${raised[i].1.class}" }) }
+    (move out, move classes)
+}
+
+/// Each node's position in a pre-order walk of the tree from its root.
+pub fn preorder_ranks(tree: Tree) -> Vec<u64> {
+    let rank: Vec<u64> = Vec.filled((tree.nodes.len()), (u64.MAX))
+    let stack: Vec<u64> = ({
+        let o231_: Vec<u64> = []
+        for x230_ in rs.opt.list(tree.root) { o231_.push(x230_) }
+        o231_
+    })
+    let next: u64 = 0
+    while stack.try_pop() is .Some(i) {
+        rank[i] = next
+        next += 1
+        let v233_ = tree.nodes[i].slots
+        for i232_ in 0..v233_.len() {
+            let s = v233_[v233_.len() - 1 - i232_]
+            if s is Slot.N(c) { stack.push(c) }
+        }
+    }
+    rank
+}
+
+pub fn Ctx.node(self_: Ctx, i: u64) -> view PNode { self_.tree.nodes[i] }
+
+pub fn Ctx.line(self_: Ctx, i: u64) -> u64 { self_.lines.line_of(self_.node(i).start) }
+
+/// `check`: the offense, if any, or `Err` with the class of the node
+/// whose `namespace` raises.
+pub fn Ctx.check(self_: Ctx, n: u64, body: Slot) -> Result<Option<rn.offense.Offense>, str> needs { rx.Cache } {
+    match self_.check_unless_raised(n, body) {
+        .Ok(o) => .Ok(move o)
+        .Err(.Some(class)) => .Err(class)
+        .Err(.None) => .Ok(Option<rn.offense.Offense>.None)
+    }
+}
+
+pub fn Ctx.check_unless_raised(self_: Ctx, n: u64, body: Slot) -> Result<Option<rn.offense.Offense>, Option<str>> needs { rx.Cache } {
+    if self_.namespace_(body) || self_.documentation_comment(n) || self_.constant_allowed(n) || self_.nodoc_self_or_outer_module(n) || self_.include_statement_only(body) { return .Ok(Option<rn.offense.Offense>.None) }
+    let node = self_.node(n)
+    let .Some(ident) = node.ident else { return .Ok(Option<rn.offense.Offense>.None) }
+    let identifier = (match self_.identifier(n) { .Ok(t234_) => t234_, .Err(e_) => return .Err(e_) })
+    let kind = if node.kind == K.Class { "class" } else { "module" }
+    let message = "Missing top-level documentation comment for `${kind} ${identifier}`."
+    .Ok(Option.Some(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, node.start, ident.location().end(), Option<Vec<rn.offense.Edit>>.None)))
+}
+
+// `namespace?`
+pub fn Ctx.namespace_(self_: Ctx, body: Slot) -> bool {
+    let Slot.N(b) = body else { return false }
+    let node = self_.node(b)
+    if node.kind == K.Begin {
+        node.slots.all({ s => match s {
+            Slot.N(c) => self_.constant_definition(c) || self_.constant_visibility(c)
+            _ => false
+        } })
+    } else { self_.constant_definition(b) }
+}
+
+pub fn Ctx.constant_definition(self_: Ctx, i: u64) -> bool {
+    match (self_.node(i).kind) {
+        K.Class | K.Module | K.Casgn => true
+        _ => false
+    }
+}
+
+/// `(send nil? {:public_constant :private_constant} ({sym str} _))`
+pub fn Ctx.constant_visibility(self_: Ctx, i: u64) -> bool {
+    let n = self_.node(i)
+    n.kind == K.Send && n.slots.len() == 3 && n.slots[0] == Slot.Nil && match (n.name) {
+        k237_ if (k237_ == b"public_constant" || k237_ == b"private_constant") => true
+        _ => false
+    } && match (n.slots[2]) {
+        Slot.N(a) if (match (self_.node(a).kind) {
+            K.Sym | K.Str => true
+            _ => false
+        }) => true
+        _ => false
+    }
+}
+
+/// `(send nil? {:include :extend :prepend} const)`
+pub fn Ctx.include_statement(self_: Ctx, i: u64) -> bool {
+    let n = self_.node(i)
+    n.kind == K.Send && n.slots.len() == 3 && n.slots[0] == Slot.Nil && match (n.name) {
+        k238_ if (k238_ == b"include" || k238_ == b"extend" || k238_ == b"prepend") => true
+        _ => false
+    } && match (n.slots[2]) {
+        Slot.N(a) if (self_.node(a).kind == K.Const) => true
+        _ => false
+    }
+}
+
+// `include_statement_only?`: every child, recursively, is a node.
+pub fn Ctx.include_statement_only(self_: Ctx, s: Slot) -> bool {
+    let Slot.N(i) = s else { return false }
+    self_.include_statement(i) || self_.node(i).slots.all({ c => self_.include_statement_only(c) })
+}
+
+// `DocumentationComment#documentation_comment?`
+pub fn Ctx.documentation_comment(self_: Ctx, n: u64) -> bool needs { rx.Cache } {
+    let line = self_.line(n)
+    let preceding: Vec<u64> = []
+    for c in self_.assoc[n] {
+        if self_.comments[c].line < line { preceding.push(c) }
+    }
+    if preceding.len() == 0 { return false }
+    let last = preceding[preceding.len() - 1]
+    if line - self_.comments[last].line != 1 || !COMMENT_LINE_RE().is_match(self_.comments[last].text[..]) { return false }
+    for i in preceding {
+        if !self_.annotation(self_.comments[i].text[..]) && !INTERPRETER_RE().is_match(self_.comments[i].text[..]) && !rn.directives.directive.DirectiveComment.new(Option<rn.directives.comments.Comment>.None, self_.comments[i].text.clone(), self_.comments[i].line.to_i64()).is_directive() {
+            return true
+        }
+    }
+    false
+}
+
+// `AnnotationComment#annotation?`
+pub fn Ctx.annotation(self_: Ctx, text: [u8]) -> bool needs { rx.Cache } {
+    let .Some(re) = self_.cop.annotation else { return false }
+    let text = std.text.from_utf8_lossy(text)
+    let .Some(caps) = re.captures(text) else { return false }
+    let keyword: [u8] = if caps.pos(2) is .Some((a, b)) { rs.text.bytes(text)[a..b] } else { [] }
+    let colon = caps.pos(3).is_some()
+    let space = caps.pos(4).is_some()
+    let note = caps.pos(5).is_some()
+    if !(colon || space) { return false }
+    let kw = std.text.from_utf8_lossy(keyword)
+    let just_keyword_of_sentence = kw == capitalize(kw) && !colon && space && note
+    !just_keyword_of_sentence
+}
+
+// `constant_allowed?`
+pub fn Ctx.constant_allowed(self_: Ctx, n: u64) -> bool {
+    let .Some(ident) = self_.node(n).ident else { return false }
+    let short = if ident.as_constant_read_node() is .Some(c) { c.name().as_slice().to_vec() } else if ident.as_constant_path_node() is .Some(p) {
+        match p.name() {
+            .Some(name) => name.as_slice().to_vec()
+            .None => return false
+        }
+    } else { return false }
+    self_.cop.settings.allowed_constants.any({ a => a == self_.source.decode_bytes(short).clone() })
+}
+
+// `nodoc_self_or_outer_module?`
+pub fn Ctx.nodoc_self_or_outer_module(self_: Ctx, n: u64) -> bool needs { rx.Cache } {
+    if self_.nodoc_comment(Option.Some(n), false) { return true }
+    let compact = (match self_.node(n).ident { .Some(id) => ({
+        let o249_ = false
+        for x248_ in rs.bytes.windows(id.location().as_slice(), 2) {
+            let w = x248_
+            if (w == b"::") {
+                o249_ = true
+                break
+            }
+        }
+        o249_
+    }), .None => false })
+    compact && self_.nodoc_comment(self_.outer_module(n), false)
+}
+
+/// `def_node_search :outer_module, '(const (const nil? _) _)'`: the
+/// first match in pre-order (`each_node`, Parser children order).
+pub fn Ctx.outer_module(self_: Ctx, i: u64) -> Option<u64> {
+    let node = self_.node(i)
+    if node.kind == K.Const && node.slots[0] is Slot.N(inner) && self_.node(inner).kind == K.Const && self_.node(inner).slots[0] == Slot.Nil { return .Some(i) }
+    ({
+        let o251_: Option<u64> = .None
+        for x250_ in node.slots {
+            let s = x250_
+            o251_ = match s {
+            Slot.N(c) => self_.outer_module(c)
+            _ => Option<u64>.None
+        }
+            if o251_.is_some() { break }
+        }
+        o251_
+    })
+}
+
+// `nodoc_comment?`
+pub fn Ctx.nodoc_comment(self_: Ctx, node: Option<u64>, require_all: bool) -> bool needs { rx.Cache } {
+    let node = node
+    let require_all = require_all
+    while node is .Some(n) {
+        let nodoc = match rs.seq.first(self_.node(n).slots) {
+            .None | .Some(Slot.Nil) => return false
+            .Some(Slot.Atom) => Option<u64>.None
+            .Some(Slot.N(f)) => (match rs.seq.first(self_.assoc[f]) { .Some(c) => Option.Some(c), .None => Option<u64>.None })
+        }
+        if nodoc is .Some(c) && self_.comments[c].line == self_.line(n) {
+            let re = if require_all { NODOC_ALL_RE() } else { NODOC_RE() }
+            if re.is_match(self_.comments[c].text[..]) { return true }
+        }
+        node = self_.node(n).parent
+        require_all = true
+    }
+    false
+}
+
+/// `identifier`: the class/module names from the outermost, or `None`
+/// where upstream raises (a namespace it cannot qualify).
+pub fn Ctx.identifier(self_: Ctx, n: u64) -> Result<str, Option<str>> {
+    let chain: Vec<u64> = [n]
+    let p = self_.node(n).parent
+    while p is .Some(a) {
+        if match (self_.node(a).kind) {
+            K.Class | K.Module => true
+            _ => false
+        } { chain.push(a) }
+        p = self_.node(a).parent
+    }
+    let parts: Vec<str> = []
+    let v255_ = chain
+    for i254_ in 0..v255_.len() {
+        let c = v255_[v255_.len() - 1 - i254_]
+        for part in (match self_.qualify_const((match rs.opt.ok_or(self_.node(c).ident, Option<str>.None) { .Ok(t253_) => t253_, .Err(e_) => return .Err(e_) })) { .Ok(t252_) => t252_, .Err(e_) => return .Err(e_) }) { parts.push(part.clone()) }
+    }
+    .Ok(rs.text.replacen(rs.seq.join(parts, "::"), "::::", "::", 1))
+}
+
+/// `qualify_const`.
+pub fn Ctx.qualify_const(self_: Ctx, node: prism.Node) -> Result<Vec<str>, Option<str>> {
+    if node.as_constant_read_node() is .Some(c) {
+        return .Ok([(qualify_const_name(self_, c.name().as_slice()))])
+    }
+    // `(const (const nil :Encoding) :UTF_8)`, whatever the encoding.
+    if node.as_source_encoding_node().is_some() { return .Ok([("Encoding"), ("UTF_8")]) }
+    let p = (match rs.opt.ok_or(node.as_constant_path_node(), Option<str>.None) { .Ok(t256_) => t256_, .Err(e_) => return .Err(e_) })
+    let parts: Vec<str> = match p.parent() {
+        .None => [("::".clone())]
+        .Some(scope_) => {
+            // A constant to Prism may be a call to the Parser gem.
+            let lexer_const = match (scope_.as_constant_read_node(), scope_.as_constant_path_node()) {
+                (.Some(c), _) => Option.Some(rs.seq.first(c.name().as_slice()))
+                (_, .Some(p)) => Option.Some((match p.name() { .Some(m) => rs.seq.first(m.as_slice()), .None => Option<u8>.None }))
+                _ => Option<Option<u8>>.None
+            }
+            if (match lexer_const { .Some(f) => !qualify_const_call(self_, f), .None => false }) || scope_.as_source_encoding_node().is_some() {
+                (match self_.qualify_const(scope_) { .Ok(t257_) => t257_, .Err(e_) => return .Err(e_) })
+            } else if lexer_const.is_some() || qualifies_by_source(scope_) {
+                let (s, e) = range(scope_.location())
+                [(self_.source.decode_bytes(self_.src[s..e]).clone())]
+            } else { return .Err(Option.Some(ast_class(scope_).clone())) }
+        }
+    }
+    parts.push(qualify_const_name(self_, (match rs.opt.ok_or(p.name(), Option<str>.None) { .Ok(t258_) => t258_, .Err(e_) => return .Err(e_) }).as_slice()))
+    .Ok(move parts)
+}
+
+/// Parser's `str` or `dstr` for a Prism `StringNode`: a heredoc of two or
+/// more lines (or none) and a multi-line literal with an opening are `dstr`.
+pub fn string_kind(n: prism.StringNode) -> K {
+    let content = n.content_loc().as_slice()
+    match n.opening_loc() {
+        .Some(open) if open.as_slice().starts_with(b"<<") => {
+            match ({
+                let o260_: u64 = 0
+                for q261_ in content {
+                    let b = q261_
+                    if !(b == '\n') { continue }
+                    let x259_ = q261_
+                    o260_ += 1
+                }
+                o260_
+            }) {
+                1 => K.Str
+                _ => K.Dstr
+            }
+        }
+        .Some(open) if splits(open.as_slice(), content) => K.Dstr
+        _ => K.Str
+    }
+}
+
+/// Whether a quoted literal opened by `open` is split into parts at its
+/// newlines (`str` to `dstr`, `sym` to `dsym`): any newline but an escaped
+/// one in an interpolating literal.
+pub fn splits(open: [u8], content: [u8]) -> bool {
+    let interpolating = open == b"\"" || open == b":\"" || (open.starts_with(b"%") && !open.starts_with(b"%q") && !open.starts_with(b"%s"))
+    ({
+        let o263_ = false
+        let i264_: u64 = 0
+        for x265_ in content {
+            let x262_ = (i264_, x265_)
+            i264_ += 1
+            let (i, b) = x262_
+            if (b == '\n' && !(interpolating && i > 0 && content[i - 1] == '\\')) {
+                o263_ = true
+                break
+            }
+        }
+        o263_
+    })
+}
+
+/// The `RuboCop::AST` class (`Builder.NODE_MAP`) of the Parser node for a
+/// namespace `qualify_const` cannot name, whose `namespace` raises.
+pub fn ast_class(node: prism.Node) -> str from {} {
+    match node {
+        k266_ if (k266_.kind() == prism.Kind.IntegerNode || k266_.kind() == prism.Kind.SourceLineNode) => "IntNode"
+        k267_ if k267_.kind() == prism.Kind.FloatNode => "FloatNode"
+        k268_ if k268_.kind() == prism.Kind.RationalNode => "RationalNode"
+        k269_ if k269_.kind() == prism.Kind.ImaginaryNode => "ComplexNode"
+        k270_ if k270_.kind() == prism.Kind.StringNode => match string_kind(rs.opt.unwrap(node.as_string_node())) {
+            K.Dstr => "DstrNode"
+            _ => "StrNode"
+        }
+        k271_ if (k271_.kind() == prism.Kind.SourceFileNode || k271_.kind() == prism.Kind.XStringNode || k271_.kind() == prism.Kind.InterpolatedXStringNode) => "StrNode"
+        k272_ if k272_.kind() == prism.Kind.InterpolatedStringNode => "DstrNode"
+        k273_ if k273_.kind() == prism.Kind.SymbolNode => {
+            let sym = rs.opt.unwrap(node.as_symbol_node())
+            match sym.opening_loc() {
+                .Some(o) if splits(o.as_slice(), sym.content_loc().as_slice()) => "Node"
+                _ => "SymbolNode"
+            }
+        }
+        k274_ if (k274_.kind() == prism.Kind.RegularExpressionNode || k274_.kind() == prism.Kind.InterpolatedRegularExpressionNode) => { "RegexpNode" }
+        k275_ if k275_.kind() == prism.Kind.ArrayNode => "ArrayNode"
+        k276_ if k276_.kind() == prism.Kind.HashNode => "HashNode"
+        k277_ if (k277_.kind() == prism.Kind.CallNode || k277_.kind() == prism.Kind.LambdaNode) => "BlockNode"
+        k278_ if k278_.kind() == prism.Kind.SuperNode => match rs.opt.unwrap(node.as_super_node()).block() {
+            .Some(b) if b.as_block_node().is_some() => "BlockNode"
+            _ => "SuperNode"
+        }
+        k279_ if k279_.kind() == prism.Kind.ForwardingSuperNode => {
+            match rs.opt.unwrap(node.as_forwarding_super_node()).block() {
+                .Some(_) => "BlockNode"
+                .None => "SuperNode"
+            }
+        }
+        k280_ if k280_.kind() == prism.Kind.DefinedNode => "DefinedNode"
+        k281_ if k281_.kind() == prism.Kind.BeginNode => "KeywordBeginNode"
+        k282_ if (k282_.kind() == prism.Kind.IfNode || k282_.kind() == prism.Kind.UnlessNode) => "IfNode"
+        k283_ if k283_.kind() == prism.Kind.CaseNode => "CaseNode"
+        k284_ if k284_.kind() == prism.Kind.CaseMatchNode => "CaseMatchNode"
+        k285_ if k285_.kind() == prism.Kind.WhileNode => "WhileNode"
+        k286_ if k286_.kind() == prism.Kind.UntilNode => "UntilNode"
+        k287_ if k287_.kind() == prism.Kind.ForNode => "ForNode"
+        k288_ if k288_.kind() == prism.Kind.DefNode => "DefNode"
+        k289_ if k289_.kind() == prism.Kind.ClassNode => "ClassNode"
+        k290_ if k290_.kind() == prism.Kind.ModuleNode => "ModuleNode"
+        k291_ if k291_.kind() == prism.Kind.SingletonClassNode => "SelfClassNode"
+        _ => "Node"
+    }
+}
+
+/// `node.type?(:cbase, :self, :call) || node.variable?`.
+pub fn qualifies_by_source(node: prism.Node) -> bool {
+    match node {
+        k292_ if (k292_.kind() == prism.Kind.SelfNode || k292_.kind() == prism.Kind.LocalVariableReadNode || k292_.kind() == prism.Kind.ItLocalVariableReadNode || k292_.kind() == prism.Kind.InstanceVariableReadNode || k292_.kind() == prism.Kind.ClassVariableReadNode || k292_.kind() == prism.Kind.GlobalVariableReadNode) => true
+        k293_ if k293_.kind() == prism.Kind.CallNode => (match rs.opt.unwrap(node.as_call_node()).block() { .Some(b) => b.as_block_node().is_none(), .None => true })
+        _ => false
+    }
+}
+
+/// Ruby's `String#capitalize`.
+pub fn capitalize(s: str) -> str {
+    let out = ""
+    let first = true
+    for c in rs.text.chars(s) {
+        let one = std.text.from_scalar(c)
+        if first { out.push(one.upper()) } else { out.push(one.lower()) }
+        first = false
+    }
+    out
+}
+
+
+pub fn qualify_const_name(self_: Ctx, id: [u8]) -> str { self_.source.decode_bytes(id).clone() }
+
+pub fn qualify_const_call(self_: Ctx, first: Option<u8>) -> bool {
+    self_.cop.settings.whitequark && (match first { .Some(b) => b >= 0x80, .None => false })
+}

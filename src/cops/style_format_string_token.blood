@@ -1,0 +1,626 @@
+namespace rn.cops.style_format_string_token
+
+pub const COP_NAME: str = "Style/FormatStringToken"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleFormatStringToken), notes: "verified 2026-12-05, 0 diffs: offenses + -a/-A on repos, spec suite (mini corpus for -a/-A), styles x Mode x MaxUnannotated 0/1/100 x AllowedMethods/Patterns, Ruby 2.7/3.4/Prism, heredocs/dstr/CRLF/Shift_JIS/binary/__END__; `pub mod format_string` ports `Utils::FormatString`" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct FormatStringToken {
+
+}
+
+pub struct Config {
+    style: rn.cops.style_format_string_token.format_string.Style
+    max_unannotated: i64
+    conservative: bool
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+}
+
+pub fn FormatStringToken.name(self_: FormatStringToken) -> str from {} { COP_NAME }
+
+pub fn FormatStringToken.configure(self_: FormatStringToken, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let style = (match rs.opt.ok_or((match cop_config.get("EnforcedStyle") { .Some(x1_) => configure_sym(x1_), .None => Option<str>.None }), "EnforcedStyle is not a string") { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    let supported = match cop_config.get("SupportedStyles") {
+        .Some(rn.config.value.Value.Array(a)) => ({
+            let o3_: Vec<str> = []
+            for x4_ in a {
+                let .Some(x2_) = configure_sym(x4_) else { continue }
+                o3_.push(x2_)
+            }
+            o3_
+        })
+        _ => return .Err("SupportedStyles is not an array")
+    }
+    if !supported.contains(style) { return .Err("Unknown style ${style} selected!") }
+    let style = match style {
+        "annotated" => rn.cops.style_format_string_token.format_string.Style.Annotated
+        "template" => rn.cops.style_format_string_token.format_string.Style.Template
+        "unannotated" => rn.cops.style_format_string_token.format_string.Style.Unannotated
+        other => return .Err("unsupported EnforcedStyle ${other}")
+    }
+    // `detections.size <= nil` and the like raise upstream.
+    let max_unannotated = (match rs.opt.ok_or(cop_config.int("MaxUnannotatedPlaceholdersAllowed"), "MaxUnannotatedPlaceholdersAllowed is not an integer") { .Ok(t5_) => t5_, .Err(e_) => return .Err(e_) })
+    // `cop_config.fetch('Mode', :aggressive).to_sym`.
+    let conservative = match cop_config.get("Mode") {
+        .None => false
+        .Some(rn.config.value.Value.Str(s)) | .Some(rn.config.value.Value.Sym(s)) => s == "conservative"
+        .Some(other) => return .Err("Mode ${other.inspect()} has no to_sym")
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleFormatStringToken(Box.new(Config { style, max_unannotated, conservative, allowed: (match rn.cops.mixins.allowed_methods.AllowedMethods.from_config(cop_config) { .Ok(t6_) => t6_, .Err(e_) => return .Err(e_) }) })))
+}
+
+pub fn FormatStringToken.native_autocorrect(self_: FormatStringToken) -> bool { true }
+
+pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } { check(file.source.raw, file.parse.node(), self_) }
+
+/// Runs the cop over one parsed file.
+pub fn check(src: [u8], root: prism.Node, cfg: Config) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    // Every offense is a format sequence scanned from the source text, and
+    // every sequence starts with a `%`: a file without one has none (this
+    // cop keeps its own walk, whose send and dstr context is intricate).
+    if !rs.seq.contains(src, '%') { return [] }
+    let (v, v_cx) = (Checker { send: Option<Vec<u8>>.None, dstr_context: false, typical: Set.new(), offenses: [], seen: Set.new() }, CheckerCx { src, cfg })
+    v.visit(v_cx, root)
+    v.offenses
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+/// Whether a literal opening (`"`, `%q(`, `<<~'EOS'`, `:"`, ...) is an
+/// interpolating one, as far as `\`-newline continuations go.
+pub fn interpolating(opening: [u8]) -> bool {
+    if opening.starts_with(b"<<") { return !rs.seq.contains(opening, '\'') }
+    !(opening.starts_with(b"'") || opening.starts_with(b":'") || opening.starts_with(b"%q") || opening.starts_with(b"%w") || opening.starts_with(b"%i") || opening.starts_with(b"%s"))
+}
+
+/// Parser's `str` ranges for literal text `begin..end`: one per physical
+/// line, each ending after its newline (an empty last line is no `str`).
+/// An escaped newline does not end a line in an interpolating literal.
+pub fn split_lines(src: [u8], begin: u64, end: u64, interp: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start = begin
+    for j in begin..end {
+        if src[j] != '\n' { continue }
+        if interp {
+            let k = j
+            if k > begin && src[k - 1] == '\r' { k -= 1 }
+            let backslashes = ({
+                let o8_: u64 = 0
+                let v11_ = src[begin..k]
+                for i10_ in 0..v11_.len() {
+                    let q9_ = v11_[v11_.len() - 1 - i10_]
+                    let b = q9_
+                    if !(b == '\\') { break }
+                    let x7_ = q9_
+                    o8_ += 1
+                }
+                o8_
+            })
+            if backslashes % 2 == 1 { continue }
+        }
+        out.push((start, j + 1))
+        start = j + 1
+    }
+    if start < end { out.push((start, end)) }
+    out
+}
+
+/// Whether the value of literal text `seg` (an interpolating literal's when
+/// `interp`) contains a `%`.
+pub fn value_has_percent(seg: [u8], interp: bool) -> bool {
+    if !interp { return rs.seq.contains(seg, '%') }
+    let found: bool = false
+    let i: u64 = 0
+    while i < seg.len() {
+        match seg[i] {
+            '%' => return true
+            '\\' => { i = skip_escape(seg, i + 1, mut found) }
+            _ => { i += 1 }
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// Skips the escape whose character (after the `\`) is at `j`, setting
+/// `found` when it stands for a `%`. Returns the index after it.
+pub fn skip_escape(s: [u8], j: u64, mut found: bool) -> u64 {
+    let .Some(c) = rs.seq.get(s, j) else { return j }
+    match c {
+        'x' => {
+            let v: u32 = 0
+            let k = j + 1
+            while k < s.len() && k < j + 3 {
+                match skip_escape_hex(s[k]) {
+                    .Some(d) => { v = v * 16 + d }
+                    .None => break
+                }
+                k += 1
+            }
+            if k > j + 1 && v == 0x25 { found = true }
+            k
+        }
+        k12_ if (k12_ >= '0' && k12_ <= '7') => {
+            let v: u32 = 0
+            let k = j
+            while k < s.len() && k < j + 3 && (s[k] >= '0' && s[k] <= '7') {
+                v = v * 8 + (s[k] - '0').to_u32()
+                k += 1
+            }
+            if v & 0xff == 0x25 { found = true }
+            k
+        }
+        'u' => {
+            if rs.seq.get(s, j + 1) == Option.Some('{') {
+                let k = j + 2
+                while k < s.len() && s[k] != '}' {
+                    let st = k
+                    let v: u32 = 0
+                    while k < s.len() && skip_escape_hex(s[k]).is_some() {
+                        v = v * 16 + rs.opt.unwrap(skip_escape_hex(s[k]))
+                        k += 1
+                    }
+                    if k > st && v == 0x25 { found = true }
+                    if k == st { k += 1 }
+                }
+                k + 1
+            } else {
+                let v: u32 = 0
+                let k = j + 1
+                while k < s.len() && k < j + 5 && skip_escape_hex(s[k]).is_some() {
+                    v = v * 16 + rs.opt.unwrap(skip_escape_hex(s[k]))
+                    k += 1
+                }
+                if k == j + 5 && v == 0x25 { found = true }
+                k
+            }
+        }
+        'c' | 'C' | 'M' => {
+            let k = j + 1
+            if c != 'c' && rs.seq.get(s, k) == Option.Some('-') { k += 1 }
+            match rs.seq.get(s, k) {
+                .Some('\\') => {
+                    let ignored: bool = false
+                    skip_escape(s, k + 1, mut ignored)
+                }
+                .Some(_) => k + 1
+                .None => k
+            }
+        }
+        '%' => {
+            found = true
+            j + 1
+        }
+        _ => j + 1
+    }
+}
+
+/// A Parser `str` node, as `on_str` sees it.
+@derive(Copy)
+pub struct Str {
+    /// `str_contents(node.loc)`.
+    contents: (u64, u64)
+    /// `node.value.include?('%')`.
+    has_percent: bool
+    /// `format_string_in_typical_context?(node)`.
+    typical: bool
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: [u8]
+    cfg: view Config
+}
+
+pub struct Checker {
+    /// The method name of the innermost Parser `send` ancestor.
+    send: Option<Vec<u8>>
+    /// Whether a `dstr` ancestor is in a typical format context.
+    dstr_context: bool
+    /// Ranges of nodes that are in a typical format context.
+    typical: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+}
+
+pub const MESSAGE_ANNOTATED: str = "annotated tokens (like `%<foo>s`)"
+
+pub const MESSAGE_TEMPLATE: str = "template tokens (like `%{foo}`)"
+
+pub const MESSAGE_UNANNOTATED: str = "unannotated tokens (like `%s`)"
+
+pub fn message_text(style: rn.cops.style_format_string_token.format_string.Style) -> str from {} {
+    match style {
+        rn.cops.style_format_string_token.format_string.Style.Annotated => MESSAGE_ANNOTATED
+        rn.cops.style_format_string_token.format_string.Style.Template => MESSAGE_TEMPLATE
+        rn.cops.style_format_string_token.format_string.Style.Unannotated => MESSAGE_UNANNOTATED
+    }
+}
+
+pub fn Checker.is_typical(self_: Checker, self__cx: CheckerCx, loc: prism.Location) -> bool { self_.typical.contains(range(loc)) }
+
+pub fn Checker.correctable_sequence(self_: Checker, self__cx: CheckerCx, ty: Option<u8>) -> bool {
+    ty == Option.Some('s') || match (self__cx.cfg.style) {
+        rn.cops.style_format_string_token.format_string.Style.Annotated | rn.cops.style_format_string_token.format_string.Style.Unannotated => true
+        _ => false
+    }
+}
+
+pub fn Checker.on_str(mut self_: Checker, self__cx: CheckerCx, move node: Str) needs { rx.Cache } {
+    if !node.has_percent { return }
+    if self_.send is .Some(name) {
+        let name = std.text.from_utf8_lossy(name)
+        if self__cx.cfg.allowed.allowed(name) { return }
+    }
+    let (c0, c1) = node.contents
+    let format_string = rn.cops.style_format_string_token.format_string.FormatString.new(self__cx.src[c0..c1])
+    let sequences = format_string.format_sequences()
+    // Indices into `sequences`.
+    let detections: Vec<u64> = []
+    for i in 0..sequences.len() {
+        if sequences[i].is_percent() { continue }
+        if (sequences[i].style() == rn.cops.style_format_string_token.format_string.Style.Unannotated || self__cx.cfg.conservative) && !node.typical { continue }
+        detections.push(i)
+    }
+    if detections.is_empty() { return }
+    // `allowed_unannotated?`
+    if detections.all({ i => sequences[i].style() == rn.cops.style_format_string_token.format_string.Style.Unannotated }) {
+        if (detections.len().to_i64()) <= self__cx.cfg.max_unannotated { return }
+        if detections.any({ i => !self_.correctable_sequence(self__cx, sequences[i].type_byte()) }) { return }
+    }
+    let context = node.typical || self_.dstr_context
+    for i in detections {
+        let seq = sequences[i]
+        let detected = seq.style()
+        if detected == self__cx.cfg.style || !self_.correctable_sequence(self__cx, seq.type_byte()) { continue }
+        let begin = c0 + seq.begin_pos
+        let end = c0 + seq.end_pos
+        if !self_.seen.insert((begin, end)) { continue }
+        let message = "Prefer ${message_text(self__cx.cfg.style)} over ${message_text(detected)}."
+        let edits = if context {
+            (match self_.correction(self__cx, seq) { .Some(replacement) => Option<Vec<rn.offense.Edit>>.Some(({
+                [(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })]
+            })), .None => Option<Vec<rn.offense.Edit>>.None })
+        } else { Option<Vec<rn.offense.Edit>>.None }
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, move edits))
+    }
+}
+
+/// `autocorrect_sequence`'s replacement, if it makes one.
+pub fn Checker.correction(self_: Checker, self__cx: CheckerCx, seq: rn.cops.style_format_string_token.format_string.FormatSequence) -> Option<Vec<u8>> {
+    let name = (match seq.name { .Some(t23_) => t23_, .None => return .None })
+    let flags = seq.flags
+    let width = (seq.width ?? b"")
+    let precision = (seq.precision ?? b"")
+    let ty: [u8] = if seq.style() == rn.cops.style_format_string_token.format_string.Style.Template { b"s" } else { (seq.ty ?? b"") }
+    let out: Vec<u8> = ['%']
+    match self__cx.cfg.style {
+        rn.cops.style_format_string_token.format_string.Style.Unannotated => return .None
+        rn.cops.style_format_string_token.format_string.Style.Annotated => {
+            out.push('<')
+            rs.bytes.extend(mut out, name)
+            out.push('>')
+            rs.bytes.extend(mut out, flags)
+            rs.bytes.extend(mut out, width)
+            rs.bytes.extend(mut out, precision)
+            rs.bytes.extend(mut out, ty)
+        }
+        rn.cops.style_format_string_token.format_string.Style.Template => {
+            rs.bytes.extend(mut out, flags)
+            rs.bytes.extend(mut out, width)
+            rs.bytes.extend(mut out, precision)
+            out.push('{')
+            rs.bytes.extend(mut out, name)
+            out.push('}')
+        }
+    }
+    .Some(move out)
+}
+
+/// Children `str`s of a Parser `dstr`/`dsym` made from literal text.
+pub fn Checker.text_strs(mut self_: Checker, self__cx: CheckerCx, move segs: Vec<(u64, u64)>, interp: bool) needs { rx.Cache } {
+    for (b, e) in segs {
+        let has_percent = value_has_percent(self__cx.src[b..e], interp)
+        self_.on_str(self__cx, Str { contents: (b, e), has_percent, typical: false })
+    }
+}
+
+/// The parts of an interpolated string or symbol: adjacent text parts
+/// are merged and split at Parser's line boundaries (unless `words`).
+pub fn Checker.visit_parts(mut self_: Checker, self__cx: CheckerCx, parts: prism.NodeList, interp: bool, words: bool) needs { rx.Cache } {
+    let run: Option<(u64, u64)> = Option<(u64, u64)>.None
+    let run_parts: Vec<prism.StringNode> = []
+    for part in parts.iter() {
+        if part.as_string_node() is .Some(s) && s.opening_loc().is_none() {
+            let (b, e) = range(s.location())
+            run = match run {
+                .Some((rb, re)) if re == b => Option.Some((rb, e))
+                .Some(r) => {
+                    self_.flush_run(self__cx, r, run_parts, interp, words)
+                    run_parts.clear()
+                    Option.Some((b, e))
+                }
+                .None => Option.Some((b, e))
+            }
+            run_parts.push(s)
+            continue
+        }
+        if rs.opt.take(mut run) is .Some(r) {
+            self_.flush_run(self__cx, r, run_parts, interp, words)
+            run_parts.clear()
+        }
+        self_.visit(self__cx, part)
+    }
+    if run is .Some(r) { self_.flush_run(self__cx, r, run_parts, interp, words) }
+}
+
+pub fn Checker.flush_run(mut self_: Checker, self__cx: CheckerCx, run: (u64, u64), parts: [prism.StringNode], interp: bool, words: bool) needs { rx.Cache } {
+    let segs: Vec<(u64, u64)> = if words { [run] } else { split_lines(self__cx.src, run.0, run.1, interp) }
+    for (b, e) in segs {
+        // A segment that is exactly one Prism part has Prism's value.
+        let has_percent = match ({
+            let o25_: Option<prism.StringNode> = .None
+            for x24_ in parts {
+                let p = x24_
+                if (range(p.location()) == (b, e)) {
+                    o25_ = .Some(x24_)
+                    break
+                }
+            }
+            o25_
+        }) {
+            .Some(p) => rs.seq.contains(p.unescaped(), '%')
+            .None => value_has_percent(self__cx.src[b..e], interp)
+        }
+        self_.on_str(self__cx, Str { contents: (b, e), has_percent, typical: false })
+    }
+}
+
+pub fn Checker.with_send(mut self_: Checker, self__cx: CheckerCx, name: Option<[u8]>, f: (mut Checker, CheckerCx) -> ()) {
+    let saved = match name {
+        .Some(n) => rs.opt.replace(mut self_.send, n.to_vec())
+        .None => self_.send.clone()
+    }
+    f(mut self_, self__cx)
+    self_.send = saved
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Checker.visit(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rx.Cache } {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn Checker.visit_direct(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rx.Cache } {
+    match node.kind() {
+        .StringNode => self_.visit_string_node(self__cx, rs.opt.unwrap(node.as_string_node()))
+        .InterpolatedStringNode => self_.visit_interpolated_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_string_node()))
+        .SymbolNode => self_.visit_symbol_node(self__cx, rs.opt.unwrap(node.as_symbol_node()))
+        .InterpolatedSymbolNode => self_.visit_interpolated_symbol_node(self__cx, rs.opt.unwrap(node.as_interpolated_symbol_node()))
+        .SourceFileNode => self_.visit_source_file_node(self__cx, rs.opt.unwrap(node.as_source_file_node()))
+        .RegularExpressionNode => self_.visit_regular_expression_node(self__cx, rs.opt.unwrap(node.as_regular_expression_node()))
+        .InterpolatedRegularExpressionNode => self_.visit_interpolated_regular_expression_node(self__cx, rs.opt.unwrap(node.as_interpolated_regular_expression_node()))
+        .MatchLastLineNode => self_.visit_match_last_line_node(self__cx, rs.opt.unwrap(node.as_match_last_line_node()))
+        .InterpolatedMatchLastLineNode => self_.visit_interpolated_match_last_line_node(self__cx, rs.opt.unwrap(node.as_interpolated_match_last_line_node()))
+        .XStringNode => self_.visit_x_string_node(self__cx, rs.opt.unwrap(node.as_x_string_node()))
+        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_x_string_node()))
+        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
+        .CallOperatorWriteNode => self_.visit_call_operator_write_node(self__cx, rs.opt.unwrap(node.as_call_operator_write_node()))
+        .CallOrWriteNode => self_.visit_call_or_write_node(self__cx, rs.opt.unwrap(node.as_call_or_write_node()))
+        .CallAndWriteNode => self_.visit_call_and_write_node(self__cx, rs.opt.unwrap(node.as_call_and_write_node()))
+        .IndexOperatorWriteNode => self_.visit_index_operator_write_node(self__cx, rs.opt.unwrap(node.as_index_operator_write_node()))
+        .IndexOrWriteNode => self_.visit_index_or_write_node(self__cx, rs.opt.unwrap(node.as_index_or_write_node()))
+        .IndexAndWriteNode => self_.visit_index_and_write_node(self__cx, rs.opt.unwrap(node.as_index_and_write_node()))
+        .CallTargetNode => self_.visit_call_target_node(self__cx, rs.opt.unwrap(node.as_call_target_node()))
+        .IndexTargetNode => self_.visit_index_target_node(self__cx, rs.opt.unwrap(node.as_index_target_node()))
+        .MatchWriteNode => self_.visit_match_write_node(self__cx, rs.opt.unwrap(node.as_match_write_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Checker.visit_below(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rx.Cache } {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Checker.visit_string_node(mut self_: Checker, self__cx: CheckerCx, node: prism.StringNode) needs { rx.Cache } {
+    let loc = node.location()
+    let .Some(opening) = node.opening_loc() else {
+        // A `%w`/`%W` word.
+        self_.on_str(self__cx, Str { contents: range(loc), has_percent: rs.seq.contains(node.unescaped(), '%'), typical: self_.is_typical(self__cx, loc) })
+        return
+    }
+    let opening = opening.as_slice()
+    if opening.starts_with(b"?") {
+        // `?x`: the contents (without the first and last character)
+        // are empty.
+        return
+    }
+    let interp = interpolating(opening)
+    let (cb, ce) = range(node.content_loc())
+    let segs = split_lines(self__cx.src, cb, ce, interp)
+    let typical = self_.is_typical(self__cx, loc)
+    if segs.len() <= 1 {
+        let contents = if opening.starts_with(b"<<") { (cb, ce) } else { (loc.start() + 1, loc.end() - 1) }
+        self_.on_str(self__cx, Str { contents, has_percent: rs.seq.contains(node.unescaped(), '%'), typical })
+        return
+    }
+    let saved = self_.dstr_context
+    if (typical) { self_.dstr_context = true }
+    self_.text_strs(self__cx, move segs, interp)
+    self_.dstr_context = saved
+}
+
+pub fn Checker.visit_interpolated_string_node(mut self_: Checker, self__cx: CheckerCx, node: prism.InterpolatedStringNode) needs { rx.Cache } {
+    let loc = node.location()
+    let opening = (match node.opening_loc() { .Some(o) => Option.Some(o.as_slice()), .None => Option<[u8]>.None })
+    let words = opening.is_none()
+    let interp = (match opening { .Some(x26_) => interpolating(x26_), .None => true })
+    let typical = self_.is_typical(self__cx, loc)
+    if (match opening { .Some(o) => o.starts_with(b"<<"), .None => false }) {
+        // A heredoc body of one Parser line (no interpolation) is a
+        // `str` scanned on the heredoc body.
+        let parts: Vec<prism.StringNode> = ({
+            let o28_: Vec<prism.StringNode> = []
+            for p in node.parts().iter() {
+                let .Some(x27_) = (match p.as_string_node() { .Some(x29_) if (match x29_ { s => s.opening_loc().is_none() }) => Option.Some(x29_), _ => Option<prism.StringNode>.None }) else { break }
+                o28_.push(x27_)
+            }
+            o28_
+        })
+        if parts.len() == node.parts().len() && !parts.is_empty() {
+            let b = parts[0].location().start()
+            let e = parts[parts.len() - 1].location().end()
+            let contiguous = ({
+                let o32_ = true
+                for x31_ in rs.seq.windows(parts, 2) {
+                    let w = x31_
+                    if !(w[0].location().end() == w[1].location().start()) {
+                        o32_ = false
+                        break
+                    }
+                }
+                o32_
+            })
+            if contiguous && split_lines(self__cx.src, b, e, interp).len() == 1 {
+                self_.on_str(self__cx, Str { contents: (b, e), has_percent: parts.any({ p => rs.seq.contains(p.unescaped(), '%') }), typical })
+                return
+            }
+        }
+    }
+    let saved = self_.dstr_context
+    if (typical) { self_.dstr_context = true }
+    self_.visit_parts(self__cx, node.parts(), interp, words)
+    self_.dstr_context = saved
+}
+
+pub fn Checker.visit_symbol_node(mut self_: Checker, self__cx: CheckerCx, node: prism.SymbolNode) needs { rx.Cache } {
+    let .Some(opening) = node.opening_loc() else { return }
+    let interp = interpolating(opening.as_slice())
+    let (cb, ce) = range(node.content_loc())
+    let segs = split_lines(self__cx.src, cb, ce, interp)
+    if segs.len() > 1 {
+        // A `dsym` of `str`s.
+        self_.text_strs(self__cx, move segs, interp)
+    }
+}
+
+pub fn Checker.visit_interpolated_symbol_node(mut self_: Checker, self__cx: CheckerCx, node: prism.InterpolatedSymbolNode) needs { rx.Cache } {
+    let opening = (match node.opening_loc() { .Some(o) => Option.Some(o.as_slice()), .None => Option<[u8]>.None })
+    let words = opening.is_none()
+    let interp = (match opening { .Some(x35_) => interpolating(x35_), .None => true })
+    self_.visit_parts(self__cx, node.parts(), interp, words)
+}
+
+// `__FILE__` is a `str` upstream skips.
+pub fn Checker.visit_source_file_node(mut self_: Checker, self__cx: CheckerCx, _node: prism.SourceFileNode) {}
+
+// Nothing below a regexp or an xstr is checked.
+pub fn Checker.visit_regular_expression_node(mut self_: Checker, self__cx: CheckerCx, _node: prism.RegularExpressionNode) {}
+
+pub fn Checker.visit_interpolated_regular_expression_node(mut self_: Checker, self__cx: CheckerCx, _node: prism.InterpolatedRegularExpressionNode) {}
+
+pub fn Checker.visit_match_last_line_node(mut self_: Checker, self__cx: CheckerCx, _node: prism.MatchLastLineNode) {}
+
+pub fn Checker.visit_interpolated_match_last_line_node(mut self_: Checker, self__cx: CheckerCx, _node: prism.InterpolatedMatchLastLineNode) {}
+
+pub fn Checker.visit_x_string_node(mut self_: Checker, self__cx: CheckerCx, _node: prism.XStringNode) {}
+
+pub fn Checker.visit_interpolated_x_string_node(mut self_: Checker, self__cx: CheckerCx, _node: prism.InterpolatedXStringNode) {}
+
+pub fn Checker.visit_call_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) needs { rx.Cache } {
+    let send = !node.is_safe_navigation()
+    let name = node.name().as_slice()
+    let block = node.block()
+    let block_pass = (match block { .Some(x36_) if (match x36_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x36_), _ => Option<prism.Node>.None })
+    if send {
+        if match name {
+            k37_ if (k37_ == b"format" || k37_ == b"sprintf" || k37_ == b"printf") => true
+            _ => false
+        } && (match node.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) is .Some(first) { let _ = self_.typical.insert(range(first.location())) }
+        let argc = (match node.arguments() { .Some(a) => a.arguments().len(), .None => 0 }) + (if block_pass.is_some() { 1u64 } else { 0u64 })
+        if name == b"%" && argc == 1 && node.receiver() is .Some(r) { let _ = self_.typical.insert(range(r.location())) }
+    }
+    self_.with_send(self__cx, (if send { Option.Some(name) } else { Option<[u8]>.None }), { v, v_cx => ({
+        if node.receiver() is .Some(r) { v.visit(v_cx, r) }
+        if node.arguments() is .Some(a) { v.visit_direct(v_cx, a.as_node()) }
+        if block_pass is .Some(b) { v.visit(v_cx, b) }
+    }) })
+    if (match block { .Some(x38_) if (match x38_ { b => b.as_block_node().is_some() }) => Option.Some(x38_), _ => Option<prism.Node>.None }) is .Some(b) { self_.visit(self__cx, b) }
+}
+
+pub fn Checker.visit_call_operator_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallOperatorWriteNode) needs { rx.Cache } {
+    let name = node.read_name()
+    self_.with_send(self__cx, (if (!node.is_safe_navigation()) { Option.Some(name.as_slice()) } else { Option<[u8]>.None }), { v, v_cx => ({ if node.receiver() is .Some(r) { v.visit(v_cx, r) } }) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Checker.visit_call_or_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallOrWriteNode) needs { rx.Cache } {
+    let name = node.read_name()
+    self_.with_send(self__cx, (if (!node.is_safe_navigation()) { Option.Some(name.as_slice()) } else { Option<[u8]>.None }), { v, v_cx => ({ if node.receiver() is .Some(r) { v.visit(v_cx, r) } }) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Checker.visit_call_and_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallAndWriteNode) needs { rx.Cache } {
+    let name = node.read_name()
+    self_.with_send(self__cx, (if (!node.is_safe_navigation()) { Option.Some(name.as_slice()) } else { Option<[u8]>.None }), { v, v_cx => ({ if node.receiver() is .Some(r) { v.visit(v_cx, r) } }) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Checker.visit_index_operator_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexOperatorWriteNode) needs { rx.Cache } {
+    self_.with_send(self__cx, (if (!node.is_safe_navigation()) { Option.Some(b"[]") } else { Option<[u8]>.None }), { v, v_cx => ({
+        if node.receiver() is .Some(r) { v.visit(v_cx, r) }
+        if node.arguments() is .Some(a) { v.visit_direct(v_cx, a.as_node()) }
+        if node.block() is .Some(b) { v.visit_direct(v_cx, b.as_node()) }
+    }) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Checker.visit_index_or_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexOrWriteNode) needs { rx.Cache } {
+    self_.with_send(self__cx, (if (!node.is_safe_navigation()) { Option.Some(b"[]") } else { Option<[u8]>.None }), { v, v_cx => ({
+        if node.receiver() is .Some(r) { v.visit(v_cx, r) }
+        if node.arguments() is .Some(a) { v.visit_direct(v_cx, a.as_node()) }
+        if node.block() is .Some(b) { v.visit_direct(v_cx, b.as_node()) }
+    }) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Checker.visit_index_and_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexAndWriteNode) needs { rx.Cache } {
+    self_.with_send(self__cx, (if (!node.is_safe_navigation()) { Option.Some(b"[]") } else { Option<[u8]>.None }), { v, v_cx => ({
+        if node.receiver() is .Some(r) { v.visit(v_cx, r) }
+        if node.arguments() is .Some(a) { v.visit_direct(v_cx, a.as_node()) }
+        if node.block() is .Some(b) { v.visit_direct(v_cx, b.as_node()) }
+    }) })
+    self_.visit(self__cx, node.value())
+}
+
+pub fn Checker.visit_call_target_node(mut self_: Checker, self__cx: CheckerCx, node: prism.CallTargetNode) needs { rx.Cache } {
+    let name = node.name()
+    self_.with_send(self__cx, (if (!node.is_safe_navigation()) { Option.Some(name.as_slice()) } else { Option<[u8]>.None }), { v, v_cx => ({ v.visit(v_cx, node.receiver()) }) })
+}
+
+pub fn Checker.visit_index_target_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IndexTargetNode) needs { rx.Cache } {
+    self_.with_send(self__cx, (if (!node.is_safe_navigation()) { Option.Some(b"[]=") } else { Option<[u8]>.None }), { v, v_cx => ({ v.visit_below(v_cx, node.as_node()) }) })
+}
+
+pub fn Checker.visit_match_write_node(mut self_: Checker, self__cx: CheckerCx, node: prism.MatchWriteNode) needs { rx.Cache } {
+    // `match_with_lvasgn`: no `send` around the regexp and the value.
+    let call = node.call()
+    if call.receiver() is .Some(r) { self_.visit(self__cx, r) }
+    if call.arguments() is .Some(a) { self_.visit_direct(self__cx, a.as_node()) }
+}
+
+pub fn configure_sym(v: rn.config.value.Value) -> Option<str> {
+    match v {
+        rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s) => Option.Some(s.clone())
+        _ => Option<str>.None
+    }
+}
+
+pub fn skip_escape_hex(b: u8) -> Option<u32> { rs.char.to_digit((b.to_u32()), 16) }

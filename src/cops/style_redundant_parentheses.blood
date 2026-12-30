@@ -1,0 +1,1638 @@
+namespace rn.cops.style_redundant_parentheses
+
+pub const COP_NAME: str = "Style/RedundantParentheses"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantParentheses), notes: "Verified 2026-12-05: 0 diffs (offenses, -a, -A) on spec corpus, repos, spec suite, Ruby 2.5/2.7/3.3/3.4 x whitequark/prism, Ternary/ParenthesesAroundCondition configs, Latin-1/Shift_JIS/CRLF/binary (scope fragments forced to UTF-8); `children.one?` counts non-nil children; reparse emulates whitequark's `- 1` fold; `(Proc.new)` raises NoMethodError as upstream does" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct RedundantParentheses {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// `ternary_parentheses_required?`.
+    ternary_required: bool
+    /// `allow_in_multiline_conditions?`.
+    multiline_ok: bool
+    ruby: f64
+    /// `it` is an `lvar` (Prism from Ruby 3.4); Parser keeps it a `send`.
+    it_lvar: bool
+    parser: rn.cops.mixins.reparsed_equivalence.Parser
+    safe: bool
+}
+
+pub fn RedundantParentheses.name(self_: RedundantParentheses) -> str from {} { COP_NAME }
+
+pub fn RedundantParentheses.configure(self_: RedundantParentheses, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let tern = config.for_cop_owned("Style/TernaryParentheses")
+    // `config.fetch('Enabled')` raises without the key (left to upstream).
+    let .Some(enabled) = tern.get("Enabled") else { return .Err("Style/TernaryParentheses has no Enabled") }
+    let style = (match tern.get("EnforcedStyle") { .Some(v) => v.as_str(), .None => Option<view str>.None })
+    let ternary_required = enabled.truthy() && match style {
+        .Some("require_parentheses") | .Some("require_parentheses_when_complex") => true
+        _ => false
+    }
+    // `config.for_enabled_cop('Style/ParenthesesAroundCondition')`.
+    let pac = config.for_cop_owned("Style/ParenthesesAroundCondition")
+    let multiline_ok = (match pac.get("Enabled") { .Some(v) => v.truthy(), .None => false }) && (match pac.get("AllowInMultilineConditions") { .Some(v) => v.truthy(), .None => false })
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantParentheses(Box.new(Configured { ternary_required, multiline_ok, ruby: config.target_ruby_version(), it_lvar: config.it_block() && config.parser_engine() != "parser_whitequark", parser: rn.cops.mixins.reparsed_equivalence.Parser.for_config(config), safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+}
+
+pub fn RedundantParentheses.native_autocorrect(self_: RedundantParentheses) -> bool { true }
+
+/// `Buffer#source` (UTF-8, LF) and the raw offset of each of its bytes.
+pub struct Buf {
+    bytes: Vec<u8>
+    map: Option<Vec<u32>>
+}
+
+pub fn Buf.new(source: rn.source.SourceFile) -> Buf {
+    match source.buffer_source() {
+        .Some((bytes, map)) => Buf { bytes, map: Option<Vec<u32>>.Some(move map) }
+        .None => Buf { bytes: source.raw.clone(), map: Option<Vec<u32>>.None }
+    }
+}
+
+/// The buffer offset of a raw offset.
+pub fn Buf.pos(self_: Buf, raw: u64) -> u64 {
+    match self_.map {
+        .None => raw
+        .Some(m) => rs.seq.partition_point(m, { r => (r.to_u64()) < raw })
+    }
+}
+
+/// The raw offset of a buffer offset.
+pub fn Buf.raw(self_: Buf, pos: u64) -> u64 {
+    match self_.map {
+        .None => pos
+        .Some(m) => m[std.num.min(pos, m.len() - 1)].to_u64()
+    }
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
+    let buf = Buf.new(file.source)
+    // Declared before `finder`, whose stack views it.
+    let nodes = file.nodes()
+    let (finder, finder_cx) = (Finder { stack: [], pending: [], keys: Map.new(), errors: [] }, FinderCx { cfg: self_, src: file.source.raw, idx: file.source.line_index(), buf, parse: file.parse })
+    // `on_begin` for every ParenthesesNode and PinnedExpressionNode (both
+    // always entered through `Visit::visit`), in preorder, with the old
+    // walk's stack: the ancestors it pushed (every entered node but
+    // those of the [`typed`] kinds, which it pushed in their typed
+    // visits however reached), then the node itself.
+    for id in nodes.ids_of_any([prism.Kind.ParenthesesNode, prism.Kind.PinnedExpressionNode]) {
+        if !nodes.entered(id) { continue }
+        let stack: Vec<prism.Node> = ({
+            let o1_: Vec<prism.Node> = []
+            for q2_ in nodes.ancestors(id) {
+                let a = q2_
+                if !(nodes.entered(a) || typed(nodes.node(a))) { continue }
+                let a = q2_
+                let x0_ = prism.Node { t: file.parse, id: nodes.node(a).id }
+                o1_.push(x0_)
+            }
+            o1_
+        })
+        stack.reverse()
+        stack.push(prism.Node { t: file.parse, id: nodes.node(id).id })
+        finder.stack = stack
+        let i = finder.stack.len() - 1
+        if finder.begin_x(finder_cx, i) is .Some(x) { finder.on_begin(finder_cx, x) }
+    }
+    let idx = file.source.line_index()
+    for begin in finder.errors {
+        let (line, column) = idx.line_col(begin)
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `braces?' for an instance of RuboCop::AST::SendNode" })
+    }
+    let pending = finder.pending
+    if pending.is_empty() { return [] }
+    let items: Vec<rn.cops.style_redundant_parentheses.reparse.Item> = []
+    for i in 0..pending.len() {
+        items.push(rn.cops.style_redundant_parentheses.reparse.Item { id: i, fix: pending[i].fix, scope_: pending[i].scope_ })
+    }
+    let verified = rn.cops.style_redundant_parentheses.reparse.verified_by_reparse(file.source, buf, self_.parser, items)
+    let out: Vec<rn.offense.Offense> = []
+    for id in verified {
+        let p = pending[id]
+        let c = rn.corrector.Corrector.new(file.source.raw.len())
+        let ok = correct(mut c, p.fix, buf.bytes, { b => buf.raw(b) }).is_ok()
+        let o = rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Don't use parentheses around ${p.msg}.", begin: p.begin, end: p.end, correctable: true, ..rn.offense.Offense.default() }
+        if ok {
+            o.edits = ({
+                let o8_: Vec<rn.offense.Edit> = []
+                for (begin, end, replacement) in move c.as_replacements() {
+                    let x7_ = rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
+                    o8_.push(x7_)
+                }
+                o8_
+            })
+            o.corrector = Option.Some(move c)
+        }
+        o.correction_safe = self_.safe
+        out.push(move o)
+    }
+    out
+}
+
+/// What `ParenthesesCorrector.correct` reads of a `begin` node, as offsets
+/// into [`Buf.bytes`].
+@derive(Copy)
+pub struct Fix {
+    open: (u64, u64)
+    close: (u64, u64)
+    /// The end of the last child's source range.
+    last_end: Option<u64>
+    /// The last child's range when it is a heredoc literal (`heredoc?`).
+    last_heredoc: Option<(u64, u64)>
+    /// `heredoc_body_before_close_paren?`.
+    heredoc_before_close: bool
+    /// `ternary_condition? && next_char_is_question_mark?`.
+    question_adjacent: bool
+}
+
+pub fn is_space(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
+        _ => false
+    }
+}
+
+/// `RangeHelp#final_pos`.
+pub fn final_pos(s: [u8], pos: u64, left: bool, cont: bool, nl: bool, ws: bool) -> u64 {
+    let p = pos
+    while final_pos_at(left, s, p) is .Some(b) && (b == ' ' || b == '\t') { p = final_pos_step(left, p) }
+    if cont {
+        loop {
+            let hit = if left { p >= 2 && s[p - 2..p] == b"\\\n" } else { rs.bytes.slice(s, p, p + 2) == Option.Some(b"\\\n") }
+            if !hit { break }
+            p = if left { p - 2 } else { p + 2 }
+        }
+    }
+    if nl {
+        while final_pos_at(left, s, p) == Option.Some('\n') { p = final_pos_step(left, p) }
+    }
+    if ws {
+        while final_pos_at(left, s, p) is .Some(b) && is_space(b) { p = final_pos_step(left, p) }
+    }
+    p
+}
+
+pub fn line_start(s: [u8], pos: u64) -> u64 {
+    (match rs.seq.rposition(s[..pos], { b => b == '\n' }) { .Some(i) => i + 1, .None => 0 })
+}
+
+pub fn line_end(s: [u8], pos: u64) -> u64 {
+    (match ({
+        let o12_: Option<u64> = .None
+        let i13_: u64 = 0
+        for x11_ in s[pos..] {
+            let b = x11_
+            if (b == '\n') {
+                o12_ = .Some(i13_)
+                break
+            }
+            i13_ += 1
+        }
+        o12_
+    }) { .Some(i) => pos + i, .None => s.len() })
+}
+
+/// `text_after_close_paren`: the rest of the `)` line, `lstrip`ped.
+pub fn text_after(s: [u8], close_end: u64) -> [u8] {
+    let rest = s[close_end..line_end(s, close_end)]
+    let skip = (({
+        let o15_: Option<u64> = .None
+        let i16_: u64 = 0
+        for x14_ in rest {
+            let b = x14_
+            if (!(is_space(b) || b == 0)) {
+                o15_ = .Some(i16_)
+                break
+            }
+            i16_ += 1
+        }
+        o15_
+    }) ?? rest.len())
+    rest[skip..]
+}
+
+/// `ParenthesesCorrector.correct`, with `m` mapping buffer offsets to the
+/// corrector's.
+pub fn correct(mut c: rn.corrector.Corrector, f: Fix, s: [u8], m: (u64) -> u64) -> Result<(), rn.corrector.CorrectorError> {
+    let e = final_pos(s, f.open.1, false, false, true, true)
+    (match c.remove(m(f.open.0), m(e)) { .Ok(t17_) => t17_, .Err(e_) => return .Err(e_) })
+    // remove_close_paren
+    let after = text_after(s, f.close.1)
+    if f.heredoc_before_close && (after.starts_with(b".") || after.starts_with(b"&.")) {
+        let b = final_pos(s, f.close.0, true, false, true, false)
+        (match c.replace(m(b), m(f.close.1), "\n") { .Ok(t18_) => t18_, .Err(e_) => return .Err(e_) })
+    } else {
+        let comment_above = match f.last_end {
+            .Some(le) if le < f.close.0 => {
+                let between = s[le..f.close.0]
+                let hash = ({
+                    let o20_: Option<u64> = .None
+                    let i21_: u64 = 0
+                    for x19_ in between {
+                        let b = x19_
+                        if (b == '#') {
+                            o20_ = .Some(i21_)
+                            break
+                        }
+                        i21_ += 1
+                    }
+                    o20_
+                })
+                (match hash { .Some(h) => rs.seq.contains(between[h..], '\n'), .None => false }) && !after.is_empty() && !after.starts_with(b"#")
+            }
+            _ => false
+        }
+        let b = final_pos(s, f.close.0, true, false, !comment_above, false)
+        (match c.remove(m(b), m(f.close.1)) { .Ok(t22_) => t22_, .Err(e_) => return .Err(e_) })
+    }
+    // handle_orphaned_comma
+    let ls = line_start(s, f.close.0)
+    let line = s[ls..line_end(s, ls)]
+    if starts_with_paren_comma(line) {
+        let b = final_pos(s, f.close.0, true, true, true, true)
+        let e = f.close.1
+        if f.last_heredoc.is_some() { e += comma_match_size(line) }
+        (match c.remove(m(b), m(e)) { .Ok(t23_) => t23_, .Err(e_) => return .Err(e_) })
+        if f.last_heredoc is .Some((hb, he)) {
+            (match c.insert_after(m(hb), m(he), ",") { .Ok(t24_) => t24_, .Err(e_) => return .Err(e_) })
+        }
+    }
+    if f.question_adjacent {
+        (match c.insert_after(m(f.close.0), m(f.close.1), " ") { .Ok(t25_) => t25_, .Err(e_) => return .Err(e_) })
+    }
+    .Ok(())
+}
+
+pub fn line_space(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | 0x0b | 0x0c | '\r' => true
+        _ => false
+    }
+}
+
+/// `line.start_with?(/\s*\)\s*,/)`.
+pub fn starts_with_paren_comma(line: [u8]) -> bool {
+    let i: u64 = 0
+    while i < line.len() && line_space(line[i]) { i += 1 }
+    if rs.seq.get(line, i) != Option.Some(')') { return false }
+    i += 1
+    while i < line.len() && line_space(line[i]) { i += 1 }
+    rs.seq.get(line, i) == Option.Some(',')
+}
+
+/// The size of the first match of `/(?<=\))\s*,/` in `line`.
+pub fn comma_match_size(line: [u8]) -> u64 {
+    for i in 1..=line.len() {
+        if line[i - 1] != ')' { continue }
+        let j = i
+        while j < line.len() && line_space(line[j]) { j += 1 }
+        if rs.seq.get(line, j) == Option.Some(',') { return j + 1 - i }
+    }
+    0
+}
+
+pub fn dup(n: prism.Node) -> prism.Node {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the
+    // parse result's lifetime, and has no `Drop` impl; a bitwise copy is
+    // just another handle to the same node.
+    ({ n })
+}
+
+pub fn range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+pub fn same(a: prism.Node, b: prism.Node) -> bool { range(a) == range(b) && a.kind() == b.kind() }
+
+/// Parser node types of the ancestors that the cop distinguishes.
+@derive(Copy, Eq)
+pub enum PK {
+    /// A `begin`: parentheses or a statement sequence.
+    Begin
+    /// The `begin` of an interpolation (`#{}`).
+    Interp
+    KwBegin
+    Send
+    Csend
+    Super
+    Yield
+    Return
+    Break
+    Next
+    If
+    While
+    Until
+    WhilePost
+    UntilPost
+    Case
+    CaseMatch
+    When
+    And
+    Or
+    Def
+    Defs
+    Block
+    Asgn
+    Range
+    Resbody
+    Rescue
+    Ensure
+    Pin
+    MatchWithLvasgn
+    Dstr
+    Splat
+    Kwsplat
+    Array
+    Pair
+    Class
+    Module
+    For
+    Defined
+    Postexe
+    Other
+}
+
+/// How to find a Parser node's parent.
+@derive(Copy)
+pub enum Up {
+    /// The parent of the Parser node standing at `stack[i]`.
+    Of(u64)
+    /// The synthetic `rescue` of the `BeginNode` at `stack[i]`.
+    Rescue(u64)
+    Ensure(u64)
+    KwBegin(u64)
+    /// The `block` of the call at `stack[i]`.
+    Block(u64)
+    /// The assignment at `stack[i]` around its bare `send`.
+    OpAsgn(u64)
+    /// The `resbody` of the `RescueNode` at `stack[i]`.
+    Resbody(u64)
+    /// The `rescue` of the `RescueModifierNode` at `stack[i]`.
+    RescueMod(u64)
+    /// The `pin` of the `PinnedExpressionNode` at `stack[i]`.
+    Pin(u64)
+}
+
+/// A Parser parent, as far as the cop asks about it.
+@derive(Copy)
+pub struct PNode {
+    kind: PK
+    children: u64
+    up: Up
+    /// The stack index of the Prism node that is this `begin` (parentheses
+    /// or a pin's).
+    begin_at: Option<u64>
+    range: (u64, u64)
+    recv: Option<prism.Node>
+    x_is_recv: bool
+    nargs: u64
+    first_arg_paren: bool
+    parenthesized: bool
+    operator: bool
+    cond: Option<prism.Node>
+    x_is_cond: bool
+    /// The `?` of a ternary.
+    question: Option<u64>
+    semantic: bool
+    endless: bool
+    prefix_not: bool
+}
+
+pub fn PNode.new(kind: PK, children: u64, up: Up) -> PNode {
+    PNode { kind, children, up, begin_at: Option<u64>.None, range: (0, 0), recv: Option<prism.Node>.None, x_is_recv: false, nargs: 0, first_arg_paren: false, parenthesized: false, operator: false, cond: Option<prism.Node>.None, x_is_cond: false, question: Option<u64>.None, semantic: false, endless: false, prefix_not: false }
+}
+
+/// `Node#keyword?`.
+pub fn PNode.keyword(self_: PNode) -> bool {
+    match self_.kind {
+        .If | .While | .Until | .Case | .Def | .Defs | .Class | .Module | .Defined | .KwBegin | .Ensure | .For | .Next | .Return | .Break | .Rescue | .Super | .Yield | .When | .Postexe => { true }
+        .And | .Or => self_.semantic
+        .Send => self_.prefix_not
+        _ => false
+    }
+}
+
+pub fn PNode.is_call(self_: PNode) -> bool {
+    match (self_.kind) {
+        PK.Send | PK.Csend => true
+        _ => false
+    }
+}
+
+pub fn PNode.ternary(self_: PNode) -> bool { self_.kind == PK.If && self_.question.is_some() }
+
+pub fn call_args(c: prism.CallNode) -> Vec<prism.Node> {
+    rn.cops.util.parser_eq.parser_args(c.arguments(), c.block())
+}
+
+pub fn literal_block(n: prism.Node) -> Option<prism.BlockNode> {
+    if n.as_call_node() is .Some(c) {
+        return (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
+    }
+    if n.as_super_node() is .Some(s) {
+        return (match s.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
+    }
+    if n.as_forwarding_super_node() is .Some(s) { return s.block() }
+    .None
+}
+
+pub fn is_paren(n: prism.Node) -> bool { n.as_parentheses_node().is_some() }
+
+pub fn loc_is(l: Option<prism.Location>, s: [u8]) -> bool { (match l { .Some(l) => l.as_slice() == s, .None => false }) }
+
+pub struct Pending {
+    begin: u64
+    end: u64
+    msg: str
+    fix: Fix
+    scope_: Option<(u64, u64)>
+}
+
+/// A Parser `begin` with parentheses.
+pub struct BeginX {
+    idx: u64
+    start: u64
+    end: u64
+    open: (u64, u64)
+    close: (u64, u64)
+    children: Vec<prism.Node>
+    parent: Option<PNode>
+}
+
+/// What [Finder] reads but never changes.
+@derive(Copy)
+pub struct FinderCx {
+    cfg: view Configured
+    src: [u8]
+    idx: view rn.source.LineIndex
+    buf: view Buf
+    /// The parse the stacks' nodes are handles into.
+    parse: view prism.Tree
+}
+
+pub struct Finder {
+    /// The Prism ancestors of the node being checked, itself included, as
+    /// the old walk's stack held them.
+    stack: Vec<prism.Node>
+    pending: Vec<Pending>
+    keys: Map<(u64, u64), u64>
+    /// Starts of the `begin` nodes whose `on_begin` raised.
+    errors: Vec<u64>
+}
+
+pub const MSG_KEYWORD: str = "a keyword"
+
+pub const MSG_BLOCK_BODY: str = "block body"
+
+pub enum Lp {
+    No
+    /// `lambda_or_proc? && (braces? || lambda_literal?)`.
+    Yes(bool)
+    /// `(Proc.new)`: `braces?` on a `send` raises.
+    Raises
+}
+
+pub fn Finder.resolve(self_: Finder, self__cx: FinderCx, up: Up) -> Option<PNode> {
+    match up {
+        Up.Of(j) => self_.parent_of(self__cx, j)
+        Up.Rescue(b) => {
+            let bn = (match self_.stack[b].as_begin_node() { .Some(t26_) => t26_, .None => return .None })
+            let n: u64 = 2
+            let r = bn.rescue_clause()
+            while r is .Some(rc) {
+                n += 1
+                r = rc.subsequent()
+            }
+            let up = if bn.ensure_clause().is_some() { Up.Ensure(b) } else if bn.begin_keyword_loc().is_some() { Up.KwBegin(b) } else { Up.Of(b) }
+            .Some(PNode.new(PK.Rescue, n, up))
+        }
+        Up.Ensure(b) => {
+            let bn = (match self_.stack[b].as_begin_node() { .Some(t27_) => t27_, .None => return .None })
+            let up = if bn.begin_keyword_loc().is_some() { Up.KwBegin(b) } else { Up.Of(b) }
+            let n = (if bn.statements().is_some() || bn.rescue_clause().is_some() { 1u64 } else { 0u64 }) + (if (match bn.ensure_clause() { .Some(e) => e.statements().is_some(), .None => false }) { 1u64 } else { 0u64 })
+            .Some(PNode.new(PK.Ensure, n, up))
+        }
+        Up.KwBegin(b) => .Some(PNode.new(PK.KwBegin, 1, Up.Of(b)))
+        Up.Block(c) => .Some(PNode.new(PK.Block, 3, Up.Of(c)))
+        Up.OpAsgn(c) => .Some(PNode.new(PK.Asgn, 3, Up.Of(c)))
+        Up.Resbody(r) => {
+            let b = r
+            while b > 0 && self_.stack[b].as_rescue_node().is_some() { b -= 1 }
+            .Some(PNode.new(PK.Resbody, 3, Up.Rescue(b)))
+        }
+        Up.RescueMod(m) => .Some(PNode.new(PK.Rescue, 3, Up.Of(m)))
+        Up.Pin(p) => .Some(PNode.new(PK.Pin, 1, Up.Of(p)))
+    }
+}
+
+/// The Parser parent of the Parser node standing where `stack[j]` is.
+pub fn Finder.parent_of(self_: Finder, self__cx: FinderCx, j: u64) -> Option<PNode> {
+    if j == 0 { return .None }
+    let child = self_.stack[j]
+    let p = self_.stack[j - 1]
+    let pi = j - 1
+    if p.as_program_node().is_some() { return .None }
+    if p.as_statements_node() is .Some(s) {
+        let n = s.body().len()
+        if n < 2 { return self_.parent_of(self__cx, pi) }
+        if pi >= 1 {
+            let g = self_.stack[pi - 1]
+            if g.as_parentheses_node().is_some() {
+                let pn = PNode.new(PK.Begin, n, Up.Of(pi - 1))
+                pn.begin_at = Option.Some(pi - 1)
+                return .Some(move pn)
+            }
+            if g.as_embedded_statements_node().is_some() { return .Some(PNode.new(PK.Interp, n, Up.Of(pi - 1))) }
+            if g.as_begin_node() is .Some(b) && b.begin_keyword_loc().is_some() && b.rescue_clause().is_none() && b.ensure_clause().is_none() { return .Some(PNode.new(PK.KwBegin, n, Up.Of(pi - 1))) }
+        }
+        return .Some(PNode.new(PK.Begin, n, Up.Of(pi)))
+    }
+    if p.as_parentheses_node() is .Some(par) {
+        if pi >= 1 && self_.stack[pi - 1].as_def_node() is .Some(d) && (match d.receiver() { .Some(r) => same(r, p), .None => false }) { return self_.parent_of(self__cx, pi) }
+        let n = match par.body() {
+            .None => 0
+            .Some(b) => (match b.as_statements_node() { .Some(s) => s.body().len(), .None => 1 })
+        }
+        let pn = PNode.new(PK.Begin, n, Up.Of(pi))
+        pn.begin_at = Option.Some(pi)
+        return .Some(move pn)
+    }
+    if p.as_embedded_statements_node() is .Some(e) {
+        let n = (match e.statements() { .Some(s) => s.body().len(), .None => 0 })
+        return .Some(PNode.new(PK.Interp, n, Up.Of(pi)))
+    }
+    if p.as_begin_node() is .Some(b) {
+        if b.rescue_clause().is_some() { return self_.resolve(self__cx, Up.Rescue(pi)) }
+        if b.ensure_clause().is_some() { return self_.resolve(self__cx, Up.Ensure(pi)) }
+        if b.begin_keyword_loc().is_some() { return .Some(PNode.new(PK.KwBegin, 1, Up.Of(pi))) }
+        return self_.parent_of(self__cx, pi)
+    }
+    if p.as_else_node().is_some() {
+        if pi == 0 { return .None }
+        let o = self_.stack[pi - 1]
+        if o.as_begin_node().is_some() { return self_.resolve(self__cx, Up.Rescue(pi - 1)) }
+        return self_.node_parent(self__cx, pi - 1, Option<prism.Node>.None)
+    }
+    if p.as_rescue_node() is .Some(r) {
+        // The body and the `=> target` (`lvasgn`, `casgn`, `send :x=`,
+        // ...) are children of the `resbody` itself, so parentheses in
+        // the target (`rescue => (foo)::Err`) match `^^resbody`.
+        if (match r.statements() { .Some(s) => same(s.as_node(), child), .None => false }) || (match r.reference() { .Some(x) => same(x, child), .None => false }) { return self_.resolve(self__cx, Up.Resbody(pi)) }
+        return .Some(PNode.new(PK.Array, r.exceptions().len(), Up.Resbody(pi)))
+    }
+    if p.as_ensure_node().is_some() {
+        return self_.resolve(self__cx, Up.Ensure(rs.num.saturating_sub(pi, 1)))
+    }
+    if p.as_arguments_node().is_some() { return self_.parent_of(self__cx, pi) }
+    self_.node_parent(self__cx, pi, Option.Some(child))
+}
+
+/// The Parser node for the Prism node at `stack[pi]`, as the parent of
+/// `child`.
+pub fn Finder.node_parent(self_: Finder, self__cx: FinderCx, pi: u64, child: Option<prism.Node>) -> Option<PNode> {
+    let p = self_.stack[pi]
+    let pn = PNode.new(PK.Other, 2, Up.Of(pi))
+    pn.range = range(p)
+    if p.as_call_node() is .Some(c) {
+        if pi >= 1 && self_.stack[pi - 1].as_match_write_node().is_some() {
+            return .Some(PNode.new(PK.MatchWithLvasgn, 2, Up.Of(pi - 1)))
+        }
+        let args = call_args(c)
+        pn.kind = if c.is_safe_navigation() { PK.Csend } else { PK.Send }
+        pn.x_is_recv = node_parent_is(child, c.receiver())
+        pn.recv = c.receiver()
+        pn.nargs = args.len()
+        pn.children = 2 + args.len()
+        pn.first_arg_paren = (match rs.seq.first(args) { .Some(x28_) => is_paren(x28_), .None => false })
+        pn.parenthesized = loc_is(c.closing_loc(), b")")
+        pn.operator = rn.cops.util.nil_methods.operator_method(c.name().as_slice())
+        pn.prefix_not = c.name().as_slice() == b"!" && loc_is(c.message_loc(), b"not")
+        if (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { pn.up = Up.Block(pi) }
+        return .Some(move pn)
+    }
+    if p.as_block_node().is_some() {
+        return .Some(PNode.new(PK.Block, 3, Up.Of(rs.num.saturating_sub(pi, 1))))
+    }
+    if p.as_lambda_node().is_some() {
+        pn.kind = PK.Block
+        pn.children = 3
+        return .Some(move pn)
+    }
+    if p.as_super_node() is .Some(s) {
+        let n = (match s.arguments() { .Some(a) => a.arguments().len(), .None => 0 })
+        let blk = s.block()
+        if (match blk { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { n += 1 }
+        let first = (match s.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None })
+        pn.kind = PK.Super
+        pn.nargs = n
+        pn.children = n
+        pn.first_arg_paren = match first {
+            .Some(f) => is_paren(f)
+            .None => false
+        }
+        pn.parenthesized = loc_is(s.rparen_loc(), b")")
+        if (match blk { .Some(b) => b.as_block_node().is_some(), .None => false }) { pn.up = Up.Block(pi) }
+        return .Some(move pn)
+    }
+    if p.as_yield_node() is .Some(y) {
+        let args: Vec<prism.Node> = ((match y.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+            let o30_: Vec<prism.Node> = []
+            for x29_ in a.arguments().iter() { o30_.push(x29_) }
+            o30_
+        })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+        pn.kind = PK.Yield
+        pn.nargs = args.len()
+        pn.children = args.len()
+        pn.first_arg_paren = (match rs.seq.first(args) { .Some(x31_) => is_paren(x31_), .None => false })
+        pn.parenthesized = loc_is(y.rparen_loc(), b")")
+        return .Some(move pn)
+    }
+    if p.as_return_node() is .Some(r) {
+        pn.kind = PK.Return
+        pn.children = (match r.arguments() { .Some(a) => a.arguments().len(), .None => 0 })
+        return .Some(move pn)
+    }
+    if p.as_break_node() is .Some(r) {
+        pn.kind = PK.Break
+        pn.children = (match r.arguments() { .Some(a) => a.arguments().len(), .None => 0 })
+        return .Some(move pn)
+    }
+    if p.as_next_node() is .Some(r) {
+        pn.kind = PK.Next
+        pn.children = (match r.arguments() { .Some(a) => a.arguments().len(), .None => 0 })
+        return .Some(move pn)
+    }
+    if p.as_defined_node().is_some() {
+        pn.kind = PK.Defined
+        pn.children = 1
+        return .Some(move pn)
+    }
+    if p.as_and_node() is .Some(a) {
+        pn.kind = PK.And
+        pn.semantic = a.operator_loc().as_slice() == b"and"
+        return .Some(move pn)
+    }
+    if p.as_or_node() is .Some(o) {
+        pn.kind = PK.Or
+        pn.semantic = o.operator_loc().as_slice() == b"or"
+        return .Some(move pn)
+    }
+    if p.as_if_node() is .Some(i) {
+        pn.kind = PK.If
+        // `children.one?` counts the non-nil children: an empty branch
+        // is `nil`.
+        pn.children = 1 + (if i.statements().is_some() { 1u64 } else { 0u64 }) + (if (match i.subsequent() { .Some(e) => ({
+            (match e.as_else_node() { .Some(e) => e.statements().is_some(), .None => true })
+        }), .None => false }) { 1u64 } else { 0u64 })
+        pn.x_is_cond = node_parent_is(child, Option.Some(i.predicate()))
+        pn.cond = Option.Some(i.predicate())
+        if i.if_keyword_loc().is_none() && i.then_keyword_loc() is .Some(q) && q.as_slice() == b"?" { pn.question = Option.Some(q.start()) }
+        return .Some(move pn)
+    }
+    if p.as_unless_node() is .Some(u) {
+        pn.kind = PK.If
+        pn.children = 1 + (if u.statements().is_some() { 1u64 } else { 0u64 }) + (if (match u.else_clause() { .Some(e) => e.statements().is_some(), .None => false }) { 1u64 } else { 0u64 })
+        pn.x_is_cond = node_parent_is(child, Option.Some(u.predicate()))
+        pn.cond = Option.Some(u.predicate())
+        return .Some(move pn)
+    }
+    if p.as_while_node() is .Some(w) {
+        pn.kind = if w.is_begin_modifier() { PK.WhilePost } else { PK.While }
+        pn.children = 1 + (if w.statements().is_some() { 1u64 } else { 0u64 })
+        pn.x_is_cond = node_parent_is(child, Option.Some(w.predicate()))
+        pn.cond = Option.Some(w.predicate())
+        return .Some(move pn)
+    }
+    if p.as_until_node() is .Some(w) {
+        pn.kind = if w.is_begin_modifier() { PK.UntilPost } else { PK.Until }
+        pn.children = 1 + (if w.statements().is_some() { 1u64 } else { 0u64 })
+        pn.x_is_cond = node_parent_is(child, Option.Some(w.predicate()))
+        pn.cond = Option.Some(w.predicate())
+        return .Some(move pn)
+    }
+    if p.as_case_node() is .Some(c) {
+        pn.kind = PK.Case
+        pn.children = 2 + c.conditions().len()
+        pn.x_is_cond = node_parent_is(child, c.predicate())
+        pn.cond = c.predicate()
+        return .Some(move pn)
+    }
+    if p.as_case_match_node() is .Some(c) {
+        pn.kind = PK.CaseMatch
+        pn.children = 2 + c.conditions().len()
+        pn.x_is_cond = node_parent_is(child, c.predicate())
+        pn.cond = c.predicate()
+        return .Some(move pn)
+    }
+    if p.as_when_node() is .Some(w) {
+        pn.kind = PK.When
+        pn.children = w.conditions().len() + (if w.statements().is_some() { 1u64 } else { 0u64 })
+        return .Some(move pn)
+    }
+    if p.as_in_node().is_some() {
+        pn.children = 3
+        return .Some(move pn)
+    }
+    if p.as_def_node() is .Some(d) {
+        pn.kind = if d.receiver().is_some() { PK.Defs } else { PK.Def }
+        pn.children = if d.receiver().is_some() { 4 } else { 3 }
+        pn.endless = d.equal_loc().is_some()
+        return .Some(move pn)
+    }
+    if p.as_array_node() is .Some(a) {
+        pn.kind = PK.Array
+        pn.children = a.elements().len()
+        return .Some(move pn)
+    }
+    if p.as_hash_node() is .Some(h) {
+        pn.children = h.elements().len()
+        return .Some(move pn)
+    }
+    if p.as_keyword_hash_node() is .Some(h) {
+        pn.children = h.elements().len()
+        return .Some(move pn)
+    }
+    if p.as_assoc_node().is_some() {
+        pn.kind = PK.Pair
+        return .Some(move pn)
+    }
+    if p.as_assoc_splat_node().is_some() {
+        pn.kind = PK.Kwsplat
+        pn.children = 1
+        return .Some(move pn)
+    }
+    if p.as_splat_node().is_some() {
+        pn.kind = PK.Splat
+        pn.children = 1
+        return .Some(move pn)
+    }
+    if p.as_block_argument_node().is_some() {
+        pn.children = 1
+        return .Some(move pn)
+    }
+    if p.as_range_node().is_some() {
+        pn.kind = PK.Range
+        return .Some(move pn)
+    }
+    if p.as_rescue_modifier_node() is .Some(m) {
+        if node_parent_is(child, Option.Some(m.expression())) {
+            pn.kind = PK.Rescue
+            pn.children = 3
+            return .Some(move pn)
+        }
+        return .Some(PNode.new(PK.Resbody, 3, Up.RescueMod(pi)))
+    }
+    if p.as_pinned_expression_node().is_some() {
+        let b = PNode.new(PK.Begin, 1, Up.Pin(pi))
+        b.begin_at = Option.Some(pi)
+        return .Some(move b)
+    }
+    if p.as_constant_path_node().is_some() {
+        if pi >= 1 {
+            let g = self_.stack[pi - 1]
+            let target = (match (match (match (match g.as_constant_path_write_node() { .Some(w) => Option.Some(w.target()), .None => Option<prism.ConstantPathNode>.None }) { .Some(x34_) => Option.Some(x34_), .None => (match g.as_constant_path_operator_write_node() { .Some(w) => Option.Some(w.target()), .None => Option<prism.ConstantPathNode>.None }) }) { .Some(x33_) => Option.Some(x33_), .None => (match g.as_constant_path_or_write_node() { .Some(w) => Option.Some(w.target()), .None => Option<prism.ConstantPathNode>.None }) }) { .Some(x32_) => Option.Some(x32_), .None => (match g.as_constant_path_and_write_node() { .Some(w) => Option.Some(w.target()), .None => Option<prism.ConstantPathNode>.None }) })
+            if (match target { .Some(t) => same(t.as_node(), p), .None => false }) {
+                let a = PNode.new(PK.Asgn, 3, Up.Of(pi - 1))
+                a.range = range(g)
+                return .Some(move a)
+            }
+        }
+        return .Some(move pn)
+    }
+    // Writes to calls: the receiver (and index) belong to a bare send.
+    if p.as_call_operator_write_node() is .Some(w) {
+        if node_parent_is(child, Option.Some(w.value())) {
+            pn.kind = PK.Asgn
+            return .Some(move pn)
+        }
+        let s = PNode.new(PK.Send, 2, Up.OpAsgn(pi))
+        s.x_is_recv = node_parent_is(child, w.receiver())
+        s.recv = w.receiver()
+        return .Some(move s)
+    }
+    if p.as_index_operator_write_node() is .Some(w) {
+        if node_parent_is(child, Option.Some(w.value())) {
+            pn.kind = PK.Asgn
+            return .Some(move pn)
+        }
+        let args = rn.cops.util.parser_eq.parser_args(w.arguments(), (match w.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+        let s = PNode.new(PK.Send, 2 + args.len(), Up.OpAsgn(pi))
+        s.x_is_recv = node_parent_is(child, w.receiver())
+        s.recv = w.receiver()
+        s.nargs = args.len()
+        s.first_arg_paren = (match rs.seq.first(args) { .Some(x35_) => is_paren(x35_), .None => false })
+        s.operator = true
+        return .Some(move s)
+    }
+    if p.as_call_target_node() is .Some(t) {
+        pn.kind = PK.Send
+        pn.x_is_recv = node_parent_is(child, Option.Some(t.receiver()))
+        pn.recv = Option.Some(t.receiver())
+        return .Some(move pn)
+    }
+    if p.as_index_target_node() is .Some(t) {
+        let args = rn.cops.util.parser_eq.parser_args(t.arguments(), (match t.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
+        pn.kind = PK.Send
+        pn.x_is_recv = node_parent_is(child, Option.Some(t.receiver()))
+        pn.recv = Option.Some(t.receiver())
+        pn.nargs = args.len()
+        pn.children = 2 + args.len()
+        pn.first_arg_paren = (match rs.seq.first(args) { .Some(x36_) => is_paren(x36_), .None => false })
+        pn.operator = true
+        return .Some(move pn)
+    }
+    if is_assignment(p) {
+        pn.kind = PK.Asgn
+        pn.children = if p.as_constant_write_node().is_some() || p.as_constant_path_write_node().is_some() || p.as_local_variable_operator_write_node().is_some() || p.as_instance_variable_operator_write_node().is_some() || p.as_class_variable_operator_write_node().is_some() || p.as_global_variable_operator_write_node().is_some() || p.as_constant_operator_write_node().is_some() || p.as_constant_path_operator_write_node().is_some() { 3 } else { 2 }
+        return .Some(move pn)
+    }
+    if p.as_class_node().is_some() {
+        pn.kind = PK.Class
+        pn.children = 3
+        return .Some(move pn)
+    }
+    if p.as_module_node().is_some() {
+        pn.kind = PK.Module
+        return .Some(move pn)
+    }
+    if p.as_singleton_class_node() is .Some(c) {
+        pn.children = 1 + (if c.body().is_some() { 1u64 } else { 0u64 })
+        return .Some(move pn)
+    }
+    if p.as_for_node().is_some() {
+        pn.kind = PK.For
+        pn.children = 3
+        return .Some(move pn)
+    }
+    if p.as_post_execution_node().is_some() {
+        pn.kind = PK.Postexe
+        pn.children = 1
+        return .Some(move pn)
+    }
+    if p.as_pre_execution_node().is_some() {
+        pn.children = 1
+        return .Some(move pn)
+    }
+    if p.as_interpolated_string_node() is .Some(s) {
+        pn.kind = PK.Dstr
+        pn.children = s.parts().len()
+        return .Some(move pn)
+    }
+    if p.as_array_pattern_node() is .Some(a) {
+        pn.children = a.requireds().len() + a.posts().len() + (if a.rest().is_some() { 1u64 } else { 0u64 })
+        return .Some(move pn)
+    }
+    .Some(move pn)
+}
+
+pub fn Finder.begin_x(self_: Finder, self__cx: FinderCx, i: u64) -> Option<BeginX> {
+    // A handle that borrows the parse, so the result outlives `self_` changes.
+    let n = prism.Node { t: self__cx.parse, id: self_.stack[i].id }
+    if n.as_parentheses_node() is .Some(par) {
+        if i >= 1 && self_.stack[i - 1].as_def_node() is .Some(d) && (match d.receiver() { .Some(r) => same(r, n), .None => false }) { return .None }
+        let children = match par.body() {
+            .None => []
+            .Some(b) => match b.as_statements_node() {
+                .Some(s) => ({
+                    let o38_: Vec<prism.Node> = []
+                    for x37_ in s.body().iter() { o38_.push(x37_) }
+                    o38_
+                })
+                .None => {
+                    let one: Vec<prism.Node> = [b]
+                    one
+                }
+            }
+        }
+        let (o, c) = (par.opening_loc(), par.closing_loc())
+        return .Some(BeginX { idx: i, start: o.start(), end: c.end(), open: (o.start(), o.end()), close: (c.start(), c.end()), children, parent: self_.parent_of(self__cx, i) })
+    }
+    if n.as_pinned_expression_node() is .Some(pin) {
+        let (o, c) = (pin.lparen_loc(), pin.rparen_loc())
+        return .Some(BeginX { idx: i, start: o.start(), end: c.end(), open: (o.start(), o.end()), close: (c.start(), c.end()), children: [(pin.expression())], parent: Option.Some(PNode.new(PK.Pin, 1, Up.Of(i))) })
+    }
+    .None
+}
+
+pub fn Finder.grandparent(self_: Finder, self__cx: FinderCx, x: BeginX) -> Option<PNode> {
+    (match x.parent { .Some(p) => self_.resolve(self__cx, p.up), .None => Option<PNode>.None })
+}
+
+pub fn Finder.pkind(self_: Finder, self__cx: FinderCx, x: BeginX) -> Option<PK> {
+    (match x.parent { .Some(p) => Option.Some(p.kind), .None => Option<PK>.None })
+}
+
+/// `on_begin`.
+pub fn Finder.on_begin(mut self_: Finder, self__cx: FinderCx, x: BeginX) needs { std.sys.Env } {
+    // parens_allowed?
+    if x.children.is_empty() { return }
+    let pk = self_.pkind(self__cx, x)
+    if pk == Option.Some(PK.Resbody) || (match self_.grandparent(self__cx, x) { .Some(g) => g.kind == PK.Resbody, .None => false }) { return }
+    if (match x.parent { .Some(p) => p.is_call(), .None => false }) && x.children[0].as_match_predicate_node().is_some() { return }
+    if pk == Option.Some(PK.Pin) && x.children.len() == 1 && !self_.is_variable(self__cx, x.children[0]) { return }
+    if x.parent is .Some(p) {
+        if p.keyword() && self_.parens_required(self__cx, x) { return }
+        if x.children.len() >= 2 && !match (p.kind) {
+            PK.Begin | PK.Interp | PK.Def | PK.Defs | PK.Block => true
+            _ => false
+        } { return }
+        if p.ternary() && self__cx.cfg.ternary_required { return }
+        if p.kind == PK.Range { return }
+    }
+    if self_.heredoc_before_close(self__cx, x) {
+        let after = text_after(self__cx.buf.bytes, self__cx.buf.pos(x.close.1))
+        if !after.is_empty() && !after.starts_with(b".") && !after.starts_with(b"&.") && !after.starts_with(b",") { return }
+    }
+    // ignore_syntax?
+    if x.parent is .Some(p) {
+        if match (p.kind) {
+            PK.WhilePost | PK.UntilPost | PK.MatchWithLvasgn => true
+            _ => false
+        } { return }
+        if match (p.kind) {
+            PK.Send | PK.Super | PK.Yield => true
+            _ => false
+        } && p.nargs == 1 && !p.parenthesized && !p.operator && p.first_arg_paren { return }
+        if match (p.kind) {
+            PK.Return | PK.Next | PK.Break => true
+            _ => false
+        } && self__cx.idx.line_of(p.range.0) != self__cx.idx.line_of(p.range.1) { return }
+    }
+    self_.check(self__cx, x)
+}
+
+/// `Parentheses#parens_required?`.
+pub fn Finder.parens_required(self_: Finder, self__cx: FinderCx, x: BeginX) -> bool {
+    let before = if x.start == 0 { rs.seq.last(self__cx.src) } else { Option.Some(self__cx.src[x.start - 1]) }
+    (match before { .Some(b) => rs.byte.is_ascii_lowercase(b), .None => false }) || (match rs.seq.get(self__cx.src, x.end) { .Some(b) => rs.byte.is_ascii_lowercase(b), .None => false })
+}
+
+/// `heredoc_body_before_close_paren?`.
+pub fn Finder.heredoc_before_close(self_: Finder, self__cx: FinderCx, x: BeginX) -> bool {
+    let .Some(last) = rs.seq.last(x.children) else { return false }
+    let f = HeredocFinder { close: x.close.0, found: false }
+    f.visit(last)
+    f.found
+}
+
+pub fn Finder.check(mut self_: Finder, self__cx: FinderCx, x: BeginX) needs { std.sys.Env } {
+    let node = x.children[0]
+    match self_.find_offense_message(self__cx, x, node) {
+        .Err(()) => self_.errors.push(x.start)
+        .Ok(.Some(msg)) => {
+            if msg == MSG_BLOCK_BODY {
+                self_.offense(self__cx, x, msg)
+                return
+            }
+            if node.as_range_node().is_some() && !self_.argument_of_parenthesized_call(self__cx, x, node) {
+                // `begin_node = begin_node.parent`
+                let at = (match x.parent { .Some(p) => p.begin_at, .None => Option<u64>.None })
+                if at is .Some(at) {
+                    // Found through a copy of the stack, so that the node
+                    // does not borrow `self_` while `self_` reports it.
+                    let stack: Vec<prism.Node> = []
+                    for i in 0..at + 1 { stack.push(prism.Node { t: self__cx.parse, id: self_.stack[i].id }) }
+                    let probe = Finder { stack, pending: [], keys: Map.new(), errors: [] }
+                    if probe.begin_x(self__cx, at) is .Some(px) { self_.offense(self__cx, px, msg) }
+                }
+                return
+            }
+            self_.offense(self__cx, x, msg)
+        }
+        .Ok(.None) => {
+            if self_.call_node(self__cx, node) { self_.check_send(self__cx, x, node) }
+        }
+    }
+}
+
+pub fn Finder.find_offense_message(self_: Finder, self__cx: FinderCx, x: BeginX, node: prism.Node) -> Result<Option<str>, ()> needs { std.sys.Env } {
+    if self_.keyword_with_redundant_parentheses(self__cx, node) { return .Ok(.Some("${MSG_KEYWORD}")) }
+    // parser_whitequark lexes `- 1` (a sign, whitespace, an unsigned
+    // numeric literal) as one literal on every target version.
+    let folded = self__cx.cfg.parser.whitequark && (match node.as_call_node() { .Some(c) => rn.cops.util.parser_eq.signed_numeric(c).is_some(), .None => false })
+    if (is_literal(node) || folded) && self_.disallowed_literal(self__cx, x, node) { return .Ok(.Some("a literal")) }
+    if self_.is_variable(self__cx, node) { return .Ok(.Some("a variable")) }
+    if node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() { return .Ok(.Some("a constant")) }
+    let pk = self_.pkind(self__cx, x)
+    if pk == Option.Some(PK.Block) || self_.body_range(self__cx, x, node) { return .Ok(.Some("${MSG_BLOCK_BODY}")) }
+    if is_assignment(node) && match pk {
+        .None | .Some(PK.Begin) | .Some(PK.Interp) => true
+        _ => false
+    } { return .Ok(.Some("an assignment")) }
+    match lambda_or_proc(node) {
+        Lp.Raises => return .Err(())
+        Lp.Yes(true) => return .Ok(.Some("an expression"))
+        _ => {}
+    }
+    if self_.disallowed_one_line_pattern_matching(self__cx, x, node) { return .Ok(.Some("a one-line pattern matching")) }
+    if match pk {
+        .Some(PK.Begin) | .Some(PK.Interp) => true
+        _ => false
+    } && (match self_.grandparent(self__cx, x) { .Some(g) => g.kind == PK.Dstr, .None => false }) { return .Ok(.Some("an interpolated expression")) }
+    if self_.argument_of_parenthesized_call(self__cx, x, node) && !keyword_logical_operator(node) { return .Ok(.Some("a method argument")) }
+    if self_.oneline_rescue_parentheses_required(self__cx, x, node) { return .Ok(.Some("a one-line rescue")) }
+    if self_.chained(self__cx, x) { return .Ok(.None) }
+    if logical(node) is .Some((and, semantic)) {
+        if semantic && x.parent.is_some() { return .Ok(.None) }
+        let l = node.location()
+        if self__cx.cfg.multiline_ok && self__cx.idx.line_of(l.start()) != self__cx.idx.line_of(l.end()) { return .Ok(.None) }
+        if match pk {
+            .Some(PK.Or | PK.Send | PK.Splat | PK.Kwsplat) => true
+            _ => false
+        } { return .Ok(.None) }
+        if !and && pk == Option.Some(PK.And) { return .Ok(.None) }
+        if (match x.parent { .Some(p) => p.ternary(), .None => false }) { return .Ok(.None) }
+        return .Ok(.Some("a logical expression"))
+    }
+    if self_.comparison_method(self__cx, node) {
+        if x.parent.is_none() { return .Ok(.Some("a comparison expression")) }
+        return .Ok(.None)
+    }
+    .Ok(.None)
+}
+
+/// `keyword_with_redundant_parentheses?`.
+pub fn Finder.keyword_with_redundant_parentheses(self_: Finder, self__cx: FinderCx, node: prism.Node) -> bool {
+    if (node.as_source_file_node().is_some() || node.as_source_line_node().is_some() || node.as_source_encoding_node().is_some()) && match (node.location().as_slice()) {
+        k39_ if (k39_ == b"__FILE__" || k39_ == b"__LINE__" || k39_ == b"__ENCODING__") => true
+        _ => false
+    } { return true }
+    // (count of Parser children, whether the only one is a begin and if
+    // so whether it has parentheses, `parentheses?(node)`)
+    let info: Option<(u64, Option<bool>, bool)> = rs.run({ () -> Option<(u64, Option<bool>, bool)> =>
+        if node.as_return_node() is .Some(r) {
+            return keyword_with_redundant_parentheses_arg_info(keyword_with_redundant_parentheses_list(r.arguments()), false)
+        }
+        if node.as_break_node() is .Some(r) {
+            return keyword_with_redundant_parentheses_arg_info(keyword_with_redundant_parentheses_list(r.arguments()), false)
+        }
+        if node.as_next_node() is .Some(r) {
+            return keyword_with_redundant_parentheses_arg_info(keyword_with_redundant_parentheses_list(r.arguments()), false)
+        }
+        if node.as_yield_node() is .Some(y) {
+            return keyword_with_redundant_parentheses_arg_info(keyword_with_redundant_parentheses_list(y.arguments()), loc_is(y.rparen_loc(), b")"))
+        }
+        if node.as_super_node() is .Some(s) {
+            let blk = s.block()
+            if (match blk { .Some(b) => b.as_block_node().is_some(), .None => false }) { return Option<(u64, Option<bool>, bool)>.None }
+            let args = rn.cops.util.parser_eq.parser_args(s.arguments(), blk)
+            return keyword_with_redundant_parentheses_arg_info(move args, loc_is(s.rparen_loc(), b")"))
+        }
+        if node.as_forwarding_super_node() is .Some(s) {
+            if s.block().is_some() { return Option<(u64, Option<bool>, bool)>.None }
+            return Option.Some((0, Option<bool>.None, false))
+        }
+        if node.as_defined_node() is .Some(d) {
+            return keyword_with_redundant_parentheses_arg_info([(d.value())], loc_is(d.rparen_loc(), b")"))
+        }
+        if node.as_retry_node().is_some() || node.as_redo_node().is_some() || node.as_self_node().is_some() { return Option.Some((0, Option<bool>.None, false)) }
+        if node.as_begin_node() is .Some(b) {
+            (match b.begin_keyword_loc() { .Some(t43_) => t43_, .None => return .None })
+            if b.rescue_clause().is_some() || b.ensure_clause().is_some() { return Option.Some((1, Option<bool>.None, false)) }
+            let stmts: Vec<prism.Node> = ((match b.statements() { .Some(s) => Option<Vec<prism.Node>>.Some(({
+                let o45_: Vec<prism.Node> = []
+                for x44_ in s.body().iter() { o45_.push(x44_) }
+                o45_
+            })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+            return keyword_with_redundant_parentheses_arg_info(move stmts, false)
+        }
+        if node.as_post_execution_node() is .Some(pe) {
+            let n = (match pe.statements() { .Some(s) => s.body().len(), .None => 0 })
+            return Option.Some(match n {
+                0 => (1, Option<bool>.None, false)
+                1 => {
+                    let s = rs.opt.unwrap(rs.opt.unwrap(pe.statements()).body().first())
+                    (1, (if is_paren(s) { Option.Some(true) } else { Option<bool>.None }), false)
+                }
+                _ => (1, Option.Some(false), false)
+            })
+        }
+        if node.as_call_node() is .Some(c) {
+            if c.name().as_slice() == b"!" && loc_is(c.message_loc(), b"not") && literal_block(node).is_none() {
+                return Option.Some((2, Option<bool>.None, loc_is(c.closing_loc(), b")")))
+            }
+            return Option<(u64, Option<bool>, bool)>.None
+        }
+        if node.as_and_node() is .Some(a) {
+            return (if (a.operator_loc().as_slice() == b"and") { Option.Some((2, Option<bool>.None, false)) } else { Option<(u64, Option<bool>, bool)>.None })
+        }
+        if node.as_or_node() is .Some(o) {
+            return (if (o.operator_loc().as_slice() == b"or") { Option.Some((2, Option<bool>.None, false)) } else { Option<(u64, Option<bool>, bool)>.None })
+        }
+        if node.as_while_node() is .Some(w) {
+            return (if (!w.is_begin_modifier()) { Option.Some((2, Option<bool>.None, false)) } else { Option<(u64, Option<bool>, bool)>.None })
+        }
+        if node.as_until_node() is .Some(w) {
+            return (if (!w.is_begin_modifier()) { Option.Some((2, Option<bool>.None, false)) } else { Option<(u64, Option<bool>, bool)>.None })
+        }
+        if node.as_if_node().is_some() || node.as_unless_node().is_some() || node.as_case_node().is_some() || node.as_def_node().is_some() || node.as_class_node().is_some() || node.as_module_node().is_some() || node.as_for_node().is_some() || node.as_alias_method_node().is_some() || node.as_alias_global_variable_node().is_some() || node.as_rescue_modifier_node().is_some() { return Option.Some((2, Option<bool>.None, false)) }
+        if node.as_undef_node().is_some() { return Option.Some((1, Option<bool>.None, false)) }
+        Option<(u64, Option<bool>, bool)>.None
+    })
+    let .Some((count, first_begin, parens)) = info else { return false }
+    if count == 1 && first_begin is .Some(p) { return p }
+    count == 0 || parens
+}
+
+pub fn Finder.disallowed_literal(self_: Finder, self__cx: FinderCx, x: BeginX, node: prism.Node) -> bool {
+    if node.as_range_node().is_none() { return true }
+    (match x.parent { .Some(p) => match (p.kind) {
+        PK.Begin | PK.Interp => true
+        _ => false
+    } && p.children == 1, .None => false })
+}
+
+pub fn Finder.is_variable(self_: Finder, self__cx: FinderCx, n: prism.Node) -> bool {
+    (n.as_local_variable_read_node().is_some() && !numbered_param_send(n, self__cx.cfg.ruby)) || n.as_instance_variable_read_node().is_some() || n.as_class_variable_read_node().is_some() || n.as_global_variable_read_node().is_some() || (n.as_it_local_variable_read_node().is_some() && self__cx.cfg.it_lvar)
+}
+
+pub fn Finder.chained(self_: Finder, self__cx: FinderCx, x: BeginX) -> bool {
+    (match x.parent { .Some(p) => p.is_call() && p.x_is_recv, .None => false })
+}
+
+/// `body_range?`.
+pub fn Finder.body_range(self_: Finder, self__cx: FinderCx, x: BeginX, node: prism.Node) -> bool needs { std.sys.Env } {
+    if self_.chained(self__cx, x) { return false }
+    let .Some(r) = node.as_range_node() else { return false }
+    if !match (self_.pkind(self__cx, x)) {
+        .Some(PK.Begin | PK.Interp) => true
+        _ => false
+    } { return false }
+    // The parent `begin`'s children: the statements holding `x`.
+    let me = self_.stack[x.idx]
+    let siblings: Vec<prism.Node> = match rs.seq.get(self_.stack, x.idx.wrapping_sub(1)) {
+        .Some(s) if s.as_statements_node().is_some() => {
+            ({
+                let o47_: Vec<prism.Node> = []
+                for x46_ in rs.opt.unwrap(s.as_statements_node()).body().iter() { o47_.push(x46_) }
+                o47_
+            })
+        }
+        _ => [(dup(me))]
+    }
+    (r.left().is_none() && (match rs.seq.first(siblings) { .Some(x48_) => body_range_eq(me, self__cx, self_, x48_), .None => false })) || (r.right().is_none() && (match rs.seq.last(siblings) { .Some(x49_) => body_range_eq(me, self__cx, self_, x49_), .None => false }))
+}
+
+pub fn Finder.disallowed_one_line_pattern_matching(self_: Finder, self__cx: FinderCx, x: BeginX, node: prism.Node) -> bool {
+    if x.parent is .Some(p) {
+        if match (p.kind) {
+            PK.Def | PK.Defs => true
+            _ => false
+        } && p.endless { return false }
+        if p.kind == PK.Asgn { return false }
+    }
+    (node.as_match_predicate_node().is_some() || node.as_match_required_node().is_some()) && !({
+        let o51_ = false
+        for x50_ in self_.stack[..x.idx] {
+            let a = x50_
+            if (a.as_and_node().is_some() || a.as_or_node().is_some()) {
+                o51_ = true
+                break
+            }
+        }
+        o51_
+    })
+}
+
+/// `receiver != begin_node` / `condition == begin_node`: Parser `==`.
+pub fn Finder.equal_to_x(self_: Finder, self__cx: FinderCx, other: prism.Node, x: BeginX) -> bool needs { std.sys.Env } {
+    let me = self_.stack[x.idx]
+    is_paren(other) && rn.cops.util.parser_eq.parser_sexp(self__cx.src, other) == rn.cops.util.parser_eq.parser_sexp(self__cx.src, me)
+}
+
+pub fn Finder.argument_of_parenthesized_call(self_: Finder, self__cx: FinderCx, x: BeginX, node: prism.Node) -> bool needs { std.sys.Env } {
+    if is_basic_conditional(node) || node.as_rescue_modifier_node().is_some() || self_.method_call_parentheses_required(self__cx, node) { return false }
+    let .Some(p) = x.parent else { return false }
+    if !(p.is_call() && p.parenthesized) { return false }
+    if p.x_is_recv { return false }
+    match p.recv {
+        .None => true
+        .Some(r) => !self_.equal_to_x(self__cx, r, x)
+    }
+}
+
+pub fn Finder.method_call_parentheses_required(self_: Finder, self__cx: FinderCx, node: prism.Node) -> bool {
+    let .Some(c) = node.as_call_node() else { return false }
+    if literal_block(node).is_some() { return false }
+    (c.receiver().is_none() || c.call_operator_loc().is_some()) && !call_args(c).is_empty()
+}
+
+pub fn Finder.oneline_rescue_parentheses_required(self_: Finder, self__cx: FinderCx, x: BeginX, node: prism.Node) -> bool needs { std.sys.Env } {
+    if node.as_rescue_modifier_node().is_none() { return false }
+    let .Some(p) = x.parent else { return false }
+    if p.ternary() { return false }
+    if match (p.kind) {
+        PK.If | PK.While | PK.Until | PK.Case | PK.CaseMatch => true
+        _ => false
+    } && (p.x_is_cond || (match p.cond { .Some(c) => self_.equal_to_x(self__cx, c, x), .None => false })) { return false }
+    !match (p.kind) {
+        PK.Send | PK.Csend | PK.Array | PK.Pair => true
+        _ => false
+    }
+}
+
+/// `node.respond_to?(:comparison_method?) && node.comparison_method?`.
+pub fn Finder.comparison_method(self_: Finder, self__cx: FinderCx, node: prism.Node) -> bool {
+    let name = if node.as_call_node() is .Some(c) {
+        if literal_block(node).is_some() { return false }
+        c.name().as_slice()
+    } else if node.as_def_node() is .Some(d) { d.name().as_slice() } else { return false }
+    match name {
+        k52_ if (k52_ == b"==" || k52_ == b"===" || k52_ == b"!=" || k52_ == b"<=" || k52_ == b">=" || k52_ == b">" || k52_ == b"<") => true
+        _ => false
+    }
+}
+
+/// `call_node?`.
+pub fn Finder.call_node(self_: Finder, self__cx: FinderCx, node: prism.Node) -> bool {
+    if self_.call_type(self__cx, node) { return true }
+    let braces = if literal_block(node) is .Some(b) { b.closing_loc().as_slice() == b"}" } else if node.as_lambda_node() is .Some(l) { l.closing_loc().as_slice() == b"}" } else { return false }
+    braces && match (lambda_or_proc(node)) {
+        Lp.No => true
+        _ => false
+    }
+}
+
+/// `call_type?`: a `send` or `csend`.
+pub fn Finder.call_type(self_: Finder, self__cx: FinderCx, node: prism.Node) -> bool {
+    (node.as_call_node().is_some() && literal_block(node).is_none()) || (node.as_it_local_variable_read_node().is_some() && !self__cx.cfg.it_lvar) || numbered_param_send(node, self__cx.cfg.ruby)
+}
+
+pub fn Finder.check_send(mut self_: Finder, self__cx: FinderCx, x: BeginX, node: prism.Node) {
+    // `node = node.send_node if node.any_block_type?`
+    let s = Send.of(node, true, self__cx.cfg)
+    // A spaced sign folded into the literal under a postfix call: Parser's
+    // node is the call (`(send (int -1) :abs)`).
+    if self__cx.cfg.parser.whitequark && (match node.as_call_node() { .Some(c) => rn.cops.util.parser_eq.signed_numeric_operand(c), .None => Option<(prism.Node, prism.Node)>.None }) is .Some((operand, _)) { s = Send.of(operand, true, self__cx.cfg) }
+    if s.unary() { return self_.check_unary(self__cx, x, s) }
+    if s.setter() && (match x.parent { .Some(p) => match (p.kind) {
+        PK.If | PK.While | PK.Until => true
+        _ => false
+    } && p.x_is_cond, .None => false }) { return }
+    if self_.method_call_with_redundant_parentheses(self__cx, x, s) { self_.offense(self__cx, x, "a method call") }
+}
+
+pub fn Finder.check_unary(mut self_: Finder, self__cx: FinderCx, x: BeginX, s: Send) {
+    if self_.chained(self__cx, x) { return }
+    let cur = Send.of(s.node, true, self__cx.cfg)
+    // `node = node.children.first while suspect_unary?(node)`
+    while cur.suspect_unary() {
+        let recv = (match cur.node.as_call_node() { .Some(c) => c.receiver(), .None => Option<prism.Node>.None })
+        let .Some(r) = recv else { break }
+        cur = Send.of(r, false, self__cx.cfg)
+    }
+    if self_.method_call_with_redundant_parentheses(self__cx, x, cur) { self_.offense(self__cx, x, "a unary operation") }
+}
+
+pub fn Finder.method_call_with_redundant_parentheses(self_: Finder, self__cx: FinderCx, x: BeginX, s: Send) -> bool {
+    if !s.call_like() { return false }
+    if s.prefix_not() { return false }
+    // singular_parenthesized_parent?
+    match x.parent {
+        .None => return true
+        .Some(p) if match (p.kind) {
+            PK.Splat | PK.Kwsplat => true
+            _ => false
+        } => {}
+        .Some(p) => { if p.children == 1 { return true } }
+    }
+    s.args_empty() || s.parens() || s.square_brackets(self__cx.cfg.ruby)
+}
+
+pub fn Finder.offense(mut self_: Finder, self__cx: FinderCx, x: BeginX, msg: str) {
+    let key = (x.start, x.end)
+    if self_.keys.get_cloned(key) is .Some(i) {
+        self_.pending[i].msg = "${msg}"
+        return
+    }
+    let fix = self_.fix(self__cx, x)
+    let scope_ = self_.reparse_scope(self__cx, x.start, x.end)
+    self_.keys.insert(key, self_.pending.len())
+    self_.pending.push(Pending { begin: x.start, end: x.end, msg: "${msg}", fix, scope_ })
+}
+
+pub fn Finder.fix(self_: Finder, self__cx: FinderCx, x: BeginX) -> Fix {
+    let last = rs.seq.last(x.children)
+    let last_heredoc = (match (match last { .Some(x53_) if (match x53_ { l => is_heredoc(l) }) => Option.Some(x53_), _ => Option<prism.Node>.None }) { .Some(l) => Option.Some(({
+        let (s, e) = range(l)
+        (fix_b(self__cx, self_, s), fix_b(self__cx, self_, e))
+    })), .None => Option<(u64, u64)>.None })
+    let question_adjacent = match (match x.parent { .Some(p) => p.question, .None => Option<u64>.None }) {
+        .Some(q) => self__cx.idx.line_col(x.end).1 == self__cx.idx.line_col(q).1
+        .None => false
+    }
+    Fix { open: (fix_b(self__cx, self_, x.open.0), fix_b(self__cx, self_, x.open.1)), close: (fix_b(self__cx, self_, x.close.0), fix_b(self__cx, self_, x.close.1)), last_end: (match last { .Some(l) => Option.Some(fix_b(self__cx, self_, range(l).1)), .None => Option<u64>.None }), last_heredoc, heredoc_before_close: self_.heredoc_before_close(self__cx, x), question_adjacent }
+}
+
+/// `reparse_scope`: the innermost `def`/`defs`/`class`/`module`/`sclass`
+/// met descending from the root through the nodes containing the range.
+pub fn Finder.reparse_scope(self_: Finder, self__cx: FinderCx, begin: u64, end: u64) -> Option<(u64, u64)> {
+    let scope_ = Option<(u64, u64)>.None
+    for anc in self_.stack {
+        if anc.as_statements_node().is_some() || anc.as_arguments_node().is_some() { continue }
+        let l = anc.location()
+        if (l.start()) > begin || (l.end()) < end { break }
+        if anc.as_def_node().is_some() || anc.as_class_node().is_some() || anc.as_module_node().is_some() || anc.as_singleton_class_node().is_some() { scope_ = Option.Some((l.start(), l.end())) }
+    }
+    scope_
+}
+
+/// The send-like node `check_send`/`check_unary` look at.
+/// Before Ruby 2.7 Parser reads a numbered parameter (`_1`..`_9`, which
+/// Prism always parses as a local variable read) as `(send nil :_1)`.
+pub fn numbered_param_send(node: prism.Node, ruby: f64) -> bool {
+    ruby < 2.7 && (match node.as_local_variable_read_node() { .Some(l) => ({
+        let n = l.name().as_slice()
+        n.len() == 2 && n[0] == '_' && (n[1] >= '1' && n[1] <= '9')
+    }), .None => false })
+}
+
+@derive(Copy)
+pub struct Send {
+    node: prism.Node
+    /// The node stands for a `send` (also when it is a call with a literal
+    /// block, as the block's `send_node`).
+    as_send: bool
+    ruby: f64
+    it_lvar: bool
+}
+
+pub fn Send.of(node: prism.Node, as_send: bool, cfg: Configured) -> Send {
+    Send { node: dup(node), as_send, ruby: cfg.ruby, it_lvar: cfg.it_lvar }
+}
+
+pub fn Send.call(self_: Send) -> Option<prism.CallNode> {
+    let c = (match self_.node.as_call_node() { .Some(t56_) => t56_, .None => return .None })
+    if !self_.as_send && literal_block(self_.node).is_some() { return .None }
+    .Some(c)
+}
+
+pub fn Send.unary(self_: Send) -> bool {
+    let .Some(c) = self_.call() else { return false }
+    let .Some(m) = c.message_loc() else { return false }
+    rn.cops.util.nil_methods.operator_method(c.name().as_slice()) && c.location().start().to_u32() == m.start().to_u32()
+}
+
+pub fn Send.prefix_not(self_: Send) -> bool {
+    (match self_.call() { .Some(c) => c.name().as_slice() == b"!" && loc_is(c.message_loc(), b"not"), .None => false })
+}
+
+pub fn Send.suspect_unary(self_: Send) -> bool {
+    (match self_.call() { .Some(c) => !c.is_safe_navigation() && literal_block(self_.node).is_none(), .None => false }) && self_.unary() && !self_.prefix_not()
+}
+
+pub fn Send.setter(self_: Send) -> bool {
+    (match self_.call() { .Some(c) => c.equal_loc().is_some(), .None => false })
+}
+
+/// `type?(:call, :super, :yield, :defined?)`.
+pub fn Send.call_like(self_: Send) -> bool {
+    if self_.call().is_some() { return true }
+    if self_.node.as_it_local_variable_read_node().is_some() { return !self_.it_lvar }
+    if numbered_param_send(self_.node, self_.ruby) { return true }
+    if self_.node.as_super_node() is .Some(s) {
+        return self_.as_send || (match s.block() { .Some(b) => b.as_block_node().is_none(), .None => true })
+    }
+    self_.node.as_yield_node().is_some() || self_.node.as_defined_node().is_some()
+}
+
+pub fn Send.args_empty(self_: Send) -> bool {
+    if self_.call() is .Some(c) { return call_args(c).is_empty() }
+    if self_.node.as_super_node() is .Some(s) {
+        return rn.cops.util.parser_eq.parser_args(s.arguments(), s.block()).is_empty()
+    }
+    if self_.node.as_yield_node() is .Some(y) { return y.arguments().is_none() }
+    if self_.node.as_defined_node().is_some() { return false }
+    true
+}
+
+pub fn Send.parens(self_: Send) -> bool {
+    if self_.call() is .Some(c) { return loc_is(c.closing_loc(), b")") }
+    if self_.node.as_super_node() is .Some(s) { return loc_is(s.rparen_loc(), b")") }
+    if self_.node.as_yield_node() is .Some(y) { return loc_is(y.rparen_loc(), b")") }
+    if self_.node.as_defined_node() is .Some(d) { return loc_is(d.rparen_loc(), b")") }
+    false
+}
+
+/// `square_brackets?`.
+pub fn Send.square_brackets(self_: Send, ruby: f64) -> bool {
+    let .Some(c) = self_.call() else { return false }
+    if c.is_safe_navigation() || c.name().as_slice() != b"[]" { return false }
+    let .Some(r) = c.receiver() else { return false }
+    let f = BracketFinder { ruby, found: false }
+    f.visit(r)
+    f.found
+}
+
+/// `` `{(send _recv _msg) str array hash const #variable?} ``.
+@derive(Copy)
+pub struct BracketFinder {
+    ruby: f64
+    found: bool
+}
+
+pub fn BracketFinder.check(mut self_: BracketFinder, n: prism.Node) {
+    if self_.found { return }
+    let hit = if n.as_call_node() is .Some(c) { !c.is_safe_navigation() && call_args(c).is_empty() } else {
+        n.as_lambda_node().is_some() || n.as_string_node().is_some() || n.as_source_file_node().is_some() || (match n.as_x_string_node() { .Some(x) => !x.content_loc().as_slice().is_empty(), .None => false }) || (match n.as_regular_expression_node() { .Some(x) => !x.content_loc().as_slice().is_empty(), .None => false }) || (match n.as_match_last_line_node() { .Some(x) => !x.content_loc().as_slice().is_empty(), .None => false }) || n.as_array_node().is_some() || n.as_hash_node().is_some() || n.as_keyword_hash_node().is_some() || n.as_constant_read_node().is_some() || n.as_constant_path_node().is_some() || n.as_local_variable_read_node().is_some() || n.as_instance_variable_read_node().is_some() || n.as_class_variable_read_node().is_some() || n.as_global_variable_read_node().is_some() || n.as_it_local_variable_read_node().is_some() || n.as_call_operator_write_node().is_some() || n.as_call_or_write_node().is_some() || n.as_call_and_write_node().is_some() || n.as_call_target_node().is_some()
+    }
+    let _ = self_.ruby
+    if hit { self_.found = true }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn BracketFinder.visit(mut self_: BracketFinder, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(node) } else { self_.visit_branch_node_enter(node) }
+    self_.visit_direct(node)
+}
+
+pub fn BracketFinder.visit_direct(mut self_: BracketFinder, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
+        .ConstantPathNode => self_.visit_constant_path_node(rs.opt.unwrap(node.as_constant_path_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn BracketFinder.visit_below(mut self_: BracketFinder, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn BracketFinder.visit_branch_node_enter(mut self_: BracketFinder, node: prism.Node) { self_.check(node) }
+
+pub fn BracketFinder.visit_leaf_node_enter(mut self_: BracketFinder, node: prism.Node) { self_.check(node) }
+
+pub fn BracketFinder.visit_call_node(mut self_: BracketFinder, node: prism.CallNode) {
+    self_.check(node.as_node())
+    self_.visit_below(node.as_node())
+}
+
+pub fn BracketFinder.visit_constant_path_node(mut self_: BracketFinder, node: prism.ConstantPathNode) {
+    self_.check(node.as_node())
+    self_.visit_below(node.as_node())
+}
+
+/// Any heredoc in a subtree whose body ends before the `)` at `close`.
+@derive(Copy)
+pub struct HeredocFinder {
+    close: u64
+    found: bool
+}
+
+pub fn HeredocFinder.check(mut self_: HeredocFinder, n: prism.Node) {
+    let closing = if n.as_string_node() is .Some(s) {
+        rs.opt.and((match s.opening_loc() { .Some(x57_) if (match x57_ { o => o.as_slice().starts_with(b"<<") }) => Option.Some(x57_), _ => Option<prism.Location>.None }), s.closing_loc())
+    } else if n.as_interpolated_string_node() is .Some(s) {
+        rs.opt.and((match s.opening_loc() { .Some(x58_) if (match x58_ { o => o.as_slice().starts_with(b"<<") }) => Option.Some(x58_), _ => Option<prism.Location>.None }), s.closing_loc())
+    } else if n.as_x_string_node() is .Some(s) {
+        (match (match Option.Some(s.opening_loc()) { .Some(x59_) if (match x59_ { o => o.as_slice().starts_with(b"<<") }) => Option.Some(x59_), _ => Option<prism.Location>.None }) { .Some(_) => Option.Some(s.closing_loc()), .None => Option<prism.Location>.None })
+    } else if n.as_interpolated_x_string_node() is .Some(s) {
+        (match (match Option.Some(s.opening_loc()) { .Some(x60_) if (match x60_ { o => o.as_slice().starts_with(b"<<") }) => Option.Some(x60_), _ => Option<prism.Location>.None }) { .Some(_) => Option.Some(s.closing_loc()), .None => Option<prism.Location>.None })
+    } else { Option<prism.Location>.None }
+    if closing is .Some(c) && (c.start()) < self_.close { self_.found = true }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn HeredocFinder.visit(mut self_: HeredocFinder, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(node) } else { self_.visit_branch_node_enter(node) }
+    self_.visit_direct(node)
+}
+
+pub fn HeredocFinder.visit_direct(mut self_: HeredocFinder, node: prism.Node) {
+    match node.kind() {
+
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn HeredocFinder.visit_below(mut self_: HeredocFinder, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn HeredocFinder.visit_branch_node_enter(mut self_: HeredocFinder, node: prism.Node) { self_.check(node) }
+
+pub fn HeredocFinder.visit_leaf_node_enter(mut self_: HeredocFinder, node: prism.Node) { self_.check(node) }
+
+/// A heredoc literal (`loc.is_a?(Parser::Source.Map.Heredoc)`).
+pub fn is_heredoc(n: prism.Node) -> bool {
+    let open = if n.as_string_node() is .Some(s) { s.opening_loc() } else if n.as_interpolated_string_node() is .Some(s) { s.opening_loc() } else if n.as_x_string_node() is .Some(s) { Option.Some(s.opening_loc()) } else {
+        (match n.as_interpolated_x_string_node() { .Some(s) => Option.Some(s.opening_loc()), .None => Option<prism.Location>.None })
+    }
+    (match open { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false })
+}
+
+pub fn is_literal(n: prism.Node) -> bool {
+    n.as_string_node().is_some() || n.as_interpolated_string_node().is_some() || n.as_x_string_node().is_some() || n.as_interpolated_x_string_node().is_some() || n.as_integer_node().is_some() || n.as_float_node().is_some() || n.as_symbol_node().is_some() || n.as_interpolated_symbol_node().is_some() || n.as_array_node().is_some() || n.as_hash_node().is_some() || n.as_regular_expression_node().is_some() || n.as_interpolated_regular_expression_node().is_some() || n.as_true_node().is_some() || n.as_false_node().is_some() || n.as_nil_node().is_some() || n.as_range_node().is_some() || n.as_imaginary_node().is_some() || n.as_rational_node().is_some() || n.as_source_file_node().is_some() || n.as_source_line_node().is_some()
+}
+
+/// `assignment?`.
+pub fn is_assignment(n: prism.Node) -> bool {
+    n.as_local_variable_write_node().is_some() || n.as_instance_variable_write_node().is_some() || n.as_class_variable_write_node().is_some() || n.as_global_variable_write_node().is_some() || n.as_constant_write_node().is_some() || n.as_constant_path_write_node().is_some() || n.as_multi_write_node().is_some() || n.as_local_variable_operator_write_node().is_some() || n.as_instance_variable_operator_write_node().is_some() || n.as_class_variable_operator_write_node().is_some() || n.as_global_variable_operator_write_node().is_some() || n.as_constant_operator_write_node().is_some() || n.as_constant_path_operator_write_node().is_some() || n.as_call_operator_write_node().is_some() || n.as_index_operator_write_node().is_some() || n.as_local_variable_or_write_node().is_some() || n.as_instance_variable_or_write_node().is_some() || n.as_class_variable_or_write_node().is_some() || n.as_global_variable_or_write_node().is_some() || n.as_constant_or_write_node().is_some() || n.as_constant_path_or_write_node().is_some() || n.as_call_or_write_node().is_some() || n.as_index_or_write_node().is_some() || n.as_local_variable_and_write_node().is_some() || n.as_instance_variable_and_write_node().is_some() || n.as_class_variable_and_write_node().is_some() || n.as_global_variable_and_write_node().is_some() || n.as_constant_and_write_node().is_some() || n.as_constant_path_and_write_node().is_some() || n.as_call_and_write_node().is_some() || n.as_index_and_write_node().is_some()
+}
+
+/// `basic_conditional?`: `if`, `while`, `until` (not the `*_post` loops).
+pub fn is_basic_conditional(n: prism.Node) -> bool {
+    n.as_if_node().is_some() || n.as_unless_node().is_some() || (match n.as_while_node() { .Some(w) => !w.is_begin_modifier(), .None => false }) || (match n.as_until_node() { .Some(w) => !w.is_begin_modifier(), .None => false })
+}
+
+/// `and`/`or` nodes: (`and_type?`, `semantic_operator?`).
+pub fn logical(n: prism.Node) -> Option<(bool, bool)> {
+    if n.as_and_node() is .Some(a) { return .Some((true, a.operator_loc().as_slice() == b"and")) }
+    if n.as_or_node() is .Some(o) { return .Some((false, o.operator_loc().as_slice() == b"or")) }
+    .None
+}
+
+pub fn keyword_logical_operator(n: prism.Node) -> bool { (match logical(n) { .Some((_, s)) => s, .None => false }) }
+
+/// `is_global_const?(:Proc)`.
+pub fn is_proc_const(n: prism.Node) -> bool { rn.cops.util.shapes.is_global_const(n, [b"Proc"]) }
+
+/// `lambda_or_proc?` and what `find_offense_message` does with it.
+pub fn lambda_or_proc(n: prism.Node) -> Lp {
+    if n.as_lambda_node().is_some() { return Lp.Yes(true) }
+    let .Some(c) = n.as_call_node() else { return Lp.No }
+    if c.arguments().is_some() { return Lp.No }
+    let block = c.block()
+    if (match block { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { return Lp.No }
+    let lit = (match block { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
+    let name = c.name().as_slice()
+    let plain_block = (match lit { .Some(b) => rn.cops.util.shapes.block_kind(b) == rn.cops.util.shapes.BlockKind.Block, .None => false })
+    let braces = (match lit { .Some(b) => b.closing_loc().as_slice() == b"}", .None => false })
+    match c.receiver() {
+        .None if name == b"lambda" && lit.is_some() => Lp.Yes(braces)
+        .None if name == b"proc" && plain_block => Lp.Yes(braces)
+        .Some(r) if name == b"new" && !c.is_safe_navigation() && is_proc_const(r) => {
+            if lit.is_none() { Lp.Raises } else if plain_block { Lp.Yes(braces) } else { Lp.No }
+        }
+        _ => Lp.No
+    }
+}
+
+/// The node kinds Prism's visitor reaches without the enter/leave hooks.
+pub fn typed(n: prism.Node) -> bool {
+    match n {
+        k61_ if (k61_.kind() == prism.Kind.ArgumentsNode || k61_.kind() == prism.Kind.BlockArgumentNode || k61_.kind() == prism.Kind.BlockNode || k61_.kind() == prism.Kind.CallNode || k61_.kind() == prism.Kind.ConstantPathNode || k61_.kind() == prism.Kind.ElseNode || k61_.kind() == prism.Kind.EnsureNode || k61_.kind() == prism.Kind.LocalVariableTargetNode || k61_.kind() == prism.Kind.ParametersNode || k61_.kind() == prism.Kind.RescueNode || k61_.kind() == prism.Kind.SplatNode || k61_.kind() == prism.Kind.StatementsNode) => true
+        _ => false
+    }
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+
+pub fn final_pos_at(left: bool, s: [u8], p: u64) -> Option<u8> {
+    if left { if p == 0 { Option<u8>.None } else { rs.seq.get(s, p - 1) } } else { rs.seq.get(s, p) }
+}
+
+pub fn final_pos_step(left: bool, p: u64) -> u64 { if left { p - 1 } else { p + 1 } }
+
+pub fn node_parent_is(child: Option<prism.Node>, n: Option<prism.Node>) -> bool {
+    match (n, child) {
+        (.Some(n), .Some(c)) => same(n, c)
+        _ => false
+    }
+}
+
+// rs.todo("item")
+
+// rs.todo("item")
+
+// rs.todo("item")
+
+pub fn keyword_with_redundant_parentheses_arg_info(move args: Vec<prism.Node>, parens: bool) -> Option<(u64, Option<bool>, bool)> {
+    let first = if args.len() == 1 {
+        (match (match Option.Some(args[0]) { .Some(x40_) if (match x40_ { a => is_paren(a) }) => Option.Some(x40_), _ => Option<prism.Node>.None }) { .Some(_) => Option.Some(true), .None => Option<bool>.None })
+    } else { Option<bool>.None }
+    Option.Some((args.len(), first, parens))
+}
+
+pub fn keyword_with_redundant_parentheses_list(a: Option<prism.ArgumentsNode>) -> Vec<prism.Node> {
+    ((match a { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o42_: Vec<prism.Node> = []
+        for x41_ in a.arguments().iter() { o42_.push(x41_) }
+        o42_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+}
+
+pub fn body_range_eq(me: prism.Node, self__cx: FinderCx, self_: Finder, other: prism.Node) -> bool needs { std.sys.Env } {
+    same(other, me) || rn.cops.util.parser_eq.parser_sexp(self__cx.src, other) == rn.cops.util.parser_eq.parser_sexp(self__cx.src, me)
+}
+
+pub fn fix_b(self__cx: FinderCx, self_: Finder, r: u64) -> u64 { self__cx.buf.pos(r) }

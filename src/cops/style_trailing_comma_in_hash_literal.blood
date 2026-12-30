@@ -1,0 +1,307 @@
+namespace rn.cops.style_trailing_comma_in_hash_literal
+
+pub const COP_NAME: str = "Style/TrailingCommaInHashLiteral"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleTrailingCommaInHashLiteral), notes: "0 diffs: spec corpus (g01-g04), 10 corpus variants, -a/-A (corpus + spec mini corpus); fixtures for all four EnforcedStyleForMultiline values at TargetRubyVersion 2.6 and 3.4 (offenses and -a/-A), invalid/unsupported/non-string style errors, Include/Exclude, heredoc items (call chains, args, block-pass, csend, nested hashes, xstr/dstr), comments/=begin, directives, kwsplat, shorthand pairs, hash patterns, CRLF, ISO-8859-1, UTF-8, no final newline, tabs, line continuation" }
+
+@derive(Copy)
+pub struct TrailingCommaInHashLiteral {
+
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    NoComma
+    Comma
+    ConsistentComma
+    DiffComma
+}
+
+pub fn Style.name(move self_: Style) -> str from {} {
+    match self_ {
+        Style.NoComma => "no_comma"
+        Style.Comma => "comma"
+        Style.ConsistentComma => "consistent_comma"
+        Style.DiffComma => "diff_comma"
+    }
+}
+
+/// `extra_avoid_comma_info`.
+pub fn Style.extra_avoid_comma_info(move self_: Style) -> str from {} {
+    match self_ {
+        Style.Comma => ", unless each item is on its own line"
+        Style.ConsistentComma => ", unless items are split onto multiple lines"
+        Style.DiffComma => ", unless that item immediately precedes a newline"
+        Style.NoComma => ""
+    }
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+}
+
+pub fn TrailingCommaInHashLiteral.name(self_: TrailingCommaInHashLiteral) -> str from {} { COP_NAME }
+
+pub fn TrailingCommaInHashLiteral.configure(self_: TrailingCommaInHashLiteral, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.str("EnforcedStyleForMultiline") {
+        .Some("no_comma") => Style.NoComma
+        .Some("comma") => Style.Comma
+        .Some("consistent_comma") => Style.ConsistentComma
+        .Some("diff_comma") => Style.DiffComma
+        _ => {
+            return .Err("unsupported EnforcedStyleForMultiline ${rs.debug_opt((match cop_config.get("EnforcedStyleForMultiline") { .Some(v) => Option.Some(v.to_s()), .None => Option<str>.None }))}")
+        }
+    }
+    // `ConfigurableEnforcedStyle#style` raises unless the style is one of
+    // `SupportedStylesForMultiline`; the bridge reproduces that.
+    if !cop_config.strings("SupportedStylesForMultiline").any({ s => s == style.name() }) {
+        return .Err("EnforcedStyleForMultiline ${style.name()} not supported")
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleTrailingCommaInHashLiteral(Box.new(Configured { style })))
+}
+
+pub fn TrailingCommaInHashLiteral.native_autocorrect(self_: TrailingCommaInHashLiteral) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let comments: Vec<u64> = ({
+        let o3_: Vec<u64> = []
+        for c in file.parse.comments() {
+            let x2_ = c.location().start()
+            o3_.push(x2_)
+        }
+        o3_
+    })
+    check(file.source.raw, file.source.line_index(), comments, file.nodes(), self_.style)
+}
+
+/// The offenses for the file `nodes` indexes; `comments` are the comments' start offsets.
+pub fn check(src: [u8], lines: rn.source.LineIndex, comments: [u64], nodes: rn.cops.nodes.NodeIndex, style: Style) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { style, offenses: [] }, CheckerCx { src, lines, comments })
+    for (_, n) in nodes.of(prism.Kind.HashNode) { v.on_hash(v_cx, rs.opt.unwrap(n.as_hash_node())) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: [u8]
+    lines: view rn.source.LineIndex
+    comments: [u64]
+}
+
+pub struct Checker {
+    style: Style
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn span(node: prism.Node) -> (u64, u64) {
+    let loc = node.location()
+    (loc.start(), loc.end())
+}
+
+/// Ruby's `\s`.
+pub fn is_space(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
+        _ => false
+    }
+}
+
+pub fn Checker.line(self_: Checker, self__cx: CheckerCx, byte: u64) -> u64 { self__cx.lines.line_of(byte) }
+
+/// `check_literal(node, 'item of %<article>s hash')`.
+pub fn Checker.on_hash(mut self_: Checker, self__cx: CheckerCx, node: prism.HashNode) {
+    let items: Vec<prism.Node> = ({
+        let o5_: Vec<prism.Node> = []
+        for x4_ in node.elements().iter() { o5_.push(x4_) }
+        o5_
+    })
+    let .Some(last) = rs.seq.last(items) else { return }
+    let (hash_begin, hash_end) = span(node.as_node())
+    let closing = node.closing_loc()
+    let (close_begin, close_end) = (closing.start(), closing.end())
+    let after_begin = span(last).1
+    // `comma_offset`.
+    let after = self__cx.src[after_begin..close_begin]
+    let heredoc = items.any({ x8_ => heredoc(x8_) })
+    let ws: u64 = 0
+    while ws < after.len() && is_space(after[ws]) && !(heredoc && after[ws] == '\n') { ws += 1 }
+    let comma = (if (rs.seq.get(after, ws) == Option.Some(',')) { Option.Some(after_begin + ws) } else { Option<u64>.None })
+    // `should_have_comma?`.
+    let multiline = self_.line(self__cx, hash_begin) != self_.line(self__cx, hash_end) && !(items.len() == 1 && !self_.begins_its_line(self__cx, close_begin))
+    let should_have_comma = multiline && match self_.style {
+        Style.NoComma => false
+        Style.Comma => {
+            let ranges: Vec<(u64, u64)> = []
+            for i in 0..items.len() { ranges.push(span(items[i])) }
+            ranges.push((close_begin, close_end))
+            let apart = true
+            for i in 1..ranges.len() {
+                if self_.line(self__cx, ranges[i - 1].1) == self_.line(self__cx, ranges[i].0) {
+                    apart = false
+                    break
+                }
+            }
+            apart
+        }
+        Style.ConsistentComma => true
+        Style.DiffComma => last_item_precedes_newline(self__cx.src[after_begin..hash_end])
+    }
+    match comma {
+        .Some(pos) if !self_.inside_comment(self__cx, after_begin, pos) => { if !should_have_comma { self_.avoid_comma(self__cx, pos) } }
+        _ if should_have_comma => self_.put_comma(self__cx, last)
+        _ => {}
+    }
+}
+
+/// `Util.begins_its_line?`: only whitespace before `pos` on its line.
+pub fn Checker.begins_its_line(self_: Checker, self__cx: CheckerCx, pos: u64) -> bool {
+    let start = self__cx.lines.line_start(self_.line(self__cx, pos))
+    ({
+        let o18_ = true
+        for x17_ in self__cx.src[start..pos] {
+            let b = x17_
+            if !(is_space(b)) {
+                o18_ = false
+                break
+            }
+        }
+        o18_
+    })
+}
+
+/// `inside_comment?`: the comment on the line where the range after the
+/// last item starts begins before the comma.
+pub fn Checker.inside_comment(self_: Checker, self__cx: CheckerCx, range_begin: u64, comma: u64) -> bool {
+    let line = self_.line(self__cx, range_begin)
+    (match ({
+        let o20_: Option<u64> = .None
+        for x19_ in self__cx.comments {
+            let c = x19_
+            if (self_.line(self__cx, c) == line) {
+                o20_ = .Some(x19_)
+                break
+            }
+        }
+        o20_
+    }) { .Some(c) => c < comma, .None => false })
+}
+
+pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, move message: str, move corrector: rn.corrector.Corrector) {
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    let edits = ({
+        let o24_: Vec<rn.offense.Edit> = []
+        for (begin, end, replacement) in move corrector.as_replacements() {
+            let x23_ = rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
+            o24_.push(x23_)
+        }
+        o24_
+    })
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: true, edits, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+}
+
+/// `avoid_comma`: `PunctuationCorrector.swap_comma` removes the comma.
+pub fn Checker.avoid_comma(mut self_: Checker, self__cx: CheckerCx, pos: u64) {
+    let message = "Avoid comma after the last item of a hash${self_.style.extra_avoid_comma_info()}."
+    let c = rn.corrector.Corrector.new(self__cx.src.len())
+    let _ = c.remove(pos, pos + 1)
+    self_.add(self__cx, pos, pos + 1, move message, move c)
+}
+
+/// `put_comma`: the offense is the last line of the item (from its first
+/// non-space character), the comma goes after the whole item.
+pub fn Checker.put_comma(mut self_: Checker, self__cx: CheckerCx, last: prism.Node) {
+    let (begin, end) = span(last)
+    let expr = self__cx.src[begin..end]
+    let ix = (rs.seq.rposition(expr, { b => b == '\n' }) ?? 0)
+    let ix = ix + (({
+        let o28_: Option<u64> = .None
+        let i29_: u64 = 0
+        for x27_ in expr[ix..] {
+            let b = x27_
+            if (!is_space(b)) {
+                o28_ = .Some(i29_)
+                break
+            }
+            i29_ += 1
+        }
+        o28_
+    }) ?? 0)
+    let c = rn.corrector.Corrector.new(self__cx.src.len())
+    let _ = c.insert_after(begin, end, b",".to_vec())
+    self_.add(self__cx, begin + ix, end, "Put a comma after the last item of a multiline hash.".clone(), move c)
+}
+
+/// `last_item_precedes_newline?`: `/,?\s*(#.*)?\n/` at the start of the
+/// source from the last item's end to the hash's end.
+pub fn last_item_precedes_newline(after: [u8]) -> bool {
+    let rest = (rs.bytes.strip_prefix(after, b",") ?? after)
+    let ws = ({
+        let o31_: u64 = 0
+        for q32_ in rest {
+            let b = q32_
+            if !(is_space(b)) { break }
+            let x30_ = q32_
+            o31_ += 1
+        }
+        o31_
+    })
+    if rs.seq.contains(rest[..ws], '\n') { return true }
+    let rest = rest[ws..]
+    rs.seq.first(rest) == Option.Some('#') && rs.seq.contains(rest, '\n')
+}
+
+/// `TrailingComma#heredoc?` on the Parser node `node` stands for.
+pub fn heredoc(node: prism.Node) -> bool {
+    let opening = match node {
+        k33_ if k33_.kind() == prism.Kind.StringNode => rs.opt.unwrap(node.as_string_node()).opening_loc()
+        k34_ if k34_.kind() == prism.Kind.InterpolatedStringNode => {
+            rs.opt.unwrap(node.as_interpolated_string_node()).opening_loc()
+        }
+        k35_ if k35_.kind() == prism.Kind.XStringNode => Option.Some(rs.opt.unwrap(node.as_x_string_node()).opening_loc())
+        k36_ if k36_.kind() == prism.Kind.InterpolatedXStringNode => {
+            Option.Some(rs.opt.unwrap(node.as_interpolated_x_string_node()).opening_loc())
+        }
+        k37_ if k37_.kind() == prism.Kind.CallNode => return heredoc_send(rs.opt.unwrap(node.as_call_node()))
+        k38_ if k38_.kind() == prism.Kind.AssocNode => return heredoc(rs.opt.unwrap(node.as_assoc_node()).value())
+        k39_ if k39_.kind() == prism.Kind.HashNode => {
+            return (match ({
+                let o41_: Option<prism.Node> = .None
+                for x40_ in rs.opt.unwrap(node.as_hash_node()).elements().iter() { o41_ = .Some(x40_) }
+                o41_
+            }) { .Some(e) => heredoc(e), .None => false })
+        }
+        k42_ if k42_.kind() == prism.Kind.KeywordHashNode => {
+            return (match ({
+                let o44_: Option<prism.Node> = .None
+                for x43_ in rs.opt.unwrap(node.as_keyword_hash_node()).elements().iter() { o44_ = .Some(x43_) }
+                o44_
+            }) { .Some(e) => heredoc(e), .None => false })
+        }
+        _ => return false
+    }
+    (match opening { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false })
+}
+
+/// `heredoc_send?`: a Parser `send` (a call without `&.` or a literal
+/// block) with no arguments looks at its receiver, otherwise at its last
+/// argument (a `block_pass` when there is one).
+pub fn heredoc_send(call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() { return false }
+    let block_arg = match call.block() {
+        .Some(b) if b.as_block_argument_node().is_some() => true
+        .Some(_) => return false
+        .None => false
+    }
+    if block_arg { return false }
+    match (match call.arguments() { .Some(a) => ({
+        let o46_: Option<prism.Node> = .None
+        for x45_ in a.arguments().iter() { o46_ = .Some(x45_) }
+        o46_
+    }), .None => Option<prism.Node>.None }) {
+        .Some(last) => heredoc(last)
+        .None => (match call.receiver() { .Some(r) => heredoc(r), .None => false })
+    }
+}

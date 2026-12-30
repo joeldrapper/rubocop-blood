@@ -1,0 +1,617 @@
+namespace rn.cops.style_inverse_methods
+
+pub const COP_NAME: str = "Style/InverseMethods"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleInverseMethods), notes: "zero diffs: spec corpus, rubocop spec suite, 5 repos src/default, -a/-A on the repos and the spec mini corpus; InverseMethods/InverseBlocks default, custom and extra pairs, colliding pairs (invert wins), string keys, string/integer/float/nil/true values, Safe/SafeAutoCorrect, on rails/discourse/mastodon; adversarial inputs at 2.7 and 3.4 (`!`/`not`/`.!`, numblock/`it`, `&.`, comparisons and camel-case constants, parenthesized and multi-statement bodies, `next`, nested and doubly negated blocks, `def !`, match_with_lvasgn, heredocs, CRLF, BOM, Latin-1, Shift_JIS, binary, directives, `__END__`); clobbering corrections (`(a == b).!`, `foo.any?.!`) reproduced as cop errors; `call`/`[]`/`[]=` keys and regexp/array/hash values go to the bridge" }
+
+pub const CLASS_COMPARISON_METHODS: [[u8]; 4] = [b"<=", b">=", b"<", b">"]
+
+pub const SAFE_NAVIGATION_INCOMPATIBLE_METHODS: [[u8]; 6] = [b"<=", b">=", b"<", b">", b"any?", b"none?"]
+
+pub const EQUALITY_METHODS: [[u8]; 8] = [b"==", b"!=", b"=~", b"!~", b"<=", b">=", b"<", b">"]
+
+/// `MethodIdentifierPredicates.OPERATOR_METHODS`.
+pub const OPERATOR_METHODS: [[u8]; 30] = [b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+", b"-", b"*", b"/", b"%", b"**", b"~", b"+@", b"-@", b"!@", b"~@", b"[]", b"[]=", b"!", b"!=", b"!~", b"`"]
+
+@derive(Copy)
+pub struct InverseMethods {
+
+}
+
+pub struct Configured {
+    /// `cop_config['InverseMethods'].merge(... .invert)`, by symbol key
+    /// (only symbols can equal a method name), values as `to_s`.
+    methods: Map<str, str>
+    blocks: Map<str, str>
+    correction_safe: bool
+    /// The Parser gem below 3.3 (`parser_whitequark`), whose `match_op`
+    /// also takes a regexp interpolating only string literals as static.
+    static_interpolation: bool
+}
+
+/// `hash.merge(hash.invert)`, keeping the symbol keys.
+pub fn with_inverse(cop_config: rn.config.config.CopConfig, key: str) -> Result<Map<str, str>, str> {
+    let .Some(hash) = (match cop_config.get(key) { .Some(x0_) => x0_.as_hash(), .None => Option<view Map<rn.config.value.Value, rn.config.value.Value>>.None }) else { return .Err("unsupported ${key}") }
+    let map: Map<str, str> = Map.new()
+    let keys = hash.keys_view()
+    let values = hash.values_view()
+    for i in 0..keys.len() {
+        if with_inverse_put(key, mut map, keys[i], values[i]) is .Err(e) { return .Err("${e}") }
+    }
+    for i in 0..keys.len() {
+        if with_inverse_put(key, mut map, values[i], keys[i]) is .Err(e) { return .Err("${e}") }
+    }
+    .Ok(move map)
+}
+
+pub fn InverseMethods.name(self_: InverseMethods) -> str from {} { COP_NAME }
+
+pub fn InverseMethods.configure(self_: InverseMethods, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleInverseMethods(Box.new(Configured { methods: (match with_inverse(cop_config, "InverseMethods") { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) }), blocks: (match with_inverse(cop_config, "InverseBlocks") { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) }), correction_safe: configure_truthy(cop_config, "Safe") && configure_truthy(cop_config, "SafeAutoCorrect"), static_interpolation: config.parser_engine() == "parser_whitequark" && config.target_ruby_version() < 3.3 })))
+}
+
+pub fn InverseMethods.native_autocorrect(self_: InverseMethods) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    if !may_offend(self_, file.nodes()) { return [] }
+    let (offenses, errors) = check(self_, file.source, file.parse.node(), .Some(file))
+    for e in errors { file.cop_error(e.clone()) }
+    offenses
+}
+
+/// Whether any call passes the checks `on_send` and `on_block` make before
+/// they look at the call's context: a file without one has no offense and
+/// no error, so its walk (whose context stack is intricate) is skipped.
+pub fn may_offend(cfg: Configured, nodes: rn.cops.nodes.NodeIndex) -> bool {
+    let calls = nodes.calls()
+    for i in 0..calls.len() {
+        let (_, c) = calls[i]
+        let name = c.name().as_slice()
+        if name == b"!" && c.receiver() is .Some(recv) {
+            if recv.as_call_node() is .Some(m) {
+                if may_offend_candidate(cfg, m) { return true }
+            } else if paren_children(recv) is .Some(children) && children.len() == 1 && children[0].as_call_node() is .Some(m) && may_offend_candidate(cfg, m) {
+                return true
+            }
+        }
+        if c.receiver().is_some() && c.arguments().is_none() && cfg.blocks.contains_bytes(name) && rn.cops.util.shapes.literal_block(c).is_some() { return true }
+    }
+    false
+}
+
+/// The cop's offenses on `root`, and the cop errors upstream raises;
+/// `enabled_line?` is asked of `file` (every line is enabled without one).
+pub fn check(cfg: Configured, source: rn.source.SourceFile, root: prism.Node, file: Option<view rn.cops.FileContext>) -> (Vec<rn.offense.Offense>, Vec<rn.cops.CopError>) {
+    let (w, w_cx) = (Walker { pending: Option<Ctx>.None, stack: [], ignored: [], seen: Set.new(), offenses: [], errors: [] }, WalkerCx { source, file, cfg })
+    w.visit(w_cx, root)
+    (w.offenses, w.errors)
+}
+
+/// The role of a node in its Parser parent, as far as this cop asks.
+@derive(Copy, Eq)
+pub enum Ctx {
+    Other
+    /// The receiver of a send; `bang`: the send is `!`; `blk`: it carries a
+    /// literal block (so the send's own parent is a `!` block).
+    Receiver { bang: bool, blk: bool }
+    /// An argument of a send; `binary`: `binary_operator?(send)`.
+    Arg { bang: bool, blk: bool, binary: bool }
+    /// The only body statement of a block or `def` whose method is `!`.
+    BangBody
+}
+
+/// `negated?(node)`: the Parser parent is a node whose method is `!`.
+pub fn Ctx.negated(move self_: Ctx) -> bool {
+    match self_ {
+        Ctx.Receiver { bang, .. } | Ctx.Arg { bang, .. } => bang
+        Ctx.BangBody => true
+        Ctx.Other => false
+    }
+}
+
+/// `negated?(node.parent)` given `negated?(node)`, with `parent` the
+/// context of the Prism node holding this one.
+pub fn Ctx.parent_negated(move self_: Ctx, parent: Ctx) -> bool {
+    match self_ {
+        Ctx.Receiver { bang: true, blk } | Ctx.Arg { bang: true, blk, .. } => blk || parent.negated()
+        Ctx.BangBody => parent.negated()
+        _ => false
+    }
+}
+
+/// `(parent = node.parent)&.call_type? && (binary_operator?(parent) ||
+/// parent.receiver.equal?(node))`.
+pub fn Ctx.keeps_parentheses(move self_: Ctx) -> bool {
+    match self_ {
+        Ctx.Receiver { .. } => true
+        Ctx.Arg { binary, .. } => binary
+        _ => false
+    }
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    source: view rn.source.SourceFile
+    file: Option<view rn.cops.FileContext>
+    cfg: view Configured
+}
+
+pub struct Walker {
+    /// The context of the next node entered.
+    pending: Option<Ctx>
+    /// The context of every entered node.
+    stack: Vec<Ctx>
+    /// `ignore_node`d ranges.
+    ignored: Vec<(u64, u64)>
+    /// `current_offense_locations`.
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+    errors: Vec<rn.cops.CopError>
+}
+
+pub fn range(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+pub fn loc_range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+pub fn is_parenthesized(call: prism.CallNode) -> bool {
+    (match call.opening_loc() { .Some(l) => l.as_slice() == b"(", .None => false })
+}
+
+/// The Parser `begin` children of a parenthesized expression.
+pub fn paren_children(node: prism.Node) -> Option<Vec<prism.Node>> {
+    let p = (match node.as_parentheses_node() { .Some(t9_) => t9_, .None => return .None })
+    .Some(match p.body() {
+        .None => []
+        .Some(b) => match b.as_statements_node() {
+            .Some(s) => ({
+                let o11_: Vec<prism.Node> = []
+                for x10_ in s.body().iter() { o11_.push(x10_) }
+                o11_
+            })
+            .None => [b]
+        }
+    })
+}
+
+/// The Parser body of a block or `def`: one statement, a `begin` of
+/// several, or something else (`rescue`/`ensure`).
+pub enum Body {
+    None
+    Single(prism.Node)
+    Begin(Vec<prism.Node>)
+    Other
+}
+
+pub fn parser_body(body: Option<prism.Node>) -> Body {
+    let .Some(b) = body else { return Body.None }
+    if b.as_statements_node() is .Some(s) {
+        let stmts: Vec<prism.Node> = ({
+            let o13_: Vec<prism.Node> = []
+            for x12_ in s.body().iter() { o13_.push(x12_) }
+            o13_
+        })
+        return match stmts.len() {
+            0 => Body.None
+            1 => Body.Single(stmts[0])
+            _ => Body.Begin(move stmts)
+        }
+    }
+    if b.as_begin_node().is_some() { return Body.Other }
+    Body.Single(b)
+}
+
+/// `node.const_type? && CAMEL_CASE.match?(node.source)`.
+pub fn camel_case_constant(node: prism.Node) -> bool {
+    if node.as_constant_read_node().is_none() && node.as_constant_path_node().is_none() { return false }
+    let src = node.location().as_slice()
+    for i in 1..src.len() {
+        if rs.byte.is_ascii_uppercase(src[i - 1]) && rs.byte.is_ascii_lowercase(src[i]) { return true }
+    }
+    false
+}
+
+/// `(call ... :!)`: a negation without arguments.
+pub fn is_bang_negation(node: prism.Node) -> Option<prism.CallNode> {
+    let c = (match node.as_call_node() { .Some(t18_) => t18_, .None => return .None })
+    (if (c.name().as_slice() == b"!" && c.arguments().is_none() && c.block().is_none()) { Option.Some(c) } else { Option<prism.CallNode>.None })
+}
+
+/// `(send (...) {:!= :!~} ...)`.
+pub fn is_negated_comparison(node: prism.Node) -> Option<prism.CallNode> {
+    let c = (match node.as_call_node() { .Some(t19_) => t19_, .None => return .None })
+    (if (c.receiver().is_some() && !c.is_safe_navigation() && match (c.name().as_slice()) {
+        k20_ if (k20_ == b"!=" || k20_ == b"!~") => true
+        _ => false
+    } && rn.cops.util.shapes.literal_block(c).is_none()) { Option.Some(c) } else { Option<prism.CallNode>.None })
+}
+
+pub fn negation(node: prism.Node) -> Option<prism.CallNode> {
+    (match is_bang_negation(node) { .Some(x21_) => Option.Some(x21_), .None => is_negated_comparison(node) })
+}
+
+@derive(Copy)
+pub struct HasNext {
+    f0: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn HasNext.visit(mut self_: HasNext, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn HasNext.visit_direct(mut self_: HasNext, node: prism.Node) {
+    match node.kind() {
+        .NextNode => self_.visit_next_node(rs.opt.unwrap(node.as_next_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn HasNext.visit_below(mut self_: HasNext, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn HasNext.visit_next_node(mut self_: HasNext, _node: prism.NextNode) { self_.f0 = true }
+
+/// Whether `call` is Parser's `match_with_lvasgn` rather than a send:
+/// `match_op` builds one for `recv =~ arg` with a static regexp literal
+/// receiver, named captures or not.
+pub fn is_match_op(call: prism.CallNode, static_interpolation: bool) -> bool {
+    call.name().as_slice() == b"=~" && call.call_operator_loc().is_none() && (match call.receiver() { .Some(r) => rn.cops.util.shapes.static_regexp(r, static_interpolation), .None => false })
+}
+
+pub enum Candidate {
+    Plain
+    Block
+    Paren
+}
+
+pub fn Walker.ctx(self_: Walker, self__cx: WalkerCx) -> Ctx { (rs.seq.last(self_.stack) ?? Ctx.Other) }
+
+pub fn Walker.parent_ctx(self_: Walker, self__cx: WalkerCx) -> Ctx {
+    let n = self_.stack.len()
+    if n >= 2 { self_.stack[n - 2] } else { Ctx.Other }
+}
+
+pub fn Walker.visit_with(mut self_: Walker, self__cx: WalkerCx, ctx: Ctx, node: prism.Node) {
+    self_.pending = Option.Some(ctx)
+    self_.visit(self__cx, node)
+    self_.pending = Option<Ctx>.None
+}
+
+pub fn Walker.is_ignored(self_: Walker, self__cx: WalkerCx, a22_: (u64, u64)) -> bool {
+    let (b, e) = a22_
+    self_.ignored.any({ p25_ =>
+        let (ib, ie) = p25_
+        ib <= b && ie >= e
+    })
+}
+
+pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, move message: str, a26_: (u64, u64), move correction: Result<rn.corrector.Corrector, ()>, error_at: u64) {
+    let (begin, end) = a26_
+    if !self_.seen.insert((begin, end)) { return }
+    let src = self__cx.source
+    let line0 = rn.cops.util.line0(src, begin)
+    let enabled = match self__cx.file {
+        .Some(file) => file.enabled_line(COP_NAME, line0)
+        .None => true
+    }
+    let corrector = match correction {
+        .Ok(c) => Option.Some(move c)
+        .Err(()) if enabled => {
+            self_.errors.push(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, error_at) + 1), column: Option.Some(rn.cops.util.column(src, error_at)), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
+            return
+        }
+        .Err(()) => Option<rn.corrector.Corrector>.None
+    }
+    let edits = (match corrector { .Some(_) => Option<Vec<rn.offense.Edit>>.Some([]), .None => Option<Vec<rn.offense.Edit>>.None })
+    let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, move edits)
+    o.corrector = corrector
+    o.correction_safe = self__cx.cfg.correction_safe
+    self_.offenses.push(move o)
+}
+
+pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode, ctx: Ctx) {
+    let .Some(recv) = node.receiver() else { return }
+    let (method_call, kind) = if recv.as_call_node() is .Some(c) {
+        if c.receiver().is_none() || is_match_op(c, self__cx.cfg.static_interpolation) { return }
+        if rn.cops.util.shapes.literal_block(c).is_some() {
+            if c.arguments().is_some() { return }
+            (c, Candidate.Block)
+        } else { (c, Candidate.Plain) }
+    } else if paren_children(recv) is .Some(children) {
+        if children.len() != 1 { return }
+        let only = children[0]
+        let .Some(c) = only.as_call_node() else { return }
+        if c.receiver().is_none() || rn.cops.util.shapes.literal_block(c).is_some() || is_match_op(c, self__cx.cfg.static_interpolation) { return }
+        (c, Candidate.Paren)
+    } else { return }
+    let method = method_call.name().as_slice()
+    let .Some(inverse) = self__cx.cfg.methods.lookup_bytes(method) else { return }
+    // `negated?(node)`: a `!` send with a literal block has a `!` block
+    // as its parent.
+    if ctx.negated() || rn.cops.util.shapes.literal_block(node).is_some() { return }
+    if method_call.is_safe_navigation() && rs.seq.contains(SAFE_NAVIGATION_INCOMPATIBLE_METHODS, method) { return }
+    let node_range = rn.cops.util.shapes.send_range(node)
+    if self_.is_ignored(self__cx, node_range) { return }
+    if rs.seq.contains(CLASS_COMPARISON_METHODS, method) {
+        let lhs = rs.opt.unwrap(method_call.receiver())
+        let rhs = rn.cops.util.parser_eq.parser_args(method_call.arguments(), method_call.block())
+        let rhs_const = !match kind {
+            Candidate.Block => true
+            _ => false
+        } && rhs.len() == 1 && camel_case_constant(rhs[0])
+        if camel_case_constant(lhs) || rhs_const { return }
+    }
+    let message = "Use `${inverse}` instead of inverting `${std.text.from_utf8_lossy(method)}`."
+    let correction = self_.correct_inverse_method(self__cx, node, recv, method_call, kind, ctx, inverse)
+    self_.add(self__cx, move message, node_range, move correction, node_range.0)
+}
+
+pub fn Walker.correct_inverse_method(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, recv: prism.Node, method_call: prism.CallNode, kind: Candidate, ctx: Ctx, inverse: str) -> Result<rn.corrector.Corrector, ()> {
+    let c = rn.corrector.Corrector.new(self__cx.source.raw.len())
+    let selector = loc_range((match rs.opt.ok_or(node.message_loc(), ()) { .Ok(t29_) => t29_, .Err(e_) => return .Err(e_) }))
+    let mc = rn.cops.util.shapes.send_range(method_call)
+    let nr = rn.cops.util.shapes.send_range(node)
+    let method = method_call.name().as_slice()
+    let paren_recv = recv.as_parentheses_node().is_some()
+    let keep = (paren_recv || is_parenthesized(node)) && rs.seq.contains(OPERATOR_METHODS, method) && ctx.keeps_parentheses()
+    if !keep {
+        let (a, b) = (selector.0, mc.0)
+        if c.remove(std.num.min(a, b), std.num.max(a, b)) is .Err(_) { return .Err(()) }
+        if rs.seq.contains(EQUALITY_METHODS, method) || match kind {
+            Candidate.Paren => true
+            _ => false
+        } {
+            let (a, b) = (mc.1, nr.1)
+            if c.remove(std.num.min(a, b), std.num.max(a, b)) is .Err(_) { return .Err(()) }
+        }
+    } else if is_parenthesized(node) {
+        if c.remove(selector.0, selector.1) is .Err(_) { return .Err(()) }
+    } else {
+        let rb = range(recv).0
+        if c.remove(std.num.min(selector.0, rb), std.num.max(selector.1, rb)) is .Err(_) { return .Err(()) }
+    }
+    let msel = loc_range((match rs.opt.ok_or(method_call.message_loc(), ()) { .Ok(t42_) => t42_, .Err(e_) => return .Err(e_) }))
+    if c.replace(msel.0, msel.1, std.bytes.of_str(inverse)) is .Err(_) { return .Err(()) }
+    .Ok(move c)
+}
+
+pub fn Walker.on_block(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode, block: prism.BlockNode, ctx: Ctx) {
+    if node.receiver().is_none() || node.arguments().is_some() { return }
+    let neg = match parser_body(block.body()) {
+        Body.Single(s) => match paren_children(s) {
+            .Some(children) => (match rs.seq.last(children) { .Some(x46_) => negation(x46_), .None => Option<prism.CallNode>.None })
+            .None => negation(s)
+        }
+        Body.Begin(stmts) => (match rs.seq.last(stmts) { .Some(x47_) => negation(x47_), .None => Option<prism.CallNode>.None })
+        Body.None | Body.Other => Option<prism.CallNode>.None
+    }
+    let .Some(neg) = neg else { return }
+    let method = node.name().as_slice()
+    let .Some(inverse) = self__cx.cfg.blocks.lookup_bytes(method) else { return }
+    if ctx.negated() && ctx.parent_negated(self_.parent_ctx(self__cx)) { return }
+    let has_next = HasNext { f0: false }
+    has_next.visit(node.as_node())
+    if has_next.f0 { return }
+    self_.ignored.push(rn.cops.util.shapes.send_range(neg))
+    let message = "Use `${inverse}` instead of inverting `${std.text.from_utf8_lossy(method)}`."
+    let correction = self_.correct_inverse_block(self__cx, node, neg, inverse)
+    let r = range(node.as_node())
+    self_.add(self__cx, move message, r, move correction, r.0)
+}
+
+pub fn Walker.correct_inverse_block(self_: Walker, self__cx: WalkerCx, node: prism.CallNode, neg: prism.CallNode, inverse: str) -> Result<rn.corrector.Corrector, ()> {
+    let c = rn.corrector.Corrector.new(self__cx.source.raw.len())
+    let msel = loc_range((match rs.opt.ok_or(node.message_loc(), ()) { .Ok(t48_) => t48_, .Err(e_) => return .Err(e_) }))
+    if c.replace(msel.0, msel.1, std.bytes.of_str(inverse)) is .Err(_) { return .Err(()) }
+    let sel = loc_range((match rs.opt.ok_or(neg.message_loc(), ()) { .Ok(t52_) => t52_, .Err(e_) => return .Err(e_) }))
+    let text = self__cx.source.raw[sel.0..sel.1]
+    if text == b"!=" || text == b"!~" {
+        let t = text.to_vec()
+        t[0] = '='
+        if c.replace(sel.0, sel.1, t) is .Err(_) { return .Err(()) }
+    } else {
+        if neg.call_operator_loc() is .Some(dot) {
+            let end = rn.cops.util.shapes.send_range(neg).1
+            if c.remove(dot.start(), end) is .Err(_) { return .Err(()) }
+        }
+        if c.remove(sel.0, sel.1) is .Err(_) { return .Err(()) }
+    }
+    .Ok(move c)
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(self__cx, node) } else { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+    if node.is_leaf() { self_.visit_leaf_node_leave(self__cx) } else { self_.visit_branch_node_leave(self__cx) }
+}
+
+pub fn Walker.visit_direct(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
+        .DefNode => self_.visit_def_node(self__cx, rs.opt.unwrap(node.as_def_node()))
+        .MatchWriteNode => self_.visit_match_write_node(self__cx, rs.opt.unwrap(node.as_match_write_node()))
+        .CallOperatorWriteNode => self_.visit_call_operator_write_node(self__cx, rs.opt.unwrap(node.as_call_operator_write_node()))
+        .CallAndWriteNode => self_.visit_call_and_write_node(self__cx, rs.opt.unwrap(node.as_call_and_write_node()))
+        .CallOrWriteNode => self_.visit_call_or_write_node(self__cx, rs.opt.unwrap(node.as_call_or_write_node()))
+        .IndexOperatorWriteNode => self_.visit_index_operator_write_node(self__cx, rs.opt.unwrap(node.as_index_operator_write_node()))
+        .IndexAndWriteNode => self_.visit_index_and_write_node(self__cx, rs.opt.unwrap(node.as_index_and_write_node()))
+        .IndexOrWriteNode => self_.visit_index_or_write_node(self__cx, rs.opt.unwrap(node.as_index_or_write_node()))
+        .CallTargetNode => self_.visit_call_target_node(self__cx, rs.opt.unwrap(node.as_call_target_node()))
+        .IndexTargetNode => self_.visit_index_target_node(self__cx, rs.opt.unwrap(node.as_index_target_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Walker.visit_below(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Walker.visit_branch_node_enter(mut self_: Walker, self__cx: WalkerCx, _node: prism.Node) {
+    let ctx = (rs.opt.take(mut self_.pending) ?? Ctx.Other)
+    self_.stack.push(ctx)
+}
+
+pub fn Walker.visit_branch_node_leave(mut self_: Walker, self__cx: WalkerCx) { let _ = self_.stack.try_pop() }
+
+pub fn Walker.visit_leaf_node_enter(mut self_: Walker, self__cx: WalkerCx, _node: prism.Node) {
+    let ctx = (rs.opt.take(mut self_.pending) ?? Ctx.Other)
+    self_.stack.push(ctx)
+}
+
+pub fn Walker.visit_leaf_node_leave(mut self_: Walker, self__cx: WalkerCx) { let _ = self_.stack.try_pop() }
+
+pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) {
+    if is_match_op(node, self__cx.cfg.static_interpolation) {
+        // `match_with_lvasgn`: not a send, so its operands are no
+        // receiver or argument of one.
+        if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
+        if node.arguments() is .Some(args) {
+            for a in args.arguments().iter() { self_.visit(self__cx, a) }
+        }
+        return
+    }
+    let ctx = self_.ctx(self__cx)
+    let name = node.name().as_slice()
+    let bang = name == b"!"
+    let block = rn.cops.util.shapes.literal_block(node)
+    // Parser visits the block before its send.
+    if block is .Some(b) { self_.on_block(self__cx, node, b, ctx) }
+    if bang { self_.on_send(self__cx, node, ctx) }
+    let blk = block.is_some()
+    if node.receiver() is .Some(r) { self_.visit_with(self__cx, Ctx.Receiver { bang, blk }, r) }
+    if node.arguments() is .Some(args) {
+        let binary = rs.seq.contains(OPERATOR_METHODS, name) && node.call_operator_loc().is_none() && name != b"[]" && name != b"[]="
+        for a in args.arguments().iter() {
+            self_.visit_with(self__cx, Ctx.Arg { bang, blk, binary }, a)
+        }
+    }
+    match (node.block(), block) {
+        (_, .Some(b)) => {
+            if b.parameters() is .Some(p) { self_.visit(self__cx, p) }
+            match parser_body(b.body()) {
+                Body.Single(s) if bang => self_.visit_with(self__cx, Ctx.BangBody, s)
+                _ => { if b.body() is .Some(body) { self_.visit(self__cx, body) } }
+            }
+        }
+        (.Some(arg), .None) => self_.visit(self__cx, arg)
+        (.None, .None) => {}
+    }
+}
+
+pub fn Walker.visit_def_node(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) {
+    if node.name().as_slice() != b"!" { return self_.visit_below(self__cx, node.as_node()) }
+    if node.receiver() is .Some(r) { self_.visit(self__cx, r) }
+    if node.parameters() is .Some(p) { self_.visit_direct(self__cx, p.as_node()) }
+    match parser_body(node.body()) {
+        Body.Single(s) => self_.visit_with(self__cx, Ctx.BangBody, s)
+        _ => {
+            if node.body() is .Some(body) { self_.visit(self__cx, body) }
+        }
+    }
+}
+
+pub fn Walker.visit_match_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.MatchWriteNode) {
+    // `match_with_lvasgn` in Parser: its call is not a send.
+    let call = node.call()
+    if call.receiver() is .Some(r) { self_.visit(self__cx, r) }
+    if call.arguments() is .Some(args) {
+        for a in args.arguments().iter() { self_.visit(self__cx, a) }
+    }
+    for t in node.targets().iter() { self_.visit(self__cx, t) }
+}
+
+pub fn Walker.visit_call_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOperatorWriteNode) {
+    if node.receiver().is_some() {
+        self_.pending = Option.Some(Ctx.Receiver { bang: false, blk: false })
+    }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_call_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallAndWriteNode) {
+    if node.receiver().is_some() {
+        self_.pending = Option.Some(Ctx.Receiver { bang: false, blk: false })
+    }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_call_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOrWriteNode) {
+    if node.receiver().is_some() {
+        self_.pending = Option.Some(Ctx.Receiver { bang: false, blk: false })
+    }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_index_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexOperatorWriteNode) {
+    if node.receiver().is_some() {
+        self_.pending = Option.Some(Ctx.Receiver { bang: false, blk: false })
+    }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_index_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexAndWriteNode) {
+    if node.receiver().is_some() {
+        self_.pending = Option.Some(Ctx.Receiver { bang: false, blk: false })
+    }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_index_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexOrWriteNode) {
+    if node.receiver().is_some() {
+        self_.pending = Option.Some(Ctx.Receiver { bang: false, blk: false })
+    }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_call_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallTargetNode) {
+    self_.pending = Option.Some(Ctx.Receiver { bang: false, blk: false })
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Walker.visit_index_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexTargetNode) {
+    self_.pending = Option.Some(Ctx.Receiver { bang: false, blk: false })
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn with_inverse_put(key: str, mut map: Map<str, str>, k: rn.config.value.Value, v: rn.config.value.Value) -> Result<(), str> {
+    if k is rn.config.value.Value.Sym(name) {
+        // Selector-less or bracketed calls (`foo.()`, `foo[1]`) would need
+        // shapes this port does not reproduce.
+        if match (name) {
+            "call" | "[]" | "[]=" => true
+            _ => false
+        } {
+            return Result<(), str>.Err("unsupported ${key} method ${name}")
+        }
+        if match v {
+            rn.config.value.Value.Regexp(_) | rn.config.value.Value.Array(_) | rn.config.value.Value.Hash(_) => true
+            _ => false
+        } {
+            return Result<(), str>.Err("unsupported ${key} value ${v.inspect()}")
+        }
+        let _ = map.insert("${name}", v.to_s())
+    }
+    Result<(), str>.Ok(())
+}
+
+pub fn configure_truthy(cop_config: rn.config.config.CopConfig, key: str) -> bool { (match cop_config.get(key) { .Some(v) => v.truthy(), .None => true }) }
+
+pub fn may_offend_candidate(cfg: Configured, c: prism.CallNode) -> bool { c.receiver().is_some() && cfg.methods.contains_bytes(c.name().as_slice()) }

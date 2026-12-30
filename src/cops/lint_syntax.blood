@@ -1,0 +1,205 @@
+namespace rn.cops.lint_syntax
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Bridge, native: Option<rn.cops.NativeCop>.None, notes: "Native in the runner for Prism targets (3.3+) without an encoding magic comment; Parser-gem targets and doubtful files use the bridge." }
+
+/// One `Lint/Syntax` offense: a byte range into the parsed buffer and the
+/// whole message (before annotation).
+pub struct SyntaxOffense {
+    begin: u64
+    end: u64
+    message: str
+}
+
+/// One Prism error: its type (`pm_diagnostic_type`), byte range and
+/// message.
+pub struct PrismError {
+    kind: str
+    start: u64
+    len: u64
+    message: Vec<u8>
+}
+
+/// The `version:` option upstream passes to Prism for a target Ruby
+/// version (`Prism::Translation.Parser#convert_for_prism`,
+/// `PrismParser.PRISM_VERSIONS`), as `pm_options_version_set` reads it.
+pub fn prism_version_name(version: prism.Version) -> Option<view str> from {} {
+    .Some(match version {
+        prism.Version.CRuby3_3 => "3.3.1"
+        prism.Version.CRuby3_4 => "3.4.0"
+        prism.Version.CRuby3_5 | prism.Version.CRuby4_0 => "4.0.0"
+        prism.Version.CRuby4_1 => "4.1.0"
+        prism.Version.Latest => return .None
+    })
+}
+
+/// Prism's errors for `buffer`, parsed with upstream's options
+/// (`prism_options`: the version, `partial_script: true`, and
+/// `encoding: false`, which keeps UTF-8 whatever a magic comment says).
+pub fn prism_errors(buffer: [u8], version: prism.Version) -> Vec<PrismError> needs { prism.C } {
+    let options = prism.Options.default().version(version).encoding("UTF-8").encoding_locked(true).partial_script(true).build()
+    let tree = prism.parse_with_options(buffer, options)
+    let out: Vec<PrismError> = []
+    for d in tree.errors() {
+        let l = d.location()
+        let start = l.start()
+        out.push(PrismError { kind: diagnostic_type(d.record.id), start, len: l.end() - start, message: std.bytes.of_str(d.message()) })
+    }
+    move out
+}
+
+/// `pm_diagnostic_type` for the errors [diagnostic] treats specially
+/// (`pm_diagnostic_id_t` of vendor/prism), and "" for the others.
+fn diagnostic_type(id: u32) -> str {
+    match id {
+        6 => "argument_block_multi"
+        10 => "argument_formal_class"
+        11 => "argument_formal_constant"
+        12 => "argument_formal_global"
+        13 => "argument_formal_ivar"
+        19 => "argument_no_forwarding_star"
+        20 => "argument_no_forwarding_star_star"
+        30 => "begin_lonely_else"
+        46 => "class_in_method"
+        47 => "class_name"
+        63 => "def_endless_setter"
+        72 => "embdoc_term"
+        139 => "incomplete_variable_class"
+        140 => "incomplete_variable_class_3_3"
+        141 => "incomplete_variable_instance"
+        142 => "incomplete_variable_instance_3_3"
+        169 => "invalid_variable_global"
+        170 => "invalid_variable_global_3_3"
+        187 => "module_in_method"
+        188 => "module_name"
+        199 => "numbered_parameter_ordinary"
+        206 => "parameter_circular"
+        212 => "parameter_numbered_reserved"
+        254 => "regexp_unknown_options"
+        262 => "singleton_for_literals"
+        269 => "string_literal_eof"
+        289 => "unexpected_token_ignore"
+        293 => "write_target_in_method"
+        _ => ""
+    }
+}
+
+/// Whether `i` is where a character of the UTF-8 `buffer` starts (or its
+/// end): Prism counts in bytes, Parser in characters, and an offset inside
+/// a character has no exact counterpart.
+pub fn boundary(buffer: [u8], i: u64) -> bool {
+    i == buffer.len() || (i < buffer.len() && (buffer[i] & 0xC0) != 0x80)
+}
+
+/// The offenses upstream's `Lint/Syntax` reports for `buffer` (Parser's
+/// `Buffer#source`: valid UTF-8, LF line endings, no encoding magic
+/// comment) when Prism parses it at `version` for the target Ruby
+/// `ruby_version`, in the order it adds them. `Some(vec![])` when Prism
+/// finds no error (the file may still be invalid for upstream: see the
+/// module doc); `None` when an error might come out differently upstream.
+pub fn prism_offenses(buffer: [u8], version: prism.Version, ruby_version: f64) -> Option<Vec<SyntaxOffense>> needs { prism.C } {
+    // Upstream names no version for `Latest`.
+    if prism_version_name(version).is_none() { return .None }
+    let errors = prism_errors(buffer, version)
+    let suffix = "\n(Using Ruby ${rn.config.value.ruby_float_to_s(ruby_version)} parser; configure using `TargetRubyVersion` parameter, under `AllCops`)"
+    let out: Vec<SyntaxOffense> = []
+    for e in errors {
+        let (begin, end, message) = (match diagnostic(buffer, e) { .Some(t1_) => t1_, .None => return .None })
+        let (begin, end) = diagnostic_location(buffer, begin, end)
+        // `add_offense` drops an offense at a range the cop already
+        // reported, whatever its message.
+        if out.any({ o => o.begin == begin && o.end == end }) { continue }
+        out.push(SyntaxOffense { begin, end, message: "${message}${suffix}" })
+    }
+    .Some(move out)
+}
+
+/// `error_diagnostic`: the diagnostic's range and message. `None` for an
+/// error whose range does not fall on characters or runs past the source,
+/// or whose text is not UTF-8.
+pub fn diagnostic(buffer: [u8], e: PrismError) -> Option<(u64, u64, str)> {
+    let len = e.len
+    // The slice of the (possibly widened) location, `Location#slice`.
+    let message = (match match e.kind {
+        "argument_block_multi" => diagnostic_fixed("both block argument and literal block are passed")
+        "argument_formal_constant" => diagnostic_fixed("formal argument cannot be a constant")
+        "argument_formal_class" => diagnostic_fixed("formal argument cannot be a class variable")
+        "argument_formal_global" => diagnostic_fixed("formal argument cannot be a global variable")
+        "argument_formal_ivar" => diagnostic_fixed("formal argument cannot be an instance variable")
+        "argument_no_forwarding_amp" => diagnostic_fixed("no anonymous block parameter")
+        "argument_no_forwarding_star" => diagnostic_fixed("no anonymous rest parameter")
+        "argument_no_forwarding_star_star" => diagnostic_fixed("no anonymous keyword rest parameter")
+        "begin_lonely_else" => {
+            len = 4
+            diagnostic_fixed("else without rescue is useless")
+        }
+        "class_name" | "module_name" => diagnostic_fixed("class or module name must be a constant literal")
+        "class_in_method" => diagnostic_fixed("class definition in method body")
+        "def_endless_setter" => {
+            diagnostic_fixed("setter method cannot be defined in an endless method definition")
+        }
+        "embdoc_term" => {
+            diagnostic_fixed("embedded document meets end of file (and they embark on a romantic journey)")
+        }
+        "incomplete_variable_class" | "incomplete_variable_class_3_3" => {
+            len += 1
+            (match diagnostic_slice(buffer, e, len) { .Some(s) => Option.Some("`${s}' is not allowed as a class variable name"), .None => Option<str>.None })
+        }
+        "incomplete_variable_instance" | "incomplete_variable_instance_3_3" => {
+            len += 1
+            (match diagnostic_slice(buffer, e, len) { .Some(s) => Option.Some("`${s}' is not allowed as an instance variable name"), .None => Option<str>.None })
+        }
+        "invalid_variable_global" | "invalid_variable_global_3_3" => {
+            (match diagnostic_slice(buffer, e, len) { .Some(s) => Option.Some("`${s}' is not allowed as a global variable name"), .None => Option<str>.None })
+        }
+        "module_in_method" => diagnostic_fixed("module definition in method body")
+        "numbered_parameter_ordinary" => diagnostic_fixed("ordinary parameter is defined")
+        "numbered_parameter_outer_scope" => {
+            diagnostic_fixed("numbered parameter is already used in an outer scope")
+        }
+        "parameter_circular" => (match diagnostic_slice(buffer, e, len) { .Some(s) => Option.Some("circular argument reference ${s}"), .None => Option<str>.None })
+        "parameter_name_repeat" => diagnostic_fixed("duplicate argument name")
+        "parameter_numbered_reserved" => {
+            (match diagnostic_slice(buffer, e, len) { .Some(s) => Option.Some("${s} is reserved for numbered parameter"), .None => Option<str>.None })
+        }
+        "regexp_unknown_options" => (match diagnostic_slice(buffer, e, len) { .Some(s) => Option.Some(({
+            let rest = (match rs.seq.nth(({
+                let o9_: Vec<(u64, u32)> = []
+                for x10_ in rs.text.char_indices(s) { o9_.push(x10_) }
+                o9_
+            }), 1) { .Some((i, _)) => s[i..], .None => "" })
+            "unknown regexp options: ${rest}"
+        })), .None => Option<str>.None })
+        "singleton_for_literals" => diagnostic_fixed("cannot define a singleton method for a literal")
+        "string_literal_eof" => diagnostic_fixed("unterminated string meets end of file")
+        "unexpected_token_ignore" => (match diagnostic_slice(buffer, e, len) { .Some(s) => Option.Some("unexpected token ${s}"), .None => Option<str>.None })
+        "write_target_in_method" => diagnostic_fixed("dynamic constant assignment")
+        _ => rs.bytes.utf8(e.message.clone())
+    } { .Some(t6_) => t6_, .None => return .None })
+    let end = e.start + len
+    if end > buffer.len() || !boundary(buffer, e.start) || !boundary(buffer, end) { return .None }
+    .Some((e.start, end, message))
+}
+
+/// `Lint.Syntax#diagnostic_location`: an empty range grows to the
+/// character after it, or at the end of the source to the one before.
+pub fn diagnostic_location(buffer: [u8], begin: u64, end: u64) -> (u64, u64) {
+    if begin != end { return (begin, end) }
+    if end < buffer.len() {
+        let next = end + 1
+        while !boundary(buffer, next) { next += 1 }
+        (begin, next)
+    } else if begin > 0 {
+        let prev = begin - 1
+        while !boundary(buffer, prev) { prev -= 1 }
+        (prev, end)
+    } else { (begin, end) }
+}
+
+pub fn diagnostic_fixed(m: str) -> Option<str> { Option.Some(m.clone()) }
+
+pub fn diagnostic_slice(buffer: [u8], e: PrismError, len: u64) -> Option<str> {
+    match rs.bytes.slice(buffer, e.start, e.start + len) {
+        .Some(s) => rs.bytes.utf8(s)
+        .None => .None
+    }
+}

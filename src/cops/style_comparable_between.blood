@@ -1,0 +1,171 @@
+namespace rn.cops.style_comparable_between
+
+pub const COP_NAME: str = "Style/ComparableBetween"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleComparableBetween), status: rn.cops.Status.Verified, notes: "Verified: 0 diffs (offenses, -a, -A) on spec corpus, 5 repos x src/default, full rubocop spec suite (mini corpus for -a/-A); scratch configs Safe/SafeAutoCorrect/AutoCorrect true/false, Ruby 2.7/3.4 (parser_prism), CRLF, ISO-8859-1, Shift_JIS, heredoc args, `&.`, numblock/itblock, anonymous forwarding, block pass; `value` is `(min_and_value & max_and_value).first` as upstream (`b <= a && a <= b` gives `b.between?(a, a)`)" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct ComparableBetween {
+
+}
+
+pub fn ComparableBetween.name(self_: ComparableBetween) -> str from {} { COP_NAME }
+
+pub fn ComparableBetween.configure(self_: ComparableBetween, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // No parameters; `Offense#correction_safe` is `safe_autocorrect?`.
+    .Ok(rn.cops.ConfiguredCop.StyleComparableBetween(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect"), engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config) })))
+}
+
+pub fn ComparableBetween.native_autocorrect(self_: ComparableBetween) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let path = file.path
+    let (v, v_cx) = (Checker { buffer: rs.Once {}, offenses: [], eq: rn.cops.style_redundant_self_assignment.parser_eq.Options { source: file.source.raw, path, engine: self_.engine, forwarding: 0 } }, CheckerCx { source: file.source })
+    let nodes = file.nodes()
+    for (id, node) in nodes.of(prism.Kind.AndNode) {
+        // The old walk's `forwarding`, set on entering each scope.
+        v.eq.forwarding = forwarding_at(nodes, id)
+        v.on_and(v_cx, rs.opt.unwrap(node.as_and_node()))
+    }
+    for o in mut v.offenses { o.correction_safe = self_.safe }
+    v.offenses
+}
+
+/// One side of the `and`: its receiver and argument (source order), their
+/// Parser lowerings, and whether the operator is `>=`.
+pub struct Side {
+    nodes: [prism.Node; 2]
+    vals: [rn.cops.style_redundant_self_assignment.parser_eq.Val; 2]
+    ge: bool
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+}
+
+pub struct Checker {
+    buffer: rs.Once
+    offenses: Vec<rn.offense.Offense>
+    eq: rn.cops.style_redundant_self_assignment.parser_eq.Options
+}
+
+/// `Node#source`: the raw range as Parser's buffer holds it.
+pub fn Checker.buffer_slice(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> str {
+    let l = node.location()
+    let (begin, end) = (l.start(), l.end())
+    let bytes = match self__cx.source.buffer_source() {
+        .None => self__cx.source.raw[begin..end].to_vec()
+        .Some((buf, map)) => {
+            buf[buffer_slice_at(map, begin)..buffer_slice_at(map, end)].to_vec()
+        }
+    }
+    std.text.from_utf8_lossy(bytes).clone()
+}
+
+/// `(send $_ {:>= :<=} $_)`.
+pub fn Checker.side(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<Side> {
+    let call: prism.CallNode = (match node.as_call_node() { .Some(t0_) => t0_, .None => return .None })
+    let ge = match call.name().as_slice() {
+        k1_ if k1_ == b">=" => true
+        k2_ if k2_ == b"<=" => false
+        _ => return .None
+    }
+    if call.is_safe_navigation() { return .None }
+    let block = call.block()
+    if (match block { .Some(b) => b.as_block_argument_node().is_none(), .None => false }) { return .None }
+    let recv = (match call.receiver() { .Some(t3_) => t3_, .None => return .None })
+    // Parser's arguments: the call's, then a `&blk` block pass.
+    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o5_: Vec<prism.Node> = []
+        for x4_ in a.arguments().iter() { o5_.push(x4_) }
+        o5_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    rs.seq.extend_opt(mut args, block)
+    if args.len() != 1 { return .None }
+    let arg = (match args.try_pop() { .Some(t6_) => t6_, .None => return .None })
+    let vals = [rn.cops.style_redundant_self_assignment.parser_eq.lower(self_.eq, recv), rn.cops.style_redundant_self_assignment.parser_eq.lower(self_.eq, arg)]
+    .Some(Side { nodes: [recv, arg], vals, ge })
+}
+
+pub fn Checker.on_and(mut self_: Checker, self__cx: CheckerCx, node: prism.AndNode) {
+    let .Some(a) = self_.side(self__cx, node.left()) else { return }
+    let .Some(b) = self_.side(self__cx, node.right()) else { return }
+    // The value's index in a side's pair: a min side is `value >= min`
+    // or `min <= value`, a max side `value <= max` or `max >= value`.
+    // min first, then max first (whose offense would only repeat the
+    // range of the first, and is dropped).
+    if a.vals[on_and_min_value(a)] == b.vals[on_and_max_value(b)] { self_.register(self__cx, node, a, b) } else if a.vals[on_and_max_value(a)] == b.vals[on_and_min_value(b)] { self_.register(self__cx, node, b, a) }
+}
+
+pub fn Checker.register(mut self_: Checker, self__cx: CheckerCx, node: prism.AndNode, min_and_value: Side, max: Side) {
+    // `(min_and_value & max_and_value).first`: `eql?`, which is `==` for
+    // these nodes.
+    let .Some(vi) = ({
+        let o8_: Option<u64> = .None
+        for x7_ in 0..2 {
+            let i = x7_
+            if (rs.seq.contains(max.vals, min_and_value.vals[i])) {
+                o8_ = .Some(x7_)
+                break
+            }
+        }
+        o8_
+    }) else { return }
+    let value_val = min_and_value.vals[vi]
+    let value = min_and_value.nodes[vi]
+    let prefer = "${self_.buffer_slice(self__cx, value)}.between?(${register_pick(value_val, self__cx, self_, value, min_and_value)}, ${register_pick(value_val, self__cx, self_, value, max)})"
+    let l = node.location()
+    let (begin, end) = (l.start(), l.end())
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Prefer `${prefer}` over logical comparison.", begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(prefer), replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+/// `forwarding` at node `id`: the anonymous parameters of the innermost
+/// method whose body holds it, none in class, module and singleton class
+/// bodies (and anywhere in a module, constant path included). A method's
+/// receiver and parameters, a class's constant path and superclass and a
+/// singleton class's expression take the enclosing scope's.
+pub fn forwarding_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
+    let child = id
+    for a in nodes.ancestors(id) {
+        let c = nodes.node(child).location()
+        let n = nodes.node(a)
+        if n.as_def_node() is .Some(d) {
+            if forwarding_at_is_body(c, d.body()) {
+                return rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(d.parameters())
+            }
+        } else if n.as_class_node() is .Some(k) { if forwarding_at_is_body(c, k.body()) { return 0 } } else if n.as_module_node().is_some() { return 0 } else if n.as_singleton_class_node() is .Some(k) && forwarding_at_is_body(c, k.body()) { return 0 }
+        child = a
+    }
+    0
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+
+pub fn buffer_slice_at(map: Vec<u32>, raw: u64) -> u64 { rs.seq.partition_point(map, { r => (r.to_u64()) < raw }) }
+
+pub fn on_and_min_value(s: Side) -> u64 { if s.ge { 0 } else { 1 } }
+
+pub fn on_and_max_value(s: Side) -> u64 { if s.ge { 1 } else { 0 } }
+
+pub fn register_pick(value_val: rn.cops.style_redundant_self_assignment.parser_eq.Val, self__cx: CheckerCx, self_: Checker, value: prism.Node, s: Side) -> str {
+    for i in 0..2 {
+        if s.vals[i] != value_val { return self_.buffer_slice(self__cx, s.nodes[i]) }
+    }
+    self_.buffer_slice(self__cx, value)
+}
+
+pub fn forwarding_at_is_body(c: prism.Location, body: Option<prism.Node>) -> bool {
+    (match body { .Some(b) => ({
+        let l = b.location()
+        (l.start().to_u32(), l.end().to_u32()) == (c.start().to_u32(), c.end().to_u32())
+    }), .None => false })
+}

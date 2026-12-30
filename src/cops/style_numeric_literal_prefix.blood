@@ -1,0 +1,334 @@
+namespace rn.cops.style_numeric_literal_prefix
+
+pub const COP_NAME: str = "Style/NumericLiteralPrefix"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleNumericLiteralPrefix), notes: "0 diffs: spec corpus, 5 repos x {own, default} config, EnforcedOctalStyle: zero_only, whitequark sign folding fixtures; autocorrect -a/-A on rails, mastodon, discourse and the specs" }
+
+pub const OCTAL_ZERO_ONLY_MSG: str = "Use 0 for octal literals."
+
+pub const OCTAL_MSG: str = "Use 0o for octal literals."
+
+pub const HEX_MSG: str = "Use 0x for hexadecimal literals."
+
+pub const BINARY_MSG: str = "Use 0b for binary literals."
+
+pub const DECIMAL_MSG: str = "Do not use prefixes for decimal literals."
+
+@derive(Copy)
+pub struct NumericLiteralPrefix {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    octal_zero_only: bool
+    whitequark: bool
+}
+
+pub fn NumericLiteralPrefix.name(self_: NumericLiteralPrefix) -> str from {} { COP_NAME }
+
+pub fn NumericLiteralPrefix.configure(self_: NumericLiteralPrefix, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config['EnforcedOctalStyle'] == 'zero_only'`
+    let octal_zero_only = cop_config.str("EnforcedOctalStyle") == Option.Some("zero_only")
+    let whitequark = config.parser_engine() == "parser_whitequark"
+    .Ok(rn.cops.ConfiguredCop.StyleNumericLiteralPrefixCfg(Box.new(Cfg { octal_zero_only, whitequark })))
+}
+
+pub fn NumericLiteralPrefix.native_autocorrect(self_: NumericLiteralPrefix) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { octal_zero_only: self_.octal_zero_only, whitequark: self_.whitequark, folds: Map.new(), pow_receivers: Set.new(), offenses: [] }, WalkerCx { raw: file.source.raw })
+    let nodes = file.nodes()
+    let kinds: [prism.Kind] = if self_.whitequark {
+        [prism.Kind.CallNode, prism.Kind.IntegerNode, prism.Kind.ImaginaryNode]
+    } else { [prism.Kind.IntegerNode, prism.Kind.ImaginaryNode] }
+    // Parser's `complex` has no `int` child: nothing under an
+    // `ImaginaryNode` is visited.
+    let skip_until = Option<u32>.None
+    for id in nodes.ids_of_any(kinds) {
+        if skip_until is .Some(s) {
+            if id < s { continue }
+            skip_until = Option<u32>.None
+        }
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(call) { w.note_call(w_cx, call) } else if node.as_integer_node() is .Some(int) { w.on_int(w_cx, int) } else { skip_until = Option.Some(nodes.subtree(id).end) }
+    }
+    w.offenses
+}
+
+@derive(Copy)
+pub enum LiteralType {
+    OctalZeroOnly
+    Octal
+    Hex
+    Binary
+    Decimal
+}
+
+pub fn signed(source: [u8]) -> bool {
+    match (rs.seq.first(source)) {
+        .Some('+' | '-') => true
+        _ => false
+    }
+}
+
+/// `IntegerNode#integer_part`: `source.sub(/^[+-]/, '').split(/[eE.]/, 2).first`.
+/// (A source that does not start with a sign is one line, so the `sub`
+/// can only match at its start.)
+pub fn integer_part(source: [u8]) -> [u8] {
+    let s = if signed(source) { source[1..] } else { source }
+    let end = (({
+        let o1_: Option<u64> = .None
+        let i2_: u64 = 0
+        for x0_ in s {
+            let b = x0_
+            if (match b {
+                'e' | 'E' | '.' => true
+                _ => false
+            }) {
+                o1_ = .Some(i2_)
+                break
+            }
+            i2_ += 1
+        }
+        o1_
+    }) ?? s.len())
+    s[..end]
+}
+
+/// Whether `/^...$/` matches `text`, with `line` testing one line (Ruby's
+/// `^`/`$` are line anchors).
+pub fn any_line(text: [u8], line: ([u8]) -> bool) -> bool {
+    ({
+        let o4_ = false
+        for x3_ in rs.bytes.split(text, { b => b == '\n' }) {
+            let x5_ = x3_
+            if (line(x5_)) {
+                o4_ = true
+                break
+            }
+        }
+        o4_
+    })
+}
+
+/// `rest` is one or more bytes, all satisfying `digit`.
+pub fn all_digits(rest: [u8], digit: (u8) -> bool) -> bool {
+    !rest.is_empty() && ({
+        let o7_ = true
+        for x6_ in rest {
+            let b = x6_
+            if !(digit(b)) {
+                o7_ = false
+                break
+            }
+        }
+        o7_
+    })
+}
+
+pub fn octal_digit(b: u8) -> bool { (b >= '0' && b <= '7') }
+
+/// `/^0[Oo][0-7]+$/` on one line.
+pub fn octal_zero_only_line(l: [u8]) -> bool {
+    l.len() >= 2 && l[0] == '0' && match (l[1]) {
+        'O' | 'o' => true
+        _ => false
+    } && all_digits(l[2..], octal_digit)
+}
+
+/// `/^0O?[0-7]+$/` on one line.
+pub fn octal_line(l: [u8]) -> bool {
+    rs.seq.first(l) == Option.Some('0') && ({
+        let rest = l[1..]
+        all_digits((rs.bytes.strip_prefix(rest, b"O") ?? rest), octal_digit)
+    })
+}
+
+/// `/^0<letter><digits>$/` on one line.
+pub fn prefixed_line(l: [u8], letter: (u8) -> bool, digit: (u8) -> bool) -> bool {
+    l.len() >= 2 && l[0] == '0' && letter(l[1]) && all_digits(l[2..], digit)
+}
+
+pub fn hex_bin_dec_literal_type(literal: [u8]) -> Option<LiteralType> {
+    // HEX_REGEX = /^0X[0-9A-F]+$/
+    if any_line(literal, { l => ({
+        prefixed_line(l, { b => b == 'X' }, { b => match b {
+            k10_ if ((k10_ >= '0' && k10_ <= '9') || (k10_ >= 'A' && k10_ <= 'F')) => true
+            _ => false
+        } })
+    }) }) { .Some(LiteralType.Hex) } else if any_line(literal, { l => ({
+        prefixed_line(l, { b => b == 'B' }, { b => match b {
+            '0' | '1' => true
+            _ => false
+        } })
+    }) }) { .Some(LiteralType.Binary) } else if any_line(literal, { l => ({
+        prefixed_line(l, { b => match b {
+            'd' | 'D' => true
+            _ => false
+        } }, { b => rs.byte.is_ascii_digit(b) })
+    }) }) { .Some(LiteralType.Decimal) } else { .None }
+}
+
+/// The `format_<type>` methods: `source.sub(/^PREFIX/, REPLACEMENT)`, i.e.
+/// the first line start where the prefix matches.
+pub fn format(ty: LiteralType, source: [u8]) -> Vec<u8> {
+    // The length of the prefix match at `l`, if any.
+    let replacement: [u8] = match ty {
+        LiteralType.Octal => b"0o"
+        LiteralType.OctalZeroOnly => b"0"
+        LiteralType.Hex => b"0x"
+        LiteralType.Binary => b"0b"
+        LiteralType.Decimal => b""
+    }
+    let line_starts = rs.iter(({
+        let o11_: Vec<u64> = []
+        for x12_ in [0u64] { o11_.push(x12_) }
+        let i14_: u64 = 0
+        for x15_ in source {
+            let q13_ = (i14_, x15_)
+            i14_ += 1
+            let (_, b) = q13_
+            if !(b == '\n') { continue }
+            let (i, _) = q13_
+            let x12_ = i + 1
+            o11_.push(x12_)
+        }
+        o11_
+    }))
+    while line_starts.next() is .Some(h16_) {
+        let start = h16_
+        if format_prefix_len(ty, source[start..]) is .Some(len) {
+            let out = source[..start].to_vec()
+            rs.bytes.extend(mut out, replacement)
+            rs.bytes.extend(mut out, source[start + len..])
+            return out
+        }
+    }
+    source.to_vec()
+}
+
+/// `\r\n` to `\n`, as Parser's buffer normalizes line endings.
+pub fn crlf_to_lf(text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(text.len())
+    let i17_: u64 = 0
+    for x18_ in text {
+        let (i, b) = (i17_, x18_)
+        i17_ += 1
+        if !(b == '\r' && rs.seq.get(text, i + 1) == Option.Some('\n')) { out.push(b) }
+    }
+    out
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    raw: [u8]
+}
+
+pub struct Walker {
+    octal_zero_only: bool
+    whitequark: bool
+    /// Whitequark only: the start of an `IntegerNode` that begins a prefix
+    /// `-@`/`+@` call's receiver, mapped to the operator's start.
+    folds: Map<u64, u64>
+    /// Whitequark only: the starts of `IntegerNode`s that are the receiver
+    /// of `**`.
+    pow_receivers: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Walker.literal_type(self_: Walker, self__cx: WalkerCx, literal: [u8]) -> Option<LiteralType> {
+    (match self_.octal_literal_type(self__cx, literal) { .Some(x19_) => Option.Some(x19_), .None => hex_bin_dec_literal_type(literal) })
+}
+
+pub fn Walker.octal_literal_type(self_: Walker, self__cx: WalkerCx, literal: [u8]) -> Option<LiteralType> {
+    if any_line(literal, octal_zero_only_line) && self_.octal_zero_only { .Some(LiteralType.OctalZeroOnly) } else if any_line(literal, octal_line) && !self_.octal_zero_only { .Some(LiteralType.Octal) } else { .None }
+}
+
+/// Records where whitequark's `int` differs from Prism's IntegerNode.
+pub fn Walker.note_call(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
+    let .Some(recv) = call.receiver() else { return }
+    let name = call.name()
+    let name = name.as_slice()
+    let recv_start = recv.location().start()
+    if name == b"**" {
+        if recv.as_integer_node().is_some() { let _ = self_.pow_receivers.insert(recv_start) } else if (match (match (match recv.as_call_node() { .Some(x22_) if (match x22_ { c => c.name().as_slice() == b"+@" }) => Option.Some(x22_), _ => Option<prism.CallNode>.None }) { .Some(c) => c.receiver(), .None => Option<prism.Node>.None }) { .Some(x21_) if (match x21_ { r => r.as_integer_node().is_some() }) => Option.Some(x21_), _ => Option<prism.Node>.None }) is .Some(int) {
+            // `+ 1 ** 2` is `(+ 1) ** 2` in Prism (a unary `-` binds
+            // looser than `**`, a unary `+` tighter).
+            let _ = self_.pow_receivers.insert(int.location().start())
+        }
+        return
+    }
+    if !match name {
+        k23_ if (k23_ == b"-@" || k23_ == b"+@") => true
+        _ => false
+    } || call.call_operator_loc().is_some() { return }
+    let .Some(msg) = call.message_loc() else { return }
+    if !match (msg.as_slice()) {
+        k24_ if (k24_ == b"-" || k24_ == b"+") => true
+        _ => false
+    } || msg.start() >= recv_start { return }
+    let _ = self_.folds.insert(recv_start, msg.start())
+}
+
+/// Parser's `int` range for `node`.
+pub fn Walker.parser_range(self_: Walker, self__cx: WalkerCx, node: prism.IntegerNode) -> (u64, u64) {
+    let loc = node.location()
+    let (start, end) = (loc.start(), loc.end())
+    if !self_.whitequark { return (start, end) }
+    let source = loc.as_slice()
+    if self_.pow_receivers.contains(start) {
+        let begin = if rs.seq.first(source) == Option.Some('+') { start + 1 } else { start }
+        return (begin, end)
+    }
+    match self_.folds.get_cloned(start) {
+        .Some(op) if !signed(source) => (op, end)
+        _ => (start, end)
+    }
+}
+
+pub fn Walker.on_int(mut self_: Walker, self__cx: WalkerCx, node: prism.IntegerNode) {
+    let (begin, end) = self_.parser_range(self__cx, node)
+    let source = self__cx.raw[begin..end]
+    let .Some(ty) = self_.literal_type(self__cx, integer_part(source)) else { return }
+    // unsigned_range
+    let rbegin = if signed(source) { begin + 1 } else { begin }
+    // Upstream's replacement is built from the buffer's source, where
+    // `\r\n` is `\n` (only a folded whitequark `int` spans lines).
+    let replacement = format(ty, self__cx.raw[rbegin..end])
+    if replacement.contains('\r') { replacement = crlf_to_lf(replacement) }
+    let message = match ty {
+        LiteralType.OctalZeroOnly => OCTAL_ZERO_ONLY_MSG
+        LiteralType.Octal => OCTAL_MSG
+        LiteralType.Hex => HEX_MSG
+        LiteralType.Binary => BINARY_MSG
+        LiteralType.Decimal => DECIMAL_MSG
+    }
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, message.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: rbegin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+}
+
+pub fn format_at(l: [u8], i: u64) -> Option<u8> { rs.seq.get(l, i) }
+
+pub fn format_prefix_len(ty: LiteralType, l: [u8]) -> Option<u64> {
+    match ty {
+        LiteralType.Octal => {
+            (if (format_at(l, 0) == Option.Some('0')) { Option.Some(if format_at(l, 1) == Option.Some('O') { 2 } else { 1 }) } else { Option<u64>.None })
+        }
+        LiteralType.OctalZeroOnly => (if (format_at(l, 0) == Option.Some('0')) { Option.Some(({
+            if match (format_at(l, 1)) {
+                .Some('O' | 'o') => true
+                _ => false
+            } { 2 } else { 1 }
+        })) } else { Option<u64>.None })
+        LiteralType.Hex => (if (format_at(l, 0) == Option.Some('0') && format_at(l, 1) == Option.Some('X')) { Option.Some(2) } else { Option<u64>.None })
+        LiteralType.Binary => (if (format_at(l, 0) == Option.Some('0') && format_at(l, 1) == Option.Some('B')) { Option.Some(2) } else { Option<u64>.None })
+        LiteralType.Decimal => {
+            (if (format_at(l, 0) == Option.Some('0') && match (format_at(l, 1)) {
+                .Some('d' | 'D') => true
+                _ => false
+            }) { Option.Some(2) } else { Option<u64>.None })
+        }
+    }
+}

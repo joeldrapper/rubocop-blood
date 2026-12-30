@@ -1,0 +1,388 @@
+namespace rn.cops.lint_useless_assignment
+
+pub const COP_NAME: str = "Lint/UselessAssignment"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessAssignment), notes: "0 diffs: spec corpus, 5 repos (own/default config), all 30k rubocop spec snippets at Ruby 2.7 and 3.4 (offenses and -A), edge files (2.7/3.4, CRLF, Shift_JIS, loop-assignment literal equality incl. parser_whitequark's `- 1` fold), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus; on the shared VariableForce (mixins/variable_force.rs); its HookError (a `for` with a nested mlhs) stops the other VariableForce cops too, as upstream's shared force does" }
+
+@derive(Copy)
+pub struct UselessAssignment {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn UselessAssignment.name(self_: UselessAssignment) -> str from {} { COP_NAME }
+
+pub fn UselessAssignment.configure(self_: UselessAssignment, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintUselessAssignmentCfg(Box.new(Cfg {})))
+}
+
+pub fn UselessAssignment.native_autocorrect(self_: UselessAssignment) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let tree = file.variable_force_tree()
+    let left = rn.cops.mixins.variable_force.LeftScopes { scopes: [] }
+    let vf = rn.cops.mixins.variable_force.VariableForce.run_joined(tree, mut left, COP_NAME, file)
+    let vf_cx = rn.cops.mixins.variable_force.VariableForceCx { tree: tree }
+    let checker = Checker.new(false)
+    checker.leave_scopes(CheckerCx { file, tree }, vf, vf_cx, left.scopes)
+    checker.offenses
+}
+
+pub fn abort_event(tree: rn.cops.mixins.variable_force.Tree, file: rn.cops.FileContext) -> Option<u64> needs { rn.cops.Report, std.sys.Env } {
+    let left = rn.cops.mixins.variable_force.LeftScopes { scopes: [] }
+    let vf = rn.cops.mixins.variable_force.VariableForce.run(tree, mut left)
+    let vf_cx = rn.cops.mixins.variable_force.VariableForceCx { tree: tree }
+    let checker = Checker.new(true)
+    checker.leave_scopes(CheckerCx { file, tree }, vf, vf_cx, left.scopes)
+    checker.abort_event
+}
+
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+    tree: view rn.cops.mixins.variable_force.Tree
+}
+
+pub struct Checker {
+    aborted: bool
+    probe: bool
+    leaves: u64
+    abort_event: Option<u64>
+    offenses: Vec<rn.offense.Offense>
+    ignored: Vec<(u64, u64)>
+    locations: Set<(u64, u64)>
+    names: Map<u64, Vec<[u8]>>
+}
+
+pub const MSG: str = "Useless assignment to variable - `%s`."
+
+pub fn Checker.new(probe: bool) -> Checker {
+    Checker { aborted: false, probe, leaves: 0, abort_event: .None, offenses: [], ignored: [], locations: Set.new(), names: Map.new() }
+}
+
+
+pub fn Checker.leave_scopes(mut self_: Checker, cx: CheckerCx, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, left: [u64]) needs { rn.cops.Report, std.sys.Env } {
+    for scope_ in left {
+        self_.leaves += 1
+        for v in vf.scopes[scope_].variables {
+            if self_.aborted { return }
+            self_.check_for_unused_assignments(cx, vf, vf_cx, v)
+        }
+    }
+}
+
+pub fn Checker.check_for_unused_assignments(mut self_: Checker, self__cx: CheckerCx, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, v: u64) needs { rn.cops.Report, std.sys.Env } {
+    if vf.should_be_unused(vf_cx, v) { return }
+    let v1_ = vf.variables[v].assignments
+    for i0_ in 0..v1_.len() {
+        let a = v1_[v1_.len() - 1 - i0_]
+        if self_.aborted { return }
+        self_.check_for_unused_assignment(self__cx, vf, vf_cx, v, a)
+    }
+}
+
+pub fn Checker.check_for_unused_assignment(mut self_: Checker, self__cx: CheckerCx, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, v: u64, a: u64) needs { rn.cops.Report, std.sys.Env } {
+    let t = self__cx.tree
+    let node = vf.assignments[a].node
+    if vf.assignment_used(vf_cx, a) || self_.part_of_ignored_node(self__cx, node) || self_.variable_in_loop_condition(self__cx, node, vf.variables[v].name) { return }
+    let message = self_.message_for_useless_assignment(self__cx, vf, vf_cx, v, a)
+    let range = if vf.regexp_named_capture(vf_cx, a) { t.range(rs.opt.unwrap(t.child_node(node, 0))) } else { (t.nodes[node].name_loc ?? t.range(node)) }
+    if self_.locations.insert(range) {
+        let uncorrectable = self_.uncorrectable_assignment(self__cx, node)
+        if !uncorrectable && self_.correction_raises(self__cx, vf, vf_cx, a) {
+            // `remove_local_variable_assignment_part` on an `lvasgn`
+            // without a value (`for (a, b), c in x`): NoMethodError in
+            // the corrector block, which `add_offense` runs only on an
+            // enabled line. The force stops (`Force::HookError`).
+            let line0 = rn.cops.util.line0(self__cx.file.source, range.0)
+            if self__cx.file.enabled_line(COP_NAME, line0) {
+                if !self_.probe {
+                    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option<u64>.None, column: Option<u64>.None, class: "NoMethodError", message: "undefined method `source_range' for nil" })
+                }
+                self_.aborted = true
+                self_.abort_event = Option.Some(self_.leaves)
+                return
+            }
+        }
+        let corrector = if uncorrectable { Option<rn.corrector.Corrector>.None } else { self_.autocorrect(self__cx, vf, vf_cx, a) }
+        self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message, begin: range.0, end: range.1, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+    }
+    if self_.chained_assignment(self__cx, node) { self_.ignored.push(t.range(node)) }
+}
+
+pub fn Checker.part_of_ignored_node(self_: Checker, self__cx: CheckerCx, node: u64) -> bool {
+    let (b, e) = self__cx.tree.range(node)
+    self_.ignored.any({ p4_ =>
+        let (ib, ie) = p4_
+        ib <= b && ie >= e
+    })
+}
+
+/// `variable_in_loop_condition?`.
+pub fn Checker.variable_in_loop_condition(self_: Checker, self__cx: CheckerCx, node: u64, name: [u8]) -> bool {
+    let t = self__cx.tree
+    let .Some(lp) = rs.seq.find(t.ancestors(node), { n => t.ty(n).is_loop() || t.ty(n).is_any_def() }) else { return false }
+    // `respond_to?(:condition)`: `while`/`until` (and their post forms).
+    if !match (t.ty(lp)) {
+        rn.cops.mixins.variable_force.Type.While | rn.cops.mixins.variable_force.Type.Until | rn.cops.mixins.variable_force.Type.WhilePost | rn.cops.mixins.variable_force.Type.UntilPost => true
+        _ => false
+    } { return false }
+    let .Some(cond) = t.child_node(lp, 0) else { return false }
+    if t.ty(cond) == rn.cops.mixins.variable_force.Type.Lvar && t.nodes[cond].name == name { return true }
+    ({
+        let o6_ = false
+        for x5_ in t.descendants(cond) {
+            let d = x5_
+            if (t.ty(d) == rn.cops.mixins.variable_force.Type.Lvar && t.nodes[d].name == name) {
+                o6_ = true
+                break
+            }
+        }
+        o6_
+    })
+}
+
+pub fn Checker.message_for_useless_assignment(mut self_: Checker, self__cx: CheckerCx, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, v: u64, a: u64) -> str {
+    let name = self__cx.file.source.decode_bytes(vf.variables[v].name)
+    let msg = rs.text.replace(MSG, "%s", name)
+    if vf.multiple_assignment(vf_cx, a) {
+        msg.push(" Use `_` or `_${name}` as a variable name to indicate that it won't be used.")
+    } else if vf.operator_assignment(vf_cx, a) {
+        let scope_ = vf.variables[v].scope_
+        let rv = self_.return_value_node_of_scope(self__cx, vf, vf_cx, scope_)
+        if vf.meta_assignment_node(vf_cx, a) == rv && rv.is_some() {
+            let op = std.text.from_utf8_lossy(vf.operator(vf_cx, a)).clone()
+            let bare = (rs.text.strip_suffix(op, "=") ?? op)
+            msg.push(" Use `${bare}` instead of `${op}`.")
+        }
+    } else if self_.similar_name(self__cx, vf, vf_cx, v) is .Some(similar) { msg.push(" Did you mean `${similar}`?") }
+    msg
+}
+
+pub fn Checker.return_value_node_of_scope(self_: Checker, self__cx: CheckerCx, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, scope_: u64) -> Option<u64> {
+    let t = self__cx.tree
+    let body = (match vf.scope_body_node(vf_cx, scope_) { .Some(t7_) => t7_, .None => return .None })
+    if t.ty(body) == rn.cops.mixins.variable_force.Type.Begin { t.child_node(body, -1) } else { .Some(body) }
+}
+
+pub fn Checker.similar_name(mut self_: Checker, self__cx: CheckerCx, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, v: u64) -> Option<str> {
+    let scope_ = vf.variables[v].scope_
+    let target = vf.variables[v].name
+    if !self_.names.contains(scope_) {
+        let _ = self_.names.insert(scope_, collect_variable_like_names(vf, vf_cx, scope_))
+    }
+    let .Some(names) = self_.names.get_view(scope_) else { return .None }
+    let dictionary: Vec<str> = []
+    for n in names {
+        if n != target { dictionary.push(self__cx.file.source.decode_bytes(n)) }
+    }
+    let found = rn.cops.lint_useless_assignment.spell.correct(dictionary, self__cx.file.source.decode_bytes(target))
+    if found.len() == 0 { .None } else { .Some(found[0].clone()) }
+}
+
+pub fn Checker.uncorrectable_assignment(self_: Checker, self__cx: CheckerCx, node: u64) -> bool {
+    let t = self__cx.tree
+    self_.sequential_assignment(self__cx, node) || (match t.parent(node) { .Some(p) => match (t.ty(p)) {
+        rn.cops.mixins.variable_force.Type.OrAsgn | rn.cops.mixins.variable_force.Type.AndAsgn => true
+        _ => false
+    }, .None => false })
+}
+
+pub fn Checker.sequential_assignment(self_: Checker, self__cx: CheckerCx, node: u64) -> bool {
+    let t = self__cx.tree
+    ({
+        let o14_ = false
+        for x13_ in ({
+            let o17_: Vec<u64> = []
+            for x18_ in [node] { o17_.push(x18_) }
+            for x18_ in t.ancestors(node) { o17_.push(x18_) }
+            o17_
+        }) {
+            let n = x13_
+            if (({
+                t.ty(n) == rn.cops.mixins.variable_force.Type.Lvasgn && (match t.expression(n) { .Some(e) => t.ty(e) == rn.cops.mixins.variable_force.Type.Array, .None => false }) && t.descendants(n).any({ d => t.nodes[d].assignment })
+            })) {
+                o14_ = true
+                break
+            }
+        }
+        o14_
+    })
+}
+
+/// `chained_assignment?`.
+pub fn Checker.chained_assignment(self_: Checker, self__cx: CheckerCx, node: u64) -> bool {
+    let t = self__cx.tree
+    if t.ty(node) != rn.cops.mixins.variable_force.Type.Lvasgn { return false }
+    (match t.expression(node) { .Some(e) => match (t.ty(e)) {
+        rn.cops.mixins.variable_force.Type.Send | rn.cops.mixins.variable_force.Type.Lvasgn => true
+        _ => false
+    }, .None => false })
+}
+
+/// Whether `autocorrect` reaches `remove_local_variable_assignment_part`
+/// with no value to keep.
+pub fn Checker.correction_raises(self_: Checker, self__cx: CheckerCx, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, a: u64) -> bool needs { std.sys.Env } {
+    !(vf.exception_assignment(vf_cx, a) || vf.multiple_assignment(vf_cx, a) || vf.rest_assignment(vf_cx, a) || vf.for_assignment(vf_cx, a) || vf.operator_assignment(vf_cx, a) || vf.regexp_named_capture(vf_cx, a)) && self__cx.tree.expression(vf.assignments[a].node).is_none()
+}
+
+pub fn Checker.autocorrect(self_: Checker, self__cx: CheckerCx, vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, a: u64) -> Option<rn.corrector.Corrector> needs { std.sys.Env } {
+    let t = self__cx.tree
+    let node = vf.assignments[a].node
+    let c = rn.corrector.Corrector.new(t.src.len())
+    if vf.exception_assignment(vf_cx, a) {
+        // remove_exception_assignment_part
+        let resbody = (match t.parent(node) { .Some(t19_) => t19_, .None => return .None })
+        let start = match t.child_node(resbody, 0) {
+            .Some(excs) => t.range(excs).1
+            .None => (match t.nodes[resbody].op_loc { .Some(t20_) => t20_, .None => return .None }).1
+        }
+        (match rs.res.ok(c.remove(start, t.range(node).1)) { .Some(t21_) => t21_, .None => return .None })
+    } else if vf.multiple_assignment(vf_cx, a) || vf.rest_assignment(vf_cx, a) || vf.for_assignment(vf_cx, a) {
+        let (b, e) = t.range(node)
+        (match rs.res.ok(c.replace(b, e, b"_".to_vec())) { .Some(t22_) => t22_, .None => return .None })
+    } else if vf.operator_assignment(vf_cx, a) {
+        let parent = (match t.parent(node) { .Some(t23_) => t23_, .None => return .None })
+        let op = (match t.nodes[parent].op_loc { .Some(t24_) => t24_, .None => return .None })
+        (match rs.res.ok(c.remove(op.1 - 1, op.1)) { .Some(t25_) => t25_, .None => return .None })
+        let value = (match t.expression(parent) { .Some(t26_) => t26_, .None => return .None })
+        if self_.operand_requires_parentheses(self__cx, value) {
+            let (b, e) = t.range(value)
+            (match rs.res.ok(c.wrap(b, e, b"(".to_vec(), b")".to_vec())) { .Some(t27_) => t27_, .None => return .None })
+        }
+    } else if vf.regexp_named_capture(vf_cx, a) {
+        let re = (match t.child_node(node, 0) { .Some(t28_) => t28_, .None => return .None })
+        let name = vf.variables[vf.assignments[a].variable].name
+        let (b, e) = t.range(re)
+        let src: Vec<u8> = Vec.new()
+        self__cx.file.source.buffer_bytes(b, e, mut src)
+        let pat = b"(?<".to_vec()
+        rs.bytes.extend(mut pat, self__cx.file.source.decode_bytes(name))
+        pat.push('>')
+        let out = src.clone()
+        if find(src, pat) is .Some(i) {
+            out.clear()
+            rs.bytes.extend(mut out, src[..i])
+            rs.bytes.extend(mut out, b"(?:")
+            rs.bytes.extend(mut out, src[i + pat.len()..])
+        }
+        (match rs.res.ok(c.replace(b, e, out)) { .Some(t33_) => t33_, .None => return .None })
+    } else {
+        // remove_local_variable_assignment_part
+        let expr = (match t.expression(node) { .Some(t34_) => t34_, .None => return .None })
+        let name = (match t.nodes[node].name_loc { .Some(t35_) => t35_, .None => return .None })
+        let (eb, ee) = t.range(expr)
+        let bracketed = (match t.prism(expr) { .Some(p) => (match p.as_array_node() { .Some(arr) => arr.opening_loc().is_some(), .None => false }), .None => false })
+        if t.ty(expr) == rn.cops.mixins.variable_force.Type.Array && !bracketed {
+            (match rs.res.ok(c.replace(name.0, eb, b"[".to_vec())) { .Some(t36_) => t36_, .None => return .None })
+            (match rs.res.ok(c.insert_after(eb, ee, b"]".to_vec())) { .Some(t37_) => t37_, .None => return .None })
+        } else {
+            (match rs.res.ok(c.remove(name.0, eb)) { .Some(t38_) => t38_, .None => return .None })
+        }
+    }
+    .Some(move c)
+}
+
+/// `operand_requires_parentheses?`.
+pub fn Checker.operand_requires_parentheses(self_: Checker, self__cx: CheckerCx, value: u64) -> bool {
+    let t = self__cx.tree
+    let node = value
+    if t.ty(node).is_any_block() {
+        if !self_.block_braces(self__cx, node) { return true }
+        node = (t.child_node(node, 0) ?? node)
+    }
+    match t.ty(node) {
+        rn.cops.mixins.variable_force.Type.Send | rn.cops.mixins.variable_force.Type.Csend | rn.cops.mixins.variable_force.Type.Yield | rn.cops.mixins.variable_force.Type.Super => { return self_.call_requires_parentheses(self__cx, node) }
+        _ => {}
+    }
+    if t.nodes[node].assignment {
+        return t.ty(node) == rn.cops.mixins.variable_force.Type.OpAsgn
+    }
+    if match (t.ty(node)) {
+        rn.cops.mixins.variable_force.Type.Lvar | rn.cops.mixins.variable_force.Type.Begin | rn.cops.mixins.variable_force.Type.Kwbegin | rn.cops.mixins.variable_force.Type.Zsuper | rn.cops.mixins.variable_force.Type.Array | rn.cops.mixins.variable_force.Type.Hash => true
+        _ => false
+    } { return false }
+    let .Some(p) = t.prism(node) else { return true }
+    match p.kind() {
+        prism.Kind.StringNode | prism.Kind.SourceFileNode | prism.Kind.IntegerNode | prism.Kind.SourceLineNode | prism.Kind.FloatNode | prism.Kind.SymbolNode | prism.Kind.TrueNode | prism.Kind.FalseNode | prism.Kind.NilNode | prism.Kind.ImaginaryNode | prism.Kind.RationalNode | prism.Kind.InstanceVariableReadNode | prism.Kind.GlobalVariableReadNode | prism.Kind.ClassVariableReadNode | prism.Kind.LocalVariableReadNode | prism.Kind.ConstantReadNode | prism.Kind.ConstantPathNode | prism.Kind.SourceEncodingNode | prism.Kind.SelfNode | prism.Kind.InterpolatedStringNode | prism.Kind.InterpolatedSymbolNode | prism.Kind.XStringNode | prism.Kind.InterpolatedXStringNode | prism.Kind.RegularExpressionNode | prism.Kind.InterpolatedRegularExpressionNode => false
+        _ => true
+    }
+}
+
+pub fn Checker.block_braces(self_: Checker, self__cx: CheckerCx, block: u64) -> bool {
+    let t = self__cx.tree
+    let .Some(head) = t.child_node(block, 0) else { return false }
+    let .Some(p) = t.prism(head) else { return false }
+    let closing = if p.as_call_node() is .Some(c) {
+        (match (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(b) => Option.Some(b.closing_loc()), .None => Option<prism.Location>.None })
+    } else if p.as_lambda_node() is .Some(l) { Option.Some(l.closing_loc()) } else if p.as_super_node() is .Some(s) {
+        (match (match s.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(b) => Option.Some(b.closing_loc()), .None => Option<prism.Location>.None })
+    } else if p.as_forwarding_super_node() is .Some(s) {
+        (match s.block() { .Some(b) => Option.Some(b.closing_loc()), .None => Option<prism.Location>.None })
+    } else { Option<prism.Location>.None }
+    (match closing { .Some(c) => c.as_slice() == b"}", .None => false })
+}
+
+/// `call_requires_parentheses?`.
+pub fn Checker.call_requires_parentheses(self_: Checker, self__cx: CheckerCx, node: u64) -> bool {
+    let t = self__cx.tree
+    let n = t.nodes[node]
+    let is_call = match (n.ty) {
+        rn.cops.mixins.variable_force.Type.Send | rn.cops.mixins.variable_force.Type.Csend => true
+        _ => false
+    }
+    let name = n.name
+    // prefix_not?: `not x`.
+    if is_call && name == b"!" && !match (t.child(node, 0)) {
+        .Some(rn.cops.mixins.variable_force.Child.Nil) | .None => true
+        _ => false
+    } && (match n.name_loc { .Some((b, e)) => t.src[b..e] == b"not", .None => false }) { return true }
+    if is_call && !match name {
+        k39_ if (k39_ == b"==" || k39_ == b"===" || k39_ == b"!=" || k39_ == b"<=" || k39_ == b">=" || k39_ == b">" || k39_ == b"<") => true
+        _ => false
+    } && name.ends_with(b"=") { return false }
+    let (arguments, parenthesized) = match n.ty {
+        rn.cops.mixins.variable_force.Type.Send | rn.cops.mixins.variable_force.Type.Csend => {
+            let call = (match t.prism(node) { .Some(p) => p.as_call_node(), .None => Option<prism.CallNode>.None })
+            (n.children.len() > 2, (match call { .Some(c) => (match c.closing_loc() { .Some(l) => l.as_slice() == b")", .None => false }), .None => false }))
+        }
+        rn.cops.mixins.variable_force.Type.Yield => {
+            let y = (match t.prism(node) { .Some(p) => p.as_yield_node(), .None => Option<prism.YieldNode>.None })
+            (!n.children.is_empty(), (match y { .Some(y) => y.rparen_loc().is_some(), .None => false }))
+        }
+        _ => {
+            let s = (match t.prism(node) { .Some(p) => p.as_super_node(), .None => Option<prism.SuperNode>.None })
+            (!n.children.is_empty(), (match s { .Some(s) => s.rparen_loc().is_some(), .None => false }))
+        }
+    }
+    arguments && !parenthesized && !(is_call && name == b"[]")
+}
+
+pub fn find(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() > hay.len() { return .None }
+    for i in 0..=hay.len() - needle.len() {
+        if hay[i..i + needle.len()] == needle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn collect_variable_like_names(vf: rn.cops.mixins.variable_force.VariableForce, vf_cx: rn.cops.mixins.variable_force.VariableForceCx, scope_: u64) -> Vec<[u8]> {
+    let t = vf_cx.tree
+    let names: Vec<[u8]> = Vec.new()
+    let seen: Set<[u8]> = Set.new()
+    for n in vf.scope_each_node(vf_cx, scope_) {
+        if t.ty(n) == rn.cops.mixins.variable_force.Type.Send && t.child(n, 0) is .Some(.Nil) && t.nodes[n].children.len() == 2 {
+            let name = t.nodes[n].name
+            if seen.insert(name) { names.push(name) }
+        }
+    }
+    for v in vf.scopes[scope_].variables {
+        let name = vf.variables[v].name
+        if seen.insert(name) { names.push(name) }
+    }
+    names
+}

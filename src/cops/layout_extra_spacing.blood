@@ -1,0 +1,524 @@
+namespace rn.cops.layout_extra_spacing
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutExtraSpacing), status: rn.cops.Status.Verified, notes: "Shares `PrecedingFollowingAlignment` (`src/cops/mixins`). 0 diffs incl. -a/-A: spec corpus (325), 5 repos src+default, rails+discourse x {AllowForAlignment: false, AllowBeforeTrailingComments, ForceEqualSignAlignment, all three, TargetRubyVersion 2.7 plain and forced}, -A with ForceEqualSignAlignment (rails+discourse), edge cases (patterns, multibyte, CRLF, tabs, directives, binary)", ..rn.cops.Cop.BRIDGE }
+
+pub const COP_NAME: str = "Layout/ExtraSpacing"
+
+pub const MSG_UNNECESSARY: str = "Unnecessary spacing detected."
+
+pub const MSG_UNALIGNED_ASGN: str = "`=` is not aligned with the preceding assignment."
+
+/// The native-cop hook.
+@derive(Copy)
+pub struct ExtraSpacing {
+
+}
+
+@derive(Copy, Default)
+pub struct Cfg {
+    allow_for_alignment: bool
+    allow_before_trailing_comments: bool
+    force_equal_sign_alignment: bool
+    /// `max_line_length` (`nil` when `Layout/LineLength` is disabled).
+    max_line_length: Option<i64>
+    /// `tab_indentation_width`.
+    tab_width: i64
+}
+
+/// An integer setting read with Ruby's `a || b`: `nil`/`false` fall through.
+pub fn int_or(v: Option<view rn.config.value.Value>) -> Result<Option<i64>, str> {
+    match v {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => .Ok(Option<i64>.None)
+        .Some(rn.config.value.Value.Int(i)) => .Ok(Option.Some(i))
+        .Some(other) => .Err("unsupported integer setting ${other.inspect()}")
+    }
+}
+
+pub fn ExtraSpacing.name(self_: ExtraSpacing) -> str from {} { COP_NAME }
+
+pub fn ExtraSpacing.configure(self_: ExtraSpacing, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let cfg = Cfg { allow_for_alignment: configure_truthy(cop_config, "AllowForAlignment"), allow_before_trailing_comments: configure_truthy(cop_config, "AllowBeforeTrailingComments"), force_equal_sign_alignment: configure_truthy(cop_config, "ForceEqualSignAlignment"), max_line_length: Option<i64>.None, tab_width: 2 }
+    if cfg.force_equal_sign_alignment {
+        if config.cop_enabled_in_config("Layout/LineLength") {
+            let ll = config.for_cop_owned("Layout/LineLength")
+            cfg.max_line_length = Option.Some(((match int_or(ll.get("Max")) { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) }) ?? 120))
+        }
+        let style = config.for_cop_owned("Layout/IndentationStyle")
+        let width = config.for_cop_owned("Layout/IndentationWidth")
+        cfg.tab_width = match (match int_or(style.get("IndentationWidth")) { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) }) {
+            .Some(w) => w
+            .None => match (match int_or(cop_config.get("IndentationWidth")) { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) }) {
+                .Some(w) => w
+                .None => ((match int_or(width.get("Width")) { .Ok(t2_) => t2_, .Err(e_) => return .Err(e_) }) ?? 2)
+            }
+        }
+    }
+    .Ok(rn.cops.ConfiguredCop.LayoutExtraSpacingCfg(Box.new(move cfg)))
+}
+
+pub fn ExtraSpacing.native_autocorrect(self_: ExtraSpacing) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file, self_) }
+
+/// `processed_source.blank?`: Parser has no AST (no statements).
+pub fn blank(root: prism.Node) -> bool {
+    (match root.as_program_node() { .Some(p) => p.statements().body().first().is_none(), .None => false })
+}
+
+/// Runs the cop over one file.
+pub fn check(file: rn.cops.FileContext, cfg: Cfg) -> Vec<rn.offense.Offense> {
+    if blank(file.parse.node()) { return [] }
+    let a = rn.cops.mixins.preceding_following_alignment.Alignment.new(file)
+    let (c, c_cx) = Checker.new(file, move a, cfg)
+    let n = c.a.toks.len()
+    for i in 1..n { c.check_tokens(c_cx, i - 1, i) }
+    c.offenses
+}
+
+@derive(Default)
+pub struct Profile {
+    by_column: Map<u64, Vec<(u64, i64)>>
+    typed: Map<(u64, rn.tokens.Kind), (Vec<u64>, Vec<i64>)>
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+    src: view rn.source.SourceFile
+    cfg: view Cfg
+}
+
+pub struct Checker {
+    a: rn.cops.mixins.preceding_following_alignment.Alignment
+    aligned_comments: Set<u64>
+    corrected: Set<u64>
+    group_profiles: Map<u64, Profile>
+    verdicts: Map<(u64, u64, rn.tokens.Kind), bool>
+    tokens_by_line: Vec<Vec<u64>>
+    ignored_ranges: Option<Vec<(u64, u64)>>
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Checker.new(file: rn.cops.FileContext, move a: rn.cops.mixins.preceding_following_alignment.Alignment, cfg: Cfg) -> (Checker, CheckerCx) {
+    let src = file.source
+    // `aligned_locations(processed_source.comments.map(&:loc))`.
+    let comments: Vec<u64> = ({
+        let o6_: Vec<u64> = []
+        for x5_ in a.comment_tokens() { o6_.push(x5_) }
+        o6_
+    })
+    let aligned_comments: Set<u64> = Set.new()
+    for w in rs.seq.windows(comments, 2) {
+        let (p1, p2) = (a.pos(w[0]), a.pos(w[1]))
+        if p1.col == p2.col {
+            aligned_comments.insert(p1.line)
+            let _ = aligned_comments.insert(p2.line)
+        }
+    }
+    // `processed_source.tokens.group_by(&:line)`.
+    let n = a.toks.len()
+    let max_line = (rs.seq.max(({
+        let o9_: Vec<u64> = []
+        for i in 0..n {
+            let x10_ = a.pos(i).line
+            o9_.push(x10_)
+        }
+        o9_
+    })) ?? 0)
+    let tokens_by_line: Vec<Vec<u64>> = Vec.filled((max_line + 1), (Vec.new()))
+    for i in 0..n { tokens_by_line[a.pos(i).line].push(i) }
+    (Checker { a: move a, aligned_comments, corrected: Set.new(), group_profiles: Map.new(), verdicts: Map.new(), tokens_by_line, ignored_ranges: .None, seen: Set.new(), offenses: [] }, CheckerCx { file, src, cfg })
+}
+
+pub fn Checker.rng(self_: Checker, self__cx: CheckerCx, i: u64) -> rn.cops.mixins.preceding_following_alignment.Rng {
+    let t = self_.a.toks.as_slice()[i]
+    rn.cops.mixins.preceding_following_alignment.Rng { begin: t.begin, end: t.end }
+}
+
+/// Adds an offense whose correction is `edits` (each a
+/// `Corrector#replace`) or, when given, `corrector`.
+pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, message: str, move edits: Vec<rn.offense.Edit>, move corrector: Option<rn.corrector.Corrector>) {
+    if !self_.seen.insert((begin, end)) { return }
+    // An empty corrector is no correction (`Base#correct`).
+    let corrector = (match corrector { .Some(x11_) if (match x11_ { c => !c.is_empty() }) => Option.Some(x11_), _ => Option<rn.corrector.Corrector>.None })
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin, end, correctable: !edits.is_empty() || corrector.is_some(), edits, corrector, ..rn.offense.Offense.default() })
+}
+
+pub fn Checker.check_tokens(mut self_: Checker, self__cx: CheckerCx, t1: u64, t2: u64) {
+    let tok2 = self_.a.toks.as_slice()[t2]
+    if tok2.kind == rn.tokens.Kind.tNL { return }
+    if self__cx.cfg.force_equal_sign_alignment && self_.a.is_assignment_token(t2) { self_.check_assignment(self__cx, t2) } else { self_.check_other(self__cx, t1, t2) }
+}
+
+pub fn Checker.check_assignment(mut self_: Checker, self__cx: CheckerCx, token: u64) {
+    if self_.a.aligned_with_preceding_equals_operator(token) != rn.cops.mixins.preceding_following_alignment.EqualsAlignment.No { return }
+    let line = self_.a.pos(token).line
+    let (tokens, align_to) = self_.equal_sign_alignment(self__cx, line)
+    if self_.exceeds_max_line_length(self__cx, tokens, align_to) { return }
+    let r = self_.rng(self__cx, token)
+    if self_.seen.contains((r.begin, r.end)) { return }
+    // `add_offense` skips the corrector block on a disabled line.
+    if !self__cx.file.enabled_line(COP_NAME, line - 1) {
+        self_.add(self__cx, r.begin, r.end, MSG_UNALIGNED_ASGN, [], Option<rn.corrector.Corrector>.None)
+        return
+    }
+    // `align_equal_sign` for each token, in order. Upstream's
+    // `assignment_tokens` holds one token per line, so the calls never
+    // clobber each other.
+    let corrector = rn.corrector.Corrector.new(self__cx.src.raw.len())
+    for t in tokens {
+        if !self_.corrected.insert(t) { continue }
+        let diff = align_to - self_.a.pos(t).last_col.to_i64()
+        let tok = self_.a.toks.as_slice()[t]
+        let (tb, te) = (tok.begin, tok.end)
+        let _ = if diff > 0 {
+            // `corrector.insert_before(token.pos, ' ' * diff)`.
+            corrector.insert_before(tb, te, Vec.filled((diff.to_u64()), 32u8))
+        } else if diff < 0 {
+            // `corrector.remove_preceding(token.pos, -diff)`; the
+            // preceding characters are spaces (see `align_column`).
+            corrector.remove(tb - (-diff).to_u64(), tb)
+        } else { Result<(), rn.corrector.CorrectorError>.Ok(()) }
+    }
+    self_.add(self__cx, r.begin, r.end, MSG_UNALIGNED_ASGN, [], Option.Some(move corrector))
+}
+
+pub fn Checker.equal_sign_alignment(self_: Checker, self__cx: CheckerCx, line: u64) -> (Vec<u64>, i64) {
+    let last = self_.a.lines_len()
+    let lines = self_.a.relevant_assignment_lines(rn.cops.mixins.preceding_following_alignment.LineRange.downto(line, 1))
+    rs.seq.extend(mut lines, self_.a.relevant_assignment_lines(rn.cops.mixins.preceding_following_alignment.LineRange.upto(line, last)))
+    let lines: Set<u64> = ({
+        let o13_: Set<u64> = Set.new()
+        for x12_ in lines { let _ = o13_.insert(x12_) }
+        o13_
+    })
+    let tokens: Vec<u64> = ({
+        let o15_: Vec<u64> = []
+        for q16_ in self_.a.assignment_tokens() {
+            let t = q16_
+            if !(lines.contains(self_.a.pos(t).line)) { continue }
+            let x14_ = q16_
+            o15_.push(x14_)
+        }
+        o15_
+    })
+    let align_to = (rs.seq.max(({
+        let o19_: Vec<i64> = []
+        for t in tokens {
+            let x20_ = self_.align_column(self__cx, t)
+            o19_.push(x20_)
+        }
+        o19_
+    })) ?? 0)
+    (tokens, align_to)
+}
+
+/// `align_column`: the token's last column once the spaces before it
+/// are gone, plus one.
+pub fn Checker.align_column(self_: Checker, self__cx: CheckerCx, t: u64) -> i64 {
+    let p = self_.a.pos(t)
+    let spaces = (match self_.a.line(p.line) { .Some(l) => ({
+        let leading = (l.slice(0, p.col) ?? [])
+        ({
+            let o22_: u64 = 0
+            let v25_ = leading
+            for i24_ in 0..v25_.len() {
+                let q23_ = v25_[v25_.len() - 1 - i24_]
+                let b = q23_
+                if !(b == ' ') { break }
+                let x21_ = q23_
+                o22_ += 1
+            }
+            o22_
+        })
+    }), .None => 0 })
+    p.last_col.to_i64() - spaces.to_i64() + 1
+}
+
+pub fn Checker.exceeds_max_line_length(self_: Checker, self__cx: CheckerCx, tokens: [u64], align_to: i64) -> bool {
+    let .Some(max) = self__cx.cfg.max_line_length else { return false }
+    ({
+        let o27_ = false
+        for x26_ in tokens {
+            let t = x26_
+            if (({
+                let p = self_.a.pos(t)
+                let padding = align_to - p.last_col.to_i64()
+                padding > 0 && self_.line_length(self__cx, p.line) + padding > max
+            })) {
+                o27_ = true
+                break
+            }
+        }
+        o27_
+    })
+}
+
+/// `line_length(token.pos.source_line)`.
+pub fn Checker.line_length(self_: Checker, self__cx: CheckerCx, line: u64) -> i64 {
+    let .Some(l) = rs.seq.get_view(self_.a.buffer_lines(), line - 1) else { return 0 }
+    let bytes = l.bytes()
+    let index = if (match rs.seq.first(bytes) { .Some(b) => b != '\t', .None => false }) { 0 } else {
+        (({
+            let o29_: Option<u64> = .None
+            let i30_: u64 = 0
+            for x28_ in bytes {
+                let b = x28_
+                if (b != '\t') {
+                    o29_ = .Some(i30_)
+                    break
+                }
+                i30_ += 1
+            }
+            o29_
+        }) ?? 0)
+    }
+    l.char_len().to_i64() + index.to_i64() * (self__cx.cfg.tab_width - 1)
+}
+
+pub fn Checker.check_other(mut self_: Checker, self__cx: CheckerCx, t1: u64, t2: u64) {
+    let tok2 = self_.a.toks.as_slice()[t2]
+    if self__cx.cfg.allow_before_trailing_comments && self_.a.toks.text(tok2).starts_with(b"#") { return }
+    let (p1, p2) = (self_.a.pos(t1), self_.a.pos(t2))
+    // extra_space_range
+    if p1.line != p2.line { return }
+    if (p2.begin_c.to_i64() - 1) <= p1.end_c.to_i64() { return }
+    if self__cx.cfg.allow_for_alignment && self_.aligned_tok(self__cx, t1, t2) { return }
+    let begin = self_.a.toks.as_slice()[t1].end
+    let b2 = tok2.begin
+    let end = if self__cx.src.raw[b2 - 1] < 0x80 { b2 - 1 } else { self__cx.src.byte_at(p2.line - 1, p2.col - 1) }
+    if self_.ignored_range(self__cx, begin) { return }
+    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin, end, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })]
+    // `corrector.remove(range)`.
+    self_.add(self__cx, begin, end, MSG_UNNECESSARY, move edits, Option<rn.corrector.Corrector>.None)
+}
+
+pub fn Checker.aligned_tok(mut self_: Checker, self__cx: CheckerCx, prev: u64, token: u64) -> bool {
+    let tok = self_.a.toks.as_slice()[token]
+    if tok.comment() {
+        return self_.aligned_comments.contains(self_.a.pos(token).line)
+    }
+    let kind = tok.kind
+    self_.a.aligned_with_something(self_.rng(self__cx, token)) && (rn.cops.mixins.preceding_following_alignment.assignment_or_comparison(kind) || self_.spacing_varies(self__cx, prev, token))
+}
+
+pub fn Checker.group_profile(mut self_: Checker, self__cx: CheckerCx, line: u64) -> u64 {
+    let (gid, group) = self_.a.alignment_lines(line)
+    if !self_.group_profiles.contains(gid) {
+        let p = Profile.default()
+        for l in group {
+            if rs.seq.get_view(self_.tokens_by_line, l) is .Some(toks) {
+                for w in rs.seq.windows(toks[..], 2) {
+                    let (pp, pt) = (self_.a.pos(w[0]), self_.a.pos(w[1]))
+                    let spacing = pt.begin_c.to_i64() - pp.end_c.to_i64()
+                    p.by_column.update_or_insert(pt.col, { => [] }, { mut v => v.push((l, spacing)) })
+                    let kind = self_.a.toks.as_slice()[w[1]].kind
+                    p.typed.update_or_insert((pt.col, kind), { => ([], []) }, { mut e =>
+                        e.0.push(l)
+                        e.1.push(spacing)
+                    })
+                }
+            }
+        }
+        let _ = self_.group_profiles.insert(gid, move p)
+    }
+    gid
+}
+
+pub fn Checker.spacing_varies(mut self_: Checker, self__cx: CheckerCx, prev: u64, token: u64) -> bool {
+    let p = self_.a.pos(token)
+    let kind = self_.a.toks.as_slice()[token].kind
+    let gid = self_.group_profile(self__cx, p.line)
+    let .Some(profile) = self_.group_profiles.get_view(gid) else { return rs.panic("the group was profiled") }
+    let col = p.col
+    let lines: [u64] = match profile.typed.get_view((col, kind)) { .Some(e) => e.0, .None => [] }
+    let spacings: [i64] = match profile.typed.get_view((col, kind)) { .Some(e) => e.1, .None => [] }
+    let entries: [(u64, i64)] = match profile.by_column.get_view(col) { .Some(e) => e[..], .None => [] }
+    if lines.len() > 1 {
+        let key = (gid, col, kind)
+        if self_.verdicts.get_cloned(key) is .Some(v) { return v }
+        let v = distinct(({
+            let o34_: Vec<i64> = []
+            for x35_ in spacings { o34_.push(x35_) }
+            o34_
+        })) > 1 || distinct_positive(entries) > 1 || aligned_on_other_column(profile, col, lines)
+        self_.verdicts.insert(key, v)
+        v
+    } else if entries.len() > 1 {
+        distinct(({
+            let o38_: Vec<i64> = []
+            for e in entries {
+                let x39_ = e.1
+                o38_.push(x39_)
+            }
+            o38_
+        })) > 1
+    } else { self_.nearest_spacing_varies(self__cx, prev, token) }
+}
+
+pub fn Checker.nearest_spacing_varies(self_: Checker, self__cx: CheckerCx, prev: u64, token: u64) -> bool {
+    let p = self_.a.pos(token)
+    let spacing = p.begin_c.to_i64() - self_.a.pos(prev).end_c.to_i64()
+    let ranges = [rn.cops.mixins.preceding_following_alignment.LineRange.downto(p.line - 1, 1), rn.cops.mixins.preceding_following_alignment.LineRange.upto(p.line + 1, self_.a.lines_len())]
+    ({
+        let o41_ = false
+        for x40_ in ranges {
+            let r = x40_
+            if (self_.nearest_spacing_differs(self__cx, r, p.col, spacing)) {
+                o41_ = true
+                break
+            }
+        }
+        o41_
+    })
+}
+
+pub fn Checker.nearest_spacing_differs(self_: Checker, self__cx: CheckerCx, lines: rn.cops.mixins.preceding_following_alignment.LineRange, col: u64, spacing: i64) -> bool {
+    let bounds = self_.a.definition_boundary_lines()
+    let comments = self_.a.aligned_comment_lines()
+    for line in lines.iter() {
+        if bounds.contains(line) { break }
+        if comments.contains(line) { continue }
+        if self_.spacing_before_token_at(self__cx, line, col) is .Some(other) { return other != spacing }
+    }
+    false
+}
+
+pub fn Checker.spacing_before_token_at(self_: Checker, self__cx: CheckerCx, line: u64, col: u64) -> Option<i64> {
+    let toks = (match rs.seq.get_view(self_.tokens_by_line, line) { .Some(t42_) => t42_, .None => return .None })
+    let index = (match ({
+        let o45_: Option<u64> = .None
+        let i46_: u64 = 0
+        for x44_ in toks {
+            let t = x44_
+            if (self_.a.pos(t).col == col) {
+                o45_ = .Some(i46_)
+                break
+            }
+            i46_ += 1
+        }
+        o45_
+    }) { .Some(t43_) => t43_, .None => return .None })
+    if index == 0 { return .None }
+    .Some(self_.a.pos(toks[index]).begin_c.to_i64() - self_.a.pos(toks[index - 1]).end_c.to_i64())
+}
+
+pub fn Checker.ignored_range(mut self_: Checker, self__cx: CheckerCx, start: u64) -> bool {
+    if self_.ignored_ranges.is_none() {
+        let (v, v_cx) = (Pairs { ranges: [] }, PairsCx { idx: self__cx.src.line_index() })
+        let nodes = self__cx.file.nodes()
+        for id in nodes.ids_of_any([prism.Kind.HashNode, prism.Kind.KeywordHashNode, prism.Kind.HashPatternNode]) {
+            let node = nodes.node(id)
+            if node.as_hash_node() is .Some(n) { v.visit_hash(v_cx, n) } else if node.as_keyword_hash_node() is .Some(n) { v.visit_keyword_hash(v_cx, n) } else if node.as_hash_pattern_node() is .Some(n) { v.visit_hash_pattern(v_cx, n) }
+        }
+        self_.ignored_ranges = .Some(v.ranges.clone())
+    }
+    rs.opt.lend(self_.ignored_ranges).any({ p49_ =>
+        let (b, e) = p49_
+        b <= start && start < e
+    })
+}
+
+pub fn distinct(move it: Vec<i64>) -> u64 {
+    let s: Set<i64> = ({
+        let o51_: Set<i64> = Set.new()
+        for x50_ in it { let _ = o51_.insert(x50_) }
+        o51_
+    })
+    s.len()
+}
+
+pub fn distinct_positive(entries: [(u64, i64)]) -> u64 {
+    let s: Set<i64> = ({
+        let o53_: Set<i64> = Set.new()
+        for e in entries {
+            let q54_ = e.1
+            let s = q54_
+            if !(s > 0) { continue }
+            let x52_ = q54_
+            let _ = o53_.insert(x52_)
+        }
+        o53_
+    })
+    s.len()
+}
+
+/// `aligned_on_other_column?`.
+pub fn aligned_on_other_column(profile: Profile, col: u64, lines: [u64]) -> bool {
+    let set: Set<u64> = ({
+        let o56_: Set<u64> = Set.new()
+        for x55_ in lines { let _ = o56_.insert(x55_) }
+        o56_
+    })
+    for c in profile.by_column.keys_view() {
+        if c == col { continue }
+        if profile.by_column.get_view(c) is .Some(entries) {
+            let spacings: Vec<i64> = []
+            for (l, spacing) in entries { if set.contains(l) { spacings.push(spacing) } }
+            if distinct(move spacings) > 1 { return true }
+        }
+    }
+    false
+}
+
+/// What [Pairs] reads but never changes.
+@derive(Copy)
+pub struct PairsCx {
+    idx: view rn.source.LineIndex
+}
+
+/// `ignored_ranges`: from each `pair`'s key to its value, in hashes (and
+/// hash patterns) that span lines.
+pub struct Pairs {
+    ranges: Vec<(u64, u64)>
+}
+
+/// Adds the pairs among `elements` when the parent's span
+/// (`begin...end`, byte offsets) is not on one line.
+pub fn Pairs.add(mut self_: Pairs, self__cx: PairsCx, begin: u64, end: u64, elements: prism.NodeList) {
+    if self__cx.idx.line_of(begin) == self__cx.idx.line_of(end) { return }
+    for e in elements.iter() {
+        if e.as_assoc_node() is .Some(pair) { self_.pair(self__cx, pair) }
+    }
+}
+
+pub fn Pairs.pair(mut self_: Pairs, self__cx: PairsCx, pair: prism.AssocNode) {
+    let key_end = pair.key().location().end()
+    let value_begin = pair.value().location().start()
+    self_.ranges.push((key_end, value_begin))
+}
+
+pub fn Pairs.visit_hash(mut self_: Pairs, self__cx: PairsCx, node: prism.HashNode) {
+    let loc = node.location()
+    self_.add(self__cx, loc.start(), loc.end(), node.elements())
+}
+
+pub fn Pairs.visit_keyword_hash(mut self_: Pairs, self__cx: PairsCx, node: prism.KeywordHashNode) {
+    let loc = node.location()
+    self_.add(self__cx, loc.start(), loc.end(), node.elements())
+}
+
+pub fn Pairs.visit_hash_pattern(mut self_: Pairs, self__cx: PairsCx, node: prism.HashPatternNode) {
+    let elements = node.elements()
+    if node.constant().is_some() {
+        // `Foo(a: 1)`: Parser's `hash_pattern` sits inside a
+        // `const_pattern` and spans only its elements (and `**rest`),
+        // not `Foo(...)`.
+        let first = (match elements.first() { .Some(e) => Option.Some(e.location().start().to_u32()), .None => Option<u32>.None })
+        let last = (match (match node.rest() { .Some(x66_) => Option.Some(x66_), .None => ({
+            let o65_: Option<prism.Node> = .None
+            for x64_ in elements.iter() { o65_ = .Some(x64_) }
+            o65_
+        }) }) { .Some(e) => Option.Some(e.location().end().to_u32()), .None => Option<u32>.None })
+        if first is .Some(first) && last is .Some(last) {
+            self_.add(self__cx, first.to_u64(), last.to_u64(), elements)
+        }
+    } else {
+        let loc = node.location()
+        self_.add(self__cx, loc.start(), loc.end(), elements)
+    }
+}
+
+pub fn configure_truthy(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(x0_) => x0_.truthy(), .None => false }) }

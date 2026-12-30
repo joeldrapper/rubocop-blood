@@ -1,0 +1,170 @@
+namespace rn.cops.lint_next_without_accumulator
+
+pub const COP_NAME: str = "Lint/NextWithoutAccumulator"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNextWithoutAccumulator), notes: "Spec corpus and 5 real repos (own and default config): 0 diffs. No options, no autocorrect." }
+
+pub const MSG: str = "Use `next` with an accumulator argument in a `reduce`."
+
+@derive(Copy)
+pub struct NextWithoutAccumulator {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn NextWithoutAccumulator.name(self_: NextWithoutAccumulator) -> str from {} { COP_NAME }
+
+pub fn NextWithoutAccumulator.configure(self_: NextWithoutAccumulator, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintNextWithoutAccumulatorCfg(Box.new(Cfg {})))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    // The walk's frames and the `unless` order are kept as they are; it
+    // only runs when the file has both a bare `next` and a matched
+    // reduce block, without which nothing can be flagged.
+    let nodes = file.nodes()
+    let bare_next = ({
+        let o1_ = false
+        for x0_ in nodes.of(prism.Kind.NextNode) {
+            let (_, n) = x0_
+            if ((match n.as_next_node() { .Some(n) => n.arguments().is_none(), .None => false })) {
+                o1_ = true
+                break
+            }
+        }
+        o1_
+    })
+    if !bare_next || !({
+        let o3_ = false
+        for x2_ in nodes.calls() {
+            let (_, c) = x2_
+            if (reduce_block(c).is_some()) {
+                o3_ = true
+                break
+            }
+        }
+        o3_
+    }) { return [] }
+    let w = Walker { frames: [], offenses: [] }
+    w.visit(file.parse.node())
+    w.offenses
+}
+
+pub struct Walker {
+    frames: Vec<Option<Option<(u64, u64)>>>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `(call _recv {:reduce :inject} !sym)` with a `begin` body.
+pub fn reduce_block(call: prism.CallNode) -> Option<prism.BlockNode> {
+    let block = (match rn.cops.util.shapes.literal_block(call) { .Some(t4_) => t4_, .None => return .None })
+    let name = call.name()
+    if !match (name.as_slice()) {
+        k5_ if (k5_ == b"reduce" || k5_ == b"inject") => true
+        _ => false
+    } { return .None }
+    let args = (match call.arguments() { .Some(t6_) => t6_, .None => return .None }).arguments()
+    if args.len() != 1 || (match args.first() { .Some(t7_) => t7_, .None => return .None }).as_symbol_node().is_some() { return .None }
+    let body = (match (match block.body() { .Some(t9_) => t9_, .None => return .None }).as_statements_node() { .Some(t8_) => t8_, .None => return .None })
+    let stmts = body.body()
+    let begin = match stmts.len() {
+        0 => false
+        1 => (match stmts.first() { .Some(s) => s.as_parentheses_node().is_some(), .None => false })
+        _ => true
+    }
+    (if begin { Option.Some(block) } else { Option<prism.BlockNode>.None })
+}
+
+/// The body of a matched reduce block, its own frame. The call's
+/// receiver, arguments and the block's parameters are visited under the
+/// caller's `None` frame.
+pub fn Walker.visit_reduce_body(mut self_: Walker, block: prism.BlockNode) {
+    if block.parameters() is .Some(params) { self_.visit(params) }
+    self_.frames.push(Option.Some(Option<(u64, u64)>.None))
+    if block.body() is .Some(body) { self_.visit(body) }
+    if self_.frames.try_pop() is .Some(.Some(.Some((begin, end)))) {
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+    }
+}
+
+/// A node that Parser wraps in a `block` (its whole call is inside it).
+pub fn Walker.in_block(mut self_: Walker, f: (mut Walker) -> ()) {
+    self_.frames.push(Option<Option<(u64, u64)>>.None)
+    f(mut self_)
+    let _ = self_.frames.try_pop()
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Walker.visit(mut self_: Walker, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Walker.visit_direct(mut self_: Walker, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
+        .SuperNode => self_.visit_super_node(rs.opt.unwrap(node.as_super_node()))
+        .ForwardingSuperNode => self_.visit_forwarding_super_node(rs.opt.unwrap(node.as_forwarding_super_node()))
+        .LambdaNode => self_.visit_lambda_node(rs.opt.unwrap(node.as_lambda_node()))
+        .UnlessNode => self_.visit_unless_node(rs.opt.unwrap(node.as_unless_node()))
+        .NextNode => self_.visit_next_node(rs.opt.unwrap(node.as_next_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Walker.visit_below(mut self_: Walker, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Walker.visit_call_node(mut self_: Walker, node: prism.CallNode) {
+    if rn.cops.util.shapes.literal_block(node).is_none() {
+        self_.visit_below(node.as_node())
+        return
+    }
+    self_.in_block({ w => match reduce_block(node) {
+        .Some(block) => {
+            if node.receiver() is .Some(recv) { w.visit(recv) }
+            if node.arguments() is .Some(args) { w.visit_direct(args.as_node()) }
+            w.visit_reduce_body(block)
+        }
+        .None => w.visit_below(node.as_node())
+    } })
+}
+
+pub fn Walker.visit_super_node(mut self_: Walker, node: prism.SuperNode) {
+    if (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { self_.in_block({ w => w.visit_below(node.as_node()) }) } else { self_.visit_below(node.as_node()) }
+}
+
+pub fn Walker.visit_forwarding_super_node(mut self_: Walker, node: prism.ForwardingSuperNode) {
+    // Only a literal block can follow a bare `super`.
+    if node.block().is_some() { self_.in_block({ w => w.visit_below(node.as_node()) }) } else { self_.visit_below(node.as_node()) }
+}
+
+pub fn Walker.visit_lambda_node(mut self_: Walker, node: prism.LambdaNode) {
+    self_.frames.push(Option<Option<(u64, u64)>>.None)
+    self_.visit_below(node.as_node())
+    let _ = self_.frames.try_pop()
+}
+
+pub fn Walker.visit_unless_node(mut self_: Walker, node: prism.UnlessNode) {
+    self_.visit(node.predicate())
+    if node.else_clause() is .Some(else_clause) { self_.visit_direct(else_clause.as_node()) }
+    if node.statements() is .Some(stmts) { self_.visit_direct(stmts.as_node()) }
+}
+
+pub fn Walker.visit_next_node(mut self_: Walker, node: prism.NextNode) {
+    if node.arguments() is .None && self_.frames.len() > 0 && self_.frames[self_.frames.len() - 1] is .Some(.None) {
+        let loc = node.location()
+        self_.frames[self_.frames.len() - 1] = .Some(.Some((loc.start(), loc.end())))
+    }
+    self_.visit_below(node.as_node())
+}

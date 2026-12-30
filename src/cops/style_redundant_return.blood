@@ -1,0 +1,215 @@
+namespace rn.cops.style_redundant_return
+
+pub const COP_NAME: str = "Style/RedundantReturn"
+
+pub const MSG: str = "Redundant `return` detected."
+
+pub const MSG_MULTI: str = "Redundant `return` detected. To return multiple values, use an array."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantReturn), notes: "0 diffs: spec corpus, 5 repos (own + default config), AllowMultipleReturnValues: true (Ruby 2.7 and 3.4), rescue-modifier/splat/parens edge fixtures, ISO-8859-1/Shift_JIS LF/CRLF fixtures (-A byte-identical), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec suite" }
+
+@derive(Copy)
+pub struct RedundantReturn {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    allow_multiple: bool
+}
+
+pub fn RedundantReturn.name(self_: RedundantReturn) -> str from {} { COP_NAME }
+
+pub fn RedundantReturn.configure(self_: RedundantReturn, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config['AllowMultipleReturnValues']` is used for its truthiness.
+    let allow_multiple = (match cop_config.get("AllowMultipleReturnValues") { .Some(v) => v.truthy(), .None => false })
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantReturn(Box.new(Configured { allow_multiple })))
+}
+
+pub fn RedundantReturn.native_autocorrect(self_: RedundantReturn) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (checker, checker_cx) = (Checker { allow_multiple: self_.allow_multiple, offenses: [] }, CheckerCx { source: file.source })
+    checker.run(checker_cx, file.nodes())
+    checker.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+}
+
+pub struct Checker {
+    allow_multiple: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub const BLOCK_METHODS: [[u8]; 3] = [b"define_method", b"define_singleton_method", b"lambda"]
+
+pub fn Checker.check_body(mut self_: Checker, self__cx: CheckerCx, body: Option<prism.Node>) {
+    if body is .Some(body) { self_.check_branch(self__cx, body) }
+}
+
+pub fn Checker.check_statements(mut self_: Checker, self__cx: CheckerCx, stmts: Option<prism.StatementsNode>) {
+    if (match stmts { .Some(s) => ({
+        let o1_: Option<prism.Node> = .None
+        for x0_ in s.body().iter() { o1_ = .Some(x0_) }
+        o1_
+    }), .None => Option<prism.Node>.None }) is .Some(last) { self_.check_branch(self__cx, last) }
+}
+
+pub fn Checker.check_branch(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
+    if node.as_statements_node() is .Some(s) { self_.check_statements(self__cx, Option.Some(s)) } else if node.as_parentheses_node() is .Some(p) {
+        // A Parser `begin`: its last child.
+        self_.check_body(self__cx, p.body())
+    } else if node.as_begin_node() is .Some(b) { self_.check_begin(self__cx, b) } else if node.as_rescue_modifier_node() is .Some(r) {
+        // Parser's `(rescue expr (resbody nil nil rescue_expr) nil)`.
+        self_.check_branch(self__cx, r.rescue_expression())
+        self_.check_branch(self__cx, r.expression())
+    } else if node.as_return_node() is .Some(r) { self_.check_return(self__cx, r) } else if node.as_if_node() is .Some(i) {
+        if i.if_keyword_loc().is_none() { return }
+        self_.check_statements(self__cx, i.statements())
+        self_.check_body(self__cx, i.subsequent())
+    } else if node.as_else_node() is .Some(e) { self_.check_statements(self__cx, e.statements()) } else if node.as_unless_node() is .Some(u) {
+        self_.check_statements(self__cx, u.statements())
+        if u.else_clause() is .Some(e) { self_.check_statements(self__cx, e.statements()) }
+    } else if node.as_case_node() is .Some(c) {
+        for w in c.conditions().iter() {
+            if w.as_when_node() is .Some(w) { self_.check_statements(self__cx, w.statements()) }
+        }
+        if c.else_clause() is .Some(e) { self_.check_statements(self__cx, e.statements()) }
+    } else if node.as_case_match_node() is .Some(c) {
+        for i in c.conditions().iter() {
+            if i.as_in_node() is .Some(i) { self_.check_statements(self__cx, i.statements()) }
+        }
+        if c.else_clause() is .Some(e) { self_.check_statements(self__cx, e.statements()) }
+    }
+}
+
+/// A `kwbegin`, or the implicit `rescue`/`ensure` of a body. The
+/// `ensure` only passes its body (the `rescue` or the statements) on.
+pub fn Checker.check_begin(mut self_: Checker, self__cx: CheckerCx, node: prism.BeginNode) {
+    let .Some(rescue) = node.rescue_clause() else {
+        self_.check_statements(self__cx, node.statements())
+        return
+    }
+    let clause = Option.Some(rescue)
+    while clause is .Some(r) {
+        self_.check_statements(self__cx, r.statements())
+        clause = r.subsequent()
+    }
+    match node.else_clause() {
+        .Some(e) => self_.check_statements(self__cx, e.statements())
+        .None => self_.check_statements(self__cx, node.statements())
+    }
+}
+
+pub fn Checker.check_return(mut self_: Checker, self__cx: CheckerCx, node: prism.ReturnNode) {
+    let args: Vec<prism.Node> = ((match node.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o3_: Vec<prism.Node> = []
+        for x2_ in a.arguments().iter() { o3_.push(x2_) }
+        o3_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    if self_.allow_multiple && args.len() > 1 { return }
+    let keyword = node.keyword_loc()
+    let (begin, end) = (keyword.start(), keyword.end())
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    let message = if !self_.allow_multiple && args.len() > 1 { MSG_MULTI } else { MSG }
+    let corrector = self_.correction(self__cx, node, args)
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin, end, correctable: true, corrector, ..rn.offense.Offense.default() })
+}
+
+/// `children` are the `return`'s Parser children; its `arguments`
+/// (`WrappedArguments`) are the children of a leading parenthesized
+/// child (a `begin`) instead, so `return()` has none.
+pub fn Checker.correction(self_: Checker, self__cx: CheckerCx, node: prism.ReturnNode, children: [prism.Node]) -> Option<rn.corrector.Corrector> {
+    let raw = self__cx.source.raw
+    let c = rn.corrector.Corrector.new(raw.len())
+    let args: Vec<prism.Node> = match (match rs.seq.first(children) { .Some(f) => f.as_parentheses_node(), .None => Option<prism.ParenthesesNode>.None }) {
+        .Some(paren) => match paren.body() {
+            .None => []
+            .Some(b) => match b.as_statements_node() {
+                .Some(s) => ({
+                    let o7_: Vec<prism.Node> = []
+                    for x6_ in s.body().iter() { o7_.push(x6_) }
+                    o7_
+                })
+                .None => [b]
+            }
+        }
+        .None => ((match node.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+            let o9_: Vec<prism.Node> = []
+            for x8_ in a.arguments().iter() { o9_.push(x8_) }
+            o9_
+        })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    }
+    let .Some(first) = rs.seq.first(args) else {
+        let loc = node.location()
+        (match rs.res.ok(c.replace(loc.start(), loc.end(), "nil")) { .Some(t10_) => t10_, .None => return .None })
+        return .Some(move c)
+    }
+    if children.len() > 1 {
+        let (b, _) = correction_range((match rs.seq.first(children) { .Some(t11_) => t11_, .None => return .None }))
+        let (_, e) = correction_range((match rs.seq.last(children) { .Some(t12_) => t12_, .None => return .None }))
+        (match rs.res.ok(c.insert_before(b, b, "[")) { .Some(t13_) => t13_, .None => return .None })
+        (match rs.res.ok(c.insert_after(e, e, "]")) { .Some(t14_) => t14_, .None => return .None })
+    } else if first.as_keyword_hash_node() is .Some(hash) {
+        let elements: Vec<prism.Node> = ({
+            let o16_: Vec<prism.Node> = []
+            for x15_ in hash.elements().iter() { o16_.push(x15_) }
+            o16_
+        })
+        let (b, _) = correction_range((match rs.seq.first(elements) { .Some(t17_) => t17_, .None => return .None }))
+        let (_, e) = correction_range((match rs.seq.last(elements) { .Some(t18_) => t18_, .None => return .None }))
+        (match rs.res.ok(c.insert_before(b, b, "{")) { .Some(t19_) => t19_, .None => return .None })
+        (match rs.res.ok(c.insert_after(e, e, "}")) { .Some(t20_) => t20_, .None => return .None })
+    }
+    // `splat_argument?`: a `splat` (not `return *`'s `forwarded_restarg`).
+    let splat: bool = false
+    for i in 0..args.len() {
+        if args[i].as_splat_node() is .Some(s) && s.expression().is_some() { splat = true }
+    }
+    if splat {
+        let (b, e) = correction_range(first)
+        let text: Vec<u8> = Vec.new()
+        self__cx.source.buffer_bytes(b, e, mut text)
+        let text = ((match rs.bytes.strip_prefix(text, b"*") { .Some(x23_) => Option<Vec<u8>>.Some(x23_.to_vec()), .None => Option<Vec<u8>>.None }) ?? text)
+        (match rs.res.ok(c.replace(b, e, text)) { .Some(t24_) => t24_, .None => return .None })
+    }
+    let keyword = node.keyword_loc()
+    let (kb, ke) = (keyword.start(), keyword.end())
+    (match rs.res.ok(c.remove(kb, space_right(raw, ke))) { .Some(t25_) => t25_, .None => return .None })
+    .Some(move c)
+}
+
+pub fn Checker.check_call(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
+    if node.is_safe_navigation() || !rs.seq.contains(BLOCK_METHODS, node.name().as_slice()) { return }
+    if (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(block) { self_.check_body(self__cx, block.body()) }
+}
+
+/// `range_with_surrounding_space(side: :right)`'s end: spaces and tabs, then
+/// newlines (a CRLF is one newline in Parser's buffer).
+pub fn space_right(src: [u8], pos: u64) -> u64 {
+    let pos = pos
+    while pos < src.len() && match (src[pos]) {
+        ' ' | '\t' => true
+        _ => false
+    } { pos += 1 }
+    loop {
+        if rs.seq.get(src, pos) == Option.Some('\n') { pos += 1 } else if src[pos..].starts_with(b"\r\n") { pos += 2 } else { return pos }
+    }
+}
+
+pub fn Checker.run(mut self_: Checker, self__cx: CheckerCx, nodes: rn.cops.nodes.NodeIndex) {
+    for id in nodes.ids_of_any([prism.Kind.DefNode, prism.Kind.CallNode, prism.Kind.LambdaNode]) {
+        let node = nodes.node(id)
+        if node.as_def_node() is .Some(n) { self_.check_body(self__cx, n.body()) } else if node.as_call_node() is .Some(n) { self_.check_call(self__cx, n) } else if node.as_lambda_node() is .Some(n) { self_.check_body(self__cx, n.body()) }
+    }
+}
+
+pub fn correction_range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}

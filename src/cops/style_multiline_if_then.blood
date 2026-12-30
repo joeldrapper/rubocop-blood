@@ -1,0 +1,151 @@
+namespace rn.cops.style_multiline_if_then
+
+pub const COP_NAME: str = "Style/MultilineIfThen"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMultilineIfThen), notes: "verified 0 diffs: spec corpus, 5 default repos, TargetRubyVersion 2.7/3.4 (Parser/Prism) on rails/mastodon/sinatra, edge files (CRLF, BOM, multibyte, tabs, heredoc, comments, Prism borrowed elsif then), acdiff -a/-A" }
+
+@derive(Copy)
+pub struct MultilineIfThen {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn MultilineIfThen.name(self_: MultilineIfThen) -> str from {} { COP_NAME }
+
+pub fn MultilineIfThen.configure(self_: MultilineIfThen, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleMultilineIfThen(Box.new(Configured {})))
+}
+
+pub fn MultilineIfThen.native_autocorrect(self_: MultilineIfThen) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let prism = file.config.parser_engine() != "parser_whitequark"
+    check(file.source.raw, file.nodes(), prism)
+}
+
+pub fn check(src: [u8], nodes: rn.cops.nodes.NodeIndex, prism_parser: bool) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { prism: prism_parser, line_starts: line_starts(src), offenses: [] }, CheckerCx { src })
+    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode]) {
+        let node = nodes.node(id)
+        if node.as_if_node() is .Some(n) { v.on_if(v_cx, n) } else if node.as_unless_node() is .Some(n) { v.on_unless(v_cx, n) }
+    }
+    v.offenses
+}
+
+/// Byte offsets where each line starts (a CRLF ends a line at its `\n`, as
+/// the buffer's normalized source does).
+pub fn line_starts(src: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    for i in 0..src.len() {
+        if src[i] == '\n' { starts.push(i + 1) }
+    }
+    starts
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    src: [u8]
+}
+
+pub struct Checker {
+    /// The Prism translator builds the AST (its `elsif` `begin` tokens).
+    prism: bool
+    line_starts: Vec<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Checker.line(self_: Checker, self__cx: CheckerCx, byte: u64) -> u64 {
+    match rs.seq.binary_search(self_.line_starts, byte) {
+        .Ok(i) => i
+        .Err(i) => i - 1
+    }
+}
+
+/// The line where the `if` branch starts, if there is one.
+pub fn Checker.body_line(self_: Checker, self__cx: CheckerCx, body: Option<prism.StatementsNode>) -> Option<u64> {
+    let body = (match body { .Some(t5_) => t5_, .None => return .None })
+    let first = (match body.body().first() { .Some(t6_) => t6_, .None => return .None })
+    .Some(self_.line(self__cx, first.location().start()))
+}
+
+/// `node.multiline? && node.loc.begin.line != node.if_branch&.loc&.line`,
+/// then the offense.
+pub fn Checker.on_normal_if_unless(mut self_: Checker, self__cx: CheckerCx, keyword: [u8], a7_: (u64, u64), then: prism.Location, body: Option<prism.StatementsNode>) {
+    let (start, last) = a7_
+    let (then_begin, then_end) = (then.start(), then.end())
+    // `own_then?`: `then?` and the expression contains it.
+    if then.as_slice() != b"then" || then_begin < start || then_end > last { return }
+    if self_.line(self__cx, start) == self_.line(self__cx, last) { return }
+    if self_.body_line(self__cx, body) == Option.Some(self_.line(self__cx, then_begin)) { return }
+    // `current_offense_locations`.
+    if self_.offenses.any({ o => o.begin == then_begin && o.end == then_end }) { return }
+    let s = self__cx.src
+    let b = then_begin
+    while b > 0 && match (s[b - 1]) {
+        ' ' | '\t' => true
+        _ => false
+    } { b -= 1 }
+    while b > 0 && s[b - 1] == '\n' {
+        b -= 1
+        if b > 0 && s[b - 1] == '\r' { b -= 1 }
+    }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Do not use `then` for multi-line `${std.text.from_utf8_lossy(keyword)}`.", begin: then_begin, end: then_end, correctable: true, edits: [(rn.offense.Edit { begin: b, end: then_end, replacement: Vec.new(), replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+/// The expression of an `elsif`: `condition_map`'s `keyword.join(end_l)`
+/// (see the module docs).
+pub fn elsif_range(node: prism.IfNode, prism: bool) -> (u64, u64) {
+    let kw = range(rs.opt.unwrap(node.if_keyword_loc()))
+    let begin_t = if prism { node.then_keyword_loc() } else { own_then(node) }
+    let end_l = match node.subsequent() {
+        .Some(sub) => {
+            if sub.as_else_node() is .Some(e) {
+                match e.statements() {
+                    .Some(st) => range(st.location())
+                    .None => range(e.else_keyword_loc())
+                }
+            } else if sub.as_if_node() is .Some(i) { elsif_range(i, prism) } else { range(sub.location()) }
+        }
+        .None => match (node.statements(), begin_t) {
+            (.Some(st), _) => range(st.location())
+            (.None, .Some(t)) => range(t)
+            (.None, .None) => range(node.predicate().location())
+        }
+    }
+    (std.num.min(kw.0, end_l.0), std.num.max(kw.1, end_l.1))
+}
+
+/// The node's own `then_keyword_loc`: the Parser gem's `loc.begin`.
+pub fn own_then(node: prism.IfNode) -> Option<prism.Location> {
+    let then = (match node.then_keyword_loc() { .Some(t10_) => t10_, .None => return .None })
+    let start = (match node.if_keyword_loc() { .Some(k) => k.start().to_u32(), .None => 0 })
+    (if (then.start().to_u32() >= start) { Option.Some(then) } else { Option<prism.Location>.None })
+}
+
+pub fn Checker.on_if(mut self_: Checker, self__cx: CheckerCx, node: prism.IfNode) {
+    if node.if_keyword_loc() is .Some(kw) && node.then_keyword_loc() is .Some(then) {
+        let keyword = kw.as_slice()
+        let expr = if keyword == b"elsif" { Option.Some(elsif_range(node, self_.prism)) } else {
+            // A modifier `if` has no `then`, so this is a normal `if`.
+            (match node.end_keyword_loc() { .Some(e) => Option.Some((kw.start(), e.end())), .None => Option<(u64, u64)>.None })
+        }
+        if expr is .Some(expr) {
+            self_.on_normal_if_unless(self__cx, keyword, expr, then, node.statements())
+        }
+    }
+}
+
+pub fn Checker.on_unless(mut self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) {
+    if node.then_keyword_loc() is .Some(then) && node.end_keyword_loc() is .Some(end) {
+        let kw = node.unless_keyword_loc()
+        self_.on_normal_if_unless(self__cx, kw.as_slice(), (kw.start(), end.end()), then, node.statements())
+    }
+}

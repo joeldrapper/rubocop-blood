@@ -1,0 +1,293 @@
+namespace rn.cops.layout_line_end_string_concatenation_indentation
+
+pub const COP_NAME: str = "Layout/LineEndStringConcatenationIndentation"
+
+pub const MSG_ALIGN: str = "Align parts of a string concatenated with backslash."
+
+pub const MSG_INDENT: str = "Indent the first part of a string concatenated with backslash."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutLineEndStringConcatenationIndentation), notes: "0 diffs incl. -a/-A: spec corpus (g01-g08, 31 offenses), 5 default repos (479), aligned/indented x IndentationWidth 4/Width 3/tabs on 3 repos (~2.5k), edge cases (parents, numblock/itblock, CRLF, BOM, tabs, heredocs, multibyte)" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct LineEndStringConcatenationIndentation {
+
+}
+
+@derive(Copy)
+pub struct Settings {
+    /// `style == :aligned`.
+    aligned: bool
+    /// `configured_indentation_width`.
+    width: i64
+    indentation: rn.cops.util.alignment_corrector.Indentation
+    /// The target Ruby parses `_1` blocks as `numblock`.
+    numblock: bool
+    /// The target Ruby parses `it` blocks as `itblock`.
+    itblock: bool
+}
+
+pub fn LineEndStringConcatenationIndentation.name(self_: LineEndStringConcatenationIndentation) -> str from {} { COP_NAME }
+
+pub fn LineEndStringConcatenationIndentation.native_autocorrect(self_: LineEndStringConcatenationIndentation) -> bool { true }
+
+pub fn LineEndStringConcatenationIndentation.configure(self_: LineEndStringConcatenationIndentation, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let aligned = match cop_config.get("EnforcedStyle") {
+        .Some(rn.config.value.Value.Str(s)) if s == "aligned" => true
+        .Some(rn.config.value.Value.Str(s)) if s == "indented" => false
+        other => return .Err("unsupported EnforcedStyle ${rs.debug_any(other)}")
+    }
+    let (width, _) = (match rn.cops.mixins.multiline_expression_indentation.indentation_widths(cop_config, config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    // `Alignment#using_tabs?`: `AlignmentCorrector` then corrects
+    // nothing (this cop never passes `tab_indentation: true`).
+    let using_tabs = (match config.for_cop("Layout/IndentationStyle") { .Some(c) => c.str("EnforcedStyle"), .None => Option<view str>.None }) == Option.Some("tabs")
+    let ruby = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.LayoutLineEndStringConcatenationIndentationSettings(Box.new(Settings { aligned, width, indentation: rn.cops.util.alignment_corrector.Indentation { using_tabs, width: 2 }, numblock: ruby >= 2.7, itblock: config.it_block() })))
+}
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { strings: rs.Once {}, stack: [], offenses: [] }, CheckerCx { cfg: self_, file })
+    let nodes = file.nodes()
+    for (id, node) in nodes.of(prism.Kind.InterpolatedStringNode) {
+        // The old walk checked it in the enter hook.
+        if nodes.entered(id) {
+            v.on_dstr(v_cx, nodes, id, rs.opt.unwrap(node.as_interpolated_string_node()))
+        }
+    }
+    v.offenses
+}
+
+/// What the cop needs of the `dstr`'s Parser parent.
+@derive(Copy, Eq)
+pub enum Parent {
+    /// One of `PARENT_TYPES_FOR_INDENTED`.
+    Indented
+    /// A `pair` starting at this byte.
+    Pair(u64)
+    Other
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Settings
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    /// Built on the first offense.
+    strings: rs.Once
+    /// The Prism ancestors of the node being checked, as the old walk's
+    /// stack held them ([`Checker.fill_stack`]).
+    stack: Vec<u32>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Checker.col(self_: Checker, self__cx: CheckerCx, pos: u64) -> i64 { rn.cops.util.column(self__cx.file.source, pos).to_i64() }
+
+pub fn Checker.line(self_: Checker, self__cx: CheckerCx, pos: u64) -> u64 { self__cx.file.source.line_index().line_of(pos) }
+
+/// `multiline?` of a range (`last_line > first_line`, the last line
+/// being the line of `end_pos`).
+pub fn Checker.multiline(self_: Checker, self__cx: CheckerCx, a1_: (u64, u64)) -> bool {
+    let (b, e) = a1_
+    self_.line(self__cx, e) > self_.line(self__cx, b)
+}
+
+/// `on_dstr`, for a Prism node that is a Parser `dstr` of adjacent
+/// literals.
+pub fn Checker.on_dstr(mut self_: Checker, self__cx: CheckerCx, nodes: rn.cops.nodes.NodeIndex, id: u32, node: prism.InterpolatedStringNode) {
+    let .Some(children) = self_.strings_concatenated_with_backslash(self__cx, node) else { return }
+    self_.fill_stack(self__cx, nodes, id)
+    if self__cx.cfg.aligned && !self_.always_indented(self__cx) {
+        let target = self_.col(self__cx, children[0].0)
+        self_.check_aligned(self__cx, children, 1, target)
+    } else {
+        let parent = self_.parent(self__cx)
+        self_.check_indented(self__cx, children, parent)
+        let target = self_.indented_column(self__cx, children, parent)
+        self_.check_aligned(self__cx, children, 2, target)
+    }
+}
+
+/// The old walk's stack at node `id`, root first: the branch nodes it
+/// entered through the hook (but for the kinds below), plus the
+/// statements, `else`, `rescue`, `ensure` and block nodes, which their
+/// own `visit_*` pushed however they were reached.
+pub fn Checker.fill_stack(mut self_: Checker, self__cx: CheckerCx, nodes: rn.cops.nodes.NodeIndex, id: u32) {
+    self_.stack.clear()
+    for a in nodes.ancestors(id) {
+        let own = match nodes.kind(a) {
+            .StatementsNode | .ElseNode | .RescueNode | .EnsureNode | .BlockNode => true
+            _ => false
+        }
+        if own || nodes.entered(a) { self_.stack.push(a) }
+    }
+    self_.stack.reverse()
+}
+
+/// `strings_concatenated_with_backslash?`: the children when the node is
+/// multiline, all of them are string literals (`str`/`dstr`) and none
+/// is multiline.
+pub fn Checker.strings_concatenated_with_backslash(self_: Checker, self__cx: CheckerCx, node: prism.InterpolatedStringNode) -> Option<Vec<(u64, u64)>> {
+    if node.opening_loc().is_some() {
+        // One literal: Parser's `dstr` of its parts has a `begin` (an
+        // interpolation) or a multiline piece, if it is a `dstr` at all.
+        return .None
+    }
+    let loc = node.location()
+    if !self_.multiline(self__cx, (loc.start(), loc.end())) { return .None }
+    let children: Vec<(u64, u64)> = []
+    for part in node.parts().iter() {
+        let literal = match part {
+            k5_ if k5_.kind() == prism.Kind.StringNode => (match part.as_string_node() { .Some(t6_) => t6_, .None => return .None }).opening_loc().is_some()
+            k7_ if k7_.kind() == prism.Kind.InterpolatedStringNode => {
+                (match part.as_interpolated_string_node() { .Some(t8_) => t8_, .None => return .None }).opening_loc().is_some()
+            }
+            _ => false
+        }
+        if !literal { return .None }
+        let r = rn.cops.util.alignment_corrector.node_range(part)
+        if self_.multiline(self__cx, r) { return .None }
+        children.push(r)
+    }
+    (if (!children.is_empty()) { Option.Some(children) } else { Option<Vec<(u64, u64)>>.None })
+}
+
+/// `always_indented?`: `PARENT_TYPES_FOR_INDENTED.include?(parent&.type)`.
+pub fn Checker.always_indented(self_: Checker, self__cx: CheckerCx) -> bool { self_.parent(self__cx) == Parent.Indented }
+
+/// The Parser parent of the node being visited (the top of the stack is
+/// its Prism parent).
+pub fn Checker.parent(self_: Checker, self__cx: CheckerCx) -> Parent {
+    let n = self_.stack.len()
+    let .Some(last) = rs.seq.last(self_.stack) else { return Parent.Indented }
+    let p = self__cx.file.nodes().node(last)
+    match p {
+        k9_ if k9_.kind() == prism.Kind.StatementsNode => {
+            let count = (match p.as_statements_node() { .Some(s) => s.body().len(), .None => 0 })
+            let .Some(owner) = parent_up(n, self__cx, self_, 1) else { return Parent.Indented }
+            if count > 1 {
+                // Several statements are a `begin`, except directly in a
+                // `begin ... end` without `rescue`/`ensure` (`kwbegin`).
+                return match owner.as_begin_node() {
+                    .Some(b) if b.rescue_clause().is_none() && b.ensure_clause().is_none() => { Parent.Other }
+                    _ => Parent.Indented
+                }
+            }
+            match owner {
+                k10_ if (k10_.kind() == prism.Kind.ProgramNode || k10_.kind() == prism.Kind.DefNode || k10_.kind() == prism.Kind.IfNode || k10_.kind() == prism.Kind.UnlessNode || k10_.kind() == prism.Kind.ParenthesesNode || k10_.kind() == prism.Kind.EmbeddedStatementsNode) => Parent.Indented
+                k11_ if k11_.kind() == prism.Kind.BlockNode => {
+                    self_.block_parent(self__cx, (match owner.as_block_node() { .Some(b) => b.parameters(), .None => Option<prism.Node>.None }))
+                }
+                k12_ if k12_.kind() == prism.Kind.LambdaNode => {
+                    self_.block_parent(self__cx, (match owner.as_lambda_node() { .Some(b) => b.parameters(), .None => Option<prism.Node>.None }))
+                }
+                k13_ if k13_.kind() == prism.Kind.ElseNode => match parent_up(n, self__cx, self_, 2) {
+                    .Some(k14_) if (k14_.kind() == prism.Kind.IfNode || k14_.kind() == prism.Kind.UnlessNode) => Parent.Indented
+                    _ => Parent.Other
+                }
+                _ => Parent.Other
+            }
+        }
+        k15_ if (k15_.kind() == prism.Kind.IfNode || k15_.kind() == prism.Kind.UnlessNode) => match parent_up(n, self__cx, self_, 1) {
+            .Some(k16_) if k16_.kind() == prism.Kind.InNode => {
+                let guard = (match (match parent_up(n, self__cx, self_, 1) { .Some(i) => i.as_in_node(), .None => Option<prism.InNode>.None }) { .Some(i) => i.pattern().location().start().to_u32() == p.location().start().to_u32(), .None => false })
+                if guard { Parent.Other } else { Parent.Indented }
+            }
+            _ => Parent.Indented
+        }
+        k17_ if k17_.kind() == prism.Kind.ParenthesesNode => Parent.Indented
+        k18_ if k18_.kind() == prism.Kind.AssocNode => Parent.Pair(p.location().start())
+        _ => Parent.Other
+    }
+}
+
+/// A block's type: `numblock`/`itblock` (not indented) when the target
+/// Ruby has them, otherwise `block`.
+pub fn Checker.block_parent(self_: Checker, self__cx: CheckerCx, params: Option<prism.Node>) -> Parent {
+    match params {
+        .Some(k19_) if k19_.kind() == prism.Kind.NumberedParametersNode && self__cx.cfg.numblock => Parent.Other
+        .Some(k20_) if k20_.kind() == prism.Kind.ItParametersNode && self__cx.cfg.itblock => Parent.Other
+        _ => Parent.Indented
+    }
+}
+
+/// `check_aligned`.
+pub fn Checker.check_aligned(mut self_: Checker, self__cx: CheckerCx, children: [(u64, u64)], start_index: u64, target_column: i64) {
+    let base_column = self_.col(self__cx, children[start_index - 1].0)
+    // `same_column_runs`.
+    let rest = children[start_index..]
+    let i: u64 = 0
+    while i < rest.len() {
+        let column = self_.col(self__cx, rest[i].0)
+        let j = i + 1
+        while j < rest.len() && self_.col(self__cx, rest[j].0) == self_.col(self__cx, rest[j - 1].0) { j += 1 }
+        if column != base_column && column != target_column {
+            self_.register(self__cx, rest[i..j], MSG_ALIGN, target_column - column)
+        }
+        base_column = column
+        i = j
+    }
+}
+
+/// `check_indented`.
+pub fn Checker.check_indented(mut self_: Checker, self__cx: CheckerCx, children: [(u64, u64)], parent: Parent) {
+    let delta = self_.indented_column(self__cx, children, parent) - self_.col(self__cx, children[1].0)
+    if delta != 0 { self_.register(self__cx, children[1..2], MSG_INDENT, delta) }
+}
+
+/// `indented_column`.
+pub fn Checker.indented_column(self_: Checker, self__cx: CheckerCx, children: [(u64, u64)], parent: Parent) -> i64 {
+    self_.base_column(self__cx, children[0], parent) + self__cx.cfg.width
+}
+
+/// `base_column`: the `pair`'s column, or that of the first non-space
+/// character of the child's line (`source_line =~ /\S/`).
+pub fn Checker.base_column(self_: Checker, self__cx: CheckerCx, child: (u64, u64), parent: Parent) -> i64 {
+    if parent is Parent.Pair(start) { return self_.col(self__cx, start) }
+    let src = self__cx.file.source
+    let start = rn.cops.util.line_start_of(src, child.0)
+    let first = start + ({
+        let o22_: u64 = 0
+        for q23_ in src.raw[start..] {
+            let b = q23_
+            if !(rn.cops.util.is_space(b) && b != '\n') { break }
+            let x21_ = q23_
+            o22_ += 1
+        }
+        o22_
+    })
+    self_.col(self__cx, first)
+}
+
+/// `register_misaligned_run` / `add_offense_and_correction`: an offense
+/// at the run's first child, whose correction is `AlignmentCorrector`
+/// on each child of the run.
+pub fn Checker.register(mut self_: Checker, self__cx: CheckerCx, run: [(u64, u64)], message: str, delta: i64) {
+    let src = self__cx.file.source.raw
+    let strings = rn.cops.util.alignment_corrector.StringRanges.new(src, self__cx.file.parse)
+    let ind = self__cx.cfg.indentation
+    let edits: Vec<rn.offense.Edit> = []
+    for (b, e) in run {
+        rs.seq.extend_move(mut edits, rn.cops.util.alignment_corrector.correct(src, strings, b, e, delta, false, ind))
+    }
+    let corrector = if edits.is_empty() { Option<rn.corrector.Corrector>.None } else {
+        rn.cops.util.alignment_corrector.corrector(src, { c =>
+            let result: Result<(), rn.corrector.CorrectorError> = .Ok(())
+            for (b, e) in run {
+                result = rn.cops.util.alignment_corrector.correct_into(mut c, src, strings, b, e, delta, false, ind)
+                if result.is_err() { break }
+            }
+            result
+        })
+    }
+    let (begin, end) = run[0]
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin, end, correctable: !edits.is_empty(), edits, corrector, ..rn.offense.Offense.default() })
+}
+
+pub fn parent_up(n: u64, self__cx: CheckerCx, self_: Checker, i: u64) -> Option<prism.Node> from { self__cx } {
+    if n <= i { return .None }
+    .Some(self__cx.file.nodes().node(self_.stack[n - i - 1]))
+}

@@ -1,0 +1,239 @@
+namespace rn.cops.naming_method_parameter_name.uncommunicative_name
+
+pub const CASE_MSG: str = "Only use lowercase characters for %<name_type>s."
+
+pub const NUM_MSG: str = "Do not end %<name_type>s with a number."
+
+pub const LENGTH_MSG: str = "%<name_type>s must be at least %<min>s characters long."
+
+pub const FORBIDDEN_MSG: str = "Do not use %<name>s as a name for a %<name_type>s."
+
+/// Which length adjustment `check` gives an argument.
+@derive(Copy, Eq)
+pub enum ParamKind {
+    /// Every type but the two below (no adjustment).
+    Plain
+    /// `restarg`: the range is one character longer (the `*`).
+    Restarg
+    /// `kwrestarg`: two characters longer (the `**`).
+    Kwrestarg
+}
+
+/// One child of upstream's `args` node.
+pub struct Param {
+    /// Byte offset where the Parser node's expression starts.
+    begin: u64
+    kind: ParamKind
+    /// `arg.children.first.to_s`; `None` when the first child is `nil`
+    /// (anonymous `*`, `**`, `&`, `...`, `**nil`).
+    name: Option<str>
+}
+
+/// The cop options the mixin reads.
+pub struct Settings {
+    allowed: Names
+    forbidden: Names
+    allow_nums: bool
+    min_length: i64
+}
+
+/// An `include?` receiver: an Array (element `==`) or a String
+/// (substring).
+pub enum Names {
+    List(Vec<str>)
+    Substr(str)
+}
+
+pub fn Names.read(cop_config: rn.config.config.CopConfig, key: str) -> Result<Names, str> {
+    match cop_config.get(key) {
+        .Some(rn.config.value.Value.Array(a)) => .Ok(Names.List(({
+            let o2_: Vec<str> = []
+            for v in a {
+                let .Some(x1_) = v.as_str() else { continue }
+                o2_.push(x1_.to_owned())
+            }
+            o2_
+        })))
+        .Some(rn.config.value.Value.Str(s)) => .Ok(Names.Substr(s.clone()))
+        _ => .Err("${key} is not an array")
+    }
+}
+
+pub fn Names.include(self_: Names, name: str) -> bool {
+    match self_ {
+        Names.List(l) => l.any({ n => n == name })
+        Names.Substr(s) => s.contains(name)
+    }
+}
+
+/// `AllowedNames`, `ForbiddenNames`, `AllowNamesEndingInNumbers`,
+/// `MinNameLength`. `Err` for values upstream would raise on (or
+/// that are not plain arrays/strings/integers).
+pub fn Settings.from_config(cop_config: rn.config.config.CopConfig) -> Result<Settings, str> {
+    let min_length = (match rs.opt.ok_or(cop_config.int("MinNameLength"), "MinNameLength is not an integer") { .Ok(t6_) => t6_, .Err(e_) => return .Err(e_) })
+    .Ok(Settings { allowed: (match Names.read(cop_config, "AllowedNames") { .Ok(t7_) => t7_, .Err(e_) => return .Err(e_) }), forbidden: (match Names.read(cop_config, "ForbiddenNames") { .Ok(t8_) => t8_, .Err(e_) => return .Err(e_) }), allow_nums: (match cop_config.get("AllowNamesEndingInNumbers") { .Some(x9_) => x9_.truthy(), .None => false }), min_length })
+}
+
+/// The children of the Parser `args` node built from `params` (a
+/// DefNode's, or a block's BlockParametersNode#parameters), without
+/// shadow arguments.
+pub fn params_of(src: rn.source.SourceFile, params: prism.ParametersNode) -> Vec<Param> {
+    let nodes: Vec<prism.Node> = []
+    rs.seq.extend(mut nodes, params.requireds().iter())
+    rs.seq.extend(mut nodes, params.optionals().iter())
+    rs.seq.extend_opt(mut nodes, params.rest())
+    rs.seq.extend(mut nodes, params.posts().iter())
+    rs.seq.extend(mut nodes, params.keywords().iter())
+    rs.seq.extend_opt(mut nodes, params.keyword_rest())
+    rs.seq.extend_opt(mut nodes, params.block())
+    ({
+        let o11_: Vec<Param> = []
+        for n in nodes {
+            let .Some(x10_) = param(src, n) else { continue }
+            o11_.push(x10_)
+        }
+        o11_
+    })
+}
+
+pub fn text(src: rn.source.SourceFile, loc: prism.Location) -> str { src.text(loc.start(), loc.end()).clone() }
+
+/// One parameter node as a [`Param`]; `None` for nodes Parser has no
+/// `args` child for (an implicit rest).
+pub fn param(src: rn.source.SourceFile, node: prism.Node) -> Option<Param> {
+    let begin = node.location().start().to_u32()
+    let (kind, name) = if node.as_required_parameter_node() is .Some(n) { (ParamKind.Plain, Option.Some(text(src, n.location()))) } else if node.as_optional_parameter_node() is .Some(n) { (ParamKind.Plain, Option.Some(text(src, n.name_loc()))) } else if node.as_required_keyword_parameter_node() is .Some(n) {
+        (ParamKind.Plain, Option.Some(keyword_name(src, n.name_loc())))
+    } else if node.as_optional_keyword_parameter_node() is .Some(n) {
+        (ParamKind.Plain, Option.Some(keyword_name(src, n.name_loc())))
+    } else if node.as_rest_parameter_node() is .Some(n) {
+        (ParamKind.Restarg, (match n.name_loc() { .Some(l) => Option.Some(text(src, l)), .None => Option<str>.None }))
+    } else if node.as_keyword_rest_parameter_node() is .Some(n) {
+        (ParamKind.Kwrestarg, (match n.name_loc() { .Some(l) => Option.Some(text(src, l)), .None => Option<str>.None }))
+    } else if node.as_block_parameter_node() is .Some(n) {
+        (ParamKind.Plain, (match n.name_loc() { .Some(l) => Option.Some(text(src, l)), .None => Option<str>.None }))
+    } else if node.as_multi_target_node() is .Some(n) {
+        let first = (match n.lefts().first() { .Some(x12_) => Option.Some(x12_), .None => n.rest() })
+        (ParamKind.Plain, (match first { .Some(f) => sexp(src, f, 0), .None => Option<str>.None }))
+    } else if node.as_implicit_rest_node().is_some() { return .None } else {
+        // `...`, `**nil`: no children.
+        (ParamKind.Plain, Option<str>.None)
+    }
+    .Some(Param { begin: begin.to_u64(), kind, name })
+}
+
+/// A keyword parameter's `name_loc` without its trailing `:`.
+pub fn keyword_name(src: rn.source.SourceFile, loc: prism.Location) -> str {
+    let s = text(src, loc)
+    if s.ends_with(":") { return s[..s.len() - 1].clone() }
+    s
+}
+
+/// `AST::Node#to_sexp(indent)` of the Parser node for a destructuring
+/// parameter's element (`arg`, `restarg`, `mlhs`); `None` for an
+/// implicit rest, which Parser has no node for.
+pub fn sexp(src: rn.source.SourceFile, node: prism.Node, indent: u64) -> Option<str> {
+    let out = rs.text.repeat("  ", indent)
+    if node.as_multi_target_node() is .Some(m) {
+        out.push("(mlhs")
+        let children: Vec<prism.Node> = ({
+            let o14_: Vec<prism.Node> = []
+            for x13_ in m.lefts().iter() { o14_.push(x13_) }
+            o14_
+        })
+        rs.seq.extend_opt(mut children, m.rest())
+        rs.seq.extend(mut children, m.rights().iter())
+        for c in children {
+            if sexp(src, c, indent + 1) is .Some(s) {
+                out.push_scalar('\n')
+                out.push(s)
+            }
+        }
+    } else if node.as_splat_node() is .Some(s) {
+        out.push("(restarg")
+        if s.expression() is .Some(e) {
+            out.push(" :")
+            out.push(text(src, e.location()))
+        }
+    } else if node.as_implicit_rest_node().is_some() { return .None } else {
+        out.push("(arg :")
+        out.push(text(src, node.location()))
+    }
+    out.push_scalar(')')
+    .Some(move out)
+}
+
+/// `UncommunicativeName#check` over `params`, appending to `out` (which
+/// should hold only this cop's offenses: a range already in it is not
+/// reported again, as `add_offense` does).
+pub fn check(src: rn.source.SourceFile, cop_name: str, name_type: str, settings: Settings, params: [Param], mut out: Vec<rn.offense.Offense>) {
+    for p in params {
+        let .Some(full_name) = p.name else { continue }
+        if full_name == "_" { continue }
+        let name = rs.text.trim_start_matches(full_name, "_")
+        if settings.allowed.include(name) { continue }
+        let length = ({
+            let o16_: u64 = 0
+            for x15_ in rs.text.chars(full_name) { o16_ += 1 }
+            o16_
+        })
+        match p.kind {
+            ParamKind.Plain => {}
+            ParamKind.Restarg => { length += 1 }
+            ParamKind.Kwrestarg => { length += 2 }
+        }
+        let begin_char = src.line_index().char_offset(p.begin)
+        let end = rn.cops.util.byte_at_char(src, begin_char + length)
+        let msgs = messages(name_type, settings, name)
+        for message in move msgs { add(mut out, cop_name, move message, p.begin, end) }
+    }
+}
+
+/// `issue_offenses`: the messages in upstream's order.
+pub fn messages(name_type: str, settings: Settings, name: str) -> Vec<str> {
+    let msgs: Vec<str> = []
+    if settings.forbidden.include(name) {
+        msgs.push(rs.text.replace(rs.text.replace(FORBIDDEN_MSG, "%<name>s", name), "%<name_type>s", name_type))
+    }
+    if ({
+        let o18_ = false
+        for x17_ in rs.text.chars(name) {
+            let x19_ = x17_
+            if (rn.unicode.is_upper(x19_)) {
+                o18_ = true
+                break
+            }
+        }
+        o18_
+    }) {
+        msgs.push(rs.text.replace(CASE_MSG, "%<name_type>s", name_type))
+    }
+    if (({
+        let o21_: u64 = 0
+        for x20_ in rs.text.chars(name) { o21_ += 1 }
+        o21_
+    }).to_i64()) < settings.min_length {
+        msgs.push(rs.text.replace(rs.text.replace(LENGTH_MSG, "%<name_type>s", capitalize(name_type)), "%<min>s", "${settings.min_length}"))
+    }
+    if !settings.allow_nums && (match ({
+        let o23_: Option<u32> = .None
+        for x22_ in rs.text.chars(name) { o23_ = .Some(x22_) }
+        o23_
+    }) { .Some(c) => rs.char.is_ascii_digit(c), .None => false }) {
+        msgs.push(rs.text.replace(NUM_MSG, "%<name_type>s", name_type))
+    }
+    msgs
+}
+
+/// `String#capitalize` of an ASCII name type.
+pub fn capitalize(s: str) -> str {
+    if s.len() == 0 { return "" }
+    let out = ""
+    for (i, c) in rs.text.char_indices(s) { out.push_scalar(if i == 0 { rs.char.to_ascii_uppercase(c) } else { rs.char.to_ascii_lowercase(c) }) }
+    out
+}
+
+pub fn add(mut out: Vec<rn.offense.Offense>, cop_name: str, move message: str, begin: u64, end: u64) {
+    if out.any({ o => o.begin == begin && o.end == end }) { return }
+    out.push(rn.cops.util.shapes.offense(cop_name, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.None))
+}

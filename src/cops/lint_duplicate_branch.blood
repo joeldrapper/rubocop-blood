@@ -1,0 +1,459 @@
+namespace rn.cops.lint_duplicate_branch
+
+pub const COP_NAME: str = "Lint/DuplicateBranch"
+
+pub const MSG: str = "Duplicate branch body detected."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintDuplicateBranch), notes: "zero diffs: spec corpus, 5 repos src/default, the rubocop spec suite, each of IgnoreLiteralBranches/IgnoreConstantBranches/IgnoreDuplicateElseBranch and all on the default repos, all 8 option combinations on adversarial inputs under Ruby 2.7 and 3.4 (if/elsif/unless/ternary/case/in/rescue, comments, whitespace, heredocs, literals, consts, __FILE__, &., numblock/itblock, anonymous forwarding, CRLF, Latin-1, Shift_JIS, EUC-JP, binary); no autocorrect upstream" }
+
+@derive(Copy)
+pub struct DuplicateBranch {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    ignore_literal: bool
+    ignore_constant: bool
+    ignore_duplicate_else: bool
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+    whitequark: bool
+}
+
+pub fn DuplicateBranch.name(self_: DuplicateBranch) -> str from {} { COP_NAME }
+
+pub fn DuplicateBranch.configure(self_: DuplicateBranch, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config.fetch(key, false)`, used for its truthiness.
+    .Ok(rn.cops.ConfiguredCop.LintDuplicateBranchCfg(Box.new(Cfg { ignore_literal: configure_fetch(cop_config, "IgnoreLiteralBranches"), ignore_constant: configure_fetch(cop_config, "IgnoreConstantBranches"), ignore_duplicate_else: configure_fetch(cop_config, "IgnoreDuplicateElseBranch"), engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config), whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let path = file.path
+    let enc = file.source.encoding()
+    // Parser transcodes a source that is neither UTF-8 nor binary to
+    // UTF-8 before lexing: a literal `é` becomes `"\u00e9"`'s bytes,
+    // while an escape's bytes (`"\xE9"`) stay. Walk Prism's parse of
+    // Parser's buffer (the encoding locked to UTF-8) and map offsets back.
+    let transcoded = enc.transcodes() && !enc.is_binary() && enc.name != "UTF-8"
+    let buffer = rs.opt.flatten((if transcoded { Option.Some(file.source.buffer_source()) } else { Option<Option<(Vec<u8>, Vec<u32>)>>.None }))
+    let opts = prism.Options.default().encoding("UTF-8").encoding_locked(true).build()
+    let reparse = (match buffer { .Some((b, _)) => Option.Some(prism.parse_with_options(b, opts)), .None => Option<prism.Tree>.None })
+    let (src, root): ([u8], prism.Node) = match (buffer, reparse) {
+        (.Some((b, _)), .Some(r)) => (b, r.node())
+        _ => (file.source.raw, file.parse.node())
+    }
+    let (w, w_cx) = (Walker { eq: rn.cops.style_redundant_self_assignment.parser_eq.Options { source: src, path, engine: self_.engine, forwarding: 0 }, stale: (if self_.whitequark { Option.Some(rn.cops.util.parser_eq.ParserEq { src, file_path: Option.Some(path), fold_signed_numeric: true, stale_heredoc_hash: true, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), transcoded: false, numblock: true }) } else { Option<rn.cops.util.parser_eq.ParserEq>.None }), utf8_tags: self_.whitequark && enc.is_binary(), reported: Set.new(), offenses: [] }, WalkerCx { cfg: self_, src })
+    // Parser's buffer is walked from its own parse.
+    let local = (if reparse.is_some() { Option.Some(rn.cops.nodes.NodeIndex.build(root)) } else { Option<rn.cops.nodes.NodeIndex>.None })
+    w.check(w_cx, (local ?? file.nodes()))
+    if buffer is .Some((_, map)) {
+        for o in mut w.offenses {
+            o.begin = map[o.begin].to_u64()
+            o.end = map[o.end].to_u64()
+        }
+    }
+    w.offenses
+}
+
+/// One non-nil branch of a branching statement.
+pub struct Branch {
+    /// The body (a `StatementsNode`).
+    node: prism.Node
+    /// Its Parser AST.
+    val: rn.cops.style_redundant_self_assignment.parser_eq.Val
+    /// The offense range.
+    range: (u64, u64)
+    /// `parent.respond_to?(:else?) && parent.else?`.
+    parent_else: bool
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    cfg: view Cfg
+    src: [u8]
+}
+
+pub struct Walker {
+    eq: rn.cops.style_redundant_self_assignment.parser_eq.Options
+    /// parser_whitequark: `Set` sees stale hashes of `<<~` heredocs.
+    stale: Option<rn.cops.util.parser_eq.ParserEq>
+    /// parser_whitequark on a binary source: lower with
+    /// [`parser_eq.lower_utf8_tagged`] (a non-ASCII value made with a `\u`
+    /// escape is UTF-8, not `eql?` to the same bytes made otherwise).
+    utf8_tags: bool
+    /// `current_offense_locations`.
+    reported: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+pub fn Walker.branch(self_: Walker, self__cx: WalkerCx, stmts: Option<prism.StatementsNode>, range: (u64, u64), parent_else: bool) -> Option<Branch> {
+    let stmts = (match (match stmts { .Some(x1_) if (match x1_ { s => !s.body().is_empty() }) => Option.Some(x1_), _ => Option<prism.StatementsNode>.None }) { .Some(t0_) => t0_, .None => return .None })
+    let node = stmts.as_node()
+    .Some(Branch { val: if self_.utf8_tags {
+        rn.cops.style_redundant_self_assignment.parser_eq.lower_utf8_tagged(self_.eq, node)
+    } else {
+        rn.cops.style_redundant_self_assignment.parser_eq.lower(self_.eq, node)
+    }, node, range, parent_else })
+}
+
+/// An `else` clause's body, reported at its keyword.
+pub fn Walker.else_branch(self_: Walker, self__cx: WalkerCx, e: prism.ElseNode) -> Option<Branch> {
+    let k = e.else_keyword_loc()
+    self_.branch(self__cx, e.statements(), (k.start(), k.end()), true)
+}
+
+pub fn Walker.on_branching_statement(mut self_: Walker, self__cx: WalkerCx, move branches: Vec<Branch>) needs { std.sys.Env } {
+    let n = branches.len()
+    let previous: Vec<u64> = []
+    for i in 0..n {
+        if !self_.consider_branch(self__cx, branches[i], n, i) { continue }
+        // `Set#add?`.
+        if !previous.any({ p => self_.set_eq(self__cx, branches[p], branches[i]) }) {
+            previous.push(i)
+            continue
+        }
+        if !self_.reported.insert(branches[i].range) { continue }
+        let (begin, end) = branches[i].range
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+    }
+}
+
+/// `hash` and `eql?` of two branches.
+pub fn Walker.set_eq(self_: Walker, self__cx: WalkerCx, a: Branch, b: Branch) -> bool needs { std.sys.Env } {
+    if !strict_eq(a.val, b.val) { return false }
+    let .Some(st) = self_.stale else { return true }
+    if !self_.has_squiggly(self__cx, a.node) && !self_.has_squiggly(self__cx, b.node) { return true }
+    // The heredocs' cached hashes: their pre-dedent `str` children.
+    let fresh = rn.cops.util.parser_eq.ParserEq { stale_heredoc_hash: false, ..st }
+    let (ha, hb) = (squiggly_heredocs(a.node), squiggly_heredocs(b.node))
+    if !set_eq_stale(st, fresh, ha) && !set_eq_stale(st, fresh, hb) { return true }
+    ha.len() == hb.len() && ({
+        let o9_ = true
+        for x8_ in ({
+            let o10_: Vec<(prism.Node, prism.Node)> = []
+            let l12_ = ha
+            let r13_ = hb
+            for i14_ in 0..std.num.min(l12_.len(), r13_.len()) { o10_.push((l12_[i14_], r13_[i14_])) }
+            o10_
+        }) {
+            let (x, y) = x8_
+            if !(st.sexp(x) == st.sexp(y)) {
+                o9_ = false
+                break
+            }
+        }
+        o9_
+    })
+}
+
+pub fn Walker.has_squiggly(self_: Walker, self__cx: WalkerCx, n: prism.Node) -> bool {
+    let (b, e) = range(n)
+    ({
+        let o16_ = false
+        for x15_ in rs.bytes.windows(self__cx.src[b..e], 3) {
+            let w = x15_
+            if (w == b"<<~") {
+                o16_ = true
+                break
+            }
+        }
+        o16_
+    })
+}
+
+pub fn Walker.consider_branch(self_: Walker, self__cx: WalkerCx, b: Branch, n: u64, i: u64) -> bool {
+    if self__cx.cfg.ignore_literal && self_.literal_branch(self__cx, b.val) { return false }
+    if self__cx.cfg.ignore_constant && b.val.ty() == Option.Some("const") { return false }
+    !(self__cx.cfg.ignore_duplicate_else && n > 2 && i == n - 1 && b.parent_else)
+}
+
+pub fn Walker.literal_branch(self_: Walker, self__cx: WalkerCx, v: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> bool {
+    let .Some(ty) = v.ty() else { return false }
+    if !is_literal(ty) || ty == "xstr" { return false }
+    if is_basic_literal(ty) { return true }
+    all_descendants(v, self__cx.cfg.ignore_constant)
+}
+
+pub fn Walker.on_if(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) needs { std.sys.Env } {
+    let branches: Vec<Branch> = []
+    if node.if_keyword_loc().is_none() {
+        // A ternary: `[if_branch, else_branch]`.
+        rs.seq.extend_opt(mut branches, self_.branch(self__cx, node.statements(), range(node.as_node()), false))
+        if (match node.subsequent() { .Some(s) => s.as_else_node(), .None => Option<prism.ElseNode>.None }) is .Some(e) && e.statements() is .Some(s) {
+            let r = range(s.as_node())
+            rs.seq.extend_opt(mut branches, self_.branch(self__cx, Option.Some(s), r, false))
+        }
+    } else {
+        self_.if_chain(self__cx, node, range(node.as_node()), mut branches)
+    }
+    self_.on_branching_statement(self__cx, move branches)
+}
+
+/// `[if_branch]`, then the flattened `elsif` chain and `else` body.
+pub fn Walker.if_chain(self_: Walker, self__cx: WalkerCx, n: prism.IfNode, range: (u64, u64), mut out: Vec<Branch>) {
+    let subsequent = n.subsequent()
+    rs.seq.extend_opt(mut out, self_.branch(self__cx, n.statements(), range, subsequent.is_some()))
+    let .Some(s) = subsequent else { return }
+    if s.as_if_node() is .Some(e) {
+        let r = (e.location().start(), elsif_end(e))
+        self_.if_chain(self__cx, e, r, mut out)
+    } else if s.as_else_node() is .Some(e) { rs.seq.extend_opt(mut out, self_.else_branch(self__cx, e)) }
+}
+
+pub fn Walker.on_unless(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) needs { std.sys.Env } {
+    // Parser's `(if cond else_body body)`: `[if_branch, else_branch]`.
+    let branches: Vec<Branch> = []
+    let has_else = node.else_clause().is_some()
+    if node.else_clause() is .Some(e) {
+        let r = range(node.as_node())
+        rs.seq.extend_opt(mut branches, self_.branch(self__cx, e.statements(), r, true))
+    }
+    let k = (match node.else_clause() { .Some(e) => Option.Some(e.else_keyword_loc()), .None => Option<prism.Location>.None })
+    let r = (match k { .Some(k) => ({ (k.start(), k.end()) }), .None => range(node.as_node()) })
+    rs.seq.extend_opt(mut branches, self_.branch(self__cx, node.statements(), r, has_else))
+    self_.on_branching_statement(self__cx, move branches)
+}
+
+/// A clause from its keyword to the end of its body.
+pub fn Walker.clause(self_: Walker, self__cx: WalkerCx, keyword_start: u32, stmts: Option<prism.StatementsNode>) -> Option<Branch> {
+    let end = (match stmts { .Some(t17_) => t17_, .None => return .None }).location().end()
+    self_.branch(self__cx, stmts, (keyword_start.to_u64(), end), false)
+}
+
+pub fn Walker.on_case(mut self_: Walker, self__cx: WalkerCx, node: prism.CaseNode) needs { std.sys.Env } {
+    let branches: Vec<Branch> = []
+    for w in node.conditions().iter() {
+        if w.as_when_node() is .Some(w) {
+            rs.seq.extend_opt(mut branches, self_.clause(self__cx, w.location().start().to_u32(), w.statements()))
+        }
+    }
+    if node.else_clause() is .Some(e) {
+        rs.seq.extend_opt(mut branches, self_.else_branch(self__cx, e))
+    }
+    self_.on_branching_statement(self__cx, move branches)
+}
+
+pub fn Walker.on_case_match(mut self_: Walker, self__cx: WalkerCx, node: prism.CaseMatchNode) needs { std.sys.Env } {
+    let branches: Vec<Branch> = []
+    for c in node.conditions().iter() {
+        if c.as_in_node() is .Some(c) {
+            rs.seq.extend_opt(mut branches, self_.clause(self__cx, c.location().start().to_u32(), c.statements()))
+        }
+    }
+    if node.else_clause() is .Some(e) {
+        rs.seq.extend_opt(mut branches, self_.else_branch(self__cx, e))
+    }
+    self_.on_branching_statement(self__cx, move branches)
+}
+
+pub fn Walker.on_rescue(mut self_: Walker, self__cx: WalkerCx, node: prism.BeginNode) needs { std.sys.Env } {
+    let .Some(first) = node.rescue_clause() else { return }
+    let branches: Vec<Branch> = []
+    let cur = Option.Some(first)
+    while cur is .Some(r) {
+        rs.seq.extend_opt(mut branches, self_.clause(self__cx, r.keyword_loc().start().to_u32(), r.statements()))
+        cur = r.subsequent()
+    }
+    if node.else_clause() is .Some(e) {
+        rs.seq.extend_opt(mut branches, self_.else_branch(self__cx, e))
+    }
+    self_.on_branching_statement(self__cx, move branches)
+}
+
+/// The end of Parser's expression for an `elsif` node (`condition_map`
+/// without an `end` token): its else body, else `else` keyword, body,
+/// `then` keyword, condition.
+pub fn elsif_end(n: prism.IfNode) -> u64 {
+    match n.subsequent() {
+        .Some(s) => {
+            if s.as_if_node() is .Some(e) { return elsif_end(e) }
+            let e = rs.opt.unwrap(s.as_else_node())
+            (elsif_end_stmts_end(e.statements()) ?? e.else_keyword_loc().end())
+        }
+        .None => ((match elsif_end_stmts_end(n.statements()) { .Some(x19_) => Option.Some(x19_), .None => (match n.then_keyword_loc() { .Some(t) => Option.Some(t.end()), .None => Option<u64>.None }) }) ?? n.predicate().location().end())
+    }
+}
+
+/// The branching statements, in walk order.
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex) needs { std.sys.Env } {
+    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.CaseNode, prism.Kind.CaseMatchNode, prism.Kind.BeginNode]) {
+        let node = nodes.node(id)
+        if node.as_if_node() is .Some(node) {
+            // `elsif` nodes are checked with their outermost conditional.
+            if (match node.if_keyword_loc() { .Some(k) => k.as_slice() == b"elsif", .None => false }) { continue }
+            self_.eq.forwarding = forwarding_at(nodes, id)
+            self_.on_if(self__cx, node)
+        } else if node.as_unless_node() is .Some(node) {
+            self_.eq.forwarding = forwarding_at(nodes, id)
+            self_.on_unless(self__cx, node)
+        } else if node.as_case_node() is .Some(node) {
+            self_.eq.forwarding = forwarding_at(nodes, id)
+            self_.on_case(self__cx, node)
+        } else if node.as_case_match_node() is .Some(node) {
+            self_.eq.forwarding = forwarding_at(nodes, id)
+            self_.on_case_match(self__cx, node)
+        } else if node.as_begin_node() is .Some(node) {
+            self_.eq.forwarding = forwarding_at(nodes, id)
+            self_.on_rescue(self__cx, node)
+        }
+    }
+}
+
+/// `forwarding` at node `id`: the anonymous parameters of the method whose
+/// body holds it, none in a class, module or singleton class body (or a
+/// module's name) nearer than that, nor outside every method.
+pub fn forwarding_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u8 {
+    let child = id
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a)
+        if n.as_def_node() is .Some(d) {
+            if (match d.body() { .Some(b) => forwarding_at_same(nodes, b, child), .None => false }) {
+                return rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(d.parameters())
+            }
+        } else if n.as_class_node() is .Some(c) {
+            if (match c.body() { .Some(b) => forwarding_at_same(nodes, b, child), .None => false }) { return 0 }
+        } else if n.as_module_node().is_some() { return 0 } else if n.as_singleton_class_node() is .Some(c) && (match c.body() { .Some(b) => forwarding_at_same(nodes, b, child), .None => false }) { return 0 }
+        child = a
+    }
+    0
+}
+
+/// `eql?` on Parser ASTs: `==`, except that a `complex` literal's
+/// imaginary part also compares by class (its `hash` differs).
+pub fn strict_eq(a: rn.cops.style_redundant_self_assignment.parser_eq.Val, b: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> bool {
+    match (a, b) {
+        (rn.cops.style_redundant_self_assignment.parser_eq.Val.Node(x), rn.cops.style_redundant_self_assignment.parser_eq.Val.Node(y)) => {
+            x.ty == y.ty && x.children.len() == y.children.len() && ({
+                let o21_ = true
+                for x20_ in ({
+                    let o22_: Vec<(view rn.cops.style_redundant_self_assignment.parser_eq.Val, view rn.cops.style_redundant_self_assignment.parser_eq.Val)> = []
+                    let l24_ = x.children
+                    let r25_ = y.children
+                    for i26_ in 0..std.num.min(l24_.len(), r25_.len()) { o22_.push((l24_[i26_], r25_[i26_])) }
+                    o22_
+                }) {
+                    let (p, q) = x20_
+                    if !(strict_eq(p, q)) {
+                        o21_ = false
+                        break
+                    }
+                }
+                o21_
+            })
+        }
+        (rn.cops.style_redundant_self_assignment.parser_eq.Val.Complex(x), rn.cops.style_redundant_self_assignment.parser_eq.Val.Complex(y)) => match (x, y) {
+            (rn.cops.style_redundant_self_assignment.parser_eq.Num.Int(_), rn.cops.style_redundant_self_assignment.parser_eq.Num.Int(_)) | (rn.cops.style_redundant_self_assignment.parser_eq.Num.Float(_), rn.cops.style_redundant_self_assignment.parser_eq.Num.Float(_)) | (rn.cops.style_redundant_self_assignment.parser_eq.Num.Rational(_, _), rn.cops.style_redundant_self_assignment.parser_eq.Num.Rational(_, _)) => x == y
+            _ => false
+        }
+        _ => a == b
+    }
+}
+
+/// Whether every node descendant of `v` (not `v`) is a basic literal, a
+/// pair or (under `IgnoreConstantBranches`) a constant.
+pub fn all_descendants(v: rn.cops.style_redundant_self_assignment.parser_eq.Val, constants: bool) -> bool {
+    match v {
+        rn.cops.style_redundant_self_assignment.parser_eq.Val.Node(p) => {
+            for c in p.children {
+                match c {
+                    rn.cops.style_redundant_self_assignment.parser_eq.Val.Node(n) => {
+                        if !((is_basic_literal(n.ty) || n.ty == "pair" || (n.ty == "const" && constants)) && all_descendants(c, constants)) { return false }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+/// The `<<~` heredocs in `n`, in source order.
+pub fn squiggly_heredocs(n: prism.Node) -> Vec<prism.Node> {
+    let h = H_squiggly_heredocs { out: [] }
+    h.visit(n)
+    h.out
+}
+
+/// rubocop-ast's `LITERALS`.
+pub fn is_literal(ty: str) -> bool {
+    is_basic_literal(ty) || match ty {
+        "dstr" | "xstr" | "dsym" | "array" | "hash" | "irange" | "erange" | "regexp" => true
+        _ => false
+    }
+}
+
+/// rubocop-ast's `BASIC_LITERALS`.
+pub fn is_basic_literal(ty: str) -> bool {
+    match ty {
+        "str" | "int" | "float" | "sym" | "true" | "false" | "nil" | "complex" | "rational" | "regopt" => true
+        _ => false
+    }
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => false }) }
+
+pub fn set_eq_stale(st: rn.cops.util.parser_eq.ParserEq, fresh: rn.cops.util.parser_eq.ParserEq, v: [prism.Node]) -> bool needs { std.sys.Env } {
+    ({
+        let o7_ = false
+        for x6_ in v {
+            let h = x6_
+            if (st.sexp(h) != fresh.sexp(h)) {
+                o7_ = true
+                break
+            }
+        }
+        o7_
+    })
+}
+
+pub fn elsif_end_stmts_end(s: Option<prism.StatementsNode>) -> Option<u64> {
+    (match (match s { .Some(x18_) if (match x18_ { s => !s.body().is_empty() }) => Option.Some(x18_), _ => Option<prism.StatementsNode>.None }) { .Some(s) => Option.Some(s.location().end()), .None => Option<u64>.None })
+}
+
+pub fn forwarding_at_same(nodes: rn.cops.nodes.NodeIndex, a: prism.Node, b: u32) -> bool {
+    let (a, b) = (a.location(), nodes.node(b).location())
+    (a.start().to_u32(), a.end().to_u32()) == (b.start().to_u32(), b.end().to_u32())
+}
+
+pub struct H_squiggly_heredocs {
+    out: Vec<prism.Node>
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn H_squiggly_heredocs.visit(mut self_: H_squiggly_heredocs, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn H_squiggly_heredocs.visit_direct(mut self_: H_squiggly_heredocs, node: prism.Node) {
+    match node.kind() {
+        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
+        .InterpolatedStringNode => self_.visit_interpolated_string_node(rs.opt.unwrap(node.as_interpolated_string_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn H_squiggly_heredocs.visit_below(mut self_: H_squiggly_heredocs, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn H_squiggly_heredocs.visit_string_node(mut self_: H_squiggly_heredocs, node: prism.StringNode) {
+    if (match node.opening_loc() { .Some(l) => l.as_slice().starts_with(b"<<~"), .None => false }) { self_.out.push(node.as_node()) }
+}
+
+pub fn H_squiggly_heredocs.visit_interpolated_string_node(mut self_: H_squiggly_heredocs, node: prism.InterpolatedStringNode) {
+    if (match node.opening_loc() { .Some(l) => l.as_slice().starts_with(b"<<~"), .None => false }) { self_.out.push(node.as_node()) }
+    self_.visit_below(node.as_node())
+}

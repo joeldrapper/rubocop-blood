@@ -1,0 +1,546 @@
+namespace rn.cops.style_dig_chain
+
+pub const COP_NAME: str = "Style/DigChain"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleDigChain), notes: "0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config), difftest -a/-A on rails/mastodon/discourse and -A on the rubocop specs, and comment-relocation fixtures for ~100 parent shapes under -a/-A (no options)" }
+
+@derive(Copy)
+pub struct DigChain {
+
+}
+
+@derive(Copy)
+pub struct Config {
+
+}
+
+pub fn DigChain.name(self_: DigChain) -> str from {} { COP_NAME }
+
+pub fn DigChain.configure(self_: DigChain, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // The cop reads no parameters; `Severity`, `AutoCorrect` and `Safe`
+    // are applied by the runner.
+    .Ok(rn.cops.ConfiguredCop.StyleDigChain(Box.new(Config {})))
+}
+
+pub fn DigChain.native_autocorrect(self_: DigChain) -> bool { true }
+
+pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let comments = ({
+        let o1_: Vec<(u64, u64, u64)> = []
+        for c in file.parse.comments() {
+            let x0_ = ({
+                let loc = c.location()
+                let (b, e) = (loc.start(), loc.end())
+                (rn.cops.util.line0(file.source, b), b, e)
+            })
+            o1_.push(x0_)
+        }
+        o1_
+    })
+    let (v, v_cx) = (Checker { comments, id: 0, ignored: Set.new(), offenses: [] }, CheckerCx { file, nodes: file.nodes() })
+    for (id, call) in file.nodes().calls() {
+        v.id = id
+        v.on_send(v_cx, call)
+    }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+    nodes: view rn.cops.nodes.NodeIndex
+}
+
+pub struct Checker {
+    /// Every comment: (0-based line, begin, end).
+    comments: Vec<(u64, u64, u64)>
+    /// The call being checked.
+    id: u32
+    /// `ignore_node`: calls by the start of their selector.
+    ignored: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn start(loc: prism.Location) -> u64 { loc.start() }
+
+/// The call's arguments as Parser has them (a `&blk` last).
+pub fn parser_args(call: prism.CallNode) -> Vec<prism.Node> {
+    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o3_: Vec<prism.Node> = []
+        for x2_ in a.arguments().iter() { o3_.push(x2_) }
+        o3_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    if call.block() is .Some(b) && b.as_block_argument_node().is_some() { args.push(b) }
+    args
+}
+
+/// `dig?`: `(call _ :dig !{hash block_pass}+)` on the call's Parser `send`.
+pub fn is_dig(call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"dig" { return false }
+    let args = parser_args(call)
+    !args.is_empty() && args.all({ a => ({
+        a.as_hash_node().is_none() && a.as_keyword_hash_node().is_none() && a.as_block_argument_node().is_none()
+    }) })
+}
+
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
+    let .Some(selector) = node.message_loc() else { return }
+    if self_.ignored.contains(start(selector)) { return }
+    if node.call_operator_loc().is_none() || !is_dig(node) { return }
+    // `inspect_chain`.
+    let arguments = parser_args(node)
+    let (node_begin, end) = rn.cops.util.shapes.send_range(node)
+    let begin = Option<u64>.None
+    let current = node.receiver()
+    while current is .Some(recv) {
+        let .Some(call) = recv.as_call_node() else { break }
+        // A receiver with a literal block is a Parser `block`.
+        if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) || !is_dig(call) { break }
+        let .Some(sel) = call.message_loc() else { break }
+        begin = Option.Some(start(sel))
+        let args = parser_args(call)
+        for a in arguments { args.push(a) }
+        arguments = move args
+        self_.ignored.insert(start(sel))
+        current = call.receiver()
+    }
+    // `invalid_arguments?`.
+    if ({
+        let o7_: Option<u64> = .None
+        let i8_: u64 = 0
+        for x6_ in arguments {
+            let a = x6_
+            if (a.as_forwarding_arguments_node().is_some()) {
+                o7_ = .Some(i8_)
+                break
+            }
+            i8_ += 1
+        }
+        o7_
+    }) is .Some(i) && i < arguments.len() - 1 { return }
+    let .Some(begin) = begin else { return }
+    let src = self__cx.file.source
+    let joined = rs.seq.join(({
+        let o10_: Vec<str> = []
+        for a in arguments {
+            let x9_ = ({
+                let loc = a.location()
+                src.text(loc.start(), loc.end()).clone()
+            })
+            o10_.push(x9_)
+        }
+        o10_
+    }), ", ")
+    let replacement = "dig(${joined})"
+    let message = "Use `${replacement}` instead of chaining."
+    let c = rn.corrector.Corrector.new(src.raw.len())
+    let built = rs.run({ () -> Result<(), rn.corrector.CorrectorError> =>
+        (match c.replace(begin, end, std.bytes.of_str(replacement.clone())) { .Ok(t11_) => t11_, .Err(e_) => return .Err(e_) })
+        let first = rn.cops.util.line0(src, node_begin)
+        let last = match self_.end_line(self__cx, node) {
+            End.Empty => first
+            End.At(byte) => rn.cops.util.line0(src, byte)
+            End.NodeLast => rn.cops.util.line0(src, end)
+        }
+        let v14_ = self_.comments
+        for i13_ in 0..v14_.len() {
+            let (line, b, e) = v14_[v14_.len() - 1 - i13_]
+            if line < first || line >= last || b >= end { continue }
+            let text = std.bytes.of_str(src.text(b, e).clone())
+            text.push('\n')
+            (match c.insert_before(node_begin, end, text) { .Ok(t12_) => t12_, .Err(e_) => return .Err(e_) })
+        }
+        Result.Ok(())
+    })
+    if built.is_err() { c = rn.corrector.Corrector.new(src.raw.len()) }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: true, corrector: Option.Some(move c), visited_at: Option.Some(node_begin), ..rn.offense.Offense.default() })
+}
+
+/// `find_end_line(node)` for the outer send (see the module docs).
+pub fn Checker.end_line(self_: Checker, self__cx: CheckerCx, node: prism.CallNode) -> End {
+    if (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(block) {
+        // `(block send args body)`: `args` has a location when written.
+        return match block.parameters() {
+            .Some(p) if p.as_block_parameters_node().is_some() => End.At(start(p.location()))
+            _ => End.At(start(block.closing_loc()))
+        }
+    }
+    let loc = node.location()
+    let n = (loc.start(), loc.end())
+    // The nearest ancestor ruby-prism's visitor entered (reached
+    // through `Visit::visit`, not a typed field) that is not a wrapper.
+    // A call reached through a typed field (`MatchWriteNode#call`, an
+    // `=~`) is never a `dig`.
+    let nodes = self__cx.nodes
+    let parent = ({
+        let o16_: Option<prism.Node> = .None
+        for q17_ in nodes.ancestors(self_.id) {
+            let a = q17_
+            if !(nodes.entered(a)) { continue }
+            let a = q17_
+            let x15_ = nodes.node(a)
+            let p = x15_
+            if (({
+                p.as_statements_node().is_none() && p.as_arguments_node().is_none() && p.as_else_node().is_none()
+            })) {
+                o16_ = .Some(x15_)
+                break
+            }
+        }
+        o16_
+    })
+    match parent {
+        .Some(p) => parent_end(p, n)
+        .None => End.NodeLast
+    }
+}
+
+/// Where `find_end_line` lands, as a byte on that line.
+@derive(Copy)
+pub enum End {
+    /// A line not after the send's first line: no comment is in range.
+    Empty
+    At(u64)
+    /// No parent: the send's last line.
+    NodeLast
+}
+
+pub fn is_(node: prism.Node, n: (u64, u64)) -> bool {
+    let loc = node.location()
+    node.as_call_node().is_some() && loc.start() == n.0 && loc.end() == n.1
+}
+
+/// The node's position in a body of statements.
+pub enum Slot {
+    /// Followed by a statement starting at this byte.
+    Next(u64)
+    /// The last of two or more statements.
+    Last
+    /// The only statement.
+    Only
+}
+
+pub fn slot(stmts: Option<prism.StatementsNode>, n: (u64, u64)) -> Option<Slot> {
+    let body: Vec<prism.Node> = ({
+        let o19_: Vec<prism.Node> = []
+        for x18_ in (match stmts { .Some(t20_) => t20_, .None => return .None }).body().iter() { o19_.push(x18_) }
+        o19_
+    })
+    let i = (match ({
+        let o23_: Option<u64> = .None
+        let i24_: u64 = 0
+        for x22_ in body {
+            let s = x22_
+            if (is_(s, n)) {
+                o23_ = .Some(i24_)
+                break
+            }
+            i24_ += 1
+        }
+        o23_
+    }) { .Some(t21_) => t21_, .None => return .None })
+    .Some(if rs.seq.get(body, i + 1) is .Some(next) { Slot.Next(start(next.location())) } else if body.len() == 1 { Slot.Only } else { Slot.Last })
+}
+
+/// Where a body (Parser: `nil`, its statement or a `begin`) starts.
+pub fn body_start(stmts: Option<prism.StatementsNode>) -> Option<u64> {
+    (match (match stmts { .Some(t25_) => t25_, .None => return .None }).body().first() { .Some(s) => Option.Some(start(s.location())), .None => Option<u64>.None })
+}
+
+/// A body's end for a node in it: the next statement, `only` when it is
+/// the sole statement, `last` when it ends a `begin` of several.
+pub fn in_body(stmts: Option<prism.StatementsNode>, n: (u64, u64), only: End, last: End) -> Option<End> {
+    .Some(match (match slot(stmts, n) { .Some(t26_) => t26_, .None => return .None }) {
+        Slot.Next(b) => End.At(b)
+        Slot.Only => only
+        Slot.Last => last
+    })
+}
+
+pub fn at_opt(loc: Option<prism.Location>) -> End {
+    (match loc { .Some(l) => End.At(start(l)), .None => End.Empty })
+}
+
+/// The next of `items` after the node, else `end`.
+pub fn in_list(items: [prism.Node], n: (u64, u64), end: End) -> Option<End> {
+    let i = (match ({
+        let o29_: Option<u64> = .None
+        let i30_: u64 = 0
+        for x28_ in items {
+            let a = x28_
+            if (is_(a, n)) {
+                o29_ = .Some(i30_)
+                break
+            }
+            i30_ += 1
+        }
+        o29_
+    }) { .Some(t27_) => t27_, .None => return .None })
+    .Some(match rs.seq.get(items, i + 1) {
+        .Some(next) => End.At(start(next.location()))
+        .None => end
+    })
+}
+
+/// A call's (or `super`'s, `yield`'s) Parser arguments.
+pub fn args_of(args: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Vec<prism.Node> {
+    let list: Vec<prism.Node> = ((match args { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o32_: Vec<prism.Node> = []
+        for x31_ in a.arguments().iter() { o32_.push(x31_) }
+        o32_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    if block is .Some(b) && b.as_block_argument_node().is_some() { list.push(b) }
+    list
+}
+
+pub fn parent_end(p: prism.Node, n: (u64, u64)) -> End { (parent_end_opt(p, n) ?? End.Empty) }
+
+pub fn parent_end_opt(p: prism.Node, n: (u64, u64)) -> Option<End> {
+    if p.as_program_node() is .Some(prog) {
+        return in_body(Option.Some(prog.statements()), n, End.NodeLast, End.Empty)
+    }
+    if p.as_call_node() is .Some(call) {
+        // RuboCop's builder does not emit `index`: `recv[...]` is a `send`
+        // of `:[]`/`:[]=` whose map has no `end`.
+        let index = (match call.opening_loc() { .Some(o) => o.as_slice() == b"[", .None => false })
+        let end = if index { End.Empty } else { at_opt(call.closing_loc()) }
+        if (match call.receiver() { .Some(r) => is_(r, n), .None => false }) { return .Some(end) }
+        return in_list(args_of(call.arguments(), call.block()), n, end)
+    }
+    if p.as_super_node() is .Some(s) {
+        return in_list(args_of(s.arguments(), s.block()), n, at_opt(s.rparen_loc()))
+    }
+    if p.as_yield_node() is .Some(y) {
+        return in_list(args_of(y.arguments(), Option<prism.Node>.None), n, at_opt(y.rparen_loc()))
+    }
+    if p.as_return_node() is .Some(r) {
+        return in_list(args_of(r.arguments(), Option<prism.Node>.None), n, End.Empty)
+    }
+    if p.as_next_node() is .Some(r) {
+        return in_list(args_of(r.arguments(), Option<prism.Node>.None), n, End.Empty)
+    }
+    if p.as_break_node() is .Some(r) {
+        return in_list(args_of(r.arguments(), Option<prism.Node>.None), n, End.Empty)
+    }
+    if p.as_defined_node() is .Some(d) { return .Some(at_opt(d.rparen_loc())) }
+    if p.as_array_node() is .Some(a) {
+        let items: Vec<prism.Node> = ({
+            let o34_: Vec<prism.Node> = []
+            for x33_ in a.elements().iter() { o34_.push(x33_) }
+            o34_
+        })
+        return in_list(items, n, at_opt(a.closing_loc()))
+    }
+    if p.as_and_node() is .Some(a) {
+        return .Some(if is_(a.left(), n) { End.At(start(a.right().location())) } else { End.Empty })
+    }
+    if p.as_or_node() is .Some(o) {
+        return .Some(if is_(o.left(), n) { End.At(start(o.right().location())) } else { End.Empty })
+    }
+    if p.as_assoc_node() is .Some(a) {
+        return .Some(if is_(a.key(), n) { End.At(start(a.value().location())) } else { End.Empty })
+    }
+    if p.as_rescue_modifier_node() is .Some(r) {
+        return .Some(if is_(r.expression(), n) { End.At(start(r.keyword_loc())) } else { End.Empty })
+    }
+    if p.as_range_node() is .Some(r) {
+        return .Some(match (r.left(), r.right()) {
+            (.Some(l), .Some(right)) if is_(l, n) => End.At(start(right.location()))
+            _ => End.Empty
+        })
+    }
+    if p.as_index_operator_write_node() is .Some(w) {
+        return index_target(w.receiver(), w.arguments(), w.block(), n)
+    }
+    if p.as_index_or_write_node() is .Some(w) {
+        return index_target(w.receiver(), w.arguments(), w.block(), n)
+    }
+    if p.as_index_and_write_node() is .Some(w) {
+        return index_target(w.receiver(), w.arguments(), w.block(), n)
+    }
+    if p.as_def_node() is .Some(d) {
+        let end = at_opt(d.end_keyword_loc())
+        return in_body((match d.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }), n, end, End.Empty)
+    }
+    if p.as_block_node() is .Some(b) {
+        let end = End.At(start(b.closing_loc()))
+        return in_body((match b.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }), n, end, End.Empty)
+    }
+    if p.as_lambda_node() is .Some(l) {
+        let end = End.At(start(l.closing_loc()))
+        return in_body((match l.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }), n, end, End.Empty)
+    }
+    if p.as_class_node() is .Some(c) {
+        let end = End.At(start(c.end_keyword_loc()))
+        if (match c.superclass() { .Some(s) => is_(s, n), .None => false }) {
+            return .Some(match c.body() {
+                .Some(b) => End.At(start(b.location()))
+                .None => end
+            })
+        }
+        return in_body((match c.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }), n, end, End.Empty)
+    }
+    if p.as_module_node() is .Some(m) {
+        let end = End.At(start(m.end_keyword_loc()))
+        return in_body((match m.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }), n, end, End.Empty)
+    }
+    if p.as_singleton_class_node() is .Some(s) {
+        let end = End.At(start(s.end_keyword_loc()))
+        if is_(s.expression(), n) {
+            return .Some(match s.body() {
+                .Some(b) => End.At(start(b.location()))
+                .None => end
+            })
+        }
+        return in_body((match s.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }), n, end, End.Empty)
+    }
+    if p.as_parentheses_node() is .Some(paren) {
+        let end = End.At(start(paren.closing_loc()))
+        let body = (match paren.body() { .Some(t35_) => t35_, .None => return .None })
+        if is_(body, n) { return .Some(end) }
+        return in_body(body.as_statements_node(), n, end, End.At(start(paren.closing_loc())))
+    }
+    if p.as_embedded_statements_node() is .Some(e) {
+        let end = End.At(start(e.closing_loc()))
+        return in_body(e.statements(), n, end, End.At(start(e.closing_loc())))
+    }
+    if p.as_if_node() is .Some(i) { return if_end(i, n) }
+    if p.as_unless_node() is .Some(u) {
+        let end = at_opt(u.end_keyword_loc())
+        let else_stmts = (match u.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None })
+        if is_(u.predicate(), n) {
+            return .Some((match body_start(else_stmts) { .Some(x36_) => End.At(x36_), .None => end }))
+        }
+        if in_body(u.statements(), n, at_opt(u.end_keyword_loc()), End.Empty) is .Some(e) { return .Some(e) }
+        let then_start = (match body_start(u.statements()) { .Some(x37_) => End.At(x37_), .None => end })
+        return in_body(else_stmts, n, then_start, End.Empty)
+    }
+    if p.as_while_node() is .Some(w) {
+        let end = at_opt(w.end_keyword_loc())
+        if is_(w.predicate(), n) {
+            return .Some((match body_start(w.statements()) { .Some(x38_) => End.At(x38_), .None => end }))
+        }
+        return in_body(w.statements(), n, at_opt(w.end_keyword_loc()), End.Empty)
+    }
+    if p.as_until_node() is .Some(w) {
+        let end = at_opt(w.end_keyword_loc())
+        if is_(w.predicate(), n) {
+            return .Some((match body_start(w.statements()) { .Some(x39_) => End.At(x39_), .None => end }))
+        }
+        return in_body(w.statements(), n, at_opt(w.end_keyword_loc()), End.Empty)
+    }
+    if p.as_for_node() is .Some(f) {
+        let end = End.At(start(f.end_keyword_loc()))
+        if is_(f.collection(), n) {
+            return .Some((match body_start(f.statements()) { .Some(x40_) => End.At(x40_), .None => end }))
+        }
+        return in_body(f.statements(), n, end, End.Empty)
+    }
+    if p.as_case_node() is .Some(c) {
+        let end = End.At(start(c.end_keyword_loc()))
+        if (match c.predicate() { .Some(s) => is_(s, n), .None => false }) {
+            return (match c.conditions().first() { .Some(w) => Option.Some(End.At(start(w.location()))), .None => Option<End>.None })
+        }
+        return in_body((match c.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None }), n, end, End.Empty)
+    }
+    if p.as_case_match_node() is .Some(c) {
+        let end = End.At(start(c.end_keyword_loc()))
+        if (match c.predicate() { .Some(s) => is_(s, n), .None => false }) {
+            return (match c.conditions().first() { .Some(w) => Option.Some(End.At(start(w.location()))), .None => Option<End>.None })
+        }
+        return in_body((match c.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None }), n, end, End.Empty)
+    }
+    if p.as_when_node() is .Some(w) {
+        let conds: Vec<prism.Node> = ({
+            let o42_: Vec<prism.Node> = []
+            for x41_ in w.conditions().iter() { o42_.push(x41_) }
+            o42_
+        })
+        let after = (match body_start(w.statements()) { .Some(x43_) => End.At(x43_), .None => End.Empty })
+        if in_list(conds, n, after) is .Some(e) { return .Some(e) }
+        return in_body(w.statements(), n, End.Empty, End.Empty)
+    }
+    if p.as_begin_node() is .Some(b) { return begin_end(b, n) }
+    // `BEGIN { }`/`END { }`: `(preexe body)`/`(postexe body)` end at `}`.
+    if p.as_pre_execution_node() is .Some(e) {
+        let end = End.At(start(e.closing_loc()))
+        return in_body(e.statements(), n, end, End.Empty)
+    }
+    if p.as_post_execution_node() is .Some(e) {
+        let end = End.At(start(e.closing_loc()))
+        return in_body(e.statements(), n, end, End.Empty)
+    }
+    // `(match_pattern value pattern)`, `(match_pattern_p value pattern)`.
+    if p.as_match_required_node() is .Some(m) {
+        return .Some(if is_(m.value(), n) { End.At(start(m.pattern().location())) } else { End.Empty })
+    }
+    if p.as_match_predicate_node() is .Some(m) {
+        return .Some(if is_(m.value(), n) { End.At(start(m.pattern().location())) } else { End.Empty })
+    }
+    .None
+}
+
+/// The receiver or an index of `recv[...] op= v`, whose Parser target is
+/// `(send recv :[] index...)` (no `loc.end`).
+pub fn index_target(recv: Option<prism.Node>, args: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, n: (u64, u64)) -> Option<End> {
+    if (match recv { .Some(r) => is_(r, n), .None => false }) { return .Some(End.Empty) }
+    in_list(args_of(args, (match block { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })), n, End.Empty)
+}
+
+/// An `if`, `elsif`, ternary or modifier `if`: `(if cond then else)`.
+pub fn if_end(i: prism.IfNode, n: (u64, u64)) -> Option<End> {
+    let keyword = i.if_keyword_loc()
+    let elsif = (match keyword { .Some(k) => k.as_slice() == b"elsif", .None => false })
+    // `elsif`, ternary and modifier forms have no `loc.end`.
+    let end = match (keyword, i.end_keyword_loc()) {
+        (.Some(_), .Some(e)) if !elsif => End.At(start(e))
+        _ => End.Empty
+    }
+    if is_(i.predicate(), n) {
+        return .Some(match body_start(i.statements()) {
+            .Some(b) => End.At(b)
+            .None => if_end_else_start(i, end)
+        })
+    }
+    if in_body(i.statements(), n, if_end_else_start(i, end), End.Empty) is .Some(e) { return .Some(e) }
+    let else_stmts = (match (match i.subsequent() { .Some(s) => s.as_else_node(), .None => Option<prism.ElseNode>.None }) { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None })
+    in_body(else_stmts, n, end, End.Empty)
+}
+
+/// `begin ... end` (Parser `kwbegin`), or the implicit `begin` of a body
+/// with `rescue`/`ensure` (whose clauses Prism's visitor enters without
+/// `visit_branch_node_enter`, so they are found from here).
+pub fn begin_end(b: prism.BeginNode, n: (u64, u64)) -> Option<End> {
+    let ensure = b.ensure_clause()
+    let (after, last) = if b.rescue_clause() is .Some(rescue) {
+        // `(rescue body resbody... else)`: a `resbody` starts at `rescue`.
+        (End.At(start(rescue.location())), End.Empty)
+    } else if ensure is .Some(ensure) {
+        // `(ensure body ensure_body)`.
+        ((match body_start(ensure.statements()) { .Some(x45_) => End.At(x45_), .None => End.Empty }), End.Empty)
+    } else {
+        // `(kwbegin stmts...)`: the statements are its children.
+        (at_opt(b.end_keyword_loc()), at_opt(b.end_keyword_loc()))
+    }
+    if in_body(b.statements(), n, after, last) is .Some(e) { return .Some(e) }
+    // A `resbody`'s body, the `else` body and the `ensure` body come last
+    // in nodes without `loc.end`.
+    let clause = b.rescue_clause()
+    while clause is .Some(r) {
+        if in_body(r.statements(), n, End.Empty, End.Empty) is .Some(e) { return .Some(e) }
+        clause = r.subsequent()
+    }
+    if in_body((match b.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None }), n, End.Empty, End.Empty) is .Some(e) { return .Some(e) }
+    in_body((match ensure { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None }), n, End.Empty, End.Empty)
+}
+
+pub fn if_end_else_start(i: prism.IfNode, end: End) -> End {
+    match i.subsequent() {
+        .Some(s) => match s.as_else_node() {
+            .Some(e) => (match body_start(e.statements()) { .Some(x44_) => End.At(x44_), .None => end })
+            .None => End.At(start(s.location()))
+        }
+        .None => end
+    }
+}

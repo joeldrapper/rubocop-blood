@@ -1,0 +1,234 @@
+namespace rn.cops.style_return_nil_in_predicate_method_definition
+
+pub const COP_NAME: str = "Style/ReturnNilInPredicateMethodDefinition"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleReturnNilInPredicateMethodDefinition), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (AllowedMethods, AllowedPatterns), 13 corpus dirs, real-world and spec difftests, AllowedMethods/AllowedPatterns/deprecated IgnoredMethods/ExcludedMethods/IgnoredPatterns (string, regexp, symbol, scalar, nil entries)/SafeAutoCorrect variants on the default repos and edge cases (return in &&/and/ternary/args/blocks/numblock/itblock/lambdas/nested defs, return(nil), rescue/ensure/kwbegin bodies, elsif/unless/ternary/parenthesised branches, endless defs, heredocs, CRLF, Latin-1/Shift_JIS names vs allow lists, Ruby 2.7/3.4); non-string/invalid patterns go to the bridge" }
+
+pub const MSG: str = "Return `false` instead of `nil` in predicate methods."
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct ReturnNilInPredicateMethodDefinition {
+
+}
+
+pub fn ReturnNilInPredicateMethodDefinition.name(self_: ReturnNilInPredicateMethodDefinition) -> str from {} { COP_NAME }
+
+pub fn ReturnNilInPredicateMethodDefinition.configure(self_: ReturnNilInPredicateMethodDefinition, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    .Ok(rn.cops.ConfiguredCop.StyleReturnNilInPredicateMethodDefinition(Box.new(Configured { allowed: (match rn.cops.mixins.allowed_methods.AllowedMethods.from_config(cop_config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) }), safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+}
+
+pub fn ReturnNilInPredicateMethodDefinition.native_autocorrect(self_: ReturnNilInPredicateMethodDefinition) -> bool { true }
+
+pub struct Configured {
+    allowed: rn.cops.mixins.allowed_methods.AllowedMethods
+    safe: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let (w, w_cx) = (Walker { safe: self_.safe, seen: Set.new(), offenses: [] }, WalkerCx { source: file.source, allowed: self_.allowed })
+    for (_, n) in file.nodes().of(prism.Kind.DefNode) { w.on_def(w_cx, rs.opt.unwrap(n.as_def_node())) }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    source: view rn.source.SourceFile
+    allowed: view rn.cops.mixins.allowed_methods.AllowedMethods
+}
+
+pub struct Walker {
+    safe: bool
+    /// `current_offense_locations`.
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A Parser node as `last_node_of_type` sees it.
+pub enum View {
+    /// A node that is not a Parser `begin`.
+    Single(prism.Node)
+    /// A Parser `begin`, with its last child.
+    Begin(Option<prism.Node>)
+}
+
+pub fn view_node(move node: prism.Node) -> View {
+    match node.as_parentheses_node() {
+        .Some(p) => View.Begin(match p.body() {
+            .None => Option<prism.Node>.None
+            .Some(b) => match b.as_statements_node() {
+                .Some(s) => ({
+                    let o2_: Option<prism.Node> = .None
+                    for x1_ in s.body().iter() { o2_ = .Some(x1_) }
+                    o2_
+                })
+                .None => Option.Some(b)
+            }
+        })
+        .None => View.Single(node)
+    }
+}
+
+/// The Parser node of a statements slot (`nil` when empty).
+pub fn view_slot(tree: prism.Tree, stmts: Option<prism.StatementsNode>) -> Option<View> {
+    let .Some(stmts) = stmts else { return .None }
+    let body = stmts.body()
+    let len = body.len()
+    if len == 0 { return .None }
+    let last = body.at(len - 1).index()
+    let node = tree.at(last)
+    .Some(if len == 1 { view_node(move node) } else { View.Begin(.Some(node)) })
+}
+
+pub fn is_if(n: prism.Node) -> bool { n.as_if_node().is_some() || n.as_unless_node().is_some() }
+
+pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, replacement: str) {
+    if !self_.seen.insert((begin, end)) { return }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })], correction_safe: self_.safe, ..rn.offense.Offense.default() })
+}
+
+/// `handle_implicit_return_values`: `last_node_of_type(node, :if)` and
+/// `last_node_of_type(node, :nil)` are both the node itself, or the last
+/// child of a Parser `begin`.
+pub fn Walker.implicit(mut self_: Walker, self__cx: WalkerCx, move view_: Option<View>) {
+    let n = match view_ {
+        .Some(View.Single(n) | View.Begin(.Some(n))) => n
+        _ => return
+    }
+    if is_if(n) { self_.handle_if(self__cx, n) } else if n.as_nil_node().is_some() {
+        let l = n.location()
+        self_.add(self__cx, l.start(), l.end(), "false")
+    }
+}
+
+/// `handle_if`: both branches (`unless` swaps them; both are handled).
+pub fn Walker.handle_if(mut self_: Walker, self__cx: WalkerCx, n: prism.Node) {
+    if n.as_if_node() is .Some(i) {
+        self_.implicit(self__cx, view_slot(n.t, i.statements()))
+        match i.subsequent() {
+            .None => {}
+            .Some(s) => match s.as_else_node() {
+                .Some(e) => self_.implicit(self__cx, view_slot(n.t, e.statements()))
+                .None => self_.implicit(self__cx, Option.Some(View.Single(s)))
+            }
+        }
+    } else if n.as_unless_node() is .Some(u) {
+        self_.implicit(self__cx, view_slot(n.t, u.statements()))
+        if u.else_clause() is .Some(e) { self_.implicit(self__cx, view_slot(n.t, e.statements())) }
+    }
+}
+
+pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) needs { rx.Cache } {
+    // Parser's buffer is UTF-8: a name in a Latin-1/Shift_JIS file is
+    // compared with `AllowedMethods`/`AllowedPatterns` re-encoded.
+    let name = self__cx.source.decode_bytes(node.name().as_slice())
+    if !name.ends_with("?") || self__cx.allowed.allowed(name) { return }
+    let .Some(body) = node.body() else { return }
+    // The Parser body: a single statement is the body itself, which
+    // `each_descendant` skips.
+    let single = match body.as_statements_node() {
+        .Some(s) if s.body().len() == 1 => s.body().first()
+        .Some(_) => Option<prism.Node>.None
+        .None => node.body()
+    }
+    let excluded = (match (match single { .Some(x6_) if (match x6_ { n => n.as_return_node().is_some() }) => Option.Some(x6_), _ => Option<prism.Node>.None }) { .Some(n) => Option.Some(n.location().start()), .None => Option<u64>.None })
+    let rs: Returns = Returns { excluded, parens: Set.new(), found: [] }
+    rs.visit(body)
+    for (b, e, parens) in rs.found {
+        self_.add(self__cx, b, e, if parens { "(return false)" } else { "return false" })
+    }
+    let view_ = match body.as_statements_node() {
+        .Some(s) => view_slot(body.t, Option.Some(s))
+        .None if body.as_begin_node().is_some() => Option<View>.None
+        .None => Option.Some(view_node(body))
+    }
+    self_.implicit(self__cx, move view_)
+}
+
+/// Collects the `return_nil?` descendants of a body.
+pub struct Returns {
+    excluded: Option<u64>
+    /// Starts of returns whose Parser parent is `&&`/`||` or a ternary.
+    parens: Set<u64>
+    found: Vec<(u64, u64, bool)>
+}
+
+pub fn Returns.mark(mut self_: Returns, n: Option<prism.Node>) {
+    if n is .Some(n) && n.as_return_node().is_some() { let _ = self_.parens.insert(n.location().start()) }
+}
+
+pub fn Returns.mark_single(mut self_: Returns, s: Option<prism.StatementsNode>) {
+    if s is .Some(s) && s.body().len() == 1 { self_.mark(s.body().first()) }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Returns.visit(mut self_: Returns, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Returns.visit_direct(mut self_: Returns, node: prism.Node) {
+    match node.kind() {
+        .AndNode => self_.visit_and_node(rs.opt.unwrap(node.as_and_node()))
+        .OrNode => self_.visit_or_node(rs.opt.unwrap(node.as_or_node()))
+        .IfNode => self_.visit_if_node(rs.opt.unwrap(node.as_if_node()))
+        .ReturnNode => self_.visit_return_node(rs.opt.unwrap(node.as_return_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Returns.visit_below(mut self_: Returns, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Returns.visit_and_node(mut self_: Returns, node: prism.AndNode) {
+    if node.operator_loc().as_slice() == b"&&" {
+        self_.mark(Option.Some(node.left()))
+        self_.mark(Option.Some(node.right()))
+    }
+    self_.visit_below(node.as_node())
+}
+
+pub fn Returns.visit_or_node(mut self_: Returns, node: prism.OrNode) {
+    if node.operator_loc().as_slice() == b"||" {
+        self_.mark(Option.Some(node.left()))
+        self_.mark(Option.Some(node.right()))
+    }
+    self_.visit_below(node.as_node())
+}
+
+pub fn Returns.visit_if_node(mut self_: Returns, node: prism.IfNode) {
+    if node.if_keyword_loc().is_none() {
+        self_.mark(Option.Some(node.predicate()))
+        self_.mark_single(node.statements())
+        if (match node.subsequent() { .Some(s) => s.as_else_node(), .None => Option<prism.ElseNode>.None }) is .Some(e) { self_.mark_single(e.statements()) }
+    }
+    self_.visit_below(node.as_node())
+}
+
+pub fn Returns.visit_return_node(mut self_: Returns, node: prism.ReturnNode) {
+    let l = node.location()
+    let start = l.start()
+    if self_.excluded != Option.Some(start) {
+        let nil = match node.arguments() {
+            .None => true
+            .Some(a) => {
+                let args = a.arguments()
+                args.len() == 1 && rs.opt.unwrap(args.first()).as_nil_node().is_some()
+            }
+        }
+        if nil {
+            let parens = self_.parens.contains(start)
+            self_.found.push((start, l.end(), parens))
+        }
+    }
+    self_.visit_below(node.as_node())
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }

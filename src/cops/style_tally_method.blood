@@ -1,0 +1,210 @@
+namespace rn.cops.style_tally_method
+
+pub const COP_NAME: str = "Style/TallyMethod"
+
+pub const MSG_EACH_WITH_OBJECT: str = "Use `tally` instead of `each_with_object`."
+
+pub const MSG_GROUP_BY: str = "Use `tally` instead of `group_by` and `transform_values`."
+
+pub const COUNTING_METHODS: [[u8]; 3] = [b"count", b"size", b"length"]
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleTallyMethod), notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest --only), -a/-A corpus and spec mini corpus, fixtures (~110 shapes) at TargetRubyVersion 2.6/2.7/3.3/3.4 for each_with_object/group_by forms, csend, ::Hash, int spellings, numblock/itblock, procarg/mlhs/locals/rest params, heredocs, CRLF, iso-8859-1, directives, Safe: true -a" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct TallyMethod {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    /// Target Ruby >= 3.4: `it` makes an `itblock`.
+    ruby34: bool
+    /// parser_whitequark: spaced signs fold into numeric literals.
+    whitequark: bool
+}
+
+pub fn TallyMethod.name(self_: TallyMethod) -> str from {} { COP_NAME }
+
+pub fn TallyMethod.configure(self_: TallyMethod, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleTallyMethod(Box.new(Configured { ruby34: config.it_block(), whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+pub fn TallyMethod.native_autocorrect(self_: TallyMethod) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), self_.ruby34, self_.whitequark) }
+
+pub fn check(nodes: rn.cops.nodes.NodeIndex, ruby34: bool, whitequark: bool) -> Vec<rn.offense.Offense> {
+    let v = Checker { ruby34, whitequark, offenses: [] }
+    for (_, node) in nodes.calls() { v.on_call(node) }
+    v.offenses
+}
+
+pub struct Checker {
+    ruby34: bool
+    whitequark: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Parser's flavour of a Prism block, from its parameters.
+pub enum Params {
+    /// A `block` whose `args` are exactly these plain `arg` names.
+    Args(Vec<[u8]>)
+    /// A `numblock` with this highest parameter.
+    Num(u8)
+    /// An `itblock`.
+    It
+    /// Anything else (other `args` children, or `it` before Ruby 3.4).
+    Other
+}
+
+/// `(int want)`; `whitequark` folds a spaced sign into the literal.
+pub fn int_is(node: prism.Node, want: u32, whitequark: bool) -> bool {
+    let negate: bool = false
+    let folded = (match (match node.as_call_node() { .Some(x0_) if (match x0_ { _ => whitequark }) => Option.Some(x0_), _ => Option<prism.CallNode>.None }) { .Some(sign) => ({
+        negate = sign.name().as_slice() == b"-@"
+        rn.cops.util.parser_eq.signed_numeric(sign)
+    }), .None => Option<prism.Node>.None })
+    let .Some(i) = (folded ?? node).as_integer_node() else { return false }
+    let value = i.value()
+    let (neg, digits) = value.to_u32_digits()
+    let neg = neg != negate
+    let digits = digits.to_vec()
+    while rs.seq.last(digits) == Option.Some(0) { let _ = digits.try_pop() }
+    if want == 0 { digits.is_empty() } else { !neg && digits == [want] }
+}
+
+pub fn lvar_name(node: prism.Node) -> Option<[u8]> {
+    (match node.as_local_variable_read_node() { .Some(l) => Option.Some(l.name().as_slice()), .None => Option<[u8]>.None })
+}
+
+pub fn sym_is(node: prism.Node, names: [[u8]]) -> bool {
+    (match node.as_symbol_node() { .Some(s) => rs.seq.contains(names, s.unescaped()), .None => false })
+}
+
+/// The call's only Parser argument is `(block_pass (sym name))`.
+pub fn block_pass_sym(call: prism.CallNode, names: [[u8]]) -> bool {
+    call.arguments().is_none() && (match (match (match call.block() { .Some(b) => b.as_block_argument_node(), .None => Option<prism.BlockArgumentNode>.None }) { .Some(b) => b.expression(), .None => Option<prism.Node>.None }) { .Some(e) => sym_is(e, names), .None => false })
+}
+
+/// The block's body when it is a single statement.
+pub fn single_body(block: prism.BlockNode) -> Option<prism.Node> {
+    let stmts = (match (match block.body() { .Some(t2_) => t2_, .None => return .None }).as_statements_node() { .Some(t1_) => t1_, .None => return .None })
+    let body = stmts.body()
+    if body.len() != 1 { return .None }
+    body.first()
+}
+
+pub fn Checker.params(self_: Checker, block: prism.BlockNode) -> Params {
+    let .Some(p) = block.parameters() else { return Params.Args([]) }
+    if p.as_numbered_parameters_node() is .Some(n) { return Params.Num(n.maximum()) }
+    if p.as_it_parameters_node().is_some() {
+        return if self_.ruby34 { Params.It } else { Params.Args([]) }
+    }
+    let .Some(bp) = p.as_block_parameters_node() else { return Params.Other }
+    if bp.locals().first().is_some() { return Params.Other }
+    let .Some(ps) = bp.parameters() else { return Params.Args([]) }
+    let rest_ok = (match ps.rest() { .Some(r) => r.as_implicit_rest_node().is_some(), .None => true })
+    if !rest_ok || ps.optionals().first().is_some() || ps.posts().first().is_some() || ps.keywords().first().is_some() || ps.keyword_rest().is_some() || ps.block().is_some() { return Params.Other }
+    let names: Vec<[u8]> = []
+    for r in ps.requireds().iter() {
+        match r.as_required_parameter_node() {
+            .Some(r) => names.push(r.name().as_slice())
+            .None => return Params.Other
+        }
+    }
+    Params.Args(move names)
+}
+
+/// `(block (call _ :group_by) (args (arg _x)) (lvar _x))`, the
+/// `numblock` with `_1`, or the `itblock` with `it`: an argument-less
+/// `group_by` with an identity literal block.
+pub fn Checker.identity_group_by(self_: Checker, call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"group_by" || call.arguments().is_some() { return false }
+    let .Some(block) = (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) else { return false }
+    let .Some(body) = single_body(block) else { return false }
+    let params = self_.params(block)
+    match params {
+        Params.Args(names) => names.len() == 1 && (lvar_name(body) is .Some(n) && n == names[0])
+        Params.Num(1) => lvar_name(body) == Option.Some(b"_1")
+        Params.It => body.as_it_local_variable_read_node().is_some()
+        _ => false
+    }
+}
+
+/// `(call _ :group_by (block_pass (sym :itself)))`.
+pub fn Checker.itself_group_by(call: prism.CallNode) -> bool {
+    call.name().as_slice() == b"group_by" && block_pass_sym(call, [b"itself"])
+}
+
+pub fn Checker.on_call(mut self_: Checker, call: prism.CallNode) {
+    match call.name().as_slice() {
+        k3_ if k3_ == b"each_with_object" => self_.check_each_with_object(call)
+        k4_ if k4_ == b"transform_values" => self_.check_transform_values(call)
+        _ => {}
+    }
+}
+
+pub fn Checker.check_each_with_object(mut self_: Checker, call: prism.CallNode) {
+    let .Some(block) = (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) else { return }
+    if !hash_new_zero_arg(call, self_.whitequark) { return }
+    let .Some(body) = single_body(block) else { return }
+    let (elem, hash): ([u8], [u8]) = match self_.params(block) {
+        Params.Args(names) if names.len() == 2 => (names[0], names[1])
+        Params.Num(2) => (b"_1", b"_2")
+        _ => return
+    }
+    let .Some(w) = body.as_index_operator_write_node() else { return }
+    if w.is_safe_navigation() || w.binary_operator().as_slice() != b"+" || w.block().is_some() || !int_is(w.value(), 1, self_.whitequark) || (match w.receiver() { .Some(x5_) => lvar_name(x5_), .None => Option<[u8]>.None }) != Option.Some(hash) { return }
+    let .Some(args) = w.arguments() else { return }
+    let args = args.arguments()
+    if args.len() != 1 || lvar_name(rs.opt.unwrap(args.first())) != Option.Some(elem) { return }
+    self_.add(call, call, MSG_EACH_WITH_OBJECT)
+}
+
+pub fn Checker.check_transform_values(mut self_: Checker, call: prism.CallNode) {
+    let .Some(recv) = (match call.receiver() { .Some(r) => r.as_call_node(), .None => Option<prism.CallNode>.None }) else { return }
+    if block_pass_sym(call, COUNTING_METHODS) {
+        if Checker.itself_group_by(recv) || self_.identity_group_by(recv) { self_.add(recv, call, MSG_GROUP_BY) }
+        return
+    }
+    if call.arguments().is_some() { return }
+    let .Some(block) = (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) else { return }
+    if !(Checker.itself_group_by(recv) || self_.identity_group_by(recv)) { return }
+    let .Some(body) = single_body(block) else { return }
+    let .Some(count) = body.as_call_node() else { return }
+    if count.is_safe_navigation() || !rs.seq.contains(COUNTING_METHODS, count.name().as_slice()) || count.arguments().is_some() || count.block().is_some() { return }
+    let .Some(v) = count.receiver() else { return }
+    let params = self_.params(block)
+    let ok = match params {
+        Params.Args(names) => names.len() == 1 && (lvar_name(v) is .Some(n) && n == names[0])
+        Params.Num(1) => lvar_name(v) == Option.Some(b"_1")
+        Params.It => v.as_it_local_variable_read_node().is_some()
+        _ => false
+    }
+    if ok { self_.add(recv, call, MSG_GROUP_BY) }
+}
+
+/// The offense on `start`'s selector; the correction replaces from there
+/// to the end of `end` (a Prism call spans its block, as the Parser
+/// `block` or block-pass `send` upstream ends at).
+pub fn Checker.add(mut self_: Checker, start: prism.CallNode, end: prism.CallNode, msg: str) {
+    let .Some(sel) = start.message_loc() else { return }
+    let begin = sel.start()
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: msg.clone(), begin, end: sel.end(), correctable: true, edits: [(rn.offense.Edit { begin, end: end.location().end(), replacement: b"tally".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+/// The call's only Parser argument is `(send (const {nil? cbase} :Hash) :new
+/// (int 0))`.
+pub fn hash_new_zero_arg(call: prism.CallNode, whitequark: bool) -> bool {
+    let .Some(args) = call.arguments() else { return false }
+    let args = args.arguments()
+    if args.len() != 1 { return false }
+    let .Some(new) = rs.opt.unwrap(args.first()).as_call_node() else { return false }
+    if new.name().as_slice() != b"new" || new.is_safe_navigation() || new.block().is_some() { return false }
+    if !(match new.receiver() { .Some(r) => rn.cops.util.shapes.is_global_const(r, [b"Hash"]), .None => false }) { return false }
+    let .Some(nargs) = new.arguments() else { return false }
+    let nargs = nargs.arguments()
+    nargs.len() == 1 && int_is(rs.opt.unwrap(nargs.first()), 0, whitequark)
+}

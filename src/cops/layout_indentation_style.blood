@@ -1,0 +1,323 @@
+namespace rn.cops.layout_indentation_style
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutIndentationStyle), status: rn.cops.Status.Verified, notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, -a/-A on the repos (spaces default and tabs IndentationWidth 4) and the spec mini corpus; EnforcedStyle spaces/tabs on rails/discourse/mastodon (also tabs at TargetRubyVersion 3.4); IndentationWidth and Layout/IndentationWidth Width 0/1/2/4/8, precedence, false/nil fallback; edge files (mixed tabs/spaces, strings, heredocs, xstr, dsym, %W, =begin, __END__, CRLF, lone CR, BOM, Latin-1, Shift_JIS, binary, directives, &., numblock/it) at 2.7 and 3.4 with -a/-A. Widths upstream's corrector raises on (negative, 0 with tabs, NaN/Inf floats, strings, true, symbols, arrays, hashes) reproduce its exception natively; floats are truncated as String#* does. Integers above 1e6, bignums and floats outside 1e-3..1e6 (besides 0/NaN/Inf) go to the bridge" }
+
+pub const COP_NAME: str = "Layout/IndentationStyle"
+
+@derive(Copy)
+pub struct IndentationStyle {
+
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    Spaces
+    Tabs
+}
+
+pub struct Configured {
+    style: Style
+    /// `configured_indentation_width`.
+    width: Width
+}
+
+/// `configured_indentation_width`, as far as the corrector's arithmetic
+/// cares.
+pub enum Width {
+    Int(i64)
+    Float(f64)
+    /// Anything else truthy: `' ' * w` and `n / w` raise `TypeError`.
+    Other { class: str, coerced: str }
+}
+
+pub fn IndentationStyle.name(self_: IndentationStyle) -> str from {} { COP_NAME }
+
+pub fn IndentationStyle.configure(self_: IndentationStyle, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.str("EnforcedStyle") {
+        .Some("spaces") => Style.Spaces
+        .Some("tabs") => Style.Tabs
+        other => return .Err("unsupported EnforcedStyle ${rs.debug_any(other)}")
+    }
+    let width = (match configured_indentation_width(cop_config, config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    .Ok(rn.cops.ConfiguredCop.LayoutIndentationStyle(Box.new(Configured { style, width })))
+}
+
+pub fn IndentationStyle.native_autocorrect(self_: IndentationStyle) -> bool { true }
+
+/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
+///
+/// Widths whose arithmetic would need huge strings or Ruby's float
+/// formatting in an error message (`float 1e+30 out of range of integer`)
+/// run in the bridge.
+pub fn configured_indentation_width(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<Width, str> {
+    if cop_config.get("IndentationWidth") is .Some(v) {
+        if width_of(v) is .Some(found) { return move found }
+    }
+    if config.for_cop("Layout/IndentationWidth") is .Some(c) {
+        if c.get("Width") is .Some(v) {
+            if width_of(v) is .Some(found) { return move found }
+        }
+    }
+    .Ok(Width.Int(2))
+}
+
+/// The width a configured value stands for; `nil` and `false` fall through.
+pub fn width_of(v: rn.config.value.Value) -> Option<Result<Width, str>> {
+    .Some(match v {
+        rn.config.value.Value.Nil | rn.config.value.Value.Bool(false) => return .None
+        rn.config.value.Value.Int(i) if i <= 1_000_000 => .Ok(Width.Int(i))
+        rn.config.value.Value.Float(f) => if f.is_nan() || f.is_infinite() || f == 0.0 || (f.abs() >= 1e-3 && f.abs() <= MAX_configured_indentation_width) { .Ok(Width.Float(f)) } else { .Err("unsupported indentation width ${v.to_s()}") }
+        rn.config.value.Value.Bool(true) => configured_indentation_width_other("true", "true".clone())
+        rn.config.value.Value.Sym(_) => configured_indentation_width_other("Symbol", v.inspect())
+        rn.config.value.Value.Str(_) => configured_indentation_width_other("String", "String".clone())
+        rn.config.value.Value.Regexp(_) => configured_indentation_width_other("Regexp", "Regexp".clone())
+        rn.config.value.Value.Array(_) => configured_indentation_width_other("Array", "Array".clone())
+        rn.config.value.Value.Hash(_) => configured_indentation_width_other("Hash", "Hash".clone())
+        other => .Err("unsupported indentation width ${other.to_s()}")
+    })
+}
+
+/// `Float` to `long` as `String#*` converts its argument (`NUM2LONG`),
+/// for floats [`configured_indentation_width`] keeps in range.
+pub fn float_to_long(f: f64) -> Result<i64, (str, str)> {
+    if f.is_nan() { .Err(("RangeError", "float NaN out of range of integer")) } else if f.is_infinite() {
+        let sign = if f < 0.0 { "-" } else { "" }
+        .Err(("RangeError", "float ${sign}Inf out of range of integer"))
+    } else { .Ok(f.trunc().to_i64()) }
+}
+
+/// `String#*`'s check of its (converted) count.
+pub fn repeat_count(n: i64) -> Result<u64, (str, str)> {
+    (match rs.num.to_u64(n) { .Ok(v6_) => Result<u64, (str, str)>.Ok(v6_), .Err(_u7_) => Result<u64, (str, str)>.Err(("ArgumentError", "negative argument".clone())) })
+}
+
+/// The correction of an offense's text (`autocorrect`), or the
+/// exception upstream's corrector raises.
+pub fn Configured.replacement(self_: Configured, text: [u8]) -> Result<Vec<u8>, (str, str)> {
+    if rs.seq.contains(text, '\t') {
+        // `autocorrect_lambda_for_tabs`: `' ' * configured_indentation_width`.
+        let n = match self_.width {
+            Width.Int(i) => (match repeat_count(i) { .Ok(t8_) => t8_, .Err(e_) => return .Err(e_) })
+            Width.Float(f) => (match repeat_count((match float_to_long(f) { .Ok(t10_) => t10_, .Err(e_) => return .Err(e_) })) { .Ok(t9_) => t9_, .Err(e_) => return .Err(e_) })
+            Width.Other { class, .. } => {
+                return .Err(("TypeError", "no implicit conversion of ${class} into Integer"))
+            }
+        }
+        let out = Vec.with_capacity(text.len() * std.num.max(n, 1))
+        for b in text {
+            if b == '\t' { rs.bytes.resize(mut out, out.len() + n, ' ') } else { out.push(b) }
+        }
+        .Ok(move out)
+    } else {
+        // `autocorrect_lambda_for_spaces`: the range is all spaces, so
+        // `"\t" * (match.size / configured_indentation_width)`.
+        let size = text.len()
+        let n = match self_.width {
+            Width.Int(0) => return .Err(("ZeroDivisionError", "divided by 0"))
+            Width.Int(i) => {
+                let (q, r) = (size.to_i64() / i, size.to_i64() % i)
+                if r != 0 && (r < 0) != (i < 0) { q - 1 } else { q }
+            }
+            Width.Float(f) => (match float_to_long(size.to_f64() / f) { .Ok(t11_) => t11_, .Err(e_) => return .Err(e_) })
+            Width.Other { coerced, .. } => {
+                return .Err(("TypeError", "${coerced} can't be coerced into Integer"))
+            }
+        }
+        .Ok(Vec.filled(((match repeat_count(n) { .Ok(t12_) => t12_, .Err(e_) => return .Err(e_) })), '\t'))
+    }
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer } {
+    let src = file.source
+    let nlines = line_count(src, file)
+    let idx = src.line_index()
+    let ranges: Option<StringRanges> = Option<StringRanges>.None
+    let offenses: Vec<rn.offense.Offense> = []
+    for line0 in 0..nlines {
+        let line = src.line_bytes(line0)
+        let .Some(len) = self_.find_offense(line) else { continue }
+        let begin = idx.line_start(line0)
+        let end = begin + len
+        if ranges.is_none() { ranges = .Some(StringRanges.new(src.raw, file.nodes())) }
+        if rs.opt.lend(ranges).contains(begin, end) { continue }
+        let text = line[..len]
+        // `add_offense` runs the corrector block only on enabled lines;
+        // an exception from it ends the investigation (it was raised in
+        // `on_new_investigation`, which has no node), dropping this
+        // offense.
+        let replacement = match self_.replacement(text) {
+            .Ok(r) => Option<Vec<u8>>.Some(move r)
+            .Err((class, message)) if file.enabled_lines(COP_NAME, begin, end) => {
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option<u64>.None, column: Option<u64>.None, class, message })
+                break
+            }
+            .Err(_) => Option<Vec<u8>>.None
+        }
+        let edits: Vec<rn.offense.Edit> = []
+        if move replacement is .Some(replacement) { edits.push(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }) }
+        offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: match self_.style {
+            Style.Spaces => "Tab detected in indentation."
+            Style.Tabs => "Space detected in indentation."
+        }.clone(), begin, end, correctable: true, edits, ..rn.offense.Offense.default() })
+    }
+    offenses
+}
+
+/// The length of the offense at the start of `line`, if any.
+pub fn Configured.find_offense(self_: Configured, line: [u8]) -> Option<u64> {
+    match self_.style {
+        Style.Spaces => {
+            let ws = ({
+                let o16_: u64 = 0
+                for q17_ in line {
+                    let b = q17_
+                    if !(match b {
+                        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
+                        _ => false
+                    }) { break }
+                    let x15_ = q17_
+                    o16_ += 1
+                }
+                o16_
+            })
+            (match rs.seq.rposition(line[..ws], { b => b == '\t' }) { .Some(p) => Option.Some(p + 1), .None => Option<u64>.None })
+        }
+        Style.Tabs => {
+            let n = ({
+                let o21_: u64 = 0
+                for q22_ in line {
+                    let b = q22_
+                    if !(b == ' ') { break }
+                    let x20_ = q22_
+                    o21_ += 1
+                }
+                o21_
+            })
+            (if (n > 0) { Option.Some(n) } else { Option<u64>.None })
+        }
+    }
+}
+
+/// `processed_source.lines.size`: `Buffer#source_lines`, cut at the first
+/// `__END__` line at or after index `tokens.last.line` (looked for only when
+/// some line is `__END__`).
+pub fn line_count(src: rn.source.SourceFile, file: rn.cops.FileContext) -> u64 needs { rn.tokens.lex.Lexer } {
+    let all_ = src.line_count()
+    if !({
+        let o24_ = false
+        for x23_ in 0..all_ {
+            let x25_ = x23_
+            if (line_count_is_end(src, x25_)) {
+                o24_ = true
+                break
+            }
+        }
+        o24_
+    }) { return all_ }
+    let tokens = file.tokens()
+    let last_token_line = (match rs.seq.last_view(tokens.as_slice()) { .Some(t) => tokens.line(t), .None => all_ })
+    (({
+        let o27_: Option<u64> = .None
+        for x26_ in last_token_line..all_ {
+            let ix = x26_
+            if (line_count_is_end(src, ix)) {
+                o27_ = .Some(x26_)
+                break
+            }
+        }
+        o27_
+    }) ?? all_)
+}
+
+/// `string_literal_ranges`, with `in_string_literal?` as [`contains`].
+pub struct StringRanges {
+    /// (begin, end) sorted by begin.
+    begins: Vec<u64>
+    /// The largest end among the ranges up to each index.
+    max_ends: Vec<u64>
+}
+
+pub fn StringRanges.new(src: [u8], nodes: rn.cops.nodes.NodeIndex) -> StringRanges {
+    let (v, v_cx) = (Collector { ranges: [] }, CollectorCx { src })
+    for id in nodes.ids_of_any([prism.Kind.StringNode, prism.Kind.InterpolatedStringNode, prism.Kind.XStringNode, prism.Kind.InterpolatedXStringNode]) { v.check_node(v_cx, nodes.node(id)) }
+    let ranges = v.ranges
+    rs.seq.sort_unstable(mut ranges)
+    let max: u64 = 0
+    let max_ends = ({
+        let o29_: Vec<u64> = []
+        for (_, e) in ranges {
+            let x28_ = ({
+                max = std.num.max(max, e)
+                max
+            })
+            o29_.push(x28_)
+        }
+        o29_
+    })
+    StringRanges { begins: ({
+        let o31_: Vec<u64> = []
+        for (b, _) in ranges {
+            let x30_ = b
+            o31_.push(x30_)
+        }
+        o31_
+    }), max_ends }
+}
+
+/// `ranges.any? { |range| range.contains?(tabs_range) }`.
+pub fn StringRanges.contains(self_: StringRanges, begin: u64, end: u64) -> bool {
+    let n = rs.seq.partition_point(self_.begins, { b => b <= begin })
+    n > 0 && self_.max_ends[n - 1] >= end
+}
+
+/// What [Collector] reads but never changes.
+@derive(Copy)
+pub struct CollectorCx {
+    src: [u8]
+}
+
+pub struct Collector {
+    ranges: Vec<(u64, u64)>
+}
+
+/// One `str`/`dstr`/`xstr` node: Prism's node location, opening and
+/// closing, and where its content starts (for a heredoc's body).
+pub fn Collector.add(mut self_: Collector, self__cx: CollectorCx, loc: prism.Location, opening: Option<prism.Location>, content_start: Option<u64>, closing: Option<prism.Location>) {
+    // `str.loc?(:begin)` (a heredoc always has one).
+    let .Some(open) = opening else { return }
+    if open.as_slice().starts_with(b"<<") {
+        let .Some(close) = closing else { return }
+        // `heredoc_body.join(heredoc_end.begin)`: from the start of the
+        // body's first line to the start of the terminator's line.
+        let close_start = close.start()
+        let first = (content_start ?? close_start)
+        self_.ranges.push((line_start(self__cx.src, first), line_start(self__cx.src, close_start)))
+    } else { self_.ranges.push((loc.start(), loc.end())) }
+}
+
+/// The start of the line holding byte `pos`.
+pub fn line_start(src: [u8], pos: u64) -> u64 {
+    (match rs.seq.rposition(src[..pos], { b => b == '\n' }) { .Some(p) => p + 1, .None => 0 })
+}
+
+pub fn Collector.check_node(mut self_: Collector, self__cx: CollectorCx, node: prism.Node) {
+    if node.as_string_node() is .Some(node) {
+        self_.add(self__cx, node.location(), node.opening_loc(), Option.Some(node.content_loc().start()), node.closing_loc())
+    } else if node.as_interpolated_string_node() is .Some(node) {
+        let first = (match node.parts().first() { .Some(p) => Option.Some(p.location().start()), .None => Option<u64>.None })
+        self_.add(self__cx, node.location(), node.opening_loc(), first, node.closing_loc())
+    } else if node.as_x_string_node() is .Some(node) {
+        self_.add(self__cx, node.location(), Option.Some(node.opening_loc()), Option.Some(node.content_loc().start()), Option.Some(node.closing_loc()))
+    } else if node.as_interpolated_x_string_node() is .Some(node) {
+        let first = (match node.parts().first() { .Some(p) => Option.Some(p.location().start()), .None => Option<u64>.None })
+        self_.add(self__cx, node.location(), Option.Some(node.opening_loc()), first, Option.Some(node.closing_loc()))
+    }
+}
+
+pub const MAX_configured_indentation_width: f64 = 1_000_000.0
+
+pub fn configured_indentation_width_other(class: str, move coerced: str) -> Result<Width, str> {
+    Result<Width, str>.Ok(Width.Other { class: class.clone(), coerced })
+}
+
+pub fn line_count_is_end(src: rn.source.SourceFile, ix: u64) -> bool { src.line_bytes(ix) == b"__END__" }

@@ -1,0 +1,162 @@
+namespace rn.cops.style_redundant_regexp_character_class
+
+pub const COP_NAME: str = "Style/RedundantRegexpCharacterClass"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantRegexpCharacterClass), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: copdiff spec corpus + 5 repos src/default (88 offenses), difftest 5 repos src/default, rubocop spec suite (102), -a/-A on the repos and the mini corpus; edge dirs at Ruby 2.7 and 3.4 (single-char classes incl. `[\\\\]`, `[.]`, `[#]` before `{`/`$$`/`@`, `[ ]` with/without x and `(?x)`, interpolation incl. `#@var`/`#$$var` offset quirk, `%r` delimiters, multiline/`\\`-newline, POSIX, `\\p{}`, `\\h`, `\\R`, octal/hex/unicode escapes and `\\u{..}` lists, multibyte, quantifiers, CRLF, ISO-8859-1, Shift_JIS, binary incl. the invalid-UTF-8 ArgumentError cop error); reuses style_redundant_regexp_escape::regexp_tree (regexp_parser 2.13.4) and its offset quirks." }
+
+@derive(Copy)
+pub struct RedundantRegexpCharacterClass {
+
+}
+
+pub fn RedundantRegexpCharacterClass.name(self_: RedundantRegexpCharacterClass) -> str from {} { COP_NAME }
+
+pub fn RedundantRegexpCharacterClass.native_autocorrect(self_: RedundantRegexpCharacterClass) -> bool { true }
+
+pub fn RedundantRegexpCharacterClass.configure(self_: RedundantRegexpCharacterClass, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantRegexpCharacterClass(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let buf = rn.cops.style_redundant_regexp_escape.regexp_source.Buffer.new(file.source)
+    let (v, v_cx) = (Walker { offenses: [], seen: Set.new() }, WalkerCx { buf, file })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.RegularExpressionNode, prism.Kind.MatchLastLineNode, prism.Kind.InterpolatedRegularExpressionNode, prism.Kind.InterpolatedMatchLastLineNode]) {
+        let node = nodes.node(id)
+        if node.as_regular_expression_node() is .Some(n) { v.visit_regular_expression_node(v_cx, n) } else if node.as_match_last_line_node() is .Some(n) { v.visit_match_last_line_node(v_cx, n) } else if node.as_interpolated_regular_expression_node() is .Some(n) { v.visit_interpolated_regular_expression_node(v_cx, n) } else if node.as_interpolated_match_last_line_node() is .Some(n) { v.visit_interpolated_match_last_line_node(v_cx, n) }
+    }
+    for o in mut v.offenses { o.correction_safe = self_.safe }
+    v.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    buf: view rn.cops.style_redundant_regexp_escape.regexp_source.Buffer
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+}
+
+/// `on_regexp` for the regexp node starting at the raw offset `at`.
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, re: rn.cops.style_redundant_regexp_escape.regexp_source.Regexp, at: u64) needs { rn.cops.Report } {
+    let .Some(tree) = re.parse() else { return }
+    let extended = re.flags.contains('x')
+    for id in tree.each_expression() {
+        let set = tree.exprs[id]
+        if !set.kind.set_type() || set.children.len() != 1 || set.negative { continue }
+        let elem_id = set.children[0]
+        let elem = tree.exprs[elem_id]
+        if elem.kind.set_type() || match (elem.kind) {
+            rn.cops.style_redundant_regexp_escape.regexp_tree.Kind.PosixClass { .. } => true
+            _ => false
+        } { continue }
+        let text = tree.text(re.text, elem_id)
+        if multiple_codepoints(elem.kind, text) { continue }
+        if rs.bytes.utf8(text).is_none() {
+            // `match?` on the (UTF-8) element raises, which ends this
+            // `on_regexp` call.
+            let src = self__cx.file.source
+            self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, at) + 1), column: Option.Some(rn.cops.util.column(src, at)), class: "ArgumentError", message: "invalid byte sequence in UTF-8" })
+            return
+        }
+        if !redundant(extended, text) { continue }
+        self_.flag(self__cx, re, tree, id)
+    }
+}
+
+/// Flags the set's `loc.body`.
+pub fn Walker.flag(mut self_: Walker, self__cx: WalkerCx, re: rn.cops.style_redundant_regexp_escape.regexp_source.Regexp, tree: rn.cops.style_redundant_regexp_escape.regexp_tree.Tree, id: u64) {
+    let set = tree.exprs[id]
+    // `full_length` (`to_s(:original)`, the source through the
+    // quantifier) minus the quantifier's text.
+    let len = match set.quantifier {
+        .Some(q) => rn.cops.style_redundant_regexp_escape.regexp_tree.char_count(re.text[set.start..q.end]) - rn.cops.style_redundant_regexp_escape.regexp_tree.char_count(q.text)
+        .None => rn.cops.style_redundant_regexp_escape.regexp_tree.char_count(re.text[set.start..set.end])
+    }
+    let buf = self__cx.buf
+    let b = re.pos(buf, set.ts)
+    let e = buf.advance(b, len)
+    if e > buf.text().len() || len < 1 { return }
+    // `source[1..-2]`: drop the first and the last character.
+    let inner_b = buf.advance(b, 1)
+    let inner_e = b
+    while inner_e < e {
+        let n = buf.advance(inner_e, 1)
+        if n >= e { break }
+        inner_e = n
+    }
+    let inner_e = std.num.max(inner_e, inner_b)
+    let (rb, re_) = (buf.to_raw(b), buf.to_raw(e))
+    if !self_.seen.insert((rb, re_)) { return }
+    let source = buf.text()[b..e]
+    let hash = source == b"[#]"
+    // `without_character_class`: Parser's buffer text (UTF-8, LF line
+    // ends), which is also what upstream's corrector inserts.
+    let text = if hash { b"\\#".to_vec() } else { buf.text()[inner_b..inner_e].to_vec() }
+    let message = "Redundant single-element character class, `${std.text.from_utf8_lossy(source)}` can be replaced with `${std.text.from_utf8_lossy(text)}`."
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: rb, end: re_, correctable: true, edits: [(rn.offense.Edit { begin: rb, end: re_, replacement: text, replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+/// `multiple_codepoints?`: a `\u{...}` list of two or more codepoints.
+pub fn multiple_codepoints(kind: rn.cops.style_redundant_regexp_escape.regexp_tree.Kind, text: [u8]) -> bool {
+    if kind != rn.cops.style_redundant_regexp_escape.regexp_tree.Kind.Escape || !text.starts_with(b"\\u{") { return false }
+    // `text.scan(/\h+/).count`
+    let runs: i32 = 0
+    let prev: bool = false
+    for c in text {
+        let h = rs.byte.is_ascii_hexdigit(c)
+        if h && !prev { runs += 1 }
+        prev = h
+    }
+    runs >= 2
+}
+
+/// `redundant_single_element_character_class?` on the element's text.
+pub fn redundant(extended: bool, elem: [u8]) -> bool {
+    let whitespace = extended && ({
+        let o1_ = false
+        for x0_ in elem {
+            let c = x0_
+            if (rs.seq.contains(b" \t\n\x0b\x0c\r", c)) {
+                o1_ = true
+                break
+            }
+        }
+        o1_
+    })
+    let backslash_b = elem == b"\\b"
+    let backref = elem.len() == 2 && elem[0] == '\\' && (elem[1] >= '1' && elem[1] <= '9')
+    let requires_escape = elem.len() == 1 && rs.seq.contains(b".*+?{}()|$", elem[0])
+    !(whitespace || backslash_b || backref || requires_escape)
+}
+
+pub fn Walker.visit_regular_expression_node(mut self_: Walker, self__cx: WalkerCx, node: prism.RegularExpressionNode) needs { rn.cops.Report } {
+    let re = rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.literal(self__cx.buf, node.opening_loc(), node.content_loc(), node.closing_loc())
+    self_.check(self__cx, re, node.location().start())
+}
+
+pub fn Walker.visit_match_last_line_node(mut self_: Walker, self__cx: WalkerCx, node: prism.MatchLastLineNode) needs { rn.cops.Report } {
+    let re = rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.literal(self__cx.buf, node.opening_loc(), node.content_loc(), node.closing_loc())
+    self_.check(self__cx, re, node.location().start())
+}
+
+pub fn Walker.visit_interpolated_regular_expression_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InterpolatedRegularExpressionNode) needs { rn.cops.Report } {
+    let re = rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.interpolated(self__cx.buf, node.opening_loc(), node.parts().iter(), node.closing_loc())
+    self_.check(self__cx, re, node.location().start())
+}
+
+pub fn Walker.visit_interpolated_match_last_line_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InterpolatedMatchLastLineNode) needs { rn.cops.Report } {
+    let re = rn.cops.style_redundant_regexp_escape.regexp_source.Regexp.interpolated(self__cx.buf, node.opening_loc(), node.parts().iter(), node.closing_loc())
+    self_.check(self__cx, re, node.location().start())
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }

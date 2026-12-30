@@ -1,0 +1,202 @@
+namespace rn.cops.style_constant_visibility
+
+pub const COP_NAME: str = "Style/ConstantVisibility"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleConstantVisibility), status: rn.cops.Status.Verified, notes: "0 diffs: copdiff spec corpus+default+src, difftest corpus and --specs rubocop; IgnoreModules true/false/nil/'false' via -c on default repos and an edge file (splat/str/sym args, Struct/Class.new blocks, sclass, ::X, masgn, CRLF, latin-1/binary names) at 2.7 and 3.4 prism/whitequark; no autocorrect upstream" }
+
+@derive(Copy)
+pub struct ConstantVisibility {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    ignore_modules: bool
+}
+
+pub fn ConstantVisibility.name(self_: ConstantVisibility) -> str from {} { COP_NAME }
+
+pub fn ConstantVisibility.configure(self_: ConstantVisibility, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config.fetch('IgnoreModules', false)`: Ruby truthiness.
+    let ignore_modules = (match cop_config.get("IgnoreModules") { .Some(v) => v.truthy(), .None => false })
+    .Ok(rn.cops.ConfiguredCop.StyleConstantVisibilityCfg(Box.new(Cfg { ignore_modules })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let w = Walker { ignore_modules: self_.ignore_modules, hits: [] }
+    w.scan_scopes(file.nodes())
+    ({
+        let o1_: Vec<rn.offense.Offense> = []
+        for h in w.hits {
+            let x0_ = ({
+                let name = file.source.quote(h.name.0, h.name.1)
+                let message = "Explicitly make `${name.text}` public or private using either `#public_constant` or `#private_constant`."
+                rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, h.begin, h.end, Option<Vec<rn.offense.Edit>>.None).with_message_state(name.state(rn.rstring.State.FORMATTED_BINARY))
+            })
+            o1_.push(x0_)
+        }
+        o1_
+    })
+}
+
+pub struct Walker {
+    ignore_modules: bool
+    hits: Vec<Hit>
+}
+
+/// An offending casgn: its range and its name's.
+@derive(Copy)
+pub struct Hit {
+    begin: u64
+    end: u64
+    name: (u64, u64)
+}
+
+/// The children of a class/module body as Parser sees them: a body of one
+/// statement is that statement, several are wrapped in a `begin`.
+pub fn body_statements(body: Option<prism.Node>) -> Option<Vec<prism.Node>> {
+    let stmts = (match (match body { .Some(t3_) => t3_, .None => return .None }).as_statements_node() { .Some(t2_) => t2_, .None => return .None })
+    .Some(({
+        let o5_: Vec<prism.Node> = []
+        for x4_ in stmts.body().iter() { o5_.push(x4_) }
+        o5_
+    }))
+}
+
+/// The old walk's `visit_class_node` and `visit_module_node`.
+pub fn Walker.scan_scopes(mut self_: Walker, nodes: rn.cops.nodes.NodeIndex) {
+    for id in nodes.ids_of_any([prism.Kind.ClassNode, prism.Kind.ModuleNode]) {
+        let node = nodes.node(id)
+        match node.as_class_node() {
+            .Some(c) => self_.scan_scope(c.superclass(), c.body())
+            .None => self_.scan_scope(Option<prism.Node>.None, rs.opt.unwrap(node.as_module_node()).body())
+        }
+    }
+}
+
+/// A Parser `begin` node's children (a statement list) whose parent
+/// chain reaches a class or module: every casgn among them is in scope,
+/// and its siblings are these children.
+pub fn Walker.scan_begin(mut self_: Walker, children: [prism.Node]) {
+    for child in children {
+        if is_casgn(child) {
+            let siblings: Vec<prism.Node> = ({
+                let o7_: Vec<prism.Node> = []
+                for x6_ in children { o7_.push(x6_) }
+                o7_
+            })
+            self_.check(child, siblings)
+        } else if child.as_parentheses_node() is .Some(p) { self_.scan_parens(p) }
+    }
+}
+
+pub fn Walker.scan_parens(mut self_: Walker, p: prism.ParenthesesNode) {
+    let children: Vec<prism.Node> = match p.body() {
+        .None => return
+        .Some(b) => match b.as_statements_node() {
+            .Some(s) => ({
+                let o9_: Vec<prism.Node> = []
+                for x8_ in s.body().iter() { o9_.push(x8_) }
+                o9_
+            })
+            .None => [b]
+        }
+    }
+    self_.scan_begin(children)
+}
+
+/// A node whose Parser parent is the class/module itself (`siblings`
+/// are that parent's children).
+pub fn Walker.scan_direct(mut self_: Walker, node: prism.Node, siblings: [prism.Node]) {
+    if is_casgn(node) { self_.check(node, siblings) } else if node.as_parentheses_node() is .Some(p) { self_.scan_parens(p) }
+}
+
+pub fn Walker.scan_scope(mut self_: Walker, superclass: Option<prism.Node>, body: Option<prism.Node>) {
+    let stmts = body_statements(body)
+    // The parent's children other than the constant name (a `const`,
+    // never a `send`). A body of several statements is a `begin`.
+    let siblings: Vec<prism.Node> = []
+    if superclass is .Some(s) { siblings.push(s) }
+    // Read from the body again: `siblings` must not borrow `stmts`.
+    if body_statements(body) is .Some(st) && st.len() == 1 { siblings.push(st[0]) }
+    if superclass is .Some(s) { self_.scan_direct(s, siblings) }
+    if stmts is .Some(st) {
+        if st.len() == 1 { self_.scan_direct(st[0], siblings) } else { self_.scan_begin(st) }
+    }
+}
+
+pub fn Walker.check(mut self_: Walker, node: prism.Node, siblings: [prism.Node]) {
+    // `# shareable_constant_value:` wraps the write; Parser has a plain casgn.
+    if node.as_shareable_constant_node() is .Some(w) { return self_.check(w.write(), siblings) }
+    let (name, name_loc, value) = if node.as_constant_write_node() is .Some(w) { (w.name().as_slice().to_vec(), w.name_loc(), w.value()) } else if node.as_constant_path_write_node() is .Some(w) {
+        let name = match w.target().name() {
+            .Some(n) => n.as_slice().to_vec()
+            .None => return
+        }
+        (name, w.target().name_loc(), w.value())
+    } else { return }
+    if ({
+        let o11_ = false
+        for x10_ in siblings {
+            let s = x10_
+            if (declares(s, name)) {
+                o11_ = true
+                break
+            }
+        }
+        o11_
+    }) { return }
+    if self_.ignore_modules && class_constructor(value) { return }
+    let l = node.location()
+    self_.hits.push(Hit { begin: l.start(), end: l.end(), name: (name_loc.start(), name_loc.end()) })
+}
+
+pub fn is_casgn(n: prism.Node) -> bool {
+    if n.as_shareable_constant_node() is .Some(w) { return is_casgn(w.write()) }
+    n.as_constant_write_node().is_some() || n.as_constant_path_write_node().is_some()
+}
+
+/// `visibility_declaration_for(child)` and the test on its arguments.
+pub fn declares(sibling: prism.Node, name: [u8]) -> bool {
+    let .Some(call) = sibling.as_call_node() else { return false }
+    if call.receiver().is_some() || (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) || !match (call.name().as_slice()) {
+        k12_ if (k12_ == b"public_constant" || k12_ == b"private_constant") => true
+        _ => false
+    } { return false }
+    let args: Vec<prism.Node> = []
+    if call.arguments() is .Some(a) {
+        for x in a.arguments().iter() { args.push(x) }
+    }
+    if (match rs.seq.first(args) { .Some(a) => a.as_splat_node(), .None => Option<prism.SplatNode>.None }) is .Some(splat) {
+        let .Some(array) = (match splat.expression() { .Some(e) => e.as_array_node(), .None => Option<prism.ArrayNode>.None }) else { return true }
+        for x in array.elements().iter() {
+            if names_constant(x, name) { return true }
+        }
+        return false
+    }
+    args.any({ a => names_constant(a, name) })
+}
+
+priv fn names_constant(a: prism.Node, name: [u8]) -> bool {
+    if a.as_symbol_node() is .Some(s) { s.unescaped() == name } else if a.as_string_node() is .Some(s) { s.unescaped() == name } else { false }
+}
+
+pub fn global_const(n: prism.Node, names: [[u8]]) -> bool {
+    if n.as_constant_read_node() is .Some(c) { return rs.seq.contains(names, c.name().as_slice()) }
+    if n.as_constant_path_node() is .Some(c) {
+        return c.parent().is_none() && (match c.name() { .Some(x) => rs.seq.contains(names, x.as_slice()), .None => false })
+    }
+    false
+}
+
+/// `Node#class_constructor?`.
+pub fn class_constructor(value: prism.Node) -> bool {
+    let .Some(call) = value.as_call_node() else { return false }
+    if call.is_safe_navigation() { return false }
+    let .Some(recv) = call.receiver() else { return false }
+    match call.name().as_slice() {
+        k19_ if k19_ == b"new" => global_const(recv, [b"Class", b"Module", b"Struct"])
+        k20_ if k20_ == b"define" => global_const(recv, [b"Data"])
+        _ => false
+    }
+}

@@ -1,0 +1,425 @@
+namespace rn.cops.lint_useless_access_modifier
+
+pub const COP_NAME: str = "Lint/UselessAccessModifier"
+
+pub const ATTRS: [[u8]; 4] = [b"attr", b"attr_reader", b"attr_writer", b"attr_accessor"]
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessAccessModifier), notes: "0 diffs: spec corpus, corpus (own/default config), ContextCreatingMethods/MethodCreatingMethods (incl. `included`, ActiveSupportExtensionsEnabled), numblock/itblock `included` by target Ruby; -a/-A difftest (repos and specs)" }
+
+@derive(Copy)
+pub struct UselessAccessModifier {
+
+}
+
+pub struct Cfg {
+    active_support: bool
+    context_creating: Vec<Vec<u8>>
+    method_creating: Vec<Vec<u8>>
+    /// Target Ruby >= 2.7: Parser builds `numblock`s.
+    numblock: bool
+    /// Target Ruby >= 3.4: Parser builds `itblock`s.
+    itblock: bool
+}
+
+pub fn method_list(cop_config: rn.config.config.CopConfig, key: str) -> Result<Vec<Vec<u8>>, str> {
+    match cop_config.get(key) {
+        .None => .Ok([])
+        // `fetch` returns the nil; `nil.any?` raises upstream.
+        .Some(rn.config.value.Value.Nil) => .Err("${key} is nil")
+        .Some(rn.config.value.Value.Array(items)) => .Ok(({
+            let o1_: Vec<Vec<u8>> = []
+            for v in items {
+                let q2_ = std.bytes.of_str(v.to_s())
+                let m = q2_
+                if !(m != b"included") { continue }
+                let x0_ = q2_
+                o1_.push(x0_)
+            }
+            o1_
+        }))
+        .Some(v) => .Err("${key} is not a list: ${v.to_s()}")
+    }
+}
+
+pub fn UselessAccessModifier.name(self_: UselessAccessModifier) -> str from {} { COP_NAME }
+
+pub fn UselessAccessModifier.configure(self_: UselessAccessModifier, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let ruby = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.LintUselessAccessModifierCfg(Box.new(Cfg { numblock: ruby >= 2.7, itblock: config.it_block(), active_support: (match config.all_cops("ActiveSupportExtensionsEnabled") { .Some(x3_) => x3_.truthy(), .None => false }), context_creating: (match method_list(cop_config, "ContextCreatingMethods") { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) }), method_creating: (match method_list(cop_config, "MethodCreatingMethods") { .Ok(t5_) => t5_, .Err(e_) => return .Err(e_) }) })))
+}
+
+pub fn UselessAccessModifier.native_autocorrect(self_: UselessAccessModifier) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let (w, w_cx) = (Walker { eq: rn.cops.util.parser_eq.ParserEq.for_file(file), child_macro: true, macro_stack: [], frame: Option<Frame>.None, offenses: [], seen: Set.new(), done: Set.new() }, WalkerCx { src: file.source.raw, cfg: self_ })
+    let root = file.parse.node()
+    w.top_level(w_cx, root)
+    w.visit(w_cx, root)
+    w.offenses
+}
+
+/// The state of one `check_child_nodes` scan.
+pub struct Frame {
+    /// `cur_vis` (`nil` after `private_class_method` with arguments).
+    cur_vis: Option<Vec<u8>>
+    /// `unused`: the last modifier no method definition followed yet.
+    unused: Option<(u64, u64)>
+}
+
+pub fn Frame.new() -> Frame {
+    Frame { cur_vis: Option<Vec<u8>>.Some(b"public".to_vec()), unused: Option<(u64, u64)>.None }
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    src: [u8]
+    cfg: view Cfg
+}
+
+pub struct Walker {
+    /// Parser node equality, for conditions ([`util.ParserEq.condition_is_branch`]).
+    eq: rn.cops.util.parser_eq.ParserEq
+    /// Whether the Parser children of the node being visited are in macro
+    /// scope (`in_macro_scope?`).
+    child_macro: bool
+    /// `child_macro` of the enclosing nodes; the top is the visited node's
+    /// own macro scope.
+    macro_stack: Vec<bool>
+    frame: Option<Frame>
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+    /// The fresh checks already run: `(kind, begin, end, macro scope)`.
+    /// A fresh check (a new scan, a body-mode check, a walk outside any
+    /// scan) does not depend on the enclosing scan's state, so running it
+    /// again only finds offenses `seen` drops. Without this, nested `it`/
+    /// numbered `included` blocks (each scanned in place and checked in body
+    /// mode) would be walked an exponential number of times.
+    done: Set<(Check, u64, u64, bool)>
+}
+
+/// The kinds of fresh check memoized in `Walker.done`.
+@derive(Copy, Eq, Hash)
+pub enum Check {
+    ScopeScan
+    ScopeBody
+    CtorScan
+    EvalScan
+    BlockBody
+    Body
+    Def
+}
+
+/// Whether the fresh check `kind` of `node` in macro scope `in_macro`
+/// has not run yet (and records it as run).
+pub fn Walker.first(mut self_: Walker, self__cx: WalkerCx, kind: Check, node: prism.Node, in_macro: bool) -> bool {
+    let loc = node.location()
+    self_.done.insert((kind, loc.start(), loc.end(), in_macro))
+}
+
+pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, a6_: (u64, u64), current: [u8]) {
+    let (begin, end) = a6_
+    if !self_.seen.insert((begin, end)) { return }
+    let msg = "Useless `${std.text.from_utf8_lossy(current)}` access modifier."
+    let edit = rn.cops.util.shapes.whole_lines_removal(self__cx.src, begin, end)
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move msg, begin, end, .Some([edit])))
+}
+
+/// The macro scope of the node being visited.
+pub fn Walker.self_macro(self_: Walker, self__cx: WalkerCx) -> bool { (rs.seq.last(self_.macro_stack) ?? true) }
+
+/// `bare_access_modifier?` for a call with no literal block.
+pub fn Walker.is_bare(call: prism.CallNode, in_macro: bool) -> bool {
+    in_macro && rn.cops.util.shapes.is_bare_access_modifier_declaration(call)
+}
+
+/// `on_begin` for the root `begin`.
+pub fn Walker.top_level(mut self_: Walker, self__cx: WalkerCx, root: prism.Node) {
+    let .Some(program) = root.as_program_node() else { return }
+    let .Some(children) = rn.cops.util.shapes.parser_begin_children(program.statements().as_node()) else { return }
+    for child in children {
+        let .Some(call) = child.as_call_node() else { continue }
+        if call.is_safe_navigation() || rn.cops.util.shapes.literal_block(call).is_some() { continue }
+        let name = call.name().as_slice()
+        if Walker.is_bare(call, true) || (name == b"private_class_method" && !rn.cops.util.shapes.has_parser_args(call)) {
+            self_.add(self__cx, rn.cops.util.shapes.send_range(call), name)
+        }
+    }
+}
+
+/// Runs `f` as a full scan of a new scope (`check_scope`).
+pub fn Walker.finish_frame(mut self_: Walker, self__cx: WalkerCx, move saved: Option<Frame>) {
+    let frame = std.mem.replace(mut self_.frame, saved)
+    if frame is .Some(Frame { cur_vis: .Some(cur), unused: .Some(range) }) { self_.add(self__cx, range, cur) }
+}
+
+/// Runs `f` outside any scan.
+pub fn Walker.visit_in(mut self_: Walker, self__cx: WalkerCx, node: prism.Node, child_macro: bool) needs { std.sys.Env } {
+    let saved = std.mem.replace(mut self_.child_macro, child_macro)
+    self_.visit(self__cx, node)
+    self_.child_macro = saved
+}
+
+/// `check_node(body)`: body mode for a scope whose body's statements
+/// are in macro scope `body_macro`.
+pub fn Walker.body_mode(mut self_: Walker, self__cx: WalkerCx, body: Option<prism.Node>, body_macro: bool) needs { std.sys.Env } {
+    let .Some(body) = body else { return }
+    if !self_.first(self__cx, Check.Body, body, body_macro) { return }
+    let saved = rs.opt.take(mut self_.frame)
+    match body.as_statements_node() {
+        .Some(_) if rn.cops.util.shapes.parser_begin_children(body).is_some() => {
+            self_.frame = Option.Some(Frame.new())
+            self_.visit_in(self__cx, body, body_macro)
+            let inner = rs.opt.take(mut self_.frame)
+            self_.frame = inner
+            self_.finish_frame(self__cx, Option<Frame>.None)
+        }
+        .Some(s) => {
+            if (match s.body().first() { .Some(n) => n.as_call_node(), .None => Option<prism.CallNode>.None }) is .Some(call) && rn.cops.util.shapes.literal_block(call).is_none() && Walker.is_bare(call, body_macro) {
+                self_.add(self__cx, rn.cops.util.shapes.send_range(call), call.name().as_slice())
+            }
+            self_.visit_in(self__cx, body, body_macro)
+        }
+        .None => self_.visit_in(self__cx, body, body_macro)
+    }
+    self_.frame = saved
+}
+
+/// A class-like node: `heads` (name, superclass, `class << expr`) and
+/// its body.
+pub fn Walker.scope_node(mut self_: Walker, self__cx: WalkerCx, node: prism.Node, heads: [prism.Node], body: Option<prism.Node>) needs { std.sys.Env } {
+    if self_.frame.is_some() {
+        if !self_.first(self__cx, Check.ScopeScan, node, true) { return }
+        let saved = rs.opt.replace(mut self_.frame, Frame.new())
+        for h in heads { self_.visit_in(self__cx, h, true) }
+        if body is .Some(b) { self_.visit_in(self__cx, b, true) }
+        self_.finish_frame(self__cx, move saved)
+    } else if self_.first(self__cx, Check.ScopeBody, node, true) {
+        for h in heads { self_.visit_in(self__cx, h, true) }
+        self_.body_mode(self__cx, body, true)
+    }
+}
+
+/// A call without a literal block (Parser `send`/`csend`).
+pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, in_macro: bool) needs { std.sys.Env } {
+    if self_.frame.is_none() {
+        self_.send_children(self__cx, call)
+        return
+    }
+    let name = call.name().as_slice()
+    let send = !call.is_safe_navigation()
+    if Walker.is_bare(call, in_macro) {
+        self_.new_visibility(self__cx, rn.cops.util.shapes.send_range(call), name)
+        let saved = rs.opt.take(mut self_.frame)
+        self_.send_children(self__cx, call)
+        self_.frame = saved
+    } else if send && name == b"private_class_method" {
+        if rn.cops.util.shapes.has_parser_args(call) {
+            // `check_send_node` returns nil: both become nil.
+            let f = rs.opt.unwrap(rs.opt.take(mut self_.frame))
+            f.cur_vis = .None
+            f.unused = .None
+            self_.frame = .Some(move f)
+        } else {
+            self_.add(self__cx, rn.cops.util.shapes.send_range(call), name)
+        }
+        let saved = rs.opt.take(mut self_.frame)
+        self_.send_children(self__cx, call)
+        self_.frame = saved
+    } else if send && call.receiver().is_none() && self_.is_method_creating(self__cx, name) {
+        self_.clear_unused()
+        let saved = rs.opt.take(mut self_.frame)
+        self_.send_children(self__cx, call)
+        self_.frame = saved
+    } else if rn.cops.util.shapes.is_class_constructor_send(call) {
+        if !self_.first(self__cx, Check.CtorScan, call.as_node(), in_macro) { return }
+        let saved = rs.opt.replace(mut self_.frame, Frame.new())
+        self_.send_children(self__cx, call)
+        self_.finish_frame(self__cx, move saved)
+    } else { self_.send_children(self__cx, call) }
+}
+
+/// `static_method_definition?`/`dynamic_method_definition?`/
+/// `any_method_definition?` for a receiverless `send`.
+pub fn Walker.is_method_creating(self_: Walker, self__cx: WalkerCx, name: [u8]) -> bool {
+    rs.seq.contains(ATTRS, name) || name == b"define_method" || self__cx.cfg.method_creating.any({ m => m == name })
+}
+
+/// `check_new_visibility`.
+pub fn Walker.new_visibility(mut self_: Walker, self__cx: WalkerCx, range: (u64, u64), new_vis: [u8]) {
+    let f = rs.opt.unwrap(rs.opt.take(mut self_.frame))
+    if f.cur_vis is .Some(cur) && cur == new_vis {
+        self_.frame = .Some(move f)
+        self_.add(self__cx, range, new_vis)
+        return
+    }
+    let prev = rs.opt.replace(mut f.unused, range)
+    let cur = rs.opt.replace(mut f.cur_vis, new_vis.to_vec())
+    self_.frame = .Some(move f)
+    if prev is .Some(prev) && cur is .Some(cur) { self_.add(self__cx, prev, cur) }
+}
+
+/// Forgets the current scope's unused modifier, if a scope is being checked.
+pub fn Walker.clear_unused(mut self_: Walker) {
+    if self_.frame.is_none() { return }
+    let f = rs.opt.unwrap(rs.opt.take(mut self_.frame))
+    f.unused = .None
+    self_.frame = .Some(move f)
+}
+
+/// The Parser children of a `send`: receiver, arguments, block-pass.
+pub fn Walker.send_children(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { std.sys.Env } {
+    let m = rn.cops.util.shapes.is_class_constructor_send(call)
+    if call.receiver() is .Some(r) { self_.visit_in(self__cx, r, m) }
+    if call.arguments() is .Some(a) {
+        let saved = std.mem.replace(mut self_.child_macro, m)
+        self_.visit_direct(self__cx, a.as_node())
+        self_.child_macro = saved
+    }
+    if call.block() is .Some(b) && b.as_block_argument_node().is_some() { self_.visit_in(self__cx, b, m) }
+}
+
+/// A call with a literal block (Parser `block`/`numblock`/`itblock`).
+pub fn Walker.on_block(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, block: prism.BlockNode, in_macro: bool) needs { std.sys.Env } {
+    let name = call.name().as_slice()
+    let send = !call.is_safe_navigation()
+    let ctor = rn.cops.util.shapes.is_class_constructor_send(call)
+    let eval = (send && (name == b"class_eval" || name == b"instance_eval") && !rn.cops.util.shapes.has_parser_args(call)) || ctor || (send && (match call.receiver() { .Some(r) => rn.cops.util.shapes.is_const(r), .None => true }) && self__cx.cfg.context_creating.any({ m => m == name }))
+    let included = self__cx.cfg.active_support && name == b"included"
+    let child_macro = in_macro || ctor
+    if self_.frame.is_some() {
+        if included && self_.is_plain_block(self__cx, block) { self_.block_body_mode(self__cx, call, block, child_macro) } else if included {
+            // A numbered-parameter or `it` `included` block is scanned in
+            // place and, through `on_numblock`/`on_itblock`, also checked
+            // in body mode; offenses at the same range are reported once.
+            self_.block_children(self__cx, call, block, child_macro)
+            self_.body_mode(self__cx, block.body(), child_macro)
+        } else if send && call.receiver().is_none() && name == b"define_method" {
+            self_.clear_unused()
+            let saved = rs.opt.take(mut self_.frame)
+            self_.block_children(self__cx, call, block, child_macro)
+            self_.frame = saved
+        } else if eval {
+            if !self_.first(self__cx, Check.EvalScan, call.as_node(), child_macro) { return }
+            let saved = rs.opt.replace(mut self_.frame, Frame.new())
+            self_.block_children(self__cx, call, block, child_macro)
+            self_.finish_frame(self__cx, move saved)
+        } else { self_.block_children(self__cx, call, block, child_macro) }
+    } else if eval || included { self_.block_body_mode(self__cx, call, block, child_macro) } else { self_.block_children(self__cx, call, block, child_macro) }
+}
+
+/// Whether Parser builds a plain `block` (not a `numblock`/`itblock`,
+/// which exist only from target Ruby 2.7/3.4 on).
+pub fn Walker.is_plain_block(self_: Walker, self__cx: WalkerCx, block: prism.BlockNode) -> bool {
+    match rn.cops.util.shapes.block_kind(block) {
+        rn.cops.util.shapes.BlockKind.Block => true
+        rn.cops.util.shapes.BlockKind.Numblock => !self__cx.cfg.numblock
+        rn.cops.util.shapes.BlockKind.Itblock => !self__cx.cfg.itblock
+    }
+}
+
+pub fn Walker.block_body_mode(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, block: prism.BlockNode, child_macro: bool) needs { std.sys.Env } {
+    if !self_.first(self__cx, Check.BlockBody, call.as_node(), child_macro) { return }
+    let saved = rs.opt.take(mut self_.frame)
+    self_.on_send(self__cx, call, child_macro)
+    if block.parameters() is .Some(p) { self_.visit_in(self__cx, p, child_macro) }
+    self_.frame = saved
+    self_.body_mode(self__cx, block.body(), child_macro)
+}
+
+/// The Parser children of a block: the send, the parameters, the body.
+pub fn Walker.block_children(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, block: prism.BlockNode, child_macro: bool) needs { std.sys.Env } {
+    self_.on_send(self__cx, call, child_macro)
+    if block.parameters() is .Some(p) { self_.visit_in(self__cx, p, child_macro) }
+    if block.body() is .Some(b) { self_.visit_in(self__cx, b, child_macro) }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { std.sys.Env } {
+    if !node.is_leaf() { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+    if !node.is_leaf() { self_.visit_branch_node_leave(self__cx) }
+}
+
+pub fn Walker.visit_direct(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { std.sys.Env } {
+    match node.kind() {
+        .IfNode => self_.visit_if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
+        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
+        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
+        .DefNode => self_.visit_def_node(self__cx, rs.opt.unwrap(node.as_def_node()))
+        .ClassNode => self_.visit_class_node(self__cx, rs.opt.unwrap(node.as_class_node()))
+        .ModuleNode => self_.visit_module_node(self__cx, rs.opt.unwrap(node.as_module_node()))
+        .SingletonClassNode => self_.visit_singleton_class_node(self__cx, rs.opt.unwrap(node.as_singleton_class_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Walker.visit_below(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { std.sys.Env } {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Walker.visit_branch_node_enter(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+    self_.macro_stack.push(self_.child_macro)
+    self_.child_macro = match node {
+        k11_ if (k11_.kind() == prism.Kind.ProgramNode || k11_.kind() == prism.Kind.ClassNode || k11_.kind() == prism.Kind.ModuleNode || k11_.kind() == prism.Kind.SingletonClassNode) => true
+        k12_ if (k12_.kind() == prism.Kind.StatementsNode || k12_.kind() == prism.Kind.ParenthesesNode || k12_.kind() == prism.Kind.IfNode || k12_.kind() == prism.Kind.UnlessNode || k12_.kind() == prism.Kind.ElseNode || k12_.kind() == prism.Kind.BlockNode || k12_.kind() == prism.Kind.LambdaNode) => self_.child_macro
+        k13_ if k13_.kind() == prism.Kind.BeginNode => {
+            let b = rs.opt.unwrap(node.as_begin_node())
+            b.begin_keyword_loc().is_some() && b.rescue_clause().is_none() && b.ensure_clause().is_none() && self_.child_macro
+        }
+        _ => false
+    }
+}
+
+pub fn Walker.visit_branch_node_leave(mut self_: Walker, self__cx: WalkerCx) { self_.child_macro = (self_.macro_stack.try_pop() ?? true) }
+
+pub fn Walker.visit_if_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) needs { std.sys.Env } {
+    let in_macro = self_.child_macro && self_.eq.condition_is_branch(node.as_node())
+    self_.visit_in(self__cx, node.predicate(), in_macro)
+    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+    if node.subsequent() is .Some(s) { self_.visit(self__cx, s) }
+}
+
+pub fn Walker.visit_unless_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) needs { std.sys.Env } {
+    let in_macro = self_.child_macro && self_.eq.condition_is_branch(node.as_node())
+    self_.visit_in(self__cx, node.predicate(), in_macro)
+    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+    if node.else_clause() is .Some(e) { self_.visit_direct(self__cx, e.as_node()) }
+}
+
+pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { std.sys.Env } {
+    let in_macro = self_.self_macro(self__cx)
+    match rn.cops.util.shapes.literal_block(node) {
+        .Some(block) => self_.on_block(self__cx, node, block, in_macro)
+        .None => self_.on_send(self__cx, node, in_macro)
+    }
+}
+
+pub fn Walker.visit_def_node(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) needs { std.sys.Env } {
+    if node.receiver().is_none() { self_.clear_unused() }
+    if self_.first(self__cx, Check.Def, node.as_node(), false) {
+        let saved = rs.opt.take(mut self_.frame)
+        self_.visit_below(self__cx, node.as_node())
+        self_.frame = saved
+    }
+}
+
+pub fn Walker.visit_class_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassNode) needs { std.sys.Env } {
+    let heads: Vec<prism.Node> = [(node.constant_path())]
+    rs.seq.extend_opt(mut heads, node.superclass())
+    self_.scope_node(self__cx, node.as_node(), heads, node.body())
+}
+
+pub fn Walker.visit_module_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ModuleNode) needs { std.sys.Env } {
+    self_.scope_node(self__cx, node.as_node(), [node.constant_path()], node.body())
+}
+
+pub fn Walker.visit_singleton_class_node(mut self_: Walker, self__cx: WalkerCx, node: prism.SingletonClassNode) needs { std.sys.Env } {
+    self_.scope_node(self__cx, node.as_node(), [node.expression()], node.body())
+}

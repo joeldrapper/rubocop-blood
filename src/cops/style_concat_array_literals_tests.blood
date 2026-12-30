@@ -1,0 +1,75 @@
+namespace rn.cops.style_concat_array_literals
+
+/// Each offense's message and the source with its correction applied.
+priv fn run(src: str) -> Vec<(str, Option<str>)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let found = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n", COP_NAME, std.bytes.of_str(src))
+    let offenses = move found.offenses
+    offenses.sort_by({ a, b => a.begin.cmp(b.begin) })
+    let out: Vec<(str, Option<str>)> = []
+    for o in offenses {
+        assert o.correctable == o.corrector.is_some()
+        let fixed = match o.corrector {
+            .Some(c) => Option<str>.Some(rs.opt.unwrap(rs.bytes.utf8(c.rewrite(std.bytes.of_str(src)))))
+            .None => Option<str>.None
+        }
+        out.push((o.message.clone(), move fixed))
+    }
+    move out
+}
+
+priv fn one(src: str) -> (str, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let v = run(src)
+    assert (v.len()) == 1
+    rs.opt.unwrap(v.try_pop())
+}
+
+test "brackets removed in place" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (m, c) = one("arr&.concat([foo, bar], [baz])\n")
+        assert m == "Use `push(foo, bar, baz)` instead of `concat([foo, bar], [baz])`."
+        assert (rs.opt.unwrap(c)) == "arr&.push(foo, bar, baz)\n"
+        let (_, c) = one("arr.concat [foo], [\n  bar\n]\n")
+        assert (rs.opt.unwrap(c)) == "arr.push(foo, \n  bar\n)\n"
+        let (_, c) = one("arr.concat([\n  foo,\n], [\n  bar,\n],)\n")
+        assert (rs.opt.unwrap(c)) == "arr.push(\n  foo, \n  bar,)\n"
+    }
+}
+
+test "percent literals" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (m, c) = one("arr.concat(%i[a b? a-b], %w[c\\ d])\n")
+        assert m == "Use `push(:a, :b?, :\"a-b\", \"c d\")` instead of `concat(%i[a b? a-b], %w[c\\ d])`."
+        assert (rs.opt.unwrap(c)) == "arr.push(:a, :b?, :\"a-b\", \"c d\")\n"
+        let (m, c) = one("arr.concat(%W[item #{foo}])\n")
+        assert m == "Use `push` with elements as arguments without array brackets instead of `concat(%W[item #{foo}])`."
+        assert c == Option<str>.None
+    }
+}
+
+test "rebuilt unless a comment is inside" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (_, c) = one("arr.concat([], [b]) # comment\n")
+        assert (rs.opt.unwrap(c)) == "arr.push(b) # comment\n"
+        let (_, c) = one("arr.concat([ # keep me\n], [\n  'b'\n])\n")
+        assert c == Option<str>.None
+    }
+}
+
+test "binary message keeps source bytes" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src: [u8; 44] = b"# encoding: binary\narr.concat([\"\xff\"], %w[\xe9])\n"
+        let found = rn.testing.run_cop("", COP_NAME, src)
+        let offenses = move found.offenses
+        assert (offenses.len()) == 1
+        assert (offenses[0].message_state) == (Option.Some(rn.rstring.State.FORMATTED_BINARY))
+        assert (offenses[0].message_bytes()) == (b"Use `push(\"\xff\", \"\\xE9\")` instead of `concat([\"\xff\"], %w[\xe9])`.")
+    }
+}
+
+test "skipped shapes" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        for src in ["arr.concat(items)\n", "arr.concat([a], b)\n", "arr.concat([a], &b)\n", "arr.concat\n"] {
+            assert (run(src).is_empty())
+        }
+    }
+}

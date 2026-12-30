@@ -1,0 +1,195 @@
+namespace rn.cops.style_file_empty
+
+pub const COP_NAME: str = "Style/FileEmpty"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleFileEmpty), status: rn.cops.Status.Verified, notes: "copdiff specs+default+src 17/17, difftest repos/specs (15) and -a/-A repos+minicorpus (30) 0 diffs; edge file (`&.`, blocks/numblock/itblock, `- 0`/`0x0`, `%()`/`\\`-newline/`\\u{}` empty strings, `...`/anonymous args, CRLF, multibyte, iso-8859-1 -A) at 2.3/2.7/3.3 prism/3.4 prism+whitequark, Safe/SafeAutoCorrect true; fixed: Prism translation makes `\"\\<nl>\"` a dstr" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct FileEmpty {
+
+}
+
+pub fn FileEmpty.name(self_: FileEmpty) -> str from {} { COP_NAME }
+
+pub fn FileEmpty.configure(self_: FileEmpty, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // No parameters. `Offense#correction_safe` is `safe_autocorrect?`
+    // (`Safe: false` by default).
+    .Ok(rn.cops.ConfiguredCop.StyleFileEmpty(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect"), fold_signed: config.parser_engine() == "parser_whitequark", prism: config.parser_engine() == "parser_prism" })))
+}
+
+pub fn FileEmpty.native_autocorrect(self_: FileEmpty) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+    /// parser_whitequark (every target version) lexes `- 0` (a sign, a space,
+    /// then an unsigned literal) as one `(int 0)`; Prism keeps a `-@` call.
+    fold_signed: bool
+    /// `parser_prism`: Prism's Parser translation builds a childless `dstr`
+    /// for a non-heredoc literal whose content has a newline but whose value
+    /// is empty (`"\<newline>"`), which parser_whitequark keeps a `str`.
+    prism: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let offenses = check(file.source, file.nodes(), file.path, self_.fold_signed, self_.prism)
+    for o in mut offenses { o.correction_safe = self_.safe }
+    offenses
+}
+
+/// Runs the cop over one parsed file; `path` is the value of `__FILE__`.
+pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, path: [u8], fold_signed: bool, prism: bool) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let (v, v_cx) = (Checker { fold_signed, prism, buffer: Option<Option<(Vec<u8>, Vec<u32>)>>.None, offenses: [] }, CheckerCx { source, path })
+    for (_, call) in nodes.calls() { v.on_send(v_cx, call) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+    path: [u8]
+}
+
+pub struct Checker {
+    fold_signed: bool
+    prism: bool
+    /// [`rn.source.SourceFile.buffer_source`], computed on first use.
+    buffer: Option<Option<(Vec<u8>, Vec<u32>)>>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub const FILE_CLASSES: [[u8]; 2] = [b"File", b"FileTest"]
+
+/// A plain Parser `send` (no `&.`, no literal block).
+pub fn plain_send(node: prism.Node) -> Option<prism.CallNode> {
+    let c = (match node.as_call_node() { .Some(t0_) => t0_, .None => return .None })
+    if c.is_safe_navigation() || (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
+    .Some(c)
+}
+
+/// `(send $(const {nil? cbase} {:File :FileTest}) {methods} $_)`.
+pub fn file_call(node: prism.Node, methods: [[u8]]) -> Option<(prism.Node, prism.Node)> {
+    let c = (match plain_send(node) { .Some(t1_) => t1_, .None => return .None })
+    if !rs.seq.contains(methods, c.name().as_slice()) { return .None }
+    let recv = (match c.receiver() { .Some(t2_) => t2_, .None => return .None })
+    if !rn.cops.util.shapes.is_global_const(recv, FILE_CLASSES) { return .None }
+    let args = rn.cops.bundler_gem_comment.gem_declaration.parser_arguments(c)
+    if args.len() != 1 { return .None }
+    .Some((recv, args[0]))
+}
+
+/// `(send X :!)`: the negated `X`.
+pub fn negated(node: prism.Node) -> Option<prism.Node> {
+    let c = (match plain_send(node) { .Some(t4_) => t4_, .None => return .None })
+    if c.name().as_slice() != b"!" || !rn.cops.bundler_gem_comment.gem_declaration.parser_arguments(c).is_empty() { return .None }
+    c.receiver()
+}
+
+/// `(int 0)`. With `fold_signed`, a sign call on an unsigned integer
+/// literal (`- 0`) is the folded literal Parser builds.
+pub fn is_int_zero(node: prism.Node, fold_signed: bool) -> bool {
+    let folded = (match node.as_call_node() { .Some(c) if fold_signed => rn.cops.util.parser_eq.signed_numeric(c), _ => Option<prism.Node>.None })
+    (match (folded ?? node).as_integer_node() { .Some(i) => ({
+        let value = i.value()
+        let (_, digits) = value.to_u32_digits()
+        ({
+            let o7_ = true
+            for x6_ in digits {
+                let d = x6_
+                if !(d == 0) {
+                    o7_ = false
+                    break
+                }
+            }
+            o7_
+        })
+    }), .None => false })
+}
+
+/// `Node#source`: the raw range `begin..end` as Parser's buffer holds it
+/// (UTF-8, CRLF as LF).
+pub fn Checker.buffer_slice(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Vec<u8> {
+    if self_.buffer.is_none() { self_.buffer = .Some(self__cx.source.buffer_source()) }
+    match self_.buffer {
+        .Some(.Some((buf, map))) => buf[buffer_slice_at(map, begin)..buffer_slice_at(map, end)].to_vec()
+        _ => self__cx.source.raw[begin..end].to_vec()
+    }
+}
+
+pub fn Checker.node_source(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Vec<u8> {
+    let l = node.location()
+    self_.buffer_slice(self__cx, l.start(), l.end())
+}
+
+pub fn Checker.is_empty_str(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool needs { prism.C } {
+    let ctx = rn.cops.bundler_gem_comment.gem_declaration.StrCtx { path: self__cx.path, source: self__cx.source }
+    if !rn.cops.bundler_gem_comment.gem_declaration.is_parser_str(node) || !(match rn.cops.bundler_gem_comment.gem_declaration.parser_str_value(node, ctx) { .Some(v) => v.is_empty(), .None => false }) { return false }
+    // An empty value from non-empty content (line continuations, `\u{}`):
+    // a `%`-literal is a childless `dstr` under both engines, and under
+    // Prism's translation so is any literal whose content has a newline.
+    let .Some(s) = node.as_string_node() else { return true }
+    let open = (match s.opening_loc() { .Some(l) => l.as_slice(), .None => b"" })
+    let content = s.content_loc().as_slice()
+    !(open.starts_with(b"%") || (self_.prism && rs.seq.contains(content, '\n')))
+}
+
+/// `offensive?`: the captured constant and argument, and whether the
+/// outer call's receiver is a negation (`node.child_nodes.first.method?(:!)`).
+pub fn Checker.offensive(self_: Checker, self__cx: CheckerCx, node: prism.CallNode) -> Option<(prism.Node, prism.Node, bool)> needs { prism.C } {
+    let name = node.name().as_slice()
+    let args = rn.cops.bundler_gem_comment.gem_declaration.parser_arguments(node)
+    let recv = (match node.receiver() { .Some(t8_) => t8_, .None => return .None })
+    // A receiver that is `(send X :!)` with `X` the inner call, or the
+    // inner call itself.
+    match name {
+        k11_ if k11_ == b"zero?" && args.len() == 1 => {
+            if !rn.cops.util.shapes.is_global_const(recv, FILE_CLASSES) { return .None }
+            .Some((recv, args[0], false))
+        }
+        k15_ if k15_ == b"zero?" && args.is_empty() => {
+            let (c, a) = (match file_call(recv, [b"size"]) { .Some(t16_) => t16_, .None => return .None })
+            .Some((c, a, false))
+        }
+        k17_ if (k17_ == b"==" || k17_ == b">=") && args.len() == 1 && is_int_zero(args[0], self_.fold_signed) => { offensive_inner(recv, [b"size"]) }
+        k18_ if (k18_ == b"==" || k18_ == b"!=") && args.len() == 1 => {
+            if self_.is_empty_str(self__cx, args[0]) { offensive_inner(recv, [b"read", b"binread"]) } else { .None }
+        }
+        k19_ if k19_ == b"empty?" && args.is_empty() => {
+            let (c, a) = (match file_call(recv, [b"read", b"binread"]) { .Some(t20_) => t20_, .None => return .None })
+            .Some((c, a, false))
+        }
+        _ => .None
+    }
+}
+
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) needs { prism.C } {
+    if node.is_safe_navigation() { return }
+    let .Some((const_node, arg_node, negated)) = self_.offensive(self__cx, node) else { return }
+    let name = node.name().as_slice()
+    let bang = (name == b"==" && negated) || ((name == b">=" || name == b"!=") && !negated)
+    let const_src = self_.node_source(self__cx, const_node)
+    let arg_src = self_.node_source(self__cx, arg_node)
+    let message = "Use `${std.text.from_utf8_lossy(const_src)}.empty?(${std.text.from_utf8_lossy(arg_src)})` instead."
+    let replacement: Vec<u8> = Vec.new()
+    if bang { replacement.push('!') }
+    rs.bytes.extend(mut replacement, const_src)
+    rs.bytes.extend(mut replacement, b".empty?(")
+    rs.bytes.extend(mut replacement, arg_src)
+    replacement.push(')')
+    let (begin, end) = rn.cops.util.shapes.send_range(node)
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+
+pub fn buffer_slice_at(map: Vec<u32>, raw: u64) -> u64 { rs.seq.partition_point(map, { r => (r.to_u64()) < raw }) }
+
+pub fn offensive_inner(recv: prism.Node, methods: [[u8]]) -> Option<(prism.Node, prism.Node, bool)> {
+    if file_call(recv, methods) is .Some((c, a)) { return Option.Some((c, a, false)) }
+    let x = (match negated(recv) { .Some(t9_) => t9_, .None => return .None })
+    let (c, a) = (match file_call(x, methods) { .Some(t10_) => t10_, .None => return .None })
+    Option.Some((c, a, true))
+}

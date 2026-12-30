@@ -1,0 +1,285 @@
+namespace rn.cops.style_comment_annotation
+
+pub const COP_NAME: str = "Style/CommentAnnotation"
+
+pub const MSG_COLON_STYLE: str = "Annotation keywords like `%<keyword>s` should be all upper case, followed by a colon, and a space, then a note describing the problem."
+
+pub const MSG_SPACE_STYLE: str = "Annotation keywords like `%<keyword>s` should be all upper case, followed by a space, then a note describing the problem."
+
+pub const MISSING_NOTE: str = "Annotation comment, with keyword `%<keyword>s`, is missing a note."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleCommentAnnotation), notes: "zero diffs: spec corpus, 5 repos (src + default), RequireColon: false and custom/non-ASCII/empty Keywords on default repos and an adversarial set (=begin, CRLF, Latin-1); -a/-A autocorrect on rails/mastodon/discourse and specs; invalid Keywords go to the bridge" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct CommentAnnotation {
+
+}
+
+pub fn CommentAnnotation.name(self_: CommentAnnotation) -> str from {} { COP_NAME }
+
+pub fn CommentAnnotation.configure(self_: CommentAnnotation, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    // `cop_config['Keywords']`: `sort_by` needs an array, and
+    // `Regexp.union` strings (anything else raises upstream).
+    let keywords: Vec<str> = match cop_config.get("Keywords") {
+        .Some(rn.config.value.Value.Array(items)) => (match ({
+            let o2_: Vec<str> = []
+            let bad3_: Option<str> = .None
+            for v in items {
+                let x1_ = match v {
+                    rn.config.value.Value.Str(s) => Result<str, str>.Ok(s.clone())
+                    _ => Result<str, str>.Err("Keywords item ${v.inspect()}")
+                }
+                match x1_ {
+                    .Ok(y_) => { o2_.push(y_) }
+                    .Err(e_) => {
+                        bad3_ = .Some(e_)
+                        break
+                    }
+                }
+            }
+            match bad3_ {
+                .Some(e_) => Result<Vec<str>, str>.Err(e_)
+                .None => Result<Vec<str>, str>.Ok(o2_)
+            }
+        }) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+        .Some(v) => return .Err("Keywords ${v.inspect()}")
+        .None => return .Err("Keywords missing")
+    }
+    let regex = (match (match annotation_regex(keywords) { .Ok(v5_) => Result<rx.Regex, str>.Ok(v5_), .Err(e) => Result<rx.Regex, str>.Err("Keywords regexp ${rs.debug_any(keywords)}: ${e}") }) { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) })
+    .Ok(rn.cops.ConfiguredCop.StyleCommentAnnotation(Box.new(Configured { require_colon: (match cop_config.get("RequireColon") { .Some(x6_) => x6_.truthy(), .None => false }), regex })))
+}
+
+pub fn CommentAnnotation.native_autocorrect(self_: CommentAnnotation) -> bool { true }
+
+/// The cop for one configuration.
+pub struct Configured {
+    /// `cop_config['RequireColon']` (truthiness).
+    require_colon: bool
+    /// `AnnotationComment#regex`.
+    regex: rx.Regex
+}
+
+/// `AnnotationComment#split_comment`'s captures.
+pub struct Annotation {
+    /// `margin.length` in characters.
+    margin: u64
+    keyword: str
+    colon: Option<str>
+    space: Option<str>
+    note: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } { self_.check(file.source, file.parse) }
+
+/// `on_new_investigation`.
+pub fn Configured.check(self_: Configured, src: rn.source.SourceFile, parse: prism.Tree) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let idx = src.line_index()
+    let comments = rn.directives.comments.comments(parse)
+    let lines: Vec<u64> = ({
+        let o8_: Vec<u64> = []
+        for c in comments {
+            let x7_ = idx.line_of(c.begin)
+            o8_.push(x7_)
+        }
+        o8_
+    })
+    let out: Vec<rn.offense.Offense> = Vec.new()
+    let i15_: u64 = 0
+    for x16_ in comments {
+        let (i, c) = (i15_, x16_)
+        i15_ += 1
+        // `first_comment_line?(comments, index) || inline_comment?(comment)`
+        let first = i == 0 || lines[i - 1] + 1 < lines[i]
+        if !first && comment_line(src.line_text(lines[i])) { continue }
+        let text = src.text(c.begin, c.end)
+        let .Some(a) = self_.split_comment(text) else { continue }
+        if !annotation(a) || correct(a, self_.require_colon) { continue }
+        // `bounds`: character offsets from the comment's start.
+        let start_char = idx.char_offset(c.begin) + a.margin
+        let len = ({
+            let o10_: u64 = 0
+            for x9_ in rs.text.chars(a.keyword) { o10_ += 1 }
+            o10_
+        }) + (match a.colon { .Some(s) => ({
+            let o12_: u64 = 0
+            for x11_ in rs.text.chars(s) { o12_ += 1 }
+            o12_
+        }), .None => 0 }) + (match a.space { .Some(s) => ({
+            let o14_: u64 = 0
+            for x13_ in rs.text.chars(s) { o14_ += 1 }
+            o14_
+        }), .None => 0 })
+        let begin = byte_of_char(idx, c.begin, c.end, start_char)
+        let end = byte_of_char(idx, c.begin, c.end, start_char + len)
+        let (message, edits) = if a.note {
+            let msg = if self_.require_colon { MSG_COLON_STYLE } else { MSG_SPACE_STYLE }
+            let upcased = upcase(a.keyword)
+            let replacement = if self_.require_colon { "${upcased}: " } else { "${upcased} " }
+            let edit = rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None }
+            let edits: Vec<rn.offense.Edit> = [edit]
+            (msg, edits)
+        } else {
+            let none: Vec<rn.offense.Edit> = []
+            (MISSING_NOTE, none)
+        }
+        out.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: rs.text.replace(message, "%<keyword>s", a.keyword), begin, end, correctable: !edits.is_empty(), edits, ..rn.offense.Offense.default() })
+    }
+    out
+}
+
+/// `split_comment`: `nil` captures for a failed match (`false` there
+/// leaves every attribute but `margin` nil, and `annotation?` false).
+pub fn Configured.split_comment(self_: Configured, text: str) -> Option<Annotation> needs { rx.Cache } {
+    let caps = (match self_.regex.captures(text) { .Some(t17_) => t17_, .None => return .None })
+    let keyword = (match group(caps, text, 2) { .Some(t18_) => t18_, .None => return .None })
+    let margin: u64 = match group(caps, text, 1) {
+        .Some(s) => rs.text.chars(s).len()
+        .None => 0
+    }
+    .Some(Annotation { margin, keyword, colon: group(caps, text, 3), space: group(caps, text, 4), note: caps.pos(5).is_some() })
+}
+
+/// The text a capture group matched.
+pub fn group(caps: rx.Captures, text: str, n: u64) -> Option<str> {
+    let .Some((b, e)) = caps.pos(n) else { return .None }
+    .Some(text[b..e].clone())
+}
+
+/// `AnnotationComment#annotation?`: `keyword_appearance? &&
+/// !just_keyword_of_sentence?`.
+pub fn annotation(a: Annotation) -> bool {
+    let appearance = a.colon.is_some() || a.space.is_some()
+    let sentence = a.keyword == capitalize(a.keyword) && a.colon.is_none() && a.space.is_some() && a.note
+    appearance && !sentence
+}
+
+/// `AnnotationComment#correct?(colon:)`.
+pub fn correct(a: Annotation, colon: bool) -> bool {
+    if a.space.is_none() || !a.note { return false }
+    if a.keyword != upcase(a.keyword) { return false }
+    a.colon.is_none() == !colon
+}
+
+/// `Util#comment_line?`: `/^\s*#/` on the comment's source line (one line,
+/// so `^` is its start).
+pub fn comment_line(line: str) -> bool {
+    rs.text.trim_start_matches_by(line, { c => c == ' ' || (c >= '\t' && c <= '\r') }).starts_with("#")
+}
+
+/// The byte in `begin..=end` at which the `char`th character of the buffer
+/// starts (the first such byte; `end` when it is past the comment).
+pub fn byte_of_char(idx: rn.source.LineIndex, begin: u64, end: u64, char: u64) -> u64 {
+    let (lo, hi) = (begin, end)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if idx.char_offset(mid) < char { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// `AnnotationComment#regex`.
+pub fn annotation_regex(keywords: [str]) -> Result<rx.Regex, str> needs { rx.Cache } {
+    let sorted: Vec<str> = []
+    for k in keywords { sorted.push(k.clone()) }
+    rs.seq.sort_by_key(mut sorted, { k => rs.Reverse { f0: ({
+        let o27_: u64 = 0
+        for x26_ in rs.text.chars(k) { o27_ += 1 }
+        o27_
+    }) } })
+    // `Regexp.union([])` is `/(?!)/`.
+    let union = if sorted.is_empty() { "(?!)".clone() } else {
+        rs.seq.join(({
+            let o29_: Vec<str> = []
+            for k in sorted {
+                let x28_ = regexp_escape(k)
+                o29_.push(x28_)
+            }
+            o29_
+        }), "|")
+    }
+    let pat = "^(# ?)(\\b(?i:${union})\\b)(\\s*:)?(\\s+)?(\\S+)?"
+    rx.compile(pat, 1)
+}
+
+/// Ruby's `Regexp.escape`.
+pub fn regexp_escape(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in rs.text.chars(s) {
+        match c {
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            '\x0C' => out.push("\\f")
+            '\x0B' => out.push("\\v")
+            ' ' => out.push("\\ ")
+            '[' | ']' | '{' | '}' | '(' | ')' | '|' | '-' | '*' | '.' | '\\' | '?' | '+' | '^' | '$' | '#' => {
+                out.push_scalar('\\')
+                out.push_scalar(c)
+            }
+            c => out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// `String#upcase`: full mapping, per character.
+pub fn upcase(s: str) -> str { rn.cops.util.magic_comment.upcase(s) }
+
+/// `String#capitalize`: the first character titlecased, the rest
+/// downcased (per character: Ruby has no final-sigma rule).
+pub fn capitalize(s: str) -> str {
+    if s.len() == 0 { return "" }
+    let first = s.decode_char(0)
+    let out = titlecase(first.c + 0u32)
+    out.push(rn.cops.util.magic_comment.downcase(s[first.len..s.len()].clone()))
+    out
+}
+
+/// Titlecase mapping (UnicodeData and SpecialCasing) where it differs from
+/// the uppercase one.
+pub fn titlecase(c: u32) -> str {
+    let special: Option<view str> = match c {
+        k43_ if (k43_ >= '\u{1C4}' && k43_ <= '\u{1C6}') => Option.Some("\u{1C5}")
+        k44_ if (k44_ >= '\u{1C7}' && k44_ <= '\u{1C9}') => Option.Some("\u{1C8}")
+        k45_ if (k45_ >= '\u{1CA}' && k45_ <= '\u{1CC}') => Option.Some("\u{1CB}")
+        k46_ if (k46_ >= '\u{1F1}' && k46_ <= '\u{1F3}') => Option.Some("\u{1F2}")
+        'ß' => Option.Some("Ss")
+        'ŉ' => Option.Some("\u{2BC}N")
+        '\u{FB00}' => Option.Some("Ff")
+        '\u{FB01}' => Option.Some("Fi")
+        '\u{FB02}' => Option.Some("Fl")
+        '\u{FB03}' => Option.Some("Ffi")
+        '\u{FB04}' => Option.Some("Ffl")
+        '\u{FB05}' | '\u{FB06}' => Option.Some("St")
+        '\u{587}' => Option.Some("\u{535}\u{582}")
+        '\u{FB13}' => Option.Some("\u{544}\u{576}")
+        '\u{FB14}' => Option.Some("\u{544}\u{565}")
+        '\u{FB15}' => Option.Some("\u{544}\u{56B}")
+        '\u{FB16}' => Option.Some("\u{54E}\u{576}")
+        '\u{FB17}' => Option.Some("\u{544}\u{56D}")
+        _ => Option<view str>.None
+    }
+    if special is .Some(s) { return s.to_owned() }
+    let cp = c
+    // Georgian Mkhedruli letters are their own titlecase.
+    if (cp >= 0x10D0 && cp <= 0x10FA) || (cp >= 0x10FD && cp <= 0x10FF) { return one_char(c) }
+    // Greek letters with ypogegrammeni titlecase to the prosgegrammeni
+    // forms (one character).
+    let greek = match cp {
+        k51_ if ((k51_ >= 0x1F80 && k51_ <= 0x1F87) || (k51_ >= 0x1F90 && k51_ <= 0x1F97) || (k51_ >= 0x1FA0 && k51_ <= 0x1FA7)) => Option.Some(cp + 8)
+        k52_ if ((k52_ >= 0x1F88 && k52_ <= 0x1F8F) || (k52_ >= 0x1F98 && k52_ <= 0x1F9F) || (k52_ >= 0x1FA8 && k52_ <= 0x1FAF)) => Option.Some(cp)
+        0x1FB3 | 0x1FBC => Option.Some(0x1FBCu32)
+        0x1FC3 | 0x1FCC => Option.Some(0x1FCCu32)
+        0x1FF3 | 0x1FFC => Option.Some(0x1FFCu32)
+        _ => Option<u32>.None
+    }
+    if (match greek { .Some(x53_) => rs.char.from_u32(x53_), .None => Option<u32>.None }) is .Some(t) { return one_char(t) }
+    upcase(one_char(c))
+}
+
+pub fn one_char(c: u32) -> str {
+    let out = ""
+    out.push_scalar(c)
+    out
+}

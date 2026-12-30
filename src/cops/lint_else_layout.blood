@@ -1,0 +1,215 @@
+namespace rn.cops.lint_else_layout
+
+pub const COP_NAME: str = "Lint/ElseLayout"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintElseLayout), notes: "a non-integer or negative `IndentationWidth`/`Width` goes to the bridge" }
+
+pub const MSG: str = "Odd `else` layout detected. Did you mean to use `elsif`?"
+
+@derive(Copy)
+pub struct ElseLayout {
+
+}
+
+@derive(Copy)
+pub struct Settings {
+    width: u64
+}
+
+/// A non-negative integer setting; `None` for unset/`nil`/`false` (Ruby's
+/// `||` falls through).
+pub fn width_param(v: Option<view rn.config.value.Value>) -> Result<Option<u64>, str> {
+    match v {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => .Ok(Option<u64>.None)
+        .Some(rn.config.value.Value.Int(i)) if i >= 0 => .Ok(Option.Some(i.to_u64()))
+        .Some(other) => .Err("unsupported IndentationWidth ${other.to_s()}")
+    }
+}
+
+pub fn ElseLayout.name(self_: ElseLayout) -> str from {} { COP_NAME }
+
+pub fn ElseLayout.native_autocorrect(self_: ElseLayout) -> bool { true }
+
+pub fn ElseLayout.configure(self_: ElseLayout, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let own = (match width_param(cop_config.get("IndentationWidth")) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    let width = match own {
+        .Some(w) => w
+        .None => {
+            let iw = config.for_cop("Layout/IndentationWidth")
+            ((match width_param((match iw { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })) { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) }) ?? 2)
+        }
+    }
+    if config.parser_engine() != "parser_prism" && config.parser_engine() != "parser_whitequark" { return .Err("unsupported ParserEngine") }
+    .Ok(rn.cops.ConfiguredCop.LintElseLayoutSettings(Box.new(Settings { width })))
+}
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { width: self_.width, whitequark: file.config.parser_engine() == "parser_whitequark", seen: Set.new(), out: [] }, WalkerCx { file })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode]) {
+        let node = nodes.node(id)
+        let c = if node.as_if_node() is .Some(n) { Cond.of_if(n) } else if node.as_unless_node() is .Some(n) { Cond.of_unless(n) } else { Option<Cond>.None }
+        if c is .Some(c) { w.on_if(w_cx, c) }
+    }
+    w.out
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    width: u64
+    whitequark: bool
+    seen: Set<(u64, u64)>
+    out: Vec<rn.offense.Offense>
+}
+
+/// The parts of a Parser `if` node the cop reads.
+pub struct Cond {
+    /// Start of the keyword (`if`/`elsif`/`unless`): the node's column.
+    start: u64
+    /// End of the node's expression (for `single_line?`).
+    end: u64
+    predicate_end: u64
+    then_loc: Option<prism.Location>
+    /// The `else` keyword when the node's else is a plain `else`.
+    else_kw: Option<prism.Location>
+    /// The else body's statements (empty when there is none).
+    else_body: Vec<prism.Node>
+    /// The `elsif` node when the node's else is one.
+    elsif: Option<prism.IfNode>
+    /// The keyword is `if` (`IfNode#if?`).
+    is_if: bool
+}
+
+pub fn stmts(s: Option<prism.StatementsNode>) -> Vec<prism.Node> {
+    ((match s { .Some(s) => Option<Vec<prism.Node>>.Some(({
+        let o3_: Vec<prism.Node> = []
+        for x2_ in s.body().iter() { o3_.push(x2_) }
+        o3_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+}
+
+/// `None` for ternaries and modifier forms (which have no `else`).
+pub fn Cond.of_if(node: prism.IfNode) -> Option<Cond> {
+    let kw = (match node.if_keyword_loc() { .Some(t4_) => t4_, .None => return .None })
+    let loc = node.location()
+    if kw.start() != loc.start() { return .None }
+    let is_if = kw.as_slice() == b"if"
+    let (else_kw, else_body, elsif) = match node.subsequent() {
+        .Some(sub) => {
+            if sub.as_else_node() is .Some(e) {
+                (Option.Some(e.else_keyword_loc()), stmts(e.statements()), Option<prism.IfNode>.None)
+            } else { (Option<prism.Location>.None, Vec.new<prism.Node>(), sub.as_if_node()) }
+        }
+        .None => (Option<prism.Location>.None, Vec.new<prism.Node>(), Option<prism.IfNode>.None)
+    }
+    let end = if is_if { loc.end() } else {
+        // `condition_map` without an `end` token: the else body, else
+        // the `else` keyword (only reached with a plain `else`; an
+        // `elsif` or no else never gets an offense from this node).
+        match (rs.seq.last(else_body), else_kw) {
+            (.Some(last), _) => last.location().end()
+            (.None, .Some(k)) => k.end()
+            (.None, .None) => loc.end()
+        }
+    }
+    .Some(Cond { start: kw.start(), end, predicate_end: node.predicate().location().end(), then_loc: node.then_keyword_loc(), else_kw, else_body, elsif, is_if })
+}
+
+pub fn Cond.of_unless(node: prism.UnlessNode) -> Option<Cond> {
+    let kw = node.unless_keyword_loc()
+    let loc = node.location()
+    if kw.start() != loc.start() { return .None }
+    let (else_kw, else_body) = match node.else_clause() {
+        .Some(e) => (Option.Some(e.else_keyword_loc()), stmts(e.statements()))
+        .None => (Option<prism.Location>.None, Vec.new<prism.Node>())
+    }
+    .Some(Cond { start: kw.start(), end: loc.end(), predicate_end: node.predicate().location().end(), then_loc: node.then_keyword_loc(), else_kw, else_body, elsif: Option<prism.IfNode>.None, is_if: false })
+}
+
+/// `else_branch&.begin_type?` (an `elsif` is an `if`).
+pub fn Cond.else_is_begin(self_: Cond) -> bool {
+    match self_.else_body {
+        s5_ if s5_.len() == 0 => false
+        s6_ if s6_.len() == 1 => {
+            let one = s6_[0]
+            one.as_parentheses_node().is_some()
+        }
+        _ => true
+    }
+}
+
+/// The else branch's first expression as Parser sees it (`begin`'s first
+/// child, or the branch itself), when the else is a plain `else`.
+pub fn Cond.first_else(self_: Cond) -> Option<(u64, u64)> {
+    match self_.else_body {
+        s7_ if s7_.len() == 0 => .None
+        s8_ if s8_.len() == 1 => {
+            let one = s8_[0]
+            match one.as_parentheses_node() {
+                .Some(p) => {
+                    let body = (match p.body() { .Some(t9_) => t9_, .None => return .None })
+                    match body.as_statements_node() {
+                        .Some(s) => (match s.body().first() { .Some(n) => Option.Some(first_else_range(n)), .None => Option<(u64, u64)>.None })
+                        .None => .Some(first_else_range(body))
+                    }
+                }
+                .None => .Some(first_else_range(one))
+            }
+        }
+        s10_ => {
+            let first = s10_[0]
+            .Some(first_else_range(first))
+        }
+    }
+}
+
+pub fn Walker.on_if(mut self_: Walker, self__cx: WalkerCx, c: Cond) {
+    let src = self__cx.file.source
+    if self_.then(self__cx, c) && !c.else_is_begin() { return }
+    if rn.cops.util.line0(src, c.start) == rn.cops.util.line0(src, c.end) { return }
+    self_.check(self__cx, c)
+}
+
+/// `then?`: `loc.begin` is a `then`.
+pub fn Walker.then(self_: Walker, self__cx: WalkerCx, c: Cond) -> bool {
+    match c.then_loc {
+        .Some(t) => {
+            t.as_slice() == b"then" && (!self_.whitequark || t.start() >= c.predicate_end)
+        }
+        .None => false
+    }
+}
+
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, c: Cond) {
+    if c.else_kw.is_some() { self_.check_else(self__cx, c) } else if c.is_if && c.elsif is .Some(e) && Cond.of_if(e) is .Some(ec) {
+        // `check(else_branch)`: the `elsif`'s own `else` (`check_else`
+        // returns at once unless it is plain); an `elsif` is not `if?`,
+        // so no deeper.
+        self_.check_else(self__cx, ec)
+    }
+}
+
+pub fn Walker.check_else(mut self_: Walker, self__cx: WalkerCx, c: Cond) {
+    let .Some(else_kw) = c.else_kw else { return }
+    let .Some((b, e)) = c.first_else() else { return }
+    let src = self__cx.file.source
+    let else_end = else_kw.end()
+    if rn.cops.util.line0(src, b) != rn.cops.util.line0(src, else_kw.start()) { return }
+    if !self_.seen.insert((b, e)) { return }
+    let indent = rs.text.repeat(" ", rn.cops.util.column(src, c.start) + self_.width)
+    // `corrector.insert_after(node.loc.else, "\n")`, then
+    // `corrector.replace(range_between(else.end_pos, first_else.begin_pos),
+    // indentation(node))`.
+    let corrector = rn.corrector.Corrector.new(src.raw.len())
+    let built = (match corrector.insert_after(else_kw.start(), else_end, "\n") { .Ok(()) => corrector.replace(else_end, b, indent), .Err(v11_) => Result<(), rn.corrector.CorrectorError>.Err(v11_) })
+    let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), b, e, (if built.is_ok() { Option.Some([]) } else { Option<Vec<rn.offense.Edit>>.None }))
+    if built.is_ok() { o.corrector = Option.Some(move corrector) }
+    self_.out.push(move o)
+}
+
+pub fn first_else_range(n: prism.Node) -> (u64, u64) { (n.location().start(), n.location().end()) }

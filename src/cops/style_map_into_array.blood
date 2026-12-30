@@ -1,0 +1,384 @@
+namespace rn.cops.style_map_into_array
+
+pub const COP_NAME: str = "Style/MapIntoArray"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleMapIntoArray), status: rn.cops.Status.Verified, notes: "on the shared VariableForce port, stopping with it on Lint/UselessAssignment's HookError (and raising upstream's NoMethodError when no scope was left); 0 diffs: spec corpus, real-world corpus own/default config (--only), PreferredMethods variants, -a/-A difftests, adversarial edge files at 2.6/2.7/3.4 (scopes, branches, loops, op-assign, masgn, rescue, patterns, tap/asgn paths, return value use, numbered/it blocks, CRLF, multibyte), binding(...) with childless Parser arguments" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct MapIntoArray {
+
+}
+
+pub struct Configured {
+    /// `new_method_name`.
+    method: str
+}
+
+pub fn MapIntoArray.name(self_: MapIntoArray) -> str from {} { COP_NAME }
+
+pub fn MapIntoArray.configure(self_: MapIntoArray, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // config.for_cop('Style/CollectionMethods').dig('PreferredMethods', 'map') || 'map'
+    let method = "map".clone()
+    if (match config.for_cop("Style/CollectionMethods") { .Some(c) => c.get("PreferredMethods"), .None => Option<view rn.config.value.Value>.None }) is .Some(pm) {
+        match pm {
+            rn.config.value.Value.Nil => {}
+            rn.config.value.Value.Hash(h) => match rn.config.value.hget(h, "map") {
+                .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => {}
+                .Some(rn.config.value.Value.Str(s)) => { method = s.clone() }
+                .Some(v) => { return .Err("unsupported PreferredMethods map ${v.to_s()}") }
+            }
+            v => return .Err("unsupported PreferredMethods ${v.to_s()}")
+        }
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleMapIntoArray(Box.new(Configured { method })))
+}
+
+pub fn MapIntoArray.native_autocorrect(self_: MapIntoArray) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let tree = file.variable_force_tree()
+    check(file.source, tree, self_, Option.Some(file))
+}
+
+pub fn check(source: rn.source.SourceFile, tree: rn.cops.mixins.variable_force.Tree, cfg: Configured, file: Option<view rn.cops.FileContext>) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    // Upstream's only hook, `after_leaving_scope`: `(@scopes ||= []) << scope`.
+    let collect = rn.cops.mixins.variable_force.LeftScopes { scopes: [] }
+    let vf_cx = rn.cops.mixins.variable_force.VariableForceCx { tree }
+    let vf = match file {
+        .Some(file) => rn.cops.mixins.variable_force.VariableForce.run_joined(tree, mut collect, COP_NAME, file)
+        .None => rn.cops.mixins.variable_force.VariableForce.run(tree, mut collect)
+    }
+    // find_dest_var: `@scopes.lazy.filter_map { |s| s.variables[name] }`
+    // (the current variable of each name), then the one referenced by the
+    // `lvar`.
+    let by_ref: Map<u64, u64> = Map.new()
+    for scope_ in collect.scopes {
+        for v in vf.scopes[scope_].variables {
+            for r in vf.variables[v].references { let _ = rs.get_or_insert(mut by_ref, r.node, v) }
+        }
+    }
+    let c = Checker { source, t: tree, vf, by_ref, cfg }
+    let out: Vec<rn.offense.Offense> = Vec.new()
+    for n in 0..tree.nodes.len() {
+        if !tree.ty(n).is_any_block() { continue }
+        if collect.scopes.is_empty() && file is .Some(file) {
+            // The shared force stopped (`Lint/UselessAssignment`'s
+            // HookError) before this cop left any scope: `@scopes` is still
+            // nil, and `find_dest_var` raises for every each-with-push block.
+            if c.each_block_with_push(n).is_some() {
+                let begin = tree.range(n).0
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(source, begin) + 1), column: Option.Some(rn.cops.util.column(source, begin)), class: "NoMethodError", message: "undefined method `lazy' for nil" })
+            }
+            continue
+        }
+        if c.on_block(n) is .Some(o) { out.push(move o) }
+    }
+    out
+}
+
+pub struct Checker {
+    source: view rn.source.SourceFile
+    t: view rn.cops.mixins.variable_force.Tree
+    vf: view rn.cops.mixins.variable_force.VariableForce
+    by_ref: Map<u64, u64>
+    cfg: view Configured
+}
+
+/// The parts of a matched `each` block.
+@derive(Copy)
+pub struct Each {
+    block: u64
+    send: u64
+    push: u64
+    recv: u64
+    arg: u64
+}
+
+pub fn Checker.prism(self_: Checker, n: u64) -> Option<prism.Node> { self_.t.prism(n) }
+
+pub fn Checker.on_block(self_: Checker, node: u64) -> Option<rn.offense.Offense> {
+    let t = self_.t
+    let m = (match self_.each_block_with_push(node) { .Some(t0_) => t0_, .None => return .None })
+    let v = (match self_.by_ref.get_cloned(m.recv) { .Some(t1_) => t1_, .None => return .None })
+    let var = self_.vf.variables[v]
+    let tap = self_.empty_array_tap(var.declaration_node)
+    // offending_empty_array_tap?
+    let asgn = if (match tap { .Some(tb) => match t.child(tb, 2) { .Some(rn.cops.mixins.variable_force.Child.Node(c)) => c == node, _ => false }, .None => false }) { Option<u64>.None } else {
+        // find_closest_assignment
+        let asgn = (match ({
+            let o4_: Option<u64> = .None
+            let v6_ = var.assignments
+            for i5_ in 0..v6_.len() {
+                let a = v6_[v6_.len() - 1 - i5_]
+                let x3_ = self_.vf.assignments[a].node
+                let a = x3_
+                if (t.range(a).1 < t.range(node).0) {
+                    o4_ = .Some(x3_)
+                    break
+                }
+            }
+            o4_
+        }) { .Some(t2_) => t2_, .None => return .None })
+        if !self_.empty_array_asgn(asgn) || !self_.dest_used_only_for_mapping(node, v, asgn) { return .None }
+        Option.Some(asgn)
+    }
+    let corrector = if self_.return_value_used(node) { Option<rn.corrector.Corrector>.None } else { rs.res.ok(self_.correct(m, v, tap, asgn)) }
+    let (begin, end) = t.range(node)
+    .Some(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Use `${self_.cfg.method}` instead of `each` to map elements into an array.", begin, end, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+}
+
+/// `each_block_with_push?`.
+pub fn Checker.each_block_with_push(self_: Checker, node: u64) -> Option<Each> {
+    let t = self_.t
+    let parent = (match t.parent(node) { .Some(t7_) => t7_, .None => return .None })
+    if !match (t.ty(parent)) {
+        rn.cops.mixins.variable_force.Type.Begin | rn.cops.mixins.variable_force.Type.Kwbegin | rn.cops.mixins.variable_force.Type.Block => true
+        _ => false
+    } { return .None }
+    // (send !{nil? self} :each)
+    let send = (match t.child_node(node, 0) { .Some(t8_) => t8_, .None => return .None })
+    if t.ty(send) != rn.cops.mixins.variable_force.Type.Send || t.nodes[send].name != b"each" || t.nodes[send].children.len() != 2 { return .None }
+    let r = (match t.child_node(send, 0) { .Some(t9_) => t9_, .None => return .None })
+    if match (self_.prism(r)) {
+        .Some(k10_) if k10_.kind() == prism.Kind.SelfNode => true
+        _ => false
+    } { return .None }
+    // (send (lvar _) {:<< :push :append} #suitable_argument_node?)
+    let push = (match t.child_node(node, 2) { .Some(t11_) => t11_, .None => return .None })
+    if t.ty(push) != rn.cops.mixins.variable_force.Type.Send || !match (t.nodes[push].name) {
+        k12_ if (k12_ == b"<<" || k12_ == b"push" || k12_ == b"append") => true
+        _ => false
+    } || t.nodes[push].children.len() != 3 { return .None }
+    let recv = (match t.child_node(push, 0) { .Some(t13_) => t13_, .None => return .None })
+    if t.ty(recv) != rn.cops.mixins.variable_force.Type.Lvar { return .None }
+    let arg = (match t.child_node(push, 2) { .Some(t14_) => t14_, .None => return .None })
+    if !self_.suitable_argument_node(arg) { return .None }
+    .Some(Each { block: node, send, push, recv, arg })
+}
+
+/// `!{splat forwarded-restarg forwarded-args (hash (forwarded-kwrestarg)) block-pass}`.
+pub fn Checker.suitable_argument_node(self_: Checker, arg: u64) -> bool {
+    let t = self_.t
+    match t.ty(arg) {
+        rn.cops.mixins.variable_force.Type.Splat | rn.cops.mixins.variable_force.Type.BlockPass => false
+        rn.cops.mixins.variable_force.Type.Hash => {
+            let kids: Vec<u64> = ({
+                let o16_: Vec<u64> = []
+                for x15_ in t.child_nodes(arg) { o16_.push(x15_) }
+                o16_
+            })
+            !(kids.len() == 1 && (match (match self_.prism(kids[0]) { .Some(p) => p.as_assoc_splat_node(), .None => Option<prism.AssocSplatNode>.None }) { .Some(s) => s.value().is_none(), .None => false }))
+        }
+        _ => !match (self_.prism(arg)) {
+            .Some(k17_) if k17_.kind() == prism.Kind.ForwardingArgumentsNode => true
+            _ => false
+        }
+    }
+}
+
+/// `empty_array_tap`: `^^$(block (send (array) :tap) (args (arg _)) ...)`.
+pub fn Checker.empty_array_tap(self_: Checker, decl: u64) -> Option<u64> {
+    let t = self_.t
+    let gp = (match t.parent((match t.parent(decl) { .Some(t19_) => t19_, .None => return .None })) { .Some(t18_) => t18_, .None => return .None })
+    if t.ty(gp) != rn.cops.mixins.variable_force.Type.Block { return .None }
+    let send = (match t.child_node(gp, 0) { .Some(t20_) => t20_, .None => return .None })
+    if t.ty(send) != rn.cops.mixins.variable_force.Type.Send || t.nodes[send].name != b"tap" || t.nodes[send].children.len() != 2 { return .None }
+    let recv = (match t.child_node(send, 0) { .Some(t21_) => t21_, .None => return .None })
+    if t.ty(recv) != rn.cops.mixins.variable_force.Type.Array || !t.nodes[recv].children.is_empty() { return .None }
+    let args = (match t.child_node(gp, 1) { .Some(t22_) => t22_, .None => return .None })
+    if t.ty(args) != rn.cops.mixins.variable_force.Type.Args || t.nodes[args].children.len() != 1 { return .None }
+    let arg = (match t.child_node(args, 0) { .Some(t23_) => t23_, .None => return .None })
+    (if (t.ty(arg) == rn.cops.mixins.variable_force.Type.Arg) { Option.Some(gp) } else { Option<u64>.None })
+}
+
+/// `empty_array_asgn?`.
+pub fn Checker.empty_array_asgn(self_: Checker, asgn: u64) -> bool {
+    let t = self_.t
+    if t.ty(asgn) != rn.cops.mixins.variable_force.Type.Lvasgn { return false }
+    let .Some(value) = t.child_node(asgn, 1) else { return false }
+    match t.ty(value) {
+        rn.cops.mixins.variable_force.Type.Array => t.nodes[value].children.is_empty()
+        rn.cops.mixins.variable_force.Type.Send => (match (match self_.prism(value) { .Some(p) => p.as_call_node(), .None => Option<prism.CallNode>.None }) { .Some(c) => empty_array_call(c), .None => false })
+        _ => false
+    }
+}
+
+/// `dest_used_only_for_mapping?`.
+pub fn Checker.dest_used_only_for_mapping(self_: Checker, block: u64, v: u64, asgn: u64) -> bool {
+    let t = self_.t
+    let (ab, ae) = t.range(asgn)
+    let (bb, be) = t.range(block)
+    let (rb, re) = (std.num.min(ab, bb), std.num.max(ae, be))
+    let var = self_.vf.variables[v]
+    t.parent(asgn).is_some() && t.parent(asgn) == t.parent(block) && ({
+        let o25_: u64 = 0
+        for q26_ in var.references {
+            let r = q26_
+            if !(dest_used_only_for_mapping_inside(t, rb, re, r.node)) { continue }
+            let x24_ = q26_
+            o25_ += 1
+        }
+        o25_
+    }) == 1 && ({
+        let o28_: u64 = 0
+        for q29_ in var.assignments {
+            let a = q29_
+            if !(dest_used_only_for_mapping_inside(t, rb, re, self_.vf.assignments[a].node)) { continue }
+            let x27_ = q29_
+            o28_ += 1
+        }
+        o28_
+    }) == 1
+}
+
+/// `return_value_used?`.
+pub fn Checker.return_value_used(self_: Checker, node: u64) -> bool {
+    let t = self_.t
+    let .Some(parent) = t.parent(node) else { return false }
+    match t.ty(parent) {
+        rn.cops.mixins.variable_force.Type.Begin | rn.cops.mixins.variable_force.Type.Kwbegin => {
+            self_.right_sibling(node).is_none() && self_.return_value_used(parent)
+        }
+        rn.cops.mixins.variable_force.Type.Def | rn.cops.mixins.variable_force.Type.Defs => {
+            let name = t.nodes[parent].name
+            let initialize = t.ty(parent) == rn.cops.mixins.variable_force.Type.Def && name == b"initialize"
+            let assignment = name.ends_with(b"=") && !match name {
+                k30_ if (k30_ == b"==" || k30_ == b"===" || k30_ == b"!=" || k30_ == b"<=" || k30_ == b">=") => true
+                _ => false
+            }
+            !(initialize || assignment)
+        }
+        rn.cops.mixins.variable_force.Type.Block | rn.cops.mixins.variable_force.Type.Numblock | rn.cops.mixins.variable_force.Type.Itblock => !(match t.child_node(parent, 0) { .Some(s) => match (t.nodes[s].name) {
+            k31_ if (k31_ == b"each" || k31_ == b"tap") => true
+            _ => false
+        }, .None => false })
+        rn.cops.mixins.variable_force.Type.For | rn.cops.mixins.variable_force.Type.Ensure => false
+        _ => true
+    }
+}
+
+/// `right_sibling` (a node, or `nil`).
+pub fn Checker.right_sibling(self_: Checker, node: u64) -> Option<rn.cops.mixins.variable_force.Child> {
+    let t = self_.t
+    let p = (match t.parent(node) { .Some(t32_) => t32_, .None => return .None })
+    let i = (match t.sibling_index(node) { .Some(t33_) => t33_, .None => return .None })
+    match t.child(p, i.to_i64() + 1) {
+        .None | .Some(rn.cops.mixins.variable_force.Child.Nil) => Option<rn.cops.mixins.variable_force.Child>.None
+        .Some(c) => Option.Some(c)
+    }
+}
+
+pub fn Checker.correct(self_: Checker, m: Each, v: u64, tap: Option<u64>, asgn: Option<u64>) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let t = self_.t
+    let src = self_.source.raw
+    let k = rn.corrector.Corrector.new(src.len())
+    let (bb, be) = t.range(m.block)
+    let (sb, se) = (t.nodes[m.send].name_loc ?? t.range(m.send))
+    (match k.replace(sb, se, self_.cfg.method) { .Ok(t35_) => t35_, .Err(e_) => return .Err(e_) })
+    if tap is .Some(tb) {
+        // remove_tap
+        (match k.remove(t.range(tb).0, bb) { .Ok(t36_) => t36_, .Err(e_) => return .Err(e_) })
+        if self_.block_end(tb) is .Some((eb, ee)) {
+            (match k.remove(space_left(src, eb), ee) { .Ok(t37_) => t37_, .Err(e_) => return .Err(e_) })
+        }
+    } else if asgn is .Some(a) {
+        // remove_assignment
+        let (ab, ae) = t.range(a)
+        let ae = space_right(src, ae, true)
+        let ae = space_right(src, ae, false)
+        (match k.remove(ab, ae) { .Ok(t38_) => t38_, .Err(e_) => return .Err(e_) })
+    }
+    // correct_push_node
+    let (pb, pe) = t.range(m.push)
+    let (gb, ge) = t.range(m.arg)
+    if match t.prism(m.arg) {
+        .Some(k39_) if k39_.kind() == prism.Kind.KeywordHashNode => true
+        _ => false
+    } {
+        (match k.wrap(gb, ge, "{ ", " }") { .Ok(t40_) => t40_, .Err(e_) => return .Err(e_) })
+    }
+    (match k.remove(pb, gb) { .Ok(t41_) => t41_, .Err(e_) => return .Err(e_) })
+    (match k.remove(ge, pe) { .Ok(t42_) => t42_, .Err(e_) => return .Err(e_) })
+    // correct_return_value_handling
+    let name = self_.vf.variables[v].name
+    if self_.right_sibling(m.block) is .Some(rn.cops.mixins.variable_force.Child.Node(next)) && t.ty(next) == rn.cops.mixins.variable_force.Type.Lvar && t.nodes[next].name == name {
+        let (nb, ne) = t.range(next)
+        (match k.remove(space_left(src, nb), ne) { .Ok(t43_) => t43_, .Err(e_) => return .Err(e_) })
+    }
+    let (rb, re) = t.range(m.recv)
+    let text: Vec<u8> = Vec.new()
+    self_.source.buffer_bytes(rb, re, mut text)
+    rs.bytes.extend(mut text, b" = ")
+    (match k.insert_before(bb, be, text) { .Ok(t44_) => t44_, .Err(e_) => return .Err(e_) })
+    .Ok(move k)
+}
+
+/// `block_node.loc.end` of a literal block.
+pub fn Checker.block_end(self_: Checker, block: u64) -> Option<(u64, u64)> {
+    let send = (match self_.t.child_node(block, 0) { .Some(t45_) => t45_, .None => return .None })
+    let call = (match (match self_.prism(send) { .Some(t47_) => t47_, .None => return .None }).as_call_node() { .Some(t46_) => t46_, .None => return .None })
+    let lit = (match (match call.block() { .Some(t49_) => t49_, .None => return .None }).as_block_node() { .Some(t48_) => t48_, .None => return .None })
+    let l = lit.closing_loc()
+    .Some((l.start(), l.end()))
+}
+
+/// `empty_array_asgn?`'s `send` values: `Array[]`, `Array.new`,
+/// `Array.new([])`, `Array([])` (`Array` or `::Array`).
+pub fn empty_array_call(call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || call.block().is_some() { return false }
+    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o51_: Vec<prism.Node> = []
+        for x50_ in a.arguments().iter() { o51_.push(x50_) }
+        o51_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    match call.receiver() {
+        .Some(r) => {
+            if !rn.cops.util.shapes.is_global_const(r, [b"Array"]) { return false }
+            match call.name().as_slice() {
+                k52_ if k52_ == b"[]" => args.is_empty()
+                k53_ if k53_ == b"new" => args.is_empty() || (args.len() == 1 && empty_array_call_empty_arr(args[0]))
+                _ => false
+            }
+        }
+        .None => call.name().as_slice() == b"Array" && args.len() == 1 && empty_array_call_empty_arr(args[0])
+    }
+}
+
+/// `range_with_surrounding_space(side: :right)` end: spaces and tabs, then
+/// newlines when `newlines` (a CRLF is one newline of the buffer).
+pub fn space_right(s: [u8], e: u64, newlines: bool) -> u64 {
+    let e = e
+    while e < s.len() && match (s[e]) {
+        ' ' | '\t' => true
+        _ => false
+    } { e += 1 }
+    if !newlines { return e }
+    loop {
+        if rs.seq.get(s, e) == Option.Some('\n') { e += 1 } else if rs.seq.get(s, e) == Option.Some('\r') && rs.seq.get(s, e + 1) == Option.Some('\n') { e += 2 } else { return e }
+    }
+}
+
+/// `range_with_surrounding_space(side: :left)` begin: spaces and tabs,
+/// then newlines.
+pub fn space_left(s: [u8], b: u64) -> u64 {
+    let b = b
+    while b > 0 && match (s[b - 1]) {
+        ' ' | '\t' => true
+        _ => false
+    } { b -= 1 }
+    while b > 0 && s[b - 1] == '\n' {
+        b -= 1
+        if b > 0 && s[b - 1] == '\r' { b -= 1 }
+    }
+    b
+}
+
+pub fn dest_used_only_for_mapping_inside(t: rn.cops.mixins.variable_force.Tree, rb: u64, re: u64, n: u64) -> bool {
+    let (b, e) = t.range(n)
+    b >= rb && e <= re
+}
+
+pub fn empty_array_call_empty_arr(n: prism.Node) -> bool {
+    (match n.as_array_node() { .Some(a) => a.elements().first().is_none(), .None => false })
+}

@@ -1,0 +1,661 @@
+namespace rn.cops.lint_useless_times
+
+pub const COP_NAME: str = "Lint/UselessTimes"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessTimes), notes: "0 diffs: spec corpus, rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config; no cop options), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; fix_indentation RangeError reproduced." }
+
+@derive(Copy)
+pub struct UselessTimes {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn UselessTimes.name(self_: UselessTimes) -> str from {} { COP_NAME }
+
+pub fn UselessTimes.configure(self_: UselessTimes, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintUselessTimesCfg(Box.new(Cfg {})))
+}
+
+pub fn UselessTimes.native_autocorrect(self_: UselessTimes) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    let nodes = file.nodes()
+    // Only a `times` send is ever reported (`on_send`,
+    // `on_op_asgn_send`); without one the walk finds nothing.
+    if !({
+        let o1_ = false
+        for x0_ in nodes.calls() {
+            let (_, c) = x0_
+            if (investigate_times(c.name().as_slice())) {
+                o1_ = true
+                break
+            }
+        }
+        o1_
+    }) && !({
+        let o3_ = false
+        for x2_ in nodes.of(prism.Kind.CallOperatorWriteNode) {
+            let (_, n) = x2_
+            if (({
+                investigate_times(rs.opt.unwrap(n.as_call_operator_write_node()).read_name().as_slice())
+            })) {
+                o3_ = true
+                break
+            }
+        }
+        o3_
+    }) && !({
+        let o5_ = false
+        for x4_ in nodes.of(prism.Kind.CallOrWriteNode) {
+            let (_, n) = x4_
+            if (investigate_times(rs.opt.unwrap(n.as_call_or_write_node()).read_name().as_slice())) {
+                o5_ = true
+                break
+            }
+        }
+        o5_
+    }) && !({
+        let o7_ = false
+        for x6_ in nodes.of(prism.Kind.CallAndWriteNode) {
+            let (_, n) = x6_
+            if (investigate_times(rs.opt.unwrap(n.as_call_and_write_node()).read_name().as_slice())) {
+                o7_ = true
+                break
+            }
+        }
+        o7_
+    }) { return [] }
+    let (w, w_cx) = (Walker { offenses: [], send_children: Set.new(), whitequark: file.config.parser_engine() == "parser_whitequark", signs: Map.new() }, WalkerCx { file })
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.IndexTargetNode, prism.Kind.CallTargetNode]) {
+        let node = nodes.node(id)
+        match nodes.kind(id) {
+            prism.Kind.CallNode => {
+                // A `MatchWriteNode`'s call (Parser's `match_with_lvasgn`)
+                // was walked into without `visit_call_node`: its operands'
+                // parent is not a `send`.
+                if (match nodes.parent(id) { .Some(p) => Option.Some(nodes.kind(p)), .None => Option<prism.Kind>.None }) != Option.Some(prism.Kind.MatchWriteNode) { w.walk_call_node(w_cx, rs.opt.unwrap(node.as_call_node())) }
+            }
+            prism.Kind.CallOperatorWriteNode => {
+                w.walk_call_operator_write_node(w_cx, rs.opt.unwrap(node.as_call_operator_write_node()))
+            }
+            prism.Kind.CallOrWriteNode => {
+                w.walk_call_or_write_node(w_cx, rs.opt.unwrap(node.as_call_or_write_node()))
+            }
+            prism.Kind.CallAndWriteNode => {
+                w.walk_call_and_write_node(w_cx, rs.opt.unwrap(node.as_call_and_write_node()))
+            }
+            prism.Kind.IndexOperatorWriteNode => {
+                w.walk_index_operator_write_node(w_cx, rs.opt.unwrap(node.as_index_operator_write_node()))
+            }
+            prism.Kind.IndexOrWriteNode => {
+                w.walk_index_or_write_node(w_cx, rs.opt.unwrap(node.as_index_or_write_node()))
+            }
+            prism.Kind.IndexAndWriteNode => {
+                w.walk_index_and_write_node(w_cx, rs.opt.unwrap(node.as_index_and_write_node()))
+            }
+            prism.Kind.IndexTargetNode => {
+                w.walk_index_target_node(w_cx, rs.opt.unwrap(node.as_index_target_node()))
+            }
+            _ => w.walk_call_target_node(w_cx, rs.opt.unwrap(node.as_call_target_node()))
+        }
+    }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+    /// Ranges of the Parser nodes whose parent is a `send`.
+    send_children: Set<(u64, u64)>
+    /// Under parser_whitequark.
+    whitequark: bool
+    /// The literals a spaced sign folds into (`- 1.times`): literal start to
+    /// the sign's start and whether it negates.
+    signs: Map<u64, (u64, bool)>
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+/// The integer's decimal text and whether it is at most 1, negated when a
+/// spaced sign folds into it (`negate`).
+pub fn int_count(node: prism.Node, src: rn.source.SourceFile, negate: bool) -> Option<(str, bool)> {
+    if node.as_integer_node() is .Some(i) {
+        let value = i.value()
+        let (negative, digits) = value.to_u32_digits()
+        let negative = negative != negate
+        let zero = digits.all({ d => d == 0 })
+        let small = (digits.len() < 2 || digits[1..].all({ d => d == 0 })) && (match rs.seq.first(digits) { .Some(d) => d <= 1, .None => true })
+        let text = decimal(digits)
+        return .Some(if negative && !zero { ("-${text}", true) } else { (text, small) })
+    }
+    if node.as_source_line_node().is_some() {
+        let line = rn.cops.util.line0(src, node.location().start()) + 1
+        return .Some(("${line}", line <= 1))
+    }
+    .None
+}
+
+/// Decimal text of a little-endian base-2^32 magnitude.
+pub fn decimal(digits: [u32]) -> str {
+    let mag: Vec<u32> = digits.to_vec()
+    while mag.len() > 1 && rs.opt.unwrap(rs.seq.last(mag)) == 0 { let _ = mag.try_pop() }
+    // Prism may give zero as an empty magnitude.
+    if mag.len() <= 1 { return "${rs.seq.first(mag) ?? 0}" }
+    let out: Vec<u8> = Vec.new()
+    while !(mag.len() == 1 && mag[0] == 0) {
+        let rem: u64 = 0
+        let i = mag.len()
+        while i > 0 {
+            i -= 1
+            let cur = (rem << 32) | mag[i].to_u64()
+            mag[i] = (cur / 10).to_u32()
+            rem = cur % 10
+        }
+        out.push('0' + rem.to_u8())
+        while mag.len() > 1 && rs.opt.unwrap(rs.seq.last(mag)) == 0 { let _ = mag.try_pop() }
+    }
+    out.reverse()
+    std.text.from_utf8_lossy(out)
+}
+
+/// What the corrector block does.
+pub enum Correction {
+    None
+    Edit(rn.offense.Edit)
+    /// `fix_indentation` raised `RangeError` with this message.
+    RangeError(str)
+}
+
+pub fn Walker.src(self_: Walker, self__cx: WalkerCx) -> view rn.source.SourceFile { self__cx.file.source }
+
+/// The folded sign (start, negates) of a literal receiver.
+pub fn Walker.sign(self_: Walker, self__cx: WalkerCx, recv: prism.Node) -> Option<(u64, bool)> { self_.signs.get_cloned((recv.location().start())) }
+
+pub fn Walker.register(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) { let _ = self_.send_children.insert(range(node.location())) }
+
+pub fn Walker.register_args(mut self_: Walker, self__cx: WalkerCx, args: Option<prism.ArgumentsNode>) {
+    if args is .Some(args) {
+        for a in args.arguments().iter() { self_.register(self__cx, a) }
+    }
+}
+
+pub fn Walker.message(count: str) -> str { "Useless call to `${count}.times` detected." }
+
+pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { rn.cops.Report, rx.Cache } {
+    if call.is_safe_navigation() || call.name().as_slice() != b"times" || call.arguments().is_some() { return }
+    let .Some(recv) = call.receiver() else { return }
+    let sign = self_.sign(self__cx, recv)
+    let .Some((count, small)) = int_count(recv, self_.src(self__cx), (match sign { .Some(s) => s.1, .None => false })) else { return }
+    let block = Option<prism.BlockNode>.None
+    let proc_name = Option<Vec<u8>>.None
+    match call.block() {
+        .None => {}
+        .Some(b) => {
+            if b.as_block_node() is .Some(bn) { block = Option.Some(bn) } else if b.as_block_argument_node() is .Some(ba) {
+                match (match ba.expression() { .Some(e) => e.as_symbol_node(), .None => Option<prism.SymbolNode>.None }) {
+                    .Some(sym) => { proc_name = Option<Vec<u8>>.Some(sym.unescaped().to_vec()) }
+                    .None => return
+                }
+            } else { return }
+        }
+    }
+    if !small { return }
+    let negative_or_zero = count.starts_with("-") || count == "0"
+    let (begin, end) = range(call.location())
+    // Parser's send starts at a folded sign.
+    let begin = (match sign { .Some(s) => s.0, .None => begin })
+    let correction = if !rn.cops.util.begins_its_line(self_.src(self__cx), begin) || self_.send_children.contains((begin, end)) { Correction.None } else {
+        self_.autocorrect(self__cx, negative_or_zero, begin, end, block, move proc_name)
+    }
+    let msg = Walker.message(count)
+    match correction {
+        Correction.None => {
+            self_.push(self__cx, rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move msg, begin, end, Option<Vec<rn.offense.Edit>>.None))
+        }
+        Correction.Edit(e) => {
+            // An array replacement (`proc_name`): `--format json` prints
+            // the array, while Parser's rewriter joins it when applying,
+            // so the correction itself goes in a corrector (where it is
+            // still an Array: rubocop-md can't rewrite Markdown with it).
+            let applied = (match e.replacement_json { .Some(_) => Option.Some(({
+                let c = rn.corrector.Corrector.new(self_.src(self__cx).raw.len())
+                rs.res.unwrap(c.replace_object(e.begin, e.end, e.replacement.clone(), "Array"))
+                c
+            })), .None => Option<rn.corrector.Corrector>.None })
+            let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move msg, begin, end, Option<Vec<rn.offense.Edit>>.Some([e]))
+            o.corrector = applied
+            self_.push(self__cx, move o)
+        }
+        Correction.RangeError(message) => {
+            if self__cx.file.enabled_lines(COP_NAME, begin, end) {
+                let (line, col) = self_.src(self__cx).line_index().line_col(begin)
+                self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(col), class: "RangeError", message })
+            } else {
+                self_.push(self__cx, rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move msg, begin, end, Option<Vec<rn.offense.Edit>>.None))
+            }
+        }
+    }
+}
+
+pub fn Walker.push(mut self_: Walker, self__cx: WalkerCx, move o: rn.offense.Offense) {
+    if !self_.offenses.any({ x => x.begin == o.begin && x.end == o.end }) { self_.offenses.push(move o) }
+}
+
+/// The `times` send of an `op_asgn`/`or_asgn`/`and_asgn`: flagged, never
+/// corrected (code always follows it on its line).
+pub fn Walker.on_op_asgn_send(mut self_: Walker, self__cx: WalkerCx, recv: Option<prism.Node>, safe_nav: bool, read_name: [u8], message_loc: Option<prism.Location>) {
+    if safe_nav || read_name != b"times" { return }
+    let (.Some(recv), .Some(msg_loc)) = (recv, message_loc) else { return }
+    let sign = self_.sign(self__cx, recv)
+    let .Some((count, small)) = int_count(recv, self_.src(self__cx), (match sign { .Some(s) => s.1, .None => false })) else { return }
+    if !small { return }
+    let begin = (match sign { .Some(s) => s.0, .None => recv.location().start() })
+    let end = msg_loc.end()
+    self_.push(self__cx, rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, Walker.message(count), begin, end, Option<Vec<rn.offense.Edit>>.None))
+}
+
+pub fn Walker.autocorrect(self_: Walker, self__cx: WalkerCx, negative_or_zero: bool, begin: u64, end: u64, block: Option<prism.BlockNode>, move proc_name: Option<Vec<u8>>) -> Correction needs { rx.Cache } {
+    let plain_block = (match block { .Some(x19_) if (match x19_ { b => rn.cops.util.shapes.block_kind(b) == rn.cops.util.shapes.BlockKind.Block }) => Option.Some(x19_), _ => Option<prism.BlockNode>.None })
+    let never = negative_or_zero || (match plain_block { .Some(b) => b.body().is_none(), .None => false })
+    if never { return self_.remove_node(self__cx, begin, end) }
+    if proc_name is .Some(name) {
+        // Upstream replaces with the capture array (`[:name]`).
+        let name = std.text.from_utf8_lossy(name).clone()
+        let names: Vec<str> = [name.clone()]
+        let json = std.json.encode(names)
+        return Correction.Edit(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(name), replacement_json: Option.Some(rn.offense.ReplacementJson.Object(move json)) })
+    }
+    if plain_block is .Some(b) { return self_.autocorrect_block(self__cx, begin, end, b) }
+    Correction.None
+}
+
+pub fn Walker.remove_node(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) -> Correction {
+    // `code_after?`: `/\A\s*[^\s#]/` on the rest of the last line.
+    let raw = self_.src(self__cx).raw
+    let line_end = rn.cops.util.line_end_of(raw, end)
+    let rest = raw[end..std.num.max(line_end, end)]
+    let code_after = false
+    for b in rest {
+        if !rn.cops.util.is_space(b) {
+            code_after = b != '#'
+            break
+        }
+    }
+    if code_after { return Correction.None }
+    Correction.Edit(rn.cops.util.shapes.whole_lines_removal(raw, begin, end))
+}
+
+pub fn Walker.autocorrect_block(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, block: prism.BlockNode) -> Correction needs { rx.Cache } {
+    let .Some(body) = block.body() else { return Correction.None }
+    let (count, block_arg) = block_arguments(block)
+    if count > 1 || orphans_loop_control_keyword(body) { return Correction.None }
+    if count == 1 && block_arg.is_none() { return Correction.None }
+    if block_arg is .Some(name) {
+        let (f, f_cx) = (ReassignFinder { found: false }, ReassignFinderCx { name })
+        f.visit(f_cx, body)
+        if f.found { return Correction.None }
+    }
+    let src = self_.src(self__cx)
+    let (bb, be) = parser_body_range(body)
+    let source = src.text(bb, be).clone()
+    if block_arg is .Some(name) {
+        let name = std.text.from_utf8_lossy(name)
+        if rx.compile("\\b${name}\\b", 0) is .Ok(re) { source = re.replace_all(source, { _ => "0" }) }
+    }
+    let from_ = rn.cops.util.column(src, begin)
+    let to = rn.cops.util.column(src, bb)
+    match fix_indentation(source, from_, to) {
+        .Ok(text) => Correction.Edit(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(text), replacement_json: Option<rn.offense.ReplacementJson>.None })
+        .Err(msg) => Correction.RangeError(move msg)
+    }
+}
+
+/// `fix_indentation(source, from...to)`: Ruby's `split("\n")` (trailing
+/// empty strings dropped), then `line[from...to] = ''` on each later
+/// non-empty line, by characters.
+pub fn fix_indentation(source: str, from_: u64, to: u64) -> Result<str, str> {
+    let lines: Vec<str> = []
+    for l in rs.text.split(source, "\n") { lines.push(l.to_owned()) }
+    while (match rs.seq.last_view(lines) { .Some(l) => l.is_empty(), .None => false }) { let _ = lines.try_pop() }
+    let n31_: u64 = 0
+    for line in mut lines {
+        n31_ += 1
+        if n31_ <= 1 { continue }
+        if line.is_empty() { continue }
+        let chars: Vec<u32> = ({
+            let o26_: Vec<u32> = []
+            for x25_ in rs.text.chars(line) { o26_.push(x25_) }
+            o26_
+        })
+        if from_ > chars.len() { return .Err("${from_}...${to} out of range") }
+        let stop = std.num.min(std.num.max(to, from_), chars.len())
+        let kept: str = ({
+            let o28_ = ""
+            for x27_ in ({
+                let o29_: Vec<u32> = []
+                for x30_ in chars[..from_] { o29_.push(x30_) }
+                for x30_ in chars[stop..] { o29_.push(x30_) }
+                o29_
+            }) { o28_.push_scalar(x27_) }
+            o28_
+        })
+        line = kept
+    }
+    .Ok(rs.seq.join(lines, "\n"))
+}
+
+/// Parser's argument count for the block and the `(args (arg $_))` name.
+pub fn block_arguments(block: prism.BlockNode) -> (u64, Option<Vec<u8>>) {
+    let .Some(params) = block.parameters() else { return (0, Option<Vec<u8>>.None) }
+    let .Some(bp) = params.as_block_parameters_node() else { return (0, Option<Vec<u8>>.None) }
+    let count = bp.locals().len()
+    let lone = Option<Vec<u8>>.None
+    if bp.parameters() is .Some(p) {
+        let requireds: Vec<prism.Node> = []
+        for r in p.requireds().iter() { requireds.push(r) }
+        count += requireds.len() + p.optionals().len() + p.posts().len() + p.keywords().len()
+        if (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_none(), .None => false }) { count += 1 }
+        if p.keyword_rest().is_some() { count += 1 }
+        if p.block().is_some() { count += 1 }
+        if requireds.len() == 1 {
+            let r = requireds[0]
+            lone = (match r.as_required_parameter_node() { .Some(r) => Option<Vec<u8>>.Some(r.name().as_slice().to_vec()), .None => Option<Vec<u8>>.None })
+        }
+    }
+    let arg = if count == 1 { lone } else { Option<Vec<u8>>.None }
+    (count, arg)
+}
+
+/// Parser's expression of a block body.
+pub fn parser_body_range(body: prism.Node) -> (u64, u64) {
+    match body.as_begin_node() {
+        .Some(b) if b.begin_keyword_loc().is_none() => begin_body_range(b)
+        _ => range(body.location())
+    }
+}
+
+/// Parser's `rescue`/`ensure` expression (`eh_keyword_map`) for an implicit
+/// BeginNode.
+pub fn begin_body_range(b: prism.BeginNode) -> (u64, u64) {
+    let stmts = (match b.statements() { .Some(s) => Option.Some(range(s.location())), .None => Option<(u64, u64)>.None })
+    let compound = stmts
+    if b.rescue_clause() is .Some(first) {
+        let last_end: u64 = 0
+        let clause = Option.Some(first)
+        let first_kw = rs.opt.unwrap((match clause { .Some(c) => Option.Some(c.keyword_loc().start()), .None => Option<u64>.None }))
+        while clause is .Some(c) {
+            last_end = resbody_end(c)
+            clause = c.subsequent()
+        }
+        let start = (match stmts { .Some(s) => s.0, .None => first_kw })
+        let end = match b.else_clause() {
+            .Some(e) => match e.statements() {
+                .Some(s) => s.location().end()
+                .None => e.else_keyword_loc().end()
+            }
+            .None => last_end
+        }
+        compound = Option.Some((start, end))
+    }
+    if b.ensure_clause() is .Some(ens) {
+        let kw = range(ens.ensure_keyword_loc())
+        let start = (match compound { .Some(c) => c.0, .None => kw.0 })
+        let end = (match ens.statements() { .Some(s) => s.location().end(), .None => kw.1 })
+        compound = Option.Some((start, end))
+    }
+    (compound ?? range(b.location()))
+}
+
+/// End of Parser's `resbody` expression: its body, else its variable, else
+/// its last exception class, else the `rescue` keyword.
+pub fn resbody_end(r: prism.RescueNode) -> u64 {
+    if r.statements() is .Some(s) { return s.location().end() }
+    if r.reference() is .Some(v) { return v.location().end() }
+    let exceptions = r.exceptions()
+    if exceptions.len() > 0 {
+        let last: u64 = 0
+        for e in exceptions.iter() { last = e.location().end() }
+        return last
+    }
+    r.keyword_loc().end()
+}
+
+pub fn orphans_loop_control_keyword(body: prism.Node) -> bool {
+    let f = LoopControlFinder { depth: 0, found: false }
+    f.visit(body)
+    f.found
+}
+
+/// Finds a `next`/`break`/`redo` with no block or loop around it.
+pub struct LoopControlFinder {
+    depth: u64
+    found: bool
+}
+
+pub fn LoopControlFinder.control(mut self_: LoopControlFinder) { if self_.depth == 0 { self_.found = true } }
+
+/// Visits a node, with the enter and leave hooks.
+pub fn LoopControlFinder.visit(mut self_: LoopControlFinder, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn LoopControlFinder.visit_direct(mut self_: LoopControlFinder, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
+        .SuperNode => self_.visit_super_node(rs.opt.unwrap(node.as_super_node()))
+        .ForwardingSuperNode => self_.visit_forwarding_super_node(rs.opt.unwrap(node.as_forwarding_super_node()))
+        .LambdaNode => self_.visit_lambda_node(rs.opt.unwrap(node.as_lambda_node()))
+        .ForNode => self_.visit_for_node(rs.opt.unwrap(node.as_for_node()))
+        .WhileNode => self_.visit_while_node(rs.opt.unwrap(node.as_while_node()))
+        .UntilNode => self_.visit_until_node(rs.opt.unwrap(node.as_until_node()))
+        .NextNode => self_.visit_next_node(rs.opt.unwrap(node.as_next_node()))
+        .BreakNode => self_.visit_break_node(rs.opt.unwrap(node.as_break_node()))
+        .RedoNode => self_.visit_redo_node(rs.opt.unwrap(node.as_redo_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn LoopControlFinder.visit_below(mut self_: LoopControlFinder, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn LoopControlFinder.visit_call_node(mut self_: LoopControlFinder, node: prism.CallNode) {
+    let blk = (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+    self_.depth += (if blk { 1u64 } else { 0u64 })
+    self_.visit_below(node.as_node())
+    self_.depth -= (if blk { 1u64 } else { 0u64 })
+}
+
+pub fn LoopControlFinder.visit_super_node(mut self_: LoopControlFinder, node: prism.SuperNode) {
+    let blk = (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+    self_.depth += (if blk { 1u64 } else { 0u64 })
+    self_.visit_below(node.as_node())
+    self_.depth -= (if blk { 1u64 } else { 0u64 })
+}
+
+pub fn LoopControlFinder.visit_forwarding_super_node(mut self_: LoopControlFinder, node: prism.ForwardingSuperNode) {
+    let blk = node.block().is_some()
+    self_.depth += (if blk { 1u64 } else { 0u64 })
+    self_.visit_below(node.as_node())
+    self_.depth -= (if blk { 1u64 } else { 0u64 })
+}
+
+pub fn LoopControlFinder.visit_lambda_node(mut self_: LoopControlFinder, node: prism.LambdaNode) {
+    self_.depth += 1
+    self_.visit_below(node.as_node())
+    self_.depth -= 1
+}
+
+pub fn LoopControlFinder.visit_for_node(mut self_: LoopControlFinder, node: prism.ForNode) {
+    self_.depth += 1
+    self_.visit_below(node.as_node())
+    self_.depth -= 1
+}
+
+pub fn LoopControlFinder.visit_while_node(mut self_: LoopControlFinder, node: prism.WhileNode) {
+    let lp = !node.is_begin_modifier()
+    self_.depth += (if lp { 1u64 } else { 0u64 })
+    self_.visit_below(node.as_node())
+    self_.depth -= (if lp { 1u64 } else { 0u64 })
+}
+
+pub fn LoopControlFinder.visit_until_node(mut self_: LoopControlFinder, node: prism.UntilNode) {
+    let lp = !node.is_begin_modifier()
+    self_.depth += (if lp { 1u64 } else { 0u64 })
+    self_.visit_below(node.as_node())
+    self_.depth -= (if lp { 1u64 } else { 0u64 })
+}
+
+pub fn LoopControlFinder.visit_next_node(mut self_: LoopControlFinder, node: prism.NextNode) {
+    self_.control()
+    self_.visit_below(node.as_node())
+}
+
+pub fn LoopControlFinder.visit_break_node(mut self_: LoopControlFinder, node: prism.BreakNode) {
+    self_.control()
+    self_.visit_below(node.as_node())
+}
+
+pub fn LoopControlFinder.visit_redo_node(mut self_: LoopControlFinder, _node: prism.RedoNode) { self_.control() }
+
+/// What [ReassignFinder] reads but never changes.
+@derive(Copy)
+pub struct ReassignFinderCx {
+    name: [u8]
+}
+
+/// `block_reassigns_arg?`: an `lvasgn`, `match_var` or named capture of the
+/// block argument's name.
+pub struct ReassignFinder {
+    found: bool
+}
+
+pub fn ReassignFinder.check(mut self_: ReassignFinder, self__cx: ReassignFinderCx, name: [u8]) { if name == self__cx.name { self_.found = true } }
+
+/// Visits a node, with the enter and leave hooks.
+pub fn ReassignFinder.visit(mut self_: ReassignFinder, self__cx: ReassignFinderCx, node: prism.Node) {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn ReassignFinder.visit_direct(mut self_: ReassignFinder, self__cx: ReassignFinderCx, node: prism.Node) {
+    match node.kind() {
+        .LocalVariableWriteNode => self_.visit_local_variable_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_write_node()))
+        .LocalVariableOperatorWriteNode => self_.visit_local_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_operator_write_node()))
+        .LocalVariableOrWriteNode => self_.visit_local_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_or_write_node()))
+        .LocalVariableAndWriteNode => self_.visit_local_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_and_write_node()))
+        .LocalVariableTargetNode => self_.visit_local_variable_target_node(self__cx, rs.opt.unwrap(node.as_local_variable_target_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn ReassignFinder.visit_below(mut self_: ReassignFinder, self__cx: ReassignFinderCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn ReassignFinder.visit_local_variable_write_node(mut self_: ReassignFinder, self__cx: ReassignFinderCx, node: prism.LocalVariableWriteNode) {
+    self_.check(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn ReassignFinder.visit_local_variable_operator_write_node(mut self_: ReassignFinder, self__cx: ReassignFinderCx, node: prism.LocalVariableOperatorWriteNode) {
+    self_.check(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn ReassignFinder.visit_local_variable_or_write_node(mut self_: ReassignFinder, self__cx: ReassignFinderCx, node: prism.LocalVariableOrWriteNode) {
+    self_.check(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn ReassignFinder.visit_local_variable_and_write_node(mut self_: ReassignFinder, self__cx: ReassignFinderCx, node: prism.LocalVariableAndWriteNode) {
+    self_.check(self__cx, node.name().as_slice())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn ReassignFinder.visit_local_variable_target_node(mut self_: ReassignFinder, self__cx: ReassignFinderCx, node: prism.LocalVariableTargetNode) { self_.check(self__cx, node.name().as_slice()) }
+
+pub fn Walker.walk_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { rn.cops.Report, rx.Cache } {
+    // Parser folds a spaced sign into the literal under a postfix chain
+    // (`- 1.times` is `(send (int -1) :times)`): the sign call is Parser's
+    // operand, whose range starts at the sign, so the operand is not a
+    // `send` child.
+    let fold = rs.opt.flatten((if self_.whitequark { Option.Some(rn.cops.util.parser_eq.signed_numeric_operand(node)) } else { Option<Option<(prism.Node, prism.Node)>>.None }))
+    if fold is .Some((_, lit)) {
+        let neg = node.name().as_slice() == b"-@"
+        let _ = self_.signs.insert(lit.location().start(), (node.location().start(), neg))
+    } else if !node.is_safe_navigation() {
+        if node.receiver() is .Some(r) { self_.register(self__cx, r) }
+        self_.register_args(self__cx, node.arguments())
+    }
+    self_.on_send(self__cx, node)
+}
+
+pub fn Walker.walk_call_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOperatorWriteNode) {
+    if (match node.receiver() { .Some(x45_) if (match x45_ { _ => !node.is_safe_navigation() }) => Option.Some(x45_), _ => Option<prism.Node>.None }) is .Some(r) { self_.register(self__cx, r) }
+    self_.on_op_asgn_send(self__cx, node.receiver(), node.is_safe_navigation(), node.read_name().as_slice(), node.message_loc())
+}
+
+pub fn Walker.walk_call_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOrWriteNode) {
+    if (match node.receiver() { .Some(x46_) if (match x46_ { _ => !node.is_safe_navigation() }) => Option.Some(x46_), _ => Option<prism.Node>.None }) is .Some(r) { self_.register(self__cx, r) }
+    self_.on_op_asgn_send(self__cx, node.receiver(), node.is_safe_navigation(), node.read_name().as_slice(), node.message_loc())
+}
+
+pub fn Walker.walk_call_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallAndWriteNode) {
+    if (match node.receiver() { .Some(x47_) if (match x47_ { _ => !node.is_safe_navigation() }) => Option.Some(x47_), _ => Option<prism.Node>.None }) is .Some(r) { self_.register(self__cx, r) }
+    self_.on_op_asgn_send(self__cx, node.receiver(), node.is_safe_navigation(), node.read_name().as_slice(), node.message_loc())
+}
+
+pub fn Walker.walk_index_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexOperatorWriteNode) {
+    if !node.is_safe_navigation() {
+        if node.receiver() is .Some(r) { self_.register(self__cx, r) }
+        self_.register_args(self__cx, node.arguments())
+    }
+}
+
+pub fn Walker.walk_index_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexOrWriteNode) {
+    if !node.is_safe_navigation() {
+        if node.receiver() is .Some(r) { self_.register(self__cx, r) }
+        self_.register_args(self__cx, node.arguments())
+    }
+}
+
+pub fn Walker.walk_index_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexAndWriteNode) {
+    if !node.is_safe_navigation() {
+        if node.receiver() is .Some(r) { self_.register(self__cx, r) }
+        self_.register_args(self__cx, node.arguments())
+    }
+}
+
+pub fn Walker.walk_index_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IndexTargetNode) {
+    if !node.is_safe_navigation() {
+        self_.register(self__cx, node.receiver())
+        self_.register_args(self__cx, node.arguments())
+    }
+}
+
+pub fn Walker.walk_call_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallTargetNode) {
+    if !node.is_safe_navigation() { self_.register(self__cx, node.receiver()) }
+}
+
+pub fn investigate_times(n: [u8]) -> bool { n == b"times" }

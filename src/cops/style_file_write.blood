@@ -1,0 +1,255 @@
+namespace rn.cops.style_file_write
+
+pub const COP_NAME: str = "Style/FileWrite"
+
+pub const TRUNCATING_WRITE_MODES: [[u8]; 6] = [b"w", b"wt", b"wb", b"w+", b"w+t", b"w+b"]
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleFileWrite), notes: "zero diffs: spec corpus (48), 5 repos default + src (68), adversarial set at Ruby 2.7/3.3/3.4 (block params, splats, anonymous `*`, heredoc restoration), ISO-8859-1/Shift_JIS LF/CRLF; -a/-A byte-identical on rails/mastodon/discourse, spec corpus and fixtures" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct FileWrite {
+
+}
+
+pub fn FileWrite.name(self_: FileWrite) -> str from {} { COP_NAME }
+
+pub fn FileWrite.configure(self_: FileWrite, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // The cop reads no parameters; `Severity` and `AutoCorrect` are
+    // applied by the runner.
+    .Ok(rn.cops.ConfiguredCop.StyleFileWrite(Box.new(Configured {})))
+}
+
+pub fn FileWrite.native_autocorrect(self_: FileWrite) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { offenses: [], seen: Set.new() }, CheckerCx { source: file.source })
+    for (_, call) in file.nodes().calls() { v.on_send(v_cx, call) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+}
+
+/// A call's Parser arguments: Prism's arguments plus a `&blk` argument.
+pub fn parser_args(call: prism.CallNode) -> Vec<prism.Node> {
+    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o1_: Vec<prism.Node> = []
+        for x0_ in a.arguments().iter() { o1_.push(x0_) }
+        o1_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    if call.block() is .Some(b) && b.as_block_argument_node().is_some() { args.push(b) }
+    args
+}
+
+/// `file_open?`: `(send (const {nil? cbase} :File) :open $_ (str
+/// $%TRUNCATING_WRITE_MODES) (block-pass (sym :write))?)`, giving the
+/// filename and the mode.
+pub fn file_open(call: prism.CallNode) -> Option<(prism.Node, Vec<u8>)> {
+    if call.is_safe_navigation() || call.name().as_slice() != b"open" { return .None }
+    if !(match call.receiver() { .Some(r) => rn.cops.util.shapes.is_global_const(r, [b"File"]), .None => false }) { return .None }
+    let args = parser_args(call)
+    match args.len() {
+        2 => {}
+        3 => {
+            let pass = (match args[2].as_block_argument_node() { .Some(t2_) => t2_, .None => return .None })
+            let sym = (match pass.expression() { .Some(t3_) => t3_, .None => return .None })
+            let sym = (match sym.as_symbol_node() { .Some(t4_) => t4_, .None => return .None })
+            if sym.unescaped() != b"write" { return .None }
+        }
+        _ => return .None
+    }
+    let mode = (match args[1].as_string_node() { .Some(t5_) => t5_, .None => return .None })
+    let mode = mode.unescaped()
+    if !rs.seq.contains(TRUNCATING_WRITE_MODES, mode) { return .None }
+    let mode = mode.to_vec()
+    .Some((rs.seq.swap_remove(mut args, 0), mode))
+}
+
+/// A `write` send (`(send _ :write $_)`) with its single Parser argument.
+pub fn send_write(call: prism.CallNode) -> Option<prism.Node> {
+    if call.is_safe_navigation() || call.name().as_slice() != b"write" { return .None }
+    let args = parser_args(call)
+    if args.len() != 1 { return .None }
+    args.try_pop()
+}
+
+/// The `open` call `c` as a Parser `send` (no literal block) matching
+/// `file_open?`.
+pub fn open_send(node: prism.Node) -> Option<(prism.CallNode, prism.Node, Vec<u8>)> {
+    let c = (match node.as_call_node() { .Some(t6_) => t6_, .None => return .None })
+    if rn.cops.util.shapes.literal_block(c).is_some() { return .None }
+    let (filename, mode) = (match file_open(c) { .Some(t7_) => t7_, .None => return .None })
+    .Some((c, filename, mode))
+}
+
+/// `block_write?` on the `open` call's literal block, giving the content.
+pub fn block_write(call: prism.CallNode) -> Option<prism.Node> {
+    let block = (match rn.cops.util.shapes.literal_block(call) { .Some(t8_) => t8_, .None => return .None })
+    let params = (match (match block.parameters() { .Some(t10_) => t10_, .None => return .None }).as_block_parameters_node() { .Some(t9_) => t9_, .None => return .None })
+    if params.locals().first().is_some() { return .None }
+    let p = (match params.parameters() { .Some(t11_) => t11_, .None => return .None })
+    if p.optionals().first().is_some() || p.posts().first().is_some() || p.keywords().first().is_some() || p.keyword_rest().is_some() || p.block().is_some() || (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_none(), .None => false }) { return .None }
+    let req = p.requireds()
+    if req.len() != 1 { return .None }
+    let arg = (match (match req.first() { .Some(t13_) => t13_, .None => return .None }).as_required_parameter_node() { .Some(t12_) => t12_, .None => return .None })
+    let body = (match (match block.body() { .Some(t15_) => t15_, .None => return .None }).as_statements_node() { .Some(t14_) => t14_, .None => return .None })
+    let stmts = body.body()
+    if stmts.len() != 1 { return .None }
+    let stmt = (match stmts.first() { .Some(t16_) => t16_, .None => return .None })
+    let send = (match stmt.as_call_node() { .Some(t17_) => t17_, .None => return .None })
+    if rn.cops.util.shapes.literal_block(send).is_some() { return .None }
+    let lvar = (match (match send.receiver() { .Some(t19_) => t19_, .None => return .None }).as_local_variable_read_node() { .Some(t18_) => t18_, .None => return .None })
+    let content = (match send_write(send) { .Some(t20_) => t20_, .None => return .None })
+    (if (lvar.name().as_slice() == arg.name().as_slice()) { Option.Some(content) } else { Option<prism.Node>.None })
+}
+
+/// A heredoc's Parser locations: `heredoc_body.begin_pos` and
+/// `heredoc_end.end_pos`.
+@derive(Copy)
+pub struct Heredoc {
+    body_begin: u64
+    end_end: u64
+}
+
+/// What [HeredocFinder] reads but never changes.
+@derive(Copy)
+pub struct HeredocFinderCx {
+    src: view rn.source.SourceFile
+}
+
+pub struct HeredocFinder {
+    found: Vec<Heredoc>
+}
+
+pub fn HeredocFinder.push(mut self_: HeredocFinder, self__cx: HeredocFinderCx, opening: Option<prism.Location>, body_begin: Option<u64>, closing: Option<prism.Location>) {
+    let (.Some(open), .Some(close)) = (opening, closing) else { return }
+    if !open.as_slice().starts_with(b"<<") { return }
+    let raw = self__cx.src.raw
+    let end = close.end()
+    if end > close.start() && raw[end - 1] == '\n' {
+        end -= 1
+        if end > close.start() && raw[end - 1] == '\r' { end -= 1 }
+    }
+    let body_begin = (body_begin ?? close.start())
+    self_.found.push(Heredoc { body_begin, end_end: end })
+}
+
+pub fn HeredocFinder.first_part_line(self_: HeredocFinder, self__cx: HeredocFinderCx, parts: Option<prism.Node>) -> Option<u64> {
+    (match parts { .Some(p) => Option.Some(rn.cops.util.line_start_of(self__cx.src, p.location().start())), .None => Option<u64>.None })
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn HeredocFinder.visit(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.Node) {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn HeredocFinder.visit_direct(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.Node) {
+    match node.kind() {
+        .StringNode => self_.visit_string_node(self__cx, rs.opt.unwrap(node.as_string_node()))
+        .XStringNode => self_.visit_x_string_node(self__cx, rs.opt.unwrap(node.as_x_string_node()))
+        .InterpolatedStringNode => self_.visit_interpolated_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_string_node()))
+        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_x_string_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn HeredocFinder.visit_below(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn HeredocFinder.visit_string_node(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.StringNode) {
+    self_.push(self__cx, node.opening_loc(), Option.Some(node.content_loc().start()), node.closing_loc())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn HeredocFinder.visit_x_string_node(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.XStringNode) {
+    self_.push(self__cx, Option.Some(node.opening_loc()), Option.Some(node.content_loc().start()), Option.Some(node.closing_loc()))
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn HeredocFinder.visit_interpolated_string_node(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.InterpolatedStringNode) {
+    let begin = self_.first_part_line(self__cx, node.parts().first())
+    self_.push(self__cx, node.opening_loc(), begin, node.closing_loc())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn HeredocFinder.visit_interpolated_x_string_node(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.InterpolatedXStringNode) {
+    let begin = self_.first_part_line(self__cx, node.parts().first())
+    self_.push(self__cx, Option.Some(node.opening_loc()), begin, Option.Some(node.closing_loc()))
+    self_.visit_below(self__cx, node.as_node())
+}
+
+/// `on_send` for an `open` call, with the content and the Parser range
+/// of `node.parent` (the write node).
+pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, open: prism.CallNode, filename: prism.Node, mode: [u8], content: prism.Node, write: (u64, u64)) {
+    // An anonymous `*` is Parser's `forwarded_restarg`, not a `splat`.
+    if (match content.as_splat_node() { .Some(s) => s.expression().is_some(), .None => false }) { return }
+    if !self_.seen.insert(write) { return }
+    let method: [u8] = if mode.ends_with(b"b") { b"binwrite" } else { b"write" }
+    let message = "Use `File.${std.text.from_utf8_lossy(method)}`."
+    let src = self__cx.source
+    let rep = method.to_vec()
+    rep.push('(')
+    let f = filename.location()
+    src.buffer_bytes(f.start(), f.end(), mut rep)
+    rs.bytes.extend(mut rep, b", ")
+    let c = content.location()
+    src.buffer_bytes(c.start(), c.end(), mut rep)
+    rep.push(')')
+    let (finder, finder_cx) = (HeredocFinder { found: [] }, HeredocFinderCx { src })
+    finder.visit(finder_cx, filename)
+    finder.visit(finder_cx, content)
+    let heredocs: Vec<Heredoc> = ({
+        let o22_: Vec<Heredoc> = []
+        for q23_ in finder.found {
+            let h = q23_
+            if !(h.end_end <= write.1) { continue }
+            let x21_ = q23_
+            o22_.push(x21_)
+        }
+        o22_
+    })
+    rs.seq.sort_by_key(mut heredocs, { h => h.body_begin })
+    for h in heredocs {
+        rep.push('\n')
+        src.buffer_bytes(h.body_begin, h.end_end, mut rep)
+    }
+    let begin = (match open.message_loc() { .Some(m) => m.start(), .None => open.location().start() })
+    let edit = rn.offense.Edit { begin, end: write.1, replacement: rep, replacement_json: Option<rn.offense.ReplacementJson>.None }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, write.0, write.1, Option<Vec<rn.offense.Edit>>.Some([edit])))
+}
+
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
+    // `node` as the parent `write` send of an `open` send.
+    if send_write(node) is .Some(arg) {
+        let range = rn.cops.util.shapes.send_range(node)
+        if node.receiver() is .Some(recv) && open_send(recv) is .Some((open, filename, mode)) { self_.add(self__cx, open, filename, mode, arg, range) }
+        if open_send(arg) is .Some((open, filename, mode)) { self_.add(self__cx, open, filename, mode, arg, range) }
+    }
+    // `node` as an `open` send whose parent is its block.
+    if rn.cops.util.shapes.literal_block(node).is_some() && file_open(node) is .Some((filename, mode)) && block_write(node) is .Some(content) {
+        let loc = node.location()
+        let range = (loc.start(), loc.end())
+        self_.add(self__cx, node, filename, mode, content, range)
+    }
+}

@@ -1,0 +1,323 @@
+namespace rn.cops.lint_constant_reassignment
+
+pub const COP_NAME: str = "Lint/ConstantReassignment"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintConstantReassignment), notes: "Parser ancestors rebuilt over Prism (simple assignment, unconditional class/module, namespaces, remove_const); UseProjectIndex goes to the bridge. 0 diffs: spec corpus (27), 5 repos own+default (14; src/rubocop-rspec sets UseProjectIndex, so bridged, and also run natively with it off), default repos at Ruby 3.4 and 3.3 parser_prism, ~440 edge files (contexts, op-assign, masgn/splat, ::Const and nested/compact/absolute namespaces, self::, dynamic paths, remove_const sym/str/dstr/heredoc/self/csend/block-pass/blocks, CRLF, BOM, EUC-JP/Shift_JIS/Latin-1) at default 2.7, 2.7, 3.4, 3.4 and 3.3 parser_prism, plus UseProjectIndex bridged; native-confirmed with RUBOCOP_NATIVE_WORKER=/nonexistent.rb" }
+
+@derive(Copy)
+pub struct ConstantReassignment {
+
+}
+
+pub fn ConstantReassignment.name(self_: ConstantReassignment) -> str from {} { COP_NAME }
+
+pub fn ConstantReassignment.configure(self_: ConstantReassignment, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    if (match config.all_cops("UseProjectIndex") { .Some(x0_) => x0_.truthy(), .None => false }) { return .Err("AllCops: UseProjectIndex") }
+    .Ok(rn.cops.ConfiguredCop.LintConstantReassignment(Box.new(Configured {})))
+}
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } { check(file.source, file.nodes()) }
+
+/// The callbacks in walk order. The old walk's `simple`/`uncond` came from
+/// the enter hooks of the nodes ruby-prism's visitor enters (a node's own
+/// transition never matters to its own check), and its namespaces from every
+/// enclosing `class`/`module` (`visit_class_node`/`visit_module_node` wrapped
+/// the whole node, identifier and superclass included).
+pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let (w, w_cx) = (Walker { simple: true, uncond: true, namespaces: [], definitions: Set.new(), offenses: [] }, WalkerCx { source })
+    for id in nodes.ids_of_any([prism.Kind.ClassNode, prism.Kind.ModuleNode, prism.Kind.ConstantWriteNode, prism.Kind.ConstantPathWriteNode, prism.Kind.ConstantTargetNode, prism.Kind.ConstantPathTargetNode, prism.Kind.CallNode]) {
+        let node = nodes.node(id)
+        match nodes.kind(id) {
+            prism.Kind.CallNode => {
+                let call = rs.opt.unwrap(node.as_call_node())
+                if call.name().as_slice() == b"remove_const" {
+                    w.set_namespaces(w_cx, nodes, id)
+                    w.on_remove_const(w_cx, call)
+                }
+            }
+            prism.Kind.ClassNode | prism.Kind.ModuleNode => {
+                w.uncond = ({
+                    let o2_ = true
+                    for q3_ in nodes.ancestors(id) {
+                        let a = q3_
+                        if !(nodes.entered(a)) { continue }
+                        let x1_ = q3_
+                        let a = x1_
+                        if !(({
+                            match (kind(nodes.node(a))) {
+                                Kind.Transparent | Kind.Begin | Kind.Scope => true
+                                _ => false
+                            }
+                        })) {
+                            o2_ = false
+                            break
+                        }
+                    }
+                    o2_
+                })
+                w.set_namespaces(w_cx, nodes, id)
+                let identifier = match node.as_class_node() {
+                    .Some(c) => c.constant_path()
+                    .None => rs.opt.unwrap(node.as_module_node()).constant_path()
+                }
+                w.scope_(w_cx, identifier)
+            }
+            _ => {
+                w.simple = (({
+                    let o5_: Option<bool> = .None
+                    for q6_ in nodes.ancestors(id) {
+                        let a = q6_
+                        if !(nodes.entered(a)) { continue }
+                        let x4_ = q6_
+                            let a = x4_
+                            o5_ = match kind(nodes.node(a)) {
+                            Kind.Scope => Option.Some(true)
+                            Kind.Other => Option.Some(false)
+                            _ => Option<bool>.None
+                        }
+                            if o5_.is_some() { break }
+                    }
+                    o5_
+                }) ?? true)
+                if !w.simple { continue }
+                w.set_namespaces(w_cx, nodes, id)
+                let loc = node.location()
+                let (begin, end) = (loc.start(), loc.end())
+                if node.as_constant_write_node() is .Some(n) {
+                    w.on_casgn(w_cx, Option<Option<prism.Node>>.None, n.name().as_slice(), begin, end)
+                } else if node.as_constant_path_write_node() is .Some(n) {
+                    let target = n.target()
+                    w.on_casgn(w_cx, Option.Some(target.parent()), ((match target.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None }) ?? b""), begin, end)
+                } else if node.as_constant_target_node() is .Some(n) {
+                    w.on_casgn(w_cx, Option<Option<prism.Node>>.None, n.name().as_slice(), begin, end)
+                } else {
+                    let n = rs.opt.unwrap(node.as_constant_path_target_node())
+                    w.on_casgn(w_cx, Option.Some(n.parent()), ((match n.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None }) ?? b""), begin, end)
+                }
+            }
+        }
+    }
+    w.offenses
+}
+
+/// One segment of a Parser `const`'s path (`ConstantNode#each_path`).
+pub enum Seg {
+    Cbase
+    SelfNode
+    Const(str)
+    /// Anything else ends the path (and makes it not fixed).
+    Other
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    source: view rn.source.SourceFile
+}
+
+pub struct Walker {
+    /// Every ancestor up to the nearest `class`/`module` is allowed by
+    /// `simple_assignment?`.
+    simple: bool
+    /// Every ancestor is a `begin`, `class` or `module`.
+    uncond: bool
+    /// `ancestor_namespaces` of the current node.
+    namespaces: Vec<str>
+    definitions: Set<str>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// What a Prism node is as a Parser ancestor.
+pub enum Kind {
+    /// No Parser node (or one that changes nothing here).
+    Transparent
+    /// `begin`: allowed by both predicates.
+    Begin
+    /// `class`/`module`.
+    Scope
+    /// Literal, `casgn`, `masgn`, `mlhs`, `send :freeze`: simple only.
+    SimpleOnly
+    Other
+}
+
+pub fn kind(node: prism.Node) -> Kind {
+    match node {
+        k7_ if (k7_.kind() == prism.Kind.ProgramNode || k7_.kind() == prism.Kind.StatementsNode || k7_.kind() == prism.Kind.ArgumentsNode || k7_.kind() == prism.Kind.ElseNode || k7_.kind() == prism.Kind.ShareableConstantNode) => Kind.Transparent
+        k8_ if (k8_.kind() == prism.Kind.ParenthesesNode || k8_.kind() == prism.Kind.EmbeddedStatementsNode) => Kind.Begin
+        k9_ if (k9_.kind() == prism.Kind.ClassNode || k9_.kind() == prism.Kind.ModuleNode) => Kind.Scope
+        k10_ if (k10_.kind() == prism.Kind.ArrayNode || k10_.kind() == prism.Kind.HashNode || k10_.kind() == prism.Kind.KeywordHashNode || k10_.kind() == prism.Kind.RangeNode || k10_.kind() == prism.Kind.InterpolatedStringNode || k10_.kind() == prism.Kind.InterpolatedSymbolNode || k10_.kind() == prism.Kind.InterpolatedXStringNode || k10_.kind() == prism.Kind.InterpolatedRegularExpressionNode || k10_.kind() == prism.Kind.ConstantWriteNode || k10_.kind() == prism.Kind.ConstantPathWriteNode || k10_.kind() == prism.Kind.ConstantPathTargetNode || k10_.kind() == prism.Kind.MultiWriteNode || k10_.kind() == prism.Kind.MultiTargetNode) => Kind.SimpleOnly
+        k11_ if k11_.kind() == prism.Kind.CallNode => {
+            let call = rs.opt.unwrap(node.as_call_node())
+            if call.name().as_slice() == b"freeze" && !call.is_safe_navigation() && (match call.block() { .Some(b) => b.as_block_node().is_none(), .None => true }) { Kind.SimpleOnly } else { Kind.Other }
+        }
+        _ => Kind.Other
+    }
+}
+
+/// `each_path` of a `const`/`casgn` whose namespace is `ns`, outermost first.
+pub fn segs(ns: prism.Node, source: rn.source.SourceFile, mut out: Vec<Seg>) {
+    if ns.as_constant_read_node() is .Some(c) { out.push(Seg.Const(name(source, c.name().as_slice()))) } else if ns.as_constant_path_node() is .Some(c) {
+        match c.parent() {
+            .None => out.push(Seg.Cbase)
+            .Some(p) => segs(p, source, mut out)
+        }
+        out.push(Seg.Const(name(source, ((match c.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None }) ?? b""))))
+    } else if ns.as_self_node().is_some() { out.push(Seg.SelfNode) } else { out.push(Seg.Other) }
+}
+
+/// The path of a constant whose namespace is `parent` (`None`: no namespace,
+/// `Some(None)`: `::`).
+pub fn path(parent: Option<Option<prism.Node>>, source: rn.source.SourceFile) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    match parent {
+        .None => {}
+        .Some(.None) => out.push(Seg.Cbase)
+        .Some(.Some(p)) => segs(p, source, mut out)
+    }
+    out
+}
+
+pub fn const_names(path: [Seg]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in path {
+        if s is Seg.Const(n) { out.push(n.clone()) }
+    }
+    out
+}
+
+pub fn name(source: rn.source.SourceFile, bytes: [u8]) -> str { source.decode_bytes(bytes).clone() }
+
+pub fn qualified(namespaces: [str], constant: str) -> str {
+    let s: str = ""
+    for n in namespaces {
+        s.push("::")
+        s.push(n)
+    }
+    s.push("::")
+    s.push(constant)
+    s
+}
+
+/// `append_namespaces` for a `class`/`module` identifier.
+pub fn append_namespaces(mut namespaces: Vec<str>, identifier: prism.Node, source: rn.source.SourceFile) -> bool {
+    let (parent, short) = if identifier.as_constant_read_node() is .Some(c) {
+        (Option<Option<prism.Node>>.None, name(source, c.name().as_slice()))
+    } else if identifier.as_constant_path_node() is .Some(c) {
+        (Option.Some(c.parent()), name(source, ((match c.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None }) ?? b"")))
+    } else {
+        // Not a constant (only in code Prism rejects).
+        return false
+    }
+    let path = path(parent, source)
+    if match (rs.seq.first_view(path)) {
+        .Some(Seg.Cbase) => true
+        _ => false
+    } { namespaces.clear() }
+    rs.seq.extend_move(mut namespaces, const_names(path))
+    namespaces.push(move short)
+    true
+}
+
+/// `on_casgn` for a `casgn` at `begin..end` with namespace `parent`.
+pub fn Walker.on_casgn(mut self_: Walker, self__cx: WalkerCx, parent: Option<Option<prism.Node>>, short: [u8], begin: u64, end: u64) {
+    if !self_.simple { return }
+    let ns_range = match parent {
+        .Some(.Some(p)) => Option.Some((p.location().start(), p.location().end()))
+        _ => Option<(u64, u64)>.None
+    }
+    let path = path(parent, self__cx.source)
+    if path.any({ s => match s {
+        Seg.Other => true
+        _ => false
+    } }) { return }
+    let short = name(self__cx.source, short)
+    let key: str = if match (rs.seq.first_view(path)) {
+        .Some(Seg.Cbase) => true
+        _ => false
+    } {
+        // `"#{namespace}::#{name}"` with the namespace's source when it is
+        // a `const`, nothing when it is the `cbase`.
+        let ns: str = if path.len() > 1 {
+            let (b, e) = rs.opt.unwrap(ns_range)
+            self__cx.source.text(b, e).clone()
+        } else { "" }
+        "${ns}::${short}"
+    } else {
+        let all_ = self_.namespaces.clone()
+        rs.seq.extend_move(mut all_, const_names(path))
+        qualified(all_, short)
+    }
+    if self_.definitions.contains(key) {
+        let display = const_names(path)
+        display.push(short)
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, "Constant `${rs.seq.join(display, "::")}` is already assigned in this namespace.", begin, end, Option<Vec<rn.offense.Edit>>.None))
+        return
+    }
+    let _ = self_.definitions.insert(move key)
+}
+
+/// `ancestor_namespaces` of node `id`: those of its enclosing
+/// `class`/`module` nodes, outermost first.
+pub fn Walker.set_namespaces(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex, id: u32) {
+    self_.namespaces.clear()
+    let scopes: Vec<u32> = ({
+        let o27_: Vec<u32> = []
+        for q28_ in nodes.ancestors(id) {
+            let a = q28_
+            if !(match (nodes.kind(a)) {
+                prism.Kind.ClassNode | prism.Kind.ModuleNode => true
+                _ => false
+            }) { continue }
+            let x26_ = q28_
+            o27_.push(x26_)
+        }
+        o27_
+    })
+    let v30_ = scopes
+    for i29_ in 0..v30_.len() {
+        let a = v30_[v30_.len() - 1 - i29_]
+        let node = nodes.node(a)
+        let identifier = match node.as_class_node() {
+            .Some(c) => c.constant_path()
+            .None => rs.opt.unwrap(node.as_module_node()).constant_path()
+        }
+        let _ = append_namespaces(mut self_.namespaces, identifier, self__cx.source)
+    }
+}
+
+/// `on_class`/`on_module`.
+pub fn Walker.scope_(mut self_: Walker, self__cx: WalkerCx, identifier: prism.Node) {
+    if append_namespaces(mut self_.namespaces, identifier, self__cx.source) && self_.uncond && !self_.namespaces.is_empty() {
+        let last = self_.namespaces.len() - 1
+        let key = qualified(self_.namespaces[..last], self_.namespaces[last])
+        let _ = self_.definitions.insert(move key)
+    }
+}
+
+/// `on_send` for `remove_const`.
+pub fn Walker.on_remove_const(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { std.sys.Env } {
+    if call.name().as_slice() != b"remove_const" || call.is_safe_navigation() || (match call.receiver() { .Some(r) => r.as_self_node().is_none(), .None => false }) || (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) || self_.namespaces.is_empty() { return }
+    let .Some(args) = call.arguments() else { return }
+    let args: Vec<prism.Node> = ({
+        let o32_: Vec<prism.Node> = []
+        for x31_ in args.arguments().iter() { o32_.push(x31_) }
+        o32_
+    })
+    let s34_ = args
+    if !(s34_.len() == 1) { return }
+    let arg = s34_[0]
+    let value = if arg.as_symbol_node() is .Some(s) { s.unescaped().to_vec() } else if arg.as_string_node() is .Some(s) {
+        // A string literal spanning lines is a `dstr` in Parser.
+        if !rn.cops.util.parser_eq.parser_sexp(self__cx.source.raw, arg)[..].starts_with(b"(str") { return }
+        s.unescaped().to_vec()
+    } else { return }
+    let constant = name(self__cx.source, value)
+    let key = qualified(self_.namespaces, constant)
+    let _ = self_.definitions.remove(key)
+}

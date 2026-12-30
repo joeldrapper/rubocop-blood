@@ -1,0 +1,110 @@
+// Spot checks; expectations taken from upstream RuboCop 1.92.3.
+namespace rn.cops.layout_empty_lines_around_access_modifier
+
+/// (line, 1-based column, message, correctable) per offense, the source
+/// with every correction applied, and the cop errors' (line, message).
+struct Ran { offenses: Vec<(u64, u64, str, bool)>, fixed: str, errors: Vec<(u64, str)> }
+
+priv fn run(src: str, yml: str) -> Ran needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let found = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n${yml}", COP_NAME, rs.text.bytes(src))
+    let idx = rn.source.LineIndex.new(rs.text.bytes(src))
+    let offenses: Vec<(u64, u64, str, bool)> = []
+    let all = rn.corrector.Corrector.new(src.len())
+    let order: Vec<(u64, u64)> = []
+    for i in 0..found.offenses.len() { order.push((found.offenses[i].begin, i)) }
+    order.sort()
+    for (_, i) in order {
+        if found.offenses[i].corrector is .Some(c) { assert (all.merge(c).is_ok()) }
+        let (l, c) = idx.line_col(found.offenses[i].begin)
+        offenses.push((l, c + 1, "${found.offenses[i].message}", found.offenses[i].correctable))
+    }
+    let errors: Vec<(u64, str)> = []
+    for e in found.errors { errors.push((rs.opt.unwrap(e.line), "${e.message}")) }
+    let fixed = all.rewrite(rs.text.bytes(src))
+    Ran { offenses, fixed: "${std.text.from_utf8_lossy(fixed)}", errors }
+}
+
+priv const ONLY_BEFORE: str = "Layout/EmptyLinesAroundAccessModifier:\n  EnforcedStyle: only_before\n"
+
+priv fn both(m: str) -> str { "Keep a blank line before and after `${m}`." }
+
+priv fn positions(src: str) -> Vec<(u64, u64)> needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let out: Vec<(u64, u64)> = []
+    for o in run(src, "").offenses { out.push((o.0, o.1)) }
+    out
+}
+
+test "around inserts both lines" {
+    provide { prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let r = run("class Foo\n  def bar; end\n  private\n  def baz; end\nend\n", "")
+        assert (r.offenses) == ([(3, 3, both("private"), true)])
+        assert (r.fixed) == "class Foo\n  def bar; end\n\n  private\n\n  def baz; end\nend\n"
+        assert (r.errors.is_empty())
+    }
+}
+
+test "start and end of body" {
+    provide { prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let r = run("class Foo\n  private\n  def baz; end\nend\nmodule M\n  def a; end\n\n  private\nend\n", "")
+        assert (r.offenses) == ([(2, 3, "Keep a blank line after `private`.", true)])
+        assert (r.fixed) == "class Foo\n  private\n\n  def baz; end\nend\nmodule M\n  def a; end\n\n  private\nend\n"
+    }
+}
+
+test "comment and arguments and def" {
+    provide { prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let r = run("class Foo\n  def a; end\n\n  private # x\n  # y\n  def b; end\n  private :b\n  private def c; end\nend\n", "")
+        assert (r.offenses) == ([(4, 3, both("private"), true)])
+    }
+}
+
+test "blocks and constructors" {
+    provide { prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let r = run("Foo = Struct.new(:a) do\n  protected\n  def x; end\nend\nfoo do\n  bar\n  private\nend\ndef m\n  private\n  x\nend\n", "")
+        assert (r.offenses) == ([(2, 3, "Keep a blank line after `protected`.", true), (7, 3, both("private"), true)])
+        // The last child of a block body gets no line after it
+        // (`Layout/EmptyLinesAroundBlockBody` is `no_empty_lines`).
+        assert (r.fixed) == "Foo = Struct.new(:a) do\n  protected\n\n  def x; end\nend\nfoo do\n  bar\n\n  private\nend\ndef m\n  private\n  x\nend\n"
+    }
+}
+
+test "inside if and module function" {
+    provide { prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let r = run("module M\n  if x\n    def a; end\n    module_function\n    def b; end\n  end\nend\n", "")
+        assert (r.offenses) == ([(4, 5, both("module_function"), true)])
+    }
+}
+
+test "only before removes the blank line after" {
+    provide { prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let r = run("class Foo\n  def bar; end\n\n  private\n\n  def baz; end\n  protected\n  def q; end\nend\n", ONLY_BEFORE)
+        assert (r.offenses) == ([(4, 3, "Remove a blank line after `private`.", true), (7, 3, "Keep a blank line before `protected`.", true)])
+        assert (r.fixed) == "class Foo\n  def bar; end\n\n  private\n  def baz; end\n\n  protected\n  def q; end\nend\n"
+    }
+}
+
+test "crlf" {
+    provide { prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let r = run("class Foo\r\n  def bar; end\r\n  private\r\n  def baz; end\r\nend\r\n", "")
+        assert (r.offenses) == ([(3, 3, both("private"), true)])
+        assert (r.fixed) == "class Foo\r\n  def bar; end\r\n\n  private\n\r\n  def baz; end\r\nend\r\n"
+    }
+}
+
+test "last line raises" {
+    provide { prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        let r = run("foo\nprivate", "")
+        assert (r.offenses.is_empty())
+        assert (r.errors) == ([(2, "undefined method `blank?' for nil")])
+        let s = run("private # x\n# y\n", "")
+        assert (s.offenses.is_empty())
+        assert (s.errors) == ([(1, "undefined method `any_block_type?' for nil")])
+    }
+}
+
+test "a condition equal to a branch is a modifier" {
+    provide { prism.C, std.sys.Host, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
+        assert (positions("class A\n  if private\n    private\n  end\nend\n")) == ([(2, 6), (3, 5)])
+        assert (positions("class A\n  if private\n    public\n  end\nend\n")) == ([(3, 5)])
+    }
+}

@@ -1,0 +1,517 @@
+namespace rn.cops.layout_indentation_consistency
+
+pub const COP_NAME: str = "Layout/IndentationConsistency"
+
+pub const MSG: str = "Inconsistent indentation detected."
+
+pub const INDENTATION_WIDTH: str = "Layout/IndentationWidth"
+
+@derive(Copy, Eq)
+pub enum Style {
+    Normal
+    IndentedInternalMethods
+}
+
+@derive(Copy)
+pub struct Config {
+    style: Style
+    /// `config.cop_enabled?('Layout/IndentationWidth')`.
+    indentation_width_enabled: bool
+    indentation: rn.cops.util.alignment_corrector.Indentation
+}
+
+@derive(Copy)
+pub struct IndentationConsistency {
+
+}
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutIndentationConsistency), notes: "0 diffs: full harness (10 repo variants, 4 spec suites) and 5 repos x {default, indented_internal_methods, tabs}; reproduces upstream's `display_column` NoMethodError on interpolations after a heredoc `__END__` line" }
+
+pub fn IndentationConsistency.name(self_: IndentationConsistency) -> str from {} { COP_NAME }
+
+pub fn IndentationConsistency.native_autocorrect(self_: IndentationConsistency) -> bool { true }
+
+pub fn IndentationConsistency.configure(self_: IndentationConsistency, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match (match cop_config.get("EnforcedStyle") { .Some(v) => Option.Some(v.to_s()), .None => Option<str>.None }) {
+        .Some("normal") => Style.Normal
+        .Some("indented_internal_methods") => Style.IndentedInternalMethods
+        other => return .Err("unsupported EnforcedStyle ${rs.debug_any(other)}")
+    }
+    .Ok(rn.cops.ConfiguredCop.LayoutIndentationConsistency(Box.new(Config { style, indentation_width_enabled: (match (match config.for_cop(INDENTATION_WIDTH) { .Some(c) => c.get("Enabled"), .None => Option<view rn.config.value.Value>.None }) { .Some(v) => v.truthy(), .None => false }), indentation: (match indentation(config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) }) })))
+}
+
+/// How `AlignmentCorrector` re-indents: `Layout/IndentationStyle` and
+/// `Layout/IndentationWidth: Width`.
+pub fn indentation(config: rn.config.config.Config) -> Result<rn.cops.util.alignment_corrector.Indentation, str> {
+    let using_tabs = (match config.for_cop("Layout/IndentationStyle") { .Some(c) => c.str("EnforcedStyle"), .None => Option<view str>.None }) == Option.Some("tabs")
+    let width = match (match config.for_cop(INDENTATION_WIDTH) { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None }) {
+        .None => 2
+        .Some(v) if v.is_nil() || v.as_bool() == Option.Some(false) => 2
+        .Some(rn.config.value.Value.Int(i)) => i
+        .Some(v) => {
+            return .Err("unsupported Layout/IndentationWidth Width ${v.to_s()}")
+        }
+    }
+    .Ok(rn.cops.util.alignment_corrector.Indentation { using_tabs, width })
+}
+
+pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let strings = rn.cops.util.alignment_corrector.StringRanges.new(file.source.raw, file.parse)
+    let (v, v_cx) = (Checker { strings, lines_len: rn.cops.util.processed_lines_len(file), stack: [], heres: [], scopes: [], scope_: true, here: true, offenses: [], seen: Set.new() }, CheckerCx { cfg: self_, file })
+    v.visit(v_cx, file.parse.node())
+    v.offenses
+}
+
+/// A child of a Parser `begin`/`kwbegin`.
+@derive(Copy)
+pub struct Item {
+    begin: u64
+    end: u64
+    bare_access_modifier: bool
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Config
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    strings: rn.cops.util.alignment_corrector.StringRanges
+    /// `processed_source.lines.size` (see [`processed_lines_len`]).
+    lines_len: u64
+    /// Prism nodes entered through `visit`.
+    /// Node numbers, outermost first.
+    stack: Vec<u32>
+    /// `in_macro_scope?` at each node of `stack`.
+    heres: Vec<bool>
+    scopes: Vec<bool>
+    /// `in_macro_scope?` for a node visited now.
+    scope_: bool
+    /// `in_macro_scope?` of the node just entered.
+    here: bool
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+}
+
+pub fn range(node: prism.Node) -> (u64, u64) { rn.cops.util.alignment_corrector.node_range(node) }
+
+pub const ACCESS_MODIFIERS: [[u8]; 4] = [b"public", b"protected", b"private", b"module_function"]
+
+/// `bare_access_modifier?` of a child whose `in_macro_scope?` is `scope`.
+pub fn bare_access_modifier(node: prism.Node, scope_: bool) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    scope_ && call.receiver().is_none() && call.arguments().is_none() && call.block().is_none() && rs.seq.contains(ACCESS_MODIFIERS, call.name().as_slice())
+}
+
+pub fn Checker.items(self_: Checker, self__cx: CheckerCx, nodes: [prism.Node], scope_: bool) -> Vec<Item> {
+    ({
+        let o2_: Vec<Item> = []
+        for n in nodes {
+            let x1_ = ({
+                let (begin, end) = range(n)
+                Item { begin, end, bare_access_modifier: bare_access_modifier(n, scope_) }
+            })
+            o2_.push(x1_)
+        }
+        o2_
+    })
+}
+
+/// The start of the Parser parent of a node whose innermost enclosing
+/// node on the stack is `stack[idx]`; `None` at the root.
+pub fn Checker.parent_start(self_: Checker, self__cx: CheckerCx, idx: Option<u64>) -> Option<u64> {
+    let idx = idx
+    while idx is .Some(i) {
+        let n = self_.node_at(self__cx, i)
+        if n.as_statements_node() is .Some(s) {
+            if s.body().len() >= 2 && !self_.statements_belong_to_owner(self__cx, i) { return .Some(range(n).0) }
+        } else if n.as_block_node().is_none() && n.as_else_node().is_none() {
+            if n.as_program_node() is .Some(p) {
+                return (if (p.statements().body().len() >= 2) { Option.Some(range(p.statements().as_node()).0) } else { Option<u64>.None })
+            }
+            return .Some(range(n).0)
+        }
+        idx = rs.num.checked_sub(i, 1)
+    }
+    .None
+}
+
+/// Whether the statements at `stack[i]` are the children of a
+/// `kwbegin`/parentheses/interpolation rather than a `begin` of their own.
+pub fn Checker.statements_belong_to_owner(self_: Checker, self__cx: CheckerCx, i: u64) -> bool {
+    ((match rs.num.checked_sub(i, 1) { .Some(o) => Option.Some(owns_statements(self_.node_at(self__cx, o))), .None => Option<bool>.None }) ?? false)
+}
+
+/// `on_begin`/`on_kwbegin` for the `begin` starting at `at`.
+pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, at: u64, nodes: [prism.Node], scope_: bool, parent_start: Option<u64>) needs { rn.cops.Report, std.sys.Env } {
+    if self_.check_children(self__cx, nodes, scope_, parent_start).is_err() { self_.raise(self__cx, at) }
+}
+
+/// Records upstream's `NoMethodError` for the `begin` starting at `at`.
+pub fn Checker.raise(self_: Checker, self__cx: CheckerCx, at: u64) needs { rn.cops.Report } {
+    rn.cops.mixins.alignment.raise_display_column_error(self__cx.file, COP_NAME, at)
+}
+
+/// `display_column(range)` of the range starting at `byte`.
+pub fn Checker.display_column(self_: Checker, self__cx: CheckerCx, byte: u64) -> Result<u64, rn.cops.mixins.alignment.Raised> needs { std.sys.Env } {
+    rn.cops.mixins.alignment.checked_display_column(self__cx.file.source, self_.lines_len, byte)
+}
+
+pub fn Checker.check_children(mut self_: Checker, self__cx: CheckerCx, nodes: [prism.Node], scope_: bool, parent_start: Option<u64>) -> Result<(), rn.cops.mixins.alignment.Raised> needs { std.sys.Env } {
+    let children = self_.items(self__cx, nodes, scope_)
+    match self__cx.cfg.style {
+        Style.Normal => {
+            let items: Vec<Item> = ({
+                let o4_: Vec<Item> = []
+                for q5_ in children {
+                    let c = q5_
+                    if !(!c.bare_access_modifier) { continue }
+                    let x3_ = q5_
+                    o4_.push(x3_)
+                }
+                o4_
+            })
+            let base = match (match self_.base_column_for_normal_style(self__cx, children, parent_start) { .Ok(t7_) => t7_, .Err(e_) => return .Err(e_) }) {
+                .Some(b) => Option.Some(b)
+                .None => (match self_.governed_base_column(self__cx, items) { .Ok(t6_) => t6_, .Err(e_) => return .Err(e_) })
+            }
+            self_.check_alignment(self__cx, items, base)
+        }
+        Style.IndentedInternalMethods => {
+            let groups: Vec<Vec<Item>> = [([])]
+            for c in children {
+                if c.bare_access_modifier { groups.push([]) } else { groups[groups.len() - 1].push(c) }
+            }
+            for g in move groups {
+                let base = (match self_.governed_base_column(self__cx, g) { .Ok(t8_) => t8_, .Err(e_) => return .Err(e_) })
+                (match self_.check_alignment(self__cx, g, base) { .Ok(t9_) => t9_, .Err(e_) => return .Err(e_) })
+            }
+            .Ok(())
+        }
+    }
+}
+
+pub fn Checker.base_column_for_normal_style(self_: Checker, self__cx: CheckerCx, children: [Item], parent_start: Option<u64>) -> Result<Option<u64>, rn.cops.mixins.alignment.Raised> needs { std.sys.Env } {
+    let .Some(first) = (match rs.seq.first(children) { .Some(x10_) if (match x10_ { c => c.bare_access_modifier }) => Option.Some(x10_), _ => Option<Item>.None }) else { return .Ok(Option<u64>.None) }
+    let access_modifier_indent = (match self_.display_column(self__cx, first.begin) { .Ok(t11_) => t11_, .Err(e_) => return .Err(e_) })
+    let .Some(p) = parent_start else { return .Ok(Option.Some(access_modifier_indent)) }
+    .Ok((if (access_modifier_indent > (match self_.display_column(self__cx, p) { .Ok(t12_) => t12_, .Err(e_) => return .Err(e_) })) { Option.Some(access_modifier_indent) } else { Option<u64>.None }))
+}
+
+pub fn Checker.governed_base_column(self_: Checker, self__cx: CheckerCx, items: [Item]) -> Result<Option<u64>, rn.cops.mixins.alignment.Raised> needs { std.sys.Env } {
+    if !self__cx.cfg.indentation_width_enabled { return .Ok(Option<u64>.None) }
+    let .Some(first) = rs.seq.first(items) else { return .Ok(Option<u64>.None) }
+    if self_.indentation_width_enabled_at(self__cx, first) { return .Ok(Option<u64>.None) }
+    match ({
+        let o16_: Option<Item> = .None
+        for x15_ in items {
+            let i = x15_
+            if (self_.indentation_width_enabled_at(self__cx, i)) {
+                o16_ = .Some(x15_)
+                break
+            }
+        }
+        o16_
+    }) {
+        .Some(governed) => (match self_.display_column(self__cx, governed.begin) { .Ok(x13_) => Result<Option<u64>, rn.cops.mixins.alignment.Raised>.Ok(Option.Some(x13_)), .Err(v14_) => Result<Option<u64>, rn.cops.mixins.alignment.Raised>.Err(v14_) })
+        .None => .Ok(Option<u64>.None)
+    }
+}
+
+pub fn Checker.indentation_width_enabled_at(self_: Checker, self__cx: CheckerCx, item: Item) -> bool {
+    self__cx.file.cop_enabled_at_line(INDENTATION_WIDTH, rn.cops.util.line0(self__cx.file.source, item.begin))
+}
+
+pub fn Checker.check_alignment(mut self_: Checker, self__cx: CheckerCx, items: [Item], base: Option<u64>) -> Result<(), rn.cops.mixins.alignment.Raised> needs { std.sys.Env } {
+    let base = match (base, rs.seq.first(items)) {
+        (.Some(b), _) => b
+        (.None, .Some(first)) => (match self_.display_column(self__cx, first.begin) { .Ok(t17_) => t17_, .Err(e_) => return .Err(e_) })
+        (.None, .None) => return .Ok(())
+    }
+    let src = self__cx.file.source
+    let prev_line: i64 = -1
+    for cur in items {
+        let line = rn.cops.util.line0(src, cur.begin).to_i64()
+        if line > prev_line && rn.cops.util.begins_its_line(src, cur.begin) {
+            let delta = base.to_i64() - (match self_.display_column(self__cx, cur.begin) { .Ok(t18_) => t18_, .Err(e_) => return .Err(e_) }).to_i64()
+            if delta != 0 { self_.register(self__cx, cur, delta) }
+        }
+        prev_line = line
+    }
+    .Ok(())
+}
+
+pub fn Checker.register(mut self_: Checker, self__cx: CheckerCx, item: Item, delta: i64) {
+    let within_earlier = self_.offenses.any({ o => item.begin >= o.begin && item.end <= o.end })
+    if !self_.seen.insert((item.begin, item.end)) { return }
+    let (edits, corrector) = if within_earlier { (Vec.new<rn.offense.Edit>(), Option<rn.corrector.Corrector>.None) } else {
+        let src = self__cx.file.source.raw
+        let edits = rn.cops.util.alignment_corrector.correct(src, self_.strings, item.begin, item.end, delta, false, self__cx.cfg.indentation)
+        let corrector = rn.cops.util.alignment_corrector.corrector(src, { c => ({
+            rn.cops.util.alignment_corrector.correct_into(mut c, src, self_.strings, item.begin, item.end, delta, false, self__cx.cfg.indentation)
+        }) })
+        (edits, corrector)
+    }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: item.begin, end: item.end, correctable: !edits.is_empty(), edits, corrector, ..rn.offense.Offense.default() })
+}
+
+/// `on_kwbegin` for `begin ... end` with `rescue`/`ensure`: its single
+/// child (the Parser `rescue`/`ensure`) is never misaligned with itself,
+/// but `display_column` still reads its line and may raise.
+pub fn Checker.check_rescue_kwbegin(self_: Checker, self__cx: CheckerCx, node: prism.BeginNode) needs { rn.cops.Report } {
+    if node.begin_keyword_loc().is_none() { return }
+    // The child starts at the body, or else at the first keyword.
+    let child = (match (match (match (match (match node.statements() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) { .Some(n) => Option.Some(range(n).0), .None => Option<u64>.None }) { .Some(x23_) => Option.Some(x23_), .None => (match node.rescue_clause() { .Some(r) => Option.Some(r.location().start()), .None => Option<u64>.None }) }) { .Some(x22_) => Option.Some(x22_), .None => (match node.else_clause() { .Some(e) => Option.Some(e.location().start()), .None => Option<u64>.None }) }) { .Some(x21_) => Option.Some(x21_), .None => (match node.ensure_clause() { .Some(e) => Option.Some(e.location().start()), .None => Option<u64>.None }) })
+    if child is .Some(child) && rn.cops.util.line0(self__cx.file.source, child) >= self_.lines_len { self_.raise(self__cx, range(node.as_node()).0) }
+}
+
+/// The stack index of `node` when it is the node last entered.
+pub fn Checker.self_index(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<u64> {
+    let t = (match self_.top(self__cx) { .Some(t24_) => t24_, .None => return .None })
+    let n = self_.node_at(self__cx, t)
+    (if (n.kind() == node.kind() && range(n) == range(node)) { Option.Some(t) } else { Option<u64>.None })
+}
+
+/// `in_macro_scope?` at `node` and the stack index of its enclosing node.
+pub fn Checker.position(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> (bool, Option<u64>) {
+    match self_.self_index(self__cx, node) {
+        .Some(i) => (self_.heres[i], rs.num.checked_sub(i, 1))
+        .None => (self_.scope_, self_.top(self__cx))
+    }
+}
+
+/// `stack.len() - 1`, or `None`.
+pub fn Checker.top(self_: Checker, self__cx: CheckerCx) -> Option<u64> { rs.num.checked_sub(self_.stack.len(), 1) }
+
+/// Nodes whose statements are their own Parser children (no `begin` of
+/// their own): `begin ... end` without `rescue`/`ensure`, parentheses and
+/// interpolations.
+pub fn owns_statements(n: prism.Node) -> bool {
+    if n.as_begin_node() is .Some(b) {
+        return b.begin_keyword_loc().is_some() && b.rescue_clause().is_none() && b.ensure_clause().is_none()
+    }
+    n.as_parentheses_node().is_some() || n.as_embedded_statements_node().is_some()
+}
+
+/// The statements inside a parentheses or interpolation body.
+pub fn body_nodes(body: Option<prism.Node>) -> Vec<prism.Node> {
+    match body {
+        .None => []
+        .Some(b) => match b.as_statements_node() {
+            .Some(s) => ({
+                let o26_: Vec<prism.Node> = []
+                for x25_ in s.body().iter() { o26_.push(x25_) }
+                o26_
+            })
+            .None => [b]
+        }
+    }
+}
+
+/// Visits a node, with the enter and leave hooks.
+/// The node at `i` of the stack.
+pub fn Checker.node_at(self_: Checker, self__cx: CheckerCx, i: u64) -> prism.Node { self__cx.file.parse.at(self_.stack[i]) }
+
+pub fn Checker.visit(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rn.cops.Report, std.sys.Env } {
+    if !node.is_leaf() { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+    if !node.is_leaf() { self_.visit_branch_node_leave(self__cx) }
+}
+
+pub fn Checker.visit_direct(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rn.cops.Report, std.sys.Env } {
+    match node.kind() {
+        .ProgramNode => self_.visit_program_node(self__cx, rs.opt.unwrap(node.as_program_node()))
+        .StatementsNode => self_.visit_statements_node(self__cx, rs.opt.unwrap(node.as_statements_node()))
+        .BeginNode => self_.visit_begin_node(self__cx, rs.opt.unwrap(node.as_begin_node()))
+        .ParenthesesNode => self_.visit_parentheses_node(self__cx, rs.opt.unwrap(node.as_parentheses_node()))
+        .EmbeddedStatementsNode => self_.visit_embedded_statements_node(self__cx, rs.opt.unwrap(node.as_embedded_statements_node()))
+        .ClassNode => self_.visit_class_node(self__cx, rs.opt.unwrap(node.as_class_node()))
+        .ModuleNode => self_.visit_module_node(self__cx, rs.opt.unwrap(node.as_module_node()))
+        .SingletonClassNode => self_.visit_singleton_class_node(self__cx, rs.opt.unwrap(node.as_singleton_class_node()))
+        .BlockNode => self_.visit_block_node(self__cx, rs.opt.unwrap(node.as_block_node()))
+        .LambdaNode => self_.visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
+        .IfNode => self_.visit_if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
+        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
+        .ElseNode => self_.visit_else_node(self__cx, rs.opt.unwrap(node.as_else_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Checker.visit_below(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rn.cops.Report, std.sys.Env } {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = self__cx.file.parse.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Checker.visit_branch_node_enter(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
+    self_.here = self_.scope_
+    self_.scopes.push(self_.scope_)
+    self_.heres.push(self_.here)
+    // Statements are transparent: a statement's Parser parent is the
+    // body's owner (or the `begin`, which is in the same scope).
+    if node.as_statements_node().is_none() { self_.scope_ = false }
+    self_.stack.push(node.index())
+}
+
+pub fn Checker.visit_branch_node_leave(mut self_: Checker, self__cx: CheckerCx) {
+    self_.stack.try_pop()
+    self_.heres.try_pop()
+    self_.scope_ = (self_.scopes.try_pop() ?? false)
+}
+
+pub fn Checker.visit_program_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ProgramNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Checker.visit_statements_node(mut self_: Checker, self__cx: CheckerCx, node: prism.StatementsNode) needs { rn.cops.Report, std.sys.Env } {
+    // The owner: the enclosing node on the stack (the statements
+    // themselves are on it when visited through `visit`).
+    let owner = self_.top(self__cx)
+    if owner is .Some(i) && self_.node_at(self__cx, i).as_statements_node().is_some() && range(self_.node_at(self__cx, i)) == range(node.as_node()) { owner = rs.num.checked_sub(i, 1) }
+    let owned = (match owner { .Some(o) => owns_statements(self_.node_at(self__cx, o)), .None => false })
+    let body: Vec<prism.Node> = ({
+        let o28_: Vec<prism.Node> = []
+        for x27_ in node.body().iter() { o28_.push(x27_) }
+        o28_
+    })
+    if !owned && body.len() >= 2 {
+        let parent_start = match (match owner { .Some(o) => Option.Some(self_.node_at(self__cx, o)), .None => Option<prism.Node>.None }) {
+            .None => Option<u64>.None
+            .Some(o) if o.as_program_node().is_some() => Option<u64>.None
+            .Some(o) if o.as_begin_node().is_some() => Option.Some(range(node.as_node()).0)
+            .Some(_) => self_.parent_start(self__cx, owner)
+        }
+        let scope_ = self_.scope_
+        self_.check(self__cx, range(node.as_node()).0, body, scope_, parent_start)
+    }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Checker.visit_begin_node(mut self_: Checker, self__cx: CheckerCx, node: prism.BeginNode) needs { rn.cops.Report, std.sys.Env } {
+    let (here, parent) = self_.position(self__cx, node.as_node())
+    if owns_statements(node.as_node()) {
+        let body: Vec<prism.Node> = ((match node.statements() { .Some(s) => Option<Vec<prism.Node>>.Some(({
+            let o30_: Vec<prism.Node> = []
+            for x29_ in s.body().iter() { o30_.push(x29_) }
+            o30_
+        })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+        let parent_start = self_.parent_start(self__cx, parent)
+        self_.check(self__cx, range(node.as_node()).0, body, here, parent_start)
+        self_.scope_ = here
+    } else {
+        self_.check_rescue_kwbegin(self__cx, node)
+        self_.scope_ = false
+    }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Checker.visit_parentheses_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ParenthesesNode) needs { rn.cops.Report, std.sys.Env } {
+    let (here, parent) = self_.position(self__cx, node.as_node())
+    let body = body_nodes(node.body())
+    let parent_start = self_.parent_start(self__cx, parent)
+    self_.check(self__cx, range(node.as_node()).0, body, here, parent_start)
+    self_.scope_ = here
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Checker.visit_embedded_statements_node(mut self_: Checker, self__cx: CheckerCx, node: prism.EmbeddedStatementsNode) needs { rn.cops.Report, std.sys.Env } {
+    let body: Vec<prism.Node> = ((match node.statements() { .Some(s) => Option<Vec<prism.Node>>.Some(({
+        let o32_: Vec<prism.Node> = []
+        for x31_ in s.body().iter() { o32_.push(x31_) }
+        o32_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    let (_, parent) = self_.position(self__cx, node.as_node())
+    let parent_start = self_.parent_start(self__cx, parent)
+    self_.check(self__cx, range(node.as_node()).0, body, false, parent_start)
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Checker.visit_class_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ClassNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Checker.visit_module_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ModuleNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Checker.visit_singleton_class_node(mut self_: Checker, self__cx: CheckerCx, node: prism.SingletonClassNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = true
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Checker.visit_block_node(mut self_: Checker, self__cx: CheckerCx, node: prism.BlockNode) needs { rn.cops.Report, std.sys.Env } {
+    // Parser: (block (send ...) args body); the block sits where the
+    // call does, and `Class.new do ... end` is a class-like scope.
+    let n = self_.stack.len()
+    let call_here = n >= 2 && self_.heres[n - 2]
+    let ctor = n >= 2 && class_constructor(self_.node_at(self__cx, n - 2))
+    self_.scope_ = call_here || ctor
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Checker.visit_lambda_node(mut self_: Checker, self__cx: CheckerCx, node: prism.LambdaNode) needs { rn.cops.Report, std.sys.Env } {
+    self_.scope_ = self_.here
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Checker.visit_if_node(mut self_: Checker, self__cx: CheckerCx, node: prism.IfNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here
+    self_.scope_ = here && rn.cops.util.parser_eq.ParserEq.for_file(self__cx.file).condition_is_branch(node.as_node())
+    self_.visit(self__cx, node.predicate())
+    self_.scope_ = here
+    if node.statements() is .Some(s) { self_.visit_statements_node(self__cx, s) }
+    if node.subsequent() is .Some(s) { self_.visit(self__cx, s) }
+}
+
+pub fn Checker.visit_unless_node(mut self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) needs { rn.cops.Report, std.sys.Env } {
+    let here = self_.here
+    self_.scope_ = here && rn.cops.util.parser_eq.ParserEq.for_file(self__cx.file).condition_is_branch(node.as_node())
+    self_.visit(self__cx, node.predicate())
+    self_.scope_ = here
+    if node.statements() is .Some(s) { self_.visit_statements_node(self__cx, s) }
+    if node.else_clause() is .Some(s) { self_.visit(self__cx, s.as_node()) }
+}
+
+pub fn Checker.visit_else_node(mut self_: Checker, self__cx: CheckerCx, node: prism.ElseNode) needs { rn.cops.Report, std.sys.Env } {
+    // An `else` body's Parser parent is the `if`/`case`/`rescue`; only
+    // an `if` is a macro-scope wrapper.
+    let owner = match self_.self_index(self__cx, node.as_node()) {
+        .Some(i) => rs.num.checked_sub(i, 1)
+        .None => self_.top(self__cx)
+    }
+    self_.scope_ = (match owner { .Some(i) => ({
+        let o = self_.node_at(self__cx, i)
+        (o.as_if_node().is_some() || o.as_unless_node().is_some()) && self_.heres[i]
+    }), .None => false })
+    self_.visit_below(self__cx, node.as_node())
+}
+
+/// rubocop-ast's `class_constructor?` for the call a block belongs to:
+/// `Class.new`, `Module.new`, `Struct.new` or `Data.define` on a top-level
+/// constant.
+pub fn class_constructor(node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    let .Some(recv) = call.receiver() else { return false }
+    let name = if recv.as_constant_read_node() is .Some(c) { c.name().as_slice().to_vec() } else if recv.as_constant_path_node() is .Some(p) {
+        if p.parent().is_some() { return false }
+        match p.name() {
+            .Some(n) => n.as_slice().to_vec()
+            .None => return false
+        }
+    } else { return false }
+    let method = call.name().as_slice()
+    match name {
+        k33_ if (k33_ == b"Class" || k33_ == b"Module" || k33_ == b"Struct") => method == b"new"
+        k34_ if k34_ == b"Data" => method == b"define"
+        _ => false
+    }
+}

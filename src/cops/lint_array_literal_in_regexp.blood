@@ -1,0 +1,439 @@
+namespace rn.cops.lint_array_literal_in_regexp
+
+pub const COP_NAME: str = "Lint/ArrayLiteralInRegexp"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintArrayLiteralInRegexp), notes: "0 diffs: copdiff (spec corpus 28, default/src repos), --only difftest (5 repos x2 configs, rubocop spec suite 29), -a/-A difftests (repos and minicorpus, 18 corrected under -A). Edge cases at 2.7, 3.3 (whitequark and prism) and 3.4: CRLF, BOM, ISO-8859-1, Shift_JIS, binary with raw/escaped high bytes, invalid bytes, heredocs, __END__, &., it/numblocks, match_current_line, directives, comments; stdout, stderr, exit status and file bytes. A binary file mixing a UTF-8 (forced by \\u) replacement with other non-ASCII binary text aborts -A with Encoding::CompatibilityError (exit 2, earlier passes written), via the corrector's encoding tag. No options." }
+
+pub const MSG_CHARACTER_CLASS: str = "Use a character class instead of interpolating an array in a regexp."
+
+pub const MSG_ALTERNATION: str = "Use alternation instead of interpolating an array in a regexp."
+
+pub const MSG_UNKNOWN: str = "Use alternation or a character class instead of interpolating an array in a regexp."
+
+@derive(Copy)
+pub struct ArrayLiteralInRegexp {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn ArrayLiteralInRegexp.name(self_: ArrayLiteralInRegexp) -> str from {} { COP_NAME }
+
+pub fn ArrayLiteralInRegexp.configure(self_: ArrayLiteralInRegexp, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintArrayLiteralInRegexp(Box.new(Configured {})))
+}
+
+pub fn ArrayLiteralInRegexp.native_autocorrect(self_: ArrayLiteralInRegexp) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let (checker, checker_cx) = (Checker { enc: rn.cops.style_string_literals.ValueEncoding.of(file.source), whitequark: file.config.parser_engine() == "parser_whitequark", error: Option<str>.None, offenses: [] }, CheckerCx { file, src: file.source.raw })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.InterpolatedRegularExpressionNode, prism.Kind.InterpolatedMatchLastLineNode]) {
+        let node = nodes.node(id)
+        if node.as_interpolated_regular_expression_node() is .Some(node) {
+            checker.on_regexp(checker_cx, node.location(), node.parts())
+        } else if node.as_interpolated_match_last_line_node() is .Some(node) {
+            checker.on_regexp(checker_cx, node.location(), node.parts())
+        }
+    }
+    checker.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+    src: [u8]
+}
+
+pub struct Checker {
+    enc: rn.cops.style_string_literals.ValueEncoding
+    /// `ParserEngine: parser_whitequark` (Parser builds the values).
+    whitequark: bool
+    /// The message of the exception the current callback raised.
+    error: Option<str>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+/// `Interpolation#on_node_with_interpolations` for a `regexp`.
+/// An exception ends the callback, so the regexp's later
+/// interpolations go unchecked.
+pub fn Checker.on_regexp(mut self_: Checker, self__cx: CheckerCx, regexp: prism.Location, parts: prism.NodeList) needs { prism.C, rn.cops.Report } {
+    for part in parts.iter() {
+        if part.as_embedded_statements_node() is .Some(emb) && self_.on_interpolation(self__cx, emb).is_err() {
+            let (b, _) = range(regexp)
+            self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(self__cx.file.source, b) + 1), column: Option.Some(rn.cops.util.column(self__cx.file.source, b)), class: "Encoding::CompatibilityError", message: (rs.opt.take(mut self_.error) ?? "") })
+            return
+        }
+    }
+}
+
+/// `on_interpolation`.
+/// `Err` where upstream's `join` raises `Encoding.CompatibilityError`
+/// (the message is left in `self.error`).
+pub fn Checker.on_interpolation(mut self_: Checker, self__cx: CheckerCx, emb: prism.EmbeddedStatementsNode) -> Result<(), ()> needs { prism.C } {
+    let .Some(final_node) = (match emb.statements() { .Some(s) => ({
+        let o1_: Option<prism.Node> = .None
+        for x0_ in s.body().iter() { o1_ = .Some(x0_) }
+        o1_
+    }), .None => Option<prism.Node>.None }) else { return .Ok(()) }
+    let .Some(array) = final_node.as_array_node() else { return .Ok(()) }
+    let (begin, end) = range(emb.location())
+    // `array_of_literal_values?` and `array_values` in one pass.
+    let values: Option<Vec<(Vec<u8>, Enc)>> = ({
+        let o3_: Vec<(Vec<u8>, Enc)> = []
+        let bad4_ = false
+        for e in array.elements().iter() {
+            let x2_ = self_.literal_value(self__cx, e, array)
+            let .Some(y_) = x2_ else {
+                bad4_ = true
+                break
+            }
+            o3_.push(y_)
+        }
+        if bad4_ { Option<Vec<(Vec<u8>, Enc)>>.None } else { Option<Vec<(Vec<u8>, Enc)>>.Some(o3_) }
+    })
+    let .Some(values) = values else {
+        // `register_array_of_nonliteral_values`
+        self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message: MSG_UNKNOWN.clone(), begin, end, ..rn.offense.Offense.default() })
+        return .Ok(())
+    }
+    // `register_array_of_literal_values`
+    if incompatible(values) is .Some(message) {
+        self_.error = Option.Some(move message)
+        return .Err(())
+    }
+    // The replacement's encoding: the joined values' (the first
+    // non-ASCII value's), which the ASCII-only `[`/`(?:` around them
+    // keep.
+    let encoding: Option<rn.corrector.RubyEncoding> = .None
+    for (v, enc) in values {
+        if rs.bytes.is_ascii(v) { continue }
+        encoding = Option.Some(match enc {
+            Enc.Utf8 => rn.corrector.RubyEncoding.Utf8
+            Enc.Binary => rn.corrector.RubyEncoding.Binary
+        })
+        break
+    }
+    let (message, replacement) = if values.all({ p11_ =>
+        let (v, enc) = p11_
+        length(v, enc) == 1
+    }) {
+        // `character_class_for`
+        let s = b"[".to_vec()
+        for (v, _) in values {
+            let escaped = regexp_escape(v)
+            rs.bytes.extend(mut s, escaped)
+        }
+        s.push(']')
+        (MSG_CHARACTER_CLASS, s)
+    } else {
+        // `alternation_for`
+        let s = b"(?:".to_vec()
+        let i: u64 = 0
+        for (v, _) in values {
+            if i > 0 { s.push('|') }
+            i += 1
+            let escaped = regexp_escape(v)
+            rs.bytes.extend(mut s, escaped)
+        }
+        s.push(')')
+        (MSG_ALTERNATION, s)
+    }
+    // `corrector.replace(begin_node, replacement)`, tagged with its
+    // encoding where it has non-ASCII text: in a binary file, a UTF-8
+    // one makes upstream's `TreeRewriter#process` raise next to other
+    // non-ASCII binary text.
+    let corrector = rn.corrector.Corrector.new(self__cx.src.len())
+    // Upstream only asserts (in debug builds) that the replacement is accepted.
+    let _ = match encoding {
+        .Some(enc) => corrector.replace_encoded(begin, end, replacement, enc)
+        .None => corrector.replace(begin, end, replacement)
+    }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message: message.clone(), begin, end, correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+    .Ok(())
+}
+
+/// `value.to_s` of an element whose type is in `LITERAL_TYPES` (`value`
+/// for `str`/`sym`/`int`/`float`, the source for `true`/`false`/`nil`),
+/// `None` for any other element.
+pub fn Checker.literal_value(self_: Checker, self__cx: CheckerCx, node: prism.Node, array: prism.ArrayNode) -> Option<(Vec<u8>, Enc)> needs { prism.C } {
+    match node {
+        k18_ if k18_.kind() == prism.Kind.StringNode => {
+            let s = rs.opt.unwrap(node.as_string_node())
+            (if self_.string_is_str(self__cx, s) { Option.Some(({
+                let enc = self_.enc_of(self__cx, s.is_forced_utf8_encoding())
+                (self_.value(self__cx, node, s.unescaped(), array), enc)
+            })) } else { Option<(Vec<u8>, Enc)>.None })
+        }
+        k19_ if k19_.kind() == prism.Kind.SourceFileNode => {
+            let path = std.bytes.of_str(self__cx.file.path.clone())
+            .Some((path, Enc.Utf8))
+        }
+        k20_ if k20_.kind() == prism.Kind.SymbolNode => {
+            let s = rs.opt.unwrap(node.as_symbol_node())
+            if !self_.symbol_is_sym(self__cx, s) { return .None }
+            let enc = self_.enc_of(self__cx, s.is_forced_utf8_encoding())
+            .Some((self_.value(self__cx, node, s.unescaped(), array), enc))
+        }
+        k21_ if k21_.kind() == prism.Kind.IntegerNode => {
+            let value = rs.opt.unwrap(node.as_integer_node()).value()
+            let (negative, digits) = value.to_u32_digits()
+            .Some((std.bytes.of_str(int_to_s(negative, digits)), Enc.Utf8))
+        }
+        k22_ if k22_.kind() == prism.Kind.SourceLineNode => {
+            let (b, _) = range(node.location())
+            let line = rn.cops.util.line0(self__cx.file.source, b) + 1
+            .Some((std.bytes.of_str("${line}"), Enc.Utf8))
+        }
+        k23_ if k23_.kind() == prism.Kind.FloatNode => {
+            let value = rs.opt.unwrap(node.as_float_node()).value()
+            let text = rn.config.value.ruby_float_to_s(value)
+            .Some((std.bytes.of_str(text), Enc.Utf8))
+        }
+        k24_ if k24_.kind() == prism.Kind.CallNode && self_.whitequark => {
+            let call = rs.opt.unwrap(node.as_call_node())
+            let num = (match rn.cops.util.parser_eq.signed_numeric(call) { .Some(t25_) => t25_, .None => return .None })
+            let minus = call.name().as_slice() == b"-@"
+            if num.as_integer_node() is .Some(i) {
+                let value = i.value()
+                let (negative, digits) = value.to_u32_digits()
+                let zero = ({
+                    let o27_ = true
+                    for x26_ in digits {
+                        let d = x26_
+                        if !(d == 0) {
+                            o27_ = false
+                            break
+                        }
+                    }
+                    o27_
+                })
+                let negative = if minus && !zero { !negative } else { negative }
+                .Some((std.bytes.of_str(int_to_s(negative, digits)), Enc.Utf8))
+            } else if num.as_float_node() is .Some(f) {
+                let value = if minus { -f.value() } else { f.value() }
+                let text = rn.config.value.ruby_float_to_s(value)
+                .Some((std.bytes.of_str(text), Enc.Utf8))
+            } else { .None }
+        }
+        k28_ if k28_.kind() == prism.Kind.TrueNode => .Some((b"true".to_vec(), Enc.Utf8))
+        k29_ if k29_.kind() == prism.Kind.FalseNode => .Some((b"false".to_vec(), Enc.Utf8))
+        k30_ if k30_.kind() == prism.Kind.NilNode => .Some((b"nil".to_vec(), Enc.Utf8))
+        _ => .None
+    }
+}
+
+/// Whether a `StringNode` is a Parser `str` (not a `dstr`).
+pub fn Checker.string_is_str(self_: Checker, self__cx: CheckerCx, s: prism.StringNode) -> bool {
+    let .Some(open) = s.opening_loc() else {
+        // A `%w`/`%W` element, even one continued over lines.
+        return true
+    }
+    let open = open.as_slice()
+    let (cb, ce) = range(s.content_loc())
+    if open.starts_with(b"<<") {
+        return ({
+            let o32_: u64 = 0
+            for q33_ in self__cx.src[cb..ce] {
+                let b = q33_
+                if !(b == '\n') { continue }
+                let x31_ = q33_
+                o32_ += 1
+            }
+            o32_
+        }) == 1
+    }
+    if open == b"?" { return true }
+    let interpolating = !(open == b"'" || open.starts_with(b"%q"))
+    if rn.cops.style_string_literals.line_chunks(self__cx.src, cb, ce, interpolating).len() > 1 { return false }
+    !(open.starts_with(b"%") && s.unescaped().is_empty())
+}
+
+/// Whether a `SymbolNode` is a Parser `sym` (not a `dsym`).
+pub fn Checker.symbol_is_sym(self_: Checker, self__cx: CheckerCx, s: prism.SymbolNode) -> bool {
+    let .Some(open) = s.opening_loc() else {
+        // A `%i`/`%I` element, even one continued over lines.
+        return true
+    }
+    if s.unescaped().is_empty() { return false }
+    let interpolating = open.as_slice().ends_with(b"\"")
+    let (vb, ve) = range(s.content_loc())
+    rn.cops.style_string_literals.line_chunks(self__cx.src, vb, ve, interpolating).len() == 1
+}
+
+/// A `str`/`sym` value as upstream's Ruby string holds it: Prism's
+/// value, except in a transcoded source, where Parser lexes the source
+/// re-encoded to UTF-8: literal characters arrive as UTF-8 while escapes
+/// (`\xE9`, `\u00e9`, `\n`) keep the bytes they denote (a string with
+/// an escaped non-ASCII byte is broken UTF-8). The literal's transcoded
+/// source is parsed again to get that value.
+pub fn Checker.value(self_: Checker, self__cx: CheckerCx, node: prism.Node, value: [u8], array: prism.ArrayNode) -> Vec<u8> needs { prism.C } {
+    let rn.cops.style_string_literals.ValueEncoding.Transcoded(source) = self_.enc else { return value.to_vec() }
+    if rs.bytes.is_ascii(value) { return value.to_vec() }
+    (self_.transcoded_value(self__cx, source, node, array) ?? std.bytes.of_str(std.text.from_utf8_lossy(value).clone()))
+}
+
+/// The value of `node` (a `StringNode` or `SymbolNode` element of
+/// `array`) parsed from its transcoded source: alone, inside its
+/// `%w`/`%i` array's delimiters, or as a heredoc with its body.
+pub fn Checker.transcoded_value(self_: Checker, self__cx: CheckerCx, source: rn.source.SourceFile, node: prism.Node, array: prism.ArrayNode) -> Option<Vec<u8>> needs { prism.C } {
+    let (opening, closing) = match node {
+        k34_ if k34_.kind() == prism.Kind.StringNode => {
+            let s = rs.opt.unwrap(node.as_string_node())
+            (s.opening_loc(), s.closing_loc())
+        }
+        _ => {
+            let s = rs.opt.unwrap(node.as_symbol_node())
+            (s.opening_loc(), s.closing_loc())
+        }
+    }
+    let literal = match opening {
+        .None => "${transcoded_value_text(source, (match array.opening_loc() { .Some(t35_) => t35_, .None => return .None }))}${transcoded_value_text(source, node.location())}${transcoded_value_text(source, (match array.closing_loc() { .Some(t36_) => t36_, .None => return .None }))}"
+        .Some(open) if open.as_slice().starts_with(b"<<") => {
+            let s = (match node.as_string_node() { .Some(t37_) => t37_, .None => return .None })
+            "${transcoded_value_text(source, open)}\n${transcoded_value_text(source, s.content_loc())}${transcoded_value_text(source, (match closing { .Some(t38_) => t38_, .None => return .None }))}"
+        }
+        .Some(_) => transcoded_value_text(source, node.location())
+    }
+    let result = prism.parse_latest(literal)
+    let body = (match result.node().as_program_node() { .Some(t39_) => t39_, .None => return .None }).statements().body()
+    if body.len() != 1 { return .None }
+    let first = (match body.first() { .Some(t40_) => t40_, .None => return .None })
+    let element = match first.as_array_node() {
+        .Some(a) => {
+            let elements = a.elements()
+            if elements.len() != 1 { return .None }
+            (match elements.first() { .Some(t41_) => t41_, .None => return .None })
+        }
+        .None => first
+    }
+    if element.as_string_node() is .Some(s) { .Some(s.unescaped().to_vec()) } else {
+        (match element.as_symbol_node() { .Some(s) => Option<Vec<u8>>.Some(s.unescaped().to_vec()), .None => Option<Vec<u8>>.None })
+    }
+}
+
+/// The encoding of a `str`/`sym` value. Everything is UTF-8 but in a
+/// binary source, where values are ASCII-8BIT, except that Parser
+/// (not Prism's translation, `ParserEngine: parser_prism`) gives a
+/// literal with a non-ASCII `\u` escape (Prism's `forced_utf8` flag) a
+/// UTF-8 value.
+pub fn Checker.enc_of(self_: Checker, self__cx: CheckerCx, forced_utf8: bool) -> Enc {
+    match self_.enc {
+        rn.cops.style_string_literals.ValueEncoding.Binary if !(forced_utf8 && self_.whitequark) => Enc.Binary
+        _ => Enc.Utf8
+    }
+}
+
+/// A value's Ruby encoding, as far as `length` and `join` tell them apart.
+@derive(Copy, Eq)
+pub enum Enc {
+    Utf8
+    Binary
+}
+
+pub fn Enc.name(move self_: Enc) -> str from {} {
+    match self_ {
+        Enc.Utf8 => "UTF-8"
+        Enc.Binary => "ASCII-8BIT"
+    }
+}
+
+/// `String#length`: characters, each invalid byte counting as one; bytes
+/// for an ASCII-8BIT value.
+pub fn length(value: [u8], enc: Enc) -> u64 {
+    match enc {
+        Enc.Binary => value.len()
+        Enc.Utf8 => ({
+            let o43_: u64 = 0
+            for c in rs.bytes.utf8_chunks(value) {
+                let x42_ = ({
+                    let o45_: u64 = 0
+                    for x44_ in rs.text.chars(c.valid) { o45_ += 1 }
+                    o45_
+                }) + c.invalid.len()
+                o43_ += x42_
+            }
+            o43_
+        })
+    }
+}
+
+/// The message of the `Encoding.CompatibilityError` `Array#join` raises
+/// on the escaped values: the first non-ASCII value sets the result's
+/// encoding, and a later non-ASCII one in another encoding cannot be
+/// appended (ASCII-only strings always can).
+pub fn incompatible(values: [(Vec<u8>, Enc)]) -> Option<str> {
+    let result: Option<Enc> = Option<Enc>.None
+    for (v, enc) in values {
+        if rs.bytes.is_ascii(v) { continue }
+        match result {
+            .None => { result = Option.Some(enc) }
+            .Some(r) if r != enc => {
+                return .Some("incompatible character encodings: ${r.name()} and ${enc.name()}")
+            }
+            .Some(_) => {}
+        }
+    }
+    .None
+}
+
+/// `Regexp.escape` (`rb_reg_quote`), byte by byte: only ASCII characters
+/// are escaped, so multibyte characters and invalid bytes pass through.
+pub fn regexp_escape(value: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(value.len())
+    for b in value {
+        match b {
+            '[' | ']' | '{' | '}' | '(' | ')' | '|' | '-' | '*' | '.' | '\\' | '?' | '+' | '^' | '$' | '#' | ' ' => {
+                out.push('\\')
+                out.push(b)
+            }
+            '\t' => rs.bytes.extend(mut out, b"\\t")
+            '\n' => rs.bytes.extend(mut out, b"\\n")
+            '\r' => rs.bytes.extend(mut out, b"\\r")
+            0x0c => rs.bytes.extend(mut out, b"\\f")
+            0x0b => rs.bytes.extend(mut out, b"\\v")
+            _ => out.push(b)
+        }
+    }
+    out
+}
+
+/// `Integer#to_s` of a Prism integer (sign and little-endian `u32` digits).
+pub fn int_to_s(negative: bool, digits: [u32]) -> str {
+    let d: Vec<u32> = digits.to_vec()
+    while rs.seq.last(d) == Option.Some(0) { let _ = d.try_pop() }
+    if d.is_empty() { return "0".clone() }
+    let chunks: Vec<u64> = []
+    while !d.is_empty() {
+        let rem: u64 = 0
+        for i in 0..d.len() {
+            let k = d.len() - 1 - i
+            let cur = (rem << 32) | d[k].to_u64()
+            d[k] = (cur / 1_000_000_000).to_u32()
+            rem = cur % 1_000_000_000
+        }
+        chunks.push(rem)
+        while rs.seq.last(d) == Option.Some(0) { let _ = d.try_pop() }
+    }
+    let s: str = ""
+    if negative { s.push_scalar('-') }
+    let first: u64 = rs.opt.unwrap(chunks.try_pop())
+    s.push("${first}")
+    for i in 0..chunks.len() {
+        let c = chunks[chunks.len() - 1 - i]
+        s.push("${rs.fmt(c, "09")}")
+    }
+    s
+}
+
+pub fn transcoded_value_text(source: rn.source.SourceFile, loc: prism.Location) -> str {
+    let (b, e) = range(loc)
+    source.text(b, e).clone()
+}

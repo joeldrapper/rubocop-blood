@@ -1,0 +1,104 @@
+namespace rn.cops.style_hash_each_methods
+
+priv fn file(src: [u8]) -> rn.source.SourceFile needs { std.sys.Env } {
+    rn.source.SourceFile.from_bytes("t.rb".clone(), src.to_vec())
+}
+
+priv fn run(src: str) -> Vec<(str, str, Vec<(u64, u64, str)>)> needs { prism.C, std.sys.Env } {
+    let result = prism.parse_latest(src)
+    let offs = check(file(src), rn.cops.nodes.NodeIndex.build(result.node()), Config.default())
+    rs.seq.sort_by_key(mut offs, { o => o.begin })
+    ({
+        let o1_: Vec<(str, str, Vec<(u64, u64, str)>)> = []
+        for o in move offs {
+            let x0_ = ({
+                (src[o.begin..o.end].clone(), o.message, ({
+                    let o3_: Vec<(u64, u64, str)> = []
+                    for e in o.edits {
+                        let x2_ = (e.begin, e.end, e.replacement_str().clone())
+                        o3_.push(x2_)
+                    }
+                    o3_
+                }))
+            })
+            o1_.push(x0_)
+        }
+        o1_
+    })
+}
+
+priv fn corrected(src: str) -> str needs { prism.C, std.sys.Env } {
+    let result = prism.parse_latest(src)
+    let offs = check(file(src), rn.cops.nodes.NodeIndex.build(result.node()), Config.default())
+    let edits: Vec<rn.offense.Edit> = ({
+        let o5_: Vec<rn.offense.Edit> = []
+        for x4_ in ({
+            let o6_: Vec<rn.offense.Edit> = []
+            for o in move offs {
+                for x7_ in o.edits { o6_.push(x7_.clone()) }
+            }
+            o6_
+        }) { o5_.push(x4_.clone()) }
+        o5_
+    })
+    rs.seq.sort_by_key(mut edits, { e => rs.Reverse { f0: e.begin } })
+    let s = std.bytes.of_str(src)
+    for e in move edits {
+        rs.bytes.splice(mut s, e.begin, e.end, e.replacement)
+    }
+    rs.opt.unwrap(rs.bytes.utf8(s))
+}
+
+test "keys each" {
+    provide { prism.C, std.sys.Host } {
+        let o = run("foo.keys.each { |k| p k }")
+        assert (o.len()) == 1
+        assert (o[0].0) == "keys.each"
+        assert (o[0].1) == "Use `each_key` instead of `keys.each`."
+        assert (corrected("foo&.values&.each { |v| p v }")) == "foo&.each_value { |v| p v }"
+        assert (corrected("foo.keys.each(&:bar)")) == "foo.each_key(&:bar)"
+    }
+}
+
+test "unused args" {
+    provide { prism.C, std.sys.Host } {
+        assert (corrected("foo.each { |k, unused| do_something(k) }")) == "foo.each_key { |k| do_something(k) }"
+        assert (corrected("foo.each { |unused, v| do_something(v) }")) == "foo.each_value { |v| do_something(v) }"
+        let o = run("foo.each { |k, (_, unused)| do_something(k) }")
+        assert (o[0].1) == "Use `each_key` instead of `each` and remove the unused `(_, unused)` block argument."
+        // A lone lvar body is not its own descendant.
+        assert (run("foo.each { |k, v| v }").len()) == 0
+        assert (run("foo.each { |k, v| v; k }").len()) == 0
+        assert (run("foo.each { |k, v| [v] }").len()) == 1
+        assert (run("v = 1; foo.each { |k, v| p(v:) }").len()) == 1
+    }
+}
+
+test "not handleable" {
+    provide { prism.C, std.sys.Host } {
+        assert (run("foo.sort.each { |k, v| p v }").is_empty())
+        assert (run("[[1, 2]].each { |k, v| p v }").is_empty())
+        assert (run("foo.keys.each { |k| foo[k] = 1 }").is_empty())
+        assert (run("foo.keys.each { |k| a, foo[k] = 1, 2 }").is_empty())
+        assert (run("foo.keys.each { |k| bar[k] = 1 }").len()) == 1
+        assert (run("foo('a').keys.each { |k| foo(\"a\")[k] = 1 }").is_empty())
+        assert (run("foo.keys.each { |k| foo()[k] = 1 }").is_empty())
+        assert (run("foo.keys.each { |k| self.foo[k] = 1 }").len()) == 1
+        assert (run("{}.keys.each { |k| p k }").len()) == 1
+        assert (run("Thread.current.keys.each { |k| p k }").is_empty())
+        // Falls through to the arguments check.
+        assert (run("Thread.current.keys.each { |k, v| p k }").len()) == 1
+        assert (run("keys.each { |k, v| p k }").len()) == 1
+    }
+}
+
+test "legacy encoding receiver is transcoded" {
+    provide { prism.C, std.sys.Host } {
+        let src: [u8; 50] = b"# encoding: iso-8859-1\ncaf\xe9.keys.each { |k| p k }\n"
+        let result = prism.parse_latest(src)
+        let offs = check(file(src), rn.cops.nodes.NodeIndex.build(result.node()), Config.default())
+        assert (offs.len()) == 1
+        assert (offs[0].message) == "Use `each_key` instead of `keys.each`."
+        assert (offs[0].edits[0].replacement) == (rs.text.bytes("caf\u{e9}.each_key"))
+    }
+}

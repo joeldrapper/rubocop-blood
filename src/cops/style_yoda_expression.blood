@@ -1,0 +1,202 @@
+namespace rn.cops.style_yoda_expression
+
+pub const COP_NAME: str = "Style/YodaExpression"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleYodaExpression), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 5 repos (src + default), SupportedOperators variants (['+'], ['*','&','|'], [], '^', nil, ['-','/','+',':*']), Enabled: true at Ruby 2.7 and 3.4, edge files (parser_whitequark `- 1`/`+ 1`/rationals/imaginaries vs Prism, forwarded args, blocks, nested offenses, __ENCODING__/__LINE__) at Ruby 2.7/3.2/3.3/3.4, ISO-8859-1/Shift_JIS LF/CRLF; autocorrect -a/-A on rails/mastodon/discourse, specs -A" }
+
+/// `RESTRICT_ON_SEND`.
+pub const RESTRICT_ON_SEND: [[u8]; 5] = [b"*", b"+", b"&", b"|", b"^"]
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct YodaExpression {
+
+}
+
+pub fn YodaExpression.name(self_: YodaExpression) -> str from {} { COP_NAME }
+
+pub fn YodaExpression.configure(self_: YodaExpression, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `Array(cop_config['SupportedOperators'])`: only strings can equal
+    // `method_name.to_s`; anything else matches nothing.
+    let operators: Vec<Vec<u8>> = match cop_config.get("SupportedOperators") {
+        .Some(rn.config.value.Value.Array(a)) => ({
+            let o1_: Vec<Vec<u8>> = []
+            for v in a {
+                let .Some(x0_) = match v {
+                    rn.config.value.Value.Str(s) => Option<Vec<u8>>.Some(std.bytes.of_str(s))
+                    _ => Option<Vec<u8>>.None
+                } else { continue }
+                o1_.push(x0_)
+            }
+            o1_
+        })
+        .Some(rn.config.value.Value.Str(s)) => [(std.bytes.of_str(s))]
+        _ => []
+    }
+    let operators = ({
+        let o3_: Vec<Vec<u8>> = []
+        for q4_ in move operators {
+            let o = q4_
+            if !(rs.seq.contains(RESTRICT_ON_SEND, o)) { continue }
+            let x2_ = q4_
+            o3_.push(x2_)
+        }
+        o3_
+    })
+    // `Offense#correction_safe` is `safe_autocorrect?`.
+    .Ok(rn.cops.ConfiguredCop.StyleYodaExpression(Box.new(Configured { operators, safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+}
+
+pub fn YodaExpression.native_autocorrect(self_: YodaExpression) -> bool { true }
+
+pub struct Configured {
+    operators: Vec<Vec<u8>>
+    safe: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if self_.operators.is_empty() { return [] }
+    let (v, v_cx) = (Checker { whitequark: file.config.parser_engine() == "parser_whitequark", offended_depth: 0, offenses: [] }, CheckerCx { source: file.source, operators: self_.operators })
+    // The old walk counted the offended sends a node was inside of,
+    // leaving a send's literal block out (in Parser it wraps the send):
+    // each offended send's subtree, less its `BlockNode`'s.
+    let nodes = file.nodes()
+    let offended: Vec<(u32, rs.Range32)> = []
+    for (id, call) in nodes.calls() {
+        rs.seq.retain(mut offended, { p5_ =>
+            let (end, _) = p5_
+            id < end
+        })
+        v.offended_depth = ({
+            let o7_: u64 = 0
+            for q8_ in offended {
+                let (_, block) = q8_
+                if !(!block.contains(id)) { continue }
+                let x6_ = q8_
+                o7_ += 1
+            }
+            o7_
+        })
+        if v.on_send(v_cx, call) {
+            let block = match call.block() {
+                .Some(b) if b.as_block_node().is_some() => {
+                    let start = b.location().start().to_u32()
+                    // The block is the call's last child.
+                    let subtree = nodes.subtree(id)
+                    // The block is the call's last child.
+                    let d = subtree.end
+                    while d > subtree.start {
+                        d -= 1
+                        if nodes.parent(d) == .Some(id) && nodes.kind(d) == prism.Kind.BlockNode && nodes.node(d).location().start().to_u32() == start { break }
+                    }
+                    let bid = d
+                    nodes.subtree(bid)
+                }
+                _ => rs.Range32 { start: 0, end: 0 }
+            }
+            offended.push((nodes.subtree(id).end, block))
+        }
+    }
+    for o in mut v.offenses { o.correction_safe = self_.safe }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+    operators: [Vec<u8>]
+}
+
+pub struct Checker {
+    /// `- 1` is Parser's `(int -1)` (parser_whitequark, below Ruby 3.3).
+    whitequark: bool
+    /// How many offended sends the current node is inside of.
+    offended_depth: u64
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `node.type?(:numeric, :const)`. Under parser_whitequark, a sign,
+/// whitespace and an unsigned numeric literal (`- 1`, Prism's `-@` call) is
+/// one numeric literal.
+pub fn constant_portion(node: prism.Node, whitequark: bool) -> bool {
+    if whitequark && (match node.as_call_node() { .Some(c) => rn.cops.util.parser_eq.signed_numeric(c).is_some(), .None => false }) { return true }
+    match node {
+        k13_ if (k13_.kind() == prism.Kind.IntegerNode || k13_.kind() == prism.Kind.FloatNode || k13_.kind() == prism.Kind.RationalNode || k13_.kind() == prism.Kind.ImaginaryNode || k13_.kind() == prism.Kind.SourceLineNode || k13_.kind() == prism.Kind.ConstantReadNode || k13_.kind() == prism.Kind.ConstantPathNode || k13_.kind() == prism.Kind.SourceEncodingNode) => true
+        _ => false
+    }
+}
+
+/// `operand?`: not a brace-less hash, nor a splat, block pass or forwarded
+/// argument.
+pub fn operand(node: prism.Node) -> bool {
+    !match node {
+        k14_ if (k14_.kind() == prism.Kind.KeywordHashNode || k14_.kind() == prism.Kind.SplatNode || k14_.kind() == prism.Kind.BlockArgumentNode || k14_.kind() == prism.Kind.ForwardingArgumentsNode) => true
+        _ => false
+    }
+}
+
+pub fn Checker.text(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    self__cx.source.buffer_bytes(begin, end, mut out)
+    out
+}
+
+/// `on_send`; whether it added an offense.
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() { return false }
+    let name = call.name().as_slice()
+    if !({
+        let o16_ = false
+        for x15_ in self__cx.operators {
+            let o = x15_
+            if (o == name) {
+                o16_ = true
+                break
+            }
+        }
+        o16_
+    }) { return false }
+    // `node.first_argument`: the first argument, else the block pass.
+    let rhs = match (match call.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) {
+        .Some(a) => a
+        .None => match call.block() {
+            .Some(b) if b.as_block_argument_node().is_some() => b
+            _ => return false
+        }
+    }
+    let .Some(lhs) = call.receiver() else { return false }
+    if !(constant_portion(lhs, self_.whitequark) && !constant_portion(rhs, self_.whitequark) && operand(rhs)) { return false }
+    if self_.offended_depth > 0 { return false }
+    let (lb, le) = (lhs.location().start(), lhs.location().end())
+    let (rb, re) = (rhs.location().start(), rhs.location().end())
+    let (lt, rt) = (self_.text(self__cx, lb, le), self_.text(self__cx, rb, re))
+    let message = "Non-literal operand (`${std.text.from_utf8_lossy(rt)}`) should be first."
+    // `Corrector#swap(lhs, rhs)`.
+    let c = rn.corrector.Corrector.new(self__cx.source.raw.len())
+    let swapped = if le == rb {
+        (match c.insert_before(lb, le, rt) { .Ok(_u18_) => c.remove(rb, re), .Err(v17_) => Result<(), rn.corrector.CorrectorError>.Err(v17_) })
+    } else if re == lb {
+        (match c.insert_before(rb, re, lt) { .Ok(_u20_) => c.remove(lb, le), .Err(v19_) => Result<(), rn.corrector.CorrectorError>.Err(v19_) })
+    } else {
+        (match c.replace(lb, le, rt) { .Ok(_u22_) => c.replace(rb, re, lt), .Err(v21_) => Result<(), rn.corrector.CorrectorError>.Err(v21_) })
+    }
+    let (begin, end) = rn.cops.util.shapes.send_range(call)
+    let offense = rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, ..rn.offense.Offense.default() }
+    if swapped.is_ok() {
+        offense.correctable = true
+        offense.edits = ({
+            let o24_: Vec<rn.offense.Edit> = []
+            for (begin, end, replacement) in move c.as_replacements() {
+                let x23_ = rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
+                o24_.push(x23_)
+            }
+            o24_
+        })
+        offense.corrector = Option.Some(move c)
+    }
+    self_.offenses.push(move offense)
+    true
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }

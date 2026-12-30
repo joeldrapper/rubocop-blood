@@ -1,0 +1,156 @@
+namespace rn.cops.lint_ineffective_access_modifier
+
+pub const COP_NAME: str = "Lint/IneffectiveAccessModifier"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintIneffectiveAccessModifier), notes: "0 diffs: spec corpus, 10 real-repo runs (own/default config), edge cases (kwbegin nesting/rescue/ensure, lone paren body, private_class_method names and nil/true/false error, blocks, nested classes); no options, no autocorrect" }
+
+@derive(Copy)
+pub struct IneffectiveAccessModifier {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn IneffectiveAccessModifier.name(self_: IneffectiveAccessModifier) -> str from {} { COP_NAME }
+
+pub fn IneffectiveAccessModifier.configure(self_: IneffectiveAccessModifier, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintIneffectiveAccessModifierCfg(Box.new(Cfg {})))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { file })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.ClassNode, prism.Kind.ModuleNode]) {
+        let node = nodes.node(id)
+        if node.as_class_node() is .Some(n) { w.check(w_cx, n.location().start(), n.body()) } else if node.as_module_node() is .Some(n) { w.check(w_cx, n.location().start(), n.body()) }
+    }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `private_class_method_names`: the symbol arguments, or `Err` when an
+/// argument is `true`/`false`/`nil` (`value` raises).
+@derive(Default)
+pub struct PrivateClassMethods {
+    names: Vec<Vec<u8>>
+    error: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn PrivateClassMethods.visit(mut self_: PrivateClassMethods, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn PrivateClassMethods.visit_direct(mut self_: PrivateClassMethods, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn PrivateClassMethods.visit_below(mut self_: PrivateClassMethods, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn PrivateClassMethods.visit_call_node(mut self_: PrivateClassMethods, node: prism.CallNode) {
+    if node.receiver().is_none() && node.name().as_slice() == b"private_class_method" && node.arguments() is .Some(args) {
+        for arg in args.arguments().iter() {
+            match arg {
+                k0_ if k0_.kind() == prism.Kind.SymbolNode => self_.names.push(rs.opt.unwrap(arg.as_symbol_node()).unescaped().to_vec())
+                k1_ if (k1_.kind() == prism.Kind.TrueNode || k1_.kind() == prism.Kind.FalseNode || k1_.kind() == prism.Kind.NilNode) => { self_.error = true }
+                _ => {}
+            }
+        }
+    }
+    self_.visit_below(node.as_node())
+}
+
+/// `check_node(node.body)` for a class or module starting at `start`.
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, start: u64, body: Option<prism.Node>) needs { rn.cops.Report } {
+    let .Some(body) = body else { return }
+    let .Some(children) = rn.cops.util.shapes.parser_begin_children(body) else { return }
+    let ignored = Option<Vec<Vec<u8>>>.None
+    let found: Vec<(u64, u64, [u8], u64)> = []
+    if self_.ineffective(self__cx, body, children, mut ignored, Option<([u8], u64)>.None, mut found).is_err() {
+        let (line, column) = self__cx.file.source.line_index().line_col(start)
+        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `value' for an instance of RuboCop::AST::Node" })
+        return
+    }
+    for (begin, end, modifier, line) in found {
+        let alternative = if modifier == b"private" {
+            "`private_class_method` or `private` inside a `class << self` block"
+        } else { "`protected` inside a `class << self` block" }
+        let m = std.text.from_utf8_lossy(modifier)
+        let msg = "`${m}` (on line ${line}) does not make singleton methods ${m}. Use ${alternative} instead."
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move msg, begin, end, Option<Vec<rn.offense.Edit>>.None))
+    }
+}
+
+/// `ineffective_modifier`: collects `(def keyword range, modifier,
+/// line)` for each offense; `Err` when the names raise.
+pub fn Walker.ineffective(self_: Walker, self__cx: WalkerCx, body: prism.Node, children: [prism.Node], mut ignored: Option<Vec<Vec<u8>>>, modifier: Option<([u8], u64)>, mut found: Vec<(u64, u64, [u8], u64)>) -> Result<(), ()> {
+    let modifier = modifier
+    for child in children {
+        match child {
+            k2_ if k2_.kind() == prism.Kind.CallNode => {
+                let call = rs.opt.unwrap(child.as_call_node())
+                if rn.cops.util.shapes.literal_block(call).is_none() && rn.cops.util.shapes.is_bare_access_modifier_declaration(call) && call.name().as_slice() != b"module_function" {
+                    let line = self__cx.file.source.line_index().line_of(call.location().start())
+                    modifier = Option.Some((call.name().as_slice(), line + 1))
+                }
+            }
+            k3_ if k3_.kind() == prism.Kind.DefNode => {
+                let def = rs.opt.unwrap(child.as_def_node())
+                if def.receiver().is_none() { continue }
+                (match Walker.names(body, mut ignored) { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) })
+                let .Some((m, line)) = modifier else { continue }
+                if m == b"public" || (match ignored { .Some(names) => names.any({ n => n == def.name().as_slice() }), .None => false }) { continue }
+                let kw = def.def_keyword_loc()
+                found.push((kw.start(), kw.end(), m, line))
+            }
+            k7_ if k7_.kind() == prism.Kind.BeginNode => {
+                let b = rs.opt.unwrap(child.as_begin_node())
+                if b.begin_keyword_loc().is_none() { continue }
+                (match Walker.names(body, mut ignored) { .Ok(t8_) => t8_, .Err(e_) => return .Err(e_) })
+                if b.rescue_clause().is_some() || b.ensure_clause().is_some() { continue }
+                let inner: Vec<prism.Node> = ((match b.statements() { .Some(s) => Option<Vec<prism.Node>>.Some(({
+                    let o10_: Vec<prism.Node> = []
+                    for x9_ in s.body().iter() { o10_.push(x9_) }
+                    o10_
+                })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+                (match self_.ineffective(self__cx, body, inner, mut ignored, modifier, mut found) { .Ok(t11_) => t11_, .Err(e_) => return .Err(e_) })
+            }
+            _ => {}
+        }
+    }
+    .Ok(())
+}
+
+/// `ignored_methods ||= private_class_method_names(node)`.
+pub fn Walker.names(body: prism.Node, mut ignored: Option<Vec<Vec<u8>>>) -> Result<(), ()> {
+    if ignored.is_none() {
+        let p = PrivateClassMethods.default()
+        p.visit(body)
+        if p.error { return .Err(()) }
+        ignored = Option<Vec<Vec<u8>>>.Some(std.mem.take(mut p.names))
+    }
+    .Ok(())
+}

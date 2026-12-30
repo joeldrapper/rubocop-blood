@@ -1,0 +1,521 @@
+namespace rn.cops.style_lambda
+
+pub const COP_NAME: str = "Style/Lambda"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleLambda), notes: "0 diffs (offenses, -a, -A) on repos, full spec suite and mini spec corpus; all 3 EnforcedStyles, SpaceInsideParens space/compact/no_space x SpaceInLambdaLiteral both styles (and disabled), Ruby 2.6/2.7/3.4, parser_prism/parser_whitequark, edge files; fixed `in -> {} if guard` and whitequark `- 1` default-value folding" }
+
+pub const LITERAL_MESSAGE: str = "Use the `-> { ... }` lambda literal syntax for %s lambdas."
+
+pub const METHOD_MESSAGE: str = "Use the `lambda` method for %s lambdas."
+
+@derive(Copy, Eq)
+pub enum Style {
+    LineCountDependent
+    Lambda
+    Literal
+}
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct Lambda {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    /// `space_inside_parens?`.
+    space_inside_parens: bool
+    /// `space_in_lambda_literal_required?`.
+    space_in_lambda_literal: bool
+    /// Parser emits `numblock` (target Ruby 2.7+) and `itblock` (3.4+).
+    numblock: bool
+    itblock: bool
+    /// `ParserEngine` is parser_whitequark (sign folding, see
+    /// [`operator_expression`]).
+    whitequark: bool
+}
+
+pub fn Lambda.name(self_: Lambda) -> str from {} { COP_NAME }
+
+pub fn Lambda.configure(self_: Lambda, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.str("EnforcedStyle") {
+        .Some("line_count_dependent") => Style.LineCountDependent
+        .Some("lambda") => Style.Lambda
+        .Some("literal") => Style.Literal
+        other => return .Err("unsupported EnforcedStyle ${rs.debug_any(other)}")
+    }
+    let space_inside_parens = match (configure_other_style(config, "Layout/SpaceInsideParens")) {
+        .Some("space" | "compact") => true
+        _ => false
+    }
+    let space_in_lambda_literal = configure_other_style(config, "Layout/SpaceInLambdaLiteral") == Option.Some("require_space")
+    let ruby = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.StyleLambda(Box.new(Configured { style, space_inside_parens, space_in_lambda_literal, numblock: ruby >= 2.7, itblock: config.it_block(), whitequark: config.parser_engine() == "parser_whitequark" })))
+}
+
+/// `-a`/`-A` difftests: 0 diffs on the corpus and the cop's spec dirs.
+pub fn Lambda.native_autocorrect(self_: Lambda) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(self_, file.source, file.nodes(), .Some(file))
+}
+
+pub fn check(cfg: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, file: Option<rn.cops.FileContext>) -> Vec<rn.offense.Offense> {
+    let (finder, finder_cx) = (Finder { ignored: [], offenses: [] }, FinderCx { cfg, source, file })
+    for id in nodes.ids_of_any([prism.Kind.LambdaNode, prism.Kind.CallNode]) {
+        let node = nodes.node(id)
+        let blk = match node.as_lambda_node() {
+            .Some(l) => Option.Some(finder.lambda_literal(finder_cx, l))
+            .None => finder.lambda_method(finder_cx, rs.opt.unwrap(node.as_call_node()))
+        }
+        let .Some(blk) = blk else { continue }
+        // The old walk's stack below the node: the ancestors it entered
+        // through `Visit::visit`, outermost first.
+        let ancestors: Vec<prism.Node> = ({
+            let o2_: Vec<prism.Node> = []
+            for q3_ in nodes.ancestors(id) {
+                let a = q3_
+                if !(nodes.entered(a)) { continue }
+                let a = q3_
+                let x1_ = nodes.node(a)
+                o2_.push(x1_)
+            }
+            o2_
+        })
+        ancestors.reverse()
+        finder.on_block(finder_cx, move blk, ancestors)
+    }
+    finder.offenses
+}
+
+/// Parser's block flavour.
+@derive(Copy, Eq)
+pub enum Kind {
+    Block
+    Numblock
+    Itblock
+}
+
+/// One child of a Parser `args` node.
+@derive(Copy)
+pub struct Arg {
+    node: prism.Node
+    shadow: bool
+}
+
+/// A Parser `args` node with a source range (`empty_and_without_delimiters?`
+/// is false).
+pub struct Args {
+    range: (u64, u64)
+    open: Option<(u64, u64)>
+    close: Option<(u64, u64)>
+    children: Vec<Arg>
+}
+
+/// A lambda `block`/`numblock`/`itblock` as upstream sees it.
+pub struct Blk {
+    /// The Prism node of the whole block (`CallNode` or `LambdaNode`).
+    range: (u64, u64)
+    /// `->` (`lambda_literal?`).
+    literal: bool
+    /// The send node (`->` or `lambda`).
+    send: (u64, u64)
+    /// `loc.begin` / `loc.end`.
+    begin: (u64, u64)
+    end: (u64, u64)
+    kind: Kind
+    /// The `args` of a `block`; `None` when it has no source range (or for
+    /// numblocks/itblocks, whose `arguments` is `[]`).
+    args: Option<Args>
+    body: Option<prism.Node>
+}
+
+/// `arguments?` (`!arguments.empty?`).
+pub fn Blk.has_arguments(self_: Blk) -> bool {
+    (match self_.args { .Some(a) => !a.children.is_empty(), .None => false })
+}
+
+pub fn loc(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+pub fn node_range(n: prism.Node) -> (u64, u64) { loc(n.location()) }
+
+/// What [Finder] reads but never changes.
+@derive(Copy)
+pub struct FinderCx {
+    cfg: view Configured
+    source: view rn.source.SourceFile
+    file: Option<rn.cops.FileContext>
+}
+
+pub struct Finder {
+    /// Ranges of ignored `args` nodes (`ignore_node(node.arguments)`).
+    ignored: Vec<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Finder.text(self_: Finder, self__cx: FinderCx, a4_: (u64, u64)) -> str {
+    let (b, e) = a4_
+    self__cx.source.text(b, e).clone()
+}
+
+pub fn Finder.line(self_: Finder, self__cx: FinderCx, byte: u64) -> u64 { self__cx.source.line_index().line_of(byte) }
+
+pub fn Finder.kind_of(self_: Finder, self__cx: FinderCx, params: Option<prism.Node>) -> Kind {
+    match params {
+        .Some(p) if p.as_numbered_parameters_node().is_some() && self__cx.cfg.numblock => { Kind.Numblock }
+        .Some(p) if p.as_it_parameters_node().is_some() && self__cx.cfg.itblock => Kind.Itblock
+        _ => Kind.Block
+    }
+}
+
+pub fn Finder.args_of(self_: Finder, self__cx: FinderCx, params: Option<prism.Node>) -> Option<Args> {
+    let bp = (match (match params { .Some(t6_) => t6_, .None => return .None }).as_block_parameters_node() { .Some(t5_) => t5_, .None => return .None })
+    let children: Vec<Arg> = []
+    if bp.parameters() is .Some(ps) {
+        let regular: Vec<prism.Node> = []
+        rs.seq.extend(mut regular, ps.requireds().iter())
+        rs.seq.extend(mut regular, ps.optionals().iter())
+        if (match ps.rest() { .Some(x7_) if (match x7_ { r => r.as_implicit_rest_node().is_none() }) => Option.Some(x7_), _ => Option<prism.Node>.None }) is .Some(r) { regular.push(r) }
+        rs.seq.extend(mut regular, ps.posts().iter())
+        rs.seq.extend(mut regular, ps.keywords().iter())
+        if ps.keyword_rest() is .Some(k) { regular.push(k) }
+        if ps.block() is .Some(b) { regular.push(b) }
+        rs.seq.sort_by_key(mut regular, { n => n.location().start().to_u32() })
+        rs.seq.extend(mut children, ({
+            let o8_: Vec<Arg> = []
+            for node in regular {
+                let x9_ = Arg { node, shadow: false }
+                o8_.push(x9_)
+            }
+            o8_
+        }))
+    }
+    rs.seq.extend(mut children, ({
+        let o10_: Vec<Arg> = []
+        for node in bp.locals().iter() {
+            let x11_ = Arg { node, shadow: true }
+            o10_.push(x11_)
+        }
+        o10_
+    }))
+    .Some(Args { range: loc(bp.location()), open: (match bp.opening_loc() { .Some(l) => Option.Some(loc(l)), .None => Option<(u64, u64)>.None }), close: (match bp.closing_loc() { .Some(l) => Option.Some(loc(l)), .None => Option<(u64, u64)>.None }), children })
+}
+
+pub fn Finder.lambda_literal(self_: Finder, self__cx: FinderCx, node: prism.LambdaNode) -> Blk {
+    let params = node.parameters()
+    let kind = self_.kind_of(self__cx, params)
+    Blk { range: loc(node.location()), literal: true, send: loc(node.operator_loc()), begin: loc(node.opening_loc()), end: loc(node.closing_loc()), kind, args: if kind == Kind.Block { self_.args_of(self__cx, params) } else { Option<Args>.None }, body: node.body() }
+}
+
+/// `lambda { ... }` whose send node's source is exactly `lambda`.
+pub fn Finder.lambda_method(self_: Finder, self__cx: FinderCx, node: prism.CallNode) -> Option<Blk> {
+    if node.name().as_slice() != b"lambda" { return .None }
+    let block = (match (match node.block() { .Some(t13_) => t13_, .None => return .None }).as_block_node() { .Some(t12_) => t12_, .None => return .None })
+    let send = rn.cops.util.shapes.send_range(node)
+    if self__cx.source.raw[send.0..send.1] != b"lambda" { return .None }
+    let params = block.parameters()
+    let kind = self_.kind_of(self__cx, params)
+    .Some(Blk { range: loc(node.location()), literal: false, send, begin: loc(block.opening_loc()), end: loc(block.closing_loc()), kind, args: if kind == Kind.Block { self_.args_of(self__cx, params) } else { Option<Args>.None }, body: block.body() })
+}
+
+/// `on_block` for a lambda; `ancestors` are the block's Prism ancestors.
+pub fn Finder.on_block(mut self_: Finder, self__cx: FinderCx, move blk: Blk, ancestors: [prism.Node]) {
+    let multiline = self_.line(self__cx, blk.begin.0) != self_.line(self__cx, blk.end.0)
+    let selector = if blk.literal { "->" } else { "lambda" }
+    let offending = match (self__cx.cfg.style, multiline) {
+        (Style.Lambda, _) => "->"
+        (Style.Literal, _) => "lambda"
+        (Style.LineCountDependent, false) => "lambda"
+        (Style.LineCountDependent, true) => "->"
+    }
+    if selector != offending { return }
+    if self_.uncorrectable_lambda_literal(self__cx, blk, ancestors) { return }
+    let modifier = match self__cx.cfg.style {
+        Style.LineCountDependent if multiline => "multiline"
+        Style.LineCountDependent => "single line"
+        _ => "all"
+    }
+    let message = rs.text.replace(if blk.literal { METHOD_MESSAGE } else { LITERAL_MESSAGE }, "%s", modifier)
+    let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, blk.send.0, blk.send.1, Option<Vec<rn.offense.Edit>>.None)
+    let enabled = match self__cx.file {
+        .Some(f) => f.enabled_line(COP_NAME, self_.line(self__cx, blk.send.0))
+        .None => true
+    }
+    if enabled && !self_.in_ignored(self__cx, blk) {
+        let c = rn.corrector.Corrector.new(self__cx.source.raw.len())
+        let ok = if blk.literal { self_.literal_to_method(self__cx, mut c, blk, ancestors) } else { self_.method_to_literal(self__cx, mut c, blk) }
+        if blk.has_arguments() { self_.ignored.push(rs.opt.lend(blk.args).range) }
+        if ok.is_ok() && !c.is_empty() {
+            o.correctable = true
+            o.corrector = Option.Some(move c)
+        }
+    }
+    self_.offenses.push(move o)
+}
+
+/// `node.each_ancestor.any? { |ancestor| ignored_node?(ancestor) }`.
+pub fn Finder.in_ignored(self_: Finder, self__cx: FinderCx, blk: Blk) -> bool {
+    self_.ignored.any({ p16_ =>
+        let (b, e) = p16_
+        b <= blk.range.0 && blk.range.1 <= e
+    })
+}
+
+pub fn Finder.uncorrectable_lambda_literal(self_: Finder, self__cx: FinderCx, blk: Blk, ancestors: [prism.Node]) -> bool {
+    if !blk.literal { return false }
+    if in_pattern(blk, ancestors) { return true }
+    if !rescue_or_ensure_clause(blk.body) { return false }
+    self_.replace_delimiters(self__cx, blk, ancestors)
+}
+
+/// `LambdaLiteralToMethodCorrector#replace_delimiters?`.
+pub fn Finder.replace_delimiters(self_: Finder, self__cx: FinderCx, blk: Blk, ancestors: [prism.Node]) -> bool {
+    self__cx.source.raw[blk.end.0..blk.end.1] != b"}" && arg_to_unparenthesized_call(blk.range, ancestors)
+}
+
+/// `LambdaLiteralToMethodCorrector#call`.
+pub fn Finder.literal_to_method(self_: Finder, self__cx: FinderCx, mut c: rn.corrector.Corrector, blk: Blk, ancestors: [prism.Node]) -> Result<(), rn.corrector.CorrectorError> {
+    let (s0, s1) = blk.send
+    let (b0, b1) = blk.begin
+    let args = blk.args
+    // remove_unparenthesized_whitespace
+    if args is .Some(a) && !a.children.is_empty() && !(match a.open { .Some(o) => self__cx.source.raw[o.0..o.1] == b"(", .None => false }) {
+        (match c.remove(s1, a.range.0) { .Ok(t18_) => t18_, .Err(e_) => return .Err(e_) })
+        if b0 - a.range.1 > 1 {
+            (match c.replace(a.range.1, b0, " ") { .Ok(t19_) => t19_, .Err(e_) => return .Err(e_) })
+        }
+    }
+    if blk.kind == Kind.Block {
+        let needs_space = ((match (match args { .Some(a) => a.close, .None => Option<(u64, u64)>.None }) { .Some(r) => Option.Some(r.1), .None => Option<u64>.None }) == Option.Some(b0) && (match (match args { .Some(a) => a.open, .None => Option<(u64, u64)>.None }) { .Some(r) => Option.Some(r.0), .None => Option<u64>.None }) == Option.Some(s1)) || b0 == s1
+        if needs_space {
+            (match c.insert_before(b0, b1, " ") { .Ok(t20_) => t20_, .Err(e_) => return .Err(e_) })
+        }
+        if args is .Some(a) {
+            (match c.remove(a.range.0, a.range.1) { .Ok(t21_) => t21_, .Err(e_) => return .Err(e_) })
+        }
+    }
+    (match c.replace(s0, s1, "lambda") { .Ok(t22_) => t22_, .Err(e_) => return .Err(e_) })
+    if self_.replace_delimiters(self__cx, blk, ancestors) {
+        // `separating_space?`: the character after `do`.
+        let next = rs.seq.get(self__cx.source.raw, b0 + 2)
+        if !(match next { .Some(x23_) => rn.cops.util.is_space(x23_), .None => false }) {
+            (match c.insert_after(b0, b1, " ") { .Ok(t24_) => t24_, .Err(e_) => return .Err(e_) })
+        }
+        (match c.replace(b0, b1, "{") { .Ok(t25_) => t25_, .Err(e_) => return .Err(e_) })
+        (match c.replace(blk.end.0, blk.end.1, "}") { .Ok(t26_) => t26_, .Err(e_) => return .Err(e_) })
+    }
+    if args is .Some(a) && !a.children.is_empty() {
+        let s = self_.arg_string(self__cx, a, true)
+        (match c.insert_after(b0, b1, " |${s}|") { .Ok(t28_) => t28_, .Err(e_) => return .Err(e_) })
+    }
+    .Ok(())
+}
+
+/// `autocorrect_method_to_literal`.
+pub fn Finder.method_to_literal(self_: Finder, self__cx: FinderCx, mut c: rn.corrector.Corrector, blk: Blk) -> Result<(), rn.corrector.CorrectorError> {
+    let (s0, s1) = blk.send
+    (match c.replace(s0, s1, "->") { .Ok(t29_) => t29_, .Err(e_) => return .Err(e_) })
+    let .Some(a) = blk.args else { return .Ok(()) }
+    if a.children.is_empty() { return .Ok(()) }
+    let s = self_.arg_string(self__cx, a, false)
+    if self__cx.cfg.space_inside_parens { s = " ${s} " }
+    s = "(${s})"
+    if self__cx.cfg.space_in_lambda_literal { s = " ${s}" }
+    (match c.insert_after(s0, s1, s) { .Ok(t31_) => t31_, .Err(e_) => return .Err(e_) })
+    // `node.loc.begin.end.join(node.arguments.loc.end)`.
+    let close_end = (match a.close { .Some(r) => r.1, .None => a.range.1 })
+    (match c.remove(blk.begin.1, close_end) { .Ok(t32_) => t32_, .Err(e_) => return .Err(e_) })
+    .Ok(())
+}
+
+/// `lambda_arg_string`: regular arguments joined with `, `, then the
+/// shadow arguments after `; `. `wrap_defaults` is the literal-to-method
+/// corrector's `argument_source`.
+pub fn Finder.arg_string(self_: Finder, self__cx: FinderCx, a: Args, wrap_defaults: bool) -> str {
+    let regular: Vec<str> = ({
+        let o34_: Vec<str> = []
+        for q35_ in a.children {
+            let c = q35_
+            if !(!c.shadow) { continue }
+            let c = q35_
+            let x33_ = ({
+                if wrap_defaults { self_.argument_source(self__cx, c.node) } else { self_.text(self__cx, node_range(c.node)) }
+            })
+            o34_.push(x33_)
+        }
+        o34_
+    })
+    let shadow: Vec<str> = ({
+        let o37_: Vec<str> = []
+        for q38_ in a.children {
+            let c = q38_
+            if !(c.shadow) { continue }
+            let c = q38_
+            let x36_ = self_.text(self__cx, node_range(c.node))
+            o37_.push(x36_)
+        }
+        o37_
+    })
+    let s = rs.seq.join(regular, ", ")
+    if !shadow.is_empty() {
+        s.push("; ")
+        s.push(rs.seq.join(shadow, ", "))
+    }
+    s
+}
+
+pub fn Finder.argument_source(self_: Finder, self__cx: FinderCx, arg: prism.Node) -> str {
+    let value = if arg.as_optional_parameter_node() is .Some(o) { o.value() } else if arg.as_optional_keyword_parameter_node() is .Some(o) { o.value() } else { return self_.text(self__cx, node_range(arg)) }
+    if !operator_expression(value, self__cx.cfg.whitequark) { return self_.text(self__cx, node_range(arg)) }
+    let (a0, _) = node_range(arg)
+    let (v0, v1) = node_range(value)
+    "${self_.text(self__cx, (a0, v0))}(${self_.text(self__cx, (v0, v1))})"
+}
+
+/// `operator_expression?` of `LambdaLiteralToMethodCorrector`.
+/// `whitequark`: parser_whitequark folds a sign, whitespace and an unsigned
+/// numeric literal into one literal (`- 1`, and `- 1.abs` is
+/// `(send (int -1) :abs)`), while Prism keeps the `-@`/`+@` call.
+pub fn operator_expression(node: prism.Node, whitequark: bool) -> bool {
+    if whitequark && folded_operand(node) is .Some(operand) {
+        // `- 1 ** 2` is the unary `-@` in both parsers.
+        return match operand.as_call_node() {
+            .Some(c) if c.name().as_slice() == b"**" => true
+            .Some(_) => operator_expression(operand, true)
+            .None => false
+        }
+    }
+    if node.as_range_node().is_some() || node.as_if_node().is_some() || node.as_unless_node().is_some() || node.as_and_node().is_some() || node.as_or_node().is_some() { return true }
+    let .Some(call) = node.as_call_node() else { return false }
+    if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) {
+        // A Parser `block`, not a call.
+        return false
+    }
+    let name = call.name()
+    let name = name.as_slice()
+    rn.cops.util.nil_methods.operator_method(name) && name != b"[]"
+}
+
+/// The operand of a Prism sign call `-@`/`+@` (`- 1`, `- 1.abs`) that
+/// starts with an unsigned numeric literal: Parser's node under
+/// parser_whitequark, the sign folded into that literal.
+pub fn folded_operand(node: prism.Node) -> Option<prism.Node> {
+    let call = (match node.as_call_node() { .Some(t39_) => t39_, .None => return .None })
+    if !match (call.name().as_slice()) {
+        k40_ if (k40_ == b"-@" || k40_ == b"+@") => true
+        _ => false
+    } || call.call_operator_loc().is_some() || call.arguments().is_some() || call.block().is_some() { return .None }
+    let operand = (match call.receiver() { .Some(t41_) => t41_, .None => return .None })
+    let start = operand.location().start().to_u32()
+    (if (start > call.location().start().to_u32() && (match rs.seq.first(operand.location().as_slice()) { .Some(x42_) => rs.byte.is_ascii_digit(x42_), .None => false })) { Option.Some(operand) } else { Option<prism.Node>.None })
+}
+
+/// `rescue_or_ensure_clause?(node.body)`.
+pub fn rescue_or_ensure_clause(body: Option<prism.Node>) -> bool {
+    let .Some(b) = (match body { .Some(b) => b.as_begin_node(), .None => Option<prism.BeginNode>.None }) else { return false }
+    b.begin_keyword_loc().is_none() && (b.ensure_clause().is_some() || b.rescue_clause().is_some())
+}
+
+/// `PatternMatchingHelp#in_pattern?` for a `->` block.
+pub fn in_pattern(blk: Blk, ancestors: [prism.Node]) -> bool {
+    let child = blk.range
+    let v50_ = ({
+        let o51_: Vec<(u64, prism.Node)> = []
+        let i53_: u64 = 0
+        for x54_ in ancestors {
+            let x52_ = (i53_, x54_)
+            i53_ += 1
+            o51_.push(x52_)
+        }
+        o51_
+    })
+    for i49_ in 0..v50_.len() {
+        let (i, anc) = v50_[v50_.len() - 1 - i49_]
+        let pattern = match anc {
+            k43_ if (k43_.kind() == prism.Kind.IfNode || k43_.kind() == prism.Kind.UnlessNode) => {
+                let statements = match anc {
+                    k44_ if k44_.kind() == prism.Kind.IfNode => rs.opt.unwrap(anc.as_if_node()).statements()
+                    _ => rs.opt.unwrap(anc.as_unless_node()).statements()
+                }
+                let guarded = i > 0 && (match ancestors[i - 1].as_in_node() { .Some(n) => node_range(n.pattern()) == node_range(anc), .None => false }) && (match statements { .Some(s) => node_range(s.as_node()) == child, .None => false })
+                if !guarded { return false }
+                child = node_range(anc)
+                continue
+            }
+            k45_ if k45_.kind() == prism.Kind.InNode => rs.opt.unwrap(anc.as_in_node()).pattern()
+            k46_ if k46_.kind() == prism.Kind.MatchRequiredNode => rs.opt.unwrap(anc.as_match_required_node()).pattern()
+            k47_ if k47_.kind() == prism.Kind.MatchPredicateNode => rs.opt.unwrap(anc.as_match_predicate_node()).pattern()
+            k48_ if (k48_.kind() == prism.Kind.StatementsNode || k48_.kind() == prism.Kind.ParenthesesNode || k48_.kind() == prism.Kind.ArrayPatternNode || k48_.kind() == prism.Kind.FindPatternNode || k48_.kind() == prism.Kind.HashPatternNode || k48_.kind() == prism.Kind.AlternationPatternNode || k48_.kind() == prism.Kind.CapturePatternNode || k48_.kind() == prism.Kind.AssocNode) => {
+                child = node_range(anc)
+                continue
+            }
+            _ => return false
+        }
+        return node_range(pattern) == child
+    }
+    false
+}
+
+/// `arg_to_unparenthesized_call?` for the lambda at `lambda` with these
+/// Prism ancestors.
+pub fn arg_to_unparenthesized_call(lambda: (u64, u64), ancestors: [prism.Node]) -> bool {
+    let up = rs.iter(({
+        let o55_: Vec<prism.Node> = []
+        let v59_ = ancestors
+        for i58_ in 0..v59_.len() {
+            let q57_ = v59_[v59_.len() - 1 - i58_]
+            let n = q57_
+            if !(n.as_statements_node().is_none()) { continue }
+            let x56_ = q57_
+            o55_.push(x56_)
+        }
+        o55_
+    }))
+    let .Some(parent) = up.next() else { return false }
+    let current = lambda
+    let current_is_hash: bool = false
+    if parent.as_assoc_node().is_some() {
+        let .Some(hash) = up.next() else { return false }
+        current = node_range(hash)
+        current_is_hash = true
+        let .Some(p) = up.next() else { return false }
+        parent = p
+    }
+    // `parent&.send_type?` and not `parenthesized_call?`.
+    let args = if parent.as_call_node() is .Some(c) {
+        if c.is_safe_navigation() || (match c.opening_loc() { .Some(o) => o.as_slice() == b"(", .None => false }) { return false }
+        c.arguments()
+    } else if parent.as_index_or_write_node() is .Some(n) {
+        rs.opt.flatten((if (!n.is_safe_navigation()) { Option.Some(n.arguments()) } else { Option<Option<prism.ArgumentsNode>>.None }))
+    } else if parent.as_index_and_write_node() is .Some(n) {
+        rs.opt.flatten((if (!n.is_safe_navigation()) { Option.Some(n.arguments()) } else { Option<Option<prism.ArgumentsNode>>.None }))
+    } else if parent.as_index_operator_write_node() is .Some(n) {
+        rs.opt.flatten((if (!n.is_safe_navigation()) { Option.Some(n.arguments()) } else { Option<Option<prism.ArgumentsNode>>.None }))
+    } else if parent.as_index_target_node() is .Some(n) {
+        rs.opt.flatten((if (!n.is_safe_navigation()) { Option.Some(n.arguments()) } else { Option<Option<prism.ArgumentsNode>>.None }))
+    } else { return false }
+    // `current_node.sibling_index > 1`: an argument, not the receiver.
+    (match args { .Some(a) => ({
+        let o61_ = false
+        for x60_ in a.arguments().iter() {
+            let x = x60_
+            if (arg_to_unparenthesized_call_is_current(current, current_is_hash, x)) {
+                o61_ = true
+                break
+            }
+        }
+        o61_
+    }), .None => false })
+}
+
+pub fn configure_other_style(config: rn.config.config.Config, cop: str) -> Option<str> {
+    if !config.cop_enabled_in_config(cop) { return Option<str>.None }
+    (match config.for_cop_owned(cop).str("EnforcedStyle") { .Some(x0_) => Option.Some(x0_.to_owned()), .None => Option<str>.None })
+}
+
+pub fn arg_to_unparenthesized_call_is_current(current: (u64, u64), current_is_hash: bool, x: prism.Node) -> bool {
+    node_range(x) == current && if current_is_hash {
+        x.as_hash_node().is_some() || x.as_keyword_hash_node().is_some()
+    } else { x.as_lambda_node().is_some() }
+}

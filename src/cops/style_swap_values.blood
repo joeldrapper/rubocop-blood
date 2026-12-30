@@ -1,0 +1,230 @@
+namespace rn.cops.style_swap_values
+
+pub const COP_NAME: str = "Style/SwapValues"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSwapValues), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus variants, -a/-A (corpus + spec mini corpus); fixtures for all assignment types, ::Const/foo::Const const_name quirk, call/super/yield/return/array/if/unless/when/rescue siblings, csend, _1/it at 2.6/3.4, for-loop NoMethodError, overlapping-correction ClobberingError, directives, heredocs, CRLF, ISO-8859-1, SafeAutoCorrect/AutoCorrect false" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct SwapValues {
+
+}
+
+pub fn SwapValues.name(self_: SwapValues) -> str from {} { COP_NAME }
+
+pub fn SwapValues.native_autocorrect(self_: SwapValues) -> bool { true }
+
+pub fn SwapValues.configure(self_: SwapValues, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // No parameters. `Offense#correction_safe` is `safe_autocorrect?`.
+    .Ok(rn.cops.ConfiguredCop.StyleSwapValues(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+}
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let errors: Vec<u64> = []
+    let offenses = check(file.source, file.parse.node(), mut errors)
+    let src = file.source
+    for at in errors {
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, at) + 1), column: Option.Some(rn.cops.util.column(src, at)), class: "NoMethodError", message: "undefined method `source' for nil" })
+    }
+    for o in mut offenses { o.correction_safe = self_.safe }
+    offenses
+}
+
+/// Runs the cop over one parsed file; pushes onto `errors` the start of each
+/// assignment whose callback raises upstream.
+pub fn check(source: rn.source.SourceFile, root: prism.Node, mut errors: Vec<u64>) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { offenses: [], errors: [] }, CheckerCx { source })
+    // `parent` acts only on the node types Rust's visitor overrides.
+    for i in root.index()..root.end() { v.parent(v_cx, root.t.at(i)) }
+    for at in v.errors { errors.push(at) }
+    v.offenses
+}
+
+/// A simple assignment (`SIMPLE_ASSIGNMENT_TYPES`) as the cop reads it.
+pub struct Asgn {
+    begin: u64
+    end: u64
+    /// `lhs(node)`, as UTF-8 buffer bytes.
+    lhs: Vec<u8>
+    /// `rhs(node)`: the value's source; `None` for a target with no value.
+    rhs: Option<Vec<u8>>
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+    errors: Vec<u64>
+}
+
+pub fn Checker.text(self_: Checker, self__cx: CheckerCx, loc: prism.Location) -> Vec<u8> {
+    let out: Vec<u8> = []
+    self__cx.source.buffer_bytes(loc.start(), loc.end(), mut out)
+    out
+}
+
+/// `const_name` of a Parser `const` scope (`nil` for anything else).
+pub fn Checker.const_name(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Vec<u8> {
+    if node.as_constant_read_node() is .Some(c) { return self_.text(self__cx, c.location()) }
+    if node.as_constant_path_node() is .Some(p) {
+        let name = p.name_loc()
+        return self_.path_name(self__cx, p.parent(), name)
+    }
+    []
+}
+
+/// `const_name` of a `const`/`casgn` with this scope and name.
+pub fn Checker.path_name(self_: Checker, self__cx: CheckerCx, parent: Option<prism.Node>, name: prism.Location) -> Vec<u8> {
+    let short = self_.text(self__cx, name)
+    match parent {
+        .None => short
+        .Some(p) => {
+            let out = self_.const_name(self__cx, p)
+            rs.bytes.extend(mut out, b"::")
+            rs.bytes.extend(mut out, short)
+            out
+        }
+    }
+}
+
+/// `ConstantNode#absolute?` for a scope (`None` is `cbase`).
+pub fn Checker.absolute(parent: Option<prism.Node>) -> bool {
+    let .Some(last) = parent else { return true }
+    let .Some(p) = last.as_constant_path_node() else { return false }
+    loop {
+        match p.parent() {
+            .None => return true
+            .Some(x) => match x.as_constant_path_node() {
+                .Some(q) => { p = q }
+                .None => return false
+            }
+        }
+    }
+}
+
+pub fn Checker.casgn_lhs(self_: Checker, self__cx: CheckerCx, parent: Option<prism.Node>, name: prism.Location) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if Checker.absolute(parent) { rs.bytes.extend(mut out, b"::") }
+    rs.bytes.extend(mut out, self_.path_name(self__cx, parent, name))
+    out
+}
+
+/// The assignment `node` is, if it is one of `SIMPLE_ASSIGNMENT_TYPES`
+/// with a value.
+pub fn Checker.asgn(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<Asgn> {
+    let loc = node.location()
+    let (lhs, value) = if node.as_local_variable_write_node() is .Some(n) { (self_.text(self__cx, n.name_loc()), n.value()) } else if node.as_instance_variable_write_node() is .Some(n) { (self_.text(self__cx, n.name_loc()), n.value()) } else if node.as_class_variable_write_node() is .Some(n) { (self_.text(self__cx, n.name_loc()), n.value()) } else if node.as_global_variable_write_node() is .Some(n) { (self_.text(self__cx, n.name_loc()), n.value()) } else if node.as_constant_write_node() is .Some(n) { (self_.text(self__cx, n.name_loc()), n.value()) } else {
+        let n = (match node.as_constant_path_write_node() { .Some(t0_) => t0_, .None => return .None })
+        let t = n.target()
+        (self_.casgn_lhs(self__cx, t.parent(), t.name_loc()), n.value())
+    }
+    .Some(Asgn { begin: loc.start(), end: loc.end(), lhs, rhs: Option<Vec<u8>>.Some(self_.text(self__cx, value.location())) })
+}
+
+/// A `for` variable that is a Parser assignment without a value.
+pub fn Checker.target(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<Asgn> {
+    let simple = node.as_local_variable_target_node().is_some() || node.as_instance_variable_target_node().is_some() || node.as_class_variable_target_node().is_some() || node.as_global_variable_target_node().is_some() || node.as_constant_target_node().is_some() || node.as_constant_path_target_node().is_some()
+    (if simple { Option.Some(({
+        let loc = node.location()
+        Asgn { begin: loc.start(), end: loc.end(), lhs: [], rhs: Option<Vec<u8>>.None }
+    })) } else { Option<Asgn>.None })
+}
+
+/// A Parser body: one statement is itself, more are a `begin`.
+pub fn Checker.body(self_: Checker, self__cx: CheckerCx, stmts: Option<prism.StatementsNode>) -> Option<Asgn> {
+    let stmts = (match stmts { .Some(t1_) => t1_, .None => return .None }).body()
+    if stmts.len() != 1 { return .None }
+    self_.asgn(self__cx, (match stmts.first() { .Some(t2_) => t2_, .None => return .None }))
+}
+
+pub fn Checker.else_body(self_: Checker, self__cx: CheckerCx, node: Option<prism.Node>) -> Option<Asgn> {
+    self_.body(self__cx, (match (match node { .Some(t4_) => t4_, .None => return .None }).as_else_node() { .Some(t3_) => t3_, .None => return .None }).statements())
+}
+
+/// `on_asgn` for every assignment of a Parser children list.
+pub fn Checker.siblings(mut self_: Checker, self__cx: CheckerCx, move list: Vec<Option<Asgn>>) {
+    let next: u64 = 0
+    while next + 3 <= list.len() {
+        let at = next
+        next += 1
+        let .Some(tmp) = list[at] else { continue }
+        let .Some(x) = list[at + 1] else { continue }
+        let .Some(y) = list[at + 2] else { continue }
+        let .Some(tmp_rhs) = tmp.rhs else {
+            self_.errors.push(tmp.begin)
+            continue
+        }
+        let x_rhs: [u8] = match x.rhs { .Some(ref_) => ref_[..], .None => continue }
+        let y_rhs: [u8] = match y.rhs { .Some(ref_) => ref_[..], .None => continue }
+        if x.lhs != tmp_rhs || y.lhs != x_rhs || y_rhs != tmp.lhs { continue }
+        let replacement = x.lhs.clone()
+        rs.bytes.extend(mut replacement, b", ")
+        rs.bytes.extend(mut replacement, x_rhs)
+        rs.bytes.extend(mut replacement, b" = ")
+        rs.bytes.extend(mut replacement, x_rhs)
+        rs.bytes.extend(mut replacement, b", ")
+        rs.bytes.extend(mut replacement, x.lhs)
+        let src = self__cx.source
+        let message = "Replace this and assignments at lines ${rn.cops.util.line0(src, x.begin) + 1} and ${rn.cops.util.line0(src, y.begin) + 1} with `${std.text.from_utf8_lossy(replacement)}`."
+        let edit = rn.offense.Edit { begin: rn.cops.util.line_start_of(src, tmp.begin), end: rn.cops.util.line_end_of(src.raw, y.end), replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
+        self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: tmp.begin, end: tmp.end, correctable: true, edits: [edit], ..rn.offense.Offense.default() })
+    }
+}
+
+pub fn Checker.nodes(self_: Checker, self__cx: CheckerCx, move it: Vec<prism.Node>) -> Vec<Option<Asgn>> {
+    ({
+        let o8_: Vec<Option<Asgn>> = []
+        for n in it {
+            let x7_ = self_.asgn(self__cx, n)
+            o8_.push(x7_)
+        }
+        o8_
+    })
+}
+
+// rs.todo("item")
+
+// rs.todo("item")
+
+/// Checks the Parser children of `node`.
+pub fn Checker.parent(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
+    let list = if node.as_statements_node() is .Some(s) {
+        let body = s.body()
+        if body.len() < 3 { return }
+        self_.nodes(self__cx, body.iter())
+    } else if node.as_arguments_node() is .Some(a) { self_.nodes(self__cx, a.arguments().iter()) } else if node.as_array_node() is .Some(a) { self_.nodes(self__cx, a.elements().iter()) } else if node.as_rescue_node() is .Some(r) { self_.nodes(self__cx, r.exceptions().iter()) } else if node.as_when_node() is .Some(w) {
+        let l = self_.nodes(self__cx, w.conditions().iter())
+        l.push(self_.body(self__cx, w.statements()))
+        l
+    } else if node.as_if_node() is .Some(i) {
+        let l: Vec<Option<Asgn>> = []
+        l.push(self_.asgn(self__cx, i.predicate()))
+        l.push(self_.body(self__cx, i.statements()))
+        l.push(self_.else_body(self__cx, i.subsequent()))
+        l
+    } else if node.as_unless_node() is .Some(u) {
+        let l: Vec<Option<Asgn>> = []
+        l.push(self_.asgn(self__cx, u.predicate()))
+        l.push(match u.else_clause() { .Some(e) => self_.body(self__cx, e.statements()), .None => Option<Asgn>.None })
+        l.push(self_.body(self__cx, u.statements()))
+        l
+    } else if node.as_for_node() is .Some(f) {
+        let l: Vec<Option<Asgn>> = []
+        l.push(self_.target(self__cx, f.index()))
+        l.push(self_.asgn(self__cx, f.collection()))
+        l.push(self_.body(self__cx, f.statements()))
+        l
+    } else { return }
+    if list.len() >= 3 { self_.siblings(self__cx, move list) }
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }

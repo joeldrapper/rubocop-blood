@@ -1,0 +1,508 @@
+namespace rn.cops.style_hash_each_methods
+
+pub const COP_NAME: str = "Style/HashEachMethods"
+
+pub const ARRAY_CONVERTER_METHODS: [[u8]; 7] = [b"assoc", b"chunk", b"flatten", b"rassoc", b"sort", b"sort_by", b"to_a"]
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleHashEachMethods), notes: "0 diffs (2026-12-05): spec corpus, 10 repo runs, rubocop spec suite, autocorrect -a/-A (repos, mini corpus, edge files); AllowedReceivers as array/[]/non-strings; Ruby 2.7/3.3/3.4, parser_whitequark and parser_prism; Safe/SafeAutoCorrect; a non-array AllowedReceivers (string, hash, nil) goes to the bridge (0 diffs)" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct HashEachMethods {
+
+}
+
+pub fn HashEachMethods.name(self_: HashEachMethods) -> str from {} { COP_NAME }
+
+pub fn HashEachMethods.configure(self_: HashEachMethods, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config.fetch('AllowedReceivers', []).include?(name)`: only an
+    // array behaves like a list (a string would do substring matches,
+    // nil would raise).
+    let allowed = match cop_config.get("AllowedReceivers") {
+        .None => []
+        .Some(v) => match v.as_array() {
+            .Some(items) => ({
+                let o1_: Vec<Vec<u8>> = []
+                for i in items {
+                    let .Some(x0_) = (match i.as_str() { .Some(s) => Option<Vec<u8>>.Some(std.bytes.of_str(s)), .None => Option<Vec<u8>>.None }) else { continue }
+                    o1_.push(x0_)
+                }
+                o1_
+            })
+            .None => return .Err("unsupported AllowedReceivers ${v.inspect()}")
+        }
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleHashEachMethods(Box.new(Config { allowed, correction_safe: configure_truthy(cop_config, "Safe") && configure_truthy(cop_config, "SafeAutoCorrect"), it_is_lvar: config.it_block() })))
+}
+
+pub fn HashEachMethods.native_autocorrect(self_: HashEachMethods) -> bool { true }
+
+pub struct Config {
+    /// `AllowedReceivers` (string entries; others can never match).
+    allowed: Vec<Vec<u8>>
+    /// `safe_autocorrect?`.
+    correction_safe: bool
+    /// Target Ruby >= 3.4: an implicit `it` read is `(lvar :it)` in Parser
+    /// (an `itblock`), otherwise `(send nil :it)`.
+    it_is_lvar: bool
+}
+
+pub fn Config.default() -> Config {
+    Config { allowed: [(b"Thread.current".to_vec())], correction_safe: false, it_is_lvar: true }
+}
+
+pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), self_) }
+
+/// Runs the cop over one parsed file.
+pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cfg: Config) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { offenses: [], seen: Set.new() }, CheckerCx { source, src: source.raw, cfg })
+    for (_, node) in nodes.calls() { v.on_call(v_cx, node) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+    src: [u8]
+    cfg: view Config
+}
+
+pub struct Checker {
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+}
+
+pub fn Checker.on_call(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
+    if node.block() is .Some(block) {
+        if block.as_block_node() is .Some(b) { self_.on_block(self__cx, node, b) } else if block.as_block_argument_node().is_some() { self_.on_block_pass(self__cx, node) }
+    }
+}
+
+pub fn range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+pub fn loc(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+/// The end of the Parser `send` part of a call (without its block).
+pub fn send_end(call: prism.CallNode) -> u64 {
+    if call.closing_loc() is .Some(c) { return c.end() }
+    if call.arguments() is .Some(a) { return a.location().end() }
+    ((match call.message_loc() { .Some(m) => Option.Some(m.end()), .None => Option<u64>.None }) ?? call.location().end())
+}
+
+/// `(call _ :keys)` / `(call _ :values)`: a call with no arguments and no
+/// block; returns `keys`/`values`.
+pub fn keys_or_values(node: prism.Node) -> Option<view str> from {} {
+    let call = (match node.as_call_node() { .Some(t2_) => t2_, .None => return .None })
+    if call.arguments().is_some() || call.block().is_some() { return .None }
+    match call.name().as_slice() {
+        k3_ if k3_ == b"keys" => .Some("keys")
+        k4_ if k4_ == b"values" => .Some("values")
+        _ => .None
+    }
+}
+
+/// Parser's `node.receiver` for the nodes that have one (send/csend, a
+/// block on a call, `defs`).
+pub fn parser_receiver(node: prism.Node) -> Option<prism.Node> {
+    if node.as_call_node() is .Some(c) { return c.receiver() }
+    if node.as_def_node() is .Some(d) { return d.receiver() }
+    .None
+}
+
+pub fn is_const(node: prism.Node) -> bool {
+    node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some()
+}
+
+/// A Parser `send` (not `csend`, not a block).
+pub fn is_send(node: prism.Node) -> bool {
+    (match node.as_call_node() { .Some(c) => ({
+        !c.is_safe_navigation() && !(match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+    }), .None => false })
+}
+
+/// `Node#literal?` on the Parser node.
+pub fn is_literal(node: prism.Node) -> bool {
+    match node {
+        k5_ if (k5_.kind() == prism.Kind.StringNode || k5_.kind() == prism.Kind.InterpolatedStringNode || k5_.kind() == prism.Kind.XStringNode || k5_.kind() == prism.Kind.InterpolatedXStringNode || k5_.kind() == prism.Kind.IntegerNode || k5_.kind() == prism.Kind.FloatNode || k5_.kind() == prism.Kind.SymbolNode || k5_.kind() == prism.Kind.InterpolatedSymbolNode || k5_.kind() == prism.Kind.ArrayNode || k5_.kind() == prism.Kind.HashNode || k5_.kind() == prism.Kind.RegularExpressionNode || k5_.kind() == prism.Kind.InterpolatedRegularExpressionNode || k5_.kind() == prism.Kind.TrueNode || k5_.kind() == prism.Kind.FalseNode || k5_.kind() == prism.Kind.NilNode || k5_.kind() == prism.Kind.RangeNode || k5_.kind() == prism.Kind.ImaginaryNode || k5_.kind() == prism.Kind.RationalNode || k5_.kind() == prism.Kind.SourceFileNode || k5_.kind() == prism.Kind.SourceLineNode) => true
+        _ => false
+    }
+}
+
+pub fn Checker.slice(self_: Checker, self__cx: CheckerCx, a6_: (u64, u64)) -> [u8] {
+    let (b, e) = a6_
+    self__cx.src[b..e]
+}
+
+/// `add_offense`; false when the range was already reported.
+pub fn Checker.add(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, move message: str, move edits: Vec<rn.offense.Edit>) -> bool {
+    if !self_.seen.insert((begin, end)) { return false }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: true, edits, correction_safe: self__cx.cfg.correction_safe, ..rn.offense.Offense.default() })
+    true
+}
+
+pub fn Checker.on_block(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode, block: prism.BlockNode) {
+    // Both matchers want `(call _ :each)` with no arguments.
+    if call.name().as_slice() != b"each" || call.arguments().is_some() { return }
+    let .Some(receiver) = call.receiver() else { return }
+    if !self_.handleable(self__cx, call, receiver) { return }
+    if keys_or_values(receiver) is .Some(method) && receiver.as_call_node() is .Some(keys) && self_.register_kv_offense(self__cx, call, keys, method) { return }
+    // `(block (call _ :each) (args $_key $_value) ...)`: plain blocks only.
+    let params = match block.parameters() {
+        .None => return
+        .Some(p) => match p.as_block_parameters_node() {
+            .Some(bp) => bp
+            .None => return
+        }
+    }
+    let args: Vec<prism.Node> = []
+    if params.parameters() is .Some(p) {
+        rs.seq.extend(mut args, p.requireds().iter())
+        rs.seq.extend(mut args, p.optionals().iter())
+        if p.rest() is .Some(r) && r.as_implicit_rest_node().is_none() { args.push(r) }
+        rs.seq.extend(mut args, p.posts().iter())
+        rs.seq.extend(mut args, p.keywords().iter())
+        rs.seq.extend_opt(mut args, p.keyword_rest())
+        rs.seq.extend_opt(mut args, p.block())
+    }
+    rs.seq.extend(mut args, params.locals().iter())
+    if args.len() != 2 { return }
+    self_.check_unused_block_args(self__cx, call, block, args[0], args[1])
+}
+
+pub fn Checker.handleable(self_: Checker, self__cx: CheckerCx, call: prism.CallNode, receiver: prism.Node) -> bool {
+    // use_array_converter_method_as_preceding?
+    if receiver.as_call_node() is .Some(c) && rs.seq.contains(ARRAY_CONVERTER_METHODS, c.name().as_slice()) { return false }
+    // root_receiver
+    let .Some(root) = call.receiver() else { return false }
+    while parser_receiver(root) is .Some(r) { root = r }
+    if hash_mutated(self__cx.src, call.as_node(), root) { return false }
+    !is_literal(root) || root.as_hash_node().is_some()
+}
+
+pub fn Checker.register_kv_offense(mut self_: Checker, self__cx: CheckerCx, each: prism.CallNode, keys: prism.CallNode, method: str) -> bool {
+    let .Some(parent_receiver) = keys.receiver() else { return false }
+    if self_.allowed_receiver(self__cx, parent_receiver) { return false }
+    let (.Some(keys_sel), .Some(each_sel)) = (keys.message_loc(), each.message_loc()) else { return false }
+    let current = self__cx.source.text(keys_sel.start(), send_end(each))
+    let message = format_message(method, current)
+    // correct_key_value_each: the receiver's source as Parser's buffer
+    // holds it (UTF-8, CRLF as LF).
+    let replacement: Vec<u8> = []
+    let (b, e) = range(parent_receiver)
+    self__cx.source.buffer_bytes(b, e, mut replacement)
+    if each.call_operator_loc() is .Some(dot) {
+        rs.bytes.extend(mut replacement, self_.slice(self__cx, loc(dot)))
+    }
+    rs.bytes.extend(mut replacement, prefer(method))
+    let edit = rn.offense.Edit { begin: each.location().start(), end: send_end(each), replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
+    self_.add(self__cx, keys_sel.start(), each_sel.end(), move message, [edit])
+}
+
+pub fn Checker.check_unused_block_args(mut self_: Checker, self__cx: CheckerCx, call: prism.CallNode, block: prism.BlockNode, key: prism.Node, value: prism.Node) {
+    let .Some(body) = block.body() else { return }
+    let lvars = self_.lvar_sources(self__cx, body)
+    let value_unused = self_.unused_block_arg(self__cx, value, lvars)
+    let key_unused = self_.unused_block_arg(self__cx, key, lvars)
+    if value_unused && key_unused { return }
+    let (k, v) = (range(key), range(value))
+    let (prefer, unused_code, unused_range) = if value_unused { ("each_key", v, (k.1, v.1)) } else if key_unused { ("each_value", k, (k.0, v.0)) } else { return }
+    let message = "Use `${prefer}` instead of `each` and remove the unused `${self__cx.source.text(unused_code.0, unused_code.1)}` block argument."
+    let .Some(sel) = call.message_loc() else { return }
+    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin: sel.start(), end: sel.end(), replacement: std.bytes.of_str(prefer), replacement_json: Option<rn.offense.ReplacementJson>.None }), (rn.offense.Edit { begin: unused_range.0, end: unused_range.1, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })]
+    let (b, e) = range(call.as_node())
+    let _ = self_.add(self__cx, b, e, move message, move edits)
+}
+
+/// `node.body.each_descendant(:lvar).map(&:source)`.
+pub fn Checker.lvar_sources(self_: Checker, self__cx: CheckerCx, body: prism.Node) -> Vec<Vec<u8>> {
+    // The body itself is not its own descendant: a body that is a lone
+    // local variable read contributes nothing.
+    if body.as_statements_node() is .Some(stmts) {
+        let list: Vec<prism.Node> = ({
+            let o8_: Vec<prism.Node> = []
+            for x7_ in stmts.body().iter() { o8_.push(x7_) }
+            o8_
+        })
+        if list.len() == 1 && self_.is_lvar(self__cx, list[0]) { return [] }
+    }
+    let c = LvarCollector { it_is_lvar: self__cx.cfg.it_is_lvar, out: [] }
+    c.visit(body)
+    c.out
+}
+
+pub fn Checker.is_lvar(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
+    node.as_local_variable_read_node().is_some() || (self__cx.cfg.it_is_lvar && node.as_it_local_variable_read_node().is_some())
+}
+
+pub fn Checker.unused_block_arg(self_: Checker, self__cx: CheckerCx, arg: prism.Node, lvars: [Vec<u8>]) -> bool {
+    if arg.as_multi_target_node().is_some() {
+        let names = NameCollector { out: [] }
+        names.visit(arg)
+        return names.out.all({ n => !({
+            let o12_ = false
+            for x11_ in lvars {
+                let l = x11_
+                if (l == n) {
+                    o12_ = true
+                    break
+                }
+            }
+            o12_
+        }) })
+    }
+    let source = self_.slice(self__cx, range(arg))
+    let name = (rs.bytes.strip_prefix(source, b"*") ?? source)
+    !({
+        let o14_ = false
+        for x13_ in lvars {
+            let l = x13_
+            if (l == name) {
+                o14_ = true
+                break
+            }
+        }
+        o14_
+    })
+}
+
+pub fn Checker.on_block_pass(mut self_: Checker, self__cx: CheckerCx, each: prism.CallNode) {
+    // `(call $(call _ ${:keys :values}) :each (block_pass (sym _)))`
+    if each.name().as_slice() != b"each" || each.arguments().is_some() { return }
+    let .Some(bp) = (match each.block() { .Some(b) => b.as_block_argument_node(), .None => Option<prism.BlockArgumentNode>.None }) else { return }
+    if !(match bp.expression() { .Some(e) => e.as_symbol_node().is_some(), .None => false }) { return }
+    let .Some(receiver) = each.receiver() else { return }
+    let .Some(method) = keys_or_values(receiver) else { return }
+    let .Some(keys) = receiver.as_call_node() else { return }
+    let .Some(parent_receiver) = keys.receiver() else { return }
+    if self_.allowed_receiver(self__cx, parent_receiver) { return }
+    let (.Some(keys_sel), .Some(each_sel)) = (keys.message_loc(), each.message_loc()) else { return }
+    let (b, e) = (keys_sel.start(), each_sel.end())
+    let message = format_message(method, self__cx.source.text(b, e))
+    let edit = rn.offense.Edit { begin: b, end: e, replacement: std.bytes.of_str(prefer(method)), replacement_json: Option<rn.offense.ReplacementJson>.None }
+    let _ = self_.add(self__cx, b, e, move message, [edit])
+}
+
+pub fn Checker.allowed_receiver(self_: Checker, self__cx: CheckerCx, receiver: prism.Node) -> bool {
+    if self__cx.cfg.allowed.is_empty() { return false }
+    let name = self_.receiver_name(self__cx, receiver)
+    rs.bytes.among(self__cx.cfg.allowed, name)
+}
+
+/// `AllowedReceivers#receiver_name`.
+pub fn Checker.receiver_name(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Vec<u8> {
+    let recv = parser_receiver(node)
+    if recv is .Some(r) && !is_const(r) { return self_.receiver_name(self__cx, r) }
+    if is_send(node) {
+        let name = (match node.as_call_node() { .Some(c) => Option<Vec<u8>>.Some(c.name().as_slice().to_vec()), .None => Option<Vec<u8>>.None })
+        let name = (name ?? [])
+        return match recv {
+            .Some(r) => {
+                let s = self_.receiver_name(self__cx, r)
+                s.push('.')
+                rs.bytes.extend(mut s, name)
+                s
+            }
+            .None => name
+        }
+    }
+    self_.slice(self__cx, range(node)).to_vec()
+}
+
+pub fn prefer(method: str) -> str {
+    // "each_#{method_name[0..-2]}"
+    "each_${method[..method.len() - 1]}"
+}
+
+pub fn format_message(method: str, current: [u8]) -> str {
+    "Use `${prefer(method)}` instead of `${std.text.from_utf8_lossy(current)}`."
+}
+
+/// Sources of the Parser `lvar` nodes under a node.
+pub struct LvarCollector {
+    it_is_lvar: bool
+    out: Vec<Vec<u8>>
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn LvarCollector.visit(mut self_: LvarCollector, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(node) }
+    self_.visit_direct(node)
+}
+
+pub fn LvarCollector.visit_direct(mut self_: LvarCollector, node: prism.Node) {
+    match node.kind() {
+
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn LvarCollector.visit_below(mut self_: LvarCollector, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn LvarCollector.visit_leaf_node_enter(mut self_: LvarCollector, node: prism.Node) {
+    // An `lvar`'s source is its name; Prism's location for the value of
+    // a `{v:}` shorthand covers the whole `v:` label, so use the name.
+    if node.as_local_variable_read_node() is .Some(l) { self_.out.push(l.name().as_slice().to_vec()) } else if self_.it_is_lvar && node.as_it_local_variable_read_node().is_some() { self_.out.push(b"it".to_vec()) }
+}
+
+/// Names of the `arg`/`restarg` nodes of a destructuring block argument.
+pub struct NameCollector {
+    out: Vec<[u8]>
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn NameCollector.visit(mut self_: NameCollector, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(node) }
+    self_.visit_direct(node)
+}
+
+pub fn NameCollector.visit_direct(mut self_: NameCollector, node: prism.Node) {
+    match node.kind() {
+
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn NameCollector.visit_below(mut self_: NameCollector, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn NameCollector.visit_leaf_node_enter(mut self_: NameCollector, node: prism.Node) {
+    if node.as_required_parameter_node() is .Some(p) { self_.out.push(p.name().as_slice()) }
+}
+
+/// `` `(send %1 :[]= ...) ``: a non-safe-navigation `[]=` call on `root`
+/// anywhere in `node`.
+pub fn hash_mutated(src: [u8], node: prism.Node, root: prism.Node) -> bool {
+    let (f, f_cx) = (Finder_hash_mutated { found: false }, Finder_hash_mutatedCx { src, root })
+    f.visit(f_cx, node)
+    f.found
+}
+
+/// Parser node equality (`==`: same type and children), approximated on
+/// Prism: variables, constants and calls structurally, anything else by
+/// node kind and source text.
+pub fn same(src: [u8], a: prism.Node, b: prism.Node) -> bool {
+    if a.as_local_variable_read_node() is .Some(x) && b.as_local_variable_read_node() is .Some(y) { return x.name().as_slice() == y.name().as_slice() }
+    if a.as_instance_variable_read_node() is .Some(x) && b.as_instance_variable_read_node() is .Some(y) { return x.name().as_slice() == y.name().as_slice() }
+    // `'a'` and `"a"` are both `(str "a")`, `:a` and `:"a"` both `(sym :a)`.
+    if a.as_string_node() is .Some(x) && b.as_string_node() is .Some(y) { return x.unescaped() == y.unescaped() }
+    if a.as_symbol_node() is .Some(x) && b.as_symbol_node() is .Some(y) { return x.unescaped() == y.unescaped() }
+    if a.as_constant_read_node() is .Some(x) && b.as_constant_read_node() is .Some(y) { return x.name().as_slice() == y.name().as_slice() }
+    if a.as_constant_path_node() is .Some(x) && b.as_constant_path_node() is .Some(y) {
+        return (match x.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None }) == (match y.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None }) && same_opt(src, x.parent(), y.parent())
+    }
+    if a.as_call_node() is .Some(x) && b.as_call_node() is .Some(y) {
+        if x.name().as_slice() != y.name().as_slice() || x.is_safe_navigation() != y.is_safe_navigation() || !same_opt(src, x.receiver(), y.receiver()) { return false }
+        let xa: Vec<prism.Node> = ((match x.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+            let o16_: Vec<prism.Node> = []
+            for x15_ in a.arguments().iter() { o16_.push(x15_) }
+            o16_
+        })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+        let ya: Vec<prism.Node> = ((match y.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+            let o18_: Vec<prism.Node> = []
+            for x17_ in a.arguments().iter() { o18_.push(x17_) }
+            o18_
+        })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+        if xa.len() != ya.len() || !({
+            let o20_ = true
+            for x19_ in ({
+                let o21_: Vec<(prism.Node, prism.Node)> = []
+                let l23_ = xa
+                let r24_ = ya
+                for i25_ in 0..std.num.min(l23_.len(), r24_.len()) { o21_.push((l23_[i25_], r24_[i25_])) }
+                o21_
+            }) {
+                let (p, q) = x19_
+                if !(same(src, p, q)) {
+                    o20_ = false
+                    break
+                }
+            }
+            o20_
+        }) { return false }
+        return match (x.block(), y.block()) {
+            (.None, .None) => true
+            (.Some(p), .Some(q)) => match (p.as_block_argument_node(), q.as_block_argument_node()) {
+                (.Some(p), .Some(q)) => same_opt(src, p.expression(), q.expression())
+                (.None, .None) => {
+                    let (pr, qr) = (range(p), range(q))
+                    src[pr.0..pr.1] == src[qr.0..qr.1]
+                }
+                _ => false
+            }
+            _ => false
+        }
+    }
+    let (ar, br) = (range(a), range(b))
+    a.kind() == b.kind() && src[ar.0..ar.1] == src[br.0..br.1]
+}
+
+pub fn configure_truthy(cop_config: rn.config.config.CopConfig, key: str) -> bool { (match cop_config.get(key) { .Some(v) => v.truthy(), .None => true }) }
+
+/// What [Finder_hash_mutated] reads but never changes.
+@derive(Copy)
+pub struct Finder_hash_mutatedCx {
+    src: [u8]
+    root: prism.Node
+}
+
+pub struct Finder_hash_mutated {
+    found: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Finder_hash_mutated.visit(mut self_: Finder_hash_mutated, self__cx: Finder_hash_mutatedCx, node: prism.Node) {
+    if !node.is_leaf() { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn Finder_hash_mutated.visit_direct(mut self_: Finder_hash_mutated, self__cx: Finder_hash_mutatedCx, node: prism.Node) {
+    match node.kind() {
+
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Finder_hash_mutated.visit_below(mut self_: Finder_hash_mutated, self__cx: Finder_hash_mutatedCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Finder_hash_mutated.visit_branch_node_enter(mut self_: Finder_hash_mutated, self__cx: Finder_hash_mutatedCx, node: prism.Node) {
+    if self_.found { return }
+    if node.as_call_node() is .Some(c) {
+        if c.name().as_slice() == b"[]=" && !c.is_safe_navigation() && (match c.receiver() { .Some(r) => same(self__cx.src, r, self__cx.root), .None => false }) { self_.found = true }
+    } else if node.as_index_target_node() is .Some(t) && same(self__cx.src, t.receiver(), self__cx.root) { self_.found = true }
+}
+
+pub fn same_opt(src: [u8], x: Option<prism.Node>, y: Option<prism.Node>) -> bool {
+    match (x, y) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => same(src, x, y)
+        _ => false
+    }
+}

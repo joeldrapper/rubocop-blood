@@ -1,0 +1,333 @@
+namespace rn.cops.lint_float_comparison
+
+pub const COP_NAME: str = "Lint/FloatComparison"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintFloatComparison), notes: "0 diffs: spec corpus, 5 repos own+default config, whitequark/prism sign-folding and `Float()`/`Integer()` ArgumentError stress cases. No options." }
+
+pub const MSG_EQUALITY: str = "Avoid equality comparisons of floats as they are unreliable."
+
+pub const MSG_INEQUALITY: str = "Avoid inequality comparisons of floats as they are unreliable."
+
+pub const MSG_CASE: str = "Avoid float literal comparisons in case statements as they are unreliable."
+
+pub const EQUALITY_METHODS: [[u8]; 4] = [b"==", b"!=", b"eql?", b"equal?"]
+
+pub const FLOAT_RETURNING_METHODS: [[u8]; 3] = [b"to_f", b"Float", b"fdiv"]
+
+// Upstream lists `@-`, which is no method name (unary minus is `-@`).
+pub const FLOAT_INSTANCE_METHODS: [[u8]; 6] = [b"abs", b"magnitude", b"modulo", b"next_float", b"prev_float", b"quo"]
+
+pub const ARITHMETIC_OPERATORS: [[u8]; 6] = [b"+", b"-", b"*", b"/", b"%", b"**"]
+
+@derive(Copy)
+pub struct FloatComparison {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn FloatComparison.name(self_: FloatComparison) -> str from {} { COP_NAME }
+
+pub fn FloatComparison.configure(self_: FloatComparison, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintFloatComparisonCfg(Box.new(Cfg {})))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (w, w_cx) = (Walker { whitequark: file.config.parser_engine() == "parser_whitequark", folded: Map.new(), offenses: [] }, WalkerCx { file, src: file.source.raw })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CaseNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(n) { w.visit_call_node(w_cx, n) } else if node.as_case_node() is .Some(n) { w.visit_case_node(w_cx, n) }
+    }
+    w.offenses
+}
+
+/// A sign folded into a numeric literal: where the literal starts in
+/// Parser, and whether it negates.
+@derive(Copy)
+pub struct Sign {
+    start: u64
+    neg: bool
+}
+
+/// A Parser node, as far as this cop looks at it.
+pub enum V {
+    Float { value: f64, begin: u64, end: u64 }
+    Int { positive: bool, zero: bool, raises: bool, begin: u64, end: u64 }
+    /// `rational`, `complex`.
+    Numeric { zero: bool }
+    Nil
+    Begin(Option<prism.Node>)
+    Send { call: prism.CallNode, sign: Option<Sign> }
+    Other
+}
+
+/// An upstream `ArgumentError` from `Float()`/`Integer()`.
+pub struct Raise {
+    f0: str
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+    src: [u8]
+}
+
+pub struct Walker {
+    whitequark: bool
+    /// The calls on a folded sign's receiver spine, by location.
+    folded: Map<(u64, u64), Sign>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn loc(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+pub fn int_zero(v: prism.Integer) -> bool {
+    ({
+        let o1_ = true
+        for x0_ in v.to_u32_digits().1 {
+            let d = x0_
+            if !(d == 0) {
+                o1_ = false
+                break
+            }
+        }
+        o1_
+    })
+}
+
+pub fn is_numeric_literal(node: prism.Node) -> bool {
+    node.as_integer_node().is_some() || node.as_float_node().is_some() || node.as_rational_node().is_some() || node.as_imaginary_node().is_some()
+}
+
+/// A postfix call on the receiver spine below a sign (`.abs`, `[0]`).
+pub fn spine_link(node: prism.Node) -> Option<(prism.CallNode, prism.Node)> {
+    let c = (match node.as_call_node() { .Some(t2_) => t2_, .None => return .None })
+    let r = (match c.receiver() { .Some(t3_) => t3_, .None => return .None })
+    (if (r.location().start().to_u32() == c.location().start().to_u32()) { Option.Some((c, r)) } else { Option<(prism.CallNode, prism.Node)>.None })
+}
+
+/// Ruby's `String#inspect` for the plain-ASCII sources that reach it.
+pub fn inspect(bytes: [u8]) -> str {
+    let s = "\"".clone()
+    for ch in rs.text.chars(std.text.from_utf8_lossy(bytes)) {
+        match ch {
+            '"' => s.push("\\\"")
+            '\\' => s.push("\\\\")
+            '\n' => s.push("\\n")
+            '\t' => s.push("\\t")
+            '\r' => s.push("\\r")
+            '\x0c' => s.push("\\f")
+            '\x0b' => s.push("\\v")
+            '\x1b' => s.push("\\e")
+            c => s.push_scalar(c)
+        }
+    }
+    s.push_scalar('"')
+    s
+}
+
+/// A whitequark sign call (`- 1.0`, `- 1.0.abs`) and the receiver its
+/// sign folds into.
+pub fn Walker.fold(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> Option<(Sign, prism.Node)> {
+    if !self_.whitequark { return .None }
+    let name = call.name()
+    let neg = match name.as_slice() {
+        k4_ if k4_ == b"-@" => true
+        k5_ if k5_ == b"+@" => false
+        _ => return .None
+    }
+    let r = (match call.receiver() { .Some(t6_) => t6_, .None => return .None })
+    let start = call.location().start().to_u32()
+    if call.call_operator_loc().is_some() || call.arguments().is_some() || call.block().is_some() || start >= r.location().start().to_u32() { return .None }
+    // Walk to the literal; the link right above it must not be a
+    // binary `**` (Parser's `tUMINUS_NUM simple_numeric tPOW arg`).
+    let node = r
+    let above: Option<prism.CallNode> = Option<prism.CallNode>.None
+    while !is_numeric_literal(node) {
+        let (c, next) = (match spine_link(node) { .Some(t7_) => t7_, .None => return .None })
+        above = Option.Some(c)
+        node = next
+    }
+    if (match above { .Some(c) => c.call_operator_loc().is_none() && c.name().as_slice() == b"**", .None => false }) { return .None }
+    // `- -1.0` is `(send (float -1.0) :-@)`: a signed literal keeps the
+    // outer sign as a send.
+    if !(match rs.seq.first(node.location().as_slice()) { .Some(x8_) => rs.byte.is_ascii_digit(x8_), .None => false }) { return .None }
+    .Some((Sign { start: start.to_u64(), neg }, (match call.receiver() { .Some(t9_) => t9_, .None => return .None })))
+}
+
+pub fn Walker.view_(self_: Walker, self__cx: WalkerCx, node: prism.Node, sign: Option<Sign>) -> V {
+    let (begin, end) = loc(node)
+    let begin = (match sign { .Some(s) => s.start, .None => begin })
+    let neg = (match sign { .Some(s) => s.neg, .None => false })
+    if node.as_float_node() is .Some(f) {
+        let value = if neg { -f.value() } else { f.value() }
+        return V.Float { value, begin, end }
+    }
+    if node.as_integer_node() is .Some(i) {
+        let (n, _) = i.value().to_u32_digits()
+        let zero = int_zero(i.value())
+        return V.Int { positive: !zero && n == neg, zero, raises: sign.is_some(), begin, end }
+    }
+    if node.as_source_line_node().is_some() {
+        return V.Int { positive: true, zero: false, raises: true, begin, end }
+    }
+    if node.as_rational_node() is .Some(r) { return V.Numeric { zero: int_zero(r.numerator()) } }
+    if node.as_imaginary_node() is .Some(i) {
+        let zero = match self_.view_(self__cx, i.numeric(), Option<Sign>.None) {
+            V.Float { value, .. } => value == 0.0
+            V.Int { zero, .. } | V.Numeric { zero } => zero
+            _ => false
+        }
+        return V.Numeric { zero }
+    }
+    if node.as_nil_node().is_some() { return V.Nil }
+    if node.as_parentheses_node() is .Some(p) {
+        let first = (match p.body() { .Some(b) => match b.as_statements_node() {
+            .Some(s) => s.body().first()
+            .None => Option.Some(b)
+        }, .None => Option<prism.Node>.None })
+        return V.Begin(first)
+    }
+    if node.as_call_node() is .Some(call) {
+        if rs.opt.flatten((if sign.is_none() { Option.Some(self_.fold(self__cx, call)) } else { Option<Option<(Sign, prism.Node)>>.None })) is .Some((s, r)) { return self_.view_(self__cx, r, Option.Some(s)) }
+        if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) || call.is_safe_navigation() { return V.Other }
+        return V.Send { call, sign }
+    }
+    V.Other
+}
+
+pub fn Walker.opt_view(self_: Walker, self__cx: WalkerCx, node: Option<prism.Node>, sign: Option<Sign>) -> V {
+    (match node { .Some(n) => self_.view_(self__cx, n, sign), .None => V.Other })
+}
+
+pub fn Walker.literal_safe(self_: Walker, self__cx: WalkerCx, v: V) -> bool {
+    match v {
+        V.Begin(first) => (match first { .Some(n) => self_.literal_safe(self__cx, self_.view_(self__cx, n, Option<Sign>.None)), .None => false })
+        V.Float { value, .. } => value == 0.0
+        V.Int { zero, .. } | V.Numeric { zero } => zero
+        V.Nil => true
+        _ => false
+    }
+}
+
+pub fn Walker.float(self_: Walker, self__cx: WalkerCx, v: V) -> Result<bool, Raise> {
+    match v {
+        V.Float { .. } => .Ok(true)
+        V.Send { call, sign } => self_.float_send(self__cx, call, sign)
+        V.Begin(.Some(n)) => self_.float(self__cx, self_.view_(self__cx, n, Option<Sign>.None))
+        _ => .Ok(false)
+    }
+}
+
+pub fn Walker.float_send(self_: Walker, self__cx: WalkerCx, call: prism.CallNode, sign: Option<Sign>) -> Result<bool, Raise> {
+    let name = call.name()
+    let name = name.as_slice()
+    let recv = self_.opt_view(self__cx, call.receiver(), sign)
+    if rs.seq.contains(ARITHMETIC_OPERATORS, name) {
+        return .Ok((match self_.float(self__cx, recv) { .Ok(t12_) => t12_, .Err(e_) => return .Err(e_) }) || (match self_.float(self__cx, float_send_first_arg(self__cx, self_, call)) { .Ok(t13_) => t13_, .Err(e_) => return .Err(e_) }))
+    }
+    if rs.seq.contains(FLOAT_RETURNING_METHODS, name) { return .Ok(true) }
+    let V.Float { value, begin, end } = recv else { return .Ok(false) }
+    if rs.seq.contains(FLOAT_INSTANCE_METHODS, name) { return .Ok(true) }
+    match name {
+        k14_ if (k14_ == b"angle" || k14_ == b"arg" || k14_ == b"phase") => {
+            if sign.is_some() {
+                return .Err(Raise { f0: "invalid value for Float(): ${inspect(self__cx.src[begin..end])}" })
+            }
+            .Ok(value < 0.0)
+        }
+        k15_ if (k15_ == b"ceil" || k15_ == b"floor" || k15_ == b"round" || k15_ == b"truncate") => match float_send_first_arg(self__cx, self_, call) {
+            V.Int { raises: true, begin, end, .. } => .Err(Raise { f0: "invalid value for Integer(): ${inspect(self__cx.src[begin..end])}" })
+            V.Int { positive, .. } => .Ok(positive)
+            _ => .Ok(false)
+        }
+        _ => .Ok(false)
+    }
+}
+
+pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, message: str, begin: u64, end: u64) {
+    if !self_.offenses.any({ o => o.begin == begin && o.end == end }) {
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, message.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+    }
+}
+
+pub fn Walker.raise(self_: Walker, self__cx: WalkerCx, at: u64, move a18_: Raise) needs { rn.cops.Report } {
+    let Raise { f0: message } = a18_
+    let (line, column) = self__cx.file.source.line_index().line_col(at)
+    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "ArgumentError", message })
+}
+
+pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, sign: Option<Sign>) needs { rn.cops.Report } {
+    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    if args.len() != 1 { return }
+    let lhs = self_.opt_view(self__cx, call.receiver(), sign)
+    let rhs = self_.view_(self__cx, args[0], Option<Sign>.None)
+    if self_.literal_safe(self__cx, lhs) || self_.literal_safe(self__cx, rhs) { return }
+    let begin = (match sign { .Some(s) => s.start, .None => call.location().start() })
+    let message = if call.name().as_slice() == b"!=" { MSG_INEQUALITY } else { MSG_EQUALITY }
+    let float = match self_.float(self__cx, lhs) {
+        .Ok(true) => Result<bool, Raise>.Ok(true)
+        .Ok(false) => self_.float(self__cx, rhs)
+        .Err(e) => Result<bool, Raise>.Err(e.clone())
+    }
+    match float {
+        .Ok(true) => self_.add(self__cx, message, begin, rn.cops.util.shapes.send_range(call).1)
+        .Ok(false) => {}
+        .Err(e) => self_.raise(self__cx, begin, e.clone())
+    }
+}
+
+pub fn Walker.on_case(mut self_: Walker, self__cx: WalkerCx, node: prism.CaseNode) needs { rn.cops.Report } {
+    for when in node.conditions().iter() {
+        let .Some(when) = when.as_when_node() else { continue }
+        for cond in when.conditions().iter() {
+            let v = self_.view_(self__cx, cond, Option<Sign>.None)
+            match self_.float(self__cx, v) {
+                .Ok(true) if !self_.literal_safe(self__cx, v) => {
+                    let (b, e) = loc(cond)
+                    self_.add(self__cx, MSG_CASE, b, e)
+                }
+                .Ok(_) => {}
+                .Err(e) => {
+                    self_.raise(self__cx, node.location().start(), e.clone())
+                    return
+                }
+            }
+        }
+    }
+}
+
+pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { rn.cops.Report } {
+    if self_.fold(self__cx, node) is .Some((sign, r)) {
+        let n = r
+        while spine_link(n) is .Some((c, next)) {
+            self_.folded.insert(loc(c.as_node()), sign)
+            n = next
+        }
+    }
+    if rs.seq.contains(EQUALITY_METHODS, node.name().as_slice()) {
+        let sign = self_.folded.get_cloned(loc(node.as_node()))
+        self_.on_send(self__cx, node, sign)
+    }
+}
+
+pub fn Walker.visit_case_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CaseNode) needs { rn.cops.Report } { self_.on_case(self__cx, node) }
+
+pub fn float_send_first_arg(self__cx: WalkerCx, self_: Walker, call: prism.CallNode) -> V {
+    self_.opt_view(self__cx, ({
+        let o11_: Option<prism.Node> = .None
+        for x10_ in rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) {
+            o11_ = .Some(x10_)
+            break
+        }
+        o11_
+    }), Option<Sign>.None)
+}

@@ -1,0 +1,355 @@
+namespace rn.cops.naming_binary_operator_parameter_name
+
+pub const COP_NAME: str = "Naming/BinaryOperatorParameterName"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingBinaryOperatorParameterName), notes: "0 diffs: spec corpus (7), rails/mastodon/discourse/sinatra/rubocop-rspec own and default config (36), autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; hand-checked renames in patterns, guards, pins, masgn, rescue, for, op-asgn, shorthand hashes, shadowing blocks/lambdas, nested defs; no options." }
+
+pub const OP_LIKE_METHODS: [[u8]; 2] = [b"eql?", b"equal?"]
+
+pub const EXCLUDED: [[u8]; 8] = [b"+@", b"-@", b"[]", b"[]=", b"<<", b"===", b"`", b"=~"]
+
+@derive(Copy)
+pub struct BinaryOperatorParameterName {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn BinaryOperatorParameterName.name(self_: BinaryOperatorParameterName) -> str from {} { COP_NAME }
+
+pub fn BinaryOperatorParameterName.configure(self_: BinaryOperatorParameterName, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.NamingBinaryOperatorParameterNameCfg(Box.new(Cfg {})))
+}
+
+pub fn BinaryOperatorParameterName.native_autocorrect(self_: BinaryOperatorParameterName) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { src: file.source.raw, source: file.source })
+    for (_, node) in file.nodes().of(prism.Kind.DefNode) { w.on_def(w_cx, rs.opt.unwrap(node.as_def_node())) }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    src: [u8]
+    /// Decodes names from the source encoding, as Parser's buffer does.
+    source: view rn.source.SourceFile
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `op_method?`.
+pub fn op_method(name: [u8], decoded: str) -> bool {
+    if rs.seq.contains(EXCLUDED, name) { return false }
+    let first_word = (match ({
+        let o2_: Option<u32> = .None
+        for x1_ in rs.text.chars(decoded) {
+            o2_ = .Some(x1_)
+            break
+        }
+        o2_
+    }) { .Some(x0_) => rn.unicode.is_word(x0_), .None => false })
+    !first_word || rs.seq.contains(OP_LIKE_METHODS, name)
+}
+
+/// The sole required parameter of the `def`, as the pattern captures it.
+pub fn sole_arg(def: prism.DefNode) -> Option<prism.RequiredParameterNode> {
+    let p = (match def.parameters() { .Some(t3_) => t3_, .None => return .None })
+    if p.optionals().first().is_some() || p.rest().is_some() || p.posts().first().is_some() || p.keywords().first().is_some() || p.keyword_rest().is_some() || p.block().is_some() { return .None }
+    let reqs = p.requireds()
+    if reqs.len() != 1 { return .None }
+    reqs.first()?.as_required_parameter_node()
+}
+
+pub fn Walker.on_def(mut self_: Walker, self__cx: WalkerCx, def: prism.DefNode) {
+    if def.receiver().is_some() { return }
+    let name = def.name()
+    let name = name.as_slice()
+    if !op_method(name, self__cx.source.decode_bytes(name)) { return }
+    let .Some(arg) = sole_arg(def) else { return }
+    let arg_name = arg.name()
+    if match (arg_name.as_slice()) {
+        k6_ if (k6_ == b"other" || k6_ == b"_other") => true
+        _ => false
+    } { return }
+    let loc = arg.location()
+    let (b, e) = (loc.start(), loc.end())
+    let arg_src = self__cx.src[b..e]
+    let edits: Vec<rn.offense.Edit> = [(edit(b, e))]
+    if def.body() is .Some(body) {
+        let (r, r_cx) = (Renamer { shadowed: 0, in_pattern: false, edits: move edits }, RenamerCx { src: self__cx.src, name: arg_src })
+        r.visit(r_cx, body)
+        edits = move r.edits
+    }
+    // Upstream's corrector (a TreeRewriter) reports its replacements in
+    // source order, whatever order the walk found them in.
+    rs.seq.sort_by_key(mut edits, { e => (e.begin, e.end) })
+    let message = "When defining the `${self__cx.source.decode_bytes(name)}` operator, name its argument `other`."
+    if !self_.offenses.any({ o => o.begin == b && o.end == e }) {
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, b, e, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+    }
+}
+
+pub fn edit(begin: u64, end: u64) -> rn.offense.Edit {
+    rn.offense.Edit { begin, end, replacement: b"other".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None }
+}
+
+/// What [Renamer] reads but never changes.
+@derive(Copy)
+pub struct RenamerCx {
+    src: [u8]
+    name: [u8]
+}
+
+/// The `each_descendant(:lvar, :lvasgn)` walk of the corrector block.
+pub struct Renamer {
+    /// Enclosing blocks (inside the `def`) that redeclare the name.
+    shadowed: u64
+    /// Inside a pattern, where targets are Parser's `match_var`.
+    in_pattern: bool
+    edits: Vec<rn.offense.Edit>
+}
+
+pub fn Renamer.reference(mut self_: Renamer, self__cx: RenamerCx, begin: u64, end: u64) {
+    if self_.shadowed == 0 && rs.bytes.slice(self__cx.src, begin, end) == Option.Some(self__cx.name) { self_.edits.push(edit(begin, end)) }
+}
+
+/// `redeclares?` for a block's parameters node, if it is a Parser
+/// `block` (a BlockParametersNode).
+pub fn Renamer.redeclares(self_: Renamer, self__cx: RenamerCx, params: Option<prism.Node>) -> bool {
+    let .Some(bp) = (match params { .Some(p) => p.as_block_parameters_node(), .None => Option<prism.BlockParametersNode>.None }) else { return false }
+    let name = self__cx.name
+    if ({
+        let o11_ = false
+        for x10_ in bp.locals().iter() {
+            let l = x10_
+            if (({
+                (match l.as_block_local_variable_node() { .Some(l) => redeclares_is(name, l.name()), .None => false })
+            })) {
+                o11_ = true
+                break
+            }
+        }
+        o11_
+    }) { return true }
+    let .Some(p) = bp.parameters() else { return false }
+    ({
+        let o13_ = false
+        for x12_ in p.requireds().iter() {
+            let x14_ = x12_
+            if (redeclares_positional(name, x14_)) {
+                o13_ = true
+                break
+            }
+        }
+        o13_
+    }) || ({
+        let o16_ = false
+        for x15_ in p.optionals().iter() {
+            let n = x15_
+            if ((match n.as_optional_parameter_node() { .Some(o) => redeclares_is(name, o.name()), .None => false })) {
+                o16_ = true
+                break
+            }
+        }
+        o16_
+    }) || (match (match p.rest() { .Some(r) => r.as_rest_parameter_node(), .None => Option<prism.RestParameterNode>.None }) { .Some(r) => redeclares_opt(name, r.name()), .None => false }) || ({
+        let o18_ = false
+        for x17_ in p.posts().iter() {
+            let x19_ = x17_
+            if (redeclares_positional(name, x19_)) {
+                o18_ = true
+                break
+            }
+        }
+        o18_
+    }) || ({
+        let o21_ = false
+        for x20_ in p.keywords().iter() {
+            let k = x20_
+            if (({
+                (match k.as_required_keyword_parameter_node() { .Some(k) => redeclares_is(name, k.name()), .None => false }) || (match k.as_optional_keyword_parameter_node() { .Some(k) => redeclares_is(name, k.name()), .None => false })
+            })) {
+                o21_ = true
+                break
+            }
+        }
+        o21_
+    }) || (match (match p.keyword_rest() { .Some(k) => k.as_keyword_rest_parameter_node(), .None => Option<prism.KeywordRestParameterNode>.None }) { .Some(k) => redeclares_opt(name, k.name()), .None => false }) || (match (match p.block() { .Some(b) => b.as_block_parameter_node(), .None => Option<prism.BlockParameterNode>.None }) { .Some(b) => redeclares_opt(name, b.name()), .None => false })
+}
+
+pub fn Renamer.with_block(mut self_: Renamer, self__cx: RenamerCx, block: Option<prism.Node>, f: (mut Renamer, RenamerCx) -> ()) {
+    let shadows = (match (match block { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(b) => self_.redeclares(self__cx, b.parameters()), .None => false })
+    if shadows { self_.shadowed += 1 }
+    f(mut self_, self__cx)
+    if shadows { self_.shadowed -= 1 }
+}
+
+pub fn Renamer.pattern(mut self_: Renamer, self__cx: RenamerCx, node: prism.Node) {
+    let saved = self_.in_pattern
+    self_.in_pattern = true
+    self_.visit(self__cx, node)
+    self_.in_pattern = saved
+}
+
+/// Visits an expression nested in a pattern (a guard, a pinned
+/// expression, a lambda), where assignments are `lvasgn` again.
+pub fn Renamer.expression(mut self_: Renamer, self__cx: RenamerCx, node: prism.Node) {
+    let saved = self_.in_pattern
+    self_.in_pattern = false
+    self_.visit(self__cx, node)
+    self_.in_pattern = saved
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Renamer.visit(mut self_: Renamer, self__cx: RenamerCx, node: prism.Node) {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn Renamer.visit_direct(mut self_: Renamer, self__cx: RenamerCx, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
+        .SuperNode => self_.visit_super_node(self__cx, rs.opt.unwrap(node.as_super_node()))
+        .ForwardingSuperNode => self_.visit_forwarding_super_node(self__cx, rs.opt.unwrap(node.as_forwarding_super_node()))
+        .LambdaNode => self_.visit_lambda_node(self__cx, rs.opt.unwrap(node.as_lambda_node()))
+        .PinnedExpressionNode => self_.visit_pinned_expression_node(self__cx, rs.opt.unwrap(node.as_pinned_expression_node()))
+        .IfNode => self_.visit_if_node(self__cx, rs.opt.unwrap(node.as_if_node()))
+        .UnlessNode => self_.visit_unless_node(self__cx, rs.opt.unwrap(node.as_unless_node()))
+        .LocalVariableReadNode => self_.visit_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_local_variable_read_node()))
+        .ImplicitNode => self_.visit_implicit_node(self__cx, rs.opt.unwrap(node.as_implicit_node()))
+        .LocalVariableWriteNode => self_.visit_local_variable_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_write_node()))
+        .LocalVariableOperatorWriteNode => self_.visit_local_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_operator_write_node()))
+        .LocalVariableOrWriteNode => self_.visit_local_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_or_write_node()))
+        .LocalVariableAndWriteNode => self_.visit_local_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_and_write_node()))
+        .LocalVariableTargetNode => self_.visit_local_variable_target_node(self__cx, rs.opt.unwrap(node.as_local_variable_target_node()))
+        .MatchWriteNode => self_.visit_match_write_node(self__cx, rs.opt.unwrap(node.as_match_write_node()))
+        .InNode => self_.visit_in_node(self__cx, rs.opt.unwrap(node.as_in_node()))
+        .MatchPredicateNode => self_.visit_match_predicate_node(self__cx, rs.opt.unwrap(node.as_match_predicate_node()))
+        .MatchRequiredNode => self_.visit_match_required_node(self__cx, rs.opt.unwrap(node.as_match_required_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Renamer.visit_below(mut self_: Renamer, self__cx: RenamerCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Renamer.visit_call_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.CallNode) {
+    self_.with_block(self__cx, node.block(), { s, s_cx => s.visit_below(s_cx, node.as_node()) })
+}
+
+pub fn Renamer.visit_super_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.SuperNode) {
+    self_.with_block(self__cx, node.block(), { s, s_cx => s.visit_below(s_cx, node.as_node()) })
+}
+
+pub fn Renamer.visit_forwarding_super_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.ForwardingSuperNode) {
+    let block = (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })
+    self_.with_block(self__cx, block, { s, s_cx => s.visit_below(s_cx, node.as_node()) })
+}
+
+pub fn Renamer.visit_lambda_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.LambdaNode) {
+    let shadows = self_.redeclares(self__cx, node.parameters())
+    if shadows { self_.shadowed += 1 }
+    let saved = self_.in_pattern
+    self_.in_pattern = false
+    self_.visit_below(self__cx, node.as_node())
+    self_.in_pattern = saved
+    if shadows { self_.shadowed -= 1 }
+}
+
+pub fn Renamer.visit_pinned_expression_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.PinnedExpressionNode) { self_.expression(self__cx, node.expression()) }
+
+/// In a pattern, an IfNode / UnlessNode is an `in pat if guard` guard:
+/// its statements hold the pattern, its predicate is an expression.
+pub fn Renamer.visit_if_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.IfNode) {
+    if !self_.in_pattern { return self_.visit_below(self__cx, node.as_node()) }
+    self_.expression(self__cx, node.predicate())
+    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+}
+
+pub fn Renamer.visit_unless_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.UnlessNode) {
+    if !self_.in_pattern { return self_.visit_below(self__cx, node.as_node()) }
+    self_.expression(self__cx, node.predicate())
+    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+}
+
+pub fn Renamer.visit_local_variable_read_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.LocalVariableReadNode) {
+    let loc = node.location()
+    self_.reference(self__cx, loc.start(), loc.end())
+}
+
+pub fn Renamer.visit_implicit_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.ImplicitNode) {
+    match node.value().as_local_variable_read_node() {
+        .Some(read) => {
+            let start = read.location().start()
+            self_.reference(self__cx, start, start + read.name().as_slice().len())
+        }
+        .None => self_.visit_below(self__cx, node.as_node())
+    }
+}
+
+pub fn Renamer.visit_local_variable_write_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.LocalVariableWriteNode) {
+    let loc = node.name_loc()
+    self_.reference(self__cx, loc.start(), loc.end())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Renamer.visit_local_variable_operator_write_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.LocalVariableOperatorWriteNode) {
+    let loc = node.name_loc()
+    self_.reference(self__cx, loc.start(), loc.end())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Renamer.visit_local_variable_or_write_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.LocalVariableOrWriteNode) {
+    let loc = node.name_loc()
+    self_.reference(self__cx, loc.start(), loc.end())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Renamer.visit_local_variable_and_write_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.LocalVariableAndWriteNode) {
+    let loc = node.name_loc()
+    self_.reference(self__cx, loc.start(), loc.end())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn Renamer.visit_local_variable_target_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.LocalVariableTargetNode) {
+    if !self_.in_pattern {
+        let loc = node.location()
+        self_.reference(self__cx, loc.start(), loc.end())
+    }
+}
+
+pub fn Renamer.visit_match_write_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.MatchWriteNode) { self_.visit_call_node(self__cx, node.call()) }
+
+pub fn Renamer.visit_in_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.InNode) {
+    self_.pattern(self__cx, node.pattern())
+    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+}
+
+pub fn Renamer.visit_match_predicate_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.MatchPredicateNode) {
+    self_.visit(self__cx, node.value())
+    self_.pattern(self__cx, node.pattern())
+}
+
+pub fn Renamer.visit_match_required_node(mut self_: Renamer, self__cx: RenamerCx, node: prism.MatchRequiredNode) {
+    self_.visit(self__cx, node.value())
+    self_.pattern(self__cx, node.pattern())
+}
+
+pub fn redeclares_is(name: [u8], id: prism.ConstantId) -> bool { id.as_slice() == name }
+
+pub fn redeclares_opt(name: [u8], id: Option<prism.ConstantId>) -> bool { (match id { .Some(x9_) => redeclares_is(name, x9_), .None => false }) }
+
+pub fn redeclares_positional(name: [u8], n: prism.Node) -> bool { (match n.as_required_parameter_node() { .Some(r) => redeclares_is(name, r.name()), .None => false }) }

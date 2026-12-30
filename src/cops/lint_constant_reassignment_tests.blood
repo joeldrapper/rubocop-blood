@@ -1,0 +1,139 @@
+namespace rn.cops.lint_constant_reassignment
+
+priv fn run(src: str) -> Vec<(str, str)> needs { prism.C, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", rs.text.bytes(src).to_vec())
+    let result = prism.parse_latest(src)
+    assert (result.errors().is_empty())
+    let v: Vec<(str, str)> = ({
+        let o1_: Vec<(str, str)> = []
+        for o in move check(source, rn.cops.nodes.NodeIndex.build(result.node())) {
+            let x0_ = (src[o.begin..o.end].clone(), o.message)
+            o1_.push(x0_)
+        }
+        o1_
+    })
+    v.sort()
+    v
+}
+
+// `configure` must succeed natively (no bridge) under the default config
+// and the Ruby versions/parser engines that were verified, and still find
+// a reassignment; `AllCops: UseProjectIndex` goes to the bridge.
+test "configures natively" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let variants: [(str, bool); 6] = [("", true), ("AllCops: {TargetRubyVersion: 2.7}\n", true), ("AllCops: {TargetRubyVersion: 3.4}\n", true), ("AllCops: {TargetRubyVersion: 3.3, ParserEngine: parser_prism}\n", true), ("AllCops: {UseProjectIndex: false}\n", true), ("AllCops: {UseProjectIndex: true}\n", false)]
+        for i in 0..6 { configures_variant(variants[i].0, variants[i].1) }
+    }
+}
+
+priv fn configures_variant(extra: str, native: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let found = rn.testing.try_named("AllCops: {NewCops: disable}\n${extra}", COP_NAME, "t.rb", b"X = 1\nX = 2\n")
+    if !native {
+        assert found.bridged.is_some()
+        return
+    }
+    assert found.bridged.is_none()
+    let messages: Vec<str> = []
+    for o in found.offenses { messages.push(o.message.clone()) }
+    assert messages == ["Constant `X` is already assigned in this namespace."]
+}
+
+priv fn ranges(src: str) -> Vec<str> needs { prism.C, std.sys.Env } {
+    ({
+        let o7_: Vec<str> = []
+        for (r, _) in move run(src) {
+            let x6_ = r
+            o7_.push(x6_)
+        }
+        o7_
+    })
+}
+
+test "basic" {
+    provide { prism.C, std.sys.Host } {
+        assert (run("X = :foo\nX = :bar\n")) == ([("X = :bar", "Constant `X` is already assigned in this namespace.")])
+        assert (ranges("class A\n  X = 1\n  X = 2\nend\n")) == (["X = 2"])
+        assert (ranges("module M; end\nM = 1\n")) == (["M = 1"])
+        assert (ranges("class E < S; end\nE = Class.new\n")) == (["E = Class.new"])
+        assert (ranges("X = 1\nclass A\n  X = 2\nend\n").is_empty())
+        assert (ranges("X = 1\nX ||= 2\n").is_empty())
+        assert (ranges("X = 1\nX += 2\nX = 3\n").len() == 1)
+        assert (ranges("X = 1\nX = 2 unless defined?(X)\n").is_empty())
+    }
+}
+
+test "multiple assignment" {
+    provide { prism.C, std.sys.Host } {
+        assert (ranges("A, B = 1, 2\nA = 3\n")) == (["A = 3"])
+        assert (ranges("A = 3\nA, B = 1, 2\n")) == (["A"])
+        assert (ranges("A, A = 1, 2\n")) == (["A"])
+        assert (ranges("(A, B), c = 1\nB = 2\n")) == (["B = 2"])
+        assert (ranges("A = 1\n*A, b = 1\n").is_empty())
+        assert (ranges("A = 1\na, A = 1 rescue nil\n").len() == 1)
+        assert (ranges("X::A, b = 1\nX::A = 2\n")) == (["X::A = 2"])
+    }
+}
+
+test "contexts" {
+    provide { prism.C, std.sys.Host } {
+        assert (ranges("A = 1\nA = [B = 1].freeze\nB = 2\n")) == (["A = [B = 1].freeze", "B = 2"])
+        assert (ranges("B = 1\nA = (B = 2).freeze\n")) == (["B = 2"])
+        assert (ranges("B = 1\nA = (B = 2)&.freeze\n").is_empty())
+        assert (ranges("B = 1\nA = (B = 2).freeze { }\n").is_empty())
+        assert (ranges("B = 1\nA = { a: B = 2 }\n").is_empty())
+        assert (ranges("B = 1\nx = \"#{B = 2}\"\n")) == (Vec.new())
+        assert (ranges("B = 1\n\"#{B = 2}\"\n")) == (["B = 2"])
+        assert (ranges("B = 1\nbegin\n  B = 2\nend\n").is_empty())
+        assert (ranges("B = 1\nfoo do\n  B = 2\nend\n").is_empty())
+        assert (ranges("class A\n  B = 1\n  B = 2\nrescue\nend\n").is_empty())
+        assert (ranges("class << self\n  B = 1\n  B = 2\nend\n").is_empty())
+        assert (ranges("if x\n  class A\n    B = 1\n    B = 2\n  end\nend\n")) == (["B = 2"])
+        assert (ranges("# shareable_constant_value: literal\nB = [1]\nB = [2]\n")) == (["B = [2]"])
+    }
+}
+
+test "definitions" {
+    provide { prism.C, std.sys.Host } {
+        assert (ranges("if x\n  class A; end\nend\nA = 1\n").is_empty())
+        assert (ranges("(class A; end)\nA = 1\n")) == (["A = 1"])
+        assert (ranges("module M\n  class A::B; end\n  A::B = 1\nend\n")) == (["A::B = 1"])
+        assert (ranges("module M\n  class ::A; end\nend\n::A = 1\nA = 2\n")) == (["::A = 1", "A = 2"])
+        assert (ranges("module M\n  class self::A; end\n  A = 1\nend\n")) == (["A = 1"])
+        assert (ranges("class << self\n  class A; end\nend\nA = 1\n").is_empty())
+    }
+}
+
+test "namespaces" {
+    provide { prism.C, std.sys.Host } {
+        assert (run("module A\n  X = 1\nend\nA::X = 2\n::A::X = 3\n")) == ([("::A::X = 3", "Constant `A::X` is already assigned in this namespace."), ("A::X = 2", "Constant `A::X` is already assigned in this namespace.")])
+        assert (ranges("class A\n  self::X = 1\n  X = 2\nend\n")) == (["X = 2"])
+        assert (ranges("module A::B\n  X = 1\nend\nmodule A\n  module B\n    X = 2\n  end\nend\n")) == (["X = 2"])
+        assert (ranges("module A\n  module ::B\n    X = 1\n  end\nend\nB::X = 2\n")) == (["B::X = 2"])
+        assert (ranges("foo::X = 1\nfoo::X = 2\n").is_empty())
+        assert (ranges("::X = 1\nX = 2\n")) == (["X = 2"])
+        // An absolute casgn's key uses the namespace's source text.
+        assert (ranges("::A:: B::X = 1\n::A::B::X = 2\n").is_empty())
+    }
+}
+
+test "remove const" {
+    provide { prism.C, std.sys.Host } {
+        let base: str = "class A\n  X = 1\n  %s\n  X = 2\nend\n"
+        assert (remove_const_r(base, "remove_const :X").is_empty())
+        assert (remove_const_r(base, "remove_const 'X'").is_empty())
+        assert (remove_const_r(base, "self.remove_const(:X)").is_empty())
+        assert (remove_const_r(base, "def self.reset\n    remove_const(:X)\n  end").is_empty())
+        assert (remove_const_r(base, "Object.remove_const(:X)")) == (["X = 2"])
+        assert (remove_const_r(base, "self&.remove_const(:X)")) == (["X = 2"])
+        assert (remove_const_r(base, "remove_const(:X, &b)")) == (["X = 2"])
+        assert (remove_const_r(base, "remove_const(\"#{x}\")")) == (["X = 2"])
+        assert (remove_const_r(base, "remove_const(\"X\n\")")) == (["X = 2"])
+        assert (remove_const_r(base, "remove_const(:X) { }").is_empty())
+        // Top level: no namespaces, nothing removed.
+        assert (ranges("X = 1\nremove_const :X\nX = 2\n")) == (["X = 2"])
+        // A string naming a path.
+        assert (ranges("module M\n  A::B = 1\n  remove_const 'A::B'\n  A::B = 2\nend\n").is_empty())
+    }
+}
+
+priv fn remove_const_r(base: str, s: str) -> Vec<str> needs { prism.C, std.sys.Env } { ranges(rs.text.replace(base, "%s", s)) }

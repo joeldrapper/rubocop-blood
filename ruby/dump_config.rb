@@ -5,7 +5,7 @@
 #
 #   ruby ruby/dump_config.rb DIR > config.json
 #
-# A stand-in for milestone 1's Rust config resolution. It resolves the config
+# A stand-in for milestone 1's native config resolution. It resolves the config
 # exactly as upstream would for a file directly in DIR (ConfigStore#for_dir,
 # with DIR as the working directory, since paths in a config that is not a
 # `.rubocop*` file are relative to it), then pins every value the worker would

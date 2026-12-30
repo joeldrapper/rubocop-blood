@@ -1,0 +1,282 @@
+namespace rn.cops.style_array_intersect
+
+pub const COP_NAME: str = "Style/ArrayIntersect"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleArrayIntersect), notes: "0 diffs: spec corpus, corpus (own/default config), ActiveSupportExtensionsEnabled, TargetRubyVersion 3.0/3.4, parser_prism/parser_whitequark, -a/-A, ISO-8859-1/Shift_JIS LF/CRLF fixtures" }
+
+@derive(Copy)
+pub struct ArrayIntersect {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    active_support: bool
+    itblock: bool
+    /// `ParserEngine: parser_whitequark`.
+    fold_signed: bool
+}
+
+pub fn ArrayIntersect.name(self_: ArrayIntersect) -> str from {} { COP_NAME }
+
+pub fn ArrayIntersect.configure(self_: ArrayIntersect, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleArrayIntersectCfg(Box.new(Cfg { active_support: (match config.all_cops("ActiveSupportExtensionsEnabled") { .Some(x0_) => x0_.truthy(), .None => false }), itblock: config.it_block(), fold_signed: config.parser_engine() == "parser_whitequark" })))
+}
+
+pub fn ArrayIntersect.native_autocorrect(self_: ArrayIntersect) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { file, cfg: self_ })
+    for (_, node) in file.nodes().calls() {
+        if has_literal_block(node) { w.on_block(w_cx, node) } else { w.on_send(w_cx, node) }
+    }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+    cfg: view Cfg
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub const STRAIGHT_METHODS: [[u8]; 5] = [b"present?", b"any?", b">", b"positive?", b"!="]
+
+pub fn range(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+pub fn has_literal_block(call: prism.CallNode) -> bool {
+    (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+}
+
+/// The call's Parser arguments (`&blk` included), when it has no literal
+/// block.
+pub fn parser_args(call: prism.CallNode) -> Vec<prism.Node> {
+    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o2_: Vec<prism.Node> = []
+        for x1_ in a.arguments().iter() { o2_.push(x1_) }
+        o2_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    if call.block() is .Some(b) && b.as_block_argument_node().is_some() { args.push(b) }
+    args
+}
+
+pub fn single_arg(call: prism.CallNode) -> Option<prism.Node> {
+    let args = parser_args(call)
+    rs.opt.flatten((if (args.len() == 1) { Option.Some(args.try_pop()) } else { Option<Option<prism.Node>>.None }))
+}
+
+/// `{(begin (send $_ :& $_)) (call $!nil? :intersection $_)}`.
+pub fn intersection(node: prism.Node) -> Option<(prism.Node, prism.Node)> {
+    let call = if node.as_parentheses_node() is .Some(p) {
+        let stmts = (match (match p.body() { .Some(t4_) => t4_, .None => return .None }).as_statements_node() { .Some(t3_) => t3_, .None => return .None })
+        let body = stmts.body()
+        if body.len() != 1 { return .None }
+        let c = (match (match body.first() { .Some(t6_) => t6_, .None => return .None }).as_call_node() { .Some(t5_) => t5_, .None => return .None })
+        if c.name().as_slice() != b"&" || c.is_safe_navigation() { return .None }
+        c
+    } else {
+        let c = (match node.as_call_node() { .Some(t7_) => t7_, .None => return .None })
+        if c.name().as_slice() != b"intersection" { return .None }
+        c
+    }
+    if has_literal_block(call) { return .None }
+    let receiver = (match call.receiver() { .Some(t8_) => t8_, .None => return .None })
+    .Some((receiver, (match single_arg(call) { .Some(t9_) => t9_, .None => return .None })))
+}
+
+/// `(int 0)`. Prism folds an adjacent sign into the literal (`+0`, `-0`)
+/// as both Parser engines do; `parser_whitequark` also folds a spaced one
+/// (`- 0`), which Prism and `parser_prism` keep as a `-@` call.
+pub fn int_zero(node: prism.Node, fold_signed: bool) -> bool {
+    if node.as_integer_node() is .Some(i) {
+        return ({
+            let o11_ = true
+            for x10_ in i.value().to_u32_digits().1 {
+                let d = x10_
+                if !(d == 0) {
+                    o11_ = false
+                    break
+                }
+            }
+            o11_
+        })
+    }
+    fold_signed && (match (match node.as_call_node() { .Some(c) => rn.cops.util.parser_eq.signed_numeric(c), .None => Option<prism.Node>.None }) { .Some(n) => int_zero(n, false), .None => false })
+}
+
+pub fn dot_of(call: prism.CallNode) -> Option<(u64, u64)> {
+    (match call.call_operator_loc() { .Some(l) => Option.Some((l.start(), l.end())), .None => Option<(u64, u64)>.None })
+}
+
+/// What `bad_intersection?` captures: the node whose dot is copied, the
+/// intersection's receiver and argument, and the method deciding the bang.
+pub struct Captures {
+    /// The dot of the node whose dot is copied (`dot_node.loc.dot`).
+    dot: Option<(u64, u64)>
+    receiver: prism.Node
+    argument: prism.Node
+    method: Vec<u8>
+}
+
+pub fn Cfg.predicate(self_: Cfg, name: [u8]) -> bool {
+    match name {
+        k12_ if (k12_ == b"any?" || k12_ == b"empty?" || k12_ == b"none?") => true
+        _ => false
+    } || (self_.active_support && match name {
+        k13_ if (k13_ == b"present?" || k13_ == b"blank?") => true
+        _ => false
+    })
+}
+
+/// `bad_intersection_check?(node, predicates)`.
+pub fn Cfg.bad_intersection_check(self_: Cfg, call: prism.CallNode) -> Option<Captures> {
+    let name = call.name().as_slice()
+    if !self_.predicate(name) || !parser_args(call).is_empty() { return .None }
+    let (receiver, argument) = (match intersection((match call.receiver() { .Some(t15_) => t15_, .None => return .None })) { .Some(t14_) => t14_, .None => return .None })
+    .Some(Captures { dot: dot_of(call), receiver, argument, method: name.to_vec() })
+}
+
+/// `intersection_size_check?(node)`.
+pub fn intersection_size_check(call: prism.CallNode, fold_signed: bool) -> Option<Captures> {
+    let name = call.name().as_slice()
+    let args = parser_args(call)
+    let ok = match name {
+        k16_ if (k16_ == b">" || k16_ == b"!=" || k16_ == b"==") => args.len() == 1 && int_zero(args[0], fold_signed)
+        k17_ if (k17_ == b"positive?" || k17_ == b"zero?") => args.is_empty()
+        _ => false
+    }
+    if !ok { return .None }
+    let size = (match (match call.receiver() { .Some(t19_) => t19_, .None => return .None }).as_call_node() { .Some(t18_) => t18_, .None => return .None })
+    if !match (size.name().as_slice()) {
+        k20_ if (k20_ == b"count" || k20_ == b"length" || k20_ == b"size") => true
+        _ => false
+    } || has_literal_block(size) || !parser_args(size).is_empty() { return .None }
+    let (receiver, argument) = (match intersection((match size.receiver() { .Some(t22_) => t22_, .None => return .None })) { .Some(t21_) => t21_, .None => return .None })
+    .Some(Captures { dot: dot_of(size), receiver, argument, method: name.to_vec() })
+}
+
+/// What `any_none_block_intersection` captures.
+@derive(Copy)
+pub struct BlockCaptures {
+    receiver: Option<prism.Node>
+    none: bool
+    argument: prism.Node
+    include: bool
+}
+
+pub fn Walker.src_bytes(self_: Walker, self__cx: WalkerCx, node: prism.Node, mut out: Vec<u8>) {
+    let (b, e) = range(node)
+    self__cx.file.source.buffer_bytes(b, e, mut out)
+}
+
+/// `"#{bang}#{receiver.source}#{dot}intersect?(#{argument.source})"`.
+pub fn Walker.replacement(self_: Walker, self__cx: WalkerCx, bang: bool, receiver: prism.Node, dot: (u64, u64), argument: prism.Node) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    if bang { out.push('!') }
+    self_.src_bytes(self__cx, receiver, mut out)
+    self__cx.file.source.buffer_bytes(dot.0, dot.1, mut out)
+    rs.bytes.extend(mut out, b"intersect?(")
+    self_.src_bytes(self__cx, argument, mut out)
+    out.push(')')
+    out
+}
+
+pub fn Walker.register_offense(mut self_: Walker, self__cx: WalkerCx, node: (u64, u64), move replacement: Vec<u8>) {
+    let (begin, end) = node
+    let message = "Use `${std.text.from_utf8_lossy(replacement)}` instead of `${self__cx.file.source.text(begin, end)}`."
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
+    let .Some(c) = (match self__cx.cfg.bad_intersection_check(call) { .Some(x23_) => Option.Some(x23_), .None => intersection_size_check(call, self__cx.cfg.fold_signed) }) else { return }
+    let .Some(dot) = c.dot else { return }
+    let bang = !rs.seq.contains(STRAIGHT_METHODS, c.method)
+    if bang && self__cx.file.source.raw[dot.0..dot.1] == b"&." { return }
+    let replacement = self_.replacement(self__cx, bang, c.receiver, dot, c.argument)
+    let l = call.location()
+    self_.register_offense(self__cx, (l.start(), l.end()), move replacement)
+}
+
+/// `any_none_block_intersection(node)`.
+pub fn Walker.block_intersection(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> Option<BlockCaptures> {
+    let none = match call.name().as_slice() {
+        k24_ if k24_ == b"any?" => false
+        k25_ if k25_ == b"none?" => true
+        _ => return .None
+    }
+    if call.arguments().is_some() { return .None }
+    let block = (match (match call.block() { .Some(t27_) => t27_, .None => return .None }).as_block_node() { .Some(t26_) => t26_, .None => return .None })
+    let params = block.parameters()
+    let key = match params {
+        .Some(p) if p.as_numbered_parameters_node().is_some() => {
+            if (match p.as_numbered_parameters_node() { .Some(t28_) => t28_, .None => return .None }).maximum() != 1 { return .None }
+            Key_block_intersection.Lvar(b"_1")
+        }
+        .Some(p) if p.as_it_parameters_node().is_some() => {
+            if !self__cx.cfg.itblock { return .None }
+            Key_block_intersection.It
+        }
+        .Some(p) => {
+            let bp = (match p.as_block_parameters_node() { .Some(t29_) => t29_, .None => return .None })
+            if bp.locals().first().is_some() { return .None }
+            let ps = (match bp.parameters() { .Some(t30_) => t30_, .None => return .None })
+            let rest_ok = (match ps.rest() { .Some(r) => r.as_implicit_rest_node().is_some(), .None => true })
+            if ps.requireds().len() != 1 || ps.optionals().first().is_some() || !rest_ok || ps.posts().first().is_some() || ps.keywords().first().is_some() || ps.keyword_rest().is_some() || ps.block().is_some() { return .None }
+            let req = (match ps.requireds().first() { .Some(t31_) => t31_, .None => return .None })
+            Key_block_intersection.Lvar((match req.as_required_parameter_node() { .Some(t32_) => t32_, .None => return .None }).name().as_slice())
+        }
+        .None => return .None
+    }
+    let stmts = (match (match block.body() { .Some(t34_) => t34_, .None => return .None }).as_statements_node() { .Some(t33_) => t33_, .None => return .None })
+    let body = stmts.body()
+    if body.len() != 1 { return .None }
+    let send = (match (match body.first() { .Some(t36_) => t36_, .None => return .None }).as_call_node() { .Some(t35_) => t35_, .None => return .None })
+    let include = match send.name().as_slice() {
+        k37_ if k37_ == b"member?" => false
+        k38_ if k38_ == b"include?" => true
+        _ => return .None
+    }
+    if send.is_safe_navigation() || send.block().is_some() { return .None }
+    let argument = (match send.receiver() { .Some(t39_) => t39_, .None => return .None })
+    let args = (match send.arguments() { .Some(t40_) => t40_, .None => return .None })
+    let args = args.arguments()
+    if args.len() != 1 { return .None }
+    let arg = (match args.first() { .Some(t41_) => t41_, .None => return .None })
+    let reads_key = match key {
+        Key_block_intersection.Lvar(name) => (match arg.as_local_variable_read_node() { .Some(l) => l.name().as_slice() == name, .None => false })
+        Key_block_intersection.It => arg.as_it_local_variable_read_node().is_some()
+    }
+    if !reads_key { return .None }
+    .Some(BlockCaptures { receiver: call.receiver(), none, argument, include })
+}
+
+pub fn Walker.on_block(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { rn.cops.Report } {
+    let .Some(c) = self_.block_intersection(self__cx, call) else { return }
+    // `uncorrectable_block_intersection?`
+    if c.none && call.is_safe_navigation() { return }
+    if c.include && c.argument.as_array_node().is_none() { return }
+    let l = call.location()
+    let (begin, end) = (l.start(), l.end())
+    let (.Some(dot), .Some(receiver)) = (call.call_operator_loc(), c.receiver) else {
+        // `node.send_node.loc.dot.source` on a receiverless call.
+        let src = self__cx.file.source
+        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(src, begin) + 1), column: Option.Some(rn.cops.util.column(src, begin)), class: "NoMethodError", message: "undefined method `source' for nil" })
+        return
+    }
+    let dot = (dot.start(), dot.end())
+    let replacement = self_.replacement(self__cx, c.none, receiver, dot, c.argument)
+    self_.register_offense(self__cx, (begin, end), move replacement)
+}
+
+pub enum Key_block_intersection {
+    Lvar([u8])
+    It
+}

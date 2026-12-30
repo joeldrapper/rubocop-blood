@@ -1,0 +1,100 @@
+namespace rn.cops.lint_redundant_with_index
+
+pub const COP_NAME: str = "Lint/RedundantWithIndex"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRedundantWithIndex), notes: "0 diffs: spec corpus, 5 repos (own + default config), edge cases at TargetRubyVersion 2.6/3.3/3.4 and parser_prism, autocorrect -a/-A on rails, mastodon, discourse and specs." }
+
+pub const MSG_EACH_WITH_INDEX: str = "Use `each` instead of `each_with_index`."
+
+pub const MSG_WITH_INDEX: str = "Remove redundant `with_index`."
+
+@derive(Copy)
+pub struct RedundantWithIndex {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    /// Target Ruby >= 2.7: `_1` blocks are `numblock`s.
+    numblock: bool
+}
+
+pub fn RedundantWithIndex.name(self_: RedundantWithIndex) -> str from {} { COP_NAME }
+
+pub fn RedundantWithIndex.configure(self_: RedundantWithIndex, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintRedundantWithIndexCfg(Box.new(Cfg { numblock: config.target_ruby_version() >= 2.7 })))
+}
+
+pub fn RedundantWithIndex.native_autocorrect(self_: RedundantWithIndex) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let w = Walker { numblock: self_.numblock, offenses: [] }
+    for (_, node) in file.nodes().calls() {
+        if rn.cops.util.shapes.literal_block(node) is .Some(block) { w.on_block(node, block) }
+    }
+    w.offenses
+}
+
+pub struct Walker {
+    numblock: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// rubocop-ast's `receiver` on any node (`Node#receiver`, or the
+/// `MethodDispatchNode`/`DefNode` overrides).
+pub fn receiver_of(node: prism.Node) -> Option<prism.Node> {
+    if node.as_call_node() is .Some(call) { return call.receiver() }
+    if node.as_def_node() is .Some(def) { return def.receiver() }
+    .None
+}
+
+/// The block's parameters as the pattern's
+/// `{(args (arg _)) (args)}` / `(numblock _ 1 ...)` / `(itblock ...)`.
+pub fn Walker.no_index_param(self_: Walker, block: prism.BlockNode) -> bool {
+    let .Some(params) = block.parameters() else { return true }
+    match rn.cops.util.shapes.block_kind(block) {
+        rn.cops.util.shapes.BlockKind.Itblock => return true
+        rn.cops.util.shapes.BlockKind.Numblock => {
+            return !self_.numblock || (match params.as_numbered_parameters_node() { .Some(n) => n.maximum() == 1, .None => false })
+        }
+        rn.cops.util.shapes.BlockKind.Block => {}
+    }
+    let .Some(bp) = params.as_block_parameters_node() else { return false }
+    if bp.locals().first().is_some() { return false }
+    let .Some(p) = bp.parameters() else { return true }
+    let requireds: Vec<prism.Node> = ({
+        let o1_: Vec<prism.Node> = []
+        for x0_ in p.requireds().iter() { o1_.push(x0_) }
+        o1_
+    })
+    requireds.len() == 1 && requireds[0].as_required_parameter_node().is_some() && p.optionals().first().is_none() && (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_some(), .None => true }) && p.posts().first().is_none() && p.keywords().first().is_none() && p.keyword_rest().is_none() && p.block().is_none()
+}
+
+pub fn Walker.on_block(mut self_: Walker, call: prism.CallNode, block: prism.BlockNode) {
+    let .Some(receiver) = call.receiver() else { return }
+    let name = call.name()
+    let name = name.as_slice()
+    let with_index = name == b"with_index"
+    if with_index && receiver_of(receiver).is_none() { return }
+    if !(with_index || name == b"each_with_index") || !self_.no_index_param(block) { return }
+    let .Some(selector) = call.message_loc() else { return }
+    let begin = selector.start()
+    let (_, end) = rn.cops.util.shapes.send_range(call)
+    let (message, edits) = if with_index {
+        // Upstream removes the range, then the dot; its corrector lists
+        // the edits in source order, the dot first.
+        let edits: Vec<rn.offense.Edit> = []
+        if call.call_operator_loc() is .Some(dot) { edits.push(remove(dot.start(), dot.end())) }
+        edits.push(remove(begin, end))
+        (MSG_WITH_INDEX, edits)
+    } else {
+        let edit = rn.offense.Edit { begin, end: selector.end(), replacement: b"each".to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None }
+        let each: Vec<rn.offense.Edit> = [edit]
+        (MSG_EACH_WITH_INDEX, each)
+    }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, message.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+}
+
+pub fn remove(begin: u64, end: u64) -> rn.offense.Edit {
+    rn.offense.Edit { begin, end, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None }
+}

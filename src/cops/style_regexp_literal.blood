@@ -1,0 +1,496 @@
+namespace rn.cops.style_regexp_literal
+
+pub const COP_NAME: str = "Style/RegexpLiteral"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRegexpLiteral), notes: "0 diffs vs 1.92.3 (offenses, -a, -A) on the repo and spec corpora; all 3 styles x AllowInnerSlashes x %r delimiters {} () [] <> || !! //, omit_parentheses, Ruby 2.7/3.4, parser_prism, CRLF, multibyte, &., match_current_line, escaped delimiters on a 48-config edge file and 3 option sets on the real-world repos" }
+
+pub const MSG_USE_SLASHES: str = "Use `//` around regular expression."
+
+pub const MSG_USE_PERCENT_R: str = "Use `%r` around regular expression."
+
+/// `DELIMITERS_KEEPING_ESCAPE`.
+pub const DELIMITERS_KEEPING_ESCAPE: [u8] = b"$*+.?^|()[]{}<>"
+
+/// Parser's `REGEXP_META_CHARACTERS`.
+pub const REGEXP_META_CHARACTERS: [u8] = b"\\$()*+.<>?[]^{|}"
+
+@derive(Copy, Eq)
+pub enum Style {
+    Slashes
+    PercentR
+    Mixed
+}
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct RegexpLiteral {
+
+}
+
+pub fn RegexpLiteral.name(self_: RegexpLiteral) -> str from {} { COP_NAME }
+
+pub fn RegexpLiteral.configure(self_: RegexpLiteral, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigurableEnforcedStyle#style` raises for a style outside
+    // `SupportedStyles`: the bridge reproduces that.
+    let name = (match rs.opt.ok_or(cop_config.str("EnforcedStyle"), "EnforcedStyle is not a string") { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    if !cop_config.strings("SupportedStyles").any({ s => s == name }) { return .Err("unsupported EnforcedStyle ${name}") }
+    let style = match name {
+        "slashes" => Style.Slashes
+        "percent_r" => Style.PercentR
+        "mixed" => Style.Mixed
+        _ => return .Err("unsupported EnforcedStyle ${name}")
+    }
+    let allow_inner_slashes = (match cop_config.get("AllowInnerSlashes") { .Some(x3_) => x3_.truthy(), .None => false })
+    // `config.for_cop('Style/PercentLiteralDelimiters')['PreferredDelimiters']['%r'].chars`
+    let pld = config.for_cop_owned("Style/PercentLiteralDelimiters")
+    let preferred = match pld.get("PreferredDelimiters") {
+        .Some(rn.config.value.Value.Hash(h)) => match h.get_view(rn.config.value.Value.str("%r")) {
+            .Some(rn.config.value.Value.Str(s)) if rs.text.is_ascii(s) && s.len() >= 2 => {
+                let b = rs.text.bytes(s)
+                (b[0], b[1])
+            }
+            other => return .Err("unsupported %r PreferredDelimiters ${rs.debug_any(other)}")
+        }
+        other => return .Err("unsupported PreferredDelimiters ${rs.debug_any(other)}")
+    }
+    let mcwap = config.for_cop_owned("Style/MethodCallWithArgsParentheses")
+    let omit_parentheses = match (mcwap.get("EnforcedStyle")) {
+        .Some(rn.config.value.Value.Str(s)) if (s == "omit_parentheses") => true
+        _ => false
+    }
+    // `Severity` and `AutoCorrect` are applied by the runner.
+    .Ok(rn.cops.ConfiguredCop.StyleRegexpLiteral(Box.new(Configured { style, allow_inner_slashes, preferred, omit_parentheses })))
+}
+
+pub fn RegexpLiteral.native_autocorrect(self_: RegexpLiteral) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+    allow_inner_slashes: bool
+    /// The `%r` entry of `Style/PercentLiteralDelimiters`'
+    /// `PreferredDelimiters` (its first two characters).
+    preferred: (u8, u8)
+    /// `Style/MethodCallWithArgsParentheses` `EnforcedStyle` is
+    /// `omit_parentheses`.
+    omit_parentheses: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), self_) }
+
+/// The kinds `on_regexp` reads, besides the parents that record them.
+pub const REGEXP_KINDS: [prism.Kind; 4] = [prism.Kind.RegularExpressionNode, prism.Kind.InterpolatedRegularExpressionNode, prism.Kind.MatchLastLineNode, prism.Kind.InterpolatedMatchLastLineNode]
+
+/// Every kind the walk handles, in the order a visitor reaches them.
+pub const KINDS: [prism.Kind; 14] = [prism.Kind.CallNode, prism.Kind.MatchWriteNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.IndexTargetNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallTargetNode, prism.Kind.RegularExpressionNode, prism.Kind.InterpolatedRegularExpressionNode, prism.Kind.MatchLastLineNode, prism.Kind.InterpolatedMatchLastLineNode]
+
+pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cfg: Configured) -> Vec<rn.offense.Offense> {
+    if ({
+        let o5_ = true
+        for x4_ in REGEXP_KINDS {
+            let k = x4_
+            if !(nodes.ids_of(k).is_empty()) {
+                o5_ = false
+                break
+            }
+        }
+        o5_
+    }) { return [] }
+    let buffer = Buffer.new(source)
+    let (v, v_cx) = (Checker { buffer, parents: Map.new(), offenses: [] }, CheckerCx { source, cfg })
+    for id in nodes.ids_of_any(KINDS) { v.visit(v_cx, nodes.node(id)) }
+    v.offenses
+}
+
+/// Parser's buffer source (UTF-8, CRLF as LF) with the map back to raw.
+pub struct Buffer {
+    /// `None`: the raw source itself.
+    bytes: Option<Vec<u8>>
+    /// Raw offset of every buffer byte, plus the end; `None`: identity.
+    map: Option<Vec<u32>>
+}
+
+pub fn Buffer.new(source: rn.source.SourceFile) -> Buffer {
+    match source.buffer_source() {
+        .Some((bytes, map)) => Buffer { bytes: .Some(move bytes), map: Option<Vec<u32>>.Some(move map) }
+        .None => Buffer { bytes: .None, map: Option<Vec<u32>>.None }
+    }
+}
+
+pub fn Buffer.buf_pos(self_: Buffer, raw: u64) -> u64 {
+    match self_.map {
+        .None => raw
+        .Some(m) => rs.seq.partition_point(m, { r => (r.to_u64()) < raw })
+    }
+}
+
+pub fn Buffer.raw_pos(self_: Buffer, buf: u64) -> u64 {
+    match self_.map {
+        .None => buf
+        .Some(m) => m[buf].to_u64()
+    }
+}
+
+/// How Parser sees the parent of a regexp.
+@derive(Copy, Eq)
+pub enum Parent {
+    /// Not a `send`/`csend`.
+    NotCall
+    /// A `send`/`csend`; whether `first_argument_of_command?` holds.
+    Call { first_argument_of_command: bool }
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+    cfg: view Configured
+}
+
+pub struct Checker {
+    buffer: Buffer
+    /// Parents of regexps, keyed by the regexp's start offset, recorded
+    /// when the parent is visited (before its children).
+    parents: Map<u64, Parent>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn is_regexp(node: prism.Node) -> bool {
+    node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some()
+}
+
+pub fn start(node: prism.Node) -> u64 { node.location().start() }
+
+/// A regexp as `on_regexp` sees it.
+pub struct Regexp {
+    /// `loc.expression` (raw).
+    expression: (u64, u64)
+    /// `loc.begin` (raw).
+    begin: (u64, u64)
+    /// `loc.end`, the closing delimiter (raw).
+    end: (u64, u64)
+    extended: bool
+    /// Literal parts (raw ranges), in order.
+    parts: Vec<(u64, u64)>
+    /// Whether Parser's parent is a match_current_line.
+    match_current_line: bool
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+pub fn closing_delimiter(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.start() + 1) }
+
+pub fn string_parts(parts: prism.NodeList) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for p in parts.iter() {
+        let .Some(s) = p.as_string_node() else { continue }
+        let (b, e) = range(s.location())
+        if b == e { continue }
+        // Contiguous literal parts are one literal stretch in Parser.
+        let n = out.len()
+        if n > 0 && out[n - 1].1 == b { out[n - 1].1 = e } else { out.push((b, e)) }
+    }
+    out
+}
+
+pub fn regexp(node: prism.Node) -> Option<Regexp> {
+    if node.as_regular_expression_node() is .Some(n) {
+        return .Some(Regexp { expression: range(n.location()), begin: range(n.opening_loc()), end: closing_delimiter(n.closing_loc()), extended: n.is_extended(), parts: regexp_content(n.content_loc()), match_current_line: false })
+    }
+    if node.as_interpolated_regular_expression_node() is .Some(n) {
+        return .Some(Regexp { expression: range(n.location()), begin: range(n.opening_loc()), end: closing_delimiter(n.closing_loc()), extended: n.is_extended(), parts: string_parts(n.parts()), match_current_line: false })
+    }
+    if node.as_match_last_line_node() is .Some(n) {
+        return .Some(Regexp { expression: range(n.location()), begin: range(n.opening_loc()), end: closing_delimiter(n.closing_loc()), extended: n.is_extended(), parts: regexp_content(n.content_loc()), match_current_line: true })
+    }
+    if node.as_interpolated_match_last_line_node() is .Some(n) {
+        return .Some(Regexp { expression: range(n.location()), begin: range(n.opening_loc()), end: closing_delimiter(n.closing_loc()), extended: n.is_extended(), parts: string_parts(n.parts()), match_current_line: true })
+    }
+    .None
+}
+
+/// Splits buffer bytes `b..e` into Parser's `str` children: after every
+/// newline not escaped by an odd number of backslashes.
+pub fn line_chunks(buf: [u8], b: u64, e: u64, mut out: Vec<(u64, u64)>) {
+    let start = b
+    for i in b..e {
+        if buf[i] != '\n' { continue }
+        let backslashes = ({
+            let o7_: u64 = 0
+            let v10_ = buf[start..i]
+            for i9_ in 0..v10_.len() {
+                let q8_ = v10_[v10_.len() - 1 - i9_]
+                let c = q8_
+                if !(c == '\\') { break }
+                let x6_ = q8_
+                o7_ += 1
+            }
+            o7_
+        })
+        if backslashes % 2 == 1 { continue }
+        out.push((start, i + 1))
+        start = i + 1
+    }
+    if start < e { out.push((start, e)) }
+}
+
+/// `balanced_delimiters?`: `text.scan(/\\.|[()]/)` and friends.
+pub fn balanced_delimiters(text: [u8], opening: u8, closing: u8) -> bool {
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        // `\\.`: `.` matches anything but a newline. A multi-byte
+        // character's other bytes are never brackets.
+        if c == '\\' && i + 1 < text.len() && text[i + 1] != '\n' {
+            i += 2
+            continue
+        }
+        if c == opening { depth += 1 } else if c == closing {
+            depth -= 1
+            if depth < 0 { return false }
+        }
+        i += 1
+    }
+    depth == 0
+}
+
+/// `text.index(pattern, index + 1)` repeatedly, from -1.
+pub fn inner_slash_indices(text: [u8], pattern: [u8]) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let from_: u64 = 0
+    while from_ + pattern.len() <= text.len() {
+        match ({
+            let o12_: Option<u64> = .None
+            let i13_: u64 = 0
+            for x11_ in rs.bytes.windows(text[from_..], pattern.len()) {
+                let w = x11_
+                if (w == pattern) {
+                    o12_ = .Some(i13_)
+                    break
+                }
+                i13_ += 1
+            }
+            o12_
+        }) {
+            .Some(i) => {
+                indices.push(from_ + i)
+                from_ = from_ + i + 1
+            }
+            .None => break
+        }
+    }
+    indices
+}
+
+/// `escaped_delimiter_indices`.
+pub fn escaped_delimiter_indices(text: [u8], delimiter: u8) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let index: u64 = 0
+    while (match rs.bytes.slice(text, index, text.len()) { .Some(t) => ({
+        let o15_: Option<u64> = .None
+        let i16_: u64 = 0
+        for x14_ in t {
+            let c = x14_
+            if (c == '\\') {
+                o15_ = .Some(i16_)
+                break
+            }
+            i16_ += 1
+        }
+        o15_
+    }), .None => Option<u64>.None }) is .Some(i) {
+        let i = index + i
+        if rs.seq.get(text, i + 1) == Option.Some(delimiter) { indices.push(i) }
+        index = i + 2
+    }
+    indices
+}
+
+pub fn Checker.buf(self_: Checker, self__cx: CheckerCx) -> [u8] {
+    match self_.buffer.bytes {
+        .Some(b) => b[..]
+        .None => self__cx.source.raw
+    }
+}
+
+pub fn Checker.record(mut self_: Checker, self__cx: CheckerCx, node: prism.Node, parent: Parent) {
+    if is_regexp(node) {
+        let _ = rs.get_or_insert(mut self_.parents, start(node), parent)
+    }
+}
+
+pub fn Checker.record_args(mut self_: Checker, self__cx: CheckerCx, args: Option<prism.ArgumentsNode>, first_argument_of_command: bool) {
+    let .Some(args) = args else { return }
+    let i17_: u64 = 0
+    for x18_ in args.arguments().iter() {
+        let (i, a) = (i17_, x18_)
+        i17_ += 1
+        self_.record(self__cx, a, Parent.Call { first_argument_of_command: i == 0 && first_argument_of_command })
+    }
+}
+
+pub fn Checker.not_first(mut self_: Checker, self__cx: CheckerCx, node: Option<prism.Node>) {
+    if node is .Some(n) {
+        self_.record(self__cx, n, Parent.Call { first_argument_of_command: false })
+    }
+}
+
+pub fn Checker.on_regexp(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
+    let .Some(re) = regexp(node) else { return }
+    let parent = if re.match_current_line { Parent.NotCall } else {
+        (self_.parents.get_cloned(re.expression.0) ?? Parent.NotCall)
+    }
+    let b = self_.buffer
+    let begin = (b.buf_pos(re.begin.0), b.buf_pos(re.begin.1))
+    let end = (b.buf_pos(re.end.0), b.buf_pos(re.end.1))
+    let chunks: Vec<(u64, u64)> = []
+    for (s, e) in re.parts {
+        line_chunks(self_.buf(self__cx), b.buf_pos(s), b.buf_pos(e), mut chunks)
+    }
+    let buf = self_.buf(self__cx)
+    let open = buf[begin.0..begin.1]
+    let slash = open == b"/"
+    let body: Vec<u8> = ({
+        let o20_: Vec<u8> = []
+        for x19_ in ({
+            let o21_: Vec<u8> = []
+            for (s, e) in chunks {
+                for x22_ in ({
+                let o26_: Vec<u8> = []
+                for x27_ in buf[s..e] { o26_.push(x27_) }
+                o26_
+            }) { o21_.push(x22_) }
+            }
+            o21_
+        }) { o20_.push(x19_) }
+        o20_
+    })
+    let (opening, closing) = self__cx.cfg.preferred
+    // percent_r_delimiters_conflict?
+    if slash && match (opening, closing) {
+        ('(', ')') | ('[', ']') | ('{', '}') | ('<', '>') => true
+        _ => false
+    } && !balanced_delimiters(body, opening, closing) { return }
+    let style = self__cx.cfg.style
+    let disallowed_slash = !self__cx.cfg.allow_inner_slashes && body.contains('/')
+    let idx = self__cx.source.line_index()
+    let single_line = idx.line_of(re.expression.0) == idx.line_of(re.expression.1)
+    let message = if slash {
+        let allowed = (style == Style.Slashes && !disallowed_slash) || (style == Style.Mixed && single_line && !disallowed_slash)
+        (if (!allowed) { Option.Some(MSG_USE_PERCENT_R.clone()) } else { Option<str>.None })
+    } else {
+        let allowed = (style == Style.Slashes && disallowed_slash) || style == Style.PercentR || (style == Style.Mixed && !single_line) || disallowed_slash || self_.allowed_omit_parentheses(self__cx, parent, open, end, chunks)
+        (if (!allowed) { Option.Some(MSG_USE_SLASHES.clone()) } else { Option<str>.None })
+    }
+    let .Some(message) = message else { return }
+    // calculate_replacement
+    let (first, last): (Vec<u8>, Vec<u8>) = if slash { (['%', 'r', opening], [closing]) } else { (b"/".to_vec(), b"/".to_vec()) }
+    let edits: Vec<rn.offense.Edit> = []
+    // correct_delimiters
+    on_regexp_replace(mut edits, self__cx, self_, begin.0, begin.1, first)
+    on_regexp_replace(mut edits, self__cx, self_, end.0, end.1, last)
+    // correct_inner_slashes
+    let pattern = on_regexp_inner_slash_for(open)
+    let replacement = on_regexp_inner_slash_for(first)
+    for (s, e) in chunks {
+        for i in inner_slash_indices(buf[s..e], pattern) {
+            on_regexp_replace(mut edits, self__cx, self_, s + i, s + i + pattern.len(), replacement)
+        }
+    }
+    // correct_escaped_delimiters
+    if !slash {
+        let delimiter = rs.opt.unwrap(rs.seq.last(open))
+        if delimiter != '/' && !rs.seq.contains(DELIMITERS_KEEPING_ESCAPE, delimiter) {
+            for (s, e) in chunks {
+                let text = buf[s..e]
+                for i in escaped_delimiter_indices(text, delimiter) {
+                    let next = rs.seq.get(text, i + 2)
+                    let r: [u8] = if delimiter == '#' && match next {
+                        .Some('{' | '@' | '$') => true
+                        _ => false
+                    } { if re.extended { b"#\\" } else { b"\\#" } } else { [delimiter] }
+                    on_regexp_replace(mut edits, self__cx, self_, s + i, s + i + 2, r)
+                }
+            }
+        }
+    }
+    // Upstream's corrector reports its replacements in source order.
+    rs.seq.sort_by_key(mut edits, { e => (e.begin, e.end) })
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin: re.expression.0, end: re.expression.1, correctable: true, edits, ..rn.offense.Offense.default() })
+}
+
+/// `allowed_omit_parentheses_with_percent_r_literal?`.
+pub fn Checker.allowed_omit_parentheses(self_: Checker, self__cx: CheckerCx, parent: Parent, open: [u8], end: (u64, u64), chunks: [(u64, u64)]) -> bool {
+    let Parent.Call { first_argument_of_command } = parent else { return false }
+    let first = self_.content_first_char(self__cx, open, end, chunks)
+    if match first {
+        .Some(' ' | '=') => true
+        _ => false
+    } { return true }
+    if first_argument_of_command && (match first { .Some(x28_) => rn.cops.util.is_space(x28_), .None => false }) { return true }
+    self__cx.cfg.omit_parentheses
+}
+
+/// The first byte of `node.content` (the `str` children's values).
+pub fn Checker.content_first_char(self_: Checker, self__cx: CheckerCx, open: [u8], end: (u64, u64), chunks: [(u64, u64)]) -> Option<u8> {
+    let buf = self_.buf(self__cx)
+    let start_delim = rs.opt.unwrap(rs.seq.last(open))
+    let end_delim = buf[end.0]
+    for (s, e) in chunks {
+        let text = buf[s..e]
+        let i: u64 = 0
+        while i < text.len() {
+            if text[i] != '\\' { return .Some(text[i]) }
+            match rs.seq.get(text, i + 1) {
+                .Some('\n') => { i += 2 }
+                .Some(c) if (c == start_delim || c == end_delim) && !rs.seq.contains(REGEXP_META_CHARACTERS, c) => { return .Some(c) }
+                _ => return .Some('\\')
+            }
+        }
+    }
+    .None
+}
+
+/// What the old visitor's `visit_*` methods did for `node` before
+/// recursing (the walk itself is the shared one).
+pub fn Checker.visit(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
+    if node.as_call_node() is .Some(node) {
+        let name = node.name().as_slice()
+        if node.receiver() is .Some(r) {
+            // `regexp =~ x` with a static regexp is a `match_with_lvasgn`.
+            let parent = if name == b"=~" && node.call_operator_loc().is_none() && r.as_regular_expression_node().is_some() { Parent.NotCall } else { Parent.Call { first_argument_of_command: false } }
+            self_.record(self__cx, r, parent)
+        }
+        let parenthesized = (match node.closing_loc() { .Some(l) => l.as_slice() == b")", .None => false })
+        let command = !parenthesized && !rn.cops.util.nil_methods.operator_method(name) && !node.is_attribute_write()
+        self_.record_args(self__cx, node.arguments(), command)
+    } else if node.as_match_write_node() is .Some(node) {
+        if node.call().receiver() is .Some(r) { self_.record(self__cx, r, Parent.NotCall) }
+    } else if node.as_index_operator_write_node() is .Some(node) {
+        self_.not_first(self__cx, node.receiver())
+        self_.record_args(self__cx, node.arguments(), false)
+    } else if node.as_index_or_write_node() is .Some(node) {
+        self_.not_first(self__cx, node.receiver())
+        self_.record_args(self__cx, node.arguments(), false)
+    } else if node.as_index_and_write_node() is .Some(node) {
+        self_.not_first(self__cx, node.receiver())
+        self_.record_args(self__cx, node.arguments(), false)
+    } else if node.as_index_target_node() is .Some(node) {
+        self_.not_first(self__cx, Option.Some(node.receiver()))
+        self_.record_args(self__cx, node.arguments(), false)
+    } else if node.as_call_operator_write_node() is .Some(node) { self_.not_first(self__cx, node.receiver()) } else if node.as_call_or_write_node() is .Some(node) { self_.not_first(self__cx, node.receiver()) } else if node.as_call_and_write_node() is .Some(node) { self_.not_first(self__cx, node.receiver()) } else if node.as_call_target_node() is .Some(node) { self_.not_first(self__cx, Option.Some(node.receiver())) } else if node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some() || node.as_match_last_line_node().is_some() || node.as_interpolated_match_last_line_node().is_some() { self_.on_regexp(self__cx, node) }
+}
+
+pub fn regexp_content(loc: prism.Location) -> Vec<(u64, u64)> {
+    let r = range(loc)
+    if r.0 == r.1 { [] } else { [r] }
+}
+
+pub fn on_regexp_replace(mut edits: Vec<rn.offense.Edit>, self__cx: CheckerCx, self_: Checker, s: u64, e: u64, text: [u8]) {
+    edits.push(rn.offense.Edit { begin: self_.buffer.raw_pos(s), end: self_.buffer.raw_pos(e), replacement: text.to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })
+}
+
+pub fn on_regexp_inner_slash_for(delim: [u8]) -> [u8] {
+    if delim == b"/" || delim == b"%r/" { b"\\/" } else { b"/" }
+}

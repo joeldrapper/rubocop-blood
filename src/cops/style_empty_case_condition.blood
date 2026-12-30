@@ -1,0 +1,263 @@
+namespace rn.cops.style_empty_case_condition
+
+pub const COP_NAME: str = "Style/EmptyCaseCondition"
+
+pub const MSG: str = "Do not use empty `case` condition, instead use an `if` expression."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleEmptyCaseCondition), status: rn.cops.Status.Verified, notes: "0 diffs: copdiff spec+default+src (52), difftest repos, full rubocop spec suite (30), -a/-A repos and mini spec corpus (41); no options; edge files (send/csend/index/op-asgn/masgn parents, match_with_lvasgn, return/break/next/yield/super, nested/root/paren case, then/; joins, heredoc, comments, CRLF, multibyte, iso-8859-1) at 2.7, 3.4 parser_prism and parser_whitequark." }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct EmptyCaseCondition {
+
+}
+
+pub fn EmptyCaseCondition.name(self_: EmptyCaseCondition) -> str from {} { COP_NAME }
+
+pub fn EmptyCaseCondition.configure(self_: EmptyCaseCondition, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // The cop reads no parameters; `Severity`, `AutoCorrect` and the
+    // safety flags are applied by the runner.
+    .Ok(rn.cops.ConfiguredCop.StyleEmptyCaseCondition(Box.new(Configured {})))
+}
+
+pub fn EmptyCaseCondition.native_autocorrect(self_: EmptyCaseCondition) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.parse, file.nodes()) }
+
+/// Runs the cop over one parsed file.
+pub fn check(source: rn.source.SourceFile, parse: prism.Tree, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let root = parse.node()
+    // The Parser root: the program's only statement, or a `begin`.
+    let root_case = (match root.as_program_node() { .Some(p) => rs.run({ () -> Option<u64> =>
+        let body = p.statements().body()
+        if body.len() != 1 { return Option<u64>.None }
+        (match (match body.first() { .Some(n) => n.as_case_node(), .None => Option<prism.CaseNode>.None }) { .Some(c) => Option.Some(c.case_keyword_loc().start()), .None => Option<u64>.None })
+    }), .None => Option<u64>.None })
+    let comment_index: Map<u64, (u64, u64)> = Map.new()
+    for c in parse.comments() {
+        let l = c.location()
+        let (begin, end) = (l.start(), l.end())
+        let _ = comment_index.insert(rn.cops.util.line0(source, begin), (begin, end))
+    }
+    let (v, v_cx) = (Checker { root_case, comment_index, unsupported_parent: Set.new(), offenses: [] }, CheckerCx { source })
+    for id in nodes.ids_of_any([prism.Kind.CaseNode, prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallTargetNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.IndexTargetNode, prism.Kind.ReturnNode, prism.Kind.BreakNode, prism.Kind.NextNode, prism.Kind.YieldNode, prism.Kind.SuperNode]) { v.on_node(v_cx, nodes, id) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+}
+
+pub struct Checker {
+    /// The `case` keyword offset of a case that is the file's root node.
+    root_case: Option<u64>
+    /// 0-based line -> the last comment starting on it.
+    comment_index: Map<u64, (u64, u64)>
+    /// `case` keyword offsets of cases whose parent is in
+    /// `NOT_SUPPORTED_PARENT_TYPES`.
+    unsupported_parent: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Finds a `return` node in a subtree.
+@derive(Default)
+pub struct ReturnFinder {
+    found: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn ReturnFinder.visit(mut self_: ReturnFinder, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn ReturnFinder.visit_direct(mut self_: ReturnFinder, node: prism.Node) {
+    match node.kind() {
+        .ReturnNode => self_.visit_return_node(rs.opt.unwrap(node.as_return_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn ReturnFinder.visit_below(mut self_: ReturnFinder, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn ReturnFinder.visit_return_node(mut self_: ReturnFinder, _node: prism.ReturnNode) { self_.found = true }
+
+pub fn contains_return(node: prism.Node) -> bool {
+    let f = ReturnFinder.default()
+    f.visit(node)
+    f.found
+}
+
+/// `condition.assignment? || condition.type?(:if, :and, :or, :range)`.
+/// For a send/csend, `assignment?` is `assignment_method?`: a setter or
+/// `[]=` call (name ends in `=` and is not a comparison operator).
+pub fn needs_parens(node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) {
+        let name = call.name().as_slice()
+        return name.ends_with(b"=") && !match name {
+            k0_ if (k0_ == b"==" || k0_ == b"===" || k0_ == b"!=" || k0_ == b"<=" || k0_ == b">=") => true
+            _ => false
+        }
+    }
+    match node {
+        k1_ if (k1_.kind() == prism.Kind.LocalVariableWriteNode || k1_.kind() == prism.Kind.InstanceVariableWriteNode || k1_.kind() == prism.Kind.ClassVariableWriteNode || k1_.kind() == prism.Kind.GlobalVariableWriteNode || k1_.kind() == prism.Kind.ConstantWriteNode || k1_.kind() == prism.Kind.ConstantPathWriteNode || k1_.kind() == prism.Kind.MultiWriteNode || k1_.kind() == prism.Kind.LocalVariableOperatorWriteNode || k1_.kind() == prism.Kind.InstanceVariableOperatorWriteNode || k1_.kind() == prism.Kind.ClassVariableOperatorWriteNode || k1_.kind() == prism.Kind.GlobalVariableOperatorWriteNode || k1_.kind() == prism.Kind.ConstantOperatorWriteNode || k1_.kind() == prism.Kind.ConstantPathOperatorWriteNode || k1_.kind() == prism.Kind.CallOperatorWriteNode || k1_.kind() == prism.Kind.IndexOperatorWriteNode || k1_.kind() == prism.Kind.LocalVariableOrWriteNode || k1_.kind() == prism.Kind.InstanceVariableOrWriteNode || k1_.kind() == prism.Kind.ClassVariableOrWriteNode || k1_.kind() == prism.Kind.GlobalVariableOrWriteNode || k1_.kind() == prism.Kind.ConstantOrWriteNode || k1_.kind() == prism.Kind.ConstantPathOrWriteNode || k1_.kind() == prism.Kind.CallOrWriteNode || k1_.kind() == prism.Kind.IndexOrWriteNode || k1_.kind() == prism.Kind.LocalVariableAndWriteNode || k1_.kind() == prism.Kind.InstanceVariableAndWriteNode || k1_.kind() == prism.Kind.ClassVariableAndWriteNode || k1_.kind() == prism.Kind.GlobalVariableAndWriteNode || k1_.kind() == prism.Kind.ConstantAndWriteNode || k1_.kind() == prism.Kind.ConstantPathAndWriteNode || k1_.kind() == prism.Kind.CallAndWriteNode || k1_.kind() == prism.Kind.IndexAndWriteNode || k1_.kind() == prism.Kind.IfNode || k1_.kind() == prism.Kind.UnlessNode || k1_.kind() == prism.Kind.AndNode || k1_.kind() == prism.Kind.OrNode || k1_.kind() == prism.Kind.RangeNode) => true
+        _ => false
+    }
+}
+
+/// Marks `node` if it is a case: its parent is a send-like node.
+pub fn Checker.mark(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) {
+    if node.as_case_node() is .Some(c) {
+        let _ = self_.unsupported_parent.insert(c.case_keyword_loc().start())
+    }
+}
+
+pub fn Checker.mark_args(mut self_: Checker, self__cx: CheckerCx, args: Option<prism.ArgumentsNode>) {
+    if args is .Some(args) {
+        for a in args.arguments().iter() { self_.mark(self__cx, a) }
+    }
+}
+
+/// `Node#source` of `begin..end`, as Parser's buffer holds it.
+pub fn Checker.text(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    self__cx.source.buffer_bytes(begin, end, mut out)
+    out
+}
+
+pub fn Checker.on_case(mut self_: Checker, self__cx: CheckerCx, node: prism.CaseNode) {
+    let kw = node.case_keyword_loc()
+    let kw_begin = kw.start()
+    if node.predicate().is_some() || self_.unsupported_parent.contains(kw_begin) { return }
+    let whens: Vec<prism.WhenNode> = []
+    for w in node.conditions().iter() {
+        if w.as_when_node() is .Some(x) { whens.push(x) }
+    }
+    let bodies: Vec<prism.Node> = []
+    for w in whens {
+        if w.statements() is .Some(s) { bodies.push(s.as_node()) }
+    }
+    if (match node.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None }) is .Some(s) { bodies.push(s.as_node()) }
+    if bodies.any({ x8_ => contains_return(x8_) }) { return }
+    let corrector = self_.autocorrect(self__cx, kw_begin, whens)
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: kw_begin, end: kw.end(), correctable: true, corrector, ..rn.offense.Offense.default() })
+}
+
+pub fn Checker.autocorrect(self_: Checker, self__cx: CheckerCx, case_begin: u64, whens: [prism.WhenNode]) -> Option<rn.corrector.Corrector> {
+    let src = self__cx.source
+    let first = (match rs.seq.first(whens) { .Some(t9_) => t9_, .None => return .None })
+    let c = rn.corrector.Corrector.new(src.raw.len())
+    // `correct_case_when`
+    let case_end = first.when_keyword_loc().end()
+    (match rs.res.ok(c.replace(case_begin, case_end, "if")) { .Some(t10_) => t10_, .None => return .None })
+    // `keep_first_when_comment`
+    let indent = rs.text.repeat(" ", rn.cops.util.column(src, case_begin))
+    let first_line = rn.cops.util.line0(src, case_begin)
+    let last_line = rn.cops.util.line0(src, case_end)
+    let comments: Vec<u8> = []
+    for line in first_line..last_line {
+        if self_.comment_index.get_cloned(line) is .Some((b, end)) {
+            let e = end
+            // Parser's buffer has no CR before a LF.
+            if e > b && src.raw[e - 1] == '\r' && rs.seq.get(src.raw, e) == Option.Some('\n') { e -= 1 }
+            rs.bytes.extend(mut comments, indent)
+            rs.bytes.extend(mut comments, self_.text(self__cx, b, e))
+            comments.push('\n')
+        }
+    }
+    (match rs.res.ok(c.insert_before(rn.cops.util.line_start_of(src, case_begin), case_end, comments)) { .Some(t11_) => t11_, .None => return .None })
+    for w in whens[1..] {
+        let k = w.when_keyword_loc()
+        (match rs.res.ok(c.replace(k.start(), k.end(), "elsif")) { .Some(t12_) => t12_, .None => return .None })
+    }
+    // `correct_when_conditions`
+    let has_grandparent = self_.root_case != Option.Some(case_begin)
+    for w in whens {
+        let conditions: Vec<prism.Node> = []
+        for x in w.conditions().iter() { conditions.push(x) }
+        let (.Some(cfirst), .Some(clast)) = (rs.seq.first(conditions), rs.seq.last(conditions)) else { continue }
+        if (match w.then_keyword_loc() { .Some(x15_) if (match x15_ { _ => has_grandparent }) => Option.Some(x15_), _ => Option<prism.Location>.None }) is .Some(then) {
+            (match rs.res.ok(c.replace(clast.location().end(), then.end(), "\n")) { .Some(t16_) => t16_, .None => return .None })
+        }
+        if conditions.len() < 2 { continue }
+        let joined: Vec<u8> = []
+        for i in 0..conditions.len() {
+            let cond = conditions[i]
+            if i > 0 { joined.push_bytes(b" || ") }
+            let l = cond.location()
+            let parens = needs_parens(cond)
+            if parens { joined.push('(') }
+            src.buffer_bytes(l.start(), l.end(), mut joined)
+            if parens { joined.push(')') }
+        }
+        (match rs.res.ok(c.replace(cfirst.location().start(), clast.location().end(), joined)) { .Some(t19_) => t19_, .None => return .None })
+    }
+    .Some(move c)
+}
+
+/// The node callbacks, in walk order. Every node's children are
+/// walked; the one exception is a `match_with_lvasgn`'s call, whose
+/// operands' parent is not a `send` (only the receiver and arguments are
+/// walked, which hold everything below it but its targets).
+pub fn Checker.on_node(mut self_: Checker, self__cx: CheckerCx, nodes: rn.cops.nodes.NodeIndex, id: u32) {
+    let node = nodes.node(id)
+    match nodes.kind(id) {
+        prism.Kind.CaseNode => self_.on_case(self__cx, rs.opt.unwrap(node.as_case_node()))
+        prism.Kind.CallNode => {
+            if (match nodes.parent(id) { .Some(p) => Option.Some(nodes.kind(p)), .None => Option<prism.Kind>.None }) == Option.Some(prism.Kind.MatchWriteNode) { return }
+            let node = rs.opt.unwrap(node.as_call_node())
+            if node.receiver() is .Some(r) { self_.mark(self__cx, r) }
+            self_.mark_args(self__cx, node.arguments())
+        }
+        prism.Kind.CallOperatorWriteNode => {
+            if rs.opt.unwrap(node.as_call_operator_write_node()).receiver() is .Some(r) { self_.mark(self__cx, r) }
+        }
+        prism.Kind.CallOrWriteNode => {
+            if rs.opt.unwrap(node.as_call_or_write_node()).receiver() is .Some(r) { self_.mark(self__cx, r) }
+        }
+        prism.Kind.CallAndWriteNode => {
+            if rs.opt.unwrap(node.as_call_and_write_node()).receiver() is .Some(r) { self_.mark(self__cx, r) }
+        }
+        prism.Kind.CallTargetNode => self_.mark(self__cx, rs.opt.unwrap(node.as_call_target_node()).receiver())
+        prism.Kind.IndexOperatorWriteNode => {
+            let node = rs.opt.unwrap(node.as_index_operator_write_node())
+            if node.receiver() is .Some(r) { self_.mark(self__cx, r) }
+            self_.mark_args(self__cx, node.arguments())
+        }
+        prism.Kind.IndexOrWriteNode => {
+            let node = rs.opt.unwrap(node.as_index_or_write_node())
+            if node.receiver() is .Some(r) { self_.mark(self__cx, r) }
+            self_.mark_args(self__cx, node.arguments())
+        }
+        prism.Kind.IndexAndWriteNode => {
+            let node = rs.opt.unwrap(node.as_index_and_write_node())
+            if node.receiver() is .Some(r) { self_.mark(self__cx, r) }
+            self_.mark_args(self__cx, node.arguments())
+        }
+        prism.Kind.IndexTargetNode => {
+            let node = rs.opt.unwrap(node.as_index_target_node())
+            self_.mark(self__cx, node.receiver())
+            self_.mark_args(self__cx, node.arguments())
+        }
+        prism.Kind.ReturnNode => self_.mark_args(self__cx, rs.opt.unwrap(node.as_return_node()).arguments())
+        prism.Kind.BreakNode => self_.mark_args(self__cx, rs.opt.unwrap(node.as_break_node()).arguments())
+        prism.Kind.NextNode => self_.mark_args(self__cx, rs.opt.unwrap(node.as_next_node()).arguments())
+        prism.Kind.YieldNode => self_.mark_args(self__cx, rs.opt.unwrap(node.as_yield_node()).arguments())
+        prism.Kind.SuperNode => self_.mark_args(self__cx, rs.opt.unwrap(node.as_super_node()).arguments())
+        _ => {}
+    }
+}

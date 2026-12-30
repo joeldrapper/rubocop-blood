@@ -1,0 +1,103 @@
+namespace rn.cops.lint_it_without_arguments_in_block
+
+pub const COP_NAME: str = "Lint/ItWithoutArgumentsInBlock"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintItWithoutArgumentsInBlock), notes: "0 diffs: spec corpus; 5 repos, own and default config; default repos at TargetRubyVersion 2.7, 3.3 (prism and whitequark), 3.4; `it` stress files at 2.7, 3.2, 3.3 (both engines), 3.4, 4.0. Reparses with Prism's 3.3 syntax when the tree has an `it` local." }
+
+pub const MSG: str = "`it` calls without arguments will refer to the first block param in Ruby 3.4; use `it()` or `self.it`."
+
+@derive(Copy)
+pub struct ItWithoutArgumentsInBlock {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn ItWithoutArgumentsInBlock.name(self_: ItWithoutArgumentsInBlock) -> str from {} { COP_NAME }
+
+pub fn ItWithoutArgumentsInBlock.configure(self_: ItWithoutArgumentsInBlock, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintItWithoutArgumentsInBlockCfg(Box.new(Cfg {})))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let w = Walker.default()
+    w.check(file.nodes())
+    if !w.saw_it_local { return w.offenses }
+    let opts = prism.Options.default().version(prism.Version.CRuby3_3).build()
+    let reparse = prism.parse_with_options(file.source.raw, opts)
+    if !reparse.errors().is_empty() { return w.offenses }
+    let w = Walker.default()
+    w.check(rn.cops.nodes.NodeIndex.build(reparse.node()))
+    w.offenses
+}
+
+@derive(Default)
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+    /// The nearest Parser `block` ancestor: `None` without one, else
+    /// whether its arguments are `empty_and_without_delimiters?`.
+    block: Option<bool>
+    /// The tree has an `it` local (Prism's latest syntax).
+    saw_it_local: bool
+}
+
+/// The state inside a block with these parameters: `None` for a
+/// `numblock`, which is not a Parser `block`, so it keeps the enclosing one.
+pub fn block_state(params: Option<prism.Node>) -> Option<bool> {
+    match params {
+        .None => .Some(true)
+        .Some(p) if p.as_numbered_parameters_node().is_some() => .None
+        .Some(p) => .Some(p.as_it_parameters_node().is_some())
+    }
+}
+
+/// [`Walker.block`] at node `id`: the state of its nearest Parser `block`.
+/// A BlockNode or LambdaNode holds its own children; a call's or `super`'s
+/// literal block also holds the call's receiver and arguments (but not the
+/// call itself).
+pub fn block_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<bool> {
+    let child = id
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a)
+        let params = if n.as_block_node() is .Some(b) { Option.Some(b.parameters()) } else if n.as_lambda_node() is .Some(l) { Option.Some(l.parameters()) } else if nodes.kind(child) == prism.Kind.BlockNode {
+            // The call's block itself: visited outside it.
+            Option<Option<prism.Node>>.None
+        } else if n.as_call_node() is .Some(c) {
+            (match (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(b) => Option.Some(b.parameters()), .None => Option<Option<prism.Node>>.None })
+        } else if n.as_super_node() is .Some(c) {
+            (match (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(b) => Option.Some(b.parameters()), .None => Option<Option<prism.Node>>.None })
+        } else { Option<Option<prism.Node>>.None }
+        if params is .Some(params) && block_state(params) is .Some(state) { return .Some(state) }
+        child = a
+    }
+    .None
+}
+
+/// `on_send` for `it`, in walk order.
+pub fn Walker.check(mut self_: Walker, nodes: rn.cops.nodes.NodeIndex) {
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.ItLocalVariableReadNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(node) {
+            if node.name().as_slice() == b"it" && node.receiver().is_none() && node.arguments().is_none() && node.opening_loc().is_none() && node.block().is_none() {
+                self_.block = block_at(nodes, id)
+                let loc = node.location()
+                self_.add(loc.start(), loc.end())
+            }
+        } else {
+            self_.saw_it_local = true
+            self_.block = block_at(nodes, id)
+            let loc = node.location()
+            self_.add(loc.start(), loc.end())
+        }
+    }
+}
+
+pub fn Walker.add(mut self_: Walker, begin: u64, end: u64) {
+    if self_.block != Option.Some(true) { return }
+    if !self_.offenses.any({ o => o.begin == begin && o.end == end }) {
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+    }
+}

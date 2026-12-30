@@ -1,0 +1,365 @@
+namespace rn.cops.naming_variable_number
+
+pub const COP_NAME: str = "Naming/VariableNumber"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingVariableNumber), notes: "0 diffs (2026-12-05): spec corpus g01-g10 (53), default/* and src/* (7629), repo difftest, spec-suite difftest (94); stress: normalcase/snake_case/non_integer, CheckMethodNames/CheckSymbols off, AllowedIdentifiers, AllowedPatterns, Ruby 2.7 and 3.4 on rails/rubocop-rspec/mastodon and edge cases (quoted/multiline symbols, setters/operators, ivars/cvars/gvars, pattern captures, numbered params, CRLF, non-ASCII); class emitter and its NoMethodError reproduced; Preview disables it; no autocorrect upstream" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct VariableNumber {
+
+}
+
+pub struct Settings {
+    style: rn.cops.mixins.configurable_numbering.NumberingStyle
+    check_method_names: bool
+    check_symbols: bool
+    allowed_identifiers: rn.cops.mixins.allowed_identifiers.Identifiers
+    allowed_patterns: rn.cops.mixins.allowed_methods.AllowedMethods
+}
+
+pub fn VariableNumber.name(self_: VariableNumber) -> str from {} { COP_NAME }
+
+pub fn VariableNumber.configure(self_: VariableNumber, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let style = (match rn.cops.mixins.configurable_formatting.enforced_style(cop_config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    let style = (match (match rn.cops.mixins.configurable_numbering.NumberingStyle.from_name(style) { .Some(v2_) => Result<rn.cops.mixins.configurable_numbering.NumberingStyle, str>.Ok(v2_), .None => Result<rn.cops.mixins.configurable_numbering.NumberingStyle, str>.Err("no numbering format for style ${style}") }) { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) })
+    .Ok(rn.cops.ConfiguredCop.NamingVariableNumberSettings(Box.new(Settings { style, check_method_names: configure_truthy(cop_config, "CheckMethodNames"), check_symbols: configure_truthy(cop_config, "CheckSymbols"), allowed_identifiers: (match rn.cops.mixins.allowed_identifiers.Identifiers.from_config(cop_config, "AllowedIdentifiers") { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) }), allowed_patterns: (match rn.cops.mixins.allowed_methods.AllowedMethods.from_config(cop_config) { .Ok(t5_) => t5_, .Err(e_) => return .Err(e_) }) })))
+}
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    let (w, w_cx) = (Walker { stack: Vec.new(), offenses: Vec.new(), seen: Set.new(), errors: Vec.new() }, WalkerCx { cfg: self_ })
+    let index = file.nodes()
+    // The old walk's stack: the branch nodes its enter hooks saw, plus
+    // the `StatementsNode`s and `RescueNode`s it reached through typed
+    // fields (it pushed those itself), outermost first.
+    for id in index.ids_of_any(KINDS) {
+        let node = index.node(id)
+        w.stack.clear()
+        if index.kind(id) == prism.Kind.DefNode {
+            // A branch node: on the stack itself (when entered), and
+            // `class_emitter_method` reads the whole stack.
+            for a in index.ancestors(id) {
+                if investigate_on_stack(index, a) { w.stack.push(index.node(a)) }
+            }
+            w.stack.reverse()
+            if index.entered(id) { w.stack.push(node) }
+        } else {
+            // The rest read at most their parent and grandparent there.
+            for a in index.ancestors(id) {
+                if !investigate_on_stack(index, a) { continue }
+                w.stack.push(index.node(a))
+                if w.stack.len() == 2 { break }
+            }
+            w.stack.reverse()
+        }
+        w.on_node(w_cx, node)
+    }
+    if !w.errors.is_empty() {
+        let idx = file.source.line_index()
+        for begin in w.errors {
+            let (line, column) = idx.line_col(begin)
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `defs_type?' for nil" })
+        }
+    }
+    w.offenses
+}
+
+@derive(Copy)
+pub enum IdentifierType {
+    Variable
+    MethodName
+    Symbol
+}
+
+pub fn IdentifierType.name(move self_: IdentifierType) -> str from {} {
+    match self_ {
+        IdentifierType.Variable => "variable"
+        IdentifierType.MethodName => "method name"
+        IdentifierType.Symbol => "symbol"
+    }
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    cfg: view Settings
+}
+
+pub struct Walker {
+    /// The old walk's stack at the current node (see `investigate`),
+    /// outermost first: the whole of it for a `def`, else the innermost two.
+    stack: Vec<prism.Node>
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+    /// Start offsets of the `defs` nodes whose callback raised.
+    errors: Vec<u64>
+}
+
+/// `on_arg` (and its aliases): `check_name(node, node.name, node.loc.name)`.
+pub fn Walker.variable(mut self_: Walker, self__cx: WalkerCx, name: [u8], loc: prism.Location) needs { rx.Cache } {
+    if self_.allowed_identifier(self__cx, name) { return }
+    self_.check_name(self__cx, name, loc.start(), loc.end(), IdentifierType.Variable)
+}
+
+/// `check_name` without the class emitter half of `valid_name?` (only
+/// a `defs` can be one).
+pub fn Walker.check_name(mut self_: Walker, self__cx: WalkerCx, name: [u8], begin: u64, end: u64, kind: IdentifierType) needs { rx.Cache } {
+    if self__cx.cfg.style.matches(name) || self_.allowed_pattern(self__cx, name) { return }
+    self_.add_offense(self__cx, begin, end, kind)
+}
+
+/// `allowed_identifier?(name)`.
+pub fn Walker.allowed_identifier(self_: Walker, self__cx: WalkerCx, name: [u8]) -> bool {
+    self__cx.cfg.allowed_identifiers.include(std.text.from_utf8_lossy(name))
+}
+
+pub fn Walker.allowed_pattern(self_: Walker, self__cx: WalkerCx, name: [u8]) -> bool needs { rx.Cache } {
+    self__cx.cfg.allowed_patterns.matches_allowed_pattern(std.text.from_utf8_lossy(name))
+}
+
+pub fn Walker.add_offense(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, kind: IdentifierType) {
+    if !self_.seen.insert((begin, end)) { return }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Use ${self__cx.cfg.style.name()} for ${kind.name()} numbers.", begin, end, ..rn.offense.Offense.default() })
+}
+
+/// The Prism parent of a leaf node (`n == 1`) or of the current branch
+/// node (`n == 2`), and further up.
+pub fn Walker.ancestor(self_: Walker, self__cx: WalkerCx, n: u64) -> Option<prism.Node> {
+    (match rs.num.checked_sub(self_.stack.len(), n) { .Some(i) => Option.Some(self_.stack[i]), .None => Option<prism.Node>.None })
+}
+
+/// Whether a `LocalVariableTargetNode` whose parent is `parent` (and
+/// grandparent `grand`) is an `lvasgn` in Parser.
+pub fn lvasgn_target(parent: Option<prism.Node>, grand: Option<prism.Node>) -> bool {
+    match parent {
+        .Some(p) if lvasgn_target_assignment(p) => true
+        .Some(p) if p.as_rescue_node().is_some() || p.as_for_node().is_some() => true
+        .Some(p) if p.as_splat_node().is_some() => (match grand { .Some(x13_) => lvasgn_target_assignment(x13_), .None => false })
+        _ => false
+    }
+}
+
+/// Whether a quoted symbol is a `dsym` in Parser: its content spans
+/// several physical lines (Prism's `string_nodes_from_line_continuations`
+/// gives one `str` per line; in an interpolating literal a `\`-newline line
+/// continuation does not start a new one).
+pub fn multiline_dsym(opening: [u8], content: [u8]) -> bool {
+    if !rs.seq.contains(content, '\n') { return false }
+    let lines: Vec<[u8]> = ({
+        let o15_: Vec<[u8]> = []
+        for x14_ in rs.bytes.split_inclusive(content, { b => b == '\n' }) { o15_.push(x14_) }
+        o15_
+    })
+    if opening.ends_with(b"'") || opening.starts_with(b"%s") { return lines.len() > 1 }
+    // Chunks of lines glued by line continuations (an odd number of
+    // backslashes before the newline).
+    let chunks: i32 = 1
+    for line in lines[..lines.len() - 1] { if !multiline_dsym_continued(line) { chunks += 1 } }
+    chunks > 1
+}
+
+/// Another handle to `n` (the old walk's stack held owned nodes).
+pub fn dup(n: prism.Node) -> prism.Node {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the
+    // parse result's lifetime, and has no `Drop` impl; a bitwise copy is
+    // just another handle to the same node.
+    ({ n })
+}
+
+/// The kinds the old visitor overrode (`Walker.on_node`).
+pub const KINDS: [prism.Kind; 23] = [prism.Kind.RequiredParameterNode, prism.Kind.LocalVariableWriteNode, prism.Kind.LocalVariableOperatorWriteNode, prism.Kind.LocalVariableOrWriteNode, prism.Kind.LocalVariableAndWriteNode, prism.Kind.LocalVariableTargetNode, prism.Kind.InstanceVariableWriteNode, prism.Kind.InstanceVariableOperatorWriteNode, prism.Kind.InstanceVariableOrWriteNode, prism.Kind.InstanceVariableAndWriteNode, prism.Kind.InstanceVariableTargetNode, prism.Kind.ClassVariableWriteNode, prism.Kind.ClassVariableOperatorWriteNode, prism.Kind.ClassVariableOrWriteNode, prism.Kind.ClassVariableAndWriteNode, prism.Kind.ClassVariableTargetNode, prism.Kind.GlobalVariableWriteNode, prism.Kind.GlobalVariableOperatorWriteNode, prism.Kind.GlobalVariableOrWriteNode, prism.Kind.GlobalVariableAndWriteNode, prism.Kind.GlobalVariableTargetNode, prism.Kind.DefNode, prism.Kind.SymbolNode]
+
+/// The old visitor's `visit_*` overrides, for a node of one of `KINDS`.
+pub fn Walker.on_node(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rx.Cache } {
+    match node {
+        k21_ if k21_.kind() == prism.Kind.RequiredParameterNode => {
+            self_.on_required_parameter_node(self__cx, rs.opt.unwrap(node.as_required_parameter_node()))
+        }
+        k22_ if k22_.kind() == prism.Kind.LocalVariableWriteNode => {
+            self_.on_local_variable_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_write_node()))
+        }
+        k23_ if k23_.kind() == prism.Kind.LocalVariableOperatorWriteNode => self_.on_local_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_operator_write_node()))
+        k24_ if k24_.kind() == prism.Kind.LocalVariableOrWriteNode => self_.on_local_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_or_write_node()))
+        k25_ if k25_.kind() == prism.Kind.LocalVariableAndWriteNode => self_.on_local_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_local_variable_and_write_node()))
+        k26_ if k26_.kind() == prism.Kind.LocalVariableTargetNode => {
+            self_.on_local_variable_target_node(self__cx, rs.opt.unwrap(node.as_local_variable_target_node()))
+        }
+        k27_ if k27_.kind() == prism.Kind.InstanceVariableWriteNode => self_.on_instance_variable_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_write_node()))
+        k28_ if k28_.kind() == prism.Kind.InstanceVariableOperatorWriteNode => self_.on_instance_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_operator_write_node()))
+        k29_ if k29_.kind() == prism.Kind.InstanceVariableOrWriteNode => self_.on_instance_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_or_write_node()))
+        k30_ if k30_.kind() == prism.Kind.InstanceVariableAndWriteNode => self_.on_instance_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_instance_variable_and_write_node()))
+        k31_ if k31_.kind() == prism.Kind.InstanceVariableTargetNode => self_.on_instance_variable_target_node(self__cx, rs.opt.unwrap(node.as_instance_variable_target_node()))
+        k32_ if k32_.kind() == prism.Kind.ClassVariableWriteNode => {
+            self_.on_class_variable_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_write_node()))
+        }
+        k33_ if k33_.kind() == prism.Kind.ClassVariableOperatorWriteNode => self_.on_class_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_operator_write_node()))
+        k34_ if k34_.kind() == prism.Kind.ClassVariableOrWriteNode => self_.on_class_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_or_write_node()))
+        k35_ if k35_.kind() == prism.Kind.ClassVariableAndWriteNode => self_.on_class_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_class_variable_and_write_node()))
+        k36_ if k36_.kind() == prism.Kind.ClassVariableTargetNode => {
+            self_.on_class_variable_target_node(self__cx, rs.opt.unwrap(node.as_class_variable_target_node()))
+        }
+        k37_ if k37_.kind() == prism.Kind.GlobalVariableWriteNode => {
+            self_.on_global_variable_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_write_node()))
+        }
+        k38_ if k38_.kind() == prism.Kind.GlobalVariableOperatorWriteNode => self_.on_global_variable_operator_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_operator_write_node()))
+        k39_ if k39_.kind() == prism.Kind.GlobalVariableOrWriteNode => self_.on_global_variable_or_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_or_write_node()))
+        k40_ if k40_.kind() == prism.Kind.GlobalVariableAndWriteNode => self_.on_global_variable_and_write_node(self__cx, rs.opt.unwrap(node.as_global_variable_and_write_node()))
+        k41_ if k41_.kind() == prism.Kind.GlobalVariableTargetNode => {
+            self_.on_global_variable_target_node(self__cx, rs.opt.unwrap(node.as_global_variable_target_node()))
+        }
+        k42_ if k42_.kind() == prism.Kind.DefNode => self_.on_def_node(self__cx, rs.opt.unwrap(node.as_def_node()))
+        k43_ if k43_.kind() == prism.Kind.SymbolNode => self_.on_symbol_node(self__cx, rs.opt.unwrap(node.as_symbol_node()))
+        _ => {}
+    }
+}
+
+pub fn Walker.on_required_parameter_node(mut self_: Walker, self__cx: WalkerCx, node: prism.RequiredParameterNode) needs { rx.Cache } {
+    // `(a, *b)` in parameters: `b` is a `restarg`.
+    if (match self_.ancestor(self__cx, 1) { .Some(p) => p.as_splat_node().is_some(), .None => false }) { return }
+    self_.variable(self__cx, node.name().as_slice(), node.location())
+}
+
+pub fn Walker.on_local_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_local_variable_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableOperatorWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_local_variable_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableOrWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_local_variable_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableAndWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_local_variable_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableTargetNode) needs { rx.Cache } {
+    if lvasgn_target(self_.ancestor(self__cx, 1), self_.ancestor(self__cx, 2)) {
+        self_.variable(self__cx, node.name().as_slice(), node.location())
+    }
+}
+
+pub fn Walker.on_instance_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_instance_variable_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableOperatorWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_instance_variable_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableOrWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_instance_variable_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableAndWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_instance_variable_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableTargetNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.location())
+}
+
+pub fn Walker.on_class_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassVariableWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_class_variable_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassVariableOperatorWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_class_variable_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassVariableOrWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_class_variable_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassVariableAndWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_class_variable_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassVariableTargetNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.location())
+}
+
+pub fn Walker.on_global_variable_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.GlobalVariableWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_global_variable_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.GlobalVariableOperatorWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_global_variable_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.GlobalVariableOrWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_global_variable_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.GlobalVariableAndWriteNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.name_loc())
+}
+
+pub fn Walker.on_global_variable_target_node(mut self_: Walker, self__cx: WalkerCx, node: prism.GlobalVariableTargetNode) needs { rx.Cache } {
+    self_.variable(self__cx, node.name().as_slice(), node.location())
+}
+
+pub fn Walker.on_def_node(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) needs { rx.Cache } {
+    let name = node.name().as_slice()
+    if !self_.allowed_identifier(self__cx, name) && self__cx.cfg.check_method_names && !self__cx.cfg.style.matches(name) {
+        // `valid_name?`: `super` (format, then class emitter), then
+        // `matches_allowed_pattern?`.
+        match rn.cops.mixins.configurable_formatting.class_emitter_method(self_.stack, name) {
+            .Err(()) => self_.errors.push(node.location().start())
+            .Ok(true) => {}
+            .Ok(false) => {
+                if !self_.allowed_pattern(self__cx, name) {
+                    let loc = node.name_loc()
+                    self_.add_offense(self__cx, loc.start(), loc.end(), IdentifierType.MethodName)
+                }
+            }
+        }
+    }
+}
+
+pub fn Walker.on_symbol_node(mut self_: Walker, self__cx: WalkerCx, node: prism.SymbolNode) needs { rx.Cache } {
+    let value = node.unescaped()
+    // Prism parses a quoted empty hash key (`{ "": value }`) as an empty
+    // symbol node (and `:""` is a `dsym` in Parser).
+    if value.is_empty() || self_.allowed_identifier(self__cx, value) || !self__cx.cfg.check_symbols { return }
+    // `in {a:}`: a `match_var`, no `sym`.
+    if self_.ancestor(self__cx, 1) is .Some(assoc) && self_.ancestor(self__cx, 2) is .Some(pattern) && pattern.as_hash_pattern_node().is_some() && assoc.as_assoc_node() is .Some(assoc) && assoc.value().as_implicit_node().is_some() { return }
+    let loc = node.location()
+    let end = loc.end()
+    if node.closing_loc() is .Some(closing) {
+        if node.opening_loc() is .Some(opening) && multiline_dsym(opening.as_slice(), node.content_loc().as_slice()) { return }
+        // A label: the range leaves out the colon.
+        if closing.as_slice().ends_with(b":") { end -= 1 }
+    }
+    self_.check_name(self__cx, value, loc.start(), end, IdentifierType.Symbol)
+}
+
+pub fn configure_truthy(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => false }) }
+
+pub fn investigate_on_stack(index: rn.cops.nodes.NodeIndex, a: u32) -> bool {
+    index.entered(a) || match (index.kind(a)) {
+        prism.Kind.StatementsNode | prism.Kind.RescueNode => true
+        _ => false
+    }
+}
+
+pub fn lvasgn_target_assignment(n: prism.Node) -> bool { n.as_multi_write_node().is_some() || n.as_multi_target_node().is_some() }
+
+pub fn multiline_dsym_continued(line: [u8]) -> bool {
+    let body = (rs.bytes.strip_suffix(line, b"\n") ?? line)
+    let body = (rs.bytes.strip_suffix(body, b"\r") ?? body)
+    line.ends_with(b"\n") && ({
+        let o17_: u64 = 0
+        let v20_ = body
+        for i19_ in 0..v20_.len() {
+            let q18_ = v20_[v20_.len() - 1 - i19_]
+            let b = q18_
+            if !(b == '\\') { break }
+            let x16_ = q18_
+            o17_ += 1
+        }
+        o17_
+    }) % 2 == 1
+}

@@ -1,0 +1,303 @@
+namespace rn.cops.style_combinable_loops
+
+pub const COP_NAME: str = "Style/CombinableLoops"
+
+pub const MSG: str = "Combine this loop with the previous loop."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleCombinableLoops), notes: "0 diffs: spec corpus, 5 repos (own + default config), -a/-A autocorrect (rails, mastodon, discourse, spec corpus), adversarial set at Ruby 2.6/2.7/3.3/3.4 (offenses and -A); no options" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct CombinableLoops {
+
+}
+
+/// Whether `_1` blocks are Parser `numblock`s (`itblock`s follow
+/// `util.parser_it_blocks`).
+@derive(Copy)
+pub struct Cfg {
+    numblock: bool
+}
+
+pub fn CombinableLoops.name(self_: CombinableLoops) -> str from {} { COP_NAME }
+
+pub fn CombinableLoops.native_autocorrect(self_: CombinableLoops) -> bool { true }
+
+pub fn CombinableLoops.configure(self_: CombinableLoops, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // The cop reads no parameters.
+    let target = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.StyleCombinableLoopsCfg(Box.new(Cfg { numblock: target >= 2.7 })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let whitequark = file.config.parser_engine() == "parser_whitequark"
+    let enc = file.source.encoding()
+    // `comment_index`: the last comment starting on each line wins.
+    let comments: Map<u64, bool> = Map.new()
+    for c in file.parse.comments() {
+        let loc = c.location()
+        let _ = comments.insert(file.source.line_index().line_of(loc.start()), start_with_marker(loc.as_slice()))
+    }
+    let (v, v_cx) = (Checker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option<[u8]>.None, fold_signed_numeric: whitequark, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), stale_heredoc_hash: false, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: self_.numblock }, comments, kwbegin: Set.new(), offenses: [] }, CheckerCx { file, src: file.source.raw })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.BeginNode, prism.Kind.StatementsNode]) {
+        let node = nodes.node(id)
+        if node.as_begin_node() is .Some(n) { v.on_begin(v_cx, n) } else if node.as_statements_node() is .Some(n) { v.on_statements(v_cx, n) }
+    }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+    src: [u8]
+}
+
+pub struct Checker {
+    eq: rn.cops.util.parser_eq.ParserEq
+    /// 0-based line to whether the comment starting there opens with a directive
+    /// marker.
+    comments: Map<u64, bool>
+    /// `StatementsNode`s (by range) that are a `kwbegin`'s children.
+    kwbegin: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+/// The call and its literal block, for a Parser `any_block` statement.
+pub fn as_block(n: prism.Node) -> Option<(prism.CallNode, prism.BlockNode)> {
+    let call = (match n.as_call_node() { .Some(t0_) => t0_, .None => return .None })
+    let block = (match rn.cops.util.shapes.literal_block(call) { .Some(t1_) => t1_, .None => return .None })
+    .Some((call, block))
+}
+
+/// Ruby's `\s`: `[ \t\r\n\f\v]`.
+pub fn is_ws(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '\n' | '\r' | 0x0c | 0x0b => true
+        _ => false
+    }
+}
+
+pub fn Checker.line(self_: Checker, self__cx: CheckerCx, byte: u64) -> u64 { self__cx.file.source.line_index().line_of(byte) }
+
+/// Parser `==` of a node.
+pub fn Checker.sexp(self_: Checker, self__cx: CheckerCx, n: Option<prism.Node>) -> Option<Vec<u8>> needs { std.sys.Env } {
+    (match n { .Some(n) => Option<Vec<u8>>.Some(self_.eq.sexp(n)), .None => Option<Vec<u8>>.None })
+}
+
+/// `node.parent&.begin_type?` for the statements, then both callbacks.
+pub fn Checker.check_statements(mut self_: Checker, self__cx: CheckerCx, list: [prism.Node]) needs { std.sys.Env } {
+    for i in 1..list.len() {
+        if as_block(list[i]).is_some() { self_.on_block(self__cx, list, i) } else if list[i].as_for_node() is .Some(f) { self_.on_for(self__cx, list, i, f) }
+    }
+}
+
+pub fn Checker.on_block(mut self_: Checker, self__cx: CheckerCx, list: [prism.Node], i: u64) needs { std.sys.Env } {
+    let (call, _) = rs.opt.unwrap(as_block(list[i]))
+    let name = call.name()
+    let name = name.as_slice()
+    if !(name.starts_with(b"each") || name.ends_with(b"_each")) { return }
+    if !self_.combinable_looping_blocks(self__cx, list[i], list[i - 1]) { return }
+    let (begin, end) = range(list[i])
+    let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None)
+    if self_.combinable_blocks(self__cx, list[i], list[i - 1]) {
+        let c = rn.corrector.Corrector.new(self__cx.src.len())
+        self_.combine_with_left_sibling(self__cx, mut c, list, i)
+        self_.correct_end_of_block(self__cx, mut c, list, i)
+        // Never empty: the previous loop's closing is removed.
+        o.correctable = true
+        o.corrector = Option.Some(move c)
+    }
+    self_.offenses.push(move o)
+}
+
+pub fn Checker.on_for(mut self_: Checker, self__cx: CheckerCx, list: [prism.Node], i: u64, node: prism.ForNode) needs { std.sys.Env } {
+    let .Some(sibling) = list[i - 1].as_for_node() else { return }
+    if self_.eq.sexp(node.collection()) != self_.eq.sexp(sibling.collection()) { return }
+    if node.statements().is_none() || sibling.statements().is_none() { return }
+    let (begin, end) = range(list[i])
+    let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None)
+    if self_.combinable_fors(self__cx, node, sibling) {
+        let c = rn.corrector.Corrector.new(self__cx.src.len())
+        self_.combine_with_left_sibling(self__cx, mut c, list, i)
+        // Never empty: the previous loop's closing is removed.
+        o.correctable = true
+        o.corrector = Option.Some(move c)
+    }
+    self_.offenses.push(move o)
+}
+
+/// `same_collection_looping_block?(node, sibling)`.
+pub fn Checker.same_collection_looping_block(self_: Checker, self__cx: CheckerCx, node: prism.Node, sibling: prism.Node) -> bool needs { std.sys.Env } {
+    let (.Some((n, _)), .Some((s, _))) = (as_block(node), as_block(sibling)) else { return false }
+    s.name().as_slice() == n.name().as_slice() && self_.sexp(self__cx, s.receiver()) == self_.sexp(self__cx, n.receiver()) && same_collection_looping_block_args(self__cx, self_, s) == same_collection_looping_block_args(self__cx, self_, n)
+}
+
+/// `combinable_looping_blocks?(node, sibling)`.
+pub fn Checker.combinable_looping_blocks(self_: Checker, self__cx: CheckerCx, node: prism.Node, sibling: prism.Node) -> bool needs { std.sys.Env } {
+    self_.same_collection_looping_block(self__cx, node, sibling) && (match as_block(node) { .Some((_, b)) => b.body().is_some(), .None => false }) && (match as_block(sibling) { .Some((_, b)) => b.body().is_some(), .None => false })
+}
+
+/// `combinable_blocks?(node, sibling)` (both have bodies).
+pub fn Checker.combinable_blocks(self_: Checker, self__cx: CheckerCx, node: prism.Node, sibling: prism.Node) -> bool needs { std.sys.Env } {
+    let (.Some((_, nb)), .Some((_, sb))) = (as_block(node), as_block(sibling)) else { return false }
+    if self_.params(self__cx, nb) != self_.params(self__cx, sb) { return false }
+    let (.Some(nbody), .Some(sbody)) = (nb.body(), sb.body()) else { return false }
+    // A `rescue`/`ensure` body (a `BeginNode`) makes the result false
+    // whether or not a directive follows the opening.
+    let .Some(stmts) = nbody.as_statements_node() else { return false }
+    if self_.directive_after_opening(self__cx, self_.block_opening(self__cx, nb).0, stmts) { return false }
+    sbody.as_begin_node().is_none()
+}
+
+/// `combinable_fors?(node, sibling)`.
+pub fn Checker.combinable_fors(self_: Checker, self__cx: CheckerCx, node: prism.ForNode, sibling: prism.ForNode) -> bool needs { std.sys.Env } {
+    self_.eq.target_sexp(node.index()) == self_.eq.target_sexp(sibling.index()) && !self_.directive_after_opening(self__cx, self_.for_opening(self__cx, node).0, rs.opt.unwrap(node.statements()))
+}
+
+/// `directive_after_opening?` for an opening starting at `opening`.
+pub fn Checker.directive_after_opening(self_: Checker, self__cx: CheckerCx, opening: u64, body: prism.StatementsNode) -> bool {
+    let opening_line = self_.line(self__cx, opening)
+    let first = (match body.body().first() { .Some(n) => n.location().start().to_u32(), .None => body.location().start().to_u32() })
+    if opening_line == self_.line(self__cx, first.to_u64()) { return false }
+    self_.comments.get_cloned(opening_line) ?? false
+}
+
+/// `loop_opening` of a block.
+pub fn Checker.block_opening(self_: Checker, self__cx: CheckerCx, block: prism.BlockNode) -> (u64, u64) needs { std.sys.Env } {
+    if self_.params(self__cx, block) is rn.cops.util.parser_eq.BlockParams.Args(_) && block.parameters() is .Some(p) && p.as_block_parameters_node().is_some() { return range(p) }
+    let l = block.opening_loc()
+    (l.start(), l.end())
+}
+
+/// `loop_opening` of a `for`.
+pub fn Checker.for_opening(self_: Checker, self__cx: CheckerCx, node: prism.ForNode) -> (u64, u64) {
+    match node.do_keyword_loc() {
+        .Some(l) => (l.start(), l.end())
+        .None => range(node.collection())
+    }
+}
+
+/// The closing delimiter (`loc.end`) of a loop statement.
+pub fn Checker.loop_end(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> (u64, u64) {
+    let l = match (as_block(n), n.as_for_node()) {
+        (.Some((_, b)), _) => b.closing_loc()
+        (_, .Some(f)) => f.end_keyword_loc()
+        _ => rs.panic("unreachable")
+    }
+    (l.start(), l.end())
+}
+
+pub fn Checker.combine_with_left_sibling(self_: Checker, self__cx: CheckerCx, mut c: rn.corrector.Corrector, list: [prism.Node], i: u64) needs { std.sys.Env } {
+    let node = list[i]
+    let (node_begin, _) = range(node)
+    // `closing_with_preceding_space(node.left_sibling, node)`.
+    let (cb, ce) = self_.loop_end(self__cx, list[i - 1])
+    let separate_lines = self_.line(self__cx, cb) != self_.line(self__cx, node_begin)
+    while cb > 0 && if separate_lines { is_ws(self__cx.src[cb - 1]) } else {
+        match (self__cx.src[cb - 1]) {
+            ' ' | '\t' => true
+            _ => false
+        }
+    } { cb -= 1 }
+    let _ = c.remove(cb, ce)
+    // `opening_with_following_space(node)`.
+    let oe = match (as_block(node), node.as_for_node()) {
+        (.Some((_, b)), _) => self_.block_opening(self__cx, b).1
+        (_, .Some(f)) => self_.for_opening(self__cx, f).1
+        _ => rs.panic("unreachable")
+    }
+    while oe < self__cx.src.len() && is_ws(self__cx.src[oe]) { oe += 1 }
+    let _ = c.remove(node_begin, oe)
+}
+
+pub fn Checker.correct_end_of_block(self_: Checker, self__cx: CheckerCx, mut c: rn.corrector.Corrector, list: [prism.Node], i: u64) needs { std.sys.Env } {
+    if self_.combined_with_right_sibling(self__cx, list, i) { return }
+    let first = self_.first_combined_block(self__cx, list, i)
+    let end_of_block: [u8] = if self_.loop_end(self__cx, first).1 - self_.loop_end(self__cx, first).0 == 1 && self__cx.src[self_.loop_end(self__cx, first).0] == '}' { b"}" } else { b" end" }
+    let (eb, ee) = self_.loop_end(self__cx, list[i])
+    let _ = c.remove(eb, ee)
+    let (_, node_end) = range(list[i])
+    let _ = c.insert_before(node_end, node_end, end_of_block)
+}
+
+pub fn Checker.enabled_lines(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> bool {
+    let (b, e) = range(n)
+    self__cx.file.enabled_lines(COP_NAME, b, e)
+}
+
+/// `combined_with_right_sibling?(node)`.
+pub fn Checker.combined_with_right_sibling(self_: Checker, self__cx: CheckerCx, list: [prism.Node], i: u64) -> bool needs { std.sys.Env } {
+    let .Some(sibling) = rs.seq.get(list, i + 1) else { return false }
+    let .Some((_, sb)) = as_block(sibling) else { return false }
+    if !self_.enabled_lines(self__cx, sibling) { return false }
+    self_.same_collection_looping_block(self__cx, sibling, list[i]) && sb.body().is_some() && self_.combinable_blocks(self__cx, sibling, list[i])
+}
+
+/// `first_combined_block(node)`.
+pub fn Checker.first_combined_block(self_: Checker, self__cx: CheckerCx, list: [prism.Node], i: u64) -> prism.Node needs { std.sys.Env } {
+    let j = i - 1
+    while j > 0 && self_.enabled_lines(self__cx, list[j]) && self_.combinable_looping_blocks(self__cx, list[j], list[j - 1]) && self_.combinable_blocks(self__cx, list[j], list[j - 1]) { j -= 1 }
+    list[j]
+}
+
+/// Parser's `arguments`/`argument_list` of a block.
+pub fn Checker.params(self_: Checker, self__cx: CheckerCx, block: prism.BlockNode) -> rn.cops.util.parser_eq.BlockParams needs { std.sys.Env } { self_.eq.block_params(block.parameters()) }
+
+/// `DirectiveComment#start_with_marker?`: `/\A#\s*rubocop\s*:/`.
+pub fn start_with_marker(text: [u8]) -> bool {
+    let .Some(rest) = rs.bytes.strip_prefix(text, b"#") else { return false }
+    let rest = start_with_marker_skip(rest)
+    let .Some(rest) = rs.bytes.strip_prefix(rest, b"rubocop") else { return false }
+    start_with_marker_skip(rest)[..].starts_with(b":")
+}
+
+pub fn Checker.on_begin(mut self_: Checker, self__cx: CheckerCx, node: prism.BeginNode) {
+    if node.rescue_clause().is_none() && node.ensure_clause().is_none() && node.statements() is .Some(s) {
+        let l = s.location()
+        let _ = self_.kwbegin.insert((l.start(), l.end()))
+    }
+}
+
+pub fn Checker.on_statements(mut self_: Checker, self__cx: CheckerCx, node: prism.StatementsNode) needs { std.sys.Env } {
+    let l = node.location()
+    if !self_.kwbegin.contains((l.start(), l.end())) {
+        let list: Vec<prism.Node> = ({
+            let o8_: Vec<prism.Node> = []
+            for x7_ in node.body().iter() { o8_.push(x7_) }
+            o8_
+        })
+        if list.len() >= 2 { self_.check_statements(self__cx, list) }
+    }
+}
+
+pub fn same_collection_looping_block_args(self__cx: CheckerCx, self_: Checker, c: prism.CallNode) -> Vec<Vec<u8>> needs { std.sys.Env } {
+    ((match c.arguments() { .Some(a) => Option<Vec<Vec<u8>>>.Some(({
+        let o3_: Vec<Vec<u8>> = []
+        for x in a.arguments().iter() {
+            let x2_ = self_.eq.sexp(x)
+            o3_.push(x2_)
+        }
+        o3_
+    })), .None => Option<Vec<Vec<u8>>>.None }) ?? [])
+}
+
+pub fn start_with_marker_skip(s: [u8]) -> Vec<u8> {
+    let k = ({
+        let o5_: u64 = 0
+        for q6_ in s {
+            let b = q6_
+            if !(is_ws(b)) { break }
+            let x4_ = q6_
+            o5_ += 1
+        }
+        o5_
+    })
+    s[k..].to_vec()
+}

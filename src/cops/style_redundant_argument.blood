@@ -1,0 +1,561 @@
+namespace rn.cops.style_redundant_argument
+
+pub const COP_NAME: str = "Style/RedundantArgument"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantArgument), status: rn.cops.Status.Verified, notes: "0 diffs vs 1.92.3: copdiff specs+default+src (199), difftest repos + rubocop specs (26), autocorrect -a/-A repos + minicorpus (47); Methods with custom str/sym/int/float/nil/bool values, [], TargetRubyVersion 2.7/3.4, parser_prism vs parser_whitequark (`- 0`), Enabled: true without --only, heredoc/CRLF/binary/multibyte/&./numblock/itblock edge file" }
+
+@derive(Copy)
+pub struct RedundantArgument {
+
+}
+
+pub struct Configured {
+    /// Method name => `Methods[name].inspect`.
+    methods: Vec<(Vec<u8>, Vec<u8>)>
+}
+
+pub fn RedundantArgument.name(self_: RedundantArgument) -> str from {} { COP_NAME }
+
+pub fn RedundantArgument.configure(self_: RedundantArgument, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { std.sys.Env } {
+    let .Some(rn.config.value.Value.Hash(h)) = cop_config.get("Methods") else { return .Err("Methods is not a hash") }
+    let methods: Vec<(Vec<u8>, Vec<u8>)> = []
+    for k in h.keys_view() {
+        let .Some(v) = h.get_view(k) else { continue }
+        // `fetch(method_name.to_s)` only finds string keys.
+        let rn.config.value.Value.Str(name) = k else { continue }
+        let inspected = match v {
+            rn.config.value.Value.Nil => "nil".clone()
+            rn.config.value.Value.Bool(b) => "${b}"
+            rn.config.value.Value.Int(i) => "${i}"
+            rn.config.value.Value.Float(f) => rn.config.value.ruby_float_to_s(f)
+            rn.config.value.Value.Str(s) => utf8_inspect(s, utf8_external())
+            rn.config.value.Value.Sym(s) => sym_inspect(s, false)
+            v => return .Err("unsupported Methods value ${v.inspect()}")
+        }
+        methods.push((std.bytes.of_str(name), std.bytes.of_str(inspected)))
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantArgument(Box.new(Configured { methods })))
+}
+
+pub fn RedundantArgument.native_autocorrect(self_: RedundantArgument) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let (checker, checker_cx) = (Checker { enc: rn.cops.style_string_literals.ValueEncoding.of(file.source), whitequark: file.config.parser_engine() == "parser_whitequark", offenses: [], seen: Set.new() }, CheckerCx { cfg: self_, file, src: file.source.raw })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.IndexTargetNode]) {
+        // `match_with_lvasgn`: its `=~` is no `send` (the old walk
+        // visited only that call's receiver and arguments).
+        if nodes.kind(id) == prism.Kind.CallNode && (match nodes.parent(id) { .Some(p) => nodes.kind(p) == prism.Kind.MatchWriteNode, .None => false }) { continue }
+        checker.on_node(checker_cx, nodes.node(id))
+    }
+    checker.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Configured
+    file: view rn.cops.FileContext
+    src: [u8]
+}
+
+pub struct Checker {
+    enc: rn.cops.style_string_literals.ValueEncoding
+    whitequark: bool
+    offenses: Vec<rn.offense.Offense>
+    seen: Set<(u64, u64)>
+}
+
+pub fn range(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
+
+/// A Parser `send` as `on_send` sees it.
+pub struct Send {
+    name: [u8]
+    has_receiver: bool
+    args: Vec<prism.Node>
+    /// `(` ... `)` around the arguments.
+    parens: Option<(u64, u64)>
+}
+
+pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, move send: Send) needs { std.sys.Env } {
+    if !(send.name == b"exit" || send.name == b"exit!") && !send.has_receiver { return }
+    if send.args.len() != 1 { return }
+    let .Some(found) = method_index(self__cx.cfg.methods, send.name) else { return }
+    let arg = send.args[0]
+    let .Some(argument) = self_.argument(self__cx, arg) else { return }
+    if argument != self__cx.cfg.methods[found].1 { return }
+    let (ab, ae) = range(arg.location())
+    let (b, e) = match send.parens {
+        .Some(p) => p
+        .None => {
+            let b = ab
+            while b > 0 && match (self__cx.src[b - 1]) {
+                ' ' | '\t' => true
+                _ => false
+            } { b -= 1 }
+            let e = ae
+            while e < self__cx.src.len() && match (self__cx.src[e]) {
+                ' ' | '\t' => true
+                _ => false
+            } { e += 1 }
+            (b, e)
+        }
+    }
+    if !self_.seen.insert((b, e)) { return }
+    let source = std.text.from_utf8_lossy(self_.text(self__cx, ab, ae)).clone()
+    let message = "Argument ${source} is redundant because it is implied by default."
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, b, e, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: b, end: e, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+}
+
+/// What `argument_matched?` compares with the configured `inspect`:
+/// `value.inspect`, or the source of a node. `None` when it cannot
+/// equal any configured value (a `rational`/`complex` inspects as
+/// `(...)`).
+pub fn Checker.argument(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<Vec<u8>> needs { std.sys.Env } {
+    match node {
+        k0_ if (k0_.kind() == prism.Kind.IntegerNode || k0_.kind() == prism.Kind.SourceLineNode) => {
+            .Some(std.bytes.of_str(self_.int_value(self__cx, node, false)))
+        }
+        k1_ if k1_.kind() == prism.Kind.FloatNode => {
+            .Some(std.bytes.of_str(rn.config.value.ruby_float_to_s(rs.opt.unwrap(node.as_float_node()).value())))
+        }
+        k2_ if (k2_.kind() == prism.Kind.RationalNode || k2_.kind() == prism.Kind.ImaginaryNode) => .None
+        k3_ if k3_.kind() == prism.Kind.SourceFileNode => {
+            let path = self__cx.file.path
+            .Some(if utf8_external() { std.bytes.of_str(utf8_inspect(path, true)) } else { std.bytes.of_str(binary_inspect(path)) })
+        }
+        k4_ if k4_.kind() == prism.Kind.StringNode => {
+            let v = self_.str_value(self__cx, rs.opt.unwrap(node.as_string_node()))
+            .Some(self_.inspect(self__cx, v))
+        }
+        k5_ if k5_.kind() == prism.Kind.InterpolatedStringNode => {
+            let v: Vec<u8> = []
+            self_.dstr_value(self__cx, node, mut v)
+            .Some(self_.inspect(self__cx, v))
+        }
+        k6_ if k6_.kind() == prism.Kind.XStringNode => {
+            let x = rs.opt.unwrap(node.as_x_string_node())
+            if x.unescaped().is_empty() { return .Some(b"nil".to_vec()) }
+            let (cb, ce) = range(x.content_loc())
+            let (b, e) = rn.cops.style_string_literals.line_chunks(self__cx.src, cb, ce, true)[0]
+            .Some(self_.text(self__cx, b, e))
+        }
+        k7_ if k7_.kind() == prism.Kind.InterpolatedXStringNode => {
+            let x = rs.opt.unwrap(node.as_interpolated_x_string_node())
+            let .Some(first) = x.parts().first() else { return .Some(b"nil".to_vec()) }
+            if first.as_string_node() is .Some(s) {
+                let (cb, ce) = range(s.content_loc())
+                let (b, e) = rn.cops.style_string_literals.line_chunks(self__cx.src, cb, ce, true)[0]
+                return .Some(self_.text(self__cx, b, e))
+            }
+            if first.as_embedded_variable_node() is .Some(v) { return .Some(self_.source(self__cx, v.variable())) }
+            .Some(self_.source(self__cx, first))
+        }
+        k8_ if k8_.kind() == prism.Kind.SymbolNode => {
+            let s = rs.opt.unwrap(node.as_symbol_node())
+            if self_.symbol_is_sym(self__cx, s) {
+                let name = self_.sym_value(self__cx, s)
+                .Some(std.bytes.of_str(sym_inspect(name, match (self_.enc) {
+                    rn.cops.style_string_literals.ValueEncoding.Binary => true
+                    _ => false
+                })))
+            } else { .Some(self_.source(self__cx, node)) }
+        }
+        k9_ if k9_.kind() == prism.Kind.CallNode && self_.whitequark => {
+            let call = rs.opt.unwrap(node.as_call_node())
+            match rn.cops.util.parser_eq.signed_numeric(call) {
+                .Some(lit) => {
+                    let neg = call.name().as_slice() == b"-@"
+                    match lit {
+                        k10_ if k10_.kind() == prism.Kind.IntegerNode => {
+                            .Some(std.bytes.of_str(self_.int_value(self__cx, lit, neg)))
+                        }
+                        k11_ if k11_.kind() == prism.Kind.FloatNode => {
+                            let f = rs.opt.unwrap(lit.as_float_node()).value()
+                            .Some(std.bytes.of_str(rn.config.value.ruby_float_to_s(if neg { -f } else { f })))
+                        }
+                        _ => .None
+                    }
+                }
+                .None => .Some(self_.source(self__cx, node))
+            }
+        }
+        _ => .Some(self_.source(self__cx, node))
+    }
+}
+
+/// `DstrNode#value`: the children's values, or sources.
+pub fn Checker.dstr_value(self_: Checker, self__cx: CheckerCx, node: prism.Node, mut out: Vec<u8>) {
+    let .Some(n) = node.as_interpolated_string_node() else { return }
+    for p in n.parts().iter() {
+        if p.as_string_node() is .Some(s) { rs.bytes.extend(mut out, self_.str_value(self__cx, s)) } else if p.as_interpolated_string_node().is_some() { self_.dstr_value(self__cx, p, mut out) } else if p.as_embedded_variable_node() is .Some(v) {
+            rs.bytes.extend(mut out, self_.source(self__cx, v.variable()))
+        } else { rs.bytes.extend(mut out, self_.source(self__cx, p)) }
+    }
+}
+
+pub fn Checker.int_value(self_: Checker, self__cx: CheckerCx, node: prism.Node, negate: bool) -> str {
+    if node.as_integer_node() is .Some(i) {
+        let value = i.value()
+        let (negative, digits) = value.to_u32_digits()
+        return int_to_s(negative != negate, digits)
+    }
+    let (b, _) = range(node.location())
+    "${rn.cops.util.line0(self__cx.file.source, b) + 1}"
+}
+
+/// Whether a `SymbolNode` is a Parser `sym` (not a `dsym`).
+pub fn Checker.symbol_is_sym(self_: Checker, self__cx: CheckerCx, s: prism.SymbolNode) -> bool {
+    if s.unescaped().is_empty() { return false }
+    let interpolating = (match s.opening_loc() { .Some(o) => o.as_slice().ends_with(b"\""), .None => false })
+    let (vb, ve) = range(s.content_loc())
+    rn.cops.style_string_literals.line_chunks(self__cx.src, vb, ve, interpolating).len() == 1
+}
+
+pub fn Checker.sym_value(self_: Checker, self__cx: CheckerCx, s: prism.SymbolNode) -> Vec<u8> {
+    let value = s.unescaped()
+    if self_.enc is rn.cops.style_string_literals.ValueEncoding.Transcoded(source) && !(rs.bytes.is_ascii(value)) {
+        ({
+            let l = s.content_loc()
+            let (cb, ce) = range(l)
+            if self__cx.src[cb..ce] == value { return std.bytes.of_str(source.text(cb, ce).clone()) }
+        })
+        return std.bytes.of_str(std.text.from_utf8_lossy(value).clone())
+    }
+    value.to_vec()
+}
+
+/// The value of a Parser `str` (or the `dstr` of a multi-line literal).
+pub fn Checker.str_value(self_: Checker, self__cx: CheckerCx, s: prism.StringNode) -> Vec<u8> {
+    let value = s.unescaped()
+    if self_.enc is rn.cops.style_string_literals.ValueEncoding.Transcoded(source) && !(rs.bytes.is_ascii(value)) {
+        let (cb, ce) = range(s.content_loc())
+        if self__cx.src[cb..ce] == value { return std.bytes.of_str(source.text(cb, ce).clone()) }
+        return std.bytes.of_str(std.text.from_utf8_lossy(value).clone())
+    }
+    value.to_vec()
+}
+
+pub fn Checker.inspect(self_: Checker, self__cx: CheckerCx, value: [u8]) -> Vec<u8> needs { std.sys.Env } {
+    match self_.enc {
+        rn.cops.style_string_literals.ValueEncoding.Binary => std.bytes.of_str(binary_inspect(value))
+        _ => std.bytes.of_str(utf8_inspect(value, utf8_external()))
+    }
+}
+
+/// `Range#source` as upstream's Ruby string holds it: UTF-8 (raw bytes
+/// in a binary source), CRLF as LF.
+pub fn Checker.text(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Vec<u8> {
+    match self_.enc {
+        rn.cops.style_string_literals.ValueEncoding.Binary => {
+            let raw = self__cx.src[begin..end]
+            let out = Vec.with_capacity(raw.len())
+            let i12_: u64 = 0
+            for x13_ in raw {
+                let (i, b) = (i12_, x13_)
+                i12_ += 1
+                if b == '\r' && rs.seq.get(raw, i + 1) == Option.Some('\n') { continue }
+                out.push(b)
+            }
+            out
+        }
+        _ => std.bytes.of_str(self__cx.file.source.text(begin, end).clone())
+    }
+}
+
+pub fn Checker.source(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Vec<u8> {
+    let (b, e) = range(node.location())
+    self_.text(self__cx, b, e)
+}
+
+/// The old walk's `visit_*` overrides, before they recursed.
+pub fn Checker.on_node(mut self_: Checker, self__cx: CheckerCx, n: prism.Node) needs { std.sys.Env } {
+    if n.as_call_node() is .Some(node) {
+        // `/re/ =~ x` with a static regexp literal is a `match_with_lvasgn`.
+        if node.name().as_slice() == b"=~" && node.call_operator_loc().is_none() && (match node.receiver() { .Some(r) => r.as_regular_expression_node().is_some(), .None => false }) { return }
+        let parens = match (node.opening_loc(), node.closing_loc()) {
+            (.Some(o), .Some(c)) if o.as_slice() == b"(" => { Option.Some((o.start(), c.end())) }
+            _ => Option<(u64, u64)>.None
+        }
+        self_.on_send(self__cx, Send { name: node.name().as_slice(), has_receiver: node.receiver().is_some(), args: rn.cops.util.parser_eq.parser_args(node.arguments(), node.block()), parens })
+    } else if n.as_index_operator_write_node() is .Some(node) {
+        self_.on_send(self__cx, Send { name: b"[]", has_receiver: node.receiver().is_some(), args: rn.cops.util.parser_eq.parser_args(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })), parens: Option<(u64, u64)>.None })
+    } else if n.as_index_or_write_node() is .Some(node) {
+        self_.on_send(self__cx, Send { name: b"[]", has_receiver: node.receiver().is_some(), args: rn.cops.util.parser_eq.parser_args(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })), parens: Option<(u64, u64)>.None })
+    } else if n.as_index_and_write_node() is .Some(node) {
+        self_.on_send(self__cx, Send { name: b"[]", has_receiver: node.receiver().is_some(), args: rn.cops.util.parser_eq.parser_args(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })), parens: Option<(u64, u64)>.None })
+    } else if n.as_index_target_node() is .Some(node) {
+        self_.on_send(self__cx, Send { name: b"[]=", has_receiver: true, args: rn.cops.util.parser_eq.parser_args(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })), parens: Option<(u64, u64)>.None })
+    }
+}
+
+/// `Integer#to_s` of a Prism integer (sign and little-endian `u32` digits).
+pub fn int_to_s(negative: bool, digits: [u32]) -> str {
+    let d: Vec<u32> = digits.to_vec()
+    while rs.seq.last(d) == Option.Some(0) { let _ = d.try_pop() }
+    if d.is_empty() { return "0".clone() }
+    let chunks: Vec<u64> = []
+    while !d.is_empty() {
+        let rem: u64 = 0
+        for i in 0..d.len() {
+            let at = d.len() - 1 - i
+            let cur = (rem << 32) | d[at].to_u64()
+            d[at] = (cur / 1_000_000_000).to_u32()
+            rem = cur % 1_000_000_000
+        }
+        chunks.push(rem)
+        while rs.seq.last(d) == Option.Some(0) { let _ = d.try_pop() }
+    }
+    let s: str = ""
+    if negative { s.push_scalar('-') }
+    s.push("${rs.opt.unwrap(chunks.try_pop())}")
+    for i in 0..chunks.len() {
+        s.push(rs.fmt(chunks[chunks.len() - 1 - i], "09"))
+    }
+    s
+}
+
+/// Whether Ruby's `Encoding.default_external` is UTF-8 (otherwise
+/// US-ASCII); a private copy of `Style/StringLiterals`' helper.
+pub fn utf8_external() -> bool needs { std.sys.Env } {
+    ({
+        match (rn.source.encodings.Encoding.find("external")) {
+            .Ok(.Some(e)) if (e.name == "UTF-8") => true
+            _ => false
+        }
+    })
+}
+
+/// Whether `String#inspect` prints the character as is.
+pub fn printable(c: u32, utf8_external: bool) -> bool {
+    (utf8_external || rs.char.is_ascii(c)) && rn.unicode.is_print(c)
+}
+
+/// Where the method named `name` is in `methods`.
+pub fn method_index(methods: [(Vec<u8>, Vec<u8>)], name: [u8]) -> Option<u64> {
+    for i in 0..methods.len() {
+        if methods[i].0 == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Ruby's `String#inspect` for a UTF-8 string, invalid bytes as `\xNN`.
+pub fn utf8_inspect(s: [u8], utf8_external: bool) -> str {
+    let out = std.text.with_capacity(s.len() + 2)
+    out.push_scalar('"')
+    for chunk in rs.bytes.utf8_chunks(s) {
+        let chars: Vec<u32> = []
+        for c in rs.text.chars(chunk.valid) { chars.push(c) }
+        for i in 0..chars.len() {
+            let c = chars[i]
+            let interpolates = c == '#' && i + 1 < chars.len() && (chars[i + 1] == '{' || chars[i + 1] == '$' || chars[i + 1] == '@')
+            match c {
+                '"' => out.push("\\\"")
+                '\\' => out.push("\\\\")
+                '#' if interpolates => out.push("\\#")
+                '\n' => out.push("\\n")
+                '\t' => out.push("\\t")
+                '\r' => out.push("\\r")
+                '\x0c' => out.push("\\f")
+                '\x0b' => out.push("\\v")
+                '\x08' => out.push("\\b")
+                '\x07' => out.push("\\a")
+                '\x1b' => out.push("\\e")
+                c if printable(c, utf8_external) => out.push_scalar(c)
+                c if c > 0xffff => out.push("\\u{${rs.fmt(c.to_u64(), "X")}}")
+                c => out.push("\\u${rs.fmt(c.to_u64(), "04X")}")
+            }
+        }
+        for b in chunk.invalid { out.push("\\x${rs.fmt(b.to_u64(), "02X")}") }
+    }
+    out.push_scalar('"')
+    out
+}
+
+/// Ruby's `String#inspect` for an ASCII-8BIT string.
+pub fn binary_inspect(s: [u8]) -> str {
+    let out = std.text.with_capacity(s.len() + 2)
+    out.push_scalar('"')
+    let i28_: u64 = 0
+    for x29_ in s {
+        let (i, b) = (i28_, x29_)
+        i28_ += 1
+        match b {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '#' if match (rs.seq.get(s, i + 1)) {
+                .Some('{' | '$' | '@') => true
+                _ => false
+            } => out.push("\\#")
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            0x0c => out.push("\\f")
+            0x0b => out.push("\\v")
+            0x08 => out.push("\\b")
+            0x07 => out.push("\\a")
+            0x1b => out.push("\\e")
+            k27_ if (k27_ >= 0x20 && k27_ <= 0x7e) => out.push_scalar(b.to_u32())
+            _ => out.push("\\x${rs.fmt(b.to_u64(), "02X")}")
+        }
+    }
+    out.push_scalar('"')
+    out
+}
+
+/// `Symbol#inspect`.
+pub fn sym_inspect(name: [u8], binary: bool) -> str needs { std.sys.Env } {
+    if symname(name, binary) { ":${std.text.from_utf8_lossy(name)}" } else if binary { ":${binary_inspect(name)}" } else { ":${utf8_inspect(name, utf8_external())}" }
+}
+
+/// `rb_str_symname_p`: whether `Symbol#inspect` prints the name bare.
+pub fn symname(name: [u8], binary: bool) -> bool needs { std.sys.Env } {
+    let utf8 = utf8_external()
+    if rs.seq.contains(name, 0) { return false }
+    if binary {
+        if !({
+            let o31_ = true
+            for x30_ in name {
+                let b = x30_
+                if !((b >= 0x20 && b <= 0x7e)) {
+                    o31_ = false
+                    break
+                }
+            }
+            o31_
+        }) { return false }
+    } else {
+        let .Some(s) = rs.bytes.utf8(name) else { return false }
+        if !({
+            let o35_ = true
+            for x34_ in rs.text.chars(s) {
+                let c = x34_
+                if !(printable(c, utf8)) {
+                    o35_ = false
+                    break
+                }
+            }
+            o35_
+        }) { return false }
+    }
+    symname_type(name)
+}
+
+/// `rb_enc_symname_type(..., IDSET_ATTRSET_FOR_SYNTAX) != -1`.
+pub fn symname_type(name: [u8]) -> bool {
+    let .Some(first) = rs.seq.first(name) else { return false }
+    let (ty, start): (Id, u64) = match first {
+        '$' => {
+            if special_global_name(name[1..]) { return true }
+            (Id.Global, 1)
+        }
+        '@' => {
+            if symname_type_at(name, 1) == Option.Some('@') { (Id.Class, 2) } else { (Id.Instance, 1) }
+        }
+        '<' => {
+            let m = match (symname_type_at(name, 1), symname_type_at(name, 2)) {
+                (.Some('<'), _) => 2
+                (.Some('='), .Some('>')) => 3
+                (.Some('='), _) => 2
+                _ => 1
+            }
+            return m == name.len()
+        }
+        '>' => {
+            let m = if match (symname_type_at(name, 1)) {
+                .Some('>' | '=') => true
+                _ => false
+            } { 2 } else { 1 }
+            return m == name.len()
+        }
+        '=' => {
+            let m = match (symname_type_at(name, 1), symname_type_at(name, 2)) {
+                (.Some('~'), _) => 2
+                (.Some('='), .Some('=')) => 3
+                (.Some('='), _) => 2
+                _ => return false
+            }
+            return m == name.len()
+        }
+        '*' => {
+            let m = if symname_type_at(name, 1) == Option.Some('*') { 2 } else { 1 }
+            return m == name.len()
+        }
+        '+' | '-' => {
+            let m = if symname_type_at(name, 1) == Option.Some('@') { 2 } else { 1 }
+            return m == name.len()
+        }
+        '|' | '^' | '&' | '/' | '%' | '~' | '`' => return name.len() == 1
+        '[' if symname_type_at(name, 1) == Option.Some(']') => {
+            let m = if symname_type_at(name, 2) == Option.Some('=') { 3 } else { 2 }
+            return m == name.len()
+        }
+        '!' => {
+            if name.len() == 1 { return true }
+            return match (symname_type_at(name, 1)) {
+                .Some('=' | '~') => true
+                _ => false
+            } && name.len() == 2
+        }
+        _ => (Id.Local, 0)
+    }
+    let m = start
+    match symname_type_at(name, m) {
+        .Some(b) if b == '_' || rs.byte.is_ascii_alphabetic(b) || !rs.byte.is_ascii(b) => {}
+        _ => return false
+    }
+    while m < name.len() && symname_type_ident(name[m]) { m += 1 }
+    if m == name.len() { return true }
+    match name[m] {
+        '?' | '!' | '=' => ty == Id.Local && m + 1 == name.len()
+        _ => false
+    }
+}
+
+/// `is_special_global_name` on the name after `$`.
+pub fn special_global_name(rest: [u8]) -> bool {
+    let .Some(first) = rs.seq.first(rest) else { return false }
+    if rs.seq.contains(b"~*$?!@/\\;,.=:<>\"&`'+0", first) { return rest.len() == 1 }
+    if first == '-' {
+        let .Some(next) = rs.seq.get(rest, 1) else { return false }
+        if next == '_' || rs.byte.is_ascii_alphanumeric(next) { return rest.len() == 2 }
+        if !rs.byte.is_ascii(next) {
+            let len: u64 = match rs.bytes.utf8(rest[1..]) {
+                .Some(s) => ({
+                    let width: u64 = 1
+                    for c in rs.text.chars(s) {
+                        width = rs.char.len_utf8(c)
+                        break
+                    }
+                    width
+                })
+                .None => 1
+            }
+            return rest.len() == 1 + len
+        }
+        return rest.len() == 1
+    }
+    rs.byte.is_ascii_digit(first) && ({
+        let o40_ = true
+        for x39_ in rest {
+            let x41_ = x39_
+            if !(rs.byte.is_ascii_digit(x41_)) {
+                o40_ = false
+                break
+            }
+        }
+        o40_
+    })
+}
+
+@derive(Eq)
+pub enum Id {
+    Local
+    Global
+    Instance
+    Class
+}
+
+pub fn symname_type_at(name: [u8], i: u64) -> Option<u8> { rs.seq.get(name, i) }
+
+pub fn symname_type_ident(b: u8) -> bool { b == '_' || rs.byte.is_ascii_alphanumeric(b) || !rs.byte.is_ascii(b) }

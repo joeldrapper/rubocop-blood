@@ -1,0 +1,140 @@
+namespace rn.cops.layout_parameter_alignment
+
+pub const COP_NAME: str = "Layout/ParameterAlignment"
+
+pub const ALIGN_PARAMS_MSG: str = "Align the parameters of a method definition if they span more than one line."
+
+pub const FIXED_INDENT_MSG: str = "Use one level of indentation for parameters following the first line of a multi-line method definition."
+
+@derive(Copy)
+pub struct ParameterAlignment {
+
+}
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutParameterAlignment), notes: "0 diffs incl. -a/-A: spec corpus (g01-g05), 5 default repos, edge + 2.4k generated defs; both styles, IndentationWidth (cop 4, Layout/IndentationWidth 3), tabs (~34k offenses); reproduces upstream's `display_column` NoMethodError on defs in interpolations after a heredoc `__END__` line" }
+
+@derive(Copy)
+pub struct Settings {
+    /// `fixed_indentation?`.
+    fixed: bool
+    /// `configured_indentation_width`.
+    width: i64
+    indentation: rn.cops.util.alignment_corrector.Indentation
+}
+
+pub fn ParameterAlignment.name(self_: ParameterAlignment) -> str from {} { COP_NAME }
+
+pub fn ParameterAlignment.configure(self_: ParameterAlignment, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `cop_config['EnforcedStyle'] == 'with_fixed_indentation'`: any
+    // other value is `with_first_parameter`.
+    let fixed = match (cop_config.get("EnforcedStyle")) {
+        .Some(rn.config.value.Value.Str(s)) if (s == "with_fixed_indentation") => true
+        _ => false
+    }
+    // Only `base_column` reads the width, and only for the fixed style.
+    let width = if fixed {
+        (match rn.cops.mixins.alignment.configured_indentation_width(cop_config, config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    } else { 0 }
+    .Ok(rn.cops.ConfiguredCop.LayoutParameterAlignmentSettings(Box.new(Settings { fixed, width, indentation: rn.cops.util.alignment_corrector.Indentation { using_tabs: rn.cops.mixins.alignment.using_tabs(config), width: 2 } })))
+}
+
+pub fn ParameterAlignment.native_autocorrect(self_: ParameterAlignment) -> bool { true }
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let (v, v_cx) = (Checker { strings: rn.cops.util.alignment_corrector.StringRanges.new(file.source.raw, file.parse), lines_len: rn.cops.util.processed_lines_len(file), offenses: [], seen: Set.new() }, CheckerCx { cfg: self_, file })
+    for (_, node) in file.nodes().of(prism.Kind.DefNode) { v.on_def(v_cx, rs.opt.unwrap(node.as_def_node())) }
+    v.offenses
+}
+
+/// Parser's `args` children of a def's parameters, in source order.
+pub fn arguments(params: prism.ParametersNode) -> Vec<(u64, u64)> {
+    let nodes: Vec<prism.Node> = ({
+        let o2_: Vec<prism.Node> = []
+        for x1_ in params.requireds().iter() { o2_.push(x1_) }
+        o2_
+    })
+    rs.seq.extend(mut nodes, params.optionals().iter())
+    rs.seq.extend_opt(mut nodes, params.rest())
+    rs.seq.extend(mut nodes, params.posts().iter())
+    rs.seq.extend(mut nodes, params.keywords().iter())
+    rs.seq.extend_opt(mut nodes, params.keyword_rest())
+    rs.seq.extend_opt(mut nodes, params.block())
+    let ranges: Vec<(u64, u64)> = ({
+        let o4_: Vec<(u64, u64)> = []
+        for x5_ in nodes {
+            let x3_ = rn.cops.util.alignment_corrector.node_range(x5_)
+            o4_.push(x3_)
+        }
+        o4_
+    })
+    rs.seq.sort_unstable(mut ranges)
+    ranges
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Settings
+    file: view rn.cops.FileContext
+}
+
+pub struct Checker {
+    strings: rn.cops.util.alignment_corrector.StringRanges
+    /// `processed_source.lines.size` (see [`processed_lines_len`]).
+    lines_len: u64
+    /// `@current_offenses`.
+    offenses: Vec<rn.offense.Offense>
+    /// `current_offense_locations`.
+    seen: Set<(u64, u64)>
+}
+
+/// `on_def` / `on_defs`.
+pub fn Checker.on_def(mut self_: Checker, self__cx: CheckerCx, node: prism.DefNode) needs { rn.cops.Report, std.sys.Env } {
+    let .Some(params) = node.parameters() else { return }
+    let args = arguments(params)
+    if args.len() < 2 { return }
+    let checked = (match self_.base_column(self__cx, node, args[0].0) { .Ok(base) => self_.check_alignment(self__cx, args, base), .Err(v6_) => Result<(), rn.cops.mixins.alignment.Raised>.Err(v6_) })
+    if checked.is_err() {
+        rn.cops.mixins.alignment.raise_display_column_error(self__cx.file, COP_NAME, node.location().start())
+    }
+}
+
+/// `base_column`: one indentation width past the indentation of the
+/// `def` keyword's line (`target_method_lineno`), or the display column
+/// of the first parameter.
+/// The keyword's line is read from the buffer, never past
+/// `processed_source.lines`.
+pub fn Checker.base_column(self_: Checker, self__cx: CheckerCx, node: prism.DefNode, first: u64) -> Result<i64, rn.cops.mixins.alignment.Raised> needs { std.sys.Env } {
+    let src = self__cx.file.source
+    if self__cx.cfg.fixed {
+        let keyword = node.def_keyword_loc().start()
+        .Ok(rn.cops.mixins.alignment.line_indentation(src, keyword).to_i64() + self__cx.cfg.width)
+    } else {
+        .Ok((match rn.cops.mixins.alignment.checked_display_column(src, self_.lines_len, first) { .Ok(t7_) => t7_, .Err(e_) => return .Err(e_) }).to_i64())
+    }
+}
+
+/// `check_alignment` with `each_bad_alignment`.
+pub fn Checker.check_alignment(mut self_: Checker, self__cx: CheckerCx, items: [(u64, u64)], base: i64) -> Result<(), rn.cops.mixins.alignment.Raised> needs { std.sys.Env } {
+    let src = self__cx.file.source
+    let lines_len = self_.lines_len
+    rn.cops.mixins.alignment.try_each_bad_alignment(src, lines_len, items, base, { begin, end, delta => ({ self_.register(self__cx, begin, end, delta) }) })
+}
+
+/// `check_alignment`'s `@current_offenses` test, then `register_offense`
+/// with `autocorrect` (`AlignmentCorrector.correct`, or nothing for a
+/// parameter inside an earlier offense).
+pub fn Checker.register(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, delta: i64) {
+    let within_earlier = self_.offenses.any({ o => begin >= o.begin && end <= o.end })
+    if !self_.seen.insert((begin, end)) { return }
+    let edits: Vec<rn.offense.Edit> = []
+    let corrector: Option<rn.corrector.Corrector> = .None
+    if !within_earlier {
+        let src = self__cx.file.source.raw
+        edits = rn.cops.util.alignment_corrector.correct(src, self_.strings, begin, end, delta, false, self__cx.cfg.indentation)
+        corrector = rn.cops.util.alignment_corrector.corrector(src, { c => ({
+            rn.cops.util.alignment_corrector.correct_into(mut c, src, self_.strings, begin, end, delta, false, self__cx.cfg.indentation)
+        }) })
+    }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: if self__cx.cfg.fixed { FIXED_INDENT_MSG } else { ALIGN_PARAMS_MSG }.clone(), begin, end, correctable: !edits.is_empty(), edits, corrector, ..rn.offense.Offense.default() })
+}

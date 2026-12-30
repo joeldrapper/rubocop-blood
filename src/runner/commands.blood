@@ -1,0 +1,354 @@
+/// The CLI's commands besides inspection: exiting options (`-v`, `-V`,
+/// `--list-enabled-cops-for`), `--init`, the pending-cops notice and the
+/// extension suggestions printed after a run.
+namespace rn.runner.commands
+
+/// The Ruby side upstream runs on, as pinned in `DECISIONS.md`. `-V` would
+/// otherwise need a Ruby process.
+pub fn pinned_runtime() -> rn.cli.version.RubyRuntime {
+    rn.cli.version.RubyRuntime {
+        parser_version: "3.3.14.0",
+        prism_version: "2.1.0",
+        rubocop_ast_version: "1.53.0",
+        ruby_engine: "ruby",
+        ruby_version: "3.3.6",
+        ruby_platform: "x86_64-linux",
+    }
+}
+
+/// `RuboCop::Version.verbose` for the working directory's config, `pwd` (a
+/// configuration of `store`).
+pub fn verbose_version(mut store: rn.config.loader.ConfigStore, pwd: rn.config.loader.ConfigId) -> str needs { std.sys.Fs } {
+    let cwd = store.options().cwd.clone()
+    let path = store.config_path_for(cwd)
+    let project_engine = parser_engine_of(path)
+    let pwd_config = store.config(pwd)
+    let ctx = rn.cli.version.VersionContext { target_ruby_version: pwd_config.target_ruby_version(), parser_engine: move project_engine }
+    rn.cli.version.verbose(pinned_runtime(), ctx)
+}
+
+/// `AllCops: ParserEngine` as the config file at `path` itself writes it.
+priv fn parser_engine_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_os(rn.rstring.fs_path(path)) else { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else { return .None }
+    let in_all_cops = false
+    for line in rs.text.lines(text) {
+        if !in_all_cops {
+            in_all_cops = line.starts_with("AllCops:")
+            continue
+        }
+        if !line.starts_with(" ") && !line.is_empty() { break }
+        let entry = rs.text.trim_start(line)
+        if entry.starts_with("ParserEngine:") {
+            let value = rs.text.trim_start_matches(entry, "ParserEngine:")
+            return .Some(rs.text.trim(value).to_owned())
+        }
+    }
+    .None
+}
+
+/// `CLI::Command::ListEnabledCopsFor`.
+pub fn list_enabled_cops_for(config: rn.config.config.Config) -> str {
+    let by_dept: Map<str, Vec<str>> = Map.new()
+    for name in config.registry_names() {
+        let .Some(slash) = rs.text.rfind(name, "/") else { continue }
+        let dept: str = name[..slash].clone()
+        if !by_dept.contains(dept) {
+            let none: Vec<str> = []
+            by_dept.insert(dept.clone(), move none)
+        }
+        if config.cop_enabled_in_config(name) {
+            by_dept.modify(dept, { mut cops => cops.push(name.clone()) })
+        }
+    }
+    let departments: Vec<str> = []
+    for dept in by_dept.keys_view() { departments.push(dept.clone()) }
+    departments.sort()
+    let out = ""
+    for dept in departments {
+        let cops = by_dept.get_cloned(dept) ?? []
+        cops.sort()
+        // `puts []` prints an empty line.
+        if cops.is_empty() { out.push("\n") }
+        for cop in cops {
+            out.push(cop)
+            out.push("\n")
+        }
+    }
+    move out
+}
+
+priv const DOTFILE: str = ".rubocop.yml"
+
+priv const DOTFILE_TEXT: str = "# The behavior of RuboCop can be controlled via the .rubocop.yml
+# configuration file. It makes it possible to enable/disable
+# certain cops (checks) and to alter their behavior if they accept
+# any parameters. The file can be placed either in your home
+# directory or in some project directory.
+#
+# RuboCop will start looking for the configuration file in the directory
+# where the inspected file is and continue its way up to the root directory.
+#
+# See https://docs.rubocop.org/rubocop/configuration
+"
+
+/// `CLI::Command::InitDotfile`: (stdout, stderr, status).
+pub fn init_dotfile(cwd: str, color: bool) -> (str, str, i32) needs { std.sys.Fs } {
+    let path = rn.config.pathutil.join(cwd, DOTFILE)
+    let shown = std.text.from_utf8_lossy(rn.rstring.fs_bytes(path))
+    if rn.config.context.exists(path) {
+        let painted = red(color, "${DOTFILE} already exists at ${shown}")
+        return ("", "${painted}\n", 2)
+    }
+    let bytes: Vec<u8> = []
+    bytes.push_str(DOTFILE_TEXT)
+    match try std.sys.Fs.write_os(rn.rstring.fs_path(path), bytes) {
+        .Ok(_) => ("Writing new ${DOTFILE} to ${shown}\n", "", 0)
+        .Err(e) => {
+            let reason = rn.config.helper.reason(e.kind)
+            ("", "${reason}\n", 2)
+        }
+    }
+}
+
+pub fn red(color: bool, s: str) -> str { rn.cli.paint_red(color, s) }
+
+pub fn yellow(color: bool, s: str) -> str { rn.cli.paint_yellow(color, s) }
+
+priv const PENDING_BANNER: str = "The following cops were added to RuboCop, but are not configured. Please set Enabled to either `true` or `false` in your `.rubocop.yml` file.
+
+Please also note that you can opt-in to new cops by default by adding this to your config:
+  AllCops:
+    NewCops: enable
+"
+
+/// `PendingCopsReporter.warn_if_needed`: the text for stderr.
+pub fn pending_cops_notice(opts: rn.cli.options.Options, config: rn.config.config.Config, color: bool) -> str needs { rx.Cache } {
+    if opts.disable_pending_cops || opts.enable_pending_cops { return "" }
+    let candidates = config.pending_cops()
+    if candidates.is_empty() { return "" }
+    let names = config.registry_names()
+    let qualified = QualifiedCops.new(names)
+    let pending: Vec<str> = []
+    for cop in candidates {
+        if qualified.qualified(cop) { pending.push(cop.clone()) }
+    }
+    if pending.is_empty() { return "" }
+    let out = ""
+    warn(mut out, yellow(color, PENDING_BANNER))
+    for cop in pending {
+        let version = version_added(config, cop)
+        warn(mut out, yellow(color, "${cop}: # new in ${version}"))
+        warn(mut out, yellow(color, "  Enabled: true"))
+    }
+    warn(mut out, yellow(color, "For more information: https://docs.rubocop.org/rubocop/versioning.html"))
+    move out
+}
+
+priv fn version_added(config: rn.config.config.Config, cop: str) -> str {
+    if config.get(cop) is .Some(section) && section.get("VersionAdded") is .Some(value) && value.truthy() {
+        return value.to_s()
+    }
+    "N/A"
+}
+
+/// `Registry.qualified_cop?` over the registry's names: a registered name
+/// that qualifies to itself. `qualify_badge(badge).first == badge`: the
+/// first department (in registry order) that has a cop of this base name
+/// is the cop's own.
+priv struct QualifiedCops {
+    names: Set<str>
+    /// Each base name's first department, in registry order of departments.
+    first_dept: Map<str, str>
+}
+
+priv fn QualifiedCops.new(names: [str]) -> QualifiedCops {
+    // Departments in the order the registry first has them.
+    let departments: Vec<str> = []
+    let rank: Map<str, u64> = Map.new()
+    for n in names {
+        let .Some(slash) = rs.text.rfind(n, "/") else { continue }
+        let dept: str = n[..slash].clone()
+        if !rank.contains(dept) {
+            rank.insert(dept.clone(), departments.len())
+            departments.push(move dept)
+        }
+    }
+    let all: Set<str> = Set.new()
+    let first_dept: Map<str, str> = Map.new()
+    for n in names {
+        all.insert(n.clone())
+        let .Some(slash) = rs.text.rfind(n, "/") else { continue }
+        let dept: str = n[..slash].clone()
+        let base: str = n[slash + 1..].clone()
+        let earlier = true
+        if first_dept.get_view(base) is .Some(seen) { earlier = (rank.lookup(dept) ?? 0) < (rank.lookup(seen.to_owned()) ?? 0) }
+        if earlier { first_dept.insert(move base, move dept) }
+    }
+    QualifiedCops { names: move all, first_dept: move first_dept }
+}
+
+priv fn QualifiedCops.qualified(self_: QualifiedCops, name: str) -> bool {
+    let .Some(slash) = rs.text.rfind(name, "/") else { return false }
+    if !self_.names.contains(name) { return false }
+    let dept: str = name[..slash].clone()
+    let base: str = name[slash + 1..].clone()
+    match self_.first_dept.get_view(base) {
+        .Some(first) => first.to_owned() == dept
+        .None => false
+    }
+}
+
+/// Ruby's `warn`: adds a newline unless the text ends with one.
+priv fn warn(mut out: str, s: str) {
+    out.push(s)
+    if !s.ends_with("\n") { out.push("\n") }
+}
+
+/// `CLI::Command::SuggestExtensions`: the text for stdout. `pwd` is the
+/// working directory's configuration, of `store`.
+pub fn suggest_extensions(opts: rn.cli.options.Options, mut store: rn.config.loader.ConfigStore, pwd: rn.config.loader.ConfigId) -> str needs { rn.config.context.Output, rn.config.helper.Ruby, rn.config.libyaml.C, prism.C, rx.Cache, std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_bytes("CI").is_some() || opts.only.is_some() || opts.debug || opts.list_target_files || opts.out.is_some() || opts.stdin.is_some() {
+        return ""
+    }
+    let current = ""
+    match opts.format {
+        .Some(f) => { current = f.clone() }
+        .None => {
+            let config = store.config(pwd)
+            current = "p"
+            if config.all_cops("DefaultFormatter") is .Some(value) && value.truthy() { current = value.to_s() }
+        }
+    }
+    if !(current == "p" || current == "progress" || current == "fu" || current == "fuubar" || current == "pa" || current == "pacman") {
+        return ""
+    }
+    let cwd = store.options().cwd.clone()
+    let .Some(lock) = default_lockfile(cwd) else { return "" }
+    let .Ok(bytes) = try std.sys.Fs.read_os(rn.rstring.fs_path(lock)) else { return "" }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else { return "" }
+    let (deps, gems) = lockfile_dependencies(text)
+    if deps.is_empty() { return "" }
+
+    // `SuggestExtensions: true` stands for the default configuration's map.
+    let use_default = false
+    let setting: rn.config.value.Value = .Nil
+    {
+        let config = store.config(pwd)
+        if config.all_cops("SuggestExtensions") is .Some(value) {
+            if value is .Bool(b) {
+                use_default = b
+            } else {
+                setting = value.to_owned()
+            }
+        }
+    }
+    if use_default {
+        if store.default_config() is .Ok(id) {
+            let config = store.config(id)
+            if config.all_cops("SuggestExtensions") is .Some(value) { setting = value.to_owned() }
+        }
+    }
+    let all: Vec<str> = []
+    if setting is .Hash(h) {
+        h.for_each({ extension, names =>
+            for gem in names.to_array() {
+                if deps.contains(gem.to_s()) {
+                    all.push(extension.to_s())
+                    break
+                }
+            }
+        })
+    }
+
+    // Upstream: loaded plugins' names plus loaded features.
+    let loaded: Vec<str> = []
+    {
+        let config = store.config(pwd)
+        for name in config.plugins() { loaded.push(name.clone()) }
+        for name in config.requires_() { loaded.push(name.clone()) }
+    }
+    let not_installed: Vec<str> = []
+    let not_loaded: Vec<str> = []
+    for extension in all {
+        if !gems.contains(extension) {
+            not_installed.push(extension.clone())
+        } else if !loaded.contains(extension) {
+            not_loaded.push(extension.clone())
+        }
+    }
+    if not_installed.is_empty() && not_loaded.is_empty() { return "" }
+    let out = ""
+    if !not_installed.is_empty() {
+        not_installed.sort()
+        out.push("\nTip: Based on detected gems, the following RuboCop extension libraries might be helpful:\n")
+        for e in not_installed { out.push("  * ${e} (https://rubygems.org/gems/${e})\n") }
+    }
+    if !not_loaded.is_empty() {
+        not_loaded.sort()
+        out.push("\nThe following RuboCop extension libraries are installed but not loaded in config:\n")
+        for e in not_loaded { out.push("  * ${e}\n") }
+    }
+    out.push("\nYou can opt out of this message by adding the following to your config (see https://docs.rubocop.org/rubocop/plugins.html#plugin-suggestions for more options):\n  AllCops:\n    SuggestExtensions: false\n")
+    if opts.display_time { out.push("\n") }
+    move out
+}
+
+/// `Bundler.default_lockfile`: the lockfile of the Gemfile Bundler finds
+/// (`$$BUNDLE_GEMFILE`, else `Gemfile` or `gems.rb` upwards from `cwd`).
+priv fn default_lockfile(cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let gemfile = ""
+    if std.sys.Env.var_bytes("BUNDLE_GEMFILE") is .Some(value) && !value.is_empty() {
+        let named = rn.rstring.os_text(value.view_of())
+        gemfile = if named.starts_with("/") { move named } else { rn.config.pathutil.join(cwd, named) }
+    } else {
+        let dir = cwd.clone()
+        loop {
+            for name in ["Gemfile", "gems.rb"] {
+                let p = rn.config.pathutil.join(dir, name)
+                if rn.config.context.is_file(p) {
+                    gemfile = move p
+                    break
+                }
+            }
+            if !gemfile.is_empty() || dir == "/" || dir == "." { break }
+            dir = rn.config.pathutil.dirname(dir)
+        }
+        if gemfile.is_empty() { return .None }
+    }
+    let name = rn.config.pathutil.basename(gemfile)
+    if name.is_empty() || name == "/" || name == ".." { return .None }
+    let locked = if name == "gems.rb" { "gems.locked" } else { "${name}.lock" }
+    let lock = rn.config.pathutil.join(rn.config.pathutil.dirname(gemfile), locked)
+    if rn.config.context.exists(lock) { .Some(move lock) } else { .None }
+}
+
+/// `Lockfile#dependencies` (the `DEPENDENCIES` section) and `Lockfile#gems`
+/// (those plus every locked spec's dependencies), by name.
+priv fn lockfile_dependencies(text: str) -> (Vec<str>, Vec<str>) {
+    let deps: Vec<str> = []
+    let gems: Vec<str> = []
+    let section = ""
+    for raw in rs.text.lines(text) {
+        if !raw.starts_with(" ") {
+            section = rs.text.trim(raw).to_owned()
+            continue
+        }
+        let indent = raw.len() - rs.text.trim_start(raw).len()
+        let entry: str = rs.text.trim(raw).to_owned()
+        let end = entry.len()
+        if rs.text.find(entry, " ") is .Some(at) { end = at }
+        if rs.text.find(entry, "!") is .Some(at) && at < end { end = at }
+        let name: str = entry[..end].clone()
+        if name.is_empty() { continue }
+        match section {
+            "DEPENDENCIES" if indent == 2 => {
+                deps.push(name.clone())
+                gems.push(move name)
+            }
+            "GEM" | "GIT" | "PATH" | "PLUGIN SOURCE" if indent == 6 => gems.push(move name)
+            _ => {}
+        }
+    }
+    (move deps, move gems)
+}

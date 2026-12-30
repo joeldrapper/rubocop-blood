@@ -1,0 +1,252 @@
+namespace rn.cops.style_combinable_defined
+
+pub const COP_NAME: str = "Style/CombinableDefined"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleCombinableDefined), status: rn.cops.Status.Verified, notes: "zero diffs: spec corpus, 5 repos src/default, full rubocop spec suite, -a/-A on the repos and the mini corpus (cop has no options); adversarial inputs on the Parser (Ruby 2.7) and Prism (Ruby 3.4) paths, offenses, -a/-A output and cop errors (CRLF, Latin-1, Shift_JIS, binary, heredocs, `&.`, `::`, `self::`, block/numblock/itblock and block-pass arguments, nested parenthesized `and`s, disable directives); quirks reproduced: the operator scan matches `and` inside comments and words, a left operand equal to the right one is removed as a right operand (wrapping around the file, `IndexError` cop error)" }
+
+pub const MSG: str = "Combine nested `defined?` calls."
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct CombinableDefined {
+
+}
+
+pub fn CombinableDefined.name(self_: CombinableDefined) -> str from {} { COP_NAME }
+
+pub fn CombinableDefined.configure(self_: CombinableDefined, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // No parameters; `Severity` and `AutoCorrect` are the runner's.
+    .Ok(rn.cops.ConfiguredCop.StyleCombinableDefined(Box.new(Configured {})))
+}
+
+pub fn CombinableDefined.native_autocorrect(self_: CombinableDefined) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let enc = file.source.encoding()
+    let buffer = file.source.buffer_source()
+    // An empty map stands for none (a real one has an entry for the end).
+    let (text, map): (Vec<u8>, Vec<u32>) = match move buffer {
+        .Some((b, m)) => (b, m)
+        .None => ([], [])
+    }
+    let source: [u8] = if map.is_empty() { file.source.raw[..] } else { text[..] }
+    let (v, v_cx) = (Checker { binary: enc.is_binary(), eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: file.config.parser_engine() == "parser_whitequark", stale_heredoc_hash: false, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, offenses: [] }, CheckerCx { file, buffer: source, map: map[..] })
+    for (_, node) in file.nodes().of(prism.Kind.AndNode) { v.on_and(v_cx, rs.opt.unwrap(node.as_and_node())) }
+    v.offenses
+}
+
+/// One `defined?` term: the node and the last child of the `and` it is an
+/// operand of.
+@derive(Copy)
+pub struct Term {
+    defined: prism.Node
+    parent_last: prism.Node
+}
+
+/// `terms(node)`: the non-`and` operands of `node` and of every `and`
+/// below it, in pre-order.
+pub struct Terms {
+    terms: Vec<Term>
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Terms.visit(mut self_: Terms, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn Terms.visit_direct(mut self_: Terms, node: prism.Node) {
+    match node.kind() {
+        .AndNode => self_.visit_and_node(rs.opt.unwrap(node.as_and_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Terms.visit_below(mut self_: Terms, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Terms.visit_and_node(mut self_: Terms, node: prism.AndNode) {
+    // Pre-order: each operand, then what is below it.
+    for left in [true, false] {
+        let child = if left { node.left() } else { node.right() }
+        if child.as_and_node().is_none() {
+            self_.terms.push(Term { defined: if left { node.left() } else { node.right() }, parent_last: node.right() })
+        }
+        self_.visit(child)
+    }
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+    /// `buffer.source` (UTF-8, CRLF as LF).
+    buffer: [u8]
+    /// Raw offset of each byte of `buffer` (and its end); empty when `buffer`
+    /// is `raw`.
+    map: [u32]
+}
+
+pub struct Checker {
+    /// Ruby indexes the buffer by byte (ASCII-8BIT) rather than by character.
+    binary: bool
+    eq: rn.cops.util.parser_eq.ParserEq
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Where the correction of an offense ended up.
+pub enum Removal {
+    /// Raw byte range to remove.
+    Range(u64, u64)
+    /// `IndexError` from `check_range_validity`, with its message.
+    IndexError(str)
+}
+
+pub fn Checker.on_and(mut self_: Checker, self__cx: CheckerCx, node: prism.AndNode) needs { rn.cops.Report, std.sys.Env } {
+    let t = Terms { terms: [] }
+    t.visit_and_node(node)
+    if !t.terms.all({ t => t.defined.as_defined_node().is_some() }) { return }
+    // `defined_calls`: (the call's Parser form, its term's index).
+    let calls: Vec<(prism.Node, u64)> = []
+    for i in 0..t.terms.len() {
+        let .Some(defined) = t.terms[i].defined.as_defined_node() else { continue }
+        let subject = defined.value()
+        let call = subject.as_constant_read_node().is_some() || subject.as_constant_path_node().is_some() || (match subject.as_call_node() { .Some(c) => rn.cops.util.shapes.literal_block(c).is_none(), .None => false })
+        if call { calls.push((subject, i)) }
+    }
+    // `namespaces`.
+    let namespaces: Vec<Vec<u8>> = []
+    for i in 0..calls.len() {
+        let (call, _) = calls[i]
+        if call.as_constant_path_node() is .Some(c) {
+            namespaces.push(match c.parent() {
+                .Some(p) => self_.eq.sexp(p)
+                .None => b"(cbase)".to_vec()
+            })
+        } else if call.as_call_node() is .Some(c) && c.receiver() is .Some(r) {
+            namespaces.push(self_.eq.sexp(r))
+        }
+    }
+    let found = Option<u64>.None
+    for i in 0..calls.len() {
+        let (call, term) = calls[i]
+        if rs.bytes.among(namespaces, self_.eq.sexp(call)) {
+            found = .Some(term)
+            break
+        }
+    }
+    let .Some(found) = found else { return }
+    let term = t.terms[found]
+    let loc = node.location()
+    let (begin, end) = (loc.start(), loc.end())
+    let offense = rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, ..rn.offense.Offense.default() }
+    match self_.removal(self__cx, term) {
+        Removal.Range(b, e) => {
+            offense.correctable = true
+            offense.edits = [(rn.offense.Edit { begin: b, end: e, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })]
+        }
+        Removal.IndexError(message) => {
+            if self__cx.file.enabled_lines(COP_NAME, begin, end) {
+                let (line, column) = self__cx.file.source.line_index().line_col(begin)
+                self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "IndexError", message })
+                return
+            }
+        }
+    }
+    self_.offenses.push(move offense)
+}
+
+/// Buffer offset of a raw offset.
+pub fn Checker.to_buffer(self_: Checker, self__cx: CheckerCx, raw: u64) -> u64 {
+    let m = self__cx.map
+    if m.is_empty() { return raw }
+    rs.seq.partition_point(m, { r => (r.to_u64()) < raw })
+}
+
+pub fn Checker.to_raw(self_: Checker, self__cx: CheckerCx, buf: u64) -> u64 {
+    if self__cx.map.is_empty() { buf } else { self__cx.map[buf].to_u64() }
+}
+
+/// Ruby's character offset of a buffer byte offset.
+pub fn Checker.chars(self_: Checker, self__cx: CheckerCx, buf: u64) -> u64 {
+    if self_.binary { buf } else {
+        let n: u64 = 0
+        for b in self__cx.buffer[..buf] {
+            if (b & 0xC0) != 0x80 { n += 1 }
+        }
+        n
+    }
+}
+
+/// The start of the character before buffer offset `buf` (> 0).
+pub fn Checker.prev_char(self_: Checker, self__cx: CheckerCx, buf: u64) -> u64 {
+    let p = buf - 1
+    if !self_.binary {
+        while p > 0 && (self__cx.buffer[p] & 0xC0) == 0x80 { p -= 1 }
+    }
+    p
+}
+
+/// `remove_term`: the range `lhs_range_to_remove` or
+/// `rhs_range_to_remove` gives, after `range_with_surrounding_space`.
+pub fn Checker.removal(self_: Checker, self__cx: CheckerCx, term: Term) -> Removal needs { std.sys.Env } {
+    let src = self__cx.buffer
+    let loc = term.defined.location()
+    let tb = self_.to_buffer(self__cx, loc.start())
+    let te = self_.to_buffer(self__cx, loc.end())
+    let last = self_.eq.sexp(term.defined) == self_.eq.sexp(term.parent_last)
+    let begin = if last {
+        // `pos -= 1 until source[pos, 3].start_with?(*OPERATORS)`.
+        match last_operator(src, tb + 1) {
+            .Some(p) if p > 0 => Result<u64, i64>.Ok(self_.prev_char(self__cx, p))
+            .Some(_) => Result<u64, i64>.Err(-1)
+            .None => {
+                // Negative positions count from the end of the source.
+                let .Some(p) = last_operator(src, src.len()) else {
+                    // `nil.start_with?` (the and's operator is always
+                    // there, so this cannot happen).
+                    return Removal.Range(loc.start(), loc.start())
+                }
+                let from_end = self_.chars(self__cx, src.len()) - self_.chars(self__cx, p)
+                Result<u64, i64>.Err(-(from_end.to_i64()) - 1)
+            }
+        }
+    } else { Result<u64, i64>.Ok(tb) }
+    let end = if last { te } else {
+        // `pos += 1 until source[..pos].end_with?(*OPERATORS)`.
+        let pos = te
+        while pos < src.len() && !(src[..=pos].ends_with(b"&&") || src[..=pos].ends_with(b"and")) { pos += 1 }
+        std.num.min((pos + 1), src.len())
+    }
+    while match (rs.seq.get(src, end)) {
+        .Some(' ' | '\t') => true
+        _ => false
+    } { end += 1 }
+    match begin {
+        .Ok(b) => Removal.Range(self_.to_raw(self__cx, b), self_.to_raw(self__cx, end))
+        .Err(b) => Removal.IndexError("The range ${b}...${self_.chars(self__cx, end)} is outside the bounds of the source")
+    }
+}
+
+/// The last position before `until` where an operator starts.
+pub fn last_operator(src: [u8], until: u64) -> Option<u64> {
+    let p = until
+    while p > 0 {
+        p -= 1
+        if removal_is_op(src[p..]) { return .Some(p) }
+    }
+    .None
+}
+
+pub fn removal_is_op(s: [u8]) -> bool { s.starts_with(b"&&") || s.starts_with(b"and") }

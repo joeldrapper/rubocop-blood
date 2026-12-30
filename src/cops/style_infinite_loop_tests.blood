@@ -1,0 +1,93 @@
+namespace rn.cops.style_infinite_loop
+
+/// Cop errors aren't what these tests look at.
+priv layer Silent: rn.cops.Report {
+    fn error(move e: rn.cops.CopError) {}
+    fn error_at_end(move e: rn.cops.CopError) {}
+    fn correction(move c: rn.cops.CorrectionOnly) {}
+    fn drain() -> (Vec<rn.cops.CopError>, Vec<rn.cops.CorrectionOnly>) { (Vec.new(), Vec.new()) }
+    fn force_abort() -> Option<Option<u64>> { .None }
+    fn set_force_abort(at: Option<u64>) {}
+    fn next_file() {}
+}
+
+priv fn run(src: str) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env, rn.cops.Report } { run_with(src, true) }
+
+priv fn run_with(src: str, fold_signed_numeric: bool) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env, rn.cops.Report } {
+    let result = prism.parse_latest(src)
+    assert (result.errors().is_empty())
+    let file = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let cfg = Configured { width: 2, safe: false }
+    let loops = find_loops(file, rn.cops.nodes.NodeIndex.build(result.node()), cfg, fold_signed_numeric)
+    let offs: Vec<rn.offense.Offense> = if loops.is_empty() { [] } else {
+        let tree = rn.cops.mixins.variable_force.Tree.new(result, std.bytes.of_str(src), false)
+        check(file, move loops, tree, Option<view rn.cops.FileContext>.None)
+    }
+    rn.offense.sort(mut offs)
+    offs
+}
+
+priv fn corrected(src: str) -> str needs { prism.C, std.sys.Env, rn.cops.Report } {
+    let out = std.bytes.of_str(src)
+    let edits: Vec<rn.offense.Edit> = ({
+        let o1_: Vec<rn.offense.Edit> = []
+        for x0_ in ({
+            let o2_: Vec<rn.offense.Edit> = []
+            for o in move run(src) {
+                for x3_ in o.edits { o2_.push(x3_.clone()) }
+            }
+            o2_
+        }) { o1_.push(x0_.clone()) }
+        o1_
+    })
+    rs.seq.sort_by_key(mut edits, { e => rs.Reverse { f0: e.begin } })
+    for e in move edits {
+        rs.bytes.splice(mut out, e.begin, e.end, e.replacement)
+    }
+    rs.opt.unwrap(rs.bytes.utf8(out))
+}
+
+test "literals" {
+    provide { prism.C, std.sys.Host, Silent } {
+        assert (run("while true; x; end\n").len()) == 1
+        assert (run("while 1; x; end\n").len()) == 1
+        assert (run("while __FILE__; x; end\n").len()) == 1
+        assert (run("until nil; x; end\n").len()) == 1
+        assert (run("while (true); x; end\n").len()) == 0
+        assert (run("while 1..2; x; end\n").len()) == 0
+        assert (run("while /a/; x; end\n").len()) == 0
+        assert (run("until true; x; end\n").len()) == 0
+        assert (run("while - 1; x; end\n").len()) == 1
+        assert (run_with("while - 1; x; end\n", false).len()) == 0
+        assert (run_with("while -1; x; end\n", false).len()) == 1
+    }
+}
+
+test "spaced signed literals under whitequark" {
+    provide { prism.C, std.sys.Host, Silent } {
+        assert (run("while + 1.5; x; end\n").len()) == 1
+        assert (run("while - -1; x; end\n").len()) == 0
+        assert (run("while - 1.abs; x; end\n").len()) == 0
+    }
+}
+
+test "variables" {
+    provide { prism.C, std.sys.Host, Silent } {
+        assert (run("while true\n  a = 1\nend\np a\n").len()) == 0
+        assert (run("a = 0\nwhile true\n  a = 1\nend\np a\n").len()) == 1
+        assert (run("while true\n  a = 1\nend\n").len()) == 1
+        assert (run("[1].each do\n  while true\n    a = 1\n  end\nend\na = 2\np a\n").len()) == 1
+        assert (run("def m(a)\n  while true\n    a = 1\n  end\n  super\nend\n").len()) == 0
+        assert (run("while true\n  a = 1\nend\nbinding\n").len()) == 0
+        assert (run("while true\n  a = 1\nend\nbinding(1)\n").len()) == 1
+    }
+}
+
+test "corrections" {
+    provide { prism.C, std.sys.Host, Silent } {
+        assert (corrected("while true do\n  x\nend\n")) == "loop do\n  x\nend\n"
+        assert (corrected("x while true\n")) == "loop { x }\n"
+        assert (corrected("begin\n  x\nend until false\n")) == "loop do\n  x\nend\n"
+        assert (corrected("  foo(\n    1\n  ) while true\n")) == "  loop do\n      foo(\n        1\n      )\n  end\n"
+    }
+}

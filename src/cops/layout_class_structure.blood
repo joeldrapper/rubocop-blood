@@ -1,0 +1,954 @@
+namespace rn.cops.layout_class_structure
+
+pub const COP_NAME: str = "Layout/ClassStructure"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutClassStructure), notes: "0 diffs: spec corpus (61), 5 default repos x {default, ExpectedOrder, Categories} (1,125/1,196/1,773) + node-type config (1,785), edge cases; -a/-A 0 diffs (spec, rails, mastodon, sinatra, edge x 5 configs) incl. upstream IndexError/ClobberingError cop errors; configs naming other Parser node types go to the bridge" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct ClassStructure {
+
+}
+
+/// Parser node types a configuration may name and the port classifies as
+/// upstream does: the ones `classify` replaces (`casgn`, `def`, `defs`,
+/// `sclass`, `send`, `block` never are a classification) and the types it
+/// reproduces.
+pub const HANDLED_TYPES: [str; 13] = ["casgn", "def", "defs", "sclass", "send", "block", "csend", "numblock", "itblock", "lambda", "class", "module", "alias"]
+
+/// `Parser::Meta.NODE_TYPES` (parser 3.3.14.0).
+pub const PARSER_TYPES: [str; 137] = ["__ENCODING__", "__FILE__", "__LINE__", "alias", "and", "and_asgn", "arg", "arg_expr", "args", "array", "array_pattern", "array_pattern_with_tail", "back_ref", "begin", "block", "block_pass", "blockarg", "blockarg_expr", "blocknilarg", "break", "case", "case_match", "casgn", "cbase", "class", "complex", "const", "const_pattern", "csend", "cvar", "cvasgn", "def", "defined?", "defs", "dstr", "dsym", "eflipflop", "empty_else", "ensure", "erange", "false", "find_pattern", "float", "for", "forward_arg", "forward_args", "forwarded_args", "forwarded_kwrestarg", "forwarded_restarg", "gvar", "gvasgn", "hash", "hash_pattern", "ident", "if", "if_guard", "iflipflop", "in_match", "in_pattern", "index", "indexasgn", "int", "irange", "itarg", "itblock", "ivar", "ivasgn", "kwarg", "kwargs", "kwbegin", "kwnilarg", "kwoptarg", "kwrestarg", "kwsplat", "lambda", "lvar", "lvasgn", "masgn", "match_alt", "match_as", "match_current_line", "match_nil_pattern", "match_pattern", "match_pattern_p", "match_rest", "match_var", "match_with_lvasgn", "match_with_trailing_comma", "mlhs", "module", "next", "nil", "not", "nth_ref", "numargs", "numblock", "objc_kwarg", "objc_restarg", "objc_varargs", "op_asgn", "optarg", "or", "or_asgn", "pair", "pin", "postexe", "preexe", "procarg0", "rational", "redo", "regexp", "regopt", "resbody", "rescue", "restarg", "restarg_expr", "retry", "return", "sclass", "self", "send", "shadowarg", "splat", "str", "super", "sym", "true", "undef", "unless_guard", "until", "until_post", "when", "while", "while_post", "xstr", "yield", "zsuper"]
+
+/// `VisibilityHelp.VISIBILITY_SCOPES`.
+pub const VISIBILITY_SCOPES: [str; 3] = ["private", "protected", "public"]
+
+/// The configuration: `ExpectedOrder` and `Categories`.
+pub struct Settings {
+    expected_order: Vec<str>
+    /// `Categories`, in the hash's order (`categories.find`).
+    categories: Vec<(str, Vec<str>)>
+    /// Parser emits `numblock` from target Ruby 2.7 and `itblock` from 3.4
+    /// (before that, `_1` and `it` blocks are plain `block`s).
+    numblock: bool
+    itblock: bool
+}
+
+pub fn ClassStructure.name(self_: ClassStructure) -> str from {} { COP_NAME }
+
+pub fn ClassStructure.configure(self_: ClassStructure, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let expected_order = (match configure_strings((cop_config.get("ExpectedOrder") ?? rn.config.value.Value.Nil), "ExpectedOrder") { .Ok(t9_) => t9_, .Err(e_) => return .Err(e_) })
+    let cats = (match rs.opt.ok_or((match cop_config.get("Categories") { .Some(x11_) => x11_.as_hash(), .None => Option<view Map<rn.config.value.Value, rn.config.value.Value>>.None }), "Categories is not a hash") { .Ok(t10_) => t10_, .Err(e_) => return .Err(e_) })
+    let categories: Vec<(str, Vec<str>)> = []
+    let keys = cats.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v = cats.values_view()[i]
+        let .Some(key) = k.as_str() else { return .Err("Categories has a non-string key") }
+        categories.push(("${key}", (match configure_strings(v, "a category") { .Ok(t13_) => t13_, .Err(e_) => return .Err(e_) })))
+    }
+    // A Parser node type the port does not classify must not matter.
+    for s in expected_order {
+        if unhandled_type(s) { return .Err("node type ${rs.debug_str(s)} in the configuration") }
+    }
+    for (_, names) in categories {
+        for s in names {
+            if unhandled_type(s) { return .Err("node type ${rs.debug_str(s)} in the configuration") }
+        }
+    }
+    .Ok(rn.cops.ConfiguredCop.LayoutClassStructureSettings(Box.new(Settings { expected_order, categories, numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block() })))
+}
+
+/// `-a`/`-A` acdiff: 0 diffs on the spec corpus, sinatra and edge cases.
+priv fn unhandled_type(s: str) -> bool { rs.seq.contains(PARSER_TYPES, s) && !rs.seq.contains(HANDLED_TYPES, s) }
+
+pub fn ClassStructure.native_autocorrect(self_: ClassStructure) -> bool { true }
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let comment_lines = ({
+        let o20_: Set<u64> = Set.new()
+        for c in file.parse.comments() {
+            let x19_ = ({ file.source.line_index().line_of(c.location().start()) + 1 })
+            let _ = o20_.insert(x19_)
+        }
+        o20_
+    })
+    let (v, v_cx) = (Visitor { seen: Set.new(), cop_corrector: rn.corrector.Corrector.new(file.source.raw.len()), offenses: [] }, VisitorCx { cfg: self_, file, fold: file.config.parser_engine() == "parser_whitequark", comment_lines })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.ClassNode, prism.Kind.SingletonClassNode]) {
+        let node = nodes.node(id)
+        if node.as_class_node() is .Some(c) { v.on_class(v_cx, c.location(), c.body()) } else if node.as_singleton_class_node() is .Some(c) { v.on_class(v_cx, c.location(), c.body()) }
+    }
+    v.offenses
+}
+
+/// What [Visitor] reads but never changes.
+@derive(Copy)
+pub struct VisitorCx {
+    /// 1-based lines a comment starts on (`processed_source.comment_at_line`).
+    comment_lines: view Set<u64>
+    /// parser_whitequark folds `- 1` into a numeric literal.
+    fold: bool
+    cfg: view Settings
+    file: view rn.cops.FileContext
+}
+
+pub struct Visitor {
+    /// `current_offense_locations`.
+    seen: Set<(u64, u64)>
+    /// `current_corrector` when autocorrecting: `Base#apply_correction`
+    /// merges each correction into it inside `add_offense`, so a clobbering
+    /// one raises out of `on_class` (the runner merges the same corrections
+    /// in the same order afterwards).
+    cop_corrector: rn.corrector.Corrector
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The children of a `kwbegin`, or `None` when its sole child is a
+/// `rescue`/`ensure` (never classified, and without siblings).
+pub fn kwbegin_children(b: prism.BeginNode) -> Option<Vec<prism.Node>> {
+    if b.rescue_clause().is_some() || b.else_clause().is_some() || b.ensure_clause().is_some() { return .None }
+    .Some(((match b.statements() { .Some(s) => Option<Vec<prism.Node>>.Some(({
+        let o22_: Vec<prism.Node> = []
+        for x21_ in s.body().iter() { o22_.push(x21_) }
+        o22_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? []))
+}
+
+/// A `begin ... end` (Parser `kwbegin`).
+pub fn as_kwbegin(node: prism.Node) -> Option<prism.BeginNode> {
+    (match node.as_begin_node() { .Some(x23_) if (match x23_ { b => b.begin_keyword_loc().is_some() }) => Option.Some(x23_), _ => Option<prism.BeginNode>.None })
+}
+
+/// One class body.
+pub struct Body {
+    /// Sibling groups: the children of each Parser `begin`/`kwbegin`.
+    groups: Vec<Vec<prism.Node>>
+    /// The elements in `class_elements` order.
+    elements: Vec<(u64, u64)>
+    /// `classify` of every sibling (`None`: a type nothing lists).
+    class: Vec<Vec<Option<str>>>
+}
+
+/// `flatten_class_elements`
+pub fn Body.flatten(mut self_: Body, self__cx: VisitorCx, move children: Vec<prism.Node>) {
+    // The group's place is taken before its children's; they are filled in
+    // once nothing borrows them.
+    let g = self_.groups.len()
+    self_.groups.push([])
+    for i in 0..children.len() {
+        match as_kwbegin(children[i]) {
+            .Some(b) => {
+                if kwbegin_children(b) is .Some(c) {
+                    // Handles on the file's tree, which borrow nothing of `children`.
+                    let inner: Vec<prism.Node> = []
+                    for x in c { inner.push(prism.Node { t: self__cx.file.parse, id: x.id }) }
+                    self_.flatten(self__cx, move inner)
+                }
+            }
+            .None => self_.elements.push((g, i))
+        }
+    }
+    self_.groups[g] = move children
+}
+
+pub fn Body.node(self_: Body, r: (u64, u64)) -> prism.Node { self_.groups[r.0][r.1] }
+
+/// An exception upstream's callback raises: its class and message.
+pub struct Raise {
+    f0: str
+    f1: str
+}
+
+pub fn Raise.index_error(move message: str) -> Raise { Raise { f0: "IndexError", f1: move message } }
+
+/// The exception a failed corrector call raises.
+pub fn corrector_raise(e: rn.corrector.CorrectorError, begin: u64, end: u64, src: rn.source.SourceFile) -> Raise {
+    match e {
+        rn.corrector.CorrectorError.Clobbering => Raise { f0: "Parser::ClobberingError", f1: "Parser::Source::TreeRewriter detected clobbering" }
+        rn.corrector.CorrectorError.OutOfBounds => Raise.index_error("The range ${src.line_index().char_offset(begin)}...${src.line_index().char_offset(end)} is outside the bounds of the source")
+    }
+}
+
+/// `on_class` / `on_sclass`.
+pub fn Visitor.on_class(mut self_: Visitor, self__cx: VisitorCx, class_loc: prism.Location, body: Option<prism.Node>) needs { rn.cops.Report } {
+    let .Some(body) = body else { return }
+    // `class_elements`
+    let top = if rn.cops.util.shapes.parser_begin_children(body) is .Some(children) { children } else {
+        let lone = (match (match body.as_statements_node() { .Some(x24_) if (match x24_ { s => s.body().len() == 1 }) => Option.Some(x24_), _ => Option<prism.StatementsNode>.None }) { .Some(s) => s.body().first(), .None => Option<prism.Node>.None })
+        match (match lone { .Some(x25_) => as_kwbegin(x25_), .None => Option<prism.BeginNode>.None }) {
+            .Some(b) => match kwbegin_children(b) {
+                .Some(c) => c
+                .None => return
+            }
+            .None => return
+        }
+    }
+    let b = Body { groups: [], elements: [], class: [] }
+    // A lone `kwbegin` body is flattened as the body itself.
+    b.flatten(self__cx, move top)
+    b.class = ({
+        let o27_: Vec<Vec<Option<str>>> = []
+        for g in 0..b.groups.len() {
+            let x26_ = ({
+                ({
+                    let o29_: Vec<Option<str>> = []
+                    for i in 0..b.groups[g].len() {
+                        let x28_ = self__cx.classify(b, (g, i))
+                        o29_.push(x28_)
+                    }
+                    o29_
+                })
+            })
+            o27_.push(x26_)
+        }
+        o27_
+    })
+    let outcome = self_.check(self__cx, b)
+    if outcome is .Err(raised) {
+        let begin = class_loc.start()
+        let line = self__cx.line(begin)
+        let column = rn.cops.util.column(self__cx.file.source, begin)
+        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "${raised.f0}", message: raised.f1.clone() })
+    }
+}
+
+/// The body of `on_class` after `class_elements`.
+pub fn Visitor.check(mut self_: Visitor, self__cx: VisitorCx, b: Body) -> Result<(), Raise> {
+    let out_of_order = self__cx.out_of_order_elements(b)
+    let nodes: Vec<(u64, u64)> = ({
+        let o31_: Vec<(u64, u64)> = []
+        for (r, _, _) in out_of_order {
+            let x30_ = r
+            o31_.push(x30_)
+        }
+        o31_
+    })
+    let collapsing = (match self__cx.collapsing_nodes(b, nodes) { .Ok(t32_) => t32_, .Err(e_) => return .Err(e_) })
+    let v35_ = out_of_order
+    for i34_ in 0..v35_.len() {
+        let (r, category, previous) = v35_[v35_.len() - 1 - i34_]
+        let (begin, end) = self__cx.range(b.node(r))
+        if !self_.seen.insert((begin, end)) { continue }
+        let corrector = Option<rn.corrector.Corrector>.None
+        if self__cx.file.enabled_lines(COP_NAME, begin, end) {
+            let c = (match self__cx.autocorrect(b, r, collapsing) { .Ok(t33_) => t33_, .Err(e_) => return .Err(e_) })
+            corrector = (if (!c.is_empty()) { Option.Some(c) } else { Option<rn.corrector.Corrector>.None })
+        }
+        if self__cx.file.autocorrect && corrector is .Some(c) && self_.cop_corrector.merge(c).is_err() {
+            return .Err(corrector_raise(rn.corrector.CorrectorError.Clobbering, 0, 0, self__cx.file.source))
+        }
+        self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "`${category}` is supposed to appear before `${previous}`.", begin, end, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+    }
+    .Ok(())
+}
+
+/// `out_of_order_elements` (with `walk_over_nested_class_definition`).
+pub fn VisitorCx.out_of_order_elements(self__cx: VisitorCx, b: Body) -> Vec<((u64, u64), str, str)> {
+    let out: Vec<((u64, u64), str, str)> = []
+    let max_index: i64 = -1
+    let previous: Option<str> = Option<str>.None
+    for r in b.elements {
+        if self__cx.ignore(b, r, b.class[r.0][r.1]) { continue }
+        let category: str = match b.class[r.0][r.1] {
+            .Some(c) => c.clone()
+            .None => ""
+        }
+        let index = (self__cx.index(category) ?? 0).to_i64()
+        if index < max_index && !(previous is .Some(p) && p == category) {
+            out.push((r, category.clone(), self__cx.cfg.expected_order[max_index.to_u64()].clone()))
+        }
+        max_index = std.num.max(max_index, index)
+        previous = .Some(category.clone())
+    }
+    out
+}
+
+/// `collapsing_nodes`
+pub fn VisitorCx.collapsing_nodes(self__cx: VisitorCx, b: Body, nodes: [(u64, u64)]) -> Result<Set<(u64, u64)>, Raise> {
+    let moving: Vec<(u64, u64)> = ({
+        let o37_: Vec<(u64, u64)> = []
+        for q38_ in nodes {
+            let r = q38_
+            if !(({
+                let (begin, end) = self__cx.range(b.node(r))
+                self__cx.file.enabled_lines(COP_NAME, begin, end) && !self__cx.moved_group(b, r).is_empty()
+            })) { continue }
+            let x36_ = q38_
+            o37_.push(x36_)
+        }
+        o37_
+    })
+    let moved: Vec<(u64, u64)> = []
+    for r in moving {
+        for g in self__cx.moved_group(b, r) { if !moved.contains(g) { moved.push(g) } }
+    }
+    let anchors: Set<(u64, u64)> = ({
+        let o40_: Set<(u64, u64)> = Set.new()
+        for r in moving {
+            let .Some(x39_) = self__cx.insertion_anchor(b, r) else { continue }
+            let _ = o40_.insert(x39_)
+        }
+        o40_
+    })
+    let separators = (match self__cx.separators(b, moved) { .Ok(t41_) => t41_, .Err(e_) => return .Err(e_) })
+    .Ok(({
+        let o43_: Set<(u64, u64)> = Set.new()
+        for q44_ in moved {
+            let r = q44_
+            if !(!anchors.contains(r) && !separators.contains(r)) { continue }
+            let x42_ = q44_
+            let _ = o43_.insert(x42_)
+        }
+        o43_
+    }))
+}
+
+/// `autocorrect`: the offense's corrector block.
+pub fn VisitorCx.autocorrect(self__cx: VisitorCx, b: Body, r: (u64, u64), collapsing: Set<(u64, u64)>) -> Result<rn.corrector.Corrector, Raise> {
+    let src = self__cx.file.source
+    let corrector = rn.corrector.Corrector.new(src.raw.len())
+    let group = self__cx.moved_group(b, r)
+    if group.is_empty() { return .Ok(move corrector) }
+    let .Some(anchor) = self__cx.insertion_anchor(b, r) else { return .Ok(move corrector) }
+    let (anchor_begin, anchor_end) = self__cx.range_with_comment(b.node(anchor))
+    let v51_ = group
+    for i50_ in 0..v51_.len() {
+        let g = v51_[v51_.len() - 1 - i50_]
+        let current = self__cx.range_with_comment(b.node(g))
+        // `Corrector#check_range_validity`
+        if anchor_begin < 0 {
+            return .Err(Raise.index_error("The range ${anchor_begin}...${src.line_index().char_offset(anchor_end)} is outside the bounds of the source"))
+        }
+        let text: Vec<u8> = []
+        src.buffer_bytes(current.0.to_u64(), current.1, mut text)
+        let anchor_begin = anchor_begin.to_u64()
+        (match (match corrector.insert_before(anchor_begin, anchor_end, text) { .Ok(v46_) => Result<(), Raise>.Ok(v46_), .Err(e) => Result<(), Raise>.Err(corrector_raise(e, anchor_begin, anchor_end, src)) }) { .Ok(t45_) => t45_, .Err(e_) => return .Err(e_) })
+        let (vb, ve) = (match self__cx.vacated_range(g, current, collapsing) { .Ok(t47_) => t47_, .Err(e_) => return .Err(e_) })
+        (match (match corrector.remove(vb, ve) { .Ok(v49_) => Result<(), Raise>.Ok(v49_), .Err(e) => Result<(), Raise>.Err(corrector_raise(e, vb, ve, src)) }) { .Ok(t48_) => t48_, .Err(e_) => return .Err(e_) })
+    }
+    .Ok(move corrector)
+}
+
+/// `moved_group`
+pub fn VisitorCx.moved_group(self__cx: VisitorCx, b: Body, r: (u64, u64)) -> Vec<(u64, u64)> {
+    if self__cx.dynamic_constant(b.node(r)) || self__cx.insertion_anchor(b, r).is_none() { return [] }
+    self__cx.movable_group(b, r)
+}
+
+/// `vacated_range`
+pub fn VisitorCx.vacated_range(self__cx: VisitorCx, r: (u64, u64), range: (i64, u64), collapsing: Set<(u64, u64)>) -> Result<(u64, u64), Raise> {
+    if !collapsing.contains(r) { return .Ok((std.num.max(range.0, 0).to_u64(), range.1)) }
+    // `range.first_line`: the line the range's line break ends.
+    let line = self__cx.line_for_position(range.0)
+    while (match self__cx.source_line_blank(line) { .Ok(t52_) => t52_, .Err(e_) => return .Err(e_) }) { line -= 1 }
+    .Ok((self__cx.line_end(std.num.max(line, 1).to_u64()), range.1))
+}
+
+/// `separators`
+pub fn VisitorCx.separators(self__cx: VisitorCx, b: Body, moved: [(u64, u64)]) -> Result<Set<(u64, u64)>, Raise> {
+    let out: Set<(u64, u64)> = Set.new()
+    for run in move self__cx.moved_runs(b, moved) {
+        if (match self__cx.directly_followed(b, rs.opt.unwrap(rs.seq.last(run))) { .Ok(t53_) => t53_, .Err(e_) => return .Err(e_) }) {
+            for r in run {
+                if (match self__cx.blank_line_above(b, r) { .Ok(t54_) => t54_, .Err(e_) => return .Err(e_) }) {
+                    out.insert(r)
+                    break
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// `moved_runs`
+pub fn VisitorCx.moved_runs(self__cx: VisitorCx, b: Body, moved: [(u64, u64)]) -> Vec<Vec<(u64, u64)>> {
+    let sorted = moved.to_vec()
+    rs.seq.sort_by_key(mut sorted, { r => b.node(r).location().start().to_u32() })
+    let runs: Vec<Vec<(u64, u64)>> = []
+    for r in sorted {
+        if runs.len() > 0 {
+            let first = rs.opt.unwrap(rs.seq.last(runs[runs.len() - 1]))
+            if first.0 == r.0 && first.1 + 1 == r.1 && self__cx.blank_between(b, first, r) {
+                runs[runs.len() - 1].push(r)
+                continue
+            }
+        }
+        runs.push([r])
+    }
+    runs
+}
+
+/// `blank_between?`
+pub fn VisitorCx.blank_between(self__cx: VisitorCx, b: Body, first: (u64, u64), second: (u64, u64)) -> bool {
+    let from_ = self__cx.end_line(b.node(first)) + 1
+    let to = self__cx.begin_line_with_comment(b.node(second)).to_i64() - 1
+    ({
+        let o56_ = true
+        for x55_ in from_.to_i64()..=to {
+            let line = x55_
+            if !(match self__cx.source_line_blank(line) { .Ok(blank) => blank, .Err(_) => false }) {
+                o56_ = false
+                break
+            }
+        }
+        o56_
+    })
+}
+
+/// `directly_followed?`
+pub fn VisitorCx.directly_followed(self__cx: VisitorCx, b: Body, r: (u64, u64)) -> Result<bool, Raise> {
+    let line = self__cx.end_line(b.node(r)) + 1
+    if (match self__cx.source_line_blank(line.to_i64()) { .Ok(t57_) => t57_, .Err(e_) => return .Err(e_) }) { return .Ok(false) }
+    .Ok(r.1 + 1 < b.groups[r.0].len() || self__cx.whole_line_comment_at_line(line))
+}
+
+/// `blank_line_above?`
+pub fn VisitorCx.blank_line_above(self__cx: VisitorCx, b: Body, r: (u64, u64)) -> Result<bool, Raise> {
+    let (begin, _) = self__cx.range_with_comment(b.node(r))
+    self__cx.source_line_blank(self__cx.line_for_position(begin))
+}
+
+/// `find_category`
+pub fn VisitorCx.find_category(self__cx: VisitorCx, name: str) -> Option<str> {
+    for (key, names) in self__cx.cfg.categories {
+        if names.any({ n => n == name }) { return .Some(key.clone()) }
+    }
+    .None
+}
+
+/// `find_category(name) || name`
+pub fn VisitorCx.categorized(self__cx: VisitorCx, name: str) -> str { 
+    match self__cx.find_category(name) {
+        .Some(k) => move k
+        .None => name.clone()
+    }
+}
+
+/// `expected_order.index`
+pub fn VisitorCx.index(self__cx: VisitorCx, classification: str) -> Option<u64> {
+    ({
+        let o63_: Option<u64> = .None
+        let i64_: u64 = 0
+        for x62_ in self__cx.cfg.expected_order {
+            let s = x62_
+            if (s == classification) {
+                o63_ = .Some(i64_)
+                break
+            }
+            i64_ += 1
+        }
+        o63_
+    })
+}
+
+/// `classify` (`None` for a Parser type the configuration cannot name).
+pub fn VisitorCx.classify(self__cx: VisitorCx, b: Body, r: (u64, u64)) -> Option<str> {
+    let node = b.node(r)
+    if node.as_call_node() is .Some(call) {
+        if self__cx.fold && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return .None }
+        return match (match rn.cops.util.shapes.literal_block(call) { .Some(blk) => Option.Some(self__cx.kind(blk)), .None => Option<rn.cops.util.shapes.BlockKind>.None }) {
+            .Some(rn.cops.util.shapes.BlockKind.Numblock) => .Some(self__cx.categorized("numblock"))
+            .Some(rn.cops.util.shapes.BlockKind.Itblock) => .Some(self__cx.categorized("itblock"))
+            _ if call.is_safe_navigation() => .Some(self__cx.categorized("csend"))
+            .Some(rn.cops.util.shapes.BlockKind.Block) => .Some(self__cx.send_category(b, call, Option<(u64, u64)>.None))
+            .None => .Some(self__cx.send_category(b, call, Option.Some(r)))
+        }
+    }
+    let super_block = (match (match node.as_super_node() { .Some(s) => Option.Some(s.block()), .None => Option<Option<prism.Node>>.None }) { .Some(x65_) => Option.Some(x65_), .None => ({
+        (match node.as_forwarding_super_node() { .Some(s) => Option.Some((match s.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })), .None => Option<Option<prism.Node>>.None })
+    }) })
+    if super_block is .Some(blk) {
+        return match classify_block_of(self__cx, blk) {
+            .Some(rn.cops.util.shapes.BlockKind.Numblock) => .Some(self__cx.categorized("numblock"))
+            .Some(rn.cops.util.shapes.BlockKind.Itblock) => .Some(self__cx.categorized("itblock"))
+            _ => .None
+        }
+    }
+    if node.as_lambda_node() is .Some(l) {
+        let p = l.parameters()
+        let kind = if (match p { .Some(p) => p.as_numbered_parameters_node().is_some(), .None => false }) { rn.cops.util.shapes.BlockKind.Numblock } else if (match p { .Some(p) => p.as_it_parameters_node().is_some(), .None => false }) { rn.cops.util.shapes.BlockKind.Itblock } else { rn.cops.util.shapes.BlockKind.Block }
+        return .Some(self__cx.categorized(match self__cx.parser_kind(kind) {
+            rn.cops.util.shapes.BlockKind.Numblock => "numblock"
+            rn.cops.util.shapes.BlockKind.Itblock => "itblock"
+            rn.cops.util.shapes.BlockKind.Block => "lambda"
+        }))
+    }
+    // `humanize_node`
+    if node.as_def_node() is .Some(d) {
+        let name = std.text.from_utf8_lossy(d.name().as_slice()).clone()
+        if d.receiver().is_some() {
+            return .Some(self__cx.categorized(self__cx.class_method_category(b, r, name)))
+        }
+        if name == "initialize" { return .Some(self__cx.categorized("initializer")) }
+        let visibility = self__cx.def_visibility(b, r, name)
+        return .Some(self__cx.categorized("${visibility}_methods"))
+    }
+    let humanized = if node.as_constant_write_node().is_some() || node.as_constant_path_write_node().is_some() { "constants" } else if node.as_singleton_class_node().is_some() { "class_singleton" } else if node.as_class_node().is_some() { "class" } else if node.as_module_node().is_some() { "module" } else if node.as_alias_method_node().is_some() || node.as_alias_global_variable_node().is_some() { "alias" } else { return .None }
+    .Some(self__cx.categorized(humanized))
+}
+
+/// The Parser type of a block: `block`, `numblock` or `itblock`.
+pub fn VisitorCx.kind(self__cx: VisitorCx, block: prism.BlockNode) -> rn.cops.util.shapes.BlockKind {
+    self__cx.parser_kind(rn.cops.util.shapes.block_kind(block))
+}
+
+/// A Prism block kind as Parser has it for the target Ruby.
+pub fn VisitorCx.parser_kind(self__cx: VisitorCx, kind: rn.cops.util.shapes.BlockKind) -> rn.cops.util.shapes.BlockKind {
+    match kind {
+        rn.cops.util.shapes.BlockKind.Numblock if !self__cx.cfg.numblock => rn.cops.util.shapes.BlockKind.Block
+        rn.cops.util.shapes.BlockKind.Itblock if !self__cx.cfg.itblock => rn.cops.util.shapes.BlockKind.Block
+        k => k
+    }
+}
+
+/// `find_send_node_category`; `at` is the send as a sibling (`None` for
+/// the send of a block, which has no left siblings).
+pub fn VisitorCx.send_category(self__cx: VisitorCx, b: Body, call: prism.CallNode, at: Option<(u64, u64)>) -> str {
+    let name = std.text.from_utf8_lossy(call.name().as_slice()).clone()
+    let key = self__cx.categorized(name)
+    let visibility_key = if self__cx.def_modifier(call) {
+        if name.ends_with("_class_method") { "${name}s" } else { "${name}_methods" }
+    } else {
+        let visibility = (match at { .Some(r) => self__cx.block_visibility(b, r), .None => "public" })
+        "${visibility}_${key}"
+    }
+    if self__cx.index(visibility_key).is_some() { visibility_key } else { key }
+}
+
+/// A Parser `send`: a call without a literal block or `&.` (and not a
+/// signed numeric literal under parser_whitequark).
+pub fn VisitorCx.parser_send(self__cx: VisitorCx, node: prism.Node) -> Option<prism.CallNode> {
+    let call = (match node.as_call_node() { .Some(t66_) => t66_, .None => return .None })
+    (if (rn.cops.util.shapes.literal_block(call).is_none() && !call.is_safe_navigation() && !(self__cx.fold && rn.cops.util.parser_eq.signed_numeric(call).is_some())) { Option.Some(call) } else { Option<prism.CallNode>.None })
+}
+
+/// `def_modifier?` on a send (possibly a block's); a nested modifier must
+/// be a Parser `send`.
+pub fn VisitorCx.def_modifier(self__cx: VisitorCx, call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || call.receiver().is_some() { return false }
+    let .Some(arg) = ({
+        let o68_: Option<prism.Node> = .None
+        for x67_ in rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()) {
+            o68_ = .Some(x67_)
+            break
+        }
+        o68_
+    }) else { return false }
+    if arg.as_def_node().is_some() { return true }
+    (match self__cx.parser_send(arg) { .Some(c) => self__cx.def_modifier(c), .None => false })
+}
+
+/// `node_visibility_from_visibility_block`: the last bare visibility
+/// modifier among the left siblings, or `public`.
+pub fn VisitorCx.block_visibility(self__cx: VisitorCx, b: Body, r: (u64, u64)) -> str from {} {
+    (({
+        let o70_: Option<view str> = .None
+        let v72_ = b.groups[r.0][..r.1]
+        for i71_ in 0..v72_.len() {
+            let x69_ = v72_[v72_.len() - 1 - i71_]
+            let s = x69_
+            o70_ = self__cx.visibility_block(s)
+            if o70_.is_some() { break }
+        }
+        o70_
+    }) ?? "public")
+}
+
+/// `node_visibility` of a `def` sibling: an inline modifier naming it
+/// among the right siblings, else the visibility block.
+pub fn VisitorCx.def_visibility(self__cx: VisitorCx, b: Body, r: (u64, u64), name: str) -> str from {} {
+    (({
+        let o74_: Option<str> = .None
+        let v76_ = b.groups[r.0][r.1 + 1..]
+        for i75_ in 0..v76_.len() {
+            let x73_ = v76_[v76_.len() - 1 - i75_]
+            let s = x73_
+            o74_ = self__cx.modifier_naming(s, VISIBILITY_SCOPES, name)
+            if o74_.is_some() { break }
+        }
+        o74_
+    }) ?? self__cx.block_visibility(b, r))
+}
+
+/// `class_method_category`
+pub fn VisitorCx.class_method_category(self__cx: VisitorCx, b: Body, r: (u64, u64), name: str) -> str {
+    (match ({
+        let o78_: Option<str> = .None
+        let v80_ = b.groups[r.0][r.1 + 1..]
+        for i79_ in 0..v80_.len() {
+            let x77_ = v80_[v80_.len() - 1 - i79_]
+                let s = x77_
+                o78_ = ({
+                self__cx.modifier_naming(s, ["private_class_method", "public_class_method"], name)
+            })
+                if o78_.is_some() { break }
+        }
+        o78_
+    }) { .Some(m) => "${m}s", .None => "public_class_methods".clone() })
+}
+
+/// `visibility_block?`: `(send nil? VISIBILITY_SCOPES)`.
+pub fn VisitorCx.visibility_block(self__cx: VisitorCx, node: prism.Node) -> Option<view str> from {} {
+    let call = (match self__cx.parser_send(node) { .Some(t81_) => t81_, .None => return .None })
+    if call.receiver().is_some() || !rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()).is_empty() { return .None }
+    match call.name().as_slice() {
+        k if k == b"private" => .Some("private")
+        k if k == b"protected" => .Some("protected")
+        k if k == b"public" => .Some("public")
+        _ => .None
+    }
+}
+
+/// `(send nil? NAMES <(sym %method_name) ...>)`: the modifier's name.
+pub fn VisitorCx.modifier_naming(self__cx: VisitorCx, node: prism.Node, names: [str], method_name: str) -> Option<str> {
+    let call = (match self__cx.parser_send(node) { .Some(t84_) => t84_, .None => return .None })
+    if call.receiver().is_some() { return .None }
+    let found: Option<str> = .None
+    for s in names {
+        if rs.text.bytes(s) == call.name().as_slice() {
+            found = .Some(s.clone())
+            break
+        }
+    }
+    let .Some(name) = found else { return .None }
+    (if rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()).any({ a => ({
+        (match a.as_symbol_node() { .Some(s) => s.unescaped() == rs.text.bytes(method_name), .None => false })
+    }) }) { Option.Some(move name) } else { Option<str>.None })
+}
+
+/// `ignore?`
+pub fn VisitorCx.ignore(self__cx: VisitorCx, b: Body, r: (u64, u64), classification: Option<str>) -> bool {
+    match classification {
+        .None => true
+        .Some(c) => c.ends_with("=") || self__cx.index(c).is_none() || self__cx.private_constant(b, r)
+    }
+}
+
+/// `dynamic_constant?`
+pub fn VisitorCx.dynamic_constant(self__cx: VisitorCx, node: prism.Node) -> bool {
+    let .Some(w) = node.as_constant_write_node() else { return false }
+    let .Some(call) = self__cx.parser_send(w.value()) else { return false }
+    !(call.name().as_slice() == b"freeze" && (match call.receiver() { .Some(r) => recursive_basic_literal(r, self__cx.fold), .None => false }))
+}
+
+/// `insertion_anchor`
+pub fn VisitorCx.insertion_anchor(self__cx: VisitorCx, b: Body, r: (u64, u64)) -> Option<(u64, u64)> {
+    let index = (match self__cx.index((match b.class[r.0][r.1] { .Some(t91_) => t91_, .None => return .None })) { .Some(t90_) => t90_, .None => return .None })
+    rs.seq.find(self__cx.movable_span(b, r), { s => ({
+        let c = b.class[s.0][s.1]
+        !self__cx.ignore(b, s, c) && (match (match c { .Some(c) => self__cx.index(c), .None => Option<u64>.None }) { .Some(i) => i > index, .None => false })
+    }) })
+}
+
+/// `movable_group`
+pub fn VisitorCx.movable_group(self__cx: VisitorCx, b: Body, r: (u64, u64)) -> Vec<(u64, u64)> {
+    let classification = b.class[r.0][r.1]
+    let group: Vec<(u64, u64)> = [r]
+    for i in r.1 + 1..b.groups[r.0].len() {
+        let s = (r.0, i)
+        if b.class[s.0][s.1] != classification { break }
+        if self__cx.ignore(b, s, classification) || self__cx.dynamic_constant(b.node(s)) { break }
+        group.push(s)
+    }
+    group
+}
+
+/// `movable_span`: the left siblings after the last barrier.
+pub fn VisitorCx.movable_span(self__cx: VisitorCx, b: Body, r: (u64, u64)) -> Vec<(u64, u64)> {
+    let left = b.groups[r.0][..r.1]
+    let start = (match rs.seq.rposition(left, { s => self__cx.barrier(b, r, s) }) { .Some(i) => i + 1, .None => 0 })
+    ({
+        let o96_: Vec<(u64, u64)> = []
+        for i in start..r.1 {
+            let x97_ = (r.0, i)
+            o96_.push(x97_)
+        }
+        o96_
+    })
+}
+
+/// `barrier?`
+pub fn VisitorCx.barrier(self__cx: VisitorCx, b: Body, r: (u64, u64), sibling: prism.Node) -> bool {
+    self__cx.dynamic_constant(sibling) || (self__cx.visibility_dependent(b, r) && self__cx.visibility_block(sibling).is_some())
+}
+
+/// `visibility_dependent?`
+pub fn VisitorCx.visibility_dependent(self__cx: VisitorCx, b: Body, r: (u64, u64)) -> bool {
+    let node = b.node(r)
+    if (match node.as_def_node() { .Some(d) => d.receiver().is_none(), .None => false }) { return true }
+    let .Some(call) = self__cx.parser_send(node) else { return false }
+    if self__cx.def_modifier(call) { return false }
+    let name = std.text.from_utf8_lossy(call.name().as_slice()).clone()
+    let key = self__cx.categorized(name)
+    ({
+        let o99_ = false
+        for x98_ in VISIBILITY_SCOPES {
+            let v = x98_
+            if (self__cx.index("${v}_${key}").is_some()) {
+                o99_ = true
+                break
+            }
+        }
+        o99_
+    })
+}
+
+/// `private_constant?`
+pub fn VisitorCx.private_constant(self__cx: VisitorCx, b: Body, r: (u64, u64)) -> bool {
+    let .Some(w) = b.node(r).as_constant_write_node() else { return false }
+    let name = w.name().as_slice()
+    b.groups[r.0].any({ s => ({
+        (match self__cx.parser_send(s) { .Some(c) => ({
+            c.name().as_slice() == b"private_constant" && rn.cops.util.parser_eq.parser_args(c.arguments(), c.block()).any({ a => (match a.as_symbol_node() { .Some(s) => s.unescaped() == name, .None => false }) })
+        }), .None => false })
+    }) })
+}
+
+/// 1-based line of a byte.
+pub fn VisitorCx.line(self__cx: VisitorCx, byte: u64) -> u64 { self__cx.file.source.line_index().line_of(byte) + 1 }
+
+/// The node's Parser range (its Prism location).
+pub fn VisitorCx.range(self__cx: VisitorCx, node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+/// `end_position_for`'s line: the node's last line or its last heredoc's
+/// terminator line.
+pub fn VisitorCx.end_line(self__cx: VisitorCx, node: prism.Node) -> u64 {
+    let h = HeredocEnds { ends: [] }
+    h.visit(node)
+    let last = self__cx.line(node.location().end())
+    for e in h.ends { last = std.num.max(last, self__cx.line(e)) }
+    last
+}
+
+/// `begin_pos_with_comment`'s line: the first whole-line comment of the
+/// comment lines directly above the node, or the node's first line.
+pub fn VisitorCx.begin_line_with_comment(self__cx: VisitorCx, node: prism.Node) -> u64 {
+    let first = self__cx.line(node.location().start())
+    let first_comment = Option<u64>.None
+    for i107_ in 0..(first - (1)) {
+        let line = first - 1 - i107_
+        if !self__cx.comment_lines.contains(line) { break }
+        if self__cx.whole_line_comment_at_line(line) { first_comment = Option.Some(line) }
+    }
+    (first_comment ?? first)
+}
+
+/// `source_range_with_comment`: from the line break before the first
+/// line (-1 on line 1) to the end of the last line.
+pub fn VisitorCx.range_with_comment(self__cx: VisitorCx, node: prism.Node) -> (i64, u64) {
+    let begin = self__cx.line_break_before(self__cx.begin_line_with_comment(node))
+    (begin, self__cx.line_end(self__cx.end_line(node)))
+}
+
+/// `buffer.line_range(line).begin_pos - 1`, at the CR of a CRLF.
+pub fn VisitorCx.line_break_before(self__cx: VisitorCx, line: u64) -> i64 {
+    if line <= 1 { return -1 }
+    let raw = self__cx.file.source.raw
+    let start = self__cx.file.source.line_index().line_start(line - 1)
+    if start >= 2 && raw[start - 2] == '\r' { (start - 2).to_i64() } else { (start - 1).to_i64() }
+}
+
+/// `buffer.line_range(line).end_pos`
+pub fn VisitorCx.line_end(self__cx: VisitorCx, line: u64) -> u64 {
+    let start = self__cx.file.source.line_index().line_start(line - 1)
+    rn.cops.util.line_end_of(self__cx.file.source.raw, start)
+}
+
+/// `buffer.line_for_position` of a range begin from
+/// [`line_break_before`] (0 for -1).
+pub fn VisitorCx.line_for_position(self__cx: VisitorCx, pos: i64) -> i64 {
+    if pos < 0 { return 0 }
+    self__cx.line(pos.to_u64()).to_i64()
+}
+
+/// `buffer.source_line(line).blank?`: `source_lines.fetch(line - 1)`,
+/// which counts a negative index from the end and raises past it.
+pub fn VisitorCx.source_line_blank(self__cx: VisitorCx, line: i64) -> Result<bool, Raise> {
+    let src = self__cx.file.source
+    let n = src.line_count().to_i64()
+    let idx = line - 1
+    if idx < -n || idx >= n {
+        return .Err(Raise.index_error("index ${idx} outside of array bounds: ${-n}...${n}"))
+    }
+    let line0 = if idx < 0 { n + idx } else { idx }.to_u64()
+    let start = src.line_index().line_start(line0)
+    let end = rn.cops.util.line_end_of(src.raw, start)
+    // `String#blank?`: `lstrip` removes NUL and ASCII whitespace.
+    .Ok(({
+        let o109_ = true
+        for x108_ in src.raw[start..end] {
+            let c = x108_
+            if !(match c {
+                0 | '\t' | '\n' | 0x0b | 0x0c | '\r' | ' ' => true
+                _ => false
+            }) {
+                o109_ = false
+                break
+            }
+        }
+        o109_
+    }))
+}
+
+/// `whole_line_comment_at_line?`: `/\A\s*#/` on the line.
+pub fn VisitorCx.whole_line_comment_at_line(self__cx: VisitorCx, line: u64) -> bool {
+    let src = self__cx.file.source
+    if line == 0 || line > src.line_count() { return false }
+    let start = src.line_index().line_start(line - 1)
+    let end = rn.cops.util.line_end_of(src.raw, start)
+    ({
+        let o111_: Option<u8> = .None
+        for x110_ in src.raw[start..end] {
+            let c = x110_
+            if (!match c {
+                ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
+                _ => false
+            }) {
+                o111_ = .Some(x110_)
+                break
+            }
+        }
+        o111_
+    }) == Option.Some('#')
+}
+
+/// `heredocs(node)`: the terminator positions of the heredocs in a node.
+pub struct HeredocEnds {
+    ends: Vec<u64>
+}
+
+pub fn HeredocEnds.check(mut self_: HeredocEnds, opening: Option<prism.Location>, closing: Option<prism.Location>) {
+    if opening is .Some(o) && closing is .Some(c) && o.as_slice().starts_with(b"<<") { self_.ends.push(c.start()) }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn HeredocEnds.visit(mut self_: HeredocEnds, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn HeredocEnds.visit_direct(mut self_: HeredocEnds, node: prism.Node) {
+    match node.kind() {
+        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
+        .XStringNode => self_.visit_x_string_node(rs.opt.unwrap(node.as_x_string_node()))
+        .InterpolatedStringNode => self_.visit_interpolated_string_node(rs.opt.unwrap(node.as_interpolated_string_node()))
+        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(rs.opt.unwrap(node.as_interpolated_x_string_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn HeredocEnds.visit_below(mut self_: HeredocEnds, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn HeredocEnds.visit_string_node(mut self_: HeredocEnds, node: prism.StringNode) { self_.check(node.opening_loc(), node.closing_loc()) }
+
+pub fn HeredocEnds.visit_x_string_node(mut self_: HeredocEnds, node: prism.XStringNode) {
+    self_.check(Option.Some(node.opening_loc()), Option.Some(node.closing_loc()))
+}
+
+pub fn HeredocEnds.visit_interpolated_string_node(mut self_: HeredocEnds, node: prism.InterpolatedStringNode) {
+    self_.check(node.opening_loc(), node.closing_loc())
+    self_.visit_below(node.as_node())
+}
+
+pub fn HeredocEnds.visit_interpolated_x_string_node(mut self_: HeredocEnds, node: prism.InterpolatedXStringNode) {
+    self_.check(Option.Some(node.opening_loc()), Option.Some(node.closing_loc()))
+    self_.visit_below(node.as_node())
+}
+
+/// rubocop-ast's `recursive_basic_literal?` on the Parser node for `node`
+/// (as `Lint/DuplicateHashKey` replays it).
+pub fn recursive_basic_literal(node: prism.Node, fold: bool) -> bool {
+    if node.as_call_node() is .Some(c) {
+        if fold && rn.cops.util.parser_eq.signed_numeric(c).is_some() { return true }
+        rn.cops.util.shapes.literal_block(c).is_none() && !c.is_safe_navigation() && rs.seq.contains(METHODS_recursive_basic_literal, c.name().as_slice()) && (match c.receiver() { .Some(r) => recursive_basic_literal(r, fold), .None => false }) && rn.cops.util.parser_eq.parser_args(c.arguments(), c.block()).all({ a => recursive_basic_literal(a, fold) })
+    } else if node.as_and_node() is .Some(n) {
+        recursive_basic_literal(n.left(), fold) && recursive_basic_literal(n.right(), fold)
+    } else if node.as_or_node() is .Some(n) {
+        recursive_basic_literal(n.left(), fold) && recursive_basic_literal(n.right(), fold)
+    } else if node.as_interpolated_string_node() is .Some(n) { recursive_basic_literal_parts(fold, n.parts()) } else if node.as_interpolated_symbol_node() is .Some(n) { recursive_basic_literal_parts(fold, n.parts()) } else if node.as_interpolated_x_string_node() is .Some(n) { recursive_basic_literal_parts(fold, n.parts()) } else if node.as_interpolated_regular_expression_node() is .Some(n) { recursive_basic_literal_parts(fold, n.parts()) } else if node.as_array_node() is .Some(n) { recursive_basic_literal_all(fold, n.elements()) } else if node.as_hash_node() is .Some(n) { recursive_basic_literal_all(fold, n.elements()) } else if node.as_keyword_hash_node() is .Some(n) { recursive_basic_literal_all(fold, n.elements()) } else if node.as_assoc_node() is .Some(n) {
+        recursive_basic_literal(n.key(), fold) && recursive_basic_literal(n.value(), fold)
+    } else if node.as_range_node() is .Some(n) {
+        (match n.left() { .Some(l) => recursive_basic_literal(l, fold), .None => true }) && (match n.right() { .Some(r) => recursive_basic_literal(r, fold), .None => true })
+    } else if node.as_parentheses_node() is .Some(n) {
+        (match n.body() { .Some(b) => match b.as_statements_node() {
+            .Some(s) => recursive_basic_literal_all(fold, s.body())
+            .None => recursive_basic_literal(b, fold)
+        }, .None => true })
+    } else {
+        node.as_string_node().is_some() || node.as_x_string_node().is_some() || node.as_regular_expression_node().is_some() || node.as_symbol_node().is_some() || node.as_integer_node().is_some() || node.as_float_node().is_some() || node.as_rational_node().is_some() || node.as_imaginary_node().is_some() || node.as_true_node().is_some() || node.as_false_node().is_some() || node.as_nil_node().is_some() || node.as_source_file_node().is_some() || node.as_source_line_node().is_some()
+    }
+}
+
+pub fn configure_strings(v: rn.config.value.Value, what: str) -> Result<Vec<str>, str> {
+    let a = (match (match v.as_array() { .Some(v1_) => Result<view Vec<rn.config.value.Value>, str>.Ok(v1_), .None => Result<view Vec<rn.config.value.Value>, str>.Err("${what} is not an array") }) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    ({
+        let o4_: Vec<str> = []
+        let bad5_: Option<str> = .None
+        for e in a {
+            let x3_ = ({
+                (match (match e.as_str() { .Some(x8_) => Option.Some("${x8_}"), .None => Option<str>.None }) { .Some(v6_) => Result<str, str>.Ok(v6_), .None => Result<str, str>.Err("${what} holds a non-string") })
+            })
+            match x3_ {
+                .Ok(y_) => { o4_.push(y_) }
+                .Err(e_) => {
+                    bad5_ = .Some(e_)
+                    break
+                }
+            }
+        }
+        match bad5_ {
+            .Some(e_) => Result<Vec<str>, str>.Err(e_)
+            .None => Result<Vec<str>, str>.Ok(o4_)
+        }
+    })
+}
+
+pub fn classify_block_of(self__cx: VisitorCx, blk: Option<prism.Node>) -> Option<rn.cops.util.shapes.BlockKind> { (match (match blk { .Some(n) => n.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(n) => Option.Some(self__cx.kind(n)), .None => Option<rn.cops.util.shapes.BlockKind>.None }) }
+
+pub const METHODS_recursive_basic_literal: [[u8]; 10] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<", b"*", b"!", b"<=>"]
+
+pub fn recursive_basic_literal_all(fold: bool, list: prism.NodeList) -> bool {
+    ({
+        let o113_ = true
+        for x112_ in list.iter() {
+            let n = x112_
+            if !(recursive_basic_literal(n, fold)) {
+                o113_ = false
+                break
+            }
+        }
+        o113_
+    })
+}
+
+pub fn recursive_basic_literal_parts(fold: bool, list: prism.NodeList) -> bool {
+    ({
+        let o115_ = true
+        for x114_ in list.iter() {
+            let p = x114_
+            if !(({
+                if p.as_string_node().is_some() { true } else if p.as_embedded_statements_node() is .Some(e) {
+                    (match e.statements() { .Some(s) => recursive_basic_literal_all(fold, s.body()), .None => true })
+                } else {
+                    // `#@a` is the variable itself.
+                    p.as_embedded_variable_node().is_none() && recursive_basic_literal(p, fold)
+                }
+            })) {
+                o115_ = false
+                break
+            }
+        }
+        o115_
+    })
+}

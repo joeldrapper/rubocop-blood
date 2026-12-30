@@ -1,0 +1,111 @@
+namespace rn.cops.layout_space_around_equals_in_parameter_default
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutSpaceAroundEqualsInParameterDefault), status: rn.cops.Status.Verified, notes: "Token-based (`tokens_within` the `optarg`); native autocorrect. Verified: spec corpus, 5 repos src+default, EnforcedStyle space/no_space, edge files.", ..rn.cops.Cop.BRIDGE }
+
+pub const COP_NAME: str = "Layout/SpaceAroundEqualsInParameterDefault"
+
+/// The native-cop hook.
+@derive(Copy)
+pub struct SpaceAroundEqualsInParameterDefault {
+
+}
+
+/// `EnforcedStyle`.
+@derive(Copy, Eq)
+pub enum Style {
+    Space
+    NoSpace
+}
+
+@derive(Copy)
+pub struct Cfg {
+    style: Style
+}
+
+pub fn SpaceAroundEqualsInParameterDefault.name(self_: SpaceAroundEqualsInParameterDefault) -> str from {} { COP_NAME }
+
+pub fn SpaceAroundEqualsInParameterDefault.configure(self_: SpaceAroundEqualsInParameterDefault, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigurableEnforcedStyle#style` raises on anything else; the
+    // bridge reproduces that.
+    let style = match cop_config.str("EnforcedStyle") {
+        .Some("space") => Style.Space
+        .Some("no_space") => Style.NoSpace
+        other => return .Err("unsupported EnforcedStyle: ${rs.debug_opt_view(other)}")
+    }
+    .Ok(rn.cops.ConfiguredCop.LayoutSpaceAroundEqualsInParameterDefaultCfg(Box.new(Cfg { style })))
+}
+
+pub fn SpaceAroundEqualsInParameterDefault.native_autocorrect(self_: SpaceAroundEqualsInParameterDefault) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer } {
+    let (v, v_cx) = (Checker { seen: Set.new(), offenses: [] }, CheckerCx { file, cfg: self_ })
+    for (_, n) in file.nodes().of(prism.Kind.OptionalParameterNode) {
+        v.on_optarg(v_cx, rs.opt.unwrap(n.as_optional_parameter_node()))
+    }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    file: view rn.cops.FileContext
+    cfg: view Cfg
+}
+
+pub struct Checker {
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Checker.on_optarg(mut self_: Checker, self__cx: CheckerCx, node: prism.OptionalParameterNode) needs { rn.tokens.lex.Lexer } {
+    let loc = node.location()
+    let tokens = self__cx.file.tokens()
+    let it = tokens.within(loc.start(), loc.end())
+    if it.len() < 3 { return }
+    let (arg, equals, value) = (it[0], it[1], it[2])
+    let arg_space = tokens.space_after(arg)
+    let equals_space = tokens.space_after(equals)
+    let ok = match self__cx.cfg.style {
+        Style.Space => arg_space && equals_space
+        Style.NoSpace => !arg_space && !equals_space
+    }
+    if ok { return }
+    let (begin, end) = (arg.end, value.begin)
+    if !self_.seen.insert((begin, end)) { return }
+    let raw = self__cx.file.source.raw
+    let rest = rest_after_equals(raw[begin..std.num.max(end, begin)])
+    let message = match self__cx.cfg.style {
+        Style.Space => "Surrounding space missing in default value assignment."
+        Style.NoSpace => "Surrounding space detected in default value assignment."
+    }
+    let text: Vec<u8> = match self__cx.cfg.style {
+        Style.Space => b" = ".to_vec()
+        Style.NoSpace => b"=".to_vec()
+    }
+    rs.bytes.extend(mut text, rest)
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin, end, correctable: true, edits: [(rn.offense.Edit { begin, end, replacement: text, replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+/// Ruby's `\s`.
+pub fn ruby_space(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
+        _ => false
+    }
+}
+
+/// `source.match(/=\s*(\S+)/)&.captures&.first || ''`: the leftmost `=`
+/// whose following whitespace run is followed by a non-space, and the
+/// non-space run there. (A CRLF in the raw bytes is one `"\n"` upstream;
+/// both are whitespace, so the capture is the same.)
+pub fn rest_after_equals(src: [u8]) -> [u8] {
+    for i in 0..src.len() {
+        if src[i] != '=' { continue }
+        let j = i + 1
+        while j < src.len() && ruby_space(src[j]) { j += 1 }
+        let k = j
+        while k < src.len() && !ruby_space(src[k]) { k += 1 }
+        if k > j { return src[j..k] }
+    }
+    []
+}

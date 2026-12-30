@@ -1,0 +1,124 @@
+namespace rn.cops.layout_assignment_indentation
+
+priv fn run(src: str) -> Vec<(u64, u64, Vec<(u64, u64, Vec<u8>)>)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let file = rn.source.SourceFile.from_bytes("t.rb".clone(), std.bytes.of_str(src))
+    let parse = prism.parse_latest(src)
+    let cfg = Config { width: 2, using_tabs: false }
+    let (offenses, raised) = check_file(cfg, file, parse, rn.cops.nodes.NodeIndex.build(parse.node()), u64.MAX)
+    assert (raised.is_empty())
+    let v: Vec<(u64, u64, Vec<(u64, u64, Vec<u8>)>)> = ({
+        let o1_: Vec<(u64, u64, Vec<(u64, u64, Vec<u8>)>)> = []
+        for o in move offenses {
+            let x0_ = ({
+                assert (o.message) == MSG
+                assert (o.correctable) == (!o.edits.is_empty())
+                (o.begin, o.end, ({
+                    let o3_: Vec<(u64, u64, Vec<u8>)> = []
+                    for e in move o.edits {
+                        let x2_ = (e.begin, e.end, e.replacement)
+                        o3_.push(x2_)
+                    }
+                    o3_
+                }))
+            })
+            o1_.push(x0_)
+        }
+        o1_
+    })
+    rs.seq.sort_by_key(mut v, { o => o.0 })
+    v
+}
+
+test "indents rhs" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src: str = "value =\nif foo\n  'bar'\nend\n"
+        assert (run(src)) == ([(8, 26, [(8, 8, b"  ".to_vec()), (15, 15, b"  ".to_vec()), (23, 23, b"  ".to_vec())])])
+        assert (run("value =\n  if foo\n    'bar'\n  end\n").is_empty())
+        assert (run("value = if foo\n  'bar'\nend\n").is_empty())
+    }
+}
+
+test "setters and chains" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // A setter call; `&.` is not checked.
+        assert (run("a.b =\n    c\n")) == ([(10, 11, [(8, 10, [])])])
+        assert (run("a&.b =\n    c\n").is_empty())
+        // The base is the parent assignment on the same line, one level up.
+        assert (run("a = b =\n  c\n").is_empty())
+        // (upstream would want column 2 from `x`; it takes `a`.)
+        assert (run("x = a = b =\n      c\n").is_empty())
+        assert (run("x = a = b =\n  c\n").len()) == 1
+        // A nested offense gets no correction.
+        let r = run("a =\nb =\nc\n")
+        assert (r.len()) == 2
+        assert (!r[0].2.is_empty())
+        assert (r[1].2.is_empty())
+    }
+}
+
+/// [`Run`] through a real `FileContext`.
+priv fn run_file(src: str) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let run_ = rn.testing.try_named("AllCops:\n  TargetRubyVersion: 3.4\n", COP_NAME, "t.rb", std.bytes.of_str(src))
+    assert(run_.bridged.is_none())
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let offenses = run_.offenses.clone()
+    let idx = source.line_index()
+    let offenses = ({
+        let o5_: Vec<(u64, u64)> = []
+        for o in offenses {
+            let x4_ = idx.line_col(o.begin)
+            o5_.push(x4_)
+        }
+        o5_
+    })
+    let errors = ({
+        let o7_: Vec<(u64, u64)> = []
+        for e in run_.errors {
+            let x6_ = ({
+                assert (e.cop) == COP_NAME
+                assert (e.class) == "NoMethodError"
+                assert (e.message) == "undefined method `[]' for nil"
+                (rs.opt.unwrap(e.line), rs.opt.unwrap(e.column))
+            })
+            o7_.push(x6_)
+        }
+        o7_
+    })
+    (offenses, errors)
+}
+
+// Expectations taken from upstream RuboCop 1.92.3.
+test "heredoc data marker line raises" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // Whether or not the right-hand side is indented.
+        let src: str = "foo(<<~X)\n__END__\n#{a =\n  1}\n#{b =\n1}\nX\n"
+        assert (run_file(src)) == ([], [(3, 2), (5, 2)])
+        // One line: never measured.
+        assert (run_file("foo(<<~X)\n__END__\n#{a = 1}\nX\n")) == ([], [])
+        // A base above the cut and a right-hand side below it.
+        let src: str = "foo(<<~X)\n#{y = x[\"\n__END__\n\"] =\n  1}\nX\n"
+        assert (run_file(src)) == ([], [(2, 6)])
+        // `&.` setters are not checked; chains raise at the inner assignment.
+        let src: str = "foo(<<~X)\n__END__\n#{m&.n =\n9}\n#{a = b =\n  1}\nX\n"
+        assert (run_file(src)) == ([], [(5, 6)])
+    }
+}
+
+test "heredoc data marker line keeps earlier offenses" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src: str = "foo(<<~X)\n#{a =\n1}\n__END__\n#{b =\n1}\nX\n"
+        assert (run_file(src)) == ([(3, 0)], [(5, 2)])
+    }
+}
+
+test "heredoc data marker line without cut" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        // Code after the heredoc: the last token is past `__END__`.
+        let src: str = "foo(<<~X)\n__END__\n#{a =\n1}\nX\nbar\n"
+        assert (run_file(src)) == ([(4, 0)], [])
+        // Not exactly `__END__`.
+        let src: str = "foo(<<~X)\n__END__ \n#{a =\n1}\nX\n"
+        assert (run_file(src)) == ([(4, 0)], [])
+    }
+}
+

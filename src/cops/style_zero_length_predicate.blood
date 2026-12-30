@@ -1,0 +1,207 @@
+namespace rn.cops.style_zero_length_predicate
+
+pub const COP_NAME: str = "Style/ZeroLengthPredicate"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleZeroLengthPredicate), status: rn.cops.Status.Verified, notes: "no options but Safe/SafeAutoCorrect; 0 diffs on main 2026-12-05: copdiff spec corpus + default/src (713), difftest repos and rubocop spec suite, -a/-A on repos and mini corpus, Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect true, edge file (`&.`, `__LINE__`, `- 0`, block-pass/literal blocks, File/Tempfile/StringIO exceptions, heredoc, CRLF, multibyte, numblock/itblock); reproduces the `x.length&.==(0)` -> `!x.empty?` bug" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct ZeroLengthPredicate {
+
+}
+
+pub fn ZeroLengthPredicate.name(self_: ZeroLengthPredicate) -> str from {} { COP_NAME }
+
+pub fn ZeroLengthPredicate.configure(self_: ZeroLengthPredicate, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // The cop reads no parameters; `Severity` and `AutoCorrect` are
+    // applied by the runner. `Offense#correction_safe` is
+    // `safe_autocorrect?` (`Safe: false` by default).
+    .Ok(rn.cops.ConfiguredCop.StyleZeroLengthPredicate(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect"), fold_signed: config.parser_engine() == "parser_whitequark" })))
+}
+
+pub fn ZeroLengthPredicate.native_autocorrect(self_: ZeroLengthPredicate) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+    /// parser_whitequark (every target version) lexes `- 0` (a sign, then
+    /// space) as one literal, `(int 0)`.
+    fold_signed: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (finder, finder_cx) = (Finder { fold_signed: self_.fold_signed, offenses: [] }, FinderCx { file })
+    for (_, node) in file.nodes().calls() { finder.check(finder_cx, node) }
+    for o in mut finder.offenses { o.correction_safe = self_.safe }
+    finder.offenses
+}
+
+/// What [Finder] reads but never changes.
+@derive(Copy)
+pub struct FinderCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Finder {
+    fold_signed: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A Parser `send`/`csend` node: a call without a literal block (with one,
+/// the node in its place is the `block`).
+pub fn parser_call(node: prism.Node) -> Option<prism.CallNode> {
+    (match node.as_call_node() { .Some(x0_) if (match x0_ { c => (match c.block() { .Some(b) => b.as_block_node().is_none(), .None => true }) }) => Option.Some(x0_), _ => Option<prism.CallNode>.None })
+}
+
+/// `(call (...) {:length :size})`: a `length`/`size` call with a receiver
+/// and no arguments.
+pub fn length_call(node: prism.Node) -> Option<prism.CallNode> {
+    (match parser_call(node) { .Some(x2_) if (match x2_ { c => ({
+        match (c.name().as_slice()) {
+            k1_ if (k1_ == b"length" || k1_ == b"size") => true
+            _ => false
+        } && c.receiver().is_some() && rn.cops.util.parser_eq.parser_args(c.arguments(), c.block()).is_empty()
+    }) }) => Option.Some(x2_), _ => Option<prism.CallNode>.None })
+}
+
+/// `(send ...)`: a Parser `send` (not `csend`).
+pub fn parser_send(node: prism.Node) -> Option<prism.CallNode> {
+    (match parser_call(node) { .Some(x3_) if (match x3_ { c => !c.is_safe_navigation() }) => Option.Some(x3_), _ => Option<prism.CallNode>.None })
+}
+
+/// The value of `(int N)` when `node` is one with N 0 or 1.
+pub fn Finder.small_int(self_: Finder, self__cx: FinderCx, node: prism.Node) -> Option<u8> {
+    if node.as_integer_node() is .Some(i) { return small_int_int_value(i, false) }
+    if (match node.as_call_node() { .Some(x8_) if (match x8_ { _ => self_.fold_signed }) => Option.Some(x8_), _ => Option<prism.CallNode>.None }) is .Some(c) {
+        // `- 0`: the sign token, then an unsigned integer literal.
+        let int = (match (match rn.cops.util.parser_eq.signed_numeric(c) { .Some(r) => r.as_integer_node(), .None => Option<prism.IntegerNode>.None }) { .Some(x9_) if (match x9_ { i => rs.byte.is_ascii_digit(i.location().as_slice()[0]) }) => Option.Some(x9_), _ => Option<prism.IntegerNode>.None })
+        if int is .Some(i) { return small_int_int_value(i, c.name().as_slice() == b"-@") }
+    }
+    if node.as_source_line_node().is_some() {
+        let line = self__cx.file.source.line_index().line_of(node.location().start())
+        return (if (line == 0) { Option.Some(1) } else { Option<u8>.None })
+    }
+    .None
+}
+
+pub fn Finder.check(mut self_: Finder, self__cx: FinderCx, parent: prism.CallNode) {
+    let args = rn.cops.util.parser_eq.parser_args(parent.arguments(), parent.block())
+    let recv = parent.receiver()
+    let method = parent.name()
+    let method = method.as_slice()
+    let recv_length = (match recv { .Some(x10_) => length_call(x10_), .None => Option<prism.CallNode>.None })
+    let arg_int = match args {
+        s11_ if s11_.len() == 1 => {
+            let a = s11_[0]
+            self_.small_int(self__cx, a)
+        }
+        _ => Option<u8>.None
+    }
+    // check_zero_length_predicate
+    if method == b"zero?" && args.is_empty() && recv_length is .Some(len) {
+        if !non_polymorphic_collection(parent) { self_.predicate(self__cx, parent, len) }
+        return
+    }
+    // (lhs, opr, rhs) and the length call, in the matchers' order.
+    let recv_int = (match recv { .Some(r) => self_.small_int(self__cx, r), .None => Option<u8>.None })
+    let arg_length = match args {
+        s12_ if s12_.len() == 1 => {
+            let a = s12_[0]
+            length_call(a)
+        }
+        _ => Option<prism.CallNode>.None
+    }
+    let op = std.text.from_utf8_lossy(method).clone()
+    let zero = match (recv_length, recv_int, arg_length, arg_int) {
+        (.Some(l), _, _, .Some(0)) if method == b"==" => Option.Some((check_name(l), "0".clone(), l))
+        (_, .Some(0), .Some(l), _) if method == b"==" => Option.Some(("0".clone(), check_name(l), l))
+        (.Some(l), _, _, .Some(1)) if method == b"<" => Option.Some((check_name(l), "1".clone(), l))
+        (_, .Some(1), .Some(l), _) if method == b">" => Option.Some(("1".clone(), check_name(l), l))
+        _ => Option<(str, str, prism.CallNode)>.None
+    }
+    if zero is .Some((lhs, rhs, len)) {
+        if !non_polymorphic_collection(parent) {
+            let msg = "Use `empty?` instead of `${lhs} ${op} ${rhs}`."
+            self_.comparison(self__cx, parent, len, move msg, true)
+        }
+        return
+    }
+    let nonzero = match (recv_length, recv_int, arg_length, arg_int) {
+        (.Some(l), _, _, .Some(0)) if match method {
+            k13_ if (k13_ == b">" || k13_ == b"!=") => true
+            _ => false
+        } => { Option.Some((check_name(l), "0".clone(), l)) }
+        (_, .Some(0), .Some(l), _) if match method {
+            k14_ if (k14_ == b"<" || k14_ == b"!=") => true
+            _ => false
+        } => { Option.Some(("0".clone(), check_name(l), l)) }
+        _ => Option<(str, str, prism.CallNode)>.None
+    }
+    // `check_nonzero_length_comparison` only runs from `on_send`.
+    if (match nonzero { .Some(x15_) if (match x15_ { (_, _, l) => !l.is_safe_navigation() }) => Option.Some(x15_), _ => Option<(str, str, prism.CallNode)>.None }) is .Some((lhs, rhs, len)) && !non_polymorphic_collection(parent) {
+        let msg = "Use `!empty?` instead of `${lhs} ${op} ${rhs}`."
+        self_.comparison(self__cx, parent, len, move msg, false)
+    }
+}
+
+pub fn Finder.predicate(mut self_: Finder, self__cx: FinderCx, parent: prism.CallNode, len: prism.CallNode) {
+    let begin = rs.opt.unwrap(len.message_loc()).start()
+    let end = rn.cops.util.shapes.send_range(parent).1
+    let msg = "Use `empty?` instead of `${self__cx.file.source.text(begin, end)}`."
+    self_.add(self__cx, begin, end, move msg, b"empty?".to_vec())
+}
+
+pub fn Finder.comparison(mut self_: Finder, self__cx: FinderCx, parent: prism.CallNode, len: prism.CallNode, move msg: str, zero: bool) {
+    let (begin, end) = rn.cops.util.shapes.send_range(parent)
+    // `zero_length_node` matches only a `send` parent of a zero
+    // comparison; otherwise `other_length_node` finds the same call and
+    // the replacement is negated.
+    let replacement: Vec<u8> = []
+    if !(zero && !parent.is_safe_navigation()) { replacement.push('!') }
+    let recv = rs.opt.unwrap(len.receiver()).location()
+    let src = self__cx.file.source
+    src.buffer_bytes(recv.start(), recv.end(), mut replacement)
+    if len.call_operator_loc() is .Some(dot) { src.buffer_bytes(dot.start(), dot.end(), mut replacement) }
+    rs.bytes.extend(mut replacement, b"empty?")
+    self_.add(self__cx, begin, end, move msg, move replacement)
+}
+
+pub fn Finder.add(mut self_: Finder, self__cx: FinderCx, begin: u64, end: u64, move message: str, move replacement: Vec<u8>) {
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })])))
+}
+
+/// `non_polymorphic_collection?`: `File.stat(_)`, `File`/`Tempfile`/
+/// `StringIO` `.new`/`.open(...)` or `File.Stat.new(...)` as the receiver
+/// of the length call that is the parent's receiver, all plain `send`s.
+pub fn non_polymorphic_collection(parent: prism.CallNode) -> bool {
+    if parent.is_safe_navigation() { return false }
+    let .Some(len) = (match parent.receiver() { .Some(x18_) => parser_send(x18_), .None => Option<prism.CallNode>.None }) else { return false }
+    let .Some(inner) = (match len.receiver() { .Some(x19_) => parser_send(x19_), .None => Option<prism.CallNode>.None }) else { return false }
+    let .Some(cst) = inner.receiver() else { return false }
+    match inner.name().as_slice() {
+        k20_ if k20_ == b"stat" => rn.cops.util.shapes.is_global_const(cst, [b"File"]) && rn.cops.util.parser_eq.parser_args(inner.arguments(), inner.block()).len() == 1
+        k21_ if (k21_ == b"new" || k21_ == b"open") => rn.cops.util.shapes.is_global_const(cst, [b"File", b"Tempfile", b"StringIO"]) || (k21_ == b"new" && match cst.as_constant_path_node() {
+            .Some(p) => {
+            (match p.name() { .Some(n) => n.as_slice() == b"Stat", .None => false }) && (match p.parent() { .Some(f) => rn.cops.util.shapes.is_global_const(f, [b"File"]), .None => false })
+            }
+            .None => false
+        })
+        _ => false
+    }
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+
+pub fn small_int_int_value(i: prism.IntegerNode, negate: bool) -> Option<u8> {
+    let value = i.value()
+    let (neg, digits) = value.to_u32_digits()
+    let len = (match rs.seq.rposition(digits, { d => d != 0 }) { .Some(i) => i + 1, .None => 0 })
+    match digits[..len] {
+        s6_ if s6_.len() == 0 => Option.Some(0)
+        s7_ if s7_.len() == 1 && s7_[0] == 1 && neg == negate => Option.Some(1)
+        _ => Option<u8>.None
+    }
+}
+
+pub fn check_name(c: prism.CallNode) -> str { std.text.from_utf8_lossy(c.name().as_slice()).clone() }

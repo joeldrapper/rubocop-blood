@@ -1,0 +1,100 @@
+namespace rn.cops.style_min_max
+
+/// (offense source, message, corrected source) for each offense.
+priv fn run(src: str) -> Vec<(str, str, str)> needs { prism.C, std.sys.Env } {
+    let result = prism.parse_latest(src)
+    assert (result.errors().len() == 0)
+    let file = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let eq = rn.cops.util.parser_eq.ParserEq { src: rs.text.bytes(src), file_path: Option<[u8]>.None, fold_signed_numeric: true, legacy_static_regexp: false, it_blocks: false, stale_heredoc_hash: false, transcoded: false, numblock: true }
+    let root = result.node()
+    let offs = check(file, root, rn.cops.nodes.NodeIndex.build(root), eq)
+    rs.seq.sort_by_key(mut offs, { o => o.begin })
+    ({
+        let o1_: Vec<(str, str, str)> = []
+        for o in offs {
+            let x0_ = ({
+                let out = std.bytes.of_str(src)
+                let v7_ = o.edits
+                for i6_ in 0..v7_.len() {
+                    let e = v7_[v7_.len() - 1 - i6_]
+                    rs.bytes.splice(mut out, e.begin, e.end, e.replacement)
+                }
+                (src[o.begin..o.end].clone(), o.message.clone(), std.text.from_utf8_lossy(out))
+            })
+            o1_.push(x0_)
+        }
+        o1_
+    })
+}
+
+test "spec examples" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        assert (run("[foo.min, foo.max]\n")) == [("[foo.min, foo.max]", "Use `foo.minmax` instead of `[foo.min, foo.max]`.", "foo.minmax\n")]
+        assert (run("bar = foo.min, foo.max\n")[0].2) == "bar = foo.minmax\n"
+        assert (run("return foo.min, foo.max\n")[0].0) == "foo.min, foo.max"
+        for src in ["[foo.min, bar.max]\n", "[foo.min, foo.baz, foo.max]\n", "[min, max]\n", "return min, max\n", "[foo&.min, foo.max]\n", "[foo.min(1), foo.max]\n", "[foo.min { }, foo.max]\n", "[foo.max, foo.min]\n", "loop { next foo.min, foo.max }\n"] { assert (run(src).is_empty()) }
+    }
+}
+
+test "whitequark signed literal" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        assert (run("[- 1.foo.min, -1.foo.max]\n")) == [("[- 1.foo.min, -1.foo.max]", "Use `- 1.foo.minmax` instead of `[- 1.foo.min, -1.foo.max]`.", "- 1.foo.minmax\n")]
+        assert (run("[x(- 1.foo).min, x(-1.foo).max]\n")[0].1) == "Use `x(- 1.foo).minmax` instead of `[x(- 1.foo).min, x(-1.foo).max]`."
+        assert (run("return -\n1.foo.min, -1.foo.max\n")[0].2) == "return -\n1.foo.minmax\n"
+        assert (run("[- 1.min, 1.max]\n").is_empty())
+        assert (run("[- -1.min, 1.max]\n").is_empty())
+    }
+}
+
+test "whitequark sign across heredoc body" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        let src: str = "[x(<<~STR, - # c\n  hello\nSTR\n  1.foo).min, x(\"hello\\n\", -1.foo).max]\n"
+        let offs = run(src)
+        assert (offs.len()) == 1
+        assert (offs[0].2) == "x(<<~STR, - # c\n  hello\nSTR\n  1.foo).minmax\n"
+        assert (run(rs.text.replace(src, "\"hello", "\"hellO")).is_empty())
+        // Two candidates, one reparse; `__LINE__` in a kept body.
+        let src: str = "[x(<<~S, - # c\n  #{__LINE__}\nS\n  1).min, x(\"#{2}\\n\", -1).max]\n[- 1.foo.min, -1.foo.max]\n"
+        assert (run(src).len()) == 2
+    }
+}
+
+test "whitequark sign in heredoc interpolation" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        // The inner gap's trivia is blanked though it lies in a body.
+        let src: str = "[x(<<~S).min, x(<<~T).max]\n#{return - # c\n1}\nS\n#{return -1}\nT\n"
+        assert (run(src)[0].1) == "Use `x(<<~S).minmax` instead of `[x(<<~S).min, x(<<~T).max]`."
+        // An inner candidate in a body an outer gap shifts.
+        let src: str = "[x(<<~S, - # c\n#{[- 1.min, -1.max]}\nS\n  1).min, y.max]\n"
+        let offs = run(src)
+        assert (offs.len()) == 1
+        assert (offs[0].0) == "[- 1.min, -1.max]"
+        assert (offs[0].1) == "Use `- 1.minmax` instead of `[- 1.min, -1.max]`."
+    }
+}
+
+// Elements that cannot be `min`/`max` sends never reach the reparse.
+test "folded candidates need min max shapes" {
+    provide { prism.C, std.sys.Host } {
+        let src: str = "[- 1, 1]\n[- 1.foo, - 2.bar]\nreturn - 1, 2\n[- 1.min, 1.foo]\n[- 1.min, -1.max]\n"
+        let result = prism.parse_latest(src)
+        let eq = rn.cops.util.parser_eq.ParserEq { src: rs.text.bytes(src), file_path: Option<[u8]>.None, fold_signed_numeric: true, legacy_static_regexp: false, it_blocks: false, stale_heredoc_hash: false, transcoded: false, numblock: true }
+        let (v, v_cx) = (Checker { found: [], folded: [] }, CheckerCx { eq })
+        v.walk(v_cx, rn.cops.nodes.NodeIndex.build(result.node()))
+        assert (v.folded.len()) == 1
+        assert (v.found.len()) == 1
+    }
+}
+
+test "complex eq" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        assert (run("[x(1i).min, x(1.0i).max]\n").len()) == 1
+        assert (run("[x(1i).min, x(2i).max]\n").is_empty())
+    }
+}
+
+test "rescue list" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        assert (run("begin\nrescue a.min, a.max\nend\n")[0].2) == "begin\nrescue a.minmax\nend\n"
+    }
+}

@@ -1,0 +1,186 @@
+namespace rn.cops.style_redundant_current_directory_in_path
+
+pub const COP_NAME: str = "Style/RedundantCurrentDirectoryInPath"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantCurrentDirectoryInPath), notes: "Reproduces upstream's `ArgumentError` on a leading string broken in UTF-8 and `IndexError` when the removal range runs past the end of the source." }
+
+pub const MSG: str = "Remove the redundant current directory path."
+
+@derive(Copy)
+pub struct RedundantCurrentDirectoryInPath {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn RedundantCurrentDirectoryInPath.name(self_: RedundantCurrentDirectoryInPath) -> str from {} { COP_NAME }
+
+pub fn RedundantCurrentDirectoryInPath.configure(self_: RedundantCurrentDirectoryInPath, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantCurrentDirectoryInPathCfg(Box.new(Cfg {})))
+}
+
+pub fn RedundantCurrentDirectoryInPath.native_autocorrect(self_: RedundantCurrentDirectoryInPath) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report } {
+    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { file })
+    for (_, node) in file.nodes().calls() { w.check(w_cx, node) }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Byte index of the first `%r{\./+}` in `src`.
+pub fn current_directory_index(src: [u8]) -> Option<u64> {
+    ({
+        let o1_: Option<u64> = .None
+        let i2_: u64 = 0
+        for x0_ in rs.bytes.windows(src, 2) {
+            let w = x0_
+            if (w == b"./") {
+                o1_ = .Some(i2_)
+                break
+            }
+            i2_ += 1
+        }
+        o1_
+    })
+}
+
+/// Length of `\A\./+` in `content`.
+pub fn redundant_path_length(content: [u8]) -> Option<u64> {
+    if rs.seq.first(content) != Option.Some('.') { return .None }
+    let slashes = ({
+        let o4_: u64 = 0
+        for q5_ in content[1..] {
+            let b = q5_
+            if !(b == '/') { break }
+            let x3_ = q5_
+            o4_ += 1
+        }
+        o4_
+    })
+    (if (slashes > 0) { Option.Some(1 + slashes) } else { Option<u64>.None })
+}
+
+/// The Parser `str` upstream reads the leading content from
+/// (`leading_path_content`): the argument itself, or the first part of a
+/// `dstr`. Returns the Prism literal holding it, the byte range of the
+/// `str`'s own source content (Parser splits a literal into a `dstr` of
+/// its lines, so a multi-line argument's first child is its first line),
+/// and whether that content unescapes.
+pub fn leading_str(node: prism.Node) -> Option<(prism.StringNode, rs.Range, bool)> {
+    let (s, parent_open) = if node.as_string_node() is .Some(s) { (s, Option<Option<prism.Location>>.None) } else {
+        let dstr = (match node.as_interpolated_string_node() { .Some(t6_) => t6_, .None => return .None })
+        let s = (match (match dstr.parts().first() { .Some(t8_) => t8_, .None => return .None }).as_string_node() { .Some(t7_) => t7_, .None => return .None })
+        (s, Option.Some(dstr.opening_loc()))
+    }
+    // A part with no opener is a piece of its parent's content (a
+    // `"...#{}"` or a heredoc Prism splits at interpolation or dedent).
+    let part = parent_open.is_some()
+    let open = (match s.opening_loc() { .Some(x9_) => Option.Some(x9_), .None => rs.opt.flatten(parent_open) })
+    let interpolating = (match open { .Some(o) => interpolating(o.as_slice()), .None => true })
+    let content = s.content_loc()
+    let base = content.start()
+    let len = content.as_slice().len()
+    let chunks = rn.cops.style_string_literals.line_chunks(content.as_slice(), 0, len, interpolating)
+    // A part with its own opener (`"./\nb" 'c'`, `<<X 'c'`) that spans
+    // lines is a nested `dstr`, not a `str`. The lines of a part with no
+    // opener are the parent's children.
+    if part && s.opening_loc().is_some() && chunks.len() > 1 { return .None }
+    let (b, e) = chunks[0]
+    .Some((s, rs.Range { start: base + b, end: base + e }, interpolating))
+}
+
+/// Whether a literal with this opening unescapes (`\x..` and the like).
+pub fn interpolating(open: [u8]) -> bool {
+    if rs.bytes.strip_prefix(open, b"<<") is .Some(id) {
+        let id = ((match rs.bytes.strip_prefix(id, b"~") { .Some(x10_) => Option.Some(x10_), .None => rs.bytes.strip_prefix(id, b"-") }) ?? id)
+        return rs.seq.first(id) != Option.Some('\'')
+    }
+    !(open.starts_with(b"'") || open.starts_with(b"%q"))
+}
+
+/// Whether Parser's value of the `str` whose source content is `chunk` is
+/// broken in its encoding, which `match` raises on (`ArgumentError`):
+/// `gem_declaration.broken` for one line of a literal. A binary source's
+/// strings are `ASCII-8BIT`; any other source is transcoded to UTF-8
+/// before lexing, so only the bytes an escape spells can be invalid: the
+/// line is unescaped again as a double-quoted literal of its UTF-8 text.
+pub fn broken(source: rn.source.SourceFile, interpolating: bool, chunk: [u8]) -> bool needs { prism.C } {
+    if source.encoding().is_binary() || !interpolating { return false }
+    let text = source.decode_bytes(chunk)
+    if !text.contains("\\") { return false }
+    let lit = b"\"".to_vec()
+    let bytes = rs.text.bytes(text)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        match b {
+            '\\' => {
+                lit.push(b)
+                if i < bytes.len() {
+                    lit.push(bytes[i])
+                    i += 1
+                }
+            }
+            '"' => rs.bytes.extend(mut lit, b"\\\"")
+            _ => lit.push(b)
+        }
+    }
+    lit.push('"')
+    let parsed = prism.parse_latest(lit)
+    let stmts = (match parsed.node().as_program_node() { .Some(p) => Option.Some(p.statements()), .None => Option<prism.StatementsNode>.None })
+    (match (match (match stmts { .Some(st) => st.body().first(), .None => Option<prism.Node>.None }) { .Some(n) => (match n.as_string_node() { .Some(s) => Option<Vec<u8>>.Some(s.unescaped().to_vec()), .None => Option<Vec<u8>>.None }), .None => Option<Vec<u8>>.None }) { .Some(v) => rs.bytes.utf8(v).is_none(), .None => false })
+}
+
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) needs { prism.C, rn.cops.Report } {
+    if call.name().as_slice() != b"require_relative" || call.is_safe_navigation() { return }
+    let .Some(first) = (match call.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) else { return }
+    let loc = first.location()
+    let .Some(index) = current_directory_index(loc.as_slice()) else { return }
+    let .Some((s, chunk, interpolating)) = leading_str(first) else { return }
+    let source = self__cx.file.source
+    if broken(source, interpolating, source.raw[chunk.start..chunk.end]) {
+        self_.error(self__cx, call, "ArgumentError", "invalid byte sequence in UTF-8")
+        return
+    }
+    // The `str` value's leading match is the same for its first line.
+    let .Some(len) = redundant_path_length(s.unescaped()) else { return }
+    let begin = loc.start() + index
+    // `begin_pos + redundant_length` counts characters.
+    let lines = source.line_index()
+    let target = lines.char_offset(begin) + len
+    let size = lines.char_offset(source.raw.len())
+    if target > size {
+        // `corrector.remove` raises; `add_offense` runs the block only
+        // when the range's lines are enabled, and adds nothing.
+        if self__cx.file.enabled_lines(COP_NAME, begin, source.raw.len()) {
+            let message = "The range ${lines.char_offset(begin)}...${target} is outside the bounds of the source"
+            self_.error(self__cx, call, "IndexError", move message)
+        }
+        return
+    }
+    let end = begin + len
+    while lines.char_offset(end) > target { end -= 1 }
+    while lines.char_offset(end) < target { end += 1 }
+    let edit = rn.offense.Edit { begin, end, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
+}
+
+/// An exception `on_send` raises, reported at the call.
+pub fn Walker.error(self_: Walker, self__cx: WalkerCx, call: prism.CallNode, class: str, move message: str) needs { rn.cops.Report } {
+    let start = call.location().start()
+    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(self__cx.file.source, start) + 1), column: Option.Some(rn.cops.util.column(self__cx.file.source, start)), class: class.clone(), message })
+}

@@ -1,0 +1,35 @@
+namespace rn.cops.style_select_by_range
+
+/// The offenses' start offsets and the source with every edit applied.
+priv fn run(src: [u8], yml: str) -> (Vec<u64>, Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+    let found = rn.testing.run_cop("AllCops:\n${yml}", COP_NAME, src)
+    let offenses = move found.offenses
+    offenses.sort_by({ a, b => a.begin.cmp(b.begin) })
+    let out = rn.testing.apply(src, offenses.view_of())
+    let starts: Vec<u64> = []
+    for o in offenses { starts.push(o.begin) }
+    (move starts, move out)
+}
+
+priv const IT_SRC: [u8] = b"values.select { it.between?(1, 3) }\nHash.new { it }.select { |x| x.between?(1, 2) }\nvalues.select { _1.between?(1, 3) }\n"
+
+test "it blocks only under prism" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let (o, out) = run(IT_SRC, "  TargetRubyVersion: 3.4\n  ParserEngine: parser_prism\n")
+        assert o == ([0, 36, 84])
+        assert out == b"values.grep(1..3)\nHash.new { it }.grep(1..2)\nvalues.grep(1..3)\n"
+        // The Parser gem reads `it` as a method call: no itblock, and
+        // `Hash.new { it }` is a plain `Hash.new` block.
+        let (o, _) = run(IT_SRC, "  TargetRubyVersion: 3.4\n  ParserEngine: parser_whitequark\n")
+        assert o == ([84])
+    }
+}
+
+test "binary bytes kept" {
+    provide { std.sys.Host, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
+        let src: [u8; 111] = b"# encoding: ascii-8bit\nvalues.select { |x| x.between?(\"a\xff\", \"z\xfe\") }\nvalues.find { |x| !(\"\xe9a\"..\"\xff\").cover?(x) }\n"
+        let (o, out) = run(src, "  TargetRubyVersion: 3.3\n")
+        assert (o.len()) == 2
+        assert out == b"# encoding: ascii-8bit\nvalues.grep(\"a\xff\"..\"z\xfe\")\nvalues.grep_v(\"\xe9a\"..\"\xff\").first\n"
+    }
+}

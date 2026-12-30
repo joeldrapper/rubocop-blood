@@ -1,0 +1,573 @@
+namespace rn.cops.style_single_line_do_end_block
+
+pub const COP_NAME: str = "Style/SingleLineDoEndBlock"
+
+pub const MSG: str = "Prefer multiline `do`...`end` block."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleSingleLineDoEndBlock), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), autocorrect -a/-A (corpus + rubocop spec mini corpus); fixtures with -a/-A under 13 configs: default, Layout/RedundantLineBreak InspectBlocks on/off/department disabled, LineLength Max 20/200/nil/disabled, IndentationStyle IndentationWidth, IndentationWidth Width, cop IndentationWidth, cop disabled, TargetRubyVersion 2.6/3.3/3.4; shapes: heredocs (before do, in body, receiver, x-heredoc, trailing code/comment after end, preceding argument), numblock/itblock, csend, ::Const, super/zsuper, lambdas, block params/locals, rescue/ensure bodies, dstr/xstr/%w/dsym/regexp, string continuations, tab indentation, directives, CRLF, binary/latin-1/invalid UTF-8; single_line? is do/end on one line (a chained block spanning lines counts)" }
+
+@derive(Copy)
+pub struct SingleLineDoEndBlock {
+
+}
+
+pub struct Configured {
+    /// `single_line_blocks_preferred?`, with `CheckSingleLineSuitability`'s
+    /// settings when it holds.
+    suitability: Option<Suitability>
+}
+
+@derive(Copy)
+pub struct Suitability {
+    /// `max_line_length` (`None` when `Layout/LineLength` is disabled).
+    max: Option<i64>
+    /// `tab_indentation_width`.
+    tab_width: i64
+}
+
+pub fn SingleLineDoEndBlock.name(self_: SingleLineDoEndBlock) -> str from {} { COP_NAME }
+
+pub fn SingleLineDoEndBlock.configure(self_: SingleLineDoEndBlock, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `@config.for_enabled_cop('Layout/RedundantLineBreak')['InspectBlocks']`
+    let preferred = config.cop_enabled_in_config("Layout/RedundantLineBreak") && (match config.for_cop_owned("Layout/RedundantLineBreak").get("InspectBlocks") { .Some(x0_) => x0_.truthy(), .None => false })
+    let suitability = if preferred {
+        // `config.for_cop('Layout/LineLength')['Max'] || 120` when enabled.
+        let max = if config.cop_enabled_in_config("Layout/LineLength") {
+            let ll = config.for_cop_owned("Layout/LineLength")
+            Option.Some(match ll.get("Max") {
+                .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => 120
+                .Some(rn.config.value.Value.Int(i)) => i
+                .Some(v) => return .Err("Layout/LineLength Max ${v.inspect()}")
+            })
+        } else { Option<i64>.None }
+        let tab_width = match (match configure_int_or_next(config.for_cop_owned("Layout/IndentationStyle").get("IndentationWidth")) { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) }) {
+            .Some(w) => w
+            .None => match (match configure_int_or_next(cop_config.get("IndentationWidth")) { .Ok(t2_) => t2_, .Err(e_) => return .Err(e_) }) {
+                .Some(w) => w
+                .None => {
+                    ((match configure_int_or_next(config.for_cop_owned("Layout/IndentationWidth").get("Width")) { .Ok(t1_) => t1_, .Err(e_) => return .Err(e_) }) ?? 2)
+                }
+            }
+        }
+        Option.Some(Suitability { max, tab_width })
+    } else { Option<Suitability>.None }
+    .Ok(rn.cops.ConfiguredCop.StyleSingleLineDoEndBlock(Box.new(Configured { suitability })))
+}
+
+pub fn SingleLineDoEndBlock.native_autocorrect(self_: SingleLineDoEndBlock) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
+    let source = file.source
+    let index = source.line_index()
+    let (heredocs, heredocs_cx) = (Heredocs { list: [] }, HeredocsCx { source })
+    let nodes = file.nodes()
+    // The old walk's enter hooks: nodes reached through a typed field
+    // were left out.
+    for id in nodes.ids_of_any([prism.Kind.StringNode, prism.Kind.InterpolatedStringNode, prism.Kind.XStringNode, prism.Kind.InterpolatedXStringNode]) {
+        if nodes.entered(id) { heredocs.add(heredocs_cx, nodes.node(id)) }
+    }
+    let comment_lines: Set<u64> = ({
+        let o5_: Set<u64> = Set.new()
+        for c in file.parse.comments() {
+            let x4_ = index.line_of(c.location().start())
+            let _ = o5_.insert(x4_)
+        }
+        o5_
+    })
+    let (finder, finder_cx) = (Finder { heredocs: heredocs.list, comment_lines, offenses: [] }, FinderCx { cfg: self_, source })
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.SuperNode, prism.Kind.ForwardingSuperNode, prism.Kind.LambdaNode]) { finder.on_node(finder_cx, nodes.node(id)) }
+    finder.offenses
+}
+
+/// A heredoc: its opener's range, the end of its terminator line (without
+/// the line break) and that line.
+@derive(Copy)
+pub struct Heredoc {
+    begin: u64
+    end: u64
+    end_pos: u64
+    end_line: u64
+}
+
+/// What [Heredocs] reads but never changes.
+@derive(Copy)
+pub struct HeredocsCx {
+    source: view rn.source.SourceFile
+}
+
+pub struct Heredocs {
+    list: Vec<Heredoc>
+}
+
+pub fn Heredocs.add(mut self_: Heredocs, self__cx: HeredocsCx, node: prism.Node) {
+    let (opening, closing) = if node.as_string_node() is .Some(s) { (s.opening_loc(), s.closing_loc()) } else if node.as_interpolated_string_node() is .Some(s) { (s.opening_loc(), s.closing_loc()) } else if node.as_x_string_node() is .Some(s) {
+        (Option.Some(s.opening_loc()), Option.Some(s.closing_loc()))
+    } else if node.as_interpolated_x_string_node() is .Some(s) {
+        (Option.Some(s.opening_loc()), Option.Some(s.closing_loc()))
+    } else { return }
+    let (.Some(opening), .Some(closing)) = (opening, closing) else { return }
+    if !opening.as_slice().starts_with(b"<<") { return }
+    let raw = self__cx.source.raw
+    let end_pos = closing.end()
+    if end_pos > closing.start() && raw[end_pos - 1] == '\n' {
+        end_pos -= 1
+        if end_pos > closing.start() && raw[end_pos - 1] == '\r' { end_pos -= 1 }
+    }
+    let end_line = self__cx.source.line_index().line_of(end_pos)
+    self_.list.push(Heredoc { begin: opening.start(), end: opening.end(), end_pos, end_line })
+}
+
+/// Visits a node, with the enter and leave hooks.
+@derive(Copy)
+pub struct FinderCx {
+    cfg: view Configured
+    source: view rn.source.SourceFile
+}
+
+pub struct Finder {
+    heredocs: Vec<Heredoc>
+    comment_lines: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The parts of a Parser block the cop reads.
+@derive(Copy)
+pub struct Block {
+    /// The node holding the whole block (call, super, lambda).
+    owner: prism.Node
+    begin: u64
+    opening: (u64, u64)
+    closing: (u64, u64)
+    /// `do_line`.
+    do_line: (u64, u64)
+    body: Option<prism.Node>
+}
+
+pub fn Finder.block_node(mut self_: Finder, self__cx: FinderCx, owner: prism.Node, begin: u64, block: prism.BlockNode) needs { rx.Cache } {
+    let opening = block.opening_loc()
+    let closing = block.closing_loc()
+    let opening = (opening.start(), opening.end())
+    let do_line = match block.parameters() {
+        .Some(p) => match p.as_block_parameters_node() {
+            .Some(bp) if !block_params_empty(bp) => { (bp.location().start(), bp.location().end()) }
+            _ => opening
+        }
+        .None => opening
+    }
+    self_.check(self__cx, Block { owner, begin, opening, closing: (closing.start(), closing.end()), do_line, body: block.body() })
+}
+
+pub fn Finder.check(mut self_: Finder, self__cx: FinderCx, move b: Block) needs { rx.Cache } {
+    let raw = self__cx.source.raw
+    if raw[b.opening.0..b.opening.1] == b"{" { return }
+    let index = self__cx.source.line_index()
+    // `BlockNode#single_line?`: `do` and `end` on one line.
+    if index.line_of(b.opening.0) != index.line_of(b.closing.0) { return }
+    let line = index.line_of(b.begin)
+    let last_line = index.line_of(b.closing.1)
+    if self__cx.cfg.suitability is .Some(s) && self_.suitable_as_single_line(self__cx, s, b, line, last_line) { return }
+    let corrector = self_.correction(self__cx, b, line)
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: b.begin, end: b.closing.1, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+}
+
+pub fn Finder.suitable_as_single_line(self_: Finder, self__cx: FinderCx, s: Suitability, b: Block, first: u64, last: u64) -> bool needs { rx.Cache } {
+    // `too_long_as_single_line?`
+    if s.max is .Some(max) {
+        // A binary file's lines are `ASCII-8BIT` strings: one byte, one
+        // character (each byte stands in for one char here).
+        let binary = self__cx.source.encoding().is_binary()
+        let lines: Vec<str> = ({
+            let o7_: Vec<str> = []
+            for l in first..=last {
+                let x6_ = ({
+                    if binary {
+                        ({
+                            let o9_ = ""
+                            for b in self__cx.source.line_bytes(l) {
+                                let x8_ = b.to_u32()
+                                o9_.push_scalar(x8_)
+                            }
+                            o9_
+                        })
+                    } else { self__cx.source.line_text(l).clone() }
+                })
+                o7_.push(x6_)
+            }
+            o7_
+        })
+        let single = to_single_line(rs.seq.join(lines, "\n"))
+        if line_length(single, s.tab_width) > max { return false }
+    }
+    // `comment_within?`
+    if ({
+        let o11_ = false
+        for x10_ in first..=last {
+            let l = x10_
+            if (self_.comment_lines.contains(l)) {
+                o11_ = true
+                break
+            }
+        }
+        o11_
+    }) { return false }
+    let (w, w_cx) = (SplitWalker { unsafe_: false }, SplitWalkerCx { source: self__cx.source.raw, index: self__cx.source.line_index(), heredocs: self_.heredocs })
+    w.visit(w_cx, b.owner)
+    !w.unsafe_
+}
+
+pub fn Finder.correction(self_: Finder, self__cx: FinderCx, b: Block, line: u64) -> Option<rn.corrector.Corrector> {
+    let c = rn.corrector.Corrector.new(self__cx.source.raw.len())
+    if self_.heredoc_opened_before_do(self__cx, line, b.opening.0) is .Some(heredoc) {
+        if self_.code_after_end(self__cx, b.closing.1) { return .None }
+        // move_body_after_heredoc
+        let body = (match b.body { .Some(x12_) => Option.Some(body_range(x12_)), .None => Option<(u64, u64)>.None })
+        (match rs.res.ok(c.remove(b.do_line.1, b.closing.1)) { .Some(t13_) => t13_, .None => return .None })
+        if body is .Some((s, e)) {
+            // `body.source`: the buffer's bytes (raw in a binary file).
+            let text: Vec<u8> = ['\n']
+            self__cx.source.buffer_bytes(s, e, mut text)
+            (match rs.res.ok(c.insert_after(heredoc.end_pos, heredoc.end_pos, text)) { .Some(t14_) => t14_, .None => return .None })
+        }
+        let last = ((match body { .Some(r) => self_.trailing_heredoc(self__cx, r), .None => Option<Heredoc>.None }) ?? heredoc)
+        (match rs.res.ok(c.insert_after(last.end_pos, last.end_pos, "\nend")) { .Some(t15_) => t15_, .None => return .None })
+    } else {
+        // break_block_body
+        (match rs.res.ok(c.insert_after(b.do_line.0, b.do_line.1, "\n")) { .Some(t16_) => t16_, .None => return .None })
+        match (match (match b.body { .Some(x20_) => Option.Some(body_range(x20_)), .None => Option<(u64, u64)>.None }) { .Some(r) => self_.trailing_heredoc(self__cx, r), .None => Option<Heredoc>.None }) {
+            .Some(h) => {
+                (match rs.res.ok(c.remove(b.closing.0, b.closing.1)) { .Some(t17_) => t17_, .None => return .None })
+                (match rs.res.ok(c.insert_after(h.end_pos, h.end_pos, "\nend")) { .Some(t18_) => t18_, .None => return .None })
+            }
+            .None => (match rs.res.ok(c.insert_before(b.closing.0, b.closing.1, "\n")) { .Some(t19_) => t19_, .None => return .None })
+        }
+    }
+    .Some(move c)
+}
+
+/// The heredoc opened on `line` before `do` whose body ends lowest.
+pub fn Finder.heredoc_opened_before_do(self_: Finder, self__cx: FinderCx, line: u64, do_begin: u64) -> Option<Heredoc> {
+    let index = self__cx.source.line_index()
+    let best: Option<Heredoc> = Option<Heredoc>.None
+    for h in self_.heredocs {
+        if index.line_of(h.begin) == line && h.end <= do_begin && (match best { .Some(b) => h.end_line > b.end_line, .None => true }) { best = Option.Some(h) }
+    }
+    best
+}
+
+/// `trailing_heredoc(body)`: the body's heredoc ending lowest.
+pub fn Finder.trailing_heredoc(self_: Finder, self__cx: FinderCx, a21_: (u64, u64)) -> Option<Heredoc> {
+    let (s, e) = a21_
+    let best: Option<Heredoc> = Option<Heredoc>.None
+    for h in self_.heredocs {
+        if h.begin >= s && h.end <= e && (match best { .Some(b) => h.end_line > b.end_line, .None => true }) { best = Option.Some(h) }
+    }
+    best
+}
+
+/// `code_after_end?`: the rest of `end`'s line, stripped, is neither
+/// empty nor a comment.
+pub fn Finder.code_after_end(self_: Finder, self__cx: FinderCx, end: u64) -> bool {
+    let raw = self__cx.source.raw
+    let stop = (match ({
+        let o23_: Option<u64> = .None
+        let i24_: u64 = 0
+        for x22_ in raw[end..] {
+            let b = x22_
+            if (b == '\n') {
+                o23_ = .Some(i24_)
+                break
+            }
+            i24_ += 1
+        }
+        o23_
+    }) { .Some(i) => end + i, .None => raw.len() })
+    let rest = raw[end..stop]
+    let start = ({
+        let o26_: Option<u64> = .None
+        let i27_: u64 = 0
+        for x25_ in rest {
+            let b = x25_
+            if (!code_after_end_is_space(b)) {
+                o26_ = .Some(i27_)
+                break
+            }
+            i27_ += 1
+        }
+        o26_
+    })
+    match start {
+        .None => false
+        .Some(i) => rest[i] != '#'
+    }
+}
+
+pub fn block_params_empty(bp: prism.BlockParametersNode) -> bool {
+    if bp.locals().first().is_some() { return false }
+    match bp.parameters() {
+        .None => true
+        .Some(p) => {
+            p.requireds().first().is_none() && p.optionals().first().is_none() && p.rest().is_none() && p.posts().first().is_none() && p.keywords().first().is_none() && p.keyword_rest().is_none() && p.block().is_none()
+        }
+    }
+}
+
+pub fn loc_range(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+/// The Parser range of a block's body (`begin_body`).
+pub fn body_range(body: prism.Node) -> (u64, u64) {
+    let .Some(begin) = body.as_begin_node() else { return loc_range(body) }
+    let compound = (match begin.statements() { .Some(s) => ({
+        if s.body().first().is_some() { Option.Some(loc_range(s.as_node())) } else { Option<(u64, u64)>.None }
+    }), .None => Option<(u64, u64)>.None })
+    let result = compound
+    if begin.rescue_clause() is .Some(first) {
+        let bodies: Vec<(u64, u64)> = []
+        let cur = Option.Some(first)
+        while cur is .Some(r) {
+            let kw = r.keyword_loc()
+            let end = kw.end()
+            if ({
+                let o29_: Option<prism.Node> = .None
+                for x28_ in r.exceptions().iter() { o29_ = .Some(x28_) }
+                o29_
+            }) is .Some(last) { end = last.location().end() }
+            if r.reference() is .Some(v) { end = v.location().end() }
+            if r.then_keyword_loc() is .Some(t) { end = t.end() }
+            if r.statements() is .Some(s) && s.body().first().is_some() { end = s.location().end() }
+            bodies.push((kw.start(), end))
+            cur = r.subsequent()
+        }
+        let start = (match compound { .Some(c) => c.0, .None => bodies[0].0 })
+        let end = match begin.else_clause() {
+            .Some(e) => match e.statements() {
+                .Some(s) if s.body().first().is_some() => s.location().end()
+                _ => e.else_keyword_loc().end()
+            }
+            .None => rs.opt.unwrap(rs.seq.last(bodies)).1
+        }
+        result = Option.Some((start, end))
+    }
+    if begin.ensure_clause() is .Some(ens) {
+        let kw = ens.ensure_keyword_loc()
+        let start = (match result { .Some(r) => r.0, .None => kw.start() })
+        let end = match ens.statements() {
+            .Some(s) if s.body().first().is_some() => s.location().end()
+            _ => kw.end()
+        }
+        result = Option.Some((start, end))
+    }
+    (result ?? loc_range(body))
+}
+
+/// `CheckSingleLineSuitability#to_single_line` (`\s` and `\w` spelled out:
+/// Ruby's are ASCII-only).
+pub fn to_single_line(source: str) -> str needs { rx.Cache } {
+    let s = "[ \\t\\n\\v\\f\\r]"
+    let out = rx.raw("\" *\\\\\\n${s}*'").replace_all(source, { _ => "\" + '".clone() })
+    let out = rx.raw("' *\\\\\\n${s}*\"").replace_all(out, { _ => "' + \"".clone() })
+    let out = rx.raw("([\"']) *\\\\\\n${s}*\\1").replace_all(out, { _ => "".clone() })
+    let out = rx.raw("\\n[ \\t\\n\\v\\f\\r]*(?=(&)?\\.[a-zA-Z0-9_])").replace_all(out, { _ => "".clone() })
+    rx.raw("${s}*\\\\?\\n${s}*").replace_all(out, { _ => " ".clone() })
+}
+
+/// `line_length`: characters, leading tabs widened.
+pub fn line_length(line: str, tab_width: i64) -> i64 {
+    let count = ({
+        let o31_: u64 = 0
+        for x30_ in rs.text.chars(line) { o31_ += 1 }
+        o31_
+    }).to_i64()
+    // `line.match?(/^[^\t]/)`: some line starts with anything but a tab.
+    if !line.starts_with("\t") || ({
+        let o33_ = false
+        let n34_: u64 = 0
+        for x32_ in rs.text.split(line, "\n") {
+            n34_ += 1
+            if n34_ <= 1 { continue }
+            let l = x32_
+            if (!l.is_empty() && !l.starts_with("\t")) {
+                o33_ = true
+                break
+            }
+        }
+        o33_
+    }) { return count }
+    let index = (({
+        let o36_: Option<u64> = .None
+        let i37_: u64 = 0
+        for x35_ in rs.text.chars(line) {
+            let c = x35_
+            if (c != '\t') {
+                o36_ = .Some(i37_)
+                break
+            }
+            i37_ += 1
+        }
+        o36_
+    }) ?? 0).to_i64()
+    count + index * (tab_width - 1)
+}
+
+/// What [SplitWalker] reads but never changes.
+@derive(Copy)
+pub struct SplitWalkerCx {
+    source: [u8]
+    index: view rn.source.LineIndex
+    heredocs: [Heredoc]
+}
+
+/// `safe_to_split?`'s descendant checks: finds a node that makes it false.
+pub struct SplitWalker {
+    unsafe_: bool
+}
+
+pub fn SplitWalker.is_heredoc(self_: SplitWalker, self__cx: SplitWalkerCx, begin: u64) -> bool {
+    ({
+        let o39_ = false
+        for x38_ in self__cx.heredocs {
+            let h = x38_
+            if (h.begin == begin) {
+                o39_ = true
+                break
+            }
+        }
+        o39_
+    })
+}
+
+pub fn SplitWalker.multiline(self_: SplitWalker, self__cx: SplitWalkerCx, node: prism.Node) -> bool {
+    let (s, e) = loc_range(node)
+    self__cx.index.line_of(s) != self__cx.index.line_of(e)
+}
+
+/// A regexp's string part keeps its source in Parser: it holds a
+/// newline only when the source does.
+pub fn SplitWalker.regexp_part(mut self_: SplitWalker, self__cx: SplitWalkerCx, part: prism.Node) {
+    let (s, e) = loc_range(part)
+    if rs.seq.contains(self__cx.source[s..e], '\n') { self_.unsafe_ = true }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn SplitWalker.visit(mut self_: SplitWalker, self__cx: SplitWalkerCx, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(self__cx, node) } else { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn SplitWalker.visit_direct(mut self_: SplitWalker, self__cx: SplitWalkerCx, node: prism.Node) {
+    match node.kind() {
+        .StatementsNode => self_.visit_statements_node(self__cx, rs.opt.unwrap(node.as_statements_node()))
+        .InNode => self_.visit_in_node(self__cx, rs.opt.unwrap(node.as_in_node()))
+        .InterpolatedRegularExpressionNode => self_.visit_interpolated_regular_expression_node(self__cx, rs.opt.unwrap(node.as_interpolated_regular_expression_node()))
+        .InterpolatedMatchLastLineNode => self_.visit_interpolated_match_last_line_node(self__cx, rs.opt.unwrap(node.as_interpolated_match_last_line_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn SplitWalker.visit_below(mut self_: SplitWalker, self__cx: SplitWalkerCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn SplitWalker.visit_branch_node_enter(mut self_: SplitWalker, self__cx: SplitWalkerCx, node: prism.Node) {
+    let bad = match node {
+        k40_ if (k40_.kind() == prism.Kind.IfNode || k40_.kind() == prism.Kind.UnlessNode || k40_.kind() == prism.Kind.CaseNode || k40_.kind() == prism.Kind.DefNode || k40_.kind() == prism.Kind.RescueModifierNode) => true
+        k41_ if k41_.kind() == prism.Kind.BeginNode => {
+            let b = rs.opt.unwrap(node.as_begin_node())
+            b.begin_keyword_loc().is_some() || b.rescue_clause().is_some() || b.ensure_clause().is_some()
+        }
+        k42_ if k42_.kind() == prism.Kind.InterpolatedStringNode => self_.is_heredoc(self__cx, loc_range(node).0)
+        k43_ if (k43_.kind() == prism.Kind.ParenthesesNode || k43_.kind() == prism.Kind.EmbeddedStatementsNode) => { self_.multiline(self__cx, node) }
+        k44_ if k44_.kind() == prism.Kind.SymbolNode => self_.multiline(self__cx, node)
+        _ => false
+    }
+    if bad { self_.unsafe_ = true }
+}
+
+pub fn SplitWalker.visit_leaf_node_enter(mut self_: SplitWalker, self__cx: SplitWalkerCx, node: prism.Node) {
+    let bad = if node.as_string_node() is .Some(s) {
+        rs.seq.contains(s.unescaped(), '\n') || self_.is_heredoc(self__cx, loc_range(node).0)
+    } else if node.as_x_string_node() is .Some(s) { rs.seq.contains(s.unescaped(), '\n') } else if node.as_symbol_node().is_some() { self_.multiline(self__cx, node) } else if node.as_regular_expression_node() is .Some(r) {
+        let c = r.content_loc()
+        rs.seq.contains(self__cx.source[c.start()..c.end()], '\n')
+    } else if node.as_match_last_line_node() is .Some(r) {
+        let c = r.content_loc()
+        rs.seq.contains(self__cx.source[c.start()..c.end()], '\n')
+    } else { false }
+    if bad { self_.unsafe_ = true }
+}
+
+// Typed children skip `visit_branch_node_enter`, so bodies of several
+// statements (Parser `begin`s) are checked here.
+pub fn SplitWalker.visit_statements_node(mut self_: SplitWalker, self__cx: SplitWalkerCx, node: prism.StatementsNode) {
+    if node.body().len() >= 2 && self_.multiline(self__cx, node.as_node()) { self_.unsafe_ = true }
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn SplitWalker.visit_in_node(mut self_: SplitWalker, self__cx: SplitWalkerCx, node: prism.InNode) {
+    // `in pattern if guard`: Parser's `if_guard`, not an `if`.
+    let pattern = node.pattern()
+    if pattern.as_if_node() is .Some(i) {
+        self_.visit(self__cx, i.predicate())
+        if i.statements() is .Some(s) { self_.visit_statements_node(self__cx, s) }
+    } else if pattern.as_unless_node() is .Some(u) {
+        self_.visit(self__cx, u.predicate())
+        if u.statements() is .Some(s) { self_.visit_statements_node(self__cx, s) }
+    } else { self_.visit(self__cx, pattern) }
+    if node.statements() is .Some(s) { self_.visit_statements_node(self__cx, s) }
+}
+
+pub fn SplitWalker.visit_interpolated_regular_expression_node(mut self_: SplitWalker, self__cx: SplitWalkerCx, node: prism.InterpolatedRegularExpressionNode) {
+    for part in node.parts().iter() {
+        if part.as_string_node().is_some() { self_.regexp_part(self__cx, part) } else { self_.visit(self__cx, part) }
+    }
+}
+
+pub fn SplitWalker.visit_interpolated_match_last_line_node(mut self_: SplitWalker, self__cx: SplitWalkerCx, node: prism.InterpolatedMatchLastLineNode) {
+    for part in node.parts().iter() {
+        if part.as_string_node().is_some() { self_.regexp_part(self__cx, part) } else { self_.visit(self__cx, part) }
+    }
+}
+
+pub fn Finder.on_node(mut self_: Finder, self__cx: FinderCx, node: prism.Node) needs { rx.Cache } {
+    if node.as_call_node() is .Some(call) {
+        if (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(block) {
+            self_.block_node(self__cx, call.as_node(), call.location().start(), block)
+        }
+    } else if node.as_super_node() is .Some(sup) {
+        if (match sup.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(block) {
+            self_.block_node(self__cx, sup.as_node(), sup.location().start(), block)
+        }
+    } else if node.as_forwarding_super_node() is .Some(fwd) {
+        if fwd.block() is .Some(block) {
+            self_.block_node(self__cx, fwd.as_node(), fwd.location().start(), block)
+        }
+    } else if node.as_lambda_node() is .Some(lambda) {
+        let opening = lambda.opening_loc()
+        let closing = lambda.closing_loc()
+        let opening = (opening.start(), opening.end())
+        self_.check(self__cx, Block { owner: lambda.as_node(), begin: lambda.location().start(), opening, closing: (closing.start(), closing.end()), do_line: opening, body: lambda.body() })
+    }
+}
+
+pub fn configure_int_or_next(v: Option<view rn.config.value.Value>) -> Result<Option<i64>, str> {
+    match v {
+        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => Result<Option<i64>, str>.Ok(Option<i64>.None)
+        .Some(rn.config.value.Value.Int(i)) => Result<Option<i64>, str>.Ok(Option.Some(i))
+        .Some(v) => Result<Option<i64>, str>.Err("indentation width ${v.inspect()}")
+    }
+}
+
+pub fn code_after_end_is_space(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | 0 => true
+        _ => false
+    }
+}

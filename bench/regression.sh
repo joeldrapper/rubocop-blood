@@ -41,7 +41,7 @@ if [ "${SKIP_PREPARE:-}" != 1 ]; then
   done
 fi
 if [ "${SKIP_BUILD:-}" != 1 ]; then
-  cargo build --release --locked || exit 1
+  mkdir -p target/release && blood build --release -o target/release/rubocop-native || exit 1
 fi
 
 failed=()

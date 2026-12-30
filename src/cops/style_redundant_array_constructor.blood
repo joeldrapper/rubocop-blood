@@ -1,0 +1,112 @@
+namespace rn.cops.style_redundant_array_constructor
+
+pub const COP_NAME: str = "Style/RedundantArrayConstructor"
+
+pub const MSG: str = "Remove the redundant `Array` constructor."
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantArrayConstructor), notes: "verified 0 diffs: spec corpus (14), 5 default repos, enabled variant on 3 repos, edge files (Array.new/::Array/Array[]/Array(), blocks, &., comments, heredocs, `- 1`, CRLF, BOM, multibyte, tabs) at Ruby 2.7 and 3.4; acdiff -a/-A 0 diffs" }
+
+@derive(Copy)
+pub struct RedundantArrayConstructor {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn RedundantArrayConstructor.name(self_: RedundantArrayConstructor) -> str from {} { COP_NAME }
+
+pub fn RedundantArrayConstructor.configure(self_: RedundantArrayConstructor, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantArrayConstructor(Box.new(Configured {})))
+}
+
+pub fn RedundantArrayConstructor.native_autocorrect(self_: RedundantArrayConstructor) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source.raw.len(), file.nodes()) }
+
+pub fn check(len: u64, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let v = Checker { len, offenses: [] }
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode]) { v.on_node(nodes.node(id)) }
+    v.offenses
+}
+
+pub struct Checker {
+    len: u64
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// The single Parser argument of `call`, if it is an array literal.
+pub fn single_array_arg(call: prism.CallNode) -> Option<prism.Node> {
+    if (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { return .None }
+    let list = (match call.arguments() { .Some(t0_) => t0_, .None => return .None }).arguments()
+    if list.len() != 1 { return .None }
+    let arg = (match list.first() { .Some(t1_) => t1_, .None => return .None })
+    if arg.as_array_node().is_none() { return .None }
+    .Some(arg)
+}
+
+pub fn range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+pub fn Checker.on_send(mut self_: Checker, call: prism.CallNode) {
+    if call.is_safe_navigation() { return }
+    let .Some(selector) = call.message_loc() else { return }
+    let selector = (selector.start(), selector.end())
+    let node = rn.cops.util.shapes.send_range(call)
+    match call.name().as_slice() {
+        k2_ if k2_ == b"new" => {
+            let .Some(recv) = call.receiver() else { return }
+            if !rn.cops.util.shapes.is_global_const(recv, [b"Array"]) { return }
+            let .Some(array) = single_array_arg(call) else { return }
+            let r = range(recv)
+            self_.register((r.0, selector.1), node, range(array))
+        }
+        k3_ if k3_ == b"Array" => {
+            if call.receiver().is_some() { return }
+            let .Some(array) = single_array_arg(call) else { return }
+            self_.register(selector, node, range(array))
+        }
+        k4_ if k4_ == b"[]" => {
+            let .Some(recv) = call.receiver() else { return }
+            if !rn.cops.util.shapes.is_global_const(recv, [b"Array"]) { return }
+            self_.register(range(recv), node, (selector.0, node.1))
+        }
+        _ => {}
+    }
+}
+
+/// The `send` inside `Array[x] op= y` (Prism's index write nodes).
+pub fn Checker.on_index_write(mut self_: Checker, receiver: Option<prism.Node>, safe_navigation: bool, opening: (u64, u64), closing: (u64, u64)) {
+    if safe_navigation { return }
+    let .Some(recv) = receiver else { return }
+    if !rn.cops.util.shapes.is_global_const(recv, [b"Array"]) { return }
+    let r = range(recv)
+    let node = (r.0, closing.1)
+    self_.register(r, node, (opening.0, node.1))
+}
+
+pub fn Checker.register(mut self_: Checker, offense: (u64, u64), node: (u64, u64), keep: (u64, u64)) {
+    let c = rn.corrector.Corrector.new(self_.len)
+    // Both ranges lie inside the source and do not overlap.
+    let _ = c.remove(node.0, keep.0)
+    let _ = c.remove(keep.1, node.1)
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: offense.0, end: offense.1, correctable: true, corrector: Option.Some(move c), ..rn.offense.Offense.default() })
+}
+
+pub fn loc(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+/// The old walk's `visit_*` overrides, before they recursed.
+pub fn Checker.on_node(mut self_: Checker, n: prism.Node) {
+    if n.as_call_node() is .Some(node) { self_.on_send(node) } else if n.as_index_operator_write_node() is .Some(node) {
+        self_.on_index_write(node.receiver(), node.is_safe_navigation(), loc(node.opening_loc()), loc(node.closing_loc()))
+    } else if n.as_index_or_write_node() is .Some(node) {
+        self_.on_index_write(node.receiver(), node.is_safe_navigation(), loc(node.opening_loc()), loc(node.closing_loc()))
+    } else if n.as_index_and_write_node() is .Some(node) {
+        self_.on_index_write(node.receiver(), node.is_safe_navigation(), loc(node.opening_loc()), loc(node.closing_loc()))
+    }
+}

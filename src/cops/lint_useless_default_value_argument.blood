@@ -1,0 +1,183 @@
+namespace rn.cops.lint_useless_default_value_argument
+
+pub const COP_NAME: str = "Lint/UselessDefaultValueArgument"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUselessDefaultValueArgument), notes: "0 diffs: spec corpus, 5 repos own + default config, AllowedReceivers as array and as string, edge cases (nested body sends, receiver names, CRLF), autocorrect -a/-A" }
+
+pub const MSG: str = "Block supersedes default value argument."
+
+@derive(Copy)
+pub struct UselessDefaultValueArgument {
+
+}
+
+pub enum Allowed {
+    List(Vec<Vec<u8>>)
+    Substring(Vec<u8>)
+}
+
+pub struct Cfg {
+    allowed: Allowed
+}
+
+pub fn UselessDefaultValueArgument.name(self_: UselessDefaultValueArgument) -> str from {} { COP_NAME }
+
+pub fn UselessDefaultValueArgument.native_autocorrect(self_: UselessDefaultValueArgument) -> bool { true }
+
+pub fn UselessDefaultValueArgument.configure(self_: UselessDefaultValueArgument, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allowed = match cop_config.get("AllowedReceivers") {
+        .None => Allowed.List([])
+        .Some(rn.config.value.Value.Array(a)) => Allowed.List(({
+            let o1_: Vec<Vec<u8>> = []
+            for v in a {
+                let .Some(x0_) = match v {
+                    rn.config.value.Value.Str(s) => Option<Vec<u8>>.Some(std.bytes.of_str(s))
+                    _ => Option<Vec<u8>>.None
+                } else { continue }
+                o1_.push(x0_)
+            }
+            o1_
+        }))
+        .Some(rn.config.value.Value.Str(s)) => Allowed.Substring(std.bytes.of_str(s))
+        .Some(_) => return .Err("unsupported AllowedReceivers".clone())
+    }
+    .Ok(rn.cops.ConfiguredCop.LintUselessDefaultValueArgumentCfg(Box.new(Cfg { allowed })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_, src: file.source.raw })
+    for (_, c) in file.nodes().calls() { w.on_block_call(w_cx, c) }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    cfg: view Cfg
+    src: [u8]
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `(const _ :Array)`.
+pub fn is_array_const(node: prism.Node) -> bool {
+    if node.as_constant_read_node() is .Some(c) { return c.name().as_slice() == b"Array" }
+    if node.as_constant_path_node() is .Some(p) {
+        return (match p.name() { .Some(n) => n.as_slice() == b"Array", .None => false })
+    }
+    false
+}
+
+pub fn is_const(node: prism.Node) -> bool {
+    node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some()
+}
+
+/// Whether a call is one `on_send` runs for: `fetch`/`new` with a receiver.
+pub fn visited_send(call: prism.CallNode) -> bool {
+    call.receiver().is_some() && match (call.name().as_slice()) {
+        k2_ if (k2_ == b"fetch" || k2_ == b"new") => true
+        _ => false
+    }
+}
+
+/// Parser's generic `receiver` of a node (see the module docs).
+pub fn parser_receiver(node: prism.Node) -> Option<prism.Node> {
+    if node.as_call_node() is .Some(c) { return c.receiver() }
+    if node.as_def_node() is .Some(d) { return d.receiver() }
+    .None
+}
+
+/// Parser's `source` of a node, CRLF folded.
+pub fn Walker.source(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Vec<u8> {
+    let (b, e) = match node.as_call_node() {
+        .Some(c) if rn.cops.util.shapes.literal_block(c).is_none() => rn.cops.util.shapes.send_range(c)
+        _ => {
+            let l = node.location()
+            (l.start(), l.end())
+        }
+    }
+    let text = self__cx.src[b..e]
+    let out = Vec.with_capacity(text.len())
+    let i3_: u64 = 0
+    for x4_ in text {
+        let (i, c) = (i3_, x4_)
+        i3_ += 1
+        if !(c == '\r' && rs.seq.get(text, i + 1) == Option.Some('\n')) { out.push(c) }
+    }
+    out
+}
+
+/// `AllowedReceivers#receiver_name`.
+pub fn Walker.receiver_name(self_: Walker, self__cx: WalkerCx, receiver: prism.Node) -> Vec<u8> {
+    if parser_receiver(receiver) is .Some(rr) && !is_const(rr) { return self_.receiver_name(self__cx, rr) }
+    if receiver.as_call_node() is .Some(c) && rn.cops.util.shapes.literal_block(c).is_none() && !c.is_safe_navigation() {
+        let name = c.name().as_slice().to_vec()
+        return match c.receiver() {
+            .Some(r) => {
+                let out = self_.receiver_name(self__cx, r)
+                out.push('.')
+                rs.bytes.extend(mut out, name)
+                out
+            }
+            .None => name
+        }
+    }
+    self_.source(self__cx, receiver)
+}
+
+pub fn Walker.allowed_receiver(self_: Walker, self__cx: WalkerCx, receiver: prism.Node) -> bool {
+    let name = self_.receiver_name(self__cx, receiver)
+    match self__cx.cfg.allowed {
+        Allowed.List(l) => rs.bytes.among(l, name)
+        Allowed.Substring(s) => {
+            name.is_empty() || rs.bytes.windows(s, name.len()).any({ w => w == name })
+        }
+    }
+}
+
+/// `default_value_argument_and_block` on the block of `call`: the
+/// `key`/`size` and default value nodes.
+pub fn Walker.matched(call: prism.CallNode) -> Option<(prism.Node, prism.Node)> {
+    let receiver = (match call.receiver() { .Some(t7_) => t7_, .None => return .None })
+    let .Some(arguments) = call.arguments() else { return .None }
+    let args: Vec<prism.Node> = []
+    for a in arguments.arguments().iter() { args.push(a) }
+    if args.len() != 2 { return .None }
+    let name = call.name()
+    let ok = match name.as_slice() {
+        k11_ if k11_ == b"fetch" => true
+        k12_ if k12_ == b"new" => !call.is_safe_navigation() && is_array_const(receiver)
+        _ => false
+    }
+    if !ok { return .None }
+    .Some((args[0], args[1]))
+}
+
+/// `on_send` for a visited send whose receiver is `receiver` and whose
+/// parent is the block of `outer`.
+pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, outer: prism.CallNode, receiver: prism.Node) {
+    let .Some((prev, default)) = Walker.matched(outer) else { return }
+    if self_.allowed_receiver(self__cx, receiver) { return }
+    if default.as_keyword_hash_node().is_some() { return }
+    let dl = default.location()
+    let (begin, end) = (dl.start(), dl.end())
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    let edit = rn.offense.Edit { begin: prev.location().end(), end, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
+}
+
+pub fn Walker.on_block_call(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
+    let .Some(block) = rn.cops.util.shapes.literal_block(call) else { return }
+    // The block's own send.
+    if visited_send(call) && call.receiver() is .Some(r) { self_.check(self__cx, call, r) }
+    // The block's whole body.
+    let .Some(body) = block.body() else { return }
+    let .Some(stmts) = body.as_statements_node() else { return }
+    let list = stmts.body()
+    if list.len() != 1 { return }
+    let .Some(inner) = (match list.first() { .Some(n) => n.as_call_node(), .None => Option<prism.CallNode>.None }) else { return }
+    if rn.cops.util.shapes.literal_block(inner).is_some() || !visited_send(inner) { return }
+    if inner.receiver() is .Some(r) { self_.check(self__cx, call, r) }
+}

@@ -1,0 +1,155 @@
+namespace rn.cops.migration_department_name
+
+pub const COP_NAME: str = "Migration/DepartmentName"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.MigrationDepartmentName), notes: "0 diffs: spec corpus, 10 corpus variants, difftest, -a/-A (corpus + spec mini corpus), fixtures (plain/-a/-A, default/plugin configs) for disable/enable/todo, bare/wrongly-qualified/renamed/removed/unknown/plugin names, departments, all, comma/space/tab lists, -- reasons, trailing and multiple directives, strings/heredocs/=begin/__END__, CRLF, latin-1 and invalid bytes, disabled offense lines, AmbiguousCopName cop error" }
+
+pub const MSG: str = "Department name is missing."
+
+@derive(Copy)
+pub struct DepartmentName {
+
+}
+
+pub fn DepartmentName.name(self_: DepartmentName) -> str from {} { COP_NAME }
+
+pub fn DepartmentName.configure(self_: DepartmentName, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.MigrationDepartmentNameCfg(Box.new(Cfg { registry: config.registry().to_owned(), legacy: legacy_cop_names(config) })))
+}
+
+/// `ConfigObsoletion.legacy_cop_names` of the configuration's tables.
+pub fn legacy_cop_names(config: rn.config.config.Config) -> Vec<str> {
+    match config.lent {
+        .Some(t) => t.obsoletion.legacy_cop_names()
+        .None => config.own[0].obsoletion.legacy_cop_names()
+    }
+}
+
+pub fn DepartmentName.native_autocorrect(self_: DepartmentName) -> bool { true }
+
+pub struct Cfg {
+    registry: rn.config.registry.Registry
+    /// `ConfigObsoletion.legacy_cop_names`, in order.
+    legacy: Vec<str>
+}
+
+/// `\W`: anything but ASCII `[A-Za-z0-9_]` (non-ASCII bytes included).
+pub fn non_word(b: u8) -> bool { !(rs.byte.is_ascii_alphanumeric(b) || b == '_') }
+
+/// What `String#strip` removes.
+pub fn strip_byte(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' | 0 => true
+        _ => false
+    }
+}
+
+/// The length of `# *rubocop *: *((dis|en)able|todo) +` at the start of
+/// `t`, if it matches.
+pub fn header_len(t: [u8]) -> Option<u64> {
+    if rs.seq.first(t) != Option.Some('#') { return .None }
+    let i = header_len_spaces(t, 1)
+    if !t[i..].starts_with(b"rubocop") { return .None }
+    i = header_len_spaces(t, i + 7)
+    if rs.seq.get(t, i) != .Some(':') { return .None }
+    i += 1
+    i = header_len_spaces(t, i)
+    let rest = t[i..]
+    i += if rest.starts_with(b"disable") { 7 } else if rest.starts_with(b"enable") { 6 } else if rest.starts_with(b"todo") { 4 } else { return .None }
+    if rs.seq.get(t, i) != Option.Some(' ') { return .None }
+    .Some(header_len_spaces(t, i))
+}
+
+/// `valid_content_token?` for a stripped piece.
+pub fn Cfg.valid(self_: Cfg, token: [u8]) -> bool {
+    for b in token {
+        if non_word(b) { return true }
+    }
+    for i in 0..rs.num.saturating_sub(token.len(), 2) {
+        if token[i..i + 3] == b"all" { return true }
+    }
+    match rs.bytes.utf8(token) {
+        .Some(s) => self_.registry.is_department(s)
+        .None => false
+    }
+}
+
+/// The correction's replacement: `Ok(None)` for an empty corrector,
+/// `Err` with `AmbiguousCopName`'s message.
+pub fn Cfg.qualify(self_: Cfg, name: str) -> Result<Option<str>, str> {
+    let warnings: Vec<(str, str)> = []
+    let q = match self_.registry.qualified_cop_name(name, "", mut warnings, true) {
+        .Ok(q) => q.clone()
+        .Err(e) => return .Err(e.message.clone())
+    }
+    if q.contains("/") { return .Ok(.Some(move q)) }
+    for l in self_.legacy {
+        let parts = rs.text.split(l, "/")
+        if parts.len() > 1 && !parts[1].is_empty() && parts[1] == name { return .Ok(.Some(l.clone())) }
+    }
+    .Ok(.None)
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let raw = file.source.raw
+    let offenses: Vec<rn.offense.Offense> = []
+    for comment in rn.directives.comments.comments(file.parse) {
+        let text = comment.text(raw)
+        let .Some(header) = header_len(text) else { continue }
+        let rest = text[header..]
+        let pos: u64 = 0
+        while pos < rest.len() {
+            // `/[^,]+|\W+/`
+            let to = pos
+            if rest[pos] != ',' {
+                while to < rest.len() && rest[to] != ',' { to += 1 }
+            } else {
+                while to < rest.len() && non_word(rest[to]) { to += 1 }
+            }
+            let len = to - pos
+            let name = rest[pos..pos + len]
+            let lead: u64 = 0
+            while lead < name.len() && strip_byte(name[lead]) { lead += 1 }
+            let trail: u64 = 0
+            while trail < name.len() - lead && strip_byte(name[name.len() - 1 - trail]) { trail += 1 }
+            let trimmed = name[lead..name.len() - trail]
+            if !self_.valid(trimmed) {
+                let begin = comment.begin + header + pos
+                let end = begin + trimmed.len()
+                let o = rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, ..rn.offense.Offense.default() }
+                if file.enabled_lines(COP_NAME, begin, end) {
+                    // Only ASCII bytes are in the range (see the module docs).
+                    let cop_name = std.text.from_utf8_lossy(raw[begin..end])
+                    match self_.qualify(cop_name) {
+                        .Ok(.Some(replacement)) => {
+                            o.correctable = true
+                            o.edits.push(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })
+                        }
+                        .Ok(.None) => {}
+                        .Err(message) => {
+                            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option<u64>.None, column: Option<u64>.None, class: "RuboCop::Cop::AmbiguousCopName", message })
+                            return offenses
+                        }
+                    }
+                }
+                offenses.push(move o)
+            }
+            let other = false
+            for b in name {
+                if !(rs.byte.is_ascii_alphabetic(b) || b == '/' || b == ',' || b == ' ') {
+                    other = true
+                    break
+                }
+            }
+            if other { break }
+            pos += len
+        }
+    }
+    offenses
+}
+
+pub fn header_len_spaces(t: [u8], i: u64) -> u64 {
+    let to = i
+    while to < t.len() && t[to] == ' ' { to += 1 }
+    to
+}

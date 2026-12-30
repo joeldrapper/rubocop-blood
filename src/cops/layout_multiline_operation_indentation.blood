@@ -1,0 +1,218 @@
+namespace rn.cops.layout_multiline_operation_indentation
+
+pub const COP_NAME: str = "Layout/MultilineOperationIndentation"
+
+@derive(Copy, Eq)
+pub enum Style {
+    Aligned
+    Indented
+}
+
+/// The cop with its configuration read.
+@derive(Copy)
+pub struct Settings {
+    style: Style
+    /// `configured_indentation_width`.
+    width: i64
+    /// `Layout/IndentationWidth` `Width`.
+    base_width: i64
+    /// `Layout/IndentationStyle: tabs`: `AlignmentCorrector` corrects
+    /// nothing, so offenses are not correctable.
+    tabs: bool
+    /// The target Ruby parses `_1` blocks as `numblock`.
+    numblock: bool
+    /// The target Ruby parses `it` blocks as `itblock`.
+    itblock: bool
+}
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutMultilineOperationIndentation), notes: "0 diffs: spec corpus (g01-g10, 51 offenses), edge cases (CRLF, BOM, multibyte, tabs, heredocs, =begin, guards, numblock/itblock), all 5 default repos (1,399) and 6 option variants; -a/-A acdiff 0 diffs incl. variants" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct MultilineOperationIndentation {
+
+}
+
+pub fn MultilineOperationIndentation.name(self_: MultilineOperationIndentation) -> str from {} { COP_NAME }
+
+pub fn MultilineOperationIndentation.configure(self_: MultilineOperationIndentation, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match cop_config.get("EnforcedStyle") {
+        .None => Style.Aligned
+        .Some(v) => match v.as_str() {
+            .Some("aligned") => Style.Aligned
+            .Some("indented") => Style.Indented
+            _ => return .Err("unsupported EnforcedStyle ${v.to_s()}")
+        }
+    }
+    // `validate_config` raises a ValidationError: leave it to upstream.
+    if style == Style.Aligned && (match cop_config.get("IndentationWidth") { .Some(v) => v.truthy(), .None => false }) { return .Err("IndentationWidth with EnforcedStyle aligned") }
+    let (width, base_width) = (match rn.cops.mixins.multiline_expression_indentation.indentation_widths(cop_config, config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    let tabs = (match config.for_cop("Layout/IndentationStyle") { .Some(c) => c.str("EnforcedStyle"), .None => Option<view str>.None }) == Option.Some("tabs")
+    let ruby = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.LayoutMultilineOperationIndentationSettings(Box.new(Settings { style, width, base_width, tabs, numblock: ruby >= 2.7, itblock: config.it_block() })))
+}
+
+pub fn MultilineOperationIndentation.native_autocorrect(self_: MultilineOperationIndentation) -> bool { true }
+
+pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let src = file.source.raw[..]
+    let root = file.parse.node()
+    let (pre, pre_cx) = (Precheck { found: false }, PrecheckCx { src })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.IndexTargetNode, prism.Kind.AndNode, prism.Kind.OrNode]) {
+        pre.check(pre_cx, nodes.node(id))
+        if pre.found { break }
+    }
+    if !pre.found { return [] }
+    let tree = rn.cops.mixins.multiline_expression_indentation.build(src, root, self_.numblock, self_.itblock)
+    let (cop, cop_cx) = (Cop { x: rn.cops.mixins.multiline_expression_indentation.Expr { t: tree.nodes, src, idx: file.source.line_index(), width: self_.width, base_width: self_.base_width }, column_delta: 0 }, CopCx { cfg: self_ })
+    let strings: Option<rn.cops.util.alignment_corrector.StringRanges> = Option<rn.cops.util.alignment_corrector.StringRanges>.None
+    let seen: Set<(u64, u64)> = Set.new()
+    let offenses: Vec<rn.offense.Offense> = []
+    for n in 0..tree.nodes.len() {
+        let .Some((lhs, rhs)) = cop.operands(cop_cx, n) else { continue }
+        // `check(range, node, lhs, rhs)`.
+        let .Some(range) = cop.offending_range(cop_cx, n, lhs, rhs, self_.style) else { continue }
+        if !seen.insert(range) { continue }
+        let message = cop.message(cop_cx, n, lhs, rhs)
+        // `autocorrect`: `AlignmentCorrector.correct(corrector,
+        // processed_source, range, @column_delta)`.
+        if strings.is_none() { strings = .Some(rn.cops.util.alignment_corrector.StringRanges.new(src, file.parse)) }
+        let edits = rn.cops.util.alignment_corrector.correct_range(src, rs.opt.lend(strings), range.0, range.1, cop.column_delta, false, rn.cops.util.alignment_corrector.Indentation { using_tabs: self_.tabs, width: self_.base_width })
+        let corrector = rn.corrector.Corrector.new(src.len())
+        for e in move edits {
+            // Upstream inserts spaces with `insert_before` and removes
+            // them with `remove`; the ranges never overlap.
+            let _ = if e.begin == e.end { corrector.insert_before(e.begin, e.end, e.replacement) } else { corrector.remove(e.begin, e.end) }
+        }
+        // The rest of upstream's corrector block (`offending_range` with
+        // `alternative_style`, for `--auto-gen-config`) only changes
+        // `@column_delta`, which is set afresh for every node.
+        let correctable = !corrector.is_empty()
+        offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: range.0, end: range.1, correctable, corrector: (if correctable { Option.Some(corrector) } else { Option<rn.corrector.Corrector>.None }), ..rn.offense.Offense.default() })
+    }
+    offenses
+}
+
+/// What [Precheck] reads but never changes.
+@derive(Copy)
+pub struct PrecheckCx {
+    src: [u8]
+}
+
+pub struct Precheck {
+    found: bool
+}
+
+pub fn Precheck.operand(mut self_: Precheck, self__cx: PrecheckCx, n: Option<prism.Node>) {
+    if n is .Some(n) && rn.cops.mixins.multiline_expression_indentation.begins_line(self__cx.src, n.location().start()) { self_.found = true }
+}
+
+/// What the old walk's `visit_call_node`, `visit_index_target_node`,
+/// `visit_and_node` and `visit_or_node` checked.
+pub fn Precheck.check(mut self_: Precheck, self__cx: PrecheckCx, node: prism.Node) {
+    if node.as_call_node() is .Some(node) {
+        if node.receiver().is_some() && node.call_operator_loc().is_none() {
+            self_.operand(self__cx, (match node.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }))
+        }
+    } else if node.as_index_target_node() is .Some(node) {
+        self_.operand(self__cx, (match node.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }))
+    } else if node.as_and_node() is .Some(node) { self_.operand(self__cx, Option.Some(node.right())) } else if node.as_or_node() is .Some(node) { self_.operand(self__cx, Option.Some(node.right())) }
+}
+
+/// What [Cop] reads but never changes.
+@derive(Copy)
+pub struct CopCx {
+    cfg: view Settings
+}
+
+pub struct Cop {
+    /// The tree and the mixin's methods.
+    x: rn.cops.mixins.multiline_expression_indentation.Expr
+    /// `@column_delta`
+    column_delta: i64
+}
+
+/// The `(lhs, rhs)` upstream's callbacks check for node `n`, if any:
+/// `on_send` (the mixin's, with this cop's `relevant_node?` and
+/// `right_hand_side`) and `on_and` / `on_or` (`check_and_or`).
+pub fn Cop.operands(self_: Cop, self__cx: CopCx, n: u64) -> Option<(u64, (u64, u64))> {
+    let node = self_.x.t[n]
+    match node.kind {
+        rn.cops.mixins.multiline_expression_indentation.K.Send | rn.cops.mixins.multiline_expression_indentation.K.Csend => {
+            // `return if !node.receiver || node.method?(:[])`
+            if node.name == b"[]" { return .None }
+            let recv = (match self_.x.receiver(n) { .Some(t1_) => t1_, .None => return .None })
+            if !self_.relevant_node(self__cx, n) { return .None }
+            let lhs = self_.x.left_hand_side(recv)
+            // `right_hand_side`: `node.first_argument&.source_range`.
+            let rhs = self_.x.range((match rs.seq.first(self_.x.args(n)) { .Some(t2_) => t2_, .None => return .None }))
+            .Some((lhs, rhs))
+        }
+        rn.cops.mixins.multiline_expression_indentation.K.And | rn.cops.mixins.multiline_expression_indentation.K.Or => match node.children[..] {
+            s3_ if s3_.len() == 2 => {
+                let lhs = s3_[0]
+                let rhs = s3_[1]
+                .Some((lhs, self_.x.range(rhs)))
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// `relevant_node?`: not a unary operation, no dot.
+pub fn Cop.relevant_node(self_: Cop, self__cx: CopCx, n: u64) -> bool {
+    let node = self_.x.t[n]
+    // `unary_operation?`: an operator method whose selector starts the
+    // node.
+    let unary = node.kind == rn.cops.mixins.multiline_expression_indentation.K.Send && rs.seq.contains(rn.cops.mixins.multiline_expression_indentation.OPERATOR_METHODS, node.name) && (match node.selector { .Some(s) => s.0 == node.start, .None => false })
+    !unary && node.dot.is_none()
+}
+
+/// `offending_range(node, lhs, rhs, given_style)`: sets
+/// `@column_delta`.
+pub fn Cop.offending_range(mut self_: Cop, self__cx: CopCx, node: u64, lhs: u64, rhs: (u64, u64), style: Style) -> Option<(u64, u64)> {
+    if !self_.x.begins_its_line(rhs) || self_.x.not_for_this_cop(node) { return .None }
+    let correct_column = if self_.should_align(self__cx, node, rhs, style) { self_.x.col(self_.x.t[node].start) } else {
+        self_.x.indentation(lhs) + self_.x.correct_indentation(node)
+    }
+    self_.column_delta = correct_column - self_.x.col(rhs.0)
+    (if (self_.column_delta != 0) { Option.Some(rhs) } else { Option<(u64, u64)>.None })
+}
+
+/// `should_align?(node, rhs, given_style)`.
+pub fn Cop.should_align(self_: Cop, self__cx: CopCx, node: u64, rhs: (u64, u64), style: Style) -> bool {
+    let assignment_node = self_.x.part_of_assignment_rhs(node, rhs)
+    if assignment_node is .Some(a) {
+        // `CheckAssignment.extract_rhs`.
+        if (match self_.x.assignment_rhs(a) { .Some(r) => self_.x.begins_its_line(self_.x.range(r)), .None => false }) { return true }
+    }
+    if style != Style.Aligned { return false }
+    if self_.x.kw_node_with_special_indentation(node).is_some() || assignment_node.is_some() { return true }
+    // `node.respond_to?(:def_modifier?) && !node.def_modifier?`: only a
+    // found `send` responds.
+    (match self_.x.argument_in_method_call(node, rn.cops.mixins.multiline_expression_indentation.ArgKind.WithOrWithoutParentheses) { .Some(s) => !self_.def_modifier(self__cx, s), .None => false })
+}
+
+/// `MethodDispatchNode#def_modifier?`: a receiverless `send` whose first
+/// argument is a `def`/`defs`, or another such `send`.
+pub fn Cop.def_modifier(self_: Cop, self__cx: CopCx, n: u64) -> bool {
+    let node = self_.x.t[n]
+    if node.kind != rn.cops.mixins.multiline_expression_indentation.K.Send || node.has_recv { return false }
+    match rs.seq.first(self_.x.args(n)) {
+        .Some(arg) if self_.x.kind(arg) == rn.cops.mixins.multiline_expression_indentation.K.Def => true
+        .Some(arg) => self_.def_modifier(self__cx, arg)
+        .None => false
+    }
+}
+
+/// `message(node, lhs, rhs)`.
+pub fn Cop.message(self_: Cop, self__cx: CopCx, node: u64, lhs: u64, rhs: (u64, u64)) -> str {
+    let what = self_.x.operation_description(node, rhs)
+    if self_.should_align(self__cx, node, rhs, self__cx.cfg.style) { "Align the operands of ${what} spanning multiple lines." } else {
+        let used = self_.x.col(rhs.0) - self_.x.indentation(lhs)
+        "Use ${self_.x.correct_indentation(node)} (not ${used}) spaces for indenting ${what} spanning multiple lines."
+    }
+}

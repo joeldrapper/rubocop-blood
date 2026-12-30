@@ -1,0 +1,288 @@
+namespace rn.cops.lint_inherit_exception
+
+pub const COP_NAME: str = "Lint/InheritException"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintInheritException), notes: "Parser left siblings rebuilt on Prism; zero diffs on the spec corpus, 10 real-world runs, EnforcedStyle runtime_error and adversarial sibling shapes; -a/-A autocorrect verified; UseProjectIndex goes to the bridge" }
+
+@derive(Copy)
+pub struct InheritException {
+
+}
+
+pub struct Cfg {
+    prefer: str
+}
+
+pub fn InheritException.name(self_: InheritException) -> str from {} { COP_NAME }
+
+pub fn InheritException.configure(self_: InheritException, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // With the project index, upstream also follows indirect
+    // inheritance through other files: leave that to the bridge.
+    if (match config.all_cops("UseProjectIndex") { .Some(x0_) => x0_.truthy(), .None => false }) { return .Err("AllCops: UseProjectIndex") }
+    let style = match cop_config.get("EnforcedStyle") {
+        .Some(rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s)) => s
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    // `style` raises unless `SupportedStyles` lists it.
+    let supported = match cop_config.get("SupportedStyles") {
+        .Some(rn.config.value.Value.Array(items)) => items.any({ v => match v {
+            rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s) => s == style
+            _ => false
+        } })
+        _ => false
+    }
+    let prefer = match style {
+        "standard_error" if supported => "StandardError"
+        "runtime_error" if supported => "RuntimeError"
+        _ => return .Err("unsupported EnforcedStyle ${style}")
+    }
+    .Ok(rn.cops.ConfiguredCop.LintInheritExceptionCfg(Box.new(Cfg { prefer: prefer.clone() })))
+}
+
+pub fn InheritException.native_autocorrect(self_: InheritException) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { shadowed: Set.new(), offenses: [] }, WalkerCx { prefer: self_.prefer })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.ClassNode, prism.Kind.CallNode, prism.Kind.StatementsNode, prism.Kind.ArgumentsNode, prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.CaseNode, prism.Kind.CaseMatchNode, prism.Kind.WhenNode, prism.Kind.WhileNode, prism.Kind.UntilNode, prism.Kind.AndNode, prism.Kind.OrNode, prism.Kind.RangeNode, prism.Kind.AssocNode, prism.Kind.ArrayNode, prism.Kind.ModuleNode, prism.Kind.SingletonClassNode, prism.Kind.ForNode, prism.Kind.BeginNode]) {
+        let node = nodes.node(id)
+        if node.as_class_node() is .Some(node) { w.visit_class_node(w_cx, node) } else if node.as_call_node() is .Some(node) { w.visit_call_node(w_cx, node) } else if node.as_statements_node() is .Some(node) { w.visit_statements_node(w_cx, node) } else if node.as_arguments_node() is .Some(node) { w.visit_arguments_node(w_cx, node) } else if node.as_if_node() is .Some(node) { w.visit_if_node(w_cx, node) } else if node.as_unless_node() is .Some(node) { w.visit_unless_node(w_cx, node) } else if node.as_case_node() is .Some(node) { w.visit_case_node(w_cx, node) } else if node.as_case_match_node() is .Some(node) { w.visit_case_match_node(w_cx, node) } else if node.as_when_node() is .Some(node) { w.visit_when_node(w_cx, node) } else if node.as_while_node() is .Some(node) { w.visit_while_node(w_cx, node) } else if node.as_until_node() is .Some(node) { w.visit_until_node(w_cx, node) } else if node.as_and_node() is .Some(node) { w.visit_and_node(w_cx, node) } else if node.as_or_node() is .Some(node) { w.visit_or_node(w_cx, node) } else if node.as_range_node() is .Some(node) { w.visit_range_node(w_cx, node) } else if node.as_assoc_node() is .Some(node) { w.visit_assoc_node(w_cx, node) } else if node.as_array_node() is .Some(node) { w.visit_array_node(w_cx, node) } else if node.as_module_node() is .Some(node) { w.visit_module_node(w_cx, node) } else if node.as_singleton_class_node() is .Some(node) { w.visit_singleton_class_node(w_cx, node) } else if node.as_for_node() is .Some(node) { w.visit_for_node(w_cx, node) } else if node.as_begin_node() is .Some(node) { w.visit_begin_node(w_cx, node) }
+    }
+    w.offenses
+}
+
+/// `exception_class?`: `const_name == 'Exception'`.
+pub fn exception_class(node: prism.Node) -> bool { rn.cops.util.shapes.is_global_const(node, [b"Exception"]) }
+
+/// A node as a Parser child: a one-statement body is that statement, an
+/// `else` its body; a longer body is a `begin` (`None`: never a class).
+pub fn flat(node: Option<prism.Node>) -> Option<prism.Node> {
+    let node = (match node { .Some(t3_) => t3_, .None => return .None })
+    if node.as_statements_node() is .Some(s) {
+        let body = s.body()
+        return if body.len() == 1 { body.first() } else { .None }
+    }
+    if node.as_else_node() is .Some(e) {
+        return flat((match e.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+    }
+    .Some(node)
+}
+
+/// `sibling.respond_to?(:identifier) && exception_class?(sibling.identifier)`.
+pub fn exception_identifier(node: prism.Node) -> bool {
+    if node.as_class_node() is .Some(c) { return exception_class(c.constant_path()) }
+    if node.as_module_node() is .Some(m) { return exception_class(m.constant_path()) }
+    if node.as_singleton_class_node() is .Some(s) { return exception_class(s.expression()) }
+    false
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    prefer: view str
+}
+
+pub struct Walker {
+    /// Start offsets of class nodes with an `Exception` class or module
+    /// among their Parser left siblings.
+    shadowed: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Records the class nodes among one Parser node's `children` (in
+/// order) that follow a sibling named `Exception`.
+pub fn Walker.mark(mut self_: Walker, self__cx: WalkerCx, move children: Vec<Option<prism.Node>>) {
+    let seen: bool = false
+    for child in ({
+        let o4_: Vec<prism.Node> = []
+        for y6_ in children {
+            if y6_ is .Some(x5_) { o4_.push(x5_) }
+        }
+        o4_
+    }) {
+        if seen && child.as_class_node().is_some() { let _ = self_.shadowed.insert(child.location().start()) }
+        seen = seen || exception_identifier(child)
+    }
+}
+
+pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+    let (begin, end) = (node.location().start(), node.location().end())
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    let edit = rn.offense.Edit { begin, end, replacement: std.bytes.of_str(self__cx.prefer), replacement_json: Option<rn.offense.ReplacementJson>.None }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, "Inherit from `${self__cx.prefer}` instead of `Exception`.", begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
+}
+
+pub fn Walker.visit_class_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ClassNode) {
+    self_.mark(self__cx, [Option.Some(node.constant_path()), node.superclass(), flat(node.body())])
+    if node.superclass() is .Some(parent) {
+        // `inherit_exception_class_with_omitted_namespace?`: only a
+        // bare `Exception` consults the siblings.
+        let cbase = parent.as_constant_path_node().is_some()
+        if exception_class(parent) && (cbase || !self_.shadowed.contains((node.location().start()))) { self_.add(self__cx, parent) }
+    }
+}
+
+pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) {
+    let args: Vec<prism.Node> = ((match node.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o10_: Vec<prism.Node> = []
+        for x9_ in a.arguments().iter() { o10_.push(x9_) }
+        o10_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    self_.mark(self__cx, ({
+        let o13_: Vec<Option<prism.Node>> = []
+        for x14_ in [node.receiver()] { o13_.push(x14_) }
+        for x14_ in ({
+            let o15_: Vec<Option<prism.Node>> = []
+            for a in rs.opt.list(node.arguments()) {
+                for x16_ in ({
+                let o20_: Vec<Option<prism.Node>> = []
+                for x22_ in a.arguments().iter() {
+                    let x21_ = Option.Some(x22_)
+                    o20_.push(x21_)
+                }
+                o20_
+            }) { o15_.push(x16_) }
+            }
+            o15_
+        }) { o13_.push(x14_) }
+        o13_
+    }))
+    let block_pass = (match node.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false })
+    if node.name().as_slice() == b"new" && !node.is_safe_navigation() && (match node.receiver() { .Some(r) => rn.cops.util.shapes.is_global_const(r, [b"Class"]), .None => false }) && args.len() == 1 && !block_pass && exception_class(args[0]) { self_.add(self__cx, args[0]) }
+}
+
+pub fn Walker.visit_statements_node(mut self_: Walker, self__cx: WalkerCx, node: prism.StatementsNode) {
+    let body = node.body()
+    if body.len() >= 2 {
+        self_.mark(self__cx, ({
+            let o25_: Vec<Option<prism.Node>> = []
+            for x27_ in body.iter() {
+                let x26_ = Option.Some(x27_)
+                o25_.push(x26_)
+            }
+            o25_
+        }))
+    }
+}
+
+pub fn Walker.visit_arguments_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ArgumentsNode) {
+    // `return`/`break`/`next`/`super`/`yield` take their arguments as
+    // children (a call's are marked with its receiver).
+    self_.mark(self__cx, ({
+        let o30_: Vec<Option<prism.Node>> = []
+        for x32_ in node.arguments().iter() {
+            let x31_ = Option.Some(x32_)
+            o30_.push(x31_)
+        }
+        o30_
+    }))
+}
+
+pub fn Walker.visit_if_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) {
+    self_.mark(self__cx, [Option.Some(node.predicate()), flat((match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None })), flat(node.subsequent())])
+}
+
+pub fn Walker.visit_unless_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) {
+    self_.mark(self__cx, [Option.Some(node.predicate()), flat((match node.else_clause() { .Some(e) => Option.Some(e.as_node()), .None => Option<prism.Node>.None })), flat((match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))])
+}
+
+pub fn Walker.visit_case_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CaseNode) {
+    self_.mark(self__cx, ({
+        let o35_: Vec<Option<prism.Node>> = []
+        for x36_ in ({
+            let o37_: Vec<Option<prism.Node>> = []
+            for x38_ in [node.predicate()] { o37_.push(x38_) }
+            for x39_ in node.conditions().iter() {
+                let x38_ = Option.Some(x39_)
+                o37_.push(x38_)
+            }
+            o37_
+        }) { o35_.push(x36_) }
+        for x36_ in [flat((match node.else_clause() { .Some(e) => Option.Some(e.as_node()), .None => Option<prism.Node>.None }))] { o35_.push(x36_) }
+        o35_
+    }))
+}
+
+pub fn Walker.visit_case_match_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CaseMatchNode) {
+    self_.mark(self__cx, ({
+        let o42_: Vec<Option<prism.Node>> = []
+        for x43_ in ({
+            let o44_: Vec<Option<prism.Node>> = []
+            for x45_ in [node.predicate()] { o44_.push(x45_) }
+            for x46_ in node.conditions().iter() {
+                let x45_ = Option.Some(x46_)
+                o44_.push(x45_)
+            }
+            o44_
+        }) { o42_.push(x43_) }
+        for x43_ in [flat((match node.else_clause() { .Some(e) => Option.Some(e.as_node()), .None => Option<prism.Node>.None }))] { o42_.push(x43_) }
+        o42_
+    }))
+}
+
+pub fn Walker.visit_when_node(mut self_: Walker, self__cx: WalkerCx, node: prism.WhenNode) {
+    self_.mark(self__cx, ({
+        let o49_: Vec<Option<prism.Node>> = []
+        for x51_ in node.conditions().iter() {
+            let x50_ = Option.Some(x51_)
+            o49_.push(x50_)
+        }
+        for x50_ in [flat((match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))] { o49_.push(x50_) }
+        o49_
+    }))
+}
+
+pub fn Walker.visit_while_node(mut self_: Walker, self__cx: WalkerCx, node: prism.WhileNode) {
+    self_.mark(self__cx, [Option.Some(node.predicate()), flat((match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))])
+}
+
+pub fn Walker.visit_until_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UntilNode) {
+    self_.mark(self__cx, [Option.Some(node.predicate()), flat((match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))])
+}
+
+pub fn Walker.visit_and_node(mut self_: Walker, self__cx: WalkerCx, node: prism.AndNode) {
+    self_.mark(self__cx, [Option.Some(node.left()), Option.Some(node.right())])
+}
+
+pub fn Walker.visit_or_node(mut self_: Walker, self__cx: WalkerCx, node: prism.OrNode) {
+    self_.mark(self__cx, [Option.Some(node.left()), Option.Some(node.right())])
+}
+
+pub fn Walker.visit_range_node(mut self_: Walker, self__cx: WalkerCx, node: prism.RangeNode) { self_.mark(self__cx, [node.left(), node.right()]) }
+
+pub fn Walker.visit_assoc_node(mut self_: Walker, self__cx: WalkerCx, node: prism.AssocNode) {
+    self_.mark(self__cx, [Option.Some(node.key()), Option.Some(node.value())])
+}
+
+pub fn Walker.visit_array_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ArrayNode) {
+    self_.mark(self__cx, ({
+        let o54_: Vec<Option<prism.Node>> = []
+        for x56_ in node.elements().iter() {
+            let x55_ = Option.Some(x56_)
+            o54_.push(x55_)
+        }
+        o54_
+    }))
+}
+
+pub fn Walker.visit_module_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ModuleNode) {
+    self_.mark(self__cx, [Option.Some(node.constant_path()), flat(node.body())])
+}
+
+pub fn Walker.visit_singleton_class_node(mut self_: Walker, self__cx: WalkerCx, node: prism.SingletonClassNode) {
+    self_.mark(self__cx, [Option.Some(node.expression()), flat(node.body())])
+}
+
+pub fn Walker.visit_for_node(mut self_: Walker, self__cx: WalkerCx, node: prism.ForNode) {
+    self_.mark(self__cx, [Option.Some(node.index()), Option.Some(node.collection()), flat((match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))])
+}
+
+pub fn Walker.visit_begin_node(mut self_: Walker, self__cx: WalkerCx, node: prism.BeginNode) {
+    let body = flat((match node.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }))
+    let ensure_body = (match node.ensure_clause() { .Some(e) => flat((match e.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None })), .None => Option<prism.Node>.None })
+    if node.rescue_clause().is_some() {
+        // (rescue body resbody... else); `ensure` then holds the
+        // `rescue` node, never a class.
+        self_.mark(self__cx, [body, flat((match node.else_clause() { .Some(e) => Option.Some(e.as_node()), .None => Option<prism.Node>.None }))])
+    } else { self_.mark(self__cx, [body, ensure_body]) }
+}

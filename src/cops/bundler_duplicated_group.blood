@@ -1,0 +1,1198 @@
+namespace rn.cops.bundler_duplicated_group
+
+pub const COP_NAME: str = "Bundler/DuplicatedGroup"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.BundlerDuplicatedGroup), notes: "0 diffs: spec corpus, 10 corpus variants, difftest --only; fixtures for Include (Gemfile, gems.rb, *.gemfile, other .rb), source/git/platforms/path keys, block/numblock/itblock at TargetRubyVersion 2.6/3.4, cbase/csend receivers, disable directive, CRLF, magic encoding, hash/kwargs/kwsplat/&blk args, numerics (signed, rational, complex, under parser_whitequark and parser_prism), __FILE__/__LINE__, heredocs, dstr, and xstr first-child s-expressions (multi-line, escapes, <<~ dedent with tabs/blank lines/continuations/interpolation, interpolated variables, back-refs below/at 3.3, sends, blocks, if/unless, literals). No autocorrect upstream." }
+
+@derive(Copy)
+pub struct DuplicatedGroup {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    /// Target Ruby 2.7+: numbered-parameter blocks are `numblock`s.
+    numblock: bool
+    /// Target Ruby 3.4+: `it` blocks are `itblock`s.
+    itblock: bool
+    /// Target Ruby before 3.3: parser_whitequark lexes an interpolated
+    /// back reference (`"#$&"`) as a `gvar`.
+    embedded_back_ref_gvar: bool
+}
+
+pub fn DuplicatedGroup.name(self_: DuplicatedGroup) -> str from {} { COP_NAME }
+
+pub fn DuplicatedGroup.configure(self_: DuplicatedGroup, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let ruby = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.BundlerDuplicatedGroupCfg(Box.new(Cfg { numblock: ruby >= 2.7, itblock: config.it_block(), embedded_back_ref_gvar: ruby < 3.3 })))
+}
+
+/// One `group` send, in search order.
+pub struct Group {
+    key: Vec<u8>
+    begin: u64
+    end: u64
+    line: u64
+    name: rn.source.Quote
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let nodes = file.nodes()
+    let has_group = false
+    for (_, node) in nodes.calls() {
+        if node.receiver().is_none() && node.name().as_slice() == b"group" {
+            has_group = true
+            break
+        }
+    }
+    // The source for byte scans (newlines, backslashes, indentation), with
+    // multibyte characters' bytes masked so that a Shift_JIS trail byte
+    // `0x5C` is not read as a backslash. Only `group` sends read it.
+    let scan = if has_group { masked_source(file.source) } else { Vec<u8>.new() }
+    let w = Walker { fold_signed: file.config.parser_engine() == "parser_whitequark", groups: [] }
+    let w_cx = WalkerCx { cfg: self_, file, path: std.bytes.of_str(file.path), scan: scan[..] }
+    for (id, node) in nodes.calls() {
+        if node.receiver().is_none() && node.name().as_slice() == b"group" {
+            // The key of the innermost enclosing `source`/`git`/
+            // `platforms`/`path` block call.
+            let source = (({
+                let o1_: Option<Vec<u8>> = .None
+                for a in nodes.ancestors(id) {
+                    let .Some(x0_) = nodes.node(a).as_call_node() else { continue }
+                    let c = x0_
+                    o1_ = w.source_key(w_cx, c)
+                    if o1_.is_some() { break }
+                }
+                o1_
+            }) ?? [])
+            w.record(w_cx, node, move source)
+        }
+    }
+    // `group_by` keeps the keys in first-occurrence order.
+    let keys: Vec<Vec<u64>> = []
+    for i in 0..w.groups.len() {
+        let found = false
+        for k in 0..keys.len() {
+            if w.groups[keys[k][0]].key[..] == w.groups[i].key[..] {
+                keys[k].push(i)
+                found = true
+                break
+            }
+        }
+        if !found {
+            let first: Vec<u64> = []
+            first.push(i)
+            keys.push(move first)
+        }
+    }
+    let offenses: Vec<rn.offense.Offense> = []
+    for k in 0..keys.len() {
+        if !(keys[k].len() > 1) { continue }
+        let first = w.groups[keys[k][0]].line
+        for j in 1..keys[k].len() {
+            let g = w.groups[keys[k][j]]
+            let msg = "Gem group `${g.name.text}` already defined on line ${first} of the Gemfile."
+            let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move msg, g.begin, g.end, Option<Vec<rn.offense.Edit>>.None)
+            o.message_state = g.name.state(rn.rstring.State.FORMATTED_BINARY)
+            offenses.push(move o)
+        }
+    }
+    offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    cfg: view Cfg
+    file: view rn.cops.FileContext
+    path: [u8]
+    /// [`masked_source`].
+    scan: [u8]
+}
+
+pub struct Walker {
+    fold_signed: bool
+    groups: Vec<Group>
+}
+
+pub const SOURCE_BLOCK_NAMES: [[u8]; 4] = [b"source", b"git", b"platforms", b"path"]
+
+/// The raw source, or for a multibyte encoding a copy with each multibyte
+/// character's bytes as `0x80`.
+pub fn masked_source(src: rn.source.SourceFile) -> Vec<u8> {
+    let out = src.raw.clone()
+    let i: u64 = 0
+    while i < out.len() {
+        let len = src.char_len_at(src.raw[..], i)
+        if len > 1 { rs.bytes.fill(mut out[i..i + len], 0x80) }
+        i += len
+    }
+    move out
+}
+
+pub fn Walker.src(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> [u8] {
+    let l = node.location()
+    self__cx.file.source.raw[l.start()..l.end()]
+}
+
+/// The `source_key` a qualifying ancestor block gives, if this call is
+/// one.
+pub fn Walker.source_key(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> Option<Vec<u8>> {
+    let block = (match rn.cops.util.shapes.literal_block(call) { .Some(t7_) => t7_, .None => return .None })
+    let is_block = match rn.cops.util.shapes.block_kind(block) {
+        rn.cops.util.shapes.BlockKind.Block => true
+        rn.cops.util.shapes.BlockKind.Numblock => !self__cx.cfg.numblock
+        rn.cops.util.shapes.BlockKind.Itblock => !self__cx.cfg.itblock
+    }
+    let name = call.name().as_slice()
+    if !is_block || !rs.seq.contains(SOURCE_BLOCK_NAMES, name) { return .None }
+    let key = name.to_vec()
+    if rs.seq.first(rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())) is .Some(a) { rs.bytes.extend(mut key, self_.src(self__cx, a)) }
+    .Some(move key)
+}
+
+/// `source`: the key of the innermost enclosing `source`/`git`/
+/// `platforms`/`path` block (empty outside one).
+pub fn Walker.record(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, move source: Vec<u8>) needs { prism.C, std.sys.Env } {
+    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    let attrs: Vec<Vec<u8>> = ({
+        let o9_: Vec<Vec<u8>> = []
+        for a in args {
+            let x8_ = self_.attribute(self__cx, a)
+            o9_.push(x8_)
+        }
+        o9_
+    })
+    attrs.sort()
+    let key = source
+    for a in move attrs { rs.bytes.extend(mut key, a) }
+    // `node.arguments.map(&:source).join(', ')`
+    let quotes: Vec<rn.source.Quote> = ({
+        let o11_: Vec<rn.source.Quote> = []
+        for a in args {
+            let x10_ = ({
+                let l = a.location()
+                self__cx.file.source.quote(l.start(), l.end())
+            })
+            o11_.push(x10_)
+        }
+        o11_
+    })
+    let texts: Vec<str> = []
+    for q in quotes { texts.push(q.text.clone()) }
+    let name = rn.source.Quote { text: rs.seq.join(texts[..], ", "), binary: quotes.any({ q => q.binary }) }
+    let src = self__cx.file.source
+    let idx = src.line_index()
+    let (begin, end) = rn.cops.util.shapes.send_range(call)
+    let col = rn.cops.util.column(src, begin)
+    let last_col = rn.cops.util.column(src, end)
+    // `source_range(buffer, first_line, column...last_column)`.
+    let len = rs.num.saturating_sub(last_col, col)
+    let end = rn.cops.util.byte_at_char(src, idx.char_offset(begin) + len)
+    self_.groups.push(Group { key, begin, end, line: idx.line_of(begin) + 1, name })
+}
+
+/// `group_attributes` for one argument.
+pub fn Walker.attribute(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Vec<u8> needs { prism.C, std.sys.Env } {
+    let elements = if node.as_hash_node() is .Some(h) { Option.Some(h.elements()) } else {
+        (match node.as_keyword_hash_node() { .Some(h) => Option.Some(h.elements()), .None => Option<prism.NodeList>.None })
+    }
+    if elements is .Some(elements) {
+        let pairs: Vec<Vec<u8>> = []
+        for e in elements.iter() {
+            if e.as_assoc_node().is_some() { pairs.push(self_.src(self__cx, e).to_vec()) }
+        }
+        pairs.sort()
+        return join_bytes(pairs, b", ")
+    }
+    (self_.value(self__cx, node) ?? self_.src(self__cx, node).to_vec())
+}
+
+/// The `to_s` key of a heredoc `xstr`'s first `str` child, the line
+/// `chunk` of its `body`: the chunk's segments (split at line
+/// continuations) are unescaped one by one as a plain heredoc, and a
+/// `<<~` heredoc's are then dedented the way Parser's `Dedenter` does
+/// it, on the value with the continuations (`\\\n`) still in it. A
+/// segment that does not parse alone keys the chunk by its source.
+pub fn Walker.heredoc_first_str(self_: Walker, self__cx: WalkerCx, open: [u8], body: (u64, u64), interpolations: [(u64, u64)], chunk: (u64, u64)) -> Vec<u8> needs { prism.C } {
+    let raw = self__cx.scan
+    let squiggly = open.starts_with(b"<<~")
+    let segments: Vec<Vec<u8>> = []
+    for (b, e) in continued_segments(raw, chunk.0, chunk.1) {
+        let .Some(v) = unescape_heredoc(self_.text(self__cx, b, e)) else {
+            return rs.bytes.concat([b"\0", crlf_to_lf(self_.text(self__cx, chunk.0, chunk.1))])
+        }
+        segments.push(move v)
+    }
+    let v = match rs.opt.flatten((if squiggly { Option.Some(dedent_level(raw, body.0, body.1, interpolations)) } else { Option<Option<u64>>.None })) {
+        .Some(level) => dedent(join_bytes(segments, b"\\\n")[..], level)
+        .None => join_bytes(segments, b"")
+    }
+    std.bytes.of_str("(str ${ruby_inspect(v)})")
+}
+
+/// The value of the first line of a literal's content `begin..end` (the
+/// first `str` child Parser makes of it), in a literal delimited by
+/// `open`/`close`. Escapes are read by parsing that line alone as such a
+/// literal; `None` when that does not parse.
+pub fn Walker.first_line_value(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, open: [u8], close: [u8]) -> Option<Vec<u8>> needs { prism.C } {
+    let (s, e) = (match rs.seq.first(rn.cops.style_string_literals.line_chunks(self__cx.scan, begin, end, true)) { .Some(t19_) => t19_, .None => return .None })
+    // Parsed even without escapes: the value has Parser's CRLF to LF.
+    let text = self_.text(self__cx, s, e)
+    let lit = rs.bytes.concat([open, text, close])
+    match literal_value(lit) {
+        .Some(v) => .Some(move v)
+        .None if !text.contains('\\') => .Some(crlf_to_lf(text))
+        .None => .None
+    }
+}
+
+/// Whether Parser reads this source transcoded to UTF-8 (neither UTF-8
+/// nor binary): a literal non-ASCII character changes bytes, a byte
+/// from an escape does not.
+pub fn Walker.transcoded(self_: Walker, self__cx: WalkerCx) -> bool {
+    let enc = self__cx.file.source.encoding()
+    !enc.is_binary() && !rs.text.eq_ignore_ascii_case(enc.name, "UTF-8")
+}
+
+/// Source `begin..end` as Parser's UTF-8 buffer holds it (CRLF kept).
+pub fn Walker.text(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) -> Vec<u8> {
+    let raw = self__cx.file.source.raw[begin..end]
+    if self_.transcoded(self__cx) && !rs.bytes.is_ascii(raw) {
+        return std.bytes.of_str(self__cx.file.source.decode_bytes(raw).clone())
+    }
+    raw.to_vec()
+}
+
+/// A literal's Parser value: Prism's `unescaped` unless the source is
+/// transcoded and it is not ASCII, then the value of the literal's
+/// source as Parser's buffer holds it, re-parsed alone (`snippet`).
+pub fn Walker.literal(self_: Walker, self__cx: WalkerCx, unescaped: [u8], snippet: () -> Option<Vec<u8>>) -> Option<Vec<u8>> needs { prism.C } {
+    if !self_.transcoded(self__cx) || rs.bytes.is_ascii(unescaped) { return .Some(unescaped.to_vec()) }
+    literal_value((match snippet() { .Some(t20_) => t20_, .None => return .None }))
+}
+
+/// For a `<<~` heredoc with interpolation in a transcoded source, with a
+/// non-ASCII string part: its string parts' values, from the heredoc's
+/// source as Parser's buffer holds it, re-parsed alone (Prism dedents
+/// as Parser does). `None` when not needed (Prism's values are
+/// Parser's) or when the re-read does not line up.
+pub fn Walker.squiggly_parts(self_: Walker, self__cx: WalkerCx, n: prism.InterpolatedStringNode) -> Option<Vec<Vec<u8>>> needs { prism.C } {
+    let open = (match n.opening_loc() { .Some(t21_) => t21_, .None => return .None })
+    if !open.as_slice().starts_with(b"<<~") || !self_.transcoded(self__cx) || ({
+        let o23_ = true
+        for x22_ in n.parts().iter() {
+            let p = x22_
+            if !((match p.as_string_node() { .Some(s) => rs.bytes.is_ascii(s.unescaped()), .None => true })) {
+                o23_ = false
+                break
+            }
+        }
+        o23_
+    }) { return .None }
+    let raw = self__cx.scan
+    let first = (match n.parts().first() { .Some(t24_) => t24_, .None => return .None }).location().start()
+    let body = (match rs.seq.rposition(raw[..first], { b => b == '\n' }) { .Some(i) => i + 1, .None => 0 })
+    let close = (match n.closing_loc() { .Some(t27_) => t27_, .None => return .None })
+    let (cs, ce) = (close.start(), close.end())
+    let lit = rs.seq.concat([self_.text(self__cx, open.start(), open.end()), b"\n".to_vec(), self_.text(self__cx, body, cs), self_.text(self__cx, cs, ce)])
+    let parsed = prism.parse_latest(lit)
+    if parsed.errors().len() > 0 { return .None }
+    let stmts = (match parsed.node().as_program_node() { .Some(t28_) => t28_, .None => return .None }).statements()
+    let again = (match (match stmts.body().first() { .Some(t30_) => t30_, .None => return .None }).as_interpolated_string_node() { .Some(t29_) => t29_, .None => return .None })
+    if squiggly_parts_kinds(again.parts()) != squiggly_parts_kinds(n.parts()) { return .None }
+    .Some(({
+        let o34_: Vec<Vec<u8>> = []
+        for p in again.parts().iter() {
+            let .Some(x33_) = (match p.as_string_node() { .Some(s) => Option<Vec<u8>>.Some(s.unescaped().to_vec()), .None => Option<Vec<u8>>.None }) else { continue }
+            o34_.push(x33_)
+        }
+        o34_
+    }))
+}
+
+/// The source of a string literal (a heredoc's opening, body and
+/// closing) as Parser's buffer holds it; `None` for a string part.
+pub fn Walker.string_snippet(self_: Walker, self__cx: WalkerCx, n: prism.StringNode) -> Option<Vec<u8>> {
+    let open = (match n.opening_loc() { .Some(t35_) => t35_, .None => return .None })
+    if open.as_slice().starts_with(b"<<") {
+        let (c, close) = (n.content_loc(), (match n.closing_loc() { .Some(t36_) => t36_, .None => return .None }))
+        return .Some(rs.seq.concat([value_text(self__cx, self_, open), b"\n".to_vec(), value_text(self__cx, self_, c), value_text(self__cx, self_, close)]))
+    }
+    let l = n.location()
+    .Some(self_.text(self__cx, l.start(), l.end()))
+}
+
+/// `to_s` of an interpolated `xstr`'s first child: its first line's
+/// `str`, an interpolated variable, or the `begin` of an interpolation.
+/// A first line that does not parse alone is keyed by its source, and
+/// an interpolation [`Walker.sexp`] cannot render by its Parser node
+/// equality serialization (`ParserEq`), each after a NUL no rendered
+/// key holds.
+pub fn Walker.interpolated_xstr_first_child(self_: Walker, self__cx: WalkerCx, n: prism.InterpolatedXStringNode) -> Option<Vec<u8>> needs { prism.C, std.sys.Env } {
+    let open = n.opening_loc().as_slice()
+    let parts = rs.iter(({
+        let o37_: Vec<prism.Node> = []
+        for x38_ in n.parts().iter() { o37_.push(x38_) }
+        o37_
+    }))
+    if open.starts_with(b"<<") {
+        let parts_list: Vec<prism.Node> = ({
+            let o40_: Vec<prism.Node> = []
+            for x39_ in n.parts().iter() { o40_.push(x39_) }
+            o40_
+        })
+        let body = ((match rs.seq.first(parts_list) { .Some(t41_) => t41_, .None => return .None }).location().start(), (match rs.seq.last(parts_list) { .Some(t42_) => t42_, .None => return .None }).location().end())
+        // Parser's first `str` is the first line (with its
+        // continuations) of the string parts before the first
+        // interpolation, which Prism may split further.
+        let strings: Vec<prism.StringNode> = ({
+            let o44_: Vec<prism.StringNode> = []
+            for p in parts_list {
+                let .Some(x43_) = p.as_string_node() else { break }
+                o44_.push(x43_)
+            }
+            o44_
+        })
+        if !strings.is_empty() {
+            // Up to the interpolation: Prism's string parts can leave
+            // out the indentation before it.
+            let e = match rs.seq.get(parts_list, strings.len()) {
+                .Some(p) => p.location().start()
+                .None => body.1
+            }
+            let (cb, ce) = (match rs.seq.first(rn.cops.style_string_literals.line_chunks(self__cx.scan, body.0, e, true)) { .Some(t46_) => t46_, .None => return .None })
+            let interpolations: Vec<(u64, u64)> = ({
+                let o48_: Vec<(u64, u64)> = []
+                for q49_ in parts_list {
+                    let p = q49_
+                    if !(p.as_string_node().is_none()) { continue }
+                    let p = q49_
+                    let x47_ = (p.location().start(), p.location().end())
+                    o48_.push(x47_)
+                }
+                o48_
+            })
+            let key = self_.heredoc_first_str(self__cx, open, body, interpolations, (cb, ce))
+            // `<<~`: a string before an interpolation that dedents to
+            // nothing is dropped, and the interpolation comes first.
+            if key != b"(str \"\")" || ce < e || strings.len() == parts_list.len() { return .Some(move key) }
+            for _ in 0..strings.len() { let _ = parts.next() }
+        }
+    }
+    let part = (match parts.next() { .Some(t50_) => t50_, .None => return .None })
+    if part.as_string_node() is .Some(s) {
+        let l = s.location()
+        let (b, e) = (l.start(), l.end())
+        let .Some(line) = self_.first_line_value(self__cx, b, e, n.opening_loc().as_slice(), n.closing_loc().as_slice()) else {
+            let (cb, ce) = (match rs.seq.first(rn.cops.style_string_literals.line_chunks(self__cx.scan, b, e, true)) { .Some(t51_) => t51_, .None => return .None })
+            return interpolated_xstr_first_child_fallback(self__cx, self_, cb, ce)
+        }
+        return .Some(std.bytes.of_str("(str ${ruby_inspect(line)})"))
+    }
+    let enc = self__cx.file.source.encoding()
+    let eq = rn.cops.util.parser_eq.ParserEq { src: self__cx.file.source.raw, file_path: Option.Some(self__cx.path), fold_signed_numeric: self_.fold_signed, stale_heredoc_hash: false, legacy_static_regexp: false, it_blocks: false, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }
+    if part.as_embedded_variable_node() is .Some(v) {
+        let var = v.variable()
+        if self__cx.cfg.embedded_back_ref_gvar && var.as_back_reference_read_node() is .Some(b) {
+            let s = (match rs.bytes.utf8(b.name().as_slice()) { .Some(t52_) => t52_, .None => return .None })
+            return .Some(std.bytes.of_str("(gvar :${s})"))
+        }
+        return .Some(match self_.sexp(self__cx, var, 0) {
+            .Some(r) => std.bytes.of_str(r)
+            .None => rs.bytes.concat([b"\0", eq.sexp(var)])
+        })
+    }
+    let e = (match part.as_embedded_statements_node() { .Some(t53_) => t53_, .None => return .None })
+    let body = (match e.statements() { .Some(s) => Option.Some(s.body()), .None => Option<prism.NodeList>.None })
+    if self_.begin_sexp(self__cx, body, 0) is .Some(r) { return .Some(std.bytes.of_str(r)) }
+    let k = b"\0(begin".to_vec()
+    if e.statements() is .Some(s) {
+        for st in s.body().iter() {
+            k.push(' ')
+            rs.bytes.extend(mut k, eq.sexp(st))
+        }
+    }
+    k.push(')')
+    .Some(move k)
+}
+
+/// Whether literal content `begin..end` is one Parser string token.
+pub fn Walker.one_line(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, interpolating: bool) -> bool {
+    rn.cops.style_string_literals.line_chunks(self__cx.scan, begin, end, interpolating).len() == 1
+}
+
+/// Parser's `(begin ...)` of statements, at `indent`.
+pub fn Walker.begin_sexp(self_: Walker, self__cx: WalkerCx, body: Option<prism.NodeList>, indent: u64) -> Option<str> needs { prism.C } {
+    let out = "${rs.text.repeat("  ", indent)}(begin"
+    if body is .Some(list) {
+        for st in list.iter() {
+            out.push_scalar('\n')
+            out.push((match self_.sexp(self__cx, st, indent + 1) { .Some(t57_) => t57_, .None => return .None }))
+        }
+    }
+    out.push_scalar(')')
+    .Some(move out)
+}
+
+/// A body as Parser makes it: `nil` when empty, the node alone, or a
+/// `begin` of several (`Some(None)` for the atom `nil`).
+pub fn Walker.body_sexp(self_: Walker, self__cx: WalkerCx, body: Option<prism.Node>, indent: u64) -> Option<Option<str>> needs { prism.C } {
+    let .Some(body) = body else { return .Some(Option<str>.None) }
+    let .Some(stmts) = body.as_statements_node() else {
+        return (match self_.sexp(self__cx, body, indent) { .Some(x61_) => Option.Some(Option.Some(x61_)), .None => Option<Option<str>>.None })
+    }
+    let list = stmts.body()
+    match ({
+        let o66_: u64 = 0
+        for x65_ in list.iter() { o66_ += 1 }
+        o66_
+    }) {
+        0 => .Some(Option<str>.None)
+        1 => (match self_.sexp(self__cx, (match list.first() { .Some(t63_) => t63_, .None => return .None }), indent) { .Some(x62_) => Option.Some(Option.Some(x62_)), .None => Option<Option<str>>.None })
+        _ => (match self_.begin_sexp(self__cx, Option.Some(list), indent) { .Some(x64_) => Option.Some(Option.Some(x64_)), .None => Option<Option<str>>.None })
+    }
+}
+
+/// Parser's `to_s` (`to_sexp(indent)`) of a node, for variables,
+/// constants, sends without block arguments or splats, blocks without
+/// parameters, `if`, `and`/`or`, parentheses, keyword literals,
+/// integers, floats, single-line strings, interpolated strings, symbols,
+/// arrays and braced hashes; `None` for anything else.
+pub fn Walker.sexp(self_: Walker, self__cx: WalkerCx, node: prism.Node, indent: u64) -> Option<str> needs { prism.C } {
+    let ind = rs.text.repeat("  ", indent)
+    if node.as_local_variable_read_node() is .Some(n) {
+        let name = n.name().as_slice()
+        if rs.seq.first(name) == Option.Some('_') && (match rs.seq.get(name, 1) { .Some(x71_) => rs.byte.is_ascii_digit(x71_), .None => false }) { return .None }
+        return sexp_atom(ind, "lvar", (match sym_inspect(name) { .Some(t72_) => t72_.clone(), .None => return .None }))
+    }
+    if node.as_instance_variable_read_node() is .Some(n) {
+        return sexp_atom(ind, "ivar", (match sym_inspect(n.name().as_slice()) { .Some(t73_) => t73_.clone(), .None => return .None }))
+    }
+    if node.as_class_variable_read_node() is .Some(n) {
+        return sexp_atom(ind, "cvar", (match sym_inspect(n.name().as_slice()) { .Some(t74_) => t74_.clone(), .None => return .None }))
+    }
+    if node.as_global_variable_read_node() is .Some(n) {
+        return sexp_atom(ind, "gvar", (match sym_inspect(n.name().as_slice()) { .Some(t75_) => t75_.clone(), .None => return .None }))
+    }
+    if node.as_back_reference_read_node() is .Some(n) {
+        let s = (match rs.bytes.utf8(n.name().as_slice()) { .Some(t76_) => t76_, .None => return .None })
+        return sexp_atom(ind, "back-ref", ":${s}")
+    }
+    if node.as_numbered_reference_read_node() is .Some(n) { return sexp_atom(ind, "nth-ref", "${n.number()}") }
+    if node.as_constant_read_node() is .Some(n) {
+        return sexp_with(ind, "const", [(Option.Some(Result<str, str>.Err("nil"))), (Option.Some(Result<str, str>.Err((match sym_inspect(n.name().as_slice()) { .Some(t77_) => t77_, .None => return .None }))))])
+    }
+    if node.as_constant_path_node() is .Some(n) {
+        let scope_ = match n.parent() {
+            .Some(p) => sexp_child(self__cx, self_, indent, p)
+            .None => Option.Some(Result<str, str>.Ok("${ind}  (cbase)"))
+        }
+        let name = (match sym_inspect((match n.name() { .Some(t79_) => t79_, .None => return .None }).as_slice()) { .Some(t78_) => t78_, .None => return .None })
+        return sexp_with(ind, "const", [scope_, (Option.Some(Result<str, str>.Err(move name)))])
+    }
+    if node.as_call_node() is .Some(c) {
+        let name = c.name().as_slice()
+        if self_.fold_signed && rn.cops.util.parser_eq.signed_numeric(c) is .Some(num) {
+            let (ty, v) = (match numeric_sexp(num, name == b"-@") { .Some(t80_) => t80_, .None => return .None })
+            return sexp_atom(ind, ty, move v)
+        }
+        let items: Vec<Option<Result<str, str>>> = [(match c.receiver() {
+            .Some(r) => sexp_child(self__cx, self_, indent, r)
+            .None => Option.Some(Result<str, str>.Err("nil"))
+        })]
+        items.push(Option.Some(Result<str, str>.Err((match sym_inspect(name) { .Some(t81_) => t81_, .None => return .None }))))
+        if c.arguments() is .Some(arguments) {
+            for a in arguments.arguments().iter() {
+                if a.as_splat_node().is_some() || a.as_forwarding_arguments_node().is_some() { return .None }
+                items.push(sexp_child(self__cx, self_, indent, a))
+            }
+        }
+        let ty = if c.is_safe_navigation() { "csend" } else { "send" }
+        let .Some(block) = c.block() else { return sexp_with(ind, ty, move items) }
+        let b = (match block.as_block_node() { .Some(t85_) => t85_, .None => return .None })
+        if b.parameters().is_some() { return .None }
+        let send = (match sexp_with(ind, ty, move items) { .Some(t86_) => t86_, .None => return .None })
+        let send = "  ${rs.text.replace(send, "\n", "\n  ")}"
+        let body = self_.body_sexp(self__cx, b.body(), indent + 1)
+        return sexp_with(ind, "block", [(Option.Some(Result<str, str>.Ok(move send))), (Option.Some(Result<str, str>.Ok("${ind}  (args)"))), (sexp_nil_or(move body))])
+    }
+    if node.as_if_node() is .Some(n) {
+        if n.if_keyword_loc().is_none() && !rs.seq.contains(n.location().as_slice(), '?') { return .None }
+        let then = self_.body_sexp(self__cx, (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), indent + 1)
+        let els = match n.subsequent() {
+            .None => Option<Option<str>>.Some(Option<str>.None)
+            .Some(s) => match s.as_else_node() {
+                .Some(e) => self_.body_sexp(self__cx, (match e.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), indent + 1)
+                .None => (match self_.sexp(self__cx, s, indent + 1) { .Some(x87_) => Option.Some(Option.Some(x87_)), .None => Option<Option<str>>.None })
+            }
+        }
+        return sexp_with(ind, "if", [(sexp_child(self__cx, self_, indent, n.predicate())), (sexp_nil_or(move then)), (sexp_nil_or(move els))])
+    }
+    if node.as_unless_node() is .Some(n) {
+        let then = self_.body_sexp(self__cx, (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), indent + 1)
+        let els = match n.else_clause() {
+            .None => Option<Option<str>>.Some(Option<str>.None)
+            .Some(e) => self_.body_sexp(self__cx, (match e.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), indent + 1)
+        }
+        return sexp_with(ind, "if", [(sexp_child(self__cx, self_, indent, n.predicate())), (sexp_nil_or(move els)), (sexp_nil_or(move then))])
+    }
+    if node.as_and_node() is .Some(n) {
+        return sexp_with(ind, "and", [(sexp_child(self__cx, self_, indent, n.left())), (sexp_child(self__cx, self_, indent, n.right()))])
+    }
+    if node.as_or_node() is .Some(n) {
+        return sexp_with(ind, "or", [(sexp_child(self__cx, self_, indent, n.left())), (sexp_child(self__cx, self_, indent, n.right()))])
+    }
+    if node.as_parentheses_node() is .Some(n) {
+        let body = match n.body() {
+            .None => Option<prism.NodeList>.None
+            .Some(b) => match b.as_statements_node() {
+                .Some(s) => Option.Some(s.body())
+                .None => return sexp_with(ind, "begin", [(sexp_child(self__cx, self_, indent, b))])
+            }
+        }
+        return self_.begin_sexp(self__cx, body, indent)
+    }
+    if node.as_self_node().is_some() { return sexp_leaf(ind, "self") }
+    if node.as_nil_node().is_some() { return sexp_leaf(ind, "nil") }
+    if node.as_true_node().is_some() { return sexp_leaf(ind, "true") }
+    if node.as_false_node().is_some() { return sexp_leaf(ind, "false") }
+    if numeric_sexp(node, false) is .Some((ty, v)) { return sexp_atom(ind, ty, move v) }
+    if node.as_source_file_node().is_some() {
+        return sexp_atom(ind, "str", (match str_inspect(self__cx.path) { .Some(t88_) => t88_.clone(), .None => return .None }))
+    }
+    if node.as_string_node() is .Some(n) {
+        // Parser's `str` holds one source line (a heredoc's body);
+        // more make a `dstr`.
+        let c = n.content_loc()
+        let interp = interpolating((match n.opening_loc() { .Some(o) => Option.Some(o.as_slice()), .None => Option<[u8]>.None }))
+        if !self_.one_line(self__cx, c.start(), c.end(), interp) {
+            // A `dstr` of each line's value, read by parsing the line
+            // alone in the literal's delimiters.
+            let (open, close) = ((match n.opening_loc() { .Some(t89_) => t89_, .None => return .None }), (match n.closing_loc() { .Some(t90_) => t90_, .None => return .None }))
+            if open.as_slice().starts_with(b"<<") { return .None }
+            let items: Vec<Option<Result<str, str>>> = []
+            for (b, e) in rn.cops.style_string_literals.line_chunks(self__cx.scan, c.start(), c.end(), interp) {
+                let text = self_.text(self__cx, b, e)
+                let lit = rs.bytes.concat([open.as_slice(), text, close.as_slice()])
+                let v = match literal_value(lit) {
+                    .Some(v) => v
+                    .None if !text.contains('\\') => crlf_to_lf(text)
+                    .None => return .None
+                }
+                items.push(Option.Some(Result<str, str>.Ok("${ind}  (str ${(match str_inspect(v) { .Some(t91_) => t91_, .None => return .None })})")))
+            }
+            return sexp_with(ind, "dstr", move items)
+        }
+        let v = (match self_.literal(self__cx, n.unescaped(), { => self_.string_snippet(self__cx, n) }) { .Some(t92_) => t92_, .None => return .None })
+        return sexp_atom(ind, "str", (match str_inspect(v) { .Some(t93_) => t93_.clone(), .None => return .None }))
+    }
+    if node.as_symbol_node() is .Some(n) {
+        return sexp_atom(ind, "sym", (match sym_inspect(n.unescaped()) { .Some(t94_) => t94_.clone(), .None => return .None }))
+    }
+    if node.as_interpolated_string_node() is .Some(n) {
+        // An adjacent literal (`"a" "b#{c}"`) has no opening; a string
+        // part spanning lines is several `str`s.
+        if n.opening_loc().is_none() || ({
+            let o96_ = false
+            for x95_ in n.parts().iter() {
+                let p = x95_
+                if (({
+                    (match p.as_string_node() { .Some(s) => ({
+                        let l = s.location()
+                        s.opening_loc().is_some() || !self_.one_line(self__cx, l.start(), l.end(), true)
+                    }), .None => false })
+                })) {
+                    o96_ = true
+                    break
+                }
+            }
+            o96_
+        }) { return .None }
+        let items: Vec<Option<Result<str, str>>> = []
+        for p in n.parts().iter() {
+            items.push(if p.as_embedded_statements_node() is .Some(e) {
+                (match self_.begin_sexp(self__cx, (match e.statements() { .Some(s) => Option.Some(s.body()), .None => Option<prism.NodeList>.None }), indent + 1) { .Some(x97_) => Option.Some(Result.Ok(x97_)), .None => Option<Result<str, str>>.None })
+            } else if p.as_embedded_variable_node() is .Some(v) { sexp_child(self__cx, self_, indent, v.variable()) } else { sexp_child(self__cx, self_, indent, p) })
+        }
+        return sexp_with(ind, "dstr", move items)
+    }
+    if node.as_array_node() is .Some(n) {
+        let items: Vec<Option<Result<str, str>>> = []
+        for e in n.elements().iter() {
+            if e.as_splat_node().is_some() { return .None }
+            items.push(sexp_child(self__cx, self_, indent, e))
+        }
+        return sexp_with(ind, "array", move items)
+    }
+    let hash_elements = match node.as_hash_node() {
+        .Some(h) => Option.Some(h.elements())
+        .None => (match node.as_keyword_hash_node() { .Some(h) => Option.Some(h.elements()), .None => Option<prism.NodeList>.None })
+    }
+    if hash_elements is .Some(elements) {
+        let items: Vec<Option<Result<str, str>>> = []
+        for e in elements.iter() {
+            let a = (match e.as_assoc_node() { .Some(t98_) => t98_, .None => return .None })
+            if a.value().as_implicit_node().is_some() { return .None }
+            items.push(sexp_child(self__cx, self_, indent, e))
+        }
+        return sexp_with(ind, "hash", move items)
+    }
+    if node.as_assoc_node() is .Some(a) {
+        return sexp_with(ind, "pair", [(sexp_child(self__cx, self_, indent, a.key())), (sexp_child(self__cx, self_, indent, a.value()))])
+    }
+    .None
+}
+
+/// `node.value.to_s` for nodes that respond to `value`.
+pub fn Walker.value(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<Vec<u8>> needs { prism.C, std.sys.Env } {
+    // Values as Parser's UTF-8 buffer holds them.
+    if node.as_string_node() is .Some(n) {
+        let forced = n.is_forced_utf8_encoding()
+        return .Some((self_.literal(self__cx, n.unescaped(), { => self_.string_snippet(self__cx, n) }) ?? value_decoded(self__cx, self_, n.unescaped(), forced)))
+    }
+    if node.as_symbol_node() is .Some(n) {
+        let l = n.location()
+        return .Some((self_.literal(self__cx, n.unescaped(), { => Option<Vec<u8>>.Some(value_text(self__cx, self_, l)) }) ?? value_decoded(self__cx, self_, n.unescaped(), n.is_forced_utf8_encoding())))
+    }
+    if node.as_interpolated_string_node() is .Some(n) {
+        let out: Vec<u8> = []
+        let open = (match n.opening_loc() { .Some(o) => Option.Some(o.as_slice()), .None => Option<[u8]>.None })
+        let close = (match n.closing_loc() { .Some(o) => Option.Some(o.as_slice()), .None => Option<[u8]>.None })
+        let squiggly = self_.squiggly_parts(self__cx, n)
+        let string_index: u64 = 0
+        for p in n.parts().iter() {
+            // A string part is re-read in the parent's delimiters (a
+            // heredoc's as a plain heredoc; a `<<~` heredoc's from the
+            // whole heredoc re-read, for the dedent).
+            if p.as_string_node() is .Some(s) && s.opening_loc().is_none() {
+                let l = s.location()
+                string_index += 1
+                let v = match (open, close) {
+                    (.Some(o), _) if o.starts_with(b"<<~") => (match squiggly { .Some(values) => if string_index - 1 < values.len() { Option<Vec<u8>>.Some(values[string_index - 1].clone()) } else { Option<Vec<u8>>.None }, .None => Option<Vec<u8>>.None })
+                    (.Some(o), _) if o.starts_with(b"<<") => {
+                        if self_.transcoded(self__cx) && !rs.bytes.is_ascii(s.unescaped()) { unescape_heredoc(value_text(self__cx, self_, l)) } else { Option<Vec<u8>>.Some(s.unescaped().to_vec()) }
+                    }
+                    (.Some(o), .Some(c)) => {
+                        self_.literal(self__cx, s.unescaped(), { => Option<Vec<u8>>.Some(rs.bytes.concat([o, value_text(self__cx, self_, l), c])) })
+                    }
+                    _ => Option<Vec<u8>>.None
+                }
+                let forced = s.is_forced_utf8_encoding()
+                rs.bytes.extend(mut out, (v ?? value_decoded(self__cx, self_, s.unescaped(), forced)))
+                continue
+            }
+            match self_.value(self__cx, p) {
+                .Some(v) => rs.bytes.extend(mut out, v)
+                .None => {
+                    let p = (match p.as_embedded_variable_node() { .Some(v) => v.variable(), .None => p })
+                    rs.bytes.extend(mut out, self_.src(self__cx, p))
+                }
+            }
+        }
+        return .Some(move out)
+    }
+    if node.as_x_string_node() is .Some(n) {
+        let open = n.opening_loc()
+        if open.as_slice().starts_with(b"<<") {
+            let c = n.content_loc()
+            let (b, e) = (c.start(), c.end())
+            if b == e { return .Some([]) }
+            let (cb, ce) = (match rs.seq.first(rn.cops.style_string_literals.line_chunks(self__cx.scan, b, e, true)) { .Some(t99_) => t99_, .None => return .None })
+            return .Some(self_.heredoc_first_str(self__cx, open.as_slice(), (b, e), [], (cb, ce)))
+        }
+        let l = n.location()
+        let v = (self_.literal(self__cx, n.unescaped(), { => Option<Vec<u8>>.Some(value_text(self__cx, self_, l)) }) ?? value_decoded(self__cx, self_, n.unescaped(), n.is_forced_utf8_encoding()))[..]
+        let single_line = !rs.seq.contains(n.location().as_slice(), '\n')
+        if v.is_empty() { return .Some([]) }
+        if single_line { return .Some(std.bytes.of_str("(str ${ruby_inspect(v)})")) }
+        let c = n.content_loc()
+        let (open, close) = (n.opening_loc(), n.closing_loc())
+        let line = (match self_.first_line_value(self__cx, c.start(), c.end(), open.as_slice(), close.as_slice()) { .Some(t101_) => t101_, .None => return .None })
+        return .Some(std.bytes.of_str("(str ${ruby_inspect(line)})"))
+    }
+    if node.as_interpolated_x_string_node() is .Some(n) { return self_.interpolated_xstr_first_child(self__cx, n) }
+    if node.as_source_file_node().is_some() { return .Some(self__cx.path.to_vec()) }
+    if node.as_source_line_node().is_some() {
+        let line = self__cx.file.source.line_index().line_of(node.location().start()) + 1
+        return .Some(std.bytes.of_str("${line}"))
+    }
+    if node.as_call_node() is .Some(c) && self_.fold_signed && rn.cops.util.parser_eq.signed_numeric(c) is .Some(num) {
+        return (match numeric(num, c.name().as_slice() == b"-@") { .Some(x102_) => Option<Vec<u8>>.Some(rs.text.into_bytes(x102_)), .None => Option<Vec<u8>>.None })
+    }
+    (match numeric(node, false) { .Some(x103_) => Option<Vec<u8>>.Some(rs.text.into_bytes(x103_)), .None => Option<Vec<u8>>.None })
+}
+
+/// Ruby's `to_s` of a numeric literal's value, negated if `neg`.
+pub fn numeric(node: prism.Node, neg: bool) -> Option<str> {
+    if node.as_integer_node() is .Some(n) { return .Some(int_to_s(n.value(), neg)) }
+    if node.as_float_node() is .Some(n) {
+        return .Some(float_to_s(if neg { -n.value() } else { n.value() }))
+    }
+    if node.as_rational_node() is .Some(n) {
+        return .Some("${int_to_s(n.numerator(), neg)}/${int_to_s(n.denominator(), false)}")
+    }
+    if node.as_imaginary_node() is .Some(n) {
+        // `Complex(0, imag).to_s`.
+        let imag = (match numeric(n.numeric(), neg) { .Some(t104_) => t104_, .None => return .None })
+        let (sign, abs) = match rs.text.strip_prefix(imag, "-") {
+            .Some(a) => ("-".clone(), "${a}")
+            .None => ("+".clone(), imag.clone())
+        }
+        let star = if abs == "Infinity" || abs == "NaN" { "*" } else { "" }
+        return .Some("0${sign}${abs}${star}i")
+    }
+    .None
+}
+
+/// The value of a lone string, symbol or command literal's source; `None` if it
+/// does not parse as one.
+pub fn literal_value(lit: [u8]) -> Option<Vec<u8>> needs { prism.C } {
+    let parsed = prism.parse_latest(lit)
+    if parsed.errors().len() > 0 { return .None }
+    let stmts = (match parsed.node().as_program_node() { .Some(t105_) => t105_, .None => return .None }).statements()
+    let body = rs.iter(stmts.body().iter())
+    let first = (match body.next() { .Some(t106_) => t106_, .None => return .None })
+    if body.next().is_some() { return .None }
+    if first.as_x_string_node() is .Some(x) { return .Some(x.unescaped().to_vec()) }
+    if first.as_symbol_node() is .Some(x) { return .Some(x.unescaped().to_vec()) }
+    .Some((match first.as_string_node() { .Some(t107_) => t107_, .None => return .None }).unescaped().to_vec())
+}
+
+/// Source text as Parser's buffer holds it, with CRLF as LF.
+pub fn crlf_to_lf(text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '\r' && rs.seq.get(text, i + 1) == Option.Some('\n') {
+            i += 1
+            continue
+        }
+        out.push(text[i])
+        i += 1
+    }
+    out
+}
+
+/// The pieces of `begin..end` between line continuations (a newline or
+/// CRLF after an odd number of backslashes), without them.
+pub fn continued_segments(src: [u8], begin: u64, end: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start = begin
+    for i in begin..end {
+        if src[i] != '\n' { continue }
+        // Parser sees `\r\n` as `\n`.
+        let j = if i > start && src[i - 1] == '\r' { i - 1 } else { i }
+        let slashes = ({
+            let o109_: u64 = 0
+            let v112_ = src[start..j]
+            for i111_ in 0..v112_.len() {
+                let q110_ = v112_[v112_.len() - 1 - i111_]
+                let b = q110_
+                if !(b == '\\') { break }
+                let x108_ = q110_
+                o109_ += 1
+            }
+            o109_
+        })
+        if slashes % 2 == 1 {
+            out.push((start, j - 1))
+            start = i + 1
+        }
+    }
+    out.push((start, end))
+    out
+}
+
+/// The value of raw heredoc body text, read as a plain backtick heredoc's
+/// (escapes, no dedent); `None` if it does not parse.
+pub fn unescape_heredoc(text: [u8]) -> Option<Vec<u8>> needs { prism.C } {
+    let newline = text.ends_with(b"\n")
+    let lit = b"<<`".to_vec()
+    rs.bytes.extend(mut lit, DELIM_unescape_heredoc)
+    rs.bytes.extend(mut lit, b"`\n")
+    rs.bytes.extend(mut lit, text)
+    if !newline {
+        // A sentinel keeps a final `\r` from pairing with the newline.
+        rs.bytes.extend(mut lit, b"\x01\n")
+    }
+    rs.bytes.extend(mut lit, DELIM_unescape_heredoc)
+    lit.push('\n')
+    let parsed = prism.parse_latest(lit)
+    if parsed.errors().len() > 0 { return .None }
+    let stmts = (match parsed.node().as_program_node() { .Some(t113_) => t113_, .None => return .None }).statements()
+    let first = (match stmts.body().first() { .Some(t114_) => t114_, .None => return .None })
+    let v = (match first.as_x_string_node() { .Some(t115_) => t115_, .None => return .None }).unescaped().to_vec()
+    if !newline {
+        v.truncate((match rs.num.checked_sub(v.len(), 2) { .Some(t116_) => t116_, .None => return .None }))
+    }
+    .Some(move v)
+}
+
+/// Parser's `<<~` indentation level of a heredoc body (`infer_indent_level`
+/// on each line): the least indentation (a tab to the next multiple of 8)
+/// of a line with a non-blank character; a line after a line continuation
+/// or starting inside an interpolation (`begin..end` ranges of
+/// `interpolations`) is not measured. `None` without such a line.
+pub fn dedent_level(src: [u8], begin: u64, end: u64, interpolations: [(u64, u64)]) -> Option<u64> {
+    let level: Option<u64> = Option<u64>.None
+    let continued: bool = false
+    let line_start = begin
+    for line in rs.bytes.split_inclusive(src[begin..end], { b => b == '\n' }) {
+        let start = line_start
+        line_start += line.len()
+        // A line that starts inside an interpolation is Ruby code, which
+        // the lexer does not measure.
+        let in_code = ({
+            let o118_ = false
+            for x117_ in interpolations {
+                let (b, e) = x117_
+                if (b < start && start < e) {
+                    o118_ = true
+                    break
+                }
+            }
+            o118_
+        })
+        let measured = !continued && !in_code
+        let text = (rs.bytes.strip_suffix(line, b"\n") ?? line)
+        // Parser sees `\r\n` as `\n`.
+        let eol = match rs.bytes.strip_suffix(text, b"\r") {
+            .Some(t) if line.ends_with(b"\n") => t
+            _ => text
+        }
+        continued = line.ends_with(b"\n") && ({
+            let o120_: u64 = 0
+            let v123_ = eol
+            for i122_ in 0..v123_.len() {
+                let q121_ = v123_[v123_.len() - 1 - i122_]
+                let b = q121_
+                if !(b == '\\') { break }
+                let x119_ = q121_
+                o120_ += 1
+            }
+            o120_
+        }) % 2 == 1
+        while rs.bytes.strip_suffix(text, b"\r") is .Some(t) { text = t }
+        if !measured { continue }
+        let indent: u64 = 0
+        for c in text {
+            match c {
+                ' ' => { indent += 1 }
+                '\t' => { indent += 8 - indent % 8 }
+                _ => {
+                    level = Option.Some((match level { .Some(l) => std.num.min(l, indent), .None => indent }))
+                    break
+                }
+            }
+        }
+    }
+    level
+}
+
+/// `Parser::Lexer.Dedenter#dedent` of a value at a line's beginning: each
+/// piece between `\\\n`s (as Ruby's `split` gives them) loses up to
+/// `level` columns of leading spaces and tabs, and the pieces are joined.
+pub fn dedent(v: [u8], level: u64) -> Vec<u8> {
+    let sep: [u8; 2] = b"\\\n"
+    let pieces: Vec<[u8]> = []
+    let rest = v
+    while ({
+        let o125_: Option<u64> = .None
+        let i126_: u64 = 0
+        for x124_ in rs.bytes.windows(rest, 2) {
+            let w = x124_
+            if (w == sep) {
+                o125_ = .Some(i126_)
+                break
+            }
+            i126_ += 1
+        }
+        o125_
+    }) is .Some(i) {
+        pieces.push(rest[..i])
+        rest = rest[i + 2..]
+    }
+    pieces.push(rest)
+    while (match rs.seq.last(pieces) { .Some(p) => p.is_empty(), .None => false }) { let _ = pieces.try_pop() }
+    if pieces.len() == 1 { pieces = [v] }
+    let out: Vec<u8> = []
+    for p in pieces {
+        let left = level.to_i64()
+        let remove: u64 = 0
+        for c in p {
+            if left <= 0 { break }
+            match c {
+                ' ' => {
+                    remove += 1
+                    left -= 1
+                }
+                '\t' => {
+                    if 8 * (remove / 8 + 1) > level { break }
+                    remove += 1
+                    left -= 8
+                }
+                _ => break
+            }
+        }
+        rs.bytes.extend(mut out, p[remove..])
+    }
+    out
+}
+
+/// Whether a string literal with this opening interpolates (reads
+/// escapes such as a line continuation).
+pub fn interpolating(opening: Option<[u8]>) -> bool {
+    let .Some(o) = opening else { return true }
+    let o = (match rs.bytes.strip_prefix(o, b"<<") { .Some(h) => ({
+        ((match rs.bytes.strip_prefix(h, b"~") { .Some(x127_) => Option.Some(x127_), .None => rs.bytes.strip_prefix(h, b"-") }) ?? h)
+    }), .None => o })
+    !(o.starts_with(b"'") || o.starts_with(b"%q") || o.starts_with(b"%w"))
+}
+
+/// A numeric literal's Parser type and `inspect`ed value, negated if `neg`.
+pub fn numeric_sexp(node: prism.Node, neg: bool) -> Option<(str, str)> {
+    let v = (match numeric(node, neg) { .Some(t128_) => t128_, .None => return .None })
+    .Some(if node.as_integer_node().is_some() { ("int", v) } else if node.as_float_node().is_some() { ("float", v) } else if node.as_rational_node().is_some() { ("rational", "(${v})") } else { ("complex", "(${v})") })
+}
+
+/// `Integer#to_s` of Prism's integer, negated if `negate`.
+pub fn int_to_s(v: prism.Integer, negate: bool) -> str {
+    let (neg, digits) = v.to_u32_digits()
+    let limbs: Vec<u32> = digits.to_vec()
+    while rs.seq.last(limbs) == Option.Some(0) { let _ = limbs.try_pop() }
+    if limbs.is_empty() { return "0".clone() }
+    // Repeated division by 10^9, least significant chunk first.
+    let chunks: Vec<u32> = []
+    while !limbs.is_empty() {
+        let rem: u64 = 0
+        let k = limbs.len()
+        while k > 0 {
+            k -= 1
+            let cur = (rem << 32) | limbs[k].to_u64()
+            limbs[k] = (cur / 1_000_000_000).to_u32()
+            rem = cur % 1_000_000_000
+        }
+        chunks.push(rem.to_u32())
+        while rs.seq.last(limbs) == Option.Some(0) { let _ = limbs.try_pop() }
+    }
+    let s: str = ""
+    if neg != negate { s.push_scalar('-') }
+    let k = chunks.len() - 1
+    s.push("${chunks[k]}")
+    while k > 0 {
+        k -= 1
+        s.push(rs.fmt(chunks[k].to_u64(), "09"))
+    }
+    s
+}
+
+/// The shortest round-trip digits of a positive finite `f`, and where the
+/// decimal point goes in them.
+pub fn shortest_digits(f: f64) -> (str, i64) {
+    let text = ""
+    std.text.push_f64_shortest(mut text, f)
+    let digits = ""
+    let decpt: i64 = 0
+    let exp: i64 = 0
+    let exp_sign: i64 = 1
+    let in_exp = false
+    let point = false
+    for c in rs.text.chars(text) {
+        if c == 'e' || c == 'E' {
+            in_exp = true
+        } else if in_exp {
+            if c == '-' {
+                exp_sign = -1
+            } else if c != '+' {
+                exp = exp * 10 + (c - '0').to_i64()
+            }
+        } else if c == '.' {
+            point = true
+        } else if c == '0' && digits.is_empty() {
+            // Leading zeros move the point left.
+            if point { decpt -= 1 }
+        } else {
+            digits.push_scalar(c)
+            if !point { decpt += 1 }
+        }
+    }
+    let n = digits.len()
+    while n > 0 && digits.byte(n - 1) == '0' { n -= 1 }
+    (digits[..n].clone(), decpt + exp_sign * exp)
+}
+
+/// `Float#to_s`.
+pub fn float_to_s(f: f64) -> str {
+    if f.is_nan() { return "NaN".clone() }
+    if f.is_infinite() {
+        return if f < 0.0 { "-Infinity" } else { "Infinity" }.clone()
+    }
+    let sign = if rs.num.is_sign_negative(f) { "-" } else { "" }
+    if f == 0.0 { return "${sign}0.0" }
+    // Shortest round-trip digits and the decimal exponent.
+    let (digits, decpt) = shortest_digits(f.abs())
+    let n = digits.len().to_i64()
+    if decpt > 0 && decpt < 16 {
+        if n <= decpt {
+            "${sign}${digits}${rs.text.repeat("0", (decpt - n).to_u64())}.0"
+        } else {
+            let at = decpt.to_u64()
+            "${sign}${digits[..at]}.${digits[at..]}"
+        }
+    } else if decpt <= 0 && decpt > -4 {
+        "${sign}0.${rs.text.repeat("0", (-decpt).to_u64())}${digits}"
+    } else {
+        let a = digits[..1]
+        let b = digits[1..]
+        let b = if b.is_empty() { "0" } else { b }
+        let x = decpt - 1
+        let xs: str = if x < 0 { "-" } else { "+" }
+        "${sign}${a}.${b}e${xs}${rs.fmt(x.abs().to_u64(), "02")}"
+    }
+}
+
+/// `Symbol#inspect` of an identifier-like name (with an `@`, `@@` or `$`
+/// sigil, or a `?`, `!` or `=` suffix) or an operator method name; `None`
+/// for names Ruby would quote.
+pub fn sym_inspect(b: [u8]) -> Option<str> {
+    let s = (match rs.bytes.utf8(b) { .Some(t139_) => t139_, .None => return .None })
+    if rs.seq.contains(OPS_sym_inspect, s) && s != "=" { return .Some(":${s}") }
+    let sigil = false
+    let rest: str = s.clone()
+    if rs.text.strip_prefix(s, "@@") is .Some(r) {
+        sigil = true
+        rest = "${r}"
+    } else if rs.text.strip_prefix_by(s, { c140_ => c140_ == '@' || c140_ == '$' }) is .Some(r) {
+        sigil = true
+        rest = "${r}"
+    }
+    let ident: str = if sigil { "${rest}" } else {
+        "${(rs.text.strip_suffix_by(rest, { c141_ => c141_ == '?' || c141_ == '!' || c141_ == '=' }) ?? rest)}"
+    }
+    let simple = !ident.is_empty() && !rs.text.starts_with_by(ident, { c => rs.char.is_ascii_digit(c) }) && ({
+        let o143_ = true
+        for x142_ in rs.text.chars(ident) {
+            let c = x142_
+            if !(c == '_' || rs.char.is_alphanumeric(c)) {
+                o143_ = false
+                break
+            }
+        }
+        o143_
+    })
+    (if simple { Option.Some(":${s}") } else { Option<str>.None })
+}
+
+/// [`ruby_inspect`], as an `Option` for the renderer.
+pub fn str_inspect(v: [u8]) -> Option<str> { .Some(ruby_inspect(v)) }
+
+/// `String#inspect`-style rendering of a value, losslessly: valid UTF-8
+/// characters as Ruby shows printable ones (other characters as they are,
+/// which only matters for equality), invalid bytes as `\xHH`. Distinct
+/// values never render alike.
+pub fn ruby_inspect(v: [u8]) -> str {
+    let out = "\"".clone()
+    for chunk in rs.bytes.utf8_chunks(v) {
+        let chars = rs.iter(({
+            let o144_: Vec<u32> = []
+            for x145_ in ({
+                let o146_: Vec<u32> = []
+                for x147_ in rs.text.chars(chunk.valid) { o146_.push(x147_) }
+                o146_
+            }) { o144_.push(x145_) }
+            o144_
+        }))
+        while chars.next() is .Some(c) {
+            match c {
+                '"' => out.push("\\\"")
+                '\\' => out.push("\\\\")
+                '#' if match (chars.peek()) {
+                    .Some('{' | '$' | '@') => true
+                    _ => false
+                } => out.push("\\#")
+                '\n' => out.push("\\n")
+                '\r' => out.push("\\r")
+                '\t' => out.push("\\t")
+                '\x0c' => out.push("\\f")
+                '\x0b' => out.push("\\v")
+                '\x08' => out.push("\\b")
+                '\x07' => out.push("\\a")
+                '\x1b' => out.push("\\e")
+                '\x7f' => out.push("\\x7F")
+                c if c < 0x20 => out.push("\\u${rs.fmt(c.to_u64(), "04X")}")
+                c => out.push_scalar(c)
+            }
+        }
+        // A `#` before an invalid byte stays as it is, like Ruby's.
+        for b in chunk.invalid { out.push("\\x${rs.fmt(b.to_u64(), "02X")}") }
+    }
+    out.push_scalar('"')
+    out
+}
+
+pub fn squiggly_parts_kinds(l: prism.NodeList) -> Vec<bool> {
+    ({
+        let o32_: Vec<bool> = []
+        for p in l.iter() {
+            let x31_ = p.as_string_node().is_some()
+            o32_.push(x31_)
+        }
+        o32_
+    })
+}
+
+pub fn interpolated_xstr_first_child_fallback(self__cx: WalkerCx, self_: Walker, b: u64, e: u64) -> Option<Vec<u8>> {
+    let k = b"\0".to_vec()
+    rs.bytes.extend(mut k, crlf_to_lf(self_.text(self__cx, b, e)))
+    Option<Vec<u8>>.Some(move k)
+}
+
+pub fn sexp_atom(ind: str, ty: str, move a: str) -> Option<str> { Option.Some("${ind}(${ty} ${a})") }
+
+pub fn sexp_leaf(ind: str, ty: str) -> Option<str> { Option.Some("${ind}(${ty})") }
+
+pub fn sexp_with(ind: str, ty: str, move items: Vec<Option<Result<str, str>>>) -> Option<str> {
+    let out = "${ind}(${ty}"
+    for it in items {
+        match (match it { .Some(t67_) => t67_, .None => return .None }) {
+            .Ok(child) => {
+                out.push_scalar('\n')
+                out.push(child)
+            }
+            .Err(a) => {
+                out.push_scalar(' ')
+                out.push(a)
+            }
+        }
+    }
+    out.push_scalar(')')
+    Option.Some(move out)
+}
+
+pub fn sexp_child(self__cx: WalkerCx, self_: Walker, indent: u64, n: prism.Node) -> Option<Result<str, str>> needs { prism.C } { Option.Some(Result<str, str>.Ok((match self_.sexp(self__cx, n, indent + 1) { .Some(t68_) => t68_, .None => return .None }))) }
+
+pub fn sexp_nil_or(move r: Option<Option<str>>) -> Option<Result<str, str>> {
+    match r {
+        .Some(.Some(v)) => .Some(Result<str, str>.Ok(v.clone()))
+        .Some(.None) => .Some(Result<str, str>.Err("nil".clone()))
+        .None => .None
+    }
+}
+
+pub fn value_text(self__cx: WalkerCx, self_: Walker, l: prism.Location) -> Vec<u8> { self_.text(self__cx, l.start(), l.end()) }
+
+pub fn join_bytes(parts: [Vec<u8>], sep: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..parts.len() {
+        if i > 0 { out.push_bytes(sep) }
+        out.push_bytes(parts[i][..])
+    }
+    move out
+}
+
+pub fn value_decoded(self__cx: WalkerCx, self_: Walker, v: [u8], forced: bool) -> Vec<u8> { rn.cops.bundler_gem_comment.gem_declaration.utf8_bytes(self__cx.file.source, v, forced) }
+
+pub const DELIM_unescape_heredoc: [u8] = b"RN_DUPLICATED_GROUP_EOS"
+
+pub const OPS_sym_inspect: [str; 30] = ["+", "-", "*", "/", "%", "**", "==", "!=", "===", "=~", "!~", "<", "<=", ">", ">=", "<=>", "<<", ">>", "&", "|", "^", "~", "!", "[]", "[]=", "+@", "-@", "`", "call", "="]

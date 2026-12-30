@@ -1,0 +1,83 @@
+namespace rn.cops.style_accessor_grouping
+
+priv fn check(src: str, grouped: bool) -> Vec<(u64, u64, str, str)> needs { prism.C, std.sys.Env } {
+    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+    let parse = prism.parse_latest(src)
+    let cfg = Config { grouped, numblock: true, itblock: false }
+    let offs: Vec<(u64, u64, str, str)> = ({
+        let o1_: Vec<(u64, u64, str, str)> = []
+        for o in run(source, parse, rn.cops.nodes.NodeIndex.build(parse.node()), cfg, rn.cops.util.parser_eq.ParserEq.plain(src)).0 {
+            let x0_ = ({
+                let e = o.edits[0]
+                let fixed: Vec<u8> = []
+                rs.bytes.extend(mut fixed, rs.text.bytes(src)[0..e.begin])
+                rs.bytes.extend(mut fixed, e.replacement)
+                rs.bytes.extend(mut fixed, rs.text.bytes(src)[e.end..rs.text.bytes(src).len()])
+                (o.begin, o.end, "${o.message}", std.text.from_utf8_lossy(fixed))
+            })
+            o1_.push(x0_)
+        }
+        o1_
+    })
+    offs.sort()
+    offs
+}
+
+test "grouped" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        let src: str = "class Foo\n  attr_reader :a\n  attr_reader :b\nend\n"
+        let o = check(src, true)
+        assert (o.len()) == 2
+        assert (o[0].2) == "Group together all `attr_reader` attributes."
+        assert (o[0].3) == "class Foo\n  attr_reader :a, :b\n  attr_reader :b\nend\n"
+        assert (o[1].3) == "class Foo\n  attr_reader :a\nend\n"
+    }
+}
+
+test "separated with comments" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        let src: str = "class Foo\n  attr_reader :a, # c1\n              :b\nend\n"
+        let o = check(src, false)
+        assert (o.len()) == 1
+        assert (o[0].3) == "class Foo\n  # c1\nattr_reader :a\n  attr_reader :b\nend\n"
+        let src: str = "class Foo\n  attr_reader :a, :b # c\nend\n"
+        let o = check(src, false)
+        assert (o[0].3) == "class Foo\n  # c\nattr_reader :a\n  attr_reader :b\nend\n"
+        // No node ends before the send on its line: the comment is the
+        // first argument's, and the replaced range swallows the `)`.
+        let src: str = "class Foo\n  (attr_reader :a, :b) # c\nend\n"
+        let o = check(src, false)
+        assert (o[0].3) == "class Foo\n  (# c\nattr_reader :a\n   attr_reader :b\nend\n"
+        // `Foo` ends before it and takes the comment.
+        let src: str = "class Foo; attr_reader :a, :b; end # c\n"
+        let o = check(src, false)
+        assert (o[0].3) == "class Foo; attr_reader :a\n           attr_reader :b; end # c\n"
+        // So does the `foo` of `foo { ... }`.
+        let src: str = "class Foo\n  foo { attr_reader :a, :b } # c\nend\n"
+        let o = check(src, false)
+        assert (o[0].3) == "class Foo\n  foo { attr_reader :a\n        attr_reader :b } # c\nend\n"
+    }
+}
+
+test "symbol sibling raises" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        let src: str = "class Foo\n  x = attr_reader :a, :b\nend\n"
+        let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
+        let parse = prism.parse_latest(src)
+        let cfg = Config { grouped: false, numblock: true, itblock: false }
+        let (offs, errs) = run(source, parse, rn.cops.nodes.NodeIndex.build(parse.node()), cfg, rn.cops.util.parser_eq.ParserEq.plain(src))
+        assert (offs.is_empty())
+        assert (errs.len()) == 1
+        assert (errs[0].line, errs[0].column) == (Option.Some(1), Option.Some(0))
+        assert (errs[0].message) == "undefined method `block_type?' for an instance of Symbol"
+    }
+}
+
+test "sig and superclass" {
+    provide { prism.C, std.sys.Host, rx.Cache } {
+        let src: str = "class Foo\n  sig { x }\n  attr_reader :a\n  attr_reader :b\nend\n"
+        assert (check(src, true).len()) == 0
+        let src: str = "class Foo < Struct.new(:x)\n  attr_reader :a, :b\nend\n"
+        assert (check(src, false).len()) == 0
+    }
+}

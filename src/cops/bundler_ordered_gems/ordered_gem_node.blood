@@ -1,0 +1,421 @@
+namespace rn.cops.bundler_ordered_gems.ordered_gem_node
+
+/// The mixin's configuration keys.
+@derive(Copy)
+pub struct Options {
+    /// `TreatCommentsAsGroupSeparators`.
+    comments_as_separators: bool
+    /// `ConsiderPunctuation`.
+    consider_punctuation: bool
+}
+
+pub fn Options.from_config(cop_config: rn.config.config.CopConfig) -> Options {
+    Options { comments_as_separators: from_config_truthy(cop_config, "TreatCommentsAsGroupSeparators"), consider_punctuation: from_config_truthy(cop_config, "ConsiderPunctuation") }
+}
+
+/// One matched declaration (a Parser `send`).
+pub struct Declaration {
+    /// The `send`'s range (`node.source_range`), without a literal block.
+    begin: u64
+    end: u64
+    /// `gem_name`: the first argument's `str_content`.
+    name: Vec<u8>
+    /// The method name (`node.method_name`).
+    method: Vec<u8>
+    /// End of the `send`'s last Parser child (its last argument).
+    args_end: u64
+    /// Inside a Parser `block` starting where the `send` starts.
+    block: bool
+    /// Latest start of a non-`begin` Parser ancestor.
+    ancestor_begin: Option<u64>
+}
+
+/// What [`declarations`] collects: the declarations and the end of
+/// every Parser node, for the comment association.
+pub struct Declarations {
+    list: Vec<Declaration>
+    /// Sorted.
+    ends: Vec<u64>
+}
+
+/// Every call `matches` accepts whose first Parser argument is a `str`,
+/// in Parser's search order.
+pub fn declarations(file: rn.cops.FileContext, matches: (prism.CallNode) -> bool) -> Declarations needs { prism.C } {
+    let (w, w_cx) = (Walker { ends: [], ancestors: [], pushed: [], list: [] }, WalkerCx { source: file.source, path: file.path })
+    w.visit(w_cx, matches, file.parse.node())
+    let ends = w.ends
+    rs.seq.sort_unstable(mut ends)
+    Declarations { list: w.list, ends }
+}
+
+/// The `str_content` of `node` if it is a Parser `str`: a `StringNode`
+/// Parser does not split into a `dstr` (a literal spanning lines, or a
+/// heredoc whose body is not exactly one line), or `__FILE__` (the
+/// buffer name, `path`).
+pub fn parser_str(source: rn.source.SourceFile, node: prism.Node, path: [u8]) -> Option<Vec<u8>> needs { prism.C } {
+    let src: [u8] = source.raw
+    if node.as_source_file_node().is_some() { return .Some(path.to_vec()) }
+    let s = (match node.as_string_node() { .Some(t5_) => t5_, .None => return .None })
+    if s.opening_loc() is .Some(opening) {
+        let o = opening.as_slice()
+        let content = s.content_loc()
+        let (b, e) = (content.start(), content.end())
+        let heredoc = o.starts_with(b"<<")
+        if heredoc && b == e { return .None }
+        let interpolating = if heredoc { !rs.seq.contains(o, '\'') } else {
+            o == b"\"" || o.starts_with(b"%Q") || (o.len() == 2 && o[0] == '%' && !rs.byte.is_ascii_alphanumeric(o[1]))
+        }
+        if rn.cops.style_string_literals.line_chunks(src, b, e, interpolating).len() > 1 { return .None }
+    }
+    .Some(rn.cops.bundler_gem_comment.gem_declaration.utf8_value(source, s))
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    source: view rn.source.SourceFile
+    path: [u8]
+}
+
+pub struct Walker {
+    ends: Vec<u64>
+    /// Running maximum of non-`begin` ancestor starts, one per pushed node.
+    ancestors: Vec<u64>
+    /// Per entered node: whether it pushed onto `ancestors`.
+    pushed: Vec<bool>
+    list: Vec<Declaration>
+}
+
+pub fn Walker.push_ancestor(mut self_: Walker, self__cx: WalkerCx, begin: u64) {
+    let top = (rs.seq.last(self_.ancestors) ?? 0)
+    self_.ancestors.push(std.num.max(top, begin))
+}
+
+pub fn Walker.enter(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+    let loc = node.location()
+    let (begin, end) = (loc.start(), loc.end())
+    let no_end = node.as_numbered_parameters_node().is_some() || node.as_it_parameters_node().is_some() || node.as_implicit_rest_node().is_some()
+    if !no_end { self_.ends.push(end) }
+    if node.as_def_node() is .Some(d) && d.rparen_loc() is .Some(r) { self_.ends.push(r.end()) }
+    // Prism nodes that are no Parser node, or a Parser `begin`.
+    let skip = node.as_program_node().is_some() || node.as_statements_node().is_some() || node.as_arguments_node().is_some() || node.as_parentheses_node().is_some() || node.as_embedded_statements_node().is_some() || node.as_block_node().is_some() || node.as_else_node().is_some() || node.as_ensure_node().is_some() || node.as_parameters_node().is_some() || (match node.as_begin_node() { .Some(b) => b.begin_keyword_loc().is_none(), .None => false })
+    if skip { self_.pushed.push(false) } else {
+        self_.push_ancestor(self__cx, begin)
+        self_.pushed.push(true)
+    }
+}
+
+pub fn Walker.leave(mut self_: Walker, self__cx: WalkerCx) {
+    if self_.pushed.try_pop() == Option.Some(true) { let _ = self_.ancestors.try_pop() }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Walker.visit(mut self_: Walker, self__cx: WalkerCx, matches: (prism.CallNode) -> bool, node: prism.Node) needs { prism.C } {
+    if node.is_leaf() { self_.visit_leaf_node_enter(self__cx, node) } else { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, matches, node)
+    if node.is_leaf() { self_.visit_leaf_node_leave(self__cx) } else { self_.visit_branch_node_leave(self__cx) }
+}
+
+pub fn Walker.visit_direct(mut self_: Walker, self__cx: WalkerCx, matches: (prism.CallNode) -> bool, node: prism.Node) needs { prism.C } {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(self__cx, matches, rs.opt.unwrap(node.as_call_node()))
+        .BeginNode => self_.visit_begin_node(self__cx, matches, rs.opt.unwrap(node.as_begin_node()))
+        _ => self_.visit_below(self__cx, matches, node)
+    }
+}
+
+pub fn Walker.visit_below(mut self_: Walker, self__cx: WalkerCx, matches: (prism.CallNode) -> bool, node: prism.Node) needs { prism.C } {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, matches, child) } else { self_.visit_direct(self__cx, matches, child) }
+        at = child.end()
+    }
+}
+
+pub fn Walker.visit_branch_node_enter(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) { self_.enter(self__cx, node) }
+
+pub fn Walker.visit_branch_node_leave(mut self_: Walker, self__cx: WalkerCx) { self_.leave(self__cx) }
+
+pub fn Walker.visit_leaf_node_enter(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) { self_.enter(self__cx, node) }
+
+pub fn Walker.visit_leaf_node_leave(mut self_: Walker, self__cx: WalkerCx) { self_.leave(self__cx) }
+
+pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, matches: (prism.CallNode) -> bool, node: prism.CallNode) needs { prism.C } {
+    let block = rn.cops.util.shapes.literal_block(node).is_some()
+    let (begin, end) = rn.cops.util.shapes.send_range(node)
+    if block { self_.ends.push(end) }
+    if matches(node) {
+        let args: Vec<prism.Node> = ((match node.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+            let o7_: Vec<prism.Node> = []
+            for x6_ in a.arguments().iter() { o7_.push(x6_) }
+            o7_
+        })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+        if rs.seq.first(args) is .Some(first) && parser_str(self__cx.source, first, self__cx.path) is .Some(name) {
+            let args_end = (rs.seq.max(({
+                let o10_: Vec<u64> = []
+                for a in args {
+                    let x11_ = a.location().end()
+                    o10_.push(x11_)
+                }
+                o10_
+            })) ?? end)
+            if node.block() is .Some(b) && b.as_block_argument_node().is_some() { args_end = std.num.max(args_end, b.location().end()) }
+            // `ancestors` ends with this call itself.
+            let n = self_.ancestors.len()
+            let ancestor_begin = (if (n >= 2) { Option.Some(self_.ancestors[n - 2]) } else { Option<u64>.None })
+            self_.list.push(Declaration { begin, end, name, method: node.name().as_slice().to_vec(), args_end, block, ancestor_begin })
+        }
+    }
+    self_.visit_below(self__cx, matches, node.as_node())
+}
+
+pub fn Walker.visit_begin_node(mut self_: Walker, self__cx: WalkerCx, matches: (prism.CallNode) -> bool, node: prism.BeginNode) needs { prism.C } {
+    // Parser's `rescue`/`ensure` node starts at the body.
+    let wrapped = node.rescue_clause().is_some() || node.ensure_clause().is_some()
+    if node.statements() is .Some(s) {
+        if wrapped { self_.push_ancestor(self__cx, s.location().start()) }
+        self_.visit_direct(self__cx, matches, s.as_node())
+        if wrapped { let _ = self_.ancestors.try_pop() }
+    }
+    if node.rescue_clause() is .Some(r) { self_.visit_direct(self__cx, matches, r.as_node()) }
+    if node.else_clause() is .Some(e) { self_.visit_direct(self__cx, matches, e.as_node()) }
+    if node.ensure_clause() is .Some(e) { self_.visit_direct(self__cx, matches, e.as_node()) }
+}
+
+/// Parser's `MAGIC_COMMENT_RE`.
+pub fn magic_re() -> rx.Regex needs { rx.Cache } {
+    ({
+        rs.res.unwrap(rx.compile("^#\\s*(-\\*-|)\\s*(frozen_string_literal|warn_indent|warn_past_scope):.*\\1$$", 0))
+    })
+}
+
+/// Parser's `Buffer.ENCODING_RE`.
+pub fn encoding_re() -> rx.Regex needs { rx.Cache } {
+    ({
+        rs.res.unwrap(rx.compile("[\\s#](en)?coding\\s*[:=]\\s*((utf8-mac)|([A-Za-z0-9_-]+?)(-unix|-dos|-mac)|([A-Za-z0-9_-]+))", 0))
+    })
+}
+
+/// The comments the associator considers: (start, end), in order.
+pub fn associable_comments(file: rn.cops.FileContext) -> Vec<(u64, u64)> needs { rx.Cache } {
+    let src = file.source.raw
+    let all_: Vec<(u64, u64)> = ({
+        let o13_: Vec<(u64, u64)> = []
+        for c in file.parse.comments() {
+            let x12_ = ({
+                let l = c.location()
+                (l.start(), l.end())
+            })
+            o13_.push(x12_)
+        }
+        o13_
+    })
+    let skip: u64 = 0
+    if (match associable_comments_text(all_, src, skip) { .Some(t) => t.starts_with("#!"), .None => false }) { skip += 1 }
+    if (match associable_comments_text(all_, src, skip) { .Some(t) => magic_re().find(t).is_some(), .None => false }) { skip += 1 }
+    if (match associable_comments_text(all_, src, skip) { .Some(t) => encoding_re().find(t).is_some(), .None => false }) { skip += 1 }
+    all_[std.num.min(skip, all_.len())..].to_vec()
+}
+
+pub struct Assoc {
+    file: view rn.cops.FileContext
+    comments: Vec<(u64, u64)>
+    ends: [u64]
+}
+
+pub fn Assoc.line(self_: Assoc, pos: u64) -> u64 { self_.file.source.line_index().line_of(pos) }
+
+/// Start of the first comment associated with `d`, if any.
+pub fn Assoc.first_comment(self_: Assoc, d: Declaration) -> Option<u64> {
+    // Leading comments.
+    let hi = rs.seq.partition_point(self_.comments, { c => c.1 <= d.begin })
+    let i = rs.seq.partition_point(self_.ends, { e => e <= d.begin })
+    let prev_end = (match rs.num.checked_sub(i, 1) { .Some(i) => Option.Some(self_.ends[i]), .None => Option<u64>.None })
+    let low = prev_end
+    let ancestor = if d.block { Option.Some(d.begin) } else { d.ancestor_begin }
+    if ancestor is .Some(a) {
+        low = Option.Some((match low { .Some(l) => std.num.max(l, a), .None => a }))
+    }
+    let lo = (match low { .Some(l) => rs.seq.partition_point(self_.comments, { c => c.1 <= l }), .None => 0 })
+    let prev_line = (match prev_end { .Some(p) => Option.Some(self_.line(p)), .None => Option<u64>.None })
+    if ({
+        let o15_: Option<(u64, u64)> = .None
+        for x14_ in self_.comments[lo..std.num.max(hi, lo)] {
+            let c = x14_
+            if (Option.Some(self_.line(c.0)) != prev_line) {
+                o15_ = .Some(x14_)
+                break
+            }
+        }
+        o15_
+    }) is .Some(c) { return .Some(c.0) }
+    // Trailing comments.
+    let args_line = self_.line(d.args_end)
+    let last_line = self_.line(d.end)
+    let from_ = rs.seq.partition_point(self_.comments, { c => c.0 < d.args_end })
+    (match ({
+        let o17_: Option<(u64, u64)> = .None
+        for q18_ in self_.comments[from_..] {
+            let c = q18_
+            if !(c.1 <= d.end || self_.line(c.0) <= last_line) { break }
+            let x16_ = q18_
+            let c = x16_
+            if (({
+                let l = self_.line(c.0)
+                l != args_line && (c.1 <= d.end || l == last_line)
+            })) {
+                o17_ = .Some(x16_)
+                break
+            }
+        }
+        o17_
+    }) { .Some(c) => Option.Some(c.0), .None => Option<u64>.None })
+}
+
+/// `char#to_lowercase`: only U+0130 lowercases to more than one character.
+pub fn push_downcased(mut out: Vec<u32>, c: u32) {
+    if c == 0x130u32 {
+        out.push(0x69u32)
+        out.push(0x307u32)
+    } else {
+        out.push(rs.char.to_lowercase(c))
+    }
+}
+
+/// Ruby's `String#tr('-_', '')` (unless `consider_punctuation`) and
+/// `#downcase` of a gem name; `Err` with the `ArgumentError` message
+/// for an invalid UTF-8 name.
+pub fn canonical_name(file: rn.cops.FileContext, name: [u8], consider_punctuation: bool) -> Result<Vec<u8>, view str> from {} {
+    let stripped: Vec<u8> = if consider_punctuation { name.to_vec() } else {
+        ({
+            let o20_: Vec<u8> = []
+            for q21_ in name {
+                let b = q21_
+                if !(b != '-' && b != '_') { continue }
+                let x19_ = q21_
+                o20_.push(x19_)
+            }
+            o20_
+        })
+    }
+    if rs.bytes.is_ascii(stripped) || file.source.encoding().is_binary() { return .Ok(rs.bytes.to_ascii_lowercase(stripped)) }
+    if !rs.text.eq_ignore_ascii_case(file.source.encoding().name, "UTF-8") {
+        // Names are UTF-8 already (`utf8_value`): Parser's buffer
+        // re-encodes the source to UTF-8 first.
+        let s = std.text.from_utf8_lossy(stripped)
+        return .Ok(std.bytes.of_str(({
+            let o23_ = ""
+            for x22_ in ({
+                let o24_: Vec<u32> = []
+                for x27_ in rs.text.chars(s) {
+                    push_downcased(mut o24_, x27_)
+                }
+                o24_
+            }) { o23_.push_scalar(x22_) }
+            o23_
+        })))
+    }
+    let .Some(s) = rs.bytes.utf8(stripped) else {
+        return .Err(if consider_punctuation { "input string invalid" } else { "invalid byte sequence in UTF-8" })
+    }
+    // `String#downcase`: full case mapping, no context (no final sigma).
+    .Ok(std.bytes.of_str(({
+        let o32_ = ""
+        for x31_ in ({
+            let o33_: Vec<u32> = []
+            for x36_ in rs.text.chars(s) { push_downcased(mut o33_, x36_) }
+            o33_
+        }) { o32_.push_scalar(x31_) }
+        o32_
+    })))
+}
+
+/// Upstream's `on_new_investigation` loop over `decls`; see the module
+/// docs. `message(previous, current)` formats the cop's `MSG`;
+/// `same_group(previous, current)` is checked last.
+pub fn check(file: rn.cops.FileContext, decls: Declarations, opts: Options, cop: str, message: (str, str) -> str, same_group: (Declaration, Declaration) -> bool) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rx.Cache } {
+    let offenses: Vec<rn.offense.Offense> = []
+    if decls.list.len() < 2 { return offenses }
+    let assoc = (if (!opts.comments_as_separators) { Option.Some(Assoc { file, comments: associable_comments(file), ends: decls.ends }) } else { Option<Assoc>.None })
+    let idx = file.source.line_index()
+    // `get_source_range(node, ...).begin_pos`.
+    for at in 1..decls.list.len() {
+        let previous = decls.list[at - 1]
+        let current = decls.list[at]
+        let first_line = idx.line_of(check_source_begin(assoc, current))
+        if idx.line_of(previous.end) + 1 != first_line { continue }
+        let out_of_order = (match canonical_name(file, current.name, opts.consider_punctuation) { .Ok(c) => ({
+            (match canonical_name(file, previous.name, opts.consider_punctuation) { .Ok(p) => Result<bool, view str>.Ok(c < p), .Err(v37_) => Result<bool, view str>.Err(v37_) })
+        }), .Err(v38_) => Result<bool, view str>.Err(v38_) })
+        match out_of_order {
+            .Ok(false) => continue
+            .Ok(true) => {}
+            .Err(msg) => {
+                file.cop_error(rn.cops.CopError { cop: cop.clone(), line: Option<u64>.None, column: Option<u64>.None, class: "ArgumentError", message: msg.to_owned() })
+                break
+            }
+        }
+        if !same_group(previous, current) { continue }
+        let msg = message(check_text(current.name), check_text(previous.name))
+        let corrector = correct(file, current, previous, { x39_ => check_source_begin(assoc, x39_) })
+        offenses.push(rn.offense.Offense { cop_name: cop.clone(), severity: rn.offense.Severity.Convention, message: msg, begin: current.begin, end: current.end, correctable: true, corrector, ..rn.offense.Offense.default() })
+    }
+    offenses
+}
+
+/// `OrderedGemCorrector.correct`.
+pub fn correct(file: rn.cops.FileContext, node: Declaration, previous: Declaration, source_begin: (Declaration) -> u64) -> Option<rn.corrector.Corrector> {
+    let src = file.source
+    let idx = src.line_index()
+    // `declaration_with_comment`.
+    let current_range = correct_range(idx, source_begin, src, node)
+    let previous_range = correct_range(idx, source_begin, src, previous)
+    let current_source = correct_text(src, current_range)
+    let c = rn.corrector.Corrector.new(src.raw.len())
+    let r = if current_source[..].ends_with(b"\n") {
+        // `Corrector#swap(current_range, previous_range)`.
+        let (r1, r2) = (current_range, previous_range)
+        if r1.1 == r2.0 {
+            (match c.insert_before(r1.0, r1.1, correct_text(src, r2)) { .Ok(_u41_) => c.remove(r2.0, r2.1), .Err(v40_) => Result<(), rn.corrector.CorrectorError>.Err(v40_) })
+        } else if r2.1 == r1.0 {
+            (match c.insert_before(r2.0, r2.1, current_source) { .Ok(_u43_) => c.remove(r1.0, r1.1), .Err(v42_) => Result<(), rn.corrector.CorrectorError>.Err(v42_) })
+        } else {
+            (match c.replace(r1.0, r1.1, correct_text(src, r2)) { .Ok(_u45_) => c.replace(r2.0, r2.1, current_source), .Err(v44_) => Result<(), rn.corrector.CorrectorError>.Err(v44_) })
+        }
+    } else {
+        let t = current_source
+        t.push('\n')
+        (match c.insert_before(previous_range.0, previous_range.1, t) { .Ok(_u47_) => c.remove(current_range.0, current_range.1), .Err(v46_) => Result<(), rn.corrector.CorrectorError>.Err(v46_) })
+    }
+    (match rs.res.ok(r) { .Some(_) => Option.Some(c), .None => Option<rn.corrector.Corrector>.None })
+}
+
+pub fn from_config_truthy(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => false }) }
+
+pub fn associable_comments_text(all_: Vec<(u64, u64)>, src: Vec<u8>, i: u64) -> Option<str> {
+    (match rs.seq.get(all_, i) { .Some((s, e)) => Option.Some(({
+        let t = src[s..e]
+        std.text.from_utf8_lossy((rs.bytes.strip_suffix(t, b"\r") ?? t)).clone()
+    })), .None => Option<str>.None })
+}
+
+pub fn check_source_begin(assoc: Option<Assoc>, d: Declaration) -> u64 {
+    ((match assoc { .Some(a) => a.first_comment(d), .None => Option<u64>.None }) ?? d.begin)
+}
+
+pub fn check_text(n: [u8]) -> str { std.text.from_utf8_lossy(n).clone() }
+
+pub fn correct_range(idx: rn.source.LineIndex, source_begin: (Declaration) -> u64, src: rn.source.SourceFile, d: Declaration) -> (u64, u64) {
+    let begin = idx.line_start(idx.line_of(source_begin(d)))
+    let end_line = idx.line_of(d.end)
+    let end = if end_line + 1 < idx.line_count() { idx.line_start(end_line + 1) } else { src.raw.len() }
+    (begin, std.num.min(end, src.raw.len()))
+}
+
+pub fn correct_text(src: rn.source.SourceFile, r: (u64, u64)) -> Vec<u8> {
+    let out: Vec<u8> = []
+    src.buffer_bytes(r.0, r.1, mut out)
+    out
+}

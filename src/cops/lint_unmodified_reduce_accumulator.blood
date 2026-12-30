@@ -1,0 +1,720 @@
+namespace rn.cops.lint_unmodified_reduce_accumulator
+
+pub const COP_NAME: str = "Lint/UnmodifiedReduceAccumulator"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnmodifiedReduceAccumulator), notes: "0 diffs: spec corpus (38), 10 real-repo dirs own/default config (2), 46-case edge files (index/attr op-asgn, masgn/for/rescue targets, patterns, named captures, casgn scopes, csend, lambdas, next/break through def/while/blocks/unless, numblocks, destructured/anonymous params, heredocs); no options, no autocorrect" }
+
+@derive(Copy)
+pub struct UnmodifiedReduceAccumulator {
+
+}
+
+/// Target Ruby >= 2.7: `_1` blocks are `numblock`s; below that `_1`/`_2`
+/// are plain method calls and the block has no arguments.
+@derive(Copy)
+pub struct Cfg {
+    numblock: bool
+}
+
+pub fn UnmodifiedReduceAccumulator.name(self_: UnmodifiedReduceAccumulator) -> str from {} { COP_NAME }
+
+pub fn UnmodifiedReduceAccumulator.configure(self_: UnmodifiedReduceAccumulator, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintUnmodifiedReduceAccumulatorCfg(Box.new(Cfg { numblock: config.target_ruby_version() >= 2.7 })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let (w, w_cx) = (Walker { numblock: self_.numblock, offenses: [] }, WalkerCx { file })
+    for (_, node) in file.nodes().calls() {
+        if (match node.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(block) {
+            let name = node.name()
+            let name = name.as_slice()
+            if name == b"reduce" || name == b"inject" { w.on_block(w_cx, node, block, name) }
+        }
+    }
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    numblock: bool
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A return value: a node (with its Parser range) or the `nil` child of an
+/// empty `()` body.
+@derive(Copy)
+pub struct Ret {
+    node: Option<prism.Node>
+    begin: u64
+    end: u64
+}
+
+pub fn Ret.of(move node: prism.Node) -> Ret {
+    let loc = node.location()
+    Ret { begin: loc.start(), end: loc.end(), node: Option.Some(node) }
+}
+
+pub fn Walker.on_block(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode, block: prism.BlockNode, method: [u8]) needs { rn.cops.Report } {
+    let .Some(body) = block.body() else { return }
+    let args: Vec<Option<[u8]>> = match block.parameters() {
+        .None => []
+        .Some(p) => {
+            if p.as_numbered_parameters_node() is .Some(n) {
+                if !self_.numblock { return }
+                ({
+                    let o1_: Vec<Option<[u8]>> = []
+                    for x2_ in 1..=n.maximum() {
+                        let x0_ = numbered_name(x2_)
+                        o1_.push(x0_)
+                    }
+                    o1_
+                })
+            } else if p.as_it_parameters_node().is_some() { return } else {
+                let c = ArgCollector { out: [] }
+                c.visit(p)
+                c.out
+            }
+        }
+    }
+    if args.len() < 2 { return }
+    let acc = args[0]
+    let el = args[1]
+    let rets = return_values(body)
+    let accum = (match acc { .Some(a) => Option.Some(std.text.from_utf8_lossy(a).clone()), .None => Option<str>.None })
+    let method = std.text.from_utf8_lossy(method)
+    if ({
+        let o4_: Option<view Ret> = .None
+        for x3_ in rets {
+            let r = x3_
+            if (({
+                (match r.node { .Some(n) => returned_accumulator_index(n, acc, el), .None => false })
+            })) {
+                o4_ = .Some(x3_)
+                break
+            }
+        }
+        o4_
+    }) is .Some(r) {
+        let msg = "Do not return an element of the accumulator in `${method}`."
+        self_.add(self__cx, r.begin, r.end, move msg)
+        return
+    }
+    let modified = element_modified(body, el)
+    let returns_acc = rets.any({ r => (match r.node { .Some(n) => lvar_used(n, acc), .None => false }) })
+    if modified || returns_acc { return }
+    for r in rets {
+        let .Some(node) = r.node else {
+            // `expression_values(nil)`: upstream's `on_block` raises.
+            let (line, column) = self__cx.file.source.line_index().line_col(call.location().start())
+            self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `each_node' for nil" })
+            return
+        }
+        if !acceptable_return(node, el) {
+            let msg = "Ensure the accumulator `${(accum ?? "")}` will be modified by `${method}`."
+            self_.add(self__cx, r.begin, r.end, move msg)
+        }
+    }
+}
+
+pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, move message: str) {
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, begin, end, Option<Vec<rn.offense.Edit>>.None))
+}
+
+pub fn numbered_name(i: u8) -> Option<[u8]> {
+    match i {
+        1 => .Some(b"_1")
+        2 => .Some(b"_2")
+        3 => .Some(b"_3")
+        4 => .Some(b"_4")
+        5 => .Some(b"_5")
+        6 => .Some(b"_6")
+        7 => .Some(b"_7")
+        8 => .Some(b"_8")
+        9 => .Some(b"_9")
+        _ => .None
+    }
+}
+
+/// `argument_list` of a block's parameters, in Parser's preorder.
+pub struct ArgCollector {
+    out: Vec<Option<[u8]>>
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn ArgCollector.visit(mut self_: ArgCollector, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn ArgCollector.visit_direct(mut self_: ArgCollector, node: prism.Node) {
+    match node.kind() {
+        .RequiredParameterNode => self_.visit_required_parameter_node(rs.opt.unwrap(node.as_required_parameter_node()))
+        .OptionalParameterNode => self_.visit_optional_parameter_node(rs.opt.unwrap(node.as_optional_parameter_node()))
+        .RestParameterNode => self_.visit_rest_parameter_node(rs.opt.unwrap(node.as_rest_parameter_node()))
+        .RequiredKeywordParameterNode => self_.visit_required_keyword_parameter_node(rs.opt.unwrap(node.as_required_keyword_parameter_node()))
+        .OptionalKeywordParameterNode => self_.visit_optional_keyword_parameter_node(rs.opt.unwrap(node.as_optional_keyword_parameter_node()))
+        .KeywordRestParameterNode => self_.visit_keyword_rest_parameter_node(rs.opt.unwrap(node.as_keyword_rest_parameter_node()))
+        .BlockParameterNode => self_.visit_block_parameter_node(rs.opt.unwrap(node.as_block_parameter_node()))
+        .BlockLocalVariableNode => self_.visit_block_local_variable_node(rs.opt.unwrap(node.as_block_local_variable_node()))
+        .ForwardingParameterNode => self_.visit_forwarding_parameter_node(rs.opt.unwrap(node.as_forwarding_parameter_node()))
+        .MultiTargetNode => self_.visit_multi_target_node(rs.opt.unwrap(node.as_multi_target_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn ArgCollector.visit_below(mut self_: ArgCollector, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn ArgCollector.visit_required_parameter_node(mut self_: ArgCollector, node: prism.RequiredParameterNode) { self_.out.push(Option.Some(node.name().as_slice())) }
+
+pub fn ArgCollector.visit_optional_parameter_node(mut self_: ArgCollector, node: prism.OptionalParameterNode) {
+    self_.out.push(Option.Some(node.name().as_slice()))
+    self_.visit_below(node.as_node())
+}
+
+pub fn ArgCollector.visit_rest_parameter_node(mut self_: ArgCollector, node: prism.RestParameterNode) {
+    self_.out.push((match node.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None }))
+}
+
+pub fn ArgCollector.visit_required_keyword_parameter_node(mut self_: ArgCollector, node: prism.RequiredKeywordParameterNode) { self_.out.push(Option.Some(node.name().as_slice())) }
+
+pub fn ArgCollector.visit_optional_keyword_parameter_node(mut self_: ArgCollector, node: prism.OptionalKeywordParameterNode) {
+    self_.out.push(Option.Some(node.name().as_slice()))
+    self_.visit_below(node.as_node())
+}
+
+pub fn ArgCollector.visit_keyword_rest_parameter_node(mut self_: ArgCollector, node: prism.KeywordRestParameterNode) {
+    self_.out.push((match node.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None }))
+}
+
+pub fn ArgCollector.visit_block_parameter_node(mut self_: ArgCollector, node: prism.BlockParameterNode) {
+    self_.out.push((match node.name() { .Some(n) => Option.Some(n.as_slice()), .None => Option<[u8]>.None }))
+}
+
+pub fn ArgCollector.visit_block_local_variable_node(mut self_: ArgCollector, node: prism.BlockLocalVariableNode) { self_.out.push(Option.Some(node.name().as_slice())) }
+
+pub fn ArgCollector.visit_forwarding_parameter_node(mut self_: ArgCollector, _node: prism.ForwardingParameterNode) { self_.out.push(Option<[u8]>.None) }
+
+pub fn ArgCollector.visit_multi_target_node(mut self_: ArgCollector, node: prism.MultiTargetNode) {
+    for n in node.lefts().iter() { self_.visit(n) }
+    if node.rest() is .Some(rest) {
+        // `(a, *)`: an anonymous `restarg`.
+        match rest.as_splat_node() {
+            .Some(s) if s.expression().is_none() => self_.out.push(Option<[u8]>.None)
+            _ => self_.visit(rest)
+        }
+    }
+    for n in node.rights().iter() { self_.visit(n) }
+}
+
+/// `return_values(block.body)`.
+pub fn return_values(body: prism.Node) -> Vec<Ret> {
+    let rets: Vec<Ret> = []
+    let jumps = JumpCollector { out: [] }
+    if body.as_begin_node() is .Some(begin) {
+        let (b, e) = rescue_range(begin)
+        rets.push(Ret { node: Option.Some(begin.as_node()), begin: b, end: e })
+        jumps.visit_below(begin.as_node())
+    } else if rn.cops.util.shapes.parser_begin_children(body) is .Some(children) {
+        // A `begin` body: every statement searched, and its last child.
+        let stmts = rs.opt.unwrap(body.as_statements_node()).body()
+        if stmts.len() >= 2 { for s in stmts.iter() { jumps.visit(s) } } else { for s in children { jumps.visit(s) } }
+        if children.len() > 0 {
+            let last = body.t.at(children[children.len() - 1].index())
+            rets.push(Ret.of(last))
+        } else {
+            let loc = body.location()
+            rets.push(Ret { node: Option<prism.Node>.None, begin: loc.start(), end: loc.start() })
+        }
+    } else if (match body.as_statements_node() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) is .Some(stmt) {
+        // One statement is the body itself: only its descendants are searched.
+        jumps.visit_children(stmt)
+        rets.push(Ret.of(stmt))
+    }
+    for i in 0..jumps.out.len() { rets.push(Ret.of(body.t.at(jumps.out[i]))) }
+    rets
+}
+
+/// Parser's range of the `rescue`/`ensure` node a `do ... end` body with
+/// `rescue`/`ensure` clauses becomes.
+pub fn rescue_range(begin: prism.BeginNode) -> (u64, u64) {
+    let start = if begin.statements() is .Some(s) { s.location().start() } else if begin.rescue_clause() is .Some(r) { r.keyword_loc().start() } else if begin.ensure_clause() is .Some(e) { e.ensure_keyword_loc().start() } else { begin.location().start() }
+    let end = if begin.ensure_clause() is .Some(e) {
+        match e.statements() {
+            .Some(s) => s.location().end()
+            .None => e.ensure_keyword_loc().end()
+        }
+    } else if begin.else_clause() is .Some(e) {
+        match e.statements() {
+            .Some(s) => s.location().end()
+            .None => e.else_keyword_loc().end()
+        }
+    } else if begin.rescue_clause() is .Some(r) {
+        let r = r
+        while r.subsequent() is .Some(next) { r = next }
+        match r.statements() {
+            .Some(s) => s.location().end()
+            .None => {
+                let end = r.keyword_loc().end()
+                for e in r.exceptions().iter() { end = std.num.max(end, e.location().end()) }
+                if r.reference() is .Some(rf) { end = std.num.max(end, rf.location().end()) }
+                end
+            }
+        }
+    } else { begin.location().end() }
+    (start, end)
+}
+
+/// The `first_argument` of every `next`/`break` whose nearest Parser
+/// `any_block` ancestor is the reduce block.
+pub struct JumpCollector {
+    /// Node indices.
+    out: Vec<u32>
+}
+
+/// Searches the node's descendants, not the node itself: only a
+/// `next`/`break` would differ (a block or lambda stops the search
+/// either way).
+pub fn JumpCollector.visit_children(mut self_: JumpCollector, node: prism.Node) {
+    if node.as_next_node() is .Some(n) { self_.visit_below(n.as_node()) } else if node.as_break_node() is .Some(n) { self_.visit_below(n.as_node()) } else { self_.visit(node) }
+}
+
+pub fn JumpCollector.jump(mut self_: JumpCollector, args: Option<prism.ArgumentsNode>) {
+    let .Some(first) = (match args { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) else { return }
+    if first.as_parentheses_node() is .Some(p) {
+        // `WrappedArguments`: a leading `begin` gives its children.
+        let inner = match p.body() {
+            .None => Option<prism.Node>.None
+            .Some(b) => match b.as_statements_node() {
+                .Some(s) => s.body().first()
+                .None => Option.Some(b)
+            }
+        }
+        if inner is .Some(n) { self_.out.push(n.index()) }
+    } else { self_.out.push(first.index()) }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn JumpCollector.visit(mut self_: JumpCollector, node: prism.Node) {
+    self_.visit_direct(node)
+}
+
+pub fn JumpCollector.visit_direct(mut self_: JumpCollector, node: prism.Node) {
+    match node.kind() {
+        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
+        .SuperNode => self_.visit_super_node(rs.opt.unwrap(node.as_super_node()))
+        .ForwardingSuperNode => self_.visit_forwarding_super_node(rs.opt.unwrap(node.as_forwarding_super_node()))
+        .LambdaNode => self_.visit_lambda_node(rs.opt.unwrap(node.as_lambda_node()))
+        .BlockNode => self_.visit_block_node(rs.opt.unwrap(node.as_block_node()))
+        .UnlessNode => self_.visit_unless_node(rs.opt.unwrap(node.as_unless_node()))
+        .NextNode => self_.visit_next_node(rs.opt.unwrap(node.as_next_node()))
+        .BreakNode => self_.visit_break_node(rs.opt.unwrap(node.as_break_node()))
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn JumpCollector.visit_below(mut self_: JumpCollector, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn JumpCollector.visit_call_node(mut self_: JumpCollector, node: prism.CallNode) {
+    if (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return }
+    self_.visit_below(node.as_node())
+}
+
+pub fn JumpCollector.visit_super_node(mut self_: JumpCollector, node: prism.SuperNode) {
+    if (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return }
+    self_.visit_below(node.as_node())
+}
+
+pub fn JumpCollector.visit_forwarding_super_node(mut self_: JumpCollector, node: prism.ForwardingSuperNode) {
+    if node.block().is_some() { return }
+    self_.visit_below(node.as_node())
+}
+
+pub fn JumpCollector.visit_lambda_node(mut self_: JumpCollector, _node: prism.LambdaNode) {}
+
+pub fn JumpCollector.visit_block_node(mut self_: JumpCollector, _node: prism.BlockNode) {}
+
+pub fn JumpCollector.visit_unless_node(mut self_: JumpCollector, node: prism.UnlessNode) {
+    // Parser's `(if cond else_body then_body)`: the `else` branch comes
+    // first in its preorder, which decides `detect`'s pick.
+    self_.visit(node.predicate())
+    if node.else_clause() is .Some(e) { self_.visit_direct(e.as_node()) }
+    if node.statements() is .Some(s) { self_.visit_direct(s.as_node()) }
+}
+
+pub fn JumpCollector.visit_next_node(mut self_: JumpCollector, node: prism.NextNode) {
+    self_.jump(node.arguments())
+    self_.visit_below(node.as_node())
+}
+
+pub fn JumpCollector.visit_break_node(mut self_: JumpCollector, node: prism.BreakNode) {
+    self_.jump(node.arguments())
+    self_.visit_below(node.as_node())
+}
+
+pub fn lvar_name(node: prism.Node) -> Option<[u8]> {
+    (match node.as_local_variable_read_node() { .Some(n) => Option.Some(n.name().as_slice()), .None => Option<[u8]>.None })
+}
+
+pub fn is_lvar(node: prism.Node, name: Option<[u8]>) -> bool {
+    (match name { .Some(name) => lvar_name(node) == Option.Some(name), .None => false })
+}
+
+/// The node is a Parser `send` (not `csend`, not a `block`).
+pub fn as_send(node: prism.Node) -> Option<prism.CallNode> {
+    (match node.as_call_node() { .Some(x11_) if (match x11_ { c => ({
+        !c.is_safe_navigation() && !(match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+    }) }) => Option.Some(x11_), _ => Option<prism.CallNode>.None })
+}
+
+/// A call's Parser arguments (a block-pass included).
+pub fn call_args(call: prism.CallNode) -> Vec<prism.Node> {
+    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o13_: Vec<prism.Node> = []
+        for x12_ in a.arguments().iter() { o13_.push(x12_) }
+        o13_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    if (match call.block() { .Some(x14_) if (match x14_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x14_), _ => Option<prism.Node>.None }) is .Some(b) { args.push(b) }
+    args
+}
+
+pub fn index_args(args: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>) -> Vec<prism.Node> {
+    let out: Vec<prism.Node> = ((match args { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o16_: Vec<prism.Node> = []
+        for x15_ in a.arguments().iter() { o16_.push(x15_) }
+        o16_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    if block is .Some(b) { out.push(b.as_node()) }
+    out
+}
+
+/// `accumulator_index?(val, acc)` and the `detect` condition around it.
+pub fn returned_accumulator_index(val: prism.Node, acc: Option<[u8]>, el: Option<[u8]>) -> bool {
+    let .Some(call) = as_send(val) else { return false }
+    if !(match call.receiver() { .Some(r) => is_lvar(r, acc), .None => false }) { return false }
+    match call.name().as_slice() {
+        k17_ if k17_ == b"[]=" => true
+        k18_ if k18_ == b"[]" => call_args(call).all({ a => !lvar_used(a, el) })
+        _ => false
+    }
+}
+
+/// `lvar_used?(node, name)`.
+pub fn lvar_used(node: prism.Node, name: Option<[u8]>) -> bool {
+    let .Some(name) = name else { return false }
+    if lvar_name(node) == Option.Some(name) { return true }
+    if node.as_local_variable_write_node() is .Some(w) { return w.name().as_slice() == name }
+    if as_send(node) is .Some(c) {
+        return c.name().as_slice() == b"<<" && (match c.receiver() { .Some(r) => lvar_name(r) == Option.Some(name), .None => false })
+    }
+    if node.as_interpolated_string_node() is .Some(s) {
+        let parts = s.parts()
+        if parts.len() != 1 { return false }
+        let .Some(e) = (match parts.first() { .Some(p) => p.as_embedded_statements_node(), .None => Option<prism.EmbeddedStatementsNode>.None }) else { return false }
+        let .Some(stmts) = e.statements() else { return false }
+        let body = stmts.body()
+        return body.len() == 1 && (match body.first() { .Some(n) => lvar_name(n) == Option.Some(name), .None => false })
+    }
+    false
+}
+
+/// Whether `` `(lvar name) `` matches: the node or a descendant reads `name`.
+pub fn contains_lvar(node: prism.Node, name: [u8]) -> bool {
+    let (f, f_cx) = (Finder_contains_lvar { found: false }, Finder_contains_lvarCx { name })
+    f.visit(f_cx, node)
+    f.found
+}
+
+/// `{ivar gvar cvar lvar send}`.
+pub fn var_or_send(node: prism.Node) -> bool {
+    node.as_instance_variable_read_node().is_some() || node.as_global_variable_read_node().is_some() || node.as_class_variable_read_node().is_some() || node.as_local_variable_read_node().is_some() || as_send(node).is_some()
+}
+
+/// `element_modified?(body, el)` (a search: the body and its descendants).
+pub fn element_modified(body: prism.Node, el: Option<[u8]>) -> bool {
+    let .Some(el) = el else { return false }
+    let (s, s_cx) = (Search_element_modified { found: false }, Search_element_modifiedCx { el })
+    s.visit(s_cx, body)
+    s.found
+}
+
+/// `acceptable_return?(val, el)`: the values `expression_values` captures
+/// are none, or include something other than the element.
+pub fn acceptable_return(val: prism.Node, el: Option<[u8]>) -> bool {
+    let (v, v_cx) = (Values_acceptable_return { has_el: false, has_other: false, in_pattern: false }, Values_acceptable_returnCx { el })
+    v.visit(v_cx, val)
+    !v.has_el || v.has_other
+}
+
+/// What [Finder_contains_lvar] reads but never changes.
+@derive(Copy)
+pub struct Finder_contains_lvarCx {
+    name: [u8]
+}
+
+pub struct Finder_contains_lvar {
+    found: bool
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Finder_contains_lvar.visit(mut self_: Finder_contains_lvar, self__cx: Finder_contains_lvarCx, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn Finder_contains_lvar.visit_direct(mut self_: Finder_contains_lvar, self__cx: Finder_contains_lvarCx, node: prism.Node) {
+    match node.kind() {
+
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Finder_contains_lvar.visit_below(mut self_: Finder_contains_lvar, self__cx: Finder_contains_lvarCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Finder_contains_lvar.visit_leaf_node_enter(mut self_: Finder_contains_lvar, self__cx: Finder_contains_lvarCx, node: prism.Node) {
+    if lvar_name(node) == Option.Some(self__cx.name) { self_.found = true }
+}
+
+/// What [Search_element_modified] reads but never changes.
+@derive(Copy)
+pub struct Search_element_modifiedCx {
+    el: [u8]
+}
+
+pub struct Search_element_modified {
+    found: bool
+}
+
+/// `(send (lvar el) _ <{ivar gvar cvar lvar send} ...>)`.
+pub fn Search_element_modified.receiver_arm(mut self_: Search_element_modified, self__cx: Search_element_modifiedCx, recv: Option<prism.Node>, args: [prism.Node]) {
+    if (match recv { .Some(r) => lvar_name(r) == Option.Some(self__cx.el), .None => false }) && ({
+        let o22_ = false
+        for x21_ in args {
+            let x23_ = x21_
+            if (var_or_send(x23_)) {
+                o22_ = true
+                break
+            }
+        }
+        o22_
+    }) { self_.found = true }
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Search_element_modified.visit(mut self_: Search_element_modified, self__cx: Search_element_modifiedCx, node: prism.Node) {
+    if !node.is_leaf() { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn Search_element_modified.visit_direct(mut self_: Search_element_modified, self__cx: Search_element_modifiedCx, node: prism.Node) {
+    match node.kind() {
+
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Search_element_modified.visit_below(mut self_: Search_element_modified, self__cx: Search_element_modifiedCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Search_element_modified.visit_branch_node_enter(mut self_: Search_element_modified, self__cx: Search_element_modifiedCx, node: prism.Node) {
+    if self_.found { return }
+    if node.as_call_node() is .Some(c) {
+        if c.is_safe_navigation() { return }
+        let args = call_args(c)
+        let name = c.name()
+        let name = name.as_slice()
+        // `(send _ !{:[] :[]=} <`(lvar el) `_ ...>)`.
+        if name != b"[]" && name != b"[]=" && args.len() >= 2 && args.any({ a => contains_lvar(a, self__cx.el) }) {
+            self_.found = true
+            return
+        }
+        self_.receiver_arm(self__cx, c.receiver(), args)
+    } else if node.as_index_operator_write_node() is .Some(w) {
+        if !w.is_safe_navigation() {
+            self_.receiver_arm(self__cx, w.receiver(), index_args(w.arguments(), w.block()))
+        }
+    } else if node.as_index_or_write_node() is .Some(w) {
+        if !w.is_safe_navigation() {
+            self_.receiver_arm(self__cx, w.receiver(), index_args(w.arguments(), w.block()))
+        }
+    } else if node.as_index_and_write_node() is .Some(w) {
+        if !w.is_safe_navigation() {
+            self_.receiver_arm(self__cx, w.receiver(), index_args(w.arguments(), w.block()))
+        }
+    } else if node.as_index_target_node() is .Some(w) {
+        if !w.is_safe_navigation() {
+            self_.receiver_arm(self__cx, Option.Some(w.receiver()), index_args(w.arguments(), w.block()))
+        }
+    } else if node.as_local_variable_write_node() is .Some(w) {
+        if (w.name().as_slice() == self__cx.el) { self_.found = true }
+    } else if node.as_local_variable_operator_write_node() is .Some(w) {
+        if (w.name().as_slice() == self__cx.el) { self_.found = true }
+    } else if node.as_local_variable_or_write_node() is .Some(w) {
+        if (w.name().as_slice() == self__cx.el) { self_.found = true }
+    } else if node.as_local_variable_and_write_node() is .Some(w) {
+        if (w.name().as_slice() == self__cx.el) { self_.found = true }
+    }
+}
+
+/// What [Values_acceptable_return] reads but never changes.
+@derive(Copy)
+pub struct Values_acceptable_returnCx {
+    el: Option<[u8]>
+}
+
+pub struct Values_acceptable_return {
+    has_el: bool
+    has_other: bool
+    in_pattern: bool
+}
+
+pub fn Values_acceptable_return.name(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, name: [u8]) {
+    if self__cx.el == Option.Some(name) { self_.has_el = true } else { self_.has_other = true }
+}
+
+pub fn Values_acceptable_return.classify(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, node: prism.Node) {
+    if node.as_local_variable_read_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_instance_variable_read_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_class_variable_read_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_global_variable_read_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_local_variable_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_local_variable_operator_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_local_variable_or_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_local_variable_and_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_instance_variable_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_instance_variable_operator_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_instance_variable_or_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_instance_variable_and_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_instance_variable_target_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_class_variable_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_class_variable_operator_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_class_variable_or_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_class_variable_and_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_class_variable_target_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_global_variable_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_global_variable_operator_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_global_variable_or_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_global_variable_and_write_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_global_variable_target_node() is .Some(n) { return self_.name(self__cx, n.name().as_slice()) }
+    if node.as_local_variable_target_node() is .Some(n) {
+        if !self_.in_pattern { self_.name(self__cx, n.name().as_slice()) }
+        return
+    }
+    if node.as_it_local_variable_read_node().is_some() { return self_.name(self__cx, b"it") }
+    let other = if node.as_call_node() is .Some(c) {
+        // `$(send _ _)`: a send without arguments.
+        !c.is_safe_navigation() && c.arguments().is_none() && !(match c.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false })
+    } else if node.as_call_operator_write_node() is .Some(w) { !w.is_safe_navigation() } else if node.as_call_or_write_node() is .Some(w) { !w.is_safe_navigation() } else if node.as_call_and_write_node() is .Some(w) { !w.is_safe_navigation() } else if node.as_call_target_node() is .Some(w) { !w.is_safe_navigation() } else if node.as_index_operator_write_node() is .Some(w) {
+        !w.is_safe_navigation() && w.arguments().is_none() && w.block().is_none()
+    } else if node.as_index_or_write_node() is .Some(w) {
+        !w.is_safe_navigation() && w.arguments().is_none() && w.block().is_none()
+    } else if node.as_index_and_write_node() is .Some(w) {
+        !w.is_safe_navigation() && w.arguments().is_none() && w.block().is_none()
+    } else if node.as_index_target_node() is .Some(w) {
+        !w.is_safe_navigation() && w.arguments().is_none() && w.block().is_none()
+    } else {
+        // `(send nil :lambda)`, a `casgn` scope node, `masgn`'s `mlhs`.
+        node.as_lambda_node().is_some() || node.as_multi_write_node().is_some() || node.as_constant_path_write_node().is_some() || node.as_constant_path_operator_write_node().is_some() || node.as_constant_path_or_write_node().is_some() || node.as_constant_path_and_write_node().is_some() || node.as_constant_path_target_node().is_some()
+    }
+    if other { self_.has_other = true }
+}
+
+pub fn Values_acceptable_return.pattern(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, pattern: prism.Node) {
+    let saved = self_.in_pattern
+    self_.in_pattern = true
+    self_.visit(self__cx, pattern)
+    self_.in_pattern = saved
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Values_acceptable_return.visit(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(self__cx, node) } else { self_.visit_branch_node_enter(self__cx, node) }
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn Values_acceptable_return.visit_direct(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, node: prism.Node) {
+    match node.kind() {
+        .MatchWriteNode => self_.visit_match_write_node(self__cx, rs.opt.unwrap(node.as_match_write_node()))
+        .InNode => self_.visit_in_node(self__cx, rs.opt.unwrap(node.as_in_node()))
+        .MatchPredicateNode => self_.visit_match_predicate_node(self__cx, rs.opt.unwrap(node.as_match_predicate_node()))
+        .MatchRequiredNode => self_.visit_match_required_node(self__cx, rs.opt.unwrap(node.as_match_required_node()))
+        .PinnedExpressionNode => self_.visit_pinned_expression_node(self__cx, rs.opt.unwrap(node.as_pinned_expression_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn Values_acceptable_return.visit_below(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn Values_acceptable_return.visit_branch_node_enter(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, node: prism.Node) { self_.classify(self__cx, node) }
+
+pub fn Values_acceptable_return.visit_leaf_node_enter(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, node: prism.Node) { self_.classify(self__cx, node) }
+
+pub fn Values_acceptable_return.visit_match_write_node(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, node: prism.MatchWriteNode) {
+    // `match_with_lvasgn`: no `lvasgn` children, and not a `send`.
+    self_.visit_below(self__cx, node.call().as_node())
+}
+
+pub fn Values_acceptable_return.visit_in_node(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, node: prism.InNode) {
+    self_.pattern(self__cx, node.pattern())
+    if node.statements() is .Some(s) { self_.visit_direct(self__cx, s.as_node()) }
+}
+
+pub fn Values_acceptable_return.visit_match_predicate_node(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, node: prism.MatchPredicateNode) {
+    self_.visit(self__cx, node.value())
+    self_.pattern(self__cx, node.pattern())
+}
+
+pub fn Values_acceptable_return.visit_match_required_node(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, node: prism.MatchRequiredNode) {
+    self_.visit(self__cx, node.value())
+    self_.pattern(self__cx, node.pattern())
+}
+
+pub fn Values_acceptable_return.visit_pinned_expression_node(mut self_: Values_acceptable_return, self__cx: Values_acceptable_returnCx, node: prism.PinnedExpressionNode) {
+    let saved = self_.in_pattern
+    self_.in_pattern = false
+    self_.visit_below(self__cx, node.as_node())
+    self_.in_pattern = saved
+}

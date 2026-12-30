@@ -1,0 +1,118 @@
+namespace rn.cops.lint_ambiguous_operator_precedence
+
+pub const COP_NAME: str = "Lint/AmbiguousOperatorPrecedence"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintAmbiguousOperatorPrecedence), notes: "0 diffs: spec corpus, corpus (default config), enabled-only config, edge cases (CRLF, BOM, multibyte, heredocs, comments, `&.`, `and`/`or`, dotted operators); autocorrect -a/-A on the spec corpus and rails/mastodon/sinatra/discourse, edge cases, with Style/LineEndConcatenation" }
+
+pub const MSG: str = "Wrap expressions with varying precedence with parentheses to avoid ambiguity."
+
+@derive(Copy)
+pub struct AmbiguousOperatorPrecedence {
+
+}
+
+pub fn AmbiguousOperatorPrecedence.name(self_: AmbiguousOperatorPrecedence) -> str from {} { COP_NAME }
+
+pub fn AmbiguousOperatorPrecedence.native_autocorrect(self_: AmbiguousOperatorPrecedence) -> bool { true }
+
+pub fn AmbiguousOperatorPrecedence.configure(self_: AmbiguousOperatorPrecedence, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LintAmbiguousOperatorPrecedenceAmbiguousOperatorPrecedence(Box.new(AmbiguousOperatorPrecedence {})))
+}
+
+pub fn AmbiguousOperatorPrecedence.investigate(self_: AmbiguousOperatorPrecedence, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { found: [] }, WalkerCx { src: file.source.raw })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.AndNode, prism.Kind.OrNode]) {
+        let node = nodes.node(id)
+        if node.as_call_node() is .Some(node) { w.on_call(w_cx, node) } else if node.as_and_node() is .Some(node) { w.on_and(w_cx, node) } else if node.as_or_node() is .Some(node) { w.on_or(w_cx, node) }
+    }
+    // Pre-order, as the commissioner adds them; one per range
+    // (`current_offense_locations`).
+    rs.seq.sort_by_key(mut w.found, { p0_ =>
+        let (b, e) = p0_
+        (b, rs.Reverse { f0: e })
+    })
+    let seen: Set<(u64, u64)> = Set.new()
+    ({
+        let o2_: Vec<rn.offense.Offense> = []
+        for q3_ in w.found {
+            let r = q3_
+            if !(seen.insert(r)) { continue }
+            let (b, e) = q3_
+            let x1_ = ({
+                let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), b, e, Option<Vec<rn.offense.Edit>>.None)
+                // `autocorrect`: `corrector.wrap(node, '(', ')')`.
+                let c = rn.corrector.Corrector.new(file.source.raw.len())
+                o.correctable = c.wrap(b, e, "(", ")").is_ok()
+                o.corrector = (if o.correctable { Option.Some(c) } else { Option<rn.corrector.Corrector>.None })
+                o
+            })
+            o2_.push(x1_)
+        }
+        o2_
+    })
+}
+
+/// `precedence`: the operator's index in `PRECEDENCE`.
+pub fn precedence(op: [u8]) -> Option<u64> {
+    // `PRECEDENCE`: tightest first.
+    let index: u64 = if op == b"**" { 0 } else if op == b"*" || op == b"/" || op == b"%" { 1 } else if op == b"+" || op == b"-" { 2 } else if op == b"<<" || op == b">>" { 3 } else if op == b"&" { 4 } else if op == b"|" || op == b"^" { 5 } else if op == b"&&" { 6 } else if op == b"||" { 7 } else { return .None }
+    .Some(index)
+}
+
+/// The `on_send` node: an operator call without a dot (and so neither
+/// `parenthesized?` nor a `csend`), with its precedence.
+pub fn operator_send(node: prism.Node) -> Option<u64> {
+    let call = (match node.as_call_node() { .Some(t7_) => t7_, .None => return .None })
+    if call.call_operator_loc().is_some() { return .None }
+    precedence(call.name().as_slice())
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    src: [u8]
+}
+
+pub struct Walker {
+    found: Vec<(u64, u64)>
+}
+
+pub fn Walker.range(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+/// `on_send` for `child`, whose parent's operator has precedence
+/// `parent` (`greater_precedence?(node, parent)`).
+pub fn Walker.check_send(mut self_: Walker, self__cx: WalkerCx, child: prism.Node, parent: Option<u64>) {
+    if operator_send(child) is .Some(node) && parent is .Some(parent) && parent > node { self_.found.push(Walker.range(child)) }
+}
+
+/// `operator_name` of an `and`/`or`: its `loc.operator` source.
+pub fn Walker.keyword_precedence(self_: Walker, self__cx: WalkerCx, op: prism.Location) -> Option<u64> { precedence(self__cx.src[op.start()..op.end()]) }
+
+pub fn Walker.on_call(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) {
+    // `operator?(parent)`: a `send` (not a `csend`) named in `PRECEDENCE`.
+    if !node.is_safe_navigation() && precedence(node.name().as_slice()) is .Some(parent) {
+        if node.receiver() is .Some(r) { self_.check_send(self__cx, r, Option.Some(parent)) }
+        if node.arguments() is .Some(args) {
+            for a in args.arguments().iter() { self_.check_send(self__cx, a, Option.Some(parent)) }
+        }
+    }
+}
+
+pub fn Walker.on_and(mut self_: Walker, self__cx: WalkerCx, node: prism.AndNode) {
+    let parent = self_.keyword_precedence(self__cx, node.operator_loc())
+    self_.check_send(self__cx, node.left(), parent)
+    self_.check_send(self__cx, node.right(), parent)
+}
+
+pub fn Walker.on_or(mut self_: Walker, self__cx: WalkerCx, node: prism.OrNode) {
+    let parent = self_.keyword_precedence(self__cx, node.operator_loc())
+    for child in [node.left(), node.right()] {
+        self_.check_send(self__cx, child, parent)
+        // `on_and`: an `and` whose parent is an `or`.
+        if child.as_and_node().is_some() { self_.found.push(Walker.range(child)) }
+    }
+}

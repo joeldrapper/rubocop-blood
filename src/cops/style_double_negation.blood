@@ -1,0 +1,654 @@
+namespace rn.cops.style_double_negation
+
+pub const COP_NAME: str = "Style/DoubleNegation"
+
+pub const MSG: str = "Avoid the use of double negation (`!!`)."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleDoubleNegation), notes: "zero diffs: spec corpus, 5 repos (default + src), EnforcedStyle forbidden, adversarial set (Ruby 2.7/3.3/3.4, upstream NoMethodErrors at same nodes); autocorrect a/A (repos, specs)" }
+
+@derive(Copy)
+pub struct DoubleNegation {
+
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    AllowedInReturns
+    Forbidden
+}
+
+@derive(Copy)
+pub struct Configured {
+    style: Style
+}
+
+pub fn DoubleNegation.name(self_: DoubleNegation) -> str from {} { COP_NAME }
+
+pub fn DoubleNegation.configure(self_: DoubleNegation, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style = match (match cop_config.get("EnforcedStyle") { .Some(v) => v.as_str(), .None => Option<view str>.None }) {
+        .Some("allowed_in_returns") => Style.AllowedInReturns
+        .Some("forbidden") => Style.Forbidden
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    .Ok(rn.cops.ConfiguredCop.StyleDoubleNegation(Box.new(Configured { style })))
+}
+
+pub fn DoubleNegation.native_autocorrect(self_: DoubleNegation) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let idx = file.source.line_index()
+    let (c, c_cx) = (Checker { len: file.source.raw.len(), style: self_.style, offenses: Vec.new(), errors: Vec.new() }, CheckerCx { idx, nodes: file.nodes() })
+    for (id, call) in c_cx.nodes.calls() { c.check(c_cx, id, call) }
+    for (begin, message) in c.errors {
+        let (line, column) = idx.line_col(begin)
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `${message}' for nil" })
+    }
+    c.offenses
+}
+
+/// A Parser ancestor, as far as the cop tells them apart.
+pub enum Anc {
+    /// `begin`, with its last line.
+    Begin(u64)
+    /// `pair`, `hash` or `array`.
+    Enumerable
+    Return
+    /// `if`/`while`/`until`/`case`/`case_match`, with its last line.
+    Conditional(u64)
+    Def(prism.DefNode)
+    /// A `define_method`/`define_singleton_method` block: its `send`.
+    DefineMethod(prism.CallNode)
+    Other
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Pair
+    Hash
+    Other
+}
+
+/// A Parser node in a child position: its type (as far as the cop asks)
+/// and its expression range (`None`: an `args` without location).
+@derive(Copy)
+pub struct PChild {
+    kind: Kind
+    range: Option<(u64, u64)>
+}
+
+pub fn PChild.other(start: u64, end: u64) -> PChild {
+    PChild { kind: Kind.Other, range: Option.Some((start, end)) }
+}
+
+/// `find_last_child`'s result: the child and whether its parent is an
+/// `array`.
+@derive(Copy)
+pub struct LastChild {
+    child: PChild
+    parent_array: bool
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    idx: view rn.source.LineIndex
+    nodes: view rn.cops.nodes.NodeIndex
+}
+
+pub struct Checker {
+    len: u64
+    style: Style
+    offenses: Vec<rn.offense.Offense>
+    /// (start of the node whose `on_send` raised, method called on nil).
+    errors: Vec<(u64, str)>
+}
+
+pub fn loc_range(n: prism.Node) -> (u64, u64) {
+    let l = n.location()
+    (l.start(), l.end())
+}
+
+pub fn is_send_bang(c: prism.CallNode) -> bool { c.name().as_slice() == b"!" && !c.is_safe_navigation() }
+
+pub fn no_args(c: prism.CallNode) -> bool { c.arguments().is_none() && c.block().is_none() }
+
+/// The stack the old visitor kept at `id` (outermost first, `id`
+/// included): each node `visit_branch_node_enter` saw, plus another
+/// copy of each typed child `enter_typed_children!` pushed (so an
+/// entered one of those kinds is there twice).
+pub fn Checker.stack(self_: Checker, self__cx: CheckerCx, id: u32) -> Vec<prism.Node> {
+    let nodes = self__cx.nodes
+    let chain: Vec<u32> = ({
+        let o1_: Vec<u32> = []
+        for x0_ in nodes.ancestors(id) { o1_.push(x0_) }
+        o1_
+    })
+    chain.reverse()
+    chain.push(id)
+    let stack = Vec.with_capacity(chain.len() + 4)
+    for a in chain {
+        if nodes.entered(a) { stack.push(nodes.node(a)) }
+        if match (nodes.kind(a)) {
+            prism.Kind.ArgumentsNode | prism.Kind.BlockArgumentNode | prism.Kind.BlockNode | prism.Kind.ElseNode | prism.Kind.EnsureNode | prism.Kind.ParametersNode | prism.Kind.RescueNode | prism.Kind.StatementsNode => true
+            _ => false
+        } { stack.push(nodes.node(a)) }
+    }
+    stack
+}
+
+pub fn Checker.line(self_: Checker, self__cx: CheckerCx, byte: u64) -> u64 { self__cx.idx.line_of(byte) }
+
+pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, id: u32, call: prism.CallNode) {
+    // `(send (send _ :!) :!)` and `prefix_bang?`.
+    if !is_send_bang(call) || !no_args(call) { return }
+    let .Some(inner) = (match call.receiver() { .Some(r) => r.as_call_node(), .None => Option<prism.CallNode>.None }) else { return }
+    if !is_send_bang(inner) || !no_args(inner) { return }
+    let .Some(sel) = call.message_loc() else { return }
+    if sel.as_slice() != b"!" { return }
+    let range = loc_range(call.as_node())
+    // The stack's top is `call` itself.
+    let stack = self_.stack(self__cx, id)
+    let n = stack.len()
+    let ancestors = stack[..rs.num.saturating_sub(n, 1)]
+    // part_of_longer_negation?
+    if (match rs.seq.last(ancestors) { .Some(p) => p.as_call_node(), .None => Option<prism.CallNode>.None }) is .Some(parent) && is_send_bang(parent) && (match parent.receiver() { .Some(r) => loc_range(r) == range && r.as_call_node().is_some(), .None => false }) { return }
+    if (match (match inner.receiver() { .Some(r) => r.as_call_node(), .None => Option<prism.CallNode>.None }) { .Some(r) => is_send_bang(r), .None => false }) { return }
+    if self_.style == Style.AllowedInReturns {
+        let ancs = self_.parser_ancestors(self__cx, ancestors, call.as_node())
+        match self_.allowed_in_returns(self__cx, range, ancs) {
+            .Ok(true) => return
+            .Ok(false) => {}
+            .Err(m) => {
+                let message: str = "${m}"
+                self_.errors.push((range.0, move message))
+                return
+            }
+        }
+    }
+    let (sb, se) = (sel.start(), sel.end())
+    let corrector = rn.corrector.Corrector.new(self_.len)
+    let ok = corrector.remove(sb, se).is_ok() && corrector.insert_after(range.0, range.1, ".nil?").is_ok()
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: sb, end: se, correctable: true, corrector: (if ok { Option.Some(corrector) } else { Option<rn.corrector.Corrector>.None }), ..rn.offense.Offense.default() })
+}
+
+/// The Parser ancestors of `node` (innermost first), from its Prism
+/// ancestors (outermost first).
+pub fn Checker.parser_ancestors(self_: Checker, self__cx: CheckerCx, prism: [prism.Node], node: prism.Node) -> Vec<Anc> {
+    let out: Vec<Anc> = Vec.new()
+    for i2_ in 0..(prism.len() - (0)) {
+        let i = prism.len() - 1 - i2_
+        let child = if i + 1 < prism.len() { prism[i + 1] } else { node }
+        let grand = if i > 0 { Option.Some(prism[i - 1]) } else { Option<prism.Node>.None }
+        self_.map_ancestor(self__cx, prism[i], child, grand, mut out)
+    }
+    out
+}
+
+pub fn Checker.map_ancestor(self_: Checker, self__cx: CheckerCx, a: prism.Node, child: prism.Node, grand: Option<prism.Node>, mut out: Vec<Anc>) {
+    if a.as_statements_node() is .Some(s) {
+        let holder = (match grand { .Some(g) => ({
+            g.as_parentheses_node().is_some() || g.as_embedded_statements_node().is_some() || (match g.as_begin_node() { .Some(b) => ({
+                b.begin_keyword_loc().is_some() && b.rescue_clause().is_none() && b.ensure_clause().is_none()
+            }), .None => false })
+        }), .None => false })
+        if s.body().len() >= 2 && !holder {
+            out.push(Anc.Begin(self_.line(self__cx, s.location().end())))
+        }
+    } else if a.as_parentheses_node().is_some() || a.as_embedded_statements_node().is_some() {
+        out.push(Anc.Begin(self_.line(self__cx, a.location().end())))
+    } else if a.as_arguments_node().is_some() || a.as_else_node().is_some() || a.as_block_node().is_some() || a.as_program_node().is_some() {} else if a.as_return_node().is_some() { out.push(Anc.Return) } else if a.as_assoc_node().is_some() || a.as_hash_node().is_some() || a.as_keyword_hash_node().is_some() || a.as_array_node().is_some() { out.push(Anc.Enumerable) } else if a.as_if_node() is .Some(n) {
+        if (match (match grand { .Some(g) => g.as_in_node(), .None => Option<prism.InNode>.None }) { .Some(g) => loc_range(g.pattern()) == loc_range(a), .None => false }) { out.push(Anc.Other) } else {
+            let end = if is_elsif(n) { elsif_end(n) } else { n.location().end() }
+            out.push(Anc.Conditional(self_.line(self__cx, end)))
+        }
+    } else if a.as_unless_node().is_some() {
+        if (match (match grand { .Some(g) => g.as_in_node(), .None => Option<prism.InNode>.None }) { .Some(g) => loc_range(g.pattern()) == loc_range(a), .None => false }) { out.push(Anc.Other) } else {
+            out.push(Anc.Conditional(self_.line(self__cx, a.location().end())))
+        }
+    } else if a.as_while_node() is .Some(w) {
+        out.push(if w.is_begin_modifier() { Anc.Other } else { Anc.Conditional(self_.line(self__cx, a.location().end())) })
+    } else if a.as_until_node() is .Some(w) {
+        out.push(if w.is_begin_modifier() { Anc.Other } else { Anc.Conditional(self_.line(self__cx, a.location().end())) })
+    } else if a.as_case_node().is_some() || a.as_case_match_node().is_some() {
+        out.push(Anc.Conditional(self_.line(self__cx, a.location().end())))
+    } else if a.as_def_node() is .Some(d) { out.push(Anc.Def(d)) } else if a.as_call_node() is .Some(c) {
+        let literal_block = (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+        if child.as_block_node().is_none() { out.push(Anc.Other) }
+        if literal_block {
+            let name = c.name().as_slice()
+            if !c.is_safe_navigation() && (name == b"define_method" || name == b"define_singleton_method") { out.push(Anc.DefineMethod(c)) } else { out.push(Anc.Other) }
+        }
+    } else { out.push(Anc.Other) }
+}
+
+pub fn Checker.allowed_in_returns(self_: Checker, self__cx: CheckerCx, node: (u64, u64), ancs: [Anc]) -> Result<bool, view str> {
+    if match (rs.seq.first_view(ancs)) {
+        .Some(Anc.Return) => true
+        _ => false
+    } { return .Ok(true) }
+    self_.end_of_method_definition(self__cx, node, ancs)
+}
+
+pub fn Checker.end_of_method_definition(self_: Checker, self__cx: CheckerCx, node: (u64, u64), ancs: [Anc]) -> Result<bool, view str> {
+    let .Some(def) = ({
+        let o4_: Option<view Anc> = .None
+        for x3_ in ancs {
+            let a = x3_
+            if (match a {
+                Anc.Def(_) | Anc.DefineMethod(_) => true
+                _ => false
+            }) {
+                o4_ = .Some(x3_)
+                break
+            }
+        }
+        o4_
+    }) else { return .Ok(false) }
+    let conditional = ({
+        let o6_: Option<u64> = .None
+        for x5_ in ancs {
+            let a = x5_
+            o6_ = match a {
+            Anc.Conditional(l) => Option.Some(l)
+            _ => Option<u64>.None
+        }
+            if o6_.is_some() { break }
+        }
+        o6_
+    })
+    let last_child = match def {
+        Anc.DefineMethod(send) => self_.send_last_child(self__cx, send)
+        Anc.Def(d) => (match self_.def_last_child(self__cx, d) { .Ok(t7_) => t7_, .Err(e_) => return .Err(e_) })
+        _ => Option<LastChild>.None
+    }
+    let node_line = self_.line(self__cx, node.0)
+    if conditional is .Some(cond_last) {
+        let parent = ({
+            let o9_: Option<view Anc> = .None
+            for x8_ in ancs {
+                let a = x8_
+                if (!match a {
+                    Anc.Enumerable => true
+                    _ => false
+                }) {
+                    o9_ = .Some(x8_)
+                    break
+                }
+            }
+            o9_
+        })
+        if parent is .Some(Anc.Begin(l)) { return .Ok(node_line == l) }
+        let .Some(lc) = last_child else { return .Err("last_line") }
+        let .Some((_, e)) = lc.child.range else { return .Err("last_line") }
+        return .Ok(self_.line(self__cx, e) <= cond_last)
+    }
+    let .Some(lc) = last_child else { return .Err("type?") }
+    if match (lc.child.kind) {
+        Kind.Pair | Kind.Hash => true
+        _ => false
+    } || lc.parent_array { return .Ok(false) }
+    let .Some((s, _)) = lc.child.range else { return .Err("line") }
+    .Ok(self_.line(self__cx, s) <= node_line)
+}
+
+/// `find_last_child` of a `define_method` send: its last Parser child.
+pub fn Checker.send_last_child(self_: Checker, self__cx: CheckerCx, send: prism.CallNode) -> Option<LastChild> {
+    (match call_last(send) { .Some(child) => Option.Some(LastChild { child, parent_array: false }), .None => Option<LastChild>.None })
+}
+
+/// `find_last_child(def_node.body)`.
+pub fn Checker.def_last_child(self_: Checker, self__cx: CheckerCx, d: prism.DefNode) -> Result<Option<LastChild>, view str> {
+    let .Some(body) = d.body() else { return .Err("type") }
+    if body.as_statements_node() is .Some(s) { return compound_flc(Option.Some(s)) }
+    if body.as_begin_node() is .Some(b) && b.begin_keyword_loc().is_none() { return implicit_begin_flc(b) }
+    flc_node(body)
+}
+
+pub fn is_elsif(n: prism.IfNode) -> bool {
+    (match n.if_keyword_loc() { .Some(k) => k.as_slice() == b"elsif", .None => false })
+}
+
+/// `find_last_child` of a Parser compound body (a `begin` when it has two
+/// or more statements, else the statement itself).
+pub fn compound_flc(s: Option<prism.StatementsNode>) -> Result<Option<LastChild>, view str> {
+    let .Some(s) = s else { return .Err("type") }
+    let body = s.body()
+    match body.len() {
+        0 => .Err("type")
+        1 => flc_node(rs.opt.unwrap(body.first()))
+        _ => .Ok(Option.Some(LastChild { child: pchild(rs.opt.unwrap(({
+            let o15_: Option<prism.Node> = .None
+            for x14_ in body.iter() { o15_ = .Some(x14_) }
+            o15_
+        }))), parent_array: false }))
+    }
+}
+
+/// `find_last_child` of a def body that Prism wraps in an implicit
+/// `BeginNode` (Parser `rescue` and/or `ensure`).
+pub fn implicit_begin_flc(b: prism.BeginNode) -> Result<Option<LastChild>, view str> {
+    let main = (match b.statements() { .Some(x16_) if (match x16_ { s => !s.body().is_empty() }) => Option.Some(x16_), _ => Option<prism.StatementsNode>.None })
+    if b.ensure_clause() is .Some(e) {
+        if b.rescue_clause().is_some() {
+            // ensure.child_nodes.first is the rescue: its body.
+            return compound_flc(main)
+        }
+        if main.is_some() { return compound_flc(main) }
+        return compound_flc((match e.statements() { .Some(x17_) if (match x17_ { s => !s.body().is_empty() }) => Option.Some(x17_), _ => Option<prism.StatementsNode>.None }))
+    }
+    compound_flc(main)
+}
+
+/// `find_last_child` of one Parser node.
+pub fn flc_node(n: prism.Node) -> Result<Option<LastChild>, view str> {
+    if n.as_rescue_modifier_node() is .Some(r) { return flc_node(r.expression()) }
+    .Ok((match node_last(n) { .Some(child) => Option.Some(LastChild { child, parent_array: n.as_array_node().is_some() }), .None => Option<LastChild>.None }))
+}
+
+/// The Parser node a Prism node in a child position stands for.
+pub fn pchild(n: prism.Node) -> PChild {
+    let (s, e) = loc_range(n)
+    if n.as_statements_node() is .Some(st) { return (body_child(Option.Some(st)) ?? PChild.other(s, e)) }
+    if n.as_arguments_node() is .Some(a) {
+        return ((match ({
+            let o19_: Option<prism.Node> = .None
+            for x18_ in a.arguments().iter() { o19_ = .Some(x18_) }
+            o19_
+        }) { .Some(x) => Option.Some(pchild(x)), .None => Option<PChild>.None }) ?? PChild.other(s, e))
+    }
+    if n.as_else_node() is .Some(el) { return (body_child(el.statements()) ?? PChild.other(s, e)) }
+    if n.as_hash_node().is_some() || n.as_keyword_hash_node().is_some() {
+        return PChild { kind: Kind.Hash, range: Option.Some((s, e)) }
+    }
+    if n.as_assoc_node().is_some() {
+        return PChild { kind: Kind.Pair, range: Option.Some((s, e)) }
+    }
+    if n.as_begin_node() is .Some(b) && b.begin_keyword_loc().is_none() { return (implicit_begin_range(b) ?? PChild.other(s, e)) }
+    if n.as_if_node() is .Some(i) && is_elsif(i) { return PChild.other(s, elsif_end(i)) }
+    PChild.other(s, e)
+}
+
+/// The end of Parser's `elsif` `if` expression (`condition_map` without
+/// an `end` token): its last branch, else `else`, `then` or the condition.
+pub fn elsif_end(n: prism.IfNode) -> u64 {
+    match n.subsequent() {
+        .Some(s) => {
+            if s.as_if_node() is .Some(e) { return elsif_end(e) }
+            if s.as_else_node() is .Some(e) {
+                if (match e.statements() { .Some(x20_) if (match x20_ { st => !st.body().is_empty() }) => Option.Some(x20_), _ => Option<prism.StatementsNode>.None }) is .Some(st) { return st.location().end() }
+                return e.else_keyword_loc().end()
+            }
+            s.location().end()
+        }
+        .None => {
+            if (match n.statements() { .Some(x21_) if (match x21_ { st => !st.body().is_empty() }) => Option.Some(x21_), _ => Option<prism.StatementsNode>.None }) is .Some(st) { return st.location().end() }
+            if n.then_keyword_loc() is .Some(t) { return t.end() }
+            n.predicate().location().end()
+        }
+    }
+}
+
+/// A Parser compound body in a child position: `begin` for two or more
+/// statements, the statement for one, nothing for none.
+pub fn body_child(s: Option<prism.StatementsNode>) -> Option<PChild> {
+    let s = (match s { .Some(t22_) => t22_, .None => return .None })
+    let body = s.body()
+    match body.len() {
+        0 => .None
+        1 => .Some(pchild(rs.opt.unwrap(body.first())))
+        _ => {
+            let l = s.location()
+            .Some(PChild.other(l.start(), l.end()))
+        }
+    }
+}
+
+/// A body (`StatementsNode`, or an implicit `BeginNode`) in a child
+/// position.
+pub fn any_body_child(b: Option<prism.Node>) -> Option<PChild> {
+    let b = (match b { .Some(t23_) => t23_, .None => return .None })
+    if b.as_statements_node() is .Some(s) { return body_child(Option.Some(s)) }
+    .Some(pchild(b))
+}
+
+/// The (approximate) range of the Parser `rescue`/`ensure` an implicit
+/// `BeginNode` stands for: from its first statement (or first clause) to
+/// the end of its last clause's content.
+pub fn implicit_begin_range(b: prism.BeginNode) -> Option<PChild> {
+    let start = (match (match (match (match (match b.statements() { .Some(x27_) if (match x27_ { s => !s.body().is_empty() }) => Option.Some(x27_), _ => Option<prism.StatementsNode>.None }) { .Some(s) => Option.Some(s.location().start()), .None => Option<u64>.None }) { .Some(x26_) => Option.Some(x26_), .None => (match b.rescue_clause() { .Some(r) => Option.Some(r.keyword_loc().start()), .None => Option<u64>.None }) }) { .Some(x25_) => Option.Some(x25_), .None => ({
+        (match b.ensure_clause() { .Some(e) => Option.Some(e.ensure_keyword_loc().start()), .None => Option<u64>.None })
+    }) }) { .Some(t24_) => t24_, .None => return .None })
+    let end = if b.ensure_clause() is .Some(e) {
+        ((match (match e.statements() { .Some(x28_) if (match x28_ { s => !s.body().is_empty() }) => Option.Some(x28_), _ => Option<prism.StatementsNode>.None }) { .Some(s) => Option.Some(s.location().end()), .None => Option<u64>.None }) ?? e.ensure_keyword_loc().end())
+    } else if b.else_clause() is .Some(e) {
+        ((match (match e.statements() { .Some(x29_) if (match x29_ { s => !s.body().is_empty() }) => Option.Some(x29_), _ => Option<prism.StatementsNode>.None }) { .Some(s) => Option.Some(s.location().end()), .None => Option<u64>.None }) ?? e.else_keyword_loc().end())
+    } else if b.rescue_clause() is .Some(r) {
+        let r = r
+        while r.subsequent() is .Some(n) { r = n }
+        if (match r.statements() { .Some(x30_) if (match x30_ { s => !s.body().is_empty() }) => Option.Some(x30_), _ => Option<prism.StatementsNode>.None }) is .Some(s) { s.location().end() } else if r.reference() is .Some(x) { x.location().end() } else if ({
+            let o32_: Option<prism.Node> = .None
+            for x31_ in r.exceptions().iter() { o32_ = .Some(x31_) }
+            o32_
+        }) is .Some(x) { x.location().end() } else { r.keyword_loc().end() }
+    } else { b.location().end() }
+    .Some(PChild.other(start, std.num.max(end, start)))
+}
+
+/// A Parser `args` node for block/lambda parameters (`None`: no
+/// parameters, an `args` without location).
+pub fn block_args(params: Option<prism.Node>) -> PChild {
+    match params {
+        .Some(p) if p.as_block_parameters_node().is_some() => {
+            let (s, e) = loc_range(p)
+            PChild.other(s, e)
+        }
+        _ => PChild { kind: Kind.Other, range: Option<(u64, u64)>.None }
+    }
+}
+
+/// The last Parser child of a call's `send` (no literal block): its `&blk`,
+/// last argument or receiver.
+pub fn call_last(c: prism.CallNode) -> Option<PChild> {
+    if c.block() is .Some(b) && b.as_block_argument_node().is_some() { return .Some(pchild(b)) }
+    if (match c.arguments() { .Some(a) => ({
+        let o34_: Option<prism.Node> = .None
+        for x33_ in a.arguments().iter() { o34_ = .Some(x33_) }
+        o34_
+    }), .None => Option<prism.Node>.None }) is .Some(a) { return .Some(pchild(a)) }
+    (match c.receiver() { .Some(r) => Option.Some(pchild(r)), .None => Option<PChild>.None })
+}
+
+/// `child_nodes.last` of a Parser node, from its Prism node.
+pub fn node_last(n: prism.Node) -> Option<PChild> {
+    if n.as_call_node() is .Some(c) {
+        if (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(b) {
+            return block_last(b.parameters(), b.body(), { => ({
+                let (s, e) = loc_range(c.as_node())
+                PChild.other(s, e)
+            }) })
+        }
+        return call_last(c)
+    }
+    if n.as_super_node() is .Some(c) {
+        if (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(b) {
+            let (s, e) = loc_range(n)
+            return block_last(b.parameters(), b.body(), { => PChild.other(s, e) })
+        }
+        if c.block() is .Some(b) { return .Some(pchild(b)) }
+        return (match (match c.arguments() { .Some(a) => ({
+            let o36_: Option<prism.Node> = .None
+            for x35_ in a.arguments().iter() { o36_ = .Some(x35_) }
+            o36_
+        }), .None => Option<prism.Node>.None }) { .Some(a) => Option.Some(pchild(a)), .None => Option<PChild>.None })
+    }
+    if n.as_forwarding_super_node() is .Some(c) {
+        let b = (match c.block() { .Some(t37_) => t37_, .None => return .None })
+        let (s, e) = loc_range(n)
+        return block_last(b.parameters(), b.body(), { => PChild.other(s, e) })
+    }
+    if n.as_lambda_node() is .Some(l) {
+        let (s, e) = loc_range(n)
+        return block_last(l.parameters(), l.body(), { => PChild.other(s, e) })
+    }
+    if n.as_if_node() is .Some(i) {
+        if i.subsequent() is .Some(s) {
+            if s.as_else_node() is .Some(e) {
+                if body_child(e.statements()) is .Some(c) { return .Some(c) }
+            } else { return .Some(pchild(s)) }
+        }
+        if body_child(i.statements()) is .Some(c) { return .Some(c) }
+        return .Some(pchild(i.predicate()))
+    }
+    if n.as_unless_node() is .Some(u) {
+        if body_child(u.statements()) is .Some(c) { return .Some(c) }
+        if (match u.else_clause() { .Some(e) => body_child(e.statements()), .None => Option<PChild>.None }) is .Some(c) { return .Some(c) }
+        return .Some(pchild(u.predicate()))
+    }
+    if n.as_case_node() is .Some(c) {
+        if (match c.else_clause() { .Some(e) => body_child(e.statements()), .None => Option<PChild>.None }) is .Some(e) { return .Some(e) }
+        if ({
+            let o39_: Option<prism.Node> = .None
+            for x38_ in c.conditions().iter() { o39_ = .Some(x38_) }
+            o39_
+        }) is .Some(w) { return .Some(when_range(w)) }
+        return (match c.predicate() { .Some(p) => Option.Some(pchild(p)), .None => Option<PChild>.None })
+    }
+    if n.as_case_match_node() is .Some(c) {
+        if (match c.else_clause() { .Some(e) => body_child(e.statements()), .None => Option<PChild>.None }) is .Some(e) { return .Some(e) }
+        if ({
+            let o41_: Option<prism.Node> = .None
+            for x40_ in c.conditions().iter() { o41_ = .Some(x40_) }
+            o41_
+        }) is .Some(w) { return .Some(when_range(w)) }
+        return (match c.predicate() { .Some(p) => Option.Some(pchild(p)), .None => Option<PChild>.None })
+    }
+    if n.as_parentheses_node() is .Some(p) {
+        let b = (match p.body() { .Some(t42_) => t42_, .None => return .None })
+        if b.as_statements_node() is .Some(s) {
+            return (match ({
+                let o44_: Option<prism.Node> = .None
+                for x43_ in s.body().iter() { o44_ = .Some(x43_) }
+                o44_
+            }) { .Some(x) => Option.Some(pchild(x)), .None => Option<PChild>.None })
+        }
+        return .Some(pchild(b))
+    }
+    if n.as_begin_node() is .Some(b) {
+        if b.rescue_clause().is_some() || b.ensure_clause().is_some() { return implicit_begin_range(b) }
+        return (match (match b.statements() { .Some(s) => ({
+            let o46_: Option<prism.Node> = .None
+            for x45_ in s.body().iter() { o46_ = .Some(x45_) }
+            o46_
+        }), .None => Option<prism.Node>.None }) { .Some(x) => Option.Some(pchild(x)), .None => Option<PChild>.None })
+    }
+    if n.as_def_node() is .Some(d) {
+        if any_body_child(d.body()) is .Some(c) { return .Some(c) }
+        if d.lparen_loc() is .Some(l) && d.rparen_loc() is .Some(r) { return .Some(PChild.other(l.start(), r.end())) }
+        if d.parameters() is .Some(p) {
+            let (s, e) = loc_range(p.as_node())
+            return .Some(PChild.other(s, e))
+        }
+        return .Some(PChild { kind: Kind.Other, range: Option<(u64, u64)>.None })
+    }
+    if n.as_regular_expression_node() is .Some(r) {
+        let l = r.closing_loc()
+        return .Some(PChild.other(l.end(), l.end()))
+    }
+    if n.as_interpolated_regular_expression_node() is .Some(r) {
+        let l = r.closing_loc()
+        return .Some(PChild.other(l.end(), l.end()))
+    }
+    if n.as_rescue_modifier_node() is .Some(r) {
+        let s = r.keyword_loc().start()
+        let e = r.rescue_expression().location().end()
+        return .Some(PChild.other(s, e))
+    }
+    if n.as_match_write_node() is .Some(m) { return call_last(m.call()) }
+    // The remaining types list their Parser children in Prism's order.
+    let k = Kids { depth: 0, last: .None }
+    k.visit(n)
+    (match k.last { .Some(x) => Option.Some(pchild(n.t.at(x))), .None => Option<PChild>.None })
+}
+
+/// The last child of a Parser `block`/`numblock`/`itblock`: the body, else
+/// the `args` (a numbered or `it` block has no `args` node), else the send.
+pub fn block_last(params: Option<prism.Node>, body: Option<prism.Node>, send: () -> PChild) -> Option<PChild> {
+    if any_body_child(body) is .Some(b) { return .Some(b) }
+    match params {
+        .Some(p) if p.as_block_parameters_node().is_none() => .Some(send())
+        _ => .Some(block_args(params))
+    }
+}
+
+/// The range of a Parser `when`/`in_pattern`: from its keyword to the end
+/// of its body, else of its last condition.
+pub fn when_range(w: prism.Node) -> PChild {
+    if w.as_when_node() is .Some(w) {
+        let s = w.when_keyword_loc().start()
+        let e = ((match (match (match w.statements() { .Some(x50_) if (match x50_ { st => !st.body().is_empty() }) => Option.Some(x50_), _ => Option<prism.StatementsNode>.None }) { .Some(st) => Option.Some(st.location().end()), .None => Option<u64>.None }) { .Some(x49_) => Option.Some(x49_), .None => ({
+            (match ({
+                let o48_: Option<prism.Node> = .None
+                for x47_ in w.conditions().iter() { o48_ = .Some(x47_) }
+                o48_
+            }) { .Some(c) => Option.Some(c.location().end()), .None => Option<u64>.None })
+        }) }) ?? w.when_keyword_loc().end())
+        return PChild.other(s, e)
+    }
+    if w.as_in_node() is .Some(i) {
+        let s = i.in_keyword_loc().start()
+        let e = ((match (match i.statements() { .Some(x51_) if (match x51_ { st => !st.body().is_empty() }) => Option.Some(x51_), _ => Option<prism.StatementsNode>.None }) { .Some(st) => Option.Some(st.location().end()), .None => Option<u64>.None }) ?? i.pattern().location().end())
+        return PChild.other(s, e)
+    }
+    let (s, e) = loc_range(w)
+    PChild.other(s, e)
+}
+
+/// Collects the last direct child of the visited node.
+pub struct Kids {
+    depth: u64
+    last: Option<u32>
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn Kids.visit(mut self_: Kids, node: prism.Node) {
+    if node.is_leaf() { self_.visit_leaf_node_enter(node) } else { self_.visit_branch_node_enter(node) }
+    self_.visit_direct(node)
+    if node.is_leaf() { self_.visit_leaf_node_leave() } else { self_.visit_branch_node_leave() }
+}
+
+pub fn Kids.visit_direct(mut self_: Kids, node: prism.Node) {
+    match node.kind() {
+        // These are visited through typed methods, which enter them again
+        // (or for the first time, where the parent calls them directly).
+        .ArgumentsNode | .BlockArgumentNode | .BlockNode | .ElseNode | .EnsureNode | .ParametersNode | .RescueNode | .StatementsNode => {
+            self_.visit_branch_node_enter(node)
+            self_.visit_below(node)
+            self_.visit_branch_node_leave()
+        }
+        _ => self_.visit_below(node)
+    }
+}
+
+pub fn Kids.visit_below(mut self_: Kids, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        at = child.end()
+    }
+}
+
+pub fn Kids.visit_branch_node_enter(mut self_: Kids, node: prism.Node) {
+    if self_.depth == 1 { self_.last = .Some(node.index()) }
+    self_.depth += 1
+}
+
+pub fn Kids.visit_branch_node_leave(mut self_: Kids) { self_.depth -= 1 }
+
+pub fn Kids.visit_leaf_node_enter(mut self_: Kids, node: prism.Node) {
+    if self_.depth == 1 { self_.last = .Some(node.index()) }
+    self_.depth += 1
+}
+
+pub fn Kids.visit_leaf_node_leave(mut self_: Kids) { self_.depth -= 1 }

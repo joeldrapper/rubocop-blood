@@ -1,0 +1,470 @@
+namespace rn.cops.naming_memoized_instance_variable_name
+
+pub const COP_NAME: str = "Naming/MemoizedInstanceVariableName"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingMemoizedInstanceVariableName), notes: "0 diffs: specs, 5 repos (own/default), LeadingUnderscores required/optional, edge files (Ruby 2.6/2.7/3.4, all styles, invalid style); -a/-A on rails/mastodon/discourse and specs -A with native autocorrect" }
+
+pub const INITIALIZE_METHODS: [[u8]; 4] = [b"initialize", b"initialize_clone", b"initialize_copy", b"initialize_dup"]
+
+@derive(Copy, Eq)
+pub enum Style {
+    Disallowed
+    Required
+    Optional
+}
+
+@derive(Copy)
+pub struct MemoizedInstanceVariableName {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    style: Style
+    numblock: bool
+    itblock: bool
+}
+
+pub fn MemoizedInstanceVariableName.name(self_: MemoizedInstanceVariableName) -> str from {} { COP_NAME }
+
+pub fn MemoizedInstanceVariableName.native_autocorrect(self_: MemoizedInstanceVariableName) -> bool { true }
+
+pub fn MemoizedInstanceVariableName.configure(self_: MemoizedInstanceVariableName, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let raw = (match rs.opt.ok_or(cop_config.str("EnforcedStyleForLeadingUnderscores"), "EnforcedStyleForLeadingUnderscores: not a string") { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    let supported = cop_config.strings("SupportedStylesForLeadingUnderscores")
+    if !supported.any({ s => s == raw }) { return .Err("Unknown style ${raw} selected!") }
+    let style = match raw {
+        "disallowed" => Style.Disallowed
+        "required" => Style.Required
+        "optional" => Style.Optional
+        other => return .Err("unsupported style ${other}")
+    }
+    let ruby = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.NamingMemoizedInstanceVariableNameCfg(Box.new(Cfg { style, numblock: ruby >= 2.7, itblock: config.it_block() })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    let (w, w_cx) = (Walker { defs: [], offenses: [] }, WalkerCx { cfg: self_, file })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.InstanceVariableOrWriteNode, prism.Kind.DefinedNode]) {
+        // The old walk's stack held every enclosing `def` and dynamic
+        // definition (the whole call); only its last entry is read.
+        w.defs.clear()
+        if w.enclosing_def(w_cx, nodes, id) is .Some(def) { w.defs.push(move def) }
+        let node = nodes.node(id)
+        match node.as_instance_variable_or_write_node() {
+            .Some(n) => w.on_or_asgn(w_cx, n)
+            .None => w.on_defined(w_cx, rs.opt.unwrap(node.as_defined_node()))
+        }
+    }
+    w.offenses
+}
+
+/// The innermost `def` or dynamic definition around `id`.
+pub fn Walker.enclosing_def(self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<Def> needs { std.sys.Env } {
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a)
+        if n.as_def_node() is .Some(d) {
+            return .Some(Def { name: d.name().as_slice().to_vec(), from_str: false, body: body_node(d.body()) })
+        }
+        let .Some(call) = n.as_call_node() else { continue }
+        let .Some((name, from_str, block)) = self_.dynamic_definition(self__cx, call) else { continue }
+        return .Some(Def { name: move name, from_str, body: body_node(block.body()) })
+    }
+    .None
+}
+
+/// A Parser node reconstructed from Prism: one Prism node, or the `begin`
+/// of a several-statement `StatementsNode`.
+pub enum PNode {
+    Node(prism.Node)
+    Begin(prism.StatementsNode)
+}
+
+/// The Parser node for a statement list (`None`: `nil`).
+pub fn stmts_node(stmts: Option<prism.StatementsNode>) -> Option<PNode> {
+    let stmts = (match stmts { .Some(t5_) => t5_, .None => return .None })
+    match stmts.body().len() {
+        0 => .None
+        1 => (match stmts.body().first() { .Some(x6_) => Option.Some(PNode.Node(x6_)), .None => Option<PNode>.None })
+        _ => .Some(PNode.Begin(stmts))
+    }
+}
+
+/// The Parser node for a def/block/lambda body.
+pub fn body_node(body: Option<prism.Node>) -> Option<PNode> {
+    let body = (match body { .Some(t7_) => t7_, .None => return .None })
+    match body.as_statements_node() {
+        .Some(s) => stmts_node(Option.Some(s))
+        .None => .Some(PNode.Node(body))
+    }
+}
+
+pub fn last_of(list: Option<prism.NodeList>) -> Option<PNode> {
+    (match ({
+        let o10_: Option<prism.Node> = .None
+        for x9_ in (match list { .Some(t11_) => t11_, .None => return .None }).iter() { o10_ = .Some(x9_) }
+        o10_
+    }) { .Some(x8_) => Option.Some(PNode.Node(x8_)), .None => Option<PNode>.None })
+}
+
+pub fn call_last(args: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Option<PNode> {
+    if block is .Some(b) {
+        if b.as_block_node() is .Some(bn) { return body_node(bn.body()) }
+        // `(block_pass ...)`
+        return .None
+    }
+    last_of((match args { .Some(a) => Option.Some(a.arguments()), .None => Option<prism.NodeList>.None }))
+}
+
+/// Parser's `node.children.last`, when it is a node.
+pub fn last_child(p: PNode) -> Option<PNode> {
+    let n = match p {
+        PNode.Begin(s) => return (match ({
+            let o14_: Option<prism.Node> = .None
+            for x13_ in s.body().iter() { o14_ = .Some(x13_) }
+            o14_
+        }) { .Some(x12_) => Option.Some(PNode.Node(x12_)), .None => Option<PNode>.None })
+        PNode.Node(n) => n
+    }
+    if n.as_parentheses_node() is .Some(x) {
+        let body = (match x.body() { .Some(t15_) => t15_, .None => return .None })
+        return match body.as_statements_node() {
+            .Some(s) => (match ({
+                let o18_: Option<prism.Node> = .None
+                for x17_ in s.body().iter() { o18_ = .Some(x17_) }
+                o18_
+            }) { .Some(x16_) => Option.Some(PNode.Node(x16_)), .None => Option<PNode>.None })
+            .None => .Some(PNode.Node(body))
+        }
+    }
+    if n.as_begin_node() is .Some(x) {
+        if x.begin_keyword_loc().is_some() {
+            if x.rescue_clause().is_some() || x.ensure_clause().is_some() { return .None }
+            return (match (match x.statements() { .Some(s) => ({
+                let o21_: Option<prism.Node> = .None
+                for x20_ in s.body().iter() { o21_ = .Some(x20_) }
+                o21_
+            }), .None => Option<prism.Node>.None }) { .Some(x19_) => Option.Some(PNode.Node(x19_)), .None => Option<PNode>.None })
+        }
+        if x.ensure_clause() is .Some(e) { return stmts_node(e.statements()) }
+        return (match x.else_clause() { .Some(e) => stmts_node(e.statements()), .None => Option<PNode>.None })
+    }
+    if n.as_if_node() is .Some(x) {
+        let sub = (match x.subsequent() { .Some(t22_) => t22_, .None => return .None })
+        return match sub.as_else_node() {
+            .Some(e) => stmts_node(e.statements())
+            .None => .Some(PNode.Node(sub))
+        }
+    }
+    if n.as_unless_node() is .Some(x) { return stmts_node(x.statements()) }
+    if n.as_while_node() is .Some(x) { return stmts_node(x.statements()) }
+    if n.as_until_node() is .Some(x) { return stmts_node(x.statements()) }
+    if n.as_for_node() is .Some(x) { return stmts_node(x.statements()) }
+    if n.as_case_node() is .Some(x) {
+        return (match x.else_clause() { .Some(e) => stmts_node(e.statements()), .None => Option<PNode>.None })
+    }
+    if n.as_case_match_node() is .Some(x) {
+        return (match x.else_clause() { .Some(e) => stmts_node(e.statements()), .None => Option<PNode>.None })
+    }
+    if n.as_call_node() is .Some(x) { return call_last(x.arguments(), x.block()) }
+    if n.as_super_node() is .Some(x) { return call_last(x.arguments(), x.block()) }
+    if n.as_forwarding_super_node() is .Some(x) {
+        return (match x.block() { .Some(b) => body_node(b.body()), .None => Option<PNode>.None })
+    }
+    if n.as_yield_node() is .Some(x) {
+        return last_of((match x.arguments() { .Some(a) => Option.Some(a.arguments()), .None => Option<prism.NodeList>.None }))
+    }
+    if n.as_return_node() is .Some(x) {
+        return last_of((match x.arguments() { .Some(a) => Option.Some(a.arguments()), .None => Option<prism.NodeList>.None }))
+    }
+    if n.as_next_node() is .Some(x) {
+        return last_of((match x.arguments() { .Some(a) => Option.Some(a.arguments()), .None => Option<prism.NodeList>.None }))
+    }
+    if n.as_break_node() is .Some(x) {
+        return last_of((match x.arguments() { .Some(a) => Option.Some(a.arguments()), .None => Option<prism.NodeList>.None }))
+    }
+    if n.as_lambda_node() is .Some(x) { return body_node(x.body()) }
+    if n.as_singleton_class_node() is .Some(x) { return body_node(x.body()) }
+    if n.as_and_node() is .Some(x) { return .Some(PNode.Node(x.right())) }
+    if n.as_or_node() is .Some(x) { return .Some(PNode.Node(x.right())) }
+    if n.as_range_node() is .Some(x) {
+        return (match x.right() { .Some(x23_) => Option.Some(PNode.Node(x23_)), .None => Option<PNode>.None })
+    }
+    if n.as_defined_node() is .Some(x) { return .Some(PNode.Node(x.value())) }
+    if n.as_array_node() is .Some(x) { return last_of(Option.Some(x.elements())) }
+    if n.as_match_write_node() is .Some(x) {
+        return last_of((match x.call().arguments() { .Some(a) => Option.Some(a.arguments()), .None => Option<prism.NodeList>.None }))
+    }
+    if n.as_post_execution_node() is .Some(x) { return stmts_node(x.statements()) }
+    if n.as_pre_execution_node() is .Some(x) { return stmts_node(x.statements()) }
+    (match assignment_value(n) { .Some(x24_) => Option.Some(PNode.Node(x24_)), .None => Option<PNode>.None })
+}
+
+/// The value (last Parser child) of an assignment node.
+pub fn assignment_value(n: prism.Node) -> Option<prism.Node> {
+    if n.as_local_variable_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_instance_variable_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_class_variable_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_global_variable_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_constant_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_constant_path_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_local_variable_or_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_instance_variable_or_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_class_variable_or_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_global_variable_or_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_constant_or_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_constant_path_or_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_call_or_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_index_or_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_local_variable_and_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_instance_variable_and_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_class_variable_and_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_global_variable_and_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_constant_and_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_constant_path_and_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_call_and_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_index_and_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_local_variable_operator_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_instance_variable_operator_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_class_variable_operator_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_global_variable_operator_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_constant_operator_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_constant_path_operator_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_call_operator_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_index_operator_write_node() is .Some(x) { return .Some(x.value()) }
+    if n.as_multi_write_node() is .Some(x) { return .Some(x.value()) }
+    .None
+}
+
+/// A method definition `find_definition` returns.
+pub struct Def {
+    name: Vec<u8>
+    /// The name is a `String` (from a `str` argument).
+    from_str: bool
+    body: Option<PNode>
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    cfg: view Cfg
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    defs: Vec<Def>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// `nameable_method?`: `/\A[a-zA-Z_]\w*\z/` on the name without `!?=`.
+pub fn strip(name: [u8]) -> Vec<u8> {
+    ({
+        let o26_: Vec<u8> = []
+        for q27_ in name {
+            let b = q27_
+            if !(!match b {
+                '!' | '?' | '=' => true
+                _ => false
+            }) { continue }
+            let x25_ = q27_
+            o26_.push(x25_)
+        }
+        o26_
+    })
+}
+
+pub fn nameable(name: [u8]) -> bool {
+    let s = strip(name)
+    match rs.bytes.split_first(s) {
+        .Some((first, rest)) => {
+            (rs.byte.is_ascii_alphabetic(first) || first == '_') && ({
+                let o29_ = true
+                for x28_ in rest {
+                    let b = x28_
+                    if !(rs.byte.is_ascii_alphanumeric(b) || b == '_') {
+                        o29_ = false
+                        break
+                    }
+                }
+                o29_
+            })
+        }
+        .None => false
+    }
+}
+
+pub fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b).clone() }
+
+/// The `block (send _ {define_method define_singleton_method} ({sym
+/// str} $_))` shape: the name and whether it is a `String`.
+pub fn Walker.dynamic_definition(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> Option<(Vec<u8>, bool, prism.BlockNode)> needs { std.sys.Env } {
+    let block = (match (match call.block() { .Some(t31_) => t31_, .None => return .None }).as_block_node() { .Some(t30_) => t30_, .None => return .None })
+    match rn.cops.util.shapes.block_kind(block) {
+        rn.cops.util.shapes.BlockKind.Numblock if self__cx.cfg.numblock => return .None
+        rn.cops.util.shapes.BlockKind.Itblock if self__cx.cfg.itblock => return .None
+        _ => {}
+    }
+    if call.is_safe_navigation() { return .None }
+    let name = call.name()
+    if !match (name.as_slice()) {
+        k32_ if (k32_ == b"define_method" || k32_ == b"define_singleton_method") => true
+        _ => false
+    } { return .None }
+    let args: Vec<prism.Node> = ({
+        let o34_: Vec<prism.Node> = []
+        for x33_ in (match call.arguments() { .Some(t35_) => t35_, .None => return .None }).arguments().iter() { o34_.push(x33_) }
+        o34_
+    })
+    if args.len() != 1 { return .None }
+    let arg = args[0]
+    let sexp = rn.cops.util.parser_eq.parser_sexp(self__cx.file.source.raw, arg)
+    if arg.as_symbol_node() is .Some(s) {
+        return (if sexp[..].starts_with(b"(sym") { Option.Some((s.unescaped().to_vec(), false, block)) } else { Option<(Vec<u8>, bool, prism.BlockNode)>.None })
+    }
+    let s = (match arg.as_string_node() { .Some(t36_) => t36_, .None => return .None })
+    (if sexp[..].starts_with(b"(str") { Option.Some((s.unescaped().to_vec(), true, block)) } else { Option<(Vec<u8>, bool, prism.BlockNode)>.None })
+}
+
+pub fn Walker.matches(self_: Walker, self__cx: WalkerCx, def: Def, ivar_name: [u8]) -> bool {
+    if !def.from_str && rs.seq.contains(INITIALIZE_METHODS, def.name) { return true }
+    let m = strip(def.name)
+    let var = (rs.bytes.strip_prefix(ivar_name, b"@") ?? ivar_name)
+    let no_underscore = (rs.bytes.strip_prefix(m, b"_") ?? m).to_vec()
+    let with_underscore = b"_".to_vec()
+    rs.bytes.extend(mut with_underscore, m)
+    let candidates: Vec<Vec<u8>> = match self__cx.cfg.style {
+        Style.Required => {
+            let v: Vec<Vec<u8>> = [with_underscore]
+            if m[..].starts_with(b"_") { v.push(m.clone()) }
+            v
+        }
+        Style.Disallowed => [(m.clone()), no_underscore]
+        Style.Optional => [(m.clone()), with_underscore, no_underscore]
+    }
+    candidates.any({ c => c == var })
+}
+
+pub fn Walker.suggested_var(self_: Walker, self__cx: WalkerCx, def: Def) -> str {
+    let s = text(strip(def.name))
+    if self__cx.cfg.style == Style.Required { "_${s}" } else { s }
+}
+
+pub fn Walker.message(self_: Walker, self__cx: WalkerCx, def: Def, var: [u8], suggested: str) -> str {
+    let var_name = (rs.bytes.strip_prefix(var, b"@") ?? var)
+    if self__cx.cfg.style == Style.Required && !var_name.starts_with(b"_") {
+        "Memoized variable `${text(var)}` does not start with `_`. Use `@${suggested}` instead."
+    } else {
+        "Memoized variable `${text(var)}` does not match method name `${text(def.name)}`. Use `@${suggested}` instead."
+    }
+}
+
+pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, message: str, begin: u64, end: u64, replacement: str) {
+    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
+    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })]
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, message.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+}
+
+/// `node == other` for an `or_asgn` (Parser structural equality).
+pub fn Walker.equals_or_asgn(self_: Walker, self__cx: WalkerCx, p: PNode, node: prism.InstanceVariableOrWriteNode) -> bool needs { std.sys.Env } {
+    let .Node(n) = p else { return false }
+    let .Some(other) = n.as_instance_variable_or_write_node() else { return false }
+    if other.location().start() == node.location().start() && other.location().end() == node.location().end() { return true }
+    let src = self__cx.file.source.raw
+    other.name().as_slice() == node.name().as_slice() && rn.cops.util.parser_eq.parser_sexp(src, other.value()) == rn.cops.util.parser_eq.parser_sexp(src, node.value())
+}
+
+pub fn Walker.on_or_asgn(mut self_: Walker, self__cx: WalkerCx, node: prism.InstanceVariableOrWriteNode) needs { rn.cops.Report, std.sys.Env } {
+    let .Some(def) = rs.seq.last_view(self_.defs) else { return }
+    if !nameable(def.name) { return }
+    let .Some(body) = def.body else {
+        let (line, column) = self__cx.file.source.line_index().line_col(node.location().start())
+        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `children' for nil" })
+        return
+    }
+    if !self_.equals_or_asgn(self__cx, body, node) && !(match last_child(body) { .Some(last) => self_.equals_or_asgn(self__cx, last, node), .None => false }) { return }
+    let name = node.name()
+    let name = name.as_slice()
+    let def = rs.opt.unwrap(rs.seq.last_view(self_.defs))
+    if self_.matches(self__cx, def, name) { return }
+    let suggested = self_.suggested_var(self__cx, def)
+    let msg = self_.message(self__cx, def, name, suggested)
+    let loc = node.name_loc()
+    self_.add(self__cx, msg, loc.start(), loc.end(), "@${suggested}")
+}
+
+pub fn Walker.on_defined(mut self_: Walker, self__cx: WalkerCx, node: prism.DefinedNode) {
+    let value = node.value()
+    let .Some(arg) = value.as_instance_variable_read_node() else { return }
+    let .Some(def) = rs.seq.last_view(self_.defs) else { return }
+    if !nameable(def.name) { return }
+    let name = arg.name()
+    let name = name.as_slice()
+    let .Some((defined_ivar, return_ivar, assign)) = defined_memoized(def.body, name) else { return }
+    if self_.matches(self__cx, def, name) { return }
+    let suggested = self_.suggested_var(self__cx, def)
+    let msg = self_.message(self__cx, def, name, suggested)
+    let replacement = "@${suggested}"
+    for (b, e) in [defined_ivar, return_ivar, assign] { self_.add(self__cx, msg, b, e, replacement) }
+}
+
+/// `(begin (if (defined? $(ivar %1)) (return $(ivar %1)) nil?) ... $(ivasgn
+/// %1 _))`: the ranges of the two ivars and of the assignment's name.
+pub fn defined_memoized(body: Option<PNode>, name: [u8]) -> Option<((u64, u64), (u64, u64), (u64, u64))> {
+    let children: Vec<prism.Node> = match (match body { .Some(t46_) => t46_, .None => return .None }) {
+        PNode.Begin(s) => ({
+            let o42_: Vec<prism.Node> = []
+            for x41_ in s.body().iter() { o42_.push(x41_) }
+            o42_
+        })
+        PNode.Node(n) => {
+            let paren = (match n.as_parentheses_node() { .Some(t43_) => t43_, .None => return .None })
+            match paren.body() {
+                .Some(b) => match b.as_statements_node() {
+                    .Some(s) => ({
+                        let o45_: Vec<prism.Node> = []
+                        for x44_ in s.body().iter() { o45_.push(x44_) }
+                        o45_
+                    })
+                    .None => {
+                    let one: Vec<prism.Node> = [b]
+                    one
+                }
+                }
+                .None => []
+            }
+        }
+    }
+    if children.len() < 2 { return .None }
+    let if_node = (match children[0].as_if_node() { .Some(t47_) => t47_, .None => return .None })
+    (match if_node.if_keyword_loc() { .Some(t48_) => t48_, .None => return .None })
+    if if_node.subsequent() is .Some(sub) {
+        let e = (match sub.as_else_node() { .Some(t49_) => t49_, .None => return .None })
+        if e.statements().is_some() { return .None }
+    }
+    let defined = if_node.predicate()
+    let defined = (match defined.as_defined_node() { .Some(t50_) => t50_, .None => return .None })
+    let dv = defined.value()
+    let div = (match dv.as_instance_variable_read_node() { .Some(t51_) => t51_, .None => return .None })
+    if div.name().as_slice() != name { return .None }
+    let then: Vec<prism.Node> = ({
+        let o53_: Vec<prism.Node> = []
+        for x52_ in (match if_node.statements() { .Some(t54_) => t54_, .None => return .None }).body().iter() { o53_.push(x52_) }
+        o53_
+    })
+    if then.len() != 1 { return .None }
+    let ret = (match then[0].as_return_node() { .Some(t55_) => t55_, .None => return .None })
+    let rargs: Vec<prism.Node> = ({
+        let o57_: Vec<prism.Node> = []
+        for x56_ in (match ret.arguments() { .Some(t58_) => t58_, .None => return .None }).arguments().iter() { o57_.push(x56_) }
+        o57_
+    })
+    if rargs.len() != 1 { return .None }
+    let riv = (match rargs[0].as_instance_variable_read_node() { .Some(t59_) => t59_, .None => return .None })
+    if riv.name().as_slice() != name { return .None }
+    let assign = (match (match rs.seq.last(children) { .Some(t61_) => t61_, .None => return .None }).as_instance_variable_write_node() { .Some(t60_) => t60_, .None => return .None })
+    if assign.name().as_slice() != name { return .None }
+    .Some((defined_memoized_r(div.location()), defined_memoized_r(riv.location()), defined_memoized_r(assign.name_loc())))
+}
+
+pub fn defined_memoized_r(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }

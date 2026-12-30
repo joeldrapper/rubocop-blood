@@ -1,0 +1,951 @@
+namespace rn.cops.style_safe_navigation
+
+pub const COP_NAME: str = "Style/SafeNavigation"
+
+pub const MSG: str = "Use safe navigation (`&.`) instead of checking if an object exists before calling the method."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleSafeNavigation), notes: "0 diffs: spec corpus (10 configs, plus -a/-A), full corpus src+default and --only, difftest --only -a/-A on the corpus; copdiff variants on the corpus (ConvertCodeThatCanStartToReturnNil true, AllowedMethods [] and extended, MaxChainLength 0/1/5, Convert+Max 3+Lint/SafeNavigationChain off, Ruby 3.4); adversarial fixtures (JSON edits and -a/-A output) at Ruby 2.2/2.7/3.4 and every option variant at both 2.7 (Parser) and 3.4 (Prism):`&&`/`and`/ternary/if/unless/!nil?/!= nil forms, comments between operands, existing `&.`, setters and op-assigns, `[]`, negations, block/numblock/itblock, heredoc args, `in` guards, nested `and`s, CRLF, ISO-8859-1, Shift_JIS, invalid UTF-8. Quirks: mixed `and` clause lists, root-wide ancestor walks, comment moves. Not reproduced: Ruby sort_by tie order (input order kept)." }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct SafeNavigation {
+
+}
+
+pub struct Config {
+    convert_nil: bool
+    max_chain: f64
+    nil_methods: Set<Vec<u8>>
+    /// `config.cop_enabled?('Lint/SafeNavigationChain')`.
+    chain_cop: bool
+    numblock: bool
+    itblock: bool
+    engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine
+}
+
+pub fn SafeNavigation.name(self_: SafeNavigation) -> str from {} { COP_NAME }
+
+pub fn SafeNavigation.configure(self_: SafeNavigation, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let max_chain = match cop_config.get("MaxChainLength") {
+        .None => 2.0
+        .Some(rn.config.value.Value.Int(i)) => i.to_f64()
+        .Some(rn.config.value.Value.Float(f)) if !f.is_nan() => f
+        .Some(v) => return .Err("MaxChainLength ${v.inspect()}")
+    }
+    let nil_methods = (match rn.cops.util.nil_methods.nil_methods(cop_config, config) { .Ok(t0_) => t0_, .Err(e_) => return .Err(e_) })
+    let target = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.StyleSafeNavigation(Box.new(Config { convert_nil: (match cop_config.get("ConvertCodeThatCanStartToReturnNil") { .Some(x1_) => x1_.truthy(), .None => false }), max_chain, nil_methods, chain_cop: config.cop_enabled_in_config("Lint/SafeNavigationChain"), numblock: target >= 2.7, itblock: config.it_block(), engine: rn.cops.style_redundant_self_assignment.parser_eq.Engine.from_config(config) })))
+}
+
+pub fn SafeNavigation.native_autocorrect(self_: SafeNavigation) -> bool { true }
+
+pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let nodes = file.nodes()
+    let tree = file.parse.node().t
+    // `on_if` and `on_and` are all the cop has: nothing to build for
+    // without an `if` or an `and`.
+    if nodes.ids_of(prism.Kind.AndNode).is_empty() && nodes.ids_of(prism.Kind.IfNode).is_empty() && nodes.ids_of(prism.Kind.UnlessNode).is_empty() { return [] }
+    let b: Builder = Builder { nodes: [], stack: [], fwd: [], pending: Map.new(), guards: Set.new(), numblock: self_.numblock, itblock: self_.itblock }
+    // Replay the old walk's enter and leave hooks: every node the
+    // visitor entered, in preorder, left when its subtree ends.
+    let open: Vec<u32> = []
+    for id in 0..nodes.len().to_u32() {
+        while (match rs.seq.last(open) { .Some(end) => end <= id, .None => false }) {
+            open.try_pop()
+            b.leave()
+        }
+        if nodes.entered(id) {
+            let raw: u32 = nodes.node(id).id + 0
+            b.enter(prism.Node { t: tree, id: raw })
+            open.push(nodes.subtree(id).end)
+        }
+    }
+    for _ in open { b.leave() }
+    if !b.nodes.any({ n => match (n.kind) {
+        K.If | K.And => true
+        _ => false
+    } }) { return [] }
+    let path = file.path.clone()
+    let lines = file.source.line_index()
+    let comments: Map<u64, (u64, u64)> = Map.new()
+    for c in file.parse.comments() {
+        let (s, e) = lr(c.location())
+        // Prism's `# ...` ends after the CR of a CRLF; Parser's before.
+        let raw = file.source.raw
+        if e > s && raw[e - 1] == '\r' && rs.seq.get(raw, e) == Option.Some('\n') { e -= 1 }
+        let _ = comments.insert(lines.line_of(s), (s, e))
+    }
+    let (cop, cop_cx) = (Cop { comments, vals: Map.new(), begin_and: Map.new(), buffer: rs.Once {}, seen: Set.new(), offenses: [] }, CopCx { cfg: self_, file, t: b.nodes, src: file.source.raw, path: rs.text.bytes(path) })
+    for id in 0..b.nodes.len() {
+        match b.nodes[id].kind {
+            K.If => cop.on_if(cop_cx, id)
+            K.And => cop.on_and(cop_cx, id)
+            _ => {}
+        }
+    }
+    cop.offenses
+}
+
+pub const NONE: u64 = u64.MAX
+
+@derive(Copy, Eq)
+pub enum K {
+    Send
+    Csend
+    Block
+    Numblock
+    Itblock
+    Begin
+    And
+    Or
+    If
+    Nil
+    Other
+}
+
+pub fn is_call(k: K) -> bool {
+    match k {
+        K.Send | K.Csend => true
+        _ => false
+    }
+}
+
+pub fn is_any_block(k: K) -> bool {
+    match k {
+        K.Block | K.Numblock | K.Itblock => true
+        _ => false
+    }
+}
+
+pub struct PN {
+    kind: K
+    start: u64
+    end: u64
+    parent: u64
+    children: Vec<u64>
+    /// The Prism node this Parser node is (for a call with a literal block,
+    /// the `block`); `None` for the `send` of such a call.
+    prism: Option<prism.Node>
+    /// The call of a `send`/`csend`.
+    call: Option<prism.CallNode>
+    /// Sends: an explicit receiver (the first child).
+    has_recv: bool
+    /// Sends: arguments in Parser's sense (`&blk` counts).
+    has_args: bool
+    name: [u8]
+    /// Sends: `loc.dot`.
+    dot: Option<(u64, u64)>
+    /// Sends: `loc.operator` (a setter).
+    setter: bool
+    /// Blocks: the `send`/`csend` child, if the block is on a call.
+    send: u64
+    /// The enclosing method's anonymous parameters (for the lowering).
+    fwd: u8
+}
+
+pub fn lr(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
+
+/// Where a call's `send` ends when Prism's range includes its block.
+pub fn call_end_without_block(c: prism.CallNode) -> u64 {
+    let end = c.location().start()
+    for r in ({
+        let o4_: Vec<prism.Location> = []
+        for y6_ in [c.closing_loc(), c.message_loc(), c.call_operator_loc()] {
+            if y6_ is .Some(x5_) { o4_.push(x5_) }
+        }
+        o4_
+    }) { end = std.num.max(end, r.end()) }
+    if c.arguments() is .Some(a) { end = std.num.max(end, a.location().end()) }
+    if c.receiver() is .Some(r) { end = std.num.max(end, r.location().end()) }
+    end
+}
+
+pub struct Builder {
+    nodes: Vec<PN>
+    stack: Vec<u64>
+    fwd: Vec<u8>
+    /// `BlockNode` start offset => the `block` node made for its call.
+    pending: Map<u64, u64>
+    /// `in` guards (`IfNode`/`UnlessNode` ranges).
+    guards: Set<(u64, u64)>
+    numblock: bool
+    itblock: bool
+}
+
+pub fn Builder.top(self_: Builder) -> u64 { (rs.seq.last(self_.stack) ?? NONE) }
+
+pub fn Builder.cur_fwd(self_: Builder) -> u8 { (rs.seq.last(self_.fwd) ?? 0) }
+
+pub fn Builder.add(mut self_: Builder, kind: K, s: u64, e: u64, move prism: Option<prism.Node>) -> u64 {
+    let parent = self_.top()
+    let id = self_.nodes.len()
+    self_.nodes.push(PN { kind, start: s, end: e, parent, children: [], prism, call: Option<prism.CallNode>.None, has_recv: false, has_args: false, name: b"", dot: Option<(u64, u64)>.None, setter: false, send: NONE, fwd: self_.cur_fwd() })
+    if parent != NONE { self_.nodes[parent].children.push(id) }
+    id
+}
+
+pub fn Builder.block_kind(self_: Builder, params: Option<prism.Node>) -> K {
+    match params {
+        .Some(k7_) if k7_.kind() == prism.Kind.NumberedParametersNode && self_.numblock => K.Numblock
+        .Some(k8_) if k8_.kind() == prism.Kind.ItParametersNode && self_.itblock => K.Itblock
+        _ => K.Block
+    }
+}
+
+pub fn Builder.enter_call(mut self_: Builder, move node: prism.Node, move c: prism.CallNode, s: u64, e: u64) -> u64 {
+    let kind = if c.is_safe_navigation() { K.Csend } else { K.Send }
+    let id = match (match c.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) {
+        .Some(bn) => {
+            let bk = self_.block_kind(bn.parameters())
+            let b = self_.add(bk, s, e, Option.Some(node))
+            self_.pending.insert(bn.location().start(), b)
+            self_.stack.push(b)
+            let id = self_.add(kind, s, call_end_without_block(c), Option<prism.Node>.None)
+            self_.stack.try_pop()
+            self_.nodes[b].send = id
+            id
+        }
+        .None => self_.add(kind, s, e, Option.Some(node))
+    }
+    self_.nodes[id].has_recv = c.receiver().is_some()
+    self_.nodes[id].has_args = c.arguments().is_some() || (match c.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false })
+    self_.nodes[id].name = c.name().as_slice()
+    self_.nodes[id].dot = (match c.call_operator_loc() { .Some(x9_) => Option.Some(lr(x9_)), .None => Option<(u64, u64)>.None })
+    self_.nodes[id].setter = c.equal_loc().is_some()
+    self_.nodes[id].call = Option.Some(c)
+    id
+}
+
+/// `super` with a literal block: a `block` around the `super`.
+pub fn Builder.enter_super(mut self_: Builder, move node: prism.Node, block: Option<prism.Node>, s: u64, e: u64) -> u64 {
+    match (match block { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) {
+        .Some(bn) => {
+            let bk = self_.block_kind(bn.parameters())
+            let b = self_.add(bk, s, e, Option.Some(node))
+            self_.pending.insert(bn.location().start(), b)
+            self_.stack.push(b)
+            let x = self_.add(K.Other, s, s, Option<prism.Node>.None)
+            self_.stack.try_pop()
+            x
+        }
+        .None => self_.add(K.Other, s, e, Option.Some(node))
+    }
+}
+
+pub fn Builder.enter(mut self_: Builder, move node: prism.Node) {
+    let (s, e) = lr(node.location())
+    let fwd = self_.cur_fwd()
+    let id = match node {
+        k10_ if (k10_.kind() == prism.Kind.ProgramNode || k10_.kind() == prism.Kind.StatementsNode || k10_.kind() == prism.Kind.ElseNode || k10_.kind() == prism.Kind.ArgumentsNode || k10_.kind() == prism.Kind.ImplicitNode) => self_.top()
+        k11_ if k11_.kind() == prism.Kind.CallNode => {
+            let c = rs.opt.unwrap(node.as_call_node())
+            self_.enter_call(node, c, s, e)
+        }
+        k12_ if k12_.kind() == prism.Kind.BlockNode => match self_.pending.remove(s) {
+            .Some(b) => b
+            .None => self_.add(K.Other, s, e, Option.Some(node))
+        }
+        k13_ if k13_.kind() == prism.Kind.LambdaNode => {
+            let l = rs.opt.unwrap(node.as_lambda_node())
+            let bk = self_.block_kind(l.parameters())
+            self_.add(bk, s, e, Option.Some(node))
+        }
+        k14_ if k14_.kind() == prism.Kind.SuperNode => {
+            let sn = rs.opt.unwrap(node.as_super_node())
+            self_.enter_super(node, sn.block(), s, e)
+        }
+        k15_ if k15_.kind() == prism.Kind.ForwardingSuperNode => {
+            let sn = rs.opt.unwrap(node.as_forwarding_super_node())
+            // Its block is visited without an enter: the block's
+            // contents land in this node.
+            let k = match sn.block() {
+                .Some(bn) => self_.block_kind(bn.parameters())
+                .None => K.Other
+            }
+            self_.add(k, s, e, Option.Some(node))
+        }
+        k16_ if (k16_.kind() == prism.Kind.ParenthesesNode || k16_.kind() == prism.Kind.EmbeddedStatementsNode) => { self_.add(K.Begin, s, e, Option.Some(node)) }
+        k17_ if k17_.kind() == prism.Kind.AndNode => self_.add(K.And, s, e, Option.Some(node))
+        k18_ if k18_.kind() == prism.Kind.OrNode => self_.add(K.Or, s, e, Option.Some(node))
+        k19_ if k19_.kind() == prism.Kind.NilNode => self_.add(K.Nil, s, e, Option.Some(node))
+        k20_ if (k20_.kind() == prism.Kind.IfNode || k20_.kind() == prism.Kind.UnlessNode) => {
+            let k = if self_.guards.contains((s, e)) { K.Other } else { K.If }
+            self_.add(k, s, e, Option.Some(node))
+        }
+        k21_ if k21_.kind() == prism.Kind.InNode => {
+            let p = rs.opt.unwrap(node.as_in_node()).pattern()
+            if match p {
+                k22_ if (k22_.kind() == prism.Kind.IfNode || k22_.kind() == prism.Kind.UnlessNode) => true
+                _ => false
+            } { let _ = self_.guards.insert(lr(p.location())) }
+            self_.add(K.Other, s, e, Option.Some(node))
+        }
+        k23_ if k23_.kind() == prism.Kind.CallTargetNode => {
+            let c = rs.opt.unwrap(node.as_call_target_node())
+            let k = if c.is_safe_navigation() { K.Csend } else { K.Send }
+            let id = self_.add(k, s, e, Option.Some(node))
+            self_.nodes[id].has_recv = true
+            self_.nodes[id].has_args = false
+            self_.nodes[id].name = c.name().as_slice()
+            self_.nodes[id].dot = Option.Some(lr(c.call_operator_loc()))
+            id
+        }
+        k24_ if k24_.kind() == prism.Kind.IndexTargetNode => {
+            let c = rs.opt.unwrap(node.as_index_target_node())
+            let id = self_.add(K.Send, s, e, Option.Some(node))
+            self_.nodes[id].has_recv = true
+            self_.nodes[id].has_args = c.arguments().is_some() || c.block().is_some()
+            self_.nodes[id].name = b"[]="
+            id
+        }
+        k25_ if k25_.kind() == prism.Kind.DefNode => {
+            fwd = rn.cops.style_redundant_self_assignment.parser_eq.def_forwarding(rs.opt.unwrap(node.as_def_node()).parameters())
+            self_.add(K.Other, s, e, Option.Some(node))
+        }
+        k26_ if (k26_.kind() == prism.Kind.ClassNode || k26_.kind() == prism.Kind.ModuleNode || k26_.kind() == prism.Kind.SingletonClassNode) => {
+            fwd = 0
+            self_.add(K.Other, s, e, Option.Some(node))
+        }
+        _ => self_.add(K.Other, s, e, Option.Some(node))
+    }
+    self_.stack.push(id)
+    self_.fwd.push(fwd)
+}
+
+pub fn Builder.leave(mut self_: Builder) {
+    self_.stack.try_pop()
+    let _ = self_.fwd.try_pop()
+}
+
+/// An element of `collect_and_clauses`: a clause node or an operator range.
+@derive(Copy, Eq)
+pub enum Item {
+    N(u64)
+    Op(u64, u64)
+}
+
+/// A branch of an `if` as Parser has it.
+@derive(Copy, Eq)
+pub enum Branch {
+    None
+    One(u64)
+    /// Several statements: a `begin`.
+    Multi(u64, u64)
+}
+
+/// Why a callback stopped where upstream raises.
+pub struct Raised {
+    class: view str
+    message: str
+}
+
+/// What [Cop] reads but never changes.
+@derive(Copy)
+pub struct CopCx {
+    cfg: view Config
+    file: view rn.cops.FileContext
+    t: [PN]
+    src: [u8]
+    path: [u8]
+}
+
+pub struct Cop {
+    /// `processed_source.comment_index`: 0-based line => comment range.
+    comments: Map<u64, (u64, u64)>
+    vals: Map<u64, rn.cops.style_redundant_self_assignment.parser_eq.Val>
+    begin_and: Map<u64, bool>
+    buffer: rs.Once
+    /// `current_offense_locations`.
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// rubocop-ast's class for a Parser node type (`NODE_MAP`), for error
+/// messages.
+pub fn node_class(ty: Option<view str>) -> str from {} {
+    match (ty ?? "") {
+        "and" => "AndNode"
+        "and_asgn" => "AndAsgnNode"
+        "alias" => "AliasNode"
+        "args" => "ArgsNode"
+        "array" => "ArrayNode"
+        "lvasgn" | "ivasgn" | "cvasgn" | "gvasgn" => "AsgnNode"
+        "block" | "numblock" | "itblock" => "BlockNode"
+        "break" => "BreakNode"
+        "case_match" => "CaseMatchNode"
+        "casgn" => "CasgnNode"
+        "case" => "CaseNode"
+        "class" => "ClassNode"
+        "complex" => "ComplexNode"
+        "const" => "ConstNode"
+        "def" | "defs" => "DefNode"
+        "defined?" => "DefinedNode"
+        "dstr" => "DstrNode"
+        "ensure" => "EnsureNode"
+        "for" => "ForNode"
+        "float" => "FloatNode"
+        "hash" | "kwargs" => "HashNode"
+        "if" => "IfNode"
+        "in_pattern" => "InPatternNode"
+        "int" => "IntNode"
+        "irange" | "erange" => "RangeNode"
+        "kwbegin" => "KeywordBeginNode"
+        "kwsplat" | "forwarded_kwrestarg" => "KeywordSplatNode"
+        "lambda" => "LambdaNode"
+        "masgn" => "MasgnNode"
+        "mlhs" => "MlhsNode"
+        "module" => "ModuleNode"
+        "next" => "NextNode"
+        "op_asgn" => "OpAsgnNode"
+        "or_asgn" => "OrAsgnNode"
+        "or" => "OrNode"
+        "pair" => "PairNode"
+        "rational" => "RationalNode"
+        "regexp" => "RegexpNode"
+        "rescue" => "RescueNode"
+        "resbody" => "ResbodyNode"
+        "return" => "ReturnNode"
+        "csend" => "CsendNode"
+        "send" => "SendNode"
+        "str" | "xstr" => "StrNode"
+        "sclass" => "SelfClassNode"
+        "super" | "zsuper" => "SuperNode"
+        "sym" => "SymbolNode"
+        "until" | "until_post" => "UntilNode"
+        "lvar" | "ivar" | "cvar" | "gvar" => "VarNode"
+        "when" => "WhenNode"
+        "while" | "while_post" => "WhileNode"
+        "yield" => "YieldNode"
+        _ => "Node"
+    }
+}
+
+pub fn Cop.n(self_: Cop, self__cx: CopCx, id: u64) -> view PN { self__cx.t[id] }
+
+pub fn Cop.parent(self_: Cop, self__cx: CopCx, id: u64) -> u64 { self__cx.t[id].parent }
+
+pub fn Cop.options(self_: Cop, self__cx: CopCx, id: u64) -> rn.cops.style_redundant_self_assignment.parser_eq.Options {
+    rn.cops.style_redundant_self_assignment.parser_eq.Options { source: self__cx.src, path: self__cx.path, engine: self__cx.cfg.engine, forwarding: self__cx.t[id].fwd }
+}
+
+/// The Parser AST of a node.
+pub fn Cop.val(mut self_: Cop, self__cx: CopCx, id: u64) -> rn.cops.style_redundant_self_assignment.parser_eq.Val {
+    if (try self_.vals.get(id)) is .Ok(v) { return v.clone() }
+    let n = self__cx.t[id]
+    let v = match (n.prism, n.call) {
+        (.Some(p), _) => rn.cops.style_redundant_self_assignment.parser_eq.lower(self_.options(self__cx, id), p)
+        (.None, .Some(c)) => match rn.cops.style_redundant_self_assignment.parser_eq.lower(self_.options(self__cx, id), c.as_node()) {
+            rn.cops.style_redundant_self_assignment.parser_eq.Val.Node(b) if !b.children.is_empty() => b.children[0].clone()
+            v => v
+        }
+        (.None, .None) => rn.cops.style_redundant_self_assignment.parser_eq.Val.Nil
+    }
+    let v = move v
+    self_.vals.insert(id, v.clone())
+    v
+}
+
+/// `Node#source`, as Parser's buffer holds it.
+pub fn Cop.source(self_: Cop, self__cx: CopCx, begin: u64, end: u64) -> Vec<u8> {
+    match self__cx.file.source.buffer_source() {
+        .None => self__cx.src[begin..end].to_vec()
+        .Some((buf, map)) => { buf[source_at(map, begin)..source_at(map, end)].to_vec() }
+    }
+}
+
+pub fn Cop.line(self_: Cop, self__cx: CopCx, byte: u64) -> u64 { self__cx.file.source.line_index().line_of(byte) }
+
+pub fn Cop.dot_is(self_: Cop, self__cx: CopCx, id: u64, text: [u8]) -> bool {
+    (match self__cx.t[id].dot { .Some((s, e)) => self__cx.src[s..e] == text, .None => false })
+}
+
+/// `(send $_ {names})`: `Some(capture)` when it matches.
+pub fn Cop.send_unary(self_: Cop, self__cx: CopCx, id: u64, names: [[u8]]) -> Option<Option<u64>> {
+    let n = self_.n(self__cx, id)
+    if n.kind != K.Send || n.has_args || !rs.seq.contains(names, n.name) { return .None }
+    .Some((if n.has_recv { Option.Some(n.children[0]) } else { Option<u64>.None }))
+}
+
+/// `(send (send $_ :nil?) :!)`.
+pub fn Cop.not_nil(self_: Cop, self__cx: CopCx, id: u64) -> Option<Option<u64>> {
+    let r = (match (match self_.send_unary(self__cx, id, [b"!"]) { .Some(t28_) => t28_, .None => return .None }) { .Some(t27_) => t27_, .None => return .None })
+    self_.send_unary(self__cx, r, [b"nil?"])
+}
+
+/// `node.receiver` (`MethodDispatchNode#receiver`, or `{(send $_ ...)
+/// (any_block (call $_ ...) ...)}`).
+pub fn Cop.receiver(self_: Cop, self__cx: CopCx, id: u64) -> Option<u64> {
+    let n = self_.n(self__cx, id)
+    match n.kind {
+        K.Send | K.Csend => (if n.has_recv { Option.Some(n.children[0]) } else { Option<u64>.None })
+        K.Block | K.Numblock | K.Itblock if n.send != NONE => self_.receiver(self__cx, n.send)
+        _ => .None
+    }
+}
+
+/// `matching_nodes?(left, right)` on lowered nodes.
+pub fn Cop.val_match(a: rn.cops.style_redundant_self_assignment.parser_eq.Val, b: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> bool {
+    if a == b { return true }
+    match (a, b) {
+        (rn.cops.style_redundant_self_assignment.parser_eq.Val.Node(x), rn.cops.style_redundant_self_assignment.parser_eq.Val.Node(y)) if match (x.ty) {
+            "send" | "csend" => true
+            _ => false
+        } && match (y.ty) {
+            "send" | "csend" => true
+            _ => false
+        } => {
+            x.children.len() >= 2 && y.children.len() >= 2 && x.children[1] == y.children[1] && Cop.val_match(x.children[0], y.children[0]) && x.children[2..] == y.children[2..]
+        }
+        _ => false
+    }
+}
+
+/// `matching_nodes?(left, right)`; `right` may be an operator range
+/// (never equal to a node).
+pub fn Cop.matching(mut self_: Cop, self__cx: CopCx, left: Option<u64>, right: Option<Item>) -> bool {
+    match (left, right) {
+        (.None, .None) => true
+        (.Some(a), .Some(Item.N(b))) => Cop.val_match(self_.val(self__cx, a), self_.val(self__cx, b))
+        _ => false
+    }
+}
+
+/// `find_matching_receiver_invocation(method_chain, checked_variable)`.
+pub fn Cop.find_matching(mut self_: Cop, self__cx: CopCx, chain: Option<u64>, var: Option<Item>) -> Option<u64> {
+    let cur = (match chain { .Some(t29_) => t29_, .None => return .None })
+    loop {
+        let r = self_.receiver(self__cx, cur)
+        if self_.matching(self__cx, r, var) { return r }
+        cur = (match r { .Some(t30_) => t30_, .None => return .None })
+    }
+}
+
+pub fn Cop.method_called(self_: Cop, self__cx: CopCx, id: u64) -> bool {
+    let p = self_.parent(self__cx, id)
+    p != NONE && self__cx.t[p].kind == K.Send
+}
+
+pub fn Cop.negated(self_: Cop, self__cx: CopCx, id: u64) -> bool {
+    let id = id
+    while self_.method_called(self__cx, id) { id = self_.parent(self__cx, id) }
+    let n = self_.n(self__cx, id)
+    n.kind == K.Send && n.name == b"!"
+}
+
+pub fn Cop.unsafe_method(self_: Cop, self__cx: CopCx, ternary: bool, id: u64) -> bool {
+    if self_.negated(self__cx, id) { return true }
+    if ternary { return false }
+    self__cx.t[id].setter || (!self_.dot_is(self__cx, id, b".") && !self_.dot_is(self__cx, id, b"&."))
+}
+
+pub fn Cop.unsafe_method_used(self_: Cop, self__cx: CopCx, ternary: bool, chain: u64, method: u64) -> bool {
+    if self_.unsafe_method(self__cx, ternary, method) { return true }
+    let a = self_.parent(self__cx, method)
+    while a != NONE {
+        if self__cx.t[a].kind == K.Send {
+            if !self__cx.cfg.chain_cop || self_.unsafe_method(self__cx, ternary, a) || self__cx.cfg.nil_methods.contains(self__cx.t[a].name.to_vec()) { return true }
+            if a == chain { return false }
+        }
+        a = self_.parent(self__cx, a)
+    }
+    false
+}
+
+pub fn Cop.chain_length(self_: Cop, self__cx: CopCx, chain: u64, method: u64) -> u64 {
+    let total: u64 = 0
+    let a = self_.parent(self__cx, method)
+    while a != NONE {
+        if is_call(self__cx.t[a].kind) {
+            total += 1
+            if a == chain { break }
+        }
+        a = self_.parent(self__cx, a)
+    }
+    total
+}
+
+/// `offending_node?(node, lhs_receiver, rhs, rhs_receiver)`; `unless`
+/// and `ternary` describe `node`.
+pub fn Cop.offending(mut self_: Cop, self__cx: CopCx, unless: bool, ternary: bool, lhs: Option<Item>, rhs: Option<u64>, rhs_recv: Option<u64>) -> bool {
+    if !self_.matching(self__cx, rhs_recv, lhs) { return false }
+    let (.Some(rr), .Some(rhs), .Some(Item.N(lhs))) = (rhs_recv, rhs, lhs) else { return false }
+    if unless && !self_.method_called(self__cx, lhs) { return false }
+    if self_.chain_length(self__cx, rhs, rr).to_f64() > self__cx.cfg.max_chain { return false }
+    if self_.unsafe_method_used(self__cx, ternary, rhs, self_.parent(self__cx, rr)) { return false }
+    let r = self_.n(self__cx, rhs)
+    !(r.kind == K.Send && r.name == b"empty?")
+}
+
+pub fn Cop.branch(self_: Cop, self__cx: CopCx, id: u64, stmts: Option<prism.StatementsNode>, mut at: u64) -> Branch {
+    let .Some(st) = stmts else { return Branch.None }
+    let count = ({
+        let o32_: u64 = 0
+        for x31_ in st.body().iter() { o32_ += 1 }
+        o32_
+    })
+    let first = at
+    at += count
+    match count {
+        0 => Branch.None
+        1 => Branch.One(self__cx.t[id].children[first])
+        _ => {
+            let (s, e) = lr(st.location())
+            Branch.Multi(s, e)
+        }
+    }
+}
+
+pub fn Cop.on_if(mut self_: Cop, self__cx: CopCx, id: u64) needs { rn.cops.Report } {
+    let node = rs.opt.lend(self__cx.t[id].prism)
+    let cond: u64 = 0
+    let (c1, c2, ternary, unless) = (Branch.None, Branch.None, false, false)
+    if node.as_if_node() is .Some(n) {
+        // `else?` (an `else` or `elsif`; a ternary has no `else` loc)
+        // and `elsif?`.
+        ternary = n.if_keyword_loc().is_none()
+        if (n.subsequent().is_some() && !ternary) || (match n.if_keyword_loc() { .Some(k) => k.as_slice() == b"elsif", .None => false }) { return }
+        let at: u64 = 1
+        c1 = self_.branch(self__cx, id, n.statements(), mut at)
+        c2 = match n.subsequent() {
+            .Some(k33_) if k33_.kind() == prism.Kind.ElseNode => {
+                let el = rs.opt.unwrap(rs.opt.unwrap(n.subsequent()).as_else_node())
+                self_.branch(self__cx, id, el.statements(), mut at)
+            }
+            .Some(_) => Branch.One(self__cx.t[id].children[at])
+            .None => Branch.None
+        }
+        unless = false
+    } else {
+        let n = rs.opt.unwrap(node.as_unless_node())
+        if n.else_clause().is_some() { return }
+        ternary = false
+        unless = true
+        let at: u64 = 1
+        c1 = Branch.None
+        c2 = self_.branch(self__cx, id, n.statements(), mut at)
+    }
+    cond = self__cx.t[id].children[0]
+    // The candidate patterns: (checked variable, method chain).
+    let parts: Option<(Option<u64>, Branch)> = if ternary {
+        if self_.send_unary(self__cx, cond, [b"nil?", b"!"]) is .Some(cap) && on_if_is_nil(self__cx, self_, c1) { Option.Some((cap, c2)) } else if self_.not_nil(self__cx, cond) is .Some(cap) && on_if_is_nil(self__cx, self_, c2) { Option.Some((cap, c1)) } else if on_if_is_nil(self__cx, self_, c2) { Option.Some((Option.Some(cond), c1)) } else { Option<(Option<u64>, Branch)>.None }
+    } else if c1 == Branch.None {
+        let cap = (self_.send_unary(self__cx, cond, [b"nil?", b"!"]) ?? Option.Some(cond))
+        Option.Some((cap, c2))
+    } else if c2 == Branch.None {
+        Option.Some(((self_.not_nil(self__cx, cond) ?? Option.Some(cond)), c1))
+    } else { Option<(Option<u64>, Branch)>.None }
+    let (var, chain) = (parts ?? (Option<u64>.None, Branch.None))
+    let chain = match chain {
+        Branch.One(x) => Option.Some(x)
+        _ => Option<u64>.None
+    }
+    let var = (match var { .Some(x34_) => Option.Some(Item.N(x34_)), .None => Option<Item>.None })
+    let receiver = self_.find_matching(self__cx, chain, var)
+    if !self_.offending(self__cx, unless, ternary, var, chain, receiver) { return }
+    let (.Some(receiver), .Some(chain), .Some(Item.N(var))) = (receiver, chain, var) else { return }
+    // `extract_if_body` is the chain here.
+    let body = chain
+    let method_call = self_.parent(self__cx, receiver)
+    if self_.dotless_operator_call(self__cx, method_call) || self_.dot_is(self__cx, method_call, b"::") { return }
+    let n = self_.n(self__cx, id)
+    let (ns, ne) = (n.start, n.end)
+    let (bs, be) = (self__cx.t[body].start, self__cx.t[body].end)
+    let c = rn.corrector.Corrector.new(self__cx.src.len())
+    let built = rs.run({ () -> Result<(), rn.corrector.CorrectorError> =>
+        (match c.remove(ns, bs) { .Ok(t35_) => t35_, .Err(e_) => return .Err(e_) })
+        (match c.remove(be, ne) { .Ok(t36_) => t36_, .Err(e_) => return .Err(e_) })
+        if self__cx.t[var].kind == K.Csend {
+            let text = self_.source(self__cx, self__cx.t[var].start, self__cx.t[var].end)
+            (match c.replace(self__cx.t[receiver].start, self__cx.t[receiver].end, text) { .Ok(t37_) => t37_, .Err(e_) => return .Err(e_) })
+        }
+        if !self_.dot_is(self__cx, method_call, b"&.") && self__cx.t[method_call].dot is .Some((ds, de)) {
+            (match c.insert_before(ds, de, b"&".to_vec()) { .Ok(t38_) => t38_, .Err(e_) => return .Err(e_) })
+        }
+        (match self_.handle_comments(self__cx, mut c, id, body) { .Ok(t39_) => t39_, .Err(e_) => return .Err(e_) })
+        self_.add_safe_nav(self__cx, mut c, method_call, body)
+    })
+    let _ = self_.report(self__cx, id, (ns, ne), (match built { .Ok(_u41_) => Result<Option<rn.corrector.Corrector>, rn.corrector.CorrectorError>.Ok(Option.Some(move c)), .Err(v40_) => Result<Option<rn.corrector.Corrector>, rn.corrector.CorrectorError>.Err(v40_) }))
+}
+
+pub fn Cop.dotless_operator_method(self_: Cop, self__cx: CopCx, id: u64) -> bool {
+    let n = self_.n(self__cx, id)
+    if n.dot.is_some() { return false }
+    n.name == b"[]" || n.name == b"[]=" || rn.cops.util.nil_methods.operator_method(n.name)
+}
+
+pub fn Cop.dotless_operator_call(self_: Cop, self__cx: CopCx, id: u64) -> bool {
+    let id = id
+    if self_.dotless_operator_method(self__cx, id) { return true }
+    while self_.method_called(self__cx, id) { id = self_.parent(self__cx, id) }
+    self_.dotless_operator_method(self__cx, id)
+}
+
+/// `node.child_nodes` of an `if` or `and`, as line ranges.
+pub fn Cop.child_lines(self_: Cop, self__cx: CopCx, id: u64) -> Vec<(u64, u64)> {
+    let n = self_.n(self__cx, id)
+    let node = rs.opt.lend(n.prism)
+    let out: Vec<(u64, u64)> = [(child_lines_of(self__cx, self_, n.children[0]))]
+    match node {
+        k42_ if k42_.kind() == prism.Kind.AndNode => out.push(child_lines_of(self__cx, self_, n.children[1]))
+        k43_ if k43_.kind() == prism.Kind.IfNode => {
+            let i = rs.opt.unwrap(node.as_if_node())
+            let at: u64 = 1
+            for b in [self_.branch(self__cx, id, i.statements(), mut at), match i.subsequent() {
+                .Some(k44_) if k44_.kind() == prism.Kind.ElseNode => {
+                    let el = rs.opt.unwrap(rs.opt.unwrap(i.subsequent()).as_else_node())
+                    self_.branch(self__cx, id, el.statements(), mut at)
+                }
+                .Some(_) => Branch.One(n.children[at])
+                .None => Branch.None
+            }] {
+                match b {
+                    Branch.One(x) => out.push(child_lines_of(self__cx, self_, x))
+                    Branch.Multi(s, e) => out.push(child_lines_lines(self__cx, self_, s, e))
+                    Branch.None => {}
+                }
+            }
+        }
+        _ => {
+            let u = rs.opt.unwrap(node.as_unless_node())
+            let at: u64 = 1
+            match self_.branch(self__cx, id, u.statements(), mut at) {
+                Branch.One(x) => out.push(child_lines_of(self__cx, self_, x))
+                Branch.Multi(s, e) => out.push(child_lines_lines(self__cx, self_, s, e))
+                Branch.None => {}
+            }
+        }
+    }
+    out
+}
+
+/// `handle_comments(corrector, node, method_call)`.
+pub fn Cop.handle_comments(self_: Cop, self__cx: CopCx, mut c: rn.corrector.Corrector, node: u64, before: u64) -> Result<(), rn.corrector.CorrectorError> {
+    let n = self_.n(self__cx, node)
+    let begin = self_.line(self__cx, n.start)
+    let end = self_.line(self__cx, n.end)
+    let ranges: Vec<(u64, u64)> = []
+    for (first, last) in self_.child_lines(self__cx, node) {
+        ranges.push((begin, first))
+        begin = last
+    }
+    ranges.push((begin, end))
+    let texts: Vec<Vec<u8>> = []
+    for (a, b) in ranges {
+        for l in a..b {
+            if self_.comments.get_cloned(l) is .Some((s, e)) { texts.push(self_.source(self__cx, s, e)) }
+        }
+    }
+    if texts.is_empty() { return .Ok(()) }
+    let text: Vec<u8> = []
+    for i in 0..texts.len() {
+        if i > 0 { text.push('\n') }
+        rs.bytes.extend(mut text, texts[i])
+    }
+    text.push('\n')
+    let b = self_.n(self__cx, before)
+    c.insert_before(b.start, b.end, text)
+}
+
+/// `add_safe_nav_to_all_methods_in_chain(corrector, start_method,
+/// method_chain)`.
+pub fn Cop.add_safe_nav(self_: Cop, self__cx: CopCx, mut c: rn.corrector.Corrector, start: u64, chain: u64) -> Result<(), rn.corrector.CorrectorError> {
+    let a = self_.parent(self__cx, start)
+    while a != NONE {
+        let k = self__cx.t[a].kind
+        if !is_call(k) && !is_any_block(k) { break }
+        if k == K.Send && !rn.cops.util.nil_methods.operator_method(self__cx.t[a].name) {
+            if self__cx.t[a].dot is .Some((ds, de)) {
+                (match c.insert_before(ds, de, b"&".to_vec()) { .Ok(t45_) => t45_, .Err(e_) => return .Err(e_) })
+            }
+            if a == chain { break }
+        }
+        a = self_.parent(self__cx, a)
+    }
+    .Ok(())
+}
+
+/// `report_offense`'s `add_offense`: `corrector` is `None` when the
+/// block corrects nothing, `Err` when it raises.
+pub fn Cop.report(mut self_: Cop, self__cx: CopCx, node: u64, range: (u64, u64), move corrector: Result<Option<rn.corrector.Corrector>, rn.corrector.CorrectorError>) -> bool needs { rn.cops.Report } {
+    if !self_.seen.insert(range) { return true }
+    let enabled = self__cx.file.enabled_lines(COP_NAME, range.0, range.1)
+    let corrector = match corrector {
+        .Ok(c) => (match c { .Some(x46_) if (match x46_ { c => !c.is_empty() }) => Option.Some(x46_), _ => Option<rn.corrector.Corrector>.None })
+        .Err(_) if enabled => {
+            self_.raise(self__cx, node, Raised { class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
+            return false
+        }
+        .Err(_) => Option<rn.corrector.Corrector>.None
+    }
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: range.0, end: range.1, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+    true
+}
+
+pub fn Cop.raise(self_: Cop, self__cx: CopCx, node: u64, move e: Raised) needs { rn.cops.Report } {
+    let (line, col) = self__cx.file.source.line_index().line_col(self__cx.t[node].start)
+    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(col), class: e.class.to_owned(), message: e.message })
+}
+
+/// `and_inside_begin?`: a `begin` whose first child is an `and`, at or
+/// below the node.
+pub fn Cop.and_inside_begin(mut self_: Cop, self__cx: CopCx, id: u64) -> bool {
+    if self_.begin_and.lookup(id) is .Some(b) { return b }
+    let b = search_and_inside_begin(self_.val(self__cx, id))
+    self_.begin_and.insert(id, b)
+    b
+}
+
+pub fn Cop.and_parts(mut self_: Cop, self__cx: CopCx, id: u64, mut out: Vec<Item>) {
+    let n = self_.n(self__cx, id)
+    let op = node_and_op(rs.opt.lend(n.prism))
+    out.push(Item.Op(op.0, op.1))
+    let (lhs, rhs) = (n.children[0], n.children[1])
+    if !self_.and_inside_begin(self__cx, rhs) { out.push(Item.N(rhs)) }
+    if self__cx.t[lhs].kind != K.And && !self_.and_inside_begin(self__cx, lhs) { out.push(Item.N(lhs)) }
+}
+
+pub fn Cop.has_block_ancestor(self_: Cop, self__cx: CopCx, id: u64) -> bool {
+    let a = self_.parent(self__cx, id)
+    while a != NONE {
+        if self__cx.t[a].kind == K.Block { return true }
+        a = self_.parent(self__cx, a)
+    }
+    false
+}
+
+pub fn Cop.collect_and_clauses(mut self_: Cop, self__cx: CopCx, id: u64) -> Vec<Item> {
+    let items: Vec<Item> = []
+    self_.and_parts(self__cx, id, mut items)
+    let stack: Vec<u64> = ({
+        let o51_: Vec<u64> = []
+        let v53_ = self__cx.t[id].children
+        for i52_ in 0..v53_.len() {
+            let x50_ = v53_[v53_.len() - 1 - i52_]
+            o51_.push(x50_)
+        }
+        o51_
+    })
+    while stack.try_pop() is .Some(d) {
+        if self__cx.t[d].kind == K.And && !self_.has_block_ancestor(self__cx, d) { self_.and_parts(self__cx, d, mut items) }
+        rs.seq.extend(mut stack, ({
+            let o54_: Vec<u64> = []
+            let v57_ = self__cx.t[d].children
+            for i56_ in 0..v57_.len() {
+                let x55_ = v57_[v57_.len() - 1 - i56_]
+                o54_.push(x55_)
+            }
+            o54_
+        }))
+    }
+    rs.seq.sort_by_key(mut items, { it => match it {
+        Item.N(x) => self__cx.t[x].start
+        Item.Op(s, _) => s
+    } })
+    items
+}
+
+/// `strip_begin(node)`: `{ (begin $!begin) $!(begin) }`.
+pub fn Cop.strip_begin(self_: Cop, self__cx: CopCx, id: u64) -> Option<u64> {
+    let n = self_.n(self__cx, id)
+    if n.kind == K.Begin {
+        if n.children.len() == 1 && self__cx.t[n.children[0]].kind != K.Begin { return .Some(n.children[0]) }
+        if n.children.is_empty() { return .None }
+    }
+    .Some(id)
+}
+
+/// `range_with_surrounding_space(range:, side: :right)`.
+pub fn Cop.space_right(self_: Cop, self__cx: CopCx, begin: u64, end: u64) -> (u64, u64) {
+    let s = self__cx.src
+    let e = end
+    while e < s.len() && match (s[e]) {
+        ' ' | '\t' => true
+        _ => false
+    } { e += 1 }
+    loop {
+        if e < s.len() && s[e] == '\n' { e += 1 } else if e + 1 < s.len() && s[e] == '\r' && s[e + 1] == '\n' { e += 2 } else { break }
+    }
+    (begin, e)
+}
+
+/// `and_with_rhs_or?(node)`: `(and _ {or (begin or)})`.
+pub fn Cop.and_with_rhs_or(self_: Cop, self__cx: CopCx, id: u64) -> bool {
+    let rhs = self_.n(self__cx, self__cx.t[id].children[1])
+    rhs.kind == K.Or || (rhs.kind == K.Begin && rhs.children.len() == 1 && self__cx.t[rhs.children[0]].kind == K.Or)
+}
+
+pub fn Cop.on_and(mut self_: Cop, self__cx: CopCx, id: u64) needs { rn.cops.Report } {
+    let items = self_.collect_and_clauses(self__cx, id)
+    let slices: Vec<[Item]> = ({
+        let o59_: Vec<[Item]> = []
+        for x58_ in rs.seq.chunks(items, 2) { o59_.push(x58_) }
+        o59_
+    })
+    let ignored: bool = false
+    for w in rs.seq.windows(slices, 2) {
+        let (lhs, lhs_op, rhs) = (w[0][0], w[0][1], w[1][0])
+        let lhs_nn = match lhs {
+            Item.N(x) => rs.opt.flatten(self_.not_nil(self__cx, x))
+            Item.Op(_, _) => Option<u64>.None
+        }
+        let lhs_receiver = match lhs_nn {
+            .Some(x) => Item.N(x)
+            .None => lhs
+        }
+        let rhs_node = match rhs {
+            Item.N(x) => Option.Some(x)
+            Item.Op(_, _) => Option<u64>.None
+        }
+        let rhs_receiver = self_.find_matching(self__cx, (match rhs_node { .Some(r) => self_.strip_begin(self__cx, r), .None => Option<u64>.None }), Option.Some(lhs_receiver))
+        if !self__cx.cfg.convert_nil && lhs_nn.is_some() { continue }
+        if !self_.offending(self__cx, false, false, Option.Some(lhs_receiver), rhs_node, rhs_receiver) { continue }
+        let (Item.N(lhs), .Some(rhs), .Some(rhs_receiver), Item.N(lhs_receiver)) = (lhs, rhs_node, rhs_receiver, lhs_receiver) else { continue }
+        let (ls, le) = (self__cx.t[lhs].start, self__cx.t[lhs].end)
+        let rem1 = self_.space_right(self__cx, ls, le)
+        let rem2 = match lhs_op {
+            Item.Op(s, e) => self_.space_right(self__cx, s, e)
+            Item.N(x) => {
+                let ty = self_.val(self__cx, x).ty()
+                self_.raise(self__cx, id, Raised { class: "NoMethodError", message: "undefined method `begin_pos' for an instance of RuboCop::AST::${node_class(ty)}" })
+                return
+            }
+        }
+        let range = (ls, self__cx.t[rhs].end)
+        let corrector = if ignored || self_.and_with_rhs_or(self__cx, id) {
+            Result<Option<rn.corrector.Corrector>, rn.corrector.CorrectorError>.Ok(Option<rn.corrector.Corrector>.None)
+        } else {
+            let c = rn.corrector.Corrector.new(self__cx.src.len())
+            let built = rs.run({ () -> Result<(), rn.corrector.CorrectorError> =>
+                (match c.remove(rem1.0, rem1.1) { .Ok(t60_) => t60_, .Err(e_) => return .Err(e_) })
+                (match c.remove(rem2.0, rem2.1) { .Ok(t61_) => t61_, .Err(e_) => return .Err(e_) })
+                let text = self_.source(self__cx, self__cx.t[lhs_receiver].start, self__cx.t[lhs_receiver].end)
+                (match c.replace(self__cx.t[rhs_receiver].start, self__cx.t[rhs_receiver].end, text) { .Ok(t62_) => t62_, .Err(e_) => return .Err(e_) })
+                (match self_.handle_comments(self__cx, mut c, id, rhs) { .Ok(t63_) => t63_, .Err(e_) => return .Err(e_) })
+                self_.add_safe_nav(self__cx, mut c, rhs_receiver, rhs)
+            })
+            (match built { .Ok(_u65_) => Result<Option<rn.corrector.Corrector>, rn.corrector.CorrectorError>.Ok(Option.Some(move c)), .Err(v64_) => Result<Option<rn.corrector.Corrector>, rn.corrector.CorrectorError>.Err(v64_) })
+        }
+        if !self_.report(self__cx, id, range, move corrector) { return }
+        ignored = true
+    }
+}
+
+pub fn node_and_op(node: prism.Node) -> (u64, u64) { lr(rs.opt.unwrap(node.as_and_node()).operator_loc()) }
+
+pub fn source_at(map: Vec<u32>, raw: u64) -> u64 { rs.seq.partition_point(map, { r => (r.to_u64()) < raw }) }
+
+pub fn on_if_is_nil(self__cx: CopCx, self_: Cop, b: Branch) -> bool {
+    match b {
+        Branch.One(x) if (self__cx.t[x].kind == K.Nil) => true
+        _ => false
+    }
+}
+
+pub fn child_lines_lines(self__cx: CopCx, self_: Cop, s: u64, e: u64) -> (u64, u64) { (self_.line(self__cx, s), self_.line(self__cx, e)) }
+
+pub fn child_lines_of(self__cx: CopCx, self_: Cop, x: u64) -> (u64, u64) { child_lines_lines(self__cx, self_, self__cx.t[x].start, self__cx.t[x].end) }
+
+pub fn search_and_inside_begin(v: rn.cops.style_redundant_self_assignment.parser_eq.Val) -> bool {
+    let rn.cops.style_redundant_self_assignment.parser_eq.Val.Node(p) = v else { return false }
+    (p.ty == "begin" && (match rs.seq.first_view(p.children) { .Some(c) => c.ty(), .None => Option<view str>.None }) == Option.Some("and")) || p.children.any({ x49_ => search_and_inside_begin(x49_) })
+}

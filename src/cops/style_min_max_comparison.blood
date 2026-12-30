@@ -1,0 +1,231 @@
+namespace rn.cops.style_min_max_comparison
+
+pub const COP_NAME: str = "Style/MinMaxComparison"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMinMaxComparison), notes: "no own options; 0 diffs: spec corpus (14), 5 repos default (13), src repos with AutoCorrect false/Severity/parser_prism/TargetRubyVersion 2.7+3.4 variants, edge files (CRLF, BOM, ISO-8859-1, heredocs, elsif, unless, nested); autocorrect -a/-A on spec corpus, rails, mastodon, sinatra, edge files and config variants" }
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct MinMaxComparison {
+
+}
+
+@derive(Copy)
+pub struct Configured {
+
+}
+
+pub fn MinMaxComparison.name(self_: MinMaxComparison) -> str from {} { COP_NAME }
+
+pub fn MinMaxComparison.configure(self_: MinMaxComparison, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleMinMaxComparison(Box.new(Configured {})))
+}
+
+pub fn MinMaxComparison.native_autocorrect(self_: MinMaxComparison) -> bool { true }
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let enc = file.source.encoding()
+    let (c, c_cx) = (Checker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: file.config.parser_engine() == "parser_whitequark", stale_heredoc_hash: false, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, offenses: [] }, CheckerCx { source: file.source })
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode]) {
+        let node = nodes.node(id)
+        if node.as_if_node() is .Some(node) {
+            let shape = c.if_shape(c_cx, node)
+            c.on_if(c_cx, move shape)
+        } else if node.as_unless_node() is .Some(node) {
+            let shape = c.unless_shape(c_cx, node)
+            c.on_if(c_cx, move shape)
+        }
+    }
+    c.offenses
+}
+
+/// A Parser branch node: its Parser serialization and byte range.
+pub struct Branch {
+    sexp: Vec<u8>
+    begin: u64
+    end: u64
+}
+
+/// The `if` node being checked, as `on_if` sees it.
+pub struct IfShape {
+    condition: prism.Node
+    /// `if_branch`/`else_branch` after upstream's `unless?` swap.
+    if_branch: Option<Branch>
+    else_branch: Option<Branch>
+    /// Offense range (`node`'s expression).
+    begin: u64
+    end: u64
+    /// For an `elsif`: its keyword and its `else` keyword (`loc.else`).
+    elsif: Option<(u64, u64)>
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+}
+
+pub struct Checker {
+    eq: rn.cops.util.parser_eq.ParserEq
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A body of statements as Parser's branch node.
+pub fn Checker.body(self_: Checker, self__cx: CheckerCx, stmts: Option<prism.StatementsNode>) -> Option<Branch> needs { std.sys.Env } {
+    let stmts = (match stmts { .Some(t0_) => t0_, .None => return .None })
+    let body: Vec<prism.Node> = ({
+        let o2_: Vec<prism.Node> = []
+        for x1_ in stmts.body().iter() { o2_.push(x1_) }
+        o2_
+    })
+    let loc = stmts.location()
+    let sexp = match body {
+        s3_ if s3_.len() == 0 => return .None
+        s4_ if s4_.len() == 1 => {
+            let one = s4_[0]
+            self_.eq.sexp(one)
+        }
+        many => {
+            let out = b"(begin".to_vec()
+            for n in many {
+                out.push(' ')
+                rs.bytes.extend(mut out, self_.eq.sexp(n))
+            }
+            out.push(')')
+            out
+        }
+    }
+    .Some(Branch { sexp, begin: loc.start(), end: loc.end() })
+}
+
+/// The else branch of an `IfNode`: the `else` body or a nested `elsif`.
+pub fn Checker.if_subsequent(self_: Checker, self__cx: CheckerCx, sub: Option<prism.Node>) -> Option<Branch> needs { std.sys.Env } {
+    let sub = (match sub { .Some(t5_) => t5_, .None => return .None })
+    if sub.as_else_node() is .Some(e) { return self_.body(self__cx, e.statements()) }
+    let elsif = (match sub.as_if_node() { .Some(t6_) => t6_, .None => return .None })
+    .Some(Branch { sexp: self_.eq.sexp(sub), begin: elsif.location().start(), end: elsif_end(elsif) })
+}
+
+pub fn Checker.if_shape(self_: Checker, self__cx: CheckerCx, node: prism.IfNode) -> IfShape needs { std.sys.Env } {
+    let keyword = node.if_keyword_loc()
+    let is_elsif = (match keyword { .Some(k) => k.as_slice() == b"elsif", .None => false })
+    let loc = node.location()
+    let begin = match (keyword, is_elsif) {
+        (.Some(k), true) => k.start()
+        _ => loc.start()
+    }
+    let (end, elsif) = if is_elsif {
+        let else_kw = match node.subsequent() {
+            .Some(s) => match s.as_else_node() {
+                .Some(e) => e.else_keyword_loc().start()
+                .None => s.location().start()
+            }
+            .None => u64.MAX
+        }
+        (elsif_end(node), Option.Some((begin, else_kw)))
+    } else { (loc.end(), Option<(u64, u64)>.None) }
+    IfShape { condition: node.predicate(), if_branch: self_.body(self__cx, node.statements()), else_branch: self_.if_subsequent(self__cx, node.subsequent()), begin, end, elsif }
+}
+
+pub fn Checker.unless_shape(self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) -> IfShape needs { std.sys.Env } {
+    let loc = node.location()
+    // rubocop-ast's `if_branch` is the `unless` body; upstream swaps.
+    IfShape { condition: node.predicate(), if_branch: self_.body(self__cx, (match node.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None })), else_branch: self_.body(self__cx, node.statements()), begin: loc.start(), end: loc.end(), elsif: Option<(u64, u64)>.None }
+}
+
+/// `on_if`.
+pub fn Checker.on_if(mut self_: Checker, self__cx: CheckerCx, move shape: IfShape) needs { std.sys.Env } {
+    let .Some((operator, lhs, rhs)) = comparison_condition(shape.condition) else { return }
+    let lhs_sexp = self_.eq.sexp(lhs)
+    let rhs_sexp = self_.eq.sexp(rhs)
+    let .Some(preferred) = preferred_method(operator, lhs_sexp, rhs_sexp, shape.if_branch, shape.else_branch) else { return }
+    let src = self__cx.source
+    let (l, r) = (lhs.location(), rhs.location())
+    let (lb, le) = (l.start(), l.end())
+    let (rb, re) = (r.start(), r.end())
+    let message = "Use `[${src.text(lb, le)}, ${src.text(rb, re)}].${preferred}` instead."
+    let replacement = b"[".to_vec()
+    src.buffer_bytes(lb, le, mut replacement)
+    rs.bytes.extend(mut replacement, b", ")
+    src.buffer_bytes(rb, re, mut replacement)
+    rs.bytes.extend(mut replacement, b"].")
+    rs.bytes.extend(mut replacement, preferred)
+    // `autocorrect`.
+    let edits: Vec<rn.offense.Edit> = match (shape.elsif, shape.else_branch) {
+        (.Some((keyword, else_kw)), .Some(else_branch)) => [(edit(keyword, else_kw, [])), (edit(else_branch.begin, else_branch.end, move replacement))]
+        _ => [(edit(shape.begin, shape.end, move replacement))]
+    }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, shape.begin, shape.end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+}
+
+pub fn edit(begin: u64, end: u64, move replacement: Vec<u8>) -> rn.offense.Edit {
+    rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
+}
+
+/// Parser's expression end for an `elsif` (`condition_map` without an
+/// `end` token): its else branch, else `else`, else its body, else `then`,
+/// else its condition.
+pub fn elsif_end(node: prism.IfNode) -> u64 {
+    match node.subsequent() {
+        .Some(s) => {
+            if s.as_else_node() is .Some(e) {
+                match e.statements() {
+                    .Some(st) => st.location().end()
+                    .None => e.else_keyword_loc().end()
+                }
+            } else if s.as_if_node() is .Some(i) { elsif_end(i) } else { s.location().end() }
+        }
+        .None => match (node.statements(), node.then_keyword_loc()) {
+            (.Some(st), _) => st.location().end()
+            (.None, .Some(t)) => t.end()
+            (.None, .None) => node.predicate().location().end()
+        }
+    }
+}
+
+/// `comparison_condition`: `(send $_ $COMPARISON_OPERATORS $_)`, bare or as
+/// the only child of a `begin`. Returns the operator, lhs and rhs.
+pub fn comparison_condition(move cond: prism.Node) -> Option<(str, prism.Node, prism.Node)> {
+    if cond.as_parentheses_node() is .Some(p) {
+        let body = (match p.body() { .Some(t7_) => t7_, .None => return .None })
+        let inner = match body.as_statements_node() {
+            .Some(s) => {
+                let list = s.body()
+                if list.len() != 1 { return .None }
+                (match list.first() { .Some(t8_) => t8_, .None => return .None })
+            }
+            .None => body
+        }
+        return comparison_send(inner)
+    }
+    comparison_send(cond)
+}
+
+pub fn comparison_send(move node: prism.Node) -> Option<(str, prism.Node, prism.Node)> {
+    let call = (match node.as_call_node() { .Some(t9_) => t9_, .None => return .None })
+    if call.is_safe_navigation() || rn.cops.util.shapes.literal_block(call).is_some() { return .None }
+    let operator = match call.name().as_slice() {
+        k10_ if k10_ == b">" => ">".clone()
+        k11_ if k11_ == b">=" => ">=".clone()
+        k12_ if k12_ == b"<" => "<".clone()
+        k13_ if k13_ == b"<=" => "<=".clone()
+        _ => return .None
+    }
+    let lhs = (match call.receiver() { .Some(t14_) => t14_, .None => return .None })
+    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+    if args.len() != 1 { return .None }
+    let rhs = (match args.try_pop() { .Some(t17_) => t17_, .None => return .None })
+    .Some((operator, lhs, rhs))
+}
+
+/// `preferred_method`.
+pub fn preferred_method(operator: str, lhs: [u8], rhs: [u8], if_branch: Option<Branch>, else_branch: Option<Branch>) -> Option<str> {
+    let greater = match operator {
+        ">" | ">=" => true
+        _ => false
+    }
+    if preferred_method_eq(lhs, if_branch) && preferred_method_eq(rhs, else_branch) { .Some((if greater { "max" } else { "min" }).clone()) } else if preferred_method_eq(lhs, else_branch) && preferred_method_eq(rhs, if_branch) { .Some((if greater { "min" } else { "max" }).clone()) } else { .None }
+}
+
+pub fn preferred_method_eq(side: [u8], branch: Option<Branch>) -> bool { (match branch { .Some(b) => b.sexp == side, .None => false }) }

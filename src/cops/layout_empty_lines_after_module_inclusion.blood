@@ -1,0 +1,599 @@
+namespace rn.cops.layout_empty_lines_after_module_inclusion
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutEmptyLinesAfterModuleInclusion), status: rn.cops.Status.Verified, notes: "0 diffs incl. -a/-A corrections: spec corpus (27 offenses), 5 default repos (255), an `Enabled: true` variant and 41 edge-case files (83; CRLF, BOM, heredocs, directives, odd Parser parents, upstream's `NoMethodError`s)" }
+
+pub const COP_NAME: str = "Layout/EmptyLinesAfterModuleInclusion"
+
+pub const MSG: str = "Add an empty line after module inclusion."
+
+/// `MODULE_INCLUSION_METHODS`.
+pub const METHODS: [[u8]; 3] = [b"include", b"extend", b"prepend"]
+
+@derive(Copy)
+pub struct EmptyLinesAfterModuleInclusion {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn EmptyLinesAfterModuleInclusion.name(self_: EmptyLinesAfterModuleInclusion) -> str from {} { COP_NAME }
+
+pub fn EmptyLinesAfterModuleInclusion.configure(self_: EmptyLinesAfterModuleInclusion, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.LayoutEmptyLinesAfterModuleInclusionCfg(Box.new(Cfg {})))
+}
+
+pub fn EmptyLinesAfterModuleInclusion.native_autocorrect(self_: EmptyLinesAfterModuleInclusion) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer } {
+    let src = file.source.raw
+    // A file without these words has no candidate.
+    if !({
+        let o1_ = false
+        for x0_ in METHODS {
+            let m = x0_
+            if (({
+                let o3_ = false
+                for x2_ in rs.bytes.windows(src, m.len()) {
+                    let w = x2_
+                    if (w == m) {
+                        o3_ = true
+                        break
+                    }
+                }
+                o3_
+            })) {
+                o1_ = true
+                break
+            }
+        }
+        o1_
+    }) { return Vec.new() }
+    let (walker, walker_cx) = (Walker { heredocs: Option<Map<u64, u64>>.None, comments: Option<Vec<rn.directives.comments.Comment>>.None, offenses: Vec.new() }, WalkerCx { file, src: file.source })
+    let nodes = file.nodes()
+    for (id, call) in nodes.calls() { walker.on_send(walker_cx, nodes, id, call) }
+    walker.offenses
+}
+
+/// An ancestor of the node being visited, as the old walk's stack held
+/// them: `StatementsNode` and `ArgumentsNode` were pushed by their own
+/// `visit_*` (the generated visitor often calls those directly), and when
+/// `visit` entered them too, a `Transparent` frame was pushed under them;
+/// any other node was pushed when entered through `visit` ([`frames`]).
+@derive(Copy)
+pub enum Frame {
+    Node(prism.Node)
+    /// A `StatementsNode`.
+    Stmts(prism.Node)
+    /// An `ArgumentsNode`.
+    Args(prism.Node)
+    Transparent
+}
+
+/// The Parser `right_sibling` of the call, as `require_empty_line?` sees it.
+@derive(Copy)
+pub enum Next {
+    /// No sibling (or `next_line_node` returned early): no offense.
+    Nil
+    /// A node: an offense unless it is an inclusion `send`.
+    Node(prism.Node)
+    /// A Parser node that cannot be a `send` (a `begin`, `when`, pattern,
+    /// `block_pass`, ...): an offense.
+    NonSend
+    /// The method name of a `csend` whose receiver is the call: upstream
+    /// raises `NoMethodError` (`Symbol#send_type?`).
+    Symbol
+}
+
+/// Where the call sits in its Parser parent.
+pub enum Role {
+    /// The Parser parent is `nil` (the program's lone statement): upstream
+    /// raises on `node.parent.type?` once it gets that far.
+    ParentNil
+    Sibling(Next)
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+    src: view rn.source.SourceFile
+}
+
+pub struct Walker {
+    /// `heredoc_end_lines`, 0-based, built on first use.
+    heredocs: Option<Map<u64, u64>>
+    /// `processed_source.comments`, built on first use.
+    comments: Option<Vec<rn.directives.comments.Comment>>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Whether `a` and `b` are the same node (same range; the wrappers sharing
+/// a range are never compared).
+pub fn same(a: prism.Node, b: prism.Node) -> bool {
+    let (la, lb) = (a.location(), b.location())
+    la.start().to_u32() == lb.start().to_u32() && la.end().to_u32() == lb.end().to_u32()
+}
+
+/// The Parser node a body (`StatementsNode`) becomes, as a sibling: none,
+/// the lone statement, or a `begin`.
+pub fn body_next(stmts: Option<prism.StatementsNode>) -> Next {
+    let .Some(stmts) = stmts else { return Next.Nil }
+    let body = stmts.body()
+    match body.len() {
+        0 => Next.Nil
+        1 => (match body.first() { .Some(x4_) => Next.Node(x4_), .None => Next.Nil })
+        _ => Next.NonSend
+    }
+}
+
+/// The Parser body of a `class`/`sclass` as a sibling: a Prism
+/// `BeginNode` body (with `rescue`/`ensure`) is a Parser `rescue`/`ensure`.
+pub fn class_body_next(body: Option<prism.Node>) -> Next {
+    match body {
+        .None => Next.Nil
+        .Some(k5_) if k5_.kind() == prism.Kind.StatementsNode => body_next((match body { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }))
+        .Some(_) => Next.NonSend
+    }
+}
+
+/// The child after `node` in a Parser node whose children are `items`
+/// followed by `tail` (a `block_pass`, say).
+pub fn next_in(move items: Vec<prism.Node>, node: prism.Node, move tail: Next) -> Next {
+    for i in 0..items.len() {
+        if same(items[i], node) {
+            return if i + 1 < items.len() { .Node(items[i + 1]) } else { tail }
+        }
+    }
+    .Nil
+}
+
+/// A Parser `block_pass` after the arguments.
+pub fn block_pass_tail(block: Option<prism.Node>) -> Next {
+    match block {
+        .Some(b) if b.as_block_argument_node().is_some() => Next.NonSend
+        _ => Next.Nil
+    }
+}
+
+/// `on_send`.
+pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode) needs { rn.cops.Report, rn.tokens.lex.Lexer } {
+    if call.receiver().is_some() || call.is_safe_navigation() || !rs.seq.contains(METHODS, call.name().as_slice()) || !rn.cops.util.shapes.has_parser_args(call) { return }
+    // `node.parent&.type?(:send, :any_block, :array)`: a literal block
+    // makes the call the `send` of a Parser `block`.
+    if rn.cops.util.shapes.literal_block(call).is_some() { return }
+    let node = call.as_node()
+    let .Some(role) = self_.role(self__cx, nodes, id, node) else { return }
+    let (begin, end) = rn.cops.util.shapes.send_range(call)
+    let last = self_.last_line_with_heredocs(self__cx, rn.cops.util.line0(self__cx.src, end))
+    if self_.next_line_empty_or_enable_directive_comment(self__cx, last) { return }
+    // `next_line_node(node)` and `require_empty_line?`.
+    let next = match role {
+        Role.ParentNil => return self_.error(self__cx, begin, "undefined method `type?' for nil")
+        Role.Sibling(next) => next
+    }
+    let offense = match next {
+        Next.Nil => false
+        Next.NonSend => true
+        Next.Node(n) => !allowed_method(n)
+        Next.Symbol => {
+            return self_.error(self__cx, begin, "undefined method `send_type?' for an instance of Symbol")
+        }
+    }
+    if !offense { return }
+    let corrector = self_.autocorrect(self__cx, last)
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, correctable: true, corrector, ..rn.offense.Offense.default() })
+}
+
+/// The call's Parser parent and right sibling, rebuilt from the Prism
+/// ancestors (the call is the top frame). `None` when upstream returns
+/// before looking (`send`, `any_block` or `array` parent).
+pub fn Walker.role(self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex, id: u32, node: prism.Node) -> Option<Role> from { nodes, node } {
+    // The stack below the call's own frame (there when it was entered).
+    let skip: u64 = if nodes.entered(id) { 0 } else { 1 }
+    let parent: Option<Frame> = .None
+    let grand: Option<Frame> = .None
+    for f in frames(nodes, id) {
+        if skip > 0 {
+            skip -= 1
+            continue
+        }
+        if f is .Transparent { continue }
+        if parent.is_none() {
+            parent = .Some(f)
+        } else {
+            grand = .Some(f)
+            break
+        }
+    }
+    let .Some(parent) = parent else { return .None }
+    .Some(Role.Sibling(match parent {
+        Frame.Stmts(s) => {
+            let body = (match s.as_statements_node() { .Some(t16_) => t16_, .None => return .None }).body()
+            if body.len() >= 2 {
+                // A Parser `begin`/`kwbegin`: the next statement.
+                next_in(body.iter(), node, Next.Nil)
+            } else {
+                match grand {
+                    .Some(Frame.Node(k17_)) if k17_.kind() == prism.Kind.ProgramNode => { return .Some(Role.ParentNil) }
+                    .Some(Frame.Node(k18_)) if (k18_.kind() == prism.Kind.BlockNode || k18_.kind() == prism.Kind.LambdaNode) => { return .None }
+                    _ => Next.Nil
+                }
+            }
+        }
+        Frame.Args(a) => match grand {
+            .Some(Frame.Node(k19_)) if k19_.kind() == prism.Kind.CallNode => {
+                let .Some(Frame.Node(g)) = grand else { return .None }
+                let g = (match g.as_call_node() { .Some(t20_) => t20_, .None => return .None })
+                if !g.is_safe_navigation() { return .None }
+                next_in((match a.as_arguments_node() { .Some(t21_) => t21_, .None => return .None }).arguments().iter(), node, block_pass_tail(g.block()))
+            }
+            .Some(Frame.Node(k22_)) if k22_.kind() == prism.Kind.SuperNode => {
+                let .Some(Frame.Node(g)) = grand else { return .None }
+                let tail = block_pass_tail((match g.as_super_node() { .Some(t23_) => t23_, .None => return .None }).block())
+                next_in((match a.as_arguments_node() { .Some(t24_) => t24_, .None => return .None }).arguments().iter(), node, move tail)
+            }
+            .Some(Frame.Node(k25_)) if (k25_.kind() == prism.Kind.YieldNode || k25_.kind() == prism.Kind.ReturnNode || k25_.kind() == prism.Kind.NextNode || k25_.kind() == prism.Kind.BreakNode) => next_in((match a.as_arguments_node() { .Some(t26_) => t26_, .None => return .None }).arguments().iter(), node, Next.Nil)
+            _ => return .None
+        }
+        Frame.Node(parens) if parens.kind() == prism.Kind.ParenthesesNode && (match def_receiver(grand) { .Some(r) => same(r, parens), .None => false }) => { Next.Symbol }
+        Frame.Node(p) => (match self_.direct_child_next(self__cx, p, node) { .Some(t27_) => t27_, .None => return .None })
+        Frame.Transparent => return .None
+    }))
+}
+
+/// The right sibling of `node`, a direct child of the Prism node `p`.
+pub fn Walker.direct_child_next(self_: Walker, self__cx: WalkerCx, p: prism.Node, node: prism.Node) -> Option<Next> {
+    .Some(match p {
+        k28_ if k28_.kind() == prism.Kind.CallNode => {
+            if !(match p.as_call_node() { .Some(t29_) => t29_, .None => return .None }).is_safe_navigation() { return .None }
+            Next.Symbol
+        }
+        k30_ if k30_.kind() == prism.Kind.CallOperatorWriteNode => {
+            let w = (match p.as_call_operator_write_node() { .Some(t31_) => t31_, .None => return .None })
+            (match receiver_next(direct_child_next_is(node, w.receiver()), w.is_safe_navigation()) { .Some(t32_) => t32_, .None => return .None })
+        }
+        k33_ if k33_.kind() == prism.Kind.CallOrWriteNode => {
+            let w = (match p.as_call_or_write_node() { .Some(t34_) => t34_, .None => return .None })
+            (match receiver_next(direct_child_next_is(node, w.receiver()), w.is_safe_navigation()) { .Some(t35_) => t35_, .None => return .None })
+        }
+        k36_ if k36_.kind() == prism.Kind.CallAndWriteNode => {
+            let w = (match p.as_call_and_write_node() { .Some(t37_) => t37_, .None => return .None })
+            (match receiver_next(direct_child_next_is(node, w.receiver()), w.is_safe_navigation()) { .Some(t38_) => t38_, .None => return .None })
+        }
+        k39_ if k39_.kind() == prism.Kind.CallTargetNode => {
+            let w = (match p.as_call_target_node() { .Some(t40_) => t40_, .None => return .None })
+            (match receiver_next(true, w.is_safe_navigation()) { .Some(t41_) => t41_, .None => return .None })
+        }
+        k42_ if k42_.kind() == prism.Kind.AssocNode => {
+            let a = (match p.as_assoc_node() { .Some(t43_) => t43_, .None => return .None })
+            if direct_child_next_is(node, Option.Some(a.key())) { Next.Node(a.value()) } else { Next.Nil }
+        }
+        k44_ if k44_.kind() == prism.Kind.WhileNode => {
+            let w = (match p.as_while_node() { .Some(t45_) => t45_, .None => return .None })
+            if !direct_child_next_is(node, Option.Some(w.predicate())) { return .Some(Next.Nil) }
+            body_next(w.statements())
+        }
+        k46_ if k46_.kind() == prism.Kind.UntilNode => {
+            let w = (match p.as_until_node() { .Some(t47_) => t47_, .None => return .None })
+            if !direct_child_next_is(node, Option.Some(w.predicate())) { return .Some(Next.Nil) }
+            body_next(w.statements())
+        }
+        k48_ if k48_.kind() == prism.Kind.ForNode => {
+            let f = (match p.as_for_node() { .Some(t49_) => t49_, .None => return .None })
+            if !direct_child_next_is(node, Option.Some(f.collection())) { return .Some(Next.Nil) }
+            body_next(f.statements())
+        }
+        k50_ if k50_.kind() == prism.Kind.CaseNode => {
+            if !direct_child_next_is(node, (match p.as_case_node() { .Some(t51_) => t51_, .None => return .None }).predicate()) { return .Some(Next.Nil) }
+            Next.NonSend
+        }
+        k52_ if k52_.kind() == prism.Kind.CaseMatchNode => {
+            if !direct_child_next_is(node, (match p.as_case_match_node() { .Some(t53_) => t53_, .None => return .None }).predicate()) { return .Some(Next.Nil) }
+            Next.NonSend
+        }
+        k54_ if k54_.kind() == prism.Kind.WhenNode => {
+            let w = (match p.as_when_node() { .Some(t55_) => t55_, .None => return .None })
+            next_in(w.conditions().iter(), node, body_next(w.statements()))
+        }
+        k56_ if k56_.kind() == prism.Kind.RangeNode => {
+            let r = (match p.as_range_node() { .Some(t57_) => t57_, .None => return .None })
+            if !direct_child_next_is(node, r.left()) { return .Some(Next.Nil) }
+            (match r.right() { .Some(x58_) => Next.Node(x58_), .None => Next.Nil })
+        }
+        k59_ if k59_.kind() == prism.Kind.FlipFlopNode => {
+            let r = (match p.as_flip_flop_node() { .Some(t60_) => t60_, .None => return .None })
+            if !direct_child_next_is(node, r.left()) { return .Some(Next.Nil) }
+            (match r.right() { .Some(x61_) => Next.Node(x61_), .None => Next.Nil })
+        }
+        k62_ if k62_.kind() == prism.Kind.MatchRequiredNode => {
+            if !direct_child_next_is(node, Option.Some((match p.as_match_required_node() { .Some(t63_) => t63_, .None => return .None }).value())) { return .Some(Next.Nil) }
+            Next.NonSend
+        }
+        k64_ if k64_.kind() == prism.Kind.MatchPredicateNode => {
+            if !direct_child_next_is(node, Option.Some((match p.as_match_predicate_node() { .Some(t65_) => t65_, .None => return .None }).value())) { return .Some(Next.Nil) }
+            Next.NonSend
+        }
+        k66_ if k66_.kind() == prism.Kind.ClassNode => {
+            let c = (match p.as_class_node() { .Some(t67_) => t67_, .None => return .None })
+            if !direct_child_next_is(node, c.superclass()) { return .Some(Next.Nil) }
+            class_body_next(c.body())
+        }
+        k68_ if k68_.kind() == prism.Kind.SingletonClassNode => {
+            let s = (match p.as_singleton_class_node() { .Some(t69_) => t69_, .None => return .None })
+            if !direct_child_next_is(node, Option.Some(s.expression())) { return .Some(Next.Nil) }
+            class_body_next(s.body())
+        }
+        k70_ if k70_.kind() == prism.Kind.ConstantPathNode => {
+            if !direct_child_next_is(node, (match p.as_constant_path_node() { .Some(t71_) => t71_, .None => return .None }).parent()) { return .Some(Next.Nil) }
+            Next.Symbol
+        }
+        k72_ if k72_.kind() == prism.Kind.ConstantPathTargetNode => {
+            if !direct_child_next_is(node, (match p.as_constant_path_target_node() { .Some(t73_) => t73_, .None => return .None }).parent()) { return .Some(Next.Nil) }
+            Next.Symbol
+        }
+        k74_ if k74_.kind() == prism.Kind.ConstantPathWriteNode => {
+            const_target_next(direct_child_next_is(node, (match p.as_constant_path_write_node() { .Some(t75_) => t75_, .None => return .None }).target().parent()))
+        }
+        k76_ if k76_.kind() == prism.Kind.ConstantPathOperatorWriteNode => const_target_next(direct_child_next_is(node, (match p.as_constant_path_operator_write_node() { .Some(t77_) => t77_, .None => return .None }).target().parent()))
+        k78_ if k78_.kind() == prism.Kind.ConstantPathOrWriteNode => {
+            const_target_next(direct_child_next_is(node, (match p.as_constant_path_or_write_node() { .Some(t79_) => t79_, .None => return .None }).target().parent()))
+        }
+        k80_ if k80_.kind() == prism.Kind.ConstantPathAndWriteNode => {
+            const_target_next(direct_child_next_is(node, (match p.as_constant_path_and_write_node() { .Some(t81_) => t81_, .None => return .None }).target().parent()))
+        }
+        k82_ if k82_.kind() == prism.Kind.DefNode => {
+            if !direct_child_next_is(node, (match p.as_def_node() { .Some(t83_) => t83_, .None => return .None }).receiver()) { return .Some(Next.Nil) }
+            Next.Symbol
+        }
+        _ => Next.Nil
+    })
+}
+
+/// `last_line_with_heredocs`, 0-based.
+pub fn Walker.last_line_with_heredocs(mut self_: Walker, self__cx: WalkerCx, last: u64) -> u64 {
+    if self_.heredocs.is_none() { self_.heredocs = .Some(({
+        let (v, v_cx) = (HeredocLines { lines: Map.new() }, HeredocLinesCx { src: self__cx.src })
+        if ({
+            let o85_ = false
+            for x84_ in rs.bytes.windows(self__cx.file.source.raw, 2) {
+                let w = x84_
+                if (w == b"<<") {
+                    o85_ = true
+                    break
+                }
+            }
+            o85_
+        }) { v.visit(v_cx, self__cx.file.parse.node()) }
+        v.lines
+    })) }
+    (match rs.opt.lend(self_.heredocs).get_cloned(last) { .Some(e) => std.num.max(e, last), .None => last })
+}
+
+/// `next_line_empty_or_enable_directive_comment?(line)`; `last` is the
+/// 0-based last line, so `last + 1` is the next line.
+pub fn Walker.next_line_empty_or_enable_directive_comment(mut self_: Walker, self__cx: WalkerCx, last: u64) -> bool needs { rn.tokens.lex.Lexer } {
+    self_.line_empty(self__cx, last + 1) || (self_.enable_directive_comment(self__cx, last + 1).is_some() && self_.line_empty(self__cx, last + 2))
+}
+
+/// `enable_directive_comment?` for the 0-based `line`: the comment
+/// starting there when it is an enable directive.
+pub fn Walker.enable_directive_comment(mut self_: Walker, self__cx: WalkerCx, line: u64) -> Option<rn.directives.comments.Comment> {
+    let src = self__cx.src
+    if self_.comments.is_none() { self_.comments = .Some(rn.directives.comments.comments(self__cx.file.parse)) }
+    let idx = src.line_index()
+    let .Some(comments) = self_.comments else { return .None }
+    let i = rs.seq.partition_point(comments.view_of(), { c => idx.line_of(c.begin) < line })
+    if i >= comments.len() || idx.line_of(comments[i].begin) != line { return .None }
+    let c = comments[i]
+    let text = std.bytes.of_str(src.text(c.begin, c.end))
+    if rn.directives.directive.DirectiveComment.new(.Some(c), move text, line.to_i64() + 1).enabled() { .Some(c) } else { .None }
+}
+
+/// `line_empty?`: `processed_source[line]` (the 0-based `line`) is
+/// missing or blank.
+pub fn Walker.line_empty(self_: Walker, self__cx: WalkerCx, line: u64) -> bool needs { rn.tokens.lex.Lexer } {
+    (match self_.line(self__cx, line) { .Some(l) => blank(l), .None => true })
+}
+
+/// `processed_source[ix]`: `Buffer#source_lines`, cut at the first
+/// `__END__` line after the last token's line.
+pub fn Walker.line(self_: Walker, self__cx: WalkerCx, ix: u64) -> Option<Vec<u8>> needs { rn.tokens.lex.Lexer } {
+    if ix >= self__cx.src.line_count() { return .None }
+    let line = self__cx.src.line_bytes(ix)
+    if line == b"__END__" {
+        let tokens = self__cx.file.tokens()
+        if rs.seq.last_view(tokens.as_slice()) is .Some(last) && ix >= tokens.line(last) { return .None }
+    }
+    .Some(move line)
+}
+
+/// `autocorrect`: `insert_after` the last line's range, or the enable
+/// directive comment on the next line.
+pub fn Walker.autocorrect(mut self_: Walker, self__cx: WalkerCx, last: u64) -> Option<rn.corrector.Corrector> {
+    let raw = self__cx.src.raw
+    let at = match self_.enable_directive_comment(self__cx, last + 1) {
+        .Some(c) => c.end
+        .None => rn.cops.util.line_end_of(raw, self__cx.src.line_index().line_start(last))
+    }
+    let corrector = rn.corrector.Corrector.new(raw.len())
+    (match rs.res.ok(corrector.insert_after(at, at, "\n")) { .Some(t88_) => t88_, .None => return .None })
+    .Some(move corrector)
+}
+
+/// An upstream `NoMethodError` raised in `on_send` for the call at
+/// `begin`.
+pub fn Walker.error(self_: Walker, self__cx: WalkerCx, begin: u64, message: str) needs { rn.cops.Report } {
+    self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(self__cx.src, begin) + 1), column: Option.Some(rn.cops.util.column(self__cx.src, begin)), class: "NoMethodError", message: message.clone() })
+}
+
+/// The next child of a Parser `send`/`csend` holding the call as receiver
+/// (`op_asgn`/`or_asgn`/`and_asgn` targets, `mlhs` setters): `None` for a
+/// `send` (upstream returns early), the method name for a `csend`, `Nil`
+/// when the call is the assigned value.
+pub fn receiver_next(is_receiver: bool, safe_nav: bool) -> Option<Next> {
+    match (is_receiver, safe_nav) {
+        (false, _) => .Some(Next.Nil)
+        (true, false) => .None
+        (true, true) => .Some(Next.Symbol)
+    }
+}
+
+/// The receiver of a `def` frame (`def recv.name`).
+pub fn def_receiver(frame: Option<Frame>) -> Option<prism.Node> {
+    match (match frame { .Some(t90_) => t90_, .None => return .None }) {
+        Frame.Node(d) => (match d.as_def_node() { .Some(t89_) => t89_, .None => return .None }).receiver()
+        _ => .None
+    }
+}
+
+/// The sibling of a call in a constant-path assignment: the constant's
+/// name (a Symbol) when the call is its scope, else none (the value).
+pub fn const_target_next(is_scope: bool) -> Next { if is_scope { Next.Symbol } else { Next.Nil } }
+
+/// `allowed_method?`: looking through a modifier `if`/`unless`/`while`/
+/// `until` (its body), a Parser `send` of an inclusion method.
+pub fn allowed_method(node: prism.Node) -> bool {
+    let body = match node {
+        k91_ if k91_.kind() == prism.Kind.IfNode => (match node.as_if_node() { .Some(n) => ({
+            rs.opt.flatten((if (n.if_keyword_loc().is_some() && n.end_keyword_loc().is_none()) { Option.Some(n.statements()) } else { Option<Option<prism.StatementsNode>>.None }))
+        }), .None => Option<prism.StatementsNode>.None })
+        k92_ if k92_.kind() == prism.Kind.UnlessNode => (match node.as_unless_node() { .Some(n) => ({
+            rs.opt.flatten((if n.end_keyword_loc().is_none() { Option.Some(n.statements()) } else { Option<Option<prism.StatementsNode>>.None }))
+        }), .None => Option<prism.StatementsNode>.None })
+        k93_ if k93_.kind() == prism.Kind.WhileNode => (match node.as_while_node() { .Some(n) => ({
+            rs.opt.flatten((if n.end_keyword_loc().is_none() { Option.Some(n.statements()) } else { Option<Option<prism.StatementsNode>>.None }))
+        }), .None => Option<prism.StatementsNode>.None })
+        k94_ if k94_.kind() == prism.Kind.UntilNode => (match node.as_until_node() { .Some(n) => ({
+            rs.opt.flatten((if n.end_keyword_loc().is_none() { Option.Some(n.statements()) } else { Option<Option<prism.StatementsNode>>.None }))
+        }), .None => Option<prism.StatementsNode>.None })
+        _ => Option<prism.StatementsNode>.None
+    }
+    let call = match body {
+        .Some(stmts) => match body_next(Option.Some(stmts)) {
+            Next.Node(n) => n.as_call_node()
+            _ => return false
+        }
+        .None => node.as_call_node()
+    }
+    // `node.send_type?`: no `&.`, no literal block.
+    (match call { .Some(c) => ({
+        !c.is_safe_navigation() && rn.cops.util.shapes.literal_block(c).is_none() && rs.seq.contains(METHODS, c.name().as_slice())
+    }), .None => false })
+}
+
+/// `blank?`: only ASCII whitespace and NUL (`lstrip.empty?`).
+pub fn blank(line: [u8]) -> bool {
+    ({
+        let o96_ = true
+        for x95_ in line {
+            let b = x95_
+            if !(match b {
+                '\0' | '\t' | '\n' | 0x0b | 0x0c | '\r' | ' ' => true
+                _ => false
+            }) {
+                o96_ = false
+                break
+            }
+        }
+        o96_
+    })
+}
+
+/// The old walk's stack frames for the ancestors of node `id`, innermost
+/// first.
+pub fn frames(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    for a in nodes.ancestors(id) {
+        let n = nodes.node(a)
+        let entered = nodes.entered(a)
+        let under = false
+        match n.kind() {
+            .StatementsNode => {
+                out.push(Frame.Stmts(n))
+                under = entered
+            }
+            .ArgumentsNode => {
+                out.push(Frame.Args(n))
+                under = entered
+            }
+            _ => { if entered { out.push(Frame.Node(n)) } }
+        }
+        if under { out.push(Frame.Transparent) }
+    }
+    move out
+}
+
+/// A copy of a Prism node handle (Prism nodes are pointers into the parse
+/// result without `Drop`, but not `Clone`).
+pub fn dup(n: prism.Node) -> prism.Node {
+    // SAFETY: `Node` holds raw pointers and a `PhantomData` tied to the parse
+    // result's lifetime and has no `Drop`; a bitwise copy is another handle.
+    ({ n })
+}
+
+/// What [HeredocLines] reads but never changes.
+@derive(Copy)
+pub struct HeredocLinesCx {
+    src: view rn.source.SourceFile
+}
+
+/// `heredoc_end_lines`: for each line a heredoc opens on (0-based), the
+/// last line of the heredocs opening there.
+pub struct HeredocLines {
+    lines: Map<u64, u64>
+}
+
+pub fn HeredocLines.add(mut self_: HeredocLines, self__cx: HeredocLinesCx, opening: Option<prism.Location>, closing: Option<prism.Location>) {
+    let (.Some(o), .Some(c)) = (opening, closing) else { return }
+    if !o.as_slice().starts_with(b"<<") { return }
+    let first = rn.cops.util.line0(self__cx.src, o.start())
+    let end = rn.cops.util.line0(self__cx.src, c.start())
+    let last = match self_.lines.get_cloned(first) { .Some(e) => std.num.max(e, end), .None => end }
+    let _ = self_.lines.insert(first, last)
+}
+
+/// Visits a node, with the enter and leave hooks.
+pub fn HeredocLines.visit(mut self_: HeredocLines, self__cx: HeredocLinesCx, node: prism.Node) {
+    self_.visit_direct(self__cx, node)
+}
+
+pub fn HeredocLines.visit_direct(mut self_: HeredocLines, self__cx: HeredocLinesCx, node: prism.Node) {
+    match node.kind() {
+        .StringNode => self_.visit_string_node(self__cx, rs.opt.unwrap(node.as_string_node()))
+        .XStringNode => self_.visit_x_string_node(self__cx, rs.opt.unwrap(node.as_x_string_node()))
+        .InterpolatedStringNode => self_.visit_interpolated_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_string_node()))
+        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_x_string_node()))
+        _ => self_.visit_below(self__cx, node)
+    }
+}
+
+pub fn HeredocLines.visit_below(mut self_: HeredocLines, self__cx: HeredocLinesCx, node: prism.Node) {
+    let at = node.index() + 1
+    let end = node.end()
+    while at < end {
+        let child = node.t.at(at)
+        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
+        at = child.end()
+    }
+}
+
+pub fn HeredocLines.visit_string_node(mut self_: HeredocLines, self__cx: HeredocLinesCx, node: prism.StringNode) { self_.add(self__cx, node.opening_loc(), node.closing_loc()) }
+
+pub fn HeredocLines.visit_x_string_node(mut self_: HeredocLines, self__cx: HeredocLinesCx, node: prism.XStringNode) {
+    self_.add(self__cx, Option.Some(node.opening_loc()), Option.Some(node.closing_loc()))
+}
+
+pub fn HeredocLines.visit_interpolated_string_node(mut self_: HeredocLines, self__cx: HeredocLinesCx, node: prism.InterpolatedStringNode) {
+    self_.add(self__cx, node.opening_loc(), node.closing_loc())
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn HeredocLines.visit_interpolated_x_string_node(mut self_: HeredocLines, self__cx: HeredocLinesCx, node: prism.InterpolatedXStringNode) {
+    self_.add(self__cx, Option.Some(node.opening_loc()), Option.Some(node.closing_loc()))
+    self_.visit_below(self__cx, node.as_node())
+}
+
+pub fn direct_child_next_is(node: prism.Node, n: Option<prism.Node>) -> bool { (match n { .Some(n) => same(n, node), .None => false }) }

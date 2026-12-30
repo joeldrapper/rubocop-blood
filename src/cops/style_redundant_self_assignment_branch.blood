@@ -1,0 +1,229 @@
+namespace rn.cops.style_redundant_self_assignment_branch
+
+pub const COP_NAME: str = "Style/RedundantSelfAssignmentBranch"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantSelfAssignmentBranch), status: rn.cops.Status.Verified, notes: "0 diffs (no options): copdiff 67/67, difftest repos+specs, -a/-A repos+mini, Enabled: true without --only; edge file (all statement?/parent positions, unless, elsif, (), heredoc/xstr, CRLF, multibyte, &., numblock/itblock) at 2.7/3.3/3.4, parser_prism and parser_whitequark; `unless` correction inverts the condition as upstream does" }
+
+pub const MSG: str = "Remove the self-assignment branch."
+
+/// The native-cop hook ([`NativeCop`]).
+@derive(Copy)
+pub struct RedundantSelfAssignmentBranch {
+
+}
+
+pub fn RedundantSelfAssignmentBranch.name(self_: RedundantSelfAssignmentBranch) -> str from {} { COP_NAME }
+
+pub fn RedundantSelfAssignmentBranch.configure(self_: RedundantSelfAssignmentBranch, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // No parameters. `safe_autocorrect?`: `Safe` and `SafeAutoCorrect`.
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantSelfAssignmentBranch(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+}
+
+pub fn RedundantSelfAssignmentBranch.native_autocorrect(self_: RedundantSelfAssignmentBranch) -> bool { true }
+
+@derive(Copy)
+pub struct Configured {
+    safe: bool
+}
+
+pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses = check(file.source, file.nodes())
+    for o in mut offenses { o.correction_safe = self_.safe }
+    offenses
+}
+
+/// Runs the cop over one parsed file.
+pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { buffer: rs.Once {}, statements: Set.new(), offenses: [] }, CheckerCx { source, src: source.raw })
+    // Every container marks its statements before they are reached.
+    for id in nodes.ids_of_any([prism.Kind.LocalVariableWriteNode, prism.Kind.ProgramNode, prism.Kind.BeginNode, prism.Kind.RescueNode, prism.Kind.EnsureNode, prism.Kind.RescueModifierNode, prism.Kind.DefNode, prism.Kind.BlockNode, prism.Kind.LambdaNode, prism.Kind.ClassNode, prism.Kind.ModuleNode, prism.Kind.SingletonClassNode, prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.CaseNode, prism.Kind.CaseMatchNode, prism.Kind.WhenNode, prism.Kind.InNode, prism.Kind.WhileNode, prism.Kind.UntilNode, prism.Kind.ForNode, prism.Kind.PreExecutionNode, prism.Kind.PostExecutionNode]) { v.on_node(v_cx, nodes.node(id)) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    source: view rn.source.SourceFile
+    src: [u8]
+}
+
+pub struct Checker {
+    /// [`rn.source.SourceFile.buffer_source`], computed on first use.
+    buffer: rs.Once
+    /// Starts of the local variable writes whose Parser parent makes them a
+    /// statement (`statement?`), marked by their containers.
+    statements: Set<u64>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// A Parser branch of an `if` node, from Prism.
+pub enum Branch {
+    /// No branch (`nil`).
+    Nil
+    /// A `begin` with children (several statements, or non-empty
+    /// parentheses): `multiple_statements?`.
+    Multiple
+    /// Any other single node, with its Parser range and heredoc end.
+    Node(prism.Node)
+}
+
+pub fn statements_branch(move s: Option<prism.StatementsNode>) -> Branch {
+    match move s {
+        .None => Branch.Nil
+        .Some(s) => {
+            let body = s.body()
+            match body.len() {
+                0 => Branch.Nil
+                1 => node_branch(rs.opt.unwrap(body.first()))
+                _ => Branch.Multiple
+            }
+        }
+    }
+}
+
+pub fn node_branch(move n: prism.Node) -> Branch {
+    match n.as_parentheses_node() {
+        .Some(p) if p.body().is_some() => Branch.Multiple
+        _ => Branch.Node(n)
+    }
+}
+
+/// `loc.heredoc_end.end_pos` when `n` is a `str`/`dstr`/`xstr` heredoc.
+pub fn heredoc_end(src: [u8], n: prism.Node) -> Option<u64> {
+    let (open, close) = if n.as_string_node() is .Some(s) { (s.opening_loc(), s.closing_loc()) } else if n.as_interpolated_string_node() is .Some(s) { (s.opening_loc(), s.closing_loc()) } else if n.as_x_string_node() is .Some(s) {
+        (Option.Some(s.opening_loc()), Option.Some(s.closing_loc()))
+    } else {
+        let s = (match n.as_interpolated_x_string_node() { .Some(t0_) => t0_, .None => return .None })
+        (Option.Some(s.opening_loc()), Option.Some(s.closing_loc()))
+    }
+    if !(match open { .Some(t1_) => t1_, .None => return .None }).as_slice().starts_with(b"<<") { return .None }
+    let close = (match close { .Some(t2_) => t2_, .None => return .None })
+    let end = close.end()
+    let begin = close.start()
+    if end > begin && src[end - 1] == '\n' {
+        end -= 1
+        if end > begin && src[end - 1] == '\r' { end -= 1 }
+    }
+    .Some(end)
+}
+
+/// `Node#source`: the raw range `begin..end` as Parser's buffer holds it
+/// (UTF-8, CRLF as LF).
+pub fn Checker.buffer_slice(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Vec<u8> {
+    match self__cx.source.buffer_source() {
+        .None => self__cx.src[begin..end].to_vec()
+        .Some((buf, map)) => {
+            buf[buffer_slice_at(map, begin)..buffer_slice_at(map, end)].to_vec()
+        }
+    }
+}
+
+/// Marks the writes among `s`'s statements whose Parser parent is a
+/// statement body: always for several statements (an implicit `begin`),
+/// for one only when `single` (the container itself).
+pub fn Checker.mark(mut self_: Checker, self__cx: CheckerCx, s: Option<prism.StatementsNode>, single: bool) {
+    let .Some(s) = s else { return }
+    let body = s.body()
+    if body.len() > 1 || single {
+        for n in body.iter() {
+            if n.as_local_variable_write_node() is .Some(w) { let _ = self_.statements.insert(w.location().start()) }
+        }
+    }
+}
+
+/// A `def`/block/class/... body: statements, or an implicit `begin`
+/// (marked when visited).
+pub fn Checker.mark_body(mut self_: Checker, self__cx: CheckerCx, body: Option<prism.Node>) {
+    if (match body { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }) is .Some(s) { self_.mark(self__cx, Option.Some(s), true) }
+}
+
+pub fn Checker.self_assign(self_: Checker, self__cx: CheckerCx, name: [u8], b: Branch) -> bool {
+    match b {
+        Branch.Node(n) => {
+            let l = n.location()
+            self__cx.src[l.start()..l.end()] == name
+        }
+        _ => false
+    }
+}
+
+pub fn Checker.on_lvasgn(mut self_: Checker, self__cx: CheckerCx, node: prism.LocalVariableWriteNode) {
+    let value = node.value()
+    let (if_branch, else_branch, condition, elsif) = if value.as_if_node() is .Some(n) {
+        let (else_branch, elsif) = match n.subsequent() {
+            .None => (Branch.Nil, false)
+            .Some(s) => match s.as_else_node() {
+                .Some(e) => (statements_branch(e.statements()), false)
+                .None => {
+                    let elsif = s.as_if_node().is_some()
+                    (node_branch(s), elsif)
+                }
+            }
+        }
+        (statements_branch(n.statements()), else_branch, n.predicate(), elsif)
+    } else if value.as_unless_node() is .Some(n) {
+        // rubocop-ast's `if_branch`/`else_branch` undo Parser's swap for
+        // `unless`, so the correction keeps the keyword the wrong way
+        // round (`foo = unless c; foo; end` becomes `foo = nil unless c`).
+        (statements_branch(n.statements()), statements_branch((match n.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None })), n.predicate(), false)
+    } else { return }
+    if !self_.statements.contains((node.location().start())) { return }
+    if match if_branch {
+        Branch.Multiple => true
+        _ => false
+    } || match else_branch {
+        Branch.Multiple => true
+        _ => false
+    } || elsif { return }
+    let name = node.name().as_slice()
+    let (offense, opposite, keyword) = if self_.self_assign(self__cx, name, if_branch) { (if_branch, else_branch, "unless") } else if self_.self_assign(self__cx, name, else_branch) { (else_branch, if_branch, "if") } else { return }
+    let Branch.Node(offense) = offense else { return }
+    let replacement = match opposite {
+        Branch.Node(n) => {
+            let l = n.location()
+            self_.buffer_slice(self__cx, l.start(), l.end())
+        }
+        _ => b"nil".to_vec()
+    }
+    replacement.push(' ')
+    rs.bytes.extend(mut replacement, keyword)
+    replacement.push(' ')
+    let cl = condition.location()
+    rs.bytes.extend(mut replacement, self_.buffer_slice(self__cx, cl.start(), cl.end()))
+    if opposite is Branch.Node(n) && heredoc_end(self__cx.src, n) is .Some(end) {
+        let from_ = n.location().end()
+        rs.bytes.extend(mut replacement, self_.buffer_slice(self__cx, from_, end))
+    }
+    let vl = value.location()
+    let ol = offense.location()
+    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: ol.start(), end: ol.end(), correctable: true, edits: [(rn.offense.Edit { begin: vl.start(), end: vl.end(), replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })], ..rn.offense.Offense.default() })
+}
+
+/// The old walk's `visit_*` overrides, before they recursed.
+pub fn Checker.on_node(mut self_: Checker, self__cx: CheckerCx, n: prism.Node) {
+    if n.as_local_variable_write_node() is .Some(node) { self_.on_lvasgn(self__cx, node) } else if n.as_program_node() is .Some(node) { self_.mark(self__cx, Option.Some(node.statements()), true) } else if n.as_begin_node() is .Some(node) {
+        self_.mark(self__cx, node.statements(), true)
+        if node.else_clause() is .Some(e) { self_.mark(self__cx, e.statements(), true) }
+    } else if n.as_rescue_node() is .Some(node) { self_.mark(self__cx, node.statements(), true) } else if n.as_ensure_node() is .Some(node) { self_.mark(self__cx, node.statements(), true) } else if n.as_rescue_modifier_node() is .Some(node) {
+        // Parser: `(rescue body (resbody nil nil value) nil)`; only the body's
+        // parent is a statement body.
+        if node.expression().as_local_variable_write_node() is .Some(w) { let _ = self_.statements.insert(w.location().start()) }
+    } else if n.as_def_node() is .Some(node) { self_.mark_body(self__cx, node.body()) } else if n.as_block_node() is .Some(node) { self_.mark_body(self__cx, node.body()) } else if n.as_lambda_node() is .Some(node) { self_.mark_body(self__cx, node.body()) } else if n.as_class_node() is .Some(node) { self_.mark_body(self__cx, node.body()) } else if n.as_module_node() is .Some(node) { self_.mark_body(self__cx, node.body()) } else if n.as_singleton_class_node() is .Some(node) { self_.mark_body(self__cx, node.body()) } else if n.as_if_node() is .Some(node) {
+        // A ternary's branches (one statement each) are not statements.
+        if node.if_keyword_loc().is_some() {
+            self_.mark(self__cx, node.statements(), true)
+            if (match node.subsequent() { .Some(s) => s.as_else_node(), .None => Option<prism.ElseNode>.None }) is .Some(e) { self_.mark(self__cx, e.statements(), true) }
+        }
+    } else if n.as_unless_node() is .Some(node) {
+        self_.mark(self__cx, node.statements(), true)
+        if node.else_clause() is .Some(e) { self_.mark(self__cx, e.statements(), true) }
+    } else if n.as_case_node() is .Some(node) {
+        if node.else_clause() is .Some(e) { self_.mark(self__cx, e.statements(), true) }
+    } else if n.as_case_match_node() is .Some(node) {
+        if node.else_clause() is .Some(e) { self_.mark(self__cx, e.statements(), true) }
+    } else if n.as_when_node() is .Some(node) { self_.mark(self__cx, node.statements(), true) } else if n.as_in_node() is .Some(node) { self_.mark(self__cx, node.statements(), true) } else if n.as_while_node() is .Some(node) { self_.mark(self__cx, node.statements(), true) } else if n.as_until_node() is .Some(node) { self_.mark(self__cx, node.statements(), true) } else if n.as_for_node() is .Some(node) { self_.mark(self__cx, node.statements(), true) } else if n.as_pre_execution_node() is .Some(node) { self_.mark(self__cx, node.statements(), false) } else if n.as_post_execution_node() is .Some(node) { self_.mark(self__cx, node.statements(), false) }
+}
+
+pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+
+pub fn buffer_slice_at(map: Vec<u32>, raw: u64) -> u64 { rs.seq.partition_point(map, { r => (r.to_u64()) < raw }) }

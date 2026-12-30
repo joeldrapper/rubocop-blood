@@ -1,0 +1,188 @@
+namespace rn.cops.style_redundant_assignment
+
+pub const COP_NAME: str = "Style/RedundantAssignment"
+
+pub const MSG: str = "Redundant assignment before returning detected."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantAssignment), notes: "0 diffs: spec corpus, corpus (own/default config), autocorrect -a/-A (repos and specs); no options" }
+
+@derive(Copy)
+pub struct RedundantAssignment {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+
+}
+
+pub fn RedundantAssignment.name(self_: RedundantAssignment) -> str from {} { COP_NAME }
+
+pub fn RedundantAssignment.configure(self_: RedundantAssignment, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(rn.cops.ConfiguredCop.StyleRedundantAssignmentCfg(Box.new(Cfg {})))
+}
+
+pub fn RedundantAssignment.native_autocorrect(self_: RedundantAssignment) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let (w, w_cx) = (Walker { comment_lines: Option<Set<u64>>.None, offenses: [] }, WalkerCx { file })
+    w.walk(w_cx, file.nodes())
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    /// 0-based start lines of the file's comments, built on first use.
+    comment_lines: Option<Set<u64>>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn stmts(s: Option<prism.StatementsNode>) -> Vec<prism.Node> {
+    ((match s { .Some(s) => Option<Vec<prism.Node>>.Some(({
+        let o1_: Vec<prism.Node> = []
+        for x0_ in s.body().iter() { o1_.push(x0_) }
+        o1_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+}
+
+/// `check_branch` of a Parser node held in a `StatementsNode`.
+pub fn Walker.check_stmts(mut self_: Walker, self__cx: WalkerCx, s: Option<prism.StatementsNode>) {
+    let children = stmts(s)
+    match children.len() {
+        0 => {}
+        1 => self_.check_branch(self__cx, children[0])
+        _ => self_.check_begin_node(self__cx, children)
+    }
+}
+
+/// `check_branch` of a Parser node that is one Prism node.
+pub fn Walker.check_branch(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
+    if node.as_case_node() is .Some(n) {
+        for c in n.conditions().iter() {
+            if c.as_when_node() is .Some(w) { self_.check_stmts(self__cx, w.statements()) }
+        }
+        if n.else_clause() is .Some(e) { self_.check_stmts(self__cx, e.statements()) }
+    } else if node.as_case_match_node() is .Some(n) {
+        for c in n.conditions().iter() {
+            if c.as_in_node() is .Some(i) { self_.check_stmts(self__cx, i.statements()) }
+        }
+        if n.else_clause() is .Some(e) { self_.check_stmts(self__cx, e.statements()) }
+    } else if node.as_if_node() is .Some(n) {
+        if n.if_keyword_loc().is_none() || n.end_keyword_loc().is_none() { return }
+        self_.check_stmts(self__cx, n.statements())
+        if n.subsequent() is .Some(s) {
+            match s.as_else_node() {
+                .Some(e) => self_.check_stmts(self__cx, e.statements())
+                .None => self_.check_branch(self__cx, s)
+            }
+        }
+    } else if node.as_unless_node() is .Some(n) {
+        if n.end_keyword_loc().is_none() { return }
+        self_.check_stmts(self__cx, n.statements())
+        if n.else_clause() is .Some(e) { self_.check_stmts(self__cx, e.statements()) }
+    } else if node.as_rescue_modifier_node() is .Some(n) {
+        self_.check_branch(self__cx, n.expression())
+        self_.check_branch(self__cx, n.rescue_expression())
+    } else if node.as_begin_node() is .Some(n) {
+        let exception = n.rescue_clause().is_some() || n.ensure_clause().is_some()
+        if n.begin_keyword_loc().is_none() { if exception { self_.check_exception(self__cx, n) } } else if exception {
+            // A `kwbegin` whose only child is the `rescue`/`ensure`.
+            self_.check_exception(self__cx, n)
+        } else {
+            let children = stmts(n.statements())
+            self_.check_begin_node(self__cx, children)
+        }
+    } else if node.as_parentheses_node() is .Some(n) {
+        let children: Vec<prism.Node> = match n.body() {
+            .None => []
+            .Some(b) => match b.as_statements_node() {
+                .Some(s) => ({
+                    let o3_: Vec<prism.Node> = []
+                    for x2_ in s.body().iter() { o3_.push(x2_) }
+                    o3_
+                })
+                .None => [b]
+            }
+        }
+        self_.check_begin_node(self__cx, children)
+    }
+}
+
+/// The Parser `ensure` or `rescue` node of a `BeginNode`.
+pub fn Walker.check_exception(mut self_: Walker, self__cx: WalkerCx, n: prism.BeginNode) {
+    if n.ensure_clause() is .Some(e) {
+        // `check_ensure_node`: only `EnsureNode#branch`.
+        self_.check_stmts(self__cx, e.statements())
+        return
+    }
+    // `check_rescue_node`: body, every `resbody`, `else`.
+    self_.check_stmts(self__cx, n.statements())
+    let r = n.rescue_clause()
+    while r is .Some(rc) {
+        self_.check_stmts(self__cx, rc.statements())
+        r = rc.subsequent()
+    }
+    if n.else_clause() is .Some(e) { self_.check_stmts(self__cx, e.statements()) }
+}
+
+/// `check_begin_node` on a Parser `begin`/`kwbegin` with `children`.
+pub fn Walker.check_begin_node(mut self_: Walker, self__cx: WalkerCx, children: [prism.Node]) {
+    let n = children.len()
+    if n >= 2 && children[n - 2].as_local_variable_write_node() is .Some(asgn) && children[n - 1].as_local_variable_read_node() is .Some(read) && asgn.name().as_slice() == read.name().as_slice() {
+        let loc = asgn.location()
+        let value = asgn.value().location()
+        let rloc = read.location()
+        self_.add_offense(self__cx, (loc.start(), loc.end()), (value.start(), value.end()), (rloc.start(), rloc.end()))
+        return
+    }
+    if rs.seq.last(children) is .Some(last) { self_.check_branch(self__cx, last) }
+}
+
+pub fn Walker.add_offense(mut self_: Walker, self__cx: WalkerCx, asgn: (u64, u64), value: (u64, u64), read: (u64, u64)) {
+    let src = self__cx.file.source
+    let idx = src.line_index()
+    let (l0, l1) = (idx.line_of(asgn.0), idx.line_of(read.0))
+    if self_.comment_lines.is_none() { self_.comment_lines = .Some(({
+        ({
+            let o5_: Set<u64> = Set.new()
+            for c in self__cx.file.parse.comments() {
+                let x4_ = idx.line_of(c.location().start())
+                let _ = o5_.insert(x4_)
+            }
+            o5_
+        })
+    })) }
+    let edits = if ({
+        let o7_ = false
+        for x6_ in l0..=l1 {
+            let l = x6_
+            if (rs.opt.lend(self_.comment_lines).contains(l)) {
+                o7_ = true
+                break
+            }
+        }
+        o7_
+    }) { Option<Vec<rn.offense.Edit>>.None } else {
+        Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: asgn.0, end: asgn.1, replacement: std.bytes.of_str(src.text(value.0, value.1)), replacement_json: Option<rn.offense.ReplacementJson>.None }), (rn.offense.Edit { begin: read.0, end: read.1, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })])
+    }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), asgn.0, asgn.1, move edits))
+}
+
+/// Runs the old visitor's checks over the shared walk, in its order.
+pub fn Walker.walk(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex) {
+    for (_, node) in nodes.of(prism.Kind.DefNode) { self_.at_def(self__cx, rs.opt.unwrap(node.as_def_node())) }
+}
+
+pub fn Walker.at_def(mut self_: Walker, self__cx: WalkerCx, node: prism.DefNode) {
+    if node.body() is .Some(body) {
+        match body.as_statements_node() {
+            .Some(s) => self_.check_stmts(self__cx, Option.Some(s))
+            .None => self_.check_branch(self__cx, body)
+        }
+    }
+}

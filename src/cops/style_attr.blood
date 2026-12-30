@@ -1,0 +1,141 @@
+namespace rn.cops.style_attr
+
+pub const COP_NAME: str = "Style/Attr"
+
+/// This cop's entry ([`Cop`]).
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleAttr), notes: "zero diffs: spec corpus, real-world corpus (own and default config), edge cases at Ruby 2.7 and 3.4 (numblock/itblock), autocorrect -a/-A on rails/mastodon/discourse and the spec corpus; no options" }
+
+@derive(Copy)
+pub struct Attr {
+
+}
+
+/// Which Prism blocks are Parser `numblock`/`itblock` for the target Ruby.
+@derive(Copy)
+pub struct Config {
+    numblock: bool
+    itblock: bool
+}
+
+pub fn Attr.name(self_: Attr) -> str from {} { COP_NAME }
+
+pub fn Attr.configure(self_: Attr, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // The cop reads no parameters.
+    let target = config.target_ruby_version()
+    .Ok(rn.cops.ConfiguredCop.StyleAttr(Box.new(Config { numblock: target >= 2.7, itblock: config.it_block() })))
+}
+
+pub fn Attr.native_autocorrect(self_: Attr) -> bool { true }
+
+pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), self_) }
+
+/// Runs the cop over one parsed file.
+pub fn check(nodes: rn.cops.nodes.NodeIndex, cfg: Config) -> Vec<rn.offense.Offense> {
+    let (v, v_cx) = (Checker { defines_attr: Map.new(), offenses: [] }, CheckerCx { cfg, nodes })
+    for (id, call) in nodes.calls() { v.check_call(v_cx, id, call) }
+    v.offenses
+}
+
+/// What [Checker] reads but never changes.
+@derive(Copy)
+pub struct CheckerCx {
+    cfg: view Config
+    nodes: view rn.cops.nodes.NodeIndex
+}
+
+pub struct Checker {
+    /// Cached `define_attr_method?`, by the id of the frame's scope.
+    defines_attr: Map<u32, bool>
+    offenses: Vec<rn.offense.Offense>
+}
+
+/// Whether the node at `id` holds `(def :attr ...)`.
+pub fn find_attr_def(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let subtree = nodes.subtree(id)
+    for d in subtree.start..subtree.end {
+        if (match nodes.node(d).as_def_node() { .Some(def) => def.receiver().is_none() && def.name().as_slice() == b"attr", .None => false }) { return true }
+    }
+    false
+}
+
+pub fn is_boolean(node: prism.Node) -> bool {
+    node.as_true_node().is_some() || node.as_false_node().is_some()
+}
+
+/// Whether a Prism block with these parameters is a Parser `block`.
+pub fn Checker.plain_block(self_: Checker, self__cx: CheckerCx, params: Option<prism.Node>) -> bool {
+    match params {
+        .Some(p) if p.as_numbered_parameters_node().is_some() => !self__cx.cfg.numblock
+        .Some(p) if p.as_it_parameters_node().is_some() => !self__cx.cfg.itblock
+        _ => true
+    }
+}
+
+/// Whether a Prism block is a Parser `block`.
+pub fn Checker.is_block(self_: Checker, self__cx: CheckerCx, block: Option<prism.BlockNode>) -> bool {
+    (match block { .Some(b) => self_.plain_block(self__cx, b.parameters()), .None => false })
+}
+
+/// The innermost Parser `class` or `block` at or around node `id`: the
+/// id of the node `define_attr_method?` searches, `None` for a block
+/// that is not `class_eval?` (always allowed). A call's own block counts:
+/// its frame covers the whole call.
+pub fn Checker.frame(self_: Checker, self__cx: CheckerCx, id: u32) -> Option<Option<u32>> {
+    if self_.frame_of(self__cx, id) is .Some(found) { return .Some(found) }
+    for a in self__cx.nodes.ancestors(id) {
+        if self_.frame_of(self__cx, a) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// What node `a` itself says about the frame, if anything.
+priv fn Checker.frame_of(self_: Checker, self__cx: CheckerCx, a: u32) -> Option<Option<u32>> {
+    let nodes = self__cx.nodes
+    let node = nodes.node(a)
+    if node.as_call_node() is .Some(call) {
+        (if self_.is_block(self__cx, (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })) { Option.Some((if class_eval(call) { Option.Some(a) } else { Option<u32>.None })) } else { Option<Option<u32>>.None })
+    } else if node.as_super_node() is .Some(sup) {
+        (if self_.is_block(self__cx, (match sup.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })) { Option.Some(Option<u32>.None) } else { Option<Option<u32>>.None })
+    } else if node.as_forwarding_super_node() is .Some(sup) {
+        (if self_.is_block(self__cx, sup.block()) { Option.Some(Option<u32>.None) } else { Option<Option<u32>>.None })
+    } else if node.as_lambda_node() is .Some(lambda) {
+        (if self_.plain_block(self__cx, lambda.parameters()) { Option.Some(Option<u32>.None) } else { Option<Option<u32>>.None })
+    } else if node.as_class_node().is_some() { Option.Some(Option.Some(a)) } else { Option<Option<u32>>.None }
+}
+
+pub fn Checker.allowed_context(mut self_: Checker, self__cx: CheckerCx, id: u32) -> bool {
+    let .Some(frame) = self_.frame(self__cx, id) else { return false }
+    let .Some(scope_) = frame else { return true }
+    let nodes = self__cx.nodes
+    rs.get_or_insert(mut self_.defines_attr, scope_, find_attr_def(nodes, scope_))
+}
+
+pub fn Checker.check_call(mut self_: Checker, self__cx: CheckerCx, id: u32, call: prism.CallNode) {
+    if call.receiver().is_some() || call.name().as_slice() != b"attr" { return }
+    let .Some(selector) = call.message_loc() else { return }
+    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
+        let o7_: Vec<prism.Node> = []
+        for x6_ in a.arguments().iter() { o7_.push(x6_) }
+        o7_
+    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
+    if (match call.block() { .Some(x8_) if (match x8_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x8_), _ => Option<prism.Node>.None }) is .Some(b) { args.push(b) }
+    if args.is_empty() || self_.allowed_context(self__cx, id) { return }
+    let replacement: str = match rs.seq.last(args) {
+        .Some(n) if n.as_true_node().is_some() => "attr_accessor"
+        _ => "attr_reader"
+    }
+    let (begin, end) = (selector.start(), selector.end())
+    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })]
+    if (match rs.seq.get(args, 1) { .Some(x9_) if (match x9_ { s => is_boolean(s) }) => Option.Some(x9_), _ => Option<prism.Node>.None }) is .Some(setter) {
+        edits.push(rn.offense.Edit { begin: args[0].location().end(), end: setter.location().end(), replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })
+    }
+    self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Convention, "Do not use `attr`. Use `${replacement}` instead.", begin, end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+}
+
+/// `(block (send _ {:class_eval :module_eval}) ...)` on the block's call.
+pub fn class_eval(call: prism.CallNode) -> bool {
+    match (call.name().as_slice()) {
+        k10_ if (k10_ == b"class_eval" || k10_ == b"module_eval") => true
+        _ => false
+    } && !call.is_safe_navigation() && call.arguments().is_none()
+}

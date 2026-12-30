@@ -1,0 +1,127 @@
+namespace rn.cops.metrics_collection_literal_length
+
+pub const COP_NAME: str = "Metrics/CollectionLiteralLength"
+
+pub const MSG: str = "Avoid hard coding large quantities of data in code. Prefer reading the data from an external source."
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.MetricsCollectionLiteralLength), notes: "0 diffs vs 1.92.3: spec corpus (6) and full spec-suite difftest --only (8); 5 repos own+default config (8); default repos + edge files at Max 0/1/2 x Ruby 2.7/3.4, Max 0 parser_prism, Max 0/1/2/3/250/1.5/-1/.inf/nil/\"3\" (bridged), LengthThreshold 1 and 0+Max 2 (ignored); edge shapes: rescue lists, implicit/splat arrays, keyword hashes, anonymous forwarding, patterns, Set[]/::Set[] incl. op-assign, csend/[]= and Hash[]/Array[] not counted" }
+
+@derive(Copy)
+pub struct CollectionLiteralLength {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    /// `Max`; `None` when absent (`Float.INFINITY`).
+    max: Option<f64>
+}
+
+pub fn CollectionLiteralLength.name(self_: CollectionLiteralLength) -> str from {} { COP_NAME }
+
+pub fn CollectionLiteralLength.configure(self_: CollectionLiteralLength, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let max = match cop_config.get("Max") {
+        .None => Option<f64>.None
+        .Some(rn.config.value.Value.Int(i)) => Option.Some(i.to_f64())
+        .Some(rn.config.value.Value.Float(f)) => Option.Some(f)
+        .Some(other) => return .Err("unsupported Max ${rs.debug_any(other)}")
+    }
+    .Ok(rn.cops.ConfiguredCop.MetricsCollectionLiteralLengthCfg(Box.new(Cfg { max })))
+}
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let .Some(max) = self_.max else { return [] }
+    let c: Checker = Checker { max, seen: Set.new(), offenses: [] }
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any(KINDS) { check_node(mut c, nodes.node(id)) }
+    c.offenses
+}
+
+/// The kinds the old walk's `visit_*` overrides checked.
+pub const KINDS: [prism.Kind; 11] = [prism.Kind.ArrayNode, prism.Kind.HashNode, prism.Kind.KeywordHashNode, prism.Kind.RescueNode, prism.Kind.CallNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]
+
+pub struct Checker {
+    max: f64
+    seen: Set<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn Checker.check(mut self_: Checker, count: u64, begin: u64, end: u64) {
+    // Ruby's `Integer >= Float` (NaN compares false here too).
+    if (count.to_f64()) >= self_.max && self_.seen.insert((begin, end)) {
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Refactor, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+    }
+}
+
+pub fn Checker.check_loc(mut self_: Checker, count: u64, loc: prism.Location) { self_.check(count, loc.start(), loc.end()) }
+
+/// `on_send` of `[]` on `Set`/`::Set`: `begin` is the receiver's start,
+/// `end` the send's end (Parser's range excludes a literal block).
+pub fn Checker.check_set_index(mut self_: Checker, receiver: Option<prism.Node>, safe_navigation: bool, arguments: Option<prism.ArgumentsNode>, block_arg: Option<prism.BlockArgumentNode>, end: u64) {
+    if safe_navigation { return }
+    let .Some(receiver) = receiver else { return }
+    if !is_set_const(receiver) { return }
+    let count = (match arguments { .Some(a) => a.arguments().len(), .None => 0 }) + (if block_arg.is_some() { 1u64 } else { 0u64 })
+    self_.check(count, receiver.location().start(), end)
+}
+
+/// `(const {cbase nil?} :Set)`.
+pub fn is_set_const(node: prism.Node) -> bool {
+    if node.as_constant_read_node() is .Some(c) { return c.name().as_slice() == b"Set" }
+    if node.as_constant_path_node() is .Some(p) {
+        return p.parent().is_none() && (match p.name() { .Some(n) => n.as_slice() == b"Set", .None => false })
+    }
+    false
+}
+
+/// The end of a call without its literal block: the latest of its closing
+/// bracket/parenthesis, last argument, block pass and selector.
+pub fn call_end(node: prism.CallNode) -> u64 {
+    let end = (match node.receiver() { .Some(r) => ({ r.location().end() }), .None => node.location().start() })
+    if node.message_loc() is .Some(m) { end = std.num.max(end, m.end()) }
+    if node.arguments() is .Some(a) { end = std.num.max(end, a.location().end()) }
+    if node.block() is .Some(b) && b.as_block_argument_node().is_some() { end = std.num.max(end, b.location().end()) }
+    if node.closing_loc() is .Some(c) { end = std.num.max(end, c.end()) }
+    end
+}
+
+/// Checks one node of the kinds the cop looks at ([`KINDS`]).
+pub fn check_node(mut c: Checker, node: prism.Node) {
+    if node.as_array_node() is .Some(n) { c.check_loc(n.elements().len(), n.location()) } else if node.as_hash_node() is .Some(n) { c.check_loc(n.elements().len(), n.location()) } else if node.as_keyword_hash_node() is .Some(n) { c.check_loc(n.elements().len(), n.location()) } else if node.as_rescue_node() is .Some(n) {
+        let exceptions = n.exceptions()
+        let iter = rs.iter(exceptions.iter())
+        if iter.next() is .Some(first) {
+            let begin = first.location().start()
+            let end = (({
+                let o1_: Option<prism.Node> = .None
+                while iter.next() is .Some(h2_) {
+                    let x0_ = h2_
+                    o1_ = .Some(x0_)
+                }
+                o1_
+            }) ?? first).location().end()
+            c.check(exceptions.len(), begin, end)
+        }
+    } else if node.as_call_node() is .Some(n) {
+        if n.name().as_slice() == b"[]" {
+            let block_arg = (match n.block() { .Some(b) => b.as_block_argument_node(), .None => Option<prism.BlockArgumentNode>.None })
+            c.check_set_index(n.receiver(), n.is_safe_navigation(), n.arguments(), block_arg, call_end(n))
+        }
+    } else if node.as_index_operator_write_node() is .Some(n) {
+        c.check_set_index(n.receiver(), n.is_safe_navigation(), n.arguments(), n.block(), n.closing_loc().end())
+    } else if node.as_index_or_write_node() is .Some(n) {
+        c.check_set_index(n.receiver(), n.is_safe_navigation(), n.arguments(), n.block(), n.closing_loc().end())
+    } else if node.as_index_and_write_node() is .Some(n) {
+        c.check_set_index(n.receiver(), n.is_safe_navigation(), n.arguments(), n.block(), n.closing_loc().end())
+    } else if node.as_call_operator_write_node() is .Some(n) {
+        if n.read_name().as_slice() == b"[]" && n.message_loc() is .Some(m) {
+            c.check_set_index(n.receiver(), n.is_safe_navigation(), Option<prism.ArgumentsNode>.None, Option<prism.BlockArgumentNode>.None, m.end())
+        }
+    } else if node.as_call_or_write_node() is .Some(n) {
+        if n.read_name().as_slice() == b"[]" && n.message_loc() is .Some(m) {
+            c.check_set_index(n.receiver(), n.is_safe_navigation(), Option<prism.ArgumentsNode>.None, Option<prism.BlockArgumentNode>.None, m.end())
+        }
+    } else if node.as_call_and_write_node() is .Some(n) && n.read_name().as_slice() == b"[]" && n.message_loc() is .Some(m) {
+        c.check_set_index(n.receiver(), n.is_safe_navigation(), Option<prism.ArgumentsNode>.None, Option<prism.BlockArgumentNode>.None, m.end())
+    }
+}

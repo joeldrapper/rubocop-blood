@@ -1,0 +1,363 @@
+namespace rn.cops.lint_percent_string_array
+
+pub const COP_NAME: str = "Lint/PercentStringArray"
+
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintPercentStringArray), notes: "0 diffs: spec corpus, corpus (own/default config), edge cases (multi-byte, CRLF, escaped newlines, interpolation); autocorrect -a/-A on rails/mastodon/discourse and -A on the spec corpus; no options. The array-literal re-parse uses Prism for every engine" }
+
+pub const MSG: str = "Within `%w`/`%W`, quotes and ',' are unnecessary and may be unwanted in the resulting strings."
+
+pub const MSG_SPLIT_STRING: str = "Within `%w`/`%W`, quoted strings are split at whitespace; use an array literal instead."
+
+@derive(Copy)
+pub struct PercentStringArray {
+
+}
+
+@derive(Copy)
+pub struct Cfg {
+    version: prism.Version
+}
+
+pub fn PercentStringArray.name(self_: PercentStringArray) -> str from {} { COP_NAME }
+
+pub fn PercentStringArray.configure(self_: PercentStringArray, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let t = (config.target_ruby_version() * 10.0).round().to_i64()
+    let version = match t {
+        k0_ if (k0_ <= 33) => prism.Version.CRuby3_3
+        34 => prism.Version.CRuby3_4
+        35 | 40 => prism.Version.CRuby4_0
+        41 => prism.Version.CRuby4_1
+        _ => prism.Version.Latest
+    }
+    .Ok(rn.cops.ConfiguredCop.LintPercentStringArrayCfg(Box.new(Cfg { version })))
+}
+
+pub fn PercentStringArray.native_autocorrect(self_: PercentStringArray) -> bool { true }
+
+pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let raw = file.source.raw
+    if !({
+        let o2_ = false
+        for x1_ in rs.bytes.windows(raw, 2) {
+            let w = x1_
+            if (w == b"%w" || w == b"%W") {
+                o2_ = true
+                break
+            }
+        }
+        o2_
+    }) { return [] }
+    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_, file })
+    w.walk(w_cx, file.nodes())
+    w.offenses
+}
+
+/// What [Walker] reads but never changes.
+@derive(Copy)
+pub struct WalkerCx {
+    cfg: view Cfg
+    file: view rn.cops.FileContext
+}
+
+pub struct Walker {
+    offenses: Vec<rn.offense.Offense>
+}
+
+pub fn range(node: prism.Node) -> (u64, u64) {
+    let l = node.location()
+    (l.start(), l.end())
+}
+
+pub fn is_quote(b: u8) -> bool { b == '\'' || b == '"' }
+
+/// `unclosed_quote`: the quote `source` opens and does not close.
+pub fn unclosed_quote(source: [u8]) -> Option<u8> {
+    let quote = (match rs.seq.first(source) { .Some(t3_) => t3_, .None => return .None })
+    (if (is_quote(quote) && source.len() > 1 && !source.ends_with([quote])) { Option.Some(quote) } else { Option<u8>.None })
+}
+
+/// `closing_quote?`.
+pub fn closing_quote(source: [u8], quote: u8) -> bool {
+    source.ends_with([quote]) && (source.len() == 1 || !source.starts_with([quote]))
+}
+
+/// `QUOTES_AND_COMMAS.any? { |pat| literal.match?(pat) }` on a value's
+/// bytes, line by line.
+pub fn quotes_or_commas(literal: [u8]) -> bool {
+    ({
+        let o5_ = false
+        for x4_ in rs.bytes.split(literal, { b => b == '\n' }) {
+            let line = x4_
+            if (({
+                line.ends_with(b",") || (line.len() >= 2 && is_quote(line[0]) && line[line.len() - 1] == line[0])
+            })) {
+                o5_ = true
+                break
+            }
+        }
+        o5_
+    })
+}
+
+/// The byte where the character at offset `chars` starts. (`byte_at_char`
+/// gives the smallest byte with that offset, which is a continuation byte of
+/// the character before when that one is multi-byte.)
+pub fn char_start(source: rn.source.SourceFile, chars: u64) -> u64 {
+    rs.num.saturating_sub(rn.cops.util.byte_at_char(source, chars + 1), 1)
+}
+
+/// The length of `/['"]?,?$/`'s (leftmost) match in `text`.
+pub fn trailing_quote_len(text: [u8]) -> u64 {
+    let n = (({
+        let o7_: Option<u64> = .None
+        let i8_: u64 = 0
+        for x6_ in text {
+            let b = x6_
+            if (b == '\n') {
+                o7_ = .Some(i8_)
+                break
+            }
+            i8_ += 1
+        }
+        o7_
+    }) ?? text.len())
+    if n >= 2 && is_quote(text[n - 2]) && text[n - 1] == ',' { 2 } else if n >= 1 && (is_quote(text[n - 1]) || text[n - 1] == ',') { 1 } else { 0 }
+}
+
+pub fn Walker.on_array(mut self_: Walker, self__cx: WalkerCx, node: prism.ArrayNode) needs { prism.C } {
+    let .Some(open) = node.opening_loc() else { return }
+    let open = open.as_slice()
+    if !open.starts_with(b"%") || open.len() < 3 { return }
+    let kind = open[..open.len() - 1]
+    if kind != b"%w" && kind != b"%W" { return }
+    let values: Vec<prism.Node> = ({
+        let o10_: Vec<prism.Node> = []
+        for x9_ in node.elements().iter() { o10_.push(x9_) }
+        o10_
+    })
+    let (begin, end) = range(node.as_node())
+    if self_.split_quoted_string(self__cx, values) {
+        let edits = (match self_.array_literal_source(self__cx, node) { .Some(text) => Option<Vec<rn.offense.Edit>>.Some(({
+            [(rn.offense.Edit { begin, end, replacement: text, replacement_json: Option<rn.offense.ReplacementJson>.None })]
+        })), .None => Option<Vec<rn.offense.Edit>>.None })
+        self_.offenses.push(rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG_SPLIT_STRING.clone(), begin, end, move edits))
+    } else if values.any({ v => self_.value_offends(self__cx, node, v) }) {
+        let corrector = self_.quotes_or_commas_corrector(self__cx, values)
+        let o = rn.cops.util.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None)
+        // An empty corrector is no correction (`Base#correct`).
+        if !corrector.is_empty() {
+            o.correctable = true
+            o.corrector = Option.Some(move corrector)
+        }
+        self_.offenses.push(move o)
+    }
+}
+
+/// `split_quoted_string?`.
+pub fn Walker.split_quoted_string(self_: Walker, self__cx: WalkerCx, values: [prism.Node]) -> bool {
+    let raw = self__cx.file.source.raw
+    let sources: Vec<[u8]> = ({
+        let o14_: Vec<[u8]> = []
+        for v in values {
+            let x13_ = ({
+                let (b, e) = range(v)
+                let s = raw[b..e]
+                (rs.bytes.strip_suffix(s, b",") ?? s)
+            })
+            o14_.push(x13_)
+        }
+        o14_
+    })
+    ({
+        let o16_ = false
+        let i19_: u64 = 0
+        for x20_ in sources {
+            let x15_ = (i19_, x20_)
+            i19_ += 1
+            let (i, s) = x15_
+            if (({
+                (match unclosed_quote(s) { .Some(q) => ({
+                    let o18_ = false
+                    for x17_ in sources[i + 1..] {
+                        let r = x17_
+                        if (closing_quote(r, q)) {
+                            o18_ = true
+                            break
+                        }
+                    }
+                    o18_
+                }), .None => false })
+            })) {
+                o16_ = true
+                break
+            }
+        }
+        o16_
+    })
+}
+
+/// `array_literal_source`: `[<content>]` when it reads as an array of
+/// quoted strings.
+pub fn Walker.array_literal_source(self_: Walker, self__cx: WalkerCx, node: prism.ArrayNode) -> Option<Vec<u8>> needs { prism.C } {
+    let open = (match node.opening_loc() { .Some(t21_) => t21_, .None => return .None })
+    let close = (match node.closing_loc() { .Some(t22_) => t22_, .None => return .None })
+    let text: Vec<u8> = ['[']
+    self__cx.file.source.buffer_bytes(open.end(), close.start(), mut text)
+    text.push(']')
+    (if self_.string_array(self__cx, text) { Option.Some(text) } else { Option<Vec<u8>>.None })
+}
+
+/// `string_array?(parse(array_literal))`.
+pub fn Walker.string_array(self_: Walker, self__cx: WalkerCx, text: [u8]) -> bool needs { prism.C } {
+    let options = prism.Options.default().version(self__cx.cfg.version).partial_script(true).build()
+    let result = prism.parse_with_options(text, options)
+    if !result.errors().is_empty() || !result.comments().is_empty() { return false }
+    let root = result.node()
+    let .Some(program) = root.as_program_node() else { return false }
+    let body: Vec<prism.Node> = ({
+        let o24_: Vec<prism.Node> = []
+        for x23_ in program.statements().body().iter() { o24_.push(x23_) }
+        o24_
+    })
+    let s26_ = body
+    if !(s26_.len() == 1) { return false }
+    let only = s26_[0]
+    let .Some(array) = only.as_array_node() else { return false }
+    ({
+        let o28_ = true
+        for x27_ in array.elements().iter() {
+            let child = x27_
+            if !(rs.run({ () -> bool =>
+                let opening = if child.as_string_node() is .Some(s) { s.opening_loc() } else if child.as_interpolated_string_node() is .Some(s) { s.opening_loc() } else { return false }
+                (match opening { .Some(o) => !o.as_slice().starts_with(b"<<"), .None => false })
+            })) {
+                o28_ = false
+                break
+            }
+        }
+        o28_
+    })
+}
+
+/// Whether the value's `children.first.to_s.scrub` has an alphanumeric
+/// character and matches one of `QUOTES_AND_COMMAS`.
+pub fn Walker.value_offends(self_: Walker, self__cx: WalkerCx, array: prism.ArrayNode, value: prism.Node) -> bool needs { prism.C } {
+    let .Some(s) = value.as_string_node() else { return false }
+    let source = self__cx.file.source
+    let (b, e) = range(value)
+    let raw_src = source.raw[b..e]
+    let literal: Vec<u8> = s.unescaped().to_vec()
+    if ({
+        let o30_ = false
+        for x29_ in rs.bytes.windows(raw_src, 2) {
+            let w = x29_
+            if (w == b"\r\n") {
+                o30_ = true
+                break
+            }
+        }
+        o30_
+    }) {
+        // Parser lexes the buffer, whose line breaks are LF.
+        let out = Vec.with_capacity(literal.len())
+        let i31_: u64 = 0
+        for x32_ in literal {
+            let (i, c) = (i31_, x32_)
+            i31_ += 1
+            if !(c == '\r' && rs.seq.get(literal, i + 1) == Option.Some('\n')) { out.push(c) }
+        }
+        literal = out
+    }
+    let encoding = source.encoding()
+    if encoding.is_binary() {
+        if !literal.any({ c => rs.byte.is_ascii_alphanumeric(c) }) { return false }
+    } else {
+        if encoding.name != "UTF-8" && !rs.bytes.is_ascii(literal) {
+            if !rs.seq.contains(raw_src, '\\') { literal = std.bytes.of_str(source.text(b, e).clone()) } else if reparse_value(source, array, b, e) is .Some(v) {
+                // Parser unescapes the transcoded (UTF-8) buffer.
+                literal = v
+            }
+        }
+        let text = std.text.from_utf8_lossy(literal)
+        if !({
+            let o36_ = false
+            for x35_ in rs.text.chars(text) {
+                let x37_ = x35_
+                if (rn.unicode.is_alnum(x37_)) {
+                    o36_ = true
+                    break
+                }
+            }
+            o36_
+        }) { return false }
+        literal = std.bytes.of_str(text.clone())
+    }
+    quotes_or_commas(literal)
+}
+
+/// `register_quotes_or_commas`' corrector block.
+pub fn Walker.quotes_or_commas_corrector(self_: Walker, self__cx: WalkerCx, values: [prism.Node]) -> rn.corrector.Corrector {
+    let source = self__cx.file.source
+    let idx = source.line_index()
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    for v in values {
+        let (b, e) = range(v)
+        let text: Vec<u8> = Vec.new()
+        source.buffer_bytes(b, e, mut text)
+        let n = trailing_quote_len(text)
+        let from_ = std.num.max(b, std.num.min(e, char_start(source, rs.num.saturating_sub(idx.char_offset(e), n))))
+        let _ = corrector.remove(from_, e)
+        let leading = (match rs.seq.first(text) { .Some(c) => is_quote(c), .None => false }) || ({
+            let o39_ = false
+            for x38_ in rs.bytes.windows(text, 2) {
+                let w = x38_
+                if (w[0] == '\n' && is_quote(w[1])) {
+                    o39_ = true
+                    break
+                }
+            }
+            o39_
+        })
+        if leading {
+            let to = std.num.max(b, std.num.min(e, char_start(source, idx.char_offset(b) + 1)))
+            let _ = corrector.remove(b, to)
+        }
+    }
+    corrector
+}
+
+/// Runs the old visitor's checks over the shared walk, in its order.
+pub fn Walker.walk(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex) needs { prism.C } {
+    for (_, node) in nodes.of(prism.Kind.ArrayNode) {
+        self_.at_array(self__cx, rs.opt.unwrap(node.as_array_node()))
+    }
+}
+
+pub fn Walker.at_array(mut self_: Walker, self__cx: WalkerCx, node: prism.ArrayNode) needs { prism.C } { self_.on_array(self__cx, node) }
+
+/// The value of the element at `b..e` of `array` as Parser reads it: the
+/// element's transcoded source, inside the array's own delimiters, parsed as
+/// UTF-8 so escapes apply to the transcoded text.
+pub fn reparse_value(source: rn.source.SourceFile, array: prism.ArrayNode, b: u64, e: u64) -> Option<Vec<u8>> needs { prism.C } {
+    let open = (match array.opening_loc() { .Some(t40_) => t40_, .None => return .None })
+    let close = (match array.closing_loc() { .Some(t41_) => t41_, .None => return .None })
+    let text = source.text(open.start(), open.end()).clone()
+    text.push(source.text(b, e))
+    text.push(source.text(close.start(), close.end()))
+    let result = prism.parse_latest(text)
+    if !result.errors().is_empty() { return .None }
+    let program = result.node()
+    let stmt = (match (match program.as_program_node() { .Some(t43_) => t43_, .None => return .None }).statements().body().first() { .Some(t42_) => t42_, .None => return .None })
+    let elements: Vec<prism.Node> = ({
+        let o45_: Vec<prism.Node> = []
+        for x44_ in (match stmt.as_array_node() { .Some(t46_) => t46_, .None => return .None }).elements().iter() { o45_.push(x44_) }
+        o45_
+    })
+    match elements {
+        s47_ if s47_.len() == 1 => {
+            let only = s47_[0]
+            .Some((match only.as_string_node() { .Some(t48_) => t48_, .None => return .None }).unescaped().to_vec())
+        }
+        _ => .None
+    }
+}
