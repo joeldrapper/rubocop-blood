@@ -2,276 +2,175 @@ namespace rn.cops.lint_unreachable_code
 
 pub const COP_NAME: str = "Lint/UnreachableCode"
 
-pub const MSG: str = "Unreachable code detected."
-
-pub const REDEFINABLE: [[u8]; 6] = [b"raise", b"fail", b"throw", b"exit", b"exit!", b"abort"]
-
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintUnreachableCode), notes: "0 diffs: spec corpus, corpus (own/default config), edge cases (redefined flow methods, instance_eval incl. the numblock/itblock count leak at Ruby 2.6/2.7/3.3/3.4, if/unless/case/case-in branches); no config options, no autocorrect" }
 
-@derive(Copy)
-pub struct UnreachableCode {
-
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintUnreachableCode(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block() })))
 }
 
 @derive(Copy)
-pub struct Cfg {
-    /// Parser builds `numblock` for `_1` blocks (Ruby >= 2.7).
+pub struct Configured {
+    /// Whether Parser gives `_1` blocks and `it` blocks their own type.
     numblock: bool
-    /// Parser builds `itblock` for `it` blocks (Ruby >= 3.4).
     itblock: bool
 }
 
-pub fn UnreachableCode.name(self_: UnreachableCode) -> str from {} { COP_NAME }
-
-pub fn UnreachableCode.configure(self_: UnreachableCode, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let ruby = config.target_ruby_version()
-    .Ok(rn.cops.ConfiguredCop.LintUnreachableCodeCfg(Box.new(Cfg { numblock: ruby >= 2.7, itblock: config.it_block() })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let walk = Walk { cop, redefined: [false; 6], instance_evals: 0, offenses: [] }
+    walk.visit(file.parse.node())
+    move walk.offenses
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let w: Walker = Walker { redefined: Set.new(), instance_eval_count: 0, offenses: [], seen: Set.new(), numblock: self_.numblock, itblock: self_.itblock }
-    w.visit(file.parse.node())
-    w.offenses
-}
+/// The methods that never return. A program may redefine them.
+const FLOW_COMMANDS: [[u8]; 6] = [b"raise", b"fail", b"throw", b"exit", b"exit!", b"abort"]
 
-pub struct Walker {
-    /// `@redefined`.
-    redefined: Set<Vec<u8>>
+/// The walk of a file, in Parser's order: which commands count depends on the
+/// definitions seen before them.
+struct Walk {
+    cop: Configured
+    /// `@redefined`, by position in [FLOW_COMMANDS].
+    redefined: [bool; 6]
     /// `@instance_eval_count`.
-    instance_eval_count: u64
+    instance_evals: u64
     offenses: Vec<rn.offense.Offense>
-    seen: Set<(u64, u64)>
-    numblock: bool
-    itblock: bool
 }
 
-/// The children of a Parser `begin`/`kwbegin` built from Prism statements.
-pub fn stmts(s: Option<prism.StatementsNode>) -> Vec<prism.Node> {
-    ((match s { .Some(s) => Option<Vec<prism.Node>>.Some(({
-        let o1_: Vec<prism.Node> = []
-        for x0_ in s.body().iter() { o1_.push(x0_) }
-        o1_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-}
-
-pub fn paren_children(node: prism.ParenthesesNode) -> Vec<prism.Node> {
-    match node.body() {
-        .None => []
-        .Some(b) => match b.as_statements_node() {
-            .Some(s) => ({
-                let o3_: Vec<prism.Node> = []
-                for x2_ in s.body().iter() { o3_.push(x2_) }
-                o3_
-            })
-            .None => [b]
-        }
+priv fn Walk.visit(mut walk: Walk, node: prism.Node) {
+    if node.as_statements_node() is .Some(statements) {
+        walk.check(statements.body())
+    } else if node.as_call_node() is .Some(call) && is_instance_eval_block(call) {
+        walk.instance_evals += 1
+        walk.visit_children(node)
+        if !walk.cop.stays_counted(call) { walk.instance_evals -= 1 }
+        return
+    } else if node.as_unless_node() is .Some(branch) {
+        // Parser's `(if condition else_body then_body)`.
+        walk.visit(branch.predicate())
+        if branch.else_clause() is .Some(clause) { walk.visit(clause.as_node()) }
+        if branch.statements() is .Some(body) { walk.visit(body.as_node()) }
+        return
     }
+    walk.visit_children(node)
 }
 
-/// A keyword `BeginNode` whose Parser `kwbegin` holds the statements
-/// directly (no `rescue`/`ensure` child).
-pub fn plain_kwbegin(node: prism.BeginNode) -> bool {
-    node.begin_keyword_loc().is_some() && node.rescue_clause().is_none() && node.ensure_clause().is_none()
-}
-
-/// A Parser branch (`if_branch`, `else_branch`, `when` body): `None` for nil.
-pub fn branch(s: Option<prism.StatementsNode>) -> Option<Vec<prism.Node>> {
-    let v = stmts(s)
-    (if (!v.is_empty()) { Option.Some(v) } else { Option<Vec<prism.Node>>.None })
-}
-
-pub fn is_instance_eval_block(call: prism.CallNode) -> bool {
-    call.name().as_slice() == b"instance_eval" && (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-}
-
-pub fn Walker.on_begin(mut self_: Walker, exprs: [prism.Node]) {
-    let flow_reached: bool = false
-    let i4_: u64 = 0
-    for x5_ in exprs {
-        let (index, expr) = (i4_, x5_)
-        i4_ += 1
-        if flow_reached {
-            let loc = expr.location()
-            let range = (loc.start(), loc.end())
-            if self_.seen.insert(range) {
-                self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), range.0, range.1, Option<Vec<rn.offense.Edit>>.None))
-            }
-        } else if index < exprs.len() - 1 && self_.flow_expression(expr) { flow_reached = true }
-    }
-}
-
-/// `expressions.any? { flow_expression? }`, short-circuiting.
-pub fn Walker.any_flow(mut self_: Walker, exprs: [prism.Node]) -> bool {
-    for e in exprs { if self_.flow_expression(e) { return true } }
-    false
-}
-
-/// `flow_expression?` of a Parser branch (a single node or a `begin`).
-pub fn Walker.branch_flow(mut self_: Walker, b: [prism.Node]) -> bool { self_.any_flow(b) }
-
-pub fn Walker.flow_expression(mut self_: Walker, node: prism.Node) -> bool {
-    if node.as_return_node().is_some() || node.as_next_node().is_some() || node.as_break_node().is_some() || node.as_retry_node().is_some() || node.as_redo_node().is_some() { return true }
-    if node.as_call_node() is .Some(call) { return self_.flow_command_call(call) }
-    if node.as_parentheses_node() is .Some(p) { return self_.any_flow(paren_children(p)) }
-    if node.as_begin_node() is .Some(b) {
-        // An implicit `BeginNode` is never a statement.
-        return plain_kwbegin(b) && self_.any_flow(stmts(b.statements()))
-    }
-    if node.as_if_node() is .Some(n) {
-        let if_branch = branch(n.statements())
-        let else_branch: Option<Vec<prism.Node>> = match n.subsequent() {
-            .None => Option<Vec<prism.Node>>.None
-            .Some(s) => match s.as_else_node() {
-                .Some(e) => branch(e.statements())
-                .None => Option<Vec<prism.Node>>.Some([s])
-            }
-        }
-        return self_.check_if(move if_branch, move else_branch)
-    }
-    if node.as_unless_node() is .Some(n) {
-        let if_branch = (match n.else_clause() { .Some(e) => branch(e.statements()), .None => Option<Vec<prism.Node>>.None })
-        return self_.check_if(move if_branch, branch(n.statements()))
-    }
-    if node.as_case_node() is .Some(n) {
-        let else_branch = (match n.else_clause() { .Some(e) => branch(e.statements()), .None => Option<Vec<prism.Node>>.None })
-        let bodies = ({
-            let o7_: Vec<Option<Vec<prism.Node>>> = []
-            for c in n.conditions().iter() {
-                let x6_ = branch((match c.as_when_node() { .Some(w) => w.statements(), .None => Option<prism.StatementsNode>.None }))
-                o7_.push(x6_)
-            }
-            o7_
-        })
-        return self_.check_case(move else_branch, move bodies)
-    }
-    if node.as_case_match_node() is .Some(n) {
-        let else_branch = (match n.else_clause() { .Some(e) => branch(e.statements()), .None => Option<Vec<prism.Node>>.None })
-        let bodies = ({
-            let o9_: Vec<Option<Vec<prism.Node>>> = []
-            for c in n.conditions().iter() {
-                let x8_ = branch((match c.as_in_node() { .Some(i) => i.statements(), .None => Option<prism.StatementsNode>.None }))
-                o9_.push(x8_)
-            }
-            o9_
-        })
-        return self_.check_case(move else_branch, move bodies)
-    }
-    if node.as_def_node() is .Some(d) {
-        let name = d.name()
-        if rs.seq.contains(REDEFINABLE, name.as_slice()) { let _ = self_.redefined.insert(name.as_slice().to_vec()) }
-    }
-    false
-}
-
-pub fn Walker.check_if(mut self_: Walker, move if_branch: Option<Vec<prism.Node>>, move else_branch: Option<Vec<prism.Node>>) -> bool {
-    match (if_branch, else_branch) {
-        (.Some(i), .Some(e)) => self_.branch_flow(i) && self_.branch_flow(e)
-        _ => false
-    }
-}
-
-pub fn Walker.check_case(mut self_: Walker, move else_branch: Option<Vec<prism.Node>>, move bodies: Vec<Option<Vec<prism.Node>>>) -> bool {
-    let .Some(e) = else_branch else { return false }
-    if !self_.branch_flow(e) { return false }
-    for b in bodies {
-        match b {
-            .Some(b) => {
-                if !self_.branch_flow(b) { return false }
-            }
-            .None => return false
-        }
-    }
-    true
-}
-
-/// `flow_command?` on a call, then `report_on_flow_command?`.
-pub fn Walker.flow_command_call(mut self_: Walker, call: prism.CallNode) -> bool {
-    let name = call.name()
-    if call.is_safe_navigation() || (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) || !rs.seq.contains(REDEFINABLE, name.as_slice()) { return false }
-    match call.receiver() {
-        .Some(r) => rn.shapes.is_global_const(r, [b"Kernel"])
-        .None => self_.instance_eval_count == 0 && !self_.redefined.contains(name.as_slice().to_vec())
-    }
-}
-
-/// No `after_numblock`/`after_itblock` upstream: such a block is never
-/// counted back down.
-pub fn Walker.leaks_count(self_: Walker, call: prism.CallNode) -> bool {
-    match (match (match call.block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(b) => Option.Some(rn.shapes.block_kind(b)), .None => Option<rn.shapes.BlockKind>.None }) {
-        .Some(rn.shapes.BlockKind.Numblock) => self_.numblock
-        .Some(rn.shapes.BlockKind.Itblock) => self_.itblock
-        _ => false
-    }
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Walker.visit(mut self_: Walker, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn Walker.visit_direct(mut self_: Walker, node: prism.Node) {
-    match node.kind() {
-        .StatementsNode => self_.visit_statements_node(rs.opt.unwrap(node.as_statements_node()))
-        .ParenthesesNode => self_.visit_parentheses_node(rs.opt.unwrap(node.as_parentheses_node()))
-        .EmbeddedStatementsNode => self_.visit_embedded_statements_node(rs.opt.unwrap(node.as_embedded_statements_node()))
-        .BeginNode => self_.visit_begin_node(rs.opt.unwrap(node.as_begin_node()))
-        .UnlessNode => self_.visit_unless_node(rs.opt.unwrap(node.as_unless_node()))
-        .CallNode => self_.visit_call_node(rs.opt.unwrap(node.as_call_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn Walker.visit_below(mut self_: Walker, node: prism.Node) {
+priv fn Walk.visit_children(mut walk: Walk, node: prism.Node) {
     let at = node.index() + 1
-    let end = node.end()
-    while at < end {
+    while at < node.end() {
         let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
+        walk.visit(child)
         at = child.end()
     }
 }
 
-pub fn Walker.visit_statements_node(mut self_: Walker, node: prism.StatementsNode) {
-    let body: Vec<prism.Node> = ({
-        let o11_: Vec<prism.Node> = []
-        for x10_ in node.body().iter() { o11_.push(x10_) }
-        o11_
-    })
-    if body.len() >= 2 { self_.on_begin(body) }
-    self_.visit_below(node.as_node())
+priv fn is_instance_eval_block(call: prism.CallNode) -> bool {
+    call.name().as_slice() == b"instance_eval" && rn.shapes.literal_block(call).is_some()
 }
 
-pub fn Walker.visit_parentheses_node(mut self_: Walker, node: prism.ParenthesesNode) {
-    let children = paren_children(node)
-    self_.on_begin(children)
-    for c in children { self_.visit(c) }
+/// Upstream counts an `instance_eval` down in `after_block` alone, so one
+/// whose block is a `numblock` or `itblock` stays counted.
+priv fn Configured.stays_counted(cop: Configured, call: prism.CallNode) -> bool {
+    let .Some(block) = rn.shapes.literal_block(call) else { return false }
+    match rn.shapes.block_kind(block) {
+        .Block => false
+        .Numblock => cop.numblock
+        .Itblock => cop.itblock
+    }
 }
 
-pub fn Walker.visit_embedded_statements_node(mut self_: Walker, node: prism.EmbeddedStatementsNode) {
-    let children = stmts(node.statements())
-    self_.on_begin(children)
-    for c in children { self_.visit(c) }
+/// `on_begin`: everything after the first statement that leaves.
+priv fn Walk.check(mut walk: Walk, statements: prism.NodeList) {
+    if statements.len() < 2 { return }
+    let last = statements.len() - 1
+    let left = false
+    for i in 0..=last {
+        if left {
+            let range = statements.at(i).location()
+            walk.offenses.push(rn.offense.Offense { severity: .Warning, ..rn.offense.Offense.new(COP_NAME, "Unreachable code detected.", range.start(), range.end()) })
+        } else if i < last {
+            left = walk.leaves(statements.at(i))
+        }
+    }
 }
 
-pub fn Walker.visit_begin_node(mut self_: Walker, node: prism.BeginNode) {
-    if plain_kwbegin(node) {
-        let children = stmts(node.statements())
-        self_.on_begin(children)
-        for c in children { self_.visit(c) }
-        if node.else_clause() is .Some(e) { self_.visit_direct(e.as_node()) }
-    } else { self_.visit_below(node.as_node()) }
+/// `flow_expression?`. It notes the definitions it passes, so what it skips
+/// matters: a branch is only looked at when upstream would.
+priv fn Walk.leaves(mut walk: Walk, node: prism.Node) -> bool {
+    match node.kind() {
+        .ReturnNode | .NextNode | .BreakNode | .RetryNode | .RedoNode => true
+        .CallNode => walk.is_flow_command(node)
+        .StatementsNode => walk.any_leaves(node)
+        .ParenthesesNode => node.as_parentheses_node() is .Some(group) && group.body() is .Some(body) && walk.leaves(body)
+        .BeginNode => {
+            let .Some(group) = node.as_begin_node() else { return false }
+            if group.begin_keyword_loc().is_none() || group.rescue_clause().is_some() || group.ensure_clause().is_some() { return false }
+            walk.body_leaves(group.statements())
+        }
+        .IfNode => {
+            let .Some(branch) = node.as_if_node() else { return false }
+            let .Some(other) = branch.subsequent() else { return false }
+            let .Some(clause) = other.as_else_node() else { return walk.body_leaves(branch.statements()) && walk.leaves(other) }
+            clause.statements().is_some() && walk.body_leaves(branch.statements()) && walk.body_leaves(clause.statements())
+        }
+        .UnlessNode => {
+            let .Some(branch) = node.as_unless_node() else { return false }
+            branch.statements().is_some() && walk.else_leaves(branch.else_clause()) && walk.body_leaves(branch.statements())
+        }
+        .CaseNode => {
+            let .Some(branches) = node.as_case_node() else { return false }
+            walk.else_leaves(branches.else_clause()) && walk.all_leave(branches.conditions())
+        }
+        .CaseMatchNode => {
+            let .Some(branches) = node.as_case_match_node() else { return false }
+            walk.else_leaves(branches.else_clause()) && walk.all_leave(branches.conditions())
+        }
+        .DefNode => {
+            if node.as_def_node() is .Some(def) && flow_command(def.name().as_slice()) is .Some(i) { walk.redefined[i] = true }
+            false
+        }
+        _ => false
+    }
 }
 
-pub fn Walker.visit_unless_node(mut self_: Walker, node: prism.UnlessNode) {
-    // Parser: `(if cond else_body then_body)`.
-    self_.visit(node.predicate())
-    if node.else_clause() is .Some(e) { self_.visit_direct(e.as_node()) }
-    if node.statements() is .Some(s) { self_.visit_statements_node(s) }
+priv fn Walk.any_leaves(mut walk: Walk, node: prism.Node) -> bool {
+    let .Some(statements) = node.as_statements_node() else { return false }
+    let list = statements.body()
+    for i in 0..list.len() { if walk.leaves(list.at(i)) { return true } }
+    false
 }
 
-pub fn Walker.visit_call_node(mut self_: Walker, node: prism.CallNode) {
-    let ie = is_instance_eval_block(node)
-    if ie { self_.instance_eval_count += 1 }
-    self_.visit_below(node.as_node())
-    if ie && !self_.leaks_count(node) { self_.instance_eval_count -= 1 }
+priv fn Walk.body_leaves(mut walk: Walk, body: Option<prism.StatementsNode>) -> bool {
+    body is .Some(statements) && walk.any_leaves(statements.as_node())
 }
+
+priv fn Walk.else_leaves(mut walk: Walk, clause: Option<prism.ElseNode>) -> bool {
+    clause is .Some(clause) && walk.body_leaves(clause.statements())
+}
+
+/// Whether every `when` or `in` leaves.
+priv fn Walk.all_leave(mut walk: Walk, branches: prism.NodeList) -> bool {
+    for i in 0..branches.len() {
+        let branch = branches.at(i)
+        let body: Option<prism.StatementsNode> = if branch.as_when_node() is .Some(clause) {
+            clause.statements()
+        } else if branch.as_in_node() is .Some(clause) {
+            clause.statements()
+        } else {
+            .None
+        }
+        if !walk.body_leaves(body) { return false }
+    }
+    true
+}
+
+/// `flow_command?` and `report_on_flow_command?`.
+priv fn Walk.is_flow_command(walk: Walk, node: prism.Node) -> bool {
+    let .Some(call) = node.as_call_node() else { return false }
+    let .Some(i) = flow_command(call.name().as_slice()) else { return false }
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    match call.receiver() {
+        .Some(receiver) => rn.shapes.is_global_const(receiver, [b"Kernel"])
+        .None => walk.instance_evals == 0 && !walk.redefined[i]
+    }
+}
+
+priv fn flow_command(name: [u8]) -> Option<u64> { std.slice.find_index(FLOW_COMMANDS, { command => command == name }) }

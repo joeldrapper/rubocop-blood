@@ -4,118 +4,81 @@ pub const COP_NAME: str = "Naming/HeredocDelimiterNaming"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.NamingHeredocDelimiterNaming), notes: "0 diffs: spec corpus; rails, mastodon, discourse, sinatra, rubocop-rspec with own and default config; default repos with ForbiddenDelimiters as strings, [], nil, and mixed regexps (with options) and strings; edge cases (empty, quoted, backtick, interpolated, nested, CRLF, ISO-8859-1, non-ASCII and non-word delimiters). A non-array ForbiddenDelimiters or an invalid regexp goes to the bridge (upstream raises)" }
 
-pub const MSG: str = "Use meaningful heredoc delimiters."
-
-/// `Heredoc.OPENING_DELIMITER`.
-pub fn OPENING_DELIMITER() -> rx.Regex needs { rx.Cache } { rx.ruby("(<<[~-]?)['\"`]?([^'\"`]+)['\"`]?", 0) }
-
-@derive(Copy)
-pub struct HeredocDelimiterNaming {
-
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
+    let forbidden: Vec<rn.config.value.Regexp> = []
+    match options.get("ForbiddenDelimiters") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => {}
+        .Some(.Array(list)) => for value in list { forbidden.push(pattern(value)?) }
+        .Some(other) => return .Err("unsupported ForbiddenDelimiters ${other.inspect()}")
+    }
+    // `Heredoc::OPENING_DELIMITER`
+    let opening = rx.ruby("(<<[~-]?)['\"`]?([^'\"`]+)['\"`]?", 0)
+    .Ok(.NamingHeredocDelimiterNaming(Box.new(Configured { opening, forbidden })))
 }
 
-pub struct Cfg {
+priv fn pattern(value: rn.config.value.Value) -> Result<rn.config.value.Regexp, str> needs { rx.Cache } {
+    let regexp = match value {
+        .Regexp(regexp) => regexp.clone()
+        .Str(source) => rn.config.value.Regexp.new(source.clone(), 0)
+        other => return .Err("unsupported ForbiddenDelimiters entry ${other.inspect()}")
+    }
+    if regexp.compiled().is_none() { return .Err("invalid ForbiddenDelimiters entry ${regexp.source}") }
+    .Ok(move regexp)
+}
+
+pub struct Configured {
+    opening: rx.Regex
+    /// `ForbiddenDelimiters`.
     forbidden: Vec<rn.config.value.Regexp>
 }
 
-pub fn HeredocDelimiterNaming.name(self_: HeredocDelimiterNaming) -> str from {} { COP_NAME }
-
-pub fn HeredocDelimiterNaming.configure(self_: HeredocDelimiterNaming, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> needs { rx.Cache } {
-    let values: Vec<rn.config.value.Value> = match cop_config.get("ForbiddenDelimiters") {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => Vec.new()
-        .Some(rn.config.value.Value.Array(a)) => ({
-            let o1_: Vec<rn.config.value.Value> = []
-            for x0_ in a {
-                let x0_ = x0_.clone()
-                o1_.push(x0_)
-            }
-            o1_
-        })
-        .Some(v) => return .Err("unsupported ForbiddenDelimiters ${v.inspect()}")
-    }
-    let forbidden: Vec<rn.config.value.Regexp> = []
-    for v in move values {
-        let r = match v {
-            rn.config.value.Value.Regexp(r) => r
-            rn.config.value.Value.Str(s) => rn.config.value.Regexp.new(move s, 0)
-            other => {
-                return .Err("unsupported ForbiddenDelimiters entry ${other.inspect()}")
-            }
-        }
-        if r.compiled().is_none() {
-            return .Err("invalid ForbiddenDelimiters entry ${r.source}")
-        }
-        forbidden.push(move r)
-    }
-    .Ok(rn.cops.ConfiguredCop.NamingHeredocDelimiterNamingCfg(Box.new(Cfg { forbidden })))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_, raw: file.source.raw })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rx.Cache } {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.StringNode, prism.Kind.InterpolatedStringNode, prism.Kind.XStringNode, prism.Kind.InterpolatedXStringNode]) { w.on_node(w_cx, nodes.node(id)) }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    raw: [u8]
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `on_heredoc`, for a node with these locations; `empty` is
-/// `node.children.empty?`.
-pub fn Walker.on_string(mut self_: Walker, self__cx: WalkerCx, opening: Option<prism.Location>, closing: Option<prism.Location>, empty: bool) needs { rx.Cache } {
-    let .Some(opening) = (match opening { .Some(x2_) if (match x2_ { o => o.as_slice().starts_with(b"<<") }) => Option.Some(x2_), _ => Option<prism.Location>.None }) else { return }
-    if self_.meaningful_delimiters(self__cx, opening.as_slice()) { return }
-    let (begin, end) = if empty { (opening.start(), opening.end()) } else {
-        let .Some(closing) = closing else { return }
-        let start = closing.start()
-        let end = closing.end()
-        let raw = self__cx.raw
-        if end > start && raw[end - 1] == '\n' {
+    let src = file.source.raw
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.StringNode, .InterpolatedStringNode, .XStringNode, .InterpolatedXStringNode]) {
+        let .Some(heredoc) = heredoc(nodes.node(id)) else { continue }
+        if cop.is_meaningful(heredoc.opening.as_slice()) { continue }
+        let range = if heredoc.empty { heredoc.opening } else { heredoc.closing }
+        // Prism's closing takes in the line break, Parser's `heredoc_end` not.
+        let (begin, end) = (range.start(), range.end())
+        if end > begin && src[end - 1] == '\n' {
             end -= 1
-            if end > start && raw[end - 1] == '\r' { end -= 1 }
+            if end > begin && src[end - 1] == '\r' { end -= 1 }
         }
-        (start, end)
+        offenses.push(rn.offense.Offense.new(COP_NAME, "Use meaningful heredoc delimiters.", begin, end))
     }
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+    move offenses
 }
 
-pub fn Walker.meaningful_delimiters(self_: Walker, self__cx: WalkerCx, source: [u8]) -> bool needs { rx.Cache } {
-    let source = std.text.from_utf8_lossy(source)
-    // `delimiter_string`: '' without a match.
-    let delimiters: str = ""
-    if OPENING_DELIMITER().captures(source) is .Some(c) && c.pos(2) is .Some((from, to)) {
-        delimiters = std.text.from_utf8_lossy(std.bytes.of_str(source)[from..to])
-    }
-    // `/\w/` is ASCII.
-    if !std.bytes.of_str(delimiters).any({ b => rs.byte.is_ascii_alphanumeric(b) || b == '_' }) { return false }
-    !self__cx.cfg.forbidden.any({ r => r.is_match(delimiters) })
+@derive(Copy)
+struct Heredoc {
+    opening: prism.Location
+    closing: prism.Location
+    empty: bool
 }
 
-pub fn Walker.on_node(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { rx.Cache } {
-    if node.as_string_node() is .Some(node) {
-        let node = node
-        let empty = node.content_loc().start().to_u32() == node.content_loc().end().to_u32()
-        self_.on_string(self__cx, node.opening_loc(), node.closing_loc(), empty)
-    } else if node.as_interpolated_string_node() is .Some(node) {
-        let node = node
-        let empty = node.parts().first().is_none()
-        self_.on_string(self__cx, node.opening_loc(), node.closing_loc(), empty)
-    } else if node.as_x_string_node() is .Some(node) {
-        let node = node
-        let empty = node.content_loc().start().to_u32() == node.content_loc().end().to_u32()
-        self_.on_string(self__cx, Option.Some(node.opening_loc()), Option.Some(node.closing_loc()), empty)
-    } else if node.as_interpolated_x_string_node() is .Some(node) {
-        let node = node
-        let empty = node.parts().first().is_none()
-        self_.on_string(self__cx, Option.Some(node.opening_loc()), Option.Some(node.closing_loc()), empty)
+priv fn heredoc(node: prism.Node) -> Option<Heredoc> {
+    let heredoc = if node.as_string_node() is .Some(text) {
+        Heredoc { opening: text.opening_loc()?, closing: text.closing_loc()?, empty: text.content_loc().as_slice().is_empty() }
+    } else if node.as_interpolated_string_node() is .Some(text) {
+        Heredoc { opening: text.opening_loc()?, closing: text.closing_loc()?, empty: text.parts().is_empty() }
+    } else if node.as_x_string_node() is .Some(text) {
+        Heredoc { opening: text.opening_loc(), closing: text.closing_loc(), empty: text.content_loc().as_slice().is_empty() }
+    } else {
+        let text = node.as_interpolated_x_string_node()?
+        Heredoc { opening: text.opening_loc(), closing: text.closing_loc(), empty: text.parts().is_empty() }
     }
+    if heredoc.opening.as_slice().starts_with(b"<<") { .Some(heredoc) } else { .None }
+}
+
+/// `meaningful_delimiters?`: the delimiter has a word character, which is ASCII
+/// only, and is not forbidden.
+priv fn Configured.is_meaningful(cop: Configured, opening: [u8]) -> bool needs { rx.Cache } {
+    let opening = std.text.from_utf8_lossy(opening)
+    let .Some(captures) = cop.opening.captures(opening) else { return false }
+    let .Some((from, to)) = captures.pos(2) else { return false }
+    let delimiter = opening[from..to]
+    if !std.slice.any(std.bytes.of_str(delimiter), { b => rn.unicode.is_ascii_word(b.to_u32()) }) { return false }
+    !cop.forbidden.any({ pattern => pattern.is_match(delimiter) })
 }

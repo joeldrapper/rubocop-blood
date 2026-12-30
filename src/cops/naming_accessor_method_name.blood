@@ -2,62 +2,51 @@ namespace rn.cops.naming_accessor_method_name
 
 pub const COP_NAME: str = "Naming/AccessorMethodName"
 
-pub const MSG_READER: str = "Do not prefix reader method names with `get_`."
-
-pub const MSG_WRITER: str = "Do not prefix writer method names with `set_`."
-
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.NamingAccessorMethodName), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, 5 repos (own and default config), parameter-shape edge cases; UseProjectIndex goes to the bridge" }
 
-@derive(Copy)
-pub struct AccessorMethodName {
-
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // With the project index, upstream also skips overrides of methods defined
+    // elsewhere (`overrides_inherited_method?`): leave that to the bridge.
+    if config.all_cops("UseProjectIndex") is .Some(setting) && setting.truthy() { return .Err("AllCops: UseProjectIndex") }
+    .Ok(.NamingAccessorMethodName(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn AccessorMethodName.name(self_: AccessorMethodName) -> str from {} { COP_NAME }
-
-pub fn AccessorMethodName.configure(self_: AccessorMethodName, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // With the project index, upstream also skips overrides of methods
-    // defined elsewhere (`overrides_inherited_method?`): leave that to
-    // the bridge.
-    if (match config.all_cops("UseProjectIndex") { .Some(x0_) => x0_.truthy(), .None => false }) { return .Err("AllCops: UseProjectIndex") }
-    .Ok(rn.cops.ConfiguredCop.NamingAccessorMethodNameCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let v = Visitor { offenses: [] }
-    for (_, node) in file.nodes().of(prism.Kind.DefNode) { v.visit_def_node(rs.opt.unwrap(node.as_def_node())) }
-    v.offenses
-}
-
-pub struct Visitor {
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Visitor.visit_def_node(mut self_: Visitor, node: prism.DefNode) {
-    if message(node) is .Some(message) {
-        let loc = node.name_loc()
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, message, loc.start(), loc.end(), Option<Vec<rn.offense.Edit>>.None))
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        if nodes.node(id).as_def_node() is .Some(def) && message(def) is .Some(message) {
+            let range = def.name_loc()
+            offenses.push(rn.offense.Offense.new(COP_NAME, move message, range.start(), range.end()))
+        }
     }
+    move offenses
 }
 
-/// The offense message for `node`, if it has one (`proper_attribute_name?`,
-/// then `bad_reader_name?` before `bad_writer_name?`).
-pub fn message(node: prism.DefNode) -> Option<str> {
-    let name = node.name()
-    let name = name.as_slice()
+/// `bad_reader_name?` and `bad_writer_name?`: a `get_*` without parameters, or
+/// a `set_*` with one, a plain required one.
+priv fn message(def: prism.DefNode) -> Option<str> {
+    let name = def.name().as_slice()
+    let reader = name.starts_with(b"get_")
+    if !reader && !name.starts_with(b"set_") { return .None }
+    // `proper_attribute_name?`
     if name.ends_with(b"!") || name.ends_with(b"?") || name.ends_with(b"=") { return .None }
-    let params = node.parameters()
-    if name.starts_with(b"get_") && (match params { .Some(p) => arg_count(p) == 0, .None => true }) { .Some(MSG_READER) } else if name.starts_with(b"set_") && (match params { .Some(p) => ({
-        arg_count(p) == 1 && (match p.requireds().first() { .Some(r) => r.as_required_parameter_node().is_some(), .None => false })
-    }), .None => false }) { .Some(MSG_WRITER) } else { .None }
+    if reader {
+        return if def.parameters() is .Some(list) && count(list) > 0 { .None } else { .Some("Do not prefix reader method names with `get_`.") }
+    }
+    let list = def.parameters()?
+    if count(list) != 1 || list.requireds().first()?.kind() != .RequiredParameterNode { return .None }
+    .Some("Do not prefix writer method names with `set_`.")
 }
 
 /// The number of children of Parser's `args` node.
-pub fn arg_count(p: prism.ParametersNode) -> u64 {
-    p.requireds().len() + p.optionals().len() + (if p.rest().is_some() { 1u64 } else { 0u64 }) + p.posts().len() + p.keywords().len() + (if p.keyword_rest().is_some() { 1u64 } else { 0u64 }) + (if p.block().is_some() { 1u64 } else { 0u64 })
+priv fn count(list: prism.ParametersNode) -> u64 {
+    let count = list.requireds().len() + list.optionals().len() + list.posts().len() + list.keywords().len()
+    if list.rest().is_some() { count += 1 }
+    if list.keyword_rest().is_some() { count += 1 }
+    if list.block().is_some() { count += 1 }
+    count
 }
