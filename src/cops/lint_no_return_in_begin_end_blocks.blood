@@ -4,90 +4,57 @@ pub const COP_NAME: str = "Lint/NoReturnInBeginEndBlocks"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNoReturnInBeginEndBlocks), notes: "0 diffs: spec corpus (35), rails/mastodon/discourse/sinatra/rubocop-rspec own+default config (44), 85 edge files at TargetRubyVersion 2.7 and 3.4 incl. CRLF and ISO-8859-1; no options, no autocorrect" }
 
-pub const MSG: str = "Do not `return` in `begin..end` blocks in assignment contexts."
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.LintNoReturnInBeginEndBlocks(Box.new(Configured {}))) }
 
 @derive(Copy)
-pub struct NoReturnInBeginEndBlocks {
+pub struct Configured {}
 
-}
-
-@derive(Copy)
-pub struct Cfg {
-
-}
-
-pub fn NoReturnInBeginEndBlocks.name(self_: NoReturnInBeginEndBlocks) -> str from {} { COP_NAME }
-
-pub fn NoReturnInBeginEndBlocks.configure(self_: NoReturnInBeginEndBlocks, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintNoReturnInBeginEndBlocksCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let w = Walker { in_asgn: false, armed: false, offenses: [] }
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    let chain: Vec<u32> = []
-    for id in nodes.ids_of(prism.Kind.ReturnNode) {
-        // The old walk called `on_return` from the enter hooks.
-        if !nodes.entered(id) { continue }
-        let (in_asgn, armed) = state(nodes, id, mut chain)
-        w.in_asgn = in_asgn
-        w.armed = armed
-        w.on_return(nodes.node(id))
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.ReturnNode) {
+        if !in_assigned_begin(nodes, id) { continue }
+        let range = nodes.node(id).location()
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, "Do not `return` in `begin..end` blocks in assignment contexts.", range.start(), range.end(), .None))
     }
-    w.offenses
+    move offenses
 }
 
-pub struct Walker {
-    in_asgn: bool
-    armed: bool
-    offenses: Vec<rn.offense.Offense>
+/// Whether the nearest `begin` around the `return` is anywhere below an
+/// assignment, with no method or lambda between the two.
+priv fn in_assigned_begin(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let outer = nodes.parent(id)
+    while outer is .Some(ancestor) {
+        let node = nodes.node(ancestor)
+        if is_scope(node) { return false }
+        if node.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_some() { return in_assignment(nodes, ancestor) }
+        outer = nodes.parent(ancestor)
+    }
+    false
 }
 
-/// The nodes upstream's callbacks fire on (see the module docs).
-pub fn assignment(node: prism.Node) -> bool {
-    match node {
-        k0_ if (k0_.kind() == prism.Kind.LocalVariableWriteNode || k0_.kind() == prism.Kind.InstanceVariableWriteNode || k0_.kind() == prism.Kind.ClassVariableWriteNode || k0_.kind() == prism.Kind.GlobalVariableWriteNode || k0_.kind() == prism.Kind.ConstantWriteNode || k0_.kind() == prism.Kind.ConstantPathWriteNode || k0_.kind() == prism.Kind.ConstantPathTargetNode || k0_.kind() == prism.Kind.LocalVariableOrWriteNode || k0_.kind() == prism.Kind.InstanceVariableOrWriteNode || k0_.kind() == prism.Kind.ClassVariableOrWriteNode || k0_.kind() == prism.Kind.GlobalVariableOrWriteNode || k0_.kind() == prism.Kind.ConstantOrWriteNode || k0_.kind() == prism.Kind.ConstantPathOrWriteNode || k0_.kind() == prism.Kind.CallOrWriteNode || k0_.kind() == prism.Kind.IndexOrWriteNode || k0_.kind() == prism.Kind.LocalVariableOperatorWriteNode || k0_.kind() == prism.Kind.InstanceVariableOperatorWriteNode || k0_.kind() == prism.Kind.ClassVariableOperatorWriteNode || k0_.kind() == prism.Kind.GlobalVariableOperatorWriteNode || k0_.kind() == prism.Kind.ConstantOperatorWriteNode || k0_.kind() == prism.Kind.ConstantPathOperatorWriteNode || k0_.kind() == prism.Kind.CallOperatorWriteNode || k0_.kind() == prism.Kind.IndexOperatorWriteNode) => true
+/// `any_def` or a lambda, which `return` leaves.
+priv fn is_scope(node: prism.Node) -> bool {
+    match node.kind() {
+        .DefNode | .LambdaNode => true
+        .CallNode => node.as_call_node() is .Some(call) && call.name().as_slice() == b"lambda" && rn.shapes.literal_block(call).is_some()
         _ => false
     }
 }
 
-/// `any_def_type?`, or a lambda block (`->` or `lambda { }`).
-pub fn inner_scope(node: prism.Node) -> bool {
-    if node.as_def_node().is_some() || node.as_lambda_node().is_some() { return true }
-    (match node.as_call_node() { .Some(c) => ({
-        c.name().as_slice() == b"lambda" && (match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-    }), .None => false })
-}
-
-pub fn Walker.on_return(mut self_: Walker, node: prism.Node) {
-    if !self_.armed { return }
-    let loc = node.location()
-    let (begin, end) = (loc.start(), loc.end())
-    if !self_.offenses.any({ o => o.begin == begin && o.end == end }) {
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
-    }
-}
-
-/// `(in_asgn, armed)` when the old walk entered `id`: the transitions of
-/// its ancestors, outermost first, in the enter hook of each one ruby-prism's
-/// visitor enters, and `in_asgn` set for the target of a
-/// `ConstantPathAndWriteNode` (Parser's `casgn` under the `and_asgn`).
-pub fn state(nodes: rn.cops.nodes.NodeIndex, id: u32, mut chain: Vec<u32>) -> (bool, bool) {
-    chain.clear()
-    rs.seq.extend(mut chain, nodes.ancestors(id))
-    let (in_asgn, armed) = (false, false)
-    let prev: Option<u32> = Option<u32>.None
-    let v4_ = chain
-    for i3_ in 0..v4_.len() {
-        let a = v4_[v4_.len() - 1 - i3_]
-        // The target is the writer's first child.
-        if prev is .Some(p) && nodes.kind(p) == prism.Kind.ConstantPathAndWriteNode && a == p + 1 { in_asgn = true }
-        prev = Option.Some(a)
-        if !nodes.entered(a) { continue }
-        let node = nodes.node(a)
-        if assignment(node) { in_asgn = true } else if inner_scope(node) { armed = false } else if node.as_begin_node() is .Some(b) {
-            if b.begin_keyword_loc().is_some() && in_asgn { armed = true }
+/// Upstream has no callback for `&&=`, but `A::B &&= value` still has a `casgn`
+/// for its target.
+priv fn in_assignment(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let child = id
+    while nodes.parent(child) is .Some(ancestor) {
+        match nodes.kind(ancestor) {
+            .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode | .ConstantPathTargetNode => return true
+            .LocalVariableOrWriteNode | .InstanceVariableOrWriteNode | .ClassVariableOrWriteNode | .GlobalVariableOrWriteNode | .ConstantOrWriteNode | .ConstantPathOrWriteNode | .CallOrWriteNode | .IndexOrWriteNode => return true
+            .LocalVariableOperatorWriteNode | .InstanceVariableOperatorWriteNode | .ClassVariableOperatorWriteNode | .GlobalVariableOperatorWriteNode | .ConstantOperatorWriteNode | .ConstantPathOperatorWriteNode | .CallOperatorWriteNode | .IndexOperatorWriteNode => return true
+            .ConstantPathAndWriteNode if child == ancestor + 1 => return true
+            _ => {}
         }
+        child = ancestor
     }
-    (in_asgn, armed)
+    false
 }

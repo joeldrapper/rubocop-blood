@@ -4,109 +4,71 @@ pub const COP_NAME: str = "Lint/LambdaWithoutLiteralBlock"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintLambdaWithoutLiteralBlock), notes: "Verified: spec corpus, 5 real repos (own and default config), -a/-A autocorrect on rails/mastodon/discourse and the spec corpus. No options." }
 
-pub const MSG: str = "lambda without a literal block is deprecated; use the proc without lambda instead."
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct LambdaWithoutLiteralBlock {
-
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintLambdaWithoutLiteralBlock(Box.new(Configured { numblock: config.target_ruby_version() >= 2.7, itblock: config.it_block() })))
 }
 
+/// Whether the target Ruby gives blocks that use `_1` and `it` their own types
+/// in Parser.
 @derive(Copy)
-pub struct Cfg {
-    /// Parser emits `numblock` from target Ruby 2.7 and `itblock` from 3.4;
-    /// below that, `_1`/`it` blocks are plain `block`s.
+pub struct Configured {
     numblock: bool
     itblock: bool
 }
 
-pub fn LambdaWithoutLiteralBlock.name(self_: LambdaWithoutLiteralBlock) -> str from {} { COP_NAME }
-
-pub fn LambdaWithoutLiteralBlock.configure(self_: LambdaWithoutLiteralBlock, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let ruby = config.target_ruby_version()
-    .Ok(rn.cops.ConfiguredCop.LintLambdaWithoutLiteralBlockCfg(Box.new(Cfg { numblock: ruby >= 2.7, itblock: config.it_block() })))
-}
-
-pub fn LambdaWithoutLiteralBlock.native_autocorrect(self_: LambdaWithoutLiteralBlock) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { block_bodies: [], offenses: [] }, WalkerCx { cfg: self_, src: file.source.raw, source: file.source })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.BlockNode, prism.Kind.LambdaNode]) {
-        let node = nodes.node(id)
-        if node.as_call_node() is .Some(node) { w.on_send(w_cx, node) } else if node.as_block_node() is .Some(node) { w.on_block(w_cx, node) } else if node.as_lambda_node() is .Some(node) { w.on_lambda(w_cx, node) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for (id, call) in nodes.calls() {
+        if call.name().as_slice() != b"lambda" || call.is_safe_navigation() || cop.has_plain_block(nodes, id, call) { continue }
+        if check(call, file.source) is .Some(offense) { offenses.push(move offense) }
     }
-    w.offenses
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    src: [u8]
-    source: view rn.source.SourceFile
+/// `node.parent&.block_type?`, which also holds for a call that is the whole
+/// body of some other block.
+priv fn Configured.has_plain_block(cop: Configured, nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode) -> bool {
+    if rn.shapes.literal_block(call) is .Some(block) && cop.is_plain(block.parameters()) { return true }
+    let .Some(body) = nodes.parent(id) else { return false }
+    let .Some(statements) = nodes.node(body).as_statements_node() else { return false }
+    if statements.body().len() != 1 { return false }
+    let .Some(outer) = nodes.parent_node(body) else { return false }
+    if outer.as_block_node() is .Some(block) { return cop.is_plain(block.parameters()) }
+    outer.as_lambda_node() is .Some(lambda) && cop.is_plain(lambda.parameters())
 }
 
-pub struct Walker {
-    /// Locations of calls that are a plain block's whole body.
-    block_bodies: Vec<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn loc(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
-}
-
-/// Whether Parser builds a plain `block` for this flavour of Prism block.
-pub fn Walker.plain(self_: Walker, self__cx: WalkerCx, kind: rn.shapes.BlockKind) -> bool {
-    match kind {
-        rn.shapes.BlockKind.Block => true
-        rn.shapes.BlockKind.Numblock => !self__cx.cfg.numblock
-        rn.shapes.BlockKind.Itblock => !self__cx.cfg.itblock
+/// Whether Parser calls a block with these parameters a `block`.
+priv fn Configured.is_plain(cop: Configured, parameters: Option<prism.Node>) -> bool {
+    let .Some(parameters) = parameters else { return true }
+    match parameters.kind() {
+        .NumberedParametersNode => !cop.numblock
+        .ItParametersNode => !cop.itblock
+        _ => true
     }
 }
 
-/// Records the body of a plain `block` when it is a single call.
-pub fn Walker.note_body(mut self_: Walker, self__cx: WalkerCx, kind: rn.shapes.BlockKind, body: Option<prism.Node>) {
-    if !self_.plain(self__cx, kind) { return }
-    let .Some(stmts) = (match body { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }) else { return }
-    let body = stmts.body()
-    if body.len() != 1 { return }
-    if (match body.first() { .Some(x0_) if (match x0_ { n => n.as_call_node().is_some() }) => Option.Some(x0_), _ => Option<prism.Node>.None }) is .Some(only) { self_.block_bodies.push(loc(only)) }
+priv fn check(call: prism.CallNode, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (begin, end) = first_argument(call)?
+    let (call_begin, call_end) = rn.shapes.send_range(call)
+    let text: Vec<u8> = []
+    source.buffer_bytes(begin, end, mut text)
+    let edit = rn.offense.Edit.replace(call_begin, call_end, move text)
+    .Some(rn.shapes.offense(COP_NAME, .Warning, "lambda without a literal block is deprecated; use the proc without lambda instead.", call_begin, call_end, .Some([move edit])))
 }
 
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
-    if call.name().as_slice() != b"lambda" || call.is_safe_navigation() { return }
-    if (match rn.shapes.literal_block(call) { .Some(b) => self_.plain(self__cx, rn.shapes.block_kind(b)), .None => false }) { return }
-    let l = call.location()
-    let here = (l.start(), l.end())
-    if self_.block_bodies.contains(here) { return }
-    let block_arg = (match call.block() { .Some(x1_) if (match x1_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x1_), _ => Option<prism.Node>.None })
-    let first = (match (match call.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) { .Some(x3_) => Option.Some(x3_), .None => ({
-        (match call.block() { .Some(x2_) if (match x2_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x2_), _ => Option<prism.Node>.None })
-    }) })
-    let .Some(first) = first else { return }
-    let symbol_proc = call.receiver().is_none() && call.arguments().is_none() && (match (match (match block_arg { .Some(b) => b.as_block_argument_node(), .None => Option<prism.BlockArgumentNode>.None }) { .Some(b) => b.expression(), .None => Option<prism.Node>.None }) { .Some(e) => e.as_symbol_node().is_some(), .None => false })
-    if symbol_proc { return }
-    let (b, e) = rn.shapes.send_range(call)
-    let (fb, fe) = loc(first)
-    // The argument's text as Parser's buffer holds it (UTF-8, LF), like
-    // the unchanged parts of the corrected file.
-    let fb = if rs.seq.get(self__cx.src, fb) == Option.Some('&') { fb + 1 } else { fb }
-    let replacement: Vec<u8> = Vec.new()
-    self__cx.source.buffer_bytes(fb, std.num.max(fe, fb), mut replacement)
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), b, e, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: b, end: e, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })])))
-}
-
-pub fn Walker.on_block(mut self_: Walker, self__cx: WalkerCx, node: prism.BlockNode) {
-    self_.note_body(self__cx, rn.shapes.block_kind(node), node.body())
-}
-
-pub fn Walker.on_lambda(mut self_: Walker, self__cx: WalkerCx, node: prism.LambdaNode) {
-    let kind = match node.parameters() {
-        .Some(p) if p.as_numbered_parameters_node().is_some() => rn.shapes.BlockKind.Numblock
-        .Some(p) if p.as_it_parameters_node().is_some() => rn.shapes.BlockKind.Itblock
-        _ => rn.shapes.BlockKind.Block
+/// The range of what replaces the call: its first argument, or the proc after
+/// the `&` when that is the only one. `None` for `lambda(&:symbol)`
+/// (`lambda_with_symbol_proc?`).
+priv fn first_argument(call: prism.CallNode) -> Option<(u64, u64)> {
+    if call.arguments() is .Some(arguments) {
+        let range = arguments.arguments().first()?.location()
+        return .Some((range.start(), range.end()))
     }
-    self_.note_body(self__cx, kind, node.body())
+    let argument = call.block()?.as_block_argument_node()?
+    if call.receiver().is_none() && argument.expression() is .Some(expression) && expression.kind() == .SymbolNode { return .None }
+    let range = argument.location()
+    .Some((range.start() + 1, range.end()))
 }
