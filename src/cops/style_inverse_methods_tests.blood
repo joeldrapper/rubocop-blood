@@ -1,43 +1,22 @@
 namespace rn.cops.style_inverse_methods
 
-priv fn cop() -> Configured {
-    Configured { methods: cop_pairs([("any?", "none?"), ("even?", "odd?"), ("==", "!="), ("=~", "!~"), ("<", ">="), (">", "<=")]), blocks: cop_pairs([("select", "reject"), ("select!", "reject!")]), correction_safe: false, static_interpolation: false }
-}
-
-priv fn run(src: str) -> (Vec<(str, str, Vec<(u64, u64, str)>)>, u64) needs { prism.C, std.sys.Env } {
-    let source = rn.source.SourceFile.from_bytes("t.rb", std.bytes.of_str(src))
-    let parse = prism.parse_latest(src)
-    let (offs, errors) = check(cop(), source, parse.node(), .None)
-    rs.seq.sort_by_key(mut offs, { o => o.begin })
-    let errors = errors.len()
-    let offs = ({
-        let o1_: Vec<(str, str, Vec<(u64, u64, str)>)> = []
-        for o in offs {
-            let x0_ = ({
-                (src[o.begin..o.end].clone(), "${o.message}", ({
-                    let o3_: Vec<(u64, u64, str)> = []
-                    for (b, e, t) in ({
-                        let o4_: Vec<(u64, u64, Vec<u8>)> = []
-                        if o.corrector is .Some(c) {
-                            for x5_ in c.as_replacements() { o4_.push(x5_.clone()) }
-                        }
-                        o4_
-                    }) {
-                        let x2_ = (b, e, std.text.from_utf8_lossy(t).clone())
-                        o3_.push(x2_)
-                    }
-                    o3_
-                }))
-            })
-            o1_.push(x0_)
+/// Each offense's source, message and replacements, and the number of cop errors.
+priv fn run(src: str) -> (Vec<(str, str, Vec<(u64, u64, str)>)>, u64) needs { prism.C, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let found = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n", COP_NAME, std.bytes.of_str(src))
+    found.offenses.sort_by_key({ offense => offense.begin })
+    let offenses: Vec<(str, str, Vec<(u64, u64, str)>)> = []
+    for offense in found.offenses {
+        let edits: Vec<(u64, u64, str)> = []
+        if offense.corrector is .Some(corrector) {
+            for (begin, end, text) in corrector.as_replacements() { edits.push((begin, end, std.text.from_utf8_lossy(text))) }
         }
-        o1_
-    })
-    (offs, errors)
+        offenses.push((src[offense.begin..offense.end].clone(), offense.message.clone(), move edits))
+    }
+    (move offenses, found.errors.len())
 }
 
 test "inverts methods" {
-    provide { prism.C, std.sys.Host, rx.Cache } {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
         let (offs, _) = run("!foo.any?\n")
         assert (offs.len()) == 1
         assert (offs[0].1) == "Use `none?` instead of inverting `any?`."
@@ -48,7 +27,7 @@ test "inverts methods" {
 }
 
 test "skips negated class checks and safe navigation" {
-    provide { prism.C, std.sys.Host, rx.Cache } {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
         assert (run("!!foo.any?\n").0.is_empty())
         assert (run("!(Foo < Bar)\n").0.is_empty())
         assert (run("!foo&.any?\n").0.is_empty())
@@ -58,7 +37,7 @@ test "skips negated class checks and safe navigation" {
 }
 
 test "inverts blocks and ignores inner negation" {
-    provide { prism.C, std.sys.Host, rx.Cache } {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
         let (offs, _) = run("y.reject { |k| !(k =~ /c/) }\n")
         assert (offs.len()) == 1
         assert (offs[0].1) == "Use `select` instead of inverting `reject`."
@@ -69,7 +48,7 @@ test "inverts blocks and ignores inner negation" {
 }
 
 test "regexp literal match is no send" {
-    provide { prism.C, std.sys.Host, rx.Cache } {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
         // `(match_with_lvasgn (regexp ...) x)` in Parser.
         assert (run("!(/re/ =~ x)\n").0.is_empty())
         assert (run("not /re/ =~ x\n").0.is_empty())
@@ -83,18 +62,9 @@ test "regexp literal match is no send" {
 }
 
 test "clobbering is a cop error" {
-    provide { prism.C, std.sys.Host, rx.Cache } {
+    provide { prism.C, std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, rn.tokens.lex.Lexer } {
         let (offs, errors) = run("(a == b).!\n")
         assert (offs.is_empty())
         assert (errors) == 1
     }
-}
-
-priv fn cop_pairs(p: [(view str, view str)]) -> Map<str, str> {
-    let m: Map<str, str> = Map.new()
-    for (k, v) in p {
-        let _ = m.insert("${k}", "${v}")
-        let _ = m.insert("${v}", "${k}")
-    }
-    m
 }
