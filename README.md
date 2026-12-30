@@ -50,6 +50,9 @@ Environment:
 - `RUBOCOP_NATIVE_WORKERS=N`: bridge workers (default: number of cores).
 - `RUBOCOP_NATIVE_WORKER=path`: use this `worker.rb` instead of the
   embedded one (development).
+- `RUBOCOP_NATIVE_CONFIG_HELPER=path`: the `config_helper.rb` to use. By
+  default it is looked for in `ruby/` beside the executable or a directory
+  above it, then above the working directory.
 - `RUBOCOP_NATIVE_ISEQ_CACHE=dir`: where workers cache compiled Ruby
   (default `~/.cache/rubocop-native/iseq`, or under `$XDG_CACHE_HOME`);
   empty turns the cache off.
