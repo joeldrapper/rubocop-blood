@@ -2,136 +2,108 @@ namespace rn.cops.lint_deprecated_class_methods
 
 pub const COP_NAME: str = "Lint/DeprecatedClassMethods"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintDeprecatedClassMethods), notes: "0 diffs: spec corpus, 10 corpus runs (own/default config), edge cases (::const, &., block-pass, splat, ::-call, Kernel/self receivers, attr booleans, Socket, op-assign, CRLF), difftest -a/-A (rails, mastodon, discourse) and -A specs; no options" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintDeprecatedClassMethods), notes: "0 diffs: spec corpus, 10 corpus runs (own/default config), edge cases (::const, &., block-pass, splat, ::-call, Kernel/self receivers, attr booleans, Socket, op-assign, CRLF), difftest -a/-A (rails, mastodon, discourse) and -A specs; no options" }
 
-@derive(Copy)
-pub struct DeprecatedClassMethods {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDeprecatedClassMethods(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn DeprecatedClassMethods.name(self_: DeprecatedClassMethods) -> str from {} { COP_NAME }
-
-pub fn DeprecatedClassMethods.configure(self_: DeprecatedClassMethods, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintDeprecatedClassMethodsCfg(Box.new(Cfg {})))
-}
-
-pub fn DeprecatedClassMethods.native_autocorrect(self_: DeprecatedClassMethods) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { file })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallOperatorWriteNode]) { w.on_node(w_cx, nodes.node(id)) }
-    w.offenses
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .CallOrWriteNode, .CallAndWriteNode, .CallOperatorWriteNode]) {
+        let .Some(send) = send(nodes.node(id)) else { continue }
+        let found = match send.receiver {
+            .Some(receiver) => on_receiver(send, receiver, file.source)
+            .None => without_receiver(send, file.source)
+        }
+        if found is .Some(offense) { offenses.push(offense) }
+    }
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// A Parser `send`, as the matcher needs it.
-pub struct Send {
+/// A Parser `send`.
+struct Send {
     receiver: Option<prism.Node>
     name: [u8]
-    selector: Option<prism.Location>
-    args: Vec<prism.Node>
-    range: (u64, u64)
+    selector: prism.Location
+    arguments: Vec<prism.Node>
+    begin: u64
+    end: u64
 }
 
-pub fn edit(begin: u64, end: u64, replacement: str) -> rn.offense.Edit {
-    rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None }
-}
-
-pub fn start(n: prism.Node) -> u64 { n.location().start() }
-
-pub fn end(n: prism.Node) -> u64 { n.location().end() }
-
-pub fn Walker.text(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) -> str { self__cx.file.source.text(begin, end).clone() }
-
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, move send: Send) {
-    let .Some(selector) = send.selector else { return }
-    let (sel_begin, sel_end) = (selector.start(), selector.end())
-    let recv = send.receiver
-    let nargs = send.args.len()
-    let name = send.name
-    let (prefer_method, socket): (Option<str>, bool) = if (name == b"clone" || name == b"dup" || name == b"freeze") && nargs == 0 && on_send_global(recv, [b"ENV"]) {
-        (if name == b"freeze" { Option<str>.None } else { Option.Some("to_h") }, false)
-    } else if name == b"exists?" && nargs == 1 && on_send_global(recv, [b"File", b"Dir"]) {
-        (Option.Some("exist?"), false)
-    } else if name == b"gethostbyaddr" && on_send_global(recv, [b"Socket"]) {
-        (Option.Some("Addrinfo#getnameinfo"), true)
-    } else if name == b"gethostbyname" && on_send_global(recv, [b"Socket"]) {
-        (Option.Some("Addrinfo.getaddrinfo"), true)
-    } else if name == b"attr" && recv.is_none() && nargs == 2 && (send.args[1].as_true_node().is_some() || send.args[1].as_false_node().is_some()) {
-        (Option<str>.None, false)
-    } else if name == b"iterator?" && recv.is_none() && nargs == 0 {
-        (Option.Some("block_given?"), false)
-    } else { return }
-    let (begin, stop) = match recv {
-        .Some(_) => (send.range.0, sel_end)
-        .None if send.name == b"attr" => send.range
-        .None => (sel_begin, sel_end)
+/// The `send` that a call is, or that `ENV.freeze ||= 1` reads, if its name is
+/// that of a deprecated method.
+priv fn send(node: prism.Node) -> Option<Send> {
+    if node.as_call_node() is .Some(call) {
+        if !is_deprecated_name(call.name().as_slice()) || call.is_safe_navigation() { return .None }
+        let (begin, end) = rn.shapes.send_range(call)
+        let arguments = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+        return .Some(Send { receiver: call.receiver(), name: call.name().as_slice(), selector: call.message_loc()?, arguments, begin, end })
     }
-    let edits: Vec<rn.offense.Edit> = []
-    let prefer = if send.name == b"attr" {
-        let attr = if send.args[1].as_true_node().is_some() { "attr_accessor" } else { "attr_reader" }
-        let first = send.args[0]
-        edits.push(edit(sel_begin, sel_end, attr))
-        edits.push(edit(end(first), end(send.args[1]), ""))
-        "${attr} ${self_.text(self__cx, start(first), end(first))}"
-    } else if socket { rs.opt.unwrap(prefer_method).clone() } else {
-        let prefer = match prefer_method {
-            .Some(m) => {
-                let r = (match recv { .Some(r) => Option.Some(self_.text(self__cx, start(r), end(r))), .None => Option<str>.None })
-                (match r { .Some(r) => "${r}.${m}", .None => m.clone() })
-            }
-            .None => "ENV"
-        }
-        if send.name == b"freeze" { edits.push(edit(send.range.0, send.range.1, "ENV")) } else { edits.push(edit(begin, stop, prefer)) }
-        prefer
-    }
-    let message = "`${self_.text(self__cx, begin, stop)}` is deprecated in favor of `${prefer}`."
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, begin, stop, (if (!socket) { Option.Some(edits) } else { Option<Vec<rn.offense.Edit>>.None })))
+    let write = rn.cops.util.attribute_write.of(node)?
+    if !is_deprecated_name(write.name) { return .None }
+    .Some(Send { receiver: .Some(write.receiver), name: write.name, selector: write.selector, arguments: [], begin: node.location().start(), end: write.selector.end() })
 }
 
-pub fn Walker.on_node(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    if node.as_call_node() is .Some(node) {
-        let node = node
-        if !node.is_safe_navigation() {
-            self_.on_send(self__cx, Send { receiver: node.receiver(), name: node.name().as_slice(), selector: node.message_loc(), args: rn.cops.util.parser_eq.parser_args(node.arguments(), node.block()), range: rn.shapes.send_range(node) })
-        }
-    } else if node.as_call_or_write_node() is .Some(node) {
-        let node = node
-        if !node.is_safe_navigation() {
-            self_.on_send(self__cx, op_send(node.receiver(), node.read_name().as_slice(), node.message_loc(), node.location().start()))
-        }
-    } else if node.as_call_and_write_node() is .Some(node) {
-        let node = node
-        if !node.is_safe_navigation() {
-            self_.on_send(self__cx, op_send(node.receiver(), node.read_name().as_slice(), node.message_loc(), node.location().start()))
-        }
-    } else if node.as_call_operator_write_node() is .Some(node) {
-        let node = node
-        if !node.is_safe_navigation() {
-            self_.on_send(self__cx, op_send(node.receiver(), node.read_name().as_slice(), node.message_loc(), node.location().start()))
-        }
+priv fn is_deprecated_name(name: [u8]) -> bool {
+    match name.len() {
+        3 => name == b"dup"
+        4 => name == b"attr"
+        5 => name == b"clone"
+        6 => name == b"freeze"
+        7 => name == b"exists?"
+        9 => name == b"iterator?"
+        13 => name == b"gethostbyaddr" || name == b"gethostbyname"
+        _ => false
     }
 }
 
-/// The zero-argument `send` an attribute op-assignment reads.
-pub fn op_send(receiver: Option<prism.Node>, name: [u8], selector: Option<prism.Location>, begin: u64) -> Send {
-    let stop = (match selector { .Some(s) => s.end(), .None => begin })
-    Send { receiver, name, selector, args: [], range: (begin, stop) }
+priv fn on_receiver(send: Send, receiver: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let end = send.selector.end()
+    if rn.shapes.is_global_const(receiver, [b"Socket"]) {
+        if send.name == b"gethostbyaddr" { return .Some(offense(source, send.begin, end, "Addrinfo#getnameinfo")) }
+        if send.name == b"gethostbyname" { return .Some(offense(source, send.begin, end, "Addrinfo.getaddrinfo")) }
+        return .None
+    }
+    if rn.shapes.is_global_const(receiver, [b"ENV"]) && send.arguments.is_empty() {
+        if send.name == b"freeze" { return .Some(offense(source, send.begin, end, "ENV").corrected_by([replace(send.begin, send.end, "ENV")])) }
+        if send.name == b"clone" || send.name == b"dup" { return .Some(renamed(send, receiver, "to_h", source)) }
+        return .None
+    }
+    if send.name == b"exists?" && send.arguments.len() == 1 && rn.shapes.is_global_const(receiver, [b"File", b"Dir"]) { return .Some(renamed(send, receiver, "exist?", source)) }
+    .None
 }
 
-pub fn on_send_global(recv: Option<prism.Node>, names: [[u8]]) -> bool { (match recv { .Some(r) => rn.shapes.is_global_const(r, names), .None => false }) }
+priv fn without_receiver(send: Send, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let (begin, end) = (send.selector.start(), send.selector.end())
+    if send.name == b"iterator?" && send.arguments.is_empty() { return .Some(offense(source, begin, end, "block_given?").corrected_by([replace(begin, end, "block_given?")])) }
+    if send.name != b"attr" || send.arguments.len() != 2 { return .None }
+    let method = match send.arguments[1].kind() {
+        .TrueNode => "attr_accessor"
+        .FalseNode => "attr_reader"
+        _ => return .None
+    }
+    let (attribute, flag) = (send.arguments[0].location(), send.arguments[1].location())
+    let preferred = "${method} ${source.text(attribute.start(), attribute.end())}"
+    .Some(offense(source, send.begin, send.end, preferred).corrected_by([replace(begin, end, method), rn.offense.Edit.remove(attribute.end(), flag.end())]))
+}
+
+/// The offense of a method that has another name now.
+priv fn renamed(send: Send, receiver: prism.Node, method: str, source: rn.source.SourceFile) -> rn.offense.Offense {
+    let location = receiver.location()
+    let preferred = "${source.text(location.start(), location.end())}.${method}"
+    let end = send.selector.end()
+    offense(source, send.begin, end, preferred).corrected_by([replace(send.begin, end, preferred)])
+}
+
+priv fn offense(source: rn.source.SourceFile, begin: u64, end: u64, preferred: str) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, "`${source.text(begin, end)}` is deprecated in favor of `${preferred}`.", begin, end).with_severity(.Warning)
+}
+
+priv fn replace(begin: u64, end: u64, text: str) -> rn.offense.Edit { rn.offense.Edit.replace(begin, end, std.bytes.of_str(text)) }

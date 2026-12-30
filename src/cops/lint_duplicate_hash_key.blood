@@ -2,126 +2,128 @@ namespace rn.cops.lint_duplicate_hash_key
 
 pub const COP_NAME: str = "Lint/DuplicateHashKey"
 
-pub const MSG: str = "Duplicated key in hash literal."
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintDuplicateHashKey), notes: "0 diffs: spec corpus, 10 repos (own/default config), edge cases (empty %q()/heredoc keys, numerics under 2.7/3.4, consts, __FILE__, kwargs); no options, no autocorrect; Parser key equality via util::ParserEq" }
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintDuplicateHashKey), notes: "0 diffs: spec corpus, 10 repos (own/default config), edge cases (empty %q()/heredoc keys, numerics under 2.7/3.4, consts, __FILE__, kwargs); no options, no autocorrect; Parser key equality via util::ParserEq" }
+const MSG: str = "Duplicated key in hash literal."
 
-@derive(Copy)
-pub struct DuplicateHashKey {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintDuplicateHashKey(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn DuplicateHashKey.name(self_: DuplicateHashKey) -> str from {} { COP_NAME }
-
-pub fn DuplicateHashKey.configure(self_: DuplicateHashKey, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintDuplicateHashKeyCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
     let whitequark = file.config.parser_engine() == "parser_whitequark"
-    let enc = file.source.encoding()
-    let c = Checker { eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), stale_heredoc_hash: whitequark, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, offenses: [] }
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.HashNode, prism.Kind.KeywordHashNode]) {
-        let n = nodes.node(id)
-        if n.as_hash_node() is .Some(h) { c.on_hash(h.elements()) } else if n.as_keyword_hash_node() is .Some(h) { c.on_hash(h.elements()) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.HashNode, .KeywordHashNode]) {
+        let .Some(elements) = rn.cops.bundler_gem_comment.gem_declaration.hash_elements(nodes.node(id)) else { continue }
+        if elements.len() < 2 { continue }
+        let keys = keys(elements)
+        if rn.cops.util.quick_compare.all_differ(keys) { continue }
+        keys.retain { key => is_constant(key) || is_recursive_basic_literal(key, whitequark) }
+        for duplicate in duplicates(keys, whitequark, file) { offenses.push(offense(duplicate)) }
     }
-    c.offenses
+    move offenses
 }
 
-pub struct Checker {
-    eq: rn.cops.util.parser_eq.ParserEq
-    offenses: Vec<rn.offense.Offense>
+priv fn keys(elements: prism.NodeList) -> Vec<prism.Node> {
+    let keys: Vec<prism.Node> = Vec.with_capacity(elements.len())
+    for i in 0..elements.len() { if elements.at(i).as_assoc_node() is .Some(pair) { keys.push(pair.key()) } }
+    move keys
 }
 
-pub fn Checker.on_hash(mut self_: Checker, elements: prism.NodeList) needs { std.sys.Env } {
-    let seen: Set<Vec<u8>> = Set.new()
-    for e in elements.iter() {
-        let .Some(pair) = e.as_assoc_node() else { continue }
-        let key = pair.key()
-        if !(recursive_basic_literal(key, self_.eq.fold_signed_numeric) || is_const(key)) { continue }
-        if seen.insert(self_.eq.sexp(key)) { continue }
-        let l = key.location()
-        let end = l.end()
-        if (match label_closing(key) { .Some(c) => c.ends_with(b":"), .None => false }) { end -= 1 }
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), l.start(), end, Option<Vec<rn.offense.Edit>>.None))
+/// The keys that an earlier one is `eql?` to: upstream puts them in a set.
+priv fn duplicates(keys: [prism.Node], whitequark: bool, file: rn.cops.FileContext) -> Vec<prism.Node> needs { std.sys.Env } {
+    let parser = rn.cops.util.parser_eq.ParserEq { stale_heredoc_hash: whitequark, ..rn.cops.util.parser_eq.ParserEq.for_file(file) }
+    let previous: Set<Vec<u8>> = Set.new()
+    [key for key in keys if !previous.insert(parser.sexp(key))]
+}
+
+/// The offense at a key, without the colon of a label.
+priv fn offense(key: prism.Node) -> rn.offense.Offense {
+    let location = key.location()
+    let end = location.end()
+    if (key.kind() == .SymbolNode || key.kind() == .InterpolatedSymbolNode) && location.as_slice().ends_with(b":") { end -= 1 }
+    rn.offense.Offense.new(COP_NAME, MSG.clone(), location.start(), end).with_severity(.Warning)
+}
+
+/// `const_type?`: `__ENCODING__` is `Encoding::UTF_8`.
+priv fn is_constant(node: prism.Node) -> bool { rn.shapes.is_const(node) || node.kind() == .SourceEncodingNode }
+
+/// `recursive_basic_literal?` of Parser's node for `node`. The Parser gem folds
+/// the sign of `- 1` into the literal.
+priv fn is_recursive_basic_literal(node: prism.Node, whitequark: bool) -> bool {
+    match node.kind() {
+        .StringNode | .XStringNode | .RegularExpressionNode | .SymbolNode | .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => return true
+        .TrueNode | .FalseNode | .NilNode | .SourceFileNode | .SourceLineNode => return true
+        _ => {}
+    }
+    if parts(node) is .Some(parts) { return parts.all { part => is_literal_part(part, whitequark) } }
+    if children(node) is .Some(children) { return children.all { child => is_recursive_basic_literal(child, whitequark) } }
+    if node.as_and_node() is .Some(both) { return is_recursive_basic_literal(both.left(), whitequark) && is_recursive_basic_literal(both.right(), whitequark) }
+    if node.as_or_node() is .Some(either) { return is_recursive_basic_literal(either.left(), whitequark) && is_recursive_basic_literal(either.right(), whitequark) }
+    if node.as_assoc_node() is .Some(pair) { return is_recursive_basic_literal(pair.key(), whitequark) && is_recursive_basic_literal(pair.value(), whitequark) }
+    if node.as_range_node() is .Some(range) { return is_missing_or_literal(range.left(), whitequark) && is_missing_or_literal(range.right(), whitequark) }
+    if node.as_parentheses_node() is .Some(parentheses) { return is_missing_or_literal(parentheses.body(), whitequark) }
+    node.as_call_node() is .Some(call) && is_literal_operation(call, whitequark)
+}
+
+/// The parts of a literal with interpolation.
+priv fn parts(node: prism.Node) -> Option<prism.NodeList> {
+    match node.kind() {
+        .InterpolatedStringNode => .Some(node.as_interpolated_string_node()?.parts())
+        .InterpolatedSymbolNode => .Some(node.as_interpolated_symbol_node()?.parts())
+        .InterpolatedXStringNode => .Some(node.as_interpolated_x_string_node()?.parts())
+        .InterpolatedRegularExpressionNode => .Some(node.as_interpolated_regular_expression_node()?.parts())
+        _ => .None
     }
 }
 
-/// The closing of a symbol key (`:` or `":` for a label).
-pub fn label_closing(key: prism.Node) -> Option<[u8]> {
-    if key.as_symbol_node() is .Some(s) {
-        return (match s.closing_loc() { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None })
-    }
-    (match (match key.as_interpolated_symbol_node() { .Some(s) => s.closing_loc(), .None => Option<prism.Location>.None }) { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None })
-}
-
-/// `const_type?` (`__ENCODING__` is `Encoding.UTF_8`).
-pub fn is_const(node: prism.Node) -> bool {
-    node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() || node.as_source_encoding_node().is_some()
-}
-
-/// rubocop-ast's `recursive_basic_literal?` on the Parser node for `node`.
-pub fn recursive_basic_literal(node: prism.Node, fold: bool) -> bool {
-    if node.as_call_node() is .Some(c) {
-        if fold && rn.cops.util.parser_eq.signed_numeric(c).is_some() { return true }
-        rn.shapes.literal_block(c).is_none() && !c.is_safe_navigation() && rs.seq.contains(METHODS_recursive_basic_literal, c.name().as_slice()) && (match c.receiver() { .Some(r) => recursive_basic_literal(r, fold), .None => false }) && rn.cops.util.parser_eq.parser_args(c.arguments(), c.block()).all({ a => recursive_basic_literal(a, fold) })
-    } else if node.as_and_node() is .Some(n) {
-        recursive_basic_literal(n.left(), fold) && recursive_basic_literal(n.right(), fold)
-    } else if node.as_or_node() is .Some(n) {
-        recursive_basic_literal(n.left(), fold) && recursive_basic_literal(n.right(), fold)
-    } else if node.as_interpolated_string_node() is .Some(n) { recursive_basic_literal_parts(fold, n.parts()) } else if node.as_interpolated_symbol_node() is .Some(n) { recursive_basic_literal_parts(fold, n.parts()) } else if node.as_interpolated_x_string_node() is .Some(n) { recursive_basic_literal_parts(fold, n.parts()) } else if node.as_interpolated_regular_expression_node() is .Some(n) { recursive_basic_literal_parts(fold, n.parts()) } else if node.as_array_node() is .Some(n) { recursive_basic_literal_all(fold, n.elements()) } else if node.as_hash_node() is .Some(n) { recursive_basic_literal_all(fold, n.elements()) } else if node.as_keyword_hash_node() is .Some(n) { recursive_basic_literal_all(fold, n.elements()) } else if node.as_assoc_node() is .Some(n) {
-        recursive_basic_literal(n.key(), fold) && recursive_basic_literal(n.value(), fold)
-    } else if node.as_range_node() is .Some(n) {
-        (match n.left() { .Some(l) => recursive_basic_literal(l, fold), .None => true }) && (match n.right() { .Some(r) => recursive_basic_literal(r, fold), .None => true })
-    } else if node.as_parentheses_node() is .Some(n) {
-        (match n.body() { .Some(b) => match b.as_statements_node() {
-            .Some(s) => recursive_basic_literal_all(fold, s.body())
-            .None => recursive_basic_literal(b, fold)
-        }, .None => true })
-    } else {
-        node.as_string_node().is_some() || node.as_x_string_node().is_some() || node.as_regular_expression_node().is_some() || node.as_symbol_node().is_some() || node.as_integer_node().is_some() || node.as_float_node().is_some() || node.as_rational_node().is_some() || node.as_imaginary_node().is_some() || node.as_true_node().is_some() || node.as_false_node().is_some() || node.as_nil_node().is_some() || node.as_source_file_node().is_some() || node.as_source_line_node().is_some()
+/// The nodes that make up a collection, or a list of statements.
+priv fn children(node: prism.Node) -> Option<prism.NodeList> {
+    match node.kind() {
+        .ArrayNode => .Some(node.as_array_node()?.elements())
+        .HashNode => .Some(node.as_hash_node()?.elements())
+        .KeywordHashNode => .Some(node.as_keyword_hash_node()?.elements())
+        .StatementsNode => .Some(node.as_statements_node()?.body())
+        _ => .None
     }
 }
 
-pub const METHODS_recursive_basic_literal: [[u8]; 10] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<", b"*", b"!", b"<=>"]
-
-pub fn recursive_basic_literal_all(fold: bool, list: prism.NodeList) -> bool {
-    ({
-        let o1_ = true
-        for x0_ in list.iter() {
-            let n = x0_
-            if !(recursive_basic_literal(n, fold)) {
-                o1_ = false
-                break
-            }
+priv fn is_literal_part(part: prism.Node, whitequark: bool) -> bool {
+    if part.as_embedded_statements_node() is .Some(embedded) {
+        return match embedded.statements() {
+            .Some(statements) => is_recursive_basic_literal(statements.as_node(), whitequark)
+            .None => true
         }
-        o1_
-    })
+    }
+    // `#@a` is the variable itself.
+    part.kind() != .EmbeddedVariableNode && is_recursive_basic_literal(part, whitequark)
 }
 
-pub fn recursive_basic_literal_parts(fold: bool, list: prism.NodeList) -> bool {
-    ({
-        let o3_ = true
-        for x2_ in list.iter() {
-            let p = x2_
-            if !(({
-                if p.as_string_node().is_some() { true } else if p.as_embedded_statements_node() is .Some(e) {
-                    (match e.statements() { .Some(s) => recursive_basic_literal_all(fold, s.body()), .None => true })
-                } else {
-                    // `#@a` is the variable itself.
-                    p.as_embedded_variable_node().is_none() && recursive_basic_literal(p, fold)
-                }
-            })) {
-                o3_ = false
-                break
-            }
-        }
-        o3_
-    })
+priv fn is_missing_or_literal(node: Option<prism.Node>, whitequark: bool) -> bool {
+    match node {
+        .Some(node) => is_recursive_basic_literal(node, whitequark)
+        .None => true
+    }
+}
+
+/// An operator or `not` on literals: `1 * 2`, `!true`.
+priv fn is_literal_operation(call: prism.CallNode, whitequark: bool) -> bool {
+    if whitequark && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return true }
+    if !is_literal_operator(call.name().as_slice()) || call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return false }
+    let .Some(receiver) = call.receiver() else { return false }
+    is_recursive_basic_literal(receiver, whitequark) && rn.cops.util.parser_eq.parser_args(call.arguments(), call.block()).all { argument => is_recursive_basic_literal(argument, whitequark) }
+}
+
+/// `COMPARISON_OPERATORS`, `*`, `!` and `<=>`
+priv fn is_literal_operator(name: [u8]) -> bool {
+    match name.len() {
+        1 => name == b">" || name == b"<" || name == b"*" || name == b"!"
+        2 => name == b"==" || name == b"!=" || name == b"<=" || name == b">="
+        3 => name == b"===" || name == b"<=>"
+        _ => false
+    }
 }

@@ -2,643 +2,455 @@ namespace rn.cops.lint_ambiguous_regexp_literal
 
 pub const COP_NAME: str = "Lint/AmbiguousRegexpLiteral"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintAmbiguousRegexpLiteral), notes: "0 diffs: spec corpus, corpus (own/default config), default repos at whitequark 3.1/3.4 and parser_prism 3.3/4.0/4.1, edge files; -a/-A via the bridge. native_autocorrect off: natively, whitequark <3.2 `_1 /x/i.foo` gets no correction (upstream `_1(/x/i.foo)`); `prism` engine bridges" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintAmbiguousRegexpLiteral), notes: "0 diffs: spec corpus, corpus (own/default config), default repos at whitequark 3.1/3.4 and parser_prism 3.3/4.0/4.1, edge files; -a/-A via the bridge. native_autocorrect off: natively, whitequark <3.2 `_1 /x/i.foo` gets no correction (upstream `_1(/x/i.foo)`); `prism` engine bridges" }
 
-pub const MSG: str = "Ambiguous regexp literal. Parenthesize the method arguments if it's surely a regexp literal, or add a whitespace to the right of the `/` if it should be a division."
+pub const AUTOCORRECTS: bool = true
 
-pub const PRISM_WARNING: str = "ambiguous `/`; wrap regexp in parentheses or add a space after `/` operator"
+const MSG: str = "Ambiguous regexp literal. Parenthesize the method arguments if it's surely a regexp literal, or add a whitespace to the right of the `/` if it should be a division."
+const PRISM_WARNING: str = "ambiguous `/`; wrap regexp in parentheses or add a space after `/` operator"
 
-/// Why upstream raises instead of correcting.
-@derive(Copy, Eq)
-pub enum Crash {
-    KeywordMap
-    CollectionMap
-    NilSelector
-    NilParent
-    NilCallType
-    Corrector
-}
-
-pub fn Crash.message(self_: Crash) -> str {
-    match self_ {
-        .KeywordMap => "undefined method `selector' for an instance of Parser::Source::Map::Keyword"
-        .CollectionMap => "undefined method `selector' for an instance of Parser::Source::Map::Collection"
-        .NilSelector => "undefined method `end' for nil"
-        .NilParent => "undefined method `parent' for nil"
-        .NilCallType => "undefined method `call_type?' for nil"
-        .Corrector => "corrector error"
-    }
-}
-
-@derive(Copy)
-pub struct AmbiguousRegexpLiteral {
-
-}
-
-@derive(Copy)
-pub struct Cfg {
-    /// The Prism version whose warnings stand for the parser's diagnostics
-    /// (`None`: the parser emits none).
-    version: Option<prism.Version>
-    /// The Parser gem below 3.2 lexes a numbered parameter (`_1`) as a
-    /// method name, so `_1 /x/i` is a command call with a regexp there,
-    /// where Prism sees a local variable divided.
-    numparam_command: bool
-    /// The Parser gem below 3.3 counts `/#{"a"}/` as a static regexp.
-    legacy_static: bool
-}
-
-pub fn AmbiguousRegexpLiteral.name(self_: AmbiguousRegexpLiteral) -> str from {} { COP_NAME }
-
-pub fn AmbiguousRegexpLiteral.configure(self_: AmbiguousRegexpLiteral, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
     let target = config.target_ruby_version()
     let engine = config.parser_engine()
     let whitequark = engine == "parser_whitequark"
-    let version = match engine {
-        "parser_whitequark" => Option.Some(prism.Version.CRuby4_0)
-        "parser_prism" if target >= 4.1 => Option<prism.Version>.None
-        "parser_prism" if target < 3.4 => Option.Some(prism.Version.CRuby3_3)
-        "parser_prism" if target < 4.0 => Option.Some(prism.Version.CRuby3_4)
-        "parser_prism" => Option.Some(prism.Version.CRuby4_0)
-        other => return .Err("unsupported ParserEngine ${other}")
-    }
-    .Ok(rn.cops.ConfiguredCop.LintAmbiguousRegexpLiteralCfg(Box.new(Cfg { version, numparam_command: whitequark && target < 3.2, legacy_static: whitequark && target < 3.3 })))
+    if !whitequark && engine != "parser_prism" { return .Err("unsupported ParserEngine ${engine}") }
+    .Ok(.LintAmbiguousRegexpLiteral(Box.new(Configured {
+        version: if whitequark { .Some(.CRuby4_0) } else { prism_version(target) },
+        numbered_commands: whitequark && target < 3.2,
+        legacy_static_regexp: whitequark && target < 3.3,
+    })))
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
-    let .Some(version) = self_.version else { return [] }
-    let src = file.source.raw[..]
-    // The warning needs whitespace before the `/`; most files have no
-    // such regexp and skip the second parse.
-    let (candidates, candidates_cx) = (Candidates { found: false, numparam_command: self_.numparam_command, numparam_slashes: [] }, CandidatesCx { src })
-    let index = file.nodes()
-    // The old walk checked the nodes its enter hooks saw.
-    for id in index.ids_of_any(CANDIDATE_KINDS) {
-        if index.entered(id) { candidates.check(candidates_cx, index.node(id)) }
-    }
-    let numparam = candidates.numparam_slashes
-    if !candidates.found && numparam.is_empty() { return [] }
-    let diags: Vec<u64> = []
-    if candidates.found {
-        // The runner's parse is for the latest Prism version, which no
-        // longer warns: parse again for one that does (same bytes, so
-        // the offsets line up with the runner's tree).
-        let options = prism.Options.default().version(version).build()
-        let reparse = prism.parse_with_options(src, options)
-        for w in reparse.warnings() {
-            let start = w.location().start()
-            if w.message() == PRISM_WARNING && !diags.contains(start) { diags.push(start) }
-        }
-    }
-    // The Parser gem's own diagnostics for `_1 /x/`, in source order.
-    for (slash, _) in numparam {
-        let at: u64 = 0
-        while at < diags.len() && diags[at] <= slash { at += 1 }
-        diags.insert(at, slash) catch { _ => rs.panic<()>("insertion index is in range") }
-    }
-    if diags.is_empty() { return [] }
-    let (walker, walker_cx) = (Walker { stack: [], plans: [], legacy_static: self_.legacy_static }, WalkerCx { src, diags })
-    // The old walk's stack held the ancestors its enter hooks saw,
-    // outermost first; only regexps get past `check`'s first test.
-    for id in index.ids_of_any(REGEXP_KINDS) {
-        if !index.entered(id) { continue }
-        walker.stack.clear()
-        for a in index.ancestors(id) {
-            if index.entered(a) { walker.stack.push(index.node(a)) }
-        }
-        walker.stack.reverse()
-        walker.check(walker_cx, index.node(id))
-    }
-    let plans = walker.plans
-    for (slash, call) in numparam { plans.push((slash, numparam_plan(src, slash, call))) }
-    let offenses: Vec<rn.offense.Offense> = []
-    for d in diags {
-        // No regexp starting there: `nil.parent` raises upstream.
-        let plan = plan_for(plans, d)
-        let (begin, end) = (d, d + 1)
-        let corrector = Option<rn.corrector.Corrector>.None
-        let before_block = match plan {
-            .Err(Crash.NilParent | Crash.NilCallType) => true
-            _ => false
-        }
-        if before_block || file.enabled_lines(COP_NAME, begin, end) {
-            match plan {
-                .Ok(c) => { corrector = Option.Some(move c) }
-                .Err(crash) => {
-                    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option<u64>.None, column: Option<u64>.None, class: "NoMethodError", message: crash.message() })
-                    break
-                }
-            }
-        }
-        offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message: MSG.clone(), begin, end, correctable: true, corrector, ..rn.offense.Offense.default() })
-    }
-    offenses
-}
-
-/// A Parser ancestor of the regexp, as `find_offense_node` and
-/// `add_parentheses` see it.
-/// The plan recorded for the diagnostic at `d`.
-pub fn plan_for(plans: [(u64, Result<rn.corrector.Corrector, Crash>)], d: u64) -> Result<rn.corrector.Corrector, Crash> {
-    for (p, plan) in plans {
-        if p == d { return plan.clone() }
-    }
-    .Err(Crash.NilParent)
+/// The version that the translation parses as, if it is one that warns.
+priv fn prism_version(target: f64) -> Option<prism.Version> {
+    if target >= 4.1 { return .None }
+    if target >= 4.0 { return .Some(.CRuby4_0) }
+    if target >= 3.4 { return .Some(.CRuby3_4) }
+    .Some(.CRuby3_3)
 }
 
 @derive(Copy)
-pub struct PNode {
-    kind: Kind
+pub struct Configured {
+    /// The Prism version whose warnings stand for the parser's diagnostics, if the
+    /// parser has any.
+    version: Option<prism.Version>
+    /// The Parser gem below 3.2 lexes a numbered parameter as a method name, so
+    /// `_1 /x/i` is a command with a regexp, where Prism sees a division.
+    numbered_commands: bool
+    /// The Parser gem below 3.3 counts `/#{"a"}/` as a static regexp.
+    legacy_static_regexp: bool
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for diagnostic in cop.diagnostics(file) {
+        let slash = diagnostic.slash
+        let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), slash, slash + 1).with_severity(.Warning)
+        offense.correctable = true
+        let correction = cop.correction(diagnostic, file)
+        // `find_offense_node` comes before `add_offense`.
+        let is_raised_early = correction is .Err(failure) && (failure == .NoRegexp || failure == .NoParent)
+        if is_raised_early || file.enabled_lines(COP_NAME, slash, slash + 1) {
+            match move correction {
+                .Ok(corrector) => { offense.corrector = .Some(move corrector) }
+                .Err(failure) => {
+                    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class: "NoMethodError", message: failure.message() })
+                    return move offenses
+                }
+            }
+        }
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// The parser's `ambiguous_regexp` diagnostic.
+@derive(Copy)
+struct Diagnostic {
+    slash: u64
+    /// The `_1` before the slash, where Prism has no regexp.
+    numbered: Option<prism.Location>
+}
+
+priv fn Configured.diagnostics(cop: Configured, file: rn.cops.FileContext) -> Vec<Diagnostic> needs { prism.C } {
+    let .Some(version) = cop.version else { return [] }
+    let source = file.source.raw
+    let nodes = file.nodes()
+    let diagnostics: Vec<Diagnostic> = []
+    // The runner's parse is for the latest version, which no longer warns, so
+    // parse again for one that does, but only if something may be ambiguous.
+    if nodes.ids_of_any(REGEXPS).any({ id => is_after_space(source, nodes.node(id)) }) {
+        let tree = prism.parse_with_options(source, prism.Options.default().version(version).build())
+        for warning in tree.warnings() {
+            let slash = warning.location().start()
+            if warning.message() == PRISM_WARNING && !diagnostics.any({ known => known.slash == slash }) { diagnostics.push(Diagnostic { slash, numbered: .None }) }
+        }
+    }
+    if !cop.numbered_commands { return move diagnostics }
+    for id in nodes.ids_of(.CallNode) {
+        let .Some(diagnostic) = numbered_command(nodes.node(id), source) else { continue }
+        let at = diagnostics.find_index({ known => known.slash > diagnostic.slash }) ?? diagnostics.len()
+        diagnostics.insert(at, diagnostic) catch { _ => {} }
+    }
+    move diagnostics
+}
+
+/// Regexps, those of `if /x/` included: Parser wraps them in a
+/// `match_current_line`.
+const REGEXPS: [prism.Kind; 4] = [.RegularExpressionNode, .InterpolatedRegularExpressionNode, .MatchLastLineNode, .InterpolatedMatchLastLineNode]
+
+/// Whether the regexp opens with a `/` after whitespace.
+priv fn is_after_space(source: [u8], regexp: prism.Node) -> bool {
+    let start = regexp.location().start()
+    source[start] == '/' && start > 0 && rn.cops.util.is_space(source[start - 1])
+}
+
+/// Prism's `_1 / x` where the Parser gem's lexer (below 3.2) takes the `/` for an
+/// ambiguous regexp: `w_space+ '/' (c_any - c_space_nl - '=')` in `expr_arg`.
+priv fn numbered_command(node: prism.Node, source: [u8]) -> Option<Diagnostic> {
+    let call = node.as_call_node()?
+    if call.name().as_slice() != b"/" || call.call_operator_loc().is_some() { return .None }
+    let receiver = call.receiver()?.as_local_variable_read_node()?
+    if !is_numbered_parameter(receiver.name().as_slice()) { return .None }
+    let slash = call.message_loc()?.start()
+    let after_space = false
+    let at = receiver.location().end()
+    while at < slash {
+        let length = space_length(source, at)
+        if length == 0 { return .None }
+        at += length
+        after_space = true
+    }
+    if !after_space || slash + 1 >= source.len() || rn.cops.util.is_space(source[slash + 1]) || source[slash + 1] == '=' { return .None }
+    .Some(Diagnostic { slash, numbered: .Some(receiver.location()) })
+}
+
+priv fn is_numbered_parameter(name: [u8]) -> bool { name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '9' }
+
+/// The length of a `w_space` at `at`: a space, or a backslash and line break.
+priv fn space_length(source: [u8], at: u64) -> u64 {
+    if source[at] == '\\' {
+        if source[at + 1..].starts_with(b"\n") { return 2 }
+        return if source[at + 1..].starts_with(b"\r\n") { 3 } else { 0 }
+    }
+    if source[at] != '\n' && rn.cops.util.is_space(source[at]) { 1 } else { 0 }
+}
+
+/// A `NoMethodError` that upstream raises where it would correct the offense.
+@derive(Copy, Eq)
+enum Failure {
+    NoRegexp
+    NoParent
+    NoSelector
+    KeywordMap
+    CollectionMap
+}
+
+priv fn Failure.message(failure: Failure) -> str {
+    match failure {
+        .NoRegexp => "undefined method `parent' for nil"
+        .NoParent => "undefined method `call_type?' for nil"
+        .NoSelector => "undefined method `end' for nil"
+        .KeywordMap => "undefined method `selector' for an instance of Parser::Source::Map::Keyword"
+        .CollectionMap => "undefined method `selector' for an instance of Parser::Source::Map::Collection"
+    }
+}
+
+priv fn Configured.correction(cop: Configured, diagnostic: Diagnostic, file: rn.cops.FileContext) -> Result<rn.corrector.Corrector, Failure> needs { std.sys.Env } {
+    let source = file.source.raw
+    if diagnostic.numbered is .Some(parameter) { return parenthesize_numbered_command(source, diagnostic.slash, parameter) }
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any(REGEXPS) {
+        let regexp = nodes.node(id)
+        if regexp.location().start() != diagnostic.slash { continue }
+        let ancestors = cop.parser_ancestors(nodes, regexp)
+        if ancestors.is_empty() { return .Err(.NoParent) }
+        return add_parentheses(source, offense_node(ancestors, regexp, source))
+    }
+    .Err(.NoRegexp)
+}
+
+/// A Parser ancestor of the regexp, as `find_offense_node` and `add_parentheses`
+/// see it.
+@derive(Copy)
+struct Ancestor {
+    role: Role
     begin: u64
     end: u64
-    /// `node.receiver` (rubocop-ast's `Node#receiver` and its overrides).
-    recv: Option<prism.Node>
-    /// `first_argument_is_regexp?` (a call whose first argument is a regexp).
-    first_arg_regexp: bool
-    paren: Paren
+    /// `node.receiver`
+    receiver: Option<prism.Node>
+    /// `first_argument_is_regexp?`
+    takes_regexp: bool
+    parentheses: Parentheses
 }
 
 @derive(Copy, Eq)
-pub enum Kind {
+enum Role {
     Call
     Pair
-    Hash { braces: bool }
+    Hash
+    BracelessHash
     Other
 }
 
-/// What `add_parentheses` does with the node.
+/// How `add_parentheses` treats a node.
 @derive(Copy)
-pub enum Paren {
-    /// No `arguments`: `corrector.wrap(node, '(', ')')`.
-    Wrap
-    /// `arguments.empty?` → `insert_after(node, '()')`; otherwise
-    /// `args_begin` (the selector's or keyword's end), or the error its
-    /// lookup raises.
-    Args { empty: bool, args_begin: Result<u64, Crash> }
+enum Parentheses {
+    /// It has no `arguments`, so they go around it.
+    Around
+    /// Its `arguments` are empty.
+    Empty
+    /// They go around the arguments, after its selector, or raise where it has none.
+    After(Result<u64, Failure>)
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    src: [u8]
-    diags: [u64]
+/// A node without `arguments` or a receiver.
+priv fn other(node: prism.Node) -> Ancestor {
+    Ancestor { role: .Other, begin: node.location().start(), end: node.location().end(), receiver: .None, takes_regexp: false, parentheses: .Around }
 }
 
-pub struct Walker {
-    stack: Vec<prism.Node>
-    /// The correction (or upstream's error) for each diagnostic's regexp.
-    plans: Vec<(u64, Result<rn.corrector.Corrector, Crash>)>
-    legacy_static: bool
+/// A `block`, `numblock` or `itblock`: its `arguments` are its parameters (none
+/// for `_1` and `it`), and it has no selector.
+priv fn block(node: prism.Node, move receiver: Option<prism.Node>, parameters: Option<prism.Node>) -> Ancestor {
+    let has_parameters = parameters is .Some(parameters) && parameters.as_block_parameters_node() is .Some(list) && (list.parameters().is_some() || !list.locals().is_empty())
+    Ancestor { receiver, parentheses: if has_parameters { .After(.Err(.CollectionMap)) } else { .Empty }, ..other(node) }
 }
 
-/// The kinds `regexp_start` recognizes.
-pub const REGEXP_KINDS: [prism.Kind; 4] = [prism.Kind.RegularExpressionNode, prism.Kind.InterpolatedRegularExpressionNode, prism.Kind.MatchLastLineNode, prism.Kind.InterpolatedMatchLastLineNode]
-
-/// The kinds `Candidates.check` looks at.
-pub const CANDIDATE_KINDS: [prism.Kind; 5] = [prism.Kind.CallNode, prism.Kind.RegularExpressionNode, prism.Kind.InterpolatedRegularExpressionNode, prism.Kind.MatchLastLineNode, prism.Kind.InterpolatedMatchLastLineNode]
-
-/// The `/` a regexp node starts with, and whether Prism made it a
-/// `MatchLastLineNode` (Parser: `match_current_line` around the regexp).
-pub fn regexp_start(node: prism.Node) -> Option<(u64, bool)> {
-    let (loc, mcl) = match node {
-        k8_ if k8_.kind() == prism.Kind.RegularExpressionNode => {
-            ((match node.as_regular_expression_node() { .Some(t9_) => t9_, .None => return .None }).opening_loc(), false)
+/// The Parser ancestors of the regexp, parent first.
+priv fn Configured.parser_ancestors(cop: Configured, nodes: rn.cops.nodes.NodeIndex, regexp: prism.Node) -> Vec<Ancestor> {
+    let ancestors: Vec<Ancestor> = []
+    if is_match_last_line(regexp) { ancestors.push(other(regexp)) }
+    // The lists that are typed fields in Prism are no nodes of Parser's.
+    let enclosing = [nodes.node(id) for id in nodes.ancestors(regexp.index()) if nodes.entered(id)]
+    let child = regexp
+    for i in 0..enclosing.len() {
+        let node = enclosing[i]
+        match node.kind() {
+            .ArgumentsNode | .ProgramNode | .ElseNode | .BlockNode => {}
+            .StatementsNode => { if is_begin(node, enclosing[i + 1..]) { ancestors.push(other(node)) } }
+            .CallNode => cop.push_call(mut ancestors, node, child)
+            .SuperNode => push_super(mut ancestors, node, child)
+            .ForwardingSuperNode => push_zsuper(mut ancestors, node, child)
+            .YieldNode => push_yield(mut ancestors, node)
+            .DefinedNode => ancestors.push(Ancestor { parentheses: .After(.Err(.KeywordMap)), ..other(node) })
+            .LambdaNode => { if node.as_lambda_node() is .Some(lambda) { ancestors.push(block(node, .None, lambda.parameters())) } }
+            .CallOperatorWriteNode | .CallOrWriteNode | .CallAndWriteNode | .IndexOperatorWriteNode | .IndexOrWriteNode | .IndexAndWriteNode => {
+                if write_target(node, child) is .Some(target) { ancestors.push(target) }
+                ancestors.push(other(node))
+            }
+            .AssocNode => ancestors.push(Ancestor { role: .Pair, ..other(node) })
+            .HashNode => ancestors.push(Ancestor { role: .Hash, ..other(node) })
+            .KeywordHashNode => ancestors.push(Ancestor { role: .BracelessHash, ..other(node) })
+            _ => ancestors.push(other(node))
         }
-        k10_ if k10_.kind() == prism.Kind.InterpolatedRegularExpressionNode => ((match node.as_interpolated_regular_expression_node() { .Some(t11_) => t11_, .None => return .None }).opening_loc(), false)
-        k12_ if k12_.kind() == prism.Kind.MatchLastLineNode => ((match node.as_match_last_line_node() { .Some(t13_) => t13_, .None => return .None }).opening_loc(), true)
-        k14_ if k14_.kind() == prism.Kind.InterpolatedMatchLastLineNode => ((match node.as_interpolated_match_last_line_node() { .Some(t15_) => t15_, .None => return .None }).opening_loc(), true)
-        _ => return .None
+        child = node
     }
-    .Some((loc.start(), mcl))
+    move ancestors
 }
 
-/// What [Candidates] reads but never changes.
-@derive(Copy)
-pub struct CandidatesCx {
-    src: [u8]
-}
+priv fn is_match_last_line(regexp: prism.Node) -> bool { regexp.kind() == .MatchLastLineNode || regexp.kind() == .InterpolatedMatchLastLineNode }
 
-/// Finds a regexp opening with `/` right after whitespace, and (for the
-/// Parser gem below 3.2) the `/` of `_1 /x/i`.
-pub struct Candidates {
-    found: bool
-    numparam_command: bool
-    /// The `/` of each `_1 /x` division, with the `_1` (its range).
-    numparam_slashes: Vec<(u64, (u64, u64))>
-}
-
-pub fn Candidates.check(mut self_: Candidates, self__cx: CandidatesCx, node: prism.Node) {
-    if self_.numparam_command && node.as_call_node() is .Some(call) && numparam_slash(self__cx.src, call) is .Some(slash) {
-        let recv = ((match call.receiver() { .Some(r) => Option.Some(range(r)), .None => Option<(u64, u64)>.None }) ?? (0, 0))
-        self_.numparam_slashes.push((slash, recv))
-    }
-    if regexp_start(node) is .Some((start, _)) && rs.seq.get(self__cx.src, start) == Option.Some('/') && start > 0 && match (self__cx.src[start - 1]) {
-        ' ' | '\t' | '\n' | '\r' | 0x0b | 0x0c => true
-        _ => false
-    } { self_.found = true }
-}
-
-/// Parser's `w_space` (`c_space` or a backslash-newline), on the
-/// LF-normalized buffer.
-pub fn w_space_len(src: [u8], i: u64) -> u64 {
-    match rs.seq.get(src, i) {
-        .Some(' ' | '\t' | '\r' | 0x0b | 0x0c) => 1
-        .Some('\\') if rs.seq.get(src, i + 1) == Option.Some('\n') => 2
-        .Some('\\') if src[i + 1..].starts_with(b"\r\n") => 3
-        _ => 0
+/// Whether Parser has a `begin` for the statements: they are several, and what
+/// they are in is not a `begin` itself.
+priv fn is_begin(node: prism.Node, enclosing: [prism.Node]) -> bool {
+    if node.as_statements_node() is .Some(statements) && statements.body().len() < 2 { return false }
+    if enclosing.is_empty() { return true }
+    match enclosing[0].kind() {
+        .ParenthesesNode | .EmbeddedStatementsNode | .BeginNode => false
+        _ => true
     }
 }
 
-/// The `/` the Parser gem's lexer (below 3.2) takes for an ambiguous
-/// regexp: Prism's `_1 / x` whose receiver is a numbered parameter, then
-/// `w_space+ '/' (c_any - c_space_nl - '=')`, as in its `expr_arg` state.
-pub fn numparam_slash(src: [u8], call: prism.CallNode) -> Option<u64> {
-    if call.name().as_slice() != b"/" || call.call_operator_loc().is_some() { return .None }
-    let lvar = (match (match call.receiver() { .Some(t17_) => t17_, .None => return .None }).as_local_variable_read_node() { .Some(t16_) => t16_, .None => return .None })
-    if !match (lvar.name().as_slice()) {
-        s18_ if s18_.len() == 2 && s18_[0] == '_' && (s18_[1] >= '1' && s18_[1] <= '9') => true
-        _ => false
-    } { return .None }
-    let slash = (match call.message_loc() { .Some(t19_) => t19_, .None => return .None }).start()
-    let i = lvar.location().end()
-    let ws: bool = false
-    while i < slash {
-        let n = w_space_len(src, i)
-        if n == 0 { return .None }
-        i += n
-        ws = true
-    }
-    let next = (match rs.seq.get(src, slash + 1) { .Some(t20_) => t20_, .None => return .None })
-    (if (ws && !match next {
-        ' ' | '\t' | '\r' | '\n' | 0x0b | 0x0c | '=' => true
-        _ => false
-    }) { Option.Some(slash) } else { Option<u64>.None })
-}
-
-/// Whether `rest` starts with the keyword `k`.
-pub fn keyword_next(rest: [u8], k: [u8]) -> bool {
-    rest.starts_with(k) && (match rs.seq.get(rest, k.len()) { .Some(b) => !(rs.byte.is_ascii_alphanumeric(b) || b == '_' || b >= 0x80), .None => true })
-}
-
-/// The correction of `_1 /x/i` (Parser: `(send nil :_1 (regexp ...))`,
-/// which `find_offense_node` returns as is): `_1(/x/i)`. Only when the
-/// regexp (no interpolation) ends the command, i.e. a terminator follows;
-/// otherwise the extent of Parser's arguments is unknown and the offense
-/// gets no correction.
-pub fn numparam_plan(src: [u8], slash: u64, a21_: (u64, u64)) -> Result<rn.corrector.Corrector, Crash> {
-    let (begin, recv_end) = a21_
-    let fallback = Result<rn.corrector.Corrector, Crash>.Ok(rn.corrector.Corrector.new(src.len()))
-    let i = slash + 1
-    loop {
-        match rs.seq.get(src, i) {
-            .None => return fallback
-            .Some('\\') => { i += 2 }
-            .Some('/') => break
-            .Some('#') if rs.seq.get(src, i + 1) == Option.Some('{') => return fallback
-            .Some(_) => { i += 1 }
+/// The `send` of a call, unless the regexp is in its block, and the `block`.
+priv fn Configured.push_call(cop: Configured, mut ancestors: Vec<Ancestor>, node: prism.Node, child: prism.Node) {
+    let .Some(call) = node.as_call_node() else { return }
+    if cop.is_match_with_lvasgn(call) { return ancestors.push(other(node)) }
+    if child.kind() != .BlockNode {
+        let (begin, end) = rn.shapes.send_range(call)
+        let selector: Result<u64, Failure> = match call.message_loc() {
+            .Some(selector) => .Ok(selector.end())
+            .None => .Err(.NoSelector)
         }
+        let parentheses: Parentheses = if rn.shapes.has_parser_args(call) { .After(selector) } else { .Empty }
+        ancestors.push(Ancestor { role: .Call, begin, end, receiver: call.receiver(), takes_regexp: takes_regexp(call.arguments()), parentheses })
     }
-    i += 1
-    while (match rs.seq.get(src, i) { .Some(x22_) => rs.byte.is_ascii_alphabetic(x22_), .None => false }) { i += 1 }
-    let end = i
-    while match (rs.seq.get(src, i)) {
-        .Some(' ' | '\t') => true
-        _ => false
-    } { i += 1 }
-    let rest = src[std.num.min(i, src.len())..]
-    let keyword = keyword_next(rest, b"if") || keyword_next(rest, b"unless") || keyword_next(rest, b"while") || keyword_next(rest, b"until") || keyword_next(rest, b"rescue") || keyword_next(rest, b"and") || keyword_next(rest, b"or")
-    let terminated = keyword || match (rs.seq.first(rest)) {
-        .None | .Some('\n' | '\r' | ';' | '}' | ')' | ']' | '#') => true
-        _ => false
-    }
-    if !terminated { return fallback }
-    let node = PNode { kind: Kind.Call, begin, end, recv: Option<prism.Node>.None, first_arg_regexp: true, paren: Paren.Args { empty: false, args_begin: Result<u64, Crash>.Ok(recv_end) } }
-    add_parentheses(src, node)
+    if rn.shapes.literal_block(call) is .Some(literal) { ancestors.push(block(node, call.receiver(), literal.parameters())) }
 }
 
-/// `static_string` of one part of an interpolated regexp: a string, or an
-/// interpolation of plain strings only.
-pub fn static_part(node: prism.Node) -> bool {
-    match node {
-        k25_ if k25_.kind() == prism.Kind.StringNode => true
-        k26_ if k26_.kind() == prism.Kind.EmbeddedStatementsNode => (match (match node.as_embedded_statements_node() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None }) { .Some(s) => ({
-            ({
-                let o28_ = true
-                for x27_ in s.body().iter() {
-                    let b = x27_
-                    if !(match b {
-                        k29_ if k29_.kind() == prism.Kind.StringNode => true
-                        _ => false
-                    }) {
-                        o28_ = false
-                        break
-                    }
-                }
-                o28_
-            })
-        }), .None => true })
-        _ => false
-    }
-}
+priv fn takes_regexp(arguments: Option<prism.ArgumentsNode>) -> bool { arguments is .Some(list) && list.arguments().first() is .Some(first) && is_regexp(first) }
 
-pub fn is_regexp(node: prism.Node) -> bool {
-    match node {
-        k30_ if (k30_.kind() == prism.Kind.RegularExpressionNode || k30_.kind() == prism.Kind.InterpolatedRegularExpressionNode) => true
-        _ => false
-    }
-}
+priv fn is_regexp(node: prism.Node) -> bool { node.kind() == .RegularExpressionNode || node.kind() == .InterpolatedRegularExpressionNode }
 
-pub fn range(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
-}
-
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) needs { std.sys.Env } {
-    let .Some((start, mcl)) = regexp_start(node) else { return }
-    if !rs.seq.contains(self__cx.diags, start) || self_.plans.any({ p33_ =>
-        let (p, _) = p33_
-        p == start
-    }) { return }
-    let chain = self_.chain(self__cx, node, mcl)
-    let plan = self_.plan(self__cx, chain, node, mcl)
-    self_.plans.push((start, plan))
-}
-
-/// The Parser ancestors of `regexp`, parent first.
-pub fn Walker.chain(self_: Walker, self__cx: WalkerCx, regexp: prism.Node, mcl: bool) -> Vec<PNode> {
-    let out: Vec<PNode> = []
-    if mcl {
-        let (begin, end) = range(regexp)
-        out.push(other(begin, end))
-    }
-    let child_is_block: bool = false
-    for k in 0..self_.stack.len() {
-        let i = self_.stack.len() - 1 - k
-        let a = self_.stack[i]
-        let below = (match rs.num.checked_sub(i, 1) { .Some(j) => Option.Some(self_.stack[j]), .None => Option<prism.Node>.None })
-        match a {
-            k34_ if (k34_.kind() == prism.Kind.ArgumentsNode || k34_.kind() == prism.Kind.ProgramNode || k34_.kind() == prism.Kind.ElseNode || k34_.kind() == prism.Kind.BlockNode) => {}
-            k35_ if k35_.kind() == prism.Kind.StatementsNode => {
-                let multi = (match a.as_statements_node() { .Some(s) => s.body().len() >= 2, .None => false })
-                let own_begin = match below {
-                    .Some(k36_) if (k36_.kind() == prism.Kind.ParenthesesNode || k36_.kind() == prism.Kind.EmbeddedStatementsNode || k36_.kind() == prism.Kind.BeginNode) => true
-                    _ => false
-                }
-                if multi && !own_begin {
-                    let (b, e) = range(a)
-                    out.push(other(b, e))
-                }
-            }
-            k37_ if k37_.kind() == prism.Kind.CallNode => {
-                if match below {
-                    .Some(k38_) if k38_.kind() == prism.Kind.MatchWriteNode => true
-                    _ => false
-                } {} else if a.as_call_node() is .Some(call) && self_.match_with_lvasgn(self__cx, call) {
-                    let (b, e) = range(a)
-                    out.push(other(b, e))
-                } else if a.as_call_node() is .Some(call) {
-                    if !child_is_block { out.push(self_.send(self__cx, call)) }
-                    if rn.shapes.literal_block(call) is .Some(block) {
-                        let (b, e) = range(a)
-                        let empty_block = params_empty(block.parameters())
-                        out.push(PNode { recv: call.receiver(), ..block_node(b, e, empty_block) })
-                    }
-                }
-            }
-            k39_ if k39_.kind() == prism.Kind.SuperNode => {
-                if a.as_super_node() is .Some(s) {
-                    let kw = s.keyword_loc()
-                    let end = kw.end()
-                    for l in [s.lparen_loc(), s.rparen_loc()] {
-                        if l is .Some(l) { end = std.num.max(end, l.end()) }
-                    }
-                    if s.arguments() is .Some(args) { end = std.num.max(end, args.location().end()) }
-                    let block = s.block()
-                    let literal = (match block { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None })
-                    if block is .Some(b) && b.as_block_argument_node().is_some() { end = std.num.max(end, b.location().end()) }
-                    if !child_is_block {
-                        let empty = s.arguments().is_none() && (match block { .Some(b) => b.as_block_node().is_some(), .None => true })
-                        out.push(dispatch(kw.start(), end, empty, Result<u64, Crash>.Ok(kw.end())))
-                    }
-                    if literal is .Some(lb) {
-                        let (b, e) = range(a)
-                        let empty_lb = params_empty(lb.parameters())
-                        out.push(block_node(b, e, empty_lb))
-                    }
-                }
-            }
-            k44_ if k44_.kind() == prism.Kind.ForwardingSuperNode => {
-                if a.as_forwarding_super_node() is .Some(s) {
-                    let kw = s.keyword_loc()
-                    if !child_is_block {
-                        let (b, e) = (kw.start(), kw.end())
-                        out.push(dispatch(b, e, true, Result<u64, Crash>.Ok(e)))
-                    }
-                    if s.block() is .Some(lb) {
-                        let (b, e) = range(a)
-                        let empty_lb = params_empty(lb.parameters())
-                        out.push(block_node(b, e, empty_lb))
-                    }
-                }
-            }
-            k45_ if k45_.kind() == prism.Kind.YieldNode => {
-                if a.as_yield_node() is .Some(y) {
-                    let (b, e) = range(a)
-                    let kw_end = y.keyword_loc().end()
-                    out.push(dispatch(b, e, y.arguments().is_none(), Result<u64, Crash>.Ok(kw_end)))
-                }
-            }
-            k46_ if k46_.kind() == prism.Kind.DefinedNode => {
-                let (b, e) = range(a)
-                out.push(dispatch(b, e, false, Result<u64, Crash>.Err(Crash.KeywordMap)))
-            }
-            k47_ if k47_.kind() == prism.Kind.LambdaNode => {
-                if a.as_lambda_node() is .Some(l) {
-                    let (b, e) = range(a)
-                    let empty_l = params_empty(l.parameters())
-                    out.push(block_node(b, e, empty_l))
-                }
-            }
-            k48_ if (k48_.kind() == prism.Kind.CallOperatorWriteNode || k48_.kind() == prism.Kind.CallOrWriteNode || k48_.kind() == prism.Kind.CallAndWriteNode || k48_.kind() == prism.Kind.IndexOperatorWriteNode || k48_.kind() == prism.Kind.IndexOrWriteNode || k48_.kind() == prism.Kind.IndexAndWriteNode) => {
-                let child = (rs.seq.get(self_.stack, i + 1) ?? regexp)
-                if write_target(a, range(child)) is .Some(lhs) { out.push(move lhs) }
-                let (b, e) = range(a)
-                out.push(other(b, e))
-            }
-            k49_ if k49_.kind() == prism.Kind.AssocNode => {
-                let (b, e) = range(a)
-                out.push(PNode { kind: Kind.Pair, ..other(b, e) })
-            }
-            k50_ if (k50_.kind() == prism.Kind.KeywordHashNode || k50_.kind() == prism.Kind.HashNode) => {
-                let (b, e) = range(a)
-                out.push(PNode { kind: Kind.Hash { braces: match a {
-                    k51_ if k51_.kind() == prism.Kind.HashNode => true
-                    _ => false
-                } }, ..other(b, e) })
-            }
-            _ => {
-                let (b, e) = range(a)
-                out.push(other(b, e))
-            }
-        }
-        child_is_block = match a {
-            k52_ if k52_.kind() == prism.Kind.BlockNode => true
-            _ => false
-        }
-    }
-    out
-}
-
-/// Whether the builder's `match_op` makes this `=~` a
-/// `match_with_lvasgn` (`static_regexp_node`): a regexp receiver
-/// without interpolation; the Parser gem below 3.3 also folds
-/// interpolations of plain strings (`static_string`).
-pub fn Walker.match_with_lvasgn(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> bool {
+/// `Builder#match_op`: an infix `=~` after a static regexp.
+priv fn Configured.is_match_with_lvasgn(cop: Configured, call: prism.CallNode) -> bool {
     if call.name().as_slice() != b"=~" || call.call_operator_loc().is_some() { return false }
-    match call.receiver() {
-        .Some(k59_) if k59_.kind() == prism.Kind.RegularExpressionNode => true
-        .Some(r) if r.kind() == prism.Kind.InterpolatedRegularExpressionNode && self_.legacy_static => (match r.as_interpolated_regular_expression_node() { .Some(r) => ({
-            let o61_ = true
-            for x60_ in r.parts().iter() {
-                let p = x60_
-                if !(static_part(p)) {
-                    o61_ = false
-                    break
-                }
-            }
-            o61_
-        }), .None => false })
-        _ => false
+    call.receiver() is .Some(receiver) && rn.shapes.static_regexp(receiver, cop.legacy_static_regexp)
+}
+
+priv fn push_super(mut ancestors: Vec<Ancestor>, node: prism.Node, child: prism.Node) {
+    let .Some(call) = node.as_super_node() else { return }
+    let keyword = call.keyword_loc()
+    let literal: Option<prism.BlockNode> = .None
+    if call.block() is .Some(given) { literal = given.as_block_node() }
+    if child.kind() != .BlockNode {
+        let end = keyword.end()
+        for parenthesis in [call.lparen_loc(), call.rparen_loc()] { if parenthesis is .Some(parenthesis) { end = std.num.max(end, parenthesis.end()) } }
+        if call.arguments() is .Some(arguments) { end = std.num.max(end, arguments.location().end()) }
+        if literal.is_none() && call.block() is .Some(pass) { end = std.num.max(end, pass.location().end()) }
+        let is_empty = call.arguments().is_none() && (call.block().is_none() || literal.is_some())
+        ancestors.push(Ancestor { end, parentheses: if is_empty { .Empty } else { .After(.Ok(keyword.end())) }, ..other(node) })
+    }
+    if literal is .Some(literal) { ancestors.push(block(node, .None, literal.parameters())) }
+}
+
+priv fn push_zsuper(mut ancestors: Vec<Ancestor>, node: prism.Node, child: prism.Node) {
+    let .Some(call) = node.as_forwarding_super_node() else { return }
+    if child.kind() != .BlockNode { ancestors.push(Ancestor { end: call.keyword_loc().end(), parentheses: .Empty, ..other(node) }) }
+    if call.block() is .Some(literal) { ancestors.push(block(node, .None, literal.parameters())) }
+}
+
+priv fn push_yield(mut ancestors: Vec<Ancestor>, node: prism.Node) {
+    let .Some(call) = node.as_yield_node() else { return }
+    ancestors.push(Ancestor { parentheses: if call.arguments().is_none() { .Empty } else { .After(.Ok(call.keyword_loc().end())) }, ..other(node) })
+}
+
+/// The `send` that `a.b ||= c` or `a[b] ||= c` reads, if the regexp is in it.
+priv fn write_target(node: prism.Node, child: prism.Node) -> Option<Ancestor> {
+    match node.kind() {
+        .IndexOperatorWriteNode => {
+            let write = node.as_index_operator_write_node()?
+            target(node, child, write.receiver(), write.arguments(), write.closing_loc().end())
+        }
+        .IndexOrWriteNode => {
+            let write = node.as_index_or_write_node()?
+            target(node, child, write.receiver(), write.arguments(), write.closing_loc().end())
+        }
+        .IndexAndWriteNode => {
+            let write = node.as_index_and_write_node()?
+            target(node, child, write.receiver(), write.arguments(), write.closing_loc().end())
+        }
+        .CallOperatorWriteNode => {
+            let write = node.as_call_operator_write_node()?
+            target(node, child, write.receiver(), .None, write.message_loc()?.end())
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            target(node, child, write.receiver(), .None, write.message_loc()?.end())
+        }
+        _ => {
+            let write = node.as_call_and_write_node()?
+            target(node, child, write.receiver(), .None, write.message_loc()?.end())
+        }
     }
 }
 
-/// A Parser `send`/`csend`.
-pub fn Walker.send(self_: Walker, self__cx: WalkerCx, call: prism.CallNode) -> PNode {
-    let (begin, end) = rn.shapes.send_range(call)
-    let first_arg_regexp = (match (match call.arguments() { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) { .Some(a) => is_regexp(a), .None => false })
-    PNode { kind: Kind.Call, begin, end, recv: call.receiver(), first_arg_regexp, paren: Paren.Args { empty: !rn.shapes.has_parser_args(call), args_begin: match call.message_loc() { .Some(m) => Result<u64, Crash>.Ok(m.end()), .None => .Err(Crash.NilSelector) } } }
+priv fn target(node: prism.Node, child: prism.Node, move receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, end: u64) -> Option<Ancestor> {
+    let is_in_receiver = receiver is .Some(receiver) && is_same_range(receiver, child)
+    let is_only_argument = arguments is .Some(arguments) && is_same_range(arguments.as_node(), child)
+    if !is_in_receiver && !is_only_argument { return .None }
+    .Some(Ancestor {
+        role: .Call,
+        begin: node.location().start(),
+        end,
+        receiver,
+        takes_regexp: takes_regexp(arguments),
+        parentheses: if arguments.is_none() { .Empty } else { .After(.Ok(end)) },
+    })
 }
 
-/// `find_offense_node(regexp.parent, regexp)`, then `add_parentheses`.
-pub fn Walker.plan(self_: Walker, self__cx: WalkerCx, chain: [PNode], regexp: prism.Node, mcl: bool) -> Result<rn.corrector.Corrector, Crash> needs { std.sys.Env } {
-    if chain.is_empty() { return .Err(Crash.NilCallType) }
+priv fn is_same_range(node: prism.Node, other_node: prism.Node) -> bool {
+    let (first, second) = (node.location(), other_node.location())
+    first.start() == second.start() && first.end() == second.end()
+}
+
+/// `find_offense_node(regexp.parent, regexp)`
+priv fn offense_node(ancestors: [Ancestor], regexp: prism.Node, source: [u8]) -> Ancestor needs { std.sys.Env } {
     let i: u64 = 0
-    loop {
-        let node = chain[i]
-        if node.first_arg_regexp || i + 1 == chain.len() { break }
-        let parent = chain[i + 1]
-        let climb = (parent.kind == Kind.Call && node.recv.is_some()) || self_.method_chain_to_regexp_receiver(self__cx, chain, i, regexp, mcl) || node.kind == Kind.Pair || parent.kind == Kind.Pair || node.kind == Kind.Hash { braces: false }
-        if !climb { break }
+    while i + 1 < ancestors.len() && !ancestors[i].takes_regexp {
+        let (node, parent) = (ancestors[i], ancestors[i + 1])
+        let is_receiver = parent.role == .Call && node.receiver.is_some()
+        let is_in_hash = node.role == .Pair || parent.role == .Pair || node.role == .BracelessHash
+        if !is_receiver && !is_in_hash && !is_method_chain_to_regexp_receiver(ancestors[i + 1..], regexp, source) { break }
         i += 1
     }
-    self_.add_parentheses(self__cx, chain[i])
+    ancestors[i]
 }
 
-pub fn Walker.method_chain_to_regexp_receiver(self_: Walker, self__cx: WalkerCx, chain: [PNode], i: u64, regexp: prism.Node, mcl: bool) -> bool needs { std.sys.Env } {
-    let .Some(parent_receiver) = chain[i + 1].recv else { return false }
-    if i + 2 >= chain.len() { return false }
-    // `Node#receiver` of the receiver: a call's (a call with a block
-    // is a `block`, whose receiver is its call's).
-    let .Some(rr) = (match parent_receiver.as_call_node() { .Some(c) => c.receiver(), .None => Option<prism.Node>.None }) else { return false }
-    if range(rr) == range(regexp) { return true }
-    !mcl && is_regexp(rr) && rn.cops.util.parser_eq.parser_sexp(self__cx.src, rr) == rn.cops.util.parser_eq.parser_sexp(self__cx.src, regexp)
+/// `method_chain_to_regexp_receiver?`, given the ancestors from the parent on.
+priv fn is_method_chain_to_regexp_receiver(ancestors: [Ancestor], regexp: prism.Node, source: [u8]) -> bool needs { std.sys.Env } {
+    if ancestors.len() < 2 { return false }
+    let .Some(receiver) = ancestors[0].receiver else { return false }
+    // A call with a block has the receiver of the `block`, which is the same.
+    let .Some(call) = receiver.as_call_node() else { return false }
+    let .Some(first) = call.receiver() else { return false }
+    if is_same_range(first, regexp) { return true }
+    is_regexp(first) && !is_match_last_line(regexp) && rn.cops.util.parser_eq.parser_sexp(source, first) == rn.cops.util.parser_eq.parser_sexp(source, regexp)
 }
 
-pub fn Walker.add_parentheses(self_: Walker, self__cx: WalkerCx, node: PNode) -> Result<rn.corrector.Corrector, Crash> { add_parentheses(self__cx.src, node) }
-
-/// `Util#add_parentheses`.
-pub fn add_parentheses(src: [u8], node: PNode) -> Result<rn.corrector.Corrector, Crash> {
-    let c = rn.corrector.Corrector.new(src.len())
-    let r: Result<(), rn.corrector.CorrectorError> = match node.paren {
-        Paren.Wrap => c.wrap(node.begin, node.end, "(", ")")
-        Paren.Args { empty: true, .. } => c.insert_after(node.begin, node.end, "()")
-        Paren.Args { empty: false, args_begin } => {
-            let s = (match args_begin { .Ok(t62_) => t62_, .Err(e_) => return .Err(e_) })
-            // `selector.end.resize(1)`: one character.
-            let e = s
-            if s < src.len() {
-                e += 1
-                while e < src.len() && src[e] & 0xC0 == 0x80 { e += 1 }
-            }
-            match c.remove(s, e) {
-                .Ok(_) => match c.insert_before(s, e, "(") {
-                    .Ok(_) => c.insert_after(node.begin, node.end, ")")
-                    .Err(err) => .Err(err)
-                }
-                .Err(err) => .Err(err)
-            }
+/// `Util#add_parentheses`
+priv fn add_parentheses(source: [u8], node: Ancestor) -> Result<rn.corrector.Corrector, Failure> {
+    let corrector = rn.corrector.Corrector.new(source.len())
+    match node.parentheses {
+        .Around => { let _ = corrector.wrap(node.begin, node.end, "(", ")") }
+        .Empty => { let _ = corrector.insert_after(node.begin, node.end, "()") }
+        .After(selector_end) => {
+            // `selector.end.resize(1)`: the character after the selector.
+            let begin = selector_end?
+            let end = std.num.min(begin + 1, source.len())
+            while end < source.len() && source[end] & 0xc0 == 0x80 { end += 1 }
+            let _ = corrector.remove(begin, end)
+            let _ = corrector.insert_before(begin, end, "(")
+            let _ = corrector.insert_after(node.begin, node.end, ")")
         }
     }
-    match r {
-        .Ok(_) => .Ok(move c)
-        .Err(_) => .Err(Crash.Corrector)
+    .Ok(move corrector)
+}
+
+/// The correction of `_1 /x/i`, a `(send nil :_1 (regexp ...))` to the Parser gem:
+/// `_1(/x/i)`. How far the arguments go is only known where the regexp ends the
+/// command and has no interpolation; elsewhere nothing is corrected.
+priv fn parenthesize_numbered_command(source: [u8], slash: u64, parameter: prism.Location) -> Result<rn.corrector.Corrector, Failure> {
+    let .Some(end) = regexp_end(source, slash) else { return .Ok(rn.corrector.Corrector.new(source.len())) }
+    if !is_command_end(source, end) { return .Ok(rn.corrector.Corrector.new(source.len())) }
+    add_parentheses(source, Ancestor { role: .Call, begin: parameter.start(), end, receiver: .None, takes_regexp: true, parentheses: .After(.Ok(parameter.end())) })
+}
+
+/// Where the regexp that opens at `slash` ends, options included, if it has no
+/// interpolation.
+priv fn regexp_end(source: [u8], slash: u64) -> Option<u64> {
+    let at = slash + 1
+    while at < source.len() && source[at] != '/' {
+        if source[at..].starts_with(b"#{") { return .None }
+        at += if source[at] == '\\' { 2 } else { 1 }
     }
+    if at >= source.len() { return .None }
+    at += 1
+    while at < source.len() && std.text.is_ascii_alpha(source[at]) { at += 1 }
+    .Some(at)
 }
 
-pub fn write_target(node: prism.Node, child: (u64, u64)) -> Option<PNode> {
-    // The receiver, the selector's end (`foo`, or `[...]` for an index)
-    // and the index arguments.
-    let (recv, sel_end, args): (Option<prism.Node>, u64, Option<prism.Node>) = match node {
-        k74_ if k74_.kind() == prism.Kind.CallOperatorWriteNode => {
-            let w = (match node.as_call_operator_write_node() { .Some(t75_) => t75_, .None => return .None })
-            (w.receiver(), (match w.message_loc() { .Some(t76_) => t76_, .None => return .None }).end(), Option<prism.Node>.None)
-        }
-        k77_ if k77_.kind() == prism.Kind.CallOrWriteNode => {
-            let w = (match node.as_call_or_write_node() { .Some(t78_) => t78_, .None => return .None })
-            (w.receiver(), (match w.message_loc() { .Some(t79_) => t79_, .None => return .None }).end(), Option<prism.Node>.None)
-        }
-        k80_ if k80_.kind() == prism.Kind.CallAndWriteNode => {
-            let w = (match node.as_call_and_write_node() { .Some(t81_) => t81_, .None => return .None })
-            (w.receiver(), (match w.message_loc() { .Some(t82_) => t82_, .None => return .None }).end(), Option<prism.Node>.None)
-        }
-        k83_ if k83_.kind() == prism.Kind.IndexOperatorWriteNode => {
-            let w = (match node.as_index_operator_write_node() { .Some(t84_) => t84_, .None => return .None })
-            let args = (match w.arguments() { .Some(a) => Option.Some(a.as_node()), .None => Option<prism.Node>.None })
-            (w.receiver(), w.closing_loc().end(), args)
-        }
-        k85_ if k85_.kind() == prism.Kind.IndexOrWriteNode => {
-            let w = (match node.as_index_or_write_node() { .Some(t86_) => t86_, .None => return .None })
-            let args = (match w.arguments() { .Some(a) => Option.Some(a.as_node()), .None => Option<prism.Node>.None })
-            (w.receiver(), w.closing_loc().end(), args)
-        }
-        k87_ if k87_.kind() == prism.Kind.IndexAndWriteNode => {
-            let w = (match node.as_index_and_write_node() { .Some(t88_) => t88_, .None => return .None })
-            let args = (match w.arguments() { .Some(a) => Option.Some(a.as_node()), .None => Option<prism.Node>.None })
-            (w.receiver(), w.closing_loc().end(), args)
-        }
-        _ => return .None
-    }
-    if !write_target_on_path(child, recv) && !write_target_on_path(child, args) { return .None }
-    let begin = (match recv { .Some(r) => ({ r.location().start() }), .None => node.location().start() })
-    let first_arg_regexp = (match (match (match args { .Some(a) => a.as_arguments_node(), .None => Option<prism.ArgumentsNode>.None }) { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None }) { .Some(a) => is_regexp(a), .None => false })
-    .Some(PNode { kind: Kind.Call, begin, end: sel_end, recv, first_arg_regexp, paren: Paren.Args { empty: args.is_none(), args_begin: Result<u64, Crash>.Ok(sel_end) } })
-}
-
-pub fn other(begin: u64, end: u64) -> PNode {
-    PNode { kind: Kind.Other, begin, end, recv: Option<prism.Node>.None, first_arg_regexp: false, paren: Paren.Wrap }
-}
-
-/// `super`, `zsuper`, `yield`, `defined?`: `receiver` is nil, and they
-/// respond to `arguments`.
-pub fn dispatch(begin: u64, end: u64, empty: bool, args_begin: Result<u64, Crash>) -> PNode {
-    PNode { paren: Paren.Args { empty, args_begin }, ..other(begin, end) }
-}
-
-/// A Parser `block`/`numblock`/`itblock` (lambdas included): its receiver
-/// is its call's, `arguments` its parameters (none for `_1`/`it` blocks),
-/// and `args_begin` raises (`Map.Collection` has no selector).
-pub fn block_node(begin: u64, end: u64, empty: bool) -> PNode {
-    dispatch(begin, end, empty, Result<u64, Crash>.Err(Crash.CollectionMap))
-}
-
-/// Whether a block's Parser `args` are empty (none for `_1`/`it` blocks).
-pub fn params_empty(params: Option<prism.Node>) -> bool {
-    match params {
-        .None => true
-        .Some(p) => match p.as_block_parameters_node() {
-            .Some(bp) => bp.parameters().is_none() && bp.locals().first().is_none()
-            .None => true
-        }
+/// Whether nothing of the command follows `at`.
+priv fn is_command_end(source: [u8], at: u64) -> bool {
+    let at = at
+    while at < source.len() && (source[at] == ' ' || source[at] == '\t') { at += 1 }
+    if at == source.len() { return true }
+    match source[at] {
+        '\n' | '\r' | ';' | '}' | ')' | ']' | '#' => true
+        _ => is_modifier_at(source[at..])
     }
 }
 
-pub fn write_target_on_path(child: (u64, u64), n: Option<prism.Node>) -> bool { (match n { .Some(n) => range(n) == child, .None => false }) }
+/// Keywords that go on from a finished command.
+const MODIFIERS: [[u8]; 7] = [b"if", b"unless", b"while", b"until", b"rescue", b"and", b"or"]
+
+priv fn is_modifier_at(text: [u8]) -> bool {
+    for keyword in MODIFIERS { if is_word_at(text, keyword) { return true } }
+    false
+}
+
+priv fn is_word_at(text: [u8], word: [u8]) -> bool {
+    if !text.starts_with(word) { return false }
+    if text.len() == word.len() { return true }
+    let next = text[word.len()]
+    !std.text.is_ascii_alnum(next) && next != '_' && next < 0x80
+}

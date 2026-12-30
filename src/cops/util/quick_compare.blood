@@ -1,0 +1,117 @@
+/// Tells nodes apart without building their Parser ASTs, for a cop that looks for
+/// equal ones: they rarely are, and most differ in kind, name or length.
+///
+/// It errs one way only. Nodes it calls different are never `==` upstream; those
+/// it cannot tell apart may differ all the same.
+namespace rn.cops.util.quick_compare
+
+/// More nodes than this are not worth comparing pair by pair.
+const MOST_NODES: u64 = 24
+
+/// Whether each of `nodes` is plainly different from all the others.
+pub fn all_differ(nodes: [prism.Node]) -> bool {
+    if nodes.len() > MOST_NODES { return false }
+    for i in 0..nodes.len() {
+        for j in 0..i { if !differ(nodes[i], nodes[j]) { return false } }
+    }
+    true
+}
+
+pub fn differ(left: prism.Node, right: prism.Node) -> bool {
+    let (left, right) = (only_statement(left), only_statement(right))
+    if left.kind() != right.kind() { return is_unmistakable(left) && is_unmistakable(right) }
+    match left.kind() {
+        .CallNode => do_calls_differ(left, right)
+        .LocalVariableReadNode | .InstanceVariableReadNode | .ConstantReadNode => name(left) != name(right)
+        .IntegerNode => do_integers_differ(left, right)
+        .StringNode | .SymbolNode => do_values_differ(text(left), text(right))
+        .StatementsNode => statements(left) is .Some(first) && statements(right) is .Some(second) && do_lists_differ(first, second)
+        .AndNode | .OrNode => do_operands_differ(left, right)
+        .ParenthesesNode => body(left) is .Some(first) && body(right) is .Some(second) && differ(first, second)
+        _ => false
+    }
+}
+
+/// Parser has no node for a list of one statement.
+priv fn only_statement(node: prism.Node) -> prism.Node {
+    if statements(node) is .Some(list) && list.len() == 1 { list.at(0) } else { node }
+}
+
+priv fn statements(node: prism.Node) -> Option<prism.NodeList> { .Some(node.as_statements_node()?.body()) }
+
+priv fn body(node: prism.Node) -> Option<prism.Node> { node.as_parentheses_node()?.body() }
+
+/// Whether Parser's node for `node` has a type that it has for no other kind on
+/// this list. `- 1` is a call or an integer, and `_1` a variable or a call.
+priv fn is_unmistakable(node: prism.Node) -> bool {
+    match node.kind() {
+        .NilNode | .TrueNode | .FalseNode | .SelfNode | .IntegerNode | .StringNode | .SymbolNode | .ArrayNode => true
+        .ConstantReadNode | .ConstantPathNode | .InstanceVariableReadNode | .LocalVariableWriteNode | .InstanceVariableWriteNode => true
+        .LocalVariableReadNode => name(node) is .Some(name) && name[0] != '_'
+        .CallNode => name(node) is .Some(name) && !is_sign(name)
+        _ => false
+    }
+}
+
+priv fn name(node: prism.Node) -> Option<[u8]> {
+    match node.kind() {
+        .CallNode => .Some(node.as_call_node()?.name().as_slice())
+        .LocalVariableReadNode => .Some(node.as_local_variable_read_node()?.name().as_slice())
+        .InstanceVariableReadNode => .Some(node.as_instance_variable_read_node()?.name().as_slice())
+        .ConstantReadNode => .Some(node.as_constant_read_node()?.name().as_slice())
+        _ => .None
+    }
+}
+
+/// `-@` and `+@`, which the Parser gem folds into a numeric literal.
+priv fn is_sign(name: [u8]) -> bool { name == b"-@" || name == b"+@" }
+
+priv fn do_calls_differ(left: prism.Node, right: prism.Node) -> bool {
+    let (.Some(first), .Some(second)) = (left.as_call_node(), right.as_call_node()) else { return false }
+    let (first_name, second_name) = (first.name().as_slice(), second.name().as_slice())
+    if first_name != second_name { return !is_sign(first_name) && !is_sign(second_name) }
+    if first.is_safe_navigation() != second.is_safe_navigation() { return true }
+    if rn.shapes.literal_block(first).is_some() != rn.shapes.literal_block(second).is_some() { return true }
+    match (first.receiver(), second.receiver()) {
+        (.Some(x), .Some(y)) => { if differ(x, y) { return true } }
+        (.None, .None) => {}
+        // `not()` has no receiver, `!()` has, and Parser has the same for both.
+        _ => return first_name != b"!"
+    }
+    match (first.arguments(), second.arguments()) {
+        (.Some(x), .Some(y)) => do_lists_differ(x.arguments(), y.arguments())
+        (.None, .None) => false
+        _ => true
+    }
+}
+
+priv fn do_lists_differ(first: prism.NodeList, second: prism.NodeList) -> bool {
+    if first.len() != second.len() { return true }
+    for i in 0..first.len() { if differ(first.at(i), second.at(i)) { return true } }
+    false
+}
+
+priv fn do_operands_differ(left: prism.Node, right: prism.Node) -> bool {
+    if left.as_and_node() is .Some(first) && right.as_and_node() is .Some(second) { return differ(first.left(), second.left()) || differ(first.right(), second.right()) }
+    if left.as_or_node() is .Some(first) && right.as_or_node() is .Some(second) { return differ(first.left(), second.left()) || differ(first.right(), second.right()) }
+    false
+}
+
+priv fn do_integers_differ(left: prism.Node, right: prism.Node) -> bool {
+    let (.Some(first), .Some(second)) = (left.as_integer_node(), right.as_integer_node()) else { return false }
+    let (_, first) = first.value().to_u32_digits()
+    let (_, second) = second.value().to_u32_digits()
+    first.len() == 1 && second.len() == 1 && first[0] != second[0]
+}
+
+priv fn text(node: prism.Node) -> [u8] {
+    if node.as_string_node() is .Some(string) { return string.unescaped() }
+    if node.as_symbol_node() is .Some(symbol) { return symbol.unescaped() }
+    b""
+}
+
+/// Other bytes than ASCII may be the same text written another way, where Parser
+/// re-encodes the source.
+priv fn do_values_differ(first: [u8], second: [u8]) -> bool {
+    first != second && std.bytes.is_ascii(first) && std.bytes.is_ascii(second)
+}
