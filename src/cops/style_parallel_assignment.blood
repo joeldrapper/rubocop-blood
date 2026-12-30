@@ -2,72 +2,74 @@ namespace rn.cops.style_parallel_assignment
 
 pub const COP_NAME: str = "Style/ParallelAssignment"
 
-pub const MSG: str = "Do not use parallel assignment."
+priv const MSG: str = "Do not use parallel assignment."
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleParallelAssignment), notes: "zero diffs: spec corpus, 5 repos (default + src), IndentationWidth variants (Layout/IndentationWidth Width, cop IndentationWidth), TargetRubyVersion 2.6, adversarial set at Ruby 2.6/2.7/3.4; autocorrect -a/-A on rails, mastodon, discourse and the spec corpus; ISO-8859-1/Shift_JIS fixtures (LF, CRLF) and %i/%I control/C1/U+200B/U+FEFF elements, -a/-A byte-identical under US-ASCII and UTF-8 locales; Symbol#inspect swept over every scalar value" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct ParallelAssignment {
-
-}
+pub const AUTOCORRECTS: bool = true
 
 @derive(Copy)
-pub struct Config {
+pub struct Configured {
     /// `configured_indentation_width`.
     width: u64
     /// Target Ruby below 2.7: a rescue modifier wraps the whole `masgn`.
     pre27: bool
 }
 
-pub fn ParallelAssignment.name(self_: ParallelAssignment) -> str from {} { COP_NAME }
-
-pub fn ParallelAssignment.native_autocorrect(self_: ParallelAssignment) -> bool { true }
-
-pub fn ParallelAssignment.configure(self_: ParallelAssignment, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
     // `Alignment#configured_indentation_width`, where the correctors'
     // `cop_config` is `config.for_cop('Style/ParallelAssignment')`:
     // `cop_config['IndentationWidth'] ||
     //  config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
-    let width = ({
-        let o1_: Option<view rn.config.value.Value> = .None
-        for x0_ in ({
-            let o2_: Vec<rn.config.value.Value> = []
-            for y4_ in [(match config.for_cop(COP_NAME) { .Some(c) => c.get("IndentationWidth"), .None => Option<view rn.config.value.Value>.None }), (match config.for_cop("Layout/IndentationWidth") { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })] {
-                if y4_ is .Some(x3_) { o2_.push(x3_.to_owned()) }
-            }
-            o2_
-        }) {
-            let v = x0_
-            if (v.truthy()) {
-                o1_ = .Some(x0_)
-                break
-            }
-        }
-        o1_
-    })
-    let width = match width {
+    let value: Option<rn.config.value.Value> = match truthy_value(config, COP_NAME, "IndentationWidth") {
+        .Some(value) => .Some(value)
+        .None => truthy_value(config, "Layout/IndentationWidth", "Width")
+    }
+    let width: u64 = match value {
         .None => 2
         .Some(rn.config.value.Value.Int(i)) if i >= 0 => i.to_u64()
         .Some(v) => return .Err("unsupported indentation width ${v.to_s()}")
     }
-    .Ok(rn.cops.ConfiguredCop.StyleParallelAssignment(Box.new(Config { width, pre27: config.target_ruby_version() < 2.7 })))
+    .Ok(.StyleParallelAssignment(Box.new(Configured { width, pre27: config.target_ruby_version() < 2.7 })))
 }
 
-pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
-    let whitequark = file.config.parser_engine() == "parser_whitequark"
-    let enc = file.source.encoding()
-    let (c, c_cx) = (Checker { errors: [], eq: rn.cops.util.parser_eq.ParserEq { src: file.source.raw, file_path: Option.Some(file.path), fold_signed_numeric: whitequark, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), stale_heredoc_hash: false, transcoded: !enc.is_binary() && enc.name != "UTF-8", numblock: true }, parents: Map.new(), ignored: [], offenses: [] }, CheckerCx { cfg: self_, src: file.source, file })
-    c.run(c_cx, file.nodes())
-    for (line, column) in c.errors {
-        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: "ArgumentError", message: "invalid byte sequence in UTF-8" })
+priv fn truthy_value(config: rn.config.config.Config, cop: str, key: str) -> Option<rn.config.value.Value> {
+    let options = config.for_cop(cop)?
+    let value = options.get(key)?
+    if value.truthy() { .Some(value.to_owned()) } else { .None }
+}
+
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.cops.Report, std.sys.Env } {
+    let ids = file.nodes().ids_of(prism.Kind.MultiWriteNode)
+    if ids.is_empty() { return [] }
+    let eq = rn.cops.util.parser_eq.ParserEq.for_file(file)
+    eq.legacy_static_regexp = false
+    eq.numblock = true
+    let checker = Checker { cop, file, eq }
+    let state = State { ignored: [], offenses: [] }
+    let nodes = file.nodes()
+    for id in ids {
+        if nodes.node(id).as_multi_write_node() is .Some(masgn) { checker.on_masgn(mut state, id, masgn) }
     }
-    c.offenses
+    let State { offenses, .. } = move state
+    move offenses
+}
+
+struct Checker {
+    cop: Configured
+    file: rn.cops.FileContext
+    eq: rn.cops.util.parser_eq.ParserEq
+}
+
+struct State {
+    /// Ranges of the reported `masgn` nodes (`ignore_node`).
+    ignored: Vec<(u64, u64)>
+    offenses: Vec<rn.offense.Offense>
 }
 
 /// What upstream's `node.parent` of a `masgn` is, as far as the cop cares.
 @derive(Copy)
-pub enum Parent {
+enum Parent {
     /// A modifier `if`/`unless`/`while`/`until`: its keyword start and its
     /// range.
     Modifier { keyword: u64, begin: u64, end: u64 }
@@ -75,67 +77,145 @@ pub enum Parent {
     Rescue
     /// A `def` (without receiver).
     Def
+    Other
 }
 
-/// How the replacement of a `masgn` is laid out.
-@derive(Copy)
-enum CorrectionKind {
-    Generic
-    Modifier(u64, u64, u64)
-    Rescue
+priv fn range(node: prism.Node) -> (u64, u64) {
+    let loc = node.location()
+    (loc.start(), loc.end())
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    cfg: view Config
-    src: view rn.source.SourceFile
-    /// `enabled_lines?` for an offense range.
-    file: rn.cops.FileContext
+/// The keyword of a modifier `if`/`unless`/`while`/`until`.
+priv fn modifier_keyword(node: prism.Node) -> Option<u64> {
+    if node.as_if_node() is .Some(n) {
+        let keyword = n.if_keyword_loc()?
+        if keyword.as_slice() != b"if" || n.end_keyword_loc().is_some() { return .None }
+        return .Some(keyword.start())
+    }
+    if node.as_unless_node() is .Some(n) {
+        return if n.end_keyword_loc().is_some() { .None } else { .Some(n.unless_keyword_loc().start()) }
+    }
+    if node.as_while_node() is .Some(n) {
+        return if n.end_keyword_loc().is_some() || n.is_begin_modifier() { .None } else { .Some(n.while_keyword_loc().start()) }
+    }
+    let n = node.as_until_node()?
+    if n.end_keyword_loc().is_some() || n.is_begin_modifier() { .None } else { .Some(n.until_keyword_loc().start()) }
 }
 
-pub struct Checker {
-    /// Upstream cop errors reproduced (`quote` on an invalid string).
-    errors: Vec<(u64, u64)>
-    eq: rn.cops.util.parser_eq.ParserEq
-    /// Parent kinds of `masgn` nodes, keyed by their Prism range.
-    parents: Map<(u64, u64), Parent>
-    /// Ranges of the reported `masgn` nodes (`ignore_node`).
-    ignored: Vec<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
+/// The parent of the `masgn` `id`, when it is the only statement there.
+priv fn parent_of(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Parent {
+    let .Some(list) = nodes.parent(id) else { return .Other }
+    let .Some(statements) = nodes.node(list).as_statements_node() else { return .Other }
+    if statements.body().len() != 1 { return .Other }
+    let .Some(holder) = nodes.parent(list) else { return .Other }
+    let node = nodes.node(holder)
+    if modifier_keyword(node) is .Some(keyword) {
+        let (begin, end) = range(node)
+        return .Modifier { keyword, begin, end }
+    }
+    match node.kind() {
+        .BeginNode => if node.as_begin_node() is .Some(b) && b.rescue_clause().is_some() { .Rescue } else { .Other }
+        .ElseNode => {
+            let .Some(owner) = nodes.parent_node(holder) else { return .Other }
+            if owner.as_begin_node() is .Some(b) && b.rescue_clause().is_some() { .Rescue } else { .Other }
+        }
+        .DefNode => if node.as_def_node() is .Some(def) && def.receiver().is_none() { .Def } else { .Other }
+        _ => .Other
+    }
 }
 
-pub fn range(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
+priv fn push_targets(lefts: prism.NodeList, rest: Option<prism.Node>, rights: prism.NodeList, mut out: Vec<prism.Node>) {
+    for target in lefts.iter() { push_target(target, mut out) }
+    if rest is .Some(splat) { push_target(splat, mut out) }
+    for target in rights.iter() { push_target(target, mut out) }
 }
 
-/// The range of the sole statement of `stmts`, when it is a `masgn`.
-pub fn sole_masgn(stmts: Option<prism.StatementsNode>) -> Option<(u64, u64)> {
-    let stmts = (match stmts { .Some(t5_) => t5_, .None => return .None })
-    let body = stmts.body()
-    if body.len() != 1 { return .None }
-    let n = (match body.first() { .Some(t6_) => t6_, .None => return .None })
-    (match n.as_multi_write_node() { .Some(_) => Option.Some(range(n)), .None => Option<(u64, u64)>.None })
+/// Pushes the flattened assignment targets (`MlhsNode#assignments`).
+priv fn push_target(move target: prism.Node, mut out: Vec<prism.Node>) {
+    if target.as_multi_target_node() is .Some(nested) {
+        push_targets(nested.lefts(), nested.rest(), nested.rights(), mut out)
+    } else if target.as_splat_node() is .Some(splat) {
+        match splat.expression() {
+            .Some(e) => out.push(e)
+            .None => out.push(target)
+        }
+    } else if target.kind() != .ImplicitRestNode {
+        out.push(target)
+    }
 }
 
-/// One flattened assignment target (`MlhsNode#assignments`).
-pub fn flatten_targets(move lefts: prism.NodeList, move rest: Option<prism.Node>, move rights: prism.NodeList, mut out: Vec<prism.Node>) {
-    for n in lefts.iter() { flatten_targets_push(n, mut out) }
-    if rest is .Some(r) { flatten_targets_push(r, mut out) }
-    for n in rights.iter() { flatten_targets_push(n, mut out) }
+priv fn Checker.on_masgn(checker: Checker, mut state: State, id: u32, node: prism.MultiWriteNode) needs { prism.C, rn.cops.Report, std.sys.Env } {
+    let (start, end) = range(node.as_node())
+    let value = node.value()
+    let modifier = value.as_rescue_modifier_node()
+    let rhs = match modifier {
+        .Some(r) => r.expression()
+        .None => value
+    }
+    let rhs_end = range(rhs).1
+    // The Parser `masgn` range (below 2.7 it ends at the array).
+    let parser_end = if checker.cop.pre27 && modifier.is_some() { rhs_end } else { end }
+    // `part_of_ignored_node?`.
+    if std.slice.any(state.ignored, { r => r.0 <= start && r.1 >= parser_end }) { return }
+    // `allowed_rhs?`.
+    let .Some(array) = rhs.as_array_node() else { return }
+    let lhs: Vec<prism.Node> = []
+    push_targets(node.lefts(), node.rest(), node.rights(), mut lhs)
+    // `allowed_lhs?`.
+    if lhs.len() == 1 || (lhs.any { n => n.kind() == .SplatNode }) { return }
+    let elements: Vec<prism.Node> = [e for e in array.elements().iter()]
+    if (elements.any { e => e.kind() == .SplatNode }) { return }
+    // `allowed_masign?`.
+    if lhs.len() != elements.len() || checker.find_valid_order(lhs, elements, true).is_none() { return }
+    // `contains_heredoc?`.
+    if (elements.any { e => contains_heredoc(e) }) { return }
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), start, rhs_end)
+    // `add_offense` runs the corrector block only on enabled lines.
+    if checker.file.enabled_lines(COP_NAME, start, rhs_end) {
+        let parent = parent_of(checker.file.nodes(), id)
+        let .Some(edit) = checker.correction(lhs, array, elements, (start, end), modifier, parent) else {
+            // The block raised: no offense, no `ignore_node`.
+            let source = checker.file.source
+            checker.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(rn.cops.util.line0(source, start) + 1), column: .Some(rn.cops.util.column(source, start)), class: "ArgumentError", message: "invalid byte sequence in UTF-8" })
+            return
+        }
+        state.offenses.push(offense.corrected_by([edit]))
+    } else {
+        state.offenses.push(move offense)
+    }
+    state.ignored.push((start, parser_end))
+}
+
+/// `node.each_descendant(:any_str).any?(&:heredoc?)`.
+priv fn contains_heredoc(root: prism.Node) -> bool {
+    for id in root.index()..root.end() {
+        let node = root.t.at(id)
+        let opening: Option<prism.Location> = if node.as_string_node() is .Some(s) {
+            s.opening_loc()
+        } else if node.as_interpolated_string_node() is .Some(s) {
+            s.opening_loc()
+        } else if node.as_x_string_node() is .Some(s) {
+            .Some(s.opening_loc())
+        } else if node.as_interpolated_x_string_node() is .Some(s) {
+            .Some(s.opening_loc())
+        } else {
+            .None
+        }
+        if opening is .Some(loc) && loc.as_slice().starts_with(b"<<") { return true }
+    }
+    false
 }
 
 /// A `send` found by `matching_calls`: receiver (Parser sexp), method name
 /// and arguments (Parser sexps).
-pub struct CallSig {
-    recv: Option<Vec<u8>>
+struct CallSig {
+    receiver: Option<Vec<u8>>
     name: Vec<u8>
     args: Vec<Vec<u8>>
 }
 
 /// What the sorter needs to know about one right-hand element.
-pub struct RhsInfo {
+struct RhsInfo {
     /// `lvar`/`ivar`/`cvar`/`gvar`/`const` names in the element.
     names: Set<Vec<u8>>
     /// The `send` nodes in the element (for a self getter: none).
@@ -144,412 +224,262 @@ pub struct RhsInfo {
     self_getter: Option<Vec<u8>>
 }
 
+/// A `send` target (`a.b`, `a[i]`).
+struct SendTarget {
+    receiver: Vec<u8>
+    receiver_is_self: bool
+    /// `attr=` or `[]=`.
+    name: Vec<u8>
+    args: Vec<Vec<u8>>
+}
+
 /// The left-hand side facts the sorter needs.
-pub struct LhsInfo {
+struct LhsInfo {
     /// `var_name(lhs)`.
     var_name: Option<Vec<u8>>
-    /// For a `send` target: receiver sexp, whether it is `self`, method
-    /// name (`attr=` or `[]=`) and arguments.
-    send: Option<(Vec<u8>, bool, Vec<u8>, Vec<Vec<u8>>)>
+    send: Option<SendTarget>
 }
 
-/// What [Collector] reads but never changes.
-@derive(Copy)
-pub struct CollectorCx {
-    eq: view rn.cops.util.parser_eq.ParserEq
+priv fn Checker.sexps(checker: Checker, nodes: [prism.Node]) -> Vec<Vec<u8>> needs { std.sys.Env } {
+    [checker.eq.sexp(n) for n in nodes]
 }
 
-/// Collects `uses_var?` names and `matching_calls` sends in a subtree.
-pub struct Collector {
-    names: Set<Vec<u8>>
-    calls: Vec<CallSig>
+priv fn variable_name(node: prism.Node) -> Option<Vec<u8>> {
+    let name = match node.kind() {
+        .LocalVariableTargetNode => node.as_local_variable_target_node()?.name()
+        .InstanceVariableTargetNode => node.as_instance_variable_target_node()?.name()
+        .ClassVariableTargetNode => node.as_class_variable_target_node()?.name()
+        .GlobalVariableTargetNode => node.as_global_variable_target_node()?.name()
+        .ConstantTargetNode => node.as_constant_target_node()?.name()
+        .ConstantPathTargetNode => node.as_constant_path_target_node()?.name()?
+        _ => return .None
+    }
+    .Some(name.as_slice().to_vec())
 }
 
-pub fn Collector.call(mut self_: Collector, self__cx: CollectorCx, recv: Option<prism.Node>, name: [u8], move args: Vec<prism.Node>) needs { std.sys.Env } {
-    self_.calls.push(CallSig { recv: (match recv { .Some(r) => Option<Vec<u8>>.Some(self__cx.eq.sexp(r)), .None => Option<Vec<u8>>.None }), name: name.to_vec(), args: ({
-        let o8_: Vec<Vec<u8>> = []
-        for a in args {
-            let x7_ = self__cx.eq.sexp(a)
-            o8_.push(x7_)
+priv fn Checker.lhs_info(checker: Checker, lhs: prism.Node) -> LhsInfo needs { std.sys.Env } {
+    let send: Option<SendTarget> = if lhs.as_call_target_node() is .Some(target) && !target.is_safe_navigation() {
+        let receiver = target.receiver()
+        .Some(SendTarget { receiver: checker.eq.sexp(receiver), receiver_is_self: receiver.kind() == .SelfNode, name: target.name().as_slice().to_vec(), args: [] })
+    } else if lhs.as_index_target_node() is .Some(target) && !target.is_safe_navigation() {
+        let receiver = target.receiver()
+        let block: Option<prism.Node> = match target.block() {
+            .Some(b) => .Some(b.as_node())
+            .None => .None
         }
-        o8_
-    }) })
+        let args = rn.cops.util.parser_eq.parser_args(target.arguments(), block)
+        .Some(SendTarget { receiver: checker.eq.sexp(receiver), receiver_is_self: receiver.kind() == .SelfNode, name: b"[]=".to_vec(), args: checker.sexps(args) })
+    } else {
+        .None
+    }
+    LhsInfo { var_name: variable_name(lhs), send: move send }
 }
 
-pub fn Collector.const_path_target(mut self_: Collector, self__cx: CollectorCx, target: prism.ConstantPathNode) needs { std.sys.Env } {
-    // `(casgn scope :Name)`: only the scope holds `const` nodes.
-    if target.parent() is .Some(p) { self_.visit(self__cx, p) }
+/// The name of a receiverless, argumentless call (`(send nil? $_)`) or, with
+/// `on_self`, of one on a written `self` (`(send (self) $_)`).
+priv fn getter(node: prism.Node, on_self: bool) -> Option<Vec<u8>> {
+    let call = node.as_call_node()?
+    if call.arguments().is_some() || call.block().is_some() { return .None }
+    if on_self {
+        if call.is_safe_navigation() || call.receiver()?.kind() != .SelfNode { return .None }
+    } else if call.receiver().is_some() {
+        return .None
+    }
+    .Some(call.name().as_slice().to_vec())
 }
 
-/// Visits a node, with the enter and leave hooks.
-pub fn Collector.visit(mut self_: Collector, self__cx: CollectorCx, node: prism.Node) needs { std.sys.Env } {
-    self_.visit_direct(self__cx, node)
+priv fn Checker.add_call(checker: Checker, mut calls: Vec<CallSig>, receiver: Option<prism.Node>, name: [u8], args: [prism.Node]) needs { std.sys.Env } {
+    let receiver: Option<Vec<u8>> = match receiver {
+        .Some(r) => .Some(checker.eq.sexp(r))
+        .None => .None
+    }
+    calls.push(CallSig { receiver: move receiver, name: name.to_vec(), args: checker.sexps(args) })
 }
 
-pub fn Collector.visit_direct(mut self_: Collector, self__cx: CollectorCx, node: prism.Node) needs { std.sys.Env } {
+/// `matching_calls`: the `send` a node is, if any.
+priv fn Checker.collect_call(checker: Checker, node: prism.Node, mut calls: Vec<CallSig>) needs { std.sys.Env } {
     match node.kind() {
-        .LocalVariableReadNode => self_.visit_local_variable_read_node(self__cx, rs.opt.unwrap(node.as_local_variable_read_node()))
-        .InstanceVariableReadNode => self_.visit_instance_variable_read_node(self__cx, rs.opt.unwrap(node.as_instance_variable_read_node()))
-        .ClassVariableReadNode => self_.visit_class_variable_read_node(self__cx, rs.opt.unwrap(node.as_class_variable_read_node()))
-        .GlobalVariableReadNode => self_.visit_global_variable_read_node(self__cx, rs.opt.unwrap(node.as_global_variable_read_node()))
-        .ConstantReadNode => self_.visit_constant_read_node(self__cx, rs.opt.unwrap(node.as_constant_read_node()))
-        .ConstantPathNode => self_.visit_constant_path_node(self__cx, rs.opt.unwrap(node.as_constant_path_node()))
-        .SourceEncodingNode => self_.visit_source_encoding_node(self__cx, rs.opt.unwrap(node.as_source_encoding_node()))
-        .ConstantPathWriteNode => self_.visit_constant_path_write_node(self__cx, rs.opt.unwrap(node.as_constant_path_write_node()))
-        .ConstantPathOperatorWriteNode => self_.visit_constant_path_operator_write_node(self__cx, rs.opt.unwrap(node.as_constant_path_operator_write_node()))
-        .ConstantPathOrWriteNode => self_.visit_constant_path_or_write_node(self__cx, rs.opt.unwrap(node.as_constant_path_or_write_node()))
-        .ConstantPathAndWriteNode => self_.visit_constant_path_and_write_node(self__cx, rs.opt.unwrap(node.as_constant_path_and_write_node()))
-        .CallNode => self_.visit_call_node(self__cx, rs.opt.unwrap(node.as_call_node()))
-        .CallOperatorWriteNode => self_.visit_call_operator_write_node(self__cx, rs.opt.unwrap(node.as_call_operator_write_node()))
-        .CallOrWriteNode => self_.visit_call_or_write_node(self__cx, rs.opt.unwrap(node.as_call_or_write_node()))
-        .CallAndWriteNode => self_.visit_call_and_write_node(self__cx, rs.opt.unwrap(node.as_call_and_write_node()))
-        .IndexOperatorWriteNode => self_.visit_index_operator_write_node(self__cx, rs.opt.unwrap(node.as_index_operator_write_node()))
-        .IndexOrWriteNode => self_.visit_index_or_write_node(self__cx, rs.opt.unwrap(node.as_index_or_write_node()))
-        .IndexAndWriteNode => self_.visit_index_and_write_node(self__cx, rs.opt.unwrap(node.as_index_and_write_node()))
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn Collector.visit_below(mut self_: Collector, self__cx: CollectorCx, node: prism.Node) needs { std.sys.Env } {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn Collector.visit_local_variable_read_node(mut self_: Collector, self__cx: CollectorCx, node: prism.LocalVariableReadNode) { let _ = self_.names.insert(node.name().as_slice().to_vec()) }
-
-pub fn Collector.visit_instance_variable_read_node(mut self_: Collector, self__cx: CollectorCx, node: prism.InstanceVariableReadNode) { let _ = self_.names.insert(node.name().as_slice().to_vec()) }
-
-pub fn Collector.visit_class_variable_read_node(mut self_: Collector, self__cx: CollectorCx, node: prism.ClassVariableReadNode) { let _ = self_.names.insert(node.name().as_slice().to_vec()) }
-
-pub fn Collector.visit_global_variable_read_node(mut self_: Collector, self__cx: CollectorCx, node: prism.GlobalVariableReadNode) { let _ = self_.names.insert(node.name().as_slice().to_vec()) }
-
-pub fn Collector.visit_constant_read_node(mut self_: Collector, self__cx: CollectorCx, node: prism.ConstantReadNode) { let _ = self_.names.insert(node.name().as_slice().to_vec()) }
-
-pub fn Collector.visit_constant_path_node(mut self_: Collector, self__cx: CollectorCx, node: prism.ConstantPathNode) needs { std.sys.Env } {
-    if node.name() is .Some(n) { let _ = self_.names.insert(n.as_slice().to_vec()) }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Collector.visit_source_encoding_node(mut self_: Collector, self__cx: CollectorCx, _node: prism.SourceEncodingNode) {
-    // `(const (const nil :Encoding) :UTF_8)`.
-    self_.names.insert(b"Encoding".to_vec())
-    let _ = self_.names.insert(b"UTF_8".to_vec())
-}
-
-pub fn Collector.visit_constant_path_write_node(mut self_: Collector, self__cx: CollectorCx, node: prism.ConstantPathWriteNode) needs { std.sys.Env } {
-    self_.const_path_target(self__cx, node.target())
-    self_.visit(self__cx, node.value())
-}
-
-pub fn Collector.visit_constant_path_operator_write_node(mut self_: Collector, self__cx: CollectorCx, node: prism.ConstantPathOperatorWriteNode) needs { std.sys.Env } {
-    self_.const_path_target(self__cx, node.target())
-    self_.visit(self__cx, node.value())
-}
-
-pub fn Collector.visit_constant_path_or_write_node(mut self_: Collector, self__cx: CollectorCx, node: prism.ConstantPathOrWriteNode) needs { std.sys.Env } {
-    self_.const_path_target(self__cx, node.target())
-    self_.visit(self__cx, node.value())
-}
-
-pub fn Collector.visit_constant_path_and_write_node(mut self_: Collector, self__cx: CollectorCx, node: prism.ConstantPathAndWriteNode) needs { std.sys.Env } {
-    self_.const_path_target(self__cx, node.target())
-    self_.visit(self__cx, node.value())
-}
-
-pub fn Collector.visit_call_node(mut self_: Collector, self__cx: CollectorCx, node: prism.CallNode) needs { std.sys.Env } {
-    if !node.is_safe_navigation() {
-        self_.call(self__cx, node.receiver(), node.name().as_slice(), rn.cops.util.parser_eq.parser_args(node.arguments(), node.block()))
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Collector.visit_call_operator_write_node(mut self_: Collector, self__cx: CollectorCx, node: prism.CallOperatorWriteNode) needs { std.sys.Env } {
-    if !node.is_safe_navigation() {
-        self_.call(self__cx, node.receiver(), node.read_name().as_slice(), [])
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Collector.visit_call_or_write_node(mut self_: Collector, self__cx: CollectorCx, node: prism.CallOrWriteNode) needs { std.sys.Env } {
-    if !node.is_safe_navigation() {
-        self_.call(self__cx, node.receiver(), node.read_name().as_slice(), [])
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Collector.visit_call_and_write_node(mut self_: Collector, self__cx: CollectorCx, node: prism.CallAndWriteNode) needs { std.sys.Env } {
-    if !node.is_safe_navigation() {
-        self_.call(self__cx, node.receiver(), node.read_name().as_slice(), [])
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Collector.visit_index_operator_write_node(mut self_: Collector, self__cx: CollectorCx, node: prism.IndexOperatorWriteNode) needs { std.sys.Env } {
-    if !node.is_safe_navigation() {
-        let args = rn.cops.util.parser_eq.parser_args(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
-        self_.call(self__cx, node.receiver(), b"[]", move args)
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Collector.visit_index_or_write_node(mut self_: Collector, self__cx: CollectorCx, node: prism.IndexOrWriteNode) needs { std.sys.Env } {
-    if !node.is_safe_navigation() {
-        let args = rn.cops.util.parser_eq.parser_args(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
-        self_.call(self__cx, node.receiver(), b"[]", move args)
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn Collector.visit_index_and_write_node(mut self_: Collector, self__cx: CollectorCx, node: prism.IndexAndWriteNode) needs { std.sys.Env } {
-    if !node.is_safe_navigation() {
-        let args = rn.cops.util.parser_eq.parser_args(node.arguments(), (match node.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
-        self_.call(self__cx, node.receiver(), b"[]", move args)
-    }
-    self_.visit_below(self__cx, node.as_node())
-}
-
-/// `implicit_self_getter?`: `(send nil? $_)`.
-pub fn bare_getter(node: prism.Node) -> Option<Vec<u8>> {
-    let c = (match node.as_call_node() { .Some(t9_) => t9_, .None => return .None })
-    if c.receiver().is_some() || c.arguments().is_some() || c.block().is_some() { return .None }
-    .Some(c.name().as_slice().to_vec())
-}
-
-/// `(send (self) :name)` written out.
-pub fn explicit_self_getter(node: prism.Node) -> Option<Vec<u8>> {
-    let c = (match node.as_call_node() { .Some(t10_) => t10_, .None => return .None })
-    if c.is_safe_navigation() || (match c.receiver() { .Some(r) => r.as_self_node().is_none(), .None => true }) || c.arguments().is_some() || c.block().is_some() { return .None }
-    .Some(c.name().as_slice().to_vec())
-}
-
-/// `node.each_descendant(:any_str).any?(&:heredoc?)`.
-@derive(Copy)
-pub struct HeredocFinder {
-    found: bool
-}
-
-pub fn heredoc_opening(loc: Option<prism.Location>) -> bool {
-    (match loc { .Some(l) => l.as_slice().starts_with(b"<<"), .None => false })
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn HeredocFinder.visit(mut self_: HeredocFinder, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn HeredocFinder.visit_direct(mut self_: HeredocFinder, node: prism.Node) {
-    match node.kind() {
-        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
-        .InterpolatedStringNode => self_.visit_interpolated_string_node(rs.opt.unwrap(node.as_interpolated_string_node()))
-        .XStringNode => self_.visit_x_string_node(rs.opt.unwrap(node.as_x_string_node()))
-        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(rs.opt.unwrap(node.as_interpolated_x_string_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn HeredocFinder.visit_below(mut self_: HeredocFinder, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn HeredocFinder.visit_string_node(mut self_: HeredocFinder, node: prism.StringNode) {
-    if (heredoc_opening(node.opening_loc())) { self_.found = true }
-}
-
-pub fn HeredocFinder.visit_interpolated_string_node(mut self_: HeredocFinder, node: prism.InterpolatedStringNode) {
-    if (heredoc_opening(node.opening_loc())) { self_.found = true }
-    self_.visit_below(node.as_node())
-}
-
-pub fn HeredocFinder.visit_x_string_node(mut self_: HeredocFinder, node: prism.XStringNode) {
-    if (heredoc_opening(Option.Some(node.opening_loc()))) { self_.found = true }
-}
-
-pub fn HeredocFinder.visit_interpolated_x_string_node(mut self_: HeredocFinder, node: prism.InterpolatedXStringNode) {
-    if (heredoc_opening(Option.Some(node.opening_loc()))) { self_.found = true }
-    self_.visit_below(node.as_node())
-}
-
-/// A range's source as Parser's buffer holds it (UTF-8, LF line
-/// ends): the text corrections are built from.
-pub fn Checker.text(self_: Checker, self__cx: CheckerCx, s: u64, e: u64) -> Vec<u8> {
-    let out: Vec<u8> = []
-    self__cx.src.buffer_bytes(s, e, mut out)
-    out
-}
-
-fn no_args() -> Vec<Vec<u8>> { [] }
-
-pub fn Checker.lhs_info(self_: Checker, self__cx: CheckerCx, lhs: prism.Node) -> LhsInfo needs { std.sys.Env } {
-    let var_name = if lhs.as_local_variable_target_node() is .Some(n) { Option<Vec<u8>>.Some(n.name().as_slice().to_vec()) } else if lhs.as_instance_variable_target_node() is .Some(n) { Option<Vec<u8>>.Some(n.name().as_slice().to_vec()) } else if lhs.as_class_variable_target_node() is .Some(n) { Option<Vec<u8>>.Some(n.name().as_slice().to_vec()) } else if lhs.as_global_variable_target_node() is .Some(n) { Option<Vec<u8>>.Some(n.name().as_slice().to_vec()) } else if lhs.as_constant_target_node() is .Some(n) { Option<Vec<u8>>.Some(n.name().as_slice().to_vec()) } else if lhs.as_constant_path_target_node() is .Some(n) {
-        (match n.name() { .Some(n) => Option<Vec<u8>>.Some(n.as_slice().to_vec()), .None => Option<Vec<u8>>.None })
-    } else { Option<Vec<u8>>.None }
-    let send = if (match lhs.as_call_target_node() { .Some(x11_) if (match x11_ { t => !t.is_safe_navigation() }) => Option.Some(x11_), _ => Option<prism.CallTargetNode>.None }) is .Some(t) {
-        let r = t.receiver()
-        Option.Some((self_.eq.sexp(r), r.as_self_node().is_some(), t.name().as_slice().to_vec(), no_args()))
-    } else if (match lhs.as_index_target_node() { .Some(x12_) if (match x12_ { t => !t.is_safe_navigation() }) => Option.Some(x12_), _ => Option<prism.IndexTargetNode>.None }) is .Some(t) {
-        let r = t.receiver()
-        let args = rn.cops.util.parser_eq.parser_args(t.arguments(), (match t.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }))
-        Option.Some((self_.eq.sexp(r), r.as_self_node().is_some(), b"[]=".to_vec(), ({
-            let o14_: Vec<Vec<u8>> = []
-            for a in args {
-                let x13_ = self_.eq.sexp(a)
-                o14_.push(x13_)
+        .CallNode => {
+            if node.as_call_node() is .Some(n) && !n.is_safe_navigation() {
+                let args = rn.cops.util.parser_eq.parser_args(n.arguments(), n.block())
+                checker.add_call(mut calls, n.receiver(), n.name().as_slice(), args)
             }
-            o14_
-        })))
-    } else { Option<(Vec<u8>, bool, Vec<u8>, Vec<Vec<u8>>)>.None }
-    LhsInfo { var_name, send }
-}
-
-pub fn Checker.rhs_info(self_: Checker, self__cx: CheckerCx, rhs: prism.Node, transform: bool) -> RhsInfo needs { std.sys.Env } {
-    let (c, c_cx) = (Collector { names: Set.new(), calls: [] }, CollectorCx { eq: self_.eq })
-    c.visit(c_cx, rhs)
-    let self_getter = if transform { bare_getter(rhs) } else { Option<Vec<u8>>.None }
-    if self_getter.is_some() {
-        // `(send (self) :name)` replaces `(send nil :name)`.
-        c.calls.clear()
+        }
+        .CallOperatorWriteNode => {
+            if node.as_call_operator_write_node() is .Some(n) && !n.is_safe_navigation() { checker.add_call(mut calls, n.receiver(), n.read_name().as_slice(), []) }
+        }
+        .CallOrWriteNode => {
+            if node.as_call_or_write_node() is .Some(n) && !n.is_safe_navigation() { checker.add_call(mut calls, n.receiver(), n.read_name().as_slice(), []) }
+        }
+        .CallAndWriteNode => {
+            if node.as_call_and_write_node() is .Some(n) && !n.is_safe_navigation() { checker.add_call(mut calls, n.receiver(), n.read_name().as_slice(), []) }
+        }
+        .IndexOperatorWriteNode => {
+            if node.as_index_operator_write_node() is .Some(n) && !n.is_safe_navigation() { checker.add_index_read(mut calls, n.receiver(), n.arguments(), n.block()) }
+        }
+        .IndexOrWriteNode => {
+            if node.as_index_or_write_node() is .Some(n) && !n.is_safe_navigation() { checker.add_index_read(mut calls, n.receiver(), n.arguments(), n.block()) }
+        }
+        .IndexAndWriteNode => {
+            if node.as_index_and_write_node() is .Some(n) && !n.is_safe_navigation() { checker.add_index_read(mut calls, n.receiver(), n.arguments(), n.block()) }
+        }
+        _ => {}
     }
-    RhsInfo { names: c.names, calls: c.calls, self_getter }
 }
 
-fn receives(c: CallSig, recv: [u8]) -> bool {
-    match c.recv { .Some(r) => r == recv, .None => false }
+priv fn Checker.add_index_read(checker: Checker, mut calls: Vec<CallSig>, receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>) needs { std.sys.Env } {
+    let pass: Option<prism.Node> = match block {
+        .Some(b) => .Some(b.as_node())
+        .None => .None
+    }
+    let args = rn.cops.util.parser_eq.parser_args(arguments, pass)
+    checker.add_call(mut calls, receiver, b"[]", args)
+}
+
+/// The variable or constant name a node reads (`uses_var?`).
+priv fn read_name(node: prism.Node) -> Option<Vec<u8>> {
+    let name = match node.kind() {
+        .LocalVariableReadNode => node.as_local_variable_read_node()?.name()
+        .InstanceVariableReadNode => node.as_instance_variable_read_node()?.name()
+        .ClassVariableReadNode => node.as_class_variable_read_node()?.name()
+        .GlobalVariableReadNode => node.as_global_variable_read_node()?.name()
+        .ConstantReadNode => node.as_constant_read_node()?.name()
+        .ConstantPathNode => node.as_constant_path_node()?.name()?
+        _ => return .None
+    }
+    .Some(name.as_slice().to_vec())
+}
+
+/// The target of a `casgn` with a scope, which is no `const` itself.
+priv fn constant_path_target(node: prism.Node) -> Option<prism.ConstantPathNode> {
+    match node.kind() {
+        .ConstantPathWriteNode => .Some(node.as_constant_path_write_node()?.target())
+        .ConstantPathOperatorWriteNode => .Some(node.as_constant_path_operator_write_node()?.target())
+        .ConstantPathOrWriteNode => .Some(node.as_constant_path_or_write_node()?.target())
+        .ConstantPathAndWriteNode => .Some(node.as_constant_path_and_write_node()?.target())
+        _ => .None
+    }
+}
+
+/// The names `rhs` reads and, when `wants_calls`, the calls it makes.
+priv fn Checker.rhs_info(checker: Checker, rhs: prism.Node, transform: bool, wants_calls: bool) -> RhsInfo needs { std.sys.Env } {
+    let self_getter: Option<Vec<u8>> = if transform { getter(rhs, false) } else { .None }
+    // `(send (self) :name)` replaces `(send nil :name)`.
+    let collect = wants_calls && self_getter.is_none()
+    let names: Set<Vec<u8>> = Set.new()
+    let calls: Vec<CallSig> = []
+    let targets: Vec<u32> = []
+    for id in rhs.index()..rhs.end() {
+        let node = rhs.t.at(id)
+        if constant_path_target(node) is .Some(target) { targets.push(target.as_node().index()) }
+        if node.kind() == .SourceEncodingNode {
+            // `(const (const nil :Encoding) :UTF_8)`.
+            let _ = names.insert(b"Encoding".to_vec())
+            let _ = names.insert(b"UTF_8".to_vec())
+        }
+        if read_name(node) is .Some(name) && !std.slice.any(targets, { t => t == id }) { let _ = names.insert(move name) }
+        if collect { checker.collect_call(node, mut calls) }
+    }
+    RhsInfo { names: move names, calls: move calls, self_getter: move self_getter }
+}
+
+priv fn receives(call: CallSig, receiver: [u8]) -> bool {
+    match call.receiver {
+        .Some(r) => r == receiver
+        .None => false
+    }
 }
 
 /// `AssignmentSorter#dependency?(lhs, rhs)`.
-pub fn Checker.dependency(lhs: LhsInfo, rhs: RhsInfo) -> bool {
-    if (match lhs.var_name { .Some(n) => rhs.names.contains(n), .None => false }) { return true }
-    let .Some((recv, recv_self, name, args)) = lhs.send else { return false }
-    if name == b"[]=" {
-        rhs.calls.any({ c => c.name == b"[]" && receives(c, recv) && c.args == args })
-    } else {
-        let access = name[..rs.num.saturating_sub(name.len(), 1)]
-        rhs.calls.any({ c => c.name == access && receives(c, recv) }) || (recv_self && (match rhs.self_getter { .Some(g) => g == access, .None => false }))
+priv fn dependency(lhs: LhsInfo, rhs: RhsInfo) -> bool {
+    if lhs.var_name is .Some(name) && rhs.names.contains(name) { return true }
+    let .Some(target) = lhs.send else { return false }
+    if target.name == b"[]=" {
+        return rhs.calls.any { c => c.name == b"[]" && receives(c, target.receiver) && c.args == target.args }
     }
+    let reader = target.name[..if target.name.len() == 0 { 0u64 } else { target.name.len() - 1 }]
+    if (rhs.calls.any { c => c.name == reader && receives(c, target.receiver) }) { return true }
+    if !target.receiver_is_self { return false }
+    let .Some(name) = rhs.self_getter else { return false }
+    name == reader
 }
 
 /// The Parser-equality key of an `[lhs, rhs]` pair.
-pub fn Checker.pair_key(self_: Checker, self__cx: CheckerCx, lhs: prism.Node, rhs: prism.Node, transform: bool) -> (Vec<u8>, Vec<u8>) needs { std.sys.Env } {
-    let getter = if transform {
-        (match bare_getter(rhs) { .Some(x19_) => Option.Some(x19_), .None => explicit_self_getter(rhs) })
-    } else { explicit_self_getter(rhs) }
-    let rk = match getter {
-        .Some(name) => {
-            let k = b"\0self-getter ".to_vec()
-            rs.bytes.extend(mut k, name)
-            k
-        }
-        .None => self_.eq.sexp(rhs)
+priv fn Checker.pair_key(checker: Checker, lhs: prism.Node, rhs: prism.Node, transform: bool) -> (Vec<u8>, Vec<u8>) needs { std.sys.Env } {
+    let self_getter: Option<Vec<u8>> = match if transform { getter(rhs, false) } else { Option<Vec<u8>>.None } {
+        .Some(name) => .Some(move name)
+        .None => getter(rhs, true)
     }
-    (self_.eq.sexp(lhs), rk)
+    let value = match self_getter {
+        .Some(name) => {
+            let key = std.bytes.of_str("\0self-getter ")
+            key.push_bytes(name)
+            key
+        }
+        .None => checker.eq.sexp(rhs)
+    }
+    (checker.eq.sexp(lhs), move value)
+}
+
+priv fn dependency_at(dependencies: [(u64, Vec<u64>)], key: u64) -> Option<u64> {
+    for i in 0..dependencies.len() {
+        if dependencies[i].0 == key { return .Some(i) }
+    }
+    .None
+}
+
+/// The first entry nothing is left to wait for.
+priv fn free_dependency(dependencies: [(u64, Vec<u64>)]) -> Option<u64> {
+    for i in 0..dependencies.len() {
+        if dependencies[i].1.len() == 0 { return .Some(i) }
+    }
+    .None
 }
 
 /// `find_valid_order` (`AssignmentSorter#tsort`): indices into the
 /// pairs, or `None` for a cyclic dependency.
-pub fn Checker.find_valid_order(self_: Checker, self__cx: CheckerCx, lhs: [prism.Node], rhs: [prism.Node], transform: bool) -> Option<Vec<u64>> needs { std.sys.Env } {
+priv fn Checker.find_valid_order(checker: Checker, lhs: [prism.Node], rhs: [prism.Node], transform: bool) -> Option<Vec<u64>> needs { std.sys.Env } {
     let n = std.num.min(lhs.len(), rhs.len())
-    let keys: Vec<(Vec<u8>, Vec<u8>)> = ({
-        let o21_: Vec<(Vec<u8>, Vec<u8>)> = []
-        for i in 0..n {
-            let x20_ = self_.pair_key(self__cx, lhs[i], rhs[i], transform)
-            o21_.push(x20_)
-        }
-        o21_
-    })
+    let keys: Vec<(Vec<u8>, Vec<u8>)> = [checker.pair_key(lhs[i], rhs[i], transform) for i in 0..n]
     // Hash keys: the first pair of each structurally equal group.
-    let class: Vec<u64> = ({
-        let o23_: Vec<u64> = []
-        for i in 0..n {
-            let x22_ = rs.opt.unwrap(({
-                let o25_: Option<u64> = .None
-                for x24_ in 0..n {
-                    let j = x24_
-                    if (keys[j] == keys[i]) {
-                        o25_ = .Some(x24_)
-                        break
-                    }
-                }
-                o25_
-            }))
-            o23_.push(x22_)
-        }
-        o23_
-    })
-    let lhs_infos: Vec<LhsInfo> = ({
-        let o27_: Vec<LhsInfo> = []
-        for l in lhs[..n] {
-            let x26_ = self_.lhs_info(self__cx, l)
-            o27_.push(x26_)
-        }
-        o27_
-    })
-    let rhs_infos: Vec<RhsInfo> = ({
-        let o29_: Vec<RhsInfo> = []
-        for r in rhs[..n] {
-            let x28_ = self_.rhs_info(self__cx, r, transform)
-            o29_.push(x28_)
-        }
-        o29_
-    })
-    // Insertion-ordered `dependencies` hash: (key, edges).
-    let deps: Vec<(u64, Vec<u64>)> = []
+    let class: Vec<u64> = Vec.with_capacity(n)
     for i in 0..n {
-        let edges: Vec<u64> = ({
-            let o31_: Vec<u64> = []
-            for q33_ in 0..n {
-                let j = q33_
-                if !(class[j] != class[i]) { continue }
-                let q32_ = q33_
-                let j = q32_
-                if !(Checker.dependency(lhs_infos[i], rhs_infos[j])) { continue }
-                let j = q32_
-                let x30_ = class[j]
-                o31_.push(x30_)
-            }
-            o31_
-        })
-        let slot: Option<u64> = .None
-        for d in 0..deps.len() {
-            if deps[d].0 == class[i] {
-                slot = .Some(d)
+        let first = i
+        for j in 0..i {
+            if keys[j] == keys[i] {
+                first = j
                 break
             }
         }
-        match slot {
-            .Some(d) => deps[d].1 = edges
-            .None => deps.push((class[i], edges))
+        class.push(first)
+    }
+    let targets: Vec<LhsInfo> = [checker.lhs_info(l) for l in lhs[..n]]
+    let wants_calls = targets.any { t => t.send.is_some() }
+    let values: Vec<RhsInfo> = [checker.rhs_info(r, transform, wants_calls) for r in rhs[..n]]
+    // Insertion-ordered `dependencies` hash: (key, edges).
+    let dependencies: Vec<(u64, Vec<u64>)> = []
+    for i in 0..n {
+        let edges: Vec<u64> = [class[j] for j in 0..n if class[j] != class[i] && dependency(targets[i], values[j])]
+        match dependency_at(dependencies, class[i]) {
+            .Some(at) => dependencies[at].1 = move edges
+            .None => dependencies.push((class[i], move edges))
         }
     }
-    let result: Vec<u64> = []
-    while ({
-        let o37_: Option<u64> = .None
-        let i38_: u64 = 0
-        for x36_ in deps {
-            let (_, e) = x36_
-            if (e.is_empty()) {
-                o37_ = .Some(i38_)
-                break
-            }
-            i38_ += 1
-        }
-        o37_
-    }) is .Some(pos) {
-        let (matched, _) = deps.remove(pos) catch { _ => rs.panic<(u64, Vec<u64>)>("a position in deps") }
-        result.push(matched)
-        for d in 0..deps.len() { rs.seq.retain(mut deps[d].1, { e => e != matched }) }
+    let order: Vec<u64> = []
+    while free_dependency(dependencies) is .Some(at) {
+        let (matched, _) = dependencies.remove(at) catch { _ => rs.panic<(u64, Vec<u64>)>("a position in deps") }
+        order.push(matched)
+        for i in 0..dependencies.len() { rs.seq.retain(mut dependencies[i].1, { e => e != matched }) }
     }
-    if deps.is_empty() { .Some(move result) } else { .None }
+    if dependencies.len() == 0 { .Some(move order) } else { .None }
+}
+
+/// A range's source as Parser's buffer holds it (UTF-8, LF line
+/// ends): the text corrections are built from.
+priv fn Checker.text(checker: Checker, begin: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    checker.file.source.buffer_bytes(begin, end, mut out)
+    move out
 }
 
 /// A `%w`/`%i` element's value as Parser gives it. Parser unescapes
@@ -567,318 +497,179 @@ pub fn Checker.find_valid_order(self_: Checker, self__cx: CheckerCx, lhs: [prism
 ///   byte escapes, as in `%W[é\xC3\xA9 x]` in ISO-8859-1, `"éé"`):
 ///   what Parser does, by unescaping the element's buffer text, inside
 ///   its array's delimiters, with Prism as UTF-8.
-pub fn Checker.value(self_: Checker, self__cx: CheckerCx, unescaped: [u8], forced_utf8: bool, content: prism.Location, delims: ([u8], [u8])) -> Vec<u8> needs { prism.C } {
-    let (s, e) = (content.start(), content.end())
-    let raw = self__cx.src.raw[s..e]
-    if unescaped == raw { return self_.text(self__cx, s, e) }
-    let enc = self__cx.src.encoding()
-    if rs.bytes.is_ascii(unescaped) || forced_utf8 || enc.is_binary() || enc.name == "UTF-8" || rs.bytes.is_ascii(raw) { return unescaped.to_vec() }
+priv fn Checker.value(checker: Checker, unescaped: [u8], forced_utf8: bool, content: prism.Location, delims: ([u8], [u8])) -> Vec<u8> needs { prism.C } {
+    let source = checker.file.source
+    let (begin, end) = (content.start(), content.end())
+    let raw = source.raw[begin..end]
+    if unescaped == raw { return checker.text(begin, end) }
+    let encoding = source.encoding()
+    if std.bytes.is_ascii(unescaped) || forced_utf8 || encoding.is_binary() || encoding.name == "UTF-8" || std.bytes.is_ascii(raw) { return unescaped.to_vec() }
     let text = delims.0.to_vec()
-    rs.bytes.extend(mut text, self_.text(self__cx, s, e))
-    rs.bytes.extend(mut text, delims.1)
+    text.push_bytes(checker.text(begin, end))
+    text.push_bytes(delims.1)
     let reparsed = prism.parse_latest(text)
-    let program = reparsed.node()
-    let elements = (match (match (match program.as_program_node() { .Some(p) => p.statements().body().first(), .None => Option<prism.Node>.None }) { .Some(n) => n.as_array_node(), .None => Option<prism.ArrayNode>.None }) { .Some(a) => Option.Some(a.elements()), .None => Option<prism.NodeList>.None })
-    match (match elements { .Some(e) => Option.Some((e.len(), e.first())), .None => Option<(u64, Option<prism.Node>)>.None }) {
-        .Some((1, .Some(n))) => {
-            if n.as_string_node() is .Some(s) { s.unescaped().to_vec() } else if n.as_symbol_node() is .Some(s) { s.unescaped().to_vec() } else { std.bytes.of_str(self__cx.src.decode_bytes(unescaped).clone()) }
-        }
-        _ => std.bytes.of_str(self__cx.src.decode_bytes(unescaped).clone())
-    }
+    if sole_element_value(reparsed.node()) is .Some(value) { return move value }
+    std.bytes.of_str(source.decode_bytes(unescaped).clone())
 }
 
-/// `GenericCorrector#source`.
+/// The value of the one string or symbol in the array `root` holds.
+priv fn sole_element_value(root: prism.Node) -> Option<Vec<u8>> {
+    let elements = root.as_program_node()?.statements().body().first()?.as_array_node()?.elements()
+    if elements.len() != 1 { return .None }
+    let element = elements.first()?
+    if element.as_string_node() is .Some(s) { return .Some(s.unescaped().to_vec()) }
+    .Some(element.as_symbol_node()?.unescaped().to_vec())
+}
+
 /// `GenericCorrector#source`; `None` where `quote`'s `gsub` raises
 /// `ArgumentError` on a value that is not valid UTF-8. (A symbol's
 /// value cannot be: Parser fails to build such a symbol.)
-pub fn Checker.element_source(self_: Checker, self__cx: CheckerCx, node: prism.Node, delims: ([u8], [u8])) -> Option<Vec<u8>> needs { prism.C, std.sys.Env } {
-    if (match node.as_string_node() { .Some(x39_) if (match x39_ { s => s.opening_loc().is_none() }) => Option.Some(x39_), _ => Option<prism.StringNode>.None }) is .Some(s) {
-        let forced = s.is_forced_utf8_encoding()
-        let v = self_.value(self__cx, s.unescaped(), forced, s.content_loc(), delims)
-        let binary = self__cx.src.encoding().is_binary()
-        return (if (binary || rs.bytes.utf8(v).is_some()) { Option.Some(quote(v)) } else { Option<Vec<u8>>.None })
+priv fn Checker.element_source(checker: Checker, node: prism.Node, delims: ([u8], [u8])) -> Option<Vec<u8>> needs { prism.C, std.sys.Env } {
+    if node.as_string_node() is .Some(s) && s.opening_loc().is_none() {
+        let value = checker.value(s.unescaped(), s.is_forced_utf8_encoding(), s.content_loc(), delims)
+        if !checker.file.source.encoding().is_binary() && rs.bytes.utf8(value).is_none() { return .None }
+        return .Some(quote(value))
     }
-    if (match node.as_symbol_node() { .Some(x40_) if (match x40_ { s => s.opening_loc().is_none() }) => Option.Some(x40_), _ => Option<prism.SymbolNode>.None }) is .Some(s) {
-        let forced = s.is_forced_utf8_encoding()
-        let v = self_.value(self__cx, s.unescaped(), forced, s.content_loc(), delims)
-        return .Some(symbol_inspect(v, utf8_external()))
+    if node.as_symbol_node() is .Some(s) && s.opening_loc().is_none() {
+        let value = checker.value(s.unescaped(), s.is_forced_utf8_encoding(), s.content_loc(), delims)
+        return .Some(symbol_inspect(value, utf8_external()))
     }
-    let (s, e) = range(node)
-    .Some(self_.text(self__cx, s, e))
+    let (begin, end) = range(node)
+    .Some(checker.text(begin, end))
 }
 
-pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, node: prism.MultiWriteNode) needs { prism.C, std.sys.Env } {
-    let (start, end) = range(node.as_node())
-    let value = node.value()
-    let resc = value.as_rescue_modifier_node()
-    let rhs = match resc {
-        .Some(r) => r.expression()
-        .None => value
+priv fn delimiter(raw: [u8], loc: Option<prism.Location>) -> [u8] from { raw } {
+    match loc {
+        .Some(l) => raw[l.start()..l.end()]
+        .None => raw[0..0]
     }
-    let (_, rhs_end) = range(rhs)
-    // The Parser `masgn` range (below 2.7 it ends at the array).
-    let parser_end = if self__cx.cfg.pre27 && resc.is_some() { rhs_end } else { end }
-    // `part_of_ignored_node?`.
-    if self_.ignored.any({ p43_ =>
-        let (b, e) = p43_
-        b <= start && e >= parser_end
-    }) { return }
-    let lhs: Vec<prism.Node> = []
-    flatten_targets(node.lefts(), node.rest(), node.rights(), mut lhs)
-    // `allowed_lhs?`.
-    if lhs.len() == 1 || lhs.any({ n => n.as_splat_node().is_some() }) { return }
-    // `allowed_rhs?`.
-    let .Some(array) = rhs.as_array_node() else { return }
-    let elements: Vec<prism.Node> = ({
-        let o47_: Vec<prism.Node> = []
-        for x46_ in array.elements().iter() { o47_.push(x46_) }
-        o47_
-    })
-    if elements.any({ e => e.as_splat_node().is_some() }) { return }
-    // `allowed_masign?`.
-    if lhs.len() != elements.len() || self_.find_valid_order(self__cx, lhs, elements, true).is_none() { return }
-    // `contains_heredoc?`.
-    let hf = HeredocFinder { found: false }
-    for e in elements { hf.visit(e) }
-    if hf.found { return }
-    // `add_offense` runs the corrector block only on enabled lines.
-    let edit = if self__cx.file.enabled_lines(COP_NAME, start, rhs_end) {
-        match self_.correction(self__cx, lhs, array, elements, start, end, resc) {
-            .Some(edit) => Option<Vec<rn.offense.Edit>>.Some([edit])
-            .None => {
-                // The block raised: no offense, no `ignore_node`.
-                self_.errors.push((rn.cops.util.line0(self__cx.src, start) + 1, rn.cops.util.column(self__cx.src, start)))
-                return
-            }
-        }
-    } else { Option<Vec<rn.offense.Edit>>.None }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), start, rhs_end, move edit))
-    self_.ignored.push((start, parser_end))
 }
 
-pub fn Checker.correction(self_: Checker, self__cx: CheckerCx, lhs: [prism.Node], array: prism.ArrayNode, elements: [prism.Node], start: u64, end: u64, resc: Option<prism.RescueModifierNode>) -> Option<rn.offense.Edit> needs { prism.C, std.sys.Env } {
-    let order = rs.opt.unwrap(self_.find_valid_order(self__cx, lhs, elements, false))
-    let delims = (correction_loc_bytes(self__cx, self_, array.opening_loc()), correction_loc_bytes(self__cx, self_, array.closing_loc()))
-    let assignments: Vec<Vec<u8>> = (match ({
-        let o52_: Vec<Vec<u8>> = []
-        let bad53_ = false
-        for i in order {
-            let x51_ = rs.run({ () -> Option<Vec<u8>> =>
-                let (ls, le) = range(lhs[i])
-                let a = self_.text(self__cx, ls, le)
-                rs.bytes.extend(mut a, b" = ")
-                rs.bytes.extend(mut a, (match self_.element_source(self__cx, elements[i], delims) { .Some(t54_) => t54_, .None => return .None }))
-                Option<Vec<u8>>.Some(move a)
-            })
-            let .Some(y_) = x51_ else {
-                bad53_ = true
-                break
-            }
-            o52_.push(y_)
+priv fn join(assignments: [Vec<u8>], separator: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..assignments.len() {
+        if i > 0 {
+            out.push('\n')
+            out.push_str(separator)
         }
-        if bad53_ { Option<Vec<Vec<u8>>>.None } else { Option<Vec<Vec<u8>>>.Some(o52_) }
-    }) { .Some(t50_) => t50_, .None => return .None })
-    let offset = rs.text.repeat(" ", rn.cops.util.column(self__cx.src, start))
-    let indentation = "${offset}${rs.text.repeat(" ", self__cx.cfg.width)}"
-    let parent = self_.parents.get_cloned((start, end))
-    let kind = match (parent, resc.is_some()) {
-        (_, true) if self__cx.cfg.pre27 => CorrectionKind.Rescue
-        (.Some(Parent.Modifier { keyword, begin, end }), _) => CorrectionKind.Modifier(keyword, begin, end)
-        (.Some(Parent.Rescue), _) | (_, false) => CorrectionKind.Generic
-        _ => CorrectionKind.Rescue
+        out.push_bytes(assignments[i])
     }
-    let (b, e, text) = match kind {
-        CorrectionKind.Generic => (start, end, correction_join(assignments, offset))
-        CorrectionKind.Modifier(keyword, pb, pe) => {
-            let t = self_.text(self__cx, keyword, pe)
-            t.push('\n')
-            rs.bytes.extend(mut t, indentation)
-            rs.bytes.extend(mut t, correction_join(assignments, indentation))
-            t.push('\n')
-            rs.bytes.extend(mut t, offset)
-            rs.bytes.extend(mut t, b"end")
-            (pb, pe, t)
-        }
-        CorrectionKind.Rescue => {
-            let r = rs.opt.unwrap(resc).rescue_expression()
-            let (from_, to) = range(r)
-            let rescue_result = self_.text(self__cx, from_, to)
-            let t: Vec<u8> = []
-            if match parent {
-                .Some(Parent.Def) => true
-                _ => false
-            } {
-                t = correction_join(assignments, offset)
-                rs.bytes.extend(mut t, b"\nrescue\n")
-                rs.bytes.extend(mut t, offset)
-                rs.bytes.extend(mut t, rescue_result)
-            } else {
-                t = b"begin\n".to_vec()
-                rs.bytes.extend(mut t, indentation)
-                rs.bytes.extend(mut t, correction_join(assignments, indentation))
-                t.push('\n')
-                rs.bytes.extend(mut t, offset)
-                rs.bytes.extend(mut t, b"rescue\n")
-                rs.bytes.extend(mut t, indentation)
-                rs.bytes.extend(mut t, rescue_result)
-                t.push('\n')
-                rs.bytes.extend(mut t, offset)
-                rs.bytes.extend(mut t, b"end")
+    move out
+}
+
+/// The edit replacing the `masgn` at `masgn` (or its modifier statement);
+/// `None` where an element cannot be written out.
+priv fn Checker.correction(checker: Checker, lhs: [prism.Node], array: prism.ArrayNode, elements: [prism.Node], masgn: (u64, u64), modifier: Option<prism.RescueModifierNode>, parent: Parent) -> Option<rn.offense.Edit> needs { prism.C, std.sys.Env } {
+    let order = rs.opt.unwrap(checker.find_valid_order(lhs, elements, false))
+    let source = checker.file.source
+    let delims = (delimiter(source.raw, array.opening_loc()), delimiter(source.raw, array.closing_loc()))
+    let assignments: Vec<Vec<u8>> = Vec.with_capacity(order.len())
+    for i in order {
+        let (begin, end) = range(lhs[i])
+        let line = checker.text(begin, end)
+        line.push_bytes(b" = ")
+        line.push_bytes(checker.element_source(elements[i], delims)?)
+        assignments.push(move line)
+    }
+    let (start, end) = masgn
+    let offset = rs.text.repeat(" ", rn.cops.util.column(source, start))
+    let indentation = "${offset}${rs.text.repeat(" ", checker.cop.width)}"
+    // Below 2.7 a rescue modifier is the `masgn`'s parent whatever is around.
+    if !(checker.cop.pre27 && modifier.is_some()) {
+        match parent {
+            .Modifier { keyword, begin, end: statement_end } => {
+                let text = checker.text(keyword, statement_end)
+                text.push('\n')
+                text.push_str(indentation)
+                text.push_bytes(join(assignments, indentation))
+                text.push('\n')
+                text.push_str(offset)
+                text.push_str("end")
+                return .Some(rn.offense.Edit.replace(begin, statement_end, move text))
             }
-            // `rhs.parent.parent`: the whole statement.
-            (start, end, t)
+            .Rescue => return .Some(rn.offense.Edit.replace(start, end, join(assignments, offset)))
+            _ => {}
         }
     }
-    .Some(rn.offense.Edit { begin: b, end: e, replacement: text, replacement_json: Option<rn.offense.ReplacementJson>.None })
-}
-
-pub fn Checker.modifier(mut self_: Checker, self__cx: CheckerCx, stmts: Option<prism.StatementsNode>, keyword: u64, node: prism.Node) {
-    if sole_masgn(stmts) is .Some(r) {
-        let (begin, end) = range(node)
-        let _ = self_.parents.insert(r, Parent.Modifier { keyword, begin, end })
+    let .Some(rescue) = modifier else { return .Some(rn.offense.Edit.replace(start, end, join(assignments, offset))) }
+    // `rhs.parent.parent`: the whole statement.
+    let (from, to) = range(rescue.rescue_expression())
+    let result = checker.text(from, to)
+    let text: Vec<u8> = []
+    if parent is .Def {
+        text.push_bytes(join(assignments, offset))
+        text.push_str("\nrescue\n")
+        text.push_str(offset)
+        text.push_bytes(result)
+    } else {
+        text.push_str("begin\n")
+        text.push_str(indentation)
+        text.push_bytes(join(assignments, indentation))
+        text.push('\n')
+        text.push_str(offset)
+        text.push_str("rescue\n")
+        text.push_str(indentation)
+        text.push_bytes(result)
+        text.push('\n')
+        text.push_str(offset)
+        text.push_str("end")
     }
-}
-
-pub fn Checker.run(mut self_: Checker, self__cx: CheckerCx, nodes: rn.cops.nodes.NodeIndex) needs { prism.C, std.sys.Env } {
-    for id in nodes.ids_of_any([prism.Kind.MultiWriteNode, prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.WhileNode, prism.Kind.UntilNode, prism.Kind.BeginNode, prism.Kind.DefNode]) {
-        let node = nodes.node(id)
-        if node.as_multi_write_node() is .Some(n) { self_.visit_multi_write(self__cx, n) } else if node.as_if_node() is .Some(n) { self_.visit_if(self__cx, n) } else if node.as_unless_node() is .Some(n) { self_.visit_unless(self__cx, n) } else if node.as_while_node() is .Some(n) { self_.visit_while(self__cx, n) } else if node.as_until_node() is .Some(n) { self_.visit_until(self__cx, n) } else if node.as_begin_node() is .Some(n) { self_.visit_begin(self__cx, n) } else if node.as_def_node() is .Some(n) { self_.visit_def(self__cx, n) }
-    }
-}
-
-pub fn Checker.visit_multi_write(mut self_: Checker, self__cx: CheckerCx, node: prism.MultiWriteNode) needs { prism.C, std.sys.Env } { self_.check(self__cx, node) }
-
-pub fn Checker.visit_if(mut self_: Checker, self__cx: CheckerCx, node: prism.IfNode) {
-    if node.if_keyword_loc() is .Some(kw) && kw.as_slice() == b"if" && node.end_keyword_loc().is_none() {
-        self_.modifier(self__cx, node.statements(), kw.start(), node.as_node())
-    }
-}
-
-pub fn Checker.visit_unless(mut self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) {
-    if node.end_keyword_loc().is_none() {
-        let kw = node.unless_keyword_loc().start()
-        self_.modifier(self__cx, node.statements(), kw, node.as_node())
-    }
-}
-
-pub fn Checker.visit_while(mut self_: Checker, self__cx: CheckerCx, node: prism.WhileNode) {
-    if node.end_keyword_loc().is_none() && !node.is_begin_modifier() {
-        let kw = node.while_keyword_loc().start()
-        self_.modifier(self__cx, node.statements(), kw, node.as_node())
-    }
-}
-
-pub fn Checker.visit_until(mut self_: Checker, self__cx: CheckerCx, node: prism.UntilNode) {
-    if node.end_keyword_loc().is_none() && !node.is_begin_modifier() {
-        let kw = node.until_keyword_loc().start()
-        self_.modifier(self__cx, node.statements(), kw, node.as_node())
-    }
-}
-
-pub fn Checker.visit_begin(mut self_: Checker, self__cx: CheckerCx, node: prism.BeginNode) {
-    if node.rescue_clause().is_some() {
-        for r in ({
-            let o57_: Vec<(u64, u64)> = []
-            for y59_ in [sole_masgn(node.statements()), sole_masgn((match node.else_clause() { .Some(e) => e.statements(), .None => Option<prism.StatementsNode>.None }))] {
-                if y59_ is .Some(x58_) { o57_.push(x58_) }
-            }
-            o57_
-        }) { let _ = self_.parents.insert(r, Parent.Rescue) }
-    }
-}
-
-pub fn Checker.visit_def(mut self_: Checker, self__cx: CheckerCx, node: prism.DefNode) {
-    if node.receiver().is_none() && (match (match node.body() { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }) { .Some(s) => sole_masgn(Option.Some(s)), .None => Option<(u64, u64)>.None }) is .Some(r) { let _ = self_.parents.insert(r, Parent.Def) }
+    .Some(rn.offense.Edit.replace(start, end, move text))
 }
 
 /// Whether Ruby's `Encoding.default_external` (the locale's charmap) is
 /// UTF-8; otherwise it is US-ASCII.
-pub fn utf8_external() -> bool needs { std.sys.Env } {
-    ({
-        match (rn.source.encodings.Encoding.find("external")) {
-            .Ok(.Some(e)) if (e.name == "UTF-8") => true
-            _ => false
-        }
-    })
+priv fn utf8_external() -> bool needs { std.sys.Env } {
+    match rn.source.encodings.Encoding.find("external") {
+        .Ok(.Some(e)) if e.name == "UTF-8" => true
+        _ => false
+    }
 }
 
 /// `GenericCorrector#quote`: `'...'` with `\` and `'` escaped.
-pub fn quote(value: [u8]) -> Vec<u8> {
+fn quote(value: [u8]) -> Vec<u8> {
     let out: Vec<u8> = ['\'']
     for b in value {
         if b == '\\' || b == '\'' { out.push('\\') }
         out.push(b)
     }
     out.push('\'')
-    out
+    move out
 }
-
-/// `rb_enc_isprint` on a UTF-8 character (`[[:print:]]`).
-pub fn is_print(c: u32) -> bool { rn.unicode.is_print(c) }
 
 /// Ruby identifier characters: ASCII alphanumerics and `_`, and printable
 /// non-ASCII characters (Ruby 3.3 also leaves a symbol holding U+0085
 /// unquoted, though `String#inspect` escapes it).
-pub fn ident_char(c: u32) -> bool {
-    rs.char.is_ascii_alphanumeric(c) || c == '_' || (!rs.char.is_ascii(c) && (is_print(c) || c == '\u{85}'))
+priv fn ident_char(c: u32) -> bool {
+    if c < 128 { std.text.is_ascii_alnum(c.to_u8()) || c == '_' } else { rn.unicode.is_print(c) || c == 0x85 }
 }
 
-pub fn ident(s: str) -> bool {
-    let cs = rs.iter(({
-        let o60_: Vec<u32> = []
-        for x61_ in rs.text.chars(s) { o60_.push(x61_) }
-        o60_
-    }))
-    match cs.next() {
-        .Some(c) if ident_char(c) && !rs.char.is_ascii_digit(c) => ({
-            let o63_ = true
-            while cs.next() is .Some(h65_) {
-                let x62_ = h65_
-                let x64_ = x62_
-                if !(ident_char(x64_)) {
-                    o63_ = false
-                    break
-                }
-            }
-            o63_
-        })
-        _ => false
+priv fn ident(s: str) -> bool {
+    let first = true
+    for c in rs.text.chars(s) {
+        if !ident_char(c) || (first && c >= '0' && c <= '9') { return false }
+        first = false
     }
+    !first
 }
 
 /// Whether `Symbol#inspect` prints `s` without quotes.
-pub fn plain_symbol(s: str) -> bool {
-    if rs.seq.contains(OPERATORS_plain_symbol, s) { return true }
+priv fn plain_symbol(s: str) -> bool {
+    if rs.seq.contains(OPERATORS, s) { return true }
     if rs.text.strip_prefix(s, "$$") is .Some(rest) {
         if rest.len() == 1 && "~*$$?!@/\\;,.=:<>\"&`'+0_".contains(rest) { return true }
-        if !rest.is_empty() && ({
-            let o67_ = true
-            for x66_ in rs.text.bytes(rest) {
-                let b = x66_
-                if !(rs.byte.is_ascii_digit(b)) {
-                    o67_ = false
-                    break
-                }
-            }
-            o67_
-        }) { return true }
-        if rs.text.strip_prefix(rest, "-") is .Some(r) {
-            let cs = rs.iter(({
-                let o68_: Vec<u32> = []
-                for x69_ in rs.text.chars(r) { o68_.push(x69_) }
-                o68_
-            }))
-            return match (cs.next(), cs.next()) {
-                (.Some(c), .None) if (ident_char(c)) => true
-                _ => false
-            }
+        if !rest.is_empty() && std.slice.all(std.bytes.of_str(rest), { b => std.text.is_ascii_digit(b) }) { return true }
+        if rs.text.strip_prefix(rest, "-") is .Some(option) {
+            let chars = rs.text.chars(option)
+            return chars.len() == 1 && ident_char(chars[0])
         }
         return ident(rest)
     }
     if rs.text.strip_prefix(s, "@@") is .Some(rest) { return ident(rest) }
     if rs.text.strip_prefix(s, "@") is .Some(rest) { return ident(rest) }
-    let body = ((match (match rs.text.strip_suffix(s, "?") { .Some(x71_) => Option.Some(x71_), .None => rs.text.strip_suffix(s, "!") }) { .Some(x70_) => Option.Some(x70_), .None => rs.text.strip_suffix(s, "=") }) ?? s)
-    ident(body)
+    let bytes = std.bytes.of_str(s)
+    let suffixed = bytes.len() > 0 && (bytes[bytes.len() - 1] == '?' || bytes[bytes.len() - 1] == '!' || bytes[bytes.len() - 1] == '=')
+    ident(if suffixed { s[..s.len() - 1] } else { s })
 }
 
 /// `Symbol#inspect` for a `%i` element's value.
@@ -886,28 +677,18 @@ pub fn plain_symbol(s: str) -> bool {
 /// With a non-UTF-8 `Encoding.default_external` (the result encoding of
 /// `inspect`), a symbol with non-ASCII characters is always quoted and
 /// every non-ASCII character is escaped.
-pub fn symbol_inspect(value: [u8], utf8_external: bool) -> Vec<u8> {
+fn symbol_inspect(value: [u8], utf8_external: bool) -> Vec<u8> {
     let s = std.text.from_utf8_lossy(value)
-    if (utf8_external || rs.text.is_ascii(s)) && plain_symbol(s) { return std.bytes.of_str(":${s}") }
-    let ascii = rs.text.is_ascii(s)
+    if (utf8_external || std.text.is_ascii(s)) && plain_symbol(s) { return std.bytes.of_str(":${s}") }
+    let ascii = std.text.is_ascii(s)
     let out = ":\""
-    let chars = rs.iter(({
-        let o72_: Vec<u32> = []
-        for x73_ in ({
-            let o74_: Vec<u32> = []
-            for x75_ in rs.text.chars(s) { o74_.push(x75_) }
-            o74_
-        }) { o72_.push(x73_) }
-        o72_
-    }))
-    while chars.next() is .Some(c) {
+    let chars = rs.text.chars(s)
+    for i in 0..chars.len() {
+        let c = chars[i]
         match c {
             '"' => out.push("\\\"")
             '\\' => out.push("\\\\")
-            '#' if match (chars.peek()) {
-                .Some('{' | '$' | '@') => true
-                _ => false
-            } => out.push("\\#")
+            '#' if i + 1 < chars.len() && (chars[i + 1] == '{' || chars[i + 1] == '$' || chars[i + 1] == '@') => out.push("\\#")
             '\n' => out.push("\\n")
             '\t' => out.push("\\t")
             '\r' => out.push("\\r")
@@ -916,9 +697,9 @@ pub fn symbol_inspect(value: [u8], utf8_external: bool) -> Vec<u8> {
             '\x08' => out.push("\\b")
             '\x07' => out.push("\\a")
             '\x1b' => out.push("\\e")
-            c if rs.char.is_ascii(c) && !is_print(c) && ascii => { out.push("\\x${rs.fmt(c.to_u64(), "02X")}") }
-            c if (!is_print(c) || !utf8_external && !rs.char.is_ascii(c)) && c < 0x10000 => { out.push("\\u${rs.fmt(c.to_u64(), "04X")}") }
-            c if !is_print(c) || !utf8_external && !rs.char.is_ascii(c) => { out.push("\\u{${rs.fmt(c.to_u64(), "X")}}") }
+            c if c < 128 && !rn.unicode.is_print(c) && ascii => { out.push("\\x${rs.fmt(c.to_u64(), "02X")}") }
+            c if (!rn.unicode.is_print(c) || (!utf8_external && c >= 128)) && c < 0x10000 => { out.push("\\u${rs.fmt(c.to_u64(), "04X")}") }
+            c if !rn.unicode.is_print(c) || !utf8_external && c >= 128 => { out.push("\\u{${rs.fmt(c.to_u64(), "X")}}") }
             c => out.push_scalar(c)
         }
     }
@@ -926,35 +707,4 @@ pub fn symbol_inspect(value: [u8], utf8_external: bool) -> Vec<u8> {
     std.bytes.of_str(out)
 }
 
-pub fn flatten_targets_push(move n: prism.Node, mut out: Vec<prism.Node>) {
-    if n.as_multi_target_node() is .Some(m) { flatten_targets(m.lefts(), m.rest(), m.rights(), mut out) } else if n.as_splat_node() is .Some(s) {
-        match s.expression() {
-            .Some(e) => out.push(e)
-            .None => out.push(n)
-        }
-    } else if n.as_implicit_rest_node().is_some() {} else { out.push(n) }
-}
-
-pub fn correction_loc_bytes(self__cx: CheckerCx, self_: Checker, l: Option<prism.Location>) -> [u8] {
-    (match l { .Some(l) => ({ self__cx.src.raw[l.start()..l.end()] }), .None => self__cx.src.raw[0..0] })
-}
-
-pub fn correction_join(assignments: [Vec<u8>], sep: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for i in 0..assignments.len() {
-        if i > 0 {
-            out.push('\n')
-            rs.bytes.extend(mut out, sep)
-        }
-        rs.bytes.extend(mut out, assignments[i])
-    }
-    out
-}
-
-pub enum Kind_correction {
-    Generic
-    Modifier(u64, u64, u64)
-    Rescue
-}
-
-pub const OPERATORS_plain_symbol: [str; 28] = ["[]", "[]=", "!", "!=", "!~", "%", "&", "*", "**", "+", "+@", "-", "-@", "/", "<", "<<", "<=", "<=>", "==", "===", "=~", ">", ">=", ">>", "^", "`", "|", "~"]
+priv const OPERATORS: [str; 28] = ["[]", "[]=", "!", "!=", "!~", "%", "&", "*", "**", "+", "+@", "-", "-@", "/", "<", "<<", "<=", "<=>", "==", "===", "=~", ">", ">=", ">>", "^", "`", "|", "~"]
