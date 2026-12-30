@@ -19,8 +19,8 @@ pub struct Configured {
     /// Plain-ASCII patterns only ([`plain_ascii_pattern`]).
     allowed_patterns: Vec<rx.Regex>
     allow_cop_directives: bool
-    /// The URI regexp when `AllowURI` is set.
-    uri: Option<rx.Regex>
+    /// For `AllowURI`.
+    uri: Option<rn.cops.layout_line_length.uri.UriMatcher>
     /// `space_inside_parens?`.
     space_inside_parens: bool
     /// The Parser gem (`parser_whitequark`), for Parser node equality.
@@ -43,7 +43,6 @@ pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.C
         .Some(rn.config.value.Value.Bool(b)) => b
         _ => is_set(line_length, "AllowCopDirectives")
     }
-    let uri: Option<rx.Regex> = if is_set(line_length, "AllowURI") { .Some(configured_uri_regexp(line_length)?) } else { .None }
     let parens = config.for_cop_owned("Layout/SpaceInsideParens")
     let space_inside_parens = match parens.str("EnforcedStyle") {
         .Some("space" | "compact") => parens.enabled().truthy()
@@ -56,7 +55,7 @@ pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.C
         tab_width,
         allowed_patterns: move allowed_patterns,
         allow_cop_directives,
-        uri: move uri,
+        uri: if is_set(line_length, "AllowURI") { .Some(rn.cops.layout_line_length.uri.UriMatcher.new(line_length.get("URISchemes"))?) } else { .None },
         space_inside_parens,
         whitequark,
         legacy_static_regexp: whitequark && ruby < 3.3,
@@ -134,23 +133,6 @@ priv fn allowed_pattern(item: rn.config.value.Value) -> Result<rx.Regex, str> ne
     match compiled {
         .Ok(regex) => .Ok(move regex)
         .Err(e) => .Err("AllowedPatterns: ${e}")
-    }
-}
-
-priv fn configured_uri_regexp(line_length: rn.config.config.CopConfig) -> Result<rx.Regex, str> needs { rx.Cache } {
-    match line_length.get("URISchemes") {
-        .None | .Some(rn.config.value.Value.Nil) => uri_regexp(.None)
-        .Some(rn.config.value.Value.Array(items)) => {
-            let schemes: Vec<str> = []
-            for item in items {
-                match item {
-                    .Str(scheme) => schemes.push(scheme.clone())
-                    v => return .Err("URISchemes entry ${v.inspect()}")
-                }
-            }
-            uri_regexp(.Some(schemes[..]))
-        }
-        .Some(v) => .Err("URISchemes ${v.inspect()}")
     }
 }
 
@@ -478,13 +460,13 @@ priv fn Checker.col(checker: Checker, pos: u64) -> u64 { checker.source.line_ind
 /// that a binary (ASCII-8BIT) source's lines are byte strings, so each
 /// non-ASCII byte is one character, as in `Layout/LineLength`.
 priv fn Checker.measured_line(checker: Checker, line0: u64) -> str {
-    if checker.source.encoding().is_binary() { bytes_as_chars(checker.source.line_bytes(line0)) } else { checker.source.line_text(line0) }
+    if checker.source.encoding().is_binary() { rn.cops.util.bytes_as_chars(checker.source.line_bytes(line0)) } else { checker.source.line_text(line0) }
 }
 
 /// The source of `begin..end`, measured as [`Checker.measured_line`] measures.
 priv fn Checker.measured_text(checker: Checker, begin: u64, end: u64) -> str {
     if !checker.source.encoding().is_binary() { return checker.source.text(begin, end) }
-    bytes_as_chars(checker.buffer(begin, end))
+    rn.cops.util.bytes_as_chars(checker.buffer(begin, end))
 }
 
 priv fn Checker.buffer(checker: Checker, begin: u64, end: u64) -> Vec<u8> {
@@ -509,15 +491,6 @@ priv fn Checker.comment_in_lines(checker: Checker, first: u64, last: u64) -> boo
     i < checker.comments.len() && checker.comments[i].0 <= last
 }
 
-/// The number of characters of `text`.
-priv fn char_count(text: str) -> u64 {
-    let count: u64 = 0
-    for b in std.bytes.of_str(text) {
-        if b & 0xc0 != 0x80 { count += 1 }
-    }
-    count
-}
-
 /// Where the character `n` of `text` starts, or its length.
 priv fn char_offset(text: str, n: u64) -> u64 {
     let bytes = std.bytes.of_str(text)
@@ -532,7 +505,7 @@ priv fn char_offset(text: str, n: u64) -> u64 {
 
 /// `line_length`: characters, leading tabs widened.
 priv fn Checker.line_length(checker: Checker, line: str) -> i64 {
-    char_count(line).to_i64() + checker.indentation_difference(line)
+    line.char_count().to_i64() + checker.indentation_difference(line)
 }
 
 priv fn Checker.indentation_difference(checker: Checker, line: str) -> i64 {
@@ -1279,41 +1252,13 @@ priv fn Checker.directive_on_line(checker: Checker, line0: u64) -> bool {
 /// `allowed_uri?`: the last URI on the line starts before `max` and runs to
 /// the line's end.
 priv fn Checker.allowed_by_uri(checker: Checker, line: str, max: i64) -> bool needs { rx.Cache } {
-    let .Some(regex) = checker.cop.uri else { return false }
-    let last: Option<(u64, u64)> = .None
-    for (b, e) in regex.find_iter(line) { if valid_uri(line[b..e]) { last = .Some((b, e)) } }
-    let .Some((from, to)) = last else { return false }
-    let .Some(end) = checker.extend_end_position(line, char_count(line[..to])) else { return false }
+    let .Some(uris) = checker.cop.uri else { return false }
+    let .Some((from, to)) = uris.last_match(line) else { return false }
     let difference = checker.indentation_difference(line)
-    let begin = char_count(line[..from]).to_i64() + difference
-    let end = end.to_i64() + difference
+    let begin = line[..from].char_count().to_i64() + difference
+    let end = line[..rn.cops.layout_line_length.uri.extended_end(line, to)].char_count().to_i64() + difference
     if begin < max && end < max { return false }
     begin < max && end == checker.line_length(line)
-}
-
-/// `extend_end_position`, in characters; `None` where upstream raises.
-priv fn Checker.extend_end_position(checker: Checker, line: str, from: u64) -> Option<u64> {
-    let chars = char_count(line)
-    let measured = checker.line_length(line)
-    // The end of `line[end..line_length]`, which is `nil` past the end.
-    let stop = if measured + 1 > chars.to_i64() { chars } else { std.num.max(measured + 1, 0).to_u64() }
-    let bytes = std.bytes.of_str(line)
-    let end = from
-    if bytes.len() > 0 && bytes[bytes.len() - 1] == '}' && std.slice.any(bytes[..bytes.len() - 1], { b => b == '{' }) {
-        if end > chars { return .None }
-        let rest = bytes[char_offset(line, end)..char_offset(line, std.num.max(stop, end))]
-        let brace = std.bytes.rfind_byte(rest, '}')?
-        end += char_count(line[char_offset(line, end)..char_offset(line, end) + brace]) + 1
-    }
-    if end <= chars {
-        let i = char_offset(line, end)
-        let limit = char_offset(line, std.num.max(stop, end))
-        while i < limit && !rn.cops.util.is_space(bytes[i]) {
-            if bytes[i] & 0xc0 != 0x80 { end += 1 }
-            i += 1
-        }
-    }
-    .Some(end)
 }
 
 priv fn Checker.another_statement_on_same_line(checker: Checker, path: [prism.Node]) -> bool {
@@ -1401,8 +1346,8 @@ priv fn Checker.block_form(checker: Checker, c: Conditional, body: prism.Node, m
 
 priv fn Checker.too_long_due_to_comment_after_modifier(checker: Checker, start: u64, comment: rn.directives.comments.Comment) -> bool {
     let .Some(max) = checker.cop.max else { return false }
-    let source_length = char_count(checker.measured_line(checker.line(start))).to_i64()
-    let comment_length = char_count(checker.measured_text(comment.begin, comment.end)).to_i64()
+    let source_length = checker.measured_line(checker.line(start)).char_count().to_i64()
+    let comment_length = checker.measured_text(comment.begin, comment.end).char_count().to_i64()
     source_length - comment_length <= max && max <= source_length
 }
 
@@ -1440,69 +1385,3 @@ priv fn inside(r: (u64, u64), o: (u64, u64)) -> bool {
 }
 
 priv fn sign(x: i64) -> i64 { if x > 0 { 1 } else if x < 0 { -1 } else { 0 } }
-
-/// A binary source's bytes as text to measure and match: one character per
-/// byte. A non-ASCII byte `b` becomes U+40000 + `b`, an unassigned code point
-/// of its own: like a high byte in Ruby's binary matching it is in no
-/// character class (`[[:cntrl:]]`, `[[:print:]]`, `\w`, `\s`, `\h`, ...) and has
-/// no case folding, but matches `.`, negated classes and `\W`/`\S`; distinct
-/// bytes stay distinct for backreferences. (U+0080 would be a control
-/// character.)
-fn bytes_as_chars(bytes: [u8]) -> str {
-    let out = std.text.with_capacity(bytes.len())
-    for b in bytes {
-        if b < 0x80 { out.push_scalar(b.to_u32()) } else { out.push_scalar(0x40000 + b.to_u32()) }
-    }
-    out
-}
-
-/// `URI.RFC2396_PARSER.make_regexp(nil).source` (uri 0.13.1), extended.
-priv const X_ABS_URI: str = "\n        ([a-zA-Z][\\-+.a-zA-Z\\d]*):                           (?# 1: scheme)\n        (?:\n           ((?:[\\-_.!~*'()a-zA-Z\\d;?:@&=+$$,]|%[a-fA-F\\d]{2})(?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$$,\\[\\]]|%[a-fA-F\\d]{2})*)                    (?# 2: opaque)\n        |\n           (?:(?:\n             //(?:\n                 (?:(?:((?:[\\-_.!~*'()a-zA-Z\\d;:&=+$$,]|%[a-fA-F\\d]{2})*)@)?        (?# 3: userinfo)\n                   (?:((?:(?:[a-zA-Z0-9\\-.]|%\\h\\h)+|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|\\[(?:(?:[a-fA-F\\d]{1,4}:)*(?:[a-fA-F\\d]{1,4}|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})|(?:(?:[a-fA-F\\d]{1,4}:)*[a-fA-F\\d]{1,4})?::(?:(?:[a-fA-F\\d]{1,4}:)*(?:[a-fA-F\\d]{1,4}|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}))?)\\]))(?::(\\d*))?))? (?# 4: host, 5: port)\n               |\n                 ((?:[\\-_.!~*'()a-zA-Z\\d$$,;:@&=+]|%[a-fA-F\\d]{2})+)                 (?# 6: registry)\n               )\n             |\n             (?!//))                           (?# XXX: '//' is the mark for hostport)\n             (/(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$$,]|%[a-fA-F\\d]{2})*(?:;(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$$,]|%[a-fA-F\\d]{2})*)*(?:/(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$$,]|%[a-fA-F\\d]{2})*(?:;(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$$,]|%[a-fA-F\\d]{2})*)*)*)?                    (?# 7: path)\n           )(?:\\?((?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$$,\\[\\]]|%[a-fA-F\\d]{2})*))?                 (?# 8: query)\n        )\n        (?:\\#((?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$$,\\[\\]]|%[a-fA-F\\d]{2})*))?                  (?# 9: fragment)\n      "
-
-/// The `uri_regexp` for `URISchemes` (`None`: any scheme).
-fn uri_regexp(schemes: Option<[str]>) -> Result<rx.Regex, str> needs { rx.Cache } {
-    let source = match schemes {
-        .None => X_ABS_URI.clone()
-        .Some(list) if list.len() == 0 => "(?!)"
-        .Some(list) => {
-            let union = ""
-            for i in 0..list.len() {
-                if i > 0 { union.push("|") }
-                union.push(regexp_escape(list[i]))
-            }
-            "(?=(?:${union}):)${X_ABS_URI}"
-        }
-    }
-    match rx.compile(source, 2) {
-        .Ok(regex) => .Ok(move regex)
-        .Err(e) => .Err("URI regexp: ${e}")
-    }
-}
-
-/// `Regexp.escape`, for use in an extended-mode pattern.
-priv fn regexp_escape(s: str) -> str {
-    let out = std.text.with_capacity(s.len())
-    for c in rs.text.chars(s) {
-        match c {
-            '\n' => out.push("\\n")
-            '\t' => out.push("\\t")
-            '\r' => out.push("\\r")
-            '\x0c' => out.push("\\f")
-            '\x0b' => out.push("\\v")
-            _ => {
-                if c < 128 && c != '_' && !std.text.is_ascii_alnum(c.to_u8()) { out.push_scalar('\\') }
-                out.push_scalar(c)
-            }
-        }
-    }
-    out
-}
-
-priv fn RFC3986_URI() -> rx.Regex needs { rx.Cache } { rx.ruby("(?x)\\A\n    (?<seg>(?:%\\h\\h|[!$$&-.0-9:;=@A-Z_a-z~/])){0}\n    (?<URI>\n      (?<scheme>[A-Za-z][+\\-.0-9A-Za-z]*+):\n      (?<hierpart>//\n        (?<authority>\n          (?:(?<userinfo>(?:%\\h\\h|[!$$&-.0-9:;=A-Z_a-z~])*+)@)?\n          (?<host>(?<IPliteral>\\[(?:(?<IPv6address>(?:\\h{1,4}:){6}(?<ls32>\\h{1,4}:\\h{1,4}|(?<IPv4address>(?<decoctet>[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5]|\\d)\\.\\g<decoctet>\\.\\g<decoctet>\\.\\g<decoctet>))|::(?:\\h{1,4}:){5}\\g<ls32>|\\h{1,4}?::(?:\\h{1,4}:){4}\\g<ls32>|(?:(?:\\h{1,4}:)?\\h{1,4})?::(?:\\h{1,4}:){3}\\g<ls32>|(?:(?:\\h{1,4}:){0,2}\\h{1,4})?::(?:\\h{1,4}:){2}\\g<ls32>|(?:(?:\\h{1,4}:){0,3}\\h{1,4})?::\\h{1,4}:\\g<ls32>|(?:(?:\\h{1,4}:){0,4}\\h{1,4})?::\\g<ls32>|(?:(?:\\h{1,4}:){0,5}\\h{1,4})?::\\h{1,4}|(?:(?:\\h{1,4}:){0,6}\\h{1,4})?::)|(?<IPvFuture>v\\h++\\.[!$$&-.0-9:;=A-Z_a-z~]++))\\])|\\g<IPv4address>|(?<regname>(?:%\\h\\h|[!$$&-.0-9;=A-Z_a-z~])*+))\n          (?::(?<port>\\d*+))?\n        )\n        (?<pathabempty>(?:/\\g<seg>*+)?)\n      | (?<pathabsolute>/((?!/)\\g<seg>++)?)\n      | (?<pathrootless>(?!/)\\g<seg>++)\n      | (?<pathempty>)\n      )\n      (?:\\?(?<query>[^\\#]*+))?\n      (?:\\#(?<fragment>(?:%\\h\\h|[!$$&-.0-9:;=@A-Z_a-z~/?])*+))?\n    )\\z", 0) }
-
-priv fn RFC3986_RELATIVE_REF() -> rx.Regex needs { rx.Cache } { rx.ruby("(?x)\\A\n    (?<seg>(?:%\\h\\h|[!$$&-.0-9:;=@A-Z_a-z~/])){0}\n    (?<relativeref>\n      (?<relativepart>//\n        (?<authority>\n          (?:(?<userinfo>(?:%\\h\\h|[!$$&-.0-9:;=A-Z_a-z~])*+)@)?\n          (?<host>(?<IPliteral>\\[(?:(?<IPv6address>(?:\\h{1,4}:){6}(?<ls32>\\h{1,4}:\\h{1,4}|(?<IPv4address>(?<decoctet>[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5]|\\d)\\.\\g<decoctet>\\.\\g<decoctet>\\.\\g<decoctet>))|::(?:\\h{1,4}:){5}\\g<ls32>|\\h{1,4}?::(?:\\h{1,4}:){4}\\g<ls32>|(?:(?:\\h{1,4}:)?\\h{1,4})?::(?:\\h{1,4}:){3}\\g<ls32>|(?:(?:\\h{1,4}:){0,2}\\h{1,4})?::(?:\\h{1,4}:){2}\\g<ls32>|(?:(?:\\h{1,4}:){0,3}\\h{1,4})?::\\h{1,4}:\\g<ls32>|(?:(?:\\h{1,4}:){0,4}\\h{1,4})?::\\g<ls32>|(?:(?:\\h{1,4}:){0,5}\\h{1,4})?::\\h{1,4}|(?:(?:\\h{1,4}:){0,6}\\h{1,4})?::)|(?<IPvFuture>v\\h++\\.[!$$&-.0-9:;=A-Z_a-z~]++))\\])|\\g<IPv4address>|(?<regname>(?:%\\h\\h|[!$$&-.0-9;=A-Z_a-z~])*+)(?<!/))?\n          (?::(?<port>\\d*+))?\n        )\n        (?<pathabempty>(?:/\\g<seg>*+)?)\n      | (?<pathabsolute>/\\g<seg>*+)\n      | (?<pathnoscheme>(?:%\\h\\h|[!$$&-.0-9;=@A-Z_a-z~])++(?:/\\g<seg>*+)?)\n      | (?<pathempty>)\n      )\n      (?:\\?(?<query>[^#]*+))?\n      (?:\\#(?<fragment>(?:%\\h\\h|[!$$&-.0-9:;=@A-Z_a-z~/?])*+))?\n    )\\z", 0) }
-
-/// `valid_uri?`: `URI.parse` (RFC 3986) accepts it.
-fn valid_uri(s: str) -> bool needs { rx.Cache } {
-    std.text.is_ascii(s) && (RFC3986_URI().is_match(s) || RFC3986_RELATIVE_REF().is_match(s))
-}
