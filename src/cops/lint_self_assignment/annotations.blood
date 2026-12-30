@@ -1,0 +1,243 @@
+/// The nodes with an RBS annotation (`#: Integer`), as Parser's `Associator` gives
+/// comments to nodes. It walks Parser's tree in order. Each node takes the
+/// comments that end before it starts, then those that end before it does or
+/// are on its last line.
+namespace rn.cops.lint_self_assignment.annotations
+
+/// The annotated nodes, by the index of the Prism node.
+pub struct Annotations {
+    nodes: Set<u32>
+    /// The assignments with an annotated target, which Prism has no node for.
+    targets: Set<u32>
+}
+
+pub fn none() -> Annotations { Annotations { nodes: Set.new(), targets: Set.new() } }
+
+pub fn of(file: rn.cops.FileContext) -> Annotations {
+    let walk = Walk { comments: annotation_comments(file), next: 0, found: none() }
+    if !walk.comments.is_empty() { walk.visit(file, file.parse.node()) }
+    move walk.found
+}
+
+/// The `#:` comments, without those that Parser skips as directives: a shebang, a magic
+/// comment and an encoding comment, in that order.
+priv fn annotation_comments(file: rn.cops.FileContext) -> Vec<rn.directives.comments.Comment> {
+    let raw: [u8] = file.source.raw
+    let all = rn.directives.comments.comments(file.parse)
+    let skipped: u64 = 0
+    if skipped < all.len() && all[skipped].text(raw).starts_with(b"#!") { skipped += 1 }
+    if skipped < all.len() && is_magic(all[skipped].text(raw)) { skipped += 1 }
+    if skipped < all.len() && has_encoding(all[skipped].text(raw)) { skipped += 1 }
+    [comment for comment in all[skipped..] if comment.text(raw).starts_with(b"#:")]
+}
+
+/// Parser's `MAGIC_COMMENT_RE`
+priv fn is_magic(text: [u8]) -> bool {
+    if !text.starts_with(b"#") { return false }
+    let i = skip_space(text, 1)
+    let is_emacs = text[i..].starts_with(b"-*-")
+    if is_emacs { i = skip_space(text, i + 3) }
+    let rest = text[i..]
+    let is_known = rest.starts_with(b"frozen_string_literal:") || rest.starts_with(b"warn_indent:") || rest.starts_with(b"warn_past_scope:")
+    is_known && (!is_emacs || text.ends_with(b"-*-"))
+}
+
+/// Parser's `Buffer::ENCODING_RE`: `/[\s#](en)?coding\s*[:=]\s*[A-Za-z0-9_-]/`.
+priv fn has_encoding(text: [u8]) -> bool {
+    let at = std.bytes.find(text, 0, text.len(), b"coding")
+    while at < text.len() {
+        let is_word = is_boundary(text, at) || (at >= 2 && text[at - 2..at] == b"en" && is_boundary(text, at - 2))
+        let i = skip_space(text, at + 6)
+        if is_word && i < text.len() && (text[i] == ':' || text[i] == '=') {
+            i = skip_space(text, i + 1)
+            if i < text.len() && (std.text.is_ascii_alnum(text[i]) || text[i] == '_' || text[i] == '-') { return true }
+        }
+        at = std.bytes.find(text, at + 1, text.len(), b"coding")
+    }
+    false
+}
+
+priv fn is_boundary(text: [u8], at: u64) -> bool { at > 0 && (text[at - 1] == '#' || rn.cops.util.is_space(text[at - 1])) }
+
+priv fn skip_space(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && rn.cops.util.is_space(text[at]) { at += 1 }
+    at
+}
+
+struct Walk {
+    comments: Vec<rn.directives.comments.Comment>
+    /// The first comment not taken yet.
+    next: u64
+    found: Annotations
+}
+
+/// `process_leading_comments`. Whether there are any.
+priv fn Walk.take_before(mut walk: Walk, begin: u64) -> bool {
+    let first = walk.next
+    while walk.next < walk.comments.len() && walk.comments[walk.next].end <= begin { walk.next += 1 }
+    walk.next > first
+}
+
+/// `process_trailing_comments`. Whether there are any.
+priv fn Walk.take_until(mut walk: Walk, file: rn.cops.FileContext, end: u64) -> bool {
+    let first = walk.next
+    while walk.next < walk.comments.len() && walk.comments[walk.next].end <= end { walk.next += 1 }
+    if walk.next == walk.comments.len() { return walk.next > first }
+    let lines = file.source.line_index()
+    let line = lines.line_of(end)
+    while walk.next < walk.comments.len() && lines.line_of(walk.comments[walk.next].begin) == line { walk.next += 1 }
+    walk.next > first
+}
+
+/// Takes the comments of a Parser node that Prism has no node for, with `children` in
+/// it. Whether there are any.
+priv fn Walk.visit_only_in_parser(mut walk: Walk, file: rn.cops.FileContext, begin: u64, end: u64, children: [prism.Node]) -> bool {
+    let has_leading = walk.take_before(begin)
+    walk.visit_all(file, children)
+    let has_trailing = walk.take_until(file, end)
+    has_leading || has_trailing
+}
+
+/// Visits a child, which Parser only has for a field of any kind of node.
+priv fn Walk.visit_child(mut walk: Walk, file: rn.cops.FileContext, node: prism.Node) { if node.entered() { walk.visit(file, node) } else { walk.visit_inside(file, node) } }
+
+priv fn Walk.visit_all(mut walk: Walk, file: rn.cops.FileContext, list: [prism.Node]) { for node in list { walk.visit_child(file, node) } }
+
+priv fn Walk.visit(mut walk: Walk, file: rn.cops.FileContext, node: prism.Node) {
+    if walk.next == walk.comments.len() { return }
+    if is_only_in_prism(node) { return walk.visit_inside(file, node) }
+    // A `begin` has no leading comments: its first child does.
+    let is_begin = node.kind() is .ParenthesesNode | .EmbeddedStatementsNode
+    let has_leading = !is_begin && walk.take_before(node.location().start())
+    walk.visit_inside(file, node)
+    let has_trailing = walk.take_until(file, node.location().end())
+    if has_leading || has_trailing { let _ = walk.found.nodes.insert(node.index()) }
+}
+
+priv fn is_only_in_prism(node: prism.Node) -> bool {
+    match node.kind() {
+        .ProgramNode | .StatementsNode | .ArgumentsNode | .BlockNode | .ElseNode | .EnsureNode | .RescueNode | .ParametersNode => true
+        .ImplicitRestNode | .ImplicitNode | .NumberedParametersNode | .ItParametersNode | .EmbeddedVariableNode => true
+        .BeginNode => node.as_begin_node() is .Some(begin) && begin.begin_keyword_loc().is_none()
+        _ => false
+    }
+}
+
+/// The targets of a `MultiWriteNode` or `MultiTargetNode`, in order.
+pub fn targets(node: prism.Node) -> Vec<prism.Node> {
+    let value: Option<u32> = if node.as_multi_write_node() is .Some(write) { .Some(write.value().index()) } else { .None }
+    [child for child in rn.cops.util.children.of(node) if child.kind() != .ImplicitRestNode && value != .Some(child.index())]
+}
+
+/// Visits what is in `node`, in the order of Parser's tree.
+priv fn Walk.visit_inside(mut walk: Walk, file: rn.cops.FileContext, node: prism.Node) {
+    let children = rn.cops.util.children.of(node)
+    let (start, end) = (node.location().start(), node.location().end())
+    match node.kind() {
+        .StatementsNode => {
+            walk.visit_all(file, children)
+            // Two or more are a `begin`.
+            if children.len() > 1 { let _ = walk.take_until(file, end) }
+        }
+        .ParenthesesNode | .EmbeddedStatementsNode => walk.visit_group(file, children)
+        .BeginNode => {
+            let is_group = node.as_begin_node() is .Some(begin) && begin.begin_keyword_loc().is_some() && begin.rescue_clause().is_none() && begin.ensure_clause().is_none()
+            if is_group && !children.is_empty() {
+                walk.visit_group(file, children[..1])
+                walk.visit_all(file, children[1..])
+            } else {
+                walk.visit_all(file, children)
+            }
+        }
+        .RescueNode => walk.visit_rescue(file, node, children)
+        .CallNode | .SuperNode | .ForwardingSuperNode => walk.visit_call(file, node, children)
+        .LambdaNode => {
+            if node.as_lambda_node() is .Some(lambda) { let _ = walk.visit_only_in_parser(file, start, lambda.operator_loc().end(), []) }
+            for child in children { walk.visit(file, child) }
+        }
+        .DefNode => walk.visit_def(file, node)
+        .IfNode | .UnlessNode | .WhileNode | .UntilNode => {
+            // In a modifier the body is first.
+            if children.len() > 1 && children[1].location().start() < children[0].location().start() { children.reverse() }
+            walk.visit_all(file, children)
+        }
+        .MultiWriteNode => {
+            let targets = targets(node)
+            if !targets.is_empty() {
+                let (begin, target_end) = (targets[0].location().start(), targets[targets.len() - 1].location().end())
+                if node.as_multi_write_node() is .Some(write) && write.lparen_loc() is .Some(open) && write.rparen_loc() is .Some(close) {
+                    begin = open.start()
+                    target_end = close.end()
+                }
+                let _ = walk.visit_only_in_parser(file, begin, target_end, targets)
+            }
+            walk.visit_child(file, children[children.len() - 1])
+        }
+        .ConstantPathNode => { if node.as_constant_path_node() is .Some(path) { walk.visit_scope(file, path.parent(), path.delimiter_loc()) } }
+        .ConstantPathTargetNode => { if node.as_constant_path_target_node() is .Some(path) { walk.visit_scope(file, path.parent(), path.delimiter_loc()) } }
+        // Its call, whose range is its own.
+        .MatchWriteNode => walk.visit_all(file, rn.cops.util.children.of(children[0]))
+        _ => {
+            let kind = node.kind()
+            let is_update = rn.cops.util.assignment.is_operator_write(kind) || rn.cops.util.assignment.is_or_write(kind) || rn.cops.util.assignment.is_and_write(kind)
+            if !is_update { return walk.visit_all(file, children) }
+            let has_leading = walk.take_before(start)
+            for child in children[..children.len() - 1] { if child.kind() == .BlockArgumentNode { walk.visit(file, child) } else { walk.visit_child(file, child) } }
+            let has_trailing = walk.take_until(file, rn.cops.util.assignment.target_end(node) ?? start)
+            if has_leading || has_trailing { let _ = walk.found.targets.insert(node.index()) }
+            walk.visit_child(file, children[children.len() - 1])
+        }
+    }
+}
+
+/// Visits a body whose statements are the children of the node round it.
+priv fn Walk.visit_group(mut walk: Walk, file: rn.cops.FileContext, body: [prism.Node]) {
+    if body.len() == 1 && body[0].kind() == .StatementsNode { walk.visit_all(file, rn.cops.util.children.of(body[0])) } else { walk.visit_all(file, body) }
+}
+
+/// A `resbody`, then those after it.
+priv fn Walk.visit_rescue(mut walk: Walk, file: rn.cops.FileContext, node: prism.Node, children: [prism.Node]) {
+    let count = children.len()
+    if count > 0 && children[count - 1].kind() == .RescueNode { count -= 1 }
+    let end = if count > 0 { children[count - 1].location().end() } else if node.as_rescue_node() is .Some(clause) { clause.keyword_loc().end() } else { 0 }
+    let _ = walk.visit_only_in_parser(file, node.location().start(), end, children[..count])
+    walk.visit_all(file, children[count..])
+}
+
+/// A call. With a block, Parser has a `send` in the `block`.
+priv fn Walk.visit_call(mut walk: Walk, file: rn.cops.FileContext, node: prism.Node, children: [prism.Node]) {
+    if rn.cops.util.blocks.block_of(node).is_none() { return walk.visit_all(file, children) }
+    let end = if node.as_call_node() is .Some(call) {
+        rn.shapes.send_range(call).1
+    } else if node.as_forwarding_super_node() is .Some(call) {
+        call.keyword_loc().end()
+    } else if node.as_super_node() is .Some(call) {
+        if call.rparen_loc() is .Some(close) { close.end() } else if call.arguments() is .Some(arguments) { arguments.location().end() } else { call.keyword_loc().end() }
+    } else {
+        0
+    }
+    let _ = walk.visit_only_in_parser(file, node.location().start(), end, children[..children.len() - 1])
+    walk.visit(file, children[children.len() - 1])
+}
+
+/// The receiver, the `args` and the body.
+priv fn Walk.visit_def(mut walk: Walk, file: rn.cops.FileContext, node: prism.Node) {
+    let .Some(definition) = node.as_def_node() else { return }
+    if definition.receiver() is .Some(receiver) { walk.visit(file, receiver) }
+    let parameters: Vec<prism.Node> = if definition.parameters() is .Some(parameters) { [parameters.as_node()] } else { [] }
+    if definition.lparen_loc() is .Some(open) && definition.rparen_loc() is .Some(close) {
+        let _ = walk.visit_only_in_parser(file, open.start(), close.end(), parameters)
+    } else if !parameters.is_empty() {
+        let _ = walk.visit_only_in_parser(file, parameters[0].location().start(), parameters[0].location().end(), parameters)
+    }
+    if definition.body() is .Some(body) { walk.visit(file, body) }
+}
+
+/// The namespace of a constant, which for `::Foo` is a `cbase`.
+priv fn Walk.visit_scope(mut walk: Walk, file: rn.cops.FileContext, parent: Option<prism.Node>, delimiter: prism.Location) {
+    match parent {
+        .Some(parent) => walk.visit(file, parent)
+        .None => { let _ = walk.visit_only_in_parser(file, delimiter.start(), delimiter.end(), []) }
+    }
+}
