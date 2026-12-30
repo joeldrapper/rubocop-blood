@@ -123,5 +123,5 @@ compiled program in it:
 ruby script/build_gem.rb arm64-darwin   # into pkg/
 ```
 
-Pushing a tag `v1.92.3.0` runs `.github/workflows/release.yml`, which builds and
+Pushing a tag `v1.92.3.1` runs `.github/workflows/release.yml`, which builds and
 tries all of them and publishes them with RubyGems' trusted publishing.

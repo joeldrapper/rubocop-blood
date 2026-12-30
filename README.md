@@ -47,8 +47,9 @@ Mastodon, Discourse, rubocop-rspec and Sinatra gives the same offenses as RuboCo
 more than 700,000 of them, and `-a` and `-A` leave the same files. The few
 known differences are listed in [DIVERGENCES.md](DIVERGENCES.md).
 
-The first three parts of the version are RuboCop's: rubocop-blood 1.92.3.0 does
-what RuboCop 1.92.3 does.
+The first three parts of the version identify the matching RuboCop release.
+The fourth counts rubocop-blood revisions, so rubocop-blood 1.92.3.1 still
+targets RuboCop 1.92.3.
 
 ## Plugins and your own cops
 
