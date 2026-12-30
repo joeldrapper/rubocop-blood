@@ -2,261 +2,131 @@ namespace rn.cops.layout_argument_alignment
 
 pub const COP_NAME: str = "Layout/ArgumentAlignment"
 
-pub const ALIGN_PARAMS_MSG: str = "Align the arguments of a method call if they span more than one line."
+pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.LayoutArgumentAlignment), status: rn.cops.Status.Verified, notes: "Verified, 0 diffs: spec corpus (48), 10 corpus repos own config (2,189), 5 repos x {with_fixed_indentation, + IndentationWidth 4, + Layout/IndentationWidth 3, with_first_argument + HashAlignment separator (cop off), fixed + separator, tabs, disabled HashAlignment, Prism 3.4 both styles} (up to 122k); edge cases (CRLF, binary, multibyte/emoji, tabs, heredocs, &., _1/it, directives, index op-assign, l.()) at 2.7/3.1/3.3/3.4; -a/-A 0 diffs on spec, edge cases and sinatra/rubocop-rspec; non-integer widths and non-string/array HashAlignment styles go to the bridge; reproduces upstream's `display_column` NoMethodError on sends in interpolations after a heredoc `__END__` line" }
 
-pub const FIXED_INDENT_MSG: str = "Use one level of indentation for arguments following the first line of a multi-line method call."
+pub const AUTOCORRECTS: bool = true
 
-/// `RuboCop::Cop::Layout.HashAlignment.SEPARATOR_ALIGNMENT_STYLES`.
-pub const SEPARATOR_ALIGNMENT_STYLES: [str; 2] = ["EnforcedColonStyle", "EnforcedHashRocketStyle"]
+priv const FIRST_ARGUMENT_MESSAGE: str = "Align the arguments of a method call if they span more than one line."
+priv const FIXED_INDENTATION_MESSAGE: str = "Use one level of indentation for arguments following the first line of a multi-line method call."
 
-@derive(Copy)
-pub struct ArgumentAlignment {
-
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let width = rn.cops.mixins.alignment.configured_indentation_width(options, config)?
+    let style: rn.cops.mixins.alignment.Style = match options.str("EnforcedStyle") {
+        .Some("with_first_argument") => .FirstItem
+        .Some("with_fixed_indentation") => .Fixed(width)
+        _ => return .Err("unsupported EnforcedStyle")
+    }
+    .Ok(.LayoutArgumentAlignment(Box.new(Configured { style, separator: enforces_separator(config)?, blanks: rn.cops.mixins.alignment.blanks(config) })))
 }
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutArgumentAlignment), notes: "Verified, 0 diffs: spec corpus (48), 10 corpus repos own config (2,189), 5 repos x {with_fixed_indentation, + IndentationWidth 4, + Layout/IndentationWidth 3, with_first_argument + HashAlignment separator (cop off), fixed + separator, tabs, disabled HashAlignment, Prism 3.4 both styles} (up to 122k); edge cases (CRLF, binary, multibyte/emoji, tabs, heredocs, &., _1/it, directives, index op-assign, l.()) at 2.7/3.1/3.3/3.4; -a/-A 0 diffs on spec, edge cases and sinatra/rubocop-rspec; non-integer widths and non-string/array HashAlignment styles go to the bridge; reproduces upstream's `display_column` NoMethodError on sends in interpolations after a heredoc `__END__` line" }
-
-@derive(Copy)
-pub struct Settings {
-    /// `EnforcedStyle: with_fixed_indentation`.
-    fixed: bool
-    /// `with_first_argument_style? && enforce_hash_argument_with_separator?`:
-    /// the cop checks nothing.
-    incompatible: bool
-    /// `enforce_hash_argument_with_separator?`.
-    separator: bool
-    /// `configured_indentation_width`.
-    width: i64
-    indentation: rn.cops.util.alignment_corrector.Indentation
-}
-
-/// `enforce_hash_argument_with_separator?`: either style of an enabled
-/// `Layout/HashAlignment` `include?('separator')` (a substring for a
-/// string, an element for an array).
-pub fn enforce_hash_argument_with_separator(config: rn.config.config.Config) -> Result<bool, str> {
-    let .Some(ha) = (match config.for_cop("Layout/HashAlignment") { .Some(x0_) if (match x0_ { c => (match c.get("Enabled") { .Some(v) => v.truthy(), .None => false }) }) => Option.Some(x0_), _ => Option<view rn.config.config.CopConfig>.None }) else { return .Ok(false) }
-    for style in SEPARATOR_ALIGNMENT_STYLES {
-        let hit = match ha.get(style) {
-            .None | .Some(rn.config.value.Value.Nil) => false
-            .Some(rn.config.value.Value.Str(s)) => s.contains("separator")
-            .Some(rn.config.value.Value.Array(a)) => a.any({ v => v.ruby_eq(rn.config.value.Value.Str("separator")) })
-            .Some(other) => {
-                return .Err("unsupported Layout/HashAlignment ${style} ${other.to_s()}")
-            }
+/// `enforce_hash_argument_with_separator?`: whether an enabled
+/// `Layout/HashAlignment` lines hashes up by their separators.
+pub fn enforces_separator(config: rn.config.config.Config) -> Result<bool, str> {
+    if !config.cop_enabled_in_config("Layout/HashAlignment") { return .Ok(false) }
+    let .Some(options) = config.for_cop("Layout/HashAlignment") else { return .Ok(false) }
+    for key in ["EnforcedColonStyle", "EnforcedHashRocketStyle"] {
+        let .Some(value) = options.get(key) else { continue }
+        // `include?('separator')`, on a string or a list.
+        let found = match value {
+            .Nil => false
+            .Str(style) => style.contains("separator")
+            .Array(styles) => styles.any({ style => style.ruby_eq(rn.config.value.Value.Str("separator")) })
+            _ => return .Err("unsupported Layout/HashAlignment $key ${value.to_s()}")
         }
-        if hit { return .Ok(true) }
+        if found { return .Ok(true) }
     }
     .Ok(false)
 }
 
-pub fn ArgumentAlignment.name(self_: ArgumentAlignment) -> str from {} { COP_NAME }
-
-pub fn ArgumentAlignment.native_autocorrect(self_: ArgumentAlignment) -> bool { true }
-
-pub fn ArgumentAlignment.configure(self_: ArgumentAlignment, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let (fixed, first) = match cop_config.get("EnforcedStyle") {
-        .Some(rn.config.value.Value.Str(s)) if s == "with_first_argument" => (false, true)
-        .Some(rn.config.value.Value.Str(s)) if s == "with_fixed_indentation" => (true, false)
-        other => return .Err("unsupported EnforcedStyle ${rs.debug_option(other)}")
-    }
-    let separator = (match enforce_hash_argument_with_separator(config) { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) })
-    let width = (match rn.cops.mixins.alignment.configured_indentation_width(cop_config, config) { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) })
-    let using_tabs = rn.cops.mixins.alignment.using_tabs(config)
-    .Ok(rn.cops.ConfiguredCop.LayoutArgumentAlignmentSettings(Box.new(Settings { fixed, incompatible: first && separator, separator, width, indentation: rn.cops.util.alignment_corrector.Indentation { using_tabs, width: 2 } })))
-}
-
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
-    if self_.incompatible { return [] }
-    let (v, v_cx) = (Checker { strings: rn.cops.util.alignment_corrector.StringRanges.new(file.source.raw, file.parse), lines_len: rn.cops.util.processed_lines_len(file), offenses: [], seen: Set.new() }, CheckerCx { cfg: self_, file })
-    let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.IndexOperatorWriteNode, prism.Kind.IndexOrWriteNode, prism.Kind.IndexAndWriteNode]) { v.check_node(v_cx, nodes.node(id)) }
-    v.offenses
-}
-
-/// A Parser `send`/`csend`, as far as the cop looks at it.
-pub struct Send {
-    name: [u8]
-    /// Parser's arguments (a `&blk` last).
-    args: Vec<prism.Node>
-    /// The start of `loc.selector` (`nil` for `l.(1)`).
-    selector: Option<u64>
-    /// The start of `loc.begin` (the `(` of `l.(1)`).
-    opening: Option<u64>
-    /// `loc.dot`.
-    dot: bool
-    /// The start of `loc.expression`.
-    start: u64
-}
-
-/// `OPERATOR_METHODS` of rubocop-ast.
-pub const OPERATOR_METHODS: [[u8]; 29] = [b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+", b"-", b"*", b"/", b"%", b"**", b"~", b"+@", b"-@", b"!@", b"~@", b"[]", b"[]=", b"!", b"!=", b"!~"]
-
-pub fn is_keyword_hash(node: prism.Node) -> bool { node.as_keyword_hash_node().is_some() }
-
-/// `hash_type?`: braced or not.
-pub fn is_hash(node: prism.Node) -> bool {
-    node.as_keyword_hash_node().is_some() || node.as_hash_node().is_some()
-}
-
-/// `HashNode#pairs`: the `pair` children (no `kwsplat`).
-pub fn pairs(node: prism.Node) -> Vec<prism.Node> {
-    let elements = if node.as_keyword_hash_node() is .Some(h) { h.elements() } else if node.as_hash_node() is .Some(h) { h.elements() } else { return [] }
-    ({
-        let o6_: Vec<prism.Node> = []
-        for i in 0..elements.len() {
-            let e = elements.at(i)
-            if e.kind() == prism.Kind.AssocNode { o6_.push(e) }
-        }
-        o6_
-    })
-}
-
-pub fn args_of(arguments: Option<prism.ArgumentsNode>, block: Option<prism.Node>) -> Vec<prism.Node> {
-    let args: Vec<prism.Node> = ((match arguments { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o9_: Vec<prism.Node> = []
-        for x8_ in a.arguments().iter() { o9_.push(x8_) }
-        o9_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    if (match block { .Some(x10_) if (match x10_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x10_), _ => Option<prism.Node>.None }) is .Some(b) { args.push(b) }
-    args
-}
-
-/// What [Checker] reads but never changes.
 @derive(Copy)
-pub struct CheckerCx {
-    cfg: view Settings
-    file: view rn.cops.FileContext
+pub struct Configured {
+    style: rn.cops.mixins.alignment.Style
+    /// `enforce_hash_argument_with_separator?`.
+    separator: bool
+    blanks: rn.cops.util.alignment_corrector.Blanks
 }
 
-pub struct Checker {
-    strings: rn.cops.util.alignment_corrector.StringRanges
-    /// `processed_source.lines.size` (see [`processed_lines_len`]).
-    lines_len: u64
-    /// `@current_offenses`.
-    offenses: Vec<rn.offense.Offense>
-    /// `current_offense_locations`.
-    seen: Set<(u64, u64)>
-}
-
-/// `on_send`.
-pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, send: Send) needs { rn.cops.Report, std.sys.Env } {
-    if !multiple_arguments(send.args) || send.name == b"[]=" || binary_operator_call(send) { return }
-    let items = self_.flattened_arguments(self__cx, send.args)
-    let .Some(first) = rs.seq.first(items) else { return }
-    let checked = (match self_.base_column(self__cx, send, first.0) { .Ok(base) => self_.check_alignment(self__cx, items, base), .Err(v11_) => Result<(), rn.cops.mixins.alignment.Raised>.Err(v11_) })
-    if checked.is_err() {
-        rn.cops.mixins.alignment.raise_display_column_error(self__cx.file, COP_NAME, send.start)
+/// `on_send` and `on_csend`.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report, std.sys.Env } {
+    // `autocorrect_incompatible_with_other_cops?`.
+    if cop.separator && cop.style is .FirstItem { return [] }
+    let message = if cop.style is .FirstItem { FIRST_ARGUMENT_MESSAGE } else { FIXED_INDENTATION_MESSAGE }
+    let checker = rn.cops.mixins.alignment.AlignmentChecker.new(file, COP_NAME, message, cop.blanks)
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any([.CallNode, .IndexOperatorWriteNode, .IndexOrWriteNode, .IndexAndWriteNode]) {
+        let .Some(send) = send(nodes.node(id)) else { continue }
+        let list = send.arguments.arguments()
+        let end = if send.block_pass is .Some(block) { block.location().end() } else { send.arguments.location().end() }
+        if checker.is_settled(send.arguments.location().start(), end, cop.style) || send.is_exempt() { continue }
+        // `multiple_arguments?`.
+        if list.len() == 1 && send.block_pass.is_none() && pairs(list.at(0)).len() < 2 { continue }
+        checker.check_list(send.start, cop.items(send), send.line_owner, cop.style)
     }
+    checker.offenses
 }
 
-/// `flattened_arguments`, as ranges.
-pub fn Checker.flattened_arguments(self_: Checker, self__cx: CheckerCx, args: [prism.Node]) -> Vec<(u64, u64)> {
-    if self__cx.cfg.fixed {
-        // `arguments_with_last_arg_pairs`.
-        let (last, rest) = rs.opt.unwrap(rs.seq.split_last(args))
-        let items: Vec<(u64, u64)> = ({
-            let o13_: Vec<(u64, u64)> = []
-            for x14_ in rest {
-                let x12_ = rn.cops.util.alignment_corrector.node_range(x14_)
-                o13_.push(x12_)
-            }
-            o13_
-        })
-        if is_keyword_hash(last) {
-            if self__cx.cfg.separator { return items }
-            rs.seq.extend(mut items, ({
-                let o15_: Vec<(u64, u64)> = []
-                for x17_ in pairs(last) {
-                    let x16_ = rn.cops.util.alignment_corrector.node_range(x17_)
-                    o15_.push(x16_)
-                }
-                o15_
-            }))
-        } else { items.push(rn.cops.util.alignment_corrector.node_range(last)) }
-        items
-    } else {
-        // `arguments_or_first_arg_pairs`.
-        let first = args[0]
-        if is_keyword_hash(first) {
-            ({
-                let o19_: Vec<(u64, u64)> = []
-                for x20_ in pairs(first) {
-                    let x18_ = rn.cops.util.alignment_corrector.node_range(x20_)
-                    o19_.push(x18_)
-                }
-                o19_
-            })
-        } else {
-            ({
-                let o22_: Vec<(u64, u64)> = []
-                for x23_ in args {
-                    let x21_ = rn.cops.util.alignment_corrector.node_range(x23_)
-                    o22_.push(x21_)
-                }
-                o22_
-            })
+/// A `send` or `csend` with arguments.
+@derive(Copy)
+priv struct Send {
+    start: u64
+    name: [u8]
+    arguments: prism.ArgumentsNode
+    block_pass: Option<prism.Node>
+    /// Whether the selector is written after a receiver and without a dot.
+    is_infix: bool
+    /// The start of the selector, or of the parenthesis of `l.(1)`
+    /// (`target_method_lineno`).
+    line_owner: u64
+}
+
+/// The call `node` is in Parser: the `a[1]` of `a[1] += 2` is one too.
+priv fn send(node: prism.Node) -> Option<Send> {
+    match node.kind() {
+        .CallNode => {
+            let call = node.as_call_node()?
+            let arguments = call.arguments()?
+            let start = node.location().start()
+            let block_pass: Option<prism.Node> = if call.block() is .Some(block) && block.kind() == .BlockArgumentNode { .Some(block) } else { .None }
+            let selector: Option<prism.Location> = call.message_loc()
+            let is_infix = selector is .Some(name) && name.start() != start && call.call_operator_loc().is_none()
+            let line_owner = if selector is .Some(name) { name.start() } else if call.opening_loc() is .Some(open) { open.start() } else { start }
+            .Some(Send { start, name: call.name().as_slice(), arguments, block_pass, is_infix, line_owner })
         }
+        .IndexOperatorWriteNode => { let write = node.as_index_operator_write_node()?; index(node, write.arguments()?, write.block(), write.opening_loc()) }
+        .IndexOrWriteNode => { let write = node.as_index_or_write_node()?; index(node, write.arguments()?, write.block(), write.opening_loc()) }
+        _ => { let write = node.as_index_and_write_node()?; index(node, write.arguments()?, write.block(), write.opening_loc()) }
     }
 }
 
-pub fn Checker.base_column(self_: Checker, self__cx: CheckerCx, send: Send, first: u64) -> Result<i64, rn.cops.mixins.alignment.Raised> needs { std.sys.Env } {
-    let src = self__cx.file.source
-    if self__cx.cfg.fixed {
-        // `target_method_lineno`, then the indentation of that line
-        // (read from the buffer, never past `processed_source.lines`).
-        let anchor = ((match send.selector { .Some(x24_) => Option.Some(x24_), .None => send.opening }) ?? send.start)
-        .Ok(rn.cops.mixins.alignment.line_indentation(src, anchor).to_i64() + self__cx.cfg.width)
-    } else {
-        .Ok((match rn.cops.mixins.alignment.checked_display_column(src, self_.lines_len, first) { .Ok(t25_) => t25_, .Err(e_) => return .Err(e_) }).to_i64())
+priv fn index(move node: prism.Node, move arguments: prism.ArgumentsNode, move block: Option<prism.BlockArgumentNode>, move open: prism.Location) -> Option<Send> {
+    let block_pass: Option<prism.Node> = if block is .Some(pass) { .Some(pass.as_node()) } else { .None }
+    .Some(Send { start: node.location().start(), name: b"[]", arguments, block_pass, is_infix: false, line_owner: open.start() })
+}
+
+/// Index assignments and binary operations (`binary_operation?`).
+priv fn Send.is_exempt(send: Send) -> bool {
+    send.name == b"[]=" || (send.is_infix && send.name != b"[]" && rn.cops.layout_space_around_operators.is_operator_method(send.name))
+}
+
+/// `flattened_arguments`: the pairs of a hash without braces count as
+/// arguments, for the first argument in one style and the last in the other.
+priv fn Configured.items(cop: Configured, send: Send) -> Vec<prism.Node> {
+    let list = send.arguments.arguments()
+    if cop.style is .FirstItem && list.at(0).kind() == .KeywordHashNode { return pairs(list.at(0)) }
+    let items = list.iter()
+    if send.block_pass is .Some(block) {
+        items.push(block)
+        return move items
     }
+    let last = list.at(list.len() - 1)
+    if cop.style is .FirstItem || last.kind() != .KeywordHashNode { return move items }
+    items.try_pop()
+    if !cop.separator { for pair in pairs(last) { items.push(pair) } }
+    move items
 }
 
-/// `check_alignment` with `each_bad_alignment`.
-pub fn Checker.check_alignment(mut self_: Checker, self__cx: CheckerCx, items: [(u64, u64)], base: i64) -> Result<(), rn.cops.mixins.alignment.Raised> needs { std.sys.Env } {
-    let src = self__cx.file.source
-    let lines_len = self_.lines_len
-    rn.cops.mixins.alignment.try_each_bad_alignment(src, lines_len, items, base, { begin, end, delta => ({ self_.register(self__cx, begin, end, delta) }) })
-}
-
-pub fn Checker.register(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, delta: i64) {
-    let within_earlier = self_.offenses.any({ o => begin >= o.begin && end <= o.end })
-    if !self_.seen.insert((begin, end)) { return }
-    let (edits, corrector) = if within_earlier { (Vec.new<rn.offense.Edit>(), Option<rn.corrector.Corrector>.None) } else {
-        let src = self__cx.file.source.raw
-        let edits = rn.cops.util.alignment_corrector.correct(src, self_.strings, begin, end, delta, false, self__cx.cfg.indentation)
-        let corrector = rn.cops.util.alignment_corrector.corrector(src, { c => ({
-            rn.cops.util.alignment_corrector.correct_into(mut c, src, self_.strings, begin, end, delta, false, self__cx.cfg.indentation)
-        }) })
-        (edits, corrector)
-    }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: if self__cx.cfg.fixed { FIXED_INDENT_MSG } else { ALIGN_PARAMS_MSG }.clone(), begin, end, correctable: !edits.is_empty(), edits, corrector, ..rn.offense.Offense.default() })
-}
-
-/// `multiple_arguments?`.
-pub fn multiple_arguments(args: [prism.Node]) -> bool {
-    if args.len() >= 2 { return true }
-    (match rs.seq.first(args) { .Some(a) => is_hash(a) && pairs(a).len() >= 2, .None => false })
-}
-
-/// `binary_operator_call?`: `binary_operation? && !method?(:[]) && !loc.dot`.
-pub fn binary_operator_call(send: Send) -> bool {
-    let .Some(selector) = send.selector else { return false }
-    rs.seq.contains(OPERATOR_METHODS, send.name) && selector != send.start && send.name != b"[]" && !send.dot
-}
-
-pub fn Checker.check_node(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { rn.cops.Report, std.sys.Env } {
-    if node.as_call_node() is .Some(node) {
-        self_.on_send(self__cx, Send { name: node.name().as_slice(), args: args_of(node.arguments(), node.block()), selector: (match node.message_loc() { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None }), opening: (match node.opening_loc() { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None }), dot: node.call_operator_loc().is_some(), start: node.location().start() })
-    } else if node.as_index_operator_write_node() is .Some(node) {
-        self_.on_send(self__cx, index_send(node.call_operator_loc(), node.opening_loc(), node.arguments(), node.block(), node.location().start()))
-    } else if node.as_index_or_write_node() is .Some(node) {
-        self_.on_send(self__cx, index_send(node.call_operator_loc(), node.opening_loc(), node.arguments(), node.block(), node.location().start()))
-    } else if node.as_index_and_write_node() is .Some(node) {
-        self_.on_send(self__cx, index_send(node.call_operator_loc(), node.opening_loc(), node.arguments(), node.block(), node.location().start()))
-    }
-}
-
-/// The `(send recv :[] args...)` of an index operator-assignment.
-pub fn index_send(dot: Option<prism.Location>, opening: prism.Location, arguments: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, start: u64) -> Send {
-    Send { name: b"[]", args: args_of(arguments, (match block { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None })), selector: Option.Some(opening.start()), opening: Option.Some(opening.start()), dot: dot.is_some(), start }
+/// `HashNode#pairs`, which leaves out `**splats`. None for other nodes.
+priv fn pairs(move node: prism.Node) -> Vec<prism.Node> {
+    let elements = if node.as_keyword_hash_node() is .Some(hash) { hash.elements() } else if node.as_hash_node() is .Some(hash) { hash.elements() } else { return [] }
+    [element for element in elements.iter() if element.kind() == .AssocNode]
 }

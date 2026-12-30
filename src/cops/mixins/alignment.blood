@@ -1,50 +1,129 @@
-/// Upstream's `Alignment` mixin (`lib/rubocop/cop/mixin/alignment.rb`): the
-/// parts that do not depend on a cop's own offense bookkeeping. A cop keeps
-/// its `register_offense` (the `@current_offenses` check and the
-/// `AlignmentCorrector` call) itself.
+/// `Alignment`: lists whose items line up, and the settings that say how.
 namespace rn.cops.mixins.alignment
 
-/// `configured_indentation_width`: `cop_config['IndentationWidth'] ||
-/// config.for_cop('Layout/IndentationWidth')['Width'] || 2`. A value that
-/// is not an integer is left to the bridge.
-pub fn configured_indentation_width(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<i64, str> {
-    if cop_config.get("IndentationWidth") is .Some(v) {
-        match v {
-            .Nil | .Bool(false) => {}
-            .Int(i) => return .Ok(i)
-            _ => return .Err("unsupported indentation width ${v.to_s()}")
-        }
-    }
-    if config.for_cop("Layout/IndentationWidth") is .Some(iw) {
-        if iw.get("Width") is .Some(v) {
-            match v {
-                .Nil | .Bool(false) => {}
-                .Int(i) => return .Ok(i)
-                _ => return .Err("unsupported indentation width ${v.to_s()}")
-            }
-        }
-    }
+/// `configured_indentation_width`.
+pub fn configured_indentation_width(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<i64, str> {
+    if options.get("IndentationWidth") is .Some(own) && own.truthy() { return width(own) }
+    if config.for_cop("Layout/IndentationWidth") is .Some(shared) && shared.get("Width") is .Some(value) && value.truthy() { return width(value) }
     .Ok(2)
 }
 
-/// `using_tabs?`: `Layout/IndentationStyle: EnforcedStyle: tabs`.
-pub fn using_tabs(config: rn.config.config.Config) -> bool {
-    if config.for_cop("Layout/IndentationStyle") is .Some(c) {
-        if c.str("EnforcedStyle") is .Some(s) { return s == "tabs" }
+priv fn width(value: rn.config.value.Value) -> Result<i64, str> {
+    match value {
+        .Int(columns) => .Ok(columns)
+        _ => .Err("unsupported indentation width ${value.to_s()}")
     }
-    false
 }
 
-/// `/\S.*/.match(line).begin(0)` for the line holding `byte`: how many
-/// whitespace characters start it (the `with_fixed_indentation` base of
-/// the alignment cops, before adding the indentation width).
-pub fn line_indentation(src: rn.source.SourceFile, byte: u64) -> u64 {
-    let start = rn.cops.util.line_start_of(src, byte)
-    let at = start
-    while at < src.raw.len() && rn.cops.util.is_space(src.raw[at]) { at += 1 }
-    at - start
+/// `using_tabs?`.
+pub fn using_tabs(config: rn.config.config.Config) -> bool { other_cop_has(config, "Layout/IndentationStyle", "EnforcedStyle", "tabs") }
+
+/// The blanks for a cop that does not correct tabs.
+pub fn blanks(config: rn.config.config.Config) -> rn.cops.util.alignment_corrector.Blanks { if using_tabs(config) { .Tabs } else { .Spaces } }
+
+/// Whether the option of another cop, enabled or not, has this value.
+pub fn other_cop_has(config: rn.config.config.Config, cop: str, key: str, value: str) -> bool {
+    config.for_cop(cop) is .Some(options) && options.str(key) is .Some(text) && text == value
 }
 
+/// How many blanks start the line of `at` (`source_line =~ /\S/`).
+pub fn line_indentation(source: rn.source.SourceFile, at: u64) -> u64 {
+    let start = rn.cops.util.line_start_of(source, at)
+    let text = start
+    while text < source.raw.len() && rn.cops.util.is_space(source.raw[text]) { text += 1 }
+    text - start
+}
+
+/// What the items of a list are lined up with.
+@derive(Copy)
+pub enum Style {
+    FirstItem
+    /// One indentation of this width past the line the list belongs to.
+    Fixed(i64)
+}
+
+pub fn Style.from_config(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<Style, str> {
+    if options.str("EnforcedStyle") != .Some("with_fixed_indentation") { return .Ok(.FirstItem) }
+    .Ok(.Fixed(configured_indentation_width(options, config)?))
+}
+
+/// `check_alignment` for one cop over a file, with the offenses found.
+pub struct AlignmentChecker {
+    file: view rn.cops.FileContext
+    cop: view str
+    message: view str
+    shifter: rn.cops.util.alignment_corrector.Shifter
+    /// Where `processed_source.lines` ends. Upstream's `display_column` raises
+    /// for anything after it.
+    lines_end: u64
+    pub offenses: Vec<rn.offense.Offense>
+    /// The furthest end of an offense.
+    reach: u64
+}
+
+pub fn AlignmentChecker.new(file: rn.cops.FileContext, cop: str, message: str, blanks: rn.cops.util.alignment_corrector.Blanks) -> AlignmentChecker {
+    let line_count = rn.cops.util.processed_lines_len(file)
+    let lines_end = if line_count < file.source.line_count() { file.source.line_index().line_start(line_count) } else { u64.MAX }
+    AlignmentChecker { file, cop, message, shifter: rn.cops.util.alignment_corrector.Shifter.new(file, blanks), lines_end, offenses: [], reach: 0 }
+}
+
+/// Whether the list at `begin..end` cannot have an offense or an error, being
+/// on one line.
+pub fn AlignmentChecker.is_settled(checker: AlignmentChecker, begin: u64, end: u64, style: Style) -> bool {
+    if std.bytes.find_byte(checker.file.source.raw, begin, end, '\n') < end { return false }
+    match style {
+        .FirstItem => begin < checker.lines_end
+        .Fixed(_) => !rn.cops.util.begins_its_line(checker.file.source, begin)
+    }
+}
+
+/// Checks the items of the list the node at `node` has. `owner` is on the line
+/// a fixed indentation starts from.
+pub fn AlignmentChecker.check_list(mut checker: AlignmentChecker, node: u64, move items: Vec<prism.Node>, owner: u64, style: Style) needs { rn.cops.Report, std.sys.Env } {
+    if items.is_empty() { return }
+    let column: Option<i64> = match style {
+        .Fixed(width) => .Some(line_indentation(checker.file.source, owner).to_i64() + width)
+        .FirstItem => checker.display_column(node, items[0].location().start())
+    }
+    if column is .Some(column) { checker.check(node, move items, column) }
+}
+
+/// `check_alignment(items, column)` with `each_bad_alignment`, in the callback
+/// for the node at `node`.
+pub fn AlignmentChecker.check(mut checker: AlignmentChecker, node: u64, move items: Vec<prism.Node>, column: i64) needs { rn.cops.Report, std.sys.Env } {
+    for item in items {
+        let range = item.location()
+        if !rn.cops.util.begins_its_line(checker.file.source, range.start()) { continue }
+        let .Some(actual) = checker.display_column(node, range.start()) else { return }
+        if actual != column { checker.register(range.start(), range.end(), column - actual) }
+    }
+}
+
+/// `display_column`. Where upstream raises, the error is recorded for the node
+/// at `node`, whose callback ends there.
+pub fn AlignmentChecker.display_column(checker: AlignmentChecker, node: u64, at: u64) -> Option<i64> needs { rn.cops.Report, std.sys.Env } {
+    if at < checker.lines_end { return .Some(rn.cops.util.display_column(checker.file.source, at).to_i64()) }
+    let (line, column) = checker.file.source.line_index().line_col(node)
+    checker.file.cop_error(rn.cops.CopError { cop: checker.cop.to_owned(), line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `[]' for nil" })
+    .None
+}
+
+/// `register_offense`: inside an earlier offense, without a correction.
+priv fn AlignmentChecker.register(mut checker: AlignmentChecker, begin: u64, end: u64, delta: i64) {
+    let is_nested = false
+    if end <= checker.reach {
+        for earlier in checker.offenses {
+            if begin == earlier.begin && end == earlier.end { return }
+            if begin >= earlier.begin && end <= earlier.end { is_nested = true }
+        }
+    }
+    let edits = if is_nested { [] } else { checker.shifter.shift_node(begin, end, delta) }
+    let offense = rn.offense.Offense.new(checker.cop.to_owned(), checker.message.to_owned(), begin, end)
+    checker.offenses.push(rn.cops.util.alignment_corrector.corrected(move offense, checker.file.source.raw, move edits))
+    checker.reach = std.num.max(checker.reach, end)
+}
+
+// ---- OLD ----
 /// `display_column` read a line past `processed_source.lines`, where
 /// upstream raises `NoMethodError` (`nil[]`).
 @derive(Copy, Eq, Show)
