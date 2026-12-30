@@ -4,208 +4,109 @@ pub const COP_NAME: str = "Lint/SuppressedException"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintSuppressedException), notes: "0 diffs: spec corpus, 5 repos own/default config, AllowComments/AllowNil false (and non-boolean values), `rescue` ranges under both parser engines; other `ParserEngine`s go to the bridge" }
 
-pub const MSG: str = "Do not suppress exceptions."
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let engine = config.parser_engine()
+    if engine != "parser_whitequark" && engine != "parser_prism" { return .Err("unsupported ParserEngine") }
+    .Ok(.LintSuppressedException(Box.new(Configured { allow_comments: truthy(options, "AllowComments"), allow_nil: truthy(options, "AllowNil") })))
+}
 
-@derive(Copy)
-pub struct SuppressedException {
-
+priv fn truthy(options: rn.config.config.CopConfig, key: str) -> bool {
+    match options.get(key) {
+        .Some(value) => value.truthy()
+        .None => false
+    }
 }
 
 @derive(Copy)
-pub struct Settings {
+pub struct Configured {
     allow_comments: bool
     allow_nil: bool
-    whitequark: bool
 }
 
-pub fn SuppressedException.name(self_: SuppressedException) -> str from {} { COP_NAME }
-
-pub fn SuppressedException.configure(self_: SuppressedException, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let whitequark = match config.parser_engine() {
-        "parser_whitequark" => true
-        "parser_prism" => false
-        _ => return .Err("unsupported ParserEngine")
-    }
-    .Ok(rn.cops.ConfiguredCop.LintSuppressedExceptionSettings(Box.new(Settings { allow_comments: configure_truthy(cop_config, "AllowComments"), allow_nil: configure_truthy(cop_config, "AllowNil"), whitequark })))
-}
-
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    let (w, w_cx) = (Walker { cur: 0, out: [] }, WalkerCx { file, cfg: self_, src: file.source.raw, nodes })
-    for id in nodes.ids_of_any([prism.Kind.BeginNode, prism.Kind.RescueModifierNode]) {
-        w.cur = id
-        let node = nodes.node(id)
-        if node.as_begin_node() is .Some(node) {
-            let cur = node.rescue_clause()
-            while cur is .Some(rc) {
-                let kw = rc.keyword_loc().start()
-                let end = w.resbody_end(w_cx, rc, node)
-                w.on_resbody(w_cx, kw, end, body_kind(rc.statements()))
-                cur = rc.subsequent()
-            }
-        } else {
-            let node = rs.opt.unwrap(node.as_rescue_modifier_node())
-            let kw = node.keyword_loc().start()
-            let end = node.rescue_expression().location().end()
-            let nil_body = Option.Some(node.rescue_expression().as_nil_node().is_some())
-            w.on_resbody(w_cx, kw, end, nil_body)
-        }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RescueNode) {
+        let .Some(clause) = nodes.node(id).as_rescue_node() else { continue }
+        let begin = clause.keyword_loc().start()
+        if !cop.suppresses(body_of(clause)) || (cop.allow_comments && comment_until_end(file, id, begin)) { continue }
+        let end = rn.cops.lint_rescue_exception.resbody_end(file, id, clause)
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, "Do not suppress exceptions.", begin, end, .None))
     }
-    w.out
+    for id in nodes.ids_of(.RescueModifierNode) {
+        let .Some(modifier) = nodes.node(id).as_rescue_modifier_node() else { continue }
+        let begin = modifier.keyword_loc().start()
+        let value = modifier.rescue_expression()
+        if !cop.suppresses(if value.kind() == .NilNode { .Nil } else { .Code }) || (cop.allow_comments && comment_until_end(file, id, begin)) { continue }
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, "Do not suppress exceptions.", begin, value.location().end(), .None))
+    }
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
+/// What a `rescue` does with the exception.
 @derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
-    cfg: view Settings
-    src: [u8]
-    nodes: view rn.cops.nodes.NodeIndex
+enum Body {
+    Empty
+    Nil
+    Code
 }
 
-pub struct Walker {
-    /// The `begin` or `rescue` modifier being checked.
-    cur: u32
-    out: Vec<rn.offense.Offense>
+priv fn body_of(clause: prism.RescueNode) -> Body {
+    let .Some(statements) = clause.statements() else { return .Empty }
+    let body = statements.body()
+    if body.is_empty() { return .Empty }
+    if body.len() == 1 && body.at(0).kind() == .NilNode { .Nil } else { .Code }
 }
 
-/// The Parser body of a clause: `None` (no body), `Some(true)` (`nil`) or
-/// `Some(false)` (anything else).
-pub fn body_kind(stmts: Option<prism.StatementsNode>) -> Option<bool> {
-    let stmts = (match stmts { .Some(t0_) => t0_, .None => return .None })
-    let body = stmts.body()
-    match body.len() {
-        0 => .None
-        1 => .Some((match body.first() { .Some(n) => n.as_nil_node().is_some(), .None => false }))
-        _ => .Some(false)
+priv fn Configured.suppresses(cop: Configured, body: Body) -> bool {
+    match body {
+        .Empty => true
+        .Nil => !cop.allow_nil
+        .Code => false
     }
 }
 
-pub fn Walker.line(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 { rn.cops.util.line0(self__cx.file.source, byte) }
-
-/// `on_resbody` for a clause whose `rescue` is at `kw` and whose
-/// expression ends at `end`; `nil_body` as from [`body_kind`].
-pub fn Walker.on_resbody(mut self_: Walker, self__cx: WalkerCx, kw: u64, end: u64, nil_body: Option<bool>) {
-    if nil_body == Option.Some(false) { return }
-    if self__cx.cfg.allow_comments && self_.comment_between_rescue_and_end(self__cx, kw) { return }
-    if self__cx.cfg.allow_nil && nil_body == Option.Some(true) { return }
-    if self_.out.any({ o => o.begin == kw && o.end == end }) { return }
-    self_.out.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), kw, end, Option<Vec<rn.offense.Edit>>.None))
-}
-
-pub fn Walker.comment_between_rescue_and_end(self_: Walker, self__cx: WalkerCx, kw: u64) -> bool {
-    let .Some(end_line) = self_.enclosing_end_line(self__cx) else { return false }
-    let first = self_.line(self__cx, kw) + 1
-    ({
-        let o4_ = false
-        for x3_ in first..=end_line {
-            let l = x3_
-            if (({
-                let text = self__cx.file.source.line_text(l)
-                let t = rs.text.trim_start_matches_by(text, { c5_ => (c5_ == ' ' || c5_ == '\t' || c5_ == '\n' || c5_ == '\x0b' || c5_ == '\x0c' || c5_ == '\r') })
-                t.starts_with("#")
-            })) {
-                o4_ = true
-                break
-            }
-        }
-        o4_
-    })
-}
-
-/// End of the `resbody` expression of `rc`, a clause of `begin`.
-pub fn Walker.resbody_end(self_: Walker, self__cx: WalkerCx, rc: prism.RescueNode, begin: prism.BeginNode) -> u64 {
-    if (match rc.statements() { .Some(x6_) if (match x6_ { s => !s.body().is_empty() }) => Option.Some(x6_), _ => Option<prism.StatementsNode>.None }) is .Some(s) { return s.location().end() }
-    let find_start = ((match (match rc.reference() { .Some(n) => Option.Some(n.location().end()), .None => Option<u64>.None }) { .Some(x9_) => Option.Some(x9_), .None => ({
-        (match ({
-            let o8_: Option<prism.Node> = .None
-            for x7_ in rc.exceptions().iter() { o8_ = .Some(x7_) }
-            o8_
-        }) { .Some(n) => Option.Some(n.location().end()), .None => Option<u64>.None })
-    }) }) ?? rc.keyword_loc().end())
-    if self_.then_end(self__cx, rc, begin, find_start) is .Some(t) { return t }
-    find_start
-}
-
-/// End of the `then` token Parser's `rescue_body_map` gets, if any.
-pub fn Walker.then_end(self_: Walker, self__cx: WalkerCx, rc: prism.RescueNode, begin: prism.BeginNode, start: u64) -> Option<u64> {
-    let src = self__cx.src
-    if self__cx.cfg.whitequark {
-        if rc.then_keyword_loc() is .Some(t) { return .Some(t.end()) }
-        let i = start
-        loop {
-            match rs.seq.get(src, i) {
-                .Some(' ' | '\t' | '\x0b' | '\x0c' | '\r') => { i += 1 }
-                .Some('\\') if rs.seq.get(src, i + 1) == Option.Some('\n') => { i += 2 }
-                .Some('\\') if rs.seq.get(src, i + 1) == Option.Some('\r') && rs.seq.get(src, i + 2) == Option.Some('\n') => { i += 3 }
-                .Some(';') => return .Some(i + 1)
-                _ => return .None
-            }
-        }
+/// `comment_between_rescue_and_end?`: a line with only a comment after the
+/// `rescue` at `from`, up to the end of the `begin`, `def` or block around it.
+priv fn comment_until_end(file: rn.cops.FileContext, id: u32, from: u64) -> bool {
+    let .Some(end) = enclosing_end(file.nodes(), id) else { return false }
+    let raw = file.source.raw
+    let lines = file.source.line_index()
+    for line in lines.line_of(from) + 1..=lines.line_of(end) {
+        let at = lines.line_start(line)
+        while at < raw.len() && raw[at] != '\n' && rn.cops.util.is_space(raw[at]) { at += 1 }
+        if at < raw.len() && raw[at] == '#' { return true }
     }
-    let find_end = ((match (match (match (match (match rc.statements() { .Some(s) => Option.Some(s.location().start()), .None => Option<u64>.None }) { .Some(x13_) => Option.Some(x13_), .None => (match rc.subsequent() { .Some(s) => Option.Some(s.location().start()), .None => Option<u64>.None }) }) { .Some(x12_) => Option.Some(x12_), .None => (match begin.else_clause() { .Some(e) => Option.Some(e.location().start()), .None => Option<u64>.None }) }) { .Some(x11_) => Option.Some(x11_), .None => (match begin.ensure_clause() { .Some(e) => Option.Some(e.location().start()), .None => Option<u64>.None }) }) { .Some(x10_) => Option.Some(x10_), .None => (match begin.end_keyword_loc() { .Some(e) => Option.Some(e.start()), .None => Option<u64>.None }) }) ?? start + 1)
-    let end = std.num.min(find_end, src.len())
-    let i = start
-    while i < end {
-        match src[i] {
-            ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => { i += 1 }
-            ';' => return .Some(i + 1)
-            _ => return .None
+    false
+}
+
+/// A byte on the last line of `node.each_ancestor(:kwbegin, :any_def,
+/// :any_block).first`. Parser's block node starts at its call, so the call's
+/// receiver and arguments are inside it.
+priv fn enclosing_end(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u64> {
+    let above = nodes.parent_node(id)
+    while above is .Some(node) {
+        match node.kind() {
+            .BeginNode => {
+                let block = node.as_begin_node()?
+                if block.begin_keyword_loc().is_some() { return .Some(block.end_keyword_loc()?.start()) }
+            }
+            .DefNode => {
+                let def = node.as_def_node()?
+                return if def.end_keyword_loc() is .Some(keyword) { .Some(keyword.start()) } else { .Some(def.location().end() - 1) }
+            }
+            .LambdaNode => return .Some(node.as_lambda_node()?.closing_loc().start())
+            .BlockNode => return .Some(node.as_block_node()?.closing_loc().start())
+            _ => if block_given(node) is .Some(block) { return .Some(block.closing_loc().start()) }
         }
+        above = nodes.parent_node(node.index())
     }
     .None
 }
 
-/// 0-based `end` line of the innermost `kwbegin`/`def`/`block` around
-/// (or at) the node being checked: a `BeginNode` with a `begin` keyword,
-/// a `DefNode`, a `BlockNode`, a `LambdaNode`, or a call, `super` or
-/// `zsuper` with a literal block (from its receiver and arguments on).
-pub fn Walker.enclosing_end_line(self_: Walker, self__cx: WalkerCx) -> Option<u64> {
-    let n = self__cx.nodes
-    ({
-        let o15_: Option<u64> = .None
-        for x14_ in ({
-            let o23_: Vec<u32> = []
-            for x24_ in [self_.cur] { o23_.push(x24_) }
-            for x24_ in n.ancestors(self_.cur) { o23_.push(x24_) }
-            o23_
-        }) {
-            let id = x14_
-            o15_ = ({
-            let node = n.node(id)
-            match node {
-                k16_ if k16_.kind() == prism.Kind.BeginNode => {
-                    let node = rs.opt.unwrap(node.as_begin_node())
-                    (match node.begin_keyword_loc() { .Some(_) => Option.Some(({
-                        self_.line(self__cx, (match node.end_keyword_loc() { .Some(e) => e.start(), .None => node.location().end() }))
-                    })), .None => Option<u64>.None })
-                }
-                k17_ if k17_.kind() == prism.Kind.DefNode => {
-                    let node = rs.opt.unwrap(node.as_def_node())
-                    Option.Some(match node.end_keyword_loc() {
-                        .Some(e) => self_.line(self__cx, e.start())
-                        .None => self_.line(self__cx, rs.num.saturating_sub((node.location().end()), 1))
-                    })
-                }
-                k18_ if k18_.kind() == prism.Kind.CallNode => (match (match rs.opt.unwrap(node.as_call_node()).block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(b) => Option.Some(self_.block_end_line(self__cx, b)), .None => Option<u64>.None })
-                k19_ if k19_.kind() == prism.Kind.SuperNode => (match (match rs.opt.unwrap(node.as_super_node()).block() { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) { .Some(b) => Option.Some(self_.block_end_line(self__cx, b)), .None => Option<u64>.None })
-                k20_ if k20_.kind() == prism.Kind.ForwardingSuperNode => (match rs.opt.unwrap(node.as_forwarding_super_node()).block() { .Some(b) => Option.Some(self_.block_end_line(self__cx, b)), .None => Option<u64>.None })
-                k21_ if k21_.kind() == prism.Kind.BlockNode => {
-                    Option.Some(self_.block_end_line(self__cx, rs.opt.unwrap(node.as_block_node())))
-                }
-                k22_ if k22_.kind() == prism.Kind.LambdaNode => {
-                    let node = rs.opt.unwrap(node.as_lambda_node())
-                    Option.Some(self_.line(self__cx, node.closing_loc().start()))
-                }
-                _ => Option<u64>.None
-            }
-        })
-            if o15_.is_some() { break }
-        }
-        o15_
-    })
+/// The literal block of a call, `super(...)` or `super`.
+priv fn block_given(node: prism.Node) -> Option<prism.BlockNode> {
+    if node.as_call_node() is .Some(call) { return rn.shapes.literal_block(call) }
+    if node.as_super_node() is .Some(call) { return call.block()?.as_block_node() }
+    node.as_forwarding_super_node()?.block()
 }
-
-pub fn Walker.block_end_line(self_: Walker, self__cx: WalkerCx, b: prism.BlockNode) -> u64 { self_.line(self__cx, b.closing_loc().start()) }
-
-pub fn configure_truthy(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => false }) }

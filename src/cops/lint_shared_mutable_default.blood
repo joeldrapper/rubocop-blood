@@ -4,93 +4,56 @@ pub const COP_NAME: str = "Lint/SharedMutableDefault"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintSharedMutableDefault), notes: "0 diffs: spec corpus (8), 5 repos own + default config (4+4), edge-case probe (31); no config options, no autocorrect" }
 
-pub const MSG: str = "Do not create a Hash with a mutable default value as the default value can accidentally be changed."
-
-@derive(Copy)
-pub struct SharedMutableDefault {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintSharedMutableDefault(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn SharedMutableDefault.name(self_: SharedMutableDefault) -> str from {} { COP_NAME }
-
-pub fn SharedMutableDefault.configure(self_: SharedMutableDefault, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintSharedMutableDefaultCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let w = Walker { offenses: [] }
-    for (_, c) in file.nodes().calls() { w.on_send(c) }
-    w.offenses
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `(const {nil? cbase} :<name>)`.
-pub fn top_const(node: prism.Node, names: [[u8]]) -> bool {
-    if node.as_constant_read_node() is .Some(c) { return rs.seq.contains(names, c.name().as_slice()) }
-    if node.as_constant_path_node() is .Some(c) {
-        return c.parent().is_none() && (match c.name() { .Some(n) => rs.seq.contains(names, n.as_slice()), .None => false })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if !hash_with_mutable_default(call) { continue }
+        let (begin, end) = rn.shapes.send_range(call)
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, "Do not create a Hash with a mutable default value as the default value can accidentally be changed.", begin, end, .None))
     }
-    false
+    move offenses
 }
 
-/// A Parser `send` (not `csend`) of `new` on a top-level constant in `names`.
-pub fn new_on(call: prism.CallNode, names: [[u8]]) -> bool {
-    call.name().as_slice() == b"new" && (match call.call_operator_loc() { .Some(op) => op.as_slice() != b"&.", .None => true }) && (match call.receiver() { .Some(r) => top_const(r, names), .None => false })
+/// `hash_initialized_with_mutable_shared_object?`.
+priv fn hash_with_mutable_default(call: prism.CallNode) -> bool {
+    if !constructs(call, [b"Hash"]) { return false }
+    let .Some(given) = call.arguments() else { return false }
+    let arguments = given.arguments()
+    let default = arguments.at(0)
+    if !is_mutable(default) { return false }
+    let block_pass = call.block().is_some() && rn.shapes.literal_block(call).is_none()
+    if arguments.len() == 1 && !block_pass { return !is_capacity(default) }
+    arguments.len() == 2 && !block_pass && is_capacity(arguments.at(1))
 }
 
-pub fn is_hash(node: prism.Node) -> bool {
-    node.as_hash_node().is_some() || node.as_keyword_hash_node().is_some()
+/// `(send (const {nil? cbase} NAME) :new ...)` for one of `names`.
+priv fn constructs(call: prism.CallNode, names: [[u8]]) -> bool {
+    call.name().as_slice() == b"new" && !call.is_safe_navigation() && call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, names)
 }
 
 /// `{array hash (send (const {nil? cbase} {:Array :Hash}) :new)}`.
-pub fn mutable_default(node: prism.Node) -> bool {
-    if node.as_array_node().is_some() || is_hash(node) { return true }
-    (match node.as_call_node() { .Some(c) => ({
-        new_on(c, [b"Array", b"Hash"]) && c.arguments().is_none() && c.block().is_none()
-    }), .None => false })
+priv fn is_mutable(node: prism.Node) -> bool {
+    match node.kind() {
+        .ArrayNode | .HashNode | .KeywordHashNode => true
+        _ => node.as_call_node() is .Some(call) && constructs(call, [b"Array", b"Hash"]) && call.arguments().is_none() && call.block().is_none()
+    }
 }
 
-/// `(hash (pair (sym :capacity) _))`.
-pub fn capacity_keyword_argument(node: prism.Node) -> bool {
-    let elements = if node.as_hash_node() is .Some(h) { h.elements() } else if node.as_keyword_hash_node() is .Some(h) { h.elements() } else { return false }
-    if elements.len() != 1 { return false }
-    (match elements.first() { .Some(e) => ({
-        (match e.as_assoc_node() { .Some(pair) => ({
-            (match pair.key().as_symbol_node() { .Some(s) => s.unescaped() == b"capacity", .None => false })
-        }), .None => false })
-    }), .None => false })
-}
-
-pub fn Walker.on_send(mut self_: Walker, call: prism.CallNode) {
-    if !new_on(call, [b"Hash"]) { return }
-    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o1_: Vec<prism.Node> = []
-        for x0_ in a.arguments().iter() { o1_.push(x0_) }
-        o1_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    if (match call.block() { .Some(x2_) if (match x2_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x2_), _ => Option<prism.Node>.None }) is .Some(b) { args.push(b) }
-    let matched = match args {
-        s3_ if s3_.len() == 1 => {
-            let a = s3_[0]
-            mutable_default(a) && !capacity_keyword_argument(a)
-        }
-        s4_ if s4_.len() == 2 => {
-            let a = s4_[0]
-            let b = s4_[1]
-            mutable_default(a) && capacity_keyword_argument(b)
-        }
-        _ => false
+/// `capacity_keyword_argument?`: `(hash (pair (sym :capacity) _))`.
+priv fn is_capacity(node: prism.Node) -> bool {
+    let elements = if node.as_hash_node() is .Some(hash) {
+        hash.elements()
+    } else if node.as_keyword_hash_node() is .Some(hash) {
+        hash.elements()
+    } else {
+        return false
     }
-    if matched {
-        let (begin, end) = rn.shapes.send_range(call)
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
-    }
+    elements.len() == 1 && elements.at(0).as_assoc_node() is .Some(pair) && pair.key().as_symbol_node() is .Some(key) && key.unescaped() == b"capacity"
 }

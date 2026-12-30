@@ -4,63 +4,61 @@ pub const COP_NAME: str = "Lint/ReturnInVoidContext"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintReturnInVoidContext), notes: "0 diffs: spec corpus, edge cases (Ruby 2.7 and 3.4, CRLF, EUC-JP and Latin-1 method names), rails/mastodon/discourse/sinatra/rubocop-rspec (own and default config); no options" }
 
-pub const COMPARISON_OPERATORS: [[u8]; 7] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<"]
+const COMPARISON_OPERATORS: [[u8]; 7] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<"]
 
-/// Returning out of these methods' blocks only exits the block itself.
-pub const SCOPE_CHANGING_METHODS: [[u8]; 3] = [b"lambda", b"define_method", b"define_singleton_method"]
-
-@derive(Copy)
-pub struct ReturnInVoidContext {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintReturnInVoidContext(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn ReturnInVoidContext.name(self_: ReturnInVoidContext) -> str from {} { COP_NAME }
-
-pub fn ReturnInVoidContext.configure(self_: ReturnInVoidContext, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintReturnInVoidContextCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
     let offenses: Vec<rn.offense.Offense> = []
-    for (id, n) in nodes.of(prism.Kind.ReturnNode) {
-        let node = rs.opt.unwrap(n.as_return_node())
+    for id in nodes.ids_of(.ReturnNode) {
+        let .Some(node) = nodes.node(id).as_return_node() else { continue }
         if node.arguments().is_none() { continue }
-        // The innermost enclosing def, unless a scope-changing block
-        // (anywhere above, defs included) encloses the return.
-        let def = Option<prism.DefNode>.None
-        let in_new_scope = false
-        for a in nodes.ancestors(id) {
-            let an = nodes.node(a)
-            if an.as_lambda_node().is_some() || (match an.as_call_node() { .Some(c) => scope_changing(c), .None => false }) {
-                in_new_scope = true
-                break
-            }
-            if def.is_none() { def = an.as_def_node() }
-        }
-        if in_new_scope { continue }
-        let .Some(def) = def else { continue }
-        if !void_context(def) { continue }
+        let .Some(def) = void_method(nodes, id) else { continue }
         // The name as Parser's buffer has it (transcoded), not raw bytes.
-        let loc = def.name_loc()
-        let name = file.source.quote(loc.start(), loc.end())
-        let kw = node.keyword_loc()
-        offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, "Do not return a value in `${name.text}`.", kw.start(), kw.end(), Option<Vec<rn.offense.Edit>>.None).with_message_state(name.state(rn.rstring.State.FORMATTED_BINARY)))
+        let name = file.source.quote(def.name_loc().start(), def.name_loc().end())
+        let keyword = node.keyword_loc()
+        let offense = rn.shapes.offense(COP_NAME, .Warning, "Do not return a value in `${name.text}`.", keyword.start(), keyword.end(), .None)
+        offenses.push(offense.with_message_state(name.state(rn.rstring.State.FORMATTED_BINARY)))
     }
-    offenses
+    move offenses
 }
 
-pub fn scope_changing(node: prism.CallNode) -> bool {
-    (match node.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) && rs.seq.contains(SCOPE_CHANGING_METHODS, node.name().as_slice())
+/// The innermost `def` around a node, when it is `void_context?` and no
+/// block that changes the scope is around the node, even outside the `def`.
+priv fn void_method(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<prism.DefNode> {
+    let innermost: Option<prism.DefNode> = .None
+    let above = nodes.parent_node(id)
+    while above is .Some(node) {
+        match node.kind() {
+            .LambdaNode => return .None
+            .CallNode => if changes_scope(node.as_call_node()?) { return .None }
+            .DefNode => if innermost.is_none() {
+                let def = node.as_def_node()?
+                if !void_context(def) { return .None }
+                innermost = .Some(def)
+            }
+            _ => {}
+        }
+        above = nodes.parent_node(node.index())
+    }
+    innermost
 }
 
-pub fn void_context(def: prism.DefNode) -> bool {
-    let name = def.name()
-    let name = name.as_slice()
-    (def.receiver().is_none() && name == b"initialize") || (!rs.seq.contains(COMPARISON_OPERATORS, name) && name.ends_with(b"="))
+/// Returning out of these methods' blocks only leaves the block.
+priv fn changes_scope(call: prism.CallNode) -> bool {
+    let method = call.name().as_slice()
+    (method == b"lambda" || method == b"define_method" || method == b"define_singleton_method") && rn.shapes.literal_block(call).is_some()
+}
+
+/// `void_context?`: an instance's `initialize`, or an `assignment_method?`.
+priv fn void_context(def: prism.DefNode) -> bool {
+    let name = def.name().as_slice()
+    if name == b"initialize" { return def.receiver().is_none() }
+    name.ends_with(b"=") && !std.slice.any(COMPARISON_OPERATORS, { operator => operator == name })
 }

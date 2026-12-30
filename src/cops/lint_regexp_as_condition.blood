@@ -4,189 +4,67 @@ pub const COP_NAME: str = "Lint/RegexpAsCondition"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRegexpAsCondition), notes: "Verified: spec corpus, 5 repos (own + default config), edge files at Ruby 2.7 and 3.4 (CRLF, Shift_JIS, binary, UTF-8; offenses and -a/-A output), autocorrect a/A on rails/mastodon/discourse and A on specs. No config options." }
 
-pub const MSG: str = "Do not use regexp literal as a condition. The regexp literal matches `$$_` implicitly."
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct RegexpAsCondition {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRegexpAsCondition(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn RegexpAsCondition.name(self_: RegexpAsCondition) -> str from {} { COP_NAME }
-
-pub fn RegexpAsCondition.configure(self_: RegexpAsCondition, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintRegexpAsConditionCfg(Box.new(Cfg {})))
-}
-
-pub fn RegexpAsCondition.native_autocorrect(self_: RegexpAsCondition) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [], converted: Map.new(), conditionals: 0, guards: [], ignored: [] }, WalkerCx { source: file.source })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    // Only regexps are flagged.
-    if nodes.ids_of(prism.Kind.MatchLastLineNode).is_empty() && nodes.ids_of(prism.Kind.InterpolatedMatchLastLineNode).is_empty() && nodes.ids_of(prism.Kind.RegularExpressionNode).is_empty() && nodes.ids_of(prism.Kind.InterpolatedRegularExpressionNode).is_empty() { return [] }
-    // The old walk's `conditionals += n` around a node's children, undone
-    // when the walk leaves it: (end of the node's subtree, n).
-    let open: Vec<(u32, u64)> = []
-    for id in nodes.ids_of_any([prism.Kind.InNode, prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.WhileNode, prism.Kind.UntilNode, prism.Kind.CaseNode, prism.Kind.CaseMatchNode, prism.Kind.CallNode, prism.Kind.MatchLastLineNode, prism.Kind.InterpolatedMatchLastLineNode, prism.Kind.RegularExpressionNode, prism.Kind.InterpolatedRegularExpressionNode]) {
-        while rs.seq.last(open) is .Some((end, n)) && end <= id {
-            w.conditionals -= n
-            let _ = open.try_pop()
-        }
-        let node = nodes.node(id)
-        let n = match nodes.kind(id) {
-            prism.Kind.InNode => {
-                w.on_in(w_cx, rs.opt.unwrap(node.as_in_node()))
-                0
-            }
-            prism.Kind.IfNode => w.on_if(w_cx, rs.opt.unwrap(node.as_if_node()))
-            prism.Kind.UnlessNode => w.on_unless(w_cx, rs.opt.unwrap(node.as_unless_node()))
-            prism.Kind.WhileNode => w.on_while(w_cx, rs.opt.unwrap(node.as_while_node()))
-            prism.Kind.UntilNode => w.on_until(w_cx, rs.opt.unwrap(node.as_until_node()))
-            prism.Kind.CaseNode | prism.Kind.CaseMatchNode => 1
-            prism.Kind.CallNode => {
-                w.on_call(w_cx, rs.opt.unwrap(node.as_call_node()))
-                0
-            }
-            _ => {
-                w.on_regexp(w_cx, node)
-                0
-            }
-        }
-        if n > 0 {
-            w.conditionals += n
-            open.push((nodes.subtree(id).end, n))
-        }
+    let offenses: Vec<rn.offense.Offense> = []
+    // `ignore_node`: a regexp interpolated into a flagged one is left alone.
+    let flagged_to: u32 = 0
+    for id in nodes.ids_of_any([.MatchLastLineNode, .InterpolatedMatchLastLineNode, .RegularExpressionNode, .InterpolatedRegularExpressionNode]) {
+        if id < flagged_to { continue }
+        let .Some(owner) = rn.cops.lint_require_range_parentheses.condition_owner(nodes, id) else { continue }
+        if is_guard(nodes, owner.index()) || !in_conditional(nodes, id) { continue }
+        flagged_to = nodes.end(id)
+        let regexp = nodes.node(id).location()
+        let negated = owner.kind() == .CallNode && nodes.parent(id) == .Some(owner.index())
+        let edit = correction(file.source, regexp, if negated { .Some(owner.location()) } else { .None })
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, "Do not use regexp literal as a condition. The regexp literal matches `$$_` implicitly.", regexp.start(), regexp.end(), .Some([edit])))
     }
-    w.offenses
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    source: view rn.source.SourceFile
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-    /// Regexps Parser makes `match_current_line`, by range, with the range
-    /// of their parent `!` send if they have one.
-    converted: Map<(u64, u64), Option<(u64, u64)>>
-    /// `conditional?` ancestors of the current node.
-    conditionals: u64
-    /// Start offsets of IfNode/UnlessNode pattern guards.
-    guards: Vec<u64>
-    /// Ranges of flagged nodes (`ignore_node`).
-    ignored: Vec<(u64, u64)>
-}
-
-pub fn range(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
-}
-
-pub fn regexp(node: prism.Node) -> bool {
-    node.as_match_last_line_node().is_some() || node.as_interpolated_match_last_line_node().is_some() || node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some()
-}
-
-/// Parser's `check_condition`, recording the regexps it converts.
-pub fn Walker.check_condition(mut self_: Walker, self__cx: WalkerCx, cond: prism.Node, not_send: Option<(u64, u64)>) {
-    if regexp(cond) { let _ = self_.converted.insert(range(cond), not_send) } else if cond.as_parentheses_node() is .Some(p) {
-        if p.body() is .Some(body) {
-            match body.as_statements_node() {
-                .Some(s) => {
-                    let body = s.body()
-                    if body.len() == 1 {
-                        self_.check_condition(self__cx, rs.opt.unwrap(body.first()), Option<(u64, u64)>.None)
-                    }
-                }
-                .None => self_.check_condition(self__cx, body, Option<(u64, u64)>.None)
-            }
-        }
-    } else if cond.as_and_node() is .Some(a) {
-        self_.check_condition(self__cx, a.left(), Option<(u64, u64)>.None)
-        self_.check_condition(self__cx, a.right(), Option<(u64, u64)>.None)
-    } else if cond.as_or_node() is .Some(o) {
-        self_.check_condition(self__cx, o.left(), Option<(u64, u64)>.None)
-        self_.check_condition(self__cx, o.right(), Option<(u64, u64)>.None)
-    } else if cond.as_flip_flop_node() is .Some(f) {
-        if f.left() is .Some(l) { self_.check_condition(self__cx, l, Option<(u64, u64)>.None) }
-        if f.right() is .Some(r) { self_.check_condition(self__cx, r, Option<(u64, u64)>.None) }
+/// `in pattern if guard`: the pattern is an IfNode or UnlessNode, but to
+/// Parser an `if_guard` is no `if`.
+priv fn is_guard(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    match nodes.parent(id) {
+        .Some(parent) => nodes.kind(parent) == .InNode && nodes.kind(id) != .CallNode
+        .None => false
     }
 }
 
-pub fn Walker.on_regexp(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    let r = range(node)
-    let .Some(not_send) = self_.converted.get_cloned(r) else { return }
-    if self_.conditionals == 0 { return }
-    if self_.ignored.any({ p2_ =>
-        let (b, e) = p2_
-        b <= r.0 && e >= r.1
-    }) { return }
-    // `node.source` as Parser's buffer holds it (transcoded, binary
-    // kept, CRLF as LF), like the unchanged parts of the file.
-    let src: Vec<u8> = Vec.new()
-    self__cx.source.buffer_bytes(r.0, r.1, mut src)
-    let (begin, end, replacement) = match not_send {
-        .Some((b, e)) => {
-            let out = b"!(".to_vec()
-            rs.bytes.extend(mut out, src)
-            rs.bytes.extend(mut out, b" =~ $_)")
-            (b, e, out)
+/// Whether an ancestor is `conditional?`.
+priv fn in_conditional(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let above = nodes.parent_node(id)
+    while above is .Some(node) {
+        let conditional = match node.kind() {
+            .CaseNode | .CaseMatchNode => true
+            .IfNode | .UnlessNode => !is_guard(nodes, node.index())
+            // `begin ... end while` is a `while_post`.
+            .WhileNode => node.as_while_node() is .Some(statement) && !statement.is_begin_modifier()
+            .UntilNode => node.as_until_node() is .Some(statement) && !statement.is_begin_modifier()
+            _ => false
         }
-        .None => {
-            rs.bytes.extend(mut src, b" =~ $_")
-            (r.0, r.1, src)
-        }
+        if conditional { return true }
+        above = nodes.parent_node(node.index())
     }
-    let edit = rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None }
-    if !self_.offenses.any({ o => o.begin == r.0 && o.end == r.1 }) {
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), r.0, r.1, Option<Vec<rn.offense.Edit>>.Some([edit])))
-    }
-    self_.ignored.push(r)
+    false
 }
 
-pub fn Walker.is_guard(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> bool { self_.guards.contains((node.location().start())) }
-
-pub fn Walker.on_in(mut self_: Walker, self__cx: WalkerCx, node: prism.InNode) {
-    let pattern = node.pattern()
-    if pattern.as_if_node().is_some() || pattern.as_unless_node().is_some() { self_.guards.push(pattern.location().start()) }
-}
-
-/// Checks an `if`; returns how much it adds to `conditionals` while its
-/// children are visited.
-pub fn Walker.on_if(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) -> u64 {
-    if self_.is_guard(self__cx, node.as_node()) { return 0 }
-    self_.check_condition(self__cx, node.predicate(), Option<(u64, u64)>.None)
-    1
-}
-
-pub fn Walker.on_unless(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) -> u64 {
-    if self_.is_guard(self__cx, node.as_node()) { return 0 }
-    self_.check_condition(self__cx, node.predicate(), Option<(u64, u64)>.None)
-    1
-}
-
-pub fn Walker.on_while(mut self_: Walker, self__cx: WalkerCx, node: prism.WhileNode) -> u64 {
-    self_.check_condition(self__cx, node.predicate(), Option<(u64, u64)>.None)
-    (if !node.is_begin_modifier() { 1u64 } else { 0u64 })
-}
-
-pub fn Walker.on_until(mut self_: Walker, self__cx: WalkerCx, node: prism.UntilNode) -> u64 {
-    self_.check_condition(self__cx, node.predicate(), Option<(u64, u64)>.None)
-    (if !node.is_begin_modifier() { 1u64 } else { 0u64 })
-}
-
-pub fn Walker.on_call(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) {
-    // Parser's `not_op`: a prefix `!x` or `not x` (no dot, the selector
-    // before the receiver).
-    if node.name().as_slice() == b"!" && node.call_operator_loc().is_none() && node.receiver() is .Some(recv) && node.message_loc() is .Some(msg) && msg.start().to_u32() < recv.location().start().to_u32() {
-        let send = range(node.as_node())
-        let direct = (if regexp(recv) { Option.Some(send) } else { Option<(u64, u64)>.None })
-        self_.check_condition(self__cx, recv, direct)
-    }
+/// `/x/` becomes `/x/ =~ $_`, and `!/x/` becomes `!(/x/ =~ $_)`.
+priv fn correction(source: rn.source.SourceFile, regexp: prism.Location, negation: Option<prism.Location>) -> rn.offense.Edit {
+    let replaced = negation ?? regexp
+    let text: Vec<u8> = []
+    if negation.is_some() { text.push_str("!(") }
+    source.buffer_bytes(regexp.start(), regexp.end(), mut text)
+    text.push_str(" =~ $$_")
+    if negation.is_some() { text.push(')') }
+    rn.offense.Edit.replace(replaced.start(), replaced.end(), move text)
 }
