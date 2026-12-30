@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # The parts of RuboCop's configuration loading that need Ruby, for
-# rubocop-native's config resolution (src/config/helper.blood). The native
+# rubocop-blood's config resolution (src/config/helper.blood). The native
 # side starts this only when a configuration needs it: ERB with Ruby code in
 # it, `inherit_gem`, `require`, `plugins` (or `--require`/`--plugin`).
 #
@@ -29,7 +29,7 @@ require 'json'
 require 'stringio'
 require 'rubocop'
 
-module RuboCopNativeConfigHelper
+module RuboCopBloodConfigHelper
   module_function
 
   def encode(value)
@@ -273,8 +273,8 @@ end
 
 if ARGV.first == '--registry'
   RuboCop::Cop::Registry.global.send(:load_all_lazy_cops)
-  PROTO_OUT.write(JSON.pretty_generate(RuboCopNativeConfigHelper.registry))
+  PROTO_OUT.write(JSON.pretty_generate(RuboCopBloodConfigHelper.registry))
   PROTO_OUT.write("\n")
 else
-  RuboCopNativeConfigHelper.serve
+  RuboCopBloodConfigHelper.serve
 end

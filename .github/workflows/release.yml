@@ -1,0 +1,69 @@
+name: Release
+
+# Builds the gem for each platform and tries it. For a version tag, it then
+# publishes them to RubyGems (trusted publishing: no API key is stored).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gem:
+    strategy:
+      matrix:
+        include:
+          - { platform: arm64-darwin, runner: macos-15 }
+          - { platform: x86_64-darwin, runner: macos-15 }
+          - { platform: aarch64-linux, runner: ubuntu-24.04-arm }
+          - { platform: x86_64-linux, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        uses: ./.github/actions/setup-blood
+      - name: Install lld and musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0'
+      - name: Build
+        run: ruby script/build_gem.rb ${{ matrix.platform }}
+      # The Apple silicon runner can't install the gem for Intel Macs.
+      - name: Try it
+        if: matrix.platform != 'x86_64-darwin'
+        run: |
+          gem install --no-document pkg/*.gem
+          cd "$(mktemp -d)"
+          printf '# frozen_string_literal: true\n\nputs 1\n' > a.rb
+          rubocop-blood
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: pkg/*.gem
+
+  publish:
+    needs: gem
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0'
+      - uses: actions/download-artifact@v4
+        with:
+          path: pkg
+          merge-multiple: true
+      - name: The tag is the gem's version
+        run: test "$GITHUB_REF_NAME" = "v$(ruby -r ./lib/rubocop/blood/version -e 'print RuboCop::Blood::VERSION')"
+      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+      - name: Publish
+        run: for gem in pkg/*.gem; do gem push "$gem"; done

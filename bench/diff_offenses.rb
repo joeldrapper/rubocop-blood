@@ -4,7 +4,7 @@
 #
 #   ruby bench/diff_offenses.rb EXPECTED.json ACTUAL.json [--cop NAME] [--root DIR] [--show N]
 #
-# EXPECTED is usually upstream rubocop, ACTUAL rubocop-native. Paths are
+# EXPECTED is usually upstream rubocop, ACTUAL rubocop-blood. Paths are
 # resolved against --root (default: cwd) so relative and absolute paths
 # compare equal. Compared fields: cop_name, severity, message, correctable,
 # and the whole location hash. With --cop, only that cop's offenses count.

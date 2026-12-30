@@ -2,8 +2,8 @@
 # Cold-run wall time of upstream rubocop on each benchmark corpus repo with
 # default config: parallel (as `rubocop` runs by default), empty cache dir.
 #   bench/bench_cold.sh [runs]     (default 3; prints median per repo)
-# NATIVE=target/release/rubocop-native times rubocop-native instead (its
-# RUBOCOP_NATIVE_STATS line goes to stderr; BRIDGE_ONLY=1 for every cop
+# NATIVE=target/release/rubocop-blood times rubocop-blood instead (its
+# RUBOCOP_BLOOD_STATS line goes to stderr; BRIDGE_ONLY=1 for every cop
 # through the bridge).
 # Run on an otherwise idle machine. Corpus: bench/prepare_corpus.sh.
 set -euo pipefail
@@ -12,8 +12,8 @@ RUNS=${1:-3}
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -n "${NATIVE:-}" ]; then
   RUBOCOP=("$(cd "$(dirname "$NATIVE")" && pwd)/$(basename "$NATIVE")")
-  export RUBOCOP_NATIVE_STATS=1
-  [ "${BRIDGE_ONLY:-}" = 1 ] && export RUBOCOP_NATIVE_BRIDGE_ONLY=1
+  export RUBOCOP_BLOOD_STATS=1
+  [ "${BRIDGE_ONLY:-}" = 1 ] && export RUBOCOP_BLOOD_BRIDGE_ONLY=1
 else
   RUBOCOP=(rubocop)
 fi

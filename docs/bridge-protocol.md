@@ -16,7 +16,7 @@ v7 sends a corrector replacement that is not a String with its class
 (see [Autocorrect](#autocorrect)).
 v8 added the `inspect` and `parse` requests' `path_bytes`.
 
-Cops that rubocop-native does not implement run in RuboCop itself, in a pool of
+Cops that rubocop-blood does not implement run in RuboCop itself, in a pool of
 long-lived Ruby worker processes (`ruby ruby/worker.rb`). The native process
 talks to each worker over the worker's stdin and stdout. Workers start lazily,
 only once a file needs a non-native cop, and live for the whole run.
@@ -81,7 +81,7 @@ per worker, never per file.
 `evict` (optional) lists config ids the worker drops, with their cop sets,
 before registering this one: `{"op":"config","seq":9,"config":40,"evict":[7],"len":...}`.
 The client keeps each worker to its most recently used configs
-(`RUBOCOP_NATIVE_WORKER_CONFIGS`, default 32), and registers an evicted
+(`RUBOCOP_BLOOD_WORKER_CONFIGS`, default 32), and registers an evicted
 config again if it needs it later.
 
 #### Config document
@@ -91,7 +91,7 @@ resolution will produce the same shape.
 
 ```json
 {
-  "rubocop_native_config": 0,
+  "rubocop_blood_config": 0,
   "rubocop_version": "1.92.3",
   "dir": "/path/to/project",
   "loaded_path": "/…/rubocop-1.92.3/config/default.yml",
