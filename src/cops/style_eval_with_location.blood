@@ -2,250 +2,178 @@ namespace rn.cops.style_eval_with_location
 
 pub const COP_NAME: str = "Style/EvalWithLocation"
 
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleEvalWithLocation), notes: "0 diffs on the spec corpus, 5 repos (src + default), difftest -a/-A (rails, mastodon, discourse, rubocop specs) and an ISO-8859-1 fixture at Ruby 2.7 and 3.4; block-pass arguments count as Parser arguments, as upstream; `__LINE__` is an `int` whose value is its line, so `(int %2)` in `line_with_offset?` matches it (`__LINE__ + __LINE__` on line 1 with a heredoc body on line 2 is accepted)" }
-
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct EvalWithLocation {
-
-}
 
 pub const MSG_EVAL: str = "Pass a binding, `__FILE__`, and `__LINE__` to `eval`."
 
-pub fn EvalWithLocation.name(self_: EvalWithLocation) -> str from {} { COP_NAME }
+pub const AUTOCORRECTS: bool = true
 
-pub fn EvalWithLocation.configure(self_: EvalWithLocation, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // The cop reads no parameters; `Severity` and `AutoCorrect` are
-    // applied by the runner.
-    .Ok(rn.cops.ConfiguredCop.StyleEvalWithLocation(Box.new(Configured { fold_signed_numeric: config.parser_engine() == "parser_whitequark" })))
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleEvalWithLocation(Box.new(Configured { fold: config.parser_engine() == "parser_whitequark" })))
 }
-
-pub fn EvalWithLocation.native_autocorrect(self_: EvalWithLocation) -> bool { true }
 
 @derive(Copy)
 pub struct Configured {
     /// parser_whitequark lexes `- 1` as one literal (`(int -1)`); Prism's
     /// translation keeps the `-@` send.
-    fold_signed_numeric: bool
+    fold: bool
 }
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.source, file.nodes(), self_.fold_signed_numeric) }
-
-/// Runs the cop over one parsed file.
-pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, fold: bool) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { fold, offenses: [] }, CheckerCx { source })
-    for (_, call) in nodes.calls() { v.on_send(v_cx, call) }
-    v.offenses
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
+/// The offenses of one file.
+struct Check {
     source: view rn.source.SourceFile
-}
-
-pub struct Checker {
     fold: bool
     offenses: Vec<rn.offense.Offense>
 }
 
-/// `special_file_keyword?`: a `str` whose source is `__FILE__`.
-pub fn is_file_keyword(node: prism.Node) -> bool { node.as_source_file_node().is_some() }
-
-/// `special_line_keyword?`: an `int` whose source is `__LINE__`.
-pub fn is_line_keyword(node: prism.Node) -> bool { node.as_source_line_node().is_some() }
-
-/// `str_type?` or `dstr_type?`.
-pub fn is_str_or_dstr(node: prism.Node) -> bool {
-    node.as_string_node().is_some() || node.as_interpolated_string_node().is_some() || node.as_source_file_node().is_some()
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let check = Check { source: file.source, fold: cop.fold, offenses: [] }
+    for (_, call) in file.nodes().calls() { check.on_send(call) }
+    move check.offenses
 }
 
-/// `variable?`: `lvar`, `ivar`, `cvar` or `gvar`.
-pub fn is_variable(node: prism.Node) -> bool {
-    node.as_local_variable_read_node().is_some() || node.as_it_local_variable_read_node().is_some() || node.as_instance_variable_read_node().is_some() || node.as_class_variable_read_node().is_some() || node.as_global_variable_read_node().is_some()
-}
-
-/// The call when the node is a Parser `send`.
-pub fn as_send(node: prism.Node, fold: bool) -> Option<prism.CallNode> {
-    let call = (match node.as_call_node() { .Some(t0_) => t0_, .None => return .None })
-    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() || (fold && rn.cops.util.parser_eq.signed_numeric(call).is_some()) { return .None }
-    .Some(call)
-}
-
-/// The value of a Parser `int` node (`1`, `-1`, `- 1`, and `__LINE__`,
-/// whose value is its line), when it fits.
-pub fn int_value(source: rn.source.SourceFile, node: prism.Node, fold: bool) -> Option<i64> {
-    if node.as_source_line_node().is_some() {
-        let line = source.line_index().line_of(node.location().start())
-        return .Some(line.to_i64() + 1)
-    }
-    let (int, negate) = match node.as_call_node() {
-        .Some(call) if fold => {
-            let lit = (match rn.cops.util.parser_eq.signed_numeric(call) { .Some(t1_) => t1_, .None => return .None })
-            ((match lit.as_integer_node() { .Some(t2_) => t2_, .None => return .None }), call.name().as_slice() == b"-@")
-        }
-        _ => ((match node.as_integer_node() { .Some(t3_) => t3_, .None => return .None }), false)
-    }
-    let value = int.value()
-    let (neg, digits) = value.to_u32_digits()
-    // A magnitude past `i64` never equals a line number.
-    if digits.len() > 2 { return .None }
-    let v: u64 = 0
-    for i in 0..digits.len() { v = (v << 32) | digits[digits.len() - 1 - i].to_u64() }
-    if v > std.i64.MAX.to_u64() { return .None }
-    let v = v.to_i64()
-    .Some(if neg != negate { -v } else { v })
-}
-
-/// `line_with_offset?(node, sign, num)`.
-pub fn line_with_offset(source: rn.source.SourceFile, node: prism.Node, sign: [u8], num: i64, fold: bool) -> bool {
-    let .Some(call) = as_send(node, fold) else { return false }
-    if call.name().as_slice() != sign || call.block().is_some() { return false }
-    let (.Some(recv), .Some(args)) = (call.receiver(), call.arguments()) else { return false }
-    let args: Vec<prism.Node> = ({
-        let o7_: Vec<prism.Node> = []
-        for x6_ in args.arguments().iter() { o7_.push(x6_) }
-        o7_
-    })
-    if args.len() != 1 { return false }
-    (is_line_keyword(recv) && int_value(source, args[0], fold) == Option.Some(num)) || (int_value(source, recv, fold) == Option.Some(num) && is_line_keyword(args[0]))
-}
-
-/// `heredoc?`: an opening `<<...`.
-pub fn heredoc_body_start(node: prism.Node) -> Option<u64> {
-    if node.as_string_node() is .Some(s) {
-        return (if heredoc_body_start_opens(s.opening_loc()) { Option.Some(s.content_loc().start()) } else { Option<u64>.None })
-    }
-    if node.as_interpolated_string_node() is .Some(d) {
-        if !heredoc_body_start_opens(d.opening_loc()) { return .None }
-        return .Some(match d.parts().first() { .Some(p) => p.location().start(), .None => (match d.closing_loc() { .Some(t8_) => t8_, .None => return .None }).start() })
-    }
-    .None
-}
-
-pub fn range(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
-}
-
-/// `expected_line(sign, line_diff)`.
-pub fn expected_line(sign: str, line_diff: i64) -> str {
-    if line_diff == 0 { "__LINE__" } else { "__LINE__ ${sign} ${line_diff.abs()}" }
-}
-
-pub fn Checker.line_of(self_: Checker, self__cx: CheckerCx, byte: u64) -> i64 { self__cx.source.line_index().line_of(byte).to_i64() }
-
-/// `string_first_line(str_node)`.
-pub fn Checker.string_first_line(self_: Checker, self__cx: CheckerCx, code: prism.Node) -> i64 {
-    match heredoc_body_start(code) {
-        .Some(start) => self_.line_of(self__cx, start)
-        .None => self_.line_of(self__cx, code.location().start())
-    }
-}
-
-/// `line_difference(line_node, code)`.
-pub fn Checker.line_difference(self_: Checker, self__cx: CheckerCx, line_node: prism.Node, code: prism.Node) -> i64 {
-    self_.string_first_line(self__cx, code) - self_.line_of(self__cx, line_node.location().start())
-}
-
-pub fn Checker.push(mut self_: Checker, self__cx: CheckerCx, move offense: rn.offense.Offense) {
-    // `current_offense_locations`: one offense per range.
-    if self_.offenses.any({ o => o.begin == offense.begin && o.end == offense.end }) { return }
-    self_.offenses.push(move offense)
-}
-
-/// Adds the offense for `node`, whose message `format` built with
-/// `quote`.
-pub fn Checker.replace_offense(mut self_: Checker, self__cx: CheckerCx, move message: str, quote: rn.source.Quote, node: prism.Node, replacement: str) {
-    let (b, e) = range(node)
-    self_.push(self__cx, rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, b, e, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: b, end: e, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })])).with_message_state(quote.state(rn.rstring.State.FORMATTED_BINARY)))
-}
-
-pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
-    let name = node.name()
-    let name = name.as_slice()
-    if node.is_safe_navigation() || !match name {
-        k11_ if (k11_ == b"eval" || k11_ == b"class_eval" || k11_ == b"module_eval" || k11_ == b"instance_eval") => true
-        _ => false
-    } { return }
+priv fn Check.on_send(mut check: Check, call: prism.CallNode) {
+    let name = call.name().as_slice()
     let is_eval = name == b"eval"
-    if is_eval && (match node.receiver() { .Some(r) => !rn.shapes.is_global_const(r, [b"Kernel"]), .None => false }) { return }
-    let args = rn.cops.util.parser_eq.parser_args(node.arguments(), node.block())
-    let .Some(code) = rs.seq.first(args) else { return }
-    if !is_str_or_dstr(code) { return }
-    let method_name = std.text.from_utf8_lossy(name).clone()
-    self_.check_location(self__cx, node, method_name, is_eval, args, code)
+    if !is_eval && name != b"class_eval" && name != b"module_eval" && name != b"instance_eval" { return }
+    if call.is_safe_navigation() { return }
+    if is_eval && call.receiver() is .Some(receiver) && !rn.shapes.is_global_const(receiver, [b"Kernel"]) { return }
+    let arguments = rn.cops.bundler_gem_comment.gem_declaration.parser_arguments(call)
+    if arguments.is_empty() { return }
+    let code = arguments[0]
+    if code.kind() != .StringNode && code.kind() != .InterpolatedStringNode && code.kind() != .SourceFileNode { return }
+    let method = std.text.from_utf8_lossy(name).clone()
+    let base: u64 = if is_eval { 2 } else { 1 }
+    let last = arguments[arguments.len() - 1]
+    if arguments.len() > base + 1 {
+        check.check_file(method, arguments[base])
+        check.check_line(method, last, code)
+    } else if arguments.len() == base + 1 {
+        check.check_file(method, arguments[base])
+        let missing = check.missing_line(last, code)
+        check.register(call, method, is_eval, .Some((last, missing)))
+    } else if is_eval && arguments.len() < 2 {
+        check.register(call, method, is_eval, .None)
+    } else {
+        let missing = "__FILE__, ${check.missing_line(last, code)}"
+        check.register(call, method, is_eval, .Some((last, missing)))
+    }
 }
 
-pub fn Checker.check_location(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode, method_name: str, is_eval: bool, args: [prism.Node], code: prism.Node) {
-    let base = if is_eval { 2 } else { 1 }
-    let file = rs.seq.get(args, base)
-    let line = rs.seq.get(args, base + 1)
-    let last = rs.opt.unwrap(rs.seq.last(args))
-    if line.is_some() {
-        self_.check_file(self__cx, method_name, rs.opt.unwrap(file))
-        self_.check_line(self__cx, method_name, last, code)
-    } else if file is .Some(file) {
-        self_.check_file(self__cx, method_name, file)
-        let line_str = self_.missing_line(self__cx, last, code)
-        self_.register_offense(self__cx, node, method_name, is_eval, Option.Some((last, line_str)))
-    } else if is_eval && args.len() < 2 {
-        self_.register_offense(self__cx, node, method_name, is_eval, Option<(prism.Node, str)>.None)
-    } else {
-        let line_str = "__FILE__, ${self_.missing_line(self__cx, last, code)}"
-        self_.register_offense(self__cx, node, method_name, is_eval, Option.Some((last, line_str)))
-    }
+/// `current_offense_locations`: one offense per range.
+priv fn Check.push(mut check: Check, move offense: rn.offense.Offense) {
+    if check.offenses.any({ other => other.begin == offense.begin && other.end == offense.end }) { return }
+    check.offenses.push(move offense)
 }
 
 /// `register_offense`, with the `insert_after` correction's text.
-pub fn Checker.register_offense(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode, method_name: str, is_eval: bool, move insert: Option<(prism.Node, str)>) {
-    let message = if is_eval { MSG_EVAL.clone() } else { "Pass `__FILE__` and `__LINE__` to `${method_name}`." }
-    let (b, e) = rn.shapes.send_range(node)
-    let corrector = (match insert { .Some((last, text)) => Option.Some(({
+priv fn Check.register(mut check: Check, call: prism.CallNode, method: str, is_eval: bool, move insert: Option<(prism.Node, str)>) {
+    let message = if is_eval { MSG_EVAL.clone() } else { "Pass `__FILE__` and `__LINE__` to `${method}`." }
+    let (begin, end) = rn.shapes.send_range(call)
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+    if insert is .Some((last, text)) {
         let at = last.location().end()
-        let c = rn.corrector.Corrector.new(self__cx.source.raw.len())
-        rs.res.unwrap(c.insert_after(at, at, ", ${text}"))
-        c
-    })), .None => Option<rn.corrector.Corrector>.None })
-    self_.push(self__cx, rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: b, end: e, correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
+        let corrector = rn.corrector.Corrector.new(check.source.raw.len())
+        let _ = corrector.insert_after(at, at, ", ${text}")
+        offense = offense.corrected_with(move corrector)
+    }
+    check.push(move offense)
 }
 
-pub fn Checker.check_file(mut self_: Checker, self__cx: CheckerCx, method_name: str, file_node: prism.Node) {
-    if is_file_keyword(file_node) { return }
-    let (b, e) = range(file_node)
-    let quote = self__cx.source.quote(b, e)
-    let message = "Incorrect file for `${method_name}`; use `__FILE__` instead of `${quote.text}`."
-    self_.replace_offense(self__cx, move message, quote, file_node, "__FILE__")
+/// An offense replacing `node`, whose message quotes it through `quote`.
+priv fn Check.replace(mut check: Check, move message: str, quote: rn.source.Quote, node: prism.Node, replacement: str) {
+    let (begin, end) = (node.location().start(), node.location().end())
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end)
+    offense = offense.with_message_state(quote.state(rn.rstring.State.FORMATTED_BINARY))
+    check.push(offense.corrected_by([rn.offense.Edit.replace(begin, end, std.bytes.of_str(replacement))]))
 }
 
-pub fn Checker.check_line(mut self_: Checker, self__cx: CheckerCx, method_name: str, line_node: prism.Node, code: prism.Node) {
-    if is_variable(line_node) { return }
-    if as_send(line_node, self_.fold) is .Some(call) && call.name().as_slice() != b"+" { return }
-    let line_diff = self_.line_difference(self__cx, line_node, code)
-    if line_diff == 0 {
-        if is_line_keyword(line_node) { return }
-        self_.add_offense_for_incorrect_line(self__cx, method_name, line_node, "", 0)
-    } else {
-        let sign = if line_diff > 0 { "+" } else { "-" }
-        if line_with_offset(self__cx.source, line_node, sign, line_diff.abs(), self_.fold) { return }
-        self_.add_offense_for_incorrect_line(self__cx, method_name, line_node, sign, line_diff)
+priv fn Check.check_file(mut check: Check, method: str, node: prism.Node) {
+    // `special_file_keyword?`
+    if node.kind() == .SourceFileNode { return }
+    let quote = check.source.quote(node.location().start(), node.location().end())
+    let message = "Incorrect file for `${method}`; use `__FILE__` instead of `${quote.text}`."
+    check.replace(move message, quote, node, "__FILE__")
+}
+
+priv fn Check.check_line(mut check: Check, method: str, node: prism.Node, code: prism.Node) {
+    if is_variable(node) { return }
+    if check.as_send(node) is .Some(call) && call.name().as_slice() != b"+" { return }
+    let difference = check.line_difference(node, code)
+    if difference == 0 {
+        // `special_line_keyword?`
+        if node.kind() == .SourceLineNode { return }
+    } else if check.is_line_with_offset(node, if difference > 0 { b"+" } else { b"-" }, difference.abs()) {
+        return
+    }
+    let expected = expected_line(difference)
+    let quote = check.source.quote(node.location().start(), node.location().end())
+    let message = "Incorrect line number for `${method}`; use `${expected}` instead of `${quote.text}`."
+    check.replace(move message, quote, node, expected)
+}
+
+/// `variable?`: `lvar`, `ivar`, `cvar` or `gvar`.
+priv fn is_variable(node: prism.Node) -> bool {
+    match node.kind() {
+        .LocalVariableReadNode | .ItLocalVariableReadNode | .InstanceVariableReadNode => true
+        .ClassVariableReadNode | .GlobalVariableReadNode => true
+        _ => false
     }
 }
 
-pub fn Checker.add_offense_for_incorrect_line(mut self_: Checker, self__cx: CheckerCx, method_name: str, line_node: prism.Node, sign: str, line_diff: i64) {
-    let expected = expected_line(sign, line_diff)
-    let (b, e) = range(line_node)
-    let quote = self__cx.source.quote(b, e)
-    let message = "Incorrect line number for `${method_name}`; use `${expected}` instead of `${quote.text}`."
-    self_.replace_offense(self__cx, move message, quote, line_node, expected)
+/// The call when the node is a Parser `send`.
+priv fn Check.as_send(check: Check, node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if call.is_safe_navigation() || rn.shapes.literal_block(call).is_some() { return .None }
+    if check.fold && rn.cops.util.parser_eq.signed_numeric(call).is_some() { return .None }
+    .Some(call)
 }
 
-/// `missing_line(node, code)`.
-pub fn Checker.missing_line(self_: Checker, self__cx: CheckerCx, last: prism.Node, code: prism.Node) -> str {
-    let line_diff = self_.line_difference(self__cx, last, code)
-    let sign = if line_diff > 0 { "+" } else { "-" }
-    expected_line(sign, line_diff)
+/// The value of a Parser `int` node; `__LINE__`'s is its line.
+priv fn Check.int_value(check: Check, node: prism.Node) -> Option<i64> {
+    if node.kind() == .SourceLineNode { return .Some(check.line_of(node.location().start())) }
+    rn.cops.util.parser_int.small(node, check.fold)
 }
 
-pub fn heredoc_body_start_opens(o: Option<prism.Location>) -> bool { (match o { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false }) }
+/// `line_with_offset?(node, sign, num)`
+priv fn Check.is_line_with_offset(check: Check, node: prism.Node, sign: [u8], offset: i64) -> bool {
+    let .Some(call) = check.as_send(node) else { return false }
+    if call.name().as_slice() != sign || call.block().is_some() { return false }
+    let (.Some(receiver), .Some(arguments)) = (call.receiver(), call.arguments()) else { return false }
+    if arguments.arguments().len() != 1 { return false }
+    let argument = arguments.arguments().at(0)
+    (receiver.kind() == .SourceLineNode && check.int_value(argument) is .Some(value) && value == offset) ||
+        (argument.kind() == .SourceLineNode && check.int_value(receiver) is .Some(value) && value == offset)
+}
+
+priv fn Check.line_of(check: Check, byte: u64) -> i64 { check.source.line_index().line_of(byte).to_i64() + 1 }
+
+/// `string_first_line`: of a heredoc, the first line of its body.
+priv fn first_line_start(code: prism.Node) -> u64 {
+    if code.as_string_node() is .Some(string) && opens_heredoc(string.opening_loc()) { return string.content_loc().start() }
+    if code.as_interpolated_string_node() is .Some(string) && opens_heredoc(string.opening_loc()) {
+        if string.parts().first() is .Some(part) { return part.location().start() }
+        if string.closing_loc() is .Some(closing) { return closing.start() }
+    }
+    code.location().start()
+}
+
+priv fn opens_heredoc(opening: Option<prism.Location>) -> bool {
+    opening is .Some(opening) && std.bytes.starts_with(opening.as_slice(), b"<<")
+}
+
+/// `line_difference(line_node, code)`
+priv fn Check.line_difference(check: Check, node: prism.Node, code: prism.Node) -> i64 {
+    check.line_of(first_line_start(code)) - check.line_of(node.location().start())
+}
+
+/// `missing_line(node, code)`
+priv fn Check.missing_line(check: Check, last: prism.Node, code: prism.Node) -> str {
+    expected_line(check.line_difference(last, code))
+}
+
+priv fn expected_line(difference: i64) -> str {
+    if difference == 0 { return "__LINE__" }
+    let sign = if difference > 0 { "+" } else { "-" }
+    "__LINE__ ${sign} ${difference.abs()}"
+}
