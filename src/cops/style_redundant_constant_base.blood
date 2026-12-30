@@ -4,72 +4,54 @@ pub const COP_NAME: str = "Style/RedundantConstantBase"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantConstantBase), notes: "0 diffs: copdiff (spec+default+src, 1146 offenses), difftest repos+specs, -a/-A on repos and minicorpus; scratch configs: Enabled: true without --only, TargetRubyVersion 2.7/3.3/3.4, parser_prism vs parser_whitequark, Lint/ConstantResolution true/pending/false, UseProjectIndex (no rubydex: no-op), AutoCorrect: false; edge file with heredoc, CRLF, multibyte, &., numblock/itblock, pattern pins, casgn/masgn/for/rescue targets, superclass and sclass nesting." }
 
-pub const MSG: str = "Remove redundant `::`."
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `Lint/ConstantResolution` asks for the very `::` this cop removes.
+    let wants_base = config.for_cop_owned("Lint/ConstantResolution").enabled().truthy()
+    .Ok(.StyleRedundantConstantBase(Box.new(Configured { wants_base })))
+}
 
 @derive(Copy)
-pub struct RedundantConstantBase {
-
+pub struct Configured {
+    wants_base: bool
 }
 
-pub fn RedundantConstantBase.name(self_: RedundantConstantBase) -> str from {} { COP_NAME }
-
-pub fn RedundantConstantBase.configure(self_: RedundantConstantBase, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let disabled = config.for_cop_owned("Lint/ConstantResolution").enabled().truthy()
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantConstantBaseCfg(Box.new(Cfg { disabled })))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    if cop.wants_base { return [] }
+    [offense(delimiter) for delimiter in check(file.nodes())]
 }
 
-pub fn RedundantConstantBase.native_autocorrect(self_: RedundantConstantBase) -> bool { true }
-
-@derive(Copy)
-pub struct Cfg {
-    disabled: bool
+priv fn offense(delimiter: prism.Location) -> rn.offense.Offense {
+    let (begin, end) = (delimiter.start(), delimiter.end())
+    rn.offense.Offense.new(COP_NAME, "Remove redundant `::`.", begin, end).corrected_by([rn.offense.Edit.remove(begin, end)])
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    if self_.disabled { return [] }
-    scan(file.nodes())
-}
-
-/// Every offense of the file, in walk order.
-pub fn scan(nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
-    let offenses: Vec<rn.offense.Offense> = []
-    for id in nodes.ids_of_any([prism.Kind.ConstantPathNode, prism.Kind.ConstantPathTargetNode]) {
-        let node = nodes.node(id)
-        let delimiter = if node.as_constant_path_node() is .Some(n) {
-            if n.parent().is_some() { continue }
-            n.delimiter_loc()
-        } else {
-            let n = rs.opt.unwrap(node.as_constant_path_target_node())
-            if n.parent().is_some() { continue }
-            n.delimiter_loc()
-        }
-        if !nested(nodes, id) { offenses.push(cbase(delimiter)) }
+/// The `::` of every redundant `cbase`.
+priv fn check(nodes: rn.cops.nodes.NodeIndex) -> Vec<prism.Location> {
+    let delimiters: Vec<prism.Location> = []
+    for id in nodes.ids_of_any([.ConstantPathNode, .ConstantPathTargetNode]) {
+        if base(nodes.node(id)) is .Some(delimiter) && !is_nested(nodes, id) { delimiters.push(delimiter) }
     }
-    offenses
+    move delimiters
 }
 
-/// Whether `id` has a `class`/`module` ancestor that counts for
-/// `module_nesting_ancestors_of`: any module, or a class unless `id` is in
-/// its superclass.
-pub fn nested(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+/// The `::` of `::Name`.
+priv fn base(node: prism.Node) -> Option<prism.Location> {
+    if node.as_constant_path_node() is .Some(path) { return if path.parent().is_none() { .Some(path.delimiter_loc()) } else { .None } }
+    let path = node.as_constant_path_target_node()?
+    if path.parent().is_none() { .Some(path.delimiter_loc()) } else { .None }
+}
+
+/// Whether `module_nesting_ancestors_of` finds any: a module, or a class unless
+/// the node is in its superclass.
+priv fn is_nested(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
     let child = id
-    for a in nodes.ancestors(id) {
-        let n = nodes.node(a)
-        if n.as_module_node().is_some() { return true }
-        if n.as_class_node() is .Some(c) {
-            // A class's children (name, superclass, body) don't overlap.
-            let l = nodes.node(child).location()
-            let in_superclass = (match c.superclass() { .Some(s) => ({
-                s.location().start().to_u32() == l.start().to_u32() && s.location().end().to_u32() == l.end().to_u32()
-            }), .None => false })
-            if !in_superclass { return true }
-        }
-        child = a
+    while nodes.parent(child) is .Some(parent) {
+        let node = nodes.node(parent)
+        if node.kind() == .ModuleNode { return true }
+        if node.as_class_node() is .Some(class) && !(class.superclass() is .Some(superclass) && superclass.index() == child) { return true }
+        child = parent
     }
     false
-}
-
-pub fn cbase(delimiter: prism.Location) -> rn.offense.Offense {
-    let (b, e) = (delimiter.start(), delimiter.end())
-    rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), b, e, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin: b, end: e, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })]))
 }
