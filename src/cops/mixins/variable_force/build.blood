@@ -1,0 +1,887 @@
+/// Builds the Parser-shaped tree (tree.blood) from Prism's.
+namespace rn.cops.mixins.variable_force
+
+struct Builder {
+    nodes: Vec<Node>
+    src: [u8]
+    /// `Config#it_block`: `it` blocks are `itblock`s and `it` an `lvar`, as in
+    /// Prism's translation for Ruby 3.4 and later. That translation also
+    /// differs from the Parser gem in a few shapes and ranges.
+    it_blocks: bool
+    /// Inside a pattern, whose variables are `match_var`s.
+    in_pattern: bool = false
+}
+
+/// The tree of `parse`. Its literals compare as in a UTF-8 file under
+/// parser_prism; [Tree.for_file] has them follow the file.
+pub fn Tree.new(parse: view prism.Tree, it_blocks: bool) -> Tree {
+    let expected = parse.records.len()
+    let builder = Builder { nodes: Vec.with_capacity(expected + expected / 4 + 8), src: parse.source(), it_blocks }
+    builder.nodes.push(Node { kind: .Other, modifier: false, span: Span { begin: 0, end: 0 }, prism: 0, parent: 0, slot: 0 })
+    if parse.node().as_program_node() is .Some(program) { builder.add(0, program.statements().as_node()) }
+    link(mut builder.nodes)
+    Tree { nodes: move builder.nodes, prism: .Some(parse), literals: rn.cops.util.parser_eq.ParserEq.plain(parse.source()) }
+}
+
+priv fn Span.of(location: prism.Location) -> Span { Span { begin: location.from, end: location.from + location.len } }
+
+priv fn Span.maybe(location: Option<prism.Location>) -> Span {
+    match location {
+        .Some(location) => Span.of(location)
+        .None => NOWHERE
+    }
+}
+
+// ---- nodes and slots ----
+
+/// Adds a node in the next slot of `parent`.
+priv fn Builder.push(mut b: Builder, kind: Kind, parent: u64, span: Span, prism: u32) -> u64 {
+    let id = b.nodes.len()
+    let slot = b.nodes[parent].slots
+    b.nodes[parent].slots = slot + 1
+    b.nodes.push(Node { kind, modifier: false, span, prism, parent: parent.to_u32(), slot })
+    id
+}
+
+/// A node that mirrors `node`, range and all.
+priv fn Builder.mirror(mut b: Builder, kind: Kind, parent: u64, node: prism.Node) -> u64 {
+    b.push(kind, parent, Span.of(node.location()), node.id)
+}
+
+/// A node only Parser has.
+priv fn Builder.extra(mut b: Builder, kind: Kind, parent: u64, span: Span) -> u64 { b.push(kind, parent, span, 0) }
+
+/// A slot without a node: `nil`, or a value.
+priv fn Builder.skip(mut b: Builder, parent: u64) { b.nodes[parent].slots += 1 }
+
+/// A name (or operator) as the node's next child.
+priv fn Builder.name(mut b: Builder, id: u64, name: [u8]) {
+    b.nodes[id].name = name
+    b.skip(id)
+}
+
+/// `node` in exactly one slot: `nil` when it is absent or empty.
+priv fn Builder.one(mut b: Builder, parent: u64, node: Option<prism.Node>) {
+    let slots = b.nodes[parent].slots
+    if node is .Some(node) { b.add(parent, node) }
+    if b.nodes[parent].slots == slots { b.skip(parent) }
+}
+
+/// A body in one slot: its statement, a `begin` of several, or `nil`.
+priv fn Builder.body(mut b: Builder, parent: u64, statements: Option<prism.StatementsNode>) {
+    match statements {
+        .Some(statements) => b.one(parent, .Some(statements.as_node()))
+        .None => b.skip(parent)
+    }
+}
+
+/// The body of an `else`, if there is one, in one slot.
+priv fn Builder.else_body(mut b: Builder, parent: u64, clause: Option<prism.ElseNode>) {
+    match clause {
+        .Some(clause) => b.body(parent, clause.statements())
+        .None => b.skip(parent)
+    }
+}
+
+/// Each statement as a child of its own.
+priv fn Builder.spread(mut b: Builder, parent: u64, statements: Option<prism.StatementsNode>) {
+    if statements is .Some(statements) { b.add_all(parent, statements.body()) }
+}
+
+priv fn Builder.add_all(mut b: Builder, parent: u64, list: prism.NodeList) {
+    for i in 0..list.len() { b.add(parent, list.at(i)) }
+}
+
+/// Where a body's text ends, unless it is empty.
+priv fn end_of(statements: Option<prism.StatementsNode>) -> Option<u32> {
+    let statements = statements?
+    if statements.body().is_empty() { .None } else { .Some(Span.of(statements.location()).end) }
+}
+
+// ---- dispatch ----
+
+/// Adds what Parser has for `node` to `parent`.
+priv fn Builder.add(mut b: Builder, parent: u64, node: prism.Node) {
+    match node.kind() {
+        .LocalVariableReadNode => if node.as_local_variable_read_node() is .Some(n) { b.lvar(parent, node, n.name().as_slice()) }
+        .ItLocalVariableReadNode => b.it(parent, node)
+        .CallNode => if node.as_call_node() is .Some(n) { b.call(parent, n) }
+        .StatementsNode => if node.as_statements_node() is .Some(n) { b.statements(parent, n) }
+        .ArgumentsNode => if node.as_arguments_node() is .Some(n) { b.add_all(parent, n.arguments()) }
+        .BlockArgumentNode => if node.as_block_argument_node() is .Some(n) {
+            let id = b.mirror(.BlockPass, parent, node)
+            b.one(id, n.expression())
+        }
+        .ArrayNode => b.generic(.Array, parent, node)
+        .HashNode | .KeywordHashNode => b.generic(.Hash, parent, node)
+        .RetryNode => b.generic(.Retry, parent, node)
+        .ConstantPathNode => if node.as_constant_path_node() is .Some(n) {
+            let id = b.mirror(.Other, parent, node)
+            b.nodes[id].name = node.location().as_slice()
+            b.one(id, n.parent())
+        }
+        .ParenthesesNode => if node.as_parentheses_node() is .Some(n) {
+            let id = b.mirror(.Begin, parent, node)
+            if n.body() is .Some(body) {
+                if body.as_statements_node() is .Some(statements) { b.add_all(id, statements.body()) } else { b.add(id, body) }
+            }
+        }
+        .EmbeddedStatementsNode => if node.as_embedded_statements_node() is .Some(n) {
+            let id = b.mirror(.Begin, parent, node)
+            b.spread(id, n.statements())
+        }
+
+        .DefNode => if node.as_def_node() is .Some(n) { b.def(parent, n) }
+        .LambdaNode => if node.as_lambda_node() is .Some(n) { b.lambda(parent, n) }
+        .ClassNode => if node.as_class_node() is .Some(n) {
+            let id = b.mirror(.Class, parent, node)
+            b.add(id, n.constant_path())
+            b.one(id, n.superclass())
+            b.one(id, n.body())
+        }
+        .ModuleNode => if node.as_module_node() is .Some(n) {
+            let id = b.mirror(.Module, parent, node)
+            b.add(id, n.constant_path())
+            b.one(id, n.body())
+        }
+        .SingletonClassNode => if node.as_singleton_class_node() is .Some(n) {
+            let id = b.mirror(.Sclass, parent, node)
+            b.add(id, n.expression())
+            b.one(id, n.body())
+        }
+        .ParametersNode => if node.as_parameters_node() is .Some(n) {
+            let id = b.extra(.Args, parent, Span.of(node.location()))
+            b.parameters(id, n)
+        }
+        .SuperNode => if node.as_super_node() is .Some(n) { b.super_call(parent, n) }
+        .ForwardingSuperNode => if node.as_forwarding_super_node() is .Some(n) { b.zsuper(parent, n) }
+        .YieldNode => if node.as_yield_node() is .Some(n) {
+            let id = b.mirror(.Yield, parent, node)
+            if n.arguments() is .Some(arguments) { b.add_all(id, arguments.arguments()) }
+        }
+
+        .IfNode => if node.as_if_node() is .Some(n) { b.if_node(parent, n) }
+        .UnlessNode => if node.as_unless_node() is .Some(n) {
+            let id = b.mirror(.If, parent, node)
+            b.nodes[id].modifier = n.end_keyword_loc().is_none()
+            b.add(id, n.predicate())
+            b.else_body(id, n.else_clause())
+            b.body(id, n.statements())
+        }
+        .ElseNode => if node.as_else_node() is .Some(n) && n.statements() is .Some(statements) { b.statements(parent, statements) }
+        .AndNode => if node.as_and_node() is .Some(n) {
+            let id = b.mirror(.And, parent, node)
+            b.add(id, n.left())
+            b.add(id, n.right())
+        }
+        .OrNode => if node.as_or_node() is .Some(n) {
+            let id = b.mirror(.Or, parent, node)
+            b.add(id, n.left())
+            b.add(id, n.right())
+        }
+        .WhileNode => if node.as_while_node() is .Some(n) {
+            let kind: Kind = if n.is_begin_modifier() { .WhilePost } else { .While }
+            b.loop_node(kind, parent, node, n.predicate(), n.statements(), n.end_keyword_loc().is_none())
+        }
+        .UntilNode => if node.as_until_node() is .Some(n) {
+            let kind: Kind = if n.is_begin_modifier() { .UntilPost } else { .Until }
+            b.loop_node(kind, parent, node, n.predicate(), n.statements(), n.end_keyword_loc().is_none())
+        }
+        .ForNode => if node.as_for_node() is .Some(n) {
+            let id = b.mirror(.For, parent, node)
+            b.add(id, n.index())
+            b.add(id, n.collection())
+            b.body(id, n.statements())
+        }
+        .CaseNode => if node.as_case_node() is .Some(n) {
+            let id = b.mirror(.Case, parent, node)
+            b.one(id, n.predicate())
+            b.add_all(id, n.conditions())
+            b.else_body(id, n.else_clause())
+        }
+        .WhenNode => if node.as_when_node() is .Some(n) { b.when_node(parent, n) }
+        .BeginNode => if node.as_begin_node() is .Some(n) { b.begin(parent, n) }
+        .RescueModifierNode => if node.as_rescue_modifier_node() is .Some(n) { b.rescue_modifier(parent, n) }
+        // Both are reached through their `BeginNode`.
+        .RescueNode | .EnsureNode => {}
+
+        .CaseMatchNode => if node.as_case_match_node() is .Some(n) { b.case_match(parent, n) }
+        .InNode => if node.as_in_node() is .Some(n) { b.in_node(parent, n) }
+        .MatchPredicateNode => if node.as_match_predicate_node() is .Some(n) {
+            let id = b.mirror(.MatchPatternP, parent, node)
+            b.add(id, n.value())
+            b.pattern(id, .Some(n.pattern()))
+        }
+        .MatchRequiredNode => if node.as_match_required_node() is .Some(n) {
+            let id = b.mirror(.MatchPattern, parent, node)
+            b.add(id, n.value())
+            b.pattern(id, .Some(n.pattern()))
+        }
+        .ImplicitNode => if node.as_implicit_node() is .Some(n) { b.implicit(parent, n.value()) }
+
+        .LocalVariableWriteNode => if node.as_local_variable_write_node() is .Some(n) { b.write(.Lvasgn, parent, node, n.name(), n.name_loc(), n.operator_loc(), n.value()) }
+        .InstanceVariableWriteNode => if node.as_instance_variable_write_node() is .Some(n) { b.write(.Ivasgn, parent, node, n.name(), n.name_loc(), n.operator_loc(), n.value()) }
+        .ClassVariableWriteNode => if node.as_class_variable_write_node() is .Some(n) { b.write(.Cvasgn, parent, node, n.name(), n.name_loc(), n.operator_loc(), n.value()) }
+        .GlobalVariableWriteNode => if node.as_global_variable_write_node() is .Some(n) { b.write(.Gvasgn, parent, node, n.name(), n.name_loc(), n.operator_loc(), n.value()) }
+        .ConstantWriteNode => if node.as_constant_write_node() is .Some(n) { b.write(.Casgn, parent, node, n.name(), n.name_loc(), n.operator_loc(), n.value()) }
+        .ConstantPathWriteNode => if node.as_constant_path_write_node() is .Some(n) {
+            let target = n.target()
+            let id = b.constant_path(parent, node, target.parent(), target.name(), target.delimiter_loc())
+            b.nodes[id].operator_span = Span.of(n.operator_loc())
+            b.add(id, n.value())
+        }
+        .MatchWriteNode => if node.as_match_write_node() is .Some(n) {
+            let id = b.mirror(.MatchWithLvasgn, parent, node)
+            if n.call().receiver() is .Some(receiver) { b.add(id, receiver) }
+            if n.call().arguments() is .Some(arguments) { b.add_all(id, arguments.arguments()) }
+        }
+        // `# shareable_constant_value:` wraps constant writes; Parser has no
+        // node for it.
+        .ShareableConstantNode => if node.as_shareable_constant_node() is .Some(n) { b.add(parent, n.write()) }
+
+        .LocalVariableTargetNode => if node.as_local_variable_target_node() is .Some(n) { b.target(if b.in_pattern { .MatchVar } else { .Lvasgn }, parent, node, n.name()) }
+        .InstanceVariableTargetNode => if node.as_instance_variable_target_node() is .Some(n) { b.target(.Ivasgn, parent, node, n.name()) }
+        .ClassVariableTargetNode => if node.as_class_variable_target_node() is .Some(n) { b.target(.Cvasgn, parent, node, n.name()) }
+        .GlobalVariableTargetNode => if node.as_global_variable_target_node() is .Some(n) { b.target(.Gvasgn, parent, node, n.name()) }
+        .ConstantTargetNode => if node.as_constant_target_node() is .Some(n) { b.target(.Casgn, parent, node, n.name()) }
+        .ConstantPathTargetNode => if node.as_constant_path_target_node() is .Some(n) { let _ = b.constant_path(parent, node, n.parent(), n.name(), n.delimiter_loc()) }
+        .CallTargetNode => if node.as_call_target_node() is .Some(n) {
+            let id = b.mirror(if n.is_safe_navigation() { .Csend } else { .Send }, parent, node)
+            b.nodes[id].name_span = Span.of(n.message_loc())
+            b.add(id, n.receiver())
+            b.name(id, n.name().as_slice())
+        }
+        .IndexTargetNode => if node.as_index_target_node() is .Some(n) {
+            let id = b.mirror(.Send, parent, node)
+            b.add(id, n.receiver())
+            b.name(id, b"[]=")
+            if n.arguments() is .Some(arguments) { b.add_all(id, arguments.arguments()) }
+            if n.block() is .Some(block) { b.add(id, block.as_node()) }
+        }
+        .MultiWriteNode => if node.as_multi_write_node() is .Some(n) {
+            let id = b.mirror(.Masgn, parent, node)
+            b.nodes[id].operator_span = Span.of(n.operator_loc())
+            let targets = b.extra(.Mlhs, id, targets_span(n.lparen_loc(), n.rparen_loc(), n.lefts(), n.rest(), n.rights()))
+            b.targets(targets, n.lefts(), n.rest(), n.rights(), true)
+            b.add(id, n.value())
+        }
+        .MultiTargetNode => if node.as_multi_target_node() is .Some(n) {
+            let id = b.push(.Mlhs, parent, targets_span(n.lparen_loc(), n.rparen_loc(), n.lefts(), n.rest(), n.rights()), node.id)
+            b.targets(id, n.lefts(), n.rest(), n.rights(), false)
+        }
+        .SplatNode => if node.as_splat_node() is .Some(n) {
+            let id = b.mirror(.Splat, parent, node)
+            if n.expression() is .Some(expression) { b.add(id, expression) }
+        }
+        .ImplicitRestNode => {}
+
+        .LocalVariableOperatorWriteNode => if node.as_local_variable_operator_write_node() is .Some(n) { b.operate(.OpAsgn, .Lvasgn, parent, node, n.name(), n.name_loc(), .Some(n.binary_operator()), n.binary_operator_loc(), n.value()) }
+        .LocalVariableOrWriteNode => if node.as_local_variable_or_write_node() is .Some(n) { b.operate(.OrAsgn, .Lvasgn, parent, node, n.name(), n.name_loc(), .None, n.operator_loc(), n.value()) }
+        .LocalVariableAndWriteNode => if node.as_local_variable_and_write_node() is .Some(n) { b.operate(.AndAsgn, .Lvasgn, parent, node, n.name(), n.name_loc(), .None, n.operator_loc(), n.value()) }
+        .InstanceVariableOperatorWriteNode => if node.as_instance_variable_operator_write_node() is .Some(n) { b.operate(.OpAsgn, .Ivasgn, parent, node, n.name(), n.name_loc(), .Some(n.binary_operator()), n.binary_operator_loc(), n.value()) }
+        .InstanceVariableOrWriteNode => if node.as_instance_variable_or_write_node() is .Some(n) { b.operate(.OrAsgn, .Ivasgn, parent, node, n.name(), n.name_loc(), .None, n.operator_loc(), n.value()) }
+        .InstanceVariableAndWriteNode => if node.as_instance_variable_and_write_node() is .Some(n) { b.operate(.AndAsgn, .Ivasgn, parent, node, n.name(), n.name_loc(), .None, n.operator_loc(), n.value()) }
+        .ClassVariableOperatorWriteNode => if node.as_class_variable_operator_write_node() is .Some(n) { b.operate(.OpAsgn, .Cvasgn, parent, node, n.name(), n.name_loc(), .Some(n.binary_operator()), n.binary_operator_loc(), n.value()) }
+        .ClassVariableOrWriteNode => if node.as_class_variable_or_write_node() is .Some(n) { b.operate(.OrAsgn, .Cvasgn, parent, node, n.name(), n.name_loc(), .None, n.operator_loc(), n.value()) }
+        .ClassVariableAndWriteNode => if node.as_class_variable_and_write_node() is .Some(n) { b.operate(.AndAsgn, .Cvasgn, parent, node, n.name(), n.name_loc(), .None, n.operator_loc(), n.value()) }
+        .GlobalVariableOperatorWriteNode => if node.as_global_variable_operator_write_node() is .Some(n) { b.operate(.OpAsgn, .Gvasgn, parent, node, n.name(), n.name_loc(), .Some(n.binary_operator()), n.binary_operator_loc(), n.value()) }
+        .GlobalVariableOrWriteNode => if node.as_global_variable_or_write_node() is .Some(n) { b.operate(.OrAsgn, .Gvasgn, parent, node, n.name(), n.name_loc(), .None, n.operator_loc(), n.value()) }
+        .GlobalVariableAndWriteNode => if node.as_global_variable_and_write_node() is .Some(n) { b.operate(.AndAsgn, .Gvasgn, parent, node, n.name(), n.name_loc(), .None, n.operator_loc(), n.value()) }
+        .ConstantOperatorWriteNode => if node.as_constant_operator_write_node() is .Some(n) { b.operate(.OpAsgn, .Casgn, parent, node, n.name(), n.name_loc(), .Some(n.binary_operator()), n.binary_operator_loc(), n.value()) }
+        .ConstantOrWriteNode => if node.as_constant_or_write_node() is .Some(n) { b.operate(.OrAsgn, .Casgn, parent, node, n.name(), n.name_loc(), .None, n.operator_loc(), n.value()) }
+        .ConstantAndWriteNode => if node.as_constant_and_write_node() is .Some(n) { b.operate(.AndAsgn, .Casgn, parent, node, n.name(), n.name_loc(), .None, n.operator_loc(), n.value()) }
+        .ConstantPathOperatorWriteNode => if node.as_constant_path_operator_write_node() is .Some(n) { b.operate_path(.OpAsgn, parent, node, n.target(), .Some(n.binary_operator()), n.binary_operator_loc(), n.value()) }
+        .ConstantPathOrWriteNode => if node.as_constant_path_or_write_node() is .Some(n) { b.operate_path(.OrAsgn, parent, node, n.target(), .None, n.operator_loc(), n.value()) }
+        .ConstantPathAndWriteNode => if node.as_constant_path_and_write_node() is .Some(n) { b.operate_path(.AndAsgn, parent, node, n.target(), .None, n.operator_loc(), n.value()) }
+        .CallOperatorWriteNode => if node.as_call_operator_write_node() is .Some(n) { b.operate_call(.OpAsgn, parent, node, n.is_safe_navigation(), n.receiver(), n.read_name(), n.message_loc(), .Some(n.binary_operator()), n.binary_operator_loc(), n.value()) }
+        .CallOrWriteNode => if node.as_call_or_write_node() is .Some(n) { b.operate_call(.OrAsgn, parent, node, n.is_safe_navigation(), n.receiver(), n.read_name(), n.message_loc(), .None, n.operator_loc(), n.value()) }
+        .CallAndWriteNode => if node.as_call_and_write_node() is .Some(n) { b.operate_call(.AndAsgn, parent, node, n.is_safe_navigation(), n.receiver(), n.read_name(), n.message_loc(), .None, n.operator_loc(), n.value()) }
+        .IndexOperatorWriteNode => if node.as_index_operator_write_node() is .Some(n) { b.operate_index(.OpAsgn, parent, node, n.receiver(), n.arguments(), n.block(), n.closing_loc(), .Some(n.binary_operator()), n.binary_operator_loc(), n.value()) }
+        .IndexOrWriteNode => if node.as_index_or_write_node() is .Some(n) { b.operate_index(.OrAsgn, parent, node, n.receiver(), n.arguments(), n.block(), n.closing_loc(), .None, n.operator_loc(), n.value()) }
+        .IndexAndWriteNode => if node.as_index_and_write_node() is .Some(n) { b.operate_index(.AndAsgn, parent, node, n.receiver(), n.arguments(), n.block(), n.closing_loc(), .None, n.operator_loc(), n.value()) }
+        _ => b.generic(.Other, parent, node)
+    }
+}
+
+/// A node whose children are Prism's, less any that repeats it. A leaf's name
+/// is its source, which stands for its value when nodes are compared.
+priv fn Builder.generic(mut b: Builder, kind: Kind, parent: u64, node: prism.Node) {
+    let id = b.mirror(kind, parent, node)
+    b.children(id, node, node.index())
+    if b.nodes[id].slots == 0 { b.nodes[id].name = node.location().as_slice() }
+}
+
+/// Adds the nodes below `at` that Prism's visitor visits one by one. Those it
+/// passes over on its way down are not Parser's either.
+priv fn Builder.children(mut b: Builder, id: u64, node: prism.Node, at: u32) {
+    let index = rn.cops.nodes.NodeIndex.of_tree(node.t)
+    let end = index.end(at)
+    let next = at + 1
+    while next < end {
+        let child = index.node(next)
+        if !index.entered(next) && !is_visited(child.kind()) {
+            b.children(id, node, next)
+        } else if child.kind() != node.kind() || Span.of(child.location()) != Span.of(node.location()) {
+            b.add(id, child)
+        }
+        next = index.end(next)
+    }
+}
+
+/// Kinds that count as children even when a typed field holds them.
+priv fn is_visited(kind: prism.Kind) -> bool {
+    match kind {
+        .ArgumentsNode | .BlockArgumentNode | .BlockNode | .CallNode | .ConstantPathNode | .ElseNode | .EnsureNode | .LocalVariableTargetNode => true
+        .ParametersNode | .RescueNode | .SplatNode | .StatementsNode | .IfNode | .UnlessNode | .BeginNode | .ParenthesesNode | .DefNode => true
+        .ClassNode | .ModuleNode | .LambdaNode | .WhileNode | .UntilNode | .CaseNode | .CaseMatchNode | .MultiWriteNode | .LocalVariableWriteNode => true
+        _ => false
+    }
+}
+
+priv fn Builder.statements(mut b: Builder, parent: u64, n: prism.StatementsNode) {
+    let body = n.body()
+    let owner = if body.len() > 1 { b.extra(.Begin, parent, Span.of(n.location())) } else { parent }
+    b.add_all(owner, body)
+}
+
+// ---- variables and assignments ----
+
+priv fn Builder.lvar(mut b: Builder, parent: u64, node: prism.Node, name: [u8]) {
+    let id = b.mirror(.Lvar, parent, node)
+    b.name(id, name)
+}
+
+/// `it`: a call of a method `it` where `it` blocks are plain blocks.
+priv fn Builder.it(mut b: Builder, parent: u64, node: prism.Node) {
+    if b.it_blocks { return b.lvar(parent, node, b"it") }
+    let id = b.mirror(.Send, parent, node)
+    b.nodes[id].name_span = Span.of(node.location())
+    b.skip(id)
+    b.name(id, b"it")
+}
+
+/// `(lvasgn :name)`, or `(casgn nil :name)`.
+priv fn Builder.variable(mut b: Builder, id: u64, name: prism.ConstantId, at: Span) {
+    b.nodes[id].name_span = at
+    if b.nodes[id].kind == .Casgn { b.skip(id) }
+    b.name(id, name.as_slice())
+}
+
+priv fn Builder.target(mut b: Builder, kind: Kind, parent: u64, node: prism.Node, name: prism.ConstantId) {
+    let id = b.mirror(kind, parent, node)
+    b.variable(id, name, Span.of(node.location()))
+}
+
+priv fn Builder.write(mut b: Builder, kind: Kind, parent: u64, node: prism.Node, name: prism.ConstantId, at: prism.Location, operator: prism.Location, value: prism.Node) {
+    let id = b.mirror(kind, parent, node)
+    b.variable(id, name, Span.of(at))
+    b.nodes[id].operator_span = Span.of(operator)
+    b.add(id, value)
+}
+
+/// `(casgn parent :Name)`, whose parent is a `cbase` in `::Name`.
+priv fn Builder.constant_path(mut b: Builder, parent: u64, node: prism.Node, scope_node: Option<prism.Node>, name: Option<prism.ConstantId>, delimiter: prism.Location) -> u64 {
+    let id = b.mirror(.Casgn, parent, node)
+    match scope_node {
+        .Some(scope_node) => b.add(id, scope_node)
+        .None => { let _ = b.extra(.Other, id, Span.of(delimiter)) }
+    }
+    if name is .Some(name) { b.name(id, name.as_slice()) } else { b.skip(id) }
+    id
+}
+
+/// The `op_asgn`, `or_asgn` or `and_asgn` itself, yet without children.
+priv fn Builder.open(mut b: Builder, kind: Kind, parent: u64, node: prism.Node, operator_loc: prism.Location) -> u64 {
+    let id = b.mirror(kind, parent, node)
+    b.nodes[id].operator_span = Span.of(operator_loc)
+    id
+}
+
+/// Its children after the target: the `+` of `a += 1`, and the value.
+priv fn Builder.close(mut b: Builder, id: u64, operator: Option<prism.ConstantId>, value: prism.Node) {
+    if operator is .Some(operator) { b.name(id, operator.as_slice()) }
+    b.add(id, value)
+}
+
+priv fn Builder.operate(mut b: Builder, kind: Kind, target: Kind, parent: u64, node: prism.Node, name: prism.ConstantId, at: prism.Location, operator: Option<prism.ConstantId>, operator_loc: prism.Location, value: prism.Node) {
+    let id = b.open(kind, parent, node, operator_loc)
+    let variable = b.extra(target, id, Span.of(at))
+    b.variable(variable, name, Span.of(at))
+    b.close(id, operator, value)
+}
+
+priv fn Builder.operate_path(mut b: Builder, kind: Kind, parent: u64, node: prism.Node, target: prism.ConstantPathNode, operator: Option<prism.ConstantId>, operator_loc: prism.Location, value: prism.Node) {
+    let id = b.open(kind, parent, node, operator_loc)
+    let _ = b.constant_path(id, target.as_node(), target.parent(), target.name(), target.delimiter_loc())
+    b.close(id, operator, value)
+}
+
+priv fn Builder.operate_call(mut b: Builder, kind: Kind, parent: u64, node: prism.Node, safe: bool, receiver: Option<prism.Node>, name: prism.ConstantId, message: Option<prism.Location>, operator: Option<prism.ConstantId>, operator_loc: prism.Location, value: prism.Node) {
+    let id = b.open(kind, parent, node, operator_loc)
+    let begin = node.location().from
+    let selector = Span.maybe(message)
+    let call = b.extra(if safe { .Csend } else { .Send }, id, Span { begin, end: if message.is_some() { selector.end } else { begin } })
+    b.nodes[call].name_span = selector
+    b.one(call, receiver)
+    b.name(call, name.as_slice())
+    b.close(id, operator, value)
+}
+
+priv fn Builder.operate_index(mut b: Builder, kind: Kind, parent: u64, node: prism.Node, receiver: Option<prism.Node>, arguments: Option<prism.ArgumentsNode>, block: Option<prism.BlockArgumentNode>, closing: prism.Location, operator: Option<prism.ConstantId>, operator_loc: prism.Location, value: prism.Node) {
+    let id = b.open(kind, parent, node, operator_loc)
+    let call = b.extra(.Send, id, Span { begin: node.location().from, end: Span.of(closing).end })
+    b.one(call, receiver)
+    b.name(call, b"[]")
+    if arguments is .Some(arguments) { b.add_all(call, arguments.arguments()) }
+    if block is .Some(block) { b.add(call, block.as_node()) }
+    b.close(id, operator, value)
+}
+
+/// An `mlhs`'s children. Parser's `multi_lhs` splats a lone parenthesized
+/// `mlhs_inner` into the outer `mlhs` (`((a, b)) = c`); Prism's translation for
+/// Ruby 3.4 only does so for the outermost one (`top`).
+priv fn Builder.targets(mut b: Builder, id: u64, lefts: prism.NodeList, rest: Option<prism.Node>, rights: prism.NodeList, top: bool) {
+    if lefts.len() == 1 && rest.is_none() && rights.is_empty() && (top || !b.it_blocks) && lefts.at(0).as_multi_target_node() is .Some(inner) {
+        return b.targets(id, inner.lefts(), inner.rest(), inner.rights(), top)
+    }
+    b.add_all(id, lefts)
+    if rest is .Some(rest) { b.add(id, rest) }
+    b.add_all(id, rights)
+}
+
+/// An `mlhs`'s range: its parentheses, or its first target through its last.
+priv fn targets_span(lparen: Option<prism.Location>, rparen: Option<prism.Location>, lefts: prism.NodeList, rest: Option<prism.Node>, rights: prism.NodeList) -> Span {
+    if lparen is .Some(open) && rparen is .Some(close) { return Span { begin: open.from, end: Span.of(close).end } }
+    let splat = rest.filter { node => node.kind() != .ImplicitRestNode }
+    match outer_targets(lefts, splat, rights) {
+        .Some((first, last)) => Span { begin: first.location().from, end: Span.of(last.location()).end }
+        .None => Span { begin: 0, end: 0 }
+    }
+}
+
+priv fn outer_targets(lefts: prism.NodeList, splat: Option<prism.Node>, rights: prism.NodeList) -> Option<(prism.Node, prism.Node)> {
+    let first = lefts.first() ?? splat ?? rights.first()?
+    let last = rights.last() ?? splat ?? lefts.last()?
+    .Some((first, last))
+}
+
+// ---- calls and blocks ----
+
+priv fn Builder.call(mut b: Builder, parent: u64, n: prism.CallNode) {
+    if is_static_match(n) {
+        let id = b.mirror(.MatchWithLvasgn, parent, n.as_node())
+        b.one(id, n.receiver())
+        if n.arguments() is .Some(arguments) { b.add_all(id, arguments.arguments()) }
+        return
+    }
+    let block = rn.shapes.literal_block(n)
+    let owner = parent
+    let span = Span.of(n.location())
+    if block is .Some(block) {
+        owner = b.extra(b.block_kind(block.parameters()), parent, span)
+        span.end = rn.shapes.send_range(n).1.to_u32()
+    }
+    let id = b.push(if n.is_safe_navigation() { .Csend } else { .Send }, owner, span, n.id)
+    b.nodes[id].name_span = Span.maybe(n.message_loc())
+    b.one(id, n.receiver())
+    b.name(id, n.name().as_slice())
+    if n.arguments() is .Some(arguments) { b.add_all(id, arguments.arguments()) }
+    if block is .Some(block) {
+        b.block(owner, block.parameters(), block.body())
+    } else if n.block() is .Some(argument) {
+        b.add(id, argument)
+    }
+}
+
+/// `/re/ =~ x`, Parser's `match_op` on a static regexp. Without named captures:
+/// Prism wraps a call with those in a `MatchWriteNode`.
+priv fn is_static_match(n: prism.CallNode) -> bool {
+    n.name().as_slice() == b"=~"
+        && n.receiver() is .Some(receiver) && receiver.kind() == .RegularExpressionNode
+        && n.call_operator_loc().is_none()
+        && n.block().is_none()
+        && n.arguments() is .Some(arguments) && arguments.arguments().len() == 1
+}
+
+/// `->` is `(send nil :lambda)`: RuboCop's builder does not `emit_lambda`.
+priv fn Builder.lambda(mut b: Builder, parent: u64, n: prism.LambdaNode) {
+    let arrow = Span.of(n.operator_loc())
+    let id = b.extra(b.block_kind(n.parameters()), parent, Span.of(n.location()))
+    let call = b.push(.Send, id, arrow, n.id)
+    b.nodes[call].name_span = arrow
+    b.skip(call)
+    b.name(call, b"lambda")
+    b.block(id, n.parameters(), n.body())
+}
+
+priv fn Builder.super_call(mut b: Builder, parent: u64, n: prism.SuperNode) {
+    let owner = parent
+    let span = Span.of(n.location())
+    let block: Option<prism.BlockNode> = .None
+    if n.block() is .Some(argument) { block = argument.as_block_node() }
+    if block is .Some(block) {
+        owner = b.extra(b.block_kind(block.parameters()), parent, span)
+        let last = n.rparen_loc() ?? n.keyword_loc()
+        if n.rparen_loc().is_none() && n.arguments() is .Some(arguments) { last = arguments.location() }
+        span.end = Span.of(last).end
+    }
+    let id = b.push(.Super, owner, span, n.id)
+    if n.arguments() is .Some(arguments) { b.add_all(id, arguments.arguments()) }
+    if block is .Some(block) {
+        b.block(owner, block.parameters(), block.body())
+    } else if n.block() is .Some(argument) {
+        b.add(id, argument)
+    }
+}
+
+priv fn Builder.zsuper(mut b: Builder, parent: u64, n: prism.ForwardingSuperNode) {
+    let span = Span.of(n.location())
+    let .Some(block) = n.block() else {
+        let _ = b.push(.Zsuper, parent, span, n.id)
+        return
+    }
+    let owner = b.extra(b.block_kind(block.parameters()), parent, span)
+    let _ = b.push(.Zsuper, owner, Span.of(n.keyword_loc()), n.id)
+    b.block(owner, block.parameters(), block.body())
+}
+
+priv fn Builder.block_kind(b: Builder, parameters: Option<prism.Node>) -> Kind {
+    let .Some(parameters) = parameters else { return .Block }
+    match parameters.kind() {
+        .NumberedParametersNode => .Numblock
+        .ItParametersNode if b.it_blocks => .Itblock
+        _ => .Block
+    }
+}
+
+const DIGITS: [u8] = b"0123456789"
+
+/// The parameters and body of a block. In a `numblock` or `itblock` a count or
+/// a name takes the place of `args`.
+priv fn Builder.block(mut b: Builder, id: u64, parameters: Option<prism.Node>, body: Option<prism.Node>) {
+    if parameters is .Some(parameters) {
+        if parameters.as_numbered_parameters_node() is .Some(numbered) {
+            let highest = std.num.min(numbered.maximum().to_u64(), 9)
+            b.name(id, DIGITS[highest..highest + 1])
+        } else if b.nodes[id].kind == .Itblock {
+            b.name(id, b"it")
+        } else {
+            let args = b.extra(.Args, id, Span.of(parameters.location()))
+            if parameters.as_block_parameters_node() is .Some(outer) { b.block_parameters(args, outer) }
+        }
+    } else {
+        let end = b.nodes[id].span.end
+        let _ = b.extra(.Args, id, Span { begin: end, end })
+    }
+    b.one(id, body)
+}
+
+priv fn Builder.block_parameters(mut b: Builder, args: u64, n: prism.BlockParametersNode) {
+    if n.parameters() is .Some(parameters) { b.parameters(args, parameters) }
+    let locals = n.locals()
+    for i in 0..locals.len() {
+        if locals.at(i).as_block_local_variable_node() is .Some(local) { b.target(.Shadowarg, args, locals.at(i), local.name()) }
+    }
+}
+
+// ---- definitions and parameters ----
+
+priv fn Builder.def(mut b: Builder, parent: u64, n: prism.DefNode) {
+    let id = b.mirror(if n.receiver().is_some() { .Defs } else { .Def }, parent, n.as_node())
+    let name = Span.of(n.name_loc())
+    b.nodes[id].name_span = name
+    if n.receiver() is .Some(receiver) { b.add(id, receiver) }
+    b.name(id, n.name().as_slice())
+    let span = if n.lparen_loc() is .Some(open) && n.rparen_loc() is .Some(close) {
+        Span { begin: open.from, end: Span.of(close).end }
+    } else if n.parameters() is .Some(parameters) {
+        Span.of(parameters.location())
+    } else {
+        Span { begin: name.end, end: name.end }
+    }
+    let args = b.extra(.Args, id, span)
+    if n.parameters() is .Some(parameters) { b.parameters(args, parameters) }
+    b.one(id, n.body())
+}
+
+priv fn Builder.parameters(mut b: Builder, args: u64, n: prism.ParametersNode) {
+    b.parameter_list(args, n.requireds())
+    b.parameter_list(args, n.optionals())
+    if n.rest() is .Some(rest) { b.parameter(args, rest) }
+    b.parameter_list(args, n.posts())
+    b.parameter_list(args, n.keywords())
+    if n.keyword_rest() is .Some(rest) { b.parameter(args, rest) }
+    if n.block() is .Some(block) { b.parameter(args, block) }
+}
+
+priv fn Builder.parameter_list(mut b: Builder, args: u64, list: prism.NodeList) {
+    for i in 0..list.len() { b.parameter(args, list.at(i)) }
+}
+
+priv fn Builder.parameter(mut b: Builder, args: u64, node: prism.Node) {
+    match node.kind() {
+        .RequiredParameterNode => if node.as_required_parameter_node() is .Some(n) { b.target(.Arg, args, node, n.name()) }
+        .OptionalParameterNode => if node.as_optional_parameter_node() is .Some(n) {
+            let id = b.mirror(.Optarg, args, node)
+            b.variable(id, n.name(), Span.of(n.name_loc()))
+            b.add(id, n.value())
+        }
+        .RequiredKeywordParameterNode => if node.as_required_keyword_parameter_node() is .Some(n) {
+            let id = b.mirror(.Kwarg, args, node)
+            b.variable(id, n.name(), without_colon(n.name_loc()))
+        }
+        .OptionalKeywordParameterNode => if node.as_optional_keyword_parameter_node() is .Some(n) {
+            let id = b.mirror(.Kwoptarg, args, node)
+            b.variable(id, n.name(), without_colon(n.name_loc()))
+            b.add(id, n.value())
+        }
+        .RestParameterNode => if node.as_rest_parameter_node() is .Some(n) { b.starred(.Restarg, args, node, n.name(), n.name_loc()) }
+        .KeywordRestParameterNode => if node.as_keyword_rest_parameter_node() is .Some(n) { b.starred(.Kwrestarg, args, node, n.name(), n.name_loc()) }
+        .BlockParameterNode => if node.as_block_parameter_node() is .Some(n) { b.starred(.Blockarg, args, node, n.name(), n.name_loc()) }
+        .NoKeywordsParameterNode => b.starred(.Kwnilarg, args, node, .None, .None)
+        .ForwardingParameterNode => b.starred(.ForwardArg, args, node, .None, .None)
+        .MultiTargetNode => if node.as_multi_target_node() is .Some(n) {
+            let id = b.push(.Mlhs, args, targets_span(n.lparen_loc(), n.rparen_loc(), n.lefts(), n.rest(), n.rights()), node.id)
+            b.parameter_list(id, n.lefts())
+            if n.rest() is .Some(rest) { b.parameter(id, rest) }
+            b.parameter_list(id, n.rights())
+        }
+        // `*b` in a destructuring parameter: `(restarg :b)`.
+        .SplatNode => if node.as_splat_node() is .Some(n) {
+            if n.expression() is .Some(inner) && inner.as_required_parameter_node() is .Some(name) {
+                b.starred(.Restarg, args, node, .Some(name.name()), .Some(inner.location()))
+            } else {
+                b.starred(.Restarg, args, node, .None, .None)
+            }
+        }
+        .ImplicitRestNode => {}
+        _ => b.add(args, node)
+    }
+}
+
+/// A parameter that may have no name; `loc.name` is then all of it.
+priv fn Builder.starred(mut b: Builder, kind: Kind, args: u64, node: prism.Node, name: Option<prism.ConstantId>, at: Option<prism.Location>) {
+    let id = b.mirror(kind, args, node)
+    b.nodes[id].name_span = Span.of(at ?? node.location())
+    if name is .Some(name) { b.name(id, name.as_slice()) }
+}
+
+priv fn without_colon(label: prism.Location) -> Span { Span { begin: label.from, end: label.from + label.len - 1 } }
+
+// ---- control flow ----
+
+priv fn Builder.if_node(mut b: Builder, parent: u64, n: prism.IfNode) {
+    let id = b.mirror(.If, parent, n.as_node())
+    if n.if_keyword_loc() is .Some(keyword) {
+        if keyword.as_slice() == b"elsif" { b.nodes[id].span.end = elsif_end(n) } else { b.nodes[id].modifier = n.end_keyword_loc().is_none() }
+    }
+    b.add(id, n.predicate())
+    b.body(id, n.statements())
+    b.one(id, n.subsequent())
+}
+
+/// Parser's `condition_map` without an `end`: an `elsif` ends with its else
+/// part, the `else` keyword, its body, `then` or its condition.
+priv fn elsif_end(n: prism.IfNode) -> u32 {
+    if n.subsequent() is .Some(next) {
+        if next.as_if_node() is .Some(elsif) { return elsif_end(elsif) }
+        if next.as_else_node() is .Some(clause) { return else_end(clause) }
+    }
+    if end_of(n.statements()) is .Some(end) { return end }
+    Span.of(n.then_keyword_loc() ?? n.predicate().location()).end
+}
+
+priv fn else_end(clause: prism.ElseNode) -> u32 { end_of(clause.statements()) ?? Span.of(clause.else_keyword_loc()).end }
+
+priv fn Builder.loop_node(mut b: Builder, kind: Kind, parent: u64, node: prism.Node, predicate: prism.Node, statements: Option<prism.StatementsNode>, endless: bool) {
+    let id = b.mirror(kind, parent, node)
+    b.nodes[id].modifier = endless && kind is .While | .Until
+    b.add(id, predicate)
+    b.body(id, statements)
+}
+
+/// A `when` ends with its body, or else its last pattern (never `then`):
+/// `keyword_map(when_t, then_t, patterns, body)`.
+priv fn Builder.when_node(mut b: Builder, parent: u64, n: prism.WhenNode) {
+    let id = b.mirror(.When, parent, n.as_node())
+    if end_of(n.statements()) is .Some(end) {
+        b.nodes[id].span.end = end
+    } else if n.conditions().last() is .Some(pattern) {
+        b.nodes[id].span.end = Span.of(pattern.location()).end
+    }
+    b.add_all(id, n.conditions())
+    b.body(id, n.statements())
+}
+
+priv fn Builder.rescue_modifier(mut b: Builder, parent: u64, n: prism.RescueModifierNode) {
+    let id = b.mirror(.Rescue, parent, n.as_node())
+    b.add(id, n.expression())
+    let keyword = Span.of(n.keyword_loc())
+    let clause = b.extra(.Resbody, id, Span { begin: keyword.begin, end: b.nodes[id].span.end })
+    b.nodes[clause].operator_span = keyword
+    b.skip(clause)
+    b.skip(clause)
+    b.add(clause, n.rescue_expression())
+    b.skip(id)
+}
+
+/// A `begin` block, or the body of a definition with a `rescue` or `ensure`
+/// (which has no `begin` keyword, so no node of its own):
+/// `(kwbegin (ensure (rescue body resbody... else) ensure_body))`.
+priv fn Builder.begin(mut b: Builder, parent: u64, n: prism.BeginNode) {
+    let explicit = n.begin_keyword_loc().is_some()
+    let owner = if explicit { b.mirror(.Kwbegin, parent, n.as_node()) } else { parent }
+    if n.rescue_clause().is_none() && n.ensure_clause().is_none() {
+        b.plain_begin(owner, n, explicit)
+        return
+    }
+    let begin = body_start(n)
+    let ensure: Option<u64> = .None
+    if n.ensure_clause() is .Some(clause) {
+        let keyword = Span.of(clause.ensure_keyword_loc())
+        owner = b.extra(.Ensure, owner, Span { begin: begin ?? keyword.begin, end: end_of(clause.statements()) ?? keyword.end })
+        ensure = .Some(owner)
+    }
+    if n.rescue_clause().is_some() { b.rescue_clauses(owner, n, begin ?? 0) } else { b.body(owner, n.statements()) }
+    if ensure is .Some(id) && n.ensure_clause() is .Some(clause) { b.body(id, clause.statements()) }
+}
+
+priv fn Builder.plain_begin(mut b: Builder, owner: u64, n: prism.BeginNode, explicit: bool) {
+    let statements = n.statements()
+    let otherwise: Option<prism.StatementsNode> = .None
+    if n.else_clause() is .Some(clause) { otherwise = clause.statements() }
+    if explicit {
+        b.spread(owner, statements)
+        b.spread(owner, otherwise)
+    } else {
+        if statements is .Some(body) { b.statements(owner, body) }
+        if otherwise is .Some(body) { b.statements(owner, body) }
+    }
+}
+
+/// Where a body with clauses starts: its first statement, or the first
+/// `rescue`.
+priv fn body_start(n: prism.BeginNode) -> Option<u32> {
+    if n.statements() is .Some(statements) && !statements.body().is_empty() { return .Some(statements.location().from) }
+    .Some(n.rescue_clause()?.keyword_loc().from)
+}
+
+priv fn Builder.rescue_clauses(mut b: Builder, owner: u64, n: prism.BeginNode, begin: u32) {
+    let id = b.extra(.Rescue, owner, Span { begin, end: 0 })
+    b.body(id, n.statements())
+    let clause = n.rescue_clause()
+    while clause is .Some(current) {
+        clause = current.subsequent()
+        let limit = match clause {
+            .Some(next) => next.location().from
+            .None => clauses_end(n)
+        }
+        b.nodes[id].span.end = b.resbody(id, current, limit)
+    }
+    if n.else_clause() is .Some(clause) { b.nodes[id].span.end = else_end(clause) }
+    b.else_body(id, n.else_clause())
+}
+
+/// Where Prism's translation stops looking for the `;` after the last
+/// `rescue` clause's exceptions.
+priv fn clauses_end(n: prism.BeginNode) -> u32 {
+    if n.else_clause() is .Some(clause) { return clause.location().from }
+    if n.ensure_clause() is .Some(clause) { return clause.location().from }
+    if n.end_keyword_loc() is .Some(keyword) { return keyword.from }
+    0xffffffff
+}
+
+/// Adds a `rescue` clause and returns its end.
+priv fn Builder.resbody(mut b: Builder, parent: u64, clause: prism.RescueNode, limit: u32) -> u32 {
+    let end = b.resbody_end(clause, limit)
+    let keyword = Span.of(clause.keyword_loc())
+    let id = b.push(.Resbody, parent, Span { begin: keyword.begin, end }, clause.id)
+    b.nodes[id].operator_span = keyword
+    let exceptions = clause.exceptions()
+    if exceptions.first() is .Some(first) && exceptions.last() is .Some(last) {
+        let list = b.extra(.Array, id, Span { begin: first.location().from, end: Span.of(last.location()).end })
+        b.add_all(list, exceptions)
+    } else {
+        b.skip(id)
+    }
+    b.one(id, clause.reference())
+    b.body(id, clause.statements())
+    end
+}
+
+/// The end of Parser's `rescue_body_map`: the body, or else `then`, the
+/// variable, the exceptions or the keyword. A `;` counts as `then`: right
+/// after them for the Parser gem, past any whitespace before `limit` for
+/// Prism's translation (`srange_semicolon`), which ignores the keyword.
+priv fn Builder.resbody_end(b: Builder, clause: prism.RescueNode, limit: u32) -> u32 {
+    if end_of(clause.statements()) is .Some(end) { return end }
+    let head = clause.keyword_loc()
+    if clause.exceptions().last() is .Some(exception) { head = exception.location() }
+    if clause.reference() is .Some(variable) { head = variable.location() }
+    if !b.it_blocks && clause.then_keyword_loc() is .Some(then) { return Span.of(then).end }
+
+    let end = head.end()
+    let stop = if b.it_blocks { std.num.min(b.src.len(), limit.to_u64()) } else { b.src.len() }
+    let at = end
+    while at < stop && (b.src[at] == ' ' || b.src[at] == '\t' || b.it_blocks && rn.cops.util.is_space(b.src[at])) { at += 1 }
+    if at < stop && b.src[at] == ';' { at.to_u32() + 1 } else { end.to_u32() }
+}
+
+// ---- pattern matching ----
+
+priv fn Builder.case_match(mut b: Builder, parent: u64, n: prism.CaseMatchNode) {
+    let id = b.mirror(.CaseMatch, parent, n.as_node())
+    b.one(id, n.predicate())
+    b.add_all(id, n.conditions())
+    if n.else_clause() is .Some(clause) && end_of(clause.statements()).is_none() {
+        let _ = b.push(.EmptyElse, id, Span.of(clause.else_keyword_loc()), clause.id)
+        return
+    }
+    b.else_body(id, n.else_clause())
+}
+
+/// `(in_pattern pattern guard body)`: Prism has the guard around the pattern.
+priv fn Builder.in_node(mut b: Builder, parent: u64, n: prism.InNode) {
+    let id = b.mirror(.InPattern, parent, n.as_node())
+    let pattern = n.pattern()
+    if pattern.as_if_node() is .Some(guard) {
+        b.guard(.IfGuard, id, guard.if_keyword_loc(), guard.predicate(), guard.statements())
+    } else if pattern.as_unless_node() is .Some(guard) {
+        b.guard(.UnlessGuard, id, .Some(guard.unless_keyword_loc()), guard.predicate(), guard.statements())
+    } else {
+        b.pattern(id, .Some(pattern))
+        b.skip(id)
+    }
+    b.body(id, n.statements())
+}
+
+priv fn Builder.guard(mut b: Builder, kind: Kind, id: u64, keyword: Option<prism.Location>, predicate: prism.Node, pattern: Option<prism.StatementsNode>) {
+    b.pattern(id, if pattern is .Some(statements) { statements.body().first() } else { .None })
+    let condition = predicate.location()
+    let guard = b.extra(kind, id, Span { begin: (keyword ?? condition).from, end: Span.of(condition).end })
+    b.add(guard, predicate)
+}
+
+/// A pattern in one slot.
+priv fn Builder.pattern(mut b: Builder, id: u64, pattern: Option<prism.Node>) {
+    let outer = b.in_pattern
+    b.in_pattern = true
+    b.one(id, pattern)
+    b.in_pattern = outer
+}
+
+/// The value of `foo(x:)` or `in {x:}`, where Parser has no node for its being
+/// implicit. Its range leaves out the colon, except that of a pattern's
+/// `match_var` (`match_hash_var`).
+priv fn Builder.implicit(mut b: Builder, parent: u64, value: prism.Node) {
+    let span = Span.of(value.location())
+    let id = b.nodes.len()
+    b.add(parent, value)
+    if id == b.nodes.len() || span.end == span.begin { return }
+    if b.nodes[id].kind == .MatchVar {
+        if span.end.to_u64() < b.src.len() && b.src[span.end.to_u64()] == ':' { b.nodes[id].span.end = span.end + 1 }
+    } else if b.src[span.end.to_u64() - 1] == ':' && b.nodes[id].span.end == span.end {
+        b.nodes[id].span.end -= 1
+        if b.nodes[id].name_span.end == span.end { b.nodes[id].name_span.end -= 1 }
+    }
+}

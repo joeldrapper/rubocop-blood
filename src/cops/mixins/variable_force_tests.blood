@@ -1,51 +1,55 @@
 namespace rn.cops.mixins.variable_force
 
-struct Log { lines: Vec<str> }
-
-impl Hooks for Log {
-    fn before_entering_scope(mut self_: Log, vf: VariableForce, vf_cx: VariableForceCx, scope_: u64) {}
-    fn after_entering_scope(mut self_: Log, vf: VariableForce, vf_cx: VariableForceCx, scope_: u64) {}
-    fn before_leaving_scope(mut self_: Log, vf: VariableForce, vf_cx: VariableForceCx, scope_: u64) {}
-    fn after_leaving_scope(mut self_: Log, vf: VariableForce, vf_cx: VariableForceCx, scope_: u64) {
-        for v in vf.scopes[scope_].variables {
-            let used = ""
-            for a in vf.variables[v].assignments {
-                used.push(if vf.assignment_used(vf_cx, a) { "u" } else { "-" })
-            }
-            let name = std.text.from_utf8_lossy(vf.variables[v].name)
-            let refs = vf.variables[v].references.len()
-            self_.lines.push("$name [$used] $refs")
-        }
-    }
-    fn before_declaring_variable(mut self_: Log, vf: VariableForce, vf_cx: VariableForceCx, var: u64) {}
-    fn after_declaring_variable(mut self_: Log, vf: VariableForce, vf_cx: VariableForceCx, var: u64) {}
-}
-
-fn report(code: str) -> str needs { prism.C, std.sys.Env } {
-    let bytes: [u8] = code
-    let parse = prism.parse(bytes, .Latest)
-    let tree = Tree.new(parse, parse.source(), true)
-    let log = Log { lines: [] }
-    let _ = VariableForce.run(tree, mut log)
+/// Each variable of the scopes in `left` with whether its assignments are used
+/// and how many references it has.
+priv fn describe(force: VariableForce, left: [u64]) -> str {
     let out = ""
-    for line in log.lines {
-        if !out.is_empty() { out.push(", ") }
-        out.push(line)
+    for scope_id in left {
+        for id in force.scopes[scope_id].variables {
+            let variable = force.variables[id]
+            if !out.is_empty() { out.push(", ") }
+            out.push("${std.text.from_utf8_lossy(variable.name)} [")
+            for assignment in variable.assignments { out.push(if variable.uses(assignment) { "u" } else { "-" }) }
+            out.push("] ${variable.references.len()}")
+        }
     }
     move out
 }
 
-fn sexp(code: str) -> str needs { prism.C } {
-    let bytes: [u8] = code
-    let parse = prism.parse(bytes, .Latest)
-    let tree = Tree.new(parse, parse.source(), true)
-    match tree.root {
-        .Some(r) => tree.sexp(r)
+priv fn report(code: str) -> str needs { prism.C, std.sys.Env } {
+    let parse = prism.parse(code, .Latest)
+    let tree = Tree.new(parse, true)
+    let force = VariableForce.of(tree)
+    describe(force, force.left)
+}
+
+priv fn sexp(code: str) -> str needs { prism.C } {
+    let parse = prism.parse(code, .Latest)
+    let tree = Tree.new(parse, true)
+    match tree.root() {
+        .Some(root) => std.text.replace(tree.sexp(root), "Kind.", "")
         .None => "none"
     }
 }
 
-fn check(got: str, want: str) { if got != want { rs.panic("want [$want] got [$got]") } }
+priv fn Tree.sexp(tree: Tree, n: u64) -> str {
+    let name_slot: u64 = if tree.kind(n) is .Send | .OpAsgn | .Itblock { 1 } else { 0 }
+    let out = "(${tree.kind(n)}"
+    for slot in 0..tree.slots(n) {
+        out.push(" ")
+        if tree.child(n, slot) is .Some(child) {
+            out.push(tree.sexp(child))
+        } else if slot == name_slot && !tree.name(n).is_empty() {
+            out.push(":${std.text.from_utf8_lossy(tree.name(n))}")
+        } else {
+            out.push("nil")
+        }
+    }
+    out.push(")")
+    move out
+}
+
+priv fn check(got: str, want: str) { if got != want { rs.panic("want [$want] got [$got]") } }
 
 test "unused and used assignments" {
     provide { std.sys.Host, prism.C } {
@@ -117,35 +121,22 @@ test "parser shaped tree" {
 
 test "literal equality" {
     provide { std.sys.Host, prism.C } {
-        let bytes: [u8] = "[1i, 1.0i, 2i]"
-        let parse = prism.parse(bytes, .Latest)
-        let tree = Tree.new(parse, parse.source(), true)
-        let array = rs.opt.unwrap(tree.root)
-        assert(tree.parser_eq(rs.opt.unwrap(tree.child_node(array, 0)), rs.opt.unwrap(tree.child_node(array, 1))))
-        assert(!tree.parser_eq(rs.opt.unwrap(tree.child_node(array, 0)), rs.opt.unwrap(tree.child_node(array, 2))))
+        let parse = prism.parse("[1i, 1.0i, 2i]", .Latest)
+        let tree = Tree.new(parse, true)
+        let elements: Vec<u64> = [tree.child(1, slot) ?? 0 for slot in 0..3]
+        assert(tree.equal(elements[0], elements[1]))
+        assert(!tree.equal(elements[0], elements[2]))
     }
 }
 
 test "the shared force stops at the raiser's event" {
     provide { std.sys.Host, prism.C } {
-        let bytes: [u8] = "def f; a = 1; end; def g; b = 1; end; c = 1"
-        let parse = prism.parse(bytes, .Latest)
-        let tree = Tree.new(parse, parse.source(), true)
-        let delivered = Log { lines: [] }
-        let _ = VariableForce.run_until(tree, mut delivered, .Some(Stop { event: 1, deliver: true }))
-        check_lines(delivered, "a [-] 0;")
-        let held = Log { lines: [] }
-        let run = VariableForce.run_until(tree, mut held, .Some(Stop { event: 1, deliver: false }))
-        check_lines(held, "")
-        assert(run.scopes.len() == 2)
+        let parse = prism.parse("def f; a = 1; end; def g; b = 1; end; c = 1", .Latest)
+        let tree = Tree.new(parse, true)
+        let force = VariableForce.of(tree)
+        check(describe(force, force.left_by(.Some(Stop { leaving: 1, heard: true }))), "a [-] 0")
+        check(describe(force, force.left_by(.Some(Stop { leaving: 1, heard: false }))), "")
+        // It never entered `g`.
+        assert(force.declared_by(.Some(Stop { leaving: 1, heard: false })).len()) == 1
     }
-}
-
-fn check_lines(log: Log, want: str) {
-    let out = ""
-    for line in log.lines {
-        out.push(line)
-        out.push(";")
-    }
-    check(out, want)
 }
