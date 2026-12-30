@@ -38,24 +38,9 @@ pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec
     let check = Check { cop, file, binary: file.source.encoding().is_binary(), offenses: [], seen: Set.new() }
     for id in nodes.ids_of_any([.DefNode, .AliasMethodNode, .CallNode]) {
         let node = nodes.node(id)
-        if check.visit(node, id) is .Err(raised) {
-            let (line, column) = file.source.line_index().line_col(node.location().start())
-            file.cop_error(rn.cops.CopError {
-                cop: COP_NAME,
-                line: .Some(line),
-                column: .Some(column),
-                class: raised.class,
-                message: raised.message,
-            })
-        }
+        if move check.visit(node, id) is .Err(raised) { raised.report(file, COP_NAME, node.location().start()) }
     }
     move check.offenses
-}
-
-/// An exception RuboCop raises in a node's callback.
-struct Raised {
-    class: str
-    message: str
 }
 
 struct Check {
@@ -68,7 +53,7 @@ struct Check {
     seen: Set<(u64, u64)>
 }
 
-priv fn Check.visit(mut check: Check, node: prism.Node, id: u32) -> Result<(), Raised> needs { prism.C, rx.Cache } {
+priv fn Check.visit(mut check: Check, node: prism.Node, id: u32) -> Result<(), rn.cops.util.ruby_name.Raised> needs { prism.C, rx.Cache } {
     if node.as_call_node() is .Some(call) { return check.on_send(call) }
     if node.as_def_node() is .Some(def) { return check.on_def(def, id) }
     if node.as_alias_method_node() is .Some(alias)
@@ -80,10 +65,10 @@ priv fn Check.visit(mut check: Check, node: prism.Node, id: u32) -> Result<(), R
 }
 
 /// `on_def` and `on_defs`.
-priv fn Check.on_def(mut check: Check, def: prism.DefNode, id: u32) -> Result<(), Raised> needs { rx.Cache } {
+priv fn Check.on_def(mut check: Check, def: prism.DefNode, id: u32) -> Result<(), rn.cops.util.ruby_name.Raised> needs { rx.Cache } {
     let token = def.name().as_slice()
     if rn.cops.util.nil_methods.operator_method(token) { return .Ok(()) }
-    let name = Name { bytes: check.parser_bytes(token), binary: check.binary }
+    let name = rn.cops.util.ruby_name.Name.in_buffer(token, check.file.source)
     let range = def.name_loc()
     match check.judge(name)? {
         .Fine => {}
@@ -91,20 +76,14 @@ priv fn Check.on_def(mut check: Check, def: prism.DefNode, id: u32) -> Result<()
         .WrongStyle => match rn.cops.mixins.configurable_formatting.class_emitter_method(check.file.nodes(), id) {
             .Ok(true) => {}
             .Ok(false) => check.add_style(range.start(), range.end())
-            .Err(()) => return .Err(Raised { class: "NoMethodError", message: "undefined method `defs_type?' for nil" })
+            .Err(()) => return .Err(rn.cops.util.ruby_name.Raised { class: "NoMethodError", message: "undefined method `defs_type?' for nil" })
         }
     }
     .Ok(())
 }
 
-/// Source bytes as Parser's buffer holds them: UTF-8, or as they are in a
-/// binary file.
-priv fn Check.parser_bytes(check: Check, bytes: [u8]) -> Vec<u8> {
-    if check.binary { bytes.to_vec() } else { std.bytes.of_str(check.file.source.decode_bytes(bytes)) }
-}
-
 /// `on_send`, which has no `on_csend` alias.
-priv fn Check.on_send(mut check: Check, call: prism.CallNode) -> Result<(), Raised> needs { prism.C, rx.Cache } {
+priv fn Check.on_send(mut check: Check, call: prism.CallNode) -> Result<(), rn.cops.util.ruby_name.Raised> needs { prism.C, rx.Cache } {
     if call.is_safe_navigation() { return .Ok(()) }
     let method = call.name().as_slice()
     if method == b"new" {
@@ -134,7 +113,7 @@ priv fn Check.on_send(mut check: Check, call: prism.CallNode) -> Result<(), Rais
 }
 
 /// The members of `Struct.new`, after the class name if a string gives one.
-priv fn Check.on_struct(mut check: Check, call: prism.CallNode) -> Result<(), Raised> needs { prism.C, rx.Cache } {
+priv fn Check.on_struct(mut check: Check, call: prism.CallNode) -> Result<(), rn.cops.util.ruby_name.Raised> needs { prism.C, rx.Cache } {
     let first = true
     for argument in parser_arguments(call) {
         if check.literal(argument) is .Some(name) && !(first && name.is_string) {
@@ -145,7 +124,7 @@ priv fn Check.on_struct(mut check: Check, call: prism.CallNode) -> Result<(), Ra
     .Ok(())
 }
 
-priv fn Check.handle_attr_accessor(mut check: Check, call: prism.CallNode) -> Result<(), Raised> needs { prism.C, rx.Cache } {
+priv fn Check.handle_attr_accessor(mut check: Check, call: prism.CallNode) -> Result<(), rn.cops.util.ruby_name.Raised> needs { prism.C, rx.Cache } {
     let arguments = parser_arguments(call)
     for argument in arguments {
         let .Some(literal) = check.literal(argument) else { continue }
@@ -155,7 +134,7 @@ priv fn Check.handle_attr_accessor(mut check: Check, call: prism.CallNode) -> Re
                 // `register_forbidden_name(send)` names the last argument,
                 // whichever is forbidden.
                 let last = arguments[arguments.len() - 1]
-                let name = Name { bytes: [], binary: false }
+                let name = rn.cops.util.ruby_name.Name { bytes: [], binary: false }
                 if check.literal(last) is .Some(found) { name = found.name }
                 check.add_forbidden(name, last.location().start(), last.location().end())
             }
@@ -170,12 +149,12 @@ priv fn Check.handle_attr_accessor(mut check: Check, call: prism.CallNode) -> Re
 
 /// `handle_method_name`: a forbidden name is reported at the literal, one
 /// in the wrong style at `begin..end`.
-priv fn Check.handle_method_name(mut check: Check, literal: Literal, begin: u64, end: u64) -> Result<(), Raised> needs { rx.Cache } {
+priv fn Check.handle_method_name(mut check: Check, literal: Literal, begin: u64, end: u64) -> Result<(), rn.cops.util.ruby_name.Raised> needs { rx.Cache } {
     let name = literal.name
     if !check.cop.string_op_first && name.is_broken() {
         // `name.to_sym` is then the first to look at the characters.
         let inspected = std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.quoted(name.bytes, .Utf8, true))
-        return .Err(Raised { class: "EncodingError", message: "invalid symbol in encoding UTF-8 :${inspected}" })
+        return .Err(rn.cops.util.ruby_name.Raised { class: "EncodingError", message: "invalid symbol in encoding UTF-8 :${inspected}" })
     }
     match check.judge(name)? {
         .Fine => {}
@@ -194,62 +173,20 @@ enum Verdict {
 
 /// What the configuration makes of a name, tried in RuboCop's order: allowed
 /// patterns, forbidden identifiers and patterns, then the format.
-priv fn Check.judge(check: Check, name: Name) -> Result<Verdict, Raised> needs { rx.Cache } {
-    if name.is_broken() { return .Err(Raised { class: "ArgumentError", message: "invalid byte sequence in UTF-8" }) }
+priv fn Check.judge(check: Check, name: rn.cops.util.ruby_name.Name) -> Result<Verdict, rn.cops.util.ruby_name.Raised> needs { rx.Cache } {
+    if name.is_broken() { return .Err(rn.cops.util.ruby_name.Raised { class: "ArgumentError", message: "invalid byte sequence in UTF-8" }) }
     let cop = check.cop
     let text = name.text()
-    let binary = name.binary && !std.bytes.is_ascii(name.bytes)
-    if any_match(cop.allowed_patterns, text, binary)? { return .Ok(.Fine) }
-    if cop.forbidden_identifiers.include(text) || any_match(cop.forbidden_patterns, text, binary)? { return .Ok(.Forbidden) }
+    if name.any_match(cop.allowed_patterns)? { return .Ok(.Fine) }
+    if cop.forbidden_identifiers.include(text) || name.any_match(cop.forbidden_patterns)? { return .Ok(.Forbidden) }
     // The format is anchored with `^` and `$`, so any line may match.
     let styled = if text.contains("\n") { text.split("\n").any({ line => cop.style.matches(line) }) } else { cop.style.matches(text) }
     .Ok(if styled { .Fine } else { .WrongStyle })
 }
 
-/// `regexps.any? { _1.match?(name) }`. A regexp with a fixed (UTF-8) encoding
-/// raises on a `binary` name, one with a byte above 0x7F.
-priv fn any_match(regexps: [rn.config.value.Regexp], text: str, binary: bool) -> Result<bool, Raised> needs { rx.Cache } {
-    for regexp in regexps {
-        if binary && fixed_utf8(regexp) {
-            return .Err(Raised {
-                class: "Encoding::CompatibilityError",
-                message: "incompatible encoding regexp match (UTF-8 regexp with ASCII-8BIT string)",
-            })
-        }
-        if regexp.is_match(text) { return .Ok(true) }
-    }
-    .Ok(false)
-}
-
-/// Whether Ruby gives the regexp a fixed (UTF-8) encoding. Decided from the
-/// source as Ruby does, skipping comments, rather than from the loader's
-/// `FIXEDENCODING` bit, which doesn't skip them.
-priv fn fixed_utf8(regexp: rn.config.value.Regexp) -> bool {
-    regexp.options & rn.config.value.Regexp.NOENCODING == 0
-        && rn.cops.util.fixed_utf8(regexp.source, regexp.options & rn.config.value.Regexp.EXTENDED != 0)
-}
-
-/// A name as the Ruby string RuboCop has: ASCII-8BIT when `binary`, else
-/// UTF-8, which an escape such as `"\xE9"` can leave broken.
-struct Name {
-    bytes: Vec<u8>
-    binary: bool
-}
-
-priv fn Name.is_broken(name: Name) -> bool { !name.binary && !std.bytes.is_valid_utf8(name.bytes) }
-
-/// The name as text to match. A binary string's high bytes are in none of the
-/// classes the formats use, and neither is U+FFFD.
-priv fn Name.text(name: Name) -> str {
-    if !name.binary || std.bytes.is_ascii(name.bytes) { return std.text.from_utf8_lossy(name.bytes) }
-    let text = str.with_capacity(name.bytes.len())
-    for b in name.bytes { text.push_scalar(if b < 0x80 { b.to_u32() } else { 0xFFFD }) }
-    move text
-}
-
 /// A Parser `sym` or `str`.
 struct Literal {
-    name: Name
+    name: rn.cops.util.ruby_name.Name
     is_string: bool
     begin: u64
     end: u64
@@ -266,12 +203,12 @@ priv fn Check.literal(check: Check, node: prism.Node) -> Option<Literal> needs {
         if rn.cops.util.parser_literal.is_dstr(string) { return .None }
         (string.unescaped(), string.is_forced_utf8_encoding(), true)
     } else if node.kind() == .SourceFileNode {
-        let name = Name { bytes: std.bytes.of_str(check.file.path), binary: check.binary }
+        let name = rn.cops.util.ruby_name.Name { bytes: std.bytes.of_str(check.file.path), binary: check.binary }
         return .Some(Literal { name, is_string: true, begin: range.start(), end: range.end() })
     } else {
         return .None
     }
-    let name = Name {
+    let name = rn.cops.util.ruby_name.Name {
         bytes: rn.cops.util.parser_literal.literal_value(node, value, check.file.source),
         binary: check.binary && !(utf8_escape && check.cop.binary_utf8_escapes),
     }
@@ -294,10 +231,10 @@ priv fn range_position(call: prism.CallNode) -> (u64, u64) {
 }
 
 /// `register_forbidden_name`. RuboCop writes a binary name's bytes as they are.
-priv fn Check.add_forbidden(mut check: Check, name: Name, begin: u64, end: u64) {
-    let quote = rn.source.Quote.of_bytes(name.bytes, name.binary)
-    let message = "`${quote.text}` is forbidden, use another method name instead."
-    check.add(rn.offense.Offense.new(COP_NAME, message, begin, end).with_message_state(quote.state(rn.rstring.State.FORMATTED_BINARY)))
+priv fn Check.add_forbidden(mut check: Check, name: rn.cops.util.ruby_name.Name, begin: u64, end: u64) {
+    let (quoted, state) = name.quote()
+    let message = "`${quoted}` is forbidden, use another method name instead."
+    check.add(rn.offense.Offense.new(COP_NAME, message, begin, end).with_message_state(state))
 }
 
 priv fn Check.add_style(mut check: Check, begin: u64, end: u64) {
