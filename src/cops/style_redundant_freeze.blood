@@ -4,305 +4,210 @@ pub const COP_NAME: str = "Style/RedundantFreeze"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, native: Option.Some(rn.cops.NativeCop.StyleRedundantFreeze), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, src/default corpus repos, edge files (magic comments true/false/yes/absent/late, Emacs/Vim, BOM, CRLF, tabs, __END__, binary/EUC-JP, heredocs, signed literals, op-asgn) under target Ruby 2.7/3.0/3.3/3.4, StringLiteralsFrozenByDefault true/false and ParserEngine parser_whitequark/parser_prism/prism; -a/-A byte-identical." }
 
-pub const MSG: str = "Do not freeze immutable objects, as freezing them has no effect."
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct RedundantFreeze {
-
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let frozen_by_default = config.all_cops("StringLiteralsFrozenByDefault") is .Some(frozen) && frozen.truthy()
+    .Ok(.StyleRedundantFreeze(Box.new(Configured { ruby30: config.target_ruby_version() >= 3.0, frozen_by_default, whitequark: config.parser_engine() == "parser_whitequark" })))
 }
 
-pub fn RedundantFreeze.name(self_: RedundantFreeze) -> str from {} { COP_NAME }
-
-pub fn RedundantFreeze.configure(self_: RedundantFreeze, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantFreezeCfg(Box.new(Cfg { ruby30: config.target_ruby_version() >= 3.0, frozen_by_default: (match config.all_cops("StringLiteralsFrozenByDefault") { .Some(x0_) => x0_.truthy(), .None => false }), whitequark: config.parser_engine() == "parser_whitequark" })))
-}
-
-pub fn RedundantFreeze.native_autocorrect(self_: RedundantFreeze) -> bool { true }
-
 @derive(Copy)
-pub struct Cfg {
-    /// `target_ruby_version >= 3.0`.
+pub struct Configured {
+    /// `target_ruby_version >= 3.0`
     ruby30: bool
-    /// `AllCops: StringLiteralsFrozenByDefault` (Ruby truthiness).
+    /// `AllCops: StringLiteralsFrozenByDefault`
     frozen_by_default: bool
     /// The AST comes from the Parser gem rather than Prism's translation.
     whitequark: bool
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer, rx.Cache } {
-    let (w, w_cx) = (Walker { frozen_enabled: rs.Once {}, signs: Map.new(), offenses: [] }, WalkerCx { cfg: self_, file })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.tokens.lex.Lexer, rx.Cache } {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) {
-        let node = nodes.node(id)
-        if node.as_call_node() is .Some(n) { w.visit_call_node(w_cx, n) } else if node.as_call_operator_write_node() is .Some(n) { w.visit_call_operator_write_node(w_cx, n) } else if node.as_call_or_write_node() is .Some(n) { w.visit_call_or_write_node(w_cx, n) } else if node.as_call_and_write_node() is .Some(n) { w.visit_call_and_write_node(w_cx, n) }
-    }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-    file: view rn.cops.FileContext
-}
-
-pub struct Walker {
-    /// `frozen_string_literals_enabled?`, computed on first use.
-    frozen_enabled: rs.Once
-    /// Folded numeric literals (Parser gem): literal start => sign start.
-    signs: Map<u64, u64>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// One Parser `send` of `freeze` (no `&.`): its receiver, dot, selector
-/// and Prism range.
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, receiver: Option<prism.Node>, dot: Option<prism.Location>, selector: Option<prism.Location>, range: (u64, u64)) needs { rn.tokens.lex.Lexer, rx.Cache } {
-    let .Some(receiver) = receiver else { return }
-    let shape = Shape { whitequark: self__cx.cfg.whitequark }
-    if !(self_.immutable_literal(self__cx, shape, receiver) || shape.operation_produces_immutable_object(receiver)) { return }
-    let (.Some(dot), .Some(selector)) = (dot, selector) else { return }
-    let begin = (self_.signs.get_cloned(range.0) ?? range.0)
-    let edit = rn.offense.Edit { begin: dot.start(), end: selector.end(), replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None }
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, range.1, Option<Vec<rn.offense.Edit>>.Some([edit])))
-}
-
-pub fn Walker.immutable_literal(self_: Walker, self__cx: WalkerCx, shape: Shape, node: prism.Node) -> bool needs { rn.tokens.lex.Lexer, rx.Cache } {
-    match strip_parenthesis(shape.parser_node(node)) {
-        .Some(first) => self_.stripped_immutable_literal(self__cx, shape, shape.parser_node(first))
-        .None => self_.stripped_immutable_literal(self__cx, shape, node)
-    }
-}
-
-pub fn Walker.stripped_immutable_literal(self_: Walker, self__cx: WalkerCx, shape: Shape, node: prism.Node) -> bool needs { rn.tokens.lex.Lexer, rx.Cache } {
-    if is_immutable_literal(node) || self_.frozen_string_literal(self__cx, shape, node) { return true }
-    self__cx.cfg.ruby30 && (node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some() || node.as_range_node().is_some())
-}
-
-/// `FrozenStringLiteral#frozen_string_literal?`.
-pub fn Walker.frozen_string_literal(self_: Walker, self__cx: WalkerCx, shape: Shape, node: prism.Node) -> bool needs { rn.tokens.lex.Lexer, rx.Cache } {
-    let frozen_string = if self__cx.cfg.ruby30 {
-        // `uninterpolated_string? || uninterpolated_heredoc?` (the second
-        // implies the first).
-        is_str(node) || (match node.as_interpolated_string_node() { .Some(d) => !shape.has_interpolation(d.parts()), .None => false })
-    } else {
-        is_str(node) || node.as_interpolated_string_node().is_some()
-    }
-    frozen_string && ({
-        rn.cops.style_redundant_freeze.frozen_string_literal.frozen_string_literals_enabled(self__cx.file, self__cx.cfg.frozen_by_default)
-    })
-}
-
-/// The `send` inside an `op_asgn`/`or_asgn`/`and_asgn`: from the
-/// receiver through the selector.
-pub fn Walker.check_write(mut self_: Walker, self__cx: WalkerCx, receiver: Option<prism.Node>, dot: Option<prism.Location>, selector: Option<prism.Location>) needs { rn.tokens.lex.Lexer, rx.Cache } {
-    let (.Some(r), .Some(s)) = (receiver, selector) else { return }
-    let range = (r.location().start(), s.end())
-    self_.check(self__cx, receiver, dot, selector, range)
-}
-
-/// `strip_parenthesis`: the first child of a `begin` with children
-/// (`None` leaves the node as it is).
-pub fn strip_parenthesis(node: prism.Node) -> Option<prism.Node> {
-    let body = (match (match node.as_parentheses_node() { .Some(t2_) => t2_, .None => return .None }).body() { .Some(t1_) => t1_, .None => return .None })
-    match body.as_statements_node() {
-        .Some(s) => s.body().first()
-        .None => .Some(body)
-    }
-}
-
-/// The single statement of a `(begin X)`: a parenthesized expression of
-/// exactly one statement.
-pub fn paren_single(node: prism.Node) -> Option<prism.Node> {
-    let body = (match (match node.as_parentheses_node() { .Some(t4_) => t4_, .None => return .None }).body() { .Some(t3_) => t3_, .None => return .None })
-    match body.as_statements_node() {
-        .Some(s) => {
-            let list = s.body()
-            if list.len() == 1 { list.first() } else { .None }
+    let offenses: Vec<rn.offense.Offense> = []
+    // `frozen_string_literals_enabled?`, computed for the first string.
+    let strings_frozen: Option<bool> = .None
+    for id in nodes.ids_of_any([.CallNode, .CallOperatorWriteNode, .CallOrWriteNode, .CallAndWriteNode]) {
+        let .Some(freeze) = freeze_of(nodes.node(id)) else { continue }
+        if !cop.is_immutable(freeze.receiver) && !cop.operation_produces_immutable_object(freeze.receiver) {
+            if !cop.is_string(freeze.receiver) { continue }
+            if strings_frozen.is_none() { strings_frozen = .Some(rn.cops.style_redundant_freeze.frozen_string_literal.frozen_string_literals_enabled(file, cop.frozen_by_default)) }
+            if strings_frozen != .Some(true) { continue }
         }
-        .None => .Some(body)
+        let begin = if cop.whitequark { sign_start(nodes, id, freeze.begin) } else { freeze.begin }
+        let edit = rn.offense.Edit.remove(freeze.dot, freeze.selector_end)
+        offenses.push(rn.offense.Offense.new(COP_NAME, "Do not freeze immutable objects, as freezing them has no effect.", begin, freeze.end).corrected_by([move edit]))
     }
+    move offenses
 }
 
-pub fn is_numeric_literal(node: prism.Node) -> bool {
-    node.as_integer_node().is_some() || node.as_float_node().is_some() || node.as_rational_node().is_some() || node.as_imaginary_node().is_some()
+/// A `send` of `freeze` (no `&.`) with a receiver, and its byte offsets.
+@derive(Copy)
+priv struct Freeze {
+    receiver: prism.Node
+    begin: u64
+    dot: u64
+    selector_end: u64
+    end: u64
 }
 
-/// `int` in Parser (`__LINE__` included).
-pub fn is_int(node: prism.Node) -> bool {
-    node.as_integer_node().is_some() || node.as_source_line_node().is_some()
+priv fn freeze_of(node: prism.Node) -> Option<Freeze> {
+    if node.as_call_node() is .Some(call) {
+        if call.name().as_slice() != b"freeze" || call.is_safe_navigation() { return .None }
+        let (begin, end) = rn.shapes.send_range(call)
+        return .Some(Freeze { receiver: call.receiver()?, begin, dot: call.call_operator_loc()?.start(), selector_end: call.message_loc()?.end(), end })
+    }
+    let write = rn.cops.util.attribute_write.of(node)?
+    if write.name != b"freeze" { return .None }
+    let selector_end = write.selector.end()
+    .Some(Freeze { receiver: write.receiver, begin: write.receiver.location().start(), dot: write.operator?.start(), selector_end, end: selector_end })
 }
 
-/// `{float int}`.
-pub fn is_float_or_int(node: prism.Node) -> bool { is_int(node) || node.as_float_node().is_some() }
-
-/// `str` in Parser (`__FILE__` included).
-pub fn is_str(node: prism.Node) -> bool {
-    node.as_string_node().is_some() || node.as_source_file_node().is_some()
+/// Where the `send` that begins at `begin` begins for the Parser gem, which
+/// folds the sign of `- 1.freeze` into the literal.
+priv fn sign_start(nodes: rn.cops.nodes.NodeIndex, id: u32, begin: u64) -> u64 {
+    let child = id
+    while nodes.parent(child) is .Some(parent) {
+        let .Some(call) = nodes.node(parent).as_call_node() else { return begin }
+        if folded_literal(call) is .Some(literal) && literal.location().start() == begin { return call.location().start() }
+        child = parent
+    }
+    begin
 }
 
-/// `Node#immutable_literal?`: `int float sym dsym true false nil complex
-/// rational` (`regopt` is never a receiver).
-pub fn is_immutable_literal(node: prism.Node) -> bool {
-    is_float_or_int(node) || node.as_rational_node().is_some() || node.as_imaginary_node().is_some() || node.as_symbol_node().is_some() || node.as_interpolated_symbol_node().is_some() || node.as_true_node().is_some() || node.as_false_node().is_some() || node.as_nil_node().is_some()
-}
-
-/// A prefix `-@`/`+@` (`- x`, not `x.-@`): its sign.
-pub fn prefix_sign(call: prism.CallNode) -> Option<prism.Location> {
-    if !match (call.name().as_slice()) {
-        k5_ if (k5_ == b"-@" || k5_ == b"+@") => true
+/// `immutable_literal?`, but for strings.
+priv fn Configured.is_immutable(cop: Configured, node: prism.Node) -> bool {
+    match cop.stripped(node).kind() {
+        .IntegerNode | .SourceLineNode | .FloatNode | .RationalNode | .ImaginaryNode => true
+        .SymbolNode | .InterpolatedSymbolNode | .TrueNode | .FalseNode | .NilNode => true
+        .RegularExpressionNode | .InterpolatedRegularExpressionNode | .RangeNode => cop.ruby30
         _ => false
-    } || call.call_operator_loc().is_some() || call.arguments().is_some() || call.block().is_some() { return .None }
-    let msg = (match call.message_loc() { .Some(t6_) => t6_, .None => return .None })
-    let recv = (match call.receiver() { .Some(t7_) => t7_, .None => return .None })
-    (if (msg.end().to_u32() <= recv.location().start().to_u32()) { Option.Some(msg) } else { Option<prism.Location>.None })
-}
-
-/// The numeric literal the Parser gem folds a prefix sign into: the
-/// leftmost node of the receiver's call chain, an unsigned numeric literal
-/// that is not the base of `**`.
-pub fn folded_literal(call: prism.CallNode) -> Option<prism.Node> {
-    (match prefix_sign(call) { .Some(t8_) => t8_, .None => return .None })
-    let cur = (match call.receiver() { .Some(t9_) => t9_, .None => return .None })
-    let parent_pow: bool = false
-    loop {
-        if is_numeric_literal(cur) {
-            let starts_digit = (match rs.seq.first(cur.location().as_slice()) { .Some(x10_) => rs.byte.is_ascii_digit(x10_), .None => false })
-            return (if (starts_digit && !parent_pow) { Option.Some(cur) } else { Option<prism.Node>.None })
-        }
-        let c = (match cur.as_call_node() { .Some(t11_) => t11_, .None => return .None })
-        let r = (match c.receiver() { .Some(t12_) => t12_, .None => return .None })
-        if r.location().start().to_u32() != c.location().start().to_u32() { return .None }
-        parent_pow = c.name().as_slice() == b"**" && c.call_operator_loc().is_none()
-        cur = r
     }
 }
 
-pub const ARITH_SHIFT: [[u8]; 7] = [b"+", b"-", b"*", b"**", b"/", b"%", b"<<"]
-
-pub const ARITH: [[u8]; 6] = [b"+", b"-", b"*", b"**", b"/", b"%"]
-
-pub const COMPARISON: [[u8]; 7] = [b"==", b"===", b"!=", b"<=", b">=", b"<", b">"]
-
-pub const COUNTS: [[u8]; 3] = [b"count", b"length", b"size"]
-
-/// How Prism nodes read as Parser nodes, per parser engine.
-@derive(Copy)
-pub struct Shape {
-    whitequark: bool
+/// `frozen_string_literal?`, given that string literals are frozen. From Ruby
+/// 3.0 on an interpolated one is not.
+priv fn Configured.is_string(cop: Configured, node: prism.Node) -> bool {
+    let string = cop.stripped(node)
+    if string.as_interpolated_string_node() is .Some(interpolated) { return !(cop.ruby30 && rn.cops.util.interpolation.is_in(interpolated.parts(), cop.whitequark)) }
+    string.kind() == .StringNode || string.kind() == .SourceFileNode
 }
 
-/// Calls `f` with the Prism node a Parser node corresponds to: a
-/// prefix sign the Parser gem folds into a literal is read as its
-/// receiver.
-pub fn Shape.parser_node(move self_: Shape, node: prism.Node) -> prism.Node {
-    if self_.whitequark && node.as_call_node() is .Some(call) && folded_literal(call).is_some() && call.receiver() is .Some(r) { return r }
+/// `strip_parenthesis`: the first child of a `begin`, or the node itself.
+priv fn Configured.stripped(cop: Configured, node: prism.Node) -> prism.Node {
+    let .Some(parentheses) = node.as_parentheses_node() else { return node }
+    let .Some(body) = parentheses.body() else { return node }
+    let .Some(statements) = body.as_statements_node() else { return cop.parser_node(body) }
+    if statements.body().first() is .Some(first) { cop.parser_node(first) } else { node }
+}
+
+/// The Prism node a Parser node stands for: a sign that the Parser gem folds
+/// into a literal is not there.
+priv fn Configured.parser_node(cop: Configured, move node: prism.Node) -> prism.Node {
+    if cop.whitequark && node.as_call_node() is .Some(call) && folded_literal(call).is_some() && call.receiver() is .Some(receiver) { return receiver }
     node
 }
 
-/// Whether a `dstr`'s parts have a `begin`, `ivar`, `cvar` or `gvar`
-/// descendant.
-pub fn Shape.has_interpolation(move self_: Shape, parts: prism.NodeList) -> bool {
-    ({
-        let o14_ = false
-        for x13_ in parts.iter() {
-            let part = x13_
-            if (rs.run({ () -> bool =>
-                if part.as_embedded_statements_node().is_some() { return true }
-                if part.as_embedded_variable_node() is .Some(v) {
-                    let v = v.variable()
-                    return v.as_instance_variable_read_node().is_some() || v.as_class_variable_read_node().is_some() || v.as_global_variable_read_node().is_some() || (self_.whitequark && v.as_back_reference_read_node().is_some())
-                }
-                if part.as_interpolated_string_node() is .Some(d) { return self_.has_interpolation(d.parts()) }
-                false
-            })) {
-                o14_ = true
-                break
-            }
-        }
-        o14_
-    })
-}
-
-/// A Parser `send` (not `csend`, not wrapped in a `block`) with its
-/// arguments as Parser counts them (a `&blk` included).
-pub fn Shape.plain_send(move self_: Shape, node: prism.Node) -> Option<(prism.CallNode, Vec<prism.Node>)> {
-    let call = (match self_.parser_node(node).as_call_node() { .Some(t15_) => t15_, .None => return .None })
-    if call.is_safe_navigation() { return .None }
-    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o17_: Vec<prism.Node> = []
-        for x16_ in a.arguments().iter() { o17_.push(x16_) }
-        o17_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    match call.block() {
-        .Some(b) if b.as_block_argument_node().is_some() => args.push(b)
-        .Some(_) => return .None
-        .None => {}
+/// The numeric literal the Parser gem folds a prefix sign into: the leftmost
+/// node of the receiver's call chain, an unsigned literal that is not the base
+/// of `**`.
+priv fn folded_literal(call: prism.CallNode) -> Option<prism.Node> {
+    if !is_prefix_sign(call) { return .None }
+    let node = call.receiver()?
+    let is_base = false
+    while node.as_call_node() is .Some(inner) {
+        let receiver = inner.receiver()?
+        if receiver.location().start() != inner.location().start() { return .None }
+        is_base = inner.name().as_slice() == b"**" && inner.call_operator_loc().is_none()
+        node = receiver
     }
-    .Some((call, args))
+    if is_base || !is_numeric(node) || !std.text.is_ascii_digit(node.location().as_slice()[0]) { return .None }
+    .Some(node)
 }
 
-/// `operation_produces_immutable_object?`.
-pub fn Shape.operation_produces_immutable_object(move self_: Shape, node: prism.Node) -> bool {
-    self_.operation_produces_immutable_object_view(self_.parser_node(node))
+/// A prefix `-@` or `+@` (`- x`, not `x.-@`).
+priv fn is_prefix_sign(call: prism.CallNode) -> bool {
+    let name = call.name().as_slice()
+    if name != b"-@" && name != b"+@" { return false }
+    if call.call_operator_loc().is_some() || call.arguments().is_some() || call.block().is_some() { return false }
+    call.message_loc() is .Some(sign) && call.receiver() is .Some(receiver) && sign.end() <= receiver.location().start()
 }
 
-pub fn Shape.operation_produces_immutable_object_view(move self_: Shape, node: prism.Node) -> bool {
-    if paren_single(node) is .Some(inner) && self_.plain_send(inner) is .Some((call, args)) && args.len() == 1 {
-        let name = call.name()
-        let name = name.as_slice()
-        let receiver = call.receiver()
-        let recv_float_or_int = (match receiver { .Some(r) => is_float_or_int(self_.parser_node(r)), .None => false })
-        // (begin (send {float int} {:+ :- :* :** :/ :% :<<} _))
-        if recv_float_or_int && rs.seq.contains(ARITH_SHIFT, name) { return true }
-        // (begin (send #numeric_operation? {:+ :- :* :** :/ :%} {float int}))
-        if (match receiver { .Some(r) => self_.numeric_operation(r), .None => false }) && rs.seq.contains(ARITH, name) && is_float_or_int(self_.parser_node(args[0])) { return true }
-        // (begin (send _ {:== :=== :!= :<= :>= :< :>} _))
-        if rs.seq.contains(COMPARISON, name) { return true }
+priv fn is_numeric(node: prism.Node) -> bool {
+    match node.kind() {
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => true
+        _ => false
     }
-    // (send _ {:count :length :size} ...) and
-    // (any_block (send _ {:count :length :size} ...) ...)
-    (match node.as_call_node() { .Some(c) => !c.is_safe_navigation() && rs.seq.contains(COUNTS, c.name().as_slice()), .None => false })
 }
 
-/// `numeric_operation?`.
-pub fn Shape.numeric_operation(move self_: Shape, node: prism.Node) -> bool {
-    self_.numeric_operation_view(self_.parser_node(node))
+/// `operation_produces_immutable_object?`
+priv fn Configured.operation_produces_immutable_object(cop: Configured, node: prism.Node) -> bool {
+    if grouped(node) is .Some(inner) && cop.operation(inner) is .Some(operation) && cop.is_immutable_operation(operation) { return true }
+    // (send _ {:count :length :size} ...), with a block or without.
+    let .Some(call) = cop.parser_node(node).as_call_node() else { return false }
+    let name = call.name().as_slice()
+    (name == b"count" || name == b"length" || name == b"size") && !call.is_safe_navigation()
 }
 
-pub fn Shape.numeric_operation_view(move self_: Shape, node: prism.Node) -> bool {
+priv fn Configured.is_immutable_operation(cop: Configured, operation: Operation) -> bool {
+    // (begin (send _ {:== :=== :!= :<= :>= :< :>} _))
+    if rn.cops.util.expression.is_comparison(operation.name) { return true }
+    let arithmetic = is_arithmetic(operation.name)
+    if !arithmetic && operation.name != b"<<" { return false }
+    let .Some(receiver) = operation.receiver else { return false }
+    // (begin (send {float int} {:+ :- :* :** :/ :% :<<} _))
+    if is_float_or_int(cop.parser_node(receiver)) { return true }
+    // (begin (send #numeric_operation? {:+ :- :* :** :/ :%} {float int}))
+    arithmetic && is_float_or_int(cop.parser_node(operation.argument)) && cop.is_numeric_operation(receiver)
+}
+
+/// `numeric_operation?`
+priv fn Configured.is_numeric_operation(cop: Configured, node: prism.Node) -> bool {
+    let node = cop.parser_node(node)
     if is_float_or_int(node) { return true }
-    if node.as_parentheses_node().is_some() {
-        return (match paren_single(node) { .Some(n) => self_.numeric_operation(n), .None => false })
-    }
-    if self_.plain_send(node) is .Some((call, args)) {
-        return args.len() == 1 && rs.seq.contains(ARITH, call.name().as_slice()) && (match call.receiver() { .Some(r) => self_.numeric_operation(r), .None => false }) && self_.numeric_operation(args[0])
-    }
-    false
+    if node.kind() == .ParenthesesNode { return grouped(node) is .Some(inner) && cop.is_numeric_operation(inner) }
+    let .Some(operation) = cop.operation(node) else { return false }
+    let .Some(receiver) = operation.receiver else { return false }
+    is_arithmetic(operation.name) && cop.is_numeric_operation(receiver) && cop.is_numeric_operation(operation.argument)
 }
 
-pub fn Walker.visit_call_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallNode) needs { rn.tokens.lex.Lexer, rx.Cache } {
-    if self__cx.cfg.whitequark && folded_literal(node) is .Some(lit) && node.message_loc() is .Some(sign) {
-        let _ = self_.signs.insert(lit.location().start(), sign.start())
-    }
-    if !node.is_safe_navigation() && node.name().as_slice() == b"freeze" {
-        self_.check(self__cx, node.receiver(), node.call_operator_loc(), node.message_loc(), rn.shapes.send_range(node))
+/// A `send` with one Parser argument.
+@derive(Copy)
+priv struct Operation {
+    receiver: Option<prism.Node>
+    name: [u8]
+    argument: prism.Node
+}
+
+priv fn Configured.operation(cop: Configured, node: prism.Node) -> Option<Operation> {
+    let call = cop.parser_node(node).as_call_node()?
+    if call.is_safe_navigation() { return .None }
+    .Some(Operation { receiver: call.receiver(), name: call.name().as_slice(), argument: only_argument(call)? })
+}
+
+/// The argument, a `&blk` included, of a call with just one and no block.
+priv fn only_argument(call: prism.CallNode) -> Option<prism.Node> {
+    if call.block() is .Some(block) { return if block.kind() == .BlockArgumentNode && call.arguments().is_none() { .Some(block) } else { .None } }
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() == 1 { arguments.first() } else { .None }
+}
+
+/// The `X` of a `(begin X)`: the only statement between parentheses.
+priv fn grouped(node: prism.Node) -> Option<prism.Node> {
+    let body = node.as_parentheses_node()?.body()?
+    let .Some(statements) = body.as_statements_node() else { return .Some(body) }
+    let list = statements.body()
+    if list.len() == 1 { list.first() } else { .None }
+}
+
+/// `{float int}`, `__LINE__` included.
+priv fn is_float_or_int(node: prism.Node) -> bool {
+    match node.kind() {
+        .IntegerNode | .SourceLineNode | .FloatNode => true
+        _ => false
     }
 }
 
-pub fn Walker.visit_call_operator_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOperatorWriteNode) needs { rn.tokens.lex.Lexer, rx.Cache } {
-    if !node.is_safe_navigation() && node.read_name().as_slice() == b"freeze" {
-        self_.check_write(self__cx, node.receiver(), node.call_operator_loc(), node.message_loc())
-    }
-}
-
-pub fn Walker.visit_call_or_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallOrWriteNode) needs { rn.tokens.lex.Lexer, rx.Cache } {
-    if !node.is_safe_navigation() && node.read_name().as_slice() == b"freeze" {
-        self_.check_write(self__cx, node.receiver(), node.call_operator_loc(), node.message_loc())
-    }
-}
-
-pub fn Walker.visit_call_and_write_node(mut self_: Walker, self__cx: WalkerCx, node: prism.CallAndWriteNode) needs { rn.tokens.lex.Lexer, rx.Cache } {
-    if !node.is_safe_navigation() && node.read_name().as_slice() == b"freeze" {
-        self_.check_write(self__cx, node.receiver(), node.call_operator_loc(), node.message_loc())
-    }
+/// `{:+ :- :* :** :/ :%}`
+priv fn is_arithmetic(name: [u8]) -> bool {
+    name == b"+" || name == b"-" || name == b"*" || name == b"**" || name == b"/" || name == b"%"
 }

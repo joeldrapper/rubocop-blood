@@ -2,15 +2,32 @@ namespace rn.cops.style_stabby_lambda_parentheses
 
 pub const COP_NAME: str = "Style/StabbyLambdaParentheses"
 
-pub const MSG_REQUIRE: str = "Wrap stabby lambda arguments with parentheses."
-
-pub const MSG_NO_REQUIRE: str = "Do not wrap stabby lambda arguments with parentheses."
-
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleStabbyLambdaParentheses), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus (g01-g02), 10 corpus variants (copdiff + difftest), -a/-A (corpus + spec mini corpus); fixtures for EnforcedStyle require_parentheses/require_no_parentheses/invalid at TargetRubyVersion 2.6/2.7/3.4 incl. -a/-A: anonymous */**/&/**nil params, comment/backslash/tab padding, braced vs brace-less hashes, blocks/numblock/itblock/lambdas in defaults, mlhs first vs later, block locals, heredoc/dstr/xstr/%w defaults, multiline, nested lambdas, `_1`/`it` lambdas, directives, CRLF, Shift_JIS" }
 
-@derive(Copy)
-pub struct StabbyLambdaParentheses {
+pub const AUTOCORRECTS: bool = true
 
+priv const MSG_REQUIRE: str = "Wrap stabby lambda arguments with parentheses."
+
+priv const MSG_NO_REQUIRE: str = "Do not wrap stabby lambda arguments with parentheses."
+
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // `ConfigurableEnforcedStyle#style`: `EnforcedStyle.to_sym`, which must be
+    // one of `SupportedStyles` (mapped `to_sym`); anything else raises
+    // upstream, so the bridge reproduces it.
+    let .Some(rn.config.value.Value.Str(name)) = options.get("EnforcedStyle") else { return .Err("unsupported EnforcedStyle") }
+    let .Some(rn.config.value.Value.Array(supported)) = options.get("SupportedStyles") else { return .Err("unsupported SupportedStyles") }
+    let listed = false
+    for item in supported {
+        let .Some(item) = item.as_str() else { return .Err("unsupported SupportedStyles") }
+        if item == name { listed = true }
+    }
+    if !listed { return .Err("unsupported SupportedStyles") }
+    let style: Style = match name {
+        "require_parentheses" => .RequireParentheses
+        "require_no_parentheses" => .RequireNoParentheses
+        _ => return .Err("unsupported EnforcedStyle ${name}")
+    }
+    .Ok(.StyleStabbyLambdaParentheses(Box.new(Configured { style })))
 }
 
 @derive(Copy, Eq)
@@ -20,151 +37,71 @@ pub enum Style {
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {
     style: Style
 }
 
-pub fn StabbyLambdaParentheses.name(self_: StabbyLambdaParentheses) -> str from {} { COP_NAME }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    check(file.nodes(), file.source.raw, cop.style)
+}
 
-pub fn StabbyLambdaParentheses.configure(self_: StabbyLambdaParentheses, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `ConfigurableEnforcedStyle#style`: `EnforcedStyle.to_sym`, which
-    // must be one of `SupportedStyles` (mapped `to_sym`); anything else
-    // raises upstream, so the bridge reproduces it.
-    let style_name = match cop_config.get("EnforcedStyle") {
-        .Some(rn.config.value.Value.Str(s)) => s
-        v => return .Err("unsupported EnforcedStyle ${rs.debug_option(v)}")
-    }
-    match cop_config.get("SupportedStyles") {
-        v => {
-            let supported = match v {
-                .Some(rn.config.value.Value.Array(items)) => items.all({ i => match i {
-                    rn.config.value.Value.Str(_) => true
-                    _ => false
-                } }) && items.any({ i => i.as_str() == Option.Some(style_name) })
-                _ => false
-            }
-            if !supported { return .Err("unsupported SupportedStyles ${rs.debug_option(v)}") }
+priv fn check(nodes: rn.cops.nodes.NodeIndex, src: [u8], style: Style) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.LambdaNode) {
+        if nodes.node(id).as_lambda_node() is .Some(lambda) && offense(nodes, lambda, src, style) is .Some(found) {
+            offenses.push(move found)
         }
     }
-    let style = match style_name {
-        "require_parentheses" => Style.RequireParentheses
-        "require_no_parentheses" => Style.RequireNoParentheses
-        s => return .Err("unsupported EnforcedStyle ${s}")
-    }
-    .Ok(rn.cops.ConfiguredCop.StyleStabbyLambdaParenthesesCfg(Box.new(Cfg { style })))
+    move offenses
 }
 
-pub fn StabbyLambdaParentheses.native_autocorrect(self_: StabbyLambdaParentheses) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), file.source.raw, self_.style) }
-
-pub fn check(nodes: rn.cops.nodes.NodeIndex, src: [u8], style: Style) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Visitor { style, offenses: [] }, VisitorCx { src })
-    for (_, n) in nodes.of(prism.Kind.LambdaNode) { v.check_lambda(v_cx, rs.opt.unwrap(n.as_lambda_node())) }
-    v.offenses
-}
-
-/// What [Visitor] reads but never changes.
-@derive(Copy)
-pub struct VisitorCx {
-    src: [u8]
-}
-
-pub struct Visitor {
-    style: Style
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Visitor.check_lambda(mut self_: Visitor, self__cx: VisitorCx, node: prism.LambdaNode) {
-    let .Some(args) = (match node.parameters() { .Some(p) => p.as_block_parameters_node(), .None => Option<prism.BlockParametersNode>.None }) else { return }
-    let params = args.parameters()
-    // `block_node.arguments?`.
-    if params.is_none() && args.locals().is_empty() { return }
-    let loc = args.location()
+priv fn offense(nodes: rn.cops.nodes.NodeIndex, lambda: prism.LambdaNode, src: [u8], style: Style) -> Option<rn.offense.Offense> {
+    let arguments = lambda.parameters()?.as_block_parameters_node()?
+    let parameters = arguments.parameters()
+    // `block_node.arguments?`
+    if parameters.is_none() && arguments.locals().is_empty() { return .None }
+    let loc = arguments.location()
     let (begin, end) = (loc.start(), loc.end())
-    let parens = args.opening_loc().is_some()
-    let corrector = rn.corrector.Corrector.new(self__cx.src.len())
-    let message = match self_.style {
-        Style.RequireParentheses => {
-            if parens { return }
+    let parenthesized = arguments.opening_loc().is_some()
+    let corrector = rn.corrector.Corrector.new(src.len())
+    let message = match style {
+        .RequireParentheses => {
+            if parenthesized { return .None }
             let _ = corrector.wrap(begin, end, "(", ")")
             MSG_REQUIRE
         }
-        Style.RequireNoParentheses => {
-            if !parens || arguments_require_parentheses(args) { return }
+        .RequireNoParentheses => {
+            if !parenthesized || arguments_require_parentheses(nodes, arguments) { return .None }
             // Without block locals the children are the parameters.
-            let .Some(params) = params else { return }
-            let first = params.location().start()
-            let last = params.location().end()
-            let open_end = begin + 1
-            let close_begin = end - 1
-            if !blank(self__cx.src[open_end..first]) || !blank(self__cx.src[last..close_begin]) { return }
-            let _ = corrector.remove(begin, first)
-            let _ = corrector.remove(last, end)
+            let inner = parameters?.location()
+            if !blank(src[begin + 1..inner.start()]) || !blank(src[inner.end()..end - 1]) { return .None }
+            let _ = corrector.remove(begin, inner.start())
+            let _ = corrector.remove(inner.end(), end)
             MSG_NO_REQUIRE
         }
     }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin, end, correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+    .Some(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).corrected_with(move corrector))
 }
 
-/// `arguments_require_parentheses?`.
-pub fn arguments_require_parentheses(args: prism.BlockParametersNode) -> bool {
-    if !args.locals().is_empty() { return true }
-    if args.parameters() is .Some(params) && (match params.requireds().first() { .Some(n) => n.as_multi_target_node().is_some(), .None => false }) { return true }
-    let finder = BlockOrBracedHash { found: false }
-    finder.visit_direct(args.as_node())
-    finder.found
-}
-
-/// `String#strip` leaves nothing: only whitespace and NUL.
-pub fn blank(bytes: [u8]) -> bool {
-    ({
-        let o5_ = true
-        for x4_ in bytes {
-            let b = x4_
-            if !(match b {
-                ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | 0 => true
-                _ => false
-            }) {
-                o5_ = false
-                break
-            }
+/// `arguments_require_parentheses?`: block locals, a destructured first
+/// parameter, or a block, lambda or braced hash anywhere in them.
+priv fn arguments_require_parentheses(nodes: rn.cops.nodes.NodeIndex, arguments: prism.BlockParametersNode) -> bool {
+    if !arguments.locals().is_empty() { return true }
+    if arguments.parameters() is .Some(parameters) && parameters.requireds().first() is .Some(first) && first.kind() == .MultiTargetNode { return true }
+    let root = arguments.as_node().index()
+    for id in root + 1..nodes.end(root) {
+        match nodes.kind(id) {
+            .BlockNode | .LambdaNode | .HashNode => return true
+            _ => {}
         }
-        o5_
-    })
-}
-
-@derive(Copy)
-pub struct BlockOrBracedHash {
-    found: bool
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn BlockOrBracedHash.visit(mut self_: BlockOrBracedHash, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn BlockOrBracedHash.visit_direct(mut self_: BlockOrBracedHash, node: prism.Node) {
-    match node.kind() {
-        .BlockNode => self_.visit_block_node(rs.opt.unwrap(node.as_block_node()))
-        .LambdaNode => self_.visit_lambda_node(rs.opt.unwrap(node.as_lambda_node()))
-        .HashNode => self_.visit_hash_node(rs.opt.unwrap(node.as_hash_node()))
-        _ => self_.visit_below(node)
     }
+    false
 }
 
-pub fn BlockOrBracedHash.visit_below(mut self_: BlockOrBracedHash, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
+/// `String#strip` would leave nothing: only whitespace and NUL.
+priv fn blank(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != 0 && !rn.cops.util.is_space(b) { return false }
     }
+    true
 }
-
-pub fn BlockOrBracedHash.visit_block_node(mut self_: BlockOrBracedHash, _node: prism.BlockNode) { self_.found = true }
-
-pub fn BlockOrBracedHash.visit_lambda_node(mut self_: BlockOrBracedHash, _node: prism.LambdaNode) { self_.found = true }
-
-pub fn BlockOrBracedHash.visit_hash_node(mut self_: BlockOrBracedHash, _node: prism.HashNode) { self_.found = true }

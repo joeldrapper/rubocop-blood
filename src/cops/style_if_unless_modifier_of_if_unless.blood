@@ -2,75 +2,58 @@ namespace rn.cops.style_if_unless_modifier_of_if_unless
 
 pub const COP_NAME: str = "Style/IfUnlessModifierOfIfUnless"
 
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleIfUnlessModifierOfIfUnless), notes: "zero diffs: spec corpus and real-world corpus. Verified vs 1.92.3: no config options; native with worker disabled at TargetRubyVersion 2.7/3.3/3.4; copdiff spec+default+src 0 diffs; difftest spec and repos 0 diffs; edge dir (CRLF, binary/Latin-1/Shift_JIS, multibyte, comments and heredocs in branch/condition, csend, numblock/itblock, nested modifiers, ternary/if-else/unless-else/elsif bodies, parenthesized body, pattern guard, endless def, rescue/while modifiers) 0 diffs at 2.7/3.3/3.4; -a/-A on repos and edge dir 0 diffs." }
 
-@derive(Copy)
-pub struct IfUnlessModifierOfIfUnless {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleIfUnlessModifierOfIfUnless(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Configured {
+pub struct Configured {}
 
-}
-
-pub fn IfUnlessModifierOfIfUnless.name(self_: IfUnlessModifierOfIfUnless) -> str from {} { COP_NAME }
-
-pub fn IfUnlessModifierOfIfUnless.configure(self_: IfUnlessModifierOfIfUnless, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleIfUnlessModifierOfIfUnless(Box.new(Configured {})))
-}
-
-pub fn IfUnlessModifierOfIfUnless.native_autocorrect(self_: IfUnlessModifierOfIfUnless) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { offenses: [] }, CheckerCx { file })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode]) {
-        let node = nodes.node(id)
-        if node.as_if_node() is .Some(node) { v.visit_if(v_cx, node) } else if node.as_unless_node() is .Some(node) { v.visit_unless(v_cx, node) }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.IfNode, .UnlessNode]) {
+        if modifier(nodes.node(id)) is .Some(modifier) && check(modifier, file.source) is .Some(offense) { offenses.push(move offense) }
     }
-    v.offenses
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
 @derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
+struct Modifier {
+    keyword: prism.Location
+    predicate: prism.Location
+    statements: prism.NodeList
 }
 
-pub struct Checker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// `on_if` for a modifier conditional with keyword `keyword`.
-pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, keyword: prism.Location, predicate: prism.Node, statements: Option<prism.StatementsNode>) {
-    let .Some(statements) = statements else { return }
-    let body = statements.body()
-    if body.len() != 1 { return }
-    let .Some(branch) = body.first() else { return }
-    if branch.as_if_node().is_none() && branch.as_unless_node().is_none() { return }
-    let kw = std.text.from_utf8_lossy(keyword.as_slice()).clone()
-    let source = self__cx.file.source
-    let (bb, be) = (branch.location().start(), branch.location().end())
-    let ce = predicate.location().end()
-    let before = std.bytes.of_str("${kw} ")
-    source.buffer_bytes(predicate.location().start(), ce, mut before)
-    before.push('\n')
-    let c = rn.corrector.Corrector.new(source.raw.len())
-    let _ = c.wrap(bb, be, before, "\nend")
-    let _ = c.remove(be, ce)
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: "Avoid modifier `${kw}` after another conditional.", begin: keyword.start(), end: keyword.end(), correctable: true, corrector: Option.Some(move c), ..rn.offense.Offense.default() })
-}
-
-pub fn Checker.visit_if(mut self_: Checker, self__cx: CheckerCx, node: prism.IfNode) {
-    if node.end_keyword_loc().is_none() && node.if_keyword_loc() is .Some(kw) && kw.as_slice() == b"if" {
-        self_.check(self__cx, kw, node.predicate(), node.statements())
+/// `modifier_form?`: a conditional without an `end` that is no ternary or `elsif`.
+priv fn modifier(node: prism.Node) -> Option<Modifier> {
+    if node.as_if_node() is .Some(conditional) {
+        let keyword = conditional.if_keyword_loc()?
+        if conditional.end_keyword_loc().is_some() || keyword.as_slice() != b"if" { return .None }
+        return .Some(Modifier { keyword, predicate: conditional.predicate().location(), statements: conditional.statements()?.body() })
     }
+    let conditional = node.as_unless_node()?
+    if conditional.end_keyword_loc().is_some() { return .None }
+    .Some(Modifier { keyword: conditional.unless_keyword_loc(), predicate: conditional.predicate().location(), statements: conditional.statements()?.body() })
 }
 
-pub fn Checker.visit_unless(mut self_: Checker, self__cx: CheckerCx, node: prism.UnlessNode) {
-    if node.end_keyword_loc().is_none() {
-        self_.check(self__cx, node.unless_keyword_loc(), node.predicate(), node.statements())
-    }
+priv fn check(modifier: Modifier, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    if modifier.statements.len() != 1 { return .None }
+    let body = modifier.statements.at(0)
+    if body.kind() != .IfNode && body.kind() != .UnlessNode { return .None }
+
+    let keyword = std.text.from_utf8_lossy(modifier.keyword.as_slice())
+    let opening = std.bytes.of_str("${keyword} ")
+    source.buffer_bytes(modifier.predicate.start(), modifier.predicate.end(), mut opening)
+    opening.push('\n')
+    let (begin, end) = (body.location().start(), body.location().end())
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.wrap(begin, end, opening, "\nend")
+    let _ = corrector.remove(end, modifier.predicate.end())
+    let message = "Avoid modifier `${keyword}` after another conditional."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, modifier.keyword.start(), modifier.keyword.end()).corrected_with(move corrector))
 }

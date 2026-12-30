@@ -2,31 +2,21 @@ namespace rn.cops.style_block_comments
 
 pub const COP_NAME: str = "Style/BlockComments"
 
-pub const MSG: str = "Do not use block comments."
-
-/// `"=begin\n".length`
-pub const BEGIN_LENGTH: u64 = 7
-
-/// `"\n=end".length`
-pub const END_LENGTH: u64 = 5
-
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleBlockComments), notes: "zero diffs: spec corpus, 5 repos (default + src), -a/-A difftest; EOF/CR/CRLF/multibyte edge cases and their upstream errors under both parser engines" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct BlockComments {
+const MSG: str = "Do not use block comments."
 
+/// `"=begin\n".length`
+const BEGIN_LENGTH: u64 = 7
+
+/// `"\n=end".length`
+const END_LENGTH: u64 = 5
+
+pub const AUTOCORRECTS: bool = true
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleBlockComments(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
 }
-
-pub fn BlockComments.name(self_: BlockComments) -> str from {} { COP_NAME }
-
-pub fn BlockComments.configure(self_: BlockComments, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // The cop reads no parameters; `Severity` and `AutoCorrect` are
-    // applied by the runner.
-    .Ok(rn.cops.ConfiguredCop.StyleBlockComments(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark" })))
-}
-
-pub fn BlockComments.native_autocorrect(self_: BlockComments) -> bool { true }
 
 @derive(Copy)
 pub struct Configured {
@@ -34,100 +24,76 @@ pub struct Configured {
     whitequark: bool
 }
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    let src = file.source
-    let raw = src.raw
-    let idx = src.line_index()
-    let offenses: Vec<rn.offense.Offense> = Vec.new()
-    for c in file.parse.comments() {
-        if c.type_() != prism.CommentType.EmbDocComment { continue }
-        let loc = c.location()
-        let (b, e) = (loc.start(), loc.end())
-        let last = rs.seq.last(raw[..e])
-        // Upstream's `source_range` in characters.
-        let begin_pos = idx.char_offset(b)
-        let end_pos = idx.char_offset(e)
-        if self_.whitequark && last != Option.Some('\n') { end_pos += 2 }
-        let (off_begin, off_end) = (investigate_byte(src, begin_pos), investigate_byte(src, end_pos))
-        let offense = rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: off_begin, end: off_end, correctable: true, ..rn.offense.Offense.default() }
-        if !file.enabled_lines(COP_NAME, off_begin, off_end) {
-            // `enabled_lines?` is false: the corrector block never runs.
-            offense.correctable = false
-            offenses.push(move offense)
-            continue
-        }
-        // `parts`
-        let eq_begin = (begin_pos, begin_pos + BEGIN_LENGTH)
-        let chomped = match last {
-            .Some('\n' | '\r') => true
-            _ => false
-        }
-        let eq_end = if chomped { (end_pos - END_LENGTH, end_pos) } else { (end_pos - END_LENGTH - 1, end_pos - 2) }
-        let contents = (eq_begin.1, eq_end.0)
-        if contents.1 < contents.0 {
-            file.cop_error(error("ArgumentError", "Parser::Source::Range: end_pos must not be less than begin_pos"))
-            break
-        }
-        let total = idx.char_offset(raw.len())
-        let edits: Vec<rn.offense.Edit> = Vec.new()
-        let out_of_bounds = Option<(u64, u64)>.None
-        if eq_begin.1 > total {
-            out_of_bounds = .Some(eq_begin)
-        } else {
-            edits.push(edit(src, eq_begin, Vec.new()))
-            if contents.0 != contents.1 && contents.1 > total {
-                out_of_bounds = .Some(contents)
-            } else {
-                if contents.0 != contents.1 {
-                    let text: Vec<u8> = Vec.new()
-                    src.buffer_bytes(investigate_byte(src, contents.0), investigate_byte(src, contents.1), mut text)
-                    edits.push(edit(src, contents, comment_out(text)))
-                }
-                if eq_end.1 > total { out_of_bounds = .Some(eq_end) } else { edits.push(edit(src, eq_end, Vec.new())) }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for comment in file.parse.comments() {
+        if comment.type_() != .EmbDocComment { continue }
+        match cop.check(comment.location(), file) {
+            .Ok(offense) => offenses.push(move offense)
+            .Err((class, message)) => {
+                // Raised in `on_new_investigation`, which has no node.
+                file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .None, column: .None, class, message })
+                break
             }
         }
-        if out_of_bounds is .Some((rb, re)) {
-            file.cop_error(error("IndexError", "The range ${rb}...${re} is outside the bounds of the source"))
-            break
-        }
-        offense.edits = edits
-        offenses.push(move offense)
     }
-    offenses
+    move offenses
 }
 
-/// The edit replacing the characters of `range`.
-pub fn edit(src: rn.source.SourceFile, range: (u64, u64), move replacement: Vec<u8>) -> rn.offense.Edit {
-    rn.offense.Edit { begin: investigate_byte(src, range.0), end: investigate_byte(src, range.1), replacement, replacement_json: .None }
-}
+/// The offense at one comment, or the class and message of what its correction
+/// raises. Upstream counts in characters, past the end of the file too.
+priv fn Configured.check(cop: Configured, comment: prism.Location, file: rn.cops.FileContext) -> Result<rn.offense.Offense, (str, str)> {
+    let source = file.source
+    let last = source.raw[comment.end() - 1]
+    let begin = source.line_index().char_offset(comment.start())
+    let end = source.line_index().char_offset(comment.end())
+    if cop.whitequark && last != '\n' { end += 2 }
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), rn.cops.util.byte_at_char(source, begin), rn.cops.util.byte_at_char(source, end))
+    // The corrector block does not run where the cop is disabled.
+    if !file.enabled_lines(COP_NAME, offense.begin, offense.end) { return .Ok(move offense) }
 
-pub fn error(class: str, move message: str) -> rn.cops.CopError {
-    // Raised in `on_new_investigation`, which has no node.
-    rn.cops.CopError { cop: COP_NAME, line: Option<u64>.None, column: Option<u64>.None, class: "${class}", message }
-}
-
-/// `contents.source.gsub(/\A/, '# ').gsub("\n\n", "\n#\n")
-/// .gsub(/\n(?=[^#])/, "\n# ")`
-/// on `Range#source` (the buffer's bytes: UTF-8, CRLF as LF).
-pub fn comment_out(contents: [u8]) -> Vec<u8> {
-    let bytes = b"# ".to_vec()
-    let i: u64 = 0
-    while i < contents.len() {
-        if contents[i..].starts_with(b"\n\n") {
-            rs.bytes.extend(mut bytes, b"\n#\n")
-            i += 2
+    // `parts`
+    let contents_begin = begin + BEGIN_LENGTH
+    let (contents_end, marker_end) = if last == '\n' || last == '\r' { (end - END_LENGTH, end) } else { (end - END_LENGTH - 1, end - 2) }
+    if contents_end < contents_begin {
+        return .Err(("ArgumentError", "Parser::Source::Range: end_pos must not be less than begin_pos"))
+    }
+    let size = source.line_index().char_offset(source.raw.len())
+    let edits: Vec<rn.offense.Edit> = []
+    for part in 0..3 {
+        let (from, to) = match part {
+            0 => (begin, contents_begin)
+            1 => (contents_begin, contents_end)
+            _ => (contents_end, marker_end)
+        }
+        if part == 1 && from == to { continue }
+        if to > size { return .Err(("IndexError", "The range ${from}...${to} is outside the bounds of the source")) }
+        let (from_byte, to_byte) = (rn.cops.util.byte_at_char(source, from), rn.cops.util.byte_at_char(source, to))
+        if part == 1 {
+            let contents: Vec<u8> = []
+            source.buffer_bytes(from_byte, to_byte, mut contents)
+            edits.push(rn.offense.Edit.replace(from_byte, to_byte, comment_out(contents)))
         } else {
-            bytes.push(contents[i])
-            i += 1
+            edits.push(rn.offense.Edit.remove(from_byte, to_byte))
         }
     }
-    let out = Vec.with_capacity(bytes.len() + 16)
-    for i in 0..bytes.len() {
-        let ch = bytes[i]
-        out.push(ch)
-        if ch == '\n' && (match rs.seq.get(bytes, i + 1) { .Some(n) => n != '#', .None => false }) { rs.bytes.extend(mut out, b"# ") }
-    }
-    out
+    .Ok(offense.corrected_by(move edits))
 }
 
-pub fn investigate_byte(src: rn.source.SourceFile, chars: u64) -> u64 { rn.cops.util.byte_at_char(src, chars) }
+/// `contents.source.gsub(/\A/, '# ').gsub("\n\n", "\n#\n").gsub(/\n(?=[^#])/, "\n# ")`.
+priv fn comment_out(contents: [u8]) -> Vec<u8> {
+    let text = b"# ".to_vec()
+    let at: u64 = 0
+    while at < contents.len() {
+        let byte = contents[at]
+        text.push(byte)
+        at += 1
+        if byte != '\n' { continue }
+        if at < contents.len() && contents[at] == '\n' {
+            text.push_bytes(b"#\n")
+            at += 1
+        }
+        if at < contents.len() && contents[at] != '#' { text.push_bytes(b"# ") }
+    }
+    move text
+}
