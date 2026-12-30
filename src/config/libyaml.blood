@@ -55,57 +55,51 @@ pub struct Parser {
     priv at: u64
 }
 
-/// The words of one event (see src/config/yaml_events.c).
+/// The words of one event (see src/config/yaml_events.c): its kind, line,
+/// column and quoting, then the offset and length of three strings (the
+/// anchor, the tag, and the value or problem).
 const WORDS: u64 = 10
+/// The length of an absent string.
 const NONE: u32 = 0xffffffff
 
 pub fn Parser.new(input: str) -> Parser needs { C } {
-    let h = C.parse(input)
+    let handle = C.parse(input)
     let sizes: [u32; 2] = [0, 0]
-    C.sizes(h, mut sizes)
+    C.sizes(handle, mut sizes)
     let words: Vec<u32> = Vec.filled(sizes[0].to_u64(), 0)
     let bytes: Vec<u8> = Vec.filled(sizes[1].to_u64(), 0)
-    C.take(h, mut words, mut bytes)
-    Parser { words: move words, bytes: move bytes, at: 0 }
+    C.take(handle, mut words, mut bytes)
+    Parser { words, bytes, at: 0 }
 }
 
 /// The next event; `None` after `StreamEnd` or an error.
-pub fn Parser.next_event(mut self_: Parser) -> Option<Result<Event, SyntaxError>> {
-    let at = self_.at
-    if at >= self_.words.len() { return .None }
-    self_.at = at + WORDS
-    let kind = self_.words[at]
-    let line = self_.words[at + 1].to_u64() + 1
-    match kind {
-        1 => .Some(.Ok(.StreamStart))
-        2 => .Some(.Ok(.StreamEnd))
-        3 => .Some(.Ok(.DocumentStart))
-        4 => .Some(.Ok(.DocumentEnd))
-        5 => .Some(.Ok(.Alias { anchor: text(self_, at + 4) ?? "" }))
-        6 => .Some(.Ok(.Scalar {
-            anchor: text(self_, at + 4)
-            tag: text(self_, at + 6)
-            value: text(self_, at + 8) ?? ""
-            quoted: self_.words[at + 3] != 0
-            line
-        }))
-        7 => .Some(.Ok(.SequenceStart { anchor: text(self_, at + 4), tag: text(self_, at + 6) }))
-        8 => .Some(.Ok(.SequenceEnd))
-        9 => .Some(.Ok(.MappingStart { anchor: text(self_, at + 4), tag: text(self_, at + 6) }))
-        10 => .Some(.Ok(.MappingEnd))
-        255 => {
-            let problem = text(self_, at + 8) ?? ""
-            let column = self_.words[at + 2].to_u64() + 1
-            .Some(.Err(SyntaxError { message: "${problem} at line ${line} column ${column}" }))
-        }
-        _ => rs.panic("libyaml returned no event")
-    }
+pub fn Parser.next_event(mut p: Parser) -> Option<Result<Event, SyntaxError>> {
+    let at = p.at
+    if at >= p.words.len() { return .None }
+    p.at += WORDS
+    let line = p.words[at + 1].to_u64() + 1
+    let anchor = p.text(at + 4)
+    let tag = p.text(at + 6)
+    let value = p.text(at + 8) ?? ""
+    .Some(match p.words[at] {
+        1 => .Ok(.StreamStart)
+        2 => .Ok(.StreamEnd)
+        3 => .Ok(.DocumentStart)
+        4 => .Ok(.DocumentEnd)
+        5 => .Ok(.Alias { anchor: anchor ?? "" })
+        6 => .Ok(.Scalar { anchor, tag, value, quoted: p.words[at + 3] != 0, line })
+        7 => .Ok(.SequenceStart { anchor, tag })
+        8 => .Ok(.SequenceEnd)
+        9 => .Ok(.MappingStart { anchor, tag })
+        10 => .Ok(.MappingEnd)
+        _ => .Err(SyntaxError { message: "${value} at line ${line} column ${p.words[at + 2].to_u64() + 1}" })
+    })
 }
 
 /// The string whose offset and length are the two words at `slot`.
-priv fn text(p: Parser, slot: u64) -> Option<str> {
+priv fn Parser.text(p: Parser, slot: u64) -> Option<str> {
     let len = p.words[slot + 1]
     if len == NONE { return .None }
     let from = p.words[slot].to_u64()
-    .Some(std.text.from_utf8_lossy(p.bytes.view_of()[from..from + len.to_u64()]))
+    .Some(std.text.from_utf8_lossy(p.bytes[from..from + len.to_u64()]))
 }

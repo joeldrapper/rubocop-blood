@@ -13,13 +13,6 @@ pub struct Spec {
     source: SourceType
 }
 
-priv fn Spec.full_name(self_: Spec) -> str {
-    match self_.platform {
-        .Some(p) if p != "ruby" => "${self_.name}-${self_.version}-${p}"
-        _ => "${self_.name}-${self_.version}"
-    }
-}
-
 priv const NAME_VERSION: str = r"^( {2}| {4}| {6})(?! )(.*?)(?: \(([^-]*)(?:-(.*))?\))?(!)?(?: ([^ ]+))?$"
 priv const CONFLICT: str = r"<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|"
 
@@ -27,80 +20,77 @@ priv const CONFLICT: str = r"<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|"
 /// RuboCop's `Lockfile#parser` rescues to nil).
 pub fn parse(contents: str) -> Option<Vec<Spec>> needs { rx.Cache } {
     if rx.ruby(CONFLICT, 0).is_match(contents) { return .None }
-    let line_re = rx.ruby(NAME_VERSION, 0)
-    let by_name: Map<str, Spec> = Map.new()
-    let in_source = false
-    let source_type: Option<SourceType> = .None
-    let current: Option<SourceType> = .None
-    for raw in rs.text.split(contents, "\n") {
-        let line = rs.text.strip_suffix(raw, "\r") ?? raw
+    let name_version = rx.ruby(NAME_VERSION, 0)
+    let by_full_name: Map<str, Spec> = Map.new()
+    // The source whose section this is, and whether its specs have begun.
+    let section: Option<SourceType> = .None
+    let in_specs = false
+    for line in contents.lines_views() {
         if line.trim_view().is_empty() { continue }
-        let header: Option<SourceType> = if line == "GIT" { .Some(.Git) } else if line == "GEM" { .Some(.Gem) } else if line == "PATH" { .Some(.Path) } else if line == "PLUGIN SOURCE" { .Some(.Plugin) } else { .None }
-        if header.is_some() {
-            in_source = true
-            current = .None
-            source_type = header
+        // Text at the margin starts a section, of a source or not.
+        if !(line.byte(0) is ' ' | '\t') {
+            section = source_header(line)
+            in_specs = false
             continue
         }
-        // /^[^\s]/ ends a section, the other known headers included.
-        if !line.starts_with(" ") && !line.starts_with("\t") {
-            in_source = false
-            continue
-        }
-        if !in_source { continue }
+        let .Some(source) = section else { continue }
         if line == "  specs:" {
-            current = source_type
+            in_specs = true
             continue
         }
-        // OPTIONS
-        if line.starts_with("  ") && !line.starts_with("   ") && line.contains(": ") && option_key(line) { continue }
-        let .Some(caps) = line_re.captures(line) else { continue }
-        let .Some((from, to)) = caps.pos(1) else { continue }
-        if to - from != 4 { continue }
-        let .Some(source) = current else { continue }
-        let .Some(version) = rn.config.version.GemVersion.new(group(line, caps, 3) ?? "") else { return .None }
-        let spec = Spec { name: group(line, caps, 2) ?? "", version: version.string.clone(), platform: group(line, caps, 4), source }
-        by_name.insert(spec.full_name(), move spec)
+        if !in_specs || is_option(line) { continue }
+        let .Some(captures) = name_version.captures(line) else { continue }
+        // Two spaces indent an option, six a dependency.
+        if captures.pos(1) != .Some((0, 4)) { continue }
+        let version = rn.config.version.GemVersion.new(group(line, captures, 3) ?? "")?
+        let spec = Spec {
+            name: group(line, captures, 2) ?? ""
+            version: version.string.clone()
+            platform: group(line, captures, 4)
+            source
+        }
+        by_full_name.insert(spec.full_name(), move spec)
     }
-    let entries = by_name.into_entries()
-    entries.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
-    let out: Vec<Spec> = Vec.with_capacity(entries.len())
-    for (_, s) in move entries { out.push(move s) }
-    .Some(move out)
+    let specs = by_full_name.into_entries()
+    specs.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    .Some([spec for (_, spec) in move specs])
 }
 
-/// Whether the text between the two-space indent and the first colon is a
-/// word.
-priv fn option_key(line: str) -> bool {
-    let b: [u8] = line
-    let i: u64 = 2
-    while i < b.len() && b[i] != ':' {
-        if !rs.byte.is_ascii_alphabetic(b[i]) { return false }
-        i += 1
+priv fn source_header(line: str) -> Option<SourceType> {
+    match line {
+        "GIT" => .Some(.Git)
+        "GEM" => .Some(.Gem)
+        "PATH" => .Some(.Path)
+        "PLUGIN SOURCE" => .Some(.Plugin)
+        _ => .None
     }
-    i > 2
 }
 
-/// The text of a capture group.
-priv fn group(line: str, c: rx.Captures, n: u64) -> Option<str> {
-    match c.pos(n) {
-        .Some((from, to)) => .Some(line[from..to].clone())
-        .None => .None
+/// Whether the line is a source's option: `  word: value`.
+priv fn is_option(line: str) -> bool {
+    if !line.starts_with("  ") || !line.contains(": ") { return false }
+    let end = line.skip_bytes(2, { c => std.text.is_ascii_alpha(c) })
+    end > 2 && end < line.len() && line.byte(end) == ':'
+}
+
+priv fn group(line: str, captures: rx.Captures, n: u64) -> Option<str> {
+    let (from, to) = captures.pos(n)?
+    .Some(line[from..to].clone())
+}
+
+priv fn Spec.full_name(spec: Spec) -> str {
+    match spec.platform {
+        .Some(platform) if platform != "ruby" => "${spec.name}-${spec.version}-${platform}"
+        _ => "${spec.name}-${spec.version}"
     }
 }
 
 /// `Lockfile#gem_versions`: name and version string, in spec order.
 pub fn gem_versions(specs: [Spec]) -> Vec<(str, str)> {
     let by_name: Map<str, str> = Map.new()
-    for s in specs { by_name.insert(s.name.clone(), s.version.clone()) }
+    for spec in specs { by_name.insert(spec.name.clone(), spec.version.clone()) }
     by_name.into_entries()
 }
 
 /// `Lockfile#path_sourced_gem_names`.
-pub fn path_sourced_gem_names(specs: [Spec]) -> Vec<str> {
-    let out: Vec<str> = []
-    for s in specs {
-        if s.source == .Path { out.push(s.name.clone()) }
-    }
-    out
-}
+pub fn path_sourced_gem_names(specs: [Spec]) -> Vec<str> { [s.name.clone() for s in specs if s.source == .Path] }

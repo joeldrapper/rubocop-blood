@@ -1,32 +1,57 @@
-//! What the directive machinery needs to know about cops: the global cop
-//! registry (`CopRegistry`) and the configuration that applies to one file
-//! under the run's options (`DirectiveConfig`).
-//!
-//! `CopIndex` is a ready-made `CopRegistry` over a list of cop names in
-//! registry order; the runner can build one from `Config.cop_names` and share
-//! it. `StaticConfig` is a `DirectiveConfig` for tests, built from the 1.92.3
-//! default configuration (`cops_1_92_3.blood`, generated from the gem's
-//! registry order and `config/default.yml`).
+/// What the directive machinery needs to know about cops: the global cop
+/// registry (`CopIndex`) and the configuration that applies to one file
+/// under the run's options (`DirectiveConfig`).
 namespace rn.directives.registry
 
 /// The global cop registry (`RuboCop::Cop::Registry.global`), as directives
 /// see it.
-pub trait CopRegistry {
-    /// Every registered cop, in registration order (`Registry#names`).
-    fn cop_names(self_: Self) -> [str]
-    /// The departments, in the order their first cop was registered
-    /// (`Registry#departments`).
-    fn departments(self_: Self) -> [str]
-    /// `Registry#names.include?(name)`: an exact, qualified cop name.
-    fn cop_exists(self_: Self, name: str) -> bool
-    /// `Registry#department?(name)`.
-    fn department_exists(self_: Self, name: str) -> bool
-    /// `Registry#names_for_department(dept)`, in registration order.
-    fn cops_in_department(self_: Self, dept: str) -> Vec<str>
+pub struct CopIndex {
+    names: Vec<str>
+    set: Set<str>
+    /// The positions of each department's cops.
+    by_department: Map<str, Vec<u64>>
 }
 
-/// The run's view of the configuration for one file. The lead implements
-/// this on the real `Config` plus run options.
+/// `names` in registry order. A cop's department is everything before
+/// its last `/` (`RSpec/Rails/HttpStatus` is in `RSpec/Rails`).
+pub fn CopIndex.new(move names: Vec<str>) -> CopIndex {
+    let set: Set<str> = Set.new()
+    let by_department: Map<str, Vec<u64>> = Map.new()
+    for i in 0..names.len() {
+        let _ = set.insert(names[i].clone())
+        let .Some(slash) = std.bytes.rfind_byte(names[i], '/') else { continue }
+        let department = names[i][..slash].clone()
+        if !by_department.contains(department) { by_department.insert(department.clone(), []) }
+        let _ = by_department.modify(department, { mut cops => cops.push(i) })
+    }
+    CopIndex { names, set, by_department }
+}
+
+/// The cops of RuboCop 1.92.3 (no plugins), in registry order.
+pub fn CopIndex.rubocop_1_92_3() -> CopIndex { CopIndex.new([cop.name.clone() for cop in default_cops()]) }
+
+/// Every registered cop, in registration order (`Registry#names`).
+pub fn CopIndex.cop_names(index: CopIndex) -> [str] { index.names.view_of() }
+
+/// The departments, in the order their first cop was registered
+/// (`Registry#departments`).
+pub fn CopIndex.departments(index: CopIndex) -> [str] { index.by_department.keys_view() }
+
+/// `Registry#names.include?(name)`: an exact, qualified cop name.
+pub fn CopIndex.cop_exists(index: CopIndex, name: str) -> bool { index.set.contains(name) }
+
+/// `Registry#department?(name)`.
+pub fn CopIndex.department_exists(index: CopIndex, name: str) -> bool { index.by_department.contains(name) }
+
+/// `Registry#names_for_department(department)`, in registration order.
+pub fn CopIndex.cops_in_department(index: CopIndex, department: str) -> Vec<str> {
+    match index.by_department.get_view(department) {
+        .Some(cops) => [index.names[i].clone() for i in cops]
+        .None => []
+    }
+}
+
+/// The run's view of the configuration for one file.
 pub trait DirectiveConfig {
     /// `Registry#disabled_names(config)` on the run's registry, i.e.
     /// `Cop::Registry.global` filtered the way `Runner#mobilized_cop_classes`
@@ -34,107 +59,42 @@ pub trait DirectiveConfig {
     /// `--only` cops when given, cops without default config removed,
     /// `StyleGuideCopsOnly`): the names of the cops in it that are not
     /// enabled (`Registry#enabled_cop_name?` is false), in registry order.
-    fn config_disabled_cops(self_: Self) -> Vec<str>
+    fn config_disabled_cops(config: Self) -> Vec<str>
     /// `config.dig(cop, 'Enabled') == true` (the merged configuration hash,
     /// not `for_cop`).
-    fn enabled_set_to_true(self_: Self, cop: str) -> bool
+    fn enabled_set_to_true(config: Self, cop: str) -> bool
     /// `Registry#enabled_cop_name?(cop, config)` with the run's options:
     /// true when `--only` names the cop, else `Enabled` is `true`, or
     /// `pending` with new cops enabled, or `preview` under preview; and with
     /// `--safe`, the cop must be `Safe`.
-    fn cop_enabled(self_: Self, cop: str) -> bool
+    fn cop_enabled(config: Self, cop: str) -> bool
     /// `for_cop(cop)['Enabled'] == 'pending' && !registry.enabled_pending_cop?(...)`.
-    fn pending_not_enabled(self_: Self, cop: str) -> bool
+    fn pending_not_enabled(config: Self, cop: str) -> bool
     /// `preview? && default_configuration[cop]['Preview']['Enabled'] == false
     /// && !config.cop_enabled?(cop)` (the first half of
     /// `RedundantCopDisableDirective#disabled_by_preview?` after its registry
     /// check).
-    fn disabled_by_preview(self_: Self, cop: str) -> bool
+    fn disabled_by_preview(config: Self, cop: str) -> bool
     /// `cop.excluded_file?(path)` for the cop (its `Exclude` patterns).
-    fn cop_excluded_for_file(self_: Self, cop: str) -> bool
+    fn cop_excluded_for_file(config: Self, cop: str) -> bool
 }
 
-/// A `CopRegistry` over a fixed list of qualified cop names.
-pub struct CopIndex {
-    names: Vec<str>
-    set: Set<str>
-    departments_: Vec<str>
-    by_department: Map<str, Vec<u64>>
+/// A cop of the default configuration and its `Enabled` there.
+struct DefaultCop {
+    name: str
+    enabled: str
 }
 
-/// The position of the last `/` of a cop name.
-priv fn last_slash(name: str) -> Option<u64> {
-    let b: [u8] = name
-    let i = b.len()
-    while i > 0 {
-        i -= 1
-        if b[i] == '/' { return .Some(i) }
-    }
-    .None
-}
-
-/// The department of a cop name: everything before its last `/`.
-priv fn department_of(name: str) -> Option<str> {
-    let .Some(slash) = last_slash(name) else { return .None }
-    let b: [u8] = name
-    .Some(std.text.from_utf8_lossy(b[..slash]))
-}
-
-/// `names` in registry order. A cop's department is everything before
-/// its last `/` (`RSpec/Rails/HttpStatus` is in `RSpec/Rails`).
-pub fn CopIndex.new(move names: Vec<str>) -> CopIndex {
-    let departments_: Vec<str> = []
-    let by_department: Map<str, Vec<u64>> = Map.new()
-    let set: Set<str> = Set.new()
-    for i in 0..names.len() {
-        let _ = set.insert(names[i].clone())
-        let .Some(dept) = department_of(names[i]) else { continue }
-        if !by_department.contains(dept) {
-            departments_.push(dept.clone())
-            by_department.insert(dept.clone(), [])
-        }
-        by_department.modify(dept, { mut entry => entry.push(i) })
-    }
-    CopIndex { names: move names, set: move set, departments_: move departments_, by_department: move by_department }
-}
-
-/// The cops of RuboCop 1.92.3 (no plugins), in registry order.
-pub fn CopIndex.rubocop_1_92_3() -> CopIndex {
-    let names: Vec<str> = []
-    for c in default_cops() { names.push(c.0.clone()) }
-    CopIndex.new(move names)
-}
-
-impl CopRegistry for CopIndex {
-    fn cop_names(self_: CopIndex) -> [str] { self_.names.view_of() }
-
-    fn departments(self_: CopIndex) -> [str] { self_.departments_.view_of() }
-
-    fn cop_exists(self_: CopIndex, name: str) -> bool { self_.set.contains(name) }
-
-    fn department_exists(self_: CopIndex, name: str) -> bool { self_.by_department.contains(name) }
-
-    fn cops_in_department(self_: CopIndex, dept: str) -> Vec<str> {
-        let out: Vec<str> = []
-        if self_.by_department.get_view(dept) is .Some(ix) {
-            for i in ix { out.push(self_.names[i].clone()) }
-        }
-        move out
-    }
-}
-
-/// (name, `Enabled`, `Preview: Enabled`) for every 1.92.3 cop.
-priv fn default_cops() -> Vec<(str, str, str)> {
-    let out: Vec<(str, str, str)> = []
+/// Every 1.92.3 cop, from `cops_1_92_3.blood` (generated from the gem's
+/// registry order and `config/default.yml`).
+priv fn default_cops() -> Vec<DefaultCop> {
+    let out: Vec<DefaultCop> = []
     for line in DEFAULT_COPS.lines() {
         if line.starts_with("#") || line.is_empty() { continue }
-        let parts = line.split("\t")
-        let name = if parts.len() > 0 { parts[0].clone() } else { "" }
-        let enabled = if parts.len() > 1 { parts[1].clone() } else { "" }
-        let preview = if parts.len() > 2 { parts[2].clone() } else { "-" }
-        out.push((move name, move enabled, move preview))
+        let columns = line.split("\t")
+        out.push(DefaultCop { name: columns[0].clone(), enabled: if columns.len() > 1 { columns[1].clone() } else { "" } })
     }
-    move out
+    out
 }
 
 /// A `DirectiveConfig` for the 1.92.3 default configuration with default
@@ -153,68 +113,39 @@ pub struct StaticConfig {
     excluded: Set<str>
 }
 
-pub fn StaticConfig.default() -> StaticConfig {
-    StaticConfig { enabled: Map.new(), order: [], only: [], except: [], excluded: Set.new() }
-}
-
 pub fn StaticConfig.rubocop_1_92_3() -> StaticConfig {
-    let cfg = StaticConfig.default()
-    for c in default_cops() {
-        cfg.order.push(c.0.clone())
-        cfg.enabled.insert(c.0.clone(), c.1.clone())
-    }
-    move cfg
+    let config = StaticConfig { enabled: Map.new(), order: [], only: [], except: [], excluded: Set.new() }
+    for cop in default_cops() { config.set_enabled(cop.name, cop.enabled) }
+    config
 }
 
 /// Sets a cop's `Enabled` value, registering it if unknown.
-pub fn StaticConfig.set_enabled(mut self_: StaticConfig, cop: str, value: str) {
-    if !self_.enabled.contains(cop) { self_.order.push(cop.clone()) }
-    self_.enabled.insert(cop.clone(), value.clone())
+pub fn StaticConfig.set_enabled(mut config: StaticConfig, cop: str, value: str) {
+    if !config.enabled.contains(cop) { config.order.push(cop.clone()) }
+    config.enabled.insert(cop.clone(), value.clone())
 }
 
-priv fn names_cop(list: [str], cop: str, dept: Option<str>) -> bool {
-    for e in list {
-        if e == cop { return true }
-        if dept is .Some(d) && e == d { return true }
-    }
-    false
+priv fn StaticConfig.value_is(config: StaticConfig, cop: str, value: str) -> bool { config.enabled.get_view(cop) is .Some(set) && set == value }
+
+priv fn StaticConfig.in_run_registry(config: StaticConfig, cop: str) -> bool {
+    !names_cop(config.except, cop) && (config.only.is_empty() || names_cop(config.only, cop))
 }
 
-priv fn StaticConfig.in_run_registry(self_: StaticConfig, cop: str) -> bool {
-    let dept = department_of(cop)
-    let excepted = names_cop(self_.except, cop, dept)
-    let only_ok = self_.only.is_empty() || names_cop(self_.only, cop, dept)
-    !excepted && only_ok
-}
-
-priv fn StaticConfig.value_is(self_: StaticConfig, cop: str, value: str) -> bool {
-    match self_.enabled.get_view(cop) {
-        .Some(v) => v == value
-        .None => false
-    }
-}
+/// Whether a list names a cop or its department.
+priv fn names_cop(list: [str], cop: str) -> bool { rn.config.registry.Badge.parse(cop).match_name(list) }
 
 impl DirectiveConfig for StaticConfig {
-    fn config_disabled_cops(self_: StaticConfig) -> Vec<str> {
-        let out: Vec<str> = []
-        for c in self_.order {
-            if self_.in_run_registry(c) && !self_.cop_enabled(c) { out.push(c.clone()) }
-        }
-        move out
+    fn config_disabled_cops(config: StaticConfig) -> Vec<str> {
+        [cop.clone() for cop in config.order if config.in_run_registry(cop) && !config.cop_enabled(cop)]
     }
 
-    fn enabled_set_to_true(self_: StaticConfig, cop: str) -> bool { self_.value_is(cop, "true") }
+    fn enabled_set_to_true(config: StaticConfig, cop: str) -> bool { config.value_is(cop, "true") }
 
-    fn cop_enabled(self_: StaticConfig, cop: str) -> bool {
-        for c in self_.only {
-            if c == cop { return true }
-        }
-        self_.value_is(cop, "true")
-    }
+    fn cop_enabled(config: StaticConfig, cop: str) -> bool { config.only.contains(cop) || config.value_is(cop, "true") }
 
-    fn pending_not_enabled(self_: StaticConfig, cop: str) -> bool { self_.value_is(cop, "pending") }
+    fn pending_not_enabled(config: StaticConfig, cop: str) -> bool { config.value_is(cop, "pending") }
 
-    fn disabled_by_preview(self_: StaticConfig, _cop: str) -> bool { false }
+    fn disabled_by_preview(_config: StaticConfig, _cop: str) -> bool { false }
 
-    fn cop_excluded_for_file(self_: StaticConfig, cop: str) -> bool { self_.excluded.contains(cop) }
+    fn cop_excluded_for_file(config: StaticConfig, cop: str) -> bool { config.excluded.contains(cop) }
 }

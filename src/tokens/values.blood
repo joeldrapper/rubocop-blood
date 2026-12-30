@@ -1,40 +1,98 @@
 /// Token values (`Token#text`) as `RuboCop::AST::PrismLexer` computes them:
-/// string unescaping, heredoc whitespace trimming and the `to_s` of numeric
-/// literals. Ported from rubocop-ast 1.53.0 `lib/rubocop/ast/prism_lexer.rb`
-/// (itself Prism 2.1's `Prism::Translation::Parser::Lexer`); the Ruby method
-/// each function mirrors is named in its doc comment.
+/// string unescaping, heredoc whitespace and the `to_s` of numeric literals.
+/// They follow rubocop-ast 1.53.0's `lib/rubocop/ast/prism_lexer.rb` (itself
+/// Prism 2.1's `Prism::Translation::Parser::Lexer`); each doc comment names
+/// the Ruby method.
 namespace rn.tokens.values
 
-/// `interpolation?(quote)`.
-pub fn interpolation(quote: [u8]) -> bool {
-    !quote.ends_with(b"'") && !(quote.starts_with(b"%q") || quote.starts_with(b"%w") || quote.starts_with(b"%i") || quote.starts_with(b"%s"))
+/// How the contents of a literal read, given the text that opens it.
+@derive(Copy)
+pub struct Quote {
+    /// `interpolation?(quote)`
+    interpolates: bool
+    /// `percent_array?(quote)`
+    percent_array: bool
+    /// `regexp?(quote)`
+    regexp: bool
+    /// Whether the contents are kept as they are written.
+    verbatim: bool
+    /// `quote[-1]`: the bytes of one character, or one byte that is not part
+    /// of any.
+    delimiter: [u8; 4]
+    delimiter_length: u64
 }
 
-/// `regexp?(quote)`.
-pub fn regexp(quote: [u8]) -> bool { quote == b"/" || quote.starts_with(b"%r") }
-
-/// `percent_array?(quote)`.
-pub fn percent_array(quote: [u8]) -> bool {
-    quote.len() >= 2 && quote[0] == '%' && (quote[1] == 'w' || quote[1] == 'W' || quote[1] == 'i' || quote[1] == 'I')
+pub fn Quote.of(opening: [u8]) -> Quote {
+    let regexp = opening == b"/" || opening.starts_with(b"%r")
+    let last = last_char(opening)
+    let delimiter = [0u8; 4]
+    for i in 0..last.len() { delimiter[i] = last[i] }
+    Quote {
+        interpolates: !opening.ends_with(b"'") && !(opening.len() >= 2 && opening[0] == '%' && is_plain_percent(opening[1]))
+        percent_array: opening.len() >= 2 && opening[0] == '%' && (opening[1] | 0x20 == 'w' || opening[1] | 0x20 == 'i')
+        regexp
+        verbatim: opening == b"<<'" || regexp && last.len() == 1 && is_regexp_meta(last[0])
+        delimiter
+        delimiter_length: last.len()
+    }
 }
 
-/// Ruby's `\s`: `[ \t\n\v\f\r]`.
-@inline
-pub fn is_space(b: u8) -> bool { b == ' ' || (b >= 0x09 && b <= 0x0d) }
+/// Whether `%` and this letter open a literal without interpolation.
+priv fn is_plain_percent(letter: u8) -> bool { letter == 'q' || letter == 'w' || letter == 'i' || letter == 's' }
 
-/// The last character of `s` (UTF-8, or the last byte if that is not a
-/// character boundary), as `quote[-1]`.
+priv fn is_regexp_meta(c: u8) -> bool {
+    match c {
+        '\\' | '$' | '(' | ')' | '*' | '+' | '.' | '<' | '>' | '?' | '[' | ']' | '^' | '{' | '|' | '}' => true
+        _ => false
+    }
+}
+
+/// The bytes of the last character of `s` (at most four).
 priv fn last_char(s: [u8]) -> [u8] {
-    if s.len() == 0 { return s }
-    let i = s.len() - 1
-    while i > 0 && (s[i] & 0xC0) == 0x80 && s.len() - i < 4 { i -= 1 }
-    s[i..]
+    if s.is_empty() { return s }
+    let start = s.len() - 1
+    while start > 0 && s[start] & 0xc0 == 0x80 && s.len() - start < 4 { start -= 1 }
+    s[start..]
 }
 
-/// `DELIMITER_SYMMETRY`.
-priv fn symmetric(d: [u8]) -> Option<u8> {
-    if d.len() != 1 { return .None }
-    match d[0] {
+/// Whether unescaping `s` can change it.
+pub fn Quote.escapes(quote: Quote, s: [u8]) -> bool { !quote.verbatim && has(s, '\\') }
+
+/// Appends `unescape_string(s, quote)` to `out`.
+pub fn Quote.unescape(quote: Quote, s: [u8], mut out: Vec<u8>) {
+    if quote.verbatim {
+        out.push_bytes(s)
+        return
+    }
+    let at: u64 = 0
+    while at < s.len() {
+        let slash = std.bytes.find_byte(s, at, s.len(), '\\')
+        out.push_bytes(s[at..slash])
+        if slash == s.len() { return }
+        at = slash + 1
+        if quote.interpolates && !quote.regexp {
+            at = read_escape(mut out, s, at, false, false)
+            continue
+        }
+        // Only a delimiter can be escaped, and outside a regexp a backslash.
+        let length = quote.escaped_length(s[at..])
+        if length == 0 { out.push('\\') }
+        out.push_bytes(s[at..at + length])
+        at += length
+    }
+}
+
+/// How many bytes at the start of `rest` a backslash before them escapes.
+priv fn Quote.escaped_length(quote: Quote, rest: [u8]) -> u64 {
+    if rest.is_empty() { return 0 }
+    let delimiter = quote.delimiter[..quote.delimiter_length]
+    if !quote.regexp && (rest[0] == '\\' || delimiter.len() == 1 && closing(delimiter[0]) == .Some(rest[0])) { return 1 }
+    if rest.starts_with(delimiter) { delimiter.len() } else { 0 }
+}
+
+/// `DELIMITER_SYMMETRY`
+priv fn closing(delimiter: u8) -> Option<u8> {
+    match delimiter {
         '[' => .Some(']')
         '(' => .Some(')')
         '{' => .Some('}')
@@ -43,125 +101,54 @@ priv fn symmetric(d: [u8]) -> Option<u8> {
     }
 }
 
-priv fn regexp_meta(c: u8) -> bool {
+/// `escape_read(result, scanner, control, meta)` for the escape whose
+/// backslash ends at `at`. Returns where the escape ends.
+priv fn read_escape(mut out: Vec<u8>, s: [u8], at: u64, control: bool, meta: bool) -> u64 {
+    if at >= s.len() { return at }
+    let c = s[at]
+    if c == '\n' { return at + 1 }
+    if simple_escape(c) is .Some(byte) {
+        // As upstream, whatever `control` and `meta` say.
+        out.push(byte)
+        return at + 1
+    }
+    if c >= '0' && c <= '7' {
+        let (value, end) = read_digits(s, at, 3, 8)
+        out.push(escape_byte(value, control, meta))
+        return end
+    }
+    if c == 'x' {
+        let (value, end) = read_digits(s, at + 1, 2, 16)
+        if end > at + 1 {
+            out.push(escape_byte(value, control, meta))
+            return end
+        }
+    }
+    if c == 'u' {
+        let (value, end) = read_digits(s, at + 1, 4, 16)
+        if end == at + 5 {
+            push_codepoint(mut out, value)
+            return end
+        }
+        if s[at + 1..].starts_with(b"{") && closing_brace(s, at + 2) is .Some(close) {
+            push_codepoints(mut out, s[at + 2..close])
+            return close + 1
+        }
+    }
+    // /c\\?(?=[[:print:]])|C-\\?(?=[[:print:]])|M-\\?(?=[[:print:]])/
+    let is_meta = s[at..].starts_with(b"M-")
+    if c == 'c' || is_meta || s[at..].starts_with(b"C-") {
+        let next = at + (if c == 'c' { 1 } else { 2 })
+        if next < s.len() && s[next] == '\\' && printable_at(s, next + 1) { next += 1 }
+        if printable_at(s, next) { return read_escape(mut out, s, next, control || !is_meta, meta || is_meta) }
+    }
+    out.push(if control && c == '?' { escape_byte(0x7f, false, meta) } else { escape_byte(c.to_u32(), control, meta) })
+    at + 1
+}
+
+/// `ESCAPES`
+priv fn simple_escape(c: u8) -> Option<u8> {
     match c {
-        '\\' | '$' | '(' | ')' | '*' | '+' | '.' | '<' | '>' | '?' | '[' | ']' | '^' | '{' | '|' | '}' => true
-        _ => false
-    }
-}
-
-priv fn has(s: [u8], c: u8) -> bool {
-    for b in s { if b == c { return true } }
-    false
-}
-
-/// Whether unescaping `s` under `quote` can change it.
-pub fn needs_unescape(s: [u8], quote: [u8]) -> bool { has(s, '\\') && !(quote == b"<<'") }
-
-/// `unescape_string(string, quote)`.
-pub fn unescape_string(s: [u8], quote: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(s.len())
-    unescape_into(mut out, s, quote)
-    move out
-}
-
-/// Appends `unescape_string(s, quote)` to `out`.
-pub fn unescape_into(mut out: Vec<u8>, s: [u8], quote: [u8]) {
-    if !needs_unescape(s, quote) {
-        out.push_bytes(s)
-        return
-    }
-    let delimiter = last_char(quote)
-    if regexp(quote) {
-        if delimiter.len() == 1 && regexp_meta(delimiter[0]) {
-            out.push_bytes(s)
-        } else {
-            // gsub(/\\(delimiter)/, '\1')
-            let i: u64 = 0
-            while i < s.len() {
-                if s[i] == '\\' && delimiter.len() > 0 && s[i + 1..].starts_with(delimiter) {
-                    out.push_bytes(delimiter)
-                    i += 1 + delimiter.len()
-                } else {
-                    out.push(s[i])
-                    i += 1
-                }
-            }
-        }
-    } else if interpolation(quote) {
-        let pos: u64 = 0
-        while pos < s.len() {
-            let c = s[pos]
-            pos += 1
-            if c == '\\' { escape_read(mut out, s, mut pos, false, false) } else { out.push(c) }
-        }
-    } else {
-        // gsub(/\\([\\#{delimiters}])/, '\1')
-        let single = delimiter.len() == 1
-        let sym = symmetric(delimiter)
-        let i: u64 = 0
-        while i < s.len() {
-            if s[i] == '\\' {
-                if i + 1 < s.len() {
-                    let n = s[i + 1]
-                    if n == '\\' || (single && n == delimiter[0]) || (sym is .Some(m) && m == n) {
-                        out.push(n)
-                        i += 2
-                        continue
-                    }
-                }
-                // A multi-byte delimiter (`%q«...«`) can be escaped too.
-                if !single && delimiter.len() > 0 && s[i + 1..].starts_with(delimiter) {
-                    out.push_bytes(delimiter)
-                    i += 1 + delimiter.len()
-                    continue
-                }
-            }
-            out.push(s[i])
-            i += 1
-        }
-    }
-}
-
-/// `[[:print:]]` at offset `i` of `s`: printable ASCII, or any non-ASCII
-/// character (Onigmo's Unicode `print` covers all but controls, which do
-/// not occur in source after a backslash in practice).
-priv fn printable_at(s: [u8], i: u64) -> bool {
-    i < s.len() && ((s[i] >= 0x20 && s[i] < 0x7f) || s[i] >= 0x80)
-}
-
-/// `escape_build(value, control, meta)`.
-priv fn escape_build(value: u32, control: bool, meta: bool) -> u8 {
-    let v = value
-    if control { v &= 0x9f }
-    if meta { v |= 0x80 }
-    // `[bytes].pack('C')` keeps the low 8 bits.
-    (v & 0xff).to_u8()
-}
-
-priv fn push_codepoint(mut out: Vec<u8>, cp: u32) {
-    if rs.char.from_u32(cp) is .Some(c) { out.push_str(rs.char.encode_utf8(c)) }
-}
-
-priv fn hex_value(b: u8) -> Option<u32> {
-    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
-    let l = b | 0x20
-    if l >= 'a' && l <= 'f' { return .Some((l - 'a').to_u32() + 10) }
-    .None
-}
-
-/// `escape_read(result, scanner, control, meta)`: the scanner is `s` at
-/// `pos`, just past the backslash.
-priv fn escape_read(mut out: Vec<u8>, s: [u8], mut pos: u64, control: bool, meta: bool) {
-    let p = pos
-    let len = s.len()
-    if p >= len { return }
-    let c = s[p]
-    if c == '\n' {
-        pos = p + 1
-        return
-    }
-    let simple: Option<u8> = match c {
         'a' => .Some(0x07)
         'b' => .Some(0x08)
         'e' => .Some(0x1b)
@@ -174,512 +161,246 @@ priv fn escape_read(mut out: Vec<u8>, s: [u8], mut pos: u64, control: bool, meta
         '\\' => .Some('\\')
         _ => .None
     }
-    if simple is .Some(v) {
-        // `append_bytes(result, value)`: not affected by control/meta.
-        out.push(v)
-        pos = p + 1
-        return
+}
+
+/// The number that up to `limit` digits at `from` make, and where they end.
+priv fn read_digits(s: [u8], from: u64, limit: u64, radix: u32) -> (u32, u64) {
+    let value = 0u32
+    let at = from
+    while at < s.len() && at < from + limit {
+        let .Some(digit) = std.enc.hex_nibble(s[at]) else { break }
+        if digit.to_u32() >= radix { break }
+        value = value * radix + digit.to_u32()
+        at += 1
     }
-    if c >= '0' && c <= '7' {
-        let n: u64 = 0
-        let v = 0u32
-        while n < 3 && p + n < len && s[p + n] >= '0' && s[p + n] <= '7' {
-            v = v * 8 + (s[p + n] - '0').to_u32()
-            n += 1
-        }
-        out.push(escape_build(v, control, meta))
-        pos = p + n
-        return
+    (value, at)
+}
+
+/// `escape_build(value, control, meta)`, then `[byte].pack('C')`, which keeps
+/// the low 8 bits.
+priv fn escape_byte(value: u32, control: bool, meta: bool) -> u8 {
+    let byte = (value & 0xff).to_u8()
+    if control { byte &= 0x9f }
+    if meta { byte |= 0x80 }
+    byte
+}
+
+/// `[[:print:]]` at an offset: printable ASCII, or any non-ASCII character
+/// (Onigmo's Unicode `print` covers all but controls, which do not occur in
+/// source after a backslash in practice).
+priv fn printable_at(s: [u8], at: u64) -> bool { at < s.len() && s[at] >= 0x20 && s[at] != 0x7f }
+
+/// Where the first `}` is, when it is on the same line.
+priv fn closing_brace(s: [u8], from: u64) -> Option<u64> {
+    let at = std.bytes.find_byte2(s, from, s.len(), '}', '\n')
+    if at < s.len() && s[at] == '}' { .Some(at) } else { .None }
+}
+
+/// The characters of `\u{...}`.
+priv fn push_codepoints(mut out: Vec<u8>, words: [u8]) {
+    let at: u64 = 0
+    while at < words.len() {
+        let start = at
+        while at < words.len() && !is_space(words[at]) { at += 1 }
+        if at > start { push_codepoint(mut out, ruby_hex(words[start..at])) }
+        at += 1
     }
-    if c == 'x' {
-        let n: u64 = 0
-        let v = 0u32
-        while n < 2 && p + 1 + n < len {
-            let .Some(d) = hex_value(s[p + 1 + n]) else { break }
-            v = v * 16 + d
-            n += 1
-        }
-        if n > 0 {
-            out.push(escape_build(v, control, meta))
-            pos = p + 1 + n
-            return
-        }
-    }
-    if c == 'u' {
-        if len - p >= 5 {
-            let v = 0u32
-            let digits: u64 = 0
-            while digits < 4 {
-                let .Some(d) = hex_value(s[p + 1 + digits]) else { break }
-                v = v * 16 + d
-                digits += 1
-            }
-            if digits == 4 {
-                push_codepoint(mut out, v)
-                pos = p + 5
-                return
-            }
-        }
-        if s[p..].starts_with(b"u{}") {
-            pos = p + 3
-            return
-        }
-        if p + 1 < len && s[p + 1] == '{' {
-            // /u{.*?}/: up to the first `}` on the line.
-            let close = p + 2
-            while close < len && s[close] != '}' && s[close] != '\n' { close += 1 }
-            if close < len && s[close] == '}' {
-                let i = p + 2
-                while i < close {
-                    if is_space(s[i]) {
-                        i += 1
-                        continue
-                    }
-                    let j = i
-                    while j < close && !is_space(s[j]) { j += 1 }
-                    push_codepoint(mut out, ruby_hex(s[i..j]))
-                    i = j
-                }
-                pos = close + 1
-                return
-            }
-        }
-    }
-    // /c\\?(?=[[:print:]])|C-\\?(?=[[:print:]])/
-    let ctl: u64 = if c == 'c' { 1 } else if s[p..].starts_with(b"C-") { 2 } else { 0 }
-    if ctl > 0 {
-        let at = p + ctl
-        if at < len && s[at] == '\\' && printable_at(s, at + 1) {
-            pos = at + 1
-            escape_read(mut out, s, mut pos, true, meta)
-            return
-        }
-        if printable_at(s, at) {
-            pos = at
-            escape_read(mut out, s, mut pos, true, meta)
-            return
-        }
-    }
-    if s[p..].starts_with(b"M-") {
-        let at = p + 2
-        if at < len && s[at] == '\\' && printable_at(s, at + 1) {
-            pos = at + 1
-            escape_read(mut out, s, mut pos, control, true)
-            return
-        }
-        if printable_at(s, at) {
-            pos = at
-            escape_read(mut out, s, mut pos, control, true)
-            return
-        }
-    }
-    pos = p + 1
-    if control && c == '?' {
-        out.push(escape_build(0x7f, false, meta))
-    } else {
-        out.push(escape_build(c.to_u32(), control, meta))
-    }
+}
+
+/// Adds the character, unless there is none with that number.
+priv fn push_codepoint(mut out: Vec<u8>, c: u32) {
+    if c < 0xd800 || c > 0xdfff && c <= 0x10ffff { let _ = out.push_scalar(c) }
 }
 
 /// `String#hex` for the words of `\u{...}`: an optional sign and `0x`, then
 /// hex digits (underscores between them allowed); 0 when there are none.
-priv fn ruby_hex(w: [u8]) -> u32 {
-    let i: u64 = 0
-    let neg = w.len() > 0 && w[0] == '-'
-    if w.len() > 0 && (w[0] == '-' || w[0] == '+') { i = 1 }
-    if w.len() - i >= 2 && w[i] == '0' && (w[i + 1] | 0x20) == 'x' { i += 2 }
-    let v = 0u64
-    let prev_digit = false
-    while i < w.len() {
-        let b = w[i]
-        i += 1
-        if b == '_' && prev_digit {
-            prev_digit = false
+/// Whatever is out of range is `std.u32.MAX`.
+priv fn ruby_hex(word: [u8]) -> u32 {
+    let (negative, digits) = signed(word)
+    if negative { return std.u32.MAX }
+    if digits.starts_with(b"0x") || digits.starts_with(b"0X") { digits = digits[2..] }
+    let value: u64 = 0
+    let after_digit = false
+    for c in digits {
+        if c == '_' && after_digit {
+            after_digit = false
             continue
         }
-        let .Some(d) = hex_value(b) else { break }
-        v = v * 16 + d.to_u64()
-        if v > 0xffffffff { v = 0xffffffff }
-        prev_digit = true
+        let .Some(digit) = std.enc.hex_nibble(c) else { break }
+        value = std.num.min(value * 16 + digit.to_u64(), std.u32.MAX.to_u64())
+        after_digit = true
     }
-    if neg { 0xffffffffu32 } else { v.to_u32() }
+    value.to_u32()
 }
 
-/// `percent_array_unescape(string)`:
-/// `gsub(/(\\)+[ \f\n\r\t\v]/)`, dropping one backslash from odd runs.
+/// `percent_array_unescape(string)`: `gsub(/(\\)+[ \f\n\r\t\v]/)`, dropping
+/// one backslash from odd runs.
 pub fn percent_array_unescape(s: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        if s[i] == '\\' {
-            let n: u64 = 1
-            while i + n < s.len() && s[i + n] == '\\' { n += 1 }
-            let odd_ws = n % 2 == 1 && i + n < s.len() && is_space(s[i + n])
-            let keep = if odd_ws { n - 1 } else { n }
-            for _ in 0..keep { out.push('\\') }
-            i += n
-        } else {
-            out.push(s[i])
-            i += 1
-        }
+    let at: u64 = 0
+    while at < s.len() {
+        let slash = std.bytes.find_byte(s, at, s.len(), '\\')
+        let end = slash
+        while end < s.len() && s[end] == '\\' { end += 1 }
+        let escapes_space = (end - slash) % 2 == 1 && end < s.len() && is_space(s[end])
+        out.push_bytes(s[at..if escapes_space { end - 1 } else { end }])
+        at = end
     }
-    move out
+    out
 }
 
-/// `percent_array_leading_whitespace(string)`.
-pub fn percent_array_leading_whitespace(s: [u8]) -> u64 {
-    if s.len() > 0 && s[0] == '\n' { return 1 }
-    line_end(s, 0)
-}
+/// `percent_array_leading_whitespace(string)`
+pub fn percent_array_leading_whitespace(s: [u8]) -> u64 { if s.starts_with(b"\n") { 1 } else { line_end(s, 0) } }
 
-/// The offset of the first `\n` at or after `from`, or the length of `s`.
-pub fn line_end(s: [u8], from: u64) -> u64 {
-    let i = from
-    while i < s.len() && s[i] != '\n' { i += 1 }
-    i
-}
-
-/// The number of backslashes that end `s`.
-pub fn trailing_backslashes(s: [u8]) -> u64 {
-    let n: u64 = 0
-    while n < s.len() && s[s.len() - 1 - n] == '\\' { n += 1 }
-    n
-}
-
-/// `simplify_string?(value, quote)`.
-pub fn simplify_string(value: [u8], quote: [u8]) -> bool {
-    if quote == b"'" { return !has(value, '\n') }
-    if !(quote == b"\"") { return false }
+/// `simplify_string?(value, quote)`, for the text that opens the string.
+pub fn simplify_string(value: [u8], opening: [u8]) -> bool {
+    if opening == b"'" { return !has(value, '\n') }
+    if opening != b"\"" { return false }
     let start: u64 = 0
-    while start < value.len() {
+    loop {
         let end = line_end(value, start)
-        if end == value.len() { break }
-        if trailing_backslashes(value[start..end]) % 2 != 1 { return false }
+        if end == value.len() { return true }
+        if trailing_backslashes(value[start..end]) % 2 == 0 { return false }
         start = end + 1
     }
-    true
-}
-
-/// `String#chomp` (no argument): drops one trailing `\r\n`, `\n` or `\r`.
-pub fn chomp(s: [u8]) -> [u8] {
-    let n = s.len()
-    if n >= 2 && s[n - 2] == '\r' && s[n - 1] == '\n' { return s[..n - 2] }
-    if n >= 1 && (s[n - 1] == '\n' || s[n - 1] == '\r') { return s[..n - 1] }
-    s
 }
 
 /// How many leading bytes `trim_heredoc_whitespace(string, heredoc)` drops.
 pub fn heredoc_whitespace_length(s: [u8], common: u64) -> u64 {
-    let trimmed: u64 = 0
-    let chars: u64 = 0
-    while chars < s.len() && (s[chars] == '\t' || s[chars] == ' ') && trimmed < common {
-        if s[chars] == '\t' {
-            trimmed = (trimmed / 8 + 1) * 8
-            if trimmed > common { break }
-        } else {
-            trimmed += 1
-        }
-        chars += 1
+    let width: u64 = 0
+    for i in 0..s.len() {
+        if width >= common || s[i] != ' ' && s[i] != '\t' { return i }
+        width = if s[i] == '\t' { next_tab_stop(width) } else { width + 1 }
+        if width > common { return i }
     }
-    chars
+    s.len()
 }
 
-/// `trim_heredoc_whitespace(string, heredoc)`.
-pub fn trim_heredoc_whitespace(s: [u8], common: u64) -> [u8] { s[heredoc_whitespace_length(s, common)..] }
+pub fn next_tab_stop(width: u64) -> u64 { (width / 8 + 1) * 8 }
 
-// ---- numbers -------------------------------------------------------------
+// ---- lines ----
 
-/// The digits of an `Integer(value)` literal.
-struct RubyInteger {
-    neg: bool
-    digits: Vec<u8>
-    base: u32
+/// Ruby's `\s`: `[ \t\n\v\f\r]`.
+@inline
+pub fn is_space(c: u8) -> bool { c == ' ' || c >= '\t' && c <= '\r' }
+
+/// The offset of the first `\n` at or after `from`, or the length of `s`.
+pub fn line_end(s: [u8], from: u64) -> u64 { std.bytes.find_byte(s, from, s.len(), '\n') }
+
+/// The number of backslashes that end `s`.
+pub fn trailing_backslashes(s: [u8]) -> u64 {
+    let start = s.len()
+    while start > 0 && s[start - 1] == '\\' { start -= 1 }
+    s.len() - start
 }
 
-/// Digits of `Integer(value)` (sign, `0b`/`0o`/`0d`/`0x`/`0` prefixes,
-/// single underscores between digits), or `None` for an `ArgumentError`.
-priv fn ruby_integer(value: [u8]) -> Option<RubyInteger> {
-    let s: [u8] = value
-    let neg = false
-    if s.len() > 0 && (s[0] == '-' || s[0] == '+') {
-        neg = s[0] == '-'
-        s = s[1..]
-    }
-    let base = 10u32
-    let skip: u64 = 0
-    if s.len() > 1 && s[0] == '0' {
-        let c = s[1]
-        if c == 'x' || c == 'X' {
-            base = 16
-            skip = 2
-        } else if c == 'b' || c == 'B' {
-            base = 2
-            skip = 2
-        } else if c == 'o' || c == 'O' || c == '_' {
-            base = 8
-            skip = 2
-        } else if c == 'd' || c == 'D' {
-            skip = 2
-        } else if c >= '0' && c <= '7' {
-            base = 8
-            skip = 1
-        }
-    }
-    let digits = s[skip..]
-    if digits.len() == 0 || digits[0] == '_' || digits[digits.len() - 1] == '_' { return .None }
-    let out: Vec<u8> = Vec.with_capacity(digits.len())
-    let prev_us = false
-    for b in digits {
-        if b == '_' {
-            if prev_us { return .None }
-            prev_us = true
-            continue
-        }
-        prev_us = false
-        let .Some(d) = hex_value(b) else { return .None }
-        if d >= base { return .None }
-        out.push(d.to_u8())
-    }
-    .Some(RubyInteger { neg, digits: move out, base })
+/// `String#chomp` (no argument): drops one trailing `\r\n`, `\n` or `\r`.
+pub fn chomp(s: [u8]) -> [u8] {
+    if s.ends_with(b"\r\n") { return s[..s.len() - 2] }
+    if s.ends_with(b"\n") || s.ends_with(b"\r") { s[..s.len() - 1] } else { s }
 }
 
-/// Decimal string of digits in `base` (arbitrary precision).
-priv fn to_decimal(neg: bool, digits: [u8], base: u32) -> str {
-    // Little-endian limbs of 10^9.
-    let limbs: Vec<u64> = [0]
-    for d in digits {
-        let carry = d.to_u64()
-        for l in mut limbs {
-            let v = l * base.to_u64() + carry
-            l = v % 1_000_000_000
-            carry = v / 1_000_000_000
-        }
-        while carry > 0 {
-            limbs.push(carry % 1_000_000_000)
-            carry /= 1_000_000_000
-        }
-    }
-    let is_zero = true
-    for l in limbs { if l != 0 { is_zero = false } }
-    let s = ""
-    if neg && !is_zero { s.push("-") }
-    let i = limbs.len() - 1
-    std.text.push_u64(mut s, limbs[i])
-    while i > 0 {
-        i -= 1
-        let part = "${limbs[i]}"
-        for _ in part.len()..9 { s.push("0") }
-        s.push(part)
-    }
-    move s
+priv fn has(s: [u8], c: u8) -> bool { std.bytes.find_byte(s, 0, s.len(), c) < s.len() }
+
+// ---- numbers ----
+
+/// `parse_integer(value).to_s`
+pub fn integer_text(value: [u8]) -> str { "${ruby_integer(value) ?? std.bigint.BigInt.zero()}" }
+
+/// `Integer(value)` (sign, `0b`/`0o`/`0d`/`0x`/`0` prefixes, single
+/// underscores between digits), or `None` for an `ArgumentError`.
+priv fn ruby_integer(value: [u8]) -> Option<std.bigint.BigInt> {
+    let (negative, digits) = signed(value)
+    let (radix, prefix) = radix_of(digits)
+    digits = digits[prefix..]
+    if digits.is_empty() || digits.starts_with(b"_") || digits.ends_with(b"_") || std.bytes.find(digits, 0, digits.len(), b"__") < digits.len() { return .None }
+    let magnitude = parse_digits(without_underscores(digits), radix)?
+    .Some(if negative { magnitude.neg() } else { magnitude })
 }
 
-/// `parse_integer(value).to_s`.
-pub fn integer_text(value: [u8]) -> str {
-    match ruby_integer(value) {
-        Option.Some(n) => to_decimal(n.neg, n.digits, n.base)
-        Option.None => "0"
+/// The radix that an integer's prefix gives, and the prefix's length.
+priv fn radix_of(digits: [u8]) -> (u32, u64) {
+    if digits.len() < 2 || digits[0] != '0' { return (10, 0) }
+    match digits[1] {
+        'x' | 'X' => (16, 2)
+        'b' | 'B' => (2, 2)
+        'o' | 'O' | '_' => (8, 2)
+        'd' | 'D' => (10, 2)
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => (8, 1)
+        _ => (10, 0)
     }
 }
 
-/// `Float#to_s`.
-pub fn float_to_s(f: f64) -> str {
-    if std.f64.is_nan(f) { return "NaN" }
-    if std.f64.is_infinite(f) { return if f > 0.0 { "Infinity" } else { "-Infinity" } }
-    if f == 0.0 { return if rs.num.is_sign_negative(f) { "-0.0" } else { "0.0" } }
-    // The shortest round-trip digits and the decimal exponent, read off
-    // Blood's own rendering.
-    let shown = "${f}"
-    let b: [u8] = shown
-    let all: Vec<u8> = []
-    let point: i64 = -1
-    let exp: i64 = 0
-    let i: u64 = if b[0] == '-' { 1 } else { 0 }
-    while i < b.len() && b[i] != 'e' {
-        if b[i] == '.' { point = all.len().to_i64() } else { all.push(b[i]) }
-        i += 1
-    }
-    if point < 0 { point = all.len().to_i64() }
-    if i < b.len() {
-        i += 1
-        let down = i < b.len() && b[i] == '-'
-        if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
-        while i < b.len() {
-            exp = exp * 10 + (b[i] - '0').to_i64()
-            i += 1
-        }
-        if down { exp = -exp }
-    }
-    let lead: u64 = 0
-    while lead + 1 < all.len() && all[lead] == '0' { lead += 1 }
-    let tail = all.len()
-    while tail > lead + 1 && all[tail - 1] == '0' { tail -= 1 }
-    let digits = std.text.from_utf8_lossy(all[lead..tail])
-    let n = digits.len().to_i64()
-    let decpt = point + exp - lead.to_i64()
-    let s = ""
-    if f < 0.0 { s.push("-") }
-    if decpt > 0 && decpt <= 15 {
-        if n <= decpt {
-            s.push(digits)
-            for _ in n..decpt { s.push("0") }
-            s.push(".0")
-        } else {
-            let d = decpt.to_u64()
-            s.push(digits[0..d])
-            s.push(".")
-            s.push(digits[d..digits.len()])
-        }
-    } else if decpt <= 0 && decpt > -4 {
-        s.push("0.")
-        for _ in decpt..0 { s.push("0") }
-        s.push(digits)
-    } else {
-        s.push(digits[0..1])
-        s.push(".")
-        if n > 1 { s.push(digits[1..digits.len()]) } else { s.push("0") }
-        let e = decpt - 1
-        s.push(if e < 0 { "e-" } else { "e+" })
-        let a = if e < 0 { -e } else { e }
-        if a < 10 { s.push("0") }
-        std.text.push_i64(mut s, a)
-    }
-    move s
+priv fn parse_digits(digits: [u8], radix: u32) -> Option<std.bigint.BigInt> {
+    if digits.is_empty() || digits[0] == '-' || digits[0] == '+' { return .None }
+    (try std.bigint.BigInt.parse_radix(std.text.from_utf8_lossy(digits), radix)).ok()
 }
 
-priv fn without_underscores(value: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(value.len())
-    for b in value { if b != '_' { out.push(b) } }
-    move out
+/// Whether there is a minus sign, and what follows the sign.
+priv fn signed(value: [u8]) -> (bool, [u8]) {
+    if value.starts_with(b"-") { return (true, value[1..]) }
+    (false, if value.starts_with(b"+") { value[1..] } else { value })
 }
 
-/// `Float(value)` for a float literal's source (underscores allowed).
-priv fn ruby_float(value: [u8]) -> Option<f64> {
-    let .Some(s) = rs.bytes.utf8(without_underscores(value)) else { return .None }
-    (try std.num.parse_f64(s)).ok()
+/// `parse_float(value).to_s`
+pub fn float_text(value: [u8]) -> str {
+    let parsed = (try std.num.parse_f64_bytes(without_underscores(value))).ok()
+    rn.config.value.ruby_float_to_s(parsed ?? 0.0)
 }
 
-/// `parse_float(value).to_s`.
-pub fn float_text(value: [u8]) -> str { float_to_s(ruby_float(value) ?? 0.0) }
-
-/// Decimal digits (most significant first) divided by a small `d`, if
-/// exact.
-priv fn div_small(digits: [u8], d: u32) -> Option<Vec<u8>> {
-    let out: Vec<u8> = Vec.with_capacity(digits.len())
-    let rem = 0u32
-    for x in digits {
-        let cur = rem * 10 + x.to_u32()
-        out.push((cur / d).to_u8())
-        rem = cur % d
-    }
-    if rem != 0 { return .None }
-    let lead: u64 = 0
-    while lead + 1 < out.len() && out[lead] == 0 { lead += 1 }
-    .Some(out.view_of()[lead..].to_vec())
-}
-
-struct RationalParts {
-    neg: bool
-    num: str
-    den: str
-}
-
-priv fn digit_string(v: [u8]) -> str {
-    let s = ""
-    for d in v { std.text.push_u64(mut s, d.to_u64()) }
-    move s
-}
-
-/// `Rational(value)` for a decimal literal (`1`, `1.5`, `1_000`), reduced,
-/// in arbitrary precision: numerator and denominator digits.
-priv fn rational_parts(value: [u8]) -> Option<RationalParts> {
-    let owned = without_underscores(value)
-    let s: [u8] = owned
-    let neg = false
-    if s.len() > 0 && (s[0] == '-' || s[0] == '+') {
-        neg = s[0] == '-'
-        s = s[1..]
-    }
-    let num: Vec<u8> = Vec.with_capacity(s.len())
-    let int_len: u64 = 0
-    let frac_len: u64 = 0
-    let dot = false
-    for b in s {
-        if b == '.' && !dot {
-            dot = true
-            continue
-        }
-        if b < '0' || b > '9' { return .None }
-        num.push(b - '0')
-        if dot { frac_len += 1 } else { int_len += 1 }
-    }
-    if int_len == 0 { return .None }
-    let lead: u64 = 0
-    while lead + 1 < num.len() && num[lead] == 0 { lead += 1 }
-    num = num.view_of()[lead..].to_vec()
-    // The denominator is 10^k = 2^k * 5^k: cancel the common 2s and 5s.
-    let twos = frac_len
-    let fives = frac_len
-    if num.len() == 1 && num[0] == 0 { return .Some(RationalParts { neg: false, num: "0", den: "1" }) }
-    while twos > 0 {
-        let .Some(n) = div_small(num, 2) else { break }
-        num = n
-        twos -= 1
-    }
-    while fives > 0 {
-        let .Some(n) = div_small(num, 5) else { break }
-        num = n
-        fives -= 1
-    }
-    // Least significant digit first while multiplying.
-    let den: Vec<u8> = [1]
-    for i in 0..twos + fives {
-        let f = if i < twos { 2u32 } else { 5u32 }
-        let carry = 0u32
-        for d in mut den {
-            let v = d.to_u32() * f + carry
-            d = (v % 10).to_u8()
-            carry = v / 10
-        }
-        while carry > 0 {
-            den.push((carry % 10).to_u8())
-            carry /= 10
-        }
-    }
-    den.reverse()
-    .Some(RationalParts { neg, num: digit_string(num), den: digit_string(den) })
-}
-
-priv fn has_radix_prefix(v: [u8]) -> bool {
-    if v.len() <= 1 || v[0] != '0' { return false }
-    let c = v[1] | 0x20
-    c == 'b' || c == 'o' || c == 'd' || c == 'x'
-}
-
-/// `parse_rational(value).to_s`.
+/// `parse_rational(value).to_s`
 pub fn rational_text(value: [u8]) -> str {
-    let v: [u8] = if value.ends_with(b"r") { value[..value.len() - 1] } else { value }
-    if has_radix_prefix(v) { return "${integer_text(v)}/1" }
-    match rational_parts(v) {
-        Option.Some(p) => {
-            let sign = if p.neg && p.num != "0" { "-" } else { "" }
-            "$sign${p.num}/${p.den}"
-        }
-        Option.None => "0/1"
-    }
+    let number = if value.ends_with(b"r") { value[..value.len() - 1] } else { value }
+    if has_radix_prefix(number) { return "${integer_text(number)}/1" }
+    decimal_ratio(number) ?? "0/1"
 }
 
-/// `parse_complex(value).to_s`.
-pub fn imaginary_text(value: [u8]) -> str {
-    let v: [u8] = if value.ends_with(b"i") { value[..value.len() - 1] } else { value }
-    let imag = if v.ends_with(b"r") {
-        rational_text(v)
-    } else if has_radix_prefix(v) {
-        integer_text(v)
-    } else if has(v, '.') || has(v, 'e') || has(v, 'E') {
-        float_text(v)
-    } else {
-        integer_text(v)
+/// `Rational(value).to_s` for a decimal literal (`1`, `1.5`, `1_000`).
+priv fn decimal_ratio(value: [u8]) -> Option<str> {
+    let plain = without_underscores(value)
+    let (negative, digits) = signed(plain)
+    let point = std.bytes.find_byte(digits, 0, digits.len(), '.')
+    if point == 0 { return .None }
+    let all = digits[..point].to_vec()
+    let places = 0u32
+    if point < digits.len() {
+        all.push_bytes(digits[point + 1..])
+        places = (digits.len() - point - 1).to_u32()
     }
-    if imag.starts_with("-") { "0-${imag[1..imag.len()]}i" } else { "0+${imag}i" }
+    let numerator = parse_digits(all, 10)?
+    // The denominator is a power of ten: cancel the common 2s and 5s.
+    let twos = cancel(mut numerator, 2, places)
+    let fives = cancel(mut numerator, 5, places)
+    let denominator = std.bigint.BigInt.from_u64(2).pow(twos).mul(std.bigint.BigInt.from_u64(5).pow(fives))
+    .Some("${if negative { numerator.neg() } else { numerator }}/${denominator}")
 }
+
+/// Divides `n` by `factor` as often as it goes, `times` at most. Returns how
+/// many times were left.
+priv fn cancel(mut n: std.bigint.BigInt, factor: u64, times: u32) -> u32 {
+    let divisor = std.bigint.BigInt.from_u64(factor)
+    let left = times
+    while left > 0 {
+        let .Some((quotient, rest)) = (try n.div_rem(divisor)).ok() else { return left }
+        if !rest.is_zero() { return left }
+        n = quotient
+        left -= 1
+    }
+    0
+}
+
+/// `parse_complex(value).to_s`
+pub fn imaginary_text(value: [u8]) -> str {
+    let number = if value.ends_with(b"i") { value[..value.len() - 1] } else { value }
+    let is_float = !has_radix_prefix(number) && (has(number, '.') || has(number, 'e') || has(number, 'E'))
+    let imaginary = if number.ends_with(b"r") { rational_text(number) } else if is_float { float_text(number) } else { integer_text(number) }
+    if imaginary.starts_with("-") { "0${imaginary}i" } else { "0+${imaginary}i" }
+}
+
+priv fn has_radix_prefix(value: [u8]) -> bool {
+    if value.len() < 2 || value[0] != '0' { return false }
+    let letter = value[1] | 0x20
+    letter == 'b' || letter == 'o' || letter == 'd' || letter == 'x'
+}
+
+priv fn without_underscores(value: [u8]) -> Vec<u8> { [c for c in value if c != '_'] }

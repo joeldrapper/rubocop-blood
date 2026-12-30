@@ -1,3 +1,5 @@
+/// Prism's tree of a file, as the C side lays it out: loading it, and the
+/// types that read it.
 namespace prism
 
 /// The Prism C library (vendor/prism), through src/prism/flat.c.
@@ -10,16 +12,14 @@ shareable extern service C {
     fn take(h: std.ffi.MutPtr<u8>, @ptr mut buf: [u8], @ptr mut words: [u32], @ptr mut lists: [u32], @ptr mut records: [u32], @ptr mut parents: [u32], @ptr mut tokens: [Token]) = "rn_prism_take"
 }
 
-/// One comment, magic comment or diagnostic list is kept as plain records.
 @derive(Copy, Eq)
 pub enum CommentType { InlineComment, EmbDocComment }
 
+/// A comment, or the text from `__END__` on.
 @derive(Copy)
 pub struct CommentRecord { kind: CommentType, start: u32, len: u32 }
 
-@derive(Copy)
-pub struct MagicRecord { key: u32, key_len: u32, value: u32, value_len: u32 }
-
+/// An error or warning.
 pub struct DiagnosticRecord { id: u32, message: str, start: u32, len: u32, level: u8 }
 
 /// A Prism token: its `pm_token_type_t`, byte range and the lexer state
@@ -61,7 +61,6 @@ pub struct Tree {
     constants: u32
     line_offsets: Vec<u32>
     comment_list: Vec<CommentRecord>
-    magic_list: Vec<MagicRecord>
     data: Option<CommentRecord>
     error_list: Vec<DiagnosticRecord>
     warning_list: Vec<DiagnosticRecord>
@@ -75,7 +74,8 @@ pub struct Tree {
 pub const NO_PARENT: u32 = 0x7fffffff
 pub const ENTERED: u32 = 0x80000000
 
-struct Reader {
+/// Reads what Prism serialized.
+priv struct Reader {
     b: [u8]
     at: u64
 }
@@ -94,30 +94,31 @@ priv fn Reader.varuint(mut r: Reader) -> u32 {
     if x < 128 { return x }
     let acc: u32 = x & 127
     let shift: u32 = 7
-    while true {
+    loop {
         let y = r.b[r.at].to_u32()
         r.at += 1
         acc |= (y & 127) << shift
         if y < 128 { return acc }
         shift += 7
     }
-    acc
+}
+
+priv fn Reader.skip_varuints(mut r: Reader, count: u32) {
+    for _ in 0..count { let _ = r.varuint() }
 }
 
 priv fn Reader.diagnostics(mut r: Reader) -> Vec<DiagnosticRecord> {
-    let n = r.varuint()
     let out: Vec<DiagnosticRecord> = []
-    for _ in 0..n {
+    for _ in 0..r.varuint() {
         let id = r.varuint()
         let len = r.varuint().to_u64()
         let message = std.text.from_utf8_lossy(r.b[r.at..r.at + len])
         r.at += len
         let start = r.varuint()
         let size = r.varuint()
-        let level = r.byte()
-        out.push(DiagnosticRecord { id, message, start, len: size, level })
+        out.push(DiagnosticRecord { id, message, start, len: size, level: r.byte() })
     }
-    move out
+    out
 }
 
 /// The Ruby version whose grammar to parse with.
@@ -136,7 +137,7 @@ pub fn options(version: Version) -> Vec<u8> {
         .CRuby3_5 | .CRuby4_0 => 3
         .CRuby4_1 => 4
     }
-    move out
+    out
 }
 
 pub fn parse(src: [u8], version: Version) -> Tree needs { C } { parse_raw(src, options(version)) }
@@ -146,7 +147,7 @@ pub fn parse_raw(src: [u8], options: [u8]) -> Tree needs { C } { parse_lexed(src
 
 /// [parse_raw], keeping the tokens as well when `lex`.
 pub fn parse_lexed(src: [u8], options: [u8], lex: bool) -> Tree needs { C } {
-    let h = C.parse(src, options, if lex { 1i32 } else { 0i32 })
+    let h = C.parse(src, options, if lex { 1 } else { 0 })
     let sizes: [u32; 6] = [0; 6]
     C.sizes(h, mut sizes)
     let buf: Vec<u8> = Vec.filled(sizes[0].to_u64(), 0)
@@ -159,14 +160,12 @@ pub fn parse_lexed(src: [u8], options: [u8], lex: bool) -> Tree needs { C } {
     let ends = subtree_ends(parents)
     let (by_kind, starts) = group(words, records)
     let t = Tree {
-        src: src.to_vec(), buf: [], words: move words, lists: move lists, records: move records,
-        parents: move parents, ends: move ends, by_kind: move by_kind, starts: move starts, constants: sizes[5],
-        line_offsets: [], comment_list: [], magic_list: [], data: .None,
-        error_list: [], warning_list: [], tokens: move tokens, utf8: false,
+        src: src.to_vec(), buf: [], words, lists, records, parents, ends, by_kind, starts, constants: sizes[5]
+        line_offsets: [], comment_list: [], data: .None, error_list: [], warning_list: [], tokens, utf8: false
     }
     load_into(mut t, buf)
-    t.buf = move buf
-    move t
+    t.buf = buf
+    t
 }
 
 /// Children come after their parent, so a pass from the last node carries
@@ -180,7 +179,7 @@ priv fn subtree_ends(parents: [u32]) -> Vec<u32> {
         let p = parents[id] & NO_PARENT
         if p != NO_PARENT && ends[p.to_u64()] < ends[id] { ends[p.to_u64()] = ends[id] }
     }
-    move ends
+    ends
 }
 
 /// A counting sort by kind, which keeps each group in preorder.
@@ -195,38 +194,32 @@ priv fn group(words: [u32], records: [u32]) -> (Vec<u32>, Vec<u32>) {
         out[fill[k].to_u64()] = id.to_u32()
         fill[k] += 1
     }
-    (move out, move starts)
+    (out, starts)
 }
 
+/// Reads what comes before the nodes: the encoding, the line offsets, the
+/// comments and the diagnostics.
 priv fn load_into(mut t: Tree, buf: [u8]) {
     let r = Reader { b: buf, at: 0 }
     let encoding = r.varuint().to_u64()
     t.utf8 = buf[r.at..r.at + encoding] == b"UTF-8"
     r.at += encoding
-    let _ = r.varuint()
+    r.skip_varuints(1)
     r.at += 8
     let lines = r.varuint()
     t.line_offsets.reserve(lines.to_u64())
     for _ in 0..lines { t.line_offsets.push(r.varuint()) }
-    let comments = r.varuint()
-    for _ in 0..comments {
+    for _ in 0..r.varuint() {
         let kind: CommentType = if r.byte() == 0 { .InlineComment } else { .EmbDocComment }
         let start = r.varuint()
         t.comment_list.push(CommentRecord { kind, start, len: r.varuint() })
     }
-    let attached = r.varuint()
-    for _ in 0..attached {
-        let _ = r.varuint()
-        let size = r.varuint()
-        for _ in 0..size { let _ = r.varuint() }
+    // Attached comments and magic comments, which nothing here needs.
+    for _ in 0..r.varuint() {
+        r.skip_varuints(1)
+        r.skip_varuints(r.varuint())
     }
-    let magic = r.varuint()
-    for _ in 0..magic {
-        let key = r.varuint()
-        let key_len = r.varuint()
-        let value = r.varuint()
-        t.magic_list.push(MagicRecord { key, key_len, value, value_len: r.varuint() })
-    }
+    for _ in 0..r.varuint() { r.skip_varuints(4) }
     if r.byte() != 0 {
         let start = r.varuint()
         t.data = .Some(CommentRecord { kind: .InlineComment, start, len: r.varuint() })
@@ -310,20 +303,11 @@ pub fn NodeList.at(l: NodeList, i: u64) -> Node { Node { t: l.t, id: l.t.lists[l
 @inline(always)
 pub fn NodeList.first(l: NodeList) -> Option<Node> { if l.size == 0 { .None } else { .Some(l.at(0)) } }
 @inline(always)
-pub fn NodeList.last(l: NodeList) -> Option<Node> {
-    if l.size == 0 { .None } else { .Some(l.at(l.len() - 1)) }
-}
+pub fn NodeList.last(l: NodeList) -> Option<Node> { if l.size == 0 { .None } else { .Some(l.at(l.len() - 1)) } }
 /// The nodes, for `for n in list.iter()`.
-pub fn NodeList.iter(l: NodeList) -> Vec<Node> {
-    let out: Vec<Node> = Vec.with_capacity(l.len())
-    for id in l.ids() { out.push(Node { t: l.t, id }) }
-    move out
-}
+pub fn NodeList.iter(l: NodeList) -> Vec<Node> { [Node { t: l.t, id } for id in l.ids()] }
 pub fn NodeList.any(l: NodeList, wanted: Node -> bool) -> bool { l.find(wanted).is_some() }
-pub fn NodeList.all(l: NodeList, wanted: Node -> bool) -> bool {
-    for id in l.ids() { if !wanted(Node { t: l.t, id }) { return false } }
-    true
-}
+pub fn NodeList.all(l: NodeList, wanted: Node -> bool) -> bool { l.find({ node => !wanted(node) }).is_none() }
 pub fn NodeList.count(l: NodeList, wanted: Node -> bool) -> u64 {
     let count: u64 = 0
     for id in l.ids() { if wanted(Node { t: l.t, id }) { count += 1 } }
@@ -334,7 +318,7 @@ pub fn NodeList.find(l: NodeList, wanted: Node -> bool) -> Option<Node> {
     for id in l.ids() { if wanted(Node { t: l.t, id }) { return .Some(Node { t: l.t, id }) } }
     .None
 }
-/// The nodes' offsets.
+/// The nodes' offsets in `words`.
 @inline(always)
 priv fn NodeList.ids(l: NodeList) -> [u32] { l.t.lists[l.at.to_u64()..l.at.to_u64() + l.len()] }
 
