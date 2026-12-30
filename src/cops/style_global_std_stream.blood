@@ -2,85 +2,61 @@ namespace rn.cops.style_global_std_stream
 
 pub const COP_NAME: str = "Style/GlobalStdStream"
 
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleGlobalStdStream), notes: "0 diffs (offenses, -a, -A): spec corpus, spec suite, 5 repos src/default, Ruby 2.7/3.4, parser_prism, Safe/SafeAutoCorrect, adversarial inputs (CRLF, Shift_JIS, binary, heredocs, `{STDOUT:}`). Upstream's Symbol replacement (`gvar_name.to_sym`) makes rubocop-md's `rewrite` raise (`gsub!` on a Symbol) under -A on a Markdown file, aborting the run (exit 2, rails src); reproduced via #375." }
 
-@derive(Copy)
-pub struct GlobalStdStream {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleGlobalStdStream(Box.new(Configured { corrects_safely: rn.cops.util.safety.corrects_safely(options) })))
 }
 
 @derive(Copy)
-pub struct Configured {
-    /// `safe_autocorrect?`.
-    safe: bool
-}
+pub struct Configured { corrects_safely: bool }
 
-pub fn GlobalStdStream.name(self_: GlobalStdStream) -> str from {} { COP_NAME }
-
-pub fn GlobalStdStream.configure(self_: GlobalStdStream, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleGlobalStdStream(Box.new(Configured { safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
-}
-
-pub fn GlobalStdStream.native_autocorrect(self_: GlobalStdStream) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let offenses = check(file.nodes())
-    let len = file.source.raw.len()
-    for o in mut offenses {
-        o.correction_safe = self_.safe
-        o.corrector = rn.shapes.symbol_corrector(len, o.edits, { _ => true })
-    }
-    offenses
-}
-
-pub fn check(nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> {
-    let v = Checker { offenses: [] }
-    for id in nodes.ids_of_any([prism.Kind.ConstantReadNode, prism.Kind.ConstantPathNode]) { v.check_node(nodes, id) }
-    v.offenses
-}
-
-/// The global for a standard stream constant's name.
-pub fn gvar_for(name: [u8]) -> Option<view str> from {} {
-    match name {
-        k0_ if k0_ == b"STDIN" => .Some("$$stdin")
-        k1_ if k1_ == b"STDOUT" => .Some("$$stdout")
-        k2_ if k2_ == b"STDERR" => .Some("$$stderr")
-        _ => .None
-    }
-}
-
-pub struct Checker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Checker.add(mut self_: Checker, name: [u8], begin: u64, end: u64) {
-    let .Some(gvar) = gvar_for(name) else { return }
-    let message = "Use `${gvar}` instead of `${std.text.from_utf8_lossy(name)}`."
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some([(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(gvar), replacement_json: Option<rn.offense.ReplacementJson>.None })])))
-}
-
-pub fn Checker.check_node(mut self_: Checker, nodes: rn.cops.nodes.NodeIndex, id: u32) {
-    let node = nodes.node(id)
-    if node.as_constant_read_node() is .Some(node) {
-        // The direct value of `$stdout = STDOUT` is not visited.
-        if (match nodes.parent_node(id) { .Some(p) => p.as_global_variable_write_node(), .None => Option<prism.GlobalVariableWriteNode>.None }) is .Some(w) && (match gvar_for(node.name().as_slice()) { .Some(g) => rs.text.bytes(g) == w.name().as_slice(), .None => false }) { return }
-        let name = node.name().as_slice()
-        // Not the location: in `{STDOUT:}` Prism's includes the colon.
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.ConstantReadNode, .ConstantPathNode]) {
+        let node = nodes.node(id)
+        let .Some(name) = global_name(node) else { continue }
+        let .Some(global) = global_for(name) else { continue }
+        if nodes.parent_node(id) is .Some(parent) && is_accepted(parent, node, global) { continue }
         let begin = node.location().start()
-        self_.add(name, begin, begin + name.len())
-    } else if node.as_constant_path_node() is .Some(node) {
-        // A `casgn` target (its parent's first child): not a `const`
-        // itself, but its scope is visited.
-        if nodes.parent(id) is .Some(p) && p + 1 == id && match (nodes.kind(p)) {
-            prism.Kind.ConstantPathWriteNode | prism.Kind.ConstantPathOrWriteNode | prism.Kind.ConstantPathAndWriteNode | prism.Kind.ConstantPathOperatorWriteNode => true
-            _ => false
-        } { return }
-        if node.parent().is_none() && node.name() is .Some(name) {
-            let loc = node.location()
-            self_.add(name.as_slice(), loc.start(), loc.end())
-        }
+        // In `{STDOUT:}` the location has the colon too.
+        let end = if node.kind() == .ConstantReadNode { begin + name.len() } else { node.location().end() }
+        // Upstream replaces with a Symbol.
+        let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+        let _ = corrector.replace_symbol(begin, end, global)
+        let offense = rn.offense.Offense.new(COP_NAME, "Use `${global}` instead of `${std.text.from_utf8_lossy(name)}`.", begin, end).corrected_with(move corrector)
+        offense.correction_safe = cop.corrects_safely
+        offenses.push(move offense)
+    }
+    move offenses
+}
+
+/// The name of `(const {nil? cbase} _)`.
+priv fn global_name(node: prism.Node) -> Option<[u8]> {
+    if node.as_constant_read_node() is .Some(constant) { return .Some(constant.name().as_slice()) }
+    let path = node.as_constant_path_node()?
+    if path.parent().is_some() { .None } else { .Some(path.name()?.as_slice()) }
+}
+
+/// The global variable for a standard stream's constant.
+priv fn global_for(name: [u8]) -> Option<str> {
+    if !name.starts_with(b"STD") { return .None }
+    if name == b"STDIN" { return .Some("$$stdin") }
+    if name == b"STDOUT" { return .Some("$$stdout") }
+    if name == b"STDERR" { .Some("$$stderr") } else { .None }
+}
+
+/// Whether the constant is the target of an assignment (a `casgn`, not a
+/// `const`), or the value of `$stdout = STDOUT`.
+priv fn is_accepted(parent: prism.Node, constant: prism.Node, global: str) -> bool {
+    match parent.kind() {
+        .ConstantPathWriteNode | .ConstantPathOrWriteNode | .ConstantPathAndWriteNode | .ConstantPathOperatorWriteNode => constant.kind() == .ConstantPathNode && constant.index() == parent.index() + 1
+        .GlobalVariableWriteNode => constant.kind() == .ConstantReadNode && parent.as_global_variable_write_node() is .Some(write) && is_named(write.name(), global)
+        _ => false
     }
 }
 
-pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+priv fn is_named(id: prism.ConstantId, name: [u8]) -> bool { id.as_slice() == name }

@@ -2,262 +2,175 @@ namespace rn.cops.style_float_division
 
 pub const COP_NAME: str = "Style/FloatDivision"
 
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleFloatDivision), notes: "zero diffs: spec corpus and 5 repos (src + default) under the default config and under each EnforcedStyle (left_coerce, right_coerce, single_coerce, fdiv; fdiv and left_coerce also at TargetRubyVersion 3.4); an edge corpus (comments incl. =begin, heredocs, CRLF, disable comments, csend, numblock/itblock, Regexp.last_match/nth_ref forms, block-pass, splat and `...` arguments, iso-8859-1) under each style; -a and -A output identical under each style, including upstream's unbalanced `.fdiv(&b))` correction; `a./()` raises NoMethodError as upstream does" }
 
-@derive(Copy)
-pub struct FloatDivision {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match options.str("EnforcedStyle") {
+        .Some("left_coerce") => .LeftCoerce
+        .Some("right_coerce") => .RightCoerce
+        .Some("single_coerce") => .SingleCoerce
+        .Some("fdiv") => .Fdiv
+        _ => if options.get("EnforcedStyle") is .Some(value) { return .Err("unsupported EnforcedStyle ${value.to_s()}") } else { .SingleCoerce }
+    }
+    .Ok(.StyleFloatDivision(Box.new(Configured { style, corrects_safely: rn.cops.util.safety.corrects_safely(options) })))
 }
 
 @derive(Copy, Eq)
-pub enum Style {
-    LeftCoerce
-    RightCoerce
-    SingleCoerce
-    Fdiv
-}
+enum Style { LeftCoerce, RightCoerce, SingleCoerce, Fdiv }
 
-pub fn Style.message(move self_: Style) -> str from {} {
-    match self_ {
-        Style.LeftCoerce => "Prefer using `.to_f` on the left side."
-        Style.RightCoerce => "Prefer using `.to_f` on the right side."
-        Style.SingleCoerce => "Prefer using `.to_f` on one side only."
-        Style.Fdiv => "Prefer using `fdiv` for float divisions."
+priv fn Style.message(style: Style) -> str {
+    match style {
+        .LeftCoerce => "Prefer using `.to_f` on the left side."
+        .RightCoerce => "Prefer using `.to_f` on the right side."
+        .SingleCoerce => "Prefer using `.to_f` on one side only."
+        .Fdiv => "Prefer using `fdiv` for float divisions."
     }
 }
 
 @derive(Copy)
 pub struct Configured {
     style: Style
-    correction_safe: bool
+    corrects_safely: bool
 }
 
-pub fn FloatDivision.name(self_: FloatDivision) -> str from {} { COP_NAME }
-
-pub fn FloatDivision.configure(self_: FloatDivision, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let style = match cop_config.get("EnforcedStyle") {
-        .None => Style.SingleCoerce
-        .Some(v) => match v.as_str() {
-            .Some("left_coerce") => Style.LeftCoerce
-            .Some("right_coerce") => Style.RightCoerce
-            .Some("single_coerce") => Style.SingleCoerce
-            .Some("fdiv") => Style.Fdiv
-            _ => return .Err("unsupported EnforcedStyle ${v.to_s()}")
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        if call.name().as_slice() != b"/" || call.is_safe_navigation() { continue }
+        let .Some(left) = call.receiver() else { continue }
+        // `offense_condition?`
+        if is_last_match(receiver_of(left)) { continue }
+        let arguments = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
+        if arguments.is_empty() {
+            raise(file, call.location().start(), "NoMethodError", "undefined method `receiver' for nil")
+            continue
         }
+        if is_last_match(receiver_of(arguments[0])) || arguments.len() != 1 { continue }
+        let division = Division { left, right: arguments[0], left_to_f: ToF.of(left), right_to_f: ToF.of(arguments[0]) }
+        if !cop.is_offense(division) || cop.loses_comment(division, file.parse) { continue }
+
+        let (begin, end) = rn.shapes.send_range(call)
+        let offense = rn.offense.Offense.new(COP_NAME, cop.style.message(), begin, end)
+        offense.correctable = true
+        offense.correction_safe = cop.corrects_safely
+        if file.enabled_lines(COP_NAME, begin, end) {
+            match cop.correction(division, file.source.raw.len()) {
+                .Ok(corrector) => offense.corrector = .Some(corrector.clone())
+                .Err(_) => {
+                    raise(file, begin, "Parser::ClobberingError", "Parser::Source::TreeRewriter detected clobbering")
+                    continue
+                }
+            }
+        }
+        offenses.push(move offense)
     }
-    .Ok(rn.cops.ConfiguredCop.StyleFloatDivision(Box.new(Configured { style, correction_safe: configure_truthy(cop_config, "Safe") && configure_truthy(cop_config, "SafeAutoCorrect") })))
+    move offenses
 }
 
-pub fn FloatDivision.native_autocorrect(self_: FloatDivision) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    let comments: Vec<(u64, u64)> = ({
-        let o1_: Vec<(u64, u64)> = []
-        for c in file.parse.comments() {
-            let x0_ = ({
-                let l = c.location()
-                (l.start(), l.end())
-            })
-            o1_.push(x0_)
-        }
-        o1_
-    })
-    let (v, v_cx) = (Checker { comments, offenses: [], errors: [] }, CheckerCx { cfg: self_, source: file.source, file: Option.Some(file) })
-    v.run(v_cx, file.nodes())
-    for e in move v.errors { file.cop_error(move e) }
-    v.offenses
+/// Reports what upstream raises in `on_send` for the node at `begin`.
+priv fn raise(file: rn.cops.FileContext, begin: u64, class: str, message: str) needs { rn.cops.Report } {
+    let (line, column) = (rn.cops.util.line0(file.source, begin) + 1, rn.cops.util.column(file.source, begin))
+    file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: class.clone(), message: message.clone() })
 }
 
-/// What [Checker] reads but never changes.
 @derive(Copy)
-pub struct CheckerCx {
-    cfg: view Configured
-    source: view rn.source.SourceFile
-    /// `enabled_lines?` for an offense range.
-    /// `None` (tests): every line is enabled.
-    file: Option<view rn.cops.FileContext>
+struct Division {
+    left: prism.Node
+    right: prism.Node
+    left_to_f: Option<ToF>
+    right_to_f: Option<ToF>
 }
 
-pub struct Checker {
-    /// Every comment's byte range.
-    comments: Vec<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
-    errors: Vec<rn.cops.CopError>
+/// The `.to_f` of `(send !nil? :to_f)`.
+@derive(Copy)
+struct ToF {
+    /// The end of the receiver.
+    begin: u64
+    selector: prism.Location
 }
 
-pub fn start(n: prism.Node) -> u64 { n.location().start() }
-
-pub fn end(n: prism.Node) -> u64 { n.location().end() }
-
-/// `Range#join` of two positions.
-pub fn join(a: u64, b: u64) -> (u64, u64) { (std.num.min(a, b), std.num.max(a, b)) }
-
-/// The receiver upstream's `node.receiver` gives for an operand.
-pub fn parser_receiver(node: prism.Node) -> Option<prism.Node> {
-    if node.as_call_node() is .Some(c) { return c.receiver() }
-    if node.as_def_node() is .Some(d) { return d.receiver() }
-    .None
+priv fn ToF.of(node: prism.Node) -> Option<ToF> {
+    let call = node.as_call_node()?
+    if !is_named_to_f(call) || rn.shapes.has_parser_args(call) { return .None }
+    .Some(ToF { begin: call.receiver()?.location().end(), selector: call.message_loc()? })
 }
 
-/// `regexp_last_match?`: `(send (const {nil? cbase} :Regexp) :last_match
-/// int)` or `(:nth_ref _)`.
-pub fn regexp_last_match(node: Option<prism.Node>) -> bool {
+/// `send_type? && method?(:to_f)`
+priv fn is_named_to_f(call: prism.CallNode) -> bool {
+    call.name().as_slice() == b"to_f" && !call.is_safe_navigation() && rn.shapes.literal_block(call).is_none()
+}
+
+/// What `node.receiver` is for an operand. A `defs` has one too.
+priv fn receiver_of(node: prism.Node) -> Option<prism.Node> {
+    if node.as_call_node() is .Some(call) { call.receiver() } else { node.as_def_node()?.receiver() }
+}
+
+/// `regexp_last_match?`: `(send (const {nil? cbase} :Regexp) :last_match int)` or
+/// `(:nth_ref _)`.
+priv fn is_last_match(node: Option<prism.Node>) -> bool {
     let .Some(node) = node else { return false }
-    if node.as_numbered_reference_read_node().is_some() { return true }
-    let .Some(c) = node.as_call_node() else { return false }
-    if c.name().as_slice() != b"last_match" || c.is_safe_navigation() || c.block().is_some() { return false }
-    if !(match c.receiver() { .Some(r) => rn.shapes.is_global_const(r, [b"Regexp"]), .None => false }) { return false }
-    let .Some(args) = c.arguments() else { return false }
-    let args: Vec<prism.Node> = ({
-        let o3_: Vec<prism.Node> = []
-        for x2_ in args.arguments().iter() { o3_.push(x2_) }
-        o3_
-    })
-    args.len() == 1 && (args[0].as_integer_node().is_some() || args[0].as_source_line_node().is_some())
+    if node.kind() == .NumberedReferenceReadNode { return true }
+    let .Some(call) = node.as_call_node() else { return false }
+    if call.name().as_slice() != b"last_match" || call.is_safe_navigation() || call.block().is_some() { return false }
+    if !(call.receiver() is .Some(receiver) && rn.shapes.is_global_const(receiver, [b"Regexp"])) { return false }
+    let .Some(arguments) = call.arguments() else { return false }
+    // `__LINE__` is an `int`.
+    arguments.arguments().len() == 1 && arguments.arguments().at(0).kind() is .IntegerNode | .SourceLineNode
 }
 
-/// `to_f_method?`: `(send !nil? :to_f)`.
-pub fn to_f_method(node: prism.Node) -> Option<prism.CallNode> {
-    let c = (match node.as_call_node() { .Some(t4_) => t4_, .None => return .None })
-    (if (c.name().as_slice() == b"to_f" && c.receiver().is_some() && !c.is_safe_navigation() && c.arguments().is_none() && c.block().is_none()) { Option.Some(c) } else { Option<prism.CallNode>.None })
-}
-
-/// `node.send_type? && node.method?(:to_f)`.
-pub fn send_named_to_f(node: prism.Node) -> bool {
-    (match node.as_call_node() { .Some(c) => ({
-        c.name().as_slice() == b"to_f" && !c.is_safe_navigation() && !(match c.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
-    }), .None => false })
-}
-
-/// The range `remove_to_f_method` removes: from the end of the receiver to
-/// the end of the selector.
-pub fn to_f_removal(call: prism.CallNode) -> Option<(u64, u64)> {
-    let recv = (match call.receiver() { .Some(t5_) => t5_, .None => return .None })
-    let sel = (match call.message_loc() { .Some(t6_) => t6_, .None => return .None })
-    .Some(join(end(recv), sel.end()))
-}
-
-pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, node: prism.CallNode) {
-    if node.name().as_slice() != b"/" || node.is_safe_navigation() { return }
-    let .Some(recv) = node.receiver() else { return }
-    let arg: Option<prism.Node> = match node.arguments() {
-        .Some(a) => a.arguments().first()
-        .None => (match node.block() { .Some(x7_) if (match x7_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x7_), _ => Option<prism.Node>.None })
+priv fn Configured.is_offense(cop: Configured, division: Division) -> bool {
+    match cop.style {
+        .LeftCoerce => division.right_to_f.is_some()
+        .RightCoerce => division.left_to_f.is_some()
+        .SingleCoerce => division.left_to_f.is_some() && division.right_to_f.is_some()
+        .Fdiv => division.left_to_f.is_some() || division.right_to_f.is_some()
     }
-    // `offense_condition?`
-    if regexp_last_match(parser_receiver(recv)) { return }
-    let .Some(arg) = arg else {
-        let at = node.location().start()
-        self_.errors.push(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(self__cx.source, at) + 1), column: Option.Some(rn.cops.util.column(self__cx.source, at)), class: "NoMethodError", message: "undefined method `receiver' for nil" })
-        return
-    }
-    if regexp_last_match(parser_receiver(arg)) { return }
-    // The patterns (`(send _ :/ _)`) take exactly one Parser argument.
-    let arg_count = (match node.arguments() { .Some(a) => a.arguments().len(), .None => 0 }) + (if (match node.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { 1u64 } else { 0u64 })
-    if arg_count != 1 { return }
-    let recv_to_f = to_f_method(recv)
-    let arg_to_f = to_f_method(arg)
-    let style = self__cx.cfg.style
-    let offense = match style {
-        Style.LeftCoerce => arg_to_f.is_some()
-        Style.RightCoerce => recv_to_f.is_some()
-        Style.SingleCoerce => recv_to_f.is_some() && arg_to_f.is_some()
-        Style.Fdiv => recv_to_f.is_some() || arg_to_f.is_some()
-    }
-    if !offense || self_.comment_before_to_f(self__cx, recv, arg, recv_to_f, arg_to_f) { return }
-    let (begin, end_) = rn.shapes.send_range(node)
-    let enabled = match self__cx.file { .Some(file) => file.enabled_lines(COP_NAME, begin, end_), .None => true }
-    let corrector = if enabled {
-        match self_.correction(self__cx, recv, arg, recv_to_f, arg_to_f) {
-            .Ok(c) => Option.Some(move c)
-            .Err(()) => {
-                self_.errors.push(rn.cops.CopError { cop: COP_NAME, line: Option.Some(rn.cops.util.line0(self__cx.source, begin) + 1), column: Option.Some(rn.cops.util.column(self__cx.source, begin)), class: "Parser::ClobberingError", message: "Parser::Source::TreeRewriter detected clobbering" })
-                return
-            }
-        }
-    } else { Option<rn.corrector.Corrector>.None }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: style.message().clone(), begin, end: end_, correctable: true, corrector, correction_safe: self__cx.cfg.correction_safe, ..rn.offense.Offense.default() })
 }
 
-/// `comment_before_to_f?`.
-pub fn Checker.comment_before_to_f(self_: Checker, self__cx: CheckerCx, recv: prism.Node, arg: prism.Node, recv_to_f: Option<prism.CallNode>, arg_to_f: Option<prism.CallNode>) -> bool {
-    let style = self__cx.cfg.style
-    if style == Style.Fdiv && self_.comment_in_range(self__cx, join(end(recv), start(arg))) { return true }
-    let losing: [Option<prism.CallNode>] = match style {
-        Style.LeftCoerce | Style.SingleCoerce => [arg_to_f]
-        Style.RightCoerce => [recv_to_f]
-        Style.Fdiv => [recv_to_f, arg_to_f]
-    }
-    ({
-        let o9_ = false
-        for x8_ in losing {
-            let operand = x8_
-            if (rs.run({ () -> bool =>
-                let .Some(c) = operand else { return false }
-                let (.Some(r), .Some(sel)) = (c.receiver(), c.message_loc()) else { return false }
-                self_.comment_in_range(self__cx, join(end(r), sel.start()))
-            })) {
-                o9_ = true
-                break
-            }
-        }
-        o9_
-    })
+/// `comment_before_to_f?`: whether the correction would remove a comment.
+priv fn Configured.loses_comment(cop: Configured, division: Division, tree: prism.Tree) -> bool {
+    if tree.comment_list.is_empty() { return false }
+    if cop.style == .Fdiv && has_comment(tree, division.left.location().end(), division.right.location().start()) { return true }
+    let (left, right) = (cop.style is .RightCoerce | .Fdiv, cop.style != .RightCoerce)
+    if left && division.left_to_f is .Some(to_f) && has_comment(tree, to_f.begin, to_f.selector.start()) { return true }
+    right && division.right_to_f is .Some(to_f) && has_comment(tree, to_f.begin, to_f.selector.start())
 }
 
-/// `comment_in_range?`: a comment lies within the range.
-pub fn Checker.comment_in_range(self_: Checker, self__cx: CheckerCx, a10_: (u64, u64)) -> bool {
-    let (b, e) = a10_
-    self_.comments.any({ p13_ =>
-        let (cb, ce) = p13_
-        cb >= b && ce <= e
-    })
+/// `comment_in_range?`
+priv fn has_comment(tree: prism.Tree, begin: u64, end: u64) -> bool {
+    tree.comment_list.any({ comment => comment.start.to_u64() >= begin && comment.start.to_u64() + comment.len.to_u64() <= end })
 }
 
-/// The corrector block of `on_send`.
-pub fn Checker.correction(self_: Checker, self__cx: CheckerCx, recv: prism.Node, arg: prism.Node, recv_to_f: Option<prism.CallNode>, arg_to_f: Option<prism.CallNode>) -> Result<rn.corrector.Corrector, ()> {
-    let c = rn.corrector.Corrector.new(self__cx.source.raw.len())
-    match self__cx.cfg.style {
-        Style.LeftCoerce | Style.SingleCoerce => {
-            (match correction_add(mut c, recv) { .Ok(t20_) => t20_, .Err(e_) => return .Err(e_) })
-            (match correction_remove(mut c, arg_to_f) { .Ok(t21_) => t21_, .Err(e_) => return .Err(e_) })
+priv fn Configured.correction(cop: Configured, division: Division, length: u64) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let corrector = rn.corrector.Corrector.new(length)
+    let right = division.right.location()
+    match cop.style {
+        .LeftCoerce | .SingleCoerce => {
+            add_to_f(mut corrector, division.left)?
+            remove_to_f(mut corrector, division.right_to_f)?
         }
-        Style.RightCoerce => {
-            (match correction_remove(mut c, recv_to_f) { .Ok(t22_) => t22_, .Err(e_) => return .Err(e_) })
-            (match correction_add(mut c, arg) { .Ok(t23_) => t23_, .Err(e_) => return .Err(e_) })
+        .RightCoerce => {
+            remove_to_f(mut corrector, division.left_to_f)?
+            add_to_f(mut corrector, division.right)?
         }
-        Style.Fdiv => {
-            if recv_to_f.is_some() {
-                (match correction_remove(mut c, recv_to_f) { .Ok(t24_) => t24_, .Err(e_) => return .Err(e_) })
-            }
-            let parenthesized = arg.as_parentheses_node().is_some()
-            let (b, e) = join(end(recv), start(arg))
-            (match (match c.replace(b, e, if parenthesized { ".fdiv" } else { ".fdiv(" }) { .Ok(v26_) => Result<(), ()>.Ok(v26_), .Err(_u27_) => Result<(), ()>.Err(()) }) { .Ok(t25_) => t25_, .Err(e_) => return .Err(e_) })
-            if arg_to_f.is_some() {
-                (match correction_remove(mut c, arg_to_f) { .Ok(t28_) => t28_, .Err(e_) => return .Err(e_) })
-            }
-            if !parenthesized {
-                (match (match c.insert_after(start(arg), end(arg), ")") { .Ok(v30_) => Result<(), ()>.Ok(v30_), .Err(_u31_) => Result<(), ()>.Err(()) }) { .Ok(t29_) => t29_, .Err(e_) => return .Err(e_) })
-            }
+        .Fdiv => {
+            remove_to_f(mut corrector, division.left_to_f)?
+            let has_parens = division.right.kind() == .ParenthesesNode
+            corrector.replace(division.left.location().end(), right.start(), if has_parens { ".fdiv" } else { ".fdiv(" })?
+            remove_to_f(mut corrector, division.right_to_f)?
+            if !has_parens { corrector.insert_after(right.start(), right.end(), ")")? }
         }
     }
-    .Ok(move c)
+    .Ok(move corrector)
 }
 
-pub fn Checker.run(mut self_: Checker, self__cx: CheckerCx, nodes: rn.cops.nodes.NodeIndex) {
-    for (_, node) in nodes.calls() { self_.on_send(self__cx, node) }
+priv fn add_to_f(mut corrector: rn.corrector.Corrector, node: prism.Node) -> Result<(), rn.corrector.CorrectorError> {
+    if node.as_call_node() is .Some(call) && is_named_to_f(call) { return .Ok(()) }
+    corrector.insert_after(node.location().start(), node.location().end(), ".to_f")
 }
 
-pub fn configure_truthy(cop_config: rn.config.config.CopConfig, key: str) -> bool { (match cop_config.get(key) { .Some(v) => v.truthy(), .None => true }) }
-
-
-pub fn correction_remove(mut c: rn.corrector.Corrector, call: Option<prism.CallNode>) -> Result<(), ()> {
-    let (b, e) = (match rs.opt.ok_or((match call { .Some(x15_) => to_f_removal(x15_), .None => Option<(u64, u64)>.None }), ()) { .Ok(t14_) => t14_, .Err(e_) => return .Err(e_) })
-    (match c.remove(b, e) { .Ok(v16_) => Result<(), ()>.Ok(v16_), .Err(_u17_) => Result<(), ()>.Err(()) })
-}
-
-pub fn correction_add(mut c: rn.corrector.Corrector, node: prism.Node) -> Result<(), ()> {
-    if send_named_to_f(node) { return Result<(), ()>.Ok(()) }
-    (match c.insert_after(start(node), end(node), ".to_f") { .Ok(v18_) => Result<(), ()>.Ok(v18_), .Err(_u19_) => Result<(), ()>.Err(()) })
+priv fn remove_to_f(mut corrector: rn.corrector.Corrector, to_f: Option<ToF>) -> Result<(), rn.corrector.CorrectorError> {
+    if to_f is .Some(found) { corrector.remove(found.begin, found.selector.end()) } else { .Ok(()) }
 }
