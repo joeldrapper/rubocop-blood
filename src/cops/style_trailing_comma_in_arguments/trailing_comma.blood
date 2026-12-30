@@ -1,8 +1,9 @@
+/// The `TrailingComma` mixin, shared by the three trailing comma cops.
 namespace rn.cops.style_trailing_comma_in_arguments.trailing_comma
 
 /// `EnforcedStyleForMultiline`. A style the cop's `SupportedStylesForMultiline`
-/// lists but the mixin does not know behaves like `no_comma` (every `case`
-/// in the mixin falls through to its `else`), so it maps to [`Style.NoComma`].
+/// lists but the mixin does not know behaves like `no_comma` (every `case` in
+/// the mixin falls through to its `else`).
 @derive(Copy, Eq)
 pub enum Style {
     NoComma
@@ -13,381 +14,232 @@ pub enum Style {
 
 pub fn Style.from_name(name: str) -> Style {
     match name {
-        "comma" => Style.Comma
-        "consistent_comma" => Style.ConsistentComma
-        "diff_comma" => Style.DiffComma
-        _ => Style.NoComma
+        "comma" => .Comma
+        "consistent_comma" => .ConsistentComma
+        "diff_comma" => .DiffComma
+        _ => .NoComma
     }
 }
 
 /// `extra_avoid_comma_info`.
-pub fn Style.extra_avoid_comma_info(move self_: Style) -> str from {} {
-    match self_ {
-        Style.Comma => ", unless each item is on its own line"
-        Style.ConsistentComma => ", unless items are split onto multiple lines"
-        Style.DiffComma => ", unless that item immediately precedes a newline"
-        Style.NoComma => ""
+priv fn Style.extra_avoid_comma_info(style: Style) -> str {
+    match style {
+        .Comma => ", unless each item is on its own line"
+        .ConsistentComma => ", unless items are split onto multiple lines"
+        .DiffComma => ", unless that item immediately precedes a newline"
+        .NoComma => ""
     }
 }
 
-/// Reads `EnforcedStyleForMultiline` as `ConfigurableEnforcedStyle#style`
-/// does: `Err` when upstream would raise (`Unknown style ... selected!`, or
-/// a value without `to_sym`).
-pub fn configured_style(cop_config: rn.config.config.CopConfig) -> Result<Style, str> {
-    let style = (match rs.opt.ok_or((match cop_config.get("EnforcedStyleForMultiline") { .Some(x9_) => configured_style_sym(x9_), .None => Option<str>.None }), "EnforcedStyleForMultiline is not a string") { .Ok(t8_) => t8_, .Err(e_) => return .Err(e_) })
-    let supported = match cop_config.get("SupportedStylesForMultiline") {
-        .Some(rn.config.value.Value.Array(a)) => (match rs.opt.ok_or(({
-            let o12_: Vec<str> = []
-            let bad13_ = false
-            for x14_ in a {
-                let x11_ = configured_style_sym(x14_)
-                let .Some(y_) = x11_ else {
-                    bad13_ = true
-                    break
-                }
-                o12_.push(y_)
-            }
-            if bad13_ { Option<Vec<str>>.None } else { Option<Vec<str>>.Some(o12_) }
-        }), "SupportedStylesForMultiline holds a non-string") { .Ok(t10_) => t10_, .Err(e_) => return .Err(e_) })
-        _ => return .Err("SupportedStylesForMultiline is not an array")
+/// Reads `EnforcedStyleForMultiline` as `ConfigurableEnforcedStyle#style` does:
+/// `Err` when upstream would raise (`Unknown style ... selected!`, or a value
+/// without `to_sym`).
+pub fn configured_style(options: rn.config.config.CopConfig) -> Result<Style, str> {
+    let enforced: Option<str> = match options.get("EnforcedStyleForMultiline") {
+        .Some(value) => style_name(value)
+        .None => .None
     }
-    if !supported.contains(style) { return .Err("Unknown style ${style} selected!") }
+    let .Some(style) = enforced else { return .Err("EnforcedStyleForMultiline is not a string") }
+    let .Some(.Array(supported)) = options.get("SupportedStylesForMultiline") else {
+        return .Err("SupportedStylesForMultiline is not an array")
+    }
+    let known = false
+    for value in supported {
+        let .Some(name) = style_name(value) else { return .Err("SupportedStylesForMultiline holds a non-string") }
+        if name == style { known = true }
+    }
+    if !known { return .Err("Unknown style ${style} selected!") }
     .Ok(Style.from_name(style))
 }
 
-/// One item (`items` in `check`): an argument or a literal's element.
-@derive(Copy)
-pub struct Item {
-    begin: u64
-    end: u64
-    /// `heredoc?(item)`.
-    heredoc: bool
-    /// A `block_pass` or `forwarded_args`: `put_comma` adds nothing.
-    no_put: bool
+priv fn style_name(value: rn.config.value.Value) -> Option<str> {
+    match value {
+        .Str(name) | .Sym(name) => .Some(name.clone())
+        _ => .None
+    }
 }
 
-/// What `method_name_and_arguments_on_same_line?` needs of a call.
-@derive(Copy)
-pub struct CallShape {
-    /// `node.loc.selector&.begin || node.loc.expression.begin`.
-    selector_begin: u64
-    /// The last argument is a `hash` with braces.
-    last_arg_braced_hash: bool
+/// What the messages say about one cop: its name and what it calls an item.
+pub struct Kind {
+    cop_name: str
+    one: str
+    multiline: str
 }
 
-/// The node the mixin inspects, as ranges.
+/// The node the mixin inspects, as offsets.
+@derive(Copy)
 pub struct Subject {
     /// `node.source_range`.
     begin: u64
     end: u64
-    /// The items (`node.arguments` / `node.children`); not empty.
-    items: Vec<Item>
-    /// `elements(node)`: the items, with the pairs of a multi-line braceless
-    /// hash argument in its place.
-    elements: Vec<(u64, u64)>
-    /// `node_end_location(node)`: `loc.end`, or the node's last character.
-    end_loc: (u64, u64)
-    /// `Some` for a `send`/`csend` (`call_type?`).
-    call: Option<CallShape>
+    /// Where `node_end_location(node)` starts: `loc.end`, or the last character.
+    end_loc: u64
+    /// For a `send` or `csend`: `loc.selector&.begin || loc.expression.begin`.
+    selector: Option<u64>
 }
 
-/// The file the mixin runs over.
+/// The mixin over one file.
 @derive(Copy)
-pub struct Ctx {
+pub struct Commas {
     src: [u8]
     lines: view rn.source.LineIndex
-    /// `processed_source.comment_at_line`: 0-based line -> begin of the
-    /// comment that starts there (the last one, as `comment_index` keeps).
-    comments: view Map<u64, u64>
     style: Style
-    cop_name: view str
 }
 
-/// `processed_source.comment_index` from Prism's comments.
-pub fn comment_index(parse: prism.Tree, lines: rn.source.LineIndex) -> Map<u64, u64> {
-    let m: Map<u64, u64> = Map.new()
-    for c in parse.comments() {
-        let start = c.location().start()
-        let _ = m.insert(lines.line_of(start), start)
-    }
-    m
+/// Whether `check` could report anything: there is a comma after the last item,
+/// or one could be wanted. Cheap enough to run before collecting the items.
+pub fn Commas.may_offend(commas: Commas, node: Subject, last_end: u64, after_end: u64) -> bool {
+    commas.comma_after(last_end, after_end, false).is_some() || (commas.style != .NoComma && !commas.same_line(node.begin, node.end))
 }
 
-pub const MSG_AVOID: str = "Avoid comma after the last "
-
-pub const MSG_PUT: str = "Put a comma after the last "
-
-/// Ruby's `\s`.
-pub fn ws(b: u8) -> bool {
-    match b {
-        ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
-        _ => false
-    }
-}
-
-pub fn Ctx.line(self_: Ctx, pos: u64) -> u64 { self_.lines.line_of(pos) }
-
-/// `check(node, items, kind, begin_pos, end_pos)`. `kind` holds
-/// `%<article>s`; offenses go to `out` unless their range is in `seen`.
-pub fn Ctx.check(self_: Ctx, node: Subject, kind: str, begin_pos: u64, end_pos: u64, mut out: Vec<rn.offense.Offense>, mut seen: Set<(u64, u64)>) {
-    let after = self_.src[begin_pos..std.num.max(end_pos, begin_pos)]
-    match self_.comma_offset(node.items, after) {
-        .Some(off) if !self_.inside_comment(begin_pos, off) => {
-            if !self_.should_have_comma(node) { self_.avoid_comma(kind, begin_pos + off, mut out, mut seen) }
+/// `check(node, items, kind, begin_pos, end_pos)`: `items` is not empty, and
+/// the comma is looked for between the last of them and `after_end`.
+pub fn Commas.check(commas: Commas, node: Subject, items: [prism.Node], after_end: u64, kind: Kind) -> Option<rn.offense.Offense> {
+    let last = items[items.len() - 1]
+    let has_heredoc = std.slice.any(items, { item => heredoc(item) })
+    // Upstream also skips a comma inside a comment, but only whitespace can
+    // come between the item and a comma found here.
+    match commas.comma_after(last.location().end(), after_end, has_heredoc) {
+        .Some(at) => {
+            if commas.should_have_comma(node, items) { .None } else { .Some(commas.avoid_comma(at, kind)) }
         }
-        _ => {
-            if self_.should_have_comma(node) { self_.put_comma(node.items, kind, mut out, mut seen) }
+        .None => {
+            if commas.should_have_comma(node, items) { commas.put_comma(last, kind) } else { .None }
         }
     }
 }
 
-/// `comma_offset`: `/\A\s*,/` (without newlines when an item is a
-/// heredoc), then the index of the first comma, which is that one.
-pub fn Ctx.comma_offset(self_: Ctx, items: [Item], after: [u8]) -> Option<u64> {
-    let heredoc = ({
-        let o16_ = false
-        for x15_ in items {
-            let i = x15_
-            if (i.heredoc) {
-                o16_ = true
-                break
-            }
-        }
-        o16_
-    })
-    let i = (match ({
-        let o19_: Option<u64> = .None
-        let i20_: u64 = 0
-        for x18_ in after {
-            let b = x18_
-            if (!ws(b) || (heredoc && b == '\n')) {
-                o19_ = .Some(i20_)
-                break
-            }
-            i20_ += 1
-        }
-        o19_
-    }) { .Some(t17_) => t17_, .None => return .None })
-    (if (after[i] == ',') { Option.Some(i) } else { Option<u64>.None })
+/// `comma_offset`: `/\A\s*,/`, without newlines when an item is a heredoc.
+priv fn Commas.comma_after(commas: Commas, from: u64, to: u64, heredoc: bool) -> Option<u64> {
+    let i = from
+    while i < to && rn.cops.util.is_space(commas.src[i]) && !(heredoc && commas.src[i] == '\n') { i += 1 }
+    if i < to && commas.src[i] == ',' { .Some(i) } else { .None }
 }
 
-/// `inside_comment?`: a comment on the line where the range begins,
-/// starting before the comma.
-pub fn Ctx.inside_comment(self_: Ctx, range_begin: u64, comma_offset: u64) -> bool {
-    (match self_.comments.get_cloned(self_.line(range_begin)) { .Some(c) => c < range_begin + comma_offset, .None => false })
-}
+priv fn Commas.same_line(commas: Commas, a: u64, b: u64) -> bool { commas.lines.line_of(a) == commas.lines.line_of(b) }
 
 /// `should_have_comma?(style, node)`.
-pub fn Ctx.should_have_comma(self_: Ctx, node: Subject) -> bool {
-    match self_.style {
-        Style.Comma => self_.multiline(node) && self_.no_elements_on_same_line(node)
-        Style.ConsistentComma => {
-            self_.multiline(node) && !self_.method_name_and_arguments_on_same_line(node)
-        }
-        Style.DiffComma => self_.multiline(node) && self_.last_item_precedes_newline(node)
-        Style.NoComma => false
+priv fn Commas.should_have_comma(commas: Commas, node: Subject, items: [prism.Node]) -> bool {
+    // `multiline?`
+    if commas.style == .NoComma || commas.same_line(node.begin, node.end) { return false }
+    let elements = commas.elements(node, items)
+    // `allowed_multiline_argument?`
+    if elements.len() == 1 && !commas.begins_its_line(node.end_loc) { return false }
+    let last = items[items.len() - 1]
+    match commas.style {
+        .Comma => commas.no_elements_on_same_line(elements, node.end_loc)
+        .ConsistentComma => !commas.name_and_arguments_on_same_line(node, last)
+        .DiffComma => commas.last_item_precedes_newline(last.location().end(), node.end)
+        .NoComma => false
     }
 }
 
-/// `multiline?(node)`.
-pub fn Ctx.multiline(self_: Ctx, node: Subject) -> bool {
-    self_.line(node.begin) != self_.line(node.end) && !self_.allowed_multiline_argument(node)
-}
-
-/// `allowed_multiline_argument?`.
-pub fn Ctx.allowed_multiline_argument(self_: Ctx, node: Subject) -> bool {
-    node.elements.len() == 1 && !self_.begins_its_line(node.end_loc.0)
-}
-
-/// `Util.begins_its_line?`: only whitespace precedes `pos` on its line,
-/// and `pos` is not whitespace.
-pub fn Ctx.begins_its_line(self_: Ctx, pos: u64) -> bool {
-    let start = self_.lines.line_start(self_.line(pos))
-    ({
-        let o22_ = true
-        for x21_ in self_.src[start..pos] {
-            let b = x21_
-            if !(ws(b)) {
-                o22_ = false
-                break
+/// `elements(node)`: the items, with the pairs of a call's multi-line
+/// braceless hash argument in its place.
+priv fn Commas.elements(commas: Commas, node: Subject, items: [prism.Node]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for item in items {
+        let range = item.location()
+        if node.selector.is_some() && item.as_keyword_hash_node() is .Some(hash) && !commas.same_line(range.start(), range.end()) {
+            let pairs = hash.elements()
+            for i in 0..pairs.len() {
+                let pair = pairs.at(i).location()
+                out.push((pair.start(), pair.end()))
             }
+        } else {
+            out.push((range.start(), range.end()))
         }
-        o22_
-    }) && (match rs.seq.get(self_.src, pos) { .Some(b) => !ws(b), .None => false })
+    }
+    move out
+}
+
+/// `Util.begins_its_line?` for a closing bracket: only whitespace precedes it.
+priv fn Commas.begins_its_line(commas: Commas, pos: u64) -> bool {
+    let start = commas.lines.line_start(commas.lines.line_of(pos))
+    std.slice.all(commas.src[start..pos], { b => rn.cops.util.is_space(b) })
 }
 
 /// `method_name_and_arguments_on_same_line?`.
-pub fn Ctx.method_name_and_arguments_on_same_line(self_: Ctx, node: Subject) -> bool {
-    let .Some(call) = node.call else { return false }
-    let last = rs.opt.unwrap(rs.seq.last(node.items))
-    let last_arg_line = self_.line(last.end)
-    if self_.line(node.end) != last_arg_line { return false }
-    if call.last_arg_braced_hash { return true }
-    self_.line(call.selector_begin) == last_arg_line
+priv fn Commas.name_and_arguments_on_same_line(commas: Commas, node: Subject, last: prism.Node) -> bool {
+    let .Some(selector) = node.selector else { return false }
+    let last_end = last.location().end()
+    commas.same_line(node.end, last_end) && (last.kind() == .HashNode || commas.same_line(selector, last_end))
 }
 
 /// `no_elements_on_same_line?`.
-pub fn Ctx.no_elements_on_same_line(self_: Ctx, node: Subject) -> bool {
-    let ranges = node.elements.clone()
-    ranges.push(node.end_loc)
-    ({
-        let o24_ = true
-        for x23_ in rs.seq.windows(ranges, 2) {
-            let w = x23_
-            if !(self_.line(w[0].1) != self_.line(w[1].0)) {
-                o24_ = false
-                break
-            }
-        }
-        o24_
-    })
-}
-
-/// `last_item_precedes_newline?`: the text from the last item to the
-/// node's end starts with `/,?\s*(#.*)?\n/`.
-pub fn Ctx.last_item_precedes_newline(self_: Ctx, node: Subject) -> bool {
-    let last = rs.opt.unwrap(rs.seq.last(node.items))
-    let s = self_.src[last.end..std.num.max(node.end, last.end)]
-    if rs.seq.first(s) == Option.Some(',') {
-        // `,?` is greedy, and backtracking it cannot help: the rest
-        // would then have to start with whitespace, `#` or LF.
-        s = s[1..]
+priv fn Commas.no_elements_on_same_line(commas: Commas, elements: [(u64, u64)], end_loc: u64) -> bool {
+    for i in 0..elements.len() {
+        let next = if i + 1 < elements.len() { elements[i + 1].0 } else { end_loc }
+        if commas.same_line(elements[i].1, next) { return false }
     }
-    // `\s*` backtracks to the last LF of the leading whitespace when
-    // there is one; otherwise a comment must follow it, then an LF.
-    let n = (({
-        let o26_: Option<u64> = .None
-        let i27_: u64 = 0
-        for x25_ in s {
-            let b = x25_
-            if (!ws(b)) {
-                o26_ = .Some(i27_)
-                break
-            }
-            i27_ += 1
-        }
-        o26_
-    }) ?? s.len())
-    if rs.seq.contains(s[..n], '\n') { return true }
-    if rs.seq.get(s, n) != Option.Some('#') { return false }
-    rs.seq.contains(s[n..], '\n')
+    true
 }
 
-/// `avoid_comma`.
-pub fn Ctx.avoid_comma(self_: Ctx, kind: str, pos: u64, mut out: Vec<rn.offense.Offense>, mut seen: Set<(u64, u64)>) {
-    let article = if kind.contains("array") { "an" } else { "a" }
-    let message = "${MSG_AVOID}${rs.text.replace(kind, "%<article>s", article)}${self_.style.extra_avoid_comma_info()}."
-    // PunctuationCorrector.swap_comma: the range is the comma, so
-    // `corrector.remove(range)`, which a flat edit is.
-    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin: pos, end: pos + 1, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })]
-    self_.add(pos, pos + 1, move message, move edits, Option<rn.corrector.Corrector>.None, mut out, mut seen)
-}
-
-/// `put_comma`.
-pub fn Ctx.put_comma(self_: Ctx, items: [Item], kind: str, mut out: Vec<rn.offense.Offense>, mut seen: Set<(u64, u64)>) {
-    let last = rs.opt.unwrap(rs.seq.last(items))
-    if last.no_put { return }
-    // autocorrect_range: from the first non-space of the item's last
-    // line (counted from its last LF, if any) to its end.
-    let expr = self_.src[last.begin..last.end]
-    let ix = (rs.seq.rposition(expr, { b => b == '\n' }) ?? 0)
-    let .Some(first) = ({
-        let o31_: Option<u64> = .None
-        let i32_: u64 = 0
-        for x30_ in expr[ix..] {
-            let b = x30_
-            if (!ws(b)) {
-                o31_ = .Some(i32_)
-                break
-            }
-            i32_ += 1
-        }
-        o31_
-    }) else { return }
-    let begin = last.begin + ix + first
-    let message = "${MSG_PUT}${rs.text.replace(kind, "%<article>s", "a multiline")}."
-    // `corrector.insert_after(last_item, ',')`: anchored to the whole
-    // item, not to the offense range.
-    let corrector = rn.corrector.Corrector.new(self_.src.len())
-    if corrector.insert_after(last.begin, last.end, ",").is_err() { return }
-    self_.add(begin, last.end, move message, [], Option.Some(move corrector), mut out, mut seen)
-}
-
-pub fn Ctx.add(self_: Ctx, begin: u64, end: u64, move message: str, move edits: Vec<rn.offense.Edit>, move corrector: Option<rn.corrector.Corrector>, mut out: Vec<rn.offense.Offense>, mut seen: Set<(u64, u64)>) {
-    if !seen.insert((begin, end)) { return }
-    out.push(rn.offense.Offense { cop_name: self_.cop_name.to_owned(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: true, edits, corrector, ..rn.offense.Offense.default() })
-}
-
-/// `node_end_location` for a node without `loc.end`: its last character.
-pub fn last_char(lines: rn.source.LineIndex, begin: u64, end: u64) -> (u64, u64) {
-    let b = rs.num.saturating_sub(end, 1)
-    while b > begin && lines.char_len(b, end) == 0 { b -= 1 }
-    (b, end)
-}
-
-pub fn is_heredoc_opening(open: Option<prism.Location>) -> bool {
-    (match open { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false })
-}
-
-/// The children after the method name of the Parser `send` a Prism node
-/// becomes (receiver first), or `None` when it is not a `send`: a
-/// safe-navigation call is a `csend`, and a call with a literal block is
-/// the `send` inside a `block` node.
-pub fn parser_send(node: prism.Node) -> Option<(Option<prism.Node>, Vec<prism.Node>)> {
-    let call = (match node.as_call_node() { .Some(t33_) => t33_, .None => return .None })
-    if call.is_safe_navigation() { return .None }
-    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o35_: Vec<prism.Node> = []
-        for x34_ in a.arguments().iter() { o35_.push(x34_) }
-        o35_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    match call.block() {
-        .Some(b) if b.as_block_argument_node().is_some() => args.push(b)
-        .Some(_) => return .None
-        .None => {}
+/// `last_item_precedes_newline?`: the text from the last item to the node's end
+/// starts with `/,?\s*(#.*)?\n/`.
+priv fn Commas.last_item_precedes_newline(commas: Commas, last_end: u64, node_end: u64) -> bool {
+    let end = std.num.max(node_end, last_end)
+    let i = last_end
+    // `,?` is greedy, and backtracking it cannot help.
+    if i < end && commas.src[i] == ',' { i += 1 }
+    // `\s*` backtracks to the last LF of the leading whitespace when there is
+    // one; otherwise a comment must follow it, then an LF.
+    while i < end && rn.cops.util.is_space(commas.src[i]) {
+        if commas.src[i] == '\n' { return true }
+        i += 1
     }
-    .Some((call.receiver(), args))
+    i < end && commas.src[i] == '#' && std.slice.any(commas.src[i..end], { b => b == '\n' })
+}
+
+/// `avoid_comma`: `PunctuationCorrector.swap_comma` removes the comma.
+priv fn Commas.avoid_comma(commas: Commas, at: u64, kind: Kind) -> rn.offense.Offense {
+    let message = "Avoid comma after the last ${kind.one}${commas.style.extra_avoid_comma_info()}."
+    rn.offense.Offense.new(kind.cop_name, move message, at, at + 1).corrected_by([rn.offense.Edit.remove(at, at + 1)])
+}
+
+/// `put_comma`: the offense is the last line of the item, from its first
+/// non-space character; a block pass or `...` gets no comma.
+priv fn Commas.put_comma(commas: Commas, last: prism.Node, kind: Kind) -> Option<rn.offense.Offense> {
+    if last.kind() == .BlockArgumentNode || last.kind() == .ForwardingArgumentsNode { return .None }
+    let range = last.location()
+    let (begin, end) = (range.start(), range.end())
+    // The last line is searched from its newline, if the item has one.
+    let start = end
+    while start > begin && commas.src[start - 1] != '\n' { start -= 1 }
+    while start < end && rn.cops.util.is_space(commas.src[start]) { start += 1 }
+    if start == end { return .None }
+    // `corrector.insert_after(last_item, ',')`: anchored to the whole item, not
+    // to the offense range.
+    let corrector = rn.corrector.Corrector.new(commas.src.len())
+    if corrector.insert_after(begin, end, b",").is_err() { return .None }
+    let message = "Put a comma after the last ${kind.multiline}."
+    .Some(rn.offense.Offense.new(kind.cop_name, move message, start, end).corrected_with(move corrector))
 }
 
 /// `heredoc?(node)` for the Parser node a Prism node becomes.
-pub fn heredoc(node: prism.Node) -> bool {
-    // `node.loc?(:heredoc_body)`: a str/dstr/xstr heredoc.
+priv fn heredoc(node: prism.Node) -> bool {
+    // `node.loc?(:heredoc_body)`: a str, dstr or xstr heredoc.
     if node.as_string_node() is .Some(n) { return is_heredoc_opening(n.opening_loc()) }
     if node.as_interpolated_string_node() is .Some(n) { return is_heredoc_opening(n.opening_loc()) }
-    if node.as_x_string_node() is .Some(n) { return is_heredoc_opening(Option.Some(n.opening_loc())) }
-    if node.as_interpolated_x_string_node() is .Some(n) { return is_heredoc_opening(Option.Some(n.opening_loc())) }
-    if parser_send(node) is .Some((receiver, args)) {
-        // heredoc_send?: `children.size == 2` means no arguments (the
-        // receiver may be nil); otherwise the last argument.
-        return match rs.seq.last(args) {
-            .Some(last) => heredoc(last)
-            .None => (match receiver { .Some(r) => heredoc(r), .None => false })
-        }
-    }
+    if node.as_x_string_node() is .Some(n) { return is_heredoc_opening(.Some(n.opening_loc())) }
+    if node.as_interpolated_x_string_node() is .Some(n) { return is_heredoc_opening(.Some(n.opening_loc())) }
+    if node.as_call_node() is .Some(call) { return heredoc_send(call) }
     // `pair` and `hash`: the last child.
-    if node.as_assoc_node() is .Some(n) { return heredoc(n.value()) }
-    if node.as_hash_node() is .Some(n) {
-        return (match ({
-            let o37_: Option<prism.Node> = .None
-            for x36_ in n.elements().iter() { o37_ = .Some(x36_) }
-            o37_
-        }) { .Some(e) => heredoc(e), .None => false })
-    }
-    if node.as_keyword_hash_node() is .Some(n) {
-        return (match ({
-            let o39_: Option<prism.Node> = .None
-            for x38_ in n.elements().iter() { o39_ = .Some(x38_) }
-            o39_
-        }) { .Some(e) => heredoc(e), .None => false })
-    }
-    // An `a:` shorthand value is an `lvar` or a receiverless, argumentless
-    // `send`: never a heredoc. Everything else is not either.
+    if node.as_assoc_node() is .Some(pair) { return heredoc(pair.value()) }
+    if node.as_hash_node() is .Some(hash) { return hash.elements().last() is .Some(last) && heredoc(last) }
+    if node.as_keyword_hash_node() is .Some(hash) { return hash.elements().last() is .Some(last) && heredoc(last) }
     false
 }
 
-pub fn configured_style_sym(v: rn.config.value.Value) -> Option<str> {
-    match v {
-        rn.config.value.Value.Str(s) | rn.config.value.Value.Sym(s) => Option.Some(s.clone())
-        _ => Option<str>.None
-    }
+priv fn is_heredoc_opening(opening: Option<prism.Location>) -> bool {
+    opening is .Some(location) && location.as_slice().starts_with(b"<<")
+}
+
+/// `heredoc_send?`: a `send` looks at its last argument, or at its receiver
+/// when it has none. A `csend` or a call with a literal block is no `send`, and
+/// a block pass, the last argument, is never a heredoc.
+priv fn heredoc_send(call: prism.CallNode) -> bool {
+    if call.is_safe_navigation() || call.block().is_some() { return false }
+    if call.arguments() is .Some(arguments) && arguments.arguments().last() is .Some(last) { return heredoc(last) }
+    call.receiver() is .Some(receiver) && heredoc(receiver)
 }
