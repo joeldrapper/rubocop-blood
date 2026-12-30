@@ -29,6 +29,8 @@ typedef struct {
     entry_t *stack;
     size_t depth, stack_capacity;
     uint32_t names;
+    pm_parser_t *parser;
+    bool like_parser;
 } flat_t;
 
 static void reserve(words_t *w, size_t capacity) {
@@ -106,11 +108,130 @@ static inline void integer(flat_t *f, const pm_integer_t *integer, uint32_t *w) 
     memcpy(extend(&f->lists, count), integer->values == NULL ? &integer->value : integer->values, count * sizeof(uint32_t));
 }
 
+static bool is_numeric(const pm_node_t *node) {
+    return node->type == PM_INTEGER_NODE || node->type == PM_FLOAT_NODE || node->type == PM_RATIONAL_NODE || node->type == PM_IMAGINARY_NODE;
+}
+
+static void start_at(pm_node_t *node, uint32_t start) {
+    node->location.length += node->location.start - start;
+    node->location.start = start;
+}
+
+// Extends a number to a sign at `start`, before it.
+static void sign_number(pm_node_t *number, uint32_t start, bool negative) {
+    start_at(number, start);
+    switch (number->type) {
+        case PM_INTEGER_NODE: ((pm_integer_node_t *) number)->value.negative = negative; break;
+        case PM_FLOAT_NODE: if (negative) ((pm_float_node_t *) number)->value *= -1; break;
+        case PM_RATIONAL_NODE: ((pm_rational_node_t *) number)->numerator.negative = negative; break;
+        default: sign_number(((pm_imaginary_node_t *) number)->numeric, start, negative);
+    }
+}
+
+// The node that `node` begins with when it is a call, a constant path or an
+// assignment to one.
+static pm_node_t *receiver_of(const pm_node_t *node) {
+    switch (node->type) {
+        case PM_CALL_NODE: return (pm_node_t *) ((const pm_call_node_t *) node)->receiver;
+        case PM_CALL_AND_WRITE_NODE: return (pm_node_t *) ((const pm_call_and_write_node_t *) node)->receiver;
+        case PM_CALL_OPERATOR_WRITE_NODE: return (pm_node_t *) ((const pm_call_operator_write_node_t *) node)->receiver;
+        case PM_CALL_OR_WRITE_NODE: return (pm_node_t *) ((const pm_call_or_write_node_t *) node)->receiver;
+        case PM_INDEX_AND_WRITE_NODE: return (pm_node_t *) ((const pm_index_and_write_node_t *) node)->receiver;
+        case PM_INDEX_OPERATOR_WRITE_NODE: return (pm_node_t *) ((const pm_index_operator_write_node_t *) node)->receiver;
+        case PM_INDEX_OR_WRITE_NODE: return (pm_node_t *) ((const pm_index_or_write_node_t *) node)->receiver;
+        case PM_CONSTANT_PATH_NODE: return (pm_node_t *) ((const pm_constant_path_node_t *) node)->parent;
+        case PM_CONSTANT_PATH_WRITE_NODE: return (pm_node_t *) ((const pm_constant_path_write_node_t *) node)->target;
+        case PM_CONSTANT_PATH_AND_WRITE_NODE: return (pm_node_t *) ((const pm_constant_path_and_write_node_t *) node)->target;
+        case PM_CONSTANT_PATH_OPERATOR_WRITE_NODE: return (pm_node_t *) ((const pm_constant_path_operator_write_node_t *) node)->target;
+        case PM_CONSTANT_PATH_OR_WRITE_NODE: return (pm_node_t *) ((const pm_constant_path_or_write_node_t *) node)->target;
+        default: return NULL;
+    }
+}
+
+// Whether `node` is a prefix operator and its operand.
+static bool is_prefix(const pm_node_t *node) {
+    const pm_call_node_t *call = (const pm_call_node_t *) node;
+    return node->type == PM_CALL_NODE && call->receiver != NULL && call->message_loc.start == node->location.start
+        && call->message_loc.length == 1 && call->receiver->location.start > node->location.start;
+}
+
+// Whether `node` is `left ** right`.
+static bool is_power(const flat_t *f, const pm_node_t *node) {
+    const pm_call_node_t *call = (const pm_call_node_t *) node;
+    return node->type == PM_CALL_NODE && call->receiver != NULL && call->call_operator_loc.length == 0
+        && call->message_loc.length == 2 && f->source[call->message_loc.start] == '*';
+}
+
+// The Parser gem reads a sign, any space and an unsigned number as one
+// literal: `- 1.abs` is `(send (int -1) :abs)`, where Prism has `-@` around
+// `1.abs`. Returns the operand of such a sign, the sign now part of its
+// number, and any other prefix call as it is.
+static pm_node_t *fold_sign(const flat_t *f, pm_call_node_t *call) {
+    pm_node_t *operand = call->receiver;
+    uint32_t start = call->base.location.start;
+    uint8_t sign = f->source[start];
+    uint8_t first = f->source[operand->location.start];
+    if ((sign != '-' && sign != '+') || first < '0' || first > '9') return &call->base;
+    pm_node_t *number = operand;
+    while (!is_numeric(number)) {
+        pm_node_t *receiver = receiver_of(number);
+        // The sign of `- 2 ** 2` is that of the power.
+        if (receiver == NULL || (is_power(f, number) && is_numeric(receiver))) return &call->base;
+        number = receiver;
+    }
+    for (pm_node_t *node = operand; node != number; node = receiver_of(node)) start_at(node, start);
+    sign_number(number, start, sign == '-');
+    operand->flags |= call->base.flags & PM_NODE_FLAG_NEWLINE;
+    return operand;
+}
+
+// And a sign before the number that a `**` raises applies to the power:
+// `+1 ** 2` is `(send (send (int 1) :** (int 2)) :+@)` to the Parser gem.
+// Prism agrees on `-1 ** 2` only, and raises the `+1`, or all of `!+1`.
+static pm_node_t *lower_power(flat_t *f, pm_call_node_t *power) {
+    pm_node_t *outer = power->receiver;
+    pm_call_node_t *prefix = NULL;
+    pm_node_t *number = outer;
+    while (is_prefix(number)) {
+        prefix = (pm_call_node_t *) number;
+        number = prefix->receiver;
+    }
+    if (!is_numeric(number)) return &power->base;
+    uint32_t start = number->location.start;
+    if (f->source[start] == '+') {
+        pm_call_node_t *plus = pm_arena_zalloc(f->parser->arena, sizeof(pm_call_node_t), _Alignof(pm_call_node_t));
+        plus->base = (pm_node_t) { .type = PM_CALL_NODE, .location = number->location };
+        plus->message_loc = (pm_location_t) { .start = start, .length = 1 };
+        plus->name = pm_constant_pool_insert_constant(&f->parser->metadata_arena, &f->parser->constant_pool, (const uint8_t *) "+@", 2);
+        if (prefix == NULL) outer = &plus->base;
+        else prefix->receiver = &plus->base;
+        prefix = plus;
+        start_at(number, start + 1);
+        if (number->type == PM_IMAGINARY_NODE) start_at(((pm_imaginary_node_t *) number)->numeric, start + 1);
+    } else if (prefix == NULL || f->source[prefix->base.location.start] != '+') {
+        return &power->base;
+    }
+    uint32_t end = power->base.location.start + power->base.location.length;
+    outer->flags |= power->base.flags & PM_NODE_FLAG_NEWLINE;
+    prefix->receiver = &power->base;
+    power->receiver = number;
+    start_at(&power->base, number->location.start);
+    for (pm_node_t *node = outer; node != &power->base; node = ((pm_call_node_t *) node)->receiver) node->location.length = end - node->location.start;
+    return outer;
+}
+
+// The call as the Parser gem has it.
+static const pm_node_t *as_parser(flat_t *f, const pm_node_t *node) {
+    if (is_power(f, node)) node = lower_power(f, (pm_call_node_t *) node);
+    return is_prefix(node) ? fold_sign(f, (pm_call_node_t *) node) : node;
+}
+
 static void flatten(flat_t *f, const pm_node_t *root) {
     push(f, root, 0, NO_PARENT | ENTERED);
     while (f->depth > 0) {
         entry_t entry = f->stack[--f->depth];
         const pm_node_t *node = entry.node;
+        if (f->like_parser && node->type == PM_CALL_NODE) node = as_parser(f, node);
         uint32_t id = (uint32_t) f->records.size;
         uint32_t at = (uint32_t) f->words.size;
         *extend(&f->records, 1) = at;
@@ -1421,7 +1542,9 @@ static uint32_t names(flat_t *f, const pm_constant_pool_t *pool) {
     return at;
 }
 
-void *rn_prism_parse(const uint8_t *source, size_t length, const char *data, int32_t lex) {
+// `lex` keeps the tokens, `like_parser` gives signs the shape they have in the
+// Parser gem's tree.
+void *rn_prism_parse(const uint8_t *source, size_t length, const char *data, int32_t lex, int32_t like_parser) {
     flat_t *f = calloc(1, sizeof(flat_t));
     if (f == NULL) abort();
     f->source = source;
@@ -1434,6 +1557,8 @@ void *rn_prism_parse(const uint8_t *source, size_t length, const char *data, int
     pm_arena_t arena = { 0 };
     pm_parser_t parser;
     pm_parser_init(&arena, &parser, source, length, &options);
+    f->parser = &parser;
+    f->like_parser = like_parser;
     if (lex) {
         reserve(&f->tokens, length + 32);
         pm_parser_lex_callback_set(&parser, on_token, f);
@@ -1449,7 +1574,7 @@ void *rn_prism_parse(const uint8_t *source, size_t length, const char *data, int
     parser.constant_pool = pool;
     extend(&f->words, 1)[0] = 0;
     flatten(f, root);
-    f->names = names(f, &pool);
+    f->names = names(f, &parser.constant_pool);
     pm_parser_cleanup(&parser);
     pm_arena_cleanup(&arena);
     pm_options_cleanup(&options);
