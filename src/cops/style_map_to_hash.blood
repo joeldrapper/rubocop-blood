@@ -4,144 +4,47 @@ pub const COP_NAME: str = "Style/MapToHash"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleMapToHash), notes: "0 diffs: copdiff, repo and spec-suite difftests, -a/-A on repos and mini corpus; edge cases (mlhs unwrap, op-assign, ::, CRLF, line breaks) checked." }
 
-@derive(Copy)
-pub struct MapToHash {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.StyleMapToHash(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), file.source.raw) }
 
-pub fn MapToHash.name(self_: MapToHash) -> str from {} { COP_NAME }
-
-pub fn MapToHash.configure(self_: MapToHash, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleMapToHashCfg(Box.new(Cfg {})))
-}
-
-pub fn MapToHash.native_autocorrect(self_: MapToHash) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> { check(file.nodes(), file.source.raw) }
-
-/// Runs the cop over one parsed file (`src` is the raw source Prism parsed).
-pub fn check(nodes: rn.cops.nodes.NodeIndex, src: [u8]) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { offenses: Vec.new() }, CheckerCx { src })
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode]) {
-        let node = nodes.node(id)
-        if node.as_call_node() is .Some(node) {
-            if node.name().as_slice() == b"to_h" && node.arguments().is_none() && node.block().is_none() {
-                v.on_to_h(v_cx, ToH { receiver: node.receiver(), dot: node.call_operator_loc(), selector: node.message_loc() })
-            }
-        } else if node.as_call_operator_write_node() is .Some(node) {
-            if node.read_name().as_slice() == b"to_h" {
-                v.on_to_h(v_cx, ToH { receiver: node.receiver(), dot: node.call_operator_loc(), selector: node.message_loc() })
-            }
-        } else if node.as_call_or_write_node() is .Some(node) {
-            if node.read_name().as_slice() == b"to_h" {
-                v.on_to_h(v_cx, ToH { receiver: node.receiver(), dot: node.call_operator_loc(), selector: node.message_loc() })
-            }
-        } else if node.as_call_and_write_node() is .Some(node) {
-            if node.read_name().as_slice() == b"to_h" {
-                v.on_to_h(v_cx, ToH { receiver: node.receiver(), dot: node.call_operator_loc(), selector: node.message_loc() })
-            }
-        }
+priv fn check(nodes: rn.cops.nodes.NodeIndex, raw: [u8]) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for chain in rn.cops.util.map_chain.find(nodes, b"to_h") {
+        if chain.bare && offense(chain, raw) is .Some(offense) { offenses.push(move offense) }
     }
-    v.offenses
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    src: [u8]
-}
-
-pub struct Checker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// The parts of a Parser `(send recv :to_h)` node the cop reads.
-@derive(Copy)
-pub struct ToH {
-    receiver: Option<prism.Node>
-    dot: Option<prism.Location>
-    selector: Option<prism.Location>
-}
-
-pub fn Checker.on_to_h(mut self_: Checker, self__cx: CheckerCx, move to_h: ToH) {
-    let .Some(recv) = to_h.receiver else { return }
-    let .Some(map) = recv.as_call_node() else { return }
-    if !match (map.name().as_slice()) {
-        k0_ if (k0_ == b"map" || k0_ == b"collect") => true
-        _ => false
-    } || map.arguments().is_some() { return }
-    let block = match map.block() {
-        .Some(b) => {
-            if b.as_block_node() is .Some(blk) { Option.Some(blk) } else if b.as_block_argument_node() is .Some(arg) {
-                if !(match arg.expression() { .Some(e) => e.as_symbol_node().is_some(), .None => false }) { return }
-                Option<prism.BlockNode>.None
-            } else { return }
-        }
-        .None => return
+priv fn offense(chain: rn.cops.util.map_chain.MapChain, raw: [u8]) -> Option<rn.offense.Offense> {
+    let dot = chain.dot?
+    let map = chain.map.message_loc()?
+    // In source order, as RuboCop's corrector reports them.
+    let edits: Vec<rn.offense.Edit> = []
+    if chain.map.call_operator_loc() is .Some(map_dot) { edits.push(rn.offense.Edit.replace(map_dot.start(), map_dot.end(), dot.as_slice().to_vec())) }
+    edits.push(rn.offense.Edit.replace(map.start(), map.end(), std.bytes.of_str("to_h")))
+    if destructuring_argument(chain.map) is .Some(argument) {
+        let (begin, end) = (argument.start(), argument.end())
+        edits.push(rn.offense.Edit.replace(begin, end, raw[begin + 1..end - 1].to_vec()))
     }
-    let (.Some(dot), .Some(selector), .Some(map_sel)) = (to_h.dot, to_h.selector, map.message_loc()) else { return }
-    let dot_src = dot.as_slice()
-    let message = "Pass a block to `to_h` instead of calling `${std.text.from_utf8_lossy(map_sel.as_slice())}${std.text.from_utf8_lossy(dot_src)}to_h`."
-    let edits = self_.edits(self__cx, dot_src, dot.start(), selector.end(), map, block)
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, map_sel.start(), map_sel.end(), Option<Vec<rn.offense.Edit>>.Some(move edits)))
+    edits.push(rn.offense.Edit.remove(rn.cops.util.range_help.space_left(raw, dot.start()), chain.selector.end()))
+
+    let message = "Pass a block to `to_h` instead of calling `${std.text.from_utf8_lossy(map.as_slice())}${std.text.from_utf8_lossy(dot.as_slice())}to_h`."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, map.start(), map.end()).corrected_by(move edits))
 }
 
-pub fn Checker.edits(self_: Checker, self__cx: CheckerCx, to_h_dot: [u8], removal_begin: u64, removal_end: u64, map: prism.CallNode, block: Option<prism.BlockNode>) -> Vec<rn.offense.Edit> {
-    let edits: Vec<rn.offense.Edit> = [(edits_edit(self_.left_space(self__cx, removal_begin), removal_end, b""))]
-    if map.call_operator_loc() is .Some(map_dot) {
-        edits.push(edits_edit(map_dot.start(), map_dot.end(), to_h_dot))
-    }
-    let sel = rs.opt.unwrap(map.message_loc())
-    edits.push(edits_edit(sel.start(), sel.end(), b"to_h"))
-    if (match block { .Some(x1_) => destructuring_argument(x1_), .None => Option<prism.Location>.None }) is .Some(mlhs) {
-        let (b, e) = (mlhs.start(), mlhs.end())
-        edits.push(edits_edit(b, e, self__cx.src[b + 1..e - 1]))
-    }
-    // Upstream's corrector reports its edits in source order.
-    rs.seq.sort_by_key(mut edits, { e => (e.begin, e.end) })
-    edits
+/// `destructuring_argument`: `(args $(mlhs (arg _)+))`, the parameter in
+/// parentheses.
+priv fn destructuring_argument(map: prism.CallNode) -> Option<prism.Location> {
+    let target = rn.cops.util.block_parameter.only(rn.shapes.literal_block(map)?)?.as_multi_target_node()?
+    let names = target.lefts()
+    if names.is_empty() || target.rest().is_some() || !target.rights().is_empty() || !names.all({ name => name.kind() == .RequiredParameterNode }) { return .None }
+    .Some(target.location())
 }
-
-/// `range_with_surrounding_space(side: :left)`'s begin: back over spaces
-/// and tabs, then over newlines (a raw `\r\n` is one newline in Parser's
-/// buffer).
-pub fn Checker.left_space(self_: Checker, self__cx: CheckerCx, pos: u64) -> u64 {
-    let pos = pos
-    let src = self__cx.src
-    while pos > 0 && match (src[pos - 1]) {
-        ' ' | '\t' => true
-        _ => false
-    } { pos -= 1 }
-    while pos > 0 && src[pos - 1] == '\n' {
-        pos -= 1
-        if pos > 0 && src[pos - 1] == '\r' { pos -= 1 }
-    }
-    pos
-}
-
-/// `(args $(mlhs (arg _)+))` on a plain block's arguments: the location of
-/// the parenthesized parameter.
-pub fn destructuring_argument(block: prism.BlockNode) -> Option<prism.Location> {
-    let params = (match (match block.parameters() { .Some(t3_) => t3_, .None => return .None }).as_block_parameters_node() { .Some(t2_) => t2_, .None => return .None })
-    if params.locals().first().is_some() { return .None }
-    let p = (match params.parameters() { .Some(t4_) => t4_, .None => return .None })
-    let rest_ok = (match p.rest() { .Some(r) => r.as_implicit_rest_node().is_some(), .None => true })
-    if !(rest_ok && p.optionals().first().is_none() && p.posts().first().is_none() && p.keywords().first().is_none() && p.keyword_rest().is_none() && p.block().is_none()) { return .None }
-    let req = p.requireds()
-    if req.len() != 1 { return .None }
-    let mlhs = (match (match req.first() { .Some(t6_) => t6_, .None => return .None }).as_multi_target_node() { .Some(t5_) => t5_, .None => return .None })
-    if mlhs.rest().is_some() || mlhs.rights().first().is_some() { return .None }
-    let n: i32 = 0
-    for l in mlhs.lefts().iter() {
-        (match l.as_required_parameter_node() { .Some(t7_) => t7_, .None => return .None })
-        n += 1
-    }
-    (if (n > 0) { Option.Some(mlhs.location()) } else { Option<prism.Location>.None })
-}
-
-pub fn edits_edit(begin: u64, end: u64, replacement: [u8]) -> rn.offense.Edit { rn.offense.Edit { begin, end, replacement: replacement.to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None } }

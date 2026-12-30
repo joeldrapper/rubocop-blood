@@ -6,10 +6,35 @@ pub const MSG: str = "Avoid using `rescue` in its modifier form."
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRescueModifier), status: rn.cops.Status.Verified, notes: "0 diffs vs 1.92.3: copdiff 4 spec groups + 10 repo dirs (379 offenses), difftest repos (379) and full spec suite (123), autocorrect -a/-A on repos (67+2+1 files) and minicorpus (144 offenses, 136 files); IndentationWidth 0/3/false/'4', Layout/IndentationWidth Width 4/nil, targets 2.7/3.3/3.4, parser_prism and parser_whitequark on scratch edge cases (parens incl. heredoc/comment before `)`, ternary `?`, orphaned comma, CRLF, multibyte, tabs, &., numblock/itblock, endless def, nested rescues); TargetRubyVersion < 2.7 runs in the bridge (Parser wraps a rescued masgn there)" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct RescueModifier {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    if config.target_ruby_version() < 2.7 { return .Err("Parser wraps a rescued masgn below Ruby 2.7") }
+    let width = indentation_width(cop_config, config)?
+    // `' ' * width` raises for a negative width (left to upstream).
+    if width < 0 { return .Err("negative width ${width}") }
+    let width = width.to_u64()
+    if width > 1 << 16 { return .Err("indentation width ${width}") }
+    .Ok(.StyleRescueModifier(Box.new(Configured { width })))
+}
+
+/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
+priv fn indentation_width(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<i64, str> {
+    let layout_config = config.for_cop("Layout/IndentationWidth")
+    let own = cop_config.get("IndentationWidth")
+    let layout = match layout_config {
+        .Some(c) => c.get("Width")
+        .None => Option<view rn.config.value.Value>.None
+    }
+    for found in [own, layout] {
+        let .Some(value) = found else { continue }
+        match value {
+            .Nil | .Bool(false) => {}
+            .Int(width) => return .Ok(width)
+            other => return .Err("unsupported indentation width ${other.to_s()}")
+        }
+    }
+    .Ok(2)
 }
 
 @derive(Copy)
@@ -18,429 +43,253 @@ pub struct Configured {
     width: u64
 }
 
-/// `cop_config['IndentationWidth'] || config.for_cop('Layout/IndentationWidth')['Width'] || 2`.
-pub fn configured_indentation_width(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<i64, str> {
-    let iw = config.for_cop("Layout/IndentationWidth")
-    let own = cop_config.get("IndentationWidth")
-    let layout = (match iw { .Some(c) => c.get("Width"), .None => Option<view rn.config.value.Value>.None })
-    for found in [own, layout] {
-        let .Some(v) = found else { continue }
-        match v {
-            rn.config.value.Value.Nil | rn.config.value.Value.Bool(false) => {}
-            rn.config.value.Value.Int(i) => return .Ok(i)
-            other => return .Err("unsupported indentation width ${other.to_s()}")
-        }
-    }
-    .Ok(2)
-}
-
-pub fn RescueModifier.name(self_: RescueModifier) -> str from {} { COP_NAME }
-
-pub fn RescueModifier.configure(self_: RescueModifier, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    if config.target_ruby_version() < 2.7 { return .Err("Parser wraps a rescued masgn below Ruby 2.7") }
-    let width = (match configured_indentation_width(cop_config, config) { .Ok(t3_) => t3_, .Err(e_) => return .Err(e_) })
-    // `' ' * width` raises for a negative width (left to upstream).
-    let width = (match (match rs.num.to_u64(width) { .Ok(v5_) => Result<u64, str>.Ok(v5_), .Err(_u6_) => Result<u64, str>.Err("negative width ${width}") }) { .Ok(t4_) => t4_, .Err(e_) => return .Err(e_) })
-    if width > 1 << 16 { return .Err("indentation width ${width}") }
-    .Ok(rn.cops.ConfiguredCop.StyleRescueModifier(Box.new(Configured { width })))
-}
-
-pub fn RescueModifier.native_autocorrect(self_: RescueModifier) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    let (v, v_cx) = (Finder { stack: [], ignored_depth: 0, offenses: [] }, FinderCx { cfg: self_, file, src: file.source.raw })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
     let nodes = file.nodes()
-    // The old walk ran `on_resbody` after visiting the rescue's
-    // expression (its first child) and before its rescue expression:
-    // order the rescues by the end of their expression's subtree.
-    let rescues: Vec<(u32, u32)> = ({
-        let o8_: Vec<(u32, u32)> = []
-        for id in nodes.ids_of(prism.Kind.RescueModifierNode) {
-            let x7_ = (nodes.subtree(id + 1).end, id)
-            o8_.push(x7_)
-        }
-        o8_
-    })
-    rs.seq.sort_unstable(mut rescues)
-    // The rescue expressions of ignored rescues, as id ranges.
-    let ignored: Vec<rs.Range32> = []
-    for (_, id) in rescues {
-        let node = rs.opt.unwrap(nodes.node(id).as_rescue_modifier_node())
-        // The branch nodes the old walk's enter hook had pushed: the
-        // entered ancestors, outermost first, and the node itself.
-        v.stack.clear()
-        rs.seq.extend(mut v.stack, ({
-            let o9_: Vec<prism.Node> = []
-            for q11_ in ({
-                let o12_: Vec<u32> = []
-                for x13_ in [id] { o12_.push(x13_) }
-                for x13_ in nodes.ancestors(id) { o12_.push(x13_) }
-                o12_
-            }) {
-                let a = q11_
-                if !(nodes.entered(a)) { continue }
-                let a = q11_
-                let x10_ = nodes.node(a)
-                o9_.push(x10_)
-            }
-            o9_
-        }))
-        v.stack.reverse()
-        v.ignored_depth = ({
-            let o15_: u64 = 0
-            for q16_ in ignored {
-                let r = q16_
-                if !(r.contains(id)) { continue }
-                o15_ += 1
-            }
-            o15_
-        })
-        let operation = node.expression()
-        let rescue_expr = node.rescue_expression()
-        if v.on_resbody(v_cx, node, operation, rescue_expr) {
-            // The rescue expression is the node's second child, right
-            // after the expression's subtree.
-            ignored.push(rs.Range32 { start: nodes.subtree(id + 1).end, end: nodes.subtree(id).end })
-        }
+    // Upstream's `on_resbody` runs after the walk of the rescued expression (the
+    // node's first child): order the rescues by where that subtree ends.
+    let rescues = [(nodes.end(id + 1), id) for id in nodes.ids_of(.RescueModifierNode)]
+    rescues.sort()
+    let offenses: Vec<rn.offense.Offense> = []
+    // The rescue expressions of corrected rescues, which are ignored nodes: id
+    // ranges. Each runs from the end of the rescued expression to the end of
+    // the node.
+    let ignored: Vec<(u32, u32)> = []
+    for (expression_end, id) in rescues {
+        let within_ignored = ignored.any({ range => id >= range.0 && id < range.1 })
+        let (offense, corrected) = cop.on_resbody(file, nodes, id, within_ignored)
+        if offense is .Some(offense) { offenses.push(offense.clone()) }
+        if corrected { ignored.push((expression_end, nodes.end(id))) }
     }
-    v.offenses
+    move offenses
 }
 
-/// What [Finder] reads but never changes.
-@derive(Copy)
-pub struct FinderCx {
-    cfg: view Configured
-    file: view rn.cops.FileContext
-    src: [u8]
-}
-
-pub struct Finder {
-    /// The branch nodes being visited, innermost last.
-    stack: Vec<prism.Node>
-    /// How many rescue expressions of ignored (corrected) rescue nodes
-    /// enclose the current node.
-    ignored_depth: u64
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn range(n: prism.Node) -> (u64, u64) {
-    let l = n.location()
-    (l.start(), l.end())
-}
-
-/// The Parser parent of the node at `stack[i]`, as an index into the
-/// stack, skipping a `StatementsNode` (Parser has none unless it holds
-/// several statements, and then only in a `begin`).
-pub fn Finder.parser_parent(self_: Finder, self__cx: FinderCx, i: u64) -> Option<u64> {
-    let p = (match rs.num.checked_sub(i, 1) { .Some(t17_) => t17_, .None => return .None })
-    if self_.stack[p].as_statements_node().is_some() {
-        let gp = (match rs.num.checked_sub(p, 1) { .Some(t18_) => t18_, .None => return .None })
-        // A parenthesized `begin` is the statements' parent anyway.
-        return .Some(gp)
-    }
-    .Some(p)
-}
-
-/// `on_resbody`; returns whether the rescue node is ignored afterwards.
-pub fn Finder.on_resbody(mut self_: Finder, self__cx: FinderCx, node: prism.RescueModifierNode, operation: prism.Node, rescue_expr: prism.Node) -> bool needs { rn.cops.Report } {
-    let loc = node.location()
-    let (begin, end) = (loc.start(), loc.end())
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return false }
-    let offense = rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None)
-    let ignored: bool = false
+/// The offense for the `rescue` modifier numbered `id`, and whether the node
+/// is ignored afterwards.
+priv fn Configured.on_resbody(cop: Configured, file: rn.cops.FileContext, nodes: rn.cops.nodes.NodeIndex, id: u32, within_ignored: bool) -> (Option<rn.offense.Offense>, bool) needs { rn.cops.Report } {
+    let .Some(node) = nodes.node(id).as_rescue_modifier_node() else { return (.None, false) }
+    let range = node.location()
+    let offense = rn.offense.Offense.new(COP_NAME, MSG.clone(), range.start(), range.end())
     // `add_offense` runs the block only on enabled lines.
-    if self__cx.file.enabled_lines(COP_NAME, begin, end) && heredoc_end(rescue_expr, self__cx.src).is_none() && self_.ignored_depth == 0 {
-        match self_.correct(self__cx, begin, end, operation, rescue_expr) {
-            .Ok(c) => {
-                ignored = true
-                if !c.is_empty() {
-                    offense.correctable = true
-                    offense.corrector = Option.Some(move c)
-                }
+    let runs = file.enabled_lines(COP_NAME, range.start(), range.end()) && !within_ignored && heredoc_end(nodes, node.rescue_expression().index(), file.source.raw).is_none()
+    if !runs { return (.Some(move offense), false) }
+    match cop.correct(file.source, nodes, id, node) {
+        .Ok(corrector) => {
+            if corrector.is_empty() { return (.Some(move offense), true) }
+            (.Some(offense.corrected_with(move corrector)), true)
+        }
+        // The corrector raised: upstream's callback stops before the offense
+        // is added. The error is at the resbody node.
+        .Err(error) => {
+            let (line, column) = file.source.line_index().line_col(node.keyword_loc().start())
+            let class = match error {
+                .Clobbering => "Parser::ClobberingError"
+                .OutOfBounds => "IndexError"
             }
-            .Err(e) => {
-                // The corrector raised: upstream's callback stops before
-                // the offense is added.
-                // At the resbody node, whose callback raised.
-                let kw = node.keyword_loc().start()
-                let (line, col) = self__cx.file.source.line_index().line_col(kw)
-                self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(col), class: match e {
-                    rn.corrector.CorrectorError.Clobbering => { "Parser::ClobberingError" }
-                    rn.corrector.CorrectorError.OutOfBounds => "IndexError"
-                }, message: "corrector failed" })
-                return false
-            }
+            file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class, message: "corrector failed" })
+            (.None, false)
         }
     }
-    self_.offenses.push(move offense)
-    ignored
 }
 
 /// The corrector block, past its `next`s.
-pub fn Finder.correct(self_: Finder, self__cx: FinderCx, begin: u64, end: u64, operation: prism.Node, rescue_expr: prism.Node) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
-    let src = self__cx.src
-    let c = rn.corrector.Corrector.new(src.len())
-    // The rescue node is the top of the stack.
-    let me = self_.stack.len() - 1
-    let paren = (match self_.parser_parent(self__cx, me) { .Some(x21_) if (match x21_ { p => self_.stack[p].as_parentheses_node().is_some() }) => Option.Some(x21_), _ => Option<u64>.None })
-    // `correct_rescue_block`.
-    let column = rn.cops.util.column(self__cx.file.source, begin)
-    // Inside parentheses, both lose a column.
-    let drop: u64 = if paren.is_some() { 1 } else { 0 }
-    let node_offset = rs.text.repeat(" ", rs.num.saturating_sub(column, drop))
-    let node_indentation = rs.text.repeat(" ", rs.num.saturating_sub(column + self__cx.cfg.width, drop))
-    let (ob, oe) = range(operation)
-    if (match operation.as_array_node() { .Some(a) => a.opening_loc().is_none(), .None => false }) {
-        (match c.wrap(ob, oe, "[", "]") { .Ok(t22_) => t22_, .Err(e_) => return .Err(e_) })
-    }
-    (match c.remove(oe, end) { .Ok(t23_) => t23_, .Err(e_) => return .Err(e_) })
-    (match c.insert_before(ob, oe, "begin\n${node_indentation}") { .Ok(t24_) => t24_, .Err(e_) => return .Err(e_) })
-    let (ab, ae) = (heredoc_end(operation, src) ?? (ob, oe))
-    let (rb, re) = range(rescue_expr)
-    let clause: Vec<u8> = Vec.new()
-    rs.bytes.extend(mut clause, "\n${node_offset}rescue\n${node_indentation}")
-    rs.bytes.extend(mut clause, src[rb..re])
-    rs.bytes.extend(mut clause, "\n${node_offset}end")
-    (match c.insert_after(ab, ae, clause) { .Ok(t25_) => t25_, .Err(e_) => return .Err(e_) })
-    if paren is .Some(p) {
-        (match self_.parentheses_correct(self__cx, mut c, p) { .Ok(t26_) => t26_, .Err(e_) => return .Err(e_) })
-    }
-    .Ok(move c)
+priv fn Configured.correct(cop: Configured, source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, id: u32, node: prism.RescueModifierNode) -> Result<rn.corrector.Corrector, rn.corrector.CorrectorError> {
+    let src = source.raw
+    let corrector = rn.corrector.Corrector.new(src.len())
+    let parentheses = enclosing_parentheses(nodes, id)
+    // `correct_rescue_block`. Inside parentheses, both lose a column.
+    let column = rn.cops.util.column(source, node.location().start())
+    let lost: u64 = if parentheses.is_some() { 1 } else { 0 }
+    let offset = std.text.repeat(" ", std.u64.saturating_sub(column, lost))
+    let indentation = std.text.repeat(" ", std.u64.saturating_sub(column + cop.width, lost))
+    let operation = node.expression()
+    let begin = operation.location().start()
+    let end = operation.location().end()
+    if operation.as_array_node() is .Some(array) && array.opening_loc().is_none() { corrector.wrap(begin, end, "[", "]")? }
+    corrector.remove(end, node.location().end())?
+    corrector.insert_before(begin, end, "begin\n${indentation}")?
+    let after = heredoc_end(nodes, operation.index(), src) ?? (begin, end)
+    let rescued = node.rescue_expression().location()
+    let clause: Vec<u8> = []
+    clause.push_bytes(std.bytes.of_str("\n${offset}rescue\n${indentation}"))
+    clause.push_bytes(src[rescued.start()..rescued.end()])
+    clause.push_bytes(std.bytes.of_str("\n${offset}end"))
+    corrector.insert_after(after.0, after.1, clause)?
+    if parentheses is .Some(group) { correct_parentheses(source, nodes, group, mut corrector)? }
+    .Ok(move corrector)
 }
 
-/// `ParenthesesCorrector.correct(corrector, node)` for the
-/// `ParenthesesNode` at `stack[p]`.
-pub fn Finder.parentheses_correct(self_: Finder, self__cx: FinderCx, mut c: rn.corrector.Corrector, p: u64) -> Result<(), rn.corrector.CorrectorError> {
-    let src = self__cx.src
-    let node = rs.opt.unwrap(self_.stack[p].as_parentheses_node())
+/// The nearest ancestor that Prism's visitor enters (not one in a typed
+/// field, which upstream's node stack never held).
+priv fn entered_parent(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
+    let current = id
+    while nodes.parent(current) is .Some(parent) {
+        if nodes.entered(parent) { return .Some(parent) }
+        current = parent
+    }
+    .None
+}
+
+/// The Parser parent of the node, skipping a `StatementsNode` (Parser has none
+/// unless it holds several statements, and then only in a `begin`), when that
+/// is a `ParenthesesNode`.
+priv fn enclosing_parentheses(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u32> {
+    let parent = entered_parent(nodes, id)?
+    if nodes.kind(parent) == .StatementsNode { parent = entered_parent(nodes, parent)? }
+    if nodes.kind(parent) == .ParenthesesNode { .Some(parent) } else { .None }
+}
+
+/// `ParenthesesCorrector.correct(corrector, node)` for the `ParenthesesNode`
+/// numbered `id`.
+priv fn correct_parentheses(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, id: u32, mut corrector: rn.corrector.Corrector) -> Result<(), rn.corrector.CorrectorError> {
+    let src = source.raw
+    let .Some(node) = nodes.node(id).as_parentheses_node() else { return .Ok(()) }
     let open = node.opening_loc()
     let close = node.closing_loc()
-    let (open_b, open_e) = (open.start(), open.end())
-    let (close_b, close_e) = (close.start(), close.end())
-    let children: Vec<prism.Node> = match node.body() {
-        .Some(b) => match b.as_statements_node() {
-            .Some(s) => ({
-                let o28_: Vec<prism.Node> = []
-                for x27_ in s.body().iter() { o28_.push(x27_) }
-                o28_
-            })
-            .None => [b]
-        }
-        .None => []
+    let close_begin = close.start()
+    let close_end = close.end()
+    let last_child: Option<prism.Node> = .None
+    if node.body() is .Some(body) {
+        last_child = .Some(body)
+        if body.as_statements_node() is .Some(statements) { last_child = statements.body().last() }
     }
-    let last_child = rs.seq.last(children)
     // Remove `(` and the space after it.
-    let e = final_pos_right(src, open_e, false, true, true)
-    (match c.remove(open_b, e) { .Ok(t29_) => t29_, .Err(e_) => return .Err(e_) })
+    corrector.remove(open.start(), final_pos_right(src, open.end(), false, true, true))?
     // `remove_close_paren`.
-    let after = text_after_close_paren(src, close_e)
-    let heredoc_before = (match last_child { .Some(lc) => ({
-        let (v, v_cx) = (Heredocs { ends: [] }, HeredocsCx { src })
-        v.visit(v_cx, lc)
-        v.ends.any({ p32_ =>
-            let (_, e) = p32_
-            e <= close_b
-        })
-    }), .None => false })
+    let after = text_after_close_paren(src, close_end)
+    let heredoc_before = last_child is .Some(child) && any_heredoc_before(nodes, child.index(), src, close_begin)
     if heredoc_before && (after.starts_with(b".") || after.starts_with(b"&.")) {
-        let b = final_pos_left(src, close_b, false, true, false)
-        (match c.replace(b, close_e, "\n") { .Ok(t33_) => t33_, .Err(e_) => return .Err(e_) })
+        corrector.replace(final_pos_left(src, close_begin, false, true, false), close_end, "\n")?
     } else {
-        let comment_swallows = (match last_child { .Some(lc) => ({
-            let body_end = lc.location().end()
-            body_end < close_b && comment_line(src[body_end..close_b]) && !after.is_empty() && !after.starts_with(b"#")
-        }), .None => false })
-        let b = final_pos_left(src, close_b, false, !comment_swallows, false)
-        (match c.remove(b, close_e) { .Ok(t34_) => t34_, .Err(e_) => return .Err(e_) })
+        let comment_swallows = if last_child is .Some(child) {
+            let body_end = child.location().end()
+            body_end < close_begin && comment_line(src[body_end..close_begin]) && !after.is_empty() && !after.starts_with(b"#")
+        } else {
+            false
+        }
+        corrector.remove(final_pos_left(src, close_begin, false, !comment_swallows, false), close_end)?
     }
     // `handle_orphaned_comma`.
-    let line_b = rn.cops.util.line_start_of(self__cx.file.source, close_b)
-    let line_e = rn.cops.util.line_end_of(src, close_b)
-    let line = src[line_b..line_e]
+    let line = src[rn.cops.util.line_start_of(source, close_begin)..rn.cops.util.line_end_of(src, close_begin)]
     if paren_comma_at_start(line) {
-        let b = final_pos_left(src, close_b, true, true, true)
-        let e = close_e
-        let heredoc_last = (match rs.seq.last(children) { .Some(lc) => heredoc_of(lc, src), .None => Option<(u64, u64)>.None })
-        if heredoc_last.is_some() { e += comma_after_paren_len(line) }
-        (match c.remove(b, e) { .Ok(t35_) => t35_, .Err(e_) => return .Err(e_) })
-        if rs.seq.last(children) is .Some(lc) && heredoc_last is .Some(_) {
-            let (lb, le) = range(lc)
-            (match c.insert_after(lb, le, ",") { .Ok(t36_) => t36_, .Err(e_) => return .Err(e_) })
+        let begin = final_pos_left(src, close_begin, true, true, true)
+        let end = close_end
+        let heredoc_last = last_child is .Some(child) && heredoc_of(child, src).is_some()
+        if heredoc_last { end += comma_after_paren_len(line) }
+        corrector.remove(begin, end)?
+        if heredoc_last && last_child is .Some(child) {
+            let range = child.location()
+            corrector.insert_after(range.start(), range.end(), ",")?
         }
     }
     // A ternary condition followed directly by `?`.
-    if self_.ternary_question(self__cx, p) is .Some(q) {
-        let idx = self__cx.file.source.line_index()
-        let last_column = idx.line_col(close_e).1
-        let q_column = idx.line_col(q).1
-        if last_column == q_column {
-            (match c.insert_after(close_b, close_e, " ") { .Ok(t37_) => t37_, .Err(e_) => return .Err(e_) })
-        }
+    if ternary_question(nodes, id) is .Some(question) {
+        let lines = source.line_index()
+        if lines.line_col(close_end).1 == lines.line_col(question).1 { corrector.insert_after(close_begin, close_end, " ")? }
     }
     .Ok(())
 }
 
-/// The `?` of the ternary that is the Parser parent of `stack[p]`.
-pub fn Finder.ternary_question(self_: Finder, self__cx: FinderCx, p: u64) -> Option<u64> {
-    let i = (match rs.num.checked_sub(p, 1) { .Some(t38_) => t38_, .None => return .None })
-    if self_.stack[i].as_statements_node().is_some() {
-        i = (match rs.num.checked_sub(i, 1) { .Some(t39_) => t39_, .None => return .None })
-        if self_.stack[i].as_else_node().is_some() {
-            i = (match rs.num.checked_sub(i, 1) { .Some(t40_) => t40_, .None => return .None })
-        }
+/// The `?` of the ternary that is the Parser parent of the node.
+priv fn ternary_question(nodes: rn.cops.nodes.NodeIndex, id: u32) -> Option<u64> {
+    let parent = entered_parent(nodes, id)?
+    if nodes.kind(parent) == .StatementsNode {
+        parent = entered_parent(nodes, parent)?
+        if nodes.kind(parent) == .ElseNode { parent = entered_parent(nodes, parent)? }
     }
-    let f = (match self_.stack[i].as_if_node() { .Some(t41_) => t41_, .None => return .None })
-    if f.if_keyword_loc().is_some() { return .None }
-    let q = (match f.then_keyword_loc() { .Some(t42_) => t42_, .None => return .None })
-    (if (q.as_slice() == b"?") { Option.Some(q.start()) } else { Option<u64>.None })
+    let branch = nodes.node(parent).as_if_node()?
+    if branch.if_keyword_loc().is_some() { return .None }
+    let question = branch.then_keyword_loc()?
+    if question.as_slice() == b"?" { .Some(question.start()) } else { .None }
 }
 
 /// `#[^\n]*\n` somewhere in `text`.
-pub fn comment_line(text: [u8]) -> bool {
-    (match ({
-        let o44_: Option<u64> = .None
-        let i45_: u64 = 0
-        for x43_ in text {
-            let b = x43_
-            if (b == '#') {
-                o44_ = .Some(i45_)
-                break
-            }
-            i45_ += 1
-        }
-        o44_
-    }) { .Some(i) => rs.seq.contains(text[i..], '\n'), .None => false })
+priv fn comment_line(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        if text[i] == '#' { return std.slice.any(text[i..], { b => b == '\n' }) }
+    }
+    false
 }
 
 /// `close_paren.source_line[(close_paren.column + 1)..].to_s.lstrip`.
-pub fn text_after_close_paren(src: [u8], close_e: u64) -> [u8] {
-    let line_e = rn.cops.util.line_end_of(src, close_e)
-    let rest = src[std.num.min(close_e, line_e)..line_e]
-    let skip = (({
-        let o47_: Option<u64> = .None
-        let i48_: u64 = 0
-        for x46_ in rest {
-            let b = x46_
-            if (!(b == 0 || rn.cops.util.is_space(b))) {
-                o47_ = .Some(i48_)
-                break
-            }
-            i48_ += 1
-        }
-        o47_
-    }) ?? rest.len())
-    rest[skip..]
+priv fn text_after_close_paren(src: [u8], close_end: u64) -> [u8] {
+    let line_end = rn.cops.util.line_end_of(src, close_end)
+    let at = std.num.min(close_end, line_end)
+    while at < line_end && (src[at] == 0 || rn.cops.util.is_space(src[at])) { at += 1 }
+    src[at..line_end]
+}
+
+priv fn skip_space(line: [u8], at: u64) -> u64 {
+    let at = at
+    while at < line.len() && rn.cops.util.is_space(line[at]) { at += 1 }
+    at
 }
 
 /// `line.start_with?(/\s*\)\s*,/)`.
-pub fn paren_comma_at_start(line: [u8]) -> bool {
-    let i: u64 = 0
-    while i < line.len() && rn.cops.util.is_space(line[i]) { i += 1 }
-    if rs.seq.get(line, i) != Option.Some(')') { return false }
-    i += 1
-    while i < line.len() && rn.cops.util.is_space(line[i]) { i += 1 }
-    rs.seq.get(line, i) == Option.Some(',')
+priv fn paren_comma_at_start(line: [u8]) -> bool {
+    let paren = skip_space(line, 0)
+    if paren >= line.len() || line[paren] != ')' { return false }
+    let comma = skip_space(line, paren + 1)
+    comma < line.len() && line[comma] == ','
 }
 
 /// `line.match(/(?<=\))\s*,/)[0].size`.
-pub fn comma_after_paren_len(line: [u8]) -> u64 {
-    for p in 1..=line.len() {
-        if line[p - 1] != ')' { continue }
-        let i = p
-        while i < line.len() && rn.cops.util.is_space(line[i]) { i += 1 }
-        if rs.seq.get(line, i) == Option.Some(',') { return i + 1 - p }
+priv fn comma_after_paren_len(line: [u8]) -> u64 {
+    for after in 1..=line.len() {
+        if line[after - 1] != ')' { continue }
+        let comma = skip_space(line, after)
+        if comma < line.len() && line[comma] == ',' { return comma + 1 - after }
     }
     0
 }
 
-/// The newline (Parser's `\n`, `\r\n` in the raw source) ending at `pos`.
-pub fn newline_before(src: [u8], pos: u64) -> u64 {
-    if pos >= 1 && src[pos - 1] == '\n' { if pos >= 2 && src[pos - 2] == '\r' { 2 } else { 1 } } else { 0 }
+/// The length of the newline (Parser's `\n`, `\r\n` in the raw source) ending at
+/// `pos`, or 0.
+priv fn newline_before(src: [u8], pos: u64) -> u64 {
+    if pos == 0 || src[pos - 1] != '\n' { return 0 }
+    if pos >= 2 && src[pos - 2] == '\r' { 2 } else { 1 }
 }
 
-/// The newline starting at `pos`.
-pub fn newline_at(src: [u8], pos: u64) -> u64 {
-    match rs.seq.get(src, pos) {
-        .Some('\n') => 1
-        .Some('\r') if rs.seq.get(src, pos + 1) == Option.Some('\n') => 2
-        _ => 0
-    }
+/// The length of the newline starting at `pos`, or 0.
+priv fn newline_at(src: [u8], pos: u64) -> u64 {
+    if pos >= src.len() { return 0 }
+    if src[pos] == '\n' { return 1 }
+    if src[pos] == '\r' && pos + 1 < src.len() && src[pos + 1] == '\n' { 2 } else { 0 }
 }
 
 /// `RangeHelp#final_pos` moving right from `pos`.
-pub fn final_pos_right(src: [u8], pos: u64, continuations: bool, newlines: bool, whitespace: bool) -> u64 {
+priv fn final_pos_right(src: [u8], pos: u64, continuations: bool, newlines: bool, whitespace: bool) -> u64 {
     let pos = pos
-    while match (rs.seq.get(src, pos)) {
-        .Some(' ' | '\t') => true
-        _ => false
-    } { pos += 1 }
+    while pos < src.len() && (src[pos] == ' ' || src[pos] == '\t') { pos += 1 }
     if continuations {
-        while rs.seq.get(src, pos) == Option.Some('\\') && newline_at(src, pos + 1) > 0 { pos += 1 + newline_at(src, pos + 1) }
+        while pos < src.len() && src[pos] == '\\' && newline_at(src, pos + 1) > 0 { pos += 1 + newline_at(src, pos + 1) }
     }
-    if newlines {
-        loop {
-            let n = newline_at(src, pos)
-            if n == 0 { break }
-            pos += n
-        }
-    }
-    if whitespace {
-        while (match rs.seq.get(src, pos) { .Some(b) => rn.cops.util.is_space(b), .None => false }) { pos += 1 }
-    }
+    while newlines && newline_at(src, pos) > 0 { pos += newline_at(src, pos) }
+    while whitespace && pos < src.len() && rn.cops.util.is_space(src[pos]) { pos += 1 }
     pos
 }
 
 /// `RangeHelp#final_pos` moving left from `pos`.
-pub fn final_pos_left(src: [u8], pos: u64, continuations: bool, newlines: bool, whitespace: bool) -> u64 {
+priv fn final_pos_left(src: [u8], pos: u64, continuations: bool, newlines: bool, whitespace: bool) -> u64 {
     let pos = pos
-    while pos > 0 && match (src[pos - 1]) {
-        ' ' | '\t' => true
-        _ => false
-    } { pos -= 1 }
+    while pos > 0 && (src[pos - 1] == ' ' || src[pos - 1] == '\t') { pos -= 1 }
     if continuations {
-        loop {
+        while true {
             let n = newline_before(src, pos)
             if n == 0 || pos < n + 1 || src[pos - n - 1] != '\\' { break }
             pos -= n + 1
         }
     }
-    if newlines {
-        loop {
-            let n = newline_before(src, pos)
-            if n == 0 { break }
-            pos -= n
-        }
-    }
-    if whitespace {
-        while pos > 0 && rn.cops.util.is_space(src[pos - 1]) { pos -= 1 }
-    }
+    while newlines && newline_before(src, pos) > 0 { pos -= newline_before(src, pos) }
+    while whitespace && pos > 0 && rn.cops.util.is_space(src[pos - 1]) { pos -= 1 }
     pos
 }
 
 /// `loc.heredoc_end` of a heredoc `str`/`dstr`/`xstr`: `(begin, end)`.
-pub fn heredoc_of(n: prism.Node, src: [u8]) -> Option<(u64, u64)> {
-    let (open, close) = match n {
-        k49_ if k49_.kind() == prism.Kind.StringNode => {
-            let s = rs.opt.unwrap(n.as_string_node())
-            ((match s.opening_loc() { .Some(t50_) => t50_, .None => return .None }), (match s.closing_loc() { .Some(t51_) => t51_, .None => return .None }))
-        }
-        k52_ if k52_.kind() == prism.Kind.InterpolatedStringNode => {
-            let s = rs.opt.unwrap(n.as_interpolated_string_node())
-            ((match s.opening_loc() { .Some(t53_) => t53_, .None => return .None }), (match s.closing_loc() { .Some(t54_) => t54_, .None => return .None }))
-        }
-        k55_ if k55_.kind() == prism.Kind.XStringNode => {
-            let s = rs.opt.unwrap(n.as_x_string_node())
-            (s.opening_loc(), s.closing_loc())
-        }
-        k56_ if k56_.kind() == prism.Kind.InterpolatedXStringNode => {
-            let s = rs.opt.unwrap(n.as_interpolated_x_string_node())
-            (s.opening_loc(), s.closing_loc())
-        }
-        _ => return .None
-    }
-    if !open.as_slice().starts_with(b"<<") { return .None }
-    let begin = close.start()
-    let end = close.end()
+priv fn heredoc_of(node: prism.Node, src: [u8]) -> Option<(u64, u64)> {
+    let (opening, closing) = delimiters(node)?
+    if !opening.as_slice().starts_with(b"<<") { return .None }
+    let begin = closing.start()
+    let end = closing.end()
     if end > begin && src[end - 1] == '\n' {
         end -= 1
         if end > begin && src[end - 1] == '\r' { end -= 1 }
@@ -448,55 +297,44 @@ pub fn heredoc_of(n: prism.Node, src: [u8]) -> Option<(u64, u64)> {
     .Some((begin, end))
 }
 
-/// What [Heredocs] reads but never changes.
-@derive(Copy)
-pub struct HeredocsCx {
-    src: [u8]
-}
-
-/// Every heredoc's `heredoc_end` in a subtree.
-pub struct Heredocs {
-    ends: Vec<(u64, u64)>
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Heredocs.visit(mut self_: Heredocs, self__cx: HeredocsCx, node: prism.Node) {
-    if node.is_leaf() { self_.visit_leaf_node_enter(self__cx, node) } else { self_.visit_branch_node_enter(self__cx, node) }
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn Heredocs.visit_direct(mut self_: Heredocs, self__cx: HeredocsCx, node: prism.Node) {
+priv fn delimiters(node: prism.Node) -> Option<(prism.Location, prism.Location)> {
     match node.kind() {
-
-        _ => self_.visit_below(self__cx, node)
+        .StringNode => {
+            let string = node.as_string_node()?
+            .Some((string.opening_loc()?, string.closing_loc()?))
+        }
+        .InterpolatedStringNode => {
+            let string = node.as_interpolated_string_node()?
+            .Some((string.opening_loc()?, string.closing_loc()?))
+        }
+        .XStringNode => {
+            let string = node.as_x_string_node()?
+            .Some((string.opening_loc(), string.closing_loc()))
+        }
+        .InterpolatedXStringNode => {
+            let string = node.as_interpolated_x_string_node()?
+            .Some((string.opening_loc(), string.closing_loc()))
+        }
+        _ => .None
     }
-}
-
-pub fn Heredocs.visit_below(mut self_: Heredocs, self__cx: HeredocsCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn Heredocs.visit_branch_node_enter(mut self_: Heredocs, self__cx: HeredocsCx, node: prism.Node) {
-    if heredoc_of(node, self__cx.src) is .Some(r) { self_.ends.push(r) }
-}
-
-pub fn Heredocs.visit_leaf_node_enter(mut self_: Heredocs, self__cx: HeredocsCx, node: prism.Node) {
-    if heredoc_of(node, self__cx.src) is .Some(r) { self_.ends.push(r) }
 }
 
 /// `heredoc_end(node)`: the `heredoc_end` ending last in the subtree.
-pub fn heredoc_end(n: prism.Node, src: [u8]) -> Option<(u64, u64)> {
-    let (v, v_cx) = (Heredocs { ends: [] }, HeredocsCx { src })
-    v.visit(v_cx, n)
-    let best: Option<(u64, u64)> = Option<(u64, u64)>.None
-    for r in v.ends {
-        if (match best { .Some(b) => r.1 > b.1, .None => true }) { best = Option.Some(r) }
+priv fn heredoc_end(nodes: rn.cops.nodes.NodeIndex, top: u32, src: [u8]) -> Option<(u64, u64)> {
+    let last: Option<(u64, u64)> = .None
+    for id in top..nodes.end(top) {
+        if heredoc_of(nodes.node(id), src) is .Some(found) {
+            if last is .Some(best) && found.1 <= best.1 { continue }
+            last = .Some(found)
+        }
     }
-    best
+    last
+}
+
+/// Whether a heredoc of the subtree ends by `limit`.
+priv fn any_heredoc_before(nodes: rn.cops.nodes.NodeIndex, top: u32, src: [u8], limit: u64) -> bool {
+    for id in top..nodes.end(top) {
+        if heredoc_of(nodes.node(id), src) is .Some(found) && found.1 <= limit { return true }
+    }
+    false
 }

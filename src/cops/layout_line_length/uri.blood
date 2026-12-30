@@ -1,0 +1,121 @@
+/// The URIs `Layout/LineLength` allows to run past `Max`.
+namespace rn.cops.layout_line_length.uri
+
+/// `uri_regexp` and `valid_uri?`.
+@derive(Copy)
+pub struct UriMatcher {
+    candidates: rx.Regex
+    /// What `URI::RFC3986_Parser` accepts.
+    rfc3986: rx.Regex
+}
+
+/// The matcher for `URISchemes`.
+pub fn UriMatcher.new(schemes: Option<view rn.config.value.Value>) -> Result<UriMatcher, str> needs { rx.Cache } {
+    let candidates = match schemes {
+        .None | .Some(.Nil) => rx.compile(rn.cops.layout_line_length.uri_regexps.ABS_URI_REF, rn.cops.layout_line_length.uri_regexps.ABS_URI_REF_OPTIONS)
+        .Some(value) => rx.compile(rn.cops.layout_line_length.uri_regexps.URI_REGEXP_TEMPLATE.replace("SCHEMES", union(value)?), 0)
+    }
+    match candidates {
+        .Ok(regexp) => .Ok(UriMatcher { candidates: regexp, rfc3986: rx.ruby(rn.cops.layout_line_length.uri_regexps.RFC3986_URI, rn.cops.layout_line_length.uri_regexps.RFC3986_URI_OPTIONS) })
+        .Err(error) => .Err("URI regexp does not compile: ${error}")
+    }
+}
+
+/// `Regexp.union(schemes)`.
+priv fn union(schemes: rn.config.value.Value) -> Result<str, str> {
+    match schemes {
+        .Str(scheme) => .Ok(regexp_escape(scheme))
+        .Array(list) => {
+            if list.is_empty() { return .Ok("(?!)") }
+            let escaped: Vec<str> = []
+            for scheme in list {
+                let .Some(name) = scheme.as_str() else { return .Err("unsupported URIScheme ${scheme.inspect()}") }
+                escaped.push(regexp_escape(name))
+            }
+            .Ok(std.text.join(escaped, "|"))
+        }
+        other => .Err("unsupported URISchemes ${other.inspect()}")
+    }
+}
+
+/// `Regexp.escape`.
+pub fn regexp_escape(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        match c {
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            '\x0c' => out.push("\\f")
+            '\x0b' => out.push("\\v")
+            ' ' | '[' | ']' | '{' | '}' | '(' | ')' | '|' | '-' | '*' | '.' | '\\' | '?' | '+' | '^' | '$' | '#' => {
+                out.push_scalar('\\')
+                out.push_scalar(c)
+            }
+            c => out.push_scalar(c)
+        }
+    }
+    move out
+}
+
+/// `match_uris(line).last`, as a byte range.
+pub fn UriMatcher.last_match(uris: UriMatcher, line: str) -> Option<(u64, u64)> needs { rx.Cache } {
+    if !line.contains(":") { return .None }
+    let candidates = uris.candidates.find_iter(line)
+    let left = candidates.len()
+    while left > 0 {
+        left -= 1
+        let (begin, end) = candidates[left]
+        if uris.accepts(line[begin..end]) { return .Some((begin, end)) }
+    }
+    .None
+}
+
+/// `valid_uri?`: `URI.parse` (uri 0.13.1) does not raise `InvalidURIError`.
+/// The parser accepts ASCII text of the RFC 3986 form, then the scheme's class
+/// may still reject it: `FTP` an opaque URI (no path), `LDAP` and `LDAPS` an
+/// opaque one or a fragment. `MailTo` raises `InvalidComponentError` instead,
+/// which upstream does not rescue (the cop errors out); such a match counts as
+/// invalid here.
+pub fn UriMatcher.accepts(uris: UriMatcher, text: str) -> bool needs { rx.Cache } {
+    if !text.is_ascii() || !uris.rfc3986.is_match(text) { return false }
+    let bytes: [u8] = text
+    let colon = std.bytes.find_byte(bytes, 0, bytes.len(), ':')
+    if colon == bytes.len() { return false }
+    let rest = bytes[colon + 1..]
+    let opaque = rest.len() > 0 && rest[0] != '/' && rest[0] != '?' && rest[0] != '#'
+    let scheme = std.text.ascii_upper_str(text[..colon].clone())
+    match scheme {
+        "FTP" => !opaque
+        "LDAP" | "LDAPS" => !opaque && !text.contains("#")
+        // Without an opaque part `MailTo` reads the query, which it takes for
+        // an empty one, and raises when there is none.
+        "MAILTO" => if opaque { are_recipients(rest) } else { std.bytes.find_byte_opt(rest, '?').is_some() }
+        _ => true
+    }
+}
+
+/// `MailTo`'s check of its `to`, the text before any `?` or `#`: addresses
+/// `x@y` separated by commas or semicolons, the last possibly empty.
+priv fn are_recipients(text: [u8]) -> bool {
+    let local: u64 = 0
+    let domain: u64 = 0
+    let at = false
+    for c in text {
+        if c == '?' || c == '#' { break }
+        if c == ',' || c == ';' {
+            if domain == 0 { return false }
+            local = 0
+            domain = 0
+            at = false
+        } else if c == '@' {
+            if at || local == 0 { return false }
+            at = true
+        } else if at {
+            domain += 1
+        } else {
+            local += 1
+        }
+    }
+    domain > 0 || (local == 0 && !at)
+}

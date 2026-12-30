@@ -4,16 +4,30 @@ pub const COP_NAME: str = "Style/TernaryParentheses"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { tokens: true, status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleTernaryParentheses), notes: "0 diffs: spec corpus (6 groups, 86 offenses), 10 corpus variants, difftest --only, -a/-A (corpus + spec mini corpus); fixtures for all 3 EnforcedStyles x AllowSafeAssignment true/false x TargetRubyVersion 2.6/2.7/3.4, Preview (require_parentheses_when_complex), Exclude, one-line pattern matching, safe assignment kinds, modifier if/unless, and/or/not, csend, ::Const, _1/it, heredocs, comments, def/defs/class/sclass/endless-def scopes, CRLF, BOM, ISO-8859-1/Shift_JIS/binary magic encodings (with CRLF); ReparsedEquivalence emulated on the buffer source incl. CRLF fragment truncation and the non-UTF-8 double decode at top level" }
 
-@derive(Copy)
-pub struct TernaryParentheses {
+pub const AUTOCORRECTS: bool = true
 
+/// `ReparsedEquivalence.MAX_VERIFICATION_FRAGMENT_SIZE`, in characters.
+priv const MAX_FRAGMENT: u64 = 64 * 1024
+
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let style: Style = match options.str("EnforcedStyle") {
+        .Some("require_parentheses") => .Require
+        .Some("require_no_parentheses") => .Omit
+        .Some("require_parentheses_when_complex") => .WhenComplex
+        other => return .Err("unsupported EnforcedStyle ${rs.debug_opt_view(other)}")
+    }
+    let allow_safe_assignment = match options.get("AllowSafeAssignment") {
+        .Some(value) => value.truthy()
+        .None => false
+    }
+    .Ok(.StyleTernaryParentheses(Box.new(Configured { style, allow_safe_assignment, ruby30: config.target_ruby_version() >= 3.0 })))
 }
 
 @derive(Copy, Eq)
-pub enum Style {
-    Parens
-    NoParens
-    ParensWhenComplex
+priv enum Style {
+    Require
+    Omit
+    WhenComplex
 }
 
 @derive(Copy)
@@ -23,592 +37,449 @@ pub struct Configured {
     ruby30: bool
 }
 
-pub fn TernaryParentheses.name(self_: TernaryParentheses) -> str from {} { COP_NAME }
-
-pub fn TernaryParentheses.configure(self_: TernaryParentheses, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let style = match cop_config.str("EnforcedStyle") {
-        .Some("require_parentheses") => Style.Parens
-        .Some("require_no_parentheses") => Style.NoParens
-        .Some("require_parentheses_when_complex") => Style.ParensWhenComplex
-        other => return .Err("unsupported EnforcedStyle ${rs.debug_opt_view(other)}")
-    }
-    let allow_safe_assignment = (match cop_config.get("AllowSafeAssignment") { .Some(v) => v.truthy(), .None => false })
-    .Ok(rn.cops.ConfiguredCop.StyleTernaryParentheses(Box.new(Configured { style, allow_safe_assignment, ruby30: config.target_ruby_version() >= 3.0 })))
-}
-
-pub fn TernaryParentheses.native_autocorrect(self_: TernaryParentheses) -> bool { true }
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
     let nodes = file.nodes()
-    let (v, v_cx) = (Checker { scope_: Option<prism.Node>.None, program: Option<Vec<Entry>>.None, buffer: Option<(Vec<u8>, Option<Vec<u32>>)>.None, comments: Option<Vec<(u64, u64)>>.None, offenses: [] }, CheckerCx { cop: self_, file, src: file.source.raw })
-    for (id, node) in nodes.of(prism.Kind.IfNode) {
-        let node = rs.opt.unwrap(node.as_if_node())
-        if node.if_keyword_loc().is_none() {
-            // The innermost enclosing `def`/`class`/`module`/`sclass`.
-            v.scope_ = (match rs.seq.find(nodes.ancestors(id), { a => ({
-                match (nodes.kind(a)) {
-                    prism.Kind.DefNode | prism.Kind.ClassNode | prism.Kind.ModuleNode | prism.Kind.SingletonClassNode => true
-                    _ => false
-                }
-            }) }) { .Some(a) => Option.Some(nodes.node(a)), .None => Option<prism.Node>.None })
-            v.on_ternary(v_cx, node)
+    let offenses: Vec<rn.offense.Offense> = []
+    // What verifying a correction needs, computed once when first needed.
+    let reparse: Option<Reparse> = .None
+    for id in nodes.ids_of(.IfNode) {
+        let .Some(ternary) = nodes.node(id).as_if_node() else { continue }
+        if ternary.if_keyword_loc().is_some() { continue }
+        let condition = ternary.predicate()
+        if last_line_is_closing_parenthesis(condition) || cop.parenthesized_pattern(condition) || !cop.offends(condition) { continue }
+        let message = if cop.style == .WhenComplex {
+            let command = if condition.kind() == .ParenthesesNode { "Only use" } else { "Use" }
+            "${command} parentheses for ternary expressions with complex conditions."
+        } else {
+            let command = if cop.style == .Require { "Use" } else { "Omit" }
+            "${command} parentheses for ternary conditions."
         }
+        let loc = ternary.location()
+        let offense = rn.offense.Offense.new(COP_NAME, message, loc.start(), loc.end())
+        let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+        let corrected = if condition.as_parentheses_node() is .Some(parens) {
+            if safe_assignment(condition) || begin_children(parens).any({ child => below_ternary_precedence(child) }) {
+                false
+            } else {
+                if reparse.is_none() { reparse = .Some(Reparse.new(file)) }
+                verified(mut reparse, file, id, parens) && remove_parentheses(mut corrector, file, parens, { at => at }).is_ok()
+            }
+        } else {
+            let (begin, end) = span(condition)
+            corrector.wrap(begin, end, "(", ")").is_ok()
+        }
+        if corrected && !corrector.is_empty() { offense = (move offense).corrected_with(move corrector) }
+        offenses.push(move offense)
     }
-    v.offenses
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    cop: view Configured
-    file: view rn.cops.FileContext
-    src: [u8]
+priv fn span(node: prism.Node) -> (u64, u64) {
+    let loc = node.location()
+    (loc.start(), loc.end())
 }
 
-pub struct Checker {
-    /// The innermost enclosing `def`/`defs`/`class`/`module`/`sclass` node
-    /// (reparse scope).
-    scope_: Option<prism.Node>
-    /// The whole file's fingerprint, once computed.
-    program: Option<Vec<Entry>>
-    /// `Buffer#source` and the raw offset of each of its bytes, once needed.
-    buffer: Option<(Vec<u8>, Option<Vec<u32>>)>
-    /// The file's comment ranges, once needed.
-    comments: Option<Vec<(u64, u64)>>
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn range(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
+/// `only_closing_parenthesis_is_last_line?`
+priv fn last_line_is_closing_parenthesis(condition: prism.Node) -> bool {
+    let text = condition.location().as_slice()
+    let end = text.len()
+    while end > 0 && text[end - 1] == '\n' { end -= 1 }
+    end > 0 && text[end - 1] == ')' && (end == 1 || text[end - 2] == '\n')
 }
 
 /// A Parser `begin`'s children: the parenthesized statements.
-pub fn begin_children(p: prism.ParenthesesNode) -> Vec<prism.Node> {
-    match p.body() {
-        .None => []
-        .Some(b) => match b.as_statements_node() {
-            .Some(s) => ({
-                let o1_: Vec<prism.Node> = []
-                for x0_ in s.body().iter() { o1_.push(x0_) }
-                o1_
-            })
-            .None => [b]
-        }
+priv fn begin_children(parens: prism.ParenthesesNode) -> Vec<prism.Node> {
+    let .Some(body) = parens.body() else { return [] }
+    match body.as_statements_node() {
+        .Some(statements) => statements.body().iter()
+        .None => [body]
     }
 }
 
 /// A call that is a Parser `send`/`csend` (no literal block).
-pub fn as_send(node: prism.Node) -> Option<prism.CallNode> {
-    (match node.as_call_node() { .Some(x2_) if (match x2_ { c => (match c.block() { .Some(b) => b.as_block_node().is_none(), .None => true }) }) => Option.Some(x2_), _ => Option<prism.CallNode>.None })
+priv fn as_send(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if rn.shapes.literal_block(call).is_some() { return .None }
+    .Some(call)
 }
 
-pub const OPERATOR_METHODS: [[u8]; 30] = [b"|", b"^", b"&", b"<=>", b"==", b"===", b"=~", b">", b">=", b"<", b"<=", b"<<", b">>", b"+", b"-", b"*", b"/", b"%", b"**", b"~", b"+@", b"-@", b"!@", b"~@", b"[]", b"[]=", b"!", b"!=", b"!~", b"`"]
-
-pub fn is_match_pattern(node: prism.Node, ruby30: bool) -> bool {
+/// `condition_as_parenthesized_one_line_pattern_matching?`: a condition with
+/// `loc.begin == '('` whose first child is a one-line pattern match.
+priv fn Configured.parenthesized_pattern(cop: Configured, condition: prism.Node) -> bool {
+    let .Some(first) = first_parenthesized(condition) else { return false }
     // Target 3.0+: `in` is `match_pattern_p`, `=>` is `match_pattern`.
     // Ruby 2.7's Parser gives `match_pattern` for `in`.
-    node.as_match_predicate_node().is_some() || (!ruby30 && node.as_match_required_node().is_some())
+    first.kind() == .MatchPredicateNode || (!cop.ruby30 && first.kind() == .MatchRequiredNode)
+}
+
+priv fn first_parenthesized(condition: prism.Node) -> Option<prism.Node> {
+    if condition.as_parentheses_node() is .Some(parens) {
+        let children = begin_children(parens)
+        return if children.is_empty() { Option<prism.Node>.None } else { .Some(children[0]) }
+    }
+    if condition.as_defined_node() is .Some(defined) {
+        return if defined.lparen_loc().is_some() { .Some(defined.value()) } else { Option<prism.Node>.None }
+    }
+    if condition.as_super_node() is .Some(zuper) {
+        if zuper.lparen_loc().is_none() { return .None }
+        return zuper.arguments()?.arguments().first()
+    }
+    let give = condition.as_yield_node()?
+    if give.lparen_loc().is_none() { return .None }
+    give.arguments()?.arguments().first()
+}
+
+priv fn Configured.offends(cop: Configured, condition: prism.Node) -> bool {
+    let parens = condition.as_parentheses_node()
+    // `parenthesized_modifier_condition?`
+    if parens is .Some(written) {
+        let children = begin_children(written)
+        if !children.is_empty() && modifier_conditional(children[0]) { return false }
+    }
+    if safe_assignment(condition) { return !cop.allow_safe_assignment }
+    let parenthesized = parens.is_some()
+    match cop.style {
+        .WhenComplex => complex_condition(condition) != parenthesized
+        .Require => !parenthesized
+        .Omit => parenthesized
+    }
+}
+
+priv fn modifier_conditional(node: prism.Node) -> bool {
+    if node.as_if_node() is .Some(branch) { return branch.if_keyword_loc().is_some() && branch.end_keyword_loc().is_none() }
+    if node.as_unless_node() is .Some(branch) { return branch.end_keyword_loc().is_none() }
+    false
 }
 
 /// `safe_assignment?`: `(begin {equals_asgn? #setter_method?})`.
-pub fn safe_assignment(cond: prism.Node) -> bool {
-    let .Some(p) = cond.as_parentheses_node() else { return false }
-    let kids = begin_children(p)
-    if kids.len() != 1 { return false }
-    let k = kids[0]
-    k.as_local_variable_write_node().is_some() || k.as_instance_variable_write_node().is_some() || k.as_class_variable_write_node().is_some() || k.as_global_variable_write_node().is_some() || k.as_constant_write_node().is_some() || k.as_constant_path_write_node().is_some() || k.as_multi_write_node().is_some() || (match as_send(k) { .Some(c) => c.equal_loc().is_some(), .None => false })
+priv fn safe_assignment(condition: prism.Node) -> bool {
+    let .Some(parens) = condition.as_parentheses_node() else { return false }
+    let children = begin_children(parens)
+    if children.len() != 1 { return false }
+    match children[0].kind() {
+        .LocalVariableWriteNode | .InstanceVariableWriteNode | .ClassVariableWriteNode | .GlobalVariableWriteNode | .ConstantWriteNode | .ConstantPathWriteNode | .MultiWriteNode => true
+        _ => if as_send(children[0]) is .Some(call) { call.equal_loc().is_some() } else { false }
+    }
 }
 
-pub fn complex_condition(cond: prism.Node) -> bool {
-    if cond.as_parentheses_node() is .Some(p) { begin_children(p).any({ x5_ => complex_condition(x5_) }) } else { !non_complex_expression(cond) }
+priv fn complex_condition(condition: prism.Node) -> bool {
+    if condition.as_parentheses_node() is .Some(parens) {
+        begin_children(parens).any({ child => complex_condition(child) })
+    } else {
+        !simple_expression(condition)
+    }
 }
 
-pub fn non_complex_expression(node: prism.Node) -> bool {
-    if node.as_local_variable_read_node().is_some() || node.as_it_local_variable_read_node().is_some() || node.as_instance_variable_read_node().is_some() || node.as_class_variable_read_node().is_some() || node.as_global_variable_read_node().is_some() || node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() || node.as_defined_node().is_some() || node.as_yield_node().is_some() { return true }
-    match as_send(node) {
-        .Some(c) => {
-            let name = c.name().as_slice()
-            !rs.seq.contains(OPERATOR_METHODS, name) || name == b"[]"
+/// `non_complex_expression?`
+priv fn simple_expression(node: prism.Node) -> bool {
+    match node.kind() {
+        .LocalVariableReadNode | .ItLocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode => true
+        .ConstantReadNode | .ConstantPathNode | .DefinedNode | .YieldNode => true
+        _ => {
+            let .Some(call) = as_send(node) else { return false }
+            let name = call.name().as_slice()
+            !rn.cops.util.nil_methods.operator_method(name) || name == b"[]"
         }
-        .None => false
     }
 }
 
 /// `below_ternary_precedence?`: English `or`/`and`, prefix `not`.
-pub fn below_ternary_precedence(child: prism.Node) -> bool {
-    if child.as_or_node() is .Some(o) { return o.operator_loc().as_slice() == b"or" }
-    if child.as_and_node() is .Some(a) { return a.operator_loc().as_slice() == b"and" }
-    if as_send(child) is .Some(c) {
-        let csend = (match c.call_operator_loc() { .Some(l) => l.as_slice() == b"&.", .None => false })
-        return !csend && c.name().as_slice() == b"!" && (match c.message_loc() { .Some(m) => m.as_slice() == b"not", .None => false })
-    }
-    false
+priv fn below_ternary_precedence(child: prism.Node) -> bool {
+    if child.as_or_node() is .Some(either) { return either.operator_loc().as_slice() == b"or" }
+    if child.as_and_node() is .Some(both) { return both.operator_loc().as_slice() == b"and" }
+    let .Some(call) = as_send(child) else { return false }
+    if call.call_operator_loc() is .Some(dot) && dot.as_slice() == b"&." { return false }
+    if call.name().as_slice() != b"!" { return false }
+    if call.message_loc() is .Some(selector) { selector.as_slice() == b"not" } else { false }
 }
 
-pub fn Checker.style(self_: Checker, self__cx: CheckerCx) -> Style { self__cx.cop.style }
-
-pub fn Checker.on_ternary(mut self_: Checker, self__cx: CheckerCx, node: prism.IfNode) needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
-    let cond = node.predicate()
-    let (cb, ce) = range(cond)
-    // `only_closing_parenthesis_is_last_line?`
-    let text = self__cx.src[cb..ce]
-    let last_line = ({
-        let o7_: Option<[u8]> = .None
-        let v9_ = ({
-            let o10_: Vec<[u8]> = []
-            for x11_ in rs.bytes.split(text, { b => b == '\n' }) { o10_.push(x11_) }
-            o10_
-        })
-        for i8_ in 0..v9_.len() {
-            let x6_ = v9_[v9_.len() - 1 - i8_]
-            let l = x6_
-            if (!l.is_empty()) {
-                o7_ = .Some(x6_)
-                break
-            }
-        }
-        o7_
-    })
-    if last_line == Option.Some(b")") { return }
-    if self_.parenthesized_one_line_pattern_matching(self__cx, cond) { return }
-    if !self_.offense(self__cx, cond) { return }
-    let parens = cond.as_parentheses_node().is_some()
-    let message = if self_.style(self__cx) == Style.ParensWhenComplex {
-        let command = if parens { "Only use" } else { "Use" }
-        "${command} parentheses for ternary expressions with complex conditions."
-    } else {
-        let command = if self_.style(self__cx) == Style.Parens { "Use" } else { "Omit" }
-        "${command} parentheses for ternary conditions."
-    }
-    let corrector = self_.autocorrect(self__cx, cond)
-    let loc = node.location()
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: loc.start(), end: loc.end(), correctable: corrector.is_some(), corrector, ..rn.offense.Offense.default() })
-}
-
-/// `condition_as_parenthesized_one_line_pattern_matching?`: a condition
-/// with `loc.begin == '('` whose first child is a one-line pattern match.
-pub fn Checker.parenthesized_one_line_pattern_matching(self_: Checker, self__cx: CheckerCx, cond: prism.Node) -> bool {
-    let ruby30 = self__cx.cop.ruby30
-    let first: Option<prism.Node> = if cond.as_parentheses_node() is .Some(p) {
-        ({
-            let o13_: Option<prism.Node> = .None
-            for x12_ in begin_children(p) {
-                o13_ = .Some(x12_)
-                break
-            }
-            o13_
-        })
-    } else if cond.as_defined_node() is .Some(d) {
-        (match d.lparen_loc() { .Some(_) => Option.Some(d.value()), .None => Option<prism.Node>.None })
-    } else if cond.as_super_node() is .Some(s) {
-        (match (match s.lparen_loc() { .Some(_) => s.arguments(), .None => Option<prism.ArgumentsNode>.None }) { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None })
-    } else if cond.as_yield_node() is .Some(y) {
-        (match (match y.lparen_loc() { .Some(_) => y.arguments(), .None => Option<prism.ArgumentsNode>.None }) { .Some(a) => a.arguments().first(), .None => Option<prism.Node>.None })
-    } else { Option<prism.Node>.None }
-    (match first { .Some(f) => is_match_pattern(f, ruby30), .None => false })
-}
-
-pub fn Checker.offense(self_: Checker, self__cx: CheckerCx, cond: prism.Node) -> bool {
-    let paren = cond.as_parentheses_node()
-    // `parenthesized_modifier_condition?`
-    if paren is .Some(p) && ({
-        let o15_: Option<prism.Node> = .None
-        for x14_ in begin_children(p) {
-            o15_ = .Some(x14_)
-            break
-        }
-        o15_
-    }) is .Some(first) {
-        let modifier = (match first.as_if_node() { .Some(i) => i.if_keyword_loc().is_some() && i.end_keyword_loc().is_none(), .None => false }) || (match first.as_unless_node() { .Some(u) => u.end_keyword_loc().is_none(), .None => false })
-        if modifier { return false }
-    }
-    if safe_assignment(cond) { return !self__cx.cop.allow_safe_assignment }
-    let parens = paren.is_some()
-    match self_.style(self__cx) {
-        Style.ParensWhenComplex => { if complex_condition(cond) { !parens } else { parens } }
-        Style.Parens => !parens
-        Style.NoParens => parens
-    }
-}
-
-pub fn Checker.autocorrect(mut self_: Checker, self__cx: CheckerCx, cond: prism.Node) -> Option<rn.corrector.Corrector> needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
-    let len = self__cx.src.len()
-    let c = rn.corrector.Corrector.new(len)
-    if cond.as_parentheses_node() is .Some(p) {
-        if safe_assignment(cond) || begin_children(p).any({ x18_ => below_ternary_precedence(x18_) }) || !self_.verified_by_reparse(self__cx, p) { return .None }
-        (match rs.res.ok(self_.correct_parenthesized(self__cx, mut c, p, { r => r })) { .Some(t19_) => t19_, .None => return .None })
-    } else {
-        let (b, e) = range(cond)
-        (match rs.res.ok(c.wrap(b, e, "(", ")")) { .Some(t20_) => t20_, .None => return .None })
-    }
-    (if (!c.is_empty()) { Option.Some(c) } else { Option<rn.corrector.Corrector>.None })
-}
-
-pub fn Checker.correct_parenthesized(self_: Checker, self__cx: CheckerCx, mut c: rn.corrector.Corrector, p: prism.ParenthesesNode, pos: (u64) -> u64) -> Result<(), rn.corrector.CorrectorError> needs { rn.tokens.lex.Lexer } {
-    let open = p.opening_loc()
-    let close = p.closing_loc()
-    let (ob, oe) = (pos(open.start()), pos(open.end()))
-    let (clb, cle) = (pos(close.start()), pos(close.end()))
-    (match c.remove(ob, oe) { .Ok(t21_) => t21_, .Err(e_) => return .Err(e_) })
-    (match c.remove(clb, cle) { .Ok(t22_) => t22_, .Err(e_) => return .Err(e_) })
-    if !self_.whitespace_after(self__cx, p.location().end()) {
-        (match c.insert_after(clb, cle, " ") { .Ok(t23_) => t23_, .Err(e_) => return .Err(e_) })
-    }
-    let kids = begin_children(p)
-    if kids.len() > 0 && node_args_need_parens(kids[kids.len() - 1]) is .Some((sel_end, first_begin, last_end)) {
-        (match c.replace(pos(sel_end), pos(first_begin), "(") { .Ok(t24_) => t24_, .Err(e_) => return .Err(e_) })
-        (match c.insert_after(pos(last_end), pos(last_end), ")") { .Ok(t25_) => t25_, .Err(e_) => return .Err(e_) })
+/// The correction of a parenthesized condition, with offsets mapped by `at`.
+priv fn remove_parentheses(mut corrector: rn.corrector.Corrector, file: rn.cops.FileContext, parens: prism.ParenthesesNode, at: (u64) -> u64) -> Result<(), rn.corrector.CorrectorError> needs { rn.tokens.lex.Lexer } {
+    let open = parens.opening_loc()
+    let close = parens.closing_loc()
+    let (close_begin, close_end) = (at(close.start()), at(close.end()))
+    corrector.remove(at(open.start()), at(open.end()))?
+    corrector.remove(close_begin, close_end)?
+    if !space_after_last_token(file, parens.location().end()) { corrector.insert_after(close_begin, close_end, " ")? }
+    let children = begin_children(parens)
+    if !children.is_empty() && unparenthesized_arguments(children[children.len() - 1]) is .Some((selector_end, first, last)) {
+        corrector.replace(at(selector_end), at(first), "(")?
+        corrector.insert_after(at(last), at(last), ")")?
     }
     .Ok(())
 }
 
 /// `processed_source.last_token_of(node).space_after?`.
-pub fn Checker.whitespace_after(self_: Checker, self__cx: CheckerCx, end: u64) -> bool needs { rn.tokens.lex.Lexer } {
-    let tokens = self__cx.file.tokens()
+priv fn space_after_last_token(file: rn.cops.FileContext, end: u64) -> bool needs { rn.tokens.lex.Lexer } {
+    let tokens = file.tokens()
     match tokens.last_index_of(end) {
         .Some(i) => tokens.space_after(tokens.sorted_at(i))
         .None => false
     }
 }
 
-/// `verified_by_reparse([condition])` (`oversized: :report`), on
-/// Parser's buffer source (UTF-8, LF): the correction is applied there
-/// and the scope fragment is cut by characters, with the delta taken
-/// against `raw_source.length`.
-pub fn Checker.verified_by_reparse(mut self_: Checker, self__cx: CheckerCx, p: prism.ParenthesesNode) -> bool needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
-    let file = self__cx.file
-    let source = file.source
-    if self_.buffer.is_none() {
-        self_.buffer = Option.Some(match source.buffer_source() {
-            .Some((b, m)) => (b, Option<Vec<u32>>.Some(move m))
-            .None => (source.raw.clone(), Option<Vec<u32>>.None)
-        })
-    }
-    // Filled before `buf` borrows from `self_`.
-    let _ = self_.file_comments(self__cx)
-    let .Some((buf, map)) = self_.buffer else { return false }
-    let map: Option<[u32]> = match map {
-        .Some(m) => .Some(m[..])
-        .None => .None
-    }
-    let binary = source.encoding().is_binary()
-    // `raw_source.length`: Parser's `reencode_string` forces the raw
-    // string to the magic comment's encoding in place, so it counts the
-    // buffer's characters plus the CRs of CRLFs.
-    let raw_len = char_count(buf, binary) + ({
-        let o27_: u64 = 0
-        for q28_ in rs.bytes.windows(source.raw, 2) {
-            let w = q28_
-            if !(w == b"\r\n") { continue }
-            o27_ += 1
-        }
-        o27_
-    })
-    let scope_ = (match self_.scope_ { .Some(x29_) => Option.Some(range(x29_)), .None => Option<(u64, u64)>.None })
-    let too_large = match scope_ {
-        .Some((b, e)) => char_count(buf[verified_by_reparse_pos(map, b)..verified_by_reparse_pos(map, e)], binary) > MAX_FRAGMENT
-        .None => raw_len > MAX_FRAGMENT
-    }
-    if too_large { return true }
-    let c = rn.corrector.Corrector.new(buf.len())
-    if self_.correct_parenthesized(self__cx, mut c, p, { x30_ => verified_by_reparse_pos(map, x30_) }).is_err() { return false }
-    let corrected = c.rewrite(buf)
-    match scope_ {
-        .Some((b, e)) => {
-            let (bb, be) = (verified_by_reparse_pos(map, b), verified_by_reparse_pos(map, e))
-            let delta = char_count(corrected, binary).to_i64() - raw_len.to_i64()
-            let bc = char_count(buf[..bb], binary)
-            let ec = std.num.max((char_count(buf[..be], binary).to_i64() + delta), 0).to_u64()
-            let from_ = byte_at_char(corrected, bc, binary)
-            let to = std.num.max(byte_at_char(corrected, ec, binary), from_)
-            let frag = corrected[from_..to]
-            // `partial_script`, as upstream's parsers: a top-level
-            // `yield` is no error.
-            let opts = prism.Options.default().encoding("UTF-8").encoding_locked(true).partial_script(true).build()
-            let parse = prism.parse_with_options(frag, opts)
-            if !parse.errors().is_empty() { return false }
-            let program = parse.node()
-            let .Some(program) = program.as_program_node() else { return false }
-            let stmts: Vec<prism.Node> = ({
-                let o32_: Vec<prism.Node> = []
-                for x31_ in program.statements().body().iter() { o32_.push(x31_) }
-                o32_
-            })
-            if stmts.len() != 1 { return false }
-            let original = fingerprint(self__cx.src, rs.opt.unwrap(self_.scope_), Option.Some(source), rs.opt.lend(self_.comments)[..])
-            fingerprint(frag, stmts[0], Option<view rn.source.SourceFile>.None, comment_ranges(parse)) == original
-        }
-        .None => {
-            // The magic comment makes Parser decode the UTF-8 text again.
-            let again = []
-            let text: [u8] = if source.encoding() != rn.source.encodings.Encoding.UTF_8 {
-                let sf = rn.source.SourceFile.from_bytes(source.path.clone(), corrected.clone())
-                if sf.encoding_error().is_some() { return false }
-                again = match sf.buffer_source() {
-                    .Some((b, _)) => b
-                    .None => sf.raw
-                }
-                again
-            } else { corrected }
-            let opts = prism.Options.default().partial_script(true).build()
-            let parse = prism.parse_with_options(text, opts)
-            if !parse.errors().is_empty() { return false }
-            let rewritten = fingerprint(text, parse.node(), Option<view rn.source.SourceFile>.None, comment_ranges(parse))
-            if self_.program.is_none() {
-                self_.program = Option<Vec<Entry>>.Some(fingerprint(self__cx.src, self__cx.file.parse.node(), Option.Some(source), rs.opt.lend(self_.comments)[..]))
-            }
-            self_.program == Option.Some(rewritten)
-        }
-    }
-}
-
-/// The file's comment ranges, computed once.
-pub fn Checker.file_comments(mut self_: Checker, self__cx: CheckerCx) -> view Vec<(u64, u64)> from { self_ } {
-    if self_.comments.is_none() { self_.comments = .Some(comment_ranges(self__cx.file.parse)) }
-    rs.opt.lend(self_.comments)
-}
-
-pub fn comment_ranges(parse: prism.Tree) -> Vec<(u64, u64)> {
-    let v: Vec<(u64, u64)> = ({
-        let o34_: Vec<(u64, u64)> = []
-        for c in parse.comments() {
-            let x33_ = ({
-                let l = c.location()
-                (l.start(), l.end())
-            })
-            o34_.push(x33_)
-        }
-        o34_
-    })
-    rs.seq.sort_unstable(mut v)
-    v
-}
-
 /// `node_args_need_parens?` for the condition's last child: the ranges
 /// `parenthesize_condition_arguments` edits (selector end, first argument
 /// begin, last argument end).
-pub fn node_args_need_parens(node: prism.Node) -> Option<(u64, u64, u64)> {
-    if node.as_defined_node() is .Some(d) {
-        if (match d.rparen_loc() { .Some(l) => l.as_slice() == b")", .None => false }) { return .None }
-        let (vb, ve) = range(d.value())
-        return .Some((d.keyword_loc().end(), vb, ve))
+priv fn unparenthesized_arguments(node: prism.Node) -> Option<(u64, u64, u64)> {
+    if node.as_defined_node() is .Some(defined) {
+        if defined.rparen_loc() is .Some(paren) && paren.as_slice() == b")" { return .None }
+        let (begin, end) = span(defined.value())
+        return .Some((defined.keyword_loc().end(), begin, end))
     }
-    let c = (match as_send(node) { .Some(t35_) => t35_, .None => return .None })
-    let args: Vec<(u64, u64)> = ((match c.arguments() { .Some(a) => Option<Vec<(u64, u64)>>.Some(({
-        let o37_: Vec<(u64, u64)> = []
-        for n in a.arguments().iter() {
-            let x36_ = range(n)
-            o37_.push(x36_)
-        }
-        o37_
-    })), .None => Option<Vec<(u64, u64)>>.None }) ?? [])
-    if c.block() is .Some(b) { args.push(range(b)) }
-    if args.is_empty() { return .None }
-    let parenthesized = (match c.closing_loc() { .Some(l) => l.as_slice() == b")", .None => false })
-    if parenthesized { return .None }
-    let op = (match c.call_operator_loc() { .Some(l) => Option.Some(l.as_slice()), .None => Option<[u8]>.None })
-    let dot = op == Option.Some(b".")
-    let safe_nav = op == Option.Some(b"&.")
-    let letter = (match rs.seq.first(c.name().as_slice()) { .Some(b) => rs.byte.is_ascii_alphabetic(b), .None => false })
-    if !(dot || safe_nav || letter) { return .None }
+    let call = as_send(node)?
+    let arguments: Vec<prism.Node> = []
+    if call.arguments() is .Some(list) { arguments = list.arguments().iter() }
+    if call.block() is .Some(block) { arguments.push(block) }
+    if arguments.is_empty() { return .None }
+    if call.closing_loc() is .Some(paren) && paren.as_slice() == b")" { return .None }
+    let dotted = if call.call_operator_loc() is .Some(dot) { dot.as_slice() == b"." || dot.as_slice() == b"&." } else { false }
+    let name = call.name().as_slice()
+    if !dotted && !(!name.is_empty() && rs.byte.is_ascii_alphabetic(name[0])) { return .None }
     // Upstream would raise on a call without a selector; no such call has
     // unparenthesized arguments.
-    let sel_end = (match c.message_loc() { .Some(t38_) => t38_, .None => return .None }).end()
-    .Some((sel_end, args[0].0, args[args.len() - 1].1))
+    let selector = call.message_loc()?
+    .Some((selector.end(), span(arguments[0]).0, span(arguments[arguments.len() - 1]).1))
 }
 
-/// `ReparsedEquivalence.MAX_VERIFICATION_FRAGMENT_SIZE`, in characters.
-pub const MAX_FRAGMENT: u64 = 64 * 1024
+/// What `verified_by_reparse` computes once per file.
+struct Reparse {
+    /// `Buffer#source`, when it differs from the raw source.
+    buffer: Vec<u8>
+    /// The raw offset of each buffer byte, when it differs.
+    offsets: Option<Vec<u32>>
+    /// `raw_source.length`.
+    raw_length: u64
+    comments: Vec<(u64, u64)>
+    /// The whole file's fingerprint, once computed.
+    program: Option<Vec<Entry>>
+}
+
+priv fn Reparse.new(file: rn.cops.FileContext) -> Reparse {
+    let source = file.source
+    let buffer: Vec<u8> = []
+    let offsets: Option<Vec<u32>> = .None
+    match source.buffer_source() {
+        .Some((text, map)) => {
+            buffer = move text
+            offsets = .Some(move map)
+        }
+        .None => { buffer = source.raw.clone() }
+    }
+    // Parser's `reencode_string` forces the raw string to the magic comment's
+    // encoding in place, so `raw_source.length` counts the buffer's characters
+    // plus the CRs of CRLFs.
+    let raw_length = char_count(buffer, source.encoding().is_binary())
+    for i in 1..source.raw.len() {
+        if source.raw[i - 1] == '\r' && source.raw[i] == '\n' { raw_length += 1 }
+    }
+    Reparse { buffer, offsets, raw_length, comments: comment_ranges(file.parse), program: .None }
+}
+
+/// Where a raw offset is in the buffer.
+priv fn Reparse.position(reparse: Reparse, raw: u64) -> u64 {
+    match reparse.offsets {
+        .Some(offsets) => std.slice.partition_point(offsets[..], { offset => offset.to_u64() < raw })
+        .None => raw
+    }
+}
+
+/// `verified_by_reparse([condition])` (`oversized: :report`), on Parser's
+/// buffer source (UTF-8, LF): the correction is applied there and the scope
+/// fragment is cut by characters, with the delta taken against
+/// `raw_source.length`.
+priv fn verified(mut cache: Option<Reparse>, file: rn.cops.FileContext, id: u32, parens: prism.ParenthesesNode) -> bool needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+    let .Some(reparse) = cache.take() else { return false }
+    let result = verify(mut reparse, file, id, parens)
+    cache = .Some(move reparse)
+    result
+}
+
+priv fn verify(mut reparse: Reparse, file: rn.cops.FileContext, id: u32, parens: prism.ParenthesesNode) -> bool needs { prism.C, rn.tokens.lex.Lexer, std.sys.Env } {
+    let source = file.source
+    let nodes = file.nodes()
+    let binary = source.encoding().is_binary()
+    // The innermost enclosing `def`/`class`/`module`/`sclass`.
+    let scope: Option<prism.Node> = .None
+    for ancestor in nodes.ancestors(id) {
+        let kind = nodes.kind(ancestor)
+        if kind == .DefNode || kind == .ClassNode || kind == .ModuleNode || kind == .SingletonClassNode {
+            scope = .Some(nodes.node(ancestor))
+            break
+        }
+    }
+    let fragment: (u64, u64) = (0, 0)
+    if scope is .Some(node) {
+        let (begin, end) = span(node)
+        fragment = (reparse.position(begin), reparse.position(end))
+        if char_count(reparse.buffer[fragment.0..fragment.1], binary) > MAX_FRAGMENT { return true }
+    } else if reparse.raw_length > MAX_FRAGMENT {
+        return true
+    }
+
+    let corrector = rn.corrector.Corrector.new(reparse.buffer.len())
+    if remove_parentheses(mut corrector, file, parens, { at => reparse.position(at) }).is_err() { return false }
+    let corrected = corrector.rewrite(reparse.buffer)
+
+    if scope is .Some(node) {
+        let delta = char_count(corrected, binary).to_i64() - reparse.raw_length.to_i64()
+        let first = char_count(reparse.buffer[..fragment.0], binary)
+        let last = std.num.max(char_count(reparse.buffer[..fragment.1], binary).to_i64() + delta, 0).to_u64()
+        let from = byte_at_char(corrected, first, binary)
+        let to = std.num.max(byte_at_char(corrected, last, binary), from)
+        let text = corrected[from..to]
+        // `partial_script`, as upstream's parsers: a top-level `yield` is no
+        // error.
+        let options = prism.Options.default().encoding("UTF-8").encoding_locked(true).partial_script(true).build()
+        let parse = prism.parse_with_options(text, options)
+        if !parse.errors().is_empty() { return false }
+        let .Some(program) = parse.node().as_program_node() else { return false }
+        let statements = program.statements().body()
+        if statements.len() != 1 { return false }
+        let .Some(only) = statements.first() else { return false }
+        return fingerprint(text, only, .None, comment_ranges(parse)) == fingerprint(source.raw, node, .Some(source), reparse.comments)
+    }
+
+    // The magic comment makes Parser decode the UTF-8 text again.
+    if source.encoding() != rn.source.encodings.Encoding.UTF_8 {
+        let reread = rn.source.SourceFile.from_bytes(source.path.clone(), corrected.clone())
+        if reread.encoding_error().is_some() { return false }
+        corrected = match reread.buffer_source() {
+            .Some((text, _)) => text
+            .None => reread.raw.clone()
+        }
+    }
+    let parse = prism.parse_with_options(corrected, prism.Options.default().partial_script(true).build())
+    if !parse.errors().is_empty() { return false }
+    let rewritten = fingerprint(corrected, parse.node(), .None, comment_ranges(parse))
+    if reparse.program.is_none() {
+        let original = fingerprint(source.raw, file.parse.node(), .Some(source), reparse.comments)
+        reparse.program = .Some(move original)
+    }
+    reparse.program == .Some(move rewritten)
+}
+
+/// The file's comment ranges, sorted.
+priv fn comment_ranges(parse: prism.Tree) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    for comment in parse.comments() {
+        let loc = comment.location()
+        ranges.push((loc.start(), loc.end()))
+    }
+    std.slice.sort_unstable(mut ranges[..])
+    move ranges
+}
 
 /// Characters in buffer text (UTF-8, or bytes for a binary source).
-pub fn char_count(s: [u8], binary: bool) -> u64 {
-    if binary { return s.len() }
-    ({
-        let o40_: u64 = 0
-        for q41_ in s {
-            let b = q41_
-            if !(b & 0xC0 != 0x80) { continue }
-            o40_ += 1
-        }
-        o40_
-    })
+priv fn char_count(text: [u8], binary: bool) -> u64 {
+    if binary { return text.len() }
+    let count: u64 = 0
+    for b in text {
+        if b & 0xC0 != 0x80 { count += 1 }
+    }
+    count
 }
 
 /// Byte offset of character `n` (clamped to the end).
-pub fn byte_at_char(s: [u8], n: u64, binary: bool) -> u64 {
-    if binary { return std.num.min(n, s.len()) }
+priv fn byte_at_char(text: [u8], n: u64, binary: bool) -> u64 {
+    if binary { return std.num.min(n, text.len()) }
     let seen: u64 = 0
-    let i42_: u64 = 0
-    for x43_ in s {
-        let (i, b) = (i42_, x43_)
-        i42_ += 1
-        if b & 0xC0 != 0x80 {
+    for i in 0..text.len() {
+        if text[i] & 0xC0 != 0x80 {
             if seen == n { return i }
             seen += 1
         }
     }
-    s.len()
+    text.len()
 }
 
 /// One node of a [`fingerprint`]: its kind, own text and child count.
 @derive(Eq)
-pub struct Entry {
+struct Entry {
     kind: u64
     text: Vec<u8>
     children: u32
 }
 
-/// A tree's structure in preorder, comparable across parses: each node's
-/// kind, the source text not covered by its children (whitespace and
-/// parentheses dropped) and its number of children. A `ParenthesesNode`
-/// holding exactly one statement is transparent, as `normalize_reparsed_ast`
-/// collapses a one-child `begin`. Comments (`comments`, sorted ranges) are
-/// left out of the text, as they are of Parser's tree; with `decode`, `src`
-/// is that file's raw bytes and the text is taken as Parser's buffer holds
-/// it (UTF-8).
-pub fn fingerprint(src: [u8], node: prism.Node, decode: Option<view rn.source.SourceFile>, comments: [(u64, u64)]) -> Vec<Entry> {
-    let (fp, fp_cx) = (Fingerprint { out: [], stack: [], frames: [], skip_statements: false }, FingerprintCx { src, decode, comments })
-    fp.visit(fp_cx, node)
-    fp.out
-}
-
-pub struct Frame {
-    idx: u64
+/// A node whose children are still being read.
+struct Frame {
+    /// Its entry.
+    entry: u64
+    /// The number after its last descendant.
+    until: u32
     begin: u64
     end: u64
     kids: Vec<(u64, u64)>
 }
 
-/// What [Fingerprint] reads but never changes.
-@derive(Copy)
-pub struct FingerprintCx {
-    src: [u8]
-    decode: Option<view rn.source.SourceFile>
-    comments: [(u64, u64)]
-}
-
-pub struct Fingerprint {
-    out: Vec<Entry>
-    /// Whether each entered node has a frame (is not transparent).
-    stack: Vec<bool>
-    frames: Vec<Frame>
-    skip_statements: bool
-}
-
-pub fn Fingerprint.enter(mut self_: Fingerprint, self__cx: FingerprintCx, node: prism.Node) {
-    let skip = std.mem.take(mut self_.skip_statements)
-    let transparent = if skip && node.as_statements_node().is_some() { true } else if node.as_parentheses_node() is .Some(p) && p.body() is .Some(body) && body.as_statements_node() is .Some(s) && s.body().len() == 1 {
-        self_.skip_statements = true
-        true
-    } else { false }
-    if transparent {
-        self_.stack.push(false)
-        return
-    }
-    let (begin, end) = range(node)
-    if self_.frames.len() > 0 {
-        let top = self_.frames.len() - 1
-        self_.frames[top].kids.push((begin, end))
-        let parent = self_.frames[top].idx
-        self_.out[parent].children += 1
-    }
-    self_.out.push(Entry { kind: node.kind().index(), text: [], children: 0 })
-    self_.frames.push(Frame { idx: self_.out.len() - 1, begin, end, kids: [] })
-    self_.stack.push(true)
-}
-
-pub fn Fingerprint.leave(mut self_: Fingerprint, self__cx: FingerprintCx) {
-    let .Some(true) = self_.stack.try_pop() else { return }
-    let .Some(f) = self_.frames.try_pop() else { return }
-    let first = rs.seq.partition_point(self__cx.comments, { p58_ =>
-        let (_, e) = p58_
-        e <= f.begin
-    })
-    rs.seq.extend(mut f.kids, ({
-        let o59_: Vec<(u64, u64)> = []
-        for q61_ in self__cx.comments[first..] {
-            let (b, _) = q61_
-            if !(b < f.end) { break }
-            let x60_ = q61_
-            o59_.push(x60_)
+/// A tree's structure in preorder, comparable across parses: each node's kind,
+/// the source text not covered by its children (whitespace and parentheses
+/// dropped) and its number of children. A `ParenthesesNode` holding exactly one
+/// statement is transparent, as `normalize_reparsed_ast` collapses a one-child
+/// `begin`. Comments (sorted ranges) are left out of the text, as they are of
+/// Parser's tree; with `decode`, `src` is that file's raw bytes and the text is
+/// taken as Parser's buffer holds it (UTF-8).
+priv fn fingerprint(src: [u8], root: prism.Node, decode: Option<view rn.source.SourceFile>, comments: [(u64, u64)]) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    let open: Vec<Frame> = []
+    // Set by a transparent parentheses node: its statements are too.
+    let skip_statements = false
+    for id in root.index()..root.end() {
+        let node = root.t.at(id)
+        if id != root.index() && !node.entered() { continue }
+        let inside_parentheses = skip_statements
+        skip_statements = false
+        if inside_parentheses && node.kind() == .StatementsNode { continue }
+        if node.as_parentheses_node() is .Some(parens) && parens.body() is .Some(body) && body.as_statements_node() is .Some(statements) && statements.body().len() == 1 {
+            skip_statements = true
+            continue
         }
-        o59_
-    }))
-    rs.seq.sort_unstable(mut f.kids)
+        while !open.is_empty() && id >= open[open.len() - 1].until {
+            if open.try_pop() is .Some(frame) { close(move frame, src, decode, comments, mut entries) }
+        }
+        let (begin, end) = span(node)
+        if !open.is_empty() {
+            let top = open.len() - 1
+            open[top].kids.push((begin, end))
+            entries[open[top].entry].children += 1
+        }
+        open.push(Frame { entry: entries.len(), until: node.end(), begin, end, kids: [] })
+        entries.push(Entry { kind: node.kind().index(), text: [], children: 0 })
+    }
+    while open.try_pop() is .Some(frame) { close(move frame, src, decode, comments, mut entries) }
+    move entries
+}
+
+/// Gives the frame's entry its own text.
+priv fn close(move frame: Frame, src: [u8], decode: Option<view rn.source.SourceFile>, comments: [(u64, u64)], mut entries: Vec<Entry>) {
+    let kids = frame.kids.clone()
+    let first = std.slice.partition_point(comments, { comment => comment.1 <= frame.begin })
+    for i in first..comments.len() {
+        if comments[i].0 >= frame.end { break }
+        kids.push(comments[i])
+    }
+    std.slice.sort_unstable(mut kids[..])
     let text: Vec<u8> = []
-    let pos = f.begin
-    let (src, decode) = (self__cx.src, self__cx.decode)
-    for (kb, ke) in f.kids {
-        let kb = std.num.max(pos, std.num.min(kb, f.end))
-        if kb > pos { leave_push(decode, src, mut text, pos, kb) }
-        pos = std.num.max(pos, std.num.min(ke, f.end))
+    let pos = frame.begin
+    for (kid_begin, kid_end) in kids {
+        let gap_end = std.num.max(pos, std.num.min(kid_begin, frame.end))
+        if gap_end > pos { own_text(src, decode, pos, gap_end, mut text) }
+        pos = std.num.max(pos, std.num.min(kid_end, frame.end))
     }
-    if f.end > pos { leave_push(decode, src, mut text, pos, f.end) }
-    self_.out[f.idx].text = text
+    if frame.end > pos { own_text(src, decode, pos, frame.end, mut text) }
+    entries[frame.entry].text = move text
 }
 
-/// Visits a node, with the enter and leave hooks.
-pub fn Fingerprint.visit(mut self_: Fingerprint, self__cx: FingerprintCx, node: prism.Node) {
-    if node.is_leaf() { self_.visit_leaf_node_enter(self__cx, node) } else { self_.visit_branch_node_enter(self__cx, node) }
-    self_.visit_direct(self__cx, node)
-    if node.is_leaf() { self_.visit_leaf_node_leave(self__cx) } else { self_.visit_branch_node_leave(self__cx) }
-}
-
-pub fn Fingerprint.visit_direct(mut self_: Fingerprint, self__cx: FingerprintCx, node: prism.Node) {
-    match node.kind() {
-
-        _ => self_.visit_below(self__cx, node)
-    }
-}
-
-pub fn Fingerprint.visit_below(mut self_: Fingerprint, self__cx: FingerprintCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn Fingerprint.visit_branch_node_enter(mut self_: Fingerprint, self__cx: FingerprintCx, node: prism.Node) { self_.enter(self__cx, node) }
-
-pub fn Fingerprint.visit_branch_node_leave(mut self_: Fingerprint, self__cx: FingerprintCx) { self_.leave(self__cx) }
-
-pub fn Fingerprint.visit_leaf_node_enter(mut self_: Fingerprint, self__cx: FingerprintCx, node: prism.Node) { self_.enter(self__cx, node) }
-
-pub fn Fingerprint.visit_leaf_node_leave(mut self_: Fingerprint, self__cx: FingerprintCx) { self_.leave(self__cx) }
-
-pub fn verified_by_reparse_pos(map: Option<[u32]>, r: u64) -> u64 {
-    match map {
-        .None => r
-        .Some(m) => rs.seq.partition_point(m, { x => (x.to_u64()) < r })
-    }
-}
-
-pub fn leave_push(decode: Option<view rn.source.SourceFile>, src: [u8], mut text: Vec<u8>, from_: u64, to: u64) {
+priv fn own_text(src: [u8], decode: Option<view rn.source.SourceFile>, begin: u64, end: u64, mut text: Vec<u8>) {
+    let .Some(file) = decode else { return significant(src[begin..end], mut text) }
     let decoded: Vec<u8> = []
-    let bytes = match decode {
-        .Some(sf) => {
-            sf.buffer_bytes(from_, to, mut decoded)
-            decoded[..]
-        }
-        .None => src[from_..to]
+    file.buffer_bytes(begin, end, mut decoded)
+    significant(decoded, mut text)
+}
+
+/// Appends the bytes that are not whitespace or parentheses.
+priv fn significant(bytes: [u8], mut text: Vec<u8>) {
+    for b in bytes {
+        if !rn.cops.util.is_space(b) && b != '(' && b != ')' { text.push(b) }
     }
-    rs.bytes.extend(mut text, ({
-        let o62_: Vec<u8> = []
-        for q64_ in bytes {
-            let b = q64_
-            if !(({
-                !match b {
-                    ' ' | '\t' | '\r' | '\n' | 0x0b | 0x0c | '(' | ')' => true
-                    _ => false
-                }
-            })) { continue }
-            let x63_ = q64_
-            o62_.push(x63_)
-        }
-        o62_
-    }))
 }

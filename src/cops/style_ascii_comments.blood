@@ -2,94 +2,55 @@ namespace rn.cops.style_ascii_comments
 
 pub const COP_NAME: str = "Style/AsciiComments"
 
-pub const MSG: str = "Use only ascii symbols in comments."
-
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleAsciiComments), notes: "0 diffs: spec corpus, 5 repos own and default config, full spec-suite difftest, AllowedChars variants (multi-char, nil, non-string), binary/EUC-JP/Shift_JIS/CRLF sources, =begin and __END__; no autocorrect" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct AsciiComments {
+const MSG: str = "Use only ascii symbols in comments."
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allowed: Vec<u32> = match options.get("AllowedChars") {
+        .None | .Some(.Nil) | .Some(.Bool(false)) => []
+        .Some(.Array(items)) => single_characters(items)
+        .Some(other) => return .Err("AllowedChars ${rs.debug_value(other)} is not an array (Array#- raises)")
+    }
+    .Ok(.StyleAsciiComments(Box.new(Configured { allowed })))
 }
 
-pub fn AsciiComments.name(self_: AsciiComments) -> str from {} { COP_NAME }
-
-pub fn AsciiComments.configure(self_: AsciiComments, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // `cop_config['AllowedChars'] || []`
-    let allowed: Vec<str> = match cop_config.get("AllowedChars") {
-        .None | .Some(rn.config.value.Value.Nil) | .Some(rn.config.value.Value.Bool(false)) => Vec.new()
-        .Some(rn.config.value.Value.Array(items)) => ({
-            let o1_: Vec<str> = []
-            for v in items {
-                let .Some(x0_) = match v {
-                    rn.config.value.Value.Str(s) => Option.Some(s.clone())
-                    _ => Option<str>.None
-                } else { continue }
-                o1_.push(x0_)
-            }
-            o1_
-        })
-        .Some(other) => {
-            return .Err("AllowedChars ${rs.debug_value(other)} is not an array (Array#- raises)")
-        }
+/// The code points of the one-character strings: a longer one never equals a
+/// character.
+priv fn single_characters(items: [rn.config.value.Value]) -> Vec<u32> {
+    let characters: Vec<u32> = []
+    for item in items {
+        let .Some(string) = item.as_str() else { continue }
+        let points = [c + 0u32 for c in string.chars()]
+        if points.len() == 1 { characters.push(points[0]) }
     }
-    .Ok(rn.cops.ConfiguredCop.StyleAsciiComments(Box.new(Configured { allowed })))
+    move characters
 }
 
 pub struct Configured {
-    allowed: Vec<str>
+    allowed: Vec<u32>
 }
 
-pub fn Configured.allowed(self_: Configured, c: u32) -> bool {
-    let s = rs.char.encode_utf8(c)
-    self_.allowed.any({ a => a == s })
-}
-
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let src = file.source
-    let idx = src.line_index()
-    let binary = src.encoding().is_binary()
-    let offenses: Vec<rn.offense.Offense> = Vec.new()
-    for c in file.parse.comments() {
-        let loc = c.location()
-        let (b, e) = (loc.start(), loc.end())
-        let raw = src.raw[b..e]
-        if rs.bytes.is_ascii(raw) { continue }
-        // (character index of the first non-ASCII run, its length)
-        let run = if binary {
-            // Every byte is a character; a CR of a CRLF is not one.
-            let chars: Vec<u8> = []
-            for i in 0..raw.len() {
-                if !(raw[i] == '\r' && i + 1 < raw.len() && raw[i + 1] == '\n') { chars.push(raw[i]) }
-            }
-            first_run(chars, { ch => ch >= 0x80 })
-        } else {
-            let text = src.text(b, e)
-            if rs.text.is_ascii(text) { continue }
-            let chars = rs.text.chars(text)
-            if !chars.any({ ch => !rs.char.is_ascii(ch) && !self_.allowed(ch) }) { continue }
-            first_run(chars, { ch => !rs.char.is_ascii(ch) })
-        }
-        let .Some((start, len)) = run else { continue }
-        let begin_pos = idx.char_offset(b) + start
-        offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin: rn.cops.util.byte_at_char(src, begin_pos), end: rn.cops.util.byte_at_char(src, begin_pos + len), ..rn.offense.Offense.default() })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let source = file.source
+    let offenses: Vec<rn.offense.Offense> = []
+    for comment in file.parse.comments() {
+        let (from, to) = (comment.location().start(), comment.location().end())
+        let begin = std.bytes.find_non_ascii(source.raw, from, to)
+        if begin >= to || cop.allows(source, from, to) { continue }
+        let end = begin
+        while end < to && source.raw[end] >= 0x80u8 { end += source.char_len_at(source.raw, end) }
+        offenses.push(rn.offense.Offense.new(COP_NAME, MSG.clone(), begin, end))
     }
-    offenses
+    move offenses
 }
 
-/// The character index and length of the first run of characters matching
-/// `non_ascii` (`match(/[^[:ascii:]]+/)`).
-pub fn first_run<T: std.Copy>(chars: [T], non_ascii: T -> bool) -> Option<(u64, u64)> {
-    let start = Option<u64>.None
-    let len: u64 = 0
-    let i12_: u64 = 0
-    for x13_ in chars {
-        let (i, ch) = (i12_, x13_)
-        i12_ += 1
-        if non_ascii(ch) {
-            if start.is_none() { start = Option.Some(i) }
-            len += 1
-        } else if start.is_some() { break }
+/// Whether every non-ASCII character of the comment is an allowed one. A
+/// binary source's bytes never are.
+priv fn Configured.allows(cop: Configured, source: rn.source.SourceFile, from: u64, to: u64) -> bool {
+    if source.encoding().is_binary() { return false }
+    for c in source.text(from, to).chars() {
+        if c >= 0x80 && !cop.allowed.contains(c + 0u32) { return false }
     }
-    (match start { .Some(s) => Option.Some((s, len)), .None => Option<(u64, u64)>.None })
+    true
 }

@@ -2,443 +2,238 @@ namespace rn.cops.layout_block_end_newline
 
 pub const COP_NAME: str = "Layout/BlockEndNewline"
 
-/// This cop's entry ([`Cop`]).
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutBlockEndNewline), notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g02, 27 offenses), all 10 corpus variants (54), rubocop spec suite (67; -a/-A on a 506-file mini corpus, 94), edge cases (32 files + 2 binary, 224-231 offenses per config) at TargetRubyVersion 2.7/3.3/3.4 and ParserEngine parser_prism on 3.3 (do/brace/lambda/super/zsuper, &., numblock/itblock, empty and `;` bodies incl. upstream NoMethodError, rescue/else/ensure with then/`;`/line continuations, heredoc arguments incl. nested blocks and comments, CRLF, Latin-1, Shift_JIS, binary); other ParserEngine values go to the bridge" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutBlockEndNewline), notes: "0 diffs incl. -a/-A corrections: spec corpus (g01-g02, 27 offenses), all 10 corpus variants (54), rubocop spec suite (67; -a/-A on a 506-file mini corpus, 94), edge cases (32 files + 2 binary, 224-231 offenses per config) at TargetRubyVersion 2.7/3.3/3.4 and ParserEngine parser_prism on 3.3 (do/brace/lambda/super/zsuper, &., numblock/itblock, empty and `;` bodies incl. upstream NoMethodError, rescue/else/ensure with then/`;`/line continuations, heredoc arguments incl. nested blocks and comments, CRLF, Latin-1, Shift_JIS, binary); other ParserEngine values go to the bridge" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct BlockEndNewline {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    match config.parser_engine() {
+        "parser_prism" => .Ok(.LayoutBlockEndNewline(Box.new(Configured { prism: true })))
+        "parser_whitequark" => .Ok(.LayoutBlockEndNewline(Box.new(Configured { prism: false })))
+        _ => .Err("unsupported ParserEngine")
+    }
 }
 
-/// The cop with its configuration read.
 @derive(Copy)
-pub struct Settings {
-    /// `ParserEngine: parser_prism` (else `parser_whitequark`).
+pub struct Configured {
+    /// `ParserEngine: parser_prism`, not `parser_whitequark`.
     prism: bool
 }
 
-pub fn BlockEndNewline.name(self_: BlockEndNewline) -> str from {} { COP_NAME }
-
-pub fn BlockEndNewline.configure(self_: BlockEndNewline, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let prism = match config.parser_engine() {
-        "parser_prism" => true
-        "parser_whitequark" => false
-        _ => return .Err("unsupported ParserEngine")
-    }
-    .Ok(rn.cops.ConfiguredCop.LayoutBlockEndNewlineSettings(Box.new(Settings { prism })))
-}
-
-pub fn BlockEndNewline.native_autocorrect(self_: BlockEndNewline) -> bool { true }
-
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    let (w, w_cx) = (Walker { prism: self_.prism, offenses: [] }, WalkerCx { file })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
     let nodes = file.nodes()
-    let kinds = [prism.Kind.CallNode, prism.Kind.SuperNode, prism.Kind.ForwardingSuperNode, prism.Kind.LambdaNode]
-    for id in nodes.ids_of_any(kinds) {
-        // The old walk looked at nodes in `visit_branch_node_enter`.
-        if nodes.entered(id) {
-            let _ = with_block(nodes.node(id), { blk => w.on_block(w_cx, blk) })
-        }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .SuperNode, .ForwardingSuperNode, .LambdaNode]) {
+        if block_of(nodes.node(id)) is .Some(block) && cop.check(block, file) is .Some(offense) { offenses.push(move offense) }
     }
-    w.offenses
+    move offenses
 }
 
-/// Parser's block flavour: `children.compact.last` is the body for a
-/// `numblock`/`itblock`, which always has one.
-@derive(Copy, Eq)
-pub enum Kind {
-    Block
-    Numbered
-}
-
-/// What a Parser block's descendants are reached through besides its
-/// parameters and body.
-pub enum Head {
-    Call(prism.CallNode)
-    Super(prism.SuperNode)
-    None
-}
-
-/// One Parser block.
-pub struct Blk {
-    /// Start of the block's expression (its `send`'s).
-    start: u64
-    /// `loc.begin`: `{` or `do`.
-    open: u64
-    /// `loc.end`: `}` or `end`.
-    close: (u64, u64)
-    params: Option<prism.Node>
-    body: Option<prism.Node>
-    kind: Kind
-    head: Head
-}
-
-pub fn kind_of(params: Option<prism.Node>) -> Kind {
-    match params {
-        .Some(p) if p.as_numbered_parameters_node().is_some() => Kind.Numbered
-        .Some(p) if p.as_it_parameters_node().is_some() => Kind.Numbered
-        _ => Kind.Block
-    }
-}
-
-pub fn span(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }
-
-/// Calls `f` with the Parser block a node is (if any).
-pub fn with_block<R>(node: prism.Node, f: (Blk) -> R) -> Option<R> {
-    if node.as_call_node() is .Some(call) {
-        let b = (match (match call.block() { .Some(t1_) => t1_, .None => return .None }).as_block_node() { .Some(t0_) => t0_, .None => return .None })
-        let params = b.parameters()
-        let blk = Blk { start: call.location().start(), open: b.opening_loc().start(), close: span(b.closing_loc()), kind: kind_of(params), params, body: b.body(), head: Head.Call(call) }
-        return .Some(f(blk))
-    }
-    if node.as_super_node() is .Some(sup) {
-        let b = (match (match sup.block() { .Some(t3_) => t3_, .None => return .None }).as_block_node() { .Some(t2_) => t2_, .None => return .None })
-        let params = b.parameters()
-        let blk = Blk { start: sup.location().start(), open: b.opening_loc().start(), close: span(b.closing_loc()), kind: kind_of(params), params, body: b.body(), head: Head.Super(sup) }
-        return .Some(f(blk))
-    }
-    if node.as_forwarding_super_node() is .Some(sup) {
-        let b = (match sup.block() { .Some(t4_) => t4_, .None => return .None })
-        let params = b.parameters()
-        let blk = Blk { start: sup.location().start(), open: b.opening_loc().start(), close: span(b.closing_loc()), kind: kind_of(params), params, body: b.body(), head: Head.None }
-        return .Some(f(blk))
-    }
-    if node.as_lambda_node() is .Some(l) {
-        let params = l.parameters()
-        let blk = Blk { start: l.location().start(), open: l.opening_loc().start(), close: span(l.closing_loc()), kind: kind_of(params), params, body: l.body(), head: Head.None }
-        return .Some(f(blk))
-    }
-    .None
-}
-
-/// What [Walker] reads but never changes.
+/// A Parser `block`, `numblock` or `itblock`.
 @derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
+pub struct Block {
+    /// The call, `super` or lambda with the block.
+    node: prism.Node
+    /// The start of its `{` or `do`.
+    opening: u64
+    /// Its `}` or `end`.
+    closing: prism.Location
+    parameters: Option<prism.Node>
+    body: Option<prism.Node>
 }
 
-pub struct Walker {
-    prism: bool
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn Walker.src(self_: Walker, self__cx: WalkerCx) -> [u8] { self__cx.file.source.raw }
-
-pub fn Walker.line(self_: Walker, self__cx: WalkerCx, byte: u64) -> u64 { rn.cops.util.line0(self__cx.file.source, byte) }
-
-pub fn Walker.on_block(mut self_: Walker, self__cx: WalkerCx, blk: Blk) needs { rn.cops.Report } {
-    if self_.line(self__cx, blk.open) == self_.line(self__cx, blk.close.0) { return }
-    if rn.cops.util.begins_its_line(self__cx.file.source, blk.close.0) { return }
-    let .Some(from_) = self_.last_child_end(self__cx, blk) else {
-        self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(self_.line(self__cx, blk.start) + 1), column: Option.Some(rn.cops.util.column(self__cx.file.source, blk.start)), class: "NoMethodError", message: "undefined method `end' for nil" })
-        return
-    }
-    let text = lstrip(self_.src(self__cx)[from_..blk.close.1])
-    if text.starts_with(b";") { return }
-    let message = "Expression at ${self_.line(self__cx, blk.close.0) + 1}, ${rn.cops.util.column(self__cx.file.source, blk.close.0) + 1} should be on its own line."
-    let o = rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, blk.close.0, blk.close.1, Option<Vec<rn.offense.Edit>>.None)
-    if !self_.overlaps_inner_heredoc_correction(self__cx, blk) {
-        o.correctable = true
-        if self_.heredoc_argument_after_block_end(self__cx, blk) is .Some(heredoc_end) {
-            let code_end = self_.code_end_pos(self__cx, from_, blk.close.1)
-            let raw = self_.src(self__cx)[from_..code_end]
-            let begin = from_ + (raw.len() - lstrip(raw).len())
-            let end = begin + strip(raw).len()
-            let c = rn.corrector.Corrector.new(self_.src(self__cx).len())
-            let insert = b"\n".to_vec()
-            self__cx.file.source.buffer_bytes(begin, end, mut insert)
-            let ok = c.remove(from_, code_end).is_ok() && c.insert_after(heredoc_end, heredoc_end, insert).is_ok()
-            if ok { o.corrector = Option.Some(move c) } else { o.correctable = false }
-        } else {
-            let rep = b"\n".to_vec()
-            self__cx.file.source.buffer_bytes(blk.close.1 - text.len(), blk.close.1, mut rep)
-            o.edits = [(rn.offense.Edit { begin: from_, end: blk.close.1, replacement: rep, replacement_json: Option<rn.offense.ReplacementJson>.None })]
+pub fn block_of(node: prism.Node) -> Option<Block> {
+    match node.kind() {
+        .CallNode => .Some(literal(node, node.as_call_node()?.block()?.as_block_node()?))
+        .SuperNode => .Some(literal(node, node.as_super_node()?.block()?.as_block_node()?))
+        .ForwardingSuperNode => .Some(literal(node, node.as_forwarding_super_node()?.block()?))
+        .LambdaNode => {
+            let lambda = node.as_lambda_node()?
+            .Some(Block { node, opening: lambda.opening_loc().start(), closing: lambda.closing_loc(), parameters: lambda.parameters(), body: lambda.body() })
         }
+        _ => .None
     }
-    self_.offenses.push(move o)
 }
 
-/// End of `node.children.compact.last`'s expression; `None` for an
-/// `args` without one.
-pub fn Walker.last_child_end(self_: Walker, self__cx: WalkerCx, blk: Blk) -> Option<u64> {
-    if blk.body is .Some(body) { return .Some(self_.body_end(self__cx, body)) }
-    if blk.kind == Kind.Numbered {
-        // Unreachable: a numbered/`it` block has a body.
+priv fn literal(node: prism.Node, block: prism.BlockNode) -> Block {
+    Block { node, opening: block.opening_loc().start(), closing: block.closing_loc(), parameters: block.parameters(), body: block.body() }
+}
+
+priv fn Configured.check(cop: Configured, block: Block, file: rn.cops.FileContext) -> Option<rn.offense.Offense> needs { rn.cops.Report } {
+    let source = file.source
+    if !ends_mid_line(block, source) { return .None }
+    let index = source.line_index()
+    let closing = block.closing
+    let .Some(code_end) = cop.last_child_end(block, source.raw) else {
+        let (line, column) = index.line_col(block.node.location().start())
+        file.cop_error(rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class: "NoMethodError", message: "undefined method `end' for nil" })
         return .None
     }
-    (match blk.params { .Some(p) => Option.Some(p.location().end()), .None => Option<u64>.None })
+    let rest = rn.cops.layout_empty_lines.text.lstrip(source.raw[code_end..closing.end()])
+    if rest.starts_with(b";") { return .None }
+
+    let (line, column) = index.line_col(closing.start())
+    let offense = rn.offense.Offense.new(COP_NAME, "Expression at ${line}, ${column + 1} should be on its own line.", closing.start(), closing.end())
+    if overlaps_inner_heredoc_correction(block, source) { return .Some(move offense) }
+    if heredoc_after(block, source.raw) is .Some(at) { return .Some((move offense).corrected_with(move_past(at, code_end, closing.end(), file))) }
+    let text = b"\n".to_vec()
+    source.buffer_bytes(closing.end() - rest.len(), closing.end(), mut text)
+    .Some((move offense).corrected_by([rn.offense.Edit.replace(code_end, closing.end(), move text)]))
 }
 
-/// End of a block body's Parser expression.
-pub fn Walker.body_end(self_: Walker, self__cx: WalkerCx, body: prism.Node) -> u64 {
-    let .Some(b) = (match body.as_begin_node() { .Some(x5_) if (match x5_ { b => b.begin_keyword_loc().is_none() }) => Option.Some(x5_), _ => Option<prism.BeginNode>.None }) else { return body.location().end() }
-    if b.ensure_clause() is .Some(e) {
-        return match e.statements() {
-            .Some(s) => s.location().end()
-            .None => e.ensure_keyword_loc().end()
-        }
-    }
-    if b.else_clause() is .Some(e) {
-        return match e.statements() {
-            .Some(s) => s.location().end()
-            .None => e.else_keyword_loc().end()
-        }
-    }
-    if b.rescue_clause() is .Some(r) {
-        let r = r
-        while r.subsequent() is .Some(n) { r = n }
-        return self_.resbody_end(self__cx, r, b)
-    }
-    body.location().end()
+/// Whether a block over several lines has its end after something else on a line.
+priv fn ends_mid_line(block: Block, source: rn.source.SourceFile) -> bool {
+    rn.cops.layout_empty_lines.text.is_multiline(source.raw, block.opening, block.closing.start()) && !rn.cops.util.begins_its_line(source, block.closing.start())
 }
 
-/// `rescue_body_map`'s end for the last `resbody`.
-pub fn Walker.resbody_end(self_: Walker, self__cx: WalkerCx, r: prism.RescueNode, b: prism.BeginNode) -> u64 {
-    if r.statements() is .Some(s) { return s.location().end() }
-    let header = match (r.reference(), ({
-        let o7_: Option<prism.Node> = .None
-        for x6_ in r.exceptions().iter() { o7_ = .Some(x6_) }
-        o7_
-    })) {
-        (.Some(v), _) => v.location().end()
-        (.None, .Some(e)) => e.location().end()
-        (.None, .None) => r.keyword_loc().end()
+/// The end of `node.children.compact.last`; `.None` for `args` without a place
+/// in the source.
+priv fn Configured.last_child_end(cop: Configured, block: Block, source: [u8]) -> Option<u64> {
+    let .Some(body) = block.body else { return .Some(block.parameters?.location().end()) }
+    let .Some(clauses) = body.as_begin_node() else { return .Some(body.location().end()) }
+    if clauses.begin_keyword_loc().is_some() { return .Some(body.location().end()) }
+    if clauses.ensure_clause() is .Some(ensure) { return .Some(clause_end(ensure.statements(), ensure.ensure_keyword_loc())) }
+    if clauses.else_clause() is .Some(clause) { return .Some(clause_end(clause.statements(), clause.else_keyword_loc())) }
+    let rescue = clauses.rescue_clause()?
+    while rescue.subsequent() is .Some(next) { rescue = next }
+    .Some(cop.resbody_end(rescue, source))
+}
+
+priv fn clause_end(statements: Option<prism.StatementsNode>, keyword: prism.Location) -> u64 {
+    match statements {
+        .Some(body) => body.location().end()
+        .None => keyword.end()
     }
-    let src = self_.src(self__cx)
-    if self_.prism {
-        // `srange_semicolon(find_start_offset, find_end_offset)`.
-        let find_end = std.num.min(((match (match (match b.else_clause() { .Some(e) => Option.Some(e.location().start()), .None => Option<u64>.None }) { .Some(x9_) => Option.Some(x9_), .None => (match b.ensure_clause() { .Some(e) => Option.Some(e.location().start()), .None => Option<u64>.None }) }) { .Some(x8_) => Option.Some(x8_), .None => (match b.end_keyword_loc() { .Some(l) => Option.Some(l.start()), .None => Option<u64>.None }) }) ?? header + 1), src.len())
-        let i = header
-        while i < find_end && rn.cops.util.is_space(src[i]) { i += 1 }
-        if i < find_end && src[i] == ';' { return i + 1 }
-        header
-    } else {
-        // The `then` rule's token: `kTHEN`, or a `;` term.
-        if r.then_keyword_loc() is .Some(t) && t.as_slice() == b"then" { return t.end() }
-        // The lexer skips blanks and escaped line breaks (`\` before
-        // `\n` or `\r\n`).
-        let i = header
-        while i < src.len() {
-            match src[i] {
-                ' ' | '\t' | 0x0b | 0x0c | '\r' => { i += 1 }
-                '\\' if rs.seq.get(src, i + 1) == Option.Some('\n') => { i += 2 }
-                '\\' if src[i + 1..].starts_with(b"\r\n") => { i += 3 }
-                _ => break
+}
+
+/// The end of a block's last `resbody`, which without a body takes in a `then`
+/// or `;` after its header.
+priv fn Configured.resbody_end(cop: Configured, rescue: prism.RescueNode, source: [u8]) -> u64 {
+    if rescue.statements() is .Some(body) { return body.location().end() }
+    let end = rescue.keyword_loc().end()
+    if rescue.exceptions().last() is .Some(exception) { end = exception.location().end() }
+    if rescue.reference() is .Some(variable) { end = variable.location().end() }
+    if !cop.prism && rescue.then_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"then" { return keyword.end() }
+    let i = if cop.prism { skip_space(source, end) } else { skip_to_token(source, end) }
+    if i < source.len() && source[i] == ';' { i + 1 } else { end }
+}
+
+/// `srange_semicolon` looks past any space.
+priv fn skip_space(source: [u8], from: u64) -> u64 {
+    let i = from
+    while i < source.len() && rn.cops.util.is_space(source[i]) { i += 1 }
+    i
+}
+
+/// Parser's lexer skips blanks and escaped line breaks.
+priv fn skip_to_token(source: [u8], from: u64) -> u64 {
+    let i = from
+    while i < source.len() {
+        if source[i] != '\n' && rn.cops.util.is_space(source[i]) {
+            i += 1
+        } else if source[i..].starts_with(b"\\\n") {
+            i += 2
+        } else if source[i..].starts_with(b"\\\r\n") {
+            i += 3
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// `overlaps_inner_heredoc_correction?`
+priv fn overlaps_inner_heredoc_correction(block: Block, source: rn.source.SourceFile) -> bool {
+    let close = block.closing.start()
+    for id in (block.node.index() + 1)..block.node.end() {
+        let .Some(inner) = block_of(block.node.t.at(id)) else { continue }
+        let end = inner.closing.start()
+        if rn.cops.layout_empty_lines.text.is_multiline(source.raw, std.num.min(end, close), std.num.max(end, close)) { continue }
+        if ends_mid_line(inner, source) && heredoc_after(inner, source.raw).is_some() { return true }
+    }
+    false
+}
+
+/// `heredoc_argument_after_block_end`: the end of the last heredoc of the call
+/// that is the block's body, if that comes after the block's own end.
+priv fn heredoc_after(block: Block, source: [u8]) -> Option<u64> {
+    let statements = block.body?.as_statements_node()?.body()
+    if statements.len() != 1 { return .None }
+    let (begin, end) = last_heredoc_argument(statements.at(0), source)?
+    if begin > block.closing.start() { .Some(end) } else { .None }
+}
+
+/// `last_heredoc_argument`: the `heredoc_end` of the last `str` heredoc among
+/// a `send`'s arguments, or else its receiver's.
+priv fn last_heredoc_argument(node: prism.Node, source: [u8]) -> Option<(u64, u64)> {
+    let call = node.as_call_node()?
+    if rn.shapes.literal_block(call).is_some() { return .None }
+    if call.arguments() is .Some(arguments) {
+        let list = arguments.arguments()
+        for i in 0..list.len() {
+            let argument = list.at(list.len() - 1 - i)
+            if is_str_heredoc(argument, source) && rn.cops.layout_heredoc_indentation.heredoc.heredoc(argument) is .Some((_, closing)) {
+                return .Some(rn.cops.layout_heredoc_indentation.heredoc.terminator(closing))
             }
         }
-        if i < src.len() && src[i] == ';' { return i + 1 }
-        header
     }
+    last_heredoc_argument(call.receiver()?, source)
 }
 
-/// `overlaps_inner_heredoc_correction?`.
-pub fn Walker.overlaps_inner_heredoc_correction(self_: Walker, self__cx: WalkerCx, blk: Blk) -> bool {
-    let (f, f_cx) = (Finder { close_line: self_.line(self__cx, blk.close.0), found: false }, FinderCx { w: self_, w_cx: self__cx })
-    match blk.head {
-        Head.Call(c) => {
-            if c.receiver() is .Some(r) { f.visit(f_cx, r) }
-            if c.arguments() is .Some(a) { f.visit(f_cx, a.as_node()) }
-        }
-        Head.Super(s) => { if s.arguments() is .Some(a) { f.visit(f_cx, a.as_node()) } }
-        Head.None => {}
-    }
-    if blk.params is .Some(p) { f.visit(f_cx, p) }
-    if blk.body is .Some(b) { f.visit(f_cx, b) }
-    f.found
-}
-
-/// `heredoc_correction?`.
-pub fn Walker.heredoc_correction(self_: Walker, self__cx: WalkerCx, blk: Blk) -> bool {
-    if self_.line(self__cx, blk.open) == self_.line(self__cx, blk.close.0) { return false }
-    if rn.cops.util.begins_its_line(self__cx.file.source, blk.close.0) { return false }
-    self_.heredoc_argument_after_block_end(self__cx, blk).is_some()
-}
-
-/// `heredoc_argument_after_block_end`: the end of the heredoc's
-/// `heredoc_end` (the insertion point), when it starts after the
-/// block's closing.
-pub fn Walker.heredoc_argument_after_block_end(self_: Walker, self__cx: WalkerCx, blk: Blk) -> Option<u64> {
-    let body = (match blk.body { .Some(t10_) => t10_, .None => return .None })
-    // A Parser `begin` (several statements) or `rescue`/`ensure` is no
-    // call.
-    let stmts = (match body.as_statements_node() { .Some(t11_) => t11_, .None => return .None })
-    let list = stmts.body()
-    if list.len() != 1 { return .None }
-    let node = (match list.first() { .Some(t12_) => t12_, .None => return .None })
-    let (begin, end) = (match self_.last_heredoc_argument(self__cx, node) { .Some(t13_) => t13_, .None => return .None })
-    (if (begin > blk.close.0) { Option.Some(end) } else { Option<u64>.None })
-}
-
-/// `last_heredoc_argument`: the `heredoc_end` of the last Parser `str`
-/// heredoc among a `send`'s arguments, else its receiver's.
-pub fn Walker.last_heredoc_argument(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<(u64, u64)> {
-    let call = (match node.as_call_node() { .Some(t14_) => t14_, .None => return .None })
-    if (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false }) { return .None }
-    if call.arguments() is .Some(args) {
-        let args: Vec<prism.Node> = ({
-            let o16_: Vec<prism.Node> = []
-            for x15_ in args.arguments().iter() { o16_.push(x15_) }
-            o16_
-        })
-        let v18_ = args
-        for i17_ in 0..v18_.len() {
-            let a = v18_[v18_.len() - 1 - i17_]
-            if self_.str_heredoc_end(self__cx, a) is .Some(r) { return .Some(r) }
-        }
-    }
-    self_.last_heredoc_argument(self__cx, (match call.receiver() { .Some(t19_) => t19_, .None => return .None }))
-}
-
-/// The `heredoc_end` range of a heredoc that Parser makes a `str`.
-pub fn Walker.str_heredoc_end(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<(u64, u64)> {
-    let (opening, closing, content) = if node.as_string_node() is .Some(s) {
-        let o = (match s.opening_loc() { .Some(t20_) => t20_, .None => return .None })
-        (o, (match s.closing_loc() { .Some(t21_) => t21_, .None => return .None }), span(s.content_loc()))
+/// Whether a heredoc is a `str` to Parser: it has one line, counting those that
+/// a `\` joins as one, and no interpolation.
+priv fn is_str_heredoc(node: prism.Node, source: [u8]) -> bool {
+    let .Some((opening, closing)) = rn.cops.layout_heredoc_indentation.heredoc.heredoc(node) else { return false }
+    let begin = closing.start()
+    if node.as_string_node() is .Some(string) {
+        begin = string.content_loc().start()
+    } else if node.as_interpolated_string_node() is .Some(string) {
+        // Prism splits a `<<~` heredoc where lines are joined.
+        let parts = string.parts()
+        if parts.is_empty() || !parts.all({ part => part.kind() == .StringNode }) { return false }
+        begin = parts.at(0).location().start()
     } else {
-        let s = (match node.as_interpolated_string_node() { .Some(t22_) => t22_, .None => return .None })
-        let o = (match s.opening_loc() { .Some(t23_) => t23_, .None => return .None })
-        let c = (match s.closing_loc() { .Some(t24_) => t24_, .None => return .None })
-        let first = Option<u64>.None
-        for p in s.parts().iter() {
-            // Prism splits a `<<~` heredoc at line continuations; any
-            // other part is interpolation.
-            let st = (match p.as_string_node() { .Some(t25_) => t25_, .None => return .None })
-            let _ = rs.opt.get_or_insert(mut first, st.location().start())
-        }
-        let cs = c.start()
-        (o, c, ((match first { .Some(t26_) => t26_, .None => return .None }), cs))
+        return false
     }
-    let op = opening.as_slice()
-    if !op.starts_with(b"<<") { return .None }
-    let plain = rs.seq.contains(op, '\'')
-    let body = self_.src(self__cx)[content.0..content.1]
-    let lines: i32 = 0
-    let backslashes: u64 = 0
-    let i32_: u64 = 0
-    for x33_ in body {
-        let (i, b) = (i32_, x33_)
-        i32_ += 1
-        if b == '\n' {
-            let bs = if i > 0 && body[i - 1] == '\r' {
-                // `\` before `\r\n`.
-                ({
-                    let o28_: u64 = 0
-                    let v31_ = body[..i - 1]
-                    for i30_ in 0..v31_.len() {
-                        let q29_ = v31_[v31_.len() - 1 - i30_]
-                        let c = q29_
-                        if !(c == '\\') { break }
-                        o28_ += 1
-                    }
-                    o28_
-                })
-            } else { backslashes }
-            if plain || bs % 2 == 0 { lines += 1 }
-        }
-        backslashes = if b == '\\' { backslashes + 1 } else { 0 }
+    let content = source[begin..closing.start()]
+    let escapes = std.bytes.find_byte(opening.as_slice(), 0, opening.as_slice().len(), '\'') == opening.as_slice().len()
+    line_count(content, escapes) == 1
+}
+
+priv fn line_count(content: [u8], escapes: bool) -> u64 {
+    let n = content.len()
+    let count: u64 = if n > 0 && content[n - 1] != '\n' { 1 } else { 0 }
+    let at = std.bytes.find_byte(content, 0, n, '\n')
+    while at < n {
+        if !escapes || !rn.cops.bundler_gem_comment.gem_declaration.is_escaped_break(content, at) { count += 1 }
+        at = std.bytes.find_byte(content, at + 1, n, '\n')
     }
-    if !body.is_empty() && rs.seq.last(body) != Option.Some('\n') { lines += 1 }
-    if lines != 1 { return .None }
-    let (b, e) = span(closing)
-    let src = self_.src(self__cx)
-    if e > b && src[e - 1] == '\n' {
-        e -= 1
-        if e > b && src[e - 1] == '\r' { e -= 1 }
+    count
+}
+
+/// Moves the code from `code_end` on, with the block's end, to a line after the
+/// heredoc that ends at `heredoc_end`.
+priv fn move_past(heredoc_end: u64, code_end: u64, block_end: u64, file: rn.cops.FileContext) -> rn.corrector.Corrector {
+    let source = file.source
+    let end = code_end_on_line(code_end, block_end, file)
+    let code = source.raw[code_end..end]
+    let start = end - rn.cops.layout_empty_lines.text.lstrip(code).len()
+    let moved = b"\n".to_vec()
+    source.buffer_bytes(start, std.num.max(start, code_end + rn.cops.layout_empty_lines.text.rstrip(code).len()), mut moved)
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let _ = corrector.remove(code_end, end)
+    let _ = corrector.insert_after(heredoc_end, heredoc_end, moved)
+    move corrector
+}
+
+/// `code_end_pos`: the end of the line that `end` is on, or of the code before
+/// its comment.
+priv fn code_end_on_line(begin: u64, end: u64, file: rn.cops.FileContext) -> u64 {
+    let raw = file.source.raw
+    let line_end = rn.cops.util.line_end_of(raw, end)
+    for comment in file.parse.comments() {
+        let start = comment.location().start()
+        if start >= end && start < line_end { return begin + rn.cops.layout_empty_lines.text.rstrip(raw[begin..start]).len() }
     }
-    .Some((b, e))
+    line_end
 }
-
-/// `code_end_pos`: the end of the code on the line of `end`.
-pub fn Walker.code_end_pos(self_: Walker, self__cx: WalkerCx, begin: u64, end: u64) -> u64 {
-    let line = self_.line(self__cx, end)
-    let comment = ({
-        let o35_: Option<u64> = .None
-        for c in self__cx.file.parse.comments() {
-            let q36_ = c.location().start()
-            let s = q36_
-            if !(self_.line(self__cx, s) == line) { continue }
-            let x34_ = q36_
-            o35_ = .Some(x34_)
-        }
-        o35_
-    })
-    match comment {
-        .None => rn.cops.util.line_end_of(self_.src(self__cx), end)
-        .Some(c) => begin + rstrip(self_.src(self__cx)[begin..c]).len()
-    }
-}
-
-/// What [Finder] reads but never changes.
-@derive(Copy)
-pub struct FinderCx {
-    w: view Walker
-    w_cx: WalkerCx
-}
-
-/// Visits a block's descendants for `overlaps_inner_heredoc_correction?`.
-pub struct Finder {
-    close_line: u64
-    found: bool
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Finder.visit(mut self_: Finder, self__cx: FinderCx, node: prism.Node) {
-    if !node.is_leaf() { self_.visit_branch_node_enter(self__cx, node) }
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn Finder.visit_direct(mut self_: Finder, self__cx: FinderCx, node: prism.Node) {
-    self_.visit_below(self__cx, node)
-}
-
-pub fn Finder.visit_below(mut self_: Finder, self__cx: FinderCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
-    }
-}
-
-pub fn Finder.visit_branch_node_enter(mut self_: Finder, self__cx: FinderCx, node: prism.Node) {
-    if self_.found { return }
-    let close_line = self_.close_line
-    let hit = with_block(node, { blk => ({
-        self__cx.w.line(self__cx.w_cx, blk.close.0) == close_line && self__cx.w.heredoc_correction(self__cx.w_cx, blk)
-    }) })
-    if hit == Option.Some(true) { self_.found = true }
-}
-
-/// Ruby's `String#lstrip` (whitespace and NUL).
-pub fn lstrip(s: [u8]) -> [u8] {
-    let n = ({
-        let o38_: u64 = 0
-        for q39_ in s {
-            let b = q39_
-            if !(b == 0 || rn.cops.util.is_space(b)) { break }
-            o38_ += 1
-        }
-        o38_
-    })
-    s[n..]
-}
-
-/// Ruby's `String#rstrip` (whitespace and NUL).
-pub fn rstrip(s: [u8]) -> [u8] {
-    let n = ({
-        let o41_: u64 = 0
-        let v44_ = s
-        for i43_ in 0..v44_.len() {
-            let q42_ = v44_[v44_.len() - 1 - i43_]
-            let b = q42_
-            if !(b == 0 || rn.cops.util.is_space(b)) { break }
-            o41_ += 1
-        }
-        o41_
-    })
-    s[..s.len() - n]
-}
-
-pub fn strip(s: [u8]) -> [u8] { rstrip(lstrip(s)) }

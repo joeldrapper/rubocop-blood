@@ -18,7 +18,7 @@ pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.C
         min_body_length,
         allows_consecutive: options.get("AllowConsecutiveConditionals") is .Some(value) && value.truthy(),
         max_line_length: rn.cops.util.max_line_length.of(config)?,
-        corrects_safely: rn.cops.util.safety.corrects_safely(options),
+        corrects_safely: rn.cops.util.safe_autocorrect.of(options),
     })))
 }
 
@@ -124,7 +124,7 @@ priv fn Conditional.body_reads_assigned(conditional: Conditional, nodes: rn.cops
     if condition.kind() == .LocalVariableWriteNode { begin += 1 }
     let names: Vec<[u8]> = []
     for at in begin..condition.end() {
-        if rn.cops.util.local_variable.assigned(nodes, nodes.node(at)) is .Some(name) { names.push(name) }
+        if rn.cops.util.variable_assignment.local(nodes, at) is .Some(name) { names.push(name) }
     }
     if names.is_empty() { return false }
     let .Some(branch) = conditional.branch(.If) else { return false }
@@ -267,7 +267,7 @@ priv fn Configured.register(cop: Configured, file: rn.cops.FileContext, move rew
     offense.correction_safe = cop.corrects_safely
     let can_correct = conditional.alternative.is_none() || rewrite.guard.is_some()
     if can_correct && file.enabled_lines(COP_NAME, begin, end) {
-        let heredoc = guard_heredoc(conditional, rewrite.guard ?? .If, file.source)
+        let heredoc = guard_heredoc(conditional, rewrite.guard ?? .If)
         if heredoc.is_none() || !needs_conditional(file.source.raw, conditional.end.end()) {
             let corrector = correction(file.source, conditional, rewrite.guard, heredoc, file.source.text_bytes(text), is_multiline)?
             offense = (move offense).corrected_with(move corrector)
@@ -302,28 +302,28 @@ priv fn needs_conditional(raw: [u8], end: u64) -> bool {
 }
 
 /// The heredoc that the guard clause has for an argument.
-priv fn guard_heredoc(conditional: Conditional, side: Side, source: rn.source.SourceFile) -> Option<rn.cops.util.heredoc.Heredoc> {
-    find_heredoc(conditional.branch(side)?.body().at(0), source)
+priv fn guard_heredoc(conditional: Conditional, side: Side) -> Option<rn.cops.util.heredoc.Heredoc> {
+    find_heredoc(conditional.branch(side)?.body().at(0))
 }
 
 /// `find_heredoc_argument`: in the first statement, its last argument that has
 /// one, or its receiver.
-priv fn find_heredoc(statement: prism.Node, source: rn.source.SourceFile) -> Option<rn.cops.util.heredoc.Heredoc> {
+priv fn find_heredoc(statement: prism.Node) -> Option<rn.cops.util.heredoc.Heredoc> {
     let node = statement
     while node.as_parentheses_node() is .Some(parens) {
         node = parens.body()?
         if node.as_statements_node() is .Some(statements) { node = statements.body().first()? }
     }
-    if rn.cops.util.heredoc.Heredoc.of(node, source) is .Some(heredoc) { return .Some(heredoc) }
+    if rn.cops.util.heredoc.heredoc(node) is .Some(heredoc) { return .Some(heredoc) }
     let call = node.as_call_node()?
     if rn.shapes.literal_block(call).is_some() { return .None }
     if call.arguments() is .Some(arguments) {
         let list = arguments.arguments()
         for i in 0..list.len() {
-            if find_heredoc(list.at(list.len() - 1 - i), source) is .Some(heredoc) { return .Some(heredoc) }
+            if find_heredoc(list.at(list.len() - 1 - i)) is .Some(heredoc) { return .Some(heredoc) }
         }
     }
-    find_heredoc(call.receiver()?, source)
+    find_heredoc(call.receiver()?)
 }
 
 /// `autocorrect`
@@ -334,7 +334,7 @@ priv fn correction(source: rn.source.SourceFile, conditional: Conditional, guard
     if conditional.then is .Some(then) { corrector.replace(then.start(), then.end(), "\n")? }
     if is_multiline {
         if guard.is_some() && heredoc is .Some(found) {
-            corrector.insert_after(found.terminator_begin, found.end, "\nend")?
+            corrector.insert_after(found.closing.start(), found.end(source), "\nend")?
         } else {
             corrector.insert_after(begin, end, "\nend")?
         }
@@ -364,7 +364,7 @@ priv fn correct_heredoc(mut corrector: rn.corrector.Corrector, source: rn.source
     if conditional.branch(side.other()) is .Some(branch) {
         let (from, to) = range_of(branch)
         remove_lines(mut corrector, raw, from, to)?
-        corrector.insert_after(heredoc.terminator_begin, heredoc.end, "\n${source.text(from, to)}")?
+        corrector.insert_after(heredoc.closing.start(), heredoc.end(source), "\n${source.text(from, to)}")?
     }
     remove_lines(mut corrector, raw, alternative.else_keyword_loc().start(), alternative.else_keyword_loc().end())?
     if conditional.branch(side) is .Some(branch) {
@@ -382,11 +382,8 @@ priv fn range_of(branch: prism.StatementsNode) -> (u64, u64) {
 /// Whether `begin..end` is all its line has once stripped.
 priv fn is_alone(source: rn.source.SourceFile, begin: u64, end: u64) -> bool {
     let raw = source.raw
-    std.slice.all(raw[rn.cops.util.line_start_of(source, begin)..begin], is_stripped) && std.slice.all(raw[end..rn.cops.util.line_end_of(raw, end)], is_stripped)
+    rn.cops.util.strip(raw[rn.cops.util.line_start_of(source, begin)..begin]).is_empty() && rn.cops.util.strip(raw[end..rn.cops.util.line_end_of(raw, end)]).is_empty()
 }
-
-/// What Ruby's `String#strip` removes.
-priv fn is_stripped(byte: u8) -> bool { byte == 0 || rn.cops.util.is_space(byte) }
 
 priv fn remove_lines(mut corrector: rn.corrector.Corrector, raw: [u8], begin: u64, end: u64) -> Result<(), rn.corrector.CorrectorError> {
     let lines = rn.shapes.whole_lines_removal(raw, begin, end)

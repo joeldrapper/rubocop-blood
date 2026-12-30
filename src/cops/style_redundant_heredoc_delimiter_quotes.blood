@@ -4,135 +4,92 @@ pub const COP_NAME: str = "Style/RedundantHeredocDelimiterQuotes"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StyleRedundantHeredocDelimiterQuotes), notes: "0 diffs: spec corpus, copdiff default/src repos (90 offenses), repo difftest, full spec suite (67), autocorrect -a/-A on repos and mini spec corpus; edge cases (CRLF, Shift_JIS, binary, nested, adjacent heredocs)" }
 
-@derive(Copy)
-pub struct RedundantHeredocDelimiterQuotes {
+pub const AUTOCORRECTS: bool = true
 
-}
-
-pub fn RedundantHeredocDelimiterQuotes.name(self_: RedundantHeredocDelimiterQuotes) -> str from {} { COP_NAME }
-
-pub fn RedundantHeredocDelimiterQuotes.configure(self_: RedundantHeredocDelimiterQuotes, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantHeredocDelimiterQuotesCfg(Box.new(Cfg {})))
-}
-
-pub fn RedundantHeredocDelimiterQuotes.native_autocorrect(self_: RedundantHeredocDelimiterQuotes) -> bool { true }
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> { .Ok(.StyleRedundantHeredocDelimiterQuotes(Box.new(Configured {}))) }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    if !rs.bytes.contains(file.source.raw, b"<<") { return [] }
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { src: file.source })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.StringNode, prism.Kind.InterpolatedStringNode]) { w.on_node(w_cx, nodes.node(id)) }
-    w.offenses
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.StringNode, .InterpolatedStringNode]) {
+        if heredoc(nodes.node(id)) is .Some(heredoc) && cop.check(heredoc, file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-/// What [Walker] reads but never changes.
+/// A heredoc whose delimiter is quoted.
 @derive(Copy)
-pub struct WalkerCx {
-    src: view rn.source.SourceFile
+priv struct Heredoc {
+    opening: prism.Location
+    closing: prism.Location
+    /// Where the first part of the body starts, or else the closing does.
+    content: u64
 }
 
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// Ruby's `String#strip`: `\0` and whitespace off both ends.
-pub fn ruby_strip(s: str) -> view str {
-    rs.text.trim_matches_by(s, { c => match c {
-        '\0' | ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => true
-        _ => false
-    } })
-}
-
-/// `STRING_INTERPOLATION_OR_ESCAPED_CHARACTER_PATTERN`: `/#(\{|@|\$)|\\/`.
-pub fn interpolation_or_escape(body: str) -> bool {
-    let b = rs.text.bytes(body)
-    rs.seq.contains(b, '\\') || ({
-        let o3_ = false
-        for x2_ in rs.bytes.windows(b, 2) {
-            let w = x2_
-            if (w[0] == '#' && match (w[1]) {
-                '{' | '@' | '$' => true
-                _ => false
-            }) {
-                o3_ = true
-                break
-            }
-        }
-        o3_
-    })
-}
-
-pub fn Walker.on_heredoc(mut self_: Walker, self__cx: WalkerCx, opening: prism.Location, closing: Option<prism.Location>, first: u64) {
-    let open = opening.as_slice()
-    // `heredoc_type`: `<<` plus an optional `~`/`-`.
-    let type_len = if match (rs.seq.get(open, 2)) {
-        .Some('~' | '-') => true
-        _ => false
-    } { 3 } else { 2 }
-    let quote = match rs.seq.get(open, type_len) {
-        .Some(q) if (q is '\'' | '"') => q
-        _ => return
+priv fn heredoc(node: prism.Node) -> Option<Heredoc> {
+    if node.as_string_node() is .Some(string) {
+        let opening = string.opening_loc()?
+        if !is_quoted(opening.as_slice()) { return .None }
+        return .Some(Heredoc { opening, closing: string.closing_loc()?, content: string.content_loc().start() })
     }
-    let .Some(closing) = closing else { return }
-    let raw = self__cx.src.raw
-    let end_begin = closing.start()
-    let end_end = closing.end()
-    if end_end > end_begin && raw[end_end - 1] == '\n' {
-        end_end -= 1
-        if end_end > end_begin && raw[end_end - 1] == '\r' { end_end -= 1 }
-    }
-    let end_source = self__cx.src.text(end_begin, end_end)
-    let delimiter = ruby_strip(end_source)
-    if !({
-        let o5_ = true
-        for x4_ in rs.text.bytes(delimiter) {
-            let c = x4_
-            if !(rs.byte.is_ascii_alphanumeric(c) || c == '_') {
-                o5_ = false
-                break
-            }
-        }
-        o5_
-    }) { return }
-    if quote == '\'' {
-        let body_begin = rn.cops.util.line_start_of(self__cx.src, std.num.min(first, end_begin))
-        if interpolation_or_escape(self__cx.src.text(body_begin, end_begin)) { return }
-    }
-    // `delimiter_string`: the opener's word between the quotes.
-    let word = open[type_len + 1..std.num.max(rs.num.saturating_sub(open.len(), 1), type_len + 1)]
-    let replacement = open[..type_len].to_vec()
-    rs.bytes.extend(mut replacement, word)
-    let replacement = std.text.from_utf8_lossy(replacement).clone()
-    let message = "Remove the redundant heredoc delimiter quotes, use `${replacement}` instead."
-    let (begin, end) = (opening.start(), opening.end())
-    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin, end, replacement: std.bytes.of_str(replacement), replacement_json: Option<rn.offense.ReplacementJson>.None })]
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move message, begin, end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+    let string = node.as_interpolated_string_node()?
+    let opening = string.opening_loc()?
+    if !is_quoted(opening.as_slice()) { return .None }
+    let closing = string.closing_loc()?
+    let content = if string.parts().first() is .Some(part) { part.location().start() } else { closing.start() }
+    .Some(Heredoc { opening, closing, content })
 }
 
-pub fn heredoc_opening(opening: Option<prism.Location>) -> Option<prism.Location> {
-    (match opening { .Some(x6_) if (match x6_ { o => o.as_slice().starts_with(b"<<") }) => Option.Some(x6_), _ => Option<prism.Location>.None })
+/// Whether it is `<<` with a `'` or `"` after its `~` or `-`.
+priv fn is_quoted(opening: [u8]) -> bool {
+    let quote = marker_length(opening)
+    quote >= 2 && quote < opening.len() && (opening[quote] == '\'' || opening[quote] == '"')
 }
 
-/// Where the first of `parts` starts (the closing's start when there are
-/// none, i.e. an empty body).
-pub fn first_part_start(parts: prism.NodeList, closing: Option<prism.Location>) -> u64 {
-    ((match (match parts.first() { .Some(p) => Option.Some(p.location().start()), .None => Option<u64>.None }) { .Some(x7_) => Option.Some(x7_), .None => (match closing { .Some(c) => Option.Some(c.start()), .None => Option<u64>.None }) }) ?? 0)
+/// The length of `heredoc_type`: `<<` and an optional `~` or `-`.
+priv fn marker_length(opening: [u8]) -> u64 {
+    if !opening.starts_with(b"<<") { return 0 }
+    if opening.len() > 2 && (opening[2] == '~' || opening[2] == '-') { 3 } else { 2 }
 }
 
-/// The old walk's `visit_*` overrides, before they recursed.
-pub fn Walker.on_node(mut self_: Walker, self__cx: WalkerCx, n: prism.Node) {
-    if n.as_string_node() is .Some(node) {
-        if heredoc_opening(node.opening_loc()) is .Some(opening) {
-            self_.on_heredoc(self__cx, opening, node.closing_loc(), node.content_loc().start())
-        }
-    } else if n.as_interpolated_string_node() is .Some(node) && heredoc_opening(node.opening_loc()) is .Some(opening) {
-        let closing = node.closing_loc()
-        let first = first_part_start(node.parts(), closing)
-        self_.on_heredoc(self__cx, opening, closing, first)
+priv fn Configured.check(_cop: Configured, heredoc: Heredoc, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let opening = heredoc.opening.as_slice()
+    let marker = marker_length(opening)
+    if !is_plain_word(heredoc.closing.as_slice()) { return .None }
+    if opening[marker] == '\'' {
+        let end = heredoc.closing.start()
+        let begin = rn.cops.util.line_start_of(source, std.num.min(heredoc.content, end))
+        if interpolation_or_escape(source.text(begin, end)) { return .None }
     }
+    // `delimiter_string`: the word between the quotes.
+    let replacement = opening[..marker].to_vec()
+    replacement.push_bytes(opening[marker + 1..std.num.max(opening.len() - 1, marker + 1)])
+    let (begin, end) = (heredoc.opening.start(), heredoc.opening.end())
+    let message = "Remove the redundant heredoc delimiter quotes, use `${std.text.from_utf8_lossy(replacement)}` instead."
+    .Some(rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)]))
+}
+
+/// Whether the closing line, stripped, could stand without quotes.
+priv fn is_plain_word(closing: [u8]) -> bool {
+    let begin: u64 = 0
+    let end = closing.len()
+    while begin < end && is_blank(closing[begin]) { begin += 1 }
+    while end > begin && is_blank(closing[end - 1]) { end -= 1 }
+    std.slice.all(closing[begin..end], { byte => std.text.is_ascii_alnum(byte) || byte == '_' })
+}
+
+/// What `String#strip` strips.
+priv fn is_blank(byte: u8) -> bool { byte == 0 || rn.cops.util.is_space(byte) }
+
+/// `STRING_INTERPOLATION_OR_ESCAPED_CHARACTER_PATTERN`: `/#(\{|@|\$)|\\/`
+priv fn interpolation_or_escape(body: str) -> bool {
+    let bytes: [u8] = body
+    for i in 0..bytes.len() {
+        if bytes[i] == '\\' { return true }
+        if bytes[i] == '#' && i + 1 < bytes.len() && (bytes[i + 1] == '{' || bytes[i + 1] == '@' || bytes[i + 1] == '$') { return true }
+    }
+    false
 }

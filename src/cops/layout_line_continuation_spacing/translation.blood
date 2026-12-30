@@ -1,0 +1,166 @@
+/// How `Prism::Translation::Parser` splits a literal into Parser's children.
+namespace rn.cops.layout_line_continuation_spacing.translation
+
+/// A child of a Parser string node: a `str` with its value, or an
+/// interpolation.
+pub struct Child {
+    value: Option<Vec<u8>>
+    begin: u64
+    end: u64
+}
+
+/// The ranges of the `str` children of a regexp or command.
+pub fn text_ranges(raw: [u8], opening: [u8], parts: [rn.cops.layout_line_continuation_spacing.Part]) -> Vec<(u64, u64)> {
+    let heredoc = opening.starts_with(b"<<")
+    let children = if heredoc { heredoc_children(raw, opening, parts) } else { string_children(raw, opening, parts) }
+    // The indentation is dropped from the node.
+    let first: u64 = if heredoc && is_indented(opening, parts) { 1 } else { 0 }
+    [(children[i].begin, children[i].end) for i in first..children.len() if children[i].value.is_some()]
+}
+
+/// `string_nodes_from_interpolation`.
+priv fn string_children(raw: [u8], opening: [u8], parts: [rn.cops.layout_line_continuation_spacing.Part]) -> Vec<Child> {
+    let children: Vec<Child> = []
+    for part in parts { children.append_move(part_children(raw, opening, part)) }
+    move children
+}
+
+priv fn part_children(raw: [u8], opening: [u8], part: rn.cops.layout_line_continuation_spacing.Part) -> Vec<Child> {
+    let source = raw[part.begin..part.end]
+    match part.text {
+        .Some(text) if std.bytes.find_byte_opt(source, '\n').is_some() => line_continuation_children(text, source, part.begin, opening)
+        .Some(text) => [Child { value: .Some(text.to_vec()), begin: part.begin, end: part.end }]
+        .None => {
+            // The variable alone stands for `#@name` and `#$name`.
+            let begin = if is_any(source, [b"#@", b"#$"]) { part.begin + 1 } else { part.begin }
+            [Child { value: .None, begin, end: part.end }]
+        }
+    }
+}
+
+/// Whether `<<~` gives the heredoc a first child of its own for the
+/// indentation, as it does before an interpolation.
+priv fn is_indented(opening: [u8], parts: [rn.cops.layout_line_continuation_spacing.Part]) -> bool {
+    opening.starts_with(b"<<~") && parts.len() > 0 && parts[0].text.is_none()
+}
+
+/// `visit_heredoc`: the children Parser's node is composed from, the
+/// indentation included. Text is joined up to each line break.
+pub fn heredoc_children(raw: [u8], opening: [u8], parts: [rn.cops.layout_line_continuation_spacing.Part]) -> Vec<Child> {
+    let children: Vec<Child> = []
+    if is_indented(opening, parts) {
+        // `Location#copy(start_offset:)` keeps the interpolation's length.
+        let begin = rn.cops.layout_line_continuation_spacing.line_start(raw, parts[0].begin)
+        let end = begin + (parts[0].end - parts[0].begin)
+        children.push(Child { value: .Some(raw[begin..end].to_vec()), begin, end })
+    }
+    for part in parts {
+        for child in move part_children(raw, opening, part) {
+            if child.value is .Some(text) {
+                if text.is_empty() || join_line(text, child.begin, child.end, mut children) { continue }
+            }
+            children.push(move child)
+        }
+    }
+    move children
+}
+
+/// Adds text to the last child if that is text without a line break yet.
+priv fn join_line(text: [u8], begin: u64, end: u64, mut children: Vec<Child>) -> bool {
+    if children.is_empty() { return false }
+    let last = children.len() - 1
+    let .Some(line) = std.mem.take(mut children[last].value) else { return false }
+    let open = line.is_empty() || line[line.len() - 1] != '\n'
+    if open {
+        line.push_bytes(text)
+        children[last].begin = std.num.min(children[last].begin, begin)
+        children[last].end = std.num.max(children[last].end, end)
+    }
+    children[last].value = .Some(move line)
+    open
+}
+
+/// `string_nodes_from_line_continuations`: the `str` children for the text
+/// `source`, which is at byte `at` and unescapes to `text`.
+pub fn line_continuation_children(text: [u8], source: [u8], at: u64, opening: [u8]) -> Vec<Child> {
+    let percent_array = is_any(opening, [b"%w", b"%W", b"%i", b"%I"])
+    let texts = lines(text)
+    let sources = lines(source)
+    let children: Vec<Child> = []
+    let start = at
+    if opening.ends_with(b"'") || is_any(opening, [b"%q", b"%s", b"%w", b"%i"]) {
+        // No escapes: a child for each line, but a word of an array may
+        // continue on the next one. Then only the last line's length counts
+        // towards the next child's start.
+        let value: Vec<u8> = []
+        let length: u64 = 0
+        for i in 0..sources.len() {
+            length += sources[i].len()
+            if i < texts.len() { value.push_bytes(texts[i]) }
+            if percent_array && i + 1 < sources.len() && backslashes_before_break(sources[i]) > 0 { continue }
+            children.push(Child { value: .Some(std.mem.take(mut value)), begin: start, end: start + length })
+            start += sources[i].len()
+            length = 0
+        }
+        return children
+    }
+    // A child for each run of continued lines, holding as many lines of text
+    // as the run has line breaks, written as such or as `\n`.
+    let regexp = opening == b"/" || opening.starts_with(b"%r")
+    let first: u64 = 0
+    let next: u64 = 0
+    while first < sources.len() {
+        let end = first + 1
+        while end < sources.len() && backslashes_before_break(sources[end - 1]) % 2 == 1 { end += 1 }
+        let count = if percent_array { end - first } else { 1 }
+        let length: u64 = 0
+        for line in sources[first..end] {
+            length += line.len()
+            if !regexp { count += escaped_newlines(line) }
+        }
+        if next + count > texts.len() { break }
+        let value: Vec<u8> = []
+        for line in texts[next..next + count] { value.push_bytes(line) }
+        children.push(Child { value: .Some(move value), begin: start, end: start + length })
+        start += length
+        next += count
+        first = end
+    }
+    move children
+}
+
+priv fn is_any(text: [u8], prefixes: [[u8]]) -> bool { std.slice.any(prefixes, { prefix => text.starts_with(prefix) }) }
+
+/// `String#lines`.
+priv fn lines(text: [u8]) -> Vec<[u8]> {
+    let out: Vec<[u8]> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(std.bytes.find_byte(text, at, text.len(), '\n') + 1, text.len())
+        out.push(text[at..end])
+        at = end
+    }
+    move out
+}
+
+/// How many backslashes come right before the line break ending `line`. An odd
+/// number continues the line.
+priv fn backslashes_before_break(line: [u8]) -> u64 {
+    if !line.ends_with(b"\n") { return 0 }
+    backslashes_before(line, if line.ends_with(b"\r\n") { line.len() - 2 } else { line.len() - 1 })
+}
+
+priv fn backslashes_before(line: [u8], at: u64) -> u64 {
+    let start = at
+    while start > 0 && line[start - 1] == '\\' { start -= 1 }
+    at - start
+}
+
+/// How many `\n` escapes the line has, not counting one that ends it.
+priv fn escaped_newlines(line: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 1..line.len() {
+        if line[i] == 'n' && i + 1 < line.len() && backslashes_before(line, i) % 2 == 1 { count += 1 }
+    }
+    count
+}
