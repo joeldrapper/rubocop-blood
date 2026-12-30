@@ -4,22 +4,11 @@ pub const COP_NAME: str = "Style/RedundantInitialize"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.StyleRedundantInitialize), status: rn.cops.Status.Verified, notes: "0 diffs: spec corpus, default/src repos, rubocop spec suite, -a/-A on repos and mini corpus; scratch configs AllowComments true/false/nil, Safe/SafeAutoCorrect/AutoCorrect false, TargetRubyVersion 2.7/3.4, CRLF, Latin-1, Shift_JIS, directives inside/around the def, endless defs, `super` argument shapes (`:a`, `a = 1`, `def a`, `&b`, splats), defs as call/array/hash/ternary/`and` operands; native autocorrect; `find_end_line` quirks reproduced (comments after the last statement of a multi-statement body or in `private def initialize` never count)" }
 
-pub const MSG: str = "Remove unnecessary `initialize` method."
+pub const AUTOCORRECTS: bool = true
 
-pub const MSG_EMPTY: str = "Remove unnecessary empty `initialize` method."
-
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct RedundantInitialize {
-
-}
-
-pub fn RedundantInitialize.name(self_: RedundantInitialize) -> str from {} { COP_NAME }
-
-pub fn RedundantInitialize.native_autocorrect(self_: RedundantInitialize) -> bool { true }
-
-pub fn RedundantInitialize.configure(self_: RedundantInitialize, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.StyleRedundantInitialize(Box.new(Configured { allow_comments: (match cop_config.get("AllowComments") { .Some(v) => v.truthy(), .None => false }), safe: configure_fetch(cop_config, "Safe") && configure_fetch(cop_config, "SafeAutoCorrect") })))
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    let allow_comments = options.get("AllowComments") is .Some(allow) && allow.truthy()
+    .Ok(.StyleRedundantInitialize(Box.new(Configured { allow_comments, safe: rn.cops.util.safe_autocorrect.of(options) })))
 }
 
 @derive(Copy)
@@ -28,419 +17,174 @@ pub struct Configured {
     safe: bool
 }
 
-pub fn Configured.investigate(self_: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let src = file.source
-    let (c, c_cx) = (Checker { allow_comments: self_.allow_comments, comment_lines: ({
-        let o1_: Set<u64> = Set.new()
-        for c in file.parse.comments() {
-            let x0_ = src.line_index().line_of(c.location().start())
-            let _ = o1_.insert(x0_)
-        }
-        o1_
-    }), stack: [], out: [] }, CheckerCx { file, src })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for (id, node) in nodes.of(prism.Kind.DefNode) {
-        // The old walk's stack: the nodes ruby-prism's visitor entered
-        // through `visit_branch_node_enter`, plus the clauses it reaches
-        // through typed fields (statements, `else`, `rescue`, `ensure`).
-        c.stack.clear()
-        rs.seq.extend(mut c.stack, ({
-            let o2_: Vec<prism.Node> = []
-            for q4_ in nodes.ancestors(id) {
-                let a = q4_
-                if !(investigate_kept(nodes, a)) { continue }
-                let a = q4_
-                let x3_ = nodes.node(a)
-                o2_.push(x3_)
-            }
-            o2_
-        }))
-        c.stack.reverse()
-        if investigate_kept(nodes, id) { c.stack.push(node) }
-        c.check(c_cx, rs.opt.unwrap(node.as_def_node()))
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.DefNode) {
+        let .Some(definition) = nodes.node(id).as_def_node() else { continue }
+        let .Some(message) = message(definition) else { continue }
+        let location = definition.location()
+        let (begin, end) = (location.start(), location.end())
+        if cop.allow_comments && rn.cops.mixins.comments_help.is_excused(file, COP_NAME, begin, end_line_at(nodes, id)) { continue }
+        let offense = rn.offense.Offense.new(COP_NAME, message.to_owned(), begin, end).corrected_by([rn.shapes.whole_lines_removal(file.source.raw, begin, end)])
+        offense.correction_safe = cop.safe
+        offenses.push(move offense)
     }
-    for o in mut c.out { o.correction_safe = self_.safe }
-    c.out
+    move offenses
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
-    src: view rn.source.SourceFile
+/// What to say of the definition, if it is a redundant `initialize`.
+priv fn message(definition: prism.DefNode) -> Option<view str> from {} {
+    if definition.name().as_slice() != b"initialize" || definition.receiver().is_some() { return .None }
+    // Any other parameter, `*rest`, `**rest` and `...` among them, changes what
+    // the class accepts.
+    let parameters = definition.parameters()
+    if parameters is .Some(parameters) && !rn.cops.util.block_argument.only_requireds(parameters) { return .None }
+    let .Some(body) = definition.body() else { return if parameters.is_none() || parameters?.requireds().is_empty() { .Some("Remove unnecessary empty `initialize` method.") } else { .None } }
+    let statements = body.as_statements_node()?.body()
+    if statements.len() == 1 && is_forwarding(statements.at(0), parameters) { .Some("Remove unnecessary `initialize` method.") } else { .None }
 }
 
-pub struct Checker {
-    allow_comments: bool
-    /// 0-based first line of every comment (`comment_index`).
-    comment_lines: Set<u64>
-    /// Ancestors of the node being visited (the node itself on top).
-    stack: Vec<prism.Node>
-    out: Vec<rn.offense.Offense>
+/// `initialize_forwards?`, for `(args $arg*)`: required parameters only.
+priv fn is_forwarding(statement: prism.Node, parameters: Option<prism.ParametersNode>) -> bool {
+    if parameters is .Some(parameters) && !parameters.requireds().all({ parameter => parameter.kind() == .RequiredParameterNode }) { return false }
+    if statement.as_forwarding_super_node() is .Some(call) { return call.block().is_none() }
+    let .Some(call) = statement.as_super_node() else { return false }
+    // A `&block` is an argument no parameter matches.
+    if call.block().is_some() { return false }
+    let .Some(list) = call.arguments() else { return parameters.is_none() || (parameters is .Some(parameters) && parameters.requireds().is_empty()) }
+    parameters is .Some(parameters) && passes(list.arguments(), parameters.requireds())
 }
 
-pub fn Checker.line(self_: Checker, self__cx: CheckerCx, byte: u64) -> u64 { self__cx.src.line_index().line_of(byte) }
-
-pub fn Checker.start_line(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> u64 { self_.line(self__cx, n.location().start()) }
-
-pub fn Checker.check(mut self_: Checker, self__cx: CheckerCx, def: prism.DefNode) {
-    if def.receiver().is_some() || def.name().as_slice() != b"initialize" { return }
-    let params = def.parameters()
-    if params is .Some(p) {
-        let kwrest = p.keyword_rest()
-        if (match p.rest() { .Some(r) => r.as_rest_parameter_node().is_some(), .None => false }) || (match kwrest { .Some(k) => ({
-            k.as_keyword_rest_parameter_node().is_some() || k.as_forwarding_parameter_node().is_some()
-        }), .None => false }) { return }
+/// Whether the arguments are the parameters, in order.
+priv fn passes(arguments: prism.NodeList, parameters: prism.NodeList) -> bool {
+    if arguments.len() != parameters.len() { return false }
+    for i in 0..arguments.len() {
+        let .Some(parameter) = parameters.at(i).as_required_parameter_node() else { return false }
+        if first_child(arguments.at(i)) != .Some(parameter.name().as_slice()) { return false }
     }
-    if self_.allow_comments && self_.allowed_by_comments(self__cx, def) { return }
-    let msg = match def.body() {
-        .None => {
-            let empty = (match params { .Some(p) => ({
-                p.requireds().is_empty() && p.optionals().is_empty() && p.rest().is_none() && p.posts().is_empty() && p.keywords().is_empty() && p.keyword_rest().is_none() && p.block().is_none()
-            }), .None => true })
-            if !empty { return }
-            MSG_EMPTY
-        }
-        .Some(body) => {
-            // `body.begin_type?` and `initialize_forwards?`.
-            if rn.shapes.parser_begin_children(body).is_some() { return }
-            let stmt = match body.as_statements_node() {
-                .Some(s) => match s.body().first() {
-                    .Some(n) => n
-                    .None => return
-                }
-                .None => body
-            }
-            // `(args $arg*)`: required positional parameters only.
-            let names: Vec<[u8]> = []
-            if params is .Some(p) {
-                if !(p.optionals().is_empty() && p.rest().is_none() && p.posts().is_empty() && p.keywords().is_empty() && p.keyword_rest().is_none() && p.block().is_none()) { return }
-                for r in p.requireds().iter() {
-                    match r.as_required_parameter_node() {
-                        .Some(r) => names.push(r.name().as_slice())
-                        .None => return
-                    }
-                }
-            }
-            if stmt.as_forwarding_super_node() is .Some(z) { if z.block().is_some() { return } } else if stmt.as_super_node() is .Some(s) {
-                let args: Vec<prism.Node> = ((match s.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-                    let o6_: Vec<prism.Node> = []
-                    for x5_ in a.arguments().iter() { o6_.push(x5_) }
-                    o6_
-                })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-                match s.block() {
-                    .Some(b) if b.as_block_argument_node().is_some() => args.push(b)
-                    .Some(_) => return
-                    .None => {}
-                }
-                if args.len() != names.len() { return }
-                for i in 0..args.len() {
-                    if !(match first_child_symbol(args[i]) { .Some(s) => s == names[i], .None => false }) { return }
-                }
-            } else { return }
-            MSG
-        }
+    true
+}
+
+/// `node.children[0]` when it is a Symbol that could name a parameter: that of
+/// `lvar`, `lvasgn`, `sym` and `def` (`super(a)`, `super(a = 1)`, `super(:a)`,
+/// `super(def a; end)`).
+priv fn first_child(node: prism.Node) -> Option<[u8]> {
+    if node.as_local_variable_read_node() is .Some(read) { return .Some(read.name().as_slice()) }
+    if node.as_local_variable_write_node() is .Some(write) { return .Some(write.name().as_slice()) }
+    if node.as_symbol_node() is .Some(symbol) { return .Some(symbol.unescaped()) }
+    let definition = node.as_def_node()?
+    if definition.receiver().is_none() { .Some(definition.name().as_slice()) } else { .None }
+}
+
+/// `CommentsHelp#find_end_line`, as an offset on that line: that of the node's
+/// Parser right sibling, else of its parent's `end`, else of its parent, else
+/// (there is no parent) of the node's own end.
+priv fn end_line_at(nodes: rn.cops.nodes.NodeIndex, id: u32) -> u64 {
+    let location = nodes.node(id).location()
+    let .Some(parent) = nodes.parent_node(id) else { return location.end() - 1 }
+    if parent.as_statements_node() is .Some(statements) { return end_line_in_body(nodes, id, statements) }
+    if parent.as_array_node() is .Some(array) { return next_start(array.elements(), id) ?? start_of(array.closing_loc(), parent) }
+    let owner = if parent.kind() == .ArgumentsNode { nodes.parent_node(parent.index()) ?? parent } else { parent }
+    if owner.as_call_node() is .Some(call) { return next_argument(parent, id, call.block()) ?? start_of(call.closing_loc(), owner) }
+    if owner.as_super_node() is .Some(call) { return next_argument(parent, id, call.block()) ?? start_of(call.rparen_loc(), owner) }
+    owner.location().start()
+}
+
+/// Where the keyword or bracket is, or else the node.
+priv fn start_of(location: Option<prism.Location>, node: prism.Node) -> u64 {
+    if location is .Some(location) { return location.start() }
+    node.location().start()
+}
+
+/// Where the node after `id` in the list starts.
+priv fn next_start(list: prism.NodeList, id: u32) -> Option<u64> {
+    for i in 1..list.len() {
+        if list.at(i - 1).index() == id { return .Some(list.at(i).location().start()) }
     }
-    let loc = def.location()
-    let (begin, end) = (loc.start(), loc.end())
-    let edit = rn.shapes.whole_lines_removal(self__cx.src.raw, begin, end)
-    self_.out.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, msg.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some([edit])))
+    .None
 }
 
-/// `contains_comments?(node) && !comments_contain_disables?(node, name)`.
-pub fn Checker.allowed_by_comments(self_: Checker, self__cx: CheckerCx, def: prism.DefNode) -> bool {
-    let start = self_.line(self__cx, def.location().start())
-    let end = self_.find_end_line(self__cx, def)
-    if !({
-        let o15_ = false
-        for x14_ in start..end {
-            let l = x14_
-            if (self_.comment_lines.contains(l)) {
-                o15_ = true
-                break
-            }
-        }
-        o15_
-    }) { return false }
-    // Lines 1-based; the node's range is exclusive, a directive's inclusive.
-    let (s, e) = (start.to_i64() + 1, end.to_i64() + 1)
-    let disabled = (match (match self__cx.file.comment_config { .Some(cc) => cc.disabled_ranges_for(COP_NAME), .None => Option<[rn.directives.comment_config.DirectiveRange]>.None }) { .Some(ranges) => ({
-        ({
-            let o17_ = false
-            for x16_ in ranges {
-                let r = x16_
-                if (({
-                    let (a, b) = (r.begin, r.end)
-                    (s < e && a <= s && b >= e - 1) || (a <= b && s <= a && b < e)
-                })) {
-                    o17_ = true
-                    break
-                }
-            }
-            o17_
-        })
-    }), .None => false })
-    !disabled
+/// Where the argument after `id` starts, a `&block` included.
+priv fn next_argument(parent: prism.Node, id: u32, block: Option<prism.Node>) -> Option<u64> {
+    let list = parent.as_arguments_node()?.arguments()
+    if next_start(list, id) is .Some(start) { return .Some(start) }
+    if block is .Some(block) && block.kind() == .BlockArgumentNode { .Some(block.location().start()) } else { .None }
 }
 
-/// `CommentsHelp#find_end_line` for a def (0-based): the line of its
-/// Parser right sibling, else its Parser parent's `end` line, else the
-/// parent's first line, else (no parent) the def's last line.
-pub fn Checker.find_end_line(self_: Checker, self__cx: CheckerCx, def: prism.DefNode) -> u64 {
-    let dl = def.location()
-    let (ds, de) = (dl.start(), dl.end())
-    let last_line = self_.line(self__cx, std.num.max(rs.num.saturating_sub(de, 1), ds))
-    // Ancestors, nearest first, without `StatementsNode`s.
-    let anc: Vec<prism.Node> = []
-    for i in 1..self_.stack.len() {
-        let n = self_.stack[self_.stack.len() - 1 - i]
-        if n.as_statements_node().is_none() { anc.push(n) }
-    }
-    let .Some(p) = rs.seq.first(anc) else { return last_line }
-    // The statements list of `stmts` holding the def, and its index.
-    // A body inside `p`: one statement is `p`'s child (`single`), more
-    // are a `begin` without `end`.
-    // Statements that are `p`'s children directly (`kwbegin`, `(...)`).
-    let p_line = self_.start_line(self__cx, p)
-    let r = if p.as_program_node() is .Some(prog) {
-        // `(begin ...)` with two or more statements; a lone def has no parent.
-        find_end_line_body(ds, de, self__cx, self_, Option.Some(prog.statements().as_node()), { => last_line })
-    } else if p.as_parentheses_node() is .Some(n) {
-        find_end_line_direct(ds, de, self__cx, self_, n.body(), find_end_line_lin(self__cx, self_, n.closing_loc().start().to_u32()))
-    } else if p.as_begin_node() is .Some(n) {
-        let stmts = (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None })
-        if n.rescue_clause().is_none() && n.ensure_clause().is_none() {
-            let close = (match n.end_keyword_loc() { .Some(e) => find_end_line_lin(self__cx, self_, e.start().to_u32()), .None => p_line })
-            if n.begin_keyword_loc().is_some() { find_end_line_direct(ds, de, self__cx, self_, stmts, close) } else {
-                find_end_line_body(ds, de, self__cx, self_, stmts, { => close })
-            }
-        } else if n.rescue_clause() is .Some(r) {
-            let l = self_.start_line(self__cx, r.as_node())
-            find_end_line_body(ds, de, self__cx, self_, stmts, { => l })
-        } else {
-            let e = rs.opt.unwrap(n.ensure_clause())
-            // An empty ensure body is nil: the parent `ensure` starts at the def.
-            let l = (find_end_line_first_stmt_line(self__cx, self_, e.statements()) ?? self_.line(self__cx, ds))
-            find_end_line_body(ds, de, self__cx, self_, stmts, { => l })
-        }
-    } else if p.as_rescue_node() is .Some(n) {
-        find_end_line_body(ds, de, self__cx, self_, (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), { => p_line })
-    } else if p.as_ensure_node() is .Some(n) {
-        // The `ensure` node starts at its body (the `rescue` node, or
-        // the statements), else at the `ensure` keyword.
-        let l = match (match rs.seq.get(anc, 1) { .Some(g) => g.as_begin_node(), .None => Option<prism.BeginNode>.None }) {
-            .Some(g) => (self_.rescue_expr_line(self__cx, g) ?? p_line)
-            .None => p_line
-        }
-        find_end_line_body(ds, de, self__cx, self_, (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), { => l })
-    } else if p.as_else_node() is .Some(n) {
-        let stmts = (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None })
-        match rs.seq.get(anc, 1) {
-            .Some(g) if g.as_if_node().is_some() => {
-                let g = rs.opt.unwrap(g.as_if_node())
-                find_end_line_body(ds, de, self__cx, self_, stmts, { => find_end_line_if_parent(self__cx, self_, g) })
-            }
-            .Some(g) if g.as_unless_node().is_some() => {
-                let g = rs.opt.unwrap(g.as_unless_node())
-                find_end_line_body(ds, de, self__cx, self_, stmts, { => ({
-                    (find_end_line_first_stmt_line(self__cx, self_, g.statements()) ?? find_end_line_unless_parent(self__cx, self_, g))
-                }) })
-            }
-            .Some(g) if g.as_case_node().is_some() => {
-                let g = rs.opt.unwrap(g.as_case_node())
-                find_end_line_body(ds, de, self__cx, self_, stmts, { => find_end_line_lin(self__cx, self_, g.end_keyword_loc().start().to_u32()) })
-            }
-            .Some(g) if g.as_case_match_node().is_some() => {
-                let g = rs.opt.unwrap(g.as_case_match_node())
-                find_end_line_body(ds, de, self__cx, self_, stmts, { => find_end_line_lin(self__cx, self_, g.end_keyword_loc().start().to_u32()) })
-            }
-            .Some(g) if g.as_begin_node().is_some() => {
-                // The last child of the `rescue` node, which starts at
-                // the body, else at the first `rescue` keyword.
-                let g = rs.opt.unwrap(g.as_begin_node())
-                let l = (self_.rescue_expr_line(self__cx, g) ?? p_line)
-                find_end_line_body(ds, de, self__cx, self_, stmts, { => l })
-            }
-            .Some(g) => {
-                let l = self_.start_line(self__cx, g)
-                find_end_line_body(ds, de, self__cx, self_, stmts, { => l })
-            }
-            .None => Option<u64>.None
-        }
-    } else if p.as_if_node() is .Some(n) {
-        find_end_line_body(ds, de, self__cx, self_, (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), { => match n.subsequent() {
-            .Some(s) => match s.as_else_node() {
-                .Some(e) => (find_end_line_first_stmt_line(self__cx, self_, e.statements()) ?? find_end_line_if_parent(self__cx, self_, n))
-                .None => self_.start_line(self__cx, s)
-            }
-            .None => find_end_line_if_parent(self__cx, self_, n)
-        } })
-    } else if p.as_unless_node() is .Some(n) {
-        find_end_line_body(ds, de, self__cx, self_, (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), { => find_end_line_unless_parent(self__cx, self_, n) })
-    } else if p.as_while_node() is .Some(n) {
-        let close = (match n.end_keyword_loc() { .Some(c) => find_end_line_lin(self__cx, self_, c.start().to_u32()), .None => p_line })
-        find_end_line_body(ds, de, self__cx, self_, (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), { => close })
-    } else if p.as_until_node() is .Some(n) {
-        let close = (match n.end_keyword_loc() { .Some(c) => find_end_line_lin(self__cx, self_, c.start().to_u32()), .None => p_line })
-        find_end_line_body(ds, de, self__cx, self_, (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), { => close })
-    } else if p.as_for_node() is .Some(n) {
-        let close = find_end_line_lin(self__cx, self_, n.end_keyword_loc().start().to_u32())
-        find_end_line_body(ds, de, self__cx, self_, (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), { => close })
-    } else if p.as_when_node() is .Some(n) {
-        find_end_line_body(ds, de, self__cx, self_, (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), { => p_line })
-    } else if p.as_in_node() is .Some(n) {
-        find_end_line_body(ds, de, self__cx, self_, (match n.statements() { .Some(s) => Option.Some(s.as_node()), .None => Option<prism.Node>.None }), { => p_line })
-    } else if p.as_class_node() is .Some(n) {
-        let close = find_end_line_lin(self__cx, self_, n.end_keyword_loc().start().to_u32())
-        find_end_line_body(ds, de, self__cx, self_, n.body(), { => close })
-    } else if p.as_module_node() is .Some(n) {
-        let close = find_end_line_lin(self__cx, self_, n.end_keyword_loc().start().to_u32())
-        find_end_line_body(ds, de, self__cx, self_, n.body(), { => close })
-    } else if p.as_singleton_class_node() is .Some(n) {
-        let close = find_end_line_lin(self__cx, self_, n.end_keyword_loc().start().to_u32())
-        find_end_line_body(ds, de, self__cx, self_, n.body(), { => close })
-    } else if p.as_def_node() is .Some(n) {
-        let close = (match n.end_keyword_loc() { .Some(e) => find_end_line_lin(self__cx, self_, e.start().to_u32()), .None => p_line })
-        find_end_line_body(ds, de, self__cx, self_, n.body(), { => close })
-    } else if p.as_block_node() is .Some(n) {
-        let close = find_end_line_lin(self__cx, self_, n.closing_loc().start().to_u32())
-        find_end_line_body(ds, de, self__cx, self_, n.body(), { => close })
-    } else if p.as_lambda_node() is .Some(n) {
-        let close = find_end_line_lin(self__cx, self_, n.closing_loc().start().to_u32())
-        find_end_line_body(ds, de, self__cx, self_, n.body(), { => close })
-    } else if p.as_call_node() is .Some(n) {
-        let args: Vec<prism.Node> = ((match n.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-            let o34_: Vec<prism.Node> = []
-            for x33_ in a.arguments().iter() { o34_.push(x33_) }
-            o34_
-        })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-        if (match n.block() { .Some(x35_) if (match x35_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x35_), _ => Option<prism.Node>.None }) is .Some(b) { args.push(b) }
-        let close = (match n.closing_loc() { .Some(c) => find_end_line_lin(self__cx, self_, c.start().to_u32()), .None => p_line })
-        Option.Some(self_.args_end(self__cx, args, ds, de, close))
-    } else if p.as_super_node() is .Some(n) {
-        let args: Vec<prism.Node> = ((match n.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-            let o37_: Vec<prism.Node> = []
-            for x36_ in a.arguments().iter() { o37_.push(x36_) }
-            o37_
-        })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-        if (match n.block() { .Some(x38_) if (match x38_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x38_), _ => Option<prism.Node>.None }) is .Some(b) { args.push(b) }
-        let close = (match n.rparen_loc() { .Some(c) => find_end_line_lin(self__cx, self_, c.start().to_u32()), .None => p_line })
-        Option.Some(self_.args_end(self__cx, args, ds, de, close))
-    } else if p.as_array_node() is .Some(n) {
-        let args: Vec<prism.Node> = ({
-            let o40_: Vec<prism.Node> = []
-            for x39_ in n.elements().iter() { o40_.push(x39_) }
-            o40_
-        })
-        let close = (match n.closing_loc() { .Some(c) => find_end_line_lin(self__cx, self_, c.start().to_u32()), .None => p_line })
-        Option.Some(self_.args_end(self__cx, args, ds, de, close))
-    } else { Option<u64>.None }
-    (r ?? p_line)
-}
-
-/// Where a `begin`'s `rescue` node starts (its body's first line, else
-/// the first `rescue` keyword's); for a `begin` without `rescue`, its
-/// body's first line.
-pub fn Checker.rescue_expr_line(self_: Checker, self__cx: CheckerCx, n: prism.BeginNode) -> Option<u64> {
-    (match (match (match n.statements() { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) { .Some(f) => Option.Some(self_.start_line(self__cx, f)), .None => Option<u64>.None }) { .Some(x41_) => Option.Some(x41_), .None => (match n.rescue_clause() { .Some(r) => Option.Some(self_.start_line(self__cx, r.as_node())), .None => Option<u64>.None }) })
-}
-
-/// The def among a call's Parser children `args`: the next one's line,
-/// or the parent's (`close`).
-pub fn Checker.args_end(self_: Checker, self__cx: CheckerCx, args: [prism.Node], ds: u64, de: u64, close: u64) -> u64 {
-    let k = ({
-        let o43_: Option<u64> = .None
-        let i44_: u64 = 0
-        for x42_ in args {
-            let n = x42_
-            if (({
-                let l = n.location()
-                l.start() == ds && l.end() == de
-            })) {
-                o43_ = .Some(i44_)
-                break
-            }
-            i44_ += 1
-        }
-        o43_
-    })
-    match k {
-        .Some(k) if k + 1 < args.len() => self_.start_line(self__cx, args[k + 1])
-        _ => close
+/// [end_line_at] of one of the statements of a body.
+priv fn end_line_in_body(nodes: rn.cops.nodes.NodeIndex, id: u32, statements: prism.StatementsNode) -> u64 {
+    let body = statements.as_node()
+    let list = statements.body()
+    if next_start(list, id) is .Some(start) { return start }
+    let .Some(owner) = nodes.parent_node(body.index()) else { return body.location().start() }
+    // More than one statement are a `begin` without an `end`, unless they are the
+    // children of a `begin` that has one.
+    if list.len() > 1 && !is_delimited(owner) { return body.location().start() }
+    match owner.kind() {
+        .ProgramNode => nodes.node(id).location().end() - 1
+        .BeginNode => if owner.as_begin_node() is .Some(begin) { end_line_of_begin(begin, id, nodes) } else { 0 }
+        .ElseNode => end_line_of_else(owner, nodes.parent_node(owner.index()) ?? owner)
+        .EnsureNode => if nodes.parent_node(owner.index()) is .Some(outer) && rescue_start(outer) is .Some(start) { start } else { owner.location().start() }
+        .IfNode => end_line_of_if(owner)
+        _ => end_keyword_start(owner)
     }
 }
 
-/// `node.children[0]` when it is a Symbol that could name a parameter:
-/// `lvar`, `lvasgn`, `sym` and `def` (`super(a)`, `super(a = 1)`,
-/// `super(:a)`, `super(def a; end)`).
-pub fn first_child_symbol(n: prism.Node) -> Option<[u8]> {
-    if n.as_local_variable_read_node() is .Some(l) { .Some(l.name().as_slice()) } else if n.as_local_variable_write_node() is .Some(l) { .Some(l.name().as_slice()) } else if n.as_symbol_node() is .Some(s) { .Some(s.unescaped()) } else if n.as_def_node() is .Some(d) {
-        (if d.receiver().is_none() { Option.Some(d.name().as_slice()) } else { Option<[u8]>.None })
-    } else { .None }
+/// `kwbegin`, `(...)` or `#{...}`
+priv fn is_delimited(node: prism.Node) -> bool {
+    if node.as_begin_node() is .Some(begin) { return begin.begin_keyword_loc().is_some() && begin.rescue_clause().is_none() && begin.ensure_clause().is_none() }
+    node.kind() == .ParenthesesNode || node.kind() == .EmbeddedStatementsNode
 }
 
-pub fn configure_fetch(cop_config: rn.config.config.CopConfig, k: str) -> bool { (match cop_config.get(k) { .Some(v) => v.truthy(), .None => true }) }
+/// The next clause is the right sibling of the body of a `begin`. An empty
+/// `ensure` body is nil: the parent `ensure` starts at the `def`.
+priv fn end_line_of_begin(begin: prism.BeginNode, id: u32, nodes: rn.cops.nodes.NodeIndex) -> u64 {
+    if begin.rescue_clause() is .Some(clause) { return clause.as_node().location().start() }
+    if begin.ensure_clause() is .Some(clause) { return body_start(clause.statements()) ?? nodes.node(id).location().start() }
+    start_of(begin.end_keyword_loc(), begin.as_node())
+}
 
-pub fn investigate_kept(nodes: rn.cops.nodes.NodeIndex, a: u32) -> bool {
-    nodes.entered(a) || match (nodes.kind(a)) {
-        prism.Kind.StatementsNode | prism.Kind.ElseNode | prism.Kind.RescueNode | prism.Kind.EnsureNode => true
-        _ => false
+/// `outer` is the node with the `else`. In a `begin` its body is the last child
+/// of the `rescue` node.
+priv fn end_line_of_else(clause: prism.Node, outer: prism.Node) -> u64 {
+    match outer.kind() {
+        .BeginNode => rescue_start(outer) ?? clause.location().start()
+        // Parser's `unless` has the `else` body before the `then` body.
+        .UnlessNode => if outer.as_unless_node() is .Some(conditional) && body_start(conditional.statements()) is .Some(start) { start } else { end_keyword_start(outer) }
+        _ => end_keyword_start(outer)
     }
 }
 
-pub fn find_end_line_lin(self__cx: CheckerCx, self_: Checker, b: u32) -> u64 { self_.line(self__cx, b.to_u64()) }
-
-pub fn find_end_line_find(ds: u64, de: u64, stmts: Option<prism.Node>) -> Option<(Vec<prism.Node>, u64)> {
-    let s = (match stmts { .Some(t24_) => t24_, .None => return .None })
-    let list: Vec<prism.Node> = match s.as_statements_node() {
-        .Some(s) => ({
-            let o26_: Vec<prism.Node> = []
-            for x25_ in s.body().iter() { o26_.push(x25_) }
-            o26_
-        })
-        .None => [s]
+priv fn end_line_of_if(node: prism.Node) -> u64 {
+    if node.as_if_node() is .Some(conditional) && conditional.subsequent() is .Some(subsequent) {
+        let .Some(clause) = subsequent.as_else_node() else { return subsequent.location().start() }
+        if body_start(clause.statements()) is .Some(start) { return start }
     }
-    let k = (match ({
-        let o29_: Option<u64> = .None
-        let i30_: u64 = 0
-        for x28_ in list {
-            let n = x28_
-            if (({
-                let l = n.location()
-                l.start() == ds && l.end() == de
-            })) {
-                o29_ = .Some(i30_)
-                break
-            }
-            i30_ += 1
-        }
-        o29_
-    }) { .Some(t27_) => t27_, .None => return .None })
-    Option.Some((list, k))
+    end_keyword_start(node)
 }
 
-pub fn find_end_line_body(ds: u64, de: u64, self__cx: CheckerCx, self_: Checker, stmts: Option<prism.Node>, single: () -> u64) -> Option<u64> {
-    let (list, k) = (match find_end_line_find(ds, de, stmts) { .Some(t31_) => t31_, .None => return .None })
-    Option.Some(if list.len() == 1 { single() } else if k + 1 < list.len() { self_.start_line(self__cx, list[k + 1]) } else { self_.start_line(self__cx, list[0]) })
+/// Where the `rescue` node of a `begin` starts: at its body, else at the first
+/// `rescue`; for a `begin` without one, where its body does.
+priv fn rescue_start(node: prism.Node) -> Option<u64> {
+    let begin = node.as_begin_node()?
+    if body_start(begin.statements()) is .Some(start) { return .Some(start) }
+    .Some(begin.rescue_clause()?.as_node().location().start())
 }
 
-pub fn find_end_line_direct(ds: u64, de: u64, self__cx: CheckerCx, self_: Checker, stmts: Option<prism.Node>, close: u64) -> Option<u64> {
-    let (list, k) = (match find_end_line_find(ds, de, stmts) { .Some(t32_) => t32_, .None => return .None })
-    Option.Some(if k + 1 < list.len() { self_.start_line(self__cx, list[k + 1]) } else { close })
-}
+priv fn body_start(statements: Option<prism.StatementsNode>) -> Option<u64> { .Some(statements?.body().first()?.location().start()) }
 
-pub fn find_end_line_first_stmt_line(self__cx: CheckerCx, self_: Checker, s: Option<prism.StatementsNode>) -> Option<u64> {
-    (match (match s { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) { .Some(n) => Option.Some(self_.start_line(self__cx, n)), .None => Option<u64>.None })
-}
-
-pub fn find_end_line_if_parent(self__cx: CheckerCx, self_: Checker, n: prism.IfNode) -> u64 {
-    let elsif = (match n.if_keyword_loc() { .Some(k) => k.as_slice() == b"elsif", .None => false })
-    match n.end_keyword_loc() {
-        .Some(e) if !elsif => find_end_line_lin(self__cx, self_, e.start().to_u32())
-        _ => self_.start_line(self__cx, n.as_node())
+/// Where Parser's `loc.end` is, or else the node starts.
+priv fn end_keyword_start(node: prism.Node) -> u64 {
+    match node.kind() {
+        .IfNode => if node.as_if_node() is .Some(conditional) && !(conditional.if_keyword_loc() is .Some(keyword) && keyword.as_slice() == b"elsif") { start_of(conditional.end_keyword_loc(), node) } else { node.location().start() }
+        .UnlessNode => if node.as_unless_node() is .Some(conditional) { start_of(conditional.end_keyword_loc(), node) } else { 0 }
+        .WhileNode => if node.as_while_node() is .Some(loop_) { start_of(loop_.end_keyword_loc(), node) } else { 0 }
+        .UntilNode => if node.as_until_node() is .Some(loop_) { start_of(loop_.end_keyword_loc(), node) } else { 0 }
+        .DefNode => if node.as_def_node() is .Some(definition) { start_of(definition.end_keyword_loc(), node) } else { 0 }
+        // These end with their `end` or bracket.
+        .ForNode | .CaseNode | .CaseMatchNode | .ClassNode | .ModuleNode | .SingletonClassNode => node.location().end() - 1
+        .BlockNode | .LambdaNode | .ParenthesesNode | .EmbeddedStatementsNode | .PostExecutionNode | .PreExecutionNode => node.location().end() - 1
+        _ => node.location().start()
     }
-}
-
-pub fn find_end_line_unless_parent(self__cx: CheckerCx, self_: Checker, n: prism.UnlessNode) -> u64 {
-    (match n.end_keyword_loc() { .Some(e) => find_end_line_lin(self__cx, self_, e.start().to_u32()), .None => self_.start_line(self__cx, n.as_node()) })
 }

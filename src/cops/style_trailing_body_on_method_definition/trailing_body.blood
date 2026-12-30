@@ -1,240 +1,241 @@
+/// The `TrailingBody` mixin and `LineBreakCorrector.correct_trailing_body`.
 namespace rn.cops.style_trailing_body_on_method_definition.trailing_body
 
-/// The Parser body node (`node.to_a.last`) as the mixin sees it.
+/// What the mixin reads from the configuration.
 @derive(Copy)
-pub struct Body {
-    /// The body's expression (`source_range`).
-    begin: u64
-    end: u64
-    /// `first_part_of(body)`; `None` for an empty `(begin)` (`()`),
-    /// where upstream calls `source_range` on nil.
-    first_part: Option<(u64, u64)>
+pub struct Settings {
+    width: u64
+    /// Whether the AST comes from Prism's Parser translation: the `rescue`
+    /// ranges differ between the engines.
+    prism: bool
 }
 
-/// `cop_config['IndentationWidth'] ||
-/// config.for_cop('Layout/IndentationWidth')['Width'] || 2`. A width
-/// that is not a non-negative integer goes to the bridge.
-pub fn configured_indentation_width(cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<u64, str> {
-    if cop_config.get("IndentationWidth") is .Some(v) && v.truthy() { return width_of(v) }
-    if config.for_cop("Layout/IndentationWidth") is .Some(c) && c.get("Width") is .Some(v) && v.truthy() { return width_of(v) }
-    .Ok(2)
-}
-
-fn width_of(value: rn.config.value.Value) -> Result<u64, str> {
-    match value {
-        rn.config.value.Value.Int(i) if i >= 0 => .Ok(i.to_u64())
-        v => .Err("unsupported indentation width ${v.to_s()}")
-    }
-}
-
-/// Whether the file's AST comes from Prism's Parser translation (the
-/// `rescue` ranges differ between the engines).
-pub fn prism_engine(config: rn.config.config.Config) -> Result<bool, str> {
+pub fn settings(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<Settings, str> {
+    let width = configured_indentation_width(options, config)?
     match config.parser_engine() {
-        "parser_prism" => .Ok(true)
-        "parser_whitequark" => .Ok(false)
+        "parser_prism" => .Ok(Settings { width, prism: true })
+        "parser_whitequark" => .Ok(Settings { width, prism: false })
         other => .Err("unsupported ParserEngine ${other}")
     }
 }
 
-pub fn range(node: prism.Node) -> (u64, u64) {
-    let l = node.location()
-    (l.start(), l.end())
+/// `cop_config['IndentationWidth'] ||
+/// config.for_cop('Layout/IndentationWidth')['Width'] || 2`. A width that is
+/// not a non-negative integer goes to the bridge.
+pub fn configured_indentation_width(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<u64, str> {
+    if options.get("IndentationWidth") is .Some(value) && value.truthy() { return width_of(value) }
+    if config.for_cop("Layout/IndentationWidth") is .Some(layout) && layout.get("Width") is .Some(value) && value.truthy() {
+        return width_of(value)
+    }
+    .Ok(2)
 }
 
-/// The Parser body for a Prism `def`/`class`/`module` body; `None` when
-/// Parser has none.
-pub fn body(node: prism.Node, src: [u8], prism: bool) -> Option<Body> {
-    if node.as_statements_node() is .Some(s) {
-        let stmts: Vec<prism.Node> = ({
-            let o8_: Vec<prism.Node> = []
-            for x7_ in s.body().iter() { o8_.push(x7_) }
-            o8_
-        })
-        if stmts.len() == 0 { return .None }
-        if stmts.len() == 1 { return .Some(single(stmts[0])) }
-        let first = stmts[0]
-        let last = stmts[stmts.len() - 1]
-        return .Some(Body { begin: range(first).0, end: range(last).1, first_part: Option.Some(range(first)) })
+priv fn width_of(value: rn.config.value.Value) -> Result<u64, str> {
+    match value {
+        .Int(width) if width >= 0 => .Ok(width.to_u64())
+        other => .Err("unsupported indentation width ${other.to_s()}")
     }
-    if node.as_begin_node() is .Some(b) && b.begin_keyword_loc().is_none() {
-        let (begin, end) = (match begin_body(b, src, prism) { .Some(t12_) => t12_, .None => return .None })
-        return .Some(Body { begin, end, first_part: Option.Some((begin, end)) })
+}
+
+/// The Parser body node (`node.to_a.last`) as the mixin sees it.
+@derive(Copy)
+priv struct Body {
+    /// Where the body's expression (`source_range`) starts.
+    begin: u64
+    /// `first_part_of(body)`; `None` for an empty `(begin)` (`()`), where
+    /// upstream calls `source_range` on nil.
+    first_part: Option<(u64, u64)>
+}
+
+/// `on_def` and friends: the offense at `first_part_of(body)` when the body of
+/// a multi-line `node` starts on its first line. An empty `(begin)` body raises
+/// `NoMethodError` upstream, recorded at the node.
+pub fn Settings.check(
+    settings: Settings,
+    file: rn.cops.FileContext,
+    cop_name: str,
+    message: str,
+    node: prism.Location,
+    keyword: u64,
+    node_body: Option<prism.Node>,
+) -> Option<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer } {
+    let inner = node_body?
+    let lines = file.source.line_index()
+    let line = lines.line_of(node.start())
+    if line == lines.line_of(node.end()) { return .None }
+    let body = parser_body(inner, file.source.raw, settings.prism)?
+    if lines.line_of(body.begin) != line { return .None }
+    let .Some(part) = body.first_part else {
+        let (row, column) = lines.line_col(node.start())
+        file.cop_error(rn.cops.CopError { cop: cop_name.clone(), line: .Some(row), column: .Some(column), class: "NoMethodError", message: "undefined method `source_range' for nil" })
+        return .None
+    }
+    let offense = rn.offense.Offense.new(cop_name, message.clone(), part.0, part.1)
+    offense.correctable = true
+    offense.corrector = correction(file, node.start(), node.end(), keyword, body.begin, part, settings.width)
+    .Some(move offense)
+}
+
+/// The Parser body for a Prism `def`, `class` or `module` body; `None` when
+/// Parser has none.
+priv fn parser_body(node: prism.Node, src: [u8], prism: bool) -> Option<Body> {
+    if node.as_statements_node() is .Some(statements) {
+        let list = statements.body()
+        let first = list.first()?
+        if list.len() == 1 { return .Some(single(first)) }
+        let range = first.location()
+        return .Some(Body { begin: range.start(), first_part: .Some((range.start(), range.end())) })
+    }
+    if node.as_begin_node() is .Some(block) && block.begin_keyword_loc().is_none() {
+        let (begin, end) = begin_body(block, src, prism)?
+        return .Some(Body { begin, first_part: .Some((begin, end)) })
     }
     .Some(single(node))
 }
 
 /// A single statement: itself, or a parenthesized `begin`.
-pub fn single(node: prism.Node) -> Body {
-    let (begin, end) = range(node)
-    let first_part = match node.as_parentheses_node() {
-        .Some(p) => match p.body() {
-            .None => Option<(u64, u64)>.None
-            .Some(b) => match b.as_statements_node() {
-                .Some(s) => (match s.body().first() { .Some(n) => Option.Some(range(n)), .None => Option<(u64, u64)>.None })
-                .None => Option.Some(range(b))
-            }
-        }
-        .None => Option.Some((begin, end))
+priv fn single(node: prism.Node) -> Body {
+    let range = node.location()
+    let begin = range.start()
+    let .Some(parentheses) = node.as_parentheses_node() else { return Body { begin, first_part: .Some((begin, range.end())) } }
+    let .Some(inner) = parentheses.body() else { return Body { begin, first_part: .None } }
+    let first = match inner.as_statements_node() {
+        .Some(statements) => statements.body().first()
+        .None => Option.Some(inner)
     }
-    Body { begin, end, first_part }
+    let first_part: Option<(u64, u64)> = match first {
+        .Some(n) => .Some((n.location().start(), n.location().end()))
+        .None => .None
+    }
+    Body { begin, first_part }
 }
 
-/// The expression of `begin_body`'s `rescue`/`ensure` node.
-pub fn begin_body(b: prism.BeginNode, src: [u8], prism: bool) -> Option<(u64, u64)> {
-    let compound = (match (match (match b.statements() { .Some(s) => Option<Vec<prism.Node>>.Some(({
-        let o15_: Vec<prism.Node> = []
-        for x14_ in s.body().iter() { o15_.push(x14_) }
-        o15_
-    })), .None => Option<Vec<prism.Node>>.None }) { .Some(x13_) if (match x13_ { v => !v.is_empty() }) => Option.Some(x13_), _ => Option<Vec<prism.Node>>.None }) { .Some(v) => Option.Some((range(v[0]).0, range(v[v.len() - 1]).1)), .None => Option<(u64, u64)>.None })
-    let result = compound
-    if b.rescue_clause() is .Some(first) {
-        let keyword = first.keyword_loc().start()
-        let last_end: u64 = 0
-        let clause = Option.Some(first)
-        while clause is .Some(rc) {
-            last_end = resbody_end(b, rc, src, prism)
-            clause = rc.subsequent()
-        }
-        let end = match b.else_clause() {
-            .Some(e) => match (match e.statements() { .Some(s) => Option<Vec<prism.Node>>.Some(({
-                let o17_: Vec<prism.Node> = []
-                for x16_ in s.body().iter() { o17_.push(x16_) }
-                o17_
-            })), .None => Option<Vec<prism.Node>>.None }) {
-                .Some(v) if !v.is_empty() => range(v[v.len() - 1]).1
-                _ => e.else_keyword_loc().end()
-            }
-            .None => last_end
-        }
-        let begin = (match compound { .Some(c) => c.0, .None => keyword })
-        result = Option.Some((begin, end))
+priv fn last_end(statements: Option<prism.StatementsNode>) -> Option<u64> {
+    .Some(statements?.body().last()?.location().end())
+}
+
+/// The expression of `begin_body`'s `rescue` or `ensure` node.
+priv fn begin_body(block: prism.BeginNode, src: [u8], prism: bool) -> Option<(u64, u64)> {
+    let range: Option<(u64, u64)> = .None
+    if block.statements() is .Some(statements) && statements.body().first() is .Some(first) && statements.body().last() is .Some(last) {
+        range = .Some((first.location().start(), last.location().end()))
     }
-    if b.ensure_clause() is .Some(e) {
-        let kw = e.ensure_keyword_loc()
-        let end = match (match e.statements() { .Some(s) => Option<Vec<prism.Node>>.Some(({
-            let o19_: Vec<prism.Node> = []
-            for x18_ in s.body().iter() { o19_.push(x18_) }
-            o19_
-        })), .None => Option<Vec<prism.Node>>.None }) {
-            .Some(v) if !v.is_empty() => range(v[v.len() - 1]).1
-            _ => kw.end()
+    if block.rescue_clause() is .Some(first) {
+        let begin = if range is .Some(r) { r.0 } else { first.keyword_loc().start() }
+        let clause = first
+        while clause.subsequent() is .Some(next) { clause = next }
+        let end = match block.else_clause() {
+            .Some(other) => last_end(other.statements()) ?? other.else_keyword_loc().end()
+            .None => resbody_end(block, clause, src, prism)
         }
-        let begin = (match result { .Some(r) => r.0, .None => kw.start() })
-        result = Option.Some((begin, end))
+        range = .Some((begin, end))
     }
-    result
+    if block.ensure_clause() is .Some(ensure) {
+        let keyword = ensure.ensure_keyword_loc()
+        let begin = if range is .Some(r) { r.0 } else { keyword.start() }
+        range = .Some((begin, last_end(ensure.statements()) ?? keyword.end()))
+    }
+    range
 }
 
 /// The end of a `resbody` (`rescue_body_map`): its statements, else its
 /// `then` token, exception variable, exception list or keyword.
-pub fn resbody_end(b: prism.BeginNode, rc: prism.RescueNode, src: [u8], prism: bool) -> u64 {
-    if (match (match rc.statements() { .Some(s) => Option<Vec<prism.Node>>.Some(({
-        let o24_: Vec<prism.Node> = []
-        for x23_ in s.body().iter() { o24_.push(x23_) }
-        o24_
-    })), .None => Option<Vec<prism.Node>>.None }) { .Some(x22_) if (match x22_ { v => !v.is_empty() }) => Option.Some(x22_), _ => Option<Vec<prism.Node>>.None }) is .Some(v) { return range(v[v.len() - 1]).1 }
-    let after = ((match (match rc.reference() { .Some(r) => Option.Some(range(r).1), .None => Option<u64>.None }) { .Some(x27_) => Option.Some(x27_), .None => (match ({
-        let o26_: Option<prism.Node> = .None
-        for x25_ in rc.exceptions().iter() { o26_ = .Some(x25_) }
-        o26_
-    }) { .Some(e) => Option.Some(range(e).1), .None => Option<u64>.None }) }) ?? rc.keyword_loc().end())
-    let then = if prism { prism_semicolon(b, rc, src, after) } else {
-        (match (match rc.then_keyword_loc() { .Some(t) => Option.Some(t.end()), .None => Option<u64>.None }) { .Some(x28_) => Option.Some(x28_), .None => whitequark_semicolon(src, after) })
+priv fn resbody_end(block: prism.BeginNode, clause: prism.RescueNode, src: [u8], prism: bool) -> u64 {
+    if last_end(clause.statements()) is .Some(end) { return end }
+    let after = if clause.reference() is .Some(reference) {
+        reference.location().end()
+    } else if clause.exceptions().last() is .Some(exception) {
+        exception.location().end()
+    } else {
+        clause.keyword_loc().end()
     }
-    (then ?? after)
+    if prism { return prism_semicolon(block, clause, src, after) ?? after }
+    if clause.then_keyword_loc() is .Some(then) { return then.end() }
+    whitequark_semicolon(src, after) ?? after
 }
 
-/// whitequark's `then` rule: a `;` term right after the exceptions
-/// (a newline term is no token).
-pub fn whitequark_semicolon(src: [u8], i: u64) -> Option<u64> {
-    let i = i
-    loop {
-        match rs.seq.get(src, i) {
-            .Some(' ' | '\t' | 0x0b | 0x0c | '\r') => { i += 1 }
-            .Some('\\') if rs.seq.get(src, i + 1) == Option.Some('\n') => { i += 2 }
-            .Some('\\') if src[i + 1..].starts_with(b"\r\n") => { i += 3 }
-            .Some(';') => return .Some(i + 1)
+/// whitequark's `then` rule: a `;` term right after the exceptions (a newline
+/// term is no token).
+priv fn whitequark_semicolon(src: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i < src.len() {
+        match src[i] {
+            ' ' | '\t' | 0x0b | 0x0c | '\r' => i += 1
+            '\\' if src[i + 1..].starts_with(b"\n") => i += 2
+            '\\' if src[i + 1..].starts_with(b"\r\n") => i += 3
+            ';' => return .Some(i + 1)
             _ => return .None
         }
     }
+    .None
 }
 
 /// Prism's translation: `srange_semicolon(find_start_offset,
-/// find_end_offset)`, `/\A\s*;/` on the source between Prism's offsets
-/// (a newline before the `;` matches too).
-pub fn prism_semicolon(b: prism.BeginNode, rc: prism.RescueNode, src: [u8], start: u64) -> Option<u64> {
-    let end = ((match (match (match (match (match rc.statements() { .Some(s) => Option.Some(s.location().start()), .None => Option<u64>.None }) { .Some(x32_) => Option.Some(x32_), .None => (match rc.subsequent() { .Some(s) => Option.Some(s.location().start()), .None => Option<u64>.None }) }) { .Some(x31_) => Option.Some(x31_), .None => (match b.else_clause() { .Some(e) => Option.Some(e.location().start()), .None => Option<u64>.None }) }) { .Some(x30_) => Option.Some(x30_), .None => (match b.ensure_clause() { .Some(e) => Option.Some(e.location().start()), .None => Option<u64>.None }) }) { .Some(x29_) => Option.Some(x29_), .None => (match b.end_keyword_loc() { .Some(e) => Option.Some(e.start()), .None => Option<u64>.None }) }) ?? start + 1)
-    let slice = (match rs.bytes.slice(src, start, std.num.min(end, src.len())) { .Some(t33_) => t33_, .None => return .None })
-    let ws = ({
-        let o35_: u64 = 0
-        for q36_ in slice {
-            let c = q36_
-            if !(match c {
-                ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
-                _ => false
-            }) { break }
-            o35_ += 1
-        }
-        o35_
-    })
-    (if (rs.seq.get(slice, ws) == Option.Some(';')) { Option.Some(start + ws + 1) } else { Option<u64>.None })
-}
-
-/// `trailing_body?(node)`: the body starts on the node's first line and
-/// the node spans several lines.
-pub fn trailing_body(lines: rn.source.LineIndex, node: (u64, u64), body: Body) -> bool {
-    let first = lines.line_of(node.0)
-    first != lines.line_of(node.1) && first == lines.line_of(body.begin)
-}
-
-/// The offense at `first_part_of(body)` with
-/// `LineBreakCorrector.correct_trailing_body`, or the `NoMethodError`
-/// upstream raises for an empty `(begin)` body (recorded at the node).
-pub fn offense(file: rn.cops.FileContext, cop_name: str, message: str, node: (u64, u64), keyword: u64, body: Body, width: u64) -> Option<rn.offense.Offense> needs { rn.cops.Report, rn.tokens.lex.Lexer } {
-    let idx = file.source.line_index()
-    let .Some(part) = body.first_part else {
-        let (line, column) = idx.line_col(node.0)
-        file.cop_error(rn.cops.CopError { cop: "${cop_name}", line: Option.Some(line), column: Option.Some(column), class: "NoMethodError", message: "undefined method `source_range' for nil" })
-        return .None
+/// find_end_offset)`, `/\A\s*;/` on the source between Prism's offsets (a
+/// newline before the `;` matches too).
+priv fn prism_semicolon(block: prism.BeginNode, clause: prism.RescueNode, src: [u8], start: u64) -> Option<u64> {
+    let bound = if clause.statements() is .Some(statements) {
+        statements.location().start()
+    } else if clause.subsequent() is .Some(next) {
+        next.location().start()
+    } else if block.else_clause() is .Some(other) {
+        other.location().start()
+    } else if block.ensure_clause() is .Some(ensure) {
+        ensure.location().start()
+    } else if block.end_keyword_loc() is .Some(end) {
+        end.start()
+    } else {
+        start + 1
     }
-    let corrector = correct_trailing_body(file, node, keyword, body, part, width)
-    .Some(rn.offense.Offense { cop_name: "${cop_name}", severity: rn.offense.Severity.Convention, message: "${message}", begin: part.0, end: part.1, correctable: true, corrector, ..rn.offense.Offense.default() })
+    let bound = std.num.min(bound, src.len())
+    let i = start
+    while i < bound && rn.cops.util.is_space(src[i]) { i += 1 }
+    if i < bound && src[i] == ';' { .Some(i + 1) } else { .None }
 }
 
-/// `LineBreakCorrector.correct_trailing_body`: break the line before
-/// the body, move the node line's comment above the node, and remove
-/// the `;` between the node's head and its body.
-pub fn correct_trailing_body(file: rn.cops.FileContext, node: (u64, u64), keyword: u64, body: Body, part: (u64, u64), width: u64) -> Option<rn.corrector.Corrector> needs { rn.tokens.lex.Lexer } {
+/// `LineBreakCorrector.correct_trailing_body`: break the line before the body,
+/// move the node line's comment above the node, and remove the `;` between the
+/// node's head and its body.
+priv fn correction(
+    file: rn.cops.FileContext,
+    begin: u64,
+    end: u64,
+    keyword: u64,
+    body_begin: u64,
+    part: (u64, u64),
+    width: u64,
+) -> Option<rn.corrector.Corrector> needs { rn.tokens.lex.Lexer } {
     let src = file.source
-    let idx = src.line_index()
-    let column = idx.line_col(keyword).1
-    let c = rn.corrector.Corrector.new(src.raw.len())
-    // break_line_before
-    let text = "\n${rs.text.repeat(" ", column + width)}"
-    (match rs.res.ok(c.insert_before(part.0, part.1, text)) { .Some(t37_) => t37_, .None => return .None })
-    // move_comment: `processed_source.comment_at_line(node.line)`.
+    let lines = src.line_index()
+    let column = lines.line_col(keyword).1
+    let corrector = rn.corrector.Corrector.new(src.raw.len())
+    // `break_line_before`
+    let line_break = "\n${std.text.repeat(" ", column + width)}"
+    if corrector.insert_before(part.0, part.1, line_break).is_err() { return .None }
+
+    // `move_comment`: `processed_source.comment_at_line(node.line)`.
     let tokens = file.tokens()
-    let line = idx.line_of(node.0)
-    let found: Option<(u64, u64)> = .None
-    for t in tokens.sorted() {
-        if t.comment() && idx.line_of(t.begin) == line { found = .Some((t.begin, t.end)) }
+    let line = lines.line_of(begin)
+    let comment: Option<(u64, u64)> = .None
+    for token in tokens.sorted() {
+        if token.comment() && lines.line_of(token.begin) == line { comment = .Some((token.begin, token.end)) }
     }
-    if found is .Some(span) {
-        let (comment_begin, comment_end) = span
-        let end = comment_end
-        if end > comment_begin && src.raw[end - 1] == '\r' && rs.seq.get(src.raw, end) == Option.Some('\n') { end -= 1 }
-        let text = "${src.text(comment_begin, end)}\n${rs.text.repeat(" ", column)}"
-        (match rs.res.ok(c.insert_before(node.0, node.1, text)) { .Some(t41_) => t41_, .None => return .None })
-        (match rs.res.ok(c.remove(comment_begin, end)) { .Some(t42_) => t42_, .None => return .None })
+    if comment is .Some(found) {
+        let (from, to) = found
+        if to > from && src.raw[to - 1] == '\r' && src.raw[to..].starts_with(b"\n") { to -= 1 }
+        let moved = "${src.text(from, to)}\n${std.text.repeat(" ", column)}"
+        if corrector.insert_before(begin, end, moved).is_err() { return .None }
+        if corrector.remove(from, to).is_err() { return .None }
     }
-    // remove_semicolon: the first `;` after the node's start on the
-    // body's line, left of the body.
-    let body_line = idx.line_of(body.begin)
-    if rs.seq.find(tokens.sorted(), { t => ({
-        t.semicolon() && t.end > node.0 && idx.line_of(t.begin) == body_line && t.begin < body.begin
-    }) }) is .Some(semi) {
-        (match rs.res.ok(c.remove(semi.begin, semi.end)) { .Some(t43_) => t43_, .None => return .None })
+
+    // `remove_semicolon`: the first `;` after the node's start on the body's
+    // line, left of the body.
+    let body_line = lines.line_of(body_begin)
+    for token in tokens.sorted() {
+        if token.semicolon() && token.end > begin && lines.line_of(token.begin) == body_line && token.begin < body_begin {
+            if corrector.remove(token.begin, token.end).is_err() { return .None }
+            break
+        }
     }
-    .Some(move c)
+    .Some(move corrector)
 }

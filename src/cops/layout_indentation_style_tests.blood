@@ -1,59 +1,34 @@
 namespace rn.cops.layout_indentation_style
 
-/// (line, 1-based column, length, message) per offense, and the source with
-/// every offense's edits applied.
-priv fn run(src: [u8], options: str) -> (Vec<(u64, u64, u64, str)>, Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
-    let run_ = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n${options}", COP_NAME, src)
-    let offenses = run_.offenses.clone()
-    rs.seq.sort_by_key(mut offenses, { o => o.begin })
-    let source = rn.source.SourceFile.from_bytes("t.rb", src.to_vec())
-    let idx = source.line_index()
-    let summary: Vec<(u64, u64, u64, str)> = []
-    for o in offenses {
-        let (l, c) = idx.line_col(o.begin)
-        summary.push((l, c + 1, idx.char_len(o.begin, o.end), o.message.clone()))
-    }
-    (move summary, corrected(src, offenses))
-}
-
-/// `src» with every offense's correction applied, last edit first.
-priv fn corrected(src: [u8], offenses: [rn.offense.Offense]) -> Vec<u8> {
-    let edits: Vec<(u64, u64, Vec<u8>)> = []
-    for o in offenses {
-        if o.corrector is .Some(c) {
-            for e in c.as_replacements() { edits.push((e.0, e.1, e.2.clone())) }
-        } else {
-            for e in o.edits { edits.push((e.begin, e.end, e.replacement.clone())) }
-        }
-    }
-    rs.seq.sort_by_key(mut edits, { e => e.0 })
-    let out = src.to_vec()
-    let i = edits.len()
-    while i > 0 {
-        i -= 1
-        rs.bytes.splice(mut out, edits[i].0, edits[i].1, edits[i].2)
-    }
-    move out
-}
-
 priv const TAB: str = "Tab detected in indentation."
 priv const SPACE: str = "Space detected in indentation."
 
-priv fn lines_of(v: [(u64, u64)], msg: str) -> Vec<(u64, u64, u64, str)> {
-    let out: Vec<(u64, u64, u64, str)> = []
-    for p in v { out.push((p.0, 1, p.1, msg.clone())) }
-    move out
+/// (line, 1-based column, length, message) per offense, and the source with
+/// every offense's edits applied.
+priv fn run(source: [u8], options: str) -> (Vec<(u64, u64, u64, str)>, Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer, std.sys.Threads } {
+    let run = rn.testing.run_cop("AllCops:\n  TargetRubyVersion: 3.4\n${options}", COP_NAME, source)
+    let file = rn.source.SourceFile.from_bytes("t.rb", source.to_vec())
+    let index = file.line_index()
+    let found: Vec<(u64, u64, u64, str)> = []
+    for offense in run.offenses {
+        let (line, column) = index.line_col(offense.begin)
+        found.push((line, column + 1, index.char_len(offense.begin, offense.end), offense.message.clone()))
+    }
+    (move found, rn.testing.apply(source, run.offenses))
 }
 
+/// Offenses of these lines and lengths, each at the start of its line.
+priv fn lines_of(lines: [(u64, u64)], message: str) -> Vec<(u64, u64, u64, str)> { [(line, 1, length, message.clone()) for (line, length) in lines] }
+
 priv fn replaced(style: Style, move width: Width, text: [u8]) -> str {
-    let c = Configured { style, width: move width }
-    match c.replacement(text) {
-        .Ok(r) => "ok ${rs.opt.unwrap(rs.bytes.utf8(r))}"
-        .Err(e) => "${e.0}: ${e.1}"
+    let cop = Configured { style, width: move width }
+    match cop.replacement(text) {
+        .Ok(replacement) => "ok ${std.text.from_utf8_lossy(replacement)}"
+        .Err((class, message)) => "${class}: ${message}"
     }
 }
 
-priv fn other(class: str, coerced: str) -> Width { Width.Other { class: class.clone(), coerced: coerced.clone() } }
+priv fn other(class: str, coerced: str) -> Width { .Other { class: class.clone(), coerced: coerced.clone() } }
 
 test "spaces style reports through the last leading tab" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
@@ -66,7 +41,7 @@ test "spaces style reports through the last leading tab" {
 test "string literals and heredoc bodies are skipped" {
     provide { std.sys.Host, std.sys.Threads.Live, rx.Cache, rn.config.libyaml.C, prism.C, rn.tokens.lex.Lexer } {
         // Delimited strings, xstrs and heredoc bodies are skipped; the
-        // terminator's indentation, `%w» elements, regexps, dsyms, `=begin»
+        // terminator's indentation, `%w` elements, regexps, dsyms, `=begin`
         // comments and the second line of an implicit concatenation are not.
         let src = b"x = \"a\n\tb\n\t\"\ny = <<-A\n\tbody\n\tA\nz = <<~B\n\t\tone #{\"\n\tinner\"}\n\t  B\nw = `ls\n\tfoo`\nv = %w[a\n\tb]\nr = /a\n\tb/\ns = :\"a\n\tb\"\n=begin\n\tin comment\n=end\n\"a\" \\\n\t\"b\"\n"
         let (offenses, _) = run(src, "")

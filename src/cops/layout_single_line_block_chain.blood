@@ -2,171 +2,102 @@ namespace rn.cops.layout_single_line_block_chain
 
 pub const COP_NAME: str = "Layout/SingleLineBlockChain"
 
-pub const MSG: str = "Put method call on a separate line if chained to a single line block."
-
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutSingleLineBlockChain), notes: "0 diffs (cop enabled via --only / -c): spec corpus (6 offenses), 5 default repos (8503), 2 config variants incl. AutoCorrect: false, edge cases (&., numbered/it blocks, lambdas, super, .(), op-assign/masgn targets, heredocs, CRLF, BOM, tabs, multibyte); -a/-A acdiff 0 diffs" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct SingleLineBlockChain {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutSingleLineBlockChain(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Settings {
+pub struct Configured {}
 
-}
-
-pub fn SingleLineBlockChain.name(self_: SingleLineBlockChain) -> str from {} { COP_NAME }
-
-pub fn SingleLineBlockChain.configure(self_: SingleLineBlockChain, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    // No parameters; `Severity` and `AutoCorrect` are applied by the runner.
-    .Ok(rn.cops.ConfiguredCop.LayoutSingleLineBlockChainSettings(Box.new(Settings {})))
-}
-
-pub fn SingleLineBlockChain.native_autocorrect(self_: SingleLineBlockChain) -> bool { true }
-
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (v, v_cx) = (Checker { offenses: [], seen: Set.new() }, CheckerCx { src: file.source })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.CallOperatorWriteNode, prism.Kind.CallOrWriteNode, prism.Kind.CallAndWriteNode, prism.Kind.CallTargetNode]) {
-        let node = nodes.node(id)
-        if node.as_call_node() is .Some(node) {
-            // `selector_range`: `l.(1)` has no selector, so the `(` instead.
-            let selector = if node.message_loc().is_none() && node.name().as_slice() == b"call" { node.opening_loc() } else { node.message_loc() }
-            v.on_send(v_cx, node.receiver(), node.call_operator_loc(), selector)
-        } else if node.as_call_operator_write_node() is .Some(node) {
-            v.on_send(v_cx, node.receiver(), node.call_operator_loc(), node.message_loc())
-        } else if node.as_call_or_write_node() is .Some(node) {
-            v.on_send(v_cx, node.receiver(), node.call_operator_loc(), node.message_loc())
-        } else if node.as_call_and_write_node() is .Some(node) {
-            v.on_send(v_cx, node.receiver(), node.call_operator_loc(), node.message_loc())
-        } else if node.as_call_target_node() is .Some(node) {
-            v.on_send(v_cx, Option.Some(node.receiver()), Option.Some(node.call_operator_loc()), Option.Some(node.message_loc()))
-        }
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.BlockNode) {
+        let .Some(block) = nodes.node(id).as_block_node() else { continue }
+        // The call the block is given to is Parser's `block` node.
+        let .Some(call) = nodes.parent(id) else { continue }
+        if check(call, block.opening_loc(), block.closing_loc(), file) is .Some(offense) { offenses.push(move offense) }
     }
-    v.offenses
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    src: view rn.source.SourceFile
-}
-
-pub struct Checker {
-    offenses: Vec<rn.offense.Offense>
-    /// `Cop::Base#add_offense` drops a second offense at a reported range.
-    seen: Set<(u64, u64)>
-}
-
-/// The `loc.begin` / `loc.end` (`{`/`do` and `}`/`end`) of the Parser
-/// `any_block` node `node` is, if it is one.
-pub fn block_delimiters(node: prism.Node) -> Option<(prism.Location, prism.Location)> {
-    if node.as_lambda_node() is .Some(lambda) { return .Some((lambda.opening_loc(), lambda.closing_loc())) }
-    let block = if node.as_call_node() is .Some(call) {
-        (match (match call.block() { .Some(t1_) => t1_, .None => return .None }).as_block_node() { .Some(t0_) => t0_, .None => return .None })
-    } else if node.as_super_node() is .Some(sup) {
-        (match (match sup.block() { .Some(t3_) => t3_, .None => return .None }).as_block_node() { .Some(t2_) => t2_, .None => return .None })
-    } else {
-        (match (match node.as_forwarding_super_node() { .Some(t5_) => t5_, .None => return .None }).block() { .Some(t4_) => t4_, .None => return .None })
+    for id in nodes.ids_of(.LambdaNode) {
+        let .Some(lambda) = nodes.node(id).as_lambda_node() else { continue }
+        if check(id, lambda.opening_loc(), lambda.closing_loc(), file) is .Some(offense) { offenses.push(move offense) }
     }
-    .Some((block.opening_loc(), block.closing_loc()))
+    move offenses
 }
 
-/// `on_send` / `on_csend`. `selector` is `selector_range(node)`: the
-/// selector, or for `foo.()` (no selector) the opening parenthesis.
-pub fn Checker.on_send(mut self_: Checker, self__cx: CheckerCx, receiver: Option<prism.Node>, dot: Option<prism.Location>, selector: Option<prism.Location>) {
-    let .Some(receiver) = receiver else { return }
-    let .Some((begin, end)) = self_.offending_range(self__cx, receiver, dot, selector) else { return }
-    if self_.heredoc_opened_before(self__cx, receiver, begin) { return }
-    if !self_.seen.insert((begin, end)) { return }
-    // `corrector.insert_before(range, "\n")`
-    let corrector = rn.corrector.Corrector.new(self__cx.src.raw.len())
-    if corrector.insert_before(begin, end, "\n").is_err() { return }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: MSG.clone(), begin, end, correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+/// `offending_range`, from the block's side: reports the dot and selector
+/// of the call that `receiver`, a block, is the receiver of.
+priv fn check(receiver: u32, open: prism.Location, close: prism.Location, file: rn.cops.FileContext) -> Option<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let index = file.source.line_index()
+    let line = index.line_of(close.start())
+    if index.line_of(open.start()) < line { return .None }
+    let parent = nodes.parent(receiver)?
+    // A receiver is its call's first child; no other block comes first.
+    if parent + 1 != receiver { return .None }
+    let (dot, selector) = dot_and_selector(nodes.node(parent))?
+
+    // `call_method_after_block?`
+    let (dot_line, dot_column) = index.line_col(dot.start())
+    let (_, selector_column) = index.line_col(selector.start())
+    if dot_line > line + 1 || dot_column >= selector_column { return .None }
+    if heredoc_opened_on(dot_line, receiver, file) { return .None }
+
+    let corrector = rn.corrector.Corrector.new(file.source.raw.len())
+    let _ = corrector.insert_before(dot.start(), selector.end(), "\n")
+    let message = "Put method call on a separate line if chained to a single line block."
+    .Some(rn.offense.Offense.new(COP_NAME, message, dot.start(), selector.end()).corrected_with(move corrector))
 }
 
-/// `offending_range`: the dot through the selector, for a dot on the
-/// closing line of a single line block receiver.
-pub fn Checker.offending_range(self_: Checker, self__cx: CheckerCx, receiver: prism.Node, dot: Option<prism.Location>, selector: Option<prism.Location>) -> Option<(u64, u64)> {
-    let (open, close) = (match block_delimiters(receiver) { .Some(t6_) => t6_, .None => return .None })
-    let closing_line = rn.cops.util.line0(self__cx.src, close.start())
-    if rn.cops.util.line0(self__cx.src, open.start()) < closing_line { return .None }
-    let dot = (match dot { .Some(t7_) => t7_, .None => return .None })
-    let selector = (match selector { .Some(t8_) => t8_, .None => return .None })
-    if !self_.call_method_after_block(self__cx, dot, selector, closing_line) { return .None }
-    .Some((dot.start(), selector.end()))
-}
-
-/// `call_method_after_block?`: the dot is not past the closing line and
-/// comes before the selector's column.
-pub fn Checker.call_method_after_block(self_: Checker, self__cx: CheckerCx, dot: prism.Location, selector: prism.Location, closing_line: u64) -> bool {
-    if rn.cops.util.line0(self__cx.src, dot.start()) > closing_line { return false }
-    rn.cops.util.column(self__cx.src, dot.start()) < rn.cops.util.column(self__cx.src, selector.start())
-}
-
-/// `heredoc_opened_before?`: a heredoc (`str`/`dstr`/`xstr`) in the
-/// receiver opens on the offense's line.
-pub fn Checker.heredoc_opened_before(self_: Checker, self__cx: CheckerCx, receiver: prism.Node, range_begin: u64) -> bool {
-    let (finder, finder_cx) = (HeredocFinder { line: rn.cops.util.line0(self__cx.src, range_begin), found: false }, HeredocFinderCx { src: self__cx.src })
-    finder.visit(finder_cx, receiver)
-    finder.found
-}
-
-/// What [HeredocFinder] reads but never changes.
-@derive(Copy)
-pub struct HeredocFinderCx {
-    src: view rn.source.SourceFile
-}
-
-/// Walks a receiver for a heredoc whose opening (`str.first_line`) is on
-/// `line`.
-pub struct HeredocFinder {
-    line: u64
-    found: bool
-}
-
-pub fn HeredocFinder.check(mut self_: HeredocFinder, self__cx: HeredocFinderCx, opening: Option<prism.Location>) {
-    if opening is .Some(open) && open.as_slice().starts_with(b"<<") && rn.cops.util.line0(self__cx.src, open.start()) == self_.line { self_.found = true }
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn HeredocFinder.visit(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.Node) {
-    self_.visit_direct(self__cx, node)
-}
-
-pub fn HeredocFinder.visit_direct(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.Node) {
+/// The call's `loc.dot` and `selector_range`, which is the parenthesis for
+/// `foo.()`.
+priv fn dot_and_selector(node: prism.Node) -> Option<(prism.Location, prism.Location)> {
     match node.kind() {
-        .StringNode => self_.visit_string_node(self__cx, rs.opt.unwrap(node.as_string_node()))
-        .InterpolatedStringNode => self_.visit_interpolated_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_string_node()))
-        .XStringNode => self_.visit_x_string_node(self__cx, rs.opt.unwrap(node.as_x_string_node()))
-        .InterpolatedXStringNode => self_.visit_interpolated_x_string_node(self__cx, rs.opt.unwrap(node.as_interpolated_x_string_node()))
-        _ => self_.visit_below(self__cx, node)
+        .CallNode => {
+            let call = node.as_call_node()?
+            .Some((call.call_operator_loc()?, call.message_loc() ?? call.opening_loc()?))
+        }
+        .CallOperatorWriteNode => {
+            let write = node.as_call_operator_write_node()?
+            .Some((write.call_operator_loc()?, write.message_loc()?))
+        }
+        .CallOrWriteNode => {
+            let write = node.as_call_or_write_node()?
+            .Some((write.call_operator_loc()?, write.message_loc()?))
+        }
+        .CallAndWriteNode => {
+            let write = node.as_call_and_write_node()?
+            .Some((write.call_operator_loc()?, write.message_loc()?))
+        }
+        .CallTargetNode => {
+            let target = node.as_call_target_node()?
+            .Some((target.call_operator_loc(), target.message_loc()))
+        }
+        _ => .None
     }
 }
 
-pub fn HeredocFinder.visit_below(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(self__cx, child) } else { self_.visit_direct(self__cx, child) }
-        at = child.end()
+/// `heredoc_opened_before?`: a heredoc in the receiver opens on the 1-based
+/// `line`.
+priv fn heredoc_opened_on(line: u64, receiver: u32, file: rn.cops.FileContext) -> bool {
+    let nodes = file.nodes()
+    for id in receiver..nodes.end(receiver) {
+        if heredoc_opening(nodes.node(id)) is .Some(opening) && file.source.line_index().line_of(opening.start()) + 1 == line { return true }
     }
+    false
 }
 
-pub fn HeredocFinder.visit_string_node(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.StringNode) { self_.check(self__cx, node.opening_loc()) }
-
-pub fn HeredocFinder.visit_interpolated_string_node(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.InterpolatedStringNode) {
-    self_.check(self__cx, node.opening_loc())
-    self_.visit_below(self__cx, node.as_node())
-}
-
-pub fn HeredocFinder.visit_x_string_node(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.XStringNode) { self_.check(self__cx, Option.Some(node.opening_loc())) }
-
-pub fn HeredocFinder.visit_interpolated_x_string_node(mut self_: HeredocFinder, self__cx: HeredocFinderCx, node: prism.InterpolatedXStringNode) {
-    self_.check(self__cx, Option.Some(node.opening_loc()))
-    self_.visit_below(self__cx, node.as_node())
+priv fn heredoc_opening(node: prism.Node) -> Option<prism.Location> {
+    let opening = match node.kind() {
+        .StringNode => node.as_string_node()?.opening_loc()?
+        .InterpolatedStringNode => node.as_interpolated_string_node()?.opening_loc()?
+        .XStringNode => node.as_x_string_node()?.opening_loc()
+        .InterpolatedXStringNode => node.as_interpolated_x_string_node()?.opening_loc()
+        _ => return .None
+    }
+    if opening.as_slice().starts_with(b"<<") { .Some(opening) } else { .None }
 }

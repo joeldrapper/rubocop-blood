@@ -2,268 +2,176 @@ namespace rn.cops.style_percent_literal_delimiters
 
 pub const COP_NAME: str = "Style/PercentLiteralDelimiters"
 
-/// `PreferredDelimiters.PERCENT_LITERAL_TYPES`.
-pub const TYPES: [str; 10] = ["%", "%i", "%I", "%q", "%Q", "%r", "%s", "%w", "%W", "%x"]
-
-/// The resolved `PreferredDelimiters`, as `PreferredDelimiters#delimiters`
-/// gives them (`chars` of the configured string), per type in [`TYPES`].
-pub struct Config {
-    delimiters: Vec<Vec<u8>>
-}
-
-/// `PreferredDelimiters#preferred_delimiters` on the cop's own section
-/// (`config.for_cop`, not merged with the department).
-///
-/// `Err` where upstream raises once it meets a literal (an invalid key,
-/// a type with no delimiters, a non-string value; a string of under two
-/// characters makes the message or the correction use `nil`), and for
-/// non-ASCII delimiters, which make upstream's regexp match raise on
-/// binary sources (never valid Ruby delimiters anyway).
-pub fn Config.from_value(v: Option<view rn.config.value.Value>) -> Result<Config, str> {
-    let .Some(rn.config.value.Value.Hash(h)) = v else { return .Err("PreferredDelimiters is not a hash") }
-    for key in h.keys_view() {
-        match key {
-            rn.config.value.Value.Str(k) => {
-                if k != "default" && !rs.seq.contains(TYPES, k) { return .Err("Invalid preferred delimiter config key: ${rs.debug_value(key)}") }
-            }
-            _ => return .Err("Invalid preferred delimiter config key: ${rs.debug_value(key)}")
-        }
-    }
-    let default = rn.config.value.hget(h, "default")
-    let delimiters: Vec<Vec<u8>> = []
-    for ty in TYPES {
-        let v = match default {
-            .Some(d) => match rn.config.value.hget(h, ty) {
-                .Some(v) if v.truthy() => v
-                _ => d
-            }
-            .None => (rn.config.value.hget(h, ty) ?? rn.config.value.Value.Nil)
-        }
-        let rn.config.value.Value.Str(s) = v else {
-            return .Err("PreferredDelimiters for ${ty} is not a string")
-        }
-        if !rs.text.is_ascii(s) || s.len() < 2 {
-            return .Err("unsupported PreferredDelimiters ${rs.debug_str(s)} for ${ty}")
-        }
-        delimiters.push(std.bytes.of_str(s))
-    }
-    .Ok(Config { delimiters })
-}
-
-/// `preferred_delimiters_for(type)`.
-pub fn Config.for_type(self_: Config, ty: [u8]) -> [u8] {
-    let i = rs.opt.unwrap(({
-        let o1_: Option<u64> = .None
-        let i2_: u64 = 0
-        for x0_ in TYPES {
-            let t = x0_
-            if (rs.text.bytes(t) == ty) {
-                o1_ = .Some(i2_)
-                break
-            }
-            i2_ += 1
-        }
-        o1_
-    }))
-    self_.delimiters[i]
-}
-
-/// This cop's entry ([`Cop`]).
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.StylePercentLiteralDelimiters), notes: "verified 2026-12-05: 0 diffs on spec corpus, 5 repos x src/default config, full spec suite; -a/-A 0 diffs on repos and mini corpus; 17 config stress variants (Ruby 2.7/3.4, parser_prism, CRLF, Shift_JIS, binary, Latin-1) incl. bridge fallbacks; non-ASCII or under-two-character delimiters, invalid keys or missing types go to the bridge" }
 
-/// The native-cop hook ([`NativeCop`]).
-@derive(Copy)
-pub struct PercentLiteralDelimiters {
+pub const AUTOCORRECTS: bool = true
 
+/// `PreferredDelimiters.PERCENT_LITERAL_TYPES`
+priv const TYPES: [str; 10] = ["%", "%i", "%I", "%q", "%Q", "%r", "%s", "%w", "%W", "%x"]
+
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    // Upstream reads the cop's own section, without the department's.
+    let section = config.for_cop_owned(COP_NAME)
+    let delimiters = preferred_delimiters(section.get("PreferredDelimiters"))?
+    .Ok(.StylePercentLiteralDelimiters(Box.new(Configured { delimiters: move delimiters })))
 }
 
-pub fn PercentLiteralDelimiters.name(self_: PercentLiteralDelimiters) -> str from {} { COP_NAME }
-
-pub fn PercentLiteralDelimiters.configure(self_: PercentLiteralDelimiters, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let own = config.for_cop_owned(COP_NAME)
-    // `Severity` and `AutoCorrect` are applied by the runner.
-    match Config.from_value(own.get("PreferredDelimiters")) {
-        .Ok(c) => .Ok(rn.cops.ConfiguredCop.StylePercentLiteralDelimiters(Box.new(move c)))
-        .Err(e) => .Err(e)
+/// `preferred_delimiters`, one for each of [TYPES].
+///
+/// `Err` where upstream raises once it meets a literal: at an invalid key, a type
+/// with no delimiters, a value that is not a string, or one of under two
+/// characters, which puts a `nil` into the message or the correction. Delimiters
+/// that are not ASCII, which no Ruby accepts, make its regexp match raise on
+/// binary sources.
+priv fn preferred_delimiters(option: Option<view rn.config.value.Value>) -> Result<Vec<Vec<u8>>, str> {
+    let .Some(.Hash(preferred)) = option else { return .Err("PreferredDelimiters is not a hash") }
+    for key in preferred.keys_view() {
+        let known = key is .Str(name) && (name == "default" || std.slice.any(TYPES, { known => known == name }))
+        if !known { return .Err("Invalid preferred delimiter config key: ${rs.debug_value(key)}") }
     }
+    let delimiters: Vec<Vec<u8>> = []
+    for type_ in TYPES {
+        let value = rn.config.value.hget(preferred, type_)
+        if rn.config.value.hget(preferred, "default") is .Some(default) && !(value is .Some(own) && own.truthy()) { value = .Some(default) }
+        let .Some(.Str(pair)) = value else { return .Err("PreferredDelimiters for ${type_} is not a string") }
+        if !pair.is_ascii() || pair.len() < 2 { return .Err("unsupported PreferredDelimiters ${rs.debug_str(pair)} for ${type_}") }
+        delimiters.push(std.bytes.of_str(pair))
+    }
+    .Ok(move delimiters)
 }
 
-pub fn PercentLiteralDelimiters.native_autocorrect(self_: PercentLiteralDelimiters) -> bool { true }
+pub struct Configured { delimiters: Vec<Vec<u8>> }
 
-pub fn Config.investigate(self_: Config, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } { check(file.source, file.nodes(), self_) }
-
-/// Runs the cop over one parsed file.
-pub fn check(source: rn.source.SourceFile, nodes: rn.cops.nodes.NodeIndex, cfg: Config) -> Vec<rn.offense.Offense> needs { prism.C } {
-    let (v, v_cx) = (Checker { offenses: [], seen: Set.new() }, CheckerCx { source, cfg })
-    for id in nodes.ids_of_any([prism.Kind.ArrayNode, prism.Kind.StringNode, prism.Kind.InterpolatedStringNode, prism.Kind.SymbolNode, prism.Kind.RegularExpressionNode, prism.Kind.InterpolatedRegularExpressionNode, prism.Kind.MatchLastLineNode, prism.Kind.InterpolatedMatchLastLineNode, prism.Kind.XStringNode, prism.Kind.InterpolatedXStringNode]) { v.on_percent_literal(v_cx, nodes.node(id)) }
-    v.offenses
+/// `preferred_delimiters_for`
+fn Configured.delimiters_for(cop: Configured, type_: [u8]) -> [u8] {
+    let index: u64 = 0
+    for known in TYPES {
+        let name: [u8] = known
+        if name == type_ { break }
+        index += 1
+    }
+    cop.delimiters[index]
 }
 
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    source: view rn.source.SourceFile
-    cfg: view Config
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C } {
+    let offenses: Vec<rn.offense.Offense> = []
+    if std.bytes.find_byte_opt(file.source.raw, '%').is_none() { return move offenses }
+    let nodes = file.nodes()
+    for id in nodes.ids_of_any(rn.cops.style_percent_literal_delimiters.percent_literal.KINDS) {
+        if cop.check(nodes.node(id), file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub struct Checker {
-    offenses: Vec<rn.offense.Offense>
-    /// RuboCop drops a second offense at an already reported range.
-    seen: Set<(u64, u64)>
+/// `on_percent_literal`
+fn Configured.check(cop: Configured, node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> needs { prism.C } {
+    let literal = rn.cops.style_percent_literal_delimiters.percent_literal.percent_literal(node)?
+    if literal.kind == .Dsym { return .None }
+    let type_ = literal.type_()
+    let preferred = cop.delimiters_for(type_)
+    let used = literal.delimiter()
+    if used == preferred[0] || contains_delimiter(node, literal.kind, source, preferred) || includes_used(node, literal, source) { return .None }
+
+    let name = std.text.from_utf8_lossy(type_)
+    let (open, close) = (std.text.from_scalar(preferred[0].to_u32()), std.text.from_scalar(preferred[1].to_u32()))
+    let range = node.location()
+    let offense = rn.offense.Offense.new(COP_NAME, "`$name`-literals should be delimited by `$open` and `$close`.", range.start(), range.end())
+    .Some(offense.corrected_by([
+        rn.offense.Edit.replace(literal.opening.start(), literal.opening.end(), std.bytes.of_str("$name$open")),
+        rn.offense.Edit.replace(literal.closing.0, literal.closing.1, [preferred[1]]),
+    ]))
 }
 
-/// `matchpairs(begin_delimiter)`.
-pub fn matchpairs(open: u8) -> Vec<u8> {
+/// `include_same_character_as_used_for_delimiter?`
+priv fn includes_used(node: prism.Node, literal: rn.cops.style_percent_literal_delimiters.percent_literal.PercentLiteral, source: rn.source.SourceFile) -> bool needs { prism.C } {
+    let used = matchpairs(literal.delimiter())
+    let type_ = literal.type_()
+    if type_ == b"%w" || type_ == b"%i" { return contains_delimiter(node, literal.kind, source, used) }
+    (type_ == b"%q" || type_ == b"%r" || type_ == b"%s") && contains_escaped_delimiter(literal, source, used)
+}
+
+priv fn matchpairs(open: u8) -> [u8; 2] {
     match open {
-        '(' => b"()".to_vec()
-        '[' => b"[]".to_vec()
-        '{' => b"{}".to_vec()
-        '<' => b"<>".to_vec()
-        c => [c]
+        '(' => ['(', ')']
+        '[' => ['[', ']']
+        '{' => ['{', '}']
+        '<' => ['<', '>']
+        _ => [open, open]
     }
 }
 
-pub fn Checker.src(self_: Checker, self__cx: CheckerCx) -> [u8] { self__cx.source.raw }
-
-/// `Range#source` of a byte range: UTF-8, CRLF as LF.
-pub fn Checker.text(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> str { self__cx.source.text(begin, end) }
-
-/// A `str`/`sym` value, as searched by `contains_delimiter?`. Parser's
-/// value is UTF-8 (the buffer is re-encoded); Prism's is in the file's
-/// encoding. The two agree byte for byte on ASCII except in multi-byte
-/// encodings, where a trailing byte can be ASCII (Shift_JIS `ー` is
-/// `81 5B`): there the literal's decoded source is parsed again, as
-/// Parser lexes it.
-pub fn Checker.value(self_: Checker, self__cx: CheckerCx, unescaped: [u8], expression: (u64, u64)) -> Vec<u8> needs { prism.C } {
-    let enc = self__cx.source.encoding().name
-    if match enc {
-        "UTF-8" | "ASCII-8BIT" | "US-ASCII" => true
-        _ => false
-    } || rs.bytes.is_ascii(unescaped) { return unescaped.to_vec() }
-    let text = self_.text_bytes(self__cx, expression.0, expression.1)
-    let result = prism.parse_latest(text)
-    let first = (match result.node().as_program_node() { .Some(p) => p.statements().body().first(), .None => Option<prism.Node>.None })
-    match first {
-        .Some(n) if n.as_string_node().is_some() => { rs.opt.unwrap(n.as_string_node()).unescaped().to_vec() }
-        .Some(n) if n.as_symbol_node().is_some() => { rs.opt.unwrap(n.as_symbol_node()).unescaped().to_vec() }
-        _ => text.clone()
+/// `contains_delimiter?`: whether one of `node.children.filter_map { |n|
+/// string_source(n) }` has one of the delimiters.
+priv fn contains_delimiter(node: prism.Node, kind: rn.cops.style_percent_literal_delimiters.percent_literal.Kind, source: rn.source.SourceFile, delimiters: [u8]) -> bool needs { prism.C } {
+    // The child of a `str` or `sym` is its value.
+    if kind == .Str || kind == .Sym { return value_has_any(node, source, delimiters) }
+    if node.as_array_node() is .Some(array) {
+        return array.elements().any({ element => (element.kind() == .StringNode || element.kind() == .SymbolNode) && text_has_any(source, element.location(), delimiters) })
     }
-}
-
-pub fn Checker.text_bytes(self_: Checker, self__cx: CheckerCx, begin: u64, end: u64) -> Vec<u8> { std.bytes.of_str(self_.text(self__cx, begin, end)) }
-
-pub fn Checker.node_text(self_: Checker, self__cx: CheckerCx, n: prism.Node) -> Vec<u8> {
-    let loc = n.location()
-    self_.text_bytes(self__cx, loc.start(), loc.end())
-}
-
-/// The `str` parts of an interpolated node, by source.
-pub fn Checker.str_parts(self_: Checker, self__cx: CheckerCx, list: prism.NodeList) -> Vec<Vec<u8>> {
-    ({
-        let o5_: Vec<Vec<u8>> = []
-        for q6_ in list.iter() {
-            let p = q6_
-            if !(p.as_string_node().is_some()) { continue }
-            let p = q6_
-            let x4_ = self_.node_text(self__cx, p)
-            o5_.push(x4_)
-        }
-        o5_
-    })
-}
-
-/// `node.children.filter_map { |n| string_source(n) }` (as byte strings).
-pub fn Checker.string_sources(self_: Checker, self__cx: CheckerCx, node: prism.Node, kind: rn.cops.style_percent_literal_delimiters.percent_literal.Kind) -> Vec<Vec<u8>> needs { prism.C } {
-    match kind {
-        rn.cops.style_percent_literal_delimiters.percent_literal.Kind.Str => {
-            let s = rs.opt.unwrap(node.as_string_node())
-            [(self_.value(self__cx, s.unescaped(), string_sources_range(s.location())))]
-        }
-        rn.cops.style_percent_literal_delimiters.percent_literal.Kind.Sym => {
-            let s = rs.opt.unwrap(node.as_symbol_node())
-            [(self_.value(self__cx, s.unescaped(), string_sources_range(s.location())))]
-        }
-        rn.cops.style_percent_literal_delimiters.percent_literal.Kind.Array => {
-            let a = rs.opt.unwrap(node.as_array_node())
-            ({
-                let o8_: Vec<Vec<u8>> = []
-                for q9_ in a.elements().iter() {
-                    let e = q9_
-                    if !(e.as_string_node().is_some() || e.as_symbol_node().is_some()) { continue }
-                    let e = q9_
-                    let x7_ = self_.node_text(self__cx, e)
-                    o8_.push(x7_)
-                }
-                o8_
-            })
-        }
-        rn.cops.style_percent_literal_delimiters.percent_literal.Kind.Dstr | rn.cops.style_percent_literal_delimiters.percent_literal.Kind.Regexp | rn.cops.style_percent_literal_delimiters.percent_literal.Kind.Xstr => {
-            if node.as_interpolated_string_node() is .Some(n) { return self_.str_parts(self__cx, n.parts()) }
-            if node.as_interpolated_regular_expression_node() is .Some(n) { return self_.str_parts(self__cx, n.parts()) }
-            if node.as_interpolated_match_last_line_node() is .Some(n) { return self_.str_parts(self__cx, n.parts()) }
-            if node.as_interpolated_x_string_node() is .Some(n) { return self_.str_parts(self__cx, n.parts()) }
-            let (b, e) = if node.as_string_node() is .Some(n) {
-                // A childless dstr: `%()`, `%(\` + newline + `)`.
-                if n.unescaped().is_empty() { return [] }
-                string_sources_range(n.content_loc())
-            } else if node.as_regular_expression_node() is .Some(n) { string_sources_range(n.content_loc()) } else if node.as_match_last_line_node() is .Some(n) { string_sources_range(n.content_loc()) } else if node.as_x_string_node() is .Some(n) { string_sources_range(n.content_loc()) } else { return [] }
-            // One `str` per line; a delimiter is one character, so the
-            // content contains it iff one of its lines does.
-            [(self_.text_bytes(self__cx, b, e))]
-        }
-        rn.cops.style_percent_literal_delimiters.percent_literal.Kind.Dsym => []
+    if parts_of(node) is .Some(parts) {
+        return parts.any({ part => part.kind() == .StringNode && text_has_any(source, part.location(), delimiters) })
     }
+    // Parser has a `str` for every line, but no delimiter spans two.
+    content_of(node) is .Some(content) && text_has_any(source, content, delimiters)
 }
 
-/// `contains_delimiter?(node, delimiters)`.
-pub fn Checker.contains_delimiter(self_: Checker, self__cx: CheckerCx, node: prism.Node, kind: rn.cops.style_percent_literal_delimiters.percent_literal.Kind, delimiters: [u8]) -> bool needs { prism.C } {
-    self_.string_sources(self__cx, node, kind).any({ s => s.any({ b => rs.seq.contains(delimiters, b) }) })
+priv fn parts_of(node: prism.Node) -> Option<prism.NodeList> {
+    if node.as_interpolated_string_node() is .Some(string) { return .Some(string.parts()) }
+    if node.as_interpolated_regular_expression_node() is .Some(regexp) { return .Some(regexp.parts()) }
+    if node.as_interpolated_match_last_line_node() is .Some(regexp) { return .Some(regexp.parts()) }
+    .Some(node.as_interpolated_x_string_node()?.parts())
 }
 
-/// `contains_escaped_delimiter?`: `body.scan(/\\./m)` finds an escape of
-/// one of `delimiters`.
-pub fn Checker.contains_escaped_delimiter(self_: Checker, self__cx: CheckerCx, lit: rn.cops.style_percent_literal_delimiters.percent_literal.PercentLiteral, delimiters: [u8]) -> bool {
-    let body = self_.text(self__cx, lit.begin.end, lit.end.start)
-    // Whether the character before was an unescaped backslash.
+priv fn content_of(node: prism.Node) -> Option<prism.Location> {
+    if node.as_string_node() is .Some(string) {
+        // `%()`, or one with only a line continuation: a `dstr` of no children.
+        if string.unescaped().is_empty() { return .None }
+        return .Some(string.content_loc())
+    }
+    if node.as_regular_expression_node() is .Some(regexp) { return .Some(regexp.content_loc()) }
+    if node.as_match_last_line_node() is .Some(regexp) { return .Some(regexp.content_loc()) }
+    .Some(node.as_x_string_node()?.content_loc())
+}
+
+/// Whether the value of a `str` or `sym` has one of the delimiters. Parser's is
+/// UTF-8, Prism's in the file's encoding, where a trailing byte of a character
+/// can look like ASCII (`81 5B` in Shift_JIS). Then the literal is parsed again
+/// in UTF-8.
+priv fn value_has_any(node: prism.Node, source: rn.source.SourceFile, delimiters: [u8]) -> bool needs { prism.C } {
+    let .Some(value) = value_of(node) else { return false }
+    if !has_any(value, delimiters) { return false }
+    if std.bytes.is_ascii(value) { return true }
+    let encoding = source.encoding().name
+    if encoding == "UTF-8" || encoding == "ASCII-8BIT" || encoding == "US-ASCII" { return true }
+
+    let text: Vec<u8> = []
+    source.buffer_bytes(node.location().start(), node.location().end(), mut text)
+    let tree = prism.parse_latest(text)
+    if tree.node().as_program_node() is .Some(program) && program.statements().body().first() is .Some(literal) && value_of(literal) is .Some(value) { return has_any(value, delimiters) }
+    has_any(text, delimiters)
+}
+
+priv fn value_of(node: prism.Node) -> Option<[u8]> {
+    if node.as_string_node() is .Some(string) { return .Some(string.unescaped()) }
+    .Some(node.as_symbol_node()?.unescaped())
+}
+
+priv fn text_has_any(source: rn.source.SourceFile, range: prism.Location, delimiters: [u8]) -> bool {
+    let text: Vec<u8> = []
+    source.buffer_bytes(range.start(), range.end(), mut text)
+    has_any(text, delimiters)
+}
+
+priv fn has_any(text: [u8], delimiters: [u8]) -> bool { std.slice.any(text, { byte => std.bytes.find_byte_opt(delimiters, byte).is_some() }) }
+
+/// `contains_escaped_delimiter?`, on the text between the delimiters.
+priv fn contains_escaped_delimiter(literal: rn.cops.style_percent_literal_delimiters.percent_literal.PercentLiteral, source: rn.source.SourceFile, delimiters: [u8]) -> bool {
+    let text: Vec<u8> = []
+    source.buffer_bytes(literal.opening.end(), literal.closing.0, mut text)
     let escaped = false
-    for c in rs.text.chars(body) {
-        if escaped {
-            if rs.char.is_ascii(c) && rs.seq.contains(delimiters, c.to_u8()) { return true }
-            escaped = false
-        } else if c == '\\' {
-            escaped = true
-        }
+    for byte in text {
+        if escaped && std.bytes.find_byte_opt(delimiters, byte).is_some() { return true }
+        escaped = !escaped && byte == '\\'
     }
     false
 }
-
-pub fn Checker.on_percent_literal(mut self_: Checker, self__cx: CheckerCx, node: prism.Node) needs { prism.C } {
-    let .Some(lit) = rn.cops.style_percent_literal_delimiters.percent_literal.percent_literal(node, self_.src(self__cx)) else { return }
-    if lit.kind == rn.cops.style_percent_literal_delimiters.percent_literal.Kind.Dsym { return }
-    let ty = lit.percent_type(self_.src(self__cx)).to_vec()
-    let preferred = self__cx.cfg.for_type(ty)
-    let open = lit.opening_delimiter(self_.src(self__cx))
-    // uses_preferred_delimiter?
-    if preferred[0] == open { return }
-    // contains_preferred_delimiter?
-    if self_.contains_delimiter(self__cx, node, lit.kind, preferred) { return }
-    // include_same_character_as_used_for_delimiter?
-    let used = matchpairs(open)
-    let same = match ty {
-        k16_ if (k16_ == b"%w" || k16_ == b"%i") => self_.contains_delimiter(self__cx, node, lit.kind, used)
-        k17_ if (k17_ == b"%q" || k17_ == b"%s" || k17_ == b"%r") => self_.contains_escaped_delimiter(self__cx, lit, used)
-        _ => false
-    }
-    if same { return }
-    let (o, c) = (preferred[0], preferred[1])
-    let ty_s = std.text.from_utf8_lossy(ty)
-    let message = "`${ty_s}`-literals should be delimited by `${std.text.from_utf8_lossy([o])}` and `${std.text.from_utf8_lossy([c])}`."
-    let opening = ty.clone()
-    opening.push(o)
-    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin: lit.begin.start, end: lit.begin.end, replacement: opening, replacement_json: Option<rn.offense.ReplacementJson>.None }), (rn.offense.Edit { begin: lit.end.start, end: lit.end.end, replacement: [c], replacement_json: Option<rn.offense.ReplacementJson>.None })]
-    let (begin, end) = (lit.expression.start, lit.expression.end)
-    if !self_.seen.insert((begin, end)) { return }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin, end, correctable: true, edits, ..rn.offense.Offense.default() })
-}
-
-pub fn string_sources_range(l: prism.Location) -> (u64, u64) { (l.start(), l.end()) }

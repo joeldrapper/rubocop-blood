@@ -14,10 +14,6 @@ pub struct Patterns {
     annotation: Option<rx.Regex>
     /// `interpreter_directive_comment?`.
     interpreter: rx.Regex
-    /// `Associator::MAGIC_COMMENT_RE`.
-    magic: rx.Regex
-    /// `Parser::Source::Buffer::ENCODING_RE`.
-    encoding: rx.Regex
 }
 
 /// The patterns with the `Keywords` of `Style/CommentAnnotation`. `Regexp.union`
@@ -34,13 +30,9 @@ pub fn Patterns.configure(config: rn.config.config.Config) -> Result<Patterns, s
 }
 
 pub fn Patterns.new(keywords: [str]) -> Patterns needs { rx.Cache } {
-    let names = "(?:frozen_string_literal|warn_indent|warn_past_scope)"
     Patterns {
         annotation: annotation_regex(keywords)
         interpreter: rx.raw("^#${SPACE}*(?:frozen_string_literal|encoding):")
-        // `/^#\s*(-\*-|)\s*(frozen_string_literal|...):.*\1$/`.
-        magic: rx.raw("^#${SPACE}*(?:-\\*-${SPACE}*${names}:.*-\\*-|${SPACE}*${names}:.*)$")
-        encoding: rx.raw("[ \\t\\n\\x0B\\x0C\\r#](?:en)?coding${SPACE}*[:=]${SPACE}*[A-Za-z0-9_-]")
     }
 }
 
@@ -81,18 +73,12 @@ pub struct Comments {
     owners: Vec<u64>
 }
 
-pub fn Comments.associate(patterns: Patterns, tree: rn.cops.mixins.variable_force.Tree, parse: prism.Tree, source: rn.source.SourceFile) -> Comments from { tree, source } needs { rx.Cache } {
+pub fn Comments.associate(patterns: Patterns, tree: rn.cops.mixins.variable_force.Tree, parse: prism.Tree, source: rn.source.SourceFile) -> Comments from { tree, source } {
     let list = rn.directives.comments.comments(parse)
     let owners: Vec<u64> = Vec.filled(list.len(), 0)
     let comments = Comments { patterns, tree, source, list: move list, owners: move owners }
 
-    // `advance_through_directives`.
-    let next: u64 = 0
-    if next < comments.list.len() && comments.text(next).starts_with("#!") { next += 1 }
-    if next < comments.list.len() && patterns.magic.is_match(comments.text(next)) { next += 1 }
-    if next < comments.list.len() && patterns.encoding.is_match(comments.text(next)) { next += 1 }
-
-    let associator = Associator { owners: move comments.owners, next }
+    let associator = Associator { owners: move comments.owners, next: rn.cops.bundler_gem_comment.comments.directives(parse.comments()) }
     if tree.root() is .Some(root) { associator.visit(tree, comments.list, source.line_index(), root) }
     comments.owners = move associator.owners
     move comments
@@ -158,8 +144,7 @@ priv fn cbase(tree: rn.cops.mixins.variable_force.Tree, n: u64) -> Option<prism.
 /// Whether `loc` is a `Map::Heredoc`.
 priv fn is_heredoc(tree: rn.cops.mixins.variable_force.Tree, n: u64) -> bool {
     if tree.kind(n) != .Other { return false }
-    let .Some(node) = tree.prism(n) else { return false }
-    node.kind() is .StringNode | .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode && node.location().as_slice().starts_with(b"<<")
+    tree.prism(n) is .Some(node) && rn.cops.util.heredoc.heredoc(node).is_some()
 }
 
 /// The line a comment starts on.
@@ -213,17 +198,4 @@ priv fn capitalized(text: str) -> str {
         out.push(if out.is_empty() { char.upper() } else { char.lower() })
     }
     out
-}
-
-/// Whether Parser makes a quoted literal a `dstr` or `dsym` of its lines: one
-/// with a newline, unless a `\` escapes it and the literal interpolates.
-pub fn is_split(opening: Option<prism.Location>, content: prism.Location) -> bool {
-    let .Some(opening) = opening else { return false }
-    let quote = opening.as_slice()
-    let interpolates = quote == b"\"" || quote == b":\"" || quote.starts_with(b"%") && !quote.starts_with(b"%q") && !quote.starts_with(b"%s")
-    let text = content.as_slice()
-    for at in 0..text.len() {
-        if text[at] == '\n' && !(interpolates && at > 0 && text[at - 1] == '\\') { return true }
-    }
-    false
 }

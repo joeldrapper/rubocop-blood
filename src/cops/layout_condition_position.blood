@@ -2,101 +2,90 @@ namespace rn.cops.layout_condition_position
 
 pub const COP_NAME: str = "Layout/ConditionPosition"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LayoutConditionPosition), notes: "0 diffs incl. edits: spec corpus (9 offenses), 75 edge cases (Parser and Prism engines, CRLF, Latin-1) and all 10 corpus variants plain/-a/-A (none offend there); native autocorrect on" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LayoutConditionPosition), notes: "0 diffs incl. edits: spec corpus (9 offenses), 75 edge cases (Parser and Prism engines, CRLF, Latin-1) and all 10 corpus variants plain/-a/-A (none offend there); native autocorrect on" }
 
-@derive(Copy)
-pub struct ConditionPosition {
+pub const AUTOCORRECTS: bool = true
 
-}
-
-@derive(Copy)
-pub struct Settings {
-
-}
-
-pub fn ConditionPosition.name(self_: ConditionPosition) -> str from {} { COP_NAME }
-
-pub fn ConditionPosition.native_autocorrect(self_: ConditionPosition) -> bool { true }
-
-pub fn ConditionPosition.configure(self_: ConditionPosition, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
     if config.parser_engine() != "parser_prism" && config.parser_engine() != "parser_whitequark" { return .Err("unsupported ParserEngine") }
-    .Ok(rn.cops.ConfiguredCop.LayoutConditionPositionSettings(Box.new(Settings {})))
+    .Ok(.LayoutConditionPosition(Box.new(Configured {})))
 }
 
-pub fn Settings.investigate(self_: Settings, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { out: [] }, WalkerCx { file })
-    let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.WhileNode, prism.Kind.UntilNode]) {
-        let n = nodes.node(id)
-        if n.as_if_node() is .Some(n) { w.visit_if_node(w_cx, n) } else if n.as_unless_node() is .Some(n) { w.visit_unless_node(w_cx, n) } else if n.as_while_node() is .Some(n) { w.visit_while_node(w_cx, n) } else if n.as_until_node() is .Some(n) { w.visit_until_node(w_cx, n) }
-    }
-    w.out
-}
-
-/// What [Walker] reads but never changes.
 @derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
+pub struct Configured {}
+
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any(CONDITIONALS) {
+        if check(nodes.node(id), file.source) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub struct Walker {
-    out: Vec<rn.offense.Offense>
+pub const CONDITIONALS: [prism.Kind; 4] = [.IfNode, .UnlessNode, .WhileNode, .UntilNode]
+
+/// An `if`, `elsif`, `unless`, `while` or `until`; not a ternary.
+@derive(Copy)
+pub struct Conditional {
+    /// The start of the node.
+    begin: u64
+    keyword: prism.Location
+    condition: prism.Node
+    body: Option<prism.StatementsNode>
 }
 
-pub fn first_statement(s: Option<prism.StatementsNode>) -> Option<u64> {
-    (match (match s { .Some(s) => s.body().first(), .None => Option<prism.Node>.None }) { .Some(n) => Option.Some(n.location().start()), .None => Option<u64>.None })
-}
-
-/// `check(node)` for a node whose keyword starts it (not a modifier).
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, keyword: prism.Location, condition: prism.Node, body: Option<u64>) {
-    let src = self__cx.file.source
-    let kw_begin = keyword.start()
-    let kw_end = keyword.end()
-    let cond = condition.location()
-    let (cb, ce) = (cond.start(), cond.end())
-    // `single_line_condition?`
-    if rn.cops.util.line0(src, kw_begin) == rn.cops.util.line0(src, cb) { return }
-    let kw_text = src.text(kw_begin, kw_end)
-    let message = "Place the condition on the same line as `${kw_text}`."
-    let text = b" ".to_vec()
-    src.buffer_bytes(cb, ce, mut text)
-    let c = rn.corrector.Corrector.new(src.raw.len())
-    let _ = c.insert_after(kw_begin, kw_end, text)
-    // `removal_range`
-    match body {
-        .Some(bb) if rn.cops.util.line0(src, bb) == rn.cops.util.line0(src, ce) => { let _ = c.remove(cb, bb) }
-        _ => {
-            let e = rn.shapes.whole_lines_removal(src.raw, cb, ce)
-            let _ = c.remove(e.begin, e.end)
+pub fn conditional(node: prism.Node) -> Option<Conditional> {
+    let begin = node.location().start()
+    match node.kind() {
+        .IfNode => {
+            let branch = node.as_if_node()?
+            .Some(Conditional { begin, keyword: branch.if_keyword_loc()?, condition: branch.predicate(), body: branch.statements() })
         }
-    }
-    self_.out.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message, begin: cb, end: ce, correctable: true, corrector: Option.Some(move c), visited_at: Option.Some(kw_begin), ..rn.offense.Offense.default() })
-}
-
-pub fn Walker.visit_if_node(mut self_: Walker, self__cx: WalkerCx, node: prism.IfNode) {
-    // Ternaries have no keyword; modifiers don't start with theirs.
-    if node.if_keyword_loc() is .Some(kw) && kw.start().to_u32() == node.location().start().to_u32() {
-        self_.check(self__cx, kw, node.predicate(), first_statement(node.statements()))
-    }
-}
-
-pub fn Walker.visit_unless_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UnlessNode) {
-    let kw = node.unless_keyword_loc()
-    if kw.start().to_u32() == node.location().start().to_u32() {
-        self_.check(self__cx, kw, node.predicate(), first_statement(node.statements()))
+        .UnlessNode => {
+            let branch = node.as_unless_node()?
+            .Some(Conditional { begin, keyword: branch.unless_keyword_loc(), condition: branch.predicate(), body: branch.statements() })
+        }
+        .WhileNode => {
+            let cycle = node.as_while_node()?
+            .Some(Conditional { begin, keyword: cycle.while_keyword_loc(), condition: cycle.predicate(), body: cycle.statements() })
+        }
+        .UntilNode => {
+            let cycle = node.as_until_node()?
+            .Some(Conditional { begin, keyword: cycle.until_keyword_loc(), condition: cycle.predicate(), body: cycle.statements() })
+        }
+        _ => .None
     }
 }
 
-pub fn Walker.visit_while_node(mut self_: Walker, self__cx: WalkerCx, node: prism.WhileNode) {
-    let kw = node.while_keyword_loc()
-    if kw.start().to_u32() == node.location().start().to_u32() {
-        self_.check(self__cx, kw, node.predicate(), first_statement(node.statements()))
-    }
+/// `modifier_form?`: the body comes before the keyword.
+pub fn Conditional.is_modifier(conditional: Conditional) -> bool { conditional.keyword.start() != conditional.begin }
+
+priv fn check(node: prism.Node, source: rn.source.SourceFile) -> Option<rn.offense.Offense> {
+    let conditional = conditional(node)?
+    let keyword = conditional.keyword
+    let (begin, end) = (conditional.condition.location().start(), conditional.condition.location().end())
+    if conditional.is_modifier() || !rn.cops.layout_empty_lines.text.is_multiline(source.raw, keyword.end(), begin) { return .None }
+
+    let corrector = rn.corrector.Corrector.new(source.raw.len())
+    let moved = b" ".to_vec()
+    source.buffer_bytes(begin, end, mut moved)
+    let _ = corrector.insert_after(keyword.start(), keyword.end(), moved)
+    let removed = removal(conditional, source.raw)
+    let _ = corrector.remove(removed.begin, removed.end)
+    let message = "Place the condition on the same line as `${std.text.from_utf8_lossy(keyword.as_slice())}`."
+    let offense = rn.offense.Offense.new(COP_NAME, move message, begin, end).corrected_with(move corrector)
+    offense.visited_at = .Some(keyword.start())
+    .Some(move offense)
 }
 
-pub fn Walker.visit_until_node(mut self_: Walker, self__cx: WalkerCx, node: prism.UntilNode) {
-    let kw = node.until_keyword_loc()
-    if kw.start().to_u32() == node.location().start().to_u32() {
-        self_.check(self__cx, kw, node.predicate(), first_statement(node.statements()))
+/// `removal_range`: up to a body on the condition's last line, or else whole
+/// lines.
+priv fn removal(conditional: Conditional, source: [u8]) -> rn.offense.Edit {
+    let range = conditional.condition.location()
+    if conditional.body is .Some(body) {
+        let start = body.location().start()
+        if !rn.cops.layout_empty_lines.text.is_multiline(source, range.end(), start) { return rn.offense.Edit.remove(range.start(), start) }
     }
+    rn.shapes.whole_lines_removal(source, range.start(), range.end())
 }

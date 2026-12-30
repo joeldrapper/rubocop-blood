@@ -1,265 +1,171 @@
 namespace rn.cops.layout_line_continuation_leading_space
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutLineContinuationLeadingSpace), status: rn.cops.Status.Verified, notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, EnforcedStyle trailing/leading on rails/discourse, both styles (and AutoCorrect: false) on hand-written edge sets at 2.7 and 3.4 (quoted/interpolated/%q pieces, heredocs in concatenations, comments, directives, CRLF position drift, BOM, multibyte, tabs/\\v/\\f, Latin-1, binary, Shift_JIS/CP932/EUC-JP trail-byte backslashes, __END__, the NoMethodError when the other line has no quote), -a/-A on repos, the spec mini corpus and the edge sets; unknown EnforcedStyle values are rejected by upstream's config validation", ..rn.cops.Cop.BRIDGE }
-
 pub const COP_NAME: str = "Layout/LineContinuationLeadingSpace"
 
-pub const MSG_LEADING: str = "Move trailing spaces to the start of the next line."
+pub const COP: rn.cops.Cop = rn.cops.Cop { native: Option.Some(rn.cops.NativeCop.LayoutLineContinuationLeadingSpace), status: rn.cops.Status.Verified, notes: "zero diffs: spec corpus, 5 repos src/default, rubocop spec suite, EnforcedStyle trailing/leading on rails/discourse, both styles (and AutoCorrect: false) on hand-written edge sets at 2.7 and 3.4 (quoted/interpolated/%q pieces, heredocs in concatenations, comments, directives, CRLF position drift, BOM, multibyte, tabs/\\v/\\f, Latin-1, binary, Shift_JIS/CP932/EUC-JP trail-byte backslashes, __END__, the NoMethodError when the other line has no quote), -a/-A on repos, the spec mini corpus and the edge sets; unknown EnforcedStyle values are rejected by upstream's config validation" }
 
-pub const MSG_TRAILING: str = "Move leading spaces to the end of the previous line."
+pub const AUTOCORRECTS: bool = true
 
-/// The native-cop hook.
-@derive(Copy)
-pub struct LineContinuationLeadingSpace {
+const MSG_LEADING: str = "Move trailing spaces to the start of the next line."
+const MSG_TRAILING: str = "Move leading spaces to the end of the previous line."
 
+pub fn configure(options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LayoutLineContinuationLeadingSpace(Box.new(Configured { leading: options.str("EnforcedStyle") == .Some("leading") })))
 }
 
-@derive(Copy, Default)
-pub struct Cfg {
-    /// `cop_config['EnforcedStyle'] == 'leading'`; anything else is trailing.
+@derive(Copy)
+pub struct Configured {
+    /// `EnforcedStyle: leading`; anything else is `trailing`.
     leading: bool
 }
 
-pub fn LineContinuationLeadingSpace.name(self_: LineContinuationLeadingSpace) -> str from {} { COP_NAME }
-
-pub fn LineContinuationLeadingSpace.configure(self_: LineContinuationLeadingSpace, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LayoutLineContinuationLeadingSpaceCfg(Box.new(Cfg { leading: cop_config.str("EnforcedStyle") == Option.Some("leading") })))
-}
-
-pub fn LineContinuationLeadingSpace.native_autocorrect(self_: LineContinuationLeadingSpace) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
-    let (v, v_cx) = (Checker { buffer_len: file.source.line_index().char_offset(file.source.raw.len()), seen: Set.new(), offenses: [] }, CheckerCx { file, cfg: self_, idx: file.source.line_index() })
-    for (_, node) in file.nodes().of(prism.Kind.InterpolatedStringNode) {
-        v.visit_interpolated_string_node(v_cx, rs.opt.unwrap(node.as_interpolated_string_node()))
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { rn.cops.Report } {
+    let raw = file.source.raw
+    if std.bytes.find(raw, 0, raw.len(), b"\\\n") == raw.len() { return [] }
+    let nodes = file.nodes()
+    let index = file.source.line_index()
+    let check = Check { leading: cop.leading, file, buffer_len: index.char_offset(raw.len()), seen: Set.new(), offenses: [] }
+    for id in nodes.ids_of(.InterpolatedStringNode) {
+        let .Some(string) = nodes.node(id).as_interpolated_string_node() else { continue }
+        // A heredoc's range is its opener, on one line.
+        if string.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b"<<") { continue }
+        if check.on_dstr(string, file.source) is .Err(raised) {
+            let (line, column) = index.line_col(string.location().start())
+            file.cop_error(raised.report(line, column))
+        }
     }
-    v.offenses
+    move check.offenses
 }
 
-/// An exception upstream's `on_dstr` raises.
-pub struct Raised {
-    class: str
-    message: str
-}
-
-pub fn Raised.no_length() -> Raised {
-    Raised { class: "NoMethodError", message: "undefined method `length' for nil" }
-}
-
-pub fn Raised.out_of_bounds(begin: u64, end: u64) -> Raised {
-    Raised { class: "IndexError", message: "The range ${begin}...${end} is outside the bounds of the source" }
-}
-
-/// What [Checker] reads but never changes.
+/// What `on_dstr` raises; it gives up on the string there.
 @derive(Copy)
-pub struct CheckerCx {
-    file: view rn.cops.FileContext
-    cfg: view Cfg
-    idx: view rn.source.LineIndex
+priv enum Raised {
+    /// `nil.length`: the other line has no quote.
+    NoQuote
+    OutOfBounds(u64, u64)
 }
 
-pub struct Checker {
-    /// Characters in Parser's buffer (`source_buffer.source.size`).
+priv fn Raised.report(raised: Raised, line: u64, column: u64) -> rn.cops.CopError {
+    let (class, message) = match raised {
+        .NoQuote => ("NoMethodError", "undefined method `length' for nil")
+        .OutOfBounds(begin, end) => ("IndexError", "The range ${begin}...${end} is outside the bounds of the source")
+    }
+    rn.cops.CopError { cop: COP_NAME, line: .Some(line), column: .Some(column), class, message }
+}
+
+/// RuboCop adds up line lengths to find positions, so they are characters of
+/// Parser's buffer here, with its mistakes.
+priv struct Check {
+    leading: bool
+    file: view rn.cops.FileContext
+    /// `source_buffer.source.size`.
     buffer_len: u64
-    /// `current_offense_locations`, as buffer character offsets.
     seen: Set<(u64, u64)>
     offenses: Vec<rn.offense.Offense>
 }
 
-pub fn Checker.visit_interpolated_string_node(mut self_: Checker, self__cx: CheckerCx, node: prism.InterpolatedStringNode) needs { rn.cops.Report } {
-    let heredoc = (match node.opening_loc() { .Some(o) => o.as_slice().starts_with(b"<<"), .None => false })
-    let loc = node.location()
-    let (begin, end) = (loc.start(), loc.end())
-    // A one-line `dstr` (a heredoc's is its opener) has no pair of lines.
-    if !heredoc && self__cx.idx.line_of(begin) < self__cx.idx.line_of(end) {
-        let children: Vec<(u64, u64)> = ({
-            let o1_: Vec<(u64, u64)> = []
-            for p in node.parts().iter() {
-                let x0_ = ({
-                    let l = p.location()
-                    (l.start(), l.end())
-                })
-                o1_.push(x0_)
-            }
-            o1_
-        })
-        if self_.on_dstr(self__cx, begin, end, children) is .Err(e) {
-            let (line, column) = self__cx.idx.line_col(begin)
-            self__cx.file.cop_error(rn.cops.CopError { cop: COP_NAME, line: Option.Some(line), column: Option.Some(column), class: e.class.clone(), message: e.message.clone() })
-        }
-    }
-}
-
-/// Upstream's `on_dstr` for a `dstr` at bytes `begin..end` whose
-/// children are at `children`.
-pub fn Checker.on_dstr(mut self_: Checker, self__cx: CheckerCx, begin: u64, end: u64, children: [(u64, u64)]) -> Result<(), Raised> {
-    if !self__cx.file.source.text(begin, end).contains("\\") { return .Ok(()) }
-    let raw = self__cx.file.source.raw
-    let first_line0 = self__cx.idx.line_of(begin)
-    let last_line0 = self__cx.idx.line_of(end)
-    // `(c.first_line...c.last_line)` of each multi-line child.
-    let covered: Vec<(u64, u64)> = ({
-        let o3_: Vec<(u64, u64)> = []
-        for (b, e) in children {
-            let q4_ = (self__cx.idx.line_of(b), self__cx.idx.line_of(e))
-            let (f, l) = q4_
-            if !(l > f) { continue }
-            let x2_ = q4_
-            o3_.push(x2_)
-        }
-        o3_
-    })
-    // `node.source_range.begin_pos - node.source_range.column`, then
-    // raw line lengths added to it. `Buffer#source=` re-tags
-    // `raw_source` (the same string) with the magic comment's encoding,
-    // so `String#length` counts the characters the buffer has, plus the
-    // CR of a CRLF.
-    let end_of_first_line = self__cx.idx.char_offset(self__cx.idx.line_start(first_line0))
-    for line0 in first_line0..last_line0 {
-        let (b, e) = on_dstr_line_range(self__cx, self_, raw, line0)
-        let one = raw[b..e]
-        let two = ({
-            let (b, e) = on_dstr_line_range(self__cx, self_, raw, line0 + 1)
-            raw[b..e]
-        })
-        end_of_first_line += self__cx.idx.char_len(b, e) + (if one.ends_with(b"\r\n") { 1u64 } else { 0u64 })
-        if !self_.continuation(self__cx, one) || covered.any({ p7_ =>
-            let (f, l) = p7_
-            f <= line0 && line0 < l
-        }) { continue }
-        if self__cx.cfg.leading {
-            (match self_.investigate_leading_style(self__cx, one, two, end_of_first_line) { .Ok(t8_) => t8_, .Err(e_) => return .Err(e_) })
+/// `on_dstr`.
+priv fn Check.on_dstr(mut check: Check, string: prism.InterpolatedStringNode, source: rn.source.SourceFile) -> Result<(), Raised> {
+    let index = source.line_index()
+    let first = index.line_of(string.location().start())
+    let last = index.line_of(string.location().end())
+    // The CR of a CRLF counts in the lengths of raw lines but is not in the
+    // buffer, so each one before a pair of lines moves its positions on.
+    let drift: u64 = 0
+    for number in first..last {
+        let line = raw_line(source, number)
+        if line.ends_with(b"\r\n") { drift += 1 }
+        if !is_continuation(line, source) || within_part(number, string, index) { continue }
+        let end_of_line = index.char_offset(index.line_start(number + 1)) + drift
+        if check.leading {
+            check.trailing_spaces(line, raw_line(source, number + 1), end_of_line)?
         } else {
-            (match self_.investigate_trailing_style(self__cx, one, two, end_of_first_line) { .Ok(t9_) => t9_, .Err(e_) => return .Err(e_) })
+            check.leading_spaces(line, raw_line(source, number + 1), end_of_line)?
         }
     }
     .Ok(())
 }
 
-/// `line.end_with?("\\\n")`: Ruby only matches the suffix at a
-/// character boundary, so a Shift_JIS/CP932 line ending in `ソ` (`83 5C`)
-/// plus a newline is not a continuation.
-pub fn Checker.continuation(self_: Checker, self__cx: CheckerCx, line: [u8]) -> bool {
+/// The raw bytes of a 0-based line, with its line break.
+priv fn raw_line(source: rn.source.SourceFile, number: u64) -> [u8] {
+    let index = source.line_index()
+    let end = if number + 1 < index.line_count() { index.line_start(number + 1) } else { source.raw.len() }
+    source.raw[index.line_start(number)..end]
+}
+
+/// `line.end_with?("\\\n")`. Ruby only matches a suffix at a character
+/// boundary, so a Shift_JIS line that ends in `ソ` (`83 5C`) does not count.
+priv fn is_continuation(line: [u8], source: rn.source.SourceFile) -> bool {
     if !line.ends_with(b"\\\n") { return false }
-    let target = line.len() - 2
-    let i: u64 = 0
-    while i < target { i += self__cx.file.source.char_len_at(line, i) }
-    i == target
+    if !source.encoding().transcodes() { return true }
+    let at: u64 = 0
+    while at < line.len() - 2 { at += source.char_len_at(line, at) }
+    at == line.len() - 2
 }
 
-pub fn Checker.investigate_leading_style(mut self_: Checker, self__cx: CheckerCx, one: [u8], two: [u8], end_of_first_line: u64) -> Result<(), Raised> {
-    // LEADING_STYLE_OFFENSE: /(?<trailing_spaces>\s+)(?<ending>['"]\s*\\\n)/
-    let .Some(q) = line_1_ending(one) else { return .Ok(()) }
-    let spaces_begin = space_run_before(one, q)
-    if spaces_begin == q { return .Ok(()) }
-    let ending_len = one.len() - q
-    let end_pos = end_of_first_line - ending_len
-    let begin_pos = end_pos - (q - spaces_begin)
-    let spaces = one[spaces_begin..q]
-    self_.add_offense(self__cx, begin_pos, end_pos, MSG_LEADING, spaces, (match line_2_beginning(two) { .Some(beginning) => Result<u64, Raised>.Ok(end_of_first_line + beginning), .None => .Err(Raised.no_length()) }))
+/// `continuation?`'s other half: the line break is inside a part of the string.
+priv fn within_part(line: u64, string: prism.InterpolatedStringNode, index: rn.source.LineIndex) -> bool {
+    string.parts().any({ part => index.line_of(part.location().start()) <= line && line < index.line_of(part.location().end()) })
 }
 
-pub fn Checker.investigate_trailing_style(mut self_: Checker, self__cx: CheckerCx, one: [u8], two: [u8], end_of_first_line: u64) -> Result<(), Raised> {
-    // TRAILING_STYLE_OFFENSE: /(?<beginning>\A\s*['"])(?<leading_spaces>\s+)/
-    let .Some(beginning) = line_2_beginning(two) else { return .Ok(()) }
-    let spaces_end = beginning + ({
-        let o14_: u64 = 0
-        for q15_ in two[beginning..] {
-            let b = q15_
-            if !(is_space(b)) { break }
-            o14_ += 1
-        }
-        o14_
-    })
-    if spaces_end == beginning { return .Ok(()) }
-    let begin_pos = end_of_first_line + beginning
-    let end_pos = begin_pos + (spaces_end - beginning)
-    let spaces = two[beginning..spaces_end]
-    self_.add_offense(self__cx, begin_pos, end_pos, MSG_TRAILING, spaces, (match line_1_ending(one) { .Some(q) => Result<u64, Raised>.Ok(end_of_first_line - (one.len() - q)), .None => .Err(Raised.no_length()) }))
+/// `investigate_leading_style`: spaces before the quote that ends `line`.
+priv fn Check.trailing_spaces(mut check: Check, line: [u8], next: [u8], end_of_line: u64) -> Result<(), Raised> {
+    let .Some(quote) = closing_quote(line) else { return .Ok(()) }
+    let begin = quote
+    while begin > 0 && rn.cops.util.is_space(line[begin - 1]) { begin -= 1 }
+    if begin == quote { return .Ok(()) }
+    // From the quote on, the line is ASCII.
+    let end = end_of_line - (line.len() - quote)
+    let target: Option<u64> = .None
+    if after_opening_quote(next) is .Some(at) { target = .Some(end_of_line + at) }
+    check.move_spaces(end - (quote - begin), end, MSG_LEADING, line[begin..quote], target)
 }
 
-/// `add_offense(range_between(begin_pos, end_pos))` with the cop's
-/// corrector block: `insert_pos` computes where the spaces go (and may
-/// raise), then `autocorrect` removes the offense range and inserts
-/// `spaces` there. Positions are buffer character offsets.
-/// The raw byte where buffer character offset `c` begins (past the
-/// end, as many bytes past it).
-pub fn Checker.byte_at_char(self_: Checker, self__cx: CheckerCx, c: u64) -> u64 { rn.cops.util.byte_at_char(self__cx.file.source, c) }
-
-pub fn Checker.add_offense(mut self_: Checker, self__cx: CheckerCx, begin_pos: u64, end_pos: u64, message: str, spaces: [u8], move insert_pos: Result<u64, Raised>) -> Result<(), Raised> {
-    if !self_.seen.insert((begin_pos, end_pos)) { return .Ok(()) }
-    let begin = self_.byte_at_char(self__cx, begin_pos)
-    let end = self_.byte_at_char(self__cx, end_pos)
-    let edits: Vec<rn.offense.Edit> = []
-    if self__cx.file.enabled_lines(COP_NAME, begin, end) {
-        let pos = (match move insert_pos { .Ok(t19_) => t19_, .Err(e_) => return .Err(e_) })
-        // `corrector.remove(offense_range)`, then
-        // `corrector.replace(range_between(pos, pos), spaces)`.
-        if end_pos > self_.buffer_len { return .Err(Raised.out_of_bounds(begin_pos, end_pos)) }
-        if pos > self_.buffer_len { return .Err(Raised.out_of_bounds(pos, pos)) }
-        let at = self_.byte_at_char(self__cx, pos)
-        edits.push(rn.offense.Edit { begin, end, replacement: [], replacement_json: Option<rn.offense.ReplacementJson>.None })
-        edits.push(rn.offense.Edit { begin: at, end: at, replacement: spaces.to_vec(), replacement_json: Option<rn.offense.ReplacementJson>.None })
-        rs.seq.sort_by_key(mut edits, { e => e.begin })
-    }
-    self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Convention, message: message.clone(), begin, end, correctable: true, edits, ..rn.offense.Offense.default() })
-    .Ok(())
+/// `investigate_trailing_style`: spaces after the quote that begins `next`.
+priv fn Check.leading_spaces(mut check: Check, line: [u8], next: [u8], end_of_line: u64) -> Result<(), Raised> {
+    let .Some(begin) = after_opening_quote(next) else { return .Ok(()) }
+    let end = begin
+    while end < next.len() && rn.cops.util.is_space(next[end]) { end += 1 }
+    if end == begin { return .Ok(()) }
+    let target: Option<u64> = .None
+    if closing_quote(line) is .Some(quote) { target = .Some(end_of_line - (line.len() - quote)) }
+    check.move_spaces(end_of_line + begin, end_of_line + end, MSG_TRAILING, next[begin..end], target)
 }
 
-/// Ruby's `\s`: space, `\t`, `\n`, `\v`, `\f`, `\r`.
-pub fn is_space(b: u8) -> bool {
-    match b {
-        ' ' | '\t' | '\n' | 0x0b | 0x0c | '\r' => true
-        _ => false
-    }
-}
-
-/// Where `LINE_1_ENDING` (`/['"]\s*\\\n/`) matches in a line ending in
-/// `"\\\n"`: the quote that only spaces separate from the backslash.
-pub fn line_1_ending(line: [u8]) -> Option<u64> {
+/// `LINE_1_ENDING` (`/['"]\s*\\\n/`): where the quote is that only spaces
+/// separate from the `\` ending the line.
+priv fn closing_quote(line: [u8]) -> Option<u64> {
     if !line.ends_with(b"\\\n") { return .None }
-    let body = line[..line.len() - 2]
-    let q = (match rs.seq.rposition(body, { b => !is_space(b) }) { .Some(t20_) => t20_, .None => return .None })
-    (if match (body[q]) {
-        '\'' | '"' => true
-        _ => false
-    } { Option.Some(q) } else { Option<u64>.None })
+    let end = line.len() - 2
+    while end > 0 && rn.cops.util.is_space(line[end - 1]) { end -= 1 }
+    if end > 0 && (line[end - 1] == '\'' || line[end - 1] == '"') { .Some(end - 1) } else { .None }
 }
 
-/// The start of the run of spaces that ends at `q`.
-pub fn space_run_before(line: [u8], q: u64) -> u64 {
-    q - ({
-        let o24_: u64 = 0
-        let v27_ = line[..q]
-        for i26_ in 0..v27_.len() {
-            let q25_ = v27_[v27_.len() - 1 - i26_]
-            let b = q25_
-            if !(is_space(b)) { break }
-            o24_ += 1
-        }
-        o24_
-    })
+/// `LINE_2_BEGINNING` (`/\A\s*['"]/`): the offset after a quote that begins
+/// the line.
+priv fn after_opening_quote(line: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at < line.len() && rn.cops.util.is_space(line[at]) { at += 1 }
+    if at < line.len() && (line[at] == '\'' || line[at] == '"') { .Some(at + 1) } else { .None }
 }
 
-/// The length of the `LINE_2_BEGINNING` (`/\A\s*['"]/`) match, if any.
-pub fn line_2_beginning(line: [u8]) -> Option<u64> {
-    let n = ({
-        let o29_: u64 = 0
-        for q30_ in line {
-            let b = q30_
-            if !(is_space(b)) { break }
-            o29_ += 1
-        }
-        o29_
-    })
-    (if match (rs.seq.get(line, n)) {
-        .Some('\'' | '"') => true
-        _ => false
-    } { Option.Some(n + 1) } else { Option<u64>.None })
-}
-
-pub fn on_dstr_line_range(self__cx: CheckerCx, self_: Checker, raw: Vec<u8>, line0: u64) -> (u64, u64) {
-    let b = self__cx.idx.line_start(line0)
-    let e = if line0 + 1 < self__cx.idx.line_count() { self__cx.idx.line_start(line0 + 1) } else { raw.len() }
-    (b, e)
+/// `add_offense` for the characters `begin..end`, which the correction moves to
+/// `target`. Its block only runs, and raises, when the cop is enabled there.
+priv fn Check.move_spaces(mut check: Check, begin: u64, end: u64, message: str, spaces: [u8], target: Option<u64>) -> Result<(), Raised> {
+    if !check.seen.insert((begin, end)) { return .Ok(()) }
+    let source = check.file.source
+    let from = rn.cops.util.byte_at_char(source, begin)
+    let to = rn.cops.util.byte_at_char(source, end)
+    let offense = rn.offense.Offense.new(COP_NAME, message.clone(), from, to)
+    offense.correctable = true
+    if check.file.enabled_lines(COP_NAME, from, to) {
+        let .Some(target) = target else { return .Err(.NoQuote) }
+        if end > check.buffer_len { return .Err(.OutOfBounds(begin, end)) }
+        if target > check.buffer_len { return .Err(.OutOfBounds(target, target)) }
+        let removal = rn.offense.Edit.remove(from, to)
+        let insertion = rn.offense.Edit.insert(rn.cops.util.byte_at_char(source, target), spaces.to_vec())
+        offense.edits = if target < begin { [insertion, removal] } else { [removal, insertion] }
+    }
+    check.offenses.push(move offense)
+    .Ok(())
 }
