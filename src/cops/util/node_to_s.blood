@@ -2,16 +2,21 @@
 namespace rn.cops.util.node_to_s
 
 pub fn to_s(node: prism.Node, parser: rn.cops.style_redundant_self_assignment.parser_eq.Options, source: rn.source.SourceFile) -> str needs { std.sys.Env } {
-    let writer = writer(node, parser, source)
+    let writer = writer(node, parser, source, rn.cops.util.ruby_inspect.utf8_external())
     writer.write(rn.cops.style_redundant_self_assignment.parser_eq.lower(parser, node), 0)
     move writer.out
 }
 
 /// `to_s` of the first child of the node that Parser has, if it has one.
 pub fn first_child_to_s(node: prism.Node, parser: rn.cops.style_redundant_self_assignment.parser_eq.Options, source: rn.source.SourceFile) -> Option<str> needs { std.sys.Env } {
+    first_child(node, parser, source, rn.cops.util.ruby_inspect.utf8_external())
+}
+
+/// [first_child_to_s] with a given `Encoding.default_external`.
+pub fn first_child(node: prism.Node, parser: rn.cops.style_redundant_self_assignment.parser_eq.Options, source: rn.source.SourceFile, utf8_external: bool) -> Option<str> {
     let .Node(parent) = rn.cops.style_redundant_self_assignment.parser_eq.lower(parser, node) else { return .None }
     if parent.children.is_empty() { return .None }
-    let writer = writer(node, parser, source)
+    let writer = writer(node, parser, source, utf8_external)
     writer.write(parent.children[0], 0)
     .Some(move writer.out)
 }
@@ -37,6 +42,8 @@ struct Writer {
     /// What Parser has for the literals that are not ASCII, by Prism's value.
     literals: Map<Vec<u8>, Text>
     out: str
+    /// Whether `Encoding.default_external` is UTF-8.
+    utf8_external: bool
     /// Whether each back-reference is embedded, as in `"#$&"`, where the Parser gem
     /// has a `gvar`. Empty where that makes no difference.
     back_refs: Vec<bool>
@@ -49,7 +56,7 @@ struct Text {
     is_binary: bool
 }
 
-priv fn writer(node: prism.Node, parser: rn.cops.style_redundant_self_assignment.parser_eq.Options, source: rn.source.SourceFile) -> Writer {
+priv fn writer(node: prism.Node, parser: rn.cops.style_redundant_self_assignment.parser_eq.Options, source: rn.source.SourceFile, utf8_external: bool) -> Writer {
     let whitequark = parser.engine is .Whitequark(_)
     let back_refs: Vec<bool> = []
     if whitequark {
@@ -58,7 +65,7 @@ priv fn writer(node: prism.Node, parser: rn.cops.style_redundant_self_assignment
             if node.t.at(id).kind() == .BackReferenceReadNode { back_refs.push(id > node.index() && node.t.at(id - 1).kind() == .EmbeddedVariableNode) }
         }
     }
-    Writer { source, literals: literals(node, source, whitequark), back_refs, back_refs_seen: 0, out: "" }
+    Writer { source, literals: literals(node, source, whitequark), back_refs, back_refs_seen: 0, utf8_external, out: "" }
 }
 
 priv fn literals(node: prism.Node, source: rn.source.SourceFile, whitequark: bool) -> Map<Vec<u8>, Text> {
@@ -79,12 +86,12 @@ priv fn literals(node: prism.Node, source: rn.source.SourceFile, whitequark: boo
         if std.bytes.is_ascii(value) || literals.contains(value.to_vec()) { continue }
         // The Parser gem, unlike Prism's translation, makes a string with a
         // Unicode escape UTF-8 in a binary source too.
-        literals.insert(value.to_vec(), Text { bytes: literal_value(value, content, source), is_binary: is_binary && !(is_utf8 && whitequark) })
+        literals.insert(value.to_vec(), Text { bytes: rn.cops.util.parser_literal.part_value(content, value, source), is_binary: is_binary && !(is_utf8 && whitequark) })
     }
     move literals
 }
 
-priv fn Writer.write(mut writer: Writer, value: rn.cops.style_redundant_self_assignment.parser_eq.Val, depth: u64) needs { std.sys.Env } {
+priv fn Writer.write(mut writer: Writer, value: rn.cops.style_redundant_self_assignment.parser_eq.Val, depth: u64) {
     let .Node(node) = value else { return writer.inspect(value) }
     for _ in 0..depth { writer.out.push("  ") }
     writer.out.push("(")
@@ -102,25 +109,18 @@ priv fn Writer.is_next_back_ref_embedded(mut writer: Writer) -> bool {
     writer.back_refs[writer.back_refs_seen - 1]
 }
 
-/// Parser lexes a transcoded source as UTF-8, so what is written as itself is
-/// transcoded, while the bytes that an escape makes stay. This takes parts of
-/// literals, where `parser_literal` takes whole ones.
-priv fn literal_value(value: [u8], content: [u8], source: rn.source.SourceFile) -> Vec<u8> {
-    if !source.encoding().transcodes() { return value.to_vec() }
-    if content == value { return std.bytes.of_str(source.decode_bytes(content)) }
-    rn.cops.lint_symbol_conversion.segment_value(source, content, value) ?? std.bytes.of_str(std.text.from_utf8_lossy(value))
-}
-
 /// `inspect` of what is not a node.
-priv fn Writer.inspect(mut writer: Writer, value: rn.cops.style_redundant_self_assignment.parser_eq.Val) needs { std.sys.Env } {
+priv fn Writer.inspect(mut writer: Writer, value: rn.cops.style_redundant_self_assignment.parser_eq.Val) {
     match value {
         .Nil | .Node(_) => writer.out.push("nil")
         .Sym(name) => {
             let text = writer.text(name)
-            writer.out.push(":")
-            if rn.cops.style_string_hash_keys.symbol.symname(text.bytes, text.is_binary) { writer.out.push(std.text.from_utf8_lossy(text.bytes)) } else { writer.out.push(inspect_text(text)) }
+            writer.out.push(std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.symbol(text.bytes, text.encoding(), writer.utf8_external)))
         }
-        .Str(bytes) => writer.out.push(inspect_text(writer.text(bytes)))
+        .Str(bytes) => {
+            let text = writer.text(bytes)
+            writer.out.push(std.text.from_utf8_lossy(rn.cops.util.ruby_inspect.quoted(text.bytes, text.encoding(), writer.utf8_external)))
+        }
         .Int(_) | .Float(_) | .Rational(_, _) => writer.out.push(number(value))
         .Complex(imaginary) => {
             writer.out.push("(0")
@@ -130,9 +130,7 @@ priv fn Writer.inspect(mut writer: Writer, value: rn.cops.style_redundant_self_a
     }
 }
 
-priv fn inspect_text(text: Text) -> str needs { std.sys.Env } {
-    if text.is_binary { rn.cops.style_string_hash_keys.symbol.binary_inspect(text.bytes) } else { rn.cops.style_string_hash_keys.symbol.utf8_inspect(text.bytes, rn.cops.style_string_hash_keys.symbol.utf8_external()) }
-}
+priv fn Text.encoding(text: Text) -> rn.cops.style_string_literals.ValueEncoding { if text.is_binary { .Binary } else { .Utf8 } }
 
 /// The text that Parser has for the bytes of a string or a name in Prism.
 priv fn Writer.text(writer: Writer, bytes: [u8]) -> Text {

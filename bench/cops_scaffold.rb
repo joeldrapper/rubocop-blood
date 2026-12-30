@@ -11,9 +11,9 @@
 #
 # dispatch.blood is read off the cop files:
 #
-# - a `configure` function returning a `ConfiguredCop` (or a type with such a
-#   method) makes a native cop, `NativeCop` variant: the file's name in
-#   CamelCase; `AUTOCORRECTS` says that its corrections run natively too;
+# - a `configure` function returning a `ConfiguredCop` makes a native cop,
+#   `NativeCop` variant: the file's name in CamelCase; `AUTOCORRECTS` says that
+#   its corrections run natively too;
 # - a type with an `investigate` method taking a `FileContext` is a cop set up
 #   for one configuration, `ConfiguredCop` variant: the file's name and the
 #   type's, or the file's alone for a type called `Configured` or `Config`.
@@ -62,10 +62,7 @@ Dir[File.join(dir, '**/*.blood')].sort.each do |file|
   source = File.read(file, encoding: 'UTF-8')
   own = source[/^namespace (\S+)/, 1]
   if source.match?(/^pub const COP: /) && source.match?(/^pub fn configure\(.*?\) -> Result<rn\.cops\.ConfiguredCop, str>/)
-    native << [camel(own.split('.').last), own, source.match?(/^pub const AUTOCORRECTS: bool = true$/), "#{own}.configure"]
-  end
-  source.scan(/^pub fn (\w+)\.configure\(self_: \1,.*?\) -> Result<rn\.cops\.ConfiguredCop, str>/) do |(type)|
-    native << [camel(own.split('.').last), "#{own}.#{type}", source.match?(/^pub fn #{type}\.native_autocorrect\(self_: #{type}\) -> bool \{ true \}/), "(#{own}.#{type} {}).configure"]
+    native << [camel(own.split('.').last), own, source.match?(/^pub const AUTOCORRECTS: bool = true$/)]
   end
   source.scan(/^pub fn ((?:rn\.[\w.]+\.)?)(\w+)\.investigate\(\w+: \1\2, \w+: rn\.cops\.FileContext\) -> Vec<rn\.offense\.Offense>/) do |(prefix, type)|
     namespace = prefix.empty? ? own : prefix.chomp('.')
@@ -95,7 +92,7 @@ expected = <<~BLOOD
   /// The cop's qualified name.
   pub fn NativeCop.name(cop: NativeCop) -> str {
       match cop {
-  #{lines.(native) { |v, type, _| "        .#{v} => #{type[/.*(?=\.[A-Z])/] || type}.COP_NAME" }}
+  #{lines.(native) { |v, own, _| "        .#{v} => #{own}.COP_NAME" }}
       }
   }
 
@@ -103,7 +100,7 @@ expected = <<~BLOOD
   /// the cop runs in the bridge whenever the run autocorrects: its corrections
   /// must build the same corrector tree as upstream's (an offense's `corrector`,
   /// or `edits` where upstream only replaces), since the team's merge decides
-  /// clobbering on the tree. A cop defines it to return true once
+  /// clobbering on the tree. A cop sets `AUTOCORRECTS` once
   /// `bench/difftest.rb --autocorrect a` and `--autocorrect A` show no diffs.
   pub fn NativeCop.native_autocorrect(cop: NativeCop) -> bool {
       match cop {
@@ -115,7 +112,7 @@ expected = <<~BLOOD
   /// Builds the cop for one resolved configuration.
   pub fn NativeCop.configure(cop: NativeCop, cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<ConfiguredCop, str> #{NEEDS} {
       match cop {
-  #{lines.(native) { |v, _, _, configure| "        .#{v} => #{configure}(cop_config, config)" }}
+  #{lines.(native) { |v, own, _| "        .#{v} => #{own}.configure(cop_config, config)" }}
       }
   }
 
