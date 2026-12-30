@@ -4,164 +4,101 @@ pub const COP_NAME: str = "Lint/RequireRangeParentheses"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRequireRangeParentheses), notes: "0 diffs: spec corpus, 10 repo dirs, TargetRubyVersion 3.2/3.4 and disabled variants, edge files (CRLF, BOM, tabs, heredoc, multibyte, __END__, flip-flop conditions, begin/kwbegin parents, defined?, pins); no upstream autocorrect (difftest a/A 0 diffs)" }
 
-@derive(Copy)
-pub struct RequireRangeParentheses {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRequireRangeParentheses(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
-}
-
-pub fn RequireRangeParentheses.name(self_: RequireRangeParentheses) -> str from {} { COP_NAME }
-
-pub fn RequireRangeParentheses.configure(self_: RequireRangeParentheses, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintRequireRangeParenthesesCfg(Box.new(Cfg {})))
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { skip: Set.new(), flattened: Set.new(), always_begin: Set.new(), offenses: [] }, WalkerCx { file })
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.StatementsNode, prism.Kind.BeginNode, prism.Kind.ParenthesesNode, prism.Kind.EmbeddedStatementsNode, prism.Kind.PinnedExpressionNode, prism.Kind.DefinedNode, prism.Kind.IfNode, prism.Kind.UnlessNode, prism.Kind.WhileNode, prism.Kind.UntilNode, prism.Kind.CallNode, prism.Kind.RangeNode, prism.Kind.FlipFlopNode]) { w.on_node(w_cx, nodes.node(id)) }
-    w.offenses
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RangeNode) {
+        let .Some(range) = nodes.node(id).as_range_node() else { continue }
+        if check(file, id, range.left(), range.operator_loc(), range.right()) is .Some(offense) { offenses.push(move offense) }
+    }
+    for id in nodes.ids_of(.FlipFlopNode) {
+        let .Some(range) = nodes.node(id).as_flip_flop_node() else { continue }
+        if check(file, id, range.left(), range.operator_loc(), range.right()) is .Some(offense) { offenses.push(move offense) }
+    }
+    move offenses
 }
 
-pub fn span(loc: prism.Location) -> (u64, u64) { (loc.start(), loc.end()) }
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    file: view rn.cops.FileContext
+/// A range whose end is on the line after its operator.
+priv fn check(file: rn.cops.FileContext, id: u32, left: Option<prism.Node>, operator: prism.Location, right: Option<prism.Node>) -> Option<rn.offense.Offense> {
+    let begin = left?.location()
+    let source = file.source
+    if rn.cops.util.line0(source, operator.start()) == rn.cops.util.line0(source, right?.location().start()) { return .None }
+    let nodes = file.nodes()
+    if in_begin(nodes, id) || is_condition(nodes, id) { return .None }
+    let message = "Wrap the range literal `${source.text(begin.start(), begin.end())}${source.text(operator.start(), operator.end())}` in parentheses to avoid confusion with an endless range."
+    let whole = nodes.node(id).location()
+    .Some(rn.shapes.offense(COP_NAME, .Warning, move message, whole.start(), whole.end(), .None))
 }
 
-pub struct Walker {
-    /// Ranges upstream never sees as `irange`s with a non-`begin` parent:
-    /// flip-flops after `check_condition`, and ranges whose parent is a
-    /// `begin`.
-    skip: Set<(u64, u64)>
-    /// StatementsNodes held directly by a `kwbegin`.
-    flattened: Set<(u64, u64)>
-    /// StatementsNodes that are the content of a `begin` whatever their size.
-    always_begin: Set<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// The builder's `check_condition`: the ranges it turns into flip-flops.
-pub fn Walker.condition(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    if node.as_parentheses_node() is .Some(n) {
-        let body = n.body()
-        let single = match (match body { .Some(b) => Option.Some(b.as_statements_node()), .None => Option<Option<prism.StatementsNode>>.None }) {
-            .Some(.Some(s)) => {
-                let b = s.body()
-                if b.len() == 1 { b.first() } else { Option<prism.Node>.None }
+/// `node.parent&.begin_type?`: Parser's `begin` is parentheses, `#{}` or
+/// several statements together.
+priv fn in_begin(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let .Some(parent) = nodes.parent_node(id) else { return false }
+    match parent.kind() {
+        .ParenthesesNode | .PinnedExpressionNode => true
+        // `defined?` followed by a parenthesis on the next line.
+        .DefinedNode => match parent.as_defined_node() {
+            .Some(defined) => {
+                let keyword = defined.keyword_loc()
+                defined.lparen_loc() is .Some(paren) && paren.start_line() > keyword.end_line()
             }
-            .Some(.None) => body
-            .None => Option<prism.Node>.None
+            .None => false
         }
-        if single is .Some(child) { self_.condition(self__cx, child) }
-    } else if node.as_and_node() is .Some(n) {
-        self_.condition(self__cx, n.left())
-        self_.condition(self__cx, n.right())
-    } else if node.as_or_node() is .Some(n) {
-        self_.condition(self__cx, n.left())
-        self_.condition(self__cx, n.right())
-    } else if node.as_range_node() is .Some(n) {
-        self_.skip.insert(span(n.location()))
-        if n.left() is .Some(l) { self_.condition(self__cx, l) }
-        if n.right() is .Some(r) { self_.condition(self__cx, r) }
-    } else if node.as_flip_flop_node() is .Some(n) {
-        self_.skip.insert(span(n.location()))
-        if n.left() is .Some(l) { self_.condition(self__cx, l) }
-        if n.right() is .Some(r) { self_.condition(self__cx, r) }
+        .StatementsNode => {
+            let .Some(owner) = nodes.parent_node(parent.index()) else { return false }
+            match owner.kind() {
+                .ParenthesesNode | .EmbeddedStatementsNode => true
+                _ => holds_several(parent) && !is_bare_kwbegin(owner)
+            }
+        }
+        _ => false
     }
 }
 
-pub fn Walker.begin_child(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    if node.as_range_node().is_some() || node.as_flip_flop_node().is_some() { let _ = self_.skip.insert(span(node.location())) }
+priv fn holds_several(node: prism.Node) -> bool {
+    match node.as_statements_node() {
+        .Some(statements) => statements.body().len() > 1
+        .None => false
+    }
 }
 
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, loc: prism.Location, left: Option<prism.Node>, right: Option<prism.Node>, op: prism.Location) {
-    let whole = span(loc)
-    if self_.skip.contains(whole) { return }
-    let (.Some(left), .Some(right)) = (left, right) else { return }
-    let src = self__cx.file.source
-    if rn.cops.util.line0(src, op.start()) == rn.cops.util.line0(src, right.location().start()) { return }
-    if self_.offenses.any({ o => o.begin == whole.0 && o.end == whole.1 }) { return }
-    let ll = left.location()
-    let message = "Wrap the range literal `${src.text(ll.start(), ll.end())}${src.text(op.start(), op.end())}` in parentheses to avoid confusion with an endless range."
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, move message, whole.0, whole.1, Option<Vec<rn.offense.Edit>>.None))
+/// `begin ... end` without clauses, a `kwbegin` that holds its statements
+/// itself.
+priv fn is_bare_kwbegin(node: prism.Node) -> bool {
+    let .Some(block) = node.as_begin_node() else { return false }
+    block.begin_keyword_loc().is_some() && block.rescue_clause().is_none() && block.else_clause().is_none() && block.ensure_clause().is_none()
 }
 
-/// The old walk's callbacks, each at its node in walk order.
-pub fn Walker.on_node(mut self_: Walker, self__cx: WalkerCx, node: prism.Node) {
-    match node {
-        k2_ if k2_.kind() == prism.Kind.StatementsNode => {
-            let node = rs.opt.unwrap(node.as_statements_node())
-            let key = span(node.location())
-            let body = node.body()
-            let is_begin = if self_.always_begin.contains(key) { true } else if self_.flattened.contains(key) { false } else { body.len() >= 2 }
-            if is_begin {
-                for child in body.iter() { self_.begin_child(self__cx, child) }
-            }
+/// Whether the builder's `check_condition` reaches a range, making it a
+/// flip-flop.
+priv fn is_condition(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    let child = id
+    while nodes.parent_node(child) is .Some(parent) {
+        match parent.kind() {
+            .AndNode | .OrNode | .RangeNode | .FlipFlopNode | .ParenthesesNode => {}
+            .StatementsNode => if holds_several(parent) || !in_parentheses(nodes, parent.index()) { return false }
+            .IfNode => return parent.as_if_node() is .Some(statement) && statement.predicate().index() == child
+            .UnlessNode => return parent.as_unless_node() is .Some(statement) && statement.predicate().index() == child
+            .WhileNode => return parent.as_while_node() is .Some(statement) && statement.predicate().index() == child
+            .UntilNode => return parent.as_until_node() is .Some(statement) && statement.predicate().index() == child
+            .CallNode => return parent.as_call_node() is .Some(not) && not.name().as_slice() == b"!" && not.call_operator_loc().is_none()
+            _ => return false
         }
-        k3_ if k3_.kind() == prism.Kind.BeginNode => {
-            let node = rs.opt.unwrap(node.as_begin_node())
-            if node.begin_keyword_loc().is_some() && node.rescue_clause().is_none() && node.ensure_clause().is_none() && node.else_clause().is_none() && node.statements() is .Some(s) { let _ = self_.flattened.insert(span(s.location())) }
-        }
-        k4_ if k4_.kind() == prism.Kind.ParenthesesNode => {
-            let node = rs.opt.unwrap(node.as_parentheses_node())
-            if node.body() is .Some(body) {
-                match body.as_statements_node() {
-                    .Some(s) => { let _ = self_.always_begin.insert(span(s.location())) }
-                    .None => self_.begin_child(self__cx, body)
-                }
-            }
-        }
-        k5_ if k5_.kind() == prism.Kind.EmbeddedStatementsNode => {
-            let node = rs.opt.unwrap(node.as_embedded_statements_node())
-            if node.statements() is .Some(s) { let _ = self_.always_begin.insert(span(s.location())) }
-        }
-        k6_ if k6_.kind() == prism.Kind.PinnedExpressionNode => {
-            let node = rs.opt.unwrap(node.as_pinned_expression_node())
-            self_.begin_child(self__cx, node.expression())
-        }
-        k7_ if k7_.kind() == prism.Kind.DefinedNode => {
-            let node = rs.opt.unwrap(node.as_defined_node())
-            if node.lparen_loc() is .Some(lp) {
-                let src = self__cx.file.source
-                let kw = node.keyword_loc()
-                if rs.seq.contains(src.raw[kw.start()..lp.end()], '\n') { self_.begin_child(self__cx, node.value()) }
-            }
-        }
-        k8_ if k8_.kind() == prism.Kind.IfNode => {
-            let node = rs.opt.unwrap(node.as_if_node())
-            self_.condition(self__cx, node.predicate())
-        }
-        k9_ if k9_.kind() == prism.Kind.UnlessNode => {
-            let node = rs.opt.unwrap(node.as_unless_node())
-            self_.condition(self__cx, node.predicate())
-        }
-        k10_ if k10_.kind() == prism.Kind.WhileNode => {
-            let node = rs.opt.unwrap(node.as_while_node())
-            self_.condition(self__cx, node.predicate())
-        }
-        k11_ if k11_.kind() == prism.Kind.UntilNode => {
-            let node = rs.opt.unwrap(node.as_until_node())
-            self_.condition(self__cx, node.predicate())
-        }
-        k12_ if k12_.kind() == prism.Kind.CallNode => {
-            let node = rs.opt.unwrap(node.as_call_node())
-            if node.name().as_slice() == b"!" && node.call_operator_loc().is_none() && node.receiver() is .Some(recv) { self_.condition(self__cx, recv) }
-        }
-        k13_ if k13_.kind() == prism.Kind.RangeNode => {
-            let node = rs.opt.unwrap(node.as_range_node())
-            self_.check(self__cx, node.location(), node.left(), node.right(), node.operator_loc())
-        }
-        k14_ if k14_.kind() == prism.Kind.FlipFlopNode => {
-            let node = rs.opt.unwrap(node.as_flip_flop_node())
-            self_.check(self__cx, node.location(), node.left(), node.right(), node.operator_loc())
-        }
-        _ => {}
+        child = parent.index()
+    }
+    false
+}
+
+priv fn in_parentheses(nodes: rn.cops.nodes.NodeIndex, id: u32) -> bool {
+    match nodes.parent(id) {
+        .Some(parent) => nodes.kind(parent) == .ParenthesesNode
+        .None => false
     }
 }

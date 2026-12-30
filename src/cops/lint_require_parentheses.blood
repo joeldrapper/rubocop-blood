@@ -4,68 +4,52 @@ pub const COP_NAME: str = "Lint/RequireParentheses"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintRequireParentheses), notes: "Verified against rubocop 1.92.3: 0 diffs on the spec corpus, the real corpus (own configs, and TargetRubyVersion 3.4 + parser_prism), and an adversarial set (CRLF, binary encoding, multibyte, heredocs, &., numbered/it blocks, block-pass, splat/kwargs, super/yield, char literals, disable directives) at Ruby 2.7-4.0 on both parsers. No options, no autocorrect; nothing goes to the bridge." }
 
-pub const MSG: str = "Use parentheses in the method call to avoid confusion about precedence."
+const COMPARISON_OPERATORS: [[u8]; 7] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<"]
 
-pub const COMPARISON_OPERATORS: [[u8]; 7] = [b"==", b"===", b"!=", b"<=", b">=", b">", b"<"]
-
-@derive(Copy)
-pub struct RequireParentheses {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintRequireParentheses(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
+    let offenses: Vec<rn.offense.Offense> = []
+    for (_, call) in file.nodes().calls() {
+        let .Some((begin, end)) = confusing_range(call) else { continue }
+        offenses.push(rn.shapes.offense(COP_NAME, .Warning, "Use parentheses in the method call to avoid confusion about precedence.", begin, end, .None))
+    }
+    move offenses
 }
 
-pub fn RequireParentheses.name(self_: RequireParentheses) -> str from {} { COP_NAME }
-
-pub fn RequireParentheses.configure(self_: RequireParentheses, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintRequireParenthesesCfg(Box.new(Cfg {})))
+/// What is hard to read in a call without parentheses: `foo a && b ? c : d` up
+/// to the `?`, or a predicate's call whose last argument is an `&&` or `||`.
+priv fn confusing_range(call: prism.CallNode) -> Option<(u64, u64)> {
+    let last: Option<prism.Node> = call.block()
+    if last is .Some(block) && block.kind() == .BlockNode { last = .None }
+    if call.arguments() is .Some(given) {
+        let arguments = given.arguments()
+        if last.is_none() { last = arguments.last() }
+        if arguments.at(0).as_if_node() is .Some(ternary) && ternary.if_keyword_loc().is_none() {
+            if parenthesized(call) || !operator_keyword(ternary.predicate()) || takes_operator_syntax(call.name().as_slice()) { return .None }
+            return .Some((call.location().start(), ternary.predicate().location().end()))
+        }
+    }
+    if operator_keyword(last?) && call.name().as_slice().ends_with(b"?") && !parenthesized(call) { .Some(rn.shapes.send_range(call)) } else { .None }
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let w = Walker { offenses: [] }
-    for (_, node) in file.nodes().calls() { w.on_send(node) }
-    w.offenses
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-pub fn operator_keyword(node: prism.Node) -> bool { node.as_and_node().is_some() || node.as_or_node().is_some() }
-
-pub fn Walker.add(mut self_: Walker, begin: u64, end: u64) {
-    if !self_.offenses.any({ o => o.begin == begin && o.end == end }) {
-        self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.None))
+/// `node.parenthesized?`.
+priv fn parenthesized(call: prism.CallNode) -> bool {
+    match call.closing_loc() {
+        .Some(closing) => closing.as_slice() == b")"
+        .None => false
     }
 }
 
-pub fn Walker.on_send(mut self_: Walker, call: prism.CallNode) {
-    if !rn.shapes.has_parser_args(call) || (match call.closing_loc() { .Some(c) => c.as_slice() == b")", .None => false }) { return }
-    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o3_: Vec<prism.Node> = []
-        for x2_ in a.arguments().iter() { o3_.push(x2_) }
-        o3_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    let block_arg = (match call.block() { .Some(x4_) if (match x4_ { b => b.as_block_argument_node().is_some() }) => Option.Some(x4_), _ => Option<prism.Node>.None })
-    let ternary = (match (match rs.seq.first(args) { .Some(a) => a.as_if_node(), .None => Option<prism.IfNode>.None }) { .Some(x5_) if (match x5_ { i => i.if_keyword_loc().is_none() }) => Option.Some(x5_), _ => Option<prism.IfNode>.None })
-    let name = call.name()
-    let name = name.as_slice()
-    if ternary is .Some(ternary) {
-        let assignment = !rs.seq.contains(COMPARISON_OPERATORS, name) && name.ends_with(b"=")
-        let cond = ternary.predicate()
-        if name == b"[]" || assignment || !operator_keyword(cond) { return }
-        self_.add(call.location().start(), cond.location().end())
-    } else if name.ends_with(b"?") {
-        let last_and = match block_arg {
-            .Some(b) => operator_keyword(b)
-            .None => (match rs.seq.last(args) { .Some(x6_) => operator_keyword(x6_), .None => false })
-        }
-        if last_and {
-            let (b, e) = rn.shapes.send_range(call)
-            self_.add(b, e)
-        }
-    }
+/// `operator_keyword?` in Parser's sense, where `&&` is an `and`.
+priv fn operator_keyword(node: prism.Node) -> bool { node.kind() == .AndNode || node.kind() == .OrNode }
+
+/// `[]` and `assignment_method?`.
+priv fn takes_operator_syntax(method: [u8]) -> bool {
+    method == b"[]" || (method.ends_with(b"=") && !std.slice.any(COMPARISON_OPERATORS, { operator => operator == method }))
 }
