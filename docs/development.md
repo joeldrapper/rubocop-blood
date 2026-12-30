@@ -18,29 +18,28 @@ vendored C libraries (Prism, Oniguruma, libyaml) build with the project.
 
 ```sh
 blood build --release -o target/release/rubocop-blood
+ruby script/build_ast.rb           # build the Ruby worker extension
 blood test --skip-tag integration   # unit tests
 blood test --tag integration        # runs target/release/rubocop-blood
 ```
 
-## Trying the shared AST extension
+## Shared AST extension
 
-This experiment requires a source checkout, 64-bit CRuby with development
-headers, and the pinned versions of RuboCop (1.92.3), rubocop-ast (1.53.0),
-parser (3.3.14.0) and Prism (2.1.0). After building the CLI, use the Ruby that
-will run the workers to build and test the extension.
+Platform gems include the shared AST extension. Forked workers use it
+automatically with a matching 64-bit CRuby ABI and the pinned versions of
+RuboCop (1.92.3), rubocop-ast (1.53.0), parser (3.3.14.0) and Prism (2.1.0).
+For a source build, use the Ruby that will run the workers and install its
+development headers. After building, check the extension with
 
 ```sh
-ruby script/build_ast.rb
 ruby bench/shared_ast.rb
-RUBOCOP_BLOOD_SHARED_AST=1 RUBOCOP_BLOOD_STATS=1 target/release/rubocop-blood
+RUBOCOP_BLOOD_STATS=1 target/release/rubocop-blood
 ```
 
-The extension lives under `libexec/` in a directory for the host and Ruby ABI.
-It is off by default and isn't bundled in the platform gems. On the Rails
-corpus it avoided parsing some files in Ruby, but building Ruby objects and
-sending the tree still cost enough to make overall timings close. Measure
-the full command with and without the flag. The count on stderr is per
-worker and includes repeat inspections after correction.
+The Ruby extension and its Blood decoder live together under
+`libexec/<platform>/<ruby-abi>/`. The count on stderr is per worker and
+includes repeat inspections after correction. The parity test compares
+the default workers with standalone Ruby workers.
 
 For each forked worker the runner opens one file in a private directory.
 The worker inherits a read-only descriptor and the helper unlinks the file.

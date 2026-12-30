@@ -107,7 +107,6 @@ module RuboCopBloodConfigHelper
   TargetRubyOnly = Struct.new(:target_ruby_version)
 
   def shared_ast?
-    return false unless ENV['RUBOCOP_BLOOD_SHARED_AST'] == '1'
     return false unless RuboCop::Version::STRING == '1.92.3' &&
                         RuboCop::AST::Version::STRING == '1.53.0' &&
                         Parser::VERSION == '3.3.14.0' && Prism::VERSION == '2.1.0'

@@ -32,7 +32,7 @@ static VALUE invoke(VALUE opaque) {
     return Qnil;
 }
 
-int64_t rn_ast_call(uint64_t handle, int64_t receiver, const char *method,
+static int64_t rn_ast_call(uint64_t handle, int64_t receiver, const char *method,
                  const int64_t *args, size_t argc) {
     Context *c = (Context *)handle;
     if (c->state) return 0;
@@ -60,7 +60,7 @@ static VALUE build(VALUE self, VALUE descriptor, VALUE sequence, VALUE initial) 
     if (fstat(fd, &st) || st.st_size < (off_t)len) return Qnil;
     const uint32_t *data = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
     if (data == MAP_FAILED) return Qnil;
-    int64_t index = rn_ast_build((uint64_t)&ctx, data + 4, header[3]);
+    int64_t index = rn_ast_build((uint64_t)&rn_ast_call, (uint64_t)&ctx, data + 4, header[3]);
     int trap = blood_last_trap_code();
     munmap((void *)data, len);
     if (ctx.state) rb_jump_tag(ctx.state);

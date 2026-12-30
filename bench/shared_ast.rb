@@ -94,12 +94,12 @@ def inspect_files(shared, *args)
   env = {
     'RUBOCOP_BLOOD_CONFIG_HELPER' => File.join(ROOT, 'ruby/config_helper.rb'),
     'RUBOCOP_BLOOD_WORKER' => nil, 'RUBOCOP_BLOOD_RUBY_FLAGS' => nil,
-    'RUBOCOP_BLOOD_WORKERS' => '1', 'RUBOCOP_BLOOD_FORK' => '1',
-    'RUBOCOP_BLOOD_STATS' => '1', 'RUBOCOP_BLOOD_SHARED_AST' => shared ? '1' : '0'
+    'RUBOCOP_BLOOD_WORKERS' => '1', 'RUBOCOP_BLOOD_FORK' => shared ? nil : '0',
+    'RUBOCOP_BLOOD_STATS' => '1'
   }
   out, err, status = Open3.capture3(env, PROGRAM, '-c', 'config.yml', '--only', 'Example/Parity', '-f', 'json', *args)
   abort err unless [0, 1].include?(status.exitstatus)
-  abort err if err.include?('occurred while') || (shared && !err.include?('shared AST:'))
+  abort err if err.include?('occurred while') || err.include?('shared AST:') != shared
   files = JSON.parse(out).fetch('files')
   files.each do |file|
     mismatch = file['offenses'].find { |o| o['message'].start_with?('Mismatch') }

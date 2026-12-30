@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 # Loaded only in a forked worker's parent, before accepting any requests.
-require 'rbconfig'
-require_relative "../libexec/#{RUBY_PLATFORM}/#{RbConfig::CONFIG.fetch('ruby_version')}/rubocop_blood_ast"
+require_relative 'ast_extension'
+require_relative "../#{RuboCopBloodAST.files.first}"
 
 module RuboCopBloodWorker
   class SharedAST

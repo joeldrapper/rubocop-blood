@@ -29,6 +29,9 @@ FileUtils.mkdir_p(%w[libexec pkg])
 program = 'libexec/rubocop-blood'
 FileUtils.rm_f(program)
 system(env, 'blood', 'build', '--release', '--target', target, '-o', program, exception: true)
+# The CLI is static on Linux. The extension runs inside the host's Ruby
+# and links against the host ABI, even when the CLI targets musl.
+system(env, RbConfig.ruby, 'script/build_ast.rb', platform, exception: true)
 FileUtils.chmod(0o755, [program, 'exe/rubocop-blood'])
 load File.join(ROOT, 'lib/rubocop/blood/version.rb')
 gem = "pkg/rubocop-blood-#{RuboCop::Blood::VERSION}-#{platform}.gem"

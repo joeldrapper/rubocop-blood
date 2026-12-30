@@ -60,15 +60,16 @@ the pinned Prism parser, workers also wait until a cop asks for tokens before
 building the token list. Each run checks the files again, so a custom cop can
 use information from outside the file.
 
-On 3,144 Rails files, a full check took 1.22 s with one custom cop and 2.22 s
+On 3,144 Rails files, a full check took 1.28 s with one custom cop and 2.34 s
 with rubocop-rails, rubocop-performance and rubocop-rspec together. Both
 figures are medians of three runs of the compiled CLI on a 16-core Mac,
 including startup. Set `RUBOCOP_BLOOD_STATS=1` to see how much time your
 project spends in Ruby.
 
-Source builds can also try [sharing the native parse tree with Ruby](docs/development.md#trying-the-shared-ast-extension).
-This experiment is off by default and isn't bundled in the gem. It avoided
-some parsing but made little difference to the total time on Rails.
+The gem includes a [shared AST extension](docs/development.md#shared-ast-extension).
+Compatible workers automatically reuse the native parse tree to build the
+Ruby objects that cops expect. If the extension can't load or can't translate
+the whole file, RuboCop parses it as usual.
 
 ### A quick local check
 
