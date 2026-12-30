@@ -2,523 +2,283 @@ namespace rn.cops.bundler_duplicated_gem
 
 pub const COP_NAME: str = "Bundler/DuplicatedGem"
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.BundlerDuplicatedGem), notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures for Include (default *.gemfile/Gemfile/gems.rb, non-matching files, custom Include via -c), if/elsif/unless/ternary/case-when conditionals and structural ==, str/dstr/sym/%q/heredoc/multi-line str/__FILE__/?c, blocks, numblock/it at Ruby 2.6 and 3.4, self./csend/cbase receivers, multi-line ranges, begin/rescue, parens, disable directive, CRLF, BOM; encodings: escaped vs literal names (\\x, \\u, octal, %Q/%q, single-quoted, heredocs, ?c, multi-line str, conditionals, blocks, extra args/hash values, multi-line ranges, CRLF) in ISO-8859-1, Windows-1252, Shift_JIS (0x5C trail byte), EUC-JP, UTF-8, binary and no magic comment; messages byte for byte (progress, json, -P, at Ruby 2.7 and 3.4): the gem name keeps its Ruby encoding through `format` (binary non-ASCII: a binary string flagged 7-bit, printed raw; invalid UTF-8 from escapes in UTF-8, US-ASCII, ISO-8859-1, Windows-1252 or Shift_JIS sources: upstream's formatters raise, reproduced), and in a binary source a non-ASCII UTF-8 value is not `==` to a binary one of the same bytes (grouping and the conditional check): parser_whitequark's `\\u` literals (str, dstr/dsym parts, %W/%I, heredoc, ?c, xstr, symbols; Prism's translation makes them binary) and `__FILE__` under a non-ASCII directory (UTF-8 under both parsers); no autocorrect upstream" }
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.BundlerDuplicatedGem), notes: "0 diffs: spec corpus, 10 corpus variants (copdiff + difftest), fixtures for Include (default *.gemfile/Gemfile/gems.rb, non-matching files, custom Include via -c), if/elsif/unless/ternary/case-when conditionals and structural ==, str/dstr/sym/%q/heredoc/multi-line str/__FILE__/?c, blocks, numblock/it at Ruby 2.6 and 3.4, self./csend/cbase receivers, multi-line ranges, begin/rescue, parens, disable directive, CRLF, BOM; encodings: escaped vs literal names (\\x, \\u, octal, %Q/%q, single-quoted, heredocs, ?c, multi-line str, conditionals, blocks, extra args/hash values, multi-line ranges, CRLF) in ISO-8859-1, Windows-1252, Shift_JIS (0x5C trail byte), EUC-JP, UTF-8, binary and no magic comment; messages byte for byte (progress, json, -P, at Ruby 2.7 and 3.4): the gem name keeps its Ruby encoding through `format` (binary non-ASCII: a binary string flagged 7-bit, printed raw; invalid UTF-8 from escapes in UTF-8, US-ASCII, ISO-8859-1, Windows-1252 or Shift_JIS sources: upstream's formatters raise, reproduced), and in a binary source a non-ASCII UTF-8 value is not `==` to a binary one of the same bytes (grouping and the conditional check): parser_whitequark's `\\u` literals (str, dstr/dsym parts, %W/%I, heredoc, ?c, xstr, symbols; Prism's translation makes them binary) and `__FILE__` under a non-ASCII directory (UTF-8 under both parsers); no autocorrect upstream" }
 
-@derive(Copy)
-pub struct DuplicatedGem {
-
+pub fn configure(_options: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.BundlerDuplicatedGem(Box.new(Configured {})))
 }
 
 @derive(Copy)
-pub struct Cfg {
+pub struct Configured {}
 
+pub fn Configured.investigate(_cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+    let encoding = file.source.encoding()
+    if encoding.is_binary() || encoding.name.eq_ignore_ascii_case("UTF-8") { return duplicates(file, file.source.raw, file.source.line_index(), file.nodes()) }
+    // Parser re-encodes any other source to UTF-8 before it lexes: a literal `é`
+    // changes, while the bytes of an escape (`"\xC3\xA9"`) do not, so the two may
+    // be equal. So look at Prism's parse of Parser's text.
+    let text = std.bytes.of_str(file.source.decode_bytes(file.source.raw))
+    let tree = prism.parse_with_options(text, prism.Options.default().encoding("UTF-8").encoding_locked(true).build())
+    duplicates(file, text, rn.source.LineIndex.new(text), rn.cops.nodes.NodeIndex.of_tree(tree))
 }
 
-pub fn DuplicatedGem.name(self_: DuplicatedGem) -> str from {} { COP_NAME }
-
-pub fn DuplicatedGem.configure(self_: DuplicatedGem, _cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.BundlerDuplicatedGemCfg(Box.new(Cfg {})))
-}
-
-/// One `gem` declaration found by the search.
-@derive(Copy)
-pub struct Decl {
-    call: prism.CallNode
-    /// The conditional root (`if`, or the `case` of a `when`) when the
-    /// declaration's nearest non-`begin` Parser ancestor is an `if`/`when`.
-    root: Option<prism.Node>
-}
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
-    let enc = file.source.encoding()
-    // Parser transcodes a source that is neither UTF-8 nor binary to
-    // UTF-8 before lexing: a literal character changes bytes, while the
-    // bytes of an escape (`"\xC3\xA9"`) do not, so `"\xC3\xA9"` and a
-    // literal `é` are the same `str`. Walk Prism's parse of that UTF-8
-    // text (the encoding locked, as Parser's buffer is), mapping
-    // positions back by line and character column.
-    let transcoded = !enc.is_binary() && !rs.text.eq_ignore_ascii_case(enc.name, "UTF-8")
-    if !transcoded {
-        return duplicates(file, file.source.raw, file.parse.node(), file.source.line_index(), file.nodes(), false)
-    }
-    let utf8_text: Vec<u8> = std.bytes.of_str(file.source.decode_bytes(file.source.raw))
-    let reparse = prism.parse_with_options(utf8_text, prism.Options.default().encoding("UTF-8").encoding_locked(true).build())
-    let root = reparse.node()
-    // The shared walk, or (for the transcoded parse) one of its own.
-    duplicates(file, utf8_text, root, rn.source.LineIndex.new(utf8_text), rn.cops.nodes.NodeIndex.build(root), true)
-}
-
-/// The offenses of the walked text `src` (the file's, or its transcoded
-/// form).
-pub fn duplicates(file: rn.cops.FileContext, src: [u8], root: prism.Node, idx: rn.source.LineIndex, nodes: rn.cops.nodes.NodeIndex, transcoded: bool) -> Vec<rn.offense.Offense> needs { prism.C, std.sys.Env } {
+/// The offenses, given the text that Parser has for the file.
+priv fn duplicates(file: rn.cops.FileContext, text: [u8], lines: rn.source.LineIndex, nodes: rn.cops.nodes.NodeIndex) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
     let whitequark = file.config.parser_engine() == "parser_whitequark"
-    let enc = file.source.encoding()
-    let path = file.path
-    // `group_by` (`hash`/`eql?`) and `==`: they differ only in the
-    // stale `<<~` hash.
-    let hash_eq = rn.cops.util.parser_eq.ParserEq { src, file_path: Option.Some(path), fold_signed_numeric: whitequark, legacy_static_regexp: false, it_blocks: rn.cops.util.parser_eq.parser_it_blocks(file.config), stale_heredoc_hash: whitequark, transcoded: false, numblock: true }
-    let eq = rn.cops.util.parser_eq.ParserEq { stale_heredoc_hash: false, ..hash_eq }
-    let (w, w_cx) = (Walker { utf8: transcoded, sig: EncSig { binary: enc.is_binary(), utf8_escapes: whitequark && enc.is_binary(), path_ascii: rs.bytes.is_ascii(path) }, decls: [], keys: Map.new(), groups: [] }, WalkerCx { eq: hash_eq, source: file.source })
-    for (id, call) in nodes.calls() { w.check(w_cx, nodes, id, call) }
+    let is_binary = file.source.encoding().is_binary()
+    let comparison = Comparison {
+        parser: rn.cops.util.parser_eq.ParserEq { src: text, legacy_static_regexp: false, stale_heredoc_hash: whitequark, transcoded: false, numblock: true, ..rn.cops.util.parser_eq.ParserEq.for_file(file) },
+        is_binary,
+        keeps_utf8: whitequark,
+        has_ascii_path: std.bytes.is_ascii(file.path),
+    }
+    let groups = comparison.groups(nodes)
+    // Only `group_by` sees the stale hashes, not the `==` of the branches.
+    comparison.parser.stale_heredoc_hash = false
     let offenses: Vec<rn.offense.Offense> = []
-    for (name, group) in w.groups {
-        if group.len() < 2 || conditional_declaration(eq, w.sig, w.decls, group) { continue }
-        let first = w.decls[group[0]]
-        let first_line = idx.line_of(first.call.location().start()) + 1
-        for i in group[1..] {
-            let (begin, end) = offense_range(file, idx, w.decls[i].call)
-            if offenses.any({ o => o.begin == begin && o.end == end }) { continue }
-            // `format(MSG, gem_name: value, ...)`: a binary value with
-            // non-ASCII bytes makes a binary string flagged 7-bit, an
-            // invalid UTF-8 one a UTF-8 string with an unknown (broken)
-            // coderange; what the formatters print or raise then
-            // follows from that state.
-            let (bytes, value_enc) = name
-            let state = match value_enc {
-                rn.rstring.Enc.Binary => { if rs.bytes.is_ascii(bytes) { Option<rn.rstring.State>.None } else { Option<rn.rstring.State>.Some(rn.rstring.State.FORMATTED_BINARY) } }
-                rn.rstring.Enc.Utf8 => { if rs.bytes.utf8(bytes).is_none() { Option<rn.rstring.State>.Some(rn.rstring.State { enc: rn.rstring.Enc.Utf8, cr: Option<rn.rstring.Cr>.None }) } else { Option<rn.rstring.State>.None } }
-            }
-            let quoted = match state {
-                .Some(_) => rn.rstring.spell(bytes)
-                .None => std.text.from_utf8_lossy(bytes).clone()
-            }
-            let msg = "Gem `${quoted}` requirements already given on line ${first_line} of the Gemfile."
-            offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Convention, move msg, begin, end, Option<Vec<rn.offense.Edit>>.None).with_message_state(state))
+    for group in groups {
+        if group.calls.len() < 2 || comparison.is_conditional(nodes, group.calls) { continue }
+        let line = lines.line_of(group.calls[0].location().start()) + 1
+        let name = rn.cops.bundler_gem_comment.gem_declaration.parser_arguments(group.calls[0])[0]
+        let value = if name.as_string_node() is .Some(name) { name.unescaped().to_vec() } else { std.bytes.of_str(file.path) }
+        let state = value_state(name, is_binary, whitequark)
+        let shown = if state.is_some() { rn.rstring.spell(value) } else { std.text.from_utf8_lossy(value) }
+        let message = "Gem `${shown}` requirements already given on line ${line} of the Gemfile."
+        for call in group.calls[1..] {
+            let (begin, end) = range(call, lines, file.source)
+            if offenses.any({ other => other.begin == begin && other.end == end }) { continue }
+            offenses.push(rn.offense.Offense.new(COP_NAME, message.clone(), begin, end).with_message_state(state))
         }
     }
-    offenses
+    move offenses
 }
 
-/// `source_range(buffer, first_line, column...last_column)` for the `send`,
-/// whose offsets index the walked text (`idx`): its line and character
-/// columns carry over to the file.
-pub fn offense_range(file: rn.cops.FileContext, idx: rn.source.LineIndex, call: prism.CallNode) -> (u64, u64) {
-    let (begin, end) = rn.shapes.send_range(call)
-    let (line, column) = idx.line_col(begin)
-    let last_column = idx.line_col(end).1
-    let len = rs.num.saturating_sub(last_column, column)
-    let file_idx = file.source.line_index()
-    let start = file_idx.char_offset(file_idx.line_start(line - 1)) + column
-    (rn.cops.util.byte_at_char(file.source, start), rn.cops.util.byte_at_char(file.source, start + len))
-}
-
-/// What [Walker] reads but never changes.
+/// How to tell whether Parser's nodes are equal.
 @derive(Copy)
-pub struct WalkerCx {
-    eq: view rn.cops.util.parser_eq.ParserEq
-    /// For string values as Parser's UTF-8 buffer has them.
-    source: view rn.source.SourceFile
+struct Comparison {
+    parser: rn.cops.util.parser_eq.ParserEq
+    is_binary: bool
+    /// The Parser gem has UTF-8 for a literal with a Unicode escape, in a binary
+    /// source too.
+    keeps_utf8: bool
+    has_ascii_path: bool
 }
 
-pub struct Walker {
-    /// The walked parse is of the file transcoded to UTF-8, so values are
-    /// already as Parser has them.
-    utf8: bool
-    /// See [`EncSig`].
-    sig: EncSig
-    decls: Vec<Decl>
-    /// Grouping key -> index into `groups`.
-    keys: Map<Vec<u8>, u64>
-    /// (gem name's value and its encoding, declaration indices), in
-    /// first-seen order.
-    groups: Vec<((Vec<u8>, rn.rstring.Enc), Vec<u64>)>
+/// The declarations of a gem.
+struct Group {
+    key: Vec<u8>
+    calls: Vec<prism.CallNode>
 }
 
-/// The conditional root for a declaration, from its ancestors as the
-/// old walk's stack held them: those entered through `Visit.visit`.
-pub fn WalkerCx.root(self_: WalkerCx, nodes: rn.cops.nodes.NodeIndex, id: u32, call: prism.CallNode) -> Option<prism.Node> from { nodes } {
-    if rn.shapes.literal_block(call).is_some() {
-        // The Parser parent of the `send` is its `block`.
-        return .None
+/// The `(send nil? :gem str ...)`s, by the `str`.
+priv fn Comparison.groups(comparison: Comparison, nodes: rn.cops.nodes.NodeIndex) -> Vec<Group> needs { std.sys.Env } {
+    let groups: Vec<Group> = []
+    let indexes: Map<Vec<u8>, u64> = Map.new()
+    for (_, call) in nodes.calls() {
+        if call.name().as_slice() != b"gem" || call.receiver().is_some() { continue }
+        let arguments = rn.cops.bundler_gem_comment.gem_declaration.parser_arguments(call)
+        if arguments.is_empty() { continue }
+        let key = comparison.parser.sexp(arguments[0])
+        if !key[..].starts_with(b"(str ") && !key[..].starts_with(b"(str?") { continue }
+        comparison.push_encodings(mut key, arguments[0])
+        match indexes.get_cloned(key) {
+            .Some(i) => groups[i].calls.push(call)
+            .None => {
+                indexes.insert(key.clone(), groups.len())
+                groups.push(Group { key, calls: [call] })
+            }
+        }
     }
-    // The stack had the call itself on top only if it was entered.
-    let skip: u64 = if nodes.entered(id) { 0 } else { 1 }
-    let ancestors = nodes.ancestors(id)
-    let found: Option<u32> = .None
-    let next: Option<u32> = .None
-    for a in ancestors {
-        if !nodes.entered(a) { continue }
-        if skip > 0 {
-            skip -= 1
+    move groups
+}
+
+/// Adds the encodings of the values in a node, which a `ParserEq` leaves out: in a
+/// binary source, a UTF-8 string is not equal to a binary one with the same bytes
+/// if they are not ASCII. `__FILE__` is always UTF-8.
+priv fn Comparison.push_encodings(comparison: Comparison, mut key: Vec<u8>, node: prism.Node) {
+    if !comparison.is_binary { return }
+    for id in node.index()..node.end() {
+        let inner = node.t.at(id)
+        let (value, is_utf8) = if inner.as_string_node() is .Some(string) {
+            (string.unescaped(), string.is_forced_utf8_encoding())
+        } else if inner.as_x_string_node() is .Some(command) {
+            (command.unescaped(), command.is_forced_utf8_encoding())
+        } else if inner.as_symbol_node() is .Some(symbol) {
+            (symbol.unescaped(), symbol.is_forced_utf8_encoding())
+        } else {
+            if inner.kind() == .SourceFileNode && !comparison.has_ascii_path { key.push('u') }
             continue
         }
-        if found.is_some() {
-            next = .Some(a)
-            break
-        }
-        let n = nodes.node(a)
-        if n.as_statements_node().is_none() && n.as_parentheses_node().is_none() && n.as_else_node().is_none() && n.as_arguments_node().is_none() && n.as_embedded_statements_node().is_none() { found = .Some(a) }
-    }
-    let .Some(p) = found else { return .None }
-    let parent = nodes.node(p)
-    if parent.as_if_node().is_some() || parent.as_unless_node().is_some() { dup_root(parent) } else if parent.as_when_node().is_some() {
-        match next {
-            .Some(g) => dup_root(nodes.node(g))
-            .None => .None
-        }
-    } else { .None }
-}
-
-/// A new handle on an `if`/`unless`/`case` node (Prism nodes are not
-/// `Copy`).
-pub fn dup_root(node: prism.Node) -> Option<prism.Node> {
-    if node.as_if_node() is .Some(n) { .Some(n.as_node()) } else if node.as_unless_node() is .Some(n) { .Some(n.as_node()) } else {
-        (match node.as_case_node() { .Some(n) => Option.Some(n.as_node()), .None => Option<prism.Node>.None })
+        if !std.bytes.is_ascii(value) { key.push(if is_utf8 && comparison.keeps_utf8 { 'u' } else { 'b' }) }
     }
 }
 
-pub fn Walker.check(mut self_: Walker, self__cx: WalkerCx, nodes: rn.cops.nodes.NodeIndex, id: u32, node: prism.CallNode) needs { prism.C, std.sys.Env } {
-    if node.receiver().is_none() && node.name().as_slice() == b"gem" && ({
-        let o12_: Option<prism.Node> = .None
-        for x11_ in rn.cops.util.parser_eq.parser_args(node.arguments(), node.block()) {
-            o12_ = .Some(x11_)
-            break
-        }
-        o12_
-    }) is .Some(first) {
-        let key = self__cx.eq.sexp(first)
-        if key[..].starts_with(b"(str ") || key[..].starts_with(b"(str?") {
-            let name = if first.as_string_node() is .Some(s) {
-                let enc = if self__cx.source.encoding().is_binary() && !(self_.sig.utf8_escapes && s.is_forced_utf8_encoding()) { rn.rstring.Enc.Binary } else { rn.rstring.Enc.Utf8 }
-                let value = if self_.utf8 { s.unescaped().to_vec() } else {
-                    rn.cops.bundler_gem_comment.gem_declaration.utf8_value(self__cx.source, s)
-                }
-                (value, enc)
-            } else {
-                // `__FILE__`: the buffer name.
-                ((self__cx.eq.file_path ?? b"").to_vec(), rn.rstring.Enc.Utf8)
-            }
-            rs.bytes.extend(mut key, self_.sig.of([first]))
-            let i = self_.decls.len()
-            self_.decls.push(Decl { call: rs.opt.unwrap(node.as_node().as_call_node()), root: self__cx.root(nodes, id, node) })
-            match self_.keys.get_cloned(key) {
-                .Some(g) => self_.groups[g].1.push(i)
-                .None => {
-                    self_.keys.insert(move key, self_.groups.len())
-                    self_.groups.push((name, [i]))
-                }
-            }
+/// The state of a message with the value of a `str`: `format` makes a binary string
+/// of one with bytes, and escapes can break the UTF-8 of one.
+priv fn value_state(node: prism.Node, is_binary: bool, whitequark: bool) -> Option<rn.rstring.State> {
+    let string = node.as_string_node()?
+    if is_binary && !(whitequark && string.is_forced_utf8_encoding()) {
+        return if std.bytes.is_ascii(string.unescaped()) { .None } else { .Some(rn.rstring.State.FORMATTED_BINARY) }
+    }
+    if std.bytes.is_valid_utf8(string.unescaped()) { .None } else { .Some(rn.rstring.State { enc: .Utf8, cr: .None }) }
+}
+
+/// Where the offense is in the file. Upstream makes the range from the first line
+/// of the `send` and its first and last columns, so for one over several lines it
+/// ends oddly.
+pub fn range(call: prism.CallNode, lines: rn.source.LineIndex, source: rn.source.SourceFile) -> (u64, u64) {
+    let (begin, end) = rn.shapes.send_range(call)
+    let (line, column) = lines.line_col(begin)
+    let (_, last_column) = lines.line_col(end)
+    let index = source.line_index()
+    let start = index.char_offset(index.line_start(line - 1)) + column
+    let length = if last_column > column { last_column - column } else { 0 }
+    (rn.cops.util.byte_at_char(source, start), rn.cops.util.byte_at_char(source, start + length))
+}
+
+/// `conditional_declaration?`: whether the first declaration is in a branch, and
+/// each is one, or a child of one, in the same conditional.
+priv fn Comparison.is_conditional(comparison: Comparison, nodes: rn.cops.nodes.NodeIndex, calls: [prism.CallNode]) -> bool needs { std.sys.Env } {
+    let .Some(root) = conditional_root(nodes, calls[0]) else { return false }
+    let sends: Set<Vec<u8>> = Set.new()
+    for branch in branches(root) {
+        let statements = branch.body()
+        for i in 0..statements.len() { if send(statements.at(i)) is .Some(call) { sends.insert(comparison.send_key(call)) } }
+        if statements.len() == 1 { for child in child_sends(statements.at(0)) { sends.insert(comparison.send_key(child)) } }
+    }
+    for call in calls { if !sends.contains(comparison.send_key(call)) { return false } }
+    true
+}
+
+/// The conditional whose branch the declaration is in.
+priv fn conditional_root(nodes: rn.cops.nodes.NodeIndex, call: prism.CallNode) -> Option<prism.Node> {
+    // The parent of a `send` with a block is that.
+    if rn.shapes.literal_block(call).is_some() { return .None }
+    let is_in_when = false
+    for id in nodes.ancestors(call.as_node().index()) {
+        if !nodes.entered(id) { continue }
+        let node = nodes.node(id)
+        if is_in_when { return if node.kind() == .CaseNode { .Some(node) } else { .None } }
+        match node.kind() {
+            .StatementsNode | .ParenthesesNode | .ElseNode | .ArgumentsNode | .EmbeddedStatementsNode => {}
+            .IfNode | .UnlessNode => return .Some(node)
+            .WhenNode => { is_in_when = true }
+            _ => return .None
         }
     }
+    .None
 }
 
-/// A Parser branch body: one node, or the statements of a `begin`.
-pub enum Branch {
-    Single(prism.Node)
-    Begin(Vec<prism.Node>)
-}
-
-/// The Parser body for a Prism statements list (`nil` when empty).
-pub fn body(stmts: Option<prism.StatementsNode>) -> Option<Branch> {
-    let s: Vec<prism.Node> = ({
-        let o14_: Vec<prism.Node> = []
-        for x13_ in (match stmts { .Some(t15_) => t15_, .None => return .None }).body().iter() { o14_.push(x13_) }
-        o14_
-    })
-    match s.len() {
-        0 => .None
-        1 => (match s.try_pop() { .Some(x16_) => Option.Some(Branch.Single(x16_)), .None => Option<Branch>.None })
-        _ => .Some(Branch.Begin(move s))
+/// `root.branches`
+priv fn branches(root: prism.Node) -> Vec<prism.StatementsNode> {
+    let branches: Vec<prism.StatementsNode> = []
+    if root.as_unless_node() is .Some(conditional) {
+        if conditional.statements() is .Some(body) { branches.push(body) }
+        add_else(mut branches, conditional.else_clause())
+    } else if root.as_case_node() is .Some(case) {
+        for clause in case.conditions().iter() { if clause.as_when_node() is .Some(clause) && clause.statements() is .Some(body) { branches.push(body) } }
+        add_else(mut branches, case.else_clause())
     }
-}
-
-/// `root.branches.compact`.
-pub fn branches(root: prism.Node, mut out: Vec<Branch>) {
-    if root.as_if_node() is .Some(n) {
-        rs.seq.extend_opt(mut out, body(n.statements()))
-        let ternary = n.if_keyword_loc().is_none()
-        match n.subsequent() {
-            .Some(sub) if !ternary && sub.as_if_node().is_some() => {
-                // `elsif`: its own branches.
-                branches(sub, mut out)
-            }
-            .Some(sub) => {
-                if sub.as_else_node() is .Some(e) { rs.seq.extend_opt(mut out, body(e.statements())) }
-            }
-            .None => {}
-        }
-    } else if root.as_unless_node() is .Some(n) {
-        rs.seq.extend_opt(mut out, body(n.statements()))
-        if n.else_clause() is .Some(e) { rs.seq.extend_opt(mut out, body(e.statements())) }
-    } else if root.as_case_node() is .Some(n) {
-        for w in n.conditions().iter() {
-            if w.as_when_node() is .Some(w) { rs.seq.extend_opt(mut out, body(w.statements())) }
-        }
-        if n.else_clause() is .Some(e) { rs.seq.extend_opt(mut out, body(e.statements())) }
+    let next = root.as_if_node()
+    while next is .Some(conditional) {
+        if conditional.statements() is .Some(body) { branches.push(body) }
+        let .Some(subsequent) = conditional.subsequent() else { break }
+        add_else(mut branches, subsequent.as_else_node())
+        next = subsequent.as_if_node()
     }
+    move branches
 }
 
-/// `conditional_declaration?(nodes)`.
-pub fn conditional_declaration(eq: rn.cops.util.parser_eq.ParserEq, sig: EncSig, decls: [Decl], group: [u64]) -> bool needs { std.sys.Env } {
-    let .Some(root) = decls[group[0]].root else { return false }
-    let bs: Vec<Branch> = []
-    branches(root, mut bs)
-    ({
-        let o19_ = true
-        for x18_ in group {
-            let i = x18_
-            if !(({
-                let target = conditional_declaration_send_sexp(eq, sig, decls[i].call)
-                bs.any({ b => match b {
-                    Branch.Single(s) => {
-                        (match conditional_declaration_as_send(eq, sig, s) { .Some(x) => x == target, .None => false }) || child_sends(s).any({ c => conditional_declaration_send_sexp(eq, sig, c) == target })
-                    }
-                    Branch.Begin(stmts) => stmts.any({ s => (match conditional_declaration_as_send(eq, sig, s) { .Some(x) => x == target, .None => false }) })
-                } })
-            })) {
-                o19_ = false
-                break
-            }
-        }
-        o19_
-    })
+priv fn add_else(mut branches: Vec<prism.StatementsNode>, clause: Option<prism.ElseNode>) {
+    if clause is .Some(clause) && clause.statements() is .Some(body) { branches.push(body) }
 }
 
-/// The encodings of the values `ParserEq` leaves out. In a binary source
-/// a literal's value is a binary string, except that parser_whitequark
-/// keeps one with a `\u` escape UTF-8 (Prism's translation makes it binary
-/// too), while `__FILE__`'s value, the buffer name, is the path as a UTF-8
-/// string under both parsers. A non-ASCII UTF-8 string is not `==` to a
-/// binary one of the same bytes, so nodes `ParserEq` renders alike can
-/// differ for Parser. (In any other source every value is UTF-8.)
-@derive(Copy)
-pub struct EncSig {
-    /// The source is binary: the signature is on.
-    binary: bool
-    /// parser_whitequark: a literal with a `\u` escape is UTF-8.
-    utf8_escapes: bool
-    /// `__FILE__`'s value is ASCII, so comparable to anything.
-    path_ascii: bool
+/// The node, if it is a `send` or `csend`.
+priv fn send(node: prism.Node) -> Option<prism.CallNode> {
+    let call = node.as_call_node()?
+    if rn.shapes.literal_block(call).is_none() { .Some(call) } else { .None }
 }
 
-/// For each value in `nodes` (strings, string parts, `?c`, `%w`
-/// elements, symbols, `__FILE__`) with non-ASCII bytes, in order,
-/// whether it is UTF-8 or binary. Structurally equal nodes have their
-/// values in the same order, so equal signatures mean equal encodings.
-pub fn EncSig.of(move self_: EncSig, move nodes: Vec<prism.Node>) -> Vec<u8> {
-    let sig = Sig_of { f0: self_, f1: [] }
-    if self_.binary { for n in nodes { sig.visit(n) } }
-    sig.f1
-}
-
-/// The Parser `send`/`csend` rendering of a call, without its literal block
-/// (and its [`EncSig`]).
-pub fn send_sexp(eq: rn.cops.util.parser_eq.ParserEq, sig: EncSig, call: prism.CallNode) -> Vec<u8> needs { std.sys.Env } {
-    let out: Vec<u8> = if call.is_safe_navigation() { b"(csend".to_vec() } else { b"(send".to_vec() }
-    match call.receiver() {
-        .Some(r) => {
-            out.push(' ')
-            rs.bytes.extend(mut out, eq.sexp(r))
-        }
-        .None => rs.bytes.extend(mut out, b" nil")
-    }
+/// What tells the `send` of a call from others, without a block.
+priv fn Comparison.send_key(comparison: Comparison, call: prism.CallNode) -> Vec<u8> needs { std.sys.Env } {
+    let key = if call.is_safe_navigation() { b"csend ".to_vec() } else { b"send ".to_vec() }
     let name = call.name().as_slice()
-    out.push(' ')
-    rs.bytes.extend(mut out, "${name.len()}:")
-    rs.bytes.extend(mut out, name)
-    let args = rn.cops.util.parser_eq.parser_args(call.arguments(), call.block())
-    for a in args {
-        out.push(' ')
-        rs.bytes.extend(mut out, eq.sexp(a))
+    key.push_u32_le(name.len().to_u32())
+    key.push_bytes(name)
+    if call.receiver() is .Some(receiver) { comparison.push_node(mut key, receiver) } else { key.push_str("nil") }
+    for argument in rn.cops.bundler_gem_comment.gem_declaration.parser_arguments(call) {
+        key.push(' ')
+        comparison.push_node(mut key, argument)
     }
-    out.push(')')
-    rs.bytes.extend(mut out, sig.of(({
-        let o29_: Vec<prism.Node> = []
-        for x30_ in rs.opt.list(call.receiver()) { o29_.push(x30_) }
-        for x30_ in args { o29_.push(x30_) }
-        o29_
-    })))
-    out
+    move key
 }
 
-/// The Parser `send` children (`child_nodes`) of a single-node body.
-pub fn child_sends(node: prism.Node) -> Vec<prism.CallNode> {
-    if node.as_call_node() is .Some(c) {
-        if rn.shapes.literal_block(c) is .Some(b) {
-            // `(block (send ...) (args) body)`.
-            let v: Vec<prism.CallNode> = [c]
-            rs.seq.extend(mut v, child_sends_sends(child_sends_single(b.body())))
-            return v
-        }
-        let v: Vec<prism.Node> = ({
-            let o37_: Vec<prism.Node> = []
-            for x36_ in rs.opt.list(c.receiver()) { o37_.push(x36_) }
-            o37_
-        })
-        rs.seq.extend(mut v, rn.cops.util.parser_eq.parser_args(c.arguments(), c.block()))
-        return child_sends_sends(move v)
-    }
-    if node.as_parentheses_node() is .Some(p) {
-        return match p.body() {
-            .Some(b) => match b.as_statements_node() {
-                .Some(st) => child_sends_sends(({
-                    let o39_: Vec<prism.Node> = []
-                    for x38_ in st.body().iter() { o39_.push(x38_) }
-                    o39_
-                }))
-                .None => child_sends_sends([b])
+priv fn Comparison.push_node(comparison: Comparison, mut key: Vec<u8>, node: prism.Node) needs { std.sys.Env } {
+    key.push_bytes(comparison.parser.sexp(node))
+    comparison.push_encodings(mut key, node)
+}
+
+/// The `send`s among the `child_nodes` that Parser has for the node.
+priv fn child_sends(node: prism.Node) -> Vec<prism.CallNode> {
+    match node.kind() {
+        .CallNode => {
+            let .Some(call) = node.as_call_node() else { return [] }
+            if rn.shapes.literal_block(call) is .Some(block) {
+                let sends: Vec<prism.CallNode> = [call]
+                sends.append_move(body_sends(block.body()))
+                return move sends
             }
-            .None => []
+            let children = rn.cops.bundler_gem_comment.gem_declaration.parser_arguments(call)
+            if call.receiver() is .Some(receiver) { children.push(receiver) }
+            sends(children)
+        }
+        .ParenthesesNode => {
+            let .Some(parentheses) = node.as_parentheses_node() else { return [] }
+            let .Some(body) = parentheses.body() else { return [] }
+            if body.as_statements_node() is .Some(statements) { sends(statements.body().iter()) } else { sends([body]) }
+        }
+        .BeginNode => {
+            let .Some(begin_node) = node.as_begin_node() else { return [] }
+            if begin_node.rescue_clause().is_some() || begin_node.ensure_clause().is_some() { return [] }
+            if begin_node.statements() is .Some(statements) { sends(statements.body().iter()) } else { [] }
+        }
+        .SuperNode | .ForwardingSuperNode if rn.cops.util.blocks.block_of(node).is_some() => if rn.cops.util.blocks.block_of(node) is .Some(block) { body_sends(block.body()) } else { [] }
+        // The target of an assignment to an attribute is a `send` itself, but no
+        // `gem` declaration.
+        kind if rn.cops.util.assignment.updates_call(kind) => if rn.cops.util.assignment.assigned_value(node) is .Some(value) { sends([value]) } else { [] }
+        .RescueModifierNode => if node.as_rescue_modifier_node() is .Some(modifier) { sends([modifier.expression()]) } else { [] }
+        _ => {
+            let sends: Vec<prism.CallNode> = []
+            add_direct_sends(mut sends, node)
+            move sends
         }
     }
-    if node.as_begin_node() is .Some(b) {
-        if b.rescue_clause().is_some() || b.ensure_clause().is_some() { return [] }
-        return child_sends_sends(((match b.statements() { .Some(s) => Option<Vec<prism.Node>>.Some(({
-            let o41_: Vec<prism.Node> = []
-            for x40_ in s.body().iter() { o41_.push(x40_) }
-            o41_
-        })), .None => Option<Vec<prism.Node>>.None }) ?? []))
-    }
-    if node.as_rescue_modifier_node() is .Some(r) { return child_sends_sends([(r.expression())]) }
-    if node.as_call_operator_write_node() is .Some(n) { return child_sends_sends([(n.value())]) }
-    if node.as_call_and_write_node() is .Some(n) { return child_sends_sends([(n.value())]) }
-    if node.as_call_or_write_node() is .Some(n) { return child_sends_sends([(n.value())]) }
-    if node.as_index_operator_write_node() is .Some(n) { return child_sends_sends([(n.value())]) }
-    if node.as_index_and_write_node() is .Some(n) { return child_sends_sends([(n.value())]) }
-    if node.as_index_or_write_node() is .Some(n) { return child_sends_sends([(n.value())]) }
-    let super_block = (match (match node.as_super_node() { .Some(s) => s.block(), .None => Option<prism.Node>.None }) { .Some(x42_) => Option.Some(x42_), .None => ({
-        (match node.as_forwarding_super_node() { .Some(s) => (match s.block() { .Some(b) => Option.Some(b.as_node()), .None => Option<prism.Node>.None }), .None => Option<prism.Node>.None })
-    }) })
-    if (match super_block { .Some(b) => b.as_block_node(), .None => Option<prism.BlockNode>.None }) is .Some(b) {
-        // `(block (super ...) (args) body)`.
-        return child_sends_sends(child_sends_single(b.body()))
-    }
-    let k = Kids { depth: 0, counted: [], out: [] }
-    k.visit(node)
-    k.out
 }
 
-/// Collects a node's direct Prism children that are calls without a literal
-/// block, looking through statements (a single statement; several are a
-/// Parser `begin`), arguments and `else` wrappers.
-pub struct Kids {
-    depth: u64
-    /// Per entered branch node: whether it counted as a level.
-    counted: Vec<bool>
-    out: Vec<prism.CallNode>
+priv fn sends(move nodes: Vec<prism.Node>) -> Vec<prism.CallNode> {
+    let sends: Vec<prism.CallNode> = []
+    for node in nodes { if send(node) is .Some(call) { sends.push(call) } }
+    move sends
 }
 
-/// Visits a node, with the enter and leave hooks.
-pub fn Kids.visit(mut self_: Kids, node: prism.Node) {
-    if !node.is_leaf() { self_.visit_branch_node_enter(node) }
-    self_.visit_direct(node)
-    if !node.is_leaf() { self_.visit_branch_node_leave() }
+/// The body of a block, if it is a `send`: several statements are in a `begin`.
+priv fn body_sends(body: Option<prism.Node>) -> Vec<prism.CallNode> {
+    if body is .Some(body) && body.as_statements_node() is .Some(statements) && statements.body().len() == 1 { sends([statements.body().at(0)]) } else { [] }
 }
 
-pub fn Kids.visit_direct(mut self_: Kids, node: prism.Node) {
-    match node.kind() {
-        .StatementsNode => self_.visit_statements_node(rs.opt.unwrap(node.as_statements_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn Kids.visit_below(mut self_: Kids, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn Kids.visit_branch_node_enter(mut self_: Kids, node: prism.Node) {
-    if self_.depth == 1 && (node.as_statements_node().is_some() || node.as_else_node().is_some()) {
-        self_.counted.push(false)
-        return
-    }
-    if self_.depth == 1 && node.as_call_node() is .Some(c) && rn.shapes.literal_block(c).is_none() { self_.out.push(c) }
-    self_.counted.push(true)
-    self_.depth += 1
-}
-
-pub fn Kids.visit_branch_node_leave(mut self_: Kids) {
-    if self_.counted.try_pop() == Option.Some(true) { self_.depth -= 1 }
-}
-
-pub fn Kids.visit_statements_node(mut self_: Kids, node: prism.StatementsNode) {
-    if self_.depth == 1 && node.body().len() > 1 {
-        // A Parser `begin`: its statements are not direct children.
-        return
-    }
-    self_.visit_below(node.as_node())
-}
-
-pub fn conditional_declaration_send_sexp(eq: rn.cops.util.parser_eq.ParserEq, sig: EncSig, c: prism.CallNode) -> Vec<u8> needs { std.sys.Env } { send_sexp(eq, sig, c) }
-
-pub fn conditional_declaration_as_send(eq: rn.cops.util.parser_eq.ParserEq, sig: EncSig, n: prism.Node) -> Option<Vec<u8>> needs { std.sys.Env } {
-    match n.as_call_node() {
-        .Some(c) if rn.shapes.literal_block(c).is_none() => .Some(conditional_declaration_send_sexp(eq, sig, c))
-        _ => .None
-    }
-}
-
-pub struct Sig_of {
-    f0: EncSig
-    f1: Vec<u8>
-}
-
-pub fn Sig_of.push(mut self_: Sig_of, value: [u8], forced_utf8: bool) {
-    if !rs.bytes.is_ascii(value) {
-        let utf8 = self_.f0.utf8_escapes && forced_utf8
-        self_.f1.push(if utf8 { 'u' } else { 'b' })
-    }
-}
-
-/// Visits a node, with the enter and leave hooks.
-pub fn Sig_of.visit(mut self_: Sig_of, node: prism.Node) {
-    self_.visit_direct(node)
-}
-
-pub fn Sig_of.visit_direct(mut self_: Sig_of, node: prism.Node) {
-    match node.kind() {
-        .StringNode => self_.visit_string_node(rs.opt.unwrap(node.as_string_node()))
-        .XStringNode => self_.visit_x_string_node(rs.opt.unwrap(node.as_x_string_node()))
-        .SymbolNode => self_.visit_symbol_node(rs.opt.unwrap(node.as_symbol_node()))
-        .SourceFileNode => self_.visit_source_file_node(rs.opt.unwrap(node.as_source_file_node()))
-        _ => self_.visit_below(node)
-    }
-}
-
-pub fn Sig_of.visit_below(mut self_: Sig_of, node: prism.Node) {
-    let at = node.index() + 1
-    let end = node.end()
-    while at < end {
-        let child = node.t.at(at)
-        if child.entered() { self_.visit(child) } else { self_.visit_direct(child) }
-        at = child.end()
-    }
-}
-
-pub fn Sig_of.visit_string_node(mut self_: Sig_of, n: prism.StringNode) { self_.push(n.unescaped(), n.is_forced_utf8_encoding()) }
-
-pub fn Sig_of.visit_x_string_node(mut self_: Sig_of, n: prism.XStringNode) { self_.push(n.unescaped(), n.is_forced_utf8_encoding()) }
-
-pub fn Sig_of.visit_symbol_node(mut self_: Sig_of, n: prism.SymbolNode) { self_.push(n.unescaped(), n.is_forced_utf8_encoding()) }
-
-pub fn Sig_of.visit_source_file_node(mut self_: Sig_of, _u26_: prism.SourceFileNode) { if !self_.f0.path_ascii { self_.f1.push('u') } }
-
-pub fn child_sends_sends(move v: Vec<prism.Node>) -> Vec<prism.CallNode> {
-    ({
-        let o32_: Vec<prism.CallNode> = []
-        for n in v {
-            let .Some(q33_) = n.as_call_node() else { continue }
-            let c = q33_
-            if !(rn.shapes.literal_block(c).is_none()) { continue }
-            let x31_ = q33_
-            o32_.push(x31_)
+/// Adds the `send`s among Prism's children, looking into those that are no nodes
+/// of Parser's. Several statements are, a `begin`.
+priv fn add_direct_sends(mut sends: Vec<prism.CallNode>, node: prism.Node) {
+    let id = node.index() + 1
+    while id < node.end() {
+        let child = node.t.at(id)
+        id = child.end()
+        if child.as_statements_node() is .Some(statements) {
+            if statements.body().len() < 2 { add_direct_sends(mut sends, child) }
+        } else if child.kind() == .ElseNode || !child.entered() {
+            add_direct_sends(mut sends, child)
+        } else if send(child) is .Some(call) {
+            sends.push(call)
         }
-        o32_
-    })
-}
-
-pub fn child_sends_single(s: Option<prism.Node>) -> Vec<prism.Node> {
-    match (match s { .Some(b) => b.as_statements_node(), .None => Option<prism.StatementsNode>.None }) {
-        .Some(st) if st.body().len() == 1 => ({
-            let o35_: Vec<prism.Node> = []
-            for x34_ in st.body().iter() { o35_.push(x34_) }
-            o35_
-        })
-        _ => []
     }
 }

@@ -2,204 +2,155 @@ namespace rn.cops.lint_ambiguous_range
 
 pub const COP_NAME: str = "Lint/AmbiguousRange"
 
-pub const MSG: str = "Wrap complex range boundaries with parentheses to avoid ambiguity."
+pub const COP: rn.cops.Cop = rn.cops.Cop { status: .Verified, native: .Some(.LintAmbiguousRange), notes: "0 diffs: spec corpus, 5 default repos, RequireParenthesesForMethodChains true/false on rails/mastodon/discourse, edge files (whitequark sign folding, dstr/dsym receivers, CRLF, BOM, heredocs, patterns, _1/it); autocorrect -a/-A on specs + rails/mastodon/sinatra (also with the option) and the edge files" }
 
-pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintAmbiguousRange), notes: "0 diffs: spec corpus, 5 default repos, RequireParenthesesForMethodChains true/false on rails/mastodon/discourse, edge files (whitequark sign folding, dstr/dsym receivers, CRLF, BOM, heredocs, patterns, _1/it); autocorrect -a/-A on specs + rails/mastodon/sinatra (also with the option) and the edge files" }
+pub const AUTOCORRECTS: bool = true
 
-@derive(Copy)
-pub struct AmbiguousRange {
+const MSG: str = "Wrap complex range boundaries with parentheses to avoid ambiguity."
 
+pub fn configure(options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintAmbiguousRange(Box.new(Configured {
+        method_chains: options.get("RequireParenthesesForMethodChains") is .Some(value) && value.truthy(),
+        whitequark: config.parser_engine() == "parser_whitequark",
+    })))
 }
 
 @derive(Copy)
-pub struct Cfg {
-    /// `RequireParenthesesForMethodChains` (truthy).
+pub struct Configured {
+    /// `RequireParenthesesForMethodChains`
     method_chains: bool
-}
-
-pub fn AmbiguousRange.name(self_: AmbiguousRange) -> str from {} { COP_NAME }
-
-pub fn AmbiguousRange.configure(self_: AmbiguousRange, cop_config: rn.config.config.CopConfig, _config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    .Ok(rn.cops.ConfiguredCop.LintAmbiguousRangeCfg(Box.new(Cfg { method_chains: (match cop_config.get("RequireParenthesesForMethodChains") { .Some(x0_) => x0_.truthy(), .None => false }) })))
-}
-
-pub fn AmbiguousRange.native_autocorrect(self_: AmbiguousRange) -> bool { true }
-
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
-    let (c, c_cx) = (Checker { method_chains: self_.method_chains, whitequark: file.config.parser_engine() == "parser_whitequark", seen: Set.new(), offenses: [] }, CheckerCx { src: file.source.raw })
-    for (_, node) in file.nodes().of(prism.Kind.RangeNode) { c.on_irange(c_cx, rs.opt.unwrap(node.as_range_node())) }
-    c.offenses
-}
-
-/// What [Checker] reads but never changes.
-@derive(Copy)
-pub struct CheckerCx {
-    src: [u8]
-}
-
-pub struct Checker {
-    method_chains: bool
+    /// The Parser gem folds the sign of `- 1` into the literal.
     whitequark: bool
-    seen: Set<(u64, u64)>
-    offenses: Vec<rn.offense.Offense>
 }
 
-/// `on_irange`/`on_erange` with `each_boundary`.
-pub fn Checker.on_irange(mut self_: Checker, self__cx: CheckerCx, range: prism.RangeNode) needs { std.sys.Env } {
-    for boundary in ({
-        let o1_: Vec<prism.Node> = []
-        for y3_ in [range.left(), range.right()] {
-            if y3_ is .Some(x2_) { o1_.push(x2_) }
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> needs { std.sys.Env } {
+    let nodes = file.nodes()
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of(.RangeNode) {
+        let .Some(range) = nodes.node(id).as_range_node() else { continue }
+        for boundary in [range.left(), range.right()] {
+            if boundary is .Some(boundary) && !cop.is_acceptable(boundary, file.source.raw) { offenses.push(offense(boundary, file.source.raw)) }
         }
-        o1_
-    }) {
-        if self_.acceptable(self__cx, boundary) { continue }
-        let loc = boundary.location()
-        let (begin, end) = (loc.start(), loc.end())
-        // `add_offense` drops a second offense at the same range.
-        if !self_.seen.insert((begin, end)) { continue }
-        let corrector = rn.corrector.Corrector.new(self__cx.src.len())
-        let _ = corrector.wrap(begin, end, "(", ")")
-        self_.offenses.push(rn.offense.Offense { cop_name: COP_NAME.clone(), severity: rn.offense.Severity.Warning, message: MSG.clone(), begin, end, correctable: true, corrector: Option.Some(move corrector), ..rn.offense.Offense.default() })
+    }
+    move offenses
+}
+
+priv fn offense(boundary: prism.Node, source: [u8]) -> rn.offense.Offense {
+    let location = boundary.location()
+    let corrector = rn.corrector.Corrector.new(source.len())
+    let _ = corrector.wrap(location.start(), location.end(), "(", ")")
+    rn.offense.Offense.new(COP_NAME, MSG.clone(), location.start(), location.end()).with_severity(.Warning).corrected_with(move corrector)
+}
+
+/// `acceptable?`
+priv fn Configured.is_acceptable(cop: Configured, node: prism.Node, source: [u8]) -> bool needs { std.sys.Env } {
+    match node.kind() {
+        .ParenthesesNode | .SelfNode => true
+        .LocalVariableReadNode | .ItLocalVariableReadNode | .InstanceVariableReadNode | .ClassVariableReadNode | .GlobalVariableReadNode => true
+        // `__ENCODING__` is `Encoding::UTF_8`.
+        .ConstantReadNode | .ConstantPathNode | .SourceEncodingNode => true
+        .InterpolatedStringNode | .XStringNode | .InterpolatedXStringNode | .InterpolatedSymbolNode => true
+        .ArrayNode | .HashNode | .RegularExpressionNode | .InterpolatedRegularExpressionNode | .RangeNode => true
+        .StringNode | .SymbolNode => true
+        .CallNode => node.as_call_node() is .Some(call) && cop.is_acceptable_call(call, source)
+        _ => is_basic_literal(node)
     }
 }
 
-/// `acceptable?`.
-pub fn Checker.acceptable(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool needs { std.sys.Env } {
-    node.as_parentheses_node().is_some() || self_.literal(self__cx, node) || self_.rational_literal(self__cx, node) || variable(node) || const_type(node) || node.as_self_node().is_some() || (match (match node.as_call_node() { .Some(x4_) if (match x4_ { c => !has_literal_block(c) }) => Option.Some(x4_), _ => Option<prism.CallNode>.None }) { .Some(c) => self_.acceptable_call(self__cx, c), .None => false })
-}
-
-/// `acceptable_call?`.
-pub fn Checker.acceptable_call(self_: Checker, self__cx: CheckerCx, node: prism.CallNode) -> bool needs { std.sys.Env } {
-    if self_.whitequark_unfold(self__cx, node) is .Some(inner) { return self_.acceptable(self__cx, inner) }
-    if unary_operation(node) { return true }
-    // Require parentheses when making a method call on a literal to
-    // avoid the ambiguity of `1..2.to_a`.
-    if (match node.receiver() { .Some(r) => self_.basic_literal(self__cx, r), .None => false }) { return false }
-    let name = node.name()
-    if rn.cops.util.nil_methods.operator_method(name.as_slice()) && name.as_slice() != b"[]" { return false }
-    // `require_parentheses_for_method_chain? || node.receiver.nil?`
-    !self_.method_chains || node.receiver().is_none()
-}
-
-/// Under parser_whitequark, a Prism sign call `-@`/`+@` whose operand
-/// starts with an unsigned numeric literal (`- 1.foo`, `- 1[0]`) is
-/// Parser's node for that operand, with the sign folded into the literal
-/// (`(send (int -1) :foo)`). Returns the operand then. A bare literal
-/// (`- 1`) is left to [`literal`], and `- 1 ** 2` is the same
-/// unary `-@` in both parsers.
-pub fn Checker.whitequark_unfold(self_: Checker, self__cx: CheckerCx, node: prism.CallNode) -> Option<prism.Node> {
-    if !self_.whitequark || !match (node.name().as_slice()) {
-        k5_ if (k5_ == b"-@" || k5_ == b"+@") => true
+/// `basic_literal?`, but for strings and symbols.
+priv fn is_basic_literal(node: prism.Node) -> bool {
+    match node.kind() {
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => true
+        .TrueNode | .FalseNode | .NilNode | .SourceFileNode | .SourceLineNode => true
         _ => false
-    } || node.call_operator_loc().is_some() || node.arguments().is_some() || node.block().is_some() { return .None }
-    let operand = (match node.receiver() { .Some(t6_) => t6_, .None => return .None })
-    if operand.location().start().to_u32() <= node.location().start().to_u32() || !rs.byte.is_ascii_digit(self__cx.src[operand.location().start()]) { return .None }
-    let call = (match operand.as_call_node() { .Some(t7_) => t7_, .None => return .None })
-    let pow_of_numeric = call.name().as_slice() == b"**" && call.call_operator_loc().is_none() && (match call.receiver() { .Some(r) => is_numeric(r), .None => false })
-    (if (!pow_of_numeric) { Option.Some(operand) } else { Option<prism.Node>.None })
-}
-
-/// `literal?`.
-pub fn Checker.literal(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
-    node.as_string_node().is_some() || node.as_interpolated_string_node().is_some() || node.as_x_string_node().is_some() || node.as_interpolated_x_string_node().is_some() || node.as_symbol_node().is_some() || node.as_interpolated_symbol_node().is_some() || is_numeric(node) || node.as_array_node().is_some() || node.as_hash_node().is_some() || node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some() || node.as_range_node().is_some() || node.as_true_node().is_some() || node.as_false_node().is_some() || node.as_nil_node().is_some() || node.as_source_file_node().is_some() || node.as_source_line_node().is_some() || self_.signed_numeric(self__cx, node).is_some()
-}
-
-/// `basic_literal?`: `literal?` but not `dstr`, `xstr`, `dsym`, `array`,
-/// `hash`, `irange`, `erange` or `regexp`.
-pub fn Checker.basic_literal(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool needs { std.sys.Env } {
-    if node.as_string_node().is_some() {
-        // A string literal spanning lines is a `dstr`.
-        return !rn.cops.util.parser_eq.parser_sexp(self__cx.src, node)[..].starts_with(b"(dstr")
     }
-    if node.as_symbol_node() is .Some(sym) { return !dsym(sym) }
-    is_numeric(node) || node.as_true_node().is_some() || node.as_false_node().is_some() || node.as_nil_node().is_some() || node.as_source_file_node().is_some() || node.as_source_line_node().is_some() || self_.signed_numeric(self__cx, node).is_some()
 }
 
-/// `RationalLiteral#rational_literal?`:
-/// `(send (int _) :/ (rational _))`.
-pub fn Checker.rational_literal(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> bool {
-    let .Some(call) = node.as_call_node() else { return false }
-    if call.name().as_slice() != b"/" || call.is_safe_navigation() || call.block().is_some() { return false }
-    let args: Vec<prism.Node> = ((match call.arguments() { .Some(a) => Option<Vec<prism.Node>>.Some(({
-        let o9_: Vec<prism.Node> = []
-        for x8_ in a.arguments().iter() { o9_.push(x8_) }
-        o9_
-    })), .None => Option<Vec<prism.Node>>.None }) ?? [])
-    (match call.receiver() { .Some(r) => rational_literal_int(self__cx, self_, r), .None => false }) && args.len() == 1 && rational_literal_rational(self__cx, self_, args[0])
+/// `acceptable?` of a call: `acceptable_call?`, unless Parser has something else
+/// for it.
+priv fn Configured.is_acceptable_call(cop: Configured, call: prism.CallNode, source: [u8]) -> bool needs { std.sys.Env } {
+    if cop.signed_number(call).is_some() || cop.is_rational_literal(call) { return true }
+    // With a literal block it is a `block`.
+    if rn.shapes.literal_block(call).is_some() { return false }
+    if cop.whitequark && signed_operand(call, source) is .Some(operand) { return cop.is_acceptable(operand, source) }
+    if is_unary_operation(call) { return true }
+    // Without parentheses, a call on a literal would be ambiguous: `1..2.to_a`.
+    if call.receiver() is .Some(receiver) && cop.is_basic_literal_receiver(receiver) { return false }
+    let name = call.name().as_slice()
+    if name != b"[]" && rn.cops.util.nil_methods.operator_method(name) { return false }
+    // `!require_parentheses_for_method_chain? || node.receiver.nil?`
+    !cop.method_chains || call.receiver().is_none()
 }
 
 /// `- 1` under parser_whitequark: Parser's numeric literal.
-pub fn Checker.signed_numeric(self_: Checker, self__cx: CheckerCx, node: prism.Node) -> Option<prism.Node> {
-    if !self_.whitequark { return .None }
-    rn.cops.util.parser_eq.signed_numeric((match node.as_call_node() { .Some(t10_) => t10_, .None => return .None }))
+priv fn Configured.signed_number(cop: Configured, call: prism.CallNode) -> Option<prism.Node> {
+    if cop.whitequark { rn.cops.util.parser_eq.signed_numeric(call) } else { .None }
 }
 
-/// `int`, `float`, `rational` or `complex`.
-pub fn is_numeric(node: prism.Node) -> bool {
-    node.as_integer_node().is_some() || node.as_float_node().is_some() || node.as_rational_node().is_some() || node.as_imaginary_node().is_some()
+/// `RationalLiteral#rational_literal?`: `(send (int _) :/ (rational _))`
+priv fn Configured.is_rational_literal(cop: Configured, call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"/" || call.is_safe_navigation() || call.block().is_some() { return false }
+    let (.Some(numerator), .Some(arguments)) = (call.receiver(), call.arguments()) else { return false }
+    if arguments.arguments().len() != 1 { return false }
+    let is_integer = match cop.number_kind(numerator) {
+        .IntegerNode | .SourceLineNode => true
+        _ => false
+    }
+    is_integer && cop.number_kind(arguments.arguments().at(0)) == .RationalNode
 }
 
-/// `variable?`: `lvar`, `ivar`, `cvar`, `gvar`.
-pub fn variable(node: prism.Node) -> bool {
-    node.as_local_variable_read_node().is_some() || node.as_it_local_variable_read_node().is_some() || node.as_instance_variable_read_node().is_some() || node.as_class_variable_read_node().is_some() || node.as_global_variable_read_node().is_some()
+/// The node's kind, or that of the literal its sign is folded into.
+priv fn Configured.number_kind(cop: Configured, node: prism.Node) -> prism.Kind {
+    if node.as_call_node() is .Some(call) && cop.signed_number(call) is .Some(literal) { literal.kind() } else { node.kind() }
 }
 
-/// `const_type?` (`__ENCODING__` is `Encoding.UTF_8`).
-pub fn const_type(node: prism.Node) -> bool {
-    node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() || node.as_source_encoding_node().is_some()
+/// Under parser_whitequark, a sign call whose operand starts with an unsigned
+/// numeric literal (`- 1.foo`, `- 1[0]`) is Parser's node for that operand, with
+/// the sign folded into the literal: `(send (int -1) :foo)`. Returns the operand
+/// then. `- 1 ** 2` is the same unary `-@` in both parsers.
+priv fn signed_operand(call: prism.CallNode, source: [u8]) -> Option<prism.Node> {
+    let name = call.name().as_slice()
+    if name != b"-@" && name != b"+@" { return .None }
+    if call.call_operator_loc().is_some() || call.arguments().is_some() || call.block().is_some() { return .None }
+    let operand = call.receiver()?
+    let start = operand.location().start()
+    if start <= call.location().start() || !std.text.is_ascii_digit(source[start]) { return .None }
+    if is_power_of_number(operand.as_call_node()?) { .None } else { .Some(operand) }
 }
 
-/// A call with a literal block is Parser's `block`, not a `send`.
-pub fn has_literal_block(call: prism.CallNode) -> bool {
-    (match call.block() { .Some(b) => b.as_block_node().is_some(), .None => false })
+priv fn is_power_of_number(call: prism.CallNode) -> bool {
+    if call.name().as_slice() != b"**" || call.call_operator_loc().is_some() { return false }
+    let .Some(base) = call.receiver() else { return false }
+    match base.kind() {
+        .IntegerNode | .FloatNode | .RationalNode | .ImaginaryNode => true
+        _ => false
+    }
 }
 
 /// `unary_operation?`: an operator method whose selector starts the node.
-pub fn unary_operation(node: prism.CallNode) -> bool {
-    (match node.message_loc() { .Some(s) => s.start().to_u32() == node.location().start().to_u32(), .None => false }) && rn.cops.util.nil_methods.operator_method(node.name().as_slice())
+priv fn is_unary_operation(call: prism.CallNode) -> bool {
+    call.message_loc() is .Some(selector) && selector.start() == call.location().start() && rn.cops.util.nil_methods.operator_method(call.name().as_slice())
 }
 
-/// Whether Parser makes a `dsym` of a symbol literal: one `str` per source
-/// line of its content, where a line continuation (`\` before the newline)
-/// of a `:"..."` symbol does not split.
-pub fn dsym(sym: prism.SymbolNode) -> bool {
-    let content = sym.content_loc().as_slice()
-    let interpolating = (match sym.opening_loc() { .Some(o) => o.as_slice().starts_with(b":\""), .None => false })
-    ({
-        let o12_ = false
-        let i18_: u64 = 0
-        for x19_ in content {
-            let x11_ = (i18_, x19_)
-            i18_ += 1
-            let (i, b) = x11_
-            if (rs.run({ () -> bool =>
-                if b != '\n' || i + 1 == content.len() { return false }
-                let backslashes = ({
-                    let o14_: u64 = 0
-                    let v17_ = content[..i]
-                    for i16_ in 0..v17_.len() {
-                        let q15_ = v17_[v17_.len() - 1 - i16_]
-                        let c = q15_
-                        if !(c == '\\') { break }
-                        o14_ += 1
-                    }
-                    o14_
-                })
-                !(interpolating && backslashes % 2 == 1)
-            })) {
-                o12_ = true
-                break
-            }
-        }
-        o12_
-    })
+/// `basic_literal?`: strings and symbols count unless Parser splits them at line
+/// breaks, into a `dstr` or `dsym`.
+priv fn Configured.is_basic_literal_receiver(cop: Configured, node: prism.Node) -> bool needs { std.sys.Env } {
+    if node.kind() == .StringNode { return !rn.cops.util.parser_eq.parser_sexp(node.t.source(), node)[..].starts_with(b"(dstr") }
+    if node.as_symbol_node() is .Some(symbol) { return !is_split_symbol(symbol) }
+    if node.as_call_node() is .Some(call) { return cop.signed_number(call).is_some() }
+    is_basic_literal(node)
 }
 
-pub fn rational_literal_int(self__cx: CheckerCx, self_: Checker, n: prism.Node) -> bool {
-    n.as_integer_node().is_some() || n.as_source_line_node().is_some() || (match self_.signed_numeric(self__cx, n) { .Some(l) => l.as_integer_node().is_some(), .None => false })
-}
-
-pub fn rational_literal_rational(self__cx: CheckerCx, self_: Checker, n: prism.Node) -> bool {
-    n.as_rational_node().is_some() || (match self_.signed_numeric(self__cx, n) { .Some(l) => l.as_rational_node().is_some(), .None => false })
+/// Whether Parser makes a `dsym` of a symbol literal: one `str` per source line,
+/// where a `\` before the line break of a `:"..."` symbol continues the line.
+priv fn is_split_symbol(symbol: prism.SymbolNode) -> bool {
+    let content = symbol.content_loc().as_slice()
+    let escapes = symbol.opening_loc() is .Some(opening) && opening.as_slice().starts_with(b":\"")
+    for i in 0..content.len() {
+        if content[i] != '\n' || i + 1 == content.len() { continue }
+        let backslashes = i
+        while backslashes > 0 && content[backslashes - 1] == '\\' { backslashes -= 1 }
+        if !escapes || (i - backslashes) % 2 == 0 { return true }
+    }
+    false
 }

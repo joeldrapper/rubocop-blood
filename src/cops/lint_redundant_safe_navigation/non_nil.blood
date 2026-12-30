@@ -1,0 +1,167 @@
+/// `Lint::Utils::NilReceiverChecker`: whether code that runs before a safe
+/// navigation would raise if its receiver were nil.
+namespace rn.cops.lint_redundant_safe_navigation.non_nil
+
+/// `cant_be_nil?` of the receiver of the safe navigation at the Prism node `id`.
+/// `nil_methods` are those of `AdditionalNilMethods`.
+pub fn cant_be_nil(file: rn.cops.FileContext, tree: rn.cops.lint_redundant_safe_navigation.parser_tree.ParserTree, id: u32, nil_methods: Set<Vec<u8>>) -> bool needs { std.sys.Env } {
+    let .Some(receiver) = tree.safe_receivers.get_cloned(id) else { return false }
+    let name = binding_name(tree.prism(file, receiver))
+    let search = Search { file, tree, nil_methods, receiver, name, scope: binding_scope(file, tree, receiver, name) }
+    let visited: Set<u64> = Set.new()
+    search.is_sole_condition() || search.visit(tree.nodes[receiver].parent, mut visited)
+}
+
+struct Search {
+    file: view rn.cops.FileContext
+    tree: view rn.cops.lint_redundant_safe_navigation.parser_tree.ParserTree
+    nil_methods: view Set<Vec<u8>>
+    receiver: u64
+    /// The local variable that the receiver is.
+    name: Option<[u8]>
+    /// The block or method that binds it.
+    scope: Option<u64>
+}
+
+/// `_cant_be_nil?`
+priv fn Search.visit(search: Search, at: Option<u64>, mut visited: Set<u64>) -> bool needs { std.sys.Env } {
+    let .Some(i) = at else { return false }
+    if !visited.insert(i) { return false }
+    let tree = search.tree
+    let children: [u64] = tree.nodes[i].children
+    let first: Option<u64> = if children.is_empty() { .None } else { .Some(children[0]) }
+    match tree.nodes[i].kind {
+        .Scope => return false
+        .Send { is_safe: false, has_receiver } => {
+            if has_receiver && tree.are_equal(search.file, children[0], search.receiver) && search.is_same_binding(children[0]) { return !search.accepts_nil(method_name(tree.prism(search.file, i))) }
+            let arguments = if has_receiver { children[1..] } else { children }
+            if search.visit_any(arguments, mut visited) || (has_receiver && search.visit(first, mut visited)) { return true }
+        }
+        .Begin | .If { .. } | .Logic => { if search.visit(first, mut visited) { return true } }
+        .Case { has_subject } => { if has_subject && search.visit(first, mut visited) { return true } }
+        .Pair => { if search.visit_any(children, mut visited) { return true } }
+        .When { conditions } => { if search.visit_any(children[..conditions], mut visited) { return true } }
+        .Assignment { has_value } => { if has_value && search.visit(.Some(children[children.len() - 1]), mut visited) { return true } }
+        _ => {}
+    }
+    if tree.nodes[i].parent is .Some(parent) && is_sequential(search.file, tree, i) {
+        // The siblings before it, the nearest first.
+        let siblings: [u64] = tree.nodes[parent].children
+        let at = std.slice.find_index(siblings, { sibling => sibling == i }) ?? 0
+        while at > 0 {
+            at -= 1
+            if search.visit(.Some(siblings[at]), mut visited) { return true }
+        }
+    }
+    search.visit(tree.nodes[i].parent, mut visited)
+}
+
+priv fn Search.visit_any(search: Search, list: [u64], mut visited: Set<u64>) -> bool needs { std.sys.Env } {
+    for i in list { if search.visit(.Some(i), mut visited) { return true } }
+    false
+}
+
+/// Whether nil has the method.
+priv fn Search.accepts_nil(search: Search, name: [u8]) -> bool { rn.cops.util.nil_methods.is_nil_method(name) || search.nil_methods.contains(name.to_vec()) }
+
+priv fn method_name(node: prism.Node) -> [u8] {
+    if node.as_call_node() is .Some(call) { return call.name().as_slice() }
+    if rn.cops.util.attribute_target.attribute_target(node) is .Some(target) { target.name } else { b"" }
+}
+
+/// `sole_condition_of_parent_if?`
+priv fn Search.is_sole_condition(search: Search) -> bool needs { std.sys.Env } {
+    let tree = search.tree
+    let child = search.receiver
+    while tree.nodes[child].parent is .Some(parent) {
+        let at = parent
+        if tree.nodes[at].kind is .If { is_unless, .. } {
+            let condition = tree.nodes[at].children[0]
+            if !is_unless && child != condition && search.is_non_nil_condition(condition) { return true }
+            // `find_top_if`
+            while tree.nodes[at].kind is .If { is_elsif: true, .. } && tree.nodes[at].parent is .Some(outer) { at = outer }
+        } else if tree.is_else_branch(search.file, at) && tree.nodes[at].parent is .Some(outer) {
+            at = outer
+        }
+        child = at
+    }
+    false
+}
+
+/// `non_nil_condition?`: the receiver, or a safe navigation that starts with it.
+priv fn Search.is_non_nil_condition(search: Search, condition: u64) -> bool needs { std.sys.Env } {
+    let tree = search.tree
+    if tree.are_equal(search.file, condition, search.receiver) && search.is_same_binding(condition) { return true }
+    if !(tree.nodes[condition].kind is .Send { is_safe: true, has_receiver: true }) { return false }
+    let root = tree.nodes[condition].children[0]
+    while tree.nodes[root].kind is .Send { has_receiver: true, .. } { root = tree.nodes[root].children[0] }
+    tree.are_equal(search.file, root, search.receiver) && search.is_same_binding(root)
+}
+
+/// `same_binding_as_receiver?`
+priv fn Search.is_same_binding(search: Search, i: u64) -> bool { search.name is .None || binding_scope(search.file, search.tree, i, search.name) == search.scope }
+
+/// `binding_name`
+priv fn binding_name(node: prism.Node) -> Option<[u8]> {
+    if node.as_local_variable_read_node() is .Some(variable) { return .Some(variable.name().as_slice()) }
+    if node.kind() == .ItLocalVariableReadNode { return .Some(b"it") }
+    let call = node.as_call_node()?
+    if call.name().as_slice() == b"it" && call.receiver().is_none() && call.arguments().is_none() && call.block().is_none() { .Some(b"it") } else { .None }
+}
+
+/// `binding_scope_of`
+priv fn binding_scope(file: rn.cops.FileContext, tree: rn.cops.lint_redundant_safe_navigation.parser_tree.ParserTree, i: u64, name: Option<[u8]>) -> Option<u64> {
+    let name = name?
+    let child = i
+    while tree.nodes[child].parent is .Some(parent) {
+        match tree.nodes[parent].kind {
+            .Scope => return .Some(parent)
+            .Block { body: .Some(body) } if body == child && binds(file, tree, parent, name) => return .Some(parent)
+            _ => {}
+        }
+        child = parent
+    }
+    .None
+}
+
+/// `block_binds_name?`
+priv fn binds(file: rn.cops.FileContext, tree: rn.cops.lint_redundant_safe_navigation.parser_tree.ParserTree, i: u64, name: [u8]) -> bool {
+    let .Some(block) = block_node(tree.prism(file, i)) else { return false }
+    let .Some(parameters) = rn.cops.lint_redundant_safe_navigation.parser_tree.block_parts(block).0 else { return name == b"it" }
+    if parameters.as_numbered_parameters_node() is .Some(numbered) {
+        return name == b"it" || (name.len() == 2 && name[0] == '_' && name[1] >= '1' && name[1] <= '0' + numbered.maximum())
+    }
+    if parameters.kind() == .ItParametersNode { return name == b"it" }
+    let is_empty = true
+    for index: u32 in parameters.index() + 1..parameters.end() {
+        let parameter = parameters.t.at(index)
+        if parameter.kind() == .ParametersNode { continue }
+        is_empty = false
+        if parameter_name(parameter) is .Some(other) && other == name { return true }
+    }
+    is_empty && name == b"it"
+}
+
+priv fn block_node(node: prism.Node) -> Option<prism.Node> { if node.kind() == .LambdaNode { .Some(node) } else { .Some(rn.cops.util.blocks.block_of(node)?.as_node()) } }
+
+priv fn parameter_name(node: prism.Node) -> Option<[u8]> {
+    match node.kind() {
+        .RequiredParameterNode => .Some(node.as_required_parameter_node()?.name().as_slice())
+        .OptionalParameterNode => .Some(node.as_optional_parameter_node()?.name().as_slice())
+        .RestParameterNode => .Some(node.as_rest_parameter_node()?.name()?.as_slice())
+        .RequiredKeywordParameterNode => .Some(node.as_required_keyword_parameter_node()?.name().as_slice())
+        .OptionalKeywordParameterNode => .Some(node.as_optional_keyword_parameter_node()?.name().as_slice())
+        .KeywordRestParameterNode => .Some(node.as_keyword_rest_parameter_node()?.name()?.as_slice())
+        .BlockParameterNode => .Some(node.as_block_parameter_node()?.name()?.as_slice())
+        .BlockLocalVariableNode => .Some(node.as_block_local_variable_node()?.name().as_slice())
+        _ => .None
+    }
+}
+
+/// `sequentially_reached?`: whether the siblings before it have run.
+priv fn is_sequential(file: rn.cops.FileContext, tree: rn.cops.lint_redundant_safe_navigation.parser_tree.ParserTree, i: u64) -> bool needs { std.sys.Env } {
+    if tree.nodes[i].kind == .Resbody { return false }
+    if tree.nodes[i].parent is .Some(parent) && tree.nodes[parent].kind is .Ensure { body } && body == .Some(i) { return false }
+    if tree.nodes[i].kind is .If { is_elsif: false, .. } { return true }
+    !tree.is_else_branch(file, i)
+}

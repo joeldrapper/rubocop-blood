@@ -1,0 +1,472 @@
+/// Writes nodes as bytes that are the same if Parser's nodes are equal.
+namespace rn.cops.lint_duplicate_elsif_condition.fingerprint
+
+pub struct Fingerprinter {
+    source: [u8]
+    comments: Vec<(u64, u64)>
+    /// Whether `it` is a variable and its block an `itblock`.
+    it_blocks: bool
+    /// The Parser gem folds the sign of `- 1` into the literal.
+    folds_signs: bool
+    /// Where the literals start that a folded `-` negates.
+    negated: Set<u64>
+    out: Vec<u8>
+}
+
+pub fn Fingerprinter.new(source: [u8], tree: prism.Tree, it_blocks: bool, folds_signs: bool) -> Fingerprinter {
+    let comments: Vec<(u64, u64)> = []
+    for comment in tree.comments() { comments.push((comment.location().start(), comment.location().end())) }
+    Fingerprinter { source, comments, it_blocks, folds_signs, negated: Set.new(), out: [] }
+}
+
+pub fn Fingerprinter.fingerprint(mut writer: Fingerprinter, node: prism.Node) -> Vec<u8> {
+    writer.node(node)
+    std.mem.take(mut writer.out)
+}
+
+priv fn Fingerprinter.node(mut writer: Fingerprinter, node: prism.Node) {
+    if writer.call_like(node) || writer.parameters(node) || writer.body(node) || writer.conditional(node) || writer.number(node) || writer.text(node) || writer.collection(node) { return }
+    writer.other(node)
+}
+
+priv fn Fingerprinter.tag(mut writer: Fingerprinter, tag: str) { writer.out.push_str(tag) }
+
+/// Bytes after their length, so that no two values run together.
+priv fn Fingerprinter.value(mut writer: Fingerprinter, value: [u8]) {
+    writer.out.push_u64_le(value.len())
+    writer.out.push_bytes(value)
+}
+
+priv fn Fingerprinter.optional(mut writer: Fingerprinter, node: Option<prism.Node>) {
+    match node {
+        .Some(node) => writer.node(node)
+        .None => writer.tag("nil;")
+    }
+}
+
+priv fn Fingerprinter.nodes(mut writer: Fingerprinter, nodes: prism.NodeList) { for i in 0..nodes.len() { writer.node(nodes.at(i)) } }
+
+priv fn Fingerprinter.list(mut writer: Fingerprinter, tag: str, nodes: prism.NodeList) {
+    writer.tag(tag)
+    writer.nodes(nodes)
+    writer.tag(")")
+}
+
+priv fn Fingerprinter.pair(mut writer: Fingerprinter, tag: str, left: prism.Node, right: prism.Node) {
+    writer.tag(tag)
+    writer.node(left)
+    writer.node(right)
+    writer.tag(")")
+}
+
+/// A `send`, `super`, `yield` or lambda.
+priv fn Fingerprinter.call_like(mut writer: Fingerprinter, node: prism.Node) -> bool {
+    if node.as_call_node() is .Some(call) {
+        if writer.folds_signs && rn.cops.util.parser_eq.signed_numeric_operand(call) is .Some((operand, literal)) {
+            if call.name().as_slice() == b"-@" { writer.negated.insert(literal.location().start()) }
+            writer.node(operand)
+            return true
+        }
+        let block = writer.open_block(call.block())
+        writer.tag(if call.is_safe_navigation() { "csend(" } else { "send(" })
+        writer.optional(call.receiver())
+        writer.value(call.name().as_slice())
+        writer.finish_call(call.arguments(), call.block(), block)
+    } else if node.as_super_node() is .Some(call) {
+        let block = writer.open_block(call.block())
+        writer.tag("super(")
+        writer.finish_call(call.arguments(), call.block(), block)
+    } else if node.as_forwarding_super_node() is .Some(call) {
+        let given: Option<prism.Node> = .None
+        if call.block() is .Some(block) { given = .Some(block.as_node()) }
+        let block = writer.open_block(given)
+        writer.tag("zsuper(")
+        writer.finish_call(.None, given, block)
+    } else if node.as_yield_node() is .Some(call) {
+        writer.tag("yield(")
+        writer.finish_call(call.arguments(), .None, .None)
+    } else if node.as_lambda_node() is .Some(lambda) {
+        writer.open_parameters(lambda.parameters())
+        writer.implicit_send(b"lambda")
+        writer.block_parameters(lambda.parameters())
+        writer.optional(lambda.body())
+        writer.tag(")")
+    } else if node.kind() == .ItLocalVariableReadNode && !writer.it_blocks {
+        writer.implicit_send(b"it")
+    } else {
+        return false
+    }
+    true
+}
+
+/// `(send nil :name)`
+priv fn Fingerprinter.implicit_send(mut writer: Fingerprinter, name: [u8]) {
+    writer.tag("send(nil;")
+    writer.value(name)
+    writer.tag(")")
+}
+
+/// Opens Parser's node for a literal block, which is around its call.
+priv fn Fingerprinter.open_block(mut writer: Fingerprinter, block: Option<prism.Node>) -> Option<prism.BlockNode> {
+    let block = block?.as_block_node()?
+    writer.open_parameters(block.parameters())
+    .Some(block)
+}
+
+priv fn Fingerprinter.open_parameters(mut writer: Fingerprinter, parameters: Option<prism.Node>) {
+    let tag = "block("
+    if parameters is .Some(parameters) {
+        if parameters.kind() == .NumberedParametersNode { tag = "numblock(" }
+        if parameters.kind() == .ItParametersNode && writer.it_blocks { tag = "itblock(" }
+    }
+    writer.tag(tag)
+}
+
+priv fn Fingerprinter.block_parameters(mut writer: Fingerprinter, parameters: Option<prism.Node>) {
+    if parameters is .Some(parameters) && parameters.kind() != .ItParametersNode { writer.node(parameters) } else { writer.tag("nil;") }
+}
+
+/// The arguments, with a `&block` last, and the literal block that was opened.
+priv fn Fingerprinter.finish_call(mut writer: Fingerprinter, arguments: Option<prism.ArgumentsNode>, given: Option<prism.Node>, block: Option<prism.BlockNode>) {
+    for argument in rn.cops.util.parser_eq.parser_args(arguments, given) { writer.node(argument) }
+    writer.tag(")")
+    let .Some(block) = block else { return }
+    writer.block_parameters(block.parameters())
+    writer.optional(block.body())
+    writer.tag(")")
+}
+
+priv fn Fingerprinter.parameters(mut writer: Fingerprinter, node: prism.Node) -> bool {
+    if node.as_block_parameters_node() is .Some(list) {
+        writer.tag("args(")
+        if list.parameters() is .Some(parameters) { writer.node(parameters.as_node()) } else { writer.tag("nil;") }
+        writer.nodes(list.locals())
+        writer.tag(")")
+    } else if node.as_parameters_node() is .Some(list) {
+        writer.tag("params(")
+        writer.nodes(list.requireds())
+        writer.nodes(list.optionals())
+        // `|a,|` is `|a|` in Parser.
+        if list.rest() is .Some(rest) && rest.kind() != .ImplicitRestNode { writer.node(rest) }
+        writer.nodes(list.posts())
+        writer.nodes(list.keywords())
+        if list.keyword_rest() is .Some(rest) { writer.node(rest) }
+        if list.block() is .Some(block) { writer.node(block) }
+        writer.tag(")")
+    } else if node.as_numbered_parameters_node() is .Some(numbered) {
+        writer.tag("numargs")
+        writer.out.push(numbered.maximum())
+    } else {
+        return false
+    }
+    true
+}
+
+/// Statements, and what only groups them.
+priv fn Fingerprinter.body(mut writer: Fingerprinter, node: prism.Node) -> bool {
+    if node.as_statements_node() is .Some(statements) {
+        if statements.body().len() == 1 { writer.node(statements.body().at(0)) } else { writer.list("begin(", statements.body()) }
+    } else if node.as_parentheses_node() is .Some(parentheses) {
+        writer.tag("begin(")
+        if parentheses.body() is .Some(body) { if body.as_statements_node() is .Some(statements) { writer.nodes(statements.body()) } else { writer.node(body) } }
+        writer.tag(")")
+    } else if node.as_begin_node() is .Some(begin_node) && begin_node.rescue_clause().is_none() && begin_node.else_clause().is_none() && begin_node.ensure_clause().is_none() {
+        writer.tag("kwbegin(")
+        if begin_node.statements() is .Some(statements) { writer.nodes(statements.body()) }
+        writer.tag(")")
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn Fingerprinter.branch(mut writer: Fingerprinter, statements: Option<prism.StatementsNode>) {
+    if statements is .Some(statements) { writer.node(statements.as_node()) } else { writer.tag("nil;") }
+}
+
+priv fn Fingerprinter.else_branch(mut writer: Fingerprinter, clause: Option<prism.ElseNode>) {
+    if clause is .Some(clause) { writer.branch(clause.statements()) } else { writer.tag("nil;") }
+}
+
+priv fn Fingerprinter.conditional(mut writer: Fingerprinter, node: prism.Node) -> bool {
+    if node.as_and_node() is .Some(operation) {
+        writer.pair("and(", operation.left(), operation.right())
+    } else if node.as_or_node() is .Some(operation) {
+        writer.pair("or(", operation.left(), operation.right())
+    } else if node.as_if_node() is .Some(conditional) {
+        writer.tag("if(")
+        writer.node(conditional.predicate())
+        writer.branch(conditional.statements())
+        if conditional.subsequent() is .Some(subsequent) && subsequent.kind() == .IfNode { writer.node(subsequent) } else { writer.else_branch(else_clause(conditional)) }
+        writer.tag(")")
+    } else if node.as_unless_node() is .Some(conditional) {
+        writer.tag("if(")
+        writer.node(conditional.predicate())
+        writer.else_branch(conditional.else_clause())
+        writer.branch(conditional.statements())
+        writer.tag(")")
+    } else if node.as_case_node() is .Some(case) {
+        writer.tag("case(")
+        writer.optional(case.predicate())
+        writer.nodes(case.conditions())
+        writer.else_branch(case.else_clause())
+        writer.tag(")")
+    } else if node.as_when_node() is .Some(clause) {
+        writer.tag("when(")
+        writer.nodes(clause.conditions())
+        writer.branch(clause.statements())
+        writer.tag(")")
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn else_clause(conditional: prism.IfNode) -> Option<prism.ElseNode> { conditional.subsequent()?.as_else_node() }
+
+priv fn Fingerprinter.number(mut writer: Fingerprinter, node: prism.Node) -> bool {
+    let is_negated = writer.negated.contains(node.location().start())
+    if node.as_integer_node() is .Some(integer) {
+        writer.tag("int")
+        writer.integer(integer.value(), is_negated)
+    } else if node.as_float_node() is .Some(float) {
+        writer.tag("float")
+        writer.float(float.value(), is_negated)
+    } else if node.as_rational_node() is .Some(rational) {
+        writer.tag("rational")
+        writer.integer(rational.numerator(), is_negated)
+        writer.integer(rational.denominator(), false)
+    } else if node.as_imaginary_node() is .Some(imaginary) {
+        // `Complex#==` compares by value: `1i == 1.0i`.
+        writer.tag("complex")
+        writer.float(approximate(imaginary.numeric()), is_negated)
+    } else if node.kind() == .SourceLineNode {
+        let line: u32 = 1
+        for byte in writer.source[..node.location().start()] { if byte == '\n' { line += 1 } }
+        writer.tag("int+")
+        writer.out.push_u32_le(line)
+        writer.tag(";")
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn Fingerprinter.integer(mut writer: Fingerprinter, integer: prism.Integer, is_negated: bool) {
+    let (is_negative, digits) = integer.to_u32_digits()
+    let length = digits.len()
+    while length > 1 && digits[length - 1] == 0 { length -= 1 }
+    let is_zero = length == 0 || length == 1 && digits[0] == 0
+    writer.tag(if is_negative != is_negated && !is_zero { "-" } else { "+" })
+    for digit in digits[..length] { writer.out.push_u32_le(digit) }
+    writer.tag(";")
+}
+
+priv fn Fingerprinter.float(mut writer: Fingerprinter, value: f64, is_negated: bool) {
+    let value = if is_negated { -value } else { value }
+    // -0.0 == 0.0
+    writer.out.push_u64_le(if value == 0.0 { 0 } else { value.to_bits() })
+}
+
+priv fn approximate(number: prism.Node) -> f64 {
+    if number.as_float_node() is .Some(float) { return float.value() }
+    if number.as_integer_node() is .Some(integer) { return integer_to_float(integer.value()) }
+    if number.as_rational_node() is .Some(rational) { return integer_to_float(rational.numerator()) / integer_to_float(rational.denominator()) }
+    0.0
+}
+
+priv fn integer_to_float(integer: prism.Integer) -> f64 {
+    let (is_negative, digits) = integer.to_u32_digits()
+    let value: f64 = 0.0
+    for back in 1..=digits.len() { value = value * 4_294_967_296.0 + digits[digits.len() - back].to_f64() }
+    if is_negative { -value } else { value }
+}
+
+priv fn Fingerprinter.text(mut writer: Fingerprinter, node: prism.Node) -> bool {
+    if node.as_string_node() is .Some(string) {
+        writer.string(string.content_loc().as_slice(), string.unescaped(), has_escapes(string.opening_loc()), true)
+    } else if node.as_x_string_node() is .Some(command) {
+        writer.tag("xstr(")
+        writer.string(command.content_loc().as_slice(), command.unescaped(), true, false)
+        writer.tag(")")
+    } else if node.as_interpolated_string_node() is .Some(string) {
+        writer.parts("dstr(", string.parts(), has_escapes(string.opening_loc()))
+    } else if node.as_interpolated_x_string_node() is .Some(command) {
+        writer.parts("xstr(", command.parts(), true)
+    } else if node.as_symbol_node() is .Some(symbol) {
+        writer.tag("sym")
+        writer.value(symbol.unescaped())
+    } else if node.as_interpolated_symbol_node() is .Some(symbol) {
+        writer.list("dsym(", symbol.parts())
+    } else if node.as_regular_expression_node() is .Some(regexp) {
+        writer.regexp(regexp.opening_loc(), regexp.content_loc(), regexp.closing_loc())
+    } else if node.as_match_last_line_node() is .Some(regexp) {
+        writer.tag("match_current_line(")
+        writer.regexp(regexp.opening_loc(), regexp.content_loc(), regexp.closing_loc())
+        writer.tag(")")
+    } else if node.as_interpolated_regular_expression_node() is .Some(regexp) {
+        writer.list("dregexp(", regexp.parts())
+        writer.regexp_options(regexp.closing_loc())
+    } else if node.as_interpolated_match_last_line_node() is .Some(regexp) {
+        writer.tag("match_current_line(")
+        writer.list("dregexp(", regexp.parts())
+        writer.regexp_options(regexp.closing_loc())
+        writer.tag(")")
+    } else {
+        return false
+    }
+    true
+}
+
+/// Whether escapes work in a string that opens this way.
+priv fn has_escapes(opening: Option<prism.Location>) -> bool { !(opening is .Some(opening) && !rn.cops.util.parser_literal.interpolates(opening.as_slice())) }
+
+/// The `str`s of a string's lines, in a `dstr` of their own if there are several
+/// and nothing else holds them.
+priv fn Fingerprinter.string(mut writer: Fingerprinter, content: [u8], value: [u8], has_escapes: bool, is_whole: bool) {
+    let .Some(lines) = parser_lines(content, value, has_escapes) else {
+        // It is only equal to one with the same source.
+        writer.tag("strlines")
+        writer.value(value)
+        writer.value(content)
+        return
+    }
+    let is_list = is_whole && lines.len() > 1
+    if is_list { writer.tag("dstr(") }
+    for line in lines {
+        writer.tag("str")
+        writer.value(line)
+    }
+    if is_list { writer.tag(")") }
+}
+
+/// Parts without quotes, like the lines of a heredoc, are split into the `dstr`
+/// itself, while one with quotes (`"a" "b"`) is a child.
+priv fn Fingerprinter.parts(mut writer: Fingerprinter, tag: str, parts: prism.NodeList, has_escapes: bool) {
+    writer.tag(tag)
+    for part in parts.iter() {
+        if part.as_string_node() is .Some(string) && string.opening_loc().is_none() { writer.string(string.content_loc().as_slice(), string.unescaped(), has_escapes, false) } else { writer.node(part) }
+    }
+    writer.tag(")")
+}
+
+/// The value of each line that Parser has a `str` for. It splits a string after
+/// each line break in the source that no backslash escapes. That is none where
+/// the line breaks in the value are not those in the source.
+priv fn parser_lines(content: [u8], value: [u8], has_escapes: bool) -> Option<Vec<[u8]>> {
+    let at = std.bytes.find_byte(content, 0, content.len(), '\n')
+    if at + 1 >= content.len() { return .Some([value]) }
+    let breaks: u64 = 0
+    while at < content.len() {
+        if !has_escapes || !rn.cops.bundler_gem_comment.gem_declaration.is_escaped_break(content, at) { breaks += 1 }
+        at = std.bytes.find_byte(content, at + 1, content.len(), '\n')
+    }
+    let lines: Vec<[u8]> = []
+    let start: u64 = 0
+    for i in 0..value.len() {
+        if value[i] != '\n' { continue }
+        lines.push(value[start..i + 1])
+        start = i + 1
+    }
+    if lines.len() != breaks { return .None }
+    if start < value.len() || value.is_empty() { lines.push(value[start..]) }
+    .Some(move lines)
+}
+
+priv fn Fingerprinter.regexp(mut writer: Fingerprinter, opening: prism.Location, content: prism.Location, closing: prism.Location) {
+    writer.tag("regexp")
+    let content = content.as_slice()
+    if opening.as_slice() == b"/" { writer.value(without_escaped_slashes(content)) } else { writer.value(content) }
+    writer.regexp_options(closing)
+}
+
+/// Parser drops the backslash of an escaped delimiter.
+priv fn without_escaped_slashes(content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(content.len())
+    let i: u64 = 0
+    while i < content.len() {
+        if content[i] == '\\' && i + 1 < content.len() {
+            if content[i + 1] != '/' { out.push('\\') }
+            i += 1
+        }
+        out.push(content[i])
+        i += 1
+    }
+    move out
+}
+
+/// `regopt`, which Parser sorts.
+priv fn Fingerprinter.regexp_options(mut writer: Fingerprinter, closing: prism.Location) {
+    let closing = closing.as_slice()
+    let options = if closing.is_empty() { [] } else { closing[1..].to_vec() }
+    options.sort()
+    writer.value(options)
+}
+
+priv fn Fingerprinter.collection(mut writer: Fingerprinter, node: prism.Node) -> bool {
+    if node.as_array_node() is .Some(array) {
+        writer.list("array(", array.elements())
+    } else if rn.cops.bundler_gem_comment.gem_declaration.hash_elements(node) is .Some(elements) {
+        writer.list("hash(", elements)
+    } else if node.as_assoc_node() is .Some(pair) {
+        writer.pair("pair(", pair.key(), pair.value())
+    } else if node.as_implicit_node() is .Some(implicit) {
+        writer.node(implicit.value())
+    } else if node.as_defined_node() is .Some(defined) {
+        writer.tag("defined(")
+        writer.node(defined.value())
+        writer.tag(")")
+    } else {
+        return false
+    }
+    true
+}
+
+/// Any other node: its kind, its children and the source around them, without
+/// blanks, `;` and comments.
+priv fn Fingerprinter.other(mut writer: Fingerprinter, node: prism.Node) {
+    writer.out.push(0)
+    writer.out.push_u64_le(node.kind().index())
+    let children = entered_children(node)
+    let ranges = [(child.location().start(), child.location().end()) for child in children]
+    // A heredoc's body is not where the node is.
+    ranges.sort()
+    let own: Vec<u8> = []
+    let (at, end) = (node.location().start(), node.location().end())
+    for (child_begin, child_end) in ranges {
+        writer.push_code(mut own, at, std.num.min(child_begin, end))
+        own.push(1)
+        at = std.num.max(at, child_end)
+    }
+    writer.push_code(mut own, at, end)
+    writer.value(own)
+    writer.tag("(")
+    for child in children { writer.node(child) }
+    writer.tag(")")
+}
+
+priv fn entered_children(node: prism.Node) -> Vec<prism.Node> {
+    let children: Vec<prism.Node> = []
+    let id = node.index() + 1
+    while id < node.end() {
+        let child = node.t.at(id)
+        if child.entered() { children.push(child) }
+        id = if child.entered() { child.end() } else { id + 1 }
+    }
+    move children
+}
+
+priv fn Fingerprinter.push_code(writer: Fingerprinter, mut out: Vec<u8>, begin: u64, end: u64) {
+    let at = begin
+    while at < end {
+        let byte = writer.source[at]
+        let is_blank = byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 0x0c || byte == ';'
+        if !is_blank && !writer.is_in_comment(at) { out.push(byte) }
+        at += 1
+    }
+}
+
+priv fn Fingerprinter.is_in_comment(writer: Fingerprinter, at: u64) -> bool {
+    for (begin, end) in writer.comments { if begin <= at && at < end { return true } }
+    false
+}

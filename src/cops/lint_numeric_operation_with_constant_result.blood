@@ -4,145 +4,81 @@ pub const COP_NAME: str = "Lint/NumericOperationWithConstantResult"
 
 pub const COP: rn.cops.Cop = rn.cops.Cop { status: rn.cops.Status.Verified, native: Option.Some(rn.cops.NativeCop.LintNumericOperationWithConstantResult), notes: "0 diffs: spec corpus, 5 repos own + default config, adversarial edge files (2.7 whitequark, 3.3 parser_prism, 3.4: `it`, `- 0`, blocks, block-pass, lvar vs vcall, op-asgn); difftest -a/-A on rails/mastodon/discourse and -A on the rubocop spec corpus; no config options" }
 
-pub const MSG: str = "Numeric operation with a constant result detected."
+const MESSAGE: str = "Numeric operation with a constant result detected."
 
-@derive(Copy)
-pub struct NumericOperationWithConstantResult {
+pub const AUTOCORRECTS: bool = true
 
+pub fn configure(_options: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
+    .Ok(.LintNumericOperationWithConstantResult(Box.new(Configured { whitequark: config.parser_engine() == "parser_whitequark", it_blocks: config.it_block() })))
 }
 
-pub fn NumericOperationWithConstantResult.name(self_: NumericOperationWithConstantResult) -> str from {} { COP_NAME }
-
-pub fn NumericOperationWithConstantResult.configure(self_: NumericOperationWithConstantResult, _cop_config: rn.config.config.CopConfig, config: rn.config.config.Config) -> Result<rn.cops.ConfiguredCop, str> {
-    let whitequark = config.parser_engine() == "parser_whitequark"
-    .Ok(rn.cops.ConfiguredCop.LintNumericOperationWithConstantResultCfg(Box.new(Cfg { whitequark, it_lvar: config.it_block() })))
-}
-
-pub fn NumericOperationWithConstantResult.native_autocorrect(self_: NumericOperationWithConstantResult) -> bool { true }
-
 @derive(Copy)
-pub struct Cfg {
-    /// Parser gem: folds `- 0` into one literal.
+pub struct Configured {
+    /// Whether `- 0` is one literal.
     whitequark: bool
-    /// Prism translation at 3.4+: `it` is `(lvar :it)`, not a send.
-    it_lvar: bool
+    /// Whether `it` is a local variable, not a call.
+    it_blocks: bool
 }
 
-pub fn Cfg.investigate(self_: Cfg, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
-    let (w, w_cx) = (Walker { offenses: [] }, WalkerCx { cfg: self_ })
+pub fn Configured.investigate(cop: Configured, file: rn.cops.FileContext) -> Vec<rn.offense.Offense> {
     let nodes = file.nodes()
-    for id in nodes.ids_of_any([prism.Kind.CallNode, prism.Kind.LocalVariableOperatorWriteNode]) {
+    let offenses: Vec<rn.offense.Offense> = []
+    for id in nodes.ids_of_any([.CallNode, .LocalVariableOperatorWriteNode]) {
         let node = nodes.node(id)
-        if node.as_call_node() is .Some(c) { w.on_send(w_cx, c) } else {
-            w.on_op_asgn(w_cx, rs.opt.unwrap(node.as_local_variable_operator_write_node()))
-        }
-    }
-    w.offenses
-}
-
-/// What [Walker] reads but never changes.
-@derive(Copy)
-pub struct WalkerCx {
-    cfg: view Cfg
-}
-
-pub struct Walker {
-    offenses: Vec<rn.offense.Offense>
-}
-
-/// A captured `$_rhs`: an integer literal's zero-ness, or a name.
-pub enum Operand {
-    Int { zero: bool }
-    Name(Vec<u8>)
-}
-
-pub fn int_is_zero(node: prism.Node) -> Option<bool> {
-    let i = (match node.as_integer_node() { .Some(t0_) => t0_, .None => return .None })
-    let value = i.value()
-    let (_, digits) = value.to_u32_digits()
-    .Some(({
-        let o2_ = true
-        for x1_ in digits {
-            let d = x1_
-            if !(d == 0) {
-                o2_ = false
-                break
+        if node.as_call_node() is .Some(call) {
+            if cop.operation_result(call) is .Some(result) {
+                let (begin, end) = rn.shapes.send_range(call)
+                offenses.push(offense(begin, end, std.bytes.of_str(result)))
+            }
+        } else if node.as_local_variable_operator_write_node() is .Some(write) {
+            let name = write.name().as_slice()
+            if cop.constant_result(write.binary_operator().as_slice(), name, write.value(), cop.variable(write.value())) is .Some(result) {
+                let assignment = name.to_vec()
+                assignment.push_str(" = ${result}")
+                offenses.push(offense(node.location().start(), node.location().end(), move assignment))
             }
         }
-        o2_
-    }))
-}
-
-/// `(call nil? $_name)`: the method name.
-pub fn Walker.vcall_name(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<Vec<u8>> {
-    if node.as_call_node() is .Some(c) {
-        return (if (c.receiver().is_none() && !rn.shapes.has_parser_args(c) && c.block().is_none()) { Option.Some(c.name().as_slice().to_vec()) } else { Option<Vec<u8>>.None })
     }
-    if node.as_it_local_variable_read_node().is_some() && !self__cx.cfg.it_lvar { return .Some(b"it".to_vec()) }
-    .None
+    move offenses
 }
 
-/// `lvar`: the variable name.
-pub fn Walker.lvar_name(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<Vec<u8>> {
-    if node.as_local_variable_read_node() is .Some(l) { return .Some(l.name().as_slice().to_vec()) }
-    if node.as_it_local_variable_read_node().is_some() && self__cx.cfg.it_lvar { return .Some(b"it".to_vec()) }
-    .None
+priv fn offense(begin: u64, end: u64, move replacement: Vec<u8>) -> rn.offense.Offense {
+    rn.offense.Offense.new(COP_NAME, MESSAGE.clone(), begin, end).with_severity(.Warning).corrected_by([rn.offense.Edit.replace(begin, end, move replacement)])
 }
 
-/// `int`, folding `- 0` as whitequark Parser does.
-pub fn Walker.int_operand(self_: Walker, self__cx: WalkerCx, node: prism.Node) -> Option<Operand> {
-    if int_is_zero(node) is .Some(zero) { return .Some(Operand.Int { zero }) }
-    if self__cx.cfg.whitequark && node.as_call_node() is .Some(c) && rn.cops.util.parser_eq.signed_numeric(c) is .Some(num) && int_is_zero(num) is .Some(zero) { return .Some(Operand.Int { zero }) }
-    .None
+/// `(send (call nil? $_lhs) $_operation ({int | call nil?} $_rhs))`
+priv fn Configured.operation_result(cop: Configured, call: prism.CallNode) -> Option<str> {
+    let operator = call.name().as_slice()
+    if operator != b"*" && operator != b"/" && operator != b"**" { return .None }
+    if call.is_safe_navigation() || rn.cops.util.arguments.block_pass(call).is_some() { return .None }
+    let name = cop.bare_call(call.receiver()?)?
+    let arguments = call.arguments()?.arguments()
+    if arguments.len() != 1 { return .None }
+    let operand = arguments.first()?
+    cop.constant_result(operator, name, operand, cop.bare_call(operand))
 }
 
-pub fn Walker.add(mut self_: Walker, self__cx: WalkerCx, begin: u64, end: u64, move replacement: Vec<u8>) {
-    if self_.offenses.any({ o => o.begin == begin && o.end == end }) { return }
-    let edits: Vec<rn.offense.Edit> = [(rn.offense.Edit { begin, end, replacement, replacement_json: Option<rn.offense.ReplacementJson>.None })]
-    self_.offenses.push(rn.shapes.offense(COP_NAME, rn.offense.Severity.Warning, MSG.clone(), begin, end, Option<Vec<rn.offense.Edit>>.Some(move edits)))
+/// `constant_result?` of `name operator operand`, where the operand may have a name.
+priv fn Configured.constant_result(cop: Configured, operator: [u8], name: [u8], operand: prism.Node, operand_name: Option<[u8]>) -> Option<str> {
+    if operator == b"/" { return if operand_name is .Some(other) && other == name { .Some("1") } else { .None } }
+    if !cop.is_zero(operand) { return .None }
+    if operator == b"*" { .Some("0") } else if operator == b"**" { .Some("1") } else { .None }
 }
 
-pub fn Walker.on_send(mut self_: Walker, self__cx: WalkerCx, call: prism.CallNode) {
-    if call.is_safe_navigation() { return }
-    let op = call.name()
-    let op = op.as_slice()
-    if !match op {
-        k5_ if (k5_ == b"*" || k5_ == b"/" || k5_ == b"**") => true
-        _ => false
-    } { return }
-    let .Some(lhs) = (match call.receiver() { .Some(r) => self_.vcall_name(self__cx, r), .None => Option<Vec<u8>>.None }) else { return }
-    if (match call.block() { .Some(b) => b.as_block_argument_node().is_some(), .None => false }) { return }
-    let .Some(args) = call.arguments() else { return }
-    let list = args.arguments()
-    if list.len() != 1 { return }
-    let arg = list.at(0)
-    let .Some(rhs) = (match self_.int_operand(self__cx, arg) { .Some(x11_) => Option.Some(x11_), .None => (match self_.vcall_name(self__cx, arg) { .Some(x10_) => Option.Some(Operand.Name(x10_)), .None => Option<Operand>.None }) }) else { return }
-    let .Some(result) = constant_result(lhs, op, rhs) else { return }
-    let (b, e) = rn.shapes.send_range(call)
-    self_.add(self__cx, b, e, std.bytes.of_str("${result}"))
+/// The name of a call without a receiver or arguments.
+priv fn Configured.bare_call(cop: Configured, node: prism.Node) -> Option<[u8]> {
+    if node.kind() == .ItLocalVariableReadNode && !cop.it_blocks { return .Some(b"it") }
+    let call = node.as_call_node()?
+    if call.receiver().is_none() && call.arguments().is_none() && call.block().is_none() { .Some(call.name().as_slice()) } else { .None }
 }
 
-pub fn Walker.on_op_asgn(mut self_: Walker, self__cx: WalkerCx, node: prism.LocalVariableOperatorWriteNode) {
-    let lhs = node.name().as_slice().to_vec()
-    let op = node.binary_operator()
-    let value = node.value()
-    let .Some(rhs) = (match self_.int_operand(self__cx, value) { .Some(x13_) => Option.Some(x13_), .None => (match self_.lvar_name(self__cx, value) { .Some(x12_) => Option.Some(Operand.Name(x12_)), .None => Option<Operand>.None }) }) else { return }
-    let .Some(result) = constant_result(lhs, op.as_slice(), rhs) else { return }
-    let loc = node.location()
-    let replacement = lhs
-    rs.bytes.extend(mut replacement, " = ${result}")
-    self_.add(self__cx, loc.start(), loc.end(), move replacement)
+/// The name of an `lvar`.
+priv fn Configured.variable(cop: Configured, node: prism.Node) -> Option<[u8]> {
+    if node.kind() == .ItLocalVariableReadNode && cop.it_blocks { return .Some(b"it") }
+    .Some(node.as_local_variable_read_node()?.name().as_slice())
 }
 
-/// Upstream's `constant_result?`.
-pub fn constant_result(lhs: [u8], op: [u8], rhs: Operand) -> Option<u8> {
-    match rhs {
-        Operand.Int { zero: true } => match op {
-            k14_ if k14_ == b"*" => .Some(0)
-            k15_ if k15_ == b"**" => .Some(1)
-            _ => .None
-        }
-        Operand.Name(name) => if name == lhs && op == b"/" { .Some(1) } else { .None }
-        _ => .None
-    }
+priv fn Configured.is_zero(cop: Configured, node: prism.Node) -> bool {
+    if node.as_integer_node() is .Some(integer) { return std.slice.all(integer.value().to_u32_digits().1, { digit => digit == 0 }) }
+    cop.whitequark && node.as_call_node() is .Some(call) && rn.cops.util.parser_eq.signed_numeric(call) is .Some(number) && cop.is_zero(number)
 }
